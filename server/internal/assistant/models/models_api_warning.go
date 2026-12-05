@@ -11,9 +11,9 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// ClaudeAPIWarning describes a possible account risk, not proof of upstream credentials.
+// claudeAPIWarning describes a possible account risk, not proof of upstream credentials.
 // Gateway keys can mask subscription OAuth. Model aliases can make this heuristic miss a route.
-func ClaudeAPIWarning(l i18n.Lang, base, model string) string {
+func claudeAPIWarning(l i18n.Lang, base, model string) string {
 	if !strings.Contains(strings.ToLower(model), "claude") && !proto.AnthropicAPI(base) {
 		return ""
 	}
@@ -30,7 +30,7 @@ func (s *Component) BindingAPIWarning(ctx context.Context, kind string, b assist
 		if model == "" {
 			model = c.Model
 		}
-		return ClaudeAPIWarning(s.RequestCtxLang(ctx), c.BaseURL, model)
+		return claudeAPIWarning(s.RequestCtxLang(ctx), c.BaseURL, model)
 	}
 	if name, ok := strings.CutPrefix(b.Provider, "launcher."); ok {
 		for _, p := range s.StoredLaunchers(ctx) {
@@ -44,7 +44,7 @@ func (s *Component) BindingAPIWarning(ctx context.Context, kind string, b assist
 			if resolved, err := resolveAPITierAlias(p, model); err == nil {
 				model = resolved
 			}
-			return ClaudeAPIWarning(s.RequestCtxLang(ctx), p.LaunchBaseURL(), model)
+			return claudeAPIWarning(s.RequestCtxLang(ctx), p.LaunchBaseURL(), model)
 		}
 	}
 	return ""
@@ -98,7 +98,7 @@ func (c *Component) apiRiskRoute() http.HandlerFunc {
 					}
 				}
 			}
-			warning = ClaudeAPIWarning(c.RequestCtxLang(ctx), base, model)
+			warning = claudeAPIWarning(c.RequestCtxLang(ctx), base, model)
 		}
 		apierr.WriteJSON(w, map[string]any{"api_warning": warning})
 	}

@@ -10,7 +10,7 @@ import (
 // A gateway that serves a model only as its effort-suffixed ids ("m-low", "m-high", no "m") declares one model with
 // those efforts, sent as the suffix: the picker shows it once, and its effort is not lost.
 func TestChannelModelsFoldVariantsWithoutTheirBase(t *testing.T) {
-	modelList := ChannelModels([]proto.ProviderModel{{ID: "g-low", Name: "G (low)", ContextWindow: 1 << 20}, {ID: "g-high"},
+	modelList := channelModels([]proto.ProviderModel{{ID: "g-low", Name: "G (low)", ContextWindow: 1 << 20}, {ID: "g-high"},
 		{ID: "g-xhigh"}, {ID: "solo-high"}}, "")
 	if len(modelList) != 2 {
 		t.Fatalf("models = %+v", modelList)
@@ -42,7 +42,7 @@ func TestChannelModelsFoldVariantsWithoutTheirBase(t *testing.T) {
 // (e.g. Gemini served over Anthropic Messages for Claude Code) are bridged_experimental, while same-family models stay
 // native; neither is blocked from running.
 func TestChannelModelsCrossFamilyFoldedEdgeTier(t *testing.T) {
-	modelList := ChannelModels([]proto.ProviderModel{
+	modelList := channelModels([]proto.ProviderModel{
 		{ID: "gemini-4-neon-high", ContextWindow: 1 << 20},
 		{ID: "gemini-4-neon-xhigh", ContextWindow: 1 << 20},
 		{ID: "claude-sonnet-5-5-low"},
@@ -74,12 +74,47 @@ func TestChannelModelsCrossFamilyFoldedEdgeTier(t *testing.T) {
 		t.Fatalf("claude + claude verdict = %+v", vClaude)
 	}
 	// Same family on Gemini native stays native; cross-family Claude on OpenAI Responses is bridged_experimental.
-	gemNative := ChannelModels([]proto.ProviderModel{{ID: "gemini-4-neon-high"}, {ID: "gemini-4-neon-xhigh"}}, proto.ProtocolGeminiNative)
+	gemNative := channelModels([]proto.ProviderModel{{ID: "gemini-4-neon-high"}, {ID: "gemini-4-neon-xhigh"}}, proto.ProtocolGeminiNative)
 	if gemNative[0].Edges[0].Tier != proto.EdgeNative {
 		t.Fatalf("gemini on gemini_native = %+v", gemNative[0].Edges)
 	}
-	claudeOnResp := ChannelModels([]proto.ProviderModel{{ID: "claude-sonnet-5-5-low"}, {ID: "claude-sonnet-5-5-high"}}, proto.ProtocolOpenAIResponses)
+	claudeOnResp := channelModels([]proto.ProviderModel{{ID: "claude-sonnet-5-5-low"}, {ID: "claude-sonnet-5-5-high"}}, proto.ProtocolOpenAIResponses)
 	if claudeOnResp[0].Edges[0].Tier != proto.EdgeBridgedExperimental {
 		t.Fatalf("claude on openai_responses = %+v", claudeOnResp[0].Edges)
+	}
+}
+
+// The model list folds a declared model's effort ids into its one row (one row per model): the efforts beside it,
+// each id still picking it (Aliases) and named by its effort (EffortModels).
+func TestFoldEffortVariantsOneRowPerModel(t *testing.T) {
+	declared := []proto.ProviderModel{{ID: "gemini-4-neon", Efforts: []string{"low", "high"}}, {ID: "gemini-4-neon-low", NoEffort: true},
+		{ID: "gemini-4-neon-high", NoEffort: true}, {ID: "gemini-4-neon-xhigh", NoEffort: true}, {ID: "claude-opus-5-5"}}
+	list := []proto.AgentModel{{ID: "default", Default: true}, {ID: "gemini-4-neon-low", Name: "gemini-4-neon-low"},
+		{ID: "claude-opus-5-5", Name: "Opus 5.5"}, {ID: "gemini-4-neon", Name: "Gemini 4 Neon", Efforts: []string{"low", "high"}},
+		{ID: "gemini-4-neon-high"}, {ID: "gemini-4-neon-xhigh"}}
+	got := foldEffortVariants(list, declared)
+	var ids []string
+	for _, m := range got {
+		ids = append(ids, m.ID)
+	}
+	if !slices.Equal(ids, []string{"default", "gemini-4-neon", "claude-opus-5-5"}) {
+		t.Fatalf("rows = %v", ids)
+	}
+	g := got[1]
+	if g.Name != "Gemini 4 Neon" || !slices.Equal(g.Efforts, []string{"low", "high", "xhigh"}) || g.DefaultEffort != "" ||
+		g.EffortModels["xhigh"] != "gemini-4-neon-xhigh" || !slices.Contains(g.Aliases, "gemini-4-neon-low") || len(g.EffortModels) != 3 {
+		t.Fatalf("folded row = %+v", g)
+	}
+	// only its variants listed: a row of its own, at high when none is picked
+	only := foldEffortVariants([]proto.AgentModel{{ID: "x"}, {ID: "g-low"}, {ID: "g-xhigh", Name: "G XHigh"}},
+		[]proto.ProviderModel{{ID: "g-low"}, {ID: "g-xhigh"}})
+	if len(only) != 2 || only[1].ID != "g" || only[1].Name != "G" || only[1].DefaultEffort != "xhigh" ||
+		!slices.Equal(only[1].Efforts, []string{"low", "xhigh"}) {
+		t.Fatalf("variants only = %+v", only)
+	}
+	// nothing declared, or a lone level-like id: the list as it is
+	if l := []proto.AgentModel{{ID: "a-high"}, {ID: "b"}}; !slices.EqualFunc(foldEffortVariants(l, []proto.ProviderModel{{ID: "a-high"}}), l,
+		func(a, b proto.AgentModel) bool { return a.ID == b.ID }) {
+		t.Fatal("a lone suffixed id was folded")
 	}
 }

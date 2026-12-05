@@ -49,12 +49,12 @@ func ReplacementAgentKind(name, agent string) string {
 	}
 }
 
-// ReplacementPriority returns the default automatic replacement rank (lower wins):
+// replacementPriority returns the default automatic replacement rank (lower wins):
 // agy (0) > Claude family & unmarked default wrappers (1) > other non-Codex agents (2) > Codex (3).
 // Unmarked custom wrappers (empty agent and non-built-in name) share the Claude-family
 // tier so existing custom Claude-wrapper lists retain their declared relative order
 // while still yielding to agy and ranking ahead of Codex.
-func ReplacementPriority(name, agent string) int {
+func replacementPriority(name, agent string) int {
 	switch ReplacementAgentKind(name, agent) {
 	case "agy":
 		return replacementPriorityAgy
@@ -154,7 +154,7 @@ func SortReplacementOrder[T any](items []T, key func(T) (name, agent string)) {
 	slices.SortStableFunc(items, func(a, b T) int {
 		na, aa := key(a)
 		nb, ab := key(b)
-		pa, pb := ReplacementPriority(na, aa), ReplacementPriority(nb, ab)
+		pa, pb := replacementPriority(na, aa), replacementPriority(nb, ab)
 		if pa != pb {
 			if pa < pb {
 				return -1

@@ -17,53 +17,6 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-func TestClassifyDiscoveredEntry(t *testing.T) {
-	cases := []struct {
-		name     string
-		launcher proto.Launcher
-		want     models.EntryClass
-	}{
-		// Core: Persona-managed / live channel projections
-		{"managed claude", proto.Launcher{Name: "gw-primary", Source: "persona", Agent: "claude"}, models.EntryClassCore},
-		{"managed agy", proto.Launcher{Name: "agy-gw", Source: "persona", Agent: "agy"}, models.EntryClassCore},
-		// Core: official three native engines
-		{"builtin claude", proto.Launcher{Name: "claude", Source: "builtin"}, models.EntryClassCore},
-		{"zshrc plain claude", proto.Launcher{Name: "claude", Source: "zshrc"}, models.EntryClassCore},
-		{"path plain codex", proto.Launcher{Name: "codex", Agent: "codex", Source: "path"}, models.EntryClassCore},
-		{"zshrc plain codex", proto.Launcher{Name: "codex", Agent: "codex", Source: "zshrc"}, models.EntryClassCore},
-		{"builtin companion agy", proto.Launcher{Name: "agy", Agent: "agy", Source: "agy", BuiltinCompanion: true}, models.EntryClassCore},
-		{"legacy antigravity agy", proto.Launcher{Name: "agy", Agent: "agy", Source: "antigravity"}, models.EntryClassCore},
-		{"cli fallback agy", proto.Launcher{Name: "agy", Agent: "agy", Source: "zshrc"}, models.EntryClassCore},
-
-		// Discovered External: runtime sockets
-		{"dsh runtime", proto.Launcher{Name: "dsh", Agent: "dsh", Source: "dsh"}, models.EntryClassDiscoveredExternal},
-		{"embedded runtime", proto.Launcher{Name: "embedded-rt", Agent: "dsh", Source: "embedded-rt"}, models.EntryClassDiscoveredExternal},
-		{"dsh sub-provider", proto.Launcher{Name: "provider-a", Agent: "dsh", Source: "dsh"}, models.EntryClassDiscoveredExternal},
-		{"pi-web runtime", proto.Launcher{Name: "pi-web", Agent: "pi", Source: "pi-files"}, models.EntryClassDiscoveredExternal},
-		{"paseo runtime", proto.Launcher{Name: "grok", Agent: "grok", Source: "paseo"}, models.EntryClassDiscoveredExternal},
-		{"opencode runtime", proto.Launcher{Name: "opencode", Agent: "opencode", Source: "opencode"}, models.EntryClassDiscoveredExternal},
-		// Discovered External: non-core CLI probes
-		{"pi cli", proto.Launcher{Name: "pi", Agent: "pi", Source: "zshrc"}, models.EntryClassDiscoveredExternal},
-		{"cursor cli", proto.Launcher{Name: "cursor", Agent: "cursor", Source: "zshrc"}, models.EntryClassDiscoveredExternal},
-		{"omp cli", proto.Launcher{Name: "omp", Agent: "omp", Source: "zshrc"}, models.EntryClassDiscoveredExternal},
-		{"traex cli", proto.Launcher{Name: "traex", Agent: "traex", Source: "zshrc"}, models.EntryClassDiscoveredExternal},
-		// Discovered External: desktop apps
-		{"claude desktop", proto.Launcher{Name: "claude-desktop", Agent: "claude", Source: proto.SourceClaudeDesktop}, models.EntryClassDiscoveredExternal},
-		{"codex app", proto.Launcher{Name: "codex-app", Agent: "codex", Source: proto.SourceCodexApp}, models.EntryClassDiscoveredExternal},
-		// Discovered External: custom shell / PATH wrappers
-		{"custom zshrc wrapper", proto.Launcher{Name: "work", Source: "zshrc"}, models.EntryClassDiscoveredExternal},
-		{"custom path wrapper", proto.Launcher{Name: "cc-gw", Source: "path", BaseURL: "https://gw.example.com"}, models.EntryClassDiscoveredExternal},
-		{"claude wrapper with base url", proto.Launcher{Name: "claude", Source: "zshrc", BaseURL: "https://gw.example.com"}, models.EntryClassDiscoveredExternal},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := models.ClassifyDiscoveredEntry(tc.launcher); got != tc.want {
-				t.Fatalf("classifyDiscoveredEntry(%+v) = %q, want %q", tc.launcher, got, tc.want)
-			}
-		})
-	}
-}
-
 func TestDiscoveredDefaultShieldingAcrossAllFourHooks(t *testing.T) {
 	s, f := discoveredTestService(t)
 	ctx := context.Background()

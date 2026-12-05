@@ -39,7 +39,7 @@ type catalogData struct {
 	gens []catalogGeneration
 }
 
-var ModelCatalog = sync.OnceValue(func() catalogData {
+var modelCatalog = sync.OnceValue(func() catalogData {
 	var doc struct {
 		Models []proto.ProviderModel `json:"models"`
 	}
@@ -103,7 +103,7 @@ func idHas1M(id string) bool {
 // earlier generation of the same family. InheritedFrom is set only then, and the name is left empty.
 func CatalogModel(id string) (proto.ProviderModel, bool) {
 	key := normalizeCatalogID(id)
-	cat := ModelCatalog()
+	cat := modelCatalog()
 	if m, ok := cat.ByID[key]; ok {
 		return m, true
 	}

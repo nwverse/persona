@@ -121,7 +121,7 @@ func parseLink(t string) (res PasteResult, ok bool) {
 	res.Format = "link"
 	if !linkHasKey(obj) { // the usual link: whoever opens it types their own key, no_key would say so needlessly
 		for i := range res.Drafts {
-			res.Drafts[i].Notes = slices.DeleteFunc(res.Drafts[i].Notes, func(n pasteNote) bool { return n.Code == NoteNoKey })
+			res.Drafts[i].Notes = slices.DeleteFunc(res.Drafts[i].Notes, func(n pasteNote) bool { return n.Code == noteNoKey })
 		}
 	}
 	return res, true

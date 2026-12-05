@@ -14,13 +14,6 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-func TestModelTierSpeedSummaryKeepsStandardModel11141(t *testing.T) {
-	got := (models.ModelTier{Launcher: "codex", Model: "standard", Speed: "fast"}).Runs()
-	if !strings.Contains(got, "standard") || !strings.Contains(got, "fast") {
-		t.Fatalf("tier summary dropped a model named standard: %q", got)
-	}
-}
-
 func TestModelTierSpeedSettingRoundTrip11141(t *testing.T) {
 	for _, speed := range []string{"", "standard", "fast", "ultrafast"} {
 		tiers := map[string]models.ModelTier{"standard": speedTier11141(t, models.ModelTier{Launcher: "codex", Model: "gpt-tier"}, speed)}

@@ -34,12 +34,12 @@ import (
 // ExecChannelsKey is execution.channels: []storedChannel, key and headers sealed.
 const ExecChannelsKey = "execution.channels"
 
-// ExecChannelLedgerKey is execution.channels.ledger: []ledgerChannel, the channels of every rollback point.
-const ExecChannelLedgerKey = "execution.channels.ledger"
+// execChannelLedgerKey is execution.channels.ledger: []ledgerChannel, the channels of every rollback point.
+const execChannelLedgerKey = "execution.channels.ledger"
 
-// ExecChannelLedgerLaunchersKey is execution.channels.ledger_launchers: []ledgerLauncher, the launchers a change
+// execChannelLedgerLaunchersKey is execution.channels.ledger_launchers: []ledgerLauncher, the launchers a change
 // replaced, by point.
-const ExecChannelLedgerLaunchersKey = "execution.channels.ledger_launchers"
+const execChannelLedgerLaunchersKey = "execution.channels.ledger_launchers"
 
 // execChannelStateKey is execution.channels.state: execChannelState.
 const execChannelStateKey = "execution.channels.state"
@@ -477,8 +477,8 @@ func (c *Component) RuntimeCaps(ctx context.Context) map[string]proto.RuntimeCap
 	return caps
 }
 
-// PersistedLaunchers is list without the channels' aliases: what launchers.managed keeps.
-func PersistedLaunchers(list []StoredLauncher) []StoredLauncher {
+// persistedLaunchers is list without the channels' aliases: what launchers.managed keeps.
+func persistedLaunchers(list []StoredLauncher) []StoredLauncher {
 	out := make([]StoredLauncher, 0, len(list))
 	for _, l := range list {
 		if l.ChannelAlias == "" {
@@ -599,13 +599,13 @@ func (c *Component) readChannelRecords(ctx context.Context) (execChannelRecords,
 	if err != nil {
 		return r, err
 	}
-	r.owned = PersistedLaunchers(list)
+	r.owned = persistedLaunchers(list)
 	if r.catalog, err = c.ReadChannelCatalog(ctx); err != nil {
 		return r, err
 	}
 	st := c.host.Store()
-	for key, out := range map[string]any{execChannelStateKey: &r.state, ExecChannelLedgerKey: &r.ledger,
-		ExecChannelLedgerLaunchersKey: &r.launched} {
+	for key, out := range map[string]any{execChannelStateKey: &r.state, execChannelLedgerKey: &r.ledger,
+		execChannelLedgerLaunchersKey: &r.launched} {
 		if _, err := st.Setting(ctx, key, out); err != nil {
 			return r, err
 		}
@@ -694,8 +694,8 @@ func (c *Component) storeChannelRecords(ctx context.Context, r execChannelRecord
 	if launched == nil {
 		launched = []ledgerLauncher{}
 	}
-	more := map[string]any{ExecChannelsKey: catalog, execChannelStateKey: r.state, ExecChannelLedgerKey: ledger,
-		ExecChannelLedgerLaunchersKey: launched}
+	more := map[string]any{ExecChannelsKey: catalog, execChannelStateKey: r.state, execChannelLedgerKey: ledger,
+		execChannelLedgerLaunchersKey: launched}
 	if err := c.storeManagedAnd(ctx, WithChannelAliases(r.owned, catalog, c.RuntimeCaps(ctx)), more); err != nil {
 		return err
 	}
@@ -729,7 +729,7 @@ func checkChannel(in proto.ChannelConfig) error {
 	bad := func(field string) error {
 		return i18n.Err("assistant-execution.err_channel_field", i18n.Args{"channel": in.Name, "field": field})
 	}
-	if len(in.Name) > 64 || !ManagedLauncherName.MatchString(in.Name) {
+	if len(in.Name) > 64 || !managedLauncherName.MatchString(in.Name) {
 		return i18n.Err("assistant-execution.err_channel_name", i18n.Args{"name": in.Name})
 	}
 	httpURL := func(raw string) bool {
@@ -763,7 +763,7 @@ func checkChannel(in proto.ChannelConfig) error {
 		return bad("models")
 	case in.ModelPolicy != nil && (!in.ModelPolicy.Mode.Valid() ||
 		in.ModelPolicy.Mode == proto.ModelPolicyFixed && len(in.Models) == 0 && (in.ModelPolicy.Discover == nil || in.ModelPolicy.Discover.Refresh != "save") ||
-		!ValidModelDiscover(in.ModelPolicy.Discover, in.Endpoints)):
+		!validModelDiscover(in.ModelPolicy.Discover, in.Endpoints)):
 		return bad("model_policy")
 	}
 	for i, m := range in.Models {
@@ -818,7 +818,7 @@ func checkChannelRuns(c StoredChannel, r execChannelRecords, caps map[string]pro
 	}
 	seen := map[string]bool{}
 	for _, x := range runs {
-		if !ManagedLauncherName.MatchString(x.Name) || len(x.Name) > 80 || slices.Contains(ReservedLauncherNames, x.Name) ||
+		if !managedLauncherName.MatchString(x.Name) || len(x.Name) > 80 || slices.Contains(ReservedLauncherNames, x.Name) ||
 			proto.IsExternalLauncher(x.Name) || seen[x.Name] {
 			return i18n.Err("assistant-execution.err_channel_field", i18n.Args{"channel": c.Name, "field": "aliases"})
 		}

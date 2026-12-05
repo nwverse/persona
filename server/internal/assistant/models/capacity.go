@@ -110,8 +110,8 @@ func (c *Component) CapacityNote(ctx context.Context, provider string) string {
 	return fmt.Sprintf("no schedulable %s account in the pool right now", provider)
 }
 
-// PoolSuffix renders a saturated-pool note as a detour line's sentence suffix ("; …" or "").
-func PoolSuffix(note string) string {
+// poolSuffix renders a saturated-pool note as a detour line's sentence suffix ("; …" or "").
+func poolSuffix(note string) string {
 	if note == "" {
 		return ""
 	}

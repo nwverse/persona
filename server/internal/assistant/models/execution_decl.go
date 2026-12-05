@@ -227,7 +227,7 @@ func (s *Component) ExecDeclOf(ctx context.Context, computers bool, purpose stri
 			// nothing else starts on it.
 			p := managedProtocol(l.ManagedLauncher, d.Runtimes)
 			sup := proto.ChannelSupply{Name: channel, DisplayName: l.DisplayName, Kind: proto.ChannelManaged,
-				Runtime: runtime, Models: ChannelModels(l.Models, p), Rev: l.SavedRev()}
+				Runtime: runtime, Models: channelModels(l.Models, p), Rev: l.SavedRev()}
 			if p != "" {
 				sup.Endpoints = []proto.WireProtocol{p}
 			}

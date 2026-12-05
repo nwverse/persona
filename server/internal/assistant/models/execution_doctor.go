@@ -33,7 +33,7 @@ func (c *Component) MachineDoctorChecks(ctx context.Context, machine string, lan
 	if _, ok := d.Machines[machine]; !ok {
 		return nil
 	}
-	return []devicewire.DoctorCheck{CheckExecutionChannels(d, machine, picker, lang)}
+	return []devicewire.DoctorCheck{checkExecutionChannels(d, machine, picker, lang)}
 }
 
 // doctorPickerLaunchers returns the launchers the picker offers on machine, asking the node live first and falling
@@ -87,9 +87,9 @@ func firstBlockingReasonText(v ExecVerdict, lang i18n.Lang) string {
 	return ""
 }
 
-// CheckExecutionChannels checks that every selectable non-external launcher offered by the picker on machine has
+// checkExecutionChannels checks that every selectable non-external launcher offered by the picker on machine has
 // a usable channel in the execution declarations d.
-func CheckExecutionChannels(d ExecDecl, machine string, picker []proto.Launcher, lang i18n.Lang) devicewire.DoctorCheck {
+func checkExecutionChannels(d ExecDecl, machine string, picker []proto.Launcher, lang i18n.Lang) devicewire.DoctorCheck {
 	lang = i18n.Resolve(string(lang)).Or(i18n.Default)
 	seen := map[string]bool{}
 	var names []string

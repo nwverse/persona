@@ -17,28 +17,6 @@ import (
 // The startup ID the hub gives a provider added without a preset, and the display name the pickers carry (#5029,
 // docs/integrations/launchers.md "Display names").
 
-func TestLauncherSlug(t *testing.T) {
-	for in, want := range map[string]string{
-		"Team Relay":     "team-relay",
-		"我的中转 站":         "",
-		"智谱 GLM":         "glm",
-		"gw.example.com": "gw-example-com",
-		"1min relay":     "p-1min-relay",
-		"  My -- Relay!": "my-relay",
-		"My_Gateway":     "my_gateway",
-		// Cut to 40 bytes, and the - the cut leaves at the end goes too.
-		"abcdefghij abcdefghij abcdefghij abcdef xyz": "abcdefghij-abcdefghij-abcdefghij-abcdef",
-	} {
-		got := models.LauncherSlug(in)
-		if got != want {
-			t.Errorf("%q: %q, want %q", in, got, want)
-		}
-		if got != "" && (!models.ManagedLauncherName.MatchString(got) || len(got) > 42) {
-			t.Errorf("%q: %q breaks the name rule", in, got)
-		}
-	}
-}
-
 // addCustom is POST /api/v1/launchers without a preset, with a model so the rest of the checks pass.
 func addCustom(t *testing.T, s *Service, fields string) (int, models.LauncherView) {
 	t.Helper()

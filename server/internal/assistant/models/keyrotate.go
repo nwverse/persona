@@ -43,22 +43,22 @@ import (
 // keyRotationWait is how long a start waits for another one's rotation to let its lock go.
 var keyRotationWait = time.Minute
 
-// OldKeyCheckEvery is how often a running manager that kept the old key looks whether it can go.
-var OldKeyCheckEvery = time.Minute
+// oldKeyCheckEvery is how often a running manager that kept the old key looks whether it can go.
+var oldKeyCheckEvery = time.Minute
 
-// OldKeyGrace is how long the old key is kept at least after the rotation: an older manager process still running
+// oldKeyGrace is how long the old key is kept at least after the rotation: an older manager process still running
 // (a hub switching versions) may have no connection open when it is counted, and stops within this.
-var OldKeyGrace = 10 * time.Minute
+var oldKeyGrace = 10 * time.Minute
 
 // resealTimeout bounds a re-seal, which runs on even when the start is stopped meanwhile: a commit is never left half
 // way for want of patience.
 var resealTimeout = 10 * time.Minute
 
-// KeyRotationStep lets a test stop the rotation after a step, as a crash there would.
-var KeyRotationStep = func(step string) error { return nil }
+// keyRotationStep lets a test stop the rotation after a step, as a crash there would.
+var keyRotationStep = func(step string) error { return nil }
 
-// KeyRotationReseal is the rotation's re-seal: tests lose its answer, or fail it, there.
-var KeyRotationReseal = func(ctx context.Context, d *db.DB, fn func(string) (string, db.ResealOutcome, error), expect string, rec *db.SealingKey) (db.ResealReport, error) {
+// keyRotationReseal is the rotation's re-seal: tests lose its answer, or fail it, there.
+var keyRotationReseal = func(ctx context.Context, d *db.DB, fn func(string) (string, db.ResealOutcome, error), expect string, rec *db.SealingKey) (db.ResealReport, error) {
 	return d.ResealSecrets(ctx, fn, expect, rec)
 }
 
@@ -66,15 +66,15 @@ var KeyRotationReseal = func(ctx context.Context, d *db.DB, fn func(string) (str
 // end on the server (it is ended within db.ResealSecrets' idle timeout).
 var commitSettleWait = 3 * time.Minute
 
-// ErrStopped is what keyRotationStep returns in tests that stop the rotation (a crash there).
-var ErrStopped = errors.New("stopped")
+// errStopped is what keyRotationStep returns in tests that stop the rotation (a crash there).
+var errStopped = errors.New("stopped")
 
 // errRotatedElsewhere: another process rotated while this one staged (db.ErrSealingKeyChanged); run goes on from that.
 var errRotatedElsewhere = errors.New("another process rotated the key meanwhile")
 
-// LegacyMailFile is the mail accounts file of old builds, imported once when the mail service starts (internal/modules/mail):
+// legacyMailFile is the mail accounts file of old builds, imported once when the mail service starts (internal/modules/mail):
 // its passwords are sealed with the old key.
-const LegacyMailFile = "mail_accounts.json"
+const legacyMailFile = "mail_accounts.json"
 
 // RotateSecretKey rotates the built-in manager's secret.key, or goes on with a rotation a start before stopped, at
 // its start. home is the data directory, keyPath the key it runs with. pending: the old key is kept for now;
@@ -82,7 +82,7 @@ const LegacyMailFile = "mail_accounts.json"
 // keyRotationWait, or the secrets may be sealed with a key that could not be made secret.key. Anything else that fails
 // is said and leaves the key as it is, for the next start to try again.
 func RotateSecretKey(ctx context.Context, database *db.DB, home, keyPath string, logf func(string, ...any)) (pending bool, err error) {
-	r, ok := NewKeyRotation(ctx, database, home, keyPath, logf)
+	r, ok := newKeyRotation(ctx, database, home, keyPath, logf)
 	if !ok {
 		return false, nil
 	}
@@ -100,12 +100,12 @@ func RotateSecretKey(ctx context.Context, database *db.DB, home, keyPath string,
 // keys it read kept in memory (as the services' boxes keep them, secretkey.NewWithFallback): a value a service read
 // before and writes back afterwards is sealed again within a minute, and once more when the manager stops.
 func KeepDroppingOldKey(ctx context.Context, database *db.DB, home, keyPath string, logf func(string, ...any)) {
-	r, ok := NewKeyRotation(ctx, database, home, keyPath, logf)
+	r, ok := newKeyRotation(ctx, database, home, keyPath, logf)
 	if !ok {
 		return
 	}
 	r.running = true
-	t := time.NewTicker(OldKeyCheckEvery)
+	t := time.NewTicker(oldKeyCheckEvery)
 	defer t.Stop()
 	dropped := false
 	defer func() {
@@ -181,8 +181,8 @@ func (r *keyRotation) ResealRemembered(ctx context.Context) {
 	}
 }
 
-// NewKeyRotation checks it is the manager's own key in a database of its own; ok false (said) when not.
-func NewKeyRotation(ctx context.Context, database *db.DB, home, keyPath string, logf func(string, ...any)) (*keyRotation, bool) {
+// newKeyRotation checks it is the manager's own key in a database of its own; ok false (said) when not.
+func newKeyRotation(ctx context.Context, database *db.DB, home, keyPath string, logf func(string, ...any)) (*keyRotation, bool) {
 	own := filepath.Join(managerconf.DefaultDir(home), managerconf.SecretKey)
 	if filepath.Clean(keyPath) != own || sameFile(keyPath, filepath.Join(home, managerconf.SecretKey)) {
 		logf("secret.key: %s is not the manager's own (%s): not rotating it", keyPath, own)
@@ -195,7 +195,7 @@ func NewKeyRotation(ctx context.Context, database *db.DB, home, keyPath string, 
 		logf("secret.key: not rotating it: %v", err)
 		return nil, false
 	}
-	grace := OldKeyGrace
+	grace := oldKeyGrace
 	if v := identity.Getenv("_PERSONA_OLD_KEY_GRACE"); v != "" { // e2e tests
 		if d, err := time.ParseDuration(v); err == nil {
 			grace = d
@@ -346,7 +346,7 @@ func (r *keyRotation) Run(ctx context.Context) (pending bool, err error) {
 // it runs with the key it has. An error stops the start.
 func (r *keyRotation) rotate(ctx context.Context, cur []byte, prev [][]byte) (next []byte, done bool, err error) {
 	next, nextPath, err := r.stage(cur, prev)
-	if errors.Is(err, ErrStopped) {
+	if errors.Is(err, errStopped) {
 		return nil, false, nil
 	}
 	if err != nil {
@@ -358,7 +358,7 @@ func (r *keyRotation) rotate(ctx context.Context, cur []byte, prev [][]byte) (ne
 	}
 	fp := secretkey.Fingerprint(next)
 	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), resealTimeout)
-	rep, err := KeyRotationReseal(rctx, r.db, resealWith(next, append([][]byte{cur}, prev...)), "",
+	rep, err := keyRotationReseal(rctx, r.db, resealWith(next, append([][]byte{cur}, prev...)), "",
 		&db.SealingKey{Fingerprint: fp, Previous: secretkey.Fingerprint(cur)})
 	cancel()
 	if err != nil {
@@ -388,13 +388,13 @@ func (r *keyRotation) rotate(ctx context.Context, cur []byte, prev [][]byte) (ne
 		}
 		r.say("secret.key: the re-seal's answer was lost (%v), but it was committed: going on", err)
 	}
-	if KeyRotationStep("resealed") != nil {
+	if keyRotationStep("resealed") != nil {
 		return nil, false, nil
 	}
 	if err := r.swap(nextPath, fp); err != nil {
 		return nil, false, err
 	}
-	if KeyRotationStep("swapped") != nil {
+	if keyRotationStep("swapped") != nil {
 		return nil, false, nil
 	}
 	r.logf("secret.key: rotated to a key of its own (%s); %d secrets sealed again%s", shortFP(fp), rep.Resealed, unreadable(rep))
@@ -429,7 +429,7 @@ func (r *keyRotation) stage(cur []byte, prev [][]byte) (next []byte, nextPath st
 			return nil, "", err
 		}
 	}
-	if err := KeyRotationStep("kept"); err != nil {
+	if err := keyRotationStep("kept"); err != nil {
 		return nil, "", err
 	}
 	if next, err = secretkey.Fresh(); err != nil {
@@ -439,7 +439,7 @@ func (r *keyRotation) stage(cur []byte, prev [][]byte) (next []byte, nextPath st
 	if err := secretkey.WriteKeys(nextPath, next); err != nil {
 		return nil, nextPath, err
 	}
-	if err := KeyRotationStep("staged"); err != nil {
+	if err := keyRotationStep("staged"); err != nil {
 		return nil, nextPath, err
 	}
 	return next, nextPath, nil
@@ -474,8 +474,8 @@ func (r *keyRotation) keepWhy(ctx context.Context, rec *db.SealingKey) string {
 	case others > 0:
 		return fmt.Sprintf("while another manager process uses its database (%d connections; one started before may still seal with it)", others)
 	}
-	if _, err := os.Lstat(filepath.Join(r.home, LegacyMailFile)); err == nil {
-		return fmt.Sprintf("until %s is imported (its passwords are sealed with it)", LegacyMailFile)
+	if _, err := os.Lstat(filepath.Join(r.home, legacyMailFile)); err == nil {
+		return fmt.Sprintf("until %s is imported (its passwords are sealed with it)", legacyMailFile)
 	}
 	return ""
 }
@@ -483,7 +483,7 @@ func (r *keyRotation) keepWhy(ctx context.Context, rec *db.SealingKey) string {
 // dropPrevious deletes secret.key.prev and records it. pending: it stays (said).
 func (r *keyRotation) dropPrevious(ctx context.Context) (pending bool, err error) {
 	prevPath := secretkey.PrevPath(r.path)
-	if err := KeyRotationStep("drop"); err != nil {
+	if err := keyRotationStep("drop"); err != nil {
 		return true, nil
 	}
 	if err := os.Remove(prevPath); err != nil && !errors.Is(err, os.ErrNotExist) {

@@ -730,13 +730,13 @@ func (r LauncherHealth) LimitReset() (time.Time, bool) {
 	return *r.ResetsAt, true
 }
 
-// LimitFamilies are the model families r's usage limit holds for; a record from before limit_models has them in its
+// limitFamilies are the model families r's usage limit holds for; a record from before limit_models has them in its
 // error's words.
 func (r LauncherHealth) LimitFamilies() []string {
 	if len(r.LimitModels) > 0 {
 		return r.LimitModels
 	}
-	return LimitFamilies(r.Error)
+	return limitFamilies(r.Error)
 }
 
 // limitResets are the known resets of r's limitModels, a copy. A record without limit_resets has its known resets_at

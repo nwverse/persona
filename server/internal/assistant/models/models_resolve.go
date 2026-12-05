@@ -354,7 +354,7 @@ func (s *Component) ApiConfig(ctx context.Context, b assistantwire.ModelBinding)
 					if err != nil {
 						return c, i18n.Err("assistant-models_probe.err_open_headers")
 					}
-					if err := CheckHeaders(headers); err != nil {
+					if err := checkHeaders(headers); err != nil {
 						return c, err
 					}
 					if l.Kind != "api" && !l.CustomHeadersSupported() {

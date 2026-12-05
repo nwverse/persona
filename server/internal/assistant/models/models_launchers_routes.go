@@ -38,7 +38,7 @@ func (c *Component) LauncherRoutes() {
 		if r.Header.Get(assistantwire.RoleHeader) == roleExtension {
 			// The named launchers.read scope's redacted selector view; "sync" names machines, shells and rc files, so
 			// it stays with full credentials (extwire/launchers_scopes.go).
-			apierr.WriteJSON(w, map[string]any{"launchers": LaunchersForExtension(views)})
+			apierr.WriteJSON(w, map[string]any{"launchers": launchersForExtension(views)})
 			return
 		}
 		apierr.WriteJSON(w, map[string]any{"launchers": views, "sync": launcherSyncList(zshrc)})
@@ -151,7 +151,7 @@ func (c *Component) LauncherRoutes() {
 			}
 			var n int
 			if in.Preset != "" {
-				in.Name, n = LauncherNameFor(in.Preset, taken)
+				in.Name, n = launcherNameFor(in.Preset, taken)
 				if display == "" {
 					d := c.presetDisplayName(ctx, in.Preset, n)
 					in.DisplayName = &d

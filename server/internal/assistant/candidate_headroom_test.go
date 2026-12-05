@@ -97,26 +97,6 @@ func TestHeadroomPace(t *testing.T) {
 	}
 }
 
-func TestUsageWindowMinutes(t *testing.T) {
-	for _, c := range []struct {
-		w    proto.UsageWindow
-		want int
-	}{
-		{proto.UsageWindow{Label: "5h"}, 300},
-		{proto.UsageWindow{Label: "7d", WindowMinutes: 1}, 10080},
-		{proto.UsageWindow{Label: "45m"}, 45},
-		{proto.UsageWindow{Label: "weekly", WindowMinutes: 10080}, 10080},
-		{proto.UsageWindow{}, 0},
-	} {
-		if got := models.UsageWindowMinutes(c.w); got != c.want {
-			t.Errorf("%+v: %d, want %d", c.w, got, c.want)
-		}
-	}
-	if models.PaceFor(300) != models.PaceShort || models.PaceFor(10080) != models.PaceLong || models.PaceFor(60) != models.PaceShort {
-		t.Fatal("pace parameters by window length")
-	}
-}
-
 func TestUsageAccountsComeFromTheDevices(t *testing.T) {
 	now := time.Date(2026, 11, 24, 12, 0, 0, 0, time.UTC)
 	devs := &fleetDevs{accounts: []proto.UsageAccount{{ID: "a", Provider: "codex", Windows: []proto.UsageWindow{paceAt(now, "5h", 300, time.Hour, 0, "")}}}}

@@ -1127,13 +1127,6 @@ func TestExternalHotInventoryAndOrdinaryListsDoNotRefresh(t *testing.T) {
 	}
 }
 
-func TestExternalUnavailableCodesAreSanitized(t *testing.T) {
-	for _, suffix := range []string{"config_conflict", "credentials_missing", "runtime_unsupported", "platform_unsupported", "revision_mismatch", "timeout"} {
-		requireExternalError(t, models.ExternalUnavailableError("adapter_"+suffix), suffix)
-	}
-	requireExternalError(t, models.ExternalUnavailableError("private diagnostic: https://example.invalid/token"), "target_not_found")
-}
-
 func TestExternalFailureDoesNotTriggerHealthChecks(t *testing.T) {
 	s, f, l := externalPickFixture(t)
 	s.models().RecordStartFailure(t.Context(), "server", l.Name, errors.New("adapter_config_conflict"))

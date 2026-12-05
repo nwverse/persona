@@ -68,7 +68,7 @@ func TestParseLinkSharedCases(t *testing.T) {
 	for _, c := range fixture.Links {
 		t.Run(c.Name, func(t *testing.T) {
 			want := linkCase{Format: c.Format, Drafts: c.Drafts, Notes: c.Notes}
-			got := linkCaseOf(ParsePaste(c.Text), want)
+			got := linkCaseOf(parsePaste(c.Text), want)
 			gj, _ := json.Marshal(got)
 			wj, _ := json.Marshal(want)
 			if string(gj) != string(wj) {
@@ -115,18 +115,18 @@ func TestParseLinkSizes(t *testing.T) {
 	if len(data) != most {
 		t.Fatalf("data of %d characters", len(data))
 	}
-	if res := ParsePaste("cindy://" + cindyHead + data); res.Format != "link" || len(res.Drafts) != 1 {
+	if res := parsePaste("cindy://" + cindyHead + data); res.Format != "link" || len(res.Drafts) != 1 {
 		t.Fatalf("a link of %d bytes: %+v", linkMost, res)
 	}
 	tooLong := `[{"code":"link_too_long"}]`
-	if res := ParsePaste("cindy://" + cindyHead + data + "A"); linkNotes(res) != tooLong || len(res.Drafts) != 0 {
+	if res := parsePaste("cindy://" + cindyHead + data + "A"); linkNotes(res) != tooLong || len(res.Drafts) != 0 {
 		t.Fatalf("a link of %d bytes: %+v", linkMost+1, res)
 	}
 	frag := "import=" + strings.Repeat("A", linkMost+1-len("import="))
-	if res := ParsePaste("https://persona.example.invalid/settings#" + frag); linkNotes(res) != tooLong {
+	if res := parsePaste("https://persona.example.invalid/settings#" + frag); linkNotes(res) != tooLong {
 		t.Fatalf("a fragment of %d bytes: %+v", len(frag), res)
 	}
-	if res := ParsePaste("https://persona.example.invalid/settings#" + frag[:linkMost]); linkNotes(res) != `[{"code":"link_invalid"}]` {
+	if res := parsePaste("https://persona.example.invalid/settings#" + frag[:linkMost]); linkNotes(res) != `[{"code":"link_invalid"}]` {
 		t.Fatalf("a fragment of %d bytes of no JSON: %+v", linkMost, res)
 	}
 	for n, want := range map[int]string{linkJSONMost: "", linkJSONMost + 1: noteLinkTooLong} {
@@ -163,7 +163,7 @@ func TestParseLinkNamesNoValue(t *testing.T) {
 		"cindy://provider/import?v=1&data=" + base64.RawURLEncoding.EncodeToString([]byte(`["`+s+`"]`)),
 	}
 	for i, link := range links {
-		res := ParsePaste(link)
+		res := parsePaste(link)
 		b, _ := json.Marshal(res)
 		if res.Format != "link" || len(res.Drafts) != 0 || len(res.Notes) != 1 || strings.Contains(string(b), s) ||
 			strings.Contains(string(b), "example.invalid") || strings.Contains(string(b), "://") {
@@ -250,7 +250,7 @@ func TestParseLinkRules(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			res := ParsePaste(webLink(c.payload))
+			res := parsePaste(webLink(c.payload))
 			if res.Format != "link" || linkNotes(res) != c.notes {
 				b, _ := json.Marshal(res)
 				t.Fatalf("got %s, want notes %s", b, c.notes)
@@ -265,7 +265,7 @@ func TestParseLinkKeyNotes(t *testing.T) {
 		linkTestPayload: `null`,
 		`{"kind":"custom","name":"Example","auth":{"method":"apiKey","apiKey":"FAKE KEY"},"endpoints":[` + linkTestEndpoint + `]}`: `[{"code":"no_key"}]`,
 	} {
-		res := ParsePaste(webLink(payload))
+		res := parsePaste(webLink(payload))
 		if len(res.Drafts) != 1 || res.Drafts[0].Provider.APIKey != "" {
 			t.Fatalf("%s: %+v", payload, res)
 		}
@@ -297,12 +297,12 @@ func TestParseLinkRecognized(t *testing.T) {
 		"Here it is: cindy://provider/import?v=1&data=" + data:         false,
 		"https://persona.example.invalid/settings and #import=" + data: false,
 	} {
-		if res := ParsePaste(text); (res.Format == "link") != link {
+		if res := parsePaste(text); (res.Format == "link") != link {
 			t.Errorf("%.60s…: format %q", text, res.Format)
 		}
 	}
 	for _, text := range broken {
-		if res := ParsePaste(text); res.Format != "link" || len(res.Drafts) != 0 || linkNotes(res) != `[{"code":"link_invalid"}]` {
+		if res := parsePaste(text); res.Format != "link" || len(res.Drafts) != 0 || linkNotes(res) != `[{"code":"link_invalid"}]` {
 			t.Errorf("%.60s…: %s %s", text, res.Format, linkNotes(res))
 		}
 	}
@@ -312,7 +312,7 @@ func TestParseLinkRecognized(t *testing.T) {
 // as cindy://, in any case, and a refused persona link carries the same note as cindy's.
 func TestParseLinkPersonaScheme(t *testing.T) {
 	data := base64.RawURLEncoding.EncodeToString([]byte(linkTestPayload))
-	cindy := ParsePaste("cindy://provider/import?v=1&data=" + data)
+	cindy := parsePaste("cindy://provider/import?v=1&data=" + data)
 	if len(cindy.Drafts) == 0 {
 		t.Fatalf("the cindy link gives no draft: %+v", cindy)
 	}
@@ -321,13 +321,13 @@ func TestParseLinkPersonaScheme(t *testing.T) {
 		"persona://provider/import?v=1&data=" + data,
 		"PERSONA://provider/import?v=1&data=" + data,
 	} {
-		res := ParsePaste(text)
+		res := parsePaste(text)
 		pj, _ := json.Marshal(res.Drafts)
 		if res.Format != "link" || string(pj) != string(cj) {
 			t.Errorf("%.45s…: format %q, drafts %s, want the cindy link's %s", text, res.Format, pj, cj)
 		}
 	}
-	if res := ParsePaste("persona://provider/import?v=2&data=" + data); linkNotes(res) != `[{"code":"link_version","name":"2"}]` {
+	if res := parsePaste("persona://provider/import?v=2&data=" + data); linkNotes(res) != `[{"code":"link_version","name":"2"}]` {
 		t.Errorf("a bad persona version: %s", linkNotes(res))
 	}
 }
@@ -337,13 +337,13 @@ func TestParseCindyRequestPath(t *testing.T) {
 	payload := `{"kind":"custom","name":"Example","auth":{"method":"apiKey","apiKey":"FAKE-KEY"},"endpoints":[` +
 		`{"protocol":"openai-chat","baseUrl":"https://example.invalid/v1","requestPath":"/secret-path/chat"}]}`
 	for _, text := range []string{payload, webLink(payload)} {
-		res := ParsePaste(text)
+		res := parsePaste(text)
 		b, _ := json.Marshal(res)
 		if len(res.Drafts) != 1 || !slices.Contains(res.Drafts[0].Notes, pasteNote{Code: noteCindyPath}) || strings.Contains(string(b), "secret-path") {
 			t.Fatalf("%s", b)
 		}
 	}
-	if res := ParsePaste(strings.Replace(payload, "/secret-path/chat", " ", 1)); len(res.Drafts) != 1 || res.Drafts[0].Notes != nil {
+	if res := parsePaste(strings.Replace(payload, "/secret-path/chat", " ", 1)); len(res.Drafts) != 1 || res.Drafts[0].Notes != nil {
 		t.Fatalf("a blank request path is none: %+v", res.Drafts)
 	}
 }

@@ -1,6 +1,4 @@
-//go:build !assistant_shard || assistant_models
-
-package assistant
+package models
 
 import (
 	"context"
@@ -14,7 +12,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/secretkey"
 )
@@ -104,13 +101,13 @@ func (p *pgProxy) serve(c net.Conn) {
 			mute.Store(true)
 			if p.late {
 				c.Close()                          // the client sees its connection go
-				time.Sleep(500 * time.Millisecond) // while its COMMIT is still on its way
+				time.Sleep(500 * time.Millisecond) // sleep-ok: while its COMMIT is still on its way; moved unchanged from keyrotate_proxy_test.go (#23574)
 			}
 			_, _ = s.Write(msg)
 			if !p.late {
 				c.Close() // the COMMIT went through; its answer never comes back
 			}
-			time.Sleep(500 * time.Millisecond) // the server finishes it before this side closes
+			time.Sleep(500 * time.Millisecond) // sleep-ok: the server finishes it before this side closes; moved unchanged from keyrotate_proxy_test.go (#23574)
 			return
 		}
 		if _, err := s.Write(msg); err != nil {
@@ -141,7 +138,7 @@ func TestACommitWhoseConnectionBreaks(t *testing.T) {
 			}
 			defer via.Close()
 			p.armed.Store(true)
-			_, err = models.RotateSecretKey(context.Background(), via, r.home, r.key, r.logf)
+			_, err = RotateSecretKey(context.Background(), via, r.home, r.key, r.logf)
 			if !p.hit.Load() {
 				t.Fatalf("the proxy saw no COMMIT (%v): %v", err, r.logs)
 			}
@@ -155,7 +152,7 @@ func TestACommitWhoseConnectionBreaks(t *testing.T) {
 				}
 			}
 			via.Close()
-			for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(100 * time.Millisecond) {
+			for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(100 * time.Millisecond) { // sleep-ok: poll interval of a deadline loop; moved unchanged from keyrotate_proxy_test.go (#23574)
 				if n, err := r.d.OtherManagers(context.Background()); err == nil && n == 0 {
 					break // the rotating process's connections have left the server
 				}

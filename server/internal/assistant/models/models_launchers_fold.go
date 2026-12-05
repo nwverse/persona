@@ -27,7 +27,7 @@ const standardContextWindow = 200000
 // otherwise), so they stay rows of their own.
 var UnfoldedAliases = []string{"opusplan"}
 
-// FoldModels is a launcher's /model list (in its order) with the rows that run the same model with the same context
+// foldModels is a launcher's /model list (in its order) with the rows that run the same model with the same context
 // window on it folded into one row, at its first member's place. The Default row stays as it is: it sends no model and
 // follows the launcher's configuration. The folded row's ID is the concrete model when concrete (a Persona-managed
 // provider whose gateway is not Anthropic's API: a pick then sends a model ID the gateway serves, not a tier alias),
@@ -35,7 +35,7 @@ var UnfoldedAliases = []string{"opusplan"}
 // has any. Every other spelling of its members (IDs and what they resolve to) is in Aliases, and still picks it
 // (listsModel, launcherModelSet). declared: the context windows the provider gives its models (none for a launcher
 // Persona does not manage). Rows are never folded across routes ("kiro/x" and "x" are different IDs) or windows.
-func FoldModels(models []proto.AgentModel, concrete bool, declared []proto.ProviderModel) []proto.AgentModel {
+func foldModels(models []proto.AgentModel, concrete bool, declared []proto.ProviderModel) []proto.AgentModel {
 	members := map[string][]int{}
 	var order []string
 	twins := datedTwins(models)
@@ -206,10 +206,10 @@ func foldedRow(models []proto.AgentModel, at []int, concrete bool, twins map[str
 	return row
 }
 
-// RouteNames tells apart the rows of one list that still read the same after foldModels: one whose ID goes through a
+// routeNames tells apart the rows of one list that still read the same after foldModels: one whose ID goes through a
 // route of the gateway ("kiro/claude-opus-5-5", the text before its "/") says that route after its name ("Opus 5.5
 // (kiro)"); the one without a route keeps the plain name. The Default row is left as it is.
-func RouteNames(models []proto.AgentModel, lang i18n.Lang) {
+func routeNames(models []proto.AgentModel, lang i18n.Lang) {
 	names := map[string]map[string]bool{}
 	for _, m := range models {
 		if m.Default {
@@ -299,21 +299,21 @@ func (c *Component) oneRowPerModel(ctx context.Context, name string, res proto.L
 		declared = l.Models
 		concrete = !proto.AnthropicAPI(c.effectiveBaseURL(l))
 	}
-	res.Models = FoldModels(res.Models, concrete, declared)
+	res.Models = foldModels(res.Models, concrete, declared)
 	if res.Agent != "agy" { // Antigravity picks its effort variants itself (node agyEffortModel)
-		res.Models = FoldEffortVariants(res.Models, declared)
+		res.Models = foldEffortVariants(res.Models, declared)
 	}
-	RouteNames(res.Models, c.RequestCtxLang(ctx))
+	routeNames(res.Models, c.RequestCtxLang(ctx))
 	return res
 }
 
-// FoldEffortVariants is models with the ids that are a declared model at a thinking level (effortVariants over the
+// foldEffortVariants is models with the ids that are a declared model at a thinking level (effortVariants over the
 // provider's declared ids: the channel takes the effort as the id's suffix, as the hub judges it) folded into that
 // model's one row, at the first one's place: the efforts they stand for added to its efforts, each id in its Aliases
 // and its EffortModels. A model only its variants name gets a row of its own (the variant's windows, its name without
 // the level). The picker then offers the model once and its efforts beside it, and a pick sends the base id and the
 // effort, which the hub turns into the suffixed id (withExecTurn, withBindingTurn).
-func FoldEffortVariants(models []proto.AgentModel, declared []proto.ProviderModel) []proto.AgentModel {
+func foldEffortVariants(models []proto.AgentModel, declared []proto.ProviderModel) []proto.AgentModel {
 	if len(declared) == 0 || len(models) < 2 {
 		return models
 	}

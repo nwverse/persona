@@ -461,10 +461,10 @@ func readModelProbeMessages(body io.Reader, out *modelProbeResult, text *strings
 		return fmt.Errorf("decode Messages response: %w", err)
 	}
 	if response.Type == "error" {
-		return fmt.Errorf("Messages response error: %s", GatewayMessage(raw))
+		return fmt.Errorf("Messages response error: %s", gatewayMessage(raw))
 	}
 	if rawError := bytes.TrimSpace(response.Error); len(rawError) > 0 && !bytes.Equal(rawError, []byte("null")) {
-		return fmt.Errorf("Messages response error: %s", GatewayMessage(raw))
+		return fmt.Errorf("Messages response error: %s", gatewayMessage(raw))
 	}
 	if response.StopReason == "refusal" {
 		return errors.New("Messages response stopped at refusal")
@@ -512,7 +512,7 @@ func readModelProbeChat(body io.Reader, out *modelProbeResult, text *strings.Bui
 		}
 		rawError := bytes.TrimSpace(event.Error)
 		if len(rawError) > 0 && !bytes.Equal(rawError, []byte("null")) || string(event.Type) == `"error"` {
-			eventErr = fmt.Errorf("Chat stream error: %s", GatewayMessage([]byte(data)))
+			eventErr = fmt.Errorf("Chat stream error: %s", gatewayMessage([]byte(data)))
 			return true
 		}
 		if usage := modelProbeUsage(event.Usage, redact); usage != nil {

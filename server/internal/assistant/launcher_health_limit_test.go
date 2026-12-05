@@ -42,28 +42,6 @@ func checkedCount(f *fakeHub, key string) int {
 	return n
 }
 
-// A subscription's usage limit is its own class whatever comes before its words; a gateway's 429, rate limit or quota
-// keeps the class it had.
-func TestLauncherHealthClassifiesUsageLimits(t *testing.T) {
-	for text, want := range map[string]string{
-		"You've hit your session limit · resets 4:20pm (Asia/Shanghai)":                              models.ErrKindUsageLimit,
-		"Error: You've hit your weekly limit · resets Sep 28, 4pm (America/New_York)":                models.ErrKindUsageLimit,
-		"You've hit your limit · resets 9am (UTC)":                                                   models.ErrKindUsageLimit,
-		"Claude AI usage limit reached|1790000000":                                                   models.ErrKindUsageLimit,
-		"ERROR: You've hit your usage limit. Upgrade to Pro (<url>) or try again at 3:05 PM.":        models.ErrKindUsageLimit,
-		`stream error: {"codex_error_info":"usage_limit_exceeded"}`:                                  models.ErrKindUsageLimit,
-		`turn/completed: {"codexErrorInfo":"usageLimitExceeded"}`:                                    models.ErrKindUsageLimit,
-		"API Error: Request rejected (429) · quota reached":                                          models.ErrKindOther,
-		`API Error: 429 {"type":"error","error":{"type":"rate_limit_error","message":"rate limit"}}`: models.ErrKindOther,
-		`API Error: 403 {"error":"monthly quota exceeded"}`:                                          models.ErrKindAuth,
-		"You've hit your stride, nice work":                                                          models.ErrKindOther,
-	} {
-		if got := models.ClassifyLauncherError(text); got != want {
-			t.Errorf("%q: %s, want %s", text, got, want)
-		}
-	}
-}
-
 // Unusable until a known reset, however long ago it was recorded, and no longer after it; one too far off is misread
 // and counts as no reset, like a limit whose words name no time zone (Codex's): the usual healthStale.
 func TestLauncherHealthUsageLimitUnusableUntilTheReset(t *testing.T) {

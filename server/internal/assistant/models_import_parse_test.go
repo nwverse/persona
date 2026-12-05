@@ -5,10 +5,8 @@ package assistant
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"net/http/httptest"
 	"reflect"
-	"slices"
 	"strings"
 	"testing"
 
@@ -22,138 +20,6 @@ const (
 	pasteKeyA = "sk-example-paste-a"
 	pasteKeyB = "sk-example-paste-b"
 )
-
-// Nothing of the text but the key comes back: each case's secret is in no part of the answer, and the answer says
-// what was left out (the fragments).
-func TestParsePasteLeavesSecretsOut(t *testing.T) {
-	const gw = "export ANTHROPIC_BASE_URL=https://gw.example.com\nexport ANTHROPIC_AUTH_TOKEN=" + pasteKeyA + "\n"
-	const curl = "curl https://gw.example.com/v1/messages -H 'x-api-key: " + pasteKeyA + "' "
-	cindy := func(endpoint string) string {
-		return `{"kind": "custom", "name": "Ex", "auth": {"apiKey": "` + pasteKeyA + `"}, "endpoints": [` + endpoint + `]}`
-	}
-	const s = "sk-example-hidden"
-	cases := []struct {
-		name, text string
-		want       []string // fragments of the answer
-	}{
-		// A header with a line break, a backslash or a $ in its value is unsafe (with a Bearer one in it, a credential);
-		// one whose name is no plain token is not even named.
-		{"cindy header value with a line break", cindy(`{"protocol": "anthropic-messages", "baseUrl": "https://gw.example.com",
-			"headers": {"X-Org": "a\nAuthorization: Bearer ` + s + `", "X-Note": "a\nX-Other: ` + s + `", "X-Team": "blue"}}`),
-			[]string{`"headers":"X-Team: blue"`, `{"name":"X-Note","reason":"unsafe"}`, `{"name":"X-Org","reason":"credential"}`}},
-		{"cindy header name with a line break", cindy(`{"protocol": "anthropic-messages", "baseUrl": "https://gw.example.com",
-			"headers": {"X-Org: a\nAuthorization": "Bearer ` + s + `", "X Org": "` + s + `"}}`),
-			[]string{`"notes":[{"code":"header_unreadable"}]`}},
-		{"curl header names that are no token", curl + `-H 'X Api Key: ` + s + `' -H '$X-Org: a\nAuthorization: Bearer ` + s + `' -H 'x.api.key: ` + s + `'`,
-			[]string{`{"code":"header_unreadable"}`}},
-		// ANSI-C quoting ($'…') is not read at all (shellcmd fails closed on it since #17598): the command makes no draft.
-		{"curl with ANSI-C quoting", curl + `-H $'X-Org: a\nAuthorization: Bearer ` + s + `'`,
-			[]string{`"drafts":[]`, `"notes":[{"code":"unrecognized"}]`}},
-		{"curl header over two lines", curl + "-H 'X-Org: a\nAuthorization: Bearer " + s + "' -H 'X-Note: a\nX-Other: " + s + "'",
-			[]string{`{"name":"X-Org","reason":"credential"}`, `{"name":"X-Note","reason":"unsafe"}`}},
-		{"a literal backslash-n or a $ in ANTHROPIC_CUSTOM_HEADERS", gw + `export ANTHROPIC_CUSTOM_HEADERS="X-Org: a\nX-Other: ` + s + `"` + "\n" +
-			"claude\nexport ANTHROPIC_CUSTOM_HEADERS='X-Team: $" + s + "'\nclaude\n",
-			[]string{`{"name":"X-Org","reason":"unsafe"}`, `{"name":"X-Team","reason":"unsafe"}`}},
-		// --opt=value names only the option.
-		{"curl --opt=value", curl + "--header=Authorization:Bearer-" + s + " --user=me:" + s + " --oauth2-bearer=" + s + " --data-urlencode=key=" + s,
-			[]string{`{"code":"curl_option","name":"--header"}`, `{"code":"curl_option","name":"--user"}`,
-				`{"code":"curl_option","name":"--oauth2-bearer"}`, `{"code":"curl_option","name":"--data-urlencode"}`}},
-		// Header names that hold a secret's word, however they are written.
-		{"credential header names", curl + "-H 'XApiKey: " + s + "' -H 'X-AccessToken: " + s + "' -H 'X-Authentication: " + s +
-			"' -H 'Authorisation: Bearer " + s + "' -H 'X-Session: " + s + "'",
-			[]string{`{"name":"XApiKey","reason":"credential"}`, `{"name":"X-AccessToken","reason":"credential"}`,
-				`{"name":"X-Authentication","reason":"credential"}`, `{"name":"Authorisation","reason":"credential"}`,
-				`{"name":"X-Session","reason":"credential"}`}},
-		{"cindy camelCase header names", cindy(`{"protocol": "anthropic-messages", "baseUrl": "https://gw.example.com",
-			"headers": {"accessToken": "` + s + `", "authToken": "` + s + `"}}`),
-			[]string{`{"name":"accessToken","reason":"credential"}`, `{"name":"authToken","reason":"credential"}`}},
-		// Arguments that may hold a secret or a setting's text: none kept.
-		{"args with a setting's JSON", `alias kimi='ANTHROPIC_BASE_URL=https://gw.example.com claude --settings "{\"env\":{\"OTHER\":\"` + s + `\"}}"'`,
-			[]string{`{"code":"args_left_out"}`}},
-		{"args with a key", gw + "claude --api-key " + s + " --mcp-config '{\"headers\":{\"Authorization\":\"Bearer " + s + "\"}}'",
-			[]string{`{"code":"args_left_out"}`}},
-		{"args with =", gw + "claude --append=" + s, []string{`{"code":"args_left_out"}`}},
-		{"args after a flag named like a key", gw + "claude --gateway-key " + s, []string{`{"code":"args_left_out"}`}},
-		// An address with a query or fragment makes no draft; a proxy with one is left out.
-		{"shell address with a query", "alias q='ANTHROPIC_BASE_URL=https://gw.example.com/?key=" + s + " claude'\n" +
-			"export ANTHROPIC_BASE_URL='https://gw.example.com/#" + s + "'\nclaude\n",
-			[]string{`{"code":"url_query","name":"q"}`, `{"code":"url_query","line":3}`}},
-		{"settings address with a query", `{"env": {"ANTHROPIC_BASE_URL": "https://gw.example.com/?key=` + s + `"}}`,
-			[]string{`"notes":[{"code":"url_query"}]`}},
-		{"cindy address with a query", cindy(`{"protocol": "openai-chat", "baseUrl": "https://gw.example.com/v1?key=` + s + `#` + s + `"}`),
-			[]string{`"drafts":[]`, `{"code":"url_query","name":"Ex"}`}},
-		{"proxy with a query", gw + "export HTTPS_PROXY='http://proxy.example.com:8080/?token=" + s + "' HTTP_PROXY=http://plain.example.com:1\n",
-			[]string{`{"name":"HTTPS_PROXY","reason":"credential"}`, `"auth":"bearer","api_key":"` + pasteKeyA + `"}`}},
-		{"curl proxy with a query", curl + "-x 'http://proxy.example.com:1/?token=" + s + "'", []string{`{"code":"curl_option","name":"-x"}`}},
-		// Variables named like secrets, beyond the import's words.
-		{"variable names", gw + "export GITHUB_PAT=" + s + " OPENAIKEY=" + s + " ACCESSTOKEN=" + s + " RELAY_AUTH=" + s + " X_AUTHORIZATION=" + s +
-			" DB_PASS=" + s + " JWT=" + s + " BEARER=" + s + " SESSIONID=" + s + " ANTHROPIC_APIKEY2=" + s + " MY_PWD=" + s +
-			" CLAUDE_CODE_MAX_OUTPUT_TOKENS=64000\n",
-			[]string{`"env":"CLAUDE_CODE_MAX_OUTPUT_TOKENS=64000"`, `{"name":"ACCESSTOKEN","reason":"credential"}`,
-				`{"name":"ANTHROPIC_APIKEY2","reason":"credential"}`, `{"name":"BEARER","reason":"credential"}`,
-				`{"name":"DB_PASS","reason":"credential"}`, `{"name":"GITHUB_PAT","reason":"credential"}`,
-				`{"name":"JWT","reason":"credential"}`, `{"name":"MY_PWD","reason":"credential"}`,
-				`{"name":"OPENAIKEY","reason":"credential"}`, `{"name":"RELAY_AUTH","reason":"credential"}`,
-				`{"name":"SESSIONID","reason":"credential"}`, `{"name":"X_AUTHORIZATION","reason":"credential"}`}},
-		// Values shaped like a secret, whatever they are named, and variables of headers.
-		{"variable values", gw + "export OPENROUTER=" + s + " GH=ghp_" + s + " RELAY=\"Bearer " + s + "\" OTEL_EXPORTER_OTLP_HEADERS='x-honeycomb-team=" + s +
-			"' NOTE=plain\n",
-			[]string{`"env":"NOTE=plain"`, `{"name":"GH","reason":"credential"}`, `{"name":"OPENROUTER","reason":"credential"}`,
-				`{"name":"OTEL_EXPORTER_OTLP_HEADERS","reason":"credential"}`, `{"name":"RELAY","reason":"credential"}`}},
-		{"header names and values", gw + "export ANTHROPIC_CUSTOM_HEADERS='X-Pwd: v" + s + "\nX-Hmac: v" + s + "\nX-Sig: v" + s + "\nX-Access: v" + s +
-			"\nX-Sid: v" + s + "\nX-Otp: v" + s + "\nX-Api: v" + s + "\nX-Org: bearer " + s + "\nX-Ref: " + s + "\nX-Org-Id: org-1\nX-Title: My App'\n",
-			[]string{`"headers":"X-Org-Id: org-1\nX-Title: My App"`, `{"name":"X-Pwd","reason":"credential"}`, `{"name":"X-Hmac","reason":"credential"}`,
-				`{"name":"X-Sig","reason":"credential"}`, `{"name":"X-Access","reason":"credential"}`, `{"name":"X-Sid","reason":"credential"}`,
-				`{"name":"X-Otp","reason":"credential"}`, `{"name":"X-Api","reason":"credential"}`, `{"name":"X-Org","reason":"credential"}`,
-				`{"name":"X-Ref","reason":"credential"}`}},
-		// A key with a line break in it is no key.
-		{"a key running on", "curl https://gw.example.com/v1/messages -H 'x-api-key: " + pasteKeyB + "\nAuthorization: Bearer " + s + "'",
-			[]string{`{"code":"no_key"}`}},
-		// cindy names what it defines only.
-		{"cindy values it does not define", `{"providers": [{"kind": "` + s + `"}, {"kind": "custom", "endpoints": [{"protocol": "` + s +
-			`", "baseUrl": "https://a.example.com"}]}, {"kind": "custom", "endpoints": [{"protocol": "anthropic-messages",
-			"baseUrl": "https://b.example.com"}, {"protocol": "` + s + `"}]}]}`,
-			[]string{`"notes":[{"code":"cindy_kind"},{"code":"cindy_endpoint"}]`, `"notes":[{"code":"no_key"},{"code":"cindy_endpoint"}]`}},
-	}
-	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			b, _ := json.Marshal(models.ParsePaste(c.text))
-			if strings.Contains(string(b), s) {
-				t.Fatalf("the answer carries the secret: %s", b)
-			}
-			for _, w := range c.want {
-				if !strings.Contains(string(b), w) {
-					t.Fatalf("no %s in %s", w, b)
-				}
-			}
-		})
-	}
-}
-
-func TestNameWords(t *testing.T) {
-	for name, want := range map[string][]string{
-		"XApiKey": {"X", "API", "KEY"}, "bypassPermissions": {"BYPASS", "PERMISSIONS"}, "X-Org-Id": {"X", "ORG", "ID"},
-		"HTTPReferer": {"HTTP", "REFERER"}, "sha256Sig": {"SHA256", "SIG"}, "x.api key": {"X", "API", "KEY"}, "--": nil,
-	} {
-		if got := models.NameWords(name); !slices.Equal(got, want) {
-			t.Errorf("%s: %q, want %q", name, got, want)
-		}
-	}
-}
-
-// Aliases are read however many there are (up to pasteLaunchMost): sixty on one gateway and key that differ only in
-// the model are one draft with sixty models, and exports below them still count.
-func TestParsePasteManyAliases(t *testing.T) {
-	var b strings.Builder
-	for i := range 60 {
-		fmt.Fprintf(&b, "alias m%d='ANTHROPIC_MODEL=model-%d claude'\n", i, i)
-	}
-	b.WriteString("export ANTHROPIC_BASE_URL=https://gw.example.com ANTHROPIC_AUTH_TOKEN=" + pasteKeyA + "\n")
-	res := models.ParsePaste(b.String())
-	if len(res.Drafts) != 1 || len(res.Drafts[0].Provider.Models) != 60 || res.Drafts[0].Provider.APIKey != pasteKeyA || len(res.Notes) != 0 {
-		t.Fatalf("%d drafts, notes %v", len(res.Drafts), res.Notes)
-	}
-}
 
 func pasteRequest(s *Service, body string) *httptest.ResponseRecorder {
 	return request(s, "POST", "/api/v1/launchers/import/parse", body)
@@ -299,22 +165,5 @@ func TestLauncherImportOneAlias(t *testing.T) {
 	}
 	if list := s.models().StoredLaunchers(context.Background()); len(list) != 1 || len(list[0].Models) != 1 || list[0].Models[0].ID != "glm-air" {
 		t.Fatalf("%+v", list)
-	}
-}
-
-func TestParsePasteShellEnvironmentReset(t *testing.T) {
-	for _, launch := range []string{
-		"env -i ANTHROPIC_BASE_URL=https://explicit.example.com claude",
-		"alias clean='env --ignore-environment ANTHROPIC_BASE_URL=https://explicit.example.com claude'",
-		"alias clean='export ANTHROPIC_MODEL=old; env - ANTHROPIC_BASE_URL=https://explicit.example.com claude'",
-	} {
-		got := models.ParsePaste("export ANTHROPIC_BASE_URL=https://old.example.com ANTHROPIC_API_KEY=" + pasteKeyA + " ANTHROPIC_MODEL=old\n" + launch)
-		if len(got.Drafts) != 1 {
-			t.Fatalf("%s: got %d drafts", launch, len(got.Drafts))
-		}
-		p := got.Drafts[0].Provider
-		if p.BaseURL != "https://explicit.example.com" || p.APIKey != "" || p.Model != "" {
-			t.Errorf("%s: incorrect provider after environment reset", launch)
-		}
 	}
 }

@@ -22,20 +22,6 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
-func TestMergeImportedModelsAddsOnlyNew(t *testing.T) {
-	modelList := []proto.ProviderModel{{ID: "a", Name: "A", Efforts: []string{"high"}}, {ID: "b", ContextWindow: 200000}}
-	if !models.MergeImportedModels(&modelList, []proto.ProviderModel{{ID: "a", ContextWindow: 1000000}, {ID: "b"}, {ID: "c"}}) {
-		t.Fatal("no change reported")
-	}
-	want := []proto.ProviderModel{{ID: "a", Name: "A", Efforts: []string{"high"}, ContextWindow: 1000000}, {ID: "b", ContextWindow: 200000}, {ID: "c"}}
-	if !reflect.DeepEqual(modelList, want) {
-		t.Fatalf("%+v", modelList)
-	}
-	if models.MergeImportedModels(&modelList, []proto.ProviderModel{{ID: "c"}}) {
-		t.Fatal("a change reported for nothing new")
-	}
-}
-
 func importTestHub(t *testing.T, aliases []models.ZshrcAlias, err error) (*Service, http.Handler) {
 	s, _, _ := modelService(t)
 	old := models.ZshrcAliases
@@ -202,39 +188,6 @@ func TestLauncherPickerDefault(t *testing.T) {
 	r := httptest.NewRequest("GET", "/api/v1/machines/m1/launchers?purpose=assistant", nil)
 	if got := s.models().PickerDefault(ctx, r, nil); got["provider"] != "claude" {
 		t.Fatalf("?purpose= ignored: %+v", got)
-	}
-}
-
-// A proxy with a password is not imported: the proxy is stored and returned in the clear. The preview names it.
-func TestImportDropsAProxyWithCredentials(t *testing.T) {
-	for _, k := range []string{"HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"} {
-		a := models.ZshrcAlias{Alias: "pcc", Command: "claude", Env: map[string]string{k: "http://u:pw-secret@127.0.0.1:7890"}}
-		g := models.NewImportGroup("m1", a, "https://gw.example.com")
-		if g.Proxy != "" || !reflect.DeepEqual(g.SkippedEnv, []models.SkippedEnv{{Name: k, Reason: "credential"}}) || g.EnvSecret != "" {
-			t.Fatalf("%s: proxy with credentials imported: %q %+v %q", k, g.Proxy, g.SkippedEnv, g.EnvSecret)
-		}
-		a.Env[k] = "http://127.0.0.1:7890"
-		if g := models.NewImportGroup("m1", a, "https://gw.example.com"); g.Proxy != "http://127.0.0.1:7890" || g.SkippedEnv != nil || g.EnvSecret != "" {
-			t.Fatalf("%s: plain proxy dropped: %q %+v", k, g.Proxy, g.SkippedEnv)
-		}
-	}
-	// HTTPS_PROXY first, then the lower-case spelling, then HTTP_PROXY; the bypass list in either spelling.
-	g := models.NewImportGroup("m1", models.ZshrcAlias{Alias: "pcc", Env: map[string]string{"https_proxy": "http://lower.example.com:1",
-		"HTTP_PROXY": "http://plain.example.com:1", "NO_PROXY": "a.example.com", "no_proxy": "b.example.com"}}, "https://gw.example.com")
-	if g.Proxy != "http://lower.example.com:1" || g.NoProxy != "a.example.com" {
-		t.Fatalf("%q %q", g.Proxy, g.NoProxy)
-	}
-}
-
-// An alias named like a reserved launcher (claude itself, a /launchers/<word> route) is imported under another name.
-func TestImportNameAvoidsReservedNames(t *testing.T) {
-	for _, r := range models.ReservedLauncherNames {
-		if n := models.ImportName(r); slices.Contains(models.ReservedLauncherNames, n) || !models.ManagedLauncherName.MatchString(n) {
-			t.Errorf("%s imported as %q", r, n)
-		}
-	}
-	if n := models.ImportName("glm"); n != "glm" {
-		t.Errorf("glm imported as %q", n)
 	}
 }
 

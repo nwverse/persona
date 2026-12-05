@@ -28,36 +28,36 @@ import (
 // variables and headers one draft names as left out; and what it reads at most: shell lines' claude launches and
 // variables, cindy's providers past pasteMost drafts (too_many). A text of the body's 256 KiB stays a small answer.
 const (
-	PasteMost        = 50
-	PasteNotesMost   = 200
-	PasteSkippedMost = 100
-	PasteLaunchMost  = 500
+	pasteMost        = 50
+	pasteNotesMost   = 200
+	pasteSkippedMost = 100
+	pasteLaunchMost  = 500
 	pasteEnvMost     = 500
 )
 
 // The codes of a paste's notes (clients localize them): a note carries names (an alias, a variable, a header, an
 // option, a protocol), never a value of the text.
 const (
-	NoteUnrecognized  = "unrecognized"       // nothing in the text looks like a provider configuration
-	NoteInvalidJSON   = "invalid_json"       // it starts like JSON but does not parse
-	NoteLineUnused    = "line_unused"        // a shell line that is no comment, alias, export, assignment or claude command
-	NoteNotClaude     = "not_claude"         // an alias or command that does not start Claude Code
-	NoteNoGateway     = "no_gateway"         // Claude Code without ANTHROPIC_BASE_URL: its own sign-in, nothing to add
-	NoteURLShell      = "url_shell"          // the address is a shell expansion: no draft
-	NoteURLUser       = "url_user"           // the address carries a user name or password: no draft
+	noteUnrecognized  = "unrecognized"       // nothing in the text looks like a provider configuration
+	noteInvalidJSON   = "invalid_json"       // it starts like JSON but does not parse
+	noteLineUnused    = "line_unused"        // a shell line that is no comment, alias, export, assignment or claude command
+	noteNotClaude     = "not_claude"         // an alias or command that does not start Claude Code
+	noteNoGateway     = "no_gateway"         // Claude Code without ANTHROPIC_BASE_URL: its own sign-in, nothing to add
+	noteURLShell      = "url_shell"          // the address is a shell expansion: no draft
+	noteURLUser       = "url_user"           // the address carries a user name or password: no draft
 	noteURLQuery      = "url_query"          // the address carries a query or fragment (it may hold a key): no draft
-	NoteKeyShell      = "key_shell"          // the key is a shell expansion: left out
-	NoteNoKey         = "no_key"             // no key found: it is typed
-	NoteKeyHelper     = "key_helper"         // settings.json's apiKeyHelper runs a command for the key
-	NoteCurlOption    = "curl_option"        // a curl option not used
-	NoteCurlPath      = "curl_path"          // a curl URL's path is no endpoint Persona knows
-	NoteCindyKind     = "cindy_kind"         // a cindy preset or builtin provider
-	NoteCindyAuth     = "cindy_auth"         // a cindy provider signing in with oauth (no draft) or none (no key)
-	NoteCindyEndpoint = "cindy_endpoint"     // a cindy endpoint not imported
+	noteKeyShell      = "key_shell"          // the key is a shell expansion: left out
+	noteNoKey         = "no_key"             // no key found: it is typed
+	noteKeyHelper     = "key_helper"         // settings.json's apiKeyHelper runs a command for the key
+	noteCurlOption    = "curl_option"        // a curl option not used
+	noteCurlPath      = "curl_path"          // a curl URL's path is no endpoint Persona knows
+	noteCindyKind     = "cindy_kind"         // a cindy preset or builtin provider
+	noteCindyAuth     = "cindy_auth"         // a cindy provider signing in with oauth (no draft) or none (no key)
+	noteCindyEndpoint = "cindy_endpoint"     // a cindy endpoint not imported
 	noteCindyPath     = "cindy_request_path" // a cindy endpoint's own request path: the draft calls the API's usual one
-	NoteArgsLeftOut   = "args_left_out"      // the arguments look like they hold a secret or a setting's text: none kept
+	noteArgsLeftOut   = "args_left_out"      // the arguments look like they hold a secret or a setting's text: none kept
 	noteHeaderUnread  = "header_unreadable"  // a header whose name is no plain token: left out, unnamed
-	NoteTooMany       = "too_many"           // more than pasteMost drafts: the rest left out
+	noteTooMany       = "too_many"           // more than pasteMost drafts: the rest left out
 	noteLinkInvalid   = "link_invalid"       // an import link damaged or breaking a v1 rule: nothing used (the field's path)
 	noteLinkVersion   = "link_version"       // an import link of another format version (named when a number)
 	noteLinkTooLong   = "link_too_long"      // an import link, or the JSON it carries, longer than cindy takes
@@ -73,7 +73,7 @@ type pasteNote struct {
 
 // addNote adds n to notes once, up to pasteNotesMost.
 func addNote(notes *[]pasteNote, n pasteNote) {
-	if len(*notes) < PasteNotesMost && !slices.Contains(*notes, n) {
+	if len(*notes) < pasteNotesMost && !slices.Contains(*notes, n) {
 		*notes = append(*notes, n)
 	}
 }
@@ -150,9 +150,9 @@ type pasteDraft struct {
 func (d *pasteDraft) setKey(key string) {
 	switch {
 	case shellExpands(key):
-		addNote(&d.Notes, pasteNote{Code: NoteKeyShell})
+		addNote(&d.Notes, pasteNote{Code: noteKeyShell})
 	case key == "" || strings.ContainsFunc(key, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }):
-		addNote(&d.Notes, pasteNote{Code: NoteNoKey})
+		addNote(&d.Notes, pasteNote{Code: noteNoKey})
 	default:
 		d.Provider.APIKey = key
 	}
@@ -170,9 +170,9 @@ func (res *PasteResult) note(code string, line int, name string) {
 	addNote(&res.Notes, pasteNote{Code: code, Line: line, Name: name})
 }
 
-// ParsePaste reads text as what it looks like: an import link (models_import_link.go); JSON (starting with { or [),
+// parsePaste reads text as what it looks like: an import link (models_import_link.go); JSON (starting with { or [),
 // a cindy import or a settings.json; else a curl command when the first command line runs curl; else shell lines.
-func ParsePaste(text string) PasteResult {
+func parsePaste(text string) PasteResult {
 	text = strings.ReplaceAll(strings.TrimPrefix(text, "\uFEFF"), "\r\n", "\n")
 	var res PasteResult
 	t := strings.TrimSpace(text)
@@ -189,18 +189,18 @@ func ParsePaste(text string) PasteResult {
 		}
 	}
 	if len(res.Drafts) == 0 && len(res.Notes) == 0 {
-		res = PasteResult{Notes: []pasteNote{{Code: NoteUnrecognized}}}
+		res = PasteResult{Notes: []pasteNote{{Code: noteUnrecognized}}}
 	}
 	// Bounded: drafts past pasteMost (a reader stops at one past them, or says too_many itself), then notes in all.
-	tooMany := pasteNote{Code: NoteTooMany}
-	cut := len(res.Drafts) > PasteMost || slices.Contains(res.Notes, tooMany)
-	res.Drafts = res.Drafts[:min(len(res.Drafts), PasteMost)]
+	tooMany := pasteNote{Code: noteTooMany}
+	cut := len(res.Drafts) > pasteMost || slices.Contains(res.Notes, tooMany)
+	res.Drafts = res.Drafts[:min(len(res.Drafts), pasteMost)]
 	res.Notes = slices.DeleteFunc(res.Notes, func(n pasteNote) bool { return n == tooMany })
 	if cut {
-		res.Notes = append(res.Notes[:min(len(res.Notes), PasteNotesMost-1)], tooMany)
+		res.Notes = append(res.Notes[:min(len(res.Notes), pasteNotesMost-1)], tooMany)
 	}
-	res.Notes = res.Notes[:min(len(res.Notes), PasteNotesMost)]
-	left := PasteNotesMost - len(res.Notes)
+	res.Notes = res.Notes[:min(len(res.Notes), pasteNotesMost)]
+	left := pasteNotesMost - len(res.Notes)
 	for i := range res.Drafts {
 		d := &res.Drafts[i]
 		d.Notes = d.Notes[:min(len(d.Notes), left)]
@@ -223,7 +223,7 @@ func ParsePaste(text string) PasteResult {
 func parsePasteJSON(data []byte) PasteResult {
 	var v any
 	if err := json.Unmarshal(data, &v); err != nil {
-		return PasteResult{Notes: []pasteNote{{Code: NoteInvalidJSON}}}
+		return PasteResult{Notes: []pasteNote{{Code: noteInvalidJSON}}}
 	}
 	obj, _ := v.(map[string]any)
 	has := func(k string) bool { _, ok := obj[k]; return ok }
@@ -250,10 +250,10 @@ func pasteAPI(l StoredLauncher) string {
 	return ""
 }
 
-// MatchPaste fills each draft's matches: every stored provider calling the draft's API at its base URL, the ones with
+// matchPaste fills each draft's matches: every stored provider calling the draft's API at its base URL, the ones with
 // its key first. Only those providers' keys are opened (open), and only for a draft with a key; they are compared here
 // and never leave the manager. A key that is a reference never equals a pasted one.
-func MatchPaste(drafts []pasteDraft, stored []StoredLauncher, open func(sealed string) (string, error)) error {
+func matchPaste(drafts []pasteDraft, stored []StoredLauncher, open func(sealed string) (string, error)) error {
 	for i := range drafts {
 		d := &drafts[i]
 		var same, other []PasteMatch
@@ -296,7 +296,7 @@ func (c *Component) parsePasteRoute(w http.ResponseWriter, r *http.Request) {
 		apierr.Write(w, http.StatusBadRequest, errText)
 		return
 	}
-	res := ParsePaste(in.Text)
+	res := parsePaste(in.Text)
 	if len(res.Drafts) > 0 {
 		ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 		defer cancel()
@@ -304,7 +304,7 @@ func (c *Component) parsePasteRoute(w http.ResponseWriter, r *http.Request) {
 		stored, err := c.ReadStoredLaunchers(ctx)
 		c.models.Mu.Unlock()
 		if err == nil {
-			err = MatchPaste(res.Drafts, stored, c.OpenKey)
+			err = matchPaste(res.Drafts, stored, c.OpenKey)
 		}
 		if err != nil {
 			apierr.Write(w, http.StatusInternalServerError, err)

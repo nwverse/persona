@@ -5,37 +5,12 @@ package assistant
 import (
 	"context"
 	"errors"
-	"math"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/db"
 )
-
-func TestTierStatsOf(t *testing.T) {
-	samples := []db.ModelRoutingSample{
-		{Tier: "dev", Launcher: "a", Model: "m", ActualMinutes: 10, FirstPass: true},
-		{Tier: "dev", Launcher: "a", Model: "m", ActualMinutes: 30, FirstPass: false},
-		{Tier: "dev", Launcher: "a", Model: "m", ActualMinutes: 20, FirstPass: true},
-		{Tier: "dev", Launcher: "b", Model: "m", ActualMinutes: 40, FirstPass: true},
-		{Tier: "dev", Launcher: "b", Model: "m", ActualMinutes: 0, FirstPass: true}, // no duration: not a sample
-	}
-	got := models.TierStatsOf(samples)
-	a := got.By[models.CandidateStatsKey{Launcher: "a", Model: "m"}]
-	if a.N != 3 || a.MinutesP50 != 20 || math.Abs(a.FirstPass-2.0/3) > 1e-9 {
-		t.Fatalf("a = %+v", a)
-	}
-	if b := got.By[models.CandidateStatsKey{Launcher: "b", Model: "m"}]; b.N != 1 || b.MinutesP50 != 40 || b.FirstPass != 1 {
-		t.Fatalf("b = %+v", b)
-	}
-	if got.Prior.N != 4 || got.Prior.MinutesP50 != 25 || got.Prior.FirstPass != 0.75 {
-		t.Fatalf("prior = %+v", got.Prior)
-	}
-	if empty := models.TierStatsOf(nil); empty.Prior.N != 0 || len(empty.By) != 0 {
-		t.Fatalf("empty = %+v", empty)
-	}
-}
 
 // fakeRoutingStore answers ModelRoutingSamples for candidateTierStats.
 type fakeRoutingStore struct {

@@ -80,15 +80,6 @@ func TestAPIConfigResolvesTierAlias(t *testing.T) {
 	}
 }
 
-func TestSameTierAliasTargetsChecksSmallBehindHaiku(t *testing.T) {
-	a := models.StoredLauncher{ManagedLauncher: proto.ManagedLauncher{HaikuModel: "gw/haiku", SmallModel: "gw/fast"}}
-	b := a
-	b.SmallModel = "gw/other"
-	if models.SameTierAliasTargets(a, b) {
-		t.Fatal("small_model change hidden by a nonempty haiku_model")
-	}
-}
-
 func TestChatSaveMigratesTierAliasesWithProvider(t *testing.T) {
 	s, mux := launcherTestService(t)
 	putLaunchers(t, s, models.StoredLauncher{ManagedLauncher: proto.ManagedLauncher{

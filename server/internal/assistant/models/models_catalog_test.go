@@ -136,7 +136,7 @@ func TestCatalogGenerationFallback(t *testing.T) {
 }
 
 func TestCatalogExactEntriesDoNotInherit(t *testing.T) {
-	for id, want := range ModelCatalog().ByID {
+	for id, want := range modelCatalog().ByID {
 		for _, q := range []string{id, "vendor/" + id, strings.ToUpper(id), id + "[1m]", id + "-20260101"} {
 			got, ok := CatalogModel(q)
 			if !ok || got.InheritedFrom != "" || got.ID != want.ID || got.Name != want.Name ||
@@ -274,7 +274,7 @@ func TestTrailingZeroDoesNotReplaceGatewayWindow(t *testing.T) {
 }
 
 func TestDiscoveredExactCatalogWindowWins(t *testing.T) {
-	for id, want := range ModelCatalog().ByID {
+	for id, want := range modelCatalog().ByID {
 		if want.ContextWindow == 0 {
 			continue
 		}
@@ -305,7 +305,7 @@ func TestDatedCatalogRowIsAGenerationSource(t *testing.T) {
 
 func TestNoTwoCatalogEntriesShareAGeneration(t *testing.T) {
 	seen := map[string]string{}
-	for _, g := range ModelCatalog().gens {
+	for _, g := range modelCatalog().gens {
 		key := g.gen.family + "#" + versionKey(g.gen.version)
 		if prev, ok := seen[key]; ok {
 			t.Errorf("%s and %s are the same generation", prev, g.model.ID)

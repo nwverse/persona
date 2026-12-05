@@ -35,15 +35,15 @@ const (
 	discoveredOptInVersion = 1
 )
 
-type EntryClass struct {
+type entryClass struct {
 	value string
 }
 
-func (c EntryClass) String() string { return c.value }
+func (c entryClass) String() string { return c.value }
 
 var (
-	EntryClassCore               = EntryClass{value: "core"}
-	EntryClassDiscoveredExternal = EntryClass{value: "discovered_external"}
+	entryClassCore               = entryClass{value: "core"}
+	entryClassDiscoveredExternal = entryClass{value: "discovered_external"}
 )
 
 type discoveredOptInEntry = proto.DiscoveredOptInEntry
@@ -93,36 +93,36 @@ func normalizeDiscoveredStore(st discoveredOptInStore) discoveredOptInStore {
 	return st
 }
 
-// ClassifyDiscoveredEntry distinguishes always-visible Core entries from auto-scanned external tools that require
+// classifyDiscoveredEntry distinguishes always-visible Core entries from auto-scanned external tools that require
 // opt-in activation.
-func ClassifyDiscoveredEntry(l proto.Launcher) EntryClass {
+func classifyDiscoveredEntry(l proto.Launcher) entryClass {
 	src := compat.Source(l.Source)
 	if src == "persona" {
-		return EntryClassCore
+		return entryClassCore
 	}
 	agent := strings.TrimSpace(l.Agent)
 	name := strings.TrimSpace(l.Name)
 	baseURL := strings.TrimSpace(l.BaseURL)
 	if l.BuiltinCompanion && (agent == "" || agent == "agy") {
-		return EntryClassCore
+		return entryClassCore
 	}
 	if baseURL == "" {
 		switch name {
 		case "claude":
 			if (agent == "" || agent == "claude") && (src == "" || src == "builtin" || src == "zshrc" || src == "path") {
-				return EntryClassCore
+				return entryClassCore
 			}
 		case "codex":
 			if (agent == "" || agent == "codex") && (src == "" || src == "builtin" || src == "zshrc" || src == "path") {
-				return EntryClassCore
+				return entryClassCore
 			}
 		case "agy":
 			if (agent == "" || agent == "agy") && (src == "" || src == "builtin" || src == "zshrc" || src == "path" || src == proto.HostAgy || src == "antigravity") {
-				return EntryClassCore
+				return entryClassCore
 			}
 		}
 	}
-	return EntryClassDiscoveredExternal
+	return entryClassDiscoveredExternal
 }
 
 func discoveredSourceAndKind(l proto.Launcher) (source string, kind proto.DiscoveredSourceKind) {
@@ -235,7 +235,7 @@ func (c *Component) seedGrandfatheredDiscovered(ctx context.Context) discoveredO
 				if l.Name != name || isExternalAdapterLauncher(l) {
 					continue
 				}
-				if ClassifyDiscoveredEntry(l) == EntryClassCore {
+				if classifyDiscoveredEntry(l) == entryClassCore {
 					sawCore = true
 					continue
 				}
@@ -468,7 +468,7 @@ func (c *Component) isDiscoveredAllowedWith(machine string, l proto.Launcher, hi
 	if isExternalAdapterLauncher(l) {
 		return true
 	}
-	if ClassifyDiscoveredEntry(l) == EntryClassCore {
+	if classifyDiscoveredEntry(l) == entryClassCore {
 		return true
 	}
 	if slices.Contains(hidden, l.Name) {
@@ -487,7 +487,7 @@ func (c *Component) IsDiscoveredAllowed(ctx context.Context, machine string, l p
 	if isExternalAdapterLauncher(l) {
 		return true
 	}
-	if ClassifyDiscoveredEntry(l) == EntryClassCore {
+	if classifyDiscoveredEntry(l) == entryClassCore {
 		return true
 	}
 	if slices.Contains(c.HiddenLaunchers(ctx), l.Name) {
@@ -608,7 +608,7 @@ func (c *Component) DiscoveredToolsView(ctx context.Context, machineFilter strin
 			if l.Name == "" || managed[l.Name] || isExternalAdapterLauncher(l) {
 				continue
 			}
-			if ClassifyDiscoveredEntry(l) == EntryClassCore {
+			if classifyDiscoveredEntry(l) == entryClassCore {
 				continue
 			}
 			src, kind := discoveredSourceAndKind(l)

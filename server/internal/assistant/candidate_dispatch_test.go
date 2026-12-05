@@ -93,27 +93,6 @@ func TestScoredPickRecordsItsDetail(t *testing.T) {
 	}
 }
 
-func TestKeepsTier(t *testing.T) {
-	p := &models.ModelProfile{Tiers: map[string]models.ModelTier{"core": {Launcher: "claude", Aliases: []string{"strong"}}, "dev": {Launcher: "codex"}}}
-	prev := models.TaskDispatch{Tier: "core", Launcher: "claude"}
-	for _, c := range []struct {
-		params map[string]any
-		want   bool
-	}{
-		{map[string]any{}, true},
-		{map[string]any{"tier": "core"}, true},
-		{map[string]any{"tier": "strong"}, true},
-		{map[string]any{"tier": "dev"}, false},
-		{map[string]any{"launcher": "claude"}, false},
-		{map[string]any{"model": "m"}, false},
-		{map[string]any{"effort": "high"}, true}, // effort alone lays over the kept candidate field by field
-	} {
-		if got := models.KeepsTier(p, c.params, prev); got != c.want {
-			t.Errorf("keepsTier(%v) = %v, want %v", c.params, got, c.want)
-		}
-	}
-}
-
 func TestFailedStartCounts(t *testing.T) {
 	if !failedStart(errors.New("the example start failed")) || failedStart(nil) ||
 		failedStart(&gatewayQuotaWaitError{}) || failedStart(errGatewayTaskHandled) {

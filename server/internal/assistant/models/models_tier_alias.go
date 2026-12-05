@@ -230,7 +230,7 @@ func launcherWithModels(l StoredLauncher, models LauncherModels) StoredLauncher 
 	return l
 }
 
-func SameTierAliasTargets(a, b StoredLauncher) bool {
+func sameTierAliasTargets(a, b StoredLauncher) bool {
 	return a.OpusModel == b.OpusModel && a.SonnetModel == b.SonnetModel && a.HaikuModel == b.HaikuModel &&
 		a.SmallModel == b.SmallModel && a.FableModel == b.FableModel
 }
@@ -260,7 +260,7 @@ func movedTierAliases(old, next StoredLauncher, fallback map[string]string) map[
 // transaction. The caller holds models.mu and supplies the candidate post-save managed-launcher snapshot in ctx.
 func (c *Component) migrateTierAliases(ctx context.Context, old StoredLauncher, next *StoredLauncher) (migratedTierAliases, error) {
 	moved := movedTierAliases(old, *next, nil)
-	if SameTierAliasTargets(old, *next) {
+	if sameTierAliasTargets(old, *next) {
 		// No raw binding or overlaid image can resolve differently when every alias target field stayed unchanged.
 		return migratedTierAliases{}, nil
 	}

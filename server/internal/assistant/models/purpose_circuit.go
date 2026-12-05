@@ -49,8 +49,8 @@ const (
 )
 
 const (
-	PurposeRoutePrimary = iota
-	PurposeRouteFallback
+	purposeRoutePrimary = iota
+	purposeRouteFallback
 	PurposeRouteProbe
 )
 
@@ -316,13 +316,13 @@ func (b *PurposeHealthBook) emitAlertLocked(key PurposeHealthKey, e *PurposeHeal
 // single generation-tagged half-open recovery probe.
 func (b *PurposeHealthBook) Acquire(key PurposeHealthKey) (int, uint64) {
 	if key.Purpose == "" || key.Provider == "" {
-		return PurposeRoutePrimary, 0
+		return purposeRoutePrimary, 0
 	}
 	b.Mu.Lock()
 	defer b.Mu.Unlock()
 	e := b.Entries[key]
 	if e == nil || e.State == assistantwire.PurposeCircuitClosed {
-		return PurposeRoutePrimary, 0
+		return purposeRoutePrimary, 0
 	}
 	now := b.clock()
 	e.lastUsedAt = now
@@ -335,7 +335,7 @@ func (b *PurposeHealthBook) Acquire(key PurposeHealthKey) (int, uint64) {
 			e.probeSeq++
 			return PurposeRouteProbe, e.probeSeq
 		}
-		return PurposeRouteFallback, 0
+		return purposeRouteFallback, 0
 	case assistantwire.PurposeCircuitHalfOpen:
 		if !e.Probing || (!e.probeStartedAt.IsZero() && now.Sub(e.probeStartedAt) >= b.maxProbeDuration()) {
 			e.Probing = true
@@ -343,9 +343,9 @@ func (b *PurposeHealthBook) Acquire(key PurposeHealthKey) (int, uint64) {
 			e.probeSeq++
 			return PurposeRouteProbe, e.probeSeq
 		}
-		return PurposeRouteFallback, 0
+		return purposeRouteFallback, 0
 	default:
-		return PurposeRoutePrimary, 0
+		return purposeRoutePrimary, 0
 	}
 }
 
@@ -354,7 +354,7 @@ func (b *PurposeHealthBook) Acquire(key PurposeHealthKey) (int, uint64) {
 func (b *PurposeHealthBook) AcquireFallback(key PurposeHealthKey) (usable bool, isProbe bool, probeToken uint64) {
 	decision, token := b.Acquire(key)
 	switch decision {
-	case PurposeRoutePrimary:
+	case purposeRoutePrimary:
 		return true, false, 0
 	case PurposeRouteProbe:
 		return true, true, token
@@ -763,16 +763,16 @@ func (s *Component) resolvePurposeClientMode(ctx context.Context, id, operation 
 	if decision == PurposeRouteProbe {
 		if pause := ai.Held(c); pause != nil {
 			s.purposeHealth.deferProbeUntil(primaryKey, probeToken, pause.Until)
-			decision, probeToken = PurposeRouteFallback, 0
+			decision, probeToken = purposeRouteFallback, 0
 		} else if s.viaMachineUnavailable(ctx, c.ViaMachine) {
 			s.purposeHealth.deferProbeUntil(primaryKey, probeToken, time.Time{})
-			decision, probeToken = PurposeRouteFallback, 0
+			decision, probeToken = purposeRouteFallback, 0
 		}
 	}
 	switch decision {
 	case PurposeRouteProbe:
 		return s.countedClientWithHealth(id, operation, b.Provider, c, primaryKey, true, probeToken, false), c, nil
-	case PurposeRouteFallback:
+	case purposeRouteFallback:
 		if fbProvider, fbCfg, fbProbe, fbToken, ok := s.resolveHealthyPurposeFallback(ctx, id, b, c); ok {
 			fbModel := cmp.Or(fbCfg.Model, "")
 			fbLabel := fbProvider

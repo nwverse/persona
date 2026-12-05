@@ -22,8 +22,8 @@ import (
 
 type LauncherPreset = assistantwire.LauncherPreset
 
-// BuiltinPlugin is the plugin field of the built-in presets; their ids are builtin/<vendor>.
-const BuiltinPlugin = "builtin"
+// builtinPlugin is the plugin field of the built-in presets; their ids are builtin/<vendor>.
+const builtinPlugin = "builtin"
 
 //go:embed presets_builtin.json
 var builtinPresetsJSON []byte
@@ -52,10 +52,10 @@ func PresetSlug(id string) string {
 	return id
 }
 
-// BuiltinLauncherPresets are the built-in presets for l: names and descriptions in l, the ones that can be opened from
+// builtinLauncherPresets are the built-in presets for l: names and descriptions in l, the ones that can be opened from
 // where l is spoken first (Chinese: the vendors in China, else Anthropic and the international endpoints), each group
 // in the file's order.
-func BuiltinLauncherPresets(l i18n.Lang) []LauncherPreset {
+func builtinLauncherPresets(l i18n.Lang) []LauncherPreset {
 	first := func(region string) bool {
 		if l == i18n.ZhHans {
 			return region != "global"
@@ -65,7 +65,7 @@ func BuiltinLauncherPresets(l i18n.Lang) []LauncherPreset {
 	var head, tail []LauncherPreset
 	for _, b := range BuiltinPresets() {
 		pr := b.LauncherPreset
-		pr.Extension = BuiltinPlugin
+		pr.Extension = builtinPlugin
 		pr.Models = slices.Clone(pr.Models)
 		key := strings.ReplaceAll(PresetSlug(pr.ID), "-", "_")
 		pr.DisplayName = i18n.T(l, "assistant-models_presets.name_"+key)
@@ -101,7 +101,7 @@ func (c *Component) launcherPresets(ctx context.Context) []LauncherPreset {
 	if err := c.host.AppCall(ctx, assistantwire.AppPlugins, assistantwire.PluginsPresets, map[string]any{}, &res); err != nil {
 		c.host.Logf("launchers: the plugins' providers: %v", err)
 	}
-	return mergePresets(BuiltinLauncherPresets(c.RequestCtxLang(ctx)), res.Presets)
+	return mergePresets(builtinLauncherPresets(c.RequestCtxLang(ctx)), res.Presets)
 }
 
 // PresetByID is the preset id names, if there is one.
@@ -176,22 +176,22 @@ func numberedName(name string, n int) string {
 	return name + suffix
 }
 
-// LauncherNameFor is the name a provider added from preset gets when none is given: the vendor's slug, -2, -3… after
+// launcherNameFor is the name a provider added from preset gets when none is given: the vendor's slug, -2, -3… after
 // it while taken. n is 1 for the bare slug, else the number after it.
-func LauncherNameFor(preset string, taken func(string) bool) (name string, n int) {
-	return freeLauncherName(cmp.Or(LauncherSlug(PresetSlug(preset)), "provider"), taken)
+func launcherNameFor(preset string, taken func(string) bool) (name string, n int) {
+	return freeLauncherName(cmp.Or(launcherSlug(PresetSlug(preset)), "provider"), taken)
 }
 
 // customLauncherName is the name a provider added without a preset gets when none is given (#5029): the slug of its
 // display name, else of its gateway's host (gw.example.com → gw-example-com), else provider; -2, -3… after it while
 // taken. n is as launcherNameFor's.
 func customLauncherName(displayName, host string, taken func(string) bool) (name string, n int) {
-	return freeLauncherName(cmp.Or(LauncherSlug(displayName), LauncherSlug(host), "provider"), taken)
+	return freeLauncherName(cmp.Or(launcherSlug(displayName), launcherSlug(host), "provider"), taken)
 }
 
-// LauncherSlug is s made to fit the launcher name rule (managedLauncherName): lower case, each run of other characters
+// launcherSlug is s made to fit the launcher name rule (managedLauncherName): lower case, each run of other characters
 // one -, none at either end, at most 40 bytes, p- before a leading digit. "" when nothing of s is left ("智谱").
-func LauncherSlug(s string) string {
+func launcherSlug(s string) string {
 	var b strings.Builder
 	dash := false
 	for _, r := range strings.ToLower(s) {
@@ -246,7 +246,7 @@ func gatewayPreset(presets []LauncherPreset, kind, preset, baseURL string) (Laun
 		}
 		// Built-in presets are vendors' public endpoints: a launcher only gets their models when it was added from one,
 		// not because it happens to point at api.anthropic.com.
-		if byURL == nil && want != "" && pr.Extension != BuiltinPlugin && normalGateway(pr.BaseURL) == want {
+		if byURL == nil && want != "" && pr.Extension != builtinPlugin && normalGateway(pr.BaseURL) == want {
 			byURL = &presets[i]
 		}
 	}
@@ -262,9 +262,9 @@ func normalGateway(u string) string {
 	return strings.ToLower(proto.MessagesBaseURL(u))
 }
 
-// WithPresetModels adds a preset's models to a launcher's /model list (its own entries first, then the gateway's that
+// withPresetModels adds a preset's models to a launcher's /model list (its own entries first, then the gateway's that
 // are not among them): a gateway with a hundred models otherwise shows only the launcher's one in "New Agent".
-func WithPresetModels(res proto.LauncherModels, pr LauncherPreset) proto.LauncherModels {
+func withPresetModels(res proto.LauncherModels, pr LauncherPreset) proto.LauncherModels {
 	seen := map[string]bool{}
 	for _, m := range res.Models {
 		seen[m.ID] = true
@@ -295,9 +295,9 @@ func savedProviderModels(l StoredLauncher) map[string]proto.ProviderModel {
 	return saved
 }
 
-// WithProviderModels appends the managed provider's extra models and fills missing effort metadata on Claude rows.
+// withProviderModels appends the managed provider's extra models and fills missing effort metadata on Claude rows.
 // Claude's Default row sends no model, so its resolved ID does not count as an explicit choice.
-func WithProviderModels(res proto.LauncherModels, l StoredLauncher) proto.LauncherModels {
+func withProviderModels(res proto.LauncherModels, l StoredLauncher) proto.LauncherModels {
 	if len(l.Models) == 0 {
 		return res
 	}
@@ -364,11 +364,11 @@ func (c *Component) presetModels(ctx context.Context, machine, name string, res 
 	if managed {
 		if l.Kind == "api" {
 			if MessagesAPI(l.API) && (res.Agent == "" || res.Agent == "claude") {
-				return WithProviderModels(res, l)
+				return withProviderModels(res, l)
 			}
 			return res
 		}
-		res = WithProviderModels(res, l)
+		res = withProviderModels(res, l)
 	}
 	if res.Agent != "" && res.Agent != "claude" {
 		return res
@@ -376,7 +376,7 @@ func (c *Component) presetModels(ctx context.Context, machine, name string, res 
 	presets := c.launcherPresets(ctx)
 	if managed {
 		if pr, ok := PresetFor(presets, l.Preset, l.BaseURL); ok {
-			return WithPresetModels(res, pr)
+			return withPresetModels(res, pr)
 		}
 		return res
 	}
@@ -385,7 +385,7 @@ func (c *Component) presetModels(ctx context.Context, machine, name string, res 
 	}
 	if l, ok := c.knownZshrcLauncher(ctx, machine, name); ok && l.Agent == "" {
 		if pr, ok := PresetFor(presets, "", l.BaseURL); ok {
-			return WithPresetModels(res, pr)
+			return withPresetModels(res, pr)
 		}
 	}
 	return res

@@ -15,46 +15,6 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-func TestLauncherHealthTransientRetrySchedule(t *testing.T) {
-	now := time.Now()
-	for _, tc := range []struct {
-		name     string
-		kind     string
-		state    string
-		fails    int
-		interval time.Duration
-		wait     time.Duration
-	}{
-		{"first other failure", models.ErrKindOther, models.HealthFailing, 1, time.Hour, 5 * time.Minute},
-		{"second timeout", models.ErrKindTimeout, models.HealthFailing, 2, time.Hour, 10 * time.Minute},
-		{"third failure while blocked", models.ErrKindOther, models.HealthBlocked, 3, time.Hour, 20 * time.Minute},
-		{"capped by interval", models.ErrKindTimeout, models.HealthFailing, 3, 7 * time.Minute, 7 * time.Minute},
-		{"retry budget exhausted", models.ErrKindOther, models.HealthFailing, 4, time.Hour, 0},
-		{"repair in progress", models.ErrKindTimeout, models.HealthRepairing, 2, time.Hour, 0},
-		{"healthy", "", models.HealthOK, 0, time.Hour, 0},
-		{"auth", models.ErrKindAuth, models.HealthFailing, 1, time.Hour, 0},
-		{"model route", models.ErrKindModelRoute, models.HealthFailing, 1, time.Hour, 0},
-		{"outdated CLI", models.ErrKindCLIOutdated, models.HealthFailing, 1, time.Hour, 0},
-		{"onboarding", models.ErrKindOnboarding, models.HealthFailing, 1, time.Hour, 0},
-		{"terminal", models.ErrKindNotInTerminal, models.HealthBlocked, 1, time.Hour, 0},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			r := models.LauncherHealth{State: tc.state, Kind: tc.kind, Fails: tc.fails, CheckedAt: now}
-			var want time.Time
-			if tc.wait > 0 {
-				want = now.Add(tc.wait)
-			}
-			if at := r.TransientRetryAt(now, tc.interval); !at.Equal(want) {
-				t.Fatalf("next transient retry = %v, want %v", at, want)
-			}
-		})
-	}
-	r := models.LauncherHealth{State: models.HealthFailing, Kind: models.ErrKindOther, Fails: 1, CheckedAt: now.Add(-models.HealthStale)}
-	if at := r.TransientRetryAt(now, time.Hour); !at.IsZero() {
-		t.Fatalf("stale fault still scheduled for %v", at)
-	}
-}
-
 func TestLauncherHealthTransientRecoveryWithGeneralScansOff(t *testing.T) {
 	s, f := launcherHealthHub(t)
 	f.hello.Agents.LauncherHealth.Enabled = nil

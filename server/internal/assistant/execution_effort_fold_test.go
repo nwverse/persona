@@ -3,47 +3,10 @@
 package assistant
 
 import (
-	"slices"
 	"testing"
 
-	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-// The model list folds a declared model's effort ids into its one row (one row per model): the efforts beside it,
-// each id still picking it (Aliases) and named by its effort (EffortModels).
-func TestFoldEffortVariantsOneRowPerModel(t *testing.T) {
-	declared := []proto.ProviderModel{{ID: "gemini-4-neon", Efforts: []string{"low", "high"}}, {ID: "gemini-4-neon-low", NoEffort: true},
-		{ID: "gemini-4-neon-high", NoEffort: true}, {ID: "gemini-4-neon-xhigh", NoEffort: true}, {ID: "claude-opus-5-5"}}
-	list := []proto.AgentModel{{ID: "default", Default: true}, {ID: "gemini-4-neon-low", Name: "gemini-4-neon-low"},
-		{ID: "claude-opus-5-5", Name: "Opus 5.5"}, {ID: "gemini-4-neon", Name: "Gemini 4 Neon", Efforts: []string{"low", "high"}},
-		{ID: "gemini-4-neon-high"}, {ID: "gemini-4-neon-xhigh"}}
-	got := models.FoldEffortVariants(list, declared)
-	var ids []string
-	for _, m := range got {
-		ids = append(ids, m.ID)
-	}
-	if !slices.Equal(ids, []string{"default", "gemini-4-neon", "claude-opus-5-5"}) {
-		t.Fatalf("rows = %v", ids)
-	}
-	g := got[1]
-	if g.Name != "Gemini 4 Neon" || !slices.Equal(g.Efforts, []string{"low", "high", "xhigh"}) || g.DefaultEffort != "" ||
-		g.EffortModels["xhigh"] != "gemini-4-neon-xhigh" || !slices.Contains(g.Aliases, "gemini-4-neon-low") || len(g.EffortModels) != 3 {
-		t.Fatalf("folded row = %+v", g)
-	}
-	// only its variants listed: a row of its own, at high when none is picked
-	only := models.FoldEffortVariants([]proto.AgentModel{{ID: "x"}, {ID: "g-low"}, {ID: "g-xhigh", Name: "G XHigh"}},
-		[]proto.ProviderModel{{ID: "g-low"}, {ID: "g-xhigh"}})
-	if len(only) != 2 || only[1].ID != "g" || only[1].Name != "G" || only[1].DefaultEffort != "xhigh" ||
-		!slices.Equal(only[1].Efforts, []string{"low", "xhigh"}) {
-		t.Fatalf("variants only = %+v", only)
-	}
-	// nothing declared, or a lone level-like id: the list as it is
-	if l := []proto.AgentModel{{ID: "a-high"}, {ID: "b"}}; !slices.EqualFunc(models.FoldEffortVariants(l, []proto.ProviderModel{{ID: "a-high"}}), l,
-		func(a, b proto.AgentModel) bool { return a.ID == b.ID }) {
-		t.Fatal("a lone suffixed id was folded")
-	}
-}
 
 func TestReconcileFoldedEffortOnSessionRow(t *testing.T) {
 	row := proto.Session{

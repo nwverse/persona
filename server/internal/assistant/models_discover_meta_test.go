@@ -325,45 +325,6 @@ func TestDiscoveryCapabilityReportNotAskedWithoutAList(t *testing.T) {
 	}
 }
 
-// Saving keeps the levels in the words the provider's agent or API takes: Codex's minimal and ultra, a direct API's
-// none, Claude Code's low…max alone (efforts says all of it then). Levels changed by hand, or a client that knows
-// nothing of all_efforts, leave efforts the truth; levels chosen undo an explicit none.
-func TestSavedEffortsFollowTheProvidersVocabulary(t *testing.T) {
-	m := func(efforts, all []string, none bool, def string) proto.ProviderModel {
-		return proto.ProviderModel{ID: "m", Efforts: efforts, AllEfforts: all, NoEffort: none, DefaultEffort: def}
-	}
-	claude, codex, direct := models.ProviderEffortVocab("launcher", "claude"), models.ProviderEffortVocab("", "codex"), models.ProviderEffortVocab("api", "")
-	for _, tc := range []struct {
-		name  string
-		in    proto.ProviderModel
-		vocab []string
-		want  proto.ProviderModel
-	}{
-		{"claude drops minimal", m([]string{"low", "high"}, []string{"minimal", "low", "high"}, false, "high"), claude,
-			m([]string{"low", "high"}, nil, false, "high")},
-		{"codex keeps minimal and ultra", m([]string{"low", "high", "max"}, []string{"minimal", "high", "ultra"}, false, ""), codex,
-			m([]string{"low", "high", "max"}, []string{"minimal", "high", "ultra"}, false, "")},
-		{"codex drops none", m([]string{"low"}, []string{"none", "low"}, false, ""), codex, m([]string{"low"}, nil, false, "")},
-		{"direct keeps none", m([]string{"low", "high"}, []string{"none", "low", "high"}, false, ""), direct,
-			m([]string{"low", "high"}, []string{"none", "low", "high"}, false, "")},
-		{"direct maps minimal and ultra", m([]string{"low", "max"}, []string{"minimal", "ultra"}, false, ""), direct,
-			m([]string{"low", "max"}, nil, false, "")},
-		{"levels changed by hand", m([]string{"high"}, []string{"minimal", "high", "ultra"}, false, ""), codex,
-			m([]string{"high"}, nil, false, "")},
-		{"words outside every list", m([]string{"low"}, []string{"light", "low", "extreme"}, false, ""), codex,
-			m([]string{"low"}, nil, false, "")},
-		{"chosen levels undo none", m([]string{"low"}, nil, true, ""), claude, m([]string{"low"}, nil, false, "")},
-		{"a chosen default undoes none", m(nil, []string{"minimal"}, true, "low"), codex, m(nil, nil, false, "low")},
-		{"none keeps no levels", m(nil, []string{"minimal"}, true, ""), codex, m(nil, nil, true, "")},
-	} {
-		got := models.SettleSavedEfforts(tc.in, tc.vocab)
-		if !slices.Equal(got.Efforts, tc.want.Efforts) || !slices.Equal(got.AllEfforts, tc.want.AllEfforts) ||
-			got.NoEffort != tc.want.NoEffort || got.DefaultEffort != tc.want.DefaultEffort {
-			t.Errorf("%s: %+v, want %+v", tc.name, got, tc.want)
-		}
-	}
-}
-
 // Through the API: a provider saved with what discovery answered keeps the new fields in its agent's words, GET
 // gives them back, an app that sends no models keeps them, and a negative output limit is refused.
 func TestProviderSaveKeepsDiscoveredMetadata(t *testing.T) {

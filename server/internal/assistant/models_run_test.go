@@ -365,11 +365,6 @@ func TestUnconfiguredDoneJudgeDoesNotRefreshLaunchers(t *testing.T) {
 	}
 }
 
-// Several turns go to the CLI as one transcript (tools/launcher_run_input).
-func TestGoldenLauncherRunInput(t *testing.T) {
-	golden(t, "launcher_run_input", models.RunPrompt([]ai.Message{{Role: ai.RoleUser, Content: "first"}, {Role: ai.RoleAssistant, Content: "reply"}, {Role: ai.RoleUser, Content: "second"}}))
-}
-
 // Runtime provenance (#12043 P1): only the verified built-in Antigravity companion (or shell/PATH/managed CLIs) is
 // offered in provider_ids and admitted by apiConfig; external agy runtimes and other runtimes advertising agy or codex
 // are excluded from provider_ids, apiConfig, and modelLauncherCompatible.

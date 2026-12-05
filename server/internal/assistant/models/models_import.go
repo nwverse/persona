@@ -91,11 +91,11 @@ func Strip1M(model string) (string, int) {
 
 var importNameBad = lazyre.New(`[^A-Za-z0-9_-]+`)
 
-// ImportName is an alias name made a valid launcher name.
-func ImportName(alias string) string {
+// importName is an alias name made a valid launcher name.
+func importName(alias string) string {
 	n := importNameBad.ReplaceAllString(alias, "-")
 	// Not a valid name, or one taken (an alias named claude would stand in for Claude Code itself).
-	if !ManagedLauncherName.MatchString(n) || slices.Contains(ReservedLauncherNames, n) {
+	if !managedLauncherName.MatchString(n) || slices.Contains(ReservedLauncherNames, n) {
 		n = "zshrc_" + strings.TrimLeft(n, "-")
 	}
 	return n
@@ -157,9 +157,9 @@ func NewImportGroup(machine string, a ZshrcAlias, base string) ImportGroup {
 	proxy, noProxy := importProxy(env)
 	force := strings.TrimSpace(env["CLAUDE_CODE_SUBAGENT_MODEL_FORCE"])
 	g := ImportGroup{KeySecret: key, HeadersSecret: strings.TrimSpace(env["ANTHROPIC_CUSTOM_HEADERS"])}
-	g.EnvSecret, g.EnvNames, g.SkippedEnv = ImportEnv(env)
+	g.EnvSecret, g.EnvNames, g.SkippedEnv = importEnv(env)
 	g.ManagedLauncher = proto.ManagedLauncher{
-		Name: ImportName(a.Alias), BaseURL: base, Auth: auth, Model: model, Args: a.Args,
+		Name: importName(a.Alias), BaseURL: base, Auth: auth, Model: model, Args: a.Args,
 		OpusModel: tier("ANTHROPIC_DEFAULT_OPUS_MODEL"), SonnetModel: tier("ANTHROPIC_DEFAULT_SONNET_MODEL"),
 		HaikuModel: tier("ANTHROPIC_DEFAULT_HAIKU_MODEL"), FableModel: tier("ANTHROPIC_DEFAULT_FABLE_MODEL"),
 		SmallModel: tier("ANTHROPIC_SMALL_FAST_MODEL"), SubagentModel: tier("CLAUDE_CODE_SUBAGENT_MODEL"),
@@ -269,9 +269,9 @@ func addImportedModel(models *[]proto.ProviderModel, m proto.ProviderModel) bool
 	return true
 }
 
-// MergeImportedModels puts the imported models into an existing provider's: new ids added, the rest untouched
+// mergeImportedModels puts the imported models into an existing provider's: new ids added, the rest untouched
 // except an unknown context window. Reports whether anything changed.
-func MergeImportedModels(dst *[]proto.ProviderModel, from []proto.ProviderModel) bool {
+func mergeImportedModels(dst *[]proto.ProviderModel, from []proto.ProviderModel) bool {
 	changed := false
 	for _, m := range from {
 		changed = addImportedModel(dst, m) || changed
@@ -600,7 +600,7 @@ func (c *Component) ImportLaunchers(ctx context.Context, groups []ImportGroup, i
 		target := g.Existing
 		if target != "" {
 			j := slices.IndexFunc(list, func(l StoredLauncher) bool { return l.Name == g.Existing })
-			if j >= 0 && MergeImportedModels(&list[j].Models, g.Models) {
+			if j >= 0 && mergeImportedModels(&list[j].Models, g.Models) {
 				list[j].Updated = now
 			}
 			if !slices.Contains(res.Updated, target) {

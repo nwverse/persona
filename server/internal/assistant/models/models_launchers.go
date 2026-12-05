@@ -191,7 +191,7 @@ func (c *Component) launcherView(l StoredLauncher) LauncherView {
 	return v
 }
 
-var ManagedLauncherName = lazyre.New(`^[A-Za-z_][A-Za-z0-9_-]*$`)
+var managedLauncherName = lazyre.New(`^[A-Za-z_][A-Za-z0-9_-]*$`)
 
 // ReservedLauncherNames are taken by claude itself and the /api/v1/launchers/<word> routes.
 var ReservedLauncherNames = []string{"claude", "presets", "test", "discover", "import", "health"}

@@ -84,7 +84,7 @@ func (c *Component) HealthLaunchersOf(ctx context.Context, machine string, list 
 		switch {
 		case StartableLauncher(l), l.Name == "claude" && l.Source == "builtin":
 			names = append(names, l.Name)
-		case RuntimeLauncher(l):
+		case runtimeLauncher(l):
 			runtimes = append(runtimes, l.Name)
 		}
 	}
@@ -119,9 +119,9 @@ func (c *Component) HealthLaunchersOf(ctx context.Context, machine string, list 
 	return names, whileFailing, runtimes
 }
 
-// RuntimeLauncher: l is a runtime's launcher (DSH, Paseo, agy…: its source is the runtime's id), which the node checks
+// runtimeLauncher: l is a runtime's launcher (DSH, Paseo, agy…: its source is the runtime's id), which the node checks
 // through the runtime. Not the desktop apps' (their check runs no prompt and always fails) nor an external source's.
-func RuntimeLauncher(l proto.Launcher) bool {
+func runtimeLauncher(l proto.Launcher) bool {
 	source := compat.Source(l.Source)
 	return RuntimeSource(l.Source) && source != proto.SourceClaudeDesktop && source != codexAppSource &&
 		source != proto.ExternalLauncherSource && !proto.IsExternalLauncher(l.Name)
@@ -680,7 +680,7 @@ func (c *Component) HealthDetour(ctx context.Context, m assistantwire.Device, la
 	// The pool is provider-level: resolve it once from the failed machine. Missing or stale data gives no note, and
 	// a pool with any schedulable account stays quiet too. Read only after the on-the-spot recheck, since a passing
 	// probe returns above without any detour line.
-	poolNote := PoolSuffix(c.CapacityNote(ctx, c.LauncherProvider(ctx, m.ID, launcher)))
+	poolNote := poolSuffix(c.CapacityNote(ctx, c.LauncherProvider(ctx, m.ID, launcher)))
 	if note := r.resetNote(); note != "" {
 		what := fmt.Sprintf("launcher %s is at its subscription usage limit on %s (%s)", launcher, m.ID, note)
 		if moved {

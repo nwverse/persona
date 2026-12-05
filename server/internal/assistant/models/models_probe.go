@@ -260,10 +260,10 @@ func (c *Component) ProbeTarget(ctx context.Context, in ProbeInput) (probeTarget
 	if t.Key == "" && t.auth == ProbeAuthAuto {
 		t.auth = probeAuthBoth // no key, no header: nothing to find
 	}
-	if err := CheckGateway(t.base); err != nil {
+	if err := checkGateway(t.base); err != nil {
 		return t, err
 	}
-	if err := CheckHeaders(t.Headers); err != nil {
+	if err := checkHeaders(t.Headers); err != nil {
 		return t, err
 	}
 	if t.Kind != "api" && strings.TrimSpace(t.Headers) != "" {
@@ -353,7 +353,7 @@ func (t *probeTarget) send(ctx context.Context, method, endpoint string, body []
 // credentialRefused: the gateway turned the key down, a 401 or a 403 other than Anthropic's region block (which
 // comes before the key is looked at, so the other header would fare no better). failure calls it code "auth".
 func credentialRefused(status int, raw []byte, anthropic bool) bool {
-	return status == http.StatusUnauthorized || status == http.StatusForbidden && !RegionBlocked(raw, anthropic)
+	return status == http.StatusUnauthorized || status == http.StatusForbidden && !regionBlocked(raw, anthropic)
 }
 
 // keyRefused: res is credentialRefused. A 401 / 403's body is read to tell (which also lets the retry reuse the
@@ -469,11 +469,11 @@ func (t probeTarget) failure(ctx context.Context, res *http.Response, err error)
 		return textfmt.Clip(textfmt.OneLine(t.redact(pt(l, "unreachable", i18n.Args{"error": err.Error()}))), 300), ""
 	}
 	raw, _ := io.ReadAll(io.LimitReader(res.Body, 4096))
-	if res.StatusCode == http.StatusForbidden && RegionBlocked(raw, t.atAnthropic()) {
+	if res.StatusCode == http.StatusForbidden && regionBlocked(raw, t.atAnthropic()) {
 		// The gateway's own words ("Request not allowed") only mislead here, so they are left out.
 		return pt(l, "region_blocked", i18n.Args{"vendors": regionOpenVendors(l)}), ProbeCodeRegionBlocked
 	}
-	said := GatewayMessage(raw)
+	said := gatewayMessage(raw)
 	var head string
 	if (res.StatusCode == http.StatusBadRequest || res.StatusCode == http.StatusNotFound) &&
 		ai.FailureKindFor(res.StatusCode, raw) == ai.FailureModelUnavailable {
@@ -514,11 +514,11 @@ func (t probeTarget) atAnthropic() bool {
 	return proto.AnthropicAPI(t.base)
 }
 
-// RegionBlocked: a 403 body is Anthropic's region block, {"type":"error","error":{"type":"forbidden","message":
+// regionBlocked: a 403 body is Anthropic's region block, {"type":"error","error":{"type":"forbidden","message":
 // "Request not allowed"}}, sent before the key is looked at. A key without access is a permission_error with another
 // message, and other vendors' 403s say other things, so those keep the plain 403 text. Without the "forbidden" type
 // the bare phrase is generic, so it only counts when the target is Anthropic itself (anthropic).
-func RegionBlocked(raw []byte, anthropic bool) bool {
+func regionBlocked(raw []byte, anthropic bool) bool {
 	var body struct {
 		Error struct {
 			Type    string `json:"type"`
@@ -537,7 +537,7 @@ func RegionBlocked(raw []byte, anthropic bool) bool {
 // no (the presets whose region is not global), in the file's order.
 func regionOpenVendors(l i18n.Lang) string {
 	var names []string
-	for _, pr := range BuiltinLauncherPresets(l) {
+	for _, pr := range builtinLauncherPresets(l) {
 		if i := slices.IndexFunc(BuiltinPresets(), func(b builtinPreset) bool { return b.ID == pr.ID }); i >= 0 && BuiltinPresets()[i].Region != "global" {
 			names = append(names, pr.DisplayName)
 		}
@@ -545,10 +545,10 @@ func regionOpenVendors(l i18n.Lang) string {
 	return strings.Join(names, pt(l, "list_sep"))
 }
 
-// GatewayMessage is the error message in a gateway's answer ({"error":{"message"}}, {"error":{"error":{"message"}}},
+// gatewayMessage is the error message in a gateway's answer ({"error":{"message"}}, {"error":{"error":{"message"}}},
 // {"error":{"error":"…"}}, {"error":"…"}, {"message"}), or the start of the body. Like the classifier, it reads at most
 // error.error.
-func GatewayMessage(raw []byte) string {
+func gatewayMessage(raw []byte) string {
 	var body struct {
 		Error   json.RawMessage `json:"error"`
 		Message string          `json:"message"`
@@ -592,7 +592,7 @@ func (c *Component) ProviderTest(ctx context.Context, in ProbeInput) map[string]
 		out["error"] = i18n.Localize(err, i18n.From(ctx))
 		return out
 	}
-	if warning := ClaudeAPIWarning(i18n.From(ctx), t.base, t.model); warning != "" {
+	if warning := claudeAPIWarning(i18n.From(ctx), t.base, t.model); warning != "" {
 		out["api_warning"] = warning
 	}
 	if t.chatAlias != nil && t.Api == "chat" {
@@ -697,7 +697,7 @@ func (c *Component) ProviderTest(ctx context.Context, in ProbeInput) map[string]
 		}
 	} else if t.Api == "responses" || t.Api == "chat" {
 		if t.Api == "chat" {
-			out["ok"] = ChatProbeCompleted(res.Body)
+			out["ok"] = chatProbeCompleted(res.Body)
 		} else {
 			out["ok"] = ResponsesProbeCompleted(res.Body)
 		}
@@ -748,8 +748,8 @@ func ResponsesProbeCompleted(body io.Reader) bool {
 	return err == nil && completed
 }
 
-// ChatProbeCompleted follows the first choice to a terminal event, including errors after its finish reason.
-func ChatProbeCompleted(body io.Reader) bool {
+// chatProbeCompleted follows the first choice to a terminal event, including errors after its finish reason.
+func chatProbeCompleted(body io.Reader) bool {
 	sc := bufio.NewScanner(io.LimitReader(body, 8<<20))
 	sc.Buffer(make([]byte, 64<<10), 4<<20)
 	finished, hasText := false, false

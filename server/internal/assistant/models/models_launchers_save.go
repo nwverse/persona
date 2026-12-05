@@ -102,17 +102,17 @@ func (in *LauncherInput) UnmarshalJSON(b []byte) error {
 	return nil
 }
 
-// CheckEffort: a thinking level Claude Code takes (CLAUDE_CODE_EFFORT_LEVEL), or none. whose is the error's key
+// checkEffort: a thinking level Claude Code takes (CLAUDE_CODE_EFFORT_LEVEL), or none. whose is the error's key
 // (err_effort_<whose>: default, model, model_default), model the model it names.
-func CheckEffort(whose, model, e string) error {
+func checkEffort(whose, model, e string) error {
 	if e == "" || slices.Contains(proto.EffortLevels, e) {
 		return nil
 	}
 	return i18n.Err("assistant-models_launchers.err_effort_"+whose, i18n.Args{"model": model, "effort": strconv.Quote(e), "levels": strings.Join(proto.EffortLevels, " / ")})
 }
 
-// CheckGateway is a gateway's base URL: http(s), a host, nothing that carries a credential.
-func CheckGateway(raw string) error {
+// checkGateway is a gateway's base URL: http(s), a host, nothing that carries a credential.
+func checkGateway(raw string) error {
 	u, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return i18n.Err("assistant-models_launchers.err_base_url")
@@ -131,8 +131,8 @@ var reservedHeaders = map[string]bool{
 	"proxy-authorization": true, "trailer": true, "upgrade": true,
 }
 
-// CheckHeaders: one "Name: value" a line (ANTHROPIC_CUSTOM_HEADERS); the error never quotes a value.
-func CheckHeaders(raw string) error {
+// checkHeaders: one "Name: value" a line (ANTHROPIC_CUSTOM_HEADERS); the error never quotes a value.
+func checkHeaders(raw string) error {
 	for i, line := range strings.Split(raw, "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" {
@@ -201,11 +201,11 @@ func (in LauncherInput) CheckProvider() error {
 				if e == "" {
 					return i18n.Err("assistant-models_launchers.err_model_effort_empty", i18n.Args{"model": id})
 				}
-				if err := CheckEffort("model", id, e); err != nil {
+				if err := checkEffort("model", id, e); err != nil {
 					return err
 				}
 			}
-			if err := CheckEffort("model_default", id, m.DefaultEffort); err != nil {
+			if err := checkEffort("model_default", id, m.DefaultEffort); err != nil {
 				return err
 			}
 			if m.DefaultEffort != "" && len(m.Efforts) > 0 && !slices.Contains(m.Efforts, m.DefaultEffort) {
@@ -214,7 +214,7 @@ func (in LauncherInput) CheckProvider() error {
 		}
 	}
 	if in.Effort != nil {
-		if err := CheckEffort("default", "", *in.Effort); err != nil {
+		if err := checkEffort("default", "", *in.Effort); err != nil {
 			return err
 		}
 	}
@@ -237,7 +237,7 @@ func (in LauncherInput) CheckProvider() error {
 		}
 	}
 	if in.Headers != nil {
-		if err := CheckHeaders(*in.Headers); err != nil {
+		if err := checkHeaders(*in.Headers); err != nil {
 			return err
 		}
 	}
@@ -360,7 +360,7 @@ func (in LauncherInput) Check() error {
 	if in.CustomModelName == "" && in.CustomModelDescription != "" {
 		return i18n.Err("assistant-models_launchers.err_custom_model_name")
 	}
-	if !ManagedLauncherName.MatchString(in.Name) || slices.Contains(ReservedLauncherNames, in.Name) {
+	if !managedLauncherName.MatchString(in.Name) || slices.Contains(ReservedLauncherNames, in.Name) {
 		return i18n.Err("assistant-models_launchers.err_name")
 	}
 	if in.DisplayName != nil {
@@ -369,7 +369,7 @@ func (in LauncherInput) Check() error {
 		}
 	}
 	if strings.TrimSpace(in.BaseURL) != "" || in.Kind == "api" || in.Agent == "" || in.Agent == "claude" {
-		if err := CheckGateway(in.BaseURL); err != nil {
+		if err := checkGateway(in.BaseURL); err != nil {
 			return err
 		}
 	}
@@ -658,7 +658,7 @@ func (c *Component) storeManagedWithKeys(ctx context.Context, list []StoredLaunc
 			return errNoSettingsBatch
 		}
 		writes := maps.Clone(more)
-		writes[LaunchersManagedKey] = PersistedLaunchers(list)
+		writes[LaunchersManagedKey] = persistedLaunchers(list)
 		if !slices.Equal(old, keys) {
 			writes[LaunchersMachineKeysKey] = keys
 		}
@@ -671,7 +671,7 @@ func (c *Component) storeManagedWithKeys(ctx context.Context, list []StoredLaunc
 				return err
 			}
 		}
-		if err := c.PutSetting(ctx, LaunchersManagedKey, PersistedLaunchers(list)); err != nil {
+		if err := c.PutSetting(ctx, LaunchersManagedKey, persistedLaunchers(list)); err != nil {
 			return err
 		}
 	}

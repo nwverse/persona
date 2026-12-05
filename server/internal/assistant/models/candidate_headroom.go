@@ -74,22 +74,22 @@ type paceWindow struct {
 }
 
 var (
-	PaceShort = paceWindow{start: 0.2, reserve: 0.15}     // the 5-hour window
-	PaceLong  = paceWindow{start: 1.0 / 7, reserve: 0.10} // the weekly window
+	paceShort = paceWindow{start: 0.2, reserve: 0.15}     // the 5-hour window
+	paceLong  = paceWindow{start: 1.0 / 7, reserve: 0.10} // the weekly window
 )
 
-// PaceFor is the parameters of a window of this length: a window under a day is paced like the 5-hour one, a longer
+// paceFor is the parameters of a window of this length: a window under a day is paced like the 5-hour one, a longer
 // one like the weekly one.
-func PaceFor(minutes int) paceWindow {
+func paceFor(minutes int) paceWindow {
 	if minutes < 24*60 {
-		return PaceShort
+		return paceShort
 	}
-	return PaceLong
+	return paceLong
 }
 
-// UsageWindowMinutes is a window's length from its label ("5h", "7d"), falling back to window_minutes, as the web's
+// usageWindowMinutes is a window's length from its label ("5h", "7d"), falling back to window_minutes, as the web's
 // windowMinutes does.
-func UsageWindowMinutes(w proto.UsageWindow) int {
+func usageWindowMinutes(w proto.UsageWindow) int {
 	label := strings.TrimSpace(strings.ToLower(w.Label))
 	if n := len(label); n > 1 {
 		var v int
@@ -115,22 +115,22 @@ func UsageWindowMinutes(w proto.UsageWindow) int {
 	return w.WindowMinutes
 }
 
-// WindowHeadroom is one window's headroom in percentage points and when it turns positive again; ok is false when the
+// windowHeadroom is one window's headroom in percentage points and when it turns positive again; ok is false when the
 // window cannot be judged (no length, no reset time on a window in use, or a reset time that has passed or lies beyond
 // one window). A window with nothing used and no reset time has not started its clock (Antigravity's per-model pools
 // report no reset until their first use, #17011): it is judged as one that has just reset, its start share.
-func WindowHeadroom(w proto.UsageWindow, now time.Time) (pp float64, recovers time.Time, ok bool) {
-	return WindowHeadroomFor(w, now, CandidatePolicyPace)
+func windowHeadroom(w proto.UsageWindow, now time.Time) (pp float64, recovers time.Time, ok bool) {
+	return windowHeadroomFor(w, now, CandidatePolicyPace)
 }
 
-// WindowHeadroomFor is windowHeadroom under policy. Ordered ignores elapsed pace and keeps the whole allowance above
+// windowHeadroomFor is windowHeadroom under policy. Ordered ignores elapsed pace and keeps the whole allowance above
 // the window's reserve available until it is used; exhaustion recovers only at the window reset.
-func WindowHeadroomFor(w proto.UsageWindow, now time.Time, policy string) (pp float64, recovers time.Time, ok bool) {
-	minutes := UsageWindowMinutes(w)
+func windowHeadroomFor(w proto.UsageWindow, now time.Time, policy string) (pp float64, recovers time.Time, ok bool) {
+	minutes := usageWindowMinutes(w)
 	if minutes <= 0 {
 		return 0, time.Time{}, false
 	}
-	p := PaceFor(minutes)
+	p := paceFor(minutes)
 	allowed := (1 - p.reserve) * 100
 	ordered := policy == CandidatePolicyOrdered
 	if w.ResetsAt == nil || w.ResetsAt.IsZero() || w.ResetsAt.Unix() <= 0 {
@@ -238,11 +238,11 @@ func accountStale(a proto.UsageAccount, now time.Time) bool {
 // HeadroomOf is provider's pace-based headroom for model over the merged accounts at now. Pure. Accounts are
 // deduplicated by their row id (the merge already folds one account seen by several sources into one row).
 func HeadroomOf(accounts []proto.UsageAccount, provider, model string, now time.Time) candidateHeadroom {
-	return HeadroomOfFor(accounts, provider, model, now, CandidatePolicyPace)
+	return headroomOfFor(accounts, provider, model, now, CandidatePolicyPace)
 }
 
-// HeadroomOfFor is headroomOf under policy.
-func HeadroomOfFor(accounts []proto.UsageAccount, provider, model string, now time.Time, policy string) candidateHeadroom {
+// headroomOfFor is headroomOf under policy.
+func headroomOfFor(accounts []proto.UsageAccount, provider, model string, now time.Time, policy string) candidateHeadroom {
 	provider = canonicalHeadroomProvider(provider)
 	var out candidateHeadroom
 	if provider == "" {
@@ -306,7 +306,7 @@ func accountHeadroomFor(a proto.UsageAccount, model string, now time.Time, polic
 		if !windowForModel(w, model) {
 			continue
 		}
-		pp, at, ok := WindowHeadroomFor(w, now, policy)
+		pp, at, ok := windowHeadroomFor(w, now, policy)
 		if !ok {
 			continue
 		}
@@ -371,7 +371,7 @@ func (c *Component) CandidateHeadroomAtFor(ctx context.Context, accounts []proto
 	if provider == "" {
 		return candidateHeadroom{}
 	}
-	h := HeadroomOfFor(accounts, provider, model, now, policy)
+	h := headroomOfFor(accounts, provider, model, now, policy)
 	if h.Known || h.Stale || c.host.DeviceLayer() == nil {
 		return h
 	}
@@ -649,7 +649,7 @@ func poolAccounts(accounts []proto.UsageAccount, source string) []proto.UsageAcc
 
 // noReadingHeadroom is what one schedulable account with no window reading counts: a window that has just reset, the
 // short window's start share (0.17).
-var noReadingHeadroom = PaceShort.start * (1 - PaceShort.reserve)
+var noReadingHeadroom = paceShort.start * (1 - paceShort.reserve)
 
 // inventoryHeadroom is a gateway pool's headroom from its account list when its accounts carry no window numbers.
 // Pure. Each fresh, enabled account of the pool's provider counts noReadingHeadroom when the gateway can schedule it

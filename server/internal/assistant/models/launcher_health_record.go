@@ -25,8 +25,8 @@ var individualQuotaReset = lazyre.New(`(?i)\bresets in ([0-9]+(?:\.[0-9]+)?h(?:[
 
 var usageLimitModel = lazyre.New(`(?i)\b(opus|sonnet|haiku) limit\b`)
 
-// LimitFamilies are the model families whose own usage limit text names ("You've hit your Opus limit").
-func LimitFamilies(text string) []string {
+// limitFamilies are the model families whose own usage limit text names ("You've hit your Opus limit").
+func limitFamilies(text string) []string {
 	var out []string
 	for _, m := range usageLimitModel.FindAllStringSubmatch(text, -1) {
 		if f := strings.ToLower(m[1]); !slices.Contains(out, f) {
@@ -36,9 +36,9 @@ func LimitFamilies(text string) []string {
 	return out
 }
 
-// LimitFamiliesLeft are the families of a usage limit that an answer from model does not show over: a default
+// limitFamiliesLeft are the families of a usage limit that an answer from model does not show over: a default
 // model's answer says nothing of another family's quota.
-func LimitFamiliesLeft(families []string, model string) []string {
+func limitFamiliesLeft(families []string, model string) []string {
 	words := strings.FieldsFunc(strings.ToLower(model), func(r rune) bool { return r < 'a' || r > 'z' })
 	return slices.DeleteFunc(slices.Clone(families), func(f string) bool {
 		return slices.Contains(words, f) || strings.HasPrefix(f, "model:") && strings.EqualFold(strings.TrimPrefix(f, "model:"), model)
@@ -213,7 +213,7 @@ func (c *Component) RecordHealth(ctx context.Context, machine, launcher string, 
 	if cleanErr != "" {
 		cleanErr = textfmt.LauncherErrorSummary(cleanErr, 400)
 	}
-	families := LimitFamilies(cleanErr)
+	families := limitFamilies(cleanErr)
 	if (r.Agent == "agy" || launcher == "agy" || rec != nil && rec.Agent == "agy") && r.Model != "" {
 		families = []string{"model:" + strings.ToLower(r.Model)}
 	}
@@ -269,8 +269,8 @@ func (c *Component) RecordHealth(ctx context.Context, machine, launcher string, 
 		return keep(false)
 	}
 	if r.Ok && limited {
-		if have := rec.LimitFamilies(); len(LimitFamiliesLeft(have, r.Model)) > 0 {
-			left, resets := LimitFamiliesLeft(have, r.Model), rec.limitResets()
+		if have := rec.LimitFamilies(); len(limitFamiliesLeft(have, r.Model)) > 0 {
+			left, resets := limitFamiliesLeft(have, r.Model), rec.limitResets()
 			shrunk := len(left) < len(have)
 			if shrunk {
 				maps.DeleteFunc(resets, func(f string, _ time.Time) bool { return !slices.Contains(left, f) })
@@ -350,7 +350,7 @@ func (c *Component) RecordHealth(ctx context.Context, machine, launcher string, 
 				if limited {
 					merged = old
 				}
-				FoldLimit(&merged, LimitFamilies(cleanErr), LimitResetOf(r, at))
+				FoldLimit(&merged, limitFamilies(cleanErr), LimitResetOf(r, at))
 				rec.LimitModels, rec.LimitResets, rec.ResetsAt = merged.LimitModels, merged.LimitResets, merged.ResetsAt
 			}
 		}

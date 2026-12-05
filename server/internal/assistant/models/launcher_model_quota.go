@@ -19,7 +19,7 @@ func sessionLimitModels(sess proto.Session, text string) []string {
 	if (sess.Agent == "agy" || sess.Launcher == "agy") && sess.Model != "" {
 		return []string{"model:" + strings.ToLower(sess.Model)}
 	}
-	return LimitFamilies(text)
+	return limitFamilies(text)
 }
 
 // AgyModelQuota returns only the exact model's live evidence. Unknown models never exclude the whole launcher.

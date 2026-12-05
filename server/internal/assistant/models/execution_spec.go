@@ -242,11 +242,11 @@ func SplitEffortSuffix(id string) (base, effort string, ok bool) {
 	return id[:i], e, true
 }
 
-// ChannelModels is a provider's model list by canonical id: a listed id that is another listed id with a thinking
+// channelModels is a provider's model list by canonical id: a listed id that is another listed id with a thinking
 // level appended ("m-high" beside "m") is that model at that effort, not a model of its own, and the upstream then
 // takes the effort as the suffix over protocol (effortVariants). A base only its variants name ("m-low" and "m-high",
 // no "m") is listed as the model with its first variant's name and windows.
-func ChannelModels(models []proto.ProviderModel, protocol proto.WireProtocol) []proto.ChannelModel {
+func channelModels(models []proto.ProviderModel, protocol proto.WireProtocol) []proto.ChannelModel {
 	ids := make([]string, len(models))
 	for i, m := range models {
 		ids[i] = m.ID
@@ -432,9 +432,9 @@ func bestEdge(rc proto.RuntimeCapability, ch proto.ChannelSupply, m proto.Channe
 	return best, found
 }
 
-// ClampEffort is effort as one of supported takes it: itself when listed (or when nothing is listed), else the
+// clampEffort is effort as one of supported takes it: itself when listed (or when nothing is listed), else the
 // strongest listed level below it, else the weakest listed one.
-func ClampEffort(effort string, supported []string) string {
+func clampEffort(effort string, supported []string) string {
 	if len(supported) == 0 || slices.Contains(supported, effort) {
 		return effort
 	}
@@ -574,11 +574,11 @@ func (d ExecDecl) judgeOn(in proto.ExecutionSpec, machine, launcher string, read
 		}
 		switch {
 		case suffixed:
-			v.WireEffort = ClampEffort(e, supported)
+			v.WireEffort = clampEffort(e, supported)
 		case rc.EffortVia == proto.EffortNone || listed && m.EffortWire != nil && m.EffortWire.Via == proto.EffortNone:
 			v.add(proto.ReasonEffortIgnored, "effort", i18n.Args{"runtime": s.Runtime, "effort": e})
 		default:
-			v.WireEffort = ClampEffort(e, supported)
+			v.WireEffort = clampEffort(e, supported)
 		}
 		if v.WireEffort != "" && v.WireEffort != e {
 			v.add(proto.ReasonEffortClamped, "effort", i18n.Args{"model": cmp.Or(v.Spec.Model, label), "effort": e,

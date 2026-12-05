@@ -130,13 +130,3 @@ func TestHealthDetourOffWhenHealthy(t *testing.T) {
 		t.Fatalf("healthy launcher: %q %v", note, moved)
 	}
 }
-
-// poolSuffix only ever adds a leading separator.
-func TestPoolSuffix(t *testing.T) {
-	if got := models.PoolSuffix(""); got != "" {
-		t.Fatalf("empty note: %q", got)
-	}
-	if got := models.PoolSuffix("note"); got != "; note" {
-		t.Fatalf("suffix: %q", got)
-	}
-}

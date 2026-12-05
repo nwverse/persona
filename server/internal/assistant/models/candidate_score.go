@@ -273,15 +273,15 @@ func filterScorePool(in []ScoreInput, pool []int, opts ScoreOptions) []int {
 		}
 	}
 	if opts.PreferReplacementOrder && len(pool) > 1 {
-		best := ReplacementPriority(in[pool[0]].Launcher, in[pool[0]].Agent)
+		best := replacementPriority(in[pool[0]].Launcher, in[pool[0]].Agent)
 		for _, i := range pool[1:] {
-			if p := ReplacementPriority(in[i].Launcher, in[i].Agent); p < best {
+			if p := replacementPriority(in[i].Launcher, in[i].Agent); p < best {
 				best = p
 			}
 		}
 		var top []int
 		for _, i := range pool {
-			if ReplacementPriority(in[i].Launcher, in[i].Agent) == best {
+			if replacementPriority(in[i].Launcher, in[i].Agent) == best {
 				top = append(top, i)
 			}
 		}

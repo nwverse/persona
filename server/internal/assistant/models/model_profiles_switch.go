@@ -177,7 +177,7 @@ func (c *Component) modelProfileSwitchLocked(ctx context.Context, id string, by 
 		return sw, false, nil
 	}
 	if changedLaunchers {
-		writes[LaunchersManagedKey] = PersistedLaunchers(stored)
+		writes[LaunchersManagedKey] = persistedLaunchers(stored)
 	}
 	state.Active, state.At, state.By = id, now, by
 	state.pushRollback(*image)
@@ -315,7 +315,7 @@ func (c *Component) modelProfileRollbackLocked(ctx context.Context, targetID str
 		}
 	}
 	if changedLaunchers {
-		writes[LaunchersManagedKey] = PersistedLaunchers(stored)
+		writes[LaunchersManagedKey] = persistedLaunchers(stored)
 	}
 	if preview != nil {
 		preview.Display = modelProfileApprovalDisplay("rollback", rollbackEntryID(stack[idx]), sw, undo, prev.Purposes, stored)

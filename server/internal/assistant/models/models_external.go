@@ -28,7 +28,7 @@ func checkExternalPurpose(b assistantwire.ModelBinding) error {
 	return nil
 }
 
-func ExternalUnavailableError(code string) error {
+func externalUnavailableError(code string) error {
 	// Never localize or relay arbitrary adapter diagnostics: only protocol codes.
 	switch code {
 	case "adapter_disabled", "adapter_scope_required", "adapter_purpose_unsupported", "adapter_runtime_unsupported",
@@ -48,7 +48,7 @@ func ExternalLauncherError(l proto.Launcher) error {
 		return i18n.Err("external-adapter.target_not_found")
 	}
 	if e.UnavailableCode != "" {
-		return ExternalUnavailableError(e.UnavailableCode)
+		return externalUnavailableError(e.UnavailableCode)
 	}
 	if e.CredentialState == "missing" {
 		return i18n.Err("external-adapter.credentials_missing")
@@ -275,13 +275,13 @@ func (c *Component) ExternalTarget(ctx context.Context, machine, name string) (*
 	}
 	res, err := c.listExternalLaunchers(ctx, d, false)
 	if err != nil {
-		return nil, ExternalUnavailableError(externalInventoryCode(err))
+		return nil, externalUnavailableError(externalInventoryCode(err))
 	}
 	if proto.IsExternalLauncher(name) && !slices.ContainsFunc(res.Launchers, func(l proto.Launcher) bool { return l.Name == name }) {
 		// A missing cold target gets one bounded source-only refresh, never a shell or host inventory read.
 		res, err = c.listExternalLaunchers(ctx, d, true)
 		if err != nil {
-			return nil, ExternalUnavailableError(externalInventoryCode(err))
+			return nil, externalUnavailableError(externalInventoryCode(err))
 		}
 	}
 	for _, l := range res.Launchers {

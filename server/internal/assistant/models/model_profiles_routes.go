@@ -409,7 +409,7 @@ func mergeTierInput(was, in map[string]ModelTier, candidatePolicySent map[string
 	if in == nil {
 		return nil
 	}
-	from := RenamedTiers(was, in)
+	from := renamedTiers(was, in)
 	out := make(map[string]ModelTier, len(in))
 	var kept []string // tiers whose aliases came from was, not from the body
 	taken := map[string]bool{}
@@ -458,13 +458,13 @@ func mergeTierInput(was, in map[string]ModelTier, candidatePolicySent map[string
 	return out
 }
 
-// RenamedTiers is the stored name of each tier an older client renamed, by its new name. The older shape carries no
+// renamedTiers is the stored name of each tier an older client renamed, by its new name. The older shape carries no
 // earlier name, so a tier the body adds in it (a name was does not have, no candidates, no aliases) pairs with a
 // stored tier the body no longer sends: the one whose first candidate and description it repeats unchanged, else,
 // when exactly one tier went and one came, that one if both say the same non-empty description. Anything else stays
 // unpaired, a new tier as before: deleting a tier and adding an unrelated one on the same launcher in one save must
 // not hand the new one the old one's hidden candidates and aliases.
-func RenamedTiers(was, in map[string]ModelTier) map[string]string {
+func renamedTiers(was, in map[string]ModelTier) map[string]string {
 	var gone, added []string
 	for _, name := range slices.Sorted(maps.Keys(was)) {
 		if _, ok := in[name]; !ok {

@@ -49,7 +49,7 @@ func TestCheckExecutionChannelsDetectsPickerExecutionMismatch(t *testing.T) {
 		{i18n.ZhHans, "claude", "模型设置"},
 		{i18n.Ja, "claude", "モデル設定"},
 	} {
-		chk := CheckExecutionChannels(d, "box", picker, tc.lang)
+		chk := checkExecutionChannels(d, "box", picker, tc.lang)
 		if chk.Name != DoctorExecutionChannelsCheck || chk.Status != devicewire.DoctorStatusWarn || chk.State != devicewire.DoctorStateNone {
 			t.Fatalf("%s: check = %+v, want warn with empty state", tc.lang, chk)
 		}
@@ -62,7 +62,7 @@ func TestCheckExecutionChannelsDetectsPickerExecutionMismatch(t *testing.T) {
 	}
 
 	// 2. Missing alias altogether (picker offers a launcher that execDecl does not declare at all).
-	chkNoAlias := CheckExecutionChannels(d, "box", []proto.Launcher{
+	chkNoAlias := checkExecutionChannels(d, "box", []proto.Launcher{
 		{Name: "work", Source: "zshrc"},
 		{Name: "unmapped", Source: "zshrc"},
 	}, i18n.En)
@@ -85,7 +85,7 @@ func TestCheckExecutionChannelsDetectsPickerExecutionMismatch(t *testing.T) {
 	mr.Channels = append(mr.Channels, "gw")
 	d.Machines["box"] = mr
 
-	chkManagedOK := CheckExecutionChannels(d, "box", []proto.Launcher{
+	chkManagedOK := checkExecutionChannels(d, "box", []proto.Launcher{
 		{Name: "work", Source: "zshrc"},
 		{Name: "gw-claude", Source: "persona", Agent: "claude"},
 		{Name: "gw-codex", Source: "persona", Agent: "codex"},
@@ -98,7 +98,7 @@ func TestCheckExecutionChannelsDetectsPickerExecutionMismatch(t *testing.T) {
 	// 4. Managed launcher offered in picker while out of scope in execution layer IS flagged.
 	mr.Channels = []string{proto.ShellChannel("work")}
 	d.Machines["box"] = mr
-	chkScope := CheckExecutionChannels(d, "box", []proto.Launcher{
+	chkScope := checkExecutionChannels(d, "box", []proto.Launcher{
 		{Name: "gw-claude", Source: "persona", Agent: "claude"},
 	}, i18n.En)
 	if chkScope.Status != devicewire.DoctorStatusWarn || len(chkScope.Items) != 1 || !strings.Contains(chkScope.Items[0], "gw-claude") {

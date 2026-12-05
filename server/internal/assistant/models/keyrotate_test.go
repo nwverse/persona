@@ -1,6 +1,4 @@
-//go:build !assistant_shard || assistant_models
-
-package assistant
+package models
 
 import (
 	"bytes"
@@ -15,8 +13,6 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
-
-	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/managerconf"
 	"github.com/nwverse/persona/server/internal/secretkey"
@@ -50,9 +46,9 @@ func newRotRigSets(t *testing.T, sets db.Sets) *rotRig {
 	t.Helper()
 	r := &rotRig{t: t, url: newMigratedDatabase(t, sets), home: t.TempDir()}
 	ctx := context.Background()
-	was := models.OldKeyGrace
-	models.OldKeyGrace = 0 // the old key goes as soon as nothing else holds it (TestTheOldKeyStaysForItsGrace has one)
-	t.Cleanup(func() { models.OldKeyGrace = was })
+	was := oldKeyGrace
+	oldKeyGrace = 0 // the old key goes as soon as nothing else holds it (TestTheOldKeyStaysForItsGrace has one)
+	t.Cleanup(func() { oldKeyGrace = was })
 	d, err := db.Open(ctx, r.url, db.ManagerSet)
 	if err != nil {
 		t.Fatal(err)
@@ -134,7 +130,7 @@ func (r *rotRig) logged(part string) bool {
 }
 
 func (r *rotRig) rotate() error {
-	_, err := models.RotateSecretKey(context.Background(), r.d, r.home, r.key, r.logf)
+	_, err := RotateSecretKey(context.Background(), r.d, r.home, r.key, r.logf)
 	return err
 }
 
@@ -180,7 +176,7 @@ func (r *rotRig) rotated() []byte {
 // waitAlone waits for the connections of a pool just closed (another manager process) to leave the server.
 func (r *rotRig) waitAlone() {
 	r.t.Helper()
-	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(100 * time.Millisecond) {
+	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(100 * time.Millisecond) { // sleep-ok: poll interval of a deadline loop; moved unchanged from keyrotate_test.go (#23574)
 		if n, err := r.d.OtherManagers(context.Background()); err == nil && n == 0 {
 			return
 		}
@@ -191,7 +187,7 @@ func (r *rotRig) waitAlone() {
 // waitGone waits for the old key's file to be deleted.
 func (r *rotRig) waitGone() {
 	r.t.Helper()
-	for deadline := time.Now().Add(15 * time.Second); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
+	for deadline := time.Now().Add(15 * time.Second); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) { // sleep-ok: poll interval of a deadline loop; moved unchanged from keyrotate_test.go (#23574)
 		if !r.prevKept() {
 			return
 		}
@@ -300,14 +296,14 @@ func TestTheRotationGoesOnAfterAStop(t *testing.T) {
 	for _, step := range []string{"kept", "staged", "resealed", "swapped", "drop"} {
 		t.Run(step, func(t *testing.T) {
 			r := newRotRig(t)
-			models.KeyRotationStep = func(s string) error {
+			keyRotationStep = func(s string) error {
 				if s == step {
-					return models.ErrStopped
+					return errStopped
 				}
 				return nil
 			}
 			err := r.rotate()
-			models.KeyRotationStep = func(string) error { return nil }
+			keyRotationStep = func(string) error { return nil }
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -346,7 +342,7 @@ func TestTwoRotationsAtOnce(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			_, errs[i] = models.RotateSecretKey(context.Background(), d, r.home, r.key, r.logf)
+			_, errs[i] = RotateSecretKey(context.Background(), d, r.home, r.key, r.logf)
 		}()
 	}
 	wg.Wait()
@@ -385,7 +381,7 @@ func TestTheRotationNeverTouchesTheHubs(t *testing.T) {
 		if got := managerconf.OwnFile(r.home, managerconf.SecretKey); got != hubPath {
 			t.Fatalf("OwnFile %s", got)
 		}
-		if _, err := models.RotateSecretKey(context.Background(), r.d, r.home, hubPath, r.logf); err != nil {
+		if _, err := RotateSecretKey(context.Background(), r.d, r.home, hubPath, r.logf); err != nil {
 			t.Fatal(err)
 		}
 		if b, err := os.ReadFile(hubPath); err != nil || !bytes.Equal(b, r.hubKey) {
@@ -409,7 +405,7 @@ func TestTheRotationNeverTouchesTheHubs(t *testing.T) {
 		}
 		defer shared.Close()
 		before := r.value(`SELECT sealed FROM connector_secrets`)
-		if _, err := models.RotateSecretKey(context.Background(), shared, r.home, r.key, r.logf); err != nil {
+		if _, err := RotateSecretKey(context.Background(), shared, r.home, r.key, r.logf); err != nil {
 			t.Fatal(err)
 		}
 		if !bytes.Equal(r.current(), r.hubKey) || r.value(`SELECT sealed FROM connector_secrets`) != before || r.prevKept() {
@@ -421,7 +417,7 @@ func TestTheRotationNeverTouchesTheHubs(t *testing.T) {
 // A legacy mail file not imported yet holds passwords sealed with the old key: the old key stays until it is.
 func TestTheOldKeyStaysForALegacyMailFile(t *testing.T) {
 	r := newRotRig(t)
-	legacy := filepath.Join(r.home, models.LegacyMailFile)
+	legacy := filepath.Join(r.home, legacyMailFile)
 	if err := os.WriteFile(legacy, []byte(`{"accounts":[]}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -511,29 +507,29 @@ func TestTheOldKeyGoesWhileItRuns(t *testing.T) {
 	if _, err := other.SealingKey(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	pending, err := models.RotateSecretKey(context.Background(), r.d, r.home, r.key, r.logf)
+	pending, err := RotateSecretKey(context.Background(), r.d, r.home, r.key, r.logf)
 	if err != nil || !pending || !r.prevKept() {
 		t.Fatalf("pending %v %v kept %v", pending, err, r.prevKept())
 	}
 	key := r.rotated()
-	defer func(was time.Duration) { models.OldKeyCheckEvery = was }(models.OldKeyCheckEvery)
-	models.OldKeyCheckEvery = 50 * time.Millisecond
+	defer func(was time.Duration) { oldKeyCheckEvery = was }(oldKeyCheckEvery)
+	oldKeyCheckEvery = 50 * time.Millisecond
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		models.KeepDroppingOldKey(ctx, r.d, r.home, r.key, r.logf)
+		KeepDroppingOldKey(ctx, r.d, r.home, r.key, r.logf)
 	}()
 	late := r.seal(r.hubKey, "tg-session") // what the other process sealed meanwhile
 	r.exec(`UPDATE connector_secrets SET sealed = $1`, late)
-	time.Sleep(200 * time.Millisecond)
+	time.Sleep(200 * time.Millisecond) // sleep-ok: the old key checker runs a few rounds (every 50 ms) while the other process holds the key; moved unchanged from keyrotate_test.go (#23574)
 	if !r.prevKept() {
 		t.Fatal("dropped while the other process runs")
 	}
 	// a check that fails meanwhile (the record cannot be read) is tried again, not given up
 	r.exec(`ALTER TABLE sealing_key RENAME TO sealing_key_away`)
-	time.Sleep(300 * time.Millisecond)
+	time.Sleep(300 * time.Millisecond) // sleep-ok: the checker meets the unreadable record a few times before it comes back; moved unchanged from keyrotate_test.go (#23574)
 	r.exec(`ALTER TABLE sealing_key_away RENAME TO sealing_key`)
 	select {
 	case <-done:
@@ -551,7 +547,7 @@ func TestTheOldKeyGoesWhileItRuns(t *testing.T) {
 		_, err := secretkey.OpenWith(key, r.value(`SELECT sealed FROM connector_secrets`))
 		return err == nil
 	}
-	for deadline := time.Now().Add(10 * time.Second); !resealed(); time.Sleep(50 * time.Millisecond) {
+	for deadline := time.Now().Add(10 * time.Second); !resealed(); time.Sleep(50 * time.Millisecond) { // sleep-ok: poll interval of a deadline loop; moved unchanged from keyrotate_test.go (#23574)
 		if time.Now().After(deadline) {
 			t.Fatalf("a value written back with the old key was not sealed again: %v", r.logs)
 		}
@@ -568,7 +564,7 @@ func TestTheOldKeyGoesWhileItRuns(t *testing.T) {
 	fresh := newRotRig(t)
 	ctx2, cancel2 := context.WithTimeout(context.Background(), 300*time.Millisecond)
 	defer cancel2()
-	models.KeepDroppingOldKey(ctx2, fresh.d, fresh.home, fresh.key, fresh.logf)
+	KeepDroppingOldKey(ctx2, fresh.d, fresh.home, fresh.key, fresh.logf)
 	if !bytes.Equal(fresh.current(), fresh.hubKey) {
 		t.Fatal("the watcher rotated")
 	}
@@ -578,8 +574,8 @@ func TestTheOldKeyGoesWhileItRuns(t *testing.T) {
 // counted); the watcher deletes it once that is over.
 func TestTheOldKeyStaysForItsGrace(t *testing.T) {
 	r := newRotRig(t)
-	models.OldKeyGrace = time.Hour
-	pending, err := models.RotateSecretKey(context.Background(), r.d, r.home, r.key, r.logf)
+	oldKeyGrace = time.Hour
+	pending, err := RotateSecretKey(context.Background(), r.d, r.home, r.key, r.logf)
 	if err != nil || !pending || !r.prevKept() || !r.logged("after the rotation") {
 		t.Fatalf("pending %v %v kept %v: %v", pending, err, r.prevKept(), r.logs)
 	}
@@ -587,14 +583,14 @@ func TestTheOldKeyStaysForItsGrace(t *testing.T) {
 	if err := r.rotate(); err != nil || !r.prevKept() { // a start within the grace keeps it too
 		t.Fatalf("dropped within the grace: %v", err)
 	}
-	models.OldKeyGrace = 0
-	defer func(was time.Duration) { models.OldKeyCheckEvery = was }(models.OldKeyCheckEvery)
-	models.OldKeyCheckEvery = 50 * time.Millisecond
+	oldKeyGrace = 0
+	defer func(was time.Duration) { oldKeyCheckEvery = was }(oldKeyCheckEvery)
+	oldKeyCheckEvery = 50 * time.Millisecond
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		models.KeepDroppingOldKey(ctx, r.d, r.home, r.key, r.logf)
+		KeepDroppingOldKey(ctx, r.d, r.home, r.key, r.logf)
 	}()
 	r.waitGone()
 	cancel()
@@ -606,14 +602,14 @@ func TestTheOldKeyStaysForItsGrace(t *testing.T) {
 func TestAStartThatCannotReadTheRecord(t *testing.T) {
 	freshDatabases(t) // renames a table away and back
 	r := newRotRig(t)
-	models.KeyRotationStep = func(s string) error {
+	keyRotationStep = func(s string) error {
 		if s == "resealed" {
-			return models.ErrStopped
+			return errStopped
 		}
 		return nil
 	}
 	err := r.rotate()
-	models.KeyRotationStep = func(string) error { return nil }
+	keyRotationStep = func(string) error { return nil }
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -632,7 +628,7 @@ func TestAStartThatCannotReadTheRecord(t *testing.T) {
 // and finishes; the new key is never deleted.
 func TestACommitWhoseAnswerWasLost(t *testing.T) {
 	r := newRotRig(t)
-	models.KeyRotationReseal = func(ctx context.Context, d *db.DB, fn func(string) (string, db.ResealOutcome, error), expect string, rec *db.SealingKey) (db.ResealReport, error) {
+	keyRotationReseal = func(ctx context.Context, d *db.DB, fn func(string) (string, db.ResealOutcome, error), expect string, rec *db.SealingKey) (db.ResealReport, error) {
 		rep, err := d.ResealSecrets(ctx, fn, expect, rec)
 		if err == nil {
 			err = fmt.Errorf("%w: unexpected EOF", db.ErrCommitUnknown)
@@ -653,7 +649,7 @@ func TestACommitWhoseAnswerWasLost(t *testing.T) {
 // file goes, nothing changed, and the next start rotates.
 func TestACommitThatDidNotGoThrough(t *testing.T) {
 	r := newRotRig(t)
-	models.KeyRotationReseal = func(context.Context, *db.DB, func(string) (string, db.ResealOutcome, error), string, *db.SealingKey) (db.ResealReport, error) {
+	keyRotationReseal = func(context.Context, *db.DB, func(string) (string, db.ResealOutcome, error), string, *db.SealingKey) (db.ResealReport, error) {
 		return db.ResealReport{}, fmt.Errorf("%w: unexpected EOF", db.ErrCommitUnknown)
 	}
 	if err := r.rotate(); err != nil {
@@ -674,7 +670,7 @@ func TestACommitThatDidNotGoThrough(t *testing.T) {
 }
 
 func restoreReseal() {
-	models.KeyRotationReseal = func(ctx context.Context, d *db.DB, fn func(string) (string, db.ResealOutcome, error), expect string, rec *db.SealingKey) (db.ResealReport, error) {
+	keyRotationReseal = func(ctx context.Context, d *db.DB, fn func(string) (string, db.ResealOutcome, error), expect string, rec *db.SealingKey) (db.ResealReport, error) {
 		return d.ResealSecrets(ctx, fn, expect, rec)
 	}
 }
@@ -721,7 +717,7 @@ func TestRotationsWhoseLockWasLost(t *testing.T) {
 				wg.Add(1)
 				go func() {
 					defer wg.Done()
-					k, ok := models.NewKeyRotation(context.Background(), d, r.home, r.key, r.logf)
+					k, ok := newKeyRotation(context.Background(), d, r.home, r.key, r.logf)
 					if !ok {
 						errs[j] = errors.New("refused")
 						return
@@ -757,7 +753,7 @@ func TestResealRemembered(t *testing.T) {
 	if r.prevKept() {
 		t.Fatal("kept")
 	}
-	k, ok := models.NewKeyRotation(context.Background(), r.d, r.home, r.key, r.logf)
+	k, ok := newKeyRotation(context.Background(), r.d, r.home, r.key, r.logf)
 	if !ok {
 		t.Fatal("refused")
 	}

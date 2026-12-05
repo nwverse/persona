@@ -151,7 +151,7 @@ func validateExtensionChannelSpec(channelName string, spec assistantwire.Extensi
 		return err
 	}
 	for _, da := range spec.DefaultAliases {
-		if strings.TrimSpace(da.Name) == "" || len(da.Name) > 80 || !ManagedLauncherName.MatchString(da.Name) {
+		if strings.TrimSpace(da.Name) == "" || len(da.Name) > 80 || !managedLauncherName.MatchString(da.Name) {
 			return errors.New("invalid default_aliases: invalid alias name")
 		}
 		if (da.Runtime == "" && da.API == "") || (da.Runtime != "" && da.API != "") {
@@ -199,7 +199,7 @@ func mergeExtensionChannelSpec(
 		c.Models = slices.Clone(spec.Models)
 		c.DiscoveredModels = slices.Clone(spec.Models)
 	} else {
-		merged, manual := MergeOwnedDiscovery(c.Models, c.DiscoveredModels, spec.Models, c.DiscoveryManual)
+		merged, manual := mergeOwnedDiscovery(c.Models, c.DiscoveredModels, spec.Models, c.DiscoveryManual)
 		c.Models = merged
 		c.DiscoveredModels = slices.Clone(spec.Models)
 		c.DiscoveryManual = manual
@@ -286,7 +286,7 @@ func (s *Component) AdoptExtensionChannel(ctx context.Context, name string, req 
 	if extID == "" || contribID == "" {
 		return i18n.Err("assistant-execution.err_channel_field", i18n.Args{"channel": name, "field": "extension"})
 	}
-	if len(name) > 64 || !ManagedLauncherName.MatchString(name) {
+	if len(name) > 64 || !managedLauncherName.MatchString(name) {
 		return i18n.Err("assistant-execution.err_channel_name", i18n.Args{"name": name})
 	}
 

@@ -129,68 +129,6 @@ func TestResolveFillsEmptyDimensions(t *testing.T) {
 	}
 }
 
-// A managed provider model saved with NoEffort: true carries EffortWire{Via: EffortNone} into ChannelModel so verdicts
-// judge it once without catalog effort backfill and explicit effort requests warn as ignored. The reverse projection
-// (storedChannel.providerModels) preserves EffortNone as ProviderModel.NoEffort.
-func TestChannelModelsAndVerdictsHonorNoEffort(t *testing.T) {
-	modelList := models.ChannelModels([]proto.ProviderModel{
-		{ID: "claude-opus-5-5", NoEffort: true},
-		{ID: "claude-sonnet-5", NoEffort: true, Efforts: []string{"low"}, DefaultEffort: "low"},
-		{ID: "claude-opus-5"},
-	}, proto.ProtocolAnthropicMessages)
-	if len(modelList) != 3 {
-		t.Fatalf("models = %+v", modelList)
-	}
-	for _, idx := range []int{0, 1} {
-		m := modelList[idx]
-		if m.EffortWire == nil || m.EffortWire.Via != proto.EffortNone || len(m.Efforts) != 0 || m.DefaultEffort != "" {
-			t.Errorf("channelModels[%d] (%s) = %+v, want EffortWire{Via: none} and empty efforts", idx, m.Canonical, m)
-		}
-	}
-	if m := modelList[2]; m.EffortWire != nil || len(m.Efforts) != 0 {
-		t.Errorf("channelModels[2] (%s) = %+v, want unknown efforts (nil EffortWire)", m.Canonical, m)
-	}
-
-	d := models.ExecDecl{Runtimes: models.MergeRuntimeCaps(models.BuiltinRuntimeCaps(), nil), Channels: map[string]proto.ChannelSupply{},
-		Machines: map[string]proto.MachineReadiness{}}
-	d.Channels["gw"] = proto.ChannelSupply{Name: "gw", Kind: proto.ChannelManaged, Runtime: "claude",
-		Endpoints: []proto.WireProtocol{proto.ProtocolAnthropicMessages}, Models: modelList}
-	d.Machines["m1"] = proto.MachineReadiness{Machine: "m1", Online: true, Known: true, Runtimes: []string{"claude"},
-		Channels: []string{"gw"}}
-	d.Channels = models.RunnableRuntimes(d.Channels, d.Runtimes)
-
-	got := map[string][]string{}
-	for _, v := range d.Verdicts("m1", i18n.Lang("en")) {
-		key := v.Spec.Channel + " " + v.Spec.Model
-		got[key] = append(got[key], v.Spec.Effort)
-	}
-	all := []string{"low", "medium", "high", "xhigh", "max"}
-	for key, want := range map[string][]string{
-		"gw claude-opus-5-5": {""},
-		"gw claude-sonnet-5": {""},
-		"gw claude-opus-5":   all,
-	} {
-		if !slices.Equal(got[key], want) {
-			t.Errorf("%s: verdicts efforts %q, want %q", key, got[key], want)
-		}
-	}
-	if v := d.Judge(proto.ExecutionSpec{Runtime: "claude", Channel: "gw", Model: "claude-opus-5-5", Effort: "high"}, "m1"); v.WireEffort != "" || !slices.Contains(reasonCodes(v), proto.ReasonEffortIgnored) {
-		t.Errorf("judge explicit effort on NoEffort model = %+v, want ReasonEffortIgnored and empty wireEffort", v)
-	}
-
-	ch := models.StoredChannel{
-		Name: "ch",
-		Models: []proto.ChannelModel{
-			{Canonical: "claude-opus-5-5", EffortWire: &proto.EffortWire{Via: proto.EffortNone}},
-			{Canonical: "claude-opus-5"},
-		},
-	}
-	pms := ch.ProviderModels()
-	if len(pms) != 2 || !pms[0].NoEffort || len(pms[0].Efforts) != 0 || pms[1].NoEffort {
-		t.Errorf("storedChannel.providerModels() = %+v, want [0].NoEffort=true and [1].NoEffort=false", pms)
-	}
-}
-
 // One channel, one key, one scope: two runtimes run it through two launcher aliases, which every launcher reader
 // sees and launchers.managed never keeps; they are edited only through the channel.
 func TestSharedChannelAliases(t *testing.T) {
@@ -424,40 +362,6 @@ func TestChannelModelPolicy(t *testing.T) {
 	}
 }
 
-// Claude Code on a gateway that serves Gemini over Messages: the protocols meet, the families do not, so it is an
-// experimental bridge (allowed, with a notice); the effort travels as the model id's suffix and not as --effort.
-func TestCrossFamilyBridgeAndSuffixEffort(t *testing.T) {
-	d := models.ExecDecl{Runtimes: models.MergeRuntimeCaps(models.BuiltinRuntimeCaps(), nil), Channels: map[string]proto.ChannelSupply{},
-		Machines: map[string]proto.MachineReadiness{}}
-	d.Channels["ag"] = proto.ChannelSupply{Name: "ag", Kind: proto.ChannelManaged,
-		Endpoints:   []proto.WireProtocol{proto.ProtocolAnthropicMessages, proto.ProtocolOpenAIResponses, proto.ProtocolGeminiNative},
-		ModelPolicy: &proto.ModelPolicy{Mode: proto.ModelPolicyPassthrough},
-		Models: []proto.ChannelModel{{Canonical: "gemini-4-neon", Efforts: []string{"high", "xhigh"},
-			EffortWire: &proto.EffortWire{Via: proto.EffortModelSuffix, Map: map[string]string{"xhigh": "gemini-4-neon-xhigh"}}}}}
-	d.Channels = models.RunnableRuntimes(d.Channels, d.Runtimes)
-	if got := d.Channels["ag"].Runtimes; !slices.Equal(got, []string{"agy", "claude", "codex", "omp"}) {
-		t.Fatalf("runtimes by protocol = %v", got)
-	}
-	v := d.Judge(proto.ExecutionSpec{Runtime: "claude", Channel: "ag", Model: "gemini-4-neon", Effort: "xhigh"}, "")
-	if v.Blocked() || v.Tier != proto.EdgeBridgedExperimental || !slices.Contains(reasonCodes(v), proto.ReasonBridgedExperimental) ||
-		v.WireModel != "gemini-4-neon-xhigh" || v.WireEffort != "" || v.Launcher != "" {
-		t.Fatalf("claude running gemini = %+v", v)
-	}
-	if v := d.Judge(proto.ExecutionSpec{Runtime: "claude", Channel: "ag", Model: "gemini-4-neon-high"}, ""); v.Spec.Model != "gemini-4-neon" ||
-		v.Spec.Effort != "high" || v.WireModel != "gemini-4-neon-high" {
-		t.Fatalf("a suffixed id = %+v", v)
-	}
-	if v := d.Judge(proto.ExecutionSpec{Runtime: "agy", Channel: "ag", Model: "gemini-4-neon"}, ""); v.Tier == proto.EdgeBridgedExperimental || v.Blocked() {
-		t.Fatalf("agy running gemini = %+v", v)
-	}
-	if v := d.Resolve(proto.ExecutionSpec{Channel: "ag", Model: "gemini-4-neon"}, ""); v.Spec.Runtime != "agy" {
-		t.Fatalf("resolve prefers the family's own runtime: %+v", v)
-	}
-	if v := d.Judge(proto.ExecutionSpec{Runtime: "pi", Channel: "ag"}, ""); reasonCodes(v)[0] != proto.ReasonRuntimeUnmanaged {
-		t.Fatalf("an unmanaged runtime = %+v", v)
-	}
-}
-
 // Four launchers of the same gateway (Claude Code, Codex, Antigravity, a direct Messages API) fold into one channel of
 // three protocols: their names stay their runtimes' aliases, their addresses their protocols'.
 func TestReplaceLaunchersMergesIntoOneMultiProtocolChannel(t *testing.T) {
@@ -525,61 +429,6 @@ func TestReplaceLaunchersMergesIntoOneMultiProtocolChannel(t *testing.T) {
 	again := strings.Replace(body, `"replace_launchers":["gate","gate-codex","agy-gate","gate_api"]`, `"replace_launchers":["gate2"]`, 1)
 	if code, raw := launcherCall(t, mux, "PUT", "/api/v1/execution/channels/gate", strings.Replace(again, `"replace_launchers":["gate2"]`, `"replace_launchers":["gate2","gate2"]`, 1)); code != 400 {
 		t.Fatalf("folded twice = %d %s", code, raw)
-	}
-}
-
-// The alias an older computer reads carries the launch tuning kept for its slot, and keepAliasName keeps it when a
-// name without tuning replaces it.
-func TestChannelAliasKeepsLaunchTuning(t *testing.T) {
-	caps := models.MergeRuntimeCaps(models.BuiltinRuntimeCaps(), nil)
-	c := models.StoredChannel{Name: "gw", BaseURL: "https://gw.example.com",
-		Endpoints: []proto.ChannelEndpoint{{Protocol: proto.ProtocolAnthropicMessages}, {Protocol: proto.ProtocolOpenAIResponses}}}
-	c.KeepAliasName(models.ChannelAliasName{Runtime: "claude", Name: "gw", SmallModel: "s", CompactWindow: 120000})
-	c.KeepAliasName(models.ChannelAliasName{Runtime: "codex", Name: "gw-cx", Args: []string{"--x"}})
-	c.KeepAliasName(models.ChannelAliasName{Runtime: "claude", Name: "gw", Model: "m2"})
-	got := map[string]models.StoredLauncher{}
-	for _, r := range c.Runs(caps) {
-		got[r.Name] = c.Alias(r)
-	}
-	if l := got["gw"]; l.SmallModel != "s" || l.CompactWindow != 120000 || l.Model != "m2" {
-		t.Fatalf("claude alias = %+v", l.ManagedLauncher)
-	}
-	if l := got["gw-cx"]; !slices.Equal(l.Args, []string{"--x"}) || l.SmallModel != "" {
-		t.Fatalf("codex alias = %+v", l.ManagedLauncher)
-	}
-	got["gw-cx"].Args[0] = "changed"
-	if r := c.AliasNames[slices.IndexFunc(c.AliasNames, func(n models.ChannelAliasName) bool { return n.Name == "gw-cx" })]; r.Args[0] != "--x" {
-		t.Fatalf("the alias shares the channel's args: %+v", r)
-	}
-}
-
-// A channel stored with bindings (before endpoints had fields) reads as endpoints and alias names: the names, the
-// per-binding Base URL and a direct API binding all survive.
-func TestLegacyStoredBindingsRead(t *testing.T) {
-	caps := models.MergeRuntimeCaps(models.BuiltinRuntimeCaps(), nil)
-	var c models.StoredChannel
-	raw := `{"name":"gw","base_url":"https://gw.example.com","endpoints":["anthropic_messages","openai_responses"],
-		"bindings":[{"runtime":"codex","alias":"gw-cx","base_url":"https://gw.example.com/v1"},{"api":"messages","alias":"gw-api","runtime":""}]}`
-	if err := json.Unmarshal([]byte(raw), &c); err != nil {
-		t.Fatal(err)
-	}
-	runs := c.Runs(caps)
-	names := map[string]models.ChannelRun{}
-	for _, r := range runs {
-		names[r.Name] = r
-	}
-	if r := names["gw-cx"]; r.Runtime != "codex" || r.BaseURL != "https://gw.example.com/v1" {
-		t.Fatalf("codex = %+v (%+v)", r, runs)
-	}
-	if r := names["gw-api"]; r.API != "messages" || r.Protocol != proto.ProtocolAnthropicMessages {
-		t.Fatalf("direct API = %+v", r)
-	}
-	if _, ok := names["gw-claude"]; !ok {
-		t.Fatalf("claude speaks Messages and runs under the default name: %+v", runs)
-	}
-	v := c.View(caps)
-	if out, _ := json.Marshal(v); strings.Contains(string(out), `"bindings"`) || len(v.Aliases) != len(runs) {
-		t.Fatalf("view = %s", out)
 	}
 }
 

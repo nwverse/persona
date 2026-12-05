@@ -45,7 +45,7 @@ func (s *Component) modelRun(ctx context.Context, c ai.Config, r ai.Request) (ai
 		ctx, cancel = context.WithTimeout(ctx, modelRunTimeout)
 		defer cancel()
 	}
-	p := proto.ModelRunParams{Launcher: c.RunLauncher, Model: c.Model, System: r.System, Prompt: RunPrompt(r.Messages)}
+	p := proto.ModelRunParams{Launcher: c.RunLauncher, Model: c.Model, System: r.System, Prompt: runPrompt(r.Messages)}
 	if c.OrchestratorPlanner != "" || c.OrchestratorExecutor != "" {
 		p.Orchestrator = (&proto.OrchestratorConfig{
 			Planner:  c.OrchestratorPlanner,
@@ -328,8 +328,8 @@ func (c *Component) runLauncherAgent(ctx context.Context, machine, name string) 
 	return viewAgent(LauncherView{Name: name})
 }
 
-// RunPrompt is the conversation as the CLI reads it: a single user turn as it is, several as one transcript.
-func RunPrompt(turns []ai.Message) string {
+// runPrompt is the conversation as the CLI reads it: a single user turn as it is, several as one transcript.
+func runPrompt(turns []ai.Message) string {
 	if len(turns) == 1 && turns[0].Role == ai.RoleUser {
 		return turns[0].Content
 	}

@@ -12,17 +12,17 @@ import (
 // to the extension. The rules live in internal/jsonsubset, shared with the subscriptions' tool arguments. The schema
 // goes to the model as the extension wrote it (tools/json_schema).
 
-// CompileSchema reads a json_schema: a JSON object, whose local $refs resolve.
-func CompileSchema(raw json.RawMessage) (map[string]any, error) { return jsonsubset.Compile(raw) }
+// compileSchema reads a json_schema: a JSON object, whose local $refs resolve.
+func compileSchema(raw json.RawMessage) (map[string]any, error) { return jsonsubset.Compile(raw) }
 
-// ValidateSchema says what in v does not match schema, "" when it does.
-func ValidateSchema(root, schema map[string]any, v any, at string, depth int) string {
+// validateSchema says what in v does not match schema, "" when it does.
+func validateSchema(root, schema map[string]any, v any, at string, depth int) string {
 	return jsonsubset.ValidateAt(root, schema, v, at, depth)
 }
 
-// DecodeReply finds the JSON value in a model's reply: the whole reply, else inside a code fence, else its first
+// decodeReply finds the JSON value in a model's reply: the whole reply, else inside a code fence, else its first
 // object or array.
-func DecodeReply(text string) (any, error) {
+func decodeReply(text string) (any, error) {
 	try := func(s string) (any, bool) {
 		dec := json.NewDecoder(strings.NewReader(s))
 		dec.UseNumber()

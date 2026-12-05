@@ -111,7 +111,7 @@ func importEnvSkip(k, v string) string {
 	if shellExpands(v) {
 		return envSkipShell // Persona stores text: what the shell would make of it is not known here
 	}
-	if _, ok := ImportEnvLine(k, v); !ok {
+	if _, ok := importEnvLine(k, v); !ok {
 		return envSkipShell
 	}
 	return ""
@@ -120,10 +120,10 @@ func importEnvSkip(k, v string) string {
 // shellExpands: the shell would make something else of v ($…, `…`, a leading ~).
 func shellExpands(v string) bool { return strings.ContainsAny(v, "$`") || strings.HasPrefix(v, "~") }
 
-// ImportEnvLine is k=v as one line of a provider's env that the node's envLine (node/launcherenv.go) reads back as
+// importEnvLine is k=v as one line of a provider's env that the node's envLine (node/launcherenv.go) reads back as
 // exactly v: quoted with "…" when v has a blank, # or a quote, with '…' when it has a " (there is no escape). False
 // when no line holds it: a line break or NUL, both quotes, or a name that is not a shell variable's.
-func ImportEnvLine(k, v string) (string, bool) {
+func importEnvLine(k, v string) (string, bool) {
 	if !envName.MatchString(k) || strings.ContainsAny(v, "\n\r\x00") {
 		return "", false
 	}
@@ -141,9 +141,9 @@ func ImportEnvLine(k, v string) (string, bool) {
 	return "", false
 }
 
-// ImportEnv is an alias's variables as a provider's env: the lines (sorted by name), their names, and the variables
+// importEnv is an alias's variables as a provider's env: the lines (sorted by name), their names, and the variables
 // left out with why (sorted by name). A proxy variable with a user in it is a credential left out.
-func ImportEnv(env map[string]string) (lines string, names []string, skipped []SkippedEnv) {
+func importEnv(env map[string]string) (lines string, names []string, skipped []SkippedEnv) {
 	keys := make([]string, 0, len(env))
 	for k := range env {
 		keys = append(keys, k)
@@ -169,7 +169,7 @@ func ImportEnv(env map[string]string) (lines string, names []string, skipped []S
 			skipped = append(skipped, SkippedEnv{Name: k, Reason: envSkipLimit})
 			continue
 		}
-		line, _ := ImportEnvLine(k, v)
+		line, _ := importEnvLine(k, v)
 		kept = append(kept, line)
 		names = append(names, k)
 	}

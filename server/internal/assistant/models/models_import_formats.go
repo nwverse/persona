@@ -26,7 +26,7 @@ import (
 func launchGateway(env map[string]string) (base, code string) {
 	raw := strings.TrimSpace(env["ANTHROPIC_BASE_URL"])
 	if raw == "" {
-		return "", NoteNoGateway
+		return "", noteNoGateway
 	}
 	if code := gatewayRefused(raw); code != "" {
 		return "", code
@@ -39,9 +39,9 @@ func launchGateway(env map[string]string) (base, code string) {
 func gatewayRefused(raw string) string {
 	switch {
 	case shellExpands(raw):
-		return NoteURLShell
+		return noteURLShell
 	case urlWithUser(raw):
-		return NoteURLUser
+		return noteURLUser
 	case strings.ContainsAny(raw, "?#"):
 		return noteURLQuery
 	}
@@ -80,7 +80,7 @@ func groupDraft(g ImportGroup, env map[string]string) pasteDraft {
 		d.Provider.Proxy = l.Proxy
 	}
 	slices.SortStableFunc(skipped, func(a, b SkippedEnv) int { return strings.Compare(a.Name, b.Name) })
-	d.SkippedEnv = skipped[:min(len(skipped), PasteSkippedMost)]
+	d.SkippedEnv = skipped[:min(len(skipped), pasteSkippedMost)]
 	d.setArgs(l.Args)
 	d.setHeaders(parseHeaders(g.HeadersSecret), false)
 	d.setKey(g.KeySecret)
@@ -114,9 +114,9 @@ func holdsSecretWord(s string) bool {
 	return slices.ContainsFunc(pasteSecretWords, func(w string) bool { return strings.Contains(s, w) })
 }
 
-// NameWords is a name's words, upper-cased: split at - _ . and blanks and where camelCase starts a word (XApiKey:
+// nameWords is a name's words, upper-cased: split at - _ . and blanks and where camelCase starts a word (XApiKey:
 // X, API, KEY; bypassPermissions: BYPASS, PERMISSIONS).
-func NameWords(s string) []string {
+func nameWords(s string) []string {
 	var words []string
 	var cur []rune
 	rs := []rune(s)
@@ -145,7 +145,7 @@ var secretHeaderWords = []string{"PWD", "HMAC", "SIG", "SIGNATURE", "OTP", "SID"
 // secretHeader: a header that is a credential, by its name (pasteSecretWords, secretHeaderWords) or its value
 // (secretValue).
 func secretHeader(name, value string) bool {
-	return holdsSecretWord(name) || slices.ContainsFunc(NameWords(name), func(w string) bool { return slices.Contains(secretHeaderWords, w) }) ||
+	return holdsSecretWord(name) || slices.ContainsFunc(nameWords(name), func(w string) bool { return slices.Contains(secretHeaderWords, w) }) ||
 		secretValue(value)
 }
 
@@ -186,14 +186,14 @@ func (d *pasteDraft) setArgs(args []string) {
 		value := a
 		if name, ok := strings.CutPrefix(a, "-"); ok {
 			name, value, _ = strings.Cut(name, "=")
-			if slices.ContainsFunc(NameWords(name), func(w string) bool { return slices.Contains(secretOptionWords, w) }) {
+			if slices.ContainsFunc(nameWords(name), func(w string) bool { return slices.Contains(secretOptionWords, w) }) {
 				return true
 			}
 		}
 		return strings.ContainsAny(value, "{=") || secretValue(value)
 	}
 	if slices.ContainsFunc(args, risky) {
-		addNote(&d.Notes, pasteNote{Code: NoteArgsLeftOut})
+		addNote(&d.Notes, pasteNote{Code: noteArgsLeftOut})
 		return
 	}
 	d.Provider.Args = args
@@ -247,7 +247,7 @@ func parseShell(lines []shellcmd.Line) PasteResult {
 	// Past pasteLaunchMost claude launches or pasteEnvMost variables the rest is not read (too_many): each launch's
 	// draft reads all of E, so the two bound the work. Aliases on one gateway still merge, exports below them still count.
 	recognized, cut := false, false
-	launched := func() bool { cut = len(aliases)+len(commands) == PasteLaunchMost; return cut }
+	launched := func() bool { cut = len(aliases)+len(commands) == pasteLaunchMost; return cut }
 read:
 	for _, l := range lines {
 		if t := strings.TrimSpace(l.Text); t == "" || strings.HasPrefix(t, "#") {
@@ -255,7 +255,7 @@ read:
 		}
 		segs, ok := shellcmd.Split(l.Text)
 		if !ok {
-			tell(l.Start, NoteLineUnused, l.Start, "")
+			tell(l.Start, noteLineUnused, l.Start, "")
 			continue
 		}
 		for _, seg := range segs {
@@ -265,7 +265,7 @@ read:
 			case words[0] == "alias":
 				defs := shellcmd.AliasDefs(words)
 				if len(defs) == 0 {
-					tell(l.Start, NoteLineUnused, l.Start, "")
+					tell(l.Start, noteLineUnused, l.Start, "")
 				}
 				for _, d := range defs {
 					recognized = true
@@ -273,7 +273,7 @@ read:
 					aliases = slices.DeleteFunc(aliases, func(o shellLaunch) bool { return o.alias == d.Name })
 					a, ok := shellcmd.ClaudeCommand(d.Value)
 					if !ok {
-						tell(l.Start, NoteNotClaude, 0, d.Name)
+						tell(l.Start, noteNotClaude, 0, d.Name)
 						continue
 					}
 					if launched() {
@@ -298,7 +298,7 @@ read:
 				own := map[string]string{}
 				i, reset := shellcmd.CommandEnvironment(words, own)
 				if i < 0 || filepath.Base(words[i]) != "claude" {
-					tell(l.Start, NoteNotClaude, l.Start, "")
+					tell(l.Start, noteNotClaude, l.Start, "")
 					continue
 				}
 				recognized = true
@@ -350,10 +350,10 @@ read:
 		switch d, code := envDraft(env, nil); {
 		case code == "":
 			res.Drafts = append(res.Drafts, d)
-		case code != NoteNoGateway:
+		case code != noteNoGateway:
 			tell(baseAt, code, baseAt, "")
 		case setsClaude(env): // a .env of something else is no Claude Code at all
-			tell(len(lines)+1, NoteNoGateway, 0, "")
+			tell(len(lines)+1, noteNoGateway, 0, "")
 		}
 	}
 	slices.SortStableFunc(told, func(a, b placed) int { return a.at - b.at })
@@ -365,7 +365,7 @@ read:
 		}
 	}
 	if cut {
-		res.Notes = append(res.Notes, pasteNote{Code: NoteTooMany})
+		res.Notes = append(res.Notes, pasteNote{Code: noteTooMany})
 	}
 	return res
 }
@@ -392,8 +392,8 @@ func parseSettings(obj map[string]any) PasteResult {
 		return res
 	}
 	if helper, _ := obj["apiKeyHelper"].(string); strings.TrimSpace(helper) != "" {
-		if i := slices.Index(d.Notes, pasteNote{Code: NoteNoKey}); i >= 0 {
-			d.Notes[i] = pasteNote{Code: NoteKeyHelper}
+		if i := slices.Index(d.Notes, pasteNote{Code: noteNoKey}); i >= 0 {
+			d.Notes[i] = pasteNote{Code: noteKeyHelper}
 		}
 	}
 	res.Drafts = append(res.Drafts, d)
@@ -437,7 +437,7 @@ func (d *pasteDraft) setHeaders(hs [][2]string, protocol bool) {
 		}
 		if why == "" {
 			lines = append(lines, h[0]+": "+h[1])
-		} else if len(d.SkippedHeaders) < PasteSkippedMost {
+		} else if len(d.SkippedHeaders) < pasteSkippedMost {
 			d.SkippedHeaders = append(d.SkippedHeaders, skippedHeader{Name: h[0], Reason: why})
 		}
 	}
@@ -563,14 +563,14 @@ func parseCurl(lines []shellcmd.Line, start int, args []string) PasteResult {
 	switch d, code := curlDraft(readCurl(args)); code {
 	case "":
 		res.Drafts = append(res.Drafts, d)
-	case NoteUnrecognized:
+	case noteUnrecognized:
 		return PasteResult{} // no URL that reads: nothing to draft
 	default:
 		res.note(code, start, "")
 	}
 	for _, l := range lines {
 		if t := strings.TrimSpace(l.Text); l.Start > start && t != "" && !strings.HasPrefix(t, "#") {
-			res.Notes = append(res.Notes, pasteNote{Code: NoteLineUnused, Line: l.Start}) // one per line: none twice
+			res.Notes = append(res.Notes, pasteNote{Code: noteLineUnused, Line: l.Start}) // one per line: none twice
 		}
 	}
 	return res
@@ -581,18 +581,18 @@ func curlDraft(c curlRequest) (pasteDraft, string) {
 	raw := c.url
 	switch {
 	case raw == "":
-		return pasteDraft{}, NoteUnrecognized
+		return pasteDraft{}, noteUnrecognized
 	case shellExpands(raw):
-		return pasteDraft{}, NoteURLShell
+		return pasteDraft{}, noteURLShell
 	case !strings.Contains(raw, "://"):
 		raw = "http://" + raw // as curl takes it
 	}
 	u, err := url.Parse(raw)
 	switch {
 	case urlWithUser(raw):
-		return pasteDraft{}, NoteURLUser
+		return pasteDraft{}, noteURLUser
 	case err != nil || u.Host == "":
-		return pasteDraft{}, NoteUnrecognized
+		return pasteDraft{}, noteUnrecognized
 	}
 	var d pasteDraft
 	root, path := u.Scheme+"://"+u.Host, strings.TrimRight(u.EscapedPath(), "/")
@@ -601,22 +601,22 @@ func curlDraft(c curlRequest) (pasteDraft, string) {
 		d.Provider = endpointProvider(e.api, root+strings.TrimSuffix(path, e.path))
 	} else {
 		d.Provider = endpointProvider("messages", root+path)
-		addNote(&d.Notes, pasteNote{Code: NoteCurlPath, Name: u.Path})
+		addNote(&d.Notes, pasteNote{Code: noteCurlPath, Name: u.Path})
 	}
 	p := &d.Provider
 	api := p.Kind == "api"
 	for _, opt := range c.unused {
-		addNote(&d.Notes, pasteNote{Code: NoteCurlOption, Name: opt})
+		addNote(&d.Notes, pasteNote{Code: noteCurlOption, Name: opt})
 	}
 	switch {
 	case c.proxyOpt == "":
 	case api || urlWithUser(c.proxy) || strings.ContainsAny(c.proxy, "?#"): // a direct API takes none; a proxy is kept in the clear
-		addNote(&d.Notes, pasteNote{Code: NoteCurlOption, Name: c.proxyOpt})
+		addNote(&d.Notes, pasteNote{Code: noteCurlOption, Name: c.proxyOpt})
 	default:
 		p.Proxy = c.proxy
 	}
 	if api && c.noProxyOpt != "" {
-		addNote(&d.Notes, pasteNote{Code: NoteCurlOption, Name: c.noProxyOpt})
+		addNote(&d.Notes, pasteNote{Code: noteCurlOption, Name: c.noProxyOpt})
 	} else {
 		p.NoProxy = c.noProxy
 	}
@@ -737,7 +737,7 @@ func parseCindy(data []byte) PasteResult {
 	}
 	var typed *json.UnmarshalTypeError
 	if err := json.Unmarshal(data, &batch); err != nil && !errors.As(err, &typed) {
-		return PasteResult{Notes: []pasteNote{{Code: NoteInvalidJSON}}}
+		return PasteResult{Notes: []pasteNote{{Code: noteInvalidJSON}}}
 	}
 	if batch.Providers == nil {
 		batch.Providers = []json.RawMessage{data}
@@ -746,9 +746,9 @@ func parseCindy(data []byte) PasteResult {
 	for _, raw := range batch.Providers {
 		var p cindyProvider
 		if err := json.Unmarshal(raw, &p); err != nil && !errors.As(err, &typed) {
-			return PasteResult{Notes: []pasteNote{{Code: NoteInvalidJSON}}}
+			return PasteResult{Notes: []pasteNote{{Code: noteInvalidJSON}}}
 		}
-		if res.cindyProvider(p); len(res.Drafts) > PasteMost {
+		if res.cindyProvider(p); len(res.Drafts) > pasteMost {
 			break // too_many: the rest is not read
 		}
 	}
@@ -758,11 +758,11 @@ func parseCindy(data []byte) PasteResult {
 // cindyProvider adds p's draft to res, or the notes why there is none.
 func (res *PasteResult) cindyProvider(p cindyProvider) {
 	if kind := cmp.Or(p.Kind, "custom"); kind != "custom" {
-		res.note(NoteCindyKind, 0, cindyNamed(kind, cindyKinds))
+		res.note(noteCindyKind, 0, cindyNamed(kind, cindyKinds))
 		return
 	}
 	if p.Auth.Method == "oauth" {
-		res.note(NoteCindyAuth, 0, p.Auth.Method)
+		res.note(noteCindyAuth, 0, p.Auth.Method)
 		return
 	}
 	usable := func(protocols ...string) int {
@@ -776,7 +776,7 @@ func (res *PasteResult) cindyProvider(p cindyProvider) {
 	}
 	if pick < 0 {
 		for _, e := range p.Endpoints {
-			res.note(NoteCindyEndpoint, 0, cindyNamed(e.Protocol, cindyProtocols))
+			res.note(noteCindyEndpoint, 0, cindyNamed(e.Protocol, cindyProtocols))
 		}
 		return
 	}
@@ -802,7 +802,7 @@ func (res *PasteResult) cindyProvider(p cindyProvider) {
 	}
 	seen := map[string]bool{}
 	for _, m := range models {
-		if pm := CindyProviderModel(m); pm.ID != "" && !seen[pm.ID] {
+		if pm := cindyProviderModel(m); pm.ID != "" && !seen[pm.ID] {
 			seen[pm.ID], pr.Models = true, append(pr.Models, pm)
 		}
 	}
@@ -821,21 +821,21 @@ func (res *PasteResult) cindyProvider(p cindyProvider) {
 	}
 	if p.Auth.Method == "none" {
 		pr.Auth = ""
-		addNote(&d.Notes, pasteNote{Code: NoteCindyAuth, Name: p.Auth.Method})
+		addNote(&d.Notes, pasteNote{Code: noteCindyAuth, Name: p.Auth.Method})
 	} else {
 		d.setKey(strings.TrimSpace(cmp.Or(e.APIKey, p.Auth.APIKey)))
 	}
 	for i, other := range p.Endpoints {
 		if i != pick {
-			addNote(&d.Notes, pasteNote{Code: NoteCindyEndpoint, Name: cindyNamed(other.Protocol, cindyProtocols)})
+			addNote(&d.Notes, pasteNote{Code: noteCindyEndpoint, Name: cindyNamed(other.Protocol, cindyProtocols)})
 		}
 	}
 	res.Drafts = append(res.Drafts, d)
 }
 
-// CindyProviderModel is a cindy model as a provider's: only the thinking levels Persona knows, and the default only
+// cindyProviderModel is a cindy model as a provider's: only the thinking levels Persona knows, and the default only
 // when it is one of them.
-func CindyProviderModel(m cindyModel) proto.ProviderModel {
+func cindyProviderModel(m cindyModel) proto.ProviderModel {
 	pm := proto.ProviderModel{ID: strings.TrimSpace(m.ID), Name: strings.TrimSpace(m.Name), ContextWindow: max(m.ContextWindow, 0)}
 	for _, e := range m.ReasoningEfforts {
 		if slices.Contains(proto.EffortLevels, e) && !slices.Contains(pm.Efforts, e) {

@@ -161,18 +161,6 @@ func TestUncodedStalledStartKeepsLegacyHealthHandling(t *testing.T) {
 	})
 }
 
-// A start that ended in the new tab's shell before the launcher ran (#2570) says nothing of the launcher.
-func TestStartTabRefusalsLeaveLauncherHealth(t *testing.T) {
-	for _, code := range []string{proto.CodeShellWaiting, proto.CodeStartLineRejected, proto.CodeAgentStartStalled} {
-		if !models.StartStalled(&rpc.Error{Code: code}) {
-			t.Errorf("%s counted against the launcher", code)
-		}
-	}
-	if models.StartStalled(&rpc.Error{Code: proto.CodeLauncherMissing}) {
-		t.Error("launcher_missing left out")
-	}
-}
-
 // A start whose own wait ran out (the node's link stuck, taskStartTimeout spent) or was cancelled learned nothing of the
 // launcher: no failing record, no follow-up probe, and a record already there stays as it was. A node's own timeout
 // text still counts (TestLauncherHealthRoundAndDetour).

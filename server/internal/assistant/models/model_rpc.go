@@ -181,7 +181,7 @@ func CheckModelCall(p assistantwire.ModelCompleteParams) (CheckedCall, error) {
 			return CheckedCall{}, invalidModelParams("json_schema is at most %d bytes", modelCallSchemaMost)
 		}
 		var err error
-		if c.schema, err = CompileSchema(p.JSONSchema); err != nil {
+		if c.schema, err = compileSchema(p.JSONSchema); err != nil {
 			return CheckedCall{}, invalidModelParams("%v", err)
 		}
 		var indented bytes.Buffer
@@ -250,10 +250,10 @@ func (s *Component) attemptModel(ctx context.Context, client *ai.Client, c Check
 			break
 		}
 		problem := ""
-		if value, err = DecodeReply(reply.Text); err != nil {
+		if value, err = decodeReply(reply.Text); err != nil {
 			problem = err.Error()
 		} else {
-			problem = ValidateSchema(c.schema, c.schema, value, "$", 0)
+			problem = validateSchema(c.schema, c.schema, value, "$", 0)
 		}
 		if problem == "" {
 			break

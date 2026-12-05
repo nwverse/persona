@@ -290,13 +290,13 @@ func (s *Component) runCandidates(ctx context.Context, purpose, who string, c Ch
 			if decision == PurposeRouteProbe {
 				if pause := ai.Held(cand.config); pause != nil {
 					s.purposeHealth.deferProbeUntil(candKey, probeToken, pause.Until)
-					decision, probeToken = PurposeRouteFallback, 0
+					decision, probeToken = purposeRouteFallback, 0
 				} else if s.viaMachineUnavailable(ctx, cand.config.ViaMachine) {
 					s.purposeHealth.deferProbeUntil(candKey, probeToken, time.Time{})
-					decision, probeToken = PurposeRouteFallback, 0
+					decision, probeToken = purposeRouteFallback, 0
 				}
 			}
-			if decision == PurposeRouteFallback && s.hasRunnableCandidateAfter(purpose, chain[i+1:]) {
+			if decision == purposeRouteFallback && s.hasRunnableCandidateAfter(purpose, chain[i+1:]) {
 				if skippedPrimary.Provider == "" {
 					skippedPrimary = candKey
 				}
@@ -305,7 +305,7 @@ func (s *Component) runCandidates(ctx context.Context, purpose, who string, c Ch
 				break
 			}
 			isProbe := decision == PurposeRouteProbe
-			degraded := decision == PurposeRouteFallback
+			degraded := decision == purposeRouteFallback
 			if degraded {
 				s.purposeHealth.clearActiveFallback(candKey)
 			}

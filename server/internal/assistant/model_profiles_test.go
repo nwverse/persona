@@ -1419,25 +1419,6 @@ func TestPresetHostSettingsApproval(t *testing.T) {
 	}
 }
 
-// A tier's model goes to the agent as --model and its description is in every snapshot: both are checked on save.
-func TestCheckModelTiers(t *testing.T) {
-	if models.CheckTierModel("review", models.ModelTier{Launcher: "claude", Model: "x;rm"}, nil) == nil || models.CheckTierModel("review", models.ModelTier{Launcher: "claude", Model: "gw/model-x[1m]"}, nil) != nil {
-		t.Error("checkTierModel")
-	}
-	for name, tier := range map[string]models.ModelTier{
-		"long description":     {Launcher: "claude", Description: strings.Repeat("长", models.ModelTierAbout+1)},
-		"two-line description": {Launcher: "claude", Description: "one\ntwo"},
-	} {
-		if err := models.CheckModelTiers(map[string]models.ModelTier{"review": tier}); err == nil {
-			t.Errorf("%s accepted", name)
-		}
-	}
-	tiers := map[string]models.ModelTier{"review": {Launcher: "claude", Model: "gw/model-x[1m]", Description: "  Code review  "}}
-	if err := models.CheckModelTiers(tiers); err != nil || tiers["review"].Description != "Code review" {
-		t.Fatalf("a good tier: %v %+v", err, tiers)
-	}
-}
-
 func TestStoredSeededProfileStaysActive(t *testing.T) {
 	s, _, store := modelService(t)
 	ctx := context.Background()

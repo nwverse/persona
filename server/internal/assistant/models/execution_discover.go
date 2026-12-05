@@ -19,13 +19,13 @@ import (
 )
 
 const discoveryPageLimit = 100
-const DiscoveryMaxPages = 16
-const DiscoveryMaxBytes = 4 << 20
+const discoveryMaxPages = 16
+const discoveryMaxBytes = 4 << 20
 const discoveryTimeout = 15 * time.Second
-const DiscoveryMaxEfforts = 16
+const discoveryMaxEfforts = 16
 
 // Discovery failures intentionally contain no upstream URLs, bodies, headers or credentials.
-var ErrModelDiscovery = i18n.Err("assistant-execution.err_discovery")
+var errModelDiscovery = i18n.Err("assistant-execution.err_discovery")
 
 type discoveredModel struct {
 	Canonical string              `json:"id"`
@@ -61,7 +61,7 @@ func (m discoveredModel) Model() proto.ChannelModel {
 	if m.Effort != nil {
 		for _, level := range m.Effort.Levels {
 			level = strings.TrimSpace(level)
-			if len(out.Efforts) == DiscoveryMaxEfforts {
+			if len(out.Efforts) == discoveryMaxEfforts {
 				break
 			}
 			if level != "" && len(level) <= 32 && !slices.Contains(out.Efforts, level) {
@@ -87,23 +87,23 @@ func (m discoveredModel) Model() proto.ChannelModel {
 	return out
 }
 
-// FetchDiscoveredModels is bounded across the whole request, including every page. Redirects are refused so an
+// fetchDiscoveredModels is bounded across the whole request, including every page. Redirects are refused so an
 // upstream cannot send the channel's credential to a different host. Only configured endpoint addresses are used.
-func FetchDiscoveredModels(ctx context.Context, client *http.Client, address, key, auth, headers string) ([]proto.ChannelModel, error) {
+func fetchDiscoveredModels(ctx context.Context, client *http.Client, address, key, auth, headers string) ([]proto.ChannelModel, error) {
 	ctx, cancel := context.WithTimeout(ctx, discoveryTimeout)
 	defer cancel()
 	clientCopy := *client
 	clientCopy.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	u, err := url.Parse(address)
 	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" || u.User != nil {
-		return nil, ErrModelDiscovery
+		return nil, errModelDiscovery
 	}
 	var out []proto.ChannelModel
 	seen := map[string]bool{}
 	cursor := ""
 	cursors := map[string]bool{}
-	budget := int64(DiscoveryMaxBytes)
-	for page := 0; page < DiscoveryMaxPages; page++ {
+	budget := int64(discoveryMaxBytes)
+	for page := 0; page < discoveryMaxPages; page++ {
 		q := u.Query()
 		q.Set("limit", strconv.Itoa(discoveryPageLimit))
 		q.Del("after_id")
@@ -113,7 +113,7 @@ func FetchDiscoveredModels(ctx context.Context, client *http.Client, address, ke
 		u.RawQuery = q.Encode()
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 		if err != nil {
-			return nil, ErrModelDiscovery
+			return nil, errModelDiscovery
 		}
 		for _, hd := range parseHeaders(headers) {
 			req.Header.Set(hd[0], hd[1])
@@ -134,16 +134,16 @@ func FetchDiscoveredModels(ctx context.Context, client *http.Client, address, ke
 		}
 		resp, err := clientCopy.Do(req)
 		if err != nil {
-			return nil, ErrModelDiscovery
+			return nil, errModelDiscovery
 		}
 		if resp.StatusCode != http.StatusOK {
 			resp.Body.Close()
-			return nil, ErrModelDiscovery
+			return nil, errModelDiscovery
 		}
 		body, readErr := io.ReadAll(io.LimitReader(resp.Body, budget+1))
 		resp.Body.Close()
 		if readErr != nil || int64(len(body)) > budget {
-			return nil, ErrModelDiscovery
+			return nil, errModelDiscovery
 		}
 		budget -= int64(len(body))
 		var result struct {
@@ -152,7 +152,7 @@ func FetchDiscoveredModels(ctx context.Context, client *http.Client, address, ke
 			Last string            `json:"last_id"`
 		}
 		if json.Unmarshal(body, &result) != nil || result.Data == nil {
-			return nil, ErrModelDiscovery
+			return nil, errModelDiscovery
 		}
 		for _, raw := range result.Data {
 			raw.Canonical = strings.TrimSpace(raw.Canonical)
@@ -166,19 +166,19 @@ func FetchDiscoveredModels(ctx context.Context, client *http.Client, address, ke
 			seen[m.Canonical] = true
 			out = append(out, m)
 			if len(out) > maxChannelModels {
-				return nil, ErrModelDiscovery
+				return nil, errModelDiscovery
 			}
 		}
 		if !result.More {
 			return out, nil
 		}
 		if result.Last == "" || cursors[result.Last] || len(result.Data) == 0 {
-			return nil, ErrModelDiscovery
+			return nil, errModelDiscovery
 		}
 		cursor = result.Last
 		cursors[cursor] = true
 	}
-	return nil, ErrModelDiscovery
+	return nil, errModelDiscovery
 }
 
 // mergeDiscoveredFields replaces fields still equal to the previous upstream snapshot and preserves fields edited
@@ -249,7 +249,7 @@ func mergeDiscoveredModels(current, previous, next []proto.ChannelModel) []proto
 	return out
 }
 
-func DiscoveryEndpoint(c StoredChannel) (string, error) {
+func discoveryEndpoint(c StoredChannel) (string, error) {
 	d := proto.ModelDiscover{Path: "/v1/models"}
 	if c.ModelPolicy != nil && c.ModelPolicy.Discover != nil {
 		d = *c.ModelPolicy.Discover
@@ -259,7 +259,7 @@ func DiscoveryEndpoint(c StoredChannel) (string, error) {
 	}
 	path, err := url.Parse(d.Path)
 	if err != nil || !strings.HasPrefix(d.Path, "/") || path.IsAbs() || path.Host != "" || path.Fragment != "" {
-		return "", ErrModelDiscovery
+		return "", errModelDiscovery
 	}
 	base := c.BaseURL
 	if d.Protocol == "" && len(c.Endpoints) > 0 {
@@ -268,7 +268,7 @@ func DiscoveryEndpoint(c StoredChannel) (string, error) {
 	if d.Protocol != "" {
 		i := c.endpoint(d.Protocol)
 		if i < 0 {
-			return "", ErrModelDiscovery
+			return "", errModelDiscovery
 		}
 		if c.Endpoints[i].BaseURL != "" {
 			base = c.Endpoints[i].BaseURL
@@ -276,7 +276,7 @@ func DiscoveryEndpoint(c StoredChannel) (string, error) {
 	}
 	u, err := url.Parse(base)
 	if err != nil {
-		return "", ErrModelDiscovery
+		return "", errModelDiscovery
 	}
 	// The standard model path follows the configured API prefix, using the same normalization as a probe.
 	// Other explicitly configured paths are origin-relative. No credential ever goes to a different authority.
@@ -285,7 +285,7 @@ func DiscoveryEndpoint(c StoredChannel) (string, error) {
 		target := (probeTarget{base: strings.TrimRight(strings.TrimSpace(base), "/"), Api: apiWord(d.Protocol)}).modelsEndpoint()
 		targetURL, parseErr := url.Parse(target)
 		if parseErr != nil {
-			return "", ErrModelDiscovery
+			return "", errModelDiscovery
 		}
 		targetURL.RawQuery = path.RawQuery
 		address = targetURL.String()
@@ -295,32 +295,32 @@ func DiscoveryEndpoint(c StoredChannel) (string, error) {
 
 func (s *Component) discoverChannel(ctx context.Context, c *StoredChannel) error {
 	mode := proto.EffectiveModelPolicy(c.ModelPolicy, c.Models)
-	address, err := DiscoveryEndpoint(*c)
+	address, err := discoveryEndpoint(*c)
 	if err != nil {
 		return err
 	}
 	key, err := s.OpenKey(c.KeySealed)
 	if err != nil || looksLikeReference(key) {
-		return ErrModelDiscovery
+		return errModelDiscovery
 	}
 	headers, err := s.OpenKey(c.HeadersSealed)
 	if err != nil {
-		return ErrModelDiscovery
+		return errModelDiscovery
 	}
 	// A channel without its own proxy follows the hub process's proxy environment; a channel proxy overrides it and
 	// applies the channel's NoProxy. The helper owns parsing and keeps a malformed proxy a generic discovery failure.
 	transport, err := netproxy.ChannelTransport(c.Proxy, c.NoProxy)
 	if err != nil {
-		return ErrModelDiscovery
+		return errModelDiscovery
 	}
 	defer transport.CloseIdleConnections()
-	models, err := FetchDiscoveredModels(ctx, &http.Client{Transport: transport, Timeout: discoveryTimeout}, address, key, c.Auth, headers)
+	models, err := fetchDiscoveredModels(ctx, &http.Client{Transport: transport, Timeout: discoveryTimeout}, address, key, c.Auth, headers)
 	if err != nil {
 		return err
 	}
-	merged, manual := MergeOwnedDiscovery(c.Models, c.DiscoveredModels, models, c.DiscoveryManual)
+	merged, manual := mergeOwnedDiscovery(c.Models, c.DiscoveredModels, models, c.DiscoveryManual)
 	if len(merged) > maxChannelModels || len(merged) == 0 && c.ModelPolicy != nil && c.ModelPolicy.Mode == proto.ModelPolicyFixed {
-		return ErrModelDiscovery
+		return errModelDiscovery
 	}
 	c.Models, c.DiscoveredModels, c.DiscoveryManual = merged, models, manual
 	p := proto.ModelPolicy{Mode: mode}
@@ -371,9 +371,9 @@ func (s *Component) RefreshChannelModels(ctx context.Context, name string, revis
 	return s.storeChannelRecords(ctx, r)
 }
 
-// MergeOwnedDiscovery keeps explicit field ownership across refreshes, including values that initially matched
+// mergeOwnedDiscovery keeps explicit field ownership across refreshes, including values that initially matched
 // discovery. A configured capabilities object is one override because its bool fields do not carry presence bits.
-func MergeOwnedDiscovery(current, previous, next []proto.ChannelModel, owned map[string][]string) ([]proto.ChannelModel, map[string][]string) {
+func mergeOwnedDiscovery(current, previous, next []proto.ChannelModel, owned map[string][]string) ([]proto.ChannelModel, map[string][]string) {
 	asMap := func(v proto.ChannelModel) map[string]any {
 		b, _ := json.Marshal(v)
 		var m map[string]any
@@ -438,7 +438,7 @@ func MergeOwnedDiscovery(current, previous, next []proto.ChannelModel, owned map
 }
 
 // Discovery has no background scheduler: only save and manual are supported triggers.
-func ValidModelDiscover(d *proto.ModelDiscover, endpoints []proto.ChannelEndpoint) bool {
+func validModelDiscover(d *proto.ModelDiscover, endpoints []proto.ChannelEndpoint) bool {
 	if d == nil {
 		return true
 	}

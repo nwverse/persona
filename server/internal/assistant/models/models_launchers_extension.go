@@ -24,9 +24,9 @@ type extensionProviderModel struct {
 	Name string `json:"name,omitempty"`
 }
 
-// LaunchersForExtension redacts the launcher list to the selector view: names and models for a picker, nothing of
+// launchersForExtension redacts the launcher list to the selector view: names and models for a picker, nothing of
 // the machines, gateways, proxies, keys or shell configuration behind them.
-func LaunchersForExtension(views []LauncherView) []extensionLauncherView {
+func launchersForExtension(views []LauncherView) []extensionLauncherView {
 	out := make([]extensionLauncherView, 0, len(views))
 	for _, v := range views {
 		ev := extensionLauncherView{
