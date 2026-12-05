@@ -84,6 +84,14 @@ packages:
   # Vision compiles the same sources and skips it with `#if os(iOS) && canImport(PersonaNavigationSchedules)`.
   PersonaNavigationSchedules:
     path: Packages/PersonaNavigationSchedules
+  # Unified assistant integrations projection and editor store (#23381, docs/apple/integrations.md): the iOS app and its
+  # tests only. Vision compiles the same Settings sources and guards it with `#if os(iOS) && canImport`.
+  PersonaIntegrations:
+    path: Packages/PersonaIntegrations
+  # Running terminal Agent switch between Claude Code and Codex (#23393, Refs #5302): the iOS app and its tests.
+  # Vision compiles the same Persona sources and guards usage with `#if canImport(PersonaAgentSwitch)`.
+  PersonaAgentSwitch:
+    path: Packages/PersonaAgentSwitch
   # Headless Core Tasks and Personal To-dos data/store layer (#23388, Refs #19908): the iOS app and its tests only.
   # Nothing in Shared/ imports it, so watch, widgets, Vision and extensions never link it.
   TasksKernel:
@@ -144,6 +152,8 @@ targets:
       - package: PersonaInputKit
       - package: PersonaModuleAPI
       - package: PersonaNavigationSchedules
+      - package: PersonaIntegrations
+      - package: PersonaAgentSwitch
       - package: TasksKernel
         product: TasksKernel
       - package: TasksKernel
@@ -742,6 +752,8 @@ targets:
       - package: PersonaWire
       - package: PersonaModuleAPI
       - package: PersonaNavigationSchedules
+      - package: PersonaIntegrations
+      - package: PersonaAgentSwitch
       - package: TasksKernel
         product: TasksKernel
       - package: TasksKernel

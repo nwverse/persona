@@ -121,8 +121,8 @@ items:
         status: shipped
         note: Unified Integrations & Extensions is on by default with per-assistant isolation, projection reads, and revision-checked writes. Web GA and page retirement follow the server change.
       ios:
-        status: gap
-        note: Retains separate legacy Channels, Connectors, and Extensions settings pages without unified `integrations_projection_v1` or full `expected_revision` conflict handling.
+        status: shipped
+        note: "`PersonaIntegrations` (`IntegrationsClient`, `IntegrationsStore`) and `Features/Integrations/` ship the unified GA Settings › Integrations entry without a Labs switch, consuming per-assistant `integrations_projection_v1` with server counts, capability-composed details, `expected_revision` channel routing and full extension configuration editors with 409 `settings_moved` draft preservation and merge recovery, and seamless legacy domain fallback."
       android:
         status: gap
         note: Implements unified list scaffolding and `integrations_v2` toggle state, but extension/channel config writes lack full `expected_revision` optimistic locking and projection parity.
@@ -139,6 +139,12 @@ items:
         - web/src/lib/integrations-projection.ts
         - web/src/lib/extensions.ts
         - web/src/lib/channels.ts
+        - apple/Packages/PersonaIntegrations/Sources/PersonaIntegrations/IntegrationsClient.swift
+        - apple/Packages/PersonaIntegrations/Sources/PersonaIntegrations/IntegrationsStore.swift
+        - apple/Persona/Features/Integrations/IntegrationsAdapter.swift
+        - apple/Persona/Features/Integrations/IntegrationsView.swift
+        - apple/Persona/Features/Integrations/IntegrationDetailView.swift
+        - apple/Persona/Features/Integrations/IntegrationEditorSheet.swift
         - apple/Persona/Views/Settings/ChannelsModel.swift
         - android/feature/settings/src/main/kotlin/persona/feature/settings/LabsState.kt
         - harmony/entry/src/main/ets/core/IntegrationsV2.ts
@@ -332,8 +338,8 @@ items:
         status: shipped
         note: Supports pending switch handoff (`apply_switch`), `engine_history` transcript stitching, and earlier-leg route redirection (`engine-switch.ts`).
       ios:
-        status: gap
-        note: Lacks `apply_switch` send plumbing and `engine_history` earlier-leg transcript stitching.
+        status: shipped
+        note: "`PersonaAgentSwitch`, `AgentSwitchCoordinator.swift`, `AgentSwitchViews.swift`, `AppModel+AgentSwitch.swift`, `EngineSwitchTimeline.swift`, and `EngineSwitchDividerView.swift` implement Claude Code ↔ Codex switching, outbox `apply_switch: true` handoff, `engine_history` multi-leg stitching with handoff dividers, and parked-leg redirection."
       android:
         status: shipped
         note: Persists `apply_switch` in the outbox (`HttpMessageTransport.kt`) and stitches prior legs in `EarlierEngineHistory.kt`.
@@ -342,10 +348,16 @@ items:
         note: "`EngineSwitch.ts`, `HubRepository.ets`, and `Conversation.ets` implement Claude Code ↔ Codex handoff (`apply_switch: true`), `Session.engine_history` transcript stitching, and earlier-leg redirection."
     exit_bar: iOS and Harmony can trigger Claude Code ↔ Codex switches with `apply_switch` and render/redirect `Session.engine_history` legs matching Web and Android.
     evidence:
-      issues: [5302]
+      issues: [5302, 23393]
       paths:
         - server/internal/assistant/agent_switch.go
         - web/src/lib/engine-switch.ts
+        - apple/Packages/PersonaAgentSwitch/README.md
+        - apple/Persona/Views/Chat/AgentSwitchCoordinator.swift
+        - apple/Persona/Views/Chat/AgentSwitchViews.swift
+        - apple/Persona/App/AppModel+AgentSwitch.swift
+        - apple/Persona/Views/Chat/EngineSwitchTimeline.swift
+        - apple/Persona/Views/Chat/EngineSwitchDividerView.swift
         - android/core/hub/src/main/kotlin/persona/core/hub/HttpMessageTransport.kt
         - android/feature/chat/src/main/kotlin/persona/feature/chat/EarlierEngineHistory.kt
         - harmony/entry/src/main/ets/core/EngineSwitch.ts
@@ -540,8 +552,8 @@ items:
         status: shipped
         note: The marketplace and installed details show supported clients, and direct links display the hub's unsupported-device notice.
       ios:
-        status: gap
-        note: Existing iOS request metadata enables server-side filtering and fallback. The native marketplace does not show platform badges yet.
+        status: shipped
+        note: "`ExtensionClientSupport.swift`, `ExtensionMarketModel.swift`, `ExtensionMarketViews.swift`, `ExtensionsModel.swift`, and `ExtensionsViews.swift` decode declared `clients` in canonical `ExtensionPlatform` order, render localized platform badges in marketplace and installed rows/details/previews, and display the unsupported-device notice while preserving all install and management actions."
       android:
         status: gap
         note: Existing Android request metadata enables server-side filtering and fallback. The native marketplace does not show platform badges yet.
@@ -551,12 +563,18 @@ items:
     desktop_note: The desktop shell uses the Web platform. The contract accepts mac for native Mac renderer requests.
     exit_bar: Native clients display platform support while preserving their existing install and management actions.
     evidence:
-      issues: [22675]
+      issues: [22675, 23620]
       paths:
         - schema/extension/manifest.schema.json
         - server/internal/extmgr/extension_ui.go
         - server/internal/extmgr/extension_market_catalog.go
         - web/src/views/settings/ExtensionClientSupport.tsx
+        - apple/Persona/Views/Settings/ExtensionClientSupport.swift
+        - apple/Persona/Views/Settings/ExtensionMarketModel.swift
+        - apple/Persona/Views/Settings/ExtensionMarketViews.swift
+        - apple/Persona/Views/Settings/ExtensionsModel.swift
+        - apple/Persona/Views/Settings/ExtensionsViews.swift
+        - apple/PersonaTests/ExtensionClientSupportTests.swift
         - docs/extensions/extensions.md
 
   - id: extension-compose-handoff
