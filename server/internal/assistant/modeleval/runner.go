@@ -31,13 +31,11 @@ type Call struct {
 	Args map[string]any `json:"args"`
 }
 
-// bash stands in for Claude Code's shell, which the instructions send the model to for gh and git.
-var bash = map[string]any{
-	"name":        "Bash",
+// bash stands in for Claude Code's shell, which the instructions send the model to for gh and git. Like the hub's
+// tools, it is a JSON tool definition.
+const bash = `{"name": "Bash",
 	"description": "Run a shell command on this computer and return its output (gh, git, ls and other command line tools).",
-	"input_schema": map[string]any{"type": "object", "required": []string{"command"},
-		"properties": map[string]any{"command": map[string]any{"type": "string"}}},
-}
+	"input_schema": {"type": "object", "required": ["command"], "properties": {"command": {"type": "string"}}}}`
 
 // Tools is the assistant's tool list as the hub offers it, plus Bash. hub is the directory of package
 // server/internal/hub as the calling test sees it (its MCP tool goldens are read from there).
@@ -51,7 +49,32 @@ func Tools(t testing.TB, hub string) []map[string]any {
 	if err := json.Unmarshal(b, &tools); err != nil {
 		t.Fatal(err)
 	}
-	return append(tools, bash)
+	var sh map[string]any
+	if err := json.Unmarshal([]byte(bash), &sh); err != nil {
+		t.Fatal(err)
+	}
+	return append(tools, sh)
+}
+
+// cacheControl marks a request part for prompt caching; ephemeral is the only kind Run asks for.
+type cacheControl struct {
+	Type string `json:"type"`
+}
+
+var ephemeral = &cacheControl{Type: "ephemeral"}
+
+// textBlock is a text part of the request (the system prompt).
+type textBlock struct {
+	Type         string        `json:"type"`
+	Text         string        `json:"text"`
+	CacheControl *cacheControl `json:"cache_control,omitempty"`
+}
+
+// toolResult answers one of the model's tool calls.
+type toolResult struct {
+	Type      string `json:"type"`
+	ToolUseID string `json:"tool_use_id"`
+	Content   string `json:"content"`
 }
 
 // Usage is what the runs spent, as the upstream reported it.
@@ -86,9 +109,9 @@ func Run(cfg ai.Config, system, event string, tools []map[string]any, results ma
 	}
 	cached := slices.Clone(tools)
 	last := maps.Clone(cached[len(cached)-1])
-	last["cache_control"] = map[string]any{"type": "ephemeral"}
+	last["cache_control"] = ephemeral
 	cached[len(cached)-1] = last
-	systemBlocks := []map[string]any{{"type": "text", "text": system, "cache_control": map[string]any{"type": "ephemeral"}}}
+	systemBlocks := []textBlock{{Type: "text", Text: system, CacheControl: ephemeral}}
 	messages := []map[string]any{{"role": "user", "content": event}}
 	var calls []Call
 	for range 12 {
@@ -132,19 +155,20 @@ func Run(cfg ai.Config, system, event string, tools []map[string]any, results ma
 		}
 		spent = spent.Add(Usage{1, reply.Usage.Input, reply.Usage.CacheWrite, reply.Usage.CacheRead, reply.Usage.Output})
 		messages = append(messages, map[string]any{"role": "assistant", "content": reply.Content})
-		var outs []map[string]any
+		var outs []toolResult
 		for _, block := range reply.Content {
 			if block["type"] != "tool_use" {
 				continue
 			}
 			name, _ := block["name"].(string)
 			args, _ := block["input"].(map[string]any)
+			id, _ := block["id"].(string)
 			calls = append(calls, Call{Tool: name, Args: args})
 			result, ok := results[name]
 			if !ok {
 				result = `{"ok":true}`
 			}
-			outs = append(outs, map[string]any{"type": "tool_result", "tool_use_id": block["id"], "content": result})
+			outs = append(outs, toolResult{Type: "tool_result", ToolUseID: id, Content: result})
 		}
 		if len(outs) == 0 {
 			return calls, spent, nil
