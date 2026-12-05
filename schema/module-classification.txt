@@ -136,6 +136,7 @@ go server/internal/assistant/launch/launchadapt core
 go server/internal/assistant/launch/launchtest core
 go server/internal/assistant/mcpdedup core
 go server/internal/assistant/memrecall core
+go server/internal/assistant/modeleval core
 go server/internal/assistant/ownercard core
 go server/internal/assistant/ownerwords core
 go server/internal/assistant/ownerwords/ownerwordstest core
@@ -157,6 +158,7 @@ go server/internal/assistant/repository core
 go server/internal/assistant/repositorystore core
 go server/internal/assistant/routinecheck core
 go server/internal/assistant/saved core
+go server/internal/assistant/schedulebackoff core
 go server/internal/assistant/screencard core
 go server/internal/assistant/segmentrotate core
 go server/internal/assistant/settingcard core
@@ -184,6 +186,7 @@ go server/internal/assistant/todo/statestore core
 go server/internal/assistant/todo/topology core
 go server/internal/assistant/todo/timeline core
 go server/internal/assistant/todohandoff core
+go server/internal/assistant/turnchanges core
 go server/internal/assistant/webbundlereview core
 go server/internal/assistant/writerlease core
 go server/internal/assistantskills core
@@ -356,6 +359,7 @@ go server/internal/sessionhost/handover core
 go server/internal/sessionlist core
 go server/internal/sessionorigin core
 go server/internal/sessionsearch core
+go server/internal/settingscatalog core
 go server/internal/shareproof core
 go server/internal/shareproxy core
 go server/internal/shellcmd core
@@ -454,15 +458,19 @@ apple apple/Persona/Views/Knowledge knowledge-ui
 apple apple/Persona/Views/Mail mail
 
 apple apple/Packages/BeautifulUI appearance-styles
+apple apple/Packages/PersonaAgentSwitch core
 apple apple/Packages/PersonaCore core
 apple apple/Packages/PersonaInputKit core
 apple apple/Packages/PersonaIntegrations core
 apple apple/Packages/PersonaKit core
 apple apple/Packages/PersonaModuleAPI core
+apple apple/Packages/PersonaNavigationSchedules core
 apple apple/Packages/PersonaScreenCore screen-share
 apple apple/Packages/PersonaScreenKit screen-share
 apple apple/Packages/PersonaSSH core
 apple apple/Packages/PersonaWire core
+apple apple/Packages/TasksKernel core
+apple apple/Packages/TasksKernel/Sources/PersonalTodos personal-todos
 
 # --- Android (android/settings.gradle.kts) ----------------------------------------------------------------------
 gradle :app core

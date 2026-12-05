@@ -5,6 +5,7 @@ import (
 	"iter"
 	"time"
 
+	approvalops "github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -49,6 +50,72 @@ func (s *Service) WebBase(ctx context.Context) string                     { retu
 type settingsHost struct{ *Service }
 
 var _ settings.Host = settingsHost{}
+
+func (h settingsHost) CopyManager() assistantwire.ManagerID {
+	return assistantwire.ManagerID(h.managerIdentity())
+}
+func (v *Settings) copyPreferences() settings.CopyPreferences {
+	return settings.CopyPreferences{
+		assistantwire.CopyMainTasksQuiet:             settings.BindCopyPreference(&v.MainTasksQuiet, quietOn(v.MainTasksQuiet)),
+		assistantwire.CopySupervisedTasksQuietUnread: settings.BindCopyPreference(&v.SupervisedTasksQuietUnread, v.supervisedTasksQuietUnreadOn()),
+		assistantwire.CopyMainBackgroundFolded:       settings.BindCopyPreference(&v.MainBackgroundFolded, quietOn(v.MainBackgroundFolded)),
+		assistantwire.CopyRecentTaskChats:            settings.BindCopyPreference(&v.RecentTaskChats, v.RecentTaskChats != nil && *v.RecentTaskChats),
+		assistantwire.CopyIdleAutoCompact:            settings.BindCopyPreference(&v.IdleAutoCompact, idleAutoCompactOf(*v)),
+	}
+}
+func (h settingsHost) ReadCopyPreferences(ctx context.Context) (settings.CopyPreferences, bool, error) {
+	v, ok := h.savedSettings(ctx)
+	if !ok {
+		return nil, false, errAssistantSettingsUnread
+	}
+	return v.copyPreferences(), v.SettingsV2.enabled(), nil
+}
+func (h settingsHost) UpdateCopyPreferences(ctx context.Context, fn func(settings.CopyPreferences, bool) error) error {
+	_, err := h.updateSettings(ctx, func(v *Settings) error { return fn(v.copyPreferences(), v.SettingsV2.enabled()) })
+	return err
+}
+func (h settingsHost) CopySettingsChanged(ctx context.Context) {
+	h.broadcastEvent(context.WithoutCancel(ctx), assistantwire.SettingsChangedEvent{Type: assistantwire.SettingsChangedEventType, Manager: h.CopyManager()})
+	h.settingsChanged(ctx)
+}
+func (h settingsHost) RelayCopyTarget(ctx context.Context, req assistantwire.SettingsCopyRelay) (assistantwire.SettingsCopyOutcome, error) {
+	var out assistantwire.SettingsCopyOutcome
+	err := h.appCall(ctx, assistantwire.AppSettings, assistantwire.AppSettingsCopyTarget, req, &out)
+	return out, err
+}
+
+func (h settingsHost) ManagerSettings(ctx context.Context) iter.Seq[assistantwire.Setting] {
+	return func(yield func(assistantwire.Setting) bool) {
+		for _, s := range h.managedOwnSettings(ctx) {
+			if !yield(s.Setting) {
+				return
+			}
+		}
+	}
+}
+
+func (h settingsHost) ListExtensionSettings(ctx context.Context, filter assistantwire.SettingsFilter) (assistantwire.SettingsCatalog, error) {
+	if ext, ok := h.ext.(interface {
+		ListExtensionSettings(context.Context, assistantwire.SettingsFilter) (assistantwire.SettingsCatalog, error)
+	}); ok {
+		return ext.ListExtensionSettings(ctx, filter)
+	}
+	return assistantwire.SettingsCatalog{}, nil
+}
+
+func (h settingsHost) SkipLegacySetting(key string) bool { return moduleSettingKeys[key] }
+
+func (h settingsHost) RunHubSetting(ctx context.Context, call assistantwire.ToolCall) proto.ToolResult {
+	return h.appTool(ctx, AppSettings, call, call.Arguments)
+}
+
+func (h settingsHost) AskSetting(ctx context.Context, card proto.Interaction) (proto.Resolution, error) {
+	return h.ask(ctx, card)
+}
+
+func (h settingsHost) WaitSetting(ctx context.Context, card proto.Interaction, op approvalops.Operation) (approvalops.Outcome, error) {
+	return h.waitPreparedCard(ctx, card, op)
+}
 
 func (h settingsHost) EnsureSettingsReadable(ctx context.Context) error {
 	return h.ensureSettingsReadable(ctx)
