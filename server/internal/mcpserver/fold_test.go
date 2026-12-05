@@ -193,17 +193,26 @@ func TestFoldAdvertisesSortedCoreAndMetaToolsStably(t *testing.T) {
 	}
 
 	var parsed struct {
-		Tools []map[string]any `json:"tools"`
+		Tools []struct {
+			Name        string          `json:"name"`
+			InputSchema json.RawMessage `json:"inputSchema"`
+			Meta        map[string]any  `json:"_meta"`
+		} `json:"tools"`
 	}
 	if err := json.Unmarshal(rawA, &parsed); err != nil {
 		t.Fatal(err)
 	}
 	names := make([]string, 0, len(parsed.Tools))
-	byName := map[string]map[string]any{}
+	byName := map[string]struct {
+		InputSchema json.RawMessage
+		Meta        map[string]any
+	}{}
 	for _, tool := range parsed.Tools {
-		name := tool["name"].(string)
-		names = append(names, name)
-		byName[name] = tool
+		names = append(names, tool.Name)
+		byName[tool.Name] = struct {
+			InputSchema json.RawMessage
+			Meta        map[string]any
+		}{InputSchema: tool.InputSchema, Meta: tool.Meta}
 	}
 	wantNames := []string{"ask_user", "kb_search", "todo_list", foldSearchTool, foldCallTool}
 	if strings.Join(names, ",") != strings.Join(wantNames, ",") {
@@ -211,9 +220,10 @@ func TestFoldAdvertisesSortedCoreAndMetaToolsStably(t *testing.T) {
 	}
 	// Core and meta tools carry the assistant alwaysLoad hint; deferred tools are absent.
 	for _, name := range wantNames {
-		meta, ok := byName[name]["_meta"].(map[string]any)
-		if !ok || meta["anthropic/alwaysLoad"] != true {
-			t.Errorf("%s must carry anthropic/alwaysLoad: %+v", name, byName[name]["_meta"])
+		meta := byName[name].Meta
+		always, _ := meta["anthropic/alwaysLoad"].(bool)
+		if !always {
+			t.Errorf("%s must carry anthropic/alwaysLoad: %+v", name, meta)
 		}
 	}
 	for _, hidden := range []string{"secret_run", "mail_send", "inbox_move", "phone_contacts_search", workSearchName} {
@@ -225,7 +235,7 @@ func TestFoldAdvertisesSortedCoreAndMetaToolsStably(t *testing.T) {
 	var searchSchema struct {
 		Properties map[string]json.RawMessage `json:"properties"`
 	}
-	if err := json.Unmarshal(byName[foldSearchTool]["inputSchema"].(json.RawMessage), &searchSchema); err != nil {
+	if err := json.Unmarshal(byName[foldSearchTool].InputSchema, &searchSchema); err != nil {
 		t.Fatal(err)
 	}
 	for _, key := range []string{"query", "names", "limit"} {
@@ -237,7 +247,7 @@ func TestFoldAdvertisesSortedCoreAndMetaToolsStably(t *testing.T) {
 		Required   []string                   `json:"required"`
 		Properties map[string]json.RawMessage `json:"properties"`
 	}
-	if err := json.Unmarshal(byName[foldCallTool]["inputSchema"].(json.RawMessage), &callSchema); err != nil {
+	if err := json.Unmarshal(byName[foldCallTool].InputSchema, &callSchema); err != nil {
 		t.Fatal(err)
 	}
 	if !slices.Contains(callSchema.Required, "name") {
@@ -310,6 +320,8 @@ func TestWatchToolsFoldChangeSilentUntilCoreChanges(t *testing.T) {
 	var mu sync.Mutex
 	bodies := [][]byte{body0, body1, body2}
 	idx := 0
+	parked := make(chan struct{})
+	var parkedOnce sync.Once
 	var notifications atomic.Int32
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -324,7 +336,8 @@ func TestWatchToolsFoldChangeSilentUntilCoreChanges(t *testing.T) {
 		if i < len(bodies) {
 			return bodies[i], nil
 		}
-		<-c.Done() // script exhausted: park until the test cancels
+		parkedOnce.Do(func() { close(parked) }) // the watcher's next poll is parked with no further list body
+		<-c.Done()
 		return nil, c.Err()
 	}
 
@@ -338,8 +351,13 @@ func TestWatchToolsFoldChangeSilentUntilCoreChanges(t *testing.T) {
 	go watchTools(ctx, snap0, func(notification) { notifications.Add(1) }, nil)
 
 	waitFor(t, "the core change to notify exactly once", func() bool { return notifications.Load() == 1 })
-	// The poll after body2 parks on the exhausted script; allow any spurious extra notification to surface.
-	time.Sleep(50 * time.Millisecond)
+	// Wait until the watcher has processed body2 and its following poll is parked on the exhausted script: no
+	// further advertised-list comparison can run, so the count cannot grow beyond the single core-change notice.
+	select {
+	case <-parked:
+	case <-time.After(3 * time.Second):
+		t.Fatal("the watcher did not reach the parked post-body2 poll")
+	}
 	if got := notifications.Load(); got != 1 {
 		t.Fatalf("list_changed notifications = %d, want exactly 1 (fold-only change must be silent)", got)
 	}
@@ -350,15 +368,12 @@ func TestWatchToolsFoldChangeSilentUntilCoreChanges(t *testing.T) {
 
 func TestFoldSearchSchemasByteEqualAndBounds(t *testing.T) {
 	t.Setenv("PERSONA_ASSISTANT", "1")
-	// Real shipped definitions for the folded set (English render is the design measurement convention; the
-	// default render is what foldMetaTool uses, but fixture schemas are language-independent).
+	// Real shipped definitions for the whole folded set (the two synthesized meta-tools are excluded; they are
+	// produced by foldMetaTool, not sent by the manager). Every fixture tool is deferred so the search snapshot
+	// covers all of them and the direct non-fold list advertises the same definitions.
 	allNames := prompts.ToolNames()
 	var foldedNames []string
 	var tools []foldNodeTool
-	tools = append(tools,
-		foldNodeTool{Name: "ask_user", Description: "Ask.", InputSchema: json.RawMessage(`{"type":"object","properties":{}}`)},
-		foldNodeTool{Name: "todo_list", Description: "List.", InputSchema: json.RawMessage(`{"type":"object","properties":{}}`)},
-	)
 	for _, n := range allNames {
 		if n == foldSearchTool || n == foldCallTool {
 			continue
@@ -814,8 +829,10 @@ func TestFoldAliasesWorkSearchAndAgyCall(t *testing.T) {
 }
 
 // In non-fold mode the work_tools_search alias keeps the legacy name-only path (searchWorkTools), covered by
-// work_catalog_test.go; here we only assert routeFoldCall declines the alias without a fold snapshot.
+// work_catalog_test.go; here we only assert routeFoldCall declines the alias without a fold snapshot, while the
+// canonical meta tool still gets a guidance answer.
 func TestFoldAliasDeclinesWithoutFoldSnapshot(t *testing.T) {
+	installFoldRecorder(t, foldReplyBody(t, "r", false, foldMainLikeTools()), nil)
 	route := routeFoldCall(context.Background(), workSearchName, json.RawMessage(`{"query":"todo"}`))
 	if route.matched {
 		t.Fatal("work_tools_search must fall through to the legacy handler when folding is inactive")
