@@ -388,15 +388,27 @@ class BriefCardShotsTest {
         val item = JsonCodec.decodeFromString<FeedItem>("""{"id":"linked-brief","conversation":"main","kind":"brief","body":{"title":"Review changes","accept":[{"id":"linked-task","title":"Ready for review","waited_s":0,"links":[{"label":"Search change","url":"https://example.com/search"},{"label":"API change","url":"https://example.com/api"}]}]}}""")
         val host = host(Api(item))
         val opened = mutableListOf<String>()
+        var dark by mutableStateOf(false)
         rule.setContent {
-            PersonaTheme(darkTheme = false, reduceMotion = true) {
+            PersonaTheme(darkTheme = dark, reduceMotion = true) {
                 CompositionLocalProvider(LocalUriHandler provides object : UriHandler {
                     override fun openUri(uri: String) { opened += uri }
                 }) {
                     val feeds by host.tasks.feeds.collectAsStateWithLifecycle()
-                    feeds["main"].orEmpty().forEach { AssistantExtraLine(AssistantExtra.Feed(it), host) }
+                    Column(Modifier.testTag("shot").width(400.dp).background(PersonaTheme.palette.background).padding(Tokens.Space.l)) {
+                        feeds["main"].orEmpty().forEach { AssistantExtraLine(AssistantExtra.Feed(it), host) }
+                    }
                 }
             }
+        }
+        val output = File("build/todo-card-link-shots").also { it.mkdirs() }
+        for (isDark in listOf(false, true)) {
+            dark = isDark
+            rule.waitForIdle()
+            rule.onNodeWithText("Search change").assertIsDisplayed()
+            val bitmap = rule.onNodeWithTag("shot").captureToImage().asAndroidBitmap()
+            File(output, "stored-brief-links-${if (isDark) "dark" else "light"}.png").outputStream()
+                .use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
         }
         rule.onNodeWithText("Search change").performClick()
         rule.onNodeWithText("API change").performClick()
