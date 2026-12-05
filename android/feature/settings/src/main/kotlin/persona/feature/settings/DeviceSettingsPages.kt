@@ -9,6 +9,7 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalResources
 import persona.core.designsystem.*
 import persona.core.designsystem.icons.PersonaIcons
 import persona.core.designsystem.icons.PhIcons
@@ -142,13 +143,14 @@ internal fun NotificationPreferences(
     val state by controller.state.collectAsState()
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
+    val resources = LocalResources.current
     val hubFeatures = LocalHubFeatures.current
     // Extension alerts (#13402): one owner-wide mute switch per declared category, gated by the hub feature and a
     // non-empty list. A successful load also syncs the per-category notification channels (T16).
     val alerts = remember(extensions) {
         ExtensionAlertsState(
             extensions = extensions,
-            res = context.resources,
+            res = resources,
             onLoaded = { categories ->
                 ExtensionNotificationChannels.sync(context.applicationContext, categories)
             },
