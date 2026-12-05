@@ -101,11 +101,25 @@ func TestSourceOverrideChangesOnlyThatSourceEvaluation(t *testing.T) {
 	if !other.Store || other.Rule != RuleGroup || other.Days != 30 {
 		t.Fatalf("other must keep the global rule: %+v", other)
 	}
-	// The override's days feed the retention ledger resolution for the overridden source only.
-	if text, att := s.LineDays(ret, "imchat", "g", RuleGroup); text != 7 || att != 30 {
-		t.Fatalf("imchat LineDays = %d/%d, want 7/30 (attachment falls back to source retention)", text, att)
+	// The overridden group rule is OFF: its explicit days do not shorten retention (the safety rule that turning a
+	// rule off only stops new writes), so LineDays falls back to text retention and the source attachment days.
+	if text, att := s.LineDays(ret, "imchat", "g", RuleGroup); text != 365 || att != 30 {
+		t.Fatalf("off override LineDays = %d/%d, want 365/30", text, att)
 	}
 	if text, _ := s.LineDays(ret, "otherim", "g", RuleGroup); text != 30 {
+		t.Fatalf("other LineDays text = %d, want 30 (global group days)", text)
+	}
+	// An ON override's explicit days do flow into the decision and the retention ledger for that source only.
+	on := base()
+	sourceOverride(on, "imchat", RuleGroup, MessageRule{On: true, Days: intp(7), AttachmentDays: intp(3)})
+	d := on.Evaluate(ret, ChatFacts{Source: "imchat", ID: "g", Kind: "group"}, MessageFacts{})
+	if !d.Store || d.Days != 7 || d.AttachmentDays != 3 {
+		t.Fatalf("on override decision %+v, want days 7/att 3", d)
+	}
+	if text, att := on.LineDays(ret, "imchat", "g", RuleGroup); text != 7 || att != 3 {
+		t.Fatalf("on override LineDays = %d/%d, want 7/3", text, att)
+	}
+	if text, _ := on.LineDays(ret, "otherim", "g", RuleGroup); text != 30 {
 		t.Fatalf("other LineDays text = %d, want 30", text)
 	}
 }
