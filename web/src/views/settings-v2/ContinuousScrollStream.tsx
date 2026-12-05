@@ -113,7 +113,13 @@ export function ContinuousScrollStream({
     api,
     () => ({
       jumpTo(category, onMounted) {
-        if (mounted.has(category)) {
+        if (modifiedOnly && !visibleOrder.includes(category)) {
+          pendingJumpRef.current = { category, onMounted };
+          mountCategory(category);
+          onShowAll();
+          return;
+        }
+        if (mounted.has(category) && sectionsRef.current.has(category)) {
           pendingJumpRef.current = null;
           scrollToElement(category, !onMounted);
           onMounted?.();
@@ -123,17 +129,17 @@ export function ContinuousScrollStream({
         }
       },
     }),
-    [mounted, mountCategory, scrollToElement],
+    [modifiedOnly, mounted, mountCategory, onShowAll, scrollToElement, visibleOrder],
   );
 
-  // Execute deferred jump once its target section mounts.
+  // Execute deferred jump once its target section is visible and mounted in the DOM.
   useLayoutEffect(() => {
     const pending = pendingJumpRef.current;
-    if (!pending || !mounted.has(pending.category)) return;
+    if (!pending || !mounted.has(pending.category) || !sectionsRef.current.has(pending.category)) return;
     pendingJumpRef.current = null;
     scrollToElement(pending.category, !pending.onMounted);
     pending.onMounted?.();
-  }, [mounted, scrollToElement]);
+  }, [mounted, orderKey, scrollToElement]);
 
   // Initial scroll to non-first category on mount.
   useLayoutEffect(() => {

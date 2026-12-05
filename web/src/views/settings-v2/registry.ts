@@ -3,6 +3,7 @@
 // - Zero compound "A & B" / "与" labels; zero group/item name collisions
 // - Enabled feature modules open in-place under `modules`
 import { enabledSettingsContributions, moduleOn, registeredModules } from "../../core/module-host";
+import { MODULE_SWITCH_KEY } from "../../core/module-switch";
 import { t } from "../../i18n";
 import {
   resolveSettingsV2Route,
@@ -11,6 +12,7 @@ import {
   type SettingsModuleSubpage,
 } from "../../lib/settings/compat-routes";
 import type { IconName } from "../../ui/icons";
+import { SURFACE_STYLE_KEY, TEXT_SIZE_KEY, UI_PRESET_KEY } from "../../ui/look";
 import { searchSettings } from "../settings/search";
 
 export type V2GroupId = keyof typeof SETTINGS_CATEGORY_GROUPS;
@@ -230,14 +232,24 @@ export function detectModifiedCategories(assistant?: Record<string, unknown> | n
     const read = (k: string) => localStorage.getItem(k);
     if (read("persona.theme") && read("persona.theme") !== "system") modified.add("appearance");
     if (read("persona.accent") && read("persona.accent") !== "default") modified.add("appearance");
-    if (read("persona.surfaceStyle") && read("persona.surfaceStyle") !== "default") modified.add("appearance");
-    if (read("persona.uiPreset") && read("persona.uiPreset") !== "default") modified.add("appearance");
-    if (read("persona.textSize") && read("persona.textSize") !== "standard") modified.add("appearance");
+    if (read(SURFACE_STYLE_KEY) && read(SURFACE_STYLE_KEY) !== "default") modified.add("appearance");
+    if (read(UI_PRESET_KEY) && read(UI_PRESET_KEY) !== "default") modified.add("appearance");
+    if (read(TEXT_SIZE_KEY) && read(TEXT_SIZE_KEY) !== "standard") modified.add("appearance");
     if (read("persona.settings.scroll-mode") === "1") modified.add("appearance");
     if (read("persona.language") && read("persona.language") !== "system") modified.add("general");
     if (read("persona.startPage")) modified.add("general");
     if (read("persona.shortcuts")) modified.add("shortcuts");
-    if (read("persona.moduleSwitch")) modified.add("modules");
+    const rawModulesOff = read(MODULE_SWITCH_KEY);
+    if (rawModulesOff) {
+      try {
+        const parsed = JSON.parse(rawModulesOff);
+        if (Array.isArray(parsed) && parsed.some((id) => typeof id === "string" && id.length > 0)) {
+          modified.add("modules");
+        }
+      } catch {
+        // ignore malformed JSON
+      }
+    }
   } catch {
     // ignore storage failures
   }

@@ -28,6 +28,7 @@ import { useHasUnseenLabs } from "../../lib/labs-seen";
 import { href, navigate, subscribeRoute } from "../../lib/router";
 import { useScrollMemory } from "../../lib/scroll-memory";
 import { composing } from "../../lib/send-history";
+import { isShortcutsHeld } from "../../lib/shortcuts";
 import { resolveSettingsV2Route } from "../../lib/settings/compat-routes";
 import { isSafeUiMode, preserveSafeUi } from "../../lib/settings/safe-ui";
 import {
@@ -156,6 +157,7 @@ export function SettingsV2Shell({ onToggleSidebar }: { onToggleSidebar: () => vo
   useEffect(() => {
     if (phone) return;
     const onKeyDown = (e: KeyboardEvent) => {
+      if (isShortcutsHeld() || e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
         e.stopPropagation();

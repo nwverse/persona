@@ -5,21 +5,17 @@ import { t } from "../../i18n";
 import { isSafeUiMode } from "../../lib/settings/safe-ui";
 import { createSurfaceHost, type SurfaceState } from "../../lib/settings/surface-host";
 import { Button, Pill, toast } from "../../ui/atoms";
+import { applyUiPreset, setUiPreset, useUiPreset, type UiPreset } from "../../ui/look";
 import { Group, Row, Switch } from "../settings/SettingsParts";
 
-type PresetId = "default" | "compact" | "editorial" | "high-contrast";
-
 interface TokenPreset {
-  id: PresetId;
+  id: UiPreset;
   nameKey: string;
   subKey: string;
-  cardRadius: string;
-  controlRadius: string;
   contrastNote: string;
   swatches: readonly [string, string, string];
 }
 
-const PRESET_KEY = "persona.uiPreset";
 const SURFACE_ID = "settings.appearance.preview";
 const SURFACE_CONTRACT_VERSION = 1;
 
@@ -28,8 +24,6 @@ const PRESETS: readonly TokenPreset[] = [
     id: "default",
     nameKey: "settings-v2.preset_default",
     subKey: "settings-v2.preset_default_sub",
-    cardRadius: "14px",
-    controlRadius: "8px",
     contrastNote: "AA 4.9:1",
     swatches: ["sv2-swatch-canvas", "sv2-swatch-surface", "sv2-swatch-accent"],
   },
@@ -37,8 +31,6 @@ const PRESETS: readonly TokenPreset[] = [
     id: "compact",
     nameKey: "settings-v2.preset_compact",
     subKey: "settings-v2.preset_compact_sub",
-    cardRadius: "8px",
-    controlRadius: "6px",
     contrastNote: "AA 5.2:1",
     swatches: ["sv2-swatch-inset", "sv2-swatch-surface", "sv2-swatch-ink"],
   },
@@ -46,8 +38,6 @@ const PRESETS: readonly TokenPreset[] = [
     id: "editorial",
     nameKey: "settings-v2.preset_editorial",
     subKey: "settings-v2.preset_editorial_sub",
-    cardRadius: "16px",
-    controlRadius: "10px",
     contrastNote: "AA 5.1:1",
     swatches: ["sv2-swatch-page", "sv2-swatch-surface", "sv2-swatch-orange"],
   },
@@ -55,42 +45,15 @@ const PRESETS: readonly TokenPreset[] = [
     id: "high-contrast",
     nameKey: "settings-v2.preset_high_contrast",
     subKey: "settings-v2.preset_high_contrast_sub",
-    cardRadius: "10px",
-    controlRadius: "6px",
     contrastNote: "AAA 7.4:1",
     swatches: ["sv2-swatch-surface", "sv2-swatch-canvas", "sv2-swatch-accent"],
   },
 ];
 
-function readPreset(): PresetId {
-  try {
-    const v = localStorage.getItem(PRESET_KEY) as PresetId | null;
-    if (v && PRESETS.some((p) => p.id === v)) return v;
-  } catch {
-    // ignore storage failures
-  }
-  return "default";
-}
-
-function applyTokenPreset(id: PresetId, safeMode: boolean) {
-  const root = document.documentElement;
-  if (safeMode || id === "default") {
-    root.style.removeProperty("--radius-card");
-    root.style.removeProperty("--radius-control");
-    root.removeAttribute("data-ui-preset");
-    return;
-  }
-  const preset = PRESETS.find((p) => p.id === id);
-  if (!preset) return;
-  root.style.setProperty("--radius-card", preset.cardRadius);
-  root.style.setProperty("--radius-control", preset.controlRadius);
-  root.setAttribute("data-ui-preset", id);
-}
-
 export function AppearanceCustomizationSection() {
   const search = typeof location !== "undefined" ? location.search : "";
   const safeUi = isSafeUiMode(search);
-  const [preset, setPreset] = useState<PresetId>(readPreset);
+  const preset = useUiPreset();
 
   const surfaceHost = useMemo(
     () =>
@@ -106,7 +69,7 @@ export function AppearanceCustomizationSection() {
   const [surfaceState, setSurfaceState] = useState<SurfaceState<string>>(() => surfaceHost.state);
 
   useEffect(() => {
-    applyTokenPreset(preset, safeUi);
+    applyUiPreset(preset, document, safeUi);
   }, [preset, safeUi]);
 
   useEffect(() => {
@@ -119,15 +82,8 @@ export function AppearanceCustomizationSection() {
     };
   }, [surfaceHost]);
 
-  const choosePreset = (id: PresetId) => {
-    setPreset(id);
-    try {
-      if (id === "default") localStorage.removeItem(PRESET_KEY);
-      else localStorage.setItem(PRESET_KEY, id);
-    } catch {
-      // ignore storage failures
-    }
-    applyTokenPreset(id, safeUi);
+  const choosePreset = (id: UiPreset) => {
+    setUiPreset(id);
     const chosen = PRESETS.find((p) => p.id === id);
     if (chosen) {
       toast(t("settings-v2.preset_applied", { name: t(chosen.nameKey) }), "ok");

@@ -24,10 +24,13 @@ vi.hoisted(() => {
 });
 
 import { registerModule, resetModulesForTest } from "../../core/module-host";
+import { MODULE_SWITCH_KEY } from "../../core/module-switch";
 import { initI18n } from "../../i18n";
 import { loadPages } from "../../lib/lazy-page";
+import { clearBinding, getConfigured, isShortcutsHeld, resetAllBindings } from "../../lib/shortcuts";
 import { readSettingsScrollMode, writeSettingsScrollMode } from "../../lib/settings/scroll-mode";
-import { categoryLabel, groupLabel, V2_CATEGORIES, V2_GROUPS } from "./registry";
+import { SURFACE_STYLE_KEY, TEXT_SIZE_KEY } from "../../ui/look";
+import { categoryLabel, detectModifiedCategories, groupLabel, V2_CATEGORIES, V2_GROUPS } from "./registry";
 import { SettingsV2Shell } from "./SettingsV2Shell";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -96,6 +99,7 @@ afterEach(async () => {
   act(() => root.unmount());
   appShell.remove();
   resetModulesForTest();
+  resetAllBindings();
   localStorage.clear();
   writeSettingsScrollMode(false);
   history.replaceState(null, "", "/settings");
@@ -337,5 +341,117 @@ describe("Settings v2 shell behavior", () => {
     expect(host.querySelector('[data-settings-row="shortcuts-all"]')).not.toBeNull();
     const header = host.querySelector("header");
     expect(header?.className).toContain("h-14");
+  });
+
+  it("detects modified categories from real surface-style, text-size, and modules.off storage keys", () => {
+    expect([...detectModifiedCategories()]).toEqual([]);
+
+    localStorage.setItem(SURFACE_STYLE_KEY, "default");
+    localStorage.setItem(TEXT_SIZE_KEY, "standard");
+    localStorage.setItem(MODULE_SWITCH_KEY, "[]");
+    expect([...detectModifiedCategories()]).toEqual([]);
+
+    localStorage.setItem(MODULE_SWITCH_KEY, "{not json");
+    expect([...detectModifiedCategories()]).toEqual([]);
+
+    localStorage.setItem(SURFACE_STYLE_KEY, "liquid-glass");
+    expect(detectModifiedCategories().has("appearance")).toBe(true);
+
+    localStorage.removeItem(SURFACE_STYLE_KEY);
+    localStorage.setItem(TEXT_SIZE_KEY, "large");
+    expect(detectModifiedCategories().has("appearance")).toBe(true);
+
+    localStorage.removeItem(TEXT_SIZE_KEY);
+    localStorage.setItem(MODULE_SWITCH_KEY, JSON.stringify(["weekly-review"]));
+    expect(detectModifiedCategories().has("modules")).toBe(true);
+    expect(detectModifiedCategories().has("appearance")).toBe(false);
+  });
+
+  it("does not steal Cmd+K or Ctrl+K into the search box while recording a shortcut chord", async () => {
+    clearBinding("jump");
+    history.replaceState(null, "", "/settings?tab=shortcuts");
+    await act(async () => {
+      root.render(
+        <Suspense fallback={null}>
+          <SettingsV2Shell onToggleSidebar={() => {}} />
+        </Suspense>,
+      );
+    });
+    await flush();
+
+    const searchInput = host.querySelector<HTMLInputElement>("[data-settings-search-input]")!;
+    const helpRow = host.querySelector<HTMLElement>('[data-settings-row="shortcut-help"]')!;
+    const rowButtons = [...helpRow.querySelectorAll<HTMLButtonElement>('button:not([role="switch"])')];
+    const recorderBtn = rowButtons[rowButtons.length - 1]!;
+
+    await act(async () => recorderBtn.click());
+    await flush();
+    expect(isShortcutsHeld()).toBe(true);
+    expect(document.activeElement).toBe(recorderBtn);
+
+    // Pressing Ctrl+K (Mod+K on jsdom non-Mac) binds the shortcut instead of focusing search.
+    await act(async () => {
+      recorderBtn.dispatchEvent(new KeyboardEvent("keydown", { key: "k", code: "KeyK", ctrlKey: true, bubbles: true, cancelable: true }));
+    });
+    await flush();
+
+    expect(document.activeElement).not.toBe(searchInput);
+    expect(getConfigured().help).toBe("Mod+K");
+    expect(isShortcutsHeld()).toBe(false);
+
+    // Also verify Cmd+K (metaKey) is ignored while recording and never steals focus to search.
+    const settingsRow = host.querySelector<HTMLElement>('[data-settings-row="shortcut-settings"]')!;
+    const settingsButtons = [...settingsRow.querySelectorAll<HTMLButtonElement>('button:not([role="switch"])')];
+    const settingsRecorder = settingsButtons[settingsButtons.length - 1]!;
+    await act(async () => settingsRecorder.click());
+    await flush();
+    expect(isShortcutsHeld()).toBe(true);
+    await act(async () => {
+      settingsRecorder.dispatchEvent(new KeyboardEvent("keydown", { key: "k", code: "KeyK", metaKey: true, bubbles: true, cancelable: true }));
+    });
+    await flush();
+    expect(document.activeElement).not.toBe(searchInput);
+  });
+
+  it("clears the Modified-only filter and jumps cleanly when picking a hidden category in continuous-scroll mode", async () => {
+    localStorage.setItem("persona.theme", "dark");
+    writeSettingsScrollMode(true);
+    history.replaceState(null, "", "/settings?tab=appearance");
+    await act(async () => {
+      root.render(
+        <Suspense fallback={null}>
+          <SettingsV2Shell onToggleSidebar={() => {}} />
+        </Suspense>,
+      );
+    });
+    await act(async () => vi.dynamicImportSettled());
+    await flush();
+
+    // Turn on Modified-only filter: only appearance is visible, shortcuts is hidden.
+    const filterBtn = host.querySelector<HTMLButtonElement>("[data-settings-modified-filter]")!;
+    await act(async () => filterBtn.click());
+    await flush();
+    expect(filterBtn.getAttribute("aria-pressed")).toBe("true");
+    expect(host.querySelector('[data-settings-v2-stream-section="shortcuts"]')).toBeNull();
+
+    // Search for hidden category "Shortcuts" and pick it.
+    const searchInput = host.querySelector<HTMLInputElement>("[data-settings-search-input]")!;
+    const nativeSetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+    await act(async () => {
+      nativeSetter.call(searchInput, "Shortcuts");
+      searchInput.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await flush();
+
+    const shortcutsResult = host.querySelector<HTMLButtonElement>('[data-settings-v2-tab="shortcuts"]')!;
+    expect(shortcutsResult).not.toBeNull();
+    await act(async () => shortcutsResult.click());
+    await flush();
+
+    // Filter turns off automatically, hidden section mounts in the DOM, and sidebar highlights shortcuts.
+    expect(host.querySelector<HTMLButtonElement>("[data-settings-modified-filter]")?.getAttribute("aria-pressed")).toBe("false");
+    expect(host.querySelectorAll("[data-settings-v2-stream-section]")).toHaveLength(16);
+    expect(host.querySelector('[data-settings-v2-stream-section="shortcuts"]')?.getAttribute("data-settings-v2-mounted")).toBe("true");
+    expect(host.querySelector('[data-settings-v2-tab="shortcuts"]')?.getAttribute("aria-current")).toBe("page");
   });
 });
