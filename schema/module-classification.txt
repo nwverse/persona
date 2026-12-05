@@ -90,6 +90,7 @@ go server/internal/assistant/agenthighlights/agenthighlightsadapt core
 go server/internal/assistant/agenthighlights/agenthighlightstest core
 go server/internal/assistant/agentlistview core
 go server/internal/assistant/agentlistview/agentlistviewadapt core
+go server/internal/assistant/approvalexplain core
 go server/internal/assistant/agentview core
 go server/internal/assistant/archiverecovery core
 go server/internal/assistant/asktimeout core
@@ -116,6 +117,7 @@ go server/internal/assistant/fleetcount/fleetcountadapt core
 go server/internal/assistant/fleetcount/fleetcounttest core
 go server/internal/assistant/fleetview core
 go server/internal/assistant/handoffstats core
+go server/internal/assistant/inboxage core
 go server/internal/assistant/inboxoffer core
 go server/internal/assistant/inboxoffer/inboxofferadapt core
 go server/internal/assistant/inboxoffer/inboxoffertest core
@@ -131,6 +133,7 @@ go server/internal/assistant/launch core
 go server/internal/assistant/launcherlist core
 go server/internal/assistant/launch/launchadapt core
 go server/internal/assistant/launch/launchtest core
+go server/internal/assistant/mcpdedup core
 go server/internal/assistant/memrecall core
 go server/internal/assistant/ownercard core
 go server/internal/assistant/ownerwords core
@@ -151,6 +154,7 @@ go server/internal/assistant/privacy core
 go server/internal/assistant/readonlycmd core
 go server/internal/assistant/repository core
 go server/internal/assistant/repositorystore core
+go server/internal/assistant/routinecheck core
 go server/internal/assistant/saved core
 go server/internal/assistant/segmentrotate core
 go server/internal/assistant/settingcard core
@@ -176,6 +180,7 @@ go server/internal/assistant/todo/state/stateadapt core
 go server/internal/assistant/todo/statestore core
 go server/internal/assistant/todo/topology core
 go server/internal/assistant/todo/timeline core
+go server/internal/assistant/todohandoff core
 go server/internal/assistant/turnchanges core
 go server/internal/assistant/webbundlereview core
 go server/internal/assistant/writerlease core
@@ -370,8 +375,6 @@ go server/internal/textlang core
 go server/internal/tmux core
 go server/internal/tokenuse core
 go server/internal/toolcli core
-go server/internal/toolrisk core
-go server/internal/toolrisk/toolriskadapt core
 go server/internal/toolschema core
 go server/internal/transcribejob core
 go server/internal/transcript core

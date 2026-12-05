@@ -3519,6 +3519,22 @@ The installer verifies and seals the package's declared Web files. The Hub owner
 review before granting access to the current page. Both an exact passing receipt and an active grant are required.
 The review uses bounded evidence and refuses to authorize a review whose evidence could not be read in full.
 
+The owner's status response from `GET /api/v1/extensions/{id}/-/web-bundles/{page}` can include
+`review_options`. Each option has a `label` and `provider` ID, with `model` and `effort` when set. The
+automatic reviewer carries `default: true`. Persona uses the owner's Assistant model when it can review in
+isolation, then prefers a configured direct API connection, then a supported Claude Code, Codex or Antigravity
+CLI on the trusted Assistant computer. Every reviewer receives the same sealed evidence and must return a
+verdict from a single turn without tool calls. Antigravity CLI can still declare its internal
+`manage_task` helper with the agent's tool list empty, as tracked in
+[google-antigravity/antigravity-cli#1015](https://github.com/google-antigravity/antigravity-cli/issues/1015).
+A turn that uses it is rejected.
+
+An empty `POST` to the same path with `/review` appended starts the automatic review for the current page.
+A JSON body can include a `reviewer` object with `provider` and optional `model` and `effort` overrides. Send
+the status's `page_revision` and `digest` together to fence the request to the displayed page. If the page
+has changed, the Hub returns a conflict and no review runs. An unavailable or invalid explicit selection
+requires a new choice. The review still needs a passing receipt before the owner can grant access.
+
 The trusted Web host gets the entry HTML and local resources from
 `GET /api/v1/extensions/{id}/web-bundles/{page}/payload?digest=…`. It passes the HTML, linked classic scripts, and
 linked styles from the seal to QuickJS as data. Relative PNG, JPEG and WebP assets are available to the display
@@ -5970,6 +5986,7 @@ App-configured upstreams need no hub restart: changing settings/keys restarts th
 - **Opt-in same-origin activation**: installing a `web_shells` extension never activates it automatically, and cross-site GET `?shell=...` links cannot activate a custom shell. The user opts in explicitly per browser from **Settings › Advanced › Appearance** (same-origin `persona_web_shell` cookie, `SameSite=Lax`, clearing built-in Service Worker caches before reload). Native mobile clients ignore `web_shells`.
 - **Same-origin API & Service Worker isolation**: when selected, the hub serves the extension's bundle on the hub origin with `X-Persona-Web-Shell`, `Vary: Cookie`, private cache headers, and `<base>` rewriting for reverse-proxy subpaths; `/pake/*` falls back to built-in OPAQUE assets when unbundled. Custom Web Shells cannot register a Hub-origin Service Worker (`Service-Worker: script` returns `404`), and the built-in Service Worker drops its caches and unregisters itself on `X-Persona-Web-Shell` responses.
 - **Guaranteed fallback**: navigating to `?shell=builtin` on any Web UI path (for example `/?shell=builtin`) bypasses the Service Worker, clears the shell cookie server-side, sends `Clear-Site-Data: "cache"` (preserving `localStorage` login tokens), and redirects to a strictly same-origin path back to the built-in Web UI. Disabling or uninstalling the active shell extension automatically falls back to the built-in Web UI.
+- **Safe UI recovery.** Open `/?safe_ui=1` to reach the built-in interface when a shell, theme or extension slot prevents normal use. It uses the same shell and cache reset while keeping `safe_ui=1` on the URL. The page skips extension themes and slots, and keeps the saved theme choice for the next normal visit. Theme validation and painting code loads for a saved theme or when the theme picker opens.
 - **Permission consent**: `web_shells` IDs are part of `extension.Digest` and `MorePermissions`, and `ExplainWith` discloses that the extension renders an opt-in Web/Desktop UI on the hub origin. A reference 4-layer workspace template lives in `sdk/templates/web-shell/`.
 
 ## Custom Web page review and authorization
