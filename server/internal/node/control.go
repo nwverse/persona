@@ -109,7 +109,7 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 	if resume != "" && validID(resume) && n.codexPath(resume) != "" && !n.isAssistantSession(resume) {
 		if _, live := n.agent(resume); !live { // a Codex thread nothing runs (codex_resume.go)
 			return n.resumeCodexSession(ctx, resume, launcher, prompt, mode)
-		} else if mode == "plan" {
+		} else if codexModeIsReadOnly(mode) {
 			return nil, readonlyStartUnsupported() // CLI flags cannot constrain a process that is already running.
 		}
 	}
@@ -200,7 +200,7 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 			return nil, err
 		}
 	}
-	if backend := backendLaunchFrom(ctx); backend != nil && codex && mode != "plan" {
+	if backend := backendLaunchFrom(ctx); backend != nil && codex && !codexModeIsReadOnly(mode) {
 		for _, repo := range backend.executor.journal.Repositories {
 			argv = append(argv, "--add-dir", repo.CommonDir)
 		}
@@ -208,7 +208,7 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 	if codex && execution.SecretTicket != "" { // Codex would start without the values (secretenv.go)
 		return nil, refusal(secretEnvAgentCode, secretEnvAgentText, nil)
 	}
-	if mode == "plan" {
+	if mode == "plan" || (codex && codexModeIsReadOnly(mode)) {
 		if codex && kind != traexAgent {
 			if argv, err = n.codexReadonlyArgs(launcher, argv, mode); err != nil {
 				return nil, err
@@ -237,7 +237,7 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 	resumeWithTranscript := false
 	if resume != "" {
 		if a, ok := n.agent(resume); ok {
-			if mode == "plan" && a.Agent == "codex" {
+			if codexModeIsReadOnly(mode) && a.Agent == "codex" {
 				return nil, readonlyStartUnsupported() // A live thread without a local rollout cannot acquire CLI flags either.
 			}
 			n.starts.recovered(resume)
@@ -290,10 +290,12 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 			}
 			instructionChannel = "claude"
 		default:
-			previous, _ := n.state.get(resume)
-			prompt, err = taskResumeFallback(ctx, prompt, execution.TaskInstructions, resume != "", previous.TaskInstructionChannel)
-			if err != nil {
-				return nil, err
+			if clearingSession(ctx) == nil {
+				previous, _ := n.state.get(resume)
+				prompt, err = taskResumeFallback(ctx, prompt, execution.TaskInstructions, resume != "", previous.TaskInstructionChannel)
+				if err != nil {
+					return nil, err
+				}
 			}
 		}
 	}
@@ -363,6 +365,9 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 		}
 		profile = []string{execution.ConfigDir}
 	}
+	if err := n.claudeStartSignInRefusal(ctx, launcher, execution); err != nil {
+		return nil, err
+	}
 	// Persona's hooks: a plugin, or in --settings for a claude that loads none (hooksplugin.go).
 	settings, hooks := n.claudeStartSettings(ctx, launcher, "claude", cwd, profile...)
 	if execution.RequireClaudeHooks && hooks == "" {
@@ -402,6 +407,14 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 		if err != nil {
 			return nil, speedRefusal("agent_speed_unsupported", "Claude Code fast mode settings could not be prepared without replacing the launcher's settings; nothing started")
 		}
+	}
+	// Refresh the shared mcp.json from the same hub-capability snapshot the --allowedTools line below reads
+	// (agentAllowedToolsWith): the file this command passes with --mcp-config then registers exactly the
+	// namespace set the permission list names — one persona namespace after persona_contracts_v1 is announced,
+	// both persona and compat.MCPServer for an old or not-yet-negotiated hub. Only mcp.json is rewritten here; the reusable
+	// settings/hooks/plugin files stay owned by node startup and doctor (ST3a).
+	if err := n.writeAgentMCPConfig(); err != nil {
+		return nil, err
 	}
 	args := "--session-id " + id
 	if resumeWithTranscript {
@@ -445,6 +458,7 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 		st.PendingSwitch = prev.PendingSwitch
 		st.EngineHistory = prev.EngineHistory   // the conversation's earlier stretches (engine_switch.go)
 		st.PendingHandoff = prev.PendingHandoff // a handoff still waiting for a message to go in front of (send.go)
+		st.FreshFork = prev.FreshFork           // a branch stays one until it has run (forkStarted), a failed start included
 	}
 	if legs, ok := engineHistoryOf(ctx); ok { // a switch from the other engine starts this one (engine_switch.go)
 		st.EngineHistory = legs
@@ -667,15 +681,36 @@ func (n *Node) startTabFailed(ctx context.Context, launch host.Launcher, created
 		whole := stalledScreen(shown)
 		return keep(refusal(proto.CodeAgentStartStalled, fmt.Sprintf("%v\n%s", err, whole), map[string]any{"screen": whole}))
 	case errors.As(err, &rejected):
-		n.closeNewTab(ctx, launch, created, ws)
+		n.closeFailedStartTab(ctx, launch, created, ws, id)
 		return refusal(proto.CodeStartLineRejected, fmt.Sprintf("%v, twice; the tab is closed\n%s", err, tail),
 			map[string]any{"line": rejected.line, "screen": tail})
 	}
-	n.closeNewTab(ctx, launch, created, ws)
+	n.closeFailedStartTab(ctx, launch, created, ws, id)
 	if rpcCode(err) != "" { // the tab's shell said why (shellmiss.go): its tail would only repeat the command
 		return err
 	}
 	return fmt.Errorf("%w\n%s", err, tail)
+}
+
+// closeFailedStartTab closes the fresh tab created for a failed start. When a
+// fresh backend workspace launch is active and the tab is positively confirmed
+// closed (never for an adopted pane or a pinned resume), it releases the
+// workspace launch receipt so the next retry does not deadlock on
+// task_workspace_operation_unknown.
+func (n *Node) closeFailedStartTab(ctx context.Context, launch host.Launcher, created *host.Created, ws, id string) bool {
+	if b := backendLaunchFrom(ctx); b != nil && !b.pinned && b.executor.journal.Launch != nil {
+		if adoptedPane(ctx) != nil {
+			return false
+		}
+		closed := n.closeRejectedBackendTab(ctx, launch, created, ws)
+		if closed {
+			if err := b.clearConfirmedClosedLaunch(id); err != nil {
+				n.logf("backend workspace launch clear failed: %v", err)
+			}
+		}
+		return closed
+	}
+	return n.closeNewTab(ctx, launch, created, ws)
 }
 
 // stalledScreen is the last screen.DialogLines rows of a stalled start's pane, the blank rows under what it drew left

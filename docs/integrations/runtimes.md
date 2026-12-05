@@ -699,12 +699,79 @@ writes the file again with the next message. The node lists an `agy_native` row 
 lock file, the conversation is in the node's agy data directory and its folder no longer exists
 (`server/internal/node/agyexited.go`). The node only reads the lock, through `/proc/locks` on Linux and `F_GETLK` on
 macOS, and never takes it (#14561); on other systems it cannot tell whether a lock is held, so only the missing-folder
-case applies. A held lock, or one the node cannot read, leaves the row as the companion lists it. An offline row keeps
+case applies. A lock the node cannot read leaves the row as the companion lists it. A held lock with no pane the node
+knows running the conversation (agy in Warp, Terminal or any terminal no engine runs) lists any of the companion's rows,
+whoever started it, view only, unless that agy was started with a token the node can read ("agy in your own terminal"
+below): `send` and `interrupt` off and a `read_only_reason` the hub words in the app's language,
+so the app says it can only be answered in that terminal before a message is typed; those calls are refused
+(`agy_in_terminal`) anyway, and `session.seen` is not (#22517). Not while the companion itself runs a turn on it. An offline row keeps
 its history and search, a message to it goes to the companion as before, and its stop cause stays unknown, as for a
 Claude Code pane that was closed; By Project shows it with the sessions that are not running, not as a project of its
 own. A companion from before `agy_native` does not send it, and the node lists its rows unchanged. Only the local `agy`
 companion's rows are read this way: a remote-agent instance (`agy-remote`, "Antigravity remote agents" below) lists from
 its own agy directory, and the node lists its rows as it sends them.
+
+The list leaves out a conversation agy ran in print mode (`agy -p`), before the newest are chosen, so such runs never
+take a place in it: a script running `agy -p` is a program using agy once, not a conversation of the user's, and Claude
+Code's `claude -p` runs are left out the same way (#3828, `docs/integrations/claude-integration.md`, "Claude outside
+Persona's terminals"). agy records the mode in the conversation's summary (the `raw_summary` column of
+`conversation_summaries.db`, `trajectory_metadata.interaction_mode`): print mode is `INTERACTION_MODE_NON_INTERACTIVE`,
+while the terminal UI and `agy acp` record `INTERACTION_MODE_INTERACTIVE`, so the conversations Persona runs through
+`agy acp` and the agy it starts in panes are unaffected. A print-mode conversation stays listed when Persona has a hand
+in it (it started it, sent it a message, runs a turn on it, or the phone drove it), and when agy has titled it, since
+agy titles only the conversations it runs interactively and leaves print-mode runs untitled (#14629), so a print run agy
+later titled, for example one the user went on with in agy's terminal UI, is listed. A conversation whose summary
+records no mode (an agy from before the field) is listed as before. The summary is read once per conversation and again
+only after agy updates it (`integrations/antigravity/src/summary-db.ts`, `printMode`).
+
+#### agy in your own terminal
+
+A message from the phone reaches an agy you run yourself, in Warp, Terminal or any terminal no engine runs, when that agy
+was started through Persona: `~/.persona/bin/persona-node agy [agy arguments]` (or `personad agy` where personad runs),
+usually as an alias, `alias agy="$HOME/.persona/bin/persona-node agy"` in `~/.zshrc` or `~/.bashrc`. It runs the `agy` on
+`PATH` (a wrapper such as agy-swap's included) with `ANTIGRAVITY_SERVER_CSRF_TOKEN` set to a fresh random 256-bit token,
+the token agy's language server asks every call for; an agy started from such a terminal keeps the one it inherits.
+
+A terminal agy does not always hold the presence lock of the conversation it has open: one that opens a conversation
+while another process holds that lock runs it without one and never takes it later (agy 1.5.24, #23231). Every agy
+keeps `brain/<id>` open for each conversation it has opened, the current one included, while it runs, idle too. So a
+conversation whose lock is missing or free (or unreadable) still counts as open in a terminal while an `agy` other than
+an `agy acp` has its brain directory open (a companion's `agy acp`, under the node or an external one, opens brain
+directories too), and a missing or free one also when the node cannot read the agy processes' open files: a message, a
+side chat or a routed call is refused (`agy_in_terminal`), never handed to the companion, whose second agy would fork
+the conversation (#13603). The session list and the checks on each companion event reuse a read of those open files for
+up to 3 seconds; a call that drives the conversation reads them again. A terminal that switched away from a conversation keeps its brain directory open
+too, so that conversation stays view only until that agy exits; the cost is a refused message, never a forked one. Linux
+is read from `/proc/<pid>/fd`; whether agy there keeps a descriptor on `brain/<id>` (it watches it, and Linux watches
+take none) is not yet checked.
+
+For a conversation an agy holds (its presence lock, or with no lock its only open `brain/<id>`) while no pane runs it,
+and that no other `agy` has open, the node looks for the `agy` process holding it whose environment names a token (`/proc/<pid>/environ` on Linux, `ps -E` on macOS: only the same user's
+processes), takes the loopback port that same process serves its language server on (the one answering `GET /healthz`
+over plain HTTP; no token goes with the probe), and calls `SendUserCascadeMessage` with the token
+(`server/internal/node/agyoutside.go`). agy takes the message as the user's turn of that one conversation: the terminal
+shows it at once and agy answers it there, so the conversation stays one line and nothing forks it. While a turn runs,
+agy folds the message into that turn, as Codex's steer does. `session.interrupt` calls `CancelCascadeInvocation`. Neither
+goes in while the companion runs its own turn on the conversation or within its settle window (`not_delivered`, reason
+`agy_acp_active`, as for a pane). A held message the manager sends again (`session.send_unseen`) is answered as the
+companion's rows answer it: delivered when its line was seen, else `echo_unconfirmed`, and never sent twice. The
+row stays sendable in the session list (rescanned at most every 5 seconds); a send scans again. An agy started any other
+way has no token the node can read: its conversation is view only and a message is refused (`agy_in_terminal`) as before.
+
+Why the token is set at start: agy 1.5.24 gives the language server's address and token to the commands its model runs
+only, not to its hooks or MCP servers, and writes no discovery file for a terminal session (#22517); its language server
+does take the token it asks for from `ANTIGRAVITY_SERVER_CSRF_TOKEN`. The token stays on the computer: the node reads it
+when it sends, never stores, logs or forwards it, and sends it only to a loopback port of the process that holds the
+conversation. Any process of the same user can read that agy's environment, as it can the user's other files; agy's own
+commands inherit the token, and they already get a token for the same language server.
+
+The companion lists every conversation in the assistant's directory, whatever its age or number, and the node bounds
+them as it bounds the assistant's own transcripts (`server/internal/node/agyassistants_bound.go`): an assistant
+conversation that is quiet (not working or blocked, not starting, no unseen result, pending interaction, background
+work, queued or undelivered message) and that the manager does not keep (`node.configure keep_sessions`, which takes
+`agy-<uuid>` ids) is listed only within the last 7 days and only among the 100 newest such conversations. A scheduled
+task that starts a fresh conversation each run left hundreds of them on one computer's list. A conversation left out
+stays readable through `session.info`, as any unlisted session.
 
 The web Agent session overview requests `session.info` while open for a terminal pane or a local Antigravity runtime session.
 For a runtime row without a transcript, the node adds the saved `stop_cause` to this answer, alongside the
@@ -873,7 +940,12 @@ runs (`--attach` or `--stdio`), `agy` is installed, Node.js 22.5+ (`node:sqlite`
 runtime is connected on `runtime.sock`, the node automatically writes out the embedded `persona-antigravity-runtime`
 package and supervises `antigravity/companion.mjs` (passing `--no-update --parent-stdin`, and its own program as
 `--personad-bin`), yielding whenever an external
-`agy` runtime connects (`server/internal/node/agybridge.go`). The built-in package is unpacked under the separate
+`agy` runtime connects (`server/internal/node/agybridge.go`). The companion runs in a stdio session host runner of
+its own (`server/internal/node/sessionhost_external.go`), not as the node's child, so `--parent-stdin` watches its
+runner: a node update's hot exit lists it as a companion of the handover snapshot, with its instance and `runtime.sock`
+registration as adapter state, and the next node process's bridge takes it over under the same instance instead of
+starting another one, so its agy turns go on. New starts are never refused while a restart waits; a companion taken
+over from an image that carried another package is replaced once it is idle. The built-in package is unpacked under the separate
 `runtime-packages/persona-antigravity-runtime-builtin/<hash>/` store, so its cleanup never scans external companions'
 generations or changes their `current`. The sibling layout also keeps built-in files out of legacy external-store pruning. Go writes and pruning use the same `.install.lock` and process-start identity format as JavaScript registration, so a reused PID cannot strand a lock or inherit a lease. The node reserves the generation with its own process lease before launching the companion; a cached launch refreshes that reservation and retries cleanup. Once the companion registers its own lease, it releases the node's reservation for that generation. Reserving a newly launched generation also removes this node's reservations from other generations, which is necessary after a Unix `exec` upgrade retains both PID and start identity. This closes the window before the companion can register its own lease, while idle generations and dead-process leases remain reclaimable. The node resolves `agy` when it starts the companion and
 looks again every 30 seconds while it runs (#14533): when the path or the file there changed (replaced by an update,
@@ -1222,6 +1294,8 @@ Don't put host pane information in the runtime id: panes are matched on node's s
 
 Platforms built on DSH that don't run `dsh web` (multi-tenant, running DSH in containers) implement the same protocol on the platform side and connect as a daemon (`docs/integrations/daemons.md`),
 reusing the SDK and `integrations/dsh/lib/map.js` directly, with no code added on the Persona side.
+
+**Queue-to-turn handoff and feedback continuity (#22388)**: when a runtime drains its follow-up queue between turns, it flushes the completed turn's transcript via `session.items` before shifting the next queued entry, and publishes the dequeued turn's synthetic user item (preserving `client_msg_id`) before slow ACP session setup or mode switches run. If setup fails before execution starts, the runtime rolls back the unstarted synthetic item cleanly while keeping `turn_error`. Receipt and `Processing` feedback remain distinct from turn execution so preparation latency never hides a submitted message.
 
 ### Assistant admission evidence (#11936)
 

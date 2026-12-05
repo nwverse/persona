@@ -126,7 +126,7 @@ func (d *DB) StartedTaskPlansForTodo(ctx context.Context, todoID string) ([]Task
 func (d *DB) TaskPlansQueued(ctx context.Context, since time.Time) ([]TaskPlanRow, error) {
 	rows, err := d.pool.Query(ctx, `SELECT id, conversation, tasks, state, created_at, updated_at FROM task_plans
 		WHERE state IN ('started', 'dismissed')
-		AND (updated_at >= $1 OR jsonb_path_exists(tasks, '$[*].queue')) ORDER BY updated_at, id`, since)
+		AND (updated_at >= $1 OR jsonb_path_exists(tasks, '$[*].queue ? (@.type() == "object")')) ORDER BY updated_at, id`, since)
 	if err != nil {
 		return nil, err
 	}
@@ -136,7 +136,7 @@ func (d *DB) TaskPlansQueued(ctx context.Context, since time.Time) ([]TaskPlanRo
 // TaskPlansQueuedForTodo reads the started plans with a queue for this exact execution binding.
 func (d *DB) TaskPlansQueuedForTodo(ctx context.Context, todoID string) ([]TaskPlanRow, error) {
 	rows, err := d.pool.Query(ctx, `SELECT id, conversation, tasks, state, created_at, updated_at FROM task_plans
-		WHERE state = 'started' AND jsonb_path_exists(tasks, '$[*] ? (@.todo_id == $id && exists(@.queue))',
+		WHERE state = 'started' AND jsonb_path_exists(tasks, '$[*] ? (@.todo_id == $id && @.queue.type() == "object")',
 			jsonb_build_object('id', $1::text))`, todoID)
 	if err != nil {
 		return nil, err
@@ -223,7 +223,7 @@ func (d *DB) EditStartedPlanTask(ctx context.Context, id string, index int, edit
 const compareTaskQueueSQL = `UPDATE task_plans SET tasks = jsonb_set(tasks, ARRAY[$2::integer::text],
 	(tasks->$2::integer) || jsonb_build_object('queue', $5::jsonb) ||
 	CASE WHEN $7::jsonb IS NULL THEN '{}'::jsonb ELSE jsonb_build_object('placement',$7::jsonb) END), updated_at = $6
-	WHERE id = $1 AND state = 'started' AND tasks->$2::integer->>'todo_id' = $3 AND tasks->$2::integer->'queue' = $4::jsonb`
+	WHERE id = $1 AND state = 'started' AND tasks->$2::integer->>'todo_id' = $3 AND COALESCE(tasks->$2::integer->'queue', 'null'::jsonb) = $4::jsonb`
 
 // CompareTaskQueue changes a queued start only if both its queue and run still match.
 // A dispatch claim checks the current gate under the same transaction as the CAS.
@@ -384,6 +384,24 @@ func (d *DB) FeedItem(ctx context.Context, id string) (*FeedRow, error) {
 	}
 	out, err := scanFeed(rows)
 	if err != nil || len(out) == 0 {
+		return nil, err
+	}
+	return &out[0], nil
+}
+
+// TodayFeed finds the local date's overview in the first listed conversation that has one.
+// The kind and ref use the same index as FeedByRef, independent of feed paging or a time zone change.
+func (d *DB) TodayFeed(ctx context.Context, conversations []string, date string) (*FeedRow, error) {
+	rows, err := d.pool.Query(ctx, `SELECT id, conversation, at, kind, ref, body FROM assistant_feed f
+		WHERE kind = 'today' AND ref = $2 AND conversation = ANY($1) AND NOT body ? 'sent_at'
+		AND NOT EXISTS (SELECT 1 FROM settings s CROSS JOIN LATERAL jsonb_each(s.value) entry
+			WHERE s.key = $3 AND entry.value->>'session_id' = f.conversation)
+		ORDER BY array_position($1, conversation), at, id LIMIT 1`, conversations, date, ConversationDeletionsKey)
+	if err != nil {
+		return nil, err
+	}
+	out, err := scanFeed(rows)
+	if len(out) == 0 || err != nil {
 		return nil, err
 	}
 	return &out[0], nil

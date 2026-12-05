@@ -26,6 +26,7 @@ import (
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
 // ModuleID is the lark module's id (its module.json).
@@ -46,6 +47,17 @@ const (
 	ThreadTodoDone      = assistantwire.ThreadTodoDone
 	ThreadTodoFailed    = assistantwire.ThreadTodoFailed
 )
+
+// ThreadClosing formats the existing done/failed topic event, with the same bounded one-line reason as before.
+func ThreadClosing(becameDone bool, startError, doneReason string) *ThreadEvent {
+	if !becameDone {
+		return nil
+	}
+	if startError != "" {
+		return &ThreadEvent{Kind: ThreadTodoFailed, Text: textfmt.Clip(textfmt.OneLine(startError), 80)}
+	}
+	return &ThreadEvent{Kind: ThreadTodoDone, Text: textfmt.Clip(textfmt.OneLine(doneReason), 80)}
+}
 
 // Outbound is the outbound channel port: how core code reaches the owner's chat. Status and Features say what the
 // channel supports now; Post, Note, Reply and UpdateCard send; ThreadPost queues a line for a to-do's chat thread (nothing
@@ -120,6 +132,10 @@ type Push interface {
 	AgentDone(to assistantwire.SessionRef, view func(context.Context) (assistantwire.LarkAgentDone, bool))
 	Mirror(ctx context.Context, to assistantwire.LarkMirror, lang i18n.Lang, turn assistantwire.LarkMirrorTurn)
 	MirrorPost(ctx context.Context, to assistantwire.LarkMirror, lang i18n.Lang, cards []*botcard.Card, fallbacks []string, key string, sent func())
+	// TaskDigestMirror coalesces a routine scheduled-task result turn (the feishutier Digest route,
+	// kill switch already honored by Core) into the per-conversation 30-minute digest window. The
+	// immediate routes and the kill-switch-off path keep calling Mirror.
+	TaskDigestMirror(ctx context.Context, to assistantwire.LarkMirror, turn assistantwire.LarkMirrorTurn)
 }
 
 // Asks is the interaction port: what the core tells the chat of what Persona and the agents ask (a question, a
@@ -366,6 +382,8 @@ type Host interface {
 	AnswerLanguage(locale string) string
 	// ReminderTodo is the to-do a reply to its reminder carries (nil: gone, unreadable or kept private).
 	ReminderTodo(ctx context.Context, todoID string) *prompts.BotTodo
+	// ReportTodoRecipientInvalid records a permanent recipient failure attributed to this bound todo; it never closes it.
+	ReportTodoRecipientInvalid(ctx context.Context, todoID string, code int)
 
 	// What the owner's message may be besides a message to its target (message.go): "don't report back" for a
 	// to-do taken in the chat, an answer to a conclusion's question or a "Please verify" card, the exact approval of
@@ -513,6 +531,8 @@ func (None) AgentDone(assistantwire.SessionRef, func(context.Context) (assistant
 func (None) Mirror(context.Context, assistantwire.LarkMirror, i18n.Lang, assistantwire.LarkMirrorTurn) {
 }
 func (None) MirrorPost(context.Context, assistantwire.LarkMirror, i18n.Lang, []*botcard.Card, []string, string, func()) {
+}
+func (None) TaskDigestMirror(context.Context, assistantwire.LarkMirror, assistantwire.LarkMirrorTurn) {
 }
 
 // No board without a channel: nothing is edited, no card carries the workbench button, no companion takes a notice.

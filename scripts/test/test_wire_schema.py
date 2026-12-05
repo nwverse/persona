@@ -256,6 +256,12 @@ def urgent_call_values():
     for where, c in domain_cases("urgent-call"):
         yield c["expected"]["definition"], f"{where}.expected.value", c["expected"]["value"]
 
+
+def device_pref_frames():
+    for where, case in domain_cases("device-prefs"):
+        yield case["expected"]["definition"], f"{where}.expected.value", case["expected"]["value"]
+
+
 def live_calls_values():
     """(definition, sample) of every value of the calls going on now (#21320)."""
     for where, c in domain_cases("live-calls"):
@@ -268,10 +274,30 @@ def map_tiles():
         yield "MapTiles", f"map-tiles/descriptors.json {c['name']}.expected.map_tiles", c["expected"]["map_tiles"]
 
 
+def extension_schedules():
+    """(definition, sample) of every owner-facing schedule view extension-schedules/views.json pins (#13402)."""
+    for c in cases("extension-schedules/views.json"):
+        yield ("ExtensionScheduleView",
+               f"extension-schedules/views.json {c['name']}.expected.view", c["expected"]["view"])
+
+
+def extension_notifications():
+    """(definition, sample) of the ExtensionAlertCategories list extension-notifications/categories.json pins (#13402)."""
+    for c in cases("extension-notifications/categories.json"):
+        categories = c["expected"]["categories"]
+        yield ("ExtensionAlertCategories",
+               f"extension-notifications/categories.json {c['name']}.expected.categories", categories)
+
+
 def hub_upgrade_statuses():
     for where, c in domain_cases("hub-upgrade"):
         if status := c["event"]["update"].get("upgrade"):
             yield "HubUpgradeStatus", where, status
+
+
+def agent_engine_switch():
+    for where, case in domain_cases("agent-engine-switch"):
+        yield case["expected"]["definition"], where, case["expected"]["value"]
 
 
 def criterion_evidence():
@@ -279,7 +305,12 @@ def criterion_evidence():
         yield c["expected"]["definition"], f"{where}.expected.value", c["expected"]["value"]
 
 
-SAMPLES = {"criterion-evidence.schema.json": criterion_evidence, "agent-view.schema.json": agent_views, "collab.schema.json": collab_values, "counts.schema.json": counts_views, "ids.schema.json": wire_ids,
+SAMPLES = {"agent-engine-switch.schema.json": agent_engine_switch,
+           "criterion-evidence.schema.json": criterion_evidence,
+           "device-prefs.schema.json": device_pref_frames,
+           "extension-notifications.schema.json": extension_notifications,
+           "extension-schedules.schema.json": extension_schedules,
+           "agent-view.schema.json": agent_views, "collab.schema.json": collab_values, "counts.schema.json": counts_views, "ids.schema.json": wire_ids,
            "hub-upgrade.schema.json": hub_upgrade_statuses,
            "inbox-offers.schema.json": inbox_offers, "inbox-sources.schema.json": inbox_sources,
            "integrations-projection.schema.json": integrations_projections, "live-calls.schema.json": live_calls_values,

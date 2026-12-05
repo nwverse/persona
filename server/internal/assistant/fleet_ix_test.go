@@ -1,6 +1,9 @@
+//go:build !assistant_shard || assistant_fleet
+
 package assistant
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -15,7 +18,10 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/screen"
 )
 
 // The interactions as the manager keeps them (fleet_ix.go), moved from the hub's tests with them.
@@ -391,11 +397,6 @@ func TestWorkCardBypassesUnroutedInternalAgentHold(t *testing.T) {
 }
 
 // ---- resumable cards ----
-
-func resumable(id string) proto.Interaction {
-	return proto.Interaction{ID: id, MachineID: "mac", SessionID: "s1", Kind: proto.IxPermission, OutwardWrite: true,
-		ExpiresAt: time.Now().Add(time.Hour), Resumable: true}
-}
 
 type overlappingAdmissionStore struct {
 	*fleetMem
@@ -934,42 +935,6 @@ func TestFinishPreparedCannotFinishReplacement(t *testing.T) {
 	}
 }
 
-// restoreMem is the interactions table as the next manager reads it: the resumable ones still pending, the others
-// cancelled (db ExpireStaleInteractions).
-type restoreMem struct{ *fleetMem }
-
-func (r *restoreMem) ExpireStaleInteractions(context.Context) ([]proto.Interaction, []proto.Interaction, error) {
-	r.fmu.Lock()
-	defer r.fmu.Unlock()
-	var out []proto.Interaction
-	var cancelled []proto.Interaction
-	for _, rec := range r.recs {
-		switch id := rec.Interaction.ID; {
-		case r.status[id] != "pending":
-		case rec.Interaction.Resumable:
-			out = append(out, rec.Interaction)
-		default:
-			r.status[id] = "cancelled"
-			cancelled = append(cancelled, rec.Interaction)
-		}
-	}
-	return out, cancelled, nil
-}
-
-// ResumableInteractions is the read-only startup retry: unlike
-// ExpireStaleInteractions it never cancels cards created by the current process.
-func (r *restoreMem) ResumableInteractions(context.Context) ([]proto.Interaction, error) {
-	r.fmu.Lock()
-	defer r.fmu.Unlock()
-	var out []proto.Interaction
-	for _, rec := range r.recs {
-		if r.status[rec.Interaction.ID] == "pending" && rec.Interaction.Resumable && rec.Interaction.ExpiresAt.After(time.Now()) {
-			out = append(out, rec.Interaction)
-		}
-	}
-	return out, nil
-}
-
 // The assistant's question that a hub switch took its manager away from (#4568): the next manager cancels it, as no
 // tool call waits on it any more, and tells the hub it is over, so an app that resumed its event stream across the
 // switch drops the card instead of showing it next to the question the assistant asks again.
@@ -1052,32 +1017,6 @@ func TestNodeRequestResumes(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("the hook that came back never got the answer")
 	}
-}
-
-// slowEndMem holds the first interaction outcome write until release is closed, so a test can act inside it.
-type slowEndMem struct {
-	*fleetMem
-	entered, release chan struct{}
-	once             sync.Once
-	mu               sync.Mutex
-	ends             []string // the statuses written, in order
-}
-
-func (m *slowEndMem) FinishInteraction(ctx context.Context, id, status string, res *proto.Resolution) error {
-	m.mu.Lock()
-	m.ends = append(m.ends, status)
-	m.mu.Unlock()
-	m.once.Do(func() {
-		close(m.entered)
-		<-m.release
-	})
-	return m.fleetMem.FinishInteraction(ctx, id, status, res)
-}
-
-func (m *slowEndMem) written() []string {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return slices.Clone(m.ends)
 }
 
 // slowEndTest is a fleet test whose first outcome write waits for st.release, and a resumable card id whose hook
@@ -1234,13 +1173,6 @@ func newHookedFleet(t *testing.T) (*fleetTest, *hookedHub) {
 	return &fleetTest{t: t, s: s, d: d, f: h.fakeHub}, h
 }
 
-// hold registers card ix as pending, not told yet (as a card the assistant or a supervisor holds).
-func (ft *fleetTest) hold(ix proto.Interaction) {
-	ft.s.fleet.mu.Lock()
-	ft.s.ixMapLocked()[ix.ID] = &pending{ix: ix, done: make(chan proto.Resolution, 1)}
-	ft.s.fleet.mu.Unlock()
-}
-
 // cancelBeforeTold has the node withdraw card id (interaction.cancel) right before the hub is told it: the cancel lands
 // between the caller's own check that the card is pending and its tell.
 func cancelBeforeTold(ft *fleetTest, h *hookedHub, id string) {
@@ -1330,4 +1262,187 @@ func (ft *fleetTest) toldText() string {
 		fmt.Fprintf(&b, "\n  %s %s", t.event, t.params)
 	}
 	return b.String()
+}
+
+// commandInputCardOf is a node's command-input card for session s1 (node/agyinput.go), in the node's own words.
+func commandInputCardOf(id string) proto.Interaction {
+	input, _ := json.Marshal(proto.CommandInput{Command: "example-cli login", Task: "task-7",
+		Prompt: "Enter the authorization code:", Output: "visit https://auth.example.com/authorize", Masked: true})
+	return proto.Interaction{ID: id, SessionID: "s1", Kind: proto.IxPermission, ToolName: proto.CommandInputTool,
+		ToolInput: input, Agent: "agy", AgentLabel: "Antigravity", Summary: "node words",
+		Fields:    []proto.Field{{Key: proto.CommandInputField, Label: "Enter the authorization code:", Secret: true}},
+		CreatedAt: time.Now().UTC(), ExpiresAt: time.Now().Add(time.Hour).UTC()}
+}
+
+// A command-input card comes only from a node's card list, in the node's shape: a hook's interaction.create or an
+// extension's fleet.ask naming the tool is refused, and so is a listed card in another shape (a field that is not
+// secret would keep what is typed in the history).
+func TestCommandInputCardOnlyFromTheNodesList(t *testing.T) {
+	ft, _ := newCardFleet(t, false)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	params, _ := json.Marshal(map[string]any{"interaction": commandInputCardOf("ci_hook")})
+	if _, handled, err := ft.s.NodeRequest(ctx, "mac", "interaction.create", params); !handled || !errors.Is(err, errReservedCard) {
+		t.Fatalf("interaction.create: handled %v, err %v; want it refused", handled, err)
+	}
+	if _, err := ft.s.askHub(ctx, commandInputCardOf("ci_ext")); !errors.Is(err, errReservedCard) {
+		t.Fatalf("fleet.ask: err %v, want it refused", err)
+	}
+	plain := commandInputCardOf("ci_plain")
+	plain.Fields[0].Secret = false
+	optional := commandInputCardOf("ci_optional")
+	optional.Fields[0].Optional = true
+	other := commandInputCardOf("ix_other")
+	listCodex(ft.s, plain, optional, other)
+	if got := pendingIDs(ft.s); len(got) != 0 {
+		t.Fatalf("cards in another shape were kept: %v", got)
+	}
+	if told := ft.toldOf(assistantwire.EventFleetInteraction); len(told) != 0 {
+		t.Fatalf("the phone was told of %d forged cards", len(told))
+	}
+}
+
+// The node's card reaches the apps in the owner's language: what it asks, the tool's name, the prompt as the label of
+// its one secret, required field, and nothing that grants more than this one answer.
+func TestCommandInputCardInTheOwnersLanguage(t *testing.T) {
+	ft, _ := newCardFleet(t, false)
+	ft.f.mu.Lock()
+	ft.f.hello.Locale = string(i18n.En)
+	ft.f.mu.Unlock()
+	ix := commandInputCardOf("ci_0123456789abcdef")
+	ix.AlwaysLabel = "always"
+	listCodex(ft.s, ix)
+	cards := ft.s.pendingInteractions()
+	if len(cards) != 1 {
+		t.Fatalf("pending %+v", cards)
+	}
+	got := cards[0]
+	if got.Summary != "A command is waiting for your input: Enter the authorization code:" || got.ToolTitle != "Command input" ||
+		got.AlwaysLabel != "" || got.AlwaysHonored != nil || got.MachineID != "mac" {
+		t.Fatalf("card: %+v", got)
+	}
+	if len(got.Fields) != 1 || got.Fields[0].Label != "Enter the authorization code:" || !got.Fields[0].Secret || got.Fields[0].Optional ||
+		got.Fields[0].Placeholder != "Type what the command asks for" {
+		t.Fatalf("fields: %+v", got.Fields)
+	}
+	if told := ft.toldOf(assistantwire.EventFleetInteraction); len(told) != 1 || strings.Contains(string(told[0]), "node words") {
+		t.Fatalf("told %d cards: %s", len(told), told)
+	}
+}
+
+// The line goes to the node as a Codex card's answer does, and the card ends once the node typed it.
+func TestCommandInputAnswerGoesToTheNode(t *testing.T) {
+	ft, n := newCardFleet(t, false)
+	listCodex(ft.s, commandInputCardOf("ci_0123456789abcdef"))
+	yes := true
+	if err := ft.s.resolve("ci_0123456789abcdef", proto.Resolution{Allow: &yes,
+		Values: map[string]string{proto.CommandInputField: "test-code-123"}}); err != nil {
+		t.Fatal(err)
+	}
+	n.mu.Lock()
+	got := n.answers
+	n.mu.Unlock()
+	if len(got) != 1 || got[0]["id"] != "ci_0123456789abcdef" || got[0]["session_id"] != "s1" {
+		t.Fatalf("node asked %v", got)
+	}
+	r, _ := got[0]["resolution"].(map[string]any)
+	if values, _ := r["values"].(map[string]any); values[proto.CommandInputField] != "test-code-123" {
+		t.Fatalf("resolution %v", r)
+	}
+	if len(pendingIDs(ft.s)) != 0 {
+		t.Fatalf("still pending after the line went in: %v", pendingIDs(ft.s))
+	}
+}
+
+// A refusal reaches whoever answered in their language and the card stays answerable; a prompt that moved on ends it.
+func TestCommandInputRefusals(t *testing.T) {
+	yes := true
+	answer := proto.Resolution{Allow: &yes, Values: map[string]string{proto.CommandInputField: "test-code-123"}}
+	for code, key := range map[string]string{
+		"command_input_unreachable": "command-input.unreachable",
+		"command_input_refused":     "command-input.refused_plain",
+		"command_input_unconfirmed": "command-input.unconfirmed",
+		"command_input_line":        "command-input.line_control",
+	} {
+		ft, n := newCardFleet(t, false)
+		listCodex(ft.s, commandInputCardOf("ci_0123456789abcdef"))
+		n.mu.Lock()
+		n.err = &rpc.Error{Code: code, Message: "node words"}
+		n.mu.Unlock()
+		err := ft.s.resolve("ci_0123456789abcdef", answer)
+		var m *i18n.Message
+		if !errors.As(err, &m) || m.Key != key {
+			t.Fatalf("%s: err %v, want %s", code, err, key)
+		}
+		var refusal *commandInputRefusal
+		if !errors.As(err, &refusal) || refusal.code != code {
+			t.Fatalf("%s: err %v, want the code kept", code, err)
+		}
+		if pendingIDs(ft.s)["ci_0123456789abcdef"] == "" {
+			t.Fatalf("%s: the card did not stay", code)
+		}
+	}
+	ft, n := newCardFleet(t, false)
+	listCodex(ft.s, commandInputCardOf("ci_0123456789abcdef"))
+	n.mu.Lock()
+	n.err = &rpc.Error{Code: screen.PromptChanged, Message: "moved on"}
+	n.mu.Unlock()
+	var re *rpc.Error
+	if err := ft.s.resolve("ci_0123456789abcdef", answer); !errors.As(err, &re) || re.Code != screen.PromptChanged {
+		t.Fatalf("err %v", err)
+	}
+	if len(pendingIDs(ft.s)) != 0 {
+		t.Fatalf("a prompt that moved on stayed: %v", pendingIDs(ft.s))
+	}
+}
+
+// A refusal the resolve route answers keeps the node's code: a line that typed nothing is a 409 the app may answer
+// again, an unconfirmed one is a 502 whose outcome is unknown, and both say it in the request's language.
+func TestCommandInputRefusalKeepsItsCodeOnTheRoute(t *testing.T) {
+	yes := true
+	for code, status := range map[string]int{
+		"command_input_unreachable": http.StatusConflict,
+		"command_input_refused":     http.StatusConflict,
+		"command_input_line":        http.StatusConflict,
+		"command_input_unconfirmed": http.StatusBadGateway,
+	} {
+		t.Run(code, func(t *testing.T) {
+			ft, n := newCardFleet(t, false)
+			listCodex(ft.s, commandInputCardOf("ci_0123456789abcdef"))
+			n.mu.Lock()
+			n.err = &rpc.Error{Code: code, Message: "node words"}
+			n.mu.Unlock()
+			body, _ := json.Marshal(map[string]any{"allow": yes,
+				"values": map[string]string{proto.CommandInputField: "test-code-123"}})
+			w := httptest.NewRecorder()
+			ft.s.fleetHandler(http.NotFoundHandler()).ServeHTTP(w, httptest.NewRequest(http.MethodPost,
+				"/api/v1/interactions/ci_0123456789abcdef/resolve", bytes.NewReader(body)))
+			if w.Code != status {
+				t.Fatalf("status %d, want %d: %s", w.Code, status, w.Body)
+			}
+			var out map[string]any
+			if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
+				t.Fatal(err)
+			}
+			if out["code"] != code {
+				t.Fatalf("code %v, want %s: %s", out["code"], code, w.Body)
+			}
+			if out["error"] == "node words" {
+				t.Fatalf("the node's words went out untranslated: %s", w.Body)
+			}
+		})
+	}
+}
+
+// A command waiting for input is not the Agent's own screen: a screen card for the same session stays beside it.
+func TestCommandInputCardLeavesTheScreenCard(t *testing.T) {
+	ft, _ := newCardFleet(t, false)
+	ft.s.fleet.mu.Lock()
+	ft.s.ixMapLocked()["scr_mac_s1"] = &pending{ix: proto.Interaction{ID: "scr_mac_s1", MachineID: "mac", SessionID: "s1", Kind: proto.IxScreen},
+		local: func(context.Context, proto.Resolution) error { return nil }}
+	ft.s.fleet.mu.Unlock()
+	listCodex(ft.s, commandInputCardOf("ci_0123456789abcdef"))
+	if got := pendingIDs(ft.s); len(got) != 2 || got["scr_mac_s1"] == "" {
+		t.Fatalf("pending %v", got)
+	}
 }

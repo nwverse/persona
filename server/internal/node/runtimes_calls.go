@@ -441,7 +441,7 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 				}
 				if h.agent() == agyAgent && !n.runtimeAssistant(p.SessionID) && n.state != nil {
 					if st, ok := n.state.get(p.SessionID); ok && st.Launcher != "" {
-						ch, err := n.agyChannelFor(ctx, st.Launcher)
+						ch, err := n.agyChannelForRuntime(ctx, h, st.Launcher)
 						if err != nil {
 							return err
 						}
@@ -455,6 +455,9 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 				}
 				if p.Steer && h.agent() == agyAgent {
 					input["steer"] = true
+				}
+				if h.agent() == agyAgent && p.SessionID != "" && !n.isAssistantSession(p.SessionID) {
+					n.prewarmMCPDiscovery(p.SessionID, false)
 				}
 				sentAt := time.Now()
 				n.ttft.arm(p.SessionID, sentAt, "")

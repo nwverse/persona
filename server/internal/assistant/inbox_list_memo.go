@@ -2,17 +2,16 @@ package assistant
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"runtime/debug"
 	"slices"
-	"strings"
 	"sync"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/inboxview"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
@@ -68,14 +67,9 @@ func leanListed(c *InboxItem) *InboxItem {
 	return &l
 }
 
-// inboxListOrder is the list's order: newest first, and by id among items of the same moment (mail and Feishu items
-// are often filed together). The items come from a map: without the id, the same list came out in another order on
-// every request, so the merged answer's validator never matched (#4739).
-func inboxListOrder(at1 time.Time, id1 string, at2 time.Time, id2 string) int {
-	if c := at2.Compare(at1); c != 0 {
-		return c
-	}
-	return strings.Compare(id1, id2)
+// keepWithoutFoldedNoise keeps handoffs so conversations can show their wrap-up chips.
+func (it *InboxItem) keepWithoutFoldedNoise() bool {
+	return len(it.Handoffs) > 0 || it.status() != StatusNoise || it.nowKey() != NowFolded
 }
 
 // forgetListed drops the kept bytes of the items changed, under b.mu.
@@ -97,18 +91,12 @@ type inboxListRow struct {
 // inboxListRaw is inboxListAt as GET /api/v1/inbox writes it: each item's JSON, newest first, and as_of. Only the
 // items without kept bytes are copied (under b.mu) and encoded (after it). False when an item cannot be encoded.
 func (s *Service) inboxListRaw(all bool) ([][]byte, time.Time, bool) {
-	out, _, now, ok := s.inboxListBytes(inboxShape{all: all}, false)
+	out, _, now, ok := s.inboxListBytes(inboxShape{all: all}, false, nil)
 	return out, now, ok
 }
 
-// inboxListRawIDs is inboxListRaw with each item's id beside its bytes (GET /api/v1/inbox?since, inbox_delta.go), lean
-// ones when shape says so.
-func (s *Service) inboxListRawIDs(shape inboxShape) ([][]byte, []string, time.Time, bool) {
-	return s.inboxListBytes(shape, true)
-}
-
-// inboxListBytes is inboxListRaw, with the ids too when withIDs (a plain GET allocates nothing more for them).
-func (s *Service) inboxListBytes(shape inboxShape, withIDs bool) ([][]byte, []string, time.Time, bool) {
+// inboxListBytes returns the base JSON. Projection inputs, when requested, are captured under the same lock.
+func (s *Service) inboxListBytes(shape inboxShape, withIDs bool, hints *inboxview.Hints) ([][]byte, []string, time.Time, bool) {
 	all := shape.all
 	b := &s.inbox
 	m := &b.listMemo
@@ -127,7 +115,13 @@ func (s *Service) inboxListBytes(shape inboxShape, withIDs bool) ([][]byte, []st
 			continue
 		}
 		it.arrived(now)
+		if shape.omitFolded && !it.keepWithoutFoldedNoise() {
+			continue
+		}
 		row := inboxListRow{it: it, at: it.UpdatedAt}
+		if shape.owner {
+			hints.Capture(it.ID, inboxViewItem(it))
+		}
 		if _, linked := duplicates.related[it.ID]; linked {
 			// This copy depends on another row. Keep the ordinary memo item-local.
 			c := it.listed()
@@ -158,13 +152,14 @@ func (s *Service) inboxListBytes(shape inboxShape, withIDs bool) ([][]byte, []st
 		}
 	}
 	b.mu.Unlock()
-	slices.SortFunc(rows, func(x, y inboxListRow) int { return inboxListOrder(x.at, x.it.ID, y.at, y.it.ID) })
+	slices.SortFunc(rows, func(x, y inboxListRow) int { return inboxview.CompareListRows(x.at, x.it.ID, y.at, y.it.ID) })
 	out := make([][]byte, len(rows))
 	var encoded []inboxListed // the misses' bytes, both shapes, to keep (tok is the row's)
 	if misses > 0 {
 		encoded = make([]inboxListed, 0, misses)
 	}
 	var ids []string
+	withIDs = withIDs || shape.owner && len(*hints) > 0
 	if withIDs {
 		ids = make([]string, len(rows))
 	}
@@ -218,72 +213,45 @@ type inboxListResponse struct {
 // writeInboxList writes GET /api/v1/inbox's answer for all (and POST /api/v1/inbox/refresh's): the bytes
 // apierr.WriteJSON writes of inboxListResponse, its keys in declaration order, HTML escaped as encoding/json escapes
 // them and a newline at the end, with each item's kept bytes in place.
-func (s *Service) writeInboxList(ctx context.Context, w http.ResponseWriter, all bool) {
-	stored, known := s.inboxStoredSources(ctx)
+func (s *Service) writeInboxList(w http.ResponseWriter, r *http.Request, all, omitFolded bool) {
+	stored, known := s.inboxStoredSources(r.Context())
 	var presence *assistantwire.InboxStoredSources
 	if known {
 		presence = &stored
 	}
 	if inboxListMemoOn {
-		if items, asOf, ok := s.inboxListRaw(all); ok && writeInboxItems(w, items, asOf, s.inboxTriage(), presence) {
-			return
+		var hints inboxview.Hints
+		owner := fullRole(r)
+		shape := inboxShape{all: all, owner: owner, omitFolded: omitFolded}
+		if items, ids, asOf, ok := s.inboxListBytes(shape, owner && s.inboxTodoLinkReader() != nil, &hints); ok {
+			if !s.projectInboxBytes(w, r, ids, hints, items) || inboxview.WriteList(w, items, asOf, s.inboxTriageJSON(), presence) {
+				return
+			}
 		}
 	}
-	items, asOf := s.inboxListAt(all)
-	apierr.WriteJSON(w, inboxListResponse{AsOf: asOf, Items: items, StoredSources: presence, Triage: s.inboxTriage()})
+	var keep func(*InboxItem) bool
+	if omitFolded {
+		keep = (*InboxItem).keepWithoutFoldedNoise
+	}
+	items, asOf := s.inboxListWhere(all, keep)
+	if s.projectInboxItems(w, r, items) {
+		apierr.WriteJSON(w, inboxListResponse{AsOf: asOf, Items: items, StoredSources: presence, Triage: s.inboxTriage()})
+	}
 }
 
-// writeInboxItems writes the answer from the items' bytes; false, nothing written, when as_of, triage or the stored
-// sources cannot be encoded (encoding/json then writes nothing either).
-func writeInboxItems(w http.ResponseWriter, items [][]byte, asOf time.Time, triage InboxTriage, stored *assistantwire.InboxStoredSources) bool {
-	at, err := json.Marshal(asOf)
-	if err != nil {
-		return false
-	}
-	tr, err := json.Marshal(triage)
-	if err != nil {
-		return false
-	}
-	var sr []byte
-	if stored != nil {
-		sr, err = json.Marshal(stored)
-		if err != nil {
-			return false
-		}
-	}
-	const head, mid, tail = `{"as_of":`, `,"items":[`, `],"triage":`
-	extra := 0
-	if stored != nil {
-		extra = len(`],"stored_sources":`) + len(sr) + len(`,"triage":`) - len(tail)
-	}
-	n := len(head) + len(at) + len(mid) + max(len(items)-1, 0) + len(tail) + len(tr) + len("}\n") + extra
-	for _, raw := range items {
-		n += len(raw)
-	}
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	if g, ok := w.(interface{ Grow(int) }); ok { // the bus's recorder (serveHTTP): one buffer of the answer's size
-		g.Grow(n)
-	}
-	put := func(p []byte) { _, _ = w.Write(p) }
-	put(append(append([]byte(head), at...), mid...))
-	for i, raw := range items {
-		if i > 0 {
-			put(comma)
-		}
-		put(raw)
-	}
-	if stored != nil {
-		put([]byte(`],"stored_sources":`))
-		put(sr)
-		put([]byte(`,"triage":`))
-	} else {
-		put([]byte(tail))
-	}
-	put(append(tr, '}', '\n'))
-	return true
+func (s *Service) inboxTriageJSON() json.RawMessage {
+	raw, _ := json.Marshal(s.inboxTriage()) // Triage contains only strings and counts.
+	return raw
 }
 
-var comma = []byte{','}
+func (s *Service) projectInboxBytes(w http.ResponseWriter, r *http.Request, ids []string, hints inboxview.Hints, raws [][]byte) bool {
+	if len(ids) == 0 || !fullRole(r) {
+		return true
+	}
+	projected, ok := s.readInboxProjection(w, r, ids, hints)
+	inboxview.AppendProjections(raws, ids, projected)
+	return ok
+}
 
 // verifyListed (tests) notes an item whose kept bytes, either of them, are not its encoding now. Under b.mu.
 func verifyListed(it *InboxItem, kept, keptLean []byte) {

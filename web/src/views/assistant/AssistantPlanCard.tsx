@@ -1,18 +1,17 @@
 import { lazy, Suspense, useId, useState, type Dispatch, type ReactNode, type SetStateAction } from "react";
 import { ApiError } from "../../lib/api";
 import {
-  dismissPlan,
-  planEditsOf,
-  planEditsToSend,
-  planUltracodeToSend,
-  startPlan,
   useFeed,
   type PlanStartOptions,
   type PlanTask,
   type TaskPlan,
   type TaskWorkspace,
 } from "../../lib/feed";
+import { dismissPlan, startPlan } from "../../lib/feed-actions";
+import { planEditsOf, planEditsToSend, planUltracodeToSend } from "../../lib/plan-edits";
 import { openTask } from "../../lib/handoff";
+import { openLink } from "../../lib/links";
+import { navigate } from "../../lib/router";
 import {
   parsePlanOverlapCertainty,
   parsePlanOverlapTodoState,
@@ -161,7 +160,8 @@ export function PlanCardView({ plan, remember, scheduleGrant, editing, ultraChoi
   const [overrideStart, setOverrideStart] = useState<{ planId: string; map: Record<number, boolean> }>({ planId: "", map: {} });
   const openOverlapTarget = (todoId: string, todoUrl: string) => {
     if (todoId) openTask(todoId);
-    else if (todoUrl) window.open(todoUrl, "_blank", "noopener,noreferrer");
+    else if (todoUrl.startsWith("/")) navigate(todoUrl);
+    else if (todoUrl) openLink(todoUrl);
   };
   if (plan.state !== "open") {
     if (plan.state === "dismissed" && plan.resolution === "covered") {
@@ -579,8 +579,10 @@ function PlanTaskRow({ n, task, numbered, numberClass, ultra, busy, onUltra }: {
   // assistant the chat belongs to, else the current one's
   const chatManager = useLinkManager();
   const chosen = useChosenManager();
-  const names = useProviderNames(chatManager ?? chosen ?? "");
-  const launcher = task.launcher && !task.model ? namedLauncher(task.launcher, names) : null;
+  const launcherId = task.model ? undefined : task.launcher;
+  // Plain Claude always uses its built-in title, so it doesn't need the hub's model configuration.
+  const names = useProviderNames(chatManager ?? chosen ?? "", Boolean(launcherId && launcherId !== "claude"));
+  const launcher = launcherId ? namedLauncher(launcherId, names) : null;
   const chips: { icon: IconName; text: string; title?: string }[] = [
     { icon: "machine", text: machine },
     { icon: "folder", text: task.cwd.split("/").filter(Boolean).at(-1) ?? task.cwd },

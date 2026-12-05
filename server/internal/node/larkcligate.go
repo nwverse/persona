@@ -20,7 +20,8 @@ import (
 // as ol (larkgate.go). lark-cli tells which commands write: every command's --help prints "Risk: read", "Risk: write"
 // or "Risk: high-risk-write". Reads run at once; writes, and commands whose risk cannot be read, are confirmed on the
 // phone with the whole command on the card. A command lark-cli does not have runs too: it changes nothing, and lark-cli
-// itself tells the assistant so. Logging in and out, switching apps or profiles, and updating lark-cli are the user's
+// itself tells the assistant so. `auth qrcode` only draws a URL as a QR code here, so it runs like a local download
+// (#23263). Logging in and out, switching apps or profiles, and updating lark-cli are the user's
 // to do: refused.
 
 // larkRisk asks lark-cli for a command's risk level ("" when it cannot say, larkCLIMissing when lark-cli has no such
@@ -81,9 +82,23 @@ var larkProfileEnv = lazyre.New(`(^|[^A-Za-z0-9_])LARKSUITE_CLI_PROFILE([^A-Za-z
 // (`${LARKSUITE_CLI_PROFILE:=x}`) or any other mention still counts as naming it.
 var larkProfileRead = lazyre.New(`\$LARKSUITE_CLI_PROFILE|\$\{LARKSUITE_CLI_PROFILE\}|(^|[\s;&|(])printenv\s+LARKSUITE_CLI_PROFILE`)
 
+// larkDownloadOpts carries local download path policy context for `lark-cli im +messages-resources-download`.
+type larkDownloadOpts struct {
+	remote      bool
+	relaxedPath bool // enabled only when policy.AllowLocalDownloadPaths && !remote && !inSpace && origin != originInbox && !guest
+	cwd         string
+	home        string
+	stateDirs   []string
+	secretCheck func(rawPath, baseCwd string) bool
+}
+
 // parseLarkCLI reads `lark-cli <words…> [flags]`: the words name the command (`im +messages-send`, `api POST
 // /open-apis/…`), the flags are its input. ok is false when the gate cannot tell what the command is.
 func parseLarkCLI(args []string, risk larkRisk, remote bool) (c larkCall, deny string, ok bool) {
+	return parseLarkCLIWithOpts(args, risk, larkDownloadOpts{remote: remote})
+}
+
+func parseLarkCLIWithOpts(args []string, risk larkRisk, opts larkDownloadOpts) (c larkCall, deny string, ok bool) {
 	c = larkCall{Gate: -1, CLI: true, Method: "CLI", Args: args}
 	var words, flags []string
 	for _, f := range args {
@@ -133,6 +148,14 @@ func parseLarkCLI(args []string, risk larkRisk, remote bool) (c larkCall, deny s
 			c.Risk = "read"
 			return c, "", true
 		}
+		if len(words) > 1 && words[1] == "qrcode" {
+			// Draws a URL as a QR code on this machine: no login, no token, nothing sent (#23263).
+			c.Path, c.Risk = "/auth/qrcode", "write"
+			if larkCLIQRCodeLocal(words[2:], flags, opts) {
+				c.Risk = "read"
+			}
+			return c, "", true
+		}
 		return c, "lark-cli 的登录、退出和授权由他自己在 hub 所在的机器上做（lark-cli auth login），不要替他运行。", false
 	case words[0] == "config" || words[0] == "profile" || words[0] == "update":
 		return c, "不要改 lark-cli 的配置、配置档或版本：这些由他自己做。", false
@@ -164,8 +187,8 @@ func parseLarkCLI(args []string, risk larkRisk, remote bool) (c larkCall, deny s
 			c.Risk = "read"
 		}
 		if len(words) == 2 && c.isCLIResourceDownload() && (c.Risk == "" || c.Risk == "write" || c.Risk == "read") {
-			safe, local := larkCLISafeDownload(flags, remote)
-			c.downloadLocal = local && !remote
+			safe, local := larkCLISafeDownloadWithOpts(flags, opts)
+			c.downloadLocal = local && !opts.remote
 			if safe {
 				c.Risk = "read"
 			} else if local || c.Risk == "read" {
@@ -174,6 +197,81 @@ func parseLarkCLI(args []string, risk larkRisk, remote bool) (c larkCall, deny s
 		}
 	}
 	return c, "", true
+}
+
+// larkCLIQRCodeFlags are the flags of `auth qrcode` (lark-cli 1.0.94 --help), true for those that take a value.
+var larkCLIQRCodeFlags = map[string]bool{"--output": true, "-o": true, "--size": true, "--ascii": false}
+
+// larkCLIQRCodeLocal says `lark-cli auth qrcode <url>` only prints a QR code or saves it where a local download may
+// go: one URL, known flags, and every --output (pflag uses the last) a .png that passes the download path checks.
+// Anything else, a remote runtime's output included, is confirmed instead (#23263).
+func larkCLIQRCodeLocal(positional, flags []string, opts larkDownloadOpts) bool {
+	var outputs []string
+	for i := 0; i < len(flags); i++ {
+		key, val, inline := strings.Cut(flags[i], "=")
+		if !strings.HasPrefix(key, "-") {
+			positional = append(positional, flags[i])
+			continue
+		}
+		takesValue, known := larkCLIQRCodeFlags[key]
+		if !known {
+			return false
+		}
+		if !takesValue {
+			if inline {
+				if _, err := strconv.ParseBool(val); err != nil {
+					return false
+				}
+			}
+			continue
+		}
+		if !inline {
+			if i+1 == len(flags) {
+				return false
+			}
+			i++
+			val = flags[i]
+		}
+		if key == "--output" || key == "-o" {
+			outputs = append(outputs, val)
+		}
+	}
+	if len(positional) != 1 {
+		return false
+	}
+	for _, out := range outputs {
+		if !larkCLIQRCodeOutputSafe(out, opts) {
+			return false
+		}
+	}
+	return true
+}
+
+// larkCLIQRCodeOutputSafe: a .png in /tmp (directly, or in a private directory there) on this machine, or, with the
+// operator's allow_local_download_paths, wherever a local download may go.
+func larkCLIQRCodeOutputSafe(out string, opts larkDownloadOpts) bool {
+	if opts.remote || !strings.EqualFold(filepath.Ext(out), ".png") || strings.Contains(out, "..") {
+		return false
+	}
+	if opts.relaxedPath && safeRelaxedLarkDownloadOutput(out, opts) {
+		return true
+	}
+	if !strings.HasPrefix(out, "/tmp/") || strings.ContainsAny(out, "$`*?[]{}\\") || filepath.Clean(out) != out {
+		return false
+	}
+	if filepath.Dir(out) == "/tmp" {
+		// The shared directory itself: only a new file, or a regular file of this user's.
+		info, err := os.Lstat(out)
+		if os.IsNotExist(err) {
+			return true
+		}
+		if err != nil || !info.Mode().IsRegular() {
+			return false
+		}
+		owner := fileInfoSys(info, out)
+		return owner.ok && owner.uid == os.Geteuid()
+	}
+	return filepath.Dir(filepath.Dir(out)) == "/tmp" && safeLarkCLITempOutput(out)
 }
 
 // larkCLINamedRead says a lark-cli command's name marks it a read (larkCLIReadVerbs), for when lark-cli gives no risk
@@ -212,8 +310,13 @@ func (c larkCall) isCLIResourceDownload() bool {
 
 // larkCLISafeDownload verifies the shortcut's flags before classifying its effect as local. To skip approval, it
 // also requires an explicit output and checks every occurrence (pflag uses the last). Without an output, the
-// CLI may use the attachment's name. Only plain filenames in the two resource directories may skip approval.
+// CLI may use the attachment's name. Only plain filenames in the two resource directories may skip approval unless
+// the operator has explicitly enabled allow_local_download_paths in manager.json.
 func larkCLISafeDownload(flags []string, remote bool) (safe, local bool) {
+	return larkCLISafeDownloadWithOpts(flags, larkDownloadOpts{remote: remote})
+}
+
+func larkCLISafeDownloadWithOpts(flags []string, opts larkDownloadOpts) (safe, local bool) {
 	hasOutput, safeOutputs := false, true
 	for i := 0; i < len(flags); i++ {
 		key, val, inline := strings.Cut(flags[i], "=")
@@ -232,17 +335,189 @@ func larkCLISafeDownload(flags []string, remote bool) (safe, local bool) {
 			val = flags[i]
 		}
 		if key == "--output" {
-			if name := strings.TrimSpace(val); strings.HasPrefix(name, "//") || strings.HasPrefix(name, `\\`) {
+			name := strings.TrimSpace(val)
+			if name == "" || strings.HasPrefix(name, "//") || strings.HasPrefix(name, `\\`) {
 				return false, false
 			}
 			hasOutput = true
-			safeOutputs = safeOutputs && !strings.Contains(val, "..") && larkCLIDownloadOutput.MatchString(val)
-			if safeOutputs && strings.HasPrefix(val, "/tmp/") {
-				safeOutputs = !remote && safeLarkCLITempOutput(val)
+			defaultSafe := !strings.Contains(val, "..") && larkCLIDownloadOutput.MatchString(val)
+			if defaultSafe && strings.HasPrefix(val, "/tmp/") {
+				defaultSafe = !opts.remote && safeLarkCLITempOutput(val)
+			}
+			if defaultSafe {
+				continue
+			}
+			if opts.relaxedPath {
+				safeOutputs = safeOutputs && safeRelaxedLarkDownloadOutput(val, opts)
+			} else {
+				safeOutputs = false
 			}
 		}
 	}
 	return hasOutput && safeOutputs, true
+}
+
+func safeRelaxedLarkDownloadOutput(val string, opts larkDownloadOpts) bool {
+	if opts.remote {
+		return false
+	}
+	// Reject empty, leading/trailing whitespace, control characters, leading "-", file: URIs,
+	// unresolved shell variables/wildcards/braces, and raw ".." traversal segments.
+	if val == "" || strings.TrimSpace(val) != val ||
+		strings.HasPrefix(val, "-") || strings.HasPrefix(strings.ToLower(val), "file:") ||
+		strings.ContainsAny(val, "$`*?[]{}") || strings.Contains(val, "..") {
+		return false
+	}
+	for _, r := range val {
+		if r < 0x20 || r == 0x7f {
+			return false
+		}
+	}
+	// Reject ~otheruser syntax; allow ~/... only when home is known.
+	if strings.HasPrefix(val, "~") && (!strings.HasPrefix(val, "~/") || opts.home == "") {
+		return false
+	}
+	expanded := proto.ExpandHome(val, opts.home)
+	if !filepath.IsAbs(expanded) {
+		if opts.cwd == "" || !filepath.IsAbs(opts.cwd) {
+			return false
+		}
+		expanded = filepath.Join(opts.cwd, expanded)
+	}
+	clean := filepath.Clean(expanded)
+	if clean == "/" || strings.HasSuffix(val, "/") || strings.HasSuffix(val, `\`) {
+		return false
+	}
+	// Check both original and symlink-resolved targets against credential, state, system, and startup paths.
+	candidates := inboxOriginalAndResolved(clean)
+	if real := realPath(clean); real != "" && !slices.Contains(candidates, real) {
+		candidates = append(candidates, real)
+	}
+	for _, cand := range candidates {
+		if larkMentionsConfigPath(cand) {
+			return false
+		}
+		if readGuarded(cand, "", opts.home, opts.stateDirs) {
+			return false
+		}
+		if isSystemOrShellStartupPath(cand, opts.home) {
+			return false
+		}
+	}
+	if opts.secretCheck != nil && opts.secretCheck(val, opts.cwd) {
+		return false
+	}
+	return safeDownloadFilesystemTarget(clean)
+}
+
+var downloadSystemDirs = []string{
+	"/etc", "/usr", "/bin", "/sbin", "/lib", "/lib64",
+	"/boot", "/dev", "/proc", "/sys", "/system", "/library",
+	"/private/etc",
+}
+
+func isSystemOrShellStartupPath(cand, home string) bool {
+	clean := filepath.Clean(cand)
+	lowerSlash := strings.ToLower(filepath.ToSlash(clean))
+	for _, sysDir := range downloadSystemDirs {
+		if lowerSlash == sysDir || strings.HasPrefix(lowerSlash, sysDir+"/") {
+			return true
+		}
+	}
+	if home == "" {
+		return false
+	}
+	homeClean := filepath.Clean(home)
+	homes := []string{homeClean}
+	if realHome := realPath(homeClean); realHome != "" && realHome != homeClean {
+		homes = append(homes, realHome)
+	}
+	for _, h := range homes {
+		if !within(clean, h) {
+			continue
+		}
+		if clean == h {
+			return true
+		}
+		rel, err := filepath.Rel(h, clean)
+		if err != nil || rel == "." {
+			return true
+		}
+		parts := strings.Split(filepath.ToSlash(rel), "/")
+		if len(parts) == 0 {
+			return true
+		}
+		// Reject top-level hidden dotfiles under $HOME (~/.bashrc, ~/.zshrc, ~/.profile, ~/.gitconfig, ...).
+		if len(parts) == 1 && strings.HasPrefix(parts[0], ".") {
+			return true
+		}
+		// Reject ~/.config/** and ~/.local/bin/**.
+		if parts[0] == ".config" {
+			return true
+		}
+		if len(parts) >= 2 && parts[0] == ".local" && parts[1] == "bin" {
+			return true
+		}
+	}
+	return false
+}
+
+var downloadSharedTempRoots = []string{"/private/var/tmp", "/private/tmp", "/var/tmp", "/tmp"}
+
+func sharedTempRootOf(clean string) string {
+	slash := filepath.ToSlash(clean)
+	for _, root := range downloadSharedTempRoots {
+		if slash == root || strings.HasPrefix(slash, root+"/") {
+			return filepath.FromSlash(root)
+		}
+	}
+	return ""
+}
+
+func safeDownloadFilesystemTarget(clean string) bool {
+	if !filepath.IsAbs(clean) {
+		return false
+	}
+	if info, err := os.Lstat(clean); err == nil {
+		if !info.Mode().IsRegular() {
+			return false
+		}
+		if owner := fileInfoSys(info, clean); !owner.ok || owner.uid != os.Geteuid() {
+			return false
+		}
+	} else if !os.IsNotExist(err) {
+		return false
+	}
+	tmpRoot := sharedTempRootOf(clean)
+	for dir := filepath.Dir(clean); ; {
+		info, err := os.Lstat(dir)
+		if err == nil {
+			isUnderTmp := tmpRoot != "" && dir != tmpRoot && within(dir, tmpRoot)
+			if isUnderTmp {
+				if !info.IsDir() || info.Mode().Perm()&0o022 != 0 {
+					return false
+				}
+				if owner := fileInfoSys(info, dir); !owner.ok || owner.uid != os.Geteuid() {
+					return false
+				}
+			} else if info.Mode()&os.ModeSymlink != 0 {
+				targetInfo, statErr := os.Stat(dir)
+				if statErr != nil || !targetInfo.IsDir() {
+					return false
+				}
+			} else if !info.IsDir() {
+				return false
+			}
+		} else if !os.IsNotExist(err) {
+			return false
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			break
+		}
+		dir = parent
+	}
+	return true
 }
 
 // /tmp can be a system symlink (macOS). The resource directory beneath it and an existing output must be direct

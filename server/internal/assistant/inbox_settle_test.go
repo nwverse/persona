@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_inbox
+
 package assistant
 
 import (
@@ -164,12 +166,6 @@ func (c *settleLark) GroupTool(_ context.Context, call connector.GroupToolCall) 
 func (c *settleLark) set(answer string) {
 	c.mu.Lock()
 	c.answer = answer
-	c.mu.Unlock()
-}
-
-func (c *settleLark) setErr(err error) {
-	c.mu.Lock()
-	c.err = err
 	c.mu.Unlock()
 }
 

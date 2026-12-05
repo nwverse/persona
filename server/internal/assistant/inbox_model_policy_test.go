@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_inbox
+
 package assistant
 
 import (
@@ -9,20 +11,11 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-// originErrorStore makes the origin book unreadable while every other assistant setting remains available.
-type originErrorStore struct{ Store }
-
-func (s originErrorStore) Setting(ctx context.Context, key string, out any) (bool, error) {
-	if key == originsKey {
-		return false, fmt.Errorf("origin store unavailable")
-	}
-	return s.Store.Setting(ctx, key, out)
-}
 
 // policyExtensions is an extension registry whose read/write declarations and calls can be observed without any
 // connector running. Embedding keeps this test double small while ToolAccess and CallTool are the policy boundary.
@@ -138,8 +131,8 @@ func TestInboxModelReadOnlyInvestigationAndSuggestion(t *testing.T) {
 			t.Fatalf("read-only %s: %+v", name, res)
 		}
 	}
-	h.kb.dir = t.TempDir()
-	t.Cleanup(h.kbEnd)
+	h.knowledge = newKnowledge(h.Service, &knowledge.Options{Dir: t.TempDir()})
+	t.Cleanup(h.knowledge.End)
 	h.f.hello.KB = &KBSettings{ReadOnly: true}
 	if res := inboxTool(t, h, "s1", "kb_search", `{"query":"project context"}`); res.IsError {
 		t.Fatalf("KB read through the model entry point: %+v", res)

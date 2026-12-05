@@ -7,6 +7,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/ownerwords"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -29,7 +30,8 @@ func (s *Service) modulePorts() modapi.Ports {
 		DayRecap: briefDayRecapPort{s: s},
 		Prompts:  briefPromptPort{},
 
-		WeeklyReview: weeklyReviewPort{s: s},
+		WeeklyReview:    weeklyReviewPort{s: s},
+		OwnerUtterances: ownerwords.NewPort(ownerWordsHost{s}), // with its triage, which the Task Workspace runs
 	}
 }
 
@@ -108,7 +110,7 @@ func (p briefTaskPort) TodayFailures(ctx context.Context, since time.Time, loc *
 	out := make([]modapi.BriefFailure, len(rows))
 	for i, x := range rows {
 		out[i] = modapi.BriefFailure{
-			Kind: x.Kind, ID: x.ID, Ref: x.Ref, Title: x.Title, At: x.At, Why: x.Why, Skipped: x.Skipped,
+			Kind: string(x.Kind), ID: string(x.ID), Ref: x.Ref, Title: x.Title, At: x.At, Why: x.Why, Skipped: x.Skipped,
 		}
 	}
 	return out, total
@@ -369,7 +371,7 @@ func (p briefLaterPort) Rows(ctx context.Context, lang, web string, now time.Tim
 type briefDayRecapPort struct{ s *Service }
 
 func (p briefDayRecapPort) TodaysRecordings(ctx context.Context, now time.Time, loc *time.Location) []modapi.BriefDayRecording {
-	e, err := p.s.kbGet(ctx)
+	e, err := p.s.knowledge.Get(ctx)
 	if err != nil {
 		return nil
 	}

@@ -25,9 +25,15 @@ The initial generated A/B directions were rejected and withdrawn because they re
 
 The separate bulk-confirmation preview names the selected task and never submits an approval. Fullscreen and disclosures use local-only preview behavior; business actions are stubs. Those prototype-only captures did not include application changes or deployment. The selected decision-card implementation is described below; production before/after verification remains a deployment checkpoint.
 
-## Attachment investigation
+## Attachment investigation and repair
 
-Investigate how task-bound registered artifacts interact with final-turn fallback extraction from a linked Agent session. A later archive in the same session must not silently become evidence for an earlier task. Exact incident attribution and file/line findings remain pending; no repair is included here.
+The strongest explanation for the reported unrelated ZIP is that the translation task stayed in `user_check` with an open, reused Agent binding while the same session later handled a deployment-batch repair. The fallback read that session's latest turn and projected its final reply into the earlier task's products. This is a proven source/data mechanism, not a claimed end-to-end reproduction of the historical HTTP response; the original response and browser capture were unavailable.
+
+At the investigated source, `web/src/views/assistant/TaskRows.tsx:279-281` mounted the products and `web/src/views/assistant/TaskDeliverables.tsx:39-65` requested the fallback when both file and image artifacts were not registered. `server/internal/assistant/todo_deliverables.go:44-61` bounded an open task only by `now`; `:84-103` read each open binding's latest turn without a task identity or acceptance-round anchor. `server/internal/assistant/done.go:1004-1016` explicitly requested only the latest turn, and `server/internal/assistant/task_completion.go:26-68` excluded side/peer/meeting/injected sources but did not prove that an ordinary later request belonged to this task. The separate persisted-`done` branch at `todo_deliverables.go:64-81` had the same open-ended upper bound.
+
+Read-only database and session evidence matched that explanation: the translation task `todo_bd25dc47ddc47945` remained `user_check` with one unreleased binding to a session whose later ordinary request repaired the deployment batch; its final reply named `main-content-refresh-evidence.zip`, while the task's registered artifacts contained only a PNG. The investigation did not read the serving hub token or claim that the running build matched the inspected source.
+
+The repair anchors both fallback branches at the latest accepted `user_check` review while the owner's Pass is pending. A later turn or persisted report cannot cross that boundary, while registered criterion artifacts and the reviewed round remain available. Regression coverage keeps the reviewed PNG/final reply and rejects a later unrelated ZIP in both branches. Removing the bound makes both new cases fail with the ZIP in `Sources`; restoring it passes. It deliberately does not filter by filename extension or claim that every reused-session attribution problem is solved outside the pending-acceptance state.
 
 ## Stop conditions and later work
 

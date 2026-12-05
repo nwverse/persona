@@ -97,6 +97,10 @@ type sessionState struct {
 	// AwaitingFirstMessage: an empty start reserved this conversation without sending
 	// a model input. Runtime instructions and the idle state wait for actual delivery.
 	AwaitingFirstMessage bool `json:"awaiting_first_message,omitempty"`
+	// FreshFork: a branch nothing has started yet (fork.go), which its first message starts (stopped.go). Written
+	// through like the rest, so a node restart between the fork and that message does not leave the branch read-only
+	// as a stopped Agent (#23004); cleared once it has run.
+	FreshFork bool `json:"fresh_fork,omitempty"`
 	// MainCompactWindow: the window the main conversation or a leader conversation last ran with
 	// (modelExecution.MainCompactWindow), kept like IsMain (the hub's copy keeps neither, so until the node restarts) for
 	// a start that carries no execution: a manual compaction with no process running (assistant_compact.go).
@@ -192,6 +196,8 @@ type sessionState struct {
 	// StartTitle is the clipped first prompt of a Persona-started work agent pane (agytitle.go), shown before the
 	// agent reports its conversation or generates its own title instead of the shell's agent-start-*.sh command.
 	StartTitle string `json:"start_title,omitempty"`
+	// InheritedTitle is the custom title carried by Clear Context and updated by later renames.
+	InheritedTitle string `json:"inherited_title,omitempty"`
 	// PendingRewindAnchor, PendingRewindCutUUID, and PendingRewindReset persist an assistant conversation
 	// rewind until the next user message opens the replacement branch (assistant_rewind.go, #18238).
 	PendingRewindAnchor  string `json:"pending_rewind_anchor,omitempty"`
@@ -259,6 +265,7 @@ func (s *stateFile) merge(m map[string]sessionState) {
 func (v *sessionState) keepLaunchMetadata(previous sessionState) {
 	v.Cwd = cmp.Or(v.Cwd, previous.Cwd)
 	v.Launcher = cmp.Or(v.Launcher, previous.Launcher)
+	v.InheritedTitle = cmp.Or(v.InheritedTitle, previous.InheritedTitle)
 	if v.StartedAt.IsZero() {
 		v.StartedAt = previous.StartedAt
 	}
