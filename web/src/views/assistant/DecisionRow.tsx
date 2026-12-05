@@ -188,29 +188,7 @@ export function DecisionRow({ todo, ask, rowKey, admission, onBusyChange, onAnsw
     setExpanded(false);
   }, [todo.id, ask.asked_at]);
   const questionClamp = useClamped<HTMLParagraphElement>(expanded, "y", question);
-  const leadsListRef = useRef<HTMLUListElement>(null);
-  const [leadsCut, setLeadsCut] = useState(false);
-  const leadsSignature = JSON.stringify(options.map((o) => [o.label, o.leads_to ?? ""]));
-  useLayoutEffect(() => {
-    const ul = leadsListRef.current;
-    if (!ul || expanded) return;
-    const measure = () => {
-      const items = ul.querySelectorAll<HTMLElement>("[data-decision-leads]");
-      let overflow = false;
-      for (const el of items) {
-        if (el.scrollHeight > el.clientHeight + 1) {
-          overflow = true;
-          break;
-        }
-      }
-      setLeadsCut(overflow);
-    };
-    measure();
-    const ro = typeof ResizeObserver === "undefined" ? undefined : new ResizeObserver(measure);
-    ro?.observe(ul);
-    return () => ro?.disconnect();
-  }, [expanded, leadsSignature]);
-  const canExpand = expanded || questionClamp.cut || Boolean(ask.background) || leadsCut;
+  const canExpand = expanded || questionClamp.cut || Boolean(ask.background);
   // what makes it the owner's call, in the decision queue's words (todos.decision_queue_*)
   const mark = ask.why_owner === "irreversible" ? t("assistant-decisionrow.irreversible") : ask.why_owner === "visible_to_others" ? t("assistant-decisionrow.visible_to_others") : "";
 
@@ -285,7 +263,7 @@ export function DecisionRow({ todo, ask, rowKey, admission, onBusyChange, onAnsw
       ) : (
         <>
           {!replyDone && options.length > 0 && (
-            <ul ref={leadsListRef} className="flex min-w-0 flex-col gap-1.5 pt-0.5">
+            <ul className="flex min-w-0 flex-col gap-1.5 pt-0.5">
               {options.slice(0, fit).map((o, i) => {
                 const isArmed = armed === i;
                 return (
@@ -300,7 +278,8 @@ export function DecisionRow({ todo, ask, rowKey, admission, onBusyChange, onAnsw
                         isArmed ? "bg-ink text-surface" : cx(dock ? "bg-field" : "bg-surface", "enabled:hover:bg-hover", i === 0 && "ring-2 ring-inset ring-status-needs"),
                       )}
                     >
-                      {/* the effect sits beside the label where the card is wide and goes under it where it is not */}
+                      {/* the effect sits beside the label when the whole sentence fits there, else it moves to the next line whole;
+                          never cut: seeing what an option does before pressing it is the point of the row (#23243) */}
                       <span className="flex min-w-0 flex-1 flex-wrap items-baseline gap-x-2.5">
                         <span className="shrink-0 text-meta font-semibold whitespace-nowrap">
                           <span data-decision-option={i} data-decision-armed={isArmed ? "" : undefined}>
@@ -309,12 +288,13 @@ export function DecisionRow({ todo, ask, rowKey, admission, onBusyChange, onAnsw
                           {i === 0 && !isArmed && <RecommendedTag />}
                         </span>
                         {o.leads_to && (
-                          <span data-decision-leads className={cx("min-w-0 basis-40 grow text-label [overflow-wrap:anywhere]", isArmed ? "opacity-80" : "text-ink-2", !expanded && "line-clamp-1")} title={o.leads_to}>
+                          <span data-decision-leads className={cx("min-w-0 grow text-label [overflow-wrap:anywhere]", isArmed ? "opacity-80" : "text-ink-2")}>
                             {o.leads_to}
                           </span>
                         )}
                       </span>
-                      {busy && answering.key === `option:${i}` ? <Spinner /> : <Icon name={isArmed ? "up" : "chevronRight"} size={14} className={cx("shrink-0", isArmed ? "" : "text-ink-3")} />}
+                      {/* a press answers: no "›" (that opens something elsewhere); the armed second press shows that it sends */}
+                      {busy && answering.key === `option:${i}` ? <Spinner /> : isArmed && <Icon name="up" size={14} className="shrink-0" />}
                     </button>
                   </li>
                 );

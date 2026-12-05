@@ -245,6 +245,8 @@ describe("a decision in the Needs you tray", () => {
     expect(row().querySelector('[data-decision-default="taken"]')!.textContent).toBe(t("assistant-decisionrow.default_at", { time: clock(deadline) }));
     expect(row().querySelector("[data-decision-cost]")!.textContent).toBe(t("assistant-decisionrow.cost", { cost: "the release slips a day" }));
     expect(buttons[0].className).toContain("ring-status-needs"); // the recommended one is ringed, not solid
+    // a press answers: no "›" on a row, which would read as "opens something"
+    for (const b of buttons) expect(b.querySelector("svg")).toBeNull();
     for (const b of buttons) expect(b.className).not.toContain("bg-ink");
     for (const b of row().querySelectorAll("button")) expect(b.className).not.toMatch(/whitespace-normal|flex-wrap/);
     expect([...row().querySelectorAll("button")].some((b) => b.textContent === t("assistant-decisionrow.another"))).toBe(false);
@@ -307,6 +309,7 @@ describe("a decision in the Needs you tray", () => {
     await flush();
     expect(posts).toEqual([]);
     expect(row().querySelector("[data-decision-armed]")!.textContent).toBe(t("assistant-decisionrow.confirm", { option: "10% first" }));
+    expect(optionButtons()[0].querySelector("svg")).not.toBeNull(); // the armed press sends: it shows the send mark
     act(() => optionButtons()[0].click());
     await flush();
     expect(posts).toEqual([{ path: expect.stringContaining("/todos/decision-task/accept"), body: { asked_at: at, option: "10% first" } }]);
@@ -874,7 +877,7 @@ describe("a decision in the Needs you tray", () => {
     expect(row().querySelector("[data-decision-link]")).toBeNull();
   });
 
-  it("shows Details when the question, the background or an option's effect is cut, and removes the clamping when opened", async () => {
+  it("shows Details when the question is cut or there is a background, and never cuts what an option leads to", async () => {
     const longQuestion = "Line 1: " + "a".repeat(160) + "\n\nLine 2: " + "b".repeat(160);
     ask = {
       ...decision,
@@ -909,14 +912,13 @@ describe("a decision in the Needs you tray", () => {
       expect(toggle.textContent).toBe(t("ui-disclosure.details"));
       expect(questionEl.className).toContain("line-clamp-2");
       expect(row().querySelector("[data-decision-background]")).toBeNull();
-      expect(leadsEl.className).toContain("line-clamp-1");
+      expect(leadsEl.className).not.toContain("line-clamp"); // an effect wraps whole, never with an ellipsis
 
       act(() => toggle.click());
       expect(toggle.getAttribute("aria-expanded")).toBe("true");
       expect(toggle.textContent).toBe(t("ui-disclosure.hide"));
       expect(questionEl.className).not.toContain("line-clamp-2");
       expect(row().querySelector("[data-decision-background]")!.className).not.toContain("line-clamp");
-      expect(leadsEl.className).not.toContain("line-clamp-1");
 
       act(() => toggle.click());
       expect(toggle.getAttribute("aria-expanded")).toBe("false");
