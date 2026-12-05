@@ -188,6 +188,8 @@ fun LarkDocumentReader(url: String, source: LarkContentSource?, repository: Inbo
     }
     val onWebpage by rememberUpdatedState(picks?.onWebpage ?: {})
     LaunchedEffect(webpage) { onWebpage(webpage) }
+    // Where the host opens the Feishu app instead of the page (the chat link card with the app here), the button says so.
+    val switchWeb = if (picks?.webpageOpensLarkApp == true) R.string.inbox_open_in_lark else R.string.inbox_lark_switch_web
     val onLoaded by rememberUpdatedState(picks?.onLoaded ?: { _, _ -> })
     val loadedTitle = document?.title.orEmpty()
     LaunchedEffect(loadedTitle) { if (loadedTitle.isNotBlank()) onLoaded(loadedTitle, "") }
@@ -219,7 +221,7 @@ fun LarkDocumentReader(url: String, source: LarkContentSource?, repository: Inbo
             if (!webpage && outline.isNotEmpty()) JIconButton(PhIcons.ListChecks, stringResource(R.string.inbox_lark_doc_outline), { outlineShown = true })
             if (!webpage && comments != null && document != null) JIconButton(PhIcons.ChatCircle, stringResource(R.string.inbox_lark_doc_comments_title),
                 { commentsShown = true }, Modifier.testTag("docComments.open"))
-            JTextButton(stringResource(R.string.inbox_lark_switch_web), { webpage = true })
+            JTextButton(stringResource(switchWeb), { webpage = true })
         }) { padding ->
         if (webpage) {
             Box(Modifier.fillMaxSize().padding(padding).padding(horizontal = pagePadding)) {
@@ -229,7 +231,7 @@ fun LarkDocumentReader(url: String, source: LarkContentSource?, repository: Inbo
             LazyColumn(contentPadding = PaddingValues(start = pagePadding, end = pagePadding,
                 top = padding.calculateTopPadding(), bottom = padding.calculateBottomPadding())) {
                 item { JLoading(text = stringResource(R.string.inbox_lark_reading_doc)) }
-                item { JButton(stringResource(R.string.inbox_lark_switch_web), onClick = { webpage = true }) }
+                item { JButton(stringResource(switchWeb), onClick = { webpage = true }) }
             }
         } else {
             val loaded = requireNotNull(document)
@@ -244,7 +246,7 @@ fun LarkDocumentReader(url: String, source: LarkContentSource?, repository: Inbo
                             if (!showConnectionTitle) Row(horizontalArrangement = Arrangement.spacedBy(Tokens.Space.xs)) {
                                 if (outline.isNotEmpty()) JTextButton(stringResource(R.string.inbox_lark_doc_outline), { outlineShown = true }, icon = PhIcons.ListChecks)
                                 if (comments != null) JTextButton(stringResource(R.string.inbox_lark_doc_comments_title), { commentsShown = true }, icon = PhIcons.ChatCircle)
-                                JTextButton(stringResource(R.string.inbox_lark_switch_web), { webpage = true })
+                                JTextButton(stringResource(switchWeb), { webpage = true })
                             }
                             if (details.summary.isNotBlank()) LarkDocumentSummary(details.summary)
                         }

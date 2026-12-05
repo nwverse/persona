@@ -257,7 +257,7 @@ fun ChatLinkHost(
                         // Where the native view would fall back to the page, the Feishu app opens the link instead and the card
                         // closes; the page stays the fallback when that app is missing or refuses it.
                         if (web && launchLarkApp(context, target)) closeRequest++ else nativeWebpage = web
-                    }) { title, whole -> nativeTitle = title; nativeWhole = whole }
+                    }, webpageOpensLarkApp = canLaunchLarkApp(context, target)) { title, whole -> nativeTitle = title; nativeWhole = whole }
                 }
                 val currentDownloader by rememberUpdatedState(webDownloader)
                 val currentFeedback by rememberUpdatedState(feedback)

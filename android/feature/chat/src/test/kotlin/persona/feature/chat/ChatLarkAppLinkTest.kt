@@ -85,14 +85,14 @@ class ChatLarkAppLinkTest {
         rule.waitUntil(5_000) { rule.onAllNodesWithText("Native document body").fetchSemanticsNodes().isNotEmpty() }
         assertNull(shadowOf(app).nextStartedActivity)
 
-        // The reader's own button at the end of the text now goes to the app as well.
-        rule.onNodeWithText("Open in Lark").performClick()
+        // The reader's own button at the end of the text now goes to the app as well (the top bar's switch comes after it).
+        rule.onAllNodesWithText("Open in Lark").onFirst().performClick()
         rule.waitForIdle()
         assertStarted(document)
 
         rule.onNodeWithContentDescription("Page actions").performClick()
         rule.waitForIdle()
-        rule.onAllNodesWithText("Open in Lark").assertCountEquals(2)
+        rule.onAllNodesWithText("Open in Lark").assertCountEquals(3)
         rule.onAllNodesWithText("Open in Lark").onLast().performClick()
         rule.waitForIdle()
         assertStarted(document)
@@ -105,11 +105,31 @@ class ChatLarkAppLinkTest {
         openLink()
         rule.waitUntil(5_000) { rule.onAllNodesWithText("Native document body").fetchSemanticsNodes().isNotEmpty() }
 
-        rule.onAllNodesWithText("Open as web page").onFirst().performClick()
+        // The top bar's switch (after the footer's button), which opens the Feishu app here and says so.
+        rule.onAllNodesWithText("Open in Lark").onLast().performClick()
         rule.waitForIdle()
         assertStarted(document)
         rule.onNodeWithTag("chat_link_card").assertDoesNotExist()
         assertTrue(rule.runOnIdle { webViews().isEmpty() })
+    }
+
+    @Test fun withoutTheAppTheReadersSwitchStillSaysOpenAsWebPage() {
+        setHost(document)
+        openLink()
+        rule.waitUntil(5_000) { rule.onAllNodesWithText("Native document body").fetchSemanticsNodes().isNotEmpty() }
+        rule.onAllNodesWithText("Open as web page").onFirst().assertExists()
+        // Only the footer's button.
+        rule.onAllNodesWithText("Open in Lark").assertCountEquals(1)
+    }
+
+    @Test fun whereTheFeishuAppTakesThePageTheReadersSwitchSaysOpenInLark() {
+        installFeishu()
+        setHost(document)
+        openLink()
+        rule.waitUntil(5_000) { rule.onAllNodesWithText("Native document body").fetchSemanticsNodes().isNotEmpty() }
+        rule.onAllNodesWithText("Open as web page").assertCountEquals(0)
+        // The top bar's switch and the footer's button.
+        rule.onAllNodesWithText("Open in Lark").assertCountEquals(2)
     }
 
     @Test fun aSourceArrivingLateKeepsTheDocumentInTheReaderWithoutTheFeishuApp() {
