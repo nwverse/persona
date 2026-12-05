@@ -125,8 +125,8 @@ internal fun IntelligentCardContainer(
             .fillMaxWidth()
             .clip(cardShape)
             .background(v35.card)
-            .padding(horizontal = Tokens.Radius.Standard.bubble, vertical = Tokens.Radius.Standard.bubble),
-        verticalArrangement = Arrangement.spacedBy(Tokens.Radius.Standard.bubble),
+            .padding(horizontal = Tokens.Radius.Standard.bubble, vertical = Tokens.Space.l),
+        verticalArrangement = Arrangement.spacedBy(Tokens.Space.l),
         content = content,
     )
 }
@@ -139,7 +139,7 @@ private fun V35BlockSurface(
     content: @Composable ColumnScope.() -> Unit,
 ) {
     if (compact || LocalIntelligentCardSurface.current || LocalExtensionCard.current) {
-        Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(Tokens.Space.m), content = content)
+        Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(Tokens.Space.s), content = content)
     } else {
         IntelligentCardContainer(modifier, content)
     }
@@ -289,7 +289,7 @@ internal fun ExtensionStatGridV35(
             maxWidth.value < 420f -> 2
             else -> 3
         }
-        Column(verticalArrangement = Arrangement.spacedBy(Tokens.Space.l)) {
+        Column(verticalArrangement = Arrangement.spacedBy(Tokens.Space.m)) {
             stats.chunked(columns).forEach { row ->
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Tokens.Space.l)) {
                     row.forEach { stat -> StatCellV35(stat, v35, Modifier.weight(1f)) }

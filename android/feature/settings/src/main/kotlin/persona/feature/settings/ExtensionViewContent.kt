@@ -514,7 +514,7 @@ internal fun ExtensionViewColumn(state: ExtensionViewState, handle: ExtensionVie
     val type = PersonaTheme.type
     val intelligent = LocalIntelligentCardSurface.current
     val v35 = if (intelligent) EditorialV35.of(palette.dark) else null
-    val sectionGap = if (intelligent) Tokens.Radius.Standard.bubble else Tokens.Space.s
+    val sectionGap = if (intelligent) Tokens.Space.l else Tokens.Space.s
     CompositionLocalProvider(LocalExtensionPreviewCompact provides true) {
         Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(sectionGap)) {
             view.title?.takeIf { it.isNotBlank() }?.let { Text(it, style = type.headline, color = v35?.ink ?: palette.ink) }
