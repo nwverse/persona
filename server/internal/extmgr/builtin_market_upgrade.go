@@ -2,9 +2,11 @@ package extmgr
 
 import (
 	"context"
+	"encoding/json"
 	"slices"
 
 	"github.com/nwverse/persona/server/internal/extension"
+	"github.com/nwverse/persona/server/internal/imessagewire"
 )
 
 // builtinMarketUpgrade is the owner-visible choice to move a registered built-in
@@ -17,7 +19,7 @@ func (h *Manager) builtinMarketUpgrade(rec extension.MarketRecord, entry *extens
 	}
 	m := entry.Parsed
 	old := h.extensions.reg.SnapshotExact(m.ID)
-	if old == nil || old.Full == nil || m.Runtime == nil || !m.Runtime.HTTP ||
+	if old == nil || old.Full == nil || !builtinHandoffShape(old.Record.ID, m) ||
 		!(h.extensions.reg.CanHandoffBuiltin(m.ID) || old.Record.VerifiedBuiltinPredecessor()) {
 		return false
 	}
@@ -38,7 +40,55 @@ func (h *Manager) builtinMarketUpgrade(rec extension.MarketRecord, entry *extens
 			}
 		}
 	}
-	return !h.extensions.voiceStaysBuiltin(context.Background(), old)
+	return !h.extensions.voiceStaysBuiltin(context.Background(), old) && !h.imessageStaysBuiltin(old)
+}
+
+// builtinHandoffShape is the host-owned per-id shape a catalog package must have to take a registered built-in's
+// hand-off (the shape gate of builtinMarketUpgrade, #16271 T16271-8). For every id but imessage the rule is today's:
+// a hub runtime that serves HTTP, so the volc and voice upgrades are unchanged. The official imessage package has the
+// cutover shape: a non-deno runtime that speaks the extension protocol (its hub connector program), and a darwin-only
+// node reader without node HTTP whose node.machines field names the configuration property machines and whose
+// configuration declares no property beyond machines. The node-side start applies the same id table and scope.
+func builtinHandoffShape(id string, m *extension.Manifest) bool {
+	if id != imessagewire.ID {
+		return m.Runtime != nil && m.Runtime.HTTP
+	}
+	if m.Runtime == nil || !m.Runtime.SpeaksRPC() || m.Runtime.IsDeno() {
+		return false
+	}
+	node := m.NodeProgram()
+	if node == nil || node.Machines != "machines" || node.HTTP || !slices.Equal(node.Systems(), []string{"darwin"}) {
+		return false
+	}
+	schema, err := extension.ParseSchema(m.Configuration)
+	if err != nil || schema == nil {
+		return false
+	}
+	for _, field := range schema.Fields {
+		if field.Name != "machines" {
+			return false
+		}
+	}
+	return true
+}
+
+// imessageStaysBuiltin says whether the built-in Messages extension is still reading manager.json's imessage.machine
+// with no Mac in its own configuration, so the official package could not carry that Mac over (#16271, T16271-8):
+// the upgrade is not offered and the built-in keeps serving. Once the row has a picked Mac (the normal migrated
+// state) the package's machines field carries it. A verified successor is past this choice; builtinMarketUpgrade only
+// reaches this gate for the current built-in row.
+func (h *Manager) imessageStaysBuiltin(old *extension.Extension) bool {
+	if old == nil || old.Record.ID != imessagewire.ID || old.Record.Source != extension.SourceBuiltin {
+		return false
+	}
+	if im := h.cfg.IMessage; im == nil || !im.Configured() {
+		return false
+	}
+	var cfg struct {
+		Machines []string `json:"machines"`
+	}
+	_ = json.Unmarshal(old.Record.Config, &cfg)
+	return len(cfg.Machines) == 0
 }
 
 // voiceStaysBuiltin says whether the built-in voice extension has something its official package cannot take over,

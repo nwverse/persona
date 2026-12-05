@@ -304,7 +304,7 @@ func (r *Registry) previewIdentity(ctx context.Context, src Source, upgrade, ren
 		if len(m.WebBundleItems()) > 0 {
 			return nil, i18n.Err("extension-web.package_required")
 		}
-		if err := CheckTriageRules(m); err != nil {
+		if err := r.checkTriageRules(m); err != nil {
 			return nil, err
 		}
 	} else {
@@ -328,7 +328,7 @@ func (r *Registry) previewIdentity(ctx context.Context, src Source, upgrade, ren
 			pv.webBundles, err = verifyWebPackage(ctx, m, root, r.platform)
 		}
 		if err == nil {
-			err = CheckTriageRules(m)
+			err = r.checkTriageRules(m)
 		}
 		if err != nil {
 			_ = os.RemoveAll(pv.staging)

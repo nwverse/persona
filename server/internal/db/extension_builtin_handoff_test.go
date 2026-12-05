@@ -131,8 +131,11 @@ func TestExtensionBuiltinHandoffCAS(t *testing.T) {
 // adoptions only one wins. ④ A snapshot older than the row is refused.
 // The same holds for a row of the built-in voice extension's shape (#16264): two contribution points (calls and
 // meeting transcription), the full hub token for the built-in, and a package granted named scopes and its address.
+// The official imessage package's shape (#16271, T16271-8) is covered too: the connectors/imessage contribution,
+// the darwin-only node reader with the machines field and file/macOS-privacy rows, and the machines.read hub scope.
 func TestExtensionOrphanAdoptionCAS(t *testing.T) {
 	voicePoints := `"contributes":{"voice":[{"id":"voice","name":"Voice"}],"transcription":[{"id":"gpt-live","name":"GPT-Live"}]}`
+	imessageConnector := `"contributes":{"connectors":[{"id":"imessage","name":"信息","capabilities":["status","tools","events","inbox","archive","machines","catalog"],"kinds":["dm","group"]}]}`
 	for _, tc := range []struct {
 		name, id, builtin, pkg string
 		granted                extension.Permissions
@@ -142,6 +145,12 @@ func TestExtensionOrphanAdoptionCAS(t *testing.T) {
 			`{"id":"voice-orphan-cas-test",` + voicePoints + `,"permissions":{"hub_api":true}}`,
 			`{"id":"voice-orphan-cas-test","version":"1.0.0",` + voicePoints + `,"permissions":{"hub":["kb.read","agents.read","agents.control","machines.read","assistant.ask"],"network":["config:url:http"]}}`,
 			extension.Permissions{Hub: []string{"kb.read", "agents.read", "agents.control", "machines.read", "assistant.ask"}, Network: []string{"config:url:http"}}},
+		{"imessage-shaped", "imessage-orphan-cas-test",
+			`{"id":"imessage-orphan-cas-test",` + imessageConnector + `,"node":{"command":"builtin","machines":"machines"}}`,
+			`{"id":"imessage-orphan-cas-test","version":"1.0.0",` + imessageConnector +
+				`,"node":{"command":{"darwin-amd64":"bin/imessage","darwin-arm64":"bin/imessage"},"args":["node"],"machines":"machines","permissions":{"files":true,"macos_privacy":true}},` +
+				`"permissions":{"hub":["machines.read"]}}`,
+			extension.Permissions{Hub: []string{"machines.read"}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) { orphanAdoptionCAS(t, tc.id, tc.builtin, tc.pkg, tc.granted) })
 	}
