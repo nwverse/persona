@@ -45,6 +45,55 @@ struct IntelligentChatUIV14Tests {
         #expect(darkExt.variables["--p-ai"] == "#AA88FF")
     }
 
+    @Test func v35EditorialTokensExportExact9082PaletteAndRadii() throws {
+        let light = HTMLThemeTokens.resolve(style: .glass, dark: false)
+        #expect(light.variables["--p-page"] == "#FFFFFF")
+        #expect(light.variables["--p-surface"] == "#F6F6F4")
+        #expect(light.variables["--p-inset"] == "#ECECE8")
+        #expect(light.variables["--p-ink"] == "#18181B")
+        #expect(light.variables["--p-ink-2"] == "#6E6E75")
+        #expect(light.variables["--p-ink-3"] == "#9A9AA2")
+        #expect(light.variables["--p-accent"] == "#3B6399")
+        #expect(light.variables["--p-accent-ink"] == "#FFFFFF")
+        #expect(light.variables["--p-green"] == "#397867")
+        #expect(light.variables["--p-orange"] == "#C98A55")
+        #expect(light.variables["--p-red"] == "#BF6550")
+        #expect(light.variables["--p-ai"] == "#6D62A6")
+        #expect(light.variables["--p-radius-card"] == "20px")
+        #expect(light.variables["--p-radius-control"] == "12px")
+
+        let dark = HTMLThemeTokens.resolve(style: .glass, dark: true)
+        #expect(dark.variables["--p-page"] == "#0F0F11")
+        #expect(dark.variables["--p-surface"] == "#18181B")
+        #expect(dark.variables["--p-inset"] == "#222226")
+        #expect(dark.variables["--p-ink"] == "#F0F0F2")
+        #expect(dark.variables["--p-ink-2"] == "#A1A1AA")
+        #expect(dark.variables["--p-ink-3"] == "#6C6C74")
+        #expect(dark.variables["--p-accent"] == "#729AD1")
+        #expect(dark.variables["--p-accent-ink"] == "#111113")
+        #expect(dark.variables["--p-green"] == "#5DA590")
+        #expect(dark.variables["--p-orange"] == "#D89F6E")
+        #expect(dark.variables["--p-red"] == "#DC8671")
+        #expect(dark.variables["--p-ai"] == "#9C92D4")
+        #expect(dark.variables["--p-radius-card"] == "20px")
+        #expect(dark.variables["--p-radius-control"] == "12px")
+
+        // Active matrix wash stays strictly within 8.5%–14.5% (light) and 12%–20% (dark).
+        #expect(abs(EditorialV35.activeTileWashAlpha(intensity: 0, dark: false) - 0.085) < 0.0001)
+        #expect(abs(EditorialV35.activeTileWashAlpha(intensity: 1, dark: false) - 0.145) < 0.0001)
+        #expect(abs(EditorialV35.activeTileWashAlpha(intensity: 0, dark: true) - 0.12) < 0.0001)
+        #expect(abs(EditorialV35.activeTileWashAlpha(intensity: 1, dark: true) - 0.20) < 0.0001)
+    }
+
+    @Test func editorialMetricPartsSeparatesValueAndUnitCleanly() {
+        #expect(EditorialMetricParts.split("198.05 FLOP/B") == EditorialMetricParts(primary: "198.05", unit: "FLOP/B", tight: false))
+        #expect(EditorialMetricParts.split("100.0%") == EditorialMetricParts(primary: "100.0", unit: "%", tight: true))
+        #expect(EditorialMetricParts.split("22286 tok/s") == EditorialMetricParts(primary: "22286", unit: "tok/s", tight: false))
+        #expect(EditorialMetricParts.split("9 / 16") == EditorialMetricParts(primary: "9", unit: "/ 16", tight: false))
+        #expect(EditorialMetricParts.split("288 B") == EditorialMetricParts(primary: "288", unit: "B", tight: false))
+        #expect(EditorialMetricParts.split("Active") == EditorialMetricParts(primary: "Active", unit: nil, tight: false))
+    }
+
     @Test func dynamicHeightClampsBetween44And640WhileRejectingInvalidHeights() {
         #expect(AssistantHTMLCard.clampedDynamicHeight(10) == 44)
         #expect(AssistantHTMLCard.clampedDynamicHeight(44) == 44)

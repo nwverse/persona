@@ -257,6 +257,7 @@ struct ExtensionSectionLinkButton: View {
 struct ExtensionSectionItems: View {
     @Environment(\.assistantHTMLRendering) private var htmlContext
     @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.extensionV14Runtime) private var v14Runtime
     var section: ExtensionSection
     var index: Int
     var model: (any ExtensionViewControlling)?
@@ -268,12 +269,16 @@ struct ExtensionSectionItems: View {
                 : ExtensionParts.Item(id: ExtensionParts.Item.id(item, section: index, index: j), component: item, sectionIndex: index, itemIndex: j)
         }
         let columns = ExtensionColumns.rowColumns(section)
-        VStack(alignment: .leading, spacing: Theme.Space.m) {
+        let isEditorialV14 = v14Runtime != nil
+        VStack(alignment: .leading, spacing: isEditorialV14 ? EditorialV35.blockGap : Theme.Space.m) {
             ForEach(ExtensionPartsBlock.of(items, columns: columns)) { block in
                 Group {
                     switch block.content {
                     case .one(let entry):
-                        if case .divider = entry.component { Divider() } else {
+                        if case .divider = entry.component {
+                            // v3.5 Editorial Borderless Flat uses pure vertical whitespace, never internal hairlines.
+                            if !isEditorialV14 { Divider() }
+                        } else {
                             ExtensionItemRow(item: entry.component, model: model, link: $link)
                                 .environment(\.extensionItemLocation, ExtensionV14ItemLocation(page: "", sectionIndex: entry.sectionIndex, itemIndex: entry.itemIndex))
                                 .frame(maxWidth: .infinity, alignment: .leading)
