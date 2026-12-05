@@ -11,9 +11,10 @@
 //
 //   - F1 Binding (registry settings epoch). A claim or call needs the key settled (offGen == settledGen), the exact
 //     registry slot at the job's even settings epoch unchanged (SnapshotExactWithSettingsEpoch + SettingsMoved), and
-//     the single runnable predicate (scheduleJobsOf) to derive the same job identity. The epoch is monotonic and
-//     moves on every completed mutation, so an off→on ABA pair that restores the same immutable Manifest pointer is
-//     still rejected; an odd epoch means a mutation is in flight.
+//     the tri-state runnable predicate (scheduleJobsReadiness) to derive the same job identity with a definitive
+//     ready answer. The epoch is monotonic and moves on every completed mutation, so an off→on ABA pair that restores
+//     the same immutable Manifest pointer is still rejected; an odd epoch means a mutation is in flight. A readiness
+//     unknown (a transient secret/store error) fails the pre-call fence without pausing or closing the occurrence.
 //   - F2 Persistent off (row). The registry Change hook runs the synchronous settleOff pass as the first statement
 //     of extensions.changed: a job that stops being runnable (or changes identity) gets offGen bumped and its row
 //     paused (or deleted for uninstall/rename) BEFORE the mutating call returns. Claim and Start refuse a paused row;
@@ -100,48 +101,62 @@ func sameScheduleJob(current []scheduleJob, want scheduleJob) bool {
 	return false
 }
 
+// jobReadiness reads the exact registry slot for job and evaluates the tri-state runnable predicate on a
+// cancellation-detached bounded context (a readiness read may hit the secret store/database). It returns the
+// derived jobs and readinessUnknown (true only when the readiness read itself failed transiently). requireEpoch
+// enforces F1's exact even bound epoch for pre-call fences; the post-call finalization passes false so an unrelated
+// completed edit that moved the epoch but left the job's identity and gates intact does not turn a successful call
+// into an interruption. It reads only the registry and never the runtime map.
+func (s *scheduler) jobReadiness(ctx context.Context, job scheduleJob, requireEpoch bool) ([]scheduleJob, bool) {
+	ps := s.h.extensions
+	if ps == nil || ps.reg == nil {
+		return nil, false
+	}
+	p, epoch := ps.reg.SnapshotExactWithSettingsEpoch(job.ext)
+	if p == nil || p.Record.ID != job.ext {
+		return nil, false
+	}
+	if requireEpoch && (epoch != job.epoch || epoch&1 != 0) {
+		return nil, false
+	}
+	rctx, cancel := scheduleReadinessContext(ctx)
+	defer cancel()
+	return s.scheduleJobsReadiness(rctx, ps.reg, p, epoch)
+}
+
 // bound is the F1 claim/call fence: the key must be settled (F2 generation written to the row), the exact registry
-// slot must still exist with Record.ID == job.ext, its settings epoch must equal the job's even bound epoch (rejecting
-// an in-flight odd mutation and every completed mutation including an off→on ABA that restored the same manifest
-// pointer), and the single runnable predicate must derive the same job identity. It reads only the registry and never
-// the runtime map.
+// slot must still exist with Record.ID == job.ext, its settings epoch must equal the job's even bound epoch
+// (rejecting an in-flight odd mutation and every completed mutation including an off→on ABA that restored the same
+// manifest pointer), and the runnable predicate must derive the same job identity with a definitive ready answer.
+// Readiness unknown (a transient store error) fails the fence so runDue skips the claim and D3 skips the call; the
+// occurrence is not paused or closed by the pre-call path.
 func (s *scheduler) bound(ctx context.Context, job scheduleJob) bool {
 	if !s.settled(job.key) {
 		return false
 	}
-	ps := s.h.extensions
-	if ps == nil || ps.reg == nil {
-		return false
-	}
-	p, epoch := ps.reg.SnapshotExactWithSettingsEpoch(job.ext)
-	if p == nil || p.Record.ID != job.ext {
-		return false
-	}
-	if epoch != job.epoch || epoch&1 != 0 {
-		return false
-	}
-	rctx, cancel := scheduleReadinessContext(ctx)
-	defer cancel()
-	return sameScheduleJob(s.scheduleJobsOf(rctx, ps.reg, p, epoch), job)
+	current, readinessUnknown := s.jobReadiness(ctx, job, true)
+	return !readinessUnknown && sameScheduleJob(current, job)
 }
 
-// runnableNow is the semantic post-call check: the same runnable predicate without the epoch-equality requirement, so
-// an unrelated completed edit that moved the epoch but left the job's identity and gates intact does not turn a
-// successful call into an interruption. The F5 generation check in dispatch separately catches the off transition.
-// The registry read uses a cancellation-detached bounded context so a shutdown-canceled dispatch does not read a
-// canceled secret/store and wrongly conclude the job is gone (which would drop a durable retry).
-func (s *scheduler) runnableNow(ctx context.Context, job scheduleJob) bool {
-	ps := s.h.extensions
-	if ps == nil || ps.reg == nil {
-		return false
+// finalReadiness is the semantic post-call/uncalled check. The F5 off-generation move is a definitive off
+// transition (the Change hook synchronously bumped the generation and paused the row). Otherwise the predicate runs
+// without the epoch-equality requirement (an unrelated completed edit moving the epoch must not turn a successful
+// call into an interruption). It returns runnable=true only on a definitive ready answer whose derived job matches
+// the bound identity; unknown=true when the readiness read failed transiently. Callers plan a durable retry with
+// `runnable || unknown`: an unknown read is not evidence the job went away, so a durable interrupted occurrence
+// stays open with its same run id until readiness can be established (#23098 blocking finding 2). A definitive
+// not-ready answer returns both false and suppresses the retry. The registry read uses a cancellation-detached
+// bounded context so a shutdown-canceled dispatch does not read a canceled secret/store and wrongly conclude the
+// job is gone.
+func (s *scheduler) finalReadiness(ctx context.Context, job scheduleJob, off0 uint64) (runnable bool, unknown bool) {
+	if s.offGenOf(job.key) != off0 {
+		return false, false
 	}
-	p, _ := ps.reg.SnapshotExactWithSettingsEpoch(job.ext)
-	if p == nil || p.Record.ID != job.ext {
-		return false
+	current, readinessUnknown := s.jobReadiness(ctx, job, false)
+	if readinessUnknown {
+		return false, true
 	}
-	rctx, cancel := scheduleReadinessContext(ctx)
-	defer cancel()
-	return sameScheduleJob(s.scheduleJobsOf(rctx, ps.reg, p, 0), job)
+	return sameScheduleJob(current, job), false
 }
 
 // scheduleClaimDecide wraps the pure planner with the locked row's identity fence: the claim only plans when the
@@ -369,15 +384,17 @@ func (s *scheduler) dispatch(ctx context.Context, job scheduleJob, row db.Extens
 	finished := s.now()
 
 	// D5: derive replacement and runnability after the call. The runtime pointer change means the process was
-	// replaced; the off-generation move means the job switched off/changed during the call (F5); runnableNow is
-	// the semantic registry re-check. An ok that is no longer runnable is accounted interrupted with no retry.
+	// replaced; the off-generation move means the job switched off/changed during the call (F5); finalReadiness is
+	// the semantic tri-state registry re-check. An ok that is definitively no longer runnable is accounted
+	// interrupted with no retry; an unknown readiness read keeps a durable interrupted retry alive instead of
+	// dropping the occurrence (#23098 blocking finding 2).
 	replaced := h.extensions.runtimeAt(job.ext) != hp
-	runnable := s.offGenOf(key) == off0 && s.runnableNow(ctx, job)
+	runnable, readinessUnknown := s.finalReadiness(ctx, job, off0)
 	status, skip, code := scheduleOutcome(err, replaced)
-	if status == extwire.ExtensionScheduleRunStatusOk && !runnable {
+	if status == extwire.ExtensionScheduleRunStatusOk && !runnable && !readinessUnknown {
 		status = extwire.ExtensionScheduleRunStatusInterrupted
 	}
-	retryAt := planFinish(job.trigger, status, skip, row.Attempt, runnable, finished)
+	retryAt := planFinish(job.trigger, status, skip, row.Attempt, runnable || readinessUnknown, finished)
 	// Finding 1's overlap tail: when schedule.run returned because the host per-call bound or the lease-derived
 	// deadline elapsed while waiting for the reply, the program's handler may still be running inside the extension
 	// process — the hub's client-side RPC timeout does not cancel an in-process handler (the Round-1 GPT fixture
@@ -415,8 +432,11 @@ func (s *scheduler) finishUncalled(ctx context.Context, ss scheduleStore, job sc
 	h := s.h
 	finished := s.now()
 	status := extwire.ExtensionScheduleRunStatusInterrupted
-	runnable := s.offGenOf(key) == off0 && s.runnableNow(ctx, job)
-	retryAt := planFinish(job.trigger, status, "", row.Attempt, runnable, finished)
+	// A definitive off/readiness-not-ready suppresses the retry; an unknown readiness read (transient store
+	// failure) or a shutdown-canceled detached read keeps a durable occurrence open for its next attempt. The
+	// token-fenced Finish also forces retryAt zero when the row is paused, so a real off transition still owns it.
+	runnable, readinessUnknown := s.finalReadiness(ctx, job, off0)
+	retryAt := planFinish(job.trigger, status, "", row.Attempt, runnable || readinessUnknown, finished)
 	// No execution began: pass zero times so scheduleRecord omits every timing field. The claim's run identity and
 	// due are retained; the retry planner keeps the same run id at the next attempt when durable and runnable.
 	record := scheduleRecord(row.RunID, row.RunDue, time.Time{}, time.Time{}, status, row.Attempt, "", "")

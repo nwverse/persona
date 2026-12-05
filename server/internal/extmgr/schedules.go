@@ -315,11 +315,13 @@ func (h *Manager) deleteExtensionSchedules(ctx context.Context, id string) {
 }
 
 // reconcile brings every stored row in line with the registry once. It builds the wanted jobs through the single
-// runnable predicate scheduleJobsOf (each bound at the registry's even settings epoch), lists the rows, and under
-// opMu arms missing/changed/paused/unsettled rows from now (armBound revalidates the epoch and exact slot) and pauses
-// every unpaused row whose job is no longer wanted or whose identity changed (pauseObserved bumps offGen and writes the
-// pause synchronously). It then publishes the bound map and marks the first reconcile done. Registry or store errors
-// are logged and leave the next tick to retry.
+// tri-state runnable predicate scheduleJobsReadiness (each bound at the registry's even settings epoch), lists the
+// rows, and under opMu arms missing/changed/paused/unsettled rows from now (armBound revalidates the epoch and
+// exact slot) and pauses every unpaused row whose job is no longer wanted or whose identity changed (pauseObserved
+// bumps offGen and writes the pause synchronously). Rows of an extension whose readiness read was unknown are left
+// exactly as they are: a transient store failure must not pause a healthy job or close an open occurrence; the next
+// tick retries the walk. It then publishes the bound map and marks the first reconcile done. Registry or store
+// errors are logged and leave the next tick to retry.
 func (s *scheduler) reconcile(ctx context.Context) {
 	ps := s.h.extensions
 	store := s.storeFor(s.h)
@@ -329,7 +331,7 @@ func (s *scheduler) reconcile(ctx context.Context) {
 	now := s.now()
 	loc := s.h.userLocation()
 
-	wanted := s.wantedJobs(ctx)
+	wanted, unknownExts := s.wantedJobs(ctx)
 
 	rows, err := store.ExtensionSchedules(ctx, "")
 	if err != nil {
@@ -394,6 +396,12 @@ func (s *scheduler) reconcile(ctx context.Context) {
 			// and pausing would undo the arm this same reconcile just wrote.
 			continue
 		}
+		if _, unknown := unknownExts[key.Extension]; unknown {
+			// Readiness for this extension could not be established (a transient secret/store error). Do not pause
+			// or otherwise transition its rows on a guess; the next reconcile retries and the runner's own fence
+			// blocks claims while readiness is unknown. An open durable occurrence stays open for its retry.
+			continue
+		}
 		if !row.PausedAt.IsZero() {
 			// Already paused: the first pause time and history are kept.
 			continue
@@ -410,21 +418,38 @@ func (s *scheduler) reconcile(ctx context.Context) {
 	s.reconciled.Store(true)
 }
 
-// scheduleJobsOf is the single runnable predicate for one exact registry snapshot at settings epoch: the extension
-// exists, is enabled, has no compatibility Problem, its effective manifest speaks the process protocol, setup is
-// complete (Registry.Missing empty), and every declared schedule item parses. It returns one bound job per schedule
-// item with the normalized microsecond installed_at and the captured epoch. It performs no logging and no writes so
-// the runner's per-claim/per-call fence (bound/runnableNow) can call it without side effects or log spam; reconcile
-// owns the needs-setup and parse diagnostics.
-func (s *scheduler) scheduleJobsOf(ctx context.Context, reg *extension.Registry, p *extension.Extension, epoch uint64) []scheduleJob {
+// scheduleJobsReadiness is the single runnable predicate for one exact registry snapshot at settings epoch, with a
+// tri-state readiness result encoded as (jobs, unknown):
+//
+//   - ready: unknown is false and the returned jobs are the bound candidates (every definitive gate passes and the
+//     declared schedule items parsed);
+//   - not ready: unknown is false and jobs is nil (the registry definitively says the job cannot run: extension
+//     absent/disabled, a compatibility Problem, the protocol is not spoken, or setup is incomplete with a concrete
+//     missing answer);
+//   - unknown: unknown is true and jobs is nil (the readiness read itself failed — a secret-store or database error
+//     surfaced by Registry.MissingWithReadError). The answer is not known; reconcile leaves the row untouched and
+//     the runner blocks a pre-call dispatch without pausing or closing the occurrence, while finalization keeps a
+//     durable interrupted occurrence open for a later retry (#13402 round blocking finding 2).
+//
+// It returns one bound job per schedule item with the normalized microsecond installed_at and the captured epoch. It
+// performs no logging and no writes so the runner's per-claim/per-call fence (bound/finalReadiness) can call it
+// without side effects or log spam; reconcile owns the needs-setup and parse diagnostics. The unknown signal is a
+// bool rather than a named enum so the package's archguard app-named-primitive baseline does not grow.
+func (s *scheduler) scheduleJobsReadiness(ctx context.Context, reg *extension.Registry, p *extension.Extension, epoch uint64) ([]scheduleJob, bool) {
 	if p == nil || p.Manifest == nil {
-		return nil
+		return nil, false
 	}
 	if !p.Record.Enabled || p.Problem != "" || !p.Manifest.Runtime.SpeaksRPC() {
-		return nil
+		return nil, false
 	}
-	if missing := reg.Missing(ctx, p); len(missing) > 0 {
-		return nil
+	missing, readErr := reg.MissingWithReadError(ctx, p)
+	if readErr != nil {
+		// A secret/database read failed: the setup answer is unknown, not "missing". Treating the appended error
+		// text as a concrete Missing would make reconcile pause a healthy job and finalization drop a durable retry.
+		return nil, true
+	}
+	if len(missing) > 0 {
+		return nil, false
 	}
 	extID := p.Record.ID
 	// Normalize InstalledAt to PostgreSQL timestamptz precision (microseconds) exactly as the store scans it; see
@@ -447,7 +472,7 @@ func (s *scheduler) scheduleJobsOf(ctx context.Context, reg *extension.Registry,
 			item:        item,
 		})
 	}
-	return jobs
+	return jobs, false
 }
 
 // wantedJobs walks every registry id and returns the runnable jobs keyed by row identity, each carrying the exact
@@ -459,11 +484,17 @@ func (s *scheduler) scheduleJobsOf(ctx context.Context, reg *extension.Registry,
 // the old runnable job with the stable new epoch, and the stale reconcile could then Arm (clear the hook's pause) a
 // row the registry no longer wants. A nil exact slot (uninstall/rename in the gap) skips the id. Odd-epoch entries
 // are used for pause decisions but never bound.
-func (s *scheduler) wantedJobs(ctx context.Context) map[db.ExtensionScheduleKey]scheduleJob {
+//
+// The second return is the set of extension ids whose readiness read was unknown (a transient secret/store error):
+// those extensions contribute no jobs and reconcile must leave their rows untouched (neither arm nor pause) until
+// the next walk can establish readiness, so an infrastructure failure never produces a false persistent off or
+// discards an open occurrence (#13402 round blocking finding 2).
+func (s *scheduler) wantedJobs(ctx context.Context) (map[db.ExtensionScheduleKey]scheduleJob, map[string]struct{}) {
 	out := make(map[db.ExtensionScheduleKey]scheduleJob)
+	unknown := make(map[string]struct{})
 	ps := s.h.extensions
 	if ps == nil || ps.reg == nil {
-		return out
+		return out, unknown
 	}
 	reg := ps.reg
 	for _, listed := range reg.Snapshots() {
@@ -475,11 +506,17 @@ func (s *scheduler) wantedJobs(ctx context.Context) map[db.ExtensionScheduleKey]
 		if p == nil {
 			continue
 		}
-		for _, job := range s.scheduleJobsOf(ctx, reg, p, epoch) {
+		jobs, readinessUnknown := s.scheduleJobsReadiness(ctx, reg, p, epoch)
+		if readinessUnknown {
+			unknown[id] = struct{}{}
+			s.h.logf("extension schedules: readiness for extension %q is unknown (a readiness store read failed); leaving its schedule rows unchanged", id)
+			continue
+		}
+		for _, job := range jobs {
 			out[job.key] = job
 		}
 	}
-	return out
+	return out, unknown
 }
 
 // offGenOf returns the current off-generation for a key (zero when never observed).
@@ -549,14 +586,23 @@ func (s *scheduler) armBound(ctx context.Context, store scheduleStore, key db.Ex
 }
 
 // settleOff is the registry Change hook's synchronous pause pass (F2/I4). It builds the wanted view outside opMu,
-// then under opMu pauses every unpaused row that is no longer wanted or whose trigger/installed identity differs
-// from the wanted job. This makes the off state durable BEFORE the mutating registry call returns, so a coalesced
-// off→on pair between reconcile and runDue cannot leave a due unpaused row: the off transition paused it and the on
+// then under opMu pauses every row that is no longer wanted or whose trigger/installed identity differs from the
+// wanted job. This makes the off state durable BEFORE the mutating registry call returns, so a coalesced off→on
+// pair between reconcile and runDue cannot leave a due unpaused row: the off transition paused it and the on
 // transition does not un-pause without a reconcile Arm from now. If the row list fails, it bumps offGen for the
 // scheduler's known jobs that are no longer wanted or changed identity so the runner refuses them and the next
 // reconcile forces the write.
+//
+// The pause decision is deliberately unconditional for every off/identity-changed key rather than skipping rows
+// whose pre-lock snapshot already shows PausedAt set: the row list is read before opMu, while a reconcile Arm holds
+// opMu across its write and can clear paused_at in that window. Consuming the stale "already paused" flag let a
+// racing disable hook skip its Pause after the Arm won, returning from SetEnabled(false) with the row unpaused and
+// allowing a later enable to reuse an overdue next_due (#13402 round blocking finding 1). Pause is idempotent and
+// first-pause-wins in the store, and the pause write here is ordered after that Arm by opMu, so it re-pauses the
+// post-Arm row. Rows of an extension with unknown readiness are skipped: a transient store error must not produce a
+// guessed pause.
 func (s *scheduler) settleOff(ctx context.Context) {
-	wanted := s.wantedJobs(ctx)
+	wanted, unknownExts := s.wantedJobs(ctx)
 	store := s.storeFor(s.h)
 	if store == nil {
 		return
@@ -579,13 +625,14 @@ func (s *scheduler) settleOff(ctx context.Context) {
 	now := s.now()
 	for _, row := range rows {
 		key := row.ExtensionScheduleKey
+		if _, unknown := unknownExts[key.Extension]; unknown {
+			continue
+		}
 		w, ok := wanted[key]
 		if ok && row.Trigger == w.trigger.canonical() && row.InstalledAt.Equal(w.installedAt) {
 			continue
 		}
-		if row.PausedAt.IsZero() {
-			s.pauseObserved(ctx, store, key, now)
-		}
+		s.pauseObserved(ctx, store, key, now)
 	}
 }
 
