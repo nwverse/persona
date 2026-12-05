@@ -452,7 +452,7 @@ func TestResolveRuntimeEffortPolicyDeclarative(t *testing.T) {
 			launch.ChannelKindNative(),
 			launch.ModelPolicyPassthrough(),
 		).WithRuntime(mustRuntime(t, "customrt")).Build())
-		m := domaintest.Ok(t, launch.NewMachineFactBuilder(mustMachine(t, "alpha"), launch.OnlineYes(), launch.ReadinessKnown()).
+		m := domaintest.Ok(t, launch.NewMachineFactBuilder(mustMachine(t, "alpha"), launch.MachineStatusOnline(), launch.ReadinessKnown()).
 			WithInventory(
 				launch.NewRuntimeNameList([]launch.RuntimeName{mustRuntime(t, "customrt")}),
 				launch.NewChannelNameList([]launch.ChannelName{mustChannel(t, "native:customrt")}),
@@ -468,10 +468,8 @@ func TestResolveRuntimeEffortPolicyDeclarative(t *testing.T) {
 			WithExecution(
 				opt.Some(mustRuntime(t, "customrt")),
 				opt.Some(mustChannel(t, "native:customrt")),
-				opt.None[launch.LauncherAlias](),
 				opt.None[launch.ModelQuery](),
 				opt.Some(launch.EffortHigh()),
-				opt.None[launch.Speed](),
 			).Build())
 		return domaintest.Ok(t, launch.NewLaunchFactsBuilder().
 			WithDeclarations(
