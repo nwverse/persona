@@ -84,7 +84,7 @@ func TestGeneratedFilesMCPNamespacePolicy(t *testing.T) {
 				t.Errorf("persona command = %v, want %q", persona["command"], bin)
 			}
 			args, _ := persona["args"].([]any)
-			if len(args) != 2 || args[0] != "mcp" {
+			if len(args) != 1 || args[0] != "mcp" {
 				t.Errorf("persona args = %v, want [mcp]", persona["args"])
 			}
 			env, _ := persona["env"].(map[string]any)
@@ -219,7 +219,8 @@ func TestSingleNamespaceKeepsOffLauncherDetection(t *testing.T) {
 		t.Fatal("a claude carrying Persona's shared mcp.json path must be on its launcher with the single namespace")
 	}
 
-	scannedClaude(t, n, home, 4243, sidA, procEnv{Cmd: true})
+	// Replace the scan with the same pid seen on a bare resume (the helper overwrites that pid's session record).
+	scannedClaude(t, n, home, 4242, sidA, procEnv{Cmd: true})
 	if !n.offLauncher(sidA) {
 		t.Fatal("a bare claude resume without Persona's --mcp-config must still be detected off its launcher")
 	}
