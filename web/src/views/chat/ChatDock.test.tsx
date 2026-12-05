@@ -158,8 +158,8 @@ describe("Header in a task's or an Agent's side panel (#3333, #5424)", () => {
   const todoSession = { ...session, todo: { id: "t1", title: "代理的待办" } } as unknown as Session;
 
   it("is the panel's only header: the task's title (its state in the tooltip), a close button at the end", () => {
-    const html = header({ session: todoSession, panel: { kind: "task", onClose: () => {}, title: "修登录崩溃", sub: "在做 · MacBook" } });
-    expect(html).toMatch(/<h1 title="修登录崩溃 · 在做 · MacBook"[^>]*>修登录崩溃<\/h1>/);
+    const html = header({ session: todoSession, panel: { kind: "task", onClose: () => {}, title: "修登录崩溃", sub: "进行中 · MacBook" } });
+    expect(html).toMatch(/<h1 title="修登录崩溃 · 进行中 · MacBook"[^>]*>修登录崩溃<\/h1>/);
     expect(html).toMatch(/aria-label="关闭面板"[^]*<\/header>$/);
     expect(html).not.toContain("代理的待办");
   });
@@ -411,7 +411,7 @@ describe("PendingCards, the next card waiting elsewhere (#4091)", () => {
     for (const narrow of [false, true]) {
       const html = cards({ narrow, interactions: [], answered, offer: true });
       expect(html).toContain("已回答");
-      expect(html).toContain("还有 2 项待你处理");
+      expect(html).toContain("还有 2 项需要你");
       expect(html).toContain("下一项：照片同步脚本支持 HEIC · 保存为哪种格式？");
       expect(html).toMatch(/<a href="[^"]*\/s\/n\/t"[^>]*data-chat-next-waiting/);
     }
@@ -455,7 +455,12 @@ describe("tap areas", () => {
     const html = cards({ narrow: false, interactions: [three[1]] });
     expect(hit(html, "交给电脑处理")).toBe(true);
     expect(html).toMatch(/<button[^>]*aria-pressed="false"[^>]*class="touch-hit /);
-    expect(hit(html, "下一题") || hit(html, "发送回答")).toBe(true);
+    // a lone single-choice question answers on a tap: no arrow, its hint in its place (#22683)
+    expect(hit(html, "下一题") || hit(html, "发送回答")).toBe(false);
+    expect(html).toContain("data-single-choice-hint");
+    // a card that keeps its arrow covers it: a lone question with several picks sends with the arrow (no pager to match)
+    const multi = cards({ narrow: false, interactions: [ix("d", "question", { questions: [{ question: "用哪些框架？", multi_select: true, options: [{ label: "A" }, { label: "B" }] }] as Interaction["questions"] })] });
+    expect(hit(multi, "发送回答")).toBe(true);
   });
 
   it("covers an attachment's remove button", () => {

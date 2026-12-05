@@ -306,7 +306,7 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 	dedicatedInstructions := execution.TaskInstructions != "" && slices.Contains(argv, codexTaskConfig(execution.TaskInstructions))
 	if execution.CodexEffortFallback == proto.CodexFallbackAnnounced {
 		runs.Effort = execution.Effort
-	} else if shouldPrepareCodexThread(argv, cwd, runs, dedicatedInstructions) {
+	} else if clearingSession(ctx) != nil || shouldPrepareCodexThread(argv, cwd, runs, dedicatedInstructions) {
 		var err error
 		prepared, err = n.prepareCodexEffort(ctx, launch, argv, cwd, execution)
 		if err != nil {
@@ -327,10 +327,12 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 	}
 	filePrompt := prompt
 	keep := false
+	anchor := ""
 	if prepared != nil {
+		anchor = prepared.public
 		noAltScreen := slices.Contains(argv, "--no-alt-screen")
 		defer func() {
-			if !keep {
+			if !keep && prepared != nil {
 				prepared.discard()
 			}
 		}()
@@ -387,11 +389,11 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 	}()
 	began := time.Now()
 	if err := n.settleShell(ctx, pane); err != nil { // the fresh shell at rest first (shellsettle.go, #2570)
-		return nil, n.startTabFailed(ctx, launch, created, ws, "", err)
+		return nil, n.startTabFailed(ctx, launch, created, ws, anchor, err)
 	}
 	shells := n.startPaneShells(ctx, launch, created)
 	cmd := n.agentStartCommand(shellQuote(n.bin)+" codex-start "+shellQuote(file), shellQuote, shells...) // agentenv.go
-	typed, err := n.runAgentCommand(ctx, launch, created, ws, "", cmd, shells...)                         // typedstart.go
+	typed, err := n.runAgentCommand(ctx, launch, created, ws, anchor, cmd, shells...)                     // typedstart.go
 	if err != nil {
 		if adoptedPane(ctx) != nil && filePrompt != "" && n.codexMessageMayHaveGone(ctx, pane, file) {
 			return nil, unconfirmedStart(err) // a switch's message may be in it (engine_switch.go)
@@ -406,7 +408,7 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 		err = n.waitCodexBox(ctx, pane, codexStartWait, &exited)
 	} else if waiting {
 		err = n.waitCodexBox(ctx, pane, codexStartWait, &exited)
-		if errors.Is(err, errCodexBoxLate) {
+		if errors.Is(err, errCodexBoxLate) && clearingSession(ctx) == nil {
 			// Codex runs but its box has not come up yet: the row all the same, and its tab stays. Nothing is queued in it
 			// that could run later; the first message waits for the box itself (codexBoxFor).
 			n.logf("codex %s: its input box did not come within %s; offering the row anyway", pane, codexStartWait)
@@ -437,6 +439,7 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 		}
 		start := codexAbandonedStart{launch: launch, created: created, workspace: ws}
 		var cleanupErr error
+		verifiedBackendClose := false
 		// A pane it did not open (a switch from Claude Code, engine_switch.go) is the user's terminal and is never
 		// closed: the switch quits what the start left in it (clearPane).
 		if adoptedPane(ctx) == nil {
@@ -445,10 +448,36 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 				start.session = n.failedCodexSession(identify, pane, began)
 				cancel()
 			}
+			_, isOrca := launch.(*orcaHost)
+			if b := backendLaunchFrom(ctx); b != nil && !b.pinned && b.executor.journal.Launch != nil && isOrca {
+				verifiedBackendClose = n.closeRejectedBackendTab(ctx, launch, created, ws)
+			}
 			cleanupErr = n.closeFailedCodexStart(ctx, start)
+			if cleanupErr == nil {
+				if !isOrca {
+					verifiedBackendClose = true
+				}
+			} else {
+				verifiedBackendClose = false
+			}
 		}
 		if prepared != nil && (cleanupErr != nil || adoptedPane(ctx) != nil) {
 			prepared.path = "" // the pane may still be using it
+		}
+		if adoptedPane(ctx) == nil && cleanupErr == nil {
+			rejectedID := start.session
+			if prepared != nil {
+				rejectedID = prepared.public
+				prepared.discard()
+				prepared = nil
+			}
+			if verifiedBackendClose {
+				if b := backendLaunchFrom(ctx); b != nil {
+					if clearErr := b.clearConfirmedClosedLaunch(rejectedID); clearErr != nil {
+						n.logf("codex failed start pane %s: clear backend launch: %v", pane, clearErr)
+					}
+				}
+			}
 		}
 		if cleanupErr != nil {
 			n.mu.Lock()
@@ -487,8 +516,13 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 	if dedicatedInstructions {
 		st.TaskInstructionChannel = "codex"
 	}
-	if codexModeIsReadOnly(mode) {
+	switch {
+	case codexModeIsReadOnly(mode):
 		st.AppMode, st.PlanThen = proto.ModePlan, proto.PlanAfterMode(execution.PlanThen)
+	case mode == proto.ModeBypass:
+		// Kept, so Clear Context restarts it the same way: the bypass flag is on Codex's command line
+		// (codexBypassArgv). Any other mode leaves the launcher's own permissions, so none is kept, as on a resume.
+		st.AppMode = mode
 	}
 	if legs, ok := engineHistoryOf(ctx); ok { // a switch from Claude Code starts it (engine_switch.go)
 		st.EngineHistory = legs
@@ -866,7 +900,7 @@ func runStartFile(f codexStartFile, codex bool) error {
 		env = append(withoutEnv(env, []string{"PERSONA_CODEX_START"}), codexStartMarker)
 		explicit = append(explicit, codexStartMarker)
 	}
-	if nodeDir := filepath.Dir(nodeclient.SocketPath()); opGuardActive(nodeDir) {
+	if nodeDir := nodeclient.DataDir(); opGuardActive(nodeDir) {
 		env = withOpGuardEnv(env, nodeDir)
 		explicit = append(explicit, opGuardEnvList(nodeDir)...)
 		explicit = append(explicit, opGuardBinCarrierEnv+"="+opGuardBinDir(nodeDir))

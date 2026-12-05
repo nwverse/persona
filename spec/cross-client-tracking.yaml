@@ -24,11 +24,11 @@ items:
         status: gap
         note: No Core Tasks `/tasks` view or `tasks_kernel` capability routing; remains on the existing To-dos surface.
       harmony:
-        status: gap
-        note: Ships `/todos`, `TodoBoardWire.ets`, and the Task Workspace v2 Kanban board (`TodoKanbanBoard.ets`), but has no Core Tasks `/tasks` split or `tasks_kernel` Labs routing yet.
+        status: experiment
+        note: "`LabsSettings.ts`, `LabsSettingsPage.ets`, `TasksKernel.ts`, `CoreTasksView.ets`, `ClientModel.ets`, and `TodoWorkspacePage.ets` wire the assistant-scoped `tasks_kernel` Labs toggle (default off with `expected_tasks_kernel` optimistic locking), `tasks_contracts_v1` capability discovery, `/api/v1/tasks` cursor/ETag/revision split views, and Personal vs Work To-dos scope filtering (`TodoScopeFilter.ts`), keeping the `/todos` workflow intact when off."
     exit_bar: All mobile clients support `tasks_kernel` capability discovery and Core Tasks vs Personal To-dos routes matching Server contracts, enabling Stage 2 graduation evaluation.
     evidence:
-      issues: [19908]
+      issues: [19908, 23118]
       paths:
         - server/internal/assistant/profile.go
         - server/internal/assistant/modules_task_workspace.go
@@ -37,6 +37,12 @@ items:
         - web/src/lib/labs-tasks-kernel.ts
         - web/src/features/tasks/api.ts
         - web/src/views/tasks/TasksBasicPage.tsx
+        - harmony/entry/src/main/ets/core/LabsSettings.ts
+        - harmony/entry/src/main/ets/core/TasksKernel.ts
+        - harmony/entry/src/main/ets/core/TodoScopeFilter.ts
+        - harmony/entry/src/main/ets/components/LabsSettingsPage.ets
+        - harmony/entry/src/main/ets/components/CoreTasksView.ets
+        - harmony/entry/src/main/ets/components/TodoWorkspacePage.ets
         - docs/assistant/todos.md
 
   - id: todos-v2
@@ -475,8 +481,8 @@ items:
         status: gap
         note: "`RustContinuityAdapter.kt` exists and runs in DEBUG/tests, but Release `ContinuityAdapters.kt` hardcodes `KotlinContinuityAdapter`."
       harmony:
-        status: gap
-        note: "`CoreProjections.ts`, `NativeCore.ets`, `PersonaCore.ts`, and `AgentListAdapter.ts` consolidate 8 production projection entry points onto `native/app-core` (`libpersona_core_ohos.so`), while full chat continuity and cold recovery remain on native ArkTS (`TranscriptModel.ets`)."
+        status: shipped
+        note: "`CoreContinuityDriver.ts`, `NativeCore.ets`, `PersonaCore.ts`, and `TranscriptModel.ets` drive production chat continuity, gap-fill recovery, `ListOp` item deltas, and snapshot continuity through `native/app-core` (`libpersona_core_ohos.so`), alongside `CoreProjections.ts` and `AgentListAdapter.ts`."
     exit_bar: iOS, Android, and Harmony Release builds drive production chat continuity and recovery through `native/app-core` with zero shadow parity regressions.
     evidence:
       issues: [6793]
@@ -486,9 +492,12 @@ items:
         - apple/Packages/PersonaCore/Sources/PersonaCore/CoreContinuityShadow.swift
         - android/core/data/src/release/kotlin/persona/core/data/ContinuityAdapters.kt
         - android/core/data/src/main/kotlin/persona/core/data/RustContinuityAdapter.kt
+        - harmony/entry/src/main/ets/core/CoreContinuityDriver.ts
         - harmony/entry/src/main/ets/core/CoreProjections.ts
         - harmony/entry/src/main/ets/core/PersonaCore.ts
+        - harmony/entry/src/main/ets/core/AgentListAdapter.ts
         - harmony/entry/src/main/ets/platform/NativeCore.ets
+        - harmony/entry/src/main/ets/models/TranscriptModel.ets
         - docs/plans/plan-rust-core.md
 
   - id: extension-client-platforms
@@ -700,11 +709,11 @@ items:
         status: gap
         note: No watches screen yet; follow-up issue linked from #21594.
       harmony:
-        status: gap
-        note: No watches screen yet; follow-up issue linked from #21594.
+        status: shipped
+        note: "`AssistantWatches.ts`, `AssistantWatchesModel.ets`, and `AssistantWatchesPage.ets` add the Watching for you screen under Settings › Assistant and next to Scheduled Tasks with sticky per-manager routing and `assistant_watches` reloads."
     exit_bar: Android and HarmonyOS list, pause, resume and delete watches against the same hub routes with the same plain-language labels.
     evidence:
-      issues: [21594]
+      issues: [21594, 22696]
       paths:
         - server/internal/assistant/external_watches_routes.go
         - server/internal/assistantwire/external_watches.go
@@ -712,3 +721,7 @@ items:
         - apple/Persona/Views/Assistant/AssistantWatches.swift
         - apple/Persona/Views/Assistant/AssistantWatchesView.swift
         - docs/apple/ios.md
+        - harmony/entry/src/main/ets/core/AssistantWatches.ts
+        - harmony/entry/src/main/ets/models/AssistantWatchesModel.ets
+        - harmony/entry/src/main/ets/components/AssistantWatchesPage.ets
+        - harmony/tests/wave31a-watching-for-you.test.mjs

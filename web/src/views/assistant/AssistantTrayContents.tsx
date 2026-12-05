@@ -240,7 +240,7 @@ function RunningAgentRow({ session, activity }: { session: Session; activity?: B
 /** An open task with no active Agent waiting for a slot or unmet `after` prerequisites (Details Queued section). */
 function QueuedTaskRow({ entry }: { entry: QueuedRunningTask }) {
   const { item, waitingAfter } = entry;
-  const detail = waitingAfter ?? sanitizeOneLine(item.todo.notes);
+  const detail = waitingAfter ?? sanitizeOneLine(item.todo.notes_preview ?? item.todo.notes);
   return (
     <button
       type="button"
@@ -257,7 +257,7 @@ function QueuedTaskRow({ entry }: { entry: QueuedRunningTask }) {
         {detail && <p data-task-queued-detail className="truncate text-xs text-ink-2" title={detail}>{detail}</p>}
       </div>
       <span data-task-status="queued" className="max-w-[40%] shrink-0 truncate text-right text-xs text-ink-2">
-        {t("assistant-tasks.overview_status_queued")}
+        {stateName("queued")}
       </span>
       <span className="flex w-4 shrink-0 justify-center">
         <Icon name="chevronRight" className="text-ink-3" />

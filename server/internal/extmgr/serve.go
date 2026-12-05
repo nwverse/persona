@@ -67,6 +67,7 @@ func (h *Manager) Run(ctx context.Context) error {
 	h.startSubscriptions(ctx)   // after the connectors it pulls from
 	go h.extensionUpgradeLoop(ctx)
 	go h.extensionMetricsLoop(ctx)
+	go h.scheduleLoop(ctx) // arm/pause extension jobs with the registry (#13402); waits for h.started itself
 	go h.pageLoop(ctx)
 	go h.sentLedgerLoop(ctx)
 	go h.larkSyncLoop(ctx) // the Lark user sync's daily runs (larksync_host.go)
@@ -76,6 +77,7 @@ func (h *Manager) Run(ctx context.Context) error {
 	h.sendReport()
 	go h.inboxManagerConnected() // the assistant is here: its inbox gets a full round now, as when it connected to the hub
 	<-ctx.Done()
+	h.stopIMessageProviderForShutdown() // the approved package's Messages bridge loop stops and clears with the manager
 	h.stopIPhoneFollowups()
 	if h.extensions != nil {
 		h.extensions.agentSkillsState.stop() // no round tried again by a manager that is going (agent_skills.go)
@@ -129,10 +131,12 @@ func (h *Manager) registerRoutes(api *http.ServeMux) {
 	h.connectorRoutes(api)
 	h.extensionRoutes(api)
 	h.webBundleRoutes(api)
+	h.notificationCategoryRoutes(api)
 	h.textLookupRoutes(api)
 	h.messagingRoutes(api)
 	h.adminExtensionRoutes(api) // with the old /api/v1/admin/plugins paths
 	h.subscriptionRoutes(api)
+	h.inboxTwinSettingsRoutes(api)
 	h.avatarRoutes(api)
 	h.mapTileRoutes(api)
 	api.HandleFunc("POST /api/v1/error-reports", h.postErrorReports)
@@ -495,7 +499,7 @@ func (h *Manager) requestHubCall(ctx context.Context, c extwire.HubCall) (extwir
 
 // Event takes the hub's extensions.* events (handled false: not one).
 func (h *Manager) Event(name string, params json.RawMessage) bool {
-	if name == extwire.EventWebBundleGrantRevoked {
+	if name == string(extwire.EventWebBundleGrantRevoked) {
 		var grant extwire.WebBundleGrantID
 		if json.Unmarshal(params, &grant) == nil && grant != "" {
 			h.webBundleUses.cancel(grant)
@@ -599,7 +603,7 @@ func (h *Manager) hubCall(ctx context.Context, method string, params json.RawMes
 		}
 		return h.completeLoopbackAuthCallback(ctx, cb)
 	case extwire.HubSettingsList:
-		return map[string]any{"settings": h.settingsList()}, nil
+		return map[string]any{"settings": h.settingsList(ctx)}, nil
 	case extwire.HubSettingsTool:
 		text, err := h.toolPersonaSettings(ctx, a.MachineID, a.SessionID, a.Arguments)
 		return map[string]any{"text": text}, err
@@ -715,6 +719,10 @@ func (h *Manager) report() extwire.Report {
 	}
 	if ps := h.extensions; ps != nil {
 		r.PushGradingDeclared = true
+		// The alert categories with their switches go to the hub in the default language; the per-request route
+		// answers the same rows localized for the caller (#13402).
+		r.NotifyCategoriesDeclared = true
+		r.NotifyCategories = h.alertCategories(context.Background(), i18n.Default)
 		for _, p := range ps.reg.List() {
 			if !p.Record.Enabled || p.Problem != "" {
 				continue
@@ -786,6 +794,7 @@ func (h *Manager) NodeConnected(machine string) {
 		return
 	}
 	h.connectors.MachineOnline(machine)
+	h.imessageProviderMachineOnline(machine) // the approved package's reader bridge pokes its status loop too
 	bg := context.Background()
 	h.reconcileNodePrograms(bg, m) // cua, ego and the extensions' programs on this computer (builtin_programs.go)
 }
@@ -859,21 +868,33 @@ func (h *Manager) CallTool(ctx context.Context, machine, session, name string, a
 	}
 	// Resolve the extension offer once and dispatch that exact value. A live registry/switch change between two
 	// lookups must not make the second lookup return the zero offeredTool (its ext is nil), which callMCPTool would
-	// dereference; if the single lookup misses, fall through to the built-in tools and finally handled=false.
+	// dereference; if the single lookup misses, fall through to the built-in tools and finally handled=false. The
+	// caller-space/guest policy attached by the assistant is enforced against this same resolved offer, so a
+	// contribution flipping unoffered→offered after the assistant's discovery check cannot execute an extension tool
+	// from a health/domain space or a guest (the authorization is part of this atomic dispatch decision).
 	if t, ok := h.offered(ctx, name, assistant); ok {
-		return h.callMCPTool(ctx, asker{machine, session}, t, args, assistant), true
+		if !h.extensionCallAllowed(ctx, assistant) {
+			return proto.TextResult(name+" is not offered in this conversation", true), true
+		}
+		by := asker{machine, session}
+		if t.item.Access == wire.MCPToolAccessWrite {
+			// A write tool always goes through describe → the owner's card → one-shot do (assistant main space only;
+			// offered never resolves a write for an Agent caller).
+			return h.callMCPWrite(ctx, by, t, args), true
+		}
+		return h.callMCPTool(ctx, by, t, args, assistant), true
 	}
 	switch {
 	case assistant && name == larkImageTool:
 		return h.callLarkImage(ctx, args), true
 	case assistant && isComputerTool(name):
-		return h.callComputerTool(ctx, session, name, args), true
+		return h.callComputerToolFrom(ctx, machine, session, name, args), true
 	case assistant && isBrowserTool(name):
 		return h.callBrowserTool(ctx, machine, session, name, args), true
 	case assistant && isCloudTool(name):
 		return h.callCloudTool(ctx, session, name, args), true
 	case assistant && isIPhoneTool(name):
-		return h.callIPhoneTool(ctx, session, name, args), true
+		return h.callIPhoneToolFrom(ctx, machine, session, name, args), true
 	case assistant && isSubscriptionTool(name):
 		return h.callSubscriptionTool(ctx, asker{machine, session}, name, args), true
 	case assistant && isOrcaBotTool(name):

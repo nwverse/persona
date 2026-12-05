@@ -36,6 +36,9 @@ import inboxDetailZh from "./locales/zh-Hans/inbox-inboxdetail.json";
 import inboxLineEn from "./locales/en/inbox-inboxline.json";
 import inboxLineJa from "./locales/ja/inbox-inboxline.json";
 import inboxLineZh from "./locales/zh-Hans/inbox-inboxline.json";
+import inboxTaskLinkEn from "./locales/en/inbox-task-link.json";
+import inboxTaskLinkJa from "./locales/ja/inbox-task-link.json";
+import inboxTaskLinkZh from "./locales/zh-Hans/inbox-task-link.json";
 
 describe("startupMatcher", () => {
   const inStartup = startupMatcher(["common", "settings.avatar", "todos.stage_"]);
@@ -87,6 +90,12 @@ describe("startupMatcher", () => {
     }
     expect(inboxDetailZh.linked_task).toBe("关联任务");
     expect(inboxDetailZh.linked_personal_todo).toBe("已加入待办");
+    for (const key of Object.keys(inboxTaskLinkEn)) {
+      expect(configured(`inbox-task-link.${key}`), key).toBe(false);
+    }
+    for (const key of ["action_short", "menu_link_existing", "menu_create_task", "route_agent_if_live", "route_supervisor_first"] as const) {
+      for (const catalog of [inboxTaskLinkEn, inboxTaskLinkJa, inboxTaskLinkZh]) expect(catalog[key], key).toMatch(/\S/);
+    }
   });
 
   it("loads update pipeline copy with Hub settings", () => {
@@ -195,7 +204,7 @@ describe("startupMatcher", () => {
     expect(configured("chat-composer.dictate")).toBe(true);
     for (const key of [
       "assistant-tasks.tray_finished",
-      "assistant-tasks.tray_needs_you",
+      "lib-state-labels.needs_you",
       "assistant-tasks.tray_review",
       "assistant-tasks.tray_running",
       "assistant-tasks.tray_verify",
@@ -277,7 +286,7 @@ describe("startupMatcher", () => {
       expect(configured(`conversation-menu.${key}`), key).toBe(false);
     }
 
-    for (const key of ["tray_needs_you", "today_failed_n", "start_cause_", "handoff_wake_"]) {
+    for (const key of ["today_failed_n", "start_cause_", "handoff_wake_"]) {
       expect(configured(`assistant-tasks.${key}`), key).toBe(true);
     }
     for (const key of ["plan_start", "plan_waiting", "today_title", "workspace", "perm_default", "dispatch_reason_first", "review_title"]) {

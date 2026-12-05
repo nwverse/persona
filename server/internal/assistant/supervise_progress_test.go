@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	taskprojection "github.com/nwverse/persona/server/internal/assistant/task/projection"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -377,26 +378,39 @@ func TestNoProgressTaskBindingPrecedesObservation(t *testing.T) {
 	}
 }
 
-func TestNoProgressPostPRWindowBoundary(t *testing.T) {
-	base := time.Date(2026, 11, 17, 10, 0, 0, 0, time.UTC)
-	task := Todo{ID: "t", PRURL: "https://github.com/o/r/pull/123",
-		PRStatus:    &TodoPRStatus{URL: "https://github.com/o/r/pull/123", State: "open"},
-		Supervision: &Supervision{Supervisor: "main", ExpectMinutes: 10}}
-	s := withKnowledge(&Service{})
-	var c proto.Session
-	for i := 0; i <= 9; i++ {
-		c = spinning(base, i, pollActivity(i))
-		if g, ok := s.noProgressSignal(task, c, base.Add(time.Duration(i)*time.Minute)); ok {
-			t.Fatalf("minute %d: raised before 10 minutes: %+v", i, g)
-		}
-	}
-	if g, ok := s.noProgressSignal(task, c, base.Add(10*time.Minute-time.Second)); ok {
-		t.Fatalf("9m59s raised early: %+v", g)
-	}
-	if g, ok := s.noProgressSignal(task, c, base.Add(10*time.Minute)); !ok {
-		t.Fatal("10m did not raise")
-	} else if g.Minutes != 10 {
-		t.Fatalf("10m signal = %+v", g)
+// An open delivery PR shortens the no-progress window to the post-PR one (10 minutes, not a second earlier); a closed
+// or merged one is not a post-PR wait, and the ordinary 30-minute window still applies.
+func TestNoProgressPostPRWindow(t *testing.T) {
+	for _, tc := range []struct {
+		state      string
+		quiet      int // the last minute polled with no signal
+		window     time.Duration
+		earlyCheck bool
+	}{{"open", 9, 10 * time.Minute, true}, {"merged", 10, 30 * time.Minute, false}} {
+		t.Run(tc.state, func(t *testing.T) {
+			base := time.Date(2026, 11, 17, 10, 0, 0, 0, time.UTC)
+			task := Todo{ID: "t", PRURL: "https://github.com/o/r/pull/123",
+				PRStatus:    &TodoPRStatus{URL: "https://github.com/o/r/pull/123", State: tc.state},
+				Supervision: &Supervision{Supervisor: "main", ExpectMinutes: 10}}
+			s := withKnowledge(&Service{})
+			var c proto.Session
+			for i := 0; i <= tc.quiet; i++ {
+				c = spinning(base, i, pollActivity(i))
+				if g, ok := s.noProgressSignal(task, c, base.Add(time.Duration(i)*time.Minute)); ok {
+					t.Fatalf("minute %d: raised before the window: %+v", i, g)
+				}
+			}
+			if tc.earlyCheck {
+				if g, ok := s.noProgressSignal(task, c, base.Add(tc.window-time.Second)); ok {
+					t.Fatalf("a second before the window raised early: %+v", g)
+				}
+			}
+			if g, ok := s.noProgressSignal(task, c, base.Add(tc.window)); !ok {
+				t.Fatalf("%s did not raise", tc.window)
+			} else if g.Minutes != int(tc.window/time.Minute) {
+				t.Fatalf("%s signal = %+v", tc.window, g)
+			}
+		})
 	}
 }
 
@@ -424,27 +438,6 @@ func TestNoProgressPostPRDoesNotPenalizeActiveWork(t *testing.T) {
 				}
 			}
 		})
-	}
-}
-
-// A closed or merged delivery PR is not a post-PR wait: the ordinary no-progress window still applies.
-func TestNoProgressPostPRWindowRequiresOpenPR(t *testing.T) {
-	base := time.Date(2026, 11, 17, 10, 0, 0, 0, time.UTC)
-	task := Todo{ID: "t", PRURL: "https://github.com/o/r/pull/123",
-		PRStatus:    &TodoPRStatus{URL: "https://github.com/o/r/pull/123", State: "merged"},
-		Supervision: &Supervision{Supervisor: "main", ExpectMinutes: 10}}
-	s := withKnowledge(&Service{})
-	var c proto.Session
-	for i := 0; i <= 10; i++ {
-		c = spinning(base, i, pollActivity(i))
-		if g, ok := s.noProgressSignal(task, c, base.Add(time.Duration(i)*time.Minute)); ok {
-			t.Fatalf("minute %d: terminal PR used the post-PR window: %+v", i, g)
-		}
-	}
-	if g, ok := s.noProgressSignal(task, c, base.Add(30*time.Minute)); !ok {
-		t.Fatal("terminal PR polling did not use the ordinary 30-minute window")
-	} else if g.Minutes != 30 {
-		t.Fatalf("terminal PR signal = %+v", g)
 	}
 }
 
@@ -676,7 +669,7 @@ func TestNoProgressTracksBackgroundWorkflowAndSubagentProgress(t *testing.T) {
 			Phase: "Scan", AgentsStarted: 1, StartedAt: base, UpdatedAt: base,
 		}}
 		s.observeProgress(stalled, base.Add(31*time.Minute))
-		if aliveBackgroundWork(stalled, base.Add(31*time.Minute)) {
+		if taskprojection.AliveBackgroundWork(stalled, base.Add(31*time.Minute)) {
 			t.Fatal("WorkflowStalled counted as alive background work")
 		}
 		if got := s.lastProgressAt("box", "s1"); !got.IsZero() {
@@ -700,28 +693,4 @@ func TestNoProgressTracksBackgroundWorkflowAndSubagentProgress(t *testing.T) {
 		}
 	})
 
-	t.Run("waiting or stalled background shell is not alive work", func(t *testing.T) {
-		waiting := proto.Session{
-			State: proto.StateWorking, BackgroundWorking: true, BackgroundWaiting: true,
-			Background: []proto.BackgroundTask{{ID: "b1", Kind: "shell", StartedAt: base}},
-		}
-		if aliveBackgroundWork(waiting, base.Add(time.Hour)) {
-			t.Fatal("waiting background shell counted as alive work")
-		}
-		hung := proto.Session{
-			State: proto.StateWorking, BackgroundWorking: true,
-			BackgroundStalledSince: proto.UnixTime32Of(base),
-			Background:             []proto.BackgroundTask{{ID: "b1", Kind: "shell", StartedAt: base}},
-		}
-		if aliveBackgroundWork(hung, base.Add(time.Hour)) {
-			t.Fatal("stalled background shell counted as alive work")
-		}
-		active := proto.Session{
-			State: proto.StateWorking, BackgroundWorking: true,
-			Background: []proto.BackgroundTask{{ID: "b1", Kind: "shell", StartedAt: base}},
-		}
-		if !aliveBackgroundWork(active, base.Add(time.Hour)) {
-			t.Fatal("active non-waiting background shell did not count as alive work")
-		}
-	})
 }

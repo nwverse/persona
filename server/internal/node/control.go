@@ -290,10 +290,12 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 			}
 			instructionChannel = "claude"
 		default:
-			previous, _ := n.state.get(resume)
-			prompt, err = taskResumeFallback(ctx, prompt, execution.TaskInstructions, resume != "", previous.TaskInstructionChannel)
-			if err != nil {
-				return nil, err
+			if clearingSession(ctx) == nil {
+				previous, _ := n.state.get(resume)
+				prompt, err = taskResumeFallback(ctx, prompt, execution.TaskInstructions, resume != "", previous.TaskInstructionChannel)
+				if err != nil {
+					return nil, err
+				}
 			}
 		}
 	}
@@ -362,6 +364,9 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 			return nil, err
 		}
 		profile = []string{execution.ConfigDir}
+	}
+	if err := n.claudeStartSignInRefusal(ctx, launcher, execution); err != nil {
+		return nil, err
 	}
 	// Persona's hooks: a plugin, or in --settings for a claude that loads none (hooksplugin.go).
 	settings, hooks := n.claudeStartSettings(ctx, launcher, "claude", cwd, profile...)
@@ -445,6 +450,7 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 		st.PendingSwitch = prev.PendingSwitch
 		st.EngineHistory = prev.EngineHistory   // the conversation's earlier stretches (engine_switch.go)
 		st.PendingHandoff = prev.PendingHandoff // a handoff still waiting for a message to go in front of (send.go)
+		st.FreshFork = prev.FreshFork           // a branch stays one until it has run (forkStarted), a failed start included
 	}
 	if legs, ok := engineHistoryOf(ctx); ok { // a switch from the other engine starts this one (engine_switch.go)
 		st.EngineHistory = legs
@@ -667,15 +673,36 @@ func (n *Node) startTabFailed(ctx context.Context, launch host.Launcher, created
 		whole := stalledScreen(shown)
 		return keep(refusal(proto.CodeAgentStartStalled, fmt.Sprintf("%v\n%s", err, whole), map[string]any{"screen": whole}))
 	case errors.As(err, &rejected):
-		n.closeNewTab(ctx, launch, created, ws)
+		n.closeFailedStartTab(ctx, launch, created, ws, id)
 		return refusal(proto.CodeStartLineRejected, fmt.Sprintf("%v, twice; the tab is closed\n%s", err, tail),
 			map[string]any{"line": rejected.line, "screen": tail})
 	}
-	n.closeNewTab(ctx, launch, created, ws)
+	n.closeFailedStartTab(ctx, launch, created, ws, id)
 	if rpcCode(err) != "" { // the tab's shell said why (shellmiss.go): its tail would only repeat the command
 		return err
 	}
 	return fmt.Errorf("%w\n%s", err, tail)
+}
+
+// closeFailedStartTab closes the fresh tab created for a failed start. When a
+// fresh backend workspace launch is active and the tab is positively confirmed
+// closed (never for an adopted pane or a pinned resume), it releases the
+// workspace launch receipt so the next retry does not deadlock on
+// task_workspace_operation_unknown.
+func (n *Node) closeFailedStartTab(ctx context.Context, launch host.Launcher, created *host.Created, ws, id string) bool {
+	if b := backendLaunchFrom(ctx); b != nil && !b.pinned && b.executor.journal.Launch != nil {
+		if adoptedPane(ctx) != nil {
+			return false
+		}
+		closed := n.closeRejectedBackendTab(ctx, launch, created, ws)
+		if closed {
+			if err := b.clearConfirmedClosedLaunch(id); err != nil {
+				n.logf("backend workspace launch clear failed: %v", err)
+			}
+		}
+		return closed
+	}
+	return n.closeNewTab(ctx, launch, created, ws)
 }
 
 // stalledScreen is the last screen.DialogLines rows of a stalled start's pane, the blank rows under what it drew left

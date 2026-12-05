@@ -351,6 +351,7 @@ type Contributes struct {
 	Assistant              []AssistantItem            `json:"assistant,omitempty"`
 	McpServers             []MCPServerItem            `json:"mcp_servers,omitempty"`
 	McpTools               []MCPToolItem              `json:"mcp_tools,omitempty"`
+	PromptSections         []PromptSectionItem        `json:"prompt_sections,omitempty"`
 	UI                     []UIItem                   `json:"ui,omitempty"`
 	TrackKinds             []TrackKindItem            `json:"track_kinds,omitempty"`
 	AgentSources           []AgentSourceItem          `json:"agent_sources,omitempty"`
@@ -389,7 +390,7 @@ func (v *Contributes) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	declared := map[string]json.RawMessage{}
-	for _, key := range []string{"connectors", "voice", "transcription", "speech", "computer", "browser", "iphone", "quota", "usage", "providers", "model_channels", "api", "assistant", "mcp_servers", "mcp_tools", "ui", "track_kinds", "agent_sources", "channel", "events", "shortcuts", "skills", "prompts", "themes", "looks", "triage_templates", "agent_filters", "tunnels", "routine_facts", "schedules", "notification_categories", "inbox_scopes", "error_reports", "auth_relay", "secret_providers", "repository_providers", "text_lookup", "memory_sources", "disk_offload", "web_shells", "cloud_hosts", "code_intelligence", "messaging"} {
+	for _, key := range []string{"connectors", "voice", "transcription", "speech", "computer", "browser", "iphone", "quota", "usage", "providers", "model_channels", "api", "assistant", "mcp_servers", "mcp_tools", "prompt_sections", "ui", "track_kinds", "agent_sources", "channel", "events", "shortcuts", "skills", "prompts", "themes", "looks", "triage_templates", "agent_filters", "tunnels", "routine_facts", "schedules", "notification_categories", "inbox_scopes", "error_reports", "auth_relay", "secret_providers", "repository_providers", "text_lookup", "memory_sources", "disk_offload", "web_shells", "cloud_hosts", "code_intelligence", "messaging"} {
 		if value, ok := extra[key]; ok {
 			declared[key] = value
 			delete(extra, key)
@@ -421,7 +422,7 @@ func (v Contributes) MarshalJSON() ([]byte, error) {
 	}
 	for key, value := range v.AdditionalProperties {
 		switch key {
-		case "connectors", "voice", "transcription", "speech", "computer", "browser", "iphone", "quota", "usage", "providers", "model_channels", "api", "assistant", "mcp_servers", "mcp_tools", "ui", "track_kinds", "agent_sources", "channel", "events", "shortcuts", "skills", "prompts", "themes", "looks", "triage_templates", "agent_filters", "tunnels", "routine_facts", "schedules", "notification_categories", "inbox_scopes", "error_reports", "auth_relay", "secret_providers", "repository_providers", "text_lookup", "memory_sources", "disk_offload", "web_shells", "cloud_hosts", "code_intelligence", "messaging":
+		case "connectors", "voice", "transcription", "speech", "computer", "browser", "iphone", "quota", "usage", "providers", "model_channels", "api", "assistant", "mcp_servers", "mcp_tools", "prompt_sections", "ui", "track_kinds", "agent_sources", "channel", "events", "shortcuts", "skills", "prompts", "themes", "looks", "triage_templates", "agent_filters", "tunnels", "routine_facts", "schedules", "notification_categories", "inbox_scopes", "error_reports", "auth_relay", "secret_providers", "repository_providers", "text_lookup", "memory_sources", "disk_offload", "web_shells", "cloud_hosts", "code_intelligence", "messaging":
 			continue
 		}
 		fields[key] = value
@@ -1294,6 +1295,26 @@ type MCPToolItem struct {
 	Agents bool `json:"agents,omitempty"`
 }
 
+// PromptSectionContributionID: identifies one prompt section within its extension.
+type PromptSectionContributionID string
+
+// String returns the ID as it is on the wire.
+func (v PromptSectionContributionID) String() string { return string(v) }
+
+// PromptSectionItem: A section of the assistant's instructions, static Markdown in one package file per language
+// (docs/extensions/extensions.md "Assistant prompt sections (`prompt_sections`, #13401)"). At most 3 per extension;
+// the manifest and its files are checked at install, and rendering into the assistant's instructions comes in a
+// following #13401 PR.
+type PromptSectionItem struct {
+	ID PromptSectionContributionID `json:"id"`
+	// The section's .md file in the package by language (zh-Hans, en, ja); zh-Hans or en is required. Each file is a
+	// regular UTF-8 file inside the package and at most 6 KB.
+	Files map[string]string `json:"files"`
+	// Tools of this extension's mcp_tools the section is about: the section is included only while all of them are
+	// switched on. Every name must be one of this manifest's mcp_tools.
+	Tools []MCPToolName `json:"tools,omitempty"`
+}
+
 // UIItem: A place in the apps the extension draws (docs "UI slots").
 type UIItem struct {
 	ID        string `json:"id"`
@@ -1356,6 +1377,15 @@ type WebBundle struct {
 	Files []WebBundleFile `json:"files"`
 	// Privileged only. Exact extension action names that the page may request.
 	AllowedActions []string `json:"allowed_actions,omitempty"`
+	// Privileged only. Optional confirmation requirements keyed by allowed action name.
+	ActionMetadata map[string]WebBundleActionMetadata `json:"action_metadata,omitempty"`
+}
+
+type WebBundleActionMetadata struct {
+	// Persona asks the user for confirmation before invoking the action.
+	Confirm bool `json:"confirm,omitempty"`
+	// Persona asks for destructive confirmation before invoking the action.
+	Destructive bool `json:"destructive,omitempty"`
 }
 
 type WebBundleFile struct {
@@ -2243,6 +2273,10 @@ type ExtensionNotification struct {
 	UI        string         `json:"ui,omitempty"`
 	State     string         `json:"state,omitempty"`
 	Actions   []NotifyAction `json:"actions,omitempty"`
+	// The extension's notification category id (one of its manifest notification_categories), when the alert named one
+	// (#13402). Older hubs omit it and older apps ignore it. Declared after actions so the generated positional
+	// constructors keep the historical (extension, ui, state, actions) parameter order.
+	Category NotificationCategoryID `json:"category,omitempty"`
 }
 
 // Tone: A role color the app picks, never one of the extension's own. An unknown tone draws as neutral.
@@ -10059,6 +10093,26 @@ type RoutineFactsResult struct {
 	Sections []RoutineReportSection `json:"sections,omitempty"`
 }
 
+type ScheduleRunParams struct {
+	Contribution ScheduleContributionID `json:"contribution"`
+	// The occurrence's opaque identity, for example 20261204T070000Z-3fa9c1. A durable job's retry repeats the same run
+	// id with a higher attempt.
+	Run string `json:"run"`
+	// The occurrence's due time as RFC 3339.
+	Due time.Time `json:"due"`
+	// 1 for the first dispatch; a durable retry uses 2 or 3.
+	Attempt int `json:"attempt"`
+	// The owner's language for any words the run produces.
+	Language string `json:"language"`
+	// The owner's IANA time zone, for example Asia/Shanghai.
+	TimeZone string `json:"time_zone"`
+}
+
+// ScheduleRunResult: reserved for later additive fields. A successful run returns an empty object; a failed run
+// returns a JSON-RPC error with a code instead.
+type ScheduleRunResult struct {
+}
+
 // InboxScopeLocalID: A provider's own id of one of its scopes.
 type InboxScopeLocalID string
 
@@ -10853,8 +10907,10 @@ var newDef = map[string]func() any{
 	"AssistantItem":                  func() any { return new(AssistantItem) },
 	"MCPServerItem":                  func() any { return new(MCPServerItem) },
 	"MCPToolItem":                    func() any { return new(MCPToolItem) },
+	"PromptSectionItem":              func() any { return new(PromptSectionItem) },
 	"UIItem":                         func() any { return new(UIItem) },
 	"WebBundle":                      func() any { return new(WebBundle) },
+	"WebBundleActionMetadata":        func() any { return new(WebBundleActionMetadata) },
 	"WebBundleFile":                  func() any { return new(WebBundleFile) },
 	"UIGroup":                        func() any { return new(UIGroup) },
 	"AgentSourceItem":                func() any { return new(AgentSourceItem) },
@@ -11438,6 +11494,8 @@ var newDef = map[string]func() any{
 	"RoutineFactsParams":             func() any { return new(RoutineFactsParams) },
 	"RoutineReportSection":           func() any { return new(RoutineReportSection) },
 	"RoutineFactsResult":             func() any { return new(RoutineFactsResult) },
+	"ScheduleRunParams":              func() any { return new(ScheduleRunParams) },
+	"ScheduleRunResult":              func() any { return new(ScheduleRunResult) },
 	"InboxScopeListParams":           func() any { return new(InboxScopeListParams) },
 	"InboxScopeSession":              func() any { return new(InboxScopeSession) },
 	"InboxScope":                     func() any { return new(InboxScope) },
@@ -11589,6 +11647,7 @@ var Calls = map[string]Call{
 	"code_intel.hover":                {Name: "code_intel.hover", From: "hub", Params: "CodeIntelPositionParams", Result: "CodeIntelHoverResult"},
 	"code_intel.symbols":              {Name: "code_intel.symbols", From: "hub", Params: "CodeIntelFileParams", Result: "CodeIntelSymbolsResult"},
 	"routine_facts.collect":           {Name: "routine_facts.collect", From: "hub", Params: "RoutineFactsParams", Result: "RoutineFactsResult"},
+	"schedule.run":                    {Name: "schedule.run", From: "hub", Params: "ScheduleRunParams", Result: "ScheduleRunResult"},
 	"inbox_scope.list":                {Name: "inbox_scope.list", From: "hub", Params: "InboxScopeListParams", Result: "InboxScopeListResult"},
 	"inbox_scope.channels":            {Name: "inbox_scope.channels", From: "hub", Params: "InboxScopeChannelsParams", Result: "InboxScopeChannelsResult"},
 	"mcp_tools.call":                  {Name: "mcp_tools.call", From: "hub", Params: "MCPToolCallParams", Result: "MCPToolCallResult"},

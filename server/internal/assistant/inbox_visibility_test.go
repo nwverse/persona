@@ -166,6 +166,7 @@ func TestInboxVisibilityQuarantineReleasesQueuedAndHandling(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			h := agentHub(t)
+			h.enableTwin()
 			it := actionItem("lark:synthetic-private:1", time.Now())
 			it.Source = "lark"
 			it.Lark.FeedID = "synthetic-private"
@@ -197,6 +198,7 @@ func TestInboxVisibilityQuarantineReleasesQueuedAndHandling(t *testing.T) {
 
 func TestInboxVisibilityQueuePassQuarantinesWithoutHandPass(t *testing.T) {
 	h := agentHub(t)
+	h.enableTwin()
 	h.setConfig(func(c *assistantwire.InboxConfig) { c.Visibility = visibilityTestConfig() })
 	h.inbox.cfgMu.Lock()
 	h.inbox.cfg = assistantwire.InboxConfig{}
@@ -414,53 +416,40 @@ func TestInboxVisibilityHandedSuggestionUsesFreshConfig(t *testing.T) {
 	}
 }
 
-func TestInboxVisibilityHandedAgentUsesFreshConfig(t *testing.T) {
-	h := agentHub(t)
-	h.setConfig(func(c *assistantwire.InboxConfig) {
-		c.Agent.Enabled = true
-		c.Visibility = visibilityTestConfig()
-	})
-	h.inbox.cfgMu.Lock()
-	h.inbox.cfg = assistantwire.InboxConfig{}
-	h.inbox.cfgAt = time.Now()
-	h.inbox.cfgMu.Unlock()
-	it := disabledTwinItem(h, "visibility-handed-agent", HandlingDone, AgentSkipped, "parent-session")
-	it.Source = "lark"
-	it.Lark = &InboxLark{FeedID: "synthetic-private", IsGroup: true}
-	g := &InboxSuggestion{Version: 1, Kind: SuggestAgent, Text: "Inspect the synthetic private request", At: time.Now(), MachineID: "server"}
-	if _, err := h.confirmHandedAgent(context.Background(), it, g, g.Text, false, SessionRef{MachineID: "server", SessionID: "handoff-session"}, "Synthetic"); err == nil {
-		t.Fatal("handed-off Agent bypassed fresh visibility")
-	}
-	h.f.mu.Lock()
-	starts := len(h.f.starts)
-	h.f.mu.Unlock()
-	if starts != 0 {
-		t.Fatalf("newly excluded handed-off Agent started %d sessions", starts)
-	}
-}
-
+// An Agent for an Inbox item, handed off or started as usual, reads the visibility exclusion afresh: a newly excluded
+// item starts no session.
 func TestInboxVisibilityAgentUsesFreshConfig(t *testing.T) {
-	h := agentHub(t)
-	h.setConfig(func(c *assistantwire.InboxConfig) {
-		c.Agent.Enabled = true
-		c.Visibility = visibilityTestConfig()
-	})
-	h.inbox.cfgMu.Lock()
-	h.inbox.cfg = assistantwire.InboxConfig{}
-	h.inbox.cfgAt = time.Now()
-	h.inbox.cfgMu.Unlock()
-	it := disabledTwinItem(h, "visibility-normal-agent", HandlingDone, AgentSkipped, "parent-session")
-	it.Source = "lark"
-	it.Lark = &InboxLark{FeedID: "synthetic-private", IsGroup: true}
-	g := &InboxSuggestion{Version: 1, Kind: SuggestAgent, Text: "Inspect the synthetic private request", At: time.Now(), MachineID: "server"}
-	if _, err := h.confirmAgent(context.Background(), it, g, g.Text, false); err == nil {
-		t.Fatal("normal Agent admission ignored the fresh visibility exclusion")
-	}
-	h.f.mu.Lock()
-	starts := len(h.f.starts)
-	h.f.mu.Unlock()
-	if starts != 0 {
-		t.Fatalf("newly excluded normal Agent started %d sessions", starts)
+	for _, handed := range []bool{true, false} {
+		t.Run(map[bool]string{true: "handed off", false: "normal"}[handed], func(t *testing.T) {
+			h := agentHub(t)
+			h.setConfig(func(c *assistantwire.InboxConfig) {
+				c.Agent.Enabled = true
+				c.Visibility = visibilityTestConfig()
+			})
+			h.inbox.cfgMu.Lock()
+			h.inbox.cfg = assistantwire.InboxConfig{}
+			h.inbox.cfgAt = time.Now()
+			h.inbox.cfgMu.Unlock()
+			it := disabledTwinItem(h, "visibility-agent", HandlingDone, AgentSkipped, "parent-session")
+			it.Source = "lark"
+			it.Lark = &InboxLark{FeedID: "synthetic-private", IsGroup: true}
+			g := &InboxSuggestion{Version: 1, Kind: SuggestAgent, Text: "Inspect the synthetic private request", At: time.Now(), MachineID: "server"}
+			var err error
+			if handed {
+				_, err = h.confirmHandedAgent(context.Background(), it, g, g.Text, false, SessionRef{MachineID: "server", SessionID: "handoff-session"}, "Synthetic")
+			} else {
+				_, err = h.confirmAgent(context.Background(), it, g, g.Text, false)
+			}
+			if err == nil {
+				t.Fatal("the Agent bypassed fresh visibility")
+			}
+			h.f.mu.Lock()
+			starts := len(h.f.starts)
+			h.f.mu.Unlock()
+			if starts != 0 {
+				t.Fatalf("newly excluded Agent started %d sessions", starts)
+			}
+		})
 	}
 }
 
@@ -864,6 +853,7 @@ func TestInboxVisibilityRechecksEachQueuedAgentStart(t *testing.T) {
 	for _, excludeSecond := range []bool{false, true} {
 		t.Run(map[bool]string{false: "unchanged policy allows both", true: "changed policy vetoes the later job"}[excludeSecond], func(t *testing.T) {
 			h := agentHub(t)
+			h.enableTwin()
 			now := time.Now()
 			first := actionItem("lark:synthetic-group:first", now)
 			first.Source = "lark"

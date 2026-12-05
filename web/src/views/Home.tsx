@@ -110,8 +110,8 @@ export function Home({ onToggleSidebar }: { onToggleSidebar: () => void }) {
         <span className="flex-1" />
         <a
           data-overview-notifications-link
-          href={href({ name: "notifications" })}
-          onClick={(e) => onLinkClick(e, { name: "notifications" })}
+          href={href({ name: "inbox", view: "history" })}
+          onClick={(e) => onLinkClick(e, { name: "inbox", view: "history" })}
           className="inline-flex h-8 items-center gap-1.5 rounded-control bg-field px-2.5 text-label font-medium text-ink-2 transition-colors hover:bg-hover hover:text-ink"
         >
           <Icon name="bell" size={14} stroke={2.1} className="shrink-0" />
@@ -126,7 +126,7 @@ export function Home({ onToggleSidebar }: { onToggleSidebar: () => void }) {
             <div className="flex min-w-0 flex-col gap-10 lg:col-span-3">
               {decisionTodos.length > 0 && (
                 <section data-overview-needs-you>
-                  <Rule title={t("assistant-tasks.tray_needs_you")} count={decisionTodos.length} tone="text-status-needs-ink" link={{ to: { name: "todos" }, label: t("overview-morning.follow_all") }} />
+                  <Rule title={t("lib-state-labels.needs_you")} count={decisionTodos.length} tone="text-status-needs-ink" link={{ to: { name: "todos" }, label: t("overview-morning.follow_all") }} />
                   <div className="flex flex-col gap-1.5">
                     <Suspense fallback={null}>
                       <OverviewNeedsYouDecisions todos={decisionTodos} />

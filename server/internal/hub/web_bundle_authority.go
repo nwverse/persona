@@ -3,10 +3,13 @@ package hub
 import (
 	"context"
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
+	"strings"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -34,14 +37,50 @@ func webBundleOwnerProofOf(ctx context.Context) string {
 	return proof
 }
 
+func (h *Hub) isWebBundleOwnerRoute(r *http.Request) bool {
+	if h.apiMux == nil || !strings.Contains(r.URL.Path, "/web-bundles/") {
+		return false
+	}
+	_, pattern := h.apiMux.Handler(r)
+	return extwire.WebBundleRoute(pattern) != ""
+}
+
+func refuseWebBundleOwner(w http.ResponseWriter) {
+	writeErrCode(w, http.StatusForbidden, extwire.CodeWebBundleOwner, i18n.Err("web-bundle.owner_required"))
+}
+
+func (h *Hub) admitWebBundleOwner(r *http.Request) (devicewire.Caller, error) {
+	p, authenticated := r.Context().Value(principalKey{}).(principal)
+	tok, bearer := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+	issuer := h.hubID()
+	if !authenticated || p.Role != roleFull || !bearer || tok == "" || issuer == "" || h.isMember() {
+		return devicewire.Caller{}, db.ErrOwnerAdmission
+	}
+	var hash string
+	switch {
+	case p.registeredDevice && p.ID != "":
+		hash = hashToken(tok)
+	case p.ID == "" && h.cfg.Token != "" && subtle.ConstantTimeCompare([]byte(tok), []byte(h.cfg.Token)) == 1:
+		// The Hub token has no device ID. Its rights depend on enrollment at the Hub.
+	default:
+		return devicewire.Caller{}, db.ErrOwnerAdmission
+	}
+	s, err := h.webBundleLedger()
+	if err != nil {
+		return devicewire.Caller{}, err
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+	return s.AdmitWebBundleOwner(ctx, issuer, devicewire.CredentialID(p.ID), hash)
+}
+
 func (h *Hub) relayWebBundleOwner(w http.ResponseWriter, r *http.Request, op extwire.WebBundleOperation) {
-	r = h.captureOwnerAnswer(r)
-	ctx := r.Context()
-	caller := devicewire.CallerOf(ctx)
-	if !devicewire.IsOwnerAnswer(ctx) || caller.Kind != devicewire.CallerKindDevice || caller.OwnerSubject == "" || caller.BindingRevision <= 0 {
-		writeErrCode(w, http.StatusForbidden, extwire.CodeWebBundleOwner, i18n.Err("web-bundle.owner_required"))
+	caller, err := h.admitWebBundleOwner(r)
+	if err != nil {
+		refuseWebBundleOwner(w)
 		return
 	}
+	ctx := r.Context()
 	manager, ok := h.owner(w, r, h.byRequest)
 	if !ok {
 		return
@@ -49,7 +88,7 @@ func (h *Hub) relayWebBundleOwner(w http.ResponseWriter, r *http.Request, op ext
 	a := webBundleOwnerAdmission{caller: caller, op: op, ref: extwire.PageSnapshotRef{
 		Owner: caller.OwnerSubject, Manager: manager, ExtensionID: wireids.ExtensionID(r.PathValue("id")), PageID: extwire.WebBundlePageID(r.PathValue("page")),
 	}}
-	if !a.ref.Valid() || r.URL.Query().Has("reviewer_session_id") || op != extwire.WebBundleQuery && !readWebBundleIntent(w, r, &a.intent) {
+	if !a.ref.Valid() || r.URL.Query().Has("reviewer_session_id") || !admitWebBundleRequest(w, r, &a) {
 		writeErr(w, http.StatusBadRequest, i18n.Err("web-bundle.invalid_request"))
 		return
 	}
@@ -57,6 +96,18 @@ func (h *Hub) relayWebBundleOwner(w http.ResponseWriter, r *http.Request, op ext
 	h.ext.webBundleOwnerProofs.Store(proof, a)
 	defer h.ext.webBundleOwnerProofs.Delete(proof)
 	h.relayTo(w, r.WithContext(context.WithValue(ctx, webBundleOwnerProofKey{}, proof)), false, manager)
+}
+
+func admitWebBundleRequest(w http.ResponseWriter, r *http.Request, a *webBundleOwnerAdmission) bool {
+	switch a.op {
+	case extwire.WebBundleQuery, extwire.WebBundleInvoke:
+		return true
+	case extwire.WebBundleServe:
+		a.intent.Digest = extwire.PageDigest(r.URL.Query().Get("digest"))
+		return a.intent.Digest.Valid()
+	default:
+		return readWebBundleIntent(w, r, &a.intent)
+	}
 }
 
 func readWebBundleIntent(w http.ResponseWriter, r *http.Request, intent *extwire.WebBundleIntent) bool {
@@ -73,6 +124,7 @@ func readWebBundleIntent(w http.ResponseWriter, r *http.Request, intent *extwire
 }
 
 type webBundleLedger interface {
+	AdmitWebBundleOwner(context.Context, string, devicewire.CredentialID, string) (devicewire.Caller, error)
 	PruneWebBundleInstallation(context.Context, string, extwire.WebBundleInstallation) ([]extwire.WebBundleGrantID, error)
 	WebBundleOwnerCommand(context.Context, devicewire.Caller, extwire.PageSnapshotRef, *extwire.PageSnapshot, extwire.WebBundleOperation, extwire.WebBundleIntent, wireids.MachineID) (extwire.WebBundleOwnerReply, extwire.WebBundleGrantID, error)
 	FinishWebBundleReview(context.Context, extwire.WebBundleReviewCompletion) error
@@ -126,7 +178,7 @@ func webBundleBusError(err error) error {
 func (h *Hub) busWebBundleOwner(ctx context.Context, c *busConn, p extwire.WebBundleOwnerCommand) (extwire.WebBundleOwnerReply, error) {
 	manager := c.managerID()
 	v, ok := h.ext.webBundleOwnerProofs.Load(p.Proof)
-	if !ok || v.(webBundleOwnerAdmission).ref.Manager != manager || !h.ext.webBundleOwnerProofs.CompareAndDelete(p.Proof, v) {
+	if h.isMember() || !ok || v.(webBundleOwnerAdmission).ref.Manager != manager || !h.ext.webBundleOwnerProofs.CompareAndDelete(p.Proof, v) {
 		return extwire.WebBundleOwnerReply{}, webBundleBusError(db.ErrOwnerAdmission)
 	}
 	a := v.(webBundleOwnerAdmission)
@@ -168,7 +220,7 @@ func (h *Hub) busWebBundleFinish(ctx context.Context, c *busConn, p extwire.WebB
 }
 
 func (h *Hub) busWebBundleUse(ctx context.Context, c *busConn, p extwire.WebBundleUse) (buswire.None, error) {
-	if c.managerID() != p.Identity.Manager {
+	if h.isMember() || c.managerID() != p.Identity.Manager {
 		return buswire.None{}, webBundleBusError(db.ErrOwnerAdmission)
 	}
 	s, err := h.webBundleLedger()
@@ -180,6 +232,10 @@ func (h *Hub) busWebBundleUse(ctx context.Context, c *busConn, p extwire.WebBund
 
 func (h *Hub) webBundleGrantRevoked(manager string, grant extwire.WebBundleGrantID) {
 	if grant != "" {
-		_ = h.notifyBus(manager, extwire.EventWebBundleGrantRevoked, grant)
+		event := extwire.WebBundleRevokedEvent{Type: extwire.EventWebBundleGrantRevoked, Manager: manager, GrantID: grant}
+		topic := string(event.Type)
+		_ = h.notifyBus(manager, topic, grant)
+		raw, _ := json.Marshal(event)
+		h.broadcastRaw(topic, raw)
 	}
 }
