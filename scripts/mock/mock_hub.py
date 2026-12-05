@@ -612,6 +612,20 @@ def machine_metrics(mid, span, step):
 # names no launcher), the NAS is offline (its monitoring stops 3 hours ago, and so does its usage).
 MOCK_TOKENS = os.environ.get("MOCK_TOKENS", "")
 MOCK_BUSY_TODAY = os.environ.get("MOCK_BUSY_TODAY") == "1"
+# MOCK_PACE=none: GET /api/v1/usage/hours without `pace`, as a hub from before #21788 answers (the Resources tile then shows
+# today's tokens alone). MOCK_USAGE_HOUR=<0-23>: the token usage routes answer as if it were half past that hour today,
+# so shots of today's curve and pace look the same whenever they are taken.
+MOCK_PACE = os.environ.get("MOCK_PACE", "")
+MOCK_USAGE_HOUR = os.environ.get("MOCK_USAGE_HOUR", "")
+
+
+def usage_now():
+    """Now for the token usage routes: the real time, or half past MOCK_USAGE_HOUR today."""
+    now = time.time()
+    if not MOCK_USAGE_HOUR.isdigit():
+        return now
+    lt = time.localtime(now)
+    return time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, min(23, int(MOCK_USAGE_HOUR)), 30, 0, 0, 0, -1))
 USAGE_MIX = {  # machine: [(model, launcher, share)]
     "server": [("claude-opus-5-5", "claude", 0.62), ("gpt-5.5", "codex", 0.3), ("claude-haiku-5-5", "claude", 0.08)],
     "macbook": [("claude-opus-5-5", "claude", 0.7), ("claude-sonnet-5-5", "sonnetcc", 0.3)],
@@ -717,7 +731,7 @@ def usage_history_day(day, part=1.0):
 def usage_history_days(n):
     """GET /api/v1/usage/days (#9480): the last n days in the mock's zone, oldest first, the last today (so far)."""
     import datetime
-    now = time.localtime()
+    now = time.localtime(usage_now())
     today = datetime.date(now.tm_year, now.tm_mon, now.tm_mday)
     part = (now.tm_hour * 3600 + now.tm_min * 60) / 86400
     days = []
@@ -731,7 +745,7 @@ def usage_history_hours(n):
     """GET /api/v1/usage/hours (#9480): the last n days by the hour, each machine's share, the total."""
     import datetime
     import math
-    now = time.time()
+    now = usage_now()
     lt = time.localtime(now)
     midnight = time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, 0, 0, 0, 0, 0, -1)) - (n - 1) * 86400
     hours, total = [], {"in": 0, "cache_write": 0, "cache_read": 0, "out": 0, "req": 0}
@@ -755,7 +769,7 @@ def usage_history_hours(n):
     agents = [{"agent": a, **{k: int(v * f) for k, v in total.items()}}
               for a, f in (("claude", 0.62), ("codex", 0.21), ("opencode", 0.08), ("pi", 0.05), ("", 0.04))]
     return {"zone": time.strftime("%Z") or "UTC", "hours": hours, "machines": machines, "agents": agents, "total": total,
-            "stored": True, **({"pace": pace} if (pace := usage_pace(now)) else {})}
+            "stored": True, **({"pace": pace} if MOCK_PACE != "none" and (pace := usage_pace(now)) else {})}
 
 
 def usage_history_hour(t):
@@ -815,7 +829,7 @@ MOCK_PROJECTS = [  # key, kind, group, name, host, share of a day, computers
 def mock_project_days():
     """The last 7 days (oldest first) of the calendar: (date, tokens), today so far."""
     import datetime
-    now = time.localtime()
+    now = time.localtime(usage_now())
     today = datetime.date(now.tm_year, now.tm_mon, now.tm_mday)
     part = (now.tm_hour * 3600 + now.tm_min * 60) / 86400
     return [(today - datetime.timedelta(days=i), usage_history_day(today - datetime.timedelta(days=i), part if i == 0 else 1.0))
@@ -25061,6 +25075,8 @@ PLUGINS = {
 import volc_mock  # noqa: E402  MOCK_VOLC: the built-in Volcengine speech extension (docs/extensions/volcengine-speech.md)
 if volc_mock.ENABLED:
     PLUGINS[volc_mock.EXT] = volc_mock.plugin(_RUNS)
+    if os.environ.get("MOCK_VOICE") == "setup" and "voice" in PLUGINS:  # no realtime service yet: the calls offer shows (#23457)
+        PLUGINS["voice"].update(status="needs_setup", needs_setup=["实时语音服务的地址和 Key"])
 PLUGINS["example-gateway"] = {
     "id": "example-gateway", "name": "Example 网关面板", "kind": "ui", "status": "running", "version": "1.0.0", "source": "installed",
     "enabled": True, "description": "在启动器页上显示 Example 网关的余额、Key 和用量。", "contributes": {"ui": ["home", "panel", "usage", "today", "gpu", "notes"]},
@@ -25739,15 +25755,25 @@ def _widget_view(family):
 
 def speech_setup_route(handler, p, method, req):
     """MOCK_VOLC: the hub's speech setup (#23457) and its meetings button (volc_mock.py)."""
+    global VOICE_MODE
     pl = PLUGINS.get(volc_mock.EXT)
-    calls = any(x.get("kind") == "voice" and x.get("enabled") and x.get("status") == "running" for x in PLUGINS.values())
+    # The voice extension (voice_mock.py) takes calls unless MOCK_VOICE says it needs setting up or is off.
+    calls = VOICE_MODE not in ("setup", "off")
+    voice = {"enabled": calls}
     if p == "/api/v1/extensions/-/speech-setup/meetings" and method == "POST" and pl is not None:
         failed = volc_mock.setup_meetings(pl, ASSISTANT_CONFIG, str(req.get("key") or ""))
         if failed:
             handler.send_json({"error": failed[0], "code": failed[1]}, 400); return True
+    elif p == "/api/v1/extensions/-/speech-setup/calls" and method == "POST" and pl is not None:
+        failed = volc_mock.setup_calls(pl, voice, str(req.get("key") or ""))
+        if failed:
+            handler.send_json({"error": failed[0], "code": failed[1]}, 400); return True
+        VOICE_MODE, calls = "", True  # running on the Volcengine key now
+        if "voice" in PLUGINS:
+            PLUGINS["voice"].update(status="running", needs_setup=None)
     elif p != "/api/v1/extensions/-/speech-setup" or method != "GET":
         handler.send_json({"error": "not found", "code": "not_found"}, 404); return True
-    handler.send_json(volc_mock.speech_setup(pl, ASSISTANT_CONFIG, transcription_ready(), calls)); return True
+    handler.send_json(volc_mock.speech_setup(pl, ASSISTANT_CONFIG, transcription_ready(), calls, voice)); return True
 
 
 def system_route(handler, p, req):
