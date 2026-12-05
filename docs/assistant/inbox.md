@@ -1211,8 +1211,7 @@ The Notifications page (web `/notifications`, the iPhone sidebar's Notifications
 (in the app's language), a segmented switch where the Inbox's title was (web: the header, as the Scope menu's
 neighbour; iPhone: the title spot). History is what Persona told you, newest first: `notify_user` alerts, scheduled-task results
 (`GET /api/v1/assistant/notifications`, the hub's own handled / unhandled state, #22089), pushes push grading held back today (iPhone),
-and the cards and to-do decisions you already answered (`GET /api/v1/interactions/history` and the to-dos; on the iPhone since
-#23025). It serves everyone using the Inbox; the sidebar keeps only places
+and, on the web, the cards and to-do decisions you already answered. It serves everyone using the Inbox; the sidebar keeps only places
 where something needs you.
 
 - **One home per request**: a card or a decision still waiting for you is not in History. It is in Needs you (the action bar's tray,
@@ -1254,6 +1253,10 @@ where something needs you.
   the two ways out of the list; the row itself no longer jumps away (iPhone opens its drawer the same way, #23228). History has no handled / unhandled state of its own (the D8 decision): the Unhandled ·
   Handled · All filter, the Handled word and Mark handled / Reopen are gone from it, and nothing on the page counts. The hub keeps
   recording its own handled state for the records it already has (`docs/assistant/assistant.md`); stored records are not migrated.
+- **The keyboard walks the list (#23907)**: the arrow keys move between rows in the order the list draws them, across the
+  day headings and into a merged scheduled task's runs once they are open; neither end wraps. Enter opens the record
+  (a row is a button) and Esc closes its details and puts focus back on the row, so the arrows carry on from there. An
+  open menu or the phone's sheet takes Esc first, through the shared escape stack.
 - **Ways in**: the switch; web `/inbox?view=history` (`&focus=<id>` lands on a record), `/notifications` and `/notifications/<id>`, the
   Overview's and Scheduled Tasks' "Notification history" links, and ⌘K "Notifications", in the app's language (**Inbox › History**); iPhone a link
   to any of those addresses (`HubPage.inboxHistory`, not yet in `spec/fixtures/deep-links`: Android follows in its own issue). A push
