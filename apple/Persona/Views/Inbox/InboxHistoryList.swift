@@ -691,6 +691,7 @@ private struct InboxHistoryDecisionRow: View {
 /// A card's details (#23025): what it asked and how it ended; when exactly and where it was answered; each question
 /// with its answer; a permission's call as made under Original, folded, to copy.
 private struct InboxHistoryAnswerDetails: View {
+    @Environment(AppModel.self) private var model
     let answer: InboxHistoryAnswer
     /// Open at first, as the mockup draws it: the details are where a permission's call is read.
     @State private var rawOpen = true
@@ -700,6 +701,7 @@ private struct InboxHistoryAnswerDetails: View {
         InboxHistoryFacts(facts: [
             (String(localized: "When [History]"), answer.date.map { WhenText.exact($0) }),
             (String(localized: "Where [History]"), answer.viaText),
+            (String(localized: "From [History]"), from),
             (String(localized: "Outcome"), answer.isQuestion ? nil : answer.statusText),
         ])
         ForEach(Array(answer.pairs.enumerated()), id: \.offset) { _, pair in
@@ -754,6 +756,22 @@ private struct InboxHistoryAnswerDetails: View {
             }
             .accessibilityIdentifier("notifications.details.raw")
         }
+    }
+}
+
+extension InboxHistoryAnswerDetails {
+    /// Where the card came from, as the web's History names it: the main chat as Main Chat, else its session's title
+    /// (the app's, then the one the hub recorded), else its computer's name; nothing when none is known.
+    fileprivate var from: String? {
+        guard case .conversation(let machineID, let sessionID)? = answer.destination else { return nil }
+        let key = SessionKey(group: model.hub?.group ?? "", machineID: machineID, sessionID: sessionID)
+        if key == model.assistantMain { return String(localized: "Main Chat") }
+        let untitled: Set<String> = ["", "assistant", "Claude Code"]
+        for title in [model.session(key)?.title, answer.sessionTitle] {
+            if let t = title?.trimmingCharacters(in: .whitespacesAndNewlines), !untitled.contains(t) { return t }
+        }
+        let machine = model.machines.first { $0.id == machineID }?.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        return machine?.isEmpty == false ? machine : nil
     }
 }
 

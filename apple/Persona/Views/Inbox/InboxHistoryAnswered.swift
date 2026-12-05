@@ -39,6 +39,8 @@ nonisolated struct InboxHistoryAnswer: Identifiable, Equatable, Sendable {
     var raw: String?
     var via: Via?
     var destination: AssistantNotificationDestination?
+    /// Its session's title as the hub recorded it, for the details' From when the app has no better name.
+    var sessionTitle: String?
 
     var id: String { "ix:\(interactionID)" }
 }
@@ -80,7 +82,8 @@ nonisolated enum InboxHistoryAnswered {
                 pairs: pairs(ix, record.resolution),
                 raw: raw(ix),
                 via: via(record.answeredVia),
-                destination: destination(ix)
+                destination: destination(ix),
+                sessionTitle: ix.sessionTitle?.trimmingCharacters(in: .whitespacesAndNewlines)
             ))
         }
         return out
