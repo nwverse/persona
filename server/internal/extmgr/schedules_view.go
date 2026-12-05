@@ -149,11 +149,12 @@ func scheduleRuleView(item wire.ScheduleItem) extwire.ExtensionScheduleRule {
 }
 
 // scheduleLastRun projects the newest run for the owner view. An open occurrence whose lease is still live is shown
-// as a synthesized `running` record carrying the row's open occurrence identity, due, stamped start and attempt
-// (the spec's running shape; timing deltas are not fabricated for an in-flight run). Otherwise the newest closed
-// record is runs[0] — the history is newest-first — decoded from the stored extwire.ExtensionScheduleRun JSON,
-// which carries no localized words; status_text is filled here in the request language. A row with no history
-// returns nil so the field is omitted.
+// as a synthesized `running` record carrying the row's open occurrence identity, due, stamped start, attempt and the
+// measured start delay (`started - due`, the queueing latency already known once the run reached dispatch; the
+// pinned durable_retry_running fixture pins 1000 ms for a one-second delay). Execution duration stays absent for an
+// in-flight run because its finish is unknown. Otherwise the newest closed record is runs[0] — the history is
+// newest-first — decoded from the stored extwire.ExtensionScheduleRun JSON, which carries no localized words;
+// status_text is filled here in the request language. A row with no history returns nil so the field is omitted.
 func scheduleLastRun(row db.ExtensionScheduleRow, now time.Time, l i18n.Lang) *extwire.ExtensionScheduleRun {
 	if row.LeaseToken != "" && !row.LeaseUntil.IsZero() && row.LeaseUntil.After(now) {
 		run := extwire.ExtensionScheduleRun{
@@ -162,6 +163,12 @@ func scheduleLastRun(row db.ExtensionScheduleRow, now time.Time, l i18n.Lang) *e
 			Started: row.StartedAt,
 			Status:  extwire.ExtensionScheduleRunStatusRunning,
 			Attempt: row.Attempt,
+		}
+		// Start delay is a measured difference between two stamped instants on the row, not a fabricated timing; it is
+		// present for every live run that reached dispatch (StartedAt non-zero), matching scheduleRecord for closed runs.
+		if !row.StartedAt.IsZero() {
+			delay := row.StartedAt.Sub(row.RunDue).Milliseconds()
+			run.StartDelayMs = &delay
 		}
 		run.StatusText = scheduleStatusText(l, run.Status)
 		return &run

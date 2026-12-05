@@ -279,12 +279,65 @@ func TestScheduleViewsMultilingualRows(t *testing.T) {
 		if !lr.Due.Equal(liveDue) || !lr.Started.Equal(liveStarted) {
 			t.Errorf("%s running times = due %v started %v", l, lr.Due, lr.Started)
 		}
+		// The synthesized running record carries the contracted start delay (started - due = 30 s = 30000 ms),
+		// the same metric the pinned durable_retry_running fixture pins at 1000 ms.
+		if lr.StartDelayMs == nil || *lr.StartDelayMs != 30000 {
+			t.Errorf("%s running start_delay_ms = %v, want 30000 (started-due)", l, lr.StartDelayMs)
+		}
 		if lr.StatusText != wantWords[l][extwire.ExtensionScheduleRunStatusRunning] {
 			t.Errorf("%s running status_text = %q, want %q", l, lr.StatusText, wantWords[l][extwire.ExtensionScheduleRunStatusRunning])
 		}
 		if !lr.Finished.IsZero() || lr.DurationMs != nil {
 			t.Errorf("%s running record must omit finish/duration, got finished=%v duration=%v", l, lr.Finished, lr.DurationMs)
 		}
+	}
+}
+
+// TestScheduleLastRunRunningStartDelayPinsFixture holds the synthesized live-run shape to the pinned
+// durable_retry_running case in spec/fixtures/extension-schedules/views.json: due 2026-12-04T08:00:00Z, started
+// 08:00:01Z, attempt 2 -> start_delay_ms 1000, status running, with no finish or duration (the run is in flight).
+func TestScheduleLastRunRunningStartDelayPinsFixture(t *testing.T) {
+	due := time.Date(2026, 12, 4, 8, 0, 0, 0, time.UTC)
+	started := due.Add(time.Second)
+	now := started.Add(time.Minute) // the view clock is after the stamped start but inside the live lease
+	row := db.ExtensionScheduleRow{
+		RunID:      "20261204T080000Z-7f3a91",
+		RunDue:     due,
+		StartedAt:  started,
+		Attempt:    2,
+		LeaseToken: "lease-fixture",
+		LeaseUntil: now.Add(3 * time.Minute),
+		Runs:       json.RawMessage(`[]`),
+	}
+	run := scheduleLastRun(row, now, i18n.En)
+	if run == nil {
+		t.Fatal("scheduleLastRun returned nil for a row with a live lease")
+	}
+	if run.Status != extwire.ExtensionScheduleRunStatusRunning {
+		t.Fatalf("status = %q, want running", run.Status)
+	}
+	if string(run.Run) != "20261204T080000Z-7f3a91" || run.Attempt != 2 {
+		t.Errorf("identity = run %q attempt %d, want fixture run/attempt 2", run.Run, run.Attempt)
+	}
+	if run.StartDelayMs == nil || *run.StartDelayMs != 1000 {
+		t.Errorf("start_delay_ms = %v, want 1000 (fixture durable_retry_running)", run.StartDelayMs)
+	}
+	if !run.Finished.IsZero() || run.DurationMs != nil {
+		t.Errorf("running run must omit finish/duration, got finished=%v duration=%v", run.Finished, run.DurationMs)
+	}
+	if run.StatusText != "Running" {
+		t.Errorf("status_text = %q, want Running", run.StatusText)
+	}
+	raw, err := json.Marshal(run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatal(err)
+	}
+	if delay, _ := got["start_delay_ms"].(float64); delay != 1000 {
+		t.Errorf("marshalled start_delay_ms = %v, want 1000; raw %s", got["start_delay_ms"], raw)
 	}
 }
 
@@ -553,6 +606,12 @@ func TestScheduleDetailRouteServesSchedulesAndHoldsSchema(t *testing.T) {
 	if digest.LastRun == nil || digest.LastRun.Status != extwire.ExtensionScheduleRunStatusRunning ||
 		digest.LastRun.StatusText != "実行中" {
 		t.Errorf("ja detail running status = %+v, want running/実行中", digest.LastRun)
+	}
+	// The route answer's synthesized running record must carry start_delay_ms (started - due = 10 s = 10000 ms).
+	if digest.LastRun != nil {
+		if digest.LastRun.StartDelayMs == nil || *digest.LastRun.StartDelayMs != 10000 {
+			t.Errorf("ja detail running start_delay_ms = %v, want 10000", digest.LastRun.StartDelayMs)
+		}
 	}
 
 	// An extension with no schedules answers without the field at all.
