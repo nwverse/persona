@@ -5639,7 +5639,7 @@ object ExtensionExprOp {
  */
 @Serializable
 data class ExtensionExprCall(
-    @SerialName("$expr") val expr: List<JsonElement> = emptyList(),
+    @SerialName("\$expr") val expr: List<JsonElement> = emptyList(),
 )
 
 /**
