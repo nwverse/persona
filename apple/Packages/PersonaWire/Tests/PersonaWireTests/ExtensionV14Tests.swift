@@ -462,4 +462,34 @@ struct ExtensionV14Tests {
             try ExtensionV14Expr.validateExprNode(.string(overEmoji))
         }
     }
+
+    @Test func getAndIndexOutOfRangeFiniteNumbersReturnNullWithoutTrapping() throws {
+        let model: [String: JSONValue] = [
+            "arr": .array([.string("a"), .string("b")]),
+        ]
+        let extremeIndices: [Double] = [
+            1e20,
+            -1e20,
+            Double(Int.max), // rounds to 2^63, exceeding Int.max
+            Double(Int.min) * 2.0,
+            -1.0,
+            2.0,
+        ]
+
+        for rawIdx in extremeIndices {
+            let getExpr: JSONValue = .object(["$expr": .array([.string("get"), .string("arr"), .number(rawIdx)])])
+            #expect(try ExtensionV14Expr.evaluate(getExpr, model: model) == .null)
+
+            let indexExpr: JSONValue = .object(["$expr": .array([
+                .string("index"),
+                .array([.string("get"), .string("arr")]),
+                .number(rawIdx),
+            ])])
+            #expect(try ExtensionV14Expr.evaluate(indexExpr, model: model) == .null)
+        }
+
+        // In-range fractional indices still truncate toward zero like Go math.Trunc.
+        #expect(try ExtensionV14Expr.evaluate(.object(["$expr": .array([.string("get"), .string("arr"), .number(1.9)])]), model: model) == .string("b"))
+        #expect(try ExtensionV14Expr.evaluate(.object(["$expr": .array([.string("index"), .array([.string("get"), .string("arr")]), .number(-0.5)])]), model: model) == .string("a"))
+    }
 }

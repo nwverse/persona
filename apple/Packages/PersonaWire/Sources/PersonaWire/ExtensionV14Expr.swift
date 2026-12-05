@@ -601,9 +601,10 @@ public nonisolated enum ExtensionV14Expr {
                         cur = next
                     }
                 case .number(let d):
-                    guard d.isFinite else { return .null }
-                    let idx = Int(d.rounded(.towardZero))
-                    guard case .array(let list) = cur, idx >= 0, idx < list.count else { return .null }
+                    guard d.isFinite,
+                          let idx = Int(exactly: d.rounded(.towardZero)),
+                          case .array(let list) = cur,
+                          idx >= 0, idx < list.count else { return .null }
                     cur = list[idx]
                 default:
                     return .null
@@ -621,9 +622,11 @@ public nonisolated enum ExtensionV14Expr {
             }
 
         case ExtensionExprOp.index:
-            guard vals.count >= 2, let idxNum = toNumber(vals[1]) else { return .null }
-            let idx = Int(idxNum.rounded(.towardZero))
-            guard case .array(let list) = vals[0], idx >= 0, idx < list.count else { return .null }
+            guard vals.count >= 2,
+                  let idxNum = toNumber(vals[1]),
+                  let idx = Int(exactly: idxNum.rounded(.towardZero)),
+                  case .array(let list) = vals[0],
+                  idx >= 0, idx < list.count else { return .null }
             return list[idx]
 
         case ExtensionExprOp.lookup:
