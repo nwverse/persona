@@ -40,7 +40,7 @@ func TestTimelineImportanceLiveEval(t *testing.T) {
 		API:     apiKind,
 	})
 	s := newComponent(t, newFakeHub().withMachine(), nil)
-	s.SetTimelineImportanceChat(client)
+	s.timelineImportanceChat = client
 
 	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Minute)
 	defer cancel()

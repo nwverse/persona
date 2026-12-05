@@ -66,14 +66,14 @@ func TestTimelineImportanceOmittedMarksTreatedAsEmpty(t *testing.T) {
 	// Production single & batch judges: omitted "marks" returns empty marks and caches both batch rows.
 	f := newFakeHub().withMachine()
 	s := newComponent(t, f, nil)
-	s.SetTimelineImportanceChat(&stubTimelineChatModel{
+	s.timelineImportanceChat = &stubTimelineChatModel{
 		fn: func(_ int, req ai.Request) (ai.Reply, error) {
 			if strings.Contains(req.Messages[0].Content, `"turns":[`) {
 				return ai.Reply{Text: `{"results":[{"id":"t1"},{"id":"t2","marks":["decision"],"reason":"Locked scope"}]}`}, nil
 			}
 			return ai.Reply{Text: `{}`}, nil
 		},
-	})
+	}
 
 	turns := []timelineTurnMaterial{
 		{item: "t1", seq: 1, ask: "ok", answer: "continuing", hash: "h1"},

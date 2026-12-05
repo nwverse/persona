@@ -175,10 +175,9 @@ func (m *stubTimelineChatModel) Chat(_ context.Context, req ai.Request) (ai.Repl
 // The watch fixture spec/fixtures/dashboards/watch.json (the root's pages_watch_ui_test.go).
 
 type watchFixture struct {
-	Now    string             `json:"now"`
-	TZ     string             `json:"tz"`
-	Draws  []watchDrawFixture `json:"draws"`
-	Pushes []watchPushFixture `json:"pushes"`
+	Now   string             `json:"now"`
+	TZ    string             `json:"tz"`
+	Draws []watchDrawFixture `json:"draws"`
 }
 
 type watchDrawFixture struct {
@@ -196,20 +195,6 @@ type watchReadingFixture struct {
 	Text   string     `json:"text,omitempty"`
 	Rows   [][]string `json:"rows,omitempty"`
 	At     string     `json:"at"`
-}
-
-type watchPushFixture struct {
-	Name    string                 `json:"name"`
-	AlertOn bool                   `json:"alert_on"`
-	Steps   []watchPushStepFixture `json:"steps"`
-}
-
-type watchPushStepFixture struct {
-	Value  *float64        `json:"value,omitempty"`
-	Switch string          `json:"switch,omitempty"`
-	Rule   json.RawMessage `json:"rule,omitempty"`
-	Push   bool            `json:"push"`
-	At     string          `json:"at"`
 }
 
 func loadWatchFixture(t *testing.T) watchFixture {
