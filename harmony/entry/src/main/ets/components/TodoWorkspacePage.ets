@@ -112,6 +112,7 @@ export struct TodoWorkspacePage {
   @Event onTitle: (title: string) => void = (_title: string) => {};
   @Local workspace: TodoWorkspace = new TodoWorkspace();
   @Local private tasksKernelSplitTab: CoreTasksSplitTab = 'core_tasks';
+  @Local private coreTaskCreateRevision: number = 0;
   @Local private env: NativeEnvironment = nativeEnvironment;
   @Local private batchSelection: BatchSelectionState = createBatchSelectionState();
   @Local private batchBusy: boolean = false;
@@ -213,9 +214,16 @@ export struct TodoWorkspacePage {
     }
   }
 
-  @Monitor('row', 'list') routeChanged(): void { this.syncRowBindings(); if (this.pageAvailable) this.openWorkspace(); }
+  @Monitor('row', 'list') routeChanged(): void {
+    this.syncRowBindings();
+    if (this.pageAvailable && !this.isCoreTasksTabActive()) this.openWorkspace();
+  }
   @Monitor('createRevision') createRequested(): void {
     if (!this.phoneList || !this.list || !this.visible) return;
+    if (this.isCoreTasksTabActive()) {
+      this.coreTaskCreateRevision++;
+      return;
+    }
     if (this.workspace.calendarOpen) this.calendarCreate();
     else this.workspace.startCreate();
   }
@@ -3388,6 +3396,7 @@ export struct TodoWorkspacePage {
           CoreTasksView({
             model: this.model,
             visible: this.visible,
+            createRevision: this.coreTaskCreateRevision,
             onLink: (address: string) => { this.onLink(address); }
           }).layoutWeight(1)
         } else if (this.list && this.workspace.viewMode === 'board') {

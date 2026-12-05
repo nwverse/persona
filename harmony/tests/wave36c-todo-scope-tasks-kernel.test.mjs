@@ -748,12 +748,23 @@ test('CoreTasksView.ets, LabsSettingsPage.ets, ClientModel.ets & TodoWorkspacePa
   assert.match(clientModelSrc, /managerHeaderMap\(manager\)/);
   assert.match(clientModelSrc, /tasksKernelConflict/);
 
-  // TodoWorkspacePage.ets: switcher gated by coreTasksSwitcherEnabled() + Show All banner + scope filter
+  // TodoWorkspacePage.ets: switcher gated by coreTasksSwitcherEnabled() + Show All banner + scope filter + route/create isolation
   assert.match(todoPageSrc, /coreTasksSwitcherEnabled\(\)/);
   assert.match(todoPageSrc, /todos\.kernel\.switcher/);
   assert.match(todoPageSrc, /todos\.scope\.show_all/);
   assert.match(todoPageSrc, /todos\.scope\.recovery_banner/);
   assert.match(todoPageSrc, /this\.workspace\.dueFilterCount\(/);
+  assert.match(todoPageSrc, /routeChanged\(\):\s*void\s*\{[\s\S]*?!this\.isCoreTasksTabActive\(\)[\s\S]*?this\.openWorkspace\(\)/);
+  assert.match(todoPageSrc, /createRequested\(\):\s*void\s*\{[\s\S]*?if\s*\(this\.isCoreTasksTabActive\(\)\)\s*\{\s*this\.coreTaskCreateRevision\+\+;\s*return;\s*\}/);
+  assert.match(todoPageSrc, /CoreTasksView\(\{[\s\S]*?createRevision:\s*this\.coreTaskCreateRevision/);
+
+  // CoreTasksView.ets: scope-switch ETag/cache reset + owner.owns(gen, scope) guards across delete & catch/finally
+  assert.match(coreTasksSrc, /private\s+lastScope:\s*string\s*=\s*''/);
+  assert.match(coreTasksSrc, /if\s*\(currentScope\s*!==\s*this\.lastScope\)\s*\{[\s\S]*?this\.resetScopeState\(\);[\s\S]*?this\.loadList\(true\)/);
+  assert.match(coreTasksSrc, /resetScopeState\(\):\s*void\s*\{[\s\S]*?this\.etag\s*=\s*'';[\s\S]*?this\.selectedTaskId\s*=\s*'';[\s\S]*?this\.detail\s*=\s*undefined;/);
+  assert.match(coreTasksSrc, /performDeleteTask\([\s\S]*?owner\.owns\(gen,\s*scope\)[\s\S]*?catch\s*\(err\)\s*\{[\s\S]*?owner\.owns\(gen,\s*scope\)[\s\S]*?finally\s*\{[\s\S]*?owner\.owns\(gen,\s*scope\)/);
+  assert.match(coreTasksSrc, /createNewTask\([\s\S]*?catch\s*\(err\)\s*\{[\s\S]*?owner\.owns\(gen,\s*scope\)[\s\S]*?finally\s*\{[\s\S]*?owner\.owns\(gen,\s*scope\)/);
+  assert.match(coreTasksSrc, /runTaskMutation\([\s\S]*?catch\s*\(err\)\s*\{[\s\S]*?owner\.owns\(gen,\s*scope\)[\s\S]*?finally\s*\{[\s\S]*?owner\.owns\(gen,\s*scope\)/);
 });
 
 test('DemoRepository enforces tasks_kernel default-off, expected_tasks_kernel conflict checks, and /api/v1/tasks ETag/304 flow', async () => {

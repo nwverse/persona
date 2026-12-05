@@ -59,6 +59,7 @@ const CORE_TASKS_PAGE_LIMIT: number = 50;
 export struct CoreTasksView {
   @Require @Param model: ClientModel;
   @Param visible: boolean = true;
+  @Param createRevision: number = 0;
   @Event onLink: (address: string) => void = (_address: string) => {};
 
   @Local private env: NativeEnvironment = nativeEnvironment;
@@ -92,12 +93,14 @@ export struct CoreTasksView {
   @Local private creating: boolean = false;
 
   private mounted: boolean = false;
+  private lastScope: string = '';
   private listSeq: number = 0;
   private detailSeq: number = 0;
   private opCounter: number = 0;
 
   aboutToAppear(): void {
     this.mounted = true;
+    this.lastScope = this.model.scope();
     void this.loadList(true);
   }
 
@@ -107,10 +110,50 @@ export struct CoreTasksView {
     this.detailSeq++;
   }
 
+  private resetScopeState(): void {
+    this.tasks = [];
+    this.counts = { open: 0, closed: 0, needs_you: 0 };
+    this.nextCursor = '';
+    this.etag = '';
+    this.revision = '';
+    this.loadingMore = false;
+    this.refreshing = false;
+    this.loadError = '';
+    this.contractsUnavailable = false;
+    this.managerOffline = false;
+    this.selectedTaskId = '';
+    this.selectedTaskManager = '';
+    this.detail = undefined;
+    this.detailLoading = false;
+    this.detailError = '';
+    this.detailNotFound = false;
+    this.detailSheetOpen = false;
+    this.composerOpen = false;
+    this.creating = false;
+    this.actionBusy = false;
+    this.detailSeq++;
+  }
+
   @Monitor('model.connected', 'model.profile', 'model.tasksKernel', 'visible')
   onContextChanged(): void {
     if (!this.mounted || !this.visible) return;
+    const currentScope = this.model.scope();
+    if (currentScope !== this.lastScope) {
+      this.lastScope = currentScope;
+      this.resetScopeState();
+      void this.loadList(true);
+      return;
+    }
     void this.loadList(false);
+  }
+
+  @Monitor('createRevision')
+  onCreateRequested(): void {
+    if (!this.mounted || !this.visible) return;
+    const cap = this.listCapability();
+    if (cap.known && !cap.canWrite) return;
+    Haptics.impactMedium();
+    this.composerOpen = true;
   }
 
   @Computed get isCompact(): boolean {
@@ -277,7 +320,7 @@ export struct CoreTasksView {
     } catch (_) {
       // Keep already-loaded rows intact on paging error.
     } finally {
-      if (this.mounted && seq === this.listSeq) {
+      if (this.mounted && seq === this.listSeq && owner === this.model && owner.owns(gen, scope)) {
         this.loadingMore = false;
       }
     }
@@ -364,12 +407,12 @@ export struct CoreTasksView {
         await this.loadTaskDetail(createdId, createdMgr);
       }
     } catch (err) {
-      if (this.mounted) {
+      if (this.mounted && owner === this.model && owner.owns(gen, scope)) {
         Haptics.error();
         toastCenter.error(trError(err instanceof HttpFailure ? err.code : 'failed'));
       }
     } finally {
-      if (this.mounted) this.creating = false;
+      if (this.mounted && owner === this.model && owner.owns(gen, scope)) this.creating = false;
     }
   }
 
@@ -421,6 +464,9 @@ export struct CoreTasksView {
 
   private confirmDeleteTask(detail: TasksKernelDetailResponse): void {
     const t = detail.task;
+    const owner = this.model;
+    const gen = owner.connectionGeneration();
+    const scope = owner.scope();
     this.getUIContext().showAlertDialog({
       title: tr('delete'),
       message: t.title,
@@ -428,7 +474,9 @@ export struct CoreTasksView {
       secondaryButton: {
         value: tr('delete'),
         action: () => {
-          void this.performDeleteTask(t.id, t.manager);
+          if (owner === this.model && owner.owns(gen, scope)) {
+            void this.performDeleteTask(t.id, t.manager);
+          }
         }
       }
     });
@@ -436,22 +484,26 @@ export struct CoreTasksView {
 
   private async performDeleteTask(taskId: string, manager: string): Promise<void> {
     if (this.actionBusy || (!this.model.connected && !this.model.demo)) return;
+    const owner = this.model;
+    const gen = owner.connectionGeneration();
+    const scope = owner.scope();
     const req = buildCoreTaskDeleteRequest(taskId, manager);
     this.actionBusy = true;
     try {
-      await this.model.repo().call(req.path, req.method, {}, '', undefined, false, undefined, false, undefined, req.headers);
-      if (!this.mounted) return;
+      await owner.repo().call(req.path, req.method, {}, '', undefined, false, undefined, false, undefined, req.headers);
+      if (!this.mounted || owner !== this.model || !owner.owns(gen, scope)) return;
       Haptics.success();
       this.detail = undefined;
       this.selectedTaskId = '';
+      this.selectedTaskManager = '';
       this.detailSheetOpen = false;
       await this.loadList(true);
     } catch (err) {
-      if (this.mounted) {
+      if (this.mounted && owner === this.model && owner.owns(gen, scope)) {
         toastCenter.error(trError(err instanceof HttpFailure ? err.code : 'failed'));
       }
     } finally {
-      if (this.mounted) this.actionBusy = false;
+      if (this.mounted && owner === this.model && owner.owns(gen, scope)) this.actionBusy = false;
     }
   }
 
@@ -477,12 +529,12 @@ export struct CoreTasksView {
         this.loadTaskDetail(taskId, manager)
       ]);
     } catch (err) {
-      if (this.mounted) {
+      if (this.mounted && owner === this.model && owner.owns(gen, scope)) {
         Haptics.error();
         toastCenter.error(trError(err instanceof HttpFailure ? err.code : 'failed'));
       }
     } finally {
-      if (this.mounted) this.actionBusy = false;
+      if (this.mounted && owner === this.model && owner.owns(gen, scope)) this.actionBusy = false;
     }
   }
 
