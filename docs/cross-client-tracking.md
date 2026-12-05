@@ -23,12 +23,12 @@
 | [todos-v2](#todos-v2) | `P1` | `api-migration` | `shipped` | `shipped` | `gap` | `shipped` | `shipped` |
 | [integrations-v2](#integrations-v2) | `P1` | `api-migration` | `shipped` | `shipped` | `shipped` | `gap` | `shipped` |
 | [counts-view](#counts-view) | `P1` | `api-migration` | `shipped` | `shipped` | `shipped` | `shipped` | `shipped` |
-| [question-reads-sync](#question-reads-sync) | `P1` | `sync-fix` | `shipped` | `shipped` | `gap` | `gap` | `shipped` |
+| [question-reads-sync](#question-reads-sync) | `P1` | `sync-fix` | `shipped` | `shipped` | `shipped` | `gap` | `shipped` |
 | [archived-agent-deeplink-search](#archived-agent-deeplink-search) | `P1` | `sync-fix` | `shipped` | `shipped` | `gap` | `gap` | `shipped` |
 | [remote-file-conflict-edit-zip](#remote-file-conflict-edit-zip) | `P1` | `feature` | `shipped` | `shipped` | `shipped` | `gap` | `shipped` |
 | [agent-engine-switch](#agent-engine-switch) | `P1` | `feature` | `shipped` | `shipped` | `gap` | `shipped` | `shipped` |
-| [scheduled-cron-editor](#scheduled-cron-editor) | `P1` | `feature` | `shipped` | `shipped` | `gap` | `shipped` | `shipped` |
-| [sidebar-navigation-sync](#sidebar-navigation-sync) | `P1` | `feature` | `shipped` | `shipped` | `gap` | `shipped` | `shipped` |
+| [scheduled-cron-editor](#scheduled-cron-editor) | `P1` | `feature` | `shipped` | `shipped` | `shipped` | `shipped` | `shipped` |
+| [sidebar-navigation-sync](#sidebar-navigation-sync) | `P1` | `feature` | `shipped` | `shipped` | `shipped` | `shipped` | `shipped` |
 | [inbox-folders](#inbox-folders) | `P1` | `feature` | `shipped` | `shipped` | `gap` | `gap` | `shipped` |
 | [rust-core-continuity](#rust-core-continuity) | `P2` | `arch-migration` | `n/a` | `n/a` | `gap` | `gap` | `shipped` |
 | [extension-client-platforms](#extension-client-platforms) | `P2` | `feature` | `shipped` | `shipped` | `gap` | `gap` | `n/a` |
@@ -130,18 +130,18 @@
 1. **Client changes** (`sync-fix`):
    - Read and advance per-question read receipts through the server `question-reads` API alongside existing session `/seen` updates.
    - Reconcile live `question_reads` updates so viewing a question on mobile clears unread question markers on Web and vice versa.
-2. **Impact**: Opening a conversation on iOS, Android, or Harmony posts session `/seen` without advancing per-question read state, leaving stale unread question badges on Web and other devices.
+2. **Impact**: Opening a conversation on Android posts session `/seen` without advancing per-question read state, leaving stale unread question badges on Web and other devices.
 3. **Rollout**: Additive manager `question-reads` endpoints and persistence; older hubs omitting the route degrade safely to session-level `/seen`.
 4. **Client status**:
    - **Server** (`shipped`): Persists per-question read state and exposes manager `question-reads` HTTP/wire routes.
    - **Web** (`shipped`): Tracks and syncs per-question read receipts via `web/src/lib/question-reads.ts` and `useQuestionMarks`.
-   - **iOS** (`gap`): Posts session `/seen` on view but does not read or update the `question-reads` API.
+   - **iOS** (`shipped`): Chat loads Hub marks on a foreground opening and reports completed answers through the paired Hub client when sufficiently visible or selected in question navigation. Session `/seen` remains independent, and HTTP 404 or 405 keeps receipts local.
    - **Android** (`gap`): Posts session and to-do `/seen` endpoints but does not integrate per-question `question-reads` sync.
    - **Harmony** (`shipped`): `QuestionReads.ts`, `ClientModel.ets`, and `Conversation.ets` read and advance per-question read state through the server `question-reads` API alongside session `/seen`.
 5. **Exit bar**: Viewing a question on iOS, Android, or Harmony updates `question-reads` on the hub and clears the matching unread marker on Web (and the reverse) across reconnects.
 6. **Evidence**:
-   - Issues: [#18592](https://github.com/nwverse/persona/issues/18592)
-   - Paths: `server/internal/assistant/question_reads.go`, `server/internal/assistantwire/question_reads.go`, `web/src/lib/question-reads.ts`, `web/src/views/chat/useQuestionMarks.ts`, `apple/Persona/App/AppModel.swift`, `android/core/contracts/src/main/kotlin/persona/core/contracts/api/TasksApi.kt`, `harmony/entry/src/main/ets/core/QuestionReads.ts`, `harmony/entry/src/main/ets/models/ClientModel.ets`, `harmony/entry/src/main/ets/components/Conversation.ets`
+   - Issues: [#18592](https://github.com/nwverse/persona/issues/18592), [#23394](https://github.com/nwverse/persona/issues/23394)
+   - Paths: `server/internal/assistant/question_reads.go`, `server/internal/assistantwire/question_reads.go`, `web/src/lib/question-reads.ts`, `web/src/views/chat/useQuestionMarks.ts`, `apple/Persona/App/HubLinks.swift`, `apple/Persona/Views/Chat/ChatQuestionReads.swift`, `apple/Persona/Views/Chat/ChatView.swift`, `apple/PersonaTests/ChatQuestionReadsTests.swift`, `apple/PersonaTests/ChatQuestionReadLayoutTests.swift`, `android/core/contracts/src/main/kotlin/persona/core/contracts/api/TasksApi.kt`, `harmony/entry/src/main/ets/core/QuestionReads.ts`, `harmony/entry/src/main/ets/models/ClientModel.ets`, `harmony/entry/src/main/ets/components/Conversation.ets`
 
 ### archived-agent-deeplink-search
 
@@ -216,13 +216,13 @@
 4. **Client status**:
    - **Server** (`shipped`): `schedule_cron.go` parses, validates, and executes full Cron expressions alongside interval and one-off schedules.
    - **Web** (`shipped`): `cron-schedule.ts` and `CronScheduleFields.tsx` provide visual presets, custom Cron editing, validation, and lossless preservation.
-   - **iOS** (`gap`): `AssistantRoutinesModel.swift` and `AssistantProactiveViews.swift` display schedules read-only for Cron expressions without a visual or custom Cron editor.
+   - **iOS** (`shipped`): `PersonaNavigationSchedules`, `CronScheduleEditorModel.swift`, `CronScheduleEditorView.swift`, `AssistantRoutinesModel.swift`, and `AssistantProactiveViews.swift` provide visual Cron presets (daily, weekdays, weekly, monthly, clock steps), custom 5-field Cron editing with localized validation, debounced `/api/v1/assistant/tasks/cron` previews, `task_cron` hub feature gating, elapsed interval compatibility, and lossless complex-expression preservation.
    - **Android** (`shipped`): `CronSchedule.kt` and `CronScheduleSection.kt` ship visual and custom Cron editing with validation and complex-expression preservation.
    - **Harmony** (`shipped`): `CronSchedule.ts`, `CronScheduleEditor.ets`, `ScheduleTemplates.ts`, and `SettingsPage.ets` provide visual presets, custom 5-field Cron editing with server `/tasks/cron` validation, and lossless preservation of complex Cron expressions.
 5. **Exit bar**: iOS and Harmony provide visual and custom Cron editors with client-side validation and lossless round-trip preservation of arbitrary server-valid Cron expressions.
 6. **Evidence**:
-   - Issues: [#18026](https://github.com/nwverse/persona/issues/18026)
-   - Paths: `server/internal/cronrule/cronrule.go`, `server/internal/assistant/schedule_cron.go`, `web/src/views/assistant/cron-schedule.ts`, `web/src/views/assistant/CronScheduleFields.tsx`, `apple/Persona/Views/Settings/AssistantRoutinesModel.swift`, `apple/Persona/Views/Settings/AssistantProactiveViews.swift`, `android/feature/assistant/src/main/kotlin/persona/feature/assistant/proactive/CronSchedule.kt`, `android/feature/assistant/src/main/kotlin/persona/feature/assistant/proactive/CronScheduleSection.kt`, `harmony/entry/src/main/ets/core/CronSchedule.ts`, `harmony/entry/src/main/ets/components/CronScheduleEditor.ets`, `harmony/entry/src/main/ets/core/ScheduleTemplates.ts`
+   - Issues: [#18026](https://github.com/nwverse/persona/issues/18026), [#23392](https://github.com/nwverse/persona/issues/23392)
+   - Paths: `server/internal/cronrule/cronrule.go`, `server/internal/assistant/schedule_cron.go`, `web/src/views/assistant/cron-schedule.ts`, `web/src/views/assistant/CronScheduleFields.tsx`, `apple/Packages/PersonaNavigationSchedules/Sources/PersonaNavigationSchedules/CronSchedule.swift`, `apple/Packages/PersonaNavigationSchedules/Sources/PersonaNavigationSchedules/CronValidator.swift`, `apple/Persona/Features/NavigationSchedules/CronScheduleEditorModel.swift`, `apple/Persona/Features/NavigationSchedules/CronScheduleEditorView.swift`, `apple/Persona/Views/Settings/AssistantRoutinesModel.swift`, `apple/Persona/Views/Settings/AssistantProactiveViews.swift`, `apple/PersonaTests/CronScheduleEditorTests.swift`, `android/feature/assistant/src/main/kotlin/persona/feature/assistant/proactive/CronSchedule.kt`, `android/feature/assistant/src/main/kotlin/persona/feature/assistant/proactive/CronScheduleSection.kt`, `harmony/entry/src/main/ets/core/CronSchedule.ts`, `harmony/entry/src/main/ets/components/CronScheduleEditor.ets`, `harmony/entry/src/main/ets/core/ScheduleTemplates.ts`
 
 ### sidebar-navigation-sync
 
@@ -236,13 +236,13 @@
 4. **Client status**:
    - **Server** (`shipped`): `navigation.go` validates, stores, and broadcasts cross-device `/api/v1/navigation` sidebar preferences.
    - **Web** (`shipped`): `sidebar-api.ts` reads, edits, and live-syncs full sidebar page order and visibility through `/api/v1/navigation`.
-   - **iOS** (`gap`): `HubPageVisibility.swift` reads only hidden flags for `inbox`, `todos`, and `routines` without full ordering or bidirectional `PUT /api/v1/navigation` writes.
+   - **iOS** (`shipped`): `PersonaNavigationSchedules`, `SidebarNavigationController.swift`, `SidebarPagesSettingsView.swift`, `AssistantSidebar.swift`, `HubPageVisibility.swift`, and `LiveConnection.swift` implement bidirectional `GET`/`PUT /api/v1/navigation` sync, drag-to-reorder and shown/hidden/default visibility editing, live `navigation` WebSocket updates, and old-hub 404/405 fallback while keeping Settings fixed and Assistant/Agents primary.
    - **Android** (`shipped`): `SidebarNavigationRepository.kt` and `SidebarPagesSettingsPage.kt` implement bidirectional `/api/v1/navigation` sync and live updates.
    - **Harmony** (`shipped`): `SidebarNavigation.ts`, `NavigationOrderSheet.ets`, and `ClientModel.ets` implement bidirectional `GET`/`PUT /api/v1/navigation` sync with live WebSocket updates while keeping Settings fixed and preserving unknown fields.
 5. **Exit bar**: iOS and Harmony support full bidirectional `GET`/`PUT /api/v1/navigation` sync with live WebSocket updates, matching Web and Android canonical page keys.
 6. **Evidence**:
-   - Issues: [#18026](https://github.com/nwverse/persona/issues/18026)
-   - Paths: `server/internal/assistant/navigation.go`, `web/src/lib/sidebar-api.ts`, `apple/Persona/App/HubPageVisibility.swift`, `android/core/data/src/main/kotlin/persona/core/data/SidebarNavigationRepository.kt`, `android/feature/settings/src/main/kotlin/persona/feature/settings/SidebarPagesSettingsPage.kt`, `harmony/entry/src/main/ets/core/SidebarNavigation.ts`, `harmony/entry/src/main/ets/components/NavigationOrderSheet.ets`, `harmony/entry/src/main/ets/models/ClientModel.ets`
+   - Issues: [#18026](https://github.com/nwverse/persona/issues/18026), [#23392](https://github.com/nwverse/persona/issues/23392)
+   - Paths: `server/internal/assistant/navigation.go`, `web/src/lib/sidebar-api.ts`, `apple/Packages/PersonaNavigationSchedules/Sources/PersonaNavigationSchedules/NavigationStore.swift`, `apple/Packages/PersonaNavigationSchedules/Sources/PersonaNavigationSchedules/NavigationClient.swift`, `apple/Persona/App/HubPageVisibility.swift`, `apple/Persona/Features/NavigationSchedules/SidebarNavigationController.swift`, `apple/Persona/Features/NavigationSchedules/SidebarPagesSettingsView.swift`, `apple/PersonaTests/SidebarNavigationSyncTests.swift`, `android/core/data/src/main/kotlin/persona/core/data/SidebarNavigationRepository.kt`, `android/feature/settings/src/main/kotlin/persona/feature/settings/SidebarPagesSettingsPage.kt`, `harmony/entry/src/main/ets/core/SidebarNavigation.ts`, `harmony/entry/src/main/ets/components/NavigationOrderSheet.ets`, `harmony/entry/src/main/ets/models/ClientModel.ets`
 
 ### inbox-folders
 

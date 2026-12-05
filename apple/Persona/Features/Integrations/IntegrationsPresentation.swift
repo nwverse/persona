@@ -78,13 +78,36 @@ nonisolated enum IntegrationsPresentation {
         ref.kind == .channel && ref.id.rawValue == "apps"
     }
 
-    /// True only for plain string arrays; entry lists and object arrays keep their structured entries intact.
+    enum ExtensionArrayControlKind: Equatable, Sendable {
+        case machineSwitches
+        case enumMultiSelect
+        case stringList
+        case preservedEntries
+    }
+
+    /// Selects the schema-appropriate editor control for an `array` extension field so enum choices, machine lists,
+    /// and structured entry lists never degrade to a free-text string list.
+    static func arrayControlKind(_ field: ExtensionField, value: JSONValue?) -> ExtensionArrayControlKind {
+        guard field.type == "array", !field.isEntryList else { return .preservedEntries }
+        if field.items?.format == "machine" { return .machineSwitches }
+        if let choices = field.items?.enum, !choices.isEmpty { return .enumMultiSelect }
+        if let itemType = field.items?.type, itemType != "string" { return .preservedEntries }
+        if let array = value?.array, array.contains(where: { $0.string == nil }) { return .preservedEntries }
+        return .stringList
+    }
+
+    /// True only for plain string arrays; enum choices, machine lists, entry lists, and object arrays keep their own controls.
     static func isEditableStringList(_ field: ExtensionField, value: JSONValue?) -> Bool {
-        guard field.type == "array" else { return false }
-        if field.isEntryList { return false }
-        if let itemType = field.items?.type, itemType != "string" { return false }
-        if let array = value?.array, array.contains(where: { $0.string == nil }) { return false }
-        return true
+        arrayControlKind(field, value: value) == .stringList
+    }
+
+    /// True when any field (or nested object child) declares a launcher picker (`format == "launcher"`).
+    static func hasLauncherPickerField(_ fields: [ExtensionField]) -> Bool {
+        fields.contains { field in
+            field.picksLauncher
+                || hasLauncherPickerField(field.fields ?? [])
+                || hasLauncherPickerField(field.items?.fields ?? [])
+        }
     }
 
     static func filteredItems(

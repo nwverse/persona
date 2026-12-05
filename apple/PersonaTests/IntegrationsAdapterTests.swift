@@ -304,6 +304,32 @@ struct IntegrationsAdapterTests {
         let savedEntries: JSONValue = .array([.object(["id": .string("acc-1"), "host": .string("example.com")])])
         #expect(entryListField.isEntryList)
         #expect(!IntegrationsPresentation.isEditableStringList(entryListField, value: savedEntries))
+        #expect(IntegrationsPresentation.arrayControlKind(entryListField, value: savedEntries) == .preservedEntries)
+
+        // Schema-defined multi-select enum arrays and machine-list arrays route to structured controls, not free-text lists.
+        let enumArrayField = ExtensionField(
+            name: "modes",
+            type: "array",
+            items: ExtensionItems(type: "string", enum: [
+                ExtensionFormChoice(value: .string("fast"), title: "Fast"),
+                ExtensionFormChoice(value: .string("safe"), title: "Safe"),
+            ])
+        )
+        #expect(IntegrationsPresentation.arrayControlKind(enumArrayField, value: .array([.string("fast")])) == .enumMultiSelect)
+        #expect(!IntegrationsPresentation.isEditableStringList(enumArrayField, value: .array([.string("fast")])))
+
+        let machineArrayField = ExtensionField(
+            name: "machines",
+            type: "array",
+            items: ExtensionItems(type: "string", format: "machine", os: ["darwin"])
+        )
+        #expect(IntegrationsPresentation.arrayControlKind(machineArrayField, value: .array([.string("mac-1")])) == .machineSwitches)
+        #expect(!IntegrationsPresentation.isEditableStringList(machineArrayField, value: .array([.string("mac-1")])))
+
+        let launcherField = ExtensionField(name: "runner", type: "string", format: "launcher")
+        let nestedObject = ExtensionField(name: "nested", type: "object", fields: [launcherField])
+        #expect(IntegrationsPresentation.hasLauncherPickerField([nestedObject]))
+        #expect(!IntegrationsPresentation.hasLauncherPickerField([stringArrayField, machineArrayField]))
 
         let configWithEntries: [String: JSONValue] = ["title": .string("Old"), "accounts": savedEntries]
         let updatedConfig = ExtensionConfigMerge.setting(configWithEntries, at: ["title"], to: .string("New"))

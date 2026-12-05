@@ -530,19 +530,22 @@ private struct ChannelRoutingEditorContent: View {
 // MARK: - Extension Full Configuration Editor
 
 private struct ExtensionConfigEditorContent: View {
+    @Environment(AppModel.self) private var model
     let store: IntegrationsStore
     let editor: IntegrationEditorState
     let base: IntegrationSettings
 
     @State private var formFields: [ExtensionField] = []
     @State private var rawScalarKeys: [String] = []
-    @State private var pendingConfirm: PendingBooleanConfirm?
+    @State private var pendingConfirm: PendingConfirmAction?
+    @State private var launchers: [LauncherView]?
+    @State private var loadingLaunchers = false
 
-    private struct PendingBooleanConfirm: Identifiable {
-        var id: String { path.joined(separator: ".") }
-        var path: [String]
+    private struct PendingConfirmAction: Identifiable {
+        var id: String
         var title: String
         var message: String
+        var onConfirm: () -> Void
     }
 
     private var editDisabled: Bool {
@@ -552,6 +555,19 @@ private struct ExtensionConfigEditorContent: View {
     private var activeConfig: [String: JSONValue] {
         if case .extensionConfiguration(let draft) = editor.draft { return draft }
         return base.configuration ?? [:]
+    }
+
+    private var scopedManagerID: String? {
+        guard let raw = store.viewState.manager?.rawValue, !raw.isEmpty else { return nil }
+        return raw
+    }
+
+    private var scopedMachines: [Machine] {
+        AssistantSettingsRequestScope(
+            group: model.hub?.group ?? "",
+            manager: scopedManagerID,
+            roster: model.managerRoster
+        ).machines(model)
     }
 
     var body: some View {
@@ -564,11 +580,14 @@ private struct ExtensionConfigEditorContent: View {
                             path: [field.name],
                             config: activeConfig,
                             disabled: editDisabled,
+                            machines: scopedMachines,
+                            launchers: launchers,
+                            loadingLaunchers: loadingLaunchers,
                             onUpdate: { path, value in
                                 applyEdit(path: path, value: value)
                             },
-                            onConfirmToggle: { path, title, message in
-                                pendingConfirm = PendingBooleanConfirm(path: path, title: title, message: message)
+                            onConfirmAction: { id, title, message, action in
+                                pendingConfirm = PendingConfirmAction(id: id, title: title, message: message, onConfirm: action)
                             }
                         )
                     }
@@ -604,6 +623,9 @@ private struct ExtensionConfigEditorContent: View {
         }
         .onAppear { refreshSchema(from: base) }
         .onChange(of: base) { _, newBase in refreshSchema(from: newBase) }
+        .task(id: "\(base.ref.kind.rawValue):\(base.ref.id.rawValue):\(scopedManagerID ?? ""):\(IntegrationsPresentation.hasLauncherPickerField(formFields))") {
+            await loadLaunchersIfNeeded()
+        }
         .alert(
             pendingConfirm?.title ?? "",
             isPresented: Binding(
@@ -612,9 +634,7 @@ private struct ExtensionConfigEditorContent: View {
             )
         ) {
             Button(String(localized: "Turn On")) {
-                if let pending = pendingConfirm {
-                    applyEdit(path: pending.path, value: .bool(true))
-                }
+                pendingConfirm?.onConfirm()
                 pendingConfirm = nil
             }
             Button(String(localized: "Cancel"), role: .cancel) {
@@ -625,6 +645,15 @@ private struct ExtensionConfigEditorContent: View {
                 Text(message)
             }
         }
+    }
+
+    private func loadLaunchersIfNeeded() async {
+        guard launchers == nil, !loadingLaunchers,
+              IntegrationsPresentation.hasLauncherPickerField(formFields),
+              let api = model.hub?.api.manager(scopedManagerID) else { return }
+        loadingLaunchers = true
+        defer { loadingLaunchers = false }
+        launchers = try? await api.allLaunchers()
     }
 
     private func refreshSchema(from settings: IntegrationSettings) {
@@ -654,8 +683,11 @@ private struct ExtensionConfigFieldSlice: View {
     let path: [String]
     let config: [String: JSONValue]
     let disabled: Bool
+    let machines: [Machine]
+    let launchers: [LauncherView]?
+    let loadingLaunchers: Bool
     let onUpdate: ([String], JSONValue?) -> Void
-    let onConfirmToggle: ([String], String, String) -> Void
+    let onConfirmAction: (String, String, String, @escaping () -> Void) -> Void
 
     private var currentValue: JSONValue? {
         ExtensionConfigMerge.value(in: config, at: path)
@@ -674,7 +706,9 @@ private struct ExtensionConfigFieldSlice: View {
                     get: { currentBool },
                     set: { on in
                         if on, let confirm = field.confirm, !confirm.isEmpty {
-                            onConfirmToggle(path, field.label, confirm)
+                            onConfirmAction(path.joined(separator: "."), field.label, confirm) {
+                                onUpdate(path, .bool(true))
+                            }
                         } else {
                             onUpdate(path, .bool(on))
                         }
@@ -705,26 +739,55 @@ private struct ExtensionConfigFieldSlice: View {
                         path: path + [child.name],
                         config: config,
                         disabled: disabled,
+                        machines: machines,
+                        launchers: launchers,
+                        loadingLaunchers: loadingLaunchers,
                         onUpdate: onUpdate,
-                        onConfirmToggle: onConfirmToggle
+                        onConfirmAction: onConfirmAction
                     )
                 }
 
-            case "array" where IntegrationsPresentation.isEditableStringList(field, value: currentValue):
-                ExtensionStringListControl(
-                    field: field,
-                    value: currentValue,
-                    disabled: disabled,
-                    fieldID: fieldID,
-                    onUpdate: { onUpdate(path, $0) }
-                )
-
             case "array":
-                ExtensionPreservedEntryListRow(
-                    field: field,
-                    value: currentValue,
-                    fieldID: fieldID
-                )
+                switch IntegrationsPresentation.arrayControlKind(field, value: currentValue) {
+                case .machineSwitches:
+                    ExtensionMachineSwitchControl(
+                        field: field,
+                        value: currentValue,
+                        machines: machines,
+                        disabled: disabled,
+                        fieldID: fieldID,
+                        onUpdate: { onUpdate(path, $0) },
+                        onConfirmMachine: { machineID, machineName, confirm, action in
+                            onConfirmAction("\(path.joined(separator: ".")).\(machineID)", machineName, confirm, action)
+                        }
+                    )
+
+                case .enumMultiSelect:
+                    ExtensionEnumMultiSelectControl(
+                        field: field,
+                        choices: field.items?.enum ?? [],
+                        value: currentValue,
+                        disabled: disabled,
+                        fieldID: fieldID,
+                        onUpdate: { onUpdate(path, $0) }
+                    )
+
+                case .stringList:
+                    ExtensionStringListControl(
+                        field: field,
+                        value: currentValue,
+                        disabled: disabled,
+                        fieldID: fieldID,
+                        onUpdate: { onUpdate(path, $0) }
+                    )
+
+                case .preservedEntries:
+                    ExtensionPreservedEntryListRow(
+                        field: field,
+                        value: currentValue,
+                        fieldID: fieldID
+                    )
+                }
 
             default:
                 if let choices = field.enum, !choices.isEmpty {
@@ -747,6 +810,33 @@ private struct ExtensionConfigFieldSlice: View {
                     }
                     .disabled(disabled)
                     .accessibilityIdentifier(fieldID)
+                } else if field.picksMachine {
+                    let pickerChoices = ExtensionPickerChoice.machines(
+                        field,
+                        current: currentValue?.string,
+                        machines: machines.map { ($0.id, $0.name, $0.os) }
+                    )
+                    ExtensionStringChoicePickerControl(
+                        label: field.label,
+                        choices: pickerChoices,
+                        value: currentValue?.string,
+                        disabled: disabled,
+                        fieldID: fieldID,
+                        onUpdate: { onUpdate(path, $0) }
+                    )
+                } else if field.picksLauncher, let launchers {
+                    let pickerChoices = ExtensionPickerChoice.launchers(
+                        current: currentValue?.string,
+                        launchers: launchers
+                    )
+                    ExtensionStringChoicePickerControl(
+                        label: field.label,
+                        choices: pickerChoices,
+                        value: currentValue?.string,
+                        disabled: disabled,
+                        fieldID: fieldID,
+                        onUpdate: { onUpdate(path, $0) }
+                    )
                 } else {
                     Text(field.label).font(Theme.Font.labelStrong).foregroundStyle(.secondary)
                     TextField(
@@ -761,6 +851,12 @@ private struct ExtensionConfigFieldSlice: View {
                     .keyboardType(field.format == "uri" ? .URL : field.format == "email" ? .emailAddress : .default)
                     .disabled(disabled)
                     .accessibilityIdentifier(fieldID)
+                    if field.picksLauncher, loadingLaunchers {
+                        Text("Loading launchers…")
+                            .font(Theme.Font.label)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
                 }
             }
 
@@ -884,6 +980,147 @@ private struct ExtensionPreservedEntryListRow: View {
                 .font(Theme.Font.label)
                 .foregroundStyle(.secondary)
         }
+        .accessibilityIdentifier(fieldID)
+    }
+}
+
+private struct ExtensionMachineSwitchControl: View {
+    let field: ExtensionField
+    let value: JSONValue?
+    let machines: [Machine]
+    let disabled: Bool
+    let fieldID: String
+    let onUpdate: (JSONValue?) -> Void
+    let onConfirmMachine: (String, String, String, @escaping () -> Void) -> Void
+
+    private var selectedIDs: [String] {
+        (value?.array ?? field.default?.array ?? []).compactMap(\.string)
+    }
+
+    private var filteredMachines: [Machine] {
+        let os = field.items?.os ?? []
+        return machines.filter { os.isEmpty || os.contains($0.os ?? "") }
+    }
+
+    private var unknownIDs: [String] {
+        selectedIDs.filter { id in !filteredMachines.contains { $0.id == id } }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Theme.Space.s) {
+            Text(field.label)
+                .font(Theme.Font.labelStrong)
+                .foregroundStyle(.secondary)
+                .lineLimit(2)
+                .accessibilityIdentifier(fieldID)
+            if filteredMachines.isEmpty && unknownIDs.isEmpty {
+                Text(field.items?.os == ["darwin"]
+                     ? String(localized: "This hub doesn't have a Mac yet.")
+                     : String(localized: "This hub doesn't have any machines yet."))
+                    .font(Theme.Font.secondary)
+                    .foregroundStyle(.secondary)
+                    .accessibilityIdentifier(fieldID)
+            }
+            ForEach(filteredMachines) { machine in
+                machineToggle(id: machine.id, name: machine.name.isEmpty ? machine.id : machine.name, subtitle: nil)
+            }
+            ForEach(unknownIDs, id: \.self) { id in
+                machineToggle(id: id, name: id, subtitle: String(localized: "Can't find this machine"))
+            }
+        }
+    }
+
+    private func machineToggle(id: String, name: String, subtitle: String?) -> some View {
+        Toggle(isOn: Binding(
+            get: { selectedIDs.contains(id) },
+            set: { on in
+                if on, let confirm = field.confirm, !confirm.isEmpty {
+                    onConfirmMachine(id, name, confirm) {
+                        var next = selectedIDs.filter { $0 != id }
+                        next.append(id)
+                        onUpdate(.array(next.map(JSONValue.string)))
+                    }
+                } else {
+                    var next = selectedIDs.filter { $0 != id }
+                    if on { next.append(id) }
+                    onUpdate(next.isEmpty ? nil : .array(next.map(JSONValue.string)))
+                }
+            }
+        )) {
+            VStack(alignment: .leading, spacing: Theme.Space.xxs) {
+                Text(name).lineLimit(1)
+                if let subtitle, !subtitle.isEmpty {
+                    Text(subtitle)
+                        .font(Theme.Font.label)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+        }
+        .disabled(disabled)
+        .accessibilityIdentifier("\(fieldID)-\(id)")
+    }
+}
+
+private struct ExtensionEnumMultiSelectControl: View {
+    let field: ExtensionField
+    let choices: [ExtensionFormChoice]
+    let value: JSONValue?
+    let disabled: Bool
+    let fieldID: String
+    let onUpdate: (JSONValue?) -> Void
+
+    private var selected: [String] {
+        (value?.array ?? field.default?.array ?? []).compactMap(\.string)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Theme.Space.s) {
+            Text(field.label)
+                .font(Theme.Font.labelStrong)
+                .foregroundStyle(.secondary)
+                .lineLimit(2)
+                .accessibilityIdentifier(fieldID)
+            ForEach(choices) { choice in
+                let raw = choice.value.string ?? choice.id
+                Toggle(isOn: Binding(
+                    get: { selected.contains(raw) },
+                    set: { on in
+                        var next = selected.filter { $0 != raw }
+                        if on { next.append(raw) }
+                        onUpdate(next.isEmpty ? nil : .array(next.map(JSONValue.string)))
+                    }
+                )) {
+                    Text(choice.label).lineLimit(1)
+                }
+                .disabled(disabled)
+                .accessibilityIdentifier("\(fieldID)-\(raw)")
+            }
+        }
+    }
+}
+
+private struct ExtensionStringChoicePickerControl: View {
+    let label: String
+    let choices: [ExtensionPickerChoice]
+    let value: String?
+    let disabled: Bool
+    let fieldID: String
+    let onUpdate: (JSONValue?) -> Void
+
+    var body: some View {
+        Picker(selection: Binding(
+            get: { value ?? "" },
+            set: { raw in onUpdate(raw.isEmpty ? nil : .string(raw)) }
+        )) {
+            Text("Not Set").tag("")
+            ForEach(choices) { choice in
+                Text(choice.label).lineLimit(1).tag(choice.value)
+            }
+        } label: {
+            Text(label).lineLimit(2)
+        }
+        .disabled(disabled)
         .accessibilityIdentifier(fieldID)
     }
 }
