@@ -41,6 +41,10 @@ export interface ChoiceProps {
   disabled?: boolean;
   /** The option is one of the card's guarded answers (lib/tap-guard.ts, #8161). */
   marker?: boolean;
+  /** Draw it as a decision's option row (DecisionRow.tsx, #23243): a filled row on the card, the recommended one
+   *  ringed, and `desc` beside the label when the whole sentence fits there, else on the next line — never cut.
+   *  Without it the option keeps the terminal dialog's look (a mark and the description under the label). */
+  row?: boolean;
   className?: string;
   onClick?: () => void;
   /** Controlled selection toggle callback invoked with `!on` on activation. */
@@ -60,6 +64,7 @@ export function Choice({
   renderHint,
   disabled = false,
   marker = false,
+  row = false,
   className,
   onClick,
   onChange,
@@ -71,6 +76,39 @@ export function Choice({
     onClick?.();
     onChange?.(!on);
   };
+  const tags = (
+    <>
+      {isRecommended && (renderRecommendedTag ? renderRecommendedTag("option") : <RecommendedTag />)}
+      {pick && (renderRecommendedTag ? renderRecommendedTag("assistant") : <RecommendedTag assistant />)}
+    </>
+  );
+  if (row) {
+    return (
+      <button type="button" aria-pressed={on} disabled={disabled} onClick={handleClick} {...(marker ? { "data-tap-answer": "" } : {})}
+        className={cx(
+          // touch-hit: the tap-area convention every answer keeps (ChatDock's guard); at 44 px tall it adds nothing
+          "touch-hit flex min-h-11 w-full min-w-0 items-center gap-2.5 rounded-control px-3 py-1.5 text-left transition-colors disabled:opacity-45",
+          on ? "bg-ink text-surface" : cx("bg-field enabled:hover:bg-hover", (isRecommended || pick) && "ring-2 ring-inset ring-status-needs"),
+          className,
+        )}
+      >
+        {hint !== undefined && (renderHint ? renderHint(hint) : <DigitHint n={hint} />)}
+        {multi && (
+          <span className={cx("flex size-4 shrink-0 items-center justify-center rounded-[5px] transition-colors duration-200",
+            on ? "bg-surface text-ink" : "text-transparent shadow-[inset_0_0_0_1.5px_var(--line-strong)]")}>
+            <Icon name="check" size={11} stroke={3} />
+          </span>
+        )}
+        {/* the consequence sits beside the label when the whole sentence fits there, else it moves to the next line
+            whole; never cut: seeing where an option leads before pressing it is the point of the row (#23243) */}
+        <span className="flex min-w-0 flex-1 flex-wrap items-baseline gap-x-2.5">
+          <span className="shrink-0 text-meta font-semibold whitespace-nowrap">{shown.text}{tags}</span>
+          {desc && <span className={cx("min-w-0 grow text-label [overflow-wrap:anywhere]", on ? "opacity-80" : "text-ink-2")}>{desc}</span>}
+        </span>
+        {/* a press answers: no "›", which opens something everywhere else */}
+      </button>
+    );
+  }
   return (
     <button type="button" aria-pressed={on} disabled={disabled} onClick={handleClick} {...(marker ? { "data-tap-answer": "" } : {})} className={cx("touch-hit -mx-1.5 flex items-start gap-2 rounded-control px-1.5 py-1.5 text-left transition-colors duration-100 enabled:hover:bg-hover disabled:opacity-40", className)}>
       {hint !== undefined && (renderHint ? renderHint(hint) : <DigitHint n={hint} />)}
@@ -86,8 +124,7 @@ export function Choice({
       <span className="min-w-0">
         <span className={cx("block text-[13px] transition-colors", on ? "text-ink" : "text-ink-2")}>
           {shown.text}
-          {isRecommended && (renderRecommendedTag ? renderRecommendedTag("option") : <RecommendedTag />)}
-          {pick && (renderRecommendedTag ? renderRecommendedTag("assistant") : <RecommendedTag assistant />)}
+          {tags}
         </span>
         {desc && <span className="block text-[12px] leading-snug text-ink-3">{desc}</span>}
       </span>

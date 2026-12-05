@@ -30,7 +30,7 @@ import { dropAnswered, getSession, useStore, type AnsweredCard as Answered } fro
 import { useChildRow } from "../../lib/use-child-sessions";
 import { isSide } from "../../lib/side-fold";
 import { Button, Collapse, cx, EASE, IconButton, Kbd, Loading, Menu, SECRET_INPUT, toast, useMenu } from "../../ui/atoms";
-import { Icon } from "../../ui/icons";
+import { Icon, type IconName } from "../../ui/icons";
 import { Markdown } from "../../ui/Markdown";
 import { ANSWERED_LIST_MAX, cardFold, cardLine, nextWaiting, PLAN_MAX, showsAnswered } from "./dock";
 import { useCardCut } from "./card-cut";
@@ -141,7 +141,16 @@ const StackCount = createContext(0);
  *  which opens them all; opened, "Show first only" in the same place, which folds them back. */
 const QueueSlot = createContext<{ position: number; total: number; open: boolean; onToggle: () => void } | null>(null);
 
-export function Card({ title, titleContent, subtitle, subtitleRole, kicker, onDismiss, headerHandBack = false, skip, busy, children, footer, looking = false, compact = false, dotTone = "warm", cardKeys, tapGuard, previewWhenTitleHidden }: { title: string; titleContent?: React.ReactNode; subtitle?: React.ReactNode; subtitleRole?: "status"; kicker: string; onDismiss?: () => void; headerHandBack?: boolean; skip?: { run: () => void; error?: string }; busy?: boolean; children: React.ReactNode; footer: React.ReactNode; looking?: boolean; compact?: boolean; dotTone?: "warm" | "needs"; cardKeys?: CardKeys; tapGuard?: { ref: RefObject<HTMLDivElement | null> }; previewWhenTitleHidden?: boolean }) {
+/** What the card asks of the reader, in the header: its icon and word in the kind's own tone, as a decision says it
+ *  (DecisionRow.tsx, #23243). The kinds that do not pass one yet keep the old kicker line. */
+export type CardKind = {
+  icon: IconName; word: string; tone: "needs" | "attention" | "green" | "quiet";
+  /** After the kind when the card names no source (AskedFrom): what it is about, as a question's own header says it. */
+  detail?: string;
+};
+const KIND_TONE: Record<CardKind["tone"], string> = { needs: "text-status-needs-ink", attention: "text-attention", green: "text-green", quiet: "text-ink-2" };
+
+export function Card({ title, titleContent, subtitle, subtitleRole, kicker, kind, onDismiss, headerHandBack = false, skip, busy, children, footer, looking = false, compact = false, dotTone = "warm", cardKeys, tapGuard, previewWhenTitleHidden }: { title: string; titleContent?: React.ReactNode; subtitle?: React.ReactNode; subtitleRole?: "status"; kicker: string; kind?: CardKind; onDismiss?: () => void; headerHandBack?: boolean; skip?: { run: () => void; error?: string }; busy?: boolean; children: React.ReactNode; footer: React.ReactNode; looking?: boolean; compact?: boolean; dotTone?: "warm" | "needs"; cardKeys?: CardKeys; tapGuard?: { ref: RefObject<HTMLDivElement | null> }; previewWhenTitleHidden?: boolean }) {
   const marks = useContext(CardMarks);
   const sending = useContext(SendingAnswer);
   const from = useContext(AskedFrom);
@@ -255,6 +264,33 @@ export function Card({ title, titleContent, subtitle, subtitleRole, kicker, onDi
                   </p>
                 )}
               </>
+            ) : kind ? (
+              <>
+                {/* what it asks of you, then where it comes from: the kind is the header, never the card's own topic;
+                    a hand back the card keeps in its header (#23385) sits at the row's end with the header's controls */}
+                <div data-card-kicker-row={handBackInHeader ? "" : undefined} className="mb-1 flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
+                  <div className="flex min-w-0 flex-1 items-center gap-1.5 text-label text-ink-2">
+                    <span className={cx("flex shrink-0 items-center gap-1 font-semibold", looking ? "text-ink-3" : KIND_TONE[kind.tone])}>
+                      <Icon name={kind.icon} size={13} className="shrink-0" />
+                      {kind.word}
+                    </span>
+                    {(from || kind.detail) && (
+                      <>
+                        <span aria-hidden className="shrink-0 text-ink-3">·</span>
+                        <span data-permission-from={Boolean(from) || undefined} title={from || kind.detail} className="min-w-0 flex-1 truncate">{from || kind.detail}</span>
+                      </>
+                    )}
+                    {marks}
+                  </div>
+                  {handBackInHeader && (
+                    <div className="ml-auto flex flex-wrap items-center justify-end gap-x-2 gap-y-1">
+                      {headerControls}
+                      {handBack}
+                    </div>
+                  )}
+                </div>
+                <div ref={head} className="text-card-title leading-snug font-semibold text-ink">{titleContent ?? title}</div>
+              </>
             ) : (
               <>
                 {handBackInHeader ? (
@@ -283,7 +319,7 @@ export function Card({ title, titleContent, subtitle, subtitleRole, kicker, onDi
           </div>
         )}
         <div className={compact ? "mt-2.5" : "mt-2"}>
-          {from && <p data-permission-from title={from} className="mb-2 truncate text-[12px] leading-snug text-ink-3">{from}</p>}
+          {from && !kind && <p data-permission-from title={from} className="mb-2 truncate text-[12px] leading-snug text-ink-3">{from}</p>}
           {children}
         </div>
         {/* out of To decide (where the decision actions row says it), Skip sits beside Hand back, drawn the same way */}
@@ -677,6 +713,7 @@ export function QuestionCard({ ix, canApprove, onAnswer }: { ix: Interaction; ca
   const card = (
     <Card
       kicker={q.header || t("chat-interactions.question")}
+      kind={{ icon: "hand", word: t("chat-interactions.question"), tone: "needs", detail: q.header || undefined }}
       title={q.question}
       titleContent={ix.format === "markdown" ? <Markdown text={q.question} small compact /> : q.question.includes("`") ? renderInlineCode(q.question) : undefined}
       looking={looking}
@@ -724,9 +761,9 @@ export function QuestionCard({ ix, canApprove, onAnswer }: { ix: Interaction; ca
           </dl>
         </div>
       )}
-      <div key={qi} className="flex flex-col gap-0.5" style={{ animation: `fade-up 300ms ${EASE} both` }}>
+      <div key={qi} className="flex flex-col gap-1.5" style={{ animation: `fade-up 300ms ${EASE} both` }}>
         {(q.options ?? []).map((o, i) => (
-          <Choice key={o.label} on={(picked[qi] ?? []).includes(o.label)} multi={q.multi_select} label={o.label} desc={o.description} pick={picks[qi]?.length ? picks[qi].includes(o.label) : q.recommend === o.label} hint={keys.focused && i < 9 ? i + 1 : undefined} disabled={localOnly && o.action !== "defer"} onClick={() => toggle(o.label)} marker />
+          <Choice key={o.label} on={(picked[qi] ?? []).includes(o.label)} multi={q.multi_select} label={o.label} desc={o.description} pick={picks[qi]?.length ? picks[qi].includes(o.label) : q.recommend === o.label} hint={keys.focused && i < 9 ? i + 1 : undefined} disabled={localOnly && o.action !== "defer"} onClick={() => toggle(o.label)} marker row />
         ))}
         <label className="-mx-1.5 flex items-center gap-2 rounded-control px-1.5 py-1.5 transition-colors focus-within:bg-hover hover:bg-hover">
           <span aria-hidden className="size-4 shrink-0" />
