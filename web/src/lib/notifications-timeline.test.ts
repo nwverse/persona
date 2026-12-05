@@ -284,6 +284,21 @@ describe("a card that asked several questions (#23282)", () => {
     expect(item.outcomeText).toBe("Project B：Yes · Later");
   });
 
+  it("gives the details panel each question with its own answer, in the questions' order (#23839)", () => {
+    const item = build(card({
+      "Which option for project C?": "Option 3",
+      "Which option for project A?": "Option 1",
+      "Which option for project B?": "Option 2",
+    }));
+    expect(item.answers).toEqual([
+      { label: "Project A：Which option for project A?", answer: "Option 1" },
+      { label: "Project B：Which option for project B?", answer: "Option 2" },
+      { label: "Project C：Which option for project C?", answer: "Option 3" },
+    ]);
+    // a question card asks for nothing to run, so there is nothing to show as it came
+    expect(item.raw).toBeUndefined();
+  });
+
   it("leaves a one-question card as it was", () => {
     const one = card({ "Which option for project A?": "Option 1" });
     one.interaction = { ...one.interaction, questions: [one.interaction.questions![0]] };
@@ -291,6 +306,29 @@ describe("a card that asked several questions (#23282)", () => {
     expect(item.title).toBe("Project A");
     expect(item.summary).toBe("Which option for project A?");
     expect(item.outcomeText).toBe("Option 1");
+  });
+});
+
+describe("what a permission card asked for (#23839)", () => {
+  it("is the tool's name over its input, for the details panel", () => {
+    const rec: InteractionHistoryRecord = {
+      interaction: {
+        id: "ix_perm",
+        kind: "permission",
+        machine_id: "mac-1",
+        session_id: "agent-1",
+        tool_name: "todo_complete",
+        tool_input: { id: "td_42", title: "Tidy the reading notes" },
+        created_at: "2026-12-01T09:00:00Z",
+      } as Interaction,
+      status: "resolved",
+      resolved_at: "2026-12-01T09:01:00Z",
+      resolution: { allow: true },
+    };
+    const item = buildUnifiedNotifications({ notifications: [], pendingInteractions: [], interactionHistory: [rec], todos: [], conversations, agentSessions, machines })[0];
+    expect(item.raw).toBe('todo_complete\n{\n  "id": "td_42",\n  "title": "Tidy the reading notes"\n}');
+    expect(item.outcomeKind).toBe("allowed");
+    expect(item.answers).toEqual([]);
   });
 });
 

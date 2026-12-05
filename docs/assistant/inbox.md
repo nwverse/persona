@@ -1228,7 +1228,12 @@ where something needs you.
   its rows leave the time to the heading and the menu (DESIGN_SYSTEM 5.8). Why a tint and not a solid fill: six solid marks down a list
   read as six warnings, which a record that went fine is not. The owner approved this design in the Persona main chat on 2026-12-06.
 - **Filters**: one "All ⌄" menu at the end of the filter row (#23839), whose trigger says the kind on show: All ·
-  Notifications · Decisions · Cards · Scheduled tasks, the same words as iPhone's (#23025). History has no handled / unhandled state of its own (the D8 decision): the Unhandled ·
+  Notifications · Decisions · Cards · Scheduled tasks, the same words as iPhone's (#23025).
+- **Details without leaving the list (#23839)**: a row opens what the record says — a panel at the right of the list on
+  a wide screen, the phone's sheet on a narrow one — with when it happened, where its card was answered (when the
+  record says), where it came from, how it stands, then each question with the answer it got, and for a permission card
+  what was asked as it came, with a way to copy it. Open conversation / Open to-do are its footer and the row's ⋯ menu,
+  the two ways out of the list; the row itself no longer jumps away (iPhone opens its drawer the same way, #23228). History has no handled / unhandled state of its own (the D8 decision): the Unhandled ·
   Handled · All filter, the Handled word and Mark handled / Reopen are gone from it, and nothing on the page counts. The hub keeps
   recording its own handled state for the records it already has (`docs/assistant/assistant.md`); stored records are not migrated.
 - **Ways in**: the switch; web `/inbox?view=history` (`&focus=<id>` lands on a record), `/notifications` and `/notifications/<id>`, the

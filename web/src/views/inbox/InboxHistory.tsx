@@ -28,6 +28,7 @@ import { userCards } from "../../lib/supervisor-held";
 import { Button, cx, Loading, Menu } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 import type { MenuAt } from "../../ui/menu-model";
+import { HistoryDetails } from "./HistoryDetails";
 import { HistoryRow, HistoryRunRow } from "./HistoryRow";
 
 let notificationsScope = 0;
@@ -98,6 +99,7 @@ function HistoryPanel({ scope, focus, reload }: { scope: number; focus?: string;
   const [fallbackMode, setFallbackMode] = useState(false);
   const [typeFilter, setTypeFilter] = useState<UnifiedNotificationTypeFilter>("all");
   const [filterMenu, setFilterMenu] = useState<MenuAt | null>(null);
+  const [openId, setOpenId] = useState<string | undefined>(undefined);
   const seq = useRef(0);
 
   const load = useCallback(async () => {
@@ -223,6 +225,8 @@ function HistoryPanel({ scope, focus, reload }: { scope: number; focus?: string;
     days.flatMap((d) => d.entries),
     target?.id,
   );
+  // the record whose details are on show; a reload or a filter that drops it closes the panel
+  const shown = openId ? visibleItems.find((i) => i.id === openId) : undefined;
 
   // One menu rather than a row of chips (#23839): the trigger says the kind on show, and no choice carries a count
   // (#22964) - a count of what needs you is the hub's to give, not this list's.
@@ -236,7 +240,8 @@ function HistoryPanel({ scope, focus, reload }: { scope: number; focus?: string;
   const chosenTab = typeTabs.find((tab) => tab.id === typeFilter) ?? typeTabs[0];
 
   return (
-    <div className="min-h-0 flex-1 overflow-y-auto" data-inbox-history>
+    <div className="relative flex min-h-0 flex-1">
+      <div className="min-h-0 flex-1 overflow-y-auto" data-inbox-history>
       <div className="mx-auto flex max-w-4xl flex-col px-4 py-4 sm:px-8">
         <div className="flex items-center justify-end">
           <button
@@ -300,9 +305,9 @@ function HistoryPanel({ scope, focus, reload }: { scope: number; focus?: string;
                 <div className="divide-y divide-line overflow-hidden rounded-card bg-surface shadow-card">
                   {day.entries.map((entry) =>
                     entry.kind === "row" ? (
-                      <HistoryRow key={entry.item.id} item={entry.item} focused={entry.item.id === target?.id} showTime={day.today} />
+                      <HistoryRow key={entry.item.id} item={entry.item} focused={entry.item.id === target?.id} showTime={day.today} onOpen={(i) => setOpenId(i.id)} />
                     ) : (
-                      <HistoryRunRow key={entry.id} id={entry.id} items={entry.items} focus={target?.id} showTime={day.today} defaultOpen={openRun === entry.id} />
+                      <HistoryRunRow key={entry.id} id={entry.id} items={entry.items} focus={target?.id} showTime={day.today} defaultOpen={openRun === entry.id} onOpen={(i) => setOpenId(i.id)} />
                     ),
                   )}
                 </div>
@@ -310,7 +315,9 @@ function HistoryPanel({ scope, focus, reload }: { scope: number; focus?: string;
             ))}
           </div>
         )}
+        </div>
       </div>
+      {shown && <HistoryDetails item={shown} onClose={() => setOpenId(undefined)} />}
     </div>
   );
 }

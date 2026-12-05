@@ -232,8 +232,35 @@ describe("Inbox History tab", () => {
     expect(row("ntf:run_failed").dataset.notificationTone).toBe("failed");
     expect(row("ntf:run_failed").querySelector("[data-notification-state]")?.textContent).toBe(t("notifications.routine_run_failed"));
 
-    // The whole row is the way to where the record came from.
-    expect(row("ntf:ntf_alert").querySelector<HTMLAnchorElement>("[data-notification-primary-link]")?.getAttribute("href")).toBe("/persona/sched-canary?machine=mac-1");
+    // The whole row opens what the record says, without leaving the list (#23839); the way out is the panel's footer.
+    await act(async () => {
+      row("ntf:ntf_alert").querySelector<HTMLButtonElement>("[data-notification-open]")!.click();
+    });
+    const panel = () => host.querySelector<HTMLElement>("[data-history-details]")!;
+    expect(panel().dataset.historyDetails).toBe("ntf:ntf_alert");
+    const facts = panel().querySelector("[data-history-facts]")!.textContent!;
+    expect(facts).toContain(t("notifications.details_when"));
+    expect(facts).toContain(whenExact(ago(10 * MIN)));
+    expect(facts).toContain("Canary Watch");
+    expect(panel().textContent).toContain("All regions healthy");
+
+    // the answered card says its question and the answer it got
+    await act(async () => {
+      row("ix:ix_replied").querySelector<HTMLButtonElement>("[data-notification-open]")!.click();
+    });
+    expect(panel().dataset.historyDetails).toBe("ix:ix_replied");
+    const answers = panel().querySelector("[data-history-answers]")!.textContent!;
+    expect(answers).toContain("Merge to main?");
+    expect(answers).toContain("Yes");
+    expect(panel().querySelector("[data-history-facts]")!.textContent).toContain("在「Work browser」上");
+
+    const ways = [...panel().querySelectorAll("button")].filter((b) => b.textContent === t("notifications.open_conversation"));
+    expect(ways).toHaveLength(1);
+    window.history.replaceState(null, "", "/inbox?view=history");
+    await act(async () => {
+      ways[0].click();
+    });
+    expect(location.pathname + location.search).toBe("/persona/chat-main?machine=mac-1");
 
     // The two successes of one task are one row that opens in place.
     const runRow = host.querySelector<HTMLElement>("[data-notification-run]")!;
@@ -303,6 +330,44 @@ describe("Inbox History tab", () => {
     expect(rows()).toEqual(["ntf:run_ok"]);
     expect(trigger().dataset.historyFilter).toBe("routine_push");
     expect(trigger().textContent).toBe(t("notifications.type_routine_push"));
+  });
+
+  it("shows a permission card's request as it came, with a way to copy it", async () => {
+    const history: InteractionHistoryRecord[] = [
+      {
+        interaction: {
+          id: "ix_perm",
+          kind: "permission",
+          machine_id: "mac-1",
+          session_id: "chat-main",
+          tool_name: "todo_complete",
+          tool_input: { id: "td_42" },
+          created_at: ago(40 * MIN),
+        },
+        status: "resolved",
+        resolved_at: ago(39 * MIN),
+        resolution: { allow: true },
+      },
+    ];
+    apiMock.mockImplementation(async (path: string) => {
+      if (path.startsWith("/assistant/notifications")) return { notifications: [] };
+      if (path.startsWith("/interactions/history")) return { interactions: history };
+      throw new Error(`unexpected api call: ${path}`);
+    });
+    await act(async () => {
+      root.render(<InboxHistory />);
+    });
+    await flush();
+
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('[data-notification-row="ix:ix_perm"] [data-notification-open]')!.click();
+    });
+    const panel = host.querySelector<HTMLElement>("[data-history-details]")!;
+    expect(panel.querySelector("[data-history-raw]")?.textContent).toBe('todo_complete\n{\n  "id": "td_42"\n}');
+    expect(panel.querySelector(`button[aria-label="${t("notifications.details_copy")}"]`)).not.toBeNull();
+    // a permission card answers no question, so where it stands is a fact of its own
+    expect(panel.querySelector("[data-history-facts]")?.textContent).toContain(t("notifications.outcome_allowed"));
+    expect(panel.querySelector("[data-history-answers]")).toBeNull();
   });
 
   it("opens the merged row that holds the record a link names", async () => {
@@ -391,7 +456,14 @@ describe("Inbox History tab", () => {
 
     const rows = [...host.querySelectorAll<HTMLElement>("[data-notification-row]")];
     expect(rows.map((el) => el.dataset.notificationRow)).toEqual(["ntf:run:r_legacy"]);
-    expect(rows[0].querySelector<HTMLAnchorElement>("[data-notification-primary-link]")?.getAttribute("href")).toBe("/persona/sched-legacy?machine=mac-1");
+    await act(async () => {
+      rows[0].querySelector<HTMLButtonElement>("[data-notification-open]")!.click();
+    });
+    window.history.replaceState(null, "", "/inbox?view=history");
+    await act(async () => {
+      [...host.querySelectorAll<HTMLButtonElement>("[data-history-details] button")].find((b) => b.textContent === t("notifications.open_conversation"))!.click();
+    });
+    expect(location.pathname + location.search).toBe("/persona/sched-legacy?machine=mac-1");
   });
 
   it("shows localized plain-language held reasons in en, zh-Hans, and ja, falls back on unknown reasons, and hides them when not held", async () => {
