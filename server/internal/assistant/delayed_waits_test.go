@@ -727,7 +727,7 @@ type compareValueGate struct {
 
 func (st *compareValueGate) CompareSetting(ctx context.Context, key string, revision int64, value any) (bool, error) {
 	if st.before != nil {
-		if err := st.before(value.(delayedWaitDoc)); err != nil {
+		if err := st.before(*value.(*delayedWaitDoc)); err != nil {
 			return false, err
 		}
 	}
