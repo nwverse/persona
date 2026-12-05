@@ -2,9 +2,9 @@
 # model-execution files and the launch catalog. This file describes the whole move: the "stay" lines below are the
 # files -set names that stay in the root (the settings tool's model entries, the sources' model, the Feishu agent's
 # existing conversations, and the root's integration tests that build a Service or a root test rig), so the command
-# needs no -stay of its own. Replay it from server/ on the commit before the move, after the two preparation commits
-# (refactor(assistant): put the models' boundary on one side before they move; reach the models' state through
-# methods):
+# needs no -stay of its own. Replay it from server/ on the commit before the move, after the three preparation commits
+# (put the models' boundary on one side before they move; reach the models' state through methods; keep the launch
+# resolve's start, custody and caller halves in the root):
 #   go run ./scripts/assistant_extract -tests -export-members \
 #     -set candidate_,execution_,keyrotate_,launcher_,model_,models_,capacity.go,compatibility.go,keyrotate.go,launch_catalog.go,models.go,profile_trial.go,purpose_circuit.go,purpose_failure_kind_test.go,schedule_view_memo.go,switch_level.go,tier_pick.go \
 #     -state models,health,purposeHealth,modelPicks,tierRank,execChannels,lastGood,discoveredAllowAll \
@@ -62,7 +62,11 @@ export importResult LauncherImportResult
 export execVerdict.wire ProtoVerdict
 export modelPick.wire ProtoPick
 
-# The root's integration tests that build a Service, and the source files -set names that stay.
+# The root's integration tests that build a Service, and the source files -set names that stay. The codemod moves a
+# whole test file or none, so the tests of a file that stays and needs no root code (the key rotation's two files
+# moved whole; 47 more files gave up part of their tests) were moved by hand afterwards: the commit "test(assistant):
+# move the models' own tests into the component" lists them, and models/fixture_test.go holds what they need of the
+# root's test helpers.
 stay candidate_dispatch_test.go
 stay candidate_headroom_test.go
 stay candidate_policy_test.go
@@ -82,8 +86,6 @@ stay execution_pools_module_test.go
 stay execution_pools_routing_test.go
 stay execution_pools_test.go
 stay execution_test.go
-stay keyrotate_proxy_test.go
-stay keyrotate_test.go
 stay launcher_balance_test.go
 stay launcher_fallback_kind_test.go
 stay launcher_fit_lastseen_test.go
