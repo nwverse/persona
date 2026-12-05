@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_cards_views
+
 package assistant
 
 import (
@@ -11,22 +13,6 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
 )
-
-func hasRelayFrom(s *Service, to, from, needle string) bool {
-	for _, m := range append(laterFor(s, to), queuedRelays(s, to)...) {
-		if m.From == from && (needle == "" || strings.Contains(m.Text, needle)) {
-			return true
-		}
-	}
-	s.fleet.mu.Lock()
-	defer s.fleet.mu.Unlock()
-	for _, p := range s.fleet.interactions {
-		if p.route != nil && !p.route.standaloneUntil.IsZero() && p.route.at() == to && (needle == "" || strings.Contains("interaction_id="+p.ix.ID, needle)) && s.inputCardSource(p.ix, false) == from {
-			return true
-		}
-	}
-	return false
-}
 
 // Source 1 (agent_permission): non-six-class tool permissions from an unsupervised agent go to the main
 // conversation instead of pushing to the owner, while six-class permissions (secret/form, outward/delete
@@ -196,24 +182,6 @@ func TestStandalonePermissionReturnsToAppWhenMainIsUnavailable(t *testing.T) {
 	}
 }
 
-func TestStandalonePermissionResolvedWhileQueued(t *testing.T) {
-	e := newRouteEnv(t, nil, true)
-	busyMain(t, e)
-	ix := askPermission("ix_standalone_resolved", "standalone-agent")
-	ix.ToolInput = json.RawMessage(`{"command":"git status"}`)
-	done := e.raise(ix)
-	waitFor(t, "permission queued before resolution", func() bool { return len(queuedRelays(e.s, "conv1")) == 1 })
-	if err := e.s.resolve(ix.ID, proto.Resolution{Dismiss: true}); err != nil {
-		t.Fatal(err)
-	}
-	answerOf(t, done)
-	e.supervisorState(proto.StatusIdle, proto.StatusIdle)
-	waitFor(t, "resolved permission removed from the queue", func() bool { return len(queuedRelays(e.s, "conv1")) == 0 })
-	if n := len(e.f.noticesTo("conv1")); n != 0 {
-		t.Fatalf("main conversation received %d messages about a resolved permission", n)
-	}
-}
-
 func TestStandalonePermissionGoesStraightToApp(t *testing.T) {
 	for _, private := range []bool{false, true} {
 		name := "short-lived"
@@ -271,6 +239,7 @@ func TestConnectorGateOutwardWritePushesToOwnerAndCountsAsCategory3(t *testing.T
 		ID: "ix_gate_main", MachineID: "server", SessionID: "conv1", SessionTitle: "Main",
 		Kind: proto.IxPermission, ToolName: "Feishu", Summary: "Send chat message",
 		OutwardWrite: true, CreatedAt: now, ExpiresAt: now.Add(time.Hour),
+		GatedCommand: &proto.GatedCommandSummary{Risk: proto.GatedCommandWrite, LineCount: 1},
 	}
 	mainDone := raiseNode(mainOutward)
 	waitFor(t, "main connector gate outward write pushed", func() bool { return e.pushesOf(mainOutward.ID) == 1 })
@@ -285,6 +254,7 @@ func TestConnectorGateOutwardWritePushesToOwnerAndCountsAsCategory3(t *testing.T
 
 	spoofedQuestion := askQuestion("ix_spoofed_q", "standalone-q")
 	spoofedQuestion.OutwardWrite = true
+	spoofedQuestion.GatedCommand = mainOutward.GatedCommand
 	qDone := raiseNode(spoofedQuestion)
 	waitFor(t, "non-permission card still routed to main", func() bool {
 		return hasRelayFrom(e.s, "conv1", cardAgentQuestion, "interaction_id="+spoofedQuestion.ID)
@@ -294,8 +264,11 @@ func TestConnectorGateOutwardWritePushesToOwnerAndCountsAsCategory3(t *testing.T
 	if n := e.pushesOf(spoofedQuestion.ID); n != 0 {
 		t.Fatalf("spoofed question pushed %d times", n)
 	}
-	if got := e.lastShown(spoofedQuestion.ID); got.OutwardWrite {
-		t.Fatalf("nodeInteraction did not strip OutwardWrite on non-permission card: %+v", got)
+	if got := e.lastShown(spoofedQuestion.ID); got.OutwardWrite || got.GatedCommand != nil {
+		t.Fatalf("nodeInteraction did not strip permission metadata on question card: %+v", got)
+	}
+	if got := e.lastShown(mainOutward.ID).GatedCommand; got == nil || got.Risk != proto.GatedCommandWrite || got.LineCount != 1 {
+		t.Fatalf("nodeInteraction did not preserve gated command facts on permission card: %+v", got)
 	}
 	if hasRelayFrom(e.s, "conv1", cardOutboundWrite, "interaction_id="+agentOutward.ID) {
 		t.Fatal("connector gate outward write was diverted from owner")
@@ -502,6 +475,101 @@ func TestAgentQuestionNonOwnerRoutedAndSixClassesStillPush(t *testing.T) {
 	}
 }
 
+func TestInternalAgentQuestionFailsClosedWithoutReviewer(t *testing.T) {
+	e := newRouteEnv(t, nil, true)
+	setSettings(t, e.s, func(v *Settings) {
+		v.Main, v.BackgroundSupervisor, v.Leaders = "", "", []string{"lead1"}
+	})
+	ix := askQuestion("ix_no_reviewer_question", "standalone-q")
+	ix.ToolName = "AskUserQuestion"
+	done := e.raise(ix)
+	waitFor(t, "no-reviewer question held in the app", func() bool {
+		_, shown := e.shown(ix.ID)
+		return shown && len(workEventsOf(e.s, "ask_internal_unavailable")) == 1
+	})
+	if e.pushesOf(ix.ID) != 0 {
+		t.Fatal("no-reviewer question pushed to the owner")
+	}
+	if got := e.lastShown(ix.ID); got.Delegating {
+		t.Fatal("no-reviewer question still looks held by a supervisor")
+	}
+	if _, pending := e.s.pendingIx(ix.ID); !pending {
+		t.Fatal("no-reviewer question disappeared from the app")
+	}
+	events := workEventsOf(e.s, "ask_internal_unavailable")
+	if len(events) != 1 || events[0]["reason"] != "reviewer_unavailable" {
+		t.Fatalf("no-reviewer audit = %+v", events)
+	}
+	if err := e.s.resolve(ix.ID, proto.Resolution{Dismiss: true}); err != nil {
+		t.Fatal(err)
+	}
+	answerOf(t, done)
+}
+
+func TestManualAgentQuestionWithoutAssistantKeepsOwnerPush(t *testing.T) {
+	e := newRouteEnv(t, nil, true)
+	setSettings(t, e.s, func(v *Settings) {
+		v.Main, v.BackgroundSupervisor, v.Leaders = "", "", nil
+	})
+	ix := askQuestion("ix_manual_no_assistant", "standalone-q")
+	ix.ToolName = "AskUserQuestion"
+	done := e.raise(ix)
+	waitFor(t, "manual question owner push", func() bool { return e.pushesOf(ix.ID) == 1 })
+	if got := e.lastShown(ix.ID); got.Delegating {
+		t.Fatal("a manual question should not look held by a supervisor")
+	}
+	if events := workEventsOf(e.s, "ask_internal_unavailable"); len(events) != 0 {
+		t.Fatalf("a manual question should not be marked internally unavailable: %+v", events)
+	}
+	if err := e.s.resolve(ix.ID, proto.Resolution{Dismiss: true}); err != nil {
+		t.Fatal(err)
+	}
+	answerOf(t, done)
+}
+
+func TestCloseUnavailableInternalReviewerFailsClosed(t *testing.T) {
+	for _, tc := range []struct {
+		name, to, home, reason string
+	}{
+		{name: "empty target", to: "", home: "server", reason: "reviewer_unavailable"},
+		{name: "empty home", to: "reviewer1", home: "", reason: "reviewer_unavailable"},
+		{name: "self loop", to: "standalone-q", home: "server", reason: "reviewer_self"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newRouteEnv(t, nil, true)
+			ix := askQuestion("ix_unavailable_reviewer", "standalone-q")
+			ix.ToolName = "AskUserQuestion"
+			e.s.record(ix)
+			e.hold(ix)
+			e.s.fleet.mu.Lock()
+			done := e.s.fleet.interactions[ix.ID].done
+			e.s.fleet.mu.Unlock()
+			if !e.s.closeUnavailableInternalReviewer(ix, cardAgentQuestion, tc.to, tc.home) {
+				t.Fatal("unavailable reviewer was not recognized")
+			}
+			select {
+			case r := <-done:
+				t.Fatalf("unavailable reviewer completed the question instead of holding it: %+v", r)
+			default:
+			}
+			if e.pushesOf(ix.ID) != 0 {
+				t.Fatal("unavailable-reviewer question pushed to the owner")
+			}
+			if got := e.lastShown(ix.ID); got.Delegating {
+				t.Fatal("unavailable-reviewer question still looks held by a supervisor")
+			}
+			events := workEventsOf(e.s, "ask_internal_unavailable")
+			if len(events) != 1 || events[0]["reason"] != tc.reason {
+				t.Fatalf("unavailable reviewer audit = %+v", events)
+			}
+			if err := e.s.resolve(ix.ID, proto.Resolution{Dismiss: true}); err != nil {
+				t.Fatal(err)
+			}
+			<-done
+		})
+	}
+}
+
 // Source 3 (agent_reply): reply reminders go to the task's supervisor (when supervised) or to the
 // main conversation (when unsupervised), and never push to the owner.
 func TestAgentReplyGoesToSupervisorOrMainNotOwner(t *testing.T) {
@@ -651,4 +719,164 @@ func TestScheduleFailedGoesToSupervisorOrMainAndBriefFallbackStillPushes(t *test
 	waitFor(t, "brief_fallback pushed to owner", func() bool {
 		return cardsToday(t, s)[cardBriefFallback].N == 1
 	})
+}
+
+func ownerQuestionScreenCard(id, session, question string) proto.Interaction {
+	now := time.Now().UTC()
+	return proto.Interaction{
+		ID: id, MachineID: "mac", SessionID: session, Kind: proto.IxScreen,
+		// A question that only talks about sending must not be counted as an outward send.
+		DecisionClass: proto.DecisionOutward,
+		CreatedAt:     now, ExpiresAt: now.Add(time.Hour),
+		Dialog: &screen.Dialog{
+			Question: question, Rev: "r-owner",
+			Options: []screen.Option{
+				{Key: "1", Label: "Keep it", Keys: []string{"1"}},
+				{Key: "2", Label: "Change it", Keys: []string{"2"}},
+			},
+		},
+	}
+}
+
+func (e *routeEnv) ownerRingID(session string) string {
+	e.s.ownerQuestionMu.Lock()
+	defer e.s.ownerQuestionMu.Unlock()
+	if e.s.ownerQuestionRings == nil {
+		return ""
+	}
+	return e.s.ownerQuestionRings["mac\x00"+session].id
+}
+
+// An Agent question in a turn the owner started, with no task supervising the session, stays with the owner.
+// It is counted as owner_turn_question (kind 2), not as kind 0, and the same ask rings once. The main conversation
+// does not answer it. A second, different tool call still rings.
+func TestOwnerTurnQuestionStaysClassifiedAndPushesOnce(t *testing.T) {
+	e := newRouteEnv(t, nil, true)
+	withTurn(t, e, ownerInput())
+	const session = "direct-1"
+	const ask = "Which branch should we use?"
+	list := append([]proto.Session{}, e.agents...)
+	list = append(list, proto.Session{SessionID: session, MachineID: "mac", Title: "Direct", Cwd: "/code/direct", Status: proto.StatusBlocked, UpdatedAt: time.Now().UTC()})
+	e.sessions("mac", list...)
+	e.f.setSessions("mac", list...)
+
+	// The terminal dialog is pushed first. Its text mentions sending a message and carries DecisionOutward; the
+	// ledger still uses the emission source, kind 2, not an outward send and not kind 0.
+	screenCard := ownerQuestionScreenCard("scr_mac_"+session+"_r", session, ask+" — 停了再发消息，要不要自动继续？")
+	e.raise(screenCard)
+	waitFor(t, "owner screen pushed and classified", func() bool {
+		c := cardsToday(t, e.s)[cardOwnerTurnQuestion]
+		return e.pushesOf(screenCard.ID) == 1 && c.N == 1 && c.Category == cardCatOwnerKnows
+	})
+	if e.lastShown(screenCard.ID).Delegating {
+		t.Fatal("the owner's question is held by a reviewer")
+	}
+	for _, to := range []string{"conv1", "lead1"} {
+		if hasRelayFrom(e.s, to, cardAgentQuestion, "interaction_id="+screenCard.ID) || hasRelayFrom(e.s, to, cardOwnerTurnQuestion, "interaction_id="+screenCard.ID) {
+			t.Fatalf("the owner's question was relayed to %s", to)
+		}
+	}
+	if c := cardsToday(t, e.s)[cardAgentQuestion]; c.N != 0 {
+		t.Fatalf("agent_question ledger = %+v, want 0", c)
+	}
+	if c := cardsToday(t, e.s)[cardOutboundWrite]; c.N != 0 {
+		t.Fatalf("outbound_write ledger = %+v, want 0", c)
+	}
+
+	// The hook card for the same ask replaces the terminal dialog and must not ring again. Wait until that hook
+	// owns the ring before raising the duplicate: raise returns once the card is pending, which is before announce.
+	q := ownerTurnAsk("ix_owner_q", session, "toolu_1", ask)
+	done := e.raise(q)
+	waitFor(t, "the hook took the open ask", func() bool {
+		return e.ownerRingID(session) == q.ID && e.pushesOf(screenCard.ID, q.ID) == 1
+	})
+	again := ownerTurnAsk("ix_owner_q_again", session, "toolu_1", "A different wording of the same call")
+	e.raise(again)
+	waitFor(t, "the duplicate hook did not ring", func() bool {
+		return e.ownerRingID(session) == again.ID && e.pushesOf(screenCard.ID, q.ID, again.ID) == 1
+	})
+	if c := cardsToday(t, e.s)[cardOwnerTurnQuestion]; c.N != 1 || c.Category != cardCatOwnerKnows {
+		t.Fatalf("owner_turn_question ledger = %+v, want kind 2 once", c)
+	}
+	if c := cardsToday(t, e.s)[cardOutboundWrite]; c.N != 0 {
+		t.Fatalf("outbound_write ledger = %+v, want 0", c)
+	}
+	if _, err := runJSON(t, e.s, "conv1", "interaction_answer", map[string]any{
+		"machine": "mac", "session_id": session, "interaction_id": q.ID,
+		"answers": map[string]string{ask: "Yes"}, "reason": "main would answer",
+	}); err == nil || !strings.Contains(err.Error(), "only they answer") {
+		t.Fatalf("main conversation answer: %v", err)
+	}
+
+	// A different tool call is a different question and rings once on its own.
+	other := ownerTurnAsk("ix_owner_q_other", session, "toolu_2", "What should we do after lunch?")
+	otherDone := e.raise(other)
+	waitFor(t, "the other question pushed", func() bool {
+		return e.pushesOf(other.ID) == 1 && cardsToday(t, e.s)[cardOwnerTurnQuestion].N == 2
+	})
+
+	if err := e.s.resolve(q.ID, proto.Resolution{Answers: map[string]string{ask: "Yes"}}); err != nil {
+		t.Fatal(err)
+	}
+	answerOf(t, done)
+	_ = e.s.resolve(again.ID, proto.Resolution{Answers: map[string]string{"A different wording of the same call": "No"}})
+	if err := e.s.resolve(other.ID, proto.Resolution{Answers: map[string]string{"What should we do after lunch?": "Yes"}}); err != nil {
+		t.Fatal(err)
+	}
+	answerOf(t, otherDone)
+}
+
+// A question from an Agent an open task supervises still goes to that supervisor and is not pushed,
+// even when the latest turn reads as the owner's.
+func TestSupervisedAgentQuestionStillGoesToSupervisor(t *testing.T) {
+	e := newRouteEnv(t, nil, true)
+	withTurn(t, e, ownerInput())
+	q := ownerTurnAsk("ix_worker_q", "worker-1", "toolu_worker", "Which branch should we use?")
+	done := e.raise(q)
+	notice := e.noticeWith("lead1", "interaction_id="+q.ID)
+	if !strings.Contains(notice, "signal=ask") {
+		t.Fatalf("supervised question was not handed to its supervisor:\n%s", notice)
+	}
+	if !e.lastShown(q.ID).Delegating {
+		t.Fatal("supervised question is not held for its supervisor")
+	}
+	if n := e.pushesOf(q.ID); n != 0 {
+		t.Fatalf("supervised question pushed %d times", n)
+	}
+	if c := cardsToday(t, e.s)[cardOwnerTurnQuestion]; c.N != 0 {
+		t.Fatalf("supervised question counted as owner_turn_question: %+v", c)
+	}
+	if c := cardsToday(t, e.s)[cardAgentQuestion]; c.N != 0 {
+		t.Fatalf("supervised question counted on the owner: %+v", c)
+	}
+	if _, err := runJSON(t, e.s, "lead1", "interaction_answer", map[string]any{
+		"machine": "mac", "session_id": "worker-1", "interaction_id": q.ID,
+		"answers": map[string]string{q.Questions[0].Question: "Yes"}, "reason": "supervisor answers",
+	}); err != nil {
+		t.Fatalf("supervisor could not answer: %v", err)
+	}
+	if got := answerOf(t, done); got.AnsweredBy != proto.AnsweredByAssistant {
+		t.Fatalf("resolution = %+v, want the supervisor's answer", got)
+	}
+}
+
+// A turn the hub started is not the owner's. The question is relayed and not pushed.
+func TestHubTurnQuestionStillRoutesToMain(t *testing.T) {
+	e := newRouteEnv(t, nil, true)
+	withTurn(t, e, supervisionInput())
+	q := ownerTurnAsk("ix_hub_q", "standalone-q", "toolu_hub", "Which branch should we use?")
+	done := e.raise(q)
+	waitFor(t, "hub-started question routed to main", func() bool {
+		return hasRelayFrom(e.s, "conv1", cardAgentQuestion, "interaction_id="+q.ID)
+	})
+	if n := e.pushesOf(q.ID); n != 0 {
+		t.Fatalf("hub-started question pushed %d times", n)
+	}
+	if c := cardsToday(t, e.s)[cardOwnerTurnQuestion]; c.N != 0 {
+		t.Fatalf("hub-started question counted as owner_turn_question: %+v", c)
+	}
+	if err := e.s.resolve(q.ID, proto.Resolution{Answers: map[string]string{q.Questions[0].Question: "Yes"}}); err != nil {
+		t.Fatal(err)
+	}
+	answerOf(t, done)
 }

@@ -8,7 +8,9 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/taskworkspace"
 )
 
@@ -17,11 +19,17 @@ type backendLaunch struct {
 	executor     *workspaceExecutor
 	use          string
 	taskDispatch bool
+	pinned       bool
 }
 
 func backendLaunchFrom(ctx context.Context) *backendLaunch {
 	b, _ := ctx.Value(backendLaunchKey{}).(*backendLaunch)
 	return b
+}
+
+func (b *backendLaunch) cwdMismatch() error {
+	j := &b.executor.journal
+	return taskworkspace.Failure("result_mismatch", "start", j.OperationID, "", j.Plan.RootPath)
 }
 
 // Persist the intent before the first command can reach the terminal or runtime.
@@ -31,13 +39,41 @@ func (b *backendLaunch) beforeDispatch(expectedID string) error {
 		return nil // A resume keeps the original session and use.
 	}
 	b.executor.journal.Launch = &taskworkspace.Launch{UseID: b.use, ExpectedSessionID: expectedID, TaskDispatch: b.taskDispatch}
-	return b.executor.save()
+	if err := b.executor.save(); err != nil {
+		b.executor.journal.Launch = nil
+		return err
+	}
+	return nil
+}
+
+// clearConfirmedClosedLaunch releases a fresh launch receipt once its newly
+// created tab has been positively closed and no live session remains. A pinned
+// resume or send never clears the committed launch receipt.
+func (b *backendLaunch) clearConfirmedClosedLaunch(id string) error {
+	if b == nil || b.pinned || b.executor.journal.Launch == nil {
+		return nil
+	}
+	if id == "" {
+		id = b.executor.journal.Launch.ExpectedSessionID
+	}
+	return b.executor.rejectLaunch(id, true)
 }
 
 func (e *workspaceExecutor) startSession(ctx context.Context, req taskworkspace.Request, params json.RawMessage) (any, error) {
 	j := &e.journal
-	problem := func(code string) (any, error) {
-		return taskworkspace.Record{Error: taskworkspace.Failure(code, "start", j.OperationID, "", j.Plan.RootPath)}, nil
+	problem := func(code string, causes ...error) (any, error) {
+		p := taskworkspace.Failure(code, "start", j.OperationID, "", j.Plan.RootPath)
+		for _, cause := range causes {
+			if cause != nil {
+				if re, ok := errors.AsType[*rpc.Error](cause); ok && re.Code != "" && !strings.HasPrefix(re.Message, re.Code+":") {
+					p.Reason = re.Code + ": " + re.Message
+				} else {
+					p = p.WithReason(cause)
+				}
+				break
+			}
+		}
+		return taskworkspace.Record{Error: p}, nil
 	}
 	if !strings.HasPrefix(req.UseID, "launch_") || j.State != "ready" || j.Cleanup != nil || !slices.Contains(j.Uses, req.UseID) {
 		return problem("not_ready")
@@ -63,8 +99,16 @@ func (e *workspaceExecutor) startSession(ctx context.Context, req taskworkspace.
 			if observed := e.observedLaunch(ctx); observed != nil {
 				return map[string]any{"session": observed}, nil
 			}
+			if e.launchStopped(ctx) {
+				j.Launch = nil
+				if err := e.save(); err != nil {
+					return nil, err
+				}
+			}
 		}
-		return problem("operation_unknown")
+		if j.Launch != nil {
+			return problem("operation_unknown")
+		}
 	}
 	if !e.owned(j.Plan.RootPath) {
 		return problem("identity_mismatch")
@@ -96,13 +140,16 @@ func (e *workspaceExecutor) startSession(ctx context.Context, req taskworkspace.
 			if saveErr := e.save(); saveErr != nil {
 				return nil, saveErr
 			}
+			if isPreservedStartRefusal(err) {
+				return nil, err
+			}
 			return problem("engine_start_failed")
 		}
 		if j.Launch != nil {
 			if observed := e.observedLaunch(ctx); observed != nil {
 				return map[string]any{"session": observed}, nil
 			}
-			return problem("operation_unknown")
+			return problem("operation_unknown", err)
 		}
 		return nil, err
 	}
@@ -137,7 +184,49 @@ func (e *workspaceExecutor) recordLaunchSession(id string) error {
 	return e.save()
 }
 
+// A verified close makes the use retryable. When a session ID exists, keep it
+// in the session index so an independent resume cannot bypass the receipt and
+// reopen the rejected start. Never write an empty ID into the session index.
+func (e *workspaceExecutor) rejectLaunch(id string, closed bool) error {
+	if !closed {
+		if id == "" {
+			return nil
+		}
+		return e.recordLaunchSession(id)
+	}
+	if id != "" {
+		if err := e.rememberLaunch(id); err != nil {
+			return err
+		}
+	}
+	if e.journal.Launch == nil {
+		return nil
+	}
+	previous := e.journal.Launch
+	e.journal.Launch = nil
+	if err := e.save(); err != nil {
+		e.journal.Launch = previous
+		return err
+	}
+	return nil
+}
+
+// isPreservedStartRefusal reports coded start refusals whose user-facing reason
+// should reach the hub card intact instead of being replaced with generic engine_start_failed (#21106).
+func isPreservedStartRefusal(err error) bool {
+	switch rpcCode(err) {
+	case proto.CodeAgyPoolFull, proto.CodeAgyUpgrading, proto.CodeAgyColdStartTimeout, proto.CodeAgyIncompatible,
+		proto.CodeWorkspaceStartInFlight, proto.CodeWorkspaceSessionActive:
+		return true
+	default:
+		return false
+	}
+}
+
 // Reconcile the exact identity named before dispatch or returned by the engine.
+// When an engine assigns its own session ID after dispatch (for example, Antigravity
+// ACP) and the start RPC timed out before returning it, a unique live runtime session
+// running in this dedicated task workspace root is reconciled to the launch receipt (#21106).
 func (e *workspaceExecutor) observedLaunch(ctx context.Context) *proto.Session {
 	l := e.journal.Launch
 	id := l.SessionID
@@ -145,10 +234,46 @@ func (e *workspaceExecutor) observedLaunch(ctx context.Context) *proto.Session {
 		id = l.ExpectedSessionID
 	}
 	if id == "" {
+		if !l.TaskDispatch {
+			return nil
+		}
+		var match *proto.Session
+		for _, row := range e.n.sessionList(ctx, true) {
+			if row.Assistant || row.Starting || row.Archived || row.StartError != "" || row.Cwd != e.journal.Plan.RootPath {
+				continue
+			}
+			if row.SourceKind != proto.SourceRuntime && !row.StartedByPersona {
+				continue
+			}
+			switch row.Status {
+			case proto.StatusWorking, proto.StatusIdle, proto.StatusBlocked, proto.StatusDone:
+				if match != nil {
+					return nil // ambiguous: stay fail-closed
+				}
+				cp := row
+				match = &cp
+			}
+		}
+		if match != nil && match.SessionID != "" {
+			if e.recordLaunchSession(match.SessionID) != nil {
+				return nil
+			}
+			return match
+		}
 		return nil
 	}
 	for _, row := range e.n.sessionList(ctx, true) {
-		if row.SessionID != id || row.Cwd != e.journal.Plan.RootPath || row.Starting || row.Archived || row.StartError != "" {
+		if row.SessionID != id || row.Starting || row.Archived || row.StartError != "" {
+			continue
+		}
+		if host.ParsePane(row.PaneID).Kind == host.Orca {
+			a, live := e.n.agent(id)
+			if !live || a.PaneID != row.PaneID {
+				continue
+			}
+			row.Cwd = e.n.backendAgentCwd(ctx, a, true)
+		}
+		if row.Cwd != e.journal.Plan.RootPath {
 			continue
 		}
 		switch row.Status {
@@ -166,18 +291,138 @@ func (e *workspaceExecutor) observedLaunch(ctx context.Context) *proto.Session {
 
 // A disconnected engine or an empty inventory alone cannot release a checkout.
 func (e *workspaceExecutor) launchStopped(ctx context.Context) bool {
-	id := e.journal.Launch.SessionID
+	l := e.journal.Launch
+	if l == nil {
+		return true
+	}
+	confirmedStarted := l.SessionID != ""
+	id := l.SessionID
+	if id == "" {
+		id = l.ExpectedSessionID
+	}
 	if id == "" {
 		return false
 	}
 	n := e.n
 	if h, _, known := n.runtimes.belongs(id); known {
-		if h == nil {
+		return e.runtimeLaunchStopped(ctx, h, id, confirmedStarted)
+	}
+	if runtimeSessionID(id) {
+		return e.unregisteredRuntimeLaunchStopped(ctx, id, confirmedStarted)
+	}
+	return e.terminalLaunchStopped(ctx, id, confirmedStarted)
+}
+
+func (e *workspaceExecutor) launchMatchesWorkspace(cwd string) bool {
+	if cwd == "" {
+		return false
+	}
+	root := e.journal.Plan.RootPath
+	if workspaceSamePath(cwd, root) {
+		return true
+	}
+	return within(realPath(filepath.Clean(cwd)), realPath(root))
+}
+
+func (e *workspaceExecutor) refreshTerminalHostsForRelease(ctx context.Context) error {
+	if err := e.n.refreshHostInventory(ctx, true); err != nil && !errors.Is(err, errNoHost) {
+		return err
+	}
+	return nil
+}
+
+func (e *workspaceExecutor) runtimeConfirmsMissing(ctx context.Context, h *runtimeConn, id string) bool {
+	if h == nil || h.peer == nil {
+		return false
+	}
+	cctx, cancel := context.WithTimeout(ctx, runtimeClaimTimeout)
+	defer cancel()
+	var page struct {
+		Items []json.RawMessage `json:"items"`
+	}
+	err := h.peer.Call(cctx, "session.items", map[string]any{"session_id": id, "limit": 1}, &page)
+	return rpcCode(err) == codeNotFound
+}
+
+func (e *workspaceExecutor) runtimeLaunchStopped(ctx context.Context, h *runtimeConn, id string, confirmedStarted bool) bool {
+	if h == nil {
+		return false
+	}
+	n := e.n
+	if row, ok := h.row(id); ok {
+		if row.Starting || !e.launchMatchesWorkspace(row.Cwd) {
 			return false
 		}
-		row, ok := h.row(id)
-		return ok && row.Cwd == e.journal.Plan.RootPath && !row.Starting && row.Status == proto.StatusOffline && (row.Archived || row.StartError != "")
+		if row.Status == proto.StatusInterrupted {
+			return true
+		}
+		if row.Status != proto.StatusOffline {
+			return false
+		}
+		if row.Archived || row.StartError != "" || row.ReadOnlyReason == stoppedReason || n.stopCause(id) != proto.StopUnknown {
+			return true
+		}
+		cause, hasCause := h.stopCause(id)
+		return hasCause && cause != proto.StopUnknown
 	}
+	if !h.listedSessions() {
+		return false
+	}
+	if err := e.refreshTerminalHostsForRelease(ctx); err != nil {
+		return false
+	}
+	if _, live := n.agent(id); live || n.runtimeSessionLocallyHeld(id) {
+		return false
+	}
+	if cause, hasCause := h.stopCause(id); hasCause && cause != proto.StopUnknown {
+		return true
+	}
+	if n.stopCause(id) != proto.StopUnknown {
+		return true
+	}
+	if !confirmedStarted || !e.runtimeConfirmsMissing(ctx, h, id) {
+		return false
+	}
+	return !n.runtimeSessionLocallyHeld(id)
+}
+
+func (e *workspaceExecutor) unregisteredRuntimeLaunchStopped(ctx context.Context, id string, confirmedStarted bool) bool {
+	n := e.n
+	if _, starting := n.companionStarting(id); starting {
+		return false
+	}
+	if _, pending := n.runtimes.unlistedRuntimeByPrefix(id); pending {
+		return false
+	}
+	if err := e.refreshTerminalHostsForRelease(ctx); err != nil {
+		return false
+	}
+	if _, live := n.agent(id); live || n.runtimeSessionLocallyHeld(id) {
+		return false
+	}
+	if n.stopCause(id) != proto.StopUnknown {
+		return true
+	}
+	if !confirmedStarted {
+		return false
+	}
+	conns := n.runtimes.listedByPrefix(id)
+	if len(conns) == 0 {
+		return false
+	}
+	for _, h := range conns {
+		if _, ok := h.row(id); ok {
+			return e.runtimeLaunchStopped(ctx, h, id, confirmedStarted)
+		}
+		if !e.runtimeConfirmsMissing(ctx, h, id) {
+			return false
+		}
+	}
+	return !n.runtimeSessionLocallyHeld(id)
+}
+
+func (e *workspaceExecutor) terminalLaunchStopped(ctx context.Context, id string, confirmedStarted bool) bool {
+	n := e.n
 	if err := n.refreshHostInventory(ctx, true); err != nil {
 		return false
 	}
@@ -188,9 +433,68 @@ func (e *workspaceExecutor) launchStopped(ctx context.Context) bool {
 		return true
 	}
 	for _, s := range n.sessionList(ctx, false) {
-		if s.SessionID == id && !s.Starting && s.Cwd == e.journal.Plan.RootPath {
-			return s.Status == proto.StatusInterrupted || s.Status == proto.StatusOffline && (s.ReadOnlyReason == stoppedReason || s.Archived)
+		if s.SessionID != id {
+			continue
+		}
+		if s.Starting || !e.launchMatchesWorkspace(s.Cwd) {
+			return false
+		}
+		if s.Status == proto.StatusInterrupted {
+			return true
+		}
+		if s.Status == proto.StatusOffline {
+			if s.ReadOnlyReason == stoppedReason || s.Archived || s.StartError != "" {
+				return true
+			}
+			if s.SourceKind == "codex_app_server" && !n.codexLoaded(id) && !n.startingSession(id) && !n.restarting(id) {
+				return true
+			}
+		}
+		return false
+	}
+	if !confirmedStarted {
+		return false
+	}
+	if !n.recordsLoaded() || n.startingSession(id) || n.restarting(id) || n.runtimes.transcriptOf(id) != "" || n.desktopSession(id) {
+		return false
+	}
+	f, err := n.file(id)
+	if err == nil {
+		n.refresh(id, f)
+		cwd := f.Meta().Cwd
+		if cwd == "" && n.state != nil {
+			if st, ok := n.state.get(id); ok {
+				cwd = st.Cwd
+			}
+		}
+		return e.launchMatchesWorkspace(cwd)
+	}
+	if _, ok := n.codexSource(id); ok {
+		return false
+	}
+	switch rpcNotFoundReason(n.readErr(id, err)) {
+	case proto.NotFoundUnknownSession:
+		return true
+	case proto.NotFoundNoTranscript:
+		if n.state != nil {
+			if st, ok := n.state.get(id); ok && !st.StartedAt.IsZero() && (st.Cwd == "" || e.launchMatchesWorkspace(st.Cwd)) {
+				return true
+			}
 		}
 	}
 	return false
+}
+
+func rpcNotFoundReason(err error) string {
+	var re *rpc.Error
+	if !errors.As(err, &re) || re.Code != codeNotFound || len(re.Data) == 0 {
+		return ""
+	}
+	var data struct {
+		Reason string `json:"reason"`
+	}
+	if json.Unmarshal(re.Data, &data) != nil {
+		return ""
+	}
+	return data.Reason
 }

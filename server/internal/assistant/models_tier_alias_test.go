@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_models
+
 package assistant
 
 import (
@@ -387,7 +389,7 @@ func TestChatSaveTierAliasRollbackOnlyKeepsProfileRevision(t *testing.T) {
 		t.Fatalf("rollback purpose = %+v", gotState.Previous.Purposes["kb"])
 	}
 	models := gotState.Previous.Launchers["chat"]
-	for _, field := range models.fields(nil) {
+	for _, field := range launcherModelFields(&models, nil) {
 		if *field.set == nil {
 			t.Fatalf("%s was cleared", field.name)
 		}
@@ -455,7 +457,7 @@ func TestChatSaveMigratesAliasesInheritedFromCandidateFallback(t *testing.T) {
 	st.reads[launchersManagedKey] = 0
 	st.onRead = func(st *settingsFaultStore, key string, n int) {
 		if key == launchersManagedKey && n > 2 {
-			st.failRead = key
+			st.setFailRead(key)
 		}
 	}
 	st.mu.Unlock()
@@ -532,31 +534,29 @@ func TestChatSaveTierAliasFailuresWriteNothing(t *testing.T) {
 		setup func(*Service, *settingsFaultStore)
 	}{
 		{name: "prefix", key: modelRecordKey("kb"), bind: ModelBinding{Provider: "launcher.chat", Model: "sonnet"}, setup: func(_ *Service, st *settingsFaultStore) {
-			st.failPrefix = errors.New("prefix unavailable")
+			st.setFailPrefix(errors.New("prefix unavailable"))
 		}},
 		{name: "hidden launchers", key: modelRecordKey("kb"), bind: ModelBinding{Model: "sonnet"}, setup: func(_ *Service, st *settingsFaultStore) {
-			st.failKey(launchersHiddenKey, errors.New("hidden unavailable"))
+			st.FailKey(launchersHiddenKey, errors.New("hidden unavailable"))
 		}},
 		{name: "assistant settings", key: modelRecordKey("task.t1"), bind: ModelBinding{Model: "sonnet"}, setup: func(s *Service, st *settingsFaultStore) {
-			st.failKey(settingsKey, errors.New("settings unavailable"))
+			st.FailKey(settingsKey, errors.New("settings unavailable"))
 			s.prefs.mu.Lock()
 			s.prefs.cached = nil
 			s.prefs.mu.Unlock()
 		}},
 		{name: "profiles", key: modelRecordKey("kb"), bind: ModelBinding{Provider: "launcher.chat", Model: "sonnet"}, setup: func(_ *Service, st *settingsFaultStore) {
-			st.failKey(modelProfilesKey, errors.New("profiles unavailable"))
+			st.FailKey(modelProfilesKey, errors.New("profiles unavailable"))
 		}},
 		{name: "rollback", key: modelRecordKey("kb"), bind: ModelBinding{Provider: "launcher.chat", Model: "sonnet"}, setup: func(_ *Service, st *settingsFaultStore) {
-			st.failKey(modelProfileStateKey, errors.New("state unavailable"))
+			st.FailKey(modelProfileStateKey, errors.New("state unavailable"))
 		}},
 		{name: "raw JSON", key: modelRecordKey("kb"), bind: ModelBinding{Provider: "launcher.chat", Model: "sonnet"}, setup: func(_ *Service, st *settingsFaultStore) {
-			st.memStore.mu.Lock()
-			st.memStore.vals[modelKey("broken")] = []byte("{")
-			st.memStore.mu.Unlock()
+			st.memStore.SetRaw(modelKey("broken"), []byte("{"))
 		}},
 		{name: "unknown inherited purpose", key: modelKey("unknown.inherited"), bind: ModelBinding{Model: "sonnet"}},
 		{name: "batch", key: modelRecordKey("kb"), bind: ModelBinding{Provider: "launcher.chat", Model: "sonnet"}, setup: func(_ *Service, st *settingsFaultStore) {
-			st.failSecondPut = true
+			st.setFailSecondPut(true)
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -580,11 +580,11 @@ func TestChatSaveTierAliasFailuresWriteNothing(t *testing.T) {
 func TestChatSaveTierAliasUsesOneManagedSnapshot(t *testing.T) {
 	s, _, st := chatAliasFixture(t)
 	putAliasRecord(t, st, modelRecordKey("kb"), 1, ModelBinding{Model: "sonnet"})
-	st.onRead = func(st *settingsFaultStore, key string, n int) {
+	st.setOnRead(func(st *settingsFaultStore, key string, n int) {
 		if key == launchersManagedKey && n > 2 {
-			st.failRead = key
+			st.setFailRead(key)
 		}
-	}
+	})
 	if code, body := clearChatAliasTiers(t, s); code != 200 {
 		t.Fatalf("save: %d %s", code, body)
 	}

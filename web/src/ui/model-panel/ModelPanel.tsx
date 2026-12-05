@@ -3,6 +3,7 @@ import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useReducer, us
 import { createPortal } from "react-dom";
 import "./ModelPanel.css";
 import { t } from "../../i18n";
+import { QuotaRecheckButton } from "../QuotaRecheckButton";
 import { afterBack, useCloseOnBack } from "../../lib/back-close";
 import {
   cleanSetup,
@@ -12,6 +13,7 @@ import {
   panelSections,
   rowBlock,
   rowCustomizable,
+  shownEffort,
   type PanelConfig,
   type PanelPreset,
   type PanelOverride,
@@ -25,17 +27,19 @@ import { launcherSections, launcherSearch, quickPicks } from "../../lib/launcher
 import { modelFirstView, type ModelFirstRecommendation } from "../../lib/model-first";
 import type { PanelBlock } from "../../lib/model-families";
 import { navigate } from "../../lib/router";
-import { weeklyQuota, type LauncherQuotaAnswer } from "../../lib/quota";
+import { quotaReset, weeklyQuota, type LauncherQuotaAnswer } from "../../lib/quota";
 import { hasFinePointer, keyboardFrame } from "../../lib/viewport";
-import { settingsHref } from "../../views/settings/nav";
+import { settingsHref } from "../../lib/settings-href";
 import { Button, cx, Spinner } from "../atoms";
 import { Icon } from "../icons";
 import { NARROW_QUERY, returnFocus, SHEET_QUERY, useMedia } from "../overlay";
-import { LauncherColumn, LevelColumn, SAVED_SIDE, SpeedSwitch } from "./Columns";
+import { AxisColumn, LauncherColumn, LevelColumn, SAVED_SIDE, SpeedSwitch } from "./Columns";
+import { axisChoices, entryOf, pairSource, routeAxes, routeWords, runtimeName, sourceFor } from "../../lib/route-axes";
+import { effortTitle } from "../../lib/session-actions";
 import { Flyout, type FlyoutMode } from "./Flyout";
 import { LauncherRow } from "./LauncherRow";
 import { Row } from "./Row";
-import { usePanelStore } from "./store";
+import { useModelGroupRules, usePanelStore } from "./store";
 
 export interface ModelPanelProps {
   /** The element it opens from (the pill); the panel opens above it, right edges aligned. */
@@ -51,6 +55,7 @@ export interface ModelPanelProps {
   onApplyCurrent?: (patch: PanelOverride) => Promise<boolean>;
   /** Refreshes a provider's catalog (also used for Retry). */
   onReload?: (provider: string) => void;
+  onCheckQuota?: (provider: string) => Promise<void>;
   /** Forgets a typed model ID (#1644). */
   onForget?: (provider: string, model: string) => void;
   /** Drawn inside the flyout of the model that runs now, under its controls (Claude Code's ultracode switch, #3428). */
@@ -83,10 +88,12 @@ export interface ModelPanelProps {
   /** A dialog the caller opened about the pick on its way is above the panel: the panel sits under its backdrop and
    *  doesn't close on its clicks, focus or Escape (they are the dialog's). */
   held?: boolean;
-  /** Enables dual-view mode starting on the specified view ("models" = deduplicated model-first, "routes" = 3-column routes). */
+  /** Enables dual-view mode starting on the specified view ("models" = deduplicated model-first, "routes" = launcher-first 3-column picker with optional advanced Engine × Channel routing). */
   initialView?: "models" | "routes";
   /** Server-recommended execution combinations used to prefer the best runnable route in model-first view. */
   recommended?: readonly ModelFirstRecommendation[];
+  /** Display name supplied by the execution catalog for an explicit channel. */
+  routeChannelLabel?: (channel: string) => string;
   /** Compact banner rendered above the search bar (e.g. last-known-good recovery bar). */
   banner?: ReactNode;
   /** Inline combination verdict rendered above the model list. */
@@ -101,7 +108,8 @@ const BODY_MIN = 160;
 const PANEL_MAX = 560;
 const GAP = 6;
 const EDGE = 8;
-/** Wide enough for three columns (launchers, models, thinking levels, #12315); narrower keeps one launcher-first column. */
+/** Wide enough for the four columns (engine, channel, models, thinking levels; #12315, four-dimension picker); narrower groups
+ *  the launchers under their engine, each named by its channel. */
 const COLUMNS_QUERY = "(min-width: 768px)";
 /** The columns' body height: their rows are one line each, so the same list needs less room. */
 const COLUMNS_BODY = 352;
@@ -119,16 +127,22 @@ interface Geometry {
 
 const rowsOf = (list: HTMLElement | null) => (list ? [...list.querySelectorAll<HTMLElement>("[data-panel-row], [data-panel-launcher]")] : []);
 
-export function ModelPanel({ anchor, onClose, providers, state, scope, onPick, onApplyCurrent, onReload, onForget, quotas, currentExtra, currentExtraReset, header, follow, presets, onPreset, engines, onHelp, onConfigure, held, initialView, recommended, banner, routeNote, onInspect }: ModelPanelProps): ReactNode {
+export function ModelPanel({ anchor, onClose, providers, state, scope, onPick, onApplyCurrent, onReload, onCheckQuota, onForget, quotas, currentExtra, currentExtraReset, header, follow, presets, onPreset, engines, onHelp, onConfigure, held, initialView, recommended, routeChannelLabel, banner, routeNote, onInspect }: ModelPanelProps): ReactNode {
   const store = usePanelStore(scope);
   const listId = useId();
   const dualView = initialView !== undefined;
   const [view, setView] = useState<"models" | "routes">(initialView ?? "routes");
+  const [routingMode, setRoutingMode] = useState<"launchers" | "axes">("launchers");
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(() => new Set(state.current ? [state.current.provider] : []));
   const [query, setQuery] = useState("");
   // families unfolded during this opening ("Earlier versions"); a new opening starts folded again
   const [openFamilies, setOpenFamilies] = useState<ReadonlySet<string>>(() => new Set());
+  // the user's own model groups (Settings › Models › Connections), before the series the panel recognizes by itself
+  const groupRules = useModelGroupRules();
   const searching = query.trim() !== "";
+  // reference prices per one million tokens are an Agents detail: a Persona chat says what a reply cost only in plain
+  // words (docs/web/web.md "What it cost", super rules 0 and 4), so its panel draws none, not even "Price unknown"
+  const showPrice = scope === "agent";
   // a wide screen draws three columns: the launcher chosen on the left lists its models in the middle
   const columns = useMedia(COLUMNS_QUERY);
   const [side, setSide] = useState<string>(() => state.current?.provider ?? providers[0]?.id ?? SAVED_SIDE);
@@ -144,8 +158,9 @@ export function ModelPanel({ anchor, onClose, providers, state, scope, onPick, o
       overrides: store.overrides,
       presets,
       openFamilies,
+      groupRules,
     }),
-    [providers, state, query, store.favorites, store.recent, store.overrides, presets, openFamilies],
+    [providers, state, query, store.favorites, store.recent, store.overrides, presets, openFamilies, groupRules],
   );
   const sections = useMemo(() => launcherSections(input), [input]);
   const quick = useMemo(() => quickPicks(input), [input]);
@@ -163,16 +178,10 @@ export function ModelPanel({ anchor, onClose, providers, state, scope, onPick, o
             overrides: store.overrides,
             openFamilies,
             recommended,
+            groupRules,
           })
         : null,
-    [dualView, view, providers, state, query, store.favorites, store.recent, store.overrides, openFamilies, recommended],
-  );
-  const matches = providers.filter((p) =>
-    query
-      .trim()
-      .toLowerCase()
-      .split(/\s+/)
-      .every((word) => [p.name, p.id, p.engineLabel].some((value) => value?.toLowerCase().includes(word))),
+    [dualView, view, providers, state, query, store.favorites, store.recent, store.overrides, openFamilies, recommended, groupRules],
   );
   const toggleLauncher = (id: string) => {
     setFly(null);
@@ -189,12 +198,50 @@ export function ModelPanel({ anchor, onClose, providers, state, scope, onPick, o
       return next;
     });
   const sideSection = columns && side !== SAVED_SIDE ? sections.find((s) => s.provider?.id === side) : undefined;
+  // the four dimensions (four-dimension picker): the providers split into engines (runtimes only) and channels (gateways, sign-ins,
+  // launchers); the side is the provider of the chosen engine × channel
+  const axes = useMemo(() => routeAxes(providers.map((p) => p.unavailable && p.unavailableUntil ? {
+    ...p,
+    unavailable: [p.unavailable, t("ui-modelpanel.quota_exhausted"), t("ui-modelpanel.quota_reset_estimate", { reset: quotaReset(p.unavailableUntil) })].join(" · "),
+  } : p)), [providers]);
+  // a hub route its launcher already stands for is deduplicated (the route that runs now stays)
+  const visibleProviders = useMemo(
+    () => providers.filter((p) => !entryOf(axes, p.id)?.alias || p.id === state.current?.provider),
+    [providers, axes, state.current?.provider],
+  );
+  const visibleSections = useMemo(
+    () => sections.filter((s) => !entryOf(axes, s.provider?.id)?.alias || s.provider?.id === state.current?.provider),
+    [sections, axes, state.current?.provider],
+  );
+  const matches = visibleProviders.filter((p) =>
+    query
+      .trim()
+      .toLowerCase()
+      .split(/\s+/)
+      .every((word) => [p.name, p.id, p.engineLabel].some((value) => value?.toLowerCase().includes(word))),
+  );
+  const sideEntry = side !== SAVED_SIDE ? entryOf(axes, side) : undefined;
+  const choices = useMemo(() => axisChoices(axes, { runtime: sideEntry?.runtime, channel: sideEntry?.channel }), [axes, sideEntry?.runtime, sideEntry?.channel]);
+  // In advanced 4D Engine × Channel routing, filter column 2 strictly to compatible channels and keep column 1 free of
+  // cross-channel mismatch clutter (genuine unavailability reasons on muted engines stay visible).
+  const axisRuntimes = useMemo(
+    () => choices.runtimes.map((r) => (r.muted ? r : { id: r.id, label: r.label })),
+    [choices.runtimes],
+  );
+  const axisChannels = useMemo(
+    () => choices.channels.filter((c) => !c.disabled),
+    [choices.channels],
+  );
+  const channelName = (id: string | undefined) => {
+    const e = entryOf(axes, id);
+    return e ? axes.channels.find((c) => c.id === e.channel)?.label : undefined;
+  };
   const rows = useMemo(
     () =>
       modelFirst
         ? searching
           ? modelFirst.rows
-          : [...modelFirst.quick, ...modelFirst.rows]
+          : [...modelFirst.quick, ...presetSections.flatMap((s) => s.rows), ...modelFirst.rows]
         : searching
           ? found
           : columns
@@ -207,6 +254,30 @@ export function ModelPanel({ anchor, onClose, providers, state, scope, onPick, o
   const levelRow = columns
     ? (rows.find((r) => r.key === selectedKey) ?? rows.find((r) => r.current) ?? (modelFirst ? modelFirst.rows[0] : undefined))
     : undefined;
+  // the effort column never goes blank on an engine or channel whose models don't include the one that runs: it shows
+  // the new route's default model (else its first) until another is pointed at
+  const effortRow =
+    levelRow ??
+    (columns && !modelFirst && side !== SAVED_SIDE
+      ? (rows.find((r) => r.kind === "model" && r.model.currentDefault) ?? rows.find((r) => r.kind === "model" && r.model.providerDefault) ?? rows.find((r) => r.kind === "model"))
+      : undefined);
+
+  // the default view (model + effort) says which engine · channel · model · effort it picked for you (a Default row: the
+  // model it runs)
+  const autoRow = modelFirst ? (levelRow ?? rows.find((r) => r.current) ?? modelFirst.quick[0] ?? modelFirst.rows[0]) : undefined;
+  let autoRoute = "";
+  if (autoRow) {
+    const { runtime, channel } = autoRow.setup;
+    const explicit = Boolean(runtime || channel);
+    const channelLabel = channel?.startsWith("native:") ? t("ui-modelpanel.axis_native")
+      : channel ? routeChannelLabel?.(channel) || channelName(channel) || channel
+        : channelName(autoRow.provider.id);
+    const route = explicit
+      ? [runtimeName(runtime ?? entryOf(axes, autoRow.provider.id)?.runtime ?? ""), channelLabel].filter(Boolean).join(" · ")
+      : routeWords(axes, autoRow.provider.id);
+    const effort = explicit ? autoRow.setup.effort : shownEffort(autoRow.setup, autoRow.model);
+    autoRoute = [route, autoRow.model.runs || autoRow.model.name, effort && effortTitle(effort)].filter(Boolean).join(" · ");
+  }
 
   const onInspectRef = useRef(onInspect);
   onInspectRef.current = onInspect;
@@ -388,7 +459,8 @@ export function ModelPanel({ anchor, onClose, providers, state, scope, onPick, o
   const hot = useRef<HTMLElement | null>(null);
   const glideTo = (row: HTMLElement | null) => {
     const g = glide.current;
-    if (!g) return;
+    const container = list.current;
+    if (!g || !container) return;
     if (hot.current && hot.current !== row) delete hot.current.dataset.glide;
     hot.current = row;
     if (!row) {
@@ -397,11 +469,37 @@ export function ModelPanel({ anchor, onClose, providers, state, scope, onPick, o
     }
     row.dataset.glide = "";
     const appearing = g.style.opacity !== "1";
+    // Compute position relative to `list.current` (the glide overlay's containing block) rather than `row.offsetParent`,
+    // because groups like `data-panel-quick` and `data-panel-section="presets"` establish their own `position: relative`
+    // offset parents (#22232).
+    const cr = container.getBoundingClientRect();
+    const rr = row.getBoundingClientRect();
+    let left: number;
+    let top: number;
+    let rowW: number;
+    let rowH: number;
+    if (cr.width > 0 || cr.height > 0 || rr.width > 0 || rr.height > 0) {
+      left = rr.left - cr.left + container.scrollLeft;
+      top = rr.top - cr.top + container.scrollTop;
+      rowW = rr.width;
+      rowH = rr.height;
+    } else {
+      left = 0;
+      top = 0;
+      let cur: HTMLElement | null = row;
+      while (cur && cur !== container) {
+        left += cur.offsetLeft;
+        top += cur.offsetTop;
+        cur = cur.offsetParent as HTMLElement | null;
+      }
+      rowW = row.offsetWidth;
+      rowH = row.offsetHeight;
+    }
     // it appears where it is wanted and glides only between rows
     if (appearing) g.style.transition = "none";
-    g.style.transform = `translate(${row.offsetLeft}px, ${row.offsetTop}px)`;
-    g.style.width = `${row.offsetWidth}px`;
-    g.style.height = `${row.offsetHeight}px`;
+    g.style.transform = `translate(${left}px, ${top}px)`;
+    g.style.width = `${rowW}px`;
+    g.style.height = `${rowH}px`;
     g.style.opacity = "1";
     if (appearing) {
       void g.offsetHeight;
@@ -413,14 +511,19 @@ export function ModelPanel({ anchor, onClose, providers, state, scope, onPick, o
     const a = document.activeElement;
     return a instanceof HTMLElement && a.matches("[data-panel-row]:focus-visible") ? a : null;
   };
-  // rows drawn again (a list read, a star) keep their glide where it was
+  // Clear stale hover highlight when the list switches view, side, or search filter (#22232).
+  useLayoutEffect(() => {
+    glideTo(restingRow());
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- intentionally clears glide on list-scope switches
+  }, [view, side, viewKey]);
+  // rows drawn again (a list read, a star, follow-row or note changes, or panel reposition) keep their glide aligned
   useLayoutEffect(() => {
     const h = hot.current;
     if (h && !h.isConnected) glideTo(null);
     else if (h) glideTo(h);
     else if (fly?.el.isConnected) glideTo(fly.el);
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- follows the rows, view and the flyout
-  }, [sections, modelFirst, view, fly]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- follows the rows, layout shifts, and the flyout
+  }, [sections, modelFirst, view, side, fly, follow?.active, follow?.detail, follow?.warning, state.busy, state.note, routeNote, geo]);
 
   // ── what a row does ──
   // a pick of a row, a preset, an engine in a flyout or the follow row: everything waits for it; once applied, the setup
@@ -546,25 +649,43 @@ export function ModelPanel({ anchor, onClose, providers, state, scope, onPick, o
     }
   };
   const levelOff = (row: PanelRow | undefined) =>
-    picking || Boolean(applying) || !row || row.kind === "preset" || row.kind === "typed" || (Boolean(rowBlock(row.provider, state, row.current)) && !(row.current && rowCustomizable(row, state, live)));
+    picking || Boolean(applying) || !row || row.kind === "preset" || row.kind === "typed" || (Boolean(rowBlock(row.provider, state, row.current, row.model)) && !(row.current && rowCustomizable(row, state, live)));
   const chooseSide = (id: string) => {
     setFly(null);
     setSelectedKey(null);
     setQuery("");
     setSide(id);
   };
+  // an engine moves to its route on the channel chosen now, else its own sign-in, else its first; a channel to the
+  // chosen engine's route on it (a channel the engine has no route on is greyed and can't be chosen)
+  const chooseRuntime = (runtime: string) => {
+    const id = sourceFor(axes, runtime, sideEntry?.channel);
+    if (id) chooseSide(id);
+  };
+  const chooseChannel = (channel: string) => {
+    const runtime = sideEntry?.runtime ?? axes.entries.find((e) => e.channel === channel)?.runtime;
+    const id = pairSource(axes, runtime, channel);
+    if (id) chooseSide(id);
+  };
   const toggleView = () => {
     setFly(null);
     setSelectedKey(null);
     setQuery("");
     if (view === "models") {
-      const target = levelRow?.provider.id ?? state.current?.provider ?? providers[0]?.id ?? SAVED_SIDE;
+      const target = levelRow?.provider.id ?? state.current?.provider ?? visibleProviders[0]?.id ?? providers[0]?.id ?? SAVED_SIDE;
       setSide(target);
       if (target !== SAVED_SIDE) setExpanded(new Set([target]));
+      setRoutingMode("launchers");
       setView("routes");
     } else {
       setView("models");
     }
+  };
+  const toggleRoutingMode = () => {
+    setFly(null);
+    setSelectedKey(null);
+    setQuery("");
+    setRoutingMode((m) => (m === "launchers" ? "axes" : "launchers"));
   };
 
   const openFlyout = (row: PanelRow, el: HTMLElement, toggle: boolean, keyboard: boolean) => {
@@ -589,7 +710,7 @@ export function ModelPanel({ anchor, onClose, providers, state, scope, onPick, o
     } else if (e.key === "Enter" && searching) {
       // a search and Enter: the first row that can be picked (a typed ID's "Use …" too)
       e.preventDefault();
-      const first = rows.find((r) => !rowBlock(r.provider, state, r.current));
+      const first = rows.find((r) => !rowBlock(r.provider, state, r.current, r.model));
       if (first) void pick(first);
     }
   };
@@ -642,11 +763,12 @@ export function ModelPanel({ anchor, onClose, providers, state, scope, onPick, o
         row={row}
         asButton
         dense={columns}
+        showPrice={showPrice}
         routeTag={routeTagOf(row)}
         second={two.text}
         keepSecond={searching || row.kind === "recent" || row.kind === "favorite" || Boolean(modelFirst && !columns) || Boolean(row.kind === "model" && row.model.providerDefault)}
         describes={two.describes || row.kind === "preset"}
-        blocked={rowBlock(row.provider, state, row.current)}
+        blocked={rowBlock(row.provider, state, row.current, row.model)}
         customizable={customizable}
         flyoutOpen={fly?.key === row.key}
         starred={removes || flash === row.key}
@@ -663,7 +785,10 @@ export function ModelPanel({ anchor, onClose, providers, state, scope, onPick, o
   // why the launcher chosen in the left column can't take a pick, its check's status or its list's error: said once,
   // above its models (the left column says it only in a tooltip)
   const sideNote = (p: PanelProvider, hideUnavailable = false) => {
-    const why = hideUnavailable && !(p.unavailable && help) ? undefined : (p.unavailable || p.locked);
+    const unavailable = p.unavailable && p.unavailableUntil
+      ? [p.unavailable, t("ui-modelpanel.quota_exhausted"), t("ui-modelpanel.quota_reset_estimate", { reset: quotaReset(p.unavailableUntil) })].join(" · ")
+      : p.unavailable;
+    const why = hideUnavailable && !(p.unavailable && help) ? undefined : (unavailable || p.locked);
     const status = p.status && p.status !== why ? p.status : undefined;
     if (!why && !status && !p.error) return null;
     return (
@@ -700,7 +825,8 @@ export function ModelPanel({ anchor, onClose, providers, state, scope, onPick, o
     const p = s.provider!;
     const loading = s.loading || p.loading;
     const refresh = onReload && p.models !== null && !p.error && !p.unavailable && !p.locked;
-    if (!loading && !refresh) return null;
+    const checkQuota = onCheckQuota && p.engine === "agy";
+    if (!loading && !refresh && !checkQuota) return null;
     return (
       <div className="flex items-center justify-end px-2">
         {loading && (
@@ -709,6 +835,7 @@ export function ModelPanel({ anchor, onClose, providers, state, scope, onPick, o
             {t("ui-modelpanel.loading")}
           </div>
         )}
+        {checkQuota && <QuotaRecheckButton onCheck={() => onCheckQuota!(p.id)} />}
         {refresh && (
           <Button
             tone="quiet"
@@ -799,11 +926,11 @@ export function ModelPanel({ anchor, onClose, providers, state, scope, onPick, o
   }[];
 
   const room = phone ? "calc(100vw - 16px)" : "calc(100vw - 48px)";
-  const desktopWidth = dualView && view === "models" ? "520px" : "640px";
+  const desktopWidth = dualView && view === "models" ? "520px" : routingMode === "axes" ? "800px" : "640px";
   const style: CSSProperties & Record<string, string | number | undefined> = {
     left: geo?.left ?? 0,
     top: geo?.top ?? 0,
-    // desktop columns: 520px for 2-col model-first view, 640px for 3-col routes view; one column: as wide as it has been
+    // desktop columns: 520px for 2-col model-first view, 640px for 3-col launcher-first view, 800px for 4-col advanced Engine × Channel routing; one column: as wide as it has been
     ...(columns ? { width: `min(${desktopWidth}, ${room})` } : { minWidth: width ? `max(300px, min(${width}px, ${room}))` : undefined, maxWidth: `min(460px, ${room})` }),
     visibility: geo ? undefined : "hidden",
     "--model-panel-from": geo?.from,
@@ -820,6 +947,7 @@ export function ModelPanel({ anchor, onClose, providers, state, scope, onPick, o
         aria-label={t("ui-modelpanel.list")}
         data-model-panel
         data-panel-view={dualView ? view : undefined}
+        data-panel-routing={columns && !modelFirst ? routingMode : undefined}
         data-held={held || undefined}
         className={cx("fixed flex w-max min-w-[300px] flex-col overflow-hidden rounded-[12px] bg-surface text-ink shadow-overlay", held ? "z-30" : "z-50")}
         style={style}
@@ -832,6 +960,11 @@ export function ModelPanel({ anchor, onClose, providers, state, scope, onPick, o
         >
           {header && <div className="shrink-0">{header}</div>}
           {banner && <div className="shrink-0">{banner}</div>}
+          {autoRoute && (
+            <div data-panel-auto-route title={autoRoute} className="shrink-0 truncate border-b border-line px-3.5 py-1.5 text-submeta text-ink-3">
+              {t("ui-modelpanel.axis_auto_route", { route: autoRoute })}
+            </div>
+          )}
           <div className="flex shrink-0 items-center gap-2 border-b border-line px-3.5 py-3 text-ink-3">
             <Icon name="search" size={14} className="shrink-0" />
             <input
@@ -852,7 +985,16 @@ export function ModelPanel({ anchor, onClose, providers, state, scope, onPick, o
             />
           </div>
           <div ref={body} className="flex min-h-0 min-w-0 shrink" style={{ height: geo?.body ?? BODY }}>
-            {columns && !modelFirst && <LauncherColumn providers={providers} state={state} quotas={quotas} side={side} saved={quick.length > 0 || presetSections.length > 0} frozen={picking} onSide={chooseSide} />}
+            {columns && !modelFirst && (
+              routingMode === "axes" ? (
+                <>
+                  <AxisColumn axis="runtime" title={t("ui-modelpanel.axis_runtime")} options={axisRuntimes} selected={sideEntry?.runtime} frozen={picking} saved={quick.length > 0 || presetSections.length > 0} savedOn={side === SAVED_SIDE} onSaved={() => chooseSide(SAVED_SIDE)} onSelect={chooseRuntime} />
+                  <AxisColumn axis="channel" title={t("ui-modelpanel.axis_channel")} options={axisChannels} selected={sideEntry?.channel} frozen={picking} onSelect={chooseChannel} />
+                </>
+              ) : (
+                <LauncherColumn providers={visibleProviders} state={state} quotas={quotas} side={side} saved={quick.length > 0 || presetSections.length > 0} frozen={picking} onSide={chooseSide} />
+              )
+            )}
             <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
               <div
                 ref={list}
@@ -899,6 +1041,12 @@ export function ModelPanel({ anchor, onClose, providers, state, scope, onPick, o
                             {modelFirst.quick.map(renderRow)}
                           </div>
                         )}
+                        {/* the presets stay one tap away in the default view too (New Agent's Agent presets) */}
+                        {presetSections.map((s) => (
+                          <div key={s.key} role="group" aria-label={t("ui-modelpanel.presets")} data-panel-section="presets" className="relative mb-1 border-b border-line pb-1">
+                            {s.rows.map(renderRow)}
+                          </div>
+                        ))}
                         {renderFamilyBlocks(modelFirst.blocks, modelFirst.rows)}
                         {modelFirst.loading && <div role="status" className="flex items-center gap-2 px-3 py-2 text-label text-ink-3"><Spinner size={12} />{t("ui-modelpanel.loading")}</div>}
                       </>
@@ -970,7 +1118,7 @@ export function ModelPanel({ anchor, onClose, providers, state, scope, onPick, o
                         {loading && <div role="status" className="flex items-center gap-2 px-3 py-2 text-label text-ink-3"><Spinner size={12} />{t("ui-modelpanel.loading")}</div>}
                       </>
                     ) : (
-                      sections.map((s) => (
+                      visibleSections.map((s) => (
                         <div key={s.key} role="group" aria-label={s.provider!.name} data-panel-section="provider">
                           <LauncherRow
                             provider={s.provider!}
@@ -995,14 +1143,27 @@ export function ModelPanel({ anchor, onClose, providers, state, scope, onPick, o
                 )}
               </div>
             </div>
-            {columns && <LevelColumn row={levelRow} disabled={levelOff(levelRow)} onLevel={(effort) => levelRow && void chooseLevel(levelRow, effort)} />}
+            {columns && <LevelColumn row={effortRow} showPrice={showPrice} disabled={levelOff(effortRow)} onLevel={(effort) => effortRow && void chooseLevel(effortRow, effort)} />}
           </div>
-          <div className="flex shrink-0 items-center gap-2 border-t border-line px-3.5 py-[9px]">
+          <div className="flex shrink-0 flex-wrap items-center gap-x-2 gap-y-1.5 border-t border-line px-3.5 py-[9px]">
             {columns && levelRow?.model.speeds && levelRow.kind !== "preset" && (
               <SpeedSwitch options={levelRow.model.speeds} speed={levelRow.setup.speed} disabled={picking || Boolean(applying) || !rowCustomizable(levelRow, state, live)} onSpeed={(speed) => void edit(levelRow, { speed })} />
             )}
             {columns && levelRow?.kind === "model" && levelRow.current && currentExtra && <div data-panel-extra className="min-w-0">{currentExtra}</div>}
             <div className={cx("flex shrink-0 items-center gap-3", (columns || dualView) && "ml-auto")}>
+              {columns && !modelFirst && (routingMode === "axes" || axes.channels.length > 1) && (
+                <button
+                  type="button"
+                  data-panel-routing-toggle
+                  disabled={picking}
+                  onClick={toggleRoutingMode}
+                  className="flex shrink-0 items-center gap-1 text-meta whitespace-nowrap text-ink-2 transition-colors duration-150 hover:text-ink disabled:opacity-50"
+                >
+                  {routingMode === "axes" && <Icon name="chevronLeft" size={13} className="shrink-0" />}
+                  <span>{t(routingMode === "axes" ? "ui-modelpanel.choose_route" : "ui-modelpanel.advanced_routing")}</span>
+                  {routingMode === "launchers" && <Icon name="chevronRight" size={13} className="shrink-0" />}
+                </button>
+              )}
               {dualView && (
                 <button
                   type="button"
@@ -1044,6 +1205,7 @@ export function ModelPanel({ anchor, onClose, providers, state, scope, onPick, o
           reposition={sections}
           extra={!columns && flyRow.kind === "model" && flyRow.current ? currentExtra : undefined}
           setupElsewhere={columns}
+          showPrice={showPrice}
           engines={engines ? engineChoices(providers, flyRow, state) : undefined}
           onEngine={(choice) => {
             const setup = engineSetup(choice, flyRow.setup);

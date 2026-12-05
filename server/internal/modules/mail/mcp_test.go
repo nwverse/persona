@@ -164,6 +164,67 @@ func TestMCPSendNeedsApproval(t *testing.T) {
 	}
 }
 
+func TestSendSummaryIncludesCcAndBccAndRejectsNoRecipients(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		args string
+		want string
+	}{
+		{
+			name: "to only keeps exact format",
+			args: `{"account_id":"acc_test","to":[{"email":"alice@example.com"}],"subject":"Hi"}`,
+			want: "Send mail to alice@example.com: Hi",
+		},
+		{
+			name: "to with cc and bcc shows all recipients",
+			args: `{"account_id":"acc_test","to":[{"email":"alice@example.com"}],"cc":[{"email":"bob@example.com"}],"bcc":[{"email":"audit@example.com"}],"subject":"Report"}`,
+			want: "Send mail to alice@example.com; cc: bob@example.com; bcc: audit@example.com: Report",
+		},
+		{
+			name: "cc only",
+			args: `{"account_id":"acc_test","cc":[{"email":"bob@example.com"}],"subject":"FYI"}`,
+			want: "Send mail to cc: bob@example.com: FYI",
+		},
+		{
+			name: "bcc only",
+			args: `{"account_id":"acc_test","bcc":[{"email":"audit@example.com"}],"subject":"Notice"}`,
+			want: "Send mail to bcc: audit@example.com: Notice",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := SendSummary(json.RawMessage(tc.args))
+			if err != nil {
+				t.Fatalf("SendSummary err = %v", err)
+			}
+			if got != tc.want {
+				t.Fatalf("SendSummary = %q, want %q", got, tc.want)
+			}
+		})
+	}
+
+	// Recipient-less send must fail before prompting the user for approval.
+	if _, err := SendSummary(json.RawMessage(`{"account_id":"acc_test","subject":"Empty","text":"Body"}`)); err == nil {
+		t.Fatal("SendSummary accepted a request with no recipients")
+	}
+	s := newServiceWithAccount(t, newTestIMAP(t))
+	s.sendMail = func(context.Context, *MailAccount, string, []string, []byte) error { return nil }
+	approveCalled := false
+	res := s.Call(context.Background(), ToolSend, json.RawMessage(`{"account_id":"acc_test","subject":"Empty","text":"Body"}`), func(context.Context, string, json.RawMessage) bool {
+		approveCalled = true
+		return true
+	})
+	if !res.IsError || approveCalled {
+		t.Fatalf("recipient-less mail_send: res=%+v approveCalled=%v, want error without approval prompt", res, approveCalled)
+	}
+
+	// Approved Bcc-only send reports the Bcc recipient instead of "Mail sent to .".
+	bccArgs := json.RawMessage(`{"account_id":"acc_test","bcc":[{"email":"audit@example.com"}],"subject":"Notice","text":"Body"}`)
+	res = s.Call(context.Background(), ToolSend, bccArgs, func(context.Context, string, json.RawMessage) bool { return true })
+	if res.IsError || res.Content[0].Text != "Mail sent to bcc: audit@example.com." {
+		t.Fatalf("bcc-only send result = %+v", res)
+	}
+}
+
 // A send says the Message-ID it went out with: the one in the header of the message the transport was handed, without
 // the angle brackets, and a new one for each message. CallRef gives it with mail_send's answer, and nothing for a
 // mail that was declined or did not go, or for another tool.

@@ -42,6 +42,9 @@ func (m ControlledMigration) Validate() error {
 		m.Transform == nil || m.Assert == nil {
 		return errors.New("controlled migration requires a track, ID, predecessor generation, transform and assertion")
 	}
+	if m.ID == freshInstallReceiptID {
+		return fmt.Errorf("controlled migration ID %q is reserved for fresh installations", m.ID)
+	}
 	return nil
 }
 
@@ -74,14 +77,14 @@ func ApplyControlledMigration(ctx context.Context, d *DB, m ControlledMigration)
 		if err := lockMigrationTx(ctx, tx); err != nil {
 			return err
 		}
-		var split bool
-		if err := tx.QueryRow(ctx, schemaMigrationsSplit).Scan(&split); err != nil {
-			return fmt.Errorf("inspect schema_migrations: %w", err)
+		layout, err := readMigrationLayout(ctx, tx)
+		if err != nil {
+			return err
 		}
-		if !split {
+		if !layout.split {
 			return ErrMigrationPrerequisite
 		}
-		l, err := readSchemaRecords(ctx, tx, true)
+		l, err := layout.read(ctx, tx)
 		if err != nil {
 			return err
 		}
@@ -95,7 +98,7 @@ func ApplyControlledMigration(ctx context.Context, d *DB, m ControlledMigration)
 		if !m.Matches(l) {
 			return ErrMigrationPrerequisite
 		}
-		return applyMigration(ctx, tx, upgradePrefix+m.Track.part, migrationFile{upgradePrefix + m.ID, -receipt.Generation}, func() error {
+		return applyMigration(ctx, tx, layout.relation(), upgradePrefix+m.Track.part, migrationFile{upgradePrefix + m.ID, -receipt.Generation}, func() error {
 			sql := MigrationSQL{tx}
 			if err := m.Transform(ctx, sql); err != nil {
 				return fmt.Errorf("transform: %w", err)

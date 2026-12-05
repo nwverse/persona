@@ -1,13 +1,12 @@
-import { cloneElement, createContext, isValidElement, memo, startTransition, Suspense, useContext, useEffect, useMemo, useRef, useState, type ReactElement } from "react";
+import { cloneElement, isValidElement, memo, startTransition, Suspense, useContext, useEffect, useMemo, useRef, useState, type ReactElement } from "react";
 import ReactMarkdown, { defaultUrlTransform, type Components } from "react-markdown";
 import remarkGfm from "./remark-gfm-parse";
 import remarkCjkFriendly from "remark-cjk-friendly/parseOnly";
 import type { PluggableList } from "unified";
 import { clickLink, linkHref, linkRoute, prefetchLink } from "../lib/links";
-import { fileDownloadURL } from "../lib/api";
 import { isMachineRef, isWindowsDrivePath, linkLine, resolveRef } from "../lib/files";
 import { useLinkManager } from "../lib/manager-choice";
-import { openPanel, useReadOnlyFile } from "../lib/panel";
+import { useReadOnlyFile } from "../lib/panel";
 import remarkMath from "remark-math";
 import { copyText, toast } from "./atoms";
 import { tableHtml, tableToTsv, writeTableClipboard } from "./tableCopy";
@@ -18,7 +17,7 @@ import { ExternalImage } from "./ExternalImage";
 import { ReplyPicturesContext } from "./reply-pictures-context";
 import { LocalImageRun, ReplyImagesRun, useReplyImages } from "./reply-images-lazy";
 import { AssistantCard, CARD_LANGUAGES } from "./AssistantCard";
-import { rehypePathLinks, textPaths, writtenText } from "./PathLinks";
+import { MachinePathLink, rehypePathLinks, textPaths, writtenText } from "./PathLinks";
 import { usePathLinks } from "../lib/path-presence";
 import { StreamChunk } from "./stream/Chunk";
 import { splitChunks } from "./stream/chunks";
@@ -31,6 +30,8 @@ import { useThrottledText } from "./stream/throttle";
 import { whenIdle } from "./stream/idle";
 import { createWordFadeState, rememberShown, remainingMs, shownBefore, type WordFadeState } from "./stream/wordFade";
 import { cachedMarkdown, markdownCache, markdownKey } from "./markdown-cache";
+import { MarkdownFileLinks, MarkdownOverride } from "./markdown-context";
+import { MarkdownText } from "./markdown-text";
 import "./stream/stream.css";
 import { ReplyQuote, ReplyStreaming, rehypeLinkedCode } from "./ReplyBlocks";
 
@@ -343,8 +344,6 @@ export function markdownUrl(url: string): string {
   return kind === "session" || kind === "app" ? url : defaultUrlTransform(url);
 }
 
-export const MarkdownFileLinks = createContext<((ref: string) => void) | null>(null);
-
 // A web link opens where it belongs (lib/links.ts): Feishu documents in the side panel (read as the chat's manager),
 // conversations in place, pages in a new tab. ⌘ / Ctrl / middle click is always the browser's new tab.
 // `line`: a path a message names at a line (src/a.ts:12, PathLinks.tsx, or `#L12` in a Markdown link) opens there.
@@ -372,20 +371,16 @@ function Link({ href, children, mid, cwd, line, title: hover, readOnly }: { href
     );
   }
   const title = textOf(children).trim();
-  const path = mid && href && isMachineRef(href) ? resolveRef(cwd ?? "", href) : "";
-  const targetLine = line ?? (path && href ? linkLine(href) : undefined);
+  if (mid && href && resolveRef(cwd ?? "", href)) {
+    return <MachinePathLink mid={mid} cwd={cwd} path={href} line={line ?? linkLine(href)} title={hover} readOnly={readOnly}>{children}</MachinePathLink>;
+  }
   return (
     <a
-      href={path && mid ? fileDownloadURL(mid, path, cwd, { inline: true }) : href ? linkHref(href) : undefined}
+      href={href ? linkHref(href) : undefined}
       title={hover}
       target="_blank"
       rel="noreferrer noopener"
-      onClick={(e) => {
-        if (path && mid && !e.defaultPrevented && e.button === 0 && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) {
-          e.preventDefault();
-          openPanel({ kind: "file", mid, path, cwd, line: targetLine, ...(readOnly ? { readOnly: true } : {}) });
-        } else clickLink(e, href, title && title !== href ? title : undefined, manager);
-      }}
+      onClick={(e) => clickLink(e, href, title && title !== href ? title : undefined, manager)}
       onPointerEnter={() => prefetchLink(href, manager)}
     >
       {children}
@@ -716,12 +711,27 @@ function componentsFor(mid: string, cwd: string | undefined, readOnly = false): 
 // "Reply animation" off or reduced motion; once streaming ends it is plain Markdown again, without the fade's spans.
 // `lineBreaks`: a reply, read line by line as it was written (#2088, `reply-breaks.ts`): a single line break is one,
 // and steps numbered on from 5 right under a line of text are a list.
-export const Markdown = memo(function Markdown({ text: raw, small, compact, mid, cwd, streaming, fade, lineBreaks, askImages, readOnly, replyItem }: { text: string; small?: boolean; compact?: boolean; mid?: string; cwd?: string; streaming?: boolean; fade?: boolean; lineBreaks?: boolean; askImages?: boolean; readOnly?: boolean; replyItem?: string }) {
+export type MarkdownProps = { text: string; small?: boolean; compact?: boolean; mid?: string; cwd?: string; streaming?: boolean; fade?: boolean; skipFade?: boolean; lineBreaks?: boolean; askImages?: boolean; readOnly?: boolean; replyItem?: string };
+const MAX_RICH_TEXT_CHARS = 250_000;
+
+export const Markdown = memo(function Markdown(props: MarkdownProps) {
+  const override = useContext(MarkdownOverride);
+  const over = override?.source === props.text ? override : null;
+  const text = useThrottledText(over?.text ?? props.text, Boolean(props.streaming));
+  if (text.length > MAX_RICH_TEXT_CHARS) {
+    return <MarkdownText text={text} small={props.small} compact={props.compact} />;
+  }
+  return <RichMarkdown {...props} text={text} over={over} />;
+});
+
+function RichMarkdown({ text, small, compact, mid, cwd, streaming, fade, skipFade, lineBreaks, askImages, readOnly, replyItem, over }: MarkdownProps & { over: React.ContextType<typeof MarkdownOverride> }) {
   const inheritedReadOnly = useReadOnlyFile();
   const ro = Boolean(readOnly || inheritedReadOnly);
-  const components = useMemo<Components>(() => (mid ? componentsFor(mid, cwd, ro) : markdownComponents), [mid, cwd, ro]);
-  const text = useThrottledText(raw, Boolean(streaming));
-  const motion = useReplyMotion();
+  const components = useMemo<Components>(() => {
+    const base = mid ? componentsFor(mid, cwd, ro) : markdownComponents;
+    return over ? { ...base, ...over.components } : base;
+  }, [mid, cwd, ro, over]);
+  const motion = useReplyMotion() && !skipFade;
   const wordFade = useWordFade(Boolean(streaming) && motion, Boolean(fade && !streaming) && motion, text);
   const settled = streaming ? writtenText(text) : text;
   const paths = useMemo(() => (mid ? textPaths(settled) : []), [settled, mid]);
@@ -743,9 +753,9 @@ export const Markdown = memo(function Markdown({ text: raw, small, compact, mid,
   const images = useReplyImages(wantsReplyImages)?.rehypeReplyImages;
   const picturesContext = useMemo(() => ({ text, ask: Boolean(askImages), mid, cwd, replyItem }), [text, askImages, mid, cwd, replyItem]);
   const rehypePlugins = useMemo<PluggableList>(
-    () => [...(images ? [[images, { local: Boolean(mid) }] as [typeof images, { local: boolean }]] : []), ...(katex ? [katex] : []), ...(highlight ? [highlight] : []), ...(key ? [rehypePathLinks(linkable)] : []), rehypeTableBreaks, rehypeLinkedCode],
+    () => [...(images ? [[images, { local: Boolean(mid) }] as [typeof images, { local: boolean }]] : []), ...(katex ? [katex] : []), ...(highlight ? [highlight] : []), ...(key ? [rehypePathLinks(linkable)] : []), rehypeTableBreaks, rehypeLinkedCode, ...(over ? over.rehype : [])],
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [key, highlight, katex, images, Boolean(mid)],
+    [key, highlight, katex, images, Boolean(mid), over],
   );
   // Keep the first parser (and its paragraph/selection) mounted when a stream settles. Parse the
   // finished text as a whole document so cross-block references and footnotes still resolve.
@@ -758,7 +768,7 @@ export const Markdown = memo(function Markdown({ text: raw, small, compact, mid,
     () =>
       chunks || !markdownCache.on
         ? null
-        : cachedMarkdown(markdownKey(md, `${katex ? "katex" : ""}|${highlight ? "highlight" : ""}|${images ? (mid ? "images:local" : "images") : ""}|${mid && ro ? "ro" : ""}|${key}`, mid, cwd), { children: md, remarkPlugins, rehypePlugins, components, urlTransform: markdownUrl }),
+        : cachedMarkdown(markdownKey(md, `${katex ? "katex" : ""}|${highlight ? "highlight" : ""}|${images ? (mid ? "images:local" : "images") : ""}|${mid && ro ? "ro" : ""}|${key}${over ? over.key : ""}`, mid, cwd), { children: md, remarkPlugins, rehypePlugins, components, urlTransform: markdownUrl }),
     [chunks, md, katex, highlight, images, ro, key, mid, cwd, remarkPlugins, rehypePlugins, components],
   );
   return (
@@ -795,7 +805,7 @@ export const Markdown = memo(function Markdown({ text: raw, small, compact, mid,
       </ReplyPicturesContext.Provider>
     </HighlightWanted.Provider>
   );
-});
+}
 
 // remark-cjk-friendly: **bold** right next to full-width CJK punctuation is still emphasis (CommonMark's flanking rules miss it).
 const REMARK: PluggableList = [remarkGfm, remarkMath, remarkCjkFriendly];

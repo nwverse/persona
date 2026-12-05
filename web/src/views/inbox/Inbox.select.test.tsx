@@ -80,6 +80,39 @@ afterEach(() => {
 const choice = (id: string) => host.querySelector<HTMLButtonElement>(`[data-bar-choice="${id}"]`) ?? undefined;
 
 describe("inbox selection (#2059)", () => {
+  // a right click (the owner, 2026-12-03): "Select" in a row's menu starts selecting with the row picked; while selecting,
+  // a right click on a row picks it and opens what the bar does, for all that is picked
+  const rightClick = async (id: string) => {
+    const row = host.querySelector(`[data-item="${id}"]`);
+    expect(row).not.toBeNull();
+    await act(async () => { row!.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 10, clientY: 10 })); });
+    await flush();
+  };
+  const menuItem = (text: string) => [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((el) => el.textContent?.includes(text));
+
+  it("a right click's Select starts selecting with that row picked; a right click while selecting picks and acts on all", async () => {
+    await rightClick("a2");
+    await click(menuItem("选择"));
+    expect(bar()).not.toBeNull();
+    expect(host.querySelector('[data-item="a2"]')?.hasAttribute("data-picked")).toBe(true);
+    expect(host.querySelectorAll("[data-picked]")).toHaveLength(1);
+    await rightClick("a1");
+    expect(host.querySelector('[data-item="a1"]')?.hasAttribute("data-picked")).toBe(true);
+    await click(menuItem("标为已处理"));
+    const bulk = calls.list.filter((c) => c.path === "/inbox/bulk");
+    expect(bulk).toHaveLength(1);
+    expect(bulk[0].json).toEqual({ action: "done", items: [{ id: "a1", version: "v-a1" }, { id: "a2", version: "v-a2" }] });
+    expect(bar()).toBeNull();
+  });
+
+  it("the selecting menu's Stop selecting ends it", async () => {
+    await click(button("选择"));
+    await rightClick("f1");
+    await click(menuItem("退出选择"));
+    expect(bar()).toBeNull();
+    expect(calls.list.filter((c) => c.path === "/inbox/bulk")).toHaveLength(0);
+  });
+
   it("Select turns the open items in sight into ticks; a click picks instead of opening", async () => {
     expect(boxes()).toHaveLength(0);
     expect(bar()).toBeNull();

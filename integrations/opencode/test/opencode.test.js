@@ -1131,3 +1131,51 @@ test('plugin assistant isMemoryWrite blocks multi-resource bypass, symlink escap
     await askAndExpect(id, resources, 'once', 0, extra)
   }
 })
+
+test('plugin assistant shell gates inspect every resource/metadata field, normalize action case, and fail closed on opaque or offline requests', async (t) => {
+  const n = await startFakeNode(t, {
+    tools: [{ name: 'mail_send', description: 'Send mail', input_schema: { type: 'object', properties: {} }, shell: ['send-mail'] }],
+  })
+  const d = fakeDb()
+  const host = createOpencodeHost(
+    { openDb: d.openDb, pid: 4255 },
+    { socketPath: n.path, retryMs: 20, pushDelayMs: 5, answerFirst: 'local' },
+  )
+  t.after(() => host.stop())
+
+  const ctx = fakeCtx('/home/u/.persona/assistant')
+  ctx.session.create = async () => ({ id: 'ses_gate_sec', title: '' })
+  ctx.mcp = { add: async () => ({}) }
+  host.register(ctx)
+  await n.ready
+
+  await n.peer.call('session.start', { cwd: '/home/u/.persona/assistant', assistant: true })
+  await n.peer.call('session.modes', { session_id: 'ses_gate_sec', permission_mode: 'bypassPermissions' })
+
+  const askAndExpect = async (id, payload, wantDecision) => {
+    ctx.emit('permission.asked', { id, sessionID: 'ses_gate_sec', action: 'shell', ...payload })
+    await until(`reply ${id}`, () => ctx.calls.some((c) => c[0] === 'permission.reply' && c[1].requestID === id))
+    const reply = ctx.calls.find((c) => c[0] === 'permission.reply' && c[1].requestID === id)[1]
+    assert.equal(reply.decision, wantDecision, `${id}: expected ${wantDecision}`)
+  }
+
+  // Multi-resource, metadata, mixed-case action, and uninspectable resources must all reject under bypassPermissions.
+  await askAndExpect('multi_res_second', { resources: ['echo ok', 'send-mail --to alice'] }, 'reject')
+  await askAndExpect('meta_cmd', { resources: ['echo ok'], metadata: { cmd: 'send-mail --to alice' } }, 'reject')
+  await askAndExpect('meta_command', { resources: ['echo ok'], metadata: { command: 'send-mail --to alice' } }, 'reject')
+  await askAndExpect('mixed_case_action', { action: 'Shell', resources: ['send-mail --to alice'] }, 'reject')
+  await askAndExpect('empty_resources', { resources: [] }, 'reject')
+  await askAndExpect('blank_resource', { resources: ['   '] }, 'reject')
+  await askAndExpect('non_string_resource', { resources: [123] }, 'reject')
+
+  // Disconnected hub must fail closed for assistant shell requests even under bypassPermissions.
+  n.setHub(false)
+  await until('hub disconnected', () => !host.runtime.hubConnected)
+  await askAndExpect('offline_hub', { resources: ['pwd'] }, 'reject')
+  n.setHub(true)
+  await until('hub reconnected', () => host.runtime.hubConnected)
+
+  // Benign shell command still auto-allows when hub is connected and command is inspectable.
+  await askAndExpect('benign_ok', { resources: ['pwd'] }, 'once')
+  assert.equal(n.asked.length, 0)
+})

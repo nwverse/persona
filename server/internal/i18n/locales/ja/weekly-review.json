@@ -48,5 +48,18 @@
   "meeting_not_ready": "この振り返りはまだミーティングを予約できる状態ではありません。",
   "meeting_slot_gone": "その時間はもう空いていません。別の時間を選んでください。",
   "ready_push_title": "第 {week} 週の振り返りができました",
-  "ready_push_body": "Persona と一緒に振り返る時間を選ぶか、自分で読んでください。"
+  "ready_push_body": "Persona と一緒に振り返る時間を選ぶか、自分で読んでください。",
+  "call_title": "週次振り返りミーティング",
+  "call_topic": "第 {week} 週の振り返りミーティング",
+  "remind_call_title": "5 分後に Persona から電話：第 {week} 週の振り返り",
+  "remind_title": "5 分後：第 {week} 週の振り返りミーティング",
+  "remind_push_body": "開くと時間を変えたり、資料だけ読んだりできます。",
+  "time_push_title": "第 {week} 週の振り返りミーティングの時間です",
+  "time_push_body": "開いて Persona と一緒に振り返りましょう。",
+  "missed_push_title": "不在着信：第 {week} 週の振り返りミーティング",
+  "missed_push_body": "開くと、Persona に今すぐ電話してもらう、別の時間を選ぶ、資料だけ読む、のどれかができます。",
+  "meeting_not_booked": "この振り返りにはミーティングが予約されていません。",
+  "call_on": "Persona はもうこの振り返りの件で電話しています。",
+  "call_quiet": "おやすみ時間中なので、Persona は今は電話しません。",
+  "call_unavailable": "Persona は今電話できません。電話を受けられる iPhone がないか、別の通話中です。"
 }

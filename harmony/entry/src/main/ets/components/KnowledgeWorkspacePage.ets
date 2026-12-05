@@ -38,7 +38,8 @@ import { BoundRow, reconcileBoundRows } from '../models/RowBinding';
 import { MarkdownText } from './MarkdownText';
 import { Tokens } from '../design/Tokens';
 import { DeviceLook, deviceLook } from '../models/DeviceLook';
-import { tr } from '../design/Strings';
+import { tr, trError } from '../design/Strings';
+import { KBConfirmedFactsCard, KBCorrectionsSection, KBTrashSheet } from './KBCorrectionsViews';
 import { common } from '@kit.AbilityKit';
 import { nativeMeetingServices } from '../platform/NativeMeetingServices';
 import { MeetingOccurrence } from '../models/MeetingCalendarReminders';
@@ -53,6 +54,9 @@ import { PhoneMeetingOptions, meetingCaptureHeight, meetingDefaultTitle, meeting
 import { PhoneMeetingTranscription } from '../models/PhoneMeetingTranscription';
 import { MeetingHubChoice } from '../models/MeetingHubAudio';
 import { meetingAudioNetwork } from '../platform/MeetingAudioNetwork';
+import { ActiveRecordingsStore, activeRecordingsStore } from '../models/ActiveRecordingsStore';
+import type { ActiveHubRecording } from '../core/SupervisionFleet';
+import { formatElapsedRecordingClock, recordingDeviceLabelKey } from '../core/SupervisionFleet';
 import type { Binding } from '@kit.ArkUI';
 
 const KB_KINDS: string[] = ['projects', 'topics', 'chats', 'people', 'docs', 'meetings', 'events'];
@@ -111,7 +115,10 @@ struct KnowledgeLibraryRow {
     return PhoneStyle.settingsExampleLineHeight(ordinary,largest,this.environment.fontScale);
   }
   @Builder badge(value:string,tone:string,bold:boolean=false) {
-    Text(value).fontSize(Tokens.typeLabel).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeLabel)).fontWeight(bold ? FontWeight.Bold : FontWeight.Medium)
+    Text(value).fontSize(Tokens.typeSize('label', this.environment.isCompactSlab))
+      .minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.typeMaxScale('label'))
+      .fontFeature(Tokens.tabularNumerals)
+      .fontWeight(bold ? FontWeight.Bold : FontWeight.Medium)
       .lineHeight(this.rowLineHeight(14.33,21.67))
       .maxLines(1).fontColor(knowledgeInk(tone,nativeEnvironment.dark)).padding({left:6,right:6,top:2,bottom:2})
       .borderRadius(Tokens.radiusCapsule).backgroundColor(knowledgeWash(tone,nativeEnvironment.dark)).flexShrink(0)
@@ -124,22 +131,34 @@ struct KnowledgeLibraryRow {
       }.width(36).height(36).flexShrink(0)
       Column({space:4}) {
         Flex({direction:FlexDirection.Row,alignItems:ItemAlign.Baseline,space:{main:LengthMetrics.vp(6)}}) {
-          Text(this.row.title || this.row.id).fontSize(Tokens.typeHeading).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeHeading)).lineHeight(this.rowLineHeight(20.33,27.67))
+          Text(this.row.title || this.row.id)
+            .fontSize(Tokens.typeSize('cardTitle', this.environment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('cardTitle')).maxFontScale(Tokens.typeMaxScale('cardTitle'))
+            .lineHeight(this.rowLineHeight(20.33,27.67))
             .fontWeight(600).fontColor(Colors.ink).layoutWeight(1).maxLines(2)
           if (this.dateLabel())
-            Text(this.dateLabel()).fontSize(Tokens.typeLabel).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeLabel)).lineHeight(this.rowLineHeight(14.33,21.67))
+            Text(this.dateLabel())
+              .fontSize(Tokens.typeSize('label', this.environment.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.typeMaxScale('label'))
+              .fontFeature(Tokens.tabularNumerals)
+              .lineHeight(this.rowLineHeight(14.33,21.67))
               .fontColor(Colors.mutedInk).flexShrink(0).maxLines(1)
         }.width('100%')
-        if (this.entry.summary) Text(this.entry.summary).fontSize(Tokens.typeSecondary).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeSecondary)).fontColor(Colors.secondary).maxLines(2)
+        if (this.entry.summary) Text(this.entry.summary)
+          .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
+          .fontColor(Colors.secondary).maxLines(2)
           .lineHeight(this.rowLineHeight(18,25.33))
           .lineSpacing(LengthMetrics.vp(PhoneStyle.formSize(2,0.67,this.environment.fontScale)),{onlyBetweenLines:true})
           .textOverflow({overflow:TextOverflow.Ellipsis})
-        Row({space:6}) {
+        Flex({wrap:FlexWrap.Wrap,alignItems:ItemAlign.Center,alignContent:FlexAlign.Center,space:{main:LengthMetrics.vp(6),cross:LengthMetrics.vp(4)}}) {
           if (this.entry.priority) this.badge(this.entry.priority,this.priority(),true)
           if (this.entry.duration) this.badge(tr(this.entry.duration==='long' ? 'knowledge_project_long' : 'knowledge_project_short'),this.entry.duration==='long' ? 'blue' : 'neutral')
           if (this.entry.relevance>0) this.badge(tr('kb_relevance_value').replace('{n}',String(this.entry.relevance)),knowledgeRelevanceTone(this.entry.relevance))
           ForEach(this.fittedTags,(tag:string)=>{
-            Text('#'+tag).fontSize(Tokens.typeLabel).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeLabel)).lineHeight(this.rowLineHeight(14.33,21.67)).fontColor(Colors.secondary).maxLines(1)
+            Text('#'+tag).fontSize(Tokens.typeSize('label', this.environment.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.typeMaxScale('label'))
+              .lineHeight(this.rowLineHeight(14.33,21.67)).fontColor(Colors.secondary).maxLines(1)
           },(tag:string)=>tag)
         }.width('100%').padding({top:1}).onAreaChange((_previous:Area,area:Area)=>{ const width=Number(area.width);if (this.badgesWidth!==width) this.badgesWidth=width; })
       }.layoutWeight(1).alignItems(HorizontalAlign.Start)
@@ -203,9 +222,11 @@ export struct KnowledgeWorkspacePage {
   @Param initialKind: string = '';
   @Param landingMenu:KnowledgeLandingMenu|undefined=undefined;
   @Event onOpenMap:()=>void=()=>{};
+  @Event onOpenMemory:()=>void=()=>{};
   @Param editRevision: number = 0;
   @Param phoneRecordingDetail: boolean = false;
   @Local metadataSheet: boolean = false;
+  @Local trashSheetOpen: boolean = false;
   @Local localMeetings: boolean = false;
   @Param meetingMenu:PhoneMeetingOptions|undefined=undefined;
   @Local fallbackMeetingMenu:PhoneMeetingOptions=new PhoneMeetingOptions();
@@ -340,6 +361,9 @@ export struct KnowledgeWorkspacePage {
   @Local chatInboxDoneShown: boolean = false;
   @Local recordingOpen: boolean = false;
   @Local recording: KnowledgeRecording = new KnowledgeRecording(new NativeRecording());
+  @Local private activeRecordings: ActiveRecordingsStore = activeRecordingsStore;
+  @Local private recordingClockNow: number = Date.now();
+  private recordingClockTimer: number = -1;
   private lastVisible: boolean = true;
   private workspaceOpening: boolean = false;
   private queuedRefresh: boolean = false;
@@ -356,9 +380,17 @@ export struct KnowledgeWorkspacePage {
   }
   aboutToAppear(): void {
     this.pageAvailable = true; this.syncMeetingOptions();this.syncLandingMenu(); this.meetingFeaturesChanged(); this.lastVisible = this.visible; this.syncRowBindings(); this.openWorkspace();
-    if (this.initialKind === 'recordings' && !this.row) this.loadRecordings().catch(() => undefined);
+    if (!this.row || this.initialKind === 'recordings') {
+      this.activeRecordings.configure(this.model);
+    }
+    this.syncRecordingClockTimer();
+    if (this.initialKind === 'recordings' && !this.row) {
+      this.loadRecordings().catch(() => undefined);
+      this.activeRecordings.refresh(this.model).catch(() => undefined);
+    }
   }
   aboutToDisappear(): void {
+    if (this.recordingClockTimer !== -1) { clearInterval(this.recordingClockTimer); this.recordingClockTimer = -1; }
     this.landingMenu?.clear(this.workspace);
     this.pageAvailable=false;this.options().clear(this.recording);this.stopMeetingEvents?.();this.stopMeetingEvents=undefined;this.resetMeetingMode(); this.meetingSpeech.close(); this.meetingPreferences.close(); this.calendarRequest++; this.localOwner=''; this.localOpening=undefined; this.openSerial++; this.workspaceOpening=false; this.queuedRefresh=false;
     this.workspace.hide(); this.recording.dispose().catch(() => undefined);
@@ -374,6 +406,9 @@ export struct KnowledgeWorkspacePage {
   @Monitor('row') rowChanged(): void { this.metadataSheet=false; this.facts.close(); this.removedFacts=''; this.removedFactsOwner=''; this.recordingTools=false; this.transcriptReviewOpen=false; this.transcriptSearchQuery=''; this.transcriptSelectedId=''; this.transcriptBookmarksOnly=false; this.chatInboxDoneShown=false; this.syncRowBindings(); this.openWorkspace(); }
 
   @Monitor('model.profile') profileChanged(): void {
+    if (!this.row || this.initialKind === 'recordings') {
+      this.activeRecordings.configure(this.model);
+    }
     this.options().clear(this.recording);
     this.metadataSheet=false; this.facts.close(); this.removedFacts=''; this.removedFactsOwner=''; this.recordingTools=false; this.transcriptReviewOpen=false; this.transcriptSearchQuery=''; this.transcriptSelectedId=''; this.transcriptBookmarksOnly=false; this.chatInboxDoneShown=false; this.showIgnored=false; this.recordingOpen = false;
     this.selectedCalendarEvent=''; this.calendarRequest++; this.calendarEvents=[]; this.calendarState=''; this.meetingTitle=''; this.meetingKind='meeting';
@@ -383,13 +418,27 @@ export struct KnowledgeWorkspacePage {
   }
   @Monitor('model.connected') connectionChanged(): void {
     this.meetingFeaturesChanged();
-    if (this.model.connected) { this.refreshWhenReady(); if (this.recordingOpen || this.initialKind === 'recordings') this.loadRecordings().catch(() => undefined); }
+    if (this.model.connected) {
+      this.refreshWhenReady();
+      if (this.recordingOpen || this.initialKind === 'recordings') {
+        this.loadRecordings().catch(() => undefined);
+      }
+      if (!this.row || this.initialKind === 'recordings') {
+        this.activeRecordings.refresh(this.model).catch(() => undefined);
+      }
+    }
   }
   @Monitor('visible') visibilityChanged(): void {
     const becameVisible = !this.lastVisible && this.visible;
     this.lastVisible = this.visible;
     if (!this.visible) { this.stopMeetingEvents?.();this.stopMeetingEvents=undefined;this.resetMeetingMode(); }
-    else if (becameVisible && this.pageAvailable && this.initialKind==='recordings') this.meetingFeaturesChanged();
+    else if (becameVisible && this.pageAvailable && this.initialKind==='recordings') {
+      this.meetingFeaturesChanged();
+      if (!this.row || this.initialKind === 'recordings') {
+        this.activeRecordings.refresh(this.model).catch(() => undefined);
+      }
+    }
+    this.syncRecordingClockTimer();
     if (becameVisible && this.pageAvailable && !this.row) this.refreshWhenReady();
   }
   @Monitor('workspace.entries', 'workspace.results', 'workspace.agents') rowSourcesChanged(): void { this.syncRowBindings(); }
@@ -438,11 +487,63 @@ export struct KnowledgeWorkspacePage {
     }
     return this.pageAvailable && this.visible && key === this.localOwner && this.recordingScope() === key;
   }
+  @Monitor('activeRecordings.recordings', 'visible', 'initialKind')
+  syncRecordingClockTimer(): void {
+    const needsTick = this.pageAvailable && this.visible && this.initialKind === 'recordings' && this.otherActiveRecordings().length > 0;
+    if (needsTick && this.recordingClockTimer === -1) {
+      this.recordingClockNow = Date.now();
+      this.recordingClockTimer = setInterval(() => { this.recordingClockNow = Date.now(); }, 1000);
+    } else if (!needsTick && this.recordingClockTimer !== -1) {
+      clearInterval(this.recordingClockTimer);
+      this.recordingClockTimer = -1;
+    }
+  }
+  private confirmStopActiveRecording(item: ActiveHubRecording): void {
+    const owner = this.model;
+    const scope = owner.scope(), generation = owner.connectionGeneration();
+    this.getUIContext().showAlertDialog({
+      title: tr('supervision_meeting_stop_title'),
+      message: tr('supervision_meeting_stop_body'),
+      primaryButton: { value: tr('supervision_meeting_keep_recording'), action: () => {} },
+      secondaryButton: {
+        value: tr('supervision_meeting_stop'),
+        fontColor: Colors.danger,
+        action: () => {
+          if (!owner.owns(generation, scope)) return;
+          Haptics.attention();
+          void this.activeRecordings.stopRecording(owner, item.id).then((state) => {
+            if (!owner.owns(generation, scope)) return;
+            if (!state && this.activeRecordings.lastError) {
+              toastCenter.error(tr(this.activeRecordings.lastError));
+            }
+          });
+        }
+      }
+    });
+  }
   private requestRecordingStart():void {
     if (!this.model.isRecordingModuleAllowed()) {
       this.getUIContext().getPromptAction().showToast({ message: tr('xiaoyi_recording_module_off') });
       return;
     }
+    if (!this.pageAvailable || !this.visible || !this.recording.canStart()) return;
+    const other = this.otherActiveRecordings()[0];
+    if (other && this.meetingKind === 'meeting') {
+      const device = tr(recordingDeviceLabelKey(other.device));
+      this.getUIContext().showAlertDialog({
+        title: tr('supervision_meeting_already_title').replace('{device}', device),
+        message: tr('supervision_meeting_already_body').replace('{device}', device).replace('{name}', other.name || tr('knowledge_kind_meetings')),
+        primaryButton: { value: tr('cancel'), action: () => {} },
+        secondaryButton: {
+          value: tr('supervision_meeting_start_anyway'),
+          action: () => { this.proceedRecordingStart(); }
+        }
+      });
+      return;
+    }
+    this.proceedRecordingStart();
+  }
+  private proceedRecordingStart(): void {
     if (!this.pageAvailable || !this.visible || !this.recording.canStart()) return;
     if (!this.pickedHub()) {
       this.openRecording('',true).catch(() => undefined);
@@ -478,6 +579,11 @@ export struct KnowledgeWorkspacePage {
     }
   }
 
+  private otherActiveRecordings(): ActiveHubRecording[] {
+    const ownId = this.recording?.captureState === 'recording' ? (this.recording.entry?.id || '') : '';
+    return this.activeRecordings ? this.activeRecordings.otherThan(ownId) : [];
+  }
+
   // Calendar lookup only fills the local draft. Starting an attended or cloud-transcribed meeting uses the selected title.
   private async readMeetingCalendar(): Promise<void> {
     const context=this.getUIContext().getHostContext() as common.UIAbilityContext, owner=this.recordingScope();
@@ -505,7 +611,7 @@ export struct KnowledgeWorkspacePage {
   }
 
   @Builder recordingSheet() {
-    Scroll() { KnowledgeRecordingView({ model:this.recording,recordingAllowed:this.model.isRecordingModuleAllowed(),onStart:():void => this.requestRecordingStart(),onDeleteLocal: (): void => this.deleteRecording() }) }
+    Scroll() { KnowledgeRecordingView({ model:this.recording,clientModel:this.model,recordingAllowed:this.model.isRecordingModuleAllowed(),onStart:():void => this.requestRecordingStart(),onDeleteLocal: (): void => this.deleteRecording() }) }
       .width('100%').height('100%').align(Alignment.TopStart).backgroundColor(Colors.grouped)
   }
 
@@ -605,6 +711,9 @@ export struct KnowledgeWorkspacePage {
     }.width(Tokens.popupWidth)
   }
 
+  private listCompact(): boolean {
+    return this.environment.isCompactSlab || Tokens.isCompactWidth(this.rootWidth);
+  }
   private knowledgeColumns(): number {
     return workspaceGridColumns(this.rootWidth, this.environment.fontScale, 3);
   }
@@ -613,10 +722,14 @@ export struct KnowledgeWorkspacePage {
   }
 
   @Builder searchField(meetings:boolean) {
-    Search({value:this.workspace.query,placeholder:tr(meetings ? 'phone_record_search' : 'kb_search_profiles')}).maxFontScale(Tokens.interfaceFontMaxScale)
-      .height(this.landingMenu ? PhoneStyle.formSize(44,58,this.environment.fontScale) : Math.max(44,Math.ceil(28*Math.min(this.environment.fontScale,Tokens.interfaceScaleFor(17)))+10))
-      .margin({top:this.landingMenu ? 0 : 8,bottom:this.landingMenu ? 0 : 8}).textFont({size:17})
-      .borderRadius(Tokens.radiusCapsule).backgroundColor(meetings ? Colors.control : Colors.surface)
+    Search({value:this.workspace.query,placeholder:tr(meetings ? 'phone_record_search' : 'kb_search_profiles')})
+      .textFont({size:Tokens.cappedFontVp('bodyUi', this.environment.fontScale, this.listCompact())})
+      .placeholderFont({size:Tokens.cappedFontVp('bodyUi', this.environment.fontScale, this.listCompact())})
+      .minFontScale(Tokens.typeMinScale('bodyUi'))
+      .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+      .constraintSize({minHeight:this.landingMenu ? PhoneStyle.formSize(44,58,this.environment.fontScale) : Math.max(44,Math.ceil(28*Math.min(this.environment.fontScale,Tokens.interfaceScaleFor(17)))+10)})
+      .margin({top:this.landingMenu ? 0 : 8,bottom:this.landingMenu ? 0 : 8})
+      .borderRadius(Tokens.radiusCapsule).backgroundColor(Colors.control)
       .border({width:PhoneStyle.surfaceEdgeWidth(0.5),color:PhoneStyle.cardBorder(this.environment.dark),radius:Tokens.radiusCapsule})
       .shadow(PhoneStyle.cardElevation(this.environment.dark))
       .onChange((value:string) => this.workspace.setQuery(value)).id('knowledge.search')
@@ -628,9 +741,12 @@ export struct KnowledgeWorkspacePage {
   }
   @Builder searchHit(hit:KnowledgeSearchHit) {
     Column({space:4}) {
-      Text(hit.entry.title || hit.entry.id).fontSize(17).maxFontScale(Tokens.interfaceFontMaxScale).fontWeight(FontWeight.Medium).fontColor(Colors.ink).maxLines(2)
-      Text(this.kindLabel(hit.entry.path) + ' · ' + String(hit.count)).fontSize(12).maxFontScale(Tokens.interfaceScaleFor(12)).fontColor(Colors.secondary)
-      ForEach(hit.hits.slice(0,2), (line:string,index:number) => Text(line).fontSize(14).maxFontScale(Tokens.interfaceScaleFor(14)).fontColor(Colors.secondary)
+      Text(hit.entry.title || hit.entry.id).fontSize(Tokens.typeSize('cardTitle', this.listCompact()))
+        .minFontScale(Tokens.typeMinScale('cardTitle')).maxFontScale(Tokens.typeMaxScale('cardTitle')).fontWeight(600).fontColor(Colors.ink).maxLines(2)
+      Text(this.kindLabel(hit.entry.path) + ' · ' + String(hit.count)).fontSize(Tokens.typeSize('label', this.listCompact()))
+        .minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.typeMaxScale('label')).fontFeature(Tokens.tabularNumerals).fontColor(Colors.secondary)
+      ForEach(hit.hits.slice(0,2), (line:string,index:number) => Text(line).fontSize(Tokens.typeSize('secondary', this.listCompact()))
+        .minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontColor(Colors.secondary)
         .maxLines(2).textOverflow({overflow:TextOverflow.Ellipsis}), (line:string,index:number) => String(index) + ':' + line)
     }.width('100%').padding(14).alignItems(HorizontalAlign.Start).backgroundColor(Colors.surface).borderRadius(PhoneStyle.cardRadius)
       .border({width:PhoneStyle.surfaceEdgeWidth(0.5),color:PhoneStyle.cardBorder(this.environment.dark),radius:PhoneStyle.cardRadius})
@@ -652,27 +768,34 @@ export struct KnowledgeWorkspacePage {
   @Builder listStatus() {
     if (this.workspace.error) ListItem() {
       Row({space:8}) {
-        Text(tr(this.workspace.error)).fontSize(14).maxFontScale(Tokens.interfaceScaleFor(14)).fontColor(Colors.secondary).layoutWeight(1)
-        Button(tr('retry'),{buttonStyle:ButtonStyleMode.TEXTUAL}).maxFontScale(Tokens.interfaceFontMaxScale).fontColor(Colors.link).onClick(() => this.workspace.refresh()).id('knowledge.retry')
+        Text(tr(this.workspace.error)).fontSize(Tokens.typeSize('secondary', this.listCompact()))
+          .minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontColor(Colors.secondary).layoutWeight(1)
+        Button(tr('retry'),{buttonStyle:ButtonStyleMode.TEXTUAL})
+          .fontSize(Tokens.typeSize('buttonSecondary', this.listCompact()))
+          .minFontScale(Tokens.typeMinScale('buttonSecondary')).maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+          .constraintSize({minHeight:Tokens.controlBar}).fontColor(Colors.link).onClick(() => this.workspace.refresh()).id('knowledge.retry')
       }.width('100%').padding(10)
     }
     if (this.workspace.loading && !this.workspace.entries.length && !this.workspace.results.length)
       ListItem() { LoadingProgress().width(26).height(26).margin(10) }
     if (!this.workspace.loading && !this.workspace.error && (this.initialKind !== 'recordings' || !this.visibleLocal().length) && (this.workspace.query.trim() ? !this.workspace.results.length : !this.workspace.entries.length))
-      ListItem() { Text(tr(this.workspace.query.trim() ? 'knowledge_no_results' : this.workspace.kind === 'recordings' ? 'phone_read_only_recording' : 'knowledge_empty')).fontSize(15).maxFontScale(Tokens.interfaceScaleFor(15)).fontColor(Colors.secondary).padding(10) }
+      ListItem() { Text(tr(this.workspace.query.trim() ? 'knowledge_no_results' : this.workspace.kind === 'recordings' ? 'phone_read_only_recording' : 'knowledge_empty'))
+        .fontSize(Tokens.typeSize('secondary', this.listCompact())).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
+        .fontColor(Colors.secondary).padding(10) }
   }
   @Builder kindGlyph(kind: string, metrics: KindSymbolMetrics) {
     Stack({alignContent:Alignment.Center}) {
       SymbolGlyph(this.kindIcon(kind)).fontSize(String(this.kindSymbolPointSize() * metrics.size)+'vp')
         .width(this.kindSymbolPointSize() * metrics.size).height(this.kindSymbolPointSize() * metrics.size)
-        .scale({x:metrics.horizontalScale,y:1}).fontColor([kind===this.workspace.kind ? Colors.onAction : Colors.ink])
+        .fontColor([kind===this.workspace.kind ? Colors.onAction : Colors.ink])
     }.width(this.kindSymbolPointSize() * metrics.advance).height(Tokens.interfaceFontVp(18, nativeEnvironment.fontScale)).clip(true)
   }
   @Builder kindChip(kind:string) {
     Button({type:ButtonType.Capsule}) {
       Row({space:4}) {
         if (this.kindsLayout===0 || this.kindsLayout===3) this.kindGlyph(kind, KIND_SYMBOLS.get(kind)!)
-        Text(this.kindLabel(kind)).fontSize(15).maxFontScale(Tokens.interfaceScaleFor(15))
+        Text(this.kindLabel(kind)).fontSize(Tokens.typeSize('secondary', this.listCompact()))
+          .minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
           .lineHeight(String(18 * Math.min(nativeEnvironment.fontScale, Tokens.interfaceScaleFor(15)))+'vp')
           .width(this.kindLabelWidths.get(kind)).maxLines(1)
           .fontWeight(kind===this.workspace.kind ? 600 : FontWeight.Medium)
@@ -706,7 +829,7 @@ export struct KnowledgeWorkspacePage {
 
         Row()
           .width(24)
-          .height(38)
+          .height(PhoneStyle.formSize(38, 50, this.environment.fontScale))
           .linearGradient({
             direction: GradientDirection.Right,
             colors: [
@@ -720,7 +843,7 @@ export struct KnowledgeWorkspacePage {
       .width('100%')
       .onAreaChange((_previous: Area, area: Area) => { const width = Number(area.width); if (width !== this.kindsWidth) this.kindsWidth = width; })
     } else {
-      Flex({wrap:FlexWrap.Wrap,space:{main:LengthMetrics.vp(this.kindsLayout===2 ? 4 : this.kindsLayout===0 ? 8 : 6),cross:LengthMetrics.vp(8)}}) {
+      Flex({wrap:FlexWrap.Wrap,alignItems:ItemAlign.Center,alignContent:FlexAlign.Center,space:{main:LengthMetrics.vp(this.kindsLayout===2 ? 4 : this.kindsLayout===0 ? 8 : 6),cross:LengthMetrics.vp(8)}}) {
         ForEach(this.visibleKinds(),(kind:string)=>{ this.kindChip(kind) },(kind:string)=>kind)
       }.width('100%').onAreaChange((_previous:Area,area:Area)=>{ const width=Number(area.width);if (width!==this.kindsWidth)this.kindsWidth=width; })
         .id('knowledge.kinds')
@@ -731,7 +854,8 @@ export struct KnowledgeWorkspacePage {
       Button({ type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL }) {
         Row({space:5}) {
           Text(this.workspace.tag ? '#' + this.workspace.tag : tr('knowledge_all_tags'))
-            .fontSize(14).maxFontScale(Tokens.interfaceScaleFor(14)).fontColor(Colors.link).flexShrink(1).maxLines(2).textOverflow({overflow:TextOverflow.Ellipsis})
+            .fontSize(Tokens.typeSize('secondary', this.listCompact())).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
+            .fontColor(Colors.link).flexShrink(1).maxLines(2).textOverflow({overflow:TextOverflow.Ellipsis})
             .id('knowledge.filters.label')
           SymbolGlyph(Symbols.down).fontSize('12vp').fontColor([Colors.link])
         }
@@ -742,10 +866,10 @@ export struct KnowledgeWorkspacePage {
   }
   @Builder libraryHeading(title:string,count:number,section:string) {
     Row({space:6}) {
-      Text(title).fontSize(17).maxFontScale(Tokens.interfaceScaleFor(17)).fontWeight(FontWeight.Medium)
-        .lineHeight(PhoneStyle.settingsExampleLineHeight(20.33,27.67,this.environment.fontScale)).fontColor(Colors.secondary).id('knowledge.group.title.'+section)
-      Text(String(count)).fontSize(17).maxFontScale(Tokens.interfaceScaleFor(17)).fontWeight(FontWeight.Medium)
-        .lineHeight(PhoneStyle.settingsExampleLineHeight(20.33,27.67,this.environment.fontScale)).fontColor(Colors.secondary).opacity(0.7)
+      Text(title).fontSize(Tokens.typeSize('sectionHeader', this.listCompact())).minFontScale(Tokens.typeMinScale('sectionHeader')).maxFontScale(Tokens.typeMaxScale('sectionHeader')).fontWeight(600)
+        .fontColor(Colors.secondary).id('knowledge.group.title.'+section)
+      Text(String(count)).fontSize(Tokens.typeSize('sectionHeader', this.listCompact())).minFontScale(Tokens.typeMinScale('sectionHeader')).maxFontScale(Tokens.typeMaxScale('sectionHeader')).fontWeight(600)
+        .fontFeature(Tokens.tabularNumerals).fontColor(Colors.secondary).opacity(0.7)
       if (section==='ignored') SymbolGlyph(this.showIgnored ? Symbols.down : Symbols.expand).fontSize('12vp').fontColor([Colors.secondary])
     }.width('100%').padding({left:20,right:20,top:10,bottom:10}).accessibilityGroup(true)
       .accessibilityText(title+' '+String(count)).onClick(section==='ignored' ? ():void=>{
@@ -762,6 +886,38 @@ export struct KnowledgeWorkspacePage {
             .width(38).height(38).padding(0).backgroundColor(Colors.surface).accessibilityText(tr('knowledge_filter_tag')+' · '+(this.workspace.tag || tr('knowledge_all_tags')))
             .responseRegion(ButtonStyles.touchRegion(38))
             .bindMenu(this.knowledgeFilters).id('knowledge.filters')
+        if (this.initialKind !== 'recordings') {
+          if (this.workspace.kind === 'projects') {
+            Button({ type: ButtonType.Circle }) {
+              SymbolGlyph($r('sys.symbol.trash')).fontSize('16vp').fontColor([Colors.link])
+            }
+            .width(38).height(38).padding(0).backgroundColor(Colors.surface)
+            .responseRegion(ButtonStyles.touchRegion(38))
+            .accessibilityText(tr('kb_trash_title'))
+            .onClick(() => { Haptics.tap(); this.trashSheetOpen = true; })
+            .id('knowledge.trash.open')
+          }
+          Button({type:ButtonType.Capsule}) {
+            Row({space:4}) {
+              SymbolGlyph($r('sys.symbol.book')).fontSize('14vp').fontColor([Colors.link]).accessibilityLevel('no')
+              Text(tr('memory_open_button'))
+                .fontSize(Tokens.typeSize('caption', this.listCompact()))
+                .minFontScale(Tokens.typeMinScale('caption'))
+                .maxFontScale(Tokens.typeMaxScale('caption'))
+                .fontWeight(FontWeight.Medium)
+                .fontColor(Colors.link)
+                .maxLines(1)
+            }
+          }
+          .constraintSize({minHeight:36})
+          .padding({left:12,right:12,top:6,bottom:6})
+          .backgroundColor(Colors.surface)
+          .border({width:PhoneStyle.surfaceEdgeWidth(0.5),color:PhoneStyle.cardBorder(this.environment.dark),radius:Tokens.radiusCapsule})
+          .responseRegion(ButtonStyles.touchRegion(36))
+          .accessibilityText(tr('admin_memory'))
+          .onClick(() => { Haptics.tap(); this.onOpenMemory(); })
+          .id('knowledge.open_memory')
+        }
       }.width('100%').onAreaChange((_:Area,area:Area)=>{this.filterWidth=Number(area.width);})
       if (!this.workspace.query.trim()) {
         Column() { this.kindBar() }.width('100%').margin({
@@ -794,8 +950,8 @@ export struct KnowledgeWorkspacePage {
                   ForEach(this.projectRows(section), (binding: BoundRow<ResourceRow>) => {
                     ListItem() { this.libraryRow(binding.value) }
                   }, (binding: BoundRow<ResourceRow>) => binding.key)
-                }.divider({strokeWidth:0.5,color:Colors.divider,startMargin:68,endMargin:20}).backgroundColor(Colors.surface).borderRadius(Tokens.radiusPanel)
-                  .border({width:PhoneStyle.surfaceEdgeWidth(0.5),color:PhoneStyle.cardBorder(this.environment.dark),radius:Tokens.radiusPanel})
+                }.divider({strokeWidth:0.5,color:Colors.divider,startMargin:68,endMargin:20}).backgroundColor(Colors.surface).borderRadius(PhoneStyle.cardRadius)
+                  .border({width:PhoneStyle.surfaceEdgeWidth(0.5),color:PhoneStyle.cardBorder(this.environment.dark),radius:PhoneStyle.cardRadius})
                   .shadow(PhoneStyle.cardElevation(this.environment.dark)).clip(true)
               }
             }
@@ -819,8 +975,8 @@ export struct KnowledgeWorkspacePage {
             ListItemGroup() {
               this.sectionEntries()
             }.divider({strokeWidth:0.5,color:Colors.divider,startMargin:this.workspace.query.trim() ? 56 : 68,endMargin:this.workspace.query.trim() ? 0 : 20})
-              .backgroundColor(Colors.surface).borderRadius(this.workspace.query.trim() ? Tokens.radiusCard : Tokens.radiusPanel)
-              .border({width:PhoneStyle.surfaceEdgeWidth(0.5),color:PhoneStyle.cardBorder(this.environment.dark),radius:this.workspace.query.trim() ? Tokens.radiusCard : Tokens.radiusPanel})
+              .backgroundColor(Colors.surface).borderRadius(PhoneStyle.cardRadius)
+              .border({width:PhoneStyle.surfaceEdgeWidth(0.5),color:PhoneStyle.cardBorder(this.environment.dark),radius:PhoneStyle.cardRadius})
               .shadow(PhoneStyle.cardElevation(this.environment.dark)).clip(true)
           }
         }
@@ -828,6 +984,13 @@ export struct KnowledgeWorkspacePage {
       }.cachedCount(5).width('100%').height('100%') }.onRefreshing(() => {
         this.workspace.refresh().finally(() => { this.refreshing=false; });
       }).layoutWeight(1).width('100%').id('knowledge.entries')
+      Column() {}
+        .width(0).height(0)
+        .bindSheet($$this.trashSheetOpen, this.trashSheetBuilder(), {
+          height: SheetSize.LARGE,
+          showClose: false,
+          backgroundColor: Colors.sheetBackground
+        })
     }.width('100%').height('100%').padding({left:this.knowledgeSidePadding(),right:this.knowledgeSidePadding(),top:this.landingMenu ? 4 : 6,bottom:8}).backgroundColor(Colors.grouped)
       .onAreaChange((_:Area,area:Area)=>{ const w=Number(area.width); if (Number.isFinite(w) && w>0 && Math.abs(w-this.rootWidth)>0.5) this.rootWidth=w; })
   }
@@ -836,10 +999,11 @@ export struct KnowledgeWorkspacePage {
       if (this.pickedHub()) SymbolGlyph($r('sys.symbol.ellipsis_bubble')).fontSize(Tokens.interfaceFontVp(17,nativeEnvironment.fontScale)).fontColor([Colors.secondary])
       else Image($r('sys.media.ohos_ic_public_device_phone')).width(this.recordingMetric(15,21.3)).height(this.recordingMetric(17,23))
         .fillColor(this.hubUnavailable() ? Colors.working : Colors.secondary).accessibilityLevel('no')
-      Text(tr('meeting_transcription_label')).fontSize(15).maxFontScale(Tokens.interfaceScaleFor(15))
+      Text(tr('meeting_transcription_label'))
+        .fontSize(Tokens.typeSize('secondary', this.listCompact())).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
         .fontColor(this.readyForHub() ? Colors.link : Colors.secondary).opacity(this.readyForHub() ? 0.5 : 1)
       Text(this.hubUnavailable() ? tr('meeting_hub_unavailable') : this.sourceName(this.pickedHub()))
-        .fontSize(15).maxFontScale(Tokens.interfaceScaleFor(15)).fontWeight(FontWeight.Medium)
+        .fontSize(Tokens.typeSize('secondary', this.listCompact())).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontWeight(FontWeight.Medium)
         .fontColor(this.hubUnavailable() ? Colors.working : Colors.ink).layoutWeight(1).textAlign(TextAlign.Start)
       if (this.readyForHub()) Row() {
         PhoneOutlineIcon({name:'choices',iconScale:this.recordingMetric(1,1.33),color:Colors.link})
@@ -869,9 +1033,9 @@ export struct KnowledgeWorkspacePage {
   @Builder meetingPeople() {
     Row({space:16}) {
       Column({space:4}) {
-        Text(tr('you').slice(0,1)).width(40).height(40).fontSize(Tokens.interfaceFontVp(Tokens.typeHeading,nativeEnvironment.fontScale))
+        Text(tr('you').slice(0,1)).width(40).height(40).fontSize(Tokens.cappedFontVp('cardTitle', nativeEnvironment.fontScale, this.listCompact()))
           .fontWeight(FontWeight.Medium).textAlign(TextAlign.Center).backgroundColor(Colors.control).borderRadius(Tokens.radiusCapsule).fontColor(Colors.ink)
-        Text(tr('you')).fontSize(Tokens.typeCaption).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeCaption)).fontColor(Colors.ink)
+        Text(tr('you')).fontSize(Tokens.typeSize('caption', this.listCompact())).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption')).fontColor(Colors.ink)
           .lineHeight(String(this.recordingMetric(15.7,23))+'vp')
       }
       if (this.roomRole()==='off') {
@@ -880,7 +1044,7 @@ export struct KnowledgeWorkspacePage {
             Stack() {
               SymbolGlyph($r('sys.symbol.person_badge_plus')).fontSize(Tokens.interfaceFontVp(19,nativeEnvironment.fontScale)).fontColor([Colors.link])
             }.width(40).height(40).border({width:1,radius:Tokens.radiusCapsule,color:Colors.link,style:BorderStyle.Dashed})
-            Text(tr('phone_meeting_invite')).fontSize(Tokens.typeCaption).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeCaption)).fontColor(Colors.link)
+            Text(tr('phone_meeting_invite')).fontSize(Tokens.typeSize('caption', this.listCompact())).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption')).fontColor(Colors.link)
               .lineHeight(String(this.recordingMetric(15.7,23))+'vp')
           }
         }.padding(0).backgroundColor(Color.Transparent).accessibilityText(tr('phone_meeting_invite'))
@@ -889,9 +1053,9 @@ export struct KnowledgeWorkspacePage {
         Button({type:ButtonType.Normal}) {
           Column({space:4}) {
             Image(this.look.avatarUri || $r('app.media.phone_persona_face')).width(40).height(40).objectFit(ImageFit.Cover).borderRadius(Tokens.radiusCapsule)
-            Text(tr('persona')).fontSize(Tokens.typeCaption).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeCaption)).fontColor(Colors.ink)
+            Text(tr('persona')).fontSize(Tokens.typeSize('caption', this.listCompact())).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption')).fontColor(Colors.ink)
               .lineHeight(String(this.recordingMetric(15.7,23))+'vp')
-            Text(tr(meetingRoleLabel(this.roomRole()))).fontSize(Tokens.typeLabel).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeLabel)).fontColor(Colors.secondary)
+            Text(tr(meetingRoleLabel(this.roomRole()))).fontSize(Tokens.typeSize('label', this.listCompact())).minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.typeMaxScale('label')).fontColor(Colors.secondary)
               .lineHeight(String(this.recordingMetric(14.3,21.7))+'vp').id('recordings.invite.detail')
           }
         }.padding(0).backgroundColor(Color.Transparent).accessibilitySelected(true)
@@ -910,16 +1074,18 @@ export struct KnowledgeWorkspacePage {
             Button({type:ButtonType.Normal}) {
               Row({space:12}) {
                 PhoneOutlineIcon({name:'calendarAgenda',iconScale:this.recordingMetric(1,1.33),color:Colors.link})
-                Text(tr('phone_meeting_calendar')).fontSize(Tokens.typeHeading).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeHeading)).fontColor(Colors.link).layoutWeight(1)
+                Text(tr('phone_meeting_calendar')).fontSize(Tokens.typeSize('cardTitle', this.listCompact())).minFontScale(Tokens.typeMinScale('cardTitle')).maxFontScale(Tokens.typeMaxScale('cardTitle')).fontColor(Colors.link).layoutWeight(1)
                 if (this.calendarState==='loading') LoadingProgress().width(18).height(18)
               }.width('100%')
             }.width('100%').constraintSize({minHeight:this.recordingMetric(52.3,59.3)}).padding({left:20,right:20,top:8,bottom:8})
               .backgroundColor(Color.Transparent).onClick(() => this.readMeetingCalendar()).id('recordings.calendar')
             if (this.calendarState && !['loading','ready'].includes(this.calendarState))
-              Text(tr(this.calendarState)).fontSize(Tokens.meta).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta)).fontColor(Colors.secondary).width('100%').padding({left:15,right:15,bottom:9})
+              Text(tr(this.calendarState)).fontSize(Tokens.typeSize('secondary', this.listCompact())).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontColor(Colors.secondary).width('100%').padding({left:15,right:15,bottom:9})
             ForEach(this.calendarEvents,(event:MeetingOccurrence) => {
               Button({type:ButtonType.Normal}) {
-                Text(this.clockTime(event.start)+'  '+event.title).fontSize(Tokens.typeSecondary).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeSecondary)).fontColor(Colors.ink).width('100%')
+                Text(this.clockTime(event.start)+'  '+event.title)
+                  .fontSize(Tokens.typeSize('secondary', this.listCompact())).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
+                  .fontFeature(Tokens.tabularNumerals).fontColor(Colors.ink).width('100%')
               }.width('100%').constraintSize({minHeight:44}).padding({left:15,right:15}).backgroundColor(Color.Transparent)
                 .onClick(() => { this.setMeetingKind('meeting'); this.meetingTitle=event.title; this.selectedCalendarEvent=event.id; this.calendarEvents=[]; this.calendarState=''; })
             },(event:MeetingOccurrence) => event.key())
@@ -931,9 +1097,10 @@ export struct KnowledgeWorkspacePage {
           Column() {
             Row() {
               TextInput({text:this.meetingTitle,placeholder:this.defaultRecordingTitle(this.meetingKind)})
+                .fontSize(Tokens.typeSize('bodyUi', this.listCompact()))
                 .placeholderFont({size:this.placeholderSize(),weight:FontWeight.Medium}).placeholderColor(Colors.tertiary).width('100%')
                 .onAreaChange((_:Area,next:Area)=>{this.recordingTitleWidth=Number(next.width);})
-                .height(this.meetingTitle ? Math.max(44,Math.ceil(24*nativeEnvironment.fontScale)+8) : 44)
+                .constraintSize({minHeight:this.meetingTitle ? Math.max(44,Math.ceil(24*nativeEnvironment.fontScale)+8) : 44})
                 .padding(0).borderRadius(0).enterKeyType(EnterKeyType.Done)
                 .backgroundColor(Color.Transparent).onChange((v:string) => { this.meetingTitle=v; this.selectedCalendarEvent=''; }).id('recordings.title')
             }.width('100%').padding({left:20,right:20}).constraintSize({minHeight:this.recordingMetric(51.3,58.3)})
@@ -942,16 +1109,17 @@ export struct KnowledgeWorkspacePage {
               Row() {
                 ForEach(['meeting','note'],(kind:string) => {
                   Button({type:ButtonType.Capsule}) {
-                    Text(tr(kind==='meeting' ? 'phone_record_meeting' : 'phone_record_note')).fontSize(Tokens.typeCaption)
-                      .fontWeight(this.meetingKind===kind ? FontWeight.Bold : FontWeight.Normal).fontColor(Colors.ink)
-                      .width('100%').height(29).textAlign(TextAlign.Center).borderRadius(Tokens.radiusCapsule)
+                    Text(tr(kind==='meeting' ? 'phone_record_meeting' : 'phone_record_note'))
+                      .fontSize(Tokens.typeSize('caption', this.listCompact())).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.navigationTextMaxScale)
+                      .fontWeight(this.meetingKind===kind ? 600 : FontWeight.Normal).fontColor(Colors.ink)
+                      .width('100%').constraintSize({minHeight:29}).textAlign(TextAlign.Center).borderRadius(Tokens.radiusCapsule)
                       .backgroundColor(this.meetingKind===kind ? Colors.surface : Color.Transparent)
                       .animation(Motion.state(this.environment.reduceMotion))
-                  }.layoutWeight(1).height(32).padding({left:1.5,right:1.5}).responseRegion({x:0,y:-6,width:'100%',height:44})
+                  }.layoutWeight(1).constraintSize({minHeight:32}).padding({left:1.5,right:1.5}).responseRegion({x:0,y:-6,width:'100%',height:44})
                     .backgroundColor(Color.Transparent)
                     .accessibilitySelected(this.meetingKind===kind).onClick(() => { Haptics.selection(); this.setMeetingKind(kind); }).id('recordings.kind.'+kind)
                 },(kind:string) => kind)
-              }.width('100%').height(32).borderRadius(Tokens.radiusCapsule).backgroundColor(Colors.control)
+              }.width('100%').constraintSize({minHeight:32}).borderRadius(Tokens.radiusCapsule).backgroundColor(Colors.control)
             }.width('100%').constraintSize({minHeight:60}).padding({left:20,right:20})
             if (this.meetingKind==='meeting' && this.canInvite()) {
               this.meetingFormDivider()
@@ -960,7 +1128,7 @@ export struct KnowledgeWorkspacePage {
             if (this.meetingKind==='note') {
               this.meetingFormDivider()
               Row() {
-                Text(tr('meeting_note_without_minutes')).fontSize(Tokens.typeCaption).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeCaption)).fontColor(Colors.secondary)
+                Text(tr('meeting_note_without_minutes')).fontSize(Tokens.typeSize('caption', this.listCompact())).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption')).fontColor(Colors.secondary)
                   .layoutWeight(1)
               }.width('100%').constraintSize({minHeight:this.recordingMetric(51.3,58.3)}).padding({left:20,right:20,top:7,bottom:7})
                 .accessibilityGroup(true).id('recordings.kind.detail')
@@ -979,17 +1147,68 @@ export struct KnowledgeWorkspacePage {
             .shadow(PhoneStyle.cardElevation(this.environment.dark))
         }.margin({top:35})
         ListItem() {
-          Text(this.modePrivacy(this.pickedHub())).id('recordings.privacy').width('100%').fontSize(Tokens.typeCaption).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeCaption))
+          Text(this.modePrivacy(this.pickedHub())).id('recordings.privacy').width('100%')
+            .fontSize(Tokens.typeSize('caption', this.listCompact())).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption'))
             .lineHeight(String(this.recordingMetric(15.7,22.5))+'vp').fontColor(Colors.secondary).padding({left:20,right:20,top:7,bottom:7})
         }
+        ForEach(this.otherActiveRecordings(), (activeItem: ActiveHubRecording) => {
+          ListItem() {
+            Row({ space: 10 }) {
+              NeedsYouPulseDot({ dotSize: 8, tint: Colors.danger, surface: Colors.surface, bordered: false })
+              Column({ space: 2 }) {
+                Text(tr('supervision_meeting_now_on').replace('{device}', tr(recordingDeviceLabelKey(activeItem.device))))
+                  .fontSize(Tokens.typeSize('bodyUi', this.listCompact()))
+                  .minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi'))
+                  .fontWeight(600).fontColor(Colors.ink).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+                Text([activeItem.name || tr('knowledge_kind_meetings'), formatElapsedRecordingClock(activeItem.startedAtMs, this.recordingClockNow)].filter((s: string) => !!s).join(' · '))
+                  .fontSize(Tokens.typeSize('caption', this.listCompact()))
+                  .minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption'))
+                  .fontFeature(Tokens.tabularNumerals)
+                  .fontColor(Colors.secondary).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+              }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+              if (this.activeRecordings.isStopping(activeItem.id)) {
+                Text(tr('supervision_meeting_stopping'))
+                  .fontSize(Tokens.typeSize('caption', this.listCompact()))
+                  .minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption'))
+                  .fontColor(Colors.secondary)
+                  .id('recordings.active.stopping.' + activeItem.id)
+              } else {
+                Button(tr('supervision_meeting_stop'), { type: ButtonType.Capsule })
+                  .constraintSize({ minHeight: Tokens.controlCompact })
+                  .padding({ left: 12, right: 12 })
+                  .responseRegion(ButtonStyles.barTouchRegion(Tokens.controlCompact))
+                  .fontSize(Tokens.typeSize('buttonSecondary', this.listCompact()))
+                  .minFontScale(Tokens.typeMinScale('buttonSecondary')).maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+                  .fontColor(Colors.danger)
+                  .backgroundColor(Colors.dangerWash)
+                  .onClick(() => {
+                    Haptics.attention();
+                    this.confirmStopActiveRecording(activeItem);
+                  })
+                  .id('recordings.active.stop.' + activeItem.id)
+              }
+            }
+            .width('100%')
+            .padding(14)
+            .borderRadius(PhoneStyle.cardRadius)
+            .backgroundColor(Colors.surface)
+            .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.environment.dark), radius: PhoneStyle.cardRadius })
+            .shadow(PhoneStyle.cardElevation(this.environment.dark))
+            .id('recordings.active.' + activeItem.id)
+          }.margin({ top: 10 })
+        }, (activeItem: ActiveHubRecording) => activeItem.id + ':' + activeItem.name + ':' + (this.activeRecordings.isStopping(activeItem.id) ? '1' : '0'))
         if (this.visibleLocal().length) ListItem() { PhoneSectionTitle({text:tr('phone_record_local'),trailing:String(this.visibleLocal().length)}) }.margin({top:18})
         ForEach(this.visibleLocal(), (entry:KnowledgeRecordingEntry) => {
           ListItem() {
             Row({space:10}) {
               SymbolGlyph($r('sys.symbol.mic')).fontSize('19vp').fontColor([Colors.danger])
               Column({space:3}) {
-                Text(entry.title || this.localDate(entry.startedAt)).fontSize(16).maxFontScale(Tokens.interfaceScaleFor(16)).fontWeight(FontWeight.Medium).fontColor(Colors.ink).maxLines(2)
-                Text(this.clock(entry.duration) + ' · ' + this.localDate(entry.startedAt)).fontSize(Tokens.typeCaption).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeCaption)).fontColor(Colors.secondary)
+                Text(entry.title || this.localDate(entry.startedAt))
+                  .fontSize(Tokens.typeSize('bodyUi', this.listCompact())).minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi'))
+                  .fontWeight(FontWeight.Medium).fontColor(Colors.ink).maxLines(2)
+                Text(this.clock(entry.duration) + ' · ' + this.localDate(entry.startedAt))
+                  .fontSize(Tokens.typeSize('caption', this.listCompact())).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption'))
+                  .fontFeature(Tokens.tabularNumerals).fontColor(Colors.secondary)
               }.layoutWeight(1).alignItems(HorizontalAlign.Start)
               SymbolGlyph(Symbols.expand).fontSize('12vp').fontColor([Colors.secondary])
             }.width('100%').padding(14).borderRadius(PhoneStyle.cardRadius).backgroundColor(Colors.surface)
@@ -1007,7 +1226,7 @@ export struct KnowledgeWorkspacePage {
         if (!this.workspace.query.trim()) ListItem() {
           Row({space:12}) {
             PhoneOutlineIcon({name:'books',iconScale:this.recordingMetric(1,1.33),color:Colors.link})
-            Text(tr('phone_all_meetings')).fontSize(Tokens.typeHeading).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeHeading)).fontColor(Colors.ink).layoutWeight(1)
+            Text(tr('phone_all_meetings')).fontSize(Tokens.typeSize('cardTitle', this.listCompact())).minFontScale(Tokens.typeMinScale('cardTitle')).maxFontScale(Tokens.typeMaxScale('cardTitle')).fontColor(Colors.ink).layoutWeight(1)
             SymbolGlyph(Symbols.expand).fontSize('12vp').fontColor([Colors.secondary])
           }.width('100%').padding({left:20,right:20,top:6,bottom:6}).constraintSize({minHeight:this.recordingMetric(52.3,59.3)}).backgroundColor(Colors.surface).borderRadius(Tokens.radiusPanel)
             .border({width:PhoneStyle.surfaceEdgeWidth(0.5),color:PhoneStyle.cardBorder(this.environment.dark),radius:Tokens.radiusPanel})
@@ -1026,9 +1245,10 @@ export struct KnowledgeWorkspacePage {
               if (this.recording.captureState === 'recording') {
                 NeedsYouPulseDot({ dotSize: 8, tint: Colors.onAction, surface: Colors.danger, bordered: false })
               }
-              SymbolGlyph($r('sys.symbol.waveform_circle')).fontSize(Tokens.interfaceFontVp(17, nativeEnvironment.fontScale)).fontWeight(600).fontColor([Colors.onAction])
+              SymbolGlyph($r('sys.symbol.waveform_circle')).fontSize(Tokens.cappedFontVp('cardTitle', nativeEnvironment.fontScale, this.listCompact())).fontWeight(600).fontColor([Colors.onAction])
               Text(tr(this.recording.captureState === 'recording' ? 'knowledge_recording_active' : this.meetingKind==='meeting' ? 'phone_meeting_start' : 'phone_start_note'))
-                .fontSize(17).maxFontScale(Tokens.interfaceScaleFor(17)).minFontSize(10.2).maxFontSize(17).fontWeight(600)
+                .fontSize(Tokens.typeSize('cardTitle', this.listCompact())).minFontScale(Tokens.typeMinScale('cardTitle')).maxFontScale(Tokens.typeMaxScale('cardTitle'))
+                .minFontSize(10.2).maxFontSize(Tokens.typeSize('cardTitle', this.listCompact())).fontWeight(600)
                 .fontColor(Colors.onAction).textAlign(TextAlign.Center).maxLines(1).flexShrink(1).id('recordings.capture.label')
             }.width('100%').justifyContent(FlexAlign.Center)
           }.width('100%').constraintSize({minHeight:meetingCaptureHeight(nativeEnvironment.fontScale, this.recordingPageHeight)})
@@ -1044,8 +1264,8 @@ export struct KnowledgeWorkspacePage {
         }.width('100%').padding({top:4,bottom:4}).id('knowledge.recording.open')
       } else {
         Text(tr('xiaoyi_recording_module_off'))
-          .fontSize(Tokens.meta)
-          .maxFontScale(Tokens.interfaceScaleFor(Tokens.meta))
+          .fontSize(Tokens.typeSize('secondary', this.listCompact()))
+          .minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
           .fontColor(Colors.secondary)
           .width('100%')
           .padding({left:16,right:16,top:12,bottom:12})
@@ -1070,6 +1290,45 @@ export struct KnowledgeWorkspacePage {
 
   private askPersona(): void {
     this.workspace.askPersona().then((row: ResourceRow | undefined) => { if (row) this.onChat(row); }).catch(() => undefined);
+  }
+
+  @Builder trashSheetBuilder() {
+    KBTrashSheet({
+      workspace: this.workspace,
+      onRestored: () => { void this.workspace.refresh(); },
+      onClose: () => { this.trashSheetOpen = false; }
+    })
+  }
+
+  private confirmDeleteProject(): void {
+    if (!this.workspace.canDeleteProject()) return;
+    const title = this.workspace.selected.title || this.workspace.selected.id;
+    const generation = this.model.connectionGeneration(), scope = this.model.scope(), target = this.workspace.selected.key();
+    this.getUIContext().showAlertDialog({
+      title: tr('kb_project_delete'),
+      message: tr('kb_project_delete_confirm') + '\n' + title,
+      primaryButton: { value: tr('cancel'), action: () => {} },
+      secondaryButton: {
+        value: tr('delete'),
+        action: () => {
+          if (!this.model.owns(generation, scope) || this.workspace.selected.key() !== target) return;
+          void this.runDeleteProject();
+        }
+      }
+    });
+  }
+
+  private async runDeleteProject(): Promise<void> {
+    const trashed = await this.workspace.deleteProject();
+    if (!trashed) {
+      if (this.workspace.error) toastCenter.error(trError(this.workspace.error));
+      return;
+    }
+    Haptics.success();
+    const id = trashed.id;
+    toastCenter.success(tr('kb_project_deleted_toast').replace('{name}', trashed.name || trashed.slug), tr('undo'), () => {
+      void this.workspace.restoreTrashedProject(id);
+    });
   }
 
   private confirmDeleteRecording(): void {
@@ -1120,7 +1379,9 @@ export struct KnowledgeWorkspacePage {
     Scroll() {
       Column({space:Tokens.gap}) {
         if (this.phoneRecordingDetail && this.recordingTools) {
-          Button(tr('back'),{buttonStyle:ButtonStyleMode.TEXTUAL}).fontColor(Colors.link)
+          Button(tr('back'),{buttonStyle:ButtonStyleMode.TEXTUAL})
+            .fontSize(Tokens.typeSize('buttonSecondary', this.listCompact())).minFontScale(Tokens.typeMinScale('buttonSecondary')).maxFontScale(Tokens.navigationTextMaxScale)
+            .constraintSize({minHeight:Tokens.controlBar}).fontColor(Colors.link)
             .onClick(() => this.recordingTools=false).id('knowledge.recording.tools.back')
           this.recordingToolContents()
         } else {
@@ -1135,12 +1396,16 @@ export struct KnowledgeWorkspacePage {
 
   @Builder editForm() {
     Column({ space: Tokens.gap }) {
-      Text(tr('knowledge_edit_metadata')).fontSize(Tokens.body).maxFontScale(Tokens.interfaceScaleFor(Tokens.body)).fontWeight(FontWeight.Medium)
+      PersonaSectionLabel({ text: tr('knowledge_edit_metadata') })
       Select(['P0', 'P1', 'P2', 'P3'].map((value: string): SelectOption => ({ value: value }))).attributeModifier(SelectStyles.inline).value(this.workspace.editImportance)
         .onSelect((index: number) => this.workspace.setEditImportance(['P0', 'P1', 'P2', 'P3'][index] || 'P2')).id('knowledge.edit.importance')
       TextInput({ text: this.workspace.editRelevance, placeholder: tr('knowledge_relevance') }).type(InputType.Number)
+        .fontSize(Tokens.typeSize('bodyUi', this.listCompact())).minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi'))
+        .fontFeature(Tokens.tabularNumerals)
         .onChange((value: string) => this.workspace.setEditRelevance(value)).id('knowledge.edit.relevance')
-      TextInput({ text: this.workspace.editTags, placeholder: tr('knowledge_tags') }).onChange((value: string) => this.workspace.setEditTags(value)).id('knowledge.edit.tags')
+      TextInput({ text: this.workspace.editTags, placeholder: tr('knowledge_tags') })
+        .fontSize(Tokens.typeSize('bodyUi', this.listCompact())).minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi'))
+        .onChange((value: string) => this.workspace.setEditTags(value)).id('knowledge.edit.tags')
       if (this.workspace.selected.path === 'projects') {
         Select([{ value: tr('knowledge_project_short') }, { value: tr('knowledge_project_long') }]).attributeModifier(SelectStyles.inline)
           .value(this.workspace.editProjectKind === 'long' ? tr('knowledge_project_long') : tr('knowledge_project_short') )
@@ -1163,22 +1428,26 @@ export struct KnowledgeWorkspacePage {
   @Builder entryEvidence() {
     if (this.workspace.agents.length) {
       Column({ space: Tokens.gap }) {
-        Text(tr('knowledge_project_agents')).fontSize(Tokens.body).maxFontScale(Tokens.interfaceScaleFor(Tokens.body)).fontWeight(FontWeight.Medium)
+        PersonaSectionLabel({ text: tr('knowledge_project_agents') })
         ForEach(this.agentRowBindings, (binding: BoundRow<ResourceRow>) => Button({ type: ButtonType.Normal }) { this.navigationLabel(binding.value.title || binding.value.id) }.buttonStyle(ButtonStyleMode.TEXTUAL).backgroundColor(Color.Transparent).padding(0).width('100%')
           .onClick(() => this.onChat(binding.value)).id('knowledge.agent.' + binding.value.id), (binding: BoundRow<ResourceRow>) => binding.key)
       }.width('100%').alignItems(HorizontalAlign.Start)
     }
     if (this.workspace.matches.length) {
       Column({ space: Tokens.gap }) {
-        Text(tr('knowledge_search_matches')).fontSize(Tokens.body).maxFontScale(Tokens.interfaceScaleFor(Tokens.body)).fontWeight(FontWeight.Medium)
+        PersonaSectionLabel({ text: tr('knowledge_search_matches') })
         ForEach(this.workspace.matches, (match: Record<string, Object>, index: number) => Text(Wire.text(match, 'line'))
-          .fontSize(Tokens.meta).width('100%').id('knowledge.match.' + String(index)),
+          .fontSize(Tokens.typeSize('secondary', this.listCompact())).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
+          .width('100%').id('knowledge.match.' + String(index)),
           (match: Record<string, Object>, index: number) => String(index) + ':' + Wire.text(match, 'id') + ':' + Wire.text(match, 'line'))
       }.width('100%').alignItems(HorizontalAlign.Start)
     }
     if (Wire.strings(this.workspace.detail, 'log').length) {
-      Column({ space: Tokens.gap }) { Text(tr('knowledge_timeline')).fontSize(Tokens.body).maxFontScale(Tokens.interfaceScaleFor(Tokens.body)).fontWeight(FontWeight.Medium)
-        ForEach(Wire.strings(this.workspace.detail, 'log').slice().reverse(), (line: string, index: number) => Text(line).fontSize(Tokens.meta).width('100%')
+      Column({ space: Tokens.gap }) {
+        PersonaSectionLabel({ text: tr('knowledge_timeline') })
+        ForEach(Wire.strings(this.workspace.detail, 'log').slice().reverse(), (line: string, index: number) => Text(line)
+          .fontSize(Tokens.typeSize('secondary', this.listCompact())).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
+          .fontFeature(Tokens.tabularNumerals).width('100%')
           .id('knowledge.timeline.' + String(index)), (line: string, index: number) => String(index) + ':' + line)
       }.width('100%').alignItems(HorizontalAlign.Start)
     }
@@ -1225,11 +1494,13 @@ export struct KnowledgeWorkspacePage {
       Row({space:12}) {
         Stack() { SymbolGlyph(Symbols.check).fontSize('11vp').fontColor([Color.White]) }
           .width(20).height(20).borderRadius(Tokens.radiusCapsule).backgroundColor(Colors.positive)
-        Text(tr('recording_facts_deleted')).fontSize(Tokens.typeSecondary).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeSecondary)).fontWeight(FontWeight.Medium)
+        Text(tr('recording_facts_deleted')).fontSize(Tokens.typeSecondary).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeSecondary)).fontWeight(FontWeight.Medium)
           .fontColor(Colors.ink).maxLines(3).flexShrink(1)
         Button({type:ButtonType.Normal}) {
-          Text(tr('ks_undo')).fontSize(Tokens.typeSecondary).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeSecondary)).fontWeight(FontWeight.Medium).fontColor(Colors.link)
-        }.height(32).padding(0).backgroundColor(Color.Transparent).enabled(!this.workspace.busy)
+          Text(tr('ks_undo')).fontSize(Tokens.typeSize('buttonSecondary', this.listCompact()))
+            .minFontScale(Tokens.typeMinScale('buttonSecondary')).maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+            .fontWeight(FontWeight.Medium).fontColor(Colors.link)
+        }.constraintSize({minHeight:32}).padding(0).backgroundColor(Color.Transparent).enabled(!this.workspace.busy)
           .responseRegion({ x: 0, y: -6, width: '100%', height: Tokens.controlBar })
           .accessibilityText(tr('ks_undo')).onClick(() => { this.undoFacts().catch(() => {}); }).id('knowledge.facts.undo')
       }.constraintSize({maxWidth:'94%',minHeight:44}).margin({top:8}).padding({left:16,right:16,top:4,bottom:4})
@@ -1245,30 +1516,32 @@ export struct KnowledgeWorkspacePage {
         Button({type:ButtonType.Circle}) { SymbolGlyph($r('sys.symbol.xmark')).fontSize('16vp').fontColor([Colors.ink]) }
           .height(44).width(44).padding(0).backgroundColor(Colors.control)
           .accessibilityText(tr('close')).enabled(!this.workspace.busy).onClick(() => this.facts.close()).id('knowledge.facts.cancel')
-        Text(tr('phone_kb_confirmed')).fontSize(Tokens.typeHeading).maxFontScale(Tokens.interfaceFontMaxScale).fontWeight(600)
+        Text(tr('phone_kb_confirmed')).fontSize(Tokens.typeHeading).minFontScale(Tokens.typeMinScale('navTitle')).maxFontScale(Tokens.interfaceFontMaxScale).fontWeight(600)
           .fontColor(Colors.ink).textAlign(TextAlign.Center).layoutWeight(1).maxLines(2)
         Button({type:ButtonType.Capsule}) {
           if (this.workspace.busy) LoadingProgress().width(19).height(19).color(Colors.link)
-          else Text(tr('save')).fontSize(Tokens.typeHeading).maxFontScale(Tokens.interfaceFontMaxScale).fontWeight(600).fontColor(this.factsChanged() ? Colors.link : Colors.secondary)
-        }.height(44).constraintSize({minWidth:50}).padding({left:9,right:9}).backgroundColor(Colors.control)
+          else Text(tr('save')).fontSize(Tokens.typeHeading).minFontScale(Tokens.typeMinScale('buttonPrimary')).maxFontScale(Tokens.interfaceFontMaxScale).fontWeight(600).fontColor(this.factsChanged() ? Colors.link : Colors.secondary)
+        }.constraintSize({minWidth:50,minHeight:44}).padding({left:9,right:9}).backgroundColor(Colors.control)
           .enabled(this.workspace.supportsExpectedPinned && !this.workspace.busy && !['pending','unknown'].includes(this.workspace.writeState) && this.factsChanged())
           .onClick(() => this.submitFacts()).id('knowledge.facts.save')
       }.width('100%').constraintSize({minHeight:74}).padding({left:16,right:16,top:4,bottom:4})
       Scroll() {
         Column({space:8}) {
           TextArea({text:this.facts.text}).accessibilityText(tr('phone_kb_confirmed'))
-            .width('100%').height(this.recordingMetric(170,214)).padding({left:20,right:20,top:15,bottom:15})
-            .fontSize(Tokens.interfaceFontVp(Tokens.typeBody,nativeEnvironment.fontScale)).fontColor(Colors.ink).backgroundColor(Colors.surface).borderRadius(Tokens.radiusPanel)
+            .width('100%').constraintSize({minHeight:this.recordingMetric(170,214)}).padding({left:20,right:20,top:15,bottom:15})
+            .fontSize(Tokens.typeSize('bodyReading', this.listCompact())).minFontScale(Tokens.typeMinScale('bodyReading')).maxFontScale(Tokens.typeMaxScale('bodyReading'))
+            .fontColor(Colors.ink).backgroundColor(Colors.surface).borderRadius(Tokens.radiusPanel)
             .enabled(!this.workspace.busy).onChange((v:string) => this.facts.edit(v)).id('knowledge.facts.text').onAppear(() => this.focusEmptyFacts())
           Text(tr('recording_facts_instruction').replace('{name}',this.workspace.selected.title || this.workspace.selected.id))
-            .fontSize(Tokens.typeCaption).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeCaption)).fontColor(Colors.secondary).width('100%')
+            .fontSize(Tokens.typeCaption).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeCaption)).fontColor(Colors.secondary).width('100%')
             .padding({left:20,right:20,bottom:9}).id('knowledge.facts.instruction')
           if (this.facts.conflict) {
-            Text(tr('phone_facts_changed')).fontSize(Tokens.typeSecondary).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeSecondary)).fontColor(Colors.needs).width('100%')
-            Text(this.facts.baseline || tr('empty')).fontSize(Tokens.typeSecondary).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeSecondary)).fontColor(Colors.ink)
+            Text(tr('phone_facts_changed')).fontSize(Tokens.typeSecondary).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeSecondary)).fontColor(Colors.needs).width('100%')
+            Text(this.facts.baseline || tr('empty')).fontSize(Tokens.typeSecondary).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeSecondary)).fontColor(Colors.ink)
               .width('100%').padding(16).backgroundColor(Colors.surface).borderRadius(Tokens.radiusCard).copyOption(CopyOptions.LocalDevice).id('knowledge.facts.latest')
-          } else if (this.workspace.error) Text(tr(this.workspace.error)).fontSize(Tokens.meta).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta)).fontColor(Colors.danger).width('100%')
+          } else if (this.workspace.error) Text(tr(this.workspace.error)).fontSize(Tokens.meta).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta)).fontColor(Colors.danger).width('100%')
           if (this.facts.baseline) Button(tr('recording_facts_delete'),{type:ButtonType.Capsule})
+            .fontSize(Tokens.typeSize('buttonPrimary', this.listCompact())).minFontScale(Tokens.typeMinScale('buttonPrimary')).maxFontScale(Tokens.typeMaxScale('buttonPrimary'))
             .width('100%').constraintSize({minHeight:52}).fontColor(Colors.danger).backgroundColor(Colors.surface)
             .enabled(!this.workspace.busy).onClick(() => { this.deleteFacts().catch(() => {}); }).id('knowledge.facts.delete')
         }.width('100%').alignItems(HorizontalAlign.Start).padding({left:16,right:16,top:30,bottom:32})
@@ -1334,7 +1607,8 @@ export struct KnowledgeWorkspacePage {
     }.width('100%').padding({ left: Tokens.spaceL, right: Tokens.spaceL })
   }
   @Builder recordingFootnote(key:string) {
-    Text(tr(key)).fontSize(13).maxFontScale(Tokens.interfaceScaleFor(13)).fontColor(Colors.secondary)
+    Text(tr(key)).fontSize(Tokens.typeSize('caption', this.listCompact()))
+      .minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption')).fontColor(Colors.secondary)
       .lineHeight(String(this.recordingMetric(15.7,22.5))+'vp').width('100%').padding({left:20,right:20,top:7,bottom:7})
   }
 
@@ -1348,7 +1622,8 @@ export struct KnowledgeWorkspacePage {
   @Builder recordingToolsButton() {
     Button({type:ButtonType.Normal}) {
       Row() {
-        Text(this.recordingToolsTitle()).fontSize(16).maxFontScale(Tokens.interfaceScaleFor(16)).fontColor(Colors.ink).layoutWeight(1)
+        Text(this.recordingToolsTitle()).fontSize(Tokens.typeSize('bodyUi', this.listCompact()))
+          .minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi')).fontColor(Colors.ink).layoutWeight(1)
         SymbolGlyph(this.recordingTools ? Symbols.down : Symbols.expand).fontSize('14vp').fontColor([Colors.secondary])
       }.width('100%')
     }.width('100%').constraintSize({minHeight:44}).margin({top:16}).padding(12).backgroundColor(Colors.surface).borderRadius(Tokens.radiusCard)
@@ -1357,12 +1632,18 @@ export struct KnowledgeWorkspacePage {
   @Builder recordingToolContents() {
     if (!this.phoneRecordingDetail) this.recordingSection(UIUtils.makeBinding(():Record<string,Object> => this.workspace.detail))
     this.relatedEntries(UIUtils.makeBinding(():Record<string,Object> => this.workspace.detail))
-    if (this.importedMeeting()) Button(this.importedMeeting()!.title,{buttonStyle:ButtonStyleMode.TEXTUAL}).maxFontScale(Tokens.interfaceFontMaxScale).onClick(() => {
+    if (this.importedMeeting()) Button(this.importedMeeting()!.title,{buttonStyle:ButtonStyleMode.TEXTUAL})
+      .fontSize(Tokens.typeSize('buttonSecondary', this.listCompact())).minFontScale(Tokens.typeMinScale('buttonSecondary')).maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+      .constraintSize({minHeight:Tokens.controlBar}).onClick(() => {
       const item=this.importedMeeting(); if (item) this.onOpenResource(item);
     }).id('knowledge.recording.imported')
-    if (!this.phoneRecordingDetail) Button(tr('knowledge_edit_metadata'),{buttonStyle:ButtonStyleMode.TEXTUAL}).maxFontScale(Tokens.interfaceFontMaxScale).onClick(() => this.workspace.beginEdit()).id('knowledge.edit.open')
+    if (!this.phoneRecordingDetail) Button(tr('knowledge_edit_metadata'),{buttonStyle:ButtonStyleMode.TEXTUAL})
+      .fontSize(Tokens.typeSize('buttonSecondary', this.listCompact())).minFontScale(Tokens.typeMinScale('buttonSecondary')).maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+      .constraintSize({minHeight:Tokens.controlBar}).onClick(() => this.workspace.beginEdit()).id('knowledge.edit.open')
     if (!this.phoneRecordingDetail && this.workspace.editOpen && !this.metadataSheet) this.editForm()
-    Button(tr('knowledge_forget_recording'),{buttonStyle:ButtonStyleMode.TEXTUAL}).maxFontScale(Tokens.interfaceFontMaxScale).fontColor(Colors.danger)
+    Button(tr('knowledge_forget_recording'),{buttonStyle:ButtonStyleMode.TEXTUAL})
+      .fontSize(Tokens.typeSize('buttonSecondary', this.listCompact())).minFontScale(Tokens.typeMinScale('buttonSecondary')).maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+      .constraintSize({minHeight:Tokens.controlBar}).fontColor(Colors.danger)
       .enabled(this.workspace.canDeleteRecording()).onClick(() => this.confirmDeleteRecording()).id('knowledge.recording.delete')
   }
 
@@ -1380,14 +1661,18 @@ export struct KnowledgeWorkspacePage {
           Row({space:12}) {
             Stack() { SymbolGlyph($r('sys.symbol.waveform_circle')).fontSize('22vp').fontColor([Colors.secondary]) }
               .width(48).height(48).backgroundColor(Colors.control).borderRadius(Tokens.radiusCard).id('knowledge.recording.avatar')
-            Text(this.workspace.selected.title || this.workspace.selected.id).fontSize(Tokens.typeTitle).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeTitle)).fontWeight(600).fontColor(Colors.ink).layoutWeight(1).maxLines(3)
+            Text(this.workspace.selected.title || this.workspace.selected.id).fontSize(Tokens.typeTitle).minFontScale(Tokens.typeMinScale('pageTitle')).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeTitle)).fontWeight(600).fontColor(Colors.ink).layoutWeight(1).maxLines(3)
           }.width('100%')
           if (this.workspace.selected.detail) Text(this.workspace.selected.detail).fontSize(Tokens.body)
-            .maxFontScale(Tokens.interfaceScaleFor(Tokens.body)).fontColor(Colors.ink).opacity(0.85).lineHeight(String(this.recordingMetric(20.3,28.35))+'vp').width('100%').margin({top:12}).id('knowledge.recording.intro')
+            .maxFontScale(Tokens.interfaceScaleFor(Tokens.body)).minFontScale(Tokens.typeMinScale('bodyUi')).fontColor(Colors.ink).opacity(0.85).lineHeight(String(this.recordingMetric(20.3,28.35))+'vp').width('100%').margin({top:12}).id('knowledge.recording.intro')
           Button({type:ButtonType.Capsule}) {
             Row({space:12}) {
               PhoneOutlineIcon({name:'sparkles',iconScale:this.recordingMetric(1,1.33),color:Colors.onAction})
-              Text(tr('recording_detail_ask')).fontSize(17).maxFontScale(Tokens.interfaceFontMaxScale).fontColor(Colors.onAction).textAlign(TextAlign.Center)
+              Text(tr('recording_detail_ask'))
+                .fontSize(Tokens.typeSize('buttonPrimary', this.listCompact()))
+                .minFontScale(Tokens.typeMinScale('buttonPrimary'))
+                .maxFontScale(Tokens.typeMaxScale('buttonPrimary'))
+                .fontColor(Colors.onAction).textAlign(TextAlign.Center)
                 .flexShrink(1).id('knowledge.ask.label')
             }.width('100%').justifyContent(FlexAlign.Center)
           }.width('100%').constraintSize({minHeight:PhoneStyle.formSize(50.3,57.7,nativeEnvironment.fontScale)}).margin({top:14})
@@ -1401,7 +1686,8 @@ export struct KnowledgeWorkspacePage {
             Row({space:12}) {
               SymbolGlyph(Symbols.document).fontSize('17vp').fontColor([Colors.link])
               Text(tr(['lark','larkcli'].includes(Wire.text(this.importedRecordingNotes,'source')) ? 'phone_lark_meeting_notes' : 'phone_original_meeting_notes'))
-                .fontSize(17).maxFontScale(Tokens.interfaceFontMaxScale).fontColor(Colors.link).layoutWeight(1).maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis})
+                .fontSize(Tokens.typeSize('cardTitle', this.listCompact())).minFontScale(Tokens.typeMinScale('cardTitle')).maxFontScale(Tokens.typeMaxScale('cardTitle'))
+                .fontColor(Colors.link).layoutWeight(1).maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis})
             }.width('100%')
           }.width('100%').constraintSize({minHeight:44}).padding({left:20,right:20}).backgroundColor(Colors.surface).borderRadius(PhoneStyle.cardRadius)
             .border({width:PhoneStyle.surfaceEdgeWidth(0.5),color:PhoneStyle.cardBorder(this.environment.dark),radius:PhoneStyle.cardRadius})
@@ -1416,13 +1702,17 @@ export struct KnowledgeWorkspacePage {
           this.recordingHeading('phone_kb_confirmed')
           Column({space:6}) {
             if (Wire.text(Wire.object(this.workspace.detail,'meta'),'pinned')) Text(Wire.text(Wire.object(this.workspace.detail,'meta'),'pinned'))
-              .fontSize(17).fontColor(Colors.ink).width('100%').padding({left:20,right:20,top:4,bottom:4}).copyOption(CopyOptions.LocalDevice).id('knowledge.facts.value')
+              .fontSize(Tokens.typeSize('bodyReading', this.listCompact())).minFontScale(Tokens.typeMinScale('bodyReading')).maxFontScale(Tokens.typeMaxScale('bodyReading'))
+              .fontColor(Colors.ink).width('100%').padding({left:20,right:20,top:4,bottom:4}).copyOption(CopyOptions.LocalDevice).id('knowledge.facts.value')
             if (!this.workspace.loading && !this.workspace.error && Object.keys(this.workspace.detail).length>0 && !this.workspace.supportsExpectedPinned) Text(tr('phone_conditional_read_only'))
-              .fontSize(14).maxFontScale(Tokens.interfaceScaleFor(14)).fontColor(Colors.secondary).width('100%').padding({left:20,right:20,top:8,bottom:8}).id('knowledge.facts.read_only')
+              .fontSize(Tokens.typeSize('secondary', this.listCompact())).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
+              .fontColor(Colors.secondary).width('100%').padding({left:20,right:20,top:8,bottom:8}).id('knowledge.facts.read_only')
             if (this.workspace.supportsExpectedPinned) Button({type:ButtonType.Normal}) {
               Row({space:12}) {
                 SymbolGlyph(Wire.text(Wire.object(this.workspace.detail,'meta'),'pinned') ? Symbols.edit : Symbols.plus).fontSize('17vp').fontColor([Colors.link])
-                Text(tr(Wire.text(Wire.object(this.workspace.detail,'meta'),'pinned') ? 'recording_facts_edit' : 'phone_kb_add_fact')).fontSize(17).maxFontScale(Tokens.interfaceFontMaxScale).maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis}).fontColor(Colors.link)
+                Text(tr(Wire.text(Wire.object(this.workspace.detail,'meta'),'pinned') ? 'recording_facts_edit' : 'phone_kb_add_fact'))
+                  .fontSize(Tokens.typeSize('cardTitle', this.listCompact())).minFontScale(Tokens.typeMinScale('cardTitle')).maxFontScale(Tokens.typeMaxScale('cardTitle'))
+                  .maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis}).fontColor(Colors.link)
               }.width('100%').padding({top:16.15,bottom:16.15})
             }.width('100%').constraintSize({minHeight:this.recordingMetric(52.3,59.3)})
               .padding({left:20,right:20,top:0,bottom:0}).backgroundColor(Color.Transparent)
@@ -1440,19 +1730,23 @@ export struct KnowledgeWorkspacePage {
           this.recordingHeading('phone_kb_profile')
           RecordingProfileCard() {
             MarkdownText({text:Wire.text(this.workspace.detail,'summary'),recapReading:true,profileReading:true,
-              agentFontScale:this.environment.fontScale,paragraphLineSpacingEm:0.45,onLink:(url:string) => this.openSafeLink(url)})
+              agentFontScale:this.environment.fontScale,paragraphLineSpacingEm:0.45,chatReply:true,onLink:(url:string) => this.openSafeLink(url)})
           }
         }
         if (Wire.text(this.workspace.detail,'path')) {
           if (Wire.text(this.workspace.detail,'summary')) Blank().height(17.3)
           this.recordingHeading('directory')
-          Text(Wire.text(this.workspace.detail,'path')).fontFamily('monospace').fontSize(Tokens.typeCode).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeCode)).fontColor(Colors.secondary).width('100%')
+          Text(Wire.text(this.workspace.detail,'path')).fontFamily('monospace')
+            .fontSize(Tokens.typeSize('codeBlock', this.listCompact())).minFontScale(Tokens.typeMinScale('codeBlock')).maxFontScale(Tokens.typeMaxScale('codeBlock'))
+            .fontColor(Colors.secondary).width('100%')
             .padding({left:20,right:20,top:15,bottom:15}).backgroundColor(Colors.surface).borderRadius(Tokens.radiusPanel)
             .border({width:PhoneStyle.surfaceEdgeWidth(0.5),color:PhoneStyle.cardBorder(this.environment.dark),radius:Tokens.radiusPanel})
             .shadow(PhoneStyle.cardElevation(this.environment.dark)).copyOption(CopyOptions.LocalDevice).id('knowledge.recording.directory')
           this.recordingFootnote('recording_detail_folder_access')
         }
-        if (this.workspace.error && !(this.facts.open && this.facts.conflict && this.workspace.error==='phone_facts_changed')) Text(tr(this.workspace.error)).fontSize(14).maxFontScale(Tokens.interfaceScaleFor(14)).fontColor(Colors.danger).width('100%')
+        if (this.workspace.error && !(this.facts.open && this.facts.conflict && this.workspace.error==='phone_facts_changed')) Text(tr(this.workspace.error))
+          .fontSize(Tokens.typeSize('secondary', this.listCompact())).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
+          .fontColor(Colors.danger).width('100%')
         if (this.phoneRecordingDetail) {
           Column() {
             this.recordingSection(UIUtils.makeBinding((): Record<string, Object> => this.workspace.detail))
@@ -1477,12 +1771,14 @@ export struct KnowledgeWorkspacePage {
       Column({ space: Tokens.section }) {
         Column({ space: Tokens.gap }) {
           if (Wire.text(Wire.object(this.workspace.detail, 'meta'), 'importance')) Text(Wire.text(Wire.object(this.workspace.detail, 'meta'), 'importance') + ' · ' + tr('knowledge_relevance') + ' ' + String(Wire.number(Wire.object(this.workspace.detail, 'meta'), 'relevance')))
-            .fontSize(Tokens.meta).fontColor($r('sys.color.font_secondary')).width('100%')
-          if (this.workspace.selected.detail) Text(this.workspace.selected.detail).fontSize(Tokens.body).width('100%')
+            .fontSize(Tokens.typeSize('secondary', this.listCompact())).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
+            .fontFeature(Tokens.tabularNumerals).fontColor($r('sys.color.font_secondary')).width('100%')
+          if (this.workspace.selected.detail) Text(this.workspace.selected.detail)
+            .fontSize(Tokens.typeSize('bodyReading', this.listCompact())).minFontScale(Tokens.typeMinScale('bodyReading')).maxFontScale(Tokens.typeMaxScale('bodyReading')).width('100%')
         if (Wire.text(this.workspace.detail, 'summary').trim() && Wire.text(this.workspace.detail, 'summary').trim() !== this.workspace.selected.detail.trim()) {
           Column({ space: Tokens.gap }) {
             PersonaSectionLabel({ text: tr(this.workspace.selected.path === 'recordings' ? 'knowledge_recording_summary' : 'knowledge_profile') })
-            MarkdownText({ text: Wire.text(this.workspace.detail, 'summary'), onLink: (url: string) => this.openSafeLink(url) })
+            MarkdownText({ text: Wire.text(this.workspace.detail, 'summary'), chatReply: true, onLink: (url: string) => this.openSafeLink(url) })
           }.width('100%').alignItems(HorizontalAlign.Start).padding(16).backgroundColor(Colors.surface).borderRadius(PhoneStyle.cardRadius)
             .border({width:PhoneStyle.surfaceEdgeWidth(0.5),color:PhoneStyle.cardBorder(this.environment.dark),radius:PhoneStyle.cardRadius})
             .shadow(PhoneStyle.cardElevation(this.environment.dark)).id('knowledge.summary')
@@ -1491,14 +1787,21 @@ export struct KnowledgeWorkspacePage {
           if (this.workspace.selected.path === 'topics' && Wire.rows(this.workspace.detail,'points').length) {
             ForEach(Wire.rows(this.workspace.detail,'points'), (point:Record<string,Object>) => {
               Column({space:5}) {
-                if (Wire.strings(point,'path').length) Text(Wire.strings(point,'path').join(' › ')).fontSize(13).fontColor(Colors.link)
-                Text(Wire.text(point,'text')).fontSize(17).fontColor(Colors.ink).copyOption(CopyOptions.LocalDevice)
-                if (Wire.text(point,'why')) Text(Wire.text(point,'why')).fontSize(14).fontColor(Colors.secondary)
-                if (Wire.text(point,'when')) Text(Wire.text(point,'when')).fontSize(12).fontColor(Colors.secondary)
+                if (Wire.strings(point,'path').length) Text(Wire.strings(point,'path').join(' › '))
+                  .fontSize(Tokens.typeSize('caption', this.listCompact())).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption')).fontColor(Colors.link)
+                Text(Wire.text(point,'text'))
+                  .fontSize(Tokens.typeSize('bodyReading', this.listCompact())).minFontScale(Tokens.typeMinScale('bodyReading')).maxFontScale(Tokens.typeMaxScale('bodyReading'))
+                  .fontColor(Colors.ink).copyOption(CopyOptions.LocalDevice)
+                if (Wire.text(point,'why')) Text(Wire.text(point,'why'))
+                  .fontSize(Tokens.typeSize('secondary', this.listCompact())).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontColor(Colors.secondary)
+                if (Wire.text(point,'when')) Text(Wire.text(point,'when'))
+                  .fontSize(Tokens.typeSize('label', this.listCompact())).minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.typeMaxScale('label'))
+                  .fontFeature(Tokens.tabularNumerals).fontColor(Colors.secondary)
                 ForEach(Wire.rows(point,'sources'), (source:Record<string,Object>) => {
                   if (Wire.text(source,'id') && KB_KINDS.includes(Wire.text(source,'kind'))) {
                     Button(Wire.text(source,'name') || Wire.text(source,'id'),{buttonStyle:ButtonStyleMode.TEXTUAL})
-                      .fontSize(14).fontColor(Colors.link).onClick(() => this.openRelated(source))
+                      .fontSize(Tokens.typeSize('buttonSecondary', this.listCompact())).minFontScale(Tokens.typeMinScale('buttonSecondary')).maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+                      .constraintSize({minHeight:Tokens.controlBar}).fontColor(Colors.link).onClick(() => this.openRelated(source))
                   }
                 }, (source:Record<string,Object>) => Wire.text(source,'kind') + ':' + Wire.text(source,'id') + ':' + Wire.text(source,'name'))
               }.width('100%').alignItems(HorizontalAlign.Start).padding(14).backgroundColor(Colors.surface).borderRadius(PhoneStyle.cardRadius)
@@ -1511,7 +1814,8 @@ export struct KnowledgeWorkspacePage {
             Button({type:ButtonType.Normal}) {
               Row({space:8}) {
                 SymbolGlyph(Symbols.calendar).fontSize('17vp').fontColor([Colors.link])
-                Text(this.importedMeeting()!.title).fontSize(16).fontColor(Colors.ink).layoutWeight(1)
+                Text(this.importedMeeting()!.title).fontSize(Tokens.typeSize('bodyUi', this.listCompact()))
+                  .minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi')).fontColor(Colors.ink).layoutWeight(1)
                 SymbolGlyph(Symbols.expand).fontSize('12vp').fontColor([Colors.secondary])
               }.width('100%').padding(12)
             }.padding(0).width('100%').backgroundColor(Colors.surface).onClick(() => {
@@ -1526,29 +1830,35 @@ export struct KnowledgeWorkspacePage {
           if (this.workspace.selected.path === 'projects') Button({ type: ButtonType.Normal }) {
             Row({ space: Tokens.gap }) {
             SymbolGlyph(Symbols.agent).fontSize(Tokens.symbolFont).fontColor([Colors.ai])
-            Text(tr('knowledge_agent_configuration')).fontSize(Tokens.body).maxFontScale(Tokens.interfaceScaleFor(Tokens.body)).fontColor(Colors.link).layoutWeight(1)
-            SymbolGlyph(this.dispatchExpanded ? Symbols.up : Symbols.down).fontSize(Tokens.meta).fontColor([Colors.secondary])
+            Text(tr('knowledge_agent_configuration')).fontSize(Tokens.typeSize('cardTitle', this.listCompact()))
+              .minFontScale(Tokens.typeMinScale('cardTitle')).maxFontScale(Tokens.typeMaxScale('cardTitle')).fontColor(Colors.link).layoutWeight(1)
+            SymbolGlyph(this.dispatchExpanded ? Symbols.up : Symbols.down).fontSize('14vp').fontColor([Colors.secondary])
           }.width('100%')
           }.attributeModifier(ButtonStyles.quiet).width('100%').onClick(() => this.dispatchExpanded = !this.dispatchExpanded).accessibilityText(tr('knowledge_agent_configuration')).accessibilityDescription(tr(this.dispatchExpanded ? 'control_expanded' : 'control_collapsed')).id('knowledge.dispatch.toggle')
           if (this.workspace.selected.path === 'projects' && this.dispatchExpanded) {
-            TextArea({ text: this.workspace.agentDraft, placeholder: tr('knowledge_agent_prompt') }).height(Tokens.inputExpanded)
+            TextArea({ text: this.workspace.agentDraft, placeholder: tr('knowledge_agent_prompt') })
+              .fontSize(Tokens.typeSize('bodyUi', this.listCompact())).minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi'))
+              .constraintSize({ minHeight: Tokens.inputExpanded })
               .onChange((value: string) => this.workspace.setAgentDraft(value)).id('knowledge.agent.prompt')
             if (this.workspace.directoryTargets.length) {
               Select(this.directoryOptions()).attributeModifier(SelectStyles.inline).value(this.workspace.directoryTargets[this.workspace.selectedDirectory]?.label || '').onSelect((index: number) => this.workspace.selectedDirectory = index)
                 .id('knowledge.agent.directory')
-              TextInput({ text: this.workspace.agentLauncher, placeholder: tr('launcher') }).onChange((value: string) => this.workspace.setAgentLauncher(value))
+              TextInput({ text: this.workspace.agentLauncher, placeholder: tr('launcher') })
+                .fontSize(Tokens.typeSize('bodyUi', this.listCompact())).minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi'))
+                .onChange((value: string) => this.workspace.setAgentLauncher(value))
                 .id('knowledge.agent.launcher')
               Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('knowledge_start_agent')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('knowledge_start_agent', true)]) }.attributeModifier(ButtonStyles.iconPrimary).accessibilityText(tr('knowledge_start_agent')).bindTips(tr('knowledge_start_agent')).enabled(!!this.workspace.agentDraft.trim() && !!this.workspace.agentLauncher.trim() && !this.workspace.busy).onClick(() => this.confirmDispatch()).id('knowledge.agent.start')
-            } else Text(tr('knowledge_agent_unavailable')).fontSize(Tokens.meta).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta)).fontColor($r('sys.color.font_secondary'))
+            } else Text(tr('knowledge_agent_unavailable')).fontSize(Tokens.typeSize('secondary', this.listCompact())).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontColor($r('sys.color.font_secondary'))
           }
-          if (this.workspace.error) Text(tr(this.workspace.error)).fontSize(Tokens.meta).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta)).fontColor($r('app.color.persona_danger')).width('100%')
+          if (this.workspace.error) Text(tr(this.workspace.error)).fontSize(Tokens.typeSize('secondary', this.listCompact())).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontColor($r('app.color.persona_danger')).width('100%')
         }.alignItems(HorizontalAlign.Start).width('100%')
         if (this.workspace.editOpen) this.editForm()
         this.entryEvidence()
         if (this.workspace.selected.path === 'recordings') this.recordingSection(UIUtils.makeBinding((): Record<string, Object> => this.workspace.detail))
         this.chatInboxSection()
         if (this.workspace.selected.path !== 'recordings' && Wire.text(this.workspace.detail, 'recent')) {
-          Column({ space: Tokens.gap }) { Text(tr('knowledge_recent')).fontSize(Tokens.body).maxFontScale(Tokens.interfaceScaleFor(Tokens.body)).fontWeight(FontWeight.Medium)
+          Column({ space: Tokens.gap }) {
+            PersonaSectionLabel({ text: tr('knowledge_recent') })
             if (this.chatInboxData()?.pieces) {
               Column({ space: Tokens.spaceXs }) {
                 ForEach(this.chatInboxData()!.pieces!, (piece: KBChatInboxPiece) => {
@@ -1556,7 +1866,8 @@ export struct KnowledgeWorkspacePage {
                     Button({ type: ButtonType.Normal }) {
                       Row({ space: Tokens.spaceS }) {
                         Text(piece.text)
-                          .fontSize(Tokens.meta)
+                          .fontSize(Tokens.typeSize('secondary', this.listCompact()))
+                          .minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
                           .fontColor(Colors.link)
                           .layoutWeight(1)
                         SymbolGlyph(Symbols.inbox)
@@ -1573,28 +1884,47 @@ export struct KnowledgeWorkspacePage {
                     .onClick(() => this.openChatInboxItem(piece.item!))
                     .id('knowledge.recent.inbox')
                   } else {
-                    Text(piece.text).fontSize(Tokens.meta).width('100%')
+                    Text(piece.text).fontSize(Tokens.typeSize('secondary', this.listCompact()))
+                      .minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).width('100%')
                   }
                 }, (piece: KBChatInboxPiece) => String(piece.id) + ':' + (piece.item?.id || 'plain'))
               }
               .width('100%')
               .alignItems(HorizontalAlign.Start)
             } else {
-              Text(Wire.text(this.workspace.detail, 'recent')).fontSize(Tokens.meta).width('100%')
+              Text(Wire.text(this.workspace.detail, 'recent')).fontSize(Tokens.typeSize('secondary', this.listCompact()))
+                .minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).width('100%')
             }
           }.width('100%').alignItems(HorizontalAlign.Start)
         }
         if (this.workspace.selected.path === 'projects' && Wire.rows(this.workspace.detail, 'moments').length) {
           Column({ space: Tokens.gap }) {
-            Text(tr('knowledge_related_moments')).fontSize(Tokens.body).maxFontScale(Tokens.interfaceScaleFor(Tokens.body)).fontWeight(FontWeight.Medium)
+            PersonaSectionLabel({ text: tr('knowledge_related_moments') })
             ForEach(Wire.rows(this.workspace.detail, 'moments'), (moment: Record<string, Object>) => Button({ type: ButtonType.Normal }) { this.navigationLabel(Wire.text(moment, 'author') + ' · ' + Wire.text(moment, 'text')) }.buttonStyle(ButtonStyleMode.TEXTUAL).backgroundColor(Color.Transparent).padding(0).width('100%').onClick(() => this.loadMoment(Wire.text(moment, 'id'))).id('knowledge.moment.' + Wire.text(moment, 'id')),
               (moment: Record<string, Object>, index: number) => String(index) + ':' + Wire.text(moment, 'id') + ':' + Wire.text(moment, 'text'))
-            if (this.momentText) MarkdownText({ text: this.momentText, onLink: (url: string) => this.openSafeLink(url) })
+            if (this.momentText) MarkdownText({ text: this.momentText, chatReply: true, onLink: (url: string) => this.openSafeLink(url) })
           }.width('100%').alignItems(HorizontalAlign.Start)
         }
         this.relatedEntries(UIUtils.makeBinding((): Record<string, Object> => this.workspace.detail))
+        if (this.workspace.selected.path !== 'recordings') {
+          KBConfirmedFactsCard({ workspace: this.workspace, compact: this.listCompact() })
+        }
+        KBCorrectionsSection({
+          workspace: this.workspace,
+          compact: this.listCompact(),
+          onOpenLink: (item: Record<string, Object>) => this.openRelated(item)
+        })
         if (Wire.text(Wire.object(this.workspace.detail, 'meta'), 'url')) Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('knowledge_open_link')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('knowledge_open_link', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('knowledge_open_link')).bindTips(tr('knowledge_open_link')).onClick(() => this.openSafeLink(Wire.text(Wire.object(this.workspace.detail, 'meta'), 'url')))
-        if (Wire.text(this.workspace.detail, 'path')) Text(Wire.text(this.workspace.detail, 'path')).fontSize(Tokens.meta).fontColor($r('sys.color.font_secondary')).width('100%')
+        if (Wire.text(this.workspace.detail, 'path')) Text(Wire.text(this.workspace.detail, 'path'))
+          .fontSize(Tokens.typeSize('secondary', this.listCompact())).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
+          .fontColor($r('sys.color.font_secondary')).width('100%')
+        if (this.workspace.selected.path === 'projects') {
+          Button(tr('kb_project_delete')).attributeModifier(ButtonStyles.quiet)
+            .fontColor(Colors.danger)
+            .enabled(this.workspace.canDeleteProject())
+            .onClick(() => this.confirmDeleteProject())
+            .id('knowledge.project.delete')
+        }
         if (this.workspace.selected.path === 'recordings') Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('knowledge_forget_recording')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('knowledge_forget_recording', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('knowledge_forget_recording')).bindTips(tr('knowledge_forget_recording')).enabled(this.workspace.canDeleteRecording()).onClick(() => this.confirmDeleteRecording()).id('knowledge.recording.delete')
       }.padding(Tokens.page).width('100%').alignItems(HorizontalAlign.Start)
     }.align(Alignment.TopStart).scrollable(ScrollDirection.Vertical).scrollBar(BarState.Auto).width('100%').height('100%')
@@ -1602,15 +1932,16 @@ export struct KnowledgeWorkspacePage {
 
   @Builder navigationLabel(label: string) {
     Row({ space: Tokens.gap }) {
-      Text(label).fontSize(Tokens.body).fontColor(Colors.ink).layoutWeight(1)
-      SymbolGlyph(Symbols.expand).fontSize(Tokens.meta).fontColor([Colors.secondary])
+      Text(label).fontSize(Tokens.typeSize('cardTitle', this.listCompact()))
+        .minFontScale(Tokens.typeMinScale('cardTitle')).maxFontScale(Tokens.typeMaxScale('cardTitle')).fontColor(Colors.ink).layoutWeight(1)
+      SymbolGlyph(Symbols.expand).fontSize('14vp').fontColor([Colors.secondary])
     }.width('100%').constraintSize({ minHeight: Tokens.touch }).padding({ top: Tokens.inset, bottom: Tokens.inset })
   }
 
   @Builder relatedEntries(detail: Binding<Record<string, Object>>) {
     if (Wire.rows(detail.value, 'links').length) {
       Column({ space: Tokens.gap }) {
-        Text(tr('knowledge_related')).fontSize(Tokens.body).maxFontScale(Tokens.interfaceScaleFor(Tokens.body)).fontWeight(FontWeight.Medium)
+        PersonaSectionLabel({ text: tr('knowledge_related') })
         ForEach(Wire.rows(detail.value, 'links'), (item: Record<string, Object>) => {
           Button({ type: ButtonType.Normal }) { this.navigationLabel(Wire.text(item, 'title', Wire.text(item, 'id'))) }.buttonStyle(ButtonStyleMode.TEXTUAL).backgroundColor(Color.Transparent).padding(0).width('100%').onClick(() => this.openRelated(item)).id('knowledge.related.' + Wire.text(item, 'kind') + '.' + Wire.text(item, 'id'))
         }, (item: Record<string, Object>, index: number) => String(index) + ':' + Wire.text(item, 'kind') + '/' + Wire.text(item, 'id') + ':' + Wire.text(item, 'title'))
@@ -1654,6 +1985,7 @@ export struct KnowledgeWorkspacePage {
         Column({ space: Tokens.spaceXxs }) {
           Text(item.title || item.id)
             .fontSize(Tokens.typeSecondary)
+            .minFontScale(Tokens.typeMinScale('secondary'))
             .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeSecondary))
             .fontWeight(FontWeight.Medium)
             .fontColor(item.doneAt ? Colors.secondary : Colors.ink)
@@ -1669,6 +2001,7 @@ export struct KnowledgeWorkspacePage {
             if (kbInboxLine(item)) {
               Text(kbInboxLine(item))
                 .fontSize(Tokens.typeLabel)
+                .minFontScale(Tokens.typeMinScale('label'))
                 .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeLabel))
                 .fontColor(Colors.secondary)
                 .maxLines(2)
@@ -1722,15 +2055,20 @@ export struct KnowledgeWorkspacePage {
             if (this.chatInboxData()!.open.length > 0 || this.chatInboxDoneShown) {
               Divider().strokeWidth(Tokens.divider).color(Colors.divider).margin({ left: Tokens.spaceL })
             }
-            Button(
-              this.chatInboxDoneShown
-                ? tr('agent_collapse')
-                : tr('kb_chat_inbox_done_count').replace('{count}', String(this.chatInboxData()!.done.length)),
-              { type: ButtonType.Normal }
-            )
+            Button({ type: ButtonType.Normal }) {
+              Text(
+                this.chatInboxDoneShown
+                  ? tr('agent_collapse')
+                  : tr('kb_chat_inbox_done_count').replace('{count}', String(this.chatInboxData()!.done.length))
+              )
+                .fontSize(Tokens.typeSize('buttonSecondary', this.listCompact()))
+                .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+                .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+                .fontFeature(Tokens.tabularNumerals)
+                .fontColor(Colors.link)
+            }
               .buttonStyle(ButtonStyleMode.TEXTUAL)
-              .fontSize(Tokens.typeSecondary)
-              .fontColor(Colors.link)
+              .constraintSize({ minHeight: Tokens.controlBar })
               .width('100%')
               .padding({ left: Tokens.spaceL, right: Tokens.spaceL, top: Tokens.spaceM, bottom: Tokens.spaceM })
               .onClick(() => {
@@ -1771,9 +2109,11 @@ export struct KnowledgeWorkspacePage {
           Column({ space: Tokens.spaceS }) {
             Row({ space: Tokens.spaceS }) {
               Text(debate.question)
-                .fontSize(Tokens.typeSecondary)
-                .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeSecondary))
-                .fontWeight(FontWeight.Bold)
+                .fontSize(Tokens.typeSize('cardTitle', this.listCompact()))
+                .minFontScale(Tokens.typeMinScale('cardTitle'))
+                .maxFontScale(Tokens.typeMaxScale('cardTitle'))
+                .lineHeight(Tokens.typeLineHeightVp('cardTitle', this.environment.fontScale, this.listCompact()))
+                .fontWeight(600)
                 .fontColor(Colors.ink)
                 .layoutWeight(1)
               if (isKnownDebateStatus(debate.status)) {
@@ -1788,8 +2128,9 @@ export struct KnowledgeWorkspacePage {
 
             if (debate.topic) {
               Text(debate.topic)
-                .fontSize(Tokens.typeLabel)
-                .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeLabel))
+                .fontSize(Tokens.typeSize('label', this.listCompact()))
+                .minFontScale(Tokens.typeMinScale('label'))
+                .maxFontScale(Tokens.typeMaxScale('label'))
                 .fontColor(Colors.secondary)
             }
 
@@ -1800,11 +2141,13 @@ export struct KnowledgeWorkspacePage {
                     .width(Tokens.spaceSm)
                     .height(Tokens.spaceSm)
                     .fill(Colors.secondary)
-                    .margin({ top: 6 })
+                    .margin({ top: Math.round(Tokens.effectiveFontVp('secondary', this.environment.fontScale, this.listCompact()) * 0.42) })
                   Column({ space: Tokens.spaceXxs }) {
                     Text(pos.stance)
-                      .fontSize(Tokens.typeCaption)
-                      .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeCaption))
+                      .fontSize(Tokens.typeSize('secondary', this.listCompact()))
+                      .minFontScale(Tokens.typeMinScale('secondary'))
+                      .maxFontScale(Tokens.typeMaxScale('secondary'))
+                      .lineHeight(Tokens.typeLineHeightVp('secondary', this.environment.fontScale, this.listCompact()))
                       .fontColor(Colors.ink)
                     if (pos.who || pos.at > 0) {
                       Row({ space: Tokens.spaceSm }) {
@@ -1813,10 +2156,11 @@ export struct KnowledgeWorkspacePage {
                         }
                         if (pos.at > 0) {
                           Text(this.clock(pos.at))
-                            .fontSize(Tokens.typeLabel)
-                            .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeLabel))
+                            .fontSize(Tokens.typeSize('label', this.listCompact()))
+                            .minFontScale(Tokens.typeMinScale('label'))
+                            .maxFontScale(Tokens.typeMaxScale('label'))
                             .fontColor(Colors.secondary)
-                            .fontFeature('tnum 1')
+                            .fontFeature(Tokens.tabularNumerals)
                         }
                       }
                     }
@@ -1837,13 +2181,16 @@ export struct KnowledgeWorkspacePage {
                   .fontColor([Colors.unread])
                 Column({ space: Tokens.spaceXxs }) {
                   Text(tr('knowledge_minutes_debate_outcome'))
-                    .fontSize(Tokens.typeLabel)
-                    .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeLabel))
+                    .fontSize(Tokens.typeSize('label', this.listCompact()))
+                    .minFontScale(Tokens.typeMinScale('label'))
+                    .maxFontScale(Tokens.typeMaxScale('label'))
                     .fontWeight(FontWeight.Medium)
                     .fontColor(Colors.unread)
                   Text(debate.outcome.text)
-                    .fontSize(Tokens.typeCaption)
-                    .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeCaption))
+                    .fontSize(Tokens.typeSize('secondary', this.listCompact()))
+                    .minFontScale(Tokens.typeMinScale('secondary'))
+                    .maxFontScale(Tokens.typeMaxScale('secondary'))
+                    .lineHeight(Tokens.typeLineHeightVp('secondary', this.environment.fontScale, this.listCompact()))
                     .fontColor(Colors.ink)
                 }
                 .layoutWeight(1)
@@ -1858,16 +2205,17 @@ export struct KnowledgeWorkspacePage {
           }
           .width('100%')
           .alignItems(HorizontalAlign.Start)
-          .padding(Tokens.spaceM)
+          .padding(Tokens.spaceL)
           .backgroundColor(Colors.surface)
-          .borderRadius(Tokens.radiusCard)
-          .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.environment.dark), radius: Tokens.radiusCard })
+          .borderRadius(PhoneStyle.cardRadius)
+          .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.environment.dark), radius: PhoneStyle.cardRadius })
           .shadow(PhoneStyle.cardElevation(this.environment.dark))
           .id('knowledge.minutes.debate.' + String(idx))
         }, (debate: MinutesDebateItem, idx: number) => String(idx) + ':' + debate.question)
       }
       .width('100%')
       .alignItems(HorizontalAlign.Start)
+      .margin({ top: Tokens.spaceS })
       .id('knowledge.minutes.debates')
     }
   }
@@ -1896,7 +2244,7 @@ export struct KnowledgeWorkspacePage {
   }
 
   @Builder recordingSection(detail: Binding<Record<string, Object>>) {
-    Column({ space: Tokens.gap }) {
+    Column({ space: Tokens.spaceM }) {
       if (Object.keys(Wire.object(detail.value, 'minutes')).length) {
         Row({ space: Tokens.spaceS }) {
           PersonaSectionLabel({ text: tr('knowledge_minutes') })
@@ -1910,13 +2258,14 @@ export struct KnowledgeWorkspacePage {
                   .fontColor([this.readAloud.active && this.readAloud.activeArticleId === ('minutes:' + (this.row?.id || 'rec')) ? Colors.onAction : Colors.ink])
                 Text(tr(this.readAloud.active && this.readAloud.activeArticleId === ('minutes:' + (this.row?.id || 'rec')) ? 'read_aloud_stop' : 'read_aloud'))
                   .fontSize(Tokens.typeCaption)
+                  .minFontScale(Tokens.typeMinScale('caption'))
                   .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeCaption))
                   .fontWeight(FontWeight.Medium)
                   .fontColor(this.readAloud.active && this.readAloud.activeArticleId === ('minutes:' + (this.row?.id || 'rec')) ? Colors.onAction : Colors.ink)
                   .maxLines(1)
               }
             }
-            .height(Tokens.controlCompact)
+            .constraintSize({ minHeight: Tokens.controlCompact })
             .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
             .backgroundColor(this.readAloud.active && this.readAloud.activeArticleId === ('minutes:' + (this.row?.id || 'rec')) ? Colors.action : Colors.control)
             .responseRegion(ButtonStyles.touchRegion(Tokens.controlBar))
@@ -1937,39 +2286,124 @@ export struct KnowledgeWorkspacePage {
         }
         .width('100%')
         .alignItems(VerticalAlign.Center)
-        if (Wire.text(Wire.object(detail.value, 'minutes'), 'markdown')) MarkdownText({ text: Wire.text(Wire.object(detail.value, 'minutes'), 'markdown'), chatReply: true, onLink: (url: string) => this.openSafeLink(url) })
+        if (Wire.text(Wire.object(detail.value, 'minutes'), 'markdown')) {
+          Column() {
+            MarkdownText({ text: Wire.text(Wire.object(detail.value, 'minutes'), 'markdown'), chatReply: true, onLink: (url: string) => this.openSafeLink(url) })
+          }
+          .width('100%')
+          .alignItems(HorizontalAlign.Start)
+          .padding(Tokens.spaceL)
+          .backgroundColor(Colors.surface)
+          .borderRadius(PhoneStyle.cardRadius)
+          .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.environment.dark), radius: PhoneStyle.cardRadius })
+          .shadow(PhoneStyle.cardElevation(this.environment.dark))
+        }
         this.minutesDebatesSection(detail.value)
-        ForEach(Wire.rows(Wire.object(detail.value, 'minutes'), 'actions'), (action: Record<string, Object>) => {
-          Row({ space: Tokens.gap }) { Toggle({ type: ToggleType.Checkbox, isOn: this.selectedActions.includes(Wire.text(action, 'id')) }).onChange(() => this.toggleAction(Wire.text(action, 'id')))
-            Text(Wire.text(action, 'what')).fontSize(Tokens.meta).layoutWeight(1)
-          }.width('100%').id('knowledge.minutes.action.' + Wire.text(action, 'id'))
-        }, (action: Record<string, Object>, index: number) => String(index) + ':' + Wire.text(action, 'id') + ':' + Wire.text(action, 'what'))
-        if (this.selectedActions.length) Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('knowledge_minutes_add_todos')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('knowledge_minutes_add_todos', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('knowledge_minutes_add_todos')).bindTips(tr('knowledge_minutes_add_todos')).onClick(() => this.confirmAddTodos())
+        if (Wire.rows(Wire.object(detail.value, 'minutes'), 'actions').length > 0) {
+          Column({ space: Tokens.spaceS }) {
+            PersonaSectionLabel({
+              text: tr('todos'),
+              trailing: String(Wire.rows(Wire.object(detail.value, 'minutes'), 'actions').length)
+            })
+            Column({ space: Tokens.spaceS }) {
+              ForEach(Wire.rows(Wire.object(detail.value, 'minutes'), 'actions'), (action: Record<string, Object>) => {
+                Row({ space: Tokens.gap }) {
+                  Toggle({ type: ToggleType.Checkbox, isOn: this.selectedActions.includes(Wire.text(action, 'id')) }).onChange(() => this.toggleAction(Wire.text(action, 'id')))
+                  Text(Wire.text(action, 'what')).fontSize(Tokens.typeSize('secondary', this.listCompact()))
+                    .minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
+                    .lineHeight(Tokens.typeLineHeightVp('secondary', this.environment.fontScale, this.listCompact()))
+                    .layoutWeight(1)
+                }.width('100%').id('knowledge.minutes.action.' + Wire.text(action, 'id'))
+              }, (action: Record<string, Object>, index: number) => String(index) + ':' + Wire.text(action, 'id') + ':' + Wire.text(action, 'what'))
+              if (this.selectedActions.length) {
+                Button({ type: ButtonType.Capsule }) {
+                  Row({ space: Tokens.spaceXs }) {
+                    SymbolGlyph(IconActions.symbol('knowledge_minutes_add_todos'))
+                      .fontSize('14vp')
+                      .fontColor([Colors.link])
+                    Text(tr('knowledge_minutes_add_todos'))
+                      .fontSize(Tokens.typeSize('caption', this.listCompact()))
+                      .minFontScale(Tokens.typeMinScale('caption'))
+                      .maxFontScale(Tokens.typeMaxScale('caption'))
+                      .fontWeight(FontWeight.Medium)
+                      .fontColor(Colors.link)
+                      .maxLines(1)
+                      .textOverflow({ overflow: TextOverflow.Ellipsis })
+                      .flexShrink(1)
+                  }
+                }
+                .constraintSize({ minHeight: Tokens.controlCompact })
+                .responseRegion(ButtonStyles.barTouchRegion(Tokens.controlCompact))
+                .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
+                .backgroundColor(Colors.control)
+                .accessibilityText(tr('knowledge_minutes_add_todos'))
+                .onClick(() => this.confirmAddTodos())
+              }
+            }
+            .width('100%')
+            .alignItems(HorizontalAlign.Start)
+            .padding(Tokens.spaceL)
+            .backgroundColor(Colors.surface)
+            .borderRadius(PhoneStyle.cardRadius)
+            .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.environment.dark), radius: PhoneStyle.cardRadius })
+            .shadow(PhoneStyle.cardElevation(this.environment.dark))
+          }
+          .width('100%')
+          .alignItems(HorizontalAlign.Start)
+        }
       } else if (this.minutesWaitLine(detail.value).line !== 'none') {
         PersonaSectionLabel({ text: tr('knowledge_minutes') })
         Row({ space: Tokens.gap }) {
           LoadingProgress().width(16).height(16).color(Colors.link)
           Text(this.minutesWaitText(this.minutesWaitLine(detail.value)))
-            .fontSize(Tokens.meta)
-            .maxFontScale(Tokens.interfaceScaleFor(Tokens.meta))
+            .fontSize(Tokens.typeSize('secondary', this.listCompact()))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
+            .fontFeature(Tokens.tabularNumerals)
             .fontColor(Colors.secondary)
             .layoutWeight(1)
         }.width('100%').alignItems(VerticalAlign.Center).id('knowledge.minutes.wait')
       }
-      Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('knowledge_minutes_make')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('knowledge_minutes_make', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('knowledge_minutes_make')).bindTips(tr('knowledge_minutes_make')).enabled(!this.workspace.busy && this.workspace.writeState !== 'pending' && this.workspace.writeState !== 'unknown').onClick(() => this.workspace.makeMinutes()).id('knowledge.minutes.make')
+      Button({ type: ButtonType.Capsule }) {
+        Row({ space: Tokens.spaceXs }) {
+          SymbolGlyph(IconActions.symbol('knowledge_minutes_make'))
+            .fontSize('14vp')
+            .fontColor([Colors.link])
+          Text(tr('knowledge_minutes_make'))
+            .fontSize(Tokens.typeSize('caption', this.listCompact()))
+            .minFontScale(Tokens.typeMinScale('caption'))
+            .maxFontScale(Tokens.typeMaxScale('caption'))
+            .fontWeight(FontWeight.Medium)
+            .fontColor(Colors.link)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .flexShrink(1)
+        }
+      }
+      .constraintSize({ minHeight: Tokens.controlCompact })
+      .responseRegion(ButtonStyles.barTouchRegion(Tokens.controlCompact))
+      .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
+      .backgroundColor(Colors.control)
+      .accessibilityText(tr('knowledge_minutes_make'))
+      .enabled(!this.workspace.busy && this.workspace.writeState !== 'pending' && this.workspace.writeState !== 'unknown')
+      .onClick(() => this.workspace.makeMinutes())
+      .id('knowledge.minutes.make')
       if (this.transcriptView(detail.value).rows.length > 0 || this.transcriptView(detail.value).trimmedAt || Wire.rows(detail.value, 'segments').length) {
         Column({ space: Tokens.spaceS }) {
           Row({ space: Tokens.spaceS }) {
             PersonaSectionLabel({
-              text: tr('knowledge_transcript') + (this.transcriptView(detail.value).segmentCount > 0 ? ' · ' + String(this.transcriptView(detail.value).segmentCount) : '')
+              text: this.transcriptView(detail.value).segmentCount > 0
+                ? tr('knowledge_transcript') + ' · ' + String(this.transcriptView(detail.value).segmentCount)
+                : tr('knowledge_transcript')
             }).layoutWeight(1)
 
             if (this.transcriptView(detail.value).rows.length > 0) {
               Button(tr(this.transcriptReviewOpen ? 'close' : 'recording_transcript_review'), { type: ButtonType.Capsule })
                 .constraintSize({ minHeight: Tokens.controlBar })
                 .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
-                .fontSize(Tokens.typeCaption)
-                .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeCaption))
+                .fontSize(Tokens.typeSize('caption', this.listCompact()))
+                .minFontScale(Tokens.typeMinScale('caption'))
+                .maxFontScale(Tokens.typeMaxScale('caption'))
                 .fontWeight(FontWeight.Medium)
                 .backgroundColor(this.transcriptReviewOpen ? Colors.accentWell : Colors.control)
                 .fontColor(this.transcriptReviewOpen ? Colors.link : Colors.ink)
@@ -1994,7 +2428,9 @@ export struct KnowledgeWorkspacePage {
                 TextInput({ text: this.transcriptSearchQuery, placeholder: tr('recording_transcript_find') })
                   .layoutWeight(1)
                   .constraintSize({ minHeight: Tokens.controlBar })
-                  .fontSize(Tokens.typeSecondary)
+                  .fontSize(Tokens.typeSize('secondary', this.listCompact()))
+                  .minFontScale(Tokens.typeMinScale('secondary'))
+                  .maxFontScale(Tokens.typeMaxScale('secondary'))
                   .fontColor(Colors.ink)
                   .backgroundColor(Colors.control)
                   .borderRadius(Tokens.radiusControl)
@@ -2043,6 +2479,7 @@ export struct KnowledgeWorkspacePage {
                     .constraintSize({ minHeight: Tokens.controlBar })
                     .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
                     .fontSize(Tokens.typeCaption)
+                    .minFontScale(Tokens.typeMinScale('caption'))
                     .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeCaption))
                     .fontWeight(FontWeight.Medium)
                     .backgroundColor(this.transcriptBookmarksOnly ? Colors.accentWell : Colors.control)
@@ -2059,6 +2496,7 @@ export struct KnowledgeWorkspacePage {
                   .constraintSize({ minHeight: Tokens.controlBar })
                   .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
                   .fontSize(Tokens.typeCaption)
+                  .minFontScale(Tokens.typeMinScale('caption'))
                   .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeCaption))
                   .fontWeight(FontWeight.Medium)
                   .backgroundColor(Colors.control)
@@ -2077,8 +2515,10 @@ export struct KnowledgeWorkspacePage {
                           ' / ' + String(this.transcriptMatches(detail.value).length)
                         : String(this.transcriptMatches(detail.value).length) + ' ' + tr('recording_transcript_matches')
                   )
-                    .fontSize(Tokens.typeLabel)
-                    .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeLabel))
+                    .fontSize(Tokens.typeSize('label', this.listCompact()))
+                    .minFontScale(Tokens.typeMinScale('label'))
+                    .maxFontScale(Tokens.typeMaxScale('label'))
+                    .fontFeature(Tokens.tabularNumerals)
                     .fontColor(Colors.secondary)
                     .id('knowledge.recording.match_count')
                 }
@@ -2096,8 +2536,9 @@ export struct KnowledgeWorkspacePage {
 
           if (this.transcriptView(detail.value).trimmedAt || this.transcriptView(detail.value).rows.length === 0) {
             Text(tr(this.transcriptView(detail.value).trimmedAt ? 'recording_transcript_expired' : 'recording_transcript_empty'))
-              .fontSize(Tokens.typeCaption)
-              .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeCaption))
+              .fontSize(Tokens.typeSize('caption', this.listCompact()))
+              .minFontScale(Tokens.typeMinScale('caption'))
+              .maxFontScale(Tokens.typeMaxScale('caption'))
               .fontColor(Colors.secondary)
               .width('100%')
               .id('knowledge.recording.transcript_notice')
@@ -2106,12 +2547,13 @@ export struct KnowledgeWorkspacePage {
           ForEach(this.transcriptRowsShown(this.transcriptView(detail.value)), (line: TranscriptRow, index: number) => {
             Row({ space: Tokens.spaceS }) {
               Text(line.clock)
-                .fontSize(Tokens.typeLabel)
-                .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeLabel))
+                .fontSize(Tokens.typeSize('label', this.listCompact()))
+                .minFontScale(Tokens.typeMinScale('label'))
+                .maxFontScale(Tokens.typeMaxScale('label'))
                 .fontColor(line.bookmark ? Colors.link : Colors.secondary)
                 .fontWeight(line.bookmark ? FontWeight.Medium : FontWeight.Normal)
-                .fontFeature('tnum 1')
-                .width(56)
+                .fontFeature(Tokens.tabularNumerals)
+                .constraintSize({ minWidth: 56 })
               Text() {
                 if (this.transcriptReviewOpen && this.transcriptSearchQuery.trim()) {
                   ForEach(
@@ -2131,8 +2573,10 @@ export struct KnowledgeWorkspacePage {
                   Span(transcriptRowDisplayText(line, tr('recording_bookmark')))
                 }
               }
-                .fontSize(Tokens.meta)
-                .maxFontScale(Tokens.interfaceScaleFor(Tokens.meta))
+                .fontSize(Tokens.typeSize('secondary', this.listCompact()))
+                .minFontScale(Tokens.typeMinScale('secondary'))
+                .maxFontScale(Tokens.typeMaxScale('secondary'))
+                .lineHeight(Tokens.typeLineHeightVp('secondary', this.environment.fontScale, this.listCompact()))
                 .fontColor(line.bookmark ? Colors.link : Colors.ink)
                 .layoutWeight(1)
             }
@@ -2153,7 +2597,9 @@ export struct KnowledgeWorkspacePage {
         }
         .width('100%')
         .alignItems(HorizontalAlign.Start)
-      } else if (Wire.text(detail.value, 'recent')) Text(Wire.text(detail.value, 'recent')).fontSize(Tokens.meta).width('100%')
+        .margin({ top: Tokens.spaceS })
+      } else if (Wire.text(detail.value, 'recent')) Text(Wire.text(detail.value, 'recent'))
+        .fontSize(Tokens.typeSize('secondary', this.listCompact())).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).width('100%')
     }.width('100%').alignItems(HorizontalAlign.Start).id('knowledge.recording.transcript')
   }
 

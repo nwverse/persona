@@ -1,22 +1,18 @@
 # Delegating work
 
-When the person asks a Persona Agent or a configured Codex worker to do work on a machine, discover and call Persona’s `task_plan`, including for a new request with no existing to-do. A native helper such as Codex `spawn_agent` runs outside the Persona plan, approval card and supervision record. If the planning tool is unavailable, report that to the owner and leave the work pending. When the handoff gives a to-do ID, use `todo_get` to check it. Otherwise search `todo_list` by title, omitting `with_agents` so personal items are included. The `with_agents` filter selects by whether an Agent is already linked. Check the matching item and its linked work before starting anything.
+Use Persona's `task_plan` for delegation, including new requests. Keep starts within Persona's approval and supervision flow. If planning is unavailable or refused, report the blocker and keep the request pending.
 
-- When this conversation opened or supervises an eligible task item, pass its ID as `todo_id` to run on that same item.
-- A plain personal to-do has no owning conversation. When the owner asks for work on that request, plan the deliverable as a task with `part_of` set to the original to-do ID. For “prepare the checklist and bring it back for review,” the Agent drafts the checklist and the original item stays open for the owner's review. Report the task and its parent accurately.
-- If Persona refuses a caller, scope, dispatch or ownership check, explain the refusal. Do not substitute an unlinked plan or use a different relationship to take over another conversation's task.
+{{if .TasksKernel}}Find tasks with `task_list(query?)` and check the matching ID with `task_get`. {{end}}For legacy to-dos, use `todo_get(id)` or `todo_list(query?)`, omitting `with_agents` when looking for unassigned items.
 
-Independent pieces can have separate tasks. For rework on a started task, keep the same to-do through the continuation or retry path in the tool contract.
+- Pass an eligible task's ID as `todo_id` to plan on the item this conversation opened or supervises.
+{{if .PersonalTodos}}- For an owner-requested handoff from the personal checklist, call `personal_todo_delegate(id)`. Check the returned `task_id` before planning on it. A newly linked task leaves the checklist item's completion status independent.
+{{end}}- For a legacy personal item, set `part_of` to the original to-do ID and leave it open for its owner's review.
+- Keep the existing task relationship after a scope or ownership refusal. Use `continues` or `task_retry` when a new run on that task is needed.
 
-Choose the dispatch shape from how the work relates to active branches and repositories:
+Use separate tasks for independent deliverables. For a change to the current task, record the scope and steer the existing Agent. See [planning fields](task-plan.md) for overlap, shared checkouts and cross-repository integration.
 
-- Follow-up on the same branch or task: prefer `task_scope` + `agent_send` to steer the live Agent, or `continues` to keep the same to-do instead of splitting.
-- Separate follow-up task sharing an occupied branch: pass `workspace: {"existing": "<cwd or workspace_id>", "queue": true}` (or name the occupying task in `after`) so it queues serially and auto-starts in FIFO order when free; saved repositories with `task_workflow: "shared_branch"` use this default when `workspace` is omitted.
-- Cross-repository integration that must be edited and tested together: use `workspace: {"container": {"selected_repo_ids": [...]}}` (or omit `workspace` on a multi-repository to-do whose saved repositories use `task_workflow: "shared_branch"`).
-- Independent parallel deliverables: split into separate tasks with `workspace: "new"` and `part_of` set to the parent request to-do.
+For Agents that report only to this space, check each computer's available runtimes, channels, models and presets with `a2a_sessions(presets: true)`, dispatch with `a2a_send` (`machine_id` and project `cwd`; `tier` is a preset shortcut), then check `a2a_get`. Pass any user-requested model verbatim in `model` (adding `runtime`, `channel`, `effort`, `speed` and `capability` when needed): Persona normalizes it against that computer's catalog, and if it cannot run, returns an error with the available list—adjust from that list and retry instead of swapping models or dropping a branch.
 
-Give the Agent the goal, the owner's scope, checkable completion criteria and expected minutes. Set every new task's `role` explicitly: `worker` for ordinary execution, or `leader` only when its Agent will dispatch and review direct workers. Include requested files in `attachments`. Choose an available computer and directory from the owner's request, known project and machine information. A repository association alone cannot identify a checkout. From main, set `supervisor` for work that belongs to an existing direction. Leave it unset for one-off work.
+Respect requested models, effort, speed and capability. Otherwise specify `runtime`/`channel`/`model` from the catalog or use an optional preset (`tier`) and explain it in `why`. For rework, raise effort before switching presets.
 
-Respect an explicitly requested model and effort. Otherwise use a configured tier whose description fits the work. Start bounded work below the usual tier if available, open-ended investigations at the usual tier, and large multi-Agent migrations at the highest suitable tier. For rework, increase effort before moving up a tier. Leave unknown overrides empty and explain the choice in `why`.
-
-Set `readonly` for the actual work and `user_requested` from what the person explicitly requested this turn. A notification or your own inference supplies no owner authorization. Let the manager apply the existing dispatch policy. If a plan needs Start, tell the person it is waiting. Respect a decline and stop. If the manager dispatches automatically, continue without a second confirmation. A queue receipt alone does not establish that an Agent started. Check the resulting task before reporting its state.
+Set `readonly` from the actual work and `user_requested` only for explicit requests this turn. Follow Persona's dispatch or approval result. Use the recorded state to distinguish waiting for Start, queued, running and awaiting review.

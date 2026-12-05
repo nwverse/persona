@@ -10,6 +10,10 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -17,6 +21,8 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+
+	"github.com/nwverse/persona/server/internal/osproc"
 )
 
 // stallListener takes TCP connections and never says a word, like an address that accepts TCP but never answers the
@@ -238,4 +244,155 @@ func TestDialTLSToAnAddressLiteral(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = conn.Close()
+}
+
+func installFakeSSH(t *testing.T, script string) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell fake ssh")
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "ssh")
+	if err := os.WriteFile(path, []byte("#!/bin/sh\n"+script+"\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+}
+
+func TestSSHDialerCmdConnDeadlinesAndClose(t *testing.T) {
+	t.Run("close_kills_child_group_and_does_not_hang", func(t *testing.T) {
+		pidFile := filepath.Join(t.TempDir(), "child.pid")
+		// Simulate ssh with a ProxyJump/ProxyCommand child that inherits stderr.
+		script := fmt.Sprintf(
+			"sh -c 'echo $$ > %q; exec sleep 30' </dev/null >/dev/null &\n"+
+				"while [ ! -s %q ]; do :; done\n"+
+				"printf 'ready\\n'\n"+
+				"exec cat >/dev/null",
+			pidFile, pidFile,
+		)
+		installFakeSSH(t, script)
+
+		conn, err := sshDialer("test-box")(context.Background(), "tcp", "example.com:443")
+		if err != nil {
+			t.Fatalf("sshDialer: %v", err)
+		}
+		ready := make([]byte, 6)
+		if _, err := io.ReadFull(conn, ready); err != nil || string(ready) != "ready\n" {
+			_ = conn.Close()
+			t.Fatalf("initial read = %q, %v", ready, err)
+		}
+		rawPID, err := os.ReadFile(pidFile)
+		if err != nil {
+			_ = conn.Close()
+			t.Fatalf("read child pid: %v", err)
+		}
+		childPID, err := strconv.Atoi(strings.TrimSpace(string(rawPID)))
+		if err != nil || childPID <= 0 {
+			_ = conn.Close()
+			t.Fatalf("invalid child pid %q: %v", rawPID, err)
+		}
+		t.Cleanup(func() {
+			_ = osproc.Kill(childPID)
+		})
+
+		closeDone := make(chan error, 1)
+		go func() {
+			closeDone <- conn.Close()
+		}()
+		select {
+		case err := <-closeDone:
+			if err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+		case <-time.After(1 * time.Second):
+			_ = osproc.Kill(childPID)
+			<-closeDone
+			t.Fatal("cmdConn.Close hung while child process held stderr open")
+		}
+		if osproc.Alive(childPID) {
+			t.Fatalf("child process %d leaked after cmdConn.Close", childPID)
+		}
+	})
+
+	t.Run("read_deadline_interrupts_and_recovers", func(t *testing.T) {
+		installFakeSSH(t, "IFS= read -r _ && printf 'pong\\n'")
+		conn, err := sshDialer("test-box")(context.Background(), "tcp", "example.com:443")
+		if err != nil {
+			t.Fatalf("sshDialer: %v", err)
+		}
+		defer conn.Close()
+
+		if err := conn.SetReadDeadline(time.Now().Add(30 * time.Millisecond)); err != nil {
+			t.Fatalf("SetReadDeadline: %v", err)
+		}
+		done := make(chan error, 1)
+		go func() {
+			buf := make([]byte, 16)
+			_, err := conn.Read(buf)
+			done <- err
+		}()
+		select {
+		case err := <-done:
+			if !errors.Is(err, os.ErrDeadlineExceeded) {
+				t.Fatalf("Read err = %v, want os.ErrDeadlineExceeded", err)
+			}
+		case <-time.After(1 * time.Second):
+			_ = conn.Close()
+			t.Fatal("Read ignored SetReadDeadline and hung")
+		}
+
+		if err := conn.SetReadDeadline(time.Time{}); err != nil {
+			t.Fatalf("clear SetReadDeadline: %v", err)
+		}
+		if _, err := conn.Write([]byte("ping\n")); err != nil {
+			t.Fatalf("Write: %v", err)
+		}
+		buf := make([]byte, 5)
+		if _, err := io.ReadFull(conn, buf); err != nil {
+			t.Fatalf("Read after clearing deadline: %v", err)
+		}
+		if string(buf) != "pong\n" {
+			t.Fatalf("got %q, want %q", buf, "pong\\n")
+		}
+	})
+
+	t.Run("close_unblocks_concurrent_read", func(t *testing.T) {
+		installFakeSSH(t, "printf 'ready\\n'; exec cat >/dev/null")
+		conn, err := sshDialer("test-box")(context.Background(), "tcp", "example.com:443")
+		if err != nil {
+			t.Fatalf("sshDialer: %v", err)
+		}
+		ready := make([]byte, 6)
+		if _, err := io.ReadFull(conn, ready); err != nil || string(ready) != "ready\n" {
+			_ = conn.Close()
+			t.Fatalf("initial read = %q, %v", ready, err)
+		}
+
+		readDone := make(chan error, 1)
+		go func() {
+			buf := make([]byte, 16)
+			_, err := conn.Read(buf)
+			readDone <- err
+		}()
+		closeDone := make(chan error, 1)
+		go func() {
+			closeDone <- conn.Close()
+		}()
+		select {
+		case err := <-closeDone:
+			if err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("Close hung")
+		}
+		select {
+		case err := <-readDone:
+			if err == nil {
+				t.Fatal("Read after Close returned nil error")
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("Read did not unblock after Close")
+		}
+	})
 }

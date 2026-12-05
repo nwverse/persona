@@ -380,3 +380,91 @@ func TestMachineServiceLaunchdAction(t *testing.T) {
 		t.Errorf("got %q", got)
 	}
 }
+
+func TestMachineServiceDockerActionFailsClosedOnInspectFailure(t *testing.T) {
+	t.Run("inspect error refuses action", func(t *testing.T) {
+		var calls [][]string
+		n := &Node{
+			serviceRunner: &machineServiceRunner{
+				goos:     "linux",
+				lookPath: func(bin string) (string, error) { return "/usr/bin/" + bin, nil },
+				run: func(_ context.Context, _ int, name string, args ...string) ([]byte, bool, error) {
+					calls = append(calls, append([]string{name}, args...))
+					if name == "docker" && len(args) > 0 && args[0] == "inspect" {
+						return []byte("Error response from daemon: busy\n"), false, errors.New("exit status 1")
+					}
+					return []byte("ok\n"), false, nil
+				},
+			},
+		}
+
+		_, err := n.handle(context.Background(), proto.MethodMachineServiceAction,
+			json.RawMessage(`{"kind":"docker","id":"112233445566","action":"stop","confirmed":true}`))
+		if err == nil {
+			t.Fatal("expected error when docker inspect fails, got nil")
+		}
+		if !strings.Contains(err.Error(), "busy") {
+			t.Fatalf("expected inspect error detail, got %v", err)
+		}
+		if len(calls) != 1 || calls[0][0] != "docker" || calls[0][1] != "inspect" {
+			t.Fatalf("docker action must not run after inspect error; calls=%#v", calls)
+		}
+	})
+
+	t.Run("inspect timeout returns timeout rpc error without acting", func(t *testing.T) {
+		var calls [][]string
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		n := &Node{
+			serviceRunner: &machineServiceRunner{
+				goos:     "linux",
+				lookPath: func(bin string) (string, error) { return "/usr/bin/" + bin, nil },
+				run: func(rctx context.Context, _ int, name string, args ...string) ([]byte, bool, error) {
+					calls = append(calls, append([]string{name}, args...))
+					if name == "docker" && len(args) > 0 && args[0] == "inspect" {
+						return nil, false, rctx.Err()
+					}
+					return []byte("ok\n"), false, nil
+				},
+			},
+		}
+
+		_, err := n.handle(ctx, proto.MethodMachineServiceAction,
+			json.RawMessage(`{"kind":"docker","id":"112233445566","action":"stop","confirmed":true}`))
+		var re *rpc.Error
+		if !errors.As(err, &re) || re.Code != "timeout" {
+			t.Fatalf("expected timeout rpc.Error, got %v", err)
+		}
+		if len(calls) != 1 || calls[0][0] != "docker" || calls[0][1] != "inspect" {
+			t.Fatalf("docker action must not run after inspect timeout; calls=%#v", calls)
+		}
+	})
+
+	for _, rawOut := range []string{"", "\n", "/\n"} {
+		t.Run("empty inspect name refuses action", func(t *testing.T) {
+			var calls [][]string
+			n := &Node{
+				serviceRunner: &machineServiceRunner{
+					goos:     "linux",
+					lookPath: func(bin string) (string, error) { return "/usr/bin/" + bin, nil },
+					run: func(_ context.Context, _ int, name string, args ...string) ([]byte, bool, error) {
+						calls = append(calls, append([]string{name}, args...))
+						if name == "docker" && len(args) > 0 && args[0] == "inspect" {
+							return []byte(rawOut), false, nil
+						}
+						return []byte("ok\n"), false, nil
+					},
+				},
+			}
+
+			_, err := n.handle(context.Background(), proto.MethodMachineServiceAction,
+				json.RawMessage(`{"kind":"docker","id":"112233445566","action":"stop","confirmed":true}`))
+			if err == nil {
+				t.Fatalf("expected error when docker inspect returns %q, got nil", rawOut)
+			}
+			if len(calls) != 1 || calls[0][0] != "docker" || calls[0][1] != "inspect" {
+				t.Fatalf("docker action must not run when inspect output is %q; calls=%#v", rawOut, calls)
+			}
+		})
+	}
+}

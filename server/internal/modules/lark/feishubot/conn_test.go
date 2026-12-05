@@ -84,6 +84,107 @@ func TestCombineRejectsBadSeq(t *testing.T) {
 	}
 }
 
+func TestCombineAndDataSplitFrameValidation(t *testing.T) {
+	t.Run("empty message_id rejected", func(t *testing.T) {
+		c, _ := newTestConn()
+		if got := c.combine(t.Context(), "", 2, 0, []byte("a")); got != nil {
+			t.Fatalf("empty id returned %q", got)
+		}
+		if partsLen(c) != 0 {
+			t.Fatalf("empty id left %d partial(s)", partsLen(c))
+		}
+	})
+
+	t.Run("excessive sum rejected", func(t *testing.T) {
+		c, _ := newTestConn()
+		if got := c.combine(t.Context(), "huge", 10000, 0, []byte("a")); got != nil {
+			t.Fatalf("excessive sum returned %q", got)
+		}
+		if partsLen(c) != 0 {
+			t.Fatalf("excessive sum left %d partial(s)", partsLen(c))
+		}
+	})
+
+	t.Run("nil payload part still completes", func(t *testing.T) {
+		c, _ := newTestConn()
+		if got := c.combine(t.Context(), "m1", 2, 0, []byte("hello")); got != nil {
+			t.Fatalf("first part returned %q", got)
+		}
+		if got := c.combine(t.Context(), "m1", 2, 1, nil); got == nil || string(got) != "hello" {
+			t.Fatalf("got %#v, want []byte(\"hello\")", got)
+		}
+		if partsLen(c) != 0 {
+			t.Fatalf("completed partial remained: %d", partsLen(c))
+		}
+	})
+
+	t.Run("all-nil payload parts return non-nil empty slice", func(t *testing.T) {
+		c, _ := newTestConn()
+		if got := c.combine(t.Context(), "m2", 2, 0, nil); got != nil {
+			t.Fatalf("first part returned %#v", got)
+		}
+		got := c.combine(t.Context(), "m2", 2, 1, nil)
+		if got == nil || len(got) != 0 {
+			t.Fatalf("got %#v, want non-nil empty slice", got)
+		}
+		if partsLen(c) != 0 {
+			t.Fatalf("completed partial remained: %d", partsLen(c))
+		}
+	})
+
+	t.Run("data rejects missing or invalid seq without corrupting part 0", func(t *testing.T) {
+		var delivered []string
+		c, _ := newTestConn()
+		c.logf = t.Logf
+		c.handler = func(_ context.Context, payload []byte) (any, error) {
+			delivered = append(delivered, string(payload))
+			return nil, nil
+		}
+		noopWrite := func(*Frame) error { return nil }
+
+		// Valid part 0 arrives.
+		c.data(t.Context(), &Frame{Method: frameData, Payload: []byte("good"),
+			Headers: []Header{{"type", "event"}, {"message_id", "e1"}, {"sum", "2"}, {"seq", "0"}}}, noopWrite)
+		// Malformed split frames with missing or non-numeric seq must be ignored, not overwrite seq 0.
+		c.data(t.Context(), &Frame{Method: frameData, Payload: []byte("BAD1"),
+			Headers: []Header{{"type", "event"}, {"message_id", "e1"}, {"sum", "2"}}}, noopWrite)
+		c.data(t.Context(), &Frame{Method: frameData, Payload: []byte("BAD2"),
+			Headers: []Header{{"type", "event"}, {"message_id", "e1"}, {"sum", "2"}, {"seq", "abc"}}}, noopWrite)
+		// Valid part 1 arrives and assembles with the original part 0.
+		c.data(t.Context(), &Frame{Method: frameData, Payload: []byte("-tail"),
+			Headers: []Header{{"type", "event"}, {"message_id", "e1"}, {"sum", "2"}, {"seq", "1"}}}, noopWrite)
+
+		if len(delivered) != 1 || delivered[0] != "good-tail" {
+			t.Fatalf("delivered = %v, want [good-tail]", delivered)
+		}
+	})
+
+	t.Run("data rejects malformed sum and unknown frame types", func(t *testing.T) {
+		var delivered []string
+		c, _ := newTestConn()
+		c.logf = t.Logf
+		c.handler = func(_ context.Context, payload []byte) (any, error) {
+			delivered = append(delivered, string(payload))
+			return nil, nil
+		}
+		noopWrite := func(*Frame) error { return nil }
+
+		for _, sum := range []string{"abc", "0", "-1"} {
+			c.data(t.Context(), &Frame{Method: frameData, Payload: []byte("bad"),
+				Headers: []Header{{"type", "event"}, {"message_id", "m"}, {"sum", sum}, {"seq", "0"}}}, noopWrite)
+		}
+		c.data(t.Context(), &Frame{Method: frameData, Payload: []byte("ignored"),
+			Headers: []Header{{"type", "other"}, {"message_id", "u1"}, {"sum", "2"}, {"seq", "0"}}}, noopWrite)
+
+		if len(delivered) != 0 {
+			t.Fatalf("unexpected deliveries: %v", delivered)
+		}
+		if partsLen(c) != 0 {
+			t.Fatalf("malformed or unknown frames left %d partial(s)", partsLen(c))
+		}
+	})
+}
+
 // The rest of a split message never arrives: once it is older than partsLifetime the periodic
 // sweep reclaims it (each frame can be up to 16 MiB).
 func TestAbandonedPartialIsReapedAfterTheLifetime(t *testing.T) {

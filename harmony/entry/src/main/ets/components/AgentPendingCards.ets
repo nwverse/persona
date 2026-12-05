@@ -19,6 +19,7 @@ export struct AgentPendingCards {
   @Event onCountHeight:(height:number)=>void = (_height:number):void => {};
   @Event admission: () => boolean = () => false;
   @Event onLink: (address: string) => void = (_address: string) => {};
+  @Event onViewTerminal: () => void = () => {};
   @Local contentHeight: number = 0;
   @Local private env: NativeEnvironment = nativeEnvironment;
   private list: Scroller = new Scroller();
@@ -65,8 +66,12 @@ export struct AgentPendingCards {
         Row({ space: 6 }) {
           Circle().width(7).height(7).fill(Colors.needsMark).accessibilityLevel('no')
           Text(tr('chat_pending_cards_count').replace('{count}', String(this.cards.length)))
-            .fontSize(13).maxFontScale(Tokens.interfaceScaleFor(13)).fontWeight(600).fontColor(Colors.ink)
-            .lineHeight(String(15.75*Math.min(this.env.fontScale,Tokens.interfaceScaleFor(13)))+'vp')
+            .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('caption'))
+            .maxFontScale(Tokens.typeMaxScale('caption'))
+            .fontFeature(Tokens.tabularNumerals)
+            .fontWeight(600).fontColor(Colors.ink)
+            .lineHeight(Tokens.typeLineHeightVp('caption', this.env.fontScale, this.env.isCompactSlab))
             .maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis})
         }
           .padding({ left: 10, right: 10, top: 4, bottom: 4 })
@@ -89,7 +94,7 @@ export struct AgentPendingCards {
                 Column() {
                   InteractionDecisionForm({ model: this.model, request: request, agentCard: true,
                     heightLimit: this.cards.length === 1 ? this.room : 0, draft: this.drafts.draft(request), draftSession: this.owner,
-                    admission: this.ticket(request), onLink: this.onLink })
+                    admission: this.ticket(request), onLink: this.onLink, onViewTerminal: this.onViewTerminal })
                 }.width('100%')
                   .transition(Motion.fadeScale(this.env.reduceMotion, 0.97))
                   .id('chat.pending.card.' + request.id)

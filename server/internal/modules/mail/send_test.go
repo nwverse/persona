@@ -14,6 +14,7 @@ import (
 	"mime"
 	"net"
 	"net/mail"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -192,6 +193,105 @@ func TestRenderMessageRequiresRecipients(t *testing.T) {
 	if _, err := RenderMessage(SendRequest{Subject: "x", Text: "y"}, Address{Email: "me@example.com"}); err == nil {
 		t.Fatal("expected an error without recipients")
 	}
+}
+
+func TestRenderMessageThreadingEdgeCases(t *testing.T) {
+	t.Run("quoted local parts, commas, adjacent brackets, and missing in_reply_to in references", func(t *testing.T) {
+		for _, tc := range []struct {
+			name      string
+			inReplyTo string
+			refs      MessageIDs
+			wantReply []string
+			wantRefs  []string
+		}{
+			{
+				name:      "quoted local part with space from bare array join",
+				inReplyTo: `<p2@example.com>`,
+				refs:      `"p 1"@example.com p2@example.com`,
+				wantReply: []string{"p2@example.com"},
+				wantRefs:  []string{`"p 1"@example.com`, "p2@example.com"},
+			},
+			{
+				name:      "quoted local part with space in angle brackets",
+				inReplyTo: `<"p 1"@example.com>`,
+				refs:      `<"p 1"@example.com> <p2@example.com>`,
+				wantReply: []string{`"p 1"@example.com`},
+				wantRefs:  []string{`"p 1"@example.com`, "p2@example.com"},
+			},
+			{
+				name:      "comma separated and adjacent angle bracket groups",
+				inReplyTo: `<p3@example.com>`,
+				refs:      `<p1@example.com>, <p2@example.com><p3@example.com>`,
+				wantReply: []string{"p3@example.com"},
+				wantRefs:  []string{"p1@example.com", "p2@example.com", "p3@example.com"},
+			},
+			{
+				name:      "parent references chain appends in_reply_to when absent",
+				inReplyTo: `<p2@example.com>`,
+				refs:      `<p0@example.com> <p1@example.com>`,
+				wantReply: []string{"p2@example.com"},
+				wantRefs:  []string{"p0@example.com", "p1@example.com", "p2@example.com"},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				raw, err := RenderMessage(SendRequest{
+					To:         []Address{{Email: "li@example.com"}},
+					Subject:    "Re: thread",
+					Text:       "reply",
+					InReplyTo:  tc.inReplyTo,
+					References: tc.refs,
+				}, Address{Email: "me@example.com"})
+				if err != nil {
+					t.Fatalf("RenderMessage: %v", err)
+				}
+				r, err := gomail.CreateReader(bytes.NewReader(raw))
+				if err != nil {
+					t.Fatalf("CreateReader: %v", err)
+				}
+				defer r.Close()
+				gotReply := msgIDs(r.Header, "In-Reply-To")
+				if !slices.Equal(gotReply, tc.wantReply) {
+					t.Fatalf("In-Reply-To = %q, want %q\nraw:\n%s", gotReply, tc.wantReply, raw)
+				}
+				gotRefs := msgIDs(r.Header, "References")
+				if !slices.Equal(gotRefs, tc.wantRefs) {
+					t.Fatalf("References = %q, want %q\nraw:\n%s", gotRefs, tc.wantRefs, raw)
+				}
+				if !strings.Contains(string(tc.refs), `"`) {
+					if strictRefs, err := r.Header.MsgIDList("References"); err != nil || !slices.Equal(strictRefs, tc.wantRefs) {
+						t.Fatalf("strict MsgIDList(References) = %q (%v), want %q\nraw:\n%s", strictRefs, err, tc.wantRefs, raw)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("empty brackets and control characters are omitted instead of writing broken headers", func(t *testing.T) {
+		for _, inReplyTo := range []string{"  <>  ", "   ", "bad\r\nX-Injected: yes"} {
+			raw, err := RenderMessage(SendRequest{
+				To:         []Address{{Email: "li@example.com"}},
+				Subject:    "Re: clean",
+				Text:       "body",
+				InReplyTo:  inReplyTo,
+				References: "<valid@example.com> <bad\r\nX-Injected: yes> <>",
+			}, Address{Email: "me@example.com"})
+			if err != nil {
+				t.Fatalf("RenderMessage(%q): %v", inReplyTo, err)
+			}
+			if strings.Contains(string(raw), "X-Injected") || strings.Contains(string(raw), "In-Reply-To:") {
+				t.Fatalf("unexpected broken or injected header for InReplyTo=%q:\n%s", inReplyTo, raw)
+			}
+			r, err := gomail.CreateReader(bytes.NewReader(raw))
+			if err != nil {
+				t.Fatalf("CreateReader: %v", err)
+			}
+			defer r.Close()
+			gotRefs, err := r.Header.MsgIDList("References")
+			if err != nil || !slices.Equal(gotRefs, []string{"valid@example.com"}) {
+				t.Fatalf("References = %q (%v), want [valid@example.com]\nraw:\n%s", gotRefs, err, raw)
+			}
+		}
+	})
 }
 
 // testCertPEM and testKeyPEM are a throwaway self-signed certificate for

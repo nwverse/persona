@@ -1,4 +1,4 @@
-// Package routes serves the Core Task Kernel's read-only HTTP surface.
+// Package routes serves the Core Task Kernel's HTTP surface.
 //
 //persona:layer application
 package routes
@@ -28,13 +28,18 @@ func Register(handle func(string, http.HandlerFunc), enabled func(context.Contex
 		{assistantwire.RouteTaskTimeline, timeline},
 		{assistantwire.RouteTaskImage, image},
 	} {
-		handle(route.pattern, func(w http.ResponseWriter, r *http.Request) {
-			if !enabled(r.Context()) {
-				apierr.WriteCode(w, http.StatusConflict, assistantwire.CodeTaskContractsUnavailable, i18n.Err("assistant-task_reads.contracts_unavailable"))
-				return
-			}
-			route.read(w, r)
-		})
+		handle(route.pattern, WithKernel(enabled, route.read))
+	}
+}
+
+// WithKernel applies the Manager's Task Kernel setting to a Core route.
+func WithKernel(enabled func(context.Context) bool, next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !enabled(r.Context()) {
+			apierr.WriteCode(w, http.StatusConflict, assistantwire.CodeTaskContractsUnavailable, i18n.Err("assistant-task_reads.contracts_unavailable"))
+			return
+		}
+		next(w, r)
 	}
 }
 
@@ -62,7 +67,7 @@ func writeTagged(w http.ResponseWriter, r *http.Request, raw []byte, tag, revisi
 	if revision != "" {
 		h.Set(assistantwire.TaskRevisionHeader, revision)
 	}
-	if assistantwire.TaskTagMatches(r.Header.Values("If-None-Match"), tag) {
+	if assistantwire.WeakETagMatches(r.Header.Values("If-None-Match"), tag) {
 		w.WriteHeader(http.StatusNotModified)
 		return
 	}

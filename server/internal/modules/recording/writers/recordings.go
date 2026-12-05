@@ -55,8 +55,9 @@ func cleanUpload(u *RecordingUpload) error {
 	if u.StartedAt.IsZero() {
 		return badRecording("started_at is required")
 	}
-	if u.Device != "phone" && u.Device != "watch" {
-		return badRecording("device must be phone or watch")
+	// computer: a meeting recorded on the web or the desktop app (#20818's web side), which transcribes on the hub
+	if u.Device != "phone" && u.Device != "watch" && u.Device != "computer" {
+		return badRecording("device must be phone, watch or computer")
 	}
 	// A day upload over the limits is day_full, not refused here: the hub's count goes with it (recording_day.go).
 	day := strings.EqualFold(strings.TrimSpace(string(u.Kind)), string(RecordingDay))
@@ -200,6 +201,7 @@ func (e *engine) putRecording(rawID string, u RecordingUpload, now time.Time) (p
 	r, exists := st.Recording(id)
 	if exists {
 		put.Revision, put.Base, put.Next = r.Revision, r.Base, r.Next
+		put.Stopped = r.Stopped()
 	}
 	if pastRetention(u.StartedAt, now, e.RecordingDays()) {
 		put.Status = RecordingExpired
@@ -224,6 +226,9 @@ func (e *engine) putRecording(rawID string, u RecordingUpload, now time.Time) (p
 	}
 	if u.DayFull {
 		return put, false, DayFullError{Next: put.Next}
+	}
+	if put.Stopped { // the hub ended it (recording_stop.go): whatever the recorder sends now is its last state
+		stoppedUpload(r, &u)
 	}
 	rebase, recapped := false, false
 	if day && exists && r.Base != u.Revision {

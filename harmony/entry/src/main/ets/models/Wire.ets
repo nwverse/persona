@@ -1,6 +1,13 @@
+import type { TurnChangeSet } from '../core/WorkPresentation';
+import type { NextStepProposal, ToolTurnProjection, TranscriptItem } from '../core/Domain';
+
 // Decode untrusted JSON at the transport boundary. Unknown keys never become executable actions.
 import type { BranchGroupMeta } from '../core/RewindEdit';
 import type { ReplyTokenUsage } from '../core/ChatDiagnostics';
+import type { EngineSwitchContext } from '../core/EngineSwitch';
+import type { BotmuxMessage } from '../core/BotmuxPresentation';
+import type { MachineDesktopInfo } from '../core/MachineDesktop';
+import type { ScreenVideoAdvertiseInfo } from '../core/ScreenVideoProtocol';
 
 export class Wire {
   static readonly legacyStartedBy: string = 'started_by_jarvis';
@@ -98,6 +105,84 @@ export class SessionBadgeFields {
 
 const sessionBadgeFields: WeakMap<ResourceRow, SessionBadgeFields> = new WeakMap();
 
+class ParsedRowCache {
+  readonly raw: string;
+  readonly parsed: Record<string, Object>;
+  constructor(raw: string, parsed: Record<string, Object>) {
+    this.raw = raw;
+    this.parsed = parsed;
+  }
+}
+
+const parsedRowCache: WeakMap<ResourceRow, ParsedRowCache> = new WeakMap();
+
+function cloneJsonValue(value: Object): Object {
+  if (value === null || value === undefined || typeof value !== 'object') return value;
+  if (Array.isArray(value)) {
+    const items = value as Object[];
+    const out: Object[] = new Array<Object>(items.length);
+    for (let i = 0; i < items.length; i++) out[i] = cloneJsonValue(items[i]);
+    return out;
+  }
+  return cloneJsonRecord(value as Record<string, Object>);
+}
+
+function cloneJsonRecord(source: Record<string, Object>): Record<string, Object> {
+  const copy: Record<string, Object> = {};
+  const keys = Object.keys(source);
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i];
+    const value = source[key];
+    if (value === undefined) continue;
+    copy[key] = cloneJsonValue(value);
+  }
+  return copy;
+}
+
+export class SessionLauncher {
+  readonly name: string;
+  readonly agent: string;
+  readonly label: string;
+  readonly promptOptional: boolean;
+  constructor(name: string, agent: string, label: string, promptOptional: boolean) { this.promptOptional = promptOptional; this.name = name; this.agent = agent; this.label = label; }
+  static choices(records: Record<string, Object>[]): SessionLauncher[] {
+    const found = new Set<string>(), choices: SessionLauncher[] = [];
+    for (const record of records) {
+      const name = Wire.text(record, 'name').trim();
+      if (!name || found.has(name)) continue;
+      found.add(name);
+      const agent = Wire.text(record, 'agent_type', Wire.text(record, 'agent')) ||
+        (name === 'codex' || name === 'codex-app' ? 'codex' : 'claude');
+      const family = agent === 'claude' ? 'Claude Code' : agent === 'codex' ? 'Codex' : agent;
+      const title = Wire.text(record, 'display_name') || name;
+      const label = title.toLowerCase() === agent || title.toLowerCase() === family.toLowerCase() ? family : family + ' · ' + title;
+      choices.push(new SessionLauncher(name, agent, label, agent !== 'codex' || Wire.bool(record, 'prompt_optional')));
+    }
+    return choices;
+  }
+}
+
+export class SessionModelCatalog {
+  readonly models: Record<string,Object>[];
+  readonly locked: boolean;
+
+  constructor(result: Record<string,Object>) {
+    if (!Array.isArray(result['models'])) throw new Error('response_invalid');
+    this.locked = !!Wire.text(result,'locked');
+    const seen = new Set<string>();
+    this.models = Wire.rows(result,'models').filter(model => {
+      const id = Wire.text(model,'id');
+      if (!id || seen.has(id)) return false;
+      seen.add(id);
+      return true;
+    });
+  }
+
+  static validTypedId(id: string): boolean {
+    return id.length <= 256 && /^~?[A-Za-z0-9][A-Za-z0-9._/:@\[\]-]*$/.test(id);
+  }
+}
+
 export class ResourceRow {
   id: string = '';
   title: string = '';
@@ -111,14 +196,108 @@ export class ResourceRow {
   path: string = '';
   raw: string = '{}';
   constructor(id: string = '', title: string = '', kind: string = '') { this.id = id; this.title = title; this.kind = kind; }
-  data(): Record<string, Object> { return Wire.parse(this.raw); }
+  private cachedData(): Record<string, Object> {
+    const cached = parsedRowCache.get(this);
+    if (cached && cached.raw === this.raw) return cached.parsed;
+    const parsed = Wire.parse(this.raw);
+    parsedRowCache.set(this, new ParsedRowCache(this.raw, parsed));
+    return parsed;
+  }
+  /** Zero-copy memoized view for read-only callers; automatically invalidated when `raw` changes. */
+  readData(): Record<string, Object> { return this.cachedData(); }
+  /** Memoized parse returning an isolated clone so in-place caller mutations cannot corrupt the cache. */
+  data(): Record<string, Object> { return cloneJsonRecord(this.cachedData()); }
+  // A per-manager roster may omit its own Hub or manager on each row.
+  static ownedMachine(rows: ResourceRow[], id: string, group: string, manager: string): ResourceRow | undefined {
+    return rows.find((row: ResourceRow) => row.id === id && row.kind === 'machine' &&
+      (!row.group || row.group === group) && (!row.manager || row.manager === manager));
+  }
+  supportsScreen(): boolean {
+    if (this.kind !== 'machine') return false;
+    const data = this.cachedData();
+    const online = Wire.bool(data, 'online');
+    const pending = Wire.bool(data, 'pending') || Wire.bool(data, 'pending_confirm');
+    const trust = Wire.text(data, 'trust');
+    if (!online || pending || !['', 'confirmed', 'personal', 'work'].includes(trust)) return false;
+    const os = Wire.text(data, 'os', Wire.text(Wire.object(data, 'system'), 'os')).toLowerCase();
+    if (['', 'mac', 'macos', 'darwin'].includes(os)) return true;
+    if (os === 'linux') {
+      const desktop = this.desktopInfo();
+      return desktop.vnc && desktop.signsIn;
+    }
+    return false;
+  }
+  isLinuxDesktop(): boolean {
+    if (this.kind !== 'machine') return false;
+    const data = this.cachedData();
+    return Wire.text(data, 'os', Wire.text(Wire.object(data, 'system'), 'os')).toLowerCase() === 'linux';
+  }
+  desktopInfo(): MachineDesktopInfo {
+    const rec = Wire.object(this.cachedData(), 'desktop');
+    const present = Object.keys(rec).length > 0;
+    const vnc = Wire.bool(rec, 'vnc');
+    const rawPort = Math.floor(Wire.number(rec, 'port', 0));
+    const vncPort = Number.isInteger(rawPort) && rawPort >= 1 && rawPort <= 65535 ? rawPort : 5900;
+    const securityTypes: number[] = [];
+    if (Array.isArray(rec['security_types'])) {
+      for (const item of rec['security_types'] as Object[]) {
+        if (typeof item === 'number' && Number.isInteger(item)) securityTypes.push(item);
+      }
+    }
+    const signsIn = securityTypes.length === 0 || securityTypes.some((t: number) => [1, 2, 19, 30].includes(t));
+    return {
+      present,
+      vnc,
+      port: rawPort,
+      vncPort,
+      version: Wire.text(rec, 'version'),
+      security_types: securityTypes,
+      checked: Wire.text(rec, 'checked'),
+      signsIn
+    };
+  }
+  screenVideoInfo(): ScreenVideoAdvertiseInfo {
+    const computer = Wire.object(this.cachedData(), 'computer');
+    const sv = Wire.object(computer, 'screen_video');
+    const rawCodecs = Wire.strings(sv, 'codecs').map((c: string) => c.toLowerCase());
+    return {
+      version: Math.max(0, Math.floor(Wire.number(sv, 'version', 0))),
+      codecs: rawCodecs.length > 0 ? rawCodecs : ['hevc', 'h264'],
+      permission: Wire.text(sv, 'permission'),
+      asked: Wire.bool(sv, 'asked', false),
+      x264: Wire.text(sv, 'x264')
+    };
+  }
   badgeFields(): SessionBadgeFields {
     const known = sessionBadgeFields.get(this);
     if (known && known.snapshot === this.raw) return known;
-    const fields = new SessionBadgeFields(this.raw, this.data());
+    const fields = new SessionBadgeFields(this.raw, this.cachedData());
     sessionBadgeFields.set(this, fields);
     return fields;
   }
+  copy(group: string = this.group, state: string = this.state): ResourceRow {
+    const row = new ResourceRow(this.id, this.title, this.kind);
+    row.group = group; row.state = state; row.manager = this.manager; row.machine = this.machine;
+    row.session = this.session; row.path = this.path; row.detail = this.detail; row.raw = this.raw;
+    return row;
+  }
+  matches(other: ResourceRow, group: string = other.group, state: string = other.state): boolean {
+    return this.group === group && this.state === state && this.id === other.id && this.kind === other.kind &&
+      this.manager === other.manager && this.machine === other.machine && this.session === other.session &&
+      this.title === other.title && this.detail === other.detail && this.path === other.path && this.raw === other.raw;
+  }
+  static reconcile(previous: ResourceRow[], next: ResourceRow[]): ResourceRow[] {
+    if (previous === next) return previous;
+    let unchanged = previous.length === next.length;
+    const rows = next.map((row: ResourceRow, i: number): ResourceRow => {
+      const old = previous[i];
+      if (old && (old === row || old.matches(row))) return old;
+      unchanged = false;
+      return row;
+    });
+    return unchanged ? previous : rows;
+  }
+
   static from(data: Record<string, Object>, kind: string): ResourceRow {
     const row = new ResourceRow(Wire.text(data, 'id', Wire.text(data, 'session_id')),
       Wire.text(data, 'title', Wire.text(data, 'name', Wire.text(data, 'subject', Wire.text(data, 'label')))), kind);
@@ -129,14 +308,16 @@ export class ResourceRow {
     row.session = Wire.text(data, 'session_id', kind === 'session' ? row.id : '');
     row.path = Wire.text(data, 'cwd', Wire.text(data, 'path'));
     row.raw = JSON.stringify(data);
-    if (kind === 'session') sessionBadgeFields.set(row, new SessionBadgeFields(row.raw, data));
+    const snapshot = cloneJsonRecord(data);
+    parsedRowCache.set(row, new ParsedRowCache(row.raw, snapshot));
+    if (kind === 'session') sessionBadgeFields.set(row, new SessionBadgeFields(row.raw, snapshot));
     return row;
   }
   isInstallingManager(): boolean {
-    const data = this.data();
+    const data = this.cachedData();
     return !!Wire.text(data, 'installing') || Wire.bool(data, 'installing');
   }
-  isDone(): boolean { const data = this.data(); return !!Wire.text(data, 'done_at') || Wire.bool(data, 'done'); }
+  isDone(): boolean { const data = this.cachedData(); return !!Wire.text(data, 'done_at') || Wire.bool(data, 'done'); }
   key(): string { return JSON.stringify(this.group ? [this.group, this.kind, this.manager, this.machine, this.id] : [this.kind, this.manager, this.machine, this.id]); }
 }
 
@@ -146,6 +327,7 @@ export class HeldAgentMessage {
   computer: string = '';
   line: string = '';
   state: string = '';
+  queued: boolean = false;
   images: number = 0;
   at: string = '';
   deleteOnly: boolean = false;
@@ -155,6 +337,7 @@ export class HeldAgentMessage {
     if (!id || !computer || (state !== 'waiting' && state !== 'failed')) return undefined;
     const held = new HeldAgentMessage();
     held.id = id; held.computer = computer; held.state = state;
+    held.queued = Wire.bool(data, 'queued') && state !== 'failed';
     held.text = Wire.text(data, 'text'); held.line = Wire.text(data, 'error'); held.images = Wire.number(data, 'images');
     held.at = Wire.text(data, 'at'); held.deleteOnly = Wire.bool(data, 'delete_only');
     return held;
@@ -168,17 +351,34 @@ export interface ConversationRecapItem {
 }
 
 export class ChatMessage {
+  turnChanges?: TurnChangeSet;
+  botmux?: BotmuxMessage;
   id: string = '';
   role: string = 'assistant';
   recaps: ConversationRecapItem[] = [];
   terminalRecap: boolean = false;
   at: number = 0;
   text: string = '';
-  work: string = '';
+  liveSummary: string = '';
+  providerRetry: boolean = false;
+  narration: boolean = false;
+  work?: ToolTurnProjection;
   toolCount: number = 0;
   thoughtCount: number = 0;
+  nextStep?: NextStepProposal;
+  event?: TranscriptItem;
+  queued: boolean = false;
+  turnDuration: string = '';
+  turnMilliseconds?: number;
+  processIds?: string[];
+  leadIds?: string[];
+  partialProcess: boolean = false;
   imageId: string = '';
+  imageIds: string[] = [];
   itemId: string = '';
+  textLang: string = '';
+  userTextClipped: boolean = false;
+  taskBrief: boolean = false;
   sourceFingerprint: string = '';
   ownerTarget: string = '';
   imagePaths: string[] = [];
@@ -196,22 +396,26 @@ export class ChatMessage {
   historical: boolean = false;
   unread: boolean = false;
   replyUsage: ReplyTokenUsage | null = null;
+  engineSwitch?: EngineSwitchContext;
+  replyModel: string = '';
+  replySeq: number = 0;
   raw: string = '{}';
   constructor(id: string = '', role: string = 'assistant', text: string = '') { this.id = id; this.role = role; this.text = text; }
 }
 
 @ObservedV2
 export class Decision {
-  id: string = '';
-  machine: string = '';
-  session: string = '';
+  @Trace id: string = '';
+  @Trace machine: string = '';
+  @Trace session: string = '';
   kind: string = '';
   prompt: string = '';
   options: string[] = [];
   fields: DecisionField[] = [];
   @Trace status: string = 'open';
-  revision: string = '';
-  raw: string = '{}';
+  @Trace revision: string = '';
+  @Trace raw: string = '{}';
+  @Trace resolution: Record<string, Object> | undefined = undefined;
 }
 export class DecisionField {
   key: string = '';
@@ -226,6 +430,7 @@ export class HubProfile {
   name: string = '';
   baseUrl: string = '';
   addresses: string[] = [];
+  viaAddresses: string[] = [];
   hubId: string = '';
   pin: string = '';
   manager: string = '';

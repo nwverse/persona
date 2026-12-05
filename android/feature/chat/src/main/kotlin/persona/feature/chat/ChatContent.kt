@@ -25,6 +25,7 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextLinkStyles
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -54,6 +55,8 @@ import com.mikepenz.markdown.model.MarkdownAnnotator
 import com.mikepenz.markdown.model.MarkdownAnimations
 import com.mikepenz.markdown.model.MarkdownColors
 import com.mikepenz.markdown.model.MarkdownDimens
+import com.mikepenz.markdown.model.MarkdownExtendedSpans
+import com.mikepenz.markdown.model.MarkdownInlineContent
 import com.mikepenz.markdown.model.MarkdownPadding
 import com.mikepenz.markdown.model.MarkdownTypography
 import org.intellij.markdown.MarkdownTokenTypes
@@ -193,12 +196,20 @@ private fun ChatMarkdownBody(text: String, id: String, bodyStyle: TextStyle, col
     // …except in a message whose words "Select" has selected in place: a tap there is the selection's (#4210).
     val selecting = LocalSelectionAbove.current
     val root = (parsed as? MarkdownResult.Success)?.node
-    val annotator = remember(codeInk, copy, selecting) {
-        DelegatingMarkdownAnnotator(copyingCode(root, codeInk, if (selecting) null else { words: String -> copy(words, null) }))
+    val richInlines = rememberPreparedRichTextInlines(
+        root = root,
+        source = source,
+        bodyStyle = bodyStyle,
+        type = type,
+        palette = palette,
+        codeInk = codeInk,
+        selecting = selecting,
+        copy = { words: String -> copy(words, null) },
+    )
+    val annotator = remember(bodyStyle, type, palette, codeInk, copy, selecting) {
+        DelegatingMarkdownAnnotator(richInlines.annotator)
     }
-    annotator.delegate = remember(root, codeInk, copy, selecting) {
-        copyingCode(root, codeInk, if (selecting) null else { words: String -> copy(words, null) })
-    }
+    annotator.delegate = richInlines.annotator
     val inlinePictures = rememberInlineReplyPictures(gallery, bodyStyle)
     val components = remember(color, bodyStyle, palette, type, gallery) {
         markdownComponents(
@@ -241,13 +252,15 @@ private fun ChatMarkdownBody(text: String, id: String, bodyStyle: TextStyle, col
         }
         else DrawParsedMarkdown(current, modifier = Modifier.fillMaxWidth(), imageTransformer = rememberMathImages(color, bodyStyle, inlinePictures),
             annotator = annotator,
+            extendedSpans = richInlines.extendedSpans,
+            inlineContent = richInlines.inlineContent,
             // Text grows at its measured size; the library's default spring trails each streamed line wrap.
             animations = markdownAnimations(animateTextSize = { this }),
             // A quote is ReplyQuote's card: the library's own bar and indent are off.
             dimens = markdownDimens(blockQuoteThickness = Dp(0f)), // none (a hairline still draws a pixel)
             padding = markdownPadding(blockQuote = PaddingValues(start = Tokens.Space.m), blockQuoteBar = PaddingValues.Absolute()),
-            colors = markdownColor(text = color, codeBackground = palette.sunken,
-                inlineCodeBackground = palette.sunken.copy(alpha = 0f), dividerColor = palette.line,
+            colors = markdownColor(text = color, codeBackground = palette.codeSurface,
+                inlineCodeBackground = palette.inlineCodeFill, dividerColor = palette.line,
                 tableBackground = palette.surface, darkTheme = palette.dark,
                 highlightText = palette.ink, highlightBackground = palette.marker),
             typography = markdownTypography(h1 = type.largeTitle, h2 = type.title, h3 = type.headline,
@@ -255,7 +268,7 @@ private fun ChatMarkdownBody(text: String, id: String, bodyStyle: TextStyle, col
                 text = bodyStyle, paragraph = bodyStyle, code = type.code, inlineCode = type.code,
                 quote = type.callout.copy(color = palette.ink2), ordered = bodyStyle,
                 bullet = bodyStyle, list = bodyStyle, table = bodyStyle, alertTitle = type.bodyStrong,
-                textLink = TextLinkStyles(SpanStyle(color = palette.accent, textDecoration = TextDecoration.Underline))),
+                textLink = TextLinkStyles(SpanStyle(color = palette.link, fontWeight = FontWeight.Medium, textDecoration = TextDecoration.Underline))),
             components = components)
     }
 }
@@ -275,6 +288,8 @@ private fun DrawParsedMarkdown(
     modifier: Modifier,
     imageTransformer: ImageTransformer,
     annotator: MarkdownAnnotator,
+    extendedSpans: MarkdownExtendedSpans,
+    inlineContent: MarkdownInlineContent,
     animations: MarkdownAnimations,
     dimens: MarkdownDimens,
     padding: MarkdownPadding,
@@ -290,10 +305,12 @@ private fun DrawParsedMarkdown(
             stable.state
         }
         Markdown(state, modifier = modifier, imageTransformer = imageTransformer, annotator = annotator,
+            extendedSpans = extendedSpans, inlineContent = inlineContent,
             animations = animations, dimens = dimens, padding = padding, colors = colors, typography = typography,
             components = components)
     } else {
         Markdown(result, modifier = modifier, imageTransformer = imageTransformer, annotator = annotator,
+            extendedSpans = extendedSpans, inlineContent = inlineContent,
             animations = animations, dimens = dimens, padding = padding, colors = colors, typography = typography,
             components = components)
     }
@@ -343,17 +360,10 @@ internal val LocalInPicture = staticCompositionLocalOf { false }
 @Composable
 private fun CodeBody(preview: String, language: String, colour: Boolean, header: (@Composable () -> Unit)? = null) {
     val palette = PersonaTheme.palette
-    if (remember(preview) { ChatLinks.matches(preview).isNotEmpty() }) {
-        Column(Modifier.fillMaxWidth().clip(PersonaTheme.shapes.controlShape).background(PersonaTheme.palette.sunken)) {
-            if (header != null) DisableSelection { InterfaceContent { header() } }
-            SelectableOnItsOwn {
-                val linked = chatLinkAnnotations(preview)
-                Text(if (colour) remember(linked, language, palette) { CodeSyntax.highlight(linked, language, palette) } else linked, style = PersonaTheme.type.code, color = PersonaTheme.palette.ink,
-                    softWrap = false, modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(Tokens.Space.m))
-            }
-        }
-    } else JCodeBlock(if (colour) remember(preview, language, palette) { CodeSyntax.highlight(AnnotatedString(preview), language, palette) }
-        else AnnotatedString(preview), header = header)
+    val hasLinks = remember(preview) { ChatLinks.matches(preview).isNotEmpty() }
+    val base = if (hasLinks) chatLinkAnnotations(preview) else AnnotatedString(preview)
+    val styled = if (colour) remember(base, language, palette) { CodeSyntax.highlight(base, language, palette) } else base
+    JCodeBlock(styled, scrollHorizontally = hasLinks, header = header)
 }
 
 internal data class ChatImage(val session: SessionKey, val item: Item)
@@ -508,7 +518,7 @@ internal fun ChatLineContent(
             "image" -> line.row.item?.item?.let { ChatPicture(session, it, loader) }
             "recap" -> line.row.item?.item?.let { RecapLine(listOf(it)) }
             else -> line.row.item?.item?.refusal?.let { RefusalNotice(it) }
-                ?: line.row.item?.compaction?.let { TimelineMark(it.label.text()) }
+                ?: line.row.item?.compaction?.let { WrappingTimelineMark(it.label.text()) }
                 ?: line.row.item?.takeIf { it.task != null }?.let { TaskNoteLine(it, last = true, onFullText = onFullText) }
                 ?: ChatSystemLine(line.row.item?.text.orEmpty(), line.row.item?.task?.failed == true)
         }
@@ -557,14 +567,25 @@ internal fun ChatLineContent(
         is ChatLine.Work -> Column(Modifier.fillMaxWidth()) {
             // No live preview: ordinary tools, thoughts and intermediate text stay inside the expandable summary. On Glass
             // Persona's work line is the Agent chat's, ticking while it runs (iOS has one `WorkLine`, #4339 C13).
-            if (style.compactToolSummary && PersonaTheme.style != AppStyle.Glass) AssistantWorkSummary(line, style.hidesThoughts(), onToggle)
+            if (style.compactToolSummary && PersonaTheme.style != AppStyle.Glass) AssistantWorkSummary(
+                line, style.hidesThoughts(), active = line.live && !waiting, onToggle = onToggle)
             else {
                 // Waiting on you, the turn stays the live one (it folds and opens as while it runs), but its line says it
                 // waits: no "Working", no clock, no spinner, as the header says "Waiting for you".
                 val waits = waiting && line.live
+                val agents = LocalChatSubagents.current?.agents.orEmpty()
+                val answered = LocalChatAnsweredCalls.current
+                val taskIndex = LocalChatTaskIndex.current
+                val working = remember(agents, answered, taskIndex) {
+                    if (answered == null) 0 else agentsWorking(agents.values, answered, taskIndex)
+                }
+                val workingLabel = if (style == ChatRenderStyle.Assistant && line.live && !waits && working > 0)
+                    pluralStringResource(R.plurals.chat_work_subagents_working, working, working) else null
                 val now by rememberNow(1_000, enabled = line.live && !waits)
                 WorkGroup(workSummary(res, line, recordedDuration, now.takeIf { line.live }, waiting = waits, names = LocalToolNames.current), line.open,
                     { onToggle(line.id) }, running = line.live && !waits,
+                    trailing = if (workingLabel != null) ({ Text(workingLabel) }) else null,
+                    spokenTrailing = workingLabel,
                     onTerminal = onTerminal?.takeIf { ChatTerminalPlaces.onWorkLine(line.live, PersonaTheme.style) },
                     terminalLabel = stringResource(R.string.chat_screen_open_terminal)) {}
             }
@@ -604,7 +625,7 @@ internal fun ChatLine.Work.hasVisibleCompactSteps(hidesThoughts: Boolean): Boole
 }
 
 @Composable
-private fun AssistantWorkSummary(line: ChatLine.Work, hidesThoughts: Boolean, onToggle: (String) -> Unit) {
+private fun AssistantWorkSummary(line: ChatLine.Work, hidesThoughts: Boolean, active: Boolean, onToggle: (String) -> Unit) {
     val label = when {
         line.tools > 0 -> pluralStringResource(R.plurals.chat_assistant_checked, line.tools, line.tools)
         !line.hasVisibleCompactSteps(hidesThoughts) -> return
@@ -615,20 +636,26 @@ private fun AssistantWorkSummary(line: ChatLine.Work, hidesThoughts: Boolean, on
             else stringResource(R.string.chat_work_done)
         }
     }
-    AssistantFoldLine(label, line.open) { onToggle(line.id) }
+    AssistantFoldLine(label, line.open, onToggle = { onToggle(line.id) }, active = active)
 }
 
-/** One muted line that opens and closes what it stands for: the work summary, a folded background round (#4314). */
+/**
+ * One muted line that opens and closes what it stands for: the work summary, a folded background round (#4314). [leading]:
+ * an icon after the caret (a folded card review's eye).
+ */
 @Composable
-internal fun AssistantFoldLine(label: String, open: Boolean, modifier: Modifier = Modifier, onToggle: () -> Unit) {
+internal fun AssistantFoldLine(label: String, open: Boolean, modifier: Modifier = Modifier, onToggle: () -> Unit, active: Boolean = false,
+    leading: persona.core.designsystem.icons.PhIcon? = null) {
     val state = stringResource(if (open) R.string.chat_tasks_expanded else R.string.chat_tasks_collapsed)
     val spoken = stringResource(persona.core.designsystem.R.string.designsystem_with_state, label, state)
     Row(modifier.fillMaxWidth().clickable(role = Role.Button, onClick = onToggle)
         .then(Modifier.semantics { stateDescription = state; contentDescription = spoken })
         .padding(vertical = Tokens.Space.s), verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(Tokens.Space.xs)) {
+        if (active) JSpinner(Modifier.size(Tokens.Space.m), color = PersonaTheme.palette.ink3, stroke = SpinnerTokens.compactStroke)
         JIcon(if (open) PhIcons.CaretDown else PhIcons.CaretRight, decorative = true,
             size = Tokens.Space.m, tint = PersonaTheme.palette.ink3)
+        if (leading != null) JIcon(leading, decorative = true, size = Tokens.Space.m, tint = PersonaTheme.palette.ink3)
         Text(label,
             style = PersonaTheme.type.caption, color = PersonaTheme.palette.ink3,
             maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -779,7 +806,7 @@ private fun WorkStep(step: WorkItem, session: SessionKey, loader: ImageLoader, o
                 ThoughtContent(update?.text ?: step.item.text.orEmpty(), step.item.id, style.collapseThoughts, last)
             }
         }
-        else step.item.compaction?.let { TimelineMark(it.label.text()) }
+        else step.item.compaction?.let { WrappingTimelineMark(it.label.text()) }
             ?: step.item.takeIf { it.task != null }?.let { TaskNoteLine(it, last, onFullText) }
             ?: ChatSystemLine(step.item.task?.detail ?: step.item.text.orEmpty(), step.item.task?.failed == true)
     }

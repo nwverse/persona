@@ -2,25 +2,24 @@ import { conversationDeletionScope, deletedConversationID, onConversationDeleted
 // Tasks dispatched from an assistant conversation (docs/assistant/unified-entry.md, iOS TasksStore / Shared/Tasks.swift): the plans,
 // each conversation's feed (what the hub inserted into it), where those go among the chat's lines, the day lines and
 // the quick results. A task is a todo whose `origin` is the conversation; its state is the todo's (lib/todos.ts).
-import { useSyncExternalStore } from "react";
-import { api, ApiError, enc } from "./api";
+import { useEffect, useSyncExternalStore } from "react";
+import { api, enc } from "./api";
 import { formatDate, t } from "../i18n";
 import { parseAPIError } from "./api-errors";
-import { getState, onHubEvent, putTodo, refreshTodos, todosPushed } from "./store";
-import { applySnapshot } from "./assistant-views";
+import { getState, onHubEvent, refreshTodos, todosPushed } from "./store";
+import { applySnapshot, clearConversationCardSnapshot } from "./assistant-views";
 import type { AssistantView, ViewAction } from "./extension-wire";
 import { isResumed } from "./reconnect";
 import type { TaskBrief } from "./brief";
 import type { RuleSuggestion } from "./rule-suggestion";
-import type { PlanStartView } from "./plan-start-wire";
-import { deleteTodo, type TaskResultReport, type Todo, type TodoAsk } from "./todos";
-import { getInbox, itemPath } from "./inbox";
-import { closePanel, getPanel } from "./panel";
-import { BUILTIN_MANAGER, conversationManager, defaultManager, itemHeaders, MANAGER_HEADER, managerHeaderFor, noteConversation, routedConversationManager, sameManager, stampedHeaders } from "./manager-choice";
+import type { PlanStartView, PlanTaskCoveredBy } from "./plan-start-wire";
+import type { Todo, TodoAsk } from "./todos";
+import { BUILTIN_MANAGER, conversationManager, defaultManager, itemHeaders, MANAGER_HEADER, managerHeaderFor, noteConversation, routedConversationManager, stampedHeaders } from "./manager-choice";
+import { currentRoster, initialRosterRead, managerOf } from "./managers";
 import { canonicalMcpToolName, stripToolResultTimestampHeaders, type ChatLine } from "./turns";
 import type { Item } from "./types";
 import { upsertTaskCards, type TaskCardMetadata } from "./task-cards";
-import { askConfirm } from "../ui/confirm";
+import { timeNs } from "./times";
 
 export type TaskWorkspace = "new" | "none" | { existing: string } | { new: { branch?: string } };
 export interface TaskWorkspaceResolved { machine: string; path: string; branch?: string; workspace_id?: string; created?: boolean }
@@ -72,7 +71,7 @@ export interface PlanTask {
   continues?: string;
   reuse_todo?: string;
   error?: string;
-  queue?: { key?: string; reason: string };
+  queue?: { key?: string; reason: string; claimed?: boolean };
   /** The failed start's coded refusal and its details (as a session's start_error_code / start_error_args). */
   error_code?: string;
   error_args?: Record<string, string>;
@@ -88,6 +87,15 @@ export interface PlanTask {
   schedule_title?: string;
   /** Hub-owned candidate selection metadata for multi-candidate tiers; absent on older hubs. */
   dispatch?: PlanTaskDispatch;
+  /** Recorded coverage attribution when skipped or auto-reconciled because an existing to-do covers the work. */
+  covered_by?: PlanTaskCoveredBy;
+  /** Whether this task was skipped or automatically covered on start/reconciliation. */
+  skipped?: boolean;
+}
+
+export interface PlanStartOptions {
+  skipIndices?: number[];
+  allowOverlapIndices?: number[];
 }
 
 export interface TaskPlan {
@@ -98,6 +106,7 @@ export interface TaskPlan {
   conversation: string;
   tasks: PlanTask[];
   state: "open" | "started" | "dismissed";
+  resolution?: "covered";
   created_at?: string;
   /** On an open plan: the rule the hub suggests once the owner started this kind of task three times (#4929,
    *  lib/rule-suggestion.ts). Filled in where the plan is read, never stored with it; absent from an older hub. */
@@ -145,6 +154,8 @@ export interface BriefRow {
   nudged?: boolean;
   /** accept: when the round's "Please verify" ask was made (with or without a Lark card); the Accept button sends it back. */
   asked_at?: string;
+  /** The hub confirmed that this historical acceptance round has ended. */
+  handled?: boolean;
   /** accept: the verdict line, word for word as the Lark card says it (#1226), in the bot's language; a hub from before leaves it out. */
   verdict?: string;
   /** accept: a conclusion's verdict (left out for a deployed task); decide waits for the user's decision, and Accept takes `recommend`. */
@@ -417,6 +428,7 @@ export function answeredItems(it: FeedItem): AnsweredItem[] {
 
 interface FeedState {
   feeds: Record<string, FeedItem[]>;
+  beforeClearFeeds: Record<string, FeedItem[]>;
   plans: Record<string, TaskPlan>;
   taskCards: Record<string, TaskCardMetadata[]>;
   /** Conversation → the task the next message goes to ("Tell "xx""). */
@@ -426,18 +438,65 @@ interface FeedState {
   later: Record<string, boolean>;
 }
 
-let st: FeedState = { feeds: {}, plans: {}, taskCards: {}, routes: {}, busy: {}, later: {} };
+let st: FeedState = { feeds: {}, beforeClearFeeds: {}, plans: {}, taskCards: {}, routes: {}, busy: {}, later: {} };
+export interface FeedTail {
+  manager: string;
+  watermark: string;
+  older?: string;
+  oldest?: number;
+  earlier?: { through: number; done: Promise<void> };
+}
+// A live item or Today's card can arrive before the first HTTP snapshot. Null marks a legacy snapshot.
+const feedReads = new Map<string, FeedTail | null>();
+const clearFloors = new Map<string, bigint>();
+let clearScope = conversationDeletionScope();
+function feedClearFloor(conversation: string) {
+  if (clearScope !== conversationDeletionScope()) {
+    clearFloors.clear();
+    feedReads.clear();
+    clearScope = conversationDeletionScope();
+  }
+  return clearFloors.get(conversation);
+}
+
+/** Reset the default and expanded cursors and snapshots when a newer clear boundary becomes known. */
+export function setFeedClearFloor(conversation: string, at: string) {
+  const next = timeNs(at);
+  const previous = feedClearFloor(conversation);
+  if (next === null || previous !== undefined && next <= previous) return;
+  clearFloors.set(conversation, next);
+  feedReads.delete(conversation);
+  clearConversationCardSnapshot(conversation);
+  const beforeClearFeeds = { ...st.beforeClearFeeds };
+  const taskCards = { ...st.taskCards };
+  delete beforeClearFeeds[conversation];
+  delete taskCards[conversation];
+  const after = (st.feeds[conversation] ?? []).filter((item) => (timeNs(item.at) ?? 0n) > next);
+  set({ feeds: { ...st.feeds, [conversation]: after }, beforeClearFeeds, taskCards });
+}
 let feedRevision = 0;
 const itemRevisions = new Map<string, number>();
 // A live plan transition or an owner action wins over an older feed snapshot.
 const planRevisions = new Map<string, number>();
 const draftOwners = new WeakMap<FeedItem, string>();
 const feedKey = (item: FeedItem) => `${item.conversation}/${item.id}`;
-const currentCard = (card: FeedItem) => st.feeds[card.conversation]?.find((it) => it.id === card.id) ?? card;
+export const currentCard = (card: FeedItem) => st.feeds[card.conversation]?.find((it) => it.id === card.id) ?? card;
 const listeners = new Set<() => void>();
 function set(patch: Partial<FeedState>) {
   st = { ...st, ...patch };
   listeners.forEach((l) => l());
+}
+
+export function setFeedActionBusy(key: string, held: boolean | undefined) {
+  const busy = { ...st.busy };
+  if (held === undefined) delete busy[key];
+  else busy[key] = held;
+  set({ busy });
+}
+
+export function recordPlanDecision(plan: TaskPlan, manager: string | undefined) {
+  planRevisions.set(plan.id, ++feedRevision);
+  set({ plans: { ...st.plans, [plan.id]: { ...plan, manager } } });
 }
 
 export function useFeed<T>(select: (s: FeedState) => T): T {
@@ -486,29 +545,26 @@ export function cardDismissed(it: FeedItem): { at: string; id: string } | undefi
   return at && !cardSent(it) ? { at, id: id ?? "" } : undefined;
 }
 
-/** A blank a draft leaves to fill in (a phrase in full-width lenticular brackets, {{link}}): it would go out as it is. */
-export function draftPlaceholder(text: string): string | undefined {
-  return /【[^】\n]*】|\{\{[^}\n]*\}\}/.exec(text)?.[0];
-}
-
 /** The plan a feed item carries, when it names the same plan and conversation. */
 export function itemPlan(item: FeedItem): TaskPlan | undefined {
   const p = item.body?.plan as TaskPlan | undefined;
   return p && p.id === item.ref && p.conversation === item.conversation && Array.isArray(p.tasks) ? p : undefined;
 }
 
-function received(items: FeedItem[], plans?: Record<string, TaskPlan>) {
+function received(items: FeedItem[], plans?: Record<string, TaskPlan>, beforeClear = false, history = false) {
   items = items.filter((it) => !deletedConversationID(it.conversation));
-  const feeds = { ...st.feeds };
+  const feeds = { ...(beforeClear ? st.beforeClearFeeds : st.feeds) };
   let currentPlans = st.plans;
   // one merge per conversation: merging item by item re-sorted the whole feed once per item of a 500-item page
   const byConversation = new Map<string, Map<string, FeedItem>>();
   for (const it of items) {
+    const floor = feedClearFloor(it.conversation);
+    if (floor !== undefined && ((timeNs(it.at) ?? 0n) <= floor) !== beforeClear) continue;
     if (it.kind === "plan") {
       const plan = itemPlan(it);
       const live = plan && currentPlans[plan.id];
       // A feed update can recover a decision without the separate task_plan event.
-      if (plan && (plan.state === "started" || plan.state === "dismissed") && (!live || live.state === "open")) {
+      if (plan && (plan.state === "started" || plan.state === "dismissed") && (!live || (!history && live.state === "open"))) {
         if (currentPlans === st.plans) currentPlans = { ...st.plans };
         currentPlans[plan.id] = { ...plan, manager: live?.manager ?? draftOwners.get(it) ?? defaultManager() };
       }
@@ -531,7 +587,7 @@ function received(items: FeedItem[], plans?: Record<string, TaskPlan>) {
       if (plan.state !== "open" || !live || live.state === "open") currentPlans[id] = plan;
     }
   }
-  set({ feeds, plans: currentPlans });
+  set({ ...(beforeClear ? { beforeClearFeeds: feeds } : { feeds }), plans: currentPlans });
   if (items.some((i) => i.kind === "task" || i.kind === "receipt")) todosPushed();
 }
 
@@ -542,10 +598,31 @@ const todayAsked = new Map<string, string>();
 
 /** The most items the hub answers at once (docs/protocol/protocol.md: oldest first, at most 500): a full page has more after it. */
 const FEED_PAGE = 500;
-/** Pages read in one load at most. */
+/** Pages read in one legacy load at most. */
 const FEED_PAGES = 40;
+// Leave room for a busy opening transcript window while bounding the first timeline read below a legacy page of 500.
+const FEED_TAIL = 200;
 
-/** A conversation's feed: what came since the newest item it has. A read asked for while one is out runs once more
+export interface FeedPage {
+  items: FeedItem[];
+  next_cursor?: string;
+  clear_floor_at?: string;
+  plans?: Record<string, TaskPlan>;
+  pending_plan_ids?: string[];
+  task_cards?: TaskCardMetadata[] | null;
+  views?: Record<string, AssistantView>;
+  view_actions?: Record<string, ViewAction>;
+  view_blocks?: string[];
+  older_cursor?: string;
+  pending_items?: FeedItem[];
+  pending_cursor?: string;
+  watermark?: string;
+}
+
+const feedEndpoint = (conversation: string) => `/assistant/conversations/${enc(conversation)}/feed`;
+const canApplyFeed = (conversation: string, scope: number) => scope === conversationDeletionScope() && !deletedConversationID(conversation);
+
+/** A conversation's feed: its initial window or the changes since it was last read. A read asked for while one is out runs once more
  *  after it (a reconnect's hello during the first read on open was dropped, and what was pushed meanwhile stayed missing). */
 export async function loadFeed(conversation: string) {
   if (deletedConversationID(conversation)) return;
@@ -557,10 +634,14 @@ export async function loadFeed(conversation: string) {
   try {
     do {
       again.delete(conversation);
-      await readFeedPages(conversation);
+      const floor = feedClearFloor(conversation);
+      try {
+        await readFeedPages(conversation);
+      } catch {
+        // A clear can invalidate an in-flight cursor. Only a newer boundary needs the queued refresh.
+        if (floor === feedClearFloor(conversation)) break;
+      }
     } while (again.has(conversation));
-  } catch {
-    // an older hub has no feed: the conversation shows as before
   } finally {
     again.delete(conversation);
     loading.delete(conversation);
@@ -568,48 +649,59 @@ export async function loadFeed(conversation: string) {
 }
 
 /** One bounded feed traversal. New hubs return a snapshot cursor; older hubs retain the timestamp fallback. */
-async function readFeedPages(conversation: string) {
+export async function loadBeforeClearFeed(conversation: string, signal: AbortSignal) {
+  await readFeedPages(conversation, true, signal);
+}
+
+async function readFeedPages(conversation: string, beforeClear = false, signal?: AbortSignal) {
   const scope = conversationDeletionScope();
-  let last = st.feeds[conversation]?.at(-1)?.at;
-  let cursor: string | undefined;
-  const endpoint = `/assistant/conversations/${enc(conversation)}/feed`;
+  let floor = feedClearFloor(conversation);
+  if (!beforeClear && !feedReads.has(conversation)) {
+    const rosterRead = initialRosterRead();
+    if (rosterRead) await rosterRead;
+    if (!canApplyFeed(conversation, scope)) return;
+    floor = feedClearFloor(conversation);
+  }
+  const endpoint = feedEndpoint(conversation);
   // Capture an authoritative owner, when known, for the whole traversal. An unknown conversation can still be
   // routed by the hub itself; never stamp a guessed default onto cards arriving before their session metadata.
-  const owner = conversationManager(conversation)
-    ?? Object.values(getState().sessions).flat().find((s) => s.session_id === conversation)?.manager
-    ?? managerHeaderFor(endpoint);
-  // the default's conversation names none (itemHeaders): one manager gets the requests it always did
-  const headers = itemHeaders(owner);
-  for (let n = 0; n < FEED_PAGES; n++) {
+  const { assistant, sessions } = getState();
+  const session = Object.values(sessions).flat().find((s) => s.session_id === conversation);
+  const owner = conversationManager(conversation) ?? session?.manager ?? managerHeaderFor(endpoint);
+  const tail = beforeClear ? undefined : feedReads.get(conversation);
+  if (!beforeClear && tail === undefined) {
+    const roster = currentRoster();
+    const onAssistantPage = assistant?.main === conversation || assistant?.conversations?.some((c) => c.session_id === conversation);
+    const manager = owner ?? (onAssistantPage ? assistant?.manager ?? roster?.default : undefined)
+      ?? (roster?.managers.length === 1 ? roster.managers[0].id : undefined);
+    if (manager && managerOf(roster, manager)?.feed_tail === true && await readFeedTail(conversation, manager)) return;
+  }
+  const headers = tail ? stampedHeaders(tail.manager) : itemHeaders(owner);
+  let last = beforeClear ? undefined : tail?.watermark ?? st.feeds[conversation]?.at(-1)?.at;
+  let cursor: string | undefined;
+  let watermark = tail?.watermark;
+  for (let n = 0; tail || n < FEED_PAGES; n++) {
     const readingAt = feedRevision;
     const query = cursor ? `?cursor=${enc(cursor)}&snapshot=0` : `?paginate=1${last ? `&since=${enc(last)}` : ""}`;
-    const res = await api<{ items: FeedItem[]; next_cursor?: string; plans?: Record<string, TaskPlan>; pending_plan_ids?: string[]; task_cards?: TaskCardMetadata[] | null; views?: Record<string, AssistantView>; view_actions?: Record<string, ViewAction>; view_blocks?: string[] }>(endpoint + query, { headers });
-    if (scope !== conversationDeletionScope() || deletedConversationID(conversation)) return;
-    if (!st.feeds[conversation]) set({ feeds: { ...st.feeds, [conversation]: [] } });
+    const res = await api<FeedPage>(endpoint + query + (beforeClear ? "&before_clear=1" : ""), { headers, signal });
+    if (signal?.aborted || !canApplyFeed(conversation, scope)) return;
+    if (res.clear_floor_at) setFeedClearFloor(conversation, res.clear_floor_at);
+    const currentFloor = feedClearFloor(conversation);
+    if (currentFloor !== undefined && timeNs(res.clear_floor_at) !== currentFloor) return;
+    if (cursor && floor !== currentFloor) return;
+    if (tail && floor !== currentFloor) {
+      await readFeedPages(conversation);
+      return;
+    }
+    floor = currentFloor;
+    if (!beforeClear && !tail) feedReads.set(conversation, null);
+    applyFeedPage(conversation, res, readingAt, tail?.manager ?? owner, { beforeClear });
+    const nextWatermark = timeNs(res.watermark);
+    if (tail && nextWatermark !== null && nextWatermark >= (timeNs(watermark) ?? 0n)) watermark = res.watermark;
     const items = res.items ?? [];
-    if (res.plans) for (const [id, plan] of Object.entries(res.plans)) {
-      if (deletedConversationID(plan.conversation)) { delete res.plans[id]; continue; }
-      const manager = owner ?? defaultManager();
-      noteConversation(plan.conversation, manager);
-      res.plans[id] = { ...plan, manager };
-    }
-    if (owner) for (const it of items) draftOwners.set(it, owner);
-    // A write or push accepted after this read started wins over the captured response.
-    if (Array.isArray(res.pending_plan_ids)) {
-      const manager = owner ?? defaultManager();
-      const current = new Set(res.pending_plan_ids);
-      const plans = { ...st.plans };
-      for (const [id, plan] of Object.entries(plans)) {
-        if (plan.manager === manager && plan.state === "open" && !current.has(id) && (planRevisions.get(id) ?? 0) <= readingAt) delete plans[id];
-      }
-      set({ plans });
-    }
-    received(items.filter((it) => (itemRevisions.get(feedKey(it)) ?? 0) <= readingAt), res.plans ? Object.fromEntries(Object.entries(res.plans).filter(([id]) => (planRevisions.get(id) ?? 0) <= readingAt)) : undefined);
-    if (res.task_cards?.length) set({ taskCards: { ...st.taskCards, [conversation]: upsertTaskCards(st.taskCards[conversation] ?? [], res.task_cards) } });
-    // Page 1 carries the full cards snapshot; continuation pages opt out via snapshot=0 while legacy hubs still merge cleanly.
-    if (res.views || res.view_actions || res.view_blocks) applySnapshot(conversation, res);
     if (typeof res.next_cursor === "string") {
-      if (!res.next_cursor || res.next_cursor === cursor || !items.length) break;
+      if (!res.next_cursor || (!tail && !items.length)) break;
+      if (res.next_cursor === cursor) return;
       cursor = res.next_cursor;
       continue;
     }
@@ -618,6 +710,110 @@ async function readFeedPages(conversation: string) {
     if (items.length < FEED_PAGE || !newest || (last && Date.parse(newest) <= Date.parse(last))) break;
     last = newest;
   }
+  // Advance only after draining the window. Managers that omit a new watermark leave the last server boundary in place.
+  if (tail && watermark) tail.watermark = watermark;
+}
+
+function applyFeedPage(conversation: string, res: FeedPage, readingAt: number, owner: string | undefined,
+  { beforeClear = false, history = false } = {}) {
+  if (!beforeClear && !st.feeds[conversation]) set({ feeds: { ...st.feeds, [conversation]: [] } });
+  const manager = owner ?? defaultManager();
+  const plans: Record<string, TaskPlan> = {};
+  for (const [id, plan] of Object.entries(res.plans ?? {})) {
+    if (deletedConversationID(plan.conversation)) continue;
+    noteConversation(plan.conversation, manager);
+    if ((planRevisions.get(id) ?? 0) <= readingAt) plans[id] = { ...plan, manager };
+  }
+  // Pending IDs are authoritative only after all pending pages have been collected.
+  if (!beforeClear && !history && Array.isArray(res.pending_plan_ids)) {
+    const current = new Set(res.pending_plan_ids);
+    const plans = { ...st.plans };
+    for (const [id, plan] of Object.entries(plans)) {
+      if (plan.manager === manager && plan.state === "open" && !current.has(id) && (planRevisions.get(id) ?? 0) <= readingAt) delete plans[id];
+    }
+    set({ plans });
+  }
+  const items = (res.items ?? []).filter((it) => (itemRevisions.get(feedKey(it)) ?? 0) <= readingAt);
+  if (owner) for (const it of items) draftOwners.set(it, owner);
+  received(items, res.plans && plans, beforeClear, history);
+  if (res.task_cards?.length) {
+    const cards = st.taskCards[conversation] ?? [];
+    set({ taskCards: { ...st.taskCards, [conversation]: upsertTaskCards(cards, res.task_cards) } });
+  }
+  if (res.views || res.view_actions || res.view_blocks) applySnapshot(conversation, res);
+}
+
+async function readFeedTail(conversation: string, manager: string): Promise<boolean> {
+  const scope = conversationDeletionScope();
+  const readingAt = feedRevision;
+  const endpoint = feedEndpoint(conversation);
+  const headers = stampedHeaders(manager);
+  const first = await api<FeedPage>(`${endpoint}?tail=${FEED_TAIL}`, { headers });
+  if (!canApplyFeed(conversation, scope)) return true;
+  if (!first.watermark) return false; // the manager may have rolled back since the roster was read
+  if (first.clear_floor_at) setFeedClearFloor(conversation, first.clear_floor_at);
+  const floor = timeNs(first.clear_floor_at);
+  if (floor !== (feedClearFloor(conversation) ?? null)) return true;
+
+  const items = [...(first.items ?? []), ...(first.pending_items ?? [])];
+  const plans = { ...first.plans };
+  const taskCards = [...(first.task_cards ?? [])];
+  const pendingIDs = new Set(first.pending_plan_ids);
+  const seen = new Set<string>();
+  let hasPendingIDs = Array.isArray(first.pending_plan_ids);
+  for (let cursor = first.pending_cursor; cursor;) {
+    if (seen.has(cursor)) throw new Error("Pending feed cursor did not advance");
+    seen.add(cursor);
+    const page = await api<FeedPage>(`${endpoint}?pending_cursor=${enc(cursor)}`, { headers });
+    if (!canApplyFeed(conversation, scope)) return true;
+    if (page.clear_floor_at) setFeedClearFloor(conversation, page.clear_floor_at);
+    if (floor !== timeNs(page.clear_floor_at) || floor !== (feedClearFloor(conversation) ?? null)) return true;
+    items.push(...(page.pending_items ?? []));
+    Object.assign(plans, page.plans);
+    taskCards.push(...(page.task_cards ?? []));
+    if (page.pending_plan_ids) {
+      hasPendingIDs = true;
+      for (const id of page.pending_plan_ids) pendingIDs.add(id);
+    }
+    cursor = page.pending_cursor;
+  }
+  const oldest = first.items?.[0]?.at;
+  feedReads.set(conversation, { manager, watermark: first.watermark, older: first.older_cursor, oldest: oldest ? Date.parse(oldest) : undefined });
+  applyFeedPage(conversation, { ...first, items, plans, task_cards: taskCards, pending_plan_ids: hasPendingIDs ? [...pendingIDs] : undefined }, readingAt, manager);
+  return true;
+}
+
+/** Fill the timeline back to the transcript's oldest loaded time. Multiple readers share the same cursor. */
+export function loadEarlierFeed(conversation: string, through: number): Promise<void> | undefined {
+  const scope = conversationDeletionScope();
+  const floor = feedClearFloor(conversation);
+  const tail = feedReads.get(conversation);
+  if (!tail?.older || (floor !== undefined && through < Number(floor / 1_000_000n))) return;
+  if (tail.earlier) {
+    tail.earlier.through = Math.min(tail.earlier.through, through);
+    return tail.earlier.done;
+  }
+  if (tail.oldest !== undefined && tail.oldest < through) return;
+  const earlier = { through, done: Promise.resolve() };
+  tail.earlier = earlier;
+  earlier.done = import("./feed-history").then(({ readEarlierFeed }) => readEarlierFeed(conversation, feedEndpoint(conversation), tail, earlier, {
+    floor,
+    current: () => canApplyFeed(conversation, scope) && feedReads.get(conversation) === tail,
+    revision: () => feedRevision,
+    apply: (page, readingAt) => applyFeedPage(conversation, page, readingAt, tail.manager, { history: true }),
+    refresh: (clearFloor) => {
+      if (clearFloor) setFeedClearFloor(conversation, clearFloor);
+      void loadFeed(conversation);
+    },
+  })).catch(() => {}).finally(() => { tail.earlier = undefined; });
+  return earlier.done;
+}
+
+export function useEarlierFeed(conversation: string | undefined, oldest: number | undefined) {
+  const tail = useFeed(() => conversation ? feedReads.get(conversation) : undefined);
+  useEffect(() => {
+    if (tail && conversation && oldest !== undefined) void loadEarlierFeed(conversation, oldest);
+  }, [tail, conversation, oldest]);
 }
 
 /** The main conversation's "Today" card, once a day (the hub makes it on the first ask). */
@@ -640,10 +836,26 @@ onHubEvent("assistant_feed", (m) => {
     received([it]);
   }
 });
+const reconnectFeeds = new Map<string, number>();
+let reconnectReaders = 0;
+
+async function refreshReconnectFeeds() {
+  reconnectReaders++;
+  try {
+    for (const [conversation, scope] of reconnectFeeds) {
+      reconnectFeeds.delete(conversation);
+      if (scope === conversationDeletionScope()) await loadFeed(conversation);
+    }
+  } finally {
+    reconnectReaders--;
+  }
+}
+
 // A connection that did not resume missed events: the conversations open here read their feed (and cards) again.
 onHubEvent("hello", (m) => {
   if (isResumed(m)) return;
-  for (const c of Object.keys(st.feeds)) void loadFeed(c);
+  for (const conversation of Object.keys(st.feeds)) reconnectFeeds.set(conversation, conversationDeletionScope());
+  while (reconnectReaders < 4 && reconnectFeeds.size) void refreshReconnectFeeds();
 });
 onHubEvent("task_plan", (m) => {
   const p = m.plan as TaskPlan | undefined;
@@ -651,8 +863,7 @@ onHubEvent("task_plan", (m) => {
     const live = st.plans[p.id];
     if (p.state === "open" && live && live.state !== "open") return;
     noteConversation(p.conversation, typeof m.manager === "string" ? m.manager : BUILTIN_MANAGER);
-    planRevisions.set(p.id, ++feedRevision);
-    set({ plans: { ...st.plans, [p.id]: { ...p, manager: typeof m.manager === "string" ? m.manager : BUILTIN_MANAGER } } });
+    recordPlanDecision(p, typeof m.manager === "string" ? m.manager : BUILTIN_MANAGER);
   }
 });
 
@@ -660,10 +871,6 @@ onHubEvent("task_plan", (m) => {
 
 /** The fields of a plan's task "Edit" lets the user change before it starts (iOS PlanEditSheet), ultracode included (#12). */
 export type PlanTaskEdit = Pick<PlanTask, "title" | "machine" | "cwd" | "model" | "permission" | "prompt" | "workspace"> & { ultracode: boolean };
-
-export const PLAN_PERMISSIONS = ["default", "acceptEdits", "plan", "auto", "bypassPermissions"] as const;
-
-export { planEditsChanged, planEditsOf, planEditsToSend, planUltracodeToSend, type UltracodeBlocked } from "./plan-edits";
 
 /**
  * The header naming the manager of conversation, for what its feed offers (a plan, a briefing's question): the routes
@@ -682,101 +889,9 @@ export function conversationHeaders(conversation: string): Record<string, string
   return routed ? itemHeaders(routed) : undefined;
 }
 
-/** Starts an open plan. `scheduleGrant` (#8045): the owner lets the scheduled task whose run planned it start this kind
- *  of task by itself from now on; sent only when ticked, so a hub before it never sees the key. */
-export async function startPlan(plan: TaskPlan, remember: boolean, edits?: Partial<PlanTask>[], scheduleGrant = false) {
-  if (st.busy[plan.id]) return;
-  set({ busy: { ...st.busy, [plan.id]: true } });
-  try {
-    const json = { tasks: edits, remember, ...(scheduleGrant ? { schedule_grant: true } : {}) };
-    const path = `/task-plans/${enc(plan.id)}`;
-    const headers = conversationHeaders(plan.conversation);
-    const res = await api<{ plan: TaskPlan }>(`${path}/start`, { method: "POST", json, headers }).catch(async (err) => {
-      // An older hub can refuse a delayed tap, or the response can be lost after admission.
-      const current = await api<{ plan: TaskPlan }>(path, { headers }).catch(() => undefined);
-      if (current?.plan?.state !== "started") throw err;
-      return current;
-    });
-    planRevisions.set(res.plan.id, ++feedRevision);
-    set({ plans: { ...st.plans, [res.plan.id]: { ...res.plan, manager: plan.manager } } });
-    void refreshTodos();
-  } finally {
-    set({ busy: { ...st.busy, [plan.id]: false } });
-  }
-}
-
-export async function dismissPlan(plan: TaskPlan) {
-  if (st.busy[plan.id]) return;
-  set({ busy: { ...st.busy, [plan.id]: true } });
-  try {
-    const res = await api<{ plan: TaskPlan }>(`/task-plans/${enc(plan.id)}/dismiss`, { method: "POST", headers: conversationHeaders(plan.conversation) });
-    planRevisions.set(res.plan.id, ++feedRevision);
-    set({ plans: { ...st.plans, [res.plan.id]: { ...res.plan, manager: plan.manager } } });
-  } finally {
-    set({ busy: { ...st.busy, [plan.id]: false } });
-  }
-}
-
-/** The busy key of a task's "Retry" (busy is keyed by plan id otherwise). */
-export const retryKey = (todoId: string) => `retry:${todoId}`;
-
-export const sendResultKey = (todo: Todo) => `send-result:${todo.manager ?? ""}:${todo.id}:${todo.result_report?.id}`;
-
-export async function sendTaskResult(todo: Todo) {
-  const result = todo.result_report;
-  const key = sendResultKey(todo);
-  if (!result?.can_send || st.busy[key]) return;
-  set({ busy: { ...st.busy, [key]: true } });
-  try {
-    const next = await api<TaskResultReport>(`/todos/${enc(todo.id)}/send-result`, {
-      method: "POST", headers: itemHeaders(todo.manager), json: { result_id: result.id },
-    });
-    const current = getState().todos.find((item) => item.id === todo.id && sameManager(item.manager, todo.manager));
-    if (current?.result_report?.id === result.id && current.result_report.state === result.state) {
-      putTodo({ ...current, result_report: next });
-    }
-  } finally {
-    const busy = { ...st.busy };
-    delete busy[key];
-    set({ busy });
-    void refreshTodos();
-  }
-}
-
-/**
- * "Retry" on a task whose agent did not start (#1396): the hub starts the same task again (its plan's machine, directory,
- * prompt, launcher, model and permission) in the same todo, which it reopens at once — the card shows it starting
- * where it was. Taps while one is on its way do nothing; the hub starts one agent however many arrive. On a task the
- * model service cut off (#1516) it is "Continue": the hub tells its agent to go on, once. `on`: "Use … instead", the
- * launcher (and model) of the same computer to start it on (#10365), sent by lib/start-retry.ts retryOnLauncher, which
- * checks the hub takes it.
- */
-export async function retryTask(todo: Todo, on?: { launcher: string; model?: string }) {
-  const key = retryKey(todo.id);
-  if (st.busy[key]) return;
-  set({ busy: { ...st.busy, [key]: true } });
-  try {
-    const res = await api<{ todo: Todo }>(`/todos/${enc(todo.id)}/retry`, on ? { method: "POST", json: on } : { method: "POST" });
-    if (res.todo) putTodo(res.todo);
-    void refreshTodos();
-  } finally {
-    set({ busy: { ...st.busy, [key]: false } });
-  }
-}
-
-export { acceptBrief, type AskAnswer } from "./accept-brief";
-
-/** The Handled button of a question in a `brief` item's `later` list: "marked", or "handled" when the hub says it is not in
- *  the queue any more (marked before, its to-do ended, or 7 days). Any other failure throws. */
-export async function handledLater(id: string, conversation: string): Promise<"marked" | "handled"> {
-  try {
-    await api(`/later/${enc(id)}/handled`, { method: "POST", headers: conversationHeaders(conversation) });
-  } catch (e) {
-    if (e instanceof ApiError && e.status === 409) return "handled";
-    throw e;
-  }
-  return "marked";
-}
+export type { AskAnswer } from "./accept-brief";
+export const acceptBrief: typeof import("./accept-brief").acceptBrief = (...args) =>
+  import("./accept-brief").then((m) => m.acceptBrief(...args));
 
 /**
  * Why a task's agent did not start: the todo's own word (#1077), else — from a hub before it, which left the todo open
@@ -799,31 +914,14 @@ export function startInFlight(todo: Todo, plans: Record<string, TaskPlan>): bool
   return Object.values(plans).some((p) => p.state !== "dismissed" && p.tasks.some((t) => t.todo_id === todo.id && !t.error));
 }
 
-/**
- * Removes a task that does not run: its todo goes (its agents and their chats stay on the Agents page), and with it
- * its card, pill and panel. It always asks first in the app's own dialog (#18014; the hub cannot undo the delete), with
- * what stays when its agents ran. Answers whether it went.
- */
-export async function removeTask(todo: Todo, ask: (message: string) => boolean | Promise<boolean> = askRemoveTask): Promise<boolean> {
-  const ran = (todo.agents ?? []).length > 0;
-  if (!(await ask(t(ran ? "lib-feed.remove_confirm" : "lib-feed.remove_confirm_unstarted", { title: todo.title })))) return false;
-  await deleteTodo(todo.id);
-  const routes = { ...st.routes };
-  for (const [c, route] of Object.entries(routes)) if (routeTodoId(route) === todo.id) delete routes[c];
-  set({ routes });
-  const panel = getPanel();
-  if (panel?.kind === "task" && panel.todo === todo.id) closePanel();
-  await refreshTodos();
-  return true;
-}
-
 export function routeTodoId(route: FeedState["routes"][string] | undefined): string | undefined {
   return typeof route === "string" ? route : route?.todoId;
 }
 
-/** removeTask's question: the shared destructive dialog, its button repeating the verb. */
-function askRemoveTask(message: string): Promise<boolean> {
-  return askConfirm({ title: t("lib-feed.remove_title"), message, confirmLabel: t("lib-feed.remove_action"), destructive: true });
+export function clearTaskRoutes(todoId: string) {
+  const routes = { ...st.routes };
+  for (const [conversation, route] of Object.entries(routes)) if (routeTodoId(route) === todoId) delete routes[conversation];
+  set({ routes });
 }
 
 export function setRoute(conversation: string, todoId: string | null, askedAt?: string) {
@@ -834,7 +932,7 @@ export function setRoute(conversation: string, todoId: string | null, askedAt?: 
 }
 
 /** Sends text straight to a task. A decision card supplies its own route and leaves the conversation's draft alone. */
-export async function sendRouted(conversation: string, text: string, decision?: { todoId: string; askedAt: string; manager?: string }): Promise<boolean> {
+export async function sendRouted(conversation: string, text: string, decision?: { todoId: string; askedAt: string; manager?: string; verification?: boolean }): Promise<boolean> {
   const route = decision ?? st.routes[conversation];
   const todoId = routeTodoId(route);
   if (!todoId) return false;
@@ -847,7 +945,7 @@ export async function sendRouted(conversation: string, text: string, decision?: 
   const askedAt = typeof route === "object" ? route.askedAt : undefined;
   const res = await api<{ item: FeedItem }>(`/assistant/conversations/${enc(conversation)}/route`, {
     method: "POST",
-    json: { todo_id: todoId, text, ...(askedAt ? { asked_at: askedAt } : {}) },
+    json: { todo_id: todoId, text, ...(askedAt ? { asked_at: askedAt } : {}), ...(decision?.verification ? { verification: true } : {}) },
     headers: stampedHeaders(decision?.manager),
   });
   if (!decision && st.routes[conversation] === route) setRoute(conversation, null);
@@ -856,51 +954,16 @@ export async function sendRouted(conversation: string, text: string, decision?: 
   return true;
 }
 
-/**
- * "Send" on a message card: the (edited) draft goes out through the inbox, which files the item as done and records it
- * on the card (the hub sends once per card, however many taps or devices). The card shows it sent once the hub says
- * so; taps while it is on its way do nothing. A draft with a blank to fill in is not sent.
- */
-export async function sendMessage(card: FeedItem, text: string, selectedSender?: string, clientId?: string) {
-  const itemId = card.ref;
-  const latest = () => st.feeds[card.conversation]?.find((i) => i.id === card.id) ?? card;
-  // Handled elsewhere (#5095): the hub would refuse it, so nothing goes out.
-  if (!itemId || st.busy[card.id] || cardSent(latest()) || cardFiled(latest()) || cardDismissed(latest())) return;
-  const blank = draftPlaceholder(text);
-  if (blank) throw new Error(t("lib-feed.draft_blank", { blank }));
-  set({ busy: { ...st.busy, [card.id]: true } });
-  try {
-    // the item is in the inbox of the card's conversation's manager (the one its page noted), else of the one manager
-    // whose list has that id (docs/assistant/managers.md "Clients"); none: the default's
-    const listed = getInbox().items.filter((it) => it.id === itemId);
-    const manager = conversationManager(card.conversation) ?? (listed.length === 1 ? listed[0].manager : undefined);
-    await api(`${itemPath(itemId)}/reply`, {
-      method: "POST",
-      json: {
-        text,
-        card: card.id,
-        ...(selectedSender ? { selected_sender: selectedSender } : {}),
-        ...(clientId ? { client_id: clientId } : {}),
-      },
-      headers: draftHeaders(card, manager),
-    });
-    // The hub's assistant_feed event brings the card as it recorded it; this draws it sent without waiting.
-    const now = latest();
-    if (!cardSent(now)) received([{ ...now, body: { ...now.body, sent_at: new Date().toISOString(), sent: text } }]);
-    return true;
-  } finally {
-    set({ busy: { ...st.busy, [card.id]: false } });
-  }
-}
-
-export function draftManager(card: FeedItem, fallback?: string): string {
+export function feedItemManager(card: FeedItem): string | undefined {
   return draftOwners.get(currentCard(card))
     ?? draftOwners.get(card)
     ?? conversationManager(card.conversation)
     ?? Object.values(getState().sessions).flat().find((s) => s.session_id === card.conversation)?.manager
-    ?? routedConversationManager(card.conversation)
-    ?? fallback
-    ?? defaultManager();
+    ?? routedConversationManager(card.conversation);
+}
+
+export function draftManager(card: FeedItem, fallback?: string): string {
+  return feedItemManager(card) ?? fallback ?? defaultManager();
 }
 
 export function draftHeaders(card: FeedItem, fallback?: string): Record<string, string> {
@@ -908,46 +971,15 @@ export function draftHeaders(card: FeedItem, fallback?: string): Record<string, 
   return { [MANAGER_HEADER]: draftManager(card, fallback) };
 }
 
-function applyDraftReceipt(card: FeedItem, beforeBody: string | undefined, item: FeedItem, owner: string) {
+export function markDraftSent(card: FeedItem, text: string) {
+  const latest = currentCard(card);
+  if (!cardSent(latest)) received([{ ...latest, body: { ...latest.body, sent_at: new Date().toISOString(), sent: text } }]);
+}
+
+export function applyDraftReceipt(card: FeedItem, beforeBody: string | undefined, item: FeedItem, owner: string) {
   if (JSON.stringify(currentCard(card).body) !== beforeBody) return;
   draftOwners.set(item, owner);
   received([item]);
-}
-
-/** Resolve only this draft on the hub. Send and dismiss share a synchronous admission guard. */
-export async function dismissMessage(card: FeedItem): Promise<string | undefined> {
-  const latest = st.feeds[card.conversation]?.find((it) => it.id === card.id) ?? card;
-  if (card.kind !== "message" || st.busy[card.id] || cardSent(latest) || cardFiled(latest) || cardDismissed(latest)) return;
-  const headers = draftHeaders(card);
-  const beforeBody = JSON.stringify(currentCard(card).body);
-  set({ busy: { ...st.busy, [card.id]: true } });
-  try {
-    const result = await api<{ item: FeedItem; dismissal_id: string }>(`/assistant/feed/${enc(card.id)}/dismiss`, {
-      method: "POST", json: { draft: field(card, "draft") ?? "" }, headers,
-    });
-    applyDraftReceipt(card, beforeBody, result.item, headers[MANAGER_HEADER]);
-    return result.dismissal_id;
-  } finally {
-    set({ busy: { ...st.busy, [card.id]: false } });
-  }
-}
-
-/** Undo names the dismissal receipt, so a newer draft or decision cannot be overwritten. */
-export async function undoDismissMessage(card: FeedItem, dismissalId: string): Promise<boolean> {
-  if (!dismissalId || st.busy[card.id]) return false;
-  const headers = draftHeaders(card);
-  const beforeBody = JSON.stringify(currentCard(card).body);
-  set({ busy: { ...st.busy, [card.id]: true } });
-  try {
-    const result = await api<{ item: FeedItem }>(`/assistant/feed/${enc(card.id)}/undo-dismiss`, {
-      method: "POST", json: { dismissal_id: dismissalId }, headers,
-    });
-    applyDraftReceipt(card, beforeBody, result.item, headers[MANAGER_HEADER]);
-    const now = currentCard(card);
-    return !cardDismissed(now) && !cardSent(now) && !cardFiled(now);
-  } finally {
-    set({ busy: { ...st.busy, [card.id]: false } });
-  }
 }
 
 export function later(itemId: string, deferred = true) {
@@ -1021,9 +1053,7 @@ export function loadedFrom(items: Item[]): number | undefined {
 
 /** The chat's lines with the feed among them (each item at the end of the exchange it happened in), each exchange's
  *  quick results after it, and a day line over the first line of each day. `from`: while older transcript pages are
- *  not loaded yet, the time of the oldest loaded item. The feed always holds the whole history, so its older items would
- *  stack on top of the newest page, with their day lines, and read as the conversation's start with its messages gone;
- *  they wait for the page that covers them. */
+ *  not loaded yet, the time of the oldest loaded item. Older feed items wait for the transcript page that covers them. */
 export function displayLines(lines: ChatLine[], all: FeedItem[], from?: number): DisplayLine[] {
   // the hand-offs the task cards take in are drawn there, not among the lines (#1542); how a task goes on is its row (#8237)
   const feed = drawnFeed(shownFeed(all)).filter((it) => from === undefined || !(Date.parse(it.at) < from));
@@ -1098,8 +1128,11 @@ export function isToday(iso: string, now = new Date()): boolean {
 
 onConversationDeleted((_mid, sid) => {
   const feeds = { ...st.feeds }, taskCards = { ...st.taskCards }, routes = { ...st.routes };
+  const beforeClearFeeds = { ...st.beforeClearFeeds };
   delete feeds[sid]; delete taskCards[sid]; delete routes[sid];
+  delete beforeClearFeeds[sid]; clearFloors.delete(sid);
+  feedReads.delete(sid);
   again.delete(sid); todayAsked.delete(sid);
   const plans = Object.fromEntries(Object.entries(st.plans).filter(([, plan]) => plan.conversation !== sid));
-  set({ feeds, taskCards, routes, plans });
+  set({ feeds, beforeClearFeeds, taskCards, routes, plans });
 });

@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_tools_prompts
+
 package assistant
 
 // Golden tests for the prompts the assistant writes (docs/assistant/prompts.md), compared byte for byte with
@@ -9,7 +11,6 @@ package assistant
 
 import (
 	"context"
-	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -17,37 +18,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/prompts"
 )
-
-func golden(t *testing.T, name, got string) {
-	t.Helper()
-	path := filepath.Join("testdata", "prompts", name+".golden")
-	if os.Getenv("UPDATE_GOLDEN") != "" {
-		if err := writeGolden(path, got); err != nil {
-			t.Fatal(err)
-		}
-		return
-	}
-	want, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatalf("%s: %v (UPDATE_GOLDEN=1 writes it)", name, err)
-	}
-	if got != string(want) {
-		t.Errorf("%s differs from %s\n--- got ---\n%s\n--- want ---\n%s", name, path, got, want)
-	}
-}
-
-// writeGolden does not let a narrowly selected partition's incomplete render erase a real fixture (#12482).
-func writeGolden(path, got string) error {
-	if got == "" {
-		if old, err := os.ReadFile(path); err == nil && len(old) > 0 {
-			return fmt.Errorf("%s: refusing to replace a nonempty golden with an empty render", path)
-		}
-	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return err
-	}
-	return os.WriteFile(path, []byte(got), 0o644)
-}
 
 func TestGoldenUpdateKeepsARealFixtureOnAnIncompleteRender(t *testing.T) {
 	t.Chdir(t.TempDir())
@@ -81,7 +51,7 @@ func TestGoldenSessionTitle(t *testing.T) {
 	f.replies = []string{"改个名字", "修复 | 搜索框和顶栏重叠"}
 	s := newTestService(t, f)
 	started := time.Date(2026, 11, 1, 2, 0, 0, 0, time.UTC)
-	if got, _ := s.makeTitle(context.Background(), started, "搜索的时候搜索框和顶栏叠在一起了", "是两个组件一起用导致的。", ""); got != "1101 | 修复 | 搜索框和顶栏重叠" {
+	if got, _, _ := s.makeTitle(context.Background(), started, titleInputForTest("搜索的时候搜索框和顶栏叠在一起了", "是两个组件一起用导致的。", "")); got != "1101 | 修复 | 搜索框和顶栏重叠" {
 		t.Fatalf("%q", got)
 	}
 	c := f.modelCalls()
@@ -100,7 +70,7 @@ func TestGoldenSessionTitleHinted(t *testing.T) {
 	f.replies = []string{"探索 | 连通性测试"}
 	s := newTestService(t, f)
 	started := time.Date(2026, 11, 1, 2, 0, 0, 0, time.UTC)
-	if got, _ := s.makeTitle(context.Background(), started, "ping", "连通正常，已经在群里回复了。", "/agent · 示例群 · ping"); got != "1101 | 探索 | 连通性测试" {
+	if got, _, _ := s.makeTitle(context.Background(), started, titleInputForTest("ping", "连通正常，已经在群里回复了。", "/agent · 示例群 · ping")); got != "1101 | 探索 | 连通性测试" {
 		t.Fatalf("%q", got)
 	}
 	golden(t, "session_title.user_hinted", f.modelCalls()[0].User)
@@ -148,6 +118,9 @@ func TestGoldenTaskPrompt(t *testing.T) {
 		{"interval_inbox_worthy", Task{Title: "价格监控", Prompt: "看看我关注的商品有没有降价", Repeat: repeatInterval, EveryMinutes: 30, Push: pushAsked, Inbox: inboxWorthy}, 0, false, false, false},
 		{"daily_inbox_every", Task{Title: "早报", Prompt: "给我今天的早报", Repeat: repeatDaily, Time: "09:00", Inbox: inboxEvery}, 0, false, false, false},
 		{"daily_continued_push_asked", Task{Title: "日报", Prompt: "有要紧的事才告诉我", Repeat: repeatDaily, Push: pushAsked}, 0, false, true, true},
+		// A run that may end as nothing to report (#20495): told when, and for an asked task instead of "say a short line".
+		{"interval_quiet", Task{Title: "看 CI", Prompt: "看看 main 的 CI，只在失败时告诉我", Repeat: repeatInterval, EveryMinutes: 30, quietOK: true}, 0, false, false, true},
+		{"interval_push_asked_quiet", Task{Title: "新邮件", Prompt: "看看邮箱有没有新邮件，有就告诉我", Repeat: repeatInterval, EveryMinutes: 5, Push: pushAsked, quietOK: true}, 0, false, false, false},
 	} {
 		golden(t, "task_prompt."+c.name, taskPrompt(c.task, due, due.Add(c.late), loc, c.manual, c.kb, c.continued))
 	}

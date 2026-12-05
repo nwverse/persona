@@ -98,6 +98,10 @@ func (d *Devices) Request(ctx context.Context, method string, params json.RawMes
 			addr, version, err := d.PairConnector(ctx, p)
 			return devicewire.PairConnectorReply{Address: addr, Version: version}, err
 		})
+	case devicewire.MethodSSHProbe:
+		return handleDeviceRequest(devicewire.SSHProbeMethod, decode, func(p devicewire.SSHProbeRequest) (devicewire.SSHProbeReply, error) {
+			return devicewire.SSHProbeReply{Outcome: probeSSH(ctx, p, runSSHProbe)}, nil
+		})
 	}
 	return nil, false, nil
 }
@@ -180,6 +184,18 @@ func (d *Devices) hubConnected(ctx context.Context, m *Machine, at time.Time) (r
 	return &out, false
 }
 
+func (m *Machine) configureConnectedNode(ctx context.Context, peer *rpc.Peer, at time.Time, initial bool) bool {
+	reply, theirs := m.d.hubConnected(ctx, m, at)
+	switch {
+	case theirs:
+		return m.configureNode(ctx, peer, nil, false) == nil
+	case initial || reply != nil:
+		return m.configureNode(ctx, peer, m.d.withOwn(ctx, m.cfg.ID, reply), true) == nil
+	default:
+		return false
+	}
+}
+
 // withOwn adds the manager's own part of a connection (Options.Own) to the hub's reply (nil: the hub is not there).
 func (d *Devices) withOwn(ctx context.Context, machine string, hub *devicewire.ConnectedReply) *devicewire.ConnectedReply {
 	if d.opts.Own == nil {
@@ -224,9 +240,7 @@ func (d *Devices) rehook(ctx context.Context) {
 					return
 				}
 			}
-			if reply, _ := d.hubConnected(ctx, m, at); reply != nil {
-				m.configureNode(ctx, peer, d.withOwn(ctx, m.cfg.ID, reply), true)
-			}
+			m.configureConnectedNode(ctx, peer, at, false)
 		}()
 	}
 }
@@ -293,6 +307,7 @@ func (d *Devices) Handler(next http.Handler) http.Handler {
 		writeJSON(w, map[string]any{"ok": true})
 	})
 	route("GET /api/v1/machines/{mid}/codex/{sid}/takeover", d.prepareCodexTakeover)
+	route("GET /api/v1/machines/{mid}/claude/{sid}/takeover", claudeTakeover.prepare)
 	route("GET /api/v1/sessions/{mid}/{sid}/skills", d.getSessionSkills)
 	route("GET /api/v1/sessions/{mid}/{sid}/mode-changes", d.getModeChanges)
 	route("POST /api/v1/sessions/{mid}/{sid}/start/continue", d.postStartContinue)
@@ -303,6 +318,7 @@ func (d *Devices) Handler(next http.Handler) http.Handler {
 	route(devicewire.HeldStartRetryRoute, d.postHeldStartRetry)
 	route(devicewire.HeldStartDeleteRoute, d.deleteHeldStart)
 	route("POST /api/v1/machines/{mid}/codex/{sid}/takeover", d.commitCodexTakeover)
+	route("POST /api/v1/machines/{mid}/claude/{sid}/takeover", claudeTakeover.commit)
 	route("PUT /api/v1/machines/{mid}/engine", d.putEngine)
 	route("GET /api/v1/machines/{mid}/herdr", d.getHerdr)
 	route("PUT /api/v1/machines/{mid}/herdr", d.putHerdr)

@@ -1,7 +1,18 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { performance } from 'node:perf_hooks'
-import { boundedOption, waitForColdStart } from '../lib/start-gate.js'
+import {
+  boundedOption,
+  createColdStartGate,
+  estimateSharedAcpCpuMax,
+  estimateSharedAcpMax,
+  readCpuCores,
+  readAvailableMemoryBytes,
+  resolveSharedAcpMax,
+  waitForColdStart,
+} from '../lib/start-gate.js'
+
+const GiB = 1024 * 1024 * 1024
 
 test('configuration preserves defaults and bounds memory and wait overrides', () => {
   assert.equal(boundedOption(undefined, 25 * 60000, 86400000), 1500000)
@@ -11,6 +22,76 @@ test('configuration preserves defaults and bounds memory and wait overrides', ()
   assert.equal(boundedOption('0', 4, 64), 0)
   assert.equal(boundedOption('999', 4, 64), 64)
   assert.equal(boundedOption('999999', 12000, 15000), 15000)
+})
+
+test('estimateSharedAcpMax scales with available memory, clamps to 1..64, and falls back to 4', () => {
+  assert.equal(estimateSharedAcpMax(NaN), 4)
+  assert.equal(estimateSharedAcpMax(0), 4)
+  assert.equal(estimateSharedAcpMax(-100), 4)
+  assert.equal(estimateSharedAcpMax(512 * 1024 * 1024), 1)
+  assert.equal(estimateSharedAcpMax(2 * GiB), 1)
+  assert.equal(estimateSharedAcpMax(8 * GiB), 4)
+  assert.equal(estimateSharedAcpMax(16 * GiB), 8)
+  assert.equal(estimateSharedAcpMax(64 * GiB), 32)
+  assert.equal(estimateSharedAcpMax(256 * GiB), 64)
+})
+
+test('readAvailableMemoryBytes honors Linux MemAvailable, cgroup v2/v1 caps, Windows freemem, and macOS totalmem', () => {
+  const meminfo = (availKiB) => `MemTotal:       67108864 kB\nMemFree:        1048576 kB\nMemAvailable:   ${availKiB} kB\n`
+  const fakeRead = (files) => (path) => {
+    if (Object.hasOwn(files, path)) return files[path]
+    throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' })
+  }
+  assert.equal(
+    readAvailableMemoryBytes({
+      platform: 'linux',
+      readFileSync: fakeRead({ '/proc/meminfo': meminfo(32 * 1024 * 1024) }),
+      totalmem: () => 64 * GiB,
+    }),
+    32 * GiB,
+  )
+  assert.equal(
+    readAvailableMemoryBytes({
+      platform: 'linux',
+      readFileSync: fakeRead({
+        '/proc/meminfo': meminfo(32 * 1024 * 1024),
+        '/sys/fs/cgroup/memory.max': String(12 * GiB),
+        '/sys/fs/cgroup/memory.current': String(2 * GiB),
+      }),
+      totalmem: () => 64 * GiB,
+    }),
+    10 * GiB,
+  )
+  assert.equal(
+    readAvailableMemoryBytes({
+      platform: 'linux',
+      readFileSync: fakeRead({
+        '/proc/meminfo': meminfo(32 * 1024 * 1024),
+        '/sys/fs/cgroup/memory/memory.limit_in_bytes': String(16 * GiB),
+        '/sys/fs/cgroup/memory/memory.usage_in_bytes': String(4 * GiB),
+      }),
+      totalmem: () => 64 * GiB,
+    }),
+    12 * GiB,
+  )
+  assert.equal(
+    readAvailableMemoryBytes({ platform: 'win32', freemem: () => 24 * GiB, totalmem: () => 64 * GiB }),
+    24 * GiB,
+  )
+  assert.equal(
+    readAvailableMemoryBytes({ platform: 'darwin', freemem: () => 512 * 1024 * 1024, totalmem: () => 32 * GiB }),
+    32 * GiB,
+  )
+})
+
+test('resolveSharedAcpMax prioritizes explicit option and env override over memory estimation while clamping 1..64', () => {
+  assert.deepEqual(resolveSharedAcpMax({ availableBytes: 64 * GiB, cores: 32 }), { limit: 32, source: 'memory', availableBytes: 64 * GiB, cores: 32 })
+  assert.deepEqual(resolveSharedAcpMax({ env: '12', availableBytes: 64 * GiB, cores: 2 }), { limit: 12, source: 'env', availableBytes: NaN, cores: NaN })
+  assert.deepEqual(resolveSharedAcpMax({ option: 6, env: '12', availableBytes: 64 * GiB, cores: 1 }), { limit: 6, source: 'option', availableBytes: NaN, cores: NaN })
+  assert.deepEqual(resolveSharedAcpMax({ env: '0', availableBytes: 64 * GiB }), { limit: 1, source: 'env', availableBytes: NaN, cores: NaN })
+  assert.deepEqual(resolveSharedAcpMax({ env: '999', availableBytes: 64 * GiB, cores: 1 }), { limit: 64, source: 'env', availableBytes: NaN, cores: NaN })
+  assert.deepEqual(resolveSharedAcpMax({ env: 'invalid', availableBytes: 16 * GiB, cores: 8 }), { limit: 8, source: 'memory', availableBytes: 16 * GiB, cores: 8 })
+  assert.deepEqual(resolveSharedAcpMax({ availableBytes: NaN, cores: NaN }), { limit: 4, source: 'fallback', availableBytes: NaN, cores: NaN })
 })
 
 test('deadline clamps the last poll instead of adding another full polling interval', async () => {
@@ -26,4 +107,59 @@ test('an idle directory starts immediately and has no wait log', async () => {
   const logs = []
   await waitForColdStart({ busy: () => false, signal: new AbortController().signal, log: m => logs.push(m) })
   assert.deepEqual(logs, [])
+})
+
+test('cold-start gate skips repeated full-window waits during sustained activity and resets once idle', async () => {
+  const gate = createColdStartGate({ cooldownMs: 5_000 })
+  const logs = []
+  let busy = true
+
+  const firstStart = performance.now()
+  const firstOutcome = await gate.wait({ busy: () => busy, signal: new AbortController().signal, maxMs: 60, pollMs: 15, log: (m) => logs.push(m) })
+  assert.equal(firstOutcome, 'timeout')
+  assert.ok(performance.now() - firstStart >= 55)
+
+  const secondStart = performance.now()
+  const secondOutcome = await gate.wait({ busy: () => busy, signal: new AbortController().signal, maxMs: 200, pollMs: 15, log: (m) => logs.push(m) })
+  assert.equal(secondOutcome, 'skipped_sustained')
+  assert.ok(performance.now() - secondStart < 40, 'second start burned courtesy window during sustained busy')
+  assert.match(logs.at(-1), /skipped_sustained/)
+
+  // Once work settles idle, the gate resets and honors the courtesy window again.
+  busy = false
+  assert.equal(await gate.wait({ busy: () => busy, signal: new AbortController().signal, maxMs: 60, pollMs: 15 }), 'idle')
+  busy = true
+  const afterIdleStart = performance.now()
+  assert.equal(await gate.wait({ busy: () => busy, signal: new AbortController().signal, maxMs: 60, pollMs: 15 }), 'timeout')
+  assert.ok(performance.now() - afterIdleStart >= 55)
+})
+
+test('the default shared cap is the smaller of the memory and CPU estimates; PERSONA_AGY_SHARED_MAX still overrides both (#23413)', () => {
+  assert.equal(estimateSharedAcpCpuMax(NaN), NaN)
+  assert.equal(estimateSharedAcpCpuMax(0), NaN)
+  assert.equal(estimateSharedAcpCpuMax(1), 2)
+  assert.equal(estimateSharedAcpCpuMax(2), 4)
+  assert.equal(estimateSharedAcpCpuMax(8.9), 16)
+  assert.equal(estimateSharedAcpCpuMax(64), 64)
+  // 64 GiB on 2 cores: memory alone says 32, the CPU says 4.
+  assert.deepEqual(resolveSharedAcpMax({ availableBytes: 64 * GiB, cores: 2 }), { limit: 4, source: 'cpu', availableBytes: 64 * GiB, cores: 2 })
+  // 8 GiB on 16 cores: memory (4) is the tighter bound.
+  assert.deepEqual(resolveSharedAcpMax({ availableBytes: 8 * GiB, cores: 16 }), { limit: 4, source: 'memory', availableBytes: 8 * GiB, cores: 16 })
+  // Unknown memory on one core: the CPU narrows the fallback of 4.
+  assert.deepEqual(resolveSharedAcpMax({ availableBytes: NaN, cores: 1 }), { limit: 2, source: 'cpu', availableBytes: NaN, cores: 1 })
+  // Unknown cores never narrow anything.
+  assert.deepEqual(resolveSharedAcpMax({ availableBytes: 64 * GiB, readCores: () => NaN }), { limit: 32, source: 'memory', availableBytes: 64 * GiB, cores: NaN })
+  // An explicit cap is kept even above the CPU estimate.
+  assert.deepEqual(resolveSharedAcpMax({ env: '20', availableBytes: 64 * GiB, cores: 2 }), { limit: 20, source: 'env', availableBytes: NaN, cores: NaN })
+})
+
+test('readCpuCores takes the scheduler parallelism and a cgroup v2 CPU quota', () => {
+  const quota = text => (path) => { if (path === '/sys/fs/cgroup/cpu.max') return text; throw new Error('ENOENT') }
+  assert.equal(readCpuCores({ platform: 'linux', availableParallelism: () => 16, readFileSync: quota('max 100000') }), 16)
+  assert.equal(readCpuCores({ platform: 'linux', availableParallelism: () => 16, readFileSync: quota('250000 100000') }), 3)
+  assert.equal(readCpuCores({ platform: 'linux', availableParallelism: () => 2, readFileSync: quota('800000 100000') }), 2)
+  assert.equal(readCpuCores({ platform: 'linux', availableParallelism: () => 8, readFileSync: quota('garbage') }), 8)
+  assert.equal(readCpuCores({ platform: 'darwin', availableParallelism: () => 10, readFileSync: quota('100000 100000') }), 10)
+  assert.equal(readCpuCores({ platform: 'win32', availableParallelism: () => { throw new Error('x') }, cpus: () => [1, 2, 3] }), 3)
+  assert.ok(Number.isNaN(readCpuCores({ platform: 'win32', availableParallelism: () => 0, cpus: () => [] })))
 })

@@ -395,10 +395,11 @@ func TestMeetingOlderStateAndRouteValidation(t *testing.T) {
 		t.Errorf("older review with deleted booked to-do: err = %v, want %v", err, errMeetingNotReady)
 	}
 
-	// document and skip reject non-empty at.
+	// document, skip and call reject non-empty at.
 	for _, bad := range []assistantwire.WeeklyReviewMeetingPick{
 		{Choice: assistantwire.WeeklyReviewMeetingChoiceSkip, At: "2026-12-05T10:00:00+08:00"},
 		{Choice: assistantwire.WeeklyReviewMeetingChoiceDocument, At: "not-a-time"},
+		{Choice: assistantwire.WeeklyReviewMeetingChoiceCall, At: "2026-12-05T10:00:00+08:00"},
 	} {
 		if _, err := s.pick(ctx, "2026-W49", bad); err != errPickInvalid {
 			t.Errorf("pick(%+v): err = %v, want %v", bad, err, errPickInvalid)

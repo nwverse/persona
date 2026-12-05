@@ -535,6 +535,13 @@ private struct HomeTodayWidget: View {
     }
 }
 
+private extension HomeSnapshot.Event {
+    /// Clamps malformed timestamps so formatting `start..<end` never traps (`EXC_BREAKPOINT`).
+    var clampedInterval: Range<Date> {
+        Date(timeIntervalSince1970: start)..<Date(timeIntervalSince1970: max(start, end))
+    }
+}
+
 /// An event: the coral bar, its title, its time.
 private struct HomeEventView: View {
     var event: HomeSnapshot.Event
@@ -549,7 +556,7 @@ private struct HomeEventView: View {
                     if event.allDay {
                         Text("All Day [Home Widgets]")
                     } else {
-                        Text(Date(timeIntervalSince1970: event.start)..<Date(timeIntervalSince1970: max(event.start, event.end)), format: .interval.hour().minute())
+                        Text(event.clampedInterval, format: .interval.hour().minute())
                     }
                 }
                 .font(HomeWidgetTokens.caption).lineLimit(1).homeInk(.secondary)
@@ -586,14 +593,14 @@ private struct HomeDayTimeline: View {
                     .offset(y: CGFloat(h - firstHour) * perHour - HomeWidgetTokens.gap)
                 }
                 ForEach(c.events.filter { !$0.allDay }, id: \.self) { e in
-                    let top = max(0, y(e.start)), bottom = min(geo.size.height, y(e.end))
+                    let top = max(0, y(e.start)), bottom = min(geo.size.height, y(max(e.start, e.end)))
                     // Tall enough for two lines: its title and its time; shorter (under about an hour): its title alone,
                     // on one line, never past the block (the block is at least that line tall).
                     let long = bottom - top >= HomeWidgetTokens.timelineLine * 2
                     VStack(alignment: .leading, spacing: 0) {
                         Text(verbatim: e.title).font(HomeWidgetTokens.captionStrong).lineLimit(1)
                         if long {
-                            Text(Date(timeIntervalSince1970: e.start)..<Date(timeIntervalSince1970: e.end), format: .interval.hour().minute())
+                            Text(e.clampedInterval, format: .interval.hour().minute())
                                 .font(HomeWidgetTokens.caption).lineLimit(1).opacity(0.8)
                         }
                     }

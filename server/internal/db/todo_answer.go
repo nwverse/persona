@@ -39,6 +39,9 @@ func (d *DB) CommitTodoAnswer(ctx context.Context, id string, decisions []TodoDe
 	var row *TodoRow
 	var inserted []TodoDecisionRow
 	err := d.Transaction(ctx, func(tx pgx.Tx) error {
+		if err := d.checkWriterLeaseTx(ctx, tx, d.writerLease.Load()); err != nil {
+			return err
+		}
 		var cur TodoRow
 		err := tx.QueryRow(ctx, `SELECT `+todoColumns+` FROM todos WHERE id = $1 FOR UPDATE`, id).Scan(todoDest(&cur)...)
 		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
@@ -63,7 +66,7 @@ func (d *DB) CommitTodoAnswer(ctx context.Context, id string, decisions []TodoDe
 			}
 			done := true
 			TodoEdit{Done: &done}.Apply(&cur, at)
-			if err := writeTodoDoneEdit(ctx, tx, &cur, true, false, d.todoState); err != nil {
+			if err := writeTodoDoneEdit(ctx, tx, &cur, true, false, d.todoState, nil); err != nil {
 				return err
 			}
 			row = &cur

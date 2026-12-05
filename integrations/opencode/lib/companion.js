@@ -1083,25 +1083,28 @@ export function createOpencodeCompanion(options = {}) {
     const allowAlways = pickOption(options, 'allow_always') ?? allowOnce
     const rejectOnce = pickOption(options, 'reject_once') ?? pickOption(options, 'reject_always')
     const card = acpPermissionCard(params)
-    const rawInput = params?.toolCall?.rawInput && typeof params.toolCall.rawInput === 'object' ? params.toolCall.rawInput : {}
-    const rawCommand = typeof rawInput.command === 'string'
-      ? rawInput.command
-      : (typeof rawInput.cmd === 'string'
-        ? rawInput.cmd
-        : (typeof card.tool_input?.command === 'string' ? card.tool_input.command : ''))
-    const isShell = card.raw_name === 'bash' || card.raw_name === 'shell'
+    const rawInput = params?.toolCall?.rawInput && typeof params.toolCall.rawInput === 'object' && !Array.isArray(params.toolCall.rawInput)
+      ? params.toolCall.rawInput
+      : {}
+    const shellCommands = []
+    for (const candidate of [rawInput.command, rawInput.cmd, card.tool_input?.command, card.tool_input?.cmd]) {
+      if (typeof candidate === 'string' && candidate.trim()) shellCommands.push(candidate)
+    }
+    const toolKind = String(params?.toolCall?.kind ?? '').trim().toLowerCase()
+    const isShell = card.raw_name === 'bash' || card.raw_name === 'shell' || toolKind === 'execute' || shellCommands.length > 0
 
     // 1. Assistant command gates are never auto-approved, even in bypassPermissions.
-    // Match against the full, unclipped raw command and fail closed if gate rules could not be loaded.
+    // Match against all unclipped command fields and fail closed if gate rules or command text are unavailable.
     if (s.assistant && isShell) {
       if (!gateShellRulesReady) await refreshGateRules()
-      const gate = matchShellGate(rawCommand, gateShellRules)
-      if (gate) {
-        return rejectOnce
-          ? { outcome: { outcome: 'selected', optionId: rejectOnce.optionId } }
-          : { outcome: { outcome: 'cancelled' } }
+      for (const cmd of shellCommands) {
+        if (matchShellGate(cmd, gateShellRules)) {
+          return rejectOnce
+            ? { outcome: { outcome: 'selected', optionId: rejectOnce.optionId } }
+            : { outcome: { outcome: 'cancelled' } }
+        }
       }
-      if (!gateShellRulesReady || !rt.hubConnected) {
+      if (!gateShellRulesReady || !rt.hubConnected || shellCommands.length === 0) {
         return rejectOnce
           ? { outcome: { outcome: 'selected', optionId: rejectOnce.optionId } }
           : { outcome: { outcome: 'cancelled' } }
@@ -1109,7 +1112,7 @@ export function createOpencodeCompanion(options = {}) {
     }
 
     // 2. Plan mode rejects writes and shell execution.
-    if (s.mode === 'plan' && ['write', 'edit', 'bash', 'shell'].includes(card.raw_name)) {
+    if (s.mode === 'plan' && (isShell || card.raw_name === 'write' || card.raw_name === 'edit')) {
       return rejectOnce
         ? { outcome: { outcome: 'selected', optionId: rejectOnce.optionId } }
         : { outcome: { outcome: 'cancelled' } }

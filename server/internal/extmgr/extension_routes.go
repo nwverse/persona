@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/extension"
+	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
@@ -20,16 +21,22 @@ import (
 // ExtensionDetail is one plugin with its form, settings and permissions (GET /api/v1/plugins/{id}/-/).
 type ExtensionDetail struct {
 	ExtensionView
-	Publisher       string                     `json:"publisher,omitempty"`
-	Homepage        string                     `json:"homepage,omitempty"`
-	Origin          string                     `json:"origin,omitempty"`
-	PreviousVersion string                     `json:"previous_version,omitempty"`
-	ReadOnly        bool                       `json:"read_only,omitempty"` // hub.json's: changed there only
-	Form            *extension.Schema          `json:"form,omitempty"`
-	Config          json.RawMessage            `json:"config,omitempty"`
-	Revision        string                     `json:"revision,omitempty"`
-	Secrets         []ExtensionSecretView      `json:"secrets,omitempty"`
-	Permissions     []extension.PermissionLine `json:"permissions"`
+	Publisher       string `json:"publisher,omitempty"`
+	Homepage        string `json:"homepage,omitempty"`
+	Origin          string `json:"origin,omitempty"`
+	PreviousVersion string `json:"previous_version,omitempty"`
+	// Rollback is the server-computed Roll back affordance, using the same acceptance as
+	// POST …/rollback (extension.Registry.RollbackTargetFor). It is always present on a detail;
+	// Available false means no rollback is accepted right now. Version names what rollback restores
+	// (the previous package version, or the yielded compiled-in built-in's version with Target
+	// "builtin"). Additive: older clients ignore the object and keep using previous_version.
+	Rollback    extwire.RollbackView       `json:"rollback"`
+	ReadOnly    bool                       `json:"read_only,omitempty"` // hub.json's: changed there only
+	Form        *extension.Schema          `json:"form,omitempty"`
+	Config      json.RawMessage            `json:"config,omitempty"`
+	Revision    string                     `json:"revision,omitempty"`
+	Secrets     []ExtensionSecretView      `json:"secrets,omitempty"`
+	Permissions []extension.PermissionLine `json:"permissions"`
 	// UI are the pages it draws, opened from its settings (plugin_page, and nav_page also on the main navigation;
 	// POST /api/v1/plugins/{id}/-/ui/{ui}).
 	UI []UIPlace `json:"ui,omitempty"`
@@ -60,6 +67,13 @@ type ExtensionDetail struct {
 	// keeps it): for the master token over loopback and the admin UI only, never a device; none for one installed from
 	// remote:, one from hub.json or manager.json, or one with no program on the manager.
 	DataDir string `json:"data_dir,omitempty"`
+	// Schedules are the owner-facing Automatic runs rows for every job of the extension's FULL manifest (#13402,
+	// design section 8), in manifest order including jobs switched off: each carries the translated title, the typed
+	// rule with the server-worded rule_text, the server-computed state (on/off/held), next_run while on and the
+	// newest last_run with localized status_text. Omitted when the manifest declares no scheduled jobs. The
+	// per-job switch is the existing contributions switch (Contributions above, point `schedules`); clients only
+	// draw these typed values.
+	Schedules []extwire.ExtensionScheduleView `json:"schedules,omitempty"`
 }
 
 // ExtensionSecretView is a declared secret and whether it has a value (never the value).
@@ -78,13 +92,24 @@ type ExtensionSecretView struct {
 	Reference *SecretReferenceView `json:"reference,omitempty"`
 }
 
+func (ps *extensions) detailSnapshot(ctx context.Context, id string) (ExtensionDetail, bool) {
+	p := ps.reg.Snapshot(id)
+	if p == nil {
+		return ExtensionDetail{}, false
+	}
+	return ps.detail(ctx, p), true
+}
+
 // switched is the detail a switch answers, with what did not follow it (switchExtension).
-func (ps *extensions) switched(ctx context.Context, id string, warnings []string) ExtensionDetail {
-	d := ps.detail(ctx, ps.reg.Snapshot(id))
+func (ps *extensions) switched(ctx context.Context, id string, warnings []string) (ExtensionDetail, bool) {
+	d, ok := ps.detailSnapshot(ctx, id)
+	if !ok {
+		return ExtensionDetail{}, false
+	}
 	if len(warnings) > 0 {
 		d.Warnings = append(slices.Clone(d.Warnings), warnings...)
 	}
-	return d
+	return d, true
 }
 
 func entryNetworkForm(form *extension.Schema, m *extension.Manifest) *extension.Schema {
@@ -124,6 +149,17 @@ func (ps *extensions) detail(ctx context.Context, p *extension.Extension) Extens
 	d := ExtensionDetail{ExtensionView: ps.view(ctx, p), Publisher: m.Publisher, Homepage: m.Homepage, Origin: p.Record.Origin,
 		PreviousVersion: p.Record.PreviousVersion, ReadOnly: p.ReadOnly(), Form: form, Permissions: extension.ExplainWith(l, m, ps.reg.Config(p)),
 		Contributions: ps.contributionViews(p), Depends: ps.reg.DependenciesContext(ctx, m), ExtensionPack: m.ExtensionPack}
+	// The Automatic runs rows are server-decided values in the request language; nil when the manifest has no jobs,
+	// so the field is omitted from the answer.
+	d.Schedules = ps.scheduleViews(ctx, p, l)
+	if version, builtin, ok := ps.reg.RollbackTargetFor(p); ok {
+		d.Rollback = extwire.RollbackView{Available: true, Version: version}
+		if builtin {
+			d.Rollback.Target = "builtin"
+		} else {
+			d.Rollback.Target = "previous"
+		}
+	}
 	if m.IsPack() {
 		d.PackMembersFollow = true
 		if cur := ps.reg.Snapshot(p.Record.ID); cur != nil {
@@ -145,7 +181,7 @@ func (ps *extensions) detail(ctx context.Context, p *extension.Extension) Extens
 		d.NodeMachines = m.Node.Machines
 		d.Form = nodeConfirmForm(l, form, m, d.Name)
 	}
-	for _, u := range ps.localizeUI(l, ps.uiPlaces("", "")) {
+	for _, u := range ps.localizeUI(l, ps.uiPlaces("", "", extwire.UIPlatform(principalOf(ctx).Client))) {
 		if u.Extension == p.Record.ID && extension.FullPage(u.Placement) {
 			d.UI = append(d.UI, u)
 		}
@@ -309,7 +345,7 @@ func (h *Manager) extensionRoutes(api *http.ServeMux) {
 			}
 			var p *extension.Extension
 			if ps() != nil {
-				p = ps().reg.Get(r.PathValue("id"))
+				p = ps().reg.Snapshot(r.PathValue("id"))
 			}
 			if p == nil {
 				writeExtensionResponseError(w, r, http.StatusNotFound, "not_found", errNoExtension)
@@ -370,14 +406,24 @@ func (h *Manager) extensionRoutes(api *http.ServeMux) {
 		if !ok {
 			return
 		}
-		writeExtensionJSON(w, r, detailOut(r, ps().switched(r.Context(), p.Record.ID, warnings)))
+		d, ok := ps().switched(r.Context(), p.Record.ID, warnings)
+		if !ok {
+			writeExtensionResponseError(w, r, http.StatusNotFound, "not_found", errNoExtension)
+			return
+		}
+		writeExtensionJSON(w, r, detailOut(r, d))
 	}))
 	api.HandleFunc("POST /api/v1/extensions/{id}/-/restart", full(func(w http.ResponseWriter, r *http.Request, p *extension.Extension) {
 		if err := ps().restart(r.Context(), p, actor(r)); err != nil {
 			writeExtensionResponseError(w, r, http.StatusConflict, "disabled", err)
 			return
 		}
-		writeExtensionJSON(w, r, detailOut(r, ps().detail(r.Context(), ps().reg.Snapshot(p.Record.ID))))
+		d, ok := ps().detailSnapshot(r.Context(), p.Record.ID)
+		if !ok {
+			writeExtensionResponseError(w, r, http.StatusNotFound, "not_found", errNoExtension)
+			return
+		}
+		writeExtensionJSON(w, r, detailOut(r, d))
 	}))
 	api.HandleFunc("PUT /api/v1/extensions/{id}/-/config", full(func(w http.ResponseWriter, r *http.Request, p *extension.Extension) {
 		var in struct {
@@ -388,12 +434,8 @@ func (h *Manager) extensionRoutes(api *http.ServeMux) {
 			return
 		}
 		reg := ps().reg
-		var revision string
-		if in.ExpectedRevision == nil {
-			// Older clients omit the draft revision during the rollout. Use the current revision to guard
-			// against changes while this request is checked and saved.
-			_, revision = reg.ConfigSnapshot(p)
-		} else if err := json.Unmarshal(in.ExpectedRevision, &revision); err != nil {
+		revision, err := extensionConfigExpectedRevision(reg, p, in.ExpectedRevision)
+		if err != nil {
 			writeExtensionResponseError(w, r, http.StatusBadRequest, "bad_request", err)
 			return
 		}
@@ -467,6 +509,9 @@ func (h *Manager) extensionRoutes(api *http.ServeMux) {
 			writeExtensionResponseError(w, r, http.StatusNotFound, "not_found", errNoExtension)
 			return
 		}
+		if p.Full != nil && len(p.Full.Items(codeIntelPoint)) > 0 {
+			h.codeIntelChanged() // the computers it runs on may have changed
+		}
 		d := ps().detail(r.Context(), p)
 		if len(cleared) > 0 {
 			d.SecretsCleared = cleared
@@ -508,7 +553,12 @@ func (h *Manager) extensionRoutes(api *http.ServeMux) {
 			writeExtensionResponseError(w, r, http.StatusBadRequest, code, err)
 			return
 		}
-		writeExtensionJSON(w, r, detailOut(r, ps().detail(r.Context(), ps().reg.Get(p.Record.ID))))
+		d, ok := ps().detailSnapshot(r.Context(), p.Record.ID)
+		if !ok {
+			writeExtensionResponseError(w, r, http.StatusNotFound, "not_found", errNoExtension)
+			return
+		}
+		writeExtensionJSON(w, r, detailOut(r, d))
 	}))
 	// An Always rule of a hand-off of the provider's values (secret_handoff_rules.go): removed, the next hand-off asks.
 	api.HandleFunc("DELETE /api/v1/extensions/{id}/-/handoff-rules/{rule}", full(func(w http.ResponseWriter, r *http.Request, p *extension.Extension) {
@@ -522,14 +572,24 @@ func (h *Manager) extensionRoutes(api *http.ServeMux) {
 			return
 		}
 		h.logf("plugin %s: hand-off rule %s removed by %s", p.Record.ID, r.PathValue("rule"), actor(r)) // a rule's id: hex
-		writeExtensionJSON(w, r, detailOut(r, ps().detail(r.Context(), ps().reg.Get(p.Record.ID))))
+		d, ok := ps().detailSnapshot(r.Context(), p.Record.ID)
+		if !ok {
+			writeExtensionResponseError(w, r, http.StatusNotFound, "not_found", errNoExtension)
+			return
+		}
+		writeExtensionJSON(w, r, detailOut(r, d))
 	}))
 	api.HandleFunc("DELETE /api/v1/extensions/{id}/-/secrets/{name}", full(func(w http.ResponseWriter, r *http.Request, p *extension.Extension) {
 		if err := ps().reg.DeleteSecret(r.Context(), p.Record.ID, r.PathValue("name"), actor(r)); err != nil {
 			writeExtensionResponseError(w, r, http.StatusBadRequest, "invalid_secret", err)
 			return
 		}
-		writeExtensionJSON(w, r, detailOut(r, ps().detail(r.Context(), ps().reg.Get(p.Record.ID))))
+		d, ok := ps().detailSnapshot(r.Context(), p.Record.ID)
+		if !ok {
+			writeExtensionResponseError(w, r, http.StatusNotFound, "not_found", errNoExtension)
+			return
+		}
+		writeExtensionJSON(w, r, detailOut(r, d))
 	}))
 
 	api.HandleFunc("POST /api/v1/extensions/-/preview", owner(func(w http.ResponseWriter, r *http.Request) {
@@ -683,7 +743,7 @@ func (h *Manager) extensionRoutes(api *http.ServeMux) {
 // listCtx is list with the request's context (for what needs the database).
 func (ps *extensions) listCtx(ctx context.Context) []ExtensionView {
 	out := []ExtensionView{}
-	for _, p := range ps.reg.List() {
+	for _, p := range ps.reg.Snapshots() {
 		out = append(out, ps.view(ctx, p))
 	}
 	return out

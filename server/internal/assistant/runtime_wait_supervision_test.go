@@ -69,7 +69,7 @@ func TestRuntimeExternalWaitDeliversParkedDue(t *testing.T) {
 		explicit time.Duration
 		legacy   bool
 	}{
-		{name: "default"},
+		{name: "standard recheck", explicit: 2 * time.Hour},
 		{name: "explicit", explicit: 20 * time.Minute},
 		{name: "already expired before restart", legacy: true},
 	} {
@@ -143,13 +143,13 @@ func TestStoppedReportedBlockReachesDirectionSupervisor(t *testing.T) {
 		{"no target", nil, time.Hour, true},
 		{"unsupported check and lock", &assistantwire.TaskWaitState{WaitingOn: assistantwire.WaitExternal,
 			Target: assistantwire.TaskWaitTarget{Ref: "https://checks.example.org/runs/421?state=pending"},
-			Reason: "Wait for the check and shared deployment lock to clear"}, time.Hour, true},
+			Reason: "Wait for the check and shared deployment lock to clear"}, time.Hour, false},
 		{"file lock", &assistantwire.TaskWaitState{WaitingOn: assistantwire.WaitExternal,
 			Target: assistantwire.TaskWaitTarget{Ref: "file:///tmp/release.lock"},
-			Reason: "Wait for the shared deployment lock"}, time.Hour, true},
+			Reason: "Wait for the shared deployment lock"}, time.Hour, false},
 		{"opaque work item", &assistantwire.TaskWaitState{WaitingOn: assistantwire.WaitExternal,
 			Target: assistantwire.TaskWaitTarget{Ref: "release-42"}, Reason: "Wait for the release"},
-			time.Hour, true},
+			time.Hour, false},
 		{"explicit deadline", &assistantwire.TaskWaitState{WaitingOn: assistantwire.WaitDate,
 			Reason: "Recheck after the release window"}, 90 * time.Minute, false},
 	} {
@@ -229,6 +229,36 @@ func TestStoppedReportedBlockReachesDirectionSupervisor(t *testing.T) {
 			s.taskRuntimeWorking(ctx, cur, deadline.Add(time.Minute))
 			if _, ok := s.digestEntry(ctx, got[0], ""); ok {
 				t.Fatal("the old block was still deliverable after work resumed")
+			}
+		})
+	}
+}
+
+func TestUnobservedTicketDeadlineWakesSupervisor(t *testing.T) {
+	for _, kind := range []string{upReportProgress, upReportBlocked} {
+		t.Run(kind, func(t *testing.T) {
+			s, f, task, c, at := runtimeWaitFixture(t)
+			deadline := at.Add(5 * time.Minute)
+			raw, _ := json.Marshal(map[string]any{"kind": kind, "text": "The external result cannot be observed; recheck it read-only.", "wait_state": assistantwire.TaskWaitState{WaitingOn: assistantwire.WaitExternal, Target: assistantwire.TaskWaitTarget{Kind: assistantwire.WaitTargetURL, Ref: "https://release.example.org/tickets/42"}, Reason: "Recheck the external approval and release state read-only", Until: deadline}})
+			c.Status, c.State = proto.StatusWorking, proto.StateWorking
+			f.setSessions(c.MachineID, c)
+			for _, reportAt := range []time.Time{at, at.Add(time.Minute)} {
+				if _, err := s.reportToSupervisor(t.Context(), c.MachineID, c.SessionID, raw, reportAt); err != nil {
+					t.Fatal(err)
+				}
+			}
+			c.Status, c.State, c.UpdatedAt = proto.StatusDone, proto.StateIdle, at.Add(2*time.Minute)
+			f.setSessions(c.MachineID, c)
+			cur, _ := s.backfillCloseout(t.Context(), todoNow(s, task.ID), machineSessions{c.MachineID: {list: []proto.Session{c}}}, c.UpdatedAt)
+			if p := cur.Supervision.parking(); p == nil || !p.Until.Equal(deadline) || p.WaitingOn != parkExternalEvent {
+				t.Fatalf("unobserved ticket lost its timed recheck: %+v", p)
+			}
+			g, ok := parkedDueSignal(cur, deadline)
+			if !ok {
+				t.Fatal("ticket recheck stayed silent at its deadline")
+			}
+			if to := s.routeTo(t.Context(), s.settings(t.Context()), g, func(string) bool { return true }); to != task.Supervision.Supervisor {
+				t.Fatalf("recheck routed to %q", to)
 			}
 		})
 	}

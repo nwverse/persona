@@ -39,7 +39,7 @@ extension Theme {
         /// Agents grouped or ordered by their state (the Agents list's By Status / By Status).
         static let byState = "circle.grid.2x1"
         /// Agents ordered in stable structural order (the Agents list's Fixed order, #18770).
-        static let fixedOrder = "list.bullet"
+        static let fixedOrder = listView
         /// Agents grouped by the app they run in (the Agents list's By App, #3756).
         static let byApp = "macwindow"
         static let muted = "bell.slash.fill"
@@ -219,6 +219,8 @@ extension Theme {
         /// The dictation bar's stop: the words go into the draft, nothing is sent (`DictationBar`).
         static let stopDictating = interrupt
         static let stopLoop = "stop.circle"
+        /// Stop a reply's translation while it comes in (#20662): Translate's place while it runs.
+        static let stopTranslating = interrupt
         static let run = "play.fill"
         /// Resume a stopped Agent in a terminal on its computer (#5521): the web's Resume shows the same play mark.
         static let resume = run
@@ -279,6 +281,8 @@ extension Theme {
         static let select = "selection.pin.in.out"
         /// Select Messages… (#3838): pick several messages in a chat to forward together.
         static let pickMessages = success
+        /// Select in a list's menu (#23288): pick several rows to act on together (the To-dos list).
+        static let pickRows = success
         static let insert = "text.cursor"
         static let view = "eye"
         /// Hide from a list (it stays where it is, out of sight).
@@ -322,6 +326,8 @@ extension Theme {
         static let inboxRule = "signpost.right"
         /// Source subscriptions (#2041): what a connector's read-only tools pull into the Inbox or the knowledge base.
         static let subscriptions = "arrow.2.circlepath"
+        /// Watching for You (#21594): what Persona keeps an eye on for the owner (mail, chats, updates); the same eye as `view`.
+        static let watching = view
         static let collapseAll = "rectangle.compress.vertical"
         static let expandAll = "rectangle.expand.vertical"
         static let newConversation = "plus.bubble"
@@ -357,6 +363,8 @@ extension Theme {
         /// Forward in a page's history (the link panel's web view).
         static let forward = "chevron.forward"
         static let expand = "chevron.down"
+        /// How a reply's translation shows, the menu beside Translate (#20662): the web's chevron there.
+        static let translationDisplay = expand
         static let collapse = "chevron.up"
         /// All of the lines hidden between a diff's hunks shown at once (UI version 5's `context`, #827): arrows out of a line.
         static let unfoldLines = "arrow.up.and.line.horizontal.and.arrow.down"
@@ -457,6 +465,8 @@ extension Theme {
         static let machines = "macbook.and.iphone"
         /// Every machine, no filter (the Agents list's Machines › All Machines).
         static let allMachines = "square.grid.2x2"
+        /// Morning Overview (#23301): the 2x2 morning summary grid in the sidebar.
+        static let overview = allMachines
         /// Personal Agents: the Lark gateway's personal agents page (the Agents list's toolbar).
         static let personalAgents = "person.crop.circle.badge.checkmark"
         /// A computer whose kind is not known.
@@ -534,6 +544,8 @@ extension Theme {
         static let skills = "puzzlepiece.extension"
         /// A plugin of the hub's (Settings › Extensions, docs/extensions/extensions.md).
         static let plugins = "powerplug"
+        /// Settings › Integrations (#18024, #23381): the unified GA entry for connected services, channels, data sources and extensions.
+        static let integrations = plugins
         /// Extension Market: the markets' catalog of plugins to install.
         static let pluginMarket = "storefront"
         /// A plugin installed from a market / upgraded to its newer version.

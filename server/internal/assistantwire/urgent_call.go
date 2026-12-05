@@ -24,9 +24,16 @@ type CallRing struct {
 	Title          string                 `json:"title"`           // what the lock screen shows, a few words
 	ConversationID wireids.ConversationID `json:"conversation_id"` // the matter's conversation, where the voice call talks
 	Attempt        int                    `json:"attempt"`         // 1 the first ring, 2 the retry after a missed one
+	// Kind is what the call is about: absent (or urgent) a matter that can't wait, review the weekly review meeting the
+	// owner booked (#19127). The phone names the call by it before it reads the call; one from before it says urgent.
+	Kind UrgentCallKind `json:"kind,omitempty"`
 	// TTL is how many seconds APNs keeps trying to deliver it (0: the relay's default, 30); a phone that was offline
 	// longer is not rung.
 	TTL int `json:"ttl,omitempty"`
+	// Computers: the computers ring too (the owner's Ring computers too, on by default): the Persona pages open now
+	// that ring for calls, and the browsers with Web Push that do (docs/assistant/urgent-call.md "Who rings"). A hub
+	// from before it rings the phones only.
+	Computers bool `json:"computers,omitempty"`
 }
 
 // CallRingRequest is call.ring's params.
@@ -34,8 +41,9 @@ type CallRingRequest struct {
 	Call CallRing `json:"call"`
 }
 
-// CallRingResult is call.ring's answer: how many phones APNs (or the relay) took the ring for. With none, Reason says
-// why: CallNoPhone (no phone registered for calls) or CallRefused (every push was refused or failed); the manager
+// CallRingResult is call.ring's answer: how many devices it rang (the phones APNs or the relay took the ring for, and
+// with Computers the computers that ring). With none, Reason says why: CallNoPhone (no device can ring: no phone
+// registered for calls, and no computer that rings) or CallRefused (every push was refused or failed); the manager
 // then sends the matter as a P0 push instead.
 type CallRingResult struct {
 	Devices int                   `json:"devices"`

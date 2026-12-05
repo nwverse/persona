@@ -48,6 +48,11 @@ const fields: { [T in NativeType]: readonly (keyof Omit<Extract<Wire.Component, 
   graph: ["nodes", "edges", "layout", "direction", "selected", "folded"],
   scene: ["alt", "caption", "poster", "camera", "shapes", "labels", "pins"],
   map: ["title", "alt", "caption", "aspect", "viewport", "markers", "routes", "links", "static", "show_list"],
+  cell_strip: ["title", "caption", "cells"],
+  matrix_grid: ["title", "columns", "row_labels", "col_labels", "cells"],
+  diagram: ["alt", "view_box", "aspect", "nodes"],
+  formula: ["title", "terms", "caption"],
+  control_bar: ["kind", "label", "bind", "options", "min", "max", "step", "unit"],
 };
 // Length-prefixed segments stay unambiguous without repeatedly JSON-escaping ancestor paths.
 function pathPart(parent: string, ...segments: string[]): string {
@@ -151,9 +156,14 @@ export class Renderer implements HookOwner {
         const identity = JSON.stringify([key, slot]);
         if (registrations.size >= this.limits.callbacks) throw new Error("UI callback limit exceeded");
         const id = previousActions.get(identity) ?? `cb.${globalThis.crypto.randomUUID()}`;
-        const options = lower(cb.options, key, depth + 1, ancestors, pathPart(slot, "options"));
-        if (Object.keys(options).some((name) => !["confirm", "submit", "push", "values"].includes(name))) throw new Error("invalid callback action options");
-        if (options.push && (options.push.page !== undefined || Object.keys(options.push).some((name) => !["ui", "state", "title"].includes(name)))) throw new Error("assistant-only action");
+        const options = lower(cb.options === undefined ? {} : cb.options, key, depth + 1, ancestors, pathPart(slot, "options"));
+        const isRecord = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === "object" && !Array.isArray(v);
+        if (!isRecord(options) || Object.keys(options).some((name) => !["confirm", "submit", "push", "values"].includes(name))) throw new Error("invalid callback action options");
+        if (options.values !== undefined && !isRecord(options.values)) throw new Error("invalid callback action options");
+        if (options.push !== undefined) {
+          if (!isRecord(options.push)) throw new Error("invalid callback action options");
+          if (options.push.page !== undefined || Object.keys(options.push).some((name) => !["ui", "state", "title"].includes(name))) throw new Error("assistant-only action");
+        }
         const action = { ...options, id } as Wire.Action;
         registrations.set(id, { identity, key, action, callback: cb });
         return action;

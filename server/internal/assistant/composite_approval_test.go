@@ -317,7 +317,9 @@ func TestCompositeOneShotHappyPathCardPreviewAndSingleUse(t *testing.T) {
 				t.Errorf("collapsible preview missing %q:\n%s", want, plainBody)
 			}
 		}
-		// Pre-button markdown stays strictly within M2 first-screen budget (<= 200 runes).
+		// Verify M3b preview collapsible panel carries visible border + chevron icon and valid overflow actions.
+		assertStyledDecisionPanelAndCardLimits(t, cardJSON, true)
+		// Pre-button markdown stays within the decoupled first-screen budget.
 		preButtonRunes := 0
 		for _, el := range card.Body.Elements {
 			if el["tag"] == "column_set" || el["tag"] == "action" {
@@ -346,8 +348,8 @@ func TestCompositeOneShotHappyPathCardPreviewAndSingleUse(t *testing.T) {
 			t.Fatalf("askView.Risk = %q, want %q", askView.Risk, assistantwire.OwnerAskRiskOpen)
 		}
 		for _, want := range []string{targetGroup, approvedMsg, "larkcli"} {
-			if !strings.Contains(askView.Question, want) {
-				t.Errorf("todoAsk.Question missing preview %q:\n%s", want, askView.Question)
+			if !strings.Contains(askView.Question, want) || !strings.Contains(askView.FollowUpPreview, want) || askView.Headline == "" || strings.Contains(askView.Headline+askView.Detail, want) {
+				t.Errorf("todoAsk question %q, follow_up_preview %q, headline + detail %q: want preview %q in the question and apart (#23229)", askView.Question, askView.FollowUpPreview, askView.Headline+askView.Detail, want)
 			}
 		}
 

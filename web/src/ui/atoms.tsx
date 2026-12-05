@@ -88,10 +88,20 @@ export function Loading({ label = t("common.loading") }: { label?: string }) {
   );
 }
 
+/** A whole page or pane still loading: Loading in the middle of the room it fills (`className` sizes it, the parent's
+ *  height by default), shown only if loading takes a moment, so a quick load does not flash it. */
+export function PageLoading({ className = "h-full" }: { className?: string }) {
+  return (
+    <div className={cx("flex items-center justify-center", className)} style={{ animation: "fade-in 150ms ease-out 250ms both" }}>
+      <Loading />
+    </div>
+  );
+}
+
 /** A state as a word in a pill; `awaiting`: seen and awaiting the user's reply, a quiet pending mark (#5096). */
 export function StatePill({ state, awaiting = false, waiting = false, dot = true }: { state: StatusMarkState; awaiting?: boolean; /** working only on background commands that wait (#6045) */ waiting?: boolean; /** false beside a dot that already says the state (an Agent's header, #3956): the words alone */ dot?: boolean }) {
   const tone: Record<StatusMarkState, string> = {
-    needs_you: "bg-field text-attention",
+    needs_you: "bg-field text-status-needs-ink",
     working: "bg-field text-orange",
     done: "bg-green-tint text-green",
     error: "bg-danger-wash text-red",
@@ -181,7 +191,7 @@ export function Button({
 }: {
   children: React.ReactNode;
   tone?: BtnTone;
-  onClick?: () => void;
+  onClick?: (e: React.MouseEvent<HTMLElement>) => void;
   disabled?: boolean;
   type?: "button" | "submit";
   className?: string;
@@ -198,6 +208,8 @@ export function Button({
   "aria-controls"?: string;
   /** A fuller name for screen readers, starting with the visible words, as "Show 2 more in Export". */
   "aria-label"?: string;
+  /** The caller's own data-* attributes (a test's or a style's hook), kept on the button. */
+  [key: `data-${string}`]: string | boolean | undefined;
   /** `data-testid`, for the tests and screenshot scripts that press it. */
   testId?: string;
   /** "sm": 28 px tall (a row of actions inside a card, as the error notice's). A height in `className` does not win
@@ -927,6 +939,7 @@ function MenuRow({ item: it, asking, working, refCb, onHover, onChoose }: { item
       aria-haspopup={it.children ? "menu" : undefined}
       aria-keyshortcuts={it.accel}
       aria-checked={it.radio ? Boolean(it.checked) : undefined}
+      aria-current={it.current ? "page" : undefined}
       aria-describedby={detail ? detailId : undefined}
       onMouseEnter={onHover}
       onClick={onChoose}
@@ -935,6 +948,7 @@ function MenuRow({ item: it, asking, working, refCb, onHover, onChoose }: { item
         it.wrap || detail ? "min-h-8 py-1.5" : "h-8",
         it.danger ? "text-red" : "text-ink",
         asking && "bg-red-tint font-medium",
+        it.current && !asking && "bg-hover-2 font-medium",
         it.dim && "opacity-55",
       )}
     >
@@ -951,7 +965,7 @@ function MenuRow({ item: it, asking, working, refCb, onHover, onChoose }: { item
         <span className={cx("min-w-0 flex-1", it.wrap ? "break-all" : "truncate", it.mono && "font-mono")}>{label}{tag}</span>
       )}
       {it.state && <StatePill state={it.state} />}
-      {!working && !!it.badge && <span data-menu-badge aria-hidden={it.badgeLabel ? true : undefined} className="flex h-4.5 min-w-4.5 shrink-0 items-center justify-center rounded-full bg-field px-1 text-[10.5px] font-semibold whitespace-nowrap text-attention tabular-nums">{it.badge > 99 ? "99+" : it.badge}</span>}
+      {!working && !!it.badge && <span data-menu-badge aria-hidden={it.badgeLabel ? true : undefined} className={cx("flex h-4.5 min-w-4.5 shrink-0 items-center justify-center rounded-full bg-field px-1 text-[10.5px] font-semibold whitespace-nowrap tabular-nums", it.badgeTone === "neutral" ? "text-ink-2" : "text-status-needs-ink")}>{it.badge > 99 ? "99+" : it.badge}</span>}
       {!working && !!it.badge && it.badgeLabel && <span className="sr-only">{it.badgeLabel}</span>}
       {working ? <Spinner size={12} /> : it.hint && <span className="shrink-0 text-[11px] text-ink-3">{it.hint}</span>}
       {it.checked !== undefined && <Icon name="check" size={13} stroke={2.5} className={cx("shrink-0", it.checked ? "text-ink" : "invisible")} />}

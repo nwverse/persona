@@ -79,6 +79,9 @@ func (h *Hub) startPublic(ctx context.Context) error {
 	if err := h.cfg.checkPreview(); err != nil {
 		return err
 	}
+	if err := h.cfg.checkSandboxOrigin(); err != nil {
+		return err
+	}
 	proxy, err := h.cfg.Security.ProxyProtocol.policy()
 	if err != nil {
 		return err
@@ -349,6 +352,9 @@ func (h *Hub) serveHTTP(ctx context.Context) error {
 		h.slot.Ready()
 	} else {
 		logUnclaimedInherited(h.logf) // behind the edge, the edge took the passed sockets (hub_edge.go Serve)
+	}
+	if h.upd != nil && h.upd.controlledBoot != nil {
+		h.upd.start(ctx) // a controlled attempt confirms only after the new listeners are ready
 	}
 	select {
 	case <-ctx.Done():

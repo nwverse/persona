@@ -9,6 +9,10 @@
   "name_agent_triage": "会话分诊",
   "name_info_tag": "信息分类",
   "name_capture_sort": "随手记归类",
+  "name_timeline_importance": "时间轴重要轮次",
+  "name_owner_words_triage": "把你的话归到任务",
+  "name_owner_words_progress": "告诉你各件事的进展",
+  "name_owner_words_progress_read": "为进展卡片读 Agent 的工作",
   "name_agent_delegate": "提问代答",
   "name_inbox_draft": "草拟回复",
   "name_translate": "文本与邮件翻译",
@@ -41,6 +45,10 @@
   "desc_agent_triage": "判断 Agent 为什么停下：做完了、在等别的事，还是需要你。",
   "desc_info_tag": "给对话内容标上健康、财务等类别，让它只在合适的地方被使用。",
   "desc_capture_sort": "把你随手记下的内容归到某个空间，并标上类别，一次简短的调用完成。",
+  "desc_timeline_importance": "判断对话中哪些轮次定下了方向或得出了结论，用于时间轴高亮。只在打开「时间轴重要轮次」时运行。",
+  "desc_owner_words_triage": "任务工作台打开时，每隔几分钟把你对 Persona 和各个 Agent 说的话归到你的任务里。",
+  "desc_owner_words_progress": "你离开一阵回来、或者问进展时，读各个 Agent 怎么处理了你的话，在主对话顶部放一张卡片。",
+  "desc_owner_words_progress_read": "为进展卡片读一件任务的 Agent 对话，几件同时读；中档模型就够了。",
   "desc_inbox_draft": "草拟一条回复，由你看过再发。",
   "desc_translate": "使用独立的低成本默认模型翻译文本和邮件。",
   "desc_kb_compress": "把长会话压缩并打标，存进知识库。",
@@ -142,6 +150,7 @@
   "err_model_invalid": "模型 ID {model} 不能用：要以字母或数字开头（或 ~ 后接字母或数字），只能有字母、数字和 . _ - / : @ [ ]，最多 256 个字符",
   "custom_model_description": "之前用过的模型 ID",
   "model_route_name": "{name}（{route}）",
+  "model_1m_name": "{name}（1M 上下文）",
   "err_role_forget": "删除用过的模型 ID 需要完整权限。",
   "err_via_offline": "{name} 不在线。这个接入要通过它发请求：让它上线，或在 设置 › 模型供应商 的「通过…发送」里换一台电脑",
   "err_run_no_machine": "这个供应商要在主对话的电脑上运行，但还没设置：在 设置 › 助手 里选一台",
@@ -180,5 +189,6 @@
   "perm_source_global_default": "全局默认权限",
   "perm_source_implicit_bypass": "未设全局默认时的隐式兜底",
   "perm_source_launcher_default": "遵循启动器默认",
-  "err_permission_mode_meeting_room": "会中对话以受限访客模式运行，不支持设置权限模式"
+  "err_permission_mode_meeting_room": "会中对话以受限访客模式运行，不支持设置权限模式",
+  "claude_api_warning": "Claude API 账号风险：这些请求由 Persona 自行发送，不经过 Claude Code。中转服务提供的 API key 或 Bearer 背后仍可能使用 Claude 订阅 OAuth。这样使用订阅凭证可能违反 Anthropic 条款，导致账号受限或封禁。中国大陆等不支持地区经代理访问仍受地区限制。建议在支持地区使用官方 API key、Bedrock 或 Vertex，或改用当地支持的其他 provider。连接测试成功不代表这种用法获准。"
 }

@@ -230,6 +230,51 @@ func TestNamesFromIdentifiersAndPlaceholders(t *testing.T) {
 	}
 }
 
+func TestUppercaseAndAcronymIdentifiersAndRoles(t *testing.T) {
+	for _, c := range []struct {
+		id   string
+		want []Sensitivity
+	}{
+		{"PAY_NOW", []Sensitivity{Payment}},
+		{"DELETE_BUTTON", []Sensitivity{Deletion}},
+		{"SEND", []Sensitivity{SendMessage}},
+		{"SEND_NOW", []Sensitivity{SendMessage}},
+		{"PAYMENT_METHODS", nil},
+		{"RECENTLY_DELETED", nil},
+	} {
+		e := el("button", "", 0, 0, 40, 40)
+		e.Identifier = c.id
+		v := checkTap(e, exampleApp)
+		if !slices.Equal(v.Needs, c.want) || v.Refused != "" {
+			t.Errorf("tap identifier %q: needs %v, want %v (%+v)", c.id, v.Needs, c.want, v)
+		}
+	}
+
+	for _, id := range []string{"PINField", "PIN_INPUT", "PIN"} {
+		field := el("textField", "", 0, 0, 200, 40)
+		field.Identifier = id
+		scr := number(nil, snapshot{App: exampleApp, Elements: []Element{field}})
+		v := testRules.Check(Step{Action: ActType, Text: "1234"}, Touch{Target: &scr.Elements[0]}, scr)
+		if !slices.Equal(v.Needs, []Sensitivity{Password}) {
+			t.Errorf("type identifier %q: needs %v, want [%s] (%+v)", id, v.Needs, Password, v)
+		}
+	}
+
+	scr := number(nil, snapshot{App: exampleApp, Elements: []Element{
+		el("button", "Continue", 0, 0, 100, 40),
+		el("staticText", "Total", 0, 50, 100, 30),
+	}})
+	if got := scr.byLabel("Continue", "BUTTON"); len(got) != 1 || got[0].N != 1 {
+		t.Errorf("byLabel role BUTTON: got %+v, want [1]", got)
+	}
+	if got := scr.byLabel("Total", "STATIC_TEXT"); len(got) != 1 || got[0].N != 2 {
+		t.Errorf("byLabel role STATIC_TEXT: got %+v, want [2]", got)
+	}
+	if got := roleWords("URLField"); got != "url field" {
+		t.Errorf("roleWords(URLField) = %q, want %q", got, "url field")
+	}
+}
+
 func TestTypingAtABarePointIsAnUnknownField(t *testing.T) {
 	focused := el("textField", "Username", 0, 100, 390, 40)
 	focused.Focused = true

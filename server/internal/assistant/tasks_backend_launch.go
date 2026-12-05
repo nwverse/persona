@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
@@ -438,7 +439,7 @@ func (s *Service) admitPreparedTaskWorkspace(ctx context.Context, t *PlanTask, o
 		t.WorkspaceResolved.Created = true
 		s.resolveTaskRepo(ctx, t)
 	}
-	if err = s.releaseStoppedBackendUses(ctx, r, use); err != nil {
+	if err = s.releaseStoppedBackendUses(ctx, r, use, true); err != nil {
 		return err
 	}
 	req := r.Request()
@@ -471,6 +472,14 @@ func (s *Service) startBackendTask(ctx context.Context, t *PlanTask, params map[
 	if _, err := s.CheckBackendWorkspaceUse(ctx, t.TodoID, req.OperationID, req.UseID); err != nil {
 		return err
 	}
+	if t.Resolved == nil {
+		if _, _, _, _, rerr := s.resolvePlanTask(ctx, t, launchadapt.DraftFromBackendWorkspace, nil); rerr != nil {
+			return rerr
+		}
+	}
+	if t.Resolved != nil {
+		s.applyResolvedToParams(ctx, *t.Resolved, params)
+	}
 	envelope := *req
 	envelope.TaskDispatch = t.nodeDispatchedWorkspace()
 	params["backend_workspace"] = envelope
@@ -478,21 +487,41 @@ func (s *Service) startBackendTask(ctx context.Context, t *PlanTask, params map[
 		params["host"] = host
 	}
 	var result json.RawMessage
+	if t.launchAttempted != nil {
+		t.launchAttempted.Store(true)
+	}
 	err := s.call(ctx, t.Machine, DeviceSessionStart, params, &result)
 	if err != nil {
 		// A lost reply may hide a committed Node receipt. Reconcile the exact use.
 		if startResultUnknown(err) {
+			dirKey := s.taskDirKey(ctx, t.Machine)
 			recoverCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), agentStartListTimeout)
 			defer cancel()
 			view, inspectErr := s.InspectBackendWorkspace(recoverCtx, t.TodoID, req.OperationID)
 			if inspectErr == nil && view.Observation != nil && view.Observation.OperationID == req.OperationID && view.Observation.WorkspaceID == req.WorkspaceID && view.Observation.NodeOperationID == req.OperationID && view.Observation.Launch != nil && view.Observation.Launch.UseID == req.UseID && view.Observation.Launch.SessionID != "" {
 				session, ok := s.adoptStartedSession(recoverCtx, Device{ID: t.Machine}, "", t.Cwd, view.Observation.Launch.SessionID, nil)
-				if ok && session.Cwd == t.Cwd && !session.Archived && !session.Starting && session.StartError == "" && session.Status != proto.StatusOffline && session.Status != proto.StatusInterrupted {
+				if ok && dirKey(session.Cwd) == dirKey(t.Cwd) && !session.Archived && !session.Starting && session.StartError == "" && session.Status != proto.StatusOffline && session.Status != proto.StatusInterrupted {
 					result, _ = json.Marshal(map[string]any{"session": session})
 					return json.Unmarshal(result, out)
 				}
 			}
-			return taskworkspace.Failure("operation_unknown", "start", req.OperationID, "", t.Cwd)
+			// Fallback when the engine assigns its own session ID (for example, Antigravity ACP):
+			// reconcile via start.status(op_id) or a newly-appeared unlinked session in this workspace (#21106).
+			if rm, rsid, found, _, _ := s.startedMeanwhile(recoverCtx, *t); found && rm == t.Machine && rsid != "" {
+				session, ok := s.adoptStartedSession(recoverCtx, Device{ID: t.Machine}, "", t.Cwd, rsid, nil)
+				if !ok {
+					session = proto.Session{SessionID: rsid, MachineID: t.Machine, Cwd: t.Cwd, Status: proto.StatusWorking}
+				}
+				if dirKey(session.Cwd) == dirKey(t.Cwd) && !session.Archived && !session.Starting && session.StartError == "" && session.Status != proto.StatusOffline && session.Status != proto.StatusInterrupted {
+					result, _ = json.Marshal(map[string]any{"session": session})
+					return json.Unmarshal(result, out)
+				}
+			}
+			unknown := taskworkspace.FailureReason("operation_unknown", "start", req.OperationID, "", t.Cwd, err)
+			if inspectErr != nil {
+				unknown.Reason = err.Error() + "; reconcile inspect failed: " + inspectErr.Error()
+			}
+			return unknown
 		}
 		return err
 	}
@@ -537,37 +566,25 @@ func (s *Service) releaseUnusedBackendStart(ctx context.Context, t *PlanTask) {
 	}
 }
 
-func (s *Service) releaseStoppedBackendUses(ctx context.Context, r *taskworkspace.Record, keep string) error {
-	for _, use := range r.Uses {
-		if use == keep || !strings.HasPrefix(use, "launch_") {
-			continue
-		}
-		// Only release a positively identified stopped session. A preparing start can still dispatch.
-		view, err := s.InspectBackendWorkspace(ctx, r.Plan.Source.TodoID, r.OperationID)
-		if err != nil {
-			return err
-		}
-		obs := view.Observation
-		// A checkout's Git drift says nothing about its launch. Release still
-		// requires the Node to prove that the exact launch is stopped.
-		if obs == nil || obs.Error != nil && obs.Error.Code != "workspace_drift" || obs.OperationID != r.OperationID ||
-			obs.NodeOperationID != r.OperationID || obs.WorkspaceID != r.WorkspaceID || obs.InputDigest != r.InputDigest {
-			return taskworkspace.Failure("operation_unknown", "release", r.OperationID, "", r.Plan.RootPath)
-		}
-		// A confirmed cancellation also rules out a late start that had not dispatched.
-		unstarted := r.State == "cancelled" && obs.State == "cancelled" && obs.Launch == nil
-		if !unstarted && (obs.Launch == nil || obs.Launch.UseID != use || obs.Launch.SessionID == "") {
-			return taskworkspace.Failure("worktree_in_use", "release", r.OperationID, "", r.Plan.RootPath)
-		}
-		if _, err = s.ReleaseBackendWorkspace(ctx, r.Plan.Source.TodoID, r.OperationID, use); err != nil {
-			session := use
-			if obs.Launch != nil && obs.Launch.SessionID != "" {
-				session = obs.Launch.SessionID
+func (s *Service) releaseStoppedBackendUses(ctx context.Context, r *taskworkspace.Record, keep string, inStart bool) error {
+	return taskworkspace.ReleaseStoppedUses(
+		ctx, r, keep, inStart || !s.taskStartOnWay(r.Plan.Source.TodoID),
+		func(ctx context.Context) (*taskworkspace.Record, error) {
+			view, err := s.InspectBackendWorkspace(ctx, r.Plan.Source.TodoID, r.OperationID)
+			if err != nil {
+				return nil, err
 			}
+			return view.Observation, nil
+		},
+		func(ctx context.Context, use string) error {
+			_, err := s.ReleaseBackendWorkspace(ctx, r.Plan.Source.TodoID, r.OperationID, use)
+			return err
+		},
+		func(use, launchID string, err error) error {
+			session := firstNonEmpty(launchID, use)
 			return fmt.Errorf("%w: %s", err, i18n.T(s.lang(ctx), "assistant-tasks_workspace.launch_owner", i18n.Args{
 				"owner": r.Plan.Source.MachineID + "/" + session, "operation": r.OperationID, "path": r.Plan.RootPath,
 			}))
-		}
-	}
-	return nil
+		},
+	)
 }

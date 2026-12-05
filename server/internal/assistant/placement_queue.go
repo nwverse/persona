@@ -15,6 +15,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -1047,60 +1048,44 @@ func (s *Service) assignPendingPlacementWith(
 		asked = strings.TrimSpace(*candidate.CallerPermission)
 	}
 	own := candidate.launchPick()
-	fit, fitParams, fitOK, err := s.resolveFitPlanTask(ctx, &candidate)
+	resolved, _, fit, _, err := s.resolvePlanTask(ctx, &candidate, launchadapt.DraftFromTaskPlan, nil)
 	if err != nil {
 		if timeout := placementAssignRPCError(ctx, m.ID, budget, err); timeout != nil {
 			return nil, timeout
 		}
 		return nil, &placementHTTPError{status: http.StatusUnprocessableEntity, code: "launcher_unavailable", err: err}
 	}
-	resolvedLauncher := candidate.Launcher
-	if lp, _ := fitParams["launcher"].(string); lp != "" {
-		resolvedLauncher = lp
-	}
-	takesModes := true
-	if fitOK {
-		if err := checkStartSpeed(fitParams, fit, ""); err != nil {
-			return nil, &placementHTTPError{status: http.StatusUnprocessableEntity, code: "launcher_unavailable", err: err}
+	resolvedLauncher := cmp.Or(resolved.LegacyLauncher, resolved.Runtime)
+	configuredMode := resolved.ConfiguredLegacyMode()
+	if !candidate.preservePermission {
+		if candidate.CallerPermission != nil {
+			candidate.Permission = *candidate.CallerPermission
+			candidate.normalizeReadonlyPermission(readonlyModeOf(s.settings(ctx)))
 		}
-		if candidate.Readonly {
-			if err := s.readonlyLauncherRefusal(ctx, m, fitParams, fit); err != nil {
-				if timeout := placementAssignRPCError(ctx, m.ID, budget, err); timeout != nil {
-					return nil, timeout
-				}
-				return nil, &placementHTTPError{status: http.StatusUnprocessableEntity, code: "launcher_unavailable", err: err}
-			}
-		}
-		configuredMode, _ := fitParams["permission_mode"].(string)
-		if !candidate.preservePermission {
-			if candidate.CallerPermission != nil {
-				candidate.Permission = *candidate.CallerPermission
-				candidate.normalizeReadonlyPermission(readonlyModeOf(s.settings(ctx)))
-			}
-			switch {
-			case candidate.Readonly:
-				if fit.allowAll() {
-					candidate.Permission = "bypassPermissions"
-				}
-			case configuredMode != "" && fit.supportsPermissionMode(configuredMode):
-				if candidate.Permission == "" {
-					candidate.Permission = configuredMode
-				}
-			case fit.allowAllOver(candidate.Permission):
+		switch {
+		case candidate.Readonly:
+			if fit.allowAll() {
 				candidate.Permission = "bypassPermissions"
 			}
-		}
-		if takesModes = startTakesModes(fit.agent); !takesModes {
-			if err := startModesRefused(cmp.Or(candidate.Launcher, resolvedLauncher), fit.agent, asked, own.effort); err != nil {
-				return nil, &placementHTTPError{status: http.StatusUnprocessableEntity, code: "launcher_unavailable", err: err}
+		case configuredMode != "" && fit.supportsPermissionMode(configuredMode):
+			if candidate.Permission == "" {
+				candidate.Permission = configuredMode
 			}
-			if asked != "" {
-				candidate.Permission = ""
-			}
+		case fit.allowAllOver(candidate.Permission):
+			candidate.Permission = "bypassPermissions"
 		}
-		if !startTakesEffort(fit.agent) {
-			candidate.Effort = ""
+	}
+	takesModes := startTakesModes(fit.agent)
+	if !takesModes {
+		if err := startModesRefused(cmp.Or(candidate.Launcher, resolvedLauncher), fit.agent, asked, own.effort); err != nil {
+			return nil, &placementHTTPError{status: http.StatusUnprocessableEntity, code: "launcher_unavailable", err: err}
 		}
+		if asked != "" {
+			candidate.Permission = ""
+		}
+	}
+	if !startTakesEffort(fit.agent) {
+		candidate.Effort = ""
 	}
 	if candidate.Permission == "" && takesModes {
 		candidate.Permission = s.taskPermission(ctx, m.ID, nil)
@@ -1108,6 +1093,13 @@ func (s *Service) assignPendingPlacementWith(
 	// Name the resolved launcher, not the task's possibly empty field: a default-launcher task must never format a
 	// blank launcher in fixed_launcher_unhealthy.
 	checkedLauncher := s.startLauncher(ctx, cmp.Or(candidate.Launcher, resolvedLauncher))
+	if candidate.Launcher == "" && candidate.Tier == "" && candidate.Runtime == "" && candidate.Channel == "" {
+		if def := s.startLauncher(ctx, ""); def != "" && def != checkedLauncher {
+			if _, bad := s.launcherUnusable(ctx, m.ID, def); bad {
+				checkedLauncher = def
+			}
+		}
+	}
 	r, bad := s.launcherUnusableNow(ctx, m.ID, checkedLauncher)
 	if timeout := placementAssignRPCError(ctx, m.ID, budget, nil); timeout != nil {
 		return nil, timeout
@@ -1142,14 +1134,14 @@ func (s *Service) assignPendingPlacementWith(
 		cp.Candidates = pl.cloneCandidates()
 		pl = &cp
 	}
-	if pt.Placement != nil && pt.Placement.ID != "" {
+	if pt.Placement != nil && pt.Placement.ID != "" && pt.Placement.isPending() {
 		pl.ID = pt.Placement.ID
 		if !pt.Placement.At.IsZero() {
 			pl.At = pt.Placement.At
 		}
 	}
 	pl.TaskID = pt.TodoID
-	pl.Choice = m.ID
+	pl.markPending(m.ID)
 	pl.ReasonKey = reasonKey
 	pl.Reason = clip(oneLine(reason), placementMaxReasonRunes)
 	pl.candidate(m.ID)
@@ -1623,12 +1615,13 @@ func (s *Service) placementRoutes() {
 			return
 		}
 		out := map[string]any{
-			"assigned":     true,
-			"plan_id":      res.PlanID,
-			"todo_id":      res.TodoID,
-			"machine":      res.Machine,
-			"cwd":          res.Cwd,
-			"placement_id": res.PlacementID,
+			"assigned":         true,
+			"plan_id":          res.PlanID,
+			"todo_id":          res.TodoID,
+			"machine":          res.Machine,
+			"cwd":              res.Cwd,
+			"placement_id":     res.PlacementID,
+			"placement_status": placementStatusPending,
 		}
 		if len(res.Warnings) > 0 {
 			out["warnings"] = res.Warnings

@@ -33,6 +33,10 @@ export interface CardDraft {
   values: Record<string, string>;
   /** Named pages pushed, the top last (empty: the root). */
   stack: string[];
+  /** UI v14 client-local reactive DataModel overrides (never synced to hub until explicit reply submit). */
+  model?: Record<string, unknown>;
+  /** The authoritative card version the model overrides belong to; a view_update starts from its new model. */
+  modelVersion?: number;
   /** A submit under way or failed, kept for "Retry" with the same client_msg_id. */
   sending?: Sending;
   /** The last thing that went wrong, shown on the card. */
@@ -149,6 +153,11 @@ export function applySnapshot(conversation: string, res: { views?: Record<string
   // the hub sends the answers keyed by card (docs/protocol/protocol.md); Object.values also takes a list
   for (const a of Object.values(res.view_actions ?? {})) applyAction(conversation, a);
   for (const k of res.view_blocks ?? []) applyBlock(conversation, k);
+}
+
+/** The clear boundary changes the timeline's registered cards. Keep drafts for explicitly opened cards. */
+export function clearConversationCardSnapshot(conversation: string) {
+  patchConversation(conversation, () => EMPTY);
 }
 
 // The events (docs/assistant/assistant-views.md): each names its conversation.

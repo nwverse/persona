@@ -50,7 +50,9 @@ func (ps *extensions) contributionViews(p *extension.Extension) []ContributionVi
 	return out
 }
 
-// connectorOn is whether the connector that a contribution goes with is switched on.
+// connectorOn is whether the connector that a contribution goes with is switched on. For id imessage it reports
+// the owner's stored generic switch (connectorSwitchShown), so the Settings › Extensions › Messages connector toggle
+// shows the user's choice rather than the package-only Hand-to-Persona hold; every other id reads the registry switch.
 func (ps *extensions) connectorOn(m *extension.Manifest, point, id string) bool {
 	if ps.h == nil || ps.h.connectors == nil {
 		return true
@@ -62,7 +64,7 @@ func (ps *extensions) connectorOn(m *extension.Manifest, point, id string) bool 
 			}
 		}
 	}
-	return ps.h.connectors.Enabled(id)
+	return ps.h.connectorSwitchShown(id)
 }
 
 // contributionRoutes: PUT /api/v1/extensions/{id}/-/contributions/{point}/{cid} {enabled} switches one contribution and
@@ -76,7 +78,7 @@ func (h *Manager) contributionRoutes(api *http.ServeMux) {
 		ps := h.extensions
 		var p *extension.Extension
 		if ps != nil {
-			p = ps.reg.Get(r.PathValue("id"))
+			p = ps.reg.Snapshot(r.PathValue("id"))
 		}
 		if p == nil {
 			writeErrCode(w, http.StatusNotFound, "not_found", errors.New("no such extension"))
@@ -127,6 +129,14 @@ func (h *Manager) contributionRoutes(api *http.ServeMux) {
 		if point == "text_lookup" {
 			h.textLookupChanged()
 		}
-		writeJSON(w, detailOut(r, ps.detail(r.Context(), ps.reg.Get(p.Record.ID))))
+		if point == codeIntelPoint {
+			h.codeIntelChanged()
+		}
+		d, ok := ps.detailSnapshot(r.Context(), p.Record.ID)
+		if !ok {
+			writeErrCode(w, http.StatusNotFound, "not_found", errors.New("no such extension"))
+			return
+		}
+		writeJSON(w, detailOut(r, d))
 	})
 }

@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -54,7 +56,7 @@ func TestManifestMatchesRegistration(t *testing.T) {
 func TestSettings(t *testing.T) {
 	def := settingsOf(nil)
 	all := assistantwire.WeeklyReviewSettingsSources{Todos: true, Assistant: true, Conversations: true, Agents: true, Chats: true, Knowledge: true}
-	if def.Enabled || def.Weekday != 5 || def.Time != "17:00" || def.Sources != all {
+	if def.Enabled || def.Weekday != 5 || def.Time != "17:00" || def.Sources != all || def.Call != assistantwire.WeeklyReviewCallModeRing {
 		t.Fatalf("defaults %+v", def)
 	}
 	ok := `{"enabled":true,"weekday":1,"time":"09:30","sources":{"todos":true,"assistant":false,"conversations":false,"agents":true,"chats":false,"knowledge":false}}`
@@ -65,18 +67,33 @@ func TestSettings(t *testing.T) {
 	if got := settingsOf(stored); !got.Enabled || got.Weekday != 1 || got.Time != "09:30" || got.Sources.Assistant {
 		t.Fatalf("stored %s read %+v", stored, got)
 	}
-	if got := settingDescribe(stored); got != "on, Monday 09:30, sources todos+agents" {
+	const k = "ja:assistant-settings_tool."
+	if got := settingDescribe(echoPrompts{})(stored, "ja"); got != k+"weekly_review_line{call="+k+"weekly_review_call_ring,sources="+
+		k+"weekly_review_source_todos+"+k+"weekly_review_source_agents,state="+k+"weekly_review_on,time=09:30,weekday="+k+"weekly_review_weekday_1}" {
 		t.Fatalf("describe %q", got)
 	}
 	// An older client sends the sources it knows: the others keep what is stored (or their default). A newer one's
 	// source this module does not know is ignored.
-	older, err := parseSettings(json.RawMessage(`{"enabled":true,"weekday":1,"time":"09:30","sources":{"todos":false,"assistant":true}}`), settingsOf(stored).Sources)
+	older, err := parseSettings(json.RawMessage(`{"enabled":true,"weekday":1,"time":"09:30","sources":{"todos":false,"assistant":true}}`), settingsOf(stored))
 	if err != nil || older.Sources.Todos || !older.Sources.Assistant || older.Sources.Conversations || !older.Sources.Agents {
 		t.Fatalf("older client %+v %v", older.Sources, err)
 	}
 	if newer, err := settingCheck(json.RawMessage(`{"enabled":true,"weekday":1,"time":"09:30","sources":{"todos":true,"mail":false}}`)); err != nil ||
 		settingsOf(newer).Sources != all {
 		t.Fatalf("newer client %s %v", newer, err)
+	}
+	// The meeting rings by default (#19127). It is kept only when it does not, so a module from before it, which
+	// refuses a field it does not know, still reads what is stored; a client that does not send it keeps what is.
+	if strictFields(stored, []string{"enabled", "weekday", "time", "sources"}) != nil {
+		t.Fatalf("ring kept as a field an older module refuses: %s", stored)
+	}
+	notify, err := settingCheck(json.RawMessage(`{"enabled":true,"weekday":1,"time":"09:30","call":"notify","sources":{"todos":true}}`))
+	if err != nil || settingsOf(notify).Call != assistantwire.WeeklyReviewCallModeNotify {
+		t.Fatalf("notify %s %v", notify, err)
+	}
+	if kept, err := parseSettings(json.RawMessage(`{"enabled":false,"weekday":1,"time":"09:30","sources":{"todos":true}}`), settingsOf(notify)); err != nil ||
+		kept.Call != assistantwire.WeeklyReviewCallModeNotify || kept.Enabled {
+		t.Fatalf("a client without call %+v %v", kept, err)
 	}
 	if v, err := settingCheck(json.RawMessage("null")); err != nil || v != nil {
 		t.Fatalf("null: %s %v", v, err)
@@ -91,6 +108,9 @@ func TestSettings(t *testing.T) {
 		"time 24:00":            `{"enabled":true,"weekday":1,"time":"24:00","sources":{"todos":true,"assistant":true}}`,
 		"time without a zero":   `{"enabled":true,"weekday":1,"time":"9:30","sources":{"todos":true,"assistant":true}}`,
 		"enabled as a string":   `{"enabled":"yes","weekday":1,"time":"09:30","sources":{"todos":true,"assistant":true}}`,
+		"an unknown call":       `{"enabled":true,"weekday":1,"time":"09:30","call":"video","sources":{"todos":true}}`,
+		"call not a string":     `{"enabled":true,"weekday":1,"time":"09:30","call":true,"sources":{"todos":true}}`,
+		"call null":             `{"enabled":true,"weekday":1,"time":"09:30","call":null,"sources":{"todos":true}}`,
 		"not an object":         `[1]`,
 	} {
 		if _, err := settingCheck(json.RawMessage(raw)); err == nil {
@@ -428,6 +448,89 @@ func TestSchedule(t *testing.T) {
 	}
 }
 
+func TestScheduleSundayRolloverIntoMonday(t *testing.T) {
+	ctx := context.Background()
+	loc, _ := time.LoadLocation("Asia/Shanghai")
+	sundayEvening := json.RawMessage(`{"enabled":true,"weekday":7,"time":"20:00","sources":{"todos":true,"assistant":true}}`)
+	sundayLateNight := json.RawMessage(`{"enabled":true,"weekday":7,"time":"23:30","sources":{"todos":true,"assistant":true}}`)
+
+	for name, c := range map[string]struct {
+		setting json.RawMessage
+		now     time.Time
+		wantID  assistantwire.WeeklyReviewID
+		wantTo  string
+		begins  bool
+	}{
+		"before Sunday moment": {
+			setting: sundayEvening,
+			now:     time.Date(2026, 12, 6, 19, 59, 0, 0, loc),
+			wantID:  "2026-W49",
+			begins:  false,
+		},
+		"Monday within 12h late window": {
+			setting: sundayEvening,
+			now:     time.Date(2026, 12, 7, 1, 0, 0, 0, loc),
+			wantID:  "2026-W49",
+			wantTo:  "2026-12-06T20:00:00+08:00",
+			begins:  true,
+		},
+		"Monday at 12h late cutoff": {
+			setting: sundayEvening,
+			now:     time.Date(2026, 12, 7, 8, 0, 0, 0, loc),
+			wantID:  "2026-W49",
+			wantTo:  "2026-12-06T20:00:00+08:00",
+			begins:  true,
+		},
+		"Monday past 12h late window": {
+			setting: sundayEvening,
+			now:     time.Date(2026, 12, 7, 8, 1, 0, 0, loc),
+			wantID:  "2026-W49",
+			begins:  false,
+		},
+		"ISO year rollover into Monday": {
+			setting: sundayLateNight,
+			now:     time.Date(2027, 1, 4, 0, 30, 0, 0, loc),
+			wantID:  "2026-W53",
+			wantTo:  "2027-01-03T23:30:00+08:00",
+			begins:  true,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, port := serviceAt(t, c.now)
+			port.setting = c.setting
+			s.schedule(ctx)
+			r, found, _ := s.records().review(ctx, c.wantID)
+			if found != c.begins {
+				t.Fatalf("begun %v, want %v: %+v", found, c.begins, r)
+			}
+			if !c.begins {
+				return
+			}
+			if r.To != c.wantTo {
+				t.Fatalf("window ends %s, want %s", r.To, c.wantTo)
+			}
+			s.prepareWaiting(ctx)
+			s.schedule(ctx)
+			if r, _, _ := s.records().review(ctx, c.wantID); r.Version != 1 {
+				t.Fatalf("scheduled twice across Monday rollover: %+v", r)
+			}
+		})
+	}
+
+	// Already scheduled on Sunday: ticking again on Monday morning must not re-schedule.
+	now := time.Date(2026, 12, 6, 20, 0, 0, 0, loc)
+	s, port := serviceAt(t, now)
+	port.setting = sundayEvening
+	s.now = func() time.Time { return now }
+	s.schedule(ctx)
+	s.prepareWaiting(ctx)
+	now = time.Date(2026, 12, 7, 1, 0, 0, 0, loc)
+	s.schedule(ctx)
+	if r, found, _ := s.records().review(ctx, "2026-W49"); !found || r.Version != 1 {
+		t.Fatalf("after Monday tick: found=%v %+v", found, r)
+	}
+}
+
 func TestRoutes(t *testing.T) {
 	loc, _ := time.LoadLocation("Asia/Shanghai")
 	now := time.Date(2026, 12, 4, 17, 0, 0, 0, loc)
@@ -471,7 +574,7 @@ func TestRoutes(t *testing.T) {
 	}
 
 	if rec := do(s.settingsRoute, "GET", "/api/v1/weekly-review/settings", "", ""); rec.Code != 200 ||
-		strings.TrimSpace(rec.Body.String()) != `{"enabled":false,"weekday":5,"time":"17:00","sources":{"todos":true,"assistant":true,"conversations":true,"agents":true,"chats":true,"knowledge":true}}` {
+		strings.TrimSpace(rec.Body.String()) != `{"enabled":false,"weekday":5,"time":"17:00","sources":{"todos":true,"assistant":true,"conversations":true,"agents":true,"chats":true,"knowledge":true},"call":"ring"}` {
 		t.Fatalf("settings %d %s", rec.Code, rec.Body)
 	}
 	if rec := do(s.putSettingsRoute, "PUT", "/api/v1/weekly-review/settings", `{"enabled":true}`, "full"); rec.Code != http.StatusBadRequest || port.setting != nil {
@@ -486,7 +589,7 @@ func TestRoutes(t *testing.T) {
 	}
 	// An older client's two switches: the others keep their value.
 	if rec := do(s.putSettingsRoute, "PUT", "/api/v1/weekly-review/settings", body, "full"); rec.Code != 200 ||
-		strings.TrimSpace(rec.Body.String()) != `{"enabled":true,"weekday":1,"time":"09:00","sources":{"todos":true,"assistant":false,"conversations":true,"agents":true,"chats":true,"knowledge":true}}` {
+		strings.TrimSpace(rec.Body.String()) != `{"enabled":true,"weekday":1,"time":"09:00","sources":{"todos":true,"assistant":false,"conversations":true,"agents":true,"chats":true,"knowledge":true},"call":"ring"}` {
 		t.Fatalf("put %d %s", rec.Code, rec.Body)
 	}
 	if got := settingsOf(port.setting); !got.Enabled || got.Sources.Assistant {
@@ -498,6 +601,15 @@ func TestRoutes(t *testing.T) {
 	}
 	if got := settingsOf(port.setting).Sources; got.Assistant || got.Chats || !got.Todos || !got.Knowledge {
 		t.Fatalf("stored after chats off %+v", got)
+	}
+	// Notifications only for the meeting (#19127); a client that does not know the switch keeps it.
+	if rec := do(s.putSettingsRoute, "PUT", "/api/v1/weekly-review/settings", `{"enabled":true,"weekday":1,"time":"09:00","call":"notify","sources":{}}`, "full"); rec.Code != 200 ||
+		!strings.Contains(rec.Body.String(), `"call":"notify"`) {
+		t.Fatalf("put notify %d %s", rec.Code, rec.Body)
+	}
+	if rec := do(s.putSettingsRoute, "PUT", "/api/v1/weekly-review/settings", chatsOff, "full"); rec.Code != 200 ||
+		settingsOf(port.setting).Call != assistantwire.WeeklyReviewCallModeNotify {
+		t.Fatalf("an older client's put %d %s, stored %s", rec.Code, rec.Body, port.setting)
 	}
 
 	port.loadErr = errors.New("database down")
@@ -519,4 +631,70 @@ func TestEveryKeyIsTranslated(t *testing.T) {
 			t.Fatalf("%s title %q", l, title)
 		}
 	}
+}
+
+func TestSettingsNullsWeekBoundsAndStoreWhitespace(t *testing.T) {
+	base := defaultSettings()
+	for _, bad := range []string{
+		`{"enabled":null,"weekday":5,"time":"17:00","sources":{"todos":true}}`,
+		`{"enabled":true,"weekday":5,"time":"17:00","sources":{"todos":null}}`,
+		`{"enabled":true,"weekday":5,"time":"17:00","sources":{"todos":true}}{"extra":1}`,
+	} {
+		if _, err := parseSettings(json.RawMessage(bad), base); err == nil {
+			t.Fatalf("parseSettings(%s) succeeded, want error", bad)
+		}
+	}
+
+	// idPattern accepts only ISO weeks 01..53, and nil *time.Location defaults to UTC without panicking.
+	for _, invalidID := range []string{"2026-W00", "2026-W54", "2026-W99"} {
+		if idPattern.MatchString(invalidID) {
+			t.Fatalf("idPattern matched out-of-range ISO week %q", invalidID)
+		}
+	}
+	for _, validID := range []string{"2026-W01", "2026-W49", "2026-W53"} {
+		if !idPattern.MatchString(validID) {
+			t.Fatalf("idPattern rejected valid ISO week %q", validID)
+		}
+	}
+	nowUTC := time.Date(2026, 12, 4, 17, 0, 0, 0, time.UTC)
+	if _, _, id, wk := windowAt(nowUTC, nil); id != "2026-W49" || wk != 49 {
+		t.Fatalf("windowAt nil loc = (%s, %d), want (2026-W49, 49)", id, wk)
+	}
+	if due := dueIn(nowUTC, nil, 5, 17*60); !due.Equal(nowUTC) {
+		t.Fatalf("dueIn nil loc = %v, want %v", due, nowUTC)
+	}
+	if s := stamp(nowUTC, nil); s != "2026-12-04T17:00:00Z" {
+		t.Fatalf("stamp nil loc = %q, want 2026-12-04T17:00:00Z", s)
+	}
+
+	// Whitespace-padded "null" records from JSON/JSONB storage are treated as absent rather than zero-value found.
+	ctx := context.Background()
+	svc, port := serviceAt(t, nowUTC)
+	port.rows[reviewKey+"2026-W02"] = json.RawMessage(" null \n")
+	if got, found, err := svc.records().review(ctx, "2026-W02"); err != nil || found {
+		t.Fatalf("whitespace-padded null review = (%+v, %v, %v), want found=false, err=nil", got, found, err)
+	}
+	port.rows[indexKey] = json.RawMessage(" null \n")
+	if idx, err := svc.records().list(ctx); err != nil || len(idx.Reviews) != 0 {
+		t.Fatalf("whitespace-padded null index = (%+v, %v), want empty list", idx, err)
+	}
+	port.rows[scheduleKey] = json.RawMessage(" null \n")
+	if wk, err := svc.records().scheduled(ctx); err != nil || wk != "" {
+		t.Fatalf("whitespace-padded null schedule = (%q, %v), want empty", wk, err)
+	}
+}
+
+// echoPrompts echoes what a setting's line asks the host's catalog for: the language, the key and the arguments in
+// key order (the words themselves: assistant/settings's TestModuleSettingCardLinesInTheOwnersLanguage).
+type echoPrompts struct{ modapi.PromptPort }
+
+func (echoPrompts) Translate(lang, key string, args map[string]any) string {
+	var parts []string
+	for _, k := range slices.Sorted(maps.Keys(args)) {
+		parts = append(parts, k+"="+fmt.Sprint(args[k]))
+	}
+	if len(parts) == 0 {
+		return lang + ":" + key
+	}
+	return lang + ":" + key + "{" + strings.Join(parts, ",") + "}"
 }

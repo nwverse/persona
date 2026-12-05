@@ -2,9 +2,10 @@ package briefing
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"errors"
-	"fmt"
+	"io"
 	"slices"
 	"strings"
 	"time"
@@ -82,7 +83,9 @@ func value(stored json.RawMessage) json.RawMessage {
 
 func check(proposed json.RawMessage) (json.RawMessage, error) {
 	var next *Waits
-	if err := json.Unmarshal(proposed, &next); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(proposed))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&next); err != nil || dec.Decode(&struct{}{}) != io.EOF {
 		return nil, errors.New("value must be the whole BriefingWaits object, or null for the defaults")
 	}
 	if next == nil {
@@ -94,9 +97,13 @@ func check(proposed json.RawMessage) (json.RawMessage, error) {
 	return json.Marshal(next)
 }
 
-func describe(v json.RawMessage) string {
-	w := waitsOf(v)
-	return fmt.Sprintf("stalled=%dm, silent=%dm, orphan=%dm, cards=%dm, max_rows=%d", w.StalledMinutes, w.SilentMinutes, w.OrphanMinutes, w.CardMinutes, w.MaxRows)
+// describe words the waits for the approval card in lang, through prompts (the host's catalog).
+func describe(prompts modapi.PromptPort) func(json.RawMessage, string) string {
+	return func(v json.RawMessage, lang string) string {
+		w := waitsOf(v)
+		return prompts.Translate(lang, "assistant-settings_tool.briefing_waits_line", map[string]any{"stalled": w.StalledMinutes,
+			"silent": w.SilentMinutes, "orphan": w.OrphanMinutes, "cards": w.CardMinutes, "rows": w.MaxRows})
+	}
 }
 
 func (w Waits) CardAfter() time.Duration   { return time.Duration(w.CardMinutes) * time.Minute }
@@ -117,6 +124,9 @@ func OwnerWait(kind string) bool {
 
 // FoldDirection keeps every owner wait and exhausted park, then up to MaxRows other waits. Each group is oldest first.
 func (w Waits) FoldDirection(d *modapi.BriefDirection) {
+	if d == nil {
+		return
+	}
 	rows := append([]modapi.BriefWait{}, d.Waits...)
 	slices.SortStableFunc(rows, func(a, b modapi.BriefWait) int {
 		if ao, bo := OwnerWait(a.Kind), OwnerWait(b.Kind); ao != bo {
@@ -134,7 +144,7 @@ func (w Waits) FoldDirection(d *modapi.BriefDirection) {
 		if c := a.Since.Compare(b.Since); c != 0 {
 			return c
 		}
-		return strings.Compare(a.TodoID+a.InteractionID, b.TodoID+b.InteractionID)
+		return cmp.Or(strings.Compare(a.TodoID, b.TodoID), strings.Compare(a.InteractionID, b.InteractionID))
 	})
 	maxRows := max(0, w.MaxRows)
 	keep := len(rows)

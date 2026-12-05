@@ -1,5 +1,5 @@
 import { t } from "../i18n";
-import { isInternalPrerequisiteHandoff, unmetPrerequisiteIds, type RunningItem } from "./assistant-entries";
+import { isInternalPrerequisiteHandoff, isNotStartedTask, unmetPrerequisiteIds, type RunningItem, type RunningTask } from "./assistant-entries";
 import { backgroundWorkLine, type BackgroundWork } from "./background-work";
 import { startInFlight, type TaskPlan } from "./feed";
 import { activityOf } from "./format";
@@ -99,6 +99,7 @@ export interface RunningOverview {
   queued: OverviewGroup[];
   external: OverviewGroup[];
   standaloneAgents: OverviewStandaloneAgent[];
+  notStarted: RunningTask[];
 }
 
 export interface BuildRunningOverviewInput {
@@ -119,6 +120,7 @@ export interface QueuedRunningTask {
 export interface RunningDetailsPartition {
   working: RunningItem[];
   queued: QueuedRunningTask[];
+  notStarted: RunningTask[];
 }
 
 /** Reads the persisted running-tray view mode from localStorage, defaulting to "details" for backward compatibility. */
@@ -238,6 +240,7 @@ function liveLeadSession(todo: Todo, lookup: SessionLookup): Session | undefined
 
 function todoHasActiveAgent(todo: Todo, runningItem: Extract<RunningItem, { kind: "task" }> | undefined, lookup: SessionLookup): boolean {
   if (isTodoDone(todo) || isCancelled(todo)) return false;
+  if (todo.view?.reason === "queued") return false;
   if (runningItem?.activity) return true;
   if (runningItem?.status === "working") return true;
   for (const agent of todo.agents ?? []) {
@@ -343,7 +346,7 @@ function planTaskQueue(todo: Todo, plans?: Record<string, TaskPlan>): { key?: st
   const matchInPlan = (plan: TaskPlan | undefined) => {
     if (!plan || plan.state !== "started") return undefined;
     for (const task of plan.tasks) {
-      if (task.todo_id !== todo.id || task.error || !task.queue) continue;
+      if (task.todo_id !== todo.id || task.error || !task.queue || task.queue.claimed) continue;
       if (task.queue.reason?.trim() || task.queue.key?.trim()) return task.queue;
     }
     return undefined;
@@ -384,7 +387,7 @@ function isExternallyWaitingTodo(
   lookup?: SessionLookup,
   now = Date.now(),
 ): boolean {
-  if (isTodoDone(todo) || isCancelled(todo)) return false;
+  if (isTodoDone(todo) || isCancelled(todo) || todo.view?.reason === "queued") return false;
   if (hasLegacyExternalAgentBlock(todo, lookup)) return true;
   if (todo.supervision?.state === "parked" || Boolean(todo.supervision?.parked)) return true;
   if (todo.supervision?.state === "pending_review") return true;
@@ -394,7 +397,7 @@ function isExternallyWaitingTodo(
   if (todo.view?.section === "can_wait") return true;
   if (isInternalPrerequisiteHandoff(todo, byId)) return false;
   if (todo.wait && EXTERNAL_WAIT_KINDS.has(todo.wait.kind)) return true;
-  if (todo.view?.section === "waiting" && todo.view?.reason !== "queued") return true;
+  if (todo.view?.section === "waiting") return true;
   if (todo.wait == null && lookup && todoStatus(todo, lookup) === "waiting" && waitReason(todo, lookup, undefined, now) === "external") {
     return true;
   }
@@ -493,7 +496,7 @@ function stepOrder(state: OverviewStep["state"]): number {
 }
 
 /**
- * Partitions In progress Details items into active/working items and natively Queued tasks,
+ * Partitions In progress Details items into working items, Queued tasks and untouched personal to-dos,
  * preserving order within each group and attaching concise unmet `after` prerequisite hints.
  */
 export function partitionRunningDetails({ running, shelved, todos, sessions, plans, now }: BuildRunningOverviewInput): RunningDetailsPartition {
@@ -509,6 +512,7 @@ export function partitionRunningDetails({ running, shelved, todos, sessions, pla
   const lookup = makeSessionLookup([...sessions]);
   const working: RunningItem[] = [];
   const queued: QueuedRunningTask[] = [];
+  const notStarted: RunningTask[] = [];
 
   for (const item of running) {
     if (item.kind === "agent") {
@@ -523,12 +527,14 @@ export function partitionRunningDetails({ running, shelved, todos, sessions, pla
         waitingOnTitles,
         waitingAfter: formatWaitingAfter(waitingOnTitles),
       });
+    } else if (isNotStartedTask(item, byId, plans)) {
+      notStarted.push(item);
     } else {
       working.push(item);
     }
   }
 
-  return { working, queued };
+  return { working, queued, notStarted };
 }
 
 /**
@@ -560,6 +566,9 @@ export function buildRunningOverview({ running, shelved, todos, sessions, plans,
   }
   const lookup = makeSessionLookup([...sessions]);
 
+  const notStarted = taskItems.filter((item) => isNotStartedTask(item, byId, plans));
+  const notStartedIds = new Set(notStarted.map((item) => item.todo.id));
+
   // Index all non-cancelled descendant todos under their top-level open goal,
   // excluding inactive/shelved children so Overview and Details share the same entry boundary.
   const descendantsByRoot = new Map<string, Todo[]>();
@@ -576,6 +585,7 @@ export function buildRunningOverview({ running, shelved, todos, sessions, plans,
   // Group running task items by their top-level open goal ID, preserving first-seen order.
   const groupBuckets = new Map<string, Extract<RunningItem, { kind: "task" }>[]>();
   for (const item of taskItems) {
+    if (notStartedIds.has(item.todo.id)) continue;
     const rootId = resolveTopLevelOpenTodoId(item.todo.id, byId) ?? item.todo.id;
     const bucket = groupBuckets.get(rootId);
     if (bucket) bucket.push(item);
@@ -682,17 +692,18 @@ export function buildRunningOverview({ running, shelved, todos, sessions, plans,
     }
 
     if (!summary) {
-      summary = sanitizeOneLine(rootTodo.notes);
+      summary = sanitizeOneLine(rootTodo.notes_preview ?? rootTodo.notes);
       if (!summary) {
         for (const td of openChildren) {
-          summary = sanitizeOneLine(td.notes);
+          summary = sanitizeOneLine(td.notes_preview ?? td.notes);
           if (summary) break;
         }
       }
     }
 
     // Quiet / externally waiting routing: no active agent AND every open unit is externally waiting/parked.
-    const openUnits = openChildren.length > 0 ? openChildren : [rootTodo];
+    const trackedChildren = openChildren.filter((child) => !notStartedIds.has(child.id));
+    const openUnits = trackedChildren.length > 0 ? trackedChildren : [rootTodo];
     const externalWaiting = !hasActiveAgent && openUnits.every((td) => isExternallyWaitingTodo(td, byId, lookup, now));
     const queued =
       !hasActiveAgent &&
@@ -725,5 +736,7 @@ export function buildRunningOverview({ running, shelved, todos, sessions, plans,
     else active.push(group);
   }
 
-  return { active, queued: queuedGroups, external, standaloneAgents };
+  // A personal to-do already accessible inside a visible group has one home in Overview.
+  const folded = notStarted.filter((item) => !groupBuckets.has(resolveTopLevelOpenTodoId(item.todo.id, byId) ?? item.todo.id));
+  return { active, queued: queuedGroups, external, standaloneAgents, notStarted: folded };
 }

@@ -16,6 +16,8 @@ export interface CallbackAction {
 
 function stringValues(value: unknown): Values {
   if (value === null || typeof value !== "object" || Array.isArray(value)) throw new Error("invalid action values");
+  const proto = Object.getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== null) throw new Error("invalid action values");
   const entries = Object.entries(value);
   if (entries.length > 128 || entries.some(([key, item]) => key.length > 256 || typeof item !== "string" || item.length > 16384)) {
     throw new Error("invalid action values");
@@ -112,3 +114,8 @@ export const Scene = native<SceneProps>("scene");
 export type MapMarkerProps = Omit<Wire.MapMarker, "action"> & { action?: NativeAction | CallbackAction };
 export type MapProps = Omit<ComponentProps<"map">, "markers" | "routes"> & { markers?: MapMarkerProps[]; routes?: Wire.MapRoute[] };
 export const Map = native<MapProps>("map");
+export const CellStrip = native<ComponentProps<"cell_strip">>("cell_strip");
+export const MatrixGrid = native<ComponentProps<"matrix_grid">>("matrix_grid");
+export const Diagram = native<ComponentProps<"diagram">>("diagram");
+export const Formula = native<ComponentProps<"formula">>("formula");
+export const ControlBar = native<ComponentProps<"control_bar">>("control_bar");

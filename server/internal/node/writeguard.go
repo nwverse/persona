@@ -17,9 +17,10 @@ import (
 // "Changing files"): inside the user's home only, once the read guard (pathguard.go) has followed every link, and never in
 // the folders that run Persona and the Mac itself. Outside the home everything stays read-only.
 
-// noWriteDirs are folders under the home that are never written to, whole: the hub's and the node's own state, and
-// the Mac's Library (preferences, keychains, app data) that nothing here should edit by hand.
-var noWriteDirs = []string{".persona", compat.StateDir, "Library"}
+// noWriteDirs are folders under the home that are never written to, whole: the hub's and the node's own state,
+// the Mac's Library (preferences, keychains, app data), and the system trash folders that nothing here should
+// relocate, replace, or edit by hand.
+var noWriteDirs = []string{".persona", compat.StateDir, "Library", ".Trash", ".local/share/Trash"}
 
 func errManagerReadOnly(path string) error {
 	return &rpc.Error{Code: proto.CodeReadOnly, Message: fmt.Sprintf("%s is in a manager's folder, which is read-only from the phone", path)}
@@ -71,20 +72,143 @@ func (n *Node) writable(real string) error {
 	// The data folder wherever PERSONA_HOME puts it (its extensions, knowledge base, managers), as the read guard
 	// finds it (#5694). With PERSONA_HOME=~ it is the home itself, which stays writable.
 	for _, dir := range n.dataDirs() {
-		if !isHome(dir, n.home) && (p == dir || strings.HasPrefix(p, dir+"/")) {
-			return errReadOnly(real)
+		if !isHome(dir, n.home) {
+			if p == dir || strings.HasPrefix(p, dir+"/") {
+				return errReadOnly(real)
+			}
+			if drel, ok := homeRel(dir, n.home); ok && (rel == drel || strings.HasPrefix(rel, drel+"/")) {
+				return errReadOnly(real)
+			}
 		}
 	}
 	return nil
 }
 
+// writableTree says whether real (absolute, clean, links already followed) may be relocated, trashed, or placed as a
+// whole entry (file.rename, file.move, file.trash, file.restore, file.copy). Beyond writable(real), it refuses any
+// path equal to or an ancestor of a protected secret/state directory or known agent config directory so relocating an
+// ancestor cannot move secrets outside the guard and placing a directory or symlink there cannot plant protected files.
+func (n *Node) writableTree(real string) error {
+	if err := n.writable(real); err != nil {
+		return err
+	}
+	if n.hasProtectedDescendant(real) {
+		return errReadOnly(real)
+	}
+	return nil
+}
+
+func pathIsOrContains(dir, target string) bool {
+	return target == dir || strings.HasPrefix(target, dir+"/")
+}
+
+// evalExistingPrefix resolves symlinks in the longest existing prefix of path and rejoins the remaining tail so paths
+// under a symlinked root (e.g. /var -> /private/var on macOS) match even before the target directory exists on disk.
+func evalExistingPrefix(path string) string {
+	path = filepath.Clean(path)
+	if !filepath.IsAbs(path) {
+		return ""
+	}
+	var tail []string
+	cur := path
+	for {
+		if real, err := evalPathLinks(cur); err == nil {
+			for i := len(tail) - 1; i >= 0; i-- {
+				real = filepath.Join(real, tail[i])
+			}
+			return real
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return ""
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+	}
+}
+
+func (n *Node) protectedTargetUnder(p, rel string, hasRel bool, target string) bool {
+	tf := fold(target)
+	if isHome(tf, n.home) {
+		return false
+	}
+	if pathIsOrContains(p, tf) {
+		return true
+	}
+	if hasRel {
+		if trel, ok := homeRel(tf, n.home); ok && pathIsOrContains(rel, trel) {
+			return true
+		}
+	}
+	if resolved := evalExistingPrefix(target); resolved != "" {
+		rf := fold(resolved)
+		if !isHome(rf, n.home) && pathIsOrContains(p, rf) {
+			return true
+		}
+	}
+	return false
+}
+
+func (n *Node) hasProtectedDescendant(real string) bool {
+	p := fold(filepath.Clean(real))
+	if isHome(p, n.home) {
+		return true
+	}
+	var rel string
+	var hasRel bool
+	if n.home != "" {
+		rel, hasRel = homeRel(p, n.home)
+		if hasRel {
+			for _, d := range secretDirs {
+				if pathIsOrContains(rel, strings.ToLower(d)) {
+					return true
+				}
+			}
+			for _, f := range secretFiles {
+				if pathIsOrContains(rel, strings.ToLower(f)) {
+					return true
+				}
+			}
+			for _, d := range noWriteDirs {
+				if pathIsOrContains(rel, strings.ToLower(d)) {
+					return true
+				}
+			}
+		}
+	}
+	for _, dir := range n.dataDirs() {
+		if !isHome(dir, n.home) {
+			if pathIsOrContains(p, dir) {
+				return true
+			}
+			if hasRel {
+				if drel, ok := homeRel(dir, n.home); ok && pathIsOrContains(rel, drel) {
+					return true
+				}
+			}
+		}
+	}
+	claude, codex := n.knownAgentDirs()
+	for _, list := range [][]string{claude, codex, n.knownAgyDirs()} {
+		for _, c := range list {
+			if n.protectedTargetUnder(p, rel, hasRel, c) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // isHome: the folded path p is the home itself, as written or with its links followed.
 func isHome(p, home string) bool {
+	if home == "" {
+		return false
+	}
 	home = filepath.Clean(home)
 	if p == fold(home) {
 		return true
 	}
-	real, err := filepath.EvalSymlinks(home)
+	real, err := evalPathLinks(home)
 	return err == nil && p == fold(real)
 }
 
@@ -94,7 +218,7 @@ func realHome(home string) string {
 	if home == "" || !filepath.IsAbs(home) {
 		return ""
 	}
-	real, err := filepath.EvalSymlinks(home)
+	real, err := evalPathLinks(home)
 	if err != nil || real == filepath.Clean(home) {
 		return ""
 	}

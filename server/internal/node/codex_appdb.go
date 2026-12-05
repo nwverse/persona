@@ -14,6 +14,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // The Codex App keeps its threads in <CODEX_HOME>/state_<n>.sqlite (table threads). Since it moved their history into
@@ -34,16 +36,16 @@ const codexAppDBRefresh = 5 * time.Second
 const codexAppSidebarMax = 2000
 
 type codexAppThread struct {
-	ID          string `json:"id"`
-	RolloutPath string `json:"rolloutPath"`
-	Title       string `json:"title"`
-	Cwd         string `json:"cwd"`
-	Source      string `json:"source"`
-	Originator  string `json:"originator"`
-	UpdatedAtMs int64  `json:"updatedAtMs"`
-	Paginated   bool   `json:"-"`
-
-	ThreadSource string `json:"threadSource"`
+	ID             string `json:"id"`
+	RolloutPath    string `json:"rolloutPath"`
+	Title          string `json:"title"`
+	Cwd            string `json:"cwd"`
+	Source         string `json:"source"`
+	Originator     string `json:"originator"`
+	UpdatedAtMs    int64  `json:"updatedAtMs"`
+	AttachedParent string `json:"attachedParent"`
+	ThreadSource   string `json:"threadSource"`
+	Paginated      bool   `json:"-"`
 	// Model and Effort are what the App runs the chat with (its model and reasoning_effort columns, #6501): its
 	// history in the App's database says neither. Empty in a schema without them.
 	Model  string `json:"model"`
@@ -125,6 +127,16 @@ func codexAppDBPath(home string) string {
 func codexAppThreads(home string) map[string]codexAppThread {
 	rows, _ := codexAppThreadsWithCursor(home)
 	return rows
+}
+
+// cachedCodexAppThreads returns the last indexed App threads for home without touching the filesystem.
+func cachedCodexAppThreads(home string) map[string]codexAppThread {
+	codexAppDBs.Lock()
+	defer codexAppDBs.Unlock()
+	if c := codexAppDBs.byHome[home]; c != nil {
+		return c.byID
+	}
+	return nil
 }
 
 func codexAppThreadsWithCursor(home string) (map[string]codexAppThread, codexAppThreadsCursor) {
@@ -251,23 +263,34 @@ func readCodexThreads(ctx context.Context, db, where string) (map[string]codexAp
 			`COALESCE(NULLIF(updated_at_ms, 0), updated_at * 1000) AS updatedAtMs` + settings + ` FROM threads WHERE ` + where
 	}
 	target := codexDBTarget(db)
-	query := func(settings string) ([]byte, error) {
-		cmd := exec.CommandContext(cctx, sqlite, "-readonly", "-bail", "-json", "-cmd", ".timeout 2000", target, q(settings))
+	const settings = ", COALESCE(model, '') AS model, COALESCE(reasoning_effort, '') AS effort"
+	const attached = ", attached_thread_parent_id AS attachedParent"
+	query := func(columns string) ([]byte, error) {
+		cmd := exec.CommandContext(cctx, sqlite, "-readonly", "-bail", "-json", "-cmd", ".timeout 2000", target, q(columns))
 		hideCodexSQLiteWindow(cmd)
 		return cmd.Output()
 	}
-	settings := `, COALESCE(model, '') AS model, COALESCE(reasoning_effort, '') AS effort`
-	origin := `, COALESCE(originator, '') AS originator`
-	variants := [...]string{settings + origin + `, COALESCE(thread_source, '') AS threadSource`, settings + origin, origin, settings, ""}
+	const origin = ", COALESCE(originator, '') AS originator"
+	const threadSource = ", COALESCE(thread_source, '') AS threadSource"
+	// Desktop builds added settings, origin, thread source and side-chat ownership in different schema versions.
+	// Try the richest column set first and remember which one this database accepted.
+	variants := [...]string{
+		settings + origin + threadSource + attached, settings + origin + attached, settings + origin + threadSource, settings + origin,
+		settings + attached, origin + attached, origin, settings, attached, "",
+	}
 	start, _ := codexDBColsCache.Load(db)
 	s0, _ := start.(int)
 	var out []byte
 	for i := range variants {
 		idx := (s0 + i) % len(variants)
-		if out, err = query(variants[idx]); err == nil {
+		out, err = query(variants[idx])
+		if err == nil {
 			if idx != s0 {
 				codexDBColsCache.Store(db, idx)
 			}
+			break
+		}
+		if cctx.Err() != nil { // a timeout fails every variant; do not try the rest
 			break
 		}
 	}
@@ -287,6 +310,43 @@ func readCodexThreads(ctx context.Context, db, where string) (map[string]codexAp
 		byID[r.ID] = r
 	}
 	return byID, nil
+}
+
+// linkCodexSides maps the App's explicit attachment edge into the same public session namespace as subagents.
+func (n *Node) linkCodexSides(list []proto.Session) {
+	n.linkCodexSidesIn(list, nil)
+}
+
+func (n *Node) linkCodexSidesIn(list []proto.Session, pass *codexListPass) {
+	if n.codices == nil || len(list) == 0 {
+		return
+	}
+	cfg := n.codexInventory()
+	deadline := time.Now().Add(n.codexHomeListBudget())
+	var parents map[string]string
+	for _, home := range cfg.Homes {
+		if pass.homeUnavailable(home) {
+			continue
+		}
+		ok, absent := n.codexHomeStatus(home, deadline)
+		if !ok {
+			pass.markHomeUnavailable(home)
+			continue
+		}
+		if absent {
+			continue
+		}
+		for id, row := range cachedCodexAppThreads(home) {
+			if !validID(row.AttachedParent) || row.AttachedParent == id {
+				continue
+			}
+			if parents == nil {
+				parents = make(map[string]string)
+			}
+			parents[codexSourceID(home, id, cfg.LegacyHome)] = codexSourceID(home, row.AttachedParent, cfg.LegacyHome)
+		}
+	}
+	linkSideSessions(list, parents)
 }
 
 // readCodexAppProjects reads the migrated App's projects and their roots from its state database (#6388): the

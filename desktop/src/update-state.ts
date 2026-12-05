@@ -99,6 +99,7 @@ export class UpdateController {
   private current: UpdateState = INITIAL_UPDATE_STATE;
   private timer: unknown;
   private started = false;
+  private checkGeneration = 0;
 
   constructor(private readonly deps: UpdateDeps, private readonly interval: number = CHECK_INTERVAL_MS) {}
 
@@ -143,10 +144,11 @@ export class UpdateController {
     const idle = this.current.phase === "idle";
     this.dispatch({ type: "check", manual });
     if (!idle) return;
+    const generation = ++this.checkGeneration;
     void Promise.resolve().then(() => this.deps.check()).then(
       // A check that settles without saying "current" or "available" gave no answer.
-      () => { if (this.current.phase === "checking") this.dispatch({ type: "failed" }); },
-      () => { this.dispatch({ type: "failed" }); },
+      () => { if (this.checkGeneration === generation && this.current.phase === "checking") this.dispatch({ type: "failed" }); },
+      () => { if (this.checkGeneration === generation) this.dispatch({ type: "failed" }); },
     );
   }
 }

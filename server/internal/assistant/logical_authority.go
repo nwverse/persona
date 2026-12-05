@@ -7,6 +7,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -35,6 +37,9 @@ func (a logicalAuthenticated) current() bool {
 }
 
 func (s *Service) Tool(ctx context.Context, call ToolCall) proto.ToolResult {
+	if extwire.IsWebBundleReviewSession(call.SessionID) {
+		return proto.TextResult(i18n.T(s.lang(ctx), "web-bundle.restricted_session"), true)
+	}
 	ctx = asToolCall(ctx) // a model waits on it: its node calls are bounded (tool_node_wait.go)
 	if caller, ok := ctx.Value(logicalAuthenticatedKey{}).(logicalAuthenticated); ok && caller.Machine == call.MachineID && caller.Session == call.SessionID {
 		if caller.current() {
@@ -103,8 +108,10 @@ func (s *Service) logicalNodeRequest(ctx context.Context, machine, method string
 	// card. A pending card fences a switch in SQL (interactions.status='pending'), and a send's own lease fences
 	// the physical delivery it carries.
 	current, err := checkLogicalEpoch(ctx, st, rootMachine, rootSession, c.Epoch)
+	reserved := false
 	if err == nil {
 		err = s.logicalProjectNodeRequest(ctx, current, rootMachine, rootSession, machine, session, method, envelope, &ix)
+		reserved = err == nil && method == "interaction.create"
 	}
 	if err == nil {
 		live := make(chan struct{})
@@ -112,7 +119,13 @@ func (s *Service) logicalNodeRequest(ctx context.Context, machine, method string
 		var projected json.RawMessage
 		projected, err = json.Marshal(envelope)
 		if err == nil {
-			out, handled, err = next(context.WithValue(ctx, logicalAuthenticatedKey{}, verified), rootMachine, method, projected)
+			authorized := context.WithValue(ctx, logicalAuthenticatedKey{}, verified)
+			if method == "assistant.context" && current.ClearFloorSeq != nil {
+				authorized, err = directionClearContext(authorized, st, current)
+			}
+			if err == nil {
+				out, handled, err = next(authorized, rootMachine, method, projected)
+			}
 		}
 		close(live)
 		if err == nil && method == "interaction.create" {
@@ -127,7 +140,7 @@ func (s *Service) logicalNodeRequest(ctx context.Context, machine, method string
 			}
 		}
 	}
-	if method == "interaction.create" {
+	if reserved && !s.logicalInteractionStillPending(ix.ID, out) {
 		if routes, ok := s.store().(logicalInteractionStore); ok {
 			cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 			defer cancel()
@@ -135,6 +148,24 @@ func (s *Service) logicalNodeRequest(ctx context.Context, machine, method string
 		}
 	}
 	return out, handled || err != nil, err
+}
+
+// logicalInteractionStillPending reports whether an interaction reserved by
+// interaction.create remains pending after the RPC returns (for example a
+// detached approval in approvalWaitingWindow, a polling replay returning
+// Pending: true, a resumable card in orphan reconnect grace, or an existing
+// live occurrence preserved after a reused-ID rejection).
+func (s *Service) logicalInteractionStillPending(id string, out any) bool {
+	if res, ok := out.(proto.Resolution); ok && res.Pending {
+		return true
+	}
+	if id == "" {
+		return false
+	}
+	s.fleet.mu.Lock()
+	_, live := s.fleet.interactions[id]
+	s.fleet.mu.Unlock()
+	return live
 }
 
 // logicalSegmentCurrent refuses unless (machine, session) is still c's active segment and, when switching matters,
@@ -226,9 +257,10 @@ func (s *Service) NodeAnswer(ctx context.Context, machine, method string, params
 }
 
 func (s *Service) NodeRequest(ctx context.Context, machine, method string, params json.RawMessage) (any, bool, error) {
-	// A direction request's session_id names the outside coding Agent it reports for (#8236), never the calling
-	// conversation, so it is not remapped or refused as a logical caller.
-	if method == "direction.create" || method == "direction.progress" {
+	// A direction or quiet-send request's session_id names the outside coding Agent it reports for (#8236) or files
+	// (#22440) or references (#22439), never the calling conversation, so it is not remapped or refused as a logical
+	// caller.
+	if method == "direction.create" || method == "direction.progress" || method == "direction.file" || method == "conversation.quiet_send" {
 		return s.nodeRequest(ctx, machine, method, params)
 	}
 	return s.logicalNodeRequest(ctx, machine, method, params, s.nodeRequest)

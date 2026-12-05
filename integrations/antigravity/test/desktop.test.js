@@ -1,18 +1,294 @@
 import assert from 'node:assert/strict'
-import { spawn } from 'node:child_process'
+import { execFileSync, spawn } from 'node:child_process'
 import { createServer } from 'node:http'
-import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { PACKAGES, packageHash, readShipped, storeVersion } from '../../runtime-sdk/index.js'
 import { startFakeNode, until as waitUntil } from '../../runtime-sdk/testing/fake-node.js'
-import { conversationRpc, createDesktopRuntime, extractModelEntries, resolveModel, rpc } from '../lib/desktop.js'
+import { conversationRpc, createDesktopRuntime, extractModelEntries, resolveModel, rpc, findHub } from '../lib/desktop.js'
 import { cleanUserText } from '../lib/map.js'
 
 const DESKTOP_ENTRY = fileURLToPath(new URL('../desktop.mjs', import.meta.url))
+
+const desktopWaitCases = [
+  ['permission', 'summary', { requestedInteraction: { runCommand: {} }, runCommand: { commandLine: 'pwd' } },
+    { tool_name: 'Bash', tool_input: { command: 'pwd', description: '' } },
+    { allow: true }, { runCommand: { confirm: true, proposedCommandLine: 'pwd', submittedCommandLine: 'pwd' } }],
+  ['permission', 'rpc', { requestedInteraction: { runCommand: {} }, runCommand: { commandLine: 'pwd', cwd: '/workspace/command' }, cwd: '/workspace/step' },
+    { cwd: '/workspace/command' }, { allow: true }, { runCommand: { confirm: true, proposedCommandLine: 'pwd', submittedCommandLine: 'pwd' } }],
+  ['permission', 'transcript', { requestedInteraction: { runCommand: {} }, runCommand: { commandLine: 'pwd' }, cwd: '/workspace/step' },
+    { cwd: '/workspace/step' }, { allow: true }, { runCommand: { confirm: true, proposedCommandLine: 'pwd', submittedCommandLine: 'pwd' } }],
+  ['question', 'rpc', { requestedInteraction: { askQuestion: { questions: [
+    { question: 'Which color?', options: [{ id: 'b', text: 'Blue' }] }, { question: 'Which label?' },
+  ] } } }, { questions: [
+    { question: 'Which color?', multi_select: false, options: [{ label: 'Blue' }] },
+    { question: 'Which label?', multi_select: false, options: [] },
+  ] }, { answers: { 'Which color?': 'Blue', 'Which label?': 'Example' } },
+  { askQuestion: { responses: [{ question: 'Which color?', selectedOptionIds: ['b'] }, { question: 'Which label?', writeInResponse: 'Example' }] } }],
+  ['plan', 'transcript', { type: 'PLANNER_RESPONSE', tool_calls: [
+    { name: 'write_to_file', args: { ArtifactMetadata: '{"RequestFeedback":true}', CodeContent: 'Review the plan.' } },
+  ] }, { plan: 'Review the plan.' }, { approve: true }, { approvalInteraction: { confirm: true } }],
+  ['permission', 'rpc', { requestedInteraction: { filePermission: { absolutePathUri: 'file:///example' } } },
+    { tool_input: { file_path: 'file:///example' } }, { allow: true }],
+]
+
+for (const [kind, source, step, cardFields, reply, nativeReply] of desktopWaitCases) {
+  test(`desktop ${kind} from ${source} ${nativeReply ? 'forwards the reply once' : 'withdraws when Desktop answers first'}`, async t => {
+    const dir = mkdtempSync(join(tmpdir(), 'desktop-agy-wait-'))
+    t.after(() => rmSync(dir, { recursive: true, force: true }))
+    const cascadeId = '11111111-2222-4333-8444-555555555555', trajectoryId = 'native-trajectory'
+    const session_id = 'desktop-agy-' + cascadeId, stepIndex = 4
+    const waiting = { ...step, status: source === 'transcript' ? 'WAITING' : 'CORTEX_STEP_STATUS_WAITING' }
+    const node = await startFakeNode(t, { strict: true }), handled = []
+    let resolved = false, deferReply, lists = 0
+    node.resolve = () => new Promise(resolve => { deferReply = resolve })
+    const runtime = createDesktopRuntime({ dir, socketPath: node.path, refreshMs: 0, workingPollMs: 35, pollMs: 25,
+      discover: async () => ({}), call: async (_, method, params) => {
+        if (method === 'GetAllCascadeTrajectories') {
+          lists++
+          return { trajectorySummaries: { [cascadeId]: { trajectoryId, lastModifiedTime: new Date().toISOString(),
+            status: source === 'rpc' && !resolved ? 'CASCADE_RUN_STATUS_RUNNING' : 'CASCADE_RUN_STATUS_IDLE',
+            ...(source === 'summary' ? { waitingSteps: resolved ? [] : [{ stepIndex, step: waiting }] } : {}),
+          } } }
+        }
+        if (method === 'GetCascadeTrajectorySteps' && source === 'rpc') return {
+          steps: [...Array(stepIndex).fill({}), resolved ? { status: 'CORTEX_STEP_STATUS_DONE' } : waiting],
+        }
+        if (method === 'HandleCascadeUserInteraction') handled.push(params)
+        return {}
+      } })
+    t.after(() => runtime.stop())
+    await runtime.start()
+    await waitUntil('Desktop session listed', () => node.last('runtime.sessions')?.sessions[0])
+    if (source === 'transcript') {
+      const folder = join(dir, 'brain', cascadeId, '.system_generated', 'logs')
+      mkdirSync(folder, { recursive: true })
+      await node.peer.call('session.watch', { session_id })
+      writeFileSync(join(folder, 'transcript.jsonl'), JSON.stringify({ step_index: stepIndex, ...waiting }) + '\n')
+    }
+    await waitUntil('one pending card', () => deferReply)
+    assert.equal(node.last('runtime.sessions').sessions[0].status, 'blocked')
+    const card = node.asked[0], listed = lists
+    assert.deepEqual([card.kind, card.session_id], [kind, session_id])
+    if (step.runCommand && !step.runCommand.cwd && !step.cwd) assert.equal(Object.hasOwn(card, 'cwd'), false)
+    for (const [key, value] of Object.entries(cardFields)) assert.deepEqual(card[key], value)
+    await waitUntil('Desktop polled with card pending', () => lists >= listed + 2)
+    assert.equal(node.asked.length, 1)
+    if (nativeReply) {
+      deferReply(reply)
+      await waitUntil('Desktop received the response', () => handled.length)
+      assert.deepEqual(handled, [{ cascadeId, interaction: { trajectoryId, stepIndex, ...nativeReply } }])
+    } else {
+      resolved = true
+      await waitUntil('card withdrawn', () => node.last('interaction.cancel')?.id === card.id)
+      deferReply(reply)
+      await waitUntil('session idle again', () => node.last('runtime.sessions').sessions[0].status === 'idle')
+      assert.deepEqual(handled, [])
+    }
+  })
+}
+
+for (const failure of ['ECONNREFUSED', 'HTTP 500']) {
+  test(`desktop interaction delivery recovers from ${failure}`, async t => {
+    const dir = mkdtempSync(join(tmpdir(), 'desktop-agy-delivery-'))
+    t.after(() => rmSync(dir, { recursive: true, force: true }))
+    const id = '11111111-2222-4333-8444-555555555555', deliveries = [], replies = [], decided = new Set()
+    const node = await startFakeNode(t)
+    let discoveries = 0, polls = 0
+    node.resolve = card => {
+      assert.ok(!decided.has(card.id), 'the node must accept each new card ID')
+      return new Promise(resolve => replies.push(reply => { decided.add(card.id); resolve(reply) }))
+    }
+    const runtime = createDesktopRuntime({ dir, socketPath: node.path, refreshMs: 0, workingPollMs: 25,
+      hubCacheMs: 60000, discover: async () => ({ generation: ++discoveries }),
+      call: async (hub, method, params) => {
+        if (method === 'GetAllCascadeTrajectories') {
+          polls++
+          return { trajectorySummaries: { [id]: { trajectoryId: id, waitingSteps: [
+            { stepIndex: 4, step: { status: 'WAITING', requestedInteraction: { runCommand: {} }, runCommand: { commandLine: 'pwd' } } },
+          ] } } }
+        }
+        if (method === 'HandleCascadeUserInteraction') {
+          deliveries.push({ generation: hub.generation, params })
+          if (deliveries.length === 1) throw Object.assign(new Error(failure), { code: failure })
+        }
+        return {}
+      } })
+    t.after(() => runtime.stop())
+    await runtime.start()
+    await waitUntil('initial card', () => replies.length === 1)
+    replies[0]({ allow: true })
+    if (failure === 'HTTP 500') {
+      await waitUntil('failed delivery is re-asked', () => replies.length === 2)
+      assert.notEqual(node.asked[0].id, node.asked[1].id)
+      assert.match(node.asked[0].id, /-1$/)
+      assert.equal(node.asked[1].id, node.asked[0].id.replace(/-1$/, '-2'))
+      replies[1]({ allow: true })
+    }
+    await waitUntil('delivery retried', () => deliveries.length === 2)
+    assert.deepEqual(deliveries.map(row => row.generation), failure === 'ECONNREFUSED' ? [1, 2] : [1, 1])
+    assert.deepEqual(deliveries[0].params, deliveries[1].params)
+    const settled = polls
+    await waitUntil('polls after successful delivery', () => polls >= settled + 2)
+    assert.equal(node.asked.length, failure === 'ECONNREFUSED' ? 1 : 2)
+  })
+}
+
+test('desktop reads the active hub directory unless a directory was explicit', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'desktop-agy-data-')), primary = join(root, 'primary'), ide = join(root, 'ide')
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const id = '11111111-2222-4333-8444-555555555555', session_id = 'desktop-agy-' + id
+  for (const [base, model] of [[primary, 'pro'], [ide, 'flash']]) {
+    const folder = join(base, 'brain', id, '.system_generated', 'logs')
+    mkdirSync(folder, { recursive: true })
+    writeFileSync(join(base, 'settings.json'), JSON.stringify({ model }))
+    writeFileSync(join(folder, 'transcript.jsonl'), JSON.stringify({ step_index: 0, type: 'USER_INPUT', content: model }) + '\n')
+    const db = new DatabaseSync(join(base, 'conversation_summaries.db'))
+    db.exec(`CREATE TABLE conversation_summaries (conversation_id TEXT, status TEXT, not_fully_idle INTEGER,
+      killed INTEGER, step_count INTEGER, title TEXT, workspace_uris TEXT, last_modified_time TEXT, parent_conversation_id TEXT)`)
+    db.prepare('INSERT INTO conversation_summaries VALUES (?, ?, 0, 0, 1, ?, ?, ?, ?)').run(id, 'IDLE', '', '[]', '', base === ide ? 'parent' : null)
+    db.close()
+  }
+  for (const dir of [undefined, primary]) {
+    const node = await startFakeNode(t)
+    let active = ide
+    const runtime = createDesktopRuntime({ dir, socketPath: node.path, refreshMs: 0, workingPollMs: 0,
+      discover: async () => ({ dir: active }), call: async (_, method) => method === 'GetAllCascadeTrajectories'
+        ? { trajectorySummaries: { [id]: { lastModifiedTime: new Date().toISOString() } } } : {} })
+    t.after(() => runtime.stop())
+    await runtime.start()
+    await waitUntil('session inventory', () => node.last('runtime.sessions')?.sessions.length)
+    for (active of [ide, primary, ide]) {
+      const expected = dir || active, model = expected === ide ? 'flash' : 'pro'
+      const catalog = await node.peer.call('launchers.models', { launcher: 'antigravity-desktop', refresh: true })
+      assert.equal(catalog.models.find(row => row.default).id, model)
+      assert.equal((await node.peer.call('session.items', { session_id })).items[0].text, model)
+      const lists = node.all('runtime.sessions').length
+      runtime.sessionsChanged(0)
+      await waitUntil('updated inventory', () => node.all('runtime.sessions').length > lists)
+      assert.equal(!!node.last('runtime.sessions').sessions[0].agent_introduced, expected === ide)
+    }
+    runtime.stop()
+  }
+})
+
+test('desktop reloads cached models when the hub port or directory changes', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'desktop-agy-catalog-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const node = await startFakeNode(t), loads = []
+  const hubs = [
+    { dir, httpPort: 12345, model: 'pro' },
+    { dir, httpPort: 12346, model: 'flash' },
+    { dir: join(dir, 'ide'), httpPort: 12346, model: 'flash_lite' },
+  ]
+  let active = hubs[0]
+  const runtime = createDesktopRuntime({ dir, socketPath: node.path, refreshMs: 0, workingPollMs: 0,
+    discover: async () => active, call: async () => ({ trajectorySummaries: {} }),
+    discoverModels: async hub => { loads.push(hub.model); return { models: [{ id: hub.model }] } },
+  })
+  t.after(() => runtime.stop())
+  await runtime.start()
+  await node.ready
+  for (active of hubs) {
+    const catalog = await node.peer.call('launchers.models', { launcher: 'antigravity-desktop' })
+    assert.deepEqual(catalog.models.map(model => model.id), [active.model])
+    const loaded = loads.length
+    assert.deepEqual(await node.peer.call('launchers.models', { launcher: 'antigravity-desktop' }), catalog)
+    assert.equal(loads.length, loaded, 'unchanged hubs keep their cached catalog')
+  }
+  assert.deepEqual(loads, hubs.map(hub => hub.model))
+})
+
+test('desktop findHub selects newest live hub, breaks mtime ties by port, and skips dead processes or ports', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'desktop-agy-multi-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  mkdirSync(join(dir, 'daemon'))
+  const servers = [createServer(), createServer()]
+  for (const server of servers) {
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+    t.after(() => new Promise(resolve => server.close(resolve)))
+  }
+  const [low, high] = servers.map(server => server.address().port).sort((a, b) => a - b)
+  const writeHub = (port, time, pid = process.pid) => {
+    const path = join(dir, 'daemon', `hub_${port}.json`)
+    writeFileSync(path, JSON.stringify({ pid, httpPort: port, csrfToken: 'tok' }), { mode: 0o600 })
+    utimesSync(path, time, time)
+  }
+  writeHub(low, 2000)
+  writeHub(high, 1000)
+  assert.equal((await findHub(dir)).httpPort, low)
+  assert.equal((await findHub(dir)).dir, dir)
+  writeHub(high, 2000)
+  assert.equal((await findHub(dir)).httpPort, high)
+  const kill = process.kill.bind(process), deadPid = 2147483647
+  t.mock.method(process, 'kill', (pid, signal) => {
+    if (pid === deadPid) throw Object.assign(new Error('dead'), { code: 'ESRCH' })
+    assert.equal(signal, 0)
+    return kill(pid, signal)
+  })
+  writeHub(high, 3000, deadPid)
+  assert.equal((await findHub(dir)).httpPort, low)
+  t.mock.method(process, 'kill', () => { throw Object.assign(new Error('permission'), { code: 'EPERM' }) })
+  assert.equal((await findHub(dir)).httpPort, high)
+  const highServer = servers.find(server => server.address().port === high)
+  await new Promise(resolve => highServer.close(resolve))
+  assert.equal((await findHub(dir)).httpPort, low)
+})
+
+test('desktop findHub discovers antigravity-ide with omitted dir and scopes all explicit directories', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'desktop-agy-ide-'))
+  t.after(() => rmSync(home, { recursive: true, force: true }))
+  const server = createServer()
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  t.after(() => new Promise(resolve => server.close(resolve)))
+  const port = server.address().port
+  const dir = join(home, '.gemini', 'antigravity'), ide = join(home, '.gemini', 'antigravity-ide')
+  const writeHub = (base, token, time) => {
+    mkdirSync(join(base, 'daemon'), { recursive: true })
+    const path = join(base, 'daemon', `hub_${port}.json`)
+    writeFileSync(path, JSON.stringify({ pid: process.pid, httpPort: port, csrfToken: token }), { mode: 0o600 })
+    utimesSync(path, time, time)
+  }
+  const discover = () => JSON.parse(execFileSync(process.execPath, ['--input-type=module', '-e', `
+    import { findHub } from ${JSON.stringify(new URL('../lib/desktop.js', import.meta.url).href)};
+    const results = [];
+    for (const dir of [undefined, ${JSON.stringify(dir)}, ${JSON.stringify(ide)}, ${JSON.stringify(join(home, 'custom'))}]) results.push((await findHub(dir))?.csrfToken ?? null);
+    console.log(JSON.stringify(results));
+  `], { env: { ...process.env, HOME: home, USERPROFILE: home }, encoding: 'utf8', timeout: 5000 }))
+  writeHub(ide, 'ide', 1000)
+  assert.deepEqual(discover(), ['ide', null, 'ide', null])
+  writeHub(dir, 'desktop', 2000)
+  assert.deepEqual(discover(), ['desktop', 'desktop', 'ide', null])
+  writeHub(ide, 'ide', 3000)
+  assert.deepEqual(discover(), ['ide', 'desktop', 'ide', null])
+})
+
+test('desktop initializes first message for empty trajectory sessions without ConversationService', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'desktop-agy-empty-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const id = '66666666-7777-4888-8999-aaaaaaaaaaaa', sent = []
+  let index = -1
+  const node = await startFakeNode(t)
+  const runtime = createDesktopRuntime({ dir, socketPath: node.path, defaultModel: 'pro', workingPollMs: 0,
+    discover: async () => ({}), call: async (_, method, params) => {
+      if (method === 'GetAllCascadeTrajectories') return { trajectorySummaries: { [id]: { stepCount: 0, lastUserInputStepIndex: index } } }
+      if (method === 'GetCascadeTrajectorySteps') return { steps: [{ systemMessage: {} }] }
+      if (method === 'SendUserCascadeMessage') sent.push(params)
+      return {}
+    } })
+  t.after(() => runtime.stop())
+  await runtime.start()
+  await node.ready
+  for (index of [-1, undefined, 0]) {
+    await node.peer.call('session.send', { session_id: 'desktop-agy-' + id, text: 'First message' })
+    assert.deepEqual(sent.at(-1).cascadeConfig, { plannerConfig: { requestedModel: { model: 'pro' } } })
+  }
+})
 
 test('desktop attaches to existing sessions, follows transcripts, and routes only their controls', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'desktop-agy-'))
@@ -176,7 +452,7 @@ test('desktop creates new conversations via ConversationService, selects models,
   assert.equal(items.items[0].text, 'Summarize the changes')
   assert.equal(items.items[0].client_msg_id, 'start-msg-1')
 
-  // Start idle session without prompt and verify follow-up send works without cascadeConfig.
+  // Start idle session without prompt and initialize its first send with the selected model.
   const idle = await node.peer.call('session.start', { cwd: '/workspace/home', model: 'pro', effort: 'high' })
   assert.equal(idle.session.session_id, 'desktop-agy-' + emptyId)
   assert.equal(idle.session.model, 'pro')
@@ -190,14 +466,22 @@ test('desktop creates new conversations via ConversationService, selects models,
   assert.deepEqual(sendCall.params, {
     cascadeId: emptyId,
     items: [{ text: 'First follow-up' }],
+    cascadeConfig: { plannerConfig: { requestedModel: { model: 'pro' } } },
     clientMessageId: 'follow-1',
   })
 
-  // Image prompts remain unsupported on start.
-  await assert.rejects(
-    node.peer.call('session.start', { cwd: '/workspace/home', images: [{ media_type: 'image/png', data: 'abc' }] }),
-    { code: 'unsupported' },
-  )
+  // Inline images support the runtime wire MIME and aliases; paths become escaped local file URIs.
+  const images = [{ mime: 'image/jpeg', data: 'aGVsbG8=' }, { mime_type: 'image/webp', data: 'd29ybGQ=' }, { mimeType: 'image/png', path: '/workspace/photo #1.png' }]
+  const media = [{ media: { mimeType: 'image/jpeg', inlineData: 'aGVsbG8=' } }, { media: { mimeType: 'image/webp', inlineData: 'd29ybGQ=' } }, { media: { mimeType: 'image/png', uri: 'file:///workspace/photo%20%231.png' } }]
+  await node.peer.call('session.send', { session_id: idle.session.session_id, text: 'Describe these', images })
+  assert.deepEqual(lsCalls.filter(c => c.method === 'SendUserCascadeMessage').at(-1).params.items, [{ text: 'Describe these' }, ...media])
+  await node.peer.call('session.send', { session_id: idle.session.session_id, images })
+  assert.deepEqual(lsCalls.filter(c => c.method === 'SendUserCascadeMessage').at(-1).params.items, media)
+  const imageStart = await node.peer.call('session.start', { cwd: '/workspace/home', images, model: 'pro' })
+  assert.equal(imageStart.session.status, 'working')
+  assert.deepEqual(convCalls.filter(c => c.method === 'CreateConversation').at(-1).params.prompt, media)
+  await node.peer.call('session.start', { prompt: 'Describe these', images, model: 'pro' })
+  assert.deepEqual(convCalls.filter(c => c.method === 'CreateConversation').at(-1).params.prompt, [{ text: 'Describe these' }, ...media])
 })
 
 test('desktop supports rename, reversible archive/unarchive, settled interrupt, and probe filtering', async t => {
@@ -960,4 +1244,372 @@ test('desktop.mjs supports --instance, --parent-stdin shutdown, ANTIGRAVITY_APP_
   assert.equal(code, 0)
   const remaining = existsSync(activeDir) ? readdirSync(activeDir) : []
   assert.equal(remaining.some(name => name.startsWith(`${child.pid}-`)), false)
+})
+
+test('desktop history changes when transcript_full.jsonl replaces compact fallback and clears 48KB assistant reply truncation', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'desktop-agy-full-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const key = '44444444-5555-4666-8777-888888888888'
+  const session_id = 'desktop-agy-' + key
+  const folder = join(dir, 'brain', key, '.system_generated', 'logs')
+  mkdirSync(folder, { recursive: true })
+  const compactFile = join(folder, 'transcript.jsonl')
+  const fullFile = join(folder, 'transcript_full.jsonl')
+  const mediumReply = '中文段落与代码块。\n'.repeat(1600).trim() // >24 KiB, <=48 KiB
+  writeFileSync(compactFile, [
+    { step_index: 0, type: 'USER_INPUT', created_at: '2026-12-03T10:00:00Z', content: 'hi' },
+    { step_index: 1, type: 'PLANNER_RESPONSE', created_at: '2026-12-03T10:00:01Z', status: 'DONE', content: 'compact\n<truncated 30000 bytes>' },
+  ].map((s) => JSON.stringify(s)).join('\n') + '\n')
+
+  const node = await startFakeNode(t)
+  const runtime = createDesktopRuntime({
+    dir,
+    socketPath: node.path,
+    pollMs: 50,
+    discover: async () => ({}),
+    call: async (_, method) => method === 'GetAllCascadeTrajectories' ? { trajectorySummaries: { [key]: { lastModifiedTime: '2026-12-03T10:00:02Z', stepCount: 2 } } } : {},
+  })
+  t.after(() => runtime.stop())
+  await runtime.start()
+  await node.ready
+
+  const first = await node.peer.call('session.items', { session_id })
+  assert.match(first.history, /:compact$/)
+  assert.match(first.items[1].text, /<truncated 30000 bytes>/)
+
+  await node.peer.call('session.watch', { session_id })
+  writeFileSync(fullFile, [
+    { step_index: 0, type: 'USER_INPUT', created_at: '2026-12-03T10:00:00Z', content: 'hi' },
+    { step_index: 1, type: 'PLANNER_RESPONSE', created_at: '2026-12-03T10:00:01Z', status: 'DONE', content: mediumReply },
+  ].map((s) => JSON.stringify(s)).join('\n') + '\n')
+
+  await waitUntil('full history pushed', () => node.last('session.items')?.from_seq === 0 && !node.last('session.items')?.history?.endsWith(':compact'))
+  const second = await node.peer.call('session.items', { session_id })
+  assert.doesNotMatch(second.history, /:compact$/)
+  assert.notEqual(second.history, first.history)
+  assert.equal(second.items[1].text, mediumReply)
+  assert.equal(second.items[1].full_size, undefined)
+})
+
+test('desktop pre-filters before reading transcripts, uses compact list reads, invalidates itemsCache on client_msg_id, and stops idle watch list spam', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'desktop-agy-perf-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const makeUuid = n => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`
+  const now = Date.now()
+  const oldTime = new Date(now - 20 * 86400_000)
+  const settledTime = new Date(now - 5_000)
+  const trajs = {}
+  const hotId = makeUuid(1)
+  const oldActiveId = makeUuid(200)
+  const oldInactiveId = makeUuid(201)
+
+  const writeTranscript = (id, file, steps, mtime) => {
+    const folder = join(dir, 'brain', id, '.system_generated', 'logs')
+    mkdirSync(folder, { recursive: true })
+    const p = join(folder, file)
+    writeFileSync(p, steps.map(s => JSON.stringify(s)).join('\n') + '\n')
+    utimesSync(p, mtime, mtime)
+    return p
+  }
+
+  // 85 recent idle sessions; hotId has distinct compact vs full transcripts.
+  for (let i = 1; i <= 85; i++) {
+    const id = makeUuid(i)
+    trajs[id] = { summary: `Recent ${i}`, lastModifiedTime: new Date(now - i * 1000).toISOString(), stepCount: 2 }
+    writeTranscript(id, 'transcript.jsonl', [
+      { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: `Prompt ${i}` },
+      { step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', model: i === 1 ? 'model-recent-1' : undefined, content: i === 1 ? 'compact-list-reply' : `Reply ${i}` },
+    ], settledTime)
+  }
+  writeTranscript(hotId, 'transcript_full.jsonl', [
+    { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'Prompt 1' },
+    { step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', model: 'model-recent-1', content: 'full-only-reply' },
+  ], settledTime)
+
+  // Old (>14 days) active session must stay pinned; old inactive session must be pre-filtered without reading its transcript.
+  trajs[oldActiveId] = { summary: 'Old Active', status: 'CASCADE_RUN_STATUS_RUNNING', lastModifiedTime: oldTime.toISOString(), stepCount: 1 }
+  trajs[oldInactiveId] = { summary: 'Old Inactive', lastModifiedTime: oldTime.toISOString(), stepCount: 1 }
+  writeTranscript(oldInactiveId, 'transcript.jsonl', [
+    { step_index: 0, type: 'PLANNER_RESPONSE', status: 'DONE', model: 'should-never-be-read-old-model', content: 'old' },
+  ], oldTime)
+
+  let listCalls = 0
+  const node = await startFakeNode(t)
+  const runtime = createDesktopRuntime({
+    dir,
+    socketPath: node.path,
+    refreshMs: 0,
+    workingPollMs: 0,
+    pollMs: 25,
+    watchIdleMaxMs: 60,
+    discover: async () => ({}),
+    call: async (_, method) => {
+      if (method === 'GetAllCascadeTrajectories') {
+        listCalls++
+        return { trajectorySummaries: trajs }
+      }
+      if (method === 'GetCascadeTrajectorySteps') {
+        return { steps: [{ userInput: { userConfig: { plannerConfig: { planModel: 'model-recent-1' } } } }] }
+      }
+      return {}
+    },
+  })
+  t.after(() => runtime.stop())
+  await runtime.start()
+  await node.ready
+
+  await waitUntil('initial desktop inventory pushed', () => node.last('runtime.sessions')?.sessions?.length > 0)
+  const sessions = node.last('runtime.sessions').sessions
+  assert.equal(sessions.length, 80, 'recent cap keeps total listed sessions bounded to 80')
+  assert.ok(sessions.some(s => s.session_id === 'desktop-agy-' + oldActiveId), 'old active session stays pinned')
+  assert.equal(sessions.some(s => s.session_id === 'desktop-agy-' + oldInactiveId), false, 'old inactive session excluded')
+
+  // listSessions uses compact transcript.jsonl, never reading transcript_full.jsonl or old inactive transcripts.
+  const hotRow = sessions.find(s => s.session_id === 'desktop-agy-' + hotId)
+  assert.equal(hotRow.last_text, 'compact-list-reply')
+  const catalog = await node.peer.call('launchers.models', { launcher: 'antigravity-desktop', refresh: true })
+  assert.equal(catalog.models.some(m => m.id === 'should-never-be-read-old-model'), false, 'pre-filtered old transcript was never read')
+
+  // On-demand session.items reads transcript_full.jsonl and invalidates cache when recordClientMsgId bumps clientMsgKey.
+  const hotSid = 'desktop-agy-' + hotId
+  const firstItems = await node.peer.call('session.items', { session_id: hotSid })
+  assert.equal(firstItems.items[1].text, 'full-only-reply')
+  const secondItems = await node.peer.call('session.items', { session_id: hotSid })
+  assert.deepEqual(secondItems, firstItems)
+
+  // Watching an idle session does not spam GetAllCascadeTrajectories every pollMs.
+  await node.peer.call('session.watch', { session_id: hotSid })
+  await waitUntil('watch triggered initial refresh', () => listCalls >= 2)
+  const stableCount = listCalls
+  await delay(140)
+  assert.equal(listCalls, stableCount, 'idle watch does not keep calling sessionsChanged/listSessions')
+
+  // Sending with a client_msg_id bumps clientMsgKey and appending transcript pushes via watch.
+  await node.peer.call('session.send', { session_id: hotSid, text: 'Follow up', client_msg_id: 'cid-cache-1' })
+  appendFileSync(
+    join(dir, 'brain', hotId, '.system_generated', 'logs', 'transcript_full.jsonl'),
+    JSON.stringify({ step_index: 2, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'Follow up' }) + '\n',
+  )
+  await waitUntil('watch pushed appended step with client_msg_id', () =>
+    node.last('session.items')?.items?.some(it => it.client_msg_id === 'cid-cache-1'))
+  const afterSendItems = await node.peer.call('session.items', { session_id: hotSid })
+  assert.equal(afterSendItems.items.at(-1).client_msg_id, 'cid-cache-1')
+})
+
+test('desktop refreshWaiting tails large trajectories with PROD_UI verbosity and send falls back on >16 MiB RPC responses', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'desktop-agy-large-rpc-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const waitId = '11111111-bbbb-4ccc-8ddd-111111111111'
+  const fallbackId = '22222222-bbbb-4ccc-8ddd-222222222222'
+  const trajectoryId = 'large-traj-1'
+  const logsB = join(dir, 'brain', fallbackId, '.system_generated', 'logs')
+  mkdirSync(logsB, { recursive: true })
+  writeFileSync(join(logsB, 'transcript.jsonl'), JSON.stringify({
+    step_index: 0, type: 'PLANNER_RESPONSE', status: 'DONE', model: 'claude-opus-5-5-high', content: 'Done',
+  }) + '\n')
+
+  const stepCalls = []
+  const handled = []
+  const sent = []
+  let failSendSteps = false
+  const cachedConfig = { plannerConfig: { planModel: 'gemini-4-neon-high' } }
+  const cachedAgentSpec = { name: 'custom-spec' }
+  const node = await startFakeNode(t, { strict: true })
+  node.resolve = () => ({ allow: true })
+
+  const runtime = createDesktopRuntime({
+    dir,
+    socketPath: node.path,
+    refreshMs: 0,
+    workingPollMs: 0,
+    discover: async () => ({}),
+    call: async (_, method, params) => {
+      if (method === 'GetAllCascadeTrajectories') {
+        return {
+          trajectorySummaries: {
+            [waitId]: {
+              trajectoryId,
+              status: 'CASCADE_RUN_STATUS_RUNNING',
+              stepCount: 2000,
+              lastUserInputStepIndex: 1950,
+              lastModifiedTime: new Date().toISOString(),
+            },
+            [fallbackId]: {
+              trajectoryId: fallbackId,
+              status: 'CASCADE_RUN_STATUS_IDLE',
+              stepCount: 3000,
+              lastUserInputStepIndex: 2900,
+              lastModifiedTime: new Date().toISOString(),
+            },
+          },
+        }
+      }
+      if (method === 'GetCascadeTrajectorySteps') {
+        stepCalls.push(params)
+        if (params.cascadeId === waitId && params.stepOffset === 1984) {
+          const tail = Array.from({ length: 16 }, () => ({ status: 'CORTEX_STEP_STATUS_DONE' }))
+          tail[14] = {
+            status: 'CORTEX_STEP_STATUS_WAITING',
+            requestedInteraction: { runCommand: {} },
+            runCommand: { commandLine: 'echo tail' },
+          }
+          return { steps: tail }
+        }
+        if (params.cascadeId === waitId && params.stepOffset === 1950) {
+          if (failSendSteps) throw new Error('Desktop RPC response is too large')
+          return { steps: [{ userInput: { userConfig: cachedConfig, userAgentSpec: cachedAgentSpec } }] }
+        }
+        if (params.cascadeId === fallbackId) {
+          throw new Error('Desktop RPC response is too large')
+        }
+        return { steps: [] }
+      }
+      if (method === 'HandleCascadeUserInteraction') {
+        handled.push(params)
+        return {}
+      }
+      if (method === 'SendUserCascadeMessage') {
+        sent.push(params)
+        return {}
+      }
+      return {}
+    },
+  })
+  t.after(() => runtime.stop())
+  await runtime.start()
+  await node.ready
+
+  await waitUntil('tail waiting interaction handled with offset-adjusted stepIndex', () => handled.length === 1)
+  const waitStepCall = stepCalls.find(c => c.cascadeId === waitId && c.stepOffset === 1984)
+  assert.deepEqual(waitStepCall, {
+    cascadeId: waitId,
+    stepOffset: 1984,
+    trajectoryVerbosity: 'CLIENT_TRAJECTORY_VERBOSITY_PROD_UI',
+  })
+  assert.equal(stepCalls.some(c => c.stepOffset === 0), false, 'refreshWaiting never requests stepOffset 0 on a 2000-step trajectory')
+  assert.deepEqual(handled[0], {
+    cascadeId: waitId,
+    interaction: {
+      trajectoryId,
+      stepIndex: 1998,
+      runCommand: { confirm: true, proposedCommandLine: 'echo tail', submittedCommandLine: 'echo tail' },
+    },
+  })
+
+  // First send succeeds with PROD_UI verbosity and caches userConfig + customAgentSpec.
+  await node.peer.call('session.send', { session_id: 'desktop-agy-' + waitId, text: 'first' })
+  assert.deepEqual(stepCalls.at(-1), {
+    cascadeId: waitId,
+    stepOffset: 1950,
+    trajectoryVerbosity: 'CLIENT_TRAJECTORY_VERBOSITY_PROD_UI',
+  })
+  assert.deepEqual(sent[0], {
+    cascadeId: waitId,
+    items: [{ text: 'first' }],
+    cascadeConfig: cachedConfig,
+    customAgentSpec: cachedAgentSpec,
+  })
+
+  // Second send hits >16 MiB response error and reuses cached userConfig + customAgentSpec.
+  failSendSteps = true
+  await node.peer.call('session.send', { session_id: 'desktop-agy-' + waitId, text: 'second' })
+  assert.deepEqual(sent[1], {
+    cascadeId: waitId,
+    items: [{ text: 'second' }],
+    cascadeConfig: cachedConfig,
+    customAgentSpec: cachedAgentSpec,
+  })
+
+  // Uncached session hitting >16 MiB falls back to transcript model config rather than failing or omitting cascadeConfig.
+  await node.peer.call('session.send', { session_id: 'desktop-agy-' + fallbackId, text: 'fallback' })
+  assert.deepEqual(sent[2], {
+    cascadeId: fallbackId,
+    items: [{ text: 'fallback' }],
+    cascadeConfig: { plannerConfig: { requestedModel: { model: 'claude-opus-5-5-high' } } },
+  })
+})
+
+test('desktop start and send accept null or omitted images, and resolveModel accepts a null catalog', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'desktop-agy-null-images-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const createdIds = [
+    'aaaaaaaa-1111-4222-8333-444444444444',
+    'bbbbbbbb-1111-4222-8333-444444444444',
+    'cccccccc-1111-4222-8333-444444444444',
+  ]
+  let createIndex = 0
+  const convCalls = []
+  const sent = []
+  const node = await startFakeNode(t)
+  const runtime = createDesktopRuntime({
+    dir,
+    home: '/workspace/home',
+    socketPath: node.path,
+    refreshMs: 0,
+    workingPollMs: 0,
+    discover: async () => ({ httpPort: 42100, csrfToken: 'tok' }),
+    conversationCall: async (_hub, method, params) => {
+      convCalls.push({ method, params })
+      if (method === 'ListConversations') return { conversations: [] }
+      if (method === 'ListModels') return { models: [{ id: 'pro', displayName: 'Pro', default: true }] }
+      if (method === 'CreateConversation') {
+        const id = createdIds[createIndex++]
+        return { conversation: { id, metadata: { createTime: '2026-12-05T00:00:00Z' } } }
+      }
+      if (method === 'GetConversation') return { conversation: { id: params.conversationId } }
+      return {}
+    },
+    call: async (_hub, method, params) => {
+      if (method === 'GetAllCascadeTrajectories') return { trajectorySummaries: {} }
+      if (method === 'SendUserCascadeMessage') {
+        sent.push(params)
+        return {}
+      }
+      return {}
+    },
+  })
+  t.after(() => runtime.stop())
+  await runtime.start()
+  await node.ready
+
+  const startedNull = await node.peer.call('session.start', {
+    cwd: '/workspace/home',
+    prompt: 'Hello with null images',
+    images: null,
+    model: 'pro',
+  })
+  assert.equal(startedNull.session.session_id, 'desktop-agy-' + createdIds[0])
+  assert.deepEqual(convCalls.filter(c => c.method === 'CreateConversation')[0].params.prompt, [{ text: 'Hello with null images' }])
+
+  const startedOmitted = await node.peer.call('session.start', {
+    cwd: '/workspace/home',
+    prompt: 'Hello without images',
+    model: 'pro',
+  })
+  assert.equal(startedOmitted.session.session_id, 'desktop-agy-' + createdIds[1])
+  assert.deepEqual(convCalls.filter(c => c.method === 'CreateConversation')[1].params.prompt, [{ text: 'Hello without images' }])
+
+  const startedIdleNull = await node.peer.call('session.start', {
+    cwd: '/workspace/home',
+    images: null,
+    model: 'pro',
+  })
+  assert.equal(startedIdleNull.session.status, 'idle')
+  assert.equal(convCalls.filter(c => c.method === 'CreateConversation')[2].params.prompt, undefined)
+
+  await node.peer.call('session.send', {
+    session_id: startedNull.session.session_id,
+    text: 'Follow-up with null images',
+    images: null,
+  })
+  await node.peer.call('session.send', {
+    session_id: startedNull.session.session_id,
+    text: 'Follow-up without images',
+  })
+  assert.deepEqual(sent.map(p => p.items), [
+    [{ text: 'Follow-up with null images' }],
+    [{ text: 'Follow-up without images' }],
+  ])
+
+  assert.equal(resolveModel('pro', 'high', null), 'pro')
 })

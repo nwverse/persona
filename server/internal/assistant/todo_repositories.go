@@ -98,7 +98,7 @@ func taskRepositoriesError(w http.ResponseWriter, err error) {
 		status, code = 404, "not_found"
 	} else if errors.As(err, &provider) {
 		code = providerCode(provider)
-		apierr.WriteCode(w, http.StatusConflict, "task_repositories_"+code, i18n.Err("task-repositories."+code, providerArgs(provider)))
+		apierr.WriteCode(w, http.StatusConflict, "task_repositories_"+code, i18n.Err("task-repositories."+providerMessageCode(provider, code), providerArgs(provider)))
 		return
 	} else if errors.As(err, &problem) {
 		code = string(problem)
@@ -176,7 +176,7 @@ func (s *Service) describeTodoRepositories(ctx context.Context, set repository.T
 				row.Links[j].Role = repository.LinkRoleDelivery
 			}
 		}
-		s.describeProviderRow(&row)
+		s.describeProviderRow(ctx, &row)
 		set.Repositories[i] = row
 	}
 	return set, nil
@@ -205,6 +205,11 @@ func (s *Service) setTodoRepositories(ctx context.Context, id string, in reposit
 		explicit = append(explicit, prLinkEditInputs(row.RepoID, row.Links)...)
 	}
 	s.reconcilePRLinkEdit(ctx, id, before, set, explicit)
+	if !slices.EqualFunc(before.Repositories, set.Repositories, func(a, b repository.TaskRepository) bool {
+		return a.SourceSnapshot.Identity.CanonicalURL == b.SourceSnapshot.Identity.CanonicalURL
+	}) {
+		s.categoryAfterTodoWrite(ctx, id)
+	}
 	s.todosChanged(ctx)
 	return s.describeTodoRepositories(ctx, set)
 }

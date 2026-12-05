@@ -70,6 +70,32 @@ func TestFeedMarkSent(t *testing.T) {
 	}
 }
 
+func TestTodayFeedSelectsLocalDateAndConversationOrder(t *testing.T) {
+	d, ctx := open(t), t.Context()
+	at := time.Date(2026, 11, 9, 22, 0, 0, 0, time.UTC) // Nov 10 in the original time zone
+	for _, f := range []FeedRow{
+		{ID: "first", Conversation: "old", Kind: "today", Ref: "2026-11-10", At: at},
+		{ID: "second", Conversation: "middle", Kind: "today", Ref: "2026-11-10", At: at.Add(time.Hour)},
+		{ID: "unrelated", Conversation: "side", Kind: "today", Ref: "2026-11-10", At: at},
+		{ID: "deleted", Conversation: "deleted", Kind: "today", Ref: "2026-11-10", At: at},
+		{ID: "different-kind", Conversation: "main", Kind: "notice", Ref: "2026-11-10", At: at},
+	} {
+		if err := d.AppendFeed(ctx, f); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := d.PutConversationDeletion(ctx, "demo", "deleted", json.RawMessage(`{"session_id":"deleted"}`)); err != nil {
+		t.Fatal(err)
+	}
+	order := []string{"main", "deleted", "middle", "old"}
+	if row, err := d.TodayFeed(ctx, order, "2026-11-10"); err != nil || row == nil || row.ID != "second" {
+		t.Fatalf("same local date: %+v, %v", row, err)
+	}
+	if row, err := d.TodayFeed(ctx, order, "2026-11-11"); err != nil || row != nil {
+		t.Fatalf("next local date: %+v, %v", row, err)
+	}
+}
+
 // MarkFeedSent finds the unsent cards through assistant_feed_unsent rather than scanning the whole feed (#2617).
 // Which index the planner takes is only worth checking on a feed shaped like a real one: on the few rows other tests
 // leave behind, a full scan of the small assistant_feed_sent costs about as little and wins once their leftovers tip
@@ -530,6 +556,47 @@ func TestTaskPlansMadeSince(t *testing.T) {
 	}
 	if strings.Join(got, ",") != "stale_queued:started,0:started,1:started,3:dismissed,4:started" {
 		t.Fatalf("queue candidates = %v", got)
+	}
+}
+
+func TestStartedTaskPlansForTodo(t *testing.T) {
+	database, ctx := open(t), t.Context()
+	todoID := fmt.Sprintf("plan_binding_%d", time.Now().UnixNano())
+	for _, fixture := range []struct {
+		name  string
+		state string
+		key   string
+		value string
+	}{
+		{"first", "started", "todo_id", todoID},
+		{"second", "started", "todo_id", todoID},
+		{"other", "started", "todo_id", todoID + "_other"},
+		{"intent", "started", "reuse_todo", todoID},
+		{"dismissed", "dismissed", "todo_id", todoID},
+		{"open", "open", "todo_id", todoID},
+	} {
+		tasks, err := json.Marshal([]map[string]string{{"title": "First task"}, {fixture.key: fixture.value}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		at := time.Now()
+		if err := database.CreateTaskPlan(ctx, TaskPlanRow{ID: todoID + "_" + fixture.name, Conversation: fixture.name,
+			Tasks: tasks, State: fixture.state, CreatedAt: at, UpdatedAt: at}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	rows, err := database.StartedTaskPlansForTodo(ctx, todoID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := make(map[string]bool, len(rows))
+	for _, row := range rows {
+		got[row.ID] = true
+	}
+	want := map[string]bool{todoID + "_first": true, todoID + "_second": true}
+	if len(rows) != len(want) || !reflect.DeepEqual(got, want) {
+		t.Fatalf("exact started bindings: got %v, want %v", got, want)
 	}
 }
 

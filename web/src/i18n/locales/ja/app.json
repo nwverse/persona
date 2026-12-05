@@ -14,7 +14,7 @@
   "title_kb": "ナレッジ",
   "title_workspace_board": "ワークフローボード",
   "title_todos": "ToDo",
-  "title_machines": "マシン",
+  "title_machines": "リソース",
   "title_settings": "設定",
   "title_agents": "個人エージェント",
   "title_extension": "拡張機能",
@@ -35,9 +35,11 @@
   "title_subscriptions": "購読",
   "new_version": "新しいバージョンがあります",
   "new_version_reload": "再読み込み",
+  "stale_overlay": "ページが更新されました。再読み込みすると開けます。",
   "title_request": "リクエスト",
   "title_compare_runs": "実行を比較",
   "title_space": "スペース",
   "title_new_space": "新しいスペース",
-  "title_weekly_review": "週次レビュー"
+  "title_weekly_review": "週次レビュー",
+  "title_authorize_browser": "ブラウザ拡張機能を承認"
 }

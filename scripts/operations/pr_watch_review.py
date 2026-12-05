@@ -118,8 +118,10 @@ def split_hunk_header(line, old_offset, new_offset, old_count, new_count):
     match = re.fullmatch(r"@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*\n?)", line)
     if match is None:
         raise WatchError("malformed text diff hunk header; review this file manually")
-    old_start = int(match.group(1)) + old_offset - int(old_count == 0)
-    new_start = int(match.group(3)) + new_offset - int(new_count == 0)
+    orig_old_count = int(match.group(2)) if match.group(2) is not None else 1
+    orig_new_count = int(match.group(4)) if match.group(4) is not None else 1
+    old_start = int(match.group(1)) + old_offset - int(old_count == 0 and orig_old_count > 0)
+    new_start = int(match.group(3)) + new_offset - int(new_count == 0 and orig_new_count > 0)
     return "@@ -%d,%d +%d,%d @@%s" % (old_start, old_count, new_start, new_count, match.group(5))
 
 
@@ -287,8 +289,3 @@ def review(repo, pr, worktree, config):
     if len(unique) > 20:
         raise WatchError("aggregated semantic review exceeds the 20-finding publication bound")
     return list(unique.values())
-
-
-def blocking_review(repo, pr, worktree):
-    """Small real-reviewer smoke check, without any GitHub writes."""
-    return review(repo, pr, worktree, {})

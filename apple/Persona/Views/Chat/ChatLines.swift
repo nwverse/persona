@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 import PersonaKit
 import PersonaWire
@@ -303,9 +304,9 @@ struct ChatLines {
                 out.append(.supervision(id: "sv-" + first.id, lines: trace, live: running, source: source))
             }
         }
-        for block in blocks {
+        for (index, block) in blocks.enumerated() {
             let items = Self.transcriptItems(block)
-            var lines = flatLines([block], live: liveID, streaming: streaming)
+            var lines = flatLines([block], live: liveID, streaming: streaming, following: blocks.dropFirst(index + 1).first)
             if foldBackground { lines = lines.map(Self.hidingPrompt) }
             var isLive = false
             if case .turn(let turn) = block { isLive = turn.id == liveID }
@@ -402,9 +403,10 @@ struct ChatLines {
         }
     }
 
-    private func flatLines(_ blocks: [ChatBlock], live liveID: String?, streaming: Bool = false) -> [ChatLine] {
+    private func flatLines(_ blocks: [ChatBlock], live liveID: String?, streaming: Bool = false,
+                           following: ChatBlock? = nil) -> [ChatLine] {
         var out: [ChatLine] = []
-        for block in blocks {
+        for (blockIndex, block) in blocks.enumerated() {
             switch block {
             case .row(let r):
                 if botmuxSession, botmuxMode == .decoded, case .assistant(let item) = r,
@@ -439,6 +441,9 @@ struct ChatLines {
                     // Photos sent with the message (Claude inlines a pasted image path as an image block) sit above
                     // its text, as they did while it was being sent — not in the agent's work.
                     let photos = Self.photos(seg.rows)
+                    #if os(iOS)
+                    let inputLine = firstLine + (seg.user != nil && !photos.isEmpty ? 1 : 0)
+                    #endif
                     if !photos.isEmpty {
                         var line = ChatLine.userImages(id: "img-" + photos[0].id, items: photos)
                         // A photo with no text is an input of its own; photos beside text stay before its divider.
@@ -446,7 +451,18 @@ struct ChatLines {
                         out.append(line)
                     }
                     if let u = seg.user { out.append(.row(u)) }
+                    let anchor = seg.user?.id ?? opening ?? seg.rows.first?.id ?? t.id
                     let last = live && streaming ? nil : seg.rows.lastIndex { if case .assistant = $0 { true } else { false } }
+                    var tail = last
+                    // Opening a live or interrupted exchange puts its preview back between the surrounding steps.
+                    if let index = last, openAll || !openWork.isEmpty, isOpen("w-" + anchor, live: live) {
+                        let later = seg.rows.dropFirst(index + 1)
+                        if later.contains(where: Self.isWorkAfterNarration),
+                           live || (k == segments.count - 1 && Self.interrupted(
+                               seg.rows, trailing: t.trailing, following: blocks.dropFirst(blockIndex + 1).first ?? following)) {
+                            tail = nil
+                        }
+                    }
                     // Only an idle compaction with no later work belongs after the answer. A running turn's
                     // latest narration is not its final answer, and tools can follow it before compaction.
                     let idleCompaction = !live && last.map { index in
@@ -459,30 +475,37 @@ struct ChatLines {
                         guard idleCompaction, let l = last, n > l, case .notice(let i) = seg.rows[n] else { return false }
                         return i.compact != nil
                     })
-                    let work = seg.rows.enumerated().filter { $0.offset != last && !after.contains($0.offset) }.map(\.element)
+                    let work = seg.rows.enumerated().filter { $0.offset != tail && !after.contains($0.offset) }.map(\.element)
                     let items = Self.workItems(work)
                     if !live, !items.isEmpty, items.allSatisfy(Self.isCompaction) {
                         // Only compactions (/compact): dividers across the chat, no work line to open.
                         out += work.filter { if case .notice(let i) = $0 { i.compact != nil } else { false } }.map { .row($0) }
                     } else if !items.isEmpty || live {
-                        let id = "w-" + (seg.user?.id ?? opening ?? seg.rows.first?.id ?? t.id)
                         // The answer and an interrupt end the exchange too; an idle compaction after it does not.
                         let ending = seg.rows.indices.filter { !after.contains($0) }.map { seg.rows[$0] }
                             + (k == segments.count - 1 ? t.trailing : [])
-                        out.append(.work(id: id, items: items, live: live,
+                        out.append(.work(id: "w-" + anchor, items: items, live: live,
                                          start: seg.user?.firstTS ?? (k == 0 ? wokeAt : nil) ?? seg.rows.first?.firstTS ?? t.startedAt,
                                          end: Self.workEnd(ending) ?? seg.rows.last?.lastTS))
                     }
                     // Between the work and the answer: what the work looked at and out-of-band tool UI views. Its id
                     // stays as items arrive so the row updates in place while the turn runs.
-                    out += Self.viewed("vi-" + (seg.user?.id ?? opening ?? seg.rows.first?.id ?? t.id), items)
-                    out += Self.toolViews("tv-" + (seg.user?.id ?? opening ?? seg.rows.first?.id ?? t.id), items)
-                    if let last {
-                        out.append(.row(seg.rows[last]))
+                    out += Self.viewed("vi-" + anchor, items)
+                    out += Self.toolViews("tv-" + anchor, items)
+                    if let tail {
+                        out.append(.row(seg.rows[tail]))
+                        #if os(iOS)
+                        if idleCompaction, case .assistant(let answer) = seg.rows[tail],
+                           let input = seg.user?.userInput ?? photos.first,
+                           let receipt = ChatQuestionReadTarget(inputID: input.id, answeredAt: answer.ts) {
+                            out[inputLine].questionRead = receipt
+                            out[out.count - 1].questionRead = receipt
+                        }
+                        #endif
                         if includeTurnChanges, !live, idleCompaction,
                            seg.user != nil || seg.rows.first?.userInput != nil,
                            !(k == segments.count - 1 && !t.trailing.isEmpty),
-                           case .assistant(let answer) = seg.rows[last],
+                           case .assistant(let answer) = seg.rows[tail],
                            APIErrorInfo.parse(answer.text) == nil,
                            let changes = TurnChanges.of(items, cwd: turnChangesCwd) {
                             let id = "tc-" + (seg.user?.id ?? seg.rows.first?.userInput?.id ?? answer.id)
@@ -564,11 +587,24 @@ struct ChatLines {
     static func foldAPIErrors(_ lines: [ChatLine]) -> [ChatLine] {
         var out: [ChatLine] = []
         out.reserveCapacity(lines.count)
+        #if os(iOS)
+        var receiptInput: Int?
+        #endif
         for line in lines {
             guard case .row(let r) = line.content, let item = r.errorCandidate, let info = APIErrorInfo.parse(item.text) else {
+                #if os(iOS)
+                if line.questionRead != nil, line.questionReadPart == nil { receiptInput = out.count }
+                #endif
                 out.append(line)
                 continue
             }
+            #if os(iOS)
+            // A model error replaces the answer. Its input is no longer an eligible jump target.
+            if let receipt = line.questionRead, let receiptInput, out.indices.contains(receiptInput),
+               out[receiptInput].questionRead == receipt {
+                out[receiptInput].questionRead = nil
+            }
+            #endif
             if let last = out.lastIndex(where: { if case .apiError = $0.content { true } else { false } }),
                case .apiError(let first, let prev, let n) = out[last].content, prev.signature == info.signature,
                out[(last + 1)...].allSatisfy(isRetry) {
@@ -625,18 +661,6 @@ struct ChatLines {
     /// Running and completed work lines both stay folded until the user opens them.
     func isOpen(_ work: String, live: Bool) -> Bool {
         openWork.contains(work) != openAll
-    }
-
-    /// The subagents a work line launched one after another (in parallel), each run in the order they were launched.
-    static func agentRuns(_ items: [WorkItem]) -> [[ToolCall]] {
-        var out: [[ToolCall]] = []
-        var run: [ToolCall] = []
-        for item in items {
-            if case .step(.call(let c)) = item, SubagentCard.isAgent(c) { run.append(c); continue }
-            if !run.isEmpty { out.append(run); run = [] }
-        }
-        if !run.isEmpty { out.append(run) }
-        return out
     }
 
     /// An open work line's subagents launched one after another share one line, their cards in a grid under "Running
@@ -784,6 +808,58 @@ struct ChatLines {
         return false
     }
 
+    private static func isWorkAfterNarration(_ row: ChatRow) -> Bool {
+        switch row {
+        case .tools(let steps): return !steps.isEmpty
+        case .thinking(let item): return !(item.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        case .notice(let item): return item.compact == nil && !SubagentDelivery.isWake(row) && !Self.isEnglishInterrupt(row)
+        default: return false
+        }
+    }
+
+    /// ChatStore leaves the hub's localized English interruption in the exchange's ordered rows.
+    private static func isEnglishInterrupt(_ row: ChatRow) -> Bool {
+        if case .notice(let item) = row { return item.task == nil && item.text == "Interrupted" } // i18n-ignore: transcript marker
+        return false
+    }
+
+    private static func interrupted(_ rows: [ChatRow], trailing: [ChatRow], following: ChatBlock?) -> Bool {
+        let notice = trailing.last { row in
+            if case .notice(let item) = row { return item.modelRefusal == nil && isTurnInterrupt(item) }
+            return false
+        }
+        let stop = [notice, rows.last(where: isEnglishInterrupt)].compactMap { row -> Int? in
+            if case .notice(let item)? = row { return item.seq }
+            return nil
+        }.max()
+        guard let stop else { return false }
+        let nextRow: ChatRow?
+        switch following {
+        case .row(let row): nextRow = row
+        case .turn(let turn): nextRow = turn.ordered.first ?? turn.trailing.first
+        case nil: nextRow = nil
+        }
+        let nextSequence = nextRow.flatMap { transcriptItems($0).first?.seq }
+        func followsStop(_ item: Item) -> Bool { item.seq >= stop }
+        func resultFollowsStop(_ item: Item) -> Bool {
+            // A result can be attached to this call even when it arrived in a later exchange.
+            followsStop(item) && (nextSequence.map { item.seq < $0 } ?? true)
+        }
+        return !rows.contains { row in
+            guard case .tools(let steps) = row else {
+                return !isEnglishInterrupt(row) && transcriptItems(row).contains(where: followsStop)
+            }
+            return steps.contains { step in
+                switch step {
+                case .call(let call):
+                    return followsStop(call.use) || call.result.map(resultFollowsStop) == true
+                        || call.results.contains(where: resultFollowsStop)
+                case .thought(let item), .folded(let item): return followsStop(item)
+                }
+            }
+        }
+    }
+
     /// What a work line folds from these rows: tools, thoughts, notices and the agent's words.
     static func workItems(_ rows: [ChatRow]) -> [WorkItem] {
         var items: [WorkItem] = []
@@ -845,25 +921,69 @@ extension ChatLines {
         feed.filter { $0.kind != .receipt && $0.kind != .report && $0.kind != .review }
     }
 
+    /// When the oldest loaded transcript item happened (mirrors Web `loadedFrom` in `web/src/lib/feed.ts`); nil when
+    /// no loaded item carries a meaningful timestamp.
+    static func loadedFrom<S: Sequence>(_ items: S) -> Date? where S.Element == Item {
+        items.lazy.compactMap(\.ts).first(where: \.isMeaningful)
+    }
+
+    struct FeedWindow: Equatable {
+        var holdUnanchored: Bool
+        var earliest: Date?
+    }
+
+    /// Whether to hold unanchored assistant feed cards and what timestamp cutoff clips historical cards.
+    /// Mirrors Web `holdUnanchoredFeed` (`web/src/views/chat/ChatView.tsx`) and `loadedFrom` (`web/src/lib/feed.ts`):
+    /// while a cold conversation has not loaded its first page yet, or while a non-destructive reload or partial window
+    /// lacks a meaningful timestamp anchor, historical feed cards stay withheld instead of flooding ahead of `GET /items`.
+    /// Once `loadedOnce` is true for a genuinely empty complete conversation (`!hasMore`), feed cards render normally.
+    static func feedWindow<S: Collection>(
+        assistant: Bool,
+        viewingBranchHistory: Bool,
+        loadedOnce: Bool,
+        hasMore: Bool,
+        reloadingHistory: Bool,
+        items: S,
+        anchored: Bool = true
+    ) -> FeedWindow where S.Element == Item {
+        guard assistant, !viewingBranchHistory else {
+            return FeedWindow(holdUnanchored: false, earliest: nil)
+        }
+        if (!loadedOnce || !anchored) && items.isEmpty {
+            return FeedWindow(holdUnanchored: true, earliest: nil)
+        }
+        guard hasMore || reloadingHistory else {
+            return FeedWindow(holdUnanchored: false, earliest: nil)
+        }
+        guard let anchor = loadedFrom(items) else {
+            return FeedWindow(holdUnanchored: true, earliest: nil)
+        }
+        return FeedWindow(holdUnanchored: false, earliest: hasMore ? anchor : nil)
+    }
+
     /// The lines with what the hub added to an assistant conversation (docs/assistant/unified-entry.md) among them: an item
     /// goes at the end of the exchange it happened in — before the first message sent after it — so a plan card or a
     /// receipt follows the answer of its turn instead of splitting it; what came after the last message goes last.
-    static func mergeFeed(_ lines: [ChatLine], _ feed: [FeedItem]) -> [ChatLine] {
-        guard !feed.isEmpty else { return lines }
+    /// `earliest`: while older transcript pages are still unloaded (`hasMore`), the time of the oldest loaded item
+    /// (`loadedFrom`); older historical feed cards wait for the page that covers them instead of piling up above the
+    /// newest window.
+    static func mergeFeed(_ lines: [ChatLine], _ feed: [FeedItem], earliest: Date? = nil) -> [ChatLine] {
+        let shown = earliest.map { cutoff in feed.filter { $0.at >= cutoff } } ?? feed
+        guard !shown.isEmpty else { return lines }
         var out: [ChatLine] = []
-        out.reserveCapacity(lines.count + feed.count)
+        out.reserveCapacity(lines.count + shown.count)
         var next = 0
         for line in lines {
             if let at = inputTime(line) {
-                while next < feed.count, feed[next].at < at {
-                    out.append(.feed(feed[next]))
+                while next < shown.count, shown[next].at < at {
+                    out.append(.feed(shown[next]))
                     next += 1
                 }
             }
             out.append(line)
         }
-        while next < feed.count {
-            out.append(.feed(feed[next]))
+        while next < shown.count {
+            out.append(.feed(shown[next]))
             next += 1
         }
         return out
@@ -871,8 +991,9 @@ extension ChatLines {
 
     /// The hidden rounds and their feed cards in transcript order. A quiet header has no top-level user input for
     /// `mergeFeed` to place against, so Background activity compares the round's own first timestamp instead.
-    static func mergeActivityFeed(_ lines: [ChatLine], _ feed: [FeedItem]) -> [ChatLine] {
-        guard !feed.isEmpty else { return lines }
+    static func mergeActivityFeed(_ lines: [ChatLine], _ feed: [FeedItem], earliest: Date? = nil) -> [ChatLine] {
+        let shown = earliest.map { cutoff in feed.filter { $0.at >= cutoff } } ?? feed
+        guard !shown.isEmpty else { return lines }
         func start(_ line: ChatLine) -> Date? {
             switch line.content {
             case .supervision(_, let trace, _, _): return trace.flatMap(Self.lineItems).compactMap(\.ts).min()
@@ -884,15 +1005,15 @@ extension ChatLines {
         var next = 0
         for line in lines {
             if let at = start(line) {
-                while next < feed.count, feed[next].at < at {
-                    out.append(.feed(feed[next]))
+                while next < shown.count, shown[next].at < at {
+                    out.append(.feed(shown[next]))
                     next += 1
                 }
             }
             out.append(line)
         }
-        while next < feed.count {
-            out.append(.feed(feed[next]))
+        while next < shown.count {
+            out.append(.feed(shown[next]))
             next += 1
         }
         return out
@@ -1031,4 +1152,201 @@ extension ChatLines {
         default: nil
         }
     }
+
+    // MARK: Flipped LazyVStack row assembly & visibility invariants
+
+    /// Flattens newest-first `placed.rest`, `kept` undelivered messages, and `lines` (with any failed messages placed
+    /// visually above a line in `placed.before`) into one direct row sequence for the flipped `LazyVStack`.
+    static func stackRows(
+        lines: [ChatLine],
+        placed: (before: [String: [PendingMessage]], rest: [PendingMessage]),
+        kept: [UndeliveredMessage]
+    ) -> [ChatStackRow] {
+        var out: [ChatStackRow] = []
+        out.reserveCapacity(placed.rest.count + kept.count + lines.count)
+        for msg in placed.rest.reversed() {
+            out.append(.pending(msg))
+        }
+        for m in kept.reversed() {
+            out.append(.undelivered(m))
+        }
+        for line in lines.reversed() {
+            out.append(.line(line))
+            if let failed = placed.before[line.id], !failed.isEmpty {
+                for msg in failed.reversed() {
+                    out.append(.pending(msg))
+                }
+            }
+        }
+        return out
+    }
+
+    /// The ID of the pending or undelivered row that sits immediately before the newest transcript line in `rows`
+    /// (newest-first order), or nil when no unsent row precedes the newest line.
+    static func rowBeforeNewestID(in rows: [ChatStackRow], newestLineID: String?) -> String? {
+        guard let newestLineID,
+              let newestIndex = rows.firstIndex(where: { $0.id == newestLineID }),
+              newestIndex > 0 else { return nil }
+        let previous = rows[newestIndex - 1]
+        switch previous {
+        case .pending, .undelivered: return previous.id
+        case .line: return nil
+        }
+    }
+
+    /// Returns the first expected-visible row ID that sits strictly between two drawn rows in `rows`
+    /// (newest-first stack order) yet is absent from `drawn`.
+    ///
+    /// In a vertical stack, the rows intersecting the viewport (`threshold: 0.01`) must form a contiguous
+    /// span of visible rows. A missing interior row means `LazyVStack` skipped, evicted, or misplaced it out
+    /// of the visible span while drawing rows on both sides of it.
+    static func missingVisibleRowID(
+        in rows: [ChatStackRow],
+        drawn: Set<String>,
+        assistantStyle: Bool
+    ) -> String? {
+        guard drawn.count >= 2 else { return nil }
+        var firstDrawn: Int?
+        var lastDrawn: Int?
+        for (index, row) in rows.enumerated() where row.expectsVisibleBox(assistantStyle: assistantStyle) {
+            if drawn.contains(row.id) {
+                if firstDrawn == nil { firstDrawn = index }
+                lastDrawn = index
+            }
+        }
+        guard let first = firstDrawn, let last = lastDrawn, last > first + 1 else { return nil }
+        for index in (first + 1)..<last {
+            let row = rows[index]
+            if row.expectsVisibleBox(assistantStyle: assistantStyle), !drawn.contains(row.id) {
+                return row.id
+            }
+        }
+        return nil
+    }
+
+    /// Returns the first expected-visible row ID immediately older than `anchorID` when `anchorID` is drawn
+    /// and the visible viewport extends past `anchorMaxY + spacing + requiredPeek`, yet zero older visible rows
+    /// are reported in `drawn`. `knownNextHeight` guards against `threshold: 0.01` not firing yet when only a
+    /// tiny strip (< 1–2%) of a multi-screen reply peeks onto screen.
+    static func blankRowAboveAnchorID(
+        in rows: [ChatStackRow],
+        drawn: Set<String>,
+        anchorID: String,
+        anchorMaxY: CGFloat,
+        visibleMaxY: CGFloat,
+        spacing: CGFloat,
+        margin: CGFloat = 48,
+        knownNextHeight: CGFloat? = nil,
+        assistantStyle: Bool
+    ) -> String? {
+        let requiredPeek = max(margin, (knownNextHeight ?? 0) * 0.02 + 16)
+        guard drawn.contains(anchorID), visibleMaxY > anchorMaxY + spacing + requiredPeek,
+              let anchorIndex = rows.firstIndex(where: { $0.id == anchorID }),
+              anchorIndex + 1 < rows.count else { return nil }
+        var firstExpectedOlder: String?
+        for row in rows[(anchorIndex + 1)...] where row.expectsVisibleBox(assistantStyle: assistantStyle) {
+            if firstExpectedOlder == nil { firstExpectedOlder = row.id }
+            if drawn.contains(row.id) { return nil }
+        }
+        return firstExpectedOlder
+    }
+
+    /// Whether the flipped lazy stack placed its newest end inconsistently (by estimate or eviction):
+    /// - the end sentinel moved off the stack's top (`startY`),
+    /// - `newestLine` overlaps the sentinel (or sits past it when nothing is drawn in between),
+    /// - when a pending/undelivered row sits directly before `newestLine`, `newestLine` overlaps it, leaves a blank
+    ///   gap past it, or that leading row itself sits off `startY + spacing` when nothing is above it, or
+    /// - a drawn `newestLine` expected to have visible height collapsed to <= 1 pt.
+    static func isStartMisplaced(
+        startY: CGFloat,
+        newestLine: ChatRowSpan?,
+        newestLineID: String?,
+        beforeNewest: ChatRowSpan?,
+        beforeNewestID: String?,
+        beforeNewestIsFirst: Bool,
+        newestAlone: Bool,
+        newestDrawn: Bool,
+        newestExpectedVisible: Bool,
+        spacing: CGFloat,
+        slack: CGFloat
+    ) -> Bool {
+        if abs(startY) > slack { return true }
+        if let beforeNewestID, let before = beforeNewest, before.id == beforeNewestID {
+            if beforeNewestIsFirst {
+                let leadAfter = before.minY - startY - spacing
+                if abs(leadAfter) > slack { return true }
+            }
+            if let newestLineID, let newest = newestLine, newest.id == newestLineID {
+                let gapAfterBefore = newest.minY - before.maxY - spacing
+                if abs(gapAfterBefore) > slack { return true }
+            }
+        }
+        guard let newestLineID, let newest = newestLine, newest.id == newestLineID else { return false }
+        if newestDrawn, newestExpectedVisible, newest.height <= 1 { return true }
+        let after = newest.minY - startY - spacing
+        return after < -slack || (after > slack && newestAlone)
+    }
+}
+
+/// One direct row of the flipped chat `LazyVStack`, newest first (`ChatView.chatRows`).
+/// Keeping pending, undelivered, and transcript rows in a single flat `ForEach` keyed by the same `String`
+/// scroll-target IDs avoids sibling-`ForEach` index shifts, nested empty `ForEach` containers, and UUID-vs-String
+/// identity mismatches under `.scrollTargetLayout()`.
+enum ChatStackRow: Identifiable {
+    case pending(PendingMessage)
+    case undelivered(UndeliveredMessage)
+    case line(ChatLine)
+
+    var id: String {
+        switch self {
+        case .pending(let msg): msg.id.uuidString
+        case .undelivered(let m): "undelivered-" + m.id
+        case .line(let line): line.id
+        }
+    }
+
+    /// Whether this row is guaranteed to lay out a non-empty visible box in the transcript stack.
+    /// Rows that can legitimately resolve to `EmptyView` return `false` so missing-row detection never
+    /// false-positives.
+    func expectsVisibleBox(assistantStyle: Bool) -> Bool {
+        switch self {
+        case .pending, .undelivered:
+            return true
+        case .line(let line):
+            switch line.content {
+            case .row(.assistant(let item)):
+                return assistantStyle || !(item.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            case .answerPart:
+                return true
+            case .row(.user(let item)):
+                return !line.hidesPrompt && !(item.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            case .row(.recap):
+                return true
+            case .row(.image(let item)):
+                return item.image != nil
+            case .work, .workStep, .workEnd, .agentOut, .agents, .toolRun,
+                 .day, .modeChange, .apiError, .recaps, .quick, .placeMap,
+                 .supervision, .supervisionInput, .viewed, .turnChanges, .toolViews:
+                return true
+            case .modelChange:
+                return line.modelNames != nil
+            #if canImport(PersonaAgentSwitch)
+            case .engineSwitch, .engineHistoryNotice:
+                return true
+            #endif
+            case .userImages(_, let items):
+                return items.contains { $0.image != nil }
+            case .row(.thinking), .row(.tools), .row(.notice), .feed:
+                return false
+            }
+        }
+    }
+}
+
+/// Content-space vertical span (`ChatPin.space`) reported by a single chat row.
+nonisolated struct ChatRowSpan: Equatable, Sendable {
+    var id: String
+    var minY: CGFloat
+    var maxY: CGFloat
+    var height: CGFloat { maxY - minY }
 }

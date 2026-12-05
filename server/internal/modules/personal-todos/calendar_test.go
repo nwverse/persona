@@ -75,17 +75,17 @@ func TestPersonalRequestBodiesRejectTrailingDataAndTaskFields(t *testing.T) {
 	}
 }
 
-func TestManifestDeclaresOnlyTheChecklistRoutesAndJob(t *testing.T) {
+func TestManifestDeclaresTheChecklistRoutesToolsAndJob(t *testing.T) {
 	info := Module{}.Info()
-	if !info.DefaultOff() || info.Feature != "module."+info.ID || len(info.Needs)+len(info.Wants)+len(info.MCPTools) != 0 {
+	if !info.DefaultOff() || info.Feature != "module."+info.ID || len(info.Needs)+len(info.Wants) != 0 {
 		t.Fatalf("manifest: %+v", info)
 	}
 	h := &manifestHost{mux: http.NewServeMux()}
 	if err := (Module{}).Register(h); err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Equal(info.HubRoutes, h.routes) || !slices.Equal(info.BackgroundJobs, h.jobs) {
-		t.Fatalf("registered routes %v and jobs %v differ from manifest %+v", h.routes, h.jobs, info)
+	if !slices.Equal(info.HubRoutes, h.routes) || !slices.Equal(info.BackgroundJobs, h.jobs) || !slices.Equal(info.MCPTools, h.tools) {
+		t.Fatalf("registered routes %v, jobs %v and tools %v differ from manifest %+v", h.routes, h.jobs, h.tools, info)
 	}
 	w := httptest.NewRecorder()
 	h.mux.ServeHTTP(w, httptest.NewRequest(http.MethodGet, modapi.PersonalTodosPath+"/items", nil))
@@ -99,6 +99,7 @@ type manifestHost struct {
 	mux    *http.ServeMux
 	routes []string
 	jobs   []string
+	tools  []string
 }
 
 func (h *manifestHost) Logf(string, ...any)    {}
@@ -110,5 +111,9 @@ func (h *manifestHost) AddHubRoute(pattern string, serve http.HandlerFunc) error
 }
 func (h *manifestHost) AddBackgroundJob(name string, _ func(context.Context) error) error {
 	h.jobs = append(h.jobs, name)
+	return nil
+}
+func (h *manifestHost) AddMCPTool(tool modapi.MCPTool) error {
+	h.tools = append(h.tools, tool.Name)
 	return nil
 }

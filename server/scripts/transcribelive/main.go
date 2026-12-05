@@ -17,6 +17,10 @@
 //	go run ./scripts/transcribelive -hub http://127.0.0.1:18660 -token-file <file> -kb <PERSONA_HOME>/data -lang zh-CN -out /tmp/live-zh
 //
 // Use a test hub: the meeting is made up and marked private, and the recording is deleted at the end (-keep keeps it).
+//
+// With -import-wav and -import-textgrid it only makes <out>/meeting.pcm and <out>/script.json from a public corpus
+// meeting (public.go), which the next run reuses; with speakers on the recording, report.json scores the hub's speaker
+// labels against the script (score_hub_speakers.go).
 package main
 
 import (
@@ -96,7 +100,7 @@ func newID() string {
 // to16k resamples mono PCM16 to 16 kHz (linear: enough for speech the service reads back).
 func to16k(pcm []byte, rate int) []byte {
 	if rate == 16000 || rate <= 0 {
-		return pcm
+		return pcm[:len(pcm)&^1]
 	}
 	n := len(pcm) / 2
 	in := make([]float64, n)
@@ -127,6 +131,9 @@ func trim(pcm []byte) []byte {
 	}
 	for b > a && !loud(b-1) {
 		b--
+	}
+	if a >= b {
+		return nil
 	}
 	return pcm[2*max(0, a-1600) : 2*min(n, b+1600)]
 }
@@ -199,6 +206,15 @@ func rescore(dir string) (string, error) {
 		"timing": timing,
 		"labels": labels,
 	}
+	speakersLine := ""
+	if db, err := os.ReadFile(filepath.Join(dir, "detail.json")); err == nil {
+		speakers, err := scoreHubSpeakers(script, hs.Segments, db)
+		if err != nil {
+			return "", err
+		}
+		out["speakers"] = speakers
+		speakersLine = speakersResult(speakers)
+	}
 	rb, err := json.MarshalIndent(out, "", " ")
 	if err != nil {
 		return "", fmt.Errorf("marshal rescore.json: %w", err)
@@ -206,7 +222,7 @@ func rescore(dir string) (string, error) {
 	if err := os.WriteFile(filepath.Join(dir, "rescore.json"), rb, 0o600); err != nil {
 		return "", fmt.Errorf("write rescore.json: %w", err)
 	}
-	return formatResultLine(timing, labels, ""), nil
+	return formatResultLine(timing, labels, "") + speakersLine, nil
 }
 
 // synthesize has the hub read every line aloud (POST /api/v1/extensions/voice/speak) and lays them out with short
@@ -237,7 +253,7 @@ func synthesize(c *client, m *meeting, voices map[string]string, out string) []b
 			body["voice"] = v
 		}
 		var pcm []byte
-		for try := 0; try < 3 && pcm == nil; try++ {
+		for try := 0; try < 3 && len(pcm) == 0; try++ {
 			st, b, h := c.do("POST", "/api/v1/extensions/voice/speak", body)
 			if st != http.StatusOK || len(b) < 16000 {
 				log.Printf("speak line %d: %d %s", i, st, string(b[:min(len(b), 200)]))
@@ -247,7 +263,7 @@ func synthesize(c *client, m *meeting, voices map[string]string, out string) []b
 			fmt.Sscan(h.Get("X-Persona-Audio-Rate"), &rate)
 			pcm = trim(to16k(b, rate))
 		}
-		if pcm == nil {
+		if len(pcm) == 0 {
 			fail("could not have line %d read aloud", i)
 		}
 		l.Start = float64(buf.Len()) / 32000
@@ -281,7 +297,25 @@ func main() {
 	keep := flag.Bool("keep", false, "keep the recording afterwards")
 	synthOnly := flag.Bool("synth-only", false, "only make the meeting's audio")
 	rescoreDir := flag.String("rescore", "", "recompute timing and label scores from <dir>/{script,frames,hub_segments}.json with no hub")
+	importWAV := flag.String("import-wav", "", "with -import-textgrid: a public meeting's 16-bit PCM WAV, to make <out>/meeting.pcm and <out>/script.json")
+	importGrid := flag.String("import-textgrid", "", "with -import-wav: the meeting's Praat TextGrid (long text format, one interval tier per speaker)")
+	importMinutes := flag.Float64("import-minutes", 15, "with -import-wav: keep the meeting's first minutes (0: all)")
 	flag.Parse()
+	if *importWAV != "" || *importGrid != "" {
+		if *importWAV == "" || *importGrid == "" {
+			fail("-import-wav and -import-textgrid go together")
+		}
+		lines, sec, err := importPublic(*importWAV, *importGrid, *lang, *importMinutes, *out)
+		if err != nil {
+			fail("import: %v", err)
+		}
+		voices := map[string]bool{}
+		for _, l := range lines {
+			voices[l.Voice] = true
+		}
+		fmt.Printf("RESULT import: %d lines, %d voices, %.1f s in %s\n", len(lines), len(voices), sec, *out)
+		return
+	}
 	if *rescoreDir != "" {
 		resLine, err := rescore(*rescoreDir)
 		if err != nil {
@@ -426,6 +460,7 @@ func run(c *client, m *meeting, pcm []byte, lang, role, kbDir, out string, keep 
 		}
 		fail("audio socket: %v (%d)", err, code)
 	}
+	defer ws.CloseNow()
 	ws.SetReadLimit(1 << 20)
 	send := func(v any) { b, _ := json.Marshal(v); ws.Write(ctx, websocket.MessageText, b) }
 	send(map[string]any{"type": "start", "at": 0.0, "timeline": timeline()})
@@ -459,7 +494,10 @@ func run(c *client, m *meeting, pcm []byte, lang, role, kbDir, out string, keep 
 			fmu.Unlock()
 			switch f["type"] {
 			case "ready":
-				ready <- f
+				select {
+				case ready <- f:
+				default:
+				}
 			case "line":
 				end, _ := f["end"].(float64)
 				log.Printf("line %v [%.1f-%.1f] +%.1fs %v", f["n"], f["start"], end, at-end, f["text"])
@@ -475,7 +513,10 @@ func run(c *client, m *meeting, pcm []byte, lang, role, kbDir, out string, keep 
 		fail("no ready frame in 30 s")
 	}
 	// Real time, as the phone sends it: 100 ms frames on a monotonic clock, an upload every 15 s with the timeline.
-	t0 = time.Now()
+	start := time.Now()
+	fmu.Lock()
+	t0 = start
+	fmu.Unlock()
 	const frameBytes = 3200
 	nextUpload := 15.0
 	for off, k := 0, 0; off < len(pcm); off, k = off+frameBytes, k+1 {
@@ -502,13 +543,16 @@ func run(c *client, m *meeting, pcm []byte, lang, role, kbDir, out string, keep 
 			nextUpload += 15
 			go upload(map[string]any{"duration": sec})
 		}
-		time.Sleep(time.Until(t0.Add(time.Duration(k+1) * 100 * time.Millisecond)))
+		time.Sleep(time.Until(start.Add(time.Duration(k+1) * 100 * time.Millisecond)))
 	}
 	send(map[string]any{"type": "end", "at": dur})
 	select {
 	case <-closed:
 	case <-time.After(30 * time.Second):
 		log.Print("the socket is still open 30 s after end")
+		cancel()
+		ws.CloseNow()
+		<-closed
 	}
 	completeAt := time.Now()
 	upload(map[string]any{"duration": dur, "complete": true, "ended_at": started.Add(time.Duration(dur * float64(time.Second))).Format(time.RFC3339)})
@@ -669,8 +713,13 @@ func run(c *client, m *meeting, pcm []byte, lang, role, kbDir, out string, keep 
 	report["caption_latency_from_sentence_start"] = summary(captionLat)
 	report["timing"] = timing
 	report["labels"] = labels
+	speakers, err := scoreHubSpeakers(m.Lines, hs.Segments, detail)
+	if err != nil {
+		log.Printf("speakers: %v", err)
+	}
+	report["speakers"] = speakers
 	if !keep {
 		deleteRec()
 	}
-	return report, formatResultLine(timing, labels, minutesState)
+	return report, formatResultLine(timing, labels, minutesState) + speakersResult(speakers)
 }

@@ -396,7 +396,7 @@ func TestExternalCancelAfterModeSyncDoesNotLeakBusy(t *testing.T) {
 		done <- err
 	}()
 	// Wait until assistantSend has entered the send critical section and reached <-modec.
-	time.Sleep(100 * time.Millisecond)
+	time.Sleep(100 * time.Millisecond) // sleep-ok: let the goroutine block on modec before the test cancels it
 	cancel()
 	p.settingsMu.Unlock()
 

@@ -1,6 +1,7 @@
 package host
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -9,12 +10,14 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -39,6 +42,51 @@ func TestMain(m *testing.M) {
 			return extension.InitializeResult{Protocol: 9, ID: "demo", Version: "1.0.0"}, nil
 		}
 		_ = peer.Serve(context.Background(), os.Stdin)
+	case "badproto_exit":
+		sc := bufio.NewScanner(os.Stdin)
+		if sc.Scan() {
+			var req struct {
+				ID string `json:"id"`
+			}
+			_ = json.Unmarshal(sc.Bytes(), &req)
+			_, _ = os.Stdout.WriteString(`{"event":"demo.init_notice","params":{}}` + "\n")
+			waitGate(os.Getenv("HOST_TEST_GATE_ADDR"))
+			reply, _ := json.Marshal(map[string]any{
+				"id":    req.ID,
+				"error": map[string]any{"code": extension.CodeWrongProtocol, "message": "need newer host protocol"},
+			})
+			_, _ = os.Stdout.Write(append(reply, '\n'))
+		}
+		os.Exit(1)
+	case "rpc_final_burst":
+		sc := bufio.NewScanner(os.Stdin)
+		for sc.Scan() {
+			var req struct {
+				ID     string `json:"id"`
+				Method string `json:"method"`
+			}
+			if err := json.Unmarshal(sc.Bytes(), &req); err != nil {
+				continue
+			}
+			switch req.Method {
+			case extension.MInitialize:
+				reply, _ := json.Marshal(map[string]any{
+					"id":     req.ID,
+					"result": extension.InitializeResult{Protocol: extension.Protocol, ID: "demo", Version: "1.0.0"},
+				})
+				_, _ = os.Stdout.Write(append(reply, '\n'))
+			case "demo.burstAndExit":
+				_, _ = os.Stdout.WriteString(`{"event":"demo.slow_first","params":{}}` + "\n")
+				waitGate(os.Getenv("HOST_TEST_GATE_ADDR"))
+				reply, _ := json.Marshal(map[string]any{
+					"id":     req.ID,
+					"result": "final-ok",
+				})
+				_, _ = os.Stdout.Write(append(reply, '\n'))
+				_, _ = os.Stdout.WriteString(`{"event":"demo.last_event","params":{"done":true}}` + "\n")
+				os.Exit(0)
+			}
+		}
 	case "quit": // a program that ends by itself as soon as it starts
 		os.Exit(3)
 	case "lastwords": // a program that says why it is dying right before it exits, like a panic
@@ -53,6 +101,14 @@ func TestMain(m *testing.M) {
 		os.Exit(3)
 	case "mute": // a program that runs but never listens, so /health never answers
 		time.Sleep(time.Hour)
+	case "quietstdin": // as the Go SDK (sdk/go/ext Main): a stdin closed with nothing on it is no stop, SIGTERM is
+		term := make(chan os.Signal, 1)
+		signal.Notify(term, syscall.SIGTERM)
+		if n, _ := io.Copy(io.Discard, os.Stdin); n > 0 {
+			os.Exit(0)
+		}
+		<-term
+		os.Exit(0)
 	case "http":
 		ln, err := net.Listen("unix", os.Getenv("PERSONA_PLUGIN_SOCKET"))
 		if err != nil {
@@ -866,5 +922,30 @@ func TestLogLineCutsOnWholeCharacters(t *testing.T) {
 	}
 	if logs[3] != LogProgram+": "+short {
 		t.Errorf("a short line was changed: %.40q", logs[3])
+	}
+}
+
+// A program stopped before the hub sent it anything (its initialize was not ready yet) cannot tell its stdin closing
+// from a hub that speaks no protocol to it: the Go SDK serves on until SIGTERM. Stop signals it at once instead of
+// waiting StopGrace first, which held every such stop of the built-in Volcengine program 5 seconds (#22184).
+func TestAProgramStoppedBeforeInitializeIsSignalledAtOnce(t *testing.T) {
+	s := spec(t, "quietstdin")
+	s.Startup = true
+	asked := make(chan struct{})
+	s.Init = func(ctx context.Context) (extension.InitializeParams, error) {
+		close(asked) // the program runs; its initialize waits for this, which never returns before the stop
+		<-ctx.Done()
+		return extension.InitializeParams{}, ctx.Err()
+	}
+	p := Start(context.Background(), s)
+	select {
+	case <-asked:
+	case <-time.After(10 * time.Second):
+		t.Fatal("initialize was never asked for")
+	}
+	start := time.Now()
+	p.Stop()
+	if took := time.Since(start); took >= StopGrace {
+		t.Fatalf("Stop took %v: it waited the stdin grace (%v) for a program that was sent nothing", took, StopGrace)
 	}
 }

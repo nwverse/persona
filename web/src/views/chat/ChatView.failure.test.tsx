@@ -7,6 +7,7 @@ import { act, useEffect, useReducer } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Outgoing } from "./Composer";
+import { openFirstScreenGateForRoute } from "../../lib/first-screen-gate";
 import type { Item, Machine, Session } from "../../lib/types";
 
 vi.hoisted(() => {
@@ -65,9 +66,10 @@ vi.mock("../../lib/panel", async (importOriginal) => ({
   ...await importOriginal<typeof import("../../lib/panel")>(),
   usePanel: () => null,
 }));
+const sessionRoute = { name: "session", mid: "hub", sid: "c1" } as const;
 vi.mock("../../lib/router", async (importOriginal) => ({
   ...await importOriginal<typeof import("../../lib/router")>(),
-  useRoute: () => ({ name: "session", mid: "hub", id: "c1" }),
+  useRoute: () => sessionRoute,
 }));
 vi.mock("../assistant/Persona", () => ({ usePersona: () => ({ name: "Persona" }) }));
 vi.mock("../assistant/AssistantChat", () => ({
@@ -137,6 +139,7 @@ const flush = async () => {
 };
 
 beforeEach(() => {
+  openFirstScreenGateForRoute(sessionRoute);
   searchRenders.count = 0;
   localStorage.clear();
   resetMessageFeedback();
@@ -364,7 +367,51 @@ describe("the working chat's outgoing queue", () => {
     if (first === "push") await finish(0, sent);
     await pushQueue([]);
     expect(rows()).toEqual([]);
+    expect(host.querySelectorAll('[data-user-bubble]')).toHaveLength(1);
+    expect(host.querySelector('[data-user-bubble]')?.textContent).toContain(text);
+    expect(host.querySelector('[data-message-feedback="processing"]')).not.toBeNull();
+    transcript.items = [{ id: "u-echo#0", seq: 1, role: "user", kind: "text", text, client_msg_id: bodies[0].client_msg_id, ts: new Date().toISOString() }];
+    act(() => root.render(<ChatView mid="hub" sid="c1" />)); await flush();
+    expect(host.querySelectorAll('[data-user-bubble]')).toHaveLength(1);
+    expect(host.querySelector('[data-user-bubble][data-items="u-echo#0"]')).not.toBeNull();
+    transcript.items = [];
+  });
+
+  it.each(["codex_app_server", "codex_history"])("uses a queued receipt for %s and restores the native queue after remount", async (source_kind) => {
+    const text = "Native follow-up";
+    await open({ ...working, agent: "codex", source_kind, capabilities: { send: true, queue_edit: false, queue_send_now: false } });
+    const sent = sendFromBox({ text, images: [] });
+    await flush();
+    expect(rows()).toHaveLength(0); // No guessed queue support for older turn/steer peers.
+    await finish(0, sent, json({ ok: true, queued: true }));
+    expect(rows()).toHaveLength(1);
+    expect(rows()[0].textContent).toContain(text);
     expect(host.querySelector('[data-user-bubble]')).toBeNull();
+    await open({ ...captured.session!, state: "needs_you", status: "blocked" });
+    expect(rows()).toHaveLength(1); // Queue acceptance does not become delivery when the current turn blocks.
+    await pushQueue([text]);
+    expect(rows()).toHaveLength(1);
+    act(() => root.unmount());
+    root = createRoot(host);
+    await open(captured.session!);
+    expect(rows()).toHaveLength(1);
+    expect(rows()[0].textContent).toContain(text);
+    expect(rows()[0].querySelector('[data-queue-edit]')).toBeNull();
+    transcript.items = [{ id: "native-delivered", seq: 1, role: "user", kind: "text", text, client_msg_id: bodies[0].client_msg_id, ts: new Date().toISOString() }];
+    await pushQueue([]);
+    expect(rows()).toHaveLength(0);
+    expect(host.querySelector('[data-user-bubble]')?.textContent).toContain(text);
+    expect(bodies).toHaveLength(1);
+    transcript.items = [];
+  });
+
+  it("does not label a Codex steer receipt as queued", async () => {
+    await open({ ...working, agent: "codex", source_kind: "codex_app_server", capabilities: { send: true } });
+    const sent = sendFromBox({ text: "Steered follow-up", images: [] });
+    await flush();
+    await finish(0, sent, json({ ok: true }));
+    expect(rows()).toHaveLength(0);
+    expect(host.querySelector('[data-user-bubble]')).not.toBeNull();
   });
 
   it("reveals a new send past the queue's fold and keeps it visible after confirmation", async () => {
@@ -557,6 +604,8 @@ describe("a refused send's card", () => {
     reply = () => json({ error: "模型没接好", code: "model_missing", action: "connect_model" }, 409);
     await act(async () => void (await captured.onSend!({ text: "你好", images: [] })));
     await flush();
+    // the card comes with its own chunk (ReadinessCards.tsx): under load it is drawn a moment after the send
+    await vi.waitFor(() => expect(host.querySelector('[data-testid="readiness-failure"]')).not.toBeNull(), { timeout: 5000 });
     const card = host.querySelector('[data-testid="readiness-failure"]');
     expect(card?.textContent).toContain("模型没接好");
     // its button is the setup step; its old "重新发送" went: the bubble's 重试 is the one way to send again
@@ -571,7 +620,7 @@ describe("a refused send's card", () => {
     reply = () => json({ error: "模型没接好", code: "model_missing", action: "connect_model" }, 409);
     await act(async () => void (await captured.onSend!({ text: "你好", images: [] })));
     await flush();
-    expect(host.querySelector('[data-testid="readiness-failure"]')).not.toBeNull();
+    await vi.waitFor(() => expect(host.querySelector('[data-testid="readiness-failure"]')).not.toBeNull(), { timeout: 5000 });
     reply = () => json({});
     await act(async () => void (await captured.onSend!({ text: "再来", images: [] })));
     await flush();
@@ -754,7 +803,9 @@ describe("a send whose answer came back in doubt (the hub stopped waiting, the m
   });
 
   it("shows a lookup failure, then offers a same-ID retry when the hub confirms no operation", async () => {
-    act(() => root.render(<ChatView mid="hub" sid="c1" />));
+    await act(async () => root.render(<ChatView mid="hub" sid="c1" />));
+    // Let the lazy status line start its initial usage read before swapping in the lookup responses.
+    await act(async () => { await vi.dynamicImportSettled(); });
     await flush();
     let sending!: Promise<boolean>;
     act(() => { sending = captured.onSend!({ text: "A message interrupted during reconnect", images: [] }); });
@@ -1390,15 +1441,18 @@ describe("sending in order, and with no row yet", () => {
     }
   });
 
-  it("holds a runtime's box to its full row once that row says it takes no messages", async () => {
+  it("offers continuation when the runtime's full row says it takes no messages", async () => {
     const full = { machine_id: "hub", session_id: "c1", title: "Runtime chat", cwd: "/code", status: "idle", state: "idle", source_kind: "antigravity", capabilities: { read: true } } as Session;
     captured.session = full;
     captured.features = [SESSIONS_LOOKUP_FEATURE];
     vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL) => Promise.resolve(json(String(input).includes("/sessions?") ? { sessions: [full], remove: [], has_more: false, revision: "r", total: 1 } : {}))));
     try {
       act(() => root.render(<ChatView mid="hub" sid="c1" />));
-      await flush();
-      expect(captured.composer).toMatchObject({ disabled: true });
+      await vi.waitFor(async () => {
+        await flush();
+        const footer = host.querySelector("[data-readonly-agent-line]");
+        expect([...footer?.querySelectorAll("button") ?? []].map((button) => button.textContent)).toEqual([t("chat-readonly-agent.start_new")]);
+      });
     } finally {
       captured.features = [];
     }

@@ -295,22 +295,6 @@ extension View {
         modifier(MessageActionBarHost(id: id, text: text, isUser: isUser, date: date, pending: pending, from: from,
                                       delete: delete, starItem: starItem, showsStar: showsStar))
     }
-    /// Messages shown with the bar outside the chat's list (the background tasks' drawer): a tap or a drag there closes
-    /// it, as on the list, and it closes with the sheet (#1388: it stayed until one of its buttons was used).
-    func closesMessageBar() -> some View { modifier(ClosesMessageBar()) }
-}
-
-private struct ClosesMessageBar: ViewModifier {
-    @Environment(MessageMenu.self) private var menu: MessageMenu?
-
-    func body(content: Content) -> some View {
-        content
-            .simultaneousGesture(TapGesture().onEnded { menu?.dismiss() })
-            .onScrollPhaseChange { _, phase in
-                if phase == .tracking || phase == .interacting { menu?.dismiss() }
-            }
-            .onDisappear { menu?.close() }
-    }
 }
 
 private struct MessageLongPress<P: View>: ViewModifier {
@@ -362,6 +346,7 @@ private struct MessageLongPress<P: View>: ViewModifier {
         #if os(iOS)
         bar.starredAction = place.environment?.starredChat?.action(for: bar)
         #endif
+        bar.translate = ReplyTranslations.shared.menuAction(for: bar, in: place.environment)
         let f = place.frames
         let press = CGPoint(x: menu.anchor.x - f.row.minX, y: menu.anchor.y - f.row.minY)
         // Drawn over the page, outside the chat, in the environment it had in the chat (`MessageLift.environment`).
@@ -519,6 +504,8 @@ struct MessageActionBar: View {
     var delete: MessageBarDelete?
     var itemWidth: CGFloat = Self.item
     var starredAction: StarredMenuAction? = nil
+    /// Translate, after Forward / Share: a reply already in the interface language has no button for it under it (#21695).
+    var translate: (() -> Void)? = nil
 
     static let height: CGFloat = 62
     static let item: CGFloat = 58
@@ -613,7 +600,8 @@ struct MessageActionBar: View {
 
     private var items: [Item] {
         var all = [Item(title: String(localized: "Copy [Message Menu 63d90d]"), symbol: Theme.Icon.copy) {
-            UIPasteboard.general.string = text
+            // A reply copies what shows: its translation while one does (#20662).
+            UIPasteboard.general.string = isUser ? text : ReplyTranslations.shared.copied(text: text)
             Haptics.success()
         }]
         // "Select Text", not "Select": next to Copy a bare Select reads as picking messages (WeChat's multi-select); the
@@ -632,6 +620,12 @@ struct MessageActionBar: View {
         } else {
             all.append(Item(title: String(localized: "Share"), symbol: Theme.Icon.share) {
                 menu.sharing = menu.shareMessage(text: text, isUser: isUser, date: date)
+            })
+        }
+        if let translate {
+            all.append(Item(title: String(localized: "Translate [Reply]"), symbol: Theme.Icon.translate) {
+                Haptics.tap()
+                translate()
             })
         }
         if let edit = Self.editAction(id: id, isUser: isUser, menu: menu, pending: pending) {

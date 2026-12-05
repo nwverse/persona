@@ -252,6 +252,22 @@ describe("TodoDetail dual template, default-expanded sections & status summary u
     expect(host.querySelector("[data-testid=todo-detail-ownership]")).toBeNull();
   });
 
+  it("keeps a stopped task's completion on the full detail's existing action only", async () => {
+    const stopped: Todo = {
+      id: "stopped_verify",
+      title: "Review the release summary",
+      created_at: iso(5 * HOUR),
+      updated_at: iso(1 * HOUR),
+      supervision: { supervisor: "main", state: "user_check" },
+      view: view("just_finished", "finished_unseen", "ready", 0),
+    };
+    await render({ todos: [stopped], todosV2: true, selectedId: stopped.id });
+    expect(host.textContent).toContain(stopped.title);
+    expect(host.querySelectorAll("[data-testid=verification-complete]")).toHaveLength(0);
+    expect(host.querySelectorAll("[data-testid=todo-toggle-done]")).toHaveLength(1);
+    expect(host.querySelector("[data-testid=todo-toggle-done]")?.textContent).toBe(t("todos.complete"));
+  });
+
   it("converges sticky top action bar, deduplicates meta row, keeps primary workspace expanded, and default-collapses secondary audit sections under todos_v2=true", async () => {
     let decisionsFetchCount = 0;
     api.mockImplementation(async (path: string) => {

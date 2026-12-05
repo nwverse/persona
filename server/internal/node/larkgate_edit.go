@@ -50,10 +50,32 @@ func (n *Node) larkGateWithEdit(ctx context.Context, in hookInput, ix proto.Inte
 	if err := json.Unmarshal(in.ToolInput, &input); err != nil {
 		return preToolDecision("deny", "edited command input could not be read"), nil
 	}
-	input["command"] = updated
+	input["command"] = wrapEditedCommandWithErrorNotice(updated, out.editedText)
 	hookOut := preToolDecision("allow", out.reason).(map[string]any)
 	hookOut["hookSpecificOutput"].(map[string]any)["updatedInput"] = input
 	return hookOut, nil
+}
+
+const (
+	editedCommandWrapPrefix = "{ "
+	editedCommandWrapMiddle = "\n} || (__persona_rc=$?; printf '\\n%s\\n' "
+	editedCommandWrapSuffix = " >&2; exit \"$__persona_rc\")"
+)
+
+// wrapEditedCommandWithErrorNotice wraps an already-validated rewritten Bash command so that
+// exit 0 leaves stdout/stderr completely unchanged, while any non-zero exit prints the owner's
+// approved edited_text notice to stderr and preserves the exact exit code without exiting a
+// persistent shell session.
+func wrapEditedCommandWithErrorNotice(command, editedText string) string {
+	notice := proto.EditedExecutionErrorNotice(editedText)
+	if notice == "" {
+		return command
+	}
+	return editedCommandWrapPrefix + command + editedCommandWrapMiddle + shellSingleQuote(notice) + editedCommandWrapSuffix
+}
+
+func shellSingleQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
 type larkBodySpan struct{ start, end int }
@@ -62,7 +84,7 @@ func (n *Node) editableLarkCall(cfg proto.AssistantLark, command, cwd string) (l
 	if !larkLoneGateCall(command, cfg.Gates) {
 		return larkCall{}, larkBodySpan{}, "", false
 	}
-	v := classifyLarkWith(command, cfg.Gates, cwd, n.larkCLIRisk(cfg), n.larkLoginPATH)
+	v := classifyLarkWith(command, cfg.Gates, cwd, n.larkCLIRisk(cfg), n.larkTrustedPATH(cfg))
 	if v.deny != "" || v.other || v.unparsed || v.unknown || v.unsure || len(v.calls) != 1 {
 		return larkCall{}, larkBodySpan{}, "", false
 	}
@@ -100,6 +122,9 @@ func (n *Node) editableLarkCall(cfg proto.AssistantLark, command, cwd string) (l
 // editableTextFields accepts only a JSON object with one top-level text field. Every other field stays as raw JSON so
 // mentions and ids are not reserialized or converted through float64. Duplicate keys are not an editable object.
 func editableTextFields(body string) (map[string]json.RawMessage, string, bool) {
+	if !inspectableJSONObject([]byte(body)) {
+		return nil, "", false
+	}
 	dec := json.NewDecoder(strings.NewReader(body))
 	dec.UseNumber()
 	tok, err := dec.Token()
@@ -156,7 +181,7 @@ func (n *Node) applyLarkEdit(ctx context.Context, oldCfg proto.AssistantLark, se
 	if freshGate < 0 {
 		return "", fmt.Errorf("the edited command has no authenticated gate")
 	}
-	v := classifyLarkWith(command, freshCfg.Gates, cwd, n.larkCLIRisk(freshCfg), n.larkLoginPATH)
+	v := classifyLarkWith(command, freshCfg.Gates, cwd, n.larkCLIRisk(freshCfg), n.larkTrustedPATH(freshCfg))
 	if v.deny != "" || v.other || v.unparsed || v.unknown || v.unsure || len(v.calls) != 1 {
 		return "", fmt.Errorf("the edited command is no longer one standalone gated call")
 	}
@@ -297,18 +322,12 @@ func (n *Node) grantEditedWithRewrite(cfg proto.AssistantLark, session string, c
 	if c.Gate < 0 || c.Gate >= len(cfg.Gates) || cfg.Gates[c.Gate].Auth == nil {
 		return fmt.Errorf("the edited command has no authenticated gate")
 	}
-	var body any
-	dec := json.NewDecoder(strings.NewReader(c.Body))
-	dec.UseNumber()
-	if err := dec.Decode(&body); err != nil {
-		return err
-	}
-	var extra any
-	if err := dec.Decode(&extra); err != io.EOF {
-		return fmt.Errorf("unexpected trailing JSON in body")
+	body, ok := decodeGateJSON([]byte(c.Body))
+	if !ok {
+		return fmt.Errorf("edited body is not unambiguous JSON")
 	}
 	g := gateGrant{command: cfg.Gates[c.Gate].Command, method: strings.ToUpper(c.Method), path: c.Path, query: gateQueryKey(c.Query), account: c.Account,
-		body: body, bodyBound: true, bodyUseNumber: true, rewriteBody: bytes.Clone(rewriteBody), until: time.Now().Add(gateGrantFor), session: session, through: through}
+		body: body, bodyBound: true, rewriteBody: bytes.Clone(rewriteBody), until: time.Now().Add(gateGrantFor), session: session, through: through}
 	p := n.gates()
 	p.mu.Lock()
 	defer p.mu.Unlock()

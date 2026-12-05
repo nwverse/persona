@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join, posix } from "node:path";
 import {
   MAC_BUNDLED_PERSONA_LINK,
   linkInstalled,
+  linkStatus,
   macServiceProfilePath,
   personaLinkDataDir,
   personaLinkEnvironment,
@@ -183,5 +184,48 @@ test("runPersonaLink handles missing executables and early-closing helpers witho
     await new Promise<void>(resolve => setImmediate(resolve));
   } finally {
     rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test("PERSONA_HOME trims whitespace and linkStatus checks installation and rejects non-object JSON", async () => {
+  assert.equal(
+    personaLinkDataDir("/Users/example", { env: { PERSONA_HOME: "   " }, platform: "linux" }),
+    "/Users/example/.persona",
+  );
+  assert.equal(
+    personaLinkDataDir("/Users/example", { env: { PERSONA_HOME: "  ~/custom-dir  " }, platform: "linux" }),
+    "/Users/example/custom-dir",
+  );
+  const serviceRoot = "/Users/example/.persona-service";
+  const profileFile = macServiceProfilePath("/Users/example", {});
+  const readFile = (p: string): string => {
+    if (p === profileFile) return JSON.stringify({ persona_home: serviceRoot });
+    throw new Error("ENOENT");
+  };
+  assert.deepEqual(
+    personaLinkEnvironment("/Users/example", { env: { PERSONA_HOME: "   " }, platform: "darwin", readFile }),
+    { PERSONA_HOME: serviceRoot },
+  );
+
+  if (process.platform !== "win32") {
+    const tempHome = mkdtempSync(join(tmpdir(), "persona-link-status-"));
+    try {
+      const binDir = join(tempHome, ".persona", "bin");
+      mkdirSync(binDir, { recursive: true });
+      const sentinel = join(tempHome, "spawned-sentinel");
+      const binPath = join(binDir, name);
+      writeFileSync(binPath, `#!/bin/sh\ntouch "${sentinel}"\nprintf 'null\\n'\n`, "utf8");
+      chmodSync(binPath, 0o755);
+
+      const uninStatus = await linkStatus(tempHome, { env: {}, exists: () => false, bundledExecutable: binPath });
+      assert.equal(uninStatus.available, false);
+      assert.equal(existsSync(sentinel), false);
+
+      const nullStatus = await linkStatus(tempHome, { env: {} });
+      assert.equal(nullStatus.available, false);
+      assert.equal(nullStatus.healthy, false);
+    } finally {
+      rmSync(tempHome, { recursive: true, force: true });
+    }
   }
 });

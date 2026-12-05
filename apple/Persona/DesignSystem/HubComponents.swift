@@ -46,19 +46,6 @@ struct MachineFilterFollowsHub: ViewModifier {
     }
 }
 
-/// Which group of hubs a row or a page is about, as a small chip; nothing with one group.
-struct HubTag: View {
-    @Environment(AppModel.self) private var model
-    var group: String
-
-    var body: some View {
-        if model.isMultiHub {
-            Chip(text: model.groupName(group), symbol: Theme.Icon.hubGroup, shrinks: true)
-                .accessibilityLabel("From \(model.groupName(group))")
-        }
-    }
-}
-
 /// The group a hub-level page (Persona, Inbox, the hub's settings) shows, and the menu to pick another; nothing with
 /// one group. Each group has its own Persona, inbox and settings: they are not merged (docs/archive/operations/plan-hub-mesh.md 2.6).
 struct HubSwitcher: View {

@@ -18,6 +18,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/devicecontrol"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -219,11 +220,16 @@ func (h *Manager) callBrowserTool(ctx context.Context, callerMachine, sessionID,
 			return proto.TextResult("give script: the body of an async function, with task and page (tab p1) at hand", true)
 		}
 		in["script"], in["screenshot"], in["timeout_ms"] = a.Script, true, a.TimeoutMS
+		if refs := h.scriptSecretRefs(a.Script); len(refs) > 0 { // browser_secrets.go
+			return h.callBrowserWithSecrets(ctx, m, sessionID, a.Script, in, refs)
+		}
 		first, _, _ := strings.Cut(strings.TrimSpace(a.Script), "\n")
 		if h.machineExtension(egoExtensionID).Confirm {
-			if ok, outcome := h.approveOutcome(ctx, h.assistantAsker(sessionID, m.cfg.ID), name, i18n.T(h.userLang(), "hub-browser.confirm_script", i18n.Args{"machine": m.name(), "line": first}), args); !ok {
-				h.logf("[%s] browser_run %s (%d bytes)", m.cfg.ID, refusalWord(outcome), len(a.Script))
-				return notApproved(outcome)
+			by := h.callerAsker(callerMachine, sessionID, m.cfg.ID)
+			class := devicecontrol.BrowserScriptDecisionClass(a.Script)
+			if r, _ := h.approveCardWithClass(ctx, by, name, i18n.T(h.userLang(), "hub-browser.confirm_script", i18n.Args{"machine": m.name(), "line": first}), args, class, false); r.Allow == nil || !*r.Allow {
+				h.logf("[%s] browser_run %s (%d bytes)", m.cfg.ID, refusalWord(r.Outcome()), len(a.Script))
+				return notApprovedResolution(r)
 			}
 		}
 	}
@@ -271,8 +277,8 @@ func (h *Manager) fetchBrowserDownload(ctx context.Context, callerMachine, sessi
 		summary := i18n.T(h.userLang(), "hub-browser.confirm_download", i18n.Args{
 			"filename": a.Filename, "source": src.name(), "destination": dst.name(),
 		})
-		if ok, outcome := h.approveOutcome(ctx, h.assistantAsker(sessionID, src.cfg.ID), "browser_fetch_download", summary, args); !ok {
-			return notApproved(outcome)
+		if r, _ := h.approveCardWithClass(ctx, h.callerAsker(callerMachine, sessionID, src.cfg.ID), "browser_fetch_download", summary, args, "", false); r.Allow == nil || !*r.Allow {
+			return notApprovedResolution(r)
 		}
 	}
 	var info proto.BrowserDownloadInfo

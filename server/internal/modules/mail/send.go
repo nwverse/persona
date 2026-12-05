@@ -25,6 +25,18 @@ func RenderMessage(req SendRequest, from Address) ([]byte, error) {
 	if len(req.To) == 0 && len(req.Cc) == 0 && len(req.Bcc) == 0 {
 		return nil, errors.New("mail: no recipients")
 	}
+	if err := validateAddresses(from); err != nil {
+		return nil, err
+	}
+	if err := validateAddresses(req.To...); err != nil {
+		return nil, err
+	}
+	if err := validateAddresses(req.Cc...); err != nil {
+		return nil, err
+	}
+	if err := validateAddresses(req.Bcc...); err != nil {
+		return nil, err
+	}
 
 	var h gomail.Header
 	h.SetDate(time.Now())
@@ -39,10 +51,11 @@ func RenderMessage(req SendRequest, from Address) ([]byte, error) {
 	if len(req.Cc) > 0 {
 		h.SetAddressList("Cc", toNetAddresses(req.Cc))
 	}
-	if req.InReplyTo != "" {
-		h.SetMsgIDList("In-Reply-To", []string{trimMsgID(req.InReplyTo)})
+	inReplyTo := parseMsgIDTokens(req.InReplyTo)
+	if len(inReplyTo) > 0 {
+		h.SetMsgIDList("In-Reply-To", inReplyTo)
 	}
-	if refs := parseReferences(string(req.References), req.InReplyTo); len(refs) > 0 {
+	if refs := parseReferences(string(req.References), inReplyTo); len(refs) > 0 {
 		h.SetMsgIDList("References", refs)
 	}
 
@@ -115,6 +128,15 @@ func htmlPartHeader() gomail.InlineHeader {
 	return gomail.InlineHeader{Header: h}
 }
 
+func validateAddresses(addrs ...Address) error {
+	for _, a := range addrs {
+		if strings.ContainsAny(a.Email, "\r\n") || strings.ContainsAny(a.Name, "\r\n") {
+			return errors.New("mail: invalid address: contains CR or LF")
+		}
+	}
+	return nil
+}
+
 func toNetAddresses(addrs []Address) []*mail.Address {
 	out := make([]*mail.Address, 0, len(addrs))
 	for _, a := range addrs {
@@ -131,19 +153,12 @@ func trimMsgID(s string) string {
 	return s
 }
 
-// parseReferences splits a References value into message ids.
-func parseReferences(refs, inReplyTo string) []string {
-	refs = strings.TrimSpace(refs)
-	if refs == "" {
-		if inReplyTo == "" {
-			return nil
-		}
-		return []string{trimMsgID(inReplyTo)}
-	}
-	var out []string
-	for _, tok := range strings.Fields(refs) {
-		id := trimMsgID(tok)
-		if id != "" {
+// parseReferences splits a References value into message ids and appends any valid
+// In-Reply-To ids not already present (RFC 5322 §3.6.4).
+func parseReferences(refs string, inReplyTo []string) []string {
+	out := parseMsgIDTokens(refs)
+	for _, id := range inReplyTo {
+		if !slices.Contains(out, id) {
 			out = append(out, id)
 		}
 	}

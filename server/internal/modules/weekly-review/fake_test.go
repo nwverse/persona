@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
@@ -30,6 +31,7 @@ type fakePort struct {
 	// The digests' reading: what each source holds (each call gives the window's), the calls, and the model's
 	// answers by system prompt kind ("digest", "narrative").
 	words      []modapi.WeeklyReviewWords
+	agentWords []modapi.WeeklyReviewAgentWords
 	agents     []modapi.WeeklyReviewAgentLine
 	chats      []modapi.WeeklyReviewChatDay
 	lines      []modapi.WeeklyReviewLogLine
@@ -43,8 +45,17 @@ type fakePort struct {
 	quiet    [2]int
 	quietOn  bool
 	bookings int
-	// pushes are the pushes sent: "title|body|link".
+	// pushes are the pushes sent: "title|body|link"; sent is each whole.
 	pushes []string
+	sent   []modapi.WeeklyReviewPush
+	// The meeting's call: what CallMeeting was asked, what it answers (an error, quiet, or no iPhone took it), each
+	// call's state, and the to-dos FinishMeeting finished.
+	callAsks  []modapi.WeeklyReviewCall
+	callErr   error
+	callQuiet bool
+	callNone  bool
+	calls     map[assistantwire.UrgentCallID]assistantwire.WeeklyReviewMeetingCall
+	finished  []wireids.TodoID
 }
 
 // asked is one call of the model.
@@ -168,16 +179,17 @@ func (h *fakeHost) AddBackgroundJob(name string, _ func(context.Context) error) 
 	h.jobs = append(h.jobs, name)
 	return nil
 }
-func (h *fakeHost) Tasks() modapi.TaskPort                { return nil }
-func (h *fakeHost) Todos() modapi.TodoPort                { return nil }
-func (h *fakeHost) Inbox() modapi.InboxPort               { return nil }
-func (h *fakeHost) Later() modapi.LaterPort               { return nil }
-func (h *fakeHost) Schedule() modapi.SchedulePort         { return nil }
-func (h *fakeHost) Feed() modapi.FeedPort                 { return nil }
-func (h *fakeHost) Delivery() modapi.DeliveryPort         { return nil }
-func (h *fakeHost) DayRecap() modapi.DayRecapPort         { return nil }
-func (h *fakeHost) Prompts() modapi.PromptPort            { return nil }
-func (h *fakeHost) WeeklyReview() modapi.WeeklyReviewPort { return h.port }
+func (h *fakeHost) Tasks() modapi.TaskPort                     { return nil }
+func (h *fakeHost) Todos() modapi.TodoPort                     { return nil }
+func (h *fakeHost) Inbox() modapi.InboxPort                    { return nil }
+func (h *fakeHost) Later() modapi.LaterPort                    { return nil }
+func (h *fakeHost) Schedule() modapi.SchedulePort              { return nil }
+func (h *fakeHost) Feed() modapi.FeedPort                      { return nil }
+func (h *fakeHost) Delivery() modapi.DeliveryPort              { return nil }
+func (h *fakeHost) DayRecap() modapi.DayRecapPort              { return nil }
+func (h *fakeHost) Prompts() modapi.PromptPort                 { return nil }
+func (h *fakeHost) WeeklyReview() modapi.WeeklyReviewPort      { return h.port }
+func (h *fakeHost) OwnerUtterances() modapi.OwnerUtterancePort { return nil }
 
 func (p *fakePort) read() error {
 	p.mu.Lock()
@@ -199,6 +211,10 @@ func within[T any](items []T, at func(T) time.Time, from, to time.Time) []T {
 
 func (p *fakePort) OwnerWords(_ context.Context, from, to time.Time, _ int) ([]modapi.WeeklyReviewWords, error) {
 	return within(p.words, func(w modapi.WeeklyReviewWords) time.Time { return w.At }, from, to), p.read()
+}
+
+func (p *fakePort) OwnerAgentWords(_ context.Context, from, to time.Time, _ int) ([]modapi.WeeklyReviewAgentWords, error) {
+	return within(p.agentWords, func(w modapi.WeeklyReviewAgentWords) time.Time { return w.At }, from, to), p.read()
 }
 
 func (p *fakePort) AgentLines(_ context.Context, from, to time.Time, _ int) ([]modapi.WeeklyReviewAgentLine, error) {
@@ -249,9 +265,58 @@ func (p *fakePort) Summarize(_ context.Context, system, user string, _ int) (str
 	return p.answers[kind], nil
 }
 
-func (p *fakePort) Push(_ context.Context, title, body, link string) error {
+func (p *fakePort) Push(_ context.Context, n modapi.WeeklyReviewPush) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.pushes = append(p.pushes, title+"|"+body+"|"+link)
+	p.pushes = append(p.pushes, n.Title+"|"+n.Body+"|"+n.Link)
+	p.sent = append(p.sent, n)
+	return nil
+}
+
+// CallMeeting rings as asked: call_1, call_2… ringing, unless the fake is set to refuse.
+func (p *fakePort) CallMeeting(_ context.Context, c modapi.WeeklyReviewCall) (modapi.WeeklyReviewCallResult, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.callAsks = append(p.callAsks, c)
+	switch {
+	case p.callErr != nil:
+		return modapi.WeeklyReviewCallResult{}, p.callErr
+	case p.callQuiet:
+		return modapi.WeeklyReviewCallResult{Quiet: true}, nil
+	case p.callNone:
+		return modapi.WeeklyReviewCallResult{}, nil
+	}
+	id := assistantwire.UrgentCallID(fmt.Sprintf("call_%d", len(p.callAsks)))
+	if p.calls == nil {
+		p.calls = map[assistantwire.UrgentCallID]assistantwire.WeeklyReviewMeetingCall{}
+	}
+	p.calls[id] = assistantwire.WeeklyReviewMeetingCallRinging
+	return modapi.WeeklyReviewCallResult{ID: id}, nil
+}
+
+func (p *fakePort) MeetingCall(_ context.Context, id assistantwire.UrgentCallID) (assistantwire.WeeklyReviewMeetingCall, bool, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	state, ok := p.calls[id]
+	return state, ok, nil
+}
+
+// setCall is what the phone reports about call id.
+func (p *fakePort) setCall(id assistantwire.UrgentCallID, state assistantwire.WeeklyReviewMeetingCall) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.calls[id] = state
+}
+
+// FinishMeeting marks the to-do done, as the core does.
+func (p *fakePort) FinishMeeting(_ context.Context, id wireids.TodoID) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.finished = append(p.finished, id)
+	for i := range p.todos {
+		if p.todos[i].ID == id {
+			p.todos[i].State = modapi.WeeklyReviewTodoDone
+		}
+	}
 	return nil
 }

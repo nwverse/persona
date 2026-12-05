@@ -3,7 +3,8 @@
 // countdowns, sample age and what the sidebar in views/UsageBars.tsx shows.
 import { useSyncExternalStore } from "react";
 import { formatDate, formatRelative, t as tr } from "../i18n";
-import { api, ApiError, credentialOwner } from "./api";
+import { api, ApiError, credentialOwner, getToken, subscribeCredentialOwner } from "./api";
+import { afterFirstMessages, isFirstScreenGateOpen } from "./first-screen-gate";
 import { USAGE_ALERT_DEFAULT, usageAlertAt } from "./sidebar-usage";
 
 export interface UsageWindow {
@@ -608,11 +609,15 @@ export function startUsageRefresh(owner: string) {
 
 function pollUsage() {
   let dead = false;
+  let activeOwner = credentialOwner();
   // The tab coming back to the front can overlap the poll or a refresh. Only the newest reply counts.
   const load = () => {
-    if (document.visibilityState !== "visible" || refreshing?.owner === credentialOwner()) return;
+    if (dead || !isFirstScreenGateOpen()) return;
+    const prev = activeOwner;
+    const owner = credentialOwner();
+    if (owner !== prev || document.visibilityState !== "visible" || refreshing?.owner === owner) return;
     const mine = ++sequence;
-    const current = () => !dead && mine === sequence;
+    const current = () => !dead && mine === sequence && owner === credentialOwner();
     api<UsageRefresh>("/usage/windows")
       .then((r) => current() && take(r))
       .catch((e: unknown) => {
@@ -622,13 +627,27 @@ function pollUsage() {
         publishUsage(missing ? emptyAccounts : usageAccounts.slice(), missing ? false : usageReady, missing ? noProviders : usageHidden);
       });
   };
-  load();
+  const onCred = () => {
+    if (dead) return;
+    const next = credentialOwner();
+    if (next === activeOwner) return;
+    activeOwner = next;
+    sequence++;
+    refreshing = undefined;
+    refreshable = false;
+    publishUsage(emptyAccounts, false, noProviders);
+    if (getToken()) load();
+  };
+  const stopCred = subscribeCredentialOwner(onCred);
+  if (isFirstScreenGateOpen()) load();
+  else void afterFirstMessages().then(load);
   const timer = setInterval(load, POLL_MS);
   document.addEventListener("visibilitychange", load);
   return () => {
     dead = true;
     clearInterval(timer);
     document.removeEventListener("visibilitychange", load);
+    stopCred();
   };
 }
 
@@ -650,9 +669,12 @@ function subscribeUsage(listener: () => void) {
   };
 }
 
+const unsubscribed = () => () => {};
+const readEmptyAccounts = () => emptyAccounts;
+
 /** The sidebar and Agent status lines share one poll, including while switching chats. */
-export function useUsageWindows(): UsageAccount[] {
-  return useSyncExternalStore(subscribeUsage, () => usageAccounts, () => emptyAccounts);
+export function useUsageWindows(enabled = true): UsageAccount[] {
+  return useSyncExternalStore(enabled ? subscribeUsage : unsubscribed, enabled ? () => usageAccounts : readEmptyAccounts, readEmptyAccounts);
 }
 
 /** The canonical providers the owner hid from the usage bars, so the strip leaves them out everywhere (#13179). */

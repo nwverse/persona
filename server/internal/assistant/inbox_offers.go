@@ -2,6 +2,8 @@ package assistant
 
 import (
 	"cmp"
+	"context"
+	"slices"
 
 	"github.com/nwverse/persona/server/internal/assistant/inboxoffer/inboxofferadapt"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -67,19 +69,40 @@ func suggestionOffers(g *InboxSuggestion) assistantwire.InboxSuggestionOffers {
 	return inboxofferadapt.Suggestion(g.Kind, g.Handback)
 }
 
-// inboxHandoffOffers are GET /api/v1/inbox/{id}'s handoff for the user's own devices: the one-tap asks in lang, and the
-// Agents on the computers online now that can take the item (the three that changed last, and how many more).
-func (s *Service) inboxHandoffOffers(lang i18n.Lang) *assistantwire.InboxHandoffOffers {
+// inboxHandoffOffers are GET /api/v1/inbox/{id}'s handoff for the user's own devices, using only this manager's devices
+// and settings. The live Agent and Persona conversation lists are ranked independently.
+func (s *Service) inboxHandoffOffers(ctx context.Context, item *InboxItem, lang i18n.Lang, allConversations bool) *assistantwire.InboxHandoffOffers {
+	var exclude *SessionRef
+	if item.Agent != nil {
+		exclude = &SessionRef{MachineID: item.Agent.MachineID, SessionID: item.Agent.SessionID}
+	}
+	h := s.handoffTargets(ctx, s.settings(ctx), exclude)
+	out := h.Offers(string(lang), allConversations)
+	return &out
+}
+
+func (s *Service) handoffTargets(ctx context.Context, cfg Settings, exclude *SessionRef) inboxofferadapt.Handoff {
 	var h inboxofferadapt.Handoff
 	if s.devs != nil {
+		archived, archiveKnown := s.archivedSet()
 		for _, d := range s.devs.List() {
-			var sessions []proto.Session
-			if d.Online { // an offline computer's Agents cannot take it: its list is not decorated for nothing
-				sessions = s.decorated(d.ID)
+			if !d.Online {
+				continue
 			}
+			background := s.backgroundMatcher(ctx, d.ID)
+			sessions := s.deletionRows(ctx, d.ID, s.decorated(d.ID), false)
+			sessions = slices.DeleteFunc(sessions, func(row proto.Session) bool {
+				if !row.Assistant {
+					return false
+				}
+				_, isArchived := archived[row.SessionID]
+				processing := exclude != nil && exclude.SessionID == row.SessionID && s.sameMachine(exclude.MachineID, d.ID)
+				return !d.Reachable || !archiveKnown || isArchived || processing ||
+					row.SessionID == cfg.Main || row.SessionID == cfg.BackgroundSupervisor || background.matches(&row) ||
+					spaceOf(row) != "" || s.isGuest(ctx, d.ID, row.SessionID) || s.isInboxModelCall(ctx, d.ID, row.SessionID, row.Origin)
+			})
 			h.Computer(cmp.Or(d.Name, d.ID), d.Online, sessions)
 		}
 	}
-	out := h.Offers(string(lang))
-	return &out
+	return h
 }

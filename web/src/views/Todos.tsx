@@ -1,10 +1,10 @@
 import { Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { pref, setPref } from "../features/todos/preferences";
 import { t } from "../i18n";
-import { api, ApiError, credentialOwner, errorText, subscribeCredentialOwner } from "../lib/api";
+import { ApiError, credentialOwner, errorText, subscribeCredentialOwner } from "../lib/api";
 import { scoped, useScope } from "../lib/current-assistant";
 import { lazyPage } from "../lib/lazy-page";
-import { pinManager, sameManager, stampedHeaders, useShownManager } from "../lib/manager-choice";
+import { pinManager, sameManager, useShownManager } from "../lib/manager-choice";
 import { navigate, type Route } from "../lib/router";
 import { refreshAssistant, refreshTodos, useStore } from "../lib/store";
 import { dayKey, isCalendarMode, parseDayKey, startOfDay, type CalendarMode } from "../lib/todo-calendar";
@@ -12,14 +12,15 @@ import { useTodoRead, useTodoLookup } from "../lib/todo-owner-needs";
 import { checksAsOpen } from "../lib/todo-triage";
 import type { Todo } from "../lib/todos";
 import { ONE_PANE, useMedia } from "../lib/viewport";
-import { Button, cx, IconButton, Loading, toast } from "../ui/atoms";
+import { Button, cx, Dialog, IconButton, Loading, toast } from "../ui/atoms";
 import { scrollBehavior } from "../ui/stream/motion";
 import { OfflineState, useShownOffline } from "./ManagerParts";
 import { Empty } from "./assistant/parts";
 import { PageBoundary } from "./PageBoundary";
 import { TodoCalendar } from "./TodoCalendar";
 
-import { useExternalRead } from "../features/external-sources/useExternalRead";
+import { todoWithDetail, useTodoDetail } from "../features/todos/todo-reads";
+import { useTodoCategorySettings } from "../features/todos/categories/useTodoCategorySettings";
 import { TodoDetail } from "../features/todos/detail/TodoDetail";
 import { TodoDialogs } from "../features/todos/dialogs/TodoDialogs";
 import { useTodoDialogs } from "../features/todos/dialogs/useTodoDialogs";
@@ -55,6 +56,7 @@ type TodosViewProps = {
 };
 
 const DirectionDetail = lazyPage(() => import("../features/external-sources/DirectionDetail").then((m) => m.DirectionDetail), { listed: false });
+const TodoCategoryDialog = lazyPage(() => import("../features/todos/categories/TodoCategoryDialog").then((m) => m.TodoCategoryDialog), { listed: false });
 
 export function TodosView({ directionId, ...props }: TodosViewProps & { directionId?: string }) {
   return directionId
@@ -76,6 +78,10 @@ function TodosWorkspace({
 }: TodosViewProps) {
   const owner = useSyncExternalStore(subscribeCredentialOwner, credentialOwner, credentialOwner);
   const repositoryManager = useShownManager();
+  const categoryCatalog = useTodoCategorySettings(owner, repositoryManager);
+  const categoryTarget = JSON.stringify([owner, repositoryManager]);
+  const [categoriesFor, setCategoriesFor] = useState<string>();
+  const closeCategories = () => setCategoriesFor(undefined);
   // with several assistants, the current one's to-dos (docs/assistant/managers.md "Clients"); a link to another assistant's
   // to-do still opens it, without switching
   const everyTodo = useStore((s) => s.todos);
@@ -97,18 +103,6 @@ function TodosWorkspace({
   }, [everyTodo, ownTodos, selectedId, selectedManager]);
   const listedTodo = selectedId ? todos.find((td) =>
     td.id === selectedId && (!selectedManager || sameManager(td.manager, selectedManager))) : undefined;
-  const missingId = listedTodo ? undefined : selectedId;
-  const readLinkedTodo = useMemo(() => {
-    if (!missingId) return null;
-    return async (signal: AbortSignal) => {
-      const { todo } = await api<{ todo?: Todo }>(`/todos/${encodeURIComponent(missingId)}`, {
-        signal, headers: stampedHeaders(selectedManager), isAuthContextCurrent: () => owner === credentialOwner(),
-      });
-      return todo?.id === missingId ? (selectedManager ? { ...todo, manager: selectedManager } : todo) : null;
-    };
-  }, [missingId, selectedManager, owner]);
-  const { data: coldTodo, error: detailError, loading: loadingDetail, retry: retryDetail } = useExternalRead(readLinkedTodo);
-  const linkedTodo = listedTodo ?? coldTodo ?? undefined;
   // Detail subresources also belong to the assistant named in the link.
   useLayoutEffect(() => {
     if (selectedId) return pinManager(`/todos/${encodeURIComponent(selectedId)}`, selectedManager);
@@ -163,36 +157,43 @@ function TodosWorkspace({
     if (selectedId) setActiveId(selectedId);
     else if (boardOn) setActiveId(undefined);
   }, [selectedId, selectedManager, boardOn]);
-  // The list is bounded. Only the owning assistant's explicit 404 can say the to-do is gone.
-  const linkGone = detailError instanceof ApiError && detailError.status === 404 && detailError.code === "todo_not_found";
-  useEffect(() => {
-    if (!linkGone) return;
-    setActiveId(undefined);
-    toast(t("not-found.todo_gone"));
-    navigate(boardOn ? boardRoute() : calendarOn ? calendarRoute(calendarMode, anchor) : listRoute(), true);
-  }, [linkGone, boardOn, calendarOn, calendarMode, anchor, listRoute]);
-
   const projection = useTodoProjection({ todos, serverBoard, boardOn, todosV2, assistant, lookup, owner, repositoryManager });
   // a set another page sent the list to (Overview's "N more overdue"): just them, until Show all or the page is left
   const only = useOnlyTodos();
-  const list = useTodoList({ todos, todosLoaded, todosV2, selectedId, repositoryManager, lookup, interactions, projection, only: only?.ids });
+  const list = useTodoList({ todos, todosLoaded, todosV2, selectedId, repositoryManager, lookup, interactions, projection, only: only?.ids, categorySettings: categoryCatalog.settings });
   const { requestMode, defaultTodo, clearBlockerFor } = list;
   const reorganize = useTodoReorganize({ visibleTodoIds: list.visibleTodoIds, todosV2, calendarOn, requestMode });
   const seen = useTodoSeen({ owner, todos, lookup, selectedId, boardOn, projection, layoutReady: layout !== null });
 
   // List and detail side by side (md and up, Tailwind's max-md: below it they take turns, as on a phone)
   const split = !useMedia(ONE_PANE);
-  const activeTodo = useMemo(() => {
-    const id = split ? activeId : selectedId;
+  const activeRow = useMemo(() => {
+    const id = calendarOn || !split ? selectedId : activeId;
     if (id) {
-      if (id === selectedId) return linkedTodo;
+      if (id === selectedId) return listedTodo;
       const found = todos.find((t) => t.id === id);
       if (found) return found;
     }
     // taking turns, nothing is open until a row is: no first row stands in, marked current with its detail loading unseen
-    if (requestMode || boardOn || !split) return undefined;
+    if (requestMode || boardOn || calendarOn || !split) return undefined;
     return defaultTodo();
-  }, [activeId, selectedId, linkedTodo, todos, requestMode, boardOn, split, defaultTodo]);
+  }, [activeId, selectedId, listedTodo, todos, requestMode, boardOn, calendarOn, split, defaultTodo]);
+  const detailId = activeRow?.id ?? selectedId;
+  const detailManager = activeRow?.manager ?? (detailId === selectedId ? selectedManager : undefined);
+  const detail = useTodoDetail(detailId, detailManager);
+  const { data: fullTodo, error: detailError, loading: loadingDetail, retry: retryDetail } = detail;
+  const activeTodo = todoWithDetail(activeRow, detail);
+  const linkedTodo = detailId === selectedId ? activeTodo : listedTodo;
+  const coldTodo = detailId === selectedId && !listedTodo ? fullTodo : undefined;
+  // The list is bounded. Only the owning assistant's explicit 404 can say the to-do is gone.
+  const linkGone = Boolean(selectedId && detailId === selectedId && detailError instanceof ApiError &&
+    detailError.status === 404 && detailError.code === "todo_not_found");
+  useEffect(() => {
+    if (!linkGone) return;
+    setActiveId(undefined);
+    toast(t("not-found.todo_gone"));
+    navigate(boardOn ? boardRoute() : calendarOn ? calendarRoute(calendarMode, anchor) : listRoute(), true);
+  }, [linkGone, boardOn, calendarOn, calendarMode, anchor, listRoute]);
   const detailOpen = Boolean(selectedId || activeTodo);
 
   // The to-do open beside the calendar: the address's, while it is there.
@@ -375,6 +376,12 @@ function TodosWorkspace({
         key={`${owner}/${todo.manager}/${todo.id}`}
         owner={owner}
         todo={todo}
+        notesReady={Boolean(fullTodo) || todo.notes !== undefined}
+        detailLoading={loadingDetail}
+        detailFailed={!linkGone && activeRow?.notes === undefined && (detailError != null || fullTodo === null)}
+        onRetryDetail={retryDetail}
+        categoryCatalog={categoryCatalog}
+        categoryManager={repositoryManager}
         activeAgents={calendarOn ? (todo.agents ?? []).filter((agent) => !agent.released_at) : activeAgents}
         releasedAgents={calendarOn ? (todo.agents ?? []).filter((agent) => agent.released_at) : releasedAgents}
         lookup={lookup}
@@ -413,7 +420,7 @@ function TodosWorkspace({
         </div>
       : null;
 
-  if (layout === null && !readLinkedTodo) {
+  if (layout === null && (!selectedId || listedTodo)) {
     const error = todosError ?? assistantError;
     if (!error) return <div className="flex justify-center py-16" data-testid="todos-loading"><Loading /></div>;
     return <Empty icon="todo" title={t("todos.load_failed")} action={
@@ -550,6 +557,7 @@ function TodosWorkspace({
               toggleDone={toggleDone}
               onNew={() => dialogs.setNewOpen(true)}
               bulk={bulk}
+              manageCategories={categoryCatalog.settings ? () => setCategoriesFor(categoryTarget) : undefined}
             />
           </div>
 
@@ -614,7 +622,13 @@ function TodosWorkspace({
         openFromList={openFromList}
         toggleDone={toggleDone}
         onCreated={setActiveId}
+        selectRow={(id) => bulk.enter([id])}
       />
+      {categoriesFor === categoryTarget && categoryCatalog.settings && (
+        <Suspense fallback={<Dialog open onClose={closeCategories} title={t("todo-categories.manage")}><Loading /></Dialog>}>
+          <TodoCategoryDialog owner={owner} manager={repositoryManager} settings={categoryCatalog.settings} onClose={closeCategories} onSave={categoryCatalog.accept} />
+        </Suspense>
+      )}
     </div>
   );
 }

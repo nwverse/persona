@@ -18,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/toolfold"
 )
 
 // A scheduled task's own start grant (#8045, docs/assistant/unified-entry.md "A scheduled task's own start grant").
@@ -37,7 +38,7 @@ import (
 //   - it is used only in a clean round (cleanRound): one the hub started in a new conversation of its own, under an id
 //     it chose, whose context leaves out the live snapshot (Lark messages, Inbox items, agent lines: context.go), and
 //     whose whole conversation is that one prompt and the agent's own work with Persona's own tools that read nothing
-//     from outside (grantSafeTools). What the hub cannot read or tell keeps the card.
+//     from outside (toolfold.GrantSafeTools). What the hub cannot read or tell keeps the card.
 
 // StartGrant is what the owner let one scheduled task's rounds start without the card.
 type StartGrant struct {
@@ -61,6 +62,11 @@ func (t Task) grantBasis(binding ...ModelBinding) string {
 	// Keep existing grants valid when there are no execution overrides, but bind a grant to an explicit target.
 	if t.ExecutionMachineID != "" || t.Cwd != "" {
 		parts = append(parts, t.ExecutionMachineID, t.Cwd)
+	}
+	// A grant under a tier holds while the tier does, whichever model the profile in use gives it, as one without a
+	// model of its own holds across Main chat's.
+	if t.Tier != "" {
+		parts = append(parts, "tier", t.Tier)
 	}
 	if len(binding) > 0 {
 		raw, _ := json.Marshal(binding[0])
@@ -110,6 +116,9 @@ func dropEditedTaskGrants(previous, tasks []Task) {
 // legacy hash and inheritance; configured tasks bind to the effective execution configuration.
 // Unlike resolveModel(task.ID), this accepts the already-locked task without reacquiring the schedule lock.
 func (s *Service) taskGrantBasis(ctx context.Context, t Task) (string, error) {
+	if t.Tier != "" {
+		return t.grantBasis(), nil // as its runs consume it (taskRecordSnapshot)
+	}
 	record, err := s.modelRecord(ctx, "task."+t.ID)
 	if err != nil {
 		return "", err
@@ -286,6 +295,10 @@ func (s *Service) endRound(machine, session, task string) {
 		delete(s.sched.clean, session)
 	}
 	k := roundKey(machine, session)
+	if s.sched.endedRounds == nil {
+		s.sched.endedRounds = map[string]time.Time{}
+	}
+	s.sched.endedRounds[k] = time.Now().UTC()
 	list := slices.DeleteFunc(s.sched.rounds[k], func(r schedRound) bool { return r.task == task })
 	if len(list) == 0 {
 		delete(s.sched.rounds, k)
@@ -404,13 +417,6 @@ func scheduledPrompt(it proto.Item, label string) bool {
 
 // ---- outside content ----
 
-// grantSafeTools are Persona's own tools a clean round may call and still use its schedule's grant: each reads nothing
-// written outside Persona (no mail, Inbox, web page, chat, agent transcript or file) and only says where work can run
-// or plans it. Any other tool, built-in or not, keeps the card.
-var grantSafeTools = map[string]bool{
-	"machines_list": true, "repositories_list": true, "repository_get": true, "todo_repositories_get": true, "notify_user": true,
-}
-
 // grantSafeBuiltins are the agent's own tools that read nothing: Claude Code's to-do list and its loading of a
 // deferred tool's schema (it loads task_plan's).
 var grantSafeBuiltins = map[string]bool{"TodoWrite": true, "ToolSearch": true}
@@ -425,7 +431,7 @@ func grantSafeTool(name string) bool {
 	if !ok || i <= 0 || !compat.IsMCPServer(strings.TrimPrefix(rest[:i], "plugin_")) {
 		return false
 	}
-	return grantSafeTools[compat.Tool(rest[i+2:])]
+	return toolfold.GrantSafeTools[compat.Tool(rest[i+2:])]
 }
 
 // grantSafeAfterPrompt: an item of a clean round after its prompt carries nothing from outside: the agent's own text,

@@ -201,6 +201,8 @@ const pointer = (type: string, el: Element, pointerType = "mouse") => act(() => 
 const usageText = () => host.querySelector<HTMLButtonElement>("[data-reply-bar] [data-turn-usage]");
 const card = () => document.querySelector<HTMLElement>("[data-usage-card]");
 const cardLines = () => card()?.textContent?.split("\n");
+// a priced Agent exchange's card is structured (TurnUsageDetails, 2026-12-02): its parts by their data attributes
+const part = (name: string) => card()?.querySelector(`[data-usage-${name}]`)?.textContent ?? "";
 
 describe("what the exchange cost, after the time", () => {
   it("says what it is worth, after the time, and opens cindy's card 250 ms into a hover", async () => {
@@ -217,7 +219,12 @@ describe("what the exchange cost, after the time", () => {
     wait(10);
     expect(card()?.dataset.usageCard).toBe("hover");
     expect(card()?.getAttribute("role")).toBe("dialog");
-    expect(cardLines()).toEqual(["本轮明细", "本轮 token 价值：$0.35", "Tokens：共 1.21M · 输入 2 · 输出 3.4K", "缓存拆分：读取 1.2M · 写入 9K · 命中率 99.3%", "耗时 1 分 5 秒", "模型：Opus 5.5"]);
+    expect(card()?.textContent).toContain("本轮明细");
+    expect(part("value")).toBe("$0.35");
+    expect(part("tokens")).toContain("Tokens · 共 1.21M");
+    expect(part("hit")).toBe("缓存命中 99.3%");
+    for (const [label, value] of [["缓存读取", "1.2M"], ["缓存写入", "9K"], ["输入", "2"], ["输出", "3.4K"]]) expect(part("tokens")).toContain(`${label}${value}`);
+    expect(part("facts")).toBe("耗时 1 分 5 秒Opus 5.5");
     // the pointer crosses to the card and stays: open; it leaves the card: gone 220 ms later
     pointer("pointerout", usageText()!);
     pointer("pointerover", card()!);
@@ -273,8 +280,9 @@ describe("what the exchange cost, after the time", () => {
     await draw({ usage: usageKey({ entries: [tokens({ out: 5000 }), tokens({ model: "claude-sonnet-5-5", out: 2000 })] }) });
     expect(usageText()?.textContent).toBe("价值 $0.12");
     act(() => usageText()!.click());
-    expect(cardLines()?.slice(0, 5)).toEqual(["本轮明细", "本轮 token 价值：$0.12", "按模型拆分：", "· Opus 5.5 $0.10", "· Sonnet 5.5 $0.02"]);
-    expect(cardLines()?.some((l) => l.startsWith("模型："))).toBe(false);
+    expect(part("value")).toBe("$0.12");
+    expect([...card()!.querySelectorAll("[data-usage-models] li")].map((li) => li.textContent)).toEqual(["Opus 5.5$0.10", "Sonnet 5.5$0.02"]);
+    expect(part("facts")).toContain("2 个模型");
   });
 
   it("without a price for every model, says the tokens, their lines in a tooltip that cannot be pinned", async () => {
@@ -306,25 +314,34 @@ describe("what the exchange cost, after the time", () => {
     expect(usageText()).toBeNull();
   });
 
-  it("in a Persona conversation: only the cost in plain words, nothing about tokens, and nothing without a cost", async () => {
-    await draw({ actions: { ...chat, assistant: true }, usage: OPUS_TURN, usageMs: 65_000 });
+  // #22903: one card in both chats (the owner, 2026-12-05): a Persona reply's is an Agent's, its value marked as an
+  // estimate at list prices; its chip stays "约 $x", and says nothing without a cost
+  it("in a Persona conversation: the Agent's card, the value marked as estimated, and nothing without a cost", async () => {
+    await draw({ actions: { ...chat, assistant: true }, usage: OPUS_TURN, usageMs: 65_000, ttftMs: 420 });
     expect(usageText()?.textContent).toBe("约 $0.35");
     act(() => usageText()!.click());
-    expect(card()?.getAttribute("aria-label")).toBe("本条回复的估算费用");
-    expect(cardLines()).toEqual(["本条回复费用约 $0.35（按公开价格估算）"]);
-    await draw({ actions: { ...chat, assistant: true }, usage: usageKey({ entries: [tokens({ model: "claude-haiku-5-5", out: 10 })] }) });
-    expect(usageText()).toBeNull();
-  });
-
-  it("includes TTFT in the Agent turn usage card when observed, while keeping Persona cards plain", async () => {
-    await draw({ usage: OPUS_TURN, usageMs: 65_000, ttftMs: 420 });
-    act(() => usageText()!.click());
-    expect(cardLines()).toContain("首字延迟 420 ms");
+    expect(card()?.getAttribute("aria-label")).toBe("本轮明细");
+    const details = card()!.querySelector("[data-usage-details]")!;
+    expect(details.getAttribute("data-usage-details")).not.toBe("persona");
+    expect(details.querySelector("[data-usage-value]")?.textContent).toBe("$0.35");
+    expect(details.textContent).toContain("按公开价格估算");
+    expect(details.textContent).not.toContain("本轮 token 价值");
+    expect(card()!.querySelector("[data-usage-tokens]")).not.toBeNull();
+    expect(part("facts")).toContain("首字延迟 420 ms");
+    expect(card()!.style.width).toBe("320px");
     act(() => void document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })));
 
-    await draw({ actions: { ...chat, assistant: true }, usage: OPUS_TURN, usageMs: 65_000, ttftMs: 420 });
+    // the Agent's: the same card, its value the turn's token value
+    await draw({ usage: OPUS_TURN, usageMs: 65_000, ttftMs: 420 });
     act(() => usageText()!.click());
-    expect(cardLines()).toEqual(["本条回复费用约 $0.35（按公开价格估算）"]);
+    expect(card()?.getAttribute("aria-label")).toBe("本轮明细");
+    expect(card()!.querySelector("[data-usage-details]")!.textContent).toContain("本轮 token 价值");
+    expect(card()!.querySelector("[data-usage-details]")!.textContent).not.toContain("按公开价格估算");
+    expect(part("facts")).toContain("首字延迟 420 ms");
+    act(() => void document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })));
+
+    await draw({ actions: { ...chat, assistant: true }, usage: usageKey({ entries: [tokens({ model: "claude-haiku-5-5", out: 10 })] }) });
+    expect(usageText()).toBeNull();
   });
 });
 

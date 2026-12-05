@@ -25,7 +25,14 @@ func TestMCPLegacyBytes(t *testing.T) {
 		t.Fatal(err)
 	}
 	// These tools were introduced after the legacy inventory was frozen.
-	newTools := []string{"decision_record", "decisions_query", "space_state_update", "lark_image", "ask_user_withdraw", "conversations_switch", "health_strength", "file_transfer", "a2a_read", "page", "model_profile_capture", "model_profile_deactivate", "model_profile_clear", "model_probe", "launcher_import", "external_sources_read", "external_sources_write", "bot_group_reply", "todo_split", "todo_merge", "todo_external_run", "browser_fetch_download", "mail_move", "orca_bot_list", "orca_bot_read", "orca_bot_send", "agent_modes", "kb_agent_search", "kb_agent_read", "cloud_hosts", "cloud_host_action", "rulebook_read"}
+	newTools := []string{"decision_record", "decisions_query", "space_state_update", "lark_image", "ask_user_withdraw", "conversations_switch", "health_strength", "file_transfer", "a2a_read", "page", "model_profile_capture", "model_profile_deactivate", "model_profile_clear", "model_probe", "launcher_import", "external_sources_read", "external_sources_write", "watch_source", "bot_group_reply", "todo_split", "todo_merge", "todo_external_run", "browser_fetch_download", "mail_move", "orca_bot_list", "orca_bot_read", "orca_bot_send", "agent_modes", "kb_agent_search", "kb_agent_read", "cloud_hosts", "cloud_host_action", "rulebook_read", "schedule_run_quiet", "owner_messages"}
+	newTools = append(newTools, personalTodoTools...)
+	newTools = append(newTools, taskKernelTools...)
+	newTools = append(newTools, workspaceConfigTools...)
+	newTools = append(newTools, workspaceOrchestrationTools...)
+	newTools = append(newTools, workspaceGovernanceTools...)
+	newTools = append(newTools, workspaceProgressTools...)
+	newTools = append(newTools, "expand_event")
 	for _, name := range newTools {
 		if _, exists := expected[name]; exists {
 			t.Fatalf("%s is not a legacy tool", name)
@@ -45,10 +52,72 @@ func TestMCPLegacyBytes(t *testing.T) {
 	}
 }
 
+func TestMCPScheduleRunQuietGoldens(t *testing.T) {
+	checkMCPLanguageGolden(t, "testdata/mcp_schedule_run_quiet.json", "schedule_run_quiet")
+}
+
+func TestMCPExpandEventGoldens(t *testing.T) {
+	checkMCPLanguageGolden(t, "testdata/mcp_expand_event.json", "expand_event")
+}
+
+func TestMCPWatchSourceGoldens(t *testing.T) {
+	checkMCPLanguageGolden(t, "testdata/mcp_watch_source.json", "watch_source")
+}
+
 func TestMCPAgentKnowledgeGoldens(t *testing.T) {
-	path := "testdata/mcp_agent_knowledge.json"
+	checkMCPLanguageGolden(t, "testdata/mcp_agent_knowledge.json", "kb_agent_search", "kb_agent_read")
+}
+
+var personalTodoTools = []string{"personal_todo_list", "personal_todo_create", "personal_todo_update", "personal_todo_complete", "personal_todo_delegate"}
+
+func TestMCPPersonalTodoGoldens(t *testing.T) {
+	checkMCPLanguageGolden(t, "testdata/mcp_personal_todos.json", personalTodoTools...)
+}
+
+var taskKernelTools = []string{
+	"task_list", "task_get", "task_create", "task_update", "task_complete", "task_reopen", "task_delete",
+	"task_gates", "task_links", "task_decisions", "task_external_run",
+}
+
+func TestMCPTaskKernelGoldens(t *testing.T) {
+	checkMCPLanguageGolden(t, "testdata/mcp_task_kernel.json", taskKernelTools...)
+}
+
+var workspaceConfigTools = []string{"workspace_directions", "workspace_repositories", "workspace_profiles", "workspace_attention_prefs"}
+
+func TestMCPWorkspaceConfigGoldens(t *testing.T) {
+	checkMCPLanguageGolden(t, "testdata/mcp_workspace_config.json", workspaceConfigTools...)
+}
+
+var workspaceOrchestrationTools = []string{
+	"workspace_hierarchy_get", "workspace_hierarchy_set", "workspace_split", "workspace_merge",
+	"workspace_write_conflicts", "workspace_merge_train",
+}
+
+func TestMCPWorkspaceOrchestrationGoldens(t *testing.T) {
+	checkMCPLanguageGolden(t, "testdata/mcp_workspace_orchestration.json", workspaceOrchestrationTools...)
+}
+
+var workspaceGovernanceTools = []string{
+	"workspace_decision_groups", "workspace_decisions_batch", "workspace_reorganize", "workspace_retitle", "workspace_task_trace",
+}
+
+func TestMCPWorkspaceGovernanceGoldens(t *testing.T) {
+	checkMCPLanguageGolden(t, "testdata/mcp_workspace_governance.json", workspaceGovernanceTools...)
+}
+
+var workspaceProgressTools = []string{
+	"workspace_progress", "workspace_progress_read", "workspace_progress_write", "workspace_progress_done",
+}
+
+func TestMCPWorkspaceProgressGoldens(t *testing.T) {
+	checkMCPLanguageGolden(t, "testdata/mcp_workspace_progress.json", workspaceProgressTools...)
+}
+
+func checkMCPLanguageGolden(t *testing.T, path string, names ...string) {
+	t.Helper()
 	got := make(map[string]MCPTool)
-	for _, name := range []string{"kb_agent_search", "kb_agent_read"} {
+	for _, name := range names {
 		for _, lang := range []string{"en", "zh-Hans", "ja"} {
 			got[name+"/"+lang] = Tool(name, lang)
 		}
@@ -68,7 +137,7 @@ func TestMCPAgentKnowledgeGoldens(t *testing.T) {
 		t.Fatal(err)
 	}
 	if string(raw) != string(want) {
-		t.Fatal("Agent knowledge tool catalog changed; rerun with UPDATE_GOLDEN=1 and review the diff")
+		t.Fatalf("%s changed; rerun with UPDATE_GOLDEN=1 and review the diff", path)
 	}
 }
 
@@ -85,6 +154,58 @@ func withoutDescriptions(v any) any {
 		}
 	}
 	return v
+}
+
+func TestMCPSettingsV2Golden(t *testing.T) {
+	type schema struct {
+		Type                 string                     `json:"type"`
+		Properties           map[string]json.RawMessage `json:"properties"`
+		AdditionalProperties bool                       `json:"additionalProperties"`
+	}
+	added := make(map[string]map[string]json.RawMessage)
+	for _, lang := range []string{"en", "zh-Hans", "ja"} {
+		legacy, enabled := Tool("persona_settings", lang), SettingsV2Tool(lang)
+		var off, on schema
+		if err := json.Unmarshal(legacy.InputSchema, &off); err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal(enabled.InputSchema, &on); err != nil {
+			t.Fatal(err)
+		}
+		added[lang] = make(map[string]json.RawMessage)
+		for _, name := range []string{"category", "query", "scope", "target"} {
+			raw := on.Properties[name]
+			if !strings.Contains(string(raw), `"type":"string"`) || (name != "scope" && strings.Contains(string(raw), `"enum"`)) {
+				t.Fatalf("%s %s must be an open string: %s", lang, name, raw)
+			}
+			added[lang][name] = raw
+			delete(on.Properties, name)
+		}
+		added[lang]["action"] = on.Properties["action"]
+		withoutReset := strings.Replace(string(on.Properties["action"]), `,"reset"`, "", 1)
+		if withoutReset == string(on.Properties["action"]) || withoutReset != string(off.Properties["action"]) {
+			t.Fatalf("%s: unexpected change to the Settings v2 actions", lang)
+		}
+		on.Properties["action"] = off.Properties["action"]
+		if enabled.Name != legacy.Name || enabled.Description == legacy.Description || !reflect.DeepEqual(on, off) {
+			t.Fatalf("%s: changes outside the optional Settings v2 properties", lang)
+		}
+	}
+	raw, err := json.MarshalIndent(added, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw = append(raw, '\n')
+	path := "testdata/mcp_settings_v2.golden"
+	if os.Getenv("UPDATE_GOLDEN") == "1" {
+		if err := os.WriteFile(path, raw, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want, err := os.ReadFile(path)
+	if err != nil || string(raw) != string(want) {
+		t.Fatalf("%s changed (%v); rerun with UPDATE_GOLDEN=1 and review the diff", path, err)
+	}
 }
 
 func TestMCPLanguagesKeepSchemasAndSourceContracts(t *testing.T) {

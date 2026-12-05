@@ -33,6 +33,7 @@ export interface Machine {
   claude_version?: string;
   herdr_version?: string;
   node_version?: string;
+  session_image_preview?: boolean;
   node_mismatch?: boolean;
   deploying?: boolean;
   can_deploy?: boolean;
@@ -177,6 +178,7 @@ export interface EngineLeg {
 
 export interface SessionCapabilities {
   takeover?: { running: boolean; can_resume: boolean; reason?: string };
+  claude_takeover?: { running: boolean; can_resume: boolean; reason?: string };
   read?: boolean;
   send?: boolean;
   interrupt?: boolean;
@@ -297,6 +299,10 @@ export interface Session {
   worktree?: string;
   branch?: string;
   machine_id: string;
+  /** Physical computer running a logical conversation's active segment when it differs from `machine_id`
+   *  (cross-machine switch or automatic failover). Omitted when running on `machine_id`; URLs, routes and
+   *  store keys keep using `machine_id`. */
+  execution_machine_id?: string;
   session_id: string;
   /** The manager it belongs to (docs/protocol/protocol.md "Per-manager routing"); none: the default one. */
   manager?: string;
@@ -438,6 +444,7 @@ export interface Session {
   /** Where it stands in its work (docs/assistant/agent-work.md): set by the hub once it triaged a stopped turn. */
   work?: WorkState;
   pending_interactions?: number;
+  unseen_result?: boolean;
   queued?: string[];
   /** In a Persona chat, the last this many of `queued` came from other conversations: the assistant delivers them when
    *  the turn ends, and the strip's actions leave them alone (#4342). */
@@ -568,6 +575,19 @@ export interface Session {
   switching?: boolean;
   /** Logical conversation has queued inputs waiting to flush (#18238). */
   pending_input?: boolean;
+  /** Optional server-owned Conversation Topics rollup (#18847 Phase 2); omitted when no board exists or unavailable. */
+  topic_summary?: ConversationTopicSummary;
+}
+
+/** Lightweight Conversation Topics rollup attached to an assistant conversation row when a durable board exists
+ *  (#18847 Phase 2). Omitted when no board exists or when the manager/store cannot serve topic summaries. */
+export interface ConversationTopicSummary {
+  needs_action: number;
+  handed_off?: number;
+  resolved?: number;
+  total: number;
+  freshness: string;
+  version?: number;
 }
 
 /** Structured context window occupancy split with exact/estimated honesty marker (proto.ContextBreakdown, #12542).
@@ -748,6 +768,8 @@ export interface FoldImage {
   size?: number;
   width?: number;
   height?: number;
+  version?: string;
+  source_machine?: string;
 }
 
 /** A file a folded run's successful edits changed (proto.FoldChange): its lines added and removed as the chat counts an
@@ -830,7 +852,7 @@ export interface Item {
   fold?: { items: number; tools: number; thoughts: number; until?: string; through_seq: number; through_id?: string; images?: FoldImage[]; tasks?: FoldTaskSnapshot[]; latest_thinking?: Item; supervision_user?: boolean; changes?: FoldChange[] | null; usage?: TokenUsage[]; sources?: FoldSource[]; botmux?: Botmux[]; tool_views?: FoldToolView[] };
   /** Out-of-band declarative UI views returned by a tool call (#14730); never sent to model runtimes. */
   tool_views?: unknown[];
-  image?: { mime: string; data?: string; lazy?: boolean; size?: number; width?: number; height?: number };
+  image?: { mime: string; data?: string; lazy?: boolean; size?: number; width?: number; height?: number; version?: string; source_machine?: string };
   /** A Codex visualize marker (kind "visualization"): a self-contained HTML fragment on the node, fetched through the
    *  session visualization route. `mode` is "wide" or absent; the bytes are never carried here. */
   visualization?: { path: string; mode?: string; title?: string };
@@ -849,6 +871,10 @@ export interface Item {
   /** The model that wrote this assistant item, as its transcript records it (proto.Item.Model, #5034); absent when the
    *  transcript does not say and from older nodes. Drawn only as a divider where the replies' model changes. */
   model?: string;
+  /** The language an assistant reply is written in, "zh", "ja" or "en" (proto.Item.TextLang, #21695): set by the hub,
+   *  absent when it can't tell and from older hubs. A reply already in the interface language gets no Translate button
+   *  (lib/reply-translation.ts offersTranslation). */
+  text_lang?: string;
   /** The tokens of the model requests this item stands for, one entry per model and speed (proto.Item.Usage, #5426):
    *  a Claude Code request's on its first item, a Codex turn's total on its turn_duration item, a finished subagent's on
    *  its result or notice. Absent from older nodes. lib/turn-usage.ts sums an exchange's into its usage. */
@@ -1015,12 +1041,15 @@ export interface Injected {
 
 export interface ItemsPage {
   items: Item[];
+  clear_floor_seq?: number;
   has_more?: boolean;
   more_after?: boolean;
   more?: boolean;
   history?: string;
   to_seq?: number;
   from_seq?: number;
+  /** Highest committed seq when unexported projected live steps follow it (`committed_to_seq < to_seq`). */
+  committed_to_seq?: number;
   /** Missing coverage, incomplete payloads, or an uncertain offline end. Fresh pages can be partial. */
   partial?: boolean;
   /** Durable history served after a live read failed or while the machine is offline. Items may lag. */
@@ -1121,17 +1150,32 @@ export interface SenderOption {
   hint?: string;
 }
 
+/** Static display facts from the node's examination of the submitted command. */
+export interface GatedCommandSummary {
+  risk: "read" | "write" | "unknown";
+  script?: boolean;
+  references?: string[];
+  interpreters?: string[];
+  line_count: number;
+  local_files?: boolean;
+}
+
 export interface Interaction {
   id: string;
   can_queue_answer?: boolean;
   answer_delivery?: "queued" | "unconfirmed" | "input_draft" | "dialog_open";
+  answer_queued_at?: string;
+  answer_wait_reason?: string;
+  can_interrupt_answer?: boolean;
   /** Authoritative interaction for a display-only copy; aggregates count only cards without this field. */
   mirror_of?: string;
   /** The manager it belongs to (docs/protocol/protocol.md "Per-manager routing"); none: the default one. */
   manager?: string;
+  private?: boolean;
   machine_id: string;
   session_id: string;
   session_title?: string;
+  task_title?: string;
   cwd?: string;
   kind: "question" | "plan" | "permission" | "screen" | "elicitation";
   created_at?: string;
@@ -1148,8 +1192,11 @@ export interface Interaction {
   /** The permission mode a plan-mode session goes on in once this plan is approved (#3784). */
   plan_then?: string;
   tool_input?: Record<string, unknown>;
+  gated_command?: GatedCommandSummary;
   /** A trusted connector gate marked this as an outward write on behalf of the owner. */
   outward_write?: boolean;
+  /** The decision class from a trusted server-produced card. Older servers can omit it. */
+  decision_class?: string;
   /** The outgoing text the server lets the user edit before Allow, only for an eligible outbound send/reply card. */
   editable_text?: string;
   /** Manager-prepared sender choices for an outbound approval card, and the initial default matching the owner's configured channel identity (never auto-promoted from bot to user or to another connector's personal option). */
@@ -1211,6 +1258,8 @@ export interface Interaction {
   /** True when the card has no interactive computer terminal or UI to hand back to (headless assistant, command gates,
    *  manager-owned cards, headless ACP companions like AGY, Grok, and builtin OpenCode); absent/false keeps "Leave to computer". */
   no_hand_back?: boolean;
+  /** Whether this assistant command-gate permission card can detach from its initial hook wait while remaining open for the owner. */
+  detachable?: boolean;
   /** What a permission card needs filled in before it is approved (a password): such a card is never approved in one tap. */
   fields?: { key: string; label: string; secret?: boolean }[];
   /** The assistant is deciding whether it may answer this question for the user (docs/assistant/assistant.md "Assistant
@@ -1307,13 +1356,20 @@ export interface TodosV2AttentionPrefs {
 export interface AssistantInfo extends TodoReadMetadata {
   /** The assistant can save and track an owner-confirmed move in its main chat. */
   machine_handoffs?: boolean;
+  /** Opt in to the Sorting model for complex approval explanations. Omitted by older managers. */
+  approval_plain_explain?: boolean;
   /** The manager that answered, including the default whose request carried no manager header. */
   manager?: string;
+  dictation_transcription_mode?: "auto" | "hub" | "device";
+  dictation_transcription_extension?: string;
+  dictation_transcription_ready?: boolean;
   machine_id: string;
   main_machine_id?: string;
   launcher?: string;
   cwd?: string;
   main?: string;
+  /** The previous main chat, when automatically archived by this manager. */
+  main_rotated_from?: { machine_id: string; session_id: string };
   timezone?: string;
   notes?: string;
   notes_effective?: string;
@@ -1340,6 +1396,8 @@ export interface AssistantInfo extends TodoReadMetadata {
   background_supervisor?: string;
   /** Unified experimental To-dos & Tasks Labs toggle (#14538, #14584); off by default and absent from older hubs. */
   todos_v2?: boolean;
+  /** Experimental Task Kernel Labs toggle (#19908); off by default and absent from older hubs. */
+  tasks_kernel?: boolean;
   /** Auto-clear unseen badges for autonomously completed to-dos under todos_v2 (#16098, #16111); defaults to "all_autonomous". */
   todos_v2_auto_seen?: TodosV2AutoSeen;
   /** Quiet window in hours before pending_review escalates to needs_you under todos_v2 (#16098, #16111); defaults to 24. */
@@ -1358,6 +1416,14 @@ export interface AssistantInfo extends TodoReadMetadata {
   timeline_highlights?: boolean;
   /** Experimental Agents Highlights tab Labs toggle (#18803, #18807); off by default and absent from older hubs. */
   agents_highlights?: boolean;
+  /** Settings preview Labs toggle (#23352); off by default and absent from older hubs. */
+  settings_v2?: boolean;
+  /** Visual answer density preference: "auto" (default), "compact", or "text_only". */
+  visual_answers_density?: "auto" | "compact" | "text_only";
+  /** Phase 1 borderless container & semantic `--p-*` theme injection Lab toggle; off by default. */
+  intelligent_ui_v1?: boolean;
+  /** Phase 3 pure-Web Lane 2B opaque-origin srcdoc sandbox Lab toggle for non-sensitive visuals; off by default. */
+  visual_answers_lane2b?: boolean;
   /** Additive receipts for Labs experiments. Older managers omit the field. */
   labs_seen?: string[];
   conversations: Session[];
@@ -1374,11 +1440,25 @@ export interface MetricPoint {
   gap?: boolean;
 }
 
+/** What keeps a computer from running Agents now (#20496, docs/server/machines.md "Health problems"), in its latest
+ *  sample: a disk nearly full (used and limit are bytes, like df), the user's processes or the node's open files near
+ *  their limit. A critical one refuses Agent starts there. Older nodes send none. */
+export interface MachineProblem {
+  kind: "disk" | "processes" | "open_files" | string;
+  severity: "warning" | "critical" | string;
+  used: number;
+  limit: number;
+  mount?: string;
+  holds?: string[];
+  culprit?: string;
+  culprit_count?: number;
+}
+
 export interface MachineMetrics {
   machine_id: string;
   online: boolean;
   system?: Machine["system"];
-  latest?: { t: number; cpu?: number; load?: number; mem_used?: number; mem_total?: number; net_rx?: number; net_tx?: number; disk_used?: number; disk_total?: number; battery_percent?: number; battery_charging?: boolean; temp_c?: number };
+  latest?: { t: number; cpu?: number; load?: number; mem_used?: number; mem_total?: number; net_rx?: number; net_tx?: number; disk_used?: number; disk_total?: number; battery_percent?: number; battery_charging?: boolean; temp_c?: number; problems?: MachineProblem[] };
   points: MetricPoint[];
   /** Its tokens (docs/server/machines.md "Token usage"): absent from an older hub, or when its node never reported usage. */
   usage?: UsageCard;
@@ -1397,6 +1477,8 @@ export interface SessionLive {
   thinking?: boolean;
   /** It just thought for this many seconds ("thought for 3s"). */
   thought_s?: number;
+  /** Generation is paused (for example, while a tool call executes), so token-rate measuring pauses. */
+  paused?: boolean;
   /** The model request error Claude is retrying, without the countdown or attempt suffix. */
   retry_error?: string;
   /** Current model request attempt, as shown on screen. */
@@ -1430,6 +1512,9 @@ export interface UndeliveredMessage {
   error?: string;
   /** A failed message that can only be deleted. */
   delete_only?: boolean;
+  /** True when a waiting kept message is queued behind active conversation work (busy, compacting, or earlier queued
+   *  messages) rather than delayed by an offline computer or startup failure. */
+  queued?: boolean;
   /** Held for an Agent while its computer was away (#10661): that computer's name. `error` is then the whole line to
    *  show under the bubble, and Retry / Delete go to the session's held routes (lib/undelivered-actions.ts). */
   computer?: string;

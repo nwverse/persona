@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_fleet
+
 package assistant
 
 import (
@@ -9,91 +11,11 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-type privacyHub struct {
-	*fakeHub
-	phoneCalls int
-}
-
-func (f *privacyHub) AppCall(ctx context.Context, p AppCall) (json.RawMessage, error) {
-	if p.AppID == assistantwire.AppPhone {
-		f.phoneCalls++
-		if p.Method == assistantwire.PhoneTools {
-			return json.Marshal(map[string]any{"tools": []proto.Tool{{Name: "phone_contacts"}}})
-		}
-		return json.Marshal(proto.TextResult("phone result", false))
-	}
-	return f.fakeHub.AppCall(ctx, p)
-}
-
-type privacyExt struct {
-	guestExt
-	lark proto.AssistantLark
-}
-
-func (e *privacyExt) AgentTools(_ context.Context, assistant bool) ([]proto.Tool, []proto.Tool) {
-	agents := []proto.Tool{{Name: "mail_search"}}
-	if assistant {
-		return agents, []proto.Tool{{Name: "lark_chats"}, {Name: "computer_run"}}
-	}
-	return agents, nil
-}
-func (e *privacyExt) CallTool(ctx context.Context, machine, session, name string, args json.RawMessage, assistant bool) (proto.ToolResult, bool) {
-	if name == "mail_search" {
-		e.called = append(e.called, name)
-		return proto.TextResult("mail result", false), true
-	}
-	if !assistant {
-		return proto.ToolResult{}, false
-	}
-	return e.guestExt.CallTool(ctx, machine, session, name, args, assistant)
-}
-func (e *privacyExt) AssistantLark(context.Context) (proto.AssistantLark, error) {
-	e.called = append(e.called, "assistant.lark")
-	return e.lark, nil
-}
-
-func privacyService(t *testing.T) (*Service, *fleetDevs, *privacyHub, *privacyExt) {
-	t.Helper()
-	f := &privacyHub{fakeHub: newFakeHub().withMachine()}
-	f.hello.Assistant.Machines = []string{"server", "twin", "other", "work"}
-	f.hello.Models.InboxAgentMachine = "twin"
-	d := newFleetDevs()
-	for _, id := range f.hello.Assistant.Machines {
-		d.add(id, id)
-	}
-	d.machines["work"].trust = "work"
-	s := New(Options{Hub: f, Devices: d, Logf: t.Logf})
-	e := &privacyExt{}
-	s.SetExtensions(e)
-	return s, d, f, e
-}
-func privacyRequest(t *testing.T, s *Service, machine, method string, p any) any {
-	t.Helper()
-	raw, _ := json.Marshal(p)
-	out, handled, err := s.NodeRequest(context.Background(), machine, method, raw)
-	if err != nil || !handled {
-		t.Fatalf("%s: %v handled=%v", method, err, handled)
-	}
-	return out
-}
-func privacyTools(t *testing.T, s *Service, machine, session string, assistant bool) []string {
-	t.Helper()
-	out := privacyRequest(t, s, machine, "mcp.tools", map[string]any{"session_id": session, "assistant": assistant})
-	var names []string
-	for _, tool := range out.(map[string]any)["tools"].([]proto.Tool) {
-		names = append(names, tool.Name)
-	}
-	return names
-}
-func privacyCall(t *testing.T, s *Service, machine, session, name string, assistant bool) proto.ToolResult {
-	t.Helper()
-	return privacyRequest(t, s, machine, "mcp.call", map[string]any{"session_id": session, "name": name, "assistant": assistant, "args": map[string]any{}}).(proto.ToolResult)
-}
 
 func TestAssistantMachineAuthorization(t *testing.T) {
 	s, d, _, ext := privacyService(t)
@@ -161,6 +83,61 @@ func TestAssistantMachineAuthorization(t *testing.T) {
 	wantWork := proto.AssistantLark{Rules: ext.lark.Rules, CLI: &proto.LarkCLI{}}
 	if got, err := s.assistantLark(ctx, "work"); err != nil || !reflect.DeepEqual(got, wantWork) {
 		t.Fatalf("legacy work machine: %+v %v", got, err)
+	}
+}
+
+func TestOtherMachineLarkRelaysWithoutCredentials(t *testing.T) {
+	s, _, _, ext := privacyService(t)
+	relay := proto.CommandGate{
+		Command:   "relay-cli",
+		Script:    "example/scripts/cli.sh",
+		Title:     "Example",
+		BaseEnv:   "EXAMPLE_BASE",
+		Secret:    []string{"EXAMPLE_TOKEN"},
+		Relay:     true,
+		SocketEnv: "EXAMPLE_SOCKET",
+		Rules:     []proto.LarkRule{{Method: "GET", Path: "/v1/items/*", Action: "allow"}},
+		Env: map[string]string{
+			"EXAMPLE_BASE":   "https://manager.invalid",
+			"EXAMPLE_SOCKET": "/run/example/manager.sock",
+			"EXAMPLE_TOKEN":  "manager-secret",
+		},
+	}
+	direct := proto.CommandGate{
+		Command: "direct-cli",
+		BaseEnv: "DIRECT_BASE",
+		Auth:    &proto.GateAuth{Header: "Authorization", Value: "${DIRECT_TOKEN}"},
+		Env:     map[string]string{"DIRECT_TOKEN": "direct-secret"},
+	}
+	incomplete := proto.CommandGate{
+		Command:   "incomplete-relay-cli",
+		Relay:     true,
+		SocketEnv: "EXAMPLE_SOCKET",
+		Env:       map[string]string{"EXAMPLE_TOKEN": "incomplete-secret"},
+	}
+	ext.lark = proto.AssistantLark{Gates: []proto.CommandGate{direct, relay, incomplete}}
+	before, _ := json.Marshal(ext.lark)
+
+	got, err := s.assistantLark(context.Background(), "other")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantRelay := relay
+	wantRelay.Env = nil
+	wantRelay.Auth = nil
+	want := proto.AssistantLark{Gates: []proto.CommandGate{wantRelay}}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("other machine:\n got: %+v\nwant: %+v", got, want)
+	}
+	wire, _ := json.Marshal(got)
+	for _, secret := range []string{"manager-secret", "/run/example/manager.sock", "https://manager.invalid", "direct-secret", "incomplete-secret"} {
+		if strings.Contains(string(wire), secret) {
+			t.Fatalf("other machine received %q: %s", secret, wire)
+		}
+	}
+	after, _ := json.Marshal(ext.lark)
+	if string(after) != string(before) {
+		t.Fatalf("other-machine projection mutated the full config:\nbefore: %s\n after: %s", before, after)
 	}
 }
 
@@ -261,5 +238,96 @@ func TestAssistantSettingsAcceptLegacyWorkMachine(t *testing.T) {
 	}
 	if got := s.effective(context.Background(), Settings{MachineID: "work"}).MachineID; got != "work" {
 		t.Fatalf("persisted placement: %s, want work", got)
+	}
+}
+
+// A computer carrying legacy trust="work" still shows interaction cards on the phone and receives the user's answer
+// through the manager just like a personal computer.
+func TestWorkMachineQuestionsAndApprovals(t *testing.T) {
+	for _, tc := range []struct {
+		name, kind, agent, tool, session string
+	}{
+		{"script question", proto.IxQuestion, "script", "personad_ask", ""},
+		{"script permission", proto.IxPermission, "script", "personad_ask", ""},
+		{"agent question", proto.IxQuestion, "claude", "AskUserQuestion", "work-session"},
+		{"agent permission", proto.IxPermission, "claude", "Bash", "work-session"},
+		{"agent plan", proto.IxPlan, "claude", "ExitPlanMode", "work-session"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ft := newFleetTest(t)
+			ft.d.machines["mac"].trust = "work"
+			ix := proto.Interaction{ID: "ix_work", MachineID: "untrusted-payload", SessionID: tc.session,
+				Kind: tc.kind, OutwardWrite: tc.kind == proto.IxPermission, Agent: tc.agent, ToolName: tc.tool, Summary: "Continue the build?",
+				ExpiresAt: time.Now().Add(time.Minute), CreatedAt: time.Now().UTC()}
+			answer := `{"allow":true}`
+			switch tc.kind {
+			case proto.IxQuestion:
+				ix.Questions = []proto.Question{{Question: "Which build?", Options: []proto.QuestionOption{{Label: "Debug"}, {Label: "Release"}}}}
+				answer = `{"answers":{"Which build?":"Debug"}}`
+			case proto.IxPlan:
+				answer = `{"approve":true}`
+			}
+			params, err := json.Marshal(map[string]any{"interaction": ix})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			type result struct {
+				value   any
+				handled bool
+				err     error
+			}
+			done := make(chan result, 1)
+			go func() {
+				value, handled, err := ft.s.NodeRequest(ctx, "mac", "interaction.create", params)
+				done <- result{value, handled, err}
+			}()
+			card := ft.waitPending(1)[0]
+			if card.MachineID != "mac" || card.SessionID != tc.session || card.Kind != tc.kind || card.ToolName != tc.tool {
+				t.Fatalf("the phone's card lost its trusted attribution: %+v", card)
+			}
+			if pushes := ft.pushesOf(assistantwire.NotifyInput, 1, time.Second); len(pushes) != 1 || pushes[0].DeviceID != "mac" {
+				t.Fatalf("work card notification: %+v", pushes)
+			}
+			response := httptest.NewRecorder()
+			ft.s.fleetHandler(http.NotFoundHandler()).ServeHTTP(response,
+				httptest.NewRequest(http.MethodPost, "/api/v1/interactions/"+ix.ID+"/resolve", strings.NewReader(answer)))
+			if response.Code != http.StatusOK {
+				t.Fatalf("phone answer: %d %s", response.Code, response.Body.String())
+			}
+			select {
+			case got := <-done:
+				if !got.handled || got.err != nil {
+					t.Fatalf("node answer: %+v", got)
+				}
+				resolution, ok := got.value.(proto.Resolution)
+				if !ok || tc.kind == proto.IxQuestion && resolution.Answers["Which build?"] != "Debug" ||
+					tc.kind == proto.IxPermission && (resolution.Allow == nil || !*resolution.Allow) ||
+					tc.kind == proto.IxPlan && (resolution.Approve == nil || !*resolution.Approve) {
+					t.Fatalf("node resolution: %+v", got.value)
+				}
+				status, saved, err := ft.st.InteractionOutcome(ctx, ix.ID)
+				if err != nil || status != "resolved" || !reflect.DeepEqual(saved, &resolution) {
+					t.Fatalf("persisted answer: %s %+v %v", status, saved, err)
+				}
+			case <-ctx.Done():
+				t.Fatal("the work machine did not receive the phone's answer")
+			}
+			ft.waitPending(0)
+		})
+	}
+}
+
+// personad notify belongs to the hub's node request handler. Neither manager
+// handler may claim or refuse it because the connection is a work machine.
+func TestWorkMachineNotifyStillReachesHub(t *testing.T) {
+	ft := newFleetTest(t)
+	ft.d.machines["mac"].trust = "work"
+	params := json.RawMessage(`{"title":"Build finished","session_id":"work-session"}`)
+	for _, handler := range []func(context.Context, string, string, json.RawMessage) (any, bool, error){ft.s.NodeRequest, ft.s.NodeAnswer} {
+		if value, handled, err := handler(context.Background(), "mac", "notify", params); handled || err != nil || value != nil {
+			t.Fatalf("the manager intercepted a work notification: value=%v handled=%v error=%v", value, handled, err)
+		}
 	}
 }

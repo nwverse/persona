@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_models
+
 package assistant
 
 import (
@@ -10,6 +12,7 @@ import (
 	"reflect"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -20,6 +23,7 @@ import (
 func TestTraexIsOfferedForTerminalAgentsAndInboxExecution(t *testing.T) {
 	s, f, _ := modelService(t)
 	f.inbox = newFakeInbox()
+	f.inbox.cfg.Agent.Enabled = true
 	f.zshrc = map[string][]proto.Launcher{"server": {{Name: "traex", Agent: "traex", Source: "zshrc"}}}
 	f.agentModels = map[string][]proto.AgentModel{"traex": {{ID: "example-fast", Name: "Example Fast", Efforts: []string{"xhigh"}}}}
 
@@ -92,11 +96,26 @@ func TestTraexIsOfferedForTerminalAgentsAndInboxExecution(t *testing.T) {
 	}
 }
 
+func TestInboxReplyKeepsSessionLauncherAndModel(t *testing.T) {
+	s, f, _ := modelService(t)
+	f.zshrc = map[string][]proto.Launcher{"server": {{Name: "traex", Agent: "traex", Source: "zshrc"}}}
+	f.agentModels = map[string][]proto.AgentModel{"traex": {{ID: "example-fast"}}}
+	setModel(t, s, "assistant", ModelBinding{Provider: "launcher.agy"})
+	const sid = "inbox-chat"
+	f.setSessions("server", proto.Session{SessionID: sid, Assistant: true, Launcher: "traex", Agent: "traex", Model: "example-fast", Effort: "xhigh"})
+	s.originSet(t.Context(), "server", sid, OriginInbox, "", "")
+	params, err := s.sendParams(t.Context(), SendParams{MachineID: "server", SessionID: sid, Params: map[string]any{"text": "Continue"}})
+	if err != nil || params["launcher"] != "traex" || params["model"] != "example-fast" || params["origin"] != OriginInbox {
+		t.Fatalf("Inbox reply: %v, %v", params, err)
+	}
+}
+
 // The AI twin's opt-in override (#4232), checked through the twin's own start (startInboxAgent) and the parameters the
 // node is started with, not only through resolution.
 func TestInboxAgentModelOverrideAndReset(t *testing.T) {
 	s, f, st := modelService(t)
 	f.inbox = newFakeInbox()
+	f.inbox.cfg.Agent.Enabled = true
 	ctx := context.Background()
 	inherited := ModelBinding{Provider: "launcher.claude", Model: "agents-default", Effort: "medium"}
 	setModel(t, s, "agent.new", inherited)
@@ -243,10 +262,9 @@ func TestInboxAgentModelValidationAndProviderUse(t *testing.T) {
 
 // settingsSnapshot is a copy of what st holds, key by key.
 func settingsSnapshot(st *downStore) map[string][]byte {
-	st.memStore.mu.Lock()
-	defer st.memStore.mu.Unlock()
-	out := make(map[string][]byte, len(st.memStore.vals))
-	for k, v := range st.memStore.vals {
+	vals := st.memStore.RawPrefix("")
+	out := make(map[string][]byte, len(vals))
+	for k, v := range vals {
 		out[k] = bytes.Clone(v)
 	}
 	return out
@@ -658,6 +676,7 @@ func TestInboxAgentAgyPermissionModeGuard(t *testing.T) {
 	s, f, st := modelService(t)
 	ctx := context.Background()
 	f.inbox = newFakeInbox()
+	f.inbox.cfg.Agent.Enabled = true
 	f.mu.Lock()
 	f.zshrc = map[string][]proto.Launcher{
 		"server": {
@@ -735,5 +754,22 @@ func TestInboxAgentAgyPermissionModeGuard(t *testing.T) {
 	f.mu.Unlock()
 	if params["launcher"] != "agy" || params["inbox_permission_mode"] != proto.ModeDefault || params["permission_mode"] != proto.ModeDefault {
 		t.Fatalf("startInboxAgent sent unexpected params: %+v", params)
+	}
+}
+
+func TestWorkSendWaitAllowsAgyColdStartWindow(t *testing.T) {
+	s, f, _ := modelService(t)
+	f.sessions["server"] = []proto.Session{
+		{SessionID: "agy-11111111-2222-3333-4444-555555555555", Agent: "agy", Status: proto.StatusIdle},
+		{SessionID: "claude-1111", Agent: "claude", Status: proto.StatusIdle},
+	}
+	if got := s.workSendWait("server", "agy-11111111-2222-3333-4444-555555555555"); got != 2*time.Minute {
+		t.Fatalf("workSendWait(listed agy) = %s, want 2m", got)
+	}
+	if got := s.workSendWait("server", "agy-unlisted-session"); got != 2*time.Minute {
+		t.Fatalf("workSendWait(unlisted agy prefix) = %s, want 2m", got)
+	}
+	if got := s.workSendWait("server", "claude-1111"); got != 30*time.Second {
+		t.Fatalf("workSendWait(claude) = %s, want 30s", got)
 	}
 }

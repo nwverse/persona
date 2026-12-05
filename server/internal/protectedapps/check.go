@@ -436,17 +436,21 @@ func (l *Look) pointCheck(where string, t target, open string) Verdict {
 		return Verdict{Why: CoveredRefusal(where, name), Rule: "covered", App: name}
 	}
 	if t.desktop { // the screen's pixels: from its top-left corner, out to the farthest window
-		var far point
-		for _, w := range l.windows {
-			if w.OnScreen && w.Bounds != nil {
-				far.x, far.y = max(far.x, w.Bounds.X+w.Bounds.Width), max(far.y, w.Bounds.Y+w.Bounds.Height)
-			}
-		}
 		if t.zoom { // a zoom image's pixels: anywhere on the screen
 			return covered(open)
 		}
+		if t.nonPrimaryDisplay { // non-primary display origins are not in list_windows
+			return Verdict{Why: UnplacedRefusal(where, open), Rule: "unplaced", App: open}
+		}
+		var origin, far point
+		for _, w := range l.windows {
+			if w.OnScreen && w.Bounds != nil {
+				origin.x, origin.y = min(origin.x, w.Bounds.X), min(origin.y, w.Bounds.Y)
+				far.x, far.y = max(far.x, w.Bounds.X+w.Bounds.Width), max(far.y, w.Bounds.Y+w.Bounds.Height)
+			}
+		}
 		for _, p := range t.points {
-			if name, ok := l.coveredAlong(ray(Rect{Width: far.x, Height: far.y}, p)); ok {
+			if name, ok := l.coveredAlong(desktopRay(origin, far, p)); ok {
 				return covered(name)
 			}
 		}
@@ -547,6 +551,24 @@ func ray(r Rect, p point) (from, to point) {
 		}
 		return from, point{r.X + r.Width, r.Y + r.Width/inv}
 	}
+}
+
+// desktopRay traces a desktop point outward from (0, 0) in p's quadrant to origin/far so negative coordinates on
+// displays left of or above the primary display are checked across scales instead of collapsing to a single point.
+func desktopRay(origin, far, p point) (from, to point) {
+	if math.IsNaN(p.x) || math.IsNaN(p.y) || math.IsInf(p.x, 0) || math.IsInf(p.y, 0) {
+		return point{}, point{}
+	}
+	sx, ax, maxX := 1.0, p.x, far.x
+	if p.x < 0 {
+		sx, ax, maxX = -1.0, -p.x, -origin.x
+	}
+	sy, ay, maxY := 1.0, p.y, far.y
+	if p.y < 0 {
+		sy, ay, maxY = -1.0, -p.y, -origin.y
+	}
+	from, to = ray(Rect{Width: maxX, Height: maxY}, point{ax, ay})
+	return point{sx * from.x, sy * from.y}, point{sx * to.x, sy * to.y}
 }
 
 // coveredAlong is the System Settings window on top somewhere between a and b, if any: looked at each place the line
@@ -650,7 +672,21 @@ type target struct {
 	zoom    bool    // the points are in a zoom image's pixels
 	hasZoom bool
 	// desktop: the points are the screen's pixels, and keys go to the frontmost app.
-	desktop bool
+	desktop           bool
+	nonPrimaryDisplay bool // desktop call names a display_id other than "primary"
+}
+
+func isNonPrimaryDisplay(raw json.RawMessage) bool {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return false
+	}
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		s = strings.TrimSpace(s)
+		return s != "" && !strings.EqualFold(s, "primary")
+	}
+	return true
 }
 
 // placed says whether t names the window or app it acts on.
@@ -695,8 +731,14 @@ func targetOf(tool string, raw json.RawMessage) target {
 			}
 		}
 		t.desktop = rawStringField(aim, "kind") == "desktop"
+		if raw, ok := aim["display_id"]; ok && isNonPrimaryDisplay(raw) {
+			t.nonPrimaryDisplay = true
+		}
 	}
 	t.desktop = t.desktop || text("scope") == "desktop"
+	if raw, ok := a["display_id"]; ok && isNonPrimaryDisplay(raw) {
+		t.nonPrimaryDisplay = true
+	}
 	for _, k := range [][2]string{{"x", "y"}, {"from_x", "from_y"}, {"to_x", "to_y"}} {
 		x, hasX := number(k[0])
 		y, hasY := number(k[1])
@@ -743,7 +785,7 @@ func stepsTargets(call json.RawMessage) []target {
 					nextLast, updateLast = t, true
 				}
 			} else {
-				t.app, t.title, t.pids, t.wids, t.token, t.desktop = prev.app, prev.title, prev.pids, prev.wids, prev.token, prev.desktop
+				t.app, t.title, t.pids, t.wids, t.token, t.desktop, t.nonPrimaryDisplay = prev.app, prev.title, prev.pids, prev.wids, prev.token, prev.desktop, prev.nonPrimaryDisplay
 				if !t.hasZoom {
 					t.zoom = prev.zoom || topTarget.zoom
 				}

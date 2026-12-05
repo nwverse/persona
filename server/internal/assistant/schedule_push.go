@@ -37,6 +37,17 @@ const (
 // pushesOnlyAsked: the task's runs push only what they ask for (notify_user).
 func (t Task) pushesOnlyAsked() bool { return t.Push == pushAsked }
 
+// defaultNewTaskPush returns the default push mode for a newly created task whose caller omitted push:
+// recurring tasks (daily, interval, cron) push only what a run sends with notify_user (pushAsked), while
+// one-shot follow-ups keep pushEvery ("") so reminders still push their answer. Existing stored tasks
+// without a push field are not migrated and keep pushEvery ("").
+func defaultNewTaskPush(repeat string) string {
+	if repeat != repeatOnce {
+		return pushAsked
+	}
+	return pushEvery
+}
+
 // checkPush says whether p is a push the app may save.
 func checkPush(p string) error {
 	switch p {
@@ -137,13 +148,16 @@ func (s *Service) quietTaskTurn(ctx context.Context, machine, session string) bo
 	}
 	if end, ok := ctx.Value(supervisionEndKey{}).(supervisionEnd); ok && !end.hold.At.IsZero() {
 		sess, ok := s.session(ctx, machine, session)
-		return ok && assistantwire.SupervisedFinish(sess, true)
+		return ok && assistantwire.SupervisedFinish(sess, true) && s.endedSupervisionMatches(ctx, session, end)
 	}
 	sess, ok := s.session(ctx, machine, session)
 	if !ok {
 		return false
 	}
 	if s.quietScheduledInput(ctx, machine, sess) {
+		return true
+	}
+	if _, quiet := s.quietRunTurn(ctx, machine, sess); quiet { // nothing to report (schedule_quiet.go)
 		return true
 	}
 	return s.quietTaskOwnFinish(ctx, sess)

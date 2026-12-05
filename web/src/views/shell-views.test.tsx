@@ -3,7 +3,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { Session } from "../lib/types";
-import { agentRowMenuItems } from "./AgentMenus";
+import { agentRowMenuItems } from "./AgentRowMenu";
 import { AgentsPage } from "./AgentsPage";
 import { Palette } from "./Palette";
 import { ShellSwitchView } from "./ShellSwitch";
@@ -34,7 +34,7 @@ describe("「助手 | Agents」", () => {
   it("carries the agents waiting for you on its Agents side, none at 0", () => {
     const html = renderToStaticMarkup(<ShellSwitchView page="assistant" waiting={3} />);
     expect(html).toContain('aria-label="Agents，3 个需要你"');
-    expect(html).toMatch(/text-attention[^"]*">3<\/span>/);
+    expect(html).toMatch(/text-status-needs-ink[^"]*">3<\/span>/);
     expect(renderToStaticMarkup(<ShellSwitchView page="assistant" waiting={0} />)).not.toContain("bg-red");
   });
   it("has a 44 hit area and single-line labels", () => {

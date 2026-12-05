@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"slices"
 	"strings"
@@ -21,7 +22,7 @@ import (
 type taskWorkspaceStore interface {
 	TaskWorkspace(context.Context, string, string) (*taskworkspace.Record, error)
 	BeginTaskWorkspace(context.Context, string, string, string, ...*taskworkspace.Record) (*taskworkspace.Record, error)
-	MutateTaskWorkspace(context.Context, string, string, int64, string, string) (*taskworkspace.Record, error)
+	MutateTaskWorkspace(context.Context, string, string, int64, string, string, ...time.Time) (*taskworkspace.Record, error)
 	SaveTaskWorkspaceResult(context.Context, string, string, int64, taskworkspace.Record) (*taskworkspace.Record, error)
 }
 type BackendWorkspaceInspection struct {
@@ -70,7 +71,9 @@ func (s *Service) backendWorkspaceCall(ctx context.Context, method string, req t
 	defer cancel()
 	err := s.call(callCtx, req.Plan.Source.MachineID, taskworkspace.MethodPrefix+method, req, &result)
 	if err != nil {
-		return result, taskworkspace.Failure("operation_unknown", method, req.OperationID, "", req.Plan.RootPath)
+		// Keep the underlying RPC cause (deadline, closed connection, node rejection…) instead of collapsing every
+		// indeterminate outcome to a reason-less operation_unknown (#21297).
+		return result, taskworkspace.FailureReason("operation_unknown", method, req.OperationID, "", req.Plan.RootPath, err)
 	}
 	if result.Error != nil && result.WorkspaceID == "" {
 		return result, result.Error
@@ -147,7 +150,7 @@ func (s *Service) prepareBackendWorkspace(ctx context.Context, id, op string, re
 			}
 		}
 	}
-	if current != nil && current.State == "cancelled" && current.NodeOperationID == "" {
+	if len(replacing) == 0 && current != nil && current.State == "cancelled" && current.NodeOperationID == "" {
 		settled, err := s.CancelBackendWorkspace(ctx, id, current.OperationID)
 		if err != nil {
 			return settled, err
@@ -264,7 +267,7 @@ func (s *Service) CancelBackendWorkspace(ctx context.Context, id, op string) (*t
 	}
 	return r, nil
 }
-func (s *Service) CleanupBackendWorkspace(ctx context.Context, id, op string, force, deleteBranch bool) (*taskworkspace.Record, error) {
+func (s *Service) CleanupBackendWorkspace(ctx context.Context, id, op string, force, deleteBranch bool, closedBefore ...time.Time) (*taskworkspace.Record, error) {
 	st, r, err := s.backendWorkspace(ctx, id, op)
 	if err != nil {
 		return r, err
@@ -272,8 +275,13 @@ func (s *Service) CleanupBackendWorkspace(ctx context.Context, id, op string, fo
 	if r.State == "removed" {
 		return r, nil
 	}
+	if len(closedBefore) > 0 && (r.NodeOperationID == "" || r.NodeOperationID == r.OperationID) {
+		if _, err := s.inspectCrossHostWorkspace(ctx, r); err != nil {
+			return r, err
+		}
+	}
 	if slices.ContainsFunc(r.Uses, func(use string) bool { return strings.HasPrefix(use, "launch_") }) {
-		if err := s.releaseStoppedBackendUses(ctx, r, ""); err != nil {
+		if err := s.releaseStoppedBackendUses(ctx, r, "", false); err != nil {
 			return r, err
 		}
 		_, r, err = s.backendWorkspace(ctx, id, op)
@@ -289,7 +297,7 @@ func (s *Service) CleanupBackendWorkspace(ctx context.Context, id, op string, fo
 		if owned == nil || owned.WorkspaceID != r.WorkspaceID || owned.NodeOperationID != "" && owned.NodeOperationID != owned.OperationID {
 			return r, taskworkspace.Failure("identity_mismatch", "cleanup", r.OperationID, "", r.Plan.RootPath)
 		}
-		physical, err := s.CleanupBackendWorkspace(ctx, id, owned.OperationID, force, deleteBranch)
+		physical, err := s.CleanupBackendWorkspace(ctx, id, owned.OperationID, force, deleteBranch, closedBefore...)
 		if err != nil {
 			return r, err
 		}
@@ -297,7 +305,7 @@ func (s *Service) CleanupBackendWorkspace(ctx context.Context, id, op string, fo
 			r.Error = physical.Error
 			return r, nil
 		}
-		r, err = st.MutateTaskWorkspace(ctx, id, r.OperationID, r.Revision, "cleanup", "")
+		r, err = st.MutateTaskWorkspace(ctx, id, r.OperationID, r.Revision, "cleanup", "", closedBefore...)
 		if err != nil {
 			return r, err
 		}
@@ -308,7 +316,7 @@ func (s *Service) CleanupBackendWorkspace(ctx context.Context, id, op string, fo
 		result.Error = nil
 		return st.SaveTaskWorkspaceResult(ctx, id, r.OperationID, r.Revision, result)
 	}
-	r, err = st.MutateTaskWorkspace(ctx, id, r.OperationID, r.Revision, "cleanup", "")
+	r, err = st.MutateTaskWorkspace(ctx, id, r.OperationID, r.Revision, "cleanup", "", closedBefore...)
 	if err != nil {
 		return r, err
 	}
@@ -539,6 +547,24 @@ func (s *Service) toolTodoWorkspace(ctx context.Context, machine, self string, a
 	todo, ok := s.todoNow(in.ID)
 	if !ok {
 		return "", db.ErrTodoNotFound
+	}
+	if in.OperationID == "" && (in.Action == "cancel" || in.Action == "cleanup") {
+		st, err := s.backendWorkspaceStore()
+		if err != nil {
+			return "", err
+		}
+		head, err := st.TaskWorkspace(ctx, in.ID, "")
+		if err != nil {
+			return "", err
+		}
+		key := "assistant-tasks_workspace.operation_id_required"
+		var operation string
+		if head != nil && head.Plan.Source.Manager == s.managerIdentity() {
+			key = "assistant-tasks_workspace.operation_id_head"
+			operation = head.OperationID
+		}
+		return "", fmt.Errorf("%w: %s", taskworkspace.Failure("invalid_input", "tool", operation, "", ""),
+			i18n.T(s.lang(ctx), key, i18n.Args{"operation": operation}))
 	}
 	if in.Action != "inspect" {
 		if ok, outcome, err := s.confirmOutbound(ctx, machine, self, "todo_workspace", "", todo.Title, args); err != nil || !ok {

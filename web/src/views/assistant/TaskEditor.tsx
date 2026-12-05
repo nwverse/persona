@@ -15,6 +15,7 @@ import {
 } from "../../lib/routines";
 import { hubHas, useStore } from "../../lib/store";
 import { Button, cx, Dialog, Spinner, toast, useNow } from "../../ui/atoms";
+import { DisclosureSection } from "../../ui/DisclosureSection";
 import { Icon } from "../../ui/icons";
 import { scrollBehavior } from "../../ui/stream/motion";
 import { Field, inputClass, Segmented, SectionTitle, Switch, textareaClass } from "./parts";
@@ -51,6 +52,7 @@ export function TaskEditor({
   const creating = !task.id;
   const [draft, setDraft] = useState<Task>(task);
   const [saved, setSaved] = useState<Task | null>(creating ? null : task);
+  const [pushTouched, setPushTouched] = useState(false);
   const [busy, setBusy] = useState<"" | "save" | "run" | "delete" | "fresh">("");
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [askBypass, setAskBypass] = useState(false);
@@ -260,7 +262,10 @@ export function TaskEditor({
               <Segmented<Repeat>
                 label={t("assistant-taskeditor.repeat")}
                 value={draft.repeat}
-                onChange={(r) => edit((d) => withRepeat(d, r, new Date()))}
+                onChange={(r) => edit((d) => {
+                  const next = withRepeat(d, r, new Date());
+                  return creating && !pushTouched ? withPush(next, r === "once" ? "" : "asked") : next;
+                })}
                 options={[
                   { v: "once", label: t("assistant-taskeditor.repeat_once") },
                   { v: "daily", label: t("assistant-taskeditor.repeat_daily") },
@@ -314,8 +319,7 @@ export function TaskEditor({
           <section>
             <SectionTitle>{t("assistant-taskeditor.section_run")}</SectionTitle>
             {draft.repeat !== "once" && (
-              <details className="mb-3">
-                <summary className="cursor-pointer">{t("assistant-taskeditor.continuity")}</summary>
+              <DisclosureSection data-task-continuity className="mb-3" headerClassName="touch-hit flex w-full min-w-0 items-center gap-2" header={t("assistant-taskeditor.continuity")}>
                 <label className="mt-2 flex min-h-11 items-center gap-2">
                   <input
                     type="checkbox"
@@ -336,7 +340,7 @@ export function TaskEditor({
                   />
                 </Field>
                 <p className={HINT}>{t("assistant-taskeditor.state_note_hint")}</p>
-              </details>
+              </DisclosureSection>
             )}
             <div>
               <Field label={t("assistant-taskeditor.permission_label")}>
@@ -403,7 +407,10 @@ export function TaskEditor({
                 label={t("assistant-taskeditor.section_push")}
                 wrap
                 value={draft.push ?? ""}
-                onChange={(p) => edit((d) => withPush(d, p))}
+                onChange={(p) => {
+                  setPushTouched(true);
+                  edit((d) => withPush(d, p));
+                }}
                 options={[
                   { v: "", label: t("assistant-taskeditor.push_every") },
                   { v: "asked", label: t("assistant-taskeditor.push_asked") },

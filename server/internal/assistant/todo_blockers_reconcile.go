@@ -116,6 +116,10 @@ func (s *Service) AddTodoBlocker(ctx context.Context, todoID, kind, targetRef, c
 	if !s.settings(ctx).todosV2On() {
 		return nil, nil
 	}
+	return s.bindTodoBlocker(ctx, todoID, kind, targetRef, conditionJSON)
+}
+
+func (s *Service) bindTodoBlocker(ctx context.Context, todoID, kind, targetRef, conditionJSON string) (*db.TodoBlockerRow, error) {
 	todoID, targetRef = strings.TrimSpace(todoID), strings.TrimSpace(targetRef)
 	if todoID == "" || targetRef == "" {
 		return nil, topologyBadRequestError{errors.New("todo_id and target_ref are required")}
@@ -291,6 +295,9 @@ func (s *Service) reconcilePersistedTodoBlockers(ctx context.Context, targetRef 
 	s.blockerReconcile.mu.Lock()
 	summary, wakes, err := s.observeBlockerRows(ctx, st, normalizeTodoBlockerPRRef(targetRef))
 	s.blockerReconcile.mu.Unlock()
+	for _, wake := range wakes {
+		s.refreshTodoFreshness(ctx, wake.last.TodoID)
+	}
 	changed := len(summary.ResolvedIDs) > 0
 	if changed {
 		s.todosChanged(ctx)
@@ -706,7 +713,7 @@ func (s *Service) fetchExternalPRBlockerFact(ctx context.Context, targetRef stri
 	}
 
 	if otherReviewLink(targetRef) {
-		other, _ := s.codeHostFor(targetRef)
+		other, _ := s.codeHostFor(fetchCtx, targetRef)
 		if other == nil {
 			return todoBlockerPRFact{}, false
 		}

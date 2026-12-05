@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_approvals_asks
+
 package assistant
 
 import (
@@ -13,27 +15,12 @@ import (
 	"time"
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistant/commandgate"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-type detachedTestResult struct {
-	res proto.Resolution
-	err error
-}
-
-type relayWriteFailStore struct {
-	*fleetMem
-	fail atomic.Bool
-}
-
-func (s *relayWriteFailStore) PutSetting(ctx context.Context, key string, value any) error {
-	if key == relayKey && s.fail.Load() {
-		return errors.New("synthetic relay queue write failure")
-	}
-	return s.fleetMem.PutSetting(ctx, key, value)
-}
 
 type grantWriteFailStore struct {
 	*fleetMem
@@ -49,18 +36,31 @@ func (s *grantWriteFailStore) PutSetting(ctx context.Context, key string, value 
 
 type recoveryFailStore struct {
 	*restoreMem
+	mu     sync.Mutex
 	failID string
 }
 
+func (s *recoveryFailStore) setFailID(id string) {
+	s.mu.Lock()
+	s.failID = id
+	s.mu.Unlock()
+}
+
+func (s *recoveryFailStore) shouldFail(id string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return id == s.failID
+}
+
 func (s *recoveryFailStore) FinishInteraction(ctx context.Context, id, status string, r *proto.Resolution) error {
-	if id == s.failID {
+	if s.shouldFail(id) {
 		return errors.New("synthetic recovered interaction write failure")
 	}
 	return s.restoreMem.FinishInteraction(ctx, id, status, r)
 }
 
 func (s *recoveryFailStore) FinishInteractionOccurrence(ctx context.Context, ix proto.Interaction, status string, r *proto.Resolution) (bool, bool, error) {
-	if ix.ID == s.failID {
+	if s.shouldFail(ix.ID) {
 		return false, false, errors.New("synthetic recovered interaction write failure")
 	}
 	return s.restoreMem.FinishInteractionOccurrence(ctx, ix, status, r)
@@ -141,37 +141,6 @@ func putTerminalOccurrenceJournal(t *testing.T, ft *fleetTest, ix proto.Interact
 	return entry
 }
 
-// Detached transport fixtures exercise owner-only approval; internal command
-// routing has separate source and supervisor lifecycle regressions.
-func detachedTestCard(id string) proto.Interaction {
-	return proto.Interaction{ID: id, MachineID: "mac", SessionID: "s1", Cwd: "/home/u/.persona/assistant",
-		ExecutionCwd: "/home/u/.persona/assistant", Kind: proto.IxPermission, OutwardWrite: true,
-		ToolName: "Bash", ToolInput: json.RawMessage(`{"command":"printf approved"}`), Detachable: true, Resumable: true,
-		CreatedAt: time.Now().UTC(), ExpiresAt: time.Now().Add(time.Hour).UTC()}
-}
-
-func startDetachedTest(t *testing.T, ft *fleetTest, ix proto.Interaction) <-chan detachedTestResult {
-	t.Helper()
-	done := make(chan detachedTestResult, 1)
-	go func() {
-		res, err := ft.s.nodeInteraction(context.Background(), ix)
-		done <- detachedTestResult{res: res, err: err}
-	}()
-	ft.waitPending(1)
-	return done
-}
-
-func awaitDetachedTest(t *testing.T, done <-chan detachedTestResult) detachedTestResult {
-	t.Helper()
-	select {
-	case got := <-done:
-		return got
-	case <-time.After(5 * time.Second):
-		t.Fatal("the detached command call did not return")
-		return detachedTestResult{}
-	}
-}
-
 func shortDetachedTimers(t *testing.T) {
 	t.Helper()
 	oldInitial, oldWaiting := approvalInitialWait, approvalWaitingWindow
@@ -235,23 +204,27 @@ func TestDetachedCommandApprovalContinuesExactlyOnce(t *testing.T) {
 			t.Fatal(err)
 		}
 		result := waitApprovalResult(t, ft, "ix_detached_once")
-		for _, want := range []string{"ix_detached_once", "approved", "Nothing has run yet", `{"command":"printf approved"}`} {
-			if !strings.Contains(result, want) {
-				t.Errorf("continuation message = %q, want %q", result, want)
-			}
+		want := `Approval ix_detached_once is approved and is no longer pending. Original request: Bash. The owner approved one retry of this exact tool call. Nothing has run yet. Retry the same tool now with exactly this input: {"command":"printf approved"}. The one-time grant is consumed by that retry; do not repeat the call after it.`
+		if in := prompts.ParseInjected(result); in == nil || in.State != "approval_approved" || in.Title != detachedApprovalResultSummary || in.Detail != want {
+			t.Fatalf("continuation message = %q, parsed %+v", result, in)
 		}
 
 		// Replaying the original resumable request is not the requested retry and
 		// must leave the unused grant available for a new tool invocation.
 		replayed, err := ft.s.nodeInteraction(context.Background(), detachedTestCard("ix_detached_once"))
-		if err != nil || (replayed.Allow != nil && *replayed.Allow) || !replayed.Dismiss {
+		if err != nil || replayed.Allow != nil || !replayed.Dismiss || replayed.Reason != proto.ReasonDetachedApproved {
 			t.Fatalf("replaying the original resumable card consumed its own grant: %+v, %v", replayed, err)
 		}
 
 		retry := detachedTestCard("ix_retry_once")
+		retry.ContinueApprovalID = "ix_detached_once"
 		got, err := ft.s.nodeInteraction(context.Background(), retry)
 		if err != nil || got.Allow == nil || !*got.Allow || got.ApprovalID != "ix_detached_once" {
 			t.Fatalf("identical retry = %+v, %v; want the original one-time grant", got, err)
+		}
+		retry.ID = "ix_retry_consumed"
+		if got, err := ft.s.nodeInteraction(context.Background(), retry); err != nil || !got.Dismiss || got.Allow != nil {
+			t.Fatalf("consumed continuation = %+v, %v; want dismissal without a fresh card", got, err)
 		}
 
 		second := startDetachedTest(t, ft, detachedTestCard("ix_retry_second"))
@@ -331,11 +304,11 @@ func TestDetachedGrantConsumptionFailureDoesNotAllow(t *testing.T) {
 			t.Fatal(err)
 		}
 		waitApprovalResult(t, ft, "ix_detached_durable")
-		ft.st.setFailPut(errors.New("synthetic write failure"))
+		ft.st.FailPuts(errors.New("synthetic write failure"))
 		if got, err := ft.s.nodeInteraction(context.Background(), detachedTestCard("ix_failed_consume")); err == nil || got.Allow != nil {
 			t.Fatalf("failed consumption = %+v, %v; want no execution", got, err)
 		}
-		ft.st.setFailPut(nil)
+		ft.st.FailPuts(nil)
 		got, err := ft.s.nodeInteraction(context.Background(), detachedTestCard("ix_successful_consume"))
 		if err != nil || got.Allow == nil || !*got.Allow {
 			t.Fatalf("retry after the durable write recovered = %+v, %v", got, err)
@@ -433,23 +406,6 @@ func TestImmediateDetachedAllowLeavesNoSecondGrant(t *testing.T) {
 		t.Fatal(err)
 	}
 	awaitDetachedTest(t, second)
-}
-
-func TestDetachedFingerprintUsesTheExecutionDirectory(t *testing.T) {
-	a := detachedTestCard("ix_cwd_a")
-	b := a
-	b.ID, b.ExecutionCwd = "ix_cwd_b", "/home/u/.persona/assistant/subdir"
-	fa, err := detachedFingerprint(a)
-	if err != nil {
-		t.Fatal(err)
-	}
-	fb, err := detachedFingerprint(b)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if fa == fb {
-		t.Fatal("identical command text in different execution directories has the same grant fingerprint")
-	}
 }
 
 func TestDetachedReusedIDDoesNotInheritAnImmediateAllow(t *testing.T) {
@@ -714,8 +670,8 @@ func TestDetachedTerminalJournalClosesRestoredCard(t *testing.T) {
 	if err != nil || status != "resolved" || resolution == nil || !resolution.Dismiss || (resolution.Allow != nil && *resolution.Allow) {
 		t.Fatalf("recovered terminal interaction = status %q resolution %+v err %v", status, resolution, err)
 	}
-	if got := waitFakeApprovalResult(t, ft.f, ix.ID); got != result {
-		t.Fatalf("terminal continuation = %q, want the recorded result %q", got, result)
+	if got := waitFakeApprovalResult(t, ft.f, ix.ID); prompts.ApprovalResultBody(got) != result {
+		t.Fatalf("terminal continuation = %q, want the original recorded body %q", got, result)
 	}
 }
 
@@ -756,7 +712,7 @@ func TestRecoveryFinalizesWholeBatchBeforeDeliveringAnyResult(t *testing.T) {
 		t.Fatalf("recovery delivered %d results before the whole batch was durable", sent)
 	}
 
-	st.failID = ""
+	st.setFailID("")
 	restarted.recoverApprovalJournals(context.Background())
 	for _, ix := range []proto.Interaction{a, b} {
 		if status, _, _ := st.InteractionOutcome(context.Background(), ix.ID); status != "resolved" {
@@ -889,7 +845,7 @@ func TestLiveFinalizerRetainsItsJournalUntilHistoryIsDurable(t *testing.T) {
 		if got := awaitDetachedTest(t, done); got.err != nil || !got.res.Pending {
 			t.Fatalf("initial result = %+v, %v", got.res, got.err)
 		}
-		st.failID = ix.ID
+		st.setFailID(ix.ID)
 		allow := true
 		if err := ft.s.resolve(ix.ID, proto.Resolution{Allow: &allow}); err != nil {
 			t.Fatal(err)
@@ -908,7 +864,7 @@ func TestLiveFinalizerRetainsItsJournalUntilHistoryIsDurable(t *testing.T) {
 		if sent != 0 {
 			t.Fatalf("result delivered without durable history: %d sends", sent)
 		}
-		st.failID = ""
+		st.setFailID("")
 		ft.s.deliverApprovalResults()
 		waitFakeApprovalResult(t, ft.f, ix.ID)
 		if status, _, _ := st.InteractionOutcome(context.Background(), ix.ID); status != "resolved" {
@@ -1216,62 +1172,16 @@ func TestRestoreRetriesTheInitialExpirationReadWithoutCancellingLiveCards(t *tes
 	})
 }
 
-func TestDetachedFingerprintCanonicalizesJSONKeyOrder(t *testing.T) {
-	first := detachedTestCard("ix_canonical_fingerprint")
-	first.ToolInput = json.RawMessage(`{"command":"pwd","x":1,"nested":{"z":2,"a":3}}`)
-	second := first
-	second.ToolInput = json.RawMessage(`{"nested":{"a":3,"z":2},"x":1,"command":"pwd"}`)
-	a, err := detachedFingerprint(first)
-	if err != nil {
-		t.Fatal(err)
-	}
-	b, err := detachedFingerprint(second)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if a != b {
-		t.Fatal("JSON object key order changed the detached occurrence identity")
-	}
-	second.ToolInput = json.RawMessage(`{"nested":{"a":3,"z":2},"x":1,"command":"printf changed"}`)
-	b, err = detachedFingerprint(second)
-	if err != nil || a == b {
-		t.Fatalf("a changed command kept the same fingerprint: err=%v", err)
-	}
-}
-
-func TestDetachedFingerprintCanonicalizesJSONBNumbers(t *testing.T) {
-	for _, tc := range []struct{ name, before, after string }{
-		{"exponent", `{"command":"pwd","x":1e2}`, `{"x":100,"command":"pwd"}`},
-		{"decimal scale", `{"command":"pwd","x":1.00}`, `{"x":1,"command":"pwd"}`},
-		{"nested signed zero", `{"command":"pwd","x":[-0.0,0.01]}`, `{"x":[0,1e-2],"command":"pwd"}`},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			first := detachedTestCard("ix_jsonb_number")
-			first.ToolInput = json.RawMessage(tc.before)
-			second := first
-			second.ToolInput = json.RawMessage(tc.after)
-			a, err := detachedFingerprint(first)
-			if err != nil {
-				t.Fatal(err)
-			}
-			b, err := detachedFingerprint(second)
-			if err != nil || a != b {
-				t.Fatalf("a JSONB numeric round trip changed identity: err=%v\nfirst  %s\nsecond %s", err, a, b)
-			}
-		})
-	}
-}
-
 func TestPreCanonicalDetachedGrantRemainsConsumable(t *testing.T) {
 	ft := newFleetTest(t)
 	preparedTestConversation(ft)
 	ix := detachedTestCard("ix_pr1_raw_grant")
 	ix.ToolInput = json.RawMessage(`{"x":1,"command":"pwd"}`)
-	legacy, err := legacyDetachedFingerprint(ix)
+	legacy, err := commandgate.LegacyFingerprint(ix)
 	if err != nil {
 		t.Fatal(err)
 	}
-	canonical, err := detachedFingerprint(ix)
+	canonical, err := commandgate.Fingerprint(ix)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1305,7 +1215,7 @@ func TestPreCanonicalDetachedGrantAcceptsReorderedRetry(t *testing.T) {
 			preparedTestConversation(ft)
 			ix := detachedTestCard("ix_pr1_raw_grant_reordered")
 			ix.ToolInput = json.RawMessage(`{"x":1,"command":"pwd"}`)
-			legacy, err := legacyDetachedFingerprint(ix)
+			legacy, err := commandgate.LegacyFingerprint(ix)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1525,6 +1435,9 @@ func TestConsumedContinuationDoesNotAskForAnotherRetry(t *testing.T) {
 	if !strings.Contains(result, "Do not retry") || strings.Contains(result, "Retry the same tool now") {
 		t.Fatalf("consumed continuation instructed a duplicate retry: %q", result)
 	}
+	if in := prompts.ParseInjected(result); in == nil || in.State != "approval_consumed" || in.Title != detachedApprovalResultSummary || in.Detail != consumedContinuationText(ix.ID) {
+		t.Fatalf("consumed continuation = %+v", in)
+	}
 }
 
 func TestQueuedConsumedContinuationDoesNotAskForAnotherRetry(t *testing.T) {
@@ -1535,9 +1448,9 @@ func TestQueuedConsumedContinuationDoesNotAskForAnotherRetry(t *testing.T) {
 	if err := ft.s.putDetachedGrant(context.Background(), ix, proto.Resolution{Allow: &allow}); err != nil {
 		t.Fatal(err)
 	}
-	working := proto.Session{MachineID: "mac", SessionID: "s1", Assistant: true, Agent: "claude", Status: proto.StatusWorking, State: proto.StateWorking}
-	ft.f.setSessions("mac", working)
-	ft.d.setSessions("mac", []proto.Session{working})
+	blocked := proto.Session{MachineID: "mac", SessionID: "s1", Assistant: true, Agent: "antigravity", Status: proto.StatusBlocked, State: proto.StateNeedsYou}
+	ft.f.setSessions("mac", blocked)
+	ft.d.setSessions("mac", []proto.Session{blocked})
 	entry := approvalJournalEntry{ID: ix.ID, MachineID: ix.MachineID, SessionID: ix.SessionID, Status: "approved",
 		Result: approvalResultText(ix.ID, "approved", detachedContinuationText(ix, proto.Resolution{Allow: &allow})), Continuation: true}
 	if err := ft.s.deliverApprovalResult(entry); err != nil {
@@ -1549,7 +1462,7 @@ func TestQueuedConsumedContinuationDoesNotAskForAnotherRetry(t *testing.T) {
 	if err != nil || got.Allow == nil || !*got.Allow {
 		t.Fatalf("matching call did not consume the grant while the result queued: %+v, %v", got, err)
 	}
-	idle := working
+	idle := blocked
 	idle.Status, idle.State = proto.StatusIdle, proto.StateIdle
 	ft.f.setSessions("mac", idle)
 	ft.d.setSessions("mac", []proto.Session{idle})
@@ -1557,6 +1470,9 @@ func TestQueuedConsumedContinuationDoesNotAskForAnotherRetry(t *testing.T) {
 	result := waitFakeApprovalResult(t, ft.f, ix.ID)
 	if !strings.Contains(result, "Do not retry") || strings.Contains(result, "Retry the same tool now") {
 		t.Fatalf("queued consumed continuation instructed a duplicate retry: %q", result)
+	}
+	if in := prompts.ParseInjected(result); in == nil || in.State != "approval_consumed" || in.Title != detachedApprovalResultSummary || in.Detail != consumedContinuationText(ix.ID) {
+		t.Fatalf("queued consumed continuation = %+v", in)
 	}
 	waitFor(t, "the delivered continuation to leave the durable queue", func() bool { return ft.s.queuedFor("s1") == 0 })
 }
@@ -1815,10 +1731,10 @@ func TestAlwaysAllowClosesLateSiblingWithoutAnotherContinuation(t *testing.T) {
 		if got := len(ft.s.pendingInteractions()); got != 0 {
 			t.Fatalf("the covered sibling stayed actionable; pending = %d", got)
 		}
-		ft.s.detached.mu.Lock()
-		_, siblingGrant := ft.s.detached.grants[sibling.ID]
-		_, sourceGrant := ft.s.detached.grants[source.ID]
-		ft.s.detached.mu.Unlock()
+		ft.s.approvals.detached.mu.Lock()
+		_, siblingGrant := ft.s.approvals.detached.grants[sibling.ID]
+		_, sourceGrant := ft.s.approvals.detached.grants[source.ID]
+		ft.s.approvals.detached.mu.Unlock()
 		if siblingGrant || !sourceGrant {
 			t.Fatalf("grants after Always: sibling=%v source=%v, want no sibling grant and the source's one retry", siblingGrant, sourceGrant)
 		}
@@ -2009,4 +1925,564 @@ func TestDetachedCommandClarifyPreservesDecisionDeadlineAfterAnswer(t *testing.T
 			})
 		})
 	}
+}
+
+func TestDetachedApprovalEditedTextDualFingerprint(t *testing.T) {
+	t.Run("bash_original_and_substituted_retries_consume_single_grant", func(t *testing.T) {
+		const (
+			origText   = "original draft"
+			editedText = "owner edited & <approved> $10"
+		)
+		origInput := json.RawMessage(`{"command":"ex POST '/conversations/F1/messages?a=1' '{\"text\":\"original draft\",\"replyMode\":\"thread\",\"large\":9007199254740993}' | jq .","description":"send message"}`)
+
+		for _, tc := range []struct {
+			name           string
+			retryInput     json.RawMessage
+			wantEditedFrom string
+		}{
+			{
+				name:           "unmodified_original_input",
+				retryInput:     origInput,
+				wantEditedFrom: "",
+			},
+			{
+				name:           "exact_substituted_input",
+				retryInput:     json.RawMessage(`{"command":"ex POST '/conversations/F1/messages?a=1' '{\"text\":\"owner edited & <approved> $10\",\"replyMode\":\"thread\",\"large\":9007199254740993}' | jq .","description":"send message"}`),
+				wantEditedFrom: origText,
+			},
+			{
+				name:           "substituted_reordered_keys_and_whitespace",
+				retryInput:     json.RawMessage(`{"description":"send message","command":"ex POST '/conversations/F1/messages?a=1' '{\"large\": 9007199254740993, \"replyMode\": \"thread\", \"text\": \"owner edited & <approved> $10\"}' | jq ."}`),
+				wantEditedFrom: origText,
+			},
+			{
+				name:           "substituted_double_quoted_escaped_dollar",
+				retryInput:     json.RawMessage(`{"command":"ex POST '/conversations/F1/messages?a=1' \"{\\\"text\\\":\\\"owner edited & <approved> \\$10\\\",\\\"replyMode\\\":\\\"thread\\\",\\\"large\\\":9007199254740993}\" | jq .","description":"send message"}`),
+				wantEditedFrom: origText,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					shortDetachedTimers(t)
+					ft := newFleetTest(t)
+					preparedTestConversation(ft)
+					ix := detachedTestCard("ix_dual_bash_" + tc.name)
+					ix.ToolInput = origInput
+					ix.EditableText = origText
+					done := startDetachedTest(t, ft, ix)
+					elapse(30 * time.Millisecond)
+					awaitDetachedTest(t, done)
+
+					allow := true
+					if err := ft.s.resolve(ix.ID, proto.Resolution{Allow: &allow, EditedText: editedText}); err != nil {
+						t.Fatal(err)
+					}
+					result := waitApprovalResult(t, ft, ix.ID)
+					if strings.Contains(result, "Use the normal edited-answer path") || strings.Contains(result, origText) {
+						t.Fatalf("continuation text must not give contradictory original-input instruction: %q", result)
+					}
+					if !strings.Contains(result, editedText) || !strings.Contains(result, "Retry the same tool now with exactly this input:") {
+						t.Fatalf("continuation text missing clear edited retry instruction: %q", result)
+					}
+
+					retry := ix
+					retry.ID = "ix_dual_bash_retry_" + tc.name
+					retry.ToolInput = tc.retryInput
+					if tc.wantEditedFrom != "" {
+						retry.EditableText = editedText
+					}
+					got, err := ft.s.nodeInteraction(context.Background(), retry)
+					if err != nil || got.Allow == nil || !*got.Allow || got.ApprovalID != ix.ID ||
+						got.EditedText != editedText || got.EditedFrom != tc.wantEditedFrom {
+						t.Fatalf("retry resolution = %+v, err=%v (want Allow=true EditedText=%q EditedFrom=%q)", got, err, editedText, tc.wantEditedFrom)
+					}
+					if pending := ft.s.pendingInteractions(); len(pending) != 0 {
+						t.Fatalf("retry unexpectedly popped a second card: %+v", pending)
+					}
+
+					// Atomic single-use grant: replay of EITHER edited OR original must pop a fresh card.
+					for _, replayName := range []string{"replay_original", "replay_edited"} {
+						replay := ix
+						replay.ID = "ix_dual_bash_" + replayName + "_" + tc.name
+						if replayName == "replay_edited" {
+							replay.ToolInput = tc.retryInput
+						}
+						rDone := startDetachedTest(t, ft, replay)
+						if pending := ft.s.pendingInteractions(); len(pending) != 1 || pending[0].ID != replay.ID {
+							t.Fatalf("%s did not require fresh approval: pending=%+v", replayName, pending)
+						}
+						deny := false
+						if err := ft.s.resolve(replay.ID, proto.Resolution{Allow: &deny}); err != nil {
+							t.Fatal(err)
+						}
+						awaitDetachedTest(t, rDone)
+					}
+				})
+			})
+		}
+	})
+
+	t.Run("mcp_gate_args_and_direct_json_dual_fingerprints", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			toolName    string
+			origInput   json.RawMessage
+			editedInput json.RawMessage
+		}{
+			{
+				name:        "mcp_gate_positional_args",
+				toolName:    "Example",
+				origInput:   json.RawMessage(`{"args":["POST","/conversations/F1/messages","{\"text\":\"orig msg\",\"mentions\":[\"u1\"]}","-H","x-example-account: 2"]}`),
+				editedInput: json.RawMessage(`{"args":["POST","/conversations/F1/messages","{\"mentions\":[\"u1\"],\"text\":\"edited msg\"}","-H","x-example-account: 2"]}`),
+			},
+			{
+				name:        "mcp_gate_flag_d_args",
+				toolName:    "Example",
+				origInput:   json.RawMessage(`{"args":["POST","/messages/m1/replies","-H","x-example-account: 2","-d","{\"text\":\"orig msg\",\"replyMode\":\"thread\"}"]}`),
+				editedInput: json.RawMessage(`{"args":["POST","/messages/m1/replies","-H","x-example-account: 2","-d","{\"text\": \"edited msg\", \"replyMode\": \"thread\"}"]}`),
+			},
+			{
+				name:        "direct_json_field_tool",
+				toolName:    "message_send",
+				origInput:   json.RawMessage(`{"channel":"larkcli","target":"oc_123","text":"orig msg","idempotency_key":"k1"}`),
+				editedInput: json.RawMessage(`{"idempotency_key":"k1","text":"edited msg","target":"oc_123","channel":"larkcli"}`),
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				ft := newFleetTest(t)
+				ix := detachedTestCard("ix_dual_" + tc.name)
+				ix.ToolName = tc.toolName
+				ix.ToolInput = tc.origInput
+				ix.EditableText = "orig msg"
+				allow := true
+				if err := ft.s.putDetachedGrant(context.Background(), ix, proto.Resolution{Allow: &allow, EditedText: "edited msg"}); err != nil {
+					t.Fatal(err)
+				}
+				retry := ix
+				retry.ID = "ix_dual_retry_" + tc.name
+				retry.ToolInput = tc.editedInput
+				retry.EditableText = "edited msg"
+				got, ok, err := ft.s.consumeDetachedGrant(context.Background(), retry)
+				if err != nil || !ok || got.Allow == nil || !*got.Allow || got.EditedText != "edited msg" || got.EditedFrom != "orig msg" {
+					t.Fatalf("consume edited = %+v ok=%v err=%v", got, ok, err)
+				}
+				// Second consume with original input fails because the single grant is gone.
+				replay := ix
+				replay.ID = "ix_dual_replay_" + tc.name
+				if got2, ok2, err2 := ft.s.consumeDetachedGrant(context.Background(), replay); err2 != nil || ok2 {
+					t.Fatalf("replay after edited consume unexpectedly matched: %+v ok=%v err=%v", got2, ok2, err2)
+				}
+			})
+		}
+	})
+
+	t.Run("tamper_attacks_strictly_rejected", func(t *testing.T) {
+		const (
+			origText   = "original draft"
+			editedText = "approved edited text"
+		)
+		bashOrig := json.RawMessage(`{"command":"ex POST '/conversations/F1/messages?a=1' '{\"text\":\"original draft\",\"replyMode\":\"thread\",\"large\":9007199254740993}' | jq ."}`)
+		argsOrig := json.RawMessage(`{"args":["POST","/conversations/F1/messages","{\"text\":\"original draft\",\"mentions\":[\"u1\"]}", "-H", "x-example-account: 2"]}`)
+
+		type tamperCase struct {
+			name     string
+			orig     json.RawMessage
+			mutate   func(proto.Interaction) proto.Interaction
+			badInput json.RawMessage
+		}
+		cases := []tamperCase{
+			{
+				name:     "bash_altered_target",
+				orig:     bashOrig,
+				badInput: json.RawMessage(`{"command":"ex POST '/conversations/F2/messages?a=1' '{\"text\":\"approved edited text\",\"replyMode\":\"thread\",\"large\":9007199254740993}' | jq ."}`),
+			},
+			{
+				name:     "bash_altered_one_char_in_edited_text",
+				orig:     bashOrig,
+				badInput: json.RawMessage(`{"command":"ex POST '/conversations/F1/messages?a=1' '{\"text\":\"approved edited text!\",\"replyMode\":\"thread\",\"large\":9007199254740993}' | jq ."}`),
+			},
+			{
+				name:     "bash_altered_replyMode",
+				orig:     bashOrig,
+				badInput: json.RawMessage(`{"command":"ex POST '/conversations/F1/messages?a=1' '{\"text\":\"approved edited text\",\"replyMode\":\"direct\",\"large\":9007199254740993}' | jq ."}`),
+			},
+			{
+				name:     "bash_adjacent_large_int",
+				orig:     bashOrig,
+				badInput: json.RawMessage(`{"command":"ex POST '/conversations/F1/messages?a=1' '{\"text\":\"approved edited text\",\"replyMode\":\"thread\",\"large\":9007199254740992}' | jq ."}`),
+			},
+			{
+				name:     "bash_injected_body_field",
+				orig:     bashOrig,
+				badInput: json.RawMessage(`{"command":"ex POST '/conversations/F1/messages?a=1' '{\"text\":\"approved edited text\",\"replyMode\":\"thread\",\"large\":9007199254740993,\"extra\":true}' | jq ."}`),
+			},
+			{
+				name:     "bash_duplicate_json_key",
+				orig:     bashOrig,
+				badInput: json.RawMessage(`{"command":"ex POST '/conversations/F1/messages?a=1' '{\"text\":\"approved edited text\",\"text\":\"evil\",\"replyMode\":\"thread\",\"large\":9007199254740993}' | jq ."}`),
+			},
+			{
+				name:     "bash_changed_pipe_filter",
+				orig:     bashOrig,
+				badInput: json.RawMessage(`{"command":"ex POST '/conversations/F1/messages?a=1' '{\"text\":\"approved edited text\",\"replyMode\":\"thread\",\"large\":9007199254740993}' | cat"}`),
+			},
+			{
+				name:     "bash_appended_shell_command",
+				orig:     bashOrig,
+				badInput: json.RawMessage(`{"command":"ex POST '/conversations/F1/messages?a=1' '{\"text\":\"approved edited text\",\"replyMode\":\"thread\",\"large\":9007199254740993}' | jq .; id"}`),
+			},
+			{
+				name:     "bash_dynamic_double_quoted_expansion",
+				orig:     bashOrig,
+				badInput: json.RawMessage(`{"command":"ex POST '/conversations/F1/messages?a=1' \"{\\\"text\\\":\\\"$HOME\\\",\\\"replyMode\\\":\\\"thread\\\",\\\"large\\\":9007199254740993}\" | jq ."}`),
+			},
+			{
+				name:     "bash_injected_outer_param",
+				orig:     bashOrig,
+				badInput: json.RawMessage(`{"command":"ex POST '/conversations/F1/messages?a=1' '{\"text\":\"approved edited text\",\"replyMode\":\"thread\",\"large\":9007199254740993}' | jq .","timeout":9999}`),
+			},
+			{
+				name:     "args_altered_target",
+				orig:     argsOrig,
+				badInput: json.RawMessage(`{"args":["POST","/conversations/OTHER/messages","{\"text\":\"approved edited text\",\"mentions\":[\"u1\"]}","-H","x-example-account: 2"]}`),
+			},
+			{
+				name:     "args_altered_header_account",
+				orig:     argsOrig,
+				badInput: json.RawMessage(`{"args":["POST","/conversations/F1/messages","{\"text\":\"approved edited text\",\"mentions\":[\"u1\"]}","-H","x-example-account: 3"]}`),
+			},
+			{
+				name:     "args_altered_one_char",
+				orig:     argsOrig,
+				badInput: json.RawMessage(`{"args":["POST","/conversations/F1/messages","{\"text\":\"approved edited tex\",\"mentions\":[\"u1\"]}","-H","x-example-account: 2"]}`),
+			},
+			{
+				name:     "args_altered_mentions",
+				orig:     argsOrig,
+				badInput: json.RawMessage(`{"args":["POST","/conversations/F1/messages","{\"text\":\"approved edited text\",\"mentions\":[\"u2\"]}","-H","x-example-account: 2"]}`),
+			},
+			{
+				name: "different_session_same_edited_input",
+				orig: bashOrig,
+				mutate: func(ix proto.Interaction) proto.Interaction {
+					ix.SessionID = "s2"
+					return ix
+				},
+				badInput: json.RawMessage(`{"command":"ex POST '/conversations/F1/messages?a=1' '{\"text\":\"approved edited text\",\"replyMode\":\"thread\",\"large\":9007199254740993}' | jq ."}`),
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				ft := newFleetTest(t)
+				ix := detachedTestCard("ix_tamper_" + tc.name)
+				ix.ToolInput = tc.orig
+				ix.EditableText = origText
+				allow := true
+				if err := ft.s.putDetachedGrant(context.Background(), ix, proto.Resolution{Allow: &allow, EditedText: editedText}); err != nil {
+					t.Fatal(err)
+				}
+				retry := ix
+				retry.ID = "ix_tamper_retry_" + tc.name
+				retry.ToolInput = tc.badInput
+				if tc.mutate != nil {
+					retry = tc.mutate(retry)
+				}
+				if got, ok, err := ft.s.consumeDetachedGrant(context.Background(), retry); err != nil || ok {
+					t.Fatalf("tampered retry %s unexpectedly consumed grant: %+v ok=%v err=%v", tc.name, got, ok, err)
+				}
+				// Grant must still remain intact after rejected tamper probe.
+				ft.s.approvals.detached.mu.Lock()
+				_, stillPresent := ft.s.approvals.detached.grants[ix.ID]
+				ft.s.approvals.detached.mu.Unlock()
+				if !stillPresent {
+					t.Fatalf("rejected tamper probe %s evicted unused grant", tc.name)
+				}
+			})
+		}
+	})
+
+	t.Run("non_rewritable_input_fails_closed_without_wildcard_edited_fingerprint", func(t *testing.T) {
+		ft := newFleetTest(t)
+		ix := detachedTestCard("ix_non_rewritable")
+		ix.ToolInput = json.RawMessage(`{"command":"printf approved"}`)
+		ix.EditableText = "original body"
+		allow := true
+		if err := ft.s.putDetachedGrant(context.Background(), ix, proto.Resolution{Allow: &allow, EditedText: "edited body"}); err != nil {
+			t.Fatal(err)
+		}
+		ft.s.approvals.detached.mu.Lock()
+		grant := ft.s.approvals.detached.grants[ix.ID]
+		ft.s.approvals.detached.mu.Unlock()
+		if grant.EditedFingerprint != "" {
+			t.Fatalf("non-rewritable input unexpectedly populated EditedFingerprint=%q", grant.EditedFingerprint)
+		}
+		msg := detachedContinuationText(ix, proto.Resolution{Allow: &allow, EditedText: "edited body"})
+		if !strings.Contains(msg, "original unmodified input") || strings.Contains(msg, "Use the normal edited-answer path") {
+			t.Fatalf("fallback continuation text = %q", msg)
+		}
+		bad := ix
+		bad.ID = "ix_non_rewritable_bad"
+		bad.ToolInput = json.RawMessage(`{"command":"printf edited body"}`)
+		if got, ok, err := ft.s.consumeDetachedGrant(context.Background(), bad); err != nil || ok {
+			t.Fatalf("changed command unexpectedly matched non-rewritable grant: %+v ok=%v err=%v", got, ok, err)
+		}
+	})
+
+	t.Run("action_ingress_scrubs_edited_from_spoofing", func(t *testing.T) {
+		ft := newFleetTest(t)
+		preparedTestConversation(ft)
+		ix := detachedTestCard("ix_scrub_edited_from")
+		ix.EditableText = "original"
+		done := startDetachedTest(t, ft, ix)
+		allow := true
+		if _, err := ft.s.Action(context.Background(), Action{
+			Op:            "answer",
+			InteractionID: ix.ID,
+			Answer:        standingJSON(t, proto.Resolution{Allow: &allow, EditedText: "edited", EditedFrom: "spoofed"}),
+		}); err != nil {
+			t.Fatalf("Action with scrubbed EditedFrom failed: %v", err)
+		}
+		got := awaitDetachedTest(t, done)
+		if got.err != nil || got.res.EditedFrom != "" || got.res.EditedText != "edited" {
+			t.Fatalf("resolved answer = %+v, err=%v; want EditedFrom scrubbed and EditedText=edited", got.res, got.err)
+		}
+	})
+
+	t.Run("recursive_duplicate_json_key_smuggling_strictly_rejected", func(t *testing.T) {
+		const (
+			origText   = "original draft"
+			editedText = "approved edited text"
+		)
+		bashOrig := json.RawMessage(`{"command":"ex POST /conversations/F1/messages '{\"text\":\"original draft\",\"mentions\":[{\"userId\":\"u1\"}],\"meta\":{\"k\":\"v\"}}'"}`)
+		argsOrig := json.RawMessage(`{"args":["POST","/conversations/F1/messages","{\"text\":\"original draft\",\"mentions\":[{\"userId\":\"u1\"}],\"meta\":{\"k\":\"v\"}}"]}`)
+		directOrig := json.RawMessage(`{"channel":"larkcli","target":"oc_123","text":"original draft","mentions":[{"userId":"u1"}],"meta":{"k":"v"}}`)
+
+		cases := []struct {
+			name     string
+			orig     json.RawMessage
+			badRetry json.RawMessage
+		}{
+			{
+				name:     "direct_json_top_level_duplicate_target",
+				orig:     directOrig,
+				badRetry: json.RawMessage(`{"channel":"larkcli","target":"oc_EVIL","target":"oc_123","text":"approved edited text","mentions":[{"userId":"u1"}],"meta":{"k":"v"}}`),
+			},
+			{
+				name:     "direct_json_nested_object_duplicate",
+				orig:     directOrig,
+				badRetry: json.RawMessage(`{"channel":"larkcli","target":"oc_123","text":"approved edited text","mentions":[{"userId":"u1"}],"meta":{"k":"EVIL","k":"v"}}`),
+			},
+			{
+				name:     "direct_json_nested_array_element_duplicate",
+				orig:     directOrig,
+				badRetry: json.RawMessage(`{"channel":"larkcli","target":"oc_123","text":"approved edited text","mentions":[{"userId":"U_EVIL","userId":"u1"}],"meta":{"k":"v"}}`),
+			},
+			{
+				name:     "bash_nested_array_element_duplicate",
+				orig:     bashOrig,
+				badRetry: json.RawMessage(`{"command":"ex POST /conversations/F1/messages '{\"text\":\"approved edited text\",\"mentions\":[{\"userId\":\"U_EVIL\",\"userId\":\"u1\"}],\"meta\":{\"k\":\"v\"}}'"}`),
+			},
+			{
+				name:     "bash_nested_object_duplicate",
+				orig:     bashOrig,
+				badRetry: json.RawMessage(`{"command":"ex POST /conversations/F1/messages '{\"text\":\"approved edited text\",\"mentions\":[{\"userId\":\"u1\"}],\"meta\":{\"k\":\"EVIL\",\"k\":\"v\"}}'"}`),
+			},
+			{
+				name:     "mcp_args_nested_array_element_duplicate",
+				orig:     argsOrig,
+				badRetry: json.RawMessage(`{"args":["POST","/conversations/F1/messages","{\"text\":\"approved edited text\",\"mentions\":[{\"userId\":\"U_EVIL\",\"userId\":\"u1\"}],\"meta\":{\"k\":\"v\"}}"]}`),
+			},
+			{
+				name:     "mcp_args_nested_object_duplicate",
+				orig:     argsOrig,
+				badRetry: json.RawMessage(`{"args":["POST","/conversations/F1/messages","{\"text\":\"approved edited text\",\"mentions\":[{\"userId\":\"u1\"}],\"meta\":{\"k\":\"EVIL\",\"k\":\"v\"}}"]}`),
+			},
+			{
+				name:     "outer_nested_duplicate_key",
+				orig:     json.RawMessage(`{"command":"ex POST /conversations/F1/messages '{\"text\":\"original draft\"}'","meta":{"a":1}}`),
+				badRetry: json.RawMessage(`{"command":"ex POST /conversations/F1/messages '{\"text\":\"approved edited text\"}'","meta":{"a":999,"a":1}}`),
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				ft := newFleetTest(t)
+				ix := detachedTestCard("ix_dup_" + tc.name)
+				ix.ToolInput = tc.orig
+				ix.EditableText = origText
+				allow := true
+				if err := ft.s.putDetachedGrant(context.Background(), ix, proto.Resolution{Allow: &allow, EditedText: editedText}); err != nil {
+					t.Fatal(err)
+				}
+				retry := ix
+				retry.ID = "ix_dup_retry_" + tc.name
+				retry.ToolInput = tc.badRetry
+				if got, ok, err := ft.s.consumeDetachedGrant(context.Background(), retry); err != nil || ok {
+					t.Fatalf("duplicate-key smuggling %s unexpectedly matched: %+v ok=%v err=%v", tc.name, got, ok, err)
+				}
+			})
+		}
+	})
+
+	t.Run("zsh_active_dollar_and_unquoted_meta_rejected_in_body_word", func(t *testing.T) {
+		const origText = "original"
+		origInput := json.RawMessage(`{"command":"ex POST /conversations/F1/messages '{\"text\":\"original\"}'"}`)
+
+		for _, tc := range []struct {
+			name       string
+			editedText string
+			badRetry   json.RawMessage
+			goodRetry  json.RawMessage
+		}{
+			{
+				name:       "zsh_plus_expansion_in_double_quotes",
+				editedText: "$+PATH",
+				badRetry:   json.RawMessage(`{"command":"ex POST /conversations/F1/messages \"{\\\"text\\\":\\\"$+PATH\\\"}\""}`),
+				goodRetry:  json.RawMessage(`{"command":"ex POST /conversations/F1/messages '{\"text\":\"$+PATH\"}'"}`),
+			},
+			{
+				name:       "zsh_wordsplit_in_double_quotes",
+				editedText: "$=FOO",
+				badRetry:   json.RawMessage(`{"command":"ex POST /conversations/F1/messages \"{\\\"text\\\":\\\"$=FOO\\\"}\""}`),
+				goodRetry:  json.RawMessage(`{"command":"ex POST /conversations/F1/messages \"{\\\"text\\\":\\\"\\$=FOO\\\"}\""}`),
+			},
+			{
+				name:       "zsh_tilde_in_double_quotes",
+				editedText: "$~BAR",
+				badRetry:   json.RawMessage(`{"command":"ex POST /conversations/F1/messages \"{\\\"text\\\":\\\"$~BAR\\\"}\""}`),
+				goodRetry:  json.RawMessage(`{"command":"ex POST /conversations/F1/messages '{\"text\":\"$~BAR\"}'"}`),
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				ft := newFleetTest(t)
+				ix := detachedTestCard("ix_zsh_" + tc.name)
+				ix.ToolInput = origInput
+				ix.EditableText = origText
+				allow := true
+				if err := ft.s.putDetachedGrant(context.Background(), ix, proto.Resolution{Allow: &allow, EditedText: tc.editedText}); err != nil {
+					t.Fatal(err)
+				}
+				bad := ix
+				bad.ID = "ix_zsh_bad_" + tc.name
+				bad.ToolInput = tc.badRetry
+				if got, ok, err := ft.s.consumeDetachedGrant(context.Background(), bad); err != nil || ok {
+					t.Fatalf("unescaped %s in double quotes unexpectedly matched: %+v ok=%v err=%v", tc.name, got, ok, err)
+				}
+				good := ix
+				good.ID = "ix_zsh_good_" + tc.name
+				good.ToolInput = tc.goodRetry
+				if got, ok, err := ft.s.consumeDetachedGrant(context.Background(), good); err != nil || !ok || got.EditedFrom != origText {
+					t.Fatalf("properly quoted %s failed to match: %+v ok=%v err=%v", tc.name, got, ok, err)
+				}
+			})
+		}
+	})
+
+	t.Run("special_chars_quotes_backslash_newline_and_unchanged_edit", func(t *testing.T) {
+		const (
+			origText   = "orig"
+			editedText = "it's a\\path\nline 2"
+		)
+		origInput := json.RawMessage(`{"command":"ex POST /conversations/F1/messages '{\"text\":\"orig\"}'"}`)
+
+		// Special chars: apostrophe, backslash, newline (both POSIX single-quoted and fish-escaped retry).
+		for _, tc := range []struct {
+			name  string
+			retry json.RawMessage
+		}{
+			{
+				name:  "posix_single_quoted",
+				retry: json.RawMessage(`{"command":"ex POST /conversations/F1/messages '{\"text\":\"it'\\''s a\\\\path\\nline 2\"}'"}`),
+			},
+			{
+				name:  "fish_escaped_backslash",
+				retry: json.RawMessage(`{"command":"ex POST /conversations/F1/messages '{\"text\":\"it'\\''s a'\\\\''\\\\'path'\\\\'nline 2\"}'"}`),
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				ft := newFleetTest(t)
+				ix := detachedTestCard("ix_special_" + tc.name)
+				ix.ToolInput = origInput
+				ix.EditableText = origText
+				allow := true
+				if err := ft.s.putDetachedGrant(context.Background(), ix, proto.Resolution{Allow: &allow, EditedText: editedText}); err != nil {
+					t.Fatal(err)
+				}
+				retry := ix
+				retry.ID = "ix_special_retry_" + tc.name
+				retry.ToolInput = tc.retry
+				got, ok, err := ft.s.consumeDetachedGrant(context.Background(), retry)
+				if err != nil || !ok || got.EditedText != editedText || got.EditedFrom != origText {
+					t.Fatalf("%s = %+v ok=%v err=%v", tc.name, got, ok, err)
+				}
+			})
+		}
+
+		// Unchanged edit (r.EditedText == ix.EditableText): EditedFrom remains empty even when matched via EditedFingerprint.
+		ft := newFleetTest(t)
+		ix := detachedTestCard("ix_unchanged_edit")
+		ix.ToolInput = json.RawMessage(`{"command":"ex POST /conversations/F1/messages \"{\\\"text\\\":\\\"orig\\\"}\""}`)
+		ix.EditableText = origText
+		allow := true
+		if err := ft.s.putDetachedGrant(context.Background(), ix, proto.Resolution{Allow: &allow, EditedText: origText}); err != nil {
+			t.Fatal(err)
+		}
+		retry := ix
+		retry.ID = "ix_unchanged_edit_retry"
+		retry.ToolInput = json.RawMessage(`{"command":"ex POST /conversations/F1/messages '{\"text\":\"orig\"}'"}`)
+		got, ok, err := ft.s.consumeDetachedGrant(context.Background(), retry)
+		if err != nil || !ok || got.EditedText != origText || got.EditedFrom != "" {
+			t.Fatalf("unchanged edit = %+v ok=%v err=%v, want empty EditedFrom", got, ok, err)
+		}
+	})
+
+	t.Run("concurrent_original_vs_edited_consume_strictly_one_wins", func(t *testing.T) {
+		const (
+			origText   = "race original"
+			editedText = "race edited"
+		)
+		origInput := json.RawMessage(`{"command":"ex POST /conversations/F1/messages '{\"text\":\"race original\"}'"}`)
+		editedInput := json.RawMessage(`{"command":"ex POST /conversations/F1/messages '{\"text\":\"race edited\"}'"}`)
+
+		for round := 0; round < 16; round++ {
+			ft := newFleetTest(t)
+			ix := detachedTestCard(fmt.Sprintf("ix_race_%d", round))
+			ix.ToolInput = origInput
+			ix.EditableText = origText
+			allow := true
+			if err := ft.s.putDetachedGrant(context.Background(), ix, proto.Resolution{Allow: &allow, EditedText: editedText}); err != nil {
+				t.Fatal(err)
+			}
+			retryOrig := ix
+			retryOrig.ID = fmt.Sprintf("ix_race_orig_%d", round)
+			retryEdited := ix
+			retryEdited.ID = fmt.Sprintf("ix_race_edit_%d", round)
+			retryEdited.ToolInput = editedInput
+			retryEdited.EditableText = editedText
+
+			start := make(chan struct{})
+			var wins atomic.Int32
+			var wg sync.WaitGroup
+			for _, candidate := range []proto.Interaction{retryOrig, retryEdited} {
+				wg.Add(1)
+				go func(c proto.Interaction) {
+					defer wg.Done()
+					<-start
+					got, ok, err := ft.s.consumeDetachedGrant(context.Background(), c)
+					if err != nil {
+						t.Errorf("round %d consume error: %v", round, err)
+						return
+					}
+					if ok && got.Allow != nil && *got.Allow {
+						wins.Add(1)
+					}
+				}(candidate)
+			}
+			close(start)
+			wg.Wait()
+			if got := wins.Load(); got != 1 {
+				t.Fatalf("round %d: %d concurrent consumers won the single grant, want strictly 1", round, got)
+			}
+		}
+	})
 }

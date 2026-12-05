@@ -437,22 +437,31 @@ func TestReadOnlyRouteMatrixScopesAndRelayHeaders(t *testing.T) {
 	// Connect a fake assistant manager on the bus that records relayed HTTP headers.
 	var relayMu sync.Mutex
 	var lastRelayed map[string][]string
+	quotaUnsupportedBody := []byte(`{"machine":"m1","checked_at":"2026-11-30T00:00:00Z","error":"这个启动器没有设网关地址（用的是默认的官方接口）","unsupported":true}`)
+	relayHTTP := func(raw json.RawMessage) (any, error) {
+		var req assistantwire.HTTPRequest
+		if err := json.Unmarshal(raw, &req); err != nil {
+			return nil, err
+		}
+		relayMu.Lock()
+		lastRelayed = req.Header
+		relayMu.Unlock()
+		// The quota route's degradation contract (assistant/models_quota.go): a known launcher without an inferable
+		// gateway answers 200 {unsupported:true}; the hub relay passes status and body through unchanged.
+		if strings.HasPrefix(req.Path, "/api/v1/launchers/") && strings.HasSuffix(req.Path, "/quota") {
+			return assistantwire.HTTPResponse{Status: http.StatusOK, Header: map[string][]string{"Content-Type": {"application/json"}}, Body: quotaUnsupportedBody}, nil
+		}
+		return assistantwire.HTTPResponse{Status: http.StatusOK, Header: map[string][]string{"Content-Type": {"application/json"}}, Body: []byte(`{"ok":true}`)}, nil
+	}
 	connectGuardManager(t, h, srv.URL, "assistant", func(method string, raw json.RawMessage) (any, error) {
 		if method == assistantwire.MethodHTTP {
-			var req assistantwire.HTTPRequest
-			if err := json.Unmarshal(raw, &req); err != nil {
-				return nil, err
-			}
-			relayMu.Lock()
-			lastRelayed = req.Header
-			relayMu.Unlock()
-			return assistantwire.HTTPResponse{Status: http.StatusOK, Header: map[string][]string{"Content-Type": {"application/json"}}, Body: []byte(`{"ok":true}`)}, nil
+			return relayHTTP(raw)
 		}
 		return nil, fmt.Errorf("test manager does not open stream for %s", method)
 	})
 	connectGuardManager(t, h, srv.URL, "devices", func(method string, raw json.RawMessage) (any, error) {
 		if method == assistantwire.MethodHTTP {
-			return assistantwire.HTTPResponse{Status: http.StatusOK, Header: map[string][]string{"Content-Type": {"application/json"}}, Body: []byte(`{"ok":true}`)}, nil
+			return relayHTTP(raw)
 		}
 		return nil, fmt.Errorf("test manager does not open stream for %s", method)
 	})
@@ -613,6 +622,11 @@ func TestReadOnlyRouteMatrixScopesAndRelayHeaders(t *testing.T) {
 		if rec := doReadOnlyReq(t, mux, http.MethodGet, path, usageRO.Token, "", "127.0.0.1:41000", nil, nil); rec.Code != http.StatusOK {
 			t.Fatalf("usageRO %s: got %d %s, want 200", path, rec.Code, rec.Body.String())
 		}
+	}
+	// The quota route's 200 unsupported degradation (known launcher without an inferable gateway, e.g. orca-claude)
+	// reaches the read-only usage-scope client with its status and body intact: the hub maps nothing to 502 here.
+	if rec := doReadOnlyReq(t, mux, http.MethodGet, "/api/v1/launchers/orca-claude/quota", usageRO.Token, "", "127.0.0.1:41000", nil, nil); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"unsupported":true`) {
+		t.Fatalf("usageRO orca quota unsupported pass-through: got %d %s, want 200 unsupported body", rec.Code, rec.Body.String())
 	}
 
 	// 6. Relayed headers to manager carry X-Persona-Role: readonly and never AdminHeader / PersonHeader / ExtensionHeader / ownerExtension.
@@ -820,14 +834,20 @@ func TestReadOnlySuppressesFiveSideEffectsAndFiltersData(t *testing.T) {
 	if err != nil {
 		t.Fatalf("full ws dial: %v", err)
 	}
+	defer fullConn.CloseNow()
 	_, fullHelloRaw, err := fullConn.Read(wsCtx)
-	fullConn.CloseNow()
 	if err != nil {
 		t.Fatalf("read full ws hello: %v", err)
 	}
 	if strings.Contains(string(fullHelloRaw), `"read_only"`) || strings.Contains(string(fullHelloRaw), `"expires_at"`) {
 		t.Fatalf("full ws hello unexpectedly carried read_only/expires_at: %s", fullHelloRaw)
 	}
+	// Wait for the connect notification before closing fullConn; closing immediately can let dropClient run
+	// before the connect goroutine observes h.clients, coalescing AppOnline false->true->false into a no-op.
+	eventually(t, time.Second, "full ws connect fleetClientsChanged", func() bool {
+		return fleetClientEvents.Load() >= fleetBefore+1
+	})
+	fullConn.CloseNow()
 	// Side effect ④: full WS recorded 1 InsertDeviceSession; readonly WS recorded 0 (total stays 1).
 	eventually(t, time.Second, "full ws recorded exactly one device session", func() bool {
 		return store.insertSessionN.Load() == 1
@@ -1218,7 +1238,7 @@ func TestReadOnlyRevokeSingleAllAndSwitchCircuitBreaker(t *testing.T) {
 	if rec := doReadOnlyReq(t, mux, http.MethodGet, "/api/v1/machines", ro4.Token, "", "127.0.0.1:44000", nil, nil); rec.Code != http.StatusOK {
 		t.Fatalf("ro4 before switch-off: %d", rec.Code)
 	}
-	h.cfg.Security.AllowReadOnlySessions = false
+	h.setAllowReadOnlySessions(false)
 	rec = doReadOnlyReq(t, mux, http.MethodGet, "/api/v1/machines", ro4.Token, "", "127.0.0.1:44000", nil, nil)
 	if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "readonly_sessions_disabled") {
 		t.Fatalf("ro4 HTTP after switch-off: got %d %s, want 403 readonly_sessions_disabled", rec.Code, rec.Body.String())
@@ -1226,10 +1246,10 @@ func TestReadOnlyRevokeSingleAllAndSwitchCircuitBreaker(t *testing.T) {
 	waitWSClosed(c4, wsCloseReadOnlyExpired)
 
 	// 4. Switch-off also disconnects a live idle readonly WS when an outbound broadcast arrives, even without HTTP traffic.
-	h.cfg.Security.AllowReadOnlySessions = true
+	h.setAllowReadOnlySessions(true)
 	ro5 := mintReadOnlySession(t, mux, h.cfg.Token, `{"label":"ro5"}`)
 	c5 := dialRO(ro5.Token)
-	h.cfg.Security.AllowReadOnlySessions = false
+	h.setAllowReadOnlySessions(false)
 	h.broadcastMachines()
 	waitWSClosed(c5, wsCloseReadOnlyExpired)
 }

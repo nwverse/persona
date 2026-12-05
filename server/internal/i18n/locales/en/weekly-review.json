@@ -57,5 +57,18 @@
   "meeting_not_ready": "This review is not ready for a meeting yet.",
   "meeting_slot_gone": "That time is no longer free. Pick another.",
   "ready_push_title": "Week {week} review is ready",
-  "ready_push_body": "Pick a time to go through it with Persona, or read it yourself."
+  "ready_push_body": "Pick a time to go through it with Persona, or read it yourself.",
+  "call_title": "Weekly review meeting",
+  "call_topic": "Week {week} review meeting",
+  "remind_call_title": "Persona calls in 5 minutes: week {week} review",
+  "remind_title": "In 5 minutes: week {week} review meeting",
+  "remind_push_body": "Open it to change the time, or to just read it.",
+  "time_push_title": "Time for your week {week} review meeting",
+  "time_push_body": "Open it to go through it with Persona.",
+  "missed_push_title": "Missed call: week {week} review meeting",
+  "missed_push_body": "Open it to have Persona call now, pick another time, or just read it.",
+  "meeting_not_booked": "This review has no meeting booked.",
+  "call_on": "Persona is already calling about this review.",
+  "call_quiet": "It's your quiet hours, so Persona won't call now.",
+  "call_unavailable": "Persona can't call right now: no iPhone can take the call, or another call is on."
 }

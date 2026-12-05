@@ -7,11 +7,11 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"net/url"
 	"slices"
 	"sort"
 	"strconv"
-	"strings"
 	"time"
 )
 
@@ -59,10 +59,48 @@ const (
 	TaskGateManualWait TaskGateKind = "manual_wait"
 )
 
-// TaskPage is the shared keyset for both a single manager and the merged list.
+// TaskListFilter selects Core task phases. The zero value includes every phase.
+type TaskListFilter string
+
+const (
+	TaskListFilterAll      TaskListFilter = ""
+	TaskListFilterActive   TaskListFilter = "active"
+	TaskListFilterNeedsYou TaskListFilter = "needs_you"
+	TaskListFilterClosed   TaskListFilter = "closed"
+)
+
+// Valid reports whether f is a supported filter.
+func (f TaskListFilter) Valid() bool {
+	switch f {
+	case TaskListFilterAll, TaskListFilterActive, TaskListFilterNeedsYou, TaskListFilterClosed:
+		return true
+	default:
+		return false
+	}
+}
+
+// Matches reports whether phase belongs to f.
+func (f TaskListFilter) Matches(phase CoreTaskPhase) bool {
+	closed := phase == CoreTaskPhaseDone || phase == CoreTaskPhaseCancelled
+	switch f {
+	case TaskListFilterAll:
+		return true
+	case TaskListFilterActive:
+		return !closed
+	case TaskListFilterNeedsYou:
+		return phase == CoreTaskPhaseNeedsYou || phase == CoreTaskPhasePendingReview
+	case TaskListFilterClosed:
+		return closed
+	default:
+		return false
+	}
+}
+
+// TaskPage is the shared filter and keyset for single-manager and merged reads.
 type TaskPage struct {
-	limit int
-	after *taskPageKey
+	limit  int
+	after  *taskPageKey
+	filter TaskListFilter
 }
 
 type taskPageKey struct {
@@ -81,9 +119,15 @@ func compareTaskKeys(a, b taskPageKey) int {
 
 var errTaskCursor = errors.New("cursor is invalid")
 
-// ReadTaskPage parses a bounded page of the flat list.
+// The API localizes the standard status text and identifies the field in the error code.
+var errTaskFilter = errors.New(http.StatusText(http.StatusBadRequest))
+
+// ReadTaskPage parses the filter and bounds of a page of the flat list.
 func ReadTaskPage(q url.Values) (TaskPage, error) {
-	page := TaskPage{limit: 50}
+	page := TaskPage{limit: 50, filter: TaskListFilter(q.Get("filter"))}
+	if !page.filter.Valid() {
+		return TaskPage{}, errTaskFilter
+	}
 	if q.Has("limit") {
 		limit, err := strconv.Atoi(q.Get("limit"))
 		if err != nil || limit < 1 || limit > 200 {
@@ -107,10 +151,19 @@ func ReadTaskPage(q url.Values) (TaskPage, error) {
 }
 
 func TaskPageErrorCode(err error) string {
-	if errors.Is(err, errTaskCursor) {
+	switch {
+	case errors.Is(err, errTaskFilter):
+		return "invalid_task_filter"
+	case errors.Is(err, errTaskCursor):
 		return "invalid_task_cursor"
+	default:
+		return "invalid_task_limit"
 	}
-	return "invalid_task_limit"
+}
+
+// Matches reports whether a row belongs in the page candidates.
+func (p TaskPage) Matches(phase CoreTaskPhase) bool {
+	return p.filter.Matches(phase)
 }
 
 // Slice orders the candidates by most recent update, then by manager and task ID.
@@ -129,17 +182,14 @@ func (p TaskPage) Slice(rows []TaskSummary, more bool) ([]TaskSummary, TaskPageC
 	return rows, ""
 }
 
-// TaskTagMatches compares the weak validators accepted by the task reads.
-func TaskTagMatches(values []string, tag string) bool {
-	for _, value := range values {
-		for _, candidate := range strings.Split(value, ",") {
-			candidate = strings.TrimSpace(candidate)
-			if candidate == "*" || strings.TrimPrefix(candidate, "W/") == strings.TrimPrefix(tag, "W/") {
-				return true
-			}
-		}
+// SliceFiltered advances the cursor over the merged page window before filtering it.
+// This preserves pagination when an older Manager returns unfiltered rows.
+func (p TaskPage) SliceFiltered(rows []TaskSummary, more bool) ([]TaskSummary, TaskPageCursor) {
+	rows, next := p.Slice(rows, more)
+	if p.filter != TaskListFilterAll {
+		rows = slices.DeleteFunc(rows, func(row TaskSummary) bool { return !p.Matches(row.Phase) })
 	}
-	return false
+	return rows, next
 }
 
 func TaskListETag(body []byte) string {

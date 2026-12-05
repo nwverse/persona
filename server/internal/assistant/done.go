@@ -1543,6 +1543,7 @@ func (s *Service) applyTaskDone(ctx context.Context, t Todo, work time.Time, wor
 			s.saveDeferredTaskAction(ctx, t.ID, work, c, deferredTaskAction{
 				DeferUntil: until, Parent: t.Supervision.Supervisor, ResultID: randomHex(12), Round: t.Supervision.Round,
 			}) {
+			s.logf("task %s: review deferred until %s (recent owner input)", t.ID, until.UTC().Format(time.RFC3339))
 			s.todosChanged(ctx)
 			return
 		}
@@ -1562,7 +1563,7 @@ func (s *Service) applyTaskDone(ctx context.Context, t Todo, work time.Time, wor
 // (advanceFromLastReplies: for a turn end the hub missed), then writes the judgment as a finished stretch of work's is
 // (applyTaskDone), when the hub would judge it at all (no skip) and its agents are still: applied says whether it did.
 func (s *Service) doneCheckRoute() {
-	s.handle("POST /api/v1/todos/{id}/done-check", func(w http.ResponseWriter, r *http.Request) {
+	s.handleTodoAndTask("POST /api/v1/todos/{id}/done-check", assistantwire.RouteTaskDoneCheck, func(w http.ResponseWriter, r *http.Request) {
 		if !fullRole(r) {
 			apierr.Write(w, http.StatusForbidden, errors.New("read-only role cannot judge todos"))
 			return

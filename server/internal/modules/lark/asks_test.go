@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -428,4 +429,289 @@ func TestAskDetachedWhilePostingComesBackForTheSameGeneration(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestAskCardBackOccurrenceAndSessionSafety(t *testing.T) {
+	t.Run("replacement_posted_while_reopen_in_flight", func(t *testing.T) {
+		f, _ := feishuHub("ou_a", time.Unix(100, 0))
+		s := newTestService(t, f)
+		now := time.Unix(1000, 0)
+		s.ch().now = func() time.Time { return now }
+
+		ix1 := askQuestion("ix_q")
+		ix1.CreatedAt = time.Unix(900, 0)
+		ix2 := askQuestion("ix_q")
+		ix2.CreatedAt = time.Unix(950, 0)
+
+		var mu sync.Mutex
+		nextMsgID := "om_1"
+		currentPending := ix1
+		var om1Completed []string
+		f.answerApp(AppFeishu, FeishuPost, func(json.RawMessage) (any, error) {
+			mu.Lock()
+			id := nextMsgID
+			mu.Unlock()
+			return map[string]any{"message_id": id}, nil
+		})
+		s.ch().pendingIx = func(string) (proto.Interaction, bool) {
+			mu.Lock()
+			defer mu.Unlock()
+			return currentPending, true
+		}
+
+		detachClosed := make(chan struct{})
+		reopenStarted := make(chan struct{})
+		releaseReopen := make(chan struct{})
+		replacedClosed := make(chan struct{})
+		var detachOnce, reopenOnce, replacedOnce sync.Once
+
+		f.answerAppBlocking(AppFeishu, FeishuUpdateCard, func(p json.RawMessage) (any, error) {
+			var m map[string]any
+			_ = json.Unmarshal(p, &m)
+			mid, _ := m["message_id"].(string)
+			card, _ := m["card"].(string)
+			isOpen := strings.Contains(card, `"callback"`)
+			if mid == "om_1" && isOpen {
+				reopenOnce.Do(func() { close(reopenStarted) })
+				<-releaseReopen
+			}
+			mu.Lock()
+			if mid == "om_1" {
+				om1Completed = append(om1Completed, card)
+				n := len(om1Completed)
+				mu.Unlock()
+				if n == 1 && !isOpen {
+					detachOnce.Do(func() { close(detachClosed) })
+				}
+				if n == 2 && !isOpen {
+					replacedOnce.Do(func() { close(replacedClosed) })
+				}
+			} else {
+				mu.Unlock()
+			}
+			return map[string]any{}, nil
+		})
+
+		s.layer.AskPost(context.Background(), ix1)
+		s.layer.AskDetached([]string{"ix_q"}, time.Minute)
+		<-detachClosed
+
+		backDone := make(chan struct{})
+		go func() {
+			defer close(backDone)
+			s.layer.AskBack(ix1, time.Minute)
+		}()
+		<-reopenStarted
+
+		// While ix1's reopen update is in flight, a newer same-ID occurrence ix2 is
+		// posted and closes om_1 before ix1's stale reopen finishes.
+		mu.Lock()
+		nextMsgID = "om_2"
+		currentPending = ix2
+		mu.Unlock()
+		s.layer.AskPost(context.Background(), ix2)
+		<-replacedClosed
+
+		close(releaseReopen)
+		<-backDone
+
+		mu.Lock()
+		last := om1Completed[len(om1Completed)-1]
+		mu.Unlock()
+		if strings.Contains(last, `"callback"`) {
+			t.Fatalf("superseded detached card om_1 was left open with active buttons: %s", last)
+		}
+		var kept botCard
+		var ok bool
+		s.chat().book(context.Background(), func(b chatBook) { kept, ok = b.Card("ix_q") })
+		if !ok || kept.MessageID != "om_2" || !kept.Ix.CreatedAt.Equal(ix2.CreatedAt) {
+			t.Fatalf("replacement card entry was clobbered: ok=%v card=%+v", ok, kept)
+		}
+	})
+
+	t.Run("replacement_preserved_when_old_state_not_pending", func(t *testing.T) {
+		f, _ := feishuHub("ou_a", time.Unix(100, 0))
+		s := newTestService(t, f)
+		now := time.Unix(1000, 0)
+		s.ch().now = func() time.Time { return now }
+
+		ix1 := askQuestion("ix_q")
+		ix1.CreatedAt = time.Unix(900, 0)
+		ix2 := askQuestion("ix_q")
+		ix2.CreatedAt = time.Unix(950, 0)
+
+		var mu sync.Mutex
+		nextMsgID := "om_1"
+		pending := true
+		f.answerApp(AppFeishu, FeishuPost, func(json.RawMessage) (any, error) {
+			mu.Lock()
+			id := nextMsgID
+			mu.Unlock()
+			return map[string]any{"message_id": id}, nil
+		})
+		s.ch().state = func(string) (bool, bool) {
+			mu.Lock()
+			defer mu.Unlock()
+			return !pending, pending
+		}
+
+		detachClosed := make(chan struct{})
+		reopenStarted := make(chan struct{})
+		releaseReopen := make(chan struct{})
+		var detachOnce, reopenOnce sync.Once
+		f.answerAppBlocking(AppFeishu, FeishuUpdateCard, func(p json.RawMessage) (any, error) {
+			var m map[string]any
+			_ = json.Unmarshal(p, &m)
+			card, _ := m["card"].(string)
+			if strings.Contains(card, `"callback"`) {
+				reopenOnce.Do(func() { close(reopenStarted) })
+				<-releaseReopen
+			} else {
+				detachOnce.Do(func() { close(detachClosed) })
+			}
+			return map[string]any{}, nil
+		})
+
+		s.layer.AskPost(context.Background(), ix1)
+		s.layer.AskDetached([]string{"ix_q"}, time.Minute)
+		<-detachClosed
+
+		backDone := make(chan struct{})
+		go func() {
+			defer close(backDone)
+			s.layer.AskBack(ix1, time.Minute)
+		}()
+		<-reopenStarted
+
+		// Post replacement ix2 as om_2, then make AskState report not pending so
+		// feishuCardBack enters its post-update cleanup branch.
+		mu.Lock()
+		nextMsgID = "om_2"
+		mu.Unlock()
+		s.layer.AskPost(context.Background(), ix2)
+		mu.Lock()
+		pending = false
+		mu.Unlock()
+
+		close(releaseReopen)
+		<-backDone
+
+		var kept botCard
+		var ok bool
+		s.chat().book(context.Background(), func(b chatBook) { kept, ok = b.Card("ix_q") })
+		if !ok || kept.MessageID != "om_2" || !kept.Ix.CreatedAt.Equal(ix2.CreatedAt) {
+			t.Fatalf("cleanup for om_1 clobbered live replacement om_2: ok=%v card=%+v", ok, kept)
+		}
+	})
+
+	t.Run("superseded_on_hub_without_feishu_replacement", func(t *testing.T) {
+		f, _ := feishuHub("ou_a", time.Unix(100, 0))
+		s := newTestService(t, f)
+		now := time.Unix(1000, 0)
+		s.ch().now = func() time.Time { return now }
+
+		ix1 := askQuestion("ix_q")
+		ix1.CreatedAt = time.Unix(900, 0)
+		ix2 := askQuestion("ix_q")
+		ix2.CreatedAt = time.Unix(950, 0)
+
+		var mu sync.Mutex
+		currentPending := ix1
+		var om1Completed []string
+		s.ch().pendingIx = func(string) (proto.Interaction, bool) {
+			mu.Lock()
+			defer mu.Unlock()
+			return currentPending, true
+		}
+
+		detachClosed := make(chan struct{})
+		reopenStarted := make(chan struct{})
+		releaseReopen := make(chan struct{})
+		var detachOnce, reopenOnce sync.Once
+		f.answerAppBlocking(AppFeishu, FeishuUpdateCard, func(p json.RawMessage) (any, error) {
+			var m map[string]any
+			_ = json.Unmarshal(p, &m)
+			card, _ := m["card"].(string)
+			isOpen := strings.Contains(card, `"callback"`)
+			if isOpen {
+				reopenOnce.Do(func() { close(reopenStarted) })
+				<-releaseReopen
+			}
+			mu.Lock()
+			om1Completed = append(om1Completed, card)
+			n := len(om1Completed)
+			mu.Unlock()
+			if n == 1 && !isOpen {
+				detachOnce.Do(func() { close(detachClosed) })
+			}
+			return map[string]any{}, nil
+		})
+
+		s.layer.AskPost(context.Background(), ix1)
+		s.layer.AskDetached([]string{"ix_q"}, time.Minute)
+		<-detachClosed
+
+		backDone := make(chan struct{})
+		go func() {
+			defer close(backDone)
+			s.layer.AskBack(ix1, time.Minute)
+		}()
+		<-reopenStarted
+
+		// Hub moved to a newer same-ID occurrence ix2 while ID-only AskState still
+		// reports pending=true and no replacement card was posted to Feishu.
+		mu.Lock()
+		currentPending = ix2
+		mu.Unlock()
+
+		close(releaseReopen)
+		<-backDone
+
+		mu.Lock()
+		last := om1Completed[len(om1Completed)-1]
+		mu.Unlock()
+		if strings.Contains(last, `"callback"`) {
+			t.Fatalf("superseded card remained open after hub moved to newer occurrence: %s", last)
+		}
+		if s.layer.CardsWaiting() != 0 {
+			t.Fatalf("superseded card stayed in ledger: waiting=%d", s.layer.CardsWaiting())
+		}
+	})
+
+	t.Run("foreign_session_cannot_hijack_posted_detached_card", func(t *testing.T) {
+		f, _ := feishuHub("ou_a", time.Unix(100, 0))
+		s := newTestService(t, f)
+		now := time.Unix(1000, 0)
+		s.ch().now = func() time.Time { return now }
+
+		ix1 := askQuestion("ix_q")
+		ix1.CreatedAt = time.Unix(900, 0)
+		foreign := ix1
+		foreign.SessionID = "a2"
+		foreign.CreatedAt = time.Unix(950, 0)
+		older := ix1
+		older.CreatedAt = time.Unix(800, 0)
+		reconnected := ix1
+		reconnected.CreatedAt = time.Unix(950, 0)
+
+		s.layer.AskPost(context.Background(), ix1)
+		s.layer.AskDetached([]string{"ix_q"}, time.Minute)
+		updates := func() []map[string]any { return f.appParams(AppFeishu, FeishuUpdateCard) }
+		waitFor(t, "detached card to close", func() bool { return len(updates()) == 1 })
+
+		s.layer.AskBack(foreign, time.Minute)
+		if len(updates()) != 1 || s.layer.CardsWaiting() != 0 {
+			t.Fatalf("foreign session hijacked detached card: updates=%d waiting=%d", len(updates()), s.layer.CardsWaiting())
+		}
+		s.layer.AskBack(older, time.Minute)
+		if len(updates()) != 1 || s.layer.CardsWaiting() != 0 {
+			t.Fatalf("older generation hijacked detached card: updates=%d waiting=%d", len(updates()), s.layer.CardsWaiting())
+		}
+
+		// The detached card must still be preserved for its real owner session.
+		s.layer.AskBack(reconnected, time.Minute)
+		if got := updates(); len(got) != 2 || !strings.Contains(got[1]["card"].(string), `"callback"`) || s.layer.CardsWaiting() != 1 {
+			t.Fatalf("owner session could not reopen its detached card: updates=%v waiting=%d", got, s.layer.CardsWaiting())
+		}
+	})
 }

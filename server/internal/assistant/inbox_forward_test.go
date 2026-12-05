@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_inbox
+
 package assistant
 
 import (
@@ -17,76 +19,6 @@ import (
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-type fakeTodoRepoStore struct {
-	*planMemStore
-	repos map[string][]repository.TaskRepository
-}
-
-func (f *fakeTodoRepoStore) TodoRepositories(_ context.Context, id string) (repository.TaskSet, error) {
-	return repository.TaskSet{SchemaVersion: 1, TodoID: id, Repositories: f.repos[id]}, nil
-}
-
-func (f *fakeTodoRepoStore) CreateTodoWithRepositories(context.Context, db.TodoRow, repository.CreateBindings) error {
-	return nil
-}
-
-func (f *fakeTodoRepoStore) SetTodoRepositories(context.Context, string, repository.SetInput) (repository.TaskSet, error) {
-	return repository.TaskSet{}, nil
-}
-
-func (f *fakeTodoRepoStore) SetTodoRepositoryLinks(context.Context, string, string, repository.LinksInput) (repository.TaskSet, error) {
-	return repository.TaskSet{}, nil
-}
-
-func (f *fakeTodoRepoStore) ListTodoRepositories(_ context.Context, ids []string) (map[string][]repository.TaskRepository, error) {
-	out := map[string][]repository.TaskRepository{}
-	for _, id := range ids {
-		if rows := f.repos[id]; len(rows) > 0 {
-			out[id] = rows
-		}
-	}
-	return out, nil
-}
-
-func (f *fakeTodoRepoStore) FeedByRef(_ context.Context, ref string, kinds []string, limit int) ([]db.FeedRow, error) {
-	f.pmu.Lock()
-	defer f.pmu.Unlock()
-	var out []db.FeedRow
-	for _, row := range f.feed {
-		if row.Ref != ref {
-			continue
-		}
-		if len(kinds) > 0 {
-			matched := false
-			for _, k := range kinds {
-				if row.Kind == k {
-					matched = true
-					break
-				}
-			}
-			if !matched {
-				continue
-			}
-		}
-		out = append(out, row)
-		if limit > 0 && len(out) >= limit {
-			break
-		}
-	}
-	return out, nil
-}
-
-func turnInboxTodoForwardOn(t *testing.T, s *Service) {
-	t.Helper()
-	on := true
-	if _, err := s.updateSettings(context.Background(), func(v *Settings) error {
-		v.InboxTodoForward = &on
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-}
 
 func TestNormalizeGitHubTaskURLAndExtract(t *testing.T) {
 	cases := []struct {
@@ -1105,10 +1037,9 @@ func TestInboxTodoForwardMandatoryFallbackWorksWithoutInboxSignalsAndHandlesUnac
 
 	t.Run("default config (inbox_signals=false) and owner-waiting task still deliver fallback", func(t *testing.T) {
 		f := newFakeHub().withMachine()
+		f.settings = &Settings{MachineID: "server", Main: "conv1"}
+		f.known["conv1"] = true
 		s := newServiceOn(t, f, &memStore{})
-		if _, err := s.updateSettings(ctx, func(v *Settings) error { v.Main = "conv1"; return nil }); err != nil {
-			t.Fatal(err)
-		}
 		if s.inboxSignalsOn(ctx) {
 			t.Fatal("expected assistant.inbox_signals to default to false")
 		}
@@ -1120,8 +1051,8 @@ func TestInboxTodoForwardMandatoryFallbackWorksWithoutInboxSignalsAndHandlesUnac
 		turnInboxTodoForwardOn(t, s)
 
 		// Put conv1 live as assistant session so fallback delivers directly via DeviceAssistantSend.
-		f.setSessions("box", proto.Session{
-			SessionID: "conv1", MachineID: "box", Assistant: true, Status: proto.StatusIdle, State: proto.StateIdle, UpdatedAt: time.Now(),
+		f.setSessions("server", proto.Session{
+			SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle, State: proto.StateIdle, UpdatedAt: time.Now(),
 		})
 
 		todo := supervisedTodo(t, s, "Owner-waiting PR task")
@@ -1143,10 +1074,12 @@ func TestInboxTodoForwardMandatoryFallbackWorksWithoutInboxSignalsAndHandlesUnac
 		if it.TodoForward == nil || it.TodoForward.Status != TodoForwardFallback {
 			t.Fatalf("expected accepted mandatory fallback, got %+v", it.TodoForward)
 		}
-		if !hasFallbackDelivery(s, f, "conv1", it.ID) {
-			t.Fatal("expected mandatory fallback to reach conv1 even with inbox_signals=false and reviewNeedsUser")
+		assertSentSource(t, f, &proto.MessageSource{Kind: proto.SourceNotice, Title: "Task " + todo.Title})
+		send := f.lastSend(t)
+		wantID := namedClientID("inbox-todo-forward-fallback\n" + it.ID + "\n" + todo.ID + "\n" + it.Last)
+		if send["session_id"] != "conv1" || send["once_id"] != wantID {
+			t.Fatalf("fallback destination/identity = %v/%v, want conv1/%s", send["session_id"], send["once_id"], wantID)
 		}
-		// Must NOT rely on setting-gated sigInbox.
 		if _, ok := pendingInbox(s, todo.ID); ok {
 			t.Fatal("mandatory fallback must not reuse setting-gated sigInbox")
 		}
@@ -1337,5 +1270,154 @@ func TestInboxTodoForwardLedgerSerializedAndFailedLoadDoesNotClobber(t *testing.
 		if _, exists := persisted[k]; !exists {
 			t.Fatalf("persisted ledger lost concurrent/existing key %q: %+v", k, persisted)
 		}
+	}
+}
+
+func TestInboxTodoForwardMultiHostMRAndSelfAuthorSemantics(t *testing.T) {
+	ctx := context.Background()
+	repoStore := &fakeTodoRepoStore{
+		planMemStore: &planMemStore{memStore: &memStore{}, plans: map[string]db.TaskPlanRow{}},
+		repos:        map[string][]repository.TaskRepository{},
+	}
+	f := newFakeHub().withMachine()
+	s := newServiceOn(t, f, repoStore)
+	if _, err := s.updateSettings(ctx, func(v *Settings) error { v.Main = "conv1"; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	in := newFakeInbox()
+	f.inbox, in.svc = in, s
+	if err := s.inboxReady(ctx); err != nil {
+		t.Fatal(err)
+	}
+	turnInboxTodoForwardOn(t, s)
+
+	f.mu.Lock()
+	f.hello.Owner = "alice"
+	f.mu.Unlock()
+
+	todo := agentTask(t, s, f)
+	const mrURL = "https://git.example.com/team/app/merge_requests/881"
+	const glURL = "https://gitlab.example.com/group/sub/app/-/merge_requests/42"
+	rows, err := repository.MergeTaskLinkDetails(nil, []repository.LinkInput{
+		{URL: mrURL, Role: repository.LinkRoleReference},
+		{URL: glURL, Role: repository.LinkRoleDelivery},
+	}, repository.Catalog{}, repository.LinkProvenanceExplicit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	repoStore.repos[todo.ID] = rows
+
+	now := time.Now().UTC()
+	// 1. Generic host MR event with query/fragment and CI sender while tag author is owner ("alice").
+	ciItem := &InboxItem{
+		ID: "ext:mr881-ci", Source: "forge", Kind: "mr_ci", Title: "[team/app !881] CI failed", Sender: "Forge CI",
+		Preview: "Pipeline failed on revision 2", Last: "ci:881:2", UpdatedAt: now,
+		Connector: &InboxConnector{
+			URL: mrURL + "?tab=pipelines#job-9",
+			Tags: []connector.Tag{
+				{Key: "sender", Value: "Forge CI"},
+				{Key: "author", Value: "alice"},
+				{Key: "mr_url", Value: mrURL},
+			},
+		},
+	}
+	// 2. Self-authored event on the same MR (owner is explicit sender) must be skipped.
+	selfItem := &InboxItem{
+		ID: "ext:mr881-self", Source: "forge", Kind: "mr_comment", Title: "[team/app !881] My reply", Sender: "alice",
+		Preview: "Addressed comments", Last: "comment:881:self", UpdatedAt: now,
+		Connector: &InboxConnector{
+			URL: mrURL,
+			Tags: []connector.Tag{
+				{Key: "sender", Value: "alice"},
+				{Key: "author", Value: "alice"},
+			},
+		},
+	}
+	// 3. Self-hosted GitLab MR review event with subpath (/diffs) in body only.
+	glItem := &InboxItem{
+		ID: "mail:gl42", Source: "mail", Kind: KindMail, Title: "MR !42 review", Sender: "bob@example.com",
+		Body: "Please check " + glURL + "/diffs#note_77", Last: "m42", UpdatedAt: now,
+		Mail: &InboxMail{AccountID: "m1", From: MailAddress{Name: "Bob", Email: "bob@example.com"}},
+	}
+
+	s.inbox.mu.Lock()
+	for _, it := range []*InboxItem{ciItem, selfItem, glItem} {
+		s.inbox.items[it.ID] = it
+	}
+	s.inbox.mu.Unlock()
+
+	before := len(sentToAgent(f))
+	s.forwardInboxToTodos(ctx)
+	sent := sentToAgent(f)[before:]
+	if len(sent) != 2 {
+		t.Fatalf("expected 2 forwarded MR events (CI + GitLab mail, skipping self), got %d: %v", len(sent), sent)
+	}
+	joined := strings.Join(sent, "\n===\n")
+	if !strings.Contains(joined, "<persona-untrusted-inbox-event>") ||
+		!strings.Contains(joined, "canonical_url: "+mrURL) ||
+		!strings.Contains(joined, "canonical_url: "+glURL) ||
+		!strings.Contains(joined, "match_kind: pull_request") {
+		t.Fatalf("forwarded envelopes missing expected untrusted wrapper or canonical MR URLs:\n%s", joined)
+	}
+	if ciItem.TodoForward == nil || ciItem.TodoForward.Status != TodoForwardSent || ciItem.TodoForward.MatchKind != todoForwardMatchPR || ciItem.TodoForward.CanonicalURL != mrURL {
+		t.Fatalf("unexpected ciItem TodoForward: %+v", ciItem.TodoForward)
+	}
+	if selfItem.TodoForward != nil {
+		t.Fatalf("self-authored MR event must not be forwarded: %+v", selfItem.TodoForward)
+	}
+	if glItem.TodoForward == nil || glItem.TodoForward.Status != TodoForwardSent || glItem.TodoForward.MatchKind != todoForwardMatchPR || glItem.TodoForward.CanonicalURL != glURL {
+		t.Fatalf("unexpected glItem TodoForward: %+v", glItem.TodoForward)
+	}
+
+	// Second pass must deduplicate idempotently.
+	s.forwardInboxToTodos(ctx)
+	if got := len(sentToAgent(f)) - before; got != 2 {
+		t.Fatalf("expected idempotent dedupe on second pass, got %d total sends", got)
+	}
+
+	// Ambiguous binding (2 open todos bound to the same MR) must refuse to forward.
+	todo2 := supervisedTodo(t, s, "Second MR task")
+	if todo2.ID == todo.ID {
+		t.Fatal("expected distinct second open todo")
+	}
+	const sharedMR = "https://git.example.com/team/app/merge_requests/878"
+	sharedRows, err := repository.MergeTaskLinkDetails(nil, []repository.LinkInput{{URL: sharedMR, Role: repository.LinkRoleReference}}, repository.Catalog{}, repository.LinkProvenanceExplicit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	repoStore.repos[todo.ID] = append(repoStore.repos[todo.ID], sharedRows...)
+	repoStore.repos[todo2.ID] = sharedRows
+	ambigItem := &InboxItem{
+		ID: "ext:mr878-ambig", Source: "forge", Kind: "mr_comment", Title: "[team/app !878]", Sender: "bob",
+		Preview: "Comment", Last: "c878", UpdatedAt: now,
+		Connector: &InboxConnector{URL: sharedMR},
+	}
+	s.inbox.mu.Lock()
+	s.inbox.items[ambigItem.ID] = ambigItem
+	s.inbox.mu.Unlock()
+	s.forwardInboxToTodos(ctx)
+	if ambigItem.TodoForward != nil || len(sentToAgent(f))-before != 2 {
+		t.Fatalf("ambiguous MR binding must not forward: %+v", ambigItem.TodoForward)
+	}
+
+	// Unavailable Agent falls back to supervising conversation.
+	fallbackTodo := supervisedTodo(t, s, "Fallback MR task")
+	const fallbackMR = "https://codeberg.org/team/app/pulls/99"
+	fbRows, err := repository.MergeTaskLinkDetails(nil, []repository.LinkInput{{URL: fallbackMR}}, repository.Catalog{}, repository.LinkProvenanceExplicit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	repoStore.repos[fallbackTodo.ID] = fbRows
+	fbItem := &InboxItem{
+		ID: "ext:pr99-fb", Source: "forge", Kind: "mr_review", Title: "PR #99 review", Sender: "carol",
+		Preview: "Changes requested", Last: "r99", UpdatedAt: now,
+		Connector: &InboxConnector{URL: fallbackMR + "/files"},
+	}
+	s.inbox.mu.Lock()
+	s.inbox.items[fbItem.ID] = fbItem
+	s.inbox.mu.Unlock()
+	s.forwardInboxToTodos(ctx)
+	if fbItem.TodoForward == nil || fbItem.TodoForward.Status != TodoForwardFallback || fbItem.TodoForward.CanonicalURL != fallbackMR {
+		t.Fatalf("expected supervisor fallback for MR without active Agent, got %+v", fbItem.TodoForward)
 	}
 }

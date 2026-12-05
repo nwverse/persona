@@ -321,3 +321,74 @@ func TestReviewTodoOwnerPassChecksAsk(t *testing.T) {
 		t.Fatalf("Pass left an unacknowledged delivery: %+v", got)
 	}
 }
+
+func TestReviewTodoOwnerPassCannotCloseAReopenedRound(t *testing.T) {
+	d := open(t)
+	ctx := t.Context()
+	at := time.Now().UTC().Truncate(time.Microsecond)
+	const id = "owner-pass-reopened"
+	createTodoState(t, d, id, at)
+	if err := d.PutSetting(ctx, "assistant.acceptance", map[string]any{
+		id: map[string]time.Time{"asked_at": at, "accepted_at": at},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	done := true
+	if _, err := d.EditTodo(ctx, id, TodoEdit{Done: &done}, at.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	done = false
+	reopenedAt := at.Add(2 * time.Minute)
+	if _, err := d.EditTodo(ctx, id, TodoEdit{Done: &done}, reopenedAt); err != nil {
+		t.Fatal(err)
+	}
+	if _, closed, err := d.ReviewTodo(ctx, id, "Stale Pass", true, reopenedAt.Add(time.Minute), nil, nil,
+		TodoReviewGuard{OwnerPassAt: &at}, nil); closed || !errors.Is(err, ErrTodoStateConflict) {
+		t.Fatalf("a Pass from before close and reopen closed the new round: closed=%v err=%v", closed, err)
+	}
+	got, err := d.GetTodo(ctx, id)
+	if err != nil || got.DoneAt != nil || got.ReopenedAt == nil || !got.ReopenedAt.Equal(reopenedAt) {
+		t.Fatalf("the reopened round changed after stale Pass: %+v err=%v", got, err)
+	}
+
+	fresh := reopenedAt.Add(time.Second)
+	if err := d.PutSetting(ctx, "assistant.acceptance", map[string]any{
+		id: map[string]time.Time{"asked_at": fresh, "accepted_at": fresh},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, closed, err := d.ReviewTodo(ctx, id, "Fresh Pass", true, fresh.Add(time.Minute), nil, nil,
+		TodoReviewGuard{OwnerPassAt: &fresh}, nil); !closed || err != nil {
+		t.Fatalf("a Pass from the reopened round did not close it: closed=%v err=%v", closed, err)
+	}
+}
+
+func TestReviewTodoOwnerPassComparesInstants(t *testing.T) {
+	for _, tc := range []struct {
+		name, asked, accepted string
+		ok                    bool
+	}{
+		{"offset", "2026-12-02T01:17:00.1234+08:00", "2026-12-02T01:18:00+08:00", true},
+		{"fraction", "2026-12-01T17:17:00.123400000Z", "2026-12-01T17:18:00Z", true},
+		{"different nanosecond", "2026-12-01T17:17:00.123400001Z", "2026-12-01T17:18:00Z", false},
+		{"not approved", "2026-12-01T17:17:00.1234Z", "0001-01-01T00:00:00Z", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := open(t)
+			ctx := t.Context()
+			at := time.Date(2026, 12, 1, 17, 17, 0, 123400000, time.UTC)
+			const id = "owner-pass-instant"
+			createTodoState(t, d, id, at)
+			if err := d.PutSetting(ctx, "assistant.acceptance", map[string]any{id: map[string]string{"asked_at": tc.asked, "accepted_at": tc.accepted}}); err != nil {
+				t.Fatal(err)
+			}
+			_, closed, err := d.ReviewTodo(ctx, id, "Passed", true, at.Add(time.Hour), nil, nil, TodoReviewGuard{OwnerPassAt: &at}, nil)
+			if tc.ok && (err != nil || !closed) {
+				t.Fatalf("same instant rejected: closed=%v err=%v", closed, err)
+			}
+			if !tc.ok && (closed || !errors.Is(err, ErrTodoStateConflict)) {
+				t.Fatalf("invalid round accepted: closed=%v err=%v", closed, err)
+			}
+		})
+	}
+}

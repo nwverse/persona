@@ -8,6 +8,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -99,14 +101,34 @@ func (s *Service) retryLaunchers(ctx context.Context, m Device, t PlanTask, err 
 	if !launcherSpecificFailure(err) {
 		return nil
 	}
-	return s.launcherAlternatives(ctx, m, t)
+	alts := s.launcherAlternatives(ctx, m, t)
+	if modelRouteFailure(err) {
+		// The launcher ran, its model did not ("Unknown model ID"): the same launcher with its own default model
+		// (a launcher-only task_retry, retryOn) is the first way out, whatever family it runs (agy included).
+		if failed := s.ranLauncher(ctx, t); failed != "" && !slices.Contains(alts, failed) {
+			alts = append([]string{failed}, alts...)
+			if len(alts) > retryWithMax {
+				alts = alts[:retryWithMax]
+			}
+		}
+	}
+	return alts
+}
+
+// modelRouteFailure: err is a start its launcher refused for the model it was given (errKindModelRoute).
+func modelRouteFailure(err error) bool {
+	kind := codedLauncherErrorKind(err)
+	if kind == "" {
+		kind = classifyLauncherError(err.Error())
+	}
+	return kind == errKindModelRoute
 }
 
 // launcherAlternatives are the launchers other than t's (and except) that t may start with on m:
 // ordered agy first, then Claude family (plain claude first when m has Claude Code), then other
 // non-Codex launchers, with Codex only as a last-resort fallback (or kept last for runbook/ops
-// tasks). Read-only tasks only receive read-only-capable launchers. Unusable launchers and managed
-// launchers when personad is missing in the terminal are excluded.
+// tasks). Read-only tasks only receive read-only-capable launchers. Unusable launchers, an agy whose default model is
+// out of quota (agyDefaultModelExhausted) and managed launchers when personad is missing in the terminal are excluded.
 func (s *Service) launcherAlternatives(ctx context.Context, m Device, t PlanTask, except ...string) []string {
 	failed := s.ranLauncher(ctx, t)
 	list, known := s.launchersHere(withUnhidden(ctx, failed), m.ID)
@@ -120,7 +142,7 @@ func (s *Service) launcherAlternatives(ctx context.Context, m Device, t PlanTask
 	tierDesc := ""
 	if strings.TrimSpace(t.Tier) != "" {
 		if p, _, err := s.activeModelProfile(ctx); err == nil && p != nil {
-			if own, ok := p.lookupTier(t.Tier); ok {
+			if own, ok := p.LookupTier(t.Tier); ok {
 				tierDesc = p.Tiers[own].Description
 			}
 		}
@@ -143,6 +165,9 @@ func (s *Service) launcherAlternatives(ctx context.Context, m Device, t PlanTask
 		if _, bad := s.launcherUnusable(ctx, m.ID, name); bad {
 			return
 		}
+		if s.agyDefaultModelExhausted(ctx, m.ID, name, agent) { // the start has no model: agy's default would fail again
+			return
+		}
 		seen[name] = true
 		candidates = append(candidates, altCandidate{name: name, agent: agent, source: source})
 	}
@@ -150,7 +175,7 @@ func (s *Service) launcherAlternatives(ctx context.Context, m Device, t PlanTask
 		add("claude", "claude", "", false)
 	}
 	for _, l := range configured {
-		if startableLauncher(l.Launcher) {
+		if startableLauncher(l.Launcher) && !l.RemoteAgent { // agy on remote agents runs only when someone picks it
 			add(l.Name, l.AgentType, l.Source, compat.Source(l.Source) == "persona")
 		}
 	}
@@ -194,9 +219,6 @@ func (s *Service) retryOn(ctx context.Context, t *PlanTask, m Device, with retry
 		}
 		return nil
 	}
-	if err := checkModelID(model); err != nil {
-		return planInvalid{err}
-	}
 	// Compared with what the failed start ran (ranLauncher), not with the plan's launcher: a task whose tier or
 	// start-defaults policy chose the launcher names none itself, and kept so, it would start on that one again.
 	if name == t.Launcher && t.Tier == "" && model == "" && t.Model == "" {
@@ -207,27 +229,30 @@ func (s *Service) retryOn(ctx context.Context, t *PlanTask, m Device, with retry
 	alternatives := func() string {
 		return cmp.Or(strings.Join(s.launcherAlternatives(ctx, m, *t, name), ", "), "—")
 	}
-	params := map[string]any{"launcher": name}
-	if t.Host != "" {
-		params["host"] = t.Host
-	}
-	if model != "" {
-		params["model"] = model
-	}
-	_, agent, err := s.fitLauncher(ctx, m, startPick{launcher: name, model: model}, params)
+	resolved, _, err := s.resolveLaunch(ctx, launchResolveReq{
+		Draft: assistantwire.LaunchDraftInput{
+			Machine: m.ID, Host: t.Host, Launcher: name, Model: model, ReadonlyWork: t.Readonly,
+			LegacyPermissionMode: t.Permission, Todo: t.TodoID,
+		},
+		DraftFn: launchadapt.DraftFromTaskPlan, SkipModelDefaults: model == "",
+		Caller: assistantwire.LaunchCallerInput{Ceiling: "full", Outbound: "allowed"},
+	})
 	if err != nil {
+		var lr *assistantwire.LaunchRefusalError
+		if errors.As(err, &lr) && lr.Code == assistantwire.LaunchFailInvalid {
+			return planInvalid{err}
+		}
 		return retryRefused{err}
 	}
 	if r, bad := s.launcherUnusableNow(ctx, m.ID, name); bad && r.Kind != errKindNotInTerminal && name != from {
 		return retryRefused{i18n.Err("assistant-tasks.retry_launcher_unusable", i18n.Args{
 			"launcher": name, "machine": machine, "reason": r.Error, "launchers": alternatives()})}
 	}
-	if t.Readonly {
-		s.companionStartHost(ctx, m, agent, params)
-		if err := s.readonlyLauncherRefusal(ctx, m, params, agent); err != nil {
-			return retryRefused{err}
-		}
+	agent := startAgent{agent: resolved.Runtime, autoAccept: resolved.Runtime == "claude"}
+	if l, ok := s.managedNamed(ctx, name); ok {
+		agent.source, agent.autoAccept = "persona", agent.autoAccept || l.AgentType() == "claude"
 	}
+	t.Resolved = nil
 	t.Launcher, t.Model, t.Tier = name, model, ""
 	t.LauncherDefaultModel = model == ""
 	modes := startTakesModes(agent.agent)

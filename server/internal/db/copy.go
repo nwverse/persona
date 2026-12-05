@@ -75,6 +75,10 @@ func CopyTables(ctx context.Context, from, to *DB, logf func(string, ...any)) (C
 		return rep, err
 	}
 	defer srcTx.Rollback(context.WithoutCancel(ctx))
+	// Large table COPY streams can legitimately exceed the pool's statement_timeout; SET LOCAL scopes the exemption to this transaction.
+	if _, err := srcTx.Exec(ctx, `SET LOCAL statement_timeout = '0'`); err != nil {
+		return rep, err
+	}
 	if err := requireBaselineManagerData(ctx, srcTx); err != nil {
 		return rep, fmt.Errorf("source: %w", err)
 	}
@@ -100,6 +104,10 @@ func CopyTables(ctx context.Context, from, to *DB, logf func(string, ...any)) (C
 		return rep, err
 	}
 	err = pgx.BeginTxFunc(ctx, to.pool, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
+		// Exempt the COPY load transaction from the pool's statement_timeout without affecting pooled reuse after commit/rollback.
+		if _, err := tx.Exec(ctx, `SET LOCAL statement_timeout = '0'`); err != nil {
+			return err
+		}
 		if err := lockMigrationTx(ctx, tx); err != nil {
 			return err
 		}
@@ -216,6 +224,20 @@ func (d *DB) moved(ctx context.Context, direction string) (time.Time, bool, erro
 		return time.Time{}, false, nil
 	}
 	return at, err == nil, err
+}
+
+// ManagerMovePeers reads the MovedIn and MovedOut peers without applying migrations. A Hub that never
+// hosted Manager tables has neither record. A fresh Manager has the declared peer "fresh install".
+func (d *DB) ManagerMovePeers(ctx context.Context) (in, out string, err error) {
+	err = ReadSnapshot(ctx, d, func(tx pgx.Tx) error {
+		var exists bool
+		if err := tx.QueryRow(ctx, `SELECT to_regclass('manager_moved') IS NOT NULL`).Scan(&exists); err != nil || !exists {
+			return err
+		}
+		return tx.QueryRow(ctx, `SELECT coalesce((SELECT peer FROM manager_moved WHERE direction = 'in'), ''),
+			coalesce((SELECT peer FROM manager_moved WHERE direction = 'out'), '')`).Scan(&in, &out)
+	})
+	return in, out, err
 }
 
 // MarkMovedIn records in d, the default manager's own database, that it is its data's (a fresh install: nothing to
@@ -460,15 +482,28 @@ func (d *DB) Tables(ctx context.Context) ([]string, error) {
 	return tables, nil
 }
 
-// DropTables drops tables from d, in one transaction (with what depends on them).
-func (d *DB) DropTables(ctx context.Context, tables []string) error {
+// DropLegacySharedTables drops old shared tables and their dependencies. Check the generation under
+// the migration lock so a concurrent controlled migration cannot make the reviewed names active.
+func (d *DB) DropLegacySharedTables(ctx context.Context, tables []string) error {
 	if len(tables) == 0 {
 		return nil
 	}
-	quoted := make([]string, len(tables))
-	for i, t := range tables {
-		quoted[i] = pgx.Identifier{t}.Sanitize()
-	}
-	_, err := d.pool.Exec(ctx, `DROP TABLE IF EXISTS `+strings.Join(quoted, ", ")+` CASCADE`)
-	return err
+	return d.pool.txFunc(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(ctx context.Context, tx pgx.Tx) error {
+		if err := lockMigrationTx(ctx, tx); err != nil {
+			return err
+		}
+		ledger, err := readMigrationLedger(ctx, tx)
+		if err != nil {
+			return err
+		}
+		if err := ledger.RequireBaseline(HubMigrationTrack(), ManagerMigrationTrack()); err != nil {
+			return err
+		}
+		quoted := make([]string, len(tables))
+		for i, t := range tables {
+			quoted[i] = pgx.Identifier{ledger.schema, t}.Sanitize()
+		}
+		_, err = tx.Exec(ctx, `DROP TABLE IF EXISTS `+strings.Join(quoted, ", ")+` CASCADE`)
+		return err
+	})
 }

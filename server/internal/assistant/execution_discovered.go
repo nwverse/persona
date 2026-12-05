@@ -45,12 +45,6 @@ var (
 	entryClassDiscoveredExternal = entryClass{value: "discovered_external"}
 )
 
-const (
-	discoveredKindRuntimeSocket = "runtime_socket"
-	discoveredKindShellPath     = "shell_path"
-	discoveredKindDesktopApp    = "desktop_app"
-)
-
 type discoveredOptInEntry = proto.DiscoveredOptInEntry
 
 // discoveredOptInStore is the JSON value persisted under execution.discovered_opt_in.
@@ -130,38 +124,38 @@ func classifyDiscoveredEntry(l proto.Launcher) entryClass {
 	return entryClassDiscoveredExternal
 }
 
-func discoveredSourceAndKind(l proto.Launcher) (source, kind string) {
+func discoveredSourceAndKind(l proto.Launcher) (source string, kind proto.DiscoveredSourceKind) {
 	src := cmp.Or(compat.Source(l.Source), "zshrc")
 	switch {
 	case src == proto.SourceClaudeDesktop || src == proto.SourceCodexApp:
-		return src, discoveredKindDesktopApp
+		return src, proto.DiscoveredSourceDesktopApp
 	case src == "zshrc" || src == "path":
-		return src, discoveredKindShellPath
+		return src, proto.DiscoveredSourceShellPath
 	default:
-		return src, discoveredKindRuntimeSocket
+		return src, proto.DiscoveredSourceRuntimeSocket
 	}
 }
 
-func discoveredSourceKindOf(source string) string {
+func discoveredSourceKindOf(source string) proto.DiscoveredSourceKind {
 	src := compat.Source(source)
 	switch {
 	case src == proto.SourceClaudeDesktop || src == proto.SourceCodexApp:
-		return discoveredKindDesktopApp
+		return proto.DiscoveredSourceDesktopApp
 	case src == "" || src == "zshrc" || src == "path":
-		return discoveredKindShellPath
+		return proto.DiscoveredSourceShellPath
 	default:
-		return discoveredKindRuntimeSocket
+		return proto.DiscoveredSourceRuntimeSocket
 	}
 }
 
-func discoveredEntryKey(sourceKind, source, launcher string) string {
+func discoveredEntryKey(sourceKind proto.DiscoveredSourceKind, source, launcher string) string {
 	prefix := "external"
 	switch sourceKind {
-	case discoveredKindRuntimeSocket:
+	case proto.DiscoveredSourceRuntimeSocket:
 		prefix = "runtime"
-	case discoveredKindShellPath:
+	case proto.DiscoveredSourceShellPath:
 		prefix = "shell"
-	case discoveredKindDesktopApp:
+	case proto.DiscoveredSourceDesktopApp:
 		prefix = "desktop"
 	}
 	return prefix + ":" + cmp.Or(strings.TrimSpace(source), "*") + ":" + cmp.Or(strings.TrimSpace(launcher), "*")
@@ -374,7 +368,7 @@ func (s *Service) discoveredActiveReferences(ctx context.Context) map[string][]s
 			}
 			for _, tier := range slices.Sorted(maps.Keys(p.Tiers)) {
 				ref := "profile:" + pname + ".tier." + tier
-				for _, c := range p.Tiers[tier].list() {
+				for _, c := range p.Tiers[tier].List() {
 					addRef(c.Launcher, ref)
 					if ch := strings.TrimSpace(c.Channel); ch != "" {
 						if name, ok := proto.ShellChannelLauncher(ch); ok && name != "" {

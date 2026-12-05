@@ -213,9 +213,6 @@ func (r *Registry) Open(pair string, rfb io.ReadWriteCloser) (*Session, io.ReadW
 	s := &Session{pair: pair, token: newToken(), limits: r.limits, logf: r.logf, now: time.Now, direct: direct,
 		chans: map[byte]*channel{}, ts: map[*transport]bool{}, done: make(chan struct{})}
 	s.cond = sync.NewCond(&s.mu)
-	r.mu.Lock()
-	r.byPair[pair] = s
-	r.mu.Unlock()
 	s.onEnd = func() {
 		r.mu.Lock()
 		if r.byPair[pair] == s {
@@ -227,19 +224,31 @@ func (r *Registry) Open(pair string, rfb io.ReadWriteCloser) (*Session, io.ReadW
 			direct.leave(s)
 		}
 	}
+	s.mu.Lock()
+	ch := s.addChannelLocked(RFB, rfb, s.limits.WindowRFB)
+	relay := s.addTransportLocked(true, RFB, false)
+	ch.active, ch.home = relay, relay
+	s.mu.Unlock()
 	paths := Paths{Version: 1, Token: s.token, Candidates: []Candidate{}}
 	if direct != nil {
 		paths = direct.join(s)
 	}
 	body, _ := json.Marshal(paths)
 	s.mu.Lock()
-	ch := s.addChannelLocked(RFB, rfb, s.limits.WindowRFB)
-	relay := s.addTransportLocked(true, RFB, false)
-	ch.active, ch.home = relay, relay
-	relay.ctl = append(relay.ctl, frame(TypePaths, body))
+	if len(relay.ctl) == 0 {
+		relay.ctl = append(relay.ctl, frame(TypePaths, body))
+	}
 	s.mu.Unlock()
+	theirs := s.startTransport(relay)
 	go s.watch()
-	return s, s.startTransport(relay)
+	r.mu.Lock()
+	replaced := r.byPair[pair]
+	r.byPair[pair] = s
+	r.mu.Unlock()
+	if replaced != nil {
+		replaced.End()
+	}
+	return s, theirs
 }
 
 // Video starts a video channel around the helper's connection and returns the endpoint of its relay. Each video
@@ -253,6 +262,7 @@ func (s *Session) Video(helper io.ReadWriteCloser) (io.ReadWriteCloser, bool) {
 		return nil, false
 	}
 	var stale []io.Closer
+	var staleRelays []*transport
 	if old := s.chans[s.video]; old != nil {
 		delete(s.chans, s.video)
 		if !old.finished {
@@ -263,6 +273,7 @@ func (s *Session) Video(helper io.ReadWriteCloser) (io.ReadWriteCloser, bool) {
 			if t.relay && t.homeFor == s.video {
 				t.dead = true
 				delete(s.ts, t)
+				staleRelays = append(staleRelays, t)
 				if t.conn != nil {
 					stale = append(stale, t.conn)
 				}
@@ -278,6 +289,12 @@ func (s *Session) Video(helper io.ReadWriteCloser) (io.ReadWriteCloser, bool) {
 	relay := s.addTransportLocked(true, id, false)
 	ch.active, ch.home = relay, relay
 	relay.ctl = append(relay.ctl, frame(TypeResumed, chanOffset(id, 0)))
+	if len(staleRelays) > 0 {
+		now := s.now()
+		for _, t := range staleRelays {
+			s.failoverLocked(t, now)
+		}
+	}
 	s.cond.Broadcast()
 	s.mu.Unlock()
 	for _, c := range stale {
@@ -324,7 +341,10 @@ func (s *Session) setPaths(p Paths) {
 	if s.ended {
 		return
 	}
-	t := s.chans[RFB].active
+	var t *transport
+	if ch := s.chans[RFB]; ch != nil {
+		t = ch.active
+	}
 	if t == nil || t.dead || t.pending {
 		for c := range s.ts {
 			if !c.dead && !c.pending && c.flow == nil {
@@ -424,11 +444,17 @@ func (s *Session) addTransportLocked(relay bool, homeFor byte, pending bool) *tr
 func (s *Session) startTransport(t *transport) io.ReadWriteCloser {
 	mine, theirs := net.Pipe()
 	s.mu.Lock()
+	if t.dead || s.ended {
+		s.mu.Unlock()
+		_ = mine.Close()
+		return theirs
+	}
 	t.conn = mine
+	pending := t.pending
 	s.mu.Unlock()
 	go s.writeLoop(t)
 	go s.readFrom(t, newReader(mine))
-	if t.pending {
+	if pending {
 		time.AfterFunc(s.limits.AttachWait, func() {
 			s.mu.Lock()
 			late := t.pending && !t.dead
@@ -951,6 +977,25 @@ func (s *Session) lose(t *transport) {
 			flows = append(flows, c) // a UDP flow goes with the route it was opened on
 		}
 	}
+	s.failoverLocked(t, now)
+	if s.noRelaySince.IsZero() && !s.hasRelayLocked() {
+		s.noRelaySince = now
+	}
+	conn := t.conn
+	s.cond.Broadcast()
+	s.mu.Unlock()
+	if conn != nil {
+		_ = conn.Close()
+	}
+	for _, c := range flows {
+		s.lose(c)
+	}
+	if t.tls != nil && s.direct != nil {
+		s.direct.dropFlows(func(f *udpFlow) bool { return f.parent == t }) // flows the phone never proved an address for
+	}
+}
+
+func (s *Session) failoverLocked(t *transport, now time.Time) {
 	for _, ch := range s.chans {
 		if ch.home == t {
 			ch.home = nil
@@ -971,21 +1016,6 @@ func (s *Session) lose(t *transport) {
 		if unread {
 			ch.unread = ch.active
 		}
-	}
-	if s.noRelaySince.IsZero() && !s.hasRelayLocked() {
-		s.noRelaySince = now
-	}
-	conn := t.conn
-	s.cond.Broadcast()
-	s.mu.Unlock()
-	if conn != nil {
-		_ = conn.Close()
-	}
-	for _, c := range flows {
-		s.lose(c)
-	}
-	if t.tls != nil && s.direct != nil {
-		s.direct.dropFlows(func(f *udpFlow) bool { return f.parent == t }) // flows the phone never proved an address for
 	}
 }
 

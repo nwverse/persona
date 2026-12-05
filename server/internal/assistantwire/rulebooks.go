@@ -91,14 +91,27 @@ type EntriesWriteResult struct {
 	Deduplicated bool                 `json:"deduplicated,omitempty"`
 }
 
+// EntryWithdrawStatus is what assistant.entries.withdraw makes of an active rule: retired (superseded) or marked wrong.
+type EntryWithdrawStatus string
+
+const (
+	EntryWithdrawSuperseded EntryWithdrawStatus = "superseded"
+	EntryWithdrawWrong      EntryWithdrawStatus = "wrong"
+)
+
+// Valid reports whether st is one of the two.
+func (st EntryWithdrawStatus) Valid() bool {
+	return st == EntryWithdrawSuperseded || st == EntryWithdrawWrong
+}
+
 type EntriesWithdrawParams struct {
-	ID             LedgerEntryID `json:"id"`
-	Status         string        `json:"status"`
-	Reason         string        `json:"reason"`
-	OwnerUIToken   string        `json:"owner_ui_token,omitempty"`
-	CallerSession  string        `json:"caller_session,omitempty"`
-	ExpectedHeadID LedgerEntryID `json:"expected_head_id,omitempty"`
-	IdempotencyKey string        `json:"idempotency_key,omitempty"`
+	ID             LedgerEntryID       `json:"id"`
+	Status         EntryWithdrawStatus `json:"status"`
+	Reason         string              `json:"reason"`
+	OwnerUIToken   string              `json:"owner_ui_token,omitempty"`
+	CallerSession  string              `json:"caller_session,omitempty"`
+	ExpectedHeadID LedgerEntryID       `json:"expected_head_id,omitempty"`
+	IdempotencyKey string              `json:"idempotency_key,omitempty"`
 }
 
 type EntriesWithdrawResult struct {

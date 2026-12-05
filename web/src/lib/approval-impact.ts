@@ -2,7 +2,7 @@
 import { isCommandPrompt } from "./command-prompt";
 import type { Interaction } from "./types";
 
-export type ApprovalImpact = "push" | "publish" | "deploy" | "remote_read" | "send" | "external" | "unknown";
+export type ApprovalImpact = "push" | "publish" | "deploy" | "remote_read" | "send" | "external" | "money" | "irreversible" | "in_person" | "unknown";
 type Impact = ApprovalImpact | null;
 
 // Only paths with an unambiguous local spelling qualify for one-tap approval. File contents are not paths.
@@ -69,29 +69,38 @@ function commandImpact([program, ...args]: string[]): Impact {
   return "unknown";
 }
 
-// Read literal shell words, joined quotes and simple command lists. Anything requiring shell evaluation,
-// including substitutions, redirection or an unmatched quote, must still go through confirmation.
-function shellImpact(source: string): Impact {
-  const normalized = source.replace(/^[ \t\n]+|[ \t\n]+$/g, "").replace(/\$\{IFS\}|\$IFS\b/g, " ");
+// Read literal shell words, joined quotes and simple command lists. Substitution, redirection and other
+// shell evaluation are outside this grammar. Keep argv boundaries, including an empty quoted argument.
+export function literalShellCommands(source: string): string[][] | null {
   const tokens = /[ \t]+|&&|\|\||[;|\n]|(?:[\w./:@%,+=*-]+|'[^']*'|"[^"\\$`]*"|\\[\w-])+/gy;
-  const words: string[] = [];
-  let impact: Impact = null;
+  const commands: string[][] = [];
+  let words: string[] = [];
   let offset = 0;
-  for (const match of normalized.matchAll(tokens)) {
-    const [token] = match;
+  for (const [token] of source.matchAll(tokens)) {
     offset += token.length;
     if (/^[ \t]/.test(token)) continue;
     if (/^[;&|\n]/.test(token)) {
-      if (!words.length) return "unknown";
-      impact ??= commandImpact(words);
-      words.length = 0;
+      if (!words.length) return null;
+      commands.push(words);
+      words = [];
     } else {
       words.push(token.replace(/'([^']*)'|"([^"]*)"|\\([\w-])/g, (_, single, double, escaped) => single ?? double ?? escaped));
     }
   }
-  if (offset !== normalized.length || (!words.length && !normalized.endsWith(";"))) return "unknown";
-  if (words.length) impact ??= commandImpact(words);
-  return impact ?? (normalized !== source && source.includes("$") ? "unknown" : null);
+  if (offset !== source.length || (!words.length && !source.endsWith(";"))) return null;
+  if (words.length) commands.push(words);
+  return commands;
+}
+
+function shellImpact(source: string): Impact {
+  const normalized = source.replace(/^[ \t\n]+|[ \t\n]+$/g, "").replace(/\$\{IFS\}|\$IFS\b/g, " ");
+  const commands = literalShellCommands(normalized);
+  if (!commands) return "unknown";
+  for (const words of commands) {
+    const impact = commandImpact(words);
+    if (impact) return impact;
+  }
+  return normalized !== source && source.includes("$") ? "unknown" : null;
 }
 
 export function approvalImpact(ix: Interaction): Impact {
@@ -102,8 +111,26 @@ export function approvalImpact(ix: Interaction): Impact {
   }
   if (ix.kind !== "permission") return null;
   if (ix.editable_text !== undefined || ix.sender_options?.length) return "send";
+  // The node can require owner review for a script whose effects it cannot verify.
+  if (ix.gated_command && ix.gated_command.risk !== "read" && ix.gated_command.risk !== "write") return "unknown";
   if (ix.outward_write) return "external";
   const tool = ix.tool_name ?? "";
+  if (tool === "persona_settings") {
+    if (ix.fields?.length) return "unknown";
+    switch (ix.decision_class) {
+      case "direction":
+      case "owner_knows":
+        return null;
+      case "outward":
+        return "external";
+      case "money":
+      case "irreversible":
+      case "in_person":
+        return ix.decision_class;
+      default:
+        return "unknown";
+    }
+  }
   const input = ix.tool_input;
   if (input?.workdir !== undefined && !localPath(input.workdir)) return "unknown";
   if (input?.cwd !== undefined && !localPath(input.cwd)) return "unknown";

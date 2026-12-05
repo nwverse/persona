@@ -496,6 +496,37 @@ class ReleasePRTests(unittest.TestCase):
             with self.assertRaisesRegex(release.ReleaseError, "exact version, source, build and channel"):
                 release.rebind_signed_darwin(plan_path, downloads, "nwverse/persona", "release", COMMIT, OTHER)
 
+    def test_schedule_version_honors_reserved_stable_and_retry_branches(self):
+        with patch.object(release, "tags", return_value={"v0.9.1": "a" * 40, "v0.9.1-beta.8": "b" * 40}):
+            for reserved in (("0.9.2",), ("v0.9.2",), ("0.9.2-r1",)):
+                with self.subTest(reserved=reserved), self.assertRaises(release.ReleaseError):
+                    release.schedule_version(
+                        "nwverse/persona", "release", "v0.9.1", COMMIT, OTHER,
+                        ["fix: repair a bug"], reserved=reserved,
+                    )
+                with self.subTest(next_reserved=reserved), self.assertRaises(release.ReleaseError):
+                    release.next_version("nwverse/persona", False, "0.9.2", reserved=reserved)
+            self.assertEqual(
+                release.schedule_version(
+                    "nwverse/persona", "beta", "v0.9.1", COMMIT, OTHER, [],
+                    reserved=("0.9.1-beta.9-r2",),
+                ),
+                "0.9.1-beta.10",
+            )
+
+    def test_release_title_rejects_uppercase_beta_zero_beta_and_leading_zero_versions(self):
+        for title in (
+            "release: v0.9.2-BETA.1",
+            "release: v0.9.2-Beta.2",
+            "release: v0.9.2-beta.0",
+            "release: v01.9.2",
+            "release: v0.09.2",
+            "release: v0.9.02",
+        ):
+            for beta in (False, True):
+                with self.subTest(title=title, beta=beta), self.assertRaises(release.ReleaseError):
+                    release.release_title(title, beta)
+
 
 if __name__ == "__main__":
     unittest.main()

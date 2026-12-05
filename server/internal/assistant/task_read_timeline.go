@@ -2,9 +2,11 @@ package assistant
 
 import (
 	"cmp"
+	"context"
 	"encoding/json"
 	"net/http"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
@@ -28,18 +30,27 @@ func (s *Service) readTaskTimeline(w http.ResponseWriter, r *http.Request) {
 	if !s.extensionTaskAllowed(w, r, t, nil) {
 		return
 	}
-	t = s.withBrief(t)
-	feed, err := s.todoFeed(ctx, id, r.Header.Get(RoleHeader) == roleExtension)
+	result, err := s.taskTimeline(ctx, t, fullRole(r), r.Header.Get(RoleHeader) == roleExtension)
 	if err != nil {
 		s.logf("task %s: lifecycle feed: %v", id, err)
 		apierr.Write(w, http.StatusServiceUnavailable, errTodosUnavailable)
 		return
 	}
+	apierr.WriteJSON(w, result)
+}
+
+func (s *Service) taskTimeline(ctx context.Context, t Todo, includeLineage, forExtension bool) (assistantwire.TaskTimeline, error) {
+	id := t.ID
+	t = s.withBrief(t)
+	feed, err := s.todoFeed(ctx, id, forExtension)
+	if err != nil {
+		return assistantwire.TaskTimeline{}, err
+	}
 	result := assistantwire.TaskTimeline{
 		ID: assistantwire.TaskID(id), Manager: s.taskManagerID(), Events: []assistantwire.TaskLifecycleEvent{},
 	}
 	var predecessor string
-	if fullRole(r) {
+	if includeLineage {
 		for _, step := range t.Lineage {
 			if step.Current {
 				predecessor = step.Continues
@@ -90,7 +101,11 @@ func (s *Service) readTaskTimeline(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if run := t.ExternalRun; run != nil && run.Status == assistantwire.TodoExternalRunStatusDone {
-		recordWithCause(events.KindDelivered(), run.UpdatedAt, events.CauseKindExternalRun(), run.Source+"/"+run.RunID.String())
+		if runID := run.RunID.String(); strings.TrimSpace(run.Source) != "" && strings.TrimSpace(runID) != "" {
+			recordWithCause(events.KindDelivered(), run.UpdatedAt, events.CauseKindExternalRun(), run.Source+"/"+runID)
+		} else {
+			record(events.KindDelivered(), run.UpdatedAt)
+		}
 	}
 	if t.ReopenedAt != nil {
 		record(events.KindReopened(), *t.ReopenedAt)
@@ -103,5 +118,5 @@ func (s *Service) readTaskTimeline(w http.ResponseWriter, r *http.Request) {
 		record(events.KindClosed(), *t.DoneAt)
 	}
 	slices.SortStableFunc(result.Events, func(a, b assistantwire.TaskLifecycleEvent) int { return a.At.Compare(b.At) })
-	apierr.WriteJSON(w, result)
+	return result, nil
 }

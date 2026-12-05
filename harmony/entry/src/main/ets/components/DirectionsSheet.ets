@@ -27,6 +27,8 @@ import {
   resolveFiledSessionStanding,
   shownFiledSessions
 } from '../core/Directions';
+import type { AssistantLeaderInfo } from '../core/MultiComputerLaunch';
+import { indexLeaderMachines } from '../core/MultiComputerLaunch';
 import { ClientModel } from '../models/ClientModel';
 import { ResourceRow, Wire } from '../models/Wire';
 import { HttpFailure } from '../platform/HubTransport';
@@ -50,6 +52,7 @@ export struct DirectionsSheet {
   @Local private pressedDirId: string = '';
   @Local private loadError: string = '';
   @Local private directions: DirectionNode[] = [];
+  @Local private leaderMachines: Record<string, string> = {};
   @Local private selectedId: string = '';
 
   // Direction Detail state
@@ -89,6 +92,7 @@ export struct DirectionsSheet {
 
   @Monitor('model', 'model.connected', 'model.profile')
   onModelChanged(): void {
+    this.leaderMachines = {};
     void this.loadTree();
   }
 
@@ -99,6 +103,7 @@ export struct DirectionsSheet {
   private async loadTree(): Promise<void> {
     const owner = this.model;
     const rev = ++this.treeRevision;
+    this.leaderMachines = {};
     if (!owner.connected && !owner.demo) {
       this.loading = false;
       this.loadError = tr('offline');
@@ -119,6 +124,10 @@ export struct DirectionsSheet {
       if (!this.mounted || rev !== this.treeRevision || owner !== this.model || !owner.owns(generation, scope)) return;
       this.supported = true;
       this.directions = parseDirectionTreeResponse(res).directions;
+      owner.fetchAssistantLeaders().then((leaders: AssistantLeaderInfo[]) => {
+        if (!this.mounted || rev !== this.treeRevision || owner !== this.model || !owner.owns(generation, scope)) return;
+        this.leaderMachines = indexLeaderMachines(leaders);
+      }).catch(() => {});
       if (this.initialDirectionId && !this.selectedId && this.directions.some((d: DirectionNode) => d.id === this.initialDirectionId)) {
         this.openDirection(this.initialDirectionId);
       }
@@ -224,6 +233,10 @@ export struct DirectionsSheet {
     return row ? (row.state || Wire.text(row.data(), 'status')) : '';
   }
 
+  private directionMachineId(dir: DirectionNode): string {
+    return dir.machine_id || this.leaderMachines[dir.id] || '';
+  }
+
   private dotColor(standing: DirectionStandingInfo): ResourceColor {
     if (standing.tone === 'needs') return Colors.needs;
     if (standing.tone === 'working') return Colors.working;
@@ -252,16 +265,18 @@ export struct DirectionsSheet {
       .backgroundColor(Colors.control)
 
       Text(title)
-        .fontSize(Tokens.typeHeading)
-        .maxFontScale(Tokens.interfaceFontMaxScale)
+        .fontSize(Tokens.typeSize('cardTitle', this.env.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('cardTitle'))
+        .maxFontScale(Tokens.typeMaxScale('cardTitle'))
         .fontWeight(600)
         .fontColor(Colors.ink)
         .textAlign(TextAlign.Center)
 
       if (message) {
         Text(message)
-          .fontSize(Tokens.typeSecondary)
-          .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeSecondary))
+          .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('secondary'))
+          .maxFontScale(Tokens.typeMaxScale('secondary'))
           .fontColor(Colors.secondary)
           .textAlign(TextAlign.Center)
           .constraintSize({ maxWidth: 320 })
@@ -270,7 +285,9 @@ export struct DirectionsSheet {
       if (showRetry) {
         Button(tr('retry'), { type: ButtonType.Capsule })
           .constraintSize({ minWidth: 96, minHeight: Tokens.controlBar })
-          .fontSize(Tokens.typeSecondary)
+          .fontSize(Tokens.typeSize('buttonSecondary', this.env.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+          .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
           .fontWeight(FontWeight.Medium)
           .fontColor(Colors.link)
           .backgroundColor(Colors.needsWash)
@@ -333,50 +350,64 @@ export struct DirectionsSheet {
               Row({ space: Tokens.spaceM }) {
                 Stack({ alignContent: Alignment.Center }) {
                   if (dir.running) {
-                    WorkingArcSpinner({ diameter: 16, tint: Colors.working, surface: Color.Transparent, showCoreDot: true })
+                    WorkingArcSpinner({ diameter: 20, tint: Colors.working, surface: Color.Transparent, showCoreDot: true })
                   } else {
-                    SymbolGlyph($r('sys.symbol.pin')).fontSize('18vp').fontColor([Colors.link])
+                    SymbolGlyph($r('sys.symbol.pin')).fontSize('20vp').fontColor([Colors.link])
                   }
                 }
-                .width(Tokens.controlBar)
-                .height(Tokens.controlBar)
+                .width(Tokens.avatar)
+                .height(Tokens.avatar)
                 .borderRadius(Tokens.radiusControl)
                 .backgroundColor(dir.running ? Colors.workingWash : Colors.needsWash)
                 .flexShrink(0)
 
-                Column({ space: Tokens.spaceXs }) {
+                Column({ space: Tokens.spaceSm }) {
                   Text(dir.secretary ? tr('directions_secretary') : (dir.name || dir.id))
-                    .fontSize(Tokens.typeBody)
-                    .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeBody))
-                    .fontWeight(FontWeight.Medium)
+                    .fontSize(Tokens.typeSize('cardTitle', this.env.isCompactSlab))
+                    .minFontScale(Tokens.typeMinScale('cardTitle'))
+                    .maxFontScale(Tokens.typeMaxScale('cardTitle'))
+                    .lineHeight(Tokens.typeLineHeightVp('cardTitle', this.env.fontScale, this.env.isCompactSlab))
+                    .fontWeight(600)
                     .fontColor(Colors.ink)
-                    .maxLines(1)
+                    .maxLines(this.env.fontScale >= 1.25 ? 2 : 1)
                     .textOverflow({ overflow: TextOverflow.Ellipsis })
 
-                  Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(Tokens.spaceXs), cross: LengthMetrics.vp(Tokens.spaceXs) } }) {
-                    if (dir.counts.needs_you > 0) {
-                      PersonaStatusPill({
-                        tone: 'needs',
-                        label: dir.counts.needs_you === 1
-                          ? tr('directions_count_needs_you_one')
-                          : tr('directions_count_needs_you').replace('{count}', String(dir.counts.needs_you)),
-                        showDot: true
-                      })
+                  if (dir.counts.needs_you > 0 || directionActiveCount(dir) > 0 || directionDoneCount(dir) > 0 || !!this.directionMachineId(dir)) {
+                    Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center, space: { main: LengthMetrics.vp(Tokens.spaceSm), cross: LengthMetrics.vp(Tokens.spaceSm) } }) {
+                      if (this.directionMachineId(dir)) {
+                        PersonaStatusPill({
+                          tone: 'neutral',
+                          label: tr('launch_computer_leader_on').replace('{name}', this.model.machineName(this.directionMachineId(dir)))
+                        })
+                      }
+                      if (dir.counts.needs_you > 0) {
+                        PersonaStatusPill({
+                          tone: 'needs',
+                          label: dir.counts.needs_you === 1
+                            ? tr('directions_count_needs_you_one')
+                            : tr('directions_count_needs_you').replace('{count}', String(dir.counts.needs_you)),
+                          showDot: true
+                        })
+                      }
+                      if (directionActiveCount(dir) > 0) {
+                        PersonaStatusPill({
+                          tone: 'working',
+                          label: tr('directions_count_active').replace('{count}', String(directionActiveCount(dir)))
+                        })
+                      }
+                      if (directionDoneCount(dir) > 0) {
+                        PersonaStatusPill({
+                          tone: 'neutral',
+                          label: tr('directions_count_done').replace('{count}', String(directionDoneCount(dir)))
+                        })
+                      }
                     }
-                    PersonaStatusPill({
-                      tone: 'working',
-                      label: tr('directions_count_active').replace('{count}', String(directionActiveCount(dir)))
-                    })
-                    PersonaStatusPill({
-                      tone: 'neutral',
-                      label: tr('directions_count_done').replace('{count}', String(directionDoneCount(dir)))
-                    })
                   }
                 }
                 .layoutWeight(1)
                 .alignItems(HorizontalAlign.Start)
 
-                SymbolGlyph(Symbols.expand).fontSize('12vp').fontColor([Colors.tertiary])
+                SymbolGlyph(Symbols.expand).fontSize('12vp').fontColor([Colors.secondary]).opacity(0.65)
               }
               .width('100%')
               .constraintSize({ minHeight: Tokens.controlTouch })
@@ -445,7 +476,9 @@ export struct DirectionsSheet {
             Row({ space: Tokens.spaceS }) {
               SymbolGlyph($r('sys.symbol.info_circle')).fontSize('16vp').fontColor([Colors.secondary])
               Text(tr('directions_ended_banner'))
-                .fontSize(Tokens.typeCaption)
+                .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('caption'))
+                .maxFontScale(Tokens.typeMaxScale('caption'))
                 .fontColor(Colors.secondary)
                 .layoutWeight(1)
             }
@@ -468,18 +501,40 @@ export struct DirectionsSheet {
                   Column({ space: 0 }) {
                     Button({ type: ButtonType.Normal }) {
                       Row({ space: Tokens.spaceS }) {
-                        Text(task.title || tr('directions_untitled_todo'))
-                          .fontSize(Tokens.typeSecondary)
-                          .fontWeight(FontWeight.Medium)
-                          .fontColor(Colors.ink)
-                          .maxLines(1)
-                          .textOverflow({ overflow: TextOverflow.Ellipsis })
+                        if (this.env.fontScale >= 1.35) {
+                          Column({ space: Tokens.spaceXs }) {
+                            Text(task.title || tr('directions_untitled_todo'))
+                              .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
+                              .minFontScale(Tokens.typeMinScale('bodyUi'))
+                              .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+                              .fontWeight(600)
+                              .fontColor(Colors.ink)
+                              .maxLines(2)
+                              .textOverflow({ overflow: TextOverflow.Ellipsis })
+                              .width('100%')
+                            PersonaStatusPill({
+                              tone: directionTaskStateTone(task.state) as PersonaStatusTone,
+                              label: tr(directionTaskStateLabelKey(task.state))
+                            })
+                          }
                           .layoutWeight(1)
+                          .alignItems(HorizontalAlign.Start)
+                        } else {
+                          Text(task.title || tr('directions_untitled_todo'))
+                            .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
+                            .minFontScale(Tokens.typeMinScale('bodyUi'))
+                            .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+                            .fontWeight(600)
+                            .fontColor(Colors.ink)
+                            .maxLines(this.env.fontScale >= 1.25 ? 2 : 1)
+                            .textOverflow({ overflow: TextOverflow.Ellipsis })
+                            .layoutWeight(1)
 
-                        PersonaStatusPill({
-                          tone: directionTaskStateTone(task.state) as PersonaStatusTone,
-                          label: tr(directionTaskStateLabelKey(task.state))
-                        })
+                          PersonaStatusPill({
+                            tone: directionTaskStateTone(task.state) as PersonaStatusTone,
+                            label: tr(directionTaskStateLabelKey(task.state))
+                          })
+                        }
 
                         if (task.agents.length > 0) {
                           SymbolGlyph(this.openTasks.includes(task.id) ? Symbols.down : Symbols.expand)
@@ -505,9 +560,11 @@ export struct DirectionsSheet {
                           Row({ space: Tokens.spaceS }) {
                             this.liveStatusDot(line.node.state, line.node.state === 'needs_you' ? 'needs' : line.node.state === 'working' ? 'working' : 'neutral')
                             Text(line.node.title || line.node.agent || tr('agent_untitled'))
-                              .fontSize(Tokens.typeSecondary)
+                              .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+                              .minFontScale(Tokens.typeMinScale('secondary'))
+                              .maxFontScale(Tokens.typeMaxScale('secondary'))
                               .fontColor(Colors.ink)
-                              .maxLines(1)
+                              .maxLines(this.env.fontScale >= 1.25 ? 2 : 1)
                               .textOverflow({ overflow: TextOverflow.Ellipsis })
                               .layoutWeight(1)
                             SymbolGlyph(Symbols.expand).fontSize('12vp').fontColor([Colors.tertiary])
@@ -515,7 +572,7 @@ export struct DirectionsSheet {
                           .width('100%')
                           .constraintSize({ minHeight: Tokens.controlBar })
                           .padding({
-                            left: Tokens.spaceL + (line.depth + 1) * Tokens.spaceL,
+                            left: Tokens.spaceL + (Math.min(line.depth, 3) + 1) * Tokens.spaceL,
                             right: Tokens.spaceL,
                             top: Tokens.spaceXs,
                             bottom: Tokens.spaceXs
@@ -548,9 +605,8 @@ export struct DirectionsSheet {
           Column({ space: Tokens.spaceXs }) {
             Row() {
               PersonaSectionLabel({
-                text: this.detail && this.detail.sessions.length > 0
-                  ? tr('directions_added_here_title') + ' · ' + String(this.detail.sessions.length)
-                  : tr('directions_added_here_title')
+                text: tr('directions_added_here_title'),
+                trailing: this.detail && this.detail.sessions.length > 0 ? String(this.detail.sessions.length) : ''
               }).layoutWeight(1)
 
               if (this.detail && this.detail.sessions.length > 0) {
@@ -558,7 +614,10 @@ export struct DirectionsSheet {
                   .buttonStyle(ButtonStyleMode.TEXTUAL)
                   .constraintSize({ minWidth: Tokens.controlBar, minHeight: Tokens.controlBar })
                   .padding({ left: Tokens.spaceS, right: Tokens.spaceXs })
-                  .fontSize(Tokens.typeCaption)
+                  .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                  .minFontScale(Tokens.typeMinScale('caption'))
+                  .maxFontScale(Tokens.typeMaxScale('caption'))
+                  .fontWeight(600)
                   .fontColor(Colors.link)
                   .backgroundColor(Color.Transparent)
                   .responseRegion(ButtonStyles.touchRegion(Tokens.controlBar))
@@ -588,12 +647,17 @@ export struct DirectionsSheet {
               } else if (this.detailError && !this.detail) {
                 Row({ space: Tokens.spaceS }) {
                   Text(this.detailError)
-                    .fontSize(Tokens.typeSecondary)
+                    .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+                    .minFontScale(Tokens.typeMinScale('secondary'))
+                    .maxFontScale(Tokens.typeMaxScale('secondary'))
                     .fontColor(Colors.danger)
                     .layoutWeight(1)
                   Button(tr('retry'), { type: ButtonType.Normal })
                     .buttonStyle(ButtonStyleMode.TEXTUAL)
                     .constraintSize({ minWidth: Tokens.controlBar, minHeight: Tokens.controlBar })
+                    .fontSize(Tokens.typeSize('buttonSecondary', this.env.isCompactSlab))
+                    .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+                    .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
                     .fontColor(Colors.link)
                     .onClick(() => { void this.loadDirectionDetail(this.selectedId); })
                 }
@@ -601,13 +665,17 @@ export struct DirectionsSheet {
                 .padding(Tokens.spaceL)
               } else if (this.detail?.sessions_unavailable) {
                 Text(tr('directions_sessions_unavailable'))
-                  .fontSize(Tokens.typeSecondary)
+                  .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+                  .minFontScale(Tokens.typeMinScale('secondary'))
+                  .maxFontScale(Tokens.typeMaxScale('secondary'))
                   .fontColor(Colors.secondary)
                   .width('100%')
                   .padding(Tokens.spaceL)
               } else if (!this.detail || this.detail.sessions.length === 0) {
                 Text(tr('directions_filed_empty'))
-                  .fontSize(Tokens.typeSecondary)
+                  .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+                  .minFontScale(Tokens.typeMinScale('secondary'))
+                  .maxFontScale(Tokens.typeMaxScale('secondary'))
                   .fontColor(Colors.secondary)
                   .width('100%')
                   .padding(Tokens.spaceL)
@@ -623,17 +691,21 @@ export struct DirectionsSheet {
 
                 if (!this.foldedFiled && this.detail.sessions.length > DIRECTION_FIRST_COUNT) {
                   Divider().strokeWidth(Tokens.divider).color(Colors.divider).margin({ left: Tokens.spaceL })
-                  Button(
-                    this.showsAllFiled
-                      ? tr('directions_show_first').replace('{count}', String(DIRECTION_FIRST_COUNT))
-                      : tr('directions_show_all').replace('{count}', String(this.detail.sessions.length)),
-                    { type: ButtonType.Normal }
-                  )
+                  Button({ type: ButtonType.Normal }) {
+                    Text(
+                      this.showsAllFiled
+                        ? tr('directions_show_first').replace('{count}', String(DIRECTION_FIRST_COUNT))
+                        : tr('directions_show_all').replace('{count}', String(this.detail.sessions.length))
+                    )
+                      .fontSize(Tokens.typeSize('buttonSecondary', this.env.isCompactSlab))
+                      .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+                      .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+                      .fontFeature(Tokens.tabularNumerals)
+                      .fontColor(Colors.link)
+                  }
                     .buttonStyle(ButtonStyleMode.TEXTUAL)
                     .width('100%')
                     .constraintSize({ minHeight: Tokens.controlBar })
-                    .fontSize(Tokens.typeSecondary)
-                    .fontColor(Colors.link)
                     .backgroundColor(Color.Transparent)
                     .onClick(() => {
                       Haptics.selection();
@@ -674,28 +746,49 @@ export struct DirectionsSheet {
       Row({ space: Tokens.spaceM }) {
         this.liveStatusDot(standing.kind, standing.tone)
         Column({ space: Tokens.spaceXxs }) {
-          Row({ space: Tokens.spaceS }) {
+          if (this.env.fontScale >= 1.35) {
             Text(filed.title || tr('agent_untitled'))
-              .fontSize(Tokens.typeBody)
-              .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeBody))
+              .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('secondary'))
+              .maxFontScale(Tokens.typeMaxScale('secondary'))
               .fontWeight(FontWeight.Medium)
               .fontColor(Colors.ink)
-              .maxLines(1)
+              .maxLines(2)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
-              .layoutWeight(1)
-
+              .width('100%')
             if (standing.labelKey) {
               PersonaStatusPill({
                 tone: standing.tone,
                 label: tr(standing.labelKey)
               })
             }
+          } else {
+            Row({ space: Tokens.spaceS }) {
+              Text(filed.title || tr('agent_untitled'))
+                .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('secondary'))
+                .maxFontScale(Tokens.typeMaxScale('secondary'))
+                .fontWeight(FontWeight.Medium)
+                .fontColor(Colors.ink)
+                .maxLines(this.env.fontScale >= 1.25 ? 2 : 1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+                .layoutWeight(1)
+
+              if (standing.labelKey) {
+                PersonaStatusPill({
+                  tone: standing.tone,
+                  label: tr(standing.labelKey)
+                })
+              }
+            }
+            .width('100%')
+            .alignItems(VerticalAlign.Center)
           }
-          .width('100%')
-          .alignItems(VerticalAlign.Center)
 
           Text(tr(filed.source === 'leader' ? 'directions_added_by_leader' : 'directions_added_by_you'))
-            .fontSize(Tokens.typeCaption)
+            .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('caption'))
+            .maxFontScale(Tokens.typeMaxScale('caption'))
             .fontColor(Colors.secondary)
             .maxLines(1)
         }

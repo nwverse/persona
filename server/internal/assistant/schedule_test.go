@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_schedule
+
 package assistant
 
 import (
@@ -7,14 +9,12 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/todo/statestore"
-	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/assistant/schedulebackoff"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -24,18 +24,18 @@ func TestNextRun(t *testing.T) {
 	loc, _ := time.LoadLocation("Asia/Shanghai")
 	weekdays := Task{Repeat: repeatDaily, Time: "09:00", Weekdays: []int{1, 2, 3, 4, 5}, Enabled: true}
 	fri := time.Date(2026, 10, 30, 10, 0, 0, 0, loc) // Friday after the run
-	if got := nextRun(weekdays, fri, loc); !got.Equal(time.Date(2026, 11, 2, 9, 0, 0, 0, loc)) {
+	if got := schedulebackoff.NextDailyRun(weekdays.Time, weekdays.Weekdays, fri, loc); !got.Equal(time.Date(2026, 11, 2, 9, 0, 0, 0, loc)) {
 		t.Fatalf("after Friday 10:00 the next weekday run is Monday 09:00, got %v", got)
 	}
 	before := time.Date(2026, 10, 26, 8, 59, 0, 0, loc)
-	if got := nextRun(weekdays, before, loc); !got.Equal(time.Date(2026, 10, 26, 9, 0, 0, 0, loc)) {
+	if got := schedulebackoff.NextDailyRun(weekdays.Time, weekdays.Weekdays, before, loc); !got.Equal(time.Date(2026, 10, 26, 9, 0, 0, 0, loc)) {
 		t.Fatalf("same day, got %v", got)
 	}
 	every := Task{Repeat: repeatDaily, Time: "21:30"}
-	if got := nextRun(every, time.Date(2026, 10, 31, 22, 0, 0, 0, loc), loc); !got.Equal(time.Date(2026, 11, 1, 21, 30, 0, 0, loc)) {
+	if got := schedulebackoff.NextDailyRun(every.Time, every.Weekdays, time.Date(2026, 10, 31, 22, 0, 0, 0, loc), loc); !got.Equal(time.Date(2026, 11, 1, 21, 30, 0, 0, loc)) {
 		t.Fatalf("every day, got %v", got)
 	}
-	if got := nextRun(Task{Time: "9am"}, before, loc); !got.IsZero() {
+	if got := schedulebackoff.NextDailyRun("9am", nil, before, loc); !got.IsZero() {
 		t.Fatalf("bad time should never run, got %v", got)
 	}
 	at := before.Add(time.Hour)
@@ -63,11 +63,11 @@ func TestNextRunAcrossClockChanges(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			loc := mustZone(t, tc.zone)
-			first := nextRun(daily, tc.after, loc)
+			first := schedulebackoff.NextDailyRun(daily.Time, daily.Weekdays, tc.after, loc)
 			if !first.Equal(tc.first) {
 				t.Fatalf("first run = %v (%v), want %v", first, first.In(loc), tc.first)
 			}
-			if following := nextRun(daily, first, loc); !following.Equal(tc.following) {
+			if following := schedulebackoff.NextDailyRun(daily.Time, daily.Weekdays, first, loc); !following.Equal(tc.following) {
 				t.Fatalf("following run = %v (%v), want %v", following, following.In(loc), tc.following)
 			}
 		})
@@ -115,32 +115,6 @@ func TestRelativeRejectsOverflow(t *testing.T) {
 	if _, err := parseWhen("213504d", time.Now(), time.UTC); err == nil {
 		t.Error("at=213504d is refused, not scheduled about 25 minutes from now")
 	}
-}
-
-// readyHub is a fake hub whose main conversation is ready (the computer "server" with Claude Code on it), so
-// scheduled runs are not skipped for want of one (schedule_ready.go).
-func readyHub() *fakeHub {
-	f := newFakeHub().withMachine()
-	f.doctor = map[string]string{"server": "2.1.308"}
-	return f
-}
-
-func setTasks(s *Service, tasks ...Task) *schedule {
-	sc := s.loadSchedule(context.Background())
-	sc.mu.Lock()
-	sc.tasks = tasks
-	sc.mu.Unlock()
-	return sc
-}
-
-func taskByID(s *Service, id string) (Task, bool) {
-	sc := s.loadSchedule(context.Background())
-	sc.mu.Lock()
-	defer sc.mu.Unlock()
-	if i := sc.indexLocked(id); i >= 0 {
-		return sc.tasks[i], true
-	}
-	return Task{}, false
 }
 
 func TestDueTasksRunOnceAndStaleDailyOnesAreSkipped(t *testing.T) {
@@ -289,7 +263,9 @@ func TestARunReschedulingItselfKeepsOneTask(t *testing.T) {
 
 	copied := "⏰ 30 分钟巡检（你之前安排的跟进）\n\n" + prompt // the run copies its whole message
 	args, _ := json.Marshal(map[string]any{"at": "30m", "prompt": copied, "title": "30 分钟巡检", "new_conversation": true})
-	out, err := h.toolScheduleFollowup(context.Background(), m, "run-1", args)
+	out, err := withConsentApproved(t, h, func() (string, error) {
+		return h.toolScheduleFollowup(context.Background(), m, "run-1", args)
+	})
 	if err != nil || !strings.Contains(out, "every 30 分钟") {
 		t.Fatalf("schedule: %q, %v", out, err)
 	}
@@ -384,7 +360,7 @@ func TestARunOfADeletedTaskDoesNotBringItBack(t *testing.T) {
 func TestARunThatCancelsItsOwnTaskCanScheduleItAgain(t *testing.T) {
 	ctx := context.Background()
 	const title = "Midday check"
-	args, _ := json.Marshal(map[string]any{"cron": "30 12 * * 1-5", "title": title, "prompt": "Look at how today's work is going."})
+	args, _ := json.Marshal(map[string]any{"cron": "30 12 * * 1-5", "title": title, "prompt": "Look at how today's work is going.", "user_requested": true})
 	for _, tc := range []struct {
 		name, by string // by: "app", or the session whose cancel_followup deletes it
 		again    bool
@@ -411,6 +387,9 @@ func TestARunThatCancelsItsOwnTaskCanScheduleItAgain(t *testing.T) {
 			} else if out, err := h.runTool(ctx, "server", tc.by, "cancel_followup", json.RawMessage(`{"id":"fu_1"}`)); err != nil || out != "Cancelled." {
 				t.Fatalf("cancel: %q %v", out, err)
 			}
+			if tc.again {
+				attestScheduleOwnerTurn(t, h, f, "server", "run-1", "每天定时帮我新建或修改这个周期任务")
+			}
 			out, err := h.toolScheduleFollowup(ctx, "server", "run-1", args)
 			if err != nil {
 				t.Fatal(err)
@@ -434,7 +413,8 @@ func TestScheduleFollowupEvery(t *testing.T) {
 	h := newStorelessService(t, newFakeHub())
 	m := "server"
 	setTasks(h)
-	out, err := h.toolScheduleFollowup(context.Background(), m, "s1", json.RawMessage(`{"every":"2h","prompt":"看看部署","title":"部署巡检"}`))
+	attestScheduleOwner(t, h, m, "s1")
+	out, err := h.toolScheduleFollowup(context.Background(), m, "s1", json.RawMessage(`{"every":"2h","prompt":"看看部署","title":"部署巡检","user_requested":true}`))
 	if err != nil || !strings.Contains(out, "every 2 小时") {
 		t.Fatalf("%q, %v", out, err)
 	}
@@ -465,7 +445,8 @@ func TestScheduleFollowupRejectsIntervalOverAWeek(t *testing.T) {
 			t.Fatalf("every=%s saves nothing: %+v", every, tasks)
 		}
 	}
-	if _, err := h.toolScheduleFollowup(context.Background(), "server", "s1", json.RawMessage(`{"every":"7d","prompt":"x"}`)); err != nil {
+	attestScheduleOwner(t, h, "server", "s1")
+	if _, err := h.toolScheduleFollowup(context.Background(), "server", "s1", json.RawMessage(`{"every":"7d","prompt":"x","user_requested":true}`)); err != nil {
 		t.Fatalf("every 7 days is the longest allowed: %v", err)
 	}
 	tasks := h.tasksView(context.Background(), nil)
@@ -622,7 +603,8 @@ func TestScheduleRoutineTool(t *testing.T) {
 	f := newFakeHub()
 	f.settings = &Settings{Timezone: "Asia/Shanghai"}
 	h := newStorelessService(t, f)
-	out, err := h.toolScheduleRoutine(context.Background(), "", "", json.RawMessage(`{"title":"周报","prompt":"起草周报","time":"17:00","weekdays":[5]}`))
+	attestScheduleOwnerTurn(t, h, f, "server", "s1", "每天定时帮我新建或修改这个周期任务")
+	out, err := h.toolScheduleRoutine(context.Background(), "server", "s1", json.RawMessage(`{"title":"周报","prompt":"起草周报","time":"17:00","weekdays":[5],"user_requested":true}`))
 	if err != nil || !strings.Contains(out, "周五 17:00") {
 		t.Fatalf("create: %q, %v", out, err)
 	}
@@ -631,7 +613,7 @@ func TestScheduleRoutineTool(t *testing.T) {
 	if r.CreatedBy != "assistant" || !r.Enabled || r.Title != "周报" || r.Repeat != repeatDaily {
 		t.Fatalf("routine %+v", r)
 	}
-	if _, err := h.toolScheduleRoutine(context.Background(), "", "", json.RawMessage(`{"id":"`+r.ID+`","enabled":false,"weekdays":[1,2,3,4,5,6,7]}`)); err != nil {
+	if _, err := h.toolScheduleRoutine(context.Background(), "server", "s1", json.RawMessage(`{"id":"`+r.ID+`","enabled":false,"weekdays":[1,2,3,4,5,6,7],"user_requested":true}`)); err != nil {
 		t.Fatal(err)
 	}
 	if r2 := sc.tasks[len(sc.tasks)-1]; r2.Enabled || r2.Weekdays != nil || r2.Prompt != "起草周报" {
@@ -679,46 +661,6 @@ func TestStripScheduleHeader(t *testing.T) {
 	}
 	if got := stripScheduleHeader("⏰ 提醒我喝水"); got != "⏰ 提醒我喝水" {
 		t.Fatalf("a prompt of the user's own is kept: %q", got)
-	}
-}
-
-func scheduleStore(t *testing.T) *db.DB {
-	t.Helper()
-	url := os.Getenv("PERSONA_TEST_DATABASE_URL")
-	if url == "" {
-		t.Skip("PERSONA_TEST_DATABASE_URL not set (scripts/test/test-server.sh runs this on the hub machine)")
-	}
-	database, err := db.Open(context.Background(), url, db.ManagerSet)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(database.Close)
-	database.UseTodoState(statestore.Machine{}) // tests write to-dos and ledgers through it directly
-	// The process shares one database (dbtest.Main), so also forget the settings an earlier test saved: a main
-	// conversation left there reroutes this test's schedule notices (scheduleFailureTarget) away from the owner push.
-	for _, k := range []string{tasksKey, routinesKey, followupsKey, runsKey, settingsKey} {
-		if err := database.PutSetting(context.Background(), k, nil); err != nil {
-			t.Fatal(err)
-		}
-	}
-	return database
-}
-
-func waitRuns(t *testing.T, s *Service, n int) []ScheduleRun {
-	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		sc := s.loadSchedule(context.Background())
-		sc.mu.Lock()
-		runs := append([]ScheduleRun(nil), sc.runs...)
-		sc.mu.Unlock()
-		if len(runs) >= n {
-			return runs
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("timed out waiting for %d runs, have %+v", n, runs)
-		}
-		time.Sleep(10 * time.Millisecond)
 	}
 }
 
@@ -885,24 +827,6 @@ func (s *flakyScheduleStore) failReads(fail bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.failRead, s.puts = fail, 0
-}
-
-// writes is how many writes there were since failReads.
-func (s *flakyScheduleStore) writes() int {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.puts
-}
-
-// stored is what is stored now, as text.
-func (s *flakyScheduleStore) stored() map[string]string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	out := make(map[string]string, len(s.data))
-	for k, v := range s.data {
-		out[k] = string(v)
-	}
-	return out
 }
 
 // A failed read used to mark the schedule loaded with the two default routines, and the next save wrote them over
@@ -1136,7 +1060,7 @@ func TestTaskArmedDuringItsMinuteRunsToday(t *testing.T) {
 	if a.ArmedAt.IsZero() || !a.ArmedAt.Before(now.Truncate(time.Minute)) {
 		t.Fatalf("armed from the start of the minute: %v (now %v)", a.ArmedAt, now)
 	}
-	if next := nextRun(a, a.ArmedAt, time.Local); next.After(now) {
+	if next := schedulebackoff.NextDailyRun(a.Time, a.Weekdays, a.ArmedAt, time.Local); next.After(now) {
 		t.Fatalf("switched on during its minute, its run is due now, not %v", next)
 	}
 }

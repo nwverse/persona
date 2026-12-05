@@ -98,3 +98,29 @@ test("hubRoute preserves query strings, parseDeepLink handles slash/query open f
   assert.equal(inHub(subpathHub, "https://user@hub.example/persona/settings"), false);
   assert.equal(allowHubPermission(rootHub, "media", true, "https://user:pw@hub.example/settings"), false);
 });
+
+test("parseHubAddress supports schemeless host:port, inHub matches slashless subpath roots, and parseDeepLink rejects control chars and invalid segments", () => {
+  assert.equal(parseHubAddress("localhost:18660").url.href, "https://localhost:18660/");
+  assert.equal(parseHubAddress("hub.example.com:8443/persona").url.href, "https://hub.example.com:8443/persona/");
+  assert.throws(() => parseHubAddress("mailto:ops@example.com"));
+
+  const subpathHub = parseHubAddress("https://hub.example/persona");
+  assert.equal(inHub(subpathHub, "https://hub.example/persona"), true);
+  assert.equal(inHub(subpathHub, "https://hub.example/persona?tab=1"), true);
+  assert.equal(allowHubPermission(subpathHub, "media", true, "https://hub.example/persona"), true);
+  assert.equal(inHub(subpathHub, "https://hub.example/persona-other"), false);
+
+  for (const bad of [
+    "persona://pair?token=abc\ndef",
+    "  persona://open/persona  ",
+    "persona://link",
+    "persona://pair",
+    "persona://pair?token=abc#frag",
+    "persona://link/extra?url=https%3A%2F%2Fhub.example",
+    "persona://open?machine=%20%20&session=0b5c7e2a",
+    "persona://open?machine=mac%2F1&session=0b5c7e2a",
+  ]) {
+    assert.equal(parseDeepLink(bad), undefined, bad);
+  }
+});
+

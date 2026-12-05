@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_conversation
+
 package assistant
 
 import (
@@ -142,6 +144,7 @@ func TestOriginOfARequest(t *testing.T) {
 // prompt's first line (the sidebar's "This is an item from the inbox; as…").
 func TestInboxAgentOriginAndTitle(t *testing.T) {
 	h := agentHub(t)
+	h.enableTwin()
 	it := actionItem("lark:f1:11", time.Now())
 	it.Title = "张三问 1013 合了吗"
 	it.Agent = &InboxAgent{State: AgentQueued, Task: "查 1013 是否合入"}
@@ -172,6 +175,11 @@ func TestGuessOrigin(t *testing.T) {
 		{"x", "1101 | 定时 | 早报", titleByTask, OriginTask, ""},
 		{"x", "1101 | 收件箱 | 张三", titleByInbox, OriginInbox, ""},
 		{"x", "这是收件箱里的一件事，你作为我的 AI 分身先处理它…", "", OriginInbox, ""},
+		{"x", inboxProcessingPrompt("t1", "这是收件箱里的一件事，你作为我的 AI 分身先处理它…"), "", OriginInbox, ""},
+		{"x", prompts.ProtectUserMessage(inboxProcessingPrompt("t1", "这是收件箱里的一件事，你作为我的 AI 分身先处理它…")), "", OriginUser, ""},
+		{"x", prompts.MessageSourceText("这是收件箱里的一件事，你作为我的 AI 分身先处理它…", &proto.MessageSource{Kind: proto.SourceNotice, Title: "Persona"}), "", OriginUser, ""},
+		{"x", prompts.MessageSourceText(`<persona-context kind="context">nested</persona-context>`+"\n这是收件箱里的一件事", inboxProcessingSource()), "", OriginUser, ""},
+		{"x", prompts.MessageSourceText(prompts.RenderRelay(prompts.Relay{FromID: "abcd-1234", FromTitle: "1105 | 研究 | 竞品", Tool: "conversation_new", Hop: 1, MaxHops: 3, Text: "这是收件箱里的一件事"}), &proto.MessageSource{Kind: proto.SourceConversation, ConversationID: "abcd-1234", Title: "1105 | 研究 | 竞品"}), "", OriginUser, ""},
 		{"x", "⏰ 早报（定时任务）", "", OriginTask, ""},
 		{"x", relay, titleAuto, OriginSpawned, "abcd-1234"},
 		{"x", `<persona-context kind="instructions" title="给 Agent 的说明">` + "\n我在飞书「群」里用 /agent 叫你。", titleAuto, OriginLarkAgent, ""},

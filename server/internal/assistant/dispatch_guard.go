@@ -219,6 +219,7 @@ func (s *Service) ToolsFor(ctx context.Context, machine, session string) []proto
 	}
 	tools := append(s.Tools(ctx), s.healthTools(ctx, machine, session)...)
 	tools = append(tools, s.externalSourceTools(ctx, machine, session)...)
+	tools = append(tools, s.externalWatchTools(ctx, machine, session)...)
 	return visibility.Filter(append(s.guardTools(ctx, machine, session, tools), s.spaceTools(ctx, machine, session)...), compat.MCPToolIdentity)
 }
 
@@ -525,7 +526,7 @@ func (s *Service) dispatchGuardRoutes() {
 			apierr.Write(w, http.StatusInternalServerError, i18n.Err("assistant-dispatch_guard.save_failed"))
 			return
 		}
-		s.mcpChanges.notify() // existing sessions must not keep a list made before this policy change
+		s.mcpChanges.Notify() // existing sessions must not keep a list made before this policy change
 		if guard.Targets == nil {
 			guard.Targets = []DispatchGuardTarget{}
 		}

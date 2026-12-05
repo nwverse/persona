@@ -1,4 +1,5 @@
 import { test as base, expect, type Page } from "@playwright/test";
+import type { Todo } from "../../../src/lib/todos";
 
 export const AT = "2026-11-28T08:00:00Z";
 export const MACHINE = { id: "demo", name: "Demo Mac", online: true, os: "darwin", host: "herdr" } as const;
@@ -90,6 +91,7 @@ export interface OpenAppOptions {
   reducedMotion?: "reduce" | "no-preference";
   path?: string;
   inboxItems?: MockInboxItem[];
+  todos?: Todo[];
 }
 
 export type OpenAppFn = (options?: OpenAppOptions) => Promise<Page>;
@@ -112,6 +114,7 @@ export const test = base.extend<{ openApp: OpenAppFn }>({
         reducedMotion = "reduce",
         path = "/",
         inboxItems = DEFAULT_INBOX_ITEMS,
+        todos = [],
       } = options;
 
       if (viewport) await page.setViewportSize(viewport);
@@ -162,6 +165,16 @@ export const test = base.extend<{ openApp: OpenAppFn }>({
         if (/\/file(?:\/|$)/.test(apiPath)) {
           return route.fulfill({ status: 200, contentType: "image/png", body: PNG_1X1 });
         }
+        if (route.request().method() === "PATCH" && apiPath.startsWith("/todos/")) {
+          const id = decodeURIComponent(apiPath.slice("/todos/".length));
+          const index = todos.findIndex((todo) => todo.id === id);
+          const patch = route.request().postDataJSON() as { done?: boolean };
+          if (index >= 0 && typeof patch.done === "boolean") {
+            const updated = { ...todos[index], done_at: patch.done ? AT : null };
+            todos[index] = updated;
+            return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ todo: updated }) });
+          }
+        }
         if (route.request().method() !== "GET") {
           return route.fulfill({ status: 200, contentType: "application/json", body: "{}" });
         }
@@ -174,13 +187,26 @@ export const test = base.extend<{ openApp: OpenAppFn }>({
         } else if (apiPath.endsWith("/feed")) {
           data = { items: [], plans: {}, task_cards: [] };
         } else if (apiPath === "/todos") {
-          data = { todos: [] };
+          data = { todos };
         } else if (apiPath === "/extensions/ui") {
           data = { slots: [] };
         } else if (apiPath === "/extensions") {
           data = { extensions: [] };
         } else if (apiPath === "/managers") {
           data = { managers: [] };
+        } else if (apiPath === `/machines/${MACHINE.id}/claude-dirs`) {
+          // Settings draws Claude's config directories; the hub always answers arrays here (devices/claudedirs.go)
+          data = { dirs: [], blocked: [], home: "/demo", live: false };
+        } else if (apiPath.startsWith("/model-config/purposes/")) {
+          // a model purpose's row (Settings › Translation and others): a purpose with no model configured
+          const id = decodeURIComponent(apiPath.slice("/model-config/purposes/".length));
+          data = { purpose: { id, name: id, group: "assistant", kind: "api" }, providers: [] };
+        } else if (apiPath === "/weekly-review/settings") {
+          // Settings draws the weekly review's row; these are the module's defaults (weekly-review/settings.go)
+          data = {
+            enabled: false, weekday: 5, time: "17:00", call: "ring",
+            sources: { todos: true, assistant: true, conversations: true, agents: true, chats: true, knowledge: true },
+          };
         } else if (apiPath === "/mail/accounts") {
           data = { accounts: [{ id: "acc1", email: "me@example.com" }] };
         } else if (apiPath.startsWith("/inbox/done/days")) {
@@ -245,7 +271,7 @@ export const test = base.extend<{ openApp: OpenAppFn }>({
 });
 
 export async function openSplitPanelAgent(page: Page): Promise<void> {
-  const inProgress = page.locator('[data-tray-entry="running"]').or(page.getByRole("button", { name: /In progress/ })).first();
+  const inProgress = page.locator('[data-tray-entry="running"]').or(page.getByRole("button", { name: /^Progress/ })).first();
   await inProgress.waitFor({ state: "visible" });
   if ((await inProgress.getAttribute("aria-expanded")) !== "true") {
     await inProgress.click();

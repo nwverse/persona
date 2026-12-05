@@ -102,6 +102,10 @@ export function ScreenView({ target }: { target: ScreenTarget }) {
   // What the hub says first: why there would be nothing to connect to.
   useEffect(() => {
     let gone = false;
+    // Another computer: nothing of the last one's desktop or port carries over before its own check answers.
+    setGo(false);
+    setDesktop(false);
+    port.current = DEFAULT_VNC_PORT;
     (async () => {
       if (!target.token) return setPhase({ kind: "blocked", why: t("screen-share-screenview.sign_in_first") });
       try {
@@ -153,6 +157,8 @@ export function ScreenView({ target }: { target: ScreenTarget }) {
     // closes it when it disconnects.
     // A Mac that offers video gets a pair on its RFB connection: the video channel binds to this one once it signs in.
     const pair = hasVideoRef.current && !desktopRef.current ? newPair() : undefined;
+    // A Linux desktop's sign-in goes only to that computer and is never kept (desktop_signin_hint, #18142): no keychain.
+    const keep = canKeep && !desktopRef.current;
     const socket = new WebSocket(screenSocket(window.location, target.mid, target.token, port.current) + (pair ? `&pair=${pair}` : ""));
     let r: RFB;
     try {
@@ -206,7 +212,7 @@ export function ScreenView({ target }: { target: ScreenTarget }) {
       const c = sent.current;
       sent.current = null;
       // What worked goes to the app's keychain when "Remember" was on; off, what it kept goes.
-      if (c && canKeep && !c.saved) toApp(c.remember ? { credentials: "worked", account: c.account, password: c.password } : { credentials: "forget" });
+      if (c && keep && !c.saved) toApp(c.remember ? { credentials: "worked", account: c.account, password: c.password } : { credentials: "forget" });
     });
     r.addEventListener("credentialsrequired", (e) => {
       waiting.current = true;
@@ -215,7 +221,7 @@ export function ScreenView({ target }: { target: ScreenTarget }) {
       const q = queued.current;
       queued.current = null;
       if (q) return send(q);
-      if (canKeep && !askedApp) {
+      if (keep && !askedApp) {
         // The app answers with what it kept (personaScreen.signIn), or null for the form; the form if it says nothing.
         askedApp = true;
         appSilent = setTimeout(showForm, 1500);
@@ -454,6 +460,22 @@ export function ScreenView({ target }: { target: ScreenTarget }) {
           r.viewOnly = !controlRef.current;
         }, 800);
       },
+      // Keys from an app whose own keyboard cannot reach the page (the headset's Type bar and chord buttons, #21529):
+      // keysyms only, and only while the user has taken control. An older page lacks these, which tells the app so.
+      focus: () => rfb.current?.focus(),
+      sendKeys: (keysyms: number[]) => {
+        const r = rfb.current;
+        if (!r || !controlRef.current) return;
+        for (const k of keysyms) r.sendKey(k, null);
+      },
+      // A chord: the modifiers down in order, the key, then the modifiers up in reverse order.
+      pressKey: (keysym: number, modifiers: number[]) => {
+        const r = rfb.current;
+        if (!r || !controlRef.current) return;
+        for (const m of modifiers) r.sendKey(m, null, true);
+        r.sendKey(keysym, null);
+        for (const m of [...modifiers].reverse()) r.sendKey(m, null, false);
+      },
       // The app's answer to { credentials: "wanted" }: the Mac's sign-in it kept, or null (the form).
       signIn: (kept: { account?: string; password?: string } | null) => {
         if (kept?.account && kept.password) {
@@ -470,7 +492,7 @@ export function ScreenView({ target }: { target: ScreenTarget }) {
   const signIn = useCallback(
     (e: React.FormEvent) => {
       e.preventDefault();
-      const c: Credentials = { account: asksAccount ? account.trim() : "", password, remember: canKeep && remember, saved: false };
+      const c: Credentials = { account: asksAccount ? account.trim() : "", password, remember: canKeep && !desktop && remember, saved: false };
       setPassword("");
       setPhase({ kind: "connecting" });
       if (rfb.current && waiting.current) {
@@ -483,7 +505,7 @@ export function ScreenView({ target }: { target: ScreenTarget }) {
       queued.current = c;
       setAttempt((n) => n + 1);
     },
-    [account, asksAccount, password, canKeep, remember],
+    [account, asksAccount, password, canKeep, desktop, remember],
   );
 
   const reconnect = () => {
@@ -496,14 +518,16 @@ export function ScreenView({ target }: { target: ScreenTarget }) {
     <div className={cx("flex h-dvh flex-col text-ink", target.embedded ? "bg-transparent" : "bg-canvas")}>
       {!target.embedded && (
       <header className="flex h-11 shrink-0 items-center gap-2 border-b border-line bg-surface px-3">
-        {!target.embedded && (
+        {/* in a chat's side panel the panel's header names the computer and closes it: the state alone here */}
+        {!target.embedded && !target.panel && (
           <a href={`${BASE}/machines/${encodeURIComponent(target.mid)}`} className="whitespace-nowrap rounded-control px-2 py-1 text-[12.5px] text-ink-2 hover:bg-hover hover:text-ink">
             {t("screen-share-screenview.back")}
           </a>
         )}
         <p className="min-w-0 flex-1 truncate text-[13px] font-medium">
-          {t("screen-share-screenview.title", { name })}
-          <span className="ml-2 text-[11.5px] font-normal text-ink-3">{live ? (control ? t("screen-share-screenview.in_control") : t("screen-share-screenview.view_only")) : phaseLabel(phase)}</span>
+          {!target.panel && t("screen-share-screenview.title", { name })}
+          {/* live in a panel, the View only / Take control switch beside says the mode: no word for it twice */}
+          {!(target.panel && live) && <span className={cx("text-[11.5px] font-normal text-ink-3", !target.panel && "ml-2")}>{live ? (control ? t("screen-share-screenview.in_control") : t("screen-share-screenview.view_only")) : phaseLabel(phase)}</span>}
         </p>
         {offering && DisplayMenu && <DisplayMenu offered={offered} shown={shown?.id ?? null} onChoose={choose} onOpen={reask} />}
         {live && !target.embedded && playable && ScreenMenu && (
@@ -616,7 +640,7 @@ export function ScreenView({ target }: { target: ScreenTarget }) {
                   autoComplete="current-password"
                   className="h-9 rounded-control bg-field px-3 text-[13px] outline-none focus:ring-2 focus:ring-accent/40"
                 />
-                {canKeep && (
+                {canKeep && !desktop && (
                   <label className="flex items-center gap-2 whitespace-nowrap text-[12.5px] text-ink-2">
                     <input type="checkbox" checked={remember} onChange={(e) => setRemember(e.target.checked)} className="size-3.5 shrink-0 accent-[var(--accent)]" />
                     {keepLabel(target.keep)}

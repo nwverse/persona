@@ -87,6 +87,22 @@ func TestConnectorConfirmAlways(t *testing.T) {
 	}
 }
 
+// write_policies are optional promises about exact write actions, kept as written; one for an action that sends or
+// touches credentials is refused (TestParseRefuses).
+func TestConnectorWritePolicies(t *testing.T) {
+	m, err := Parse(with(t, func(m map[string]any) {
+		c := m["contributes"].(map[string]any)["connectors"].([]any)[0].(map[string]any)
+		c["write_policies"] = []any{map[string]any{"action": "examplenotes_rule_upsert", "reversible": true, "resource_arg": "book", "ledger": "rulebook"}}
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := m.Connectors()[0].WritePolicies
+	if len(got) != 1 || got[0].Action != "examplenotes_rule_upsert" || !got[0].Reversible || got[0].ResourceArg != "book" || got[0].Ledger != "rulebook" {
+		t.Fatalf("%+v", got)
+	}
+}
+
 func manifestEntryListForValidation(secret string) map[string]any {
 	return map[string]any{
 		"type": "array", "maxItems": 2,
@@ -134,6 +150,26 @@ func TestParseRefuses(t *testing.T) {
 		},
 		"confirm_always pattern": func(m map[string]any) {
 			m["contributes"] = map[string]any{"connectors": []any{map[string]any{"id": "ex", "name": "x", "capabilities": []any{"status"}, "confirm_always": []any{"ex_[send"}}}}
+		},
+		"write policy for a send": func(m map[string]any) {
+			m["contributes"] = map[string]any{"connectors": []any{map[string]any{"id": "ex", "name": "x", "capabilities": []any{"actions"},
+				"write_policies": []any{map[string]any{"action": "ex_message_send", "reversible": true}}}}}
+		},
+		"write policy for credentials": func(m map[string]any) {
+			m["contributes"] = map[string]any{"connectors": []any{map[string]any{"id": "ex", "name": "x", "capabilities": []any{"actions"},
+				"write_policies": []any{map[string]any{"action": "ex_token_update", "reversible": true}}}}}
+		},
+		"write policy pattern": func(m map[string]any) {
+			m["contributes"] = map[string]any{"connectors": []any{map[string]any{"id": "ex", "name": "x", "capabilities": []any{"actions"},
+				"write_policies": []any{map[string]any{"action": "ex_*"}}}}}
+		},
+		"write policy unknown field": func(m map[string]any) {
+			m["contributes"] = map[string]any{"connectors": []any{map[string]any{"id": "ex", "name": "x", "capabilities": []any{"actions"},
+				"write_policies": []any{map[string]any{"action": "ex_note_add", "scope": "all"}}}}}
+		},
+		"ledger without resource": func(m map[string]any) {
+			m["contributes"] = map[string]any{"connectors": []any{map[string]any{"id": "ex", "name": "x", "capabilities": []any{"actions"},
+				"write_policies": []any{map[string]any{"action": "ex_rule_upsert", "reversible": true, "ledger": "rulebook"}}}}}
 		},
 		"confirm_always empty": func(m map[string]any) {
 			m["contributes"] = map[string]any{"connectors": []any{map[string]any{"id": "ex", "name": "x", "capabilities": []any{"status"}, "confirm_always": []any{""}}}}

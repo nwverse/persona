@@ -1,15 +1,73 @@
+//go:build !assistant_shard || assistant_approvals_asks
+
 package assistant
 
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
+
+func TestApprovalResultRelayMarkerLeavesJournalBodyAndIdentityIntact(t *testing.T) {
+	const id = "ix_test"
+	const summary = "Example command argument: opaque fixture value"
+	const detail = "The owner declined the operation."
+	for _, tc := range []struct{ kind, status, body, wantState string }{
+		{proto.IxPermission, "denied", approvalResultTextWithSummary(id, "denied", summary, detail), "approval_denied"},
+		{proto.IxPermission, "cancelled", approvalResultTextWithSummary(id, "cancelled", summary, detail), "approval_cancelled"},
+		{proto.IxPermission, "cancelled", approvalResultTextWithSummary(id, "cancelled", summary, approvalRestartCancelledText), "approval_invalidated"},
+		{proto.IxPermission, "expired", approvalResultTextWithSummary(id, "expired", summary, detail), "approval_expired"},
+		{proto.IxQuestion, "cancelled", questionInvalidationResultText(id, summary), "approval_question_invalidated"},
+	} {
+		t.Run(tc.wantState, func(t *testing.T) {
+			entry := approvalJournalEntry{ID: id, Kind: tc.kind, Status: tc.status, Summary: summary, Result: tc.body}
+			old := relayMsg{From: approvalResultFrom + id, Tool: askAnswerTool, Text: entry.Result}
+			marked := old
+			marked.ApprovalResultMarker = entry.resultMarker()
+			if marked.ApprovalResultMarker == "" || strings.Contains(marked.ApprovalResultMarker, summary) {
+				t.Fatalf("invalid display metadata: %q", marked.ApprovalResultMarker)
+			}
+			if relayMsgID("s1", marked) != relayMsgID("s1", old) {
+				t.Fatal("markup changed the delivery identity")
+			}
+			text := relayDeliveryText(marked)
+			in := prompts.ParseInjected(text)
+			if in == nil || in.State != tc.wantState || in.Detail != tc.body || prompts.ApprovalResultBody(text) != tc.body {
+				t.Fatalf("relayed result %q parsed as %+v", text, in)
+			}
+			if tc.kind == proto.IxPermission {
+				_, _, recovered, _ := recoveredApprovalOutcome(entry)
+				if recovered != detail && recovered != approvalRestartCancelledText {
+					t.Fatalf("recovered body contains a second result prefix: %q", recovered)
+				}
+			}
+		})
+	}
+}
+
+func TestApprovalRelayMatchesLegacyAndMarkedTranscript(t *testing.T) {
+	s, f := newQuietService(t)
+	msg := relayMsg{From: approvalResultFrom + "ix_test", Tool: askAnswerTool, Text: approvalResultText("ix_test", "denied", "Nothing ran.")}
+	marked := msg
+	marked.ApprovalResultMarker = prompts.ApprovalResultMarker("ix_test", "denied", "approval", "")
+	for _, pending := range []relayMsg{msg, marked} {
+		for _, recorded := range []relayMsg{msg, marked} {
+			f.mu.Lock()
+			f.items = []proto.Item{{Role: "user", Kind: proto.KindText, Text: relayDeliveryText(recorded)}}
+			f.mu.Unlock()
+			if arrived, err := s.relayArrived("server", "conv1", pending); !arrived || err != nil {
+				t.Fatalf("delivery not detected across marker versions: %v, %v", arrived, err)
+			}
+		}
+	}
+}
 
 func storedApprovalJournal(t *testing.T, ft *fleetTest) []approvalJournalEntry {
 	t.Helper()

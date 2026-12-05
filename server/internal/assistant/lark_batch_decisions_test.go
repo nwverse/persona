@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_channels_ext
+
 package assistant
 
 import (
@@ -19,62 +21,6 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// newLarkBatchDecisionEnv creates an in-memory Service (no Postgres required) with n supervised
-// tasks, each linked to its own active agent, for fast -race testing of Feishu batch decision cards.
-func newLarkBatchDecisionEnv(t *testing.T, n int) (*Service, *fakeHub, []Todo) {
-	t.Helper()
-	s, f := newQuietServiceOn(t, nil)
-	s.superviseTimes = superviseTimings{gather: time.Hour, every: time.Hour, urgent: time.Hour}
-	f.judge = `{"verdict":"done","reason":"The example change is reviewed."}`
-
-	for start := 0; start < n; start += 8 {
-		end := min(start+8, n)
-		tasks := make([]map[string]any, 0, end-start)
-		for i := start; i < end; i++ {
-			tasks = append(tasks, map[string]any{
-				"title":          fmt.Sprintf("Task %d", i+1),
-				"prompt":         fmt.Sprintf("Implement task %d and add tests.", i+1),
-				"machine":        "box",
-				"cwd":            fmt.Sprintf("/code/app-%d", i+1),
-				"readonly":       true,
-				"why":            "The example project is on this computer.",
-				"done_when":      []string{"Tests pass"},
-				"expect_minutes": 30,
-			})
-		}
-		args, err := json.Marshal(map[string]any{"tasks": tasks})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := s.toolTaskPlan(context.Background(), "conv1", args); err != nil {
-			t.Fatal(err)
-		}
-	}
-	waitFor(t, "all task agent links", func() bool {
-		s.todos.mu.RLock()
-		defer s.todos.mu.RUnlock()
-		linked := 0
-		for _, td := range s.todos.todos {
-			if len(td.Agents) == 1 {
-				linked++
-			}
-		}
-		return linked == n
-	})
-	var todos []Todo
-	s.todos.mu.RLock()
-	for _, td := range s.todos.todos {
-		if len(td.Agents) == 1 {
-			todos = append(todos, *td)
-		}
-	}
-	s.todos.mu.RUnlock()
-	if len(todos) != n {
-		t.Fatalf("got %d linked todos, want %d", len(todos), n)
-	}
-	return s, f, todos
-}
-
 // extractBatchButtons parses a rendered CardKit 2.0 JSON string and returns all "batch_decide"
 // callback buttons (their value maps and confirm dialog maps) along with any collapsible panels.
 type parsedBatchButton struct {
@@ -84,18 +30,56 @@ type parsedBatchButton struct {
 }
 
 type parsedCollapsible struct {
-	title    string
-	expanded bool
-	markdown string
+	title        string
+	expanded     bool
+	markdown     string
+	borderColor  string
+	borderRadius string
+	padding      string
+	iconTag      string
+	iconToken    string
+	iconPosition string
+}
+
+func assertStyledBatchPanel(t *testing.T, p parsedCollapsible) {
+	t.Helper()
+	if p.expanded {
+		t.Errorf("batch collapsible panel must default to expanded=false")
+	}
+	if p.borderColor != "grey" || p.borderRadius != "6px" {
+		t.Errorf("batch collapsible panel border = (%q, %q), want (grey, 6px)", p.borderColor, p.borderRadius)
+	}
+	if p.padding == "" {
+		t.Errorf("batch collapsible panel missing padding")
+	}
+	if p.iconTag != "standard_icon" || p.iconToken != "down-small-ccm_outlined" {
+		t.Errorf("batch collapsible panel icon = (%q, %q), want (standard_icon, down-small-ccm_outlined)", p.iconTag, p.iconToken)
+	}
+	if p.iconPosition != "right" {
+		t.Errorf("batch collapsible panel icon_position = %q, want right", p.iconPosition)
+	}
 }
 
 func inspectBatchCardJSON(t *testing.T, raw string) (card renderedCard, buttons []parsedBatchButton, panels []parsedCollapsible, allMarkdown string) {
 	t.Helper()
+	if err := botcard.ValidateOverflowActions(raw); err != nil {
+		t.Fatalf("batch card violated overflow invariant: %v\n%s", err, raw)
+	}
 	if err := json.Unmarshal([]byte(raw), &card); err != nil {
 		t.Fatalf("unmarshal CardKit JSON: %v\n%s", err, raw)
 	}
 	if card.Schema != "2.0" || card.Header == nil {
 		t.Fatalf("unexpected card schema/header: %+v", card)
+	}
+	var root map[string]any
+	if err := json.Unmarshal([]byte(raw), &root); err == nil {
+		if body, ok := root["body"].(map[string]any); ok {
+			if bodyEls, ok := body["elements"].([]any); ok {
+				if total := countFeishuCardComponents(bodyEls); total > 200 {
+					t.Fatalf("batch card component count = %d, exceeds Feishu limit 200", total)
+				}
+			}
+		}
 	}
 	var mdParts []string
 	var walk func(els []map[string]any)
@@ -137,6 +121,14 @@ func inspectBatchCardJSON(t *testing.T, raw string) (card renderedCard, buttons 
 				hdr, _ := el["header"].(map[string]any)
 				hdrTitle, _ := hdr["title"].(map[string]any)
 				title, _ := hdrTitle["content"].(string)
+				hdrIcon, _ := hdr["icon"].(map[string]any)
+				iconTag, _ := hdrIcon["tag"].(string)
+				iconToken, _ := hdrIcon["token"].(string)
+				iconPos, _ := hdr["icon_position"].(string)
+				border, _ := el["border"].(map[string]any)
+				borderColor, _ := border["color"].(string)
+				borderRadius, _ := border["corner_radius"].(string)
+				padding, _ := el["padding"].(string)
 				var pmd []string
 				if sub, ok := el["elements"].([]any); ok {
 					for _, subEl := range anySliceToMaps(sub) {
@@ -148,9 +140,15 @@ func inspectBatchCardJSON(t *testing.T, raw string) (card renderedCard, buttons 
 					}
 				}
 				panels = append(panels, parsedCollapsible{
-					title:    title,
-					expanded: exp,
-					markdown: strings.Join(pmd, "\n"),
+					title:        title,
+					expanded:     exp,
+					markdown:     strings.Join(pmd, "\n"),
+					borderColor:  borderColor,
+					borderRadius: borderRadius,
+					padding:      padding,
+					iconTag:      iconTag,
+					iconToken:    iconToken,
+					iconPosition: iconPos,
 				})
 			}
 		}
@@ -180,26 +178,6 @@ func decodeButtonItems(t *testing.T, btn parsedBatchButton) ([]batchDecisionItem
 		t.Fatalf("unmarshal button items: %v\nraw=%s", err, raw)
 	}
 	return items, raw
-}
-
-func pressBatchCard(t *testing.T, s *Service, val map[string]any, messageID string) *botcard.CardResponse {
-	t.Helper()
-	var a botcard.CardAction
-	a.Operator.OpenID = "ou_owner"
-	a.Action.Value = val
-	a.Context.MessageID = messageID
-	raw, err := json.Marshal(a)
-	if err != nil {
-		t.Fatal(err)
-	}
-	resp, err := s.FeishuAction(context.Background(), FeishuAction{Event: raw})
-	if err != nil {
-		t.Fatalf("FeishuAction: %v", err)
-	}
-	if resp == nil {
-		t.Fatal("FeishuAction returned nil response")
-	}
-	return resp
 }
 
 func wireFakeFeishuForBatch(f *fakeHub, locale i18n.Lang, publicURL string) func() []map[string]any {
@@ -448,13 +426,11 @@ func TestLarkBatchDecisionGroupingAndSafetyIsolation(t *testing.T) {
 		}
 	}
 
-	// Verify collapsed panel exists and defaults to expanded=false.
+	// Verify collapsed panel exists, defaults to expanded=false, and carries grey border + expand chevron.
 	if len(panels) != 1 {
 		t.Fatalf("got %d collapsible panels, want 1", len(panels))
 	}
-	if panels[0].expanded {
-		t.Fatalf("collapsible panel must default to expanded=false")
-	}
+	assertStyledBatchPanel(t, panels[0])
 	// Inline individual-review list is capped at batchIndividualInlineMax (5), with the 6th folded into the collapsible panel.
 	if !strings.Contains(allMD, "team/service-alpha !42") {
 		t.Errorf("card markdown missing human-readable shared MR heading:\n%s", allMD)
@@ -854,6 +830,7 @@ func TestLarkBatchDecisionPayloadCapAndPagination(t *testing.T) {
 	if len(panels) != 1 || panels[0].expanded {
 		t.Fatalf("expected 1 collapsed overflow detail panel, got %+v", panels)
 	}
+	assertStyledBatchPanel(t, panels[0])
 
 	// Confirm the first 8 items -> redrawn card exposes a fresh button for the remaining 2!
 	resp := pressBatchCard(t, s, buttons[0].value, "om_batch_cap")
@@ -1384,6 +1361,7 @@ func TestLarkBatchDecisionCollapsiblePreservesValidTagsAndMarkdown(t *testing.T)
 	if len(panels) != 1 {
 		t.Fatalf("expected 1 collapsible panel, got %d", len(panels))
 	}
+	assertStyledBatchPanel(t, panels[0])
 	if !strings.Contains(panels[0].markdown, sec1) || strings.Contains(panels[0].markdown, "Task B") {
 		t.Fatalf("expected sec1 intact and sec2 dropped whole:\n%s", panels[0].markdown)
 	}

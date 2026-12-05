@@ -9,8 +9,10 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/cliport"
@@ -21,6 +23,7 @@ import (
 	"github.com/nwverse/persona/server/internal/imessagewire"
 	"github.com/nwverse/persona/server/internal/mailwire"
 	"github.com/nwverse/persona/server/internal/netproxy"
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -33,6 +36,26 @@ import (
 // to the connector first. A connector may share a prefix with the hub's tools ("lark") as long as it does not offer
 // them; the hub's own then move to it (docs/plans/plan-connectors.md M4).
 func (h *Manager) addConnector(c connector.Connector) error {
+	if err := h.checkConnectorTools(c); err != nil {
+		return err
+	}
+	return h.connectors.Add(c)
+}
+
+// replaceConnector registers c by atomically replacing the connector already holding its id. It is the hand-off
+// path for a reserved id whose previous provider is the compiled-in module (the imessage module Remote -> the
+// official package's proc.Conn, #16271 T16271-5 follow-up): the hub-tool shadow check and the registry swap both
+// complete before the incumbent is dropped, so a refused replacement leaves the previous connector serving.
+func (h *Manager) replaceConnector(c connector.Connector) error {
+	if err := h.checkConnectorTools(c); err != nil {
+		return err
+	}
+	_, err := h.connectors.Replace(c)
+	return err
+}
+
+// checkConnectorTools refuses a connector that offers a tool the hub has itself ("kb_search", "phone_…").
+func (h *Manager) checkConnectorTools(c connector.Connector) error {
 	for _, t := range connector.ToolNames(c) {
 		for _, b := range h.builtinTools() {
 			if t == b || strings.HasSuffix(b, "_") && strings.HasPrefix(t, b) {
@@ -40,7 +63,7 @@ func (h *Manager) addConnector(c connector.Connector) error {
 			}
 		}
 	}
-	return h.connectors.Add(c)
+	return nil
 }
 
 // builtinTools are the names of every tool the hub offers besides connectors', whether or not it is set up to offer
@@ -99,8 +122,10 @@ func (h *Manager) callConnector(ctx context.Context, by asker, name string, args
 	// The ledger of what went out (sent_ledger.go) is told of the write with this ctx: who asked, and the card the user answered.
 	trace := &sentTrace{by: by}
 	ctx = context.WithValue(ctx, sentTraceKey{}, trace)
+	var moveCall *mailMoveCall
 	if name == mailwire.ToolMove {
-		ctx = context.WithValue(ctx, mailMoveKey{}, &mailMoveCall{})
+		moveCall = &mailMoveCall{}
+		ctx = context.WithValue(ctx, mailMoveKey{}, moveCall)
 	}
 	class := connectorApprovalDecisionClass(name, args)
 	privacyReview := false
@@ -116,19 +141,125 @@ func (h *Manager) callConnector(ctx context.Context, by asker, name string, args
 			})
 		}
 	}
-	return h.connectors.Call(ctx, name, args, func(ctx context.Context, summary string, input json.RawMessage) bool {
-		if privacyReview {
-			summary = i18n.T(h.userLang(), "assistant-outbound.privacy_review") + "\n\n" + summary
-		}
-		r, id := h.approveCardWithClass(ctx, by, name, summary, input, class, privacyReview)
-		trace.card, trace.answeredBy = id, r.AnsweredBy
-		if privacyReview && r.Remembered {
-			connector.TellAskOutcome(ctx, proto.OutcomeUnanswered)
-			return false
-		}
-		connector.TellAskOutcome(ctx, r.Outcome()) // a card nobody answered is no decline
-		return r.Allow != nil && *r.Allow
-	})
+	prep, immediate := h.connectors.PrepareCall(ctx, name, args)
+	if immediate != nil {
+		return *immediate
+	}
+	summary := prep.Summary()
+	if privacyReview {
+		summary = i18n.T(h.userLang(), "assistant-outbound.privacy_review") + "\n\n" + summary
+	}
+	now := time.Now().UTC()
+	ix := proto.Interaction{
+		ID: "ix_" + randomHex(6), MachineID: by.machine, SessionID: by.session,
+		Kind: proto.IxPermission, ToolName: name, Summary: summary, ToolInput: prep.Input(),
+		SessionTitle: "Persona", Cwd: h.askerCwd(by),
+		DecisionClass: class, OutwardWrite: class == proto.DecisionOutward, Private: privacyReview,
+		CreatedAt: now, ExpiresAt: now.Add(15 * time.Minute),
+	}
+	var (
+		followRule connector.UserRule
+		canFollow  bool
+	)
+	if !privacyReview {
+		followRule, canFollow = h.clubFollowCardRule(ctx, by, name, prep.Input())
+	}
+	if canFollow {
+		yes := true
+		ix.AlwaysLabel = clubFollowAlwaysLabel
+		ix.AlwaysHonored = &yes
+	}
+	confirmEach := connector.ConfirmsEach(ctx)
+	moveSummary := ""
+	if moveCall != nil {
+		moveSummary = moveCall.summary
+	}
+	deniedText := "The user declined " + name + "."
+	unansweredText := prompts.RenderOutboundUnanswered(prompts.OutboundUnanswered{Outcome: proto.OutcomeUnanswered, Nothing: name + " did not run"})
+	durable := buildConnectorDurable(by, name, prep, class, confirmEach, privacyReview, canFollow, summary, moveSummary, ix, deniedText, unansweredText)
+	var (
+		applyMu     sync.Mutex
+		applyResult *proto.ToolResult
+		appliedOK   bool
+	)
+	op := approval.Operation{
+		Denied:     deniedText,
+		Unanswered: unansweredText,
+		Durable:    durable,
+		Discard: func(_ context.Context, _ string) {
+			prep.Discard()
+		},
+		Apply: func(applyCtx context.Context, r proto.Resolution) (string, error) {
+			if err := applyCtx.Err(); err != nil {
+				return "", fmt.Errorf("%w: %v", approval.ErrNotApplied, err)
+			}
+			if !r.UserAllowed() && !proto.MaintenanceAllowed(ix, r, time.Now()) {
+				return "", fmt.Errorf("%w: owner confirmation is required", approval.ErrNotApplied)
+			}
+			if privacyReview && r.Remembered {
+				return "", fmt.Errorf("%w: outbound privacy review requires a fresh owner decision", approval.ErrNotApplied)
+			}
+			// Restore call context values needed by connector execution and sent-ledger recording.
+			// After a 75s detach, applyCtx comes from the owner resolution request rather than the original caller.
+			applyCtx = i18n.With(applyCtx, h.userLang())
+			if confirmEach {
+				applyCtx = connector.ConfirmEach(applyCtx)
+			}
+			applyTrace := &sentTrace{by: by, card: ix.ID, answeredBy: r.AnsweredBy}
+			applyCtx = context.WithValue(applyCtx, sentTraceKey{}, applyTrace)
+			if moveCall != nil {
+				applyCtx = context.WithValue(applyCtx, mailMoveKey{}, moveCall)
+			}
+			res, applyErr := prep.Apply(applyCtx, ix.ID)
+			if applyErr != nil {
+				applyMu.Lock()
+				applyResult = &res
+				applyMu.Unlock()
+				if errors.Is(applyErr, connector.ErrPrecheckFailed) || errors.Is(applyErr, connector.ErrAlreadyApplied) {
+					return "", fmt.Errorf("%w: %v", approval.ErrNotApplied, applyErr)
+				}
+				return "", applyErr
+			}
+			if canFollow && r.Always && r.AnsweredBy == "" && !r.Remembered && !r.Late && !privacyReview {
+				if freshRule, ok := h.clubFollowCardRule(applyCtx, by, name, prep.Input()); ok {
+					h.grantClubFollowCardRule(applyCtx, freshRule, summary)
+				} else if followRule.ID() != "" {
+					// Rule eligibility changed while waiting; fail closed and skip granting.
+					h.logf("user rules: club follow-up rule no longer eligible for %s", name)
+				}
+			}
+			applyMu.Lock()
+			applyResult = &res
+			appliedOK = true
+			applyMu.Unlock()
+			text, _ := toolText(res)
+			return text, nil
+		},
+	}
+	outcome, err := h.waitPrepared(ctx, ix, op)
+	if outcome.Clarifying {
+		prep.Detach()
+		return proto.TextResult(outcome.Text, false)
+	}
+	applyMu.Lock()
+	res := applyResult
+	ok := appliedOK
+	applyMu.Unlock()
+	if ok && res != nil {
+		return *res
+	}
+	if res != nil {
+		return *res
+	}
+	prep.Discard()
+	if err == nil && strings.HasPrefix(outcome.Text, op.Denied) {
+		return proto.ErrorResult(proto.ToolErrorDeclined, outcome.Text, 0)
+	}
+	text := outcome.Text
+	if text == "" {
+		text = op.Unanswered
+	}
+	return proto.ErrorResult(proto.ToolErrorUnanswered, text, 0)
 }
 
 func connectorPrivacyText(args json.RawMessage) string {
@@ -484,6 +615,9 @@ func (h *Manager) restoreConnectorSwitches(ctx context.Context) {
 		}
 		ch := h.connectorChange(c.ID())
 		ch.mu.Lock()
+		// Startup runs applyIMessage (which publishes the Messages bridge and reconciles the switch) before this
+		// restore (startConnectors order); the single imessage derivation then applies the regime equation with
+		// readiness as an input.
 		h.restoreConnectorPreferences(c, cs, err, ch)
 		ch.mu.Unlock()
 	}
@@ -513,6 +647,10 @@ func (h *Manager) connectorOn(cs connectorSettings, id string) bool {
 	return on
 }
 
+// restoreSwitchesOf applies one registered connector's saved options and feeds, then its effective main switch.
+// For id imessage the switch is the single regime derivation imessageSwitchLocked (package equation with readiness
+// as an input; the built-in/other regimes keep the base stored-generic value), so every restore path computes the
+// same E and a pre-bridge package with no bridge stays off without a caller-supplied hold flag.
 func (h *Manager) restoreSwitchesOf(c connector.Connector, cs connectorSettings) {
 	if raw, ok := cs.Options[c.ID()]; ok {
 		if o, ok := connector.As[connector.Options](c); ok {
@@ -530,7 +668,11 @@ func (h *Manager) restoreSwitchesOf(c connector.Connector, cs connectorSettings)
 			}
 		}
 	}
-	if on := h.connectorOn(cs, c.ID()); h.connectors.Enabled(c.ID()) != on {
+	on := h.connectorOn(cs, c.ID())
+	if c.ID() == imessagewire.ID {
+		on = h.imessageSwitchLocked(c, on, false)
+	}
+	if h.connectors.Enabled(c.ID()) != on {
 		_ = h.connectors.SetEnabled(c.ID(), on)
 	}
 }

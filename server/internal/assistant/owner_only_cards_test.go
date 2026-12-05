@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_conversation
+
 package assistant
 
 import (
@@ -382,7 +384,7 @@ func TestOpenForAnswerSkipsTakenCards(t *testing.T) {
 		name       string
 		take, undo func(*pending)
 	}{
-		{"queued", func(p *pending) { p.answerDelivery = proto.AnswerQueued }, func(p *pending) { p.answerDelivery = "" }},
+		{"queued", func(p *pending) { p.answerDelivery = proto.QueueAnswer(time.Now()) }, func(p *pending) { p.answerDelivery = proto.AnswerDelivery{} }},
 		{"being recorded", func(p *pending) { p.persisting = &questionPersistence{done: make(chan struct{})} },
 			func(p *pending) { p.persisting = nil }},
 		{"claimed", func(p *pending) {

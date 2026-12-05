@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_task
+
 package assistant
 
 import (
@@ -15,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/repositorywire"
 	"github.com/nwverse/persona/server/internal/taskworkspace"
+	"github.com/nwverse/persona/server/internal/testkit"
 	"github.com/nwverse/persona/server/internal/workspacenaming"
 )
 
@@ -394,14 +397,20 @@ func TestTaskDispatchLinkOnlyRepoUsesLocalCheckout(t *testing.T) {
 }
 
 func TestDriftedDispatchReplacesWorkspaceOnRetryAndContinuation(t *testing.T) {
+	testkit.Slow(t, "a new migrated database and service for each of 25 cases")
 	for _, tc := range []struct {
 		name          string
 		retry         bool
+		reuseTodo     bool
+		expectedOnly  bool
 		oldLive       bool
 		clean         bool
 		defaultBranch bool
 		cancelled     bool
 		dirty         bool
+		crossHost     bool
+		failed        bool
+		refusal       string
 	}{
 		{name: "retry frozen operation", retry: true},
 		{name: "continues with a different branch"},
@@ -409,10 +418,25 @@ func TestDriftedDispatchReplacesWorkspaceOnRetryAndContinuation(t *testing.T) {
 		{name: "clean continuation default branch", clean: true, defaultBranch: true},
 		{name: "clean continuation new branch", clean: true},
 		{name: "clean continuation live owner", clean: true, oldLive: true},
+		{name: "clean reuse todo default branch", clean: true, reuseTodo: true, defaultBranch: true},
+		{name: "clean reuse todo live owner", clean: true, reuseTodo: true, defaultBranch: true, oldLive: true},
+		{name: "clean continuation expected session stopped", clean: true, expectedOnly: true, defaultBranch: true},
+		{name: "clean continuation expected session live", clean: true, expectedOnly: true, defaultBranch: true, oldLive: true},
 		{name: "cancelled clean continuation", clean: true, cancelled: true, defaultBranch: true},
 		{name: "cancelled clean new branch", clean: true, cancelled: true},
 		{name: "cancelled live owner", clean: true, cancelled: true, oldLive: true},
 		{name: "dirty continuation preserves ownership", clean: true, dirty: true},
+		{name: "cross host clean continuation", crossHost: true, clean: true, defaultBranch: true},
+		{name: "cross host clean reuse todo", crossHost: true, clean: true, reuseTodo: true},
+		{name: "cross host clean failed head", crossHost: true, clean: true, failed: true},
+		{name: "cross host clean cancelled head", crossHost: true, clean: true, cancelled: true},
+		{name: "cross host dirty checkout", crossHost: true, clean: true, dirty: true, refusal: "worktree_dirty"},
+		{name: "cross host missing checkout", crossHost: true, refusal: "workspace_drift"},
+		{name: "cross host live launch", crossHost: true, clean: true, oldLive: true, refusal: "worktree_in_use"},
+		{name: "cross host unreachable source", crossHost: true, clean: true, refusal: "operation_unknown"},
+		{name: "cross host older source", crossHost: true, clean: true, refusal: "operation_unknown"},
+		{name: "cross host unconfirmed launch", crossHost: true, clean: true, refusal: "worktree_in_use"},
+		{name: "cross host concurrent claim", crossHost: true, clean: true, refusal: "operation_conflict"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
@@ -423,6 +447,12 @@ func TestDriftedDispatchReplacesWorkspaceOnRetryAndContinuation(t *testing.T) {
 			t.Cleanup(database.Close)
 			st := repositorystore.New(database)
 			h := newWorkspaceTestHarness(t, st)
+			destination := "box"
+			if tc.crossHost {
+				destination = "other-box"
+				h.f.sessions[destination] = nil
+				h.f.devices = append(h.f.devices, Device{ID: destination, Name: destination, Home: "/home/example", Reachable: true, ClaudeVersion: "2.1.0"})
+			}
 			h.f.nodes["task.workspace.capabilities"] = func(string, json.RawMessage) (any, error) {
 				return taskworkspace.Capabilities{Capability: taskworkspace.Capability, Start: true, LocalGit: true}, nil
 			}
@@ -483,10 +513,56 @@ func TestDriftedDispatchReplacesWorkspaceOnRetryAndContinuation(t *testing.T) {
 				h.physical[op].Error = drift
 			}
 			h.physical[op].Repositories[0].Dirty = tc.dirty
-			h.physical[op].Launch = &taskworkspace.Launch{UseID: oldUse, SessionID: "previous-agent", TaskDispatch: true}
+			if tc.expectedOnly {
+				h.physical[op].Launch = &taskworkspace.Launch{UseID: oldUse, ExpectedSessionID: "previous-agent", TaskDispatch: true}
+			} else {
+				h.physical[op].Launch = &taskworkspace.Launch{UseID: oldUse, SessionID: "previous-agent", TaskDispatch: true}
+			}
+			if tc.name == "cross host unconfirmed launch" {
+				h.physical[op].Launch.SessionID = ""
+			}
+			if tc.crossHost {
+				h.physical[op].Uses = []string{oldUse}
+			}
 			h.mu.Unlock()
+			if tc.crossHost {
+				inspect := h.f.nodes["task.workspace.inspect"]
+				h.f.nodes["task.workspace.inspect"] = func(machine string, raw json.RawMessage) (any, error) {
+					var req taskworkspace.Request
+					if err := json.Unmarshal(raw, &req); err != nil {
+						return nil, err
+					}
+					answer, err := inspect(machine, raw)
+					if err != nil || req.OperationID != op {
+						return answer, err
+					}
+					if machine != "box" {
+						t.Errorf("source inspection sent to %q", machine)
+					}
+					if tc.name == "cross host unreachable source" {
+						return nil, errors.New("source disconnected")
+					}
+					observed := answer.(taskworkspace.Record)
+					observed.IdleChecked = req.CheckIdle && tc.name != "cross host older source"
+					if tc.name == "cross host concurrent claim" && req.CheckIdle && len(observed.Uses) == 0 {
+						if _, err := st.MutateTaskWorkspace(ctx, todo.ID, op, 0, "acquire", "launch_concurrent"); err != nil {
+							t.Errorf("reserve concurrent use: %v", err)
+						}
+					}
+					return observed, nil
+				}
+				for _, method := range []string{"task.workspace.cancel", "task.workspace.cleanup"} {
+					h.f.nodes[method] = func(machine string, raw json.RawMessage) (any, error) {
+						t.Errorf("unexpected source mutation by %s on %s: %s", method, machine, raw)
+						return nil, errors.New("unexpected workspace mutation")
+					}
+				}
+			}
 			release := h.f.nodes["task.workspace.release"]
 			h.f.nodes["task.workspace.release"] = func(machine string, raw json.RawMessage) (any, error) {
+				if tc.crossHost && machine != "box" {
+					t.Errorf("source release sent to %q", machine)
+				}
 				if tc.oldLive {
 					observed := *h.physical[op]
 					observed.Error = taskworkspace.Failure("worktree_in_use", "release", op, "", "")
@@ -494,10 +570,11 @@ func TestDriftedDispatchReplacesWorkspaceOnRetryAndContinuation(t *testing.T) {
 				}
 				h.mu.Lock()
 				h.physical[op].Error = nil
+				h.physical[op].Uses = nil
 				h.mu.Unlock()
 				return release(machine, raw)
 			}
-			if tc.retry {
+			if tc.retry || tc.failed {
 				use.State, use.Error = "failed", drift
 				if _, err := st.SaveTaskWorkspaceResult(ctx, todo.ID, op, use.Revision, *use); err != nil {
 					t.Fatal(err)
@@ -515,11 +592,17 @@ func TestDriftedDispatchReplacesWorkspaceOnRetryAndContinuation(t *testing.T) {
 				if tc.defaultBranch {
 					workspace = "new"
 				}
-				raw, err := json.Marshal(map[string]any{"tasks": []map[string]any{{
-					"title": todo.Title, "prompt": todo.Notes, "machine": "box", "cwd": "/code/app",
-					"continues": todo.ID, "continues_why": "The previous checkout drifted", "readonly": true,
-					"workspace": workspace,
-				}}})
+				entry := map[string]any{
+					"title": todo.Title, "prompt": todo.Notes, "machine": destination, "cwd": "/code/app",
+					"readonly": true, "workspace": workspace,
+				}
+				if tc.reuseTodo {
+					entry["todo_id"] = todo.ID
+				} else {
+					entry["continues"] = todo.ID
+					entry["continues_why"] = "The previous checkout drifted"
+				}
+				raw, err := json.Marshal(map[string]any{"tasks": []map[string]any{entry}})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -532,6 +615,9 @@ func TestDriftedDispatchReplacesWorkspaceOnRetryAndContinuation(t *testing.T) {
 				if !ok {
 					return false
 				}
+				if tc.refusal != "" {
+					return strings.Contains(todo.StartError, tc.refusal)
+				}
 				return len(todo.Agents) == 1 || tc.oldLive && strings.Contains(todo.StartError, "worktree_in_use") || tc.dirty && strings.Contains(todo.StartError, "operation_conflict")
 			})
 			head, err := st.TaskWorkspace(ctx, todo.ID, "")
@@ -541,6 +627,25 @@ func TestDriftedDispatchReplacesWorkspaceOnRetryAndContinuation(t *testing.T) {
 			prior, err := st.TaskWorkspace(ctx, todo.ID, op)
 			if err != nil {
 				t.Fatal(err)
+			}
+			if tc.crossHost {
+				h.mu.Lock()
+				source := *h.physical[op]
+				prepares, starts := h.prepareCalls, h.startCalls
+				h.mu.Unlock()
+				if source.State == "removed" || source.Repositories[0].Removed {
+					t.Fatalf("source checkout was removed: %+v", source)
+				}
+				if tc.refusal != "" {
+					if head.OperationID != op || len(prior.Uses) != 1 || prepares != 1 || starts != 0 {
+						t.Fatalf("refused move changed ownership: head=%+v prior=%+v prepares=%d starts=%d", head, prior, prepares, starts)
+					}
+					return
+				}
+				if head.Plan.Source.MachineID != destination || source.Plan.Source.MachineID != "box" ||
+					head.WorkspaceID == prior.WorkspaceID || len(source.Uses) != 0 || source.Launch != nil || prepares != 2 || starts != 1 {
+					t.Fatalf("move did not create an independent workspace: head=%+v source=%+v prepares=%d starts=%d", head, source, prepares, starts)
+				}
 			}
 			if tc.oldLive || tc.dirty {
 				if tc.clean && tc.oldLive {

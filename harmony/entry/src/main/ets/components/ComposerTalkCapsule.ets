@@ -16,7 +16,7 @@ import {
 import { toastCenter } from '../models/ToastCenter';
 import { Haptics } from '../platform/Haptics';
 import { DictationListener, NativeDictation } from '../platform/NativeDictation';
-import { nativeEnvironment } from '../platform/NativeEnvironment';
+import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironment';
 
 @ComponentV2
 export struct ComposerTalkModeButton {
@@ -58,6 +58,7 @@ export struct ComposerTalkFloatingBubble {
   @Param heard: string = '';
   @Param transcribing: boolean = false;
   @Param pulseStep: number = 0;
+  @Local private env: NativeEnvironment = nativeEnvironment;
 
   private readonly waveHeights: number[] = [8, 16, 22, 14, 10];
 
@@ -108,8 +109,9 @@ export struct ComposerTalkFloatingBubble {
 
           if (this.heard.trim()) {
             Text(this.heard.trim())
-              .fontSize(Tokens.typeBody)
-              .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeBody))
+              .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('bodyUi'))
+              .maxFontScale(Tokens.typeMaxScale('bodyUi'))
               .fontColor(Colors.ink)
               .maxLines(TALK_PREVIEW_MAX_LINES)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -117,10 +119,12 @@ export struct ComposerTalkFloatingBubble {
               .id('composer.talk.preview')
           } else {
             Text(tr(this.transcribing ? 'talk_capsule_transcribing' : 'talk_capsule_speak_now'))
-              .fontSize(Tokens.typeSecondary)
-              .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeSecondary))
+              .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('secondary'))
+              .maxFontScale(Tokens.typeMaxScale('secondary'))
               .fontColor(Colors.secondary)
               .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
               .layoutWeight(1)
               .id('composer.talk.preview')
           }
@@ -132,20 +136,21 @@ export struct ComposerTalkFloatingBubble {
         .borderRadius(Tokens.radiusSheetCard)
         .border({
           width: PhoneStyle.surfaceEdgeWidth(0.75),
-          color: PhoneStyle.floatingBorder(nativeEnvironment.dark),
+          color: PhoneStyle.floatingBorder(this.env.dark),
           radius: Tokens.radiusSheetCard
         })
-        .shadow(PhoneStyle.heroElevation(nativeEnvironment.dark))
+        .shadow(PhoneStyle.heroElevation(this.env.dark))
 
         if (!this.transcribing) {
           Row({ space: Tokens.spaceM }) {
             Row({ space: Tokens.spaceXs }) {
               SymbolGlyph($r('sys.symbol.xmark'))
-                .fontSize('12vp')
+                .fontSize(Tokens.cappedFontVp('caption', this.env.fontScale, this.env.isCompactSlab))
                 .fontColor([this.pillInk('slide-up-cancel')])
               Text(tr(this.zone === 'slide-up-cancel' ? 'talk_capsule_release_cancel' : 'talk_capsule_slide_cancel'))
-                .fontSize(Tokens.typeCaption)
-                .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeCaption))
+                .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('caption'))
+                .maxFontScale(Tokens.typeMaxScale('caption'))
                 .fontWeight(FontWeight.Medium)
                 .fontColor(this.pillInk('slide-up-cancel'))
                 .maxLines(1)
@@ -155,21 +160,22 @@ export struct ComposerTalkFloatingBubble {
             .borderRadius(Tokens.radiusCapsule)
             .border({ width: PhoneStyle.surfaceEdgeWidth(0.75), color: this.pillBorder('slide-up-cancel'), radius: Tokens.radiusCapsule })
             .scale({
-              x: this.zone === 'slide-up-cancel' && !nativeEnvironment.reduceMotion ? 1.06 : 1,
-              y: this.zone === 'slide-up-cancel' && !nativeEnvironment.reduceMotion ? 1.06 : 1
+              x: this.zone === 'slide-up-cancel' && !this.env.reduceMotion ? 1.06 : 1,
+              y: this.zone === 'slide-up-cancel' && !this.env.reduceMotion ? 1.06 : 1
             })
-            .animation(Motion.state(nativeEnvironment.reduceMotion))
+            .animation(Motion.state(this.env.reduceMotion))
             .id('composer.talk.target.cancel')
 
             Blank().layoutWeight(1)
 
             Row({ space: Tokens.spaceXs }) {
               SymbolGlyph(Symbols.edit)
-                .fontSize('12vp')
+                .fontSize(Tokens.cappedFontVp('caption', this.env.fontScale, this.env.isCompactSlab))
                 .fontColor([this.pillInk('slide-up-right-edit')])
               Text(tr(this.zone === 'slide-up-right-edit' ? 'talk_capsule_release_edit' : 'talk_capsule_slide_edit'))
-                .fontSize(Tokens.typeCaption)
-                .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeCaption))
+                .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('caption'))
+                .maxFontScale(Tokens.typeMaxScale('caption'))
                 .fontWeight(FontWeight.Medium)
                 .fontColor(this.pillInk('slide-up-right-edit'))
                 .maxLines(1)
@@ -225,6 +231,7 @@ export struct ComposerTalkCapsuleButton {
   @Local private heard: string = '';
   @Local private transcribing: boolean = false;
   @Local private pulseStep: number = 0;
+  @Local private env: NativeEnvironment = nativeEnvironment;
 
   private readonly machine: TalkCapsuleStateMachine = new TalkCapsuleStateMachine();
   private dictation: NativeDictation | undefined;
@@ -318,9 +325,9 @@ export struct ComposerTalkCapsuleButton {
     }
     const language = selectedLanguage === 'default' ? i18n.getSystemLanguage() : selectedLanguage;
     const context = this.getUIContext().getHostContext();
-    if (!context || !/^zh(?:-hans|-cn|-sg|$)/i.test(language)) {
-      this.machine.beginHold(this.draft, false, 'phone_dictation_keyboard_language');
-      toastCenter.info(tr('phone_dictation_keyboard_language'));
+    if (!context) {
+      this.machine.beginHold(this.draft, false, 'phone_dictation_unavailable');
+      toastCenter.info(tr('phone_dictation_unavailable'));
       this.machine.clearUnavailable();
       return;
     }
@@ -396,7 +403,7 @@ export struct ComposerTalkCapsuleButton {
     };
     const run = new NativeDictation(listener, owner);
     this.dictation = run;
-    run.start(context);
+    run.start(context, language);
   }
 
   private moveHold(x: number, y: number): void {
@@ -464,7 +471,7 @@ export struct ComposerTalkCapsuleButton {
   private capsuleFill(): ResourceColor {
     if (this.zone === 'slide-up-cancel' && this.machine.isActive()) return Colors.dangerWash;
     if (this.zone === 'slide-up-right-edit' && this.machine.isActive()) return Colors.aiWash;
-    if (this.machine.isActive()) return Colors.selection;
+    if (this.machine.isActive()) return this.queued ? Colors.control : Colors.selection;
     return Colors.control;
   }
 
@@ -481,12 +488,13 @@ export struct ComposerTalkCapsuleButton {
         : this.zone === 'slide-up-right-edit' && this.machine.isActive()
           ? Symbols.edit
           : $r('sys.symbol.mic'))
-        .fontSize('17vp')
+        .fontSize(this.env.isCompactSlab ? '16vp' : '17vp')
         .fontColor([this.capsuleInk()])
       Text(this.capsuleTitle())
-        .fontSize(Tokens.typeSecondary)
-        .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeSecondary))
-        .fontWeight(FontWeight.Medium)
+        .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('bodyUi'))
+        .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+        .fontWeight(600)
         .fontColor(this.capsuleInk())
         .maxLines(1)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -494,7 +502,9 @@ export struct ComposerTalkCapsuleButton {
         .textAlign(TextAlign.Center)
     }
     .width('100%')
-    .constraintSize({ minHeight: Math.max(Tokens.controlBar, this.minHeight) })
+    .constraintSize({ minWidth: 160, minHeight: Tokens.controlCompact })
+    .margin({ top: 3, bottom: 3 })
+    .responseRegion(ButtonStyles.barTouchRegion(Tokens.controlCompact))
     .justifyContent(FlexAlign.Center)
     .alignItems(VerticalAlign.Center)
     .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
@@ -502,8 +512,10 @@ export struct ComposerTalkCapsuleButton {
     .backgroundColor(this.capsuleFill())
     .borderRadius(Tokens.radiusCapsule)
     .border({
-      width: PhoneStyle.surfaceEdgeWidth(this.machine.isActive() ? 1 : 0.5),
-      color: this.machine.isActive() ? this.capsuleInk() : Colors.hairlineGlass,
+      width: this.machine.isActive() ? PhoneStyle.surfaceEdgeWidth(1) : 0,
+      color: this.machine.isActive()
+        ? (this.queued && this.zone === 'release-send' ? Colors.secondary : this.capsuleInk())
+        : Color.Transparent,
       radius: Tokens.radiusCapsule
     })
     .accessibilityText(this.capsuleTitle())
@@ -523,5 +535,224 @@ export struct ComposerTalkCapsuleButton {
       }
     })
     .id('composer.talk.capsule')
+  }
+}
+
+export interface ComposerFieldHoldCallbacks {
+  owner: () => string;
+  draft: () => string;
+  active: () => boolean;
+  demo: () => boolean;
+  language: () => string;
+  chooseLanguage: () => string;
+  hostContext: () => Object | undefined;
+  onStateChange: (
+    visible: boolean,
+    phase: TalkCapsulePhase,
+    zone: TalkReleaseZone,
+    heard: string,
+    transcribing: boolean,
+    pulseStep: number
+  ) => void;
+  onSendText: (text: string, owner: string) => void;
+  onEditText: (text: string, owner: string) => void;
+  onAbandonText: (text: string, owner: string) => void;
+  onSwitchKeyboard: () => void;
+}
+
+/**
+ * Direct long-press hold-to-talk controller for the collapsed composer bar (`ComposerFieldHoldCatcher` parity).
+ * Pressing and holding on the collapsed text bar transitions smoothly into the floating talk capsule overlay
+ * without toggling persistent capsule mode first.
+ */
+export class ComposerFieldHoldCatcher {
+  private readonly machine: TalkCapsuleStateMachine = new TalkCapsuleStateMachine();
+  private dictation: NativeDictation | undefined = undefined;
+  private pulseTimer: number = -1;
+  private pulseStep: number = 0;
+  private startX: number = 0;
+  private startY: number = 0;
+  private holding: boolean = false;
+  private transcribing: boolean = false;
+  private activeRunId: number = 0;
+  private heldOwner: string = '';
+
+  isActive(): boolean {
+    return this.holding || this.transcribing || this.machine.isActive();
+  }
+
+  private stopPulse(): void {
+    if (this.pulseTimer !== -1) {
+      clearInterval(this.pulseTimer);
+      this.pulseTimer = -1;
+    }
+  }
+
+  private publish(cb: ComposerFieldHoldCallbacks): void {
+    const visible = this.machine.isActive() || this.transcribing;
+    cb.onStateChange(visible, this.machine.phase, this.machine.zone, this.machine.heard, this.transcribing, this.pulseStep);
+  }
+
+  begin(x: number, y: number, cb: ComposerFieldHoldCallbacks): boolean {
+    if (!cb.active() || this.holding || this.transcribing) return false;
+    if (cb.demo()) {
+      Haptics.error();
+      toastCenter.info(tr('talk_capsule_demo_unavailable'));
+      return false;
+    }
+    const selectedLanguage = cb.chooseLanguage() || cb.language();
+    if (selectedLanguage === 'keyboard') {
+      toastCenter.info(tr('phone_dictation_keyboard_language'));
+      cb.onSwitchKeyboard();
+      return false;
+    }
+    const language = selectedLanguage === 'default' ? i18n.getSystemLanguage() : selectedLanguage;
+    const context = cb.hostContext();
+    if (!context) {
+      toastCenter.info(tr('phone_dictation_unavailable'));
+      return false;
+    }
+    if (!this.machine.beginHold(cb.draft(), true)) return false;
+
+    this.holding = true;
+    this.startX = x;
+    this.startY = y;
+    this.transcribing = false;
+    const runId = this.machine.runId;
+    this.activeRunId = runId;
+    const owner = cb.owner();
+    this.heldOwner = owner;
+    Haptics.tap();
+    this.stopPulse();
+    this.pulseTimer = setInterval(() => {
+      this.pulseStep = (this.pulseStep + 1) % 6;
+      this.publish(cb);
+    }, 220);
+    this.publish(cb);
+
+    const valid = (): boolean => cb.active() && cb.owner() === owner && this.heldOwner === owner && this.activeRunId === runId;
+    const listener: DictationListener = {
+      listening: (): void => {},
+      preview: (text: string): void => {
+        if (!valid()) return;
+        this.machine.updatePreview(text, runId);
+        this.publish(cb);
+      },
+      completed: (text: string): void => {
+        if (!valid()) return;
+        this.stopPulse();
+        this.dictation = undefined;
+        this.heldOwner = '';
+        if (this.transcribing) {
+          this.transcribing = false;
+          const outcome = this.machine.releaseHold(text, Tokens.maxMessage);
+          this.publish(cb);
+          this.applyOutcome(outcome, owner, cb);
+        } else {
+          const preserved = this.machine.abandonHold(text, Tokens.maxMessage);
+          this.holding = false;
+          this.publish(cb);
+          if (preserved !== cb.draft()) cb.onAbandonText(preserved, owner);
+        }
+      },
+      failed: (key: string): void => {
+        if (!valid()) return;
+        this.stopPulse();
+        this.dictation = undefined;
+        this.heldOwner = '';
+        const wasTranscribing = this.transcribing;
+        this.holding = false;
+        this.transcribing = false;
+        if (wasTranscribing && this.machine.heard.trim()) {
+          const outcome = this.machine.releaseHold(this.machine.heard, Tokens.maxMessage);
+          this.publish(cb);
+          this.applyOutcome(outcome, owner, cb);
+          return;
+        }
+        this.machine.failHold(key);
+        this.publish(cb);
+        toastCenter.error(tr(key || 'phone_dictation_unavailable'));
+        this.machine.clearUnavailable();
+      },
+      cancelled: (): void => {
+        if (this.activeRunId === runId) {
+          this.stopPulse();
+          this.holding = false;
+          this.transcribing = false;
+          this.heldOwner = '';
+          this.dictation = undefined;
+          this.machine.cancelActive();
+          this.publish(cb);
+        }
+      }
+    };
+    const run = new NativeDictation(listener, owner);
+    this.dictation = run;
+    run.start(context, language);
+    return true;
+  }
+
+  move(x: number, y: number, cb: ComposerFieldHoldCallbacks): void {
+    if (!this.holding || !this.machine.isActive()) return;
+    const prevZone = this.machine.zone;
+    const nextZone = this.machine.moveHold(x - this.startX, y - this.startY);
+    if (nextZone !== prevZone) Haptics.selection();
+    this.publish(cb);
+  }
+
+  end(cb: ComposerFieldHoldCallbacks): void {
+    if (!this.holding) return;
+    this.holding = false;
+    const zone = this.machine.zone;
+    const owner = this.heldOwner || cb.owner();
+    Haptics.tap();
+    if (zone === 'slide-up-cancel') {
+      this.stopPulse();
+      this.heldOwner = '';
+      const run = this.dictation;
+      this.dictation = undefined;
+      this.machine.releaseHold('');
+      run?.cancel();
+      this.publish(cb);
+      return;
+    }
+    if (!this.dictation) {
+      this.stopPulse();
+      this.heldOwner = '';
+      const outcome = this.machine.releaseHold(this.machine.heard, Tokens.maxMessage);
+      this.publish(cb);
+      this.applyOutcome(outcome, owner, cb);
+      return;
+    }
+    this.transcribing = true;
+    this.publish(cb);
+    this.dictation.finish();
+  }
+
+  cancel(cb?: ComposerFieldHoldCallbacks): void {
+    if (!this.isActive()) return;
+    this.holding = false;
+    this.transcribing = false;
+    this.stopPulse();
+    const run = this.dictation;
+    this.dictation = undefined;
+    const owner = this.heldOwner || (cb ? cb.owner() : '');
+    this.heldOwner = '';
+    const preserved = this.machine.abandonHold(this.machine.heard, Tokens.maxMessage);
+    run?.cancel();
+    if (cb) {
+      this.publish(cb);
+      if (preserved !== cb.draft()) cb.onAbandonText(preserved, owner);
+    }
+  }
+
+  private applyOutcome(outcome: TalkReleaseOutcome, owner: string, cb: ComposerFieldHoldCallbacks): void {
+    if (outcome.empty) {
+      toastCenter.info(tr('talk_capsule_hold_hint'));
+      return;
+    }
+    if (outcome.action === 'cancel') return;
+    if (outcome.action === 'edit') cb.onEditText(outcome.text, owner);
+    else cb.onSendText(outcome.text, owner);
   }
 }

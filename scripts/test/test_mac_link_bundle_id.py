@@ -371,6 +371,87 @@ class MacLinkBundleIdTests(unittest.TestCase):
         self.assertNotEqual(dropped.returncode, 0)
         self.assertIn('com.apple.security.network.client', dropped.stderr)
 
+    def test_release_failure_removes_temp_dir_and_private_key_file(self):
+        isolated_tmp = self.tmp / 'release-tmp'
+        isolated_tmp.mkdir()
+        out_dir = self.tmp / 'release-out'
+        key_seen = self.tmp / 'notary-key-seen.txt'
+        ditto_stub = self.tmp / 'bin/ditto'
+        ditto_stub.write_text(
+            '#!/bin/bash\n'
+            'if [ "${1:-}" = -c ]; then : > "${!#}"; else cp -R "$1" "$2"; fi\n'
+        )
+        ditto_stub.chmod(ditto_stub.stat().st_mode | stat.S_IXUSR)
+        xcrun_stub = self.tmp / 'bin/xcrun'
+        xcrun_stub.write_text(
+            '#!/bin/bash\n'
+            'if [ "${1:-}" = --sdk ]; then echo 27.2; exit 0; fi\n'
+            'if [ "${1:-}" = notarytool ]; then\n'
+            '  while [ $# -gt 0 ]; do\n'
+            '    if [ "$1" = --key ]; then [ -f "$2" ] && echo "$2" > "$NOTARY_KEY_SEEN"; shift 2; else shift; fi\n'
+            '  done\n'
+            '  echo "notarytool failed" >&2\n'
+            '  exit 1\n'
+            'fi\n'
+            'while [ $# -gt 0 ]; do case $1 in --scratch-path) s=$2;; --product) p=$2;; --show-bin-path) show=1;; esac; shift; done\n'
+            'if [ -n "${show:-}" ]; then echo "$s/release"; else mkdir -p "$s/release" && : > "$s/release/$p" && chmod +x "$s/release/$p" && echo "$p" >> "$SWIFT_LOG"; fi\n'
+        )
+        xcrun_stub.chmod(xcrun_stub.stat().st_mode | stat.S_IXUSR)
+        result = subprocess.run(
+            ['bash', str(self.root / 'scripts/app/mac-link.sh'), 'release', str(out_dir)],
+            env={
+                **self.env,
+                'TMPDIR': str(isolated_tmp),
+                'NOTARY_KEY_SEEN': str(key_seen),
+                'PERSONA_LINK_BUNDLE_ID': 'org.sample.assistant.link',
+                'PERSONA_LINK_SIGNING_IDENTITY': 'Developer ID Application: Sample (TEAM123)',
+                'PERSONA_LINK_VERSION': '1.2.3',
+                'PERSONA_LINK_BUILD': '202611301200',
+                'APPLE_API_KEY_ID': 'KEY123',
+                'APPLE_API_ISSUER': 'ISSUER123',
+                'APPLE_API_KEY': 'TEST-PRIVATE-KEY-MATERIAL',
+            },
+            capture_output=True, text=True, timeout=60,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertTrue(key_seen.is_file(), 'notarytool did not see the generated AuthKey.p8')
+        seen_path = Path(key_seen.read_text().strip())
+        self.assertFalse(seen_path.exists(), f'private key file leaked after release failure: {seen_path}')
+        self.assertEqual(list(isolated_tmp.iterdir()), [], 'release temp directory leaked after failure')
+
+    def test_cached_helper_replaces_stale_incomplete_cache_directory(self):
+        config = {'app': {'bundle_id': 'org.sample.assistant'}}
+        self.built_ids(self.build(config))
+        cache_entries = list((self.tmp / 'screen-cache').iterdir())
+        self.assertEqual(len(cache_entries), 1)
+        stale_dir = cache_entries[0]
+        (stale_dir / 'PersonaScreen').unlink()
+        self.assertTrue(stale_dir.is_dir())
+
+        result = self.build(config)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((stale_dir / 'PersonaScreen').is_file())
+        self.assertFalse(any(p.name.endswith('.part') for p in stale_dir.iterdir()))
+
+    def test_cached_helper_cleans_scratch_dir_on_swift_build_failure(self):
+        isolated_tmp = self.tmp / 'scratch-tmp'
+        isolated_tmp.mkdir()
+        xcrun_stub = self.tmp / 'bin/xcrun'
+        xcrun_stub.write_text(
+            '#!/bin/bash\n'
+            'if [ "${1:-}" = --sdk ]; then echo 27.2; exit 0; fi\n'
+            'echo "swift build failed" >&2\n'
+            'exit 1\n'
+        )
+        xcrun_stub.chmod(xcrun_stub.stat().st_mode | stat.S_IXUSR)
+        result = self.build({'app': {'bundle_id': 'org.sample.assistant'}}, TMPDIR=str(isolated_tmp))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(list(isolated_tmp.iterdir()), [], 'swift build scratch directory leaked on failure')
+        screen_cache = self.tmp / 'screen-cache'
+        self.assertEqual(list(screen_cache.iterdir()) if screen_cache.exists() else [], [],
+                         'failed swift build poisoned helper cache directory')
+        self.assertNotIn('/PersonaScreen', result.stderr)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -42,7 +42,8 @@ that the other engines are turned off by a pick outside the set (Android `Engine
   operations (reading the screen, sending, keys, closing) still go to the host the pane belongs to. Changing only the default resets nothing; changing
   the set itself works like switching engines did (live terminal views end, the session list is rebuilt). A session without a remembered terminal host
   continues in the default engine: Orca continues Claude Code, Codex, TRAE CLI and pi sessions as herdr does and refuses an omp one
-  (`orca_resume`, "Resuming in Orca" below); Paseo takes over sessions it can resume.
+  (`orca_resume`, "Resuming in Orca" below); Paseo takes over sessions it can resume; T3 Code continues only the sessions its threads
+  run (their rows name their transcripts, "T3 Code" below) and refuses the rest.
   Retirement checks the session's own host under any default: it stops the agent and keeps its terminal,
   unless the user requests closing it. Runtime-owned sessions remain protected.
 - **The empty set**: no terminal host. Agents shows transcripts, runtimes (DSH, pi, opencode) and botmux sessions only; starting or continuing a
@@ -475,8 +476,8 @@ required evidence still opens the tab and leaves it open. Git worktrees, branche
 
 ## Tern
 
-[Tern](https://stencil.so) is Stencil's multiplexing terminal. The node drives it through its `tern` command line (`server/internal/terncli`,
-`node/hosttern.go`, #2154): nothing else to install, and `tern` is found on PATH, in `~/.local/bin` or in the app bundle
+[Tern](https://stencil.so) is Stencil's multiplexing terminal. The node drives it through its `tern` command line (`server/internal/modules/engines-extra/terncli`,
+`server/internal/modules/engines-extra/ternhost`, wired through `server/internal/node/engineport`, #2154): nothing else to install, and `tern` is found on PATH, in `~/.local/bin` or in the app bundle
 (`/Applications/Tern.app/Contents/MacOS/tern`), so a node with only the system's PATH (launchd, systemd) finds it too.
 
 - **Spaces, slots, panes**: Tern's sessions are spaces and their tabs slots; every terminal block is a pane, `tern:<block id>` (the number Tern
@@ -498,13 +499,13 @@ required evidence still opens the tab and leaves it open. Git worktrees, branche
   directory, then the launcher is typed with `tern run`. `tern rename` names sessions and tabs. Closing a pane closes its block; a session left with
   no blocks that no window shows (one Persona opened) is ended, since Tern keeps an empty session otherwise.
 - **Not yet**: live terminal and phone takeover (no stream), new worktrees, events from windows other than the first.
-- **Live test**: `go test -tags ternlive -run TernLive ./internal/node/ -v` opens a hidden session of its own, drives it and closes it again;
+- **Live test**: `go test -tags ternlive -run TernLive ./internal/modules/engines-extra/ternhost -v` opens a hidden session of its own, drives it and closes it again;
   the user's own sessions are only counted. Pitfalls: `docs/lessons/tern.md`.
 
 ## Rex
 
-Rex is a multiplexing terminal driven through its `rex` CLI and server control API (`server/internal/rexcli`,
-`server/internal/node/hostrex.go`, #12334). `rex` is located on PATH, in `~/.local/bin/rex`, or on macOS inside
+Rex is a multiplexing terminal driven through its `rex` CLI and server control API (`server/internal/modules/engines-extra/rexcli`,
+`server/internal/modules/engines-extra/rexhost`, wired through `server/internal/node/engineport`, #12334). `rex` is located on PATH, in `~/.local/bin/rex`, or on macOS inside
 `~/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex` and
 the Rex app bundles. Every command passes `--autostart=false` so probing and snapshotting never launch a Rex server
 unexpectedly.
@@ -513,15 +514,19 @@ unexpectedly.
   panes stored as `rex:<block id>` (where `<block id>` is Rex's full `block:<uuid>`, matching the `REX_BLOCK`
   environment variable Rex sets in block processes and Persona hooks read via `nodeclient.HookPane`). Non-terminal
   blocks (such as onboarding) are skipped.
-- **Agents**: Rex does not report which Agent runs in a block, so each refresh calls `block call process` (up to four
-  in parallel) and identifies `claude`, `codex` (including behind `node`/`bun`), and `traex` from the foreground
-  process while ignoring shells and nested classic `herdr`. Claude Code state is read from `sessions/<pid>.json`,
-  transcripts, hooks, and screen dialogs, using the same path as Tern.
+- **Agents**: Each refresh reads `block call process` (up to four blocks in parallel). With a live non-shell foreground
+  outside nested classic `herdr`, `block call program_status` supplies [OSC 7501 program reports](https://www.superlogical.com/rex/docs/build/program-status).
+  A report must match the foreground's PID and process name. Rex can retain a finished program's report at the shell
+  prompt. A blocked child record for the same Agent can take priority over its root record. The node keeps the
+  selected record's kind and uses a matched Claude Code or Codex report to decide when to read the screen for a
+  dialog. When no usable record is available, Persona identifies the Agent from the foreground and uses the same
+  Claude Code session file, transcript, hook and screen checks as Tern.
 - **Changes**: `rex --autostart=false events --all --json` streams server, session and block events (block events
   come only with `--all`). Every `rex` command is a client of its own, so the `client_*` server events and the
   `client_connected` / `client_disconnected` session events the node's own calls raise are ignored, or each refresh
   would set off the next. Sessions, windows, blocks and labels changing, and the terminal events `process_changed`,
-  `child_exited`, `title_changed` and `pwd_changed`, trigger a refresh; `bell` and `desktop_notification` an urgent one.
+  `child_exited`, `title_changed`, `pwd_changed`, `program_status_changed` and `program_status_removed` trigger a
+  refresh. Entering or leaving `blocked`, a bell, or a desktop notification raises refresh priority.
 - **Screens and input**: `rex capture --format=vt --trim` reads colored screens (and `--unwrap` for unwrapped recent
   reads). `Prompt` verifies an Agent is in front, sends a `block.event` paste (neutralizing escapes), pauses, rechecks
   foreground, and presses `enter` via `rex send-key`. `SendText` writes to `rex send` over stdin.
@@ -547,6 +552,18 @@ all talk to that server. With T3 Code enabled, the node runs an in-process runti
   digits of the id's SHA-256 follow (`t3code-mcp_<uuid>-<hash>`), so two thread ids never share a session id. Messages, reasoning and tool calls are shown;
   checkpoints and other bookkeeping items are not. A call T3 Code records as a dynamic tool shows under its own tool's name with its input (an
   AskUserQuestion as the questions it asked), and a question as its text, options and, once answered, its answer, not as raw JSON.
+- **A thread's Claude conversation** (`node/t3codebridge_transcripts.go`): a thread on a Claude provider runs Claude Code through its SDK,
+  so its conversation is also a Claude transcript on this computer, which the node used to list a second time as a session not running;
+  a message to that row asked T3 Code to take a session over, which the bridge cannot, and was refused. T3 Code's MCP tools and command
+  line do not say which Claude session a thread runs; its state database does (`statev2.sqlite` beside `server-runtime.json`: the
+  latest provider thread of each thread, its driver and native session). The bridge reads it read-only with the system `sqlite3`, again
+  only when a Claude thread's latest run or status changes, and the thread's row names that transcript (`transcript`, as Paseo's rows
+  do, [runtimes.md](runtimes.md)): the thread is listed once, its content (messages, tools, pictures, sub-Agents) is read from the
+  transcript as for an agent in a terminal, and a message or a Resume addressed to the transcript goes to the thread
+  (`takeOverInRuntime`). A thread whose latest provider thread is not Claude's names none, and a database the bridge cannot read (no
+  `sqlite3`, another schema) names none: those threads are listed and read through `/mcp` as before. A Claude session no thread runs
+  is still refused, nothing sent. Only the latest Claude session of a thread is named: an earlier one (a thread whose provider thread
+  T3 Code replaced) stays listed as a session not running.
 - **Waiting on the user**: a run that asks a question or wants an approval keeps running in T3 Code, and its thread's status says only
   `running`; T3 Code's `waiting` means background work the run still holds. So for each live thread the bridge reads `pendingRequestCount`
   (`t3_thread_read`, as T3 Code's own command line does), and a thread with one or more is Needs you; `waiting` with none is working. A server
@@ -560,7 +577,54 @@ all talk to that server. With T3 Code enabled, the node runs an in-process runti
 - **Writing**: a message is `t3 thread send` and a new thread `t3 thread start` (the message on standard input; pictures below), which run with the machine
   owner's authority as T3 Code's own clients do. A session the bridge issues has T3 Code's narrowest mode ceiling (approval-required), which
   would refuse sending to threads in T3 Code's default full-access mode. A new thread goes to the T3 project whose folder is the deepest one holding
-  the chosen directory, with that project's default model and mode; a directory outside every T3 project is refused.
+  the chosen directory, in the permission mode picked (below), else that project's default mode; a directory outside every T3 project is refused.
+- **Provider and model of a new thread** (`node/t3codebridge_models.go`): T3 Code starts a thread with the model its caller passes, else
+  its default model for the project, options and all: the project's own, else the default for all projects (Settings › Threads › New
+  threads › Model); it refuses a start when there is neither ("Pass modelSelection: the project has no default model"). That default may be
+  unset, and a start with a launcher has to run that launcher's kind of agent, so the bridge passes the provider and model itself
+  (`t3 thread start --provider --model`, `t3_thread_launch`'s `modelSelection`), from the launcher, its kind of agent (the node passes
+  `agent_type` to T3 Code's bridge) and the model the start asked for, T3 Code's default model and what `orchestrator_capabilities` lists.
+  `t3_project_list` names a project's default only when the project sets one, and no MCP tool answers the default for all projects, so the
+  bridge reads that one from the server's settings (`defaultModelSelection` in `settings.json`, beside the `server-runtime.json` it finds
+  the server by); unset or unreadable, it knows only the projects' own defaults. Below, "the default model" is the project's, else that one:
+  - the provider is T3 Code's provider instance named as the launcher; else, among the usable ones (enabled, installed, signed in: no
+    constraint listed) of the launcher's kind (Claude Code `claudeAgent`, Codex `codex`, Antigravity `antigravity`, Cursor `cursor`, Pi `pi`,
+    OpenCode `opencode`), the default model's instance, else the one named after the driver, else the first listed;
+  - the model is the one picked when that provider offers it (a model it does not offer is logged and left out); else the default model
+    when it is that provider's; else the first model T3 Code lists for it, the top of its model picker in the user's order;
+  - a thread on the default model's provider and model starts with the default's options (the thinking effort among them, below), as
+    T3 Code starts a thread that names no model: a model named with no options would run at that model's own defaults (#21640);
+  - a start that names neither a launcher nor a model while there is a default model leaves both to T3 Code.
+
+  A launcher of a kind T3 Code has no usable provider of (Antigravity turned off, TRAE CLI) is refused with `launcher_kind_missing` (409),
+  naming the providers it can use: at the start, and again at a waiting session's first message, as T3 Code's providers may change
+  between them. Nothing is sent.
+- **Thinking effort and permission mode of a new thread** (`node/t3codebridge_modes.go`): T3 Code takes a thread's effort as a model
+  option and its permission mode as the thread's runtime and interaction modes, and neither can be changed from outside T3 Code once
+  the thread runs, so the `effort` and `permission_mode` New Agent sends go with the start that makes the thread:
+  - the effort is the model's thinking option as `orchestrator_capabilities` lists it (Claude's `effort`, Codex's `reasoningEffort`,
+    Antigravity's `thought_level`), set to the level picked when the model takes it, else to the nearest level it takes below it, else
+    the lowest above it (in the order none, minimal, low, medium, high, xhigh, max, ultra; T3 Code's own words such as `ultrathink` or
+    `default` are never picked). It goes on `t3 thread start --option <id>=<level>` or in `t3_thread_launch`'s `modelSelection.options`.
+    A model that lists no thinking option, or a project default model T3 Code does not describe, starts at its own default, logged.
+    A start that picks no effort runs at T3 Code's: the default model's, from its options, when the thread runs that provider and model
+    (above), else the model's own default; a picked effort on the default model replaces only the thinking option of its options.
+    T3 Code does not list a thread's options, so the session shows the effort Persona started it with, kept in the bridge's memory;
+  - the permission mode is T3 Code's mode of the same reach: Ask First (`default`) `approval-required`, Auto-Edit (`acceptEdits`)
+    `auto-accept-edits`, Auto (`auto`) `auto`, Allow Everything (`bypassPermissions`) `full-access`, Plan Only (`plan`)
+    `approval-required` with the `plan` interaction mode (the node refuses Plan Only first, as the bridge does not promise read-only
+    starts, `caps.readonly`). A provider that lists the runtime modes it runs and lacks that one runs the broadest it has below it, and
+    the session shows the mode the thread runs in; one with none below it, and a mode T3 Code has no equal of, are refused with a line
+    saying so, at the start and at a waiting session's first message, never started in a broader mode. A start that picks no mode
+    keeps the project's default mode, as before;
+  - `t3 thread start` takes no mode, so a start that picks one is launched with `t3_thread_launch` and its `runtimeMode` and
+    `interactionMode`. T3 Code never starts a thread above its caller's ceiling: an approval-required start goes with the bridge's own
+    session, held to that ceiling, and a broader one with a full-access session signed in for that start (`Persona start <id>`) the
+    way pictures are (below) and revoked after it. A thread in approval-required asks before every change, and those approvals are
+    answered in T3 Code, not from the phone (below).
+- **What a waiting session shows**: until its first message, a waiting session (below) shows the agent, model, effort and mode its
+  thread would start with if it started now, picked by the rules above (the agent of the launcher's kind when T3 Code cannot be asked);
+  they are picked again at the first message, after which the session shows the thread as T3 Code lists it.
 - **Starting without a first message**: T3 Code starts a thread only with its first message, while the apps' New Agent starts a
   Claude Code session with none and sends what was typed as an ordinary message once the session is there. Such a start opens a
   waiting session of the bridge's own (`t3code-new-<uuid>`, idle and empty, in the project that holds the directory;
@@ -571,7 +635,8 @@ all talk to that server. With T3 Code enabled, the node runs an in-process runti
 - **Pictures**: `t3 thread send` and `t3 thread start` take text only, so a message with pictures goes through T3 Code's MCP tools for
   outside clients (`node/t3codebridge_pictures.go`): each picture is announced with `t3_attachment_prepare_upload`, its bytes are POSTed to
   the upload address on the server's own origin, and `t3_thread_send_attachments` sends the message with them to its thread, or
-  `t3_thread_launch` starts a thread with them as `t3 thread start` does (a start, or a waiting session's first message). Those tools refuse a
+  `t3_thread_launch` starts a thread with them as `t3 thread start` does (a start, or a waiting session's first message), with the effort and
+  mode picked. Those tools refuse a
   thread above the caller's mode ceiling, so each such message is sent with a session of its own at full access, as the t3 command line signs
   in for each of its commands: the bridge registers an MCP client named `Persona pictures <id>` with T3 Code's sign-in for MCP clients
   (`/oauth/mcp/register`), approves it at full access with a one-time pairing code from `t3 auth pairing create` (two minutes, the scopes a
@@ -579,12 +644,12 @@ all talk to that server. With T3 Code enabled, the node runs an in-process runti
   message is sent (`t3 auth session revoke`, found by its name in `t3 auth session list`). Uploads a refused send leaves are discarded. T3
   Code takes PNG, JPEG, GIF and WebP pictures, at most 10 MB each and 8 in a message; a message with any other is refused whole
   (`image_input_unsupported`), never sent without them. A start through the node still carries its pictures as saved files named in its
-  prompt, as for every runtime but Antigravity's. T3 Code's MCP timeline leaves a message's attachments out, so the session's history in
-  Persona shows the message's text and T3 Code shows its pictures.
+  prompt, as for every runtime but Antigravity's. T3 Code's MCP timeline leaves a message's attachments out, so a thread read through it
+  (one whose row names no Claude transcript, above) shows the message's text in Persona and its pictures in T3 Code.
 - **Interrupting and closing**: Stop is `t3_thread_interrupt`, which the session's ceiling allows only for threads at approval-required; a
   thread above it is refused with a line saying to stop it in T3 Code. Closing archives the thread.
 - **Not supported**: answering approvals (T3 Code's MCP tools cannot) and questions in threads above approval-required (both show as Needs
-  you and are answered in T3 Code), changing modes, choosing the model, worktrees, rewinding. The tests run a synthetic MCP server and
+  you and are answered in T3 Code), changing a thread's mode, effort or model after it started, worktrees, rewinding. The tests run a synthetic MCP server and
   command line; starts and pictures were also checked against a throwaway T3 Code 0.1.11 server.
 
 ## tmux (approvals only)
@@ -804,6 +869,7 @@ for Claude Code plain `claude --resume <id>`. Persona-created Claude uses launch
 
 Persona therefore reports its own recovery command for each Claude pane (`resume_argv`, only this pane):
 `eval "<Persona's original launch command, --resume <id>>"`. herdr types it into the pane shell during restore, retaining ~/.zshrc launchers.
+On Windows, where herdr restores into PowerShell unless `[terminal] default_shell` names another shell, a PowerShell pane gets the same command handed to Git Bash instead (#9853, "herdr" in [windows.md](../operations/windows.md)).
 
 - User-started terminal claude is not reported; herdr restores normally; user `config.toml` untouched.
 - Older Persona sessions / sessions predating node restart (launcher in node session records): report once on refresh if running in herdr.
@@ -900,7 +966,7 @@ hubs and logs (`docs/protocol/rolling-upgrade-compatibility.md`, "Orca refusals 
 | `engine_missing` | `not_running`, `not_installed`, `incompatible`, `unavailable`, `start_failed`, `resume_unavailable`, `not_enabled`, `none` | the engine could not take the start or resume; `engine` names it, except for `none` (no engine turned on) |
 | `not_running` | `engine`, `directory_gone`, `resume_timeout`, `agent_exited` | a message to a session that is not running (`node/sendsafe.go`, `node/pi.go`) |
 | `not_delivered` | `terminal_refused`, `terminal_finished`, `screen_unreadable` | nothing was typed |
-| `agent_busy` | `terminal_changed` | a Close of a stopped Agent whose terminal changed (`node/orca_terminal_close.go`) |
+| `agent_busy` | `terminal_changed` | a Close of a stopped Agent whose terminal changed (`node/orca_terminal_close.go`); for a herdr terminal that holds something else, `occupant` (`agent`, `command`, `shell`) with `program`, `title`, `folder`, `working` and a `close_token` the user's confirmation sends back as `terminal_token` (`node/close_occupant.go`, #22965) |
 | `terminal_open_failed`, `tab_close_failed`, `pane_close_failed`, `pane_split_failed` | | the engine would not open, close or split; its words in the summary (`detail`) |
 | `tab_name_invalid`, `tab_gone`, `pane_gone` | | the terminal browser's checks (`node/panes_actions.go`) |
 | `pane_has_agent`, `pane_not_at_prompt`, `pane_foreground_unknown`, `pane_directory_unknown` | `unreadable` (the last but one) | Run Agent Here's checks |

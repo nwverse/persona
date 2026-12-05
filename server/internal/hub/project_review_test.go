@@ -182,8 +182,8 @@ func TestProjectReviewRelayFailureKeepsSendReceipt(t *testing.T) {
 		"target":{"machine_id":"box","session_id":"review"},"app_inputs":true,"projects":["project-one"]}}`), 0600); err != nil {
 		t.Fatal(err)
 	}
-	dialAssistantWithStore(t, h, server.URL, false, manager, func(o *assistant.BusOptions) { o.ConfigFile, o.Outbox = config, manager })
 	h.store = relayDownStore{store}
+	dialAssistantWithStore(t, h, server.URL, false, manager, func(o *assistant.BusOptions) { o.ConfigFile, o.Outbox = config, manager })
 	const token = "relay-down-device-token"
 	if err := store.CreateDeviceToken(ctx, db.DeviceToken{ID: "relay-down-device", Name: "Test app", Role: roleFull}, hashToken(token)); err != nil {
 		t.Fatal(err)
@@ -466,7 +466,8 @@ func TestProjectReviewFirstInputBeforeListing(t *testing.T) {
 		want     bool
 	}{
 		{"plain Agent", trusted, proto.Session{SessionID: "plain", Cwd: "/code"}, false, true},
-		{"space", trusted, proto.Session{SessionID: "space", Cwd: "/code", Space: "health"}, false, false},
+		{"non-health space", trusted, proto.Session{SessionID: "notes", Cwd: "/home/u/.persona/tracks/qa-notes", Space: "qa-notes"}, false, true},
+		{"health space", trusted, proto.Session{SessionID: "space", Cwd: "/code", Space: "health"}, false, false},
 		{"meeting", trusted, proto.Session{SessionID: "meeting", Cwd: "/code", Origin: "meeting"}, false, false},
 		// Before the computer lists a start with the metadata that says so, where it runs decides.
 		{"health folder", trusted, proto.Session{SessionID: "health-cwd", Cwd: "/home/u/.persona/health/reports"}, false, false},

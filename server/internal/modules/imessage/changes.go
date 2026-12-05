@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/imessagewire"
 	"github.com/nwverse/persona/server/internal/lazyre"
 )
 
@@ -28,12 +29,14 @@ type ChangesPage struct {
 	More    bool    `json:"more,omitempty"`
 }
 
-// Keep modes: which conversations go to Persona.
+// Keep modes: which conversations go to Persona. The values are the imessagewire contract constants, so the Mac
+// reader and the manager's scoped calls speak the same strings; the old module names stay as aliases.
 const (
 	// KeepContacts: one where someone is in this Mac's contacts, or the user has written: what a person would call a
 	// conversation, without the codes, banks and parcels that come from numbers nobody saved.
-	KeepContacts = "contacts"
-	KeepAll      = "all"
+	KeepContacts = imessagewire.KeepContacts
+	// KeepAll lists every conversation (the app's own view).
+	KeepAll = imessagewire.KeepAll
 )
 
 // ErrTooManyAssociations means a read would exceed its bounded expansion of message-to-chat associations.
@@ -284,7 +287,7 @@ ORDER BY m.date DESC, m.ROWID DESC, j.chat_id LIMIT %d`, appleNanos(since), scan
 		if m.Retracted != 0 {
 			continue
 		}
-		if text, ok := m.text(); ok && strings.Contains(strings.ToLower(text), q) {
+		if text, ok := m.text(); ok && strings.Contains(strings.ToLower(MaskCodes(text)), q) {
 			found = append(found, m)
 		}
 	}

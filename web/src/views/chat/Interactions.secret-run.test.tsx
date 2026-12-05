@@ -7,7 +7,7 @@
 // only a bare decline or an allow with the password alone. The hub is faked (apiOp).
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 vi.hoisted(() => {
   window.matchMedia ??= ((query: string) => ({ matches: false, media: query, onchange: null, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {}, dispatchEvent: () => false })) as typeof window.matchMedia;
 });
@@ -18,7 +18,10 @@ vi.mock("../../lib/ops", () => ({
     return {};
   }),
 }));
-import { InteractionCard } from "./Interactions";
+import { InteractionCard, preloadInteractionCards } from "./Interactions";
+
+// these cards load with the first such interaction (#20767): in, so each draws at once
+beforeAll(() => preloadInteractionCards());
 import { setToken } from "../../lib/api";
 import { answerCard } from "../../lib/card-answer";
 import { NOTE_MESSAGE, planClick } from "../../lib/notification-answer";

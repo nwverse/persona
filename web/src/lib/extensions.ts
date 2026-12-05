@@ -9,7 +9,7 @@ import { refreshExtensionPlaces } from "./extension-slots";
 import { EXTENSIONS_CHANGED } from "./extension-prompts";
 import type { Contribution, DependencyState, PackMember } from "./extension-model";
 import type { ExtensionAuth, ExtensionTool } from "./extension-auth";
-import type { SetupGuideSpec, SetupGuideStep } from "./extension-wire";
+import type { Platform, SetupGuideSpec, SetupGuideStep } from "./extension-wire";
 import { clock } from "./format";
 import type { SecretReference } from "./secret-reference";
 import type { ScopedAssistantClient } from "./scoped-assistant-api";
@@ -34,6 +34,8 @@ export interface HubExtension {
   source?: string;
   enabled?: boolean;
   description?: string;
+  /** Client platforms supported by the installed release's UI. Omitted means all. */
+  clients?: Platform[];
   /** Public catalog artwork: absolute HTTPS without URL credentials; absent on older hubs. */
   icon_url?: string;
   /** Cumulative package downloads across all versions, not users or Persona installations. Explicit zero is meaningful. */
@@ -370,6 +372,8 @@ export const removeHandoffRule = (id: string, rule: string, client?: ScopedAssis
   extensionWrite(id, `handoff-rules/${enc(rule)}`, { method: "DELETE" }, client).then(changed);
 export const clearExtensionSecret = (id: string, name: string, client?: ScopedAssistantClient) =>
   extensionWrite(id, `secrets/${enc(name)}`, { method: "DELETE" }, client).then(changed);
+export const revokeImpliedEvents = (id: string, client?: ScopedAssistantClient) =>
+  extensionWrite(id, "implied-events", { method: "DELETE" }, client).then(changed);
 
 export function isExtensionConfigConflict(error: unknown): error is ApiError {
   return error instanceof ApiError && error.status === 409 && error.code === "settings_moved";

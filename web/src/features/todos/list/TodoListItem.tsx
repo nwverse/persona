@@ -1,9 +1,10 @@
-import { memo, useContext, useLayoutEffect, useState, type MouseEvent, type ReactNode } from "react";
+import { memo, useContext, useId, useLayoutEffect, useState, type MouseEvent, type ReactNode } from "react";
 import { formatDate, t } from "../../../i18n";
 import { useStore } from "../../../lib/store";
 import { reviewBadge } from "../../../lib/supervision";
 import { cancellationReason, seenCanFile } from "../../../lib/todo-details";
 import {
+  isDeliveredUnseen,
   isPersonalSlimRow,
   repoCountOf,
   selectSlimLine2Badges,
@@ -60,7 +61,7 @@ interface TodoGoalRowControl {
 }
 
 const SLIM_CUE_TONE: Record<SlimCueTone, string> = {
-  attention: "text-attention font-medium",
+  attention: "text-status-needs-ink font-medium",
   red: "text-red",
   green: "text-green",
   orange: "text-orange",
@@ -148,6 +149,9 @@ export const TodoListItem = memo(function TodoListItem({
   const thread = useStore((s) => todoThreadsOn(s.features)) ? boundThread(todo) : undefined;
   // a failed start still waiting on the owner reads open, not done, with why it did not start (#3713), in every grouping
   const open = checksAsOpen(todo, effectiveSection);
+  const executionLabel = open && !hasRestStatus && (status === "queued" || status === "not_started" || status === "working")
+    ? <span data-testid="todo-status" className="shrink-0 whitespace-nowrap">{look.label}</span>
+    : null;
   const completeLabel = todo.kind === "concern" ? t("todos.report_concern_action") : t("todos.complete_todo");
   const failedOpen = open && Boolean(todo.start_error);
   // Selecting several (2026-12-01): a check box in place of the tick ring, and a click, Space or Shift+click picks the
@@ -160,12 +164,15 @@ export const TodoListItem = memo(function TodoListItem({
     if ((e.target as HTMLElement).closest("button, a, input, select, textarea, summary")) return;
     activate(e);
   };
+  const cueId = useId();
+  const completionDescription = slim && isDeliveredUnseen(todo) ? cueId : undefined;
   // the row's own button: opens the to-do, or while selecting is the row's checkbox
   const openButton = (
     <button
       type="button"
       data-testid="todo-row-open"
       aria-label={todo.title}
+      aria-describedby={completionDescription}
       role={bulk ? "checkbox" : undefined}
       aria-checked={bulk ? bulk.selected : undefined}
       aria-current={!bulk && selected ? "true" : undefined}
@@ -175,8 +182,14 @@ export const TodoListItem = memo(function TodoListItem({
       className="absolute inset-0 cursor-pointer rounded-[inherit] focus-visible:outline-2 focus-visible:outline-accent"
     />
   );
-  // Its menu (#4429): a right click opens it at the pointer, the menu key and Shift+F10 on the row
-  const menu = onMenu && !bulk ? contextMenuProps((at) => onMenu(todo, at, open)) : undefined;
+  // Its menu (#4429): a right click opens it at the pointer, the menu key and Shift+F10 on the row; while selecting
+  // (the owner, 2026-12-03), a right click picks the row and opens what the selection bar does, for all picked
+  const menu = bulk
+    ? contextMenuProps((at) => {
+      if (!bulk.selected) bulkStore?.toggle(todo.id);
+      bulkStore?.openMenu?.(at);
+    })
+    : onMenu ? contextMenuProps((at) => onMenu(todo, at, open)) : undefined;
   const reorganizeRegistry = useContext(ReorganizeVisibilityContext);
   useLayoutEffect(() => {
     if (!onToggleReorganize || !reorganizeRegistry) return;
@@ -288,6 +301,7 @@ export const TodoListItem = memo(function TodoListItem({
             )}
           </span>
           <span className="flex shrink-0 items-center gap-1.5 text-submeta text-ink-3 tabular-nums">
+            {executionLabel}
             {highPriority && (
               <span
                 data-testid="todo-priority-subtle"
@@ -402,13 +416,13 @@ export const TodoListItem = memo(function TodoListItem({
           ) : null;
         case "goal_blocked":
           return goalSummary && goalSummary.blockedCount > 0 ? (
-            <span key="goal_blocked" data-testid="todo-goal-blocked" className={cx("shrink-0 truncate whitespace-nowrap font-medium text-attention", badgeMaxClass)}>
+            <span key="goal_blocked" data-testid="todo-goal-blocked" className={cx("shrink-0 truncate whitespace-nowrap font-medium text-status-needs-ink", badgeMaxClass)}>
               {t("todos.goal_blocked", { count: goalSummary.blockedCount })}
             </span>
           ) : null;
         case "child_needs_you":
           return !goalSummary && childSummary && childSummary.needs_you > 0 ? (
-            <span key="child_needs_you" data-testid="todo-child-summary-needs-you" className={cx("shrink-0 truncate whitespace-nowrap font-medium text-attention", badgeMaxClass)}>
+            <span key="child_needs_you" data-testid="todo-child-summary-needs-you" className={cx("shrink-0 truncate whitespace-nowrap font-medium text-status-needs-ink", badgeMaxClass)}>
               {t("todos.goal_blocked", { count: childSummary.needs_you })}
             </span>
           ) : null;
@@ -529,7 +543,7 @@ export const TodoListItem = memo(function TodoListItem({
         <div className="min-w-0 flex-1">
           {/* Line 1: status dot + truncated title + compact right anchor */}
           <div className="flex min-w-0 items-center gap-1.5" data-testid="todo-slim-line1">
-            {open && <StatusMark state={dotState} size="sm" />}
+            {open && <StatusMark state={dotState} size="sm" label={!executionLabel} />}
             <span
               title={todo.title}
               className={cx(
@@ -543,6 +557,7 @@ export const TodoListItem = memo(function TodoListItem({
             </span>
             {view.ultracode && <UltraMark size={11} />}
             <span className="flex shrink-0 items-center gap-1.5 text-submeta text-ink-3 tabular-nums">
+              {executionLabel}
               {highPriority && (
                 <span
                   data-testid="todo-priority-subtle"
@@ -630,6 +645,7 @@ export const TodoListItem = memo(function TodoListItem({
               {line2Budget.shown.map(renderLine2Badge)}
               {cue && (
                 <span
+                  id={completionDescription}
                   data-testid={cue.testId}
                   data-ask={cue.askOutcome}
                   title={cue.text}
@@ -671,7 +687,7 @@ export const TodoListItem = memo(function TodoListItem({
   const overdue = open && isOverdue(todo);
   const high = todo.priority === "high" && !todo.done_at;
   const remind = Boolean(todo.remind_at && !todo.reminded_at && !todo.done_at);
-  const stateShown = open && !parkedRow && look.tone !== "off";
+  const stateShown = open && !parkedRow && (look.tone !== "off" || (status === "not_started" && todo.view?.reason === "rest"));
   // bold where the row asks for the user: the sidebar's To-dos badge counts it, it needs them, its work is unread
   const emphasis = open && (Boolean(view.owner) || dotState === "needs_you" || dotState === "unread");
   const urgent = view.urgentLine && !parkedRow && todo.wait == null;

@@ -1,10 +1,11 @@
 // "Edit" on an open plan card (iOS PlanEditSheet): the task comes first; engineering choices stay under Advanced options.
 import { useEffect, useRef, useState } from "react";
-import { PLAN_PERMISSIONS, planEditsChanged, planEditsOf, planEditsToSend, type PlanTask, type PlanTaskEdit, type TaskPlan } from "../../lib/feed";
+import { type PlanTask, type PlanTaskEdit, type TaskPlan } from "../../lib/feed";
+import { PLAN_PERMISSIONS, planEditsChanged, planEditsOf, planEditsToSend } from "../../lib/plan-edits";
 import { getState, hubHas, useStore } from "../../lib/store";
 import { machineStartBlocked, planOffersUltracode, ULTRACODE_FEATURE } from "../../lib/ultracode";
 import { Button, Dialog } from "../../ui/atoms";
-import { Icon } from "../../ui/icons";
+import { DisclosureSection } from "../../ui/DisclosureSection";
 import { askConfirm } from "../../ui/confirm";
 import { UltracodeStartRow } from "../chat/UltracodeControls";
 import { t } from "../../i18n";
@@ -35,12 +36,13 @@ export function modelPlaceholder(planned?: string, tier?: string): string {
 /** `ultracode`: each task's choice on the card, where "Edit" starts from: kept while its computer can't (the switch is
  *  drawn off, and what Start sends turns it off there), so moving the task to one that can turns it back on.
  *  Keep the submit-only normalization here, off the first screen, and compare against the unedited plan. */
-export function PlanEditDialog({ plan, original, ultracode, onClose, onStart }: { plan: TaskPlan; original: TaskPlan; ultracode?: readonly boolean[]; onClose: () => void; onStart: (edits: Partial<PlanTask>[]) => void }) {
+export function PlanEditDialog({ plan, original, coveredIndices, ultracode, onClose, onStart }: { plan: TaskPlan; original: TaskPlan; coveredIndices?: ReadonlySet<number>; ultracode?: readonly boolean[]; onClose: () => void; onStart: (edits: Partial<PlanTask>[]) => void }) {
   const machines = useStore((s) => s.machines);
   const features = useStore((s) => s.features);
   const ultracodeOffered = hubHas(features, ULTRACODE_FEATURE);
   const [before] = useState<PlanTaskEdit[]>(() => planEditsOf(plan, ultracode));
   const [tasks, setTasks] = useState<PlanTaskEdit[]>(before);
+  const isCoveredRow = (i: number) => Boolean(original.tasks[i]?.skipped || coveredIndices?.has(i));
   const firstPrompt = useRef<HTMLTextAreaElement>(null);
   useEffect(() => firstPrompt.current?.focus({ preventScroll: true }), []);
   const set = (i: number, patch: Partial<PlanTaskEdit>) => setTasks((list) => list.map((x, j) => (j === i ? { ...x, ...patch } : x)));
@@ -48,7 +50,8 @@ export function PlanEditDialog({ plan, original, ultracode, onClose, onStart }: 
     if (!planEditsChanged(before, tasks)) return onClose();
     void askConfirm({ title: t("assistant-taskeditor.plan_edit_discard"), message: t("assistant-taskeditor.plan_edit_discard_body"), confirmLabel: t("assistant-taskeditor.plan_edit_discard_action"), destructive: true }).then((ok) => ok && onClose());
   };
-  const ready = tasks.every((x) => x.title.trim() && x.cwd.trim() && x.prompt.trim());
+  const ready = tasks.every((x, i) => isCoveredRow(i) || (x.title.trim() && x.cwd.trim() && x.prompt.trim()));
+  const firstEditableIndex = tasks.findIndex((_, i) => !isCoveredRow(i));
   return (
     <Dialog
       open
@@ -66,6 +69,17 @@ export function PlanEditDialog({ plan, original, ultracode, onClose, onStart }: 
     >
       <div className="flex flex-col gap-5" data-testid="plan-edit">
         {tasks.map((task, i) => {
+          if (isCoveredRow(i)) {
+            const origTask = original.tasks[i];
+            return (
+              <div key={i} className="flex items-center justify-between gap-2 rounded-control bg-inset px-3 py-2 text-meta text-ink-2">
+                <span className="truncate font-medium line-through decoration-ink-3/50">{task.title}</span>
+                <span className="shrink-0 whitespace-nowrap rounded-full bg-field px-2 py-0.5 text-submeta">
+                  {origTask?.covered_by ? t("assistant-tasks.plan_covered_running") : t("assistant-tasks.plan_overlap_skipped_label")}
+                </span>
+              </div>
+            );
+          }
           const id = `plan-${plan.id}-${i}`;
           const known = machines.some((m) => m.id === task.machine);
           const advancedSummary = [
@@ -79,7 +93,7 @@ export function PlanEditDialog({ plan, original, ultracode, onClose, onStart }: 
               <legend className="mb-2 text-[12px] font-semibold text-ink-3">{tasks.length > 1 ? t("assistant-taskeditor.plan_edit_task_n", { n: i + 1 }) : t("assistant-taskeditor.plan_edit_task")}</legend>
               <div>
                 <label htmlFor={`${id}-prompt`} className={LABEL}>{t("assistant-taskeditor.plan_edit_prompt")}</label>
-                <textarea ref={i === 0 ? firstPrompt : undefined} autoFocus={i === 0} id={`${id}-prompt`} rows={4} value={task.prompt} placeholder={t("assistant-taskeditor.plan_edit_prompt")} onChange={(e) => set(i, { prompt: e.target.value })} className={`${FIELD} resize-y leading-relaxed`} />
+                <textarea ref={i === firstEditableIndex ? firstPrompt : undefined} autoFocus={i === firstEditableIndex} id={`${id}-prompt`} rows={4} value={task.prompt} placeholder={t("assistant-taskeditor.plan_edit_prompt")} onChange={(e) => set(i, { prompt: e.target.value })} className={`${FIELD} resize-y leading-relaxed`} />
               </div>
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <div>
@@ -98,16 +112,14 @@ export function PlanEditDialog({ plan, original, ultracode, onClose, onStart }: 
                   </select>
                 </div>
               </div>
-              <details data-testid={`plan-edit-advanced-${i}`} className="group w-full min-w-0 rounded-card bg-inset shadow-hairline">
-                <summary aria-controls={`${id}-advanced`} className="flex cursor-pointer list-none items-center gap-3 px-4 py-2.5 pointer-coarse:min-h-11">
+              <DisclosureSection testId={`plan-edit-advanced-${i}`} className="w-full min-w-0 rounded-card bg-inset shadow-hairline" bodyId={`${id}-advanced`} bodyClassName="border-t border-line bg-inset"
+                headerClassName="flex w-full min-w-0 items-center gap-3 px-4 py-2.5 pointer-coarse:min-h-11" chevron="end" chevronClassName="text-ink-3" header={<>
                   <span className="min-w-0 flex-1">
                     <span className="block truncate text-meta text-ink">{t("assistant-taskeditor.plan_edit_advanced_options")}</span>
                     <span className="mt-0.5 block truncate text-submeta text-ink-3">{advancedSummary || t("assistant-taskeditor.plan_edit_advanced_summary")}</span>
                   </span>
                   {advancedSummary && <span className="shrink-0 text-submeta text-ink-3">{t("assistant-taskeditor.plan_edit_advanced_configured")}</span>}
-                  <Icon name="chevron" size={12} stroke={2} className="shrink-0 -rotate-90 text-ink-3 transition-transform duration-150 group-open:rotate-0" />
-                </summary>
-                <div id={`${id}-advanced`} className="border-t border-line bg-inset">
+                </>}>
                 <div className="flex flex-col gap-3 p-3">
                   <div>
                     <label htmlFor={`${id}-cwd`} className={LABEL}>{t("assistant-taskeditor.plan_edit_cwd")}</label>
@@ -135,8 +147,7 @@ export function PlanEditDialog({ plan, original, ultracode, onClose, onStart }: 
                     </div>
                   )}
                 </div>
-                </div>
-              </details>
+              </DisclosureSection>
             </fieldset>
           );
         })}

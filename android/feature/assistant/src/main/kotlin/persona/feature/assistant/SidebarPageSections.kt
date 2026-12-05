@@ -60,7 +60,23 @@ internal fun buildSidebarPageEntries(
     onPage: (String) -> Unit,
     shadedPlace: String?,
     onSettings: (() -> Unit)? = null,
+    settingsCount: Int = 0,
+    settingsDot: Boolean = false,
+    onOverview: (() -> Unit)? = null,
+    overviewCount: Int = 0,
+    overviewDot: Boolean = false,
 ): List<SidebarPageEntry> = buildList {
+    if (onOverview != null) {
+        add(SidebarPageEntry(
+            navKey = "home",
+            label = stringResource(R.string.assistant_overview_title),
+            icon = PersonaIcons.home,
+            badge = overviewCount,
+            dot = overviewDot,
+            selected = shadedPlace == AssistantSidebarShade.Overview,
+            onClick = onOverview,
+        ))
+    }
     if (onInbox != null) {
         add(SidebarPageEntry(
             navKey = "inbox",
@@ -131,6 +147,8 @@ internal fun buildSidebarPageEntries(
             navKey = SIDEBAR_SETTINGS_PAGE,
             label = stringResource(R.string.assistant_open_settings),
             icon = PersonaIcons.settings,
+            badge = settingsCount,
+            dot = settingsDot,
             onClick = onSettings,
         ))
     }
@@ -208,7 +226,7 @@ internal fun LazyListScope.sidebarPageSections(
 }
 
 @Composable
-private fun SidebarPageRow(
+internal fun SidebarPageRow(
     entry: SidebarPageEntry,
     modifier: Modifier = Modifier,
     iconMode: SidebarIconMode? = null,
@@ -229,7 +247,7 @@ private fun SidebarPageRow(
             selected = entry.selected,
             trailing = {
                 if (entry.badge > 0) JBadge(entry.badge)
-                else if (entry.dot) JStatusDot(Status.NeedsYou, breathes = false)
+                else if (entry.dot) JStatusDot(Status.NeedsYou, Modifier.testTag("sidebar-page-dot-${entry.navKey}"), breathes = false)
             },
         )
     } else {
@@ -240,7 +258,11 @@ private fun SidebarPageRow(
             leadingIconTint = iconTint,
             onClick = entry.onClick,
             selected = entry.selected,
-            trailing = if (entry.badge > 0) ({ JBadge(entry.badge) }) else null,
+            trailing = when {
+                entry.badge > 0 -> ({ JBadge(entry.badge) })
+                entry.dot -> ({ JStatusDot(Status.NeedsYou, Modifier.testTag("sidebar-page-dot-${entry.navKey}"), breathes = false) })
+                else -> null
+            },
         )
     }
 }
@@ -251,9 +273,10 @@ private fun SidebarMoreToggleRow(
     expanded: Boolean,
     onToggle: () -> Unit,
 ) {
-    val moreBadge = moreItems.sumOf { it.badge }
-    val selectedHidden = moreItems.any { it.selected }
-    val showDot = !expanded && moreBadge == 0 && (moreItems.any { it.dot } || selectedHidden)
+    val summary = sidebarMoreSummary(moreItems)
+    val moreBadge = summary.badgeCount
+    val selectedHidden = summary.hasSelected
+    val showDot = !expanded && summary.showDot
     JRow(
         title = stringResource(R.string.assistant_sidebar_more_pages),
         modifier = Modifier.testTag("sidebar-more-toggle"),
@@ -268,7 +291,7 @@ private fun SidebarMoreToggleRow(
             ) {
                 if (!expanded) {
                     if (moreBadge > 0) JBadge(moreBadge)
-                    else if (showDot) JStatusDot(Status.NeedsYou, breathes = false)
+                    else if (showDot) JStatusDot(Status.NeedsYou, Modifier.testTag("sidebar-more-dot"), breathes = false)
                 }
                 JIcon(
                     if (expanded) PersonaIcons.collapse else PersonaIcons.expand,
