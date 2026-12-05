@@ -58,7 +58,7 @@ func (s *Service) ToolFoldingOn(ctx context.Context) bool {
 func (s *Service) ToolFoldingSensitiveMode(ctx context.Context) string {
 	return toolfold.SensitiveModeOrDefault(s.settings(ctx).ToolFoldingSensitive)
 }
-func (s *Service) saveToolSetting(ctx context.Context, mutate func(*Settings)) error {
+func (s *Service) saveToolSetting(ctx context.Context, mutate func(*Settings) error) error {
 	if s.store() == nil {
 		return errors.New("no database on this hub")
 	}
