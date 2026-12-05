@@ -297,3 +297,18 @@ func TestSegmentsOfALongReply(t *testing.T) {
 		t.Fatalf("%d blocks, rebuilt equal %v", len(r.blocks), r.whole() == md)
 	}
 }
+
+func TestSegmentsPreserveSingleTildeRanges(t *testing.T) {
+	md := "Remaining ~14~16 ms gap.\n\nPatch A (-15~18 ms) + Patch B (-5~7 ms)."
+	r := segmentReply(md, "zh-Hans")
+	if got := r.whole(); got != md {
+		t.Fatalf("whole = %q, want %q", got, md)
+	}
+	want := []string{
+		"Remaining ~14~16 ms gap.",
+		"Patch A (-15~18 ms) + Patch B (-5~7 ms).",
+	}
+	if got := sources(r); !slices.Equal(got, want) {
+		t.Fatalf("sources = %q, want %q", got, want)
+	}
+}
