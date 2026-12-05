@@ -311,7 +311,7 @@ export function Card({ title, titleContent, subtitle, subtitleRole, kicker, kind
                     {(source || from || kind.detail) && (
                       <>
                         <span aria-hidden className="shrink-0 text-ink-3">·</span>
-                        <span data-permission-from={!source && from ? "" : undefined} data-card-source={source ? "" : undefined} title={source || from || kind.detail} className="min-w-0 flex-1 truncate">{source || from || kind.detail}</span>
+                        <span data-permission-from={(!source && Boolean(from)) || undefined} data-card-source={source ? "" : undefined} title={source || from || kind.detail} className="min-w-0 flex-1 truncate">{source || from || kind.detail}</span>
                       </>
                     )}
                     {marks}
