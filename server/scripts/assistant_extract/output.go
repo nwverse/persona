@@ -297,6 +297,7 @@ func (pl *plan) report(w io.Writer) {
 	if len(roots) > 0 {
 		fmt.Fprintf(w, "\nroot types in Host signatures (move them down or narrow the method): %s\n", strings.Join(sortedKeys(roots), ", "))
 	}
+	pl.recordReport(w)
 	pl.todos(w)
 }
 

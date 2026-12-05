@@ -67,7 +67,7 @@ func TestReportNamesWhatTheSetNeedsAndGives(t *testing.T) {
 	copyToy(t)
 	report := mustRun(t, "report")
 	for _, want := range []string{
-		"set: 6 source files (111 lines), 0 test files (0 lines); rest: 2 files",
+		"set: 6 source files (114 lines), 0 test files (0 lines); rest: 2 files",
 		"state (Service fields that become the component's): kb, kbMu",
 		"- method language -> Base.Lang func() string: 1 uses in kb.go",
 		"- field logf -> Base.Logf func(format string, args ...any): 2 uses in kb.go, kb_feed.go",
@@ -91,6 +91,10 @@ func TestReportNamesWhatTheSetNeedsAndGives(t *testing.T) {
 		// a Service method becomes a Component method, which may share its exported name with a package-level one
 		"- Service method kbMeta (kb_entry.go) -> s.knowledge.Meta: 1 uses in other.go",
 		"embedded, moves with kb_seed.go: kb_seed.txt\nembedded, moves with kb_seed.go: kbshelf\n",
+		// the domain rules' app-exported-record: Card was counted in the root already; the move exports Entry,
+		// Record and Meta, and with -export-members Meta's field
+		"## Domain count: app-exported-record (4 in knowledge, 3 of them new)\n\ncarried from the root (1): Card\n" +
+			"new, the move exports the type or a field (3): Entry, Meta, Record\n",
 		"## TODO (0)",
 	} {
 		if !strings.Contains(report, want) {

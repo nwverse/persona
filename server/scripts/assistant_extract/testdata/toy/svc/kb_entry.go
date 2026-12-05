@@ -18,6 +18,9 @@ type kbEntry struct {
 
 type kbMeta struct{ at int }
 
+// Card is exported with an exported field already: the domain count carries it from the root.
+type Card struct{ Title string }
+
 // label is the entry on one line.
 func (e *kbEntry) label() string {
 	e.mu.Lock()
