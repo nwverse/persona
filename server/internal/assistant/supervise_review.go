@@ -96,7 +96,8 @@ type taskReviewArgs struct {
 	Reversible *bool  `json:"reversible"`
 	// accepted: the owner is still to look at the result themselves (a UI change someone has to see); without it the
 	// supervisor's acceptance passes the task's "Please verify" (#3240).
-	UserCheck bool `json:"user_check"`
+	UserCheck         bool   `json:"user_check"`
+	DeliveryReviewKey string `json:"delivery_review_key"`
 	// needs_user's decision (#3804, decision.go): why only the owner can decide, the options (the recommended first,
 	// each with what it leads to) and what waiting costs.
 	WhyOwner      string             `json:"why_owner"`
@@ -273,6 +274,14 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 	background := s.backgroundSupervises(ctx, self, t)
 	if !s.canReviewLedger(ctx, self, t, t.Supervision) {
 		return "", fmt.Errorf("task %s was not handed out from this conversation", t.ID)
+	}
+	var deliveryRecheckGuard *db.TodoReviewGuard
+	if a.Verdict == reviewAccepted && pendingDeliveryRecheck(t.Supervision) != nil {
+		deliveryRecheckGuard, err = s.confirmAcceptanceRecheck(ctx, t, a.DeliveryReviewKey)
+		if err != nil {
+			return "", err
+		}
+		a.UserCheck = true // the supervisor rechecks delivery; the owner still owns Pass.
 	}
 	if a.OwnerCancelDecisionID != "" {
 		if a.Verdict != reviewCancelled || a.Note == "" {
@@ -608,6 +617,13 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 			}
 		}
 		v, ledgerChanged, err = s.updateSupervisionGuardedWithClose(ctx, t.ID, guard, func(v *Supervision) bool {
+			if deliveryRecheckGuard != nil {
+				pending := pendingDeliveryRecheck(v)
+				if pending == nil || pending.Key != a.DeliveryReviewKey {
+					findingErr = db.ErrTodoDeliveryChanged
+					return false
+				}
+			}
 			if !s.canReviewLedger(ctx, self, t, v) {
 				unauthorized = true
 				return false
@@ -716,7 +732,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 				v.Reviews = v.Reviews[len(v.Reviews)-20:]
 			}
 			return true
-		}, closing, db.TodoSupervisionGuard{Run: run})
+		}, closing, db.TodoSupervisionGuard{Run: run, Delivery: deliveryRecheckGuard})
 		if followUpInvalid {
 			return "", deferredScopeError(a.FollowUpTodoID)
 		}
@@ -728,6 +744,11 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 		closing.closed = closing.row != nil
 	}
 	if err != nil {
+		if deliveryRecheckGuard != nil && (errors.Is(err, db.ErrTodoDeliveryChanged) || errors.Is(err, db.ErrTodoRepositoryRevision)) {
+			if retryErr := s.requestAcceptanceRecheck(ctx, t.ID); retryErr != nil {
+				s.logf("task %s: refresh acceptance recheck: %v", t.ID, retryErr)
+			}
+		}
 		return "", s.taskCloseToolError(ctx, err, taskCloseReviewGuidance(verdict))
 	}
 	if findingErr != nil {
@@ -778,7 +799,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 	b.mu.Lock()
 	b.init()
 	var keys []string
-	for _, k := range []string{sigReview, sigReviewNudge, sigIdle, sigUnjudged, sigOutageRecovery, sigNeedsYou, sigStalled, sigNoProgress, sigAllStopped, sigTimedOut, sigOrphaned, sigRecovered, sigOverdue, sigEstimateDue, sigRecheck, sigUndecidable, sigDeliveryHold, sigOwnerCannot, sigParkedDue, sigCardlessWait} {
+	for _, k := range []string{sigAcceptanceRecheck, sigReview, sigReviewNudge, sigIdle, sigUnjudged, sigOutageRecovery, sigNeedsYou, sigStalled, sigNoProgress, sigAllStopped, sigTimedOut, sigOrphaned, sigRecovered, sigOverdue, sigEstimateDue, sigRecheck, sigUndecidable, sigDeliveryHold, sigOwnerCannot, sigParkedDue, sigCardlessWait} {
 		key := t.ID + "|" + k
 		delete(b.pending, key) // reviewed: what waited is answered
 		keys = append(keys, key)

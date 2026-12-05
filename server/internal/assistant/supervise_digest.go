@@ -1092,6 +1092,8 @@ func (s *Service) digestEntryRecheck(ctx context.Context, g superviseSignal, web
 		return e, ok
 	}
 	switch g.Kind {
+	case sigAcceptanceRecheck:
+		return s.acceptanceRecheckDigestEntry(ctx, g, web)
 	case sigAdmissionWait:
 		e, ok, _ := s.admissionWaitDigestEntry(ctx, g, web)
 		return e, ok
