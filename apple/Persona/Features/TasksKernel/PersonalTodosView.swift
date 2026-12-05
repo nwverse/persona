@@ -18,7 +18,7 @@ struct PersonalTodosView: View {
     let store: PersonalTodosStore
     let session: TasksKernelSession
     let openDetail: (PersonalTodoID) -> Void
-    let openCoreTask: (TaskAddress) -> Void
+    let showCoreTask: (TaskAddress) -> Void
     @Binding var showCreate: Bool
 
     @State private var viewMode: PersonalTodoViewMode = .list
@@ -318,7 +318,7 @@ struct PersonalTodosView: View {
         do {
             let address = try await session.delegatePersonalTodo(item.id)
             session.showToast(Toast(String(localized: "Delegated to assistant [Tasks Kernel]"), style: .success))
-            openCoreTask(address)
+            showCoreTask(address)
         } catch {
             session.showToast(Toast(TasksKernelFormat.errorMessage(error), style: .error))
         }

@@ -131,7 +131,7 @@ struct TasksKernelPlaceView: View {
                     openDetail: { itemID in
                         pushedPersonalTodo = PersonalTodoDetailRoute(itemID: itemID)
                     },
-                    openCoreTask: { address in
+                    showCoreTask: { address in
                         openDelegatedCoreTask(address)
                     },
                     showCreate: $showCreatePersonal
