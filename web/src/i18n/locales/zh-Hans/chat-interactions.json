@@ -207,5 +207,6 @@
   "answer_wait_compacting": "Agent 正在压缩会话。",
   "answer_wait_multiple": "当前有多道问题，无法安全确定原生回答目标。",
   "answer_wait_connection": "与 Codex 的连接暂时无法接收轮内回答。",
-  "answer_wait_claude_hook": "此问题没有已确认的轮内回答通道，使用现有通道会打断当前轮次。"
+  "answer_wait_claude_hook": "此问题没有已确认的轮内回答通道，使用现有通道会打断当前轮次。",
+  "other_waiting_other": "还有 {count} 张"
 }

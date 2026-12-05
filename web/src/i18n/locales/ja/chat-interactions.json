@@ -207,5 +207,6 @@
   "answer_wait_compacting": "エージェントが会話を圧縮しています。",
   "answer_wait_multiple": "複数の質問が開いているため、安全に回答先を特定できません。",
   "answer_wait_connection": "Codex との接続で、ターン中の回答を現在受け付けられません。",
-  "answer_wait_claude_hook": "この質問には確認済みのターン内回答経路がありません。利用可能な経路では現在のターンが中断されます。"
+  "answer_wait_claude_hook": "この質問には確認済みのターン内回答経路がありません。利用可能な経路では現在のターンが中断されます。",
+  "other_waiting_other": "ほか {count} 件"
 }
