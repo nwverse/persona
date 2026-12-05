@@ -9,11 +9,36 @@ Read this guide before constructing a `persona-view` code block or free-form HTM
 
 ## Primary channel: UI v14 declarative views (Tier 0)
 
-- Prefer native declarative `persona-view` (UI v14) as the primary channel for 90%+ of visual answers and **all** sensitive contexts (Feishu/Lark, mail, local files, private KB notes, credentials, personal to-dos). Declarative UI v14 runs with zero HTML, zero JavaScript, and zero network surface across all clients.
+- **Declarative first (90%+)**: Prefer native `persona-view` UI v14 components (`control_bar`, `stat_grid`, `formula`, `cell_strip`, `matrix_grid`, `diagram`, `chart`, `table`, `metric`, `progress`) for interactive math, metrics, and charts, and for **all** sensitive contexts (Feishu/Lark, mail, local files, private KB notes, credentials, personal to-dos). Declarative UI v14 runs with zero HTML, zero JavaScript, and zero network surface across all clients. Reserve `html` strictly for custom canvas, SVG, or spatial layouts that declarative components cannot express.
 - Use `View.model` (<= 32 KB UTF-8, <= 128 keys total recursively, max depth 4, max array length 256, finite leaf primitives only) + `$expr` allowlisted pure expressions (max AST depth 8, max 200 nodes, single-level `map` only, no `__proto__`/`constructor`/`prototype`) + `Action.set` for zero-roundtrip local parameter exploration.
 - Optional `display_mode`: `"inline"` (default), `"side_panel"` (wide-screen companion pane), or `"fullscreen"`.
 - Card budgets: each `persona-view` block <= 64 KB; at most 3 cards per reply; at most 8 named detail pages (no nested `pages`, max push depth 4); at most 300 components per page. Single-component shorthand must still include `fallback`.
 - Live updating cards: use `view_show` (remember returned `id`), `view_update` (replace in place with updated `ratio`/`detail`/`fallback`, never re-open an answered card), and `view_get` (read `version` and `actions` before resolving conflicts). Only update cards in the current conversation; use `notify_user` for reminders. For recurring dashboards kept in the sidebar, use `page` when available.
+
+## Aesthetic discipline (v3.5 Borderless Seamless Flat + 90/8/2 Semantic Color)
+
+Apply these four rules consistently to both declarative `persona-view` cards and `html` views:
+
+1. **Declarative first (90%+)**: Default to UI v14 (`control_bar`, `stat_grid`, `formula`, `cell_strip`, `matrix_grid`, `diagram`) for interactive math, metrics, and charts; use `html` only for custom canvas, SVG, or spatial layouts.
+2. **Borderless seamless flat craft**:
+   - **ZERO** outer card borders or drop shadows, **ZERO** nested boxes (no cards inside cards), and **ZERO** internal horizontal or vertical dividing lines (`<hr>`, `border-bottom`/`border-right` separators).
+   - Build hierarchy through subtle tonal surfaces (`--p-surface`, `--p-inset`) and generous whitespace (`20–24px` spacing).
+   - Never wrap equations, symbols, or tags in noisy boxes or heavy outlines; omit duplicate title bars inside the view body.
+3. **90 / 8 / 2 semantic editorial color & cross-component highlighting**:
+   - **~90% calm neutral canvas & ink**: let neutral surfaces (`--p-canvas`, `--p-surface`, `--p-inset`) and ink (`--p-ink`, `--p-ink-2`, `--p-ink-3`) carry layout, labels, axes, and default numerals.
+   - **~8% harmonized muted semantic tones (cross-linked)**: bind one muted tone per variable or concept and keep that exact color consistent across linked controls, formulas, stat values, bars, tiles, and diagram nodes:
+     - `--p-accent` (Slate-Indigo): primary active selection or focal variable
+     - `--p-orange` (Warm Ochre): secondary, compute, or latency series
+     - `--p-green` (Botanical Teal-Sage): positive, bandwidth, or healthy series
+     - `--p-ai` (Muted Iris): model, memory, or AI highlight
+     - Pair with matching `*-tint` tokens only for soft active highlights.
+   - **~2% threshold accent**: reserve `--p-red` (Terracotta, plus `--p-red-tint`) strictly for thin threshold ticks, limit markers, or critical alerts—never large fills.
+   - **Strictly forbidden**: hardcoded hex/RGB colors (`#fff`, `#ffffff`, `#000`, `#333`, `#2563eb`), high-saturation neon/rainbow pills, or candy pastel tile grids.
+4. **Precision data typography**:
+   - Enforce `font-variant-numeric: tabular-nums` on all metrics, tables, controls, and live readouts so digits never jitter.
+   - Use a clean value/unit split (prominent value, quiet unit and label).
+   - Keep titles concise and plain without literal markdown backticks (`` ` ``).
+   - Build responsive narrow-screen grids so key metrics never truncate or clip on phone widths.
 
 ## Module: chart
 
@@ -55,15 +80,15 @@ Read this guide before constructing a `persona-view` code block or free-form HTM
 
 ## Module: html_fallback
 
-- Use free-form `html` components ONLY when declarative UI v14 components cannot express the visualization AND the platform declares HTML support; otherwise fall back to declarative components and plain-text `fallback`.
-- **Mandatory `--p-*` semantic CSS variables (Seamless / Flat / Compact)**:
-  - NEVER hardcode `#fff`, `#ffffff`, `#000`, `#333`, or fixed light/dark colors for backgrounds, borders, or text.
-  - Always style with injected semantic tokens so cards blend seamlessly across light/dark modes and all skins:
-    - Surfaces: `--p-page`, `--p-canvas`, `--p-surface`, `--p-inset`, `--p-hover`
-    - Text & borders: `--p-ink`, `--p-ink-2`, `--p-ink-3`, `--p-border`, `--p-border-strong`
-    - Semantic & accent colors: `--p-accent`, `--p-accent-ink`, `--p-accent-tint`, `--p-green`, `--p-green-tint`, `--p-orange`, `--p-orange-tint`, `--p-red`, `--p-red-tint`, `--p-ai`, `--p-ai-tint`
-    - Typography & radii: `--p-font-sans`, `--p-font-mono`, `--p-radius-card`, `--p-radius-control`
-  - Keep layout **Seamless, Flat, and Compact**: avoid redundant outer card borders, heavy drop shadows, or duplicate title bars; let content breathe inside the host container and fit within one phone screen (`height` 160..640).
+- Use free-form `html` components ONLY when declarative UI v14 components cannot express the visualization (custom canvas, SVG, or spatial layouts) AND the platform declares HTML support; otherwise fall back to declarative components and plain-text `fallback`.
+- **Mandatory 25 `--p-*` semantic CSS variables (v3.5 Seamless / Borderless Flat)**:
+  - NEVER hardcode hex or fixed light/dark colors (`#fff`, `#ffffff`, `#000`, `#333`, `#2563eb`, etc.) for backgrounds, borders, strokes, or text; strictly forbid neon/rainbow pills and candy pastel tile grids.
+  - Always style exclusively with the 25 injected semantic tokens so cards blend seamlessly across light/dark modes and all skins:
+    - Surfaces (5): `--p-page`, `--p-canvas`, `--p-surface`, `--p-inset`, `--p-hover`
+    - Text & borders (5): `--p-ink`, `--p-ink-2`, `--p-ink-3`, `--p-border`, `--p-border-strong`
+    - Semantic & accent colors (11): `--p-accent`, `--p-accent-ink`, `--p-accent-tint`, `--p-green`, `--p-green-tint`, `--p-orange`, `--p-orange-tint`, `--p-red`, `--p-red-tint`, `--p-ai`, `--p-ai-tint`
+    - Typography & radii (4): `--p-font-sans`, `--p-font-mono`, `--p-radius-card`, `--p-radius-control`
+  - Follow v3.5 **Borderless Seamless Flat + 90/8/2** discipline: ZERO outer card borders/shadows, ZERO nested boxes, ZERO internal dividing lines, no duplicate title bars; rely on `--p-surface`/`--p-inset` tonal surfaces and `20–24px` whitespace, apply `font-variant-numeric: tabular-nums` with clean value/unit splits, and keep responsive grids fitting within one phone screen without truncating key metrics (`height` 160..640).
 - **Sandbox & cross-client portability**:
   - 支持时默认进入可见区域自动运行，离开销毁；页面必须自包含、离线，不能读 App 的 token／cookie／文件，也不能伪造登录框或收集密码。
   - `persona.reply`／`persona.open` 都须宿主原生确认，且 `reply` 仍只能提交一次。不要把普通 iframe 或 ready 超时说成完整的网络／执行隔离。
