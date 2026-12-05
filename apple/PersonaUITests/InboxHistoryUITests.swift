@@ -97,7 +97,8 @@ final class InboxHistoryUITests: XCTestCase {
         // fold never reaches across midnight.
         var days: Set<Date> = []
         for id in ["ntf_mock_result", "run:r104"] {
-            let at = try XCTUnwrap(try await record(id)["at"] as? String)
+            let found = try await record(id)
+            let at = try XCTUnwrap(found["at"] as? String)
             days.insert(Calendar.current.startOfDay(for: try XCTUnwrap(ISO8601DateFormatter().date(from: at))))
         }
         guard days.count == 1 else { throw XCTSkip("the mock's two runs fall on two days at this hour") }
