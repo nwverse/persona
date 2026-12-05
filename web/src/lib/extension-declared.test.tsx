@@ -161,6 +161,7 @@ it("reads themes only when the picker mounts and applies the selection", async (
     picker.value = forestKey;
     picker.dispatchEvent(new Event("change", { bubbles: true }));
   });
+  await act(async () => { await vi.dynamicImportSettled(); });
   expect(localStorage.getItem(themeStorageKey)).toBe(forestKey);
   expect(document.documentElement.style.getPropertyValue("--accent")).toBe(forest.light.accent);
 });
@@ -193,6 +194,7 @@ it("reads a saved theme at mount and checks availability every 30 seconds", asyn
   localStorage.setItem(themeStorageKey, forestKey);
   vi.mocked(api).mockResolvedValue({ themes: [forest] });
   await renderThemes();
+  await act(async () => { await vi.dynamicImportSettled(); });
   expect(api).toHaveBeenCalledExactlyOnceWith("/extensions/-/themes");
   expect(document.documentElement.style.getPropertyValue("--accent")).toBe(forest.light.accent);
 
