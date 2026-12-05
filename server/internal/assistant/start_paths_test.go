@@ -80,7 +80,7 @@ var startOptOuts = map[string]string{
 	"runAutoReview":             "an independent reviewer of a supervised task: the review is part of that task's supervision",
 	"startSessionReview":        "an explicit independent reviewer: its source session's owner asked for it and answers its result card",
 	"deliverSessionReview":      "the owner chose Send on a finished review card: an explicit message or resume of the source session",
-	"startRepairAgent":          "a launcher repair Agent: the launcher health checks follow it (launcher_repair.go)",
+	"StartRepairAgent":          "a launcher repair Agent: the launcher health checks follow it (models/launcher_repair.go)",
 	"a2aLaunch":                 "the persisted A2A task follows its Agent and returns questions, failures and results to the session that started it",
 	"StartHandoffGuest":         "a proxy reply's one-tool guest: the lark module's handoff book follows it and ends it on post, decline or expiry (modules/lark/handoff.go)",
 	"StartGroupGuest":           "a group teammate's isolated guest: the lark module's guest book follows it, ends an unanswered turn and starts the next question in a fresh session (modules/lark/guest.go)",
@@ -93,8 +93,7 @@ var startOptOuts = map[string]string{
 var supervisionCalls = []string{"superviseTodo", "supervisePlanTask", "updateSupervision", "adoptAgent", "adoptAgentAs", "quietAgentTask", "ensureSupervisor"}
 
 func TestEveryStartPathIsSupervisedOrOptedOut(t *testing.T) {
-	funcs := parsePackageFuncs(t, ".")
-	entries := startEntries(funcs)
+	funcs, entries := startPaths(t)
 	var missing []string
 	for _, name := range entries {
 		if _, ok := supervisedStarts[name]; ok {
@@ -128,6 +127,26 @@ func TestEveryStartPathIsSupervisedOrOptedOut(t *testing.T) {
 			t.Errorf("startOptOuts lists %s, which starts nothing any more: take it off", name)
 		}
 	}
+}
+
+// startPaths are the functions of the root and of the models component (internal/assistant/models, which starts the
+// launcher repair Agent on a node itself, #23574) and the start entries among them. A start entry of the models must
+// have a name the root has not, so each list names one function.
+func startPaths(t *testing.T) (map[string]pkgFunc, []string) {
+	t.Helper()
+	funcs := parsePackageFuncs(t, ".")
+	entries := startEntries(funcs)
+	models := parsePackageFuncs(t, "models")
+	for _, name := range startEntries(models) {
+		if f, ok := funcs[name]; ok {
+			t.Fatalf("%s starts an Agent in %s and the root has a function of that name (%s): rename one", name,
+				models[name].file, f.file)
+		}
+		funcs[name] = models[name]
+		entries = append(entries, name)
+	}
+	sort.Strings(entries)
+	return funcs, entries
 }
 
 // pkgFunc is a function of the package as parsed: its file, the names it calls (the Service's methods, s.x; a local
