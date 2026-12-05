@@ -2168,9 +2168,10 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		list := n.sessionList(ctx, true)
 		visible := n.visibleSessions(list)
 		n.rememberSessionProbeList(visible)
-		// update_busy: node.update.commit would refuse now; the manager waits on it before sending a build (node_update_idle).
-		busy := updateWouldCut(AssistantsBlockRestart(), list, n.starts.listed(nil))
-		return map[string]any{"sessions": visible, "update_busy": busy}, nil
+		// E1: the node no longer refuses an update while conversations are busy — every session is held by a
+		// detached session host and handed over at the exit. The legacy Hub deployment path still decodes
+		// update_busy from older nodes; the current session_host_v1 flow does not read it.
+		return map[string]any{"sessions": visible}, nil
 	case "session.start.options":
 		return n.workSessionOptions(ctx, p.Name, p.ConfiguredAgent, p.Host, p.Configured, true)
 	case "session.start", devicewire.MethodStartWorkSession:

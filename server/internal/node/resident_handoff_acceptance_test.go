@@ -2,10 +2,8 @@ package node
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"os/exec"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -23,100 +21,40 @@ func (w *handoffTrackingWriteCloser) Close() error {
 	return nil
 }
 
-func TestResidentReloadHandoffDrainsTurnAndAdmittedRPC(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		r := &ResidentReload{}
-		n := assistantNode(t)
-		n.SetResidentReload(r)
-		const id = "11111111-2222-3333-4444-555555555555"
-		stdin := &handoffTrackingWriteCloser{}
-		p := &assistantProc{id: id, agent: "claude", busy: true, exited: make(chan struct{}), stdin: stdin, cmd: &exec.Cmd{}}
-		n.procs[id] = p
-		liveAssistants.Store(p, struct{}{})
-		t.Cleanup(func() { liveAssistants.Delete(p) })
+// E1 contract: Prepare drains admitted RPCs and pauses admission, but never waits for a busy assistant turn or a
+// background task — runner-hosted sessions are handed over mid-turn by the exit state machine. A busy process
+// without a runner is not handover-capable and is reaped by Prepare's final stopAndWait; the wait itself must not
+// block on its busy state.
+func TestResidentReloadPrepareDoesNotWaitForBusyAssistant(t *testing.T) {
+	r := &ResidentReload{}
+	n := assistantNode(t)
+	n.SetResidentReload(r)
+	const id = "11111111-2222-3333-4444-555555555555"
+	stdin := &handoffTrackingWriteCloser{}
+	p := &assistantProc{id: id, agent: "claude", busy: true, exited: make(chan struct{}), stdin: stdin, cmd: &exec.Cmd{}}
+	n.procs[id] = p
+	liveAssistants.Store(p, struct{}{})
+	t.Cleanup(func() { liveAssistants.Delete(p) })
 
-		finishRPC, err := r.enter()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	prepared := make(chan error, 1)
+	go func() { prepared <- r.Prepare(ctx) }()
+	select {
+	case err := <-prepared:
 		if err != nil {
-			t.Fatal(err)
+			t.Fatalf("Prepare with a busy assistant: %v", err)
 		}
-		var finishOnce sync.Once
-		finishAdmitted := func() { finishOnce.Do(finishRPC) }
-		releaseRPC := make(chan struct{})
-		var releaseOnce sync.Once
-		releaseAdmitted := func() { releaseOnce.Do(func() { close(releaseRPC) }) }
-		t.Cleanup(releaseAdmitted)
-		rpcReplied := make(chan struct{})
-		go func() {
-			<-releaseRPC
-			close(rpcReplied)
-			finishAdmitted()
-		}()
-		t.Cleanup(finishAdmitted)
-
-		ctx, cancel := context.WithCancel(context.Background())
-		t.Cleanup(cancel)
-		prepared := make(chan error, 1)
-		go func() { prepared <- r.Prepare(ctx) }()
-		synctest.Wait()
-		select {
-		case err := <-prepared:
-			t.Fatalf("reload finished before the admitted RPC and current turn drained: %v", err)
-		default:
-		}
-
-		// A virtual hour is an upper bound for this behavioral test, not an assertion about the configured default.
-		synctest.Sleep(time.Hour)
-		synctest.Wait()
-		late, lateErr := r.enter()
-		if lateErr == nil {
-			late()
-		} else {
-			// Exercise the real RPC admission path too. A paused node returns before assistant.send can execute a turn.
-			params, _ := json.Marshal(map[string]any{"session_id": id, "text": "must not execute"})
-			_, sendErr := n.handle(ctx, "assistant.send", params)
-			var coded *rpc.Error
-			if !errors.As(sendErr, &coded) || coded.Code != nodeproto.CodeRestarting {
-				t.Errorf("post-grace assistant.send was not refused before execution: %v", sendErr)
-			}
-		}
-		select {
-		case err := <-prepared:
-			t.Errorf("reload proceeded while the current turn and admitted RPC were unfinished: %v", err)
-		default:
-		}
-		stoppedEarly := stdin.closes.Load() != 0
-
-		releaseAdmitted()
-		<-rpcReplied
-		synctest.Wait()
-		select {
-		case err := <-prepared:
-			t.Errorf("reload did not wait for the current turn after the admitted RPC replied: %v", err)
-		default:
-		}
-		p.mu.Lock()
-		p.busy = false
-		p.mu.Unlock()
-		select {
-		case err := <-prepared:
-			if err != nil {
-				t.Fatalf("reload failed after current work drained: %v", err)
-			}
-		case <-time.After(time.Second):
-			t.Fatal("reload did not proceed after current work drained")
-		}
-
-		if lateErr == nil {
-			t.Error("resident reload admitted new work after the handoff grace while the current turn and RPC were still draining")
-		}
-		if stoppedEarly {
-			t.Error("resident reload stopped the current headless turn instead of letting it finish")
-		}
-		if finish, err := r.enter(); err == nil {
-			finish()
-			t.Error("the drained old resident admitted new work")
-		}
-	})
+	case <-time.After(3 * time.Second):
+		t.Fatal("Prepare waited for a busy assistant turn; E1 hands busy sessions over instead")
+	}
+	if stdin.closes.Load() == 0 {
+		t.Error("the non-hosted busy process was not reaped by Prepare")
+	}
+	var coded *rpc.Error
+	if _, err := r.enter(); !errors.As(err, &coded) || coded.Code != nodeproto.CodeRestarting {
+		t.Fatalf("new RPC after Prepare = %v, want %s", err, nodeproto.CodeRestarting)
+	}
 }
 
 func TestSessionsListUpdateHandoffControlsHeadlessAdmission(t *testing.T) {
