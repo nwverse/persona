@@ -281,6 +281,8 @@ extension Theme {
         static let select = "selection.pin.in.out"
         /// Select Messages… (#3838): pick several messages in a chat to forward together.
         static let pickMessages = success
+        /// Select in a list's menu (#23288): pick several rows to act on together (the To-dos list).
+        static let pickRows = success
         static let insert = "text.cursor"
         static let view = "eye"
         /// Hide from a list (it stays where it is, out of sight).
@@ -463,6 +465,8 @@ extension Theme {
         static let machines = "macbook.and.iphone"
         /// Every machine, no filter (the Agents list's Machines › All Machines).
         static let allMachines = "square.grid.2x2"
+        /// Morning Overview (#23301): the 2x2 morning summary grid in the sidebar.
+        static let overview = allMachines
         /// Personal Agents: the Lark gateway's personal agents page (the Agents list's toolbar).
         static let personalAgents = "person.crop.circle.badge.checkmark"
         /// A computer whose kind is not known.
@@ -540,6 +544,8 @@ extension Theme {
         static let skills = "puzzlepiece.extension"
         /// A plugin of the hub's (Settings › Extensions, docs/extensions/extensions.md).
         static let plugins = "powerplug"
+        /// Settings › Integrations (#18024, #23381): the unified GA entry for connected services, channels, data sources and extensions.
+        static let integrations = plugins
         /// Extension Market: the markets' catalog of plugins to install.
         static let pluginMarket = "storefront"
         /// A plugin installed from a market / upgraded to its newer version.

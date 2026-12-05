@@ -1030,6 +1030,23 @@ hourly for idle, clean workspaces. It keeps the task branch and its commits. A d
 container, a live session, an unavailable node, or an uncertain launch receipt keeps the checkout for a later pass.
 Reopening a task before cleanup starts cancels its eligibility.
 
+**Closed tasks' own worktrees** (#23208, `assistant/closedtasks/closedtasks.go`, `node/worktree_reclaim.go`): a task with
+a new workspace that is not a backend workspace gets a plain checkout of its own, on the branch `task/<to-do id>`, in
+the node's checkouts folder, and nothing removed it after the task closed. With `assistant.closed_worktree_ttl_hours`
+in `manager.json` (off by default; for example `72`), the same hourly pass asks the computer of each folder an Agent of
+a task closed (done or cancelled) at least that many hours ago worked in to reclaim it (`worktree.reclaim`). A folder
+an Agent of an open to-do works in, or under, is never asked about. The node removes the worktree only when all of
+these hold, checked right before removal: it is the top of a linked worktree Persona made, on the task's own branch;
+`git status` is empty (nothing modified, staged or untracked; ignored files don't count) and no merge, rebase,
+cherry-pick, revert or bisect is under way; the worktree is not locked; every commit of HEAD is on a remote-tracking
+branch (a repository without remotes keeps its worktrees); no Agent runs in it and no process has its working
+directory in it (`lsof` on macOS, `/proc` on Linux; on other systems, or when the listing fails, it stays). Then
+`git worktree remove` without force (the branch stays, so `git worktree add` brings the checkout back) and
+`git worktree prune`. Every outcome is logged by the manager (`task <id>: reclaimed its worktree …` or `… kept for
+now: <reason>`) and the node (`worktree <path>: …`). A refusal that can change (changes, unpushed commits, a process)
+is asked again next hour; one that cannot (not the task's own worktree, a node without the method) is not asked again
+while the manager runs. A worktree on a branch the task was given explicitly is never reclaimed.
+
 **`/exit` from the assistant**: `agent_send` with only `/exit` or `/quit` stops a running Agent as `session.stop` does (its tab stays, holding the shell) instead of typing it in; to an Agent that is not running it does nothing, so a stopped Agent is not resumed in a new tab only to quit there.
 
 **Terminals stay** (`node/personatab.go`): every tab Persona opens for an Agent carries the herdr pane token `persona_tab` (the session id when known). When its Agent exits, on its own (`/exit` typed by hand, an API error it gives up on, a launcher that quits) or stopped as above, the tab keeps its shell. Nothing closes it automatically: the ten-minute sweep of tabs left with a bare shell (#851) is gone (#4754). The user closes a terminal like any tab (on the computer, or a space's or tab's menu in the web's terminal list); the user's **Close** and **Archive and close** on a session still close its tab, and so does a finished review's reviewer, an internal helper (`assistant/supervise_autoreview.go`). Guards: `assistant/terminal_guard_test.go` pins the functions that ask a node to close, `node/terminal_guard_test.go` the functions that close a pane.
@@ -1340,7 +1357,7 @@ continue to answer the question waiting at submission.
 
 ### Decisions raised outside a supervisor
 
-(#8235, `assistant/outside_decisions.go`.) An authorized extension, or a script on a connected computer through `personad decision`, can raise a rich owner decision without holding an Agent session or a model turn open. It supplies the same question, why it is the owner's call, 2–4 options and outcomes, recommendation and cost of waiting, plus the background and whether the action is reversible. The manager derives the displayed source from the authenticated extension or computer, never from text the caller supplies. That source and the background appear in the existing decision background, so web, iOS and Android need no new field.
+(#8235, `assistant/outside_decisions.go`.) An authorized extension, or a script on a connected computer through `personad decision`, can raise a rich owner decision without holding an Agent session or a model turn open. It supplies the same question, why it is the owner's call, 2–4 options and outcomes, recommendation and cost of waiting, plus the background and whether the action is reversible. The manager derives the displayed source from the authenticated extension or computer, never from text the caller supplies. That source and the background appear in the existing decision background, so older clients need no new field; the to-do's ask also sends them apart (#23241): the source as `outside` (`kind`, `name`) in place of a `from`, the caller's background as `stands`.
 
 - **Its own backing row**: every outside decision has a durable `odc_…` caller id and a separate `todo_od_…` row carrying the ordinary Needs-you ask. An optional `todo_id` associates the backing row with an existing open to-do through `part_of`; it never replaces an ask already on that to-do. Without `todo_id` the decision stands alone and its push opens the main chat, respecting that chat's mute and health-conversation rules. The existing option buttons, one-tap recommendation, three fixed answers, text answers and decision push all answer this backing ask. The backing row is deliberately not quiet: standalone or attached, it is in the same Needs-you list, count and badges as a supervisor's decision. Its `part_of` association never rolls the ask onto the parent, so the backing row stays the request's one answer home and a quiet parent cannot hide its count. Its `NoCard` flag only stops the Lark retry from adding another card; it does not hide the ask or its explicit decision push. When the owner directly completes (`PATCH` with `done: true`) or deletes (`DELETE`) a pending backing row from the app, the manager atomically withdraws the pending decision first (`state: "withdrawn"`, no answer recorded, push/card cleared, and any bot handoff declined) before completing or deleting the row, preserving the caller's durable history so polling is never stranded. Non-owner callers (extensions with `todos.write` and assistant tools) are still refused (`outside_decision_pending`) while the decision is pending.
 - **Polling, not a second answer channel**: the caller polls its decision and gets `pending`, `answered` or `withdrawn`, the answer and its `answered_by` (`owner` or `default`). Only the authenticated caller that raised it can read or withdraw it; another caller gets the same 404 as an unknown id. A caller-stable optional `ref` makes a lost raise response safe to retry: the identical normalized request returns the original id without another card or push, while the same ref with different content is 409 `decision_ref_conflict`.
@@ -1900,6 +1917,18 @@ A row's right-click menu ends with **Select**, which starts selecting with that 
 a row picks it and opens the bar's actions there for all that is picked (the owner, 2026-12-03; `views/todo-row-menu.ts`,
 `features/todos/list/TodoBulkBar.tsx`).
 
+**Selecting several (iPhone and iPad, #23288)**, as the web's touch does it: a row's long-press menu starts with **Select**,
+which starts selecting with that row picked, and the list's menu (Filter and Sort) starts with **Select**, with none picked.
+While selecting, a tap picks or unpicks a row (its pick mark takes the tick's place, as the Inbox's rows do, #2059), the top
+bar says how many are picked with Done, which ends it, and the bar in place of the tabs has **Complete**, **Change Date**
+(Today, Tomorrow, Next Week, Pick a Date…, No Due Date; a to-do due at a time keeps its time on the new day, the web's
+`duePatch`) and **Delete**. Each ends selecting and says what it did with Undo in the toast (`Theme.Motion.todoUndo`, the
+single tick's): Complete closes the open ones and leaves concerns to their report, and Undo reopens those still closed;
+Change Date's Undo moves them back; Delete asks first with the count, then the rows leave at once while their DELETEs wait on
+the device until the toast is gone and the window is over, so Undo sends nothing (nothing undeletes a to-do on the hub; an
+app ended inside the window deletes nothing). The picks, the plans and the windows are `apple/Persona/Views/Todos/TodoBulk.swift`
+(`TodoBulkTests`); `TodosSelectUITests` walks it against the mock hub (`MOCK_TODO_LIST=1`).
+
 ## Restores and Someday
 
 #10226 (`assistant/todo_marks.go`), from stage 1 of the To-dos redesign (`docs/design/proposals/todos-redesign.md`,
@@ -2021,7 +2050,10 @@ Task Workspace serves people coordinating multiple Agent tasks. It starts off. D
 (#19908), a manager loads it on restart when `tasks_kernel` is on and the standard `modules.enabled` list includes
 `task-workspace`. The manager announces `module.task-workspace` while loaded. While loaded it also runs the triage of
 the owner's own words into its tasks, as its background job `owner-words-triage` ([owner-utterances.md](owner-utterances.md)
-"Triage"); with the module off the triage does not run and the owner's lines wait, pending.
+"Triage"); with the module off the triage does not run and the owner's lines wait, pending. It also runs the progress
+conversation (its job `owner-words-progress`, its tools `workspace_progress*`, its setting `assistant.progress_away_hours`
+and the Progress route below; [owner-utterances.md](owner-utterances.md) "Progress"), which keeps each task's rolling
+progress on `task_workspace_tasks`.
 
 The Hub forwards these full-device routes to the selected manager. Reads use the default manager when none is selected.
 A connected manager with the module off returns 404 for every route under `/api/v1/modules/task-workspace`.
@@ -2032,6 +2064,10 @@ A connected manager with the module off returns 404 for every route under `/api/
 | `GET /api/v1/modules/task-workspace/history` | `200` with a page of completed or cancelled tasks, including folded descendants. |
 | `GET /api/v1/modules/task-workspace/capabilities` | `200` with `["module.task-workspace"]` while loaded. |
 | `GET /api/v1/modules/task-workspace/health` | `204` once the shared to-do inventory and Fleet data are ready, or `503` while waiting for them. |
+| `POST /api/v1/modules/task-workspace/progress` | The Progress button: `202` with `{started, tasks, waiting}` (a progress run started, or the one under way and its counts), `503` while the progress conversation is not available. |
+| `POST /api/v1/modules/task-workspace/triage/window` | Starts a one-off triage of a past window of the owner's words, `{since, until, max_new}`: `202` with the run; `409` `window_running` (with the run) or `triage_busy`; `503` while the triage is unavailable ([owner-utterances.md](owner-utterances.md) "Sorting a past window"). |
+| `GET /api/v1/modules/task-workspace/triage/window` | `200` with the latest window run, and with `?rows=1` what each line became (the owner's words, masked and cut short); `404` `no_window_run` before the first. |
+| `POST /api/v1/modules/task-workspace/triage/corrections` | Records the owner's correction of a line, `{line, verdict, task}` (`task` or `not_task`; `new_task` naming the task it opened): `200`; `404` `no_line` or `no_task`; `400` for a correction the queue refuses. |
 
 The board is fetched on demand. Rows with execution work stay on the board even if they have personal reminder
 fields. It uses the v2 status buckets and the Core terminal phases. A task with a saved completion time and no
@@ -2981,9 +3017,9 @@ source lookup or fetch is recorded as `source_fetch_timeout` in its receipt.
 
 ### Auditable context handoff across providers and launchers (#12980)
 
-When a coding Agent cannot continue a to-do on its current provider or launcher (for example Claude Code → Codex, a Claude profile whose config directory lacks the latest transcript, gateway 503s, expired sign-in, or exhausted quota), the Manager builds and persists a deterministic, size-capped `TodoContextHandoff` record in `todo_context_handoffs` (`server/internal/db/todo_context_handoffs.go`, `server/internal/assistant/todo_context_handoff.go`, `server/internal/assistant/todo_context_snapshot.go`, template `server/internal/prompts/agents/todo_context_handoff.md`).
+When a coding Agent cannot continue a to-do on its current provider or launcher (for example Claude Code → Codex, a Claude profile whose config directory lacks the latest transcript, gateway 503s, expired sign-in, or exhausted quota), the Manager builds and persists a deterministic, size-capped `TodoContextHandoff` record in `todo_context_handoffs` (`server/internal/db/todo_context_handoffs.go`, `server/internal/assistant/todo_context_handoff.go`, `server/internal/assistant/todo_context_snapshot.go`, `server/internal/assistant/todohandoff/snapshot.go`, template `server/internal/prompts/agents/todo_context_handoff.md`).
 
-- **Inputs and auditability (no model call)**: assembled deterministically from the to-do brief (with exact `brief_revision`), effective recorded decisions, bounded predecessor transcript (`session.items`, anchored to `source_ranges`), and a scoped Git workspace snapshot (`git.review` against `HEAD`, labeled with `diff_ref`). Unreadable or truncated sources are labeled explicitly in `missing_sources`. Regeneration creates a new handoff record with `supersedes_id` pointing to the prior artifact while preserving earlier artifacts for audit.
+- **Inputs and auditability (no model call)**: assembled deterministically from the to-do brief (with exact `brief_revision`), the initial task prompt (preserved from to-do notes or the predecessor's opening user turn under a dedicated high rune budget, with explicit truncation notices and recovery hints if capped), effective recorded decisions, bounded predecessor transcript (`session.items`, anchored to `source_ranges`), and a scoped Git workspace snapshot (`git.review` against `HEAD`, labeled with `diff_ref`). Unreadable or truncated sources are labeled explicitly in `missing_sources`. Regeneration creates a new handoff record with `supersedes_id` pointing to the prior artifact while preserving earlier artifacts for audit.
 - **Commit before stopping**: the owner command and plan continuation commit the snapshot before asking the
   predecessor to stop. They recheck the predecessor, brief and permissions before the stop. The shared task launch
   uses the saved snapshot and its identity for the first launch. A failed snapshot write leaves the predecessor running.

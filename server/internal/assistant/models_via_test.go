@@ -1,17 +1,16 @@
+//go:build !assistant_shard || assistant_models
+
 package assistant
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/devices"
@@ -20,48 +19,6 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
-
-// viaDevs answers model.http as a node would, or with err.
-type viaDevs struct {
-	Devices
-	calls atomic.Int32
-	err   error
-	saw   proto.ModelHTTPParams
-}
-
-func (d *viaDevs) Has(id string) bool         { return id == "server" }
-func (d *viaDevs) Canonical(id string) string { return id }
-func (d *viaDevs) List() []devices.Summary    { return nil }
-func (d *viaDevs) ConnectedAt(string) time.Time {
-	return time.Time{}
-}
-
-func (d *viaDevs) CallNode(ctx context.Context, id, method string, params json.RawMessage) (json.RawMessage, error) {
-	d.calls.Add(1)
-	if method != proto.MethodModelHTTP || id != "server" {
-		return nil, fmt.Errorf("unexpected %s on %s", method, id)
-	}
-	if d.err != nil {
-		return nil, d.err
-	}
-	if err := json.Unmarshal(params, &d.saw); err != nil {
-		return nil, err
-	}
-	wireMethod := d.saw.Method
-	if wireMethod == "" {
-		wireMethod = http.MethodPost
-	}
-	req, _ := http.NewRequestWithContext(ctx, wireMethod, d.saw.URL, bytes.NewReader(d.saw.Body))
-	req.Header = d.saw.Header
-	req.Header.Set("X-Sent-By", "node")
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	body, _ := io.ReadAll(resp.Body)
-	return json.Marshal(proto.ModelHTTPAnswer{Status: resp.StatusCode, Header: resp.Header, Body: body})
-}
 
 const viaTestKey = "sk-via-test-0123456789"
 
@@ -199,5 +156,105 @@ func TestAPIConnectionSendsThroughAComputer(t *testing.T) {
 	}
 	if code, _ := save("POST", "/api/v1/launchers", map[string]any{"name": "cli", "base_url": upstream.URL, "model": "m", "api_key": "k", "via_machine": "server"}); code != 400 {
 		t.Fatalf("launcher with via_machine: %d", code)
+	}
+}
+
+// #23745: an API launcher routed through another machine must present that
+// machine's own key override when building the request config, instead of
+// opening the launcher's global key with an empty machine.
+func TestAPIConfigRoutedViaMachineSelectsMachineKey(t *testing.T) {
+	s, _, _ := modelService(t)
+	ctx := context.Background()
+
+	globalSealed := sealedKey(t, s, "global-account-key")
+	m1Sealed := sealedKey(t, s, "machine-m1-key")
+	m2Sealed := sealedKey(t, s, "machine-m2-key")
+
+	putLaunchers(t, s, storedLauncher{
+		KeySealed:  globalSealed,
+		ViaMachine: "m2",
+		ManagedLauncher: proto.ManagedLauncher{
+			Name:    "gw",
+			Kind:    "api",
+			API:     "messages",
+			BaseURL: "https://gw.example.com",
+			Model:   "m",
+		},
+	})
+	putMachineKeys(t, s,
+		machineKey{Launcher: "gw", Machine: "m1", KeySealed: m1Sealed},
+		machineKey{Launcher: "gw", Machine: "m2", KeySealed: m2Sealed},
+	)
+
+	cfg, err := s.apiConfig(ctx, ModelBinding{Provider: "launcher.gw"})
+	if err != nil {
+		t.Fatalf("apiConfig: %v", err)
+	}
+	if cfg.ViaMachine != "m2" {
+		t.Fatalf("ViaMachine = %q, want m2", cfg.ViaMachine)
+	}
+	if cfg.APIKey != "machine-m2-key" {
+		t.Fatalf("APIKey = %q, want the routed machine's m2 key; the launcher global key must not be used", cfg.APIKey)
+	}
+}
+
+// Unrouted launchers keep the manager's own read path: the launcher global
+// key opened with no machine, even when per-computer keys exist.
+func TestAPIConfigUnroutedKeepsGlobalKey(t *testing.T) {
+	s, _, _ := modelService(t)
+	ctx := context.Background()
+
+	globalSealed := sealedKey(t, s, "global-account-key")
+	m2Sealed := sealedKey(t, s, "machine-m2-key")
+
+	putLaunchers(t, s, storedLauncher{
+		KeySealed: globalSealed,
+		ManagedLauncher: proto.ManagedLauncher{
+			Name:    "direct",
+			Kind:    "api",
+			API:     "messages",
+			BaseURL: "https://direct.example.com",
+			Model:   "m",
+		},
+	})
+	putMachineKeys(t, s, machineKey{Launcher: "direct", Machine: "m2", KeySealed: m2Sealed})
+
+	cfg, err := s.apiConfig(ctx, ModelBinding{Provider: "launcher.direct"})
+	if err != nil {
+		t.Fatalf("apiConfig: %v", err)
+	}
+	if cfg.APIKey != "global-account-key" {
+		t.Fatalf("unrouted APIKey = %q, want the launcher global key", cfg.APIKey)
+	}
+}
+
+// A routed machine without its own per-computer key falls back to the
+// launcher global key, matching keySealedFor's precedence.
+func TestAPIConfigRoutedMachineWithoutKeyFallsBackToGlobal(t *testing.T) {
+	s, _, _ := modelService(t)
+	ctx := context.Background()
+
+	globalSealed := sealedKey(t, s, "global-account-key")
+	m1Sealed := sealedKey(t, s, "machine-m1-key")
+
+	putLaunchers(t, s, storedLauncher{
+		KeySealed:  globalSealed,
+		ViaMachine: "m9",
+		ManagedLauncher: proto.ManagedLauncher{
+			Name:    "gw",
+			Kind:    "api",
+			API:     "messages",
+			BaseURL: "https://gw.example.com",
+			Model:   "m",
+		},
+	})
+	putMachineKeys(t, s, machineKey{Launcher: "gw", Machine: "m1", KeySealed: m1Sealed})
+
+	cfg, err := s.apiConfig(ctx, ModelBinding{Provider: "launcher.gw"})
+	if err != nil {
+		t.Fatalf("apiConfig: %v", err)
+	}
+	if cfg.APIKey != "global-account-key" {
+		t.Fatalf("APIKey = %q, want the global key fallback for machine m9 without a per-machine key", cfg.APIKey)
 	}
 }

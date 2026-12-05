@@ -64,6 +64,9 @@ var taskSettleDelay = func(c NotifyConfig) time.Duration { return c.doneDelay() 
 func (h *Hub) assistantRoutesRelayed(api *http.ServeMux) {
 	for _, pattern := range assistantwire.Routes {
 		switch pattern {
+		case assistantwire.RouteSettingsCopyPreview, assistantwire.RouteSettingsCopy:
+			api.HandleFunc(pattern, h.forwardSettingsCopy)
+			continue
 		case assistantwire.RouteTaskList:
 			api.HandleFunc(pattern, h.mergeTaskList)
 			continue
@@ -223,12 +226,16 @@ func (l assistantLink) helloBase() assistantwire.Hello {
 	h := l.h
 	// SecretHandoffGate: this hub checks who approves a hand-off card (secret_handoff.go). ArchivedApart: it takes a
 	// machine's archived rows apart from its list (fleet.archived, fleet_link.go).
-	out := assistantwire.Hello{Locale: string(h.userLang()), SecretHandoffGate: true, ArchivedApart: true, ApprovalMirrors: true}
+	out := assistantwire.Hello{Locale: string(h.userLang()), SecretHandoffGate: true, ArchivedApart: true, ApprovalMirrors: true,
+		WebBundleReviewSelection: true}
 	if m, ok := h.mutesEvent(); ok { // the hub's mutes, before the manager pushes anything (fleet_link.go)
 		out.Mutes = m.Mutes
 	}
 	if p, ok := h.pinsEvent(); ok { // the hub's pins, for Agents Highlights ranking (fleet_link.go)
 		out.Pins = p.Pins
+	}
+	if d, ok := h.deletedSessionsEvent(); ok { // the hub's session deletion notes (fleet_link.go, #21216)
+		out.DeletedSessions = d.Deleted
 	}
 	if h.cfg == nil {
 		return out
@@ -616,6 +623,7 @@ func (h *Hub) assistantHelloFor(ctx context.Context, id string) assistantwire.He
 	hello := h.managerHelloFor(ctx, id)
 	hello.Mutes = h.mutesFor(id, assistantwire.FleetMutes{Mutes: hello.Mutes}).Mutes // its own machines' only, as fleet.mutes (fleet_link.go)
 	hello.Pins = h.pinsFor(id, assistantwire.FleetPins{Pins: hello.Pins}).Pins       // its own machines' only, as fleet.pins (fleet_link.go)
+	hello.DeletedSessions = h.deletedSessionsFor(id, assistantwire.FleetDeletedSessions{Deleted: hello.DeletedSessions}).Deleted
 	raw, _ := json.Marshal(updatedHello(hello))
 	a := h.assistantOf(id)
 	a.helloMu.Lock()
@@ -723,6 +731,7 @@ func (h *Hub) managerUpdated(id string) {
 func updatedHello(hello assistantwire.Hello) assistantwire.Hello {
 	hello.Mutes = nil
 	hello.Pins = nil
+	hello.DeletedSessions = nil
 	return hello
 }
 

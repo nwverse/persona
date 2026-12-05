@@ -1220,23 +1220,27 @@ where something needs you.
 - **No counts**: History has no badge, the sidebar has no Notifications row, and its filters carry no numbers. The Inbox badge keeps
   counting unread Needs-you items only. A count of what needs you is the hub's to give (`docs/protocol/counts.md`); the iPhone's
   former Notifications badge and the main conversation's "Notifications N" capsule counted the list on the device, often 99+.
-- **Rows (iPhone, #23228; the History redesign the owner approved on 2026-12-06, shared with the web's #23235)**: the records under a
-  heading for each day ("Today", then the date), one compact two-line row each (about 60 pt): a soft tile, its mark in the color of the
-  kind and outcome on a light ground of it (a success green, a failure red, a reminder blue, anything else gray), the title over the
-  outcome word (in that color) and the summary, and, on today's rows only, how long ago by the one time rule
-  (`docs/design/DESIGN_SYSTEM.md` "5.8 Times"); an earlier day's rows say no time, its heading does. Tapping a row opens its details in
-  a sheet: the exact time, where it came from, its whole text and a button to its conversation (to-do, link). Its long-press shows the
-  exact time and opens the same place. A scheduled task's successes in a row on one day fold into one line ("All 2 runs done") that
-  opens in place. VoiceOver reads the title, the line under it and the exact time. A card you answered (#23025) is titled by what it
-  asked (several questions: all of them, listed) or what it did, its second line how it ended, the answer and where it was answered,
-  only when the hub recorded a device name, an extension or a channel; its details pair each answer with its question and show a
-  permission's outcome and its call, as made, under Original (open, with a copy button). The details' buttons and the long-press
-  say Open Conversation / Open To-do, as the web's do. A decision you made is titled by its to-do, its second line how it went and the
-  note it was asked with; its details open the to-do.
-- **No handled state**: History is a record, so it shows no handled / unhandled state and has no filter by it; what needs you is in
-  Needs you. The web still has Unhandled · Handled · All and the kind chips until its redesign (#23235) lands; a held push cannot be
-  marked handled, so it is in All only. The iPhone no longer marks a record handled or reopens it (#23228, removed with the redesign);
-  the hub's state and its `POST …/ack` are unchanged.
+- **Rows (2026-12-06, #23235, iPhone #23228)**: one record is one compact row, about 44 px: an icon tile in a light tint of what
+  the record is and how it went (success green, failure red, a notice blue, the rest neutral), the title, a short state word, one line
+  of what it said, the time, ›. The whole row opens where the record came from; its exact time and the other ways there (the to-do, the
+  session) are in its ⋯ and right-click menu (iPhone: long press), not in buttons over every row. Consecutive routine successes of one
+  scheduled task are one row ("Evening review · all 2 runs done") that opens in place onto each run. Records sit under the day they
+  happened, every day with a heading of its own: today's is named Today and its rows say how long ago, an earlier day's is its date and
+  its rows leave the time to the heading and the menu (DESIGN_SYSTEM 5.8). Why a tint and not a solid fill: six solid marks down a list
+  read as six warnings, which a record that went fine is not. The owner approved this design in the Persona main chat on 2026-12-06.
+- **On the iPhone (#23228)**: the same rows in an inset grouped list, about 60 pt, the state word in its tile's color. Tapping a row
+  opens its details in a sheet (the exact time, where it came from, its whole text, a button to its conversation, to-do or link); the
+  long press shows the exact time and opens the same place. VoiceOver reads the title, the line under it and the exact time. The
+  iPhone's own marking code went with Mark handled / Reopen; the hub's state and its `POST …/ack` are unchanged. A card you answered
+  (#23025) is titled by what it asked (several questions: all of them, listed) or what it did, its second line how it ended, the
+  answer and where it was answered, only when the hub recorded a device name, an extension or a channel; its details pair each answer
+  with its question and show a permission's outcome and its call, as made, under Original (open, with a copy button). A decision you
+  made is titled by its to-do, its second line how it went and the note it was asked with; its details open the to-do. The details'
+  buttons and the long press say Open Conversation / Open To-do, as the web's do. The kind menu ("All ⌄": Notifications, Decisions,
+  Cards, Scheduled Tasks) sits at the top trailing corner.
+- **Filters**: the kind chips, All first. History has no handled / unhandled state of its own (the D8 decision): the Unhandled ·
+  Handled · All filter, the Handled word and Mark handled / Reopen are gone from it, and nothing on the page counts. The hub keeps
+  recording its own handled state for the records it already has (`docs/assistant/assistant.md`); stored records are not migrated.
 - **Ways in**: the switch; web `/inbox?view=history` (`&focus=<id>` lands on a record), `/notifications` and `/notifications/<id>`, the
   Overview's and Scheduled Tasks' "Notification history" links, and ⌘K "Notifications", in the app's language (**Inbox › History**); iPhone a link
   to any of those addresses (`HubPage.inboxHistory`, not yet in `spec/fixtures/deep-links`: Android follows in its own issue). A push

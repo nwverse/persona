@@ -70,14 +70,14 @@ files (up to `0561`) fails, whatever the base. Of two files of one set that shar
 (`docs/server/server.md`, "Migrations").
 The sleep (`scripts/ci/sleep_ratchet.py`; escape `// sleep-ok: <reason>`) and web font (`scripts/ci/web_font_ratchet.py`; use the
 named sizes of `docs/design/task-cards.md` section 4.1) ratchets are in "Count ratchets" below; their docstrings say what counts.
-Both ratchets also run when a PR merges (#7977): `scripts/hooks/merge-pr.sh` runs `scripts/ci/changed_ratchets.py --base <base sha> --head <head sha>`.
+Both ratchets, and the docs English-only one (#23256), also run when a PR merges (#7977): `scripts/hooks/merge-pr.sh` runs `scripts/ci/changed_ratchets.py --base <base sha> --head <head sha>`.
 It reads only the Go test files and `web/src` sources the PR changes and the baseline entries it edits, from Git objects and as the
 squash merge leaves them (`git merge-file` where `main` changed a file too), without a checkout. Each ratchet's own counting and
 messages apply, the sleep ratchet's never-raise check included, and the merge is refused only when a file ends further above its
 baseline than `main` has it; a file the PR leaves under its baseline merges, as the checkers pass it. A file `main` already fails is
 left to its own fix unless the PR moves it further; a file both sides change in conflicting ways is left to the merge, which refuses
 it. It does not hold a changed file to its count at the base the way the checkers' `--base` mode does. A new per-file ratchet goes
-into that script's `RATCHETS` too. It also refuses a merge that raises any count baseline the PR edits (#22564; its docstring has
+into that script's `RATCHETS` too. A PR that changes a Markdown file under `docs/`, a `CLAUDE.md` or an `AGENTS.md` also gets the checks that read the docs as a whole on its merge (`scripts/ci/merge_docs_checks.py`: `scripts/test/test_doc_paths.py`, `test_doc_sections.py`, `test_doc_go_paths.py`, `scripts/ci/claude_md_size_ratchet.py`; a check `main` already fails is left to its own fix). The Go files a PR adds or changes under `server/` and `sdk/go/` must be gofmt-formatted as the PR has them (`scripts/ci/merge_gofmt.py`, #23824: only CI's server lane checked formatting, after the merge). It also refuses a merge that raises any count baseline the PR edits (#22564; its docstring has
 the reading of each format, moves and new ratchets): no count may rise and no entry, line or list item may be added.
 With `lanes=auto`, the base defaults to `origin/main`; an explicit `base` is resolved to a commit once, in `changes`, and the guards use that commit.
 
@@ -331,14 +331,14 @@ repair worker may not edit baselines (`docs/operations/main-verification.md`), s
 | Web e2e waits | `networkidle` per browser end-to-end script (`scripts/test/*_e2e.py`, `web/e2e/`) | `scripts/ci/web_e2e_wait_baseline.json` | `scripts/ci/web_e2e_wait_ratchet.py` (guards) | `--update` |
 | Prompt language | CJK prompt templates without language handling | `scripts/ci/prompt_language_baseline.json` | `scripts/ci/prompt_language_ratchet.py` (guards) | `--update` |
 | Migration enums | columns the migrations leave unchecked, named `table.column` per set: a text column named `*status`, `*kind`, `*state`, `*role`, `*phase` or `*outcome` with no CHECK on it (one a later migration adds, `NOT VALID` included, counts), and a `json` / `jsonb` column with neither a CHECK on it nor an `opaque: <reason>` comment on its line, the lines just before it or `COMMENT ON COLUMN`; replayed from the SQL with no database, generated columns left out, no ignore marker (`docs/plans/plan-typed-core.md`, step P9) | `scripts/ci/migration_enum_baseline.json` | `scripts/ci/migration_enum_check.py` (guards) | `--update` |
-| Docs English only | lines with Chinese, Japanese or Korean text per Markdown file under `docs/` (`docs/archive/` excluded; a quoted string that must match real data carries `<!-- i18n-ignore -->` on its line) | `scripts/ci/docs_english_baseline.json` | `scripts/ci/docs_english_ratchet.py` (guards) | `--update` |
+| Docs English only | lines with Chinese, Japanese or Korean text per Markdown file under `docs/` (`docs/archive/` excluded; a quoted string that must match real data carries `<!-- i18n-ignore -->` on its line) | `scripts/ci/docs_english_baseline.json` | `scripts/ci/docs_english_ratchet.py` (guards, merge) | `--update` |
 | CLAUDE.md size | CLAUDE.md's lines and the bullets in `docs/lessons/common.md` "Most common pitfalls" | `scripts/ci/claude_md_size_baseline.json` | `scripts/ci/claude_md_size_ratchet.py` (guards) | `--update` |
 | Hub hard-coded text | CJK string literals per hub and command-line file | `server/internal/i18n/hardcoded-baseline.json`, `server/internal/i18n/hardcoded-terminal-baseline.json` | `TestHardcodedChineseBaseline`, `TestHardcodedTerminalBaseline` (server lane) | `UPDATE_I18N_BASELINE=1` |
 | Web hard-coded text | CJK strings per `web/src` file | `web/src/i18n/hardcoded-baseline.json` | `web/src/i18n/catalog.test.ts` (web lane) | `UPDATE_I18N_BASELINE=1` |
 | Prompt sizes | bytes per instruction section, tool description and supervision event | `server/internal/assistant/testdata/prompt_sizes.json` | `TestPromptSizeRatchet` (server lane) | `PROMPT_SIZE_UPDATE=1` |
 | Inbox book readers | places per file that reach the Inbox's in-memory book | `inboxBookReaders` in `server/internal/archguard/inbox_slice_test.go` | `TestInboxBookStaysInTheInbox` (server lane) | by hand |
 | Domain rules | the domain rules' findings per package in server code that predates them, and the application and library packages' exported-field records, named primitive types (adapters' too), `DoneAt` / `DoneBy` writes and uses of an adapter's `Wire` (`docs/server/architecture.md` "Domain model"; its strict rule `contract-bare-id` takes no count and reads the Wire types row's baseline instead: a bare `*ID` field of a contract package fails unless its name is in `scripts/ci/wire_types_baseline.json`) | `server/internal/archguard/testdata/domain_layers/baseline.txt` | `TestDomainLayers` (server lane; check-fast, with its merge base) and each declared package's `rules_test.go` | `DOMAIN_LAYERS_UPDATE=1`, which also takes an allowance whose type landed into its count; `scripts/test/name_freezes.py pending --write --only domain_layers_baseline`, on a checkout of `main`, drops one whose PRs closed; `scripts/test/name_freezes.py moves` carries a moved package's lines |
-| Wire types | weak types in the contract packages (`server/internal/archguard/testdata/contracts.txt`) and the hub's handlers: bare `string` enum and `*ID` fields, `map[string]any`, `json.RawMessage`, `*time.Time` / `*bool` / `*string` `*Error` fields, inline `map[string]any{"type": ...}` events, `writeJSON(map...)` calls, `.Call(ctx, "literal", ...)`; counted with `go/parser` by `server/internal/archguard/wirecount`, as names with an occurrence count and no package, so a type that moves between packages is neutral; the baseline's `wide` counts (the same field names over every non-test package under `server/internal`, modules included) also make a field lifted into a contract package from a Core package or a module neutral, while a field written anew raises both and fails; a rename is a new name (lower the old, add an exception) | `scripts/ci/wire_types_baseline.json` | `scripts/ci/wire_types_ratchet.py` (guards job); `scripts/hooks/merge-pr.sh` counts the merge result with `scripts/ci/merge_wire_types.py` and refuses a weak name the base does not already fail; with a base, both refuse an exception that adds room (an exception may only replace a name the change removed) | `--update`; an exception that must stay goes in the baseline's `exceptions` with a PR reference and a reason |
+| Wire types | weak types in the contract packages (`server/internal/archguard/testdata/contracts.txt`) and the hub's handlers: bare `string` enum and `*ID` fields, `map[string]any`, `json.RawMessage`, `*time.Time` / `*bool` / `*string` `*Error` fields, inline `map[string]any{"type": ...}` events, `writeJSON(map...)` calls, `.Call(ctx, "literal", ...)`; counted with `go/parser` by `server/internal/archguard/wirecount`, as names with an occurrence count and no package, so a type that moves between packages is neutral; the baseline's `wide` counts (the same field names over every non-test package under `server/internal`, modules included) also make a field lifted into a contract package from a Core package or a module neutral, while a field written anew raises both and fails; a rename is a new name (lower the old, add an exception) | `scripts/ci/wire_types_baseline.json` | `scripts/ci/wire_types_ratchet.py` (guards job); `scripts/hooks/merge-pr.sh` counts the merge result with `scripts/ci/merge_wire_types.py` and refuses a weak name the base does not already fail; with a base, both refuse an exception that adds room (an exception may only replace a name the change removed). The default count backend runs the Go counter with `go test -run ^TestEmit$`; `--counts-file` (or the `WIRE_COUNTS_FILE` environment variable) instead reads the JSON document `wirecount.TestEmit` writes to `WIRE_COUNTS_OUT`, validates it and runs the same comparison without spawning Go, so the count can be produced on a Go-capable gate runner and consumed on a machine that never compiles Go; CI, `guards.sh` and the merge gate keep the Go default (#23480) | `--update`; an exception that must stay goes in the baseline's `exceptions` with a PR reference and a reason; `--counts-file <counts.json>` for the artifact backend |
 | Apple design rules | per Swift file: `SecureField(` outside `SecretEntry.swift`, `AppStyle.current` outside `apple/Shared/Design` and `apple/Persona/DesignSystem`, `.launchPersona(` in the UI tests; the same file holds the zero-count rules (no direct glass, no branch on `AppStyle`, every UI-test launch pins a style) | `scripts/test/apple_design_rules_baseline.json` | `scripts/test/test_apple_design_rules.py` (scripts lane) | `--update` |
 | Assistant root package | source files, test files, the fields declared in `Service`, and source and test lines of the root package `server/internal/assistant` (hard; the lines since the platform base and the knowledge component landed, #22547), and its `Service` methods (printed only), counted from the source; the files and fields open PRs were adding the day it landed have a row each in `assistant_root_pending.txt` beside the baseline (`docs/server/architecture.md` "The assistant root package") | `server/internal/archguard/testdata/assistant_root.txt` | `TestAssistantRootOnlyShrinks` (server lane; check-fast, with its merge base; `scripts/hooks/merge-pr.sh` on the merge result through `scripts/ci/merge_assistant_root.py`) | `ASSISTANT_ROOT_UPDATE=1`; `scripts/test/assistant_root_pending.py fold --write`, on a checkout of `main`, takes a landed row into the baseline and drops a closed one |
 | Android text | hard-coded Chinese / Japanese and English UI text per Kotlin file | each module's `i18n-baseline.json` and `i18n-english-baseline.json` | `scripts/app/android_i18n_check.py` (Android lane, check-fast) | `--update` |
@@ -469,11 +469,14 @@ The Codex app-server fixture registers a reply waiter before sending each reques
 JSON-RPC response. Its five-second request budget, approval assertions and recorded responses remain intact;
 cancellation, transport errors and EOF remove pending waiters without leaving its reader blocked.
 
-### Shard tags for the assistant root package's tests (#22546)
+### Shard tags for the assistant root package's tests (#22546, #22704)
 
 Compiling the test binary of `server/internal/assistant` builds every test file of the package, whatever `-run`
-selects. While the package is being split into components, the test files of its six largest clusters (todo,
-fleet, inbox, task, supervise, conversation) carry an opt-in, exclusive build tag:
+selects. While the package is being split into components, the test files of fourteen clusters carry an opt-in,
+exclusive build tag: todo, fleet, inbox, task, supervise, conversation (#22546), models, schedule, channels_ext,
+approvals_asks, cards_views, repo_pr, launcher and tools_prompts (#22704). The knowledge-base files (`kb_*`), the
+plumbing files (store, settings, service, hub…) and files that match no cluster stay untagged, so every shard
+compiles them.
 
 ```go
 //go:build !assistant_shard || assistant_todo
@@ -481,7 +484,7 @@ fleet, inbox, task, supervise, conversation) carry an opt-in, exclusive build ta
 
 A build without tags (CI, the pre-merge run, gopls, `go vet`, a plain `go test`) compiles every file, as before. A
 change that only touches one cluster's tests can compile the package's sources, the untagged tests and that
-cluster's tests only:
+cluster's tests only; the tag to use is on the first line of the test file being changed:
 
 ```sh
 cd server
@@ -496,8 +499,15 @@ Fuzz and Example functions, and accepts only the clusters above in that form (af
 prefix: `workspace_`, `decision_` and `plan_` files are todo tests, and some prefixes (`agent_`, `owner_`) are
 split between clusters. For a new test file, copy the tag of the existing test files that share the longest name
 prefix with it, or leave it untagged: every shard then compiles it, slower but complete. A shard build that fails because a test uses a helper from another
-cluster's file fails loudly at compile time; move the helper into that cluster's testkit file. The tags are
-temporary: remove them once the root package's tests are under 250,000 lines.
+cluster's file fails loudly at compile time; move the helper into that cluster's testkit file. CI compiles no shard,
+so `TestAssistantShardRefs` (`server/internal/archguard/assistant_shard_refs_test.go`) finds such a use from the
+source with go/parser, in well under a second: an untagged test file, or one of cluster X, that names a function,
+type, variable, constant, or unexported field or method only test files of other clusters declare. One mistake
+does not fail to compile: an exported method that a tagged file declares on a type every shard compiles (the fake store
+`memStore`, a source type, another cluster's type). The code type-asserts the store to optional interfaces at run
+time (`s.store().(placementAuditStore)`), so the other shards would run without the method and take another
+branch; such a method belongs in a testkit file, and `TestAssistantShardTags` refuses it in a tagged file. The tags
+are temporary: remove them once the root package's tests are under 250,000 lines.
 
 ## Go build cache across worktrees
 
@@ -1291,7 +1301,8 @@ xcrun simctl launch --terminate-running-process $SIM <bundle id> \
 - A picture that did not load (#182): `MOCK_IMAGES_FAIL=1` (or `GET /mock/images`) makes lazy chat pictures answer 503 until `GET /mock/images?ok=1`; with the variable set, pages also leave the pictures' bytes out (as the hub does for `lazy_images`), so a tool step's picture says "Image didn't load. Tap to retry" too; with `MOCK_TURN_IMAGES=many` and `-openImagesFresh YES` (drops the pictures kept on disk), `ImageViewerTests/testAPictureThatDidNotLoadSaysSoWithRetry` walks fail, tap, Retry and Close in light and dark.
 - The image viewer's zoom (#18225): `MOCK_VIEWER_SHAPES=1` adds a last turn to the blog conversation that reads three large made-up pictures (a 1000 × 4800 long page, a 4800 × 1000 banner, a 1932 × 1932 square with a diagram on top and white below), each with a dark top band and a colored mark in every corner; `-openViewedImage 3` opens the square one with the zoom transition. `ImageViewerZoomTests` (with `-showViewerPagingProbe`, the runtime CLI's `viewerZoom`) double taps, pinches, drags to every edge, hides and shows the bars and closes with them hidden, checking each edge against the bars and the status bar; `testZoomScreenshots` writes `zoom-*.png` to `PERSONA_SHOTS`, light and dark. Uninstall the app before running `ImageViewerTests` on the same simulator: its `open()` keeps chats, and the blog conversation then opens on these pictures.
 - A tile that did not load (#559): `GET /mock/images?asked=1` reads how many lazy pictures were asked for, changing nothing. With `MOCK_TURN_IMAGES=many`, `ImageViewerTests/testATileThatDidNotLoadRetriesWithoutOpeningTheViewer` checks that a tap on a wide and a narrow viewed-image tile asks the hub again and brings the picture without opening the viewer; run `testASentPhotoThatDidNotLoadRetriesWithoutOpeningTheViewer` alone with `MOCK_CHAT_IMAGES=many MOCK_IMAGES_FAIL=1` added (it skips otherwise; that mock has a second strip of viewed images).
-- A sent photo takes taps only on its square (#18234): `MOCK_SENT_SHAPES=1` ends the blog conversation with three photos sent one after another, a tall (1000 × 4800), a wide (4800 × 1000) and a square (1932 × 1932) made-up picture, each a different color at its middle. `SentPhotoHitAreaTests` checks each photo's button is its 140 pt square, taps the middle and corners of every square (the viewer must open on that photo, told by the color at the middle of the screen) and beside them (nothing opens), and shoots the chat and the square photo opened, light and dark.
+- A sent photo takes taps only on its square (#18234): `MOCK_SENT_SHAPES=1` ends the blog conversation with three photos sent one after another, a tall (1000 × 4800), a wide (4800 × 1000) and a square (1932 × 1932) made-up picture, each a different color at its middle. `SentPhotoHitAreaTests` checks each photo's button is its box (a lone picture keeps its shape between 1:2 and 2:1 in 240 pt, #23286: the tall one 120 × 240, the wide one 240 × 120, the square 240 × 240), taps the middle and corners of every box (the viewer must open on that photo, told by the color at the middle of the screen) and beside them (nothing opens), finding each photo by its box and bringing it on screen in turn (the three no longer fit at once), and shoots the chat, a tap under the tall photo and the wide one opened in the simulator's look (`-ui.scheme system`: run it with `xcrun simctl ui <udid> appearance dark` and `TEST_RUNNER_PERSONA_LOOK=dark` for dark, so no icon alert comes up).
+- A message's pictures as one block (#23286): `MOCK_MESSAGE_PICTURES=<n>` ends the blog conversation with one message of yours carrying n made-up pictures (landscape, portrait and square in turn, each its own color), for the block's rows, crops and its "+N" past nine; `MessagePictureLayoutTests` holds the layout to the web's numbers.
 - The chat's newest end (#1108, #2016): with `MOCK_TURN_IMAGES=many MOCK_QUEUE=1`, `ChatBottomGapTests` checks that at the end of a conversation the newest message sits `ChatView.newestGap` (48 pt: a row gap and the list's room at its end) above the footer's first row, with the keyboard up, with queued messages and with an upload's bar, light and dark, and that the jump-to-latest arrow stays over the list; it writes `gap-*.png` to `PERSONA_SHOTS`. Run it on an SE too.
 - Queued messages (#6088, #4475): `MOCK_QUEUE=1 PORT=<dedicated port> python3 scripts/mock/mock_hub.py` runs `PersonaUITests/QueueSteerUITests` for an Agent's Move Down and Send Now. `MOCK_PERSONA_QUEUE=1` runs `PersonaUITests/PersonaQueueUITests`: Persona wording, read-only relayed rows, take-back restoring words and photos without the photo-only stand-in, Move/Delete request bodies, Send Now leaving only relayed messages, and a photo sent from this device getting its mark. Each test starts with `GET /mock/reset`, which restores the two own plus one relayed messages and clears the queue-edit log. The overflow case uses `GET /mock/reset?photos=4` with one photo already in the composer, then checks a refused five-photo send leaves all five in place. Set `TEST_RUNNER_PERSONA_MOCK_HUB=http://127.0.0.1:<port>` and use `TEST_RUNNER_PERSONA_SHOTS` / `TEST_RUNNER_PERSONA_SHOTS_APPEARANCE=light|dark` for the screenshots; run both appearances.
 - The review page (#151): with `MOCK_REVIEW=1 MOCK_ECHO_SENT=1`, `ReviewPageTests` opens ⋯ › Review Changes on the widget chat, picks a range of lines, starts a review with a comment, sends it and finds the sent message's `Code comment 1` block (`/mock/sent`) and its card in the chat, light and dark; it also checks the clean and not-a-repository states (`/mock/review?mode=`), and draws the page, a comment and the finish sheet at the largest accessibility text size. `ReviewLogicTests` covers the rows, the picked range, the order, the message and the `Diff:` labels.
@@ -2848,6 +2859,48 @@ go run ./scripts/transcribelive -hub <hub address> -token-file <file> -kb <PERSO
   - Expect roughly 5× the meeting duration in billed upstream minutes (live multi-session pass plus 4× replay), plus
     one-time speech synthesis (not in `usage_seconds`), minutes model calls and any listener-role room conversation. Run
     the short embedded script first and extrapolate from its `usage_seconds` before running a 20+ minute script.
+
+### Speakers from the final pass
+
+After a hub with #23507 is deployed, this checks, with public meetings of several people, that a meeting Volcengine
+transcribes gets its speakers from the final pass without losing text ([meeting-minutes.md](../assistant/meeting-minutes.md)
+"Speakers from the final pass"). The owner runs it; nothing in it reads or needs the Volcengine key, which stays in the
+hub's extension.
+
+- **The hub**: a test hub as under "Running against a real upstream", with the built-in Volcengine speech extension set up
+  with a 2.0 model and turned on for meeting transcription ([volcengine-speech.md](../extensions/volcengine-speech.md)),
+  and a minutes model. The report's `meeting_transcription_extension` then names the Volcengine contribution, and the
+  warning about it is expected.
+- **The meetings**: three sessions with 2, 3 and 4 speakers from AliMeeting's far-field Test or Eval set (OpenSLR 119,
+  CC BY-SA 4.0) or AISHELL-4's test set (OpenSLR 111, CC BY-SA 4.0): each has a multichannel WAV and a Praat TextGrid with
+  one tier per speaker. Nothing from them is committed, posted or kept after the check.
+- **Steps**, from `server/`, for each session:
+  1. `go run ./scripts/transcribelive -import-wav <session>.wav -import-textgrid <session>.TextGrid -import-minutes 15 -lang zh-CN -out <dir>/<session>`
+     makes `meeting.pcm` (the first channel at 16 kHz, its first 15 minutes) and `script.json` (each interval a line by
+     its tier's speaker) and prints `RESULT import: …`. 16-bit PCM WAVs only: convert others first.
+  2. `go run ./scripts/transcribelive -hub <hub address> -token-file <file> -kb <PERSONA_HOME>/data -lang zh-CN -out <dir>/<session>`
+     streams it in real time (15 minutes), waits for the final pass and the minutes, and writes `report.json`. Its
+     `speakers` scores the hub's own labels (`detail.json`): each hub speaker is named after the script voice that
+     speaks most in its turns, and each final sentence matched to the script is right, wrong, unsure, unlabelled or
+     mixed by #16726's rule, over all sentences and the substantive ones. It also has the speaker count against the
+     voices with at least 20 s of speech, the voices over a minute that name no speaker (`merged_voices`), `quality`
+     and `covered_seconds`. The `RESULT` line ends with the substantive shares. `-rescore <dir>/<session>` scores
+     again offline.
+  3. In the hub's log, the replay job's `transcription <n>:` lines start with `replay at …, model …, speakers` and end
+     with `done after …: 1 sessions, …, speakers`: one session for the whole pass (more only after a `dropped` line),
+     never `no speakers (…)`.
+- **It passes** when every session has:
+  1. the final pass `final` with `timing` `exact` in `<dir>/<session>/hub_segments.json`, and `cer_final` at most
+     `cer_live` + 0.02;
+  2. `speakers.state` `ready`, `quality` `ok`, and `covered_seconds` at least 90% of `duration`;
+  3. among substantive sentences, `wrong` at most 10% (the 90% target in "Aligning lines to speakers") and
+     `unsure` + `unlabelled` at most 20% (the low-quality line);
+  4. `speakers.speakers` within one of `speakers.voices`, and `merged_voices` empty;
+  5. `usage_seconds` at most 2.5 times the meeting's seconds (the live pass and one final pass), `minutes_state`
+     `ready` and `audio_deleted` true.
+- **Reporting**: post the `RESULT` lines and each report's `speakers` on #23507, never a transcript line. Criteria 1
+  and 5 failing are regressions to fix first. With only 3 or 4 failing, speakers still work as designed (a low
+  `quality` keeps them off the minutes), and the numbers decide whether to tune or drop them.
 
 ## Live Activity screenshots (`LiveActivityShots`)
 

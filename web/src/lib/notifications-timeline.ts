@@ -3,6 +3,7 @@
 // made, as history. A card or a decision still waiting for you is not here: it has one home, Needs you (the action
 // bar's tray and the Inbox's Needs you), so it is never shown twice. Nothing here is counted: a count of what needs you
 // comes from the hub. Kept off the first screen (imported only by the lazy History tab).
+import { formatList, t } from "../i18n";
 import { conversationPage } from "./conversation-page";
 import { conversationTitle } from "./conversations";
 import { sessionTitle } from "./format";
@@ -76,7 +77,6 @@ export interface InteractionHistoryRecord {
 
 export type UnifiedNotificationKind = "notify_user" | "needs_user" | "interaction" | "routine_push";
 export type UnifiedNotificationStatus = "unhandled" | "handled";
-export type UnifiedNotificationFilter = "unhandled" | "handled" | "all";
 export type UnifiedNotificationTypeFilter = "all" | UnifiedNotificationKind;
 
 export type UnifiedNotificationLinkKind = "conversation" | "session" | "todo" | "request";
@@ -243,7 +243,20 @@ function isAssistantConversation(
   return false;
 }
 
+/** What each of a card's questions is called, in order: its header, else its words. */
+function questionNames(ix: Interaction): string[] {
+  return (ix.questions ?? []).map((q) => q.header?.trim() || q.question?.trim() || "").filter(Boolean);
+}
+
+/** A card that asked several questions at once (#23282): its record names them all and pairs each answer with its
+ *  question, so it never reads as if the first question got every answer. */
+const severalQuestions = (ix: Interaction) => (ix.questions?.length ?? 0) > 1;
+
 function interactionTitle(ix: Interaction): string {
+  if (severalQuestions(ix)) {
+    const names = questionNames(ix);
+    if (names.length > 0) return formatList(names);
+  }
   const firstQuestion = ix.questions?.[0];
   const header = firstQuestion?.header?.trim();
   const question = firstQuestion?.question?.trim();
@@ -254,6 +267,8 @@ function interactionTitle(ix: Interaction): string {
 }
 
 function interactionSummary(ix: Interaction): string | undefined {
+  // several questions: the answer pairs say each one's name; their full words stay in the conversation
+  if (severalQuestions(ix)) return undefined;
   const firstQuestion = ix.questions?.[0];
   if (firstQuestion?.question?.trim() && firstQuestion.question.trim() !== interactionTitle(ix)) {
     return firstQuestion.question.trim();
@@ -268,9 +283,25 @@ function interactionSummary(ix: Interaction): string | undefined {
   return undefined;
 }
 
-function formatResolutionAnswer(res: InteractionHistoryResolution | undefined): string | undefined {
+/** A several-question card's answers, each after its question's name, in the questions' order (`answers` is keyed by a
+ *  question's words, or its header); an answer whose question is no longer there comes after them as it is. */
+function pairedAnswers(answers: Record<string, string>, ix: Interaction): string | undefined {
+  const used = new Set<string>();
+  const parts: string[] = [];
+  for (const q of ix.questions ?? []) {
+    const key = [q.question, q.header].find((k): k is string => Boolean(k && !used.has(k) && answers[k]?.trim()));
+    if (!key) continue;
+    used.add(key);
+    parts.push(t("notifications.answer_pair", { question: q.header?.trim() || q.question?.trim() || key, answer: answers[key].trim() }));
+  }
+  for (const [k, v] of Object.entries(answers)) if (!used.has(k) && v?.trim()) parts.push(v.trim());
+  return parts.length > 0 ? parts.join(" · ") : undefined;
+}
+
+function formatResolutionAnswer(res: InteractionHistoryResolution | undefined, ix: Interaction): string | undefined {
   if (!res) return undefined;
   if (res.option?.trim()) return res.option.trim();
+  if (res.answers && typeof res.answers === "object" && severalQuestions(ix)) return pairedAnswers(res.answers, ix);
   if (res.answers && typeof res.answers === "object") {
     const vals = Object.values(res.answers)
       .map((v) => v?.trim())
@@ -281,12 +312,12 @@ function formatResolutionAnswer(res: InteractionHistoryResolution | undefined): 
   return undefined;
 }
 
-function interactionOutcome(rec: InteractionHistoryRecord): { kind: UnifiedNotificationOutcomeKind; text?: string } {
+function interactionOutcome(rec: InteractionHistoryRecord, ix: Interaction): { kind: UnifiedNotificationOutcomeKind; text?: string } {
   const status = rec.status?.toLowerCase() ?? "";
   if (status === "expired") return { kind: "expired" };
   if (status === "cancelled" || status === "canceled") return { kind: "cancelled" };
   if (rec.resolution?.dismiss) return { kind: "dismissed", text: rec.resolution.reason?.trim() || undefined };
-  const answer = formatResolutionAnswer(rec.resolution);
+  const answer = formatResolutionAnswer(rec.resolution, ix);
   if (answer) {
     return {
       kind: rec.resolution?.answered_by === "assistant" ? "answered_by_assistant" : "answered",
@@ -396,7 +427,7 @@ export function buildUnifiedNotifications(input: BuildUnifiedNotificationsInput)
       (conv ? conversationTitle(conv) : undefined) ||
       (agentSession ? sessionTitle(agentSession) : undefined) ||
       machineLabel(machines, ix.machine_id);
-    const outcome = interactionOutcome(rec);
+    const outcome = interactionOutcome(rec, ix);
     items.push({
       id: `ix:${ix.id}`,
       kind: "interaction",
@@ -501,14 +532,10 @@ export function buildUnifiedNotifications(input: BuildUnifiedNotificationsInput)
   return items;
 }
 
+/** The records of one kind, or all of them. History has no handled / unhandled state to filter by (#23235). */
 export function filterUnifiedNotifications(
   items: readonly UnifiedNotificationItem[],
-  statusFilter: UnifiedNotificationFilter,
   typeFilter: UnifiedNotificationTypeFilter = "all",
 ): UnifiedNotificationItem[] {
-  return items.filter((item) => {
-    if (statusFilter !== "all" && item.status !== statusFilter) return false;
-    if (typeFilter !== "all" && item.kind !== typeFilter) return false;
-    return true;
-  });
+  return typeFilter === "all" ? [...items] : items.filter((item) => item.kind === typeFilter);
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"sync"
 	"sync/atomic"
@@ -47,7 +48,7 @@ const (
 )
 
 // Host is what the triage needs of the manager: platform.Base, the triage model's client, the Task Kernel's create
-// path, and whether the Task Kernel experiment is on.
+// path, and the settings that let triage run.
 type Host interface {
 	platform.Base
 	// PurposeModel is the client of the model use id (Purpose).
@@ -57,6 +58,8 @@ type Host interface {
 	CreateTask(ctx context.Context, id, title, notes, project string) error
 	// TasksKernelOn says the Task Kernel experiment is on: without it the triage writes nothing into the Task Workspace.
 	TasksKernelOn(ctx context.Context) bool
+	// TriageSetting is the stored opt-in in JSON, nil when never set.
+	TriageSetting(ctx context.Context) []byte
 }
 
 // Store is what the triage reads and writes of the manager's database (db/task_workspace_words.go,
@@ -64,6 +67,7 @@ type Host interface {
 type Store interface {
 	PendingOwnerUtterances(ctx context.Context, since time.Time, limit int) ([]db.OwnerUtteranceRow, error)
 	PendingOwnerUtteranceCount(ctx context.Context, since time.Time) (int, error)
+	OwnerUtterances(ctx context.Context, q db.OwnerUtteranceQuery) ([]db.OwnerUtteranceRow, error)
 	OwnerUtteranceCorrections(ctx context.Context, limit int) ([]db.OwnerUtteranceRow, error)
 	SortOwnerUtteranceInto(ctx context.Context, s db.OwnerUtteranceSorting) error
 	OpenTriageTasks(ctx context.Context, limit int) ([]db.TriageTask, error)
@@ -94,6 +98,11 @@ type Triage struct {
 	running atomic.Bool
 	round   sync.Mutex    // one round at a time in this process; the lease keeps others out
 	renew   time.Duration // how often a round renews its lease (renewEvery; shorter in tests)
+	// wmu guards loop (the running loop's context, nil while it does not run: a window run lives in it) and win (the
+	// latest window run, window.go).
+	wmu  sync.Mutex
+	loop context.Context
+	win  *window
 }
 
 // New is the triage of host's queue.
@@ -103,13 +112,21 @@ func New(host Host) *Triage {
 	return &Triage{host: host, holder: "owner-words-triage-" + hex.EncodeToString(b), renew: renewEvery}
 }
 
-// Run sorts the pending lines until ctx ends: at once when 20 are pending, else every 5 minutes while any is. While it
-// runs the triage is available (Now). A second Run at the same time answers modapi.ErrOwnerUtteranceTriageRunning.
+// Run sorts the lines when enabled until ctx ends: at once when 20 are pending, else every 5 minutes while any is.
+// While the loop runs, Now is available. A second Run answers modapi.ErrOwnerUtteranceTriageRunning.
 func (t *Triage) Run(ctx context.Context) error {
 	if !t.running.CompareAndSwap(false, true) {
 		return modapi.ErrOwnerUtteranceTriageRunning
 	}
 	defer t.running.Store(false)
+	t.wmu.Lock()
+	t.loop = ctx
+	t.wmu.Unlock()
+	defer func() {
+		t.wmu.Lock()
+		t.loop = nil
+		t.wmu.Unlock()
+	}()
 	tk := time.NewTicker(tick)
 	defer tk.Stop()
 	var last time.Time
@@ -128,8 +145,8 @@ func (t *Triage) Run(ctx context.Context) error {
 	}
 }
 
-// Now runs one round at once (the progress conversation's call when the owner comes back), while a loaded module
-// runs the loop; otherwise modapi.ErrOwnerUtteranceTriageUnavailable and nothing is read or written.
+// Now runs one round at once when enabled, while a loaded module runs the loop. Without the loop it returns
+// modapi.ErrOwnerUtteranceTriageUnavailable.
 func (t *Triage) Now(ctx context.Context) (modapi.OwnerUtteranceTriageReport, error) {
 	if !t.running.Load() {
 		return modapi.OwnerUtteranceTriageReport{}, modapi.ErrOwnerUtteranceTriageUnavailable
@@ -137,10 +154,18 @@ func (t *Triage) Now(ctx context.Context) (modapi.OwnerUtteranceTriageReport, er
 	return t.sort(ctx)
 }
 
+func (t *Triage) enabled(ctx context.Context) bool {
+	var enabled bool
+	return json.Unmarshal(t.host.TriageSetting(ctx), &enabled) == nil && enabled
+}
+
 // due says a round should run now: 20 lines are pending, or any is and the last round was 5 minutes ago or more.
 func (t *Triage) due(ctx context.Context, last time.Time) bool {
+	if !t.host.TasksKernelOn(ctx) || !t.enabled(ctx) {
+		return false
+	}
 	st := t.store()
-	if st == nil || !t.host.TasksKernelOn(ctx) {
+	if st == nil {
 		return false
 	}
 	cctx, cancel := context.WithTimeout(ctx, storeTimeout)
@@ -161,17 +186,17 @@ func (t *Triage) store() Store {
 }
 
 // sort is one round: up to roundBatches batches of the newest pending lines of the backlog, each one model call. It
-// holds the background lease; another holder's round, or the Task Kernel experiment off, does nothing.
+// holds the background lease and starts only while the Task Kernel and triage settings are on.
 func (t *Triage) sort(ctx context.Context) (report modapi.OwnerUtteranceTriageReport, err error) {
+	t.round.Lock()
+	defer t.round.Unlock()
+	if !t.host.TasksKernelOn(ctx) || !t.enabled(ctx) {
+		return report, nil
+	}
 	st := t.store()
 	if st == nil {
 		return report, errNoStore
 	}
-	if !t.host.TasksKernelOn(ctx) {
-		return report, nil
-	}
-	t.round.Lock()
-	defer t.round.Unlock()
 	lease, err := withTimeout(ctx, func(ctx context.Context) (*db.ManagerBackgroundLease, error) {
 		return st.AcquireManagerBackgroundLease(ctx, leaseName, t.holder, leaseTTL)
 	})

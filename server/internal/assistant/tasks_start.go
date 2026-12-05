@@ -13,8 +13,10 @@ import (
 
 	"github.com/nwverse/persona/server/internal/agentprompt"
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	kitoutcome "github.com/nwverse/persona/server/internal/domainkit/outcome"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/lazyre"
@@ -158,29 +160,33 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 			}
 			p.Tasks[i].AgyMode = &v
 		}
-		params := map[string]any{"speed": p.Tasks[i].Speed}
-		if _, err := validateStartSpeed(params); err != nil {
-			return nil, planInvalid{err}
-		}
 		preview := p.Tasks[i]
-		checkSpeed := false
-		if err := s.applyTaskTier(ctx, &preview); err == nil {
-			checkSpeed = proto.FasterSpeed(preview.Speed)
-		} else {
-			// An unknown tier has always been recorded as the task's start failure below, not an HTTP refusal here.
-			checkSpeed = false
+		draftIn := assistantwire.LaunchDraftInput{
+			Machine: preview.Machine, Pool: preview.Pool, Workdir: preview.Cwd, Host: preview.Host, Preset: preview.Tier,
+			Runtime: preview.Runtime, Channel: preview.Channel, Launcher: preview.Launcher,
+			Model: preview.Model, Effort: preview.Effort, Speed: preview.Speed,
+			Capability: preview.Capability, LegacyPermissionMode: preview.Permission,
+			ReadonlyWork: preview.Readonly, Todo: preview.TodoID,
 		}
-		if checkSpeed && p.Tasks[i].Machine != "" {
-			if _, err := s.fitPlanTaskSpeed(ctx, &p.Tasks[i]); err != nil {
-				return nil, planInvalid{err}
-			}
+		if _, df := kitoutcome.Unpack(launchadapt.DraftFromTaskPlan(draftIn)); df != nil {
+			return nil, planInvalid{formatLaunchFailure(df, s.lang(ctx))}
 		}
-		p.Tasks[i].Permission = strings.TrimSpace(p.Tasks[i].Permission)
 		if p.Tasks[i].Machine != "" {
 			if !s.placeTask(ctx, &p.Tasks[i]) {
 				return nil, i18n.Err("assistant-tasks.task_no_machine", i18n.Args{"task": p.Tasks[i].Title, "machine": strconv.Quote(p.Tasks[i].Machine)})
 			}
+			needPreResolve := proto.FasterSpeed(strings.TrimSpace(p.Tasks[i].Speed)) || strings.TrimSpace(p.Tasks[i].Tier) != "" || p.Tasks[i].Continues != ""
+			if needPreResolve && (p.Tasks[i].TodoID == "" || !s.taskStartOnWay(p.Tasks[i].TodoID)) {
+				resolved, _, _, _, rerr := s.resolvePlanTask(ctx, &preview, launchadapt.DraftFromTaskPlan, nil)
+				if rerr == nil {
+					preview.Launcher = cmp.Or(resolved.LegacyLauncher, resolved.Runtime)
+					p.Tasks[i].Resolved = preview.Resolved
+				} else if proto.FasterSpeed(strings.TrimSpace(p.Tasks[i].Speed)) {
+					return nil, planInvalid{rerr}
+				}
+			}
 		}
+		p.Tasks[i].Permission = strings.TrimSpace(p.Tasks[i].Permission)
 		// Recheck waiting cards, including ones saved before continuations always reused their original to-do.
 		if p.Tasks[i].Parent == "" {
 			if err := s.takeOver(ctx, p.Conversation, &p.Tasks[i]); err != nil {
@@ -1496,7 +1502,7 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 		if !s.claimRequestStart(ctx, &t) {
 			return
 		}
-		if queueExpired(queued, time.Now()) {
+		if now := time.Now(); queueExpired(queued, now) || s.runtimeBusyExpired(ctx, queued, now) {
 			task := &TaskPlan{ID: planID, Conversation: conversation}
 			s.failQueuedStart(ctx, task, i, t, queued)
 			return
@@ -1634,7 +1640,7 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 	// The admission and workspace queues publish the refusal together with its
 	// retry time. A changed launch target still follows the usual plan update.
 	planUpdate := t
-	if isAdmissionDenied(err) || errors.As(err, &wsWait) {
+	if isAdmissionDenied(err) || errors.As(err, &wsWait) || !t.reconnectReplay && runtimeBusyRefused(err) {
 		planUpdate.Placement = nil
 	}
 	if t.Machine != placed || t.Why != placedWhy || t.Permission != placedPermission {
@@ -1777,6 +1783,12 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 	// task in the admission queue (no failTodo, no failure receipt) and let the queue loop retry it (task_queue.go).
 	if !t.reconnectReplay && isAdmissionDenied(err) {
 		s.queueAdmissionRefusal(planID, i, t, err, retry)
+		return
+	}
+	// A runtime that refused the start for want of room right now (agy_pool_full and its kind, delivered "none"):
+	// the task waits for it in the same queue rather than failing and reaching its supervisor (runtime_busy_queue.go).
+	if !t.reconnectReplay && runtimeBusyRefused(err) {
+		s.queueRuntimeBusy(planID, i, t, err, retry)
 		return
 	}
 	s.logf("task %s: start: %v", t.TodoID, err)
