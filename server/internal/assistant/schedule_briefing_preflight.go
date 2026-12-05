@@ -98,7 +98,7 @@ func (s *Service) otherBriefingInputsQuiet(ctx context.Context, t Task, at time.
 				continue
 			}
 			c.State = c.FoldedState()
-			if snapshotAgentGroup(c, at) != snapshotAgentOutside {
+			if !s.agentOutside(c, at) {
 				return false
 			}
 		}

@@ -2263,6 +2263,16 @@ func (s *Service) toolScheduleRoutine(ctx context.Context, machine, self string,
 
 var launcherName = lazyre.New(`^[A-Za-z_][A-Za-z0-9_-]*$`)
 
+// pageRoutineMinMinutes is the minimum gap between two runs of a dashboard-bound routine (at most hourly).
+const pageRoutineMinMinutes = 60
+
+// What checkTask says of a dashboard-bound routine (docs/assistant/dashboards.md "The routine: schedule_routine.page_id").
+var (
+	errPageRoutineTooOften    = i18n.Err("assistant-page-routine.too_often")
+	errPageRoutineOptions     = i18n.Err("assistant-page-routine.page_options_fixed")
+	errPageRoutinePageIDFixed = i18n.Err("assistant-page-routine.page_id_fixed")
+)
+
 // checkTask validates what the app or a tool set and tidies it (weekdays sorted, every day = none); the messages
 // are for the app.
 func checkTask(t *Task, now time.Time) error {
@@ -2359,6 +2369,19 @@ func checkTask(t *Task, now time.Time) error {
 		return i18n.Err("assistant-schedule.bad_effort", i18n.Args{"effort": strconv.Quote(t.Effort)})
 	}
 	return checkUntil(t, now)
+}
+
+func isCronOftenError(err error) bool {
+	var msg *i18n.Message
+	return errors.As(err, &msg) && msg.Key == "assistant-schedule.cron_often"
+}
+
+func writeTaskCheckError(w http.ResponseWriter, err error) {
+	if errors.Is(err, errPageRoutineTooOften) {
+		apierr.WriteCode(w, http.StatusBadRequest, "too_often", err)
+		return
+	}
+	apierr.Write(w, http.StatusBadRequest, err)
 }
 
 // checkUntil is the end-time rule. A one-off drops it. An enabled daily or interval task cannot be saved

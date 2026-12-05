@@ -6,13 +6,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net/http"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/wire"
-	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/views"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -26,30 +24,9 @@ import (
 // after the page's own change is stored; the routine side is kept here.
 
 const (
-	// pageRoutineMinMinutes is the minimum gap between two runs of a dashboard-bound routine (at most hourly).
-	pageRoutineMinMinutes = 60
 	// pageRoutineRunWindow is how long after a routine run starts its conversation may call page get/patch under its data grant.
 	pageRoutineRunWindow = 2 * time.Hour
 )
-
-var (
-	errPageRoutineTooOften    = i18n.Err("assistant-page-routine.too_often")
-	errPageRoutineOptions     = i18n.Err("assistant-page-routine.page_options_fixed")
-	errPageRoutinePageIDFixed = i18n.Err("assistant-page-routine.page_id_fixed")
-)
-
-func isCronOftenError(err error) bool {
-	var msg *i18n.Message
-	return errors.As(err, &msg) && msg.Key == "assistant-schedule.cron_often"
-}
-
-func writeTaskCheckError(w http.ResponseWriter, err error) {
-	if errors.Is(err, errPageRoutineTooOften) {
-		apierr.WriteCode(w, http.StatusBadRequest, "too_often", err)
-		return
-	}
-	apierr.Write(w, http.StatusBadRequest, err)
-}
 
 // pageRoutineRemoved: page id went to Recently removed; its routine routineID ("" when none) stops.
 func (s *Service) pageRoutineRemoved(ctx context.Context, id, routineID string) {

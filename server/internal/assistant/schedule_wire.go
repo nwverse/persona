@@ -266,3 +266,8 @@ func (s *Service) quietRow(c proto.Session) func(proto.Session) bool { return ro
 func (s *Service) quietRowAt(rev int64, seen time.Time) func(proto.Session) bool {
 	return rowAt{rev: rev, seen: seen}.holds
 }
+
+// agentOutside: conversation c is in no category of the live snapshot at now (snapshotAgentGroup).
+func (s *Service) agentOutside(c proto.Session, now time.Time) bool {
+	return snapshotAgentGroup(c, now) == snapshotAgentOutside
+}
