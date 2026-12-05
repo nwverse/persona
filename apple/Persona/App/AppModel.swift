@@ -40,7 +40,12 @@ final class AppModel {
     var hubSignOut: HubSignOutScope?
     /// One per group, in the registry's order; the demo's alone in Demo Mode.
     private(set) var links: [HubLink] = [] {
-        didSet { syncHerdrTabNameGroups() }
+        didSet {
+            #if os(iOS)
+            for gone in oldValue where !links.contains(where: { $0 === gone }) { gone.updateQuestionReadPairings([]) }
+            #endif
+            syncHerdrTabNameGroups()
+        }
     }
     /// Hub groups whose `use_herdr_tab_name` setting is enabled (#13899). Only mutates when the set changes,
     /// so ordinary session pushes and heartbeats never redraw views that read it.
@@ -1143,12 +1148,17 @@ final class AppModel {
         var out: [HubLink] = []
         for g in wanted {
             guard let primary = registry.primary(g) else { continue }
+            let link: HubLink
             if let had = links.first(where: { $0.group == g && !$0.isDemo }) {
                 had.fallback = primary.config
-                out.append(had)
+                link = had
             } else {
-                out.append(makeLink(g, primary.config))
+                link = makeLink(g, primary.config)
             }
+            #if os(iOS)
+            link.updateQuestionReadPairings(registry.members(g))
+            #endif
+            out.append(link)
         }
         for gone in links where !out.contains(where: { $0 === gone }) { gone.live.disconnect() }
         links = out
@@ -1161,6 +1171,9 @@ final class AppModel {
         syncExtensionSurfaces()
         #if os(iOS)
         pageVisibility.follow(hub?.group, link: hub.map(ObjectIdentifier.init))
+        #if canImport(PersonaNavigationSchedules)
+        syncNavigationBinding()
+        #endif
         #endif
     }
 
@@ -4218,6 +4231,9 @@ final class AppModel {
         case .hello(let hello):
             #if os(iOS)
             if isHub { refreshPageVisibility() }
+            #if canImport(PersonaNavigationSchedules)
+            if isHub { syncNavigationBinding(refresh: true) }
+            #endif
             #endif
             let previousSurfaceCapabilities = extensionSurfaceCapabilities
             link(group)?.received(hello)
@@ -4417,6 +4433,12 @@ final class AppModel {
             // The kept Dashboards pages changed (#15017): the drawer's and the sidebar's places are read again. Only the
             // default manager of the hub shown has them (`ExtensionSlots.shared` names none).
             if isHub { extensionPlacesChanged() }
+        case .navigation(let data):
+            #if os(iOS) && canImport(PersonaNavigationSchedules)
+            if isHub { receiveNavigationEvent(data, group: group) }
+            #else
+            _ = data
+            #endif
         case .healthStrength:
             if isHub { healthIntakeRevision += 1 }
             ExtensionUIRegistry.shared.invalidate(extension: HealthIntakeUI.id, ui: nil, group: group)
@@ -4656,6 +4678,7 @@ final class AppModel {
         case .healthItems: "health_items"
         case .healthIntake: "health_intake"
         case .assistantPages: "assistant_pages"
+        case .navigation: "navigation"
         case .assistantFeed: "assistant_feed"
         case .assistantView: "assistant_view"
         case .assistantViewAction: "assistant_view_action"
@@ -6415,6 +6438,9 @@ final class AppModel {
         refreshStarred(reset: true)
         refreshAssistantNotifications(reset: true)
         refreshPageVisibility()
+        #if canImport(PersonaNavigationSchedules)
+        syncNavigationBinding(refresh: true)
+        #endif
         #endif
         followScope()
         // The avatar is the new hub's from now, before its list is read below: a card tapped meanwhile goes to it.
