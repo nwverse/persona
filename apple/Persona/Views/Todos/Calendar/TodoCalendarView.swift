@@ -15,7 +15,7 @@ enum TodosGrouping: String, CaseIterable {
     var title: String {
         switch self {
         case .status: String(localized: "Status")
-        case .due: String(localized: "By Due Date [To-dos Grouping]")
+        case .due: String(localized: "Due Date [To-dos Grouping]")
         case .project: String(localized: "Project")
         case .direction: String(localized: "Directions")
         }

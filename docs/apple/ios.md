@@ -152,9 +152,9 @@ conversation's id) last. The app neither groups to-dos by supervisor nor works o
   tree's order (`DirectionTodoSections`; on the Mac its own rows, selection included); a search narrows them; Done stays
   folded at the end as by status. A stored Pinned shows Status from a hub without the tree (`TodosGrouping.resolved`).
 - **To-dos by due date** (#19376, iOS and iPad, `apple/Persona/Views/Todos/TodoDueSections.swift`): Group By ›
-  By Due Date (`TodosGrouping.due`, the calendar-with-clock mark `Theme.Icon.dueDate`), offered only while the list's
+  Due Date (`TodosGrouping.due`, the calendar-with-clock mark `Theme.Icon.dueDate`), offered only while the list's
   read carried the board's `due` (`TodosPage.due`, `TodoStore.due`; not kept across launches, as the buckets move at
-  midnight); a stored By Due Date shows Status from an older hub, or before the list is read. The list draws the hub's
+  midnight); a stored Due Date grouping shows Status from an older hub, or before the list is read. The list draws the hub's
   buckets as sections in the hub's order, **Overdue** (title and number in `Theme.danger`, the red of a row's overdue
   due date), **Today** and **Later**, each with the hub's `total_count` and its to-dos in the hub's order as the page's
   own rows (`todoRow`); the app never buckets or reorders them, so the sort does not apply here. The scope, a search

@@ -74,11 +74,11 @@ final class TodoDueGroupsUITests: XCTestCase {
         let grouping = app.buttons["todos.grouping"]
         XCTAssertTrue(grouping.waitForExistence(timeout: 10), app.debugDescription)
         grouping.tap()
-        let byDue = app.buttons.matching(NSPredicate(format: "label IN %@", ["按截止日期", "By Due Date", "期限別"])).firstMatch // i18n-ignore
-        XCTAssertTrue(byDue.waitForExistence(timeout: 10), "Group By does not offer By Due Date:\n\(app.debugDescription)")
+        let byDue = app.buttons.matching(NSPredicate(format: "label IN %@", ["截止日期", "Due Date", "期限"])).firstMatch // i18n-ignore
+        XCTAssertTrue(byDue.waitForExistence(timeout: 10), "Group By does not offer Due Date:\n\(app.debugDescription)")
         shot(app, "menu")
         byDue.tap()
-        XCTAssertTrue(overdue.waitForExistence(timeout: 10), "choosing By Due Date again left the buckets")
+        XCTAssertTrue(overdue.waitForExistence(timeout: 10), "choosing Due Date again left the buckets")
     }
 
     // MARK: Helpers
