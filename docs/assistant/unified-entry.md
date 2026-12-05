@@ -1397,8 +1397,10 @@ every way the Agent was started (the unified dispatch and supervision design, se
 1. **The session's level decides first** (`server/internal/assistant/capability`, `capabilityDecide` in
    `nodeInteraction`). A read-only task is `readonly`; an Agent a party dispatched runs at its permission mode's level
    (`plan`, `default`, `acceptEdits`, `auto`: `workspace`; `bypassPermissions`: `full`). A report, a read, a web read and a
-   strictly read-only command (`server/internal/assistant/readonlycmd`) run without a card; at `readonly` a write or leaving plan mode is refused with the reason.
-   Neither becomes a card. A session no party started (the owner's own) has no resolved level and keeps its cards.
+   strictly read-only command (`server/internal/assistant/readonlycmd`) run without a card; so does leaving plan mode
+   for a plan that only runs such commands and says nothing that writes (`readonlycmd.Plan`): above `readonly` it is
+   approved into the `default` mode, so whatever the Agent then writes is a card again. At `readonly` a write or leaving
+   plan mode is refused with the reason. Neither becomes a card. A session no party started (the owner's own) has no resolved level and keeps its cards.
    Standing authorizations answer next.
 2. **The owner's own card goes to the owner**: direction and goals, what only the owner knows, acting in the owner's
    name, spending, what cannot be undone, the owner's own action, and an owner proposal. Stopping or closing an agent
@@ -1452,16 +1454,21 @@ Agents go to a supervisor first" (`agent_card_supervision` in `GET/PUT /api/v1/a
 questions, tool permissions, plans and parsed terminal dialogs go to a supervising conversation before reaching the
 owner. Four scopes:
 
-- **`main_only` (default)**: only ordinary Agents on an open supervised to-do originated by Persona's main conversation
-  (including a task-leader worker whose parent task came from main; `Origin` follows main conversation handover) go to
-  a supervisor first. Manual standalone Agents and Agents started by other conversations go straight to the owner.
-- **`supervised`**: any ordinary Agent on an open supervised to-do (main, direction leads, live side conversations) goes
-  to its supervisor first; standalone Agents with no open supervised to-do go straight to the owner.
+- **`main_only` (default)**: of the Agents no party started, only those on an open supervised to-do originated by
+  Persona's main conversation (`Origin` follows main conversation handover) go to a supervisor first; the rest go
+  straight to the owner.
+- **`supervised`**: of the Agents no party started, any on an open supervised to-do goes to its supervisor first;
+  standalone Agents with no open supervised to-do go straight to the owner.
 - **`all`**: every ordinary Agent goes to a supervisor first (supervised tasks via `askLadder`, standalone Agents'
   ordinary permissions/questions via `handNonOwnerCard` to the main conversation).
 - **`off`**: no ordinary Agent goes to a supervisor first (`askLadder`, `handNonOwnerCard` and, with `agents.delegate`
   on, `delegable` all decline), so every ordinary Agent's card is announced to the owner at once and is never shown as
   `delegating`.
+
+In every scope but `off`, an Agent a party dispatched (a to-do's worker, a task leader's worker, an Agent a space's
+conversation started with `task_plan` or `agent_start`) has its cards climb its custody chain ("One route for every
+card"): the scope never sends them straight to the owner. Without configured leaders, a dispatched Agent's plan still
+goes to its to-do's supervisor. A space's conversation is told by its directory (`tracks/<slug>`), as its node lists it.
 
 The older boolean switch (`agent_cards_to_owner` / `assistant.agent_cards_to_owner`) stays supported for rolling
 upgrades: it reads `true` only when `agent_card_supervision` is `off`, and writing `true`/`false` maps to `off`/

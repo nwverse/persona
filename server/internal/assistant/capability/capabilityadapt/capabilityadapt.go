@@ -50,7 +50,7 @@ func Level(readonly bool, permissionMode string) Record {
 // is one of Persona's own MCP tools, named by its identity without the MCP prefix; otherwise it is the agent's own tool
 // (Bash, Read, WebFetch...). A report counts only from Persona's tools and a built-in tool only when it is not one, so
 // a tool of another server that borrows a name decides nothing. safeCommand says a read-only check found the card's
-// command safe; it is read for Bash only. A level that does not parse decides nothing: the card is deferred to its
+// command safe, or its plan one that only reads; it is read for Bash and ExitPlanMode only. A level that does not parse decides nothing: the card is deferred to its
 // route.
 func Rule(level, kind, tool string, persona, safeCommand bool) Record {
 	l, f := outcome.Unpack(capability.ParseLevel(level))
@@ -66,6 +66,9 @@ func Rule(level, kind, tool string, persona, safeCommand bool) Record {
 // interaction is what a card of kind and tool asks to do.
 func interaction(kind, tool string, persona, safeCommand bool) capability.Interaction {
 	if kind == kindPlan {
+		if tool == "ExitPlanMode" && !persona && safeCommand {
+			return capability.InteractionLeaveReadonlyPlan()
+		}
 		if tool == "ExitPlanMode" && !persona {
 			return capability.InteractionLeavePlan()
 		}

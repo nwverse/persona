@@ -372,8 +372,8 @@ func TestOwnersOwnCardsStayOffTheChain(t *testing.T) {
 	}
 }
 
-// Step 1 (G4): a dispatched workspace agent's report, web read and read-only command need no card; its write and plan go
-// to the route, and an agent no party started has no resolved level.
+// Step 1 (G4): a dispatched workspace agent's report, web read, read-only command and read-only plan need no card; its
+// write and other plans go to the route, and an agent no party started has no resolved level.
 func TestCapabilityDecidesBeforeACard(t *testing.T) {
 	f := newFakeHub().withMachine()
 	d := newFleetDevs()
@@ -391,7 +391,7 @@ func TestCapabilityDecidesBeforeACard(t *testing.T) {
 	s.recordSubagentLink("box", "by-main", "server", "main", proto.SubagentOriginA2A)
 	card := func(session string, kind, tool, input string) proto.Interaction {
 		return proto.Interaction{ID: "ix_" + tool, MachineID: "box", SessionID: session, Kind: kind, ToolName: tool,
-			ToolInput: json.RawMessage(input)}
+			ToolInput: json.RawMessage(input), Plan: input} // a plan's input is its text
 	}
 	for _, tc := range []struct {
 		name    string
@@ -404,6 +404,8 @@ func TestCapabilityDecidesBeforeACard(t *testing.T) {
 		{"read-only command", card("by-main", proto.IxPermission, "Bash", `{"command":"ls"}`), true},
 		{"write", card("by-main", proto.IxPermission, "Edit", `{"file_path":"a.go"}`), false},
 		{"plan", card("by-main", proto.IxPlan, "ExitPlanMode", `{}`), false},
+		{"read-only plan", card("by-main", proto.IxPlan, "ExitPlanMode", "Run `ls -la`; no file is created or changed."), true},
+		{"writing plan", card("by-main", proto.IxPlan, "ExitPlanMode", "Run `ls -la`, then edit `a.go`."), false},
 		{"started by hand", card("by-hand", proto.IxPermission, "WebFetch", `{"url":"https://example.com"}`), false},
 	} {
 		r, decided, err := s.capabilityDecide(ctx, tc.ix)
@@ -411,8 +413,8 @@ func TestCapabilityDecidesBeforeACard(t *testing.T) {
 			t.Errorf("%s: decided=%v err=%v, want decided=%v", tc.name, decided, err, tc.decided)
 			continue
 		}
-		if decided && (r.Allow == nil || !*r.Allow) {
-			t.Errorf("%s: %+v, want allowed", tc.name, r)
+		if allowed := r.Allow != nil && *r.Allow; decided && !allowed && (r.Approve == nil || !*r.Approve || r.Mode != proto.ModeDefault) {
+			t.Errorf("%s: %+v, want allowed (a plan approved into default mode)", tc.name, r)
 		}
 	}
 }

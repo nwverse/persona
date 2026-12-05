@@ -1,6 +1,6 @@
 // Package readonlycmd tells whether a Bash command is a strictly read-only inspection (git show/diff/log, gh pr view,
-// rg/grep/cat inside the workspace), for the capability step of a card's route (docs/assistant/unified-entry.md, "One
-// route for every card"). It fails closed on anything it cannot read.
+// rg/grep/cat inside the workspace), and whether a plan only runs such commands (Plan), for the capability step of a
+// card's route (docs/assistant/unified-entry.md, "One route for every card"). It fails closed on anything it cannot read.
 //
 //persona:layer library
 package readonlycmd
@@ -29,7 +29,12 @@ func Safe(raw json.RawMessage, cwd string) bool {
 	if json.Unmarshal(raw, &in) != nil {
 		return false
 	}
-	cmd := strings.TrimSpace(in.Command)
+	return safeCommand(in.Command, cwd)
+}
+
+// safeCommand is Safe for the command text cmd.
+func safeCommand(cmd, cwd string) bool {
+	cmd = strings.TrimSpace(cmd)
 	if cmd == "" {
 		return false
 	}

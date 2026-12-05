@@ -41,7 +41,7 @@ import (
 // The owner's switch "Agents' cards to me" (Settings.AgentCardSupervision "off") short-cuts step 3 to the owner; it is
 // the owner's choice, never a timeout's. A supervised to-do's agent still has its cards delivered through its to-do's
 // supervision ladder (routeAsk), whose supervisor is the chain's first conversation; any card that ladder does not take
-// (a plan without leaders, a task leader's worker) climbs the chain. A card of a conversation itself, or of an Agent no
+// (a task leader's worker) climbs the chain. A card of a conversation itself, or of an Agent no
 // party started, keeps the routes it had (an assistant conversation's own reviewer, the owner).
 
 // capabilityDecide is step 1 for a permission or plan card ix: the level of the session that raised it settles it when
@@ -64,26 +64,29 @@ func (s *Service) capabilityDecide(ctx context.Context, ix proto.Interaction) (p
 		return proto.Resolution{}, false, nil
 	}
 	safe := false
-	if ix.Kind == proto.IxPermission && !persona && tool == "Bash" {
+	switch {
+	case ix.Kind == proto.IxPermission && !persona && tool == "Bash":
 		// A command from the inbox, or one with no text, is not the level's to settle: whoever answers the card
 		// sees where it came from and what it is.
 		if s.isInboxOrigin(ctx, ix.MachineID, ix.SessionID, false) || bashCommand(ix.ToolInput) == "" {
 			return proto.Resolution{}, false, nil
 		}
 		safe = readonlycmd.Safe(ix.ToolInput, ix.Cwd)
+	case ix.Kind == proto.IxPlan:
+		safe = !s.isInboxOrigin(ctx, ix.MachineID, ix.SessionID, false) && readonlycmd.Plan(ix.Plan, ix.Cwd)
 	}
 	rule := capabilityadapt.Rule(level, ix.Kind, tool, persona, safe)
 	var r proto.Resolution
 	switch {
+	case rule.Verdict == "allow" && ix.Kind == proto.IxPlan:
+		// A plan that only reads goes on under the ordinary rules, so anything it then writes is a card again.
+		r = proto.Resolution{Approve: new(true), Mode: proto.ModeDefault}
 	case rule.Verdict == "allow":
-		allow := true
-		r = proto.Resolution{Allow: &allow}
+		r = proto.Resolution{Allow: new(true)}
 	case rule.Verdict == "deny" && ix.Kind == proto.IxPlan:
-		approve := false
-		r = proto.Resolution{Approve: &approve, Feedback: prompts.RenderReadonlyTaskPlanExit()}
+		r = proto.Resolution{Approve: new(false), Feedback: prompts.RenderReadonlyTaskPlanExit()}
 	case rule.Verdict == "deny":
-		allow := false
-		r = proto.Resolution{Allow: &allow, Message: prompts.RenderReadonlyTaskPlanExit()}
+		r = proto.Resolution{Allow: new(false), Message: prompts.RenderReadonlyTaskPlanExit()}
 	default:
 		return proto.Resolution{}, false, nil
 	}
@@ -119,7 +122,7 @@ func (s *Service) sessionLevel(ctx context.Context, ix proto.Interaction) (strin
 		return "", nil
 	}
 	sess, ok := s.nodeSession(machine, ix.SessionID)
-	if !ok || sess.Assistant {
+	if !ok || s.listedAssistant(machine, ix.SessionID) {
 		return "", nil
 	}
 	return capabilityadapt.Level(false, sess.PermissionMode).Level, nil
@@ -170,10 +173,8 @@ func (s *Service) routeCard(ix proto.Interaction) {
 	if s.routeDispatchedCard(ix) || s.routeDeviceControlCard(ix, false) {
 		return
 	}
-	// A card of a conversation itself, or of an Agent no party started. Ordinary Agents outside the active supervisor
-	// scope (Settings.AgentCardSupervision, #22285 / #20354) go straight to the owner instead of a supervisor, stamping
-	// their subscribed ledger source for non-six-class cards. When scope is "off" (legacy agent_cards_to_owner=true),
-	// opt-in agents.delegate is also skipped.
+	// A card of a conversation itself, or of an Agent no party started: outside the scope (Settings.AgentCardSupervision)
+	// it goes to the owner with its ledger source stamped; "off" also skips agents.delegate.
 	ownerKeeps := !ix.Private && s.ownerKeepsAgentCard(context.Background(), ix)
 	if ownerKeeps && s.agentCardsToOwner(context.Background()) {
 		s.stampOwnerAgentCard(ix)
@@ -244,9 +245,8 @@ func (s *Service) routeDispatchedCard(ix proto.Interaction) bool {
 		s.tell(ix)
 		return true
 	}
-	// A supervised to-do's ladder delivers what it takes, the owner's own cards included: its supervisor (the
-	// dispatching conversation) sees them in its task's context and may refuse one, but only the owner allows it
-	// (ask_escalate), as before (#3589).
+	// A supervised to-do's ladder delivers what it takes, the owner's own cards included: its supervisor sees them in
+	// its task's context and may refuse one, but only the owner allows it (ask_escalate, #3589).
 	if s.routeAsk(ix) {
 		return true
 	}
