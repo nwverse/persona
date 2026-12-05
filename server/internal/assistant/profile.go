@@ -1200,7 +1200,7 @@ type assistantView struct {
 	RecentTaskChats              bool     `json:"recent_task_chats"`
 	WorkGuide                    bool     `json:"work_guide"`
 	TasksKernel                  bool     `json:"tasks_kernel"`
-	SettingsV2                   bool     `json:"settings_v2,omitempty"`
+	SettingsV2                   bool     `json:"settings_v2"`
 	TodosV2                      bool     `json:"todos_v2"`
 	TodosV2AutoSeen              string   `json:"todos_v2_auto_seen"`
 	TodosV2PendingReviewSLAHours int      `json:"todos_v2_pending_review_sla_hours"`

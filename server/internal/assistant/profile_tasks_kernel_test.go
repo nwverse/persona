@@ -141,7 +141,7 @@ func TestSettingsV2ProfileLifecycle(t *testing.T) {
 		}
 	}
 
-	check(s, http.MethodGet, "", "")
+	check(s, http.MethodGet, "", "false")
 	checkStored("")
 	check(s, http.MethodPut, `{"settings_v2":true}`, "true")
 	checkStored("true")
@@ -153,9 +153,9 @@ func TestSettingsV2ProfileLifecycle(t *testing.T) {
 	check(reloaded, http.MethodPut, `{}`, "true")
 	check(reloaded, http.MethodPut, `{"settings_v2":null}`, "true")
 	checkStored("true")
-	check(reloaded, http.MethodPut, `{"settings_v2":false}`, "")
+	check(reloaded, http.MethodPut, `{"settings_v2":false}`, "false")
 	checkStored("false")
-	check(newServiceOn(t, hub, store), http.MethodGet, "", "")
+	check(newServiceOn(t, hub, store), http.MethodGet, "", "false")
 }
 
 func TestSettingsV2ProfileWriteRequiresExplicitManagerAndBoolean(t *testing.T) {
