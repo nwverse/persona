@@ -519,9 +519,8 @@ assistant instructions map old names in stored routines to `mcp__persona__*`. On
 the legacy `jarvis_settings` call is still normalized and runs. The shared `mcp.json` for ordinary Claude Code Agent
 launches and herdr resumes uses the same negotiation: each Agent start rewrites it from the node's current
 `persona_contracts_v1` snapshot and its `--allowedTools` uses the identical selection, so a capable hub registers one
-`persona` namespace while an old or unknown hub keeps the dual file and allow list (`persona` and the pre-rename
-namespace, `compat.MCPServer`). Node startup writes the dual file before negotiation. The standalone doctor accepts
-either generated form and uses the dual form if it needs to repair `mcp.json`.
+`persona` namespace while an old or unknown hub keeps the dual file and allow list (`persona` and the pre-rename namespace, `compat.MCPServer`); node startup
+and the standalone doctor still default to the dual file before a snapshot exists.
 See [rolling-upgrade-compatibility.md](../protocol/rolling-upgrade-compatibility.md) ("MCP namespace / tools") for the
 negotiation boundary. Extension permissions, guest tool restrictions and tool-specific confirmation gates remain in force.
 
@@ -559,8 +558,9 @@ An assistant conversation (the main one, a space's, a track's) reads and writes 
 ## Runtime Lark CLI approvals (#22473)
 
 Newly prepared Assistant processes with a configured lark-cli receive an argv-checking PATH shim. The script itself
-can run normally; each actual CLI invocation requests its own Lark decision. Reads run without a Lark card, ordinary
-writes run in trusted bypass, and unconfigured sends, deletion, high-risk and unknown actions still ask. Ordered
+can run normally; each actual CLI invocation requests its own Lark decision. Reads run without a Lark card, while
+configured `allow` rules run without one. Every other write — ordinary document updates, bot and user sends,
+deletion, high-risk and unknown actions — still asks, including in bypass (#22539). Ordered
 explicit rules, space/remote mandatory write confirmation and Inbox restrictions remain. Runtime-native script
 permissions are separate. CLI-only commands in those prepared sessions defer their static Lark check; other command
 gates and unprepared processes retain the static behavior described above.
