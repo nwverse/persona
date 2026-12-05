@@ -225,3 +225,21 @@ func TestReadUsageReadsTheRuntime(t *testing.T) {
 		t.Fatalf("usage %+v", u)
 	}
 }
+
+// Pruning only counts files named the way a watcher names them.
+func TestSnapshotStem(t *testing.T) {
+	for name, want := range map[string]bool{
+		"20261205T100000Z-assistant-7.heap.pprof":     true,
+		"20261205T100000Z-assistant-7.goroutines.txt": true,
+		"20261205T100000Z-assistant-7.cpu.pprof":      false,
+		"assistant-7-20261205T100000Z.heap.pprof":     false,
+		"20261205T100000Z-assistant-x.heap.pprof":     false,
+		"20261205T100000Z-7.heap.pprof":               false,
+		"2026-12-05T10:00:00Z-assistant-7.heap.pprof": false,
+		"notes.txt": false,
+	} {
+		if stem, ok := snapshotStem(name); ok != want || ok && stem != "20261205T100000Z-assistant-7" {
+			t.Errorf("%s: %q %v, want %v", name, stem, ok, want)
+		}
+	}
+}

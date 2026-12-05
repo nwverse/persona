@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"regexp"
 	"runtime/metrics"
 	"runtime/pprof"
 	"slices"
@@ -26,9 +25,23 @@ const (
 	stampLayout  = "20060102T150405Z"
 )
 
-// snapshotName matches the files a watcher writes, <UTC time>-<role>-<pid><suffix>: their names sort by time across
-// processes, and pruning never touches another file in the directory.
-var snapshotName = regexp.MustCompile(`^\d{8}T\d{6}Z-[a-z0-9-]+-\d+(\.heap\.pprof|\.goroutines\.txt)$`)
+// snapshotStem is the name of a snapshot's file without its suffix, when name is one a watcher writes:
+// <UTC time>-<role>-<pid><suffix>. The names sort by time across processes, and pruning never touches another file in
+// the directory.
+func snapshotStem(name string) (string, bool) {
+	stem, ok := strings.CutSuffix(name, heapSuffix)
+	if !ok {
+		stem, ok = strings.CutSuffix(name, stacksSuffix)
+	}
+	stamp, rest, _ := strings.Cut(stem, "-")
+	_, err := time.Parse(stampLayout, stamp)
+	cut := strings.LastIndexByte(rest, '-')
+	return stem, ok && err == nil && len(stamp) == len(stampLayout) && cut > 0 && isDigits(rest[cut+1:])
+}
+
+func isDigits(s string) bool {
+	return s != "" && strings.Trim(s, "0123456789") == ""
+}
 
 // usage is one reading of the process's memory: inUse is what the soft limit counts (every mapped byte the runtime has
 // not given back), live the heap that survived the last collection.
@@ -132,11 +145,9 @@ func prune(dir string, n int) int {
 	}
 	files := map[string][]string{} // by snapshot: its files
 	for _, e := range entries {
-		if !e.Type().IsRegular() || !snapshotName.MatchString(e.Name()) {
-			continue
+		if stem, ok := snapshotStem(e.Name()); ok && e.Type().IsRegular() {
+			files[stem] = append(files[stem], e.Name())
 		}
-		stem := strings.TrimSuffix(strings.TrimSuffix(e.Name(), heapSuffix), stacksSuffix)
-		files[stem] = append(files[stem], e.Name())
 	}
 	stems := make([]string, 0, len(files))
 	for stem := range files {
