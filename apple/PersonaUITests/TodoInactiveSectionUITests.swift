@@ -1,7 +1,7 @@
 import XCTest
 
 /// The To-dos section for to-dos with no activity for 48 hours and nothing running takes the web's name (#21668):
-/// Inactive / 暂无进展 / 動きなし, never 搁置, which the web uses for Parked. Against the mock hub (`MOCK_TODO_LIST=1`, whose
+/// Inactive / 「暂无进展」 / 「動きなし」, never 「搁置」, which the web uses for Parked. Against the mock hub (`MOCK_TODO_LIST=1`, whose
 /// list has to-dos idle for days): the To-dos page's folded section, and the line under In Progress in the assistant's
 /// tray. The app runs in zh-Hans. `TEST_RUNNER_PERSONA_TODOS_HUB=<mock URL>`; `TEST_RUNNER_PERSONA_SHOTS=<dir>` also
 /// saves the screens as `todo-inactive-<name>-<appearance>.png` (`TEST_RUNNER_PERSONA_SHOTS_APPEARANCE` names it).

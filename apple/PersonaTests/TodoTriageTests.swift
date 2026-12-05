@@ -208,7 +208,7 @@ struct TodoTriageTests {
         #expect(TodoSection.justDone.title(rules: []) == justFinished)
     }
 
-    /// The 48-hour section takes the web's words (#21668): Inactive / 暂无进展 / 動きなし, never 搁置 or 保留, which the
+    /// The 48-hour section takes the web's words (#21668): Inactive / 「暂无进展」 / 「動きなし」, never 「搁置」 or 「保留」, which the
     /// web uses for Parked; the tray's line says the same.
     @Test func theInactiveSectionHasTheWebsName() {
         #expect(TodoSection.shelved.title == StateName.todoInactive)
