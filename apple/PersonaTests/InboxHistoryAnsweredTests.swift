@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 @testable import Persona
+import PersonaWire
 
 /// The answered cards and made decisions in the Inbox History (#23025), built as the web's `notifications-timeline.ts`
 /// builds them: only what ended (a waiting card or decision is Needs you's), how it ended and where it was answered;
