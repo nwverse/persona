@@ -262,7 +262,7 @@ export class AgentWorkspace {
       manager: item.manager,
       machine: rowMachine(item),
       sessionId: rowSession(item),
-      engineHistory: parseEngineHistory(item.data())
+      engineHistory: parseEngineHistory(item.readData())
     }));
     const home = engineSwitchHome(lookup, m, sid);
     if (!home) return row;
@@ -271,7 +271,7 @@ export class AgentWorkspace {
     ) || row;
   }
   private toSideFoldSession(row: ResourceRow): SideFoldSession {
-    const data = row.data();
+    const data = row.readData();
     const state = row.state || Wire.text(data, 'state') || 'idle';
     const counted = Wire.text(data, 'counted_state') || state;
     let children: SideFoldChildrenMeta | undefined = undefined;
@@ -318,8 +318,9 @@ export class AgentWorkspace {
     };
   }
   private applyFoldedMetadata(original: ResourceRow, folded: SideFoldSession): ResourceRow {
-    const origState = original.state || Wire.text(original.data(), 'state') || 'idle';
-    const origChildren = Wire.object(original.data(), 'children');
+    const source = original.readData();
+    const origState = original.state || Wire.text(source, 'state') || 'idle';
+    const origChildren = Wire.object(source, 'children');
     const c = folded.children;
     const childrenChanged = !!c && (
       Wire.number(origChildren, 'sides') !== c.sides ||
@@ -352,7 +353,7 @@ export class AgentWorkspace {
       manager: row.manager,
       machine: rowMachine(row),
       sessionId: rowSession(row),
-      engineHistory: parseEngineHistory(row.data())
+      engineHistory: parseEngineHistory(row.readData())
     }));
     const hiddenHistory = historicalEngineSessionKeys(historyLookup);
     const liveRows = hiddenHistory.size > 0
@@ -1573,7 +1574,7 @@ export class AgentWorkspace {
     if (!client) return [];
     return (this.projectRows || (client.directoryReady ? client.directorySessions : client.sessions)).filter((row: ResourceRow) => {
       if (row.kind !== 'session' || !this.includesHub(row.group)) return false;
-      const data = row.data();
+      const data = row.readData();
       return !Wire.bool(data, 'archived') && !Wire.bool(data, 'assistant');
     });
   }
@@ -1971,8 +1972,14 @@ export class AgentWorkspace {
 
   private makeListInput(relations: SessionRelations = this.relations): AgentListInput {
     this.updateDisplayViews(relations.rows);
+    const searching = !!this.search.trim();
     const rows: AgentListRow[] = relations.rows.map((row: ResourceRow): AgentListRow => {
-      const raw = row.data();
+      // Projection overrides are top-level. Keep the wire snapshot intact for row rendering and search.
+      const data = row.readData();
+      const raw: Record<string, Object> = {};
+      for (const key of Object.keys(data)) {
+        if (searching || key !== 'last_text') raw[key] = data[key];
+      }
       raw['machine_id'] = rowMachine(row); raw['session_id'] = rowSession(row); raw['title'] = row.title;
       raw['cwd'] = row.path; raw['state'] = row.state; raw['manager'] = row.manager; raw['app_hub_group'] = row.group;
       const root = relations.root(row);
@@ -1982,6 +1989,13 @@ export class AgentWorkspace {
       return {id: coreRowId(row), raw, source: row, familyRoot: root && !this.isPinned(row) ? coreRowId(root) : undefined,
         familyView: view === own ? undefined : view as Object as Record<string, Object>};
     });
+    const coreSettings: Record<string, Object> = { 'inventory': searching, 'sort': 'state', 'folded': this.quickFilter !== 'all' && this.filterKept.length > 0 && !this.folded.includes('state/idle') && !this.folded.includes('!state/idle') ? this.folded.concat(['!state/idle']) : this.folded, 'expanded_idle': this.expandedIdle, 'expanded_quiet': this.expandedQuiet,
+        'compact': this.compactDisplay, 'history': this.history, 'include_filter_counts': true, 'held': this.heldSession,
+        'held_seen': this.heldSeenPayload(),
+        'hide_agent_introduced_unread': this.hidesAgentIntroducedUnread(),
+        'agent_view': true };
+    // Only a search can contain a time window. A clock value on every ordinary refresh invalidates the native sort cache.
+    if (searching) coreSettings['now'] = new Date().toISOString();
     return {rows, includeSourceFilters:true, history: this.history, grouping: this.groupingMode, quick: this.quickFilter,
       machineFilter: this.machineFilter, query: this.search, reading: this.readingDetail,
       kept: this.effectiveKept(),
@@ -1997,11 +2011,7 @@ export class AgentWorkspace {
           });
         return current;
       }),
-      coreSettings: { 'inventory': !!this.search.trim(), 'sort': 'state', 'folded': this.quickFilter !== 'all' && this.filterKept.length > 0 && !this.folded.includes('state/idle') && !this.folded.includes('!state/idle') ? this.folded.concat(['!state/idle']) : this.folded, 'expanded_idle': this.expandedIdle, 'expanded_quiet': this.expandedQuiet,
-        'compact': this.compactDisplay, 'history': this.history, 'include_filter_counts': true, 'now': new Date().toISOString(), 'held': this.heldSession,
-        'held_seen': this.heldSeenPayload(),
-        'hide_agent_introduced_unread': this.hidesAgentIntroducedUnread(),
-        'agent_view': true },
+      coreSettings,
       interactions: this.viewCards(),
       preferencesFor: (row: AgentListRow): AgentListPreferences => this.preferencesFor(row.source as ResourceRow),
       machineIdentity: (row: AgentListRow): string => this.machineIdentity(row.source as ResourceRow),
