@@ -48,6 +48,19 @@ final class TodosSelectUITests: XCTestCase {
         XCTAssertFalse(row("tl_widget").exists, "a picked row still opens its to-do")
         sleep(1)
         shot("selecting")
+        // The list's end: its last row scrolls up clear of the opaque bar, nothing showing through the bar.
+        let list = app.collectionViews.firstMatch
+        let bar = app.descendants(matching: .any)["todos.bulk.bar"].firstMatch
+        XCTAssertTrue(bar.exists, "no selection bar:\n\(app.debugDescription)")
+        for _ in 0..<5 { list.swipeUp(velocity: .fast) }
+        sleep(2)
+        let rows = app.descendants(matching: .any).matching(NSPredicate(format: "identifier BEGINSWITH 'todos.pick.'"))
+        let last = rows.allElementsBoundByIndex.filter { $0.exists && !$0.frame.isEmpty }.max { $0.frame.maxY < $1.frame.maxY }
+        if let last { XCTAssertLessThanOrEqual(last.frame.maxY, bar.frame.minY + 1, "the last row ends under the bar") }
+        shot("selecting-bottom")
+        for _ in 0..<6 { list.swipeDown(velocity: .fast) }
+        sleep(1)
+        XCTAssertTrue(pick("tl_cache").waitForExistence(timeout: 10), "the list did not come back to its top")
 
         // Change Date › Pick a Date…: one day for every picked to-do.
         app.buttons["todos.bulk.due"].tap()

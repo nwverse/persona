@@ -87,6 +87,13 @@ struct TodosView: View {
             .disabled(picked != nil)
             if let state {
                 list(state, searched: searched, scopeIsEmpty: scope != .all && scoped.isEmpty)
+                    // Toasts at the list's foot, as in the Inbox (#19082): under the top bar an Undo covered List |
+                    // Calendar and the filter. Above the selection bar while it is up.
+                    .toastsAtBottom()
+                    // Selecting: the bar at the foot, opaque, the list's last row scrolling up clear of it (#23288).
+                    .safeAreaInset(edge: .bottom, spacing: Theme.Space.flush) {
+                        if let chosen { selectionBar(chosen) }
+                    }
             } else {
                 TodoCalendarView(todos: all, mode: $calendarMode, anchor: $calendarAnchor,
                                  open: { openDetail(TodoDetailRoute(id: $0)) }, showList: { viewMode = .list },
@@ -586,8 +593,8 @@ struct TodosView: View {
         return Selection(todos: todos, completing: plan.todos, concerns: plan.concerns)
     }
 
-    /// The top bar says how many are picked, with Done (it ends selecting); the bar at the bottom, in place of the tabs,
-    /// holds Complete, Change Date and Delete (the web's bar, `TodoBulkBar`).
+    /// The top bar says how many are picked, with Done (it ends selecting); the bar at the list's foot, in place of the
+    /// tabs, holds Complete, Change Date and Delete (the web's bar, `TodoBulkBar`; `selectionBar`).
     @ToolbarContentBuilder private func selectingToolbar(_ s: Selection) -> some ToolbarContent {
         ToolbarItem(placement: .principal) {
             Text("\(s.todos.count) Selected")
@@ -599,15 +606,25 @@ struct TodosView: View {
             Button("Done [To-dos Select]") { withAnimation(Theme.Motion.standard) { picked = nil } }
                 .accessibilityIdentifier("todos.selectDone")
         }
-        // One item across the bar, so its three actions are measured together: words where they fit, icons (still
-        // named for VoiceOver) where they do not (large text, a long language).
-        ToolbarItem(placement: .bottomBar) {
-            ViewThatFits(in: .horizontal) {
-                pickedBar(s, words: true)
-                pickedBar(s, words: false)
-            }
-            .frame(maxWidth: .infinity)
+    }
+
+    /// The bar in place of the tabs while selecting: Complete, Change Date and Delete on an opaque ground with a hairline
+    /// over it, so the rows scrolling under it never show through (a toolbar's glass let the titles under it read
+    /// through the words). One row of the three, measured together: words where they fit, icons (still named for
+    /// VoiceOver) where they do not (large text, a long language).
+    private func selectionBar(_ s: Selection) -> some View {
+        ViewThatFits(in: .horizontal) {
+            pickedBar(s, words: true)
+            pickedBar(s, words: false)
         }
+        .scaledFrame(minHeight: Theme.Size.tapTarget)
+        .padding(.horizontal, Theme.Space.page)
+        .padding(.vertical, Theme.Space.xs)
+        .frame(maxWidth: .infinity)
+        .background(Theme.groupedPage.ignoresSafeArea(edges: .bottom))
+        .overlay(alignment: .top) { Divider() }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("todos.bulk.bar")
     }
 
     private func pickedBar(_ s: Selection, words: Bool) -> some View {
