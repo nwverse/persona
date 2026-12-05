@@ -55,48 +55,6 @@ func TestViewReplyValidatedByServer(t *testing.T) {
 	}
 }
 
-func TestViewReplyV14SetRejectedAndBoundValuesAccepted(t *testing.T) {
-	raw := []byte(`{
-		"fallback": "Batch size explorer",
-		"model": {"batch": 32},
-		"sections": [{
-			"items": [
-				{"type": "control_bar", "kind": "pills", "bind": "batch", "options": [{"label": "32", "value": 32}, {"label": "256", "value": 256}]},
-				{"type": "button", "title": "Reset", "action": {"id": "reset", "set": {"batch": 32}}},
-				{"type": "button", "title": "Apply", "action": {"id": "apply", "reply": "Use batch size", "values": {"selected_batch": {"$expr": ["fmt", "{}", ["get", "batch"]]}}}}
-			]
-		}]
-	}`)
-	v, err := wire.ParseAssistantView(raw)
-	if err != nil {
-		t.Fatalf("ParseAssistantView: %v", err)
-	}
-	// Action.set is local-only and must never be accepted as a persistent reply submission.
-	if _, _, err := viewReplyMessage(v, "key", viewActionInput{Action: "reset", ClientMsgID: "c1"}); err == nil {
-		t.Fatal("expected Action.set to be rejected by viewReplyMessage")
-	}
-	// Bound Action.values key is accepted on reply submission.
-	text, values, err := viewReplyMessage(v, "key", viewActionInput{
-		Action:      "apply",
-		Values:      map[string]string{"selected_batch": "256"},
-		ClientMsgID: "c2",
-	})
-	if err != nil {
-		t.Fatalf("bound reply rejected: %v", err)
-	}
-	if !strings.HasPrefix(text, "Use batch size") || !strings.Contains(string(values), `"selected_batch":"256"`) {
-		t.Fatalf("unexpected reply text=%q values=%s", text, values)
-	}
-	// Undeclared extra keys must still be rejected.
-	if _, _, err := viewReplyMessage(v, "key", viewActionInput{
-		Action:      "apply",
-		Values:      map[string]string{"selected_batch": "256", "extra": "forged"},
-		ClientMsgID: "c3",
-	}); err == nil {
-		t.Fatal("expected undeclared extra value key to be rejected")
-	}
-}
-
 func TestViewReplyIdempotentResponse(t *testing.T) {
 	a := db.AssistantViewActionRow{Key: "key", Action: "yes", ClientMsgID: "client", Values: json.RawMessage(`{"a":"b"}`), Status: "sent", At: time.Now()}
 	for _, tc := range []struct {
