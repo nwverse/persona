@@ -520,6 +520,7 @@ web web/src/features/todos/journey core
 web web/src/features/todos/list core
 web web/src/features/todos/model core
 web web/src/features/todos/testdata core
+web web/src/features/todos/traceflow core
 web web/src/features/tasks core
 web web/src/i18n core
 web web/src/i18n/locales core
