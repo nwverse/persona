@@ -83,7 +83,7 @@ func (co *hostedAgyCompanion) takenOverBy(t *testing.T, next *RuntimeHost) {
 	runnerHandover.Unlock()
 	waitFor(t, "the next bridge supervises the companion", func() bool {
 		v, ok := liveCompanions.Load(co.conv)
-		return ok && v.(*hostedCompanion).runner.handedOff.Load() == false
+		return ok && !v.(*hostedCompanion).runner.handedOff.Load()
 	})
 	next.agy.mu.Lock()
 	instance, pid, expected := next.agy.instance, next.agy.pid, next.agy.expected
