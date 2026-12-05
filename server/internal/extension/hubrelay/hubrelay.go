@@ -51,6 +51,7 @@ type Options struct {
 	Now func() time.Time
 }
 
+// errLiveTokenRefused tells ErrorHandler that ModifyResponse saw a hub auth 401 for a token the relay still knows. The extension gets 503 manager_offline.
 var errLiveTokenRefused = errors.New("the hub refused a live extension token")
 
 // Handler is the relay.
@@ -95,6 +96,7 @@ func Handler(o Options) (http.Handler, error) {
 		FlushInterval: -1, // streams (a chat's feed, events) as they come
 		ModifyResponse: func(res *http.Response) error {
 			skew.check(res, o)
+			// A token the relay no longer knows went with its extension. Pass that refusal through without a hold.
 			if !refused(res) || !o.Knows(tokenOf(res.Request)) {
 				return nil
 			}
@@ -141,6 +143,7 @@ func Handler(o Options) (http.Handler, error) {
 	}), nil
 }
 
+// answerManagerOffline sends 503 manager_offline with a 5-second retry delay when the manager is off the hub's bus or on hold.
 func answerManagerOffline(w http.ResponseWriter) {
 	w.Header().Set("Retry-After", "5")
 	apierr.WriteCode(w, http.StatusServiceUnavailable, extwire.CodeManagerOffline,

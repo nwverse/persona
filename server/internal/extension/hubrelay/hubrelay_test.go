@@ -94,6 +94,7 @@ func relayDo(t *testing.T, relay, method, body string) (int, http.Header) {
 	return res.StatusCode, res.Header
 }
 
+// relayResponse sends a request through the relay with pext_x. The caller closes the response body.
 func relayResponse(t *testing.T, relay, method, body string) *http.Response {
 	t.Helper()
 	var rd io.Reader
