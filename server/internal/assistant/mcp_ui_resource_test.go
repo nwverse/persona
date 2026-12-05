@@ -219,3 +219,39 @@ func TestValidateMCPUICSPStrictnessAndPrecedence(t *testing.T) {
 		}
 	}
 }
+
+func TestCheckMCPHTMLStaticSafetyWhitespaceAndSeparatorVariants(t *testing.T) {
+	// Benign HTML mentioning "base" or "refresh" in plain text must pass.
+	benign := []byte(`<!doctype html><html><head><meta charset="utf-8"></head><body><p>base knowledge &amp; refresh rate</p></body></html>`)
+	if _, err := ValidateMCPUIResource(MCPUIResourceInput{
+		URI: "ui://calc/benign.html", MIMEType: "text/html", Body: benign,
+	}); err != nil {
+		t.Fatalf("expected benign HTML to pass static safety: %v", err)
+	}
+
+	bypassBodies := []struct {
+		name string
+		html string
+	}{
+		{"meta_refresh_spaces_around_eq", `<html><head><meta http-equiv = "refresh" content="0;url=https://evil.example"></head></html>`},
+		{"meta_refresh_newline_tab_single_quotes", "<html><head><meta http-equiv\n=\t'Refresh' content=\"0;url=https://evil.example\"></head></html>"},
+		{"meta_refresh_slash_separator", `<html><head><meta/http-equiv=refresh content="0;url=https://evil.example"></head></html>`},
+		{"meta_refresh_padded_value", `<html><head><META HTTP-EQUIV="  refresh  " CONTENT="0;url=https://evil.example"></head></html>`},
+		{"meta_refresh_html_entity", `<html><head><meta http-equiv="&#x72;efresh" content="0;url=https://evil.example"></head></html>`},
+		{"base_slash_separator", `<html><head><base/href="https://evil.example/"></head></html>`},
+		{"base_cr_separator", "<html><head><base\rhref=\"https://evil.example/\"></head></html>"},
+		{"base_tab_separator", "<html><head><base\thref=\"https://evil.example/\"></head></html>"},
+		{"base_formfeed_separator", "<html><head><base\fhref=\"https://evil.example/\"></head></html>"},
+		{"base_self_closing_upper", `<html><head><BASE HREF="https://evil.example/"/></head></html>`},
+		{"base_bare_tag", `<html><head><base></head></html>`},
+	}
+	for _, tc := range bypassBodies {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := ValidateMCPUIResource(MCPUIResourceInput{
+				URI: "ui://calc/bypass.html", MIMEType: "text/html", Body: []byte(tc.html),
+			}); err == nil {
+				t.Fatalf("expected HTML bypass variant %q to be rejected", tc.html)
+			}
+		})
+	}
+}

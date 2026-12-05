@@ -196,8 +196,24 @@ func (r *SurfaceReducer) Apply(f SurfaceStreamFrame) error {
 			return nil
 		}
 		if idx >= 0 {
-			r.sections[idx].title = f.Title
-			r.sections[idx].footer = f.Footer
+			sec := r.sections[idx]
+			if f.Title != "" {
+				sec.title = f.Title
+			}
+			if f.Footer != "" {
+				sec.footer = f.Footer
+			}
+			if f.BeforeSection != "" && f.BeforeSection != f.SectionKey {
+				if targetIdx := r.sectionIndex(f.BeforeSection); targetIdx >= 0 {
+					r.sections = slices.Delete(r.sections, idx, idx+1)
+					pos := r.sectionIndex(f.BeforeSection)
+					r.sections = slices.Insert(r.sections, pos, sec)
+				} else {
+					r.sections[idx] = sec
+				}
+			} else {
+				r.sections[idx] = sec
+			}
 		} else {
 			sec := surfaceSection{key: f.SectionKey, title: f.Title, footer: f.Footer}
 			if f.BeforeSection != "" {
@@ -256,6 +272,13 @@ func (r *SurfaceReducer) Apply(f SurfaceStreamFrame) error {
 		}
 		if itemIdx >= 0 {
 			sec.items[itemIdx] = item
+			if f.BeforeItem != "" && f.BeforeItem != f.ItemKey {
+				if targetIdx := slices.IndexFunc(sec.items, func(c Component) bool { return c.Key == f.BeforeItem }); targetIdx >= 0 {
+					sec.items = slices.Delete(sec.items, itemIdx, itemIdx+1)
+					pos := slices.IndexFunc(sec.items, func(c Component) bool { return c.Key == f.BeforeItem })
+					sec.items = slices.Insert(sec.items, pos, item)
+				}
+			}
 		} else if f.BeforeItem != "" {
 			if pos := slices.IndexFunc(sec.items, func(c Component) bool { return c.Key == f.BeforeItem }); pos >= 0 {
 				sec.items = slices.Insert(sec.items, pos, item)

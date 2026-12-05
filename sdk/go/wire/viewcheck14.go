@@ -95,17 +95,38 @@ func (p *pageCheck) checkV14(e *Component) error {
 			return fmt.Errorf("%s: %w", k, err)
 		}
 	}
-	if e.Badge != nil {
-		for k, raw := range e.Badge.Bindings {
-			if err := CheckExprCall(raw); err != nil {
-				return fmt.Errorf("badge.%s: %w", k, err)
-			}
-		}
+	if err := checkBadgeV14(e.Badge, "badge"); err != nil {
+		return err
 	}
 	for idx := range e.Badges {
-		for k, raw := range e.Badges[idx].Bindings {
-			if err := CheckExprCall(raw); err != nil {
-				return fmt.Errorf("badges[%d].%s: %w", idx, k, err)
+		if err := checkBadgeV14(&e.Badges[idx], fmt.Sprintf("badges[%d]", idx)); err != nil {
+			return err
+		}
+	}
+	for idx := range e.Tiles {
+		if err := checkBadgeV14(e.Tiles[idx].Badge, fmt.Sprintf("tiles[%d].badge", idx)); err != nil {
+			return err
+		}
+	}
+	for idx := range e.Nodes {
+		if err := checkBadgeV14(e.Nodes[idx].Badge, fmt.Sprintf("nodes[%d].badge", idx)); err != nil {
+			return err
+		}
+	}
+	for idx := range e.Entries {
+		if err := checkBadgeV14(e.Entries[idx].Badge, fmt.Sprintf("entries[%d].badge", idx)); err != nil {
+			return err
+		}
+	}
+	for idx := range e.Comments {
+		if err := checkBadgeV14(e.Comments[idx].Badge, fmt.Sprintf("comments[%d].badge", idx)); err != nil {
+			return err
+		}
+	}
+	for idx := range e.Threads {
+		for cIdx := range e.Threads[idx].Comments {
+			if err := checkBadgeV14(e.Threads[idx].Comments[cIdx].Badge, fmt.Sprintf("threads[%d].comments[%d].badge", idx, cIdx)); err != nil {
+				return err
 			}
 		}
 	}
@@ -585,6 +606,22 @@ func checkBindableEnumRaw(raw json.RawMessage, allowed []string) (isLiteral bool
 	return true, nil
 }
 
+func checkBadgeV14(b *Badge, prefix string) error {
+	if b == nil {
+		return nil
+	}
+	for k, raw := range b.Bindings {
+		if err := CheckExprCall(raw); err != nil {
+			return fmt.Errorf("%s.%s: %w", prefix, k, err)
+		}
+	}
+	return nil
+}
+
+func badgeHasV14(b *Badge) bool {
+	return b != nil && len(b.Bindings) > 0
+}
+
 // HasV14Features reports whether v relies on UI v14 features (View.model, v14 components, Action.set, or $expr bindings).
 func HasV14Features(v *View) bool {
 	if v == nil {
@@ -603,8 +640,40 @@ func HasV14Features(v *View) bool {
 					return true
 				}
 			}
-			if e.Badge != nil && len(e.Badge.Bindings) > 0 {
+			if badgeHasV14(e.Badge) {
 				return true
+			}
+			for k := range e.Badges {
+				if badgeHasV14(&e.Badges[k]) {
+					return true
+				}
+			}
+			for k := range e.Tiles {
+				if badgeHasV14(e.Tiles[k].Badge) {
+					return true
+				}
+			}
+			for k := range e.Nodes {
+				if badgeHasV14(e.Nodes[k].Badge) {
+					return true
+				}
+			}
+			for k := range e.Entries {
+				if badgeHasV14(e.Entries[k].Badge) {
+					return true
+				}
+			}
+			for k := range e.Comments {
+				if badgeHasV14(e.Comments[k].Badge) {
+					return true
+				}
+			}
+			for k := range e.Threads {
+				for m := range e.Threads[k].Comments {
+					if badgeHasV14(e.Threads[k].Comments[m].Badge) {
+						return true
+					}
+				}
 			}
 		}
 	}

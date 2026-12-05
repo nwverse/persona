@@ -1,14 +1,18 @@
 package assistant
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"mime"
 	"net/url"
 	"slices"
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"golang.org/x/net/html"
 
 	"github.com/nwverse/persona/sdk/go/wire"
 )
@@ -174,14 +178,34 @@ func ValidateMCPUIResource(in MCPUIResourceInput) (*ValidatedMCPUIResource, erro
 }
 
 func checkMCPHTMLStaticSafety(body []byte) error {
-	low := strings.ToLower(string(body))
-	if strings.Contains(low, "http-equiv=\"refresh\"") || strings.Contains(low, "http-equiv='refresh'") || strings.Contains(low, "http-equiv=refresh") {
-		return errors.New("mcp ui html must not include meta refresh redirects")
+	z := html.NewTokenizer(bytes.NewReader(body))
+	for {
+		tt := z.Next()
+		switch tt {
+		case html.ErrorToken:
+			if errors.Is(z.Err(), io.EOF) {
+				return nil
+			}
+			return fmt.Errorf("mcp ui html parse error: %w", z.Err())
+		case html.StartTagToken, html.SelfClosingTagToken:
+			nameBytes, hasAttr := z.TagName()
+			tag := string(nameBytes)
+			if tag == "base" {
+				return errors.New("mcp ui html must not include a <base> tag")
+			}
+			if tag == "meta" && hasAttr {
+				for {
+					kBytes, vBytes, more := z.TagAttr()
+					if string(kBytes) == "http-equiv" && strings.EqualFold(strings.TrimSpace(string(vBytes)), "refresh") {
+						return errors.New("mcp ui html must not include meta refresh redirects")
+					}
+					if !more {
+						break
+					}
+				}
+			}
+		}
 	}
-	if strings.Contains(low, "<base ") || strings.Contains(low, "<base\t") || strings.Contains(low, "<base\n") {
-		return errors.New("mcp ui html must not include a <base> tag")
-	}
-	return nil
 }
 
 type mcpCSPSourcePolicy struct {

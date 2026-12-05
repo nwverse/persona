@@ -129,3 +129,57 @@ func TestSurfaceReducerAbortsOnInvalidCommit(t *testing.T) {
 			r.State, r.ReadOnly(), r.Fallback())
 	}
 }
+
+func TestSurfaceReducerPatchSectionReorderAndPreserveFields(t *testing.T) {
+	r := NewSurfaceReducer("surf_order")
+	frames := []string{
+		`{"op":"surface_begin","protocol":2,"surface_id":"surf_order","seq":1,"ui_version":14,"fallback":"Order test"}`,
+		`{"op":"patch_section","protocol":2,"surface_id":"surf_order","seq":2,"section_key":"a","title":"Alpha","footer":"Foot A"}`,
+		`{"op":"patch_section","protocol":2,"surface_id":"surf_order","seq":3,"section_key":"b","title":"Beta","footer":"Foot B"}`,
+		`{"op":"patch_section","protocol":2,"surface_id":"surf_order","seq":4,"section_key":"c","title":"Gamma","footer":"Foot C"}`,
+		// Reorder-only patch on existing section c (omitting title/footer) moves c before a and keeps Gamma/Foot C.
+		`{"op":"patch_section","protocol":2,"surface_id":"surf_order","seq":5,"section_key":"c","before_section":"a"}`,
+		// Self-reference before_section must be a safe no-op and preserve title/footer.
+		`{"op":"patch_section","protocol":2,"surface_id":"surf_order","seq":6,"section_key":"c","before_section":"c"}`,
+		// Nonexistent before_section must be a safe no-op and preserve title/footer.
+		`{"op":"patch_section","protocol":2,"surface_id":"surf_order","seq":7,"section_key":"a","before_section":"nonexistent"}`,
+		// Forward reorder: move c (currently index 0) before b (currently index 2) while updating only footer.
+		`{"op":"patch_section","protocol":2,"surface_id":"surf_order","seq":8,"section_key":"c","before_section":"b","footer":"Foot C2"}`,
+		// Add items and reorder an existing item within section a.
+		`{"op":"patch_item","protocol":2,"surface_id":"surf_order","seq":9,"section_key":"a","item_key":"i1","item":{"type":"text","key":"i1","text":"one"}}`,
+		`{"op":"patch_item","protocol":2,"surface_id":"surf_order","seq":10,"section_key":"a","item_key":"i2","item":{"type":"text","key":"i2","text":"two"}}`,
+		`{"op":"patch_item","protocol":2,"surface_id":"surf_order","seq":11,"section_key":"a","item_key":"i2","before_item":"i1","item":{"type":"text","key":"i2","text":"two-moved"}}`,
+	}
+	for i, raw := range frames {
+		if err := r.ApplyJSON([]byte(raw)); err != nil {
+			t.Fatalf("frame %d (%s): %v", i+1, raw, err)
+		}
+	}
+
+	view, err := r.BuildView()
+	if err != nil {
+		t.Fatalf("BuildView: %v", err)
+	}
+	if len(view.Sections) != 3 {
+		t.Fatalf("expected 3 sections, got %d", len(view.Sections))
+	}
+	gotOrder := []string{view.Sections[0].Key, view.Sections[1].Key, view.Sections[2].Key}
+	wantOrder := []string{"a", "c", "b"}
+	for i := range wantOrder {
+		if gotOrder[i] != wantOrder[i] {
+			t.Fatalf("section order = %v, want %v", gotOrder, wantOrder)
+		}
+	}
+	if view.Sections[0].Title != "Alpha" || view.Sections[0].Footer != "Foot A" {
+		t.Fatalf("section a lost fields: %+v", view.Sections[0])
+	}
+	if view.Sections[1].Title != "Gamma" || view.Sections[1].Footer != "Foot C2" {
+		t.Fatalf("section c mismatch: got title=%q footer=%q, want Gamma / Foot C2", view.Sections[1].Title, view.Sections[1].Footer)
+	}
+	if view.Sections[2].Title != "Beta" || view.Sections[2].Footer != "Foot B" {
+		t.Fatalf("section b lost fields: %+v", view.Sections[2])
+	}
+	if len(view.Sections[0].Items) != 2 || view.Sections[0].Items[0].Key != "i2" || view.Sections[0].Items[0].Text != "two-moved" || view.Sections[0].Items[1].Key != "i1" {
+		t.Fatalf("section a items not reordered: %+v", view.Sections[0].Items)
+	}
+}

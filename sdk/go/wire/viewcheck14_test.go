@@ -272,3 +272,182 @@ func TestV14RejectsBadActionsDiagramsAndControlBars(t *testing.T) {
 		})
 	}
 }
+
+func TestV14ExprEqNeUncomparableSlicesAndMaps(t *testing.T) {
+	model := map[string]any{
+		"arr1":  []any{1.0, 2.0, 3.0},
+		"arr2":  []any{1, 2.0, 3},
+		"arr3":  []any{1.0, 2.0, 4.0},
+		"obj1":  map[string]any{"k": "v", "n": 1.0, "nested": []any{true, 2}},
+		"obj2":  map[string]any{"k": "v", "n": 1, "nested": []any{true, 2.0}},
+		"obj3":  map[string]any{"k": "other", "n": 1.0},
+		"items": []any{1.0, 2.0},
+	}
+	tests := []struct {
+		name string
+		expr string
+		want bool
+	}{
+		{"eq_same_slice", `{"$expr":["eq",["get","arr1"],["get","arr1"]]}`, true},
+		{"eq_equal_slice_mixed_numbers", `{"$expr":["eq",["get","arr1"],["get","arr2"]]}`, true},
+		{"eq_diff_slice", `{"$expr":["eq",["get","arr1"],["get","arr3"]]}`, false},
+		{"ne_diff_slice", `{"$expr":["ne",["get","arr1"],["get","arr3"]]}`, true},
+		{"ne_equal_slice", `{"$expr":["ne",["get","arr1"],["get","arr2"]]}`, false},
+		{"eq_same_map", `{"$expr":["eq",["get","obj1"],["get","obj1"]]}`, true},
+		{"eq_equal_map_nested", `{"$expr":["eq",["get","obj1"],["get","obj2"]]}`, true},
+		{"eq_diff_map", `{"$expr":["eq",["get","obj1"],["get","obj3"]]}`, false},
+		{"ne_diff_map", `{"$expr":["ne",["get","obj1"],["get","obj3"]]}`, true},
+		{"eq_slice_vs_map", `{"$expr":["eq",["get","arr1"],["get","obj1"]]}`, false},
+		{"eq_slice_vs_scalar", `{"$expr":["eq",["get","arr1"],"[1 2 3]"]}`, false},
+		{"eq_map_expr_results", `{"$expr":["eq",["map",["get","items"],["mul",["get","$item"],2]],["map",["get","items"],["add",["get","$item"],["get","$item"]]]]}`, true},
+		{"ne_map_expr_results", `{"$expr":["ne",["map",["get","items"],["mul",["get","$item"],2]],["get","items"]]}`, true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := EvalExpr(json.RawMessage(tc.expr), model)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			b, ok := got.(bool)
+			if !ok || b != tc.want {
+				t.Fatalf("got %#v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestHasV14FeaturesNestedHolders(t *testing.T) {
+	expr := json.RawMessage(`{"$expr":["get","status"]}`)
+	boundBadge := func() *Badge {
+		return &Badge{Bindings: map[string]json.RawMessage{"text": expr}}
+	}
+	setAct := func() *Action {
+		return &Action{ID: "local", Set: &SetActionTarget{AdditionalProperties: map[string]json.RawMessage{"k": json.RawMessage(`1`)}}}
+	}
+	boundAct := func() *Action {
+		return &Action{ID: "act", ValueBindings: map[string]json.RawMessage{"v": expr}}
+	}
+	f := func(v float64) *float64 { return &v }
+
+	plain := &View{
+		Title: "Plain v13",
+		Sections: []Section{{
+			Items: []Component{
+				{Type: ComponentHeader, Title: "H", Badges: []Badge{{Text: "ok"}}},
+				{Type: ComponentGrid, Tiles: []Tile{{Title: "T", Badge: &Badge{Text: "ok"}}}},
+			},
+		}},
+	}
+	if HasV14Features(plain) || NeedsV14Fallback(plain, 13) {
+		t.Fatal("expected plain v13 view to report HasV14Features=false")
+	}
+
+	cases := []struct {
+		name string
+		view *View
+	}{
+		{
+			name: "header_badges",
+			view: &View{Sections: []Section{{Items: []Component{{
+				Type: ComponentHeader, Title: "H", Badges: []Badge{{Bindings: map[string]json.RawMessage{"text": expr}}},
+			}}}}},
+		},
+		{
+			name: "tile_badge",
+			view: &View{Sections: []Section{{Items: []Component{{
+				Type: ComponentGrid, Tiles: []Tile{{Title: "T", Badge: boundBadge()}},
+			}}}}},
+		},
+		{
+			name: "tile_action_set",
+			view: &View{Sections: []Section{{Items: []Component{{
+				Type: ComponentGrid, Tiles: []Tile{{Title: "T", Action: setAct()}},
+			}}}}},
+		},
+		{
+			name: "tile_control_value_bindings",
+			view: &View{Sections: []Section{{Items: []Component{{
+				Type: ComponentGrid, Tiles: []Tile{{Key: "t1", Title: "T", Control: &RowControl{Kind: RowControlKindSwitch, Name: "sw", Action: *boundAct()}}},
+			}}}}},
+		},
+		{
+			name: "tile_row_actions_set",
+			view: &View{Sections: []Section{{Items: []Component{{
+				Type: ComponentGrid, Tiles: []Tile{{Title: "T", Actions: []RowAction{{Title: "Set", Action: *setAct()}}}},
+			}}}}},
+		},
+		{
+			name: "graph_node_badge",
+			view: &View{Sections: []Section{{Items: []Component{{
+				Type: ComponentGraph, Nodes: []GraphNode{{ID: "n1", Title: "N1", Badge: boundBadge()}},
+			}}}}},
+		},
+		{
+			name: "graph_node_action",
+			view: &View{Sections: []Section{{Items: []Component{{
+				Type: ComponentGraph, Nodes: []GraphNode{{ID: "n1", Title: "N1", Action: setAct()}},
+			}}}}},
+		},
+		{
+			name: "scene_pin_action",
+			view: &View{Sections: []Section{{Items: []Component{{
+				Type: ComponentScene, Pins: []ScenePin{{ID: "p1", At: []float64{0, 0}, Label: "L", Action: setAct()}},
+			}}}}},
+		},
+		{
+			name: "map_marker_action",
+			view: &View{Sections: []Section{{Items: []Component{{
+				Type: ComponentMap, Markers: []MapMarker{{ID: "m1", Lat: f(0), Lon: f(0), Label: "M", Action: boundAct()}},
+			}}}}},
+		},
+		{
+			name: "crumb_action",
+			view: &View{Sections: []Section{{Items: []Component{{
+				Type: ComponentBreadcrumb, Crumbs: []Crumb{{Title: "C", Action: setAct()}},
+			}}}}},
+		},
+		{
+			name: "tree_entry_badge",
+			view: &View{Sections: []Section{{Items: []Component{{
+				Type: ComponentFileTree, Entries: []TreeEntry{{Path: "a.go", Badge: boundBadge()}},
+			}}}}},
+		},
+		{
+			name: "comment_badge",
+			view: &View{Sections: []Section{{Items: []Component{{
+				Type: ComponentCommentThread, Comments: []Comment{{Author: "a", Badge: boundBadge()}},
+			}}}}},
+		},
+		{
+			name: "diff_thread_comment_badge",
+			view: &View{Sections: []Section{{Items: []Component{{
+				Type: ComponentDiff, Threads: []Thread{{Side: DiffSideNew, Line: 1, Comments: []Comment{{Author: "a", Badge: boundBadge()}}}},
+			}}}}},
+		},
+		{
+			name: "nested_view_pages_tile_badge",
+			view: &View{
+				Sections: []Section{{Items: []Component{{Type: ComponentText, Text: "root"}}}},
+				Pages: map[string]View{
+					"detail": {Sections: []Section{{Items: []Component{{
+						Type: ComponentGrid, Tiles: []Tile{{Title: "T", Badge: boundBadge()}},
+					}}}}},
+				},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if !HasV14Features(tc.view) {
+				t.Fatalf("%s: expected HasV14Features=true", tc.name)
+			}
+			if !NeedsV14Fallback(tc.view, 13) {
+				t.Fatalf("%s: expected NeedsV14Fallback(v, 13)=true", tc.name)
+			}
+			if NeedsV14Fallback(tc.view, 14) {
+				t.Fatalf("%s: expected NeedsV14Fallback(v, 14)=false", tc.name)
+			}
+		})
+	}
+}
