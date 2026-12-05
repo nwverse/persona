@@ -36,6 +36,7 @@ PACKAGES = {
     "PersonaModuleAPI": {"path": "Packages/PersonaModuleAPI"},
     "PersonaNavigationSchedules": {"path": "Packages/PersonaNavigationSchedules"},
     "PersonaIntegrations": {"path": "Packages/PersonaIntegrations"},
+    "TasksKernel": {"path": "Packages/TasksKernel"},
     "MarqueeGlow": {"url": "https://github.com/szupzj18/MarqueeGlow", "exactVersion": "0.1.0"},
 }
 MODULE_CONDITIONS = "$(inherited) PERSONA_MODULE_SCREEN_SHARE PERSONA_MODULE_HEALTH PERSONA_MODULE_VOICE PERSONA_MODULE_WEEKLY_REVIEW"
@@ -89,12 +90,16 @@ DEPENDENCIES = {
             "MarqueeGlow", "PersonaScreenKit", "PersonaInputKit", "PersonaModuleAPI",
             "PersonaNavigationSchedules", "PersonaIntegrations",
         )),
+        {"package": "TasksKernel", "product": "TasksKernel"},
+        {"package": "TasksKernel", "product": "PersonalTodos"},
     ],
     "PersonaTests": [
         {"package": "PersonaWire"},
         {"package": "PersonaModuleAPI"},
         {"package": "PersonaNavigationSchedules"},
         {"package": "PersonaIntegrations"},
+        {"package": "TasksKernel", "product": "TasksKernel"},
+        {"package": "TasksKernel", "product": "PersonalTodos"},
         {"target": "Persona"},
         {"sdk": "LiveCommunicationKit.framework", "weak": True},
         {"package": "PersonaCore", "product": "PersonaCoreTestSupport"},
