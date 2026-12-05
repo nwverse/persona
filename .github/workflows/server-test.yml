@@ -38,20 +38,41 @@ jobs:
         with:
           go-version-file: server/go.mod
           cache: false
-      - name: Restore shard Go caches
-        id: go-cache
-        # Only a manual main run saves (below); PRs and other refs restore main's entries and never write their own.
+      - name: Restore shared Go modules
+        id: go-mod-cache
         uses: actions/cache/restore@v4
         with:
-          path: |
-            ~/go/pkg/mod
-            ~/.cache/go-build
-          key: server-go-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.go.outputs.go-version }}-${{ matrix.shard }}-${{ hashFiles('server/go.sum', 'sdk/go/go.sum') }}-${{ hashFiles('server/**/*.go', 'sdk/go/**/*.go') }}
+          path: ~/go/pkg/mod
+          key: server-go-mod-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.go.outputs.go-version }}-${{ hashFiles('server/go.mod', 'server/go.sum', 'sdk/**/go.mod', 'sdk/**/go.sum') }}
+      - name: Download Go modules on a shared cache miss
+        id: go-mod-download
+        if: >-
+          github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
+          matrix.shard == 'node' && steps.go-mod-cache.outputs.cache-hit != 'true'
+        timeout-minutes: 5
+        continue-on-error: true
+        run: |
+          go -C server mod download
+          go -C sdk/go mod download
+          go -C sdk/examples/quicknotes mod download
+      - name: Save shared Go modules before running tests
+        # Only a successful download in the main writer can seed modules, even if the shard later times out.
+        if: ${{ !cancelled() && steps.go-mod-download.outcome == 'success' }}
+        uses: actions/cache/save@v4
+        with:
+          path: ~/go/pkg/mod
+          key: ${{ steps.go-mod-cache.outputs.cache-primary-key }}
+      - name: Restore shard Go build cache
+        id: go-build-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/go-build
+          key: server-go-build-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.go.outputs.go-version }}-${{ matrix.shard }}-${{ hashFiles('server/go.sum', 'sdk/go/go.sum') }}-${{ hashFiles('server/**/*.go', 'sdk/go/**/*.go') }}
           # Core Node compiles the core server. Reuse its main cache when Core Managers has no entry yet.
           restore-keys: |
-            server-go-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.go.outputs.go-version }}-${{ matrix.shard }}-${{ hashFiles('server/go.sum', 'sdk/go/go.sum') }}-
-            server-go-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.go.outputs.go-version }}-${{ matrix.shard }}-
-            ${{ matrix.shard == 'core-managers' && format('server-go-v1-{0}-{1}-{2}-core-node-{3}-', runner.os, runner.arch, steps.go.outputs.go-version, hashFiles('server/go.sum', 'sdk/go/go.sum')) || '' }}
+            server-go-build-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.go.outputs.go-version }}-${{ matrix.shard }}-${{ hashFiles('server/go.sum', 'sdk/go/go.sum') }}-
+            server-go-build-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.go.outputs.go-version }}-${{ matrix.shard }}-
+            ${{ matrix.shard == 'core-managers' && format('server-go-build-v1-{0}-{1}-{2}-core-node-{3}-', runner.os, runner.arch, steps.go.outputs.go-version, hashFiles('server/go.sum', 'sdk/go/go.sum')) || '' }}
       - uses: oven-sh/setup-bun@v2
         if: matrix.shard == 'other' || matrix.shard == 'core-other'
         with:
@@ -84,6 +105,7 @@ jobs:
           "$pg_bin/pg_restore" --version
           printf '%s\n' "$pg_bin" >> "$GITHUB_PATH"
       - name: Server checks
+        id: checks
         shell: bash
         run: |
           if [ -z "$CI_RECOVERY_DRILL" ]; then
@@ -102,11 +124,13 @@ jobs:
             echo "::error::Recovery drill $CI_RECOVERY_DRILL did not report a pass"
             exit 1
           fi
-      - name: Save shard Go caches
-        if: success() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && steps.go-cache.outputs.cache-hit != 'true'
+      - name: Save shard Go build cache
+        # Compiled objects can be reused after check failures. A cancelled runner cannot upload the cache.
+        if: >-
+          ${{ !cancelled() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
+          steps.go-build-cache.outputs.cache-hit != 'true' &&
+          (steps.checks.outcome == 'success' || steps.checks.outcome == 'failure') }}
         uses: actions/cache/save@v4
         with:
-          path: |
-            ~/go/pkg/mod
-            ~/.cache/go-build
-          key: ${{ steps.go-cache.outputs.cache-primary-key }}
+          path: ~/.cache/go-build
+          key: ${{ steps.go-build-cache.outputs.cache-primary-key }}
