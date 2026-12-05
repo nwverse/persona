@@ -405,6 +405,11 @@ export function sameItem(a: { id: string; manager?: string }, b: { id: string; m
   return a.id === b.id && sameManager(a.manager, b.manager);
 }
 
+/** A by-id read can be unstamped even when the full list stamps the default manager. */
+function inboxLookupKey({ id, manager }: { id: string; manager?: string }): string {
+  return `${manager || defaultManager()}\u0000${id}`;
+}
+
 /** The header naming an item's manager on a request about it (none for the default's). */
 export const itemRequest = (it: { manager?: string }) => itemHeaders(it.manager);
 
@@ -725,13 +730,21 @@ export function getInbox(): InboxState {
   return state;
 }
 
+function patchItems(fn: (it: InboxItem) => InboxItem) {
+  set({ items: state.items.map(fn), history: state.history.map(fn) });
+}
+
 function patchItem(ref: { id: string; manager?: string }, fn: (it: InboxItem) => InboxItem) {
-  set({ items: state.items.map((it) => (sameItem(it, ref) ? fn(it) : it)) });
+  patchItems((it) => sameItem(it, ref) ? fn(it) : it);
 }
 
 /** The list's copy of an item (by id and manager), if it has it. */
 function listed(ref: { id: string; manager?: string }): InboxItem | undefined {
   return state.items.find((x) => sameItem(x, ref));
+}
+
+function storedItem(ref: { id: string; manager?: string }): InboxItem | undefined {
+  return listed(ref) ?? state.history.find((x) => sameItem(x, ref));
 }
 
 /** The hub's copy of an item in place of the one shown. An answer about one item comes from its manager alone, which
@@ -745,8 +758,7 @@ function keepStamp(fresh: InboxItem, before: InboxItem): InboxItem {
 export function replaceItem(item: InboxItem, manager?: string) {
   if (!item?.id) return;
   const ref = { id: item.id, manager: item.manager ?? manager };
-  const replace = (items: InboxItem[]) => items.map((before) => sameItem(before, ref) ? keepStamp(item, before) : before);
-  set({ items: replace(state.items), history: replace(state.history) });
+  patchItem(ref, (before) => keepStamp(item, before));
 }
 
 /** Re-reads a changed item's projection, including when it was opened from older Done history. */
@@ -809,7 +821,7 @@ function markOut(id: string): boolean {
 function withPending(items: InboxItem[], seq?: number): InboxItem[] {
   if (!pendingDone.size) return items;
   return items.map((it) => {
-    const e = pendingDone.get(itemKey(it));
+    const e = pendingDone.get(inboxLookupKey(it));
     if (!e) return it;
     const lay = e.tookAt === undefined || (seq !== undefined && seq <= e.tookAt);
     return lay ? { ...it, ...e.mark } : it;
@@ -823,7 +835,7 @@ function putMark(id: string, mark: DoneMark) {
 
 /** Ends a mark's request unless a newer mark of the same item replaced it meanwhile. Taken: it stays over the lists
  * that left before now, with the hub's done fields when it answered the item. Not taken: it is dropped (those lists
- * have the item as the hub still has it). `key` is the item's itemKey; `hub` the hub's answer about it. */
+ * have the item as the hub still has it). `hub` is the hub's answer about it. */
 function settleMark(key: string, mark: DoneMark, taken: boolean, hub?: InboxItem) {
   const e = pendingDone.get(key);
   if (e?.mark !== mark) return;
@@ -834,17 +846,15 @@ function settleMark(key: string, mark: DoneMark, taken: boolean, hub?: InboxItem
   pruneMarks();
 }
 
-/** Marks that did not go through, by item (itemKey): the current copies (maybe fresher than when they were marked) take
+/** Marks that did not go through: the current copies (maybe fresher than when they were marked) take
  * back the done state they had (and the reason, for a mark that set one), except those with a newer mark still out. */
 function undoMarks(was: Map<string, DoneMark>, withReason = false) {
-  set({
-    items: state.items.map((it) => {
-      const k = itemKey(it);
-      const w = was.get(k);
-      if (!w || markOut(k)) return it;
-      const back = { ...it, done_at: w.done_at, done_by: w.done_by };
-      return withReason ? { ...back, reason: w.reason } : back;
-    }),
+  patchItems((it) => {
+    const k = inboxLookupKey(it);
+    const w = was.get(k);
+    if (!w || markOut(k)) return it;
+    const back = { ...it, done_at: w.done_at, done_by: w.done_by };
+    return withReason ? { ...back, reason: w.reason } : back;
   });
 }
 
@@ -990,9 +1000,9 @@ export async function refreshInbox(): Promise<void> {
 /** "Done" / "Move back": shown at once, sent in the background; a failure puts the item back. */
 /** Marks an item done or open; resolves to whether the hub took it. */
 export async function setDone(item: InboxItem, done: boolean): Promise<boolean> {
-  const before = listed(item);
-  if (!before) return done ? false : reopenFromHistory(item);
-  const key = itemKey(before);
+  const before = storedItem(item);
+  if (!before) return false;
+  const key = inboxLookupKey(before);
   const mark: DoneMark = { done_at: done ? new Date().toISOString() : null, done_by: done ? "user" : null };
   putMark(key, mark);
   patchItem(before, (it) => ({ ...it, ...mark }));
@@ -1002,6 +1012,7 @@ export async function setDone(item: InboxItem, done: boolean): Promise<boolean> 
     settleMark(key, mark, true, hub);
     // The hub answers the item as it has it now; a newer mark still out stays on top.
     if (hub) replaceItem(withPending([hub])[0]);
+    if (!done && !listed(before)) void reloadInbox();
     return true;
   } catch (e) {
     settleMark(key, mark, false);
@@ -1018,16 +1029,11 @@ type DoneCursor = { before: string; before_id: string };
 /** Each manager's next page ("" for the only one): undefined not asked yet, null at its end or on a hub without it. */
 const historyNext = new Map<string, DoneCursor | null>();
 
-function inboxLookupKey(id: string, manager?: string): string {
-  return `${manager || defaultManager()}\u0000${id}`;
-}
-
 function appendDoneHistory(got: InboxItem[]): InboxItem[] {
-  const key = (it: InboxItem) => inboxLookupKey(it.id, it.manager);
-  const seen = new Set(state.history.filter(isDone).map(key));
-  const fresh = got.filter((it) => !seen.has(key(it)));
-  const replaced = new Set(fresh.map(key));
-  return [...state.history.filter((it) => !replaced.has(key(it))), ...fresh];
+  const seen = new Set(state.history.filter(isDone).map(inboxLookupKey));
+  const fresh = got.filter((it) => !seen.has(inboxLookupKey(it)));
+  const replaced = new Set(fresh.map(inboxLookupKey));
+  return [...state.history.filter((it) => !replaced.has(inboxLookupKey(it))), ...fresh];
 }
 
 /**
@@ -1151,7 +1157,7 @@ function pastListed(manager: string | undefined, range: { start: number; end: nu
   let oldest: InboxItem | undefined;
   let at = Infinity;
   for (const it of state.items) {
-    if (!it.done_at || !sameManager(it.manager, manager) || pendingDone.has(itemKey(it))) continue;
+    if (!it.done_at || !sameManager(it.manager, manager) || pendingDone.has(inboxLookupKey(it))) continue;
     const t = Date.parse(it.done_at);
     if (t < at || (t === at && oldest && it.id < oldest.id)) [oldest, at] = [it, t];
   }
@@ -1159,9 +1165,10 @@ function pastListed(manager: string | undefined, range: { start: number; end: nu
 }
 
 /** Done as the list shows it: the list's done items, then the history's it doesn't have (the list's copy is newer). */
-export function doneWithHistory(done: InboxItem[], history: InboxItem[], f: InboxFilter): InboxItem[] {
-  const listedKeys = new Set(done.map(itemKey));
-  const older = history.filter((it) => isDone(it) && matches(it, f) && !listedKeys.has(itemKey(it)));
+export function doneWithHistory(done: InboxItem[], history: InboxItem[], f: InboxFilter, items: InboxItem[]): InboxItem[] {
+  if (!history.length) return done;
+  const listedKeys = new Set(items.map(inboxLookupKey));
+  const older = history.filter((it) => isDone(it) && matches(it, f) && !listedKeys.has(inboxLookupKey(it)));
   return older.length ? [...done, ...older].sort(byDoneAt) : done;
 }
 
@@ -1170,7 +1177,7 @@ const routesAsked = new Map<string, Promise<void>>();
 
 /** Keep a named item outside the list's cursor, including folded rows and older Done items. */
 export function loadRoutedItem(id: string, manager: string | undefined): Promise<void> {
-  const key = inboxLookupKey(id, manager);
+  const key = inboxLookupKey({ id, manager });
   const asked = routesAsked.get(key);
   if (asked) return asked;
   set({ routing: [...state.routing, key] });
@@ -1185,25 +1192,10 @@ export function loadRoutedItem(id: string, manager: string | undefined): Promise
   return read;
 }
 
-/** Move back on an item only the history has (done before the list's days): the hub takes it back into its list. */
-async function reopenFromHistory(item: InboxItem): Promise<boolean> {
-  const old = state.history.find((x) => sameItem(x, item));
-  if (!old) return false;
-  try {
-    await api<InboxItem>(`${itemPath(item.id)}/done`, { method: "POST", json: { done: false }, headers: itemHeaders(old.manager) });
-    set({ history: state.history.filter((x) => !sameItem(x, item)) });
-    void reloadInbox();
-    return true;
-  } catch (e) {
-    toast(t("lib-inbox.undone_failed", { error: errorText(e) }), "error");
-    return false;
-  }
-}
-
 /** "Move to folder…": files the item under `folder` by hand ("" in no folder), or hands it back to the model (null).
  *  Shown at once; a failure puts it back. Resolves to whether the hub took it. */
 export async function moveToFolder(item: InboxItem, folder: string | null): Promise<boolean> {
-  const before = listed(item);
+  const before = storedItem(item);
   if (!before) return false;
   patchItem(before, (it) => ({ ...it, folder: folder || undefined, folder_by: folder === null ? undefined : "user" }));
   try {
@@ -1230,11 +1222,13 @@ export function muteCovers(source: string, o: InboxMuteOption, it: InboxItem, ma
 export async function muteItem(item: InboxItem, o: InboxMuteOption): Promise<void> {
   // Only the covered items are put back: a reload during the request (every hub inbox event reloads) keeps its items.
   // The mute is the item's manager's: it covers that manager's items only.
-  const before = new Map(state.items.filter((it) => muteCovers(item.source, o, it, item)).map((it) => [itemKey(it), it]));
+  // A listed copy wins even if its history copy still matches the mute.
+  const before = new Map([...state.history, ...state.items].map((it) => [inboxLookupKey(it), it]));
+  for (const [key, it] of before) if (!muteCovers(item.source, o, it, item)) before.delete(key);
   // A mark like setDone's: a list that left before the hub filed them does not put them back open.
   const mark: DoneMark = { done_at: new Date().toISOString(), done_by: "read", reason: t("lib-inbox.muted_reason", { name: o.name }) };
   for (const key of before.keys()) putMark(key, mark);
-  set({ items: state.items.map((it) => (before.has(itemKey(it)) ? { ...it, ...mark } : it)) });
+  patchItems((it) => before.has(inboxLookupKey(it)) ? { ...it, ...mark } : it);
   try {
     await api("/inbox/mutes", { method: "POST", json: { item_id: item.id, tag: o.tag }, headers: itemRequest(item) });
     before.forEach((_, key) => settleMark(key, mark, true));
@@ -1382,21 +1376,25 @@ export async function setAllDone(items: InboxItem[], action: BulkAction | boolea
     .map((it) => listed(it) ?? (!done && !undoable ? it : undefined))
     .filter((it): it is InboxItem => !!it && isDone(it) !== done && !seen.has(itemKey(it)) && !!seen.add(itemKey(it)));
   if (!targets.length) return;
-  const before = new Map(targets.map((it) => [itemKey(it), it]));
+  const before = new Map(targets.map((it) => [inboxLookupKey(it), it]));
   const now = new Date().toISOString();
   const by = a === "dismiss" ? "dismissed" : "user";
   const mark: DoneMark = { done_at: done ? now : null, done_by: done ? by : null };
   for (const key of before.keys()) putMark(key, mark);
-  set({ items: state.items.map((it) => (before.has(itemKey(it)) ? { ...it, ...mark } : it)) });
+  patchItems((it) => before.has(inboxLookupKey(it)) ? { ...it, ...mark } : it);
   try {
     const { result: r, failed } = await bulkRequest(a, targets);
     // The ones the hub left (new messages, gone), and those of a manager that did not answer, are not laid over earlier
     // lists; they take back their done state on the current copy below.
-    const lost = new Set(failed.flatMap((f) => f.items.map(itemKey)));
-    const left = new Set([...(r.skipped ?? []).map((x) => itemKey(x)), ...lost]);
-    const fresh = new Map((r.changed ?? []).map((it) => [itemKey(it), it]));
+    const lost = new Set(failed.flatMap((f) => f.items.map(inboxLookupKey)));
+    const left = new Set([...(r.skipped ?? []).map(inboxLookupKey), ...lost]);
+    const fresh = new Map((r.changed ?? []).map((it) => [inboxLookupKey(it), it]));
     before.forEach((_, key) => settleMark(key, mark, !left.has(key), fresh.get(key)));
-    set({ items: withPending(state.items.map((it) => (fresh.has(itemKey(it)) ? keepStamp(fresh.get(itemKey(it))!, it) : it))) });
+    const replace = (it: InboxItem) => {
+      const updated = fresh.get(inboxLookupKey(it));
+      return updated ? keepStamp(updated, it) : it;
+    };
+    set({ items: withPending(state.items.map(replace)), history: withPending(state.history.map(replace)) });
     if (left.size) undoMarks(new Map([...before].filter(([key]) => left.has(key))));
     if ((r.skipped ?? []).some((s) => s.reason === "changed")) void reloadInbox();
     const moved = r.changed ?? [];
@@ -1416,12 +1414,13 @@ export async function setAllDone(items: InboxItem[], action: BulkAction | boolea
 export async function sendReply(item: InboxItem, text: string, changes: DocChange[] = [], expectedSender?: "bot" | "user", selectedSender?: string, onError?: (code?: string) => void): Promise<boolean> {
   const key = itemKey(item);
   if (state.sending.includes(key)) return false;
-  const before = listed(item);
+  const before = storedItem(item);
+  const markKey = inboxLookupKey(item);
   set({ sending: [...state.sending, key] });
   // A mark like setDone's: a list that left before the hub filed it does not put it back open.
   const mark: DoneMark = { done_at: new Date().toISOString(), done_by: "replied" };
   // (Also for an item the list does not have yet: a list that left before the send must not bring it in open.)
-  putMark(key, mark);
+  putMark(markKey, mark);
   patchItem(item, (it) => ({ ...it, ...mark }));
   const dropped = droppedChanges.get(key);
   unsentReplies.delete(key);
@@ -1437,13 +1436,13 @@ export async function sendReply(item: InboxItem, text: string, changes: DocChang
       headers: itemRequest(item),
     });
     const hub = r?.id === item.id ? keepStamp(r, item) : undefined;
-    settleMark(key, mark, true, hub);
+    settleMark(markKey, mark, true, hub);
     if (hub) replaceItem(withPending([hub])[0]);
     toast(t("lib-inbox.sent_done"), "ok");
     return true;
   } catch (e) {
-    settleMark(key, mark, false);
-    undoMarks(new Map([[key, before ?? item]]));
+    settleMark(markKey, mark, false);
+    undoMarks(new Map([[markKey, before ?? item]]));
     if (text) unsentReplies.set(key, text);
     if (dropped) droppedChanges.set(key, dropped);
     onError?.(e instanceof ApiError && typeof e.body?.code === "string" ? e.body.code : undefined);
@@ -1460,7 +1459,7 @@ export function uncertainReplyKey(item: InboxItem, version: number, conversation
 }
 
 function suggestionSnapshot(item: InboxItem): InboxItem {
-  return listed(item) ?? state.history.find((x) => sameItem(x, item)) ?? item;
+  return storedItem(item) ?? item;
 }
 
 /** Only receipts returned by this read clear hints it already knew about; held delta rows are not fresh receipts. */
@@ -1476,7 +1475,7 @@ function replyHintsAfterRead(items: InboxItem[], observed: InboxState["uncertain
 /** Keep a store update that arrived during this request; only merge its reply receipts into that current item. */
 function reconcileSuggestionItem(ref: InboxItem, fresh: InboxItem, observed = state.uncertainReplies): boolean {
   if (fresh.id !== ref.id || fresh.manager && !sameManager(fresh.manager, ref.manager)) return false;
-  const before = listed(ref) ?? state.history.find((x) => sameItem(x, ref));
+  const before = storedItem(ref);
   const attempts = new Map<number, InboxSuggestionAttempt>();
   for (const a of before?.suggestion_attempts ?? []) attempts.set(a.version, a);
   for (const a of fresh.suggestion_attempts ?? []) {
@@ -1570,21 +1569,25 @@ export function movingKey(item: InboxItem, row: DocRow, status: DocStatus) {
 export async function setDocStatus(item: InboxItem, row: DocRow, status: DocStatus, value: string): Promise<void> {
   const key = movingKey(item, row, status);
   if (value === status.value || state.moving.includes(key)) return;
-  const before = listed(item);
-  set({ moving: [...state.moving, key] });
-  patchItem(item, (it) => ({
+  const previous = storedItem(item)?.doc?.rows?.find((r) => r.ref === row.ref)?.status?.find((s) => s.field === status.field)?.value;
+  const patchStatus = (next: string, expected?: string) => patchItem(item, (it) => ({
     ...it,
     doc: it.doc && {
       ...it.doc,
-      rows: it.doc.rows?.map((r) => (r.ref !== row.ref ? r : { ...r, status: r.status?.map((s) => (s.field === status.field ? { ...s, value } : s)) })),
+      rows: it.doc.rows?.map((r) => r.ref !== row.ref ? r : {
+        ...r,
+        status: r.status?.map((s) => s.field === status.field && (expected === undefined || s.value === expected) ? { ...s, value: next } : s),
+      }),
     },
   }));
+  set({ moving: [...state.moving, key] });
+  patchStatus(value);
   try {
     const fresh = await api<InboxItem>(`${itemPath(item.id)}/doc/status`, { method: "POST", json: { ref: row.ref, field: status.field, value }, headers: itemRequest(item) });
     if (fresh?.id === item.id) replaceItem(fresh, item.manager);
     toast(t("lib-inbox.status_changed", { name: status.name, value }), "ok");
   } catch (e) {
-    if (before) patchItem(item, () => before);
+    if (previous !== undefined) patchStatus(previous, value);
     toast(t("lib-inbox.status_failed", { error: errorText(e) }), "error");
   } finally {
     set({ moving: state.moving.filter((x) => x !== key) });

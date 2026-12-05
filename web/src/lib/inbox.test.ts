@@ -10,7 +10,7 @@ vi.mock("./store", () => ({
 }));
 vi.mock("../ui/atoms", () => ({ toast: vi.fn() }));
 
-import { applyInboxDelta, badgeCount, bulkMessage, connectorReference, conversationRoute, fromLine, getInbox, interactionAsk, interactionMuted, interactionTitle, itemPath, kindLabel, loadOlderDone, loadRoutedItem, mergeMessages, needFullInbox, refreshInbox, reloadInbox, resetInboxForTests, sections, sendReply, setAllDone, setDocStatus, setDone, shortTime, triage, muteCovers, muteItem, unsentReplies, waitingAgents, withToken, type InboxFilter, type InboxItem, type InboxTriage, type LarkMessage } from "./inbox";
+import { applyInboxDelta, badgeCount, bulkMessage, connectorReference, conversationRoute, fromLine, getInbox, interactionAsk, interactionMuted, interactionTitle, itemPath, kindLabel, loadOlderDone, loadRoutedItem, mergeMessages, moveToFolder, needFullInbox, refreshInbox, reloadInbox, resetInboxForTests, sections, sendReply, setAllDone, setDocStatus, setDone, shortTime, triage, muteCovers, muteItem, unsentReplies, waitingAgents, withToken, type InboxFilter, type InboxItem, type InboxTriage, type LarkMessage } from "./inbox";
 import { labelIsUrgent } from "./inbox-page";
 import { bulkScope, bulkScopeName, canDraft, cardText, connectorSources, contextXML, sourceLine, docChangeLine, emojiLabel, mailAccounts, openTitle, openURL, repeatsSummary, handOffMessage, momentText, nextLarkPosition, partRuns, replyLarkMessage, sendLarkMessage, triageBanner, TRIAGE_REASONS, TRIAGE_SETTINGS, listInboxMutes, muteLine, muteShortName, muteTitle, unmuteInbox } from "./inbox-page";
 import { lineSummary, markdownBody, markdownInSummary, withoutMarks } from "./inbox-markdown";
@@ -459,6 +459,118 @@ describe("inbox deltas (#9175)", () => {
     fetcher.mockResolvedValueOnce(ok({ items: [done] }));
     await loadOlderDone([undefined]);
     expect(getInbox().history).toEqual([done]);
+  });
+
+  describe("actions on routed folded items", () => {
+    const fail = () => ({ ok: false, status: 503, text: async () => JSON.stringify({ error: "offline" }) });
+    const hold = () => {
+      let finish: (response: unknown) => void = () => {};
+      fetcher.mockReturnValueOnce(new Promise((resolve) => (finish = resolve)));
+      return finish;
+    };
+    const snapshot = () => getInbox().history[0];
+    const read = async (item = folded, manager?: string) => {
+      fetcher.mockResolvedValueOnce(ok(item));
+      await loadRoutedItem(item.id, manager);
+      expect(getInbox().items).toEqual([]);
+      return snapshot();
+    };
+    const request = (path: string, method: string, body: unknown, manager?: string) => {
+      expect(asked(1).path).toBe(`/api/v1/inbox/${path}`);
+      const [, init] = fetcher.mock.calls[1];
+      expect(init.method).toBe(method);
+      expect(JSON.parse(init.body)).toEqual(body);
+      if (manager) expect(new Headers(init.headers).get("X-Persona-Manager")).toBe(manager);
+    };
+
+    it.each([true, false])("marks a history-only item Done and reconciles success=%s", async (success) => {
+      const routed = await read(folded, "m1");
+      const finish = hold();
+      const pending = setDone(routed, true);
+      request(`${routed.id}/done`, "POST", { done: true }, "m1");
+      expect(snapshot()).toMatchObject({ done_by: "user", done_at: expect.any(String) });
+      const done = { ...folded, done_at: at(0), done_by: "user", version: "v2" };
+      finish(success ? ok(done) : fail());
+      expect(await pending).toBe(success);
+      expect(snapshot()).toEqual(success ? { ...done, manager: "m1" } : routed);
+    });
+
+    it("keeps the optimistic mark when the full list arrives with a stamped default copy", async () => {
+      const routed = await read();
+      const finish = hold();
+      const pending = setDone(routed, true);
+      const listed = { ...folded, manager: "assistant", title: "Newer list title" };
+      fetcher.mockResolvedValueOnce(ok({ items: [listed], cursor: "full" }));
+      needFullInbox();
+      await vi.waitFor(() => expect(getInbox().loading).toBe(false));
+      expect(asked(2).folded).toBeNull();
+      expect(getInbox().items[0]).toMatchObject({ ...listed, done_by: "user" });
+      finish(fail());
+      expect(await pending).toBe(false);
+      expect(getInbox().items[0]).toEqual(listed);
+      expect(snapshot()).toEqual(routed);
+    });
+
+    it("moves a history-only Done item back and asks for the list", async () => {
+      const routed = await read({ ...folded, done_at: at(10), done_by: "user" });
+      const finish = hold();
+      const pending = setDone(routed, false);
+      request(`${routed.id}/done`, "POST", { done: false });
+      expect(snapshot()).toMatchObject({ done_by: null, done_at: null });
+      fetcher.mockResolvedValueOnce(ok({ items: [folded] }));
+      finish(ok(folded));
+      expect(await pending).toBe(true);
+      await vi.waitFor(() => expect(getInbox().items).toEqual([folded]));
+      expect(snapshot()).toEqual(folded);
+    });
+
+    it.each([true, false])("moves a history-only item to a folder and reconciles success=%s", async (success) => {
+      const routed = await read({ ...folded, folder: "Before" }, "m1");
+      const finish = hold();
+      const pending = moveToFolder(routed, "Saved");
+      request(`${routed.id}/folder`, "PUT", { folder: "Saved" }, "m1");
+      expect(snapshot()).toMatchObject({ folder: "Saved", folder_by: "user" });
+      const moved = { ...routed, folder: "Saved", folder_by: "user", version: "v2" };
+      finish(success ? ok(moved) : fail());
+      expect(await pending).toBe(success);
+      expect(snapshot()).toEqual(success ? moved : routed);
+    });
+
+    it("rolls back a failed mute of a history-only item", async () => {
+      const sender = { tag: "sender", value: "u1", name: "Example sender" };
+      const routed = await read({ ...folded, mutes: [sender] });
+      const finish = hold();
+      const pending = muteItem(routed, sender);
+      request("mutes", "POST", { item_id: routed.id, tag: "sender" });
+      expect(snapshot()).toMatchObject({ done_by: "read", reason: "已静音：Example sender" });
+      finish(fail());
+      await pending;
+      expect(snapshot()).toEqual(routed);
+    });
+
+    it("restores the prior reply mark and draft after a failed send from history", async () => {
+      const routed = await read({ ...folded, done_at: at(10), done_by: "user" });
+      const finish = hold();
+      const pending = sendReply(folded, "On it");
+      request(`${routed.id}/reply`, "POST", { text: "On it" });
+      expect(snapshot().done_by).toBe("replied");
+      finish(fail());
+      expect(await pending).toBe(false);
+      expect(snapshot()).toEqual(routed);
+      expect(unsentReplies.get(routed.id)).toBe("On it");
+    });
+
+    it("rolls back a failed document status change on a history-only item", async () => {
+      const routed = await read({ ...doc, status: "noise", now: "folded" });
+      const row = routed.doc!.rows![0], status = row.status![0];
+      const finish = hold();
+      const pending = setDocStatus(routed, row, status, "已完成");
+      request(`${routed.id}/doc/status`, "POST", { ref: row.ref, field: status.field, value: "已完成" });
+      expect(snapshot().doc?.rows?.[0].status?.[0].value).toBe("已完成");
+      finish(fail());
+      await pending;
+      expect(snapshot()).toEqual(routed);
+    });
   });
 
   it("accepts folded rows from an older hub in the attention shape", async () => {
