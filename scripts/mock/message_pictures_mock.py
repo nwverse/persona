@@ -24,6 +24,8 @@ def register(d):
         return
     hub = d.hub
     white, ink = (255, 255, 255), (30, 41, 59)
+    # One message: its pictures and its words are blocks of one transcript line ("<line>#<block>"), the pictures first,
+    # as Claude writes a pasted picture before the text.
     pictures = []
     for i in range(n):
         w, h = MESSAGE_PICTURE_SHAPES[i % len(MESSAGE_PICTURE_SHAPES)]
@@ -32,6 +34,10 @@ def register(d):
         data = hub.mock_shot(w // 5, h // 5, bg, ink, hub._cards(0.3, 0.5, 2, white) + [(0.1, 0.62, 0.9, 0.72, white)],
                              bar_h=0.1)
         pictures.append(hub.it("user", "image", 2, image={"mime": "image/png", "data": data, "width": w, "height": h}))
-    hub.ITEMS[hub.BLOG] = hub.ITEMS[hub.BLOG] + [hub.it("user", "text", 2, text="首页在几台设备上的样子，帮我看看")] + pictures + [
+    words = hub.it("user", "text", 2, text="首页在几台设备上的样子，帮我看看")
+    line = pictures[0]["id"].split("#")[0]
+    for block, x in enumerate(pictures + [words]):
+        x["id"] = "%s#%d" % (line, block)
+    hub.ITEMS[hub.BLOG] = hub.ITEMS[hub.BLOG] + pictures + [words] + [
         hub.it("assistant", "text", 1, text="都看到了：手机上标题换了行，平板和桌面上的版式没有问题。")
     ]
