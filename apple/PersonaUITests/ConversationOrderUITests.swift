@@ -93,6 +93,9 @@ final class ConversationOrderUITests: XCTestCase {
 
     @MainActor private var rows: XCUIElementQuery { app.buttons.matching(identifier: "sidebar-conversation") }
 
+    /// A drag that keeps moving past the row's lift and its menu's opening, as a finger does (points a second).
+    private let dragSpeed = XCUIGestureVelocity(80)
+
     /// Recent's rows top to bottom.
     @MainActor private func shownRows() -> [XCUIElement] {
         (0..<rows.count).map { rows.element(boundBy: $0) }.filter(\.exists).sorted { $0.frame.minY < $1.frame.minY }
@@ -128,8 +131,9 @@ final class ConversationOrderUITests: XCTestCase {
 
     /// Recent follows the hub's order; a row pressed, held and dragged two rows down lands there, the whole order is
     /// saved (every chat this device lists, the scheduled tasks' too), and the drawer stays out: the release opened
-    /// nothing. The finger moves on as the row lifts (0.7 s), the way a press and drag goes; a finger that waits for
-    /// the menu to finish opening is `testShots`' (its recording shows the menu give way to the drag).
+    /// nothing. The finger keeps moving for about two seconds (`dragSpeed`), as a finger does: a quick move that then
+    /// holds still can end while the row's menu is still opening, and the menu keeps it (in a probe the quick move failed
+    /// 4 of 4 times at one hold time, the steady one moved the row 9 of 9 times at 0.7, 1.0 and 1.5 s).
     @MainActor func testRecentFollowsTheOrderAndAHeldRowMoves() throws {
         let names = try titles()
         launch()
@@ -139,7 +143,7 @@ final class ConversationOrderUITests: XCTestCase {
         XCTAssertGreaterThanOrEqual(shown.count, 4)
         let from = shown[0].coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
         let to = shown[2].coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.8))
-        from.press(forDuration: 0.7, thenDragTo: to, withVelocity: .slow, thenHoldForDuration: 0.8)
+        from.press(forDuration: 0.7, thenDragTo: to, withVelocity: dragSpeed, thenHoldForDuration: 0.8)
         let end = Date().addingTimeInterval(10)
         var saved = try savedOrder()
         while saved.first == Chat.spanish && Date() < end {
@@ -166,7 +170,7 @@ final class ConversationOrderUITests: XCTestCase {
         XCTAssertTrue(shown[0].label.hasPrefix(names[Chat.spanish] ?? "?"), "All Chats does not start with the order's first chat")
         shown[0].coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
             .press(forDuration: 0.7, thenDragTo: shown[2].coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.8)),
-                   withVelocity: .slow, thenHoldForDuration: 0.8)
+                   withVelocity: dragSpeed, thenHoldForDuration: 0.8)
         let end = Date().addingTimeInterval(10)
         var saved = try savedOrder()
         while saved.first == Chat.spanish && Date() < end {
@@ -223,7 +227,7 @@ final class ConversationOrderUITests: XCTestCase {
             sleep(1) // the recording has started
             shown[0].coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
                 .press(forDuration: 1.0, thenDragTo: shown[2].coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.8)),
-                       withVelocity: .slow, thenHoldForDuration: 2)
+                       withVelocity: dragSpeed, thenHoldForDuration: 2)
             sleep(3)
             let saved = try savedOrder()
             try? "moved=\(saved.first != Chat.spanish) order=\(saved.prefix(4).map { String($0.prefix(8)) })\n"
