@@ -2,7 +2,7 @@ import { createContext, useCallback, useContext, useEffect, useLayoutEffect, use
 import { useDeclaredResult } from "../lib/extension-declared";
 import { onDemand } from "../lib/on-demand";
 import { safeUiPage } from "../lib/settings/safe-ui";
-import { allowedTheme, themeKey, type ExtensionTheme } from "./extension-theme";
+import { themeKey, type ExtensionTheme } from "./extension-theme";
 
 const KEY = "persona.extension-theme";
 const AVAILABILITY_CHECK_MS = 30_000;
@@ -17,8 +17,10 @@ export function ExtensionThemeProvider({ children }: { children: ReactNode }) {
   });
   const [wanted, setWanted] = useState(false);
   const want = useCallback(() => setWanted(true), []);
-  const result = useDeclaredResult<ExtensionTheme>("themes", "themes", selected ? AVAILABILITY_CHECK_MS : 0, { skip: safeUiPage || (!wanted && !selected) });
-  const available = useMemo(() => result.items.filter(allowedTheme), [result.items]);
+  const requested = !safeUiPage && (wanted || !!selected);
+  const painter = themePainter.useModule(requested);
+  const result = useDeclaredResult<ExtensionTheme>("themes", "themes", selected ? AVAILABILITY_CHECK_MS : 0, { skip: !requested });
+  const available = useMemo(() => painter ? result.items.filter(painter.allowedTheme) : [], [painter, result.items]);
   const select = (id: string) => {
     if (id && !available.some((t) => themeKey(t) === id)) return;
     try {
@@ -27,11 +29,10 @@ export function ExtensionThemeProvider({ children }: { children: ReactNode }) {
     setSelected(id);
   };
   useEffect(() => {
-    if (result.loaded && selected && !available.some((t) => themeKey(t) === selected)) select("");
-  }, [result.loaded, selected, available]);
+    if (painter && result.loaded && selected && !available.some((t) => themeKey(t) === selected)) select("");
+  }, [painter, result.loaded, selected, available]);
   const current = available.find((t) => themeKey(t) === selected);
-  const paint = themePainter.useModule(Boolean(selected))?.applyExtensionTheme;
-  useLayoutEffect(() => current && paint ? paint(current) : undefined, [current, paint]);
+  useLayoutEffect(() => current && painter ? painter.applyExtensionTheme(current) : undefined, [current, painter]);
   return <PaletteContext.Provider value={{ available, selected, select, want }}>{children}</PaletteContext.Provider>;
 }
 

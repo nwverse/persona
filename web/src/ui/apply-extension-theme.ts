@@ -1,6 +1,43 @@
-import { extensionThemeTokens, scopedThemeCSS, themeKey, type ExtensionTheme } from "./extension-theme";
+import { SCHEME_ATTR } from "../lib/terminal-scheme-attr";
+import { backgroundColors, contrast, meetContrast, MIN_ROLE_CONTRAST, MIN_TEXT_CONTRAST, themeKey, type ExtensionTheme } from "./extension-theme";
 import { setExtensionThemeActive } from "./look";
-import { tone } from "./tone";
+import { tone, type Tone } from "./tone";
+
+const ROLES = { accent: "accent", positive: "green", caution: "orange", danger: "red", ai: "ai" } as const;
+const TINT = { light: 10, dark: 16 };
+
+export function allowedTheme(t: ExtensionTheme): boolean {
+  if (t.problems?.length) return false;
+  return (["light", "dark"] as const).every((scheme) => {
+    const colors = t[scheme], backgrounds = backgroundColors(scheme);
+    return !!colors?.accent && Object.entries(colors).every(([role, color]) =>
+      role in ROLES && /^#[0-9a-f]{6}$/i.test(color) && backgrounds.every((b) => /^#[0-9a-f]{3,6}$/i.test(b) && contrast(color, b) >= (role === "accent" ? MIN_ROLE_CONTRAST : MIN_TEXT_CONTRAST)));
+  });
+}
+
+export function extensionThemeTokens(t: ExtensionTheme, scheme: "light" | "dark", tone: Tone = "default"): Record<string, string> {
+  if (!allowedTheme(t)) return {};
+  const out: Record<string, string> = {};
+  for (const [role, declared] of Object.entries(t[scheme])) {
+    const token = ROLES[role as keyof typeof ROLES];
+    const min = role === "accent" ? MIN_ROLE_CONTRAST : MIN_TEXT_CONTRAST;
+    const color = tone !== "default" ? meetContrast(declared, scheme, min, tone) : declared;
+    out[`--${token}`] = color;
+    // Success, caution and AI use pale role fills.
+    out[`--${token}-tint`] = role === "accent" ? "var(--hover-2)" : role === "danger" ? "var(--inset)" : `color-mix(in srgb, ${color} ${TINT[scheme]}%, var(--surface))`;
+    if (role === "accent") out["--accent-ink"] = meetContrast(color, scheme, MIN_TEXT_CONTRAST, tone);
+    if (role === "ai") out["--thinking-ink"] = color;
+  }
+  return out;
+}
+
+/** Terminals read the extension tokens for their own light or dark scheme. */
+export function scopedThemeCSS(byScheme: Record<"light" | "dark", Record<string, string>>): string {
+  return (["light", "dark"] as const)
+    .filter((scheme) => Object.keys(byScheme[scheme]).length)
+    .map((scheme) => `:root[data-extension-theme] [${SCHEME_ATTR}="${scheme}"] { ${Object.entries(byScheme[scheme]).map(([k, v]) => `${k}: ${v};`).join(" ")} }`)
+    .join("\n");
+}
 
 /** Applies the selected extension theme and returns its cleanup. Loaded only for a selected theme. */
 export function applyExtensionTheme(current: ExtensionTheme): () => void {
