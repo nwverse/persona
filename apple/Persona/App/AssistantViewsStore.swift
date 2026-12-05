@@ -50,17 +50,18 @@ final class AssistantViewsStore {
     /// Persistent actions remain read-only locked until `surface_commit` succeeds with `registered: true`.
     @discardableResult
     func receiveSurface(_ envelope: ExtensionSurfaceStreamEnvelope, rawFrame: Data? = nil, group: String) -> Bool {
-        guard !envelope.conversation.isEmpty, !envelope.surfaceId.isEmpty else { return false }
+        let surfaceID = envelope.surfaceId.rawValue
+        guard !envelope.conversation.isEmpty, !surfaceID.isEmpty else { return false }
         let scope = AssistantViewScope(group: group, conversation: envelope.conversation)
-        var reducer = surfaces[scope]?[envelope.surfaceId] ?? ExtensionSurfaceStreamReducer(surfaceID: envelope.surfaceId)
+        var reducer = surfaces[scope]?[surfaceID] ?? ExtensionSurfaceStreamReducer(surfaceID: surfaceID)
         do {
             try reducer.applyEnvelope(envelope, rawFrameData: rawFrame)
         } catch {
             return false
         }
-        surfaces[scope, default: [:]][envelope.surfaceId] = reducer
+        surfaces[scope, default: [:]][surfaceID] = reducer
 
-        let viewKey = !reducer.viewKey.isEmpty ? reducer.viewKey : envelope.surfaceId
+        let viewKey = !reducer.viewKey.isEmpty ? reducer.viewKey : surfaceID
         let version = max(Int64(1), reducer.version)
         let builtView = reducer.committedView ?? reducer.buildView()
         let assistantView = ExtensionAssistantView(

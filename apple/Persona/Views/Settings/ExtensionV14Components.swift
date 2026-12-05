@@ -462,7 +462,7 @@ struct ExtensionDiagramView: View {
                 drawNode(child, in: &ctx, model: model, dark: dark, scale: scale, origin: childOrigin, parentOpacity: opacity, depth: depth + 1)
             }
 
-        default:
+        case .unknown:
             break
         }
     }
@@ -728,7 +728,7 @@ private struct FormulaTermView: View {
                     .lineLimit(1)
                     .fixedSize(horizontal: true, vertical: false)
 
-            default:
+            case .symbol, .unknown:
                 let text = runtime?.string(term.text) ?? ExtensionV14Expr.evalString(term.text, model: [:])
                 let sub = runtime?.optionalString(term.sub) ?? ExtensionV14Expr.evalOptionalString(term.sub, model: [:])
                 let sup = runtime?.optionalString(term.sup) ?? ExtensionV14Expr.evalOptionalString(term.sup, model: [:])

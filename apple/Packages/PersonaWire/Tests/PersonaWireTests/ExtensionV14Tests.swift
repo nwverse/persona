@@ -249,7 +249,7 @@ struct ExtensionV14Tests {
         // 1. surface_begin
         try reducer.apply(.surfaceBegin(ExtensionSurfaceBeginFrame(
             protocol: 2,
-            surfaceId: "surf_1",
+            surfaceId: ExtensionSurfaceID("surf_1"),
             seq: 1,
             uiVersion: 14,
             title: "Decode",
@@ -266,7 +266,7 @@ struct ExtensionV14Tests {
         // 2. patch_model (RFC 7396 merge patch: update + null delete)
         try reducer.apply(.patchModel(ExtensionSurfacePatchModelFrame(
             protocol: 2,
-            surfaceId: "surf_1",
+            surfaceId: ExtensionSurfaceID("surf_1"),
             seq: 2,
             patch: ExtensionDataModel(additionalProperties: ["batch": .number(64), "temp": .null])
         )))
@@ -275,11 +275,11 @@ struct ExtensionV14Tests {
 
         // 3. patch_section + patch_item (atomic insert & replace)
         try reducer.apply(.patchSection(ExtensionSurfacePatchSectionFrame(
-            protocol: 2, surfaceId: "surf_1", seq: 3, sectionKey: "main", title: "Metrics"
+            protocol: 2, surfaceId: ExtensionSurfaceID("surf_1"), seq: 3, sectionKey: "main", title: "Metrics"
         )))
         try reducer.apply(.patchItem(ExtensionSurfacePatchItemFrame(
             protocol: 2,
-            surfaceId: "surf_1",
+            surfaceId: ExtensionSurfaceID("surf_1"),
             seq: 4,
             sectionKey: "main",
             itemKey: "ctl",
@@ -290,7 +290,7 @@ struct ExtensionV14Tests {
         )))
         try reducer.apply(.patchItem(ExtensionSurfacePatchItemFrame(
             protocol: 2,
-            surfaceId: "surf_1",
+            surfaceId: ExtensionSurfaceID("surf_1"),
             seq: 5,
             sectionKey: "main",
             itemKey: "btn",
@@ -299,12 +299,12 @@ struct ExtensionV14Tests {
 
         // Non-monotonic seq rejected
         #expect(throws: ExtensionSurfaceStreamError.nonMonotonicSeq(last: 5, got: 5)) {
-            try reducer.apply(.patchModel(ExtensionSurfacePatchModelFrame(protocol: 2, surfaceId: "surf_1", seq: 5, patch: ExtensionDataModel())))
+            try reducer.apply(.patchModel(ExtensionSurfacePatchModelFrame(protocol: 2, surfaceId: ExtensionSurfaceID("surf_1"), seq: 5, patch: ExtensionDataModel())))
         }
 
         // 4. surface_commit without registered=true keeps read-only lock!
         try reducer.apply(.surfaceCommit(ExtensionSurfaceCommitFrame(
-            protocol: 2, surfaceId: "surf_1", seq: 6, registered: false
+            protocol: 2, surfaceId: ExtensionSurfaceID("surf_1"), seq: 6, registered: false
         )))
         #expect(reducer.state == .committed)
         #expect(reducer.isReadOnly)
@@ -321,10 +321,10 @@ struct ExtensionV14Tests {
     @Test func streamProtocol2AbortFallsBackSafely() throws {
         var reducer = ExtensionSurfaceStreamReducer()
         try reducer.apply(.surfaceBegin(ExtensionSurfaceBeginFrame(
-            protocol: 2, surfaceId: "surf_abort", seq: 1, uiVersion: 14, fallback: "Initial fallback"
+            protocol: 2, surfaceId: ExtensionSurfaceID("surf_abort"), seq: 1, uiVersion: 14, fallback: "Initial fallback"
         )))
         try reducer.apply(.surfaceAbort(ExtensionSurfaceAbortFrame(
-            protocol: 2, surfaceId: "surf_abort", seq: 2, reason: "validation error", fallback: "Safe abort fallback"
+            protocol: 2, surfaceId: ExtensionSurfaceID("surf_abort"), seq: 2, reason: "validation error", fallback: "Safe abort fallback"
         )))
         #expect(reducer.state == .aborted)
         #expect(reducer.isReadOnly)

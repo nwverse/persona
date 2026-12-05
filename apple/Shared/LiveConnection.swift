@@ -400,7 +400,7 @@ nonisolated enum ServerEvent: Sendable {
             return .assistantViewAction(conversation: conversation, action: action)
         case "assistant_surface_stream":
             guard let envelope = try? JSON.decoder.decode(ExtensionSurfaceStreamEnvelope.self, from: data),
-                  !envelope.conversation.isEmpty, !envelope.surfaceId.isEmpty, envelope.frame != nil else { return nil }
+                  !envelope.conversation.isEmpty, !envelope.surfaceId.rawValue.isEmpty, envelope.frame != nil else { return nil }
             var rawFrame: Data?
             if let root = try? JSON.decoder.decode(JSONValue.self, from: data),
                case .object(let obj) = root, let frameVal = obj["frame"] {

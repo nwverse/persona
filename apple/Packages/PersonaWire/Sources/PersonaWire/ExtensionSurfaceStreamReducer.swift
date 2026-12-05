@@ -321,13 +321,14 @@ public nonisolated struct ExtensionSurfaceStreamReducer: Equatable, Sendable {
 
     // MARK: - Private helpers
 
-    private mutating func checkHeader(protocol proto: Int, surfaceID sid: String, seq: Int64) throws(ExtensionSurfaceStreamError) {
+    private mutating func checkHeader(protocol proto: Int, surfaceID sid: ExtensionSurfaceID, seq: Int64) throws(ExtensionSurfaceStreamError) {
+        let rawID = sid.rawValue
         guard proto == Self.protocolVersion else { throw .invalidProtocol(proto) }
-        guard !sid.isEmpty else { throw .missingSurfaceID }
+        guard !rawID.isEmpty else { throw .missingSurfaceID }
         if surfaceID.isEmpty {
-            surfaceID = sid
-        } else if sid != surfaceID {
-            throw .surfaceIDMismatch(expected: surfaceID, got: sid)
+            surfaceID = rawID
+        } else if rawID != surfaceID {
+            throw .surfaceIDMismatch(expected: surfaceID, got: rawID)
         }
         guard seq > 0, seq > lastSeq else {
             throw .nonMonotonicSeq(last: lastSeq, got: seq)

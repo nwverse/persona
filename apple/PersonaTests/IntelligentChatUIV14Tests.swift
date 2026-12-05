@@ -244,12 +244,12 @@ struct IntelligentChatUIV14Tests {
         let group = "hub-1"
 
         let begin = ExtensionSurfaceStreamEnvelope(
-            type: "assistant_surface_stream",
+            type: .assistantSurfaceStream,
             conversation: conv,
-            surfaceId: "surf_a",
+            surfaceId: ExtensionSurfaceID("surf_a"),
             readonly: true,
             frame: .surfaceBegin(ExtensionSurfaceBeginFrame(
-                protocol: 2, surfaceId: "surf_a", seq: 1, uiVersion: 14, title: "Streaming", fallback: "Streaming fallback"
+                protocol: 2, surfaceId: ExtensionSurfaceID("surf_a"), seq: 1, uiVersion: 14, title: "Streaming", fallback: "Streaming fallback"
             ))
         )
         #expect(store.receiveSurface(begin, group: group))
@@ -257,12 +257,12 @@ struct IntelligentChatUIV14Tests {
         #expect(!store.isRegistered("surf_a", scope: AssistantViewScope(group: group, conversation: conv)))
 
         let commit = ExtensionSurfaceStreamEnvelope(
-            type: "assistant_surface_stream",
+            type: .assistantSurfaceStream,
             conversation: conv,
-            surfaceId: "surf_a",
+            surfaceId: ExtensionSurfaceID("surf_a"),
             readonly: false,
             frame: .surfaceCommit(ExtensionSurfaceCommitFrame(
-                protocol: 2, surfaceId: "surf_a", seq: 2, registered: true, viewKey: "card_1", version: 1
+                protocol: 2, surfaceId: ExtensionSurfaceID("surf_a"), seq: 2, registered: true, viewKey: "card_1", version: 1
             ))
         )
         #expect(store.receiveSurface(commit, group: group))
