@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_approvals_asks
+
 package assistant
 
 import (
@@ -16,32 +18,6 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
-
-// Use existing send/watch entry points and JSON, not new production symbols:
-// restoring the base implementation still compiles and fails these assertions.
-type outwardReceipt struct {
-	Reply struct {
-		ID     string
-		Topic  string
-		URL    string
-		Text   string
-		TodoID string `json:"todo_id"`
-	}
-	Promise     bool
-	PreparedAt  time.Time `json:"prepared_at"`
-	SentAt      time.Time `json:"sent_at"`
-	DueAt       time.Time `json:"due_at"`
-	FulfilledAt time.Time `json:"fulfilled_at"`
-}
-
-func outwardReceipts(t *testing.T, st Store) []outwardReceipt {
-	t.Helper()
-	var out []outwardReceipt
-	if _, err := st.Setting(context.Background(), "assistant.outbound_commitments", &out); err != nil {
-		t.Fatal(err)
-	}
-	return out
-}
 
 func outwardBot(t *testing.T, st Store) (*Service, *fakeHub, *channel.Run, *atomic.Int32) {
 	t.Helper()
@@ -140,9 +116,7 @@ func TestOutboundPromiseRequiresConfirmedDelivery(t *testing.T) {
 			t.Fatalf("failed send was counted as delivered: %+v", e)
 		}
 	}
-	st.mu.Lock()
-	st.failPut = errors.New("storage unavailable")
-	st.mu.Unlock()
+	st.FailPuts(errors.New("storage unavailable"))
 	r.ID = "blocked-intent"
 	if err := (feishuSink{s}).answer(context.Background(), r, "I'll share the results later.", "", time.Second, true, false, channel.EndDone); err == nil {
 		t.Fatal("a promise was sent without a durable intent")

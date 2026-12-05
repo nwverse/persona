@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_models
+
 package assistant
 
 import (
@@ -9,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -33,10 +36,10 @@ func TestSeededTierNamesMigrateWithAliases(t *testing.T) {
 	}
 	wantCore, wantDev := strong, standard
 	wantCore.Aliases, wantDev.Aliases = []string{"strong"}, []string{"standard"}
-	if !perf["core"].equal(wantCore) || !perf["dev"].equal(wantDev) || !perf["bulk"].equal(bulk) {
+	if !perf["core"].Equal(wantCore) || !perf["dev"].Equal(wantDev) || !perf["bulk"].Equal(bulk) {
 		t.Fatalf("migration changed what the tiers run on: %+v", perf)
 	}
-	if _, ok := econ["standard"]; !ok || !econ["dev"].equal(bulk) || len(econ["standard"].Aliases) != 0 {
+	if _, ok := econ["standard"]; !ok || !econ["dev"].Equal(bulk) || len(econ["standard"].Aliases) != 0 {
 		t.Fatalf("a seeded tier whose new name is taken was renamed: %+v", econ)
 	}
 	// The old names keep resolving, to the same launcher and model as before.
@@ -45,7 +48,7 @@ func TestSeededTierNamesMigrateWithAliases(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: %v", name, err)
 		}
-		if !pick.Tier.equal(want) || pick.Reason != tierReasonOnly || pick.Of != 1 || pick.Candidate != 0 || len(pick.Checks) != 0 {
+		if !pick.Tier.Equal(want) || pick.Reason != tierReasonOnly || pick.Of != 1 || pick.Candidate != 0 || len(pick.Checks) != 0 {
 			t.Fatalf("%s picked %+v", name, pick)
 		}
 	}
@@ -166,21 +169,6 @@ func TestModelProfilePutMergesOldShapeTiers(t *testing.T) {
 	}
 }
 
-func jsonInt(n int64) string {
-	raw, _ := json.Marshal(n)
-	return string(raw)
-}
-
-// pickerService is an assistant on machine server, which lists claude and fast, with one profile in use.
-func pickerService(t *testing.T, tiers map[string]ModelTier) (*Service, *fakeHub) {
-	t.Helper()
-	f := newFakeHub().withMachine()
-	f.launcherList = []proto.Launcher{{Name: "claude"}, {Name: "fast", Model: "m-fast"}}
-	s := newTestService(t, f)
-	putTierProfiles(t, s, "economy", tiers, nil)
-	return s, f
-}
-
 // One candidate starts exactly as a tier did before candidates: the same launcher, model, effort, speed and permission
 // mode, nothing read of the computer, and the reason "only".
 func TestSingleCandidateTierStartsAsBefore(t *testing.T) {
@@ -280,9 +268,9 @@ func TestTaskStartRecordsTheDispatch(t *testing.T) {
 		t.Fatalf("start: %d %s", w.Code, w.Body)
 	}
 	waitFor(t, "the dispatch record and linked agent", func() bool {
-		return len(st.memStore.modelRoutings()) >= 2 && len(onlyTodo(s).Agents) == 1
+		return len(st.memStore.ModelRoutings()) >= 2 && len(onlyTodo(s).Agents) == 1
 	})
-	rows := st.memStore.modelRoutings()
+	rows := st.memStore.ModelRoutings()
 	todo := onlyTodo(s)
 	if len(rows) != 2 || len(todo.Agents) != 1 {
 		t.Fatalf("rows %+v todo %+v", rows, todo)
@@ -495,7 +483,7 @@ func TestModelProfilePutRenameKeepsCandidatesAndAliases(t *testing.T) {
 	if lead := p.Tiers["lead"]; !slices.Equal(lead.Aliases, []string{"strong"}) || !slices.Equal(lead.Candidates, core.Candidates) {
 		t.Fatalf("rename lost candidates or aliases: %+v", lead)
 	}
-	if own, ok := p.lookupTier("strong"); !ok || own != "lead" {
+	if own, ok := p.LookupTier("strong"); !ok || own != "lead" {
 		t.Fatalf("strong resolves to %q %v", own, ok)
 	}
 
@@ -519,7 +507,7 @@ func TestModelProfilePutRenameKeepsCandidatesAndAliases(t *testing.T) {
 	if review := p.Tiers["review"]; review.Aliases != nil || review.Candidates != nil {
 		t.Fatalf("an unrelated new tier inherited: %+v", review)
 	}
-	if _, ok := p.lookupTier("strong"); ok {
+	if _, ok := p.LookupTier("strong"); ok {
 		t.Fatal("strong still resolves after its tier was deleted")
 	}
 
@@ -587,10 +575,10 @@ func TestModelProfilePutHiddenAliasGivesWay(t *testing.T) {
 		t.Fatalf("adding strong: %+v", got)
 	}
 	p := &ModelProfile{Tiers: got}
-	if own, _ := p.lookupTier("strong"); own != "strong" {
+	if own, _ := p.LookupTier("strong"); own != "strong" {
 		t.Fatalf("strong resolves to %q", own)
 	}
-	if own, _ := p.lookupTier("lead"); own != "core" {
+	if own, _ := p.LookupTier("lead"); own != "core" {
 		t.Fatalf("lead resolves to %q", own)
 	}
 
@@ -636,5 +624,97 @@ func TestModelProfilePutHiddenAliasGivesWay(t *testing.T) {
 		Arguments: json.RawMessage(`{"action":"set","key":"model_profiles.tiers","value":{"tier":"core","aliases":["dev"],"profiles":["custom"]}}`)})
 	if !r.IsError || len(s.pendingQuestions()) != 0 {
 		t.Fatalf("tier edit setting alias dev on core: %+v", r)
+	}
+}
+
+// agent_start resolves its tier before the card, which says what the agent runs on (Model Settings' Agents laid over a
+// tier that leaves the model to it, as the start does); an unknown tier asks nothing.
+func TestAgentStartCardShowsTheTier(t *testing.T) {
+	f := healthHub()
+	s := newTestService(t, f)
+	setSettings(t, s, func(v *Settings) { v.MachineID, v.Main = "server", "main-0000-0000" })
+	putTierProfiles(t, s, "economy", map[string]ModelTier{"review": {Launcher: "claude", Model: "gw/model-x", Effort: "high"}, "plain": {Launcher: "claude"}}, nil)
+	if err := s.store().PutSetting(context.Background(), modelRecordKey("agent.new"), modelRecord{Revision: 1,
+		Binding: ModelBinding{Provider: "launcher.claude", Model: "opus-x", Effort: "max"}}); err != nil {
+		t.Fatal(err)
+	}
+	for tier, runs := range map[string]string{"review": "claude · gw/model-x · high", "plain": "claude · opus-x · max"} {
+		says := i18n.T(s.lang(context.Background()), "assistant-tools.with_tier", i18n.Args{"tier": tier, "runs": runs})
+		answerOutbound(t, s, "sleep-000-0000", "agent_start", says, false)
+		out, _ := spaceTool(t, s, "sleep-000-0000", "agent_start", `{"machine":"server","cwd":"/home/me/src/app","prompt":"整理体检报告","tier":"`+tier+`"}`)
+		if !strings.Contains(out, "declined") || len(f.starts) != 0 {
+			t.Fatalf("agent_start %s: %s, starts %v", tier, out, f.starts)
+		}
+	}
+	out, isErr := spaceTool(t, s, "sleep-000-0000", "agent_start", `{"machine":"server","cwd":"/home/me/src/app","prompt":"x","tier":"missing"}`)
+	if !isErr || !strings.Contains(out, "no tier missing") || len(s.pendingQuestions()) != 0 || len(f.starts) != 0 {
+		t.Fatalf("unknown tier: %s", out)
+	}
+}
+
+// The New Agent form's presets: the profile in use's tiers this machine can start, for the Agents' picker only.
+func TestPickerTiers(t *testing.T) {
+	f := newFakeHub().withMachine()
+	f.launcherList = []proto.Launcher{{Name: "claude"}, {Name: "fast", Model: "m-fast"}}
+	s := newTestService(t, f)
+	get := func(path string) map[string]json.RawMessage {
+		t.Helper()
+		w := request(s, http.MethodGet, path, "")
+		if w.Code != http.StatusOK {
+			t.Fatalf("%s: %d %s", path, w.Code, w.Body)
+		}
+		var out map[string]json.RawMessage
+		if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	if out := get("/api/v1/machines/server/launchers"); out["tiers"] != nil {
+		t.Fatalf("tiers with no profiles: %s", out["tiers"])
+	}
+	putTierProfiles(t, s, "economy", map[string]ModelTier{
+		"review": {Launcher: "fast", Model: "m-review", Effort: "high", Description: "Code review"},
+		"gone":   {Launcher: "deleted"}, // a launcher this machine does not have: never offered
+		"quick":  {Launcher: "claude"},
+	}, nil)
+	out := get("/api/v1/machines/server/launchers")
+	var tiers []map[string]string
+	if err := json.Unmarshal(out["tiers"], &tiers); err != nil {
+		t.Fatal(err)
+	}
+	if len(tiers) != 2 || tiers[0]["name"] != "quick" || tiers[1]["name"] != "review" || tiers[1]["launcher"] != "fast" ||
+		tiers[1]["model"] != "m-review" || tiers[1]["effort"] != "high" || tiers[1]["description"] != "Code review" {
+		t.Fatalf("tiers: %s", out["tiers"])
+	}
+	if string(out["tiers_profile"]) != `{"id":"economy","name":"Economy"}` {
+		t.Fatalf("tiers_profile: %s", out["tiers_profile"])
+	}
+	// Hidden in Model providers, fast still runs (#4661): its tier stays among the presets, though fast leaves the list.
+	if err := s.putSetting(context.Background(), launchersHiddenKey, []string{"fast"}); err != nil {
+		t.Fatal(err)
+	}
+	if out := get("/api/v1/machines/server/launchers"); !strings.Contains(string(out["tiers"]), `"review"`) || strings.Contains(string(out["launchers"]), `"fast"`) {
+		t.Fatalf("hidden fast: tiers %s launchers %s", out["tiers"], out["launchers"])
+	}
+	if err := s.putSetting(context.Background(), launchersHiddenKey, []string{}); err != nil {
+		t.Fatal(err)
+	}
+	if out := get("/api/v1/machines/server/launchers?purpose=assistant"); out["tiers"] != nil {
+		t.Fatal("the main chat's picker got the Agents' presets")
+	}
+	putTierProfiles(t, s, "", map[string]ModelTier{"quick": {Launcher: "claude"}}, nil)
+	if out := get("/api/v1/machines/server/launchers"); out["tiers"] != nil {
+		t.Fatal("presets with no profile in use")
+	}
+}
+
+func TestDeletedProfileInUse(t *testing.T) {
+	s, _, _ := modelService(t)
+	putTierProfiles(t, s, "gone", map[string]ModelTier{"quick": {Launcher: "claude"}}, nil)
+	if _, err := s.pickTierCandidate(context.Background(), "quick", tierFacts{}); err == nil || !strings.Contains(err.Error(), "no longer exists") {
+		t.Fatalf("tier: %v", err)
+	}
+	if got := s.modelProfileContext(context.Background()); got == nil || !got.Gone || got.ID != "gone" {
+		t.Fatalf("snapshot: %+v", got)
 	}
 }
