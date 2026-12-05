@@ -94,6 +94,7 @@ go server/internal/assistant/approvalexplain core
 go server/internal/assistant/agentview core
 go server/internal/assistant/archiverecovery core
 go server/internal/assistant/asktimeout core
+go server/internal/assistant/attentionmetrics core
 go server/internal/assistant/autopull core
 go server/internal/assistant/capability core
 go server/internal/assistant/capability/capabilityadapt core
@@ -118,6 +119,7 @@ go server/internal/assistant/fleetcount core
 go server/internal/assistant/fleetcount/fleetcountadapt core
 go server/internal/assistant/fleetcount/fleetcounttest core
 go server/internal/assistant/fleetview core
+go server/internal/assistant/foldadapt core
 go server/internal/assistant/handoffstats core
 go server/internal/assistant/histguard core
 go server/internal/assistant/inboxage core
@@ -196,6 +198,7 @@ go server/internal/assistant/todo/state/stateadapt core
 go server/internal/assistant/todo/statestore core
 go server/internal/assistant/todo/topology core
 go server/internal/assistant/todo/timeline core
+go server/internal/assistant/todo/visual core
 go server/internal/assistant/todocategory core
 go server/internal/assistant/todohandoff core
 go server/internal/assistant/turnchanges core
@@ -395,6 +398,7 @@ go server/internal/textlang core
 go server/internal/tmux core
 go server/internal/tokenuse core
 go server/internal/toolcli core
+go server/internal/toolfold core
 go server/internal/toolschema core
 go server/internal/transcribejob core
 go server/internal/transcript core
@@ -571,6 +575,7 @@ web web/src/views/link core
 web web/src/views/machines core
 web web/src/views/messages core
 web web/src/views/overview core
+web web/src/views/overview/attention core
 web web/src/views/overview/charts core
 web web/src/views/overview/digest core
 web web/src/views/palette core
