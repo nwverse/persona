@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/connectorwire"
 	adapter "github.com/nwverse/persona/server/internal/modules/lark/larkcli"
 )
 
@@ -91,6 +92,54 @@ func TestReleaseCardRepeatedDetailLinks(t *testing.T) {
 	m.Content, _ = json.Marshal(ambiguous)
 	if e := releaseFromMessage(m, []ReleaseCardRule{rule}); e != nil {
 		t.Fatal("two releases on one card accepted")
+	}
+}
+
+// TestReleaseCardSanitizedProviderShapes keeps the two observed provider layouts without any real app ID, namespace,
+// person, workspace or ticket: a TCC review card with one detail link, and a Bits update card whose repeated links
+// carry changing pipeline parameters and whose environment-ticket link is a different entity kind.
+func TestReleaseCardSanitizedProviderShapes(t *testing.T) {
+	cases := []struct {
+		name string
+		rule ReleaseCardRule
+		card string
+		want *connectorwire.ReleaseEntity
+	}{
+		{
+			name: "tcc review",
+			rule: ReleaseCardRule{BotID: "cli_tcc_example", BotIDType: "app_id", Host: "cloud.example.test",
+				Path: "/tcc/namespace/{scope}/publish-details/{id}", Platform: "tcc", Site: "cn",
+				Query: map[string]string{"x-bc-region-id": "example"}},
+			card: `<card title="Release review">
+Applicant: example-user
+Reviewer: example-reviewer
+Target: TCC example.namespace release 2830000000000001 (prod)
+[Open](https://cloud.example.test/tcc/namespace/example.namespace/publish-details/2830000000000001?x-bc-region-id=example)
+</card>`,
+			want: &connectorwire.ReleaseEntity{Platform: "tcc", Site: "cn", Scope: "example.namespace", ID: "2830000000000001"},
+		},
+		{
+			name: "bits update",
+			rule: ReleaseCardRule{BotID: "cli_bits_example", BotIDType: "app_id", Host: "bits.example.test",
+				Path: "/devops/{scope}/release/releaseTicket/detail/{id}", Platform: "bits", Site: "cn"},
+			card: `<card title="Release update">
+[Ticket](https://bits.example.test/devops/3900000000/release/releaseTicket/detail/1260000000001?is_from_lark_aggregate=true&template=example)
+[Pipeline](https://bits.example.test/devops/3900000000/release/releaseTicket/detail/1260000000001?is_from_lark_aggregate=true&stage=0001&pipelineId=0002)
+[Environment](https://bits.example.test/env/life/example/pipelines/ticket/2120000000000000)
+</card>`,
+			want: &connectorwire.ReleaseEntity{Platform: "bits", Site: "cn", Scope: "3900000000", ID: "1260000000001"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			m := exampleReleaseMessage()
+			m.Sender.ID = string(tc.rule.BotID)
+			m.Content, _ = json.Marshal(tc.card)
+			got := releaseFromMessage(m, []ReleaseCardRule{tc.rule})
+			if got == nil || got.Key() != tc.want.Key() {
+				t.Fatalf("entity = %+v, want %+v", got, tc.want)
+			}
+		})
 	}
 }
 
