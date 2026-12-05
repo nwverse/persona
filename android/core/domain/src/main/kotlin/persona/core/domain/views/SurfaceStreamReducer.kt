@@ -300,12 +300,12 @@ class SurfaceStreamReducer(initialSurfaceId: String = "") {
     }
 
     private fun frameSurfaceId(frame: ExtensionSurfaceStreamFrame): String = when (frame) {
-        is ExtensionSurfaceBeginFrame -> frame.surfaceId
-        is ExtensionSurfacePatchModelFrame -> frame.surfaceId
-        is ExtensionSurfacePatchSectionFrame -> frame.surfaceId
-        is ExtensionSurfacePatchItemFrame -> frame.surfaceId
-        is ExtensionSurfaceCommitFrame -> frame.surfaceId
-        is ExtensionSurfaceAbortFrame -> frame.surfaceId
+        is ExtensionSurfaceBeginFrame -> frame.surfaceId.raw
+        is ExtensionSurfacePatchModelFrame -> frame.surfaceId.raw
+        is ExtensionSurfacePatchSectionFrame -> frame.surfaceId.raw
+        is ExtensionSurfacePatchItemFrame -> frame.surfaceId.raw
+        is ExtensionSurfaceCommitFrame -> frame.surfaceId.raw
+        is ExtensionSurfaceAbortFrame -> frame.surfaceId.raw
         is ExtensionSurfaceStreamFrame.Unknown -> ""
     }
 

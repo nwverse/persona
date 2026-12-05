@@ -18,10 +18,12 @@ import persona.core.contracts.generated.ExtensionCellStripComponent
 import persona.core.contracts.generated.ExtensionControlBarComponent
 import persona.core.contracts.generated.ExtensionDiagramComponent
 import persona.core.contracts.generated.ExtensionDiagramNode
+import persona.core.contracts.generated.ExtensionDiagramNodeKind
 import persona.core.contracts.generated.ExtensionEmptyComponent
 import persona.core.contracts.generated.ExtensionFieldComponent
 import persona.core.contracts.generated.ExtensionFormulaComponent
 import persona.core.contracts.generated.ExtensionFormulaTerm
+import persona.core.contracts.generated.ExtensionFormulaTermKind
 import persona.core.contracts.generated.ExtensionHtmlComponent
 import persona.core.contracts.generated.ExtensionMatrixGridComponent
 import persona.core.contracts.generated.ExtensionRowComponent
@@ -135,8 +137,6 @@ object AssistantCards {
     const val ReplyMost = 2000
 
     private val DisplayModes = setOf("inline", "side_panel", "fullscreen")
-    private val DiagramKinds = setOf("rect", "circle", "line", "path", "text", "group")
-    private val FormulaKinds = setOf("symbol", "op", "value", "fraction", "group")
 
     private val pageName = Regex("^[\\p{L}\\p{N}_-]{1,64}$")
 
@@ -332,7 +332,7 @@ object AssistantCards {
     }
 
     private fun checkCellItem(c: ExtensionCellItem): Boolean {
-        val id = c.id
+        val id = c.id?.raw
         if (id != null && id.codePointCount(0, id.length) > 64) return false
         if (!checkBindableString(c.label, required = true)) return false
         if (c.value?.let { !checkBindableString(it, required = false) } == true) return false
@@ -351,7 +351,7 @@ object AssistantCards {
     }
 
     private fun checkDiagramNode(n: ExtensionDiagramNode, depth: Int): Boolean {
-        if (depth > 16 || n.kind !in DiagramKinds) return false
+        if (depth > 16 || n.kind is ExtensionDiagramNodeKind.Unknown) return false
         val pathData = n.d
         if (pathData != null && pathData.length > 4096) return false
         val nums = listOf(n.x, n.y, n.x2, n.y2, n.w, n.h, n.r, n.rx, n.strokeWidth, n.opacity)
@@ -375,7 +375,7 @@ object AssistantCards {
     }
 
     private fun checkFormulaTerm(t: ExtensionFormulaTerm, depth: Int): Boolean {
-        if (depth > 8 || t.kind !in FormulaKinds) return false
+        if (depth > 8 || t.kind is ExtensionFormulaTermKind.Unknown) return false
         if (t.text?.let { !checkBindableString(it, required = false) } == true) return false
         if (t.sub?.let { !checkBindableString(it, required = false) } == true) return false
         if (t.sup?.let { !checkBindableString(it, required = false) } == true) return false

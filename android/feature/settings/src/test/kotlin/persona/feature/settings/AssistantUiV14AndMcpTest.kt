@@ -54,6 +54,7 @@ import persona.core.contracts.generated.ExtensionButtonComponent
 import persona.core.contracts.generated.ExtensionDataModel
 import persona.core.contracts.generated.ExtensionSetActionTarget
 import persona.core.contracts.generated.ExtensionSurfaceBeginFrame
+import persona.core.contracts.generated.ExtensionSurfaceID
 import persona.core.contracts.generated.ExtensionSurfacePatchItemFrame
 import persona.core.contracts.generated.ExtensionSurfacePatchSectionFrame
 import persona.core.contracts.generated.ExtensionViewAction
@@ -314,15 +315,15 @@ class AssistantUiV14AndMcpTest {
         val reducer = SurfaceStreamReducer("s1")
         reducer.apply(
             ExtensionSurfaceBeginFrame(
-                protocol = 2, surfaceId = "s1", seq = 1, uiVersion = 14,
+                protocol = 2, surfaceId = ExtensionSurfaceID("s1"), seq = 1, uiVersion = 14,
                 fallback = "streaming", model = ExtensionDataModel(mapOf("v" to JsonPrimitive(1))),
             ),
             hubReadonly = true,
         )
-        reducer.apply(ExtensionSurfacePatchSectionFrame(protocol = 2, surfaceId = "s1", seq = 2, sectionKey = "s"), hubReadonly = true)
+        reducer.apply(ExtensionSurfacePatchSectionFrame(protocol = 2, surfaceId = ExtensionSurfaceID("s1"), seq = 2, sectionKey = "s"), hubReadonly = true)
         reducer.apply(
             ExtensionSurfacePatchItemFrame(
-                protocol = 2, surfaceId = "s1", seq = 3, sectionKey = "s", itemKey = "b1",
+                protocol = 2, surfaceId = ExtensionSurfaceID("s1"), seq = 3, sectionKey = "s", itemKey = "b1",
                 item = ExtensionButtonComponent(key = "b1", title = "Local", action = ExtensionAction(id = "set1", set = ExtensionSetActionTarget(mapOf("v" to JsonPrimitive(2))))),
             ),
             hubReadonly = true,

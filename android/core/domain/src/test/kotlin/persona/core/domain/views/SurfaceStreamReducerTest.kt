@@ -15,6 +15,7 @@ import persona.core.contracts.generated.ExtensionSetActionTarget
 import persona.core.contracts.generated.ExtensionSurfaceAbortFrame
 import persona.core.contracts.generated.ExtensionSurfaceBeginFrame
 import persona.core.contracts.generated.ExtensionSurfaceCommitFrame
+import persona.core.contracts.generated.ExtensionSurfaceID
 import persona.core.contracts.generated.ExtensionSurfacePatchItemFrame
 import persona.core.contracts.generated.ExtensionSurfacePatchModelFrame
 import persona.core.contracts.generated.ExtensionSurfacePatchSectionFrame
@@ -34,7 +35,7 @@ class SurfaceStreamReducerTest {
                 readonly = true,
                 frame = ExtensionSurfaceBeginFrame(
                     protocol = 2,
-                    surfaceId = sid,
+                    surfaceId = ExtensionSurfaceID(sid),
                     seq = 1,
                     uiVersion = 14,
                     title = "Decode",
@@ -56,7 +57,7 @@ class SurfaceStreamReducerTest {
                 readonly = true,
                 frame = ExtensionSurfacePatchModelFrame(
                     protocol = 2,
-                    surfaceId = sid,
+                    surfaceId = ExtensionSurfaceID(sid),
                     seq = 2,
                     patch = ExtensionDataModel(mapOf("batch" to JsonPrimitive(32), "obsolete" to kotlinx.serialization.json.JsonNull)),
                 ),
@@ -70,7 +71,7 @@ class SurfaceStreamReducerTest {
                 readonly = true,
                 frame = ExtensionSurfacePatchModelFrame(
                     protocol = 2,
-                    surfaceId = sid,
+                    surfaceId = ExtensionSurfaceID(sid),
                     seq = 2,
                     patch = ExtensionDataModel(mapOf("batch" to JsonPrimitive(999))),
                 ),
@@ -85,7 +86,7 @@ class SurfaceStreamReducerTest {
                 readonly = true,
                 frame = ExtensionSurfacePatchSectionFrame(
                     protocol = 2,
-                    surfaceId = sid,
+                    surfaceId = ExtensionSurfaceID(sid),
                     seq = 3,
                     sectionKey = "main",
                     title = "Metrics",
@@ -99,7 +100,7 @@ class SurfaceStreamReducerTest {
                 readonly = true,
                 frame = ExtensionSurfacePatchItemFrame(
                     protocol = 2,
-                    surfaceId = sid,
+                    surfaceId = ExtensionSurfaceID(sid),
                     seq = 4,
                     sectionKey = "main",
                     itemKey = "btn-set",
@@ -118,7 +119,7 @@ class SurfaceStreamReducerTest {
                 readonly = true,
                 frame = ExtensionSurfacePatchItemFrame(
                     protocol = 2,
-                    surfaceId = sid,
+                    surfaceId = ExtensionSurfaceID(sid),
                     seq = 5,
                     sectionKey = "main",
                     itemKey = "btn-reply",
@@ -145,7 +146,7 @@ class SurfaceStreamReducerTest {
                 readonly = false,
                 frame = ExtensionSurfaceCommitFrame(
                     protocol = 2,
-                    surfaceId = sid,
+                    surfaceId = ExtensionSurfaceID(sid),
                     seq = 6,
                     registered = true,
                     viewKey = "view_live_1",
@@ -191,7 +192,7 @@ class SurfaceStreamReducerTest {
             reducer.apply(
                 ExtensionSurfacePatchItemFrame(
                     protocol = 2,
-                    surfaceId = "s2",
+                    surfaceId = ExtensionSurfaceID("s2"),
                     seq = 2,
                     sectionKey = "s",
                     itemKey = "t1",
@@ -204,7 +205,7 @@ class SurfaceStreamReducerTest {
             reducer.apply(
                 ExtensionSurfaceAbortFrame(
                     protocol = 2,
-                    surfaceId = "s2",
+                    surfaceId = ExtensionSurfaceID("s2"),
                     seq = 3,
                     reason = "stream interrupted",
                     fallback = "Safe fallback after abort",

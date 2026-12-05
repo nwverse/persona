@@ -70,8 +70,10 @@ import persona.core.contracts.generated.ExtensionCellStripComponent
 import persona.core.contracts.generated.ExtensionControlBarComponent
 import persona.core.contracts.generated.ExtensionDiagramComponent
 import persona.core.contracts.generated.ExtensionDiagramNode
+import persona.core.contracts.generated.ExtensionDiagramNodeKind
 import persona.core.contracts.generated.ExtensionFormulaComponent
 import persona.core.contracts.generated.ExtensionFormulaTerm
+import persona.core.contracts.generated.ExtensionFormulaTermKind
 import persona.core.contracts.generated.ExtensionMatrixGridComponent
 import persona.core.designsystem.EditorialV35
 import persona.core.designsystem.EditorialV35Palette
@@ -787,7 +789,7 @@ private fun DrawScope.drawDiagramNode(
     val strokePx = ((node.strokeWidth?.let { ViewExpr.evalNumber(it, model)?.toFloat() } ?: 1.5f).coerceIn(0.5f, 24f)) * scale
 
     when (node.kind) {
-        "rect" -> {
+        ExtensionDiagramNodeKind.Rect -> {
             val w = (node.w?.let { ViewExpr.evalNumber(it, model)?.toFloat() } ?: 0f).coerceAtLeast(0f)
             val h = (node.h?.let { ViewExpr.evalNumber(it, model)?.toFloat() } ?: 0f).coerceAtLeast(0f)
             val rx = (node.rx?.let { ViewExpr.evalNumber(it, model)?.toFloat() } ?: 0f).coerceAtLeast(0f) * scale
@@ -797,13 +799,13 @@ private fun DrawScope.drawDiagramNode(
             if (fill != null) drawRoundRect(fill, topLeft, rectSize, corner)
             if (stroke != null) drawRoundRect(stroke, topLeft, rectSize, corner, style = Stroke(width = strokePx))
         }
-        "circle" -> {
+        ExtensionDiagramNodeKind.Circle -> {
             val r = (node.r?.let { ViewExpr.evalNumber(it, model)?.toFloat() } ?: 0f).coerceAtLeast(0f) * scale
             val center = Offset(originX + x * scale, originY + y * scale)
             if (fill != null) drawCircle(fill, r, center)
             if (stroke != null) drawCircle(stroke, r, center, style = Stroke(width = strokePx))
         }
-        "line" -> {
+        ExtensionDiagramNodeKind.Line -> {
             val x2 = (node.x2?.let { ViewExpr.evalNumber(it, model)?.toFloat() } ?: x)
             val y2 = (node.y2?.let { ViewExpr.evalNumber(it, model)?.toFloat() } ?: y)
             val lineColor = stroke ?: fill ?: v35.ink2.copy(alpha = opacity)
@@ -817,13 +819,13 @@ private fun DrawScope.drawDiagramNode(
                 cap = StrokeCap.Round,
             )
         }
-        "path" -> {
+        ExtensionDiagramNodeKind.Path -> {
             val d = node.d?.takeIf { it.isNotBlank() } ?: return
             val path = parseSvgPath(d, originX, originY, scale)
             if (fill != null) drawPath(path, fill)
             if (stroke != null) drawPath(path, stroke, style = Stroke(width = strokePx))
         }
-        "text" -> {
+        ExtensionDiagramNodeKind.Text -> {
             val text = node.text?.let { ViewExpr.evalString(it, model, "") }?.takeIf { it.isNotEmpty() } ?: return
             val textColor = fill ?: stroke ?: v35.ink2.copy(alpha = opacity)
             val measured = measurer.measure(text, style = labelStyle.copy(color = textColor), maxLines = 1)
@@ -837,13 +839,14 @@ private fun DrawScope.drawDiagramNode(
                 .coerceIn(0f, (size.height - measured.size.height).coerceAtLeast(0f))
             drawText(measured, topLeft = Offset(drawX, drawY))
         }
-        "group" -> {
+        ExtensionDiagramNodeKind.Group -> {
             val childOriginX = originX + x * scale
             val childOriginY = originY + y * scale
             node.children.orEmpty().take(64).forEach { child ->
                 drawDiagramNode(child, model, v35, measurer, labelStyle, scale, ridgeStrokePx, childOriginX, childOriginY, opacity, depth + 1)
             }
         }
+        is ExtensionDiagramNodeKind.Unknown -> Unit
     }
 }
 
@@ -981,7 +984,7 @@ private fun FormulaTermNode(
     val colorName = term.color?.let { ViewExpr.evalColor(it, model) }
 
     when (term.kind) {
-        "symbol" -> Row(verticalAlignment = Alignment.CenterVertically) {
+        ExtensionFormulaTermKind.Symbol -> Row(verticalAlignment = Alignment.CenterVertically) {
             Text(
                 text,
                 style = type.headline.copy(fontFamily = FontFamily.Serif, fontStyle = FontStyle.Italic, fontWeight = FontWeight.Medium),
@@ -995,8 +998,8 @@ private fun FormulaTermNode(
                 }
             }
         }
-        "op" -> Text(text, style = type.code, color = v35.ink3, maxLines = 1)
-        "value" -> {
+        ExtensionFormulaTermKind.Op -> Text(text, style = type.code, color = v35.ink3, maxLines = 1)
+        ExtensionFormulaTermKind.Value -> {
             val inkColor = resolveV35FormulaInk(v35, toneName, colorName, inFraction, isDenominator)
             if (inFraction) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1037,7 +1040,7 @@ private fun FormulaTermNode(
                 }
             }
         }
-        "fraction" -> Column(
+        ExtensionFormulaTermKind.Fraction -> Column(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(Tokens.Space.xs),
         ) {
@@ -1057,7 +1060,7 @@ private fun FormulaTermNode(
                 term.den.orEmpty().take(16).forEach { FormulaTermNode(it, model, v35, depth + 1, inFraction = true, isDenominator = true) }
             }
         }
-        "group" -> Row(
+        ExtensionFormulaTermKind.Group -> Row(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(Tokens.Space.xs),
         ) {
@@ -1065,6 +1068,7 @@ private fun FormulaTermNode(
             term.children.orEmpty().take(16).forEach { FormulaTermNode(it, model, v35, depth + 1, inFraction, isDenominator) }
             Text(")", style = type.body, color = v35.ink3)
         }
+        is ExtensionFormulaTermKind.Unknown -> Unit
     }
 }
 
