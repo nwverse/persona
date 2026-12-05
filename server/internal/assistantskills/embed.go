@@ -37,6 +37,7 @@ var Redistributable = map[string]string{
 	workGuideName:       "Persona’s own Assistant work management guide",
 	MachineOpsSkillName: "Persona's opt-in read-only machine diagnostics guide (docs/server/machines.md)",
 	officeSkillName:     "Persona's own (personad office's skill, docs/assistant/office.md)",
+	settingsSkillName:   "Persona's own Settings v2 guide",
 	viewsGuideName:      "Persona's own rich-view construction guide (docs/assistant/assistant-views.md)",
 }
 
@@ -130,6 +131,7 @@ const (
 	// Codex can discover both native skill roots. One canonical file keeps a single catalog entry.
 	runtimeGuideLink        = "../../.claude/skills/" + workGuideName
 	workGuideName           = "persona-work"
+	settingsSkillName       = "persona-settings"
 	viewsGuideName          = "persona-views"
 	viewsGuideOwnershipFile = ".persona-managed"
 	viewsGuideOwnershipLink = ".persona-views-managed"
@@ -159,12 +161,14 @@ type Skill struct {
 	Source      string `json:"source"` // user | builtin | plugin
 }
 
-// builtinNames lists the built-in skills.
-func builtinNames() []string {
+// builtinNames lists the names shared by the legacy skill inventory and plugin rules.
+func builtinNames() []string { return embeddedBuiltinNames(false) }
+
+func embeddedBuiltinNames(includeSettings bool) []string {
 	var out []string
 	entries, _ := fs.ReadDir(builtin, ".")
 	for _, e := range entries {
-		if e.IsDir() {
+		if e.IsDir() && (includeSettings || e.Name() != settingsSkillName) {
 			out = append(out, e.Name())
 		}
 	}
@@ -276,10 +280,15 @@ func migrate(dir, user string, logf func(string, ...any)) {
 	_ = os.Remove(filepath.Join(dir, legacyStamp))
 }
 
-// builtinVersion identifies the built-in skills (a hash of every file).
-func builtinVersion() string {
+// builtinVersion identifies the legacy inventory used for Agents and assistants without the settings guide.
+func builtinVersion() string { return embeddedBuiltinVersion(false) }
+
+func embeddedBuiltinVersion(includeSettings bool) string {
 	h := sha256.New()
 	_ = fs.WalkDir(builtin, ".", func(p string, d fs.DirEntry, err error) error {
+		if p == settingsSkillName && !includeSettings {
+			return fs.SkipDir
+		}
 		if err == nil && !d.IsDir() {
 			b, _ := fs.ReadFile(builtin, p)
 			h.Write([]byte(p))
@@ -391,6 +400,9 @@ func ownsWorkGuide(dir string, stamp []byte) bool {
 	err = fs.WalkDir(builtin, ".", func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			return err
+		}
+		if path == settingsSkillName {
+			return fs.SkipDir // stamps that predate the per-guide digest did not include the settings guide
 		}
 		if path == workGuideName {
 			src := os.DirFS(dir)

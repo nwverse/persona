@@ -138,10 +138,48 @@ func TestNoStampNoMove(t *testing.T) {
 
 // A built-in skill is one Persona may redistribute: anything else goes in the user's space.
 func TestBuiltinsAreRedistributable(t *testing.T) {
-	for _, n := range builtinNames() {
+	for _, n := range embeddedBuiltinNames(true) {
 		if Redistributable[n] == "" {
 			t.Errorf("built-in skill %s is not registered as redistributable (embed.go)", n)
 		}
+	}
+}
+
+func TestSettingsSkillRouting(t *testing.T) {
+	guide, err := fs.Sub(builtin, settingsSkillName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := fs.ReadFile(guide, "SKILL.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := len(strings.Split(strings.TrimSuffix(string(body), "\n"), "\n")); n > 35 || len(body) > 1536 {
+		t.Errorf("settings router has %d lines and %d bytes, want at most 35 lines and 1536 bytes", n, len(body))
+	}
+	header, err := readHeader(strings.NewReader(string(body)))
+	if err != nil || HeaderValue(header, "name") != settingsSkillName || description(header) == "" {
+		t.Fatalf("invalid settings skill frontmatter: %q (%v)", header, err)
+	}
+	var links []string
+	for _, match := range regexp.MustCompile(`\]\(([^)]*)\)`).FindAllStringSubmatch(string(body), -1) {
+		link := match[1]
+		if !fs.ValidPath(link) {
+			t.Errorf("invalid relative link %q", link)
+			continue
+		}
+		if st, err := fs.Stat(guide, link); err != nil || !st.Mode().IsRegular() {
+			t.Errorf("linked reference is not a file: %q (%v)", link, err)
+		}
+		links = append(links, link)
+	}
+	want := []string{
+		"references/preferences.md", "references/intelligence.md", "references/capabilities.md", "references/system.md",
+		"references/multi-assistant-and-device.md",
+	}
+	refs, err := fs.ReadDir(guide, "references")
+	if err != nil || len(refs) != len(want) || !slices.Equal(links, want) {
+		t.Fatalf("router links %v with %d references present (%v), want %v", links, len(refs), err, want)
 	}
 }
 
