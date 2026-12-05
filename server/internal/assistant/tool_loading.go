@@ -75,14 +75,17 @@ func (s *Service) SaveToolFoldingSensitive(ctx context.Context, mode string) err
 	return s.saveToolSetting(ctx, func(v *Settings) error { v.ToolFoldingSensitive = mode; return nil })
 }
 func (s *Service) NotifyMCPChanges() { s.mcpChanges.Notify() }
-func adaptSettingsChange(ch *settings.Change, err error) (*ownChange, error) {
-	if err != nil || ch == nil {
+
+// adaptSettingsChange wraps the settings-subpackage tuple into the root approval change. A nil cardText means a
+// no-op summary change.
+func adaptSettingsChange(summary string, cardText func(i18n.Lang) string, apply func(context.Context) (string, error), err error) (*ownChange, error) {
+	if err != nil {
 		return nil, err
 	}
-	if ch.CardText == nil {
-		return &ownChange{summary: ch.Summary}, nil
+	if cardText == nil {
+		return &ownChange{summary: summary}, nil
 	}
-	return &ownChange{cardText: ch.CardText, apply: ch.Apply}, nil
+	return &ownChange{cardText: cardText, apply: apply}, nil
 }
 func (s *Service) setToolFolding(ctx context.Context, v json.RawMessage) (*ownChange, error) {
 	return adaptSettingsChange(settings.SetToolFolding(ctx, v, s))
