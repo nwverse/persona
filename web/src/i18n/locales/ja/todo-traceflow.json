@@ -5,8 +5,6 @@
   "outcomes_column": "後続と関連項目",
   "empty": "関連する作業はまだありません。",
   "loading": "関連する作業を読み込み中…",
-  "load_failed": "関連する作業を読み込めませんでした。{error}",
-  "retry": "再試行",
   "view_label": "トレース表示",
   "layers_view": "レイヤー",
   "flowchart_view": "フローチャート",

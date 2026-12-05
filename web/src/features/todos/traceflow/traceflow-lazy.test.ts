@@ -5,14 +5,12 @@ import { describe, expect, it } from "vitest";
 const read = (file: string) => readFileSync(new URL(file, import.meta.url), "utf8");
 
 const FILES = [
-  "./TodoTraceFlowLoader.tsx",
   "./TodoTraceFlowSection.tsx",
   "./TraceFlowGraph.tsx",
   "./TraceFlowMermaid.tsx",
   "./traceflow-mermaid.ts",
   "./traceflow-model.ts",
   "./traceflow-labels.ts",
-  "./journey-graph-loader.ts",
 ];
 
 describe("trace-flow lazy imports", () => {
@@ -32,8 +30,8 @@ describe("trace-flow lazy imports", () => {
     expect(read("../../../lib/mermaid.ts")).toContain('import("mermaid")');
   });
 
-  it("keeps graph data access out of the fetch-free VisualCanvas content component", () => {
+  it("keeps data access in T1 and passes its fetched graph directly to the fetch-free content component", () => {
     expect(read("./TodoTraceFlowSection.tsx")).not.toContain("loadJourneyGraph");
-    expect(read("./TodoTraceFlowLoader.tsx")).toContain('from "./journey-graph-loader"');
+    expect(read("../journey/TodoJourneyView.tsx")).toContain("graph={state.data.graph}");
   });
 });

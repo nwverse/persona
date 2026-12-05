@@ -46,11 +46,11 @@ export function normalizeTraceFlowValue(value: string): string {
   return value.trim().toLowerCase().replace(/[\s-]+/g, "_");
 }
 
-export function traceFlowStatusKind(status: string): TraceFlowStatusKind {
-  return STATUS_BY_ALIAS.get(normalizeTraceFlowValue(status)) ?? "unknown";
+export function traceFlowStatusKind(status?: string): TraceFlowStatusKind {
+  return STATUS_BY_ALIAS.get(normalizeTraceFlowValue(status ?? "")) ?? "unknown";
 }
 
-export function traceFlowStatusTone(status: string): TraceFlowStatusTone {
+export function traceFlowStatusTone(status?: string): TraceFlowStatusTone {
   switch (traceFlowStatusKind(status)) {
     case "done":
     case "merged":

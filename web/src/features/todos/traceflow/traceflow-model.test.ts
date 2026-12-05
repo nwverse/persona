@@ -94,6 +94,7 @@ describe("status presentation", () => {
     expect(traceFlowStatusKind("needs_user")).toBe("needs_you");
     expect(traceFlowStatusKind("completed")).toBe("done");
     expect(traceFlowStatusKind("something-new")).toBe("unknown");
+    expect(traceFlowStatusKind(undefined)).toBe("unknown");
     expect(traceFlowStatusTone("blocked")).toBe("danger");
     expect(traceFlowStatusTone("merged")).toBe("positive");
     expect(traceFlowStatusTone("cancelled")).toBe("neutral");

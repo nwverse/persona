@@ -3,6 +3,8 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { beforeAll, afterEach, describe, expect, it, vi } from "vitest";
 import { initI18n } from "../../../i18n";
+import { TodoTraceFlowSection } from "../traceflow";
+import { richTraceFlowGraph } from "../traceflow/traceflow-fixtures";
 import { TodoJourneySummary, focusJourneyTarget } from "./TodoJourneySummary";
 import { TodoJourneyTimeline } from "./TodoJourneyTimeline";
 import { VisualCanvas } from "./VisualCanvas";
@@ -81,8 +83,34 @@ describe("todo journey components", () => {
     expect(document.querySelector("[role='dialog']")).toBeTruthy();
   });
 
-  it("suppresses a created-only personal canvas but keeps a work-goal canvas", async () => {
-    const minimal = await render(<VisualCanvas journey={journeyFixture()} personal />);
+  it("switches between timeline and relationship content inside the same canvas", async () => {
+    const journey = journeyFixture({ graph: richTraceFlowGraph("todo-1") });
+    const view = await render(
+      <VisualCanvas journey={journey} personal={false}>
+        <TodoTraceFlowSection graph={journey.graph} todoId={journey.todo_id} />
+      </VisualCanvas>,
+    );
+    const canvas = view.querySelector("[data-testid='todo-visual-canvas']")!;
+    expect(canvas.getAttribute("data-mode")).toBe("facts");
+    expect(view.querySelector("[data-testid='todo-traceflow-graph']")).toBeNull();
+
+    await click(view.querySelector("[data-testid='todo-visual-canvas-mode-relationships']"));
+    expect(view.querySelector("[data-testid='todo-visual-canvas']")).toBe(canvas);
+    expect(canvas.getAttribute("data-mode")).toBe("relationships");
+    expect(view.querySelector("[data-testid='todo-traceflow-graph']")).not.toBeNull();
+    expect(view.querySelector("[data-node-id='todo-1']")?.getAttribute("data-current")).toBe("true");
+
+    await click(view.querySelector("[data-testid='todo-visual-canvas-mode-facts']"));
+    expect(canvas.getAttribute("data-mode")).toBe("facts");
+    expect(view.querySelector("[data-testid='todo-traceflow-graph']")).toBeNull();
+  });
+
+  it("suppresses a created-only personal canvas even with relationship content, but keeps a work-goal canvas", async () => {
+    const minimal = await render(
+      <VisualCanvas journey={journeyFixture()} personal>
+        <div data-testid="relationship-content" />
+      </VisualCanvas>,
+    );
     expect(minimal.querySelector("[data-testid='todo-visual-canvas']")).toBeNull();
     await act(async () => root!.render(<VisualCanvas journey={journeyFixture()} personal={false} />));
     expect(minimal.querySelector("[data-testid='todo-visual-canvas']")).toBeTruthy();

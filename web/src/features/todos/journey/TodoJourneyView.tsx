@@ -2,13 +2,14 @@ import { useEffect, useRef, useState } from "react";
 import { t } from "../../../i18n";
 import { errorText } from "../../../lib/api";
 import { Button, Spinner } from "../../../ui/atoms";
+import { TodoTraceFlowSection } from "../traceflow";
 import { fetchTodoJourney, type TodoJourney } from "./journey-client";
 import { TodoJourneySummary } from "./TodoJourneySummary";
 import { VisualCanvas } from "./VisualCanvas";
 
 type State = { data: TodoJourney | null; loading: boolean; error: string; unsupported: boolean };
 
-/** One lazy fetch feeds both the authority-area strip and the visual canvas. */
+/** One lazy fetch feeds the authority-area strip, factual timeline and relationship graph. */
 export function TodoJourneyView({ todoId, manager, updatedAt, personal }: { todoId: string; manager?: string; updatedAt?: string; personal: boolean }) {
   const [state, setState] = useState<State>({ data: null, loading: true, error: "", unsupported: false });
   const [retry, setRetry] = useState(0);
@@ -50,7 +51,9 @@ export function TodoJourneyView({ todoId, manager, updatedAt, personal }: { todo
   return (
     <>
       <TodoJourneySummary journey={state.data} />
-      <VisualCanvas journey={state.data} personal={personal} />
+      <VisualCanvas journey={state.data} personal={personal}>
+        <TodoTraceFlowSection graph={state.data.graph} todoId={state.data.todo_id} />
+      </VisualCanvas>
       {state.error && <p role="status" className="mt-1 text-submeta text-ink-3">{t("todo-journey.refresh_failed", { error: state.error })}</p>}
     </>
   );

@@ -1,6 +1,6 @@
 import { t } from "../../../i18n";
 import { safeWebURL } from "../../../lib/format";
-import { href, onLinkClick, type Route } from "../../../lib/router";
+import { href, onLinkClick, routeAt, type Route } from "../../../lib/router";
 import { cx } from "../../../ui/atoms";
 import { Icon } from "../../../ui/icons";
 import { traceFlowKindLabel, traceFlowNodeLabel, traceFlowRelationLabel, traceFlowStatusLabel } from "./traceflow-labels";
@@ -28,10 +28,12 @@ function TraceFlowNode({ item, column }: { item: TraceFlowPresentationNode; colu
   const isTodo = node.kind.trim().toLowerCase() === "todo";
   const route: Route | null = isTodo ? { name: "todos", id: node.id } : null;
   const deepLink = route ? undefined : safeDeepLink(node.deep_link);
+  const deepLinkRoute = deepLink?.startsWith("/") ? routeAt(deepLink) : null;
+  const clickableDeepLink = deepLink && (!deepLink.startsWith("/") || deepLinkRoute !== null) ? deepLink : undefined;
   const classes = cx(
     "block min-h-11 min-w-0 rounded-control border px-2.5 py-2 text-left transition-colors focus-visible:outline-2 focus-visible:outline-accent",
     current ? "border-accent bg-accent-tint/40 ring-1 ring-accent/40" : "border-line bg-surface",
-    (route || deepLink) && "hover:bg-hover",
+    (route || clickableDeepLink) && "hover:bg-hover",
   );
   const content = (
     <>
@@ -40,7 +42,9 @@ function TraceFlowNode({ item, column }: { item: TraceFlowPresentationNode; colu
         <span className={cx("min-w-0 flex-1 truncate text-meta", current ? "font-semibold text-ink" : "font-medium text-ink")} title={label}>
           {label}
         </span>
-        {!route && deepLink && <Icon name="external" size={11} stroke={2} className="shrink-0 text-ink-3" />}
+        {clickableDeepLink && (
+          <Icon name={deepLinkRoute ? "chevronRight" : "external"} size={11} stroke={2} className="shrink-0 text-ink-3" />
+        )}
       </span>
       <span className="mt-1.5 flex min-w-0 items-center gap-1.5 pl-4">
         <span className="shrink-0 rounded-chip bg-field px-1.5 py-0.5 text-submeta whitespace-nowrap text-ink-2">
@@ -74,12 +78,13 @@ function TraceFlowNode({ item, column }: { item: TraceFlowPresentationNode; colu
       </a>
     );
   }
-  if (deepLink) {
+  if (clickableDeepLink) {
     return (
       <a
-        href={deepLink}
-        target="_blank"
-        rel="noreferrer noopener"
+        href={clickableDeepLink}
+        target={deepLinkRoute ? undefined : "_blank"}
+        rel={deepLinkRoute ? undefined : "noreferrer noopener"}
+        onClick={deepLinkRoute ? (event) => onLinkClick(event, deepLinkRoute) : undefined}
         data-testid="todo-traceflow-node"
         data-node-id={node.id}
         data-column={column}

@@ -1,7 +1,7 @@
 import type { TodoJourneyGraph } from "./traceflow-types";
 
-/** Rich local data until PR-T1's client replaces loadJourneyGraph. Every call returns fresh objects. */
-export function richTraceFlowGraph(todoId: string, truncated = false): TodoJourneyGraph {
+/** Test-only rich data. Production receives the real T1 journey graph through TodoTraceFlowSection props. */
+export function richTraceFlowGraph(todoId: string, truncated = false): Required<TodoJourneyGraph> {
   const id = (part: string) => `${todoId}:${part}`;
   return {
     nodes: [
@@ -29,7 +29,7 @@ export function richTraceFlowGraph(todoId: string, truncated = false): TodoJourn
   };
 }
 
-export function singleTraceFlowGraph(todoId: string): TodoJourneyGraph {
+export function singleTraceFlowGraph(todoId: string): Required<TodoJourneyGraph> {
   return {
     nodes: [{ id: todoId, kind: "todo", label: "A standalone to-do", status: "open" }],
     edges: [],
@@ -37,10 +37,10 @@ export function singleTraceFlowGraph(todoId: string): TodoJourneyGraph {
   };
 }
 
-export function emptyTraceFlowGraph(): TodoJourneyGraph {
+export function emptyTraceFlowGraph(): Required<TodoJourneyGraph> {
   return { nodes: [], edges: [], truncated: false };
 }
 
-export function truncatedTraceFlowGraph(todoId: string): TodoJourneyGraph {
+export function truncatedTraceFlowGraph(todoId: string): Required<TodoJourneyGraph> {
   return richTraceFlowGraph(todoId, true);
 }

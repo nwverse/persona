@@ -6,7 +6,7 @@ export interface TodoJourneyNode {
   id: string;
   kind: string;
   label: string;
-  status: string;
+  status?: string;
   deep_link?: string;
 }
 

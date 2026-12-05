@@ -14,6 +14,7 @@ let host: HTMLDivElement;
 let root: Root;
 
 beforeEach(async () => {
+  window.history.replaceState(null, "", "/");
   await initI18n("en");
   host = document.createElement("div");
   document.body.append(host);
@@ -24,6 +25,7 @@ afterEach(async () => {
   await act(async () => root.unmount());
   host.remove();
   document.body.innerHTML = "";
+  window.history.replaceState(null, "", "/");
 });
 
 async function render(graph: TodoJourneyGraph, todoId = "todo-current") {
@@ -53,7 +55,12 @@ describe("TraceFlowGraph render smoke", () => {
     expect(pr.getAttribute("href")).toBe("https://example.com/pull/42");
     expect(pr.getAttribute("target")).toBe("_blank");
     expect(pr.getAttribute("rel")).toContain("noopener");
-    expect(host.querySelector<HTMLAnchorElement>('[data-node-id="todo-current:session"]')?.getAttribute("href")).toBe("/s/demo/launch-planning");
+    const session = host.querySelector<HTMLAnchorElement>('[data-node-id="todo-current:session"]')!;
+    expect(session.getAttribute("href")).toBe("/s/demo/launch-planning");
+    expect(session.getAttribute("target")).toBeNull();
+    expect(session.getAttribute("rel")).toBeNull();
+    await act(async () => session.dispatchEvent(new MouseEvent("click", { bubbles: true, button: 0 })));
+    expect(window.location.pathname).toBe("/s/demo/launch-planning");
   });
 
   it("shows the truncation affordance without fabricating a count", async () => {

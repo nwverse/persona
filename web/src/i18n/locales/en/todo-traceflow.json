@@ -5,8 +5,6 @@
   "outcomes_column": "Next work & links",
   "empty": "No linked work yet.",
   "loading": "Loading linked work…",
-  "load_failed": "Couldn’t load linked work. {error}",
-  "retry": "Try again",
   "view_label": "Trace view",
   "layers_view": "Layers",
   "flowchart_view": "Flowchart",

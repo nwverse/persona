@@ -5,8 +5,6 @@
   "outcomes_column": "后续与关联",
   "empty": "还没有关联的工作。",
   "loading": "正在加载关联工作…",
-  "load_failed": "无法加载关联工作。{error}",
-  "retry": "重试",
   "view_label": "溯源视图",
   "layers_view": "分层",
   "flowchart_view": "流程图",

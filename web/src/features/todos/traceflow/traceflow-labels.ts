@@ -38,7 +38,7 @@ export function traceFlowRelationLabel(relation: string): string {
   }
 }
 
-export function traceFlowStatusLabel(status: string): string {
+export function traceFlowStatusLabel(status?: string): string {
   const kind: TraceFlowStatusKind = traceFlowStatusKind(status);
   switch (kind) {
     case "open":
