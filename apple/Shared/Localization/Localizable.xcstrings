@@ -71,6 +71,42 @@
         }
       }
     },
+    "%lld more images, tap to view": {
+      "comment": "VoiceOver label of the ninth picture of a message with more than nine (#23286): it shows +N and opens the viewer there.",
+      "localizations": {
+        "en": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld more image, tap to view"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld more images, tap to view"
+                }
+              }
+            }
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ほか%lld枚の画像、タップして表示"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "还有 %lld 张图片，点按查看"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
     "After each finished Agent reply, a card lists the files it changed, with Review. Syncs across your devices.": {
       "comment": "Settings › Agent: footer of the Changed files switch",
       "extractionState": "manual",
@@ -2297,6 +2333,29 @@
           "stringUnit": {
             "state": "translated",
             "value": "关闭「%@」？"
+          }
+        }
+      }
+    },
+    "clipboard [Inline Paste]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "clipboard"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "クリップボード"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "剪贴板内容"
           }
         }
       }
@@ -243814,6 +243873,29 @@
       },
       "extractionState": "manual"
     },
+    "image [Inline Paste]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "image"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "画像"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "图片"
+          }
+        }
+      }
+    },
     "images": {
       "localizations": {
         "en": {
@@ -270190,6 +270272,150 @@
           "stringUnit": {
             "state": "translated",
             "value": "结构化条目及其密钥将按已保存状态原样保留。如需管理单个条目，请前往该扩展的专属设置页。"
+          }
+        }
+      }
+    },
+    "%@ only": {
+      "comment": "Extension client-platform badge when only one platform is supported",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ only"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ のみ"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仅支持%@"
+          }
+        }
+      }
+    },
+    "Android": {
+      "comment": "Extension client platform name: Android",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Android"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Android"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Android"
+          }
+        }
+      }
+    },
+    "Mac": {
+      "comment": "Extension client platform name: Mac",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mac"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mac"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mac"
+          }
+        }
+      }
+    },
+    "Open the extension’s pages on a supported device. You can still manage it here.": {
+      "comment": "Extension detail notice when the extension does not declare support for this device platform",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Open the extension’s pages on a supported device. You can still manage it here."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "拡張機能のページは対応端末で開いてください。拡張機能の管理はここから行えます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请在支持的设备上打开扩展页面。你仍可在此管理扩展。"
+          }
+        }
+      }
+    },
+    "Web": {
+      "comment": "Extension client platform name: Web",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Web"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Web"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "网页端"
+          }
+        }
+      }
+    },
+    "iPhone and iPad": {
+      "comment": "Extension client platform name: iOS",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "iPhone and iPad"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "iPhone と iPad"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "iPhone 和 iPad"
           }
         }
       }
