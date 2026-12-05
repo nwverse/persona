@@ -1229,6 +1229,10 @@ where something needs you.
   the time on the first and the state word and the summary on the second, which makes the row about 56 px. Why a tint and not a solid
   fill: six solid marks down a list read as six warnings, which a record that went fine is not. The owner approved this design in the
   Persona main chat on 2026-12-06.
+- **On the iPhone (#23228)**: the same rows in an inset grouped list, about 60 pt, the state word in its tile's color. Tapping a row
+  opens its details in a sheet (the exact time, where it came from, its whole text, a button to its conversation, to-do or link); the
+  long press shows the exact time and opens the same place. VoiceOver reads the title, the line under it and the exact time. The
+  iPhone's own marking code went with Mark handled / Reopen; the hub's state and its `POST …/ack` are unchanged.
 - **Filters**: one "All ⌄" menu at the end of the filter row (#23839), whose trigger says the kind on show: All ·
   Notifications · Decisions · Cards · Scheduled tasks, the same words as iPhone's (#23025).
 - **A card says what it is about (#23839)**: a permission card's row and its details say the action in the owner's words -- "Add an
@@ -1246,6 +1250,10 @@ where something needs you.
   the two ways out of the list; the row itself no longer jumps away (iPhone opens its drawer the same way, #23228). History has no handled / unhandled state of its own (the D8 decision): the Unhandled ·
   Handled · All filter, the Handled word and Mark handled / Reopen are gone from it, and nothing on the page counts. The hub keeps
   recording its own handled state for the records it already has (`docs/assistant/assistant.md`); stored records are not migrated.
+- **The keyboard walks the list (#23907)**: the arrow keys move between rows in the order the list draws them, across the
+  day headings and into a merged scheduled task's runs once they are open; neither end wraps. Enter opens the record
+  (a row is a button) and Esc closes its details and puts focus back on the row, so the arrows carry on from there. An
+  open menu or the phone's sheet takes Esc first, through the shared escape stack.
 - **Ways in**: the switch; web `/inbox?view=history` (`&focus=<id>` lands on a record), `/notifications` and `/notifications/<id>`, the
   Overview's and Scheduled Tasks' "Notification history" links, and ⌘K "Notifications", in the app's language (**Inbox › History**); iPhone a link
   to any of those addresses (`HubPage.inboxHistory`, not yet in `spec/fixtures/deep-links`: Android follows in its own issue). A push
