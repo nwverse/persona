@@ -126,9 +126,10 @@ final class ConversationOrderUITests: XCTestCase {
 
     // MARK: Tests
 
-    /// Recent follows the hub's order; a row pressed, held (its menu opens) and dragged two rows down lands there, the
-    /// whole order is saved (every chat this device lists, the scheduled tasks' too), and the drawer stays out: the
-    /// release opened nothing.
+    /// Recent follows the hub's order; a row pressed, held and dragged two rows down lands there, the whole order is
+    /// saved (every chat this device lists, the scheduled tasks' too), and the drawer stays out: the release opened
+    /// nothing. The finger moves on as the row lifts (0.7 s), the way a press and drag goes; a finger that waits for
+    /// the menu to finish opening is `testShots`' (its recording shows the menu give way to the drag).
     @MainActor func testRecentFollowsTheOrderAndAHeldRowMoves() throws {
         let names = try titles()
         launch()
@@ -138,7 +139,7 @@ final class ConversationOrderUITests: XCTestCase {
         XCTAssertGreaterThanOrEqual(shown.count, 4)
         let from = shown[0].coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
         let to = shown[2].coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.8))
-        from.press(forDuration: 1.0, thenDragTo: to, withVelocity: .slow, thenHoldForDuration: 0.8)
+        from.press(forDuration: 0.7, thenDragTo: to, withVelocity: .slow, thenHoldForDuration: 0.8)
         let end = Date().addingTimeInterval(10)
         var saved = try savedOrder()
         while saved.first == Chat.spanish && Date() < end {
@@ -152,8 +153,7 @@ final class ConversationOrderUITests: XCTestCase {
         XCTAssertTrue(rows.firstMatch.isHittable, "the release opened a conversation: the drawer went away")
     }
 
-    /// All Chats lists by the same order, and a row held there moves the same way, its menu open first (a hold of 1.2 s
-    /// opens it), without opening the conversation.
+    /// All Chats lists by the same order, and a row held there moves the same way, without opening the conversation.
     @MainActor func testAllChatsFollowsTheOrderAndAHeldRowMoves() throws {
         launch()
         openSidebar().tap() // scrolled into view first: under Recent's five rows it is below the fold
@@ -165,7 +165,7 @@ final class ConversationOrderUITests: XCTestCase {
         let names = try titles()
         XCTAssertTrue(shown[0].label.hasPrefix(names[Chat.spanish] ?? "?"), "All Chats does not start with the order's first chat")
         shown[0].coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
-            .press(forDuration: 1.2, thenDragTo: shown[2].coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.8)),
+            .press(forDuration: 0.7, thenDragTo: shown[2].coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.8)),
                    withVelocity: .slow, thenHoldForDuration: 0.8)
         let end = Date().addingTimeInterval(10)
         var saved = try savedOrder()
