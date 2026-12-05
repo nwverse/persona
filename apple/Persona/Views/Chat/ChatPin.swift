@@ -44,6 +44,15 @@ import SwiftUI
 
     /// The coordinate space of the list's content: a place in it does not change when the list scrolls.
     nonisolated static let space = "chatContent"
+    #if os(iOS)
+    private weak var contentProbe: Finder.Probe?
+
+    /// Convert the clipped viewport once for all drawn rows, through the list's existing flipped content probe.
+    func contentViewport(_ viewport: CGRect, for layout: ChatQuestionReadLayout) -> CGRect? {
+        guard let probe = contentProbe, probe.questionLayout === layout, let window = probe.window else { return nil }
+        return probe.convert(viewport, from: window)
+    }
+    #endif
     /// How long a tapped header is held at most.
     nonisolated static let holdTime: Double = 1.5
 
@@ -538,18 +547,27 @@ import SwiftUI
     /// Sits in the list's content and hands the scroll view around it to the pin.
     struct Finder: UIViewRepresentable {
         let pin: ChatPin
+        let questionLayout: ChatQuestionReadLayout?
 
         func makeUIView(context: Context) -> Probe {
             let v = Probe()
-            v.pin = pin
+            updateUIView(v, context: context)
             v.isUserInteractionEnabled = false
             return v
         }
 
-        func updateUIView(_ v: Probe, context: Context) { v.pin = pin }
+        func updateUIView(_ v: Probe, context: Context) {
+            v.pin = pin
+            #if os(iOS)
+            v.questionLayout = questionLayout
+            #endif
+        }
 
         final class Probe: UIView {
             weak var pin: ChatPin?
+            #if os(iOS)
+            weak var questionLayout: ChatQuestionReadLayout?
+            #endif
 
             override func didMoveToWindow() {
                 super.didMoveToWindow()
@@ -558,7 +576,12 @@ import SwiftUI
                 guard window != nil else { return }
                 var v = superview
                 while let s = v, !(s is UIScrollView) { v = s.superview }
-                if let list = v as? UIScrollView { pin?.list = list }
+                if let list = v as? UIScrollView {
+                    pin?.list = list
+                    #if os(iOS)
+                    pin?.contentProbe = self
+                    #endif
+                }
             }
         }
     }
