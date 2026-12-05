@@ -2025,12 +2025,13 @@ reads are scoped to `keep: "contacts"` and are answered `not_handed` by the host
 Persona is on and Inbox visibility does not block `imessage`; `connector.list` needs no keep mode
 and every other call is `permission_denied`.
 
-The upgrade is deliberately not offered while the built-in is still reading manager.json's
-`imessage.machine` with no Mac in its own extension configuration (`imessageStaysBuiltin`): the
-package carries only the extension's `machines` field and could not carry that manager.json Mac.
-Once the Mac has moved into the extension settings (the one-time migration, or the owner picking
-it), the catalog offers the package and the manager.json fallback no longer applies to the
-installed row.
+The upgrade is deliberately not offered whenever the built-in's effective reader Mac still comes from manager.json's
+`imessage.machine` (`imessageStaysBuiltin`, derived from the same resolution as `imessageMachine`): that is when the
+built-in row has no picked Mac, or when the row is switched off even though a Mac is saved (the row's own Mac is used
+only while the row is enabled). The package carries only the extension's `machines` configuration and inherits the
+row's enabled switch, so it has no manager.json fallback and a hand-off in that state would drop the Messages reader.
+Once the row is enabled with a picked Mac (the one-time migration, or the owner picking it), the catalog offers the
+package and the manager.json fallback no longer applies to the installed row.
 
 ### Command-line programs (tools)
 

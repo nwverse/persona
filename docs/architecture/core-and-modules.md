@@ -631,10 +631,13 @@ follows the flag). A package never names the module it claims.
   declares no other property. The built-in `voice` registers only in its form's shape (hub.json's takeover keeps its
   id and upstreams), and is not offered while it has what the package cannot take: a quota gateway's upstream, or a
   computer to archive calls on (`archive_machine`; the package's first version writes no archive, so such a hub keeps
-  the built-in). The iMessage hand-off is likewise withheld while the built-in still reads manager.json's
-  `imessage.machine` with no Mac in its own configuration (`imessageStaysBuiltin`), because the package's `machines`
-  field could not carry that Mac; once the row has a picked Mac the same row, Mac, enabled switch, `installed_at`,
-  `imessage.ai` and the migration marker carry over, and rollback returns to the built-in with the same config.
+  the built-in). The iMessage hand-off is likewise withheld whenever the built-in's effective reader Mac still comes
+  from manager.json's `imessage.machine` (`imessageStaysBuiltin`, derived from the same resolution as
+  `imessageMachine`): the row has no picked Mac, or the row is switched off even though a Mac is saved (the row's own
+  Mac is used only while it is enabled). The package carries only the extension's `machines` config and inherits the
+  row's enabled switch, so it has no manager.json fallback and could drop that reader. Once the row is enabled with a
+  picked Mac the same row, Mac, enabled switch, `installed_at`, `imessage.ai` and the migration marker carry over, and
+  rollback returns to the built-in with the same config.
 - **Rollback across builds**: a package rolled back to its first version on a build without the built-in has no
   built-in to name as its previous version. On a build with the built-in again, rollback still returns to it
   (`Registry.Rollback`), with the owner's settings, switches and secrets. On a build without it, rolling back to the
