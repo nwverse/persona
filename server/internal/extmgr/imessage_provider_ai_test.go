@@ -27,7 +27,6 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -1678,17 +1677,50 @@ func TestIMessageProviderLockFreeGateAtomic(t *testing.T) {
 	assertIMessageLockFreeReaderBodies(t)
 }
 
+// imessageProviderSourcePath locates imessage_provider.go for the structural reader check. `go test` runs the
+// test binary with the package directory as its working directory, so the sibling source is reached by its base
+// name. The path must not come from runtime.Caller: under the repository's required -trimpath runner it returns the
+// module import path (github.com/nwverse/persona/server/internal/extmgr/...), which is not a path on disk and made
+// this guard fail with "no such file or directory" in check-fast (#23067). The ancestor walk keeps the check
+// working when a compiled test binary is launched from the server module or the repository root.
+func imessageProviderSourcePath(t *testing.T) string {
+	t.Helper()
+	const name = "imessage_provider.go"
+	if _, err := os.Stat(name); err == nil {
+		return name
+	}
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("get working directory: %v", err)
+	}
+	dir := wd
+	for {
+		for _, candidate := range []string{
+			filepath.Join(dir, name),
+			filepath.Join(dir, "internal", "extmgr", name),
+			filepath.Join(dir, "server", "internal", "extmgr", name),
+		} {
+			if _, err := os.Stat(candidate); err == nil {
+				return candidate
+			}
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			break
+		}
+		dir = parent
+	}
+	t.Fatalf("locate %s from working directory %q", name, wd)
+	return ""
+}
+
 // assertIMessageLockFreeReaderBodies parses imessage_provider.go next to this test and asserts the three lock-free
 // Messages readers contain no call that acquires the connector Registry lock or the lock-taking visibility reader.
-// It is a regression guard for the PR #23067 Round-4 blocking finding; the property is architectural (the readers
-// run on RPC goroutines and must not join the Registry RWMutex / lock-order chain).
+// It is a regression guard for the PR #23067 blocking findings; the property is architectural (the readers run on
+// RPC goroutines and must not join the Registry RWMutex / lock-order chain).
 func assertIMessageLockFreeReaderBodies(t *testing.T) {
 	t.Helper()
-	_, testFile, _, ok := runtime.Caller(0)
-	if !ok {
-		t.Fatal("runtime.Caller(0) failed")
-	}
-	src, err := os.ReadFile(filepath.Join(filepath.Dir(testFile), "imessage_provider.go"))
+	src, err := os.ReadFile(imessageProviderSourcePath(t))
 	if err != nil {
 		t.Fatalf("read imessage_provider.go: %v", err)
 	}
