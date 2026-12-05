@@ -165,6 +165,7 @@ openRecapsFresh
 openRecording
 openReportRecord
 openRescheduleTitled
+openResourcesSection
 openSSHTunnel
 openScreenDemo
 openScreenFresh

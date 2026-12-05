@@ -162,6 +162,9 @@ enum SettingsCatalog {
                   aliases: String(localized: "settings.search.meetings"), shown: .hubModule("recording")),
             .init(id: "layout", title: String(localized: "Agents List Layout"), symbol: Theme.Icon.listView, group: .device, page: .layout,
                   aliases: String(localized: "settings.search.layout")),
+            .init(id: "sidebarPages", title: String(localized: "Sidebar Pages", defaultValue: "Sidebar Pages", comment: "Settings search title for sidebar page arrangement"), symbol: Theme.Icon.sidebar, group: .device, page: .sidebarPages,
+                  aliases: String(localized: "settings.search.sidebar_pages", defaultValue: "sidebar navigation order visibility pages", comment: "Settings search aliases for Sidebar Pages"),
+                  shown: .pairedHub),
             .init(id: "health", title: String(localized: "Health"), symbol: Theme.Icon.health, group: .device, page: .health,
                   aliases: String(localized: "settings.search.health"), shown: .hubModule("health")),
             .init(id: "phoneData", title: ConnectorText.device, symbol: Theme.Icon.thisDevice, group: .device, page: .phoneData,
@@ -172,7 +175,7 @@ enum SettingsCatalog {
                               page: .alarms, aliases: String(localized: "settings.search.alarms")))
         }
         #endif
-        rows.append(.init(id: "computers", title: String(localized: "Machines"), symbol: Theme.Icon.machines, group: .assistant, page: .computers,
+        rows.append(.init(id: "computers", title: String(localized: "Resources"), symbol: Theme.Icon.machines, group: .assistant, page: .computers,
                           aliases: String(localized: "settings.search.computers"), row: "settings-machines"))
         return rows
     }()
