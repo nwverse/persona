@@ -1,9 +1,10 @@
 // Package foldadapt applies toolfold decisions to the assistant root package's proto.Tool lists. It is the
 // proto-aware edge of the pure, standard-library toolfold decision library: toolfold never imports proto, while
 // this package maps ordered tool names and per-tool sizes and writes the DeferLoading/WorkGuideTool marks onto a
-// copy of the node's list. ST1 of the unified MCP tool folding design (#23568).
+// copy of the node's list. It computes only from its arguments, so it is a library layer (it may import the
+// contract/proto wire types and the toolfold library). ST1 of the unified MCP tool folding design (#23568).
 //
-//persona:layer application
+//persona:layer library
 package foldadapt
 
 import (

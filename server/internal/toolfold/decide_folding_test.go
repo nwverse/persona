@@ -91,7 +91,9 @@ func TestDecideFoldingAgentScenes(t *testing.T) {
 			names := namesWithExtras(core, "todo_repositories_get", "todo_repositories_set",
 				"todo_repository_links_add", "todo_repository_links_set", "agent_read", "agents_list",
 				"report_to_supervisor", "task_plan", "task_review", "inbox_move", "computer_run")
-			in := NewInput(scene, names, WithFolding(true), WithSizes(sizesMap(names, 1500)))
+			// 3000 bytes/name makes even the duplicated AgentLeader fixture (17 entries) total 51 KiB, explicitly
+			// over the re-baselined AgentLeaderCoreBudget (28 KiB), so the fold engages for both scenes.
+			in := NewInput(scene, names, WithFolding(true), WithSizes(sizesMap(names, 3000)))
 			plan := Decide(in)
 			if !plan.Fold() {
 				t.Fatalf("%s over-budget list must fold", scene.Name())
