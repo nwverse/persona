@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/askround"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -398,7 +399,13 @@ func (s *Service) askTodoDue(ctx context.Context, id string, inline bool, now ti
 		b.list[i].DueAt = now.UTC()
 	}
 	if prev.Reversible {
-		b.list[i].ClaimedAt, b.list[i].ByDefault = now.UTC(), true // claimed: an answer of the owner's now is not sent too
+		run, err := s.readTodoRun(ctx, id)
+		if err != nil {
+			b.list[i] = prev
+			b.mu.Unlock()
+			return nil
+		}
+		b.list[i].ClaimedAt, b.list[i].ByDefault, b.list[i].ClaimedRun = now.UTC(), true, run // claimed: an answer of the owner's now is not sent too
 	}
 	if err := s.saveAskTodosLocked(ctx); err != nil {
 		b.list[i] = prev
@@ -446,9 +453,14 @@ func (s *Service) askTodoDue(ctx context.Context, id string, inline bool, now ti
 				}
 			}
 		}
-		s.recordLateAnswer(a, choices, proto.AnsweredByDefault, reason)
-		s.settleAskClaim(ctx, id, true)
-		s.closeAskTodo(ctx, id)
+		if err := askround.FinishAnswer(
+			func() { s.recordLateAnswer(a, choices, proto.AnsweredByDefault, reason) },
+			func() error { return s.closeAskTodo(ctx, id) },
+			func() { s.settleAskClaim(ctx, id, true) },
+		); err != nil {
+			s.askDefaultFailed(ctx, id)
+			return
+		}
 		s.logf("ask_user to-do %s: deadline passed unanswered: recommended options taken by default", id)
 	}
 	if inline {

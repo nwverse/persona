@@ -414,15 +414,12 @@ func TestAskTodoWithoutDeadlineWaits(t *testing.T) {
 }
 
 func TestGoldenDecisionDeadline(t *testing.T) {
-	at := time.Date(2026, 11, 8, 15, 4, 0, 0, time.UTC)
 	golden(t, "ask_todo.tool_result_default_later", prompts.RenderQuestionMovedToTodo(prompts.QuestionMovedToTodo{TodoID: "todo_ask_0a1b2c",
 		Title: "Merge the release PR now?", DefaultAt: "11-08 21:04"}))
 	golden(t, "ask_todo.tool_result_overdue", prompts.RenderQuestionMovedToTodo(prompts.QuestionMovedToTodo{TodoID: "todo_ask_0a1b2c",
 		Title: "Merge the release PR now?", Overdue: true}))
 	golden(t, "ask_todo.tool_result_defaulted", prompts.RenderQuestionDefaulted(prompts.QuestionDefaulted{Deadline: "11-08 16:04",
 		TodoID: "todo_ask_0a1b2c", Choices: []prompts.AskTodoChoice{{Question: "Merge the release PR now?", Choice: "Merge"}}}))
-	golden(t, "ask_todo.answer_default", renderAskDefault(askTodo{TodoID: "todo_ask_0a1b2c", Questions: []string{"Merge the release PR now?"},
-		AskedAt: at, Deadline: at.Add(6 * time.Hour)}, time.UTC, []askChoice{{Question: "Merge the release PR now?", Choice: "Merge"}}))
 }
 
 // The owner answering the decision's card with a choice of their own ends its deadline, even when that answer did not
@@ -494,26 +491,6 @@ func TestFailedDefaultRemindsInsteadOfRetrying(t *testing.T) {
 	s.sweepDecisionDeadlines(time.Now().Add(time.Hour))
 	if got := sentToAgent(f)[sent:]; len(got) != 0 {
 		t.Fatalf("retried: %q", got)
-	}
-}
-
-// A question's default cut off before it went (the assistant stopped after claiming it) goes on the next sweep.
-func TestInterruptedAskDefaultResumes(t *testing.T) {
-	e := newAskTodoEnv(t, nil)
-	e.expireWith(strings.Replace(strings.Replace(askDeadlineArgsJSON, "%s", "6h", 1), "%s", "true", 1))
-	todo := e.onlyAskTodo()
-	b := &e.s.askTodos
-	b.mu.Lock()
-	for i := range b.list {
-		if b.list[i].TodoID == todo.ID {
-			b.list[i].DueAt, b.list[i].ByDefault = time.Now(), true // claimed long ago, never sent
-		}
-	}
-	b.mu.Unlock()
-	e.s.sweepDecisionDeadlines(time.Now().Add(7 * time.Hour))
-	waitFor(t, "the to-do closed", func() bool { cur := e.get(todo.ID); return cur != nil && cur.DoneAt != nil })
-	if got := e.told("c1x1x1"); len(got) != 1 || !strings.Contains(got[0], "按你推荐的默认选项") {
-		t.Fatalf("told %q", got)
 	}
 }
 

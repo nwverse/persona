@@ -123,6 +123,14 @@ func OwnerDoneEdit(reason string, run *db.TodoRun) db.TodoEdit {
 	return db.TodoEdit{Done: &done, ExpectedRun: run, DoneReason: &reason}
 }
 
+// OwnerDone applies the run-bound owner close after the caller's normal load and edit checks.
+func OwnerDone(ensure func() error, edit func(db.TodoEdit) error, reason string, run *db.TodoRun) error {
+	if err := ensure(); err != nil {
+		return err
+	}
+	return edit(OwnerDoneEdit(reason, run))
+}
+
 // FinishAnswer records an answer, closes its observed round, and only then settles its delivery claim. A refused close
 // leaves the claim unsettled so a fresh round can answer again.
 func FinishAnswer(record func(), close func() error, settle func()) error {

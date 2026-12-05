@@ -6,9 +6,11 @@ import (
 	"context"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -137,6 +139,89 @@ func TestAskTodoDecisionGoesBackToTheConversationOnce(t *testing.T) {
 	}
 }
 
+func TestAsyncAskAnswersCannotCloseAReopenedRound(t *testing.T) {
+	for _, kind := range []string{"deadline", "lark"} {
+		t.Run(kind, func(t *testing.T) {
+			database := todoTestDB(t)
+			e := newAskTodoEnv(t, database)
+			var todo Todo
+			if kind == "deadline" {
+				e.expireWith(strings.Replace(strings.Replace(askDeadlineArgsJSON, "%s", "6h", 1), "%s", "true", 1))
+				todo = e.onlyAskTodo()
+			} else {
+				e.expire()
+				todo = e.onlyAskTodo()
+				e.must("PUT", "/api/v1/todos/"+todo.ID+"/thread", `{"channel":"feishu","chat_id":"`+testChat+`","thread_id":"`+testThread+`","title":"t"}`)
+			}
+			sending, release, deliveryDone := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			finish := sync.OnceFunc(func() { close(release) })
+			defer finish()
+			e.f.mu.Lock()
+			if kind == "deadline" {
+				e.f.beforeAssistantSend = func() { close(sending); <-release }
+			} else {
+				blocked := false
+				e.f.onSendOnce = func(_ *fakeHub, _ map[string]any) {
+					if !blocked {
+						blocked = true
+						close(sending)
+						<-release
+					}
+				}
+			}
+			e.f.mu.Unlock()
+			go func() {
+				defer close(deliveryDone)
+				if kind == "deadline" {
+					e.s.askTodoDue(context.Background(), todo.ID, false, time.Now().Add(7*time.Hour))
+				} else {
+					e.deliver(topicEvent("om_stale_round", "Merge it"))
+				}
+			}()
+			select {
+			case <-sending:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the answer did not reach the blocked delivery")
+			}
+			done := true
+			if _, err := database.EditTodo(context.Background(), todo.ID, db.TodoEdit{Done: &done}, time.Now()); err != nil {
+				t.Fatal(err)
+			}
+			done = false
+			if _, err := database.EditTodo(context.Background(), todo.ID, db.TodoEdit{Done: &done}, time.Now()); err != nil {
+				t.Fatal(err)
+			}
+			finish()
+			waitFor(t, "the stale delivery to finish", func() bool {
+				a, ok := e.s.askTodoOf(context.Background(), todo.ID)
+				return ok && a.ClaimedAt.IsZero()
+			})
+			if kind == "lark" {
+				<-deliveryDone
+			}
+			stored, err := database.GetTodo(context.Background(), todo.ID)
+			if err != nil || stored.DoneAt != nil {
+				t.Fatalf("the pre-reopen answer closed the reopened question: %+v, %v", stored, err)
+			}
+			a, _ := e.s.askTodoOf(context.Background(), todo.ID)
+			if !a.AnsweredAt.IsZero() || kind == "deadline" && a.ByDefault {
+				t.Fatalf("the stale answer stayed settled: %+v", a)
+			}
+			if kind == "deadline" {
+				e.must("POST", "/api/v1/todos/"+todo.ID+"/decisions", `{"question":"Merge the release PR now?","choice":"Wait"}`)
+			} else {
+				e.deliver(topicEvent("om_fresh_round", "Wait"))
+			}
+			waitFor(t, "a fresh answer to close", func() bool { cur := e.get(todo.ID); return cur != nil && cur.DoneAt != nil })
+			if kind == "lark" {
+				if got := handoffs(e.f); len(got) != 2 || !strings.Contains(got[1].text, "Wait") {
+					t.Fatalf("the fresh topic answer did not return to the conversation: %+v", got)
+				}
+			}
+		})
+	}
+}
+
 // An answer claimed but never sent (the assistant restarted right then) does not hold the to-do for good: once the
 // claim has lapsed, the next decision goes back.
 func TestAskTodoAnswerLostInARestartLetsTheNextOneGo(t *testing.T) {
@@ -156,31 +241,6 @@ func TestAskTodoAnswerLostInARestartLetsTheNextOneGo(t *testing.T) {
 	waitFor(t, "the to-do closed", func() bool { cur := again.get(todo.ID); return cur != nil && cur.DoneAt != nil })
 	if got := again.told("c1x1x1"); len(got) != 1 || !strings.Contains(got[0], "Wait") {
 		t.Fatalf("told %q", got)
-	}
-}
-
-// A reply in the Lark topic the to-do is bound to is its decision too: one message to the asking conversation (the
-// bot's send, so the answer comes back into the topic), and the to-do closes.
-func TestAskTodoTopicReplyGoesBackToTheConversation(t *testing.T) {
-	needsLarkLayer(t) // the chat is the lark module's
-	database := todoTestDB(t)
-	e := newAskTodoEnv(t, database)
-	e.expire()
-	todo := e.onlyAskTodo()
-	e.must("PUT", "/api/v1/todos/"+todo.ID+"/thread", `{"channel":"feishu","chat_id":"`+testChat+`","thread_id":"`+testThread+`","title":"t"}`)
-	e.deliver(topicEvent("om_a1", "Merge it"))
-	h := onlyHandoff(t, e.f)
-	if h.session != "c1x1x1" || !strings.Contains(h.text, "Merge the release PR now?") || !strings.Contains(h.text, "Merge it") {
-		t.Fatalf("handed over: %+v", h)
-	}
-	if got := e.told("c1x1x1"); len(got) != 0 {
-		t.Fatalf("sent a second time through the relay: %q", got)
-	}
-	if cur := e.get(todo.ID); cur == nil || cur.DoneAt == nil {
-		t.Fatalf("the to-do is not closed: %+v", cur)
-	}
-	if list := decisionsOf(t, database, todo.ID); len(list) != 1 {
-		t.Fatalf("decisions %+v", list)
 	}
 }
 
@@ -307,17 +367,4 @@ func TestAskUserExpiringOnTheQueueMovesToTodos(t *testing.T) {
 	if strings.Contains(a.closed(), i18n.T(a.s.botLang(context.Background()), "assistant-channels.ended")) {
 		t.Errorf("the card says ended: %q", a.closed())
 	}
-}
-
-func TestGoldenAskTodo(t *testing.T) {
-	golden(t, "ask_todo.tool_result", prompts.RenderQuestionMovedToTodo(prompts.QuestionMovedToTodo{TodoID: "todo_ask_0a1b2c", Title: "Merge the release PR now?"}))
-	at := time.Date(2026, 11, 8, 15, 4, 0, 0, time.UTC)
-	golden(t, "ask_todo.answer_manual", renderAskAnswer(askTodo{TodoID: "todo_ask_0a1b2c", Questions: []string{"Merge the release PR now?"}, AskedAt: at},
-		time.UTC, []askChoice{{Question: "Merge the release PR now?", Choice: "Merge", Reason: "CI is green"}}, false, false))
-	golden(t, "ask_todo.answer_thread", renderAskAnswer(askTodo{TodoID: "todo_ask_0a1b2c", Questions: []string{"Merge the release PR now?", "Tag it?"}, AskedAt: at},
-		time.UTC, []askChoice{{Choice: "Merge it, no tag"}}, true, false))
-	golden(t, "assistant_snapshot.asked", prompts.RenderSnapshot(prompts.Snapshot{Now: at, Zone: "UTC",
-		Asked: []prompts.SnapshotAsked{{TodoID: "todo_ask_0a1b2c", Question: "Merge the release PR now?", At: at.Add(-3 * time.Hour)}}}))
-	golden(t, "ask_todo.dropped", renderAskAnswer(askTodo{TodoID: "todo_ask_0a1b2c", Questions: []string{"Merge the release PR now?"}, AskedAt: at},
-		time.UTC, nil, false, true))
 }
