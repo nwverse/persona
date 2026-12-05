@@ -87,7 +87,10 @@ final class SentPhotoHitAreaTests: XCTestCase {
     @MainActor private func open() -> XCUIApplication {
         let app = XCUIApplication()
         let pair = "persona://pair?url=" + hub.addingPercentEncoding(withAllowedCharacters: .alphanumerics)! + "&token=mock"
-        app.launchArguments = ["-pairURL", pair, "-tab", "dev", "-openSession", blog, "-ui.scheme", "system"]
+        // No chat or picture kept from an earlier run: a mock with other pictures in this conversation (another
+        // test's, a screenshot run's) left tiles where the map taps beside the photos.
+        app.launchArguments = ["-pairURL", pair, "-tab", "dev", "-openSession", blog, "-ui.scheme", "system",
+                               "-openChatsFresh", "YES", "-openImagesFresh", "YES"]
         app.launchPinned()
         return app
     }
