@@ -301,7 +301,8 @@ export function Card({ title, titleContent, subtitle, subtitleRole, kicker, kind
                 {/* what it asks of you, then where it comes from: the kind is the header, never the card's own topic;
                     a hand back the card keeps in its header (#23385) sits at the row's end with the header's controls */}
                 <div data-card-kicker-row={handBackInHeader ? "" : undefined} className="mb-1 flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
-                  <div className="flex min-w-0 flex-1 items-center gap-1.5 text-label text-ink-2">
+                  {/* basis-24: on a narrow card the controls take a line of their own before the source shrinks to nothing */}
+                  <div className="flex min-w-0 flex-1 basis-24 items-center gap-1.5 text-label text-ink-2">
                     <span className={cx("flex shrink-0 items-center gap-1 font-semibold", looking ? "text-ink-3" : KIND_TONE[kind.tone])}>
                       <Icon name={kind.icon} size={13} className="shrink-0" />
                       {kind.word}
