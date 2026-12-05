@@ -1190,6 +1190,13 @@ func (msg relayMsg) source() *proto.MessageSource {
 		return &proto.MessageSource{Kind: proto.SourceConversation, ConversationID: msg.From, Title: msg.FromTitle}
 	case superviseTool:
 		return &proto.MessageSource{Kind: proto.SourceSupervision}
+	case noticeTool:
+		return &proto.MessageSource{Kind: proto.SourceNotice, Title: cmp.Or(strings.TrimSpace(msg.FromTitle), "Persona")}
+	case askAnswerTool:
+		// Detached approvals and late card results have dedicated transcript hints.
+		if msg.ApprovalResultMarker == "" && !strings.HasPrefix(msg.From, approvalResultFrom) && prompts.ParseInjected(msg.Text) == nil {
+			return &proto.MessageSource{Kind: proto.SourceNotice, Title: "Persona"}
+		}
 	case prFollowupTool, taskEndTool, relayRefusedTool, keptwatch.Tool, pushDeliveryFailedTool, spawnNoticeTool, chatReplyTool, cardAgentPermission:
 		return &proto.MessageSource{Kind: proto.SourceNotice, Title: "Persona"}
 	case extensionEventTool:
@@ -1199,9 +1206,8 @@ func (msg relayMsg) source() *proto.MessageSource {
 			return &proto.MessageSource{Kind: proto.SourceExtension, Title: msg.FromTitle}
 		}
 		return &proto.MessageSource{Kind: proto.SourceNotice, Title: msg.FromTitle}
-	default:
-		return nil
 	}
+	return nil
 }
 
 // deliverRelay sends one message into an assistant conversation and notes the hop it is working on. A quiet task's
@@ -1354,6 +1360,9 @@ func (s *Service) relayDelivered(ctx context.Context, to string, msg relayMsg) {
 	s.handoffDelivered(to, msg) // what it hands over is taken now (handoffstats)
 	if msg.standalonePermission() {
 		if ix, ok := s.pendingStandalonePermission(to, msg, time.Now()); ok {
+			if msg.CardRouted {
+				s.chainCardDelivered(to, ix.ID, msg.At) // a chain card's rung holds it from now
+			}
 			s.fleet.mu.Lock()
 			if p := s.fleet.interactions[ix.ID]; p != nil && p.route != nil && p.route.routedAt.Equal(msg.At) {
 				p.route.delivered = true
@@ -2506,6 +2515,9 @@ func (s *Service) toolConversationSend(ctx context.Context, self string, args js
 		return "", errors.New("a quote hands on the owner's request, which must wake its receiver: send it without wake: false")
 	}
 	c, err := s.ownSpaceConversation(ctx, self, a.ID)
+	if id := strings.TrimSpace(a.ID); err != nil && id != "" && (id == s.settings(ctx).Main || id == s.spaceLeadAbove(ctx, self)) {
+		c, err = s.spaceConversation(ctx, id, nil) // M4: a space's conversation reports up its chain, to its supervisor and main
+	}
 	if err != nil {
 		return "", err
 	}
