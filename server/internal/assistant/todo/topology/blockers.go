@@ -36,7 +36,9 @@ func (w Write) Bind(ctx context.Context, r db.TodoBlockerRow) (*db.TodoBlockerRo
 	return db.ScanTodoBlocker(w.tx.QueryRow(ctx, `INSERT INTO todo_blockers
 		(id, todo_id, kind, target_ref, condition_json, legacy_after, created_at, updated_at)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $7)
-		ON CONFLICT (todo_id, kind, (CASE WHEN kind = 'pr_merged' THEN lower(rtrim(target_ref, '/')) ELSE target_ref END))
+		ON CONFLICT (todo_id,
+			(CASE WHEN kind IN ('external_pr', 'pr_merged') THEN 'pr_merged' ELSE kind END),
+			(CASE WHEN kind IN ('external_pr', 'pr_merged') THEN lower(rtrim(target_ref, '/')) ELSE target_ref END))
 			WHERE state <> 'cancelled'
 		DO UPDATE SET legacy_after = todo_blockers.legacy_after OR EXCLUDED.legacy_after
 		RETURNING `+db.TodoBlockerColumns,
