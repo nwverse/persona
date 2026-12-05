@@ -2,28 +2,37 @@ package persona.feature.settings
 
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
+import androidx.compose.material3.SliderState
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -33,21 +42,28 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextMeasurer
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.drawText
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.dp
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.doubleOrNull
+import persona.core.contracts.api.ExtensionView
 import persona.core.contracts.api.ExtensionViewItem
 import persona.core.contracts.generated.ExtensionCellItem
 import persona.core.contracts.generated.ExtensionCellStripComponent
@@ -57,16 +73,19 @@ import persona.core.contracts.generated.ExtensionDiagramNode
 import persona.core.contracts.generated.ExtensionFormulaComponent
 import persona.core.contracts.generated.ExtensionFormulaTerm
 import persona.core.contracts.generated.ExtensionMatrixGridComponent
-import persona.core.designsystem.JChip
-import persona.core.designsystem.JHue
-import persona.core.designsystem.PersonaPalette
+import persona.core.designsystem.EditorialV35
+import persona.core.designsystem.EditorialV35Palette
+import persona.core.designsystem.JSparkline
+import persona.core.designsystem.JSpinner
+import persona.core.designsystem.JStat
 import persona.core.designsystem.PersonaTheme
-import persona.core.designsystem.StatusColors
 import persona.core.designsystem.Tokens
-import persona.core.designsystem.rowPadding
-import persona.core.designsystem.hue
-import persona.core.designsystem.tone
+import persona.core.designsystem.Tone
+import persona.core.designsystem.rollingText
+import persona.core.designsystem.splitStatValue
+import persona.core.domain.views.AssistantCard
 import persona.core.domain.views.ViewExpr
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 /** Live client-local UI v14 reactive model state supplied by [AssistantViewCard] or a v14 view host. */
@@ -79,29 +98,350 @@ internal data class ReactiveViewModelState(
 
 internal val LocalReactiveViewModel = staticCompositionLocalOf { ReactiveViewModelState() }
 
-private fun resolveCellColors(
-    palette: PersonaPalette,
-    toneName: String?,
-    colorName: String?,
-): StatusColors? {
-    colorName?.let { name -> JHue.of(name)?.let { return palette.hue(it) } }
-    toneName?.let { name -> return palette.tone(ExtensionViewText.tone(name)) }
-    return null
+/** True when rendering inside a unified v3.5 borderless flat editorial card container. */
+internal val LocalIntelligentCardSurface = staticCompositionLocalOf { false }
+
+private const val V35Tabular = "tnum"
+
+private val UnifiedV35ItemTypes = setOf("control_bar", "diagram", "matrix_grid", "cell_strip", "formula")
+
+internal fun isUnifiedV35Card(card: AssistantCard, page: ExtensionView): Boolean {
+    val hasHtml = page.sections.any { s -> s.items.any { it.type == "html" } }
+    if (hasHtml) return false
+    if (card.model.isNotEmpty()) return true
+    return page.sections.any { s -> s.items.any { it.type in UnifiedV35ItemTypes } }
 }
 
-private fun resolveVectorColor(
-    palette: PersonaPalette,
+/** Unified borderless flat v3.5 outer card: `20.dp` radius, neutral card surface, zero border, zero shadow. */
+@Composable
+internal fun IntelligentCardContainer(
+    modifier: Modifier = Modifier,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    val v35 = EditorialV35.of(PersonaTheme.palette.dark)
+    val cardShape = RoundedCornerShape(Tokens.Radius.Standard.bubble)
+    Column(
+        modifier
+            .fillMaxWidth()
+            .clip(cardShape)
+            .background(v35.card)
+            .padding(horizontal = Tokens.Radius.Standard.bubble, vertical = Tokens.Radius.Standard.bubble),
+        verticalArrangement = Arrangement.spacedBy(Tokens.Radius.Standard.bubble),
+        content = content,
+    )
+}
+
+/** Wraps a standalone v14 block in a borderless flat card only when rendered outside a unified card. */
+@Composable
+private fun V35BlockSurface(
+    modifier: Modifier,
+    compact: Boolean,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    if (compact || LocalIntelligentCardSurface.current || LocalExtensionCard.current) {
+        Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(Tokens.Space.m), content = content)
+    } else {
+        IntelligentCardContainer(modifier, content)
+    }
+}
+
+private fun resolveV35SegmentColor(
+    v35: EditorialV35Palette,
+    toneName: String?,
+    colorName: String?,
+    index: Int,
+    active: Boolean,
+): Color {
+    if (!active) return v35.tileIdle
+    when (colorName?.lowercase()) {
+        "blue", "indigo" -> return v35.slateIndigo
+        "amber", "orange", "yellow" -> return v35.ochreSand
+        "green", "teal" -> return v35.tealSage
+        "red", "pink" -> return v35.terracotta
+        "purple" -> return v35.iris
+        "gray" -> return v35.ink3
+    }
+    when (toneName?.lowercase()) {
+        "positive" -> return v35.tealSage
+        "caution" -> return v35.ochreSand
+        "danger" -> return v35.terracotta
+        "neutral" -> return v35.ink3
+    }
+    return when (index) {
+        0 -> v35.slateIndigo
+        1 -> v35.ochreSand
+        2 -> v35.tealSage
+        else -> v35.ink3
+    }
+}
+
+private fun resolveV35VectorColor(
+    v35: EditorialV35Palette,
     toneName: String?,
     colorName: String?,
     opacity: Float,
 ): Color? {
-    val base = colorName?.let { name -> JHue.of(name)?.let { palette.hue(it).dot } }
-        ?: toneName?.let { name -> palette.tone(ExtensionViewText.tone(name)).dot }
-        ?: return null
+    val base = when (colorName?.lowercase()) {
+        "red", "pink" -> v35.terracotta
+        "green", "teal" -> v35.tealSage
+        "amber", "orange", "yellow" -> v35.ochreSand
+        "blue", "indigo" -> v35.slateIndigo
+        "purple" -> v35.iris
+        "gray" -> v35.ink3
+        else -> when (toneName?.lowercase()) {
+            "positive" -> v35.tealSage
+            "caution" -> v35.ochreSand
+            "danger" -> v35.terracotta
+            "neutral" -> v35.ink3
+            else -> null
+        }
+    } ?: return null
     return base.copy(alpha = (base.alpha * opacity).coerceIn(0f, 1f))
 }
 
-/** UI v14 `cell_strip`: horizontal strip of proportional or uniform cells. */
+private data class MatrixTileColors(val wash: Color, val ink: Color)
+
+private fun resolveV35MatrixTile(
+    v35: EditorialV35Palette,
+    toneName: String?,
+    colorName: String?,
+    active: Boolean,
+): MatrixTileColors {
+    if (!active) return MatrixTileColors(wash = v35.tileIdle, ink = v35.ink3)
+    val washAlpha = if (v35.dark) 0.14f else 0.10f
+    return when {
+        colorName.equals("blue", ignoreCase = true) || colorName.equals("indigo", ignoreCase = true) ->
+            MatrixTileColors(wash = v35.slateTileWash, ink = v35.slateTileReadout)
+        toneName.equals("positive", ignoreCase = true) || colorName.equals("green", ignoreCase = true) || colorName.equals("teal", ignoreCase = true) ->
+            MatrixTileColors(wash = v35.tealResultWash, ink = v35.tealFormula)
+        toneName.equals("caution", ignoreCase = true) || colorName.equals("amber", ignoreCase = true) || colorName.equals("orange", ignoreCase = true) ->
+            MatrixTileColors(wash = v35.ochreSand.copy(alpha = washAlpha), ink = v35.ochreFormula)
+        toneName.equals("danger", ignoreCase = true) || colorName.equals("red", ignoreCase = true) ->
+            MatrixTileColors(wash = v35.terracotta.copy(alpha = washAlpha), ink = v35.terracotta)
+        colorName.equals("purple", ignoreCase = true) ->
+            MatrixTileColors(wash = v35.iris.copy(alpha = washAlpha), ink = v35.iris)
+        else -> MatrixTileColors(wash = v35.slateTileWash, ink = v35.slateTileReadout)
+    }
+}
+
+private fun resolveV35FormulaInk(
+    v35: EditorialV35Palette,
+    toneName: String?,
+    colorName: String?,
+    inFraction: Boolean,
+    isDenominator: Boolean,
+): Color {
+    when (colorName?.lowercase()) {
+        "blue", "indigo" -> return v35.slateFormula
+        "amber", "orange", "yellow" -> return v35.ochreFormula
+        "green", "teal" -> return v35.tealFormula
+        "red", "pink" -> return v35.terracotta
+        "purple" -> return v35.iris
+    }
+    when (toneName?.lowercase()) {
+        "positive" -> return v35.tealFormula
+        "caution" -> return v35.ochreFormula
+        "danger" -> return v35.terracotta
+    }
+    return when {
+        inFraction && isDenominator -> v35.ochreFormula
+        inFraction -> v35.slateFormula
+        else -> v35.ink
+    }
+}
+
+private fun resolveV35FormulaResultWash(
+    v35: EditorialV35Palette,
+    toneName: String?,
+    colorName: String?,
+): Color {
+    val washAlpha = if (v35.dark) 0.13f else 0.09f
+    return when {
+        toneName.equals("positive", ignoreCase = true) || colorName.equals("green", ignoreCase = true) || colorName.equals("teal", ignoreCase = true) ->
+            v35.tealResultWash
+        toneName.equals("caution", ignoreCase = true) || colorName.equals("amber", ignoreCase = true) || colorName.equals("orange", ignoreCase = true) ->
+            v35.ochreSand.copy(alpha = washAlpha)
+        toneName.equals("danger", ignoreCase = true) || colorName.equals("red", ignoreCase = true) ->
+            v35.terracotta.copy(alpha = washAlpha)
+        colorName.equals("blue", ignoreCase = true) || colorName.equals("indigo", ignoreCase = true) ->
+            v35.slateTileWash
+        else -> v35.inset
+    }
+}
+
+/**
+ * Responsive v3.5 borderless `stat_grid`:
+ * - Wraps to 2 columns below `420dp` (phone portrait) and expands to 3 columns on wider surfaces.
+ * - Splits trailing units at `11sp` muted ink (`198.05 FLOP/B`, `100.0%`, `22286 tok/s`) with tabular figures
+ *   and NEVER applies `TextOverflow.Ellipsis` to core metric values.
+ */
+@Composable
+internal fun ExtensionStatGridV35(
+    stats: List<JStat>,
+    modifier: Modifier = Modifier,
+) {
+    if (stats.isEmpty()) return
+    val v35 = EditorialV35.of(PersonaTheme.palette.dark)
+    BoxWithConstraints(modifier.fillMaxWidth()) {
+        val columns = when {
+            stats.size <= 1 -> 1
+            stats.size == 2 || stats.size == 4 -> 2
+            maxWidth.value < 420f -> 2
+            else -> 3
+        }
+        Column(verticalArrangement = Arrangement.spacedBy(Tokens.Space.l)) {
+            stats.chunked(columns).forEach { row ->
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Tokens.Space.l)) {
+                    row.forEach { stat -> StatCellV35(stat, v35, Modifier.weight(1f)) }
+                    repeat(columns - row.size) { Spacer(Modifier.weight(1f)) }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun StatCellV35(
+    stat: JStat,
+    v35: EditorialV35Palette,
+    modifier: Modifier = Modifier,
+) {
+    val type = PersonaTheme.type
+    val unitSize = Tokens.Type.Label.size * (11f / 12f)
+    val displayText = rollingText(stat.value)
+    val parts = remember(displayText) { splitStatValue(displayText) }
+    val dotColor = when (stat.tone) {
+        Tone.Positive -> v35.tealSage
+        Tone.Caution -> v35.ochreSand
+        Tone.Danger -> v35.terracotta
+        Tone.Neutral -> null
+    }
+    Column(modifier, verticalArrangement = Arrangement.spacedBy(Tokens.Space.xs)) {
+        Text(
+            text = stat.label,
+            style = type.micro.copy(fontWeight = FontWeight.Medium),
+            color = v35.ink3,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        if (parts != null) {
+            val styled = buildAnnotatedString {
+                pushStyle(
+                    SpanStyle(
+                        color = v35.ink,
+                        fontSize = Tokens.Type.Title.size,
+                        fontWeight = FontWeight.SemiBold,
+                        fontFeatureSettings = V35Tabular,
+                    ),
+                )
+                append(parts.main)
+                pop()
+                append(parts.sep)
+                pushStyle(
+                    SpanStyle(
+                        color = v35.ink3,
+                        fontSize = unitSize,
+                        fontWeight = FontWeight.Medium,
+                        fontFeatureSettings = V35Tabular,
+                    ),
+                )
+                append(parts.unit)
+                pop()
+            }
+            Text(
+                text = styled,
+                style = type.title.copy(
+                    fontSize = Tokens.Type.Title.size,
+                    fontWeight = FontWeight.SemiBold,
+                    fontFeatureSettings = V35Tabular,
+                ),
+                maxLines = 2,
+                softWrap = true,
+                overflow = TextOverflow.Clip,
+            )
+        } else {
+            Text(
+                text = displayText,
+                style = type.title.copy(
+                    fontSize = Tokens.Type.Title.size,
+                    fontWeight = FontWeight.SemiBold,
+                    fontFeatureSettings = V35Tabular,
+                ),
+                color = v35.ink,
+                maxLines = 2,
+                softWrap = true,
+                overflow = TextOverflow.Clip,
+            )
+        }
+        stat.spark?.let { JSparkline(it, Modifier.fillMaxWidth().height(Tokens.Space.l)) }
+        stat.detail?.takeIf { it.isNotBlank() }?.let { detail ->
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(Tokens.Space.sm),
+            ) {
+                if (dotColor != null) {
+                    Box(Modifier.size(Tokens.Space.sm).clip(CircleShape).background(dotColor))
+                }
+                Text(
+                    text = detail,
+                    style = type.micro.copy(fontFeatureSettings = V35Tabular),
+                    color = v35.ink2,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+    }
+}
+
+/** Borderless flat tonal inline CTA or matte ink primary/modal CTA button inside a v3.5 card. */
+@Composable
+internal fun EditorialCardButton(
+    text: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    primary: Boolean = false,
+    destructive: Boolean = false,
+    loading: Boolean = false,
+    enabled: Boolean = true,
+) {
+    val v35 = EditorialV35.of(PersonaTheme.palette.dark)
+    val type = PersonaTheme.type
+    val bg = when {
+        destructive -> v35.terracotta.copy(alpha = if (v35.dark) 0.16f else 0.10f)
+        primary -> v35.ink
+        else -> v35.inset
+    }
+    val fg = when {
+        destructive -> v35.terracotta
+        primary -> v35.onInk
+        else -> v35.ink
+    }
+    val pill = RoundedCornerShape(percent = 50)
+    Row(
+        modifier
+            .minimumInteractiveComponentSize()
+            .heightIn(min = Tokens.Size.slimBar)
+            .clip(pill)
+            .background(if (enabled) bg else bg.copy(alpha = 0.5f))
+            .clickable(enabled = enabled && !loading, role = Role.Button, onClick = onClick)
+            .padding(horizontal = Tokens.Space.l, vertical = Tokens.Space.s),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(Tokens.Space.s, Alignment.CenterHorizontally),
+    ) {
+        if (loading) JSpinner()
+        Text(
+            text = text,
+            style = type.labelSmall.copy(fontWeight = FontWeight.Medium),
+            color = if (enabled) fg else fg.copy(alpha = 0.5f),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+/** UI v14 `cell_strip`: borderless proportional segmented bar + crisp dot legend. */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun ExtensionCellStrip(
     item: ExtensionViewItem,
@@ -110,7 +450,7 @@ internal fun ExtensionCellStrip(
 ) {
     val strip: ExtensionCellStripComponent = item.cellStrip ?: return
     val reactive = LocalReactiveViewModel.current
-    val palette = PersonaTheme.palette
+    val v35 = EditorialV35.of(PersonaTheme.palette.dark)
     val type = PersonaTheme.type
     val title = item.title?.takeIf { it.isNotBlank() }
     val caption = item.caption?.takeIf { it.isNotBlank() }
@@ -118,101 +458,119 @@ internal fun ExtensionCellStrip(
     if (cells.isEmpty()) return
 
     val hasProportionalWidths = cells.any { it.widthRatio != null }
-    val scrollable = !hasProportionalWidths && cells.size > 6
+    val useSegmentedBar = hasProportionalWidths || cells.size <= 8
 
-    val content: @Composable () -> Unit = {
-        Column(
-            Modifier.fillMaxWidth().padding(
-                horizontal = if (compact) Tokens.Space.flush else rowPadding,
-                vertical = if (compact) Tokens.Space.xs else Tokens.Space.m,
-            ),
-            verticalArrangement = Arrangement.spacedBy(Tokens.Space.s),
-        ) {
-            if (title != null) {
-                Text(title, style = type.caption, color = palette.ink2, maxLines = 2, overflow = TextOverflow.Ellipsis)
+    V35BlockSurface(modifier, compact) {
+        if (title != null) {
+            Text(title, style = type.micro.copy(fontWeight = FontWeight.Medium), color = v35.ink3, maxLines = 2, overflow = TextOverflow.Ellipsis)
+        }
+        if (useSegmentedBar) {
+            val segColors = cells.mapIndexed { idx, cell ->
+                val toneName = cell.tone?.let { ViewExpr.evalTone(it, reactive.model) }
+                val colorName = cell.color?.let { ViewExpr.evalColor(it, reactive.model) }
+                val active = cell.active?.let { ViewExpr.evalBoolean(it, reactive.model, true) } ?: true
+                resolveV35SegmentColor(v35, toneName, colorName, idx, active)
             }
-            val rowModifier = if (scrollable) {
-                Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())
-            } else {
-                Modifier.fillMaxWidth()
-            }
-            Row(rowModifier, horizontalArrangement = Arrangement.spacedBy(Tokens.Space.xs)) {
-                cells.forEach { cell ->
-                    val ratio = cell.widthRatio?.let { ViewExpr.evalNumber(it, reactive.model) }
-                        ?.takeIf { it.isFinite() && it > 0.0 }?.toFloat()?.coerceIn(0.08f, 10f)
-                    val cellMod = when {
-                        scrollable -> Modifier.widthIn(min = Tokens.Size.box64)
-                        hasProportionalWidths -> Modifier.weight(ratio ?: 0.2f)
-                        else -> Modifier.weight(1f)
-                    }
-                    CellBox(cell, reactive.model, cellMod)
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .height(Tokens.Size.dotS)
+                    .clip(RoundedCornerShape(percent = 50))
+                    .background(v35.inset),
+                horizontalArrangement = Arrangement.spacedBy(Tokens.Space.xxs),
+            ) {
+                cells.forEachIndexed { idx, cell ->
+                    val ratio = if (hasProportionalWidths) {
+                        cell.widthRatio?.let { ViewExpr.evalNumber(it, reactive.model) }
+                            ?.takeIf { it.isFinite() && it > 0.0 }?.toFloat()?.coerceIn(0.04f, 10f) ?: 0.15f
+                    } else 1f
+                    Box(
+                        Modifier
+                            .weight(ratio)
+                            .fillMaxHeight()
+                            .clip(RoundedCornerShape(Tokens.Space.xxs))
+                            .background(segColors[idx]),
+                    )
                 }
             }
-            if (caption != null) {
-                Text(caption, style = type.caption, color = palette.ink3)
+            FlowRow(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(Tokens.Space.l),
+                verticalArrangement = Arrangement.spacedBy(Tokens.Space.xs),
+            ) {
+                cells.forEachIndexed { idx, cell ->
+                    val label = ViewExpr.evalString(cell.label, reactive.model, "")
+                    val value = cell.value?.let { ViewExpr.evalString(it, reactive.model, "") }?.takeIf { it.isNotEmpty() }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(Tokens.Space.sm),
+                    ) {
+                        Box(Modifier.size(Tokens.Space.sm).clip(CircleShape).background(segColors[idx]))
+                        Text(label, style = type.micro, color = v35.ink2, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        if (value != null) {
+                            Text(
+                                value,
+                                style = type.codeSmall.copy(fontWeight = FontWeight.SemiBold, fontFeatureSettings = V35Tabular),
+                                color = v35.ink,
+                                maxLines = 1,
+                            )
+                        }
+                    }
+                }
+            }
+        } else {
+            Row(
+                Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(Tokens.Space.xs),
+            ) {
+                cells.forEachIndexed { idx, cell ->
+                    StripPillTile(cell, reactive.model, v35, idx, Modifier.widthIn(min = Tokens.Size.box64))
+                }
             }
         }
+        if (caption != null) {
+            Text(caption, style = type.micro, color = v35.ink3)
+        }
     }
-    if (compact) content() else ItemPanel(modifier) { content() }
 }
 
 @Composable
-private fun CellBox(
+private fun StripPillTile(
     cell: ExtensionCellItem,
     model: Map<String, JsonElement>,
+    v35: EditorialV35Palette,
+    index: Int,
     modifier: Modifier = Modifier,
 ) {
-    val palette = PersonaTheme.palette
     val type = PersonaTheme.type
-    val shape = RoundedCornerShape(Tokens.Radius.badge)
     val label = ViewExpr.evalString(cell.label, model, "")
     val value = cell.value?.let { ViewExpr.evalString(it, model, "") }?.takeIf { it.isNotEmpty() }
     val toneName = cell.tone?.let { ViewExpr.evalTone(it, model) }
     val colorName = cell.color?.let { ViewExpr.evalColor(it, model) }
     val active = cell.active?.let { ViewExpr.evalBoolean(it, model, false) } ?: false
-    val role = resolveCellColors(palette, toneName, colorName)
-
-    val fill = when {
-        role != null && active -> role.tint
-        role != null -> role.tint.copy(alpha = role.tint.alpha * 0.55f)
-        active -> palette.accentSoft
-        else -> palette.sunken
-    }
-    val stroke = when {
-        role != null && active -> role.dot
-        active -> palette.accent
-        else -> palette.line
-    }
-    val valueColor = role?.text ?: if (active) palette.accent else palette.ink
-
+    val accent = resolveV35SegmentColor(v35, toneName, colorName, index, active)
+    val fill = if (active) accent.copy(alpha = if (v35.dark) 0.16f else 0.11f) else v35.tileIdle
+    val shape = RoundedCornerShape(Tokens.Radius.Standard.control)
     Column(
         modifier
             .clip(shape)
             .background(fill)
-            .border(Tokens.Size.hairline, stroke, shape)
             .padding(horizontal = Tokens.Space.s, vertical = Tokens.Space.s),
         verticalArrangement = Arrangement.spacedBy(Tokens.Space.xxs),
     ) {
-        Text(
-            label,
-            style = type.micro,
-            color = palette.ink2,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
+        Text(label, style = type.micro, color = if (active) v35.ink else v35.ink3, maxLines = 1, overflow = TextOverflow.Ellipsis)
         if (value != null) {
             Text(
                 value,
-                style = type.callout.copy(fontWeight = FontWeight.SemiBold),
-                color = valueColor,
+                style = type.codeSmall.copy(fontWeight = FontWeight.SemiBold, fontFeatureSettings = V35Tabular),
+                color = if (active) accent else v35.ink3,
                 maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
             )
         }
     }
 }
 
-/** UI v14 `matrix_grid`: 2D grid of cells with optional row and column labels. */
+/** UI v14 `matrix_grid`: borderless flat tonal 2D tile grid with zero strokes. */
 @Composable
 internal fun ExtensionMatrixGrid(
     item: ExtensionViewItem,
@@ -221,7 +579,7 @@ internal fun ExtensionMatrixGrid(
 ) {
     val grid: ExtensionMatrixGridComponent = item.matrixGrid ?: return
     val reactive = LocalReactiveViewModel.current
-    val palette = PersonaTheme.palette
+    val v35 = EditorialV35.of(PersonaTheme.palette.dark)
     val type = PersonaTheme.type
     val cols = grid.columns.coerceIn(1, 16)
     val cells = grid.cells.take(256)
@@ -233,56 +591,106 @@ internal fun ExtensionMatrixGrid(
     val title = item.title?.takeIf { it.isNotBlank() }
     val scrollable = cols > 4
 
-    val content: @Composable () -> Unit = {
-        Column(
-            Modifier.fillMaxWidth().padding(
-                horizontal = if (compact) Tokens.Space.flush else rowPadding,
-                vertical = if (compact) Tokens.Space.xs else Tokens.Space.m,
-            ),
-            verticalArrangement = Arrangement.spacedBy(Tokens.Space.s),
-        ) {
-            if (title != null) {
-                Text(title, style = type.caption, color = palette.ink2, maxLines = 2, overflow = TextOverflow.Ellipsis)
-            }
-            val gridModifier = if (scrollable) Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()) else Modifier.fillMaxWidth()
-            Column(gridModifier, verticalArrangement = Arrangement.spacedBy(Tokens.Space.xs)) {
-                if (colLabels.isNotEmpty()) {
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Tokens.Space.xs)) {
-                        if (hasRowLabels) Spacer(Modifier.width(Tokens.Space.xxl))
-                        for (c in 0 until cols) {
-                            val lbl = colLabels.getOrNull(c).orEmpty()
-                            val cellMod = if (scrollable) Modifier.widthIn(min = Tokens.Size.box64) else Modifier.weight(1f)
-                            Text(lbl, cellMod, style = type.micro, color = palette.ink3, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        }
+    V35BlockSurface(modifier, compact) {
+        if (title != null) {
+            Text(title, style = type.micro.copy(fontWeight = FontWeight.Medium), color = v35.ink3, maxLines = 2, overflow = TextOverflow.Ellipsis)
+        }
+        val gridModifier = if (scrollable) Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()) else Modifier.fillMaxWidth()
+        Column(gridModifier, verticalArrangement = Arrangement.spacedBy(Tokens.Space.sm)) {
+            if (colLabels.isNotEmpty()) {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Tokens.Space.sm)) {
+                    if (hasRowLabels) Spacer(Modifier.width(Tokens.Size.wellXS))
+                    for (c in 0 until cols) {
+                        val lbl = colLabels.getOrNull(c).orEmpty()
+                        val cellMod = if (scrollable) Modifier.widthIn(min = Tokens.Size.box64) else Modifier.weight(1f)
+                        Text(
+                            lbl,
+                            cellMod,
+                            style = type.codeSmall.copy(fontFeatureSettings = V35Tabular),
+                            color = v35.ink3,
+                            textAlign = TextAlign.Center,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
                     }
                 }
-                for (r in 0 until rows) {
-                    Row(
-                        Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(Tokens.Space.xs),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        if (hasRowLabels) {
-                            Text(
-                                rowLabels.getOrNull(r).orEmpty(),
-                                Modifier.width(Tokens.Space.xxl),
-                                style = type.micro,
-                                color = palette.ink3,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                        for (c in 0 until cols) {
-                            val cellMod = if (scrollable) Modifier.widthIn(min = Tokens.Size.box64) else Modifier.weight(1f)
-                            val cell = cells.getOrNull(r * cols + c)
-                            if (cell != null) CellBox(cell, reactive.model, cellMod) else Spacer(cellMod)
-                        }
+            }
+            for (r in 0 until rows) {
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(Tokens.Space.sm),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (hasRowLabels) {
+                        Text(
+                            rowLabels.getOrNull(r).orEmpty(),
+                            Modifier.width(Tokens.Size.wellXS),
+                            style = type.codeSmall.copy(fontFeatureSettings = V35Tabular),
+                            color = v35.ink3,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    for (c in 0 until cols) {
+                        val cellMod = if (scrollable) Modifier.widthIn(min = Tokens.Size.box64) else Modifier.weight(1f)
+                        val cell = cells.getOrNull(r * cols + c)
+                        if (cell != null) MatrixTileV35(cell, reactive.model, v35, cellMod) else Spacer(cellMod)
                     }
                 }
             }
         }
     }
-    if (compact) content() else ItemPanel(modifier) { content() }
+}
+
+@Composable
+private fun MatrixTileV35(
+    cell: ExtensionCellItem,
+    model: Map<String, JsonElement>,
+    v35: EditorialV35Palette,
+    modifier: Modifier = Modifier,
+) {
+    val type = PersonaTheme.type
+    val shape = RoundedCornerShape(Tokens.Radius.Standard.control)
+    val label = ViewExpr.evalString(cell.label, model, "")
+    val value = cell.value?.let { ViewExpr.evalString(it, model, "") }?.takeIf { it.isNotEmpty() }
+    val toneName = cell.tone?.let { ViewExpr.evalTone(it, model) }
+    val colorName = cell.color?.let { ViewExpr.evalColor(it, model) }
+    val active = cell.active?.let { ViewExpr.evalBoolean(it, model, false) } ?: false
+    val tileColors = resolveV35MatrixTile(v35, toneName, colorName, active)
+
+    Column(
+        modifier
+            .clip(shape)
+            .background(tileColors.wash)
+            .padding(horizontal = Tokens.Space.s, vertical = Tokens.Space.m),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(Tokens.Space.xxs),
+    ) {
+        Text(
+            label,
+            style = type.codeSmall.copy(
+                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                fontFeatureSettings = V35Tabular,
+            ),
+            color = tileColors.ink,
+            textAlign = TextAlign.Center,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        if (value != null) {
+            Text(
+                value,
+                style = type.codeSmall.copy(
+                    fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                    fontFeatureSettings = V35Tabular,
+                ),
+                color = if (active) tileColors.ink else v35.ink3,
+                textAlign = TextAlign.Center,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
 }
 
 /** UI v14 `diagram`: allowlisted declarative vector primitives rendered directly via Compose `Canvas`. */
@@ -294,7 +702,7 @@ internal fun ExtensionDiagram(
 ) {
     val diagram: ExtensionDiagramComponent = item.diagram ?: return
     val reactive = LocalReactiveViewModel.current
-    val palette = PersonaTheme.palette
+    val v35 = EditorialV35.of(PersonaTheme.palette.dark)
     val type = PersonaTheme.type
     val measurer = rememberTextMeasurer()
     if (diagram.viewBox.size != 4) return
@@ -310,30 +718,36 @@ internal fun ExtensionDiagram(
         "wide" -> (vbW / vbH).coerceIn(1.6f, 6f)
         else -> (vbW / vbH).coerceIn(0.6f, 6f)
     }
-    val labelStyle = type.micro
+    val labelStyle = type.micro.copy(
+        fontSize = Tokens.Type.Label.size * (11f / 12f),
+        fontWeight = FontWeight.Medium,
+        fontFeatureSettings = V35Tabular,
+    )
+    val title = item.title?.takeIf { it.isNotBlank() }
 
-    val content: @Composable () -> Unit = {
+    V35BlockSurface(modifier, compact) {
+        if (title != null) {
+            Text(title, style = type.micro.copy(fontWeight = FontWeight.Medium), color = v35.ink3, maxLines = 2, overflow = TextOverflow.Ellipsis)
+        }
         Box(
             Modifier
                 .fillMaxWidth()
-                .padding(
-                    horizontal = if (compact) Tokens.Space.flush else rowPadding,
-                    vertical = if (compact) Tokens.Space.xs else Tokens.Space.m,
-                )
                 .semantics { contentDescription = diagram.alt },
         ) {
             Canvas(Modifier.fillMaxWidth().aspectRatio(aspectRatio)) {
                 val scale = minOf(size.width / vbW, size.height / vbH)
                 val offsetX = (size.width - vbW * scale) / 2f - vbX * scale
                 val offsetY = (size.height - vbH * scale) / 2f - vbY * scale
+                val ridgeStrokePx = Tokens.Size.lineMedium.toPx()
                 diagram.nodes.take(128).forEach { node ->
                     drawDiagramNode(
                         node = node,
                         model = reactive.model,
-                        palette = palette,
+                        v35 = v35,
                         measurer = measurer,
                         labelStyle = labelStyle,
                         scale = scale,
+                        ridgeStrokePx = ridgeStrokePx,
                         originX = offsetX,
                         originY = offsetY,
                         parentOpacity = 1f,
@@ -343,16 +757,16 @@ internal fun ExtensionDiagram(
             }
         }
     }
-    if (compact) content() else ItemPanel(modifier) { content() }
 }
 
 private fun DrawScope.drawDiagramNode(
     node: ExtensionDiagramNode,
     model: Map<String, JsonElement>,
-    palette: PersonaPalette,
+    v35: EditorialV35Palette,
     measurer: TextMeasurer,
     labelStyle: TextStyle,
     scale: Float,
+    ridgeStrokePx: Float,
     originX: Float,
     originY: Float,
     parentOpacity: Float,
@@ -364,18 +778,12 @@ private fun DrawScope.drawDiagramNode(
 
     val x = (node.x?.let { ViewExpr.evalNumber(it, model)?.toFloat() } ?: 0f)
     val y = (node.y?.let { ViewExpr.evalNumber(it, model)?.toFloat() } ?: 0f)
-    val fill = resolveVectorColor(
-        palette,
-        node.fillTone?.let { ViewExpr.evalTone(it, model) },
-        node.fillColor?.let { ViewExpr.evalColor(it, model) },
-        opacity,
-    )
-    val stroke = resolveVectorColor(
-        palette,
-        node.strokeTone?.let { ViewExpr.evalTone(it, model) },
-        node.strokeColor?.let { ViewExpr.evalColor(it, model) },
-        opacity,
-    )
+    val fillTone = node.fillTone?.let { ViewExpr.evalTone(it, model) }
+    val fillColor = node.fillColor?.let { ViewExpr.evalColor(it, model) }
+    val strokeTone = node.strokeTone?.let { ViewExpr.evalTone(it, model) }
+    val strokeColor = node.strokeColor?.let { ViewExpr.evalColor(it, model) }
+    val fill = resolveV35VectorColor(v35, fillTone, fillColor, opacity)
+    val stroke = resolveV35VectorColor(v35, strokeTone, strokeColor, opacity)
     val strokePx = ((node.strokeWidth?.let { ViewExpr.evalNumber(it, model)?.toFloat() } ?: 1.5f).coerceIn(0.5f, 24f)) * scale
 
     when (node.kind) {
@@ -398,12 +806,15 @@ private fun DrawScope.drawDiagramNode(
         "line" -> {
             val x2 = (node.x2?.let { ViewExpr.evalNumber(it, model)?.toFloat() } ?: x)
             val y2 = (node.y2?.let { ViewExpr.evalNumber(it, model)?.toFloat() } ?: y)
-            val lineColor = stroke ?: fill ?: palette.ink2.copy(alpha = opacity)
+            val lineColor = stroke ?: fill ?: v35.ink2.copy(alpha = opacity)
+            val isRidgeTick = abs(x - x2) < 0.01f &&
+                (strokeColor.equals("red", ignoreCase = true) || strokeTone.equals("danger", ignoreCase = true))
             drawLine(
                 color = lineColor,
                 start = Offset(originX + x * scale, originY + y * scale),
                 end = Offset(originX + x2 * scale, originY + y2 * scale),
-                strokeWidth = strokePx,
+                strokeWidth = if (isRidgeTick) ridgeStrokePx else strokePx,
+                cap = StrokeCap.Round,
             )
         }
         "path" -> {
@@ -414,7 +825,7 @@ private fun DrawScope.drawDiagramNode(
         }
         "text" -> {
             val text = node.text?.let { ViewExpr.evalString(it, model, "") }?.takeIf { it.isNotEmpty() } ?: return
-            val textColor = fill ?: stroke ?: palette.ink.copy(alpha = opacity)
+            val textColor = fill ?: stroke ?: v35.ink2.copy(alpha = opacity)
             val measured = measurer.measure(text, style = labelStyle.copy(color = textColor), maxLines = 1)
             val anchorX = originX + x * scale
             val drawX = when (node.textAnchor) {
@@ -430,7 +841,7 @@ private fun DrawScope.drawDiagramNode(
             val childOriginX = originX + x * scale
             val childOriginY = originY + y * scale
             node.children.orEmpty().take(64).forEach { child ->
-                drawDiagramNode(child, model, palette, measurer, labelStyle, scale, childOriginX, childOriginY, opacity, depth + 1)
+                drawDiagramNode(child, model, v35, measurer, labelStyle, scale, ridgeStrokePx, childOriginX, childOriginY, opacity, depth + 1)
             }
         }
     }
@@ -516,7 +927,7 @@ internal fun parseSvgPath(d: String, originX: Float, originY: Float, scale: Floa
 
 private val SvgPathTokenRegex = Regex("[MmLlHhVvQqCcZz]|[-+]?(?:\\d+\\.?\\d*|\\.\\d+)(?:[eE][-+]?\\d+)?")
 
-/** UI v14 `formula`: structured mathematical and compute formula block with live `$expr` slots. */
+/** UI v14 `formula`: frameless editorial mathematical formula with semantic ink and borderless result wash. */
 @Composable
 internal fun ExtensionFormula(
     item: ExtensionViewItem,
@@ -525,85 +936,103 @@ internal fun ExtensionFormula(
 ) {
     val formula: ExtensionFormulaComponent = item.formula ?: return
     val reactive = LocalReactiveViewModel.current
-    val palette = PersonaTheme.palette
+    val v35 = EditorialV35.of(PersonaTheme.palette.dark)
     val type = PersonaTheme.type
-    val shapes = PersonaTheme.shapes
     val title = item.title?.takeIf { it.isNotBlank() }
     val caption = item.caption?.takeIf { it.isNotBlank() }
     val terms = formula.terms.take(32)
     if (terms.isEmpty()) return
 
-    val content: @Composable () -> Unit = {
-        Column(
-            Modifier.fillMaxWidth().padding(
-                horizontal = if (compact) Tokens.Space.flush else rowPadding,
-                vertical = if (compact) Tokens.Space.xs else Tokens.Space.m,
-            ),
-            verticalArrangement = Arrangement.spacedBy(Tokens.Space.s),
+    V35BlockSurface(modifier, compact) {
+        if (title != null) {
+            Text(title, style = type.micro.copy(fontWeight = FontWeight.Medium), color = v35.ink3, maxLines = 2, overflow = TextOverflow.Ellipsis)
+        }
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState())
+                .padding(vertical = Tokens.Space.xxs),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(Tokens.Space.s),
         ) {
-            if (title != null) {
-                Text(title, style = type.caption, color = palette.ink2, maxLines = 2, overflow = TextOverflow.Ellipsis)
-            }
-            Row(
-                Modifier
-                    .fillMaxWidth()
-                    .clip(shapes.controlShape)
-                    .background(palette.sunken)
-                    .horizontalScroll(rememberScrollState())
-                    .padding(horizontal = Tokens.Space.m, vertical = Tokens.Space.m),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(Tokens.Space.s),
-            ) {
-                terms.forEach { term -> FormulaTermNode(term, reactive.model, depth = 1) }
-            }
-            if (caption != null) {
-                Text(caption, style = type.caption, color = palette.ink3)
-            }
+            terms.forEach { term -> FormulaTermNode(term, reactive.model, v35, depth = 1, inFraction = false, isDenominator = false) }
+        }
+        if (caption != null) {
+            Text(caption, style = type.micro, color = v35.ink3)
         }
     }
-    if (compact) content() else ItemPanel(modifier) { content() }
 }
 
 @Composable
-private fun FormulaTermNode(term: ExtensionFormulaTerm, model: Map<String, JsonElement>, depth: Int) {
+private fun FormulaTermNode(
+    term: ExtensionFormulaTerm,
+    model: Map<String, JsonElement>,
+    v35: EditorialV35Palette,
+    depth: Int,
+    inFraction: Boolean,
+    isDenominator: Boolean,
+) {
     if (depth > 8) return
-    val palette = PersonaTheme.palette
     val type = PersonaTheme.type
     val text = term.text?.let { ViewExpr.evalString(it, model, "") }.orEmpty()
     val sub = term.sub?.let { ViewExpr.evalString(it, model, "") }?.takeIf { it.isNotEmpty() }
     val sup = term.sup?.let { ViewExpr.evalString(it, model, "") }?.takeIf { it.isNotEmpty() }
-    val role = resolveCellColors(
-        palette,
-        term.tone?.let { ViewExpr.evalTone(it, model) },
-        term.color?.let { ViewExpr.evalColor(it, model) },
-    )
+    val toneName = term.tone?.let { ViewExpr.evalTone(it, model) }
+    val colorName = term.color?.let { ViewExpr.evalColor(it, model) }
 
     when (term.kind) {
         "symbol" -> Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(text, style = type.bodyStrong.copy(fontStyle = FontStyle.Italic), color = role?.text ?: palette.ink, maxLines = 1)
+            Text(
+                text,
+                style = type.headline.copy(fontFamily = FontFamily.Serif, fontStyle = FontStyle.Italic, fontWeight = FontWeight.Medium),
+                color = v35.ink,
+                maxLines = 1,
+            )
             if (sup != null || sub != null) {
                 Column(Modifier.padding(start = Tokens.Space.xxs)) {
-                    if (sup != null) Text(sup, style = type.micro, color = palette.ink2, maxLines = 1)
-                    if (sub != null) Text(sub, style = type.micro, color = palette.ink2, maxLines = 1)
+                    if (sup != null) Text(sup, style = type.micro, color = v35.ink2, maxLines = 1)
+                    if (sub != null) Text(sub, style = type.micro, color = v35.ink2, maxLines = 1)
                 }
             }
         }
-        "op" -> Text(text, style = type.bodyStrong, color = palette.ink2, maxLines = 1)
+        "op" -> Text(text, style = type.code, color = v35.ink3, maxLines = 1)
         "value" -> {
-            val pill = RoundedCornerShape(Tokens.Radius.badge)
-            Row(
-                Modifier
-                    .clip(pill)
-                    .background(role?.tint ?: palette.surfaceOpaque)
-                    .border(Tokens.Size.hairline, role?.dot?.copy(alpha = 0.45f) ?: palette.line, pill)
-                    .padding(horizontal = Tokens.Space.s, vertical = Tokens.Space.xs),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(text, style = type.code.copy(fontWeight = FontWeight.SemiBold), color = role?.text ?: palette.ink, maxLines = 1)
-                if (sup != null || sub != null) {
-                    Column(Modifier.padding(start = Tokens.Space.xxs)) {
-                        if (sup != null) Text(sup, style = type.micro, color = role?.text ?: palette.ink2, maxLines = 1)
-                        if (sub != null) Text(sub, style = type.micro, color = role?.text ?: palette.ink2, maxLines = 1)
+            val inkColor = resolveV35FormulaInk(v35, toneName, colorName, inFraction, isDenominator)
+            if (inFraction) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text,
+                        style = type.code.copy(fontWeight = FontWeight.Medium, fontFeatureSettings = V35Tabular),
+                        color = inkColor,
+                        maxLines = 1,
+                    )
+                    if (sup != null || sub != null) {
+                        Column(Modifier.padding(start = Tokens.Space.xxs)) {
+                            if (sup != null) Text(sup, style = type.micro, color = inkColor, maxLines = 1)
+                            if (sub != null) Text(sub, style = type.micro, color = inkColor, maxLines = 1)
+                        }
+                    }
+                }
+            } else {
+                val wash = resolveV35FormulaResultWash(v35, toneName, colorName)
+                Row(
+                    Modifier
+                        .clip(RoundedCornerShape(Tokens.Space.s))
+                        .background(wash)
+                        .padding(horizontal = Tokens.Space.s, vertical = Tokens.Space.xs),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text,
+                        style = type.code.copy(fontWeight = FontWeight.SemiBold, fontFeatureSettings = V35Tabular),
+                        color = inkColor,
+                        maxLines = 1,
+                    )
+                    if (sup != null || sub != null) {
+                        Column(Modifier.padding(start = Tokens.Space.xxs)) {
+                            if (sup != null) Text(sup, style = type.micro, color = inkColor, maxLines = 1)
+                            if (sub != null) Text(sub, style = type.micro, color = inkColor, maxLines = 1)
+                        }
                     }
                 }
             }
@@ -612,27 +1041,35 @@ private fun FormulaTermNode(term: ExtensionFormulaTerm, model: Map<String, JsonE
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(Tokens.Space.xs),
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Tokens.Space.xs)) {
-                term.num.orEmpty().take(16).forEach { FormulaTermNode(it, model, depth + 1) }
+            Row(
+                Modifier.padding(horizontal = Tokens.Space.s),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(Tokens.Space.xs),
+            ) {
+                term.num.orEmpty().take(16).forEach { FormulaTermNode(it, model, v35, depth + 1, inFraction = true, isDenominator = false) }
             }
-            Box(Modifier.widthIn(min = Tokens.Size.box64).height(Tokens.Size.hairline).background(palette.ink2))
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Tokens.Space.xs)) {
-                term.den.orEmpty().take(16).forEach { FormulaTermNode(it, model, depth + 1) }
+            Box(Modifier.widthIn(min = Tokens.Size.box120).height(Tokens.Size.line).background(v35.fractionLine))
+            Row(
+                Modifier.padding(horizontal = Tokens.Space.s),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(Tokens.Space.xs),
+            ) {
+                term.den.orEmpty().take(16).forEach { FormulaTermNode(it, model, v35, depth + 1, inFraction = true, isDenominator = true) }
             }
         }
         "group" -> Row(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(Tokens.Space.xs),
         ) {
-            Text("(", style = type.body, color = palette.ink3)
-            term.children.orEmpty().take(16).forEach { FormulaTermNode(it, model, depth + 1) }
-            Text(")", style = type.body, color = palette.ink3)
+            Text("(", style = type.body, color = v35.ink3)
+            term.children.orEmpty().take(16).forEach { FormulaTermNode(it, model, v35, depth + 1, inFraction, isDenominator) }
+            Text(")", style = type.body, color = v35.ink3)
         }
     }
 }
 
-/** UI v14 `control_bar`: zero-roundtrip local reactive `pills` and `slider` controls bound to `View.model`. */
-@OptIn(ExperimentalLayoutApi::class)
+/** UI v14 `control_bar`: matte ink active pills in a borderless inset groove, or Muted Slate-Indigo flat slider. */
+@OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
 @Composable
 internal fun ExtensionControlBar(
     item: ExtensionViewItem,
@@ -641,74 +1078,143 @@ internal fun ExtensionControlBar(
 ) {
     val bar: ExtensionControlBarComponent = item.controlBar ?: return
     val reactive = LocalReactiveViewModel.current
-    val palette = PersonaTheme.palette
+    val v35 = EditorialV35.of(PersonaTheme.palette.dark)
     val type = PersonaTheme.type
     val currentValue = reactive.model[bar.bind]
     val label = bar.label?.takeIf { it.isNotBlank() }
 
-    val content: @Composable () -> Unit = {
-        Column(
-            Modifier.fillMaxWidth().padding(
-                horizontal = if (compact) Tokens.Space.flush else rowPadding,
-                vertical = if (compact) Tokens.Space.xs else Tokens.Space.m,
-            ),
-            verticalArrangement = Arrangement.spacedBy(Tokens.Space.s),
-        ) {
-            when (bar.kind) {
-                "pills" -> {
-                    if (label != null) {
-                        Text(label, style = type.caption, color = palette.ink2, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    }
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(Tokens.Space.xs),
-                        verticalArrangement = Arrangement.spacedBy(Tokens.Space.xs),
-                    ) {
-                        bar.options.orEmpty().take(8).forEach { option ->
-                            val selected = ViewExpr.valuesEqual(currentValue, option.value)
-                            JChip(
+    V35BlockSurface(modifier, compact) {
+        when (bar.kind) {
+            "pills" -> {
+                if (label != null) {
+                    Text(label, style = type.micro.copy(fontWeight = FontWeight.Medium), color = v35.ink2, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                val grooveShape = RoundedCornerShape(percent = 50)
+                FlowRow(
+                    Modifier
+                        .clip(grooveShape)
+                        .background(v35.inset)
+                        .padding(Tokens.Space.xxs),
+                    horizontalArrangement = Arrangement.spacedBy(Tokens.Space.xxs),
+                    verticalArrangement = Arrangement.spacedBy(Tokens.Space.xxs),
+                ) {
+                    bar.options.orEmpty().take(8).forEach { option ->
+                        val active = ViewExpr.valuesEqual(currentValue, option.value)
+                        val pillShape = RoundedCornerShape(percent = 50)
+                        Box(
+                            Modifier
+                                .clip(pillShape)
+                                .background(if (active) v35.ink else Tokens.Android.RichText.transparent)
+                                .clickable(
+                                    enabled = reactive.interactive,
+                                    role = Role.RadioButton,
+                                    onClick = { reactive.onBind(bar.bind, option.value) },
+                                )
+                                .semantics { selected = active }
+                                .padding(horizontal = Tokens.Space.m, vertical = Tokens.Space.sm),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
                                 text = option.label,
-                                selected = selected,
-                                onClick = if (reactive.interactive) ({ reactive.onBind(bar.bind, option.value) }) else null,
+                                style = type.micro.copy(
+                                    fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                                    fontFeatureSettings = V35Tabular,
+                                ),
+                                color = if (active) v35.onInk else v35.ink2,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                             )
                         }
                     }
                 }
-                "slider" -> {
-                    val min = (bar.min ?: 0.0).toFloat()
-                    val max = (bar.max ?: 100.0).coerceAtLeast(min + 0.0001).toFloat()
-                    val step = bar.step?.takeIf { it.isFinite() && it > 0.0 }?.toFloat()
-                    val numericCurrent = ((currentValue as? JsonPrimitive)?.doubleOrNull?.toFloat() ?: min).coerceIn(min, max)
-                    val formatted = ExtensionViewText.number(numericCurrent.toDouble(), bar.step) +
-                        (bar.unit?.takeIf { it.isNotBlank() }?.let { if (it == "%" || it.startsWith("°")) it else " $it" } ?: "")
-                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        Text(label.orEmpty(), Modifier.weight(1f), style = type.caption, color = palette.ink2, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        Text(formatted, style = type.callout.copy(fontWeight = FontWeight.SemiBold), color = palette.accent, maxLines = 1)
-                    }
-                    val steps = if (step != null && step > 0f) {
-                        (((max - min) / step).roundToInt() - 1).coerceIn(0, 100)
-                    } else 0
-                    Slider(
-                        value = numericCurrent,
-                        onValueChange = { raw ->
-                            val snapped = if (step != null && step > 0f) {
-                                (min + ((raw - min) / step).roundToInt() * step).coerceIn(min, max)
-                            } else raw
-                            val asDouble = snapped.toDouble()
-                            val jsonVal = if (asDouble == asDouble.toLong().toDouble()) JsonPrimitive(asDouble.toLong()) else JsonPrimitive(asDouble)
-                            reactive.onBind(bar.bind, jsonVal)
+            }
+            "slider" -> {
+                val min = (bar.min ?: 0.0).toFloat()
+                val max = (bar.max ?: 100.0).coerceAtLeast(min + 0.0001).toFloat()
+                val step = bar.step?.takeIf { it.isFinite() && it > 0.0 }?.toFloat()
+                val numericCurrent = ((currentValue as? JsonPrimitive)?.doubleOrNull?.toFloat() ?: min).coerceIn(min, max)
+                val unit = bar.unit?.takeIf { it.isNotBlank() }
+                val numberText = ExtensionViewText.number(numericCurrent.toDouble(), bar.step)
+                val unitGap = unit?.let { if (it == "%" || it.startsWith("°")) "" else " " }.orEmpty()
+                val unitSize = Tokens.Type.Label.size * (11f / 12f)
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text(label.orEmpty(), Modifier.weight(1f), style = type.micro.copy(fontWeight = FontWeight.Medium), color = v35.ink2, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(
+                        text = buildAnnotatedString {
+                            pushStyle(SpanStyle(color = v35.ink, fontWeight = FontWeight.SemiBold, fontFeatureSettings = V35Tabular))
+                            append(numberText)
+                            pop()
+                            if (unit != null) {
+                                append(unitGap)
+                                pushStyle(SpanStyle(color = v35.ink3, fontSize = unitSize, fontWeight = FontWeight.Normal))
+                                append(unit)
+                                pop()
+                            }
                         },
-                        valueRange = min..max,
-                        steps = steps,
-                        enabled = reactive.interactive,
-                        colors = SliderDefaults.colors(
-                            thumbColor = palette.accent,
-                            activeTrackColor = palette.accent,
-                            inactiveTrackColor = palette.line,
-                        ),
+                        style = type.code,
+                        maxLines = 1,
                     )
+                }
+                val steps = if (step != null && step > 0f) {
+                    (((max - min) / step).roundToInt() - 1).coerceIn(0, 100)
+                } else 0
+                Slider(
+                    value = numericCurrent,
+                    onValueChange = { raw ->
+                        val snapped = if (step != null && step > 0f) {
+                            (min + ((raw - min) / step).roundToInt() * step).coerceIn(min, max)
+                        } else raw
+                        val asDouble = snapped.toDouble()
+                        val jsonVal = if (asDouble == asDouble.toLong().toDouble()) JsonPrimitive(asDouble.toLong()) else JsonPrimitive(asDouble)
+                        reactive.onBind(bar.bind, jsonVal)
+                    },
+                    valueRange = min..max,
+                    steps = steps,
+                    enabled = reactive.interactive,
+                    thumb = { V35SliderThumb(v35) },
+                    track = { sliderState -> V35SliderTrack(sliderState, v35) },
+                )
+                val minText = ExtensionViewText.number(min.toDouble(), bar.step) + (unit?.let { "$unitGap$it" }.orEmpty())
+                val maxText = ExtensionViewText.number(max.toDouble(), bar.step) + (unit?.let { "$unitGap$it" }.orEmpty())
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    Text(minText, style = type.codeSmall.copy(fontSize = unitSize, fontFeatureSettings = V35Tabular), color = v35.ink3, maxLines = 1)
+                    Text(maxText, style = type.codeSmall.copy(fontSize = unitSize, fontFeatureSettings = V35Tabular), color = v35.ink3, maxLines = 1)
                 }
             }
         }
     }
-    if (compact) content() else ItemPanel(modifier) { content() }
+}
+
+@Composable
+private fun V35SliderThumb(v35: EditorialV35Palette) {
+    Box(
+        Modifier
+            .size(Tokens.Size.badge)
+            .clip(CircleShape)
+            .background(v35.card)
+            .padding(Tokens.Space.xxs),
+        contentAlignment = Alignment.Center,
+    ) {
+        Box(
+            Modifier
+                .size(Tokens.Size.markS)
+                .clip(CircleShape)
+                .background(v35.slateIndigo),
+        )
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun V35SliderTrack(state: SliderState, v35: EditorialV35Palette) {
+    val range = state.valueRange
+    val span = (range.endInclusive - range.start).takeIf { it > 0f } ?: 1f
+    val fraction = ((state.value - range.start) / span).coerceIn(0f, 1f)
+    Canvas(Modifier.fillMaxWidth().height(Tokens.Size.bar)) {
+        val radius = CornerRadius(size.height / 2f, size.height / 2f)
+        drawRoundRect(v35.inset, cornerRadius = radius)
+        if (fraction > 0f) {
+            drawRoundRect(v35.slateIndigo, size = Size(size.width * fraction, size.height), cornerRadius = radius)
+        }
+    }
 }

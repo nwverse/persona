@@ -134,6 +134,16 @@ class AssistantUiV14AndMcpTest {
                 assertTrue(doc.contains("bridgeVersion:'1.1'"))
                 assertTrue(doc.contains("__personaMorphHtml"))
                 assertTrue(tokens.toUpdateScript().contains("setProperty('--p-accent'"))
+                assertEquals(if (d) "#0f0f11" else "#ffffff", tokens.variables["--p-page"])
+                assertEquals(if (d) "#18181b" else "#f6f6f4", tokens.variables["--p-surface"])
+                assertEquals(if (d) "#222226" else "#ecece8", tokens.variables["--p-inset"])
+                assertEquals(if (d) "#f0f0f2" else "#18181b", tokens.variables["--p-ink"])
+                assertEquals(if (d) "#729ad1" else "#3b6399", tokens.variables["--p-accent"])
+                assertEquals(if (d) "#5da590" else "#397867", tokens.variables["--p-green"])
+                assertEquals(if (d) "#d89f6e" else "#c98a55", tokens.variables["--p-orange"])
+                assertEquals(if (d) "#dc8671" else "#bf6550", tokens.variables["--p-red"])
+                assertEquals(if (d) "#9c92d4" else "#6d62a6", tokens.variables["--p-ai"])
+                assertEquals("20px", tokens.variables["--p-radius-card"])
                 accentByCombo += "${s.name}:$d:${tokens.variables["--p-surface"]}"
             }
         }
@@ -353,5 +363,45 @@ class AssistantUiV14AndMcpTest {
                 }
             }
         }
+    }
+
+    @Test fun portraitStatGridSplitsUnitsAndNeverTruncatesCoreMetrics() {
+        val flops = persona.core.designsystem.splitStatValue("198.05 FLOP/B")
+        assertNotNull(flops)
+        assertEquals("198.05", flops!!.main)
+        assertEquals(" ", flops.sep)
+        assertEquals("FLOP/B", flops.unit)
+
+        val pct = persona.core.designsystem.splitStatValue("100.0%")
+        assertNotNull(pct)
+        assertEquals("100.0", pct!!.main)
+        assertEquals("", pct.sep)
+        assertEquals("%", pct.unit)
+
+        val tps = persona.core.designsystem.splitStatValue("22286 tok/s")
+        assertNotNull(tps)
+        assertEquals("22286", tps!!.main)
+        assertEquals(" ", tps.sep)
+        assertEquals("tok/s", tps.unit)
+
+        rule.setContent {
+            PersonaTheme(darkTheme = false, reduceMotion = true, style = AppStyle.Glass) {
+                Box(Modifier.width(360.dp)) {
+                    IntelligentCardContainer {
+                        ExtensionStatGridV35(
+                            listOf(
+                                persona.core.designsystem.JStat("Arithmetic Intensity", "198.05 FLOP/B", "Compute-Bound", persona.core.designsystem.Tone.Positive),
+                                persona.core.designsystem.JStat("Compute Util", "100.0%", "vs 312 TFLOPS"),
+                                persona.core.designsystem.JStat("Throughput", "22286 tok/s", "max(mem, compute)"),
+                            ),
+                        )
+                    }
+                }
+            }
+        }
+        rule.waitForIdle()
+        rule.onNodeWithText("198.05 FLOP/B").assertIsDisplayed()
+        rule.onNodeWithText("100.0%").assertIsDisplayed()
+        rule.onNodeWithText("22286 tok/s").assertIsDisplayed()
     }
 }

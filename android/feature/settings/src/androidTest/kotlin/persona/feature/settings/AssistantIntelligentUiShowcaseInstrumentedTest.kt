@@ -39,6 +39,7 @@ import persona.core.contracts.api.ExtensionViewSection
 import persona.core.contracts.api.VisualAnswersDensity
 import persona.core.designsystem.AppStyle
 import persona.core.designsystem.AssistantVisualSettings
+import persona.core.designsystem.EditorialV35
 import persona.core.designsystem.LocalAssistantVisualSettings
 import persona.core.designsystem.PersonaTheme
 import persona.core.designsystem.Tokens
@@ -63,14 +64,14 @@ class AssistantIntelligentUiShowcaseInstrumentedTest {
 
     private val themedHtml = """
         <style>
-          .box { padding: 14px; background: var(--p-surface); color: var(--p-ink); border-radius: var(--p-radius-card); }
-          .hdr { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; }
-          .title { font-size: 15px; font-weight: 600; }
-          .pill { font-size: 11px; padding: 3px 8px; border-radius: 999px; background: var(--p-accent-tint); color: var(--p-accent); font-weight: 600; }
+          .box { padding: 16px 18px 10px; background: var(--p-surface); color: var(--p-ink); border-radius: var(--p-radius-card); }
+          .hdr { display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; }
+          .title { font-size: 14px; font-weight: 600; letter-spacing: -0.01em; }
+          .pill { font-size: 11px; padding: 3px 9px; border-radius: 999px; background: var(--p-accent-tint); color: var(--p-accent); font-weight: 600; }
           .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
-          .stat { padding: 8px 10px; border-radius: var(--p-radius-control); background: var(--p-inset); border: 1px solid var(--p-border); }
-          .k { font-size: 11px; color: var(--p-ink-2); }
-          .v { font-size: 14px; font-weight: 700; margin-top: 2px; }
+          .stat { padding: 9px 10px; border-radius: var(--p-radius-control); background: var(--p-inset); }
+          .k { font-size: 11px; color: var(--p-ink-3); }
+          .v { font-size: 13.5px; font-weight: 600; margin-top: 3px; font-variant-numeric: tabular-nums; }
           .ok { color: var(--p-green); }
           .warn { color: var(--p-orange); }
         </style>
@@ -151,8 +152,8 @@ class AssistantIntelligentUiShowcaseInstrumentedTest {
                       "detail": "vs 312 TFLOPS"
                     },
                     {
-                      "label": "Throughput (tok/s)",
-                      "value": { "${'$'}expr": ["fixed", ["div", ["mul", ["get", "batch"], 1000], ["max", ["div", ["add", ["get", "weights_gb"], ["mul", ["get", "batch"], ["get", "kv_gb_per_seq"]]], ["get", "mem_bw_tbs"]], ["div", ["mul", ["get", "batch"], ["get", "flops_per_tok_g"]], ["get", "peak_tflops"]]]], 0] },
+                      "label": "Throughput",
+                      "value": { "${'$'}expr": ["fmt", "{0} tok/s", ["fixed", ["div", ["mul", ["get", "batch"], 1000], ["max", ["div", ["add", ["get", "weights_gb"], ["mul", ["get", "batch"], ["get", "kv_gb_per_seq"]]], ["get", "mem_bw_tbs"]], ["div", ["mul", ["get", "batch"], ["get", "flops_per_tok_g"]], ["get", "peak_tflops"]]]], 0]] },
                       "detail": "max(mem, compute)"
                     }
                   ]
@@ -200,8 +201,8 @@ class AssistantIntelligentUiShowcaseInstrumentedTest {
                   "nodes": [
                     { "kind": "rect", "x": 16, "y": 24, "w": 288, "h": 14, "rx": 4, "fill_color": "gray", "opacity": 0.2 },
                     { "kind": "rect", "x": 16, "y": 24, "w": 259, "h": 14, "rx": 4, "fill_tone": "positive" },
-                    { "kind": "line", "x": 220, "y": 14, "x2": 220, "y2": 46, "stroke_color": "red", "stroke_width": 2 },
-                    { "kind": "text", "x": 220, "y": 58, "text": "A100 Ridge (156)", "text_anchor": "middle", "fill_color": "red" }
+                    { "kind": "line", "x": 220, "y": 14, "x2": 220, "y2": 46, "stroke_color": "red", "stroke_width": 1.5 },
+                    { "kind": "text", "x": 220, "y": 58, "text": "Ridge 156", "text_anchor": "middle", "fill_color": "red" }
                   ]
                 }
               ]
@@ -234,11 +235,11 @@ class AssistantIntelligentUiShowcaseInstrumentedTest {
                     Column(
                         Modifier
                             .fillMaxSize()
-                            .background(PersonaTheme.palette.background)
+                            .background(EditorialV35.of(dark).page)
                             .safeDrawingPadding()
                             .verticalScroll(rememberScrollState())
                             .padding(Tokens.Space.l),
-                        verticalArrangement = Arrangement.spacedBy(Tokens.Space.m),
+                        verticalArrangement = Arrangement.spacedBy(Tokens.Space.l),
                     ) {
                         AssistantHtmlItem(htmlItem, htmlCard, Modifier.fillMaxWidth(), bridge)
                         AssistantBlock("showcase/0", decodeCardJson, complete = true)
@@ -248,7 +249,7 @@ class AssistantIntelligentUiShowcaseInstrumentedTest {
         }
 
         val webView = awaitWebView()
-        waitUntil("live WebView rendered with --p-* tokens, host v1.1, and SEP-1865 ui/initialize response") {
+        waitUntil("live WebView rendered with v3.5 --p-* tokens, host v1.1, and SEP-1865 ui/initialize response") {
             val snap = evalJson(
                 webView,
                 """
@@ -256,13 +257,24 @@ class AssistantIntelligentUiShowcaseInstrumentedTest {
                 return {
                   accent: (cs.getPropertyValue('--p-accent') || '').trim(),
                   surface: (cs.getPropertyValue('--p-surface') || '').trim(),
+                  green: (cs.getPropertyValue('--p-green') || '').trim(),
+                  orange: (cs.getPropertyValue('--p-orange') || '').trim(),
+                  red: (cs.getPropertyValue('--p-red') || '').trim(),
+                  ai: (cs.getPropertyValue('--p-ai') || '').trim(),
+                  radiusCard: (cs.getPropertyValue('--p-radius-card') || '').trim(),
                   ver: window.persona && window.persona.host ? window.persona.host.bridgeVersion : '',
                   hostFrozen: !!(window.persona && window.persona.host && Object.isFrozen(window.persona.host)),
                   rpcProto: window.__initResp && window.__initResp.result ? window.__initResp.result.protocolVersion : ''
                 };
                 """.trimIndent(),
             )
-            snap["accent"]?.contentOrNull?.startsWith("#") == true &&
+            snap["accent"]?.contentOrNull == "#3b6399" &&
+                snap["surface"]?.contentOrNull == "#f6f6f4" &&
+                snap["green"]?.contentOrNull == "#397867" &&
+                snap["orange"]?.contentOrNull == "#c98a55" &&
+                snap["red"]?.contentOrNull == "#bf6550" &&
+                snap["ai"]?.contentOrNull == "#6d62a6" &&
+                snap["radiusCard"]?.contentOrNull == "20px" &&
                 snap["ver"]?.contentOrNull == "1.1" &&
                 snap["hostFrozen"]?.contentOrNull == "true" &&
                 snap["rpcProto"]?.contentOrNull == Sep1865BridgeAdapter.ProtocolVersion

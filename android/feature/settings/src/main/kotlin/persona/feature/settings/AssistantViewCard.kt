@@ -461,7 +461,10 @@ private fun AssistantViewCardBody(
         onBind = { bind, value -> if (!picture) localModel = ViewExpr.applyControlBind(localModel, bind, value) },
         interactive = !picture,
     )
-    Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(Tokens.Space.s)) {
+    val unifiedV35 = remember(card, resolvedPage) { isUnifiedV35Card(card, resolvedPage) }
+    val searchAction = resolvedPage.search?.action?.id?.let { card.actions[it] }?.takeIf { it.reply != null }
+    val searchLabel = stringResource(R.string.settings_card_search)
+    val cardInner: @Composable () -> Unit = {
         if (pageName != null || onExpandFullScreen != null || compactCollapsible) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
                 if (pageName != null) {
@@ -479,8 +482,6 @@ private fun AssistantViewCardBody(
                 }
             }
         }
-        val searchAction = resolvedPage.search?.action?.id?.let { card.actions[it] }?.takeIf { it.reply != null }
-        val searchLabel = stringResource(R.string.settings_card_search)
         if (AssistantCardPresentation.searchable(presented)) key(pageName) {
             ExtensionSearchBar(presented, state, handle, submit = searchAction?.let { action ->
                 SearchSubmit(searchLabel, sending = busy && sending == action.id) { query ->
@@ -493,6 +494,8 @@ private fun AssistantViewCardBody(
         CompositionLocalProvider(
             LocalViewHtml provides { item, m -> AssistantHtmlItem(item, card, m, bridge) },
             LocalReactiveViewModel provides reactiveState,
+            LocalIntelligentCardSurface provides unifiedV35,
+            LocalExtensionCard provides (LocalExtensionCard.current || unifiedV35),
         ) {
             ExtensionViewColumn(state, handle)
         }
@@ -514,6 +517,11 @@ private fun AssistantViewCardBody(
                 }
             }
         }
+    }
+    if (unifiedV35) {
+        IntelligentCardContainer(modifier) { cardInner() }
+    } else {
+        Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(Tokens.Space.s)) { cardInner() }
     }
     confirming?.let { c ->
         val res = androidx.compose.ui.platform.LocalResources.current
