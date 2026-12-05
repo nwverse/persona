@@ -8,18 +8,24 @@
 // rule the extension page's contribution switches use.
 //
 // Credential isolation: the list and every toggle belong to the credential generation that loaded them (the login
-// token / pairing epoch, including another tab replacing the token). On a generation change the loaded rows are hidden
-// in the same render, the previous list read is aborted and its late answer fenced out, pending switch state is cleared,
-// and the list is read again under the new credential. A write started under the old generation is fenced too: its late
-// success or failure never optimistically mutates, reverts or toasts into the replacement login, so a retained old
-// category can never be applied through the new credential. This is the same mounted-control rule
-// NotificationConsumers follows (NotificationConsumers.credential.test.tsx, docs/web/web.md "Notification settings").
+// token / pairing epoch, including another tab replacing the token). The loaded snapshot carries the owner generation
+// AND the exact token read at load. On a generation change the loaded rows are hidden in the same render, the previous
+// list read is aborted and its late answer fenced out, pending switch state is cleared, and the list is read again under
+// the new credential. A toggle first re-verifies the generation and token SYNCHRONOUSLY before the optimistic mutation
+// or the request, so a token written to localStorage by another tab but whose `storage` event is still queued retires the
+// click with no PUT; a click that passes pins the token/generation onto the PUT via an explicit auth context. A write
+// started under the old generation is fenced too: its late success or failure never optimistically mutates, reverts or
+// toasts into the replacement login, so a retained old category can never be applied through the new credential. This is
+// the same mounted-control rule NotificationConsumers follows (NotificationConsumers.credential.test.tsx,
+// ExtensionAlertSettings.credential-race.test.tsx, notify-credential-order.test.ts "detects a credential replaced
+// directly in storage before dispatch", docs/web/web.md "Notification settings").
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { t } from "../../i18n";
-import { credentialOwner, errorText, isAbort, subscribeCredentialOwner } from "../../lib/api";
+import { credentialOwner, errorText, getToken, isAbort, subscribeCredentialOwner } from "../../lib/api";
 import { getState, hubHas, useStore } from "../../lib/store";
 import type { ExtensionAlertCategory } from "../../lib/extension-notifications-wire";
 import { loadAlertCategories, setAlertCategory, EXTENSION_NOTIFY_CATEGORIES_FEATURE } from "../../lib/extension-alerts";
+import type { ExtensionWriteAuth } from "../../lib/extensions";
 import { toast } from "../../ui/atoms";
 import { Group, Row, Switch } from "./SettingsParts";
 
@@ -31,8 +37,12 @@ function sameCategory(a: ExtensionAlertCategory, b: Pick<ExtensionAlertCategory,
   return a.extension === b.extension && a.id === b.id;
 }
 
-/** The categories loaded for one credential generation. `gen` is the opaque `credentialOwner()` value. */
-type LoadedCategories = { gen: string; categories: ExtensionAlertCategory[] };
+/**
+ * The categories loaded for one credential generation. `gen` is the opaque `credentialOwner()` value and `token`
+ * the exact bearer token read with the list; both are re-verified synchronously before a toggle dispatches and are
+ * pinned onto the write request (#23142 round 4).
+ */
+type LoadedCategories = { gen: string; token: string; categories: ExtensionAlertCategory[] };
 
 export function ExtensionAlertSettings() {
   // Subscribe so the section appears as soon as the hello's features arrive; the gate reads the same state the rest
@@ -55,6 +65,9 @@ export function ExtensionAlertSettings() {
       return;
     }
     const gen = credential;
+    // Capture the exact bearer token this generation loaded under, alongside the opaque generation, so a toggle can
+    // prove the credential is still the same one before it mutates or dispatches and can pin it onto the PUT.
+    const token = getToken();
     // Drop the previous generation's pending switches; the rows themselves are hidden by the generation compare
     // during render, and the old read is aborted by this cleanup.
     setPending(new Set());
@@ -63,7 +76,7 @@ export function ExtensionAlertSettings() {
     void loadAlertCategories(controller.signal).then((list) => {
       // Fence the answer: an aborted/superseded read (or a credential replacement) must not publish its categories.
       if (!alive || credentialRef.current !== gen) return;
-      setLoaded({ gen, categories: list ?? [] });
+      setLoaded({ gen, token, categories: list ?? [] });
     }).catch(() => {
       // loadAlertCategories maps every failure to null; keep the fence here for a rejected mock/transport.
     });
@@ -81,8 +94,27 @@ export function ExtensionAlertSettings() {
   const deviceCanEdit = !readOnlySession && !getState().readOnlySession;
 
   const toggle = async (category: ExtensionAlertCategory, on: boolean) => {
-    const gen = credentialRef.current;
+    const snapshot = loaded;
+    if (!snapshot) return;
     const key = categoryKey(category);
+    // Synchronous credential verification BEFORE any optimistic mutation or dispatch. credentialOwner() re-reads the
+    // token from storage and advances the owner generation when another tab replaced the credential directly (the
+    // cross-tab `storage` event can still be queued), so a stale row whose credential is no longer current is retired
+    // here: no optimistic flip and no PUT that could submit the old category through the replacement login's token.
+    // This is the direct-storage detection notify.ts performs before every save.
+    const currentOwner = credentialOwner();
+    const currentToken = getToken();
+    if (currentOwner !== snapshot.gen || currentToken !== snapshot.token) {
+      return;
+    }
+    const gen = snapshot.gen;
+    // Pin the verified credential onto the request: the PUT's Authorization header and the 401/redirect fencing use
+    // this exact token and owner generation instead of re-reading the ambient credential when the fetch is built.
+    const auth: ExtensionWriteAuth = {
+      token: snapshot.token || undefined,
+      tokenOwner: gen,
+      isAuthContextCurrent: () => credentialOwner() === gen && getToken() === snapshot.token,
+    };
     // Optimistic: the switch follows the click before the PUT answers (principle 7, fast feedback). The update is
     // gated to the generation that owns the rows this click came from.
     setLoaded((current) =>
@@ -92,7 +124,7 @@ export function ExtensionAlertSettings() {
     );
     setPending((keys) => new Set(keys).add(key));
     try {
-      await setAlertCategory(category, on);
+      await setAlertCategory(category, on, auth);
     } catch (e) {
       // A credential replacement retired this write: its late result belongs to the old login and must not touch the
       // new generation's rows, revert the optimistic value or show a toast.

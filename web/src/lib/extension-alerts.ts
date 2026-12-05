@@ -7,7 +7,7 @@
 // switch state or the category words.
 import { api } from "./api";
 import { extRoot } from "./extension-api";
-import { setContribution } from "./extensions";
+import { setContribution, type ExtensionWriteAuth } from "./extensions";
 import type { ExtensionAlertCategories, ExtensionAlertCategory } from "./extension-notifications-wire";
 
 /** The hub hello feature that announces category enforcement and the list route (server/internal/proto). */
@@ -39,7 +39,13 @@ export async function loadAlertCategories(signal?: AbortSignal): Promise<Extensi
  * Flips one category's contribution switch. This is the same PUT the extension page's contribution list uses, so the
  * mute is owner-wide, audited and reaches the extension as `initialize.active`; the returned detail is ignored here
  * because the row keeps its optimistic value and reverts on failure.
+ *
+ * `auth` is the credential context captured with the loaded rows and synchronously re-verified by the caller just
+ * before dispatch (#23142): it pins the token and owner generation onto this PUT, so the request never borrows a
+ * replacement login's token (for example another tab wrote the new token to localStorage but this tab's `storage`
+ * event is still queued). When omitted the client uses the ambient credential, as the extension page's own switches
+ * do.
  */
-export function setAlertCategory(category: ExtensionAlertCategory, enabled: boolean) {
-  return setContribution(category.extension, NOTIFICATION_CATEGORIES_POINT, category.id, enabled);
+export function setAlertCategory(category: ExtensionAlertCategory, enabled: boolean, auth?: ExtensionWriteAuth) {
+  return setContribution(category.extension, NOTIFICATION_CATEGORIES_POINT, category.id, enabled, undefined, auth);
 }

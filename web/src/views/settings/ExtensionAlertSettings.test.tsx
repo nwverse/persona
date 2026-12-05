@@ -110,7 +110,12 @@ describe("Extension alerts settings", () => {
     const sw = switchNamed("Water reminders")!;
     await act(async () => sw.click());
     expect(sw.getAttribute("aria-checked")).toBe("false"); // optimistic
-    expect(alerts.set).toHaveBeenCalledWith(hydration, false);
+    // The toggle passes the credential snapshot captured with the rows as an explicit pinned auth context.
+    expect(alerts.set).toHaveBeenCalledWith(
+      hydration,
+      false,
+      expect.objectContaining({ tokenOwner: expect.stringMatching(/^credential-\d+$/) }),
+    );
     await flush();
     expect(switchNamed("Water reminders")?.getAttribute("aria-checked")).toBe("false");
   });
@@ -129,7 +134,11 @@ describe("Extension alerts settings", () => {
     const sw = switchNamed("Movement reminders")!;
     await act(async () => sw.click());
     expect(sw.getAttribute("aria-checked")).toBe("true"); // optimistic before the answer
-    expect(alerts.set).toHaveBeenCalledWith(movement, true);
+    expect(alerts.set).toHaveBeenCalledWith(
+      movement,
+      true,
+      expect.objectContaining({ tokenOwner: expect.stringMatching(/^credential-\d+$/) }),
+    );
 
     await act(async () => {
       rejectPut(new Error("500 hub refused"));
@@ -255,7 +264,11 @@ describe("Extension alerts follow credential generation", () => {
     alerts.set.mockImplementationOnce(() => put);
     await act(async () => oldSwitch.click());
     expect(switchNamed("Water reminders")?.getAttribute("aria-checked")).toBe("false"); // optimistic
-    expect(alerts.set).toHaveBeenCalledWith(water, false);
+    expect(alerts.set).toHaveBeenCalledWith(
+      water,
+      false,
+      expect.objectContaining({ tokenOwner: expect.stringMatching(/^credential-\d+$/) }),
+    );
 
     // Replace the credential while the old PUT is still in flight; the reread answers with the new login's list.
     const nextRead = controlledRead<ExtensionAlertCategory[] | null>();
@@ -277,10 +290,15 @@ describe("Extension alerts follow credential generation", () => {
     expect(newSwitch.getAttribute("aria-checked")).toBe(String(nextCategories[1].enabled));
     expect(newSwitch.disabled).toBe(false); // the old generation's pending key was cleared
 
-    // A click on the replacement login's row saves the NEW category object through the contribution path.
+    // A click on the replacement login's row saves the NEW category object through the contribution path, pinned to
+    // the replacement token/generation captured with that list.
     alerts.set.mockResolvedValue(undefined);
     await act(async () => newSwitch.click());
-    expect(alerts.set).toHaveBeenLastCalledWith(nextCategories[1], false);
+    expect(alerts.set).toHaveBeenLastCalledWith(
+      nextCategories[1],
+      false,
+      expect.objectContaining({ token: "test-token-b", tokenOwner: expect.stringMatching(/^credential-\d+$/) }),
+    );
     await flush();
     expect(switchNamed("Water reminders (new)")?.getAttribute("aria-checked")).toBe("false");
   });

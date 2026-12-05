@@ -341,10 +341,22 @@ export const extensionDetail = (id: string, options?: Pick<Parameters<typeof api
   return (client ? client.request<HubExtensionDetail>(path) : api<HubExtensionDetail>(path, options)).then(detailOf);
 };
 
-function extensionWrite(id: string, path: string, mutation: { method: "PUT" | "DELETE"; json?: unknown }, client?: ScopedAssistantClient, preserveEntries = false) {
+/**
+ * Explicit credential context for a write that belongs to a loaded credential generation (#23142). When a caller
+ * loaded rows under one login and then verifies that the credential is still current at dispatch, it pins the token
+ * and owner generation here so the request's `Authorization` header and the 401/redirect fencing cannot borrow a
+ * replacement login's token (a cross-tab token swap whose `storage` event is still queued). Omitted, `api` reads the
+ * ambient token at request time as before.
+ */
+export type ExtensionWriteAuth = Pick<NonNullable<Parameters<typeof api>[1]>, "token" | "tokenOwner" | "isAuthContextCurrent">;
+
+function extensionWrite(id: string, path: string, mutation: { method: "PUT" | "DELETE"; json?: unknown }, client?: ScopedAssistantClient, preserveEntries = false, auth?: ExtensionWriteAuth) {
   const request = client?.request ?? api;
   const endpoint = withEntryLists(`${base(id)}/${path}`);
-  return request<HubExtensionDetail>(preserveEntries ? `${endpoint}&preserve_entries=1` : endpoint, mutation).then(detailOf);
+  // Merge the pinned credential context after the mutation so the method/body stay authoritative; the scoped
+  // assistant client ignores these REST-only fields (the alert path always calls the ambient `api`, no client).
+  const init = { ...mutation, ...(auth ?? {}) };
+  return request<HubExtensionDetail>(preserveEntries ? `${endpoint}&preserve_entries=1` : endpoint, init).then(detailOf);
 }
 /** After a change that can start, stop or reconfigure an extension: its entries, cards and sections are asked for again. */
 export const changed = <T>(r: T): T => {
@@ -354,8 +366,8 @@ export const changed = <T>(r: T): T => {
 };
 export const setExtensionEnabled = (id: string, enabled: boolean, cascade = false, client?: ScopedAssistantClient) =>
   extensionWrite(id, "enabled", { method: "PUT", json: { enabled, ...(cascade ? { cascade } : {}) } }, client).then(changed);
-export const setContribution = (id: string, point: string, cid: string, enabled: boolean, client?: ScopedAssistantClient) =>
-  extensionWrite(id, `contributions/${enc(point)}/${enc(cid)}`, { method: "PUT", json: { enabled } }, client).then(changed);
+export const setContribution = (id: string, point: string, cid: string, enabled: boolean, client?: ScopedAssistantClient, auth?: ExtensionWriteAuth) =>
+  extensionWrite(id, `contributions/${enc(point)}/${enc(cid)}`, { method: "PUT", json: { enabled } }, client, false, auth).then(changed);
 export const setExtensionAutoUpgrade = (id: string, auto: boolean, client?: ScopedAssistantClient) =>
   extensionWrite(id, "auto-upgrade", { method: "PUT", json: { auto } }, client);
 /** The auto-upgrade switch for all market extensions; a hub from before it has no route (null). */

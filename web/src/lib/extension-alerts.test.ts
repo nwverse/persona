@@ -77,4 +77,19 @@ describe("extension alert categories", () => {
     expect(put?.[0]).toContain("/extensions/health-reminders/-/contributions/notification_categories/movement");
     expect(put?.[1].json).toEqual({ enabled: true });
   });
+
+  it("pins the loaded generation's credential context onto the PUT when the caller verifies it", async () => {
+    apiMock.mockResolvedValueOnce({});
+    const category = categories[1]; // health-reminders / hydration
+    const isCurrent = () => true;
+    await setAlertCategory(category, false, { token: "test-token-a", tokenOwner: "credential-7", isAuthContextCurrent: isCurrent });
+    const put = apiMock.mock.calls.find((call) => call[1]?.method === "PUT");
+    expect(put?.[1]).toMatchObject({
+      method: "PUT",
+      json: { enabled: false },
+      token: "test-token-a",
+      tokenOwner: "credential-7",
+      isAuthContextCurrent: isCurrent,
+    });
+  });
 });
