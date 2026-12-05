@@ -13,6 +13,7 @@
 export type TodosV2AutoSeen = 'off' | 'subtasks' | 'all_autonomous';
 
 export const LAB_ID_TODOS_V2: string = 'todos_v2';
+export const LAB_ID_TIMELINE_HIGHLIGHTS: string = 'timeline_highlights';
 export const TODOS_V2_MANAGER_HEADER: string = 'X-Persona-Manager';
 
 export const TODOS_V2_AUTO_SEEN_OPTIONS: readonly TodosV2AutoSeen[] = ['off', 'subtasks', 'all_autonomous'];
@@ -140,6 +141,28 @@ export function buildTodosV2TogglePayload(value: boolean, expected: boolean): Re
   const payload: Record<string, Object> = {};
   payload['todos_v2'] = value;
   payload['expected_todos_v2'] = expected;
+  return payload;
+}
+
+export function isTimelineHighlightsSupported(raw: Record<string, Object> | undefined): boolean {
+  if (!raw) return false;
+  return typeof raw['timeline_highlights'] === 'boolean';
+}
+
+/**
+ * Assistant Labs `timeline_highlights` defaults to `false` when omitted by older hubs.
+ */
+export function resolveTimelineHighlightsEnabled(raw: Record<string, Object> | undefined, fallback: boolean = false): boolean {
+  if (!raw) return fallback;
+  const flag = raw['timeline_highlights'];
+  if (typeof flag === 'boolean') return flag;
+  return fallback;
+}
+
+export function buildTimelineHighlightsTogglePayload(value: boolean, expected: boolean): Record<string, Object> {
+  const payload: Record<string, Object> = {};
+  payload['timeline_highlights'] = value;
+  payload['expected_timeline_highlights'] = expected;
   return payload;
 }
 
