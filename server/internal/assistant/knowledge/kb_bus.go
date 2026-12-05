@@ -28,9 +28,10 @@ import (
 // fails its own tests, and TestModuleAnswersTheHubsCallsAsRequestDoes holds the listed ones to the kernel's answers.
 //
 // Only tests call Request, Event and RPCRequest since the bus answers through the kernel (#22702): the root's kb tests
-// and knowledge_ui_test.go, and this package's. They are test hooks outside hooks.go, which archguard's
-// TestComponentTestHooksOnlyShrink does not count: unexport or delete them once those tests ask the kernel
-// (Registry.Answer and Event) or move into this package (#22701).
+// and knowledge_ui_test.go, and this package's. They are test hooks, with End, that cannot live in hooks.go (other
+// code uses their names: http.Request, Registry.Event), so archguard's componentTestEntries lists them by name and
+// keeps production code off them: unexport or delete them once those tests ask the kernel (Registry.Answer, Event
+// and Stopped) or move into this package (#22701).
 func (c *Component) Request(ctx context.Context, method string, params json.RawMessage) (any, bool, error) {
 	if !assistantwire.IsModuleMethod(method) {
 		return nil, false, nil

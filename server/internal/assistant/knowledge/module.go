@@ -47,9 +47,9 @@ func (m Module) Register(k seam.Kernel) {
 	m.c.kernel = &k
 	m.c.routes()
 	m.c.bus(k)
-	k.Loop(seam.NewLoopName("knowledge-archive"), m.c.Loop)        // archiving, compressing and keeping it up (kb.go)
-	k.Loop(seam.NewLoopName("knowledge-history"), m.c.HistoryLoop) // importing chats' older history, off by default
-	k.Helloed(m.c.FileWaiting)                                     // the agents' turns that wait for the hub's kb settings
+	k.Loop(seam.NewLoopName("knowledge-archive"), m.c.loop)        // archiving, compressing and keeping it up (kb.go)
+	k.Loop(seam.NewLoopName("knowledge-history"), m.c.historyLoop) // importing chats' older history, off by default
+	k.Helloed(m.c.fileWaiting)                                     // the agents' turns that wait for the hub's kb settings
 	k.Stopped(m.c.End)                                             // the data directory goes for good
 }
 

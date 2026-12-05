@@ -1130,8 +1130,9 @@ of entry goes through the same design. The central lists keep the entries they h
   2. the Inbox's routes, bus methods, hooks and snapshot part (S4, #15418), as the module "inbox"
      (`server/internal/assistant/inbox_module.go`);
   3. the knowledge base's bus methods, events, loops and hello and stop hooks (#22702), as the module "knowledge"
-     (`server/internal/assistant/knowledge/module.go`), with the raw bus method and the event, hello and stop slots,
-     and the `Loop` slot `registerLoop` adds its loops through (#16163);
+     (`server/internal/assistant/knowledge/module.go`), with the raw bus method and the event, hello and stop slots.
+     Its loops take the `Loop` slot #16163 designed, `server/internal/assistant/kernel/seam/loops.go` as draft
+     #16183 wrote it, which `registerLoop` then adds the listed loops through;
   4. `registerRoutes` and `registerLoop` (#7891);
   5. `registerTools`, with or just before the Inbox's tools (S5).
 
@@ -1378,7 +1379,12 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   `Host` that the kernel could carry, and why, is in its `module.go`.
   A component's test hooks, the entry points only the root's integration tests still use, live in one `hooks.go` and
   only shrink: `TestComponentTestHooksOnlyShrink` holds their number and
-  `TestComponentTestHooksAreNotCalledInProduction` keeps production code off them.
+  `TestComponentTestHooksAreNotCalledInProduction` keeps production code off them. The few whose names production
+  code also uses for other things (`http.Request`, `Registry.Event`), entry points it called until the kernel took
+  their calls over, are listed by name in archguard's `componentTestEntries` instead, and
+  `TestComponentTestEntriesOnlyShrink` and `TestComponentTestEntriesAreNotCalledInProduction` hold them the same way:
+  the knowledge base's `Request`, `Event`, `RPCRequest` and `End` (#22702), which go once the root's tests ask the
+  kernel (`Registry.Answer`, `Event`, `Stopped`) or move into the component.
 
 - **The ratchet**: `TestAssistantRootOnlyShrinks` (`server/internal/archguard/assistant_root_test.go`) counts the root
   package from its source, every file whatever its build constraints, against
