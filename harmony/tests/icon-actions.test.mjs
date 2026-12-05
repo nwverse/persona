@@ -69,7 +69,7 @@ test('magnified project and Agent views keep symbols inside their slots and give
  }
  assert.match(projects, /this\.narrowOutline\(\)[\s\S]{0,120}Column\(\{space:3\}\)[\s\S]{0,110}Text\(line\.tree!\.title\)/);
  assert.match(projects, /GridRow\(\{columns:this\.narrowOutline\(\) \? 1 : 2/);
- assert.match(agents, /Text\(tr\(QUICK_LABELS\[key\]\)\)\.fontSize\(Tokens\.interfaceFontVp\(15,this\.environment\.fontScale\)\)/);
+ assert.match(agents, /Text\(tr\(QUICK_LABELS\[key\]\)\)\.fontSize\(Tokens\.interfaceFontVp\(this\.isCompact \? 13 : this\.compactRoot \? 14 : 15,\s*this\.environment\.fontScale\)\)/);
  assert.match(picker, /TextInput\(\{text:this\.address[^\n]+\.height\(PhoneStyle\.groupedRowHeight\(nativeEnvironment\.fontScale\)\)\.fontSize\(Tokens\.interfaceFontVp\(13,nativeEnvironment\.fontScale\)\)/);
  assert.match(launch, /width\(this\.agentSize\(144,181\.67\)\)\.height\(this\.machineCardHeight\(row\)\)/);
  assert.match(launch, /Wire\.text\(row\.data\(\),'hostname'\) \|\| tr\('online'\)/);
@@ -87,7 +87,7 @@ test('magnified Inbox filters can grow and row icons keep their layout slots', (
   const filters = source.slice(source.indexOf('@Builder choiceBar()'), source.indexOf('private groupOpen('));
   const list = source.slice(source.indexOf('@Builder sectionHeading('), source.indexOf('@Builder header()'));
 
-  assert.match(filters, /Text\(tr\(inboxTierLabel\(choice.key\)\)\)\.fontSize\(14\)\.maxFontScale\(Tokens.navigationTextMaxScale\)/);
+  assert.match(filters, /Text\(tr\(inboxTierLabel\(choice\.key\)\)\)\.fontSize\(Tokens\.typeSize\('secondary', this\.listCompact\(\)\)\)\.maxFontScale\(Tokens\.navigationTextMaxScale\)/);
   assert.match(filters, /height\(PhoneStyle\.sidebarMetric\(44,this.environment.fontScale\)\)/);
   assert.equal((filters.match(/responseRegion\(this\.chipTouchRegion\(\)\)/g) || []).length, 2);
   assert.match(filters, /const height = PhoneStyle\.sidebarMetric\(44, this.environment.fontScale\)/);
@@ -98,7 +98,7 @@ test('magnified Inbox filters can grow and row icons keep their layout slots', (
   assert.ok(list.indexOf('this.sourceBar()') < list.indexOf('this.inboxSearch(true)'));
   assert.match(filters, /this.workspace.sourceFilter=account \|\| clear \? 'all' : value/);
   assert.match(filters, /this.workspace.accountFilter=account && !clear \? value : 'all'/);
-  assert.match(list, /minHeight:PhoneStyle\.sidebarMetric\(44,this.environment.fontScale\)/);
+  assert.match(list, /minHeight:this\.isSectionTappable\(section\) \? 36 : 28[\s\S]*ButtonStyles\.barTouchRegion\(36\)/);
 });
 
 test('compact navigation keeps the back and close marks legible independently of the button frame', () => {

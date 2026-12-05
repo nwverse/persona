@@ -40,6 +40,12 @@ func (s *Service) delegable(ix proto.Interaction) (forget func()) {
 	if !hello.Agents.Delegate.On() {
 		return nil
 	}
+	if s.agentCardsToOwner(ctx) && s.ownerKeepsAgentCard(ctx, ix) {
+		return nil // the owner answers their Agents' questions themselves (ask_owner.go, #20354)
+	}
+	if ownerAuthLinkQuestion(ix) {
+		return nil // external login / OAuth / SSO authorization links go straight to the owner
+	}
 	c, hasSession := s.session(ctx, ix.MachineID, ix.SessionID)
 	var sessionPtr *proto.Session
 	if hasSession {
@@ -423,6 +429,11 @@ func (s *Service) serveReanswer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	status, err := s.reanswerFor(r.Context(), r.PathValue("id"), body.Answers, r.Header.Get(RoleHeader) == roleExtension)
+	var refused *ownerOnlyReanswer
+	if errors.As(err, &refused) {
+		s.refuseOwnerOnly(w, r, refused.ix, refused.card, "reanswer")
+		return
+	}
 	if err != nil {
 		apierr.Write(w, status, err)
 		return
@@ -450,6 +461,11 @@ func (s *Service) reanswerFor(ctx context.Context, id string, answers map[string
 		return http.StatusConflict, errNotDelegated
 	}
 	ix := rec.Interaction
+	// A changed answer is the owner's word to the agent: an extension may not give it for a card the owner alone
+	// decides (owner_only_cards.go); it has no decline to fall back to.
+	if card := ownerOnlyCardOf(ix); ext && card.ownerOnly() {
+		return http.StatusForbidden, &ownerOnlyReanswer{ix: ix, card: card}
+	}
 	var items []prompts.AgentReanswerItem
 	kept := map[string]string{}
 	for _, q := range ix.Questions {

@@ -48,22 +48,32 @@ const (
 )
 
 type usageWindowsState struct {
-	round        sync.Mutex // one refreshUsageWindows at a time: the schedule's and usage.windows.refresh's
-	mu           sync.Mutex
-	off          bool // the hub said usage_windows false
-	cancel       context.CancelFunc
-	at           time.Time
-	accounts     map[string]proto.UsageNodeAccount // by reporting source
-	claudeProbes map[string]claudeUsageProbe       // by realPath(configDir): last probe time and next reset
-	agyProbes    map[string]agyUsageProbe          // by launcher name
+	round              sync.Mutex // one refreshUsageWindows at a time: the schedule's and usage.windows.refresh's
+	restore            sync.Once
+	disk               sync.Mutex // orders saves and removal without holding mu during disk writes
+	mu                 sync.Mutex
+	off                bool // the hub said usage_windows false
+	cancel             context.CancelFunc
+	at                 time.Time
+	accounts           map[string]proto.UsageNodeAccount // by reporting source
+	dirty              bool                              // accounts need saving
+	scanRestored       bool                              // still need to scan local files over the restored samples
+	scanGen            uint64                            // bumps on completed local/poll scans so concurrent snapshots keep runtime updates
+	builtinAgyInferred bool                              // current built-in runtime:agy entry came from local-status backfill (legacy companion)
+	claudeProbes       map[string]claudeUsageProbe       // by realPath(configDir): last probe time and next reset
+	agyProbes          map[string]agyUsageProbe          // by launcher name
 }
 
 // setUsageWindows is the hub's word (node.configure usage_windows): whether the node reads the windows at all. Off
 // forgets what was read.
 func (n *Node) setUsageWindows(on bool) {
 	st := &n.usageWin
+	if !on {
+		st.restore.Do(func() {}) // Skip any startup restore that has not started.
+	}
+	st.disk.Lock()
+	defer st.disk.Unlock()
 	st.mu.Lock()
-	defer st.mu.Unlock()
 	st.off = !on
 	if !on {
 		if st.cancel != nil {
@@ -71,11 +81,17 @@ func (n *Node) setUsageWindows(on bool) {
 		}
 		st.at, st.accounts, st.claudeProbes = time.Time{}, nil, nil
 		st.agyProbes = nil
+		st.dirty, st.scanRestored, st.builtinAgyInferred = false, false, false
+	}
+	st.mu.Unlock()
+	if !on {
+		n.removeUsageWindowsFile()
 	}
 }
 
 // runUsageWindows polls on a schedule so that an answer is never a cold scan for the hub.
 func (n *Node) runUsageWindows(ctx context.Context) {
+	n.restoreUsageWindows(time.Now())
 	t := time.NewTimer(usageWindowsFirst)
 	defer t.Stop()
 	for {
@@ -92,6 +108,7 @@ func (n *Node) runUsageWindows(ctx context.Context) {
 // refreshUsageWindows keeps CLI / app-server calls outside the lock, so an RPC can still read local files or return the
 // last sample while the CLIs check accounts. Disabling polling also cancels and discards an in-flight round.
 func (n *Node) refreshUsageWindows(ctx context.Context) {
+	n.restoreUsageWindows(time.Now())
 	st := &n.usageWin
 	st.round.Lock()
 	defer st.round.Unlock()
@@ -115,10 +132,9 @@ func (n *Node) refreshUsageWindows(ctx context.Context) {
 	agyUpdates := n.collectAgyWrapperUsage(ctx, prevAgyProbes, found)
 
 	st.mu.Lock()
-	defer st.mu.Unlock()
 	st.cancel = nil
 	if ctx.Err() == nil {
-		st.at = time.Now()
+		now := time.Now()
 		if len(probeUpdates) > 0 {
 			if st.claudeProbes == nil {
 				st.claudeProbes = map[string]claudeUsageProbe{}
@@ -133,26 +149,57 @@ func (n *Node) refreshUsageWindows(ctx context.Context) {
 			}
 			maps.Copy(st.agyProbes, agyUpdates)
 		}
-		st.accounts = mergeUsage(st.accounts, found, st.at)
+		st.setAccounts(mergeUsage(st.accounts, found, now), now)
+		st.scanRestored = false
+		st.scanGen++
 	}
+	st.mu.Unlock()
+	n.persistUsageWindows()
 }
 
 // usageSnapshot is usage.windows: the last poll, or local files until the first poll finishes.
 func (n *Node) usageSnapshot() proto.UsageSnapshot {
+	n.restoreUsageWindows(time.Now())
 	st := &n.usageWin
 	st.mu.Lock()
-	defer st.mu.Unlock()
 	if st.off {
+		st.mu.Unlock()
 		return proto.UsageSnapshot{Accounts: []proto.UsageNodeAccount{}}
 	}
-	if st.accounts == nil {
-		st.at = time.Now()
-		st.accounts = n.collectUsageWindows(st.at, n.usageWindowCodexHomes())
+	if st.accounts != nil && !st.scanRestored {
+		view := maps.Clone(st.accounts)
+		at := st.at
+		st.mu.Unlock()
+		return formatUsageSnapshot(view, at)
 	}
-	view := make(map[string]proto.UsageNodeAccount, len(st.accounts))
-	for k, a := range st.accounts {
-		view[k] = a
+	gen := st.scanGen
+	st.mu.Unlock()
+
+	now := time.Now()
+	found := n.collectUsageWindows(now, n.usageWindowCodexHomes())
+
+	st.mu.Lock()
+	if st.off {
+		st.mu.Unlock()
+		return proto.UsageSnapshot{Accounts: []proto.UsageNodeAccount{}}
 	}
+	scanned := false
+	if st.scanGen == gen {
+		st.setAccounts(mergeUsage(st.accounts, found, now), now)
+		st.scanRestored = false
+		st.scanGen++
+		scanned = true
+	}
+	view := maps.Clone(st.accounts)
+	at := st.at
+	st.mu.Unlock()
+	if scanned {
+		n.persistUsageWindows()
+	}
+	return formatUsageSnapshot(view, at)
+}
+
+func formatUsageSnapshot(view map[string]proto.UsageNodeAccount, at time.Time) proto.UsageSnapshot {
 	dedupeClaudeUsage(view, claudeUsageNow().UTC())
 	dedupeAgyUsage(view)
 	keys := make([]string, 0, len(view))
@@ -160,7 +207,7 @@ func (n *Node) usageSnapshot() proto.UsageSnapshot {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
-	out := proto.UsageSnapshot{Enabled: true, CollectedAt: st.at, Accounts: []proto.UsageNodeAccount{}}
+	out := proto.UsageSnapshot{Enabled: true, CollectedAt: at, Accounts: []proto.UsageNodeAccount{}}
 	for _, k := range keys {
 		out.Accounts = append(out.Accounts, view[k])
 	}
@@ -219,7 +266,7 @@ func (n *Node) runtimeUsageWindows(h *runtimeConn, params json.RawMessage, now t
 	a.Name = strings.TrimSpace(a.Name)
 	a.Plan = strings.TrimSpace(a.Plan)
 	if a.Provider == "" || len(a.Provider) > 64 || a.Name == "" || len(a.Name) > 128 || len(a.Plan) > 128 || len(accountKey) > 128 ||
-		a.SampledAt.IsZero() || now.Sub(a.SampledAt) > usageWindowsMaxAge || a.SampledAt.After(now.Add(5*time.Minute)) ||
+		!validUsageSampleTime(a.SampledAt, now) ||
 		a.Windows == nil || len(a.Windows) > 32 {
 		return
 	}
@@ -239,50 +286,114 @@ func (n *Node) runtimeUsageWindows(h *runtimeConn, params json.RawMessage, now t
 	a.ReadingSource = "" // A runtime event is independent of this node's rollout reader.
 	a.Windows = liveWindows(windows, now)
 	a.SampledAt = a.SampledAt.UTC()
-	inferredLocally := enrichLegacyAgyUsage(&a, &accountKey, now)
 
 	h.mu.Lock()
 	base := "runtime:" + h.hello.Runtime
 	h.mu.Unlock()
+	isBuiltinAgy := base == "runtime:"+agyRuntimeID && isAgyUsageProvider(a.Provider)
+	n.restoreUsageWindows(now)
+	st := &n.usageWin
+	skipLocalStatus := false
+	if isBuiltinAgy && accountKey == "" && strings.EqualFold(a.Name, "Antigravity") {
+		st.mu.Lock()
+		if st.off {
+			st.mu.Unlock()
+			return
+		}
+		skipLocalStatus = !st.builtinAgyInferred && hasBuiltinAgyNamedOrKeyedEntry(st.accounts)
+		st.mu.Unlock()
+	}
+	var inferredLocally bool
+	if !skipLocalStatus {
+		inferredLocally = enrichLegacyAgyUsage(&a, &accountKey, now)
+	}
 	source := base
 	if accountKey != "" {
 		source += ":" + accountKey
 	}
-	st := &n.usageWin
 	st.mu.Lock()
-	defer st.mu.Unlock()
 	if st.off {
+		st.mu.Unlock()
 		return
 	}
-	if st.accounts == nil {
-		st.accounts = map[string]proto.UsageNodeAccount{}
-	}
 	if previous, ok := st.accounts[source]; ok && a.SampledAt.Before(previous.SampledAt) {
+		st.mu.Unlock()
+		return
+	}
+	accounts := st.copyAccounts()
+	if isBuiltinAgy {
+		switch {
+		case inferredLocally:
+			// Never let a concurrent local-status probe overwrite a modern verified or named built-in runtime:agy entry.
+			if !st.builtinAgyInferred && hasBuiltinAgyNamedOrKeyedEntry(accounts) {
+				st.mu.Unlock()
+				return
+			}
+		case accountKey == "" && strings.EqualFold(a.Name, "Antigravity"):
+			// Preserve an existing modern verified/named built-in runtime:agy snapshot across transient GetUserStatus
+			// failures (or tier-only placeholder responses) without forging a newer timestamp or duplicate entry.
+			if !st.builtinAgyInferred && hasBuiltinAgyNamedOrKeyedEntry(accounts) {
+				st.mu.Unlock()
+				return
+			}
+			if st.builtinAgyInferred && !replaceBuiltinAgyRuntimeUsage(accounts, source, a.SampledAt) {
+				st.mu.Unlock()
+				return
+			}
+		default:
+			if !replaceBuiltinAgyRuntimeUsage(accounts, source, a.SampledAt) {
+				st.mu.Unlock()
+				return
+			}
+		}
+	}
+	if inferredLocally && !replaceSingleAgyRuntimeUsage(accounts, base, a.SampledAt) {
+		st.mu.Unlock()
 		return
 	}
 	if accountKey != "" {
-		if inferredLocally && !replaceSingleAgyRuntimeUsage(st.accounts, base, a.SampledAt) {
-			return
-		}
-		if legacy, ok := st.accounts[base]; ok && (strings.EqualFold(legacy.Provider, a.Provider) ||
+		if legacy, ok := accounts[base]; ok && (strings.EqualFold(legacy.Provider, a.Provider) ||
 			isAgyUsageProvider(legacy.Provider) && isAgyUsageProvider(a.Provider)) {
-			delete(st.accounts, base)
+			delete(accounts, base)
 		}
 	}
 	if len(a.Windows) == 0 {
-		delete(st.accounts, source)
+		delete(accounts, source)
 	} else {
-		st.accounts[source] = proto.UsageNodeAccount{UsageAccount: a, AccountKey: accountKey, SourceKey: source}
+		accounts[source] = proto.UsageNodeAccount{UsageAccount: a, AccountKey: accountKey, SourceKey: source}
 	}
-	st.at = now
+	st.setAccounts(accounts, now)
+	if isBuiltinAgy {
+		st.builtinAgyInferred = inferredLocally && len(a.Windows) > 0
+		if !inferredLocally && (accountKey != "" || !strings.EqualFold(a.Name, "Antigravity")) {
+			invalidateAgyIdentityCache()
+		}
+	}
+	st.mu.Unlock()
+	n.persistUsageWindows()
+}
+
+func (n *Node) readableUsageCodexHomes(homes []string) []string {
+	if n.codices == nil || len(homes) == 0 {
+		return homes
+	}
+	deadline := time.Now().Add(n.codexHomeListBudget())
+	out := make([]string, 0, len(homes))
+	for _, home := range homes {
+		if n.codexHomeReadable(home, deadline) {
+			out = append(out, home)
+		}
+	}
+	return out
 }
 
 // collectUsageWindows reads the local files of every source once.
 func (n *Node) collectUsageWindows(now time.Time, homes []string) map[string]proto.UsageNodeAccount {
 	out := map[string]proto.UsageNodeAccount{}
-	for _, home := range homes {
-		if a, ok := codexUsageAccount(home, now); ok {
-			source := codexUsageKey(realPath(home))
+	pass := newCodexListPass()
+	for _, home := range n.readableUsageCodexHomes(homes) {
+		if a, ok := codexUsageAccountIn(home, now, pass); ok {
+			source := codexUsageKey(usageRealPath(home))
 			out["codex:"+source] = proto.UsageNodeAccount{UsageAccount: a, SourceKey: source}
 		}
 	}
@@ -303,12 +414,15 @@ func (n *Node) collectUsageWindows(now time.Time, homes []string) map[string]pro
 	return out
 }
 
+var usageRealPath = realPath
+
 // The registry may list the default home again through an alias. Poll one source for each physical home, using
 // the first spelling to start the app-server with the same CODEX_HOME as the existing local install.
+// Filter unreachable or blocked homes before resolving symlinks so offline mounts cannot stall the caller.
 func (n *Node) usageWindowCodexHomes() []string {
 	seen := map[string]bool{}
-	return slices.DeleteFunc(n.usageCodexHomes(), func(home string) bool {
-		path := realPath(home)
+	return slices.DeleteFunc(n.readableUsageCodexHomes(n.usageCodexHomes()), func(home string) bool {
+		path := usageRealPath(home)
 		duplicate := seen[path]
 		seen[path] = true
 		return duplicate
@@ -346,7 +460,15 @@ func containsString(list []string, s string) bool {
 
 // codexUsageAccount is the account a Codex home is signed in to, as its newest rollout last saw it.
 func codexUsageAccount(home string, now time.Time) (proto.UsageAccount, bool) {
-	for i, r := range rollouts(home) {
+	return codexUsageAccountIn(home, now, nil)
+}
+
+func codexUsageAccountIn(home string, now time.Time, pass *codexListPass) (proto.UsageAccount, bool) {
+	list, ok := rolloutsIn(home, pass)
+	if !ok {
+		return proto.UsageAccount{}, false
+	}
+	for i, r := range list {
 		if i >= usageWindowsScan || now.Sub(r.mtime) > usageWindowsMaxAge {
 			break
 		}

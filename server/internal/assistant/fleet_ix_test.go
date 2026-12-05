@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_fleet
+
 package assistant
 
 import (
@@ -324,12 +326,73 @@ func TestTrimScreen(t *testing.T) {
 	}
 }
 
-// ---- resumable cards ----
+func TestAnnounceKeepsUnroutedInternalPlanInAppAndPushesOwnerPlan(t *testing.T) {
+	now := time.Now().UTC()
+	plan := proto.Interaction{
+		ID: "ix_unrouted_internal_plan", MachineID: "mac", SessionID: "s1", Kind: proto.IxPlan,
+		ToolName: "ExitPlanMode", Plan: "Run routine checks and report the result.",
+		CreatedAt: now, ExpiresAt: now.Add(time.Hour),
+	}
+	ft := newFleetTestNoStore(t)
+	setSettings(t, ft.s, func(v *Settings) {
+		v.Main, v.MachineID = "conv1", "server"
+	})
+	ft.hold(plan)
+	ft.s.announce(plan)
+	waitFor(t, "route-unavailable work event", func() bool {
+		return len(workEventsOf(ft.s, "ask_internal_unavailable")) == 1
+	})
+	if got := ft.pushesOf(assistantwire.NotifyInput, 1, 100*time.Millisecond); len(got) != 0 {
+		t.Fatalf("unrouted internal plan pushed to the owner: %+v", got)
+	}
+	if !ft.hubCards()[plan.ID] {
+		t.Fatal("the unrouted plan is not visible on the hub")
+	}
+	if got, pending := ft.s.pendingIx(plan.ID); !pending || got.Delegating {
+		t.Fatalf("unrouted plan state = pending %v, card %+v", pending, got)
+	}
+	if err := ft.s.resolve(plan.ID, proto.Resolution{Dismiss: true}); err != nil {
+		t.Fatal(err)
+	}
 
-func resumable(id string) proto.Interaction {
-	return proto.Interaction{ID: id, MachineID: "mac", SessionID: "s1", Kind: proto.IxPermission, OutwardWrite: true,
-		ExpiresAt: time.Now().Add(time.Hour), Resumable: true}
+	owner := plan
+	owner.ID, owner.DecisionClass, owner.CreatedAt = "ix_owner_money_plan", proto.DecisionMoney, now.Add(time.Second)
+	owner.ExpiresAt = owner.CreatedAt.Add(time.Hour)
+	ft = newFleetTestNoStore(t)
+	ft.hold(owner)
+	ft.s.announce(owner)
+	if got := ft.pushesOf(assistantwire.NotifyInput, 1, time.Second); len(got) != 1 {
+		t.Fatalf("owner plan pushes = %d, want 1", len(got))
+	}
+	if _, pending := ft.s.pendingIx(owner.ID); !pending {
+		t.Fatal("the owner plan was not kept pending for an answer")
+	}
 }
+
+func TestWorkCardBypassesUnroutedInternalAgentHold(t *testing.T) {
+	ft := newFleetTestNoStore(t)
+	now := time.Now()
+	for _, tc := range []struct {
+		name, tool string
+	}{
+		{name: "work card", tool: workCardTool},
+		{name: "session review", tool: sessionReviewTool},
+		{name: "tool loop", tool: toolLoopCardTool},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ix := proto.Interaction{
+				ID: "ix_manager_card_" + tc.tool, MachineID: "box", SessionID: "s1", Kind: proto.IxQuestion,
+				ToolName: tc.tool, Questions: []proto.Question{{Question: "Choose when to continue"}},
+				CreatedAt: now, ExpiresAt: now.Add(time.Hour),
+			}
+			if ft.s.unroutedInternalAgentCard(ix) {
+				t.Fatal("a manager-owned card was treated as an unrouted Agent card")
+			}
+		})
+	}
+}
+
+// ---- resumable cards ----
 
 type overlappingAdmissionStore struct {
 	*fleetMem
@@ -834,7 +897,7 @@ func TestStaleAwakenedWaiterCannotFinishReplacement(t *testing.T) {
 	}
 	for _, raw := range ft.toldOf(assistantwire.EventFleetResolved) {
 		var event assistantwire.FleetResolved
-		if json.Unmarshal(raw, &event) == nil && event.ID == second.ID && event.CreatedAt.Equal(second.CreatedAt) {
+		if json.Unmarshal(raw, &event) == nil && string(event.ID) == second.ID && event.CreatedAt.Equal(second.CreatedAt) {
 			t.Fatalf("stale waiter withdrew the replacement occurrence: %+v", event)
 		}
 	}
@@ -862,46 +925,10 @@ func TestFinishPreparedCannotFinishReplacement(t *testing.T) {
 	}
 	for _, raw := range ft.toldOf(assistantwire.EventFleetResolved) {
 		var event assistantwire.FleetResolved
-		if json.Unmarshal(raw, &event) == nil && event.ID == second.ID && event.CreatedAt.Equal(second.CreatedAt) {
+		if json.Unmarshal(raw, &event) == nil && string(event.ID) == second.ID && event.CreatedAt.Equal(second.CreatedAt) {
 			t.Fatalf("stale prepared finalizer withdrew the replacement occurrence: %+v", event)
 		}
 	}
-}
-
-// restoreMem is the interactions table as the next manager reads it: the resumable ones still pending, the others
-// cancelled (db ExpireStaleInteractions).
-type restoreMem struct{ *fleetMem }
-
-func (r *restoreMem) ExpireStaleInteractions(context.Context) ([]proto.Interaction, []proto.Interaction, error) {
-	r.fmu.Lock()
-	defer r.fmu.Unlock()
-	var out []proto.Interaction
-	var cancelled []proto.Interaction
-	for _, rec := range r.recs {
-		switch id := rec.Interaction.ID; {
-		case r.status[id] != "pending":
-		case rec.Interaction.Resumable:
-			out = append(out, rec.Interaction)
-		default:
-			r.status[id] = "cancelled"
-			cancelled = append(cancelled, rec.Interaction)
-		}
-	}
-	return out, cancelled, nil
-}
-
-// ResumableInteractions is the read-only startup retry: unlike
-// ExpireStaleInteractions it never cancels cards created by the current process.
-func (r *restoreMem) ResumableInteractions(context.Context) ([]proto.Interaction, error) {
-	r.fmu.Lock()
-	defer r.fmu.Unlock()
-	var out []proto.Interaction
-	for _, rec := range r.recs {
-		if r.status[rec.Interaction.ID] == "pending" && rec.Interaction.Resumable && rec.Interaction.ExpiresAt.After(time.Now()) {
-			out = append(out, rec.Interaction)
-		}
-	}
-	return out, nil
 }
 
 // The assistant's question that a hub switch took its manager away from (#4568): the next manager cancels it, as no
@@ -940,7 +967,7 @@ func TestRestartResolvesTheCardsTheLastManagerLeft(t *testing.T) {
 			t.Fatalf("the hub's full list = %+v", full.Interactions)
 		}
 	}
-	if len(resolved) != 1 || resolved[0].ID != asked.ID || asked.CreatedAt.IsZero() || !resolved[0].CreatedAt.Equal(asked.CreatedAt) {
+	if len(resolved) != 1 || string(resolved[0].ID) != asked.ID || asked.CreatedAt.IsZero() || !resolved[0].CreatedAt.Equal(asked.CreatedAt) {
 		t.Fatalf("resolved for the hub = %+v, want occurrence %s at %s", resolved, asked.ID, asked.CreatedAt)
 	}
 }
@@ -986,32 +1013,6 @@ func TestNodeRequestResumes(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("the hook that came back never got the answer")
 	}
-}
-
-// slowEndMem holds the first interaction outcome write until release is closed, so a test can act inside it.
-type slowEndMem struct {
-	*fleetMem
-	entered, release chan struct{}
-	once             sync.Once
-	mu               sync.Mutex
-	ends             []string // the statuses written, in order
-}
-
-func (m *slowEndMem) FinishInteraction(ctx context.Context, id, status string, res *proto.Resolution) error {
-	m.mu.Lock()
-	m.ends = append(m.ends, status)
-	m.mu.Unlock()
-	m.once.Do(func() {
-		close(m.entered)
-		<-m.release
-	})
-	return m.fleetMem.FinishInteraction(ctx, id, status, res)
-}
-
-func (m *slowEndMem) written() []string {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return slices.Clone(m.ends)
 }
 
 // slowEndTest is a fleet test whose first outcome write waits for st.release, and a resumable card id whose hook
@@ -1117,7 +1118,7 @@ func (ft *fleetTest) hubCards() map[string]bool {
 		case assistantwire.EventFleetResolved:
 			var p assistantwire.FleetResolved
 			if json.Unmarshal(t.params, &p) == nil {
-				delete(cards, p.ID)
+				delete(cards, string(p.ID))
 			}
 		}
 	}
@@ -1166,13 +1167,6 @@ func newHookedFleet(t *testing.T) (*fleetTest, *hookedHub) {
 	d.add("mac", "Mac")
 	s := New(Options{Hub: h, Logf: testLogf(t), Devices: d})
 	return &fleetTest{t: t, s: s, d: d, f: h.fakeHub}, h
-}
-
-// hold registers card ix as pending, not told yet (as a card the assistant or a supervisor holds).
-func (ft *fleetTest) hold(ix proto.Interaction) {
-	ft.s.fleet.mu.Lock()
-	ft.s.ixMapLocked()[ix.ID] = &pending{ix: ix, done: make(chan proto.Resolution, 1)}
-	ft.s.fleet.mu.Unlock()
 }
 
 // cancelBeforeTold has the node withdraw card id (interaction.cancel) right before the hub is told it: the cancel lands
@@ -1230,7 +1224,7 @@ func TestEndToldAgainLeavesANewerCardUnderTheSameID(t *testing.T) {
 	newer.CreatedAt = old.CreatedAt.Add(time.Second)
 	var once sync.Once
 	h.hook = func(event string, params any) {
-		if p, ok := params.(assistantwire.FleetResolved); !ok || event != assistantwire.EventFleetResolved || p.ID != old.ID {
+		if p, ok := params.(assistantwire.FleetResolved); !ok || event != assistantwire.EventFleetResolved || p.ID != assistantwire.FleetResolvedID(old.ID) {
 			return
 		}
 		once.Do(func() {

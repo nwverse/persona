@@ -46,6 +46,47 @@ describe("registering the list", () => {
     await expect(loadModule("messages")).rejects.toThrow(/mailbox/);
   });
 
+  it("validates modelsPages and newAgentSlots registrations and implementations", async () => {
+    resetModulesForTest();
+    expect(() => registerModule(module("bad-core-page", { modelsPages: [{ key: "connections", label: () => "x", hint: () => "y" }] }))).toThrow(/core page/);
+    expect(() => registerModule(module("bad-slot", { newAgentSlots: ["unknown.slot" as never] }))).toThrow(/New Agent slot/);
+    registerModule(module("first-pools", { modelsPages: [{ key: "pools", before: "connections", label: () => "Pools", hint: () => "h" }], newAgentSlots: ["advanced.options"] }));
+    expect(() => registerModule(module("second-pools", { modelsPages: [{ key: "pools", label: () => "Pools", hint: () => "h" }] }))).toThrow(/first-pools/);
+    await expect(loadModule("first-pools")).rejects.toThrow(/Models page "pools".*New Agent slot "advanced\.options"/);
+  });
+
+  it("includes execution-pools gated on module.execution-pools", () => {
+    resetModulesForTest();
+    registerModules();
+    const ep = registeredModules().find((d) => d.id === "execution-pools");
+    expect(ep).toBeDefined();
+    expect(ep?.feature).toBe("module.execution-pools");
+    expect(ep?.modelsPages?.map((p) => p.key)).toEqual(["pools"]);
+    expect(ep?.settingsRows).toEqual(["models.computers"]);
+    expect(ep?.newAgentSlots).toEqual(["advanced.options"]);
+  });
+
+  it("includes personal-todos gated on module.personal-todos", () => {
+    resetModulesForTest();
+    registerModules();
+    const pt = registeredModules().find((d) => d.id === "personal-todos");
+    expect(pt).toBeDefined();
+    expect(pt?.feature).toBe("module.personal-todos");
+    expect(pt?.routes?.map((r) => r.base)).toEqual(["personal-todos"]);
+    expect(pt?.i18nNamespaces).toEqual(["personal-todos"]);
+  });
+
+  it("includes task-workspace gated on module.task-workspace with tasksSlots and settingsTabs", () => {
+    resetModulesForTest();
+    registerModules();
+    const tw = registeredModules().find((d) => d.id === "task-workspace");
+    expect(tw).toBeDefined();
+    expect(tw?.feature).toBe("module.task-workspace");
+    expect(tw?.tasksSlots).toEqual(["tasks.page", "tasks.detail"]);
+    expect(tw?.settingsTabs?.map((s) => s.key)).toEqual(["task-workspace"]);
+    expect(tw?.i18nNamespaces).toEqual(["task-workspace"]);
+  });
+
   it("registers each module once, however often it runs", () => {
     resetModulesForTest();
     registerModules();

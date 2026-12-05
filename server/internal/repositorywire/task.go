@@ -284,10 +284,10 @@ func NormalizeRef(ref RequestedRef) (RequestedRef, error) {
 	return ref, nil
 }
 
-// CloneTransport accepts credential-free repository roots, not provider subpages. An extension provider's address was
+// CloneTransport accepts credential-free repository roots. A custom provider's address was
 // checked against its hosts when it was saved; here only its shape is, so it works with the provider gone.
 func CloneTransport(raw string, identity Identity) (string, error) {
-	if IsExtensionProvider(identity.Provider) {
+	if IsCustomProvider(identity.Provider) {
 		if _, ok := CloneHost(raw); !ok {
 			return "", Problem("invalid")
 		}
@@ -296,6 +296,9 @@ func CloneTransport(raw string, identity Identity) (string, error) {
 	parsed, err := Parse(raw, identity.Provider)
 	if err != nil || parsed != identity {
 		return "", Problem("invalid")
+	}
+	if identity.Provider == ReferenceProvider {
+		return raw, nil // ParseReference already requires a bare repository root.
 	}
 	normalized := raw
 	if strings.HasPrefix(raw, "git@") && !strings.Contains(raw, "://") {
@@ -320,6 +323,9 @@ func CloneTransport(raw string, identity Identity) (string, error) {
 }
 
 func NormalizeLink(identity Identity, in LinkInput) (TaskLink, error) {
+	if identity.Provider == ReferenceProvider {
+		return TaskLink{}, Problem("invalid")
+	}
 	in.Title = strings.TrimSpace(in.Title)
 	if !utf8.ValidString(in.Title) || len(in.Title) > 1024 || strings.ContainsFunc(in.Title, unicode.IsControl) {
 		return TaskLink{}, Problem("invalid")
@@ -328,9 +334,13 @@ func NormalizeLink(identity Identity, in LinkInput) (TaskLink, error) {
 	if roleErr != "" {
 		return TaskLink{}, roleErr
 	}
-	if IsExtensionProvider(identity.Provider) {
-		return extensionLink(identity, in, role)
+	if IsCustomProvider(identity.Provider) {
+		return providerLink(identity, in, role)
 	}
+	if identity.Provider == GenericProvider && in.URL == "" {
+		return genericResolvedLink(identity, in, role)
+	}
+	matchedSegment := ""
 	if in.URL != "" {
 		if in.Kind != "" || in.Number != "" || len(in.URL) > 2048 {
 			return TaskLink{}, Problem("invalid")
@@ -347,15 +357,13 @@ func NormalizeLink(identity Identity, in LinkInput) (TaskLink, error) {
 			return TaskLink{}, Problem("link_repository_mismatch")
 		}
 		prefix := base.Path + "/"
-		paths := map[string]string{"issues/": "issue", "pull/": "pull_request"}
-		if identity.Provider == "gitlab" {
-			paths = map[string]string{"-/issues/": "issue", "-/merge_requests/": "pull_request"}
-		}
 		path := strings.ToLower(u.Path)
-		for suffix, kind := range paths {
+		for _, layout := range linkLayoutsForProvider(identity.Provider) {
+			suffix := layout.segment + "/"
 			if strings.HasPrefix(path, prefix+suffix) {
-				in.Kind = kind
+				in.Kind = layout.kind
 				in.Number = strings.TrimPrefix(path, prefix+suffix)
+				matchedSegment = layout.segment
 				break
 			}
 		}
@@ -371,14 +379,17 @@ func NormalizeLink(identity Identity, in LinkInput) (TaskLink, error) {
 			return TaskLink{}, Problem("invalid")
 		}
 	}
-	segment := "issues"
-	if in.Kind == "pull_request" {
-		segment = "pull"
-	}
-	if identity.Provider == "gitlab" {
-		segment = "-/issues"
+	segment := matchedSegment
+	if segment == "" {
+		segment = "issues"
 		if in.Kind == "pull_request" {
-			segment = "-/merge_requests"
+			segment = "pull"
+		}
+		if identity.Provider == "gitlab" {
+			segment = "-/issues"
+			if in.Kind == "pull_request" {
+				segment = "-/merge_requests"
+			}
 		}
 	}
 	// Storage keeps the delivery default as the empty value so rows saved before roles existed read identically;
@@ -390,9 +401,25 @@ func NormalizeLink(identity Identity, in LinkInput) (TaskLink, error) {
 	return TaskLink{Kind: in.Kind, Number: in.Number, CanonicalURL: identity.CanonicalURL + "/" + segment + "/" + in.Number, Title: in.Title, Role: storedRole}, nil
 }
 
-// extensionLink is an extension identity's link as the service resolved it before the transaction: a stored link or the
-// provider's answer, re-checked. Nothing is synthesized from a kind and number: without an answer the link is refused.
-func extensionLink(identity Identity, in LinkInput, role string) (TaskLink, error) {
+// genericResolvedLink re-checks a stored link referenced by kind and number on a
+// generic code-hosting repository without synthesizing a path segment.
+func genericResolvedLink(identity Identity, in LinkInput, role string) (TaskLink, error) {
+	if in.Kind == "" || in.Resolved == nil || in.Resolved.Source.Identity != identity {
+		return TaskLink{}, Problem("invalid")
+	}
+	stored := in.Resolved.Link
+	if stored.Kind != in.Kind || stored.Number != in.Number || stored.CanonicalURL == "" {
+		return TaskLink{}, Problem("link_repository_mismatch")
+	}
+	title := in.Title
+	if title == "" {
+		title = stored.Title
+	}
+	return NormalizeLink(identity, LinkInput{URL: stored.CanonicalURL, Title: title, Role: role})
+}
+
+// providerLink re-checks a stored link or a custom provider's answer resolved before the transaction.
+func providerLink(identity Identity, in LinkInput, role string) (TaskLink, error) {
 	if in.URL != "" && (in.Kind != "" || in.Number != "" || len(in.URL) > 2048) || in.URL == "" && in.Kind == "" {
 		return TaskLink{}, Problem("invalid")
 	}
@@ -696,27 +723,15 @@ func ParseTaskLink(raw string) (Identity, TaskLink, error) {
 	if err != nil {
 		return Identity{}, TaskLink{}, Problem("invalid")
 	}
-	provider := "github"
-	if end := strings.LastIndexByte(u.Path, '/'); end >= 0 {
-		route := u.Path[:end]
-		switch {
-		case strings.HasSuffix(route, "/-/merge_requests"), strings.HasSuffix(route, "/-/issues"):
-			provider = "gitlab"
-		case strings.EqualFold(u.Hostname(), "gitlab.com") && strings.HasSuffix(route, "/merge_requests"):
-			// The legacy route is an alias on GitLab. A different host may use it as its actual MR address.
-			if u.RawPath != "" {
-				return Identity{}, TaskLink{}, Problem("invalid")
-			}
-			provider = "gitlab"
-			u.Path = strings.TrimSuffix(route, "/merge_requests") + "/-/merge_requests" + u.Path[end:]
-			raw = u.String()
-		}
+	provider, resolved, ok := inferTaskLinkProvider(u, raw)
+	if !ok {
+		return Identity{}, TaskLink{}, Problem("invalid")
 	}
-	identity, err := Parse(raw, provider)
+	identity, err := Parse(resolved, provider)
 	if err != nil {
 		return Identity{}, TaskLink{}, Problem("invalid")
 	}
-	link, err := NormalizeLink(identity, LinkInput{URL: raw})
+	link, err := NormalizeLink(identity, LinkInput{URL: resolved})
 	return identity, link, err
 }
 
@@ -731,14 +746,14 @@ func MergeTaskLinks(current []TaskRepository, urls []string, catalog Catalog) ([
 }
 
 // ParseTaskLinkInput accepts an exact URL and optional title, without a remote lookup. A link the service resolved
-// through its extension provider keeps that provider's repository and link.
+// through a custom provider keeps that provider's repository and link.
 func ParseTaskLinkInput(in LinkInput) (Identity, TaskLink, error) {
 	if in.Kind != "" || in.Number != "" {
 		return Identity{}, TaskLink{}, Problem("invalid")
 	}
 	if in.Resolved != nil {
 		identity := in.Resolved.Source.Identity
-		if !IsExtensionProvider(identity.Provider) {
+		if !IsCustomProvider(identity.Provider) {
 			return Identity{}, TaskLink{}, Problem("invalid")
 		}
 		link, err := NormalizeLink(identity, in)
@@ -748,7 +763,7 @@ func ParseTaskLinkInput(in LinkInput) (Identity, TaskLink, error) {
 	if err != nil {
 		return identity, link, err
 	}
-	link, err = NormalizeLink(identity, LinkInput{Kind: link.Kind, Number: link.Number, Title: in.Title, Role: in.Role})
+	link, err = NormalizeLink(identity, LinkInput{URL: link.CanonicalURL, Title: in.Title, Role: in.Role})
 	return identity, link, err
 }
 

@@ -282,6 +282,16 @@ class FilesController(
     /** A file's whole bytes into [into] (audio plays from a local copy); see [SessionFiles.download]. */
     suspend fun download(path: String, into: java.io.File): Long = api.download(machineId, cwd, path, into)
 
+    /** Streams [path]'s whole bytes into [into], reporting `(downloaded, total)` as chunks arrive. */
+    suspend fun download(
+        path: String,
+        into: java.io.OutputStream,
+        onProgress: (downloaded: Long, total: Long) -> Unit = { _, _ -> },
+    ): Long = api.download(machineId, cwd, path, into, onProgress)
+
+    /** Recently previewed metadata for [path], if still in the LRU cache. */
+    internal fun cachedContent(path: String): SessionFileContent? = contents[path]
+
     /**
      * A file's thumbnail (`file/thumb`): the cache key (machine, path and the listing's size and time, so a changed file
      * is asked again) and the loader at a pixel size.
@@ -324,7 +334,9 @@ class FilesController(
             try {
                 when (top) {
                     is FileSelection.File -> {
-                        val file = api.filePreview(machineId, cwd, top.path)
+                        val file = if (TableFiles.isWorkbook(top.path) || TableFiles.isDelimited(top.path)) {
+                            api.boundedFile(machineId, cwd, top.path, InlineFileBudget(MaxDocumentBytes.toInt()), preview = true)
+                        } else api.filePreview(machineId, cwd, top.path)
                         if (generation != previewGeneration) return@launch
                         // A folder opens in the browser: opened from the conversation, as the breadcrumb's top (back
                         // returns to the conversation from there); from a page here, where the browser can reach it.

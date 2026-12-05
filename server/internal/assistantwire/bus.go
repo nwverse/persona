@@ -96,6 +96,8 @@ const (
 	CapabilityTaskInput = "task_input"
 	// CapabilityAssistantSegments promises persistent logical routing and explicit switches.
 	CapabilityAssistantSegments = "assistant_segments"
+	// CapabilityAssistantDirectionClear promises the direction clear action and history boundary.
+	CapabilityAssistantDirectionClear = "assistant_direction_clear"
 	// CapabilityDirectionSessions: the manager files sessions under a direction and reads one direction
 	// (PUT /api/v1/assistant/sessions/{mid}/{sid}/direction, GET /api/v1/assistant/directions/{id}, and the tree's
 	// additive sessions; #11391). The hub lists direction_sessions only while the default manager names it.
@@ -118,6 +120,9 @@ const (
 	// rows). The hub lists the todo_view feature only while every manager whose to-dos it merges names it; until then
 	// clients keep their own rules, and draw a row without `view` as before.
 	CapabilityTodoView = "todo_view"
+	// CapabilityTaskContracts names support for the Core Task wire contract. The manager reports its current
+	// experiment setting separately in Snapshot.TasksKernel.
+	CapabilityTaskContracts = "tasks_contracts_v1"
 	// CapabilityTodoRevision: the manager answers GET /api/v1/todos/revision with a cheap validator for the full list's
 	// to-do writes and stable view classes (#13804). The hub lists todo_revision only while every manager whose to-dos it
 	// merges names it; older and mixed fleets keep reading the complete list after a push.
@@ -134,6 +139,8 @@ const (
 	// only while every manager whose to-dos it merges names it; until then clients answer through the accept,
 	// decision-dismiss and retry routes. It gates the route alone: the to-do count unit rides on its own payload.
 	CapabilityTodoAsks = "todo_asks"
+	// CapabilityCriterionReview names revision-guarded per-item owner review.
+	CapabilityCriterionReview = "todo_criterion_review"
 	// CapabilityTodoTimeline: the manager answers GET /api/v1/todos/{id}/timeline, a to-do's conversation grouped into
 	// rounds (#10465, TodoTimeline), and GET /api/v1/todos/{id} carries the rounds the paper shows, how many there are,
 	// the to-do's results and what changed since the owner looked (TodoItemDetail). The hub lists the todo_timeline
@@ -195,12 +202,18 @@ const (
 	EventUpdated             = "manager.updated" // Hello again: hub.json's assistant section or the machines changed
 	EventResync              = "manager.resync"  // {}: report the whole snapshot again
 
-	// EventStartEnded (StartEnded): how an app's start the node ran before answering went (POST /api/v1/sessions).
+	// EventStartEnded (StartEnded): how an app's start the node ran before answering went (POST /api/v1/sessions), and
+	// the session it made in Claude's desktop app, to name.
 	EventStartEnded = "session.start_ended"
 
 	// EventConversationSent (ConversationSent): how an app's message to one of the assistant's conversations went, as
 	// the hub sent it (the north star's availability, docs/assistant/north-star.md). An older manager ignores it.
 	EventConversationSent = "session.assistant_sent"
+
+	// EventPushDeliveryFailed (PushDeliveryFailed): an alert push targeted at least one APNs/relay device, finished
+	// with zero devices accepting (every device refused or unknown), and no live WebSocket or Web Push delivery took it.
+	// An older manager ignores it.
+	EventPushDeliveryFailed = "push.delivery_failed"
 )
 
 // DispatchGuardTools are the assistant tools an opt-in dispatch guard may hide and refuse for an explicitly named
@@ -275,13 +288,15 @@ type HTTPRequest struct {
 	Path       string              `json:"path"`
 	Query      string              `json:"query,omitempty"`
 	Header     map[string][]string `json:"header,omitempty"`
+	// AcceptBodyGzip is set by the hub for buffered replies it can pass through to a gzip-capable app.
+	AcceptBodyGzip bool `json:"accept_body_gzip,omitempty"`
 	// BodyStream is set on MethodHTTPStreamed only, in place of Body: where the body comes from.
 	BodyStream *BodyStream `json:"body_stream,omitempty"`
 	// Body stays the last field: hub/bus_forward.go httpParams appends it to the rest as written.
 	Body []byte `json:"body,omitempty"`
 }
 
-// HTTPResponse is http.request's answer, written back to the app unchanged.
+// HTTPResponse is http.request's answer. Body uses the coding declared in Header, if any.
 type HTTPResponse struct {
 	ShareAuthority *devicewire.ShareAuthority `json:"share_authority,omitempty"`
 	Status         int                        `json:"status"`

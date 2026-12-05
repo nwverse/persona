@@ -120,6 +120,10 @@ type Push interface {
 	AgentDone(to assistantwire.SessionRef, view func(context.Context) (assistantwire.LarkAgentDone, bool))
 	Mirror(ctx context.Context, to assistantwire.LarkMirror, lang i18n.Lang, turn assistantwire.LarkMirrorTurn)
 	MirrorPost(ctx context.Context, to assistantwire.LarkMirror, lang i18n.Lang, cards []*botcard.Card, fallbacks []string, key string, sent func())
+	// TaskDigestMirror coalesces a routine scheduled-task result turn (the feishutier Digest route,
+	// kill switch already honored by Core) into the per-conversation 30-minute digest window. The
+	// immediate routes and the kill-switch-off path keep calling Mirror.
+	TaskDigestMirror(ctx context.Context, to assistantwire.LarkMirror, turn assistantwire.LarkMirrorTurn)
 }
 
 // Asks is the interaction port: what the core tells the chat of what Persona and the agents ask (a question, a
@@ -330,6 +334,7 @@ type Host interface {
 	NextMeeting(ctx context.Context, now time.Time) *assistantwire.WorkbenchMeeting
 	TodayBody(ctx context.Context) json.RawMessage
 	TasksOverview(ctx context.Context) (cards []*botcard.Card, fallbacks []string)
+	DecisionGroupsCards(ctx context.Context) (cards []*botcard.Card, fallbacks []string)
 	// BoardCard is the waiting list as a card (the core's board_rows.go), drawn as of now; said is the card without its
 	// "updated at" note. FleetReady: the pending cards are read (before it a board would say nothing is waiting).
 	BoardCard(ctx context.Context, now time.Time) (card *botcard.Card, fallback, said string)
@@ -418,6 +423,7 @@ type Host interface {
 	ClarifyInteraction(ctx context.Context, id, question, clientMsgID, action, chatID, messageID string) (bool, error)
 	ClarifyInteractionAt(ctx context.Context, id, question, clientMsgID, action, chatID, messageID string, expected *time.Time) (bool, error)
 	AcceptAction(ctx context.Context, a *botcard.CardAction) (kind, text string)
+	BatchDecisionAction(ctx context.Context, a *botcard.CardAction) *botcard.CardResponse
 	LaterHandled(ctx context.Context, id string) (bool, error)
 	TabName(ctx context.Context, prompt string) string
 	ApplyModel(ctx context.Context, kind string, params map[string]any) error
@@ -511,6 +517,8 @@ func (None) AgentDone(assistantwire.SessionRef, func(context.Context) (assistant
 func (None) Mirror(context.Context, assistantwire.LarkMirror, i18n.Lang, assistantwire.LarkMirrorTurn) {
 }
 func (None) MirrorPost(context.Context, assistantwire.LarkMirror, i18n.Lang, []*botcard.Card, []string, string, func()) {
+}
+func (None) TaskDigestMirror(context.Context, assistantwire.LarkMirror, assistantwire.LarkMirrorTurn) {
 }
 
 // No board without a channel: nothing is edited, no card carries the workbench button, no companion takes a notice.

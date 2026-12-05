@@ -4,6 +4,7 @@ import { pair } from "../lib/auth";
 import { here, rememberHub } from "../lib/hubs";
 import { Button, cx, Spinner } from "../ui/atoms";
 import { AppMark } from "../ui/AppMark";
+import { DisclosureSection } from "../ui/DisclosureSection";
 import { Icon } from "../ui/icons";
 import { OtherHubs } from "./Hubs";
 import { t } from "../i18n";
@@ -77,7 +78,7 @@ export function Login({ onDone, error: linkError = "" }: { onDone: () => void; e
               <label className={cx(field, "min-w-0 flex-1")}>
                 <Icon name="link" size={14} className="text-ink-3" />
                 <input
-                  autoFocus
+                  autoFocus={typeof document === "undefined" || !document.documentElement.classList.contains("is-spatial")}
                   type="text"
                   value={link}
                   onChange={(e) => {
@@ -129,14 +130,11 @@ export function Login({ onDone, error: linkError = "" }: { onDone: () => void; e
           </ol>
           <p className="pb-3 text-meta leading-relaxed text-ink-2">{t("login.phone_step_scan")}</p>
           <p className="mb-3">{t("login.credential_note")}</p>
-          <details>
-            <summary className="cursor-pointer py-2">{t("login.no_hub")}</summary>
-            <div className="space-y-1.5 px-3 pb-2 text-[12px] leading-relaxed text-ink-2">
-              <p>{t("login.no_hub_what")}</p>
-              <p>{t("login.no_hub_yours")}</p>
-              <p>{t("login.no_hub_others")}</p>
-            </div>
-          </details>
+          <DisclosureSection headerClassName="flex w-full min-w-0 items-center gap-2 py-2" bodyClassName="space-y-1.5 px-3 pb-2 text-[12px] leading-relaxed text-ink-2" header={t("login.no_hub")}>
+            <p>{t("login.no_hub_what")}</p>
+            <p>{t("login.no_hub_yours")}</p>
+            <p>{t("login.no_hub_others")}</p>
+          </DisclosureSection>
         </div>
         <div id="login-advanced" hidden={panel !== "advanced"} className="mt-4 rounded-card bg-surface p-3 shadow-card">
           <form onSubmit={submit("master")} aria-label={t("login.connect")} className="px-3 pb-2">

@@ -26,6 +26,7 @@ import (
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extension/host"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/imessagewire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -706,6 +707,22 @@ func (h *Manager) syncExtensionNode(ctx context.Context, p *extension.Extension,
 		ps.keepNodeState(id, p.Record.Version, m.cfg.ID, proto.PluginNodeState{ID: proto.PluginNodeExtensionID(id), Version: p.Record.Version, Revision: extensionNodeRevision(p), State: extensionNodeOffline})
 		return nil
 	}
+	if builtinNodeHandoff(id) {
+		// #16271: a hand-off id's package program starts only for the approved official provider and only on a node
+		// that announces builtin_handoffs. A non-official same-id package is never started (its row explains why);
+		// an older node keeps its built-in reader and the row shows the existing update-personad state.
+		blocked := proto.PluginNodeState{ID: proto.PluginNodeExtensionID(id), Version: p.Record.Version, Revision: extensionNodeRevision(p)}
+		switch {
+		case !approvedIMessageProvider(p.Record, h.marketSpec):
+			blocked.State, blocked.Error = "error", i18n.T(h.contextLang(ctx), "hub-imessage.reader_not_official")
+			ps.keepNodeState(id, p.Record.Version, m.cfg.ID, blocked)
+			return nil
+		case !m.handsOff(id):
+			blocked.State, blocked.Error = extensionNodeOutdated, i18n.T(h.contextLang(ctx), "hub-extension_nodes.node_outdated")
+			ps.keepNodeState(id, p.Record.Version, m.cfg.ID, blocked)
+			return nil
+		}
+	}
 	st, prog := h.startExtensionNode(ctx, p, m)
 	// A state the machine reports after this answer but before this write (a program that stops right after it
 	// started) would be overwritten by the answer until the next sync or report. Not observed: of 557 traced sync
@@ -885,7 +902,7 @@ func (h *Manager) renewExtensionLeases(ctx context.Context) {
 
 // renewMachineLeases renews m's programs: known for a full lease, unknown for left (what is left of their grant).
 func (h *Manager) renewMachineLeases(ctx context.Context, m *Machine, known, unknown []string, left time.Duration, now time.Time) {
-	ctx, cancel := context.WithTimeout(ctx, extensionRenewTimeout)
+	renewCtx, cancel := context.WithTimeout(ctx, extensionRenewTimeout)
 	defer cancel()
 	renew := func(ids []string, lease time.Duration) bool {
 		if len(ids) == 0 {
@@ -895,7 +912,7 @@ func (h *Manager) renewMachineLeases(ctx context.Context, m *Machine, known, unk
 		for i, id := range ids {
 			typedIDs[i] = proto.PluginNodeExtensionID(id)
 		}
-		err := m.call(ctx, "plugin.node.renew", proto.PluginNodeRenew{IDs: typedIDs, LeaseSeconds: int(lease / time.Second)}, nil)
+		err := m.call(renewCtx, "plugin.node.renew", proto.PluginNodeRenew{IDs: typedIDs, LeaseSeconds: int(lease / time.Second)}, nil)
 		if err != nil && !nodeOutdated(err) {
 			h.logf("[%s] plugins' leases: %v", m.cfg.ID, err)
 			return false
@@ -1030,6 +1047,26 @@ func (h *Manager) nodesCall(ctx context.Context, id string, params json.RawMessa
 	m := h.machineByID(p.Machine)
 	if m == nil || !h.extensions.nodeRunsOn(ctx, pl, m) {
 		return nil, &rpc.Error{Code: extension.CodePermissionDenied, Message: fmt.Sprintf("nodes.call: not switched on for machine %s", p.Machine)}
+	}
+	if builtinNodeHandoff(id) {
+		// #16271: only the approved official Messages package may use the imessage node contract, and its calls are
+		// scoped to the reader's list and contact-scoped content reads (imessageNodeCallScope).
+		if !approvedIMessageProvider(pl.Record, h.marketSpec) {
+			return nil, &rpc.Error{Code: extension.CodePermissionDenied, Message: "nodes.call: only the official Messages extension may read Messages"}
+		}
+		if err := imessageNodeCallScope(p.Method, p.Params); err != nil {
+			return nil, err
+		}
+		// Hand to Persona is enforced by the host, not trusted to the package (design §5):
+		// imessageContentHanded is a lock-free atomic snapshot of the bridge (presence + the live Hand-to-Persona
+		// AI flag), the live visibility config combined with the record's published capability bit, and the derived
+		// Package record E (the switch applied to the registry under the per-id lock). It never takes the connector
+		// Registry lock, so an off AI/visibility flip closes the gate before its reconcile runs. Otherwise the four
+		// content reads answer not_handed (including the pre-reconciliation window and a generic switch changed
+		// while held). connector.list stays allowed via scope.
+		if imessageContentMethod(p.Method) && !h.imessageContentHanded() {
+			return nil, &rpc.Error{Code: imessagewire.CodeNotHanded, Message: "Hand to Persona is off for Messages"}
+		}
 	}
 	if !m.isOnline() {
 		return nil, &rpc.Error{Code: extensionNodeOffline, Message: "machine " + p.Machine + " is offline"}

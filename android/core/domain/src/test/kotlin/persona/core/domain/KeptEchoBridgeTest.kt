@@ -63,4 +63,23 @@ class KeptEchoBridgeTest {
         assertEquals(listOf(again), bridge.shown(row(again), emptyList(), emptyList(), 20))
         assertFalse(bridge.carrying)
     }
+
+    @Test fun shownUndeliveredSkipsRetriedOutboxMatchingOpIdUntilOutboxHides() {
+        val retryKept = UndeliveredMessage("RETRY-OP-2", "retried message", state = "waiting", reason = UndeliveredReason.QUEUED)
+        val drawingRetry = listOf(
+            persona.core.contracts.api.OutboxMessage(
+                clientMessageId = "client-1",
+                session = persona.core.contracts.SessionKey("m1", "s1"),
+                text = "retried message",
+                state = persona.core.contracts.api.DeliveryState.Sending,
+                opId = "retry-op-2",
+            ),
+        )
+        assertEquals(emptyList<UndeliveredMessage>(), shownUndelivered(row(retryKept), emptyList(), drawingRetry))
+        assertEquals(listOf(retryKept), shownUndelivered(row(retryKept), emptyList(), emptyList()))
+
+        val bridge = KeptEchoBridge()
+        assertEquals(emptyList<UndeliveredMessage>(), bridge.shown(row(retryKept), emptyList(), drawingRetry, 0))
+        assertEquals(listOf(retryKept), bridge.shown(row(retryKept), emptyList(), emptyList(), 10))
+    }
 }

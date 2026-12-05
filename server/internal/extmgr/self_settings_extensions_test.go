@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -64,8 +65,11 @@ func TestSelfSettingsExtensionList(t *testing.T) {
 	if err != nil || !strings.Contains(list, `"key":"extension.example-chat","title":"示例聊天的设置"`) || !strings.Contains(list, `"actions":["get","set"]`) {
 		t.Fatalf("list: %v\n%s", err, list)
 	}
-	if strings.Contains(list, "example-bare") || strings.Contains(list, "example-fixed") {
-		t.Fatalf("an extension without a form, or set in manager.json, is listed:\n%s", list)
+	if strings.Contains(list, `"key":"extension.example-bare"`) || strings.Contains(list, "example-fixed") {
+		t.Fatalf("an extension without a form has a form entry, or one set in manager.json is listed:\n%s", list)
+	}
+	if !strings.Contains(list, `"key":"extension.example-chat.enabled"`) || !strings.Contains(list, `"key":"extension.example-bare.enabled"`) {
+		t.Fatalf("switchable extensions lack enabled entry:\n%s", list)
 	}
 	got, err := h.toolPersonaSettings(ctx, "server", "s1", json.RawMessage(`{"action":"get","key":"extension.example-chat"}`))
 	if err != nil {
@@ -90,6 +94,33 @@ func TestSelfSettingsExtensionList(t *testing.T) {
 	if _, err := h.toolPersonaSettings(ctx, "server", "s1", json.RawMessage(`{"action":"get","key":"extension.example-fixed"}`)); err == nil {
 		t.Fatal("manager.json's extension read through persona_settings")
 	}
+}
+
+func TestSettingsV2ExtensionCatalog(t *testing.T) {
+	h := extensionSettingsHub(t)
+	for _, tc := range []struct {
+		filter assistantwire.SettingsFilter
+		key    string
+	}{
+		{assistantwire.SettingsFilter{Category: " EXTENSION ", Query: "EXAMPLE-BARE"}, "extension.example-bare.enabled"},
+		{assistantwire.SettingsFilter{Category: "inbox", Query: "agent_rules"}, "inbox.agent_rules"},
+		{assistantwire.SettingsFilter{Category: "inbox", Query: "example-bare"}, ""},
+		{assistantwire.SettingsFilter{Category: "extension", Query: "example-fixed"}, ""},
+	} {
+		catalog, err := h.ListExtensionSettings(t.Context(), tc.filter)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if tc.key == "" {
+			if len(catalog.Settings) != 0 {
+				t.Fatalf("filter %+v unexpectedly matched %+v", tc.filter, catalog)
+			}
+		} else if len(catalog.Settings) != 1 || catalog.Settings[0].Key != tc.key ||
+			catalog.Settings[0].Category != strings.ToLower(strings.TrimSpace(tc.filter.Category)) {
+			t.Fatalf("filter %+v yielded %+v, want %s", tc.filter, catalog, tc.key)
+		}
+	}
+	t.Log("extension manager matched its own category and query across inbox and extension settings")
 }
 
 // set is held to the schema before any card, shows each changed field before → after (with the sentence a switch

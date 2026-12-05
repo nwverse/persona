@@ -524,6 +524,13 @@ struct ModelConfigurationModelTests {
         #expect(sentPatch["effort"] is NSNull)
         #expect(sentPatch["runtime"] == nil)
         #expect(page.pinnedChildOverrides.isEmpty)
+
+        // Follow target label names the concrete parent and appends active scheme when present.
+        let followLarkPlain = page.followTargetLabel(for: larkItem, activeProfileName: nil)
+        #expect(followLarkPlain.contains(ModelConfigurationModel.EffectiveOverviewEntry.Slot.newAgent.title))
+        let followMainWithScheme = page.followTargetLabel(for: mainItem, activeProfileName: "Work")
+        #expect(followMainWithScheme.contains("Work"))
+        #expect(followMainWithScheme.contains(String(localized: "New Persona chats [Model Configuration]")))
     }
 
     private func decodeJSON(_ data: Data) throws -> [String: Any] {

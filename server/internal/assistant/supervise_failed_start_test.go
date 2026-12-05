@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_supervise
+
 package assistant
 
 import (
@@ -12,77 +14,12 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// reviewTestTask plans one supervised task from conv1 and waits for either its linked Agent or its failed start.
-func reviewTestTask(t *testing.T, s *Service, f *fakeHub, over map[string]any, startErr error) Todo {
-	t.Helper()
-	known := map[string]bool{}
-	for _, todo := range s.todosOf(context.Background(), "conv1") {
-		known[todo.ID] = true
-	}
-	f.mu.Lock()
-	f.failStart = startErr
-	f.mu.Unlock()
-	raw, err := json.Marshal(briefTask(over))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s.toolTaskPlan(context.Background(), "conv1", raw); err != nil {
-		t.Fatal(err)
-	}
-	var found Todo
-	waitFor(t, "the planned task's start result", func() bool {
-		for _, todo := range s.todosOf(context.Background(), "conv1") {
-			if known[todo.ID] {
-				continue
-			}
-			if startErr == nil && len(todo.Agents) == 1 {
-				found = todo
-				return true
-			}
-			// A failed start records the to-do's failure first and the plan task's error after it (#18538), so the
-			// start result is whole only once the plan shows the error too.
-			if startErr != nil && todo.StartError != "" && todo.DoneAt != nil {
-				if p, i, err := s.currentPlanAssignment(context.Background(), todo); err == nil && p.Tasks[i].Error != "" {
-					found = todo
-					return true
-				}
-			}
-		}
-		return false
-	})
-	f.mu.Lock()
-	f.failStart = nil
-	f.mu.Unlock()
-	return found
-}
-
 func reviewTestAsk(s *Service, id string) *todoAsk {
 	ask, ok := s.todoAsks(context.Background())[id]
 	if !ok {
 		return nil
 	}
 	return &ask
-}
-
-func failedStartReviewService(t *testing.T, withStore bool) (*Service, *fakeHub, Store) {
-
-	t.Helper()
-	var st Store
-	if withStore {
-		st = todoTestDB(t)
-	}
-	s, f := newQuietServiceOn(t, st)
-	s.reports.mu.Lock()
-	s.reports.delay = time.Hour
-	s.reports.mu.Unlock()
-	t.Cleanup(func() {
-		s.reports.mu.Lock()
-		defer s.reports.mu.Unlock()
-		if s.reports.timer != nil {
-			s.reports.timer.Stop()
-		}
-	})
-	return s, f, st
 }
 
 // Accepted and cancelled reviews both settle the failed-start fields in memory and in the store, without inventing
@@ -383,4 +320,65 @@ func TestLeaderCancelsAFailedWorkerStart(t *testing.T) {
 	if tr.Section == triageWaiting || tr.Rule == ruleFailedStart {
 		t.Fatalf("leader-cancelled worker still asks for action: %+v", tr)
 	}
+}
+
+func TestFailedStartPlanErrorClearedOnEditCloseAndAgentStart(t *testing.T) {
+	t.Run("editTodo close republishes cleared plan", func(t *testing.T) {
+		s, f, todo := newSupervisedService(t)
+		if err := s.failTodo(context.Background(), todo.ID, "task_workspace_worktree_in_use"); err != nil {
+			t.Fatal(err)
+		}
+		p, i, err := s.currentPlanAssignment(t.Context(), todoNow(s, todo.ID))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.patchPlanTask(t.Context(), p.ID, i, func(pt *PlanTask) {
+			pt.Error = "task_workspace_worktree_in_use"
+			pt.ErrorCode = "worktree_in_use"
+		}); err != nil {
+			t.Fatal(err)
+		}
+		planEvents := strings.Count(f.eventTypes(), "task_plan")
+		done := true
+		if _, err := s.editTodo(t.Context(), todo.ID, db.TodoEdit{Done: &done}); err != nil {
+			t.Fatal(err)
+		}
+		loaded, err := s.loadPlan(t.Context(), p.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if wire := s.planWithSpace(t.Context(), loaded).Tasks[i]; wire.Error != "" || wire.ErrorCode != "" || wire.WorkspaceError != nil {
+			t.Fatalf("closed task still projects stale start error: %+v", wire)
+		}
+		if strings.Count(f.eventTypes(), "task_plan") <= planEvents {
+			t.Fatal("editTodo close did not publish refreshed task_plan to clients")
+		}
+		if loaded.Tasks[i].Error == "" {
+			t.Fatal("plan projection erased stored historical error")
+		}
+	})
+
+	t.Run("open task with started agent projects no stale error", func(t *testing.T) {
+		s, _, todo := newSupervisedService(t)
+		p, i, err := s.currentPlanAssignment(t.Context(), todo)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.patchPlanTask(t.Context(), p.ID, i, func(pt *PlanTask) {
+			pt.Error = "task_workspace_operation_unknown"
+			pt.ErrorCode = "operation_unknown"
+		}); err != nil {
+			t.Fatal(err)
+		}
+		loaded, err := s.loadPlan(t.Context(), p.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if wire := s.planWithSpace(t.Context(), loaded).Tasks[i]; wire.Error != "" || wire.ErrorCode != "" || wire.WorkspaceError != nil {
+			t.Fatalf("open task with started agent still projects stale error: %+v", wire)
+		}
+		if loaded.Tasks[i].Error == "" {
+			t.Fatal("plan projection erased stored historical error")
+		}
+	})
 }

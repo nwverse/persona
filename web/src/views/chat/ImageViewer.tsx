@@ -37,6 +37,8 @@ export interface ViewerImage {
   label?: string;
   /** The name "Download" saves it under. */
   name?: string;
+  /** A raster preview for a format the browser may be unable to display. Download still saves the original. */
+  previewFallback?: string;
 }
 
 /** A button of the viewer's bottom bar for the picture shown ("Copy path", "Open in Files"). */
@@ -98,6 +100,7 @@ export function ImageViewer({
   onClose,
   attach,
   actions,
+  openInFiles,
 }: {
   images: ViewerImage[];
   start: number;
@@ -107,17 +110,22 @@ export function ImageViewer({
   attach?: (img: DraftImage, edited?: EditedImage) => boolean;
   /** More buttons for the picture at `index`, after "Download". */
   actions?: (index: number) => ViewerAction[];
+  /** Opens the current picture's file after closing the viewer. */
+  openInFiles?: (index: number) => void;
 }) {
   const [index, setIndex] = useState(() => Math.min(Math.max(start, 0), images.length - 1));
   const [view, setView] = useState<View>(IDENTITY);
   const [editing, setEditing] = useState(false);
-  const [failed, setFailed] = useState<Record<string, boolean>>({});
+  const [loadIssue, setLoadIssue] = useState<Record<string, "fallback" | "failed">>({});
   const chat = useChatActions();
   const [note, setNote] = useState<{ image: NonNullable<ViewerImage["image"]>; draftKey: string; number: number; anchor: CommentBarAnchor } | null>(null);
   const noteButton = useRef<HTMLButtonElement>(null);
   const box = useRef<HTMLDivElement>(null);
   const swipe = useRef<{ x: number; y: number } | null>(null);
   const cur = images[index];
+  const usingFallback = loadIssue[cur.id] === "fallback";
+  const failed = loadIssue[cur.id] === "failed";
+  const previewSrc = (usingFallback && cur.previewFallback) || cur.src;
   const many = images.length > 1;
   // Back (a phone's back gesture) closes the viewer, not the chat under it
   const narrow = useMedia(NARROW);
@@ -151,7 +159,7 @@ export function ImageViewer({
     const el = picture.current;
     if (el?.complete && el.naturalWidth) setNatural({ width: el.naturalWidth, height: el.naturalHeight });
     else setComing(cur.id);
-  }, [cur.id]);
+  }, [cur.id, previewSrc]);
   // room: the content box the picture fits in, where it starts (the padding) and the whole area a zoomed one may fill
   const [room, setRoom] = useState<{ width: number; height: number; left: number; top: number; outerWidth: number; outerHeight: number } | null>(null);
   useLayoutEffect(() => {
@@ -247,7 +255,7 @@ export function ImageViewer({
 
   const copy = async () => {
     try {
-      const blob = await (await fetch(cur.src)).blob();
+      const blob = await (await fetch(previewSrc)).blob();
       // the clipboard takes PNG everywhere; other types are converted first
       const png = blob.type === "image/png" ? blob : await toPNG(blob);
       await navigator.clipboard.write([new ClipboardItem({ "image/png": png })]);
@@ -317,7 +325,6 @@ export function ImageViewer({
   };
 
   // the bottom bar; more than three don't fit a phone with their words, so there they are icons
-  const off = failed[cur.id];
   const canComment = Boolean(chat?.canCompose && cur.image);
   const startNote = () => {
     if (!chat?.canCompose || !cur.image || !noteButton.current) return;
@@ -326,11 +333,15 @@ export function ImageViewer({
     setNote({ image: cur.image, draftKey: chat.draftKey, number, anchor: { x: (left + right) / 2, top, bottom } });
   };
   const bar: (ViewerAction & { disabled?: boolean })[] = [
-    ...(attach ? [{ key: "edit", icon: "pencil" as const, label: t("chat-imageviewer.edit"), run: () => setEditing(true), disabled: off }] : []),
-    ...(canCopyImage() ? [{ key: "copy", icon: "copy" as const, label: t("chat-imageviewer.copy"), run: () => void copy(), disabled: off }] : []),
-    { key: "download", icon: "download", label: t("chat-imageviewer.download"), run: () => void download(), disabled: off },
-    ...(canComment ? [{ key: "comment", icon: "chat" as const, label: t("chat-comments.comment_image"), run: startNote, disabled: off }] : []),
+    ...(attach ? [{ key: "edit", icon: "pencil" as const, label: t("chat-imageviewer.edit"), run: () => setEditing(true), disabled: failed }] : []),
+    ...(canCopyImage() ? [{ key: "copy", icon: "copy" as const, label: t("chat-imageviewer.copy"), run: () => void copy(), disabled: failed }] : []),
+    { key: "download", icon: "download", label: t("chat-imageviewer.download"), run: () => void download(), disabled: failed },
+    ...(canComment ? [{ key: "comment", icon: "chat" as const, label: t("chat-comments.comment_image"), run: startNote, disabled: failed }] : []),
     ...(actions?.(index) ?? []),
+    ...(openInFiles ? [{ key: "open-in-files", icon: "folder" as const, label: t("chat-turnimages.open_in_files"), run: () => {
+      onClose();
+      openInFiles(index);
+    } }] : []),
   ];
 
   return createPortal(
@@ -342,30 +353,38 @@ export function ImageViewer({
       tabIndex={-1}
       className="fixed inset-0 z-50 flex flex-col bg-black/90 text-white outline-none backdrop-blur-sm"
       style={{ animation: "fade-in 150ms ease-out both" }}
+      // a click on the dark around the picture closes it, the bars' empty stretches included (the owner, 2026-12-02;
+      // only the middle used to). Beside the picture not when that ended a drag, nor while it is zoomed (a click there
+      // is the first half of the double click back to fit); never a double click's second click (← / → went away under
+      // it on the last picture), nor while a note is written
+      data-viewer-backdrop
+      onClick={(e) => {
+        const el = e.target as HTMLElement;
+        if (el.dataset?.viewerBackdrop === undefined || e.detail >= 2 || note) return;
+        if (el === area.current && (gesture.current.moved || zoomed)) return;
+        onClose();
+      }}
     >
-      <div inert={Boolean(note)} className="flex h-14 shrink-0 items-center gap-2 px-3">
+      <div inert={Boolean(note)} data-viewer-backdrop className="flex h-14 shrink-0 items-center gap-2 px-3">
         <RoundButton icon="x" label={t("chat-imageviewer.close")} onClick={onClose} />
-        <div className="flex-1" />
+        <div data-viewer-backdrop className="flex-1" />
         {cur.label && <span className="min-w-0 truncate text-[13px] font-medium">{cur.label}</span>}
         {many && (
           <span className="shrink-0 rounded-full bg-white/15 px-3 py-1 text-[12.5px] font-medium tabular-nums whitespace-nowrap" aria-live="polite">
             {index + 1} / {images.length}
           </span>
         )}
-        <div className="flex-1" />
+        <div data-viewer-backdrop className="flex-1" />
         <RoundButton icon="external" label={t("chat-imageviewer.open_in_new_tab")} onClick={() => void openOriginal()} />
       </div>
 
       <div
         ref={area}
         inert={Boolean(note)}
+        data-viewer-backdrop
         className="relative flex min-h-0 flex-1 items-center justify-center overflow-hidden px-4 sm:px-16"
         // the viewer takes every touch gesture: a pinch zooms the picture, not the page
         style={{ touchAction: "none" }}
-        // beside the picture closes it, unless that ended a drag, the picture is zoomed (a click there is the first
-        // half of the double click back to fit) or it is a double click's second click (← / → went away under it
-        // on the last picture)
-        onClick={(e) => e.target === e.currentTarget && e.detail < 2 && !gesture.current.moved && !zoomed && onClose()}
         onDoubleClick={(e) => {
           // touch has its own double tap below; a browser that also sends dblclick would undo it
           if (gesture.current.type !== "mouse" || !zoomTarget(e.target, e.currentTarget)) return;
@@ -448,17 +467,17 @@ export function ImageViewer({
           if (pointers.current.size === 0) gesture.current.pinch = undefined;
         }}
       >
-        {failed[cur.id] ? (
+        {failed ? (
           <span className="text-[13px] text-white/70">{t("chat-imageviewer.unreadable")}</span>
         ) : (
           <img
-            key={cur.id}
+            key={`${cur.id}:${usingFallback}`}
             ref={picture}
-            src={cur.src}
+            src={previewSrc}
             alt=""
             draggable={false}
             onLoad={(e) => setNatural({ width: e.currentTarget.naturalWidth, height: e.currentTarget.naturalHeight })}
-            onError={() => setFailed((f) => ({ ...f, [cur.id]: true }))}
+            onError={() => setLoadIssue((issues) => ({ ...issues, [cur.id]: !usingFallback && cur.previewFallback ? "fallback" : "failed" }))}
             title={zoomed ? t("chat-imageviewer.zoomed_hint") : t("chat-imageviewer.zoom_hint")}
             className={cx("select-none rounded-[8px] object-contain", fit ? "absolute max-w-none" : "max-h-full max-w-full", !zoomed && "shadow-overlay", zoomed ? (dragging ? "cursor-grabbing" : "cursor-grab") : "cursor-zoom-in")}
             // fitted at rest; zoomed with translate / scale (not transform, which the pop-in animation owns). Hidden until
@@ -471,7 +490,7 @@ export function ImageViewer({
             }}
           />
         )}
-        {coming === cur.id && !natural && !failed[cur.id] && (
+        {coming === cur.id && !natural && !failed && (
           <div role="status" className="pointer-events-none absolute inset-0 flex items-center justify-center">
             <Spinner size={20} />
             <span className="sr-only">{t("common.loading")}</span>
@@ -485,7 +504,7 @@ export function ImageViewer({
         )}
       </div>
 
-      <div inert={Boolean(note)} data-dialog-footer className={cx("flex shrink-0 items-center justify-center gap-2 px-4 pt-2 pb-[max(12px,env(safe-area-inset-bottom))]", note && "invisible")}>
+      <div inert={Boolean(note)} data-dialog-footer data-viewer-backdrop className={cx("flex shrink-0 items-center justify-center gap-2 px-4 pt-2 pb-[max(12px,env(safe-area-inset-bottom))]", note && "invisible")}>
         {bar.map((b) => (
           <BarButton
             key={b.key}
@@ -494,7 +513,7 @@ export function ImageViewer({
             label={b.label}
             onClick={b.run}
             disabled={b.disabled}
-            compact={bar.length > 3 || (bar.length === 3 && canComment && b.key !== "comment")}
+            compact={b.key !== "open-in-files" && (bar.length > 3 || (bar.length === 3 && (Boolean(openInFiles) || (canComment && b.key !== "comment"))))}
           />
         ))}
       </div>
@@ -536,12 +555,16 @@ export function ImageViewer({
 }
 
 async function toPNG(blob: Blob): Promise<Blob> {
-  const bmp = await createImageBitmap(blob);
-  const c = document.createElement("canvas");
-  c.width = bmp.width;
-  c.height = bmp.height;
-  c.getContext("2d")!.drawImage(bmp, 0, 0);
-  return new Promise((ok, fail) => c.toBlob((b) => (b ? ok(b) : fail(new Error("png"))), "image/png"));
+  const canvas = document.createElement("canvas");
+  const bitmap = await createImageBitmap(blob);
+  try {
+    canvas.width = bitmap.width;
+    canvas.height = bitmap.height;
+    canvas.getContext("2d")!.drawImage(bitmap, 0, 0);
+  } finally {
+    bitmap.close();
+  }
+  return new Promise((resolve, reject) => canvas.toBlob(png => png ? resolve(png) : reject(new Error("png")), "image/png"));
 }
 
 function RoundButton({ icon, label, onClick }: { icon: IconName; label: string; onClick: () => void }) {

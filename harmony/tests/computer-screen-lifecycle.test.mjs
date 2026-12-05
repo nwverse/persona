@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
 import { registerHooks, stripTypeScriptTypes } from 'node:module';
 import { deflateSync, inflateSync } from 'node:zlib';
+import { testFixture } from './support/test-resources.mjs';
 
 registerHooks({
   resolve(specifier, context, next) {
@@ -75,6 +76,7 @@ registerHooks({
 });
 
 const { ComputerScreen } = await import('../entry/src/main/ets/models/ComputerScreen.ets');
+const createScreen = testFixture(ComputerScreen, screen => screen.close());
 const { ResourceRow } = await import('../entry/src/main/ets/models/Wire.ets');
 const { ScreenDisplays } = await import('../entry/src/main/ets/models/ScreenDisplays.ets');
 const { ScreenPresenter } = await import('../entry/src/main/ets/platform/ScreenPresenter.ets');
@@ -141,7 +143,7 @@ function screenFixture(stream) {
     owns(generation, scope) { return this.connected && generation === 7 && scope === 'hub:work'; },
     repo() { return repository; }
   };
-  return { screen: new ComputerScreen(), parent, row, repository };
+  return { screen: createScreen(), parent, row, repository };
 }
 
 function be32(value) { return [(value >>> 24) & 255, (value >>> 16) & 255, (value >>> 8) & 255, value & 255]; }
@@ -510,14 +512,17 @@ function componentMethod(source, name) {
 }
 const pageMethod = name => componentMethod(pageSource, name);
 test('stalled WebSocket writes replace waiting mouse motion while preserving every button and keyboard transition', async () => {
+  const { TransportBackpressureQueue } = await import('../entry/src/main/ets/core/TransportBackpressure.ts');
+  const { xorMaskInPlaceFallback } = await import('../entry/src/main/ets/core/ScreenVideoNativeContract.ts');
   const src = readFileSync(new URL('../entry/src/main/ets/platform/HubTransport.ets', import.meta.url), 'utf8');
   const methods = ['sendBinary', 'enqueueFrame', 'outgoingLimit'].map(name => componentMethod(src, name));
   const crypto = { createRandom: () => ({ generateRandom: async () => ({ data: new Uint8Array(4) }) }) };
-  const Transport = new Function('cryptoFramework', 'MAX_FRAME_BYTES', 'toArrayBuffer', 'concatArrays',
+  const NativeScreenVideo = { fastXorMask: (buf, mask) => xorMaskInPlaceFallback(buf, mask) };
+  const Transport = new Function('cryptoFramework', 'MAX_FRAME_BYTES', 'toArrayBuffer', 'concatArrays', 'NativeScreenVideo',
     'return ' + stripTypeScriptTypes('class Transport {' + methods.join('\n') + '}'))(
-    crypto, 1024 * 1024, array => Uint8Array.from(array).buffer, arrays => Buffer.concat(arrays));
+    crypto, 1024 * 1024, array => Uint8Array.from(array).buffer, arrays => Buffer.concat(arrays), NativeScreenVideo);
   const tx = new Transport(), gate = deferred(), written = [];
-  tx.sendQueue = gate.promise; tx.upgraded = true; tx.queuedFrames = 0; tx.queuedBytes = 0; tx.generation = 1;
+  tx.sendQueue = gate.promise; tx.upgraded = true; tx.backpressure = new TransportBackpressureQueue(); tx.queuedEntries = new Map(); tx.generation = 1;
   tx.tlsSocket = { send: async bytes => written.push([...new Uint8Array(bytes).subarray(6)]) };
   tx.withTimeout = promise => promise;
   const pointer = (x, button) => new Uint8Array([5, button, 0, x, 0, 3]).buffer;
@@ -526,7 +531,7 @@ test('stalled WebSocket writes replace waiting mouse motion while preserving eve
   tx.sendBinary(new Uint8Array([4, 1, 0, 0, 0, 0, 0, 65]).buffer);
   tx.sendBinary(pointer(91, 1), true); tx.sendBinary(pointer(92, 1), true);
   tx.sendBinary(pointer(93, 0));
-  assert.equal(tx.queuedFrames, 5);
+  assert.equal(tx.backpressure.queuedFrames, 5);
   gate.resolve(); await tx.sendQueue;
   assert.deepEqual(written.map(packet => [packet[0], packet[1], packet[3]]),
     [[5, 1, 5], [5, 1, 90], [4, 1, 0], [5, 1, 92], [5, 0, 93]]);
@@ -569,11 +574,14 @@ test('leaving a sideways fullscreen computer restores orientation before releasi
   page.computerWindowChanged();
   assert.equal(page.fullscreenComputer, '');
   assert.equal(page.computerExitTimer, -1);
+  assert.equal(page.computerReturnOrientation, undefined, 'the page follows the device again once the exit completes');
   orientation = 'landscape';
   page.fullscreenComputer = 'computer';
+  page.computerReturnOrientation = 'portrait';
   page.exitComputerFullscreen();
   t.mock.timers.tick(1000);
   assert.equal(page.fullscreenComputer, '');
+  assert.equal(page.computerReturnOrientation, undefined);
 });
 
 test('the screen publishes the latest pending change and rejects a stale buffer after switching displays', async () => {

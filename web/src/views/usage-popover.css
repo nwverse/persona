@@ -50,6 +50,10 @@
   transition: width 300ms var(--ease-out-strong);
 }
 
+.usage-popover[data-fit-anchor="true"][data-ready="true"] {
+  transition: none;
+}
+
 .usage-popover[data-state="open"] {
   animation: usage-popover-in 240ms var(--ease-out-strong) both;
 }
@@ -129,6 +133,23 @@
 
 .usage-popover-footer {
   margin-top: 8px;
+}
+
+.usage-popover[data-fit-anchor="true"] .usage-popover-card {
+  margin-bottom: 8px;
+}
+
+.usage-popover[data-fit-anchor="true"] .usage-popover-card:last-child {
+  margin-bottom: 0;
+}
+
+.usage-popover[data-fit-anchor="true"] .usage-popover-header,
+.usage-popover[data-fit-anchor="true"] .usage-popover-pinned {
+  margin-bottom: 6px;
+}
+
+.usage-popover[data-fit-anchor="true"] .usage-popover-footer {
+  margin-top: 6px;
 }
 
 .usage-timeline-grid {

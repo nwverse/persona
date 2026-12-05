@@ -10,7 +10,11 @@ import (
 
 // The section table already ran in state. This table translates the canonical sections to the existing list
 // vocabulary, which has no separate pending-review or cancelled section. The board uses the canonical section.
-var canonicalListSections = map[string]struct{ phase, section, reason string }{
+var canonicalListSections = map[string]struct {
+	phase   assistantwire.TodoPhase
+	section assistantwire.TodoListSection
+	reason  assistantwire.TodoReason
+}{
 	"todo":           {assistantwire.TodoPhaseTodo, assistantwire.TodoListSectionTodo, assistantwire.TodoReasonRest},
 	"working":        {assistantwire.TodoPhaseWorking, assistantwire.TodoListSectionWorking, assistantwire.TodoReasonAgentRunning},
 	"needs_you":      {assistantwire.TodoPhaseNeedsYou, assistantwire.TodoListSectionNeedsYou, assistantwire.TodoReasonOwnerDecides},
@@ -105,6 +109,11 @@ func (r *reading) canonicalPlace() placement {
 		default:
 			p.Line = line(assistantwire.TodoLineKeyCompleted, "by", f.DoneBy)
 		}
+		// An unseen delivery reads as closed and unseen (row 6) for its first 24 hours. Then, or once seen, it is Done.
+		if state.Lifecycle == "delivered" && !p.Seen && r.now.Before(p.Since.Add(justFinishedFor)) {
+			p.Section, p.Reason = assistantwire.TodoListSectionJustFinished, assistantwire.TodoReasonClosedUnseen
+			p.NextChangeAt = p.Since.Add(justFinishedFor)
+		}
 	case "someday":
 		p.Line = line(assistantwire.TodoLineKeySomeday)
 		if until := f.SomedayUntil; until != nil && until.Before(somedayNoDate) {
@@ -112,6 +121,9 @@ func (r *reading) canonicalPlace() placement {
 			p.NextChangeAt = utc(p.back)
 		}
 	case "todo":
+		if state.ExecutionState == "queued" || !f.StartQueuedAt.IsZero() {
+			return r.queued(p)
+		}
 		if r.canonicalStepRollup(&p) {
 			return p
 		}
@@ -172,7 +184,7 @@ func (r *reading) canonicalStepRollup(p *placement) bool {
 	p.Phase = lead.Phase
 	p.Section = lead.Section
 	p.Reason = lead.Reason
-	p.boardSection = lead.Section
+	p.boardSection = string(lead.Section)
 	p.Line = withArg(lead.Line, "step", lead.step.Title)
 	p.Since = lead.Since
 	p.Seen = r.seenSince(latest(r.last, lead.last))
@@ -196,9 +208,6 @@ func (r *reading) completionTime() time.Time {
 func (r *reading) canonicalAttention(p *placement) {
 	f, state := r.f, r.f.Canonical
 	switch {
-	case state.Lifecycle == "delivered":
-		p.Reason = assistantwire.TodoReasonFinishedUnseen
-		p.Line, p.Since = line(assistantwire.TodoLineKeyFinished), utc(r.completionTime())
 	case state.ExecutionState == "start_failed":
 		at := r.completionTime()
 		p.Reason = assistantwire.TodoReasonFailedStart
@@ -214,7 +223,7 @@ func (r *reading) canonicalAttention(p *placement) {
 				continue
 			}
 			ask := runAsk(rn)
-			if ask.ID == string(state.AskID) || ask.Interaction != "" && ask.Interaction == string(state.AskID) {
+			if ask.ID == string(state.AskID) || ask.Interaction != "" && string(ask.Interaction) == string(state.AskID) {
 				p.Asks = []assistantwire.OwnerAsk{ask}
 				p.Line, p.Since = line(assistantwire.TodoLineKeyAgentAsks, "run", rn.title(), "text", ask.Text), utc(rn.since())
 				break
@@ -234,8 +243,6 @@ func (r *reading) canonicalAttention(p *placement) {
 func (r *reading) canonicalWork(p *placement) {
 	f, state := r.f, r.f.Canonical
 	switch state.ExecutionState {
-	case "queued":
-		p.Reason, p.Line = assistantwire.TodoReasonStarting, line(assistantwire.TodoLineKeyStarting)
 	case "waiting_agent_input":
 		p.Reason, p.Line = assistantwire.TodoReasonPersonaWorking, line(assistantwire.TodoLineKeyPersonaWorking)
 	case "idle", "running":

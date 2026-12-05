@@ -475,11 +475,14 @@
     <string name="settings_src_model_follow_default_value">跟随默认（%1$s）</string>
     <string name="settings_src_model_overview_title">当前生效配置</string>
     <string name="settings_src_model_overview_main_chat">主对话</string>
-    <string name="settings_src_model_overview_scheduled">定时任务</string>
-    <string name="settings_src_model_overview_new_agent">新建 Agent</string>
+    <string name="settings_src_model_overview_scheduled">新建 Persona 对话与定时任务</string>
+    <string name="settings_src_model_overview_assistant_default">新建 Persona 对话</string>
+    <string name="settings_src_model_overview_new_agent">派发编程 Agent</string>
     <string name="settings_src_model_overview_background">后台处理</string>
     <string name="settings_src_model_overview_presets">Agent 预设</string>
     <string name="settings_src_model_follow_scheme">跟随当前方案</string>
+    <string name="settings_src_model_follow_target">改回跟随「%1$s」</string>
+    <string name="settings_src_model_follow_target_scheme">跟随「%1$s」（%2$s）</string>
     <string name="settings_src_model_pinned_badge">已固定</string>
     <string name="settings_src_model_pinned_reset_done">已将「%1$s」恢复为跟随默认</string>
     <string name="settings_src_orch_planner">思考模型 (Planner)</string>

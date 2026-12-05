@@ -804,9 +804,6 @@ enum LinkText {
     /// The pairing window took the incoming link into its field.
     func clearIncoming() { incoming = nil }
 
-    /// The notice about a link for another app goes once the user pairs or opens a link for this one.
-    func clearNotice() { incomingNotice = nil }
-
     /// `persona-link pair` with the link on stdin; a Mac without the background service gets it set up after.
     func pair(link: String, machine: String, ssh: SSHConfig? = nil) async -> (ok: Bool, message: String) {
         pairRuns += 1

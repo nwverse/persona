@@ -7,10 +7,10 @@ import shutil
 import stat
 import subprocess
 import tempfile
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
-from pr_watch_common import RepairAttemptError, WatchError, SHA, bounded, checked, gh_json, github_time, pr_snapshot, run, test_or_fix, verification_env
+from pr_watch_common import RepairAttemptError, WatchError, SHA, bounded, checked, gh_json, github_time, pr_snapshot, run, temporary_verification_env, test_or_fix
 from pr_watch_merge import linked_issue
 from pr_watch_review import argv_with_prefix
 from pr_watch_verify import verify
@@ -55,18 +55,6 @@ def failed_test_names(text):
     for match in re.finditer(r"(?m)^--- FAIL: ([A-Za-z0-9_./-]+)", text or ""):
         names.add(match.group(1).split("/")[0])
     return sorted(names)
-
-
-def failed_go_packages(worktree, text):
-    """Map a failed package path to a local Go package for the base comparison."""
-    packages = set()
-    for line in (text or "").splitlines():
-        match = re.match(r"^FAIL\s+(\S+)(?:\s|$)", line)
-        if match and "/server/" in match.group(1):
-            suffix = match.group(1).split("/server/", 1)[1]
-            if Path(worktree, "server", suffix, "go.mod").exists() or list(Path(worktree, "server", suffix).glob("*.go")):
-                packages.add("./" + suffix)
-    return sorted(packages)
 
 
 def failure_signature(text):
@@ -128,7 +116,8 @@ def main_failure_comparison(repo, pr, worktree, failure, timeout=600, git_root=N
                    for argument in command]
         try:
             checked(["git", "worktree", "add", "--detach", str(base_worktree), pr["baseRefOid"]], cwd=git_root or worktree, timeout=180)
-            result = run(command, cwd=base_worktree, timeout=timeout, environ=environ if environ is not None else verification_env())
+            with (nullcontext(environ) if environ is not None else temporary_verification_env()) as active_env:
+                result = run(command, cwd=base_worktree, timeout=timeout, environ=active_env)
             output = result.stdout + "\n" + result.stderr
             reproduced = (result.returncode != 0
                           and bool(failure_signature(output) & failure_signature(failure)))
@@ -152,17 +141,18 @@ def main_failure_comparison(repo, pr, worktree, failure, timeout=600, git_root=N
     try:
         checked(["git", "worktree", "add", "--detach", str(base_worktree), pr["baseRefOid"]], cwd=git_root or worktree, timeout=180)
         failures = []
-        for package in packages:
-            expected = grouped[package]
-            result = run(["go", "test", "-count=1", "-run", "^(" + "|".join(map(re.escape, expected)) + ")$", "./" + package],
-                         cwd=Path(base_worktree, "server"), timeout=timeout, environ=environ if environ is not None else verification_env())
-            output = result.stdout + "\n" + result.stderr
-            reproduced = {name for name in failed_test_names(output) if name in expected}
-            if result.returncode == 0 or reproduced != set(expected):
-                return {"reproduced": False, "packages": failures,
-                        "reason": "Not every named PR failure reproduces on clean main."}
-            failures.append({"package": package, "tests": sorted(reproduced),
-                             "output": bounded(output, 4000)})
+        with (nullcontext(environ) if environ is not None else temporary_verification_env()) as active_env:
+            for package in packages:
+                expected = grouped[package]
+                result = run(["go", "test", "-count=1", "-run", "^(" + "|".join(map(re.escape, expected)) + ")$", "./" + package],
+                             cwd=Path(base_worktree, "server"), timeout=timeout, environ=active_env)
+                output = result.stdout + "\n" + result.stderr
+                reproduced = {name for name in failed_test_names(output) if name in expected}
+                if result.returncode == 0 or reproduced != set(expected):
+                    return {"reproduced": False, "packages": failures,
+                            "reason": "Not every named PR failure reproduces on clean main."}
+                failures.append({"package": package, "tests": sorted(reproduced),
+                                 "output": bounded(output, 4000)})
         return {"reproduced": bool(failures), "packages": failures,
                 "reason": "The same named test(s) fail on clean main." if failures else
                           "The named test(s) pass on clean main; this PR must repair its own failure."}
@@ -784,8 +774,8 @@ def commit_and_push_repair(repo, pr, worktree, base, failure, verify_config=None
         message_path.unlink(missing_ok=True)
     repaired_pr = dict(pr, headRefOid=checked(["git", "rev-parse", "HEAD"], cwd=worktree).strip())
     verified_tree = checked(["git", "rev-parse", "HEAD^{tree}"], cwd=worktree).strip()
-    with repair_repository_copy(worktree) as verification_copy:
-        results = verify(repo, repaired_pr, str(verification_copy), verify_config, verification_env())
+    with repair_repository_copy(worktree) as verification_copy, temporary_verification_env() as env:
+        results = verify(repo, repaired_pr, str(verification_copy), verify_config, env)
     if checked(["git", "rev-parse", "HEAD^{tree}"], cwd=worktree).strip() != verified_tree:
         raise WatchError("the verified tree differs from the tree being published")
     if checked(["git", "status", "--porcelain"], cwd=worktree).strip():

@@ -23,12 +23,13 @@ type stateFile struct {
 	// it only after persist returns; neither n.mu nor mu is held across persist. Node recovery/ultracode writers take
 	// their recoveryPersistMu / ultracodeState.persistMu before this lock (releasing n.mu after their own snapshots),
 	// and switchShare.drain releases switchShare.mu before adoptSwitch takes it.
-	persistMu    sync.Mutex
-	mu           sync.Mutex
-	Sessions     map[string]sessionState `json:"sessions"`
-	olderStarts  map[string]bool
-	startAliases map[string]string
-	persist      func(id string, v sessionState)
+	persistMu             sync.Mutex
+	mu                    sync.Mutex
+	Sessions              map[string]sessionState `json:"sessions"`
+	olderStarts           map[string]bool
+	startAliases          map[string]string
+	provisionalGuestRooms map[string]string
+	persist               func(id string, v sessionState)
 	// loading: the hub's copy has yet to come (Serve opens it before loadState runs, which closes it). Until then a
 	// session missing from Sessions may still be Persona's. Nil once loaded.
 	loading chan struct{}
@@ -41,16 +42,19 @@ type sessionState struct {
 	// RetiredAtEpoch and MinSegmentEpoch are the segment's optional monotonic fence (#18578): the logical epoch its
 	// last retirement named, and the lowest epoch a restore or send may still name once an activation sealed it.
 	// A manager from before sends no segment_epoch and is never refused by them; neither ever goes down.
-	RetiredAtEpoch          int64           `json:"retired_at_epoch,omitempty"`
-	MinSegmentEpoch         int64           `json:"min_segment_epoch,omitempty"`
-	SegmentOperation        string          `json:"segment_operation,omitempty"`
-	SegmentInputs           []string        `json:"segment_inputs,omitempty"`
-	TaskInstructions        string          `json:"task_instructions,omitempty"`
-	TaskInstructionFile     string          `json:"task_instruction_file,omitempty"`
-	TaskInstructionChannel  string          `json:"task_instruction_channel,omitempty"`
-	CreationID              string          `json:"creation_id,omitempty"`
-	Incarnation             string          `json:"incarnation,omitempty"`
-	Pane                    string          `json:"pane,omitempty"`
+	RetiredAtEpoch         int64    `json:"retired_at_epoch,omitempty"`
+	MinSegmentEpoch        int64    `json:"min_segment_epoch,omitempty"`
+	SegmentOperation       string   `json:"segment_operation,omitempty"`
+	SegmentInputs          []string `json:"segment_inputs,omitempty"`
+	TaskInstructions       string   `json:"task_instructions,omitempty"`
+	TaskInstructionFile    string   `json:"task_instruction_file,omitempty"`
+	TaskInstructionChannel string   `json:"task_instruction_channel,omitempty"`
+	CreationID             string   `json:"creation_id,omitempty"`
+	Incarnation            string   `json:"incarnation,omitempty"`
+	Pane                   string   `json:"pane,omitempty"`
+	// PersonaTab reports that Pane was opened by Persona itself (not adopted via Run Agent Here), so a herdr restart
+	// that drops pane metadata tokens can safely restore persona_tab while the Agent is live there.
+	PersonaTab              bool            `json:"persona_tab,omitempty"`
 	Launcher                string          `json:"launcher"`
 	Model                   string          `json:"model,omitempty"`
 	ModelFingerprint        string          `json:"model_fingerprint,omitempty"`
@@ -77,15 +81,26 @@ type sessionState struct {
 
 	// OrcaTerminal records the original terminal receipt for a Persona-opened Agent tab.
 	OrcaTerminal *orcaTerminalOwner `json:"orca_terminal,omitempty"`
+	// OrcaBackendWorkspace is restored from the node's durable backend session index.
+	OrcaBackendWorkspace bool `json:"-"`
 	// RanAt: when a node last saw the Agent run (unix seconds, written at most every ranAtEvery). A session whose agent
 	// ran until shortly before this node started and is gone now was stopped by the restart (interrupted.go, #11441).
 	RanAt int64 `json:"ran_at,omitempty"`
 	// SideOf: this session is a side chat opened from that session (fork_side.go, #19005); the list names it as the
 	// row's parent_agent_id while both are listed, so it folds under it.
 	SideOf string `json:"side_of,omitempty"`
+	// Explicit subagent provenance supplied on session.start (e.g. POST /api/v1/sessions with is_subagent=true).
+	IsSubagent      bool   `json:"is_subagent,omitempty"`
+	ParentSessionID string `json:"parent_session_id,omitempty"`
+	ParentMachineID string `json:"parent_machine_id,omitempty"`
+	SubagentOrigin  string `json:"subagent_origin,omitempty"`
 	// AwaitingFirstMessage: an empty start reserved this conversation without sending
 	// a model input. Runtime instructions and the idle state wait for actual delivery.
 	AwaitingFirstMessage bool `json:"awaiting_first_message,omitempty"`
+	// FreshFork: a branch nothing has started yet (fork.go), which its first message starts (stopped.go). Written
+	// through like the rest, so a node restart between the fork and that message does not leave the branch read-only
+	// as a stopped Agent (#23004); cleared once it has run.
+	FreshFork bool `json:"fresh_fork,omitempty"`
 	// MainCompactWindow: the window the main conversation or a leader conversation last ran with
 	// (modelExecution.MainCompactWindow), kept like IsMain (the hub's copy keeps neither, so until the node restarts) for
 	// a start that carries no execution: a manual compaction with no process running (assistant_compact.go).
@@ -103,6 +118,8 @@ type sessionState struct {
 	AppModeAt       int64  `json:"app_mode_at,omitempty"`
 	AutoDegraded    bool   `json:"auto_degraded,omitempty"`
 	AppEffort       string `json:"app_effort,omitempty"`
+	// DesktopImportPlan requires a plan-mode transcript before a pending Claude Desktop import.
+	DesktopImportPlan bool `json:"desktop_import_plan,omitempty"`
 	// DesktopPendingModel / DesktopPendingEffort: requested initial Codex App settings still awaiting the owning
 	// window's readback. They survive partial creation/restarts and must be confirmed before its first message.
 	DesktopPendingModel  string `json:"desktop_pending_model,omitempty"`
@@ -111,6 +128,9 @@ type sessionState struct {
 	Tasks []string `json:"tasks,omitempty"`
 	// Compaction: the latest reported manual or idle compaction (assistant_compact.go).
 	Compaction *proto.Compaction `json:"compaction,omitempty"`
+	// AutomaticCompacts binds Persona requests to exact transcript boundary IDs.
+	// Emit null when cleared; omission belongs to older nodes and preserves persisted provenance.
+	AutomaticCompacts []automaticCompact `json:"automatic_compacts"`
 	// RecoveryPending survives restarts until an input carrying this checkpoint is delivered.
 	RecoveryPending     string `json:"recovery_pending,omitempty"`
 	RecoveryHookPending bool   `json:"recovery_hook_pending,omitempty"`
@@ -121,12 +141,18 @@ type sessionState struct {
 	// session error, so node restarts do not re-trigger fruitless compactions until the session advances or drops below
 	// its token threshold.
 	AgyIdleUncompactable *agyIdleUncompactableState `json:"agy_idle_uncompactable,omitempty"`
+	// AgyIdleCompacted records the last row timestamp at which idle auto-compaction already succeeded, so node
+	// restarts do not immediately re-compact stale sessions whose reported context_tokens stay above threshold.
+	AgyIdleCompacted *agyIdleCompactedState `json:"agy_idle_compacted,omitempty"`
 	// Guest: a guest conversation's tools (assistant_guest.go): every process it runs in has no built-in tools and
 	// only these of Persona's. Nil is an ordinary conversation.
 	Guest []string `json:"guest,omitempty"`
 	// GuestKind is a guest conversation's kind: "" for an extension's, guestMeeting for a meeting's room
-	// (assistant_guest.go), whose every process loads none of the owner's Claude Code setup either.
+	// (assistant_guest.go), whose every process loads none of the owner's setup either.
 	GuestKind string `json:"guest_kind,omitempty"`
+	// GuestRoomID records the deterministic new_session_id pre-registered by the manager for a meeting room running
+	// on a guest-isolated runtime under a runtime-owned session ID, so MCP calls resolve the room from turn 1.
+	GuestRoomID string `json:"guest_room_id,omitempty"`
 	// Ultracode: what was last seen of ultracode in the process Persona runs this session in (ultracode.go). Written
 	// by setUltracode only, which never makes a record for a session that has none.
 	Ultracode *ultracodeRecord `json:"ultracode_process,omitempty"`
@@ -170,6 +196,8 @@ type sessionState struct {
 	// StartTitle is the clipped first prompt of a Persona-started work agent pane (agytitle.go), shown before the
 	// agent reports its conversation or generates its own title instead of the shell's agent-start-*.sh command.
 	StartTitle string `json:"start_title,omitempty"`
+	// InheritedTitle is the custom title carried by Clear Context and updated by later renames.
+	InheritedTitle string `json:"inherited_title,omitempty"`
 	// PendingRewindAnchor, PendingRewindCutUUID, and PendingRewindReset persist an assistant conversation
 	// rewind until the next user message opens the replacement branch (assistant_rewind.go, #18238).
 	PendingRewindAnchor  string `json:"pending_rewind_anchor,omitempty"`
@@ -218,11 +246,15 @@ func (s *stateFile) merge(m map[string]sessionState) {
 			s.Sessions[id] = v
 		} else {
 			cur.keepLaunchMetadata(v)
+			cur.SegmentOperation = cmp.Or(cur.SegmentOperation, v.SegmentOperation)
 			if len(v.SegmentInputs) > 0 {
 				cur.SegmentInputs = mergeSegmentInputs(v.SegmentInputs, cur.SegmentInputs)
 			}
 			if cur.LaunchTranscript == "" {
 				cur.LaunchTranscript = v.LaunchTranscript
+			}
+			if v.RuntimeAssistant && cur.Pane == "" {
+				cur.RuntimeAssistant = true
 			}
 			s.Sessions[id] = cur
 		}
@@ -233,6 +265,7 @@ func (s *stateFile) merge(m map[string]sessionState) {
 func (v *sessionState) keepLaunchMetadata(previous sessionState) {
 	v.Cwd = cmp.Or(v.Cwd, previous.Cwd)
 	v.Launcher = cmp.Or(v.Launcher, previous.Launcher)
+	v.InheritedTitle = cmp.Or(v.InheritedTitle, previous.InheritedTitle)
 	if v.StartedAt.IsZero() {
 		v.StartedAt = previous.StartedAt
 	}
@@ -405,25 +438,47 @@ func (s *stateFile) adoptSwitch(id string, v sessionState) {
 // update changes session id's record with change under the lock and writes it through when change says it changed;
 // false when the session has no record: nothing is written for it.
 func (s *stateFile) update(id string, change func(v *sessionState) bool) bool {
+	return s.change(id, nil, change)
+}
+
+func (s *stateFile) updateOrCreate(id string, initial sessionState, change func(v *sessionState) bool) {
+	s.change(id, &initial, change)
+}
+
+func (s *stateFile) change(id string, initial *sessionState, change func(v *sessionState) bool) bool {
 	s.persistMu.Lock()
 	defer s.persistMu.Unlock()
-	s.mu.Lock()
-	v, ok := s.Sessions[id]
-	if !ok {
-		s.mu.Unlock()
-		return false
-	}
-	if !change(&v) {
-		s.mu.Unlock()
-		return true
-	}
-	s.Sessions[id] = v
-	persist := s.persist
-	s.mu.Unlock()
+	return s.updateRecordPersistLocked(id, initial, change)
+}
+
+func (s *stateFile) updatePersistLocked(id string, change func(v *sessionState) bool) bool {
+	return s.updateRecordPersistLocked(id, nil, change)
+}
+
+func (s *stateFile) updateRecordPersistLocked(id string, initial *sessionState, change func(v *sessionState) bool) bool {
+	v, persist, exists := s.updateRecordLocked(id, initial, change)
 	if persist != nil {
 		persist(id, v)
 	}
-	return true
+	return exists
+}
+
+// updateRecordLocked changes the local record under persistMu and returns its pending write.
+func (s *stateFile) updateRecordLocked(id string, initial *sessionState, change func(v *sessionState) bool) (sessionState, func(string, sessionState), bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	v, ok := s.Sessions[id]
+	if !ok {
+		if initial == nil {
+			return sessionState{}, nil, false
+		}
+		v = *initial
+	}
+	if !change(&v) {
+		return sessionState{}, nil, true
+	}
+	s.Sessions[id] = v
+	return v, s.persist, true
 }
 
 // putBack puts session id's record back as it was (prev) before a start that did not come up wrote over it: a switch
@@ -557,6 +612,26 @@ func (s *stateFile) byStartOp(opID string) (string, sessionState, bool) {
 	return foundID, found, foundID != ""
 }
 
+// byGuestRoom finds a runtime guest room session previously created for the deterministic manager roomID (#20011).
+func (s *stateFile) byGuestRoom(roomID string) (string, sessionState, bool) {
+	if s == nil || roomID == "" {
+		return "", sessionState{}, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var foundID string
+	var found sessionState
+	for id, v := range s.Sessions {
+		if v.GuestRoomID != roomID || len(v.Guest) == 0 {
+			continue
+		}
+		if foundID == "" || id < foundID {
+			foundID, found = id, v
+		}
+	}
+	return foundID, found, foundID != ""
+}
+
 // panes returns the remembered pane of every session (herdr pane ids are not reused while the server lives).
 func (s *stateFile) panes() map[string]string {
 	s.mu.Lock()
@@ -627,11 +702,22 @@ func (s *stateFile) put(id string, v sessionState) bool {
 			v.SegmentInputs = mergeSegmentInputs(nil, v.SegmentInputs)
 		}
 		// Owned by state.update: older process snapshots cannot replace the
-		// idle clock, the latest compaction result, or the unreadable-session latch.
+		// idle clock, the latest compaction result, or the compaction latches.
 		v.IdleCompaction, v.Compaction = old.IdleCompaction, old.Compaction
+		v.AutomaticCompacts = old.AutomaticCompacts
 		v.AgyIdleUncompactable = old.AgyIdleUncompactable
+		v.AgyIdleCompacted = old.AgyIdleCompacted
+		if old.IsSubagent && !v.IsSubagent {
+			v.IsSubagent = true
+			v.ParentSessionID = cmp.Or(v.ParentSessionID, old.ParentSessionID)
+			v.ParentMachineID = cmp.Or(v.ParentMachineID, old.ParentMachineID)
+			v.SubagentOrigin = cmp.Or(v.SubagentOrigin, old.SubagentOrigin)
+		}
 		if v.OrcaTerminal == nil && v.Pane == old.Pane {
 			v.OrcaTerminal = old.OrcaTerminal
+		}
+		if v.Pane == old.Pane {
+			v.OrcaBackendWorkspace = v.OrcaBackendWorkspace || old.OrcaBackendWorkspace
 		}
 		if old.CreationID != "" {
 			v.CreationID, v.Incarnation = old.CreationID, old.Incarnation
@@ -649,6 +735,14 @@ func (s *stateFile) put(id string, v sessionState) bool {
 		if old.RemoteAgent {
 			v.RemoteAgent = true // latch-only security posture: never cleared by later writes
 		}
+		if old.RuntimeAssistant && v.Pane == "" {
+			v.RuntimeAssistant = true // latch-only runtime assistant identity unless replaced by a terminal pane
+		}
+		if len(old.Guest) > 0 {
+			v.Guest = slices.Clone(old.Guest) // latch-only security posture: never cleared by later writes
+			v.GuestKind = cmp.Or(v.GuestKind, old.GuestKind)
+			v.GuestRoomID = cmp.Or(v.GuestRoomID, old.GuestRoomID)
+		}
 	} else if len(v.SegmentInputs) > 0 {
 		v.SegmentInputs = mergeSegmentInputs(nil, v.SegmentInputs)
 	}
@@ -661,4 +755,52 @@ func (s *stateFile) put(id string, v sessionState) bool {
 		return true
 	}
 	return false
+}
+
+// setProvisionalGuestRoom remembers runtime session id -> deterministic room id in memory only during an in-flight
+// guest session.start (before post-start verification promotes it into persisted GuestRoomID).
+func (s *stateFile) setProvisionalGuestRoom(id, roomID string) {
+	if s == nil || id == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if roomID == "" {
+		delete(s.provisionalGuestRooms, id)
+		return
+	}
+	if s.provisionalGuestRooms == nil {
+		s.provisionalGuestRooms = map[string]string{}
+	}
+	s.provisionalGuestRooms[id] = roomID
+}
+
+func (s *stateFile) provisionalGuestRoom(id string) string {
+	if s == nil || id == "" {
+		return ""
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.provisionalGuestRooms[id]
+}
+
+// delete removes session id from in-memory state (used when permanently deleting or aborting a guest meeting room).
+// When the session already had a persisted GuestRoomID, a cleared state.put is persisted so a subsequent state.load
+// cannot resurrect the deleted/aborted room mapping across node restarts.
+func (s *stateFile) delete(id string) {
+	if s == nil || id == "" {
+		return
+	}
+	s.persistMu.Lock()
+	defer s.persistMu.Unlock()
+	s.mu.Lock()
+	old, had := s.Sessions[id]
+	delete(s.Sessions, id)
+	delete(s.provisionalGuestRooms, id)
+	persist := s.persist
+	s.mu.Unlock()
+	if had && old.GuestRoomID != "" && persist != nil {
+		old.GuestRoomID = ""
+		persist(id, old)
+	}
 }

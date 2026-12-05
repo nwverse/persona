@@ -33,7 +33,7 @@ export interface VoiceBrowser {
 }
 
 export type VoiceAvailability =
-  | { kind: "available"; extensionID: string }
+  | { kind: "available"; extensionID: string; manager?: string }
   /** No conversation to bind (the assistant's home before there is one). */
   | { kind: "noConversation" }
   /** A meeting's room conversation (origin `meeting`, #3862): it takes only the iPhone's meeting calls, and the extension
@@ -44,29 +44,37 @@ export type VoiceAvailability =
   /** The hub has no voice extension running (none, switched off, or a hub too old to list them). */
   | { kind: "noExtension" }
   /** The voice extension runs but has no upstream yet (no address or key). */
-  | { kind: "needsSetup"; extensionID: string; reasons: string[] }
+  | { kind: "needsSetup"; extensionID: string; manager?: string; reasons: string[] }
   /** The extension is from before protocol 2 (no /info, or a lower protocol): the web has no protocol 1 client. */
-  | { kind: "outdated"; extensionID: string }
+  | { kind: "outdated"; extensionID: string; manager?: string }
   /** This credential may only answer: the hub refuses it the extension. */
   | { kind: "limitedDevice" }
   /** Not known yet (being asked, or the last ask failed). */
   | { kind: "unknown" }
   /** The page is not a secure context (plain HTTP on another address): no microphone. */
-  | { kind: "insecure"; extensionID: string }
+  | { kind: "insecure"; extensionID: string; manager?: string }
   /** A browser without the microphone or audio APIs a call needs. */
-  | { kind: "noAudio"; extensionID: string };
+  | { kind: "noAudio"; extensionID: string; manager?: string };
 
 /** The extension a call talks to: the first with kind "voice" that runs (as iOS, Android and the hub's channel list). */
 export function pickVoice(extensions: readonly HubExtension[]): HubExtension | undefined {
   return extensions.find((e) => e.kind === "voice" && e.status === "running" && validExtensionID(e.id));
 }
 
+function voiceManager(ext: Pick<HubExtension, "manager">): string | undefined {
+  const m = ext.manager?.trim();
+  return m || undefined;
+}
+
+const cleanReasons = (list: readonly unknown[]): string[] =>
+  list.flatMap((s) => (typeof s === "string" && s.trim() ? [s.trim()] : []));
+
 /** `GET /info`'s body, every field optional (`setup` one reason or a list). */
 export function readInfo(body: unknown): VoiceInfo {
   const o = (body && typeof body === "object" ? body : {}) as Record<string, unknown>;
   const protocol = typeof o.protocol === "number" && Number.isSafeInteger(o.protocol) && o.protocol > 0 ? o.protocol : 1;
   const features = Array.isArray(o.features) ? o.features.filter((f): f is string => typeof f === "string") : [];
-  const setup = typeof o.setup === "string" ? (o.setup ? [o.setup] : []) : Array.isArray(o.setup) ? o.setup.filter((s): s is string => typeof s === "string" && s !== "") : [];
+  const setup = typeof o.setup === "string" ? cleanReasons([o.setup]) : Array.isArray(o.setup) ? cleanReasons(o.setup) : [];
   return { protocol, features, setup };
 }
 
@@ -88,9 +96,12 @@ export function evaluate(o: { session: Session | undefined; extensions: readonly
   const voice = pickVoice(o.extensions);
   if (!voice) {
     const waiting = o.extensions.find((e) => e.kind === "voice" && e.status === "needs_setup" && validExtensionID(e.id));
-    return waiting ? { kind: "needsSetup", extensionID: waiting.id, reasons: waiting.needs_setup ?? [] } : { kind: "noExtension" };
+    if (!waiting) return { kind: "noExtension" };
+    const manager = voiceManager(waiting);
+    return { kind: "needsSetup", extensionID: waiting.id, ...(manager ? { manager } : {}), reasons: cleanReasons(waiting.needs_setup ?? []) };
   }
-  const extensionID = voice.id;
+  const manager = voiceManager(voice);
+  const ext = manager ? { extensionID: voice.id, manager } : { extensionID: voice.id };
   switch (o.info?.kind) {
     case undefined:
     case "failed":
@@ -98,14 +109,14 @@ export function evaluate(o: { session: Session | undefined; extensions: readonly
     case "forbidden":
       return { kind: "limitedDevice" };
     case "missing":
-      return { kind: "outdated", extensionID };
+      return { kind: "outdated", ...ext };
     case "info":
-      if (o.info.info.protocol < 2) return { kind: "outdated", extensionID };
-      if (o.info.info.setup.length) return { kind: "needsSetup", extensionID, reasons: o.info.info.setup };
+      if (o.info.info.protocol < 2) return { kind: "outdated", ...ext };
+      if (o.info.info.setup.length) return { kind: "needsSetup", ...ext, reasons: o.info.info.setup };
   }
-  if (!o.browser.secure) return { kind: "insecure", extensionID };
-  if (!o.browser.audio) return { kind: "noAudio", extensionID };
-  return { kind: "available", extensionID };
+  if (!o.browser.secure) return { kind: "insecure", ...ext };
+  if (!o.browser.audio) return { kind: "noAudio", ...ext };
+  return { kind: "available", ...ext };
 }
 
 /**
@@ -151,22 +162,33 @@ export interface HubEndpoint {
  */
 export function httpsAddress(hello: { public_url?: unknown; endpoints?: unknown }, here: { origin: string; pathname: string; search: string; hash: string }, base: string): string | null {
   const parse = (raw: unknown): URL | null => {
-    if (typeof raw !== "string" || !raw) return null;
+    if (typeof raw !== "string" || !raw.trim()) return null;
     try {
-      const u = new URL(raw);
-      return u.protocol === "https:" ? u : null;
+      const u = new URL(raw.trim());
+      return u.protocol === "https:" && u.hostname !== "" && !u.username && !u.password ? u : null;
     } catch {
       return null;
     }
   };
+  const cleanSubpath = (path: string): string => {
+    const trimmed = path.trim().replace(/^\/+|\/+$/g, "");
+    return trimmed ? `/${trimmed}` : "";
+  };
   const endpoints = (Array.isArray(hello.endpoints) ? hello.endpoints : []) as HubEndpoint[];
   const named = endpoints.filter((e) => e && typeof e === "object" && e.kind === "name").map((e) => parse(e.url));
   const others = endpoints.filter((e) => e && typeof e === "object" && e.kind !== "name").map((e) => parse(e.url));
-  const pick = [parse(hello.public_url), ...named, ...others].find((u): u is URL => u !== null && u.origin !== here.origin);
+  const candidates = [parse(hello.public_url), ...named, ...others].filter((u): u is URL => u !== null);
+  const cleanBase = cleanSubpath(base);
+  if (candidates.some((u) => u.origin === here.origin && cleanSubpath(u.pathname) === cleanBase)) return null;
+  const pick = candidates[0];
   if (!pick) return null;
   // The public URL may carry the sub-path the hub is served under; an endpoint is the hub's root, under which this
   // page's own sub-path does not apply.
-  const prefix = pick.pathname.replace(/\/+$/, "");
-  const route = here.pathname.startsWith(base) ? here.pathname.slice(base.length) || "/" : here.pathname;
+  const prefix = cleanSubpath(pick.pathname);
+  const stripped =
+    cleanBase && (here.pathname === cleanBase || here.pathname.startsWith(`${cleanBase}/`))
+      ? here.pathname.slice(cleanBase.length)
+      : here.pathname;
+  const route = stripped.startsWith("/") ? stripped : `/${stripped}`;
   return `${pick.origin}${prefix}${route}${here.search}${here.hash}`;
 }

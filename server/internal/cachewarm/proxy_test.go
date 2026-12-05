@@ -852,3 +852,135 @@ func TestMessagesForwardCircuitBreaker(t *testing.T) {
 		t.Fatal("a tripped proxy was rearmed or stopped forwarding for its existing CLI")
 	}
 }
+
+type singleReadCloser struct {
+	data []byte
+	read bool
+}
+
+func (s *singleReadCloser) Read(dst []byte) (int, error) {
+	if s.read {
+		return 0, io.EOF
+	}
+	s.read = true
+	n := copy(dst, s.data)
+	if n < len(s.data) {
+		s.data = s.data[n:]
+		s.read = false
+		return n, nil
+	}
+	return n, io.EOF
+}
+
+func (s *singleReadCloser) Close() error { return nil }
+
+func TestResponseTapSSEIsolationAndLargeChunk(t *testing.T) {
+	t.Run("no_field_bleed_between_sse_events", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.ReadAll(r.Body)
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w,
+				"event: ping\ndata: {\"type\":\"ping\",\"message\":{\"id\":\"stale\",\"usage\":{\"cache_read_input_tokens\":500}}}\n\n"+
+					"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_uncached\",\"usage\":{\"output_tokens\":1}}}\n\n"+
+					"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+		}))
+		t.Cleanup(srv.Close)
+
+		p, err := New("session-bleed", srv.URL+"/provider", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(p.Close)
+
+		normal(t, p, warmBody, false)
+		p.Confirm("msg_uncached")
+		if !lastAt(p).IsZero() {
+			t.Fatal("uncached message_start armed keepalive from stale SSE usage fields")
+		}
+	})
+
+	t.Run("large_single_chunk_preserves_leading_message_start", func(t *testing.T) {
+		u, _ := url.Parse("https://upstream.example/provider")
+		p := &Proxy{upstream: u, prefix: "/cache"}
+		streamPayload := "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_big\",\"usage\":{\"cache_read_input_tokens\":900}}}\n\n" +
+			"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"text\":\"" + strings.Repeat("x", 80<<10) + "\"}\n\n"
+
+		rt := roundTripper{p, forwardTransportFunc(func(r *http.Request) (*http.Response, error) {
+			_, _ = io.ReadAll(r.Body)
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": {"text/event-stream"}},
+				Body:       &singleReadCloser{data: []byte(streamPayload)},
+				Request:    r,
+			}, nil
+		})}
+
+		req := httptest.NewRequest(http.MethodPost, "https://upstream.example/provider/v1/messages", strings.NewReader(warmBody))
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := rt.RoundTrip(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		buf := make([]byte, 128<<10)
+		for {
+			_, err := resp.Body.Read(buf)
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		_ = resp.Body.Close()
+
+		p.Confirm("msg_big")
+		if lastAt(p).IsZero() {
+			t.Fatal("leading message_start in >64 KiB SSE chunk did not arm keepalive")
+		}
+	})
+}
+
+func TestBoundedBufferOverflowAndMixedCaseEventStream(t *testing.T) {
+	t.Run("bounded_buffer_releases_on_overflow_and_ignores_trailing_writes", func(t *testing.T) {
+		var b boundedBuffer
+		chunk := make([]byte, 1<<20)
+		for range 31 {
+			if _, err := b.Write(chunk); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// Exceed bodyMost (32 MiB), then write a small trailing slice that would otherwise fit under bodyMost.
+		_, _ = b.Write(make([]byte, (2<<20)+1))
+		_, _ = b.Write([]byte("trailing"))
+		if b.Len() != 0 {
+			t.Fatalf("boundedBuffer retained %d bytes after overflow, want 0", b.Len())
+		}
+		snap, over := b.snapshot()
+		if !over || len(snap) != 0 {
+			t.Fatalf("snapshot after overflow = (%d bytes, over=%v), want (0, true)", len(snap), over)
+		}
+	})
+
+	t.Run("mixed_case_event_stream_content_type_arms_keepalive", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.ReadAll(r.Body)
+			w.Header().Set("Content-Type", "Text/Event-Stream; charset=UTF-8")
+			_, _ = io.WriteString(w,
+				"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_mixed\",\"usage\":{\"cache_read_input_tokens\":777}}}\n\n"+
+					"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+		}))
+		t.Cleanup(srv.Close)
+
+		p, err := New("session-mixed-ct", srv.URL+"/provider", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(p.Close)
+
+		normal(t, p, warmBody, false)
+		p.Confirm("msg_mixed")
+		if lastAt(p).IsZero() {
+			t.Fatal("mixed-case Text/Event-Stream Content-Type failed to arm keepalive")
+		}
+	})
+}

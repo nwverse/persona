@@ -127,8 +127,12 @@ export struct PhoneMessageLift {
   @Builder barButton(key: string, symbol: Resource, id: string, action: () => void) {
     Button({type:ButtonType.Normal}) {
       Column({space:4}) {
-        SymbolGlyph(symbol).fontSize(20).fontColor([Colors.ink])
-        Text(tr(key)).fontSize(12).maxFontScale(Tokens.interfaceScaleFor(12)).fontColor(Colors.ink).maxLines(1)
+        SymbolGlyph(symbol).fontSize(Tokens.cappedFontVp('pageTitle', this.environment.fontScale, this.environment.isCompactSlab)).fontColor([Colors.ink])
+        Text(tr(key))
+          .fontSize(Tokens.typeSize('label', this.environment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('label'))
+          .maxFontScale(Tokens.typeMaxScale('label'))
+          .fontColor(Colors.ink).maxLines(1)
       }.alignItems(HorizontalAlign.Center)
     }.width(58).height(this.actionsHeight).padding(0).backgroundColor(Color.Transparent)
       .accessibilityText(tr(key)).id('chat.lift.'+id).onClick(action)
@@ -184,9 +188,11 @@ export struct PhoneMessageLift {
           if (this.editLabelKey) {
             Button({type:ButtonType.Normal}) {
               Column({space:4}) {
-                SymbolGlyph(Symbols.edit).fontSize(20).fontColor([this.editEnabled ? Colors.ink : Colors.secondary])
-                Text(tr(this.editLabelKey)).fontSize(12).minFontSize(9).maxFontSize(12)
-                  .maxFontScale(Tokens.interfaceScaleFor(12))
+                SymbolGlyph(Symbols.edit).fontSize(Tokens.cappedFontVp('pageTitle', this.environment.fontScale, this.environment.isCompactSlab)).fontColor([this.editEnabled ? Colors.ink : Colors.secondary])
+                Text(tr(this.editLabelKey))
+                  .fontSize(Tokens.typeSize('label', this.environment.isCompactSlab)).minFontSize(9).maxFontSize(12)
+                  .minFontScale(Tokens.typeMinScale('label'))
+                  .maxFontScale(Tokens.typeMaxScale('label'))
                   .fontColor(this.editEnabled ? Colors.ink : Colors.secondary)
                   .maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis})
               }.alignItems(HorizontalAlign.Center)
@@ -199,7 +205,11 @@ export struct PhoneMessageLift {
             Button({type:ButtonType.Normal}) {
               Column({space:4}) {
                 Image(Symbols.more).width(20).height(20).fillColor(Colors.ink)
-                Text(tr('more')).fontSize(12).maxFontScale(Tokens.interfaceScaleFor(12)).fontColor(Colors.ink)
+                Text(tr('more'))
+                  .fontSize(Tokens.typeSize('label', this.environment.isCompactSlab))
+                  .minFontScale(Tokens.typeMinScale('label'))
+                  .maxFontScale(Tokens.typeMaxScale('label'))
+                  .fontColor(Colors.ink)
               }
             }.width(58).height(this.actionsHeight).padding(0).backgroundColor(Color.Transparent)
               .accessibilityText(tr('more')).id('chat.lift.more').bindMenu(this.moreMenu)
@@ -208,8 +218,12 @@ export struct PhoneMessageLift {
         if (this.canForward) {
           Button({type:ButtonType.Normal}) {
             Row({space:10}) {
-              SymbolGlyph($r('sys.symbol.checkmark_circle')).fontSize(18).fontColor([Colors.ink])
-              Text(tr('chat_lift_multiple')).fontSize(15).maxFontScale(Tokens.interfaceScaleFor(15)).fontColor(Colors.ink)
+              SymbolGlyph($r('sys.symbol.checkmark_circle')).fontSize(Tokens.cappedFontVp('navTitle', this.environment.fontScale, this.environment.isCompactSlab)).fontColor([Colors.ink])
+              Text(tr('chat_lift_multiple'))
+                .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('secondary'))
+                .maxFontScale(Tokens.typeMaxScale('secondary'))
+                .fontColor(Colors.ink)
             }.width('100%').alignItems(VerticalAlign.Center)
           }.width('100%').height(this.multipleHeight).padding({left:16,right:16}).backgroundColor(Color.Transparent)
             .accessibilityText(tr('chat_lift_multiple')).id('chat.selectMessages').onClick(this.onSelectMessages)

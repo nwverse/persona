@@ -23,6 +23,31 @@ type langWriter struct {
 
 func (w langWriter) Lang() i18n.Lang { return w.lang }
 
+// The 499 client-close decision lives in the hub layer (callErr), which inspects the *request* context; apierr.Call
+// itself only maps the error. A bare context.Canceled error with no request-context signal therefore still follows the
+// generic 502 mapping here — the hub must not misreport hub-internal cancellations as a client close (#19729 review).
+func TestCallCanceledErrorStillMapsViaGenericPath(t *testing.T) {
+	rec := httptest.NewRecorder()
+	Call(rec, context.Canceled)
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("canceled error without a request-context signal status = %d, want 502", rec.Code)
+	}
+	var body map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if body["code"] != "internal" {
+		t.Fatalf("body code = %v, want internal", body["code"])
+	}
+
+	// The hub own deadline is a server-side timeout, not a client close.
+	rec3 := httptest.NewRecorder()
+	Call(rec3, context.DeadlineExceeded)
+	if rec3.Code != http.StatusBadGateway {
+		t.Fatalf("deadline status = %d, want 502", rec3.Code)
+	}
+}
+
 // A session or file the node says is not there is 404 not_found, never the 502 internal of a failed call: a request
 // for a session id its machine has no transcript for (#9551) is the client's, and nothing is retried. The summary is
 // in the request's language, the node's words the detail; with no language they stay the error.
@@ -99,7 +124,11 @@ func TestCallNotFoundReason(t *testing.T) {
 
 // The hub localizes start refusals with no parameters for both a session's start_error and the HTTP response.
 func TestPlainStartRefusalLocalization(t *testing.T) {
-	for _, code := range []string{"readonly_unsupported", "directory_untypable", "omp_options", proto.CodeAgyCompanionOffline} {
+	for _, code := range []string{
+		"readonly_unsupported", "directory_untypable", "omp_options", proto.CodeAgyCompanionOffline,
+		proto.CodeAgyPoolFull, proto.CodeAgyUpgrading, proto.CodeAgyColdStartTimeout, proto.CodeAgyIncompatible,
+		proto.CodeWorkspaceStartInFlight, proto.CodeWorkspaceSessionActive,
+	} {
 		for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
 			want := i18n.T(lang, "rpc-errors."+code)
 			if got := Sentence(lang, code, nil); got != want || got == "" || got == "rpc-errors."+code {
@@ -685,6 +714,50 @@ func TestCallWordsCodexNotLoggedIn(t *testing.T) {
 			body := call(t, langWriter{rec, lang}, rec, tc.err)
 			want := Sentence(lang, proto.CodeCodexNotLoggedIn, map[string]any{"machine_name": tc.machine})
 			if rec.Code != http.StatusConflict || body["code"] != proto.CodeCodexNotLoggedIn || body["error"] != want ||
+				body["detail"] != raw || body["delivered"] != "none" || body["retryable"] != false {
+				t.Errorf("%q %q: %d %v", lang, tc.machine, rec.Code, body)
+			}
+			if _, has := body["action"]; has {
+				t.Errorf("%q %q: action %v", lang, tc.machine, body["action"])
+			}
+		}
+	}
+}
+
+func TestClaudeNotLoggedInIsWorded(t *testing.T) {
+	for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
+		on := Sentence(lang, proto.CodeClaudeNotLoggedIn, map[string]any{"machine_name": "Studio", "launcher": "claude"})
+		here := Sentence(lang, proto.CodeClaudeNotLoggedIn, map[string]any{"launcher": "claude"})
+		for _, got := range []string{on, here} {
+			if !strings.Contains(got, "claude auth login") || !strings.Contains(got, "claude") || strings.Contains(got, "{") {
+				t.Errorf("%s: %q", lang, got)
+			}
+		}
+		if !strings.Contains(on, "Studio") || strings.Contains(here, "Studio") {
+			t.Errorf("%s: %q / %q", lang, on, here)
+		}
+		body := LocalizedBody(http.StatusConflict, proto.CodeClaudeNotLoggedIn, errors.New("node text"), lang)
+		if body["error"] != i18n.T(lang, "rpc-errors.claude_not_logged_in") || !strings.Contains(body["error"].(string), "claude auth login") {
+			t.Errorf("%s HTTP: %v", lang, body)
+		}
+	}
+}
+
+// The node's pre-start Claude sign-in refusal is a 409 with delivered "none" and no client action:
+// the fix is signing in on that computer or choosing another signed-in launcher.
+func TestCallWordsClaudeNotLoggedIn(t *testing.T) {
+	const raw = `Claude Code for launcher "claude" is not signed in on this computer; run ` + "`claude auth login`" + ` in a terminal using that launcher/profile, then start the agent again. Nothing was started.`
+	data, _ := json.Marshal(map[string]any{"launcher": "claude", "retryable": false})
+	refusal := &rpc.Error{Code: proto.CodeClaudeNotLoggedIn, Message: raw, Data: data}
+	for _, lang := range []i18n.Lang{"", i18n.En, i18n.ZhHans, i18n.Ja} {
+		for _, tc := range []struct {
+			err     error
+			machine string
+		}{{refusal, ""}, {OnMachine(fmt.Errorf("session.start: %w", refusal), "Studio"), "Studio"}} {
+			rec := httptest.NewRecorder()
+			body := call(t, langWriter{rec, lang}, rec, tc.err)
+			want := Sentence(lang, proto.CodeClaudeNotLoggedIn, map[string]any{"machine_name": tc.machine, "launcher": "claude"})
+			if rec.Code != http.StatusConflict || body["code"] != proto.CodeClaudeNotLoggedIn || body["error"] != want ||
 				body["detail"] != raw || body["delivered"] != "none" || body["retryable"] != false {
 				t.Errorf("%q %q: %d %v", lang, tc.machine, rec.Code, body)
 			}

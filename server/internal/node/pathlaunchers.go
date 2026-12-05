@@ -148,6 +148,7 @@ func scanPath(pathVar string, taken map[string]bool) *pathScan {
 			l := proto.Launcher{Name: name, Model: w.model(), Source: "path"}
 			if w.agent == agyAgent {
 				l.Agent = agyAgent
+				l.RemoteAgent = slices.Contains(w.args, agyRemoteAgentFlag)
 			} else {
 				l.BaseURL = w.shown("ANTHROPIC_BASE_URL")
 				l.ConfigDir = literalConfigDir(w.env["CLAUDE_CONFIG_DIR"], userHome())
@@ -199,7 +200,8 @@ type wrapper struct {
 	args     []string          // the agent's arguments, "$@" where the script's own go
 	settings string            // Claude's own --settings (the last one, as Claude Code takes it)
 	// branch: the command may be skipped at runtime.
-	branch bool
+	branch     bool
+	envUnknown bool // the script may have changed inherited variables the probe cannot reconstruct
 }
 
 // shown is the variable k as the list shows it: "" when the text alone does not say (another variable, a command's
@@ -235,16 +237,28 @@ func forwardsArgs(args []string) bool {
 
 func isScriptArgs(a string) bool { return a == "$@" || a == "${@}" || a == "$*" || a == "${*}" }
 
-// fixedAgyArgs accepts interactive options and optionally the script's forwarded arguments.
+// fixedAgyArgs accepts interactive options and optionally the script's forwarded arguments. --remote-agent runs the
+// conversations on remote agents; --project then names the remote project, a literal agyRemoteProjectRe accepts, and
+// only beside --remote-agent (agy's local --project is not something a launcher picks).
 func fixedAgyArgs(args []string, script bool) bool {
+	remote, project := false, false
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		if arg == "--dangerously-skip-permissions" || script && isScriptArgs(arg) {
 			continue
 		}
+		if arg == agyRemoteAgentFlag {
+			remote = true
+			continue
+		}
 		flag, value, inline := strings.Cut(arg, "=")
 		switch flag {
 		case "--mode", "--model", "--effort", "--settings":
+		case "--project":
+			if project {
+				return false
+			}
+			project = true
 		default:
 			return false
 		}
@@ -258,8 +272,11 @@ func fixedAgyArgs(args []string, script bool) bool {
 		if value == "" || strings.HasPrefix(value, "-") || isScriptArgs(value) {
 			return false
 		}
+		if flag == "--project" && !agyRemoteProjectRe.MatchString(value) {
+			return false
+		}
 	}
-	return true
+	return remote || !project
 }
 
 // finalAgyCall verifies that the candidate is a standalone final command and forwards each argument intact.
@@ -305,8 +322,8 @@ func fixedClaudeArgs(args []string) bool {
 var claudeSwitches = []string{"--dangerously-skip-permissions", "--allow-dangerously-skip-permissions", "--verbose", "--continue",
 	"--ide", "--strict-mcp-config", "--chrome", "--no-chrome", "--fork-session", "--replay-user-messages", "--include-partial-messages"}
 
-// claudeTextFlags take free text (spaces and all) as their value.
-var claudeTextFlags = []string{"--append-system-prompt", "--system-prompt"}
+// claudeTextFlags accept values containing spaces, including a quoted settings path.
+var claudeTextFlags = []string{"--append-system-prompt", "--system-prompt", "--settings"}
 
 // varRef is $NAME or ${NAME}; any other ${…} form (${A:-b}, ${A%/}) is left as written, which makes the value unknown.
 var varRef = lazyre.New(`\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)`)
@@ -333,6 +350,7 @@ var (
 func wrapperScript(text string) (wrapper, bool) {
 	vars := map[string]string{}
 	exported := map[string]bool{}
+	var varsUnknown, envUnknown, literalDollar bool
 	depth := 0 // how many branches and loops the line is in
 	heredoc := ""
 	lines := logicalLines(text)
@@ -351,6 +369,7 @@ func wrapperScript(text string) (wrapper, bool) {
 			continue
 		}
 		literal := singleQuotedDollar.MatchString(line)
+		literalDollar = literalDollar || literal || strings.Contains(line, `\$`)
 		expand := func(v string) string {
 			if literal {
 				return v
@@ -390,6 +409,7 @@ func wrapperScript(text string) (wrapper, bool) {
 			guarded := depth > 0 || si > 0 && (seps[si-1] == "&&" || seps[si-1] == "||")
 			switch {
 			case cmd[0] == "export":
+				varsUnknown = varsUnknown || guarded
 				for _, w := range cmd[1:] {
 					if k, v, ok := strings.Cut(w, "="); ok && shellcmd.AssignRe.MatchString(w) {
 						vars[k], exported[k] = expand(v), true
@@ -398,17 +418,22 @@ func wrapperScript(text string) (wrapper, bool) {
 					}
 				}
 			case cmd[0] == "unset":
+				envUnknown = true
+				varsUnknown = varsUnknown || guarded || slices.Contains(cmd[1:], "HOME")
 				for _, k := range cmd[1:] {
 					delete(vars, k)
 					delete(exported, k)
 				}
 			case !slices.ContainsFunc(cmd, func(w string) bool { return !shellcmd.AssignRe.MatchString(w) }): // A=1 B=2
+				varsUnknown = varsUnknown || guarded
 				for _, w := range cmd {
 					k, v, _ := strings.Cut(w, "=")
 					vars[k] = expand(v)
 				}
 			case cmd[0] == "exit" && !guarded:
 				return wrapper{}, false // the script ends before it reaches an agent
+			case cmd[0] == "." || cmd[0] == "source" || cmd[0] == "eval":
+				varsUnknown = true
 			default:
 				words := normalizeWrapperEnv(cmd)
 				front := map[string]string{}
@@ -434,7 +459,8 @@ func wrapperScript(text string) (wrapper, bool) {
 				} else if !forwardsArgs(args) || !fixedClaudeArgs(args) || si > 0 && seps[si-1] == "|" || si < len(seps) && seps[si] == "|" {
 					return wrapper{}, false
 				}
-				w := wrapper{agent: agent, env: map[string]string{}, branch: guarded}
+				w := wrapper{agent: agent, env: map[string]string{}, branch: guarded,
+					envUnknown: envUnknown || varsUnknown || reset || envOptions(words[:i])}
 				if !reset {
 					for k := range exported {
 						if v, ok := vars[k]; ok {
@@ -448,14 +474,23 @@ func wrapperScript(text string) (wrapper, bool) {
 				for _, a := range args {
 					w.args = append(w.args, expand(a))
 				}
-				if agent == "claude" {
-					w.settings = settingsArg(w.args)
+				if agent == "claude" && !guarded && !varsUnknown {
+					settings := settingsArg(w.args)
+					if !strings.ContainsAny(settings, "$`") || !literalDollar && literalConfigDir(settings, userHome()) != "" {
+						w.settings = settings
+					}
 				}
 				return w, true
 			}
 		}
 	}
 	return wrapper{}, false
+}
+
+// envOptions reports whether a wrapper uses env options the static probe does not reconstruct.
+func envOptions(prefix []string) bool {
+	i := slices.Index(prefix, "env")
+	return i >= 0 && slices.ContainsFunc(prefix[i+1:], func(word string) bool { return strings.HasPrefix(word, "-") && word != "--" })
 }
 
 // normalizeWrapperEnv recognizes an env executable by path in a command prefix.
@@ -545,7 +580,7 @@ func scriptProbe(path string, args []string) (Probe, error) {
 	if !ok || w.branch {
 		return Probe{}, errProbeUnseen
 	}
-	p := Probe{Agent: w.agent, Env: map[string]string{}}
+	p := Probe{Agent: w.agent, Env: map[string]string{}, File: path, envUnknown: w.envUnknown}
 	for _, a := range w.args {
 		if isScriptArgs(a) {
 			p.Args = append(p.Args, args...)
@@ -556,7 +591,12 @@ func scriptProbe(path string, args []string) (Probe, error) {
 	for k, v := range w.env {
 		if v == "" || w.shown(k) != "" {
 			p.Env[k] = v
+		} else {
+			p.envUnknown = true
 		}
+	}
+	if _, ok := p.Env["HOME"]; ok {
+		p.envUnknown = true
 	}
 	return p, nil
 }
@@ -568,9 +608,13 @@ func scriptText(path, home string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	shown := path
-	if rel, err := filepath.Rel(home, path); err == nil && home != "" && !strings.HasPrefix(rel, "..") {
-		shown = "~/" + filepath.ToSlash(rel)
+	return "# " + scriptShown(path, home) + "\n" + redactSecrets(strings.TrimSpace(head)), nil
+}
+
+// scriptShown is a wrapper script's path as the apps show it: from "~" under home.
+func scriptShown(path, home string) string {
+	if rel, err := filepath.Rel(home, path); err == nil && home != "" && path != "" && !strings.HasPrefix(rel, "..") {
+		return "~/" + filepath.ToSlash(rel)
 	}
-	return "# " + shown + "\n" + redactSecrets(strings.TrimSpace(head)), nil
+	return path
 }

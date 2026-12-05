@@ -274,6 +274,8 @@ type Session struct {
 	// bypassPermissions or explicitly chooses bypassPermissions; never set for native/default bypassPermissions.
 	// Kept here, in the flags' padding, so Session keeps its 1,528-byte size class.
 	AutoDegraded bool `json:"auto_degraded,omitempty"`
+	// UnseenResult: a pending card takes precedence over an unread, completed reply from this session.
+	UnseenResult bool `json:"unseen_result,omitempty"`
 	// BackgroundStalledSince (#13744, #16418): the time since which this session's background commands have used no CPU
 	// and written no output, set while the turn is over once that lasted the node's grace (ten minutes for a known
 	// worker such as a build, tests or a download; three for a process it does not know or a command moved from the
@@ -283,6 +285,11 @@ type Session struct {
 	// seconds in a uint32, in the padding before Ultracode: a Session stays in its allocation size class
 	// (TestSessionFitsItsSizeClass).
 	BackgroundStalledSince UnixTime32 `json:"background_stalled_since,omitempty"`
+	// ForegroundStalledSince is the start of a stretch without visible pane or transcript progress. The node only
+	// sets it once an eligible working pane has been quiet for its full grace period. Zero otherwise. This is
+	// supervision evidence for an alert, with no effect on session state or timeout policy.
+	// It fills the remaining four bytes before Ultracode, keeping the same Session allocation size.
+	ForegroundStalledSince UnixTime32 `json:"foreground_stalled_since,omitempty"`
 	// Ultracode is Claude Code's independent session-only workflow switch: nil means unknown.
 	// UltracodePending (beside AsksRead) means a requested change waits for an idle input box; LostAt asks the client
 	// to offer reopening after a resumed process reset an enabled switch. Reopening or dismissing the notice clears
@@ -610,6 +617,11 @@ const (
 	// CodeCodexInvalidConfigModel: a Codex config.toml specifies an invalid model value (e.g. a display name with spaces)
 	// that Codex CLI would reject; refused before launching until cleared or fixed to a valid slug.
 	CodeCodexInvalidConfigModel = "codex_invalid_config_model"
+	// CodeClaudeNotLoggedIn: a terminal Claude start's pre-start `claude auth status --json` probe authoritatively
+	// reported loggedIn:false for the resolved launcher/profile (node/claude_start_signin.go, #22966). No tab was
+	// opened, no launch command typed and no first message delivered; someone signs in with `claude auth login` or
+	// chooses a signed-in launcher. Unknown probe states fail open.
+	CodeClaudeNotLoggedIn = "claude_not_logged_in"
 	// CodeShellWaiting: the new tab's shell stopped on a question of its startup files (an update prompt, [Y/n]) before
 	// the start command was typed (#2570). Nothing ran; the tab is kept a while for someone to answer (node/shellsettle.go).
 	CodeShellWaiting = "shell_waiting"
@@ -624,6 +636,23 @@ const (
 	// (node/starthost.go). Nothing ran. A task start the hub sent there by default starts again in the computer's
 	// default host (assistant/tasks_placement.go, #13447); one that named the host is refused.
 	CodeAgyCompanionOffline = "agy_companion_offline"
+	// CodeAgyPoolFull: the Antigravity shared worker pool reached its resident cap and could not admit a new
+	// directory worker within the admission budget (#21106). Nothing ran.
+	CodeAgyPoolFull = "agy_pool_full"
+	// CodeAgyUpgrading: the Antigravity companion is upgrading or draining to restart (#21106). Nothing ran.
+	CodeAgyUpgrading = "agy_upgrading"
+	// CodeAgyColdStartTimeout: the Antigravity cold-start courtesy gate timed out before starting a worker (#21106).
+	// Nothing ran.
+	CodeAgyColdStartTimeout = "agy_cold_start_timeout"
+	// CodeAgyIncompatible: the installed Antigravity CLI failed Persona's compatibility probe (#16311, #21106).
+	// Nothing ran.
+	CodeAgyIncompatible = "agy_incompatible"
+	// CodeWorkspaceStartInFlight: another exclusive task start is already running for the same workspace directory
+	// on this computer (#21106). Nothing ran.
+	CodeWorkspaceStartInFlight = "workspace_start_in_flight"
+	// CodeWorkspaceSessionActive: a live session is already running in this exclusive task workspace directory on
+	// this computer (#21106). Nothing ran.
+	CodeWorkspaceSessionActive = "workspace_session_active"
 )
 
 // Codes session.modes refuses with (node/modes.go), the text in the request's language (apierr.Call). 409.
@@ -633,7 +662,7 @@ const (
 	CodeModesOnComputer = "modes_on_computer"
 	// CodeModesNotRunning: no process or pane runs the session; a message resumes it.
 	CodeModesNotRunning = "modes_not_running"
-	// CodeModesUnsupported: an agent in a terminal whose mode, effort and model are its start's (cursor, agy).
+	// CodeModesUnsupported: the session does not support the requested mode or settings change here.
 	CodeModesUnsupported    = "modes_unsupported"
 	CodeEffortChangePending = "effort_change_pending"
 	// CodeModesProcessUnknown: Allow Everything needs a restart, and Persona cannot tell which Claude Code process runs
@@ -692,6 +721,11 @@ const CodeTurnOverBackground = "turn_over_background"
 // CodeAgentStopped is what session.send refuses with for an Agent that has stopped and is read-only (node/stopped.go,
 // #4754): nothing was typed, and it takes no message until it is resumed (the user's Resume on its terminal page).
 const CodeAgentStopped = "agent_stopped"
+
+// CodeForkResumeFailed is what session.send refuses a branch's first message with when the branch could not be
+// started (node/fork.go, #22976): nothing was typed, and data.detail says why (Claude Code exited at once, no
+// conversation under that id in the profile it ran in…), so the branch's chat says so instead of a generic failure.
+const CodeForkResumeFailed = "fork_resume_failed"
 
 // CodeResumeUnknown is what session.start refuses a resume with when the computer has nothing of the conversation to
 // resume (no transcript, start or record of the id), and, for a resume carrying resume_outside_health, also when what
@@ -758,11 +792,21 @@ const (
 	CodeSwitchBusy = "switch_busy"
 )
 
+// Refusals from session.clear.
+const (
+	CodeClearUnsupported   = "clear_unsupported"
+	CodeClearBusy          = "clear_busy"
+	CodeClearNotStopped    = "clear_not_stopped"
+	CodeClearFailed        = "clear_failed"
+	CodeClearFailedStopped = "clear_failed_stopped"
+)
+
 // TodoRef names a session's associated todo; Session.Todo is active, CompletedTodo() is display-only history.
 type TodoRef struct {
-	ID        string `json:"id"`
-	Title     string `json:"title"`
-	Cancelled bool   `json:"cancelled,omitempty"`
+	ID         string `json:"id"`
+	Title      string `json:"title"`
+	Cancelled  bool   `json:"cancelled,omitempty"`
+	Supervised bool   `json:"supervised,omitempty"`
 }
 
 // SourceRuntime is the source_kind of a session an agent runtime lists (docs/integrations/runtimes.md): source_instance_id names
@@ -827,6 +871,10 @@ type UndeliveredMessage struct {
 	NextAt     *time.Time `json:"next_at,omitempty"`     // when the next try is due while waiting
 	Error      string     `json:"error,omitempty"`       // why the last try did not go in, in the owner's language
 	DeleteOnly bool       `json:"delete_only,omitempty"` // a failure the owner can delete but cannot retry
+	// Queued is true when a waiting kept message is queued behind active conversation work (busy, compacting,
+	// engine switch, or earlier queued messages) rather than delayed by an offline computer or startup failure.
+	// Clients render it with a neutral queued style instead of an undelivered warning while keeping Delete available.
+	Queued bool `json:"queued,omitempty"`
 	// Computer is set on a message held for an Agent while its computer was away (#10661, internal/devices held.go):
 	// that computer's name. Error is then the whole line to show under the bubble ("Will send when … is back"), and
 	// Retry / Delete go to the session's held routes (POST /api/v1/sessions/{mid}/{sid}/held/{msg}/retry, DELETE …).

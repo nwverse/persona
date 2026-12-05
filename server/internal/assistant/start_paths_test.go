@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_conversation
+
 package assistant
 
 import (
@@ -29,16 +31,22 @@ var startWrappers = map[string]string{
 	"startBackendTask": "a planned task's prepared-backend agent start (tasks_backend_launch.go), called by startTaskAgent",
 	// The owner's handoff launch moved into its own wrapper in #18554.
 	"launchOwnerContinuation": "the owner's handoff launch (todo_continuation.go), called only by executeOwnerTodoHandoff after its ensureSupervisor",
+	// The hub's automatic retry of a planned task's start after a passing failure (start_auto_retry.go), called only by
+	// runPlanTaskStart.
+	"autoRetryStart": "a planned task's automatic start retry (start_auto_retry.go), called by runPlanTaskStart",
 	// Captures the legacy authorization tuple before forwarding to the policy-authorized start below.
 	"startInboxAgent": "an inbox event's authorization-capturing wrapper, forwarding to startInboxAgentAuthorized",
+	// The app's first turn of a new conversation (#22192): the POST route runs it at once, the queued turn later, and a
+	// queued inbox handoff to a new conversation reuses it. Each caller says whose start it is.
+	"launchAppConversation": "an app's new conversation start (start.go), called by startRoutes, executeInteractiveTurn and deliverQueuedInboxHandoff",
 }
 
 // supervisedStarts are the entry points that give their work a ledger, and the function that does it: it must call
 // one of supervisionCalls (or follow a spawned conversation: the relay's Spawned).
 var supervisedStarts = map[string]string{
-	// task_plan: every task's ledger is made as its plan starts, before its agent (startPlanWithRelease): the planner when it
+	// task_plan: every task's ledger is made as its plan starts, before its agent (startPlanWithReleaseOptions): the planner when it
 	// supervises (the main conversation, a leader), a task leader's agent for its workers, else the conversation that planned it.
-	"runPlanTaskStart":    "startPlanWithRelease",
+	"runPlanTaskStart":    "startPlanWithReleaseOptions",
 	"toolConversationNew": "toolConversationNew", // conversation_new: followed until it reports back (spawned.go, #4669)
 	"runTool":             "prepareAgentTask",    // agent_start: pre-create its task and main supervision (#5732)
 	"dispatchStart":       "superviseDispatched", // dispatch_start: adopted as the main conversation's task (#3442)
@@ -56,15 +64,17 @@ var supervisedStarts = map[string]string{
 // startOptOuts are the start paths that stay unsupervised on purpose, with why. Each is the user's own conversation or
 // Agent, the supervisor itself, or work some other part of the hub already follows.
 var startOptOuts = map[string]string{
+	"openAside":                 "the owner's read-only side chat of an assistant chat: it may start, send or supervise nothing (aside_policy.go), so there is no work to follow",
 	"startBotRun":               "a Lark message (or the owner's /read in a group) opening a conversation: the user's own conversation",
 	"dispatchChannelTurn":       "a plugin channel's message opens the user's own conversation",
 	"request":                   "the hub bus's assistant.start: an app opening a conversation for the user",
-	"startRoutes":               "the apps' POST /api/v1/sessions: the user started it by hand (assistant.agent_tasks makes it a task when on)",
+	"startRoutes":               "the apps' POST /api/v1/assistant/conversations: the user started it by hand (assistant.agent_tasks makes it a task when on)",
+	"executeInteractiveTurn":    "the same app start admitted with defer_start and run from the turn queue (interactive_turn.go): the user started it by hand",
+	"deliverQueuedInboxHandoff": "the owner's confirmed inbox handoff to a new conversation, queued (inbox_handoff_queue.go): before #22192 the app opened it with POST /api/v1/assistant/conversations",
 	"startChatAgent":            "the Lark bot's start card: the user started the Agent by hand in the chat",
-	"sendHandoff":               "the inbox's hand-off into the main conversation: the main conversation is the supervisor",
 	"handoffMain":               "the machine handoff reserves the user's own main conversation on a fresh installation, without a turn: the main conversation is the supervisor",
 	"startInboxAgentAuthorized": "an inbox event's policy-authorized agent: its result is the draft in the inbox, which the user reviews",
-	"runTask":                   "a scheduled task's own conversation: its runs report through notify_user, and the schedule follows them",
+	"runTaskTracked":            "a scheduled task's own conversation: its runs report through notify_user, and the schedule follows them",
 	"runAutoReview":             "an independent reviewer of a supervised task: the review is part of that task's supervision",
 	"startSessionReview":        "an explicit independent reviewer: its source session's owner asked for it and answers its result card",
 	"deliverSessionReview":      "the owner chose Send on a finished review card: an explicit message or resume of the source session",
@@ -73,6 +83,8 @@ var startOptOuts = map[string]string{
 	"StartHandoffGuest":         "a proxy reply's one-tool guest: the lark module's handoff book follows it and ends it on post, decline or expiry (modules/lark/handoff.go)",
 	"StartGroupGuest":           "a group teammate's isolated guest: the lark module's guest book follows it, ends an unanswered turn and starts the next question in a fresh session (modules/lark/guest.go)",
 	"startBackground":           "the background supervisor's own conversation: it is the supervisor of the tasks no leader supervises (supervise_background.go)",
+	"startReviewConversation":   "the weekly review meeting's call conversation: the owner talks to it on the call they booked, and the call and the review's meeting record follow it (modules_weekly_review_call.go)",
+	"deliverExternalWatchWake":  "an external watch rule's own wake conversation: hits are claimed by the watch store (OriginTask / watch ID) and its turns report through notify_user (inbox_external_watch.go)",
 }
 
 // supervisionCalls make or keep a ledger.

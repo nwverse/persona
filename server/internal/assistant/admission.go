@@ -12,7 +12,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -49,10 +49,9 @@ const (
 	// #16757's protection against heavy swapping while staying monotonic in swap_used.
 	admissionDarwinSwapBudgetNum = 2
 	admissionDarwinSwapBudgetDen = 5
-	// admissionDirectionCap is the code default every direction falls back to when neither direction_cap_by_direction
-	// nor direction_cap_by_project names it. The counts are taken per supervising conversation, so the default must fit
-	// the busiest charter direction (the main product line's charter is 8); narrower lines are configured per direction.
-	admissionDirectionCap   = 8
+	// admissionDirectionCap is the fallback when no direction, project or global setting names a positive line.
+	// Zero leaves direction concurrency unlimited; a positive configured value opts in to a limit.
+	admissionDirectionCap   = 0
 	admissionMinMemoryBytes = int64(2) * 1024 * 1024 * 1024        // 2 GiB
 	admissionHubMinMemory   = int64(2.5 * float64(1024*1024*1024)) // 2.5 GiB
 	// recommendMinMemoryBytes is the healthy-candidate available memory floor (4 GiB) for automatic selection
@@ -70,8 +69,8 @@ const (
 	admissionSampleFresh = 30 * time.Second
 )
 
-// AdmissionSettings is the assistant.admission setting. Pointer fields leave the code default in place when nil or
-// out of bounds, so a half-filled setting can never zero a limit by accident.
+// AdmissionSettings is the assistant.admission setting. Pointer fields leave the code default in place when nil.
+// Non-positive lines are invalid except DirectionCap, where zero explicitly leaves direction concurrency unlimited.
 type AdmissionSettings struct {
 	// Enabled nil means on. Set it false to switch the whole gate off without redeploying.
 	Enabled *bool `json:"enabled,omitempty"`
@@ -82,9 +81,10 @@ type AdmissionSettings struct {
 	// physical memory (32% of RAM at the default 80) because its swapfiles grow and shrink dynamically (#18742). Values
 	// outside (0, 100] keep the default; a computer reporting no swap skips the line.
 	MaxSwapPercent *float64 `json:"max_swap_percent,omitempty"`
-	// DirectionCap is the most running execution Agents one direction may have (8 by default). DirectionCapByDirection
-	// overrides it for one supervising conversation id or the direction's displayed name, and DirectionCapByProject for
-	// a knowledge-base project slug; the direction map wins over the project map.
+	// DirectionCap is the most running execution Agents one direction may have. Nil or zero means unlimited; only a
+	// positive value imposes a limit. DirectionCapByDirection overrides it for one supervising conversation id or the
+	// direction's displayed name, and DirectionCapByProject for a knowledge-base project slug; the direction map wins
+	// over the project map.
 	DirectionCap            *int           `json:"direction_cap,omitempty"`
 	DirectionCapByDirection map[string]int `json:"direction_cap_by_direction,omitempty"`
 	DirectionCapByProject   map[string]int `json:"direction_cap_by_project,omitempty"`
@@ -154,135 +154,50 @@ func (lim admissionLimits) withLauncher(cfg AdmissionSettings, launcher string) 
 	return lim
 }
 
-// withPoolLimit applies an execution pool's max_concurrent_tasks cap as a synthetic launcher group when no explicit
-// admission launcher_group already governs this start, letting pool saturation reuse claimIfAllowed and TaskQueue.
-func (s *Service) withPoolLimit(ctx context.Context, lim admissionLimits, poolID, launcher string) admissionLimits {
-	if lim.grouped || strings.TrimSpace(poolID) == "" || !s.poolsOn() {
-		return lim
-	}
-	ep, ok := s.lookupEffectivePool(ctx, poolID)
-	if !ok || ep.config.Kind != proto.ExecutionPoolNode || ep.config.MaxConcurrentTasks <= 0 {
-		return lim
-	}
-	var launchers []string
-	add := func(name string) {
-		name = strings.TrimSpace(name)
-		if name != "" && !strings.Contains(name, " ") {
-			for _, existing := range launchers {
-				if existing == name {
-					return
-				}
-			}
-			launchers = append(launchers, name)
-		}
-	}
-	for _, c := range poolCandidates(ep.config) {
-		add(c.Launcher)
-		if c.Launcher == "" {
-			add(c.Spec.Runtime)
-		}
-	}
-	add(launcher)
-	if len(launchers) == 0 {
-		return lim
-	}
-	lim.grouped = true
-	lim.group = LauncherGroup{
-		Name:      poolAdmissionGroupName(ep.config.ID),
-		Launchers: launchers,
-		Cap:       ep.config.MaxConcurrentTasks,
-	}
-	return lim
-}
-
-// poolReservationTTL bounds how long an HTTP session start may hold an unlinked pool slot before the manager
-// automatically reclaims it (for example if the hub crashes before calling execution.pool_release).
-var poolReservationTTL = 4 * time.Minute
-
-type poolReservation struct {
-	groupName string
-	expiresAt time.Time
-}
-
-func poolAdmissionGroupName(id proto.ExecutionPoolID) string {
-	return "pool:" + id.String()
-}
-
 // admissionBook keeps the setting cache and the in-flight claims that make check-then-start atomic: a start counts
 // against its machine, direction and launcher group from the moment it passes until its agent is linked into the todo
 // (or the start fails), so neither concurrent admits nor the 10-second metrics gap can let two starts take the last slot.
 type admissionBook struct {
-	mu               sync.Mutex
-	cached           *AdmissionSettings
-	at               time.Time
-	machineClaims    map[string]int
-	directionClaims  map[string]int
-	groupClaims      map[string]int // by launcher group name
-	poolReservations map[assistantwire.ExecutionPoolReservationID]poolReservation
+	mu              sync.Mutex
+	cached          *AdmissionSettings
+	at              time.Time
+	machineClaims   map[string]int
+	directionClaims map[string]int
+	groupClaims     map[string]int // by launcher group name
 }
 
-func (s *Service) sweepExpiredPoolReservationsLocked(now time.Time) {
-	for id, r := range s.admission.poolReservations {
-		if !now.Before(r.expiresAt) {
-			delete(s.admission.poolReservations, id)
-			if s.admission.groupClaims[r.groupName] > 0 {
-				s.admission.groupClaims[r.groupName]--
-			}
-		}
-	}
-}
-
-func (s *Service) poolGroupClaims(groupName string) int {
+func (s *Service) groupClaims(groupName string) int {
 	s.admission.mu.Lock()
 	defer s.admission.mu.Unlock()
-	s.sweepExpiredPoolReservationsLocked(time.Now())
 	return s.admission.groupClaims[groupName]
 }
 
-// reservePoolGroupSlot atomically checks workingActive plus in-flight claims for poolID against maxConcurrent and,
-// when capacity remains, increments groupClaims[pool:<poolID>] and records a TTL-bounded reservation handle.
-func (s *Service) reservePoolGroupSlot(poolID proto.ExecutionPoolID, workingActive, maxConcurrent int) (assistantwire.ExecutionPoolReservationID, int, bool) {
-	group := poolAdmissionGroupName(poolID)
-	now := time.Now()
+// tryClaimGroup atomically checks active plus in-flight claims for group against capVal and, when capacity remains,
+// increments groupClaims[group] and returns an idempotent release function.
+func (s *Service) tryClaimGroup(group string, active, capVal int) (func(), int, bool) {
 	s.admission.mu.Lock()
 	defer s.admission.mu.Unlock()
-	s.sweepExpiredPoolReservationsLocked(now)
-	inFlight := workingActive + s.admission.groupClaims[group]
-	if inFlight >= maxConcurrent {
-		return "", inFlight, false
+	inFlight := active + s.admission.groupClaims[group]
+	if inFlight >= capVal {
+		return nil, inFlight, false
 	}
 	if s.admission.groupClaims == nil {
 		s.admission.groupClaims = map[string]int{}
 	}
-	if s.admission.poolReservations == nil {
-		s.admission.poolReservations = map[assistantwire.ExecutionPoolReservationID]poolReservation{}
-	}
-	id := assistantwire.ExecutionPoolReservationID("res-" + randomHex(12))
 	s.admission.groupClaims[group]++
-	s.admission.poolReservations[id] = poolReservation{
-		groupName: group,
-		expiresAt: now.Add(poolReservationTTL),
+	var done bool
+	release := func() {
+		s.admission.mu.Lock()
+		defer s.admission.mu.Unlock()
+		if done {
+			return
+		}
+		done = true
+		if s.admission.groupClaims[group] > 0 {
+			s.admission.groupClaims[group]--
+		}
 	}
-	return id, inFlight, true
-}
-
-// releaseExecutionPoolSlot releases an HTTP pool slot reservation by id; repeating it or calling after TTL expiry is a no-op.
-func (s *Service) releaseExecutionPoolSlot(id assistantwire.ExecutionPoolReservationID) bool {
-	if id == "" {
-		return false
-	}
-	s.admission.mu.Lock()
-	defer s.admission.mu.Unlock()
-	s.sweepExpiredPoolReservationsLocked(time.Now())
-	r, ok := s.admission.poolReservations[id]
-	if !ok {
-		return false
-	}
-	delete(s.admission.poolReservations, id)
-	if s.admission.groupClaims[r.groupName] > 0 {
-		s.admission.groupClaims[r.groupName]--
-	}
-	return true
+	return release, inFlight, true
 }
 
 // admissionSettings reads the setting with the same short cache as the assistant's own settings; a storeless hub uses
@@ -370,7 +285,7 @@ func (s *Service) limitsFor(ctx context.Context, machineID, direction, project s
 // directionCap resolves one start's direction line. The count is taken per supervising conversation, so the first and
 // exact match is DirectionCapByDirection keyed by that conversation id; the same map also accepts the direction's
 // displayed name for a hand-written setting. A task's knowledge-base project stays as the fallback the original gate
-// shipped with, then the global DirectionCap, then the code default.
+// shipped with, then the global DirectionCap. Nil and zero mean unlimited; only a positive value imposes a limit.
 func (s *Service) directionCap(ctx context.Context, direction, project string, cfg AdmissionSettings) int {
 	if direction != "" {
 		if cap, ok := cfg.DirectionCapByDirection[direction]; ok && cap > 0 {
@@ -385,7 +300,10 @@ func (s *Service) directionCap(ctx context.Context, direction, project string, c
 	if cap, ok := cfg.DirectionCapByProject[project]; ok && cap > 0 {
 		return cap
 	}
-	return positiveOrInt(cfg.DirectionCap, admissionDirectionCap)
+	if cfg.DirectionCap != nil && *cfg.DirectionCap > 0 {
+		return *cfg.DirectionCap
+	}
+	return admissionDirectionCap
 }
 
 // directionDisplayName is the displayed name of a current leader conversation (the directions tree's name), so a
@@ -410,6 +328,8 @@ type admissionMachineFacts struct {
 	// claudeProcs nil: the node did not report a count, so the process condition is skipped; replaced by the fleet's
 	// working-session count when a snapshot exists
 	claudeProcs *int
+	// problems are the node's machine problems (#20496); an older node reports none, which skips the health line
+	problems []proto.MachineProblem
 }
 
 // machineFacts is what the gate reads for one machine. managed=false means the resource layer does not retain this
@@ -444,6 +364,7 @@ func (s *Service) machineFacts(machineID string) (facts admissionMachineFacts, m
 		available:   sample.MemTotal - sample.MemUsed,
 		memTotal:    sample.MemTotal,
 		claudeProcs: sample.ClaudeProcs,
+		problems:    sample.Problems,
 	}
 	// Unlike memory, swap is optional: a computer without swap, or a reading that makes no sense, skips the swap line
 	// rather than failing admission.
@@ -528,7 +449,21 @@ func (s *Service) machineViolationWith(p *placement, machineID string, lim admis
 		hit(admissionMessage("assistant-tasks.admission_load", i18n.Args{
 			"load": fmt.Sprintf("%.1f", *facts.load1), "cores": facts.cores, "multiplier": lim.loadPerCore}))
 	}
+	// The health line (#20496): a problem the node would refuse every start for (a full disk holding Persona's data or
+	// the home directory, processes or open files at their limit) waits or moves the task here instead.
+	for _, pr := range facts.problems {
+		if key := admissionProblemKeys[pr.Kind]; key != "" && pr.RefusesStarts() { // a newer node's kind: its own refusal
+			hit(admissionMessage(key, apierr.MachineProblemArgs(pr)))
+		}
+	}
 	return first
+}
+
+// admissionProblemKeys word the health line by the problem's kind (proto.MachineProblem.RefusesStarts).
+var admissionProblemKeys = map[proto.MachineProblemKind]string{
+	proto.ProblemDisk:      "assistant-tasks.admission_disk_full",
+	proto.ProblemProcesses: "assistant-tasks.admission_out_of_processes",
+	proto.ProblemOpenFiles: "assistant-tasks.admission_out_of_files",
 }
 
 // swapViolation evaluates the swap admission line (#16757, #18742). Fixed-swap systems (Linux, Windows) compare
@@ -582,8 +517,16 @@ func (s *Service) hasExplicitRecommendMinMemory(ctx context.Context, machineID s
 // ((working_agents + claims) / (available_memory / 2.5 GiB)), breaking ties toward more available memory and then
 // lower load1-per-core. except and the optional suitable filter narrow the field.
 func (s *Service) recommendMachine(ctx context.Context, except string, suitable func(Device) bool) (Device, bool) {
-	if s.devs == nil {
+	candidates := s.rankedAdmissionMachines(ctx, except, suitable)
+	if len(candidates) == 0 {
 		return Device{}, false
+	}
+	return candidates[0], true
+}
+
+func (s *Service) rankedAdmissionMachines(ctx context.Context, except string, suitable func(Device) bool) []Device {
+	if s.devs == nil {
+		return nil
 	}
 	cfg := s.admissionSettings(ctx)
 	type candidate struct {
@@ -663,10 +606,11 @@ func (s *Service) recommendMachine(ctx context.Context, except string, suitable 
 		}
 		return candidates[i].d.ID < candidates[j].d.ID
 	})
-	if len(candidates) == 0 {
-		return Device{}, false
+	var ranked []Device
+	for _, c := range candidates {
+		ranked = append(ranked, c.d)
 	}
-	return candidates[0].d, true
+	return ranked
 }
 
 // admitTaskStart is the gate for startTaskAgent. A fixed task that fails is refused. A flexible task is moved to the
@@ -676,31 +620,6 @@ func (s *Service) recommendMachine(ctx context.Context, except string, suitable 
 // session.start RPC returns — so the slot stays counted through the metrics/ledger gap.
 func (s *Service) admitTaskStart(ctx context.Context, t *PlanTask) (func(), error) {
 	return s.placeStart(ctx, t, placementPlan)
-}
-
-// rerouteTarget finds a reachable machine that passes the gate and actually has the task's directory (a leader never
-// lands on a work-trust computer), mirroring healthyPlace's constraints.
-func (s *Service) rerouteTarget(ctx context.Context, t *PlanTask) (Device, bool) {
-	from, ok := s.machineByName(ctx, t.Machine)
-	if !ok {
-		return Device{}, false
-	}
-	return s.recommendMachine(ctx, t.Machine, func(alt Device) bool {
-		// A reroute must land where the task's launcher can actually run, or fitTaskLauncher later turns a detour into a
-		// hard failure on a machine the plan never named.
-		if !s.launcherOn(ctx, alt.ID, s.startLauncher(ctx, t.Launcher)) {
-			placementOf(ctx).hit(alt.ID, "launcher_missing", nil)
-			return false
-		}
-		if t.scratchWorkspace() {
-			if !alt.ScratchWorkspace {
-				placementOf(ctx).hit(alt.ID, "scratch_unsupported", nil)
-				return false
-			}
-			return true
-		}
-		return s.taskDirectoryExists(ctx, alt.ID, rehome(t.Cwd, from, alt))
-	})
 }
 
 // reroutePlanTask moves t to alt and records the trail, the same fields healthyPlace writes.
@@ -733,6 +652,8 @@ type admissionDeniedError struct {
 	msg *i18n.Message
 	// reason is the specific gate line (load, memory, process or direction cap) the task is waiting on.
 	reason *i18n.Message
+	// recommended is the ID of the healthy computer named in msg, if one was found.
+	recommended string
 }
 
 func (e *admissionDeniedError) Error() string { return e.msg.Error() }
@@ -764,10 +685,11 @@ func (s *Service) admissionRefused(ctx context.Context, machineID, direction str
 	if d, ok := s.device(ctx, machineID); ok {
 		machine = firstNonEmpty(d.Name, machineID)
 	}
-	recommend := ""
+	recommend, recommended := "", ""
 	// Another computer frees no slot in a launcher group, so a group refusal names none.
 	if reason == nil || reason.Key != admissionGroupFullKey {
 		if alt, ok := s.recommendMachine(ctx, machineID, nil); ok {
+			recommended = alt.ID
 			if p := placementOf(ctx); p != nil {
 				p.Recommendation = alt.ID
 			}
@@ -778,7 +700,7 @@ func (s *Service) admissionRefused(ctx context.Context, machineID, direction str
 	return &admissionDeniedError{
 		msg: admissionMessage("assistant-tasks.admission_refused", i18n.Args{
 			"machine": machine, "reason": reason.Text(s.lang(ctx)), "recommend": recommend}),
-		reason: reason,
+		reason: reason, recommended: recommended,
 	}
 }
 
@@ -854,6 +776,12 @@ func (s *Service) claimIfAllowed(ctx context.Context, machineID, direction strin
 	}, nil
 }
 
+func (s *Service) placementViolation(ctx context.Context, machine, direction string, lim admissionLimits) *i18n.Message {
+	s.admission.mu.Lock()
+	defer s.admission.mu.Unlock()
+	return s.placementViolationLocked(placementOf(ctx), machine, direction, lim)
+}
+
 // placementViolationLocked runs the same lines for a reservation and a report. The
 // first refusal still determines the queue and the error seen by the caller.
 func (s *Service) placementViolationLocked(p *placement, machine, direction string, lim admissionLimits) *i18n.Message {
@@ -862,7 +790,7 @@ func (s *Service) placementViolationLocked(p *placement, machine, direction stri
 	if why := s.machineViolationWith(p, machine, lim, s.admission.machineClaims[machine]); first == nil {
 		first = why
 	}
-	if direction != "" {
+	if direction != "" && lim.directionCap > 0 {
 		running := s.directionCountLocked(direction) + s.admission.directionClaims[direction]
 		if running >= lim.directionCap {
 			why := admissionMessage("assistant-tasks.admission_direction_full", i18n.Args{"running": running, "limit": lim.directionCap})
@@ -894,7 +822,6 @@ func (s *Service) groupViolationLocked(lim admissionLimits) *i18n.Message {
 	if !lim.grouped {
 		return nil
 	}
-	s.sweepExpiredPoolReservationsLocked(time.Now())
 	if running := s.groupCountLocked(lim.group) + s.admission.groupClaims[lim.group.Name]; running >= lim.group.Cap {
 		return admissionMessage(admissionGroupFullKey, i18n.Args{
 			"group": lim.group.Name, "running": running, "limit": lim.group.Cap})
@@ -998,7 +925,6 @@ func (s *Service) groupCountLocked(g LauncherGroup) int {
 func (s *Service) groupInFlight(g LauncherGroup) int {
 	s.admission.mu.Lock()
 	defer s.admission.mu.Unlock()
-	s.sweepExpiredPoolReservationsLocked(time.Now())
 	return s.groupCountLocked(g) + s.admission.groupClaims[g.Name]
 }
 
@@ -1053,7 +979,8 @@ func (s *Service) getAdmission(ctx context.Context) (string, error) {
 }
 
 // setAdmission replaces the admission setting after the user approves the change card. A half-filled document is
-// valid: every pointer field nil means "keep the code default", but an explicitly non-positive line is refused.
+// valid: every pointer field nil means "keep the code default", direction_cap zero means unlimited, and other explicit
+// non-positive lines are refused.
 func (s *Service) setAdmission(ctx context.Context, v json.RawMessage) (*ownChange, error) {
 	var in AdmissionSettings
 	if err := json.Unmarshal(v, &in); err != nil {
@@ -1072,7 +999,13 @@ func (s *Service) setAdmission(ctx context.Context, v json.RawMessage) (*ownChan
 		return &ownChange{summary: "assistant.admission did not change"}, nil
 	}
 	hubMachine := s.settings(ctx).MachineID
-	return &ownChange{cardText: func(l i18n.Lang) string { return admissionChangeCard(l, was, in, hubMachine) },
+	return &ownChange{
+		preview: &settingChangePreview{
+			before: redactJSONForPreview(before),
+			after:  redactJSONForPreview(after),
+		},
+		proposalDigest: settingProposalDigest(admissionSettingsKey, "set", string(before), string(after)),
+		cardText:       func(l i18n.Lang) string { return admissionChangeCard(l, was, in, hubMachine) },
 		apply: func(ctx context.Context) (string, error) {
 			if err := s.putSetting(ctx, admissionSettingsKey, &in); err != nil {
 				return "", err
@@ -1087,15 +1020,15 @@ func (s *Service) setAdmission(ctx context.Context, v json.RawMessage) (*ownChan
 		}}, nil
 }
 
-// validate refuses an explicitly non-positive line rather than letting positiveOr* silently ignore it, and keeps every
-// map key non-empty so a setting cannot carry dead entries.
+// validate rejects negative direction_cap and other explicitly non-positive lines rather than letting positiveOr*
+// silently ignore them, and keeps every map key non-empty so a setting cannot carry dead entries.
 func (cfg AdmissionSettings) validate() error {
 	bad := func(field string) error { return fmt.Errorf("%s must be a positive number when set", field) }
 	if cfg.LoadPerCore != nil && *cfg.LoadPerCore <= 0 {
 		return bad("load_per_core")
 	}
-	if cfg.DirectionCap != nil && *cfg.DirectionCap <= 0 {
-		return bad("direction_cap")
+	if cfg.DirectionCap != nil && *cfg.DirectionCap < 0 {
+		return fmt.Errorf("direction_cap must be a non-negative number when set")
 	}
 	if cfg.MinMemoryBytes != nil && *cfg.MinMemoryBytes <= 0 {
 		return bad("min_memory_bytes")

@@ -1,12 +1,15 @@
 package persona.core.contracts.api
 
 import persona.core.contracts.Hello
+import persona.core.contracts.generated.CountsView
 import persona.core.contracts.ServerEvent
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 
 enum class ConnectionState {
     Online, Connecting, Updating, WaitingForNetwork, NeedsLocalNetworkPermission, CertificateMismatch, Revoked,
@@ -38,6 +41,12 @@ interface HubConnection {
     /** Current identity-checked socket hello; null immediately on loss/reconnect, even during the UI's Online grace. */
     val currentHello: StateFlow<SocketHello?> get() = noCurrentHello
 
+    /**
+     * Latest canonical counts views relayed before a subscriber attached to [events] (docs/protocol/counts.md),
+     * keyed by manager id. Empty for connections that do not retain them or before any arrive.
+     */
+    val latestCountsViews: Map<String, CountsView> get() = emptyMap()
+
     fun reconnect()
 
     /**
@@ -48,6 +57,11 @@ interface HubConnection {
 
     /** Sends one client message (subscribe, seen, register_phone…) over the open WebSocket; false when not connected. */
     fun send(message: JsonObject): Boolean
+
+    fun acknowledgeNotify(deliveryId: String): Boolean = send(buildJsonObject {
+        put("type", "notify_ack")
+        put("delivery_id", deliveryId)
+    })
 }
 
 /**

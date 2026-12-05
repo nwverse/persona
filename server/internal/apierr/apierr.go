@@ -206,6 +206,8 @@ func Body(status int, code string, err error) map[string]any {
 		body["retryable"], body["delivered"] = true, "none"
 	case proto.CodeCodexNotLoggedIn, proto.CodeCodexInvalidConfigModel: // refused before anything was typed; fixing Codex auth or config.toml clears it
 		body["retryable"], body["delivered"] = false, "none"
+	case proto.CodeClaudeNotLoggedIn: // the pre-start `claude auth status` gate refused before a tab or first message (#22966)
+		body["retryable"], body["delivered"] = false, "none"
 	}
 	if status == http.StatusUnauthorized || status == http.StatusForbidden {
 		body["delivered"] = "none"
@@ -271,6 +273,13 @@ func NodeCode(err error) string {
 	}
 	return "internal"
 }
+
+// StatusClientClosedRequest is the de facto status (nginx's 499) for a request whose client gave up before the
+// answer (page navigation, app backgrounding, connection close). It is not an HTTP standard status but is the hub's
+// established client-cancel marker (see internal/hub callErr/readCallErr). The decision that the *HTTP client* left
+// must be made from the request context (r.Context().Err()), not from the error type alone: hub-internal
+// cancellations can surface as context.Canceled while the caller is still connected (#19729 review).
+const StatusClientClosedRequest = 499
 
 // Call writes the error of a call that went to a machine's node (or further): offline or reconnecting is 503, a
 // session or file the node says is not there (not_found) 404, any other refusal the node coded 409 with its details,
@@ -489,6 +498,10 @@ func LocalizeErrorJSON(l i18n.Lang, body []byte) []byte {
 			key = "rpc-errors.dialog_open"
 		case "engine_missing":
 			key, args = engineMissingWords(m)
+		case proto.MachineUnhealthy:
+			if p, ok := machineProblemOf(m); ok {
+				key, args = machineProblemWords(p)
+			}
 		case "node_reconnecting":
 			key = "rpc-errors.reconnecting"
 		case "delivery_unknown":
@@ -576,10 +589,20 @@ var rpcFailureKeys = map[string]string{
 	"prompt_changed":                  "rpc-errors.prompt_changed",
 	"attach_busy":                     "rpc-errors.attach_busy",
 	proto.CodeTerminalNotReady:        "rpc-errors.terminal_not_ready",
+	proto.CodeForkResumeFailed:        "rpc-errors.fork_resume_failed",         // a branch's first message that could not start it (node/fork.go, #22976)
 	proto.CodeCodexNotLoggedIn:        "rpc-errors.codex_not_logged_in",        // a start that met Codex's sign-in screen (node/codex_start.go)
 	proto.CodeCodexInvalidConfigModel: "rpc-errors.codex_invalid_config_model", // invalid model in ~/.codex/config.toml (node/codex_models_cache.go)
+	proto.CodeClaudeNotLoggedIn:       "rpc-errors.claude_not_logged_in",       // a terminal Claude start whose probe authoritatively reported signed-out (node/claude_start_signin.go, #22966)
 	// a start that named the Antigravity companion while it is not connected (node/starthost.go, #13447)
 	proto.CodeAgyCompanionOffline: "rpc-errors.agy_companion_offline",
+	// Antigravity startup refusals (#21106): pool at capacity, upgrade drain, cold-start gate timeout, compat mismatch
+	proto.CodeAgyPoolFull:         "rpc-errors.agy_pool_full",
+	proto.CodeAgyUpgrading:        "rpc-errors.agy_upgrading",
+	proto.CodeAgyColdStartTimeout: "rpc-errors.agy_cold_start_timeout",
+	proto.CodeAgyIncompatible:     "rpc-errors.agy_incompatible",
+	// Exclusive task workspace concurrency refusals (#21106)
+	proto.CodeWorkspaceStartInFlight: "rpc-errors.workspace_start_in_flight",
+	proto.CodeWorkspaceSessionActive: "rpc-errors.workspace_session_active",
 	// a start's new tab stopped on its shell (node/shellsettle.go, #2570)
 	proto.CodeShellWaiting:      "rpc-errors.shell_waiting",
 	proto.CodeStartLineRejected: "rpc-errors.start_line_rejected",
@@ -695,6 +718,11 @@ var rpcFailureKeys = map[string]string{
 	proto.CodeSwitchFailed:          "rpc-errors.switch_failed",
 	proto.CodeSwitchFailedStopped:   "rpc-errors.switch_failed_stopped",
 	proto.CodeSwitchBusy:            "rpc-errors.switch_busy",
+	proto.CodeClearUnsupported:      "rpc-errors.clear_unsupported",
+	proto.CodeClearBusy:             "rpc-errors.clear_busy",
+	proto.CodeClearNotStopped:       "rpc-errors.clear_not_stopped",
+	proto.CodeClearFailed:           "rpc-errors.clear_failed",
+	proto.CodeClearFailedStopped:    "rpc-errors.clear_failed_stopped",
 	// a start Orca could not place: no project open there, or the chosen workspace gone (node/hostorca_launch.go)
 	"orca_not_registered":        "rpc-errors.orca_not_registered",
 	"orca_workspace_unavailable": "rpc-errors.orca_workspace_unavailable",
@@ -737,25 +765,40 @@ var reasonKeys = map[string]map[string]string{
 		"resume_timeout": "rpc-errors.not_running_resume_timeout",
 		"agent_exited":   "rpc-errors.not_running_agent_exited",
 	},
-	"pane_foreground_unknown": {"unreadable": "rpc-errors.pane_foreground_unreadable"},
-	"unsupported":             {"engine_unsupported": "rpc-errors.engine_unsupported"},
+	"pane_foreground_unknown":  {"unreadable": "rpc-errors.pane_foreground_unreadable"},
+	"unsupported":              {"engine_unsupported": "rpc-errors.engine_unsupported"},
+	proto.CodeModesUnsupported: {"session_modes_unavailable": "rpc-errors.session_modes_unavailable"},
 	proto.CodeLauncherIncompatible: {
-		"inbox_launcher_unsupported": "rpc-errors.inbox_launcher_unsupported",
-		"traex_inbox_only":           "rpc-errors.traex_inbox_only",
+		"inbox_launcher_unsupported":          "rpc-errors.inbox_launcher_unsupported",
+		"runtime_launcher_switch_unsupported": "rpc-errors.runtime_launcher_switch_unsupported",
+		"traex_inbox_only":                    "rpc-errors.traex_inbox_only",
+		"traex_assistant_origin":              "rpc-errors.traex_assistant_origin",
 	},
 }
 
-// reasonKey is the key reasonKeys words a refusal by, its code and data reason; "" for any other.
+// reasonKey is the key reasonKeys words a refusal by, its code and data reason; "" for any other. A stopped Agent's
+// terminal that holds something else names it (occupant: agent, command or shell, node/close_occupant.go, #22965).
 func reasonKey(code string, data map[string]any) string {
 	reason, _ := data["reason"].(string)
+	if code == "agent_busy" && reason == "terminal_changed" {
+		switch occupant, _ := data["occupant"].(string); occupant {
+		case "agent":
+			if working, _ := data["working"].(bool); working {
+				return "rpc-errors.agent_busy_terminal_agent_working"
+			}
+			return "rpc-errors.agent_busy_terminal_agent"
+		case "command", "shell":
+			return "rpc-errors.agent_busy_terminal_" + occupant
+		}
+	}
 	return reasonKeys[code][reason]
 }
 
 // reasonArgs are the arguments a refusal's data gives its words: detail (the engine's or Orca's own words), engine (its
-// name), seconds, program and max.
+// name), seconds, program, max, and what a stopped Agent's terminal holds now: its title and folder.
 func reasonArgs(data map[string]any) i18n.Args {
 	args := i18n.Args{}
-	for _, k := range []string{"detail", "program"} {
+	for _, k := range []string{"detail", "program", "title", "folder"} {
 		if s, _ := data[k].(string); s != "" {
 			args[k] = s
 		}
@@ -825,6 +868,10 @@ var engineMissingKeys = map[string]string{
 	"start_failed":       "rpc-errors.engine_start_failed",
 	"resume_unavailable": "rpc-errors.engine_resume_unavailable",
 	"not_enabled":        "rpc-errors.engine_not_enabled",
+	// the classic herdr server answered but its pane layout was stale (pane_not_found on the start path) and the
+	// node's one-shot resync+recycle recovery could not restore it (#19711); the words tell the owner to restart
+	// herdr on the computer.
+	"herdr_degraded": "rpc-errors.engine_herdr_degraded",
 }
 
 // engineNoneReason is engine_missing's reason on a computer that turns on no engine at all (node/engine.go
@@ -871,6 +918,12 @@ func localizeFailure(body map[string]any, status int, err error, l i18n.Lang) {
 		return
 	}
 	code, _ := body["code"].(string)
+	if code == proto.MachineUnhealthy { // a start the node refused for a machine problem (#20496): its numbers, in l
+		if p, ok := machineProblemOf(body); ok {
+			body["error"] = MachineProblemText(l, p)
+			return
+		}
+	}
 	key := rpcFailureKeys[code]
 	args := i18n.Args{"reason": original}
 	for k, v := range reasonArgs(body) { // what a refusal's words name: the engine's words, the engine, a program (#17057)
@@ -1041,10 +1094,12 @@ var codeActions = map[string]string{
 }
 
 // wordedWithoutAction are refusals the hub also words itself, naming the machine, but with nothing for a client to
-// offer: the fix is on that computer (Codex's sign-in, node/codex_start.go; invalid config.toml model, node/codex_models_cache.go).
+// offer: the fix is on that computer (Codex's sign-in, node/codex_start.go; Claude's sign-in, node/claude_start_signin.go;
+// invalid config.toml model, node/codex_models_cache.go).
 var wordedWithoutAction = map[string]bool{
 	proto.CodeCodexNotLoggedIn:        true,
 	proto.CodeCodexInvalidConfigModel: true,
+	proto.CodeClaudeNotLoggedIn:       true,
 }
 
 // hubWords is whether the hub writes code's words itself (codeActions, wordedWithoutAction) instead of passing on
@@ -1138,7 +1193,9 @@ func Summary(l i18n.Lang, code string, data map[string]any) string {
 // file the launchers are listed in (launcher_shell, rc_file). What a 409 says, and a session's start_error.
 func Sentence(l i18n.Lang, code string, data map[string]any) string {
 	switch code {
-	case "readonly_unsupported", proto.CodeDirectoryUntypable, "omp_options", proto.CodeAgyCompanionOffline: // refusal needs no request parameters
+	case "readonly_unsupported", proto.CodeDirectoryUntypable, "omp_options", proto.CodeAgyCompanionOffline,
+		proto.CodeAgyPoolFull, proto.CodeAgyUpgrading, proto.CodeAgyColdStartTimeout, proto.CodeAgyIncompatible,
+		proto.CodeWorkspaceStartInFlight, proto.CodeWorkspaceSessionActive: // refusal needs no request parameters
 		return i18n.T(l, rpcFailureKeys[code])
 	}
 	if code == proto.CodeCodexInvalidConfigModel {
@@ -1152,15 +1209,18 @@ func Sentence(l i18n.Lang, code string, data map[string]any) string {
 		}
 		return i18n.T(l, rpcFailureKeys[code])
 	}
-	// a start's new tab (node/shellsettle.go, #2570), or the Codex in it on its sign-in screen (node/codex_start.go)
-	if code == proto.CodeShellWaiting || code == proto.CodeStartLineRejected || code == proto.CodeCodexNotLoggedIn {
+	// a start's new tab (node/shellsettle.go, #2570), the Codex in it on its sign-in screen (node/codex_start.go),
+	// or a terminal Claude start refused by the pre-start auth probe (node/claude_start_signin.go, #22966)
+	if code == proto.CodeShellWaiting || code == proto.CodeStartLineRejected ||
+		code == proto.CodeCodexNotLoggedIn || code == proto.CodeClaudeNotLoggedIn {
 		machine, _ := data["machine_name"].(string)
 		line, _ := data["line"].(string)
+		launcher, _ := data["launcher"].(string)
 		key := "apierr-apierr." + code
 		if machine == "" {
 			key += "_here"
 		}
-		return i18n.T(l, key, i18n.Args{"machine": machine, "line": line})
+		return i18n.T(l, key, i18n.Args{"machine": machine, "line": line, "launcher": launcher})
 	}
 	if _, ok := codeActions[code]; !ok {
 		return ""

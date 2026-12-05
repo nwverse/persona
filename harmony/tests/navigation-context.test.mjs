@@ -198,8 +198,8 @@ test('the session and tools menus each expose one terminal and one desktop entry
   const clientSource = readFileSync(new URL('../entry/src/main/ets/models/ClientModel.ets', import.meta.url), 'utf8');
   const resolver = clientSource.match(/^  selectedScreenMachine\([\s\S]*?^  \}/m)[0];
   const Client = new Function('ResourceRow', 'return ' + stripTypeScriptTypes('class Client {' + resolver + '}'))(ResourceRow);
-  const Menu = new Function('tr', 'Wire', 'sessionModeAvailable', 'return ' + stripTypeScriptTypes('class Menu {' +
-    ['selectedComputer', 'showChatActions', 'childKey'].map(method).join('\n') + '}'))(key => key, Wire, () => false);
+  const Menu = new Function('tr', 'Wire', 'sessionModeAvailable', '$r', 'Symbols', 'return ' + stripTypeScriptTypes('class Menu {' +
+    ['selectedComputer', 'showChatActions', 'childKey'].map(method).join('\n') + '}'))(key => key, Wire, () => false, name => name, new Proxy({}, { get: (_, name) => name }));
   const owner = new Client(), menu = new Menu(), desktops = [], tabs = [];
   const local = ResourceRow.from({ id: 'machine', os: 'mac', online: true }, 'machine');
   const foreign = local.copy('other-hub');
@@ -439,7 +439,7 @@ test('peer icons retain native selection and independent accessible names withou
  assert.match(title,/CapsuleSegmentButtonV2/);
  for(const peer of ['persona','agents'])assert.ok(title.includes('symbol: Symbols.'+peer+", accessibilityText: tr('"+peer+"')"));
  assert.match(title,/\$selectedIndex: \(index: number\) => this\.selectPeer\(index\)/);
- assert.match(title,/itemMinHeight: LengthMetrics\.vp\(Tokens\.touch\)/);
+ assert.match(title,/itemMinHeight: LengthMetrics\.vp\(38\),\s*buttonMinHeight: LengthMetrics\.vp\(38\)/);
  assert.ok(Tokens.headerPeerIcons>=Tokens.touch*2);
  assert.doesNotMatch(title,/Select\(/);
 });

@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_todo
+
 package assistant
 
 import (
@@ -10,18 +12,6 @@ import (
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-func decisionAgentReplyService(t *testing.T) (*Service, *fakeHub, Todo) {
-	t.Helper()
-	s, f, todo := newSupervisedService(t)
-	presenceTimes(t, 0, 0)
-	ownerTurnTimes(t, 0, 0)
-	waitsForReview(t, s, f, todo.ID, "The agent needs a choice between two rollout options.")
-	if _, err := reviewErr(s, todo.ID, rolloutDecision()); err != nil {
-		t.Fatal(err)
-	}
-	return s, f, todo
-}
 
 func TestUserSpokePausesPendingAgentDecision(t *testing.T) {
 	s, f, todo := decisionAgentReplyService(t)
@@ -431,9 +421,9 @@ func TestStaleTranscriptSideConversationDoesNotBlockOwnerHook(t *testing.T) {
 	if got := askOf(s, todo.ID); got.Chosen != "" || !got.AcceptedAt.IsZero() {
 		t.Fatalf("the stale transcript settled the decision: %+v", got)
 	}
-	if !signalled(s, f, todo.ID, sigDecisionReply, "task_decided") {
-		t.Fatal("the owner's hook reply did not hand back to the supervisor")
-	}
+	waitFor(t, "the owner's hook reply to hand back to the supervisor", func() bool {
+		return signalled(s, f, todo.ID, sigDecisionReply, "task_decided")
+	})
 }
 
 // The hook transcript backstop must reject an injected notice with no MessageSource kind the

@@ -197,6 +197,7 @@ Review follow-up: the optional projection isn't a required field for a whole pag
 - A claimed to-do reminder and delivery of each channel copy are separate outcomes (#12609). Retrying the whole reminder would repeat the phone notification; recover only the failed Feishu copy with the existing finite retry policy. Key every card by the original reminder occurrence and index, so replaying a long reminder also covers an accepted continuation whose receipt was lost. Treat unknown status as temporary without sending, and stop on a confirmed disabled channel, refusal or obsolete reminder. Process-local retries do not survive restart; the durable reminder claim remains consumed.
 - A settings setter must return a failed write before reporting success or recording an audit. Restore only its own previous field while holding the same settings lock; this preserves an unset default and other successful saves. A fake store must reject the intended write, since one settings request can make several separate commits (#12666).
 - Inbound rich-text `code_block.text` can itself be a Markdown document (#12667). When flattening it for the bot's model context, use a backtick wrapper longer than every run in the body; a fixed three-backtick wrapper lets a literal fence become a closing delimiter and can turn following post nodes into code. Verify synthetic events through the public event/content parsers and check the resulting Markdown AST, alongside exact ordinary-output and adjacent-media controls. This is separate from escaping or folding outbound answer cards.
+- Folding an outbound finished card (`leadAndRest`) must track the fence the way CommonMark does (#12498): a block closes only on a line with its opener's character, a run at least as long and nothing but whitespace after it. Remembering only the first three characters of the opener closed a four-backtick sample on its own inner three-backtick line, so the fold landed inside the code: the open part had an unclosed block and the folded detail rendered code as prose.
 
 - With card JSON 2.0, **one unknown extra field rejects the whole card** (1.0 ignores it): 2.0 has no `action` module and no `note` (lay buttons out horizontally with `column_set` + `flex_mode: flow`,
   small text with `div` + `text_size: notation`), and button callbacks go in `behaviors`; a new card returned from a card callback must also be 2.0, otherwise you get 200830. Before writing, check every field against the 2.0 component docs.
@@ -208,6 +209,11 @@ Review follow-up: the optional projection isn't a required field for a whole pag
 
 - The Lark gateway's 201 receipt for a file send may contain only `fileKey/name/size`; `messageId` is optional, so don't report a sent file as failed because of it and invite a resend. In image JSON, the slashes in base64 may also all be escaped; the HTTP body limit must cover this legal encoding, while the actual image size is still limited to 7.5 MiB after decoding.
 - Unsent attachments are user data: put the private copies made after picking in Application Support, excluded from backup; not in tmp/uploads or tmp/lark-drafts, which clearing the cache deletes.
+- A card press takes its card off the chat's records before it resolves, so that the interaction's ended update does not
+  close it a second time. Every outcome that leaves the interaction unanswered must then put the card back or close it
+  itself, in both the branch that answers within the callback and the late one (#12499). The late branch did this since
+  #4123, but the fast one answered "already handled" with only a toast. The ended update then found no card to close,
+  and the old buttons stayed live. A test of one branch says nothing about the other.
 
 ## Progress-card actions need current ownership (#12702)
 

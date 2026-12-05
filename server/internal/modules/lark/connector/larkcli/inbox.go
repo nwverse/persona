@@ -159,6 +159,22 @@ func (c *Connector) pollChat(ctx context.Context) (bool, error) {
 		c.inboxMu.Unlock()
 		return false, err
 	}
+	// Older saved things have the source image placeholder but predate typed media.
+	// Rebuild only that exact projection locally: no history replay or CLI read.
+	previewMoved := false
+	for thread, thing := range c.inboxThings {
+		if len(thing.PreviewMedia) != 0 {
+			continue
+		}
+		raw, _ := json.Marshal(thing.Preview)
+		media := messageImage(adapter.Message{MessageID: thing.Last, MsgType: "image", Content: raw})
+		if len(media) == 0 {
+			continue
+		}
+		thing.PreviewMedia = media
+		c.inboxThings[thread] = thing
+		previewMoved = true
+	}
 	state := c.inboxState
 	pageLimit := c.inboxPageLimit
 	if pageLimit <= 0 {
@@ -179,6 +195,7 @@ func (c *Connector) pollChat(ctx context.Context) (bool, error) {
 	c.inboxMu.Unlock()
 
 	promisesMoved, promiseErr := c.pollOwnerPromises(ctx, auth, c.currentTime())
+	promisesMoved = promisesMoved || previewMoved
 
 	visibilityEnabled := c.replyVisibilityEnabled()
 	if !seeded && !visibilityEnabled {
@@ -491,11 +508,25 @@ func (c *Connector) ReplyRef(ctx context.Context, r connectorwire.InboxReply) (s
 	if identity != "bot" && identity != "user" {
 		return "", errors.New("unsupported message sender identity")
 	}
+	if c.outboundChatExcluded(ctx, identity, chatID) {
+		return "", fmt.Errorf("%w: %s", connectorwire.ErrCannotReply, i18n.T(c.lang(ctx), "assistant-outbound.larkcli_chat_excluded"))
+	}
+	sendText := r.Text
+	if len(r.Mentions) > 0 || strings.ContainsRune(r.Text, '@') || hasAtTagPrefix(r.Text) {
+		mentions := make([]connectorwire.OutboundMention, 0, len(r.Mentions))
+		for _, m := range r.Mentions {
+			mentions = append(mentions, connectorwire.OutboundMention{
+				Ref:  string(m.ID),
+				Name: m.Name,
+			})
+		}
+		sendText = c.resolveOutboundTextMentions(ctx, identity, chatID, r.Text, mentions)
+	}
 	if strings.TrimSpace(r.Last) != "" && (strings.Contains(r.Thread, ":thread:") || strings.Contains(r.Thread, ":handoff:")) {
 		repliedTo = strings.TrimSpace(r.Last)
-		raw, err = c.runner.ReplyTextAs(ctx, identity, r.Last, r.Text, r.ClientID, true)
+		raw, err = c.runner.ReplyTextAs(ctx, identity, r.Last, sendText, r.ClientID, true)
 	} else {
-		raw, err = c.runner.SendTextAs(ctx, identity, chatID, r.Text, r.ClientID)
+		raw, err = c.runner.SendTextAs(ctx, identity, chatID, sendText, r.ClientID)
 	}
 	if err != nil {
 		return "", err
@@ -920,6 +951,7 @@ func (c *Connector) thingForGroup(ctx context.Context, group *inboxGroup, auth a
 		Title:         title,
 		Sender:        latest.Sender.Name,
 		Preview:       firstLine(inboxMessageText(latest, lang)),
+		PreviewMedia:  messageImage(latest),
 		Context:       contextFor(currentMessages, history, me),
 		At:            messageTime(latest),
 		Last:          latest.MessageID,

@@ -9,15 +9,15 @@
 import { useEffect, useSyncExternalStore } from "react";
 import { t } from "../i18n";
 import { api, ApiError } from "./api";
+import { stateName } from "./state-labels";
 import type { TodoResponsible } from "./todos";
 
 export const DIRECTION_TREE_PATH = "/assistant/directions/tree";
 
-/** A task's state in the tree, as the hub decides it (one rule, in this precedence). planned: no agent has worked on
- *  it yet, such as a piece of a direction a leader recorded and has not handed out (#5846). */
-export type DirectionTaskState = "needs_you" | "review" | "stuck" | "working" | "planned";
+/** A task's state in the tree. The hub sends queued as planned with an explicit reason for older clients. */
+export type DirectionTaskState = "needs_you" | "review" | "stuck" | "working" | "planned" | "queued";
 
-export const DIRECTION_TASK_STATES: readonly DirectionTaskState[] = ["needs_you", "review", "stuck", "working", "planned"];
+export const DIRECTION_TASK_STATES: readonly DirectionTaskState[] = ["needs_you", "review", "stuck", "working", "planned", "queued"];
 
 export interface DirectionCounts {
   working: number;
@@ -46,6 +46,34 @@ export interface DirectionTask {
   state: DirectionTaskState;
   agents?: DirectionAgent[];
   responsible?: TodoResponsible;
+}
+
+export type DirectionSessionSource = "owner" | "leader" | string;
+
+/** A session filed under a direction or opened by its leader conversation (#11391). */
+export interface DirectionFiledSession {
+  machine_id: string;
+  session_id: string;
+  title: string;
+  source: DirectionSessionSource;
+  at?: string;
+  state: string;
+}
+
+/** Normalizes one filed session entry from the hub; malformed entries without ids are dropped. */
+export function normalizeFiledSession(raw: unknown): DirectionFiledSession | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const r = raw as Partial<Record<keyof DirectionFiledSession, unknown>>;
+  if (typeof r.machine_id !== "string" || !r.machine_id || typeof r.session_id !== "string" || !r.session_id) return undefined;
+  const at = typeof r.at === "string" && r.at ? r.at : undefined;
+  return {
+    machine_id: r.machine_id,
+    session_id: r.session_id,
+    title: typeof r.title === "string" ? r.title : "",
+    source: typeof r.source === "string" ? r.source : "",
+    ...(at ? { at } : {}),
+    state: typeof r.state === "string" ? r.state : "",
+  };
 }
 
 export interface ExternalDirection {
@@ -79,6 +107,8 @@ export interface Direction {
    *  working count is not shown. A hub without it: whether it counts a working task, as the rows read it before. */
   running: boolean;
   tasks?: DirectionTask[];
+  /** Live sessions (`working` / `needs_you`) filed under this direction (#11391); omitted on older hubs. */
+  sessions?: DirectionFiledSession[];
 }
 
 export interface DirectionTree {
@@ -95,6 +125,9 @@ export function normalizeTree(raw: unknown): DirectionTree {
       .filter((d): d is Direction => !!d && typeof d.id === "string")
       .map((d) => {
         const counts = normalizeCounts(d.counts);
+        const sessions = !d.secretary && Array.isArray((d as { sessions?: unknown }).sessions)
+          ? ((d as { sessions: unknown[] }).sessions).map(normalizeFiledSession).filter((s): s is DirectionFiledSession => s !== undefined)
+          : [];
         return {
           id: d.id,
           name: typeof d.name === "string" ? d.name : "",
@@ -109,11 +142,13 @@ export function normalizeTree(raw: unknown): DirectionTree {
               return {
                 id: td.id,
                 title: td.title ?? "",
-                state: DIRECTION_TASK_STATES.includes(td.state) ? td.state : "working",
+                state: td.state === "planned" && (td as { reason?: unknown }).reason === "queued"
+                  ? "queued" : DIRECTION_TASK_STATES.includes(td.state) ? td.state : "working",
                 agents: (Array.isArray(td.agents) ? td.agents : []).filter(validAgent).map(agent),
                 ...(responsible ? { responsible } : {}),
               };
             }),
+          ...(sessions.length > 0 ? { sessions } : {}),
         };
       }),
   };
@@ -170,25 +205,22 @@ export function directionTitle(d: Direction, fallback?: string): string {
   return d.name || fallback || d.id;
 }
 
-/** A task state's word (在做 / 等你 / 卡住 / 待验收 / 未开始). */
 export function directionStateName(s: DirectionTaskState): string {
   switch (s) {
-    case "needs_you":
-      return t("lib-state-labels.direction_needs_you");
     case "review":
       return t("assistant-tasks.review_pending");
     case "stuck":
       return t("lib-state-labels.direction_stuck");
     case "planned":
-      return t("lib-state-labels.direction_planned");
+      return stateName("not_started");
     default:
-      return t("lib-state-labels.direction_working");
+      return stateName(s);
   }
 }
 
 /** A task state's text color: needs-you, working, caution for stuck and review, and quiet for not started (Tailwind
  *  token classes). */
-export const DIRECTION_STATE_TONE: Record<DirectionTaskState, string> = { needs_you: "text-attention", working: "text-orange", stuck: "text-orange", review: "text-orange", planned: "text-ink-3" };
+export const DIRECTION_STATE_TONE: Record<DirectionTaskState, string> = { needs_you: "text-status-needs-ink", working: "text-orange", stuck: "text-orange", review: "text-orange", planned: "text-ink-3", queued: "text-ink-3" };
 
 /** Every agent of a task, its children included, depth first. */
 export function taskAgents(td: DirectionTask): DirectionAgent[] {

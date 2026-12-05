@@ -40,7 +40,7 @@ var (
 	errReviewNotFound  = errors.New("no such review")
 	errMeetingNotReady = errors.New("the review is not ready")
 	errSlotGone        = errors.New("that time is no longer free")
-	errPickInvalid     = errors.New(`choice must be "slot" (with at), "document" or "skip"`)
+	errPickInvalid     = errors.New(`choice must be "slot" (with at), "document", "skip" or "call"`)
 )
 
 func meetingDuration() time.Duration { return meetingMinutes * time.Minute }
@@ -51,6 +51,10 @@ func meetingDuration() time.Duration { return meetingMinutes * time.Minute }
 // it booked. todos are the owner's to-dos now (nil: read).
 func (s *service) withMeeting(ctx context.Context, r assistantwire.WeeklyReview, newest bool, todos []modapi.WeeklyReviewTodo) assistantwire.WeeklyReview {
 	if r.State != assistantwire.WeeklyReviewStateReady || (r.Meeting == nil && !newest) {
+		return r
+	}
+	if !newest && r.Meeting.State != assistantwire.WeeklyReviewMeetingStateBooked {
+		r.Meeting = nil
 		return r
 	}
 	m := assistantwire.WeeklyReviewMeeting{State: assistantwire.WeeklyReviewMeetingStateOffered, Minutes: meetingMinutes}
@@ -67,9 +71,11 @@ func (s *service) withMeeting(ctx context.Context, r assistantwire.WeeklyReview,
 		}
 	}
 	loc := s.port.Location(ctx)
+	m.Call = "" // never kept with the review: what the clock says now
 	if m.State == assistantwire.WeeklyReviewMeetingStateBooked {
 		if t, ok := todoOf(todos, m.TodoID); ok && t.State != modapi.WeeklyReviewTodoCancelled && !t.Due.IsZero() {
 			m.At = stamp(t.Due, loc)
+			m.Call = s.callState(ctx, r, m.At)
 		} else {
 			// The to-do is gone (deleted, cancelled, or no longer timed): the meeting is cancelled, and times are
 			// offered again while this is the newest review.
@@ -158,6 +164,11 @@ func (s *service) slots(ctx context.Context, loc *time.Location, todos []modapi.
 // overlapsQuiet says whether a meeting starting at at overlaps the quiet hours [start, end) (minutes after local
 // midnight; start after end spans midnight).
 func overlapsQuiet(at time.Time, start, end int) bool {
+	start = ((start % 1440) + 1440) % 1440
+	end = ((end % 1440) + 1440) % 1440
+	if start == end {
+		return false
+	}
 	in := func(m int) bool {
 		m = ((m % 1440) + 1440) % 1440
 		if start < end {
@@ -201,8 +212,14 @@ func (s *service) usualHours(ctx context.Context, loc *time.Location) []int {
 }
 
 // pick applies the owner's pick to review id: a slot books (or moves) the meeting's to-do; document or skip cancels a
-// booked one. It answers the review as a client reads it.
+// booked one; call rings now for the booked one (callNow). It answers the review as a client reads it.
 func (s *service) pick(ctx context.Context, id assistantwire.WeeklyReviewID, p assistantwire.WeeklyReviewMeetingPick) (assistantwire.WeeklyReview, error) {
+	if p.Choice == assistantwire.WeeklyReviewMeetingChoiceCall {
+		if p.At != "" {
+			return assistantwire.WeeklyReview{}, errPickInvalid
+		}
+		return s.pickCall(ctx, id)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	r, found, err := s.records().review(ctx, id)
@@ -219,7 +236,7 @@ func (s *service) pick(ctx context.Context, id assistantwire.WeeklyReviewID, p a
 	if err != nil {
 		return r, err
 	}
-	if !newest && r.Meeting == nil {
+	if !newest && (r.Meeting == nil || r.Meeting.State != assistantwire.WeeklyReviewMeetingStateBooked) {
 		return r, errMeetingNotReady // an older review offers no meeting
 	}
 	todos, err := s.port.Todos(ctx)
@@ -228,12 +245,20 @@ func (s *service) pick(ctx context.Context, id assistantwire.WeeklyReviewID, p a
 	}
 	var booked wireids.TodoID
 	if r.Meeting != nil && r.Meeting.State == assistantwire.WeeklyReviewMeetingStateBooked {
-		booked = r.Meeting.TodoID
+		if t, ok := todoOf(todos, r.Meeting.TodoID); ok && t.State != modapi.WeeklyReviewTodoCancelled && !t.Due.IsZero() {
+			booked = r.Meeting.TodoID
+		}
+	}
+	if !newest && booked == "" {
+		return r, errMeetingNotReady
 	}
 	loc := s.port.Location(ctx)
 	l := s.lang(ctx)
 	switch p.Choice {
 	case assistantwire.WeeklyReviewMeetingChoiceSlot:
+		if !newest {
+			return r, errMeetingNotReady
+		}
 		at, err := time.Parse(time.RFC3339, p.At)
 		if err != nil {
 			return r, errPickInvalid
@@ -257,10 +282,17 @@ func (s *service) pick(ctx context.Context, id assistantwire.WeeklyReviewID, p a
 		r.Meeting = &assistantwire.WeeklyReviewMeeting{State: assistantwire.WeeklyReviewMeetingStateBooked, At: stamp(at, loc),
 			TodoID: todo, Minutes: meetingMinutes}
 	case assistantwire.WeeklyReviewMeetingChoiceDocument, assistantwire.WeeklyReviewMeetingChoiceSkip:
+		if p.At != "" {
+			return r, errPickInvalid
+		}
 		if booked != "" {
 			if err := s.port.CancelMeeting(ctx, booked); err != nil {
 				return r, err
 			}
+		}
+		if !newest {
+			r.Meeting = nil
+			break
 		}
 		state := assistantwire.WeeklyReviewMeetingStateDocument
 		if p.Choice == assistantwire.WeeklyReviewMeetingChoiceSkip {
@@ -275,6 +307,22 @@ func (s *service) pick(ctx context.Context, id assistantwire.WeeklyReviewID, p a
 	}
 	todos, _ = s.port.Todos(ctx) // the booked to-do as it is now; nil on a failure reads them again
 	return s.withMeeting(ctx, r, newest, todos), nil
+}
+
+// pickCall is the owner's Call me now: it rings without holding the records' lock (a ring takes a while), then answers
+// the review as a client reads it, its call ringing.
+func (s *service) pickCall(ctx context.Context, id assistantwire.WeeklyReviewID) (assistantwire.WeeklyReview, error) {
+	r, found, err := s.records().review(ctx, id)
+	if err != nil {
+		return r, err
+	}
+	if !found {
+		return r, errReviewNotFound
+	}
+	if err := s.callNow(ctx, id); err != nil {
+		return r, err
+	}
+	return s.withMeeting(ctx, r, true, nil), nil
 }
 
 // newestReady says whether id is the newest review in the index (the one a meeting is offered for once it is ready;

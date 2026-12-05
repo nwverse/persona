@@ -23,6 +23,8 @@ export interface Manifest {
    * instead.
    */
   tags?: string[];
+  /** Client platforms this extension's UI supports. Omitted means all platforms. */
+  clients?: Platform[];
   engines?: Engines;
   runtime?: Runtime;
   node?: NodeRuntime;
@@ -409,6 +411,8 @@ export interface Contributes {
   api?: APIItem[];
   assistant?: AssistantItem[];
   mcp_servers?: MCPServerItem[];
+  mcp_tools?: MCPToolItem[];
+  prompt_sections?: PromptSectionItem[];
   ui?: UIItem[];
   track_kinds?: TrackKindItem[];
   agent_sources?: AgentSourceItem[];
@@ -423,6 +427,9 @@ export interface Contributes {
   agent_filters?: AgentFilterItem[];
   tunnels?: TunnelItem[];
   routine_facts?: RoutineFactsItem[];
+  schedules?: ScheduleItem[];
+  notification_categories?: NotificationCategoryItem[];
+  inbox_scopes?: InboxScopeItem[];
   error_reports?: ErrorReportsItem[];
   auth_relay?: AuthRelayItem[];
   secret_providers?: SecretProviderItem[];
@@ -431,7 +438,9 @@ export interface Contributes {
   memory_sources?: MemorySourceItem[];
   disk_offload?: DiskOffloadItem[];
   web_shells?: WebShellItem[];
+  web_surfaces?: WebSurfaceItem[];
   cloud_hosts?: CloudHostItem[];
+  code_intelligence?: CodeIntelligenceItem[];
   messaging?: MessagingItem[];
   /** Extra keys are opaque JSON; declared properties keep their own types. */
   [key: string]: unknown;
@@ -450,6 +459,19 @@ export interface SkillItem {
   /** The directory, relative to the package (or to the data directory with source data). */
   dir: string;
   source?: ContentSource;
+  /**
+   * Programs the skill runs, by name (docs "Programs in a skill", #16265): each one package path per darwin-<arch>,
+   * linux-<arch> or windows-<arch>. The assistant's computer gets only its own platform's, at bin/<name> in the skill
+   * (bin/<name>.exe on Windows). At most 2; not with source data. Hubs before them refuse the manifest.
+   */
+  programs?: Record<string, Record<string, string>>;
+  /**
+   * The Agents Persona starts on every computer get the skill too, in their plugin beside the built-in skills (docs
+   * "Skills for Agents on every computer", #16265); without it, only the assistant does. Part of what the owner
+   * agrees to. Takes effect only for a package from the official market or one under extension dev. Not with source
+   * data. Hubs before it refuse the manifest.
+   */
+  agents?: boolean;
 }
 
 /**
@@ -473,6 +495,26 @@ export interface WebShellItem {
   /** Short summary of the layout or workflow this shell provides. */
   description?: string;
   /** Directory inside the package containing index.html and static assets. */
+  dir: string;
+}
+
+/**
+ * Identifies one web_surfaces contribution within its extension.
+ */
+export type WebSurfaceID = string & { readonly __brand: "WebSurfaceID" };
+/** A WebSurfaceID from its raw string. */
+export function webSurfaceID(raw: string): WebSurfaceID {
+  return raw as WebSurfaceID;
+}
+
+/**
+ * A read-only Web surface for the credential-free HTML runtime. Settings v2 must be enabled on the owning manager.
+ */
+export interface WebSurfaceItem {
+  id: WebSurfaceID;
+  name: string;
+  description?: string;
+  /** A package-relative directory of local files, including index.html. */
   dir: string;
 }
 
@@ -526,15 +568,73 @@ export interface ThemeColors {
 }
 
 /**
- * A theme (Theme Color): the design system's role colors for light and dark; the apps check the contrast and do not
- * offer one that fails.
+ * A theme with role colors for light and dark. Themes declaring static content tokens are offered only in Settings
+ * v2.
  */
 export interface ThemeItem {
   id: string;
   name: string;
   light: ThemeColors;
   dark: ThemeColors;
+  tokens?: ThemeTokens;
 }
+
+/**
+ * Settings v2 tokens for ordinary content and message bubbles. Persona owns the appearance and placement of approval
+ * cards, identity chrome, and recovery controls.
+ */
+export interface ThemeTokens {
+  colors?: ThemeTokenColors;
+  radii?: ThemeTokenRadii;
+  shadow?: ThemeShadow;
+  border_strength?: ThemeBorderStrength;
+  density?: ThemeDensity;
+  typography?: ThemeTypography;
+  bubble_style?: ThemeBubbleStyle;
+}
+
+export interface ThemeTokenColors {
+  light: ThemeTokenPalette;
+  dark: ThemeTokenPalette;
+}
+
+export interface ThemeTokenPalette {
+  content: ThemeTextSurface;
+  bubble?: ThemeTextSurface;
+}
+
+/**
+ * An opaque surface and its text colors. The hub requires each text color to have at least 4.5:1 contrast against
+ * this surface.
+ */
+export interface ThemeTextSurface {
+  surface: string;
+  text: string;
+  muted_text?: string;
+}
+
+/**
+ * Panel and message-bubble corner radii in logical pixels.
+ */
+export interface ThemeTokenRadii {
+  panel: number;
+  bubble: number;
+}
+
+export type ThemeShadow = "none" | "subtle" | "raised" | (string & {});
+export const THEME_SHADOWS = ["none", "subtle", "raised"] as const;
+
+export type ThemeBorderStrength = "subtle" | "standard" | "strong" | (string & {});
+export const THEME_BORDER_STRENGTHS = ["subtle", "standard", "strong"] as const;
+
+export type ThemeDensity = "compact" | "comfortable" | "spacious" | (string & {});
+export const THEME_DENSITIES = ["compact", "comfortable", "spacious"] as const;
+
+export type ThemeTypography = "system" | "sans" | "serif" | (string & {});
+export const THEME_TYPOGRAPHIES = ["system", "sans", "serif"] as const;
+
+export type ThemeBubbleStyle = "filled" | "outlined" | "plain" | (string & {});
+export const THEME_BUBBLE_STYLES = ["filled", "outlined", "plain"] as const;
 
 /**
  * The look every app draws itself: Mochi (the default).
@@ -721,6 +821,58 @@ export interface TextLookupItem {
 }
 
 /**
+ * Identifies one code_intelligence provider within its extension.
+ */
+export type CodeIntelligenceContributionID = string & { readonly __brand: "CodeIntelligenceContributionID" };
+/** A CodeIntelligenceContributionID from its raw string. */
+export function codeIntelligenceContributionID(raw: string): CodeIntelligenceContributionID {
+  return raw as CodeIntelligenceContributionID;
+}
+
+/**
+ * A question a code_intelligence provider answers about a file the built-in file viewer shows: definition,
+ * implementation, references, hover, symbols (the file's outline). workspace_symbols and call_hierarchy are reserved:
+ * a manifest may name them, the manager does not ask for them yet.
+ */
+export type CodeIntelCapability = "definition" | "implementation" | "references" | "hover" | "symbols" | "workspace_symbols" | "call_hierarchy";
+export const CODE_INTEL_CAPABILITIES: readonly CodeIntelCapability[] = ["definition", "implementation", "references", "hover", "symbols", "workspace_symbols", "call_hierarchy"];
+
+/** A CodeIntelCapability this app does not know, kept as it came. */
+export interface UnknownCodeIntelCapability {
+  unknown: string;
+}
+
+/** A raw CodeIntelCapability: one this app knows, or UnknownCodeIntelCapability with the raw value. */
+export function parseCodeIntelCapability(raw: string): CodeIntelCapability | UnknownCodeIntelCapability {
+  const known = CODE_INTEL_CAPABILITIES.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownCodeIntelCapability = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * A provider of code intelligence for the built-in file viewer (docs/extensions/extensions.md "Code intelligence for
+ * the file viewer"): where a name is defined or implemented, where it is used, what it is, and a file's outline, on a
+ * computer's files. The manager asks the program (code_intel.status, code_intel.definition,
+ * code_intel.implementation, code_intel.references, code_intel.hover, code_intel.symbols;
+ * code_intelligence.schema.json). Needs the program to speak the protocol.
+ */
+export interface CodeIntelligenceItem {
+  id: CodeIntelligenceContributionID;
+  /** What the provider is called, in a few words. */
+  name?: string;
+  /** The questions it answers, each once. */
+  capabilities: CodeIntelCapability[];
+  /**
+   * The language ids it knows (go, typescript, python, rust…), as the Language Server Protocol names them. Omitted
+   * says nothing.
+   */
+  languages?: string[];
+}
+
+/**
  * A provider that moves items from a computer to storage elsewhere, lists what it already holds and brings items back
  * (docs/server/machine-usage-map.md "Extension point disk_offload"): the disk usage map draws its inventory beside
  * the computer's disk and offers Offload; the manager asks the program (offload.inventory, offload.run, offload.job,
@@ -857,6 +1009,103 @@ export interface RoutineFactsItem {
 }
 
 /**
+ * Identifies one scheduled job within its extension.
+ */
+export type ScheduleContributionID = string & { readonly __brand: "ScheduleContributionID" };
+/** A ScheduleContributionID from its raw string. */
+export function scheduleContributionID(raw: string): ScheduleContributionID {
+  return raw as ScheduleContributionID;
+}
+
+/**
+ * A job the extension host runs on a schedule through schedule.run (#13402). Exactly one of every_minutes and cron
+ * must be given: every_minutes is 5 to 10080 minutes; cron is a standard 5-field rule (or an alias) read in the
+ * owner's time zone with runs at least 5 minutes apart. Requires an RPC runtime. At most 8 jobs per manifest.
+ */
+export interface ScheduleItem {
+  id: ScheduleContributionID;
+  /** Shown to the owner and translated with l10n/<lang>.json schedules.<id>. */
+  title: string;
+  /** Run every N minutes, 5 to 10080 (at most once a week). */
+  every_minutes?: number;
+  /**
+   * A 5-field cron rule or an alias (@hourly, @daily, @midnight, @weekly, @monthly, @yearly, @annually), in the
+   * owner's time zone; runs at least 5 minutes apart. @every, a seconds field and TZ= are refused.
+   */
+  cron?: string;
+  /**
+   * When true, an occurrence that ended interrupted or unavailable is retried (same run id, at most 3 attempts).
+   * Defaults to false.
+   */
+  durable?: boolean;
+}
+
+/**
+ * Identifies one notification category within its extension.
+ */
+export type NotificationCategoryID = string & { readonly __brand: "NotificationCategoryID" };
+/** A NotificationCategoryID from its raw string. */
+export function notificationCategoryID(raw: string): NotificationCategoryID {
+  return raw as NotificationCategoryID;
+}
+
+/**
+ * The category's default alert priority, with the same meaning as POST /api/v1/notify push_level: P0 must interrupt,
+ * P1 is the default (worth knowing), P2 is background news. The manifest default is P1; an alert without an explicit
+ * push level takes its category's priority. Closed: a newer value is decoded as unknown and the alert keeps its own
+ * level.
+ */
+export type NotificationPriority = "P0" | "P1" | "P2";
+export const NOTIFICATION_PRIORITIES: readonly NotificationPriority[] = ["P0", "P1", "P2"];
+
+/** A NotificationPriority this app does not know, kept as it came. */
+export interface UnknownNotificationPriority {
+  unknown: string;
+}
+
+/** A raw NotificationPriority: one this app knows, or UnknownNotificationPriority with the raw value. */
+export function parseNotificationPriority(raw: string): NotificationPriority | UnknownNotificationPriority {
+  const known = NOTIFICATION_PRIORITIES.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownNotificationPriority = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * A kind of alert the extension sends with contributes.notification_categories (#13402): an id, a 1 to 40 character
+ * title and a default priority. The extension needs the notify scope (permissions.hub: [notify]) or hub_api. At most
+ * 16 categories per manifest. Categories are shown at install but not agreed to; each appears as a contribution whose
+ * switch later becomes the owner's mute. Alerts are not categorized yet in this slice.
+ */
+export interface NotificationCategoryItem {
+  id: NotificationCategoryID;
+  /** Shown to the owner and translated with l10n/<lang>.json notification_categories.<id>. */
+  title: string;
+  /** Default push grading urgency P0/P1/P2; omitted reads as P1. */
+  priority?: NotificationPriority;
+}
+
+/**
+ * Identifies one Inbox scope provider within its extension.
+ */
+export type InboxScopeContributionID = string & { readonly __brand: "InboxScopeContributionID" };
+/** A InboxScopeContributionID from its raw string. */
+export function inboxScopeContributionID(raw: string): InboxScopeContributionID {
+  return raw as InboxScopeContributionID;
+}
+
+/**
+ * A provider of Inbox scopes (inbox_scope.list, inbox_scope.channels): named sets of connector channels the user can
+ * narrow the Inbox to. Requires an RPC runtime.
+ */
+export interface InboxScopeItem {
+  id: InboxScopeContributionID;
+  name: string;
+}
+
+/**
  * It is given the error and crash reports of the hub and the user's devices (error_reports.deliver): needs the
  * program to speak the protocol, on_startup and permissions.error_reports.
  */
@@ -906,6 +1155,20 @@ export interface AgentFilterItem {
 }
 
 /**
+ * One write action's policy (docs/extensions/connectors.md "Write policies").
+ */
+export interface ConnectorWritePolicy {
+  /** The exact action name, the connector's id and _ first. */
+  action: string;
+  /** What it does can be undone afterwards. */
+  reversible?: boolean;
+  /** The top-level string argument naming the resource it writes to. */
+  resource_arg?: string;
+  /** Its only effect is this hub-guarded ledger (needs reversible and resource_arg). */
+  ledger?: string;
+}
+
+/**
  * The connector protocol's manifest (docs/protocol/connector-protocol.md).
  */
 export interface ConnectorItem {
@@ -916,6 +1179,16 @@ export interface ConnectorItem {
   agent_tools?: string[];
   unlisted?: string[];
   confirm_always?: string[];
+  /**
+   * Promises about some write actions (docs/extensions/connectors.md "Write policies"): each exact action at most
+   * once. reversible: what it does can be undone, so one approval card may cover a batch of the same action on the
+   * same resource in one conversation for a short while; resource_arg: the top-level string argument naming that
+   * resource; ledger "rulebook": its only effect is the managed rulebook named by resource_arg, written through
+   * assistant.entries.write / withdraw, which the hub authorizes itself, so it runs without a card for a conversation
+   * among the rulebook's writers. A connector_gate rule, confirm_always and the hub's own checks still win, and an
+   * action whose name sends, pays, deletes or touches credentials is refused.
+   */
+  write_policies?: ConnectorWritePolicy[];
   poll_seconds?: number;
   kinds?: string[];
   kind_descriptions?: Record<string, string>;
@@ -1115,12 +1388,89 @@ export interface MCPServerItem {
 }
 
 /**
+ * The tool's name, starting with the extension id without '-' and then '_' (example-notes: examplenotes_find); a
+ * letter first, a-z0-9_ only, at most 64 characters.
+ */
+export type MCPToolName = string & { readonly __brand: "MCPToolName" };
+/** A MCPToolName from its raw string. */
+export function mCPToolName(raw: string): MCPToolName {
+  return raw as MCPToolName;
+}
+
+/**
+ * What an assistant tool does: read only reads; write acts on the user's behalf (sends, changes, deletes).
+ */
+export type MCPToolAccess = "read" | "write" | (string & {});
+export const MCPTOOL_ACCESSES = ["read", "write"] as const;
+
+/**
+ * The tool's parameters as a JSON Schema object (type object), at most 16 KB, with no enum the stricter model APIs
+ * refuse. Opaque JSON: A JSON Schema shown to the model; the hub checks its shape at install and never reads its
+ * values.
+ */
+export type MCPToolInputSchema = unknown;
+
+/**
+ * A tool the extension gives the assistant, declared in the manifest so the hub reads and checks it at install
+ * (docs/extensions/extensions.md "Assistant tools (`mcp_tools`, #13401)"). Its id is the tool's name; the program
+ * speaks the protocol. Serving the tools comes in later #13401 PRs.
+ */
+export interface MCPToolItem {
+  id: MCPToolName;
+  /** What the tool does, for the model; translated in l10n's mcp_tools.<name>.description. */
+  description: string;
+  input_schema: MCPToolInputSchema;
+  access: MCPToolAccess;
+  /**
+   * The coding Agents Persona starts get the tool too; honoured only for a package from the official marketplace or
+   * one under extension dev. Without it only the assistant's conversations get it.
+   */
+  agents?: boolean;
+}
+
+/**
+ * Identifies one prompt section within its extension.
+ */
+export type PromptSectionContributionID = string & { readonly __brand: "PromptSectionContributionID" };
+/** A PromptSectionContributionID from its raw string. */
+export function promptSectionContributionID(raw: string): PromptSectionContributionID {
+  return raw as PromptSectionContributionID;
+}
+
+/**
+ * A section of the assistant's instructions, static Markdown in one package file per language
+ * (docs/extensions/extensions.md "Assistant prompt sections (`prompt_sections`, #13401)"). At most 3 per extension;
+ * the manifest and its files are checked at install, and rendering into the assistant's instructions comes in a
+ * following #13401 PR.
+ */
+export interface PromptSectionItem {
+  id: PromptSectionContributionID;
+  /**
+   * The section's .md file in the package by language (zh-Hans, en, ja); zh-Hans or en is required. Each file is a
+   * regular UTF-8 file inside the package and at most 6 KB.
+   */
+  files: Record<string, string>;
+  /**
+   * Tools of this extension's mcp_tools the section is about: the section is included only while all of them are
+   * switched on. Every name must be one of this manifest's mcp_tools.
+   */
+  tools?: MCPToolName[];
+}
+
+/**
  * A place in the apps the extension draws (docs "UI slots").
  */
 export interface UIItem {
   id: string;
   title: string;
   placement: Placement;
+  /**
+   * Client platforms this UI supports. Omitted inherits the extension's clients; an explicit list can only narrow
+   * them.
+   */
+  clients?: Platform[];
+  /** Full pages only. Another declarative full page in this extension to open when this page is unsupported. */
+  fallback_ui?: string;
   /** launcher_section only. */
   hosts?: string[];
   /** nav_page only. */
@@ -1143,6 +1493,57 @@ export interface UIItem {
    * l10n's groups.
    */
   group?: UIGroup;
+  /** An optional custom Web page for a full-page placement. A static-only page needs no RPC runtime. */
+  web_bundle?: WebBundle;
+}
+
+/**
+ * Static pages have no action bridge. Privileged pages may declare named extension actions.
+ */
+export type WebBundleTier = "static" | "privileged";
+export const WEB_BUNDLE_TIERS: readonly WebBundleTier[] = ["static", "privileged"];
+
+/** A WebBundleTier this app does not know, kept as it came. */
+export interface UnknownWebBundleTier {
+  unknown: string;
+}
+
+/** A raw WebBundleTier: one this app knows, or UnknownWebBundleTier with the raw value. */
+export function parseWebBundleTier(raw: string): WebBundleTier | UnknownWebBundleTier {
+  const known = WEB_BUNDLE_TIERS.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownWebBundleTier = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * Verified files for a full page, contained in web/<tier>/<page id>/ within the extension package.
+ */
+export interface WebBundle {
+  tier: WebBundleTier;
+  /** A listed .html or .htm entry relative to the page directory. */
+  entry: string;
+  /** Every file in the page directory, in ascending path order with each path listed once. */
+  files: WebBundleFile[];
+  /** Privileged only. Exact extension action names that the page may request. */
+  allowed_actions?: string[];
+  /** Privileged only. Optional confirmation requirements keyed by allowed action name. */
+  action_metadata?: Record<string, WebBundleActionMetadata>;
+}
+
+export interface WebBundleActionMetadata {
+  /** Persona asks the user for confirmation before invoking the action. */
+  confirm?: boolean;
+  /** Persona asks for destructive confirmation before invoking the action. */
+  destructive?: boolean;
+}
+
+export interface WebBundleFile {
+  path: string;
+  sha256: string;
+  bytes: number;
 }
 
 /**
@@ -1447,6 +1848,11 @@ export interface UIParams {
   state: string;
   action?: string;
   values?: Record<string, string>;
+  /**
+   * ui.action only, to an extension granted assistant.entries.write: a one-use token, good for 30 seconds, that lets
+   * the write this action makes (assistant.entries.write / withdraw) be stored as the owner's own.
+   */
+  owner_ui_token?: string;
   placement: Placement;
   size: Size;
   ui_version: number;
@@ -1909,8 +2315,9 @@ export interface TextLookupSavedResult {
 
 /**
  * What a secret value is resolved for: kind extension (an extension's secret, id its id), launcher (a launcher's or
- * model provider's key, id its name, machine the computer it goes to) or agent_run (handed to one Agent run after the
- * user approved it on the phone, id the variable's name, machine and session the Agent's).
+ * model provider's key, id its name, machine the computer it goes to), agent_run (handed to one Agent run after the
+ * user approved it on the phone, id the variable's name, machine and session the Agent's) or fill (filled into a page
+ * in the browser after the user approved it on the phone, id the site's host, machine the computer).
  */
 export interface SecretPurpose {
   kind: string;
@@ -1928,11 +2335,42 @@ export interface SecretsDescribeParams {
 }
 
 /**
- * What secrets.describe answers: words for people (the item and field), never a value.
+ * What secrets.describe answers: words for people (the item and field), never a value. A provider whose items keep
+ * websites says them too, with the field's kind: a fill in the browser goes only to a page on one of the item's
+ * websites, and only into a field that fits its kind.
  */
 export interface SecretsDescribeResult {
   title: string;
   detail?: string;
+  /**
+   * The item's websites, scheme, host and path only (never a user name, password, query or fragment); none for an
+   * item without any.
+   */
+  websites?: string[];
+  kind?: SecretFieldKind;
+}
+
+/**
+ * A referenced field's kind, which fields a browser fill may put its value into: concealed (a password: a password
+ * field only), otp (a one-time password's secret: the current code goes in, never the secret) or text (anything
+ * else).
+ */
+export type SecretFieldKind = "concealed" | "otp" | "text";
+export const SECRET_FIELD_KINDS: readonly SecretFieldKind[] = ["concealed", "otp", "text"];
+
+/** A SecretFieldKind this app does not know, kept as it came. */
+export interface UnknownSecretFieldKind {
+  unknown: string;
+}
+
+/** A raw SecretFieldKind: one this app knows, or UnknownSecretFieldKind with the raw value. */
+export function parseSecretFieldKind(raw: string): SecretFieldKind | UnknownSecretFieldKind {
+  const known = SECRET_FIELD_KINDS.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownSecretFieldKind = { unknown: raw };
+  return unknown;
 }
 
 /**
@@ -2026,6 +2464,12 @@ export interface ExtensionNotification {
   ui?: string;
   state?: string;
   actions?: NotifyAction[];
+  /**
+   * The extension's notification category id (one of its manifest notification_categories), when the alert named one
+   * (#13402). Older hubs omit it and older apps ignore it. Declared after actions so the generated positional
+   * constructors keep the historical (extension, ui, state, actions) parameter order.
+   */
+  category?: NotificationCategoryID;
 }
 
 /**
@@ -5389,4 +5833,284 @@ export interface CloudError {
   safety?: CloudSafety;
   detail?: string;
   machine_id?: CloudMachineID;
+}
+
+/**
+ * A computer's id at the hub.
+ */
+export type CodeIntelMachineID = string & { readonly __brand: "CodeIntelMachineID" };
+/** A CodeIntelMachineID from its raw string. */
+export function codeIntelMachineID(raw: string): CodeIntelMachineID {
+  return raw as CodeIntelMachineID;
+}
+
+/**
+ * What a symbol is, in the provider's own word (function, method, struct, class, interface, variable, constant,
+ * field…): a label to show and pick an icon by, not a closed set. Free text, not a closed set.
+ */
+export type CodeIntelSymbolKind = string;
+
+/**
+ * Whether a language's server is there on the computer: ok, missing (its program is not installed: binary names it)
+ * or disabled (the user switched it off).
+ */
+export type CodeIntelLanguageStatus = "ok" | "missing" | "disabled";
+export const CODE_INTEL_LANGUAGE_STATUSES: readonly CodeIntelLanguageStatus[] = ["ok", "missing", "disabled"];
+
+/** A CodeIntelLanguageStatus this app does not know, kept as it came. */
+export interface UnknownCodeIntelLanguageStatus {
+  unknown: string;
+}
+
+/** A raw CodeIntelLanguageStatus: one this app knows, or UnknownCodeIntelLanguageStatus with the raw value. */
+export function parseCodeIntelLanguageStatus(raw: string): CodeIntelLanguageStatus | UnknownCodeIntelLanguageStatus {
+  const known = CODE_INTEL_LANGUAGE_STATUSES.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownCodeIntelLanguageStatus = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * Why a provider did not answer, as its program returns it in the error's code: invalid (the question is malformed,
+ * or a file outside every repository came without repo), not_found (no such file), forbidden (the provider does not
+ * read this path: outside the repositories it was set up with, or a secret), unsupported (no language it knows has
+ * this file), stale (the file changed since the viewer read it: data is CodeIntelStaleData), machine_offline (the
+ * computer is not connected), unavailable (anything else that may pass).
+ */
+export type CodeIntelErrorCode = "invalid" | "not_found" | "forbidden" | "unsupported" | "stale" | "machine_offline" | "unavailable";
+export const CODE_INTEL_ERROR_CODES: readonly CodeIntelErrorCode[] = ["invalid", "not_found", "forbidden", "unsupported", "stale", "machine_offline", "unavailable"];
+
+/** A CodeIntelErrorCode this app does not know, kept as it came. */
+export interface UnknownCodeIntelErrorCode {
+  unknown: string;
+}
+
+/** A raw CodeIntelErrorCode: one this app knows, or UnknownCodeIntelErrorCode with the raw value. */
+export function parseCodeIntelErrorCode(raw: string): CodeIntelErrorCode | UnknownCodeIntelErrorCode {
+  const known = CODE_INTEL_ERROR_CODES.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownCodeIntelErrorCode = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * A stale error's data: the file's revision now, for the viewer to read it again.
+ */
+export interface CodeIntelStaleData {
+  revision: string;
+}
+
+/**
+ * One language a provider knows on a computer, and whether its server is there.
+ */
+export interface CodeIntelLanguage {
+  lang: string;
+  status: CodeIntelLanguageStatus;
+  /** The server program it runs, or would run once installed. */
+  binary?: string;
+}
+
+/**
+ * code_intel.status's parameters: whether the provider works on this computer.
+ */
+export interface CodeIntelStatusParams {
+  contribution: CodeIntelligenceContributionID;
+  machine: CodeIntelMachineID;
+  ui_lang?: string;
+}
+
+/**
+ * code_intel.status's answer: available false says the provider does not work on this computer now; languages are the
+ * ones it knows there, roots the folders it reads.
+ */
+export interface CodeIntelStatusResult {
+  available: boolean;
+  languages?: CodeIntelLanguage[];
+  roots?: string[];
+}
+
+/**
+ * The parameters of code_intel.definition, implementation, references and hover: a place in a file. path is absolute;
+ * repo is the repository it belongs to when the provider cannot tell from path (a file of a toolchain reached by an
+ * earlier answer: send that answer's repo back); revision the viewer's FileContent.revision.
+ */
+export interface CodeIntelPositionParams {
+  contribution: CodeIntelligenceContributionID;
+  machine: CodeIntelMachineID;
+  path: string;
+  repo?: string;
+  line: number;
+  col: number;
+  revision?: string;
+  ui_lang?: string;
+}
+
+/**
+ * code_intel.symbols's parameters: a whole file, with repo and revision as in CodeIntelPositionParams.
+ */
+export interface CodeIntelFileParams {
+  contribution: CodeIntelligenceContributionID;
+  machine: CodeIntelMachineID;
+  path: string;
+  repo?: string;
+  revision?: string;
+  ui_lang?: string;
+}
+
+/**
+ * A place an answer points at: path absolute; repo the repository it is in (empty outside every repository, such as a
+ * toolchain's sources); rel the path within repo; preview the line's text, at most 300 characters.
+ */
+export interface CodeIntelLocation {
+  path: string;
+  repo?: string;
+  rel?: string;
+  line: number;
+  col: number;
+  preview?: string;
+}
+
+/**
+ * The answer of code_intel.definition, implementation and references: at most 200 places; word the name asked about;
+ * no_server the language whose server is not installed (not an error: the viewer offers to install it); warming true
+ * when the language's server just started and may not know the answer yet (the viewer asks once more a moment later).
+ */
+export interface CodeIntelLocationsResult {
+  locations: CodeIntelLocation[];
+  word?: string;
+  no_server?: string;
+  warming?: boolean;
+}
+
+/**
+ * code_intel.hover's answer: text says what the name is (at most 16 000 characters), Markdown when markdown is true;
+ * word, no_server and warming as in CodeIntelLocationsResult. An empty text says nothing is known.
+ */
+export interface CodeIntelHoverResult {
+  text: string;
+  markdown?: boolean;
+  word?: string;
+  no_server?: string;
+  warming?: boolean;
+}
+
+/**
+ * One entry of a file's outline: depth 0 is top level, 1 inside it and so on; container the enclosing symbol's name.
+ */
+export interface CodeIntelSymbol {
+  name: string;
+  kind: CodeIntelSymbolKind;
+  detail?: string;
+  container?: string;
+  line: number;
+  col: number;
+  depth: number;
+}
+
+/**
+ * code_intel.symbols's answer: at most 500 symbols in the file's order; no_server and warming as in
+ * CodeIntelLocationsResult.
+ */
+export interface CodeIntelSymbolsResult {
+  symbols: CodeIntelSymbol[];
+  no_server?: string;
+  warming?: boolean;
+}
+
+/**
+ * Why GET /api/v1/machines/{mid}/code-intel/status answered available false: no_provider (no code_intelligence
+ * provider is on), not_on_machine (the provider's program does not run on this computer), offline (the computer is
+ * not connected), failed (the provider did not answer).
+ */
+export type CodeIntelUnavailableReason = "no_provider" | "not_on_machine" | "offline" | "failed";
+export const CODE_INTEL_UNAVAILABLE_REASONS: readonly CodeIntelUnavailableReason[] = ["no_provider", "not_on_machine", "offline", "failed"];
+
+/** A CodeIntelUnavailableReason this app does not know, kept as it came. */
+export interface UnknownCodeIntelUnavailableReason {
+  unknown: string;
+}
+
+/** A raw CodeIntelUnavailableReason: one this app knows, or UnknownCodeIntelUnavailableReason with the raw value. */
+export function parseCodeIntelUnavailableReason(raw: string): CodeIntelUnavailableReason | UnknownCodeIntelUnavailableReason {
+  const known = CODE_INTEL_UNAVAILABLE_REASONS.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownCodeIntelUnavailableReason = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * What GET /api/v1/machines/{mid}/code-intel/status answers, always with 200: whether the file viewer offers code
+ * intelligence for this computer's files, from which provider, what it answers (capabilities), the languages it knows
+ * there and the folders it reads. available false carries reason.
+ */
+export interface CodeIntelState {
+  available: boolean;
+  reason?: CodeIntelUnavailableReason;
+  extension?: string;
+  contribution?: CodeIntelligenceContributionID;
+  name?: string;
+  capabilities?: CodeIntelCapability[];
+  languages?: CodeIntelLanguage[];
+  roots?: string[];
+}
+
+/**
+ * The body of POST /api/v1/machines/{mid}/code-intel/definition, implementation, references and hover: a place in a
+ * file, as in CodeIntelPositionParams.
+ */
+export interface CodeIntelQuery {
+  path: string;
+  repo?: string;
+  line: number;
+  col: number;
+  revision?: string;
+}
+
+/**
+ * The body of POST /api/v1/machines/{mid}/code-intel/symbols: a whole file, as in CodeIntelFileParams.
+ */
+export interface CodeIntelFileQuery {
+  path: string;
+  repo?: string;
+  revision?: string;
+}
+
+/**
+ * The code of a code-intel route's error: invalid (400), code_intel_unavailable (404: no provider is on or ready),
+ * code_intel_not_on_machine (404), code_intel_machine_offline (409), code_intel_forbidden (403: the provider does not
+ * read this path; the viewer quietly offers nothing), code_intel_not_found (404), code_intel_unsupported (422),
+ * code_intel_stale (409: revision is the file's now), code_intel_timeout (504), code_intel_failed (502).
+ */
+export type CodeIntelRouteErrorCode = "invalid" | "code_intel_unavailable" | "code_intel_not_on_machine" | "code_intel_machine_offline" | "code_intel_forbidden" | "code_intel_not_found" | "code_intel_unsupported" | "code_intel_stale" | "code_intel_timeout" | "code_intel_failed";
+export const CODE_INTEL_ROUTE_ERROR_CODES: readonly CodeIntelRouteErrorCode[] = ["invalid", "code_intel_unavailable", "code_intel_not_on_machine", "code_intel_machine_offline", "code_intel_forbidden", "code_intel_not_found", "code_intel_unsupported", "code_intel_stale", "code_intel_timeout", "code_intel_failed"];
+
+/** A CodeIntelRouteErrorCode this app does not know, kept as it came. */
+export interface UnknownCodeIntelRouteErrorCode {
+  unknown: string;
+}
+
+/** A raw CodeIntelRouteErrorCode: one this app knows, or UnknownCodeIntelRouteErrorCode with the raw value. */
+export function parseCodeIntelRouteErrorCode(raw: string): CodeIntelRouteErrorCode | UnknownCodeIntelRouteErrorCode {
+  const known = CODE_INTEL_ROUTE_ERROR_CODES.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownCodeIntelRouteErrorCode = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * A code-intel route's error body: message is one line for people, code what the app acts on, revision the file's
+ * current revision with code_intel_stale.
+ */
+export interface CodeIntelError {
+  message: string;
+  code: CodeIntelRouteErrorCode;
+  revision?: string;
 }

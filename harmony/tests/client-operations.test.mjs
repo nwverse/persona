@@ -3,6 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { registerHooks, stripTypeScriptTypes } from 'node:module';
 import { readFileSync, existsSync } from 'node:fs';
+import { stopClientTimers, testFixture } from './support/test-resources.mjs';
 
 registerHooks({
   resolve(specifier, context, next) {
@@ -16,7 +17,7 @@ registerHooks({
     if (specifier === '../core/SessionSnapshot' || context.parentURL?.endsWith('/SessionSnapshot.ts') && specifier === './TranscriptCache') return {url: new URL(specifier + '.ts', context.parentURL).href, shortCircuit: true};
     if (specifier === '@kit.ArkTS') return {url:'client-boundary:'+specifier,shortCircuit:true};
     if (context.parentURL?.endsWith('/ClientModel.ets')) {
-      if (['./Wire', './AssistantView', './DemoRepository', './NavigationContext', './ChatDraftStore', './HubRepository', './MutationStore', './Compatibility', './InteractionDecision', '../core/ClientLocale', '../core/Domain', '../core/AgentEvents', '../core/ConversationPlan', '../core/ScopePolicy', '../core/StorageOwnership', '../core/MessageContent', '../core/MessageImageGallery', '../core/TranscriptCache', '../core/BackgroundActivity', '../core/ChatSendFeedback', '../core/DictationLanguage', './AgentAttention', './SessionArchive', './SessionRelations', '../core/WorkPresentation', '../core/HubModules', '../core/XiaoYiActions', '../core/NextSuggestions', '../core/RewindEdit'].includes(specifier)) {
+      if (['./Wire', './ClientBootstrap', './AssistantView', './DemoRepository', './NavigationContext', './ChatDraftStore', './HubRepository', './MutationStore', './Compatibility', './InteractionDecision', '../core/ClientLocale', '../core/Domain', '../core/AgentEvents', '../core/ConversationPlan', '../core/ScopePolicy', '../core/StorageOwnership', '../core/MessageContent', '../core/MessageImageGallery', '../core/TranscriptCache', '../core/BackgroundActivity', '../core/ChatSendFeedback', '../core/DictationLanguage', './AgentAttention', './SessionArchive', './SessionRelations', '../core/WorkPresentation', '../core/HubModules', '../core/HubCompat', '../core/XiaoYiActions', '../core/NextSuggestions', '../core/RewindEdit', '../core/CountsView', '../core/NotificationSettings', '../core/TokenUsage', '../core/QuestionReads', '../core/AssistantSearch', '../core/SidebarNavigation', '../core/IntegrationsV2', '../core/LabsSettings', '../core/MultiComputerLaunch', '../core/ClaudeTakeover', '../core/MeshPairing', '../core/AssistantWatches', '../core/SupervisionFleet', '../core/OfflineArchiveSearch', '../core/OfflineOutboxQueue'].includes(specifier)) {
         const base = new URL(specifier, context.parentURL);
         return {url: base.href + (existsSync(new URL(base.href + '.ts')) ? '.ts' : '.ets'), shortCircuit: true};
       }
@@ -27,24 +28,26 @@ registerHooks({
       if (specifier.startsWith('.')) { const base=new URL(specifier,context.parentURL); return {url:base.href+(existsSync(new URL(base.href+'.ts'))?'.ts':'.ets'),shortCircuit:true}; }
     }
     if (context.parentURL?.endsWith('/DemoRepository.ets') || context.parentURL?.endsWith('/DemoTransport.ets') || context.parentURL?.endsWith('/HubRepository.ets') || context.parentURL?.endsWith('/MutationStore.ets')) {
-      if (['./Wire','./HubRepository','./InteractionDecision','./MutationStore','./DemoTransport'].includes(specifier)) return {url:new URL(specifier+'.ets',context.parentURL).href,shortCircuit:true};
-      if (specifier==='../core/StorageOwnership') return {url:new URL(specifier+'.ts',context.parentURL).href,shortCircuit:true};
+      if (['./Wire','./TodoViewWire','./IDsWire','./HubRepository','./InteractionDecision','./MutationStore','./DemoTransport'].includes(specifier)) return {url:new URL(specifier+'.ets',context.parentURL).href,shortCircuit:true};
+      if (specifier==='../core/StorageOwnership' || specifier==='../core/DemoRichMediaFixtures' || specifier==='../core/ClientLocale' || specifier==='../core/SupervisionFleet') return {url:new URL(specifier+'.ts',context.parentURL).href,shortCircuit:true};
       return {url:'client-boundary:'+specifier,shortCircuit:true};
     }
-    if (context.parentURL?.endsWith('/InboxWorkspace.ets') || context.parentURL?.endsWith('/TodoWorkspace.ets') || context.parentURL?.endsWith('/TodoHubView.ets') || context.parentURL?.endsWith('/TodoPhoneSections.ets') || context.parentURL?.endsWith('/PhoneTodoDetailEditor.ets') ||
+    if (context.parentURL?.endsWith('/InboxWorkspace.ets') || context.parentURL?.endsWith('/TodoWorkspace.ets') || context.parentURL?.endsWith('/TodoHubView.ets') || context.parentURL?.endsWith('/TodoViewWire.ets') || context.parentURL?.endsWith('/TodoPhoneSections.ets') || context.parentURL?.endsWith('/PhoneTodoDetailEditor.ets') ||
       context.parentURL?.endsWith('/MessageImage.ets') || context.parentURL?.endsWith('/RemoteDocument.ets')) {
       if (specifier === '@kit.ArkTS' || specifier === '../platform/HubTransport') return {url:'client-boundary:'+specifier,shortCircuit:true};
+      if (specifier === '../core/ConnectorThread' || specifier === '../core/InboxActions' || specifier === '../core/InboxFolders' || specifier === '../core/OutboundSenders' || specifier === '../core/TodoScopeFilter') return {url:new URL(specifier+'.ts',context.parentURL).href,shortCircuit:true};
       if (specifier.startsWith('.')) return {url:new URL(specifier.endsWith('.ets') || specifier.endsWith('.ts') ? specifier : specifier + '.ets',context.parentURL).href,shortCircuit:true};
     }
     if((context.parentURL?.endsWith('/SessionArchive.ets') || context.parentURL?.endsWith('/SessionRelations.ets')||context.parentURL?.endsWith('/NavigationContext.ets')||context.parentURL?.endsWith('/ChatDraftStore.ets')||context.parentURL?.endsWith('/Compatibility.ets'))&&specifier==='./Wire')return {url:new URL('./Wire.ets',context.parentURL).href,shortCircuit:true};
     if(context.parentURL?.endsWith('/QuestionWorkspace.ets') && specifier==='./Wire')return {url:new URL('./Wire.ets',context.parentURL).href,shortCircuit:true};
+    if (context.parentURL?.endsWith('.ets') && (specifier === '../core/OutboundSenders' || specifier === '../core/ItemsLoadRecovery' || specifier === '../core/SupervisionFleet')) return {url:new URL(specifier+'.ts',context.parentURL).href,shortCircuit:true};
     if(context.parentURL?.endsWith('/AgentAttention.ets') || context.parentURL?.endsWith('/AgentViews.ets') || context.parentURL?.endsWith('/InteractionDecision.ets')&&specifier.startsWith('.'))return {url:new URL(specifier+'.ets',context.parentURL).href,shortCircuit:true};
     return next(specifier, context);
   },
   load(url, context, next) {
     if (url.startsWith('client-boundary:')) return {format: 'module', shortCircuit: true, source: `
       export const hilog={info(){}};
-      export class HttpFailure extends Error { constructor(status=0,codeOrUnknown=false,unknownOrPending=false,pending=false) { super('synthetic failure'); this.status=status; this.resultUnknown=typeof codeOrUnknown==='string'?unknownOrPending:codeOrUnknown; this.resultPending=typeof codeOrUnknown==='string'?pending:unknownOrPending; } }
+      export class HttpFailure extends Error { constructor(status=0,codeOrUnknown=false,unknownOrPending=false,pending=false,userMessage='') { super(typeof codeOrUnknown==='string' && codeOrUnknown ? codeOrUnknown : 'synthetic failure'); this.status=status; this.code=typeof codeOrUnknown==='string' && codeOrUnknown ? codeOrUnknown : 'request_failed'; this.userMessage=userMessage; this.resultUnknown=typeof codeOrUnknown==='string'?unknownOrPending:codeOrUnknown; this.resultPending=typeof codeOrUnknown==='string'?pending:unknownOrPending; } }
       export class HubTransport {async request(...args){return globalThis.clientTestRequest(...args);} close(){} } export class EndpointConfig {constructor(baseUrl='',hubId='',token='',pin='',managerId='',alternateUrls=[]){Object.assign(this,{baseUrl,hubId,token,pin,managerId,alternateUrls});}} export class CredentialVault {}
       export class LocalStore { data=new Map(); revision(){return 0;} accepts(){return true;} async put(k,v) {this.data.set(k,v);} async get(k) { return this.data.get(k)||''; } async remove(k){this.data.delete(k);} allowHub() {} async purgeHub(hub) {for(const key of this.data.keys())if(globalThis.clientIsHubStateKey(key,hub))this.data.delete(key);} }
       export class HubRepository {} export class TranscriptModel { async open() {} close() {} } export class SessionWorkspace {}
@@ -56,6 +59,10 @@ registerHooks({
       export class ChatAttachments { static allowHub() {} static async forgetHub() {} static suppressStoredSnapshot(...args) {globalThis.clientAttachmentSuppressed?.push(args);} static async commitStoredSnapshot(...args) {globalThis.clientAttachmentCommits?.push(args);if(globalThis.clientAttachmentCommitGate)await globalThis.clientAttachmentCommitGate();} }
       export function clearImagePreviews() {}
       export const common = {};
+      export const bundleManager = { BundleFlag: { GET_BUNDLE_INFO_DEFAULT: 0 }, getBundleInfoForSelfSync: () => ({ versionCode: 1000000 }) };
+      export const preferences = { async getPreferences(){ return { getSync:()=>'', putSync(){}, async flush(){} }; } };
+      export const replyTranslationStore = { pauseAll(){}, resumeAll(){}, resetAll(){}, async loadLocalPrefs(){}, toggle(){}, retry(){}, async setDefaultReplyMode(){}, async fetchRemotePrefs(){ return { enabled:false, target:'zh-Hans', mail:true }; }, async saveRemotePrefs(){ return true; } };
+      export class ReplyTranslationOwner { constructor(scopeKey='', callDirect=async()=>({}), deviceId=async()=>'') { this.scopeKey=scopeKey; this.callDirect=callDirect; this.deviceId=deviceId; } }
       export const url = {URL:{parseURL:value=>new URL(value)}};
       export const util = {TextEncoder:class {static create(){return new this();}encodeInto(value){return new TextEncoder().encode(value);}},generateRandomUUID:()=> 'synthetic-operation-'+(++globalThis.clientTestUUID)};
       export const tr = key => key; export const Strings = {refresh(){}}; export const i18n = {getSystemLanguage(){return 'zh-CN';},System:{setAppPreferredLanguage(value){globalThis.clientLanguageChanges?.push(value);}}};
@@ -64,6 +71,15 @@ registerHooks({
       export const messageDisplay = text => text;
       export const nativeNotifications = {async clear(){},features(){return ['elicitation'];}};
       export const nativeLiveView = {async initialize(){},async receiveFleetEvent(){},async syncFromModel(){},async stopNow(){},setForeground(){}};
+      export function decodeContinuationState(){return undefined;}
+      export async function clearWidgetSnapshot(){}
+      export function scheduleWidgetSnapshotSync(){}
+      export const conversationTopicsStore = { forgetHub(){}, invalidate(){}, reconnect(){} };
+      export function parseReplyTokenUsage(){ return undefined; }
+      export class IndexedArchiveStore { allowHub(){} hubEpoch(){return 0;} scopeFor(h,m,e=0){return JSON.stringify([h,m,e]);} isOpen(){return false;} isScopeCurrent(){return true;} async open(){} async close(){} async purgeHub(){} async clearOnDemo(){} async search(){return [];} async indexConversations(){} async indexMessages(){} async indexKnowledge(){} }
+      export class LocalAiBridge { allowHub(){} async initialize(){} async release(){} async purgeHub(){} async indexImage(){return false;} async searchImages(){return [];} async answerFromArchive(){return {query:'',answer:'',engine:'extractive_fallback',citations:[],promptBytes:0,redactionCount:0,rejectedCrossScopeCount:0,truncated:false};} getDiagnostics(){return {localChatModelSupported:false,ragSupported:false,retrievalSupported:false,visionSearchSupported:false,activeRagEngine:'extractive_fallback',indexedImageCount:0,lastError:''};} }
+      export class ConfidentialVault { probeCapability(){return {capability:'SystemCapability.Security.ConfidentialSpace',capabilitySupported:false,enclaveAppConfigured:false,assetStoreReady:false,mode:'asset_store_fallback',lastProbeError:''};} async remove(){} async redactForLocalInference(_h,t){return {redactedText:t,redactionCount:0,categories:[],mode:'asset_store_fallback',enclaveUsed:false,fallbackReason:''};} }
+      export const nativePushKit = { diagnosticsSnapshot(){return {status:'idle',registered:false,hasToken:false,maskedToken:'',tokenLength:0,tokenFingerprint:'',lastCheckedAtMs:0,messageCount:0};}, async inspectToken(){return {status:'unavailable',registered:false,hasToken:false,maskedToken:'',tokenLength:0,tokenFingerprint:'',lastCheckedAtMs:0,messageCount:0};}, getTokenForCopy(){return '';} };
     `};
     if (url.endsWith('.ets')) return {format:'module', shortCircuit:true, source:stripTypeScriptTypes(readFileSync(new URL(url),'utf8').replace(/@ObservedV2\s*/g,'').replace(/@Trace\s+/g,''))};
     return next(url, context);
@@ -74,15 +90,18 @@ const {isHubStateKey}=await import('../entry/src/main/ets/core/StorageOwnership.
 const contextReference=JSON.stringify({kind:'todo',id:'source',title:'Source'});
 globalThis.clientTestUUID=0;
 const { ClientModel } = await import('../entry/src/main/ets/models/ClientModel.ets');
+const createClient = testFixture(ClientModel, stopClientTimers);
 const { HubProfile, ResourceRow, Decision, ChatMessage } = await import('../entry/src/main/ets/models/Wire.ets');
 const { HttpFailure } = await import('client-boundary:../platform/HubTransport');
 const { InboxWorkspace } = await import('../entry/src/main/ets/models/InboxWorkspace.ets');
+const createInboxWorkspace = testFixture(InboxWorkspace, workspace => workspace.close());
 const { TodoWorkspace } = await import('../entry/src/main/ets/models/TodoWorkspace.ets');
+const createTodoWorkspace = testFixture(TodoWorkspace, workspace => workspace.close());
 
 const {clientLocale,setClientLanguage}=await import('../entry/src/main/ets/core/ClientLocale.ts');
 function fixture() {
   setClientLanguage('default');
-  const model = new ClientModel();
+  const model = createClient();
   model.profile = new HubProfile('synthetic-hub'); model.profile.manager='personal';
   model.selected = new ResourceRow('chat-one','Chat','session'); model.selected.machine='machine-one'; model.selected.session='chat-one';
   model.decisionReadyTarget = model.target();
@@ -94,7 +113,7 @@ function fixture() {
   return {model,writes};
 }
 test('an accepted hub hello selects picture limits by the destination session agent', () => {
-  const model = new ClientModel();
+  const model = createClient();
   model.profile.hubId = 'hub-a';
   model.refresh = async () => {};
   const hello = (limits, hub = 'hub-a') => model.event(JSON.stringify({type: 'hello', hub_id: hub, image_limits: limits}));
@@ -1230,7 +1249,7 @@ test('notification cleanup failures cannot skip credential removal or profile de
 test('failed erasure retains a durable cleanup identity that retries after restart without reconnecting',async()=>{
  const {model}=fixture(),profile=model.profile;model.profiles=[profile];model.repository.close=()=>{};let attempts=0;model.vault={async remove(){attempts++;throw Error('asset unavailable');}};
  await assert.rejects(model.forgetProfile(profile.id),/cleanup_incomplete/);assert.deepEqual(model.profiles,[]);assert.equal(model.pendingCleanupCount,1);assert.deepEqual(JSON.parse(await model.local.get('hub-cleanup')),[[profile.id,profile.id]]);
- const restarted=new ClientModel();restarted.local=model.local;let erased=0;restarted.vault={async remove(id){assert.equal(id,profile.id);erased++;}};await restarted.restoreCleanup();
+ const restarted=createClient();restarted.local=model.local;let erased=0;restarted.vault={async remove(id){assert.equal(id,profile.id);erased++;}};await restarted.restoreCleanup();
  await assert.rejects(restarted.selectProfile(profile),/pending_action/);await assert.rejects(restarted.useEndpoint({hubId:profile.id},'again'),/pending_action/);await restarted.retryCleanup();assert.equal(erased,1);assert.equal(attempts,1);assert.equal(restarted.pendingCleanupCount,0);assert.deepEqual(JSON.parse(await restarted.local.get('hub-cleanup')),[]);
 });
 
@@ -1246,7 +1265,7 @@ test('retrying another Hub cleanup does not stop the active Hub SSH lease or con
 });
 
 test('language commits reannounce capabilities on all live owners and a failed commit does not',async()=>{
- const {model}=fixture(),child=new ClientModel(),hello=[];model.views.set('child',child);child.connected=true;child.detached=true;model.repository.transport={hello:features=>hello.push(['root',features])};child.repository={transport:{hello:features=>hello.push(['child',features])}};
+ const {model}=fixture(),child=createClient(),hello=[];model.views.set('child',child);child.connected=true;child.detached=true;model.repository.transport={hello:features=>hello.push(['root',features])};child.repository={transport:{hello:features=>hello.push(['child',features])}};
  await model.setLanguage('ja-JP');assert.deepEqual(hello.map(row=>row[0]),['root','child']);assert.equal(child.language,'ja-JP');hello.length=0;model.local.put=async()=>{throw Error('disk full');};await model.setLanguage('en-US');assert.deepEqual(hello,[]);assert.equal(child.language,'ja-JP');
 });
 
@@ -1292,7 +1311,7 @@ test('forgetting a Hub retires its detail contexts before purging their data',as
  finally {ClientModel.prototype.selectProfile=select;}
 });
 test('resource handoff keeps its owner context and does not change the workspace manager',async()=>{
- const {model}=fixture(),row=new ResourceRow('todo-other','Other todo','todo');row.manager='other';const view=new ClientModel(),chat=new ResourceRow('owner-main','Owner main','conversation');view.profile=new HubProfile('synthetic-hub');view.profile.manager='other';view.selected=chat;view.openMain=async()=>chat;view.persistDraft=async()=>{};model.viewFor=async()=>view;
+ const {model}=fixture(),row=new ResourceRow('todo-other','Other todo','todo');row.manager='other';const view=createClient(),chat=new ResourceRow('owner-main','Owner main','conversation');view.profile=new HubProfile('synthetic-hub');view.profile.manager='other';view.selected=chat;view.openMain=async()=>chat;view.persistDraft=async()=>{};model.viewFor=async()=>view;
  assert.equal(await model.handoff(row),chat);assert.equal(model.profile.manager,'personal');assert.equal(model.sourceContext,contextReference);assert.equal(JSON.parse(view.sourceContext).contexts[0].manager,'other');
 });
 test('main chat selection that is cancelled by an owner switch cannot complete navigation',async()=>{
@@ -1469,7 +1488,7 @@ test('identical manager and session ids in two paired Hubs retain independent de
 });
 test('directory hydration visits every paired Hub and manager without changing the chosen workspace',async()=>{
  const {model}=fixture(),chosen=model.profile,other=new HubProfile('second-hub','Second Hub');other.manager='personal';model.profiles=[chosen,other];model.foreground=true;
- const calls=[],make=(profile,manager)=>{const view=new ClientModel();view.profile=new HubProfile(profile.id,profile.name);view.profile.manager=manager;view.connected=true;view.managers=manager==='personal'?[new ResourceRow('personal'),new ResourceRow('work')]:[];view.refresh=async()=>{};return view;};
+ const calls=[],make=(profile,manager)=>{const view=createClient();view.profile=new HubProfile(profile.id,profile.name);view.profile.manager=manager;view.connected=true;view.managers=manager==='personal'?[new ResourceRow('personal'),new ResourceRow('work')]:[];view.refresh=async()=>{};return view;};
  const ownManagers=[new ResourceRow('personal'),new ResourceRow('work')];model.managers=ownManagers;model.refresh=async()=>{};
  model.viewFor=async row=>{calls.push([row.group,row.manager]);return row.group===chosen.id&&row.manager==='personal'?model:make(model.profiles.find(p=>p.id===row.group),row.manager);};
  await model.refreshDirectory();assert.deepEqual(calls,[[chosen.id,'personal'],[chosen.id,'work'],[other.id,'personal'],[other.id,'work']]);assert.equal(model.profile,chosen);assert.equal(model.directoryReady,true);assert.equal(model.directoryLoading,false);
@@ -1481,19 +1500,19 @@ test('a superseded directory pass cannot publish completion into a new workspace
 
 test('aggregate serialization retains needs-you, working and unread session states',()=>{const {model}=fixture();model.profiles=[model.profile];model.sessions=['needs_you','working','unread'].map(state=>{const row=new ResourceRow(state,state,'session');row.state=state;row.manager=model.profile.manager;row.machine='same-machine';return row;});model.publishDirectory();assert.deepEqual(model.directorySessions.map(row=>row.state),['needs_you','working','unread']);assert.ok(model.directorySessions.every(row=>row.group===model.profile.id));});
 
-test('the local experience uses one mutable repository across chat, todo and Agent flows without transport',async()=>{const model=new ClientModel();model.ready=true;model.foreground=true;let network=0;globalThis.clientTestRequest=async()=>{network++;throw Error('demo must stay local');};model.useDemo();assert.equal(model.profile.manager,'demo');assert.equal(model.repo(),model.demoRepository);const main=await model.openMain();assert.equal(model.canSend(),true);model.updateDraft('Synthetic local message');assert.equal(await model.send(),true);assert.ok(model.messages.some(message=>message.role==='user'&&message.text==='Synthetic local message'));const other=await model.newConversation();assert.notEqual(other.id,main.id);assert.equal(model.messages.some(message=>message.text==='Synthetic local message'),false);await model.select(main);assert.ok(model.messages.some(message=>message.text==='Synthetic local message'));const todo=await model.repo().call('/api/v1/todos','POST',{title:'Local task',notes:'Synthetic'});await model.listResources('todo');assert.ok(model.resourceRows.some(row=>row.id===todo.todo.id));const agent=await model.createAgent('Local Agent',model.machines[0],'/demo/ReleaseDesk','',todo.todo.id);assert.ok(model.sessions.some(row=>row.id===agent.id));assert.equal(agent.group,'demo');assert.equal(network,0);model.cancelDraftTimer();});
+test('the local experience uses one mutable repository across chat, todo and Agent flows without transport',async()=>{const model=createClient();model.ready=true;model.foreground=true;let network=0;globalThis.clientTestRequest=async()=>{network++;throw Error('demo must stay local');};model.useDemo();assert.equal(model.profile.manager,'demo');assert.equal(model.repo(),model.demoRepository);const main=await model.openMain();assert.equal(model.canSend(),true);model.updateDraft('Synthetic local message');assert.equal(await model.send(),true);assert.ok(model.messages.some(message=>message.role==='user'&&message.text==='Synthetic local message'));const other=await model.newConversation();assert.notEqual(other.id,main.id);assert.equal(model.messages.some(message=>message.text==='Synthetic local message'),false);await model.select(main);assert.ok(model.messages.some(message=>message.text==='Synthetic local message'));const todo=await model.repo().call('/api/v1/todos','POST',{title:'Local task',notes:'Synthetic'});await model.listResources('todo');assert.ok(model.resourceRows.some(row=>row.id===todo.todo.id));const agent=await model.createAgent('Local Agent',model.machines[0],'/demo/ReleaseDesk','',todo.todo.id);assert.ok(model.sessions.some(row=>row.id===agent.id));assert.equal(agent.group,'demo');assert.equal(network,0);model.cancelDraftTimer();});
 
 test('application language uses the native API and serializes device preferences with appearance changes',async()=>{const {model}=fixture(),gate=deferred(),entered=deferred();globalThis.clientLanguageChanges=[];const put=model.local.put.bind(model.local);let first=true;model.local.put=async(key,value)=>{if(key==='preferences'&&first){first=false;entered.resolve();await gate.promise;}return put(key,value);};const appearance=model.setAppearance(2,'brief',false);await entered.promise;const language=model.setLanguage('ja-JP');assert.deepEqual(globalThis.clientLanguageChanges,[]);gate.resolve();await appearance;await language;const saved=JSON.parse(await model.local.get('preferences'));assert.equal(saved.appearance,2);assert.equal(saved.style,'brief');assert.equal(saved.alerts,false);assert.equal(saved.language,'ja-JP');assert.equal(model.language,'ja-JP');assert.deepEqual(globalThis.clientLanguageChanges,['ja-JP']);assert.equal(model.languageChanging,false);await model.setLanguage('not-supported');assert.deepEqual(globalThis.clientLanguageChanges,['ja-JP']);delete globalThis.clientLanguageChanges;});
 
 test('queued appearance, style and notification edits merge only their changed fields',async()=>{const {model}=fixture(),gate=deferred(),entered=deferred(),put=model.local.put.bind(model.local);let first=true;model.local.put=async(key,value)=>{if(key==='preferences'&&first){first=false;entered.resolve();await gate.promise;}return put(key,value);};const mode=model.setAppearance(2);await entered.promise;const style=model.setStyle('brief'),alerts=model.setAlerts(false);gate.resolve();await Promise.all([mode,style,alerts]);const saved=JSON.parse(await model.local.get('preferences'));assert.equal(saved.appearance,2);assert.equal(saved.style,'brief');assert.equal(saved.alerts,false);});
 test('a fallback profiles write returning after owner change or background cannot send a bearer probe',async()=>{
- for(const cancel of ['owner','background']){const model=new ClientModel(),profile=new HubProfile('fallback-hub','','https://primary.invalid/');profile.hubId=profile.id;profile.pin='A'.repeat(43);profile.manager='personal';profile.addresses=['https://secondary.invalid/'];model.profile=profile;model.profiles=[profile];model.foreground=true;model.vault={async get(){return'synthetic-device-token';}};const gate=deferred(),entered=deferred(),put=model.local.put.bind(model.local);let writes=0,requests=0;model.local.put=async(key,value)=>{if(key==='profiles'&&++writes===2){entered.resolve();await gate.promise;}return put(key,value);};globalThis.clientPairingAddress=async()=> 'https://secondary.invalid/';globalThis.clientTestRequest=async()=>{requests++;return'{}';};const connecting=model.selectProfile(profile,true);await entered.promise;if(cancel==='owner'){model.generation++;model.profile=new HubProfile('new-context');}else model.foreground=false;gate.resolve();await connecting;assert.equal(requests,0);delete globalThis.clientPairingAddress;}
+ for(const cancel of ['owner','background']){const model=createClient(),profile=new HubProfile('fallback-hub','','https://primary.invalid/');profile.hubId=profile.id;profile.pin='A'.repeat(43);profile.manager='personal';profile.addresses=['https://secondary.invalid/'];model.profile=profile;model.profiles=[profile];model.foreground=true;model.vault={async get(){return'synthetic-device-token';}};const gate=deferred(),entered=deferred(),put=model.local.put.bind(model.local);let writes=0,requests=0;model.local.put=async(key,value)=>{if(key==='profiles'&&++writes===2){entered.resolve();await gate.promise;}return put(key,value);};globalThis.clientPairingAddress=async()=> 'https://secondary.invalid/';globalThis.clientTestRequest=async()=>{requests++;return'{}';};const connecting=model.selectProfile(profile,true);await entered.promise;if(cancel==='owner'){model.generation++;model.profile=new HubProfile('new-context');}else model.foreground=false;gate.resolve();await connecting;assert.equal(requests,0);delete globalThis.clientPairingAddress;}
 });
 test('pairing redemption cannot commit credentials after its initiating context is replaced',async()=>{const {model}=fixture(),gate=deferred(),entered=deferred();model.foreground=true;let puts=0,selected=0;model.vault={async get(){return null;},async put(){puts++;}};model.useEndpoint=async()=>{selected++;};const target={hubId:'paired-a',name:'A'},pairing={async redeem(_target,_name,admit){entered.resolve();await gate.promise;return{hubId:'paired-a',token:'synthetic-issued'};}};const old=model.pair(pairing,target);await entered.promise;model.generation++;model.profile=new HubProfile('chosen-c');gate.resolve();await assert.rejects(old,/request_updated/);assert.equal(puts,0);assert.equal(selected,0);assert.equal(model.profile.id,'chosen-c');});
 test('cancelled credential admission restores the earlier token without selecting the new Hub',async()=>{const {model}=fixture(),gate=deferred(),entered=deferred();let stored='previous-token',allowed=true,selected=0;model.vault={async get(){return stored;},async put(_id,value){stored=value;if(value==='new-token'){entered.resolve();await gate.promise;}},async remove(){stored=null;}};model.selectProfile=async()=>{selected++;};const saving=model.useEndpoint({hubId:'target-hub',token:'new-token',baseUrl:'https://target.invalid/',pin:'',managerId:''},'Target',()=>allowed);await entered.promise;allowed=false;gate.resolve();await assert.rejects(saving,/request_updated/);assert.equal(stored,'previous-token');assert.equal(selected,0);});
 
 test('demo answer and stop acknowledgements refresh the selected roster and retain its draft',async()=>{
- const model=new ClientModel();model.useDemo();const review=model.sessions.find(row=>row.id==='demo-agent-review');assert.ok(review);await model.select(review);
+ const model=createClient();model.useDemo();const review=model.sessions.find(row=>row.id==='demo-agent-review');assert.ok(review);await model.select(review);
  assert.equal(model.decision?.id,'demo-plan-review');model.draft='Keep this draft';model.sourceContext='Keep this source';
  model.loadChat=async()=>{throw new Error('follow-up read failed');};await model.answer('approve',{},model.decision);
  assert.equal(model.operationState,'done');assert.equal(model.decision.status,'resolved');assert.equal(model.sessions.find(row=>row.id===review.id).state,'working');
@@ -1503,7 +1522,7 @@ test('demo answer and stop acknowledgements refresh the selected roster and reta
 });
 
 test('the demo todo workspace projects its waiting agent and opens the linked plan',async()=>{
- const model=new ClientModel();model.useDemo();const workspace=new TodoWorkspace();await workspace.open(model);
+ const model=createClient();model.useDemo();const workspace=createTodoWorkspace();await workspace.open(model);
  const waiting=workspace.items.find(todo=>todo.id==='demo-todo-release');assert.ok(waiting);assert.equal(workspace.state(waiting),'needs_you');
  await workspace.openRow(waiting);
  const agent=waiting.activeAgents()[0];assert.ok(agent);assert.equal(agent.sessionId,'demo-agent-review');
@@ -1512,7 +1531,7 @@ test('the demo todo workspace projects its waiting agent and opens the linked pl
 });
 
 test('InboxWorkspace sends a reply into the opened demo thread with its validated root',async()=>{
- const model=new ClientModel();model.useDemo();const workspace=new InboxWorkspace();await workspace.open(model);
+ const model=createClient();model.useDemo();const workspace=createInboxWorkspace();await workspace.open(model);
  const row=workspace.items.find(item=>item.id==='demo-inbox-lark');assert.ok(row);await workspace.openRow(row);
  assert.equal(workspace.isGeneric(),true);const root=workspace.feedMessages.find(message=>message.id==='demo-lark-message-1');assert.ok(root);
  await workspace.openThread(root);assert.equal(workspace.threadRoot,root.id);assert.equal(workspace.threadReplyTo,root.id);
@@ -1551,7 +1570,7 @@ test('detached-owner reconnect reconstructs its profile while retaining the shar
 });
 
 test('enabled SSH startup failures stop Hub discovery before any direct probe or authenticated request',async()=>{
- const model=new ClientModel(),profile=new HubProfile('ssh-fail-hub','','https://target.invalid/');profile.hubId=profile.id;profile.pin='A'.repeat(43);profile.manager='work';
+ const model=createClient(),profile=new HubProfile('ssh-fail-hub','','https://target.invalid/');profile.hubId=profile.id;profile.pin='A'.repeat(43);profile.manager='work';
  model.profile=profile;model.profiles=[profile];model.foreground=true;model.vault={async get(){return 'synthetic';}};
  let probes=0,requests=0;globalThis.clientSshAcquire=async()=>{throw new Error('ssh_host_key_mismatch');};globalThis.clientPairingAddress=async()=>{probes++;return profile.baseUrl;};globalThis.clientTestRequest=async()=>{requests++;return '{}';};
  try {await model.selectProfile(profile,true);assert.equal(probes,0);assert.equal(requests,0);assert.equal(model.connected,false);}
@@ -1565,7 +1584,7 @@ test('explicit SSH policies select the verified route in the configured order on
   ['always',true,true,['ssh']],
   ['always',true,false,['ssh','direct','using-direct']]
  ]){
-  const model=new ClientModel(), profile=new HubProfile('policy-hub','','https://selected.invalid/');
+  const model=createClient(), profile=new HubProfile('policy-hub','','https://selected.invalid/');
   profile.hubId=profile.id;profile.pin='B'.repeat(43);profile.manager='work';
   model.profile=profile;model.profiles=[profile];model.foreground=true;model.vault={async get(){return 'synthetic';}};
   const calls=[];
@@ -1584,7 +1603,7 @@ test('Hub connection retirement closes the active owner and every retained manag
  const select=ClientModel.prototype.selectProfile;ClientModel.prototype.selectProfile=async function(profile){this.profile=profile;this.connected=true;};
  try{
   const secondary=await model.viewFor(row);secondary.repository={close(){secondaryClosed++;}};
-  const foreign=new ClientModel();foreign.profile=new HubProfile('foreign');foreign.connected=true;foreign.repository={close(){foreignClosed++;}};model.views.set('foreign',foreign);
+  const foreign=createClient();foreign.profile=new HubProfile('foreign');foreign.connected=true;foreign.repository={close(){foreignClosed++;}};model.views.set('foreign',foreign);
   const before=model.connectionGeneration();model.retireHubConnections(model.profile.id);assert.equal(rootClosed,1);assert.equal(secondaryClosed,1);assert.equal(foreignClosed,0);assert.equal(model.connected,false);assert.equal(secondary.retired,true);assert.equal(model.connectionGeneration()>before,true);assert.equal(model.views.has('foreign'),true);
  }finally{ClientModel.prototype.selectProfile=select;model.stopReconnect();model.retireViews();}
 });
@@ -1790,7 +1809,9 @@ test('question resolution rechecks journal-delayed scope, request, capability an
   const raw={id:'question-admission',kind:'question',tool_name:'ask_user',resumable:true,status:'open',manager:'personal',machine_id:'machine-one',session_id:'chat-one',can_cancel:true,questions:[{question:'Which?',options:[{label:'A'}]}]};
   model.decisionRefreshSequence=1;model.replacePendingDecisions([raw],model.selected,model.target(),model.connectionGeneration(),model.scope(),1);const request=model.personaQuestions[0];assert.ok(request);assert.equal(model.canApprove(),true);
   const repo=new HubRepository({managerId:'personal',hubId:model.profile.id},model.local);model.repository=repo;const entered=deferred(),gate=deferred(),begin=repo.mutations.begin.bind(repo.mutations);repo.mutations.begin=async(...args)=>{const record=await begin(...args);entered.resolve();await gate.promise;return record;};
-  const workspace=new QuestionWorkspace();assert.equal(workspace.open(model,true,request),true);const sheet=workspace.beginPresentation(),admit=workspace.ticket(sheet);
+  const workspace=new QuestionWorkspace();
+  test.after(() => workspace.close());
+  assert.equal(workspace.open(model,true,request),true);const sheet=workspace.beginPresentation(),admit=workspace.ticket(sheet);
   let posts=0,visible=true;const previous=globalThis.clientTestRequest;globalThis.clientTestRequest=async(_path,method)=>{if(method==='POST')posts++;return '{}';};
   try{
    const answering=model.answer('answer',{'Which?':'A'},request,()=>visible&&admit());await entered.promise;assert.equal(request.status,'pending');
@@ -2375,4 +2396,212 @@ test('a manual refresh arriving during a directory-only read still verifies chat
  assert.deepEqual(modes,[true]);
  gate.resolve();await Promise.all([passive,another,manual]);
  assert.deepEqual(modes,[true,false]);
+});
+
+test('InboxWorkspace.retryInboxItem separates 409 inbox_retry_stale notice from disabled/policy error', async () => {
+  const { model } = fixture();
+  model.generation = 1;
+  let nextFailure = null;
+  model.repository = {
+    async call(path) {
+      if (path.includes('/retry') && nextFailure) throw nextFailure;
+      if (path.includes('/api/v1/inbox/item-1')) {
+        return {
+          id: 'item-1',
+          source: 'lark',
+          state: 'open',
+          handling: { state: 'failed', error: 'timeout' },
+          agent: { state: 'failed', error: 'timeout' }
+        };
+      }
+      return { items: [{ id: 'item-1', source: 'lark', state: 'open', handling: { state: 'failed', error: 'timeout' } }] };
+    }
+  };
+  const workspace = createInboxWorkspace();
+  await workspace.open(model);
+  await workspace.openRow(ResourceRow.from({
+    id: 'item-1',
+    manager: 'personal',
+    source: 'lark',
+    state: 'open',
+    handling: { state: 'failed', error: 'timeout' }
+  }, 'inbox'));
+  assert.equal(workspace.canRetryHandling(), true);
+
+  nextFailure = new HttpFailure(409, 'inbox_retry_stale', false, false, 'Already updated');
+  assert.equal(await workspace.retryInboxItem(), false);
+  assert.equal(workspace.retryNotice, 'Already updated');
+  assert.equal(workspace.retryError, '');
+
+  nextFailure = new HttpFailure(409, 'inbox_retry_disabled', false, false, '');
+  assert.equal(await workspace.retryInboxItem(), false);
+  assert.equal(workspace.retryNotice, '');
+  assert.equal(workspace.retryError, 'inbox_retry_disabled');
+
+  nextFailure = new HttpFailure(409, 'inbox_reply_policy_blocked', false, false, 'Blocked by reply policy');
+  assert.equal(await workspace.retryInboxItem(), false);
+  assert.equal(workspace.retryNotice, '');
+  assert.equal(workspace.retryError, 'Blocked by reply policy');
+});
+
+test('opening an unseen session marks it seen optimistically via WS seen frame with HTTP fallback (#12583)', async () => {
+  const { model } = fixture();
+  const wsFrames = [];
+  const httpCalls = [];
+  let wsSendResult = true;
+  model.repository.transport = {
+    send(payload) { wsFrames.push(JSON.parse(payload)); return wsSendResult; },
+    hello() { return true; },
+  };
+  model.repository.call = async (path, method = 'GET', body = {}) => {
+    httpCalls.push({ path, method, body });
+    return { ok: true };
+  };
+  model.loadChat = async () => {};
+
+  const unread = ResourceRow.from({
+    machine_id: 'm1',
+    session_id: 's-ws',
+    manager: 'personal',
+    title: 'WS Seen',
+    state: 'unread',
+    status: 'done',
+    updated_at: '2026-12-01T00:00:00Z',
+  }, 'session');
+  unread.group = model.profile.id;
+  model.sessions = [unread];
+  await model.select(unread);
+  assert.equal(model.sessions[0].state, 'idle', 'optimistic local update clears unread immediately');
+  assert.equal(unread.state, 'unread', 'caller row remains immutable');
+  assert.deepEqual(wsFrames, [{ type: 'seen', machine_id: 'm1', session_id: 's-ws' }]);
+  assert.equal(httpCalls.length, 0, 'WS send avoids immediate duplicate HTTP POST');
+
+  // When WS send returns false, falls back immediately to POST /api/v1/sessions/{machine}/{session}/seen.
+  wsSendResult = false;
+  const jf = ResourceRow.from({
+    machine_id: 'm1',
+    session_id: 's-http',
+    manager: 'personal',
+    title: 'HTTP Fallback Seen',
+    state: 'idle',
+    status: 'done',
+    work: { phase: 'done', just_finished: true },
+    updated_at: '2026-12-01T00:00:00Z',
+  }, 'session');
+  jf.group = model.profile.id;
+  model.sessions = [jf];
+  await model.select(jf);
+  assert.equal(model.sessions[0].data().work.just_finished, false, 'optimistic update clears just_finished');
+  assert.deepEqual(httpCalls, [{ path: '/api/v1/sessions/m1/s-http/seen', method: 'POST', body: {} }]);
+  model.clearPendingSeen();
+});
+
+test('chat export keeps tool names and arguments for both tool wire shapes', async () => {
+  const { workExportText } = await import('../entry/src/main/ets/core/WorkPresentation.ts');
+  const results = [{ text: 'ok' }];
+  assert.equal(workExportText({ tool_name: 'Bash', tool_input: { command: 'ls' } }, results, 'Work'), 'Bash\n{\n  "command": "ls"\n}\nok');
+  assert.equal(workExportText({ tool: 'Read', input: { path: 'a.txt' } }, results, 'Work'), 'Read\n{\n  "path": "a.txt"\n}\nok');
+  assert.equal(workExportText({ tool_name: 'Grep', tool_input: {}, text: 'pattern' }, [], 'Work'), 'Grep\npattern');
+  assert.equal(workExportText({ text: 'raw' }, [], 'Work'), 'Work\nraw');
+});
+
+test('ClientModel manages todosV2 default, CAS 409 conflict + X-Persona-Manager, SLA prefs, labs_seen, and WS events', async () => {
+  const model = createClient();
+  model.connected = true;
+  model.profile = Object.assign(model.profile || {}, { id: 'hub-1', manager: 'work' });
+  model.features = ['todo_view', 'todo_seen'];
+  const calls = [];
+  let assistantDoc = { manager: 'work' };
+  let failConflict = false;
+  const repo = {
+    async call(path, method = 'GET', body = {}, _op = '', _admit, _ack, _cb, _empty, _bytes, extraHeaders = {}) {
+      calls.push({ path, method, body, extraHeaders });
+      if (method === 'GET' && path.startsWith('/api/v1/assistant')) return { ...assistantDoc };
+      if (method === 'PUT' && path.startsWith('/api/v1/assistant')) {
+        if (failConflict) {
+          throw new HttpFailure(409, 'configuration_conflict');
+        }
+        assistantDoc = { ...assistantDoc, ...body };
+        return { ...assistantDoc };
+      }
+      return {};
+    },
+    async bootstrap() { return {}; }
+  };
+  model.repository = repo;
+  model.queueRefresh = () => {};
+
+  // Server omitting todos_v2 defaults todosV2 to true and unsupported flag
+  assert.equal(model.todosV2, true);
+  await model.refreshAssistantSettings();
+  assert.equal(model.todosV2Supported, false);
+  assert.equal(model.todosV2, true);
+  assert.equal(calls.at(-1).extraHeaders['X-Persona-Manager'], 'work');
+
+  // Supported server + CAS toggle sends expected_todos_v2 & X-Persona-Manager
+  assistantDoc = { manager: 'work', todos_v2: true };
+  await model.refreshAssistantSettings();
+  assert.equal(model.todosV2Supported, true);
+  assert.equal(await model.setTodosV2(false), true);
+  assert.deepEqual(calls.at(-1).body, { todos_v2: false, expected_todos_v2: true });
+  assert.equal(calls.at(-1).extraHeaders['X-Persona-Manager'], 'work');
+  assert.equal(model.todosV2, false);
+
+  // 409 configuration_conflict reverts toggle, sets conflict state, preserves notice, and releases todosV2Saving
+  failConflict = true;
+  assert.equal(await model.setTodosV2(true), false);
+  assert.equal(model.todosV2, false);
+  assert.equal(model.todosV2Conflict, true);
+  assert.equal(model.todosV2Saving, false);
+  assert.equal(model.todosV2Error, 'labs_conflict_notice');
+  failConflict = false;
+
+  // Save SLA attention pref + labs_seen
+  assert.equal(await model.saveTodosV2AttentionPrefs({ todos_v2_auto_seen: 'subtasks', todos_v2_pending_review_sla_hours: 12 }), true);
+  assert.equal(model.todosV2Prefs.todos_v2_auto_seen, 'subtasks');
+  assert.equal(model.todosV2Prefs.todos_v2_pending_review_sla_hours, 12);
+  assert.equal(await model.markLabsSeen(['todos_v2']), true);
+  assert.deepEqual(model.labsSeen, ['todos_v2']);
+
+  // Live WS assistant_settings & assistant_labs_seen updates
+  model.event(JSON.stringify({ type: 'assistant_settings', manager: 'work', settings: { manager: 'work', todos_v2: true, todos_v2_fold_children: false } }));
+  assert.equal(model.todosV2, true);
+  assert.equal(model.todosV2Prefs.todos_v2_fold_children, false);
+  model.event(JSON.stringify({ type: 'assistant_labs_seen', manager: 'work', labs_seen: ['todos_v2', 'other'] }));
+  assert.deepEqual(model.labsSeen, ['todos_v2', 'other']);
+});
+
+test('ClientModel.updateHubAddresses enforces https://-only, max 8 alternates, canonical trailing slash, and refreshes active transport', async () => {
+  const model = new ClientModel();
+  const profile = new HubProfile('hub-net-1', 'Primary', 'https://hub.example.com/');
+  model.profile = profile;
+  model.profiles = [profile];
+  model.demo = false;
+  let saved = 0;
+  let selectedCalls = 0;
+  model.saveProfiles = async () => { saved++; };
+  model.selectProfile = async () => { selectedCalls++; };
+
+  // Reject http:// and malformed inputs
+  assert.equal(await model.updateHubAddresses('hub-net-1', ['http://insecure.example.com']), false);
+  assert.equal(await model.updateHubAddresses('hub-net-1', ['https://user:pass@hub.example.com']), false);
+  assert.equal(await model.updateHubAddresses('hub-net-1', ['https://hub.example.com/a/../b']), false);
+  assert.equal(saved, 0);
+
+  // Reject > 8 distinct alternate addresses
+  const nine = Array.from({ length: 9 }, (_, i) => `https://alt${i + 1}.hub.local`);
+  assert.equal(await model.updateHubAddresses('hub-net-1', nine), false);
+  assert.equal(saved, 0);
+
+  // Accept valid https:// alternates (<= 8), deduplicate primary & trailing slash, normalize trailing slash, and refresh transport
+  const ok = await model.updateHubAddresses('hub-net-1', [
+    'https://hub.example.com:443',
+    'https://alt1.hub.local',
+    'https://alt1.hub.local/',
+    'https://alt2.hub.local:8443/sub'
+  ]);
+  assert.equal(ok, true);
+  assert.deepEqual(model.profile.addresses, ['https://alt1.hub.local/', 'https://alt2.hub.local:8443/sub/']);
+  assert.equal(saved, 1);
+  assert.equal(selectedCalls, 1);
 });

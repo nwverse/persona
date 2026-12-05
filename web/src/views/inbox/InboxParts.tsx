@@ -2,8 +2,8 @@
 // the AI twin's draft card, a document row's status menu, a chat list's hold on its newest message, and the few glyphs
 // the shared icon set does not have.
 import { useEffect, useRef, useState, type CSSProperties, type ReactNode, type RefObject } from "react";
-import { agentDraft, isDone, isLark, itemKey, movingKey, setDocStatus, useDroppedChanges, useInbox, useUnsentReply, withToken, type DocChange, type DocRow, type DocStatus, type InboxItem } from "../../lib/inbox";
-import { docChangeKey, docChangeLine, keptChanges } from "../../lib/inbox-page";
+import { agentDraft, isDone, isLark, itemKey, kindLabel, movingKey, setDocStatus, useDroppedChanges, useInbox, useUnsentReply, withToken, type DocChange, type DocRow, type DocStatus, type InboxItem } from "../../lib/inbox";
+import { docChangeKey, docChangeLine, keptChanges, KIND_FILTERS, labelIsUrgent } from "../../lib/inbox-page";
 import { connectorBrand } from "../../lib/connectors";
 import { larkAvatarSrc } from "../../lib/lark-summary";
 import { useItemManager, useShownManager, withManager } from "../../lib/manager-choice";
@@ -12,7 +12,7 @@ import { t } from "../../i18n";
 import { Button, cx, Menu, Spinner, useMenu } from "../../ui/atoms";
 import { AssistantAvatar } from "../../ui/AssistantAvatar";
 import { BrandMark } from "../../ui/BrandMark";
-import { Icon } from "../../ui/icons";
+import { Icon, type IconName } from "../../ui/icons";
 import { useClamped } from "../../ui/use-clamped";
 import { useItemReadOnly } from "./item-write-gate";
 import larkMark from "./lark.svg";
@@ -39,9 +39,10 @@ export function Glyph({ name, size = 15, stroke = 1.9, className, style }: { nam
   );
 }
 
-/** ✦ before an AI line (the summary, the AI twin's note). */
-export function Spark({ size = 11 }: { size?: number }) {
-  return <Icon name="spark" size={size} className="mr-1 inline-block shrink-0 align-[-1px] text-accent" />;
+/** ✦ before an AI line (the summary, the AI twin's note); `ai`: in the AI's own color, as a list row's summary marks
+ *  its line as the AI's and not as anything said in the chat (R1, 2026-12). */
+export function Spark({ size = 11, ai = false }: { size?: number; ai?: boolean }) {
+  return <Icon name="spark" size={size} className={cx("mr-1 inline-block shrink-0 align-[-1px]", ai ? "text-ai" : "text-accent")} />;
 }
 
 // Feishu's own document colors: sheets green, Bases purple, docs blue. There is no purple token: a blue / red mix
@@ -62,21 +63,26 @@ const MONO: CSSProperties[] = [
   { color: "var(--ink-2)", background: "var(--field)" },
 ];
 
+/** A tile's corners (a document's, a Moments post's; not an avatar's, which is round): 10px at the 36–44px of a detail
+ *  or a card, 7px at a list row's 28px (R1, 2026-12). */
+const squareRadius = (size: number) => (size <= 28 ? "rounded-[7px]" : "rounded-[10px]");
+
 function hash(s: string) {
   let h = 0;
   for (const ch of s) h = (h * 31 + (ch.codePointAt(0) ?? 0)) | 0;
   return Math.abs(h);
 }
 
-type MonogramProps = { name: string; size?: number; square?: boolean; neutral?: boolean; src?: string; avatarURL?: string; manager?: string };
+type MonogramProps = { name: string; size?: number; neutral?: boolean; src?: string; avatarURL?: string; manager?: string };
 
 function avatarPixels(size: number): number {
   return Math.ceil(size * (globalThis.devicePixelRatio || 1));
 }
 
 /** `manager`: whose item the picture is of (a list row's; inside an item's view, ItemManager tells), so its URL names
- *  that manager (docs/assistant/managers.md "Clients"). */
-export function Monogram({ name, size = 40, square, neutral, src, avatarURL, manager }: MonogramProps) {
+ *  that manager (docs/assistant/managers.md "Clients"). Round, a person's and a group's alike (the owner, 2026-12-03: a
+ *  group's square picture read as a tile, not a face). */
+export function Monogram({ name, size = 40, neutral, src, avatarURL, manager }: MonogramProps) {
   const owner = useItemManager();
   // Feishu paths already name their account; the requested size belongs to the same query.
   const picture = avatarURL?.startsWith("/api/v1/avatars/")
@@ -84,7 +90,7 @@ export function Monogram({ name, size = 40, square, neutral, src, avatarURL, man
     : src;
   const path = picture && withManager(picture, manager ?? owner);
   const [failed, setFailed] = useState<string>();
-  const shape = square ? "rounded-[10px]" : "rounded-full";
+  const shape = "rounded-full";
   if (path && failed !== path) return <img src={withToken(path)} alt="" width={size} height={size} onError={() => setFailed(path)} className={cx("shrink-0 object-cover shadow-hairline", shape)} style={{ width: size, height: size }} />;
   const first = [...name.trim()][0] ?? "?";
   return (
@@ -100,8 +106,8 @@ export function LarkAvatar({ avatar, avatarURL, account, size = 40, ...rest }: O
   return <Monogram {...rest} size={size} avatarURL={avatarURL} src={src} />;
 }
 
-/** The 40px avatar of a row: chat / sender, or a tinted square for a document or a Moments post; a small mark of
- * where it came from in the corner (Feishu's own, mail a neutral gray). */
+/** The avatar of a row (28px in the list, 36px over an item): chat / sender, or a tinted square for a document or a
+ * Moments post; a small mark of where it came from in the corner (Feishu's own, mail a neutral gray). */
 /** The assistant's own row wears the assistant's avatar (the one at the sidebar's head), with no source badge. */
 function AssistantItemAvatar({ it, size }: { it: InboxItem; size: number }) {
   const roster = useRoster();
@@ -121,25 +127,26 @@ export function ItemAvatar({ it, size = 40 }: { it: InboxItem; size?: number }) 
   let face: ReactNode;
   if (it.doc) {
     face = (
-      <span className="flex shrink-0 items-center justify-center rounded-[10px]" style={{ width: size, height: size, ...docTone(it.doc.type) }}>
+      <span className={cx("flex shrink-0 items-center justify-center", squareRadius(size))} style={{ width: size, height: size, ...docTone(it.doc.type) }}>
         <Glyph name={it.doc.type === "sheet" ? "sheet" : it.doc.type === "base" ? "base" : "doc"} size={icon} stroke={2} />
       </span>
     );
   } else if (it.moment) {
     face = (
-      <span className="flex shrink-0 items-center justify-center rounded-[10px] bg-orange-tint text-orange" style={{ width: size, height: size }}>
+      <span className={cx("flex shrink-0 items-center justify-center bg-orange-tint text-orange", squareRadius(size))} style={{ width: size, height: size }}>
         <Glyph name="moments" size={icon} stroke={2} />
       </span>
     );
   } else if (isLark(it)) {
-    face = <LarkAvatar name={it.title} size={size} square={it.lark?.is_group} avatarURL={it.avatar_url} avatar={it.avatar} account={it.lark?.ol_account ?? it.lark?.account_id} manager={it.manager} />;
+    face = <LarkAvatar name={it.title} size={size} avatarURL={it.avatar_url} avatar={it.avatar} account={it.lark?.ol_account ?? it.lark?.account_id} manager={it.manager} />;
   } else {
     // A connector's thread picture (the other person, a group's own) from the hub's avatars route, asked at the pixels
     // drawn (the route rounds up to the sizes it draws; the browser keeps it, `immutable`); the initial without one or
     // when it cannot be loaded. Inline: the row is on the first screen.
     face = <Monogram name={it.sender || it.title} size={size} neutral avatarURL={it.connector?.avatar_url} manager={it.manager} />;
   }
-  const badge = Math.max(14, Math.round(size * 0.42));
+  // 14px at the detail's 36px and up; a list row's 28px avatar takes 12px, so the mark doesn't cover half of the face
+  const badge = Math.max(size <= 28 ? 12 : 14, Math.round(size * 0.42));
   // A connector's own mark on white in the corner; one without a mark a neutral gray, like mail.
   if (it.connector) {
     const brand = connectorBrand(it.source);
@@ -166,6 +173,24 @@ export function ItemAvatar({ it, size = 40 }: { it: InboxItem; size?: number }) 
       >
         {isLark(it) ? <img src={larkMark} alt="" className="size-[68%]" /> : <Icon name="mail" size={Math.round(badge * 0.62)} stroke={2.4} />}
       </span>
+    </span>
+  );
+}
+
+// A row's kind as a small mark (R1, 2026-12): @ for a mention in the attention color, a person for a direct chat, chat
+// bubbles for a group, then mail, a bot, a document's comment, a Moments post.
+const KIND_MARK: Record<string, IconName | "moments"> = { mention: "at", dm: "person", group: "chat", bot: "robot", mail: "mail", doc: "file", moment: "moments" };
+
+/** The kind's mark at the start of a list row's last line, its word (the tag the row had before) said to screen readers
+ *  and on hover. A connector's own label is not a kind: the row writes it out, and the mark says the kind under it. */
+export function KindMark({ it }: { it: InboxItem }) {
+  const urgent = labelIsUrgent(it);
+  const mark = urgent ? "at" : KIND_MARK[it.kind];
+  const word = (!it.connector && kindLabel(it)) || KIND_FILTERS.find((k) => k.key === it.kind)?.label;
+  if (!mark || !word) return null;
+  return (
+    <span role="img" aria-label={word} title={word} data-kind-mark={it.kind} className={cx("inline-flex shrink-0", urgent ? "text-attention" : "text-ink-3")}>
+      {mark === "moments" ? <Glyph name="moments" size={11} stroke={2.2} /> : <Icon name={mark} size={11} stroke={2.2} />}
     </span>
   );
 }
@@ -211,7 +236,7 @@ export function useFollowEnd(scroller: RefObject<HTMLElement | null>, follows: (
   }, [scroller, mounted]);
 }
 
-/** A filter or choice that turns on and off: the inbox's sources and kinds, the "Messages" page's Feishu accounts.
+/** A filter or choice that turns on and off: the Inbox's folders, the "Messages" page's Feishu accounts.
  *  One line: a source's name is the connector's own and may be long, so it truncates inside the column rather than
  *  widening the list's scroller (#3262). */
 export function Chip({ on, onClick, children, title }: { on: boolean; onClick: () => void; children: ReactNode; title?: string }) {

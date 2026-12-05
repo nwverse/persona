@@ -430,10 +430,10 @@ func TestNorthStarCommandReadsReadOnly(t *testing.T) {
 		result, _ := json.Marshal(map[string]any{"status": 200, "body": []byte(op.body)})
 		mustDo(t, hubDB.FinishClientOp(ctx, op.id, op.state, result))
 	}
-	ro, err := attachReadOnly(ctx, dsn, db.ManagerSet)
+	ro, err := db.AttachReadOnly(ctx, dsn, db.ManagerSet)
 	mustDo(t, err)
 	t.Cleanup(ro.Close)
-	roHub, err := attachReadOnly(ctx, hubURL, db.HubSet)
+	roHub, err := db.AttachReadOnly(ctx, hubURL, db.HubSet)
 	mustDo(t, err)
 	t.Cleanup(roHub.Close)
 	if err := ro.PutSetting(ctx, "north-star-write-probe", 1); !refusedAsReadOnly(err) {
@@ -471,7 +471,8 @@ func TestNorthStarOpensOnlyADailyReport(t *testing.T) {
 	if got := s.runFacts(ctx, reminder, now); got != "" {
 		t.Fatalf("a daily reminder in a leader conversation got the north star:\n%s", got)
 	}
-	out, err := s.runTool(ctx, "pc", "dot-chat", "schedule_routine", json.RawMessage(`{"title":"Dot daily report","prompt":"Write today's report.","time":"18:00","report":true}`))
+	attestScheduleOwner(t, s, "pc", "dot-chat")
+	out, err := s.runTool(ctx, "pc", "dot-chat", "schedule_routine", json.RawMessage(`{"title":"Dot daily report","prompt":"Write today's report.","time":"18:00","report":true,"user_requested":true}`))
 	mustDo(t, err)
 	var report Task
 	for _, x := range s.tasksView(ctx, nil) {
@@ -482,7 +483,7 @@ func TestNorthStarOpensOnlyADailyReport(t *testing.T) {
 	if !report.Report {
 		t.Fatalf("schedule_routine report:true did not mark it (%s): %+v", out, report)
 	}
-	if _, err := s.runTool(ctx, "pc", "dot-chat", "schedule_routine", json.RawMessage(`{"id":"`+report.ID+`","time":"18:30"}`)); err != nil {
+	if _, err := s.runTool(ctx, "pc", "dot-chat", "schedule_routine", json.RawMessage(`{"id":"`+report.ID+`","time":"18:30","user_requested":true}`)); err != nil {
 		t.Fatal(err)
 	}
 	if kept, _ := s.taskView(ctx, report.ID); !kept.Report {

@@ -116,9 +116,20 @@ func (n *Node) putAgentState(ctx context.Context, launch host.Launcher, id strin
 			}
 		}
 	}
+	if host.ParsePane(state.Pane).Kind == host.Herdr {
+		if adoptedPane(ctx) == nil {
+			state.PersonaTab = true
+		} else if prev, ok := n.state.get(id); ok && prev.PersonaTab && prev.Pane == state.Pane {
+			state.PersonaTab = true
+		} else {
+			state.PersonaTab = false
+		}
+	}
 	if h, ok := launch.(*orcaHost); ok {
 		state.OrcaTerminal = h.claimTerminalOwner(state.Pane, id)
+		state.OrcaBackendWorkspace = backendLaunchFrom(ctx) != nil
 	}
+	keepClearMetadata(ctx, &state)
 	n.state.put(id, state)
 }
 
@@ -202,7 +213,7 @@ func (n *Node) reopenWorktreeTab(ctx context.Context, h *herdrHost, staleID, cwd
 			return created, err
 		}
 	}
-	c, err := target.c.WorkspaceCreate(ctx, cwd, filepath.Base(cwd), startShellEnvFor(n.dir)...)
+	c, err := target.c.WorkspaceCreate(ctx, cwd, filepath.Base(cwd), startShellEnvAt(ctx, n.dir, cwd)...)
 	if err != nil {
 		return nil, err
 	}

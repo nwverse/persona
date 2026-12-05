@@ -98,7 +98,7 @@ func TestProviderTestUsesDraftModelAndEffortWithoutSaving(t *testing.T) {
 		{"chat", "draft-model", "max", "reasoning_effort", "max"},
 		{"chat", "draft-model", "off", "reasoning_effort", "none"},
 		{"messages", "draft-model", "high", "output_config", map[string]any{"effort": "high"}},
-		{"messages", "draft-model", "off", "thinking", map[string]any{"type": "disabled"}},
+		{"messages", "claude-haiku-5-5", "off", "thinking", map[string]any{"type": "disabled"}},
 		{"messages", "claude-sonnet-5-5", "off", "thinking", map[string]any{"type": "between_tools"}},
 		{"messages", "claude-opus-5-5", "off", "output_config", map[string]any{"effort": "low"}},
 	} {

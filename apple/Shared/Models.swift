@@ -43,6 +43,8 @@ nonisolated struct Machine: Codable, Identifiable, Hashable, Sendable {
     var engineHosts: [String]? = nil
     /// The host for a start without an explicit workspace host when the machine has a host set.
     var engineDefault: String? = nil
+    /// Its own desktop over VNC (#18142); nil unless it is a Linux computer and the hub's screen-share module is on.
+    var desktop: MachineDesktop? = nil
     /// Operating it through Cua Driver; nil while the hub's plugin cua is off or it is not a Mac.
     var computer: MachineComputer? = nil
     /// Its ego lite for the assistant; nil while the hub's plugin ego is off or it is not a Mac.
@@ -73,7 +75,7 @@ nonisolated struct Machine: Codable, Identifiable, Hashable, Sendable {
     var manager: String? = nil
 
     enum CodingKeys: String, CodingKey {
-        case id, name, kind, icon, online, error, hostname, os, arch, home, system, engine, engines, computer, browser, iphone, clipboard, route, trust, manager
+        case id, name, kind, icon, online, error, hostname, os, arch, home, system, engine, engines, desktop, computer, browser, iphone, clipboard, route, trust, manager
         case engineHosts = "engine_hosts", engineDefault = "engine_default"
         case errorCode = "error_code"
         case sshHost = "ssh_host", herdrVersion = "herdr_version", claudeVersion = "claude_version", lastSeen = "last_seen"
@@ -150,6 +152,7 @@ extension Machine {
         engines = try c.decodeIfPresent([DetectedEngine].self, forKey: .engines) ?? []
         engineHosts = try? c.decodeIfPresent([String].self, forKey: .engineHosts)
         engineDefault = try? c.decodeIfPresent(String.self, forKey: .engineDefault)
+        desktop = try? c.decodeIfPresent(MachineDesktop.self, forKey: .desktop)
         computer = try? c.decodeIfPresent(MachineComputer.self, forKey: .computer)
         browser = try? c.decodeIfPresent(MachineBrowser.self, forKey: .browser)
         iphone = try? c.decodeIfPresent(MachineIPhone.self, forKey: .iphone)
@@ -451,6 +454,55 @@ nonisolated struct PhoneScreenWindow: Decodable, Hashable, Sendable, Identifiabl
 
 /// A Mac the assistant may operate through Cua Driver (the hub's plugin cua, docs/extensions/computer-use.md). `enabled`: the user
 /// turned it on for this machine; the rest is what its node found when last asked, and only for an enabled one.
+/// A Linux computer's own desktop over VNC (#18142, the hub's proto.Desktop): what its node read of the RFB handshake on
+/// its loopback, before any sign-in. `vnc` says a server greeted; whether a sign-in or the first frame works is only
+/// known once the live screen connects.
+nonisolated struct MachineDesktop: Codable, Hashable, Sendable {
+    var vnc = false
+    /// The loopback port it greeted on (configurable on the computer; 5900 by default and from a hub that sends none).
+    var port: Int? = nil
+    /// Its greeting ("RFB 003.008").
+    var version: String? = nil
+    /// The RFB security types it offered (1 None, 2 VNC Authentication, 19 VeNCrypt, 30 Apple Remote Desktop…).
+    var securityTypes: [Int] = []
+
+    enum CodingKeys: String, CodingKey {
+        case vnc, port, version
+        case securityTypes = "security_types"
+    }
+
+    init(vnc: Bool = false, port: Int? = nil, version: String? = nil, securityTypes: [Int] = []) {
+        self.vnc = vnc
+        self.port = port
+        self.version = version
+        self.securityTypes = securityTypes
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        vnc = (try? c.decodeIfPresent(Bool.self, forKey: .vnc)) ?? false
+        port = try? c.decodeIfPresent(Int.self, forKey: .port)
+        version = try? c.decodeIfPresent(String.self, forKey: .version)
+        securityTypes = (try? c.decodeIfPresent([Int].self, forKey: .securityTypes)) ?? []
+    }
+
+    /// The port the live screen's relay opens (…/ports/{port}/connect): the reported one when it is a port, else 5900.
+    var vncPort: Int {
+        guard let port, (1...65535).contains(port) else { return Self.defaultPort }
+        return port
+    }
+
+    static let defaultPort = 5900
+
+    /// The RFB security types the live screen's client signs in with (the screen-share module's RFBAuth.preferred;
+    /// RFBAuthTests keeps the two the same): None, VNC Authentication, VeNCrypt's Plain, Apple Remote Desktop.
+    static let signInTypes: Set<Int> = [1, 2, 19, 30]
+
+    /// The app can sign in to it: it offered one of signInTypes, or offered none the node read (a refusal, or a server
+    /// the handshake did not get that far with), which the live screen then explains itself.
+    var signsIn: Bool { securityTypes.isEmpty || securityTypes.contains(where: Self.signInTypes.contains) }
+}
+
 nonisolated struct MachineComputer: Codable, Hashable, Sendable {
     var enabled = false
     var installed = false
@@ -1301,6 +1353,9 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
     /// conversation at the top of its tree (`root_session_id`). The Agents list folds it under that session, as the Codex
     /// App and Android do (`Session.isSubtask`, `CodexTasks`). Nil from older nodes.
     var isSubagent: Bool? = nil
+    /// Introduced by an agent (Codex, Antigravity, Claude, or Persona manager) rather than opened directly by the user.
+    var agentIntroduced: Bool? = nil
+    nonisolated var isAgentIntroduced: Bool { agentIntroduced == true || isSubagent == true }
     var parentSessionID: String? = nil
     /// The parent's computer when `parent_session_id` lives on another computer (cross-machine A2A / dispatch subagent).
     var parentMachineID: String? = nil
@@ -1845,7 +1900,7 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
         case canFork = "can_fork"
         case sourceKind = "source_kind", sourceThreadID = "source_thread_id", sourceInstanceID = "source_instance_id",
              parentThreadID = "parent_thread_id", readOnlyReason = "read_only_reason"
-        case isSubagent = "is_subagent", parentSessionID = "parent_session_id", parentMachineID = "parent_machine_id", rootSessionID = "root_session_id"
+        case isSubagent = "is_subagent", agentIntroduced = "agent_introduced", parentSessionID = "parent_session_id", parentMachineID = "parent_machine_id", rootSessionID = "root_session_id"
         case askingParentSessionID = "asking_parent_session_id", foldedUnder = "folded_under", foldedUnderMachineID = "folded_under_machine_id", foldedAs = "folded_as"
         case a2aTaskID = "a2a_task_id", subagentOrigin = "subagent_origin"
         case children, startedAt = "started_at", foldedSide = "folded_side", parentAgentID = "parent_agent_id"
@@ -1893,6 +1948,7 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
         sourceInstanceID = try c.decodeIfPresent(String.self, forKey: .sourceInstanceID)
         parentThreadID = try c.decodeIfPresent(String.self, forKey: .parentThreadID)
         isSubagent = try c.decodeIfPresent(Bool.self, forKey: .isSubagent)
+        agentIntroduced = try c.decodeIfPresent(Bool.self, forKey: .agentIntroduced)
         parentSessionID = try c.decodeIfPresent(String.self, forKey: .parentSessionID)
         parentMachineID = Self.lenientText(c, .parentMachineID)
         rootSessionID = try c.decodeIfPresent(String.self, forKey: .rootSessionID)
@@ -2054,6 +2110,8 @@ nonisolated struct UndeliveredMessage: Codable, Hashable, Sendable, Identifiable
     var nextAt: Date? = nil
     var error: String? = nil
     var deleteOnly: Bool? = nil
+    /// True when waiting behind active conversation work (busy, compacting, or earlier queued messages).
+    var queued: Bool? = nil
     /// An Agent message held by its computer's manager. Its error is the complete status line.
     var computer: String? = nil
 
@@ -2067,11 +2125,12 @@ nonisolated struct UndeliveredMessage: Codable, Hashable, Sendable, Identifiable
 
     /// The hub's names (`proto.UndeliveredMessage`): one enum, #10775 (`delete_only`) and #10440 (`next_at`) each added one.
     private enum CodingKeys: String, CodingKey {
-        case id, text, images, at, state, attempts, error, computer
+        case id, text, images, at, state, attempts, error, queued, computer
         case nextAt = "next_at", deleteOnly = "delete_only"
     }
 
     var gaveUp: Bool { state == "failed" }
+    var isQueued: Bool { queued == true && !gaveUp }
     var canRetry: Bool { gaveUp && deleteOnly != true }
 
     /// The row's kept messages to draw: not one the transcript has (`landed`: its items' client_msg_ids) nor one this
@@ -3144,6 +3203,10 @@ nonisolated struct Item: Codable, Identifiable, Hashable, Sendable {
     var sourceFingerprint: String? = nil
     /// The model that wrote this assistant item, including tool work after the last words. Older hubs omit it.
     var model: String? = nil
+    /// The language an assistant reply is written in, "zh", "ja" or "en" (`text_lang`, #21695): set by the hub, nil when
+    /// it can't tell and from older hubs. A reply already in the interface language gets no Translate button
+    /// (`ReplyLanguage.offersTranslation`).
+    var textLang: String? = nil
     /// kind == .toolResult: out-of-band declarative UI views (maps, routes, search pins) drawn in the chat, never shown to models.
     var toolViews: [ExtensionView]? = nil
     /// Display-only BotMux metadata; text remains the original transcript.
@@ -3160,7 +3223,7 @@ nonisolated struct Item: Codable, Identifiable, Hashable, Sendable {
     enum CodingKeys: String, CodingKey {
         case id, seq, ts, role, kind, text, image, queued, from, wake, fold, task, compact, injected, source, outcome, usage, model, botmux
         case modelRefusal = "model_refusal", narration, codexHeartbeatQuiet = "codex_heartbeat_quiet"
-        case sourceFingerprint = "source_fingerprint"
+        case sourceFingerprint = "source_fingerprint", textLang = "text_lang"
         case toolUseID = "tool_use_id", toolName = "tool_name", toolInput = "tool_input", isError = "is_error", fullSize = "full_size",
              clientMsgID = "client_msg_id", supervisionUser = "supervision_user"
         case toolViews = "tool_views"
@@ -3337,6 +3400,9 @@ nonisolated struct Interaction: Codable, Identifiable, Hashable, Sendable {
     var questions: [Question]?
     /// Whether this question's runtime can release its waiter without an answer (`cancel` on Resolution).
     var canCancel: Bool?
+    /// Whether the hub can accept an answer before it reaches the Agent (#18270).
+    var canQueueAnswer: Bool?
+    var answerDelivery: String?
     var plan: String?
     /// The permission mode a plan-mode start goes on in after approval (#3784). Older hubs and sessions omit it.
     var planThen: String?
@@ -3350,10 +3416,24 @@ nonisolated struct Interaction: Codable, Identifiable, Hashable, Sendable {
     /// The terminal asks for a password: typed into a password field, not kept anywhere.
     var secret: Bool?
     var fields: [InteractionField]?
-    /// Something to fill in before it can be allowed: every quick Allow (lists, menus, Siri, the watch) is off. The
-    /// password card counts even without its field, so no path allows it without a password, and so does an MCP form or
-    /// link, answered only on its card, and a hand-off card, approved on its card alone.
-    var requiresInput: Bool { !(fields ?? []).isEmpty || isSecretRun || isSecretHandoff || kind == .elicitation }
+    /// Candidate outbound sender identities offered on outbound message permission cards.
+    var senderOptions: [SenderOption]? = nil
+    /// Server-chosen default sender key; empty or disabled requires an explicit user pick (Non-Auto-Promotion).
+    var defaultSender: String? = nil
+    /// Editable outbound message body offered on editable permission cards.
+    var editableText: String? = nil
+    /// True when the card offers explicit outbound sender identities to pick from.
+    var hasSenderOptions: Bool { !(senderOptions ?? []).isEmpty }
+    /// True when the card carries an editable outbound message body.
+    var hasEditableText: Bool { editableText != nil }
+    /// True when the permission card needs interactive review in the full form (sender choice and/or inline editing).
+    var requiresInteractiveApproval: Bool { kind == .permission && (hasSenderOptions || hasEditableText) }
+    /// Form fields or password-run inputs that route to `PermissionInputForm`.
+    var requiresFieldInput: Bool { !(fields ?? []).isEmpty || isSecretRun }
+    /// Something to fill in or confirm before it can be allowed: every quick Allow (lists, menus, Siri, notifications,
+    /// Live Activity, urgent call, and the watch) is off. The password card counts even without its field, so no path
+    /// allows it without a password, and so do MCP forms/links, hand-off cards, and interactive outbound approval cards.
+    var requiresInput: Bool { requiresFieldInput || isSecretHandoff || kind == .elicitation || requiresInteractiveApproval }
     /// Who asks when it is not Claude Code: "codex" / "traex" (a card read off a Codex TUI, docs/integrations/codex.md「Questions and approvals」).
     var agent: String?
     /// Why the agent asks for this permission, in its words.
@@ -3407,7 +3487,7 @@ nonisolated struct Interaction: Codable, Identifiable, Hashable, Sendable {
     var delegate: Delegate?
     /// A standing rule the hub suggests on a question a supervisor passed up (#4929, #5802); the card comes again
     /// without it once it was answered. Absent on every other card and from a hub before it.
-    var suggestion: RuleSuggestion?
+    var suggestion: TodoDecisionRuleSuggestion?
     /// The manager that reported it (docs/protocol/protocol.md "Per-manager routing"). Once it is no longer pending
     /// the hub routes by the manager a request names, so Change Answer names this one.
     var manager: String?
@@ -3501,6 +3581,7 @@ nonisolated struct Interaction: Codable, Identifiable, Hashable, Sendable {
         case id, kind, questions, plan, summary, format, screen, cwd, dialog, secret, fields, agent, reason, delegating, delegate, manager
         case mirrorOf = "mirror_of"
         case suggestion, canCancel = "can_cancel"
+        case canQueueAnswer = "can_queue_answer", answerDelivery = "answer_delivery"
         case planThen = "plan_then"
         case machineID = "machine_id", sessionID = "session_id", sessionTitle = "session_title", taskTitle = "task_title",
              createdAt = "created_at", expiresAt = "expires_at", toolName = "tool_name", toolUseID = "tool_use_id",
@@ -3511,7 +3592,8 @@ nonisolated struct Interaction: Codable, Identifiable, Hashable, Sendable {
              foldedUnderMachineIDText = "folded_under_machine_id", foldedAsText = "folded_as",
              foldedSideText = "folded_side", approvalBatchID = "approval_batch_id", approvalItemID = "approval_item_id",
              ownerProposal = "owner_proposal", noExpiry = "no_expiry", ownerApprovalPhrases = "owner_approval_phrases",
-             noHandBack = "no_hand_back"
+             noHandBack = "no_hand_back", senderOptions = "sender_options", defaultSender = "default_sender",
+             editableText = "editable_text"
     }
 }
 
@@ -3535,6 +3617,8 @@ nonisolated extension Interaction {
         toolUseID = try c.decodeIfPresent(String.self, forKey: .toolUseID)
         questions = try c.decodeIfPresent([Question].self, forKey: .questions)
         canCancel = try c.decodeIfPresent(Bool.self, forKey: .canCancel)
+        canQueueAnswer = try c.decodeIfPresent(Bool.self, forKey: .canQueueAnswer)
+        answerDelivery = try c.decodeIfPresent(String.self, forKey: .answerDelivery)
         plan = try c.decodeIfPresent(String.self, forKey: .plan)
         planThen = try c.decodeIfPresent(String.self, forKey: .planThen)
         toolInput = try c.decodeIfPresent(JSONValue.self, forKey: .toolInput)
@@ -3555,7 +3639,8 @@ nonisolated extension Interaction {
         mutedFlag = try c.decodeIfPresent(Bool.self, forKey: .mutedFlag)
         delegating = try c.decodeIfPresent(Bool.self, forKey: .delegating)
         delegate = try c.decodeIfPresent(Delegate.self, forKey: .delegate)
-        suggestion = try c.decodeIfPresent(RuleSuggestion.self, forKey: .suggestion)
+        // One in a shape this build does not know never takes the card with it (`TodoDecisionRuleSuggestion`).
+        suggestion = (try? c.decodeIfPresent(TodoDecisionRuleSuggestion.self, forKey: .suggestion)) ?? nil
         manager = try c.decodeIfPresent(String.self, forKey: .manager)
         mirrorOf = try c.decodeIfPresent(String.self, forKey: .mirrorOf)
         elicitation = try c.decodeIfPresent(ElicitationRequest.self, forKey: .elicitation)
@@ -3573,6 +3658,9 @@ nonisolated extension Interaction {
         noExpiry = try c.decodeIfPresent(Bool.self, forKey: .noExpiry)
         ownerApprovalPhrases = try c.decodeIfPresent([String].self, forKey: .ownerApprovalPhrases)
         noHandBack = try c.decodeIfPresent(Bool.self, forKey: .noHandBack)
+        senderOptions = try c.decodeIfPresent([SenderOption].self, forKey: .senderOptions)
+        defaultSender = try c.decodeIfPresent(String.self, forKey: .defaultSender)
+        editableText = try c.decodeIfPresent(String.self, forKey: .editableText)
     }
 
     // Explicit rather than synthesized so created_at uses the occurrence box's exact RFC3339 text.
@@ -3591,6 +3679,8 @@ nonisolated extension Interaction {
         try c.encodeIfPresent(toolUseID, forKey: .toolUseID)
         try c.encodeIfPresent(questions, forKey: .questions)
         try c.encodeIfPresent(canCancel, forKey: .canCancel)
+        try c.encodeIfPresent(canQueueAnswer, forKey: .canQueueAnswer)
+        try c.encodeIfPresent(answerDelivery, forKey: .answerDelivery)
         try c.encodeIfPresent(plan, forKey: .plan)
         try c.encodeIfPresent(planThen, forKey: .planThen)
         try c.encodeIfPresent(toolInput, forKey: .toolInput)
@@ -3629,6 +3719,36 @@ nonisolated extension Interaction {
         try c.encodeIfPresent(noExpiry, forKey: .noExpiry)
         try c.encodeIfPresent(ownerApprovalPhrases, forKey: .ownerApprovalPhrases)
         try c.encodeIfPresent(noHandBack, forKey: .noHandBack)
+        try c.encodeIfPresent(senderOptions, forKey: .senderOptions)
+        try c.encodeIfPresent(defaultSender, forKey: .defaultSender)
+        try c.encodeIfPresent(editableText, forKey: .editableText)
+    }
+}
+
+/// One outbound sender identity offered by the hub on a permission card, inbox reply/suggestion, or messaging thread
+/// (`proto.SenderOption`, `GET /api/v1/inbox/{id}/senders`, `GET /api/v1/messaging/{source}/conversations/{id}/senders`).
+nonisolated struct SenderOption: Codable, Hashable, Sendable, Identifiable {
+    var key: String
+    var label: String
+    var detail: String? = nil
+    var connector: String
+    /// `"bot"` or `"user"`.
+    var identity: String
+    /// `"group"`, `"owner_dm"`, `"bot_dm"`, or `"unknown"`.
+    var chatScope: String? = nil
+    var disabled: Bool? = nil
+    var unavailableReason: String? = nil
+    var hint: String? = nil
+
+    var id: String { key }
+    var isDisabled: Bool { disabled == true || key.isEmpty }
+    var isAvailable: Bool { !isDisabled }
+    var isUserIdentity: Bool { identity == "user" }
+
+    enum CodingKeys: String, CodingKey {
+        case key, label, detail, connector, identity, disabled, hint
+        case chatScope = "chat_scope"
+        case unavailableReason = "unavailable_reason"
     }
 }
 
@@ -3706,16 +3826,73 @@ nonisolated struct Resolution: Codable, Sendable, Equatable {
     /// An MCP form or link (`Elicitation.resolution`): accept, decline or cancel, and with a form's accept what was filled in.
     var action: String?
     var content: [String: JSONValue]?
+    /// Chosen outbound sender key when `allow == true` on a `sender_options` card; never encoded on deny or Always.
+    var selectedSender: String? = nil
+    /// Edited outbound message body when `allow == true` and modified on an `editable_text` card; never encoded on deny or Always.
+    var editedText: String? = nil
     /// Runtime-only exact proposal reply. Excluded from CodingKeys so it can never become an ordinary resolution field.
     var ownerApprovalPhrase: String? = nil
 
     enum CodingKeys: String, CodingKey {
         case answers, approve, mode, feedback, allow, always, message, keys, text, dismiss, cancel, option, options, values, reason, action, content
         case preKeys = "pre_keys", answeredBy = "answered_by"
+        case selectedSender = "selected_sender", editedText = "edited_text"
     }
 
     static let dismissed = Resolution(dismiss: true)
     static let cancelled = Resolution(cancel: true)
+
+    static func permissionAllow(always: Bool = false, selectedSender: String? = nil, editedText: String? = nil) -> Resolution {
+        let sender = (!always ? selectedSender?.trimmingCharacters(in: .whitespacesAndNewlines) : nil)
+        let edited = (!always ? editedText : nil)
+        let validEdited = edited.flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }
+        return Resolution(
+            allow: true,
+            always: always ? true : nil,
+            selectedSender: sender?.isEmpty == false ? sender : nil,
+            editedText: validEdited
+        )
+    }
+
+    static func permissionDeny(message: String? = nil) -> Resolution {
+        let trimmed = message?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return Resolution(allow: false, message: trimmed?.isEmpty == false ? trimmed : nil)
+    }
+}
+
+nonisolated extension Resolution {
+    /// Enforces wire protocol invariants on outbound permission fields: `selected_sender` and `edited_text` are encoded
+    /// only for a plain allow (`allow == true`, `always != true`), and never on deny, dismiss, cancel, or Always.
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encodeIfPresent(answers, forKey: .answers)
+        try c.encodeIfPresent(approve, forKey: .approve)
+        try c.encodeIfPresent(mode, forKey: .mode)
+        try c.encodeIfPresent(feedback, forKey: .feedback)
+        try c.encodeIfPresent(allow, forKey: .allow)
+        try c.encodeIfPresent(always, forKey: .always)
+        try c.encodeIfPresent(message, forKey: .message)
+        try c.encodeIfPresent(keys, forKey: .keys)
+        try c.encodeIfPresent(text, forKey: .text)
+        try c.encodeIfPresent(dismiss, forKey: .dismiss)
+        try c.encodeIfPresent(cancel, forKey: .cancel)
+        try c.encodeIfPresent(preKeys, forKey: .preKeys)
+        try c.encodeIfPresent(option, forKey: .option)
+        try c.encodeIfPresent(options, forKey: .options)
+        try c.encodeIfPresent(values, forKey: .values)
+        try c.encodeIfPresent(answeredBy, forKey: .answeredBy)
+        try c.encodeIfPresent(reason, forKey: .reason)
+        try c.encodeIfPresent(action, forKey: .action)
+        try c.encodeIfPresent(content, forKey: .content)
+        if allow == true, always != true, dismiss != true, cancel != true {
+            if let sender = selectedSender?.trimmingCharacters(in: .whitespacesAndNewlines), !sender.isEmpty {
+                try c.encode(sender, forKey: .selectedSender)
+            }
+            if let edited = editedText, !edited.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                try c.encode(edited, forKey: .editedText)
+            }
+        }
+    }
 }
 
 /// One device's push settings, kept by the hub per device (Settings › Notifications). The timings come back from the hub's

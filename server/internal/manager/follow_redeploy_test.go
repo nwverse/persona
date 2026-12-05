@@ -75,6 +75,10 @@ func TestCoLocatedManagerFollowsOnlyConfirmedHubExecutable(t *testing.T) {
 	if !watch.prepareExitForNew(t.Context()) {
 		t.Fatal("manager refused to follow the confirmed replacement")
 	}
+	watch.setPreferPackage(func() bool { return true })
+	if watch.prepareExitForNew(t.Context()) {
+		t.Fatal("installed replacement bypassed the standalone Manager's controlled package cutover")
+	}
 }
 
 func TestShouldWatchBinary(t *testing.T) {

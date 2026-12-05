@@ -1,14 +1,14 @@
 // Settings › Weekly review (docs/assistant/weekly-review.md "Settings"): whether Persona prepares a review on its own
 // each week and when, what it may read, Review my week, and the past reviews. Off by default; every change is the whole
 // settings object, saved at once (the hub answers the settings now in force).
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { ModuleSettingsProps } from "../../core/module-host";
 import { formatLocale, t } from "../../i18n";
-import { errorText } from "../../lib/api";
+import { credentialOwner, errorText } from "../../lib/api";
 import { navigate } from "../../lib/router";
 import { Button, Loading, Pill, toast } from "../../ui/atoms";
 import { Group, Row, RowFailed, settingsInputClass, Switch } from "../../views/settings/SettingsParts";
-import type { WeeklyReviewSettings, WeeklyReviewSummary } from "../../lib/weekly-review-wire";
+import { WEEKLY_REVIEW_CALL_MODES, type WeeklyReviewCallMode, type WeeklyReviewSettings, type WeeklyReviewSummary } from "../../lib/weekly-review-wire";
 import { getReviewSettings, listReviews, putReviewSettings, reviewPath, startReview } from "./api";
 
 /** Monday first, as the hub numbers them (1 Monday … 7 Sunday). */
@@ -19,23 +19,41 @@ export function ReviewSettings(_: ModuleSettingsProps) {
   const [failed, setFailed] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [round, setRound] = useState(0);
+  const alive = useRef(true);
+  const savingRef = useRef(false);
+  useEffect(() => {
+    alive.current = true;
+    return () => { alive.current = false; };
+  }, []);
   useEffect(() => {
     let live = true;
-    getReviewSettings().then((v) => { if (live) setValue(v); }, (e: unknown) => { if (live) setFailed(errorText(e)); });
+    const owner = credentialOwner();
+    getReviewSettings().then(
+      (v) => { if (live && credentialOwner() === owner) setValue(v); },
+      (e: unknown) => { if (live && credentialOwner() === owner) setFailed(errorText(e)); },
+    );
     return () => { live = false; };
   }, [round]);
 
   const save = async (next: WeeklyReviewSettings) => {
+    if (savingRef.current) return;
     const before = value;
+    const owner = credentialOwner();
+    const current = () => alive.current && credentialOwner() === owner;
+    savingRef.current = true;
     setValue(next); // shown at once; put back if the hub refuses it
     setBusy(true);
     try {
-      setValue(await putReviewSettings(next));
+      const saved = await putReviewSettings(next);
+      if (current()) setValue(saved);
     } catch (e) {
-      setValue(before);
-      toast(t("weekly-review.save_failed", { error: errorText(e) }), "error");
+      if (current()) {
+        setValue(before);
+        toast(t("weekly-review.save_failed", { error: errorText(e) }), "error");
+      }
     } finally {
-      setBusy(false);
+      savingRef.current = false;
+      if (alive.current) setBusy(false);
     }
   };
 
@@ -85,6 +103,19 @@ export function ReviewSettings(_: ModuleSettingsProps) {
               <Switch on={value.sources.knowledge} disabled={busy} label={t("weekly-review.source_knowledge")} onChange={(on) => void save({ ...value, sources: { ...value.sources, knowledge: on } })} />
             </Row>
           </Group>
+          {/* the meeting's call (#19127): only where the hub's settings carry a mode this app knows, since a module from
+              before refuses a PUT with a field it does not know, and a newer mode would read as one it is not */}
+          {value.call !== undefined && WEEKLY_REVIEW_CALL_MODES.includes(value.call) && (
+            <Group title={t("weekly-review.call_group")} footer={t("weekly-review.call_hint")}>
+              <Row label={t("weekly-review.call_label")}>
+                <select className={settingsInputClass} value={value.call} disabled={busy} aria-label={t("weekly-review.call_label")} data-testid="weekly-review-call-mode"
+                  onChange={(e) => void save({ ...value, call: e.target.value as WeeklyReviewCallMode })}>
+                  <option value="ring">{t("weekly-review.call_ring")}</option>
+                  <option value="notify">{t("weekly-review.call_notify")}</option>
+                </select>
+              </Row>
+            </Group>
+          )}
         </>
       )}
       <PastReviews />
@@ -98,20 +129,35 @@ function PastReviews() {
   const [failed, setFailed] = useState<string | null>(null);
   const [round, setRound] = useState(0);
   const [starting, setStarting] = useState(false);
+  const alive = useRef(true);
+  const startingRef = useRef(false);
+  useEffect(() => {
+    alive.current = true;
+    return () => { alive.current = false; };
+  }, []);
   useEffect(() => {
     let live = true;
-    listReviews().then((v) => { if (live) setList(v.reviews ?? []); }, (e: unknown) => { if (live) setFailed(errorText(e)); });
+    const owner = credentialOwner();
+    listReviews().then(
+      (v) => { if (live && credentialOwner() === owner) setList(v.reviews ?? []); },
+      (e: unknown) => { if (live && credentialOwner() === owner) setFailed(errorText(e)); },
+    );
     return () => { live = false; };
   }, [round]);
   const start = async () => {
+    if (startingRef.current) return;
+    const owner = credentialOwner();
+    const current = () => alive.current && credentialOwner() === owner;
+    startingRef.current = true;
     setStarting(true);
     try {
       const r = await startReview();
-      navigate(reviewPath(r.id));
+      if (current()) navigate(reviewPath(r.id));
     } catch (e) {
-      toast(t("weekly-review.start_failed", { error: errorText(e) }), "error");
+      if (current()) toast(t("weekly-review.start_failed", { error: errorText(e) }), "error");
     } finally {
-      setStarting(false);
+      startingRef.current = false;
+      if (alive.current) setStarting(false);
     }
   };
   return (

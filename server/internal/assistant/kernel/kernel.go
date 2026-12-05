@@ -72,6 +72,7 @@ func served(info modapi.Info) error {
 // Kernel is the loaded modules and what they added.
 type Kernel struct {
 	loaded     []modapi.Info
+	optIn      []string          // ids of valid built-in modules handed to NewWithOptions with "default": "off"
 	skipped    map[string]string // id → why it is not loaded
 	settings   map[string]modapi.Setting
 	facts      *modapi.ScheduleFacts
@@ -82,6 +83,7 @@ type Kernel struct {
 	jobs       map[string]modapi.BackgroundJob
 	jobOrder   []string
 	check      func(routes, tools []string) error
+	ports      modapi.Ports
 }
 
 // LoadOptions are the host's load-time rules beyond the module contract.
@@ -111,7 +113,7 @@ func NewWithOptions(mods []modapi.Module, o LoadOptions) *Kernel {
 	if logf == nil {
 		logf = func(string, ...any) {}
 	}
-	k := &Kernel{skipped: map[string]string{}, settings: map[string]modapi.Setting{}, routes: map[string]http.HandlerFunc{}, tools: map[string]modapi.MCPTool{}, jobs: map[string]modapi.BackgroundJob{}, check: o.Check}
+	k := &Kernel{skipped: map[string]string{}, settings: map[string]modapi.Setting{}, routes: map[string]http.HandlerFunc{}, tools: map[string]modapi.MCPTool{}, jobs: map[string]modapi.BackgroundJob{}, check: o.Check, ports: o.Ports}
 	skip := func(id, why string) {
 		k.skipped[id] = why
 		if why != "switched off" {
@@ -138,10 +140,16 @@ func NewWithOptions(mods []modapi.Module, o LoadOptions) *Kernel {
 			why = fmt.Sprintf("written for module API %d, this host serves %d", info.API, modapi.API)
 		case info.Origin != modapi.OriginBuiltin:
 			why = fmt.Sprintf("origin %q: only built-in modules load here", info.Origin)
-		case off != nil && off(info.ID):
-			why = "switched off"
+		case !info.Default.Valid():
+			why = fmt.Sprintf("default %q: must be %q or %q", info.Default, modapi.DefaultOn, modapi.DefaultOff)
 		}
 		seen[info.ID] = true
+		if why == "" && info.DefaultOff() {
+			k.optIn = append(k.optIn, info.ID)
+		}
+		if why == "" && off != nil && off(info.ID) {
+			why = "switched off"
+		}
 		if why == "" {
 			if err := served(info); err != nil {
 				why = err.Error()
@@ -260,6 +268,30 @@ func (k *Kernel) Modules() []modapi.Info {
 	return slices.Clone(k.loaded)
 }
 
+// MatchesSwitch compares the desired switch with the loaded set for this build.
+func (k *Kernel) MatchesSwitch(off []string) bool {
+	for _, m := range k.loaded {
+		if slices.Contains(off, m.ID) {
+			return false
+		}
+	}
+	for id := range k.skipped {
+		if !slices.Contains(off, id) {
+			return false
+		}
+	}
+	return true
+}
+
+// OptIn are the ids of the valid built-in modules handed to NewWithOptions whose manifest declares "default": "off",
+// in input order.
+func (k *Kernel) OptIn() []string {
+	if k == nil {
+		return nil
+	}
+	return slices.Clone(k.optIn)
+}
+
 // Skipped is why module id, compiled in, is not loaded ("" when it is loaded or not compiled in).
 func (k *Kernel) Skipped(id string) string {
 	if k == nil {
@@ -300,6 +332,16 @@ func (k *Kernel) HubRoute(pattern string) (http.HandlerFunc, bool) {
 	}
 	handler, ok := k.routes[pattern]
 	return handler, ok
+}
+
+// OwnerWordsProgress is the progress conversation over the queue of the owner's words the kernel hands its modules
+// (modapi.Ports.OwnerUtterances), for the core's own calls into it (the presence signal, the progress card's form);
+// modapi.NoOwnerWordsProgress without a queue, or without a kernel.
+func (k *Kernel) OwnerWordsProgress() modapi.OwnerWordsProgressPort {
+	if k == nil || k.ports.OwnerUtterances == nil {
+		return modapi.NoOwnerWordsProgress{}
+	}
+	return k.ports.OwnerUtterances.OwnerWordsProgress()
 }
 
 // MCPTools are the loaded modules' tools in registration order.
@@ -363,6 +405,7 @@ func (h *host) Prompts() modapi.PromptPort      { return h.ports.Prompts }
 func (h *host) WeeklyReview() modapi.WeeklyReviewPort {
 	return h.ports.WeeklyReview
 }
+func (h *host) OwnerUtterances() modapi.OwnerUtterancePort { return h.ports.OwnerUtterances }
 
 func (h *host) AddSetting(s modapi.Setting) error {
 	switch {

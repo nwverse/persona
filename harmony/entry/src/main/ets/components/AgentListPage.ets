@@ -1,4 +1,22 @@
 import { LengthMetrics, SegmentButtonV2ItemOptions } from '@kit.ArkUI';
+import { unifiedDataChannel, uniformTypeDescriptor } from '@kit.ArkData';
+import { KeyCode } from '@kit.InputKit';
+import { extractCrossPanePayloads, RawDropRecord } from '../core/DragDropPayload';
+import type { CrossPaneDropPayload } from '../core/DragDropPayload';
+import {
+  clearBatchItems,
+  computeBatchEligibility,
+  createBatchSelectionState,
+  enterBatchSelection,
+  exitBatchSelection,
+  isBatchItemSelected,
+  reconcileBatchSelection,
+  selectAllBatchItems,
+  toggleBatchItem
+} from '../core/BatchSelection';
+import type { BatchDomainItemMeta, BatchSelectionState } from '../core/BatchSelection';
+import { BatchSelectionBar } from './BatchSelectionBar';
+import type { BatchActionDescriptor } from './BatchSelectionBar';
 import { PhoneGroupingGlyph } from './PhoneGroupingGlyph';
 import { agentBrand, agentBrandColor } from '../design/AgentBrand';
 import { IconActions } from '../design/IconActions';
@@ -11,10 +29,22 @@ import { AgentFamilyLine, FamilyDisclosureButton } from './AgentFamilyLine';
 import { AgentDirectoryRowContent } from './AgentDirectoryRowContent';
 import { AgentNeedsYouMark } from './AgentNeedsYouMark';
 import { NeedsYouPulseDot, SessionWorkingDot } from './StatusMotionMarks';
+import { PersonaEmptyState } from './PersonaEmptyState';
+import { PersonaSkeleton } from './PersonaSkeleton';
 import { recommendedOptionTitle, interactionToolName } from '../models/InteractionDecision';
 import { agentPaneSource } from '../core/AgentListAdapter';
 import { herdrTabName } from '../core/SessionNaming';
-import { WorktreeChange } from '../models/WorktreeActions';
+import { fastTextHash } from '../core/StreamMarkdown';
+import { WorktreeChange, WorktreeActions } from '../models/WorktreeActions';
+import type { AgentWorktreeStatus } from '../core/AgentWorktree';
+import {
+  agentWorktreeEngineKind,
+  isWorktreeCleanupReady,
+  isWorktreeForcePromptCode,
+  worktreeCleanupLoss,
+  worktreeCleanupOffered,
+  worktreeErrorKey
+} from '../core/AgentWorktree';
 import { AgentRepositoryRows } from './AgentRepositoryRows';
 import { AgentTaskGrouping, agentTaskSectionsFor } from '../models/AgentTaskGrouping';
 import { AgentTaskSection } from '../models/AgentTaskSections';
@@ -39,9 +69,27 @@ import { MotionTokens } from '../core/MotionTokens';
 import { Haptics } from '../platform/Haptics';
 import { nativeLiveView } from '../platform/NativeLiveView';
 import { toastCenter } from '../models/ToastCenter';
-import { PersonaStatusPill } from '../design/NormalizedPrimitives';
+import { PersonaSectionLabel, PersonaSheetHeader, PersonaStatusPill } from '../design/NormalizedPrimitives';
 import { computePersonalAgentEntry, parsePersonalAgentSessionsPage, parsePersonalAgentSources, shouldShowPersonalAgentsHeading } from '../core/PersonalAgents';
 import { PersonalAgentsSheet } from './PersonalAgentsSheet';
+import { SideUnreadLine } from './SideSessionsViews';
+import {
+  NeedsYouTimeModel,
+  NeedsYouTimePart,
+  NeedsYouTimeStrings,
+  NeedsYouTimeTone,
+  formatNeedsYouTimeLine,
+  interactionNeedsYouTime,
+  sessionNeedsYouTime
+} from '../core/NeedsYouTime';
+import {
+  CloseSpaceTarget,
+  SpaceCloseAgent,
+  SpaceClosePreview,
+  buildCloseSpacePreviewRequest
+} from '../core/CloseSpace';
+import type { OccupiedTerminalOffer } from '../core/OccupiedTerminalClose';
+import { formatOccupiedTerminalConsequence } from '../core/OccupiedTerminalClose';
 
 const QUICK_FILTERS: string[] = ['all', 'needsYou', 'unread', 'working', 'backgroundWaiting', 'feishu', 'terminal'];
 const QUICK_LABELS: Record<string,string> = { 'all':'all', 'needsYou':'needs_you', 'unread':'agent_group_done', 'working':'working', 'backgroundWaiting':'agent_group_background', 'feishu':'agent_source_lark_group', 'terminal':'terminal' };
@@ -72,6 +120,7 @@ class AgentRowPresentation {
   @Trace sessionId: string = '';
   @Trace spaceName: string = '';
   @Trace herdrTabName: string = '';
+  @Trace waitTimeModel: NeedsYouTimeModel | undefined = undefined;
   @Trace recentContent: string = '';
   @Trace provider: string = '';
   @Trace brand: string = '';
@@ -171,7 +220,7 @@ struct AgentStateMark {
 
   build() {
     if (this.tone === 'background') {
-      SymbolGlyph(Symbols.waiting).fontSize(Tokens.stateMark).fontColor([Colors.working])
+      SymbolGlyph(Symbols.waiting).fontSize(String(Tokens.stateMark) + 'vp').fontColor([Colors.working])
         .width(Tokens.stateMark).height(Tokens.stateMark).backgroundColor(Colors.canvas).borderRadius(Tokens.stateMark / 2)
     } else {
       Circle().width(Tokens.stateMark).height(Tokens.stateMark).fill(this.fill())
@@ -195,15 +244,33 @@ export struct AgentListPage {
   @Local refreshing: boolean = false;
   @Local environment: NativeEnvironment = nativeEnvironment;
   @Event onOpen: (row: ResourceRow) => void = () => {};
+  @Event onOpenUnreadSide: (parentRow: ResourceRow, sideKey: string) => void = () => {};
   @Event onOpenTodo: (row: ResourceRow) => void = () => {};
   @Event onRepositoryOpen: (kind:string,key:string) => void = () => {};
   @Event onRepositoryChanged: (tree:ProjectWorktree,change:WorktreeChange) => void = () => {};
   @Event onSearchMode: (editing: boolean) => void = () => {};
+  @Event onOpenHubUpdate: () => void = () => {};
+  @Param dismissSearchRevision: number = 0;
+  @Param closeSpaceDismissRevision: number = 0;
+  @Param keyboardCommand: string = '';
+  @Param keyboardSeq: number = 0;
+  @Event onCloseSpaceOpenChange: (open: boolean) => void = () => {};
+  @Event onOpenTerminals: () => void = () => {};
+  @Event onDropPayloadOnAgent: (row: ResourceRow, payload: CrossPaneDropPayload) => void = () => {};
   @Event onVisible: (row: ResourceRow, ratio: number) => void = () => {};
   @Param workspace: AgentWorkspace = new AgentWorkspace();
   @Param projectCatalog: ProjectCatalog = new ProjectCatalog();
   @Param taskGrouping: AgentTaskGrouping = new AgentTaskGrouping();
   @Param externalSearchControls:boolean = false;
+  @Local private dropTargetAgentKey: string = '';
+  @Local private batchSelection: BatchSelectionState = createBatchSelectionState();
+  @Local private batchBusy: boolean = false;
+  @Local private pinnedReordering: boolean = false;
+  @Local private shiftHeld: boolean = false;
+  @Local private focusedRowIndex: number = -1;
+  private searchInputFocused: boolean = false;
+  private renameTitleInputFocused: boolean = false;
+  private renameTabInputFocused: boolean = false;
   private boundFamilies: Set<string> = new Set<string>();
   private familyGroups: Map<string, BoundAgentFamily[]> = new Map();
   @Local taskRowsByKey: Map<string,BoundAgentRow> = new Map();
@@ -219,6 +286,9 @@ export struct AgentListPage {
   @Local railBindings: BoundAgentRow[] = [];
   @Local mixedMachines: boolean = false;
   @Local listWidth:number=0;
+  @Local private quickViewportWidth: number = 0;
+  @Local private quickContentWidth: number = 0;
+  @Computed get isCompact(): boolean { return this.environment.isCompactSlab || Tokens.isCompactWidth(this.listWidth); }
   private narrowRow():boolean { return this.listWidth>0 && this.listWidth<252*Math.min(this.environment.fontScale,Tokens.interfaceScaleFor(15)); }
   @Param decisions: AgentDecisionQueue = new AgentDecisionQueue();
   private stopDecisionEvents: (()=>void) | undefined;
@@ -243,7 +313,6 @@ export struct AgentListPage {
   @Local private pressedChoiceKey: string = '';
   private searchField: SearchController = new SearchController();
   private quickScroller: Scroller = new Scroller();
-  private quickViewportWidth: number = 0;
   private agentScroller: Scroller = new Scroller();
   private pullY: number = -1;
   private pullX: number = 0;
@@ -270,6 +339,26 @@ export struct AgentListPage {
   @Local filterInset: number = 0;
   @Local personalAgentCount: number = 0;
   @Local personalAgentsSheetOpen: boolean = false;
+  @Local private needsTimeNow: number = Date.now();
+  private needsTickTimer: number = -1;
+  @Local private closeSpaceOpen: boolean = false;
+  @Local private closeSpaceTarget: CloseSpaceTarget | null = null;
+  @Local private closeSpacePreview: SpaceClosePreview | null = null;
+  @Local private closeSpaceLoading: boolean = false;
+  @Local private closeSpaceClosing: boolean = false;
+  @Local private closeSpaceError: string = '';
+  private closeSpaceEpoch: number = 0;
+  @Local private wtCleanupOpen: boolean = false;
+  @Local private wtCleanupRow: ResourceRow | undefined = undefined;
+  @Local private wtCleanupAction: 'close' | 'delete' = 'close';
+  @Local private wtCleanupStatus: AgentWorktreeStatus | undefined = undefined;
+  @Local private wtCleanupRemove: boolean = false;
+  @Local private wtCleanupDeleteBranch: boolean = false;
+  @Local private wtCleanupConfirmedLoss: boolean = false;
+  @Local private wtCleanupBusy: boolean = false;
+  @Local private wtCleanupError: string = '';
+  @Local private wtCleanupSessionEnded: boolean = false;
+  @Local private wtCleanupOccupiedOffer: OccupiedTerminalOffer | undefined = undefined;
   private personalAgentSerial: number = 0;
   private filterReady: boolean = false;
   private filterNodeId: string = 'agents.filters.' + util.generateRandomUUID();
@@ -289,8 +378,23 @@ export struct AgentListPage {
       if (['todo','assistant_feed'].includes(type) && ['todo','direction'].includes(this.workspace.groupingMode)) this.refreshGroupingSupport();
     });
     this.reloadDecisions(); this.syncRowBindings(); if (this.rail) this.syncRailBindings(); if (this.active) { this.activateWorkspace(); this.startClock(); }
-    this.refreshPersonalAgents().catch(() => undefined); }
-  aboutToDisappear(): void { this.listMoving = false; this.directoryPending = false; this.bindingsPending = false; this.stopClock(); if (!this.externalSearchControls) this.taskGrouping.clear(); this.stopDecisionEvents?.(); this.retireDecisions(); this.resetSearchReveal(); this.editorOpen = false; this.filterSheetOpen = false; this.personalAgentsSheetOpen = false; this.editingAdmission = undefined; this.workspace.revokeRowActions(); if (!this.retainWorkspace) this.workspace.hide(); }
+    this.refreshPersonalAgents().catch(() => undefined);
+    this.needsTimeNow = Date.now();
+    if (this.needsTickTimer === -1) {
+      this.needsTickTimer = setInterval(() => { this.needsTimeNow = Date.now(); }, 60000);
+    }
+  }
+  private setAgentInputFocus(kind: 'search' | 'rename_title' | 'rename_tab', focused: boolean): void {
+    const prev = kind === 'search' ? this.searchInputFocused : kind === 'rename_title' ? this.renameTitleInputFocused : this.renameTabInputFocused;
+    if (prev === focused) return;
+    if (kind === 'search') this.searchInputFocused = focused;
+    else if (kind === 'rename_title') this.renameTitleInputFocused = focused;
+    else this.renameTabInputFocused = focused;
+    if (focused) this.environment.enterTextInput();
+    else this.environment.leaveTextInput();
+  }
+
+  aboutToDisappear(): void { this.pinnedReordering = false; this.setAgentInputFocus('search', false); this.setAgentInputFocus('rename_title', false); this.setAgentInputFocus('rename_tab', false); this.shiftHeld = false; if (this.needsTickTimer !== -1) { clearInterval(this.needsTickTimer); this.needsTickTimer = -1; } this.listMoving = false; this.directoryPending = false; this.bindingsPending = false; this.stopClock(); if (!this.externalSearchControls) this.taskGrouping.clear(); this.stopDecisionEvents?.(); this.retireDecisions(); this.resetSearchReveal(); this.editorOpen = false; this.filterSheetOpen = false; this.personalAgentsSheetOpen = false; this.closeSpaceOpen = false; this.closeSpaceTarget = null; this.closeSpacePreview = null; this.closeSpaceEpoch++; this.editingAdmission = undefined; this.workspace.revokeRowActions(); if (!this.retainWorkspace) this.workspace.hide(); }
 
   private startClock(): void {
     this.clock = Date.now();
@@ -298,9 +402,9 @@ export struct AgentListPage {
   }
   private stopClock(): void { if (this.clockTimer !== -1) { clearInterval(this.clockTimer); this.clockTimer = -1; } }
 
-  @Monitor('active') visibleChanged(): void { if (!this.active) { this.listMoving=false; this.directoryPending=false; this.bindingsPending=false; } if (this.active) this.startClock(); else this.stopClock(); if (this.active) { this.reloadDecisions(); this.refreshPersonalAgents().catch(() => undefined); } else this.retireDecisions(); if (!this.active) { this.resetSearchReveal(); this.editorOpen = false; this.filterSheetOpen = false; this.personalAgentsSheetOpen = false; this.editingRow = undefined; this.editingAdmission = undefined; this.workspace.revokeRowActions(); if (!this.retainWorkspace) this.workspace.hide(); } else this.activateWorkspace(); }
+  @Monitor('active') visibleChanged(): void { if (!this.active) { this.pinnedReordering = false; this.listMoving=false; this.directoryPending=false; this.bindingsPending=false; } if (this.active) this.startClock(); else this.stopClock(); if (this.active) { this.reloadDecisions(); this.refreshPersonalAgents().catch(() => undefined); } else this.retireDecisions(); if (!this.active) { this.resetSearchReveal(); this.editorOpen = false; this.filterSheetOpen = false; this.personalAgentsSheetOpen = false; this.editingRow = undefined; this.editingAdmission = undefined; this.workspace.revokeRowActions(); if (!this.retainWorkspace) this.workspace.hide(); } else this.activateWorkspace(); }
   @Monitor('model.forgottenEpoch') forgottenChanged(): void { this.retireDecisions(); this.reloadDecisions(); this.workspace.forgetHub(this.model.forgottenProfile); if (this.editingRow?.group === this.model.forgottenProfile) { this.editorOpen = false; this.editingRow = undefined; this.editingAdmission = undefined; } }
-  @Monitor('model.profile') profileChanged(): void { this.taskGrouping.clear(); this.retireDecisions(); this.reloadDecisions(); this.resetSearchReveal(); this.editorOpen = false; this.personalAgentsSheetOpen = false; this.personalAgentCount = 0; this.editingAdmission = undefined; this.syncRowBindings(); if (!this.active) return; this.activateWorkspace(); this.refreshPersonalAgents().catch(() => undefined); }
+  @Monitor('model.profile') profileChanged(): void { this.pinnedReordering = false; this.taskGrouping.clear(); this.retireDecisions(); this.reloadDecisions(); this.resetSearchReveal(); this.editorOpen = false; this.personalAgentsSheetOpen = false; this.personalAgentCount = 0; this.editingAdmission = undefined; this.syncRowBindings(); if (!this.active) return; this.activateWorkspace(); this.refreshPersonalAgents().catch(() => undefined); }
   @Monitor('selectedRow') externalSelectionChanged(): void { this.workspace.selectExternal(this.selectedRow); }
   @Monitor('model.directorySessions', 'model.directoryReady') directoryChanged(): void { if (this.active && !this.listMoving) this.reloadDecisions(); }
   @Computed get machineRosterKey(): string {
@@ -343,6 +447,13 @@ export struct AgentListPage {
   }
   @Monitor('rail', 'groupBindings', 'workspace.unpinnedRows') railBindingsChanged(): void { this.syncRailBindings(); }
   @Monitor('readingDetail') detailChanged(): void { this.workspace.setReadingDetail(this.readingDetail); }
+  @Monitor('dismissSearchRevision') dismissSearchRequested(): void {
+    this.focusSearch = false;
+    this.searchField.stopEditing();
+    this.workspace.setSearch('');
+    this.searchOpen = false;
+    this.setSearchEditing(false);
+  }
 
   private syncRailBindings(): void {
     if (!this.rail) {
@@ -506,6 +617,9 @@ export struct AgentListPage {
       this.taskRowsByKey = mapped;
     } else if (this.taskRowsByKey?.size) this.taskRowsByKey = new Map();
     this.rowBindingOwner = this.model; this.rowBindingScope = scope;
+    if (this.batchSelection?.active) {
+      this.batchSelection = reconcileBatchSelection(this.batchSelection, this.visibleAgentIds());
+    }
   }
 
   private bindAgentRows(current: BoundAgentRow[], rows: BoundRow<ResourceRow>[], project: boolean): BoundAgentRow[] {
@@ -537,7 +651,8 @@ export struct AgentListPage {
         (known.includes('claude') ? 'claude' : '');
       presentation.provider = label || (presentation.brand === 'codex' ? 'Codex' : presentation.brand === 'claude' ? 'Claude' : agent);
       presentation.rawStatus = Wire.text(data, 'status');
-      presentation.brand = Wire.text(data, 'agent') || Wire.text(data, 'agent_type') || (Wire.text(data, 'source_kind').startsWith('codex') ? 'codex' : 'claude');
+      // The source kind wins over the agent field; only a record with no agent, label or source kind defaults to Claude.
+      if (!presentation.brand && !known && !sourceKind) presentation.brand = 'claude';
       presentation.updatedAt = Date.parse(Wire.text(data, 'updated_at'));
       presentation.worktree = Wire.text(data, 'worktree');
       presentation.repositoryRoot = Wire.text(data, 'repo_root');
@@ -546,6 +661,7 @@ export struct AgentListPage {
       presentation.sessionId = Wire.text(data, 'session_id');
       presentation.spaceName = Wire.text(data, 'space_name');
       presentation.herdrTabName = herdrTabName(data);
+      presentation.waitTimeModel = sessionNeedsYouTime(data);
     }
     const root = this.workspace.relations.root(row), kids = this.workspace.foldedChildren(row);
     presentation.rootTitle = root ? ((this.model.directoryOwnerFor(root)?.useHerdrTabName ?? this.model.useHerdrTabName) ? herdrTabName(root.data()) : '') || root.title || tr('agent_untitled') : '';
@@ -599,8 +715,8 @@ export struct AgentListPage {
   private toggleFamilyRow(row: ResourceRow): void { Haptics.tap(); this.workspace.toggleFamily(row); }
   private toggleIdle(id: string): void { Haptics.tap(); if (id === 'state/idle') this.workspace.toggleFold(id); else this.workspace.toggleIdleRows(id); }
   private foldAll(fold: boolean): void {
-    if (!this.workspace.canFoldAll(fold)) return;
-    Haptics.tap(); this.workspace.foldAll(fold); this.filterSheetOpen = false;
+    if (!this.workspace.canFoldAll(fold, this.taskSections)) return;
+    Haptics.tap(); this.workspace.foldAll(fold, this.taskSections); this.filterSheetOpen = false;
   }
 
   /** Interrupt from the row menu (iOS), no confirmation: the turn stops and the session waits for the next message. */
@@ -667,8 +783,9 @@ export struct AgentListPage {
   }
 
   private openRow(row: ResourceRow): void {
+    const resolved = this.workspace.resolveEngineHome(this.workspace.sideFoldHome(row));
     if (this.compactRoot) { this.searchField.stopEditing(); this.resetSearchReveal(); }
-    this.workspace.selectRow(row); this.onOpen(row);
+    this.workspace.selectRow(resolved); this.onOpen(resolved);
   }
 
   private openRename(row: ResourceRow): void {
@@ -687,24 +804,473 @@ export struct AgentListPage {
 
   private confirmClose(row: ResourceRow): void {
     if (!this.workspace.canClose(row) || this.workspace.busy) return;
-    const scope = this.model.scope(), generation = this.model.connectionGeneration(), key = row.key(), admitted = this.workspace.actionTicket(row);
+    const data = row.data();
+    const wtPath = Wire.text(data, 'worktree') || row.path || Wire.text(data, 'cwd');
+    const machine = row.machine || Wire.text(data, 'machine_id');
+    const owner = this.model.directoryOwnerFor(row) || this.model;
+    if (this.wtCleanupOpen === false && wtPath && machine && owner.connected && !Wire.bool(data, 'assistant')) {
+      void this.beginSessionEndWithWorktreeCheck(row, 'close');
+      return;
+    }
+    const admitted = this.workspace.actionTicket(row), key = row.key();
     this.getUIContext().showAlertDialog({ title: tr('close'), message: row.title || row.id,
       primaryButton: { value: tr('cancel'), action: () => {} },
       secondaryButton: { value: tr('close'), action: () => {
-        if (!this.active || !admitted() || !this.model.owns(generation, scope) || row.key() !== key) return;
-        this.workspace.close(row).catch(() => undefined);
+        if (!this.active || !admitted() || row.key() !== key) return;
+        void this.executeQuickClose(row);
       } } });
+  }
+
+  private presentOccupiedCloseOffer(row: ResourceRow, offer: OccupiedTerminalOffer): void {
+    this.wtCleanupRow = row;
+    this.wtCleanupAction = 'close';
+    this.wtCleanupStatus = undefined;
+    this.wtCleanupRemove = false;
+    this.wtCleanupDeleteBranch = false;
+    this.wtCleanupConfirmedLoss = false;
+    this.wtCleanupOccupiedOffer = offer;
+    this.wtCleanupError = '';
+    this.wtCleanupBusy = false;
+    this.wtCleanupSessionEnded = false;
+    this.wtCleanupOpen = true;
+  }
+
+  private async executeQuickClose(row: ResourceRow): Promise<void> {
+    const done = await this.workspace.close(row);
+    if (done) return;
+    const offer = this.workspace.terminalCloseOfferFor(row);
+    if (offer) {
+      this.presentOccupiedCloseOffer(row, offer);
+      return;
+    }
+    const refusalMsg = this.workspace.lastCloseErrorMessage();
+    if (refusalMsg) {
+      toastCenter.error(trError(refusalMsg));
+    } else if (this.workspace.error) {
+      toastCenter.error(trError(this.workspace.error));
+    }
+  }
+
+  private occupiedConsequenceText(offer: OccupiedTerminalOffer): string {
+    return formatOccupiedTerminalConsequence(offer, {
+      agentNote: tr('occupied_close_consequence_agent'),
+      commandWithProgramTemplate: tr('occupied_close_consequence_command'),
+      commandUnnamedNote: tr('occupied_close_consequence_command_unnamed'),
+      shellNote: tr('occupied_close_consequence_shell')
+    });
   }
 
   private confirmDelete(row: ResourceRow): void {
     if (!this.workspace.canDelete(row) || this.workspace.busy) return;
-    const scope = this.model.scope(), generation = this.model.connectionGeneration(), key = row.key(), admitted = this.workspace.actionTicket(row);
+    const data = row.data();
+    const wtPath = Wire.text(data, 'worktree') || row.path || Wire.text(data, 'cwd');
+    const machine = row.machine || Wire.text(data, 'machine_id');
+    const owner = this.model.directoryOwnerFor(row) || this.model;
+    if (this.wtCleanupOpen === false && wtPath && machine && owner.connected && !Wire.bool(data, 'assistant')) {
+      void this.beginSessionEndWithWorktreeCheck(row, 'delete');
+      return;
+    }
+    const admitted = this.workspace.actionTicket(row), key = row.key();
     this.getUIContext().showAlertDialog({ title: tr('delete'), message: row.title || row.id,
       primaryButton: { value: tr('cancel'), action: () => {} },
       secondaryButton: { value: tr('delete'), action: () => {
-        if (!this.active || !admitted() || !this.model.owns(generation, scope) || row.key() !== key) return;
+        if (!this.active || !admitted() || row.key() !== key) return;
         this.workspace.delete(row).catch(() => undefined);
       } } });
+  }
+
+  private async beginSessionEndWithWorktreeCheck(row: ResourceRow, action: 'close' | 'delete'): Promise<void> {
+    const scope = this.model.scope(), generation = this.model.connectionGeneration(), key = row.key();
+    const admitted = this.workspace.actionTicket(row);
+    const data = row.data();
+    const wtPath = Wire.text(data, 'worktree') || row.path || Wire.text(data, 'cwd');
+    const machine = row.machine || Wire.text(data, 'machine_id');
+    const owner = this.model.directoryOwnerFor(row) || this.model;
+    if (wtPath && machine && owner.connected && !Wire.bool(data, 'assistant')) {
+      try {
+        const status = await WorktreeActions.queryAgentWorktreeStatus(owner, machine, wtPath, agentWorktreeEngineKind(data));
+        if (!this.active || !admitted() || !this.model.owns(generation, scope) || row.key() !== key) return;
+        const offered = worktreeCleanupOffered(status);
+        if (offered) {
+          this.wtCleanupRow = row;
+          this.wtCleanupAction = action;
+          this.wtCleanupStatus = offered;
+          this.wtCleanupRemove = false;
+          this.wtCleanupDeleteBranch = false;
+          this.wtCleanupConfirmedLoss = false;
+          this.wtCleanupError = '';
+          this.wtCleanupBusy = false;
+          this.wtCleanupSessionEnded = false;
+          this.wtCleanupOccupiedOffer = undefined;
+          this.wtCleanupOpen = true;
+          return;
+        }
+      } catch (_) { /* Fallback to standard close/delete prompt when status is unavailable */ }
+    }
+    if (!this.active || !admitted() || !this.model.owns(generation, scope) || row.key() !== key) return;
+    this.getUIContext().showAlertDialog({ title: tr(action), message: row.title || row.id,
+      primaryButton: { value: tr('cancel'), action: () => {} },
+      secondaryButton: { value: tr(action), action: () => {
+        if (!this.active || !admitted() || !this.model.owns(generation, scope) || row.key() !== key) return;
+        if (action === 'close') void this.executeQuickClose(row);
+        else this.workspace.delete(row).catch(() => undefined);
+      } } });
+  }
+
+  private async submitWorktreeCleanup(): Promise<void> {
+    const row = this.wtCleanupRow, status = this.wtCleanupStatus;
+    const activeOffer = this.wtCleanupOccupiedOffer;
+    if (!row || this.wtCleanupBusy || (!status && !activeOffer)) return;
+    const owner = this.model.directoryOwnerFor(row) || this.model;
+    const machine = row.machine || Wire.text(row.data(), 'machine_id');
+    const engineKind = agentWorktreeEngineKind(row.data());
+    const token = activeOffer ? activeOffer.closeToken : '';
+    this.wtCleanupBusy = true;
+    this.wtCleanupError = '';
+    try {
+      if (!this.wtCleanupSessionEnded) {
+        const done = this.wtCleanupAction === 'close'
+          ? await this.workspace.close(row, token)
+          : await this.workspace.delete(row);
+        if (!done) {
+          const nextOffer = this.wtCleanupAction === 'close' ? this.workspace.terminalCloseOfferFor(row) : undefined;
+          if (nextOffer) {
+            this.wtCleanupOccupiedOffer = nextOffer;
+            this.wtCleanupError = '';
+          } else {
+            this.wtCleanupOccupiedOffer = undefined;
+            const plainMsg = this.workspace.lastCloseErrorMessage();
+            this.wtCleanupError = plainMsg ? trError(plainMsg) : trError(this.workspace.error || 'failed');
+          }
+          return;
+        }
+        this.wtCleanupSessionEnded = true;
+      }
+      if (token || !status || !this.wtCleanupRemove) {
+        this.wtCleanupOccupiedOffer = undefined;
+        this.wtCleanupOpen = false;
+        return;
+      }
+      try {
+        const res = await WorktreeActions.removeAgentWorktree(
+          owner,
+          machine,
+          status.path,
+          engineKind,
+          this.wtCleanupDeleteBranch,
+          this.wtCleanupConfirmedLoss
+        );
+        this.wtCleanupOpen = false;
+        Haptics.success();
+        toastCenter.success(tr(res.branch_deleted ? 'worktree_removed_branch_toast' : 'worktree_removed_toast'));
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'failed';
+        if (isWorktreeForcePromptCode(msg)) {
+          this.getUIContext().showAlertDialog({
+            title: tr('worktree_force_title'),
+            message: tr(worktreeErrorKey(msg)),
+            primaryButton: { value: tr('cancel'), action: () => {} },
+            secondaryButton: {
+              value: tr('worktree_force_remove'),
+              action: () => { void this.forceRemoveWorktree(owner, machine, status.path, engineKind); }
+            }
+          });
+        } else {
+          this.wtCleanupError = tr(worktreeErrorKey(msg));
+        }
+      }
+    } finally {
+      this.wtCleanupBusy = false;
+    }
+  }
+
+  private async forceRemoveWorktree(owner: ClientModel, machine: string, path: string, kind: string): Promise<void> {
+    this.wtCleanupBusy = true;
+    try {
+      const res = await WorktreeActions.removeAgentWorktree(owner, machine, path, kind, this.wtCleanupDeleteBranch, true);
+      this.wtCleanupOpen = false;
+      Haptics.success();
+      toastCenter.success(tr(res.branch_deleted ? 'worktree_removed_branch_toast' : 'worktree_removed_toast'));
+    } catch (err) {
+      this.wtCleanupError = tr(worktreeErrorKey(err instanceof Error ? err.message : 'failed'));
+    } finally {
+      this.wtCleanupBusy = false;
+    }
+  }
+
+  @Builder worktreeCleanupSheetBuilder() {
+    Column({ space: 0 }) {
+      PersonaSheetHeader({
+        title: this.wtCleanupOccupiedOffer || !this.wtCleanupStatus ? tr(this.wtCleanupAction) : tr('worktree_cleanup_title'),
+        subtitle: this.wtCleanupRow ? (this.wtCleanupRow.title || this.wtCleanupRow.id) : '',
+        closeIdentity: 'agents.worktree_cleanup.close',
+        showDivider: true,
+        onClose: () => {
+          if (!this.wtCleanupBusy) {
+            this.wtCleanupOccupiedOffer = undefined;
+            this.wtCleanupOpen = false;
+          }
+        }
+      })
+      if (this.wtCleanupOccupiedOffer || this.wtCleanupStatus || this.wtCleanupError) {
+        Scroll() {
+          Column({ space: Tokens.spaceM }) {
+            if (this.wtCleanupOccupiedOffer) {
+              Text(this.wtCleanupOccupiedOffer.message || tr('occupied_close_plain_refusal'))
+                .fontSize(Tokens.typeSize('secondary', this.isCompact))
+                .minFontScale(Tokens.typeMinScale('secondary'))
+                .maxFontScale(Tokens.typeMaxScale('secondary'))
+                .fontWeight(FontWeight.Medium)
+                .fontColor(Colors.danger)
+                .width('100%')
+                .id('agents.close.occupied.error')
+              Text(this.occupiedConsequenceText(this.wtCleanupOccupiedOffer))
+                .fontSize(Tokens.typeSize('secondary', this.isCompact))
+                .minFontScale(Tokens.typeMinScale('secondary'))
+                .maxFontScale(Tokens.typeMaxScale('secondary'))
+                .fontColor(Colors.secondary)
+                .width('100%')
+                .id('agents.close.occupied.note')
+            } else {
+              if (this.wtCleanupStatus) {
+                Text(tr('worktree_cleanup_message')
+                  .replace('{branch}', this.wtCleanupStatus.branch || 'worktree')
+                  .replace('{path}', this.wtCleanupStatus.path))
+                  .fontSize(Tokens.typeSize('secondary', this.isCompact))
+                  .minFontScale(Tokens.typeMinScale('secondary'))
+                  .maxFontScale(Tokens.typeMaxScale('secondary'))
+                  .fontColor(Colors.ink)
+                  .width('100%')
+                Row({ space: Tokens.spaceM }) {
+                  Text(tr('worktree_remove'))
+                    .fontSize(Tokens.typeSize('bodyUi', this.isCompact))
+                    .minFontScale(Tokens.typeMinScale('bodyUi'))
+                    .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+                    .fontColor(Colors.ink)
+                    .layoutWeight(1)
+                  Toggle({ type: ToggleType.Switch, isOn: this.wtCleanupRemove })
+                    .selectedColor(Colors.positive)
+                    .onChange((v: boolean) => { this.wtCleanupRemove = v; })
+                    .id('agents.worktree_cleanup.remove')
+                }.width('100%').padding(Tokens.spaceM).backgroundColor(Colors.sheetCard).borderRadius(Tokens.radiusCard)
+
+                if (this.wtCleanupRemove) {
+                  Row({ space: Tokens.spaceM }) {
+                    Text(tr('worktree_delete_branch').replace('{branch}', this.wtCleanupStatus.branch || 'branch'))
+                      .fontSize(Tokens.typeSize('bodyUi', this.isCompact))
+                      .minFontScale(Tokens.typeMinScale('bodyUi'))
+                      .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+                      .fontColor(Colors.ink)
+                      .layoutWeight(1)
+                    Toggle({ type: ToggleType.Switch, isOn: this.wtCleanupDeleteBranch })
+                      .selectedColor(Colors.danger)
+                      .onChange((v: boolean) => { this.wtCleanupDeleteBranch = v; })
+                      .id('agents.worktree_cleanup.delete_branch')
+                  }.width('100%').padding(Tokens.spaceM).backgroundColor(Colors.sheetCard).borderRadius(Tokens.radiusCard)
+
+                  if (worktreeCleanupLoss(this.wtCleanupStatus, this.wtCleanupDeleteBranch).dirty > 0) {
+                    Text(tr('worktree_dirty_warning').replace('{count}', String(this.wtCleanupStatus.dirty)))
+                      .fontSize(Tokens.typeSize('caption', this.isCompact))
+                      .minFontScale(Tokens.typeMinScale('caption'))
+                      .maxFontScale(Tokens.typeMaxScale('caption'))
+                      .fontColor(Colors.danger)
+                      .width('100%')
+                  }
+                  if (worktreeCleanupLoss(this.wtCleanupStatus, this.wtCleanupDeleteBranch).unmerged > 0) {
+                    Text(tr('worktree_unmerged_warning')
+                      .replace('{count}', String(this.wtCleanupStatus.unmerged))
+                      .replace('{main}', this.wtCleanupStatus.main_branch || 'main'))
+                      .fontSize(Tokens.typeSize('caption', this.isCompact))
+                      .minFontScale(Tokens.typeMinScale('caption'))
+                      .maxFontScale(Tokens.typeMaxScale('caption'))
+                      .fontColor(Colors.danger)
+                      .width('100%')
+                  }
+                  if (worktreeCleanupLoss(this.wtCleanupStatus, this.wtCleanupDeleteBranch).dirty > 0 ||
+                    worktreeCleanupLoss(this.wtCleanupStatus, this.wtCleanupDeleteBranch).unmerged > 0) {
+                    Row({ space: Tokens.spaceM }) {
+                      Text(tr('worktree_confirm_loss'))
+                        .fontSize(Tokens.typeSize('secondary', this.isCompact))
+                        .minFontScale(Tokens.typeMinScale('secondary'))
+                        .maxFontScale(Tokens.typeMaxScale('secondary'))
+                        .fontColor(Colors.danger)
+                        .layoutWeight(1)
+                      Toggle({ type: ToggleType.Switch, isOn: this.wtCleanupConfirmedLoss })
+                        .selectedColor(Colors.danger)
+                        .onChange((v: boolean) => { this.wtCleanupConfirmedLoss = v; })
+                        .id('agents.worktree_cleanup.confirm_loss')
+                    }.width('100%').padding(Tokens.spaceM).backgroundColor(Colors.dangerWash).borderRadius(Tokens.radiusCard)
+                  }
+                }
+              }
+
+              if (this.wtCleanupError) {
+                Text(this.wtCleanupError)
+                  .fontSize(Tokens.typeSize('secondary', this.isCompact))
+                  .minFontScale(Tokens.typeMinScale('secondary'))
+                  .maxFontScale(Tokens.typeMaxScale('secondary'))
+                  .fontColor(Colors.danger)
+                  .width('100%')
+                  .id('agents.close.error')
+              }
+            }
+
+            Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center, space: { main: LengthMetrics.vp(Tokens.spaceS), cross: LengthMetrics.vp(Tokens.spaceS) } }) {
+              Button(tr('cancel')).attributeModifier(ButtonStyles.secondary)
+                .enabled(!this.wtCleanupBusy)
+                .onClick(() => {
+                  this.wtCleanupOccupiedOffer = undefined;
+                  this.wtCleanupOpen = false;
+                })
+              if (this.wtCleanupOccupiedOffer) {
+                Button(tr('occupied_close_anyway')).attributeModifier(ButtonStyles.primary)
+                  .backgroundColor(Colors.danger)
+                  .enabled(!this.wtCleanupBusy)
+                  .onClick(() => { void this.submitWorktreeCleanup(); })
+                  .id('agents.worktree_cleanup.confirm')
+              } else if (this.wtCleanupStatus) {
+                Button(tr(this.wtCleanupAction)).attributeModifier(ButtonStyles.primary)
+                  .enabled(!this.wtCleanupBusy && isWorktreeCleanupReady(
+                    this.wtCleanupStatus,
+                    { remove: this.wtCleanupRemove, deleteBranch: this.wtCleanupDeleteBranch, confirmed: this.wtCleanupConfirmedLoss }
+                  ))
+                  .onClick(() => { void this.submitWorktreeCleanup(); })
+                  .id('agents.worktree_cleanup.confirm')
+              }
+            }.width('100%')
+          }.width('100%').padding(Tokens.spaceL).alignItems(HorizontalAlign.Start)
+        }.layoutWeight(1).width('100%')
+      }
+    }.width('100%').height('100%').backgroundColor(Colors.sheetBackground)
+  }
+
+  private needsTimeStrings(): NeedsYouTimeStrings {
+    return {
+      justNow: tr('agent_time_just_now'),
+      minutesAgo: tr('needs_time_minutes_ago'),
+      hoursAgo: tr('needs_time_hours_ago'),
+      askedPrefix: tr('needs_time_asked'),
+      dueAt: tr('needs_time_due'),
+      leftUnderMin: tr('needs_time_left_under_min'),
+      leftSpan: tr('needs_time_left_span'),
+      justOverdue: tr('needs_time_just_overdue'),
+      overdueSpan: tr('needs_time_overdue_span'),
+      stillWaiting: tr('needs_time_still_waiting'),
+      unitMinutes: tr('needs_time_unit_minutes'),
+      unitHours: tr('needs_time_unit_hours'),
+      unitDays: tr('needs_time_unit_days')
+    };
+  }
+
+  private cardWaitLine(card: AgentDecisionCard, presentation: AgentRowPresentation): NeedsYouTimePart {
+    const model = interactionNeedsYouTime(Wire.parse(card.request.raw)) || presentation.waitTimeModel;
+    return formatNeedsYouTimeLine(model, this.needsTimeNow, this.needsTimeStrings());
+  }
+
+  private rowWaitLine(presentation: AgentRowPresentation): NeedsYouTimePart {
+    if (presentation.tone !== 'needs_you') {
+      const empty: NeedsYouTimePart = { text: '', tone: 'normal' };
+      return empty;
+    }
+    return formatNeedsYouTimeLine(presentation.waitTimeModel, this.needsTimeNow, this.needsTimeStrings());
+  }
+
+  private waitTint(tone: NeedsYouTimeTone): ResourceColor {
+    if (tone === 'overdue') return Colors.danger;
+    if (tone === 'soon') return Colors.working;
+    return Colors.secondary;
+  }
+
+  @Monitor('closeSpaceDismissRevision')
+  dismissCloseSpaceRequested(): void {
+    if (this.closeSpaceOpen && !this.closeSpaceClosing) {
+      this.closeSpaceOpen = false;
+      this.onCloseSpaceOpenChange(false);
+    }
+  }
+
+  private setCloseSpaceOpen(open: boolean): void {
+    this.closeSpaceOpen = open;
+    this.onCloseSpaceOpenChange(open);
+  }
+
+  private openCloseSpace(row: ResourceRow): void {
+    const target = this.workspace.closeSpaceTargetForRow(row);
+    if (!target) return;
+    this.closeSpaceTarget = target;
+    this.closeSpacePreview = null;
+    this.closeSpaceError = '';
+    this.closeSpaceLoading = true;
+    this.closeSpaceClosing = false;
+    this.setCloseSpaceOpen(true);
+    void this.loadCloseSpacePreview(target);
+  }
+
+  private async loadCloseSpacePreview(target: CloseSpaceTarget): Promise<void> {
+    const epoch = ++this.closeSpaceEpoch;
+    this.closeSpaceLoading = true;
+    this.closeSpaceError = '';
+    try {
+      const preview = await this.workspace.previewCloseSpace(target);
+      if (epoch !== this.closeSpaceEpoch || !this.closeSpaceOpen) return;
+      this.closeSpacePreview = preview;
+    } catch (error) {
+      if (epoch !== this.closeSpaceEpoch || !this.closeSpaceOpen) return;
+      this.closeSpaceError = error instanceof Error ? error.message : 'failed';
+    } finally {
+      if (epoch === this.closeSpaceEpoch) this.closeSpaceLoading = false;
+    }
+  }
+
+  private async confirmCloseSpaceAction(): Promise<void> {
+    const target = this.closeSpaceTarget;
+    const preview = this.closeSpacePreview;
+    if (!target || !preview || !preview.ready || !preview.token || this.closeSpaceClosing) return;
+    const epoch = ++this.closeSpaceEpoch;
+    this.closeSpaceClosing = true;
+    try {
+      const done = await this.workspace.confirmCloseSpace(target, preview.token);
+      if (epoch !== this.closeSpaceEpoch) return;
+      this.setCloseSpaceOpen(false);
+      this.closeSpaceTarget = null;
+      this.closeSpacePreview = null;
+      Haptics.success();
+      const message = tr('close_space_done');
+      if (done.undoToken) {
+        const undoTok = done.undoToken;
+        toastCenter.success(message, tr('undo'), () => {
+          void this.undoCloseSpaceAction(target, undoTok);
+        });
+      } else {
+        toastCenter.success(message);
+      }
+    } catch (error) {
+      if (epoch !== this.closeSpaceEpoch) return;
+      Haptics.error();
+      this.closeSpaceError = error instanceof Error ? error.message : 'failed';
+    } finally {
+      if (epoch === this.closeSpaceEpoch) this.closeSpaceClosing = false;
+    }
+  }
+
+  private async undoCloseSpaceAction(target: CloseSpaceTarget, undoToken: string): Promise<void> {
+    try {
+      const undone = await this.workspace.undoCloseSpace(target, undoToken);
+      if (undone.failed.length > 0) {
+        toastCenter.error(tr('close_space_undone_partly'));
+      } else {
+        toastCenter.success(tr('close_space_undone').replace('{count}', String(undone.restored.length)));
+      }
+    } catch (error) {
+      toastCenter.error(trError(error instanceof Error ? error.message : 'failed'));
+    }
+  }
+
+  private closeSpaceAgentOutcomeLabel(agent: SpaceCloseAgent): string {
+    if (agent.outcome === 'close') return tr('close_space_agent_closes');
+    if (agent.outcome === 'archive') return tr('close_space_agent_archives');
+    if (agent.outcome === 'gone') return tr('close_space_agent_gone');
+    return agent.reason || tr('close_space_agent_stays');
   }
 
   private async triggerAutoRename(row: ResourceRow): Promise<void> {
@@ -716,12 +1282,385 @@ export struct AgentListPage {
     }
   }
 
+  private extractAgentDropRecords(data: unifiedDataChannel.UnifiedData | undefined): RawDropRecord[] {
+    if (!data) return [];
+    let records: unifiedDataChannel.UnifiedRecord[] = [];
+    try {
+      records = data.getRecords() || [];
+    } catch (_) {
+      return [];
+    }
+    const extracted: RawDropRecord[] = [];
+    for (const record of records) {
+      const typeId = record.getType();
+      if (typeId === uniformTypeDescriptor.UniformDataType.PLAIN_TEXT || typeId === uniformTypeDescriptor.UniformDataType.TEXT) {
+        const plain = record as unifiedDataChannel.PlainText;
+        const textVal = plain.textContent || plain.abstract || '';
+        if (textVal) extracted.push({ kind: 'text', text: textVal });
+        continue;
+      }
+      try {
+        const textEntry = record.getEntry(uniformTypeDescriptor.UniformDataType.PLAIN_TEXT);
+        if (typeof textEntry === 'string' && textEntry) {
+          extracted.push({ kind: 'text', text: textEntry });
+        }
+      } catch (_) {}
+    }
+    return extracted;
+  }
+
+  private handleAgentRowDrop(row: ResourceRow, event: DragEvent): void {
+    this.dropTargetAgentKey = '';
+    let rawRecords: RawDropRecord[] = [];
+    try {
+      rawRecords = this.extractAgentDropRecords(event.getData());
+    } catch (_) {
+      rawRecords = [];
+    }
+    const split = extractCrossPanePayloads(rawRecords);
+    if (split.structured.length === 0) {
+      event.setResult(DragResult.DRAG_FAILED);
+      return;
+    }
+    Haptics.tick();
+    this.onDropPayloadOnAgent(row, split.structured[0]);
+    event.setResult(DragResult.DRAG_SUCCESSFUL);
+  }
+
+  private visibleAgentRows(): ResourceRow[] {
+    const out: ResourceRow[] = [];
+    const seen = new Set<string>();
+    const addRow = (row: ResourceRow): void => {
+      if (!row || row.kind !== 'session') return;
+      const key = row.key();
+      if (!seen.has(key)) {
+        seen.add(key);
+        out.push(row);
+      }
+    };
+    for (const group of this.groupBindings) {
+      for (const rowBinding of this.displayRows(group)) {
+        addRow(rowBinding.bound.value);
+      }
+    }
+    if (this.workspace.groupingMode === 'todo' || this.workspace.groupingMode === 'direction') {
+      for (const section of this.taskSections) {
+        if (section.folded) continue;
+        for (const line of section.lines) {
+          if (line.row) addRow(line.row);
+        }
+      }
+    } else if (this.workspace.groupingMode === 'repo') {
+      for (const row of this.workspace.unpinnedRows) {
+        addRow(row);
+      }
+    }
+    return out;
+  }
+
+  private visibleAgentIds(): string[] {
+    return this.visibleAgentRows().map((row: ResourceRow) => row.key());
+  }
+
+  private focusedAgentKey(): string {
+    const rows = this.visibleAgentRows();
+    if (this.focusedRowIndex < 0 || this.focusedRowIndex >= rows.length) return '';
+    return rows[this.focusedRowIndex].key();
+  }
+
+  private toggleAgentBatchMode(): void {
+    Haptics.selection();
+    if (this.batchSelection.active) {
+      this.batchSelection = exitBatchSelection();
+      this.shiftHeld = false;
+    } else {
+      this.batchSelection = enterBatchSelection();
+    }
+  }
+
+  private shiftFromClick(event?: ClickEvent): boolean {
+    let fromClick = false;
+    try {
+      fromClick = event?.getModifierKeyState ? (event.getModifierKeyState(['Shift']) === true) : false;
+    } catch (_) {
+      fromClick = false;
+    }
+    return fromClick || this.shiftHeld;
+  }
+
+  private toggleAgentSelected(row: ResourceRow, event?: ClickEvent): void {
+    Haptics.selection();
+    this.batchSelection = toggleBatchItem(this.batchSelection, row.key(), this.visibleAgentIds(), this.shiftFromClick(event));
+  }
+
+  private agentGroupKey(binding: BoundAgentGroup): string {
+    const rows = this.displayRows(binding);
+    const selectedCount = this.batchSelection.active
+      ? rows.filter((r: BoundAgentRow) => isBatchItemSelected(this.batchSelection, r.bound.value.key())).length
+      : 0;
+    const hasDrop = !!this.dropTargetAgentKey && rows.some((r: BoundAgentRow) => r.bound.value.key() === this.dropTargetAgentKey);
+    const focusKey = this.focusedAgentKey();
+    const hasFocus = !!focusKey && rows.some((r: BoundAgentRow) => r.bound.value.key() === focusKey);
+    const pinSuffix = binding.value.id === 'pinned'
+      ? ':' + (this.pinnedReordering ? 'r' : 'v') + ':' + binding.rows.map((r: BoundAgentRow) => r.bound.value.key()).join(',')
+      : '';
+    return binding.key + ':' + (this.batchSelection.active ? 's' : 'n') + ':' + String(selectedCount) + ':' + (hasDrop ? this.dropTargetAgentKey : '0') + ':' + (hasFocus ? focusKey : '0') + pinSuffix;
+  }
+
+  private taskSectionKey(section: AgentTaskSection): string {
+    const selectedCount = this.batchSelection.active
+      ? section.lines.filter((line) => isBatchItemSelected(this.batchSelection, line.row.key())).length
+      : 0;
+    const hasDrop = !!this.dropTargetAgentKey && section.lines.some((line) => line.row.key() === this.dropTargetAgentKey);
+    const focusKey = this.focusedAgentKey();
+    const hasFocus = !!focusKey && section.lines.some((line) => line.row.key() === focusKey);
+    return section.key + ':' + (this.batchSelection.active ? 's' : 'n') + ':' + String(selectedCount) + ':' + (hasDrop ? this.dropTargetAgentKey : '0') + ':' + (hasFocus ? focusKey : '0');
+  }
+
+  private selectedAgentRows(): ResourceRow[] {
+    const picked = new Set<string>(this.batchSelection.selectedIds);
+    return this.visibleAgentRows().filter((row: ResourceRow) => picked.has(row.key()));
+  }
+
+  private agentBatchActions(): BatchActionDescriptor[] {
+    const rows = this.visibleAgentRows();
+    const meta: BatchDomainItemMeta[] = rows.map((row: ResourceRow): BatchDomainItemMeta => ({
+      id: row.key(),
+      unread: row.state === 'unread',
+      working: row.state === 'working' || row.state === 'needs_you',
+      canMarkSeen: this.workspace.canMarkSeen(row),
+      canArchive: this.workspace.canClose(row),
+      canInterrupt: this.workspace.canInterrupt(row)
+    }));
+    const eligibility = computeBatchEligibility('agents', this.batchSelection.selectedIds, meta);
+    return [
+      {
+        id: 'mark_seen',
+        label: tr('batch_action_mark_seen'),
+        symbol: Symbols.check,
+        enabled: eligibility.canMarkSeen,
+        primary: true
+      },
+      {
+        id: 'archive',
+        label: tr('batch_action_archive'),
+        symbol: $r('sys.symbol.archivebox'),
+        enabled: eligibility.canArchive
+      },
+      {
+        id: 'interrupt',
+        label: tr('batch_action_interrupt'),
+        symbol: Symbols.stop,
+        enabled: eligibility.canInterrupt,
+        destructive: true
+      }
+    ];
+  }
+
+  private async runAgentBatchMarkSeen(): Promise<void> {
+    const targets = this.selectedAgentRows().filter((row: ResourceRow) => this.workspace.canMarkSeen(row));
+    if (!targets.length || this.batchBusy) return;
+    this.batchBusy = true;
+    let marked = 0;
+    try {
+      for (const row of targets) {
+        const ok = await this.workspace.markSeen(row);
+        if (ok) marked++;
+      }
+      if (marked > 0) {
+        Haptics.success();
+        toastCenter.success(tr('batch_toast_agents_seen').replace('{count}', String(marked)));
+        this.batchSelection = exitBatchSelection();
+      }
+    } finally {
+      this.batchBusy = false;
+    }
+  }
+
+  private confirmAgentBatchArchive(): void {
+    const targets = this.selectedAgentRows().filter((row: ResourceRow) => this.workspace.canClose(row));
+    if (!targets.length || this.batchBusy) return;
+    this.getUIContext().showAlertDialog({
+      title: tr('batch_confirm_archive_agents_title').replace('{count}', String(targets.length)),
+      message: tr('batch_confirm_archive_agents_message'),
+      primaryButton: { value: tr('cancel'), action: () => {} },
+      secondaryButton: {
+        value: tr('batch_action_archive'),
+        action: () => {
+          void this.runAgentBatchArchive(targets);
+        }
+      }
+    });
+  }
+
+  private async runAgentBatchArchive(targets: ResourceRow[]): Promise<void> {
+    if (!targets.length || this.batchBusy) return;
+    this.batchBusy = true;
+    let archived = 0;
+    let firstOfferRow: ResourceRow | undefined = undefined;
+    let firstOffer: OccupiedTerminalOffer | undefined = undefined;
+    let firstError: string = '';
+    try {
+      for (const row of targets) {
+        const ok = await this.workspace.close(row);
+        if (ok) {
+          archived++;
+          continue;
+        }
+        const offer = this.workspace.terminalCloseOfferFor(row);
+        if (offer && !firstOffer) {
+          firstOffer = offer;
+          firstOfferRow = row;
+        }
+        const rawErr = this.workspace.lastCloseErrorMessage() || this.workspace.error;
+        if (!firstError && rawErr) {
+          firstError = trError(rawErr);
+        }
+      }
+      if (archived > 0) {
+        Haptics.success();
+        toastCenter.success(tr('batch_toast_agents_archived').replace('{count}', String(archived)));
+        this.batchSelection = exitBatchSelection();
+      }
+      if (firstOffer && firstOfferRow) {
+        if (archived === 0) this.batchSelection = exitBatchSelection();
+        this.presentOccupiedCloseOffer(firstOfferRow, firstOffer);
+      } else if (firstError) {
+        toastCenter.error(firstError);
+      }
+    } finally {
+      this.batchBusy = false;
+    }
+  }
+
+  private confirmAgentBatchInterrupt(): void {
+    const targets = this.selectedAgentRows().filter((row: ResourceRow) => this.workspace.canInterrupt(row));
+    if (!targets.length || this.batchBusy) return;
+    this.getUIContext().showAlertDialog({
+      title: tr('batch_confirm_interrupt_title').replace('{count}', String(targets.length)),
+      message: tr('batch_confirm_interrupt_message'),
+      primaryButton: { value: tr('cancel'), action: () => {} },
+      secondaryButton: {
+        value: tr('batch_action_interrupt'),
+        fontColor: Colors.danger,
+        action: () => {
+          void this.runAgentBatchInterrupt(targets);
+        }
+      }
+    });
+  }
+
+  private async runAgentBatchInterrupt(targets: ResourceRow[]): Promise<void> {
+    if (!targets.length || this.batchBusy) return;
+    this.batchBusy = true;
+    let interrupted = 0;
+    try {
+      for (const row of targets) {
+        const ok = await this.workspace.interrupt(row);
+        if (ok) interrupted++;
+      }
+      if (interrupted > 0) {
+        Haptics.warning();
+        toastCenter.success(tr('batch_toast_agents_interrupted').replace('{count}', String(interrupted)));
+        this.batchSelection = exitBatchSelection();
+      }
+    } finally {
+      this.batchBusy = false;
+    }
+  }
+
+  private handleAgentBatchAction(actionId: string): void {
+    if (actionId === 'mark_seen') {
+      void this.runAgentBatchMarkSeen();
+    } else if (actionId === 'archive') {
+      this.confirmAgentBatchArchive();
+    } else if (actionId === 'interrupt') {
+      this.confirmAgentBatchInterrupt();
+    }
+  }
+
+  @Monitor('keyboardSeq')
+  onAgentKeyboardCommand(): void {
+    if (!this.active || this.rail || !this.keyboardCommand) return;
+    const rows = this.visibleAgentRows();
+    if (this.keyboardCommand === 'next' && rows.length > 0) {
+      this.focusedRowIndex = (this.focusedRowIndex + 1) % rows.length;
+      Haptics.tick();
+    } else if (this.keyboardCommand === 'prev' && rows.length > 0) {
+      this.focusedRowIndex = this.focusedRowIndex <= 0 ? rows.length - 1 : this.focusedRowIndex - 1;
+      Haptics.tick();
+    } else if (this.keyboardCommand === 'done' && this.focusedRowIndex >= 0 && rows[this.focusedRowIndex]) {
+      const target = rows[this.focusedRowIndex];
+      if (this.workspace.canMarkSeen(target)) {
+        Haptics.success();
+        this.workspace.markSeen(target).catch(() => undefined);
+      }
+    } else if (this.keyboardCommand === 'primary' && this.focusedRowIndex >= 0 && rows[this.focusedRowIndex]) {
+      Haptics.selection();
+      this.openRow(rows[this.focusedRowIndex]);
+    } else if (this.keyboardCommand === 'select_all' && rows.length > 0) {
+      Haptics.selection();
+      this.batchSelection = selectAllBatchItems(this.visibleAgentIds());
+    } else if (this.keyboardCommand === 'search') {
+      if (this.compactRoot) {
+        this.activateSearch();
+      } else {
+        try { this.getUIContext().getFocusController().requestFocus('agents.search'); } catch (_) {}
+      }
+    } else if (this.keyboardCommand === 'escape' && this.batchSelection.active) {
+      this.batchSelection = exitBatchSelection();
+      this.shiftHeld = false;
+    }
+  }
+
+  private handleAgentListKey(event: KeyEvent): void {
+    if (event.keyCode === KeyCode.KEYCODE_SHIFT_LEFT || event.keyCode === KeyCode.KEYCODE_SHIFT_RIGHT) {
+      this.shiftHeld = event.type === KeyType.Down;
+      return;
+    }
+    if (event.type !== KeyType.Down) return;
+    let ctrlOrMeta = event.metaKey > 0;
+    if (!ctrlOrMeta) {
+      try {
+        ctrlOrMeta = event.getModifierKeyState ? (event.getModifierKeyState(['Ctrl']) === true) : false;
+      } catch (_) {
+        ctrlOrMeta = false;
+      }
+    }
+    if (ctrlOrMeta && event.keyCode === KeyCode.KEYCODE_A && !this.rail && !this.environment.hasActiveTextInput && !this.searchInputFocused && !this.renameTitleInputFocused && !this.renameTabInputFocused) {
+      this.batchSelection = selectAllBatchItems(this.visibleAgentIds());
+      Haptics.selection();
+      event.stopPropagation();
+    } else if (event.keyCode === KeyCode.KEYCODE_ESCAPE && this.batchSelection.active) {
+      this.batchSelection = exitBatchSelection();
+      this.shiftHeld = false;
+      event.stopPropagation();
+    }
+  }
+
   @Builder rowMenu(binding:BoundAgentRow) { this.sessionMenu(binding.bound.value,binding.presentation.spaceName) }
   @Builder sessionMenu(row:ResourceRow,spaceName:string) {
     Menu() {
+      MenuItem({ content: tr('batch_select_row') })
+        .onClick(() => {
+          Haptics.selection();
+          if (!this.batchSelection.active) this.batchSelection = enterBatchSelection(row.key());
+          else this.toggleAgentSelected(row);
+        })
+        .id('agents.menu.select')
       MenuItem({ content: tr(this.workspace.isPinned(row) ? 'agent_unpin' : 'agent_pin') })
         .enabled(this.workspace.rowOnline(row) && !this.workspace.busy)
         .onClick(() => this.workspace.togglePin(row).catch(() => undefined))
+      if (this.workspace.isPinned(row)) {
+        MenuItem({ content: tr('pin_move_up') })
+          .enabled(this.workspace.canMovePin(row, 'up'))
+          .onClick(() => this.workspace.movePin(row, 'up').catch(() => undefined))
+          .id('agents.menu.pin_up')
+        MenuItem({ content: tr('pin_move_down') })
+          .enabled(this.workspace.canMovePin(row, 'down'))
+          .onClick(() => this.workspace.movePin(row, 'down').catch(() => undefined))
+          .id('agents.menu.pin_down')
+      }
       if (this.workspace.canInterrupt(row)) {
         MenuItem({ content: tr('agent_interrupt') }).enabled(!this.workspace.busy).onClick(() => this.interruptRow(row))
       }
@@ -748,6 +1687,8 @@ export struct AgentListPage {
       }
       if (this.workspace.canClose(row)) MenuItem({ content: tr('close') }).enabled(!this.workspace.busy)
         .onClick(() => this.confirmClose(row))
+      if (this.workspace.closeSpaceTargetForRow(row) !== null) MenuItem({ content: tr('close_space_menu') }).enabled(!this.workspace.busy)
+        .onClick(() => this.openCloseSpace(row)).id('agents.menu.close_space')
       if (this.workspace.canDelete(row)) MenuItem({ content: tr('delete') }).enabled(!this.workspace.busy)
         .onClick(() => this.confirmDelete(row))
     }
@@ -770,31 +1711,31 @@ export struct AgentListPage {
   @Builder activityMark(group:AgentWorkspaceGroup) {
     if (group.id === 'app/desktop/claude code') Image($r('app.media.project_agent_claude')).width(18).height(18).objectFit(ImageFit.Contain)
     else if (group.id === 'app/desktop/codex') Image($r('app.media.project_agent_openai')).width(18).height(18).objectFit(ImageFit.Contain).fillColor(Colors.ink)
-    else if (group.id.startsWith('app/desktop/') && group.presentation!=='app-project') Text(group.machineName.slice(0,1).toUpperCase()).fontSize(15).fontWeight(FontWeight.Bold).fontColor(Colors.ink)
+    else if (group.id.startsWith('app/desktop/') && group.presentation!=='app-project') Text(group.machineName.slice(0,1).toUpperCase()).fontSize('15vp').minFontScale(1).maxFontScale(1).fontWeight(FontWeight.Bold).fontColor(Colors.ink)
     else if (group.presentation === 'app-project') SymbolGlyph(Symbols.folder).fontSize('16vp').fontColor([Colors.secondary])
     else if (group.id === 'app/other') SymbolGlyph(Symbols.agents).fontSize('16vp').fontColor([Colors.secondary])
-    else Text('›_').fontSize('11vp').fontFamily('monospace').fontWeight(FontWeight.Medium).fontColor(Colors.secondary)
+    else Text('›_').fontSize('11vp').minFontScale(1).maxFontScale(1).fontFamily('monospace').fontWeight(FontWeight.Medium).fontColor(Colors.secondary)
       .width(18).height(14).textAlign(TextAlign.Center).border({width:1,color:Colors.secondary,radius:3}).accessibilityLevel('no')
   }
   @Builder needsYouHeader(binding:BoundAgentGroup) {
     Button({type:ButtonType.Normal}) {
       Row({space:6}) {
-        Text(this.groupTitle(binding.value)).fontSize(17).maxFontScale(Tokens.interfaceFontMaxScale).fontWeight(600)
+        Text(this.groupTitle(binding.value)).fontSize(Tokens.typeSize('sectionHeader', this.isCompact)).minFontScale(Tokens.typeMinScale('sectionHeader')).maxFontScale(Tokens.typeMaxScale('sectionHeader')).fontWeight(600)
           .fontColor(Colors.systemControls && Colors.styleID==='glass' ? $r('app.color.phone_agent_section_ink') : Colors.secondary)
           .maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis})
         if (binding.value.totalRowCount>0) {
-          Text(binding.value.totalRowCount>99?'99+':String(binding.value.totalRowCount)).fontSize(13)
-            .maxFontScale(Tokens.interfaceScaleFor(13)).fontWeight(FontWeight.Bold).textAlign(TextAlign.Center)
+          Text(binding.value.totalRowCount>99?'99+':String(binding.value.totalRowCount)).fontSize(Tokens.typeSize('label', this.isCompact))
+            .minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.typeMaxScale('label')).fontFeature(Tokens.tabularNumerals).fontWeight(FontWeight.Bold).textAlign(TextAlign.Center)
             .fontColor(Colors.systemControls && Colors.styleID==='glass' ? $r('app.color.phone_agent_count_ink') : Colors.needs)
-            .padding({left:6,right:6}).height(PhoneStyle.formSize(18.33,25.67,this.environment.fontScale))
-            .constraintSize({minWidth:PhoneStyle.formSize(20.33,23.67,this.environment.fontScale)})
+            .padding({left:6,right:6,top:2,bottom:2})
+            .constraintSize({minWidth:PhoneStyle.formSize(20.33,23.67,this.environment.fontScale),minHeight:PhoneStyle.formSize(18.33,25.67,this.environment.fontScale)})
             .backgroundColor(Colors.systemControls && Colors.styleID==='glass' ? $r('app.color.phone_agent_count_fill') : Colors.control)
             .borderRadius(Tokens.radiusCapsule)
         }
         Blank().layoutWeight(1)
         if (binding.value.folded) SymbolGlyph(Symbols.expand).fontSize(Tokens.interfaceFontVp(12,this.environment.fontScale)).fontColor([Colors.tertiary])
       }.width('100%').padding({left:20,right:20})
-    }.width('100%').height(PhoneStyle.formSize(40.33,47.67,this.environment.fontScale)).padding(0).backgroundColor(Color.Transparent)
+    }.width('100%').constraintSize({minHeight:PhoneStyle.formSize(40.33,47.67,this.environment.fontScale)}).padding(0).backgroundColor(Color.Transparent)
       .accessibilityText(this.groupTitle(binding.value)+' · '+String(binding.value.totalRowCount)+' · '+tr(binding.value.folded?'agent_expand':'agent_collapse'))
       .responseRegion([{x:0,y:-2,width:'100%',height:44},{x:0,y:0,width:'100%',height:'100%'}])
       .onClick(()=>this.toggleGroup(binding.value.id)).id('agents.group.toggle.'+binding.value.id)
@@ -803,22 +1744,23 @@ export struct AgentListPage {
   @Builder groupHeader(binding: BoundAgentGroup) {
     if (binding.value.presentation) Column() {
       if (binding.value.presentation === 'recent') Row({space:6}) {
-        Text(this.groupTitle(binding.value)).fontSize(17).maxFontScale(Tokens.interfaceScaleFor(17)).fontWeight(600).fontColor(Colors.secondary)
+        Text(this.groupTitle(binding.value)).fontSize(Tokens.typeSize('cardTitle', this.isCompact)).minFontScale(Tokens.typeMinScale('cardTitle')).maxFontScale(Tokens.typeMaxScale('cardTitle')).fontWeight(600).fontColor(Colors.secondary)
         this.activityTotal(binding.value.totalRowCount)
       }.width('100%').constraintSize({minHeight:PhoneStyle.formSize(40.3,48,this.environment.fontScale)})
         .padding({left:20,right:20}).accessibilityGroup(true).id('agents.recent.heading')
       else Button({type:ButtonType.Normal}) {
         Row({space:6}) {
           this.activityMark(binding.value)
-          Text(this.groupTitle(binding.value)).fontSize(binding.value.presentation==='app-project' ? 15 : 13)
-            .maxFontScale(Tokens.interfaceScaleFor(binding.value.presentation==='app-project' ? 15 : 13))
+          Text(this.groupTitle(binding.value)).fontSize(Tokens.typeSize(binding.value.presentation==='app-project' ? 'secondary' : 'sectionHeader', this.isCompact))
+            .minFontScale(Tokens.typeMinScale(binding.value.presentation==='app-project' ? 'secondary' : 'sectionHeader'))
+            .maxFontScale(Tokens.typeMaxScale(binding.value.presentation==='app-project' ? 'secondary' : 'sectionHeader'))
             .fontWeight(600).fontColor(Colors.secondary).flexShrink(1).maxLines(2)
-          if (binding.value.subtitle) Text(binding.value.subtitle).fontSize(12).maxFontScale(Tokens.interfaceScaleFor(12)).fontColor(Colors.tertiary).maxLines(1)
+          if (binding.value.subtitle) Text(binding.value.subtitle).fontSize(Tokens.typeSize('label', this.isCompact)).minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.typeMaxScale('label')).fontColor(Colors.tertiary).maxLines(1)
           Blank().layoutWeight(1)
           ForEach(this.appCountKeys(binding.value),(key:string)=>{
             Row({space:4}) {
               Circle().width(6).height(6).fill(this.appCountColor(key))
-              Text(String(Wire.number(binding.value.stateCounts,key))).fontSize(12).maxFontScale(Tokens.interfaceScaleFor(12)).fontWeight(600).fontColor(Colors.secondary)
+              Text(String(Wire.number(binding.value.stateCounts,key))).fontSize(Tokens.typeSize('label', this.isCompact)).minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.typeMaxScale('label')).fontFeature(Tokens.tabularNumerals).fontWeight(600).fontColor(Colors.secondary)
             }.accessibilityGroup(true).accessibilityText(this.appCountLabel(binding.value,key)).id('agents.app.count.'+key)
           },(key:string)=>key)
           this.activityTotal(binding.value.totalRowCount)
@@ -840,23 +1782,47 @@ export struct AgentListPage {
       this.needsYouHeader(binding)
     }.width('100%').padding({left:this.floatingStatusCards?16:4,right:this.floatingStatusCards?16:4,top:20})
     else Column({ space: 4 }) {
-      Button({ type: ButtonType.Normal }) {
-        Row({ space: 6 }) {
-          Text(this.groupTitle(binding.value))
-            .fontSize(15).maxFontScale(Tokens.interfaceScaleFor(15)).fontWeight(FontWeight.Medium).fontColor(Colors.ink).flexShrink(1).maxLines(this.narrowRow() ? 4 : 2)
-          Text(String(binding.value.totalRowCount)).fontSize(13).maxFontScale(Tokens.interfaceScaleFor(13)).fontColor(Colors.secondary)
-          Blank().layoutWeight(1)
-          SymbolGlyph(Symbols.down).fontSize('12vp').fontColor([Colors.secondary])
-            .rotate({ angle: binding.value.folded ? -90 : 0 }).animation(Motion.state(this.environment.reduceMotion))
-        }.width('100%').constraintSize({ minHeight: 44 })
-      }.width('100%').padding({ left: 4, right: 5 }).backgroundColor(Color.Transparent)
-        .accessibilityText(this.groupTitle(binding.value) + ' · ' +
-          String(binding.value.totalRowCount) + ' · ' + tr(binding.value.folded ? 'agent_expand' : 'agent_collapse'))
-        .onClick(() => this.toggleGroup(binding.value.id)).id('agents.group.toggle.' + binding.value.id)
+      Row({ space: 6 }) {
+        Button({ type: ButtonType.Normal }) {
+          Row({ space: 6 }) {
+            Text(this.groupTitle(binding.value))
+              .fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontWeight(FontWeight.Medium).fontColor(Colors.ink).flexShrink(1).maxLines(this.narrowRow() ? 4 : 2)
+            Text(String(this.groupHeaderCount(binding.value))).fontSize(Tokens.typeSize('caption', this.isCompact)).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption')).fontFeature(Tokens.tabularNumerals).fontColor(Colors.secondary)
+            Blank().layoutWeight(1)
+            SymbolGlyph(Symbols.down).fontSize('12vp').fontColor([Colors.secondary])
+              .rotate({ angle: binding.value.folded ? -90 : 0 }).animation(Motion.state(this.environment.reduceMotion))
+          }.width('100%').constraintSize({ minHeight: 44 })
+        }.layoutWeight(1).padding({ left: 4, right: 5 }).backgroundColor(Color.Transparent)
+          .accessibilityText(this.groupTitle(binding.value) + ' · ' +
+            String(this.groupHeaderCount(binding.value)) + ' · ' + tr(binding.value.folded ? 'agent_expand' : 'agent_collapse'))
+          .onClick(() => this.toggleGroup(binding.value.id)).id('agents.group.toggle.' + binding.value.id)
+        if (binding.value.id === 'pinned' && binding.value.totalRowCount > 1 && !this.rail && !binding.value.folded) {
+          Button(tr(this.pinnedReordering ? 'pin_reorder_done' : 'pin_reorder_toggle'), { type: ButtonType.Capsule })
+            .constraintSize({ minHeight: 30 })
+            .padding({ left: 10, right: 10, top: 4, bottom: 4 })
+            .responseRegion(ButtonStyles.barTouchRegion(30))
+            .fontSize(Tokens.typeSize('label', this.isCompact))
+            .minFontScale(Tokens.typeMinScale('label'))
+            .maxFontScale(Tokens.typeMaxScale('label'))
+            .fontWeight(FontWeight.Medium)
+            .fontColor(this.pinnedReordering ? Colors.onAction : Colors.link)
+            .backgroundColor(this.pinnedReordering ? Colors.action : Colors.control)
+            .onClick(() => {
+              Haptics.selection();
+              this.pinnedReordering = !this.pinnedReordering;
+            })
+            .id('agents.pinned.reorder')
+        }
+      }.width('100%').alignItems(VerticalAlign.Center)
     }.width('100%').padding({ top: 6 }).alignItems(HorizontalAlign.Start)
   }
+  private groupHeaderCount(group: AgentWorkspaceGroup): number {
+    const held = group.id === 'state/done' || group.id === 'state/unread' || group.id === 'state/just_finished'
+      ? group.heldSeenIds.length : 0;
+    return Math.max(0, group.totalRowCount - held);
+  }
   @Builder activityTotal(value:number) {
-    Text(String(value)).fontSize(Tokens.typeCaption).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeCaption)).fontWeight(600).fontColor(Colors.secondary)
+    Text(String(value)).fontSize(Tokens.typeSize('caption', this.isCompact)).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption')).fontFeature(Tokens.tabularNumerals).fontWeight(600).fontColor(Colors.secondary)
       .padding({left:6,right:6,top:1,bottom:1}).backgroundColor(Colors.control).borderRadius(Tokens.radiusBadge)
   }
 
@@ -916,14 +1882,14 @@ export struct AgentListPage {
   @Builder foldAllButton(fold: boolean, stacked: boolean) {
     Button(tr(fold ? 'agent_collapse_all' : 'agent_expand_all')).attributeModifier(ButtonStyles.secondary)
       .width(stacked ? '100%' : 'auto').layoutWeight(stacked ? 0 : 1)
-      .enabled(this.workspace.canFoldAll(fold)).onClick(() => this.foldAll(fold)).id(fold ? 'agents.collapse_all' : 'agents.expand_all')
+      .enabled(this.workspace.canFoldAll(fold, this.taskSections)).onClick(() => this.foldAll(fold)).id(fold ? 'agents.collapse_all' : 'agents.expand_all')
   }
 
   @Builder filterSheet() {
     Column() {
       if (this.model.profiles.length > 1 || this.workspace.currentHubOnly) {
         Row({ space: Tokens.page }) {
-          Text(tr('phone_agents_current_hub')).fontSize(Tokens.body).maxFontScale(Tokens.interfaceScaleFor(Tokens.body)).fontColor(Colors.ink).layoutWeight(1)
+          Text(tr('phone_agents_current_hub')).fontSize(Tokens.typeSize('bodyUi', this.isCompact)).minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi')).fontColor(Colors.ink).layoutWeight(1)
           Toggle({ type: ToggleType.Switch, isOn: this.workspace.currentHubOnly })
             .accessibilityText(tr('phone_agents_current_hub')).id('agents.current_hub')
             .onChange((value: boolean) => this.workspace.setCurrentHubOnly(value))
@@ -931,7 +1897,7 @@ export struct AgentListPage {
         Divider().strokeWidth(Tokens.hairline).color(Colors.divider)
       }
       Row({ space: Tokens.page }) {
-        Text(tr('agent_filter_machine')).fontSize(Tokens.body).maxFontScale(Tokens.interfaceScaleFor(Tokens.body)).fontColor(Colors.ink).layoutWeight(1)
+        Text(tr('agent_filter_machine')).fontSize(Tokens.typeSize('bodyUi', this.isCompact)).minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi')).fontColor(Colors.ink).layoutWeight(1)
         Select(this.machineSelectOptions()).selected(this.machineIndex()).value(this.machineLabel())
           .attributeModifier(SelectStyles.inline).constraintSize({ minHeight: Tokens.touch, maxWidth: '68%' })
           .onSelect((index: number) => this.selectMachine(index)).id('agents.machine_filter')
@@ -939,7 +1905,7 @@ export struct AgentListPage {
       Divider().strokeWidth(Tokens.hairline).color(Colors.divider)
       if (this.workspace.historySupported()) {
         Row({ space: Tokens.page }) {
-          Text(tr('agent_history')).fontSize(Tokens.body).maxFontScale(Tokens.interfaceScaleFor(Tokens.body)).fontColor(Colors.ink).layoutWeight(1)
+          Text(tr('agent_history')).fontSize(Tokens.typeSize('bodyUi', this.isCompact)).minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi')).fontColor(Colors.ink).layoutWeight(1)
           Toggle({ type: ToggleType.Switch, isOn: this.workspace.history })
             .onChange((value: boolean) => this.workspace.setHistory(value))
             .accessibilityText(tr('agent_history')).id('agents.history')
@@ -947,7 +1913,7 @@ export struct AgentListPage {
         Divider().strokeWidth(Tokens.hairline).color(Colors.divider)
       }
       Row({ space: Tokens.page }) {
-        Text(tr('grouping')).fontSize(Tokens.body).maxFontScale(Tokens.interfaceScaleFor(Tokens.body)).fontColor(Colors.ink).layoutWeight(1)
+        Text(tr('grouping')).fontSize(Tokens.typeSize('bodyUi', this.isCompact)).minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi')).fontColor(Colors.ink).layoutWeight(1)
         Select(this.availableGroupings.map((key:string) => ({ value: tr(agentGroupingLabels[key]) } as SelectOption)))
           .selected(this.groupingIndex()).value(tr(agentGroupingLabels[this.workspace.groupingMode]))
           .attributeModifier(SelectStyles.inline).constraintSize({ minHeight: Tokens.touch, maxWidth: '68%' })
@@ -1010,16 +1976,18 @@ export struct AgentListPage {
           Button({type:ButtonType.Capsule}) {
             Row({space:6}) {
               Text(this.choiceLabel(card,choice)).fontSize(String(PhoneStyle.formSize(15,20.33,this.environment.fontScale))+'vp')
+                .minFontScale(Tokens.typeMinScale('buttonSecondary')).maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
                 .maxLines(1).fontWeight(FontWeight.Medium).fontColor(card.request.kind==='permission' && choice==='allow' ? Colors.onAction :
                   Colors.systemControls && Colors.styleID==='glass' ? $r('app.color.phone_agent_quick_ink') : Colors.link)
               if (this.choiceRecommended(card,choice)) {
-                Text(tr('phone_agent_recommended')).fontSize(12).maxFontScale(Tokens.interfaceScaleFor(12))
+                Text(tr('phone_agent_recommended')).fontSize(Tokens.typeSize('label', this.isCompact))
+                  .minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.typeMaxScale('label'))
                   .lineHeight(PhoneStyle.settingsExampleLineHeight(14.33,21.67,this.environment.fontScale)).maxLines(1)
                   .fontWeight(FontWeight.Medium).fontColor($r('app.color.phone_agent_recommended_ink'))
                   .padding({left:8,right:8,top:2.5,bottom:2.5}).backgroundColor($r('app.color.phone_agent_recommended_fill')).borderRadius(Tokens.capsule)
               }
             }
-          }.height(this.choiceHeight(card,choice)).padding({left:card.request.kind==='permission'?10:10.5,right:card.request.kind==='permission'?10:10.5}).flexShrink(0)
+          }.constraintSize({minHeight:this.choiceHeight(card,choice)}).padding({left:card.request.kind==='permission'?10:10.5,right:card.request.kind==='permission'?10:10.5}).flexShrink(0)
             .backgroundColor(card.request.kind==='permission' && choice==='allow' ? Colors.action :
               Colors.systemControls && Colors.styleID==='glass' ? $r('app.color.phone_agent_quick_fill') : Colors.surface)
             .linearGradient(this.choiceMaterial(card.request.kind==='permission' && choice==='allow'))
@@ -1081,25 +2049,39 @@ export struct AgentListPage {
           Button({type:ButtonType.Normal}) {
             Row({space:8}) {
               AgentNeedsYouMark({kind:card.request.kind,fontScale:this.environment.fontScale,surface:Colors.surface})
-              Column({space:2}) {
-                Text(this.cardTitle(card,binding)).fontSize(17).maxFontScale(Tokens.interfaceFontMaxScale).fontWeight(600)
+              Column({space:3}) {
+                Text(this.cardTitle(card,binding)).fontSize(Tokens.typeSize('cardTitle', this.isCompact)).minFontScale(Tokens.typeMinScale('cardTitle')).maxFontScale(Tokens.typeMaxScale('cardTitle')).fontWeight(600)
                   .lineHeight(PhoneStyle.settingsExampleLineHeight(20.33,27.67,this.environment.fontScale)).maxLines(2).fontColor(Colors.ink)
                 if (!index) Text([this.rowTitle(binding),this.model.machineName(card.machine)].filter((v:string)=>!!v).join(' · '))
-                  .fontSize(12).maxFontScale(Tokens.interfaceScaleFor(12)).lineHeight(PhoneStyle.settingsExampleLineHeight(14.33,21.67,this.environment.fontScale))
+                  .fontSize(Tokens.typeSize('label', this.isCompact)).minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.typeMaxScale('label')).lineHeight(Tokens.typeLineHeightVp('label', this.environment.fontScale, this.isCompact))
                   .fontColor(Colors.secondary).maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis})
+                if (this.cardWaitLine(card, binding.presentation).text) {
+                  Text(this.cardWaitLine(card, binding.presentation).text)
+                    .fontSize(Tokens.typeSize('label', this.isCompact))
+                    .minFontScale(Tokens.typeMinScale('label'))
+                    .maxFontScale(Tokens.typeMaxScale('label'))
+                    .fontFeature(Tokens.tabularNumerals)
+                    .fontColor(this.waitTint(this.cardWaitLine(card, binding.presentation).tone))
+                    .maxLines(1)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    .id('agents.needs.time.' + card.request.id)
+                }
               }.layoutWeight(1).alignItems(HorizontalAlign.Start)
               SymbolGlyph(Symbols.expand).fontSize(Tokens.interfaceFontVp(12,this.environment.fontScale)).fontWeight(600).fontColor([Colors.tertiary])
             }.width('100%')
           }.width('100%').constraintSize({minHeight:0}).padding(0).backgroundColor(Color.Transparent)
             .responseRegion([{x:0,y:-12,width:'100%',height:44},{x:0,y:0,width:'100%',height:'100%'}])
             .onClick(() => this.openRow(binding.bound.value)).id('agents.request.'+card.request.id)
-          if (card.preview) Text(this.decisionPreview(card)).fontSize(17).maxFontScale(Tokens.interfaceFontMaxScale).fontColor(Colors.ink)
-            .lineSpacing(LengthMetrics.vp(PhoneStyle.sidebarMetric(17*(1.45-1.19),this.environment.fontScale)),{onlyBetweenLines:true})
-            .lineHeight(PhoneStyle.settingsExampleLineHeight(20.33,27.67,this.environment.fontScale)).maxLines(3).textAlign(TextAlign.Start)
+          if (card.preview) Text(this.decisionPreview(card))
+            .fontSize(Tokens.typeSize('secondary', this.isCompact))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
+            .lineHeight(Tokens.typeLineHeightVp('secondary', this.environment.fontScale, this.isCompact))
+            .fontColor(Colors.ink).maxLines(3).textAlign(TextAlign.Start)
             .width('100%').onClick(() => this.openRow(binding.bound.value)).id('agents.preview.'+card.request.id)
           if (card.quickOptions().length) this.decisionChoices(card,binding)
         }.width('100%').alignItems(HorizontalAlign.Start).padding({left:20,right:20,top:index===0?19:20})
-      },(card:AgentDecisionCard) => card.key+card.request.raw)
+      },(card:AgentDecisionCard) => card.key + ':' + card.request.revision + ':' + card.request.status + ':' + fastTextHash(card.request.raw))
     }.width('100%').padding({bottom:19})
   }
 
@@ -1142,19 +2124,100 @@ export struct AgentListPage {
     const place=[value.spaceName,agent.tab !== value.spaceName ? agent.tab : ''].filter((part:string)=>!!part).join(' › ');
     return [place,this.mixedMachines ? value.metadata[1] : ''].filter((part:string)=>!!part).join(' · ');
   }
+  private unreadSideSpoken(row: ResourceRow): string {
+    const summary = this.workspace.sideUnreadSummary(row);
+    if (!summary || !summary.latestTitle) return '';
+    const countPart = summary.count === 1
+      ? tr('side_unread_count_one')
+      : tr('side_unread_count_other').replace('{count}', String(summary.count));
+    return countPart + ' · ' + tr('side_unread_reply').replace('{title}', summary.latestTitle);
+  }
+  @Builder pinReorderControls(row: ResourceRow) {
+    Row({ space: Tokens.spaceXs }) {
+      Button({ type: ButtonType.Circle }) {
+        SymbolGlyph($r('sys.symbol.chevron_up'))
+          .fontSize('13vp')
+          .fontColor([this.workspace.canMovePin(row, 'up') ? Colors.ink : Colors.tertiary])
+      }
+      .width(30)
+      .height(30)
+      .padding(0)
+      .responseRegion(ButtonStyles.touchRegion(30))
+      .backgroundColor(Colors.control)
+      .enabled(this.workspace.canMovePin(row, 'up'))
+      .accessibilityText(tr('pin_move_up'))
+      .onClick(() => {
+        Haptics.selection();
+        this.workspace.movePin(row, 'up').catch(() => undefined);
+      })
+      .id('agents.pin.up.' + row.id)
+
+      Button({ type: ButtonType.Circle }) {
+        SymbolGlyph($r('sys.symbol.chevron_down'))
+          .fontSize('13vp')
+          .fontColor([this.workspace.canMovePin(row, 'down') ? Colors.ink : Colors.tertiary])
+      }
+      .width(30)
+      .height(30)
+      .padding(0)
+      .responseRegion(ButtonStyles.touchRegion(30))
+      .backgroundColor(Colors.control)
+      .enabled(this.workspace.canMovePin(row, 'down'))
+      .accessibilityText(tr('pin_move_down'))
+      .onClick(() => {
+        Haptics.selection();
+        this.workspace.movePin(row, 'down').catch(() => undefined);
+      })
+      .id('agents.pin.down.' + row.id)
+    }
+    .padding({ right: Tokens.spaceS })
+    .flexShrink(0)
+  }
+
   @Builder activitySession(binding:BoundAgentRow,groupId:string,depth:number,hasDisclosure:boolean) {
-    Column() {
-      AgentDirectoryRowContent({agent:binding.presentation.activity!,display:this.displayedAgentStyle,hasFamilyControl:hasDisclosure,muted:binding.presentation.muted,
-        hideState:groupId.startsWith('state/') && groupId!=='state/muted',age:this.rowTime(binding.presentation),place:this.activityPlace(binding,groupId),
-        showsSource:!!binding.presentation.activitySource,sourceTitle:binding.presentation.activitySource ? tr(binding.presentation.activitySource) : '',
-        narrow:this.listWidth>0 && this.listWidth<296,leftInset:(groupId.includes('/project/') ? 36 : 20)+16*Math.max(depth,binding.presentation.indented ? 1 : 0),
-        controlScale:Math.max(1,Math.min(this.environment.fontScale,67/51)),fontScale:this.environment.fontScale,
-        tint:this.rowStatusColor(binding.presentation),activityList:true,active:this.active,nestedSession:binding.presentation.indented,renaming:!!(this.model.namingAgentKeys && this.model.namingAgentKeys.length > 0 && this.model.isAutoRenamingRow(binding.bound.value)),useHerdrTabName:this.model.directoryOwnerFor(binding.bound.value)?.useHerdrTabName ?? this.model.useHerdrTabName})
-    }.width('100%').accessibilityGroup(true)
+    Row({ space: Tokens.spaceS }) {
+      if (this.batchSelection.active) {
+        Stack() {
+          Circle()
+            .width(22)
+            .height(22)
+            .fill(isBatchItemSelected(this.batchSelection, binding.bound.value.key()) ? Colors.action : Color.Transparent)
+            .stroke(isBatchItemSelected(this.batchSelection, binding.bound.value.key()) ? Colors.action : Colors.secondary)
+            .strokeWidth(1.5)
+          if (isBatchItemSelected(this.batchSelection, binding.bound.value.key())) {
+            SymbolGlyph(Symbols.check).fontSize('12vp').fontColor([Colors.onAction])
+          }
+        }
+        .width(24)
+        .height(24)
+        .margin({ left: Tokens.spaceM })
+        .flexShrink(0)
+        .id('agents.row.check.' + binding.bound.value.id)
+      }
+      Column() {
+        AgentDirectoryRowContent({agent:binding.presentation.activity!,display:this.displayedAgentStyle,hasFamilyControl:hasDisclosure,muted:binding.presentation.muted,
+          hideState:groupId.startsWith('state/') && groupId!=='state/muted',age:this.rowTime(binding.presentation),place:this.activityPlace(binding,groupId),
+          showsSource:!!binding.presentation.activitySource,sourceTitle:binding.presentation.activitySource ? tr(binding.presentation.activitySource) : '',
+          narrow:this.listWidth>0 && this.listWidth<296,leftInset:(groupId.includes('/project/') ? 36 : 20)+16*Math.max(depth,binding.presentation.indented ? 1 : 0),
+          controlScale:Math.max(1,Math.min(this.environment.fontScale,67/51)),fontScale:this.environment.fontScale,
+          tint:this.rowStatusColor(binding.presentation),activityList:true,active:this.active,nestedSession:binding.presentation.indented,renaming:!!(this.model.namingAgentKeys && this.model.namingAgentKeys.length > 0 && this.model.isAutoRenamingRow(binding.bound.value)),useHerdrTabName:this.model.directoryOwnerFor(binding.bound.value)?.useHerdrTabName ?? this.model.useHerdrTabName,
+          sideUnread:this.workspace.sideUnreadSummary(binding.bound.value),
+          onOpenUnreadSide:(sideKey: string) => this.onOpenUnreadSide(binding.bound.value, sideKey)})
+      }.layoutWeight(1)
+      if (groupId === 'pinned' && !this.rail && this.pinnedReordering) {
+        this.pinReorderControls(binding.bound.value)
+      }
+    }.width('100%').alignItems(VerticalAlign.Center).accessibilityGroup(!(groupId === 'pinned' && !this.rail && this.pinnedReordering))
       .accessibilityText([binding.presentation.provider,this.rowStatus(binding.presentation),this.rowTitle(binding),binding.presentation.rootTitle,
-        this.rowTime(binding.presentation),binding.presentation.recentContent,binding.presentation.activitySource ? tr(binding.presentation.activitySource) : '',
+        this.rowTime(binding.presentation),this.unreadSideSpoken(binding.bound.value),binding.presentation.recentContent,binding.presentation.activitySource ? tr(binding.presentation.activitySource) : '',
         this.activityPlace(binding,groupId),binding.presentation.activity?.model || '',binding.presentation.activity?.todoTitle || ''].filter((part:string)=>!!part).join(' · '))
-      .onClick(()=>this.openRow(binding.bound.value)).bindContextMenu(this.rowMenu(binding),ResponseType.LongPress)
+      .onClick((event: ClickEvent) => {
+        if (this.batchSelection.active) {
+          this.toggleAgentSelected(binding.bound.value, event);
+          return;
+        }
+        this.openRow(binding.bound.value);
+      }).bindContextMenu(this.rowMenu(binding),ResponseType.LongPress)
       .id('agent.'+binding.bound.value.group+'.'+binding.bound.value.manager+'.'+binding.bound.value.machine+'.'+binding.bound.value.id)
   }
 
@@ -1171,10 +2234,27 @@ export struct AgentListPage {
         } else {
           this.activitySession(binding,groupId,depth,false)
         }
-      }.width('100%').backgroundColor(this.isRowSelected(binding) ? Colors.selection : this.displayedAgentStyle==='cards'?Colors.grouped:Colors.surface)
+      }.width('100%').backgroundColor(
+        this.dropTargetAgentKey === binding.bound.value.key() || isBatchItemSelected(this.batchSelection, binding.bound.value.key()) || this.isRowSelected(binding)
+          ? Colors.selection
+          : this.focusedAgentKey() === binding.bound.value.key()
+            ? Colors.needsWash
+            : this.displayedAgentStyle==='cards'?Colors.grouped:Colors.surface
+      )
+       .border(
+         this.dropTargetAgentKey === binding.bound.value.key()
+           ? { width: 2, color: Colors.link, radius: PhoneStyle.cardRadius }
+           : isBatchItemSelected(this.batchSelection, binding.bound.value.key()) || this.focusedAgentKey() === binding.bound.value.key()
+             ? { width: 1.5, color: Colors.link, radius: PhoneStyle.cardRadius }
+             : { width: 0, color: Color.Transparent }
+       )
        .borderRadius({topLeft:!underProject && this.startsSurface(binding,groupId) && !groupId.includes('/project/') ? 26:0,topRight:!underProject && this.startsSurface(binding,groupId) && !groupId.includes('/project/') ? 26:0,
          bottomLeft:this.endsSurface(binding,groupId) && endOfSurface ? 26:0,bottomRight:this.endsSurface(binding,groupId) && endOfSurface ? 26:0})
     }.margin({left:this.floatingStatusCards && !underProject ? 0 : 4,right:this.floatingStatusCards && !underProject ? 0 : 4}).selectable(true).selected(this.isRowSelected(binding))
+      .allowDrop([uniformTypeDescriptor.UniformDataType.PLAIN_TEXT, uniformTypeDescriptor.UniformDataType.TEXT])
+      .onDragEnter(() => { this.dropTargetAgentKey = binding.bound.value.key(); Haptics.tick(); })
+      .onDragLeave(() => { if (this.dropTargetAgentKey === binding.bound.value.key()) this.dropTargetAgentKey = ''; })
+      .onDrop((event: DragEvent) => { this.handleAgentRowDrop(binding.bound.value, event); })
       .onVisibleAreaChange([0,1],(visible:boolean,ratio:number)=>this.onVisible(binding.bound.value,visible ? ratio : 0))
       .onDisAppear(()=>this.onVisible(binding.bound.value,0))
   }
@@ -1186,6 +2266,48 @@ export struct AgentListPage {
       else this.agentRow(this.taskRowsByKey.get(row.key())!,this.workspace.groupingMode,depth)
     }
   }
+  @Builder agentSwipeStart(row: ResourceRow) {
+    Button({ type: ButtonType.Normal }) {
+      Row({ space: Tokens.spaceXs }) {
+        SymbolGlyph(this.workspace.canMarkSeen(row) ? Symbols.check : Symbols.expand)
+          .fontSize('18vp').fontColor([this.workspace.canMarkSeen(row) ? Color.White : Colors.onAction])
+        Text(tr(this.workspace.canMarkSeen(row) ? 'agent_mark_seen' : 'open'))
+          .fontSize(Tokens.typeSize('caption', this.isCompact)).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption')).fontWeight(FontWeight.Medium).fontColor(this.workspace.canMarkSeen(row) ? Color.White : Colors.onAction)
+      }.padding({ left: Tokens.spaceL, right: Tokens.spaceL }).height('100%').alignItems(VerticalAlign.Center)
+    }
+    .backgroundColor(this.workspace.canMarkSeen(row) ? Colors.swipePositiveBg : Colors.action)
+    .height('100%')
+    .constraintSize({ minWidth: 80 })
+    .onClick(() => {
+      if (this.workspace.canMarkSeen(row)) {
+        Haptics.success();
+        this.workspace.markSeen(row).catch(() => undefined);
+      } else {
+        Haptics.tap();
+        this.openRow(row);
+      }
+    })
+  }
+
+  @Builder agentSwipeEnd(row: ResourceRow) {
+    Button({ type: ButtonType.Normal }) {
+      Row({ space: Tokens.spaceXs }) {
+        SymbolGlyph($r(this.workspace.isMuted(row) ? 'sys.symbol.bell' : 'sys.symbol.bell_slash'))
+          .fontSize('18vp').fontColor([Color.White])
+        Text(tr(this.workspace.isMuted(row) ? 'unmute' : 'mute'))
+          .fontSize(Tokens.typeSize('caption', this.isCompact)).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption')).fontWeight(FontWeight.Medium).fontColor(Color.White)
+      }.padding({ left: Tokens.spaceL, right: Tokens.spaceL }).height('100%').alignItems(VerticalAlign.Center)
+    }
+    .backgroundColor(Colors.swipeWarningBg)
+    .height('100%')
+    .constraintSize({ minWidth: 80 })
+    .enabled(this.workspace.rowOnline(row) && !this.workspace.busy)
+    .onClick(() => {
+      Haptics.tap();
+      this.workspace.toggleMute(row).catch(() => undefined);
+    })
+  }
+
   /** A row can show twice (its group and Needs you); the list reports the larger of the two. */
   private reportVisible(row: ResourceRow, copy: string, ratio: number): void {
     const key = row.key();
@@ -1210,6 +2332,23 @@ export struct AgentListPage {
     ListItem() {
       Column() {
         Row({ space: 12 }) {
+          if (this.batchSelection.active && !this.rail) {
+            Stack() {
+              Circle()
+                .width(22)
+                .height(22)
+                .fill(isBatchItemSelected(this.batchSelection, binding.bound.value.key()) ? Colors.action : Color.Transparent)
+                .stroke(isBatchItemSelected(this.batchSelection, binding.bound.value.key()) ? Colors.action : Colors.secondary)
+                .strokeWidth(1.5)
+              if (isBatchItemSelected(this.batchSelection, binding.bound.value.key())) {
+                SymbolGlyph(Symbols.check).fontSize('12vp').fontColor([Colors.onAction])
+              }
+            }
+            .width(24)
+            .height(24)
+            .flexShrink(0)
+            .id('agents.row.check.' + binding.bound.value.id)
+          }
           Stack({ alignContent: Alignment.BottomEnd }) {
             Stack() {
               if (binding.presentation.brand === 'codex') {
@@ -1217,7 +2356,7 @@ export struct AgentListPage {
               } else if (binding.presentation.brand === 'claude') {
                 Image($r('app.media.project_agent_claude')).width(18).height(18).objectFit(ImageFit.Contain)
               } else if (binding.presentation.provider) {
-                Text(binding.presentation.provider.slice(0, 1).toUpperCase()).fontSize('16vp').fontWeight(binding.presentation.status === 'agent_group_unread' && !binding.presentation.muted ? FontWeight.Bold : FontWeight.Medium).fontColor(Colors.ink)
+                Text(binding.presentation.provider.slice(0, 1).toUpperCase()).fontSize('16vp').minFontScale(1).maxFontScale(1).fontWeight(binding.presentation.status === 'agent_group_unread' && !binding.presentation.muted ? FontWeight.Bold : FontWeight.Medium).fontColor(Colors.ink)
               } else SymbolGlyph(Symbols.agent).fontSize('17vp').fontColor([this.rowStatusColor(binding.presentation)])
             }.width(36).height(36).backgroundColor(Colors.subtle).borderRadius(Tokens.radiusCapsule).opacity(binding.presentation.muted ? Tokens.mutedOpacity : 1)
             if (binding.presentation.tone === 'needs_you' && this.active && !this.environment.reduceMotion) {
@@ -1230,23 +2369,30 @@ export struct AgentListPage {
           }.width(36).height(36)
           Column({ space: 3 }) {
             Row({ space: 6 }) {
-              Text(this.rowTitle(binding)).fontSize(17).maxFontScale(Tokens.interfaceFontMaxScale).fontWeight(binding.presentation.status === 'agent_group_unread' && !binding.presentation.muted ? FontWeight.Bold : FontWeight.Medium)
+              Text(this.rowTitle(binding)).fontSize(Tokens.typeSize('cardTitle', this.isCompact)).minFontScale(Tokens.typeMinScale('cardTitle')).maxFontScale(Tokens.typeMaxScale('cardTitle')).fontWeight(binding.presentation.status === 'agent_group_unread' && !binding.presentation.muted ? FontWeight.Bold : FontWeight.Medium)
                 .fontColor(Colors.ink).layoutWeight(1).maxLines(this.narrowRow() ? 4 : 1)
                 .textOverflow({ overflow: TextOverflow.Ellipsis })
               if (binding.presentation.muted) { SymbolGlyph(Symbols.muted).fontSize('12vp').fontColor([Colors.secondary]) }
-              if (!this.narrowRow() && this.rowTime(binding.presentation)) Text(this.rowTime(binding.presentation)).fontSize(12).maxFontScale(Tokens.interfaceScaleFor(12)).fontColor(Colors.secondary)
+              if (!this.narrowRow() && this.rowTime(binding.presentation)) Text(this.rowTime(binding.presentation)).fontSize(Tokens.typeSize('label', this.isCompact)).minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.typeMaxScale('label')).fontFeature(Tokens.tabularNumerals).fontColor(Colors.secondary)
             }.width('100%').alignItems(VerticalAlign.Center)
-            if (binding.presentation.recentContent) {
+            if (this.workspace.sideUnreadSummary(binding.bound.value)) {
+              SideUnreadLine({
+                summary: this.workspace.sideUnreadSummary(binding.bound.value)!,
+                fontScale: this.environment.fontScale,
+                onOpenSide: (sideKey: string) => this.onOpenUnreadSide(binding.bound.value, sideKey)
+              })
+            }
+            if (binding.presentation.recentContent && !(this.workspace.sideUnreadSummary(binding.bound.value)?.replacesPreview)) {
               Row({ space: 6 }) {
-                Text(binding.presentation.recentContent).fontSize(15).maxFontScale(Tokens.interfaceScaleFor(15)).fontColor(Colors.secondary).layoutWeight(1)
+                Text(binding.presentation.recentContent).fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontColor(Colors.secondary).layoutWeight(1)
                   .maxLines(this.narrowRow() ? 4 : this.look.density === 'compact' ? 1 : 2).textOverflow({ overflow: TextOverflow.Ellipsis })
                 if (!this.narrowRow() && binding.presentation.tone === 'needs_you') {
-                  Text(tr('needs_you')).fontSize(11).maxFontScale(Tokens.interfaceScaleFor(11)).fontWeight(FontWeight.Medium).fontColor(Colors.needs)
+                  Text(tr('needs_you')).fontSize(Tokens.typeSize('badge', this.isCompact)).minFontScale(Tokens.typeMinScale('badge')).maxFontScale(Tokens.typeMaxScale('badge')).fontWeight(FontWeight.Medium).fontColor(Colors.needs)
                     .padding({ left: 6, right: 6, top: 2, bottom: 2 }).backgroundColor(Colors.selection).borderRadius(Tokens.radiusBadge).maxLines(1)
                 }
               }.width('100%').alignItems(VerticalAlign.Top)
             } else if (!this.narrowRow() && binding.presentation.tone === 'needs_you') {
-              Text(tr('needs_you')).fontSize(11).maxFontScale(Tokens.interfaceScaleFor(11)).fontWeight(FontWeight.Medium).fontColor(Colors.needs)
+              Text(tr('needs_you')).fontSize(Tokens.typeSize('badge', this.isCompact)).minFontScale(Tokens.typeMinScale('badge')).maxFontScale(Tokens.typeMaxScale('badge')).fontWeight(FontWeight.Medium).fontColor(Colors.needs)
                 .padding({ left: 6, right: 6, top: 2, bottom: 2 }).backgroundColor(Colors.selection).borderRadius(Tokens.radiusBadge).maxLines(1)
             }
           if (binding.presentation.rootTitle) {
@@ -1254,16 +2400,30 @@ export struct AgentListPage {
               if (binding.presentation.relativeKind === 'subtask') ToolGlyph({name:'agent', glyphSize:Tokens.meta, ink:Colors.teal})
               Text(tr('agent_family_owner').replace('{kind}',tr(binding.presentation.relativeKind === 'side' ? 'relation_side' : 'relation_task'))
                 .replace('{parent}',binding.presentation.rootTitle))
-                .fontSize(Tokens.caption).fontColor(Colors.secondary).layoutWeight(1).maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis})
+                .fontSize(Tokens.caption).minFontScale(Tokens.typeMinScaleFor(Tokens.caption)).maxFontScale(Tokens.interfaceScaleFor(Tokens.caption)).fontColor(Colors.secondary).layoutWeight(1).maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis})
             }.width('100%')
           }
             this.rowContext(binding.presentation.place || this.rowPlace(binding.presentation), this.needsStatusLabel(groupId) ? this.rowStatus(binding.presentation) : '',
               this.rowStatusColor(binding.presentation))
+            if (this.rowWaitLine(binding.presentation).text) {
+              Text(this.rowWaitLine(binding.presentation).text)
+                .fontSize(Tokens.typeSize('label', this.isCompact))
+                .minFontScale(Tokens.typeMinScale('label'))
+                .maxFontScale(Tokens.typeMaxScale('label'))
+                .fontFeature(Tokens.tabularNumerals)
+                .fontColor(this.waitTint(this.rowWaitLine(binding.presentation).tone))
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+            }
             if (this.narrowRow() && this.rowTime(binding.presentation)) {
-              Text(this.rowTime(binding.presentation)).fontSize(13).maxFontScale(Tokens.interfaceScaleFor(13)).fontColor(Colors.secondary)
+              Text(this.rowTime(binding.presentation)).fontSize(Tokens.typeSize('caption', this.isCompact)).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption')).fontFeature(Tokens.tabularNumerals).fontColor(Colors.secondary)
             }
           }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-          if (!this.rail && binding.presentation.familySummary) {
+          if (!this.rail && groupId === 'pinned' && this.pinnedReordering) {
+            this.pinReorderControls(binding.bound.value)
+          } else if (!this.rail && this.dropTargetAgentKey === binding.bound.value.key()) {
+            PersonaStatusPill({ tone: 'needs', label: tr('dnd_drop_hint_agent') })
+          } else if (!this.rail && binding.presentation.familySummary) {
             Column() {
               FamilyDisclosureButton({ label:tr(binding.presentation.familyKind), count:binding.presentation.familyCount, summary:binding.presentation.familySummary, expanded:this.workspace.familyExpanded(binding.bound.value),
                 identity:binding.bound.value.key(), owner:this.rowTitle(binding), toggle:() => this.toggleFamilyRow(binding.bound.value) })
@@ -1275,28 +2435,77 @@ export struct AgentListPage {
 
         if (!this.endsSurface(binding,groupId) && !this.rail) Divider().strokeWidth(0.5).color(Colors.divider).margin({ left: 57 })
       }.width('100%')
-    }.accessibilityGroup(true).accessibilityText(this.rowSpoken(binding))
+    }.accessibilityGroup(!(groupId === 'pinned' && !this.rail && this.pinnedReordering)).accessibilityText(this.rowSpoken(binding))
       .selectable(true).selected(this.isRowSelected(binding)).padding({left:18*Math.min(3,Math.max(0,depth))})
-      .backgroundColor(this.isRowSelected(binding) ? Colors.selection : Colors.surface)
-      .border({
-        width: {
-          top: !underProject && this.startsSurface(binding, groupId) ? PhoneStyle.surfaceEdgeWidth(0.5) : 0,
-          bottom: endOfSurface && this.endsSurface(binding, groupId) ? PhoneStyle.surfaceEdgeWidth(0.5) : 0,
-          left: PhoneStyle.surfaceEdgeWidth(0.5),
-          right: PhoneStyle.surfaceEdgeWidth(0.5)
-        },
-        color: PhoneStyle.cardBorder(this.environment.dark),
-        radius: {
-          topLeft: !underProject && this.startsSurface(binding, groupId) ? PhoneStyle.cardRadius : 0,
-          topRight: !underProject && this.startsSurface(binding, groupId) ? PhoneStyle.cardRadius : 0,
-          bottomLeft: endOfSurface && this.endsSurface(binding, groupId) ? PhoneStyle.cardRadius : 0,
-          bottomRight: endOfSurface && this.endsSurface(binding, groupId) ? PhoneStyle.cardRadius : 0
-        }
-      })
+      .backgroundColor(
+        this.dropTargetAgentKey === binding.bound.value.key() || isBatchItemSelected(this.batchSelection, binding.bound.value.key()) || this.isRowSelected(binding)
+          ? Colors.selection
+          : this.focusedAgentKey() === binding.bound.value.key()
+            ? Colors.needsWash
+            : Colors.surface
+      )
+      .border(
+        this.dropTargetAgentKey === binding.bound.value.key()
+          ? { width: 2, color: Colors.link, radius: PhoneStyle.cardRadius }
+          : isBatchItemSelected(this.batchSelection, binding.bound.value.key()) || this.focusedAgentKey() === binding.bound.value.key()
+            ? { width: 1.5, color: Colors.link, radius: PhoneStyle.cardRadius }
+            : {
+                width: {
+                  top: !underProject && this.startsSurface(binding, groupId) ? PhoneStyle.surfaceEdgeWidth(0.5) : 0,
+                  bottom: endOfSurface && this.endsSurface(binding, groupId) ? PhoneStyle.surfaceEdgeWidth(0.5) : 0,
+                  left: PhoneStyle.surfaceEdgeWidth(0.5),
+                  right: PhoneStyle.surfaceEdgeWidth(0.5)
+                },
+                color: PhoneStyle.cardBorder(this.environment.dark),
+                radius: {
+                  topLeft: !underProject && this.startsSurface(binding, groupId) ? PhoneStyle.cardRadius : 0,
+                  topRight: !underProject && this.startsSurface(binding, groupId) ? PhoneStyle.cardRadius : 0,
+                  bottomLeft: endOfSurface && this.endsSurface(binding, groupId) ? PhoneStyle.cardRadius : 0,
+                  bottomRight: endOfSurface && this.endsSurface(binding, groupId) ? PhoneStyle.cardRadius : 0
+                }
+              }
+      )
       .borderRadius({ topLeft: !underProject && this.startsSurface(binding,groupId) ? PhoneStyle.cardRadius : 0, topRight: !underProject && this.startsSurface(binding,groupId) ? PhoneStyle.cardRadius : 0,
         bottomLeft: endOfSurface && this.endsSurface(binding,groupId) ? PhoneStyle.cardRadius : 0, bottomRight: endOfSurface && this.endsSurface(binding,groupId) ? PhoneStyle.cardRadius : 0 })
       .shadow(endOfSurface && this.endsSurface(binding, groupId) ? PhoneStyle.cardElevation(this.environment.dark) : { radius: 0, color: Color.Transparent })
-      .onClick(() => this.openRow(binding.bound.value))
+      .allowDrop([uniformTypeDescriptor.UniformDataType.PLAIN_TEXT, uniformTypeDescriptor.UniformDataType.TEXT])
+      .onDragEnter(() => { this.dropTargetAgentKey = binding.bound.value.key(); Haptics.tick(); })
+      .onDragLeave(() => { if (this.dropTargetAgentKey === binding.bound.value.key()) this.dropTargetAgentKey = ''; })
+      .onDrop((event: DragEvent) => { this.handleAgentRowDrop(binding.bound.value, event); })
+      .swipeAction(!this.batchSelection.active ? {
+        start: {
+          builder: () => this.agentSwipeStart(binding.bound.value),
+          actionAreaDistance: 56,
+          onEnterActionArea: () => Haptics.selection(),
+          onAction: () => {
+            const row = binding.bound.value;
+            if (this.workspace.canMarkSeen(row)) {
+              Haptics.success();
+              this.workspace.markSeen(row).catch(() => undefined);
+            } else {
+              Haptics.tap();
+              this.openRow(row);
+            }
+          }
+        },
+        end: this.workspace.rowOnline(binding.bound.value) && !this.workspace.busy ? {
+          builder: () => this.agentSwipeEnd(binding.bound.value),
+          actionAreaDistance: 56,
+          onEnterActionArea: () => Haptics.selection(),
+          onAction: () => {
+            Haptics.tap();
+            this.workspace.toggleMute(binding.bound.value).catch(() => undefined);
+          }
+        } : undefined,
+        edgeEffect: SwipeEdgeEffect.Spring
+      } : undefined)
+      .onClick((event: ClickEvent) => {
+        if (this.batchSelection.active) {
+          this.toggleAgentSelected(binding.bound.value, event);
+          return;
+        }
+        this.openRow(binding.bound.value);
+      })
       .onVisibleAreaChange([0, 1], (visible: boolean, ratio: number) => this.reportVisible(binding.bound.value, groupId === NEEDS_GROUP ? NEEDS_GROUP : 'list', visible ? ratio : 0))
       .onDisAppear(() => this.reportVisible(binding.bound.value, groupId === NEEDS_GROUP ? NEEDS_GROUP : 'list', 0))
       .bindContextMenu(this.rowMenu(binding), ResponseType.LongPress)
@@ -1306,13 +2515,13 @@ export struct AgentListPage {
   @Builder rowContext(place: string, status: string, color: ResourceColor) {
     if ((place || status) && this.narrowRow()) {
       Column({ space: 3 }) {
-        if (status) Text(status).fontSize(12).maxFontScale(Tokens.interfaceScaleFor(12)).fontWeight(FontWeight.Medium).fontColor(color)
-        if (place) Text(place).fontSize(12).maxFontScale(Tokens.interfaceScaleFor(12)).fontColor(Colors.secondary).maxLines(3).textOverflow({overflow:TextOverflow.Ellipsis})
+        if (status) Text(status).fontSize(Tokens.typeSize('label', this.isCompact)).minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.typeMaxScale('label')).fontWeight(FontWeight.Medium).fontColor(color)
+        if (place) Text(place).fontSize(Tokens.typeSize('label', this.isCompact)).minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.typeMaxScale('label')).fontColor(Colors.secondary).maxLines(3).textOverflow({overflow:TextOverflow.Ellipsis})
       }.width('100%').alignItems(HorizontalAlign.Start)
     } else if (place || status) {
       Row({ space: 5 }) {
-        if (status) Text(status).fontSize(12).maxFontScale(Tokens.interfaceScaleFor(12)).fontWeight(FontWeight.Medium).fontColor(color).maxLines(1)
-        if (place) Text(place).fontSize(12).maxFontScale(Tokens.interfaceScaleFor(12)).fontColor(Colors.secondary).layoutWeight(1).maxLines(1)
+        if (status) Text(status).fontSize(Tokens.typeSize('label', this.isCompact)).minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.typeMaxScale('label')).fontWeight(FontWeight.Medium).fontColor(color).maxLines(1)
+        if (place) Text(place).fontSize(Tokens.typeSize('label', this.isCompact)).minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.typeMaxScale('label')).fontColor(Colors.secondary).layoutWeight(1).maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
       }.width('100%')
     }
@@ -1354,8 +2563,12 @@ export struct AgentListPage {
     } else if (event.type === TouchType.Move && event.touches.length === 1 && this.pullY >= 0) {
       const dy = event.touches[0].windowY - this.pullY, dx = Math.abs(event.touches[0].windowX - this.pullX);
       if (Math.abs(dy) >= 48 && Math.abs(dy) > 1.5 * dx) {
-        if (dy > 0 && !this.searchOpen) { this.revealedDuringPull = true; this.searchOpen = true; }
-        else if (dy < 0 && this.searchOpen) this.searchOpen = false;
+        if (dy > 0 && !this.searchOpen) {
+          this.revealedDuringPull = true;
+          Motion.run(this.getUIContext?.(), Motion.layout(this.environment?.reduceMotion ?? false), () => { this.searchOpen = true; });
+        } else if (dy < 0 && this.searchOpen) {
+          Motion.run(this.getUIContext?.(), Motion.layout(this.environment?.reduceMotion ?? false), () => { this.searchOpen = false; });
+        }
         this.pullY = -1;
       }
     } else this.pullY = -1;
@@ -1422,8 +2635,9 @@ export struct AgentListPage {
           .flexShrink(0)
 
           Text(tr('personal_agents'))
-            .fontSize(Tokens.typeSecondary)
-            .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeSecondary))
+            .fontSize(Tokens.typeSize('secondary', this.isCompact))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
             .fontWeight(FontWeight.Medium)
             .fontColor(Colors.ink)
             .maxLines(1)
@@ -1477,7 +2691,10 @@ export struct AgentListPage {
     this.searchEditing = editing; this.onSearchMode(editing);
   }
   private activateSearch(): void {
-    this.focusSearch = true; this.searchOpen = true;
+    this.focusSearch = true;
+    Motion.run(this.getUIContext(), Motion.layout(this.environment.reduceMotion), () => {
+      this.searchOpen = true;
+    });
     this.focusMountedSearch();
   }
   private focusMountedSearch(attempt:number=0): void {
@@ -1508,11 +2725,11 @@ export struct AgentListPage {
 
   @Builder searchControl() {
     Search({value:this.workspace.search,placeholder:tr('agents_search_prompt'),controller:this.searchField})
-      .maxFontScale(Tokens.interfaceFontMaxScale).height(44).margin(0)
+      .minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi')).constraintSize({ minHeight: 44 }).margin(0)
       .cancelButton({style:this.workspace.search ? CancelButtonStyle.INPUT : CancelButtonStyle.INVISIBLE})
       .textFont({size:Tokens.interfaceFontVp(17,this.environment.fontScale)}).placeholderFont({size:Tokens.interfaceFontVp(17,this.environment.fontScale)}).caretStyle({color:Colors.action})
-      .onFocus(() => { if (this.compactRoot) { this.focusSearch = false; this.searchOpen = true; this.setSearchEditing(true); } })
-      .onBlur(() => { if (!this.workspace.search) this.setSearchEditing(false); })
+      .onFocus(() => { this.setAgentInputFocus('search', true); if (this.compactRoot) { this.focusSearch = false; this.searchOpen = true; this.setSearchEditing(true); } })
+      .onBlur(() => { this.setAgentInputFocus('search', false); if (!this.workspace.search) this.setSearchEditing(false); })
       .onChange((value: string) => { if (this.compactRoot) this.searchOpen = true; this.workspace.setSearch(value); })
       .onAppear(() => this.focusMountedSearch()).id('agents.search')
   }
@@ -1532,6 +2749,9 @@ export struct AgentListPage {
       },(key:string)=>key)
       MenuItem({content:tr('phone_agent_display_title'),builder:()=>{this.displayChoices();}}).id('agents.display')
       MenuItem({content:tr('search_sessions')}).onClick(()=>this.activateSearch()).id('agents.search_reveal')
+      if (this.model.features.includes('terminal_panes')) {
+        MenuItem({content:tr('terminals_title')}).onClick(()=>{ Haptics.tap(); this.onOpenTerminals(); }).id('agents.grouping.terminals')
+      }
       MenuItem({content:tr('agent_filters_title')}).onClick(()=>this.filterSheetOpen=true).id('agents.grouping.filters')
     }
   }
@@ -1545,8 +2765,14 @@ export struct AgentListPage {
         .accessibilityCustomActions([{name:tr('search_sessions'),onAction:()=>this.activateSearch()}])
         .bindMenu(this.groupingMenu).id('agents.grouping.quick')
     } else {
-      Button({ type: ButtonType.Circle }) { SymbolGlyph(Symbols.filter).fontSize(Tokens.symbolFont).fontColor([Colors.link]) }.attributeModifier(ButtonStyles.chrome).accessibilityText(tr('agent_filter_button'))
-        .onClick(() => this.filterSheetOpen = true).id('agents.filter')
+      Row({ space: Tokens.spaceXs }) {
+        if (this.model.features.includes('terminal_panes')) {
+          Button({ type: ButtonType.Circle }) { SymbolGlyph($r('sys.symbol.code')).fontSize(Tokens.symbolFont).fontColor([Colors.link]) }.attributeModifier(ButtonStyles.chrome).accessibilityText(tr('terminals_title')).bindTips(tr('terminals_title'))
+            .onClick(() => { Haptics.tap(); this.onOpenTerminals(); }).id('agents.terminals')
+        }
+        Button({ type: ButtonType.Circle }) { SymbolGlyph(Symbols.filter).fontSize(Tokens.symbolFont).fontColor([Colors.link]) }.attributeModifier(ButtonStyles.chrome).accessibilityText(tr('agent_filter_button'))
+          .onClick(() => this.filterSheetOpen = true).id('agents.filter')
+      }
     }
   }
   private revealQuickFilter(key: string): void {
@@ -1582,6 +2808,32 @@ export struct AgentListPage {
     });
   }
 
+  @Builder agentIntroducedUnreadRow() {
+    if (this.model.hideAgentIntroducedUnread || (this.model.hideAgentIntroducedUnreadSupported && !this.model.agentIntroducedUnreadHintDismissed && !this.model.demo)) {
+      ListItem() {
+        Column() {
+          if (this.model.hideAgentIntroducedUnread) {
+            Button({ type: ButtonType.Normal }) {
+              Row({ space: 10 }) {
+                SymbolGlyph(Symbols.filter).fontSize(Tokens.interfaceFontVp(15, this.environment.fontScale)).fontColor([Colors.secondary])
+                Text(tr(this.workspace.revealAgentIntroducedUnread ? 'agents_agent_introduced_unread_shown' : 'agents_agent_introduced_unread_hidden').replace('{count}', String(this.workspace.agentIntroducedUnreadCount))).fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontFeature(Tokens.tabularNumerals).fontColor(Colors.secondary).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
+                Text(tr(this.workspace.revealAgentIntroducedUnread ? 'agents_agent_introduced_unread_hide' : 'agents_agent_introduced_unread_show')).fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontWeight(FontWeight.Medium).fontColor(Colors.link).maxLines(1)
+              }.width('100%').padding({ left: 16, right: 16 }).constraintSize({ minHeight: 44 })
+            }.width('100%').padding(0).backgroundColor(Color.Transparent).onClick(() => { Haptics.tap(); this.workspace.toggleRevealAgentIntroducedUnread(); }).id('agents.unread.agent_introduced_filter')
+          } else {
+            Column({ space: 6 }) {
+              Row({ space: 8 }) {
+                Text(tr(this.workspace.agentIntroducedUnreadCount === 1 ? 'agents_agent_introduced_unread_hint_one' : 'agents_agent_introduced_unread_hint').replace('{count}', String(this.workspace.agentIntroducedUnreadCount))).fontSize(Tokens.typeSize('caption', this.isCompact)).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption')).fontFeature(Tokens.tabularNumerals).fontColor(Colors.secondary).layoutWeight(1)
+                Button({ type: ButtonType.Circle }) { SymbolGlyph($r('sys.symbol.xmark')).fontSize('12vp').fontColor([Colors.tertiary]) }.width(28).height(28).responseRegion(ButtonStyles.touchRegion(28)).backgroundColor(Color.Transparent).accessibilityText(tr('agents_agent_introduced_unread_dismiss')).onClick(() => { Haptics.tap(); this.model.dismissAgentIntroducedUnreadHint(); }).id('agents.unread.agent_introduced_dismiss')
+              }.width('100%').alignItems(VerticalAlign.Top)
+              Button({ type: ButtonType.Normal }) { Text(tr('agents_agent_introduced_unread_enable')).fontSize(Tokens.typeSize('caption', this.isCompact)).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption')).fontWeight(FontWeight.Medium).fontColor(Colors.link) }.constraintSize({ minHeight: 36 }).padding({ left: 10, right: 10, top: 4, bottom: 4 }).backgroundColor(Colors.control).borderRadius(Tokens.radiusControl).enabled(!this.model.hideAgentIntroducedUnreadSaving).onClick(() => { Haptics.tap(); this.model.setHideAgentIntroducedUnread(true).then(() => this.workspace.rebuild()); }).id('agents.unread.agent_introduced_enable')
+            }.width('100%').alignItems(HorizontalAlign.Start).padding({ left: 14, right: 14, top: 10, bottom: 10 }).id('agents.unread.agent_introduced_hint')
+          }
+        }.width('100%').backgroundColor(Colors.surface).border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.environment.dark), radius: this.compactRoot && !this.rail ? Tokens.radiusPanel : Tokens.radiusCard }).shadow(PhoneStyle.cardElevation(this.environment.dark)).borderRadius(this.compactRoot && !this.rail ? Tokens.radiusPanel : Tokens.radiusCard)
+      }.margin({ left: this.floatingStatusCards ? 16 : 4, right: this.floatingStatusCards ? 16 : 4, top: 8, bottom: 4 })
+    }
+  }
+
   @Builder markAllSeenRow() {
     ListItem() {
       Button({ type: ButtonType.Normal }) {
@@ -1590,16 +2842,19 @@ export struct AgentListPage {
             .fontSize(Tokens.interfaceFontVp(16, this.environment.fontScale))
             .fontColor([Colors.link])
           Text(tr('agent_mark_all_seen'))
-            .fontSize(15)
-            .maxFontScale(Tokens.interfaceScaleFor(15))
+            .fontSize(Tokens.typeSize('secondary', this.isCompact))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
             .fontWeight(FontWeight.Medium)
             .fontColor(Colors.link)
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
             .layoutWeight(1)
           Text(String(this.workspace.unreadToMark().length))
-            .fontSize(13)
-            .maxFontScale(Tokens.interfaceScaleFor(13))
+            .fontSize(Tokens.typeSize('caption', this.isCompact))
+            .minFontScale(Tokens.typeMinScale('caption'))
+            .maxFontScale(Tokens.typeMaxScale('caption'))
+            .fontFeature(Tokens.tabularNumerals)
             .fontColor(Colors.secondary)
             .maxLines(1)
         }.width('100%').padding({ left: 16, right: 16 }).constraintSize({ minHeight: 44 })
@@ -1618,6 +2873,154 @@ export struct AgentListPage {
       .transition(Motion.fadeScale(this.environment.reduceMotion, 0.96))
   }
 
+  @Builder clearSeenRow() {
+    ListItem() {
+      Button({ type: ButtonType.Normal }) {
+        Row({ space: 10 }) {
+          SymbolGlyph($r('sys.symbol.xmark'))
+            .fontSize(Tokens.interfaceFontVp(15, this.environment.fontScale))
+            .fontColor([Colors.secondary])
+          Text(tr('agents_clear_seen').replace('{count}', String(this.workspace.clearSeenCount())))
+            .fontSize(Tokens.typeSize('secondary', this.isCompact))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
+            .fontFeature(Tokens.tabularNumerals)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(Colors.ink)
+            .maxLines(1)
+            .layoutWeight(1)
+        }.width('100%').padding({ left: 16, right: 16 }).constraintSize({ minHeight: Tokens.controlBar })
+      }
+      .width('100%')
+      .padding(0)
+      .backgroundColor(Colors.surface)
+      .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.environment.dark), radius: this.compactRoot && !this.rail ? Tokens.radiusPanel : Tokens.radiusCard })
+      .shadow(PhoneStyle.cardElevation(this.environment.dark))
+      .borderRadius(this.compactRoot && !this.rail ? Tokens.radiusPanel : Tokens.radiusCard)
+      .onClick(() => {
+        Haptics.tap();
+        this.workspace.clearFilterKept();
+      })
+      .id('agents.unread.clear_seen')
+    }.margin({ left: this.floatingStatusCards ? 16 : 4, right: this.floatingStatusCards ? 16 : 4, top: 4, bottom: 4 })
+  }
+
+  @Builder closeSpaceSheetBuilder() {
+    Column({ space: Tokens.spaceM }) {
+      PersonaSheetHeader({
+        title: tr('close_space_title').replace('{name}', this.closeSpaceTarget?.name || ''),
+        closeIdentity: 'closeSpace.close',
+        onClose: () => { if (!this.closeSpaceClosing) this.setCloseSpaceOpen(false); }
+      })
+      if (this.closeSpaceLoading) {
+        Row() {
+          LoadingProgress().width(Tokens.controlCompact).height(Tokens.controlCompact).color(Colors.link)
+        }.width('100%').justifyContent(FlexAlign.Center).padding(Tokens.spaceXl)
+      } else if (this.closeSpaceError) {
+        Column({ space: Tokens.spaceM }) {
+          Text(trError(this.closeSpaceError))
+            .fontSize(Tokens.typeSize('secondary', this.isCompact))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
+            .fontColor(Colors.danger)
+            .width('100%')
+          Button(tr('retry'), { type: ButtonType.Capsule })
+            .attributeModifier(ButtonStyles.secondary)
+            .onClick(() => { if (this.closeSpaceTarget) void this.loadCloseSpacePreview(this.closeSpaceTarget); })
+        }.width('100%').padding(Tokens.spaceL)
+      } else if (this.closeSpacePreview) {
+        Scroll() {
+          Column({ space: Tokens.spaceM }) {
+            if (this.closeSpacePreview.agents.length > 0) {
+              PersonaSectionLabel({ text: tr('agents') })
+              Column() {
+                ForEach(this.closeSpacePreview.agents, (agent: SpaceCloseAgent, index: number) => {
+                  if (index > 0) Divider().strokeWidth(Tokens.divider).color(Colors.divider).margin({ left: Tokens.spaceL })
+                  Column({ space: Tokens.spaceXxs }) {
+                    Text(agent.title || tr('agent_untitled'))
+                      .fontSize(Tokens.typeSize('bodyUi', this.isCompact))
+                      .minFontScale(Tokens.typeMinScale('bodyUi'))
+                      .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+                      .fontColor(Colors.ink)
+                      .maxLines(2)
+                    Text(this.closeSpaceAgentOutcomeLabel(agent))
+                      .fontSize(Tokens.typeSize('caption', this.isCompact))
+                      .minFontScale(Tokens.typeMinScale('caption'))
+                      .maxFontScale(Tokens.typeMaxScale('caption'))
+                      .fontColor(agent.outcome === 'blocked' ? Colors.working : Colors.secondary)
+                  }
+                  .width('100%')
+                  .alignItems(HorizontalAlign.Start)
+                  .padding(Tokens.spaceM)
+                  .id('closeSpace.agent')
+                }, (agent: SpaceCloseAgent) => agent.sessionId + ':' + agent.outcome)
+              }
+              .width('100%')
+              .backgroundColor(Colors.sheetCard)
+              .borderRadius(Tokens.radiusCard)
+              .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: Colors.hairlineGlass, radius: Tokens.radiusCard })
+              .clip(true)
+            }
+            if (this.closeSpacePreview.workspace) {
+              PersonaSectionLabel({ text: tr('close_space_workspace') })
+              Column({ space: Tokens.spaceXs }) {
+                Text(
+                  this.closeSpacePreview.workspace.action === 'close'
+                    ? tr('close_space_workspace_closes')
+                    : (this.closeSpacePreview.workspace.reason || tr('close_space_workspace_stays'))
+                )
+                  .fontSize(Tokens.typeSize('secondary', this.isCompact))
+                  .minFontScale(Tokens.typeMinScale('secondary'))
+                  .maxFontScale(Tokens.typeMaxScale('secondary'))
+                  .fontColor(Colors.ink)
+                  .width('100%')
+                if (this.closeSpacePreview.workspace.action === 'close' && this.closeSpacePreview.workspace.dirty > 0) {
+                  Text(tr('close_space_dirty').replace('{count}', String(this.closeSpacePreview.workspace.dirty)))
+                    .fontSize(Tokens.typeSize('secondary', this.isCompact))
+                    .minFontScale(Tokens.typeMinScale('secondary'))
+                    .maxFontScale(Tokens.typeMaxScale('secondary'))
+                    .fontFeature(Tokens.tabularNumerals)
+                    .fontColor(Colors.working)
+                    .width('100%')
+                    .id('closeSpace.dirty')
+                }
+              }
+              .width('100%')
+              .padding(Tokens.spaceM)
+              .backgroundColor(Colors.sheetCard)
+              .borderRadius(Tokens.radiusCard)
+              .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: Colors.hairlineGlass, radius: Tokens.radiusCard })
+            }
+            Text(tr(this.closeSpacePreview.ready ? 'close_space_footer' : 'close_space_blocked'))
+              .fontSize(Tokens.typeSize('caption', this.isCompact))
+              .minFontScale(Tokens.typeMinScale('caption'))
+              .maxFontScale(Tokens.typeMaxScale('caption'))
+              .fontColor(Colors.secondary)
+              .width('100%')
+            Button(tr('close_space_confirm'), { type: ButtonType.Capsule })
+              .constraintSize({ minHeight: Tokens.controlTouch })
+              .width('100%')
+              .fontSize(Tokens.typeSize('buttonPrimary', this.isCompact))
+              .minFontScale(Tokens.typeMinScale('buttonPrimary'))
+              .maxFontScale(Tokens.typeMaxScale('buttonPrimary'))
+              .fontColor(this.closeSpacePreview.ready ? Color.White : Colors.secondary)
+              .backgroundColor(this.closeSpacePreview.ready ? Colors.danger : Colors.control)
+              .enabled(this.closeSpacePreview.ready && !this.closeSpaceClosing)
+              .onClick(() => { void this.confirmCloseSpaceAction(); })
+              .id('closeSpace.confirm')
+          }
+          .width('100%')
+          .padding({ left: Tokens.spaceL, right: Tokens.spaceL, bottom: Tokens.spaceXl })
+        }
+        .width('100%')
+        .layoutWeight(1)
+      }
+    }
+    .width('100%')
+    .height('100%')
+    .backgroundColor(Colors.sheetBackground)
+  }
+
   @Builder filters() {
     if (!this.rail) Column({ space: this.compactRoot && this.searchVisible() ? 20 : 6 }) {
       if (this.searchVisible()) {
@@ -1626,51 +3029,82 @@ export struct AgentListPage {
           if (this.searchEditing) {
             Button({type:ButtonType.Circle}) { SymbolGlyph($r('sys.symbol.xmark')).fontSize('16vp').fontColor([Colors.ink]) }
               .width(44).height(44).padding(0).backgroundColor(Colors.control).accessibilityText(tr('cancel'))
-              .onClick(() => { Haptics.tap(); this.searchField.stopEditing(); this.workspace.setSearch(''); this.resetSearchReveal(); }).id('agents.search_cancel')
+              .onClick(() => {
+                Haptics.tap();
+                this.searchField.stopEditing();
+                this.workspace.setSearch('');
+                Motion.run(this.getUIContext(), Motion.layout(this.environment.reduceMotion), () => {
+                  this.resetSearchReveal();
+                });
+              }).id('agents.search_cancel')
           }
         }.width('100%').transition(Motion.slideFade(this.environment.reduceMotion, -8))
         else this.searchControl()
       }
       Row({ space: this.compactRoot ? 0 : 6 }) {
-        List({ scroller: this.quickScroller, space: Tokens.spaceXs }) {
+        List({ scroller: this.quickScroller, space: this.isCompact ? 2 : Tokens.spaceXs }) {
           ForEach(this.shownQuickFilters, (key: string) => {
             ListItem() {
               Button({ type: ButtonType.Capsule, stateEffect: false }) {
-                Row({ space: Tokens.spaceXs }) {
-                  if (key !== 'all' && key !== 'feishu' && key !== 'terminal') Circle().width(5).height(5)
+                Row({ space: this.isCompact ? 3 : Tokens.spaceXs }) {
+                  if (key !== 'all' && key !== 'feishu' && key !== 'terminal') Circle().width(this.isCompact ? 4 : 5).height(this.isCompact ? 4 : 5)
                     .fill(key === 'needsYou' ? Colors.needs : key === 'unread' ? Colors.unread : key === 'working' ? Colors.working : Colors.secondary)
-                  Text(tr(QUICK_LABELS[key])).fontSize(Tokens.interfaceFontVp(15,this.environment.fontScale))
-                    .fontWeight(FontWeight.Medium).fontColor(this.workspace.quickFilter === key ? Colors.link : Colors.ink).maxLines(1)
+                  Text(tr(QUICK_LABELS[key])).fontSize(Tokens.interfaceFontVp(this.isCompact ? 13 : this.compactRoot ? 14 : 15, this.environment.fontScale))
+                    .minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
+                    .fontWeight(this.workspace.quickFilter === key ? 600 : FontWeight.Medium)
+                    .fontColor(this.workspace.quickFilter === key ? Colors.link : Colors.ink).maxLines(1)
                   if (key !== 'all' && typeof this.workspace.filterCounts[key] === 'number') Text(String(Wire.number(this.workspace.filterCounts,key)))
-                    .fontSize(Tokens.interfaceFontVp(15,this.environment.fontScale)).fontWeight(FontWeight.Medium).fontFeature('tnum 1')
+                    .fontSize(Tokens.interfaceFontVp(this.isCompact ? 13 : this.compactRoot ? 14 : 15, this.environment.fontScale))
+                    .minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
+                    .fontFeature(Tokens.tabularNumerals).fontWeight(this.workspace.quickFilter === key ? 600 : FontWeight.Medium)
                     .fontColor(this.workspace.quickFilter === key ? Colors.link : Colors.secondary)
                 }
                 .backgroundColor(this.workspace.quickFilter === key ? Colors.selection : this.compactRoot ? Colors.surface : Colors.control)
+                .geometryTransition(this.workspace.quickFilter === key ? Motion.geometryId('agents.quick', 'active', this.environment.reduceMotion) : '')
                 .animation(this.workspace.quickFilter === key ? Motion.press(this.environment.reduceMotion) : undefined)
                 .borderRadius(Tokens.capsule)
-                .padding({ left: Tokens.spaceS, right: Tokens.spaceS, top: Tokens.spaceXs, bottom: Tokens.spaceXs })
+                .padding({ left: this.isCompact ? 6 : Tokens.spaceS, right: this.isCompact ? 6 : Tokens.spaceS, top: Tokens.spaceXs, bottom: Tokens.spaceXs })
                 .constraintSize({ minWidth: this.compactRoot ? 0 : this.quickHeight(), minHeight: this.compactRoot ? 0 : this.quickHeight() })
               }
-              .height(this.quickHeight()).constraintSize({minWidth:this.quickHeight()}).padding(0).backgroundColor(Color.Transparent)
+              .height(this.quickHeight()).constraintSize({minWidth:this.isCompact && key === 'all' ? 32 : this.compactRoot ? 36 : this.quickHeight()}).padding(0).backgroundColor(Color.Transparent)
               .accessibilityText(tr(QUICK_LABELS[key]))
               .accessibilityDescription(key !== 'all' && typeof this.workspace.filterCounts[key] === 'number' ? String(Wire.number(this.workspace.filterCounts,key)) : '')
               .accessibilitySelected(this.workspace.quickFilter === key)
               .responseRegion({x:0,y:0,width:'100%',height:this.quickHeight()})
               .onClick(() => {
                 Haptics.tap();
-                this.workspace.setQuickFilter(key);
+                Motion.run(this.getUIContext(), Motion.state(this.environment.reduceMotion), () => {
+                  this.workspace.setQuickFilter(key);
+                });
                 this.revealQuickFilter(key);
               }).id('agents.quick.' + key)
             }
           }, (key: string) => key)
         }
         .listDirection(Axis.Horizontal).alignListItem(ListItemAlign.Center).scrollBar(BarState.Off)
-        .contentStartOffset(Tokens.spaceXs).contentEndOffset(Tokens.spaceS)
+        .contentStartOffset(Tokens.spaceXs).contentEndOffset(this.isCompact ? Tokens.spaceXs : Tokens.spaceS)
         .fadingEdge(true, { fadingEdgeLength: LengthMetrics.vp(Tokens.spaceS) }).edgeEffect(EdgeEffect.None)
         .layoutWeight(1).height(this.quickHeight())
         .onSizeChange((_:SizeOptions,size:SizeOptions) => { this.quickViewportWidth = Number(size.width); })
         .id('agents.quick')
         if (this.compactRoot) Divider().vertical(true).strokeWidth(0.5).height(22*this.quickHeight()/44).color(Colors.divider)
+        if (!this.rail) {
+          Button({ type: ButtonType.Capsule }) {
+            Text(tr(this.batchSelection.active ? 'done' : 'batch_select_toggle'))
+              .fontSize(Tokens.typeSize('caption', this.isCompact))
+              .minFontScale(Tokens.typeMinScale('caption'))
+              .maxFontScale(Tokens.typeMaxScale('caption'))
+              .fontWeight(FontWeight.Medium)
+              .fontColor(this.batchSelection.active ? Colors.onAction : Colors.link)
+              .maxLines(1)
+          }
+          .constraintSize({ minHeight: Tokens.controlBar })
+          .padding({ left: Tokens.spaceS, right: Tokens.spaceS })
+          .backgroundColor(this.batchSelection.active ? Colors.action : Color.Transparent)
+          .accessibilityText(tr('batch_select_toggle'))
+          .onClick(() => this.toggleAgentBatchMode())
+          .id('agents.toolbar.select')
+        }
         this.filterControl()
       }.width('100%').height(this.quickHeight()).borderRadius(this.compactRoot ? Tokens.radiusCapsule : 0).clip(this.compactRoot)
         .backgroundColor(this.compactRoot ? Colors.surface : Color.Transparent)
@@ -1680,7 +3114,7 @@ export struct AgentListPage {
         Button({ type: ButtonType.Capsule }) {
           Row({ space: 5 }) {
             SymbolGlyph($r('sys.symbol.xmark')).fontSize('11vp').fontColor([Colors.link])
-            Text(this.machineLabel()).fontSize(13).maxFontScale(Tokens.navigationTextMaxScale).fontColor(Colors.link).flexShrink(1).maxLines(2)
+            Text(this.machineLabel()).fontSize(Tokens.typeSize('caption', this.isCompact)).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption')).fontColor(Colors.link).flexShrink(1).maxLines(2)
           }
         }.constraintSize({minHeight:44,maxWidth:'100%'}).padding({ left: 10, right: 10, top:3, bottom:3 }).backgroundColor(Colors.surface)
           .accessibilityText(this.machineLabel() + ' · ' + tr('clear')).onClick(() => this.selectMachine(0)).id('agents.machine.clear')
@@ -1691,14 +3125,22 @@ export struct AgentListPage {
   @Builder renameForm() {
     Column({ space: Tokens.gap }) {
       TextInput({ text: this.renameTitle, placeholder: tr('agent_title') }).onChange((value: string) => this.renameTitle = value)
+        .onFocus(() => this.setAgentInputFocus('rename_title', true))
+        .onBlur(() => this.setAgentInputFocus('rename_title', false))
+        .fontSize(Tokens.typeSize('bodyUi', this.isCompact)).minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi'))
+        .constraintSize({ minHeight: Tokens.controlBar })
         .id('agents.rename_title')
       TextInput({ text: this.renameTab, placeholder: tr('agent_tab_name') }).onChange((value: string) => this.renameTab = value)
+        .onFocus(() => this.setAgentInputFocus('rename_tab', true))
+        .onBlur(() => this.setAgentInputFocus('rename_tab', false))
+        .fontSize(Tokens.typeSize('bodyUi', this.isCompact)).minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi'))
+        .constraintSize({ minHeight: Tokens.controlBar })
         .id('agents.rename_tab')
       Row({ space: Tokens.gap }) {
         Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('save')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('save', true)]) }.attributeModifier(ButtonStyles.iconPrimary).accessibilityText(tr('save')).bindTips(tr('save')).enabled(!this.workspace.busy)
           .onClick(() => this.saveRename()).id('agents.rename_save')
       }.width('100%').justifyContent(FlexAlign.End)
-      if (this.workspace.error) Text(tr(this.workspace.error)).fontSize(Tokens.meta).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta))
+      if (this.workspace.error) Text(tr(this.workspace.error)).fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
         .fontColor($r('app.color.persona_danger')).width('100%')
     }.padding(Tokens.page).width('100%')
   }
@@ -1714,18 +3156,18 @@ export struct AgentListPage {
               Image($r('app.media.project_agent_openai')).width(20).height(20).objectFit(ImageFit.Contain).fillColor(Colors.ink)
             } else if (this.rowTitle(binding) || binding.presentation.provider) {
               Text((this.rowTitle(binding) || binding.presentation.provider).trim().slice(0, 1).toUpperCase())
-                .fontSize('15vp').fontWeight(FontWeight.Bold).fontColor(Colors.ink).maxLines(1)
+                .fontSize('15vp').minFontScale(1).maxFontScale(1).fontWeight(FontWeight.Bold).fontColor(Colors.ink).maxLines(1)
             } else {
               SymbolGlyph(Symbols.agent).fontSize('18vp').fontColor([Colors.secondary])
             }
           }
           .width(40)
           .height(40)
-          .backgroundColor(this.isRowSelected(binding) ? Colors.selection : Colors.surface)
+          .backgroundColor(this.dropTargetAgentKey === binding.bound.value.key() || this.isRowSelected(binding) ? Colors.selection : Colors.surface)
           .borderRadius(Tokens.radiusCapsule)
           .border({
-            width: this.isRowSelected(binding) ? 2 : PhoneStyle.surfaceEdgeWidth(0.5),
-            color: this.isRowSelected(binding) ? Colors.link : Colors.divider,
+            width: this.dropTargetAgentKey === binding.bound.value.key() || this.isRowSelected(binding) ? 2 : PhoneStyle.surfaceEdgeWidth(0.5),
+            color: this.dropTargetAgentKey === binding.bound.value.key() || this.isRowSelected(binding) ? Colors.link : Colors.divider,
             radius: Tokens.radiusCapsule
           })
           .shadow(PhoneStyle.cardElevation(this.environment.dark))
@@ -1750,6 +3192,10 @@ export struct AgentListPage {
         Haptics.selection();
         this.openRow(binding.bound.value);
       })
+      .allowDrop([uniformTypeDescriptor.UniformDataType.PLAIN_TEXT, uniformTypeDescriptor.UniformDataType.TEXT])
+      .onDragEnter(() => { this.dropTargetAgentKey = binding.bound.value.key(); Haptics.tick(); })
+      .onDragLeave(() => { if (this.dropTargetAgentKey === binding.bound.value.key()) this.dropTargetAgentKey = ''; })
+      .onDrop((event: DragEvent) => { this.handleAgentRowDrop(binding.bound.value, event); })
       .bindContextMenu(this.rowMenu(binding), ResponseType.LongPress)
       .id('agent.rail.' + binding.bound.value.id)
     }
@@ -1795,10 +3241,10 @@ export struct AgentListPage {
         Button({type:ButtonType.Normal}) {
           Row({space:Tokens.inset}) {
             SymbolGlyph(Symbols.folder).fontSize('16vp').fontColor([Colors.secondary])
-            Text(this.groupTitle(group.value)).fontSize(16).maxFontScale(Tokens.interfaceScaleFor(16))
+            Text(this.groupTitle(group.value)).fontSize(Tokens.userBody).minFontScale(Tokens.typeMinScaleFor(Tokens.userBody)).maxFontScale(Tokens.interfaceScaleFor(Tokens.userBody)).maxFontScale(Tokens.interfaceScaleFor(16))
               .fontColor(Colors.ink).fontWeight(FontWeight.Medium).maxLines(2)
               .textOverflow({overflow:TextOverflow.Ellipsis}).layoutWeight(1).textAlign(TextAlign.Start)
-            Text(String(group.value.totalRowCount)).fontSize(Tokens.toolLabel)
+            Text(String(group.value.totalRowCount)).fontSize(Tokens.toolLabel).minFontScale(Tokens.typeMinScaleFor(Tokens.toolLabel)).maxFontScale(Tokens.interfaceScaleFor(Tokens.toolLabel))
               .maxFontScale(Tokens.interfaceScaleFor(13)).fontColor(Colors.secondary)
             SymbolGlyph(group.value.folded ? Symbols.expand : Symbols.down).fontSize('11vp').fontColor([Colors.tertiary])
           }.width('100%').constraintSize({minHeight:Tokens.touch}).padding({left:Tokens.page,right:Tokens.page,top:4,bottom:4})
@@ -1819,7 +3265,7 @@ export struct AgentListPage {
           Text(binding.value.capped ? (binding.value.rows.length === binding.value.totalRowCount ? tr('agent_collapse') :
             tr('agent_show_all_count').replace('{count}',String(binding.value.totalRowCount))) :
             String(binding.value.totalRowCount-binding.value.rows.length)+' '+tr('agent_group_more_idle'))
-            .fontSize(Tokens.meta).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta)).fontColor(Colors.link).layoutWeight(1)
+            .fontSize(Tokens.meta).minFontScale(Tokens.typeMinScaleFor(Tokens.meta)).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta)).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta)).fontColor(Colors.link).layoutWeight(1)
           SymbolGlyph(Symbols.down).fontSize(Tokens.symbolFont).fontColor([Colors.link])
         }.width('100%').padding(Tokens.page).constraintSize({ minHeight: Tokens.touch })
       }.type(ButtonType.Normal).buttonStyle(ButtonStyleMode.TEXTUAL)
@@ -1832,7 +3278,7 @@ export struct AgentListPage {
   @Builder spaceListItem(line: SpaceListLine) {
     if (line.kind === 'quiet') {
       ListItem() {
-        Text(tr('agent_group_quiet_spaces')).fontSize(Tokens.toolLabel).maxFontScale(Tokens.interfaceScaleFor(13))
+        Text(tr('agent_group_quiet_spaces')).fontSize(Tokens.toolLabel).minFontScale(Tokens.typeMinScaleFor(Tokens.toolLabel)).maxFontScale(Tokens.interfaceScaleFor(Tokens.toolLabel)).maxFontScale(Tokens.interfaceScaleFor(13))
           .fontWeight(FontWeight.Medium).fontColor(Colors.secondary)
           .padding({left:Tokens.page,right:Tokens.page,top:Tokens.section,bottom:Tokens.gap})
           .width('100%').textAlign(TextAlign.Start).id('agents.quiet.heading')
@@ -1858,12 +3304,11 @@ export struct AgentListPage {
       List({ scroller: this.agentScroller }) {
         if (this.workspace.loading && !this.railBindings.length) {
           ListItem() {
-            Row() { LoadingProgress().width(24).height(24) }
-              .width('100%').justifyContent(FlexAlign.Center).padding({ top: 12, bottom: 12 })
+            PersonaSkeleton({ variant: 'rail_avatar', rows: 4, compact: true, identity: 'agents.rail.skeleton' })
           }
         }
-        ForEach(this.railBindings, (rowBinding: BoundAgentRow) => this.railAvatar(rowBinding), (rowBinding: BoundAgentRow) => rowBinding.key)
-      }
+        ForEach(this.railBindings, (rowBinding: BoundAgentRow) => this.railAvatar(rowBinding), (rowBinding: BoundAgentRow) => rowBinding.key + ':' + (this.dropTargetAgentKey === rowBinding.bound.value.key() ? 'd' : '0'))
+      }.cachedCount(5)
       .width('100%')
       .height('100%')
       .alignListItem(ListItemAlign.Center)
@@ -1874,22 +3319,57 @@ export struct AgentListPage {
     } else {
       List({scroller:this.agentScroller}) {
         if (!this.workspace.hasRows() && !this.workspace.loading && this.workspace.sourceProblem()) {
-          ListItem() { Text(tr(this.workspace.sourceProblem())).fontSize(Tokens.meta).fontColor(Colors.secondary).padding(Tokens.page) }.id('agents.unavailable')
-        } else if ((this.workspace.loading || this.workspace.awaitingSource()) && !this.workspace.hasRows()) ListItem() { LoadingProgress().height(Tokens.touch).width(Tokens.touch).padding(Tokens.page) }
+          ListItem() { Text(tr(this.workspace.sourceProblem())).fontSize(Tokens.meta).minFontScale(Tokens.typeMinScaleFor(Tokens.meta)).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta)).fontColor(Colors.secondary).padding(Tokens.page) }.id('agents.unavailable')
+        } else if ((this.workspace.loading || this.workspace.awaitingSource()) && !this.workspace.hasRows()) ListItem() {
+          PersonaSkeleton({ variant: 'list_row', rows: 4, identity: 'agents.skeleton' })
+        }
         if (!this.externalSearchControls && shouldShowPersonalAgentsHeading(this.workspace.quickFilter, this.workspace.search, this.personalAgentCount)) this.personalAgentsHeadingRow()
+        if (this.workspace.quickFilter === 'unread' && this.workspace.agentIntroducedUnreadCount > 0) this.agentIntroducedUnreadRow()
         if (this.workspace.quickFilter === 'unread' && this.workspace.unreadToMark().length > 0) this.markAllSeenRow()
+        if (this.workspace.clearSeenCount() > 0 && (this.workspace.heldSeenCount > 0 || (this.workspace.quickFilter === 'unread' && this.workspace.keepSeenUnread))) this.clearSeenRow()
         if (this.workspace.groupingMode === 'space') {
           Repeat<SpaceListLine>(this.spaceListLines).each((entry: RepeatItem<SpaceListLine>) => {
             this.spaceListItem(entry.item)
-          }).key((line: SpaceListLine) => line.key).virtualScroll({totalCount:this.spaceListLines.length,reusable:false})
+          }).key((line: SpaceListLine) =>
+            line.key + ':' + (this.batchSelection.active ? 's' : 'n') + ':' +
+            (line.row && isBatchItemSelected(this.batchSelection, line.row.bound.value.key()) ? '1' : '0') + ':' +
+            (line.row && this.dropTargetAgentKey === line.row.bound.value.key() ? 'd' : '0') + ':' +
+            (line.row && this.focusedAgentKey() === line.row.bound.value.key() ? 'f' : '0') +
+            (line.group.value.id === 'pinned'
+              ? ':' + (this.pinnedReordering ? 'r' : 'v') + ':' +
+                (line.row
+                  ? (this.workspace.canMovePin(line.row.bound.value, 'up') ? 'u' : '0') +
+                    (this.workspace.canMovePin(line.row.bound.value, 'down') ? 'd' : '0')
+                  : String(line.group.rows.findIndex((r: BoundAgentRow) => r.key === line.key)))
+              : '')
+          ).virtualScroll({
+            totalCount: this.spaceListLines.length,
+            reusable: false,
+            memoryOptimizationStrategy: RepeatMemOptStrategy.ENABLE_AUTO_CACHE_OPTIMIZATION
+          })
         } else ForEach(this.groupBindings, (binding: BoundAgentGroup) => {
             ListItemGroup({ header: () => this.groupHeader(binding) }) {
               Repeat<BoundAgentRow>(this.displayRows(binding)).each((entry: RepeatItem<BoundAgentRow>) => {
                 this.groupRow(entry.item, binding.value.id, binding.value.presentation !== 'app-project' || binding.value.lastProject)
-              }).key((row: BoundAgentRow) => row.key).virtualScroll({totalCount:this.displayRows(binding).length,reusable:false})
+              }).key((row: BoundAgentRow) =>
+                row.key + ':' + (this.batchSelection.active ? 's' : 'n') + ':' +
+                (isBatchItemSelected(this.batchSelection, row.bound.value.key()) ? '1' : '0') + ':' +
+                (this.dropTargetAgentKey === row.bound.value.key() ? 'd' : '0') + ':' +
+                (this.focusedAgentKey() === row.bound.value.key() ? 'f' : '0') +
+                (binding.value.id === 'pinned'
+                  ? ':' + (this.pinnedReordering ? 'r' : 'v') + ':' +
+                    String(binding.rows.findIndex((r: BoundAgentRow) => r.key === row.key)) + ':' +
+                    (this.workspace.canMovePin(row.bound.value, 'up') ? 'u' : '0') +
+                    (this.workspace.canMovePin(row.bound.value, 'down') ? 'd' : '0')
+                  : '')
+              ).virtualScroll({
+                totalCount: this.displayRows(binding).length,
+                reusable: false,
+                memoryOptimizationStrategy: RepeatMemOptStrategy.ENABLE_AUTO_CACHE_OPTIMIZATION
+              })
             }.id('agents.group.' + binding.value.id)
             if (this.hasGroupOverflow(binding)) this.groupOverflow(binding)
-          }, (binding: BoundAgentGroup) => binding.key)
+          }, (binding: BoundAgentGroup) => this.agentGroupKey(binding))
         if (this.workspace.groupingMode === 'repo') {
           AgentRepositoryRows({model:this.model,workspace:this.workspace,catalog:this.projectCatalog,rows:this.workspace.unpinnedRows,
             rowActions:(row:ResourceRow,spaceName:string)=>{this.sessionMenu(row,spaceName);},
@@ -1899,24 +3379,88 @@ export struct AgentListPage {
           Repeat<AgentTaskSection>(this.taskSections).each((entry:RepeatItem<AgentTaskSection>) => {
             AgentTaskGroupRows({section:entry.item,workspace:this.workspace,phone:this.compactRoot && !this.rail,onOpen:(row:ResourceRow)=>this.openRow(row),
               onOpenTodo:(row:ResourceRow)=>this.onOpenTodo(row),
+              hasSessionRow:(key:string):boolean=>this.taskRowsByKey.has(key),
               rowContent:(row:ResourceRow,depth:number):void=>this.taskRow(row,depth)})
-          }).key((section:AgentTaskSection)=>section.key)
+          }).key((section:AgentTaskSection)=>this.taskSectionKey(section))
         } else if (!this.workspace.hasRows() && !this.workspace.loading && !this.workspace.awaitingSource()) ListItem() {
-          Text(tr(this.workspace.search ? 'no_results' : 'empty')).fontSize(Tokens.meta).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta)).padding(Tokens.page).width('100%')
+          PersonaEmptyState({
+            symbol: this.workspace.search ? Symbols.search : Symbols.agents,
+            title: this.workspace.search ? tr('craft_empty_search_title') : tr('craft_empty_agents_title'),
+            message: this.workspace.search ? tr('craft_empty_search_hint') : tr('craft_empty_agents_hint'),
+            actionLabel: this.workspace.search ? tr('craft_empty_clear_search') : tr('refresh'),
+            identity: 'agents.empty.state',
+            onAction: () => {
+              if (this.workspace.search) {
+                this.workspace.setSearch('');
+              } else {
+                void this.workspace.refresh(this.model);
+              }
+            }
+          })
         }.id('agents.empty')
-      }.cachedCount(2).width('100%').height('100%').onSizeChange((_:SizeOptions,size:SizeOptions)=>{this.listWidth=Number(size.width);}).padding({ left: this.floatingStatusCards ? 0 : 12, right: this.floatingStatusCards ? 0 : 12, bottom: Tokens.listTail }).backgroundColor(Colors.grouped)
+      }.cachedCount(5).width('100%').height('100%').onSizeChange((_:SizeOptions,size:SizeOptions)=>{this.listWidth=Number(size.width);}).padding({ left: this.floatingStatusCards ? 0 : 12, right: this.floatingStatusCards ? 0 : 12, bottom: this.batchSelection.active ? 132 : Tokens.listTail }).backgroundColor(Colors.grouped)
         .onScrollStart(() => { this.listMoving = true; })
         .onScrollStop(() => this.finishListScroll())
         .onTouch((event: TouchEvent) => this.trackPull(event)).id('agents.list.'+this.workspace.groupingMode)
     }
   }
 
+  @Builder hubCompatBanner() {
+    Row({ space: Tokens.spaceS }) {
+      SymbolGlyph($r('sys.symbol.exclamationmark_triangle_fill'))
+        .fontSize('15vp')
+        .fontColor([this.model.hubCompat === 'appTooOld' ? Colors.danger : Colors.working])
+        .accessibilityLevel('no')
+      Text(tr(this.model.hubCompat === 'appTooOld' ? 'hub_compat_app_too_old' : 'hub_compat_hub_too_old'))
+        .fontSize(Tokens.typeSize('secondary', this.isCompact))
+        .minFontScale(Tokens.typeMinScale('secondary'))
+        .maxFontScale(Tokens.typeMaxScale('secondary'))
+        .fontColor(Colors.ink)
+        .layoutWeight(1)
+        .id('agents.hub_compat.message')
+      if (this.model.hubCompat === 'appTooOld') {
+        Button(tr('retry'), { buttonStyle: ButtonStyleMode.TEXTUAL })
+          .constraintSize({ minHeight: Tokens.controlBar })
+          .fontSize(Tokens.typeSize('label', this.isCompact))
+          .minFontScale(Tokens.typeMinScale('label'))
+          .maxFontScale(Tokens.typeMaxScale('label'))
+          .fontColor(Colors.link)
+          .onClick(() => { Haptics.tap(); void this.model.foregrounded(); })
+          .id('agents.hub_compat.retry')
+      } else {
+        Button(tr('hub_compat_update_hub'), { buttonStyle: ButtonStyleMode.TEXTUAL })
+          .constraintSize({ minHeight: Tokens.controlBar })
+          .fontSize(Tokens.typeSize('label', this.isCompact))
+          .minFontScale(Tokens.typeMinScale('label'))
+          .maxFontScale(Tokens.typeMaxScale('label'))
+          .fontColor(Colors.link)
+          .onClick(() => { Haptics.tap(); this.onOpenHubUpdate(); })
+          .id('agents.hub_compat.update')
+        Button(tr('hub_compat_dismiss'), { buttonStyle: ButtonStyleMode.TEXTUAL })
+          .constraintSize({ minHeight: Tokens.controlBar })
+          .fontSize(Tokens.typeSize('label', this.isCompact))
+          .minFontScale(Tokens.typeMinScale('label'))
+          .maxFontScale(Tokens.typeMaxScale('label'))
+          .fontColor(Colors.secondary)
+          .onClick(() => { Haptics.tap(); this.model.dismissHubCompatNotice(); })
+          .id('agents.hub_compat.dismiss')
+      }
+    }
+    .width('100%')
+    .padding({ left: Tokens.page, right: Tokens.inset, top: Tokens.spaceXs, bottom: Tokens.spaceXs })
+    .backgroundColor(this.model.hubCompat === 'appTooOld' ? Colors.dangerWash : Colors.workingWash)
+    .alignItems(VerticalAlign.Center)
+    .id('agents.hub_compat.banner')
+  }
+
   build() {
+    Stack({ alignContent: Alignment.Bottom }) {
     Column() {
       if (!this.externalSearchControls) this.filters()
-      if (!this.rail && this.model.directoryUnavailable > 0) Text(tr('directory_partly_unavailable')).fontSize(Tokens.meta).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta)).fontColor($r('sys.color.font_secondary')).padding(Tokens.inset).width('100%')
-      if (!this.rail && this.decisions.error) Text(tr(this.decisions.error)).fontSize(Tokens.meta).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta)).fontColor(Colors.danger).padding(Tokens.inset).width('100%')
-      if (!this.rail && this.workspace.error && !this.editorOpen) Text(tr(this.workspace.error)).fontSize(Tokens.meta).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta))
+      if (!this.externalSearchControls && this.model.showHubCompatBanner()) this.hubCompatBanner()
+      if (!this.rail && this.model.directoryUnavailable > 0) Text(tr('directory_partly_unavailable')).fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontColor($r('sys.color.font_secondary')).padding(Tokens.inset).width('100%')
+      if (!this.rail && this.decisions.error) Text(tr(this.decisions.error)).fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontColor(Colors.danger).padding(Tokens.inset).width('100%')
+      if (!this.rail && this.workspace.error && !this.editorOpen) Text(tr(this.workspace.error)).fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
         .fontColor($r('app.color.persona_danger')).padding(Tokens.inset).width('100%')
       if (this.externalSearchControls || this.rail) {
         Column() {
@@ -1929,12 +3473,55 @@ export struct AgentListPage {
         title: { title: tr('agent_filters_title') }, height: SheetSize.FIT_CONTENT, showClose: true,
         onAppear: () => { this.filterReady = true; this.measureFilters(); }, onDisappear: () => this.filterReady = false
       })
+      Column() {}
+        .width(0).height(0)
+        .bindSheet($$this.editorOpen, this.renameForm(), { title: { title: tr('rename') }, height: SheetSize.MEDIUM, showClose: true })
+      Column() {}
+        .width(0).height(0)
+        .bindSheet($$this.personalAgentsSheetOpen, this.personalAgentsSheetBuilder(), { height: SheetSize.LARGE, showClose: false, dragBar: true, backgroundColor: Colors.sheetBackground })
+      Column() {}
+        .width(0).height(0)
+        .bindSheet($$this.closeSpaceOpen, this.closeSpaceSheetBuilder(), { height: SheetSize.MEDIUM, detents: [SheetSize.MEDIUM, SheetSize.LARGE], showClose: false, dragBar: true, backgroundColor: Colors.sheetBackground,
+          onWillDismiss: (action: DismissSheetAction) => { if (!this.closeSpaceClosing) action.dismiss(); },
+          onDisappear: () => { this.setCloseSpaceOpen(false); this.closeSpaceTarget = null; this.closeSpacePreview = null; this.closeSpaceEpoch++; } })
+      Column() {}
+        .width(0).height(0)
+        .bindSheet($$this.wtCleanupOpen, this.worktreeCleanupSheetBuilder(), {
+          height: SheetSize.MEDIUM,
+          showClose: false,
+          backgroundColor: Colors.sheetBackground,
+          onWillDismiss: (action: DismissSheetAction) => { if (!this.wtCleanupBusy) action.dismiss(); },
+          onDisappear: () => {
+            if (this.wtCleanupRow) this.workspace.dropTerminalCloseOffer(this.wtCleanupRow);
+            this.wtCleanupOccupiedOffer = undefined;
+          }
+        })
     }.width('100%').height('100%').backgroundColor(Colors.grouped)
       .onAreaChange((_previous:Area,area:Area) => {
         const y=Number(area.globalPosition.y);
         if (this.compactRoot && Math.abs(y-this.pageOriginY)>0.2) this.pageOriginY=y;
       })
-      .bindSheet($$this.editorOpen, this.renameForm(), { title: { title: tr('rename') }, height: SheetSize.MEDIUM, showClose: true })
-      .bindSheet($$this.personalAgentsSheetOpen, this.personalAgentsSheetBuilder(), { height: SheetSize.LARGE, showClose: false, dragBar: true, backgroundColor: Colors.sheetBackground })
+      .onBlur(() => { this.shiftHeld = false; })
+      .onKeyEvent((event: KeyEvent) => this.handleAgentListKey(event))
+
+    if (this.batchSelection.active && !this.rail) {
+      Column() {
+        BatchSelectionBar({
+          selectedCount: this.batchSelection.selectedIds.length,
+          totalCount: this.visibleAgentIds().length,
+          busy: this.batchBusy || this.workspace.busy,
+          actions: this.agentBatchActions(),
+          barIdentity: 'agents.batch.bar',
+          onSelectAll: () => { this.batchSelection = selectAllBatchItems(this.visibleAgentIds()); },
+          onClearAll: () => { this.batchSelection = clearBatchItems(this.batchSelection); },
+          onCancel: () => { this.batchSelection = exitBatchSelection(); this.shiftHeld = false; },
+          onAction: (actionId: string) => { this.handleAgentBatchAction(actionId); }
+        })
+      }
+      .width('100%')
+      .padding({ left: Tokens.page, right: Tokens.page, bottom: Tokens.spaceM })
+      .alignItems(HorizontalAlign.Center)
+    }
+    }.width('100%').height('100%')
   }
 }

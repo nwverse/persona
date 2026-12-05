@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_todo
+
 package assistant
 
 import (
@@ -39,8 +41,8 @@ func TestTodosV2AttentionPrefsSettingsReadWriteAndValidation(t *testing.T) {
 
 	// Defaults when never written.
 	def := getView(s)
-	if def.TodosV2 {
-		t.Fatalf("default todos_v2 = true, want false")
+	if !def.TodosV2 {
+		t.Fatal("default todos_v2 is off, want on")
 	}
 	if def.TodosV2AutoSeen != todosV2AutoSeenAllAutonomous {
 		t.Fatalf("default todos_v2_auto_seen = %q, want %q", def.TodosV2AutoSeen, todosV2AutoSeenAllAutonomous)
@@ -118,7 +120,7 @@ func TestTodosV2AttentionPrefsSettingsReadWriteAndValidation(t *testing.T) {
 	}
 
 	// Persist non-default values together with todos_v2=true and verify reload from store.
-	putRaw(`{"todos_v2":true,"expected_todos_v2":false,"todos_v2_auto_seen":"subtasks","todos_v2_pending_review_sla_hours":0,"todos_v2_can_wait_sla_hours":72,"todos_v2_fold_children":false}`, http.StatusOK)
+	putRaw(`{"todos_v2":true,"expected_todos_v2":true,"todos_v2_auto_seen":"subtasks","todos_v2_pending_review_sla_hours":0,"todos_v2_can_wait_sla_hours":72,"todos_v2_fold_children":false}`, http.StatusOK)
 	// Stale expected_todos_v2 still returns 409 conflict cleanly.
 	putRaw(`{"todos_v2":false,"expected_todos_v2":false}`, http.StatusConflict)
 
@@ -327,7 +329,7 @@ func TestTodosV2AttentionPrefsPendingReviewSLA(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	sectionOf := func() string {
+	sectionOf := func() assistantwire.TodoListSection {
 		t.Helper()
 		list, p, err := s.todosViewed(ctx, true)
 		if err != nil {
@@ -450,7 +452,7 @@ func TestTodosV2AttentionPrefsCanWaitSLA(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	sectionOf := func() string {
+	sectionOf := func() assistantwire.TodoListSection {
 		t.Helper()
 		return s.todoProjectionOf(ctx, rows, now).byID()[td.ID].Section
 	}
@@ -485,6 +487,7 @@ func TestTodosV2AttentionPrefsCanWaitSLA(t *testing.T) {
 
 func TestTodosV2AttentionPrefsFoldChildrenAndRollback(t *testing.T) {
 	s, _, _ := briefService(t, "Board projection fold_children preference and rollback")
+	setTodosV2Enabled(t, s, false)
 
 	if out, bad := tool(t, s, "todo_create", map[string]any{"title": "Goal Fold Pref"}); bad {
 		t.Fatal(out)

@@ -146,17 +146,21 @@ type reviewDecision struct {
 	WhyOwner, Headline, Reason, EvidenceDetail, Recommend, CostOfWaiting, CostOfWaitingFull string
 	Options                                                                                 []DecisionOption
 	OptionLeadsFull                                                                         []string
+	OptionFollowUps                                                                         []*compositeBotMessage
+	VisualEvidence                                                                          *visualEvidence
 }
 
 // decisionSpec holds the raw fields of a needs_user decision before validation and splitting.
 type decisionSpec struct {
-	WhyOwner       string
-	Headline       string
-	Reason         string
-	EvidenceDetail string
-	Recommend      string
-	CostOfWaiting  string
-	Options        []DecisionOption
+	WhyOwner        string
+	Headline        string
+	Reason          string
+	EvidenceDetail  string
+	Recommend       string
+	CostOfWaiting   string
+	Options         []DecisionOption
+	OptionFollowUps []*compositeBotMessage
+	VisualEvidence  *visualEvidence
 }
 
 // decisionPushLevel is the push level of a decision the owner is asked, by why it is theirs. Choosing what comes
@@ -287,8 +291,18 @@ func readDecisionSpec(in decisionSpec, modelLed bool) (reviewDecision, error) {
 		CostOfWaitingFull: costOfWaitingFull,
 	}
 	var optionLeadsFull []string
+	var optionFollowUps []*compositeBotMessage
 	anyLeadsOverflow := false
-	for _, o := range in.Options {
+	anyFollowUp := false
+	for idx, o := range in.Options {
+		var rawFollowUp *compositeBotMessage
+		if idx < len(in.OptionFollowUps) {
+			rawFollowUp = in.OptionFollowUps[idx]
+		}
+		validFollowUp, err := validateCompositeBotMessage(rawFollowUp)
+		if err != nil {
+			return reviewDecision{}, fmt.Errorf("needs_user is refused: options[%d]: %w", idx, err)
+		}
 		label := clipWordSafe(oneLine(o.Label), 120)
 		leadsFull := clipWordSafe(oneLine(o.LeadsTo), decisionOptionFullMaxRunes)
 		leadsShort, leadsOverflow := splitDecisionText(leadsFull, decisionOptionLeadsToMaxRunes)
@@ -296,7 +310,7 @@ func readDecisionSpec(in decisionSpec, modelLed bool) (reviewDecision, error) {
 		if modelLed && o.Label != "" && o.LeadsTo == "" {
 			o.LeadsTo = o.Label
 		}
-		if o.Label != "" || o.LeadsTo != "" {
+		if o.Label != "" || o.LeadsTo != "" || validFollowUp != nil {
 			d.Options = append(d.Options, o)
 			if leadsOverflow != "" {
 				optionLeadsFull = append(optionLeadsFull, leadsFull)
@@ -304,10 +318,24 @@ func readDecisionSpec(in decisionSpec, modelLed bool) (reviewDecision, error) {
 			} else {
 				optionLeadsFull = append(optionLeadsFull, "")
 			}
+			optionFollowUps = append(optionFollowUps, validFollowUp)
+			if validFollowUp != nil {
+				anyFollowUp = true
+			}
 		}
 	}
 	if anyLeadsOverflow {
 		d.OptionLeadsFull = optionLeadsFull
+	}
+	if anyFollowUp {
+		d.OptionFollowUps = optionFollowUps
+	}
+	if in.VisualEvidence != nil {
+		validVisual, err := validateVisualEvidence(in.VisualEvidence)
+		if err != nil {
+			return reviewDecision{}, fmt.Errorf("needs_user is refused: %w", err)
+		}
+		d.VisualEvidence = validVisual
 	}
 	d.EvidenceDetail = appendDecisionDetail(detailParts...)
 	if modelLed && d.Recommend == "" && len(d.Options) >= 2 && d.Options[0].Label != "" {
@@ -326,11 +354,26 @@ func readDecisionSpec(in decisionSpec, modelLed bool) (reviewDecision, error) {
 	if d.Recommend == "" {
 		missing = append(missing, "recommend (the option you recommend)")
 	}
+	hasDuplicateOptionLabel := func(opts []DecisionOption) bool {
+		seen := make(map[string]struct{}, len(opts))
+		for _, o := range opts {
+			if o.Label == "" {
+				continue
+			}
+			if _, dup := seen[o.Label]; dup {
+				return true
+			}
+			seen[o.Label] = struct{}{}
+		}
+		return false
+	}
 	switch n := len(d.Options); {
 	case n < 2 || n > 4:
 		missing = append(missing, "options (2 to 4, the recommended first, each {label, leads_to})")
 	case slices.ContainsFunc(d.Options, func(o DecisionOption) bool { return o.Label == "" || (!modelLed && o.LeadsTo == "") }):
 		missing = append(missing, "options (each needs a label and leads_to: what choosing it leads to)")
+	case hasDuplicateOptionLabel(d.Options):
+		missing = append(missing, "options (each option label must be distinct)")
 	case d.Recommend != "":
 		i := slices.IndexFunc(d.Options, func(o DecisionOption) bool { return o.Label == d.Recommend })
 		if i < 0 {
@@ -341,6 +384,10 @@ func readDecisionSpec(in decisionSpec, modelLed bool) (reviewDecision, error) {
 			if len(d.OptionLeadsFull) == n {
 				f := d.OptionLeadsFull[i]
 				d.OptionLeadsFull = slices.Insert(slices.Delete(d.OptionLeadsFull, i, i+1), 0, f)
+			}
+			if len(d.OptionFollowUps) == n {
+				fu := d.OptionFollowUps[i]
+				d.OptionFollowUps = slices.Insert(slices.Delete(d.OptionFollowUps, i, i+1), 0, fu)
 			}
 		}
 	}
@@ -367,9 +414,11 @@ func (s *Service) decisionBackground(ctx context.Context, t Todo) (*askFrom, str
 	here := s.settings(ctx)
 	if t.Origin != "" && t.Origin == here.Main {
 		from.Main = true
-	} else if c, ok := s.session(ctx, here.MachineID, t.Origin); ok && t.Origin != "" {
-		if name := conversationName(c, ""); name != "" && strings.TrimSpace(c.Title) == name {
-			from.Title = clip(oneLine(name), 60)
+	} else if t.Origin != "" {
+		if c, ok := s.session(ctx, s.directionMachine(ctx, here, t.Origin), t.Origin); ok {
+			if name := conversationName(c, ""); name != "" && strings.TrimSpace(c.Title) == name {
+				from.Title = clip(oneLine(name), 60)
+			}
 		}
 	}
 	// The task's brief (task_brief.go) froze the owner's message that led to the work when it was handed out: that is
@@ -426,17 +475,20 @@ func (s *Service) decisionStands(t Todo) string {
 	return clip(oneLine(stands), 200)
 }
 
+// outsideKind is the authenticated kind of an outside decision's caller as its card and its to-do say it: a script, an
+// extension, else an app.
+func outsideKind(a *acceptAsk) assistantwire.TodoDecisionOutsideKind {
+	if k := assistantwire.TodoDecisionOutsideKind(a.OutsideKind); k.Valid() {
+		return k
+	}
+	return assistantwire.TodoDecisionOutsideKindApp
+}
+
 // decisionOriginShort returns a concise source title + date reference without quoting brief.Request.Text.
 // Full request context and stands live in backgroundText (inside the card's collapsible panel).
 func decisionOriginShort(l i18n.Lang, loc *time.Location, a *acceptAsk) string {
 	if a.OutsideID != "" {
-		kind := a.OutsideKind
-		switch kind {
-		case "script", "extension":
-		default:
-			kind = "app"
-		}
-		return i18n.T(l, "assistant-reports.decision_outside_source_"+kind, i18n.Args{"source": a.OutsideSource})
+		return i18n.T(l, "assistant-reports.decision_outside_source_"+string(outsideKind(a)), i18n.Args{"source": a.OutsideSource})
 	}
 	f := a.From
 	if f == nil {
@@ -459,13 +511,7 @@ func decisionOriginShort(l i18n.Lang, loc *time.Location, a *acceptAsk) string {
 // an ask that has none (not a decision, or one from before #3804).
 func backgroundText(l i18n.Lang, loc *time.Location, a *acceptAsk) string {
 	if a.OutsideID != "" {
-		kind := a.OutsideKind
-		switch kind {
-		case "script", "extension":
-		default:
-			kind = "app"
-		}
-		line := i18n.T(l, "assistant-reports.decision_outside_source_"+kind, i18n.Args{"source": a.OutsideSource})
+		line := i18n.T(l, "assistant-reports.decision_outside_source_"+string(outsideKind(a)), i18n.Args{"source": a.OutsideSource})
 		if a.OutsideBackground != "" {
 			line += " · " + a.OutsideBackground
 		}
@@ -514,12 +560,20 @@ func decisionLines(l i18n.Lang, loc *time.Location, a *acceptAsk) []string {
 	}
 	for i, o := range a.Options {
 		out = append(out, i18n.T(l, "assistant-reports.decision_option", i18n.Args{"n": i + 1, "label": o.Label, "leads_to": o.LeadsTo}))
+		if fu := optionFollowUpMessage(a, i); fu != nil {
+			out = append(out, formatCompositeFollowUpPlainLine(l, fu))
+		}
 	}
 	if a.CostOfWaiting != "" {
 		out = append(out, i18n.T(l, "assistant-reports.decision_cost", i18n.Args{"cost": a.CostOfWaiting}))
 	}
-	if (neverDefault(a.WhyOwner) || a.OutsideID != "" && !a.DefaultAllowed) && a.Deadline.IsZero() {
+	if (neverDefault(a.WhyOwner) || optionFollowUpMessage(a, 0) != nil || a.OutsideID != "" && !a.DefaultAllowed) && a.Deadline.IsZero() {
 		out = append(out, i18n.T(l, "assistant-reports.decision_never_default"))
+	}
+	if a.VisualEvidence.HasAny() {
+		if plain := formatVisualEvidencePlain(l, a.VisualEvidence); plain != "" {
+			out = append(out, plain)
+		}
 	}
 	return out
 }
@@ -545,21 +599,22 @@ func ownerFindingDropRequested(ctx context.Context) bool {
 	return allowed
 }
 
-func findingDropProvenance(ctx context.Context, question, choice, leadsTo string) (string, string) {
-	if _, ok := findingDropID(question); !ok || choice != "Drop" || !ownerFindingDropRequested(ctx) {
-		return "", ""
-	}
-	reason := clip(oneLine(leadsTo), 600)
-	if reason == "" {
-		reason = "The owner chose Drop for this investigation finding."
-	}
-	return findingOwnerDecisionPrefix, reason
-}
+var errFindingDropOwnerRequired = i18n.ErrEnglish("assistant-reports.finding_drop_owner_required")
 
-func (s *Service) recordFindingDropDecision(ctx context.Context, id string, a *acceptAsk, choice, leadsTo string) (string, error) {
+// settleFindingDrop answers a current finding card under its action lock. Verify the entry point before touching
+// the dismissal, the ledger or the card. Keep and other answers are also reserved for a verified owner.
+func (s *Service) settleFindingDrop(ctx context.Context, t Todo, a *acceptAsk, choice, leadsTo string) (acceptResult, error) {
+	if !ownerFindingDropRequested(ctx) {
+		return acceptResult{}, errFindingDropOwnerRequired
+	}
+	completeDismissal, err := s.prepareDismissalForAnswer(ctx, t)
+	if err != nil {
+		return acceptResult{}, err
+	}
+	id := t.ID
 	st := s.todoDB()
 	if st == nil {
-		return "", errNoDecisionStore
+		return acceptResult{}, errNoDecisionStore
 	}
 	at := decisionNow()
 	row := db.TodoDecisionRow{
@@ -568,21 +623,25 @@ func (s *Service) recordFindingDropDecision(ctx context.Context, id string, a *a
 		Choice:   decisionText(choice), Reason: clip(oneLine(leadsTo), 600),
 		Source: db.DecisionManual, CreatedAt: at,
 	}
-	if source, reason := findingDropProvenance(ctx, a.Reason, choice, leadsTo); source != "" {
-		row.SourceMessage, row.Reason = source+row.ID, reason
+	if row.Choice == "Drop" {
+		row.SourceMessage = findingOwnerDecisionPrefix + row.ID
+		row.Reason = cmp.Or(row.Reason, "The owner chose Drop for this investigation finding.")
 	}
 	ok, err := s.insertDecision(ctx, st, row)
 	if err != nil {
-		return "", err
+		return acceptResult{}, err
 	}
 	if !ok {
-		return "", errors.New("the finding-drop decision was already recorded")
+		return acceptResult{}, errors.New("the finding-drop decision was already recorded")
 	}
 	s.ownerDecided(id, row.ID, a.WhyOwner)
 	s.decisionsChanged(ctx, id, at)
 	if err := s.userDecided(ctx, id, a.AskedAt); err != nil {
-		return "", err
+		return acceptResult{}, err
 	}
+	s.deadlineAnswered(ctx, id, a.AskedAt)
+	s.endAskWithTextDelivery(ctx, id, a.AskedAt, "", row.Choice, decisionTextRecorded)
+	completeDismissal()
 	finding, _ := findingDropID(a.Reason)
 	l := s.botLang(ctx)
 	s.signal(superviseSignal{
@@ -591,27 +650,7 @@ func (s *Service) recordFindingDropDecision(ctx context.Context, id string, a *a
 			"finding": finding, "decision": row.ID, "option": clip(oneLine(choice), 120),
 		}),
 	})
-	return row.ID, nil
-}
-
-func (s *Service) markFindingDropSupervisorHandled(ctx context.Context, id string, asked time.Time, choice string) {
-	b := &s.accept
-	b.mu.Lock()
-	if !s.loadAcceptLocked(ctx) {
-		b.mu.Unlock()
-		return
-	}
-	a := b.asks[id]
-	if a == nil || !a.AskedAt.Equal(asked) {
-		b.mu.Unlock()
-		return
-	}
-	a.TextDelivery, a.Chosen, a.OptionTaken = decisionTextRecorded, decisionText(choice), false
-	s.saveAcceptLocked(ctx)
-	cp := *a
-	b.mu.Unlock()
-	s.askChanged(ctx)
-	s.updateAskCards(ctx, id, cp)
+	return acceptResult{taken: true, supervisorHandled: true}, nil
 }
 
 // errDecisionOption: the option named is none of the decision's.
@@ -692,17 +731,7 @@ func (s *Service) chooseOptionLocked(ctx context.Context, id, asked, label strin
 		if i < 0 {
 			return acceptResult{}, errDecisionOption
 		}
-		completeDismissal, err := s.prepareDismissalForAnswer(ctx, t)
-		if err != nil {
-			return acceptResult{}, err
-		}
-		s.deadlineAnswered(ctx, id, a.AskedAt)
-		if _, err := s.recordFindingDropDecision(ctx, id, a, label, a.Options[i].LeadsTo); err != nil {
-			return acceptResult{}, err
-		}
-		s.endAskWithTextDelivery(ctx, id, a.AskedAt, "", label, decisionTextRecorded)
-		completeDismissal()
-		return acceptResult{taken: true, supervisorHandled: true}, nil
+		return s.settleFindingDrop(ctx, t, a, label, fullOptionLeadsTo(a, i))
 	}
 	switch {
 	case label == a.Recommend && label != "":
@@ -719,7 +748,8 @@ func (s *Service) chooseOptionLocked(ctx context.Context, id, asked, label strin
 	msg := i18n.T(l, "assistant-reports.decision_chosen_to_agent", i18n.Args{"option": label, "leads_to": fullOptionLeadsTo(a, i)})
 	var sendErr error
 	if a.Check == "" { // a recurring check's decision goes to the supervisor instead (checkDecided)
-		if _, err := s.relayToTask(ctx, t.Origin, id, msg, func(cur Todo) bool {
+		sendCtx := withTaskDecisionSend(ctx, a.AskedAt)
+		if _, err := s.relayToTask(sendCtx, t.Origin, id, msg, label, func(cur Todo) bool {
 			return cur.DoneAt == nil && !acceptAskStale(a, cur)
 		}); err != nil {
 			s.logf("task %s: decision to agent: %v", id, err)
@@ -729,13 +759,16 @@ func (s *Service) chooseOptionLocked(ctx context.Context, id, asked, label strin
 			sendErr = err
 		}
 	}
+	decisionID := projection.DecisionAskID(a.AskedAt)
 	if st := s.todoDB(); st != nil {
 		at, dec := decisionNow(), "dec_"+randomHex(8)
 		if ok, err := s.insertDecision(ctx, st, db.TodoDecisionRow{ID: dec, TodoID: id,
 			Question: cmp.Or(a.Reason, i18n.T(l, "assistant-reports.verdict_decide")), Choice: decisionText(label),
-			Source: db.DecisionManual, CreatedAt: at}); err != nil {
+			Source: db.DecisionManual, SourceMachine: relayedDecisionRef(ctx).MachineID, SourceSession: relayedDecisionRef(ctx).SessionID,
+			Reason: ownerChatDecisionProof(ctx).Reason, SourceMessage: ownerChatDecisionProof(ctx).SourceMessage, CreatedAt: at}); err != nil {
 			s.logf("task %s: decision: %v", id, err)
 		} else if ok {
+			decisionID = dec
 			s.ownerDecided(id, dec, a.WhyOwner)
 			s.decisionsChanged(ctx, id, at)
 		}
@@ -754,6 +787,7 @@ func (s *Service) chooseOptionLocked(ctx context.Context, id, asked, label strin
 	if err != nil {
 		return acceptResult{}, err
 	}
+	s.issueCompositeOneShot(ctx, t, a, i, decisionID)
 	s.endAsk(ctx, id, a.AskedAt, "", label)
 	completeDismissal()
 	return result, nil
@@ -861,27 +895,25 @@ func (s *Service) answerDecisionTextLocked(ctx context.Context, st todoStore, t 
 	if a.manualTerminalAnswer(text, t.Agents) {
 		return FeedItem{}, acceptResult{}, i18n.Err("assistant-reports.manual_terminal_resume")
 	}
+	if _, findingDrop := findingDropID(a.Reason); findingDrop {
+		choice := decisionText(text)
+		leadsTo := ""
+		if option := slices.IndexFunc(a.Options, func(option DecisionOption) bool { return option.Label == choice }); option >= 0 {
+			leadsTo = fullOptionLeadsTo(a, option)
+		}
+		result, err := s.settleFindingDrop(ctx, t, a, choice, leadsTo)
+		return FeedItem{}, result, err
+	}
 	completeDismissal, err := s.prepareDismissalForAnswer(ctx, t)
 	if err != nil {
 		return FeedItem{}, acceptResult{}, err
 	}
 	s.deadlineAnswered(ctx, id, a.AskedAt)
-	if _, findingDrop := findingDropID(a.Reason); findingDrop {
-		leadsTo := ""
-		if option := slices.IndexFunc(a.Options, func(option DecisionOption) bool { return option.Label == decisionText(text) }); option >= 0 {
-			leadsTo = fullOptionLeadsTo(a, option)
-		}
-		if _, err := s.recordFindingDropDecision(ctx, id, a, decisionText(text), leadsTo); err != nil {
-			return FeedItem{}, acceptResult{}, err
-		}
-		completeDismissal()
-		s.endAskWithTextDelivery(ctx, id, a.AskedAt, "", decisionText(text), decisionTextRecorded)
-		return FeedItem{}, acceptResult{taken: true, supervisorHandled: true}, nil
-	}
 	var item FeedItem
 	var sendErr error
 	if a.Check == "" {
-		item, sendErr = s.routeToTaskChecked(ctx, t.Origin, id, text, func(cur Todo) bool {
+		sendCtx := withTaskDecisionSend(ctx, a.AskedAt)
+		item, sendErr = s.routeToTaskChecked(sendCtx, t.Origin, id, text, func(cur Todo) bool {
 			return cur.DoneAt == nil && !acceptAskStale(a, cur)
 		})
 		if sendErr != nil {
@@ -924,13 +956,6 @@ func (s *Service) answerDecisionTextLocked(ctx context.Context, st todoStore, t 
 	}
 	s.endAskWithTextDelivery(ctx, id, a.AskedAt, "", row.Choice, delivery)
 	return item, result, nil
-}
-
-// askCardNow: card is one of the cards of task id's ask as it is now ("" when Feishu does not say: taken as one), so a
-// press on an earlier round's card answers nothing (#4853).
-func (s *Service) askCardNow(id, card string) bool {
-	a, ok := s.askCopy(id)
-	return ok && (card == "" || card == a.MessageID || slices.Contains(a.Messages, card))
 }
 
 // endAsk marks task id's decision asked at as answered (response: the fixed answer it got, or chosen: the option
@@ -984,6 +1009,9 @@ func (s *Service) ownerCannotAnswer(ctx context.Context, id, asked, response str
 	if a.OutsideID != "" {
 		result, err := s.answerOutside(ctx, id, asked, outsideAnswer{Response: response}, false)
 		return result.taken, err
+	}
+	if _, findingDrop := findingDropID(a.Reason); findingDrop && !ownerFindingDropRequested(ctx) {
+		return false, errFindingDropOwnerRequired
 	}
 	t, _ := s.todoNow(id)
 	completeDismissal, err := s.prepareDismissalForAnswer(ctx, t)

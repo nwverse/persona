@@ -58,6 +58,11 @@ final class TasksStore {
     private(set) var feedRecoveryPending: Set<String> = []
     var error: String?
 
+    private var earlierFeeds: [String: [FeedItem]] = [:]
+    @ObservationIgnored private var earlierCursors: [String: String] = [:]
+    @ObservationIgnored private var feedFloors: [String: Date] = [:]
+    @ObservationIgnored private var awaitingFeedFloor: Set<String> = []
+    @ObservationIgnored private var feedWindows: [String: UUID] = [:]
     @ObservationIgnored private var feedCursors: [String: String] = [:]
     @ObservationIgnored private var feedAPIs: [String: APIClient] = [:]
     @ObservationIgnored private var messageWrites: [String: UInt] = [:]
@@ -115,6 +120,11 @@ final class TasksStore {
         filedMessages = []
         feedAPIs = [:]
         feedCursors = [:]
+        earlierFeeds = [:]
+        earlierCursors = [:]
+        awaitingFeedFloor = []
+        feedFloors = [:]
+        feedWindows = [:]
         feedRecoveryPending = []
         messageWrites = [:]
     }
@@ -172,16 +182,39 @@ final class TasksStore {
         if let task = loading[conversation] { return task }
         if refreshTodos { reloadTodos(api: injected) }
         let first = feeds[conversation]?.last?.at
+        let window = feedWindows[conversation]
         let ticket = generation
         let task = Task {
-            defer { if generation == ticket { loading[conversation] = nil } }
+            defer { if generation == ticket, feedWindows[conversation] == window { loading[conversation] = nil } }
             var since = first
             var cursor = feedCursors[conversation]
             var seenCursors: Set<String> = []
             for _ in 0..<FeedPaging.maxPages {
                 let writes = messageWrites
-                guard let res = try? await api.feed(conversation: conversation, since: since, cursor: cursor),
-                      !Task.isCancelled, generation == ticket else { return }
+                let res: APIClient.FeedResponse
+                do {
+                    res = try await api.feed(conversation: conversation, since: since, cursor: cursor)
+                } catch let error as APIError where error.status == 400 && cursor != nil {
+                    guard !Task.isCancelled, generation == ticket, feedWindows[conversation] == window else { return }
+                    // A cursor from before a remote clear is invalid at the hub. Read a fresh window.
+                    cursor = nil
+                    since = nil
+                    feedCursors[conversation] = nil
+                    continue
+                } catch { return }
+                guard !Task.isCancelled, generation == ticket, feedWindows[conversation] == window else { return }
+                if let floor = res.clearFloorAt, floor != feedFloors[conversation] {
+                    guard floor >= (feedFloors[conversation] ?? .distantPast) else { return }
+                    resetFeedContents(conversation, group: api.group)
+                    feedFloors[conversation] = floor
+                    if since != nil || cursor != nil {
+                        since = nil
+                        cursor = nil
+                        continue
+                    }
+                }
+                if awaitingFeedFloor.contains(conversation), res.clearFloorAt == nil { return }
+                awaitingFeedFloor.remove(conversation)
                 // A legacy hub ignores cursor; restart its timestamp request rather than applying that unrelated page.
                 if cursor != nil, res.nextCursor == nil {
                     cursor = nil
@@ -189,9 +222,7 @@ final class TasksStore {
                     continue
                 }
                 // The cards' snapshot comes whole with every page: what an event missed comes back here.
-                viewStore.receive(res.views ?? [:], conversation: conversation, group: api.group)
-                viewStore.receiveActions(res.viewActions ?? [:], conversation: conversation, group: api.group)
-                viewStore.receiveBlocks(res.viewBlocks ?? [], conversation: conversation, group: api.group)
+                receiveSnapshot(res, conversation: conversation, group: api.group)
                 let items = res.items.filter {
                     $0.conversation == conversation && writes[$0.id] == messageWrites[$0.id]
                 }
@@ -226,6 +257,67 @@ final class TasksStore {
         return task
     }
 
+    /// The operation receipt or the transcript stream superseded the feed's previous window.
+    func resetFeedAfterClear(_ conversation: String, group: String, at floor: Date?, api: APIClient?) {
+        if let floor, let current = feedFloors[conversation], floor <= current { return }
+        loading[conversation]?.cancel()
+        loading[conversation] = nil
+        feedWindows[conversation] = UUID()
+        resetFeedContents(conversation, group: group)
+        if let floor {
+            feedFloors[conversation] = floor
+            awaitingFeedFloor.remove(conversation)
+        } else {
+            awaitingFeedFloor.insert(conversation)
+        }
+        load(conversation, refreshTodos: false, api: api)
+    }
+
+    private func resetFeedContents(_ conversation: String, group: String) {
+        feeds[conversation] = []
+        earlierFeeds[conversation] = nil
+        earlierCursors[conversation] = nil
+        feedCursors[conversation] = nil
+        feedRecoveryPending.remove(conversation)
+        viewStore.forget(conversation: conversation, group: group)
+    }
+
+    func loadEarlierFeed(_ conversation: String, api: APIClient) async throws {
+        let window = feedWindows[conversation]
+        let ticket = generation
+        var cursor = earlierCursors[conversation]
+        if cursor == "" { return }
+        var seenCursors: Set<String> = []
+        for _ in 0..<FeedPaging.maxPages {
+            let res = try await api.feed(conversation: conversation, cursor: cursor, beforeClear: true)
+            try Task.checkCancellation()
+            guard generation == ticket, feedWindows[conversation] == window else { return }
+            guard let floor = res.clearFloorAt, !awaitingFeedFloor.contains(conversation), floor == feedFloors[conversation] else {
+                throw EarlierFeedError.windowChanged
+            }
+            receiveSnapshot(res, conversation: conversation, group: api.group)
+            let items = res.items.filter { $0.conversation == conversation }
+            for item in items { viewStore.receive(item, group: api.group) }
+            for (id, plan) in res.plans ?? [:] where plan.conversation == conversation && plans[id] != plan { plans[id] = plan }
+            var combined = Dictionary((earlierFeeds[conversation] ?? []).map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
+            for item in items { combined[item.id] = item }
+            earlierFeeds[conversation] = combined.values.sorted { ($0.at, $0.id) < ($1.at, $1.id) }
+            guard let next = res.nextCursor, !next.isEmpty else { earlierCursors[conversation] = ""; return }
+            guard next != cursor, seenCursors.insert(next).inserted else { break }
+            cursor = next
+            earlierCursors[conversation] = next
+        }
+        throw EarlierFeedError.incomplete
+    }
+
+    nonisolated private enum EarlierFeedError: Error { case windowChanged, incomplete }
+
+    private func receiveSnapshot(_ res: APIClient.FeedResponse, conversation: String, group: String) {
+        viewStore.receive(res.views ?? [:], conversation: conversation, group: group)
+        viewStore.receiveActions(res.viewActions ?? [:], conversation: conversation, group: group)
+        viewStore.receiveBlocks(res.viewBlocks ?? [], conversation: conversation, group: group)
+    }
+
     private func incompleteFeed() {
         let message = String(localized: "Task updates aren't fully loaded. Refresh to continue.")
         error = message
@@ -241,8 +333,15 @@ final class TasksStore {
     func received(_ item: FeedItem, group: String = "") {
         // An authoritative push or write receipt wins over a snapshot already in flight, including a no-op Undo.
         if item.kind == .message { messageWrites[item.id, default: 0] &+= 1 }
-        viewStore.receive(item, group: group)
-        merge([item], into: item.conversation)
+        if !awaitingFeedFloor.contains(item.conversation) {
+            if item.at > (feedFloors[item.conversation] ?? .distantPast) {
+                viewStore.receive(item, group: group)
+                merge([item], into: item.conversation)
+            } else if let index = earlierFeeds[item.conversation]?.firstIndex(where: { $0.id == item.id }) {
+                earlierFeeds[item.conversation]?[index] = item
+                viewStore.receive(item, group: group)
+            }
+        }
         // As a `todos` push: spaced, and only when the hub's revision moved (`TodoStore.pushed`).
         if item.kind == .task || item.kind == .receipt || item.kind == .review || item.kind == .report { todoStore.pushed() }
     }
@@ -254,7 +353,7 @@ final class TasksStore {
 
     /// A suggested rule was answered, or is no longer offered (#5802): the plans held here drop it. The hub sends no
     /// plan event for it and a feed read brings only what came since, so nothing else would take it off them.
-    func ruleSuggestionSettled(_ id: String) {
+    func ruleSuggestionSettled(_ id: TodoDecisionRuleSuggestionID) {
         for (key, plan) in plans where plan.suggestion?.id == id {
             plans[key] = plan.withoutSuggestion
         }
@@ -285,7 +384,11 @@ final class TasksStore {
 
     // MARK: What a conversation shows
 
-    func feed(_ conversation: String) -> [FeedItem] { feeds[conversation] ?? [] }
+    func feed(_ conversation: String, includeBeforeClear: Bool = false) -> [FeedItem] {
+        let current = feeds[conversation] ?? []
+        guard includeBeforeClear else { return current }
+        return (earlierFeeds[conversation] ?? []) + current
+    }
 
     /// The tasks the conversation opened, newest first.
     func tasks(of conversation: String) -> [TodoItem] {
@@ -369,10 +472,6 @@ final class TasksStore {
         TaskStartRemedy.retryLauncher(planTask(todo), features: features)
     }
 
-    func startQuestion(_ todo: TodoItem, features: Set<String> = AppModel.shared.hubFeatures, now: Date = .now) -> ShellQuestion? {
-        TaskStartRemedy.taskQuestion(planTask(todo), features: features, now: now)
-    }
-
     func startFailureRow(_ todo: TodoItem) -> String? {
         let task = planTask(todo)
         if let line = TaskStartRemedy.failureLine(code: task?.errorCode, args: task?.errorArgs) { return line }
@@ -432,21 +531,29 @@ final class TasksStore {
 
     // MARK: Actions
 
+    func feedAPI(for conversation: String) -> APIClient? {
+        feedAPIs[conversation] ?? AppModel.shared.api
+    }
+
+    func inboxItem(for itemID: String, conversation: String) -> InboxItem? {
+        cardItem(itemID, conversation: conversation)
+    }
+
     /// Send and dismiss admit only one operation per displayed card, before their first suspension.
-    func sendMessage(_ card: FeedItem, itemID: String, text: String, api injected: APIClient? = nil) async {
+    func sendMessage(_ card: FeedItem, itemID: String, text: String, selectedSender: String? = nil, api injected: APIClient? = nil) async {
         guard messageState(card, itemID: itemID) == .open, !busyMessages.contains(card.id),
               let api = injected ?? feedAPIs[card.conversation] else { return }
         let ticket = beginMessage(card.id)
         defer { endMessage(card.id, generation: ticket) }
         // Keep the Inbox's optimistic filing, saved failed reply and item-wide Send lock on the existing path.
         if injected == nil, let item = cardItem(itemID, conversation: card.conversation) {
-            let sent = await InboxStore.shared.send(item, text: text, card: card.id, api: api)
+            let sent = await InboxStore.shared.send(item, text: text, card: card.id, selectedSender: selectedSender, api: api)
             guard generation == ticket else { return }
             if sent { sentMessages.insert(card.id) } else { InboxStore.shared.reload() }
             return
         }
         do {
-            try await api.inboxReply(itemID, text: text, card: card.id)
+            try await api.inboxReply(itemID, text: text, card: card.id, selectedSender: selectedSender)
             guard generation == ticket else { return }
             sentMessages.insert(card.id)
             Haptics.success()
@@ -457,7 +564,11 @@ final class TasksStore {
             InboxStore.shared.reload()
         } catch {
             guard generation == ticket else { return }
-            showToast(Toast(String(localized: "Reply not sent: \(error.localizedDescription)"), style: .error))
+            if OutboundSenderError.isSenderInvalidationError(error) {
+                OutboundSendersCache.shared.invalidateInbox(scope: api.outboundSenderScope, itemID: itemID)
+            }
+            let message = OutboundSenderError.localizedMessage(for: error) ?? error.localizedDescription
+            showToast(Toast(String(localized: "Reply not sent: \(message)"), style: .error))
         }
     }
 

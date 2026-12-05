@@ -299,6 +299,13 @@ Only through the hub tunnel, no new externally exposed port:
   - Tests: three FIPS-197 standard vectors and byte-for-byte comparison with WebCrypto.
   - HTTPS or localhost uses the browser's implementation, without the substitute.
 - **View**: Cua Driver operates in the background without taking focus, so the view is the real desktop. Its agent cursor is a topmost window and visible.
+- **Embedded in the Android headset app** (PICO Space Pro, #21529): `toApp` also posts each message as a JSON string to
+  `window.personaScreenAndroid.postMessage` (an Android JavaScript interface takes strings only), beside the Apple apps'
+  `webkit.messageHandlers.screen`. `window.personaScreen` gains three methods for an app whose own keyboard cannot reach
+  the page: `focus()` (noVNC's `focus`), `sendKeys(keysyms)` and `pressKey(keysym, modifiers)` (modifiers down in order,
+  the key, modifiers up in reverse). Both key methods do nothing while the page is View Only. The app sends keysyms only,
+  never text (`ScreenKeysyms` on Android, the same rule as `keysymsOf`), and treats a page without `sendKeys` as an older
+  hub ("Update the hub to type from the headset"). Tests: `screen.test.ts`, `ScreenView.keys.test.tsx`.
 
 #### Connection stats on the web (#6558)
 
@@ -1322,6 +1329,33 @@ keeps its notice, `THIRD_PARTY_NOTICES.md`).
   display replaces the default one (Snug). Windows in another Space or in full screen in their own Space are not listed
   yet. With displays of mixed scales chained away from the main display, RFB may still not find the virtual display
   (video captures it by id either way).
+
+## Linux desktops
+
+A Linux computer's own desktop can be viewed and controlled from the app over VNC (#18142), independently of Cua
+Driver and the plugins `cua` and `ego`, and without any of a Mac's controls (no displays, video channel, Phone Screen,
+pixel scrolling, clipboard extras or unlock).
+
+- **Capability report (node).** `desktop.status` reads the RFB handshake of a server on the node's loopback: its
+  greeting and the security types it offers. It never chooses a type, signs in, keeps a credential or opens a
+  listener (`server/internal/node/desktop.go`). The port is configurable: `PERSONA_DESKTOP_VNC_PORT` in the node's
+  environment names it, and only it is checked; without it the node checks 5900 (the documented default, display
+  `:0`) then 5901-5909 (displays `:1`-`:9`, where TigerVNC's `vncserver` puts a desktop) and reports the first that
+  greets, with its `port`.
+- **Projection (manager, hub).** While the `screen-share` module is on, the manager asks each online Linux node when
+  it connects and when the machine page asks (`GET /api/v1/machines/{mid}/desktop`), and reports
+  `proto.Machine.desktop` `{vnc, port?, version?, security_types?, checked?}` (`server/internal/extmgr/desktop.go`).
+  An offline computer reports no VNC. A server that greeted sets the report's `screen_port`, so the hub's existing
+  port relay (`…/ports/{port}/connect`, a full device only) opens that one port and no other for the computer
+  (`server/internal/hub/ports.go`); a Mac's live screen keeps 5900 and its plugin gate unchanged.
+- **App (iOS).** The machine page shows **Desktop** with a **VNC** button only for an online computer whose VNC
+  answered while the live screen (the `screen-share` module) is on and whose offered sign-in the client can do
+  (`DesktopSection.entry`); no server gets a line on setting one up, unsupported sign-ins a line, an offline computer
+  or a switched-off module nothing. VNC opens the same live screen with the reported port. The client now also speaks
+  VNC Authentication (type 2, password only), after ARD and VeNCrypt, so a Mac signs in as before.
+
+The node's report is a tested RFB handshake, not an authenticated session: whether the sign-in and the first frame
+work is only known once the live screen connects with the user's password.
 
 ## Locking, preventing sleep and per-App approval (plan, #1507, decided)
 

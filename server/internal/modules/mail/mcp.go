@@ -197,7 +197,7 @@ func (s *Service) callSend(ctx context.Context, args json.RawMessage, approve fu
 	if err != nil {
 		return proto.TextResult(err.Error(), true), ""
 	}
-	return proto.TextResult("Mail sent to "+formatAddresses(req.To)+".", false), messageID
+	return proto.TextResult("Mail sent to "+formatSendRecipients(req)+".", false), messageID
 }
 
 // SendSummary is mail_send's arguments as the approval card says them, or why they are not mail_send's.
@@ -206,7 +206,24 @@ func SendSummary(args json.RawMessage) (string, error) {
 	if err := json.Unmarshal(args, &req); err != nil {
 		return "", errors.New("invalid arguments: " + err.Error())
 	}
-	return fmt.Sprintf("Send mail to %s: %s", formatAddresses(req.To), req.Subject), nil
+	if len(req.To) == 0 && len(req.Cc) == 0 && len(req.Bcc) == 0 {
+		return "", errors.New("mail: no recipients")
+	}
+	return fmt.Sprintf("Send mail to %s: %s", formatSendRecipients(req), req.Subject), nil
+}
+
+func formatSendRecipients(req SendRequest) string {
+	var parts []string
+	if len(req.To) > 0 {
+		parts = append(parts, formatAddresses(req.To))
+	}
+	if len(req.Cc) > 0 {
+		parts = append(parts, "cc: "+formatAddresses(req.Cc))
+	}
+	if len(req.Bcc) > 0 {
+		parts = append(parts, "bcc: "+formatAddresses(req.Bcc))
+	}
+	return strings.Join(parts, "; ")
 }
 
 func formatAddresses(addrs []Address) string {

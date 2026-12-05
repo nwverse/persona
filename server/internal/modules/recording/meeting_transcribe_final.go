@@ -527,12 +527,14 @@ func (s *Recordings) replay(ctx context.Context, e *kb.Engine, id string, held [
 
 	buf := make([]byte, replayFrame)
 	ahead := int64(s.tm().replayAhead.Seconds() * recordingwire.AudioRate)
+	var holes [][2]int64
 	for {
 		for {
 			mu.Lock()
-			behind := pos - acked
+			ack := acked
 			mu.Unlock()
-			if behind <= ahead {
+			holes = pruneHoles(holes, ack)
+			if unackedSamples(ack, pos, holes) <= ahead {
 				break
 			}
 			left := s.tm().jobDoneWait - time.Since(time.Unix(0, heard.Load()))
@@ -564,6 +566,7 @@ func (s *Recordings) replay(ctx context.Context, e *kb.Engine, id string, held [
 			if next <= pos {
 				break
 			}
+			holes = append(holes, [2]int64{pos, next})
 			pos = next
 			if err := jc.Send(jctx, extwire.TranscriptionFrame{Type: extwire.TFSeek, At: extwire.F(float64(pos) / recordingwire.AudioRate)}); err != nil {
 				return sendFailed(err)
@@ -611,4 +614,26 @@ func nextHeld(held [][2]float64, pos int64) int64 {
 		}
 	}
 	return -1
+}
+
+// unackedSamples returns how many samples of actual audio lie in [acked, sent), excluding empty holes that
+// were skipped over with seek.
+func unackedSamples(acked, sent int64, holes [][2]int64) int64 {
+	if sent <= acked {
+		return 0
+	}
+	n := sent - acked
+	for _, h := range holes {
+		lo := max(h[0], acked)
+		hi := min(h[1], sent)
+		if hi > lo {
+			n -= hi - lo
+		}
+	}
+	return n
+}
+
+// pruneHoles drops seeked-over holes that are already completely behind acked.
+func pruneHoles(holes [][2]int64, acked int64) [][2]int64 {
+	return slices.DeleteFunc(holes, func(h [2]int64) bool { return h[1] <= acked })
 }

@@ -193,6 +193,11 @@ class GroupRoutingTest {
             override suspend fun filePreview(machineId: String, cwd: String, path: String): SessionFileContent {
                 calls += "preview $machineId $path"; return SessionFileContent(path, path, stream = true)
             }
+            override suspend fun boundedFile(machineId: String, cwd: String, path: String,
+                budget: persona.core.contracts.api.InlineFileBudget, preview: Boolean): SessionFileContent {
+                calls += "$machineId $cwd $path ${budget.maxBytes} $preview"
+                return SessionFileContent(path, path)
+            }
         }
         // The methods with a default implementation are the ones a hand-written forwarder can silently drop.
         val wrapped = files.inGroup(other)
@@ -202,6 +207,9 @@ class GroupRoutingTest {
         assertEquals("/cache/a.pdf", wrapped.convertToPdf("macbook~g0a1b2c3d", "/w", "a.docx").path)
         assertTrue(wrapped.filePreview("macbook~g0a1b2c3d", "/w", "a.mp4").stream)
         assertEquals(listOf("download macbook a.mp3", "stat macbook", "thumbnail macbook a.pdf 256", "convert macbook a.docx", "preview macbook a.mp4"), calls)
+        val routed = routedFiles { wrapped }
+        routed.boundedFile("macbook~g0a1b2c3d", "/w", "a.xlsx", persona.core.contracts.api.InlineFileBudget(12), true)
+        assertEquals("macbook /w a.xlsx 12 true", calls.last())
     }
 
     /** Both wrappers forward the file changes supported by the hub. */
@@ -707,6 +715,30 @@ class GroupRoutingTest {
         // The last known fleet going leaves an empty one, not the stale one.
         val alone = mutableMapOf("work" to other.fleet(FleetState(phase = "needsYou", needsYou = 1, items = listOf(FleetItem("macbook/s1")))))
         assertEquals(FleetState(), alone.retainFleets(listOf("home"), "home"))
+    }
+
+    @Test fun mergedListStatusPreservesAndSumsAgentIntroducedUnreadAcrossHubs() {
+        val home = SessionListStatus(
+            paged = true, loaded = true, total = 5,
+            counts = SessionListCounts(total = 5, state = mapOf("unread" to 3), backgroundWaiting = 1, paneSource = mapOf("feishu" to 1), revision = "r1", agentIntroducedUnread = 2),
+            machineCounts = SessionListCounts(total = 5, machine = mapOf("macbook" to 5), agentIntroducedUnread = 2),
+        )
+        val work = SessionListStatus(
+            paged = true, loaded = true, total = 4,
+            counts = SessionListCounts(total = 4, state = mapOf("unread" to 2), backgroundWaiting = 2, paneSource = mapOf("feishu" to 1), revision = "r2", agentIntroducedUnread = 1),
+            machineCounts = SessionListCounts(total = 4, machine = mapOf("studio~g0a1b2c3d" to 4), agentIntroducedUnread = 1),
+        )
+        val single = mergeSessionListStatuses(listOf(home))
+        assertEquals(2, single.counts.agentIntroducedUnread)
+        assertEquals(2, single.machineCounts.agentIntroducedUnread)
+
+        val merged = mergeSessionListStatuses(listOf(home, work))
+        assertEquals(9, merged.total)
+        assertEquals(5, merged.counts.state["unread"])
+        assertEquals(3, merged.counts.backgroundWaiting)
+        assertEquals(2, merged.counts.paneSource["feishu"])
+        assertEquals(3, merged.counts.agentIntroducedUnread)
+        assertEquals(3, merged.machineCounts.agentIntroducedUnread)
     }
 }
 

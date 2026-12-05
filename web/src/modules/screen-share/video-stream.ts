@@ -160,6 +160,8 @@ export class ScreenVideoStream {
     clearInterval(this.watch);
     this.newest?.picture.close();
     this.newest = null;
+    this.began.clear();
+    this.held = null;
     try {
       this.decoder?.close();
     } catch {
@@ -276,6 +278,8 @@ export class ScreenVideoStream {
   }
 
   private newDecoder() {
+    this.newest?.picture.close();
+    this.newest = null;
     try {
       this.decoder?.close();
     } catch {
@@ -286,7 +290,9 @@ export class ScreenVideoStream {
     const make = this.opts.makeDecoder ?? webCodecsDecoder;
     const decoder: Decoder = make(
       (picture) => this.decoded(decoder, picture),
-      () => this.finish("undecodable"),
+      () => {
+        if (decoder === this.decoder) this.finish("undecodable");
+      },
     );
     this.decoder = decoder;
   }
@@ -326,23 +332,44 @@ export function relayTransport(url: string): VideoTransport {
   ws.binaryType = "arraybuffer";
   const queue: Uint8Array[] = [];
   let closed = false;
+  const detach = () => {
+    ws.onopen = null;
+    ws.onmessage = null;
+    ws.onclose = null;
+  };
   const t: VideoTransport = {
-    send: (b) => (ws.readyState === WebSocket.OPEN ? ws.send(b) : queue.push(b)),
+    send: (b) => {
+      if (closed || ws.readyState >= WebSocket.CLOSING) return;
+      if (ws.readyState === WebSocket.OPEN) ws.send(b);
+      else queue.push(b);
+    },
     close: () => {
+      if (closed) return;
       closed = true;
+      queue.length = 0;
+      detach();
       ws.close();
     },
     onBytes: () => {},
     onClosed: () => {},
   };
   ws.onopen = () => {
+    if (closed || ws.readyState !== WebSocket.OPEN) {
+      queue.length = 0;
+      return;
+    }
     for (const b of queue.splice(0)) ws.send(b);
   };
   ws.onmessage = (e) => {
-    if (e.data instanceof ArrayBuffer) t.onBytes(new Uint8Array(e.data));
+    if (!closed && e.data instanceof ArrayBuffer) t.onBytes(new Uint8Array(e.data));
   };
   ws.onclose = (e) => {
-    if (!closed) t.onClosed(e.code >= 4000 && e.code < 5000 ? e.reason : undefined);
+    queue.length = 0;
+    detach();
+    if (!closed) {
+      closed = true;
+      t.onClosed(e.code >= 4000 && e.code < 5000 ? e.reason : undefined);
+    }
   };
   return t;
 }

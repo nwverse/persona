@@ -3,7 +3,8 @@ import { activityFeedRound, splitBackgroundRounds } from '../core/BackgroundActi
 import type { TranscriptItem } from '../core/Domain';
 import { i18n } from '@kit.LocalizationKit';
 import { relativeActivityDate } from '../core/PhoneDate';
-import { nativeEnvironment } from '../platform/NativeEnvironment';
+import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironment';
+import { PersonaSheetHeader } from '../design/NormalizedPrimitives';
 import { PhoneOutlineIcon } from '../design/PhoneOutlineIcon';
 import { PhoneStyle } from '../design/PhoneStyle';
 import { TodoWorkspacePage } from './TodoWorkspacePage';
@@ -36,6 +37,7 @@ export struct PhoneBackgroundActivity {
   @Local detailTitle: string = '';
 
   @Local taskRows: ResourceRow[] = [];
+  @Local private env: NativeEnvironment = nativeEnvironment;
   @Local viewport: number = 0;
   @Local rounds: BoundRow<BackgroundRound>[] = [];
   @Local feed: Record<string, Object>[] = [];
@@ -236,12 +238,17 @@ export struct PhoneBackgroundActivity {
   @Builder disclosure(label: string, key: string, identity: string) {
     Button({ type: ButtonType.Normal }) {
       Row({ space: 8 }) {
-        SymbolGlyph(Symbols.down).fontSize(11).fontColor([Colors.secondary])
+        SymbolGlyph(Symbols.down).fontSize('11vp').fontColor([Colors.secondary])
           .rotate({ angle: this.opened.includes(key) ? 0 : -90 })
-          .animation(Motion.state(nativeEnvironment.reduceMotion))
-        Text(label).fontSize(13).maxFontScale(Tokens.interfaceScaleFor(13)).fontColor(Colors.secondary).textAlign(TextAlign.Start)
+          .animation(Motion.state(this.env.reduceMotion))
+        Text(label)
+          .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('caption'))
+          .maxFontScale(Tokens.typeMaxScale('caption'))
+          .fontColor(Colors.secondary).textAlign(TextAlign.Start)
       }.width('100%').padding({ top: 5, bottom: 5 }).constraintSize({ minHeight: 28 })
     }.width('100%').padding(0).backgroundColor(Color.Transparent)
+      .responseRegion({ x: 0, y: -8, width: '100%', height: Tokens.controlBar })
       .accessibilityText(label).accessibilitySelected(this.opened.includes(key)).onClick(() => this.toggle(key)).id(identity)
   }
 
@@ -253,22 +260,39 @@ export struct PhoneBackgroundActivity {
         }.width(32).height(32).backgroundColor($r('app.color.activity_icon_well')).borderRadius(16).accessibilityLevel('no')
         Column({ space: 4 }) {
           Row({ space: 6 }) {
-            Text(this.titleFor(item, agent)).fontSize(17).maxFontScale(Tokens.interfaceScaleFor(17)).fontWeight(FontWeight.Medium)
+            Text(this.titleFor(item, agent))
+              .fontSize(Tokens.typeSize('cardTitle', this.env.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('cardTitle'))
+              .maxFontScale(Tokens.typeMaxScale('cardTitle'))
+              .fontWeight(FontWeight.Medium)
               .fontColor(Colors.ink).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).flexShrink(1)
-            Text(this.badge(item)).fontSize(11).maxFontScale(Tokens.interfaceScaleFor(11)).fontWeight(FontWeight.Bold)
+            Text(this.badge(item))
+              .fontSize(Tokens.typeSize('badge', this.env.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('badge'))
+              .maxFontScale(Tokens.typeMaxScale('badge'))
+              .fontWeight(FontWeight.Bold)
               .fontColor(Wire.text(Wire.object(item, 'body'), 'wake') === 'active' ? Colors.ink : Colors.surface)
               .backgroundColor(Wire.text(Wire.object(item, 'body'), 'wake') === 'active' ? Color.Transparent : Colors.ink)
               .padding({ left: 6, right: 6, top: 1, bottom: 1 }).border({ width: 0.5, color: Colors.ink, radius: 10 }).maxLines(1).id('dispatch.badge')
           }.width('100%')
           Row({ space: 4 }) {
             if (agent) {
-              Text(this.activityTime(agent) + ' ·').fontSize(13).maxFontScale(Tokens.interfaceScaleFor(13)).fontColor(Colors.tertiary).maxLines(1)
+              Text(this.activityTime(agent) + ' ·')
+                .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('caption'))
+                .maxFontScale(Tokens.typeMaxScale('caption'))
+                .fontFeature(Tokens.tabularNumerals)
+                .fontColor(Colors.tertiary).maxLines(1)
               WorkingArcSpinner({ diameter: 12, tint: Colors.workingMark, surface: Color.Transparent, showCoreDot: false })
             }
-            Text(this.status(item, agent)).fontSize(13).maxFontScale(Tokens.interfaceScaleFor(13)).fontColor(Colors.secondary).maxLines(2)
+            Text(this.status(item, agent))
+              .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('caption'))
+              .maxFontScale(Tokens.typeMaxScale('caption'))
+              .fontColor(Colors.secondary).maxLines(2)
           }
         }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-        if (this.task(item)) { SymbolGlyph($r('sys.symbol.arrow_up_right')).fontSize(13).fontColor([Colors.secondary]).accessibilityLevel('no') }
+        if (this.task(item)) { SymbolGlyph($r('sys.symbol.arrow_up_right')).fontSize('13vp').fontColor([Colors.secondary]).accessibilityLevel('no') }
       }.width('100%').padding(12).constraintSize({ minHeight: 64 })
     }.width('100%').padding(0).backgroundColor(Colors.styleCard || $r('app.color.activity_task_card')).border({ width: 0.5, color: $r('app.color.activity_card_edge'), radius: 15 })
       .enabled(!!this.task(item)).onClick(() => this.follow(item, agent))
@@ -279,20 +303,34 @@ export struct PhoneBackgroundActivity {
     Column({ space: 6 }) {
       Button({ type: ButtonType.Capsule }) {
         Row({ space: 6 }) {
-          SymbolGlyph(Symbols.check).fontSize(12).fontColor([Colors.secondary])
+          SymbolGlyph(Symbols.check).fontSize('12vp').fontColor([Colors.secondary])
           Text(this.taskTitle(item) + ' · ' + (Wire.text(Wire.object(item, 'body'), 'answer') || tr('activity_answered')))
-            .fontSize(13).maxFontScale(Tokens.interfaceScaleFor(13)).fontColor(Colors.secondary)
+            .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('caption'))
+            .maxFontScale(Tokens.typeMaxScale('caption'))
+            .fontColor(Colors.secondary)
             .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).flexShrink(1)
-          SymbolGlyph(this.opened.includes(Wire.text(item,'id')) ? Symbols.down : Symbols.expand).fontSize(10).fontColor([Colors.secondary])
+          SymbolGlyph(this.opened.includes(Wire.text(item,'id')) ? Symbols.down : Symbols.expand).fontSize('10vp').fontColor([Colors.secondary])
         }.padding({ left: 11, right: 11, top: 5, bottom: 5 }).constraintSize({ minHeight: 28 })
       }.padding(0).backgroundColor($r('app.color.activity_answer_chip')).constraintSize({ maxWidth: '100%' })
+        .responseRegion({ x: 0, y: -8, width: '100%', height: Tokens.controlBar })
         .accessibilitySelected(this.opened.includes(Wire.text(item,'id'))).onClick(() => this.toggle(Wire.text(item, 'id'))).id('answered-line')
       if (this.opened.includes(Wire.text(item, 'id'))) {
         Column({ space: 6 }) {
-          Text(Wire.text(Wire.object(item, 'body'), 'question')).fontColor(Colors.ink).fontSize(16).fontWeight(FontWeight.Medium)
-          Text(Wire.text(Wire.object(item, 'body'), 'answer')).fontColor(Colors.secondary).fontSize(15)
+          Text(Wire.text(Wire.object(item, 'body'), 'question')).fontColor(Colors.ink)
+            .fontSize(Tokens.typeSize('bodyReading', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('bodyReading'))
+            .maxFontScale(Tokens.typeMaxScale('bodyReading'))
+            .fontWeight(FontWeight.Medium)
+          Text(Wire.text(Wire.object(item, 'body'), 'answer')).fontColor(Colors.secondary)
+            .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
           if (Wire.text(Wire.object(item, 'body'), 'reason')) {
-            Text(Wire.text(Wire.object(item, 'body'), 'reason')).fontColor(Colors.secondary).fontSize(13)
+            Text(Wire.text(Wire.object(item, 'body'), 'reason')).fontColor(Colors.secondary)
+              .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('caption'))
+              .maxFontScale(Tokens.typeMaxScale('caption'))
           }
         }.width('100%').padding(12).alignItems(HorizontalAlign.Start).backgroundColor($r('app.color.activity_answer_chip')).borderRadius(14).id('answered-detail')
       }
@@ -304,13 +342,25 @@ export struct PhoneBackgroundActivity {
       Button({ type: ButtonType.Normal }) {
         Row({ space: 4 }) {
           Text(Wire.text(Wire.object(item, 'body'), 'from') === 'assistant' ? 'Persona →' : tr('activity_me') + ' →')
-            .fontSize(13).maxFontScale(Tokens.interfaceScaleFor(13)).fontColor(Colors.secondary)
-          Text('@' + this.taskTitle(item)).fontSize(13).maxFontScale(Tokens.interfaceScaleFor(13)).fontWeight(FontWeight.Medium)
+            .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('caption'))
+            .maxFontScale(Tokens.typeMaxScale('caption'))
+            .fontColor(Colors.secondary)
+          Text('@' + this.taskTitle(item))
+            .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('caption'))
+            .maxFontScale(Tokens.typeMaxScale('caption'))
+            .fontWeight(FontWeight.Medium)
             .fontColor(Colors.link).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
         }
-      }.padding(0).backgroundColor(Color.Transparent).enabled(!!this.task(item)).onClick(() => this.follow(item)).id('activity.routed.task')
+      }.padding(0).backgroundColor(Color.Transparent)
+        .constraintSize({ minHeight: Tokens.controlBar })
+        .enabled(!!this.task(item)).onClick(() => this.follow(item)).id('activity.routed.task')
       Text(Wire.text(Wire.object(item, 'body'), 'text')).width('100%').textAlign(TextAlign.Start)
-        .fontSize(17).fontColor(Colors.ink).padding({ left: 16, right: 16, top: 12, bottom: 12 }).backgroundColor($r('app.color.activity_exchange_fill')).borderRadius(17)
+        .fontSize(Tokens.typeSize('bodyReading', this.env.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('bodyReading'))
+        .maxFontScale(Tokens.typeMaxScale('bodyReading'))
+        .fontColor(Colors.ink).padding({ left: 16, right: 16, top: 12, bottom: 12 }).backgroundColor($r('app.color.activity_exchange_fill')).borderRadius(17)
         .id('exchange.text')
     }.width('100%').padding({ right: 32 }).alignItems(HorizontalAlign.Start).id('exchange.routed')
   }
@@ -320,7 +370,7 @@ export struct PhoneBackgroundActivity {
       if (this.agents(item).length) {
         Column({ space: 8 }) {
           ForEach(this.agents(item), (agent: TodoWorkspaceAgent) => { this.dispatch(item, agent, this.agents(item).length > 1) },
-            (agent: TodoWorkspaceAgent) => JSON.stringify([agent.machineId, agent.sessionId]))
+            (agent: TodoWorkspaceAgent) => agent.machineId + ':' + agent.sessionId)
         }.width('100%')
       } else { this.dispatch(item) }
     } else if (Wire.text(item, 'kind') === 'routed') { this.routed(item) }
@@ -332,16 +382,33 @@ export struct PhoneBackgroundActivity {
       this.disclosure(tr('activity_record'), binding.value.id, 'supervision-record')
       if (this.opened.includes(binding.value.id)) {
         Column({ space: 6 }) {
-          Text(tr('activity_input')).fontSize(13).fontColor(Colors.secondary)
-          Text(binding.value.items[0].text || '').width('100%').fontSize(16).fontColor(Colors.ink)
+          Text(tr('activity_input'))
+            .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('caption'))
+            .maxFontScale(Tokens.typeMaxScale('caption'))
+            .fontColor(Colors.secondary)
+          Text(binding.value.items[0].text || '').width('100%')
+            .fontSize(Tokens.typeSize('bodyReading', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('bodyReading'))
+            .maxFontScale(Tokens.typeMaxScale('bodyReading'))
+            .fontColor(Colors.ink)
         }.width('100%').padding(12).alignItems(HorizontalAlign.Start).backgroundColor($r('app.color.activity_answer_chip')).borderRadius(14).id('supervision-input')
         this.disclosure(tr('work_summary'), 'work:' + binding.value.id, 'work-head')
         if (this.opened.includes('work:' + binding.value.id)) {
           ForEach(binding.value.items.slice(1), (item: TranscriptItem) => {
             if (item.kind === 'fold') {
-              Button(tr('activity_expand')).onClick(() => this.changeFold(item)).id('activity.fold.' + item.id)
+              Button(tr('activity_expand'))
+                .constraintSize({ minHeight: Tokens.controlBar })
+                .fontSize(Tokens.typeSize('buttonSecondary', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+                .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+                .onClick(() => this.changeFold(item)).id('activity.fold.' + item.id)
             } else if (this.transcriptLabel(item)) {
-              Text(this.transcriptLabel(item)).width('100%').fontSize(15).fontColor(Colors.ink).textAlign(TextAlign.Start)
+              Text(this.transcriptLabel(item)).width('100%')
+                .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('secondary'))
+                .maxFontScale(Tokens.typeMaxScale('secondary'))
+                .fontColor(Colors.ink).textAlign(TextAlign.Start)
             }
           }, (item: TranscriptItem) => item.id)
         }
@@ -353,16 +420,11 @@ export struct PhoneBackgroundActivity {
   @Builder taskDetail() {
     if (this.detailTask) {
       Column() {
-        Stack({ alignContent: Alignment.Center }) {
-          Text(this.detailTitle).fontSize(17).fontWeight(FontWeight.Medium).fontColor(Colors.ink).maxLines(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis }).padding({ left: 58, right: 58 })
-          Row() {
-            Button({ type: ButtonType.Circle }) { SymbolGlyph($r('sys.symbol.xmark')).fontSize(21).fontColor([Colors.ink]) }
-              .width(44).height(44).backgroundColor(Colors.sheetControl).onClick(() => { this.taskSheet = false; })
-              .accessibilityText(tr('close')).id('activity.task.close')
-            Blank()
-          }.width('100%')
-        }.width('100%').height(54).padding({ left: 16, right: 16 })
+        PersonaSheetHeader({
+          title: this.detailTitle,
+          closeIdentity: 'activity.task.close',
+          onClose: () => { this.taskSheet = false; }
+        })
         TodoWorkspacePage({ model: this.model, row: this.detailTask, list: false, visible: this.taskSheet,
           onTitle: (title: string) => { this.detailTitle = title; },
           onOpen: (row: ResourceRow) => { this.taskSheet = false; this.onOpen(row); },
@@ -376,18 +438,23 @@ export struct PhoneBackgroundActivity {
   build() {
     Column() {
       Row().width(60).height(4).borderRadius(2).backgroundColor($r('app.color.activity_grabber')).margin({ top: 5, bottom: 4 }).accessibilityLevel('no')
-      Stack({ alignContent: Alignment.Center }) {
-        Text(tr('background_activity')).fontSize(17).fontWeight(FontWeight.Medium).fontColor(Colors.ink)
-        Row() {
-          Button({ type: ButtonType.Circle }) {
-            SymbolGlyph($r('sys.symbol.xmark')).fontSize(PhoneStyle.recapCloseGlyph(nativeEnvironment.fontScale)).fontColor([Colors.ink])
-          }.width(44).height(44).backgroundColor($r('app.color.activity_close_fill')).border({ width: 0.5, color: $r('app.color.activity_card_edge'), radius: 22 }).accessibilityText(tr('close')).onClick(() => this.onClose()).id('activity.close')
-          Blank()
-        }.width('100%')
-      }.width('100%').height(54).padding({ left: 16, right: 16 })
+      PersonaSheetHeader({
+        title: tr('background_activity'),
+        closeIdentity: 'activity.close',
+        onClose: () => this.onClose()
+      })
       if (this.error) {
-        Text(trError(this.error)).fontColor(Colors.secondary).padding(12)
-        Button(tr('retry')).onClick(() => this.load()).id('activity.retry')
+        Text(trError(this.error))
+          .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('secondary'))
+          .maxFontScale(Tokens.typeMaxScale('secondary'))
+          .fontColor(Colors.secondary).padding(12)
+        Button(tr('retry'))
+          .constraintSize({ minHeight: Tokens.controlBar })
+          .fontSize(Tokens.typeSize('buttonSecondary', this.env.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+          .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+          .onClick(() => this.load()).id('activity.retry')
       }
       if (!this.rounds.length && this.busy) {
         Blank()
@@ -395,14 +462,29 @@ export struct PhoneBackgroundActivity {
         Blank()
       } else if (!this.rounds.length && !this.more && !this.cursor && !this.error) {
         Blank()
-        SymbolGlyph($r('sys.symbol.clock')).fontSize(38).fontColor([Colors.secondary])
-        Text(tr('activity_empty')).fontSize(19).fontWeight(FontWeight.Medium).fontColor(Colors.ink).margin({ top: 10 })
-        Text(tr('activity_empty_detail')).fontSize(15).fontColor(Colors.secondary).margin({ top: 6 }).id('background-activity-empty')
+        SymbolGlyph($r('sys.symbol.clock')).fontSize('38vp').fontColor([Colors.secondary])
+        Text(tr('activity_empty'))
+          .fontSize(Tokens.typeSize('pageTitle', this.env.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('pageTitle'))
+          .maxFontScale(Tokens.typeMaxScale('pageTitle'))
+          .fontWeight(FontWeight.Medium).fontColor(Colors.ink).margin({ top: 10 })
+        Text(tr('activity_empty_detail'))
+          .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('secondary'))
+          .maxFontScale(Tokens.typeMaxScale('secondary'))
+          .fontColor(Colors.secondary).margin({ top: 6 }).id('background-activity-empty')
         Blank()
       } else {
         Scroll() {
           Column({ space: 16 }) {
-            if (this.more || this.cursor) { Button(tr('load_more')).enabled(!this.busy).onClick(() => this.older()).id('activity.older') }
+            if (this.more || this.cursor) {
+              Button(tr('load_more'))
+                .constraintSize({ minHeight: Tokens.controlBar })
+                .fontSize(Tokens.typeSize('buttonSecondary', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+                .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+                .enabled(!this.busy).onClick(() => this.older()).id('activity.older')
+            }
             ForEach(this.rounds, (binding: BoundRow<BackgroundRound>) => { this.activity(binding) },
               (binding: BoundRow<BackgroundRound>) => binding.key)
           }.width('100%').constraintSize({ minHeight: this.viewport }).justifyContent(FlexAlign.End)

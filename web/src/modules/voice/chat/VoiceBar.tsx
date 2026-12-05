@@ -7,6 +7,7 @@ import { t } from "../../../i18n";
 import { BUSY_MOTION, spinStyle } from "../../../lib/busy-motion";
 import { announced, barLine, barStatus, sinceText, type BarAction, type BarLine, type OrbPhase } from "../bar-line";
 import { voiceCalls, useVoiceSnapshot } from "../calls";
+import { openCallPip, pipSupported } from "../outside";
 import type { VoiceConversation } from "../conversation";
 import { chooseVoice, listVoices } from "../support";
 import type { Interaction, Session } from "../../../lib/types";
@@ -67,13 +68,13 @@ export function VoiceBar({ call, session, cards, label, persona, onStopAgent }: 
     }
   };
   const voiceItems = async (): Promise<MenuItem[]> => {
-    const list = await listVoices(call.extensionID, snap.model);
+    const list = await listVoices(call.extensionID, snap.model, call.manager);
     if (!list.voices.length) return [{ key: "none", label: t("voice.voice_none"), note: true, onSelect: () => {} }];
     const picked = snap.voice ?? list.default;
     return list.voices.map((v) => ({
       key: v.id, label: v.name || v.id, radio: true, checked: v.id === picked,
       onSelect: () => {
-        chooseVoice(call.extensionID, v.id);
+        chooseVoice(call.extensionID, v.id, call.manager);
         call.changeVoice(v.id);
       },
     }));
@@ -82,6 +83,8 @@ export function VoiceBar({ call, session, cards, label, persona, onStopAgent }: 
     { key: "type", label: t("voice.type_line"), icon: "keyboard", onSelect: () => setTyping(true) },
     { key: "captions", label: t("voice.all_captions"), icon: "list", onSelect: () => setCaptions(true) },
     { key: "voice", label: t("voice.voice_menu"), icon: "volume", onSelect: () => {}, children: voiceItems },
+    // a small window over every other one, where the browser has it (#20700): inside this click, as it must be
+    ...(pipSupported() ? [{ key: "pip", label: t("voice.pip"), icon: "appWindow" as const, onSelect: () => openCallPip() }] : []),
   ];
   return (
     <div
@@ -237,7 +240,7 @@ function Announce({ line, ended }: { line: BarLine; ended: boolean }) {
  * works. While the voice speaks it is the "Interrupt the voice" button (it stops the voice, never the agent); otherwise
  * it is only a picture. The level is read about 20 times a second straight into the halo's style: no render per frame.
  */
-function VoiceOrb({ call, phase, onInterrupt }: { call: VoiceConversation; phase: OrbPhase; onInterrupt: () => void }) {
+export function VoiceOrb({ call, phase, onInterrupt }: { call: VoiceConversation; phase: OrbPhase; onInterrupt: () => void }) {
   const halo = useRef<HTMLSpanElement>(null);
   const live = phase === "listening" || phase === "hearing" || phase === "speaking" || phase === "working";
   useEffect(() => {

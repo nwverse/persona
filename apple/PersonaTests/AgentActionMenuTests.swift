@@ -82,6 +82,16 @@ import PersonaWire
         #expect(with == AgentActionFacts(session: s, todoHub: true, moveChoices: choices))
     }
 
+    @Test func hostedTaskKeepsOneDetailsEntryAndItsOtherTodoActions() throws {
+        let s = try session()
+        let hosted = AgentActionFacts(session: s, todoHub: true, showsLinkedTodo: false)
+        let ids = hosted.items.map(\.id)
+        #expect(!ids.contains(.todo))
+        #expect(ids.contains(.moveTodo))
+        #expect(ids.contains(.unlinkTodo))
+        #expect(hosted != AgentActionFacts(session: s, todoHub: true))
+    }
+
     /// The gate itself: with no feature or no tree there are no choices (`DirectionFilings.offers` reads it).
     @Test func moveToChoicesNeedTheFeatureAndTheTree() {
         let tree = DirectionTree(directions: [DirectionTree.Direction(id: "lead-a", name: "Product")])

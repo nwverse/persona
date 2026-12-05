@@ -99,6 +99,17 @@ func (p Permissions) normalized() Permissions {
 // FullHub says whether it gets the hub's full token: hub_api, the old way, without scopes.
 func (p Permissions) FullHub() bool { return p.HubAPI && len(p.Hub) == 0 }
 
+// HasAnyScope says whether p grants one of anyOf (true for none): by name, or through the legacy full-hub grant for a
+// scope in every scope (InEveryScope). What an event of EventScopes needs.
+func (p Permissions) HasAnyScope(anyOf []string) bool {
+	if len(anyOf) == 0 {
+		return true
+	}
+	return slices.ContainsFunc(anyOf, func(s string) bool {
+		return p.FullHub() && InEveryScope(s) || slices.Contains(p.Hub, s)
+	})
+}
+
 // Covers says whether p grants everything q asks (an upgrade asking for no more needs no new consent). The full token
 // covers only inherited scope consent; named-only scopes and remote personal ledger reads need a grant naming them.
 // Scopes never cover the full token.
@@ -124,8 +135,11 @@ func (p Permissions) Covers(q Permissions) bool {
 
 // A legacy full-hub reader retains its existing co-location path, but upgrading
 // to a manifest that names assistant.entries.read must ask before enabling remote personal reads.
+// agents.read covers agents.attention: the two events it opens are agents.read's too (#19435), so narrowing to it asks
+// nothing new.
 func (p Permissions) coversScopeConsent(scope string) bool {
-	return slices.Contains(p.Hub, scope) || scope != ScopeAssistantEntriesRead && p.FullHub() && InEveryScope(scope)
+	return slices.Contains(p.Hub, scope) || scope != ScopeAssistantEntriesRead && p.FullHub() && InEveryScope(scope) ||
+		scope == ScopeAgentsAttention && slices.Contains(p.Hub, ScopeAgentsRead)
 }
 
 // nodeConsent is what the user agrees to of a program on computers: the systems it runs on, what it asks for there,
@@ -180,8 +194,18 @@ func Digest(m *Manifest) string {
 		// WebShells: rendering a custom Web/Desktop UI on the Hub origin is agreed to like a permission
 		// (empty for any other extension, so their digests are what they were).
 		WebShells []string `json:"web_shells,omitempty"`
+		// AgentSkills: skills the Agents on every computer get too (skills[].agents, #16265) are agreed to like a
+		// permission (empty for any other extension, so their digests are what they were).
+		AgentSkills []string `json:"agent_skills,omitempty"`
+		// MCPTools: each assistant tool's name, access (read/write) and whether coding Agents get it
+		// (contributes.mcp_tools, #13401) are agreed to like a permission (empty for an extension without tools, so
+		// every other digest is what it was).
+		MCPTools []string `json:"mcp_tools,omitempty"`
+		// Schedules: the ids of the declared scheduled jobs (contributes.schedules, #13402) are agreed to like a
+		// permission (nil when there are none, so every other digest stays byte-identical).
+		Schedules []string `json:"schedules,omitempty"`
 	}{m.Runtime != nil, m.Permissions.normalized(), m.Topics(), m.Surfaces(), m.NodeProgram().consent(), m.ToolsConsent(), sendsAsUserIDs(m), outboundSenderIDs(m),
-		hostIntegrationConsent(m), sortedSchemes(m), sortedRepositoryHosts(m), sortedWebShellIDs(m)})
+		hostIntegrationConsent(m), sortedSchemes(m), sortedRepositoryHosts(m), sortedWebShellIDs(m), agentSkillIDs(m), mcpToolConsent(m), scheduleIDs(m)})
 	sum := sha256.Sum256(b)
 	return hex.EncodeToString(sum[:])
 }
@@ -222,6 +246,47 @@ func sortedWebShellIDs(m *Manifest) []string {
 	}
 	slices.Sort(out)
 	return out
+}
+
+// agentSkillIDs are the ids of m's skills the Agents on every computer get too (Manifest.AgentSkills), sorted: what the
+// digest holds of them.
+func agentSkillIDs(m *Manifest) []string {
+	var out []string
+	for _, s := range m.AgentSkills() {
+		out = append(out, s.ID)
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
+// newAgentSkills are m's skills for the Agents on every computer that old did not give them (old nil: all of them): a
+// skill that only the assistant had, or a new one.
+func newAgentSkills(old, m *Manifest) []SkillItem {
+	var had []string
+	if old != nil {
+		had = agentSkillIDs(old)
+	}
+	var out []SkillItem
+	for _, s := range m.AgentSkills() {
+		if !slices.Contains(had, s.ID) {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// agentSkillsLine is the line for skills the Agents on every computer get, each by its title (its id without one).
+func agentSkillsLine(l i18n.Lang, title string, list []SkillItem) PermissionLine {
+	names := make([]string, 0, len(list))
+	for _, s := range list {
+		name := s.Title
+		if name == "" {
+			name = s.ID
+		}
+		names = append(names, name)
+	}
+	return PermissionLine{Key: "skills_agents", Title: title,
+		Detail: permissionText(l, "skills_agents_detail", i18n.Args{"names": strings.Join(names, permissionText(l, "list_separator"))})}
 }
 
 // newWebShells are m's web_shells whose consent identity ("id:dir") old did not declare (old nil: all of them).
@@ -500,6 +565,17 @@ func nodeSecrets(m, old *Manifest) []string {
 	return out
 }
 
+// ImpliedEventsLine is the line for the events an extension installed before they needed a scope keeps hearing through
+// the extension manager's one-time implied grant (#19435): shown with its permissions so the owner can revoke it.
+func ImpliedEventsLine(l i18n.Lang, topics []string) PermissionLine {
+	var what []string
+	for _, t := range topics {
+		what = append(what, permissionText(l, "event_"+strings.ReplaceAll(t, ".", "_")))
+	}
+	return PermissionLine{Key: "implied_events", Title: permissionText(l, "implied_events_title"),
+		Detail: permissionText(l, "implied_events_detail", i18n.Args{"events": strings.Join(what, permissionText(l, "sentence_separator"))})}
+}
+
 // NodeAdds says whether m's program on computers asks for more than old's: a first one, more systems, hosts,
 // permissions or secrets sent to the computers.
 func NodeAdds(old, m *Manifest) bool {
@@ -515,6 +591,17 @@ func ExplainIn(l i18n.Lang, m *Manifest) []PermissionLine { return ExplainWith(l
 // ExplainWith is ExplainIn naming the address an installed extension's settings hold now (config, nil when not
 // installed yet) for each "config:" entry of permissions.network.
 func ExplainWith(l i18n.Lang, m *Manifest, config json.RawMessage) []PermissionLine {
+	return explainWith(l, m, config, nil)
+}
+
+// ExplainWithTranslations is ExplainWith with the package's l10n translations applied to extension-authored
+// contribution titles (the schedules job titles). The translations only localize the presentation lines; the
+// manifest and the consent digest are not changed.
+func ExplainWithTranslations(l i18n.Lang, m *Manifest, config json.RawMessage, ts Translations) []PermissionLine {
+	return explainWith(l, m, config, ts)
+}
+
+func explainWith(l i18n.Lang, m *Manifest, config json.RawMessage, ts Translations) []PermissionLine {
 	out := []PermissionLine{} // never null on the wire: nothing to agree to is an empty list
 	if m.Runtime != nil {
 		out = append(out, permissionLine(l, "runs_code"))
@@ -628,6 +715,31 @@ func ExplainWith(l i18n.Lang, m *Manifest, config json.RawMessage) []PermissionL
 	if shells := m.WebShells(); len(shells) > 0 {
 		out = append(out, webShellsLine(l, permissionText(l, "web_shells_title"), shells))
 	}
+	if skills := m.AgentSkills(); len(skills) > 0 {
+		out = append(out, agentSkillsLine(l, permissionText(l, "skills_agents_title"), skills))
+	}
+	var agentMCPTools []MCPToolItem
+	for _, t := range m.MCPTools() {
+		if mcpToolReachesAgents(t) {
+			agentMCPTools = append(agentMCPTools, t)
+		}
+	}
+	out = append(out, mcpToolLines(l, m.MCPTools(), agentMCPTools, false)...)
+	if sections := m.PromptSections(); len(sections) > 0 {
+		out = append(out, PermissionLine{Key: "prompt_sections",
+			Title:  permissionText(l, "prompt_sections_title"),
+			Detail: permissionText(l, "prompt_sections_detail")})
+	}
+	if jobs := m.Schedules(); len(jobs) > 0 {
+		out = append(out, schedulesLine(l, ts, permissionText(l, "schedules_title"), jobs))
+	}
+	// Notification categories are shown but not agreed to: a category only labels alerts the notify scope (or the
+	// hub_api full token) already allows, so they are deliberately not in the Digest struct, AddedWith or
+	// MorePermissions — adding a category never asks the owner again. Each category still has its own contribution
+	// switch, which later becomes the owner's mute for that kind of alert (#13402).
+	if cats := m.NotificationCategories(); len(cats) > 0 {
+		out = append(out, notificationCategoriesLine(l, ts, permissionText(l, "notification_categories_title"), cats))
+	}
 	if len(m.Secrets) > 0 {
 		names := make([]string, 0, len(m.Secrets))
 		for _, s := range m.Secrets {
@@ -653,8 +765,9 @@ func ExplainWith(l i18n.Lang, m *Manifest, config json.RawMessage) []PermissionL
 
 // Added is what upgrading from old to m adds to what the plugin may do, in Explain's words: running a program when old
 // ran none, the hosts and secrets old did not have, the hub's token or launchers' keys when old did not get them, the
-// channels and the extensions it contributes to that old did not have, and the connectors that send as the user
-// that old did not. Nil when nothing is added.
+// channels and the extensions it contributes to that old did not have, the connectors that send as the user
+// that old did not, and the assistant tools that are new, turn a read into a write or are opened to coding Agents.
+// Removing a tool, turning a write into a read or clearing the Agents flag asks nothing. Nil when nothing is added.
 func Added(old, m *Manifest) []PermissionLine { return AddedIn(i18n.Default, old, m) }
 
 // AddedIn generates only the permissions added by an upgrade, in the requested language.
@@ -663,6 +776,16 @@ func AddedIn(l i18n.Lang, old, m *Manifest) []PermissionLine { return AddedWith(
 // AddedWith is AddedIn naming, for each "config:" entry it adds, the address the installed extension's saved settings
 // hold (config, nil when there are none), as ExplainWith does.
 func AddedWith(l i18n.Lang, old, m *Manifest, config json.RawMessage) []PermissionLine {
+	return addedWith(l, old, m, config, nil)
+}
+
+// AddedWithTranslations is AddedWith with the new package's l10n translations applied to the added jobs' titles.
+// It only localizes the presentation lines; the manifests and the consent digest are not changed.
+func AddedWithTranslations(l i18n.Lang, old, m *Manifest, config json.RawMessage, ts Translations) []PermissionLine {
+	return addedWith(l, old, m, config, ts)
+}
+
+func addedWith(l i18n.Lang, old, m *Manifest, config json.RawMessage, ts Translations) []PermissionLine {
 	var out []PermissionLine
 	if m.Runtime != nil && old.Runtime == nil {
 		out = append(out, permissionLine(l, "runs_code"))
@@ -791,6 +914,13 @@ func AddedWith(l i18n.Lang, old, m *Manifest, config json.RawMessage) []Permissi
 	}
 	if shells := newWebShells(old, m); len(shells) > 0 {
 		out = append(out, webShellsLine(l, permissionText(l, "web_shells_more_title"), shells))
+	}
+	if skills := newAgentSkills(old, m); len(skills) > 0 {
+		out = append(out, agentSkillsLine(l, permissionText(l, "skills_agents_more_title"), skills))
+	}
+	out = append(out, mcpToolLines(l, newMCPTools(old, m), newAgentMCPTools(old, m), true)...)
+	if jobs := newSchedules(old, m); len(jobs) > 0 {
+		out = append(out, schedulesLine(l, ts, permissionText(l, "schedules_more_title"), jobs))
 	}
 	var names []string
 	for _, s := range newSecrets(old, m) {

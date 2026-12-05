@@ -1,10 +1,11 @@
 // Package executionpools is the execution pools module (docs/assistant/execution-pools.md): named groups of launch
-// candidates an Agent or a plan step may run in, for owners who want that control over the simple model setup. It is
-// opt-in (modapi.OptInModules): a hub runs without pools until the owner turns the module on. This package is what the
-// manager's list (internal/modules/all) holds of it: its manifest, so the kernel announces module.execution-pools,
-// and the assistant serves the pool routes, tool arguments and capabilities only while the module is loaded.
+// candidates an Agent or a plan step may run in, network topology zones and project placement rules, cross-machine
+// resolution with quota headroom and concurrency reservations, and pool admission limits. It is opt-in
+// (modapi.OptInModules): a hub runs without pools until the owner turns the module on. The core reaches it through
+// internal/execpoolhost, filled by internal/modules/all; it reaches the core through its Host interface and imports
+// only the standard library, the contracts and the leaf libraries.
 //
-//persona:layer library
+//persona:layer application
 package executionpools
 
 import (
@@ -29,6 +30,6 @@ func (Module) Info() modapi.Info {
 	return info
 }
 
-// Register adds nothing: the kernel announces the module's flag (module.execution-pools) and the assistant gates the
-// pools on the module being loaded.
+// Register adds nothing to the kernel slots directly: the kernel announces the module's flag (module.execution-pools),
+// while the routes, bus methods, task resolution and admission cap reach the core through internal/execpoolhost.
 func (Module) Register(modapi.Host) error { return nil }

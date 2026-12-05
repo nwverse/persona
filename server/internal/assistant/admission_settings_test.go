@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_todo
+
 package assistant
 
 import (
@@ -27,11 +29,23 @@ func TestAdmissionSettingIsListedAndReadable(t *testing.T) {
 	}
 }
 
-// A non-positive line is refused before any approval card: the positiveOr* fallback must not silently ignore it.
+// A negative line is refused before approval; zero explicitly turns the direction line off.
+func TestAdmissionSettingDirectionCapZeroAndNegative(t *testing.T) {
+	zero := 0
+	if err := (AdmissionSettings{DirectionCap: &zero}).validate(); err != nil {
+		t.Fatalf("direction_cap 0 must be accepted as unlimited: %v", err)
+	}
+	negative := -1
+	if err := (AdmissionSettings{DirectionCap: &negative}).validate(); err == nil ||
+		!strings.Contains(err.Error(), "non-negative") {
+		t.Fatalf("a negative direction_cap must be refused, got %v", err)
+	}
+}
+
+// Other non-positive lines are refused before any approval card: the positiveOr* fallback must not silently ignore them.
 func TestAdmissionSettingRejectsNonPositiveLines(t *testing.T) {
 	s := newTestService(t, newFakeHub().withMachine())
 	bad := []string{
-		`{"direction_cap":0}`,
 		`{"direction_cap_by_direction":{"dir-1":-2}}`,
 		`{"machines":{"m1":{"max_claude_procs":0}}}`,
 	}
@@ -119,12 +133,4 @@ func TestAdmissionSettingCardSaysTheLinesThatChange(t *testing.T) {
 	if got := s.admissionSettings(context.Background()); len(got.Machines) != 0 || len(got.LauncherGroups) != 0 {
 		t.Fatalf("a refused card changed the setting: %+v", got)
 	}
-}
-
-func mustMarshal(v any) []byte {
-	b, err := json.Marshal(v)
-	if err != nil {
-		panic(err)
-	}
-	return b
 }

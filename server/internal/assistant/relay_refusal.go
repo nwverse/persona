@@ -2,6 +2,7 @@ package assistant
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"slices"
 	"strings"
@@ -88,6 +89,15 @@ func relayFailureOf(err error) relayFailure {
 	if errors.Is(err, apierr.ErrOffline) || errors.Is(err, rpc.ErrNotSent) || errors.Is(err, rpc.ErrNotWritten) { // machine_offline or transport proved nothing went out
 		return relayFailedNotNow
 	}
+	var re *rpc.Error
+	if errors.As(err, &re) && re.Code == assistantwire.CodeConversationBusy {
+		var status struct {
+			Reason string `json:"reason"`
+		}
+		if json.Unmarshal(re.Data, &status) == nil && status.Reason == logicalSwitchingReason {
+			return relayFailedNotNow
+		}
+	}
 	code, coded := relayErrCode(err)
 	switch {
 	case !coded:
@@ -168,6 +178,26 @@ func refusedForGood(err error) bool {
 	return err != nil && relayFailureOf(err) == relayFailedRefused
 }
 
+// relayPermanentRPCError reports whether err is a permanent downstream RPC failure (archived Codex thread,
+// missing rollout, or JSON-RPC -32600 Invalid Request) that should back off exponentially and stop after
+// relayPermanentMaxRetries instead of spinning forever at relayRetryGap.
+func relayPermanentRPCError(err error) (code string, permanent bool) {
+	if err == nil {
+		return "", false
+	}
+	msg := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(msg, "is archived"):
+		return "conversation_archived", true
+	case strings.Contains(msg, "no rollout found"):
+		return "rollout_missing", true
+	case strings.Contains(msg, "-32600"):
+		return "permanent_rpc_error", true
+	default:
+		return "", false
+	}
+}
+
 // approvalResultFrom starts the From of an approval result's relay message (approval_journal.go), which is otherwise a
 // card answer's (askAnswerTool).
 const approvalResultFrom = "approval-result-"
@@ -193,7 +223,14 @@ func (s *Service) relayRefused(machine, to string, msg relayMsg, err error) (sta
 		// One try and the owner's push; the task stays open for review. Whether it should move to the main
 		// conversation's supervision route instead waits on #11393's decision 2.
 		what = "delivery stopped; the owner is told"
-		return false, push
+		return false, func(ctx context.Context) {
+			outcome := taskResultRetryable
+			if !msg.TriedAt.IsZero() || !msg.DoubtedAt.IsZero() {
+				outcome = taskResultUnconfirmed
+			}
+			s.markRelayTaskResultOutcome(ctx, msg, outcome)
+			push(ctx)
+		}
 	case msg.Tool == askAnswerTool && strings.HasPrefix(msg.From, approvalResultFrom):
 		// It waits for the conversation the approval came from: it has no fallback (deliverApprovalResults). A
 		// runtime conversation that cannot take it at all ends it with the owner's push, as it always did (#10338).
@@ -228,6 +265,9 @@ func (s *Service) relayRefused(machine, to string, msg relayMsg, err error) (sta
 	case msg.Tool == noticeTool && (msg.State == "needs" || msg.State == "failed"):
 		what = "the push it stood for goes out"
 		return false, func(ctx context.Context) { s.quietNoticeRefused(ctx, msg) }
+	case msg.Tool == pushDeliveryFailedTool:
+		what = "it leaves the queue; push delivery failure already recorded"
+		return false, nil
 	case msg.Tool == chatReplyTool:
 		// The chat's later batches wait the gap as after one that went in, and the owner is pushed once for this
 		// conversation until a chat reply goes into it again (chatReplyRefused).
@@ -252,6 +292,7 @@ func (s *Service) moveRelay(to string, msg relayMsg) bool {
 		return false
 	}
 	msg.TriedAt, msg.Looks, msg.LookAfter = time.Time{}, 0, time.Time{} // no try of it went to to
+	msg.DoubtedAt, msg.ConfirmFails, msg.DeliveryQueued = time.Time{}, 0, false
 	id := relayMsgID(to, msg)
 	q := b.st.Queue[to]
 	if slices.ContainsFunc(q, func(m relayMsg) bool { return relayMsgID(to, m) == id }) {
@@ -286,15 +327,41 @@ func (s *Service) reportRelayRefused(ctx context.Context, machine, to, tool, cod
 		Title: i18n.T(lang, "assistant-conversations.relay_delivery_failed"), Body: i18n.T(lang, relayRefusedBody(tool, code), args)})
 }
 
-// reportSupervisionUnconfirmed pushes the owner when an unconfirmed supervision relay exhausts its confirmation
-// retries and is retired so newer supervision digests can deliver without manual intervention.
+// supervisionUnconfirmedTarget is who hears that a supervision send could not be confirmed. It reuses
+// nonOwnerCardTarget: the open task's supervisor when that is a different conversation, the background
+// supervisor when the recipient is the main conversation, otherwise the main conversation. Empty means
+// none is configured. The owner's phone is never a target; this notice is not one of the six card kinds.
+func (s *Service) supervisionUnconfirmedTarget(ctx context.Context, machine, to string) string {
+	target, _ := s.nonOwnerCardTarget(ctx, machine, to)
+	return target
+}
+
+// reportSupervisionUnconfirmed tells a conversation that can act when an unconfirmed supervision relay
+// exhausts its confirmation retries and is retired, so newer supervision digests can deliver. The notice
+// is kept quietly (keepRelayLater), the same hand-off a failed scheduled run uses. It is not pushed: an
+// unconfirmed delivery is not one of the six kinds, and a failed keep does not fall through to a push.
 func (s *Service) reportSupervisionUnconfirmed(ctx context.Context, machine, to string) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
 	lang := s.lang(ctx)
-	s.push(withCard(ctx, cardRelayRefusal), Notification{DeviceID: machine, SessionID: to,
-		Title: i18n.T(lang, "assistant-conversations.relay_delivery_failed"),
-		Body:  i18n.T(lang, "assistant-conversations.supervision_delivery_unconfirmed")})
+	title := i18n.T(lang, "assistant-conversations.relay_delivery_failed")
+	body := i18n.T(lang, "assistant-conversations.supervision_delivery_unconfirmed")
+	target := s.supervisionUnconfirmedTarget(ctx, machine, to)
+	if target == "" {
+		s.logf("relay to %s: supervision send unconfirmed; no conversation is configured to take the notice", short(to))
+		return
+	}
+	if _, ok := s.keepRelayLater(target, relayMsg{
+		From:      to,
+		FromTitle: title,
+		Tool:      cardRelayRefusal,
+		Text:      title + "\n" + body,
+		At:        time.Now().UTC(),
+	}); !ok {
+		s.logf("relay to %s: supervision send unconfirmed; the notice for %s could not be kept", short(to), short(target))
+		return
+	}
+	s.publish(ctx)
 }
 
 // relayRefusedBody is the key of the push's text when a message of kind tool is refused for good with code.
@@ -343,11 +410,26 @@ func (s *Service) quietNoticeRefused(ctx context.Context, msg relayMsg) {
 	}
 	switch msg.State {
 	case "needs":
-		ix, ok := s.pendingIx(msg.Card)
+		ix, ok := s.pendingUnroutedIx(msg.Card)
 		if msg.Card == "" {
-			ix, ok = s.newestTaskCard(t)
+			ix, ok = s.newestUnroutedTaskCard(t)
 		}
-		if ok && !s.muted(ix.MachineID, ix.SessionID) {
+		if !ok {
+			return
+		}
+		if ix.Kind == proto.IxPermission && s.handNonOwnerCard(ix) {
+			return
+		}
+		if !s.muted(ix.MachineID, ix.SessionID) {
+			if esc, wasEsc := s.escalatedCardOf(ctx, ix); wasEsc {
+				if esc.inApp {
+					return
+				}
+				if esc.explicit {
+					s.notifyInteractionWithEscalation(s.withTask(ix), s.machineName(ix.MachineID), s.linkCovers(ix), true, esc.level, esc.key, esc.whyOwner)
+					return
+				}
+			}
 			s.notifyInteraction(s.withTask(ix), s.machineName(ix.MachineID), s.linkCovers(ix))
 		}
 	case "failed":
@@ -361,8 +443,22 @@ func (s *Service) quietNoticeRefused(ctx context.Context, msg relayMsg) {
 	}
 }
 
-// newestTaskCard is the card raised last among those task t's agents wait on; false when none waits.
-func (s *Service) newestTaskCard(t Todo) (proto.Interaction, bool) {
+// pendingUnroutedIx returns a still-pending card that is neither claimed nor held by a supervisor route.
+func (s *Service) pendingUnroutedIx(id string) (proto.Interaction, bool) {
+	if id == "" {
+		return proto.Interaction{}, false
+	}
+	s.fleet.mu.Lock()
+	defer s.fleet.mu.Unlock()
+	p := s.fleet.interactions[id]
+	if p == nil || p.claimed || p.route != nil || p.ix.Delegating {
+		return proto.Interaction{}, false
+	}
+	return p.ix, true
+}
+
+// newestUnroutedTaskCard is the newest pending card of task t's agents not held by a supervisor route.
+func (s *Service) newestUnroutedTaskCard(t Todo) (proto.Interaction, bool) {
 	want := map[string]map[string]bool{}
 	for _, a := range t.Agents {
 		if a.ReleasedAt != nil {
@@ -375,11 +471,17 @@ func (s *Service) newestTaskCard(t Todo) (proto.Interaction, bool) {
 	}
 	var newest proto.Interaction
 	found := false
-	for _, list := range s.pendingOf(want) {
-		for _, ix := range list {
-			if !found || ix.CreatedAt.After(newest.CreatedAt) {
-				newest, found = ix, true
-			}
+	s.fleet.mu.Lock()
+	defer s.fleet.mu.Unlock()
+	for _, p := range s.fleet.interactions {
+		if p == nil || p.claimed || p.route != nil || p.ix.Delegating {
+			continue
+		}
+		if !want[p.ix.MachineID][p.ix.SessionID] {
+			continue
+		}
+		if !found || p.ix.CreatedAt.After(newest.CreatedAt) {
+			newest, found = p.ix, true
 		}
 	}
 	return newest, found

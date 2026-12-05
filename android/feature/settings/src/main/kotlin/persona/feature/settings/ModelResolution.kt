@@ -158,6 +158,27 @@ internal fun hasChildOverride(purpose: ModelPurpose): Boolean {
 internal fun pinnedChildOverrides(purposes: List<ModelPurpose>): List<ModelPurpose> =
     purposes.filter(::hasChildOverride)
 
+internal fun followTargetLabel(
+    res: Resources,
+    purpose: ModelPurpose,
+    purposes: List<ModelPurpose>,
+    activeProfileName: String?,
+): String {
+    val parentId = purpose.parent?.takeIf(String::isNotBlank)
+        ?: return res.getString(R.string.settings_src_model_follow_scheme)
+    val parentName = when (parentId) {
+        "assistant" -> res.getString(R.string.settings_src_model_overview_assistant_default)
+        "agent.new" -> res.getString(R.string.settings_src_model_overview_new_agent)
+        else -> purposes.firstOrNull { it.id == parentId }?.displayName ?: parentId
+    }
+    val scheme = activeProfileName?.trim()?.takeIf(String::isNotEmpty)
+    return if (scheme != null) {
+        res.getString(R.string.settings_src_model_follow_target_scheme, parentName, scheme)
+    } else {
+        res.getString(R.string.settings_src_model_follow_target, parentName)
+    }
+}
+
 internal enum class EffectiveOverviewSlot {
     MainChat,
     Scheduled,

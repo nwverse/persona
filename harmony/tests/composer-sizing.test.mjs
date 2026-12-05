@@ -226,12 +226,12 @@ test('quotes, attachments and the dock reserve their measured space before growi
 test('opening and collapsing the page editor restores its edited draft and selection without sending', () => {
   const Page = new Function('ConversationFrame', 'return ' + stripTypeScriptTypes('class Page {' +
     ['draftEditorCurrent', 'rememberSelection', 'parkSelection', 'restoreSelection', 'expandDraftEditor',
-      'focusDraftPage', 'finishPageInput', 'draftPageGone'].map(method).join('\n') + '}'))(class {
+      'clearFocusTimer', 'requestFocusSafely', 'focusDraftPage', 'finishPageInput', 'draftPageGone'].map(method).join('\n') + '}'))(class {
     constructor(action) { this.onFrame = action; }
   });
   const focused = [], selected = [];
   const v = Object.assign(new Page(), {
-    fieldFocused: true, composerOwnerKey: () => 'hub/review42', sendCurrent: () => true, composerAvailable: () => true,
+    focusTimer: -1, fieldFocused: true, composerOwnerKey: () => 'hub/review42', sendCurrent: () => true, composerAvailable: () => true,
     model: { draft: 'Review PR 42' }, sendDraft: () => assert.fail('editing must never submit'),
     inlineField: { stopEditing() {}, setTextSelection: (...range) => selected.push(range) },
     pageField: { stopEditing() {}, setTextSelection: (...range) => selected.push(range) },
@@ -385,4 +385,47 @@ test('focused composer uses native line counts and releases its own observer on 
   editor.draftEditorOpen=true;count=3;listener();assert.equal(editor.inlineDraftLines,7);
   editor.draftEditorOpen=false;count=0;listener();assert.equal(editor.inlineDraftLines,1);
   editor.releaseInlineLayout();assert.equal(detach,1);
+});
+
+test('compact slab resting composer sizing calibrates ergonomics across 0.85x to 3.2x while preserving legacy curve', () => {
+  assert.equal(restingComposerSize(1, false).promptPoints, 56 / 3);
+  assert.equal(restingComposerSize(3.2, false).promptPoints, 79 / 3);
+
+  const small = restingComposerSize(0.85, true);
+  assert.equal(small.promptPoints, 14.5);
+  assert.equal(small.target, 44);
+  assert.equal(small.plus, 18);
+  assert.equal(small.microphone, 18);
+
+  const regular = restingComposerSize(1.0, true);
+  assert.equal(regular.promptPoints, 16);
+  assert.equal(regular.target, 44);
+  assert.equal(regular.plus, 20);
+  assert.equal(regular.microphone, 20);
+
+  const mid = restingComposerSize(1.15, true);
+  assert.ok(mid.promptPoints > regular.promptPoints && mid.promptPoints < 21.6);
+  assert.ok(mid.target > 44 && mid.target < 54);
+  assert.ok(mid.plus > 20 && mid.plus < 26);
+
+  const xl = restingComposerSize(1.45, true);
+  assert.ok(Math.abs(xl.promptPoints - 16 * 1.35) < 1e-9);
+  assert.equal(xl.target, 54);
+  assert.equal(xl.plus, 26);
+  assert.equal(xl.microphone, 26);
+
+  const ax5 = restingComposerSize(3.2, true);
+  assert.equal(ax5.promptPoints, xl.promptPoints);
+  assert.equal(ax5.target, 54);
+  assert.equal(ax5.plus, 26);
+  assert.equal(ax5.microphone, 26);
+});
+
+test('talk mode on a resting composer avoids mutual recursion between trailingActionWidth and expandedComposer', () => {
+  const v = fixture();
+  v.voiceHost = { talkMode: true };
+  v.modeMenuOpen = false;
+  assert.equal(v.expandedComposer(), false);
+  assert.equal(v.trailingActionWidth(v.composerActionSize()), 0);
+  assert.equal(v.sendColumns(), 0);
 });

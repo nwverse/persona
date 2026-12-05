@@ -41,17 +41,35 @@ export function ExtensionMarkets({ onChanged }: { onChanged: () => void }) {
   const [keysFor, setKeysFor] = useState<Market | null>(null);
   const [refreshing, setRefreshing] = useState("");
   const [catalogKey, setCatalogKey] = useState(0);
+  const loadSeq = useRef(0);
 
-  const load = () =>
-    getMarkets(assistantId).then(
-      (l) => (setMarkets(l), setError(null)),
+  const load = () => {
+    const n = ++loadSeq.current;
+    return getMarkets(assistantId).then(
+      (l) => {
+        if (n !== loadSeq.current) return;
+        setGone(false);
+        setMarkets(l);
+        setError(null);
+      },
       (e) => {
+        if (n !== loadSeq.current) return;
         // a hub without markets (older: 404; no extension base or database: 503): no section at all
         if (e instanceof AdminError && (e.status === 404 || e.status === 503)) setGone(true);
         else setError(e);
       },
     );
-  useEffect(() => void load(), []);
+  };
+  useEffect(() => {
+    setMarkets(null);
+    setError(null);
+    setGone(false);
+    void load();
+    return () => {
+      loadSeq.current++;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [assistantId]);
   const put = (m: Market) => setMarkets((l) => (l ?? []).map((x) => (x.id === m.id ? m : x)));
   const changed = () => (void load(), setCatalogKey((k) => k + 1));
 
@@ -192,9 +210,12 @@ function MarketCatalog({ markets, onChanged }: { markets: Market[]; onChanged: (
   };
   useEffect(() => {
     const timer = setTimeout(() => load(), q ? 250 : 0);
-    return () => clearTimeout(timer);
+    return () => {
+      clearTimeout(timer);
+      seq.current++;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [q, market]);
+  }, [q, market, assistantId]);
 
   return (
     <Card
@@ -275,29 +296,53 @@ function MarketInstallDialog({ item, onClose, onDone }: { item: CatalogItem | nu
   const [pv, setPv] = useState<ExtensionPreview | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const seq = useRef(0);
   const look = () => {
-    if (!item) return;
+    const n = ++seq.current;
     setPv(null);
     setError("");
+    if (!item) {
+      setBusy(false);
+      return;
+    }
     setBusy(true);
     previewFromMarket(item.market, item.id, assistantId)
-      .then(setPv, (e) => setError(errorText(e)))
-      .finally(() => setBusy(false));
+      .then(
+        (next) => {
+          if (n !== seq.current) return;
+          setPv(next);
+        },
+        (e) => {
+          if (n !== seq.current) return;
+          setError(errorText(e));
+        },
+      )
+      .finally(() => {
+        if (n === seq.current) setBusy(false);
+      });
   };
-  useEffect(look, [item]);
+  useEffect(() => {
+    look();
+    return () => {
+      seq.current++;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [item, assistantId]);
   const now = useNow(1000);
   const agree = async () => {
-    if (!item || !pv) return;
+    if (!item || !pv || busy) return;
+    const n = ++seq.current;
     setBusy(true);
     setError("");
     try {
       const p = pv.upgrade ? await upgradeExtension(item.id, pv, assistantId) : await installExtension(pv, assistantId);
+      if (n !== seq.current) return;
       toast(pv.upgrade ? t("admin-pages-extensionmarket.upgraded", { name: p.name, version: p.version ?? "" }) : t("admin-pages-extensionmarket.installed", { name: p.name }), "ok");
       onDone();
     } catch (e) {
-      setError(errorText(e));
+      if (n === seq.current) setError(errorText(e));
     } finally {
-      setBusy(false);
+      if (n === seq.current) setBusy(false);
     }
   };
   return (

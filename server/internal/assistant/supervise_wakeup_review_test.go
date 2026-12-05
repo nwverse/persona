@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_supervise
+
 package assistant
 
 import (
@@ -393,9 +395,19 @@ func TestAutomaticReviewUnsentReworkIdleIgnoresFutureWake(t *testing.T) {
 	f.mu.Unlock()
 	n.answer(f, a.SessionID, "1. P0 login/view.swift:11 fix the blocking regression\n<review-findings count=\"1\" blocking=\"1\"/>")
 	s.autoReviewTurnEnded(context.Background(), "box", a.SessionID)
-	waitFor(t, "the unsent automatic-review rework to reach its supervisor despite the future wakeup", func() bool {
-		return len(idleDigestSends(f, "conv1")) == 1
+	// A worker with a pending wakeup is an active loop: since #21624 its blocking findings are not sent back as
+	// automatic rework but go to the supervisor with the reason, and the future wakeup does not hold them back.
+	waitFor(t, "the blocking findings to reach the supervisor despite the future wakeup", func() bool {
+		for _, send := range assistantSendsTo(f, "conv1") {
+			if text, _ := send["text"].(string); strings.Contains(text, "signal="+sigReview) && strings.Contains(text, "login/view.swift:11") {
+				return true
+			}
+		}
+		return false
 	})
+	if got := idleWakeSends(f, "box", sid, "login/view.swift:11"); len(got) != 0 {
+		t.Fatalf("automatic rework went to a worker with an active loop: %q", got)
+	}
 }
 
 func TestFutureNativeWakeFailOpenBoundaries(t *testing.T) {
@@ -508,69 +520,5 @@ func TestLeaderAgentFinalWakeScreen(t *testing.T) {
 	wakeRound(s)
 	if got := idleWakeSends(f, "box", "s1", idle.Detail); len(got) != 1 || !strings.Contains(got[0], idle.Detail) {
 		t.Fatalf("the leader did not receive the idle after its wakeup expired: %q", got)
-	}
-}
-
-func TestWakeWithholdingLogsBoundaryWakeAndConflict(t *testing.T) {
-	for _, tc := range []struct {
-		name     string
-		boundary string
-		conflict string
-		final    bool
-		mutate   func(*proto.Session, time.Time)
-	}{
-		{name: "first turn error", boundary: "first", conflict: "turn_error", mutate: func(c *proto.Session, _ time.Time) {
-			c.TurnError = "synthetic turn failure"
-		}},
-		{name: "final needs you", boundary: "final", conflict: "needs_you", final: true, mutate: func(c *proto.Session, _ time.Time) {
-			c.State = proto.StateNeedsYou
-			c.PendingInteractions = 1
-		}},
-		{name: "final clean stop", boundary: "final", conflict: "none", final: true, mutate: func(_ *proto.Session, _ time.Time) {}},
-		{name: "first running wakeup", boundary: "first", conflict: "none", mutate: func(c *proto.Session, _ time.Time) {
-			c.Status, c.State = proto.StatusWorking, proto.StateWorking
-		}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			s, f, todo, c, now := mechanicalFixture(t)
-			s.superviseTimes = superviseTimings{gather: time.Hour, every: time.Hour, urgent: time.Hour}
-			todo.Delivery = nil
-			next := now.Add(time.Hour)
-			tc.mutate(&c, now)
-			c.Loop = &proto.LoopInfo{Kind: "wakeup", NextAt: next}
-			f.setSessions("box", c)
-			s.todos.mu.Lock()
-			copy := copyTodoLocked(&todo)
-			s.todos.todos[todo.ID] = &copy
-			s.todos.mu.Unlock()
-			s.supervise.mu.Lock()
-			s.supervise.init()
-			s.supervise.mu.Unlock()
-			logs := captureWakeLogs(s)
-			idle := superviseSignal{Todo: todo.ID, Kind: sigIdle, Key: "turn-1", Machine: c.MachineID, Session: c.SessionID}
-			var kept []superviseSignal
-			if tc.final {
-				kept = s.screenFinalWakeSignals(context.Background(), []superviseSignal{idle}, now, now.Add(-time.Minute))
-			} else {
-				kept = s.screenMechanicalSignals(context.Background(), []superviseSignal{idle}, now, now.Add(-time.Minute))
-			}
-			if len(kept) != 0 {
-				t.Fatalf("the fixture did not withhold its idle: %+v", kept)
-			}
-			var matching []string
-			for _, line := range logs() {
-				if strings.Contains(line, "supervise: idle withheld") {
-					matching = append(matching, line)
-				}
-			}
-			if len(matching) != 1 {
-				t.Fatalf("withheld idle log lines = %q, all logs = %q", matching, logs())
-			}
-			for _, want := range []string{"boundary=" + tc.boundary, "wake=" + next.Format(time.RFC3339Nano), "conflict=" + tc.conflict} {
-				if !strings.Contains(matching[0], want) {
-					t.Errorf("withholding log lacks %q: %s", want, matching[0])
-				}
-			}
-		})
 	}
 }

@@ -568,7 +568,7 @@ func (s *Service) deliverToLeaderAgent(ctx context.Context, lead TodoAgent, list
 		return false
 	}
 	s.logf("supervise: %d signal(s) to task leader %s", len(entries), short(lead.SessionID))
-	s.ackTopicFollowupDedup(ctx, kept)
+	s.ackLeaderSourceDedup(ctx, kept)
 	s.ackSupervisePending(batch)
 	s.parkedDueTold(ctx, kept)
 	s.parkedDueDelivered(ctx, kept)
@@ -648,7 +648,7 @@ func (s *Service) leaderDelivered(ctx context.Context, lead TodoAgent, entries [
 	if _, _, _, err := s.reserveSupervision(ctx, entries, sent, time.Now()); err != nil {
 		s.logf("supervise: task leader %s took the message; deduplication not recorded: %v", short(lead.SessionID), err)
 	}
-	s.ackTopicFollowupDedup(ctx, sent)
+	s.ackLeaderSourceDedup(ctx, sent)
 	s.topicFollowupsTold(ctx, receipts)
 	s.ackSupervisePending(all)
 	s.parkedDueTold(ctx, sent)
@@ -674,6 +674,15 @@ func (s *Service) sendToLeaderNow(ctx context.Context, lead TodoAgent, text stri
 }
 
 func (s *Service) sendLeaderSupervision(ctx context.Context, lead TodoAgent, text string, list []superviseSignal) error {
+	if len(text) > eventSupervisionBytes {
+		header, _, _ := strings.Cut(text, "\n")
+		msg := relayMsg{Tool: superviseTool, Text: text, Signals: encodeDigestSignals(list)}
+		inline, _, err := s.budgetSupervisionEvent(ctx, lead.MachineID, lead.SessionID, "task leader supervision", msg, text, header)
+		if err != nil {
+			return beforeNodeWrite(DeviceSessionSend, err)
+		}
+		text = inline
+	}
 	id, attempts, err := s.beginTodoLeaderDelivery(ctx, lead, list)
 	if err != nil {
 		return err
@@ -799,6 +808,13 @@ func (s *Service) leaderReview(ctx context.Context, lead TodoAgent, args json.Ra
 	if cur, supervised, reachable := s.leaderSupervisor(t); !supervised || !reachable || cur.MachineID != lead.MachineID || cur.SessionID != lead.SessionID {
 		return "", fmt.Errorf("task %s is not one of your workers: you review the workers you handed out with task_plan, nothing else", t.ID)
 	}
+	for i := range a.Checks {
+		artifacts, err := cleanCriterionArtifacts(t, a.Checks[i].Artifacts)
+		if err != nil {
+			return "", err
+		}
+		a.Checks[i].Artifacts = artifacts
+	}
 	if a.Verdict == reviewFindings {
 		return s.reviewInvestigationFindings(ctx, t, a.Findings, a.Checks, lead.SessionID, func(cur Todo) bool {
 			supervisor, supervised, reachable := s.leaderSupervisor(cur)
@@ -818,7 +834,7 @@ func (s *Service) leaderReview(ctx context.Context, lead TodoAgent, args json.Ra
 	}
 	if a.Verdict == reviewAccepted || a.Verdict == reviewCancelled {
 		if err := s.taskCloseActivityError(ctx, t, time.Now()); err != nil {
-			return "", s.taskCloseToolError(ctx, s.deferTaskReview(ctx, t.ID, err), taskCloseGuideLeader)
+			return "", s.taskCloseToolError(ctx, err, taskCloseGuideLeader)
 		}
 	}
 	var up string // the conversation a needs_user goes to: whoever handed the leader its task
@@ -848,14 +864,18 @@ func (s *Service) leaderReview(ctx context.Context, lead TodoAgent, args json.Ra
 	}
 	var cancelCheckedAgents []TodoAgent
 	cancelWorkersGone := false
+	var staleCheckedAgents []TodoAgent
+	staleWorkersGone := false
 	if verdict == reviewCancelled {
 		cancelCheckedAgents, cancelWorkersGone = s.checkStaleInvestigationCancelWorkers(ctx, t)
+	} else if verdict == reviewAccepted && t.DoneAt == nil {
+		staleCheckedAgents, staleWorkersGone = s.probeConfirmedStaleWorkers(ctx, t)
 	}
 	var guard func(Todo) bool
 	if verdict == reviewAccepted || verdict == reviewCancelled {
 		guard = func(cur Todo) bool {
 			if !(verdict == reviewCancelled && staleInvestigationCancelAllowed(cur, cancelCheckedAgents, cancelWorkersGone)) {
-				findingErr = s.investigationTransitionError(ctx, cur, cur.Supervision, nil)
+				findingErr = s.investigationTransitionErrorWithProbe(ctx, cur, cur.Supervision, nil, staleCheckedAgents, staleWorkersGone)
 			}
 			if findingErr == nil {
 				var acceptedChecks []ReviewCheck
@@ -904,7 +924,7 @@ func (s *Service) leaderReview(ctx context.Context, lead TodoAgent, args json.Ra
 		return true
 	}, closing)
 	if err != nil {
-		return "", s.taskCloseToolError(ctx, s.deferTaskReview(ctx, t.ID, err), taskCloseGuideLeader)
+		return "", s.taskCloseToolError(ctx, err, taskCloseGuideLeader)
 	}
 	if findingErr != nil {
 		return "", findingErr
@@ -932,6 +952,9 @@ func (s *Service) leaderReview(ctx context.Context, lead TodoAgent, args json.Ra
 	}
 	s.forgetSupervisePending(keys...)
 	b.mu.Unlock()
+	if verdict == reviewAccepted || verdict == reviewCancelled {
+		s.dismissAgentSendReplyWaitsForTodo("", t.ID, time.Now(), t.Agents...)
+	}
 	switch verdict {
 	case reviewAccepted, reviewCancelled:
 		if t.DoneAt == nil || t.StartError != "" {

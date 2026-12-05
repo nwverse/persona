@@ -16,6 +16,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // model_probe is deliberately a narrow MCP facade over the manager's stored-provider probe transport. In particular,
@@ -70,15 +71,16 @@ type modelProbeResult struct {
 }
 
 type modelProbeOutput struct {
-	Provider  string             `json:"provider"`
-	API       string             `json:"api"`
-	Model     string             `json:"model"`
-	Effort    string             `json:"effort"`
-	Results   []modelProbeResult `json:"results"`
-	Total     int                `json:"total"`
-	Succeeded int                `json:"succeeded"`
-	Failed    int                `json:"failed"`
-	TotalMS   int64              `json:"total_ms"`
+	Provider              string             `json:"provider"`
+	API                   string             `json:"api"`
+	Model                 string             `json:"model"`
+	Effort                string             `json:"effort"`
+	RuntimeEffortEncoding string             `json:"runtime_effort_encoding,omitempty"`
+	Results               []modelProbeResult `json:"results"`
+	Total                 int                `json:"total"`
+	Succeeded             int                `json:"succeeded"`
+	Failed                int                `json:"failed"`
+	TotalMS               int64              `json:"total_ms"`
 }
 
 func decodeModelProbeInput(args json.RawMessage) (modelProbeInput, error) {
@@ -128,6 +130,48 @@ func modelProbeInt(value *int, fallback, low, high int, name string) (int, error
 		return 0, fmt.Errorf("model_probe: %s must be in %d..%d", name, low, high)
 	}
 	return *value, nil
+}
+
+// modelProbeRuntimeEffortEncoding describes how runtime encodes (api, model, effort) using the provider's
+// declared model capabilities, so a diagnostic probe (which always sends thinking.type=disabled for Messages
+// effort="off") still reports what real background calls encode.
+func modelProbeRuntimeEffortEncoding(api string, models []proto.ProviderModel, model, effort string) string {
+	if strings.TrimSpace(effort) == "" {
+		return ""
+	}
+	runtimeEffort := effort
+	if api == "chat" {
+		runtimeEffort = ai.ChatEffortForModel(models, model, effort)
+	} else if messagesAPI(api) {
+		runtimeEffort = ai.MessagesEffortForModel(models, model, effort)
+	}
+	body := map[string]any{}
+	if !ai.ApplyReasoningEffort(body, api, model, runtimeEffort) {
+		return "unsupported"
+	}
+	var parts []string
+	if thinking, ok := body["thinking"].(map[string]any); ok {
+		if typ, _ := thinking["type"].(string); typ != "" {
+			parts = append(parts, "thinking.type="+typ)
+		}
+	}
+	if oc, ok := body["output_config"].(map[string]any); ok {
+		if eff, _ := oc["effort"].(string); eff != "" {
+			parts = append(parts, "output_config.effort="+eff)
+		}
+	}
+	if re, _ := body["reasoning_effort"].(string); re != "" {
+		parts = append(parts, "reasoning_effort="+re)
+	}
+	if reasoning, ok := body["reasoning"].(map[string]any); ok {
+		if eff, _ := reasoning["effort"].(string); eff != "" {
+			parts = append(parts, "reasoning.effort="+eff)
+		}
+	}
+	if len(parts) == 0 {
+		return "omitted"
+	}
+	return strings.Join(parts, ",")
 }
 
 func applyModelProbeEffort(body map[string]any, api, model, effort string) bool {
@@ -180,8 +224,9 @@ func (s *Service) toolModelProbe(ctx context.Context, args json.RawMessage) (str
 			return "", fmt.Errorf("model_probe: %w", err)
 		}
 	}
+	requestedEffort := t.effort
 	if t.api == "chat" {
-		t.effort = chatEffortForModel(t.models, t.model, t.effort)
+		t.effort = ai.ChatEffortForModel(t.models, t.model, t.effort)
 	}
 	if strings.TrimSpace(t.model) == "" {
 		return "", i18n.Err("assistant-models_launchers.err_model_required")
@@ -194,7 +239,8 @@ func (s *Service) toolModelProbe(ctx context.Context, args json.RawMessage) (str
 
 	out := modelProbeOutput{
 		Provider: in.Provider, API: t.api, Model: t.model, Effort: t.effort,
-		Results: make([]modelProbeResult, len(in.Samples)), Total: len(in.Samples),
+		RuntimeEffortEncoding: modelProbeRuntimeEffortEncoding(t.api, t.models, t.model, requestedEffort),
+		Results:               make([]modelProbeResult, len(in.Samples)), Total: len(in.Samples),
 	}
 	jobs := make(chan int)
 	var wg sync.WaitGroup

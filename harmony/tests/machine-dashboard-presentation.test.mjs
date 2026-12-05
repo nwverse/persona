@@ -9,6 +9,9 @@ registerHooks({
     if (specifier.endsWith('/Wire') && context.parentURL?.endsWith('/MachineDashboard.ets')) {
       return {url:new URL(specifier+'.ets',context.parentURL).href,shortCircuit:true};
     }
+    if ((specifier === '../core/TokenFormat' || specifier === '../core/SupervisionFleet' || specifier === '../core/MachineProblems') && context.parentURL?.endsWith('/MachineDashboard.ets')) {
+      return {url:new URL(specifier+'.ts',context.parentURL).href,shortCircuit:true};
+    }
     return next(specifier,context);
   },
   load(url, context, next) {
@@ -315,4 +318,13 @@ test('the standard machine session avatar composites to the measured system fill
     const [alpha,...rgb]=value.slice(1).match(/../g).map(byte=>parseInt(byte,16));
     assert.deepEqual(rgb.map((v,ix)=>Math.round((v*alpha+background[ix]*(255-alpha))/255)),expected);
   }
+});
+
+test('machine sparkline cards fold to 2x2 in narrow split panes and use tabular numerals',()=>{
+  const metrics=directorySource.slice(directorySource.indexOf('  @Builder metrics('),directorySource.indexOf('  private totalFor('));
+  assert.match(metrics,/this\.paneWidth > 0 && this\.paneWidth < 400/);
+  assert.match(directorySource,/Tokens\.tabularNumerals/);
+  const subs=readFileSync(new URL('../entry/src/main/ets/components/MachineSubscriptionCards.ets',import.meta.url),'utf8');
+  assert.match(subs,/Tokens\.tabularNumerals/);
+  assert.doesNotMatch(subs,/\.height\((14|15|16|30)\)/);
 });

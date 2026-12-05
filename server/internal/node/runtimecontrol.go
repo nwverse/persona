@@ -180,6 +180,7 @@ func launcherModelsOf(h *runtimeConn, name string) (proto.LauncherModels, bool) 
 type runtimeStartParams struct {
 	Cwd, Prompt, Launcher         string
 	Model, PermissionMode, Effort string
+	PlanThen                      string // mode after approval for a Claude Desktop plan start
 	Orchestrator                  *proto.OrchestratorConfig
 	ClientMsgID                   string
 	Images                        []proto.Image
@@ -281,19 +282,27 @@ func (n *Node) startOnEngineRuntime(ctx context.Context, p runtimeStartParams) (
 			p.AgentType = n.agentKindOf(p.Launcher, p.AgentType)
 		} else {
 			p.Shell = true
+			if h.id() == t3codeRuntimeID { // T3 Code's bridge picks its provider of that kind (t3codebridge_models.go)
+				p.AgentType = n.agentKindOf(p.Launcher, p.AgentType)
+			}
 		}
 	}
 	return n.runtimeStartOn(ctx, h, p)
 }
 
 // takeOverInRuntime has the engine runtime take a Claude session over (session.start with resume): it continues it
-// under the same id, its transcript the conversation. Refused when the runtime cannot (no caps.resume) or a running
-// claude has the session open elsewhere (a second writer of the transcript).
+// under the same id, its transcript the conversation. A runtime that cannot (no caps.resume) continues only a session
+// it runs as one of its own, under that one's id: its row names the transcript (T3 Code's thread,
+// t3codebridge_transcripts.go), and nothing is taken over. Refused otherwise, and when a running claude has the session
+// open elsewhere (a second writer of the transcript).
 func (n *Node) takeOverInRuntime(ctx context.Context, h *runtimeConn, p runtimeStartParams) (*proto.Session, error) {
 	h.mu.Lock()
 	resume := h.hello.Caps.Resume
 	h.mu.Unlock()
 	if !resume {
+		if s, ok := h.runsTranscript(p.Resume); ok {
+			return &s, nil
+		}
 		return nil, refusal(notRunning, fmt.Sprintf("%s 不能接着这台电脑上没在运行的会话，这次没有发送。", h.label()), nil)
 	}
 	// A running claude has it open: the runtime's own (an agent of its it does not list) is taken as it is; anyone
@@ -352,18 +361,24 @@ func (n *Node) watchTakenOver(h *runtimeConn, id string) {
 }
 
 // continueInRuntime is a message to a Claude session not running anywhere on a machine whose engine is a runtime: the
-// runtime takes the session over, and the message goes to it there (the caller keeps the echo, as for any send).
+// runtime takes the session over, and the message goes to it there (the caller keeps the echo, as for any send); to the
+// runtime's own session that runs it, when the runtime continues it under that one's id (takeOverInRuntime).
 func (n *Node) continueInRuntime(ctx context.Context, id, text string, images []proto.Image, clientMsgID string) error {
 	h := n.engineRuntime(ctx)
 	if h == nil {
 		return n.engineRuntimeAway(ctx)
 	}
-	if _, err := n.takeOverInRuntime(ctx, h, runtimeStartParams{Resume: id}); err != nil {
+	s, err := n.takeOverInRuntime(ctx, h, runtimeStartParams{Resume: id})
+	if err != nil {
 		return err
+	}
+	to := id
+	if s != nil && s.SessionID != "" {
+		to = s.SessionID
 	}
 	cctx, cancel := context.WithTimeout(ctx, runtimeCallTimeout)
 	defer cancel()
-	err := h.peer.Call(cctx, "session.send", map[string]any{"session_id": id, "text": text, "images": images, "client_msg_id": clientMsgID}, nil)
+	err = h.peer.Call(cctx, "session.send", map[string]any{"session_id": to, "text": text, "images": images, "client_msg_id": clientMsgID}, nil)
 	if err != nil && !isRPCError(err) {
 		err = fmt.Errorf("%s: %w", h.label(), err)
 	}
@@ -411,7 +426,7 @@ func (n *Node) liveRuntimeModels(ctx context.Context, h *runtimeConn, name, requ
 // runtimeLauncherCheck opts into the authenticated availability probe of runtime h, the one offering launcher name to
 // the start in question (runtimeOfIn). A refused probe never falls back to the login shell, whose credentials may be
 // different. Older runtimes keep the existing shell check.
-func (n *Node) runtimeLauncherCheck(ctx context.Context, h *runtimeConn, name, cwd, prompt, model string) (proto.LauncherCheck, bool) {
+func (n *Node) runtimeLauncherCheck(ctx context.Context, h *runtimeConn, name, cwd, prompt, model string, refreshQuota ...bool) (proto.LauncherCheck, bool) {
 	if h == nil {
 		return proto.LauncherCheck{}, false
 	}
@@ -426,6 +441,9 @@ func (n *Node) runtimeLauncherCheck(ctx context.Context, h *runtimeConn, name, c
 	start := time.Now()
 	var result proto.LauncherCheck
 	params := map[string]any{"launcher": name, "cwd": cwd, "prompt": prompt}
+	if len(refreshQuota) > 0 && refreshQuota[0] {
+		params["refresh_quota"] = true
+	}
 	if model != "" {
 		params["model"] = model
 	}

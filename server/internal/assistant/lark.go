@@ -380,7 +380,7 @@ func (h larkHost) TodayBody(ctx context.Context) json.RawMessage {
 		return nil
 	}
 	it, _, err := h.s.ensureToday(ctx, main)
-	if err != nil {
+	if err != nil || h.s.conversationIDAvailable(ctx, it.Conversation) != nil {
 		return nil
 	}
 	return it.Body
@@ -399,6 +399,10 @@ func (h larkHost) TasksOverview(ctx context.Context) ([]*botcard.Card, []string)
 		cards, fallbacks = append(cards, oc.card), append(fallbacks, oc.fallback)
 	}
 	return cards, fallbacks
+}
+
+func (h larkHost) DecisionGroupsCards(ctx context.Context) ([]*botcard.Card, []string) {
+	return h.s.decisionGroupsCards(ctx)
 }
 
 func (h larkHost) InboxDone(ctx context.Context, id string, dismissed bool) error {

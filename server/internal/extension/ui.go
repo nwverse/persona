@@ -27,8 +27,12 @@ type UIItem struct {
 	// on the page of a launcher whose gateway is one of Hosts, or of any launcher when there are none: the plugin then
 	// answers unsupported for gateways not its own; it may send requests there with the key, as quota does), nav_page,
 	// overview_card, capsule_card, machine_section, inbox_item.
-	Placement string   `json:"placement"`
-	Hosts     []string `json:"hosts,omitempty"`
+	Placement string `json:"placement"`
+	// Clients narrows the extension's supported clients. Omitted inherits them.
+	Clients clientPlatforms `json:"clients,omitempty"`
+	// FallbackUI names another full page in the same extension.
+	FallbackUI fallbackUIID `json:"fallback_ui,omitzero"`
+	Hosts      []string     `json:"hosts,omitempty"`
 	// Icon is a nav_page's icon, from UIIcons (each app draws its own); the default when empty.
 	Icon string `json:"icon,omitempty"`
 	// IconColor is a nav_page's icon color, one of wire.Colors as a row's icon_color: drawn only while the owner chose
@@ -45,7 +49,8 @@ type UIItem struct {
 	RefreshMinutes int      `json:"refresh_minutes,omitempty"`
 	// Group is the sidebar group a nav_page goes in unless the user put it elsewhere (#9071, docs/extensions/extensions.md
 	// "UI slots"): pages of any extension naming the same id share it. Its title is translated in l10n's groups.
-	Group *UIGroup `json:"group,omitempty"`
+	Group     *UIGroup      `json:"group,omitempty"`
+	WebBundle WebBundleSpec `json:"web_bundle,omitzero"`
 }
 
 // UIGroup is a sidebar group a nav_page names: its id (a-z, 0-9, -) and its title in the manifest's language.
@@ -125,11 +130,8 @@ const (
 	SizeFull    = "full"
 )
 
-var (
-	UIPlatforms = []string{"ios", "mac", "android", "web"}
-	// UIIcons is the fixed icon set (a nav_page's, a row's, an empty state's): the schema's NavIcon.
-	UIIcons = wire.NavIcons
-)
+// UIIcons is the fixed icon set (a nav_page's, a row's, an empty state's): the schema's NavIcon.
+var UIIcons = wire.NavIcons
 
 // UIVersion is the version of the UI this hub knows: 1 the first eight items and two slots; 2 the slots of UISlots,
 // chart and stat_grid, refresh_after and the render context; 3 markdown, table, empty and loading, a row's icon, avatar
@@ -194,8 +196,11 @@ type UIParams struct {
 	State        string            `json:"state"`
 	Action       string            `json:"action,omitempty"`
 	Values       map[string]string `json:"values,omitempty"`
-	Placement    string            `json:"placement"`
-	Size         string            `json:"size"`
+	// OwnerUIToken is set on a ui.action to an extension granted assistant.entries.write: one use, 30 seconds, it
+	// lets the managed rulebook write this action makes be stored as the owner's (extmgr/rulebook_tokens.go).
+	OwnerUIToken string `json:"owner_ui_token,omitempty"`
+	Placement    string `json:"placement"`
+	Size         string `json:"size"`
 	// UIVersion is what the app that asks draws (UIVersion at most): a plugin may draw an older app something it knows.
 	UIVersion int          `json:"ui_version"`
 	TZ        string       `json:"tz,omitempty"`     // the user's time zone ("Asia/Shanghai"); "" when unknown
@@ -253,6 +258,11 @@ type RepositoryProviderItem = wire.RepositoryProviderItem
 // (docs/extensions/extensions.md "Looking up a word").
 type TextLookupItem = wire.TextLookupItem
 
+// CodeIntelligenceItem is a contribution to code_intelligence: a provider the built-in file viewer asks where a name
+// is defined, implemented and used, what it is and what a file holds (docs/extensions/extensions.md "Code
+// intelligence for the file viewer").
+type CodeIntelligenceItem = wire.CodeIntelligenceItem
+
 // RepositoryLinkLabel is what a repository provider calls one kind of its links (wire.RepositoryLinkKinds), "MR" for a
 // pull_request: it only relabels.
 type RepositoryLinkLabel = wire.RepositoryLinkLabel
@@ -277,20 +287,28 @@ var (
 		"lark.messages":             true,
 	}
 
-	// EventScopes are the hub scopes an event needs besides the subscription: only an extension granted the scope
-	// (or the legacy full-hub grant) is told. A topic not listed needs none.
-	EventScopes = map[string]string{
-		"assistant.entries.changed": ScopeAssistantEntriesRead,
-		"kb.changed":                ScopeKBRead,
-		"kb.forgotten":              ScopeKBRead,
-		"agent.changed":             ScopeAgentsRead,
-		"todo.changed":              ScopeTodosRead,
-		"todo.decision":             ScopeTodosRead,
-		"leader.changed":            ScopeLeadersRead,
-		"leader.report":             ScopeLeadersRead,
-		"placement.pending":         ScopeTasksSchedule,
-		"lark.messages":             ScopeLarkMessagesRead,
+	// EventScopes are the hub scopes an event needs besides the subscription, any one of them: only an extension
+	// granted one (or the legacy full-hub grant, for a scope in every scope) is told. A topic not listed needs none.
+	EventScopes = map[string][]string{
+		"assistant.entries.changed": {ScopeAssistantEntriesRead},
+		"kb.changed":                {ScopeKBRead},
+		"kb.forgotten":              {ScopeKBRead},
+		"inbox.changed":             {ScopeInboxRead},
+		"agent.needs_you":           {ScopeAgentsAttention, ScopeAgentsRead},
+		"agent.finished":            {ScopeAgentsAttention, ScopeAgentsRead},
+		"agent.changed":             {ScopeAgentsRead},
+		"todo.changed":              {ScopeTodosRead},
+		"todo.decision":             {ScopeTodosRead},
+		"leader.changed":            {ScopeLeadersRead},
+		"leader.report":             {ScopeLeadersRead},
+		"placement.pending":         {ScopeTasksSchedule},
+		"lark.messages":             {ScopeLarkMessagesRead},
 	}
+
+	// EventsScopedLater are the topics that reached every subscriber without a scope until #19435. An extension
+	// installed before then that subscribes to one keeps hearing it through a one-time implied grant the extension
+	// manager records (docs/extensions/extensions.md "Events"); new installs and updates declare a scope of EventScopes.
+	EventsScopedLater = []string{"agent.needs_you", "agent.finished", "inbox.changed"}
 )
 
 // The View and its components are the wire types generated from schema/extension/view.schema.json (sdk/go/wire):

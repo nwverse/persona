@@ -54,6 +54,21 @@ const before = { ...getState() };
 let host: HTMLDivElement, root: Root;
 const render = async () => { await act(async () => root.render(<TodosView />)); };
 const option = (label: string) => [...host.querySelectorAll<HTMLElement>("[role=radio]")].find((b) => b.textContent?.trim() === label);
+// The grouping is one button naming it, its menu the choices (D-5): each choice with whether it is the current one (the
+// menu closed again), and picking one through the menu
+const groupings = async () => {
+  const trigger = host.querySelector<HTMLButtonElement>("[data-testid=todos-grouping-trigger]")!;
+  await act(async () => trigger.click());
+  const items = [...document.querySelectorAll<HTMLElement>("[role=menuitemradio]")].map((b) => [b.textContent?.trim(), b.getAttribute("aria-checked")]);
+  await act(async () => trigger.click());
+  return Object.fromEntries(items) as Record<string, string | undefined>;
+};
+const chooseGrouping = async (label: string) => {
+  await act(async () => host.querySelector<HTMLButtonElement>("[data-testid=todos-grouping-trigger]")!.click());
+  const item = [...document.querySelectorAll<HTMLElement>("[role=menuitemradio]")].find((b) => b.textContent?.trim() === label);
+  expect(item, label).toBeTruthy();
+  await act(async () => item!.click());
+};
 const menuItems = () => [...document.querySelectorAll<HTMLElement>("[role=menuitem], [role=menuitemradio]")];
 const sections = () => [...host.querySelectorAll<HTMLElement>('[data-testid="todo-group"][data-group^="direction:"]')];
 
@@ -81,9 +96,8 @@ afterEach(async () => {
 describe("To-dos grouped by 常驻", () => {
   it("draws one section per direction in the tree's order, skips empty ones, names the secretary's 书记官, keeps Completed", async () => {
     await render();
-    const choice = option(t("todos.grouping_direction"));
-    expect(choice).toBeTruthy();
-    await act(async () => choice!.click());
+    expect((await groupings())[t("todos.grouping_direction")]).toBe("false");
+    await chooseGrouping(t("todos.grouping_direction"));
     expect(localStorage.getItem("persona.todos.grouping")).toBe("direction");
     expect(sections().map((s) => s.dataset.group)).toEqual(["direction:lead-b", "direction:lead-a", "direction:secretary"]);
     const [infra, product, secretary] = sections();
@@ -97,7 +111,7 @@ describe("To-dos grouped by 常驻", () => {
     // no "在做 N" beside it (one meaning, one expression)
     expect(infra.querySelector("[data-direction-counts] [data-shape=\"arc\"][data-state=\"working\"]")).not.toBeNull();
     expect(infra.querySelector("[data-direction-counts]")!.textContent).toBe("");
-    expect(infra.querySelector("button")!.textContent).not.toContain("在做");
+    expect(infra.querySelector("button")!.textContent).not.toContain("进行中");
     const text = product.textContent ?? "";
     expect(text.indexOf("Ask")).toBeGreaterThan(-1);
     expect(text.indexOf("Ask")).toBeLessThan(text.indexOf("Card"));
@@ -162,7 +176,7 @@ describe("To-dos grouped by 常驻", () => {
     localStorage.setItem("persona.todos.grouping", "direction");
     tree.current = undefined;
     await render();
-    expect(option(t("todos.grouping_direction"))?.getAttribute("aria-checked")).toBe("true");
+    expect((await groupings())[t("todos.grouping_direction")]).toBe("true");
     expect(host.querySelector('[data-testid="todos-loading"]')).toBeTruthy();
     expect(host.querySelector('[data-testid="todos-sections"]')).toBeNull();
     tree.current = TREE;
@@ -292,8 +306,9 @@ describe("To-dos grouped by 常驻", () => {
     localStorage.setItem("persona.todos.grouping", "direction");
     tree.current = { directions: [{ id: "main", name: "", secretary: true, counts: counts(1), running: false, tasks: [{ id: "t-own", title: "Own", state: "working" }] }] };
     await render();
-    expect(option(t("todos.grouping_direction"))).toBeUndefined();
-    expect(option(t("todos.grouping_status"))?.getAttribute("aria-checked")).toBe("true");
+    const choices = await groupings();
+    expect(choices[t("todos.grouping_direction")]).toBeUndefined();
+    expect(choices[t("todos.grouping_status")]).toBe("true");
     expect(sections()).toHaveLength(0);
   });
 
@@ -301,8 +316,9 @@ describe("To-dos grouped by 常驻", () => {
     localStorage.setItem("persona.todos.grouping", "direction");
     tree.current = null;
     await render();
-    expect(option(t("todos.grouping_direction"))).toBeUndefined();
-    expect(option(t("todos.grouping_status"))?.getAttribute("aria-checked")).toBe("true");
+    const choices = await groupings();
+    expect(choices[t("todos.grouping_direction")]).toBeUndefined();
+    expect(choices[t("todos.grouping_status")]).toBe("true");
     expect(sections()).toHaveLength(0);
     expect(localStorage.getItem("persona.todos.grouping")).toBe("direction");
   });
@@ -485,7 +501,7 @@ describe("To-dos grouped by 常驻", () => {
           closed_cursors: { assistant: { next_cursor: "closed-1", has_more: true } },
         };
       }
-      if (path === "/todos?limit=50&cursor=closed-1") {
+      if (path === "/todos?limit=50&cursor=closed-1&fields=list") {
         return { todos: [olderDone], has_more: false };
       }
       return {};
@@ -531,7 +547,7 @@ describe("To-dos grouped by 常驻", () => {
 
     expect(prodFoldToggle.getAttribute("aria-expanded")).toBe("true");
     expect(scrollIntoView).toHaveBeenCalledWith({ behavior: "smooth", block: "nearest" });
-    expect(apiMock).toHaveBeenCalledWith("/todos?limit=50&cursor=closed-1", expect.anything());
+    expect(apiMock).toHaveBeenCalledWith("/todos?limit=50&cursor=closed-1&fields=list", expect.anything());
 
     // Filter chips include All + Infrastructure (merged from paginated older closed history!) + Product + trailing Uncategorized.
     const chips = () => [...host.querySelectorAll<HTMLButtonElement>("[data-testid=todos-done-direction-chip]")];

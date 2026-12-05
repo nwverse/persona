@@ -1424,7 +1424,7 @@ extension AssistantSidebar {
                 }
                 action(String(localized: "Knowledge"), Theme.Icon.knowledge, place: .knowledge, run: openKnowledge)
                 if let openHealth, hasHealth { action(String(localized: "Health"), Theme.Icon.health, id: "sidebar-health", place: .health, run: openHealth) }
-                action(String(localized: "Machines"), Theme.Icon.machines, id: "sidebar-machines", place: .machines, run: onMachines)
+                action(String(localized: "Resources"), Theme.Icon.machines, id: "sidebar-machines", place: .machines, run: onMachines)
                 extensionRows
             }
         } else {
@@ -1654,20 +1654,36 @@ extension AssistantSidebar {
                                      badgeLook: CountBadge.Look = .neutral, place: ShellPage? = nil,
                                      run: @escaping () -> Void) -> some View {
         let selected = place != nil && place == shownPlace
+        actionWithBadge(title, symbol, id: id, selected: selected, run: run) {
+            if count > 0 { CountBadge(count: count, look: badgeLook) }
+        }
+    }
+
+    @ViewBuilder private func actionWithBadge<Badge: View>(_ title: String, _ symbol: String, id: String? = nil,
+                                                           selected: Bool = false, run: @escaping () -> Void,
+                                                           @ViewBuilder badge: () -> Badge) -> some View {
         if AppStyle.current.usesBeautifulUI {
             // SidebarNav's primary items.
             BUISidebarRow(title, symbol: Theme.Icon.styled(symbol), isActive: selected, action: run) {
-                if count > 0 { CountBadge(count: count, look: badgeLook) }
+                badge()
             }
             .accessibilityIdentifier(id ?? "sidebar-" + title)
         } else {
-            plainAction(title, symbol, id: id, count: count, badgeLook: badgeLook, selected: selected, run: run)
+            plainActionWithBadge(title, symbol, id: id, selected: selected, run: run, badge: badge)
         }
     }
 
     private func plainAction(_ title: String, _ symbol: String, id: String? = nil, count: Int = 0,
                              badgeLook: CountBadge.Look, selected: Bool = false,
                              run: @escaping () -> Void) -> some View {
+        plainActionWithBadge(title, symbol, id: id, selected: selected, run: run) {
+            if count > 0 { CountBadge(count: count, look: badgeLook) }
+        }
+    }
+
+    private func plainActionWithBadge<Badge: View>(_ title: String, _ symbol: String, id: String? = nil,
+                                                   selected: Bool = false, run: @escaping () -> Void,
+                                                   @ViewBuilder badge: () -> Badge) -> some View {
         Button(action: run) {
             HStack(spacing: Theme.Sidebar.gap) {
                 // One box for every symbol: a wide one (Knowledge's books) scales down into it instead of pushing its words.
@@ -1676,7 +1692,7 @@ extension AssistantSidebar {
                     .scaledFrame(width: Theme.Sidebar.glyphColumn)
                 Text(title).font(Theme.Font.body).foregroundStyle(Color.primary).lineLimit(1)
                 Spacer(minLength: 0)
-                if count > 0 { CountBadge(count: count, look: badgeLook) }
+                badge()
             }
             .padding(.horizontal, Theme.Space.m)
             .padding(.vertical, Theme.Sidebar.rowPadding)

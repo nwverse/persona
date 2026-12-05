@@ -132,7 +132,8 @@ type server struct {
 	// outbound shares outbound.send by request key and replays confirmed deliveries.
 	outbound outboundRuns
 	// chid is the channel the connector is (the plugin protocol's active channel; its own id when none).
-	chid string
+	// Atomic, like cid: channelHub reads it while init holds mu (a connector may call Channel during BuildWith).
+	chid atomic.Pointer[string]
 	// sent are the refs of the latest channel.send done (or still running), and what each answered: the hub sends
 	// one again when it did not hear back.
 	sent sentRefs
@@ -156,7 +157,8 @@ func (s *server) initialize(params json.RawMessage) (any, error) {
 			s.cid.Store(&ids[0])
 		}
 		if ids := p.Active["channel"]; len(ids) == 1 {
-			s.chid = ids[0]
+			id := ids[0]
+			s.chid.Store(&id)
 		}
 	}
 	s.mu.Unlock()

@@ -263,7 +263,8 @@ func (s *Recordings) roomCreate(ctx context.Context, machine, sid string, r reco
 	finish := s.beginAssistantStart(machine)
 	defer finish()
 	var res struct {
-		SessionID string `json:"session_id"`
+		SessionID    string `json:"session_id"`
+		GuestRuntime bool   `json:"guest_runtime"`
 	}
 	params["config_dir"] = meetingProfile
 	err := s.call(ctx, machine, DeviceAssistantSend, params, &res)
@@ -281,7 +282,21 @@ func (s *Recordings) roomCreate(ctx context.Context, machine, sid string, r reco
 		return "", "", err
 	}
 	if res.SessionID != "" && res.SessionID != sid {
-		return "", recordingwire.RoomNodeTooOld, nil // it did not start under the id: a node that cannot make a room once
+		if !res.GuestRuntime {
+			return "", recordingwire.RoomNodeTooOld, nil // it did not start under the id: a node that cannot make a room once
+		}
+		// A verified guest-isolated runtime uses its own runtime-prefixed session ID; mirror room ownership onto it so
+		// follow-up turns, feeds, and teardown address the live runtime session directly (#20011).
+		if err := s.guestSetRoom(ctx, machine, res.SessionID, string(r.ID)); err != nil {
+			return "", "", err
+		}
+		s.originSet(ctx, machine, res.SessionID, OriginMeeting, string(r.ID), "")
+		// Drop the placeholder origin so meetingRoomsSweep tracks only the adopted runtime session and never
+		// misclassifies sid as an orphan to delete. Keep the sid guest mapping until roomDelete so node-side
+		// GuestRoomID MCP lookups keep resolving for the room's lifetime.
+		s.originDrop(ctx, sid)
+		s.titleFixed(machine, res.SessionID, r.StartedAt, titleMeeting, feedMeetingName(r, s.location(ctx)))
+		return res.SessionID, "", nil
 	}
 	return sid, "", nil
 }
@@ -586,6 +601,12 @@ func (s *Recordings) roomDelete(ctx context.Context, e *kb.Engine, recording, ma
 		s.logf("meeting %s: forget its room: %v", short(recording), err)
 	}
 	s.originDrop(ctx, session)
+	if placeholder := meetingSessionID(recording, partRoom); placeholder != "" && placeholder != session {
+		if err := s.guestDrop(ctx, placeholder); err != nil {
+			s.logf("meeting %s: forget room placeholder: %v", short(recording), err)
+		}
+		s.originDrop(ctx, placeholder)
+	}
 	s.sessionsChanged(machine)
 	return true
 }

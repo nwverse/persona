@@ -33,7 +33,9 @@ type Manifest struct {
 	// What the market shows and searches (docs "Extension market"): at most 16, each 1 to 24 characters. Packages and
 	// indexes carry the manifest without them (hubs before tags refuse an unknown field); the index entry carries them
 	// instead.
-	Tags             []string     `json:"tags,omitempty"`
+	Tags []string `json:"tags,omitempty"`
+	// Client platforms this extension's UI supports. Omitted means all platforms.
+	Clients          []string     `json:"clients,omitempty"`
 	Engines          *Engines     `json:"engines,omitempty"`
 	Runtime          *Runtime     `json:"runtime,omitempty"`
 	Node             *NodeRuntime `json:"node,omitempty"`
@@ -334,44 +336,51 @@ type StoragePermission struct {
 // Contributes: contributions by extension point. A point this hub does not know installs with a warning, not taking
 // effect.
 type Contributes struct {
-	Connectors          []ConnectorItem          `json:"connectors,omitempty"`
-	Voice               []NamedItem              `json:"voice,omitempty"`
-	Transcription       []NamedItem              `json:"transcription,omitempty"`
-	Speech              []NamedItem              `json:"speech,omitempty"`
-	Computer            []NamedItem              `json:"computer,omitempty"`
-	Browser             []NamedItem              `json:"browser,omitempty"`
-	Iphone              []NamedItem              `json:"iphone,omitempty"`
-	Quota               []QuotaItem              `json:"quota,omitempty"`
-	Usage               []UsageItem              `json:"usage,omitempty"`
-	Providers           []ProviderItem           `json:"providers,omitempty"`
-	ModelChannels       []ModelChannelItem       `json:"model_channels,omitempty"`
-	API                 []APIItem                `json:"api,omitempty"`
-	Assistant           []AssistantItem          `json:"assistant,omitempty"`
-	McpServers          []MCPServerItem          `json:"mcp_servers,omitempty"`
-	UI                  []UIItem                 `json:"ui,omitempty"`
-	TrackKinds          []TrackKindItem          `json:"track_kinds,omitempty"`
-	AgentSources        []AgentSourceItem        `json:"agent_sources,omitempty"`
-	Channel             []ChannelItem            `json:"channel,omitempty"`
-	Events              []EventsItem             `json:"events,omitempty"`
-	Shortcuts           []ShortcutItem           `json:"shortcuts,omitempty"`
-	Skills              []SkillItem              `json:"skills,omitempty"`
-	Prompts             []PromptItem             `json:"prompts,omitempty"`
-	Themes              []ThemeItem              `json:"themes,omitempty"`
-	Looks               []LookItem               `json:"looks,omitempty"`
-	TriageTemplates     []TriageTemplateItem     `json:"triage_templates,omitempty"`
-	AgentFilters        []AgentFilterItem        `json:"agent_filters,omitempty"`
-	Tunnels             []TunnelItem             `json:"tunnels,omitempty"`
-	RoutineFacts        []RoutineFactsItem       `json:"routine_facts,omitempty"`
-	ErrorReports        []ErrorReportsItem       `json:"error_reports,omitempty"`
-	AuthRelay           []AuthRelayItem          `json:"auth_relay,omitempty"`
-	SecretProviders     []SecretProviderItem     `json:"secret_providers,omitempty"`
-	RepositoryProviders []RepositoryProviderItem `json:"repository_providers,omitempty"`
-	TextLookup          []TextLookupItem         `json:"text_lookup,omitempty"`
-	MemorySources       []MemorySourceItem       `json:"memory_sources,omitempty"`
-	DiskOffload         []DiskOffloadItem        `json:"disk_offload,omitempty"`
-	WebShells           []WebShellItem           `json:"web_shells,omitempty"`
-	CloudHosts          []CloudHostItem          `json:"cloud_hosts,omitempty"`
-	Messaging           []MessagingItem          `json:"messaging,omitempty"`
+	Connectors             []ConnectorItem            `json:"connectors,omitempty"`
+	Voice                  []NamedItem                `json:"voice,omitempty"`
+	Transcription          []NamedItem                `json:"transcription,omitempty"`
+	Speech                 []NamedItem                `json:"speech,omitempty"`
+	Computer               []NamedItem                `json:"computer,omitempty"`
+	Browser                []NamedItem                `json:"browser,omitempty"`
+	Iphone                 []NamedItem                `json:"iphone,omitempty"`
+	Quota                  []QuotaItem                `json:"quota,omitempty"`
+	Usage                  []UsageItem                `json:"usage,omitempty"`
+	Providers              []ProviderItem             `json:"providers,omitempty"`
+	ModelChannels          []ModelChannelItem         `json:"model_channels,omitempty"`
+	API                    []APIItem                  `json:"api,omitempty"`
+	Assistant              []AssistantItem            `json:"assistant,omitempty"`
+	McpServers             []MCPServerItem            `json:"mcp_servers,omitempty"`
+	McpTools               []MCPToolItem              `json:"mcp_tools,omitempty"`
+	PromptSections         []PromptSectionItem        `json:"prompt_sections,omitempty"`
+	UI                     []UIItem                   `json:"ui,omitempty"`
+	TrackKinds             []TrackKindItem            `json:"track_kinds,omitempty"`
+	AgentSources           []AgentSourceItem          `json:"agent_sources,omitempty"`
+	Channel                []ChannelItem              `json:"channel,omitempty"`
+	Events                 []EventsItem               `json:"events,omitempty"`
+	Shortcuts              []ShortcutItem             `json:"shortcuts,omitempty"`
+	Skills                 []SkillItem                `json:"skills,omitempty"`
+	Prompts                []PromptItem               `json:"prompts,omitempty"`
+	Themes                 []ThemeItem                `json:"themes,omitempty"`
+	Looks                  []LookItem                 `json:"looks,omitempty"`
+	TriageTemplates        []TriageTemplateItem       `json:"triage_templates,omitempty"`
+	AgentFilters           []AgentFilterItem          `json:"agent_filters,omitempty"`
+	Tunnels                []TunnelItem               `json:"tunnels,omitempty"`
+	RoutineFacts           []RoutineFactsItem         `json:"routine_facts,omitempty"`
+	Schedules              []ScheduleItem             `json:"schedules,omitempty"`
+	NotificationCategories []NotificationCategoryItem `json:"notification_categories,omitempty"`
+	InboxScopes            []InboxScopeItem           `json:"inbox_scopes,omitempty"`
+	ErrorReports           []ErrorReportsItem         `json:"error_reports,omitempty"`
+	AuthRelay              []AuthRelayItem            `json:"auth_relay,omitempty"`
+	SecretProviders        []SecretProviderItem       `json:"secret_providers,omitempty"`
+	RepositoryProviders    []RepositoryProviderItem   `json:"repository_providers,omitempty"`
+	TextLookup             []TextLookupItem           `json:"text_lookup,omitempty"`
+	MemorySources          []MemorySourceItem         `json:"memory_sources,omitempty"`
+	DiskOffload            []DiskOffloadItem          `json:"disk_offload,omitempty"`
+	WebShells              []WebShellItem             `json:"web_shells,omitempty"`
+	WebSurfaces            []WebSurfaceItem           `json:"web_surfaces,omitempty"`
+	CloudHosts             []CloudHostItem            `json:"cloud_hosts,omitempty"`
+	CodeIntelligence       []CodeIntelligenceItem     `json:"code_intelligence,omitempty"`
+	Messaging              []MessagingItem            `json:"messaging,omitempty"`
 	// Extra keys stay at this object's level on the wire; they cannot replace declared fields.
 	AdditionalProperties map[string]json.RawMessage `json:"-"`
 }
@@ -382,7 +391,7 @@ func (v *Contributes) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	declared := map[string]json.RawMessage{}
-	for _, key := range []string{"connectors", "voice", "transcription", "speech", "computer", "browser", "iphone", "quota", "usage", "providers", "model_channels", "api", "assistant", "mcp_servers", "ui", "track_kinds", "agent_sources", "channel", "events", "shortcuts", "skills", "prompts", "themes", "looks", "triage_templates", "agent_filters", "tunnels", "routine_facts", "error_reports", "auth_relay", "secret_providers", "repository_providers", "text_lookup", "memory_sources", "disk_offload", "web_shells", "cloud_hosts", "messaging"} {
+	for _, key := range []string{"connectors", "voice", "transcription", "speech", "computer", "browser", "iphone", "quota", "usage", "providers", "model_channels", "api", "assistant", "mcp_servers", "mcp_tools", "prompt_sections", "ui", "track_kinds", "agent_sources", "channel", "events", "shortcuts", "skills", "prompts", "themes", "looks", "triage_templates", "agent_filters", "tunnels", "routine_facts", "schedules", "notification_categories", "inbox_scopes", "error_reports", "auth_relay", "secret_providers", "repository_providers", "text_lookup", "memory_sources", "disk_offload", "web_shells", "web_surfaces", "cloud_hosts", "code_intelligence", "messaging"} {
 		if value, ok := extra[key]; ok {
 			declared[key] = value
 			delete(extra, key)
@@ -414,7 +423,7 @@ func (v Contributes) MarshalJSON() ([]byte, error) {
 	}
 	for key, value := range v.AdditionalProperties {
 		switch key {
-		case "connectors", "voice", "transcription", "speech", "computer", "browser", "iphone", "quota", "usage", "providers", "model_channels", "api", "assistant", "mcp_servers", "ui", "track_kinds", "agent_sources", "channel", "events", "shortcuts", "skills", "prompts", "themes", "looks", "triage_templates", "agent_filters", "tunnels", "routine_facts", "error_reports", "auth_relay", "secret_providers", "repository_providers", "text_lookup", "memory_sources", "disk_offload", "web_shells", "cloud_hosts", "messaging":
+		case "connectors", "voice", "transcription", "speech", "computer", "browser", "iphone", "quota", "usage", "providers", "model_channels", "api", "assistant", "mcp_servers", "mcp_tools", "prompt_sections", "ui", "track_kinds", "agent_sources", "channel", "events", "shortcuts", "skills", "prompts", "themes", "looks", "triage_templates", "agent_filters", "tunnels", "routine_facts", "schedules", "notification_categories", "inbox_scopes", "error_reports", "auth_relay", "secret_providers", "repository_providers", "text_lookup", "memory_sources", "disk_offload", "web_shells", "web_surfaces", "cloud_hosts", "code_intelligence", "messaging":
 			continue
 		}
 		fields[key] = value
@@ -433,6 +442,15 @@ type SkillItem struct {
 	// The directory, relative to the package (or to the data directory with source data).
 	Dir    string `json:"dir"`
 	Source string `json:"source,omitempty"`
+	// Programs the skill runs, by name (docs "Programs in a skill", #16265): each one package path per darwin-<arch>,
+	// linux-<arch> or windows-<arch>. The assistant's computer gets only its own platform's, at bin/<name> in the skill
+	// (bin/<name>.exe on Windows). At most 2; not with source data. Hubs before them refuse the manifest.
+	Programs map[string]map[string]string `json:"programs,omitempty"`
+	// The Agents Persona starts on every computer get the skill too, in their plugin beside the built-in skills (docs
+	// "Skills for Agents on every computer", #16265); without it, only the assistant does. Part of what the owner agrees
+	// to. Takes effect only for a package from the official market or one under extension dev. Not with source data.
+	// Hubs before it refuse the manifest.
+	Agents bool `json:"agents,omitempty"`
 }
 
 // WebShellID: identifies one web_shells contribution within its extension.
@@ -451,6 +469,22 @@ type WebShellItem struct {
 	// Short summary of the layout or workflow this shell provides.
 	Description string `json:"description,omitempty"`
 	// Directory inside the package containing index.html and static assets.
+	Dir string `json:"dir"`
+}
+
+// WebSurfaceID: identifies one web_surfaces contribution within its extension.
+type WebSurfaceID string
+
+// String returns the ID as it is on the wire.
+func (v WebSurfaceID) String() string { return string(v) }
+
+// WebSurfaceItem: A read-only Web surface for the credential-free HTML runtime. Settings v2 must be enabled on the
+// owning manager.
+type WebSurfaceItem struct {
+	ID          WebSurfaceID `json:"id"`
+	Name        string       `json:"name"`
+	Description string       `json:"description,omitempty"`
+	// A package-relative directory of local files, including index.html.
 	Dir string `json:"dir"`
 }
 
@@ -506,14 +540,101 @@ type ThemeColors struct {
 	Ai       string `json:"ai,omitempty"`
 }
 
-// ThemeItem: A theme (Theme Color): the design system's role colors for light and dark; the apps check the contrast
-// and do not offer one that fails.
+// ThemeItem: A theme with role colors for light and dark. Themes declaring static content tokens are offered only in
+// Settings v2.
 type ThemeItem struct {
-	ID    string      `json:"id"`
-	Name  string      `json:"name"`
-	Light ThemeColors `json:"light"`
-	Dark  ThemeColors `json:"dark"`
+	ID     string       `json:"id"`
+	Name   string       `json:"name"`
+	Light  ThemeColors  `json:"light"`
+	Dark   ThemeColors  `json:"dark"`
+	Tokens *ThemeTokens `json:"tokens,omitempty"`
 }
+
+// ThemeTokens: settings v2 tokens for ordinary content and message bubbles. Persona owns the appearance and placement
+// of approval cards, identity chrome, and recovery controls.
+type ThemeTokens struct {
+	Colors         *ThemeTokenColors `json:"colors,omitempty"`
+	Radii          *ThemeTokenRadii  `json:"radii,omitempty"`
+	Shadow         string            `json:"shadow,omitempty"`
+	BorderStrength string            `json:"border_strength,omitempty"`
+	Density        string            `json:"density,omitempty"`
+	Typography     string            `json:"typography,omitempty"`
+	BubbleStyle    string            `json:"bubble_style,omitempty"`
+}
+
+type ThemeTokenColors struct {
+	Light ThemeTokenPalette `json:"light"`
+	Dark  ThemeTokenPalette `json:"dark"`
+}
+
+type ThemeTokenPalette struct {
+	Content ThemeTextSurface  `json:"content"`
+	Bubble  *ThemeTextSurface `json:"bubble,omitempty"`
+}
+
+// ThemeTextSurface: an opaque surface and its text colors. The hub requires each text color to have at least 4.5:1
+// contrast against this surface.
+type ThemeTextSurface struct {
+	Surface   string `json:"surface"`
+	Text      string `json:"text"`
+	MutedText string `json:"muted_text,omitempty"`
+}
+
+// ThemeTokenRadii: panel and message-bubble corner radii in logical pixels.
+type ThemeTokenRadii struct {
+	Panel  int `json:"panel"`
+	Bubble int `json:"bubble"`
+}
+
+// Values of ThemeShadow.
+const (
+	ThemeShadowNone   = "none"
+	ThemeShadowSubtle = "subtle"
+	ThemeShadowRaised = "raised"
+)
+
+// ThemeShadows are the values of ThemeShadow, in order.
+var ThemeShadows = []string{"none", "subtle", "raised"}
+
+// Values of ThemeBorderStrength.
+const (
+	ThemeBorderStrengthSubtle   = "subtle"
+	ThemeBorderStrengthStandard = "standard"
+	ThemeBorderStrengthStrong   = "strong"
+)
+
+// ThemeBorderStrengths are the values of ThemeBorderStrength, in order.
+var ThemeBorderStrengths = []string{"subtle", "standard", "strong"}
+
+// Values of ThemeDensity.
+const (
+	ThemeDensityCompact     = "compact"
+	ThemeDensityComfortable = "comfortable"
+	ThemeDensitySpacious    = "spacious"
+)
+
+// ThemeDensities are the values of ThemeDensity, in order.
+var ThemeDensities = []string{"compact", "comfortable", "spacious"}
+
+// Values of ThemeTypography.
+const (
+	ThemeTypographySystem = "system"
+	ThemeTypographySans   = "sans"
+	ThemeTypographySerif  = "serif"
+)
+
+// ThemeTypographies are the values of ThemeTypography, in order.
+var ThemeTypographies = []string{"system", "sans", "serif"}
+
+// Values of ThemeBubbleStyle.
+const (
+	ThemeBubbleStyleFilled   = "filled"
+	ThemeBubbleStyleOutlined = "outlined"
+	ThemeBubbleStylePlain    = "plain"
+)
+
+// ThemeBubbleStyles are the values of ThemeBubbleStyle, in order.
+var ThemeBubbleStyles = []string{"filled", "outlined", "plain"}
 
 // BuiltinLook: the look every app draws itself: Mochi (the default).
 const (
@@ -710,6 +831,56 @@ type TextLookupItem struct {
 	Languages []string `json:"languages,omitempty"`
 }
 
+// CodeIntelligenceContributionID: identifies one code_intelligence provider within its extension.
+type CodeIntelligenceContributionID string
+
+// String returns the ID as it is on the wire.
+func (v CodeIntelligenceContributionID) String() string { return string(v) }
+
+// CodeIntelCapability: A question a code_intelligence provider answers about a file the built-in file viewer shows:
+// definition, implementation, references, hover, symbols (the file's outline). workspace_symbols and call_hierarchy
+// are reserved: a manifest may name them, the manager does not ask for them yet.
+// A value this side does not know keeps its raw string and is not Valid.
+type CodeIntelCapability string
+
+const (
+	CodeIntelCapabilityDefinition       CodeIntelCapability = "definition"
+	CodeIntelCapabilityImplementation   CodeIntelCapability = "implementation"
+	CodeIntelCapabilityReferences       CodeIntelCapability = "references"
+	CodeIntelCapabilityHover            CodeIntelCapability = "hover"
+	CodeIntelCapabilitySymbols          CodeIntelCapability = "symbols"
+	CodeIntelCapabilityWorkspaceSymbols CodeIntelCapability = "workspace_symbols"
+	CodeIntelCapabilityCallHierarchy    CodeIntelCapability = "call_hierarchy"
+)
+
+// CodeIntelCapabilities are the values of CodeIntelCapability, in order.
+var CodeIntelCapabilities = []CodeIntelCapability{CodeIntelCapabilityDefinition, CodeIntelCapabilityImplementation, CodeIntelCapabilityReferences, CodeIntelCapabilityHover, CodeIntelCapabilitySymbols, CodeIntelCapabilityWorkspaceSymbols, CodeIntelCapabilityCallHierarchy}
+
+// Valid reports whether v is one of CodeIntelCapabilities.
+func (v CodeIntelCapability) Valid() bool {
+	switch v {
+	case CodeIntelCapabilityDefinition, CodeIntelCapabilityImplementation, CodeIntelCapabilityReferences, CodeIntelCapabilityHover, CodeIntelCapabilitySymbols, CodeIntelCapabilityWorkspaceSymbols, CodeIntelCapabilityCallHierarchy:
+		return true
+	}
+	return false
+}
+
+// CodeIntelligenceItem: A provider of code intelligence for the built-in file viewer (docs/extensions/extensions.md
+// "Code intelligence for the file viewer"): where a name is defined or implemented, where it is used, what it is, and
+// a file's outline, on a computer's files. The manager asks the program (code_intel.status, code_intel.definition,
+// code_intel.implementation, code_intel.references, code_intel.hover, code_intel.symbols;
+// code_intelligence.schema.json). Needs the program to speak the protocol.
+type CodeIntelligenceItem struct {
+	ID CodeIntelligenceContributionID `json:"id"`
+	// What the provider is called, in a few words.
+	Name string `json:"name,omitempty"`
+	// The questions it answers, each once.
+	Capabilities []CodeIntelCapability `json:"capabilities"`
+	// The language ids it knows (go, typescript, python, rust…), as the Language Server Protocol names them. Omitted
+	// says nothing.
+	Languages []string `json:"languages,omitempty"`
+}
+
 // DiskOffloadItem: A provider that moves items from a computer to storage elsewhere, lists what it already holds and
 // brings items back (docs/server/machine-usage-map.md "Extension point disk_offload"): the disk usage map draws its
 // inventory beside the computer's disk and offers Offload; the manager asks the program (offload.inventory,
@@ -836,6 +1007,87 @@ type RoutineFactsItem struct {
 	Title string                `json:"title"`
 }
 
+// ScheduleContributionID: identifies one scheduled job within its extension.
+type ScheduleContributionID string
+
+// String returns the ID as it is on the wire.
+func (v ScheduleContributionID) String() string { return string(v) }
+
+// ScheduleItem: A job the extension host runs on a schedule through schedule.run (#13402). Exactly one of
+// every_minutes and cron must be given: every_minutes is 5 to 10080 minutes; cron is a standard 5-field rule (or an
+// alias) read in the owner's time zone with runs at least 5 minutes apart. Requires an RPC runtime. At most 8 jobs
+// per manifest.
+type ScheduleItem struct {
+	ID ScheduleContributionID `json:"id"`
+	// Shown to the owner and translated with l10n/<lang>.json schedules.<id>.
+	Title string `json:"title"`
+	// Run every N minutes, 5 to 10080 (at most once a week).
+	EveryMinutes int `json:"every_minutes,omitempty"`
+	// A 5-field cron rule or an alias (@hourly, @daily, @midnight, @weekly, @monthly, @yearly, @annually), in the
+	// owner's time zone; runs at least 5 minutes apart. @every, a seconds field and TZ= are refused.
+	Cron string `json:"cron,omitempty"`
+	// When true, an occurrence that ended interrupted or unavailable is retried (same run id, at most 3 attempts).
+	// Defaults to false.
+	Durable bool `json:"durable,omitempty"`
+}
+
+// NotificationCategoryID: identifies one notification category within its extension.
+type NotificationCategoryID string
+
+// String returns the ID as it is on the wire.
+func (v NotificationCategoryID) String() string { return string(v) }
+
+// NotificationPriority: the category's default alert priority, with the same meaning as POST /api/v1/notify
+// push_level: P0 must interrupt, P1 is the default (worth knowing), P2 is background news. The manifest default is
+// P1; an alert without an explicit push level takes its category's priority. Closed: a newer value is decoded as
+// unknown and the alert keeps its own level.
+// A value this side does not know keeps its raw string and is not Valid.
+type NotificationPriority string
+
+const (
+	NotificationPriorityP0 NotificationPriority = "P0"
+	NotificationPriorityP1 NotificationPriority = "P1"
+	NotificationPriorityP2 NotificationPriority = "P2"
+)
+
+// NotificationPriorities are the values of NotificationPriority, in order.
+var NotificationPriorities = []NotificationPriority{NotificationPriorityP0, NotificationPriorityP1, NotificationPriorityP2}
+
+// Valid reports whether v is one of NotificationPriorities.
+func (v NotificationPriority) Valid() bool {
+	switch v {
+	case NotificationPriorityP0, NotificationPriorityP1, NotificationPriorityP2:
+		return true
+	}
+	return false
+}
+
+// NotificationCategoryItem: A kind of alert the extension sends with contributes.notification_categories (#13402): an
+// id, a 1 to 40 character title and a default priority. The extension needs the notify scope (permissions.hub:
+// [notify]) or hub_api. At most 16 categories per manifest. Categories are shown at install but not agreed to; each
+// appears as a contribution whose switch later becomes the owner's mute. Alerts are not categorized yet in this
+// slice.
+type NotificationCategoryItem struct {
+	ID NotificationCategoryID `json:"id"`
+	// Shown to the owner and translated with l10n/<lang>.json notification_categories.<id>.
+	Title string `json:"title"`
+	// Default push grading urgency P0/P1/P2; omitted reads as P1.
+	Priority NotificationPriority `json:"priority,omitempty"`
+}
+
+// InboxScopeContributionID: identifies one Inbox scope provider within its extension.
+type InboxScopeContributionID string
+
+// String returns the ID as it is on the wire.
+func (v InboxScopeContributionID) String() string { return string(v) }
+
+// InboxScopeItem: A provider of Inbox scopes (inbox_scope.list, inbox_scope.channels): named sets of connector
+// channels the user can narrow the Inbox to. Requires an RPC runtime.
+type InboxScopeItem struct {
+	ID   InboxScopeContributionID `json:"id"`
+	Name string                   `json:"name"`
+}
+
 // ErrorReportsItem: it is given the error and crash reports of the hub and the user's devices
 // (error_reports.deliver): needs the program to speak the protocol, on_startup and permissions.error_reports.
 type ErrorReportsItem struct {
@@ -873,21 +1125,41 @@ type AgentFilterItem struct {
 	FirstMessagePrefixes []string `json:"first_message_prefixes,omitempty"`
 }
 
+// ConnectorWritePolicy: one write action's policy (docs/extensions/connectors.md "Write policies").
+type ConnectorWritePolicy struct {
+	// The exact action name, the connector's id and _ first.
+	Action string `json:"action"`
+	// What it does can be undone afterwards.
+	Reversible bool `json:"reversible,omitempty"`
+	// The top-level string argument naming the resource it writes to.
+	ResourceArg string `json:"resource_arg,omitempty"`
+	// Its only effect is this hub-guarded ledger (needs reversible and resource_arg).
+	Ledger string `json:"ledger,omitempty"`
+}
+
 // ConnectorItem: the connector protocol's manifest (docs/protocol/connector-protocol.md).
 type ConnectorItem struct {
-	ID               string            `json:"id"`
-	Name             string            `json:"name"`
-	Capabilities     []string          `json:"capabilities"`
-	Hosts            []string          `json:"hosts,omitempty"`
-	AgentTools       []string          `json:"agent_tools,omitempty"`
-	Unlisted         []string          `json:"unlisted,omitempty"`
-	ConfirmAlways    []string          `json:"confirm_always,omitempty"`
-	PollSeconds      int               `json:"poll_seconds,omitempty"`
-	Kinds            []string          `json:"kinds,omitempty"`
-	KindDescriptions map[string]string `json:"kind_descriptions,omitempty"`
-	ArchiveSources   []string          `json:"archive_sources,omitempty"`
-	MetaDescription  string            `json:"meta_description,omitempty"`
-	CLI              string            `json:"cli,omitempty"`
+	ID            string   `json:"id"`
+	Name          string   `json:"name"`
+	Capabilities  []string `json:"capabilities"`
+	Hosts         []string `json:"hosts,omitempty"`
+	AgentTools    []string `json:"agent_tools,omitempty"`
+	Unlisted      []string `json:"unlisted,omitempty"`
+	ConfirmAlways []string `json:"confirm_always,omitempty"`
+	// Promises about some write actions (docs/extensions/connectors.md "Write policies"): each exact action at most
+	// once. reversible: what it does can be undone, so one approval card may cover a batch of the same action on the
+	// same resource in one conversation for a short while; resource_arg: the top-level string argument naming that
+	// resource; ledger "rulebook": its only effect is the managed rulebook named by resource_arg, written through
+	// assistant.entries.write / withdraw, which the hub authorizes itself, so it runs without a card for a conversation
+	// among the rulebook's writers. A connector_gate rule, confirm_always and the hub's own checks still win, and an
+	// action whose name sends, pays, deletes or touches credentials is refused.
+	WritePolicies    []ConnectorWritePolicy `json:"write_policies,omitempty"`
+	PollSeconds      int                    `json:"poll_seconds,omitempty"`
+	Kinds            []string               `json:"kinds,omitempty"`
+	KindDescriptions map[string]string      `json:"kind_descriptions,omitempty"`
+	ArchiveSources   []string               `json:"archive_sources,omitempty"`
+	MetaDescription  string                 `json:"meta_description,omitempty"`
+	CLI              string                 `json:"cli,omitempty"`
 	// The connector sends messages in the user's name by itself, not through the hub's write gate (a read tool that also
 	// replies, say). Its program may then record each one in the sent-as-user ledger with sent.record, and the install
 	// preview says so.
@@ -1083,11 +1355,80 @@ type MCPServerItem struct {
 	Deny []string `json:"deny,omitempty"`
 }
 
+// MCPToolName: the tool's name, starting with the extension id without '-' and then '_' (example-notes:
+// examplenotes_find); a letter first, a-z0-9_ only, at most 64 characters.
+type MCPToolName string
+
+// String returns the ID as it is on the wire.
+func (v MCPToolName) String() string { return string(v) }
+
+// MCPToolAccess: what an assistant tool does: read only reads; write acts on the user's behalf (sends, changes,
+// deletes).
+const (
+	MCPToolAccessRead  = "read"
+	MCPToolAccessWrite = "write"
+)
+
+// MCPToolAccesses are the values of MCPToolAccess, in order.
+var MCPToolAccesses = []string{"read", "write"}
+
+// MCPToolInputSchema: the tool's parameters as a JSON Schema object (type object), at most 16 KB, with no enum the
+// stricter model APIs refuse.
+// It stays opaque: A JSON Schema shown to the model; the hub checks its shape at install and never reads its values.
+type MCPToolInputSchema json.RawMessage
+
+// MarshalJSON writes the JSON as it is (null when empty).
+func (v MCPToolInputSchema) MarshalJSON() ([]byte, error) { return json.RawMessage(v).MarshalJSON() }
+
+// UnmarshalJSON keeps a copy of the JSON as it is.
+func (v *MCPToolInputSchema) UnmarshalJSON(data []byte) error {
+	return (*json.RawMessage)(v).UnmarshalJSON(data)
+}
+
+// MCPToolItem: A tool the extension gives the assistant, declared in the manifest so the hub reads and checks it at
+// install (docs/extensions/extensions.md "Assistant tools (`mcp_tools`, #13401)"). Its id is the tool's name; the
+// program speaks the protocol. Serving the tools comes in later #13401 PRs.
+type MCPToolItem struct {
+	ID MCPToolName `json:"id"`
+	// What the tool does, for the model; translated in l10n's mcp_tools.<name>.description.
+	Description string             `json:"description"`
+	InputSchema MCPToolInputSchema `json:"input_schema"`
+	Access      string             `json:"access"`
+	// The coding Agents Persona starts get the tool too; honoured only for a package from the official marketplace or
+	// one under extension dev. Without it only the assistant's conversations get it.
+	Agents bool `json:"agents,omitempty"`
+}
+
+// PromptSectionContributionID: identifies one prompt section within its extension.
+type PromptSectionContributionID string
+
+// String returns the ID as it is on the wire.
+func (v PromptSectionContributionID) String() string { return string(v) }
+
+// PromptSectionItem: A section of the assistant's instructions, static Markdown in one package file per language
+// (docs/extensions/extensions.md "Assistant prompt sections (`prompt_sections`, #13401)"). At most 3 per extension;
+// the manifest and its files are checked at install, and rendering into the assistant's instructions comes in a
+// following #13401 PR.
+type PromptSectionItem struct {
+	ID PromptSectionContributionID `json:"id"`
+	// The section's .md file in the package by language (zh-Hans, en, ja); zh-Hans or en is required. Each file is a
+	// regular UTF-8 file inside the package and at most 6 KB.
+	Files map[string]string `json:"files"`
+	// Tools of this extension's mcp_tools the section is about: the section is included only while all of them are
+	// switched on. Every name must be one of this manifest's mcp_tools.
+	Tools []MCPToolName `json:"tools,omitempty"`
+}
+
 // UIItem: A place in the apps the extension draws (docs "UI slots").
 type UIItem struct {
 	ID        string `json:"id"`
 	Title     string `json:"title"`
 	Placement string `json:"placement"`
+	// Client platforms this UI supports. Omitted inherits the extension's clients; an explicit list can only narrow
+	// them.
+	Clients []string `json:"clients,omitempty"`
+	// Full pages only. Another declarative full page in this extension to open when this page is unsupported.
+	FallbackUI string `json:"fallback_ui,omitempty"`
 	// launcher_section only.
 	Hosts []string `json:"hosts,omitempty"`
 	// nav_page only.
@@ -1106,6 +1447,55 @@ type UIItem struct {
 	// nav_page only: the sidebar group the page goes in unless the user put it elsewhere (#9071). Title translated in
 	// l10n's groups.
 	Group *UIGroup `json:"group,omitempty"`
+	// An optional custom Web page for a full-page placement. A static-only page needs no RPC runtime.
+	WebBundle *WebBundle `json:"web_bundle,omitempty"`
+}
+
+// WebBundleTier: static pages have no action bridge. Privileged pages may declare named extension actions.
+// A value this side does not know keeps its raw string and is not Valid.
+type WebBundleTier string
+
+const (
+	WebBundleTierStatic     WebBundleTier = "static"
+	WebBundleTierPrivileged WebBundleTier = "privileged"
+)
+
+// WebBundleTiers are the values of WebBundleTier, in order.
+var WebBundleTiers = []WebBundleTier{WebBundleTierStatic, WebBundleTierPrivileged}
+
+// Valid reports whether v is one of WebBundleTiers.
+func (v WebBundleTier) Valid() bool {
+	switch v {
+	case WebBundleTierStatic, WebBundleTierPrivileged:
+		return true
+	}
+	return false
+}
+
+// WebBundle: verified files for a full page, contained in web/<tier>/<page id>/ within the extension package.
+type WebBundle struct {
+	Tier WebBundleTier `json:"tier"`
+	// A listed .html or .htm entry relative to the page directory.
+	Entry string `json:"entry"`
+	// Every file in the page directory, in ascending path order with each path listed once.
+	Files []WebBundleFile `json:"files"`
+	// Privileged only. Exact extension action names that the page may request.
+	AllowedActions []string `json:"allowed_actions,omitempty"`
+	// Privileged only. Optional confirmation requirements keyed by allowed action name.
+	ActionMetadata map[string]WebBundleActionMetadata `json:"action_metadata,omitempty"`
+}
+
+type WebBundleActionMetadata struct {
+	// Persona asks the user for confirmation before invoking the action.
+	Confirm bool `json:"confirm,omitempty"`
+	// Persona asks for destructive confirmation before invoking the action.
+	Destructive bool `json:"destructive,omitempty"`
+}
+
+type WebBundleFile struct {
+	Path   string `json:"path"`
+	Sha256 string `json:"sha256"`
+	Bytes  int64  `json:"bytes"`
 }
 
 // UIGroup: A sidebar group a nav_page names (docs "UI slots"): pages of any extension naming the same id share it.
@@ -1425,15 +1815,18 @@ type UIParams struct {
 	State        string            `json:"state"`
 	Action       string            `json:"action,omitempty"`
 	Values       map[string]string `json:"values,omitempty"`
-	Placement    string            `json:"placement"`
-	Size         string            `json:"size"`
-	UIVersion    int               `json:"ui_version"`
-	TZ           string            `json:"tz,omitempty"`
-	Locale       string            `json:"locale,omitempty"`
-	Platform     string            `json:"platform,omitempty"`
-	Machine      *UIMachine        `json:"machine,omitempty"`
-	Launcher     *UILauncher       `json:"launcher,omitempty"`
-	Item         *UIInboxItem      `json:"item,omitempty"`
+	// ui.action only, to an extension granted assistant.entries.write: a one-use token, good for 30 seconds, that lets
+	// the write this action makes (assistant.entries.write / withdraw) be stored as the owner's own.
+	OwnerUIToken string       `json:"owner_ui_token,omitempty"`
+	Placement    string       `json:"placement"`
+	Size         string       `json:"size"`
+	UIVersion    int          `json:"ui_version"`
+	TZ           string       `json:"tz,omitempty"`
+	Locale       string       `json:"locale,omitempty"`
+	Platform     string       `json:"platform,omitempty"`
+	Machine      *UIMachine   `json:"machine,omitempty"`
+	Launcher     *UILauncher  `json:"launcher,omitempty"`
+	Item         *UIInboxItem `json:"item,omitempty"`
 }
 
 // UIImageParams: ui.image's parameters (UI version 6): the hub asks the extension for a picture it drew as a ref, for
@@ -1856,8 +2249,10 @@ type TextLookupSavedResult struct {
 }
 
 // SecretPurpose: what a secret value is resolved for: kind extension (an extension's secret, id its id), launcher (a
-// launcher's or model provider's key, id its name, machine the computer it goes to) or agent_run (handed to one Agent
-// run after the user approved it on the phone, id the variable's name, machine and session the Agent's).
+// launcher's or model provider's key, id its name, machine the computer it goes to), agent_run (handed to one Agent
+// run after the user approved it on the phone, id the variable's name, machine and session the Agent's) or fill
+// (filled into a page in the browser after the user approved it on the phone, id the site's host, machine the
+// computer).
 type SecretPurpose struct {
 	Kind    string `json:"kind"`
 	ID      string `json:"id"`
@@ -1871,10 +2266,40 @@ type SecretsDescribeParams struct {
 	Reference    string `json:"reference"`
 }
 
-// SecretsDescribeResult: what secrets.describe answers: words for people (the item and field), never a value.
+// SecretsDescribeResult: what secrets.describe answers: words for people (the item and field), never a value. A
+// provider whose items keep websites says them too, with the field's kind: a fill in the browser goes only to a page
+// on one of the item's websites, and only into a field that fits its kind.
 type SecretsDescribeResult struct {
 	Title  string `json:"title"`
 	Detail string `json:"detail,omitempty"`
+	// The item's websites, scheme, host and path only (never a user name, password, query or fragment); none for an item
+	// without any.
+	Websites []string        `json:"websites,omitempty"`
+	Kind     SecretFieldKind `json:"kind,omitempty"`
+}
+
+// SecretFieldKind: A referenced field's kind, which fields a browser fill may put its value into: concealed (a
+// password: a password field only), otp (a one-time password's secret: the current code goes in, never the secret) or
+// text (anything else).
+// A value this side does not know keeps its raw string and is not Valid.
+type SecretFieldKind string
+
+const (
+	SecretFieldKindConcealed SecretFieldKind = "concealed"
+	SecretFieldKindOtp       SecretFieldKind = "otp"
+	SecretFieldKindText      SecretFieldKind = "text"
+)
+
+// SecretFieldKinds are the values of SecretFieldKind, in order.
+var SecretFieldKinds = []SecretFieldKind{SecretFieldKindConcealed, SecretFieldKindOtp, SecretFieldKindText}
+
+// Valid reports whether v is one of SecretFieldKinds.
+func (v SecretFieldKind) Valid() bool {
+	switch v {
+	case SecretFieldKindConcealed, SecretFieldKindOtp, SecretFieldKindText:
+		return true
+	}
+	return false
 }
 
 // SecretsResolveParams: secrets.resolve's parameters: the reference and what it is resolved for. Only the manager
@@ -1952,6 +2377,10 @@ type ExtensionNotification struct {
 	UI        string         `json:"ui,omitempty"`
 	State     string         `json:"state,omitempty"`
 	Actions   []NotifyAction `json:"actions,omitempty"`
+	// The extension's notification category id (one of its manifest notification_categories), when the alert named one
+	// (#13402). Older hubs omit it and older apps ignore it. Declared after actions so the generated positional
+	// constructors keep the historical (extension, ui, state, actions) parameter order.
+	Category NotificationCategoryID `json:"category,omitempty"`
 }
 
 // Tone: A role color the app picks, never one of the extension's own. An unknown tone draws as neutral.
@@ -4216,19 +4645,27 @@ type ConnectorInitParams struct {
 // ConnectorManifest: what the program says it is: init's answer, and connector.manifest's. The fields are
 // ConnectorItem's (manifest.schema.json) with the protocol.
 type ConnectorManifest struct {
-	Protocol        int      `json:"protocol"`
-	ID              string   `json:"id"`
-	Name            string   `json:"name"`
-	Capabilities    []string `json:"capabilities"`
-	Hosts           []string `json:"hosts,omitempty"`
-	AgentTools      []string `json:"agent_tools,omitempty"`
-	Unlisted        []string `json:"unlisted,omitempty"`
-	ConfirmAlways   []string `json:"confirm_always,omitempty"`
-	PollSeconds     int      `json:"poll_seconds,omitempty"`
-	Kinds           []string `json:"kinds,omitempty"`
-	ArchiveSources  []string `json:"archive_sources,omitempty"`
-	MetaDescription string   `json:"meta_description,omitempty"`
-	CLI             string   `json:"cli,omitempty"`
+	Protocol      int      `json:"protocol"`
+	ID            string   `json:"id"`
+	Name          string   `json:"name"`
+	Capabilities  []string `json:"capabilities"`
+	Hosts         []string `json:"hosts,omitempty"`
+	AgentTools    []string `json:"agent_tools,omitempty"`
+	Unlisted      []string `json:"unlisted,omitempty"`
+	ConfirmAlways []string `json:"confirm_always,omitempty"`
+	// Promises about some write actions (docs/extensions/connectors.md "Write policies"): each exact action at most
+	// once. reversible: what it does can be undone, so one approval card may cover a batch of the same action on the
+	// same resource in one conversation for a short while; resource_arg: the top-level string argument naming that
+	// resource; ledger "rulebook": its only effect is the managed rulebook named by resource_arg, written through
+	// assistant.entries.write / withdraw, which the hub authorizes itself, so it runs without a card for a conversation
+	// among the rulebook's writers. A connector_gate rule, confirm_always and the hub's own checks still win, and an
+	// action whose name sends, pays, deletes or touches credentials is refused.
+	WritePolicies   []ConnectorWritePolicy `json:"write_policies,omitempty"`
+	PollSeconds     int                    `json:"poll_seconds,omitempty"`
+	Kinds           []string               `json:"kinds,omitempty"`
+	ArchiveSources  []string               `json:"archive_sources,omitempty"`
+	MetaDescription string                 `json:"meta_description,omitempty"`
+	CLI             string                 `json:"cli,omitempty"`
 }
 
 // ConnectorParams: the params of a call without any of its own (status, tools.list, actions.list, inbox.collect,
@@ -4256,6 +4693,114 @@ type ConnectorStatus struct {
 	MissingScopes []string  `json:"missing_scopes,omitempty"`
 	LastSync      time.Time `json:"last_sync,omitzero"`
 	LastEvent     time.Time `json:"last_event,omitzero"`
+	// Latest observations of individual synchronization stages.
+	SyncHealth []SyncHealth `json:"sync_health,omitempty"`
+}
+
+// SyncState: synchronization outcome for one stage.
+// A value this side does not know keeps its raw string and is not Valid.
+type SyncState string
+
+const (
+	SyncStateHealthy        SyncState = "healthy"
+	SyncStatePartialFailure SyncState = "partial_failure"
+	SyncStateReconnect      SyncState = "reconnect"
+	SyncStateDisabled       SyncState = "disabled"
+	SyncStateDegraded       SyncState = "degraded"
+)
+
+// SyncStates are the values of SyncState, in order.
+var SyncStates = []SyncState{SyncStateHealthy, SyncStatePartialFailure, SyncStateReconnect, SyncStateDisabled, SyncStateDegraded}
+
+// Valid reports whether v is one of SyncStates.
+func (v SyncState) Valid() bool {
+	switch v {
+	case SyncStateHealthy, SyncStatePartialFailure, SyncStateReconnect, SyncStateDisabled, SyncStateDegraded:
+		return true
+	}
+	return false
+}
+
+// SyncStage: independently observed stage of a source's synchronization.
+// A value this side does not know keeps its raw string and is not Valid.
+type SyncStage string
+
+const (
+	SyncStageInboxAccounts    SyncStage = "inbox_accounts"
+	SyncStageInboxAccount     SyncStage = "inbox_account"
+	SyncStageInboxFolders     SyncStage = "inbox_folders"
+	SyncStageInboxSummaries   SyncStage = "inbox_summaries"
+	SyncStageInboxBody        SyncStage = "inbox_body"
+	SyncStageArchiveAccounts  SyncStage = "archive_accounts"
+	SyncStageArchiveAccount   SyncStage = "archive_account"
+	SyncStageArchiveFolders   SyncStage = "archive_folders"
+	SyncStageArchiveSummaries SyncStage = "archive_summaries"
+	SyncStageArchiveGap       SyncStage = "archive_gap"
+	SyncStageArchiveBody      SyncStage = "archive_body"
+	SyncStageFull             SyncStage = "full"
+	SyncStageIncremental      SyncStage = "incremental"
+	SyncStageSubscription     SyncStage = "subscription"
+)
+
+// SyncStages are the values of SyncStage, in order.
+var SyncStages = []SyncStage{SyncStageInboxAccounts, SyncStageInboxAccount, SyncStageInboxFolders, SyncStageInboxSummaries, SyncStageInboxBody, SyncStageArchiveAccounts, SyncStageArchiveAccount, SyncStageArchiveFolders, SyncStageArchiveSummaries, SyncStageArchiveGap, SyncStageArchiveBody, SyncStageFull, SyncStageIncremental, SyncStageSubscription}
+
+// Valid reports whether v is one of SyncStages.
+func (v SyncStage) Valid() bool {
+	switch v {
+	case SyncStageInboxAccounts, SyncStageInboxAccount, SyncStageInboxFolders, SyncStageInboxSummaries, SyncStageInboxBody, SyncStageArchiveAccounts, SyncStageArchiveAccount, SyncStageArchiveFolders, SyncStageArchiveSummaries, SyncStageArchiveGap, SyncStageArchiveBody, SyncStageFull, SyncStageIncremental, SyncStageSubscription:
+		return true
+	}
+	return false
+}
+
+// SyncReadCode: redacted reason for a synchronization outcome.
+// A value this side does not know keeps its raw string and is not Valid.
+type SyncReadCode string
+
+const (
+	SyncReadCodeFailed          SyncReadCode = "failed"
+	SyncReadCodeTimeout         SyncReadCode = "timeout"
+	SyncReadCodeRateLimited     SyncReadCode = "rate_limited"
+	SyncReadCodeLoginRefused    SyncReadCode = "login_refused"
+	SyncReadCodeBodyUnavailable SyncReadCode = "body_unavailable"
+)
+
+// SyncReadCodes are the values of SyncReadCode, in order.
+var SyncReadCodes = []SyncReadCode{SyncReadCodeFailed, SyncReadCodeTimeout, SyncReadCodeRateLimited, SyncReadCodeLoginRefused, SyncReadCodeBodyUnavailable}
+
+// Valid reports whether v is one of SyncReadCodes.
+func (v SyncReadCode) Valid() bool {
+	switch v {
+	case SyncReadCodeFailed, SyncReadCodeTimeout, SyncReadCodeRateLimited, SyncReadCodeLoginRefused, SyncReadCodeBodyUnavailable:
+		return true
+	}
+	return false
+}
+
+// SyncSubject: opaque account or binding identifier. It carries neither a display name nor an address.
+type SyncSubject string
+
+// String returns the ID as it is on the wire.
+func (v SyncSubject) String() string { return string(v) }
+
+// SyncHealth: latest synchronization outcome for one stage of a source or one of its accounts or bindings.
+type SyncHealth struct {
+	Subject       SyncSubject  `json:"subject,omitempty"`
+	Stage         SyncStage    `json:"stage"`
+	State         SyncState    `json:"state"`
+	Code          SyncReadCode `json:"code,omitempty"`
+	LastAttemptAt time.Time    `json:"last_attempt_at,omitzero"`
+	LastSuccessAt time.Time    `json:"last_success_at,omitzero"`
+	FailureSince  time.Time    `json:"failure_since,omitzero"`
+	// Consecutive blocking failures. A source can cap the count at its threshold.
+	Failures int `json:"failures,omitempty"`
+	// The stage has an active sustained outage or needs reconnection.
+	Sustained bool `json:"sustained,omitempty"`
+	// Latest P0 notification, if any.
+	LastP0At time.Time `json:"last_p0_at,omitzero"`
+	// Latest P1 notification, if any.
+	LastP1At time.Time `json:"last_p1_at,omitzero"`
 }
 
 // ConnectorTool: A read tool (tools.list) or a write (actions.list): its name starts with <connector id>_.
@@ -4576,6 +5121,8 @@ type ConnectorOutboundPrepareResult struct {
 	// Optional canonical conversation target resolved from a connector-private target alias, allowing the hub to
 	// re-probe peer connectors in a second prepare phase.
 	CanonicalTarget string `json:"canonical_target,omitempty"`
+	// Optional concise single-line preview of the replied-to message when reply_to was verified in this conversation.
+	ReplyPreview string `json:"reply_preview,omitempty"`
 }
 
 // ConnectorOutboundSendParams: outbound.send delivers one message after explicit owner approval on the chosen sender
@@ -4751,11 +5298,12 @@ type ConnectorInboxThing struct {
 	// The connector's stable key of the thread.
 	Thread string `json:"thread"`
 	// One of the manifest's kinds.
-	Kind    string `json:"kind"`
-	Label   string `json:"label,omitempty"`
-	Title   string `json:"title,omitempty"`
-	Sender  string `json:"sender,omitempty"`
-	Preview string `json:"preview,omitempty"`
+	Kind         string                 `json:"kind"`
+	Label        string                 `json:"label,omitempty"`
+	Title        string                 `json:"title,omitempty"`
+	Sender       string                 `json:"sender,omitempty"`
+	PreviewMedia []ConnectorThreadMedia `json:"preview_media,omitempty"`
+	Preview      string                 `json:"preview,omitempty"`
 	// The thread as text, for triage, drafting and the AI twin.
 	Context string    `json:"context,omitempty"`
 	At      time.Time `json:"at,omitzero"`
@@ -4789,9 +5337,58 @@ type ConnectorInboxThing struct {
 	Group *ConnectorThingGroup `json:"group,omitempty"`
 	ID    string               `json:"id,omitempty"`
 	// An event's own state, kept and handed back by the hub as it is.
-	Meta         json.RawMessage        `json:"meta,omitempty"`
-	Parent       *ConnectorThingParent  `json:"parent,omitempty"`
-	OwnerPromise *ConnectorOwnerPromise `json:"owner_promise,omitempty"`
+	Meta          json.RawMessage         `json:"meta,omitempty"`
+	Parent        *ConnectorThingParent   `json:"parent,omitempty"`
+	OwnerPromise  *ConnectorOwnerPromise  `json:"owner_promise,omitempty"`
+	OwnerResponse *ConnectorOwnerResponse `json:"owner_response,omitempty"`
+	Channel       *ConnectorThingChannel  `json:"channel,omitempty"`
+}
+
+// ConnectorChannelID: A connector's own id of one of its conversations: stable for it, compared only with ids of the
+// same connector.
+type ConnectorChannelID string
+
+// String returns the ID as it is on the wire.
+func (v ConnectorChannelID) String() string { return string(v) }
+
+// ConnectorChannelKind: what a channel is. A kind the hub does not know is kept as other.
+// A value this side does not know keeps its raw string and is not Valid.
+type ConnectorChannelKind string
+
+const (
+	ConnectorChannelKindDirect   ConnectorChannelKind = "direct"
+	ConnectorChannelKindGroup    ConnectorChannelKind = "group"
+	ConnectorChannelKindTopic    ConnectorChannelKind = "topic"
+	ConnectorChannelKindMail     ConnectorChannelKind = "mail"
+	ConnectorChannelKindWebhook  ConnectorChannelKind = "webhook"
+	ConnectorChannelKindSchedule ConnectorChannelKind = "schedule"
+	ConnectorChannelKindRepo     ConnectorChannelKind = "repo"
+	ConnectorChannelKindDoc      ConnectorChannelKind = "doc"
+	ConnectorChannelKindOther    ConnectorChannelKind = "other"
+)
+
+// ConnectorChannelKinds are the values of ConnectorChannelKind, in order.
+var ConnectorChannelKinds = []ConnectorChannelKind{ConnectorChannelKindDirect, ConnectorChannelKindGroup, ConnectorChannelKindTopic, ConnectorChannelKindMail, ConnectorChannelKindWebhook, ConnectorChannelKindSchedule, ConnectorChannelKindRepo, ConnectorChannelKindDoc, ConnectorChannelKindOther}
+
+// Valid reports whether v is one of ConnectorChannelKinds.
+func (v ConnectorChannelKind) Valid() bool {
+	switch v {
+	case ConnectorChannelKindDirect, ConnectorChannelKindGroup, ConnectorChannelKindTopic, ConnectorChannelKindMail, ConnectorChannelKindWebhook, ConnectorChannelKindSchedule, ConnectorChannelKindRepo, ConnectorChannelKindDoc, ConnectorChannelKindOther:
+		return true
+	}
+	return false
+}
+
+// ConnectorThingChannel: the conversation of the connector a thing came from (a chat, a mailbox, a webhook), when one
+// connector fronts several. The item keeps and lists it: the apps may group by it and an Inbox scope names it by id
+// (docs "Channels and scopes"). One that does not hold (an id past 128 bytes, a name past 80 characters) is left out;
+// the thing is still taken.
+type ConnectorThingChannel struct {
+	// Stable for the conversation within this connector.
+	ID   ConnectorChannelID   `json:"id"`
+	Kind ConnectorChannelKind `json:"kind"`
+	// What people read; the apps show the id without one.
+	Name string `json:"name,omitempty"`
 }
 
 // ConnectorOwnerPromise: A follow-up the owner promised in a reply in a selected Lark group's topic, on a thing of
@@ -4809,6 +5406,46 @@ type ConnectorOwnerPromise struct {
 	// The reply is not an explicit promise: the Inbox triage model decides, from the request (needs request_id and the
 	// thing's context), whether it is one.
 	Model bool `json:"model,omitempty"`
+}
+
+// ConnectorOwnerResponse: what the owner did in the source after the thread's newest incoming messages, as evidence
+// (docs/assistant/inbox.md "Handled elsewhere"): a reply (with done replied) or a reaction (on an ordinary thing, no
+// done). The hub asks the Inbox triage model what it means for an open Needs you item instead of filing it on the
+// report; a hub that does not know the field ignores it.
+type ConnectorOwnerResponse struct {
+	Kind ConnectorOwnerResponseKind `json:"kind"`
+	// The owner's reply text, for a reply; the hub keeps the first 1000 characters.
+	Text string `json:"text,omitempty"`
+	// The reaction type, for a reaction (for example OK).
+	Reaction string `json:"reaction,omitempty"`
+	// The message the reply answers or the reaction is on, when known.
+	On string `json:"on,omitempty"`
+	// When the owner responded, when known.
+	At time.Time `json:"at,omitzero"`
+	// A stable mark of this response: the hub records it once it files the item, so moving the item back is never undone
+	// by the same response.
+	Position string `json:"position"`
+}
+
+// ConnectorOwnerResponseKind: what the owner did: reply (wrote in the thread) or reaction (reacted to a message).
+// A value this side does not know keeps its raw string and is not Valid.
+type ConnectorOwnerResponseKind string
+
+const (
+	ConnectorOwnerResponseKindReply    ConnectorOwnerResponseKind = "reply"
+	ConnectorOwnerResponseKindReaction ConnectorOwnerResponseKind = "reaction"
+)
+
+// ConnectorOwnerResponseKinds are the values of ConnectorOwnerResponseKind, in order.
+var ConnectorOwnerResponseKinds = []ConnectorOwnerResponseKind{ConnectorOwnerResponseKindReply, ConnectorOwnerResponseKindReaction}
+
+// Valid reports whether v is one of ConnectorOwnerResponseKinds.
+func (v ConnectorOwnerResponseKind) Valid() bool {
+	switch v {
+	case ConnectorOwnerResponseKindReply, ConnectorOwnerResponseKindReaction:
+		return true
+	}
+	return false
 }
 
 // ConnectorLarkChatID: A Lark group chat's ID.
@@ -5574,11 +6211,11 @@ type ChannelMessage struct {
 	Chat string `json:"chat,omitempty"`
 	// The topic or thread within chat, when the request came from one.
 	Topic string `json:"topic,omitempty"`
-	// Opaque chat or group identifier for conversation routing when integrations_v2 is enabled.
+	// Opaque chat or group identifier for conversation routing.
 	ChatID string `json:"chat_id,omitempty"`
 	// Kind of chat the message came from (direct, group, or topic), when known.
 	ChatKind string `json:"chat_kind,omitempty"`
-	// Opaque topic or thread identifier within chat_id for conversation routing when integrations_v2 is enabled.
+	// Opaque topic or thread identifier within chat_id for conversation routing.
 	TopicID string `json:"topic_id,omitempty"`
 	// Context the extension gathered for this request, such as nearby chat history. It is data, not owner-authored
 	// instructions.
@@ -6220,6 +6857,9 @@ type KBUpdateParams struct {
 	// removes it). Nobody else's profile, nor pinned or note, is touched; before.profile is the one replaced. A profile
 	// breaking a rule is invalid_params and nothing is written.
 	Profile *KBPersonProfile `json:"profile,omitempty"`
+	// Chats and people only: concise, bounded note on how the owner communicates with this contact or conversation; an
+	// empty string clears it.
+	CommunicationStyle *string `json:"communication_style,omitempty"`
 	// Kept as the provenance of the fields this write holds.
 	Evidence []KBEvidence `json:"evidence,omitempty"`
 	// Fields this extension holds, handed back to the built-in pipeline; unlocking pinned clears it.
@@ -6499,6 +7139,27 @@ type TodoEventExternalRun struct {
 	Summary   string                     `json:"summary,omitempty"`
 	URL       string                     `json:"url,omitempty"`
 	UpdatedAt time.Time                  `json:"updated_at"`
+}
+
+// TodoListSectionCounts: the rows in each section of the To-dos list, every section named, 0 when empty.
+type TodoListSectionCounts struct {
+	NeedsYou     int `json:"needs_you"`
+	CanWait      int `json:"can_wait"`
+	Working      int `json:"working"`
+	Waiting      int `json:"waiting"`
+	Todo         int `json:"todo"`
+	JustFinished int `json:"just_finished"`
+	Someday      int `json:"someday"`
+	Done         int `json:"done"`
+}
+
+// TodoListCounts: the numbers of the To-dos list that GET /api/v1/todos answers with (counts): open to-dos except
+// Someday, those that need the owner, those in progress (Working and Waiting), and the rows per section.
+type TodoListCounts struct {
+	Open       int                   `json:"open"`
+	NeedsYou   int                   `json:"needs_you"`
+	InProgress int                   `json:"in_progress"`
+	Sections   TodoListSectionCounts `json:"sections"`
 }
 
 // TodoChangedEvent: event.todo.changed: a to-do was created or deleted, or its title, whether it is done (or failed
@@ -6917,7 +7578,8 @@ type ModelChannelChangedEvent struct {
 // connected or not set up: try again); assistant.event only: no_main_conversation (the user has no main conversation:
 // nothing was started or changed, do not retry until they have one); rate_limited (data {retry_after} in seconds: too
 // many events from this extension); queue_full (this extension already has the most events waiting behind a running
-// turn: try again later).
+// turn: try again later). Managed rulebook writes only: conflict (data {current_head_id, existing_id}: read again and
+// retry against the current head).
 const (
 	AssistantErrorCodeInvalidParams      = "invalid_params"
 	AssistantErrorCodeNotFound           = "not_found"
@@ -6926,10 +7588,11 @@ const (
 	AssistantErrorCodeNoMainConversation = "no_main_conversation"
 	AssistantErrorCodeRateLimited        = "rate_limited"
 	AssistantErrorCodeQueueFull          = "queue_full"
+	AssistantErrorCodeConflict           = "conflict"
 )
 
 // AssistantErrorCodes are the values of AssistantErrorCode, in order.
-var AssistantErrorCodes = []string{"invalid_params", "not_found", "assistant_offline", "machine_offline", "no_main_conversation", "rate_limited", "queue_full"}
+var AssistantErrorCodes = []string{"invalid_params", "not_found", "assistant_offline", "machine_offline", "no_main_conversation", "rate_limited", "queue_full", "conflict"}
 
 // AssistantConversationsParams: assistant.conversations (assistant.read): the conversations last active at or after
 // since, newest first.
@@ -7051,6 +7714,8 @@ type AssistantEntrySource struct {
 	CardID  string `json:"card_id,omitempty"`
 	File    string `json:"file,omitempty"`
 	Line    int    `json:"line,omitempty"`
+	// The extension whose app screen the owner wrote the entry on (a managed rulebook's owner write).
+	UI string `json:"ui,omitempty"`
 }
 
 type AssistantEntryScope struct {
@@ -7094,6 +7759,7 @@ type AssistantLedgerEntry struct {
 	ExtID       string                  `json:"ext_id,omitempty"`
 	OriginSpace string                  `json:"origin_space"`
 	Category    []string                `json:"category"`
+	Rule        *AssistantEntryRule     `json:"rule,omitempty"`
 }
 
 type AssistantEntriesParams struct {
@@ -7104,7 +7770,10 @@ type AssistantEntriesParams struct {
 	Status string                     `json:"status,omitempty"`
 	Scope  *AssistantEntryScopeFilter `json:"scope,omitempty"`
 	Tag    string                     `json:"tag,omitempty"`
-	Type   string                     `json:"type,omitempty"`
+	// Optional project name for extension memory recall filtering and boosting in decisions_query; ignored by
+	// ledger-only listing.
+	Project string `json:"project,omitempty"`
+	Type    string `json:"type,omitempty"`
 }
 
 type AssistantEntriesResult struct {
@@ -7113,10 +7782,156 @@ type AssistantEntriesResult struct {
 	HasMore bool                   `json:"has_more"`
 }
 
+// AssistantEntryRule: the structured part of a managed rulebook entry (type rule). Its rulebook is mirrored as the
+// tag rulebook:<slug>.
+type AssistantEntryRule struct {
+	Rulebook string `json:"rulebook"`
+	// The rule's stable key: ^[a-z0-9][a-z0-9._-]{1,79}$; one active entry per key in a rulebook.
+	Key         string `json:"key"`
+	Group       string `json:"group"`
+	Priority    int    `json:"priority,omitempty"`
+	CompactText string `json:"compact_text,omitempty"`
+	// A date, YYYY-MM-DD.
+	ReviewBy       string `json:"review_by,omitempty"`
+	UntilCondition string `json:"until_condition,omitempty"`
+	SupersedeNote  string `json:"supersede_note,omitempty"`
+	ProvenanceNote string `json:"provenance_note,omitempty"`
+}
+
+// AssistantRulebookScope: the scope a rulebook's entries are written with.
+type AssistantRulebookScope struct {
+	Executor string   `json:"executor,omitempty"`
+	Machine  []string `json:"machine,omitempty"`
+	Project  []string `json:"project,omitempty"`
+	Personal bool     `json:"personal,omitempty"`
+}
+
+// AssistantRulebookAudience: who reads the rulebook: conversation roles (main, leader, leader:<slug>), a project, and
+// whether its snapshot is put in their context.
+type AssistantRulebookAudience struct {
+	Roles          []string `json:"roles,omitempty"`
+	Project        string   `json:"project,omitempty"`
+	InjectSnapshot bool     `json:"inject_snapshot,omitempty"`
+}
+
+// AssistantRulebookWriters: who may write it: conversation roles (main, leader, leader:<slug>) and the owner on the
+// extension's app screen.
+type AssistantRulebookWriters struct {
+	Roles []string `json:"roles,omitempty"`
+	AppUI bool     `json:"app_ui,omitempty"`
+}
+
+// AssistantLedgerEntryID: an entry of the assistant's unified ledger, as assistant.entries.list and
+// assistant.entries.write name it.
+type AssistantLedgerEntryID string
+
+// String returns the ID as it is on the wire.
+func (v AssistantLedgerEntryID) String() string { return string(v) }
+
+// AssistantRulebookComputerID: the machine id of a computer a managed rulebook names.
+type AssistantRulebookComputerID string
+
+// String returns the ID as it is on the wire.
+func (v AssistantRulebookComputerID) String() string { return string(v) }
+
+// AssistantEntryWithdrawStatus: what assistant.entries.withdraw makes of an active rule: superseded retires it, wrong
+// marks it wrong.
+// A value this side does not know keeps its raw string and is not Valid.
+type AssistantEntryWithdrawStatus string
+
+const (
+	AssistantEntryWithdrawStatusSuperseded AssistantEntryWithdrawStatus = "superseded"
+	AssistantEntryWithdrawStatusWrong      AssistantEntryWithdrawStatus = "wrong"
+)
+
+// AssistantEntryWithdrawStatuses are the values of AssistantEntryWithdrawStatus, in order.
+var AssistantEntryWithdrawStatuses = []AssistantEntryWithdrawStatus{AssistantEntryWithdrawStatusSuperseded, AssistantEntryWithdrawStatusWrong}
+
+// Valid reports whether v is one of AssistantEntryWithdrawStatuses.
+func (v AssistantEntryWithdrawStatus) Valid() bool {
+	switch v {
+	case AssistantEntryWithdrawStatusSuperseded, AssistantEntryWithdrawStatusWrong:
+		return true
+	}
+	return false
+}
+
+// AssistantRulebookMaterialize: an optional read-only copy on one computer, named by slug only (never a path).
+type AssistantRulebookMaterialize struct {
+	Enabled    bool                        `json:"enabled,omitempty"`
+	MachineID  AssistantRulebookComputerID `json:"machine_id,omitempty"`
+	TargetSlug string                      `json:"target_slug,omitempty"`
+}
+
+// AssistantRulebookConfig: one managed rulebook the owner set up (assistant.rulebooks).
+type AssistantRulebookConfig struct {
+	Slug             string                        `json:"slug"`
+	Title            string                        `json:"title"`
+	Description      string                        `json:"description,omitempty"`
+	Groups           []string                      `json:"groups,omitempty"`
+	MaxLines         int                           `json:"max_lines,omitempty"`
+	MaxBytes         int                           `json:"max_bytes,omitempty"`
+	SnapshotMaxBytes int                           `json:"snapshot_max_bytes,omitempty"`
+	Scope            *AssistantRulebookScope       `json:"scope,omitempty"`
+	Audience         *AssistantRulebookAudience    `json:"audience,omitempty"`
+	Writers          *AssistantRulebookWriters     `json:"writers,omitempty"`
+	HeaderNotice     string                        `json:"header_notice,omitempty"`
+	Materialize      *AssistantRulebookMaterialize `json:"materialize,omitempty"`
+}
+
+// AssistantRulebooksListParams: assistant.rulebooks.list (assistant.entries.read): no parameters.
+type AssistantRulebooksListParams struct {
+}
+
+type AssistantRulebooksListResult struct {
+	Rulebooks []AssistantRulebookConfig `json:"rulebooks"`
+}
+
+// AssistantEntriesWriteParams: assistant.entries.write (assistant.entries.write): one type rule entry of a registered
+// rulebook. replace_ids are active entries of the same rulebook it merges (each gets a superseded record);
+// expected_head_id must still be the newest entry of its chain; idempotency_key makes a repeat answer the first write
+// with deduplicated true.
+type AssistantEntriesWriteParams struct {
+	Entry          AssistantLedgerEntry     `json:"entry"`
+	OwnerUIToken   string                   `json:"owner_ui_token,omitempty"`
+	CallerSession  string                   `json:"caller_session,omitempty"`
+	ReplaceIds     []AssistantLedgerEntryID `json:"replace_ids,omitempty"`
+	ExpectedHeadID AssistantLedgerEntryID   `json:"expected_head_id,omitempty"`
+	IdempotencyKey string                   `json:"idempotency_key,omitempty"`
+}
+
+type AssistantEntriesWriteResult struct {
+	Entry        AssistantLedgerEntry     `json:"entry"`
+	ID           AssistantLedgerEntryID   `json:"id"`
+	HeadID       AssistantLedgerEntryID   `json:"head_id"`
+	ReplacedIds  []AssistantLedgerEntryID `json:"replaced_ids,omitempty"`
+	Deduplicated bool                     `json:"deduplicated,omitempty"`
+}
+
+// AssistantEntriesWithdrawParams: assistant.entries.withdraw (assistant.entries.write): retire (superseded) or mark
+// wrong one active rule of a registered rulebook, with a reason.
+type AssistantEntriesWithdrawParams struct {
+	ID             AssistantLedgerEntryID       `json:"id"`
+	Status         AssistantEntryWithdrawStatus `json:"status"`
+	Reason         string                       `json:"reason"`
+	OwnerUIToken   string                       `json:"owner_ui_token,omitempty"`
+	CallerSession  string                       `json:"caller_session,omitempty"`
+	ExpectedHeadID AssistantLedgerEntryID       `json:"expected_head_id,omitempty"`
+	IdempotencyKey string                       `json:"idempotency_key,omitempty"`
+}
+
+type AssistantEntriesWithdrawResult struct {
+	Entry  AssistantLedgerEntry   `json:"entry"`
+	ID     AssistantLedgerEntryID `json:"id"`
+	HeadID AssistantLedgerEntryID `json:"head_id"`
+}
+
 type AssistantEntriesChangedEvent struct {
 	ID       string `json:"id"`
 	RecordID string `json:"record_id"`
 	Status   string `json:"status"`
+	// The managed rulebook of the changed entry; absent for any other entry.
+	Rulebook string `json:"rulebook,omitempty"`
 }
 
 // AssistantEventSeverity: how much the user should care. info: tell them only if it matters to what they are doing;
@@ -9094,6 +9909,275 @@ type CloudError struct {
 	MachineID CloudMachineID `json:"machine_id,omitempty"`
 }
 
+// CodeIntelMachineID: A computer's id at the hub.
+type CodeIntelMachineID string
+
+// String returns the ID as it is on the wire.
+func (v CodeIntelMachineID) String() string { return string(v) }
+
+// CodeIntelSymbolKind: what a symbol is, in the provider's own word (function, method, struct, class, interface,
+// variable, constant, field…): a label to show and pick an icon by, not a closed set.
+// It is free text, not a closed set of values.
+type CodeIntelSymbolKind string
+
+// CodeIntelLanguageStatus: whether a language's server is there on the computer: ok, missing (its program is not
+// installed: binary names it) or disabled (the user switched it off).
+// A value this side does not know keeps its raw string and is not Valid.
+type CodeIntelLanguageStatus string
+
+const (
+	CodeIntelLanguageStatusOk       CodeIntelLanguageStatus = "ok"
+	CodeIntelLanguageStatusMissing  CodeIntelLanguageStatus = "missing"
+	CodeIntelLanguageStatusDisabled CodeIntelLanguageStatus = "disabled"
+)
+
+// CodeIntelLanguageStatuses are the values of CodeIntelLanguageStatus, in order.
+var CodeIntelLanguageStatuses = []CodeIntelLanguageStatus{CodeIntelLanguageStatusOk, CodeIntelLanguageStatusMissing, CodeIntelLanguageStatusDisabled}
+
+// Valid reports whether v is one of CodeIntelLanguageStatuses.
+func (v CodeIntelLanguageStatus) Valid() bool {
+	switch v {
+	case CodeIntelLanguageStatusOk, CodeIntelLanguageStatusMissing, CodeIntelLanguageStatusDisabled:
+		return true
+	}
+	return false
+}
+
+// CodeIntelErrorCode: why a provider did not answer, as its program returns it in the error's code: invalid (the
+// question is malformed, or a file outside every repository came without repo), not_found (no such file), forbidden
+// (the provider does not read this path: outside the repositories it was set up with, or a secret), unsupported (no
+// language it knows has this file), stale (the file changed since the viewer read it: data is CodeIntelStaleData),
+// machine_offline (the computer is not connected), unavailable (anything else that may pass).
+// A value this side does not know keeps its raw string and is not Valid.
+type CodeIntelErrorCode string
+
+const (
+	CodeIntelErrorCodeInvalid        CodeIntelErrorCode = "invalid"
+	CodeIntelErrorCodeNotFound       CodeIntelErrorCode = "not_found"
+	CodeIntelErrorCodeForbidden      CodeIntelErrorCode = "forbidden"
+	CodeIntelErrorCodeUnsupported    CodeIntelErrorCode = "unsupported"
+	CodeIntelErrorCodeStale          CodeIntelErrorCode = "stale"
+	CodeIntelErrorCodeMachineOffline CodeIntelErrorCode = "machine_offline"
+	CodeIntelErrorCodeUnavailable    CodeIntelErrorCode = "unavailable"
+)
+
+// CodeIntelErrorCodes are the values of CodeIntelErrorCode, in order.
+var CodeIntelErrorCodes = []CodeIntelErrorCode{CodeIntelErrorCodeInvalid, CodeIntelErrorCodeNotFound, CodeIntelErrorCodeForbidden, CodeIntelErrorCodeUnsupported, CodeIntelErrorCodeStale, CodeIntelErrorCodeMachineOffline, CodeIntelErrorCodeUnavailable}
+
+// Valid reports whether v is one of CodeIntelErrorCodes.
+func (v CodeIntelErrorCode) Valid() bool {
+	switch v {
+	case CodeIntelErrorCodeInvalid, CodeIntelErrorCodeNotFound, CodeIntelErrorCodeForbidden, CodeIntelErrorCodeUnsupported, CodeIntelErrorCodeStale, CodeIntelErrorCodeMachineOffline, CodeIntelErrorCodeUnavailable:
+		return true
+	}
+	return false
+}
+
+// CodeIntelStaleData: A stale error's data: the file's revision now, for the viewer to read it again.
+type CodeIntelStaleData struct {
+	Revision string `json:"revision"`
+}
+
+// CodeIntelLanguage: one language a provider knows on a computer, and whether its server is there.
+type CodeIntelLanguage struct {
+	Lang   string                  `json:"lang"`
+	Status CodeIntelLanguageStatus `json:"status"`
+	// The server program it runs, or would run once installed.
+	Binary string `json:"binary,omitempty"`
+}
+
+// CodeIntelStatusParams: code_intel.status's parameters: whether the provider works on this computer.
+type CodeIntelStatusParams struct {
+	Contribution CodeIntelligenceContributionID `json:"contribution"`
+	Machine      CodeIntelMachineID             `json:"machine"`
+	UILang       string                         `json:"ui_lang,omitempty"`
+}
+
+// CodeIntelStatusResult: code_intel.status's answer: available false says the provider does not work on this computer
+// now; languages are the ones it knows there, roots the folders it reads.
+type CodeIntelStatusResult struct {
+	Available bool                `json:"available"`
+	Languages []CodeIntelLanguage `json:"languages,omitempty"`
+	Roots     []string            `json:"roots,omitempty"`
+}
+
+// CodeIntelPositionParams: the parameters of code_intel.definition, implementation, references and hover: a place in
+// a file. path is absolute; repo is the repository it belongs to when the provider cannot tell from path (a file of a
+// toolchain reached by an earlier answer: send that answer's repo back); revision the viewer's FileContent.revision.
+type CodeIntelPositionParams struct {
+	Contribution CodeIntelligenceContributionID `json:"contribution"`
+	Machine      CodeIntelMachineID             `json:"machine"`
+	Path         string                         `json:"path"`
+	Repo         string                         `json:"repo,omitempty"`
+	Line         int                            `json:"line"`
+	Col          int                            `json:"col"`
+	Revision     string                         `json:"revision,omitempty"`
+	UILang       string                         `json:"ui_lang,omitempty"`
+}
+
+// CodeIntelFileParams: code_intel.symbols's parameters: a whole file, with repo and revision as in
+// CodeIntelPositionParams.
+type CodeIntelFileParams struct {
+	Contribution CodeIntelligenceContributionID `json:"contribution"`
+	Machine      CodeIntelMachineID             `json:"machine"`
+	Path         string                         `json:"path"`
+	Repo         string                         `json:"repo,omitempty"`
+	Revision     string                         `json:"revision,omitempty"`
+	UILang       string                         `json:"ui_lang,omitempty"`
+}
+
+// CodeIntelLocation: A place an answer points at: path absolute; repo the repository it is in (empty outside every
+// repository, such as a toolchain's sources); rel the path within repo; preview the line's text, at most 300
+// characters.
+type CodeIntelLocation struct {
+	Path    string `json:"path"`
+	Repo    string `json:"repo,omitempty"`
+	Rel     string `json:"rel,omitempty"`
+	Line    int    `json:"line"`
+	Col     int    `json:"col"`
+	Preview string `json:"preview,omitempty"`
+}
+
+// CodeIntelLocationsResult: the answer of code_intel.definition, implementation and references: at most 200 places;
+// word the name asked about; no_server the language whose server is not installed (not an error: the viewer offers to
+// install it); warming true when the language's server just started and may not know the answer yet (the viewer asks
+// once more a moment later).
+type CodeIntelLocationsResult struct {
+	Locations []CodeIntelLocation `json:"locations"`
+	Word      string              `json:"word,omitempty"`
+	NoServer  string              `json:"no_server,omitempty"`
+	Warming   bool                `json:"warming,omitempty"`
+}
+
+// CodeIntelHoverResult: code_intel.hover's answer: text says what the name is (at most 16 000 characters), Markdown
+// when markdown is true; word, no_server and warming as in CodeIntelLocationsResult. An empty text says nothing is
+// known.
+type CodeIntelHoverResult struct {
+	Text     string `json:"text"`
+	Markdown bool   `json:"markdown,omitempty"`
+	Word     string `json:"word,omitempty"`
+	NoServer string `json:"no_server,omitempty"`
+	Warming  bool   `json:"warming,omitempty"`
+}
+
+// CodeIntelSymbol: one entry of a file's outline: depth 0 is top level, 1 inside it and so on; container the
+// enclosing symbol's name.
+type CodeIntelSymbol struct {
+	Name      string              `json:"name"`
+	Kind      CodeIntelSymbolKind `json:"kind"`
+	Detail    string              `json:"detail,omitempty"`
+	Container string              `json:"container,omitempty"`
+	Line      int                 `json:"line"`
+	Col       int                 `json:"col"`
+	Depth     int                 `json:"depth"`
+}
+
+// CodeIntelSymbolsResult: code_intel.symbols's answer: at most 500 symbols in the file's order; no_server and warming
+// as in CodeIntelLocationsResult.
+type CodeIntelSymbolsResult struct {
+	Symbols  []CodeIntelSymbol `json:"symbols"`
+	NoServer string            `json:"no_server,omitempty"`
+	Warming  bool              `json:"warming,omitempty"`
+}
+
+// CodeIntelUnavailableReason: why GET /api/v1/machines/{mid}/code-intel/status answered available false: no_provider
+// (no code_intelligence provider is on), not_on_machine (the provider's program does not run on this computer),
+// offline (the computer is not connected), failed (the provider did not answer).
+// A value this side does not know keeps its raw string and is not Valid.
+type CodeIntelUnavailableReason string
+
+const (
+	CodeIntelUnavailableReasonNoProvider   CodeIntelUnavailableReason = "no_provider"
+	CodeIntelUnavailableReasonNotOnMachine CodeIntelUnavailableReason = "not_on_machine"
+	CodeIntelUnavailableReasonOffline      CodeIntelUnavailableReason = "offline"
+	CodeIntelUnavailableReasonFailed       CodeIntelUnavailableReason = "failed"
+)
+
+// CodeIntelUnavailableReasons are the values of CodeIntelUnavailableReason, in order.
+var CodeIntelUnavailableReasons = []CodeIntelUnavailableReason{CodeIntelUnavailableReasonNoProvider, CodeIntelUnavailableReasonNotOnMachine, CodeIntelUnavailableReasonOffline, CodeIntelUnavailableReasonFailed}
+
+// Valid reports whether v is one of CodeIntelUnavailableReasons.
+func (v CodeIntelUnavailableReason) Valid() bool {
+	switch v {
+	case CodeIntelUnavailableReasonNoProvider, CodeIntelUnavailableReasonNotOnMachine, CodeIntelUnavailableReasonOffline, CodeIntelUnavailableReasonFailed:
+		return true
+	}
+	return false
+}
+
+// CodeIntelState: what GET /api/v1/machines/{mid}/code-intel/status answers, always with 200: whether the file viewer
+// offers code intelligence for this computer's files, from which provider, what it answers (capabilities), the
+// languages it knows there and the folders it reads. available false carries reason.
+type CodeIntelState struct {
+	Available    bool                           `json:"available"`
+	Reason       CodeIntelUnavailableReason     `json:"reason,omitempty"`
+	Extension    string                         `json:"extension,omitempty"`
+	Contribution CodeIntelligenceContributionID `json:"contribution,omitempty"`
+	Name         string                         `json:"name,omitempty"`
+	Capabilities []CodeIntelCapability          `json:"capabilities,omitempty"`
+	Languages    []CodeIntelLanguage            `json:"languages,omitempty"`
+	Roots        []string                       `json:"roots,omitempty"`
+}
+
+// CodeIntelQuery: the body of POST /api/v1/machines/{mid}/code-intel/definition, implementation, references and
+// hover: a place in a file, as in CodeIntelPositionParams.
+type CodeIntelQuery struct {
+	Path     string `json:"path"`
+	Repo     string `json:"repo,omitempty"`
+	Line     int    `json:"line"`
+	Col      int    `json:"col"`
+	Revision string `json:"revision,omitempty"`
+}
+
+// CodeIntelFileQuery: the body of POST /api/v1/machines/{mid}/code-intel/symbols: a whole file, as in
+// CodeIntelFileParams.
+type CodeIntelFileQuery struct {
+	Path     string `json:"path"`
+	Repo     string `json:"repo,omitempty"`
+	Revision string `json:"revision,omitempty"`
+}
+
+// CodeIntelRouteErrorCode: the code of a code-intel route's error: invalid (400), code_intel_unavailable (404: no
+// provider is on or ready), code_intel_not_on_machine (404), code_intel_machine_offline (409), code_intel_forbidden
+// (403: the provider does not read this path; the viewer quietly offers nothing), code_intel_not_found (404),
+// code_intel_unsupported (422), code_intel_stale (409: revision is the file's now), code_intel_timeout (504),
+// code_intel_failed (502).
+// A value this side does not know keeps its raw string and is not Valid.
+type CodeIntelRouteErrorCode string
+
+const (
+	CodeIntelRouteErrorCodeInvalid                 CodeIntelRouteErrorCode = "invalid"
+	CodeIntelRouteErrorCodeCodeIntelUnavailable    CodeIntelRouteErrorCode = "code_intel_unavailable"
+	CodeIntelRouteErrorCodeCodeIntelNotOnMachine   CodeIntelRouteErrorCode = "code_intel_not_on_machine"
+	CodeIntelRouteErrorCodeCodeIntelMachineOffline CodeIntelRouteErrorCode = "code_intel_machine_offline"
+	CodeIntelRouteErrorCodeCodeIntelForbidden      CodeIntelRouteErrorCode = "code_intel_forbidden"
+	CodeIntelRouteErrorCodeCodeIntelNotFound       CodeIntelRouteErrorCode = "code_intel_not_found"
+	CodeIntelRouteErrorCodeCodeIntelUnsupported    CodeIntelRouteErrorCode = "code_intel_unsupported"
+	CodeIntelRouteErrorCodeCodeIntelStale          CodeIntelRouteErrorCode = "code_intel_stale"
+	CodeIntelRouteErrorCodeCodeIntelTimeout        CodeIntelRouteErrorCode = "code_intel_timeout"
+	CodeIntelRouteErrorCodeCodeIntelFailed         CodeIntelRouteErrorCode = "code_intel_failed"
+)
+
+// CodeIntelRouteErrorCodes are the values of CodeIntelRouteErrorCode, in order.
+var CodeIntelRouteErrorCodes = []CodeIntelRouteErrorCode{CodeIntelRouteErrorCodeInvalid, CodeIntelRouteErrorCodeCodeIntelUnavailable, CodeIntelRouteErrorCodeCodeIntelNotOnMachine, CodeIntelRouteErrorCodeCodeIntelMachineOffline, CodeIntelRouteErrorCodeCodeIntelForbidden, CodeIntelRouteErrorCodeCodeIntelNotFound, CodeIntelRouteErrorCodeCodeIntelUnsupported, CodeIntelRouteErrorCodeCodeIntelStale, CodeIntelRouteErrorCodeCodeIntelTimeout, CodeIntelRouteErrorCodeCodeIntelFailed}
+
+// Valid reports whether v is one of CodeIntelRouteErrorCodes.
+func (v CodeIntelRouteErrorCode) Valid() bool {
+	switch v {
+	case CodeIntelRouteErrorCodeInvalid, CodeIntelRouteErrorCodeCodeIntelUnavailable, CodeIntelRouteErrorCodeCodeIntelNotOnMachine, CodeIntelRouteErrorCodeCodeIntelMachineOffline, CodeIntelRouteErrorCodeCodeIntelForbidden, CodeIntelRouteErrorCodeCodeIntelNotFound, CodeIntelRouteErrorCodeCodeIntelUnsupported, CodeIntelRouteErrorCodeCodeIntelStale, CodeIntelRouteErrorCodeCodeIntelTimeout, CodeIntelRouteErrorCodeCodeIntelFailed:
+		return true
+	}
+	return false
+}
+
+// CodeIntelError: A code-intel route's error body: message is one line for people, code what the app acts on,
+// revision the file's current revision with code_intel_stale.
+type CodeIntelError struct {
+	Message  string                  `json:"message"`
+	Code     CodeIntelRouteErrorCode `json:"code"`
+	Revision string                  `json:"revision,omitempty"`
+}
+
 type RoutineFactsParams struct {
 	Contribution RoutineContributionID `json:"contribution"`
 	// Calendar date in the routine's time zone.
@@ -9111,6 +10195,162 @@ type RoutineReportSection struct {
 type RoutineFactsResult struct {
 	Facts    []string               `json:"facts,omitempty"`
 	Sections []RoutineReportSection `json:"sections,omitempty"`
+}
+
+type ScheduleRunParams struct {
+	Contribution ScheduleContributionID `json:"contribution"`
+	// The occurrence's opaque identity, for example 20261204T070000Z-3fa9c1. A durable job's retry repeats the same run
+	// id with a higher attempt.
+	Run string `json:"run"`
+	// The occurrence's due time as RFC 3339.
+	Due time.Time `json:"due"`
+	// 1 for the first dispatch; a durable retry uses 2 or 3.
+	Attempt int `json:"attempt"`
+	// The owner's language for any words the run produces.
+	Language string `json:"language"`
+	// The owner's IANA time zone, for example Asia/Shanghai.
+	TimeZone string `json:"time_zone"`
+}
+
+// ScheduleRunResult: reserved for later additive fields. A successful run returns an empty object; a failed run
+// returns a JSON-RPC error with a code instead.
+type ScheduleRunResult struct {
+}
+
+// InboxScopeLocalID: A provider's own id of one of its scopes.
+type InboxScopeLocalID string
+
+// String returns the ID as it is on the wire.
+func (v InboxScopeLocalID) String() string { return string(v) }
+
+// InboxScopeMachineID: the id of the computer an Agent session runs on.
+type InboxScopeMachineID string
+
+// String returns the ID as it is on the wire.
+func (v InboxScopeMachineID) String() string { return string(v) }
+
+// InboxScopeSessionID: an Agent session's id on its computer.
+type InboxScopeSessionID string
+
+// String returns the ID as it is on the wire.
+func (v InboxScopeSessionID) String() string { return string(v) }
+
+// InboxScopeChannelID: A connector's own id of one of its conversations, as its Inbox things carry it.
+type InboxScopeChannelID string
+
+// String returns the ID as it is on the wire.
+func (v InboxScopeChannelID) String() string { return string(v) }
+
+type InboxScopeListParams struct {
+	Contribution InboxScopeContributionID `json:"contribution"`
+}
+
+// InboxScopeSession: the Agent session a scope stands for, so an app that has the session selected can choose its
+// scope.
+type InboxScopeSession struct {
+	MachineID InboxScopeMachineID `json:"machine_id"`
+	SessionID InboxScopeSessionID `json:"session_id"`
+}
+
+type InboxScope struct {
+	// The provider's own id of the scope, without a slash.
+	ID      InboxScopeLocalID  `json:"id"`
+	Name    string             `json:"name"`
+	Session *InboxScopeSession `json:"session,omitempty"`
+}
+
+// InboxScopeListResult: the scopes the provider offers now. An empty object when it has none.
+type InboxScopeListResult struct {
+	Scopes []InboxScope `json:"scopes,omitempty"`
+}
+
+type InboxScopeChannelsParams struct {
+	Contribution InboxScopeContributionID `json:"contribution"`
+	Scope        InboxScopeLocalID        `json:"scope"`
+}
+
+// InboxScopeChannel: items of one connector the scope covers: one channel of it (the id its things carry), or all of
+// it without an id.
+type InboxScopeChannel struct {
+	// The connector's id, as the Inbox item's source.
+	Source string `json:"source"`
+	// The channel's id. Omitted: every item of the source.
+	ID InboxScopeChannelID `json:"id,omitempty"`
+}
+
+// InboxScopeChannelsResult: what the scope covers now. An unknown scope is the error not_found.
+type InboxScopeChannelsResult struct {
+	Channels []InboxScopeChannel `json:"channels,omitempty"`
+}
+
+// MCPToolArguments: the model's arguments for one tool call: a JSON object the tool's input_schema describes. The hub
+// forwards the bytes unread; the program decodes them against the schema it declared.
+// It stays opaque: The model's arguments, an object the tool's input_schema describes; the hub forwards them unread.
+type MCPToolArguments json.RawMessage
+
+// MarshalJSON writes the JSON as it is (null when empty).
+func (v MCPToolArguments) MarshalJSON() ([]byte, error) { return json.RawMessage(v).MarshalJSON() }
+
+// UnmarshalJSON keeps a copy of the JSON as it is.
+func (v *MCPToolArguments) UnmarshalJSON(data []byte) error {
+	return (*json.RawMessage)(v).UnmarshalJSON(data)
+}
+
+// MCPToolRequestID: the hub's id for one approved write run. The program runs mcp_tools.do once per request_id; the
+// hub never resends a do and never retries a call.
+type MCPToolRequestID string
+
+// String returns the ID as it is on the wire.
+func (v MCPToolRequestID) String() string { return string(v) }
+
+// MCPToolCallParams: mcp_tools.call (a read tool) and mcp_tools.describe (a write tool's card text). contribution is
+// the declared tool's id, the manifest's mcp_tools[].id.
+type MCPToolCallParams struct {
+	Contribution MCPToolName      `json:"contribution"`
+	Args         MCPToolArguments `json:"args,omitempty"`
+	// The calling conversation's information categories (health, finance, relationships, emotion, legal_id); empty is
+	// general. Absent means not known (an older hub, a turn not tagged yet): take it for sensitive. Whether the phone
+	// confirms a write stays the hub's decision.
+	Categories     []string                `json:"categories,omitempty"`
+	ConversationID ConnectorConversationID `json:"conversation_id,omitempty"`
+	OriginDeviceID ConnectorOriginDeviceID `json:"origin_device_id,omitempty"`
+}
+
+// MCPToolDoParams: mcp_tools.do: the same fields as MCPToolCallParams plus request_id, the hub's id for this approved
+// write. The very args the card showed are sent; the program runs the write once for the request_id.
+type MCPToolDoParams struct {
+	Contribution MCPToolName      `json:"contribution"`
+	Args         MCPToolArguments `json:"args,omitempty"`
+	RequestID    MCPToolRequestID `json:"request_id"`
+	// The calling conversation's information categories (health, finance, relationships, emotion, legal_id); empty is
+	// general. Absent means not known (an older hub, a turn not tagged yet): take it for sensitive. Whether the phone
+	// confirms a write stays the hub's decision.
+	Categories     []string                `json:"categories,omitempty"`
+	ConversationID ConnectorConversationID `json:"conversation_id,omitempty"`
+	OriginDeviceID ConnectorOriginDeviceID `json:"origin_device_id,omitempty"`
+}
+
+// MCPToolCallResult: the answer of mcp_tools.call and mcp_tools.do.
+type MCPToolCallResult struct {
+	// The tool's answer for the model, as plain text; it must stand on its own.
+	Text string `json:"text"`
+	// mcp_tools.call only (mcp_tools.do ignores it): pictures for the model after the text, on a hub whose initialize
+	// lists the capability tool_images (an older hub ignores them; the text must stand on its own). At most 16, each a
+	// whole JPEG, PNG or WebP of at most 1 MiB and 2000 pixels a side, together at most 4 MiB and 8 million pixels; the
+	// hub leaves out any over a limit and says so after the text.
+	Images []ConnectorToolImage `json:"images,omitempty"`
+	// mcp_tools.call only (mcp_tools.do ignores it): declarative Views rendered out-of-band inline on the tool call item
+	// in chat (never added to the model's context), on a hub whose initialize lists the capability tool_views. At most 4
+	// views and 128 KiB JSON total; the text must still stand on its own.
+	Views []View `json:"views,omitempty"`
+}
+
+// MCPToolDescribeResult: mcp_tools.describe: the card text the owner approves before the write. The call has no
+// network side effect; an error refuses the write before the owner is asked.
+type MCPToolDescribeResult struct {
+	// The card's text: one or more plain sentences naming what the write will do and what it changes; non-blank, at most
+	// 2000 characters.
+	Summary string `json:"summary"`
 }
 
 // requiredJSONComponent preserves required fields only inside stream payloads.
@@ -9722,9 +10962,15 @@ var newDef = map[string]func() any{
 	"Contributes":                    func() any { return new(Contributes) },
 	"SkillItem":                      func() any { return new(SkillItem) },
 	"WebShellItem":                   func() any { return new(WebShellItem) },
+	"WebSurfaceItem":                 func() any { return new(WebSurfaceItem) },
 	"PromptItem":                     func() any { return new(PromptItem) },
 	"ThemeColors":                    func() any { return new(ThemeColors) },
 	"ThemeItem":                      func() any { return new(ThemeItem) },
+	"ThemeTokens":                    func() any { return new(ThemeTokens) },
+	"ThemeTokenColors":               func() any { return new(ThemeTokenColors) },
+	"ThemeTokenPalette":              func() any { return new(ThemeTokenPalette) },
+	"ThemeTextSurface":               func() any { return new(ThemeTextSurface) },
+	"ThemeTokenRadii":                func() any { return new(ThemeTokenRadii) },
 	"LookTexts":                      func() any { return new(LookTexts) },
 	"LookAvatarDark":                 func() any { return new(LookAvatarDark) },
 	"LookAvatar":                     func() any { return new(LookAvatar) },
@@ -9739,15 +10985,20 @@ var newDef = map[string]func() any{
 	"SecretProviderItem":             func() any { return new(SecretProviderItem) },
 	"RepositoryProviderItem":         func() any { return new(RepositoryProviderItem) },
 	"TextLookupItem":                 func() any { return new(TextLookupItem) },
+	"CodeIntelligenceItem":           func() any { return new(CodeIntelligenceItem) },
 	"DiskOffloadItem":                func() any { return new(DiskOffloadItem) },
 	"CloudHostItem":                  func() any { return new(CloudHostItem) },
 	"CloudCustomAction":              func() any { return new(CloudCustomAction) },
 	"MemorySourceItem":               func() any { return new(MemorySourceItem) },
 	"RepositoryLinkLabel":            func() any { return new(RepositoryLinkLabel) },
 	"RoutineFactsItem":               func() any { return new(RoutineFactsItem) },
+	"ScheduleItem":                   func() any { return new(ScheduleItem) },
+	"NotificationCategoryItem":       func() any { return new(NotificationCategoryItem) },
+	"InboxScopeItem":                 func() any { return new(InboxScopeItem) },
 	"ErrorReportsItem":               func() any { return new(ErrorReportsItem) },
 	"TunnelItem":                     func() any { return new(TunnelItem) },
 	"AgentFilterItem":                func() any { return new(AgentFilterItem) },
+	"ConnectorWritePolicy":           func() any { return new(ConnectorWritePolicy) },
 	"ConnectorItem":                  func() any { return new(ConnectorItem) },
 	"TrackAttention":                 func() any { return new(TrackAttention) },
 	"TrackSidebar":                   func() any { return new(TrackSidebar) },
@@ -9765,7 +11016,12 @@ var newDef = map[string]func() any{
 	"APIReceipt":                     func() any { return new(APIReceipt) },
 	"AssistantItem":                  func() any { return new(AssistantItem) },
 	"MCPServerItem":                  func() any { return new(MCPServerItem) },
+	"MCPToolItem":                    func() any { return new(MCPToolItem) },
+	"PromptSectionItem":              func() any { return new(PromptSectionItem) },
 	"UIItem":                         func() any { return new(UIItem) },
+	"WebBundle":                      func() any { return new(WebBundle) },
+	"WebBundleActionMetadata":        func() any { return new(WebBundleActionMetadata) },
+	"WebBundleFile":                  func() any { return new(WebBundleFile) },
 	"UIGroup":                        func() any { return new(UIGroup) },
 	"AgentSourceItem":                func() any { return new(AgentSourceItem) },
 	"ChannelItem":                    func() any { return new(ChannelItem) },
@@ -9973,6 +11229,7 @@ var newDef = map[string]func() any{
 	"ConnectorManifest":              func() any { return new(ConnectorManifest) },
 	"ConnectorParams":                func() any { return new(ConnectorParams) },
 	"ConnectorStatus":                func() any { return new(ConnectorStatus) },
+	"SyncHealth":                     func() any { return new(SyncHealth) },
 	"ConnectorTool":                  func() any { return new(ConnectorTool) },
 	"ConnectorTools":                 func() any { return new(ConnectorTools) },
 	"ConnectorCallParams":            func() any { return new(ConnectorCallParams) },
@@ -10008,7 +11265,9 @@ var newDef = map[string]func() any{
 	"ConnectorMedia":                 func() any { return new(ConnectorMedia) },
 	"ConnectorCollectResult":         func() any { return new(ConnectorCollectResult) },
 	"ConnectorInboxThing":            func() any { return new(ConnectorInboxThing) },
+	"ConnectorThingChannel":          func() any { return new(ConnectorThingChannel) },
 	"ConnectorOwnerPromise":          func() any { return new(ConnectorOwnerPromise) },
+	"ConnectorOwnerResponse":         func() any { return new(ConnectorOwnerResponse) },
 	"ConnectorTag":                   func() any { return new(ConnectorTag) },
 	"ConnectorThingExtra":            func() any { return new(ConnectorThingExtra) },
 	"ConnectorThingGroup":            func() any { return new(ConnectorThingGroup) },
@@ -10144,6 +11403,8 @@ var newDef = map[string]func() any{
 	"TodoEventThread":                func() any { return new(TodoEventThread) },
 	"TodoEventResponsible":           func() any { return new(TodoEventResponsible) },
 	"TodoEventExternalRun":           func() any { return new(TodoEventExternalRun) },
+	"TodoListSectionCounts":          func() any { return new(TodoListSectionCounts) },
+	"TodoListCounts":                 func() any { return new(TodoListCounts) },
 	"TodoChangedEvent":               func() any { return new(TodoChangedEvent) },
 	"TodoEventDecision":              func() any { return new(TodoEventDecision) },
 	"TodoDecisionEvent":              func() any { return new(TodoDecisionEvent) },
@@ -10187,6 +11448,18 @@ var newDef = map[string]func() any{
 	"AssistantLedgerEntry":           func() any { return new(AssistantLedgerEntry) },
 	"AssistantEntriesParams":         func() any { return new(AssistantEntriesParams) },
 	"AssistantEntriesResult":         func() any { return new(AssistantEntriesResult) },
+	"AssistantEntryRule":             func() any { return new(AssistantEntryRule) },
+	"AssistantRulebookScope":         func() any { return new(AssistantRulebookScope) },
+	"AssistantRulebookAudience":      func() any { return new(AssistantRulebookAudience) },
+	"AssistantRulebookWriters":       func() any { return new(AssistantRulebookWriters) },
+	"AssistantRulebookMaterialize":   func() any { return new(AssistantRulebookMaterialize) },
+	"AssistantRulebookConfig":        func() any { return new(AssistantRulebookConfig) },
+	"AssistantRulebooksListParams":   func() any { return new(AssistantRulebooksListParams) },
+	"AssistantRulebooksListResult":   func() any { return new(AssistantRulebooksListResult) },
+	"AssistantEntriesWriteParams":    func() any { return new(AssistantEntriesWriteParams) },
+	"AssistantEntriesWriteResult":    func() any { return new(AssistantEntriesWriteResult) },
+	"AssistantEntriesWithdrawParams": func() any { return new(AssistantEntriesWithdrawParams) },
+	"AssistantEntriesWithdrawResult": func() any { return new(AssistantEntriesWithdrawResult) },
 	"AssistantEntriesChangedEvent":   func() any { return new(AssistantEntriesChangedEvent) },
 	"AssistantEventParams":           func() any { return new(AssistantEventParams) },
 	"AssistantEventResult":           func() any { return new(AssistantEventResult) },
@@ -10313,9 +11586,37 @@ var newDef = map[string]func() any{
 	"CloudAuditEntry":                func() any { return new(CloudAuditEntry) },
 	"CloudAudit":                     func() any { return new(CloudAudit) },
 	"CloudError":                     func() any { return new(CloudError) },
+	"CodeIntelStaleData":             func() any { return new(CodeIntelStaleData) },
+	"CodeIntelLanguage":              func() any { return new(CodeIntelLanguage) },
+	"CodeIntelStatusParams":          func() any { return new(CodeIntelStatusParams) },
+	"CodeIntelStatusResult":          func() any { return new(CodeIntelStatusResult) },
+	"CodeIntelPositionParams":        func() any { return new(CodeIntelPositionParams) },
+	"CodeIntelFileParams":            func() any { return new(CodeIntelFileParams) },
+	"CodeIntelLocation":              func() any { return new(CodeIntelLocation) },
+	"CodeIntelLocationsResult":       func() any { return new(CodeIntelLocationsResult) },
+	"CodeIntelHoverResult":           func() any { return new(CodeIntelHoverResult) },
+	"CodeIntelSymbol":                func() any { return new(CodeIntelSymbol) },
+	"CodeIntelSymbolsResult":         func() any { return new(CodeIntelSymbolsResult) },
+	"CodeIntelState":                 func() any { return new(CodeIntelState) },
+	"CodeIntelQuery":                 func() any { return new(CodeIntelQuery) },
+	"CodeIntelFileQuery":             func() any { return new(CodeIntelFileQuery) },
+	"CodeIntelError":                 func() any { return new(CodeIntelError) },
 	"RoutineFactsParams":             func() any { return new(RoutineFactsParams) },
 	"RoutineReportSection":           func() any { return new(RoutineReportSection) },
 	"RoutineFactsResult":             func() any { return new(RoutineFactsResult) },
+	"ScheduleRunParams":              func() any { return new(ScheduleRunParams) },
+	"ScheduleRunResult":              func() any { return new(ScheduleRunResult) },
+	"InboxScopeListParams":           func() any { return new(InboxScopeListParams) },
+	"InboxScopeSession":              func() any { return new(InboxScopeSession) },
+	"InboxScope":                     func() any { return new(InboxScope) },
+	"InboxScopeListResult":           func() any { return new(InboxScopeListResult) },
+	"InboxScopeChannelsParams":       func() any { return new(InboxScopeChannelsParams) },
+	"InboxScopeChannel":              func() any { return new(InboxScopeChannel) },
+	"InboxScopeChannelsResult":       func() any { return new(InboxScopeChannelsResult) },
+	"MCPToolCallParams":              func() any { return new(MCPToolCallParams) },
+	"MCPToolDoParams":                func() any { return new(MCPToolDoParams) },
+	"MCPToolCallResult":              func() any { return new(MCPToolCallResult) },
+	"MCPToolDescribeResult":          func() any { return new(MCPToolDescribeResult) },
 }
 
 // Call is one call or event of an extension point's protocol (the schemas' x-methods and x-events): who
@@ -10404,6 +11705,9 @@ var Calls = map[string]Call{
 	"assistant.messages":              {Name: "assistant.messages", From: "program", Params: "AssistantMessagesParams", Result: "AssistantMessagesResult"},
 	"assistant.memory":                {Name: "assistant.memory", From: "program", Params: "AssistantMemoryParams", Result: "AssistantMemoryResult"},
 	"assistant.entries.list":          {Name: "assistant.entries.list", From: "program", Params: "AssistantEntriesParams", Result: "AssistantEntriesResult"},
+	"assistant.rulebooks.list":        {Name: "assistant.rulebooks.list", From: "program", Params: "AssistantRulebooksListParams", Result: "AssistantRulebooksListResult"},
+	"assistant.entries.write":         {Name: "assistant.entries.write", From: "program", Params: "AssistantEntriesWriteParams", Result: "AssistantEntriesWriteResult"},
+	"assistant.entries.withdraw":      {Name: "assistant.entries.withdraw", From: "program", Params: "AssistantEntriesWithdrawParams", Result: "AssistantEntriesWithdrawResult"},
 	"assistant.event":                 {Name: "assistant.event", From: "program", Params: "AssistantEventParams", Result: "AssistantEventResult"},
 	"assistant.gate_rules":            {Name: "assistant.gate_rules", From: "hub", Params: "AssistantGateRulesParams", Result: "AssistantGateRulesResult"},
 	"event.assistant.entries.changed": {Name: "event.assistant.entries.changed", From: "hub", Params: "AssistantEntriesChangedEvent", Result: "", Event: true},
@@ -10446,5 +11750,17 @@ var Calls = map[string]Call{
 	"cloud.instance":                  {Name: "cloud.instance", From: "hub", Params: "CloudInstanceParams", Result: "CloudInstance"},
 	"cloud.action":                    {Name: "cloud.action", From: "hub", Params: "CloudActionParams", Result: "CloudActionResult"},
 	"cloud.snapshots":                 {Name: "cloud.snapshots", From: "hub", Params: "CloudSnapshotsParams", Result: "CloudSnapshotList"},
+	"code_intel.status":               {Name: "code_intel.status", From: "hub", Params: "CodeIntelStatusParams", Result: "CodeIntelStatusResult"},
+	"code_intel.definition":           {Name: "code_intel.definition", From: "hub", Params: "CodeIntelPositionParams", Result: "CodeIntelLocationsResult"},
+	"code_intel.implementation":       {Name: "code_intel.implementation", From: "hub", Params: "CodeIntelPositionParams", Result: "CodeIntelLocationsResult"},
+	"code_intel.references":           {Name: "code_intel.references", From: "hub", Params: "CodeIntelPositionParams", Result: "CodeIntelLocationsResult"},
+	"code_intel.hover":                {Name: "code_intel.hover", From: "hub", Params: "CodeIntelPositionParams", Result: "CodeIntelHoverResult"},
+	"code_intel.symbols":              {Name: "code_intel.symbols", From: "hub", Params: "CodeIntelFileParams", Result: "CodeIntelSymbolsResult"},
 	"routine_facts.collect":           {Name: "routine_facts.collect", From: "hub", Params: "RoutineFactsParams", Result: "RoutineFactsResult"},
+	"schedule.run":                    {Name: "schedule.run", From: "hub", Params: "ScheduleRunParams", Result: "ScheduleRunResult"},
+	"inbox_scope.list":                {Name: "inbox_scope.list", From: "hub", Params: "InboxScopeListParams", Result: "InboxScopeListResult"},
+	"inbox_scope.channels":            {Name: "inbox_scope.channels", From: "hub", Params: "InboxScopeChannelsParams", Result: "InboxScopeChannelsResult"},
+	"mcp_tools.call":                  {Name: "mcp_tools.call", From: "hub", Params: "MCPToolCallParams", Result: "MCPToolCallResult"},
+	"mcp_tools.describe":              {Name: "mcp_tools.describe", From: "hub", Params: "MCPToolCallParams", Result: "MCPToolDescribeResult"},
+	"mcp_tools.do":                    {Name: "mcp_tools.do", From: "hub", Params: "MCPToolDoParams", Result: "MCPToolCallResult"},
 }

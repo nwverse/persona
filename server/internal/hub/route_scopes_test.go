@@ -154,15 +154,17 @@ func TestRouteScopes(t *testing.T) {
 	}
 }
 
-func TestCodexTakeoverRequiresFullCredentials(t *testing.T) {
+func TestTakeoverRequiresFullCredentials(t *testing.T) {
 	patterns := routePatterns(t)
-	for _, method := range []string{"GET", "POST"} {
-		pattern := method + " /api/v1/machines/{mid}/codex/{sid}/takeover"
-		if !slices.Contains(patterns, pattern) {
-			t.Fatalf("missing takeover route: %s", pattern)
-		}
-		if scope := extwire.RouteScopes[pattern]; scope != "" {
-			t.Fatalf("an extension token must not authorize takeover: %s has scope %s", pattern, scope)
+	for _, agent := range []string{"codex", "claude"} {
+		for _, method := range []string{"GET", "POST"} {
+			pattern := method + " /api/v1/machines/{mid}/" + agent + "/{sid}/takeover"
+			if !slices.Contains(patterns, pattern) {
+				t.Fatalf("missing takeover route: %s", pattern)
+			}
+			if scope := extwire.RouteScopes[pattern]; scope != "" {
+				t.Fatalf("an extension token must not authorize takeover: %s has scope %s", pattern, scope)
+			}
 		}
 	}
 }
@@ -225,5 +227,24 @@ func TestModelRefreshRequiresFullCredentials(t *testing.T) {
 	}
 	if scope := extwire.RouteScopes[pattern]; scope != "" {
 		t.Fatalf("refresh must not grant extension tokens: %s", scope)
+	}
+}
+
+func TestOutboundToneAdaptRequiresFullCredentials(t *testing.T) {
+	if !slices.Contains(routePatterns(t), assistantwire.RouteOutboundAdaptTone) {
+		t.Fatalf("missing outbound tone adapt route: %s", assistantwire.RouteOutboundAdaptTone)
+	}
+	if scope := extwire.RouteScopes[assistantwire.RouteOutboundAdaptTone]; scope != "" {
+		t.Fatalf("outbound tone adapt must not grant extension tokens: %s", scope)
+	}
+}
+
+func TestApprovalExplanationRequiresFullCredentials(t *testing.T) {
+	pattern := assistantwire.RouteApprovalExplanation
+	if !slices.Contains(routePatterns(t), pattern) {
+		t.Fatalf("missing approval explanation route: %s", pattern)
+	}
+	if scope := extwire.RouteScopes[pattern]; scope != "" || readOnlyAllowedRoutes[pattern] || allowed(principal{Role: roleAnswer}, "POST", "/api/v1/assistant/approvals/example/explanation") {
+		t.Fatalf("approval explanations must require full credentials: %s", pattern)
 	}
 }

@@ -36,6 +36,31 @@ describe("dedupeQueuedOutbox", () => {
     expect(dedupeQueuedOutbox([photoOnly], ["Some unrelated text"]).map((e) => e.id)).toEqual(["img1"]);
     expect(dedupeQueuedOutbox([photoOnly], ["<attached_images>\n/tmp/a.png\n</attached_images>"])).toEqual([]);
   });
+
+  const inboxItemId = "lark:example:42";
+  const prompt = '<persona-context kind="context" title="Lark · Example" url="">Original message</persona-context>\n\nSummarize this.';
+  const queuedHandoff = '<persona-context kind="context" title="Inbox matter · Example" url="">'
+    + `Write back with inbox_suggest and item: "${inboxItemId}".</persona-context>\n` + prompt;
+
+  it("accounts for the hub's Inbox context once per queued handoff", () => {
+    const first = entry({ id: "first", text: prompt, inboxItemId });
+    const second = entry({ ...first, id: "second" });
+
+    expect(dedupeQueuedOutbox([first, second], [queuedHandoff])).toEqual([second]);
+    expect(dedupeQueuedOutbox([first, second], [queuedHandoff, queuedHandoff])).toEqual([]);
+    expect(dedupeQueuedOutbox([first], [])).toEqual([first]);
+  });
+
+  it("preserves previews for a different Inbox item, source context, or send state", () => {
+    const others = [
+      entry({ id: "ordinary", text: prompt }),
+      entry({ id: "other-item", text: prompt, inboxItemId: "lark:example:43" }),
+      entry({ id: "other-source", text: prompt.replace("Original message", "Different message"), inboxItemId }),
+      entry({ id: "failed-handoff", text: prompt, inboxItemId, state: "failed" }),
+    ];
+
+    expect(dedupeQueuedOutbox(others, [queuedHandoff])).toEqual(others);
+  });
 });
 
 describe("OutboxBubbles", () => {

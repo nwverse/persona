@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_todo
+
 package assistant
 
 import (
@@ -9,65 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/proto"
 )
-
-// admissionHub builds a storeless service on two reachable machines: "busy" (over every line) and "idle" (healthy),
-// with a resourceDevs feeding crafted metrics. The admission cache is pinned so tests never depend on a setting read.
-func admissionHub(t *testing.T) (*Service, *fakeHub, *resourceDevs) {
-	t.Helper()
-	f := newFakeHub().withMachine()
-	f.devices = []Device{
-		{ID: "busy", Name: "Busy", Home: "/home/me", Online: true, Reachable: true},
-		{ID: "idle", Name: "Idle", Home: "/home/me", Online: true, Reachable: true},
-	}
-	// The hub fake only answers node RPCs for machines in its session table; fs.stat then confirms any directory,
-	// which is what makes a flexible reroute eligible.
-	f.sessions["busy"], f.sessions["idle"] = nil, nil
-	// The tasks name launcher "work": every machine must offer it for a reroute to be eligible (launcherOn).
-	f.launcherList = []proto.Launcher{{Name: "work"}}
-	s := newStorelessService(t, f)
-	d := &resourceDevs{fleetDevs: newFleetDevs(),
-		machines: map[string]*proto.Machine{}, samples: map[string]*proto.MetricSample{}, versions: map[string]*bool{}}
-	d.add("busy", "Busy")
-	d.add("idle", "Idle")
-	s.devs = d
-	// Pin the code defaults explicitly so every test sees the documented lines, and start from a clean claim book so
-	// tests never inherit another's in-flight reservations.
-	on := true
-	s.admission.cached = &AdmissionSettings{Enabled: &on}
-	s.admission.at = time.Now()
-	s.admission.machineClaims = map[string]int{}
-	s.admission.directionClaims = map[string]int{}
-	return s, f, d
-}
-
-func admissionSample(load float64, memTotal, memUsed, procs int64) *proto.MetricSample {
-	p := int(procs)
-	return &proto.MetricSample{
-		T: time.Now().Unix(), Load: &load,
-		MemTotal: memTotal, MemUsed: memUsed,
-		ClaudeProcs: &p,
-	}
-}
-
-func admissionMachine(cores int) *proto.Machine {
-	return &proto.Machine{System: &proto.System{Cores: cores}}
-}
-
-func admissionPlanTask(machine, policy string) *PlanTask {
-	return &PlanTask{
-		Title: "Ship it", Prompt: "do the work", Machine: machine, Cwd: "/home/me/code/app",
-		MachinePolicy: policy, Launcher: "work", TodoID: "todo-1", Supervisor: "dir-1",
-	}
-}
-
-// healthyIdle gives the idle machine 8 cores, light load, 10 GiB free and two claude processes.
-func healthyIdle(d *resourceDevs) {
-	d.machines["idle"] = admissionMachine(8)
-	// 16 GiB total, 6 GiB used: 10 GiB available.
-	d.samples["idle"] = admissionSample(0.5, 16*1024*1024*1024, 6*1024*1024*1024, 2)
-}
 
 // 1. Memory below the line refuses the start, on either policy.
 func TestAdmissionMemoryDenied(t *testing.T) {
@@ -119,8 +63,8 @@ func TestAdmissionProcsDenied(t *testing.T) {
 	}
 }
 
-// 3. A direction already at its cap is refused even though the machine is healthy.
-func TestAdmissionDirectionFull(t *testing.T) {
+// 3. An explicit cap of 8 keeps a ninth start blocked, so a stored positive direction cap remains in force.
+func TestAdmissionExplicitDirectionCap8DeniesNinth(t *testing.T) {
 	s, f, d := admissionHub(t)
 	healthyIdle(d)
 	d.machines["busy"] = admissionMachine(8)
@@ -129,7 +73,10 @@ func TestAdmissionDirectionFull(t *testing.T) {
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		t.Fatal(err)
 	}
-	// Eight open tasks of dir-1, each with an agent whose session is working a turn: the default cap is 8.
+	eight := 8
+	s.admission.cached = &AdmissionSettings{Enabled: ptrBool(true), DirectionCap: &eight}
+	s.admission.at = time.Now()
+	// Eight open tasks of dir-1, each with an agent whose session is working a turn.
 	s.todos.mu.Lock()
 	for i := 0; i < 8; i++ {
 		id := "dir-task-" + string(rune('a'+i))
@@ -494,26 +441,6 @@ func TestAdmissionAgentStartToolRefuses(t *testing.T) {
 
 func ptrBool(b bool) *bool { return &b }
 
-// admissionMarkWorking puts the sessions into the fleet snapshot the gate reads (fleetPrevious) as working, the same
-// rows a node's session list would carry.
-func admissionMarkWorking(s *Service, machine string, sessionIDs ...string) {
-	rows := make([]proto.Session, 0, len(sessionIDs))
-	for _, id := range sessionIDs {
-		rows = append(rows, proto.Session{SessionID: id, Status: proto.StatusWorking, State: proto.StateWorking})
-	}
-	s.fleetKeepPrevious(machine, rows)
-}
-
-// admissionDirTask builds one open, supervised task of direction with a linked agent.
-func admissionDirTask(id, direction, machine, session string, extra func(*Todo)) *Todo {
-	t := &Todo{ID: id, Supervision: &Supervision{Supervisor: direction},
-		Agents: []TodoAgent{{MachineID: machine, SessionID: session}}}
-	if extra != nil {
-		extra(t)
-	}
-	return t
-}
-
 // The running count only counts agents actually working a turn: linked agents whose sessions are idle, and tasks
 // parked, waiting for the owner or finished and held short of live, occupy no direction slot.
 func TestAdmissionDirectionCountExcludesIdleAgents(t *testing.T) {
@@ -577,7 +504,7 @@ func TestAdmissionDirectionCountExcludesIdleAgents(t *testing.T) {
 }
 
 // The direction cap is taken from direction_cap_by_direction by supervisor conversation id, then by the direction's
-// displayed name; the project map stays as the fallback, and the global default comes last.
+// displayed name; the project map stays as the fallback, and an explicit global line comes last. Zero means no line.
 func TestAdmissionDirectionCapResolution(t *testing.T) {
 	s, _, d := admissionHub(t)
 	healthyIdle(d)
@@ -596,9 +523,9 @@ func TestAdmissionDirectionCapResolution(t *testing.T) {
 	if got := s.directionCap(ctx, "dir-2", "persona", cfg); got != 8 {
 		t.Fatalf("project fallback must apply, got %d", got)
 	}
-	// Neither map names it: the code default.
-	if got := s.directionCap(ctx, "dir-3", "other", cfg); got != admissionDirectionCap {
-		t.Fatalf("code default must apply, got %d", got)
+	// Neither map names it: the core default leaves the direction unlimited.
+	if got := s.directionCap(ctx, "dir-3", "other", cfg); got != 0 {
+		t.Fatalf("the unset direction line must be unlimited, got %d", got)
 	}
 	// A direction name entry resolves through the displayed name of a current leader.
 	s.prefs.cached = &Settings{Main: "main-conv", Leaders: []string{"dir-4"}}
@@ -609,55 +536,98 @@ func TestAdmissionDirectionCapResolution(t *testing.T) {
 	if got := s.directionCap(ctx, "dir-4", "", cfg); got != 3 {
 		t.Fatalf("direction name override must resolve, got %d", got)
 	}
-	// The global DirectionCap still overrides the code default when no map entry matches.
-	four := 4
-	if got := s.directionCap(ctx, "dir-5", "", AdmissionSettings{DirectionCap: &four}); got != 4 {
-		t.Fatalf("global direction_cap must apply, got %d", got)
+	// The global line stays compatible with stored positive values, including 8 and a wider cap of 99.
+	for _, cap := range []int{8, 99} {
+		if got := s.directionCap(ctx, "dir-5", "", AdmissionSettings{DirectionCap: &cap}); got != cap {
+			t.Fatalf("global direction_cap %d must apply, got %d", cap, got)
+		}
+	}
+	zero := 0
+	if got := s.directionCap(ctx, "dir-6", "", AdmissionSettings{DirectionCap: &zero}); got != 0 {
+		t.Fatalf("explicit direction_cap 0 must mean unlimited, got %d", got)
 	}
 }
 
-// With a narrow direction cap of 2, a third working agent of that direction is refused while another direction keeps
-// dispatching up to its own line.
-func TestAdmissionDirectionCapByDirectionDenies(t *testing.T) {
-	s, f, d := admissionHub(t)
+// With no direction line, more than eight starts in one direction all pass the direction gate.
+func TestAdmissionDirectionCapDefaultAllowsMoreThanEight(t *testing.T) {
+	s, _, d := admissionHub(t)
 	healthyIdle(d)
-	d.machines["busy"] = admissionMachine(8)
-	d.samples["busy"] = admissionSample(0.8, 16*1024*1024*1024, 2*1024*1024*1024, 1)
+	d.machines["busy"] = admissionMachine(32)
+	d.samples["busy"] = admissionSample(0.8, 64*1024*1024*1024, 2*1024*1024*1024, 0)
 	ctx := context.Background()
-	if err := s.ensureTodosLoaded(ctx); err != nil {
-		t.Fatal(err)
+	cfg := s.admissionSettings(ctx)
+	lim := s.limitsFor(ctx, "busy", "dir-default", "", cfg)
+	if lim.directionCap != 0 {
+		t.Fatalf("the default direction line must be unlimited, got %d", lim.directionCap)
 	}
-	s.todos.mu.Lock()
-	for _, sid := range []string{"s1", "s2"} {
-		id := "cap-task-" + sid
-		s.todos.todos[id] = admissionDirTask(id, "dir-1", "busy", sid, nil)
+	var releases []func()
+	t.Cleanup(func() {
+		for _, release := range releases {
+			release()
+		}
+	})
+	for i := 0; i < 12; i++ {
+		release, why := s.claimIfAllowed(ctx, "busy", "dir-default", lim)
+		if why != nil {
+			t.Fatalf("start %d must pass the unlimited direction gate: %v", i+1, why)
+		}
+		releases = append(releases, release)
 	}
-	s.todos.mu.Unlock()
-	admissionMarkWorking(s, "busy", "s1", "s2")
-	s.admission.cached = &AdmissionSettings{Enabled: ptrBool(true),
-		DirectionCapByDirection: map[string]int{"dir-1": 2}}
-	s.admission.at = time.Now()
-
-	if _, err := s.admitTaskStart(ctx, admissionPlanTask("busy", machineFixed)); err == nil ||
-		!strings.Contains(err.Error(), admissionText(s, "admission_direction_full", i18n.Args{
-			"running": 2, "limit": 2})) {
-		t.Fatalf("the direction line of 2 must refuse a third working agent, got %v", err)
+	if got := s.directionInFlight(ctx, "dir-default"); got != 12 {
+		t.Fatalf("all 12 direction claims must be held, got %d", got)
 	}
-	if starts := taskStartMachines(f); len(starts) != 0 {
-		t.Fatalf("a refused start reached a node: %v", starts)
-	}
-	// A task of another direction is not counted against dir-1's line.
-	task := admissionPlanTask("busy", machineFixed)
-	task.Supervisor = "dir-2"
-	release, err := s.admitTaskStart(ctx, task)
-	if err != nil {
-		t.Fatalf("another direction must dispatch under its own line: %v", err)
-	}
-	release()
 }
 
-// admissionText renders an admission i18n key (short name) in the test service's language, matching how the gate
-// words errors.
-func admissionText(s *Service, key string, args ...i18n.Args) string {
-	return i18n.T(s.lang(context.Background()), "assistant-tasks."+key, args...)
+// With a direction cap of 2, explicit global or narrowed to the direction, a third working agent of that direction is
+// refused; a narrowed cap leaves another direction dispatching up to its own line.
+func TestAdmissionDirectionCapDeniesThird(t *testing.T) {
+	two := 2
+	for _, tc := range []struct {
+		name     string
+		settings AdmissionSettings
+	}{
+		{"global", AdmissionSettings{Enabled: ptrBool(true), DirectionCap: &two}},
+		{"by direction", AdmissionSettings{Enabled: ptrBool(true), DirectionCapByDirection: map[string]int{"dir-1": 2}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, f, d := admissionHub(t)
+			healthyIdle(d)
+			d.machines["busy"] = admissionMachine(8)
+			d.samples["busy"] = admissionSample(0.8, 16*1024*1024*1024, 2*1024*1024*1024, 1)
+			ctx := context.Background()
+			if err := s.ensureTodosLoaded(ctx); err != nil {
+				t.Fatal(err)
+			}
+			s.todos.mu.Lock()
+			for _, sid := range []string{"s1", "s2"} {
+				id := "cap-task-" + sid
+				s.todos.todos[id] = admissionDirTask(id, "dir-1", "busy", sid, nil)
+			}
+			s.todos.mu.Unlock()
+			admissionMarkWorking(s, "busy", "s1", "s2")
+			settings := tc.settings
+			s.admission.cached = &settings
+			s.admission.at = time.Now()
+
+			if _, err := s.admitTaskStart(ctx, admissionPlanTask("busy", machineFixed)); err == nil ||
+				!strings.Contains(err.Error(), admissionText(s, "admission_direction_full", i18n.Args{
+					"running": 2, "limit": 2})) {
+				t.Fatalf("the %s line of 2 must refuse a third working agent, got %v", tc.name, err)
+			}
+			if starts := taskStartMachines(f); len(starts) != 0 {
+				t.Fatalf("a refused start reached a node: %v", starts)
+			}
+			if tc.settings.DirectionCapByDirection == nil {
+				return
+			}
+			// A task of another direction is not counted against dir-1's line.
+			task := admissionPlanTask("busy", machineFixed)
+			task.Supervisor = "dir-2"
+			release, err := s.admitTaskStart(ctx, task)
+			if err != nil {
+				t.Fatalf("another direction must dispatch under its own line: %v", err)
+			}
+			release()
+		})
+	}
 }

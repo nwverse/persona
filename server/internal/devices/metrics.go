@@ -184,7 +184,9 @@ func (d *Devices) onMetrics(machine string, params json.RawMessage) {
 		return
 	}
 	s := db.MachineSample{Machine: machine, Sample: p.Sample}
-	s.Sample.Cores = nil // the latest sample's only, not stored
+	// Per-core and per-GPU readings are available in the latest sample only.
+	s.Sample.Cores = nil
+	s.Sample.GPUs = nil
 	select {
 	case d.metricWrites <- s: // written by writeMetrics, not on the node's read loop
 	default: // Postgres is far behind
@@ -599,7 +601,7 @@ func (u *usageBook) summary(now time.Time, loc *time.Location) UsageSummary {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	for id, m := range u.machines {
-		mu := MachineUsage{ID: id}
+		mu := MachineUsage{ID: assistantwire.MachineUsageID(id)}
 		if now.Sub(m.at) < 2*time.Minute && m.cpus > 0 {
 			mu.Load = m.load / float64(m.cpus)
 		}

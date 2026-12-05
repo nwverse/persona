@@ -9,6 +9,7 @@ import { columns, parseDiff, type DiffLine } from "../../../lib/files";
 import { cx } from "../../../ui/atoms";
 import { scrollBehavior } from "../../../ui/stream/motion";
 import { diffName } from "../../chat/CommentCard";
+import { FileSelection } from "./FileSelection";
 import { GutterNumber, LineBox, useLinePick } from "./LineComment";
 import { Empty, useWindow } from "./parts";
 import { t } from "../../../i18n";
@@ -100,7 +101,7 @@ export function DiffLines({ diff, truncated, comment }: { diff: string; truncate
             const idx = start + k;
             const lit = (picked && idx >= picked.from && idx <= picked.to) || (focus && idx >= focus.first && idx <= focus.last);
             return (
-              <div key={idx} className={cx("group/row flex", ROW[l.kind], lit && "outline outline-1 -outline-offset-1 outline-accent")} style={{ height: LH }} data-row={idx}>
+              <div key={idx} className={cx("group/row flex", ROW[l.kind], lit && "outline outline-1 -outline-offset-1 outline-accent")} style={{ height: LH }} data-row={idx} data-line={idx + 1}>
                 {l.kind === "hunk" || l.kind === "info" ? (
                   <span className="pl-3 whitespace-pre">{l.text}</span>
                 ) : (
@@ -110,7 +111,7 @@ export function DiffLines({ diff, truncated, comment }: { diff: string; truncate
                     <span className={cx("w-[2ch] shrink-0 text-center select-none", l.kind === "add" ? "text-green" : l.kind === "del" ? "text-red" : "text-ink-3")}>
                       {l.kind === "add" ? "+" : l.kind === "del" ? "−" : ""}
                     </span>
-                    <span className="pr-6 pl-1 whitespace-pre text-ink">{l.text || " "}</span>
+                    <span data-file-code-text className="pr-6 pl-1 whitespace-pre text-ink">{l.text || " "}</span>
                   </>
                 )}
               </div>
@@ -120,6 +121,7 @@ export function DiffLines({ diff, truncated, comment }: { diff: string; truncate
           {truncated && <p className="sticky left-0 px-3 pt-2 font-sans text-[11.5px] text-ink-3">{t("session-files-difflines.truncated")}</p>}
         </div>
       </div>
+      {comment && key && <FileSelection view={scroller} file={comment} diff={{ rows: lines, scope: comment.diff }} />}
       {comment && key && pick.range && (
         <DiffBox
           comment={comment}

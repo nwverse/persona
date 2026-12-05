@@ -3,14 +3,14 @@ import { fileURLToPath } from "node:url";
 import { defineConfig, normalizePath, transformWithEsbuild, type Logger, type Plugin } from "vite";
 import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
-import { brotliCopies, firstScreenBytes, firstScreenOverBudget, firstScreenRoom, fontStartupScript, gzipBytes, IDLE_TIER_BUDGET, idleImports, localeDirs, preloadScript, standalonePages, startupGaps } from "./src/startup-preload";
+import { brotliCopies, firstScreenBytes, firstScreenOverBudget, firstScreenRoom, fontStartupScript, gzipBytes, IDLE_TIER_BUDGET, idleImports, localeDirs, preloadScript, standalonePages, startupGaps, startupSurplus } from "./src/startup-preload";
 import { textScale } from "./src/lib/text-scale";
 import { classicWorkerProblem } from "./src/sw-entry-check";
-import { clientKeys, i18nCatalogs, moduleIds, namespaceModule, startupEntries } from "./i18n-catalogs";
+import { clientKeys, i18nCatalogs, i18nTestCatalogs, moduleIds, namespaceModule, startupEntries } from "./i18n-catalogs";
 import { pageTokensPlugin } from "./page-tokens";
 import { thirdPartyLicenses } from "./third-party-licenses";
 import { compatBootstrap } from "./compat-bootstrap";
-import { testWorkerLimit } from "./test-scheduling";
+import { testCompileCacheEnv, testWorkerLimit } from "./test-scheduling";
 import { CORE_ONLY, coreOnly } from "./core-only";
 import { configDefaults } from "vitest/config";
 
@@ -173,7 +173,7 @@ function startupPreload(): Plugin {
         const page = (roots: string[]) => group(roots.map(find), new Set([...main, ...shared]));
         const files = {
           shared,
-          app: page(["/src/ui/ExtensionThemePicker.tsx", "/src/App.tsx"]),
+          app: page(["/src/ui/extension-theme-provider.tsx", "/src/App.tsx"]),
           // the modules with such pages, which main.tsx reads first, then the page's own code; the core-only lane builds
           // no module, so it has none of their pages
           standalone: Object.fromEntries((CORE_ONLY ? [] : standalonePages()).map(({ base, module }) => [base, { module, files: page(["/src/modules/standalone.ts", `/src/modules/${module}/standalone.tsx`]) }])),
@@ -189,7 +189,13 @@ function startupPreload(): Plugin {
         // a module's own strings load with its code (core/module-host.ts loadModule), before a page of its own draws
         const modules = moduleIds(meta("en"));
         const keys = clientKeys(meta("en")).filter((key) => !namespaceModule(key.slice(0, key.indexOf(".")), modules));
-        const gaps = startupGaps(chunks.filter((c) => first.has(c.fileName)).map((c) => c.code), keys, startupEntries(meta("en")));
+        const firstCode = chunks.filter((c) => first.has(c.fileName)).map((c) => c.code);
+        const gaps = startupGaps(firstCode, keys, startupEntries(meta("en")));
+        // the other way (#23435): entries whose words the first screen carries though none of its code can read them
+        const surplus = startupSurplus(firstCode, keys, startupEntries(meta("en")));
+        if (surplus.length) {
+          logger?.warn(`startup-preload: src/i18n/startup-namespaces.json lists ${surplus.length} entries the first screen's code cannot read (their words could load with the rest): ${surplus.join(", ")}`);
+        }
         if (gaps.length) {
           throw new Error(`startup-preload: the first screen's code names ${gaps.join(", ")}, which the page reads before the rest of the catalog is in: add them to src/i18n/startup-namespaces.json (a key there takes every key that begins with it, a namespace all of it; list a namespace whole only when the first screen reads most of it)`);
         }
@@ -273,7 +279,8 @@ const STANDALONE_CHUNK: ReadonlySet<string> = new Set(CORE_ONLY ? [] : [
 ]);
 
 export default defineConfig({
-  plugins: [coreOnly(), testWorkerLimit(), katexFonts, i18nCatalogs, pageTokensPlugin, react(), tailwindcss(), adminFallback, showcaseImages, startupPreload(), holdLazyImports, classicWorker, buildStamp, thirdPartyLicenses,
+  // Under Vitest the catalogs reach the tests' module runner as files it reads (web/i18n-catalogs.ts, the file form).
+  plugins: [coreOnly(), testWorkerLimit(), katexFonts, environment.VITEST ? i18nTestCatalogs : i18nCatalogs, pageTokensPlugin, react(), tailwindcss(), adminFallback, showcaseImages, startupPreload(), holdLazyImports, classicWorker, buildStamp, thirdPartyLicenses,
     compatBootstrap(fileURLToPath(new URL("./public/compatibility-bootstrap.js", import.meta.url)))],
   // Text size (src/lib/text-scale.ts): font sizes become calc(size * var(--text-scale, 1)), after Tailwind wrote them.
   css: { postcss: { plugins: [textScale()] } },
@@ -297,10 +304,16 @@ export default defineConfig({
   // Node 25+ has its own localStorage, undefined without --localstorage-file, and it hides jsdom's: turn it off.
   // A node_modules that isn't what package-lock.json pins stops the run before any test (scripts/installed-deps.mjs, #4776).
   // The core-only lane (web/core-only.ts, #13932) leaves the modules' own tests out: their code is not in that build.
+  // Each test file's worker reuses the code V8 compiled for jsdom, React and Vitest in earlier ones (src/test-compile-cache.ts).
   test: {
     globalSetup: ["scripts/installed-deps.mjs"],
-    setupFiles: ["src/i18n/test-setup.ts"],
+    setupFiles: ["src/i18n/test-setup.ts", "src/test-compile-cache.ts"],
+    env: testCompileCacheEnv(),
     execArgv: ["--no-experimental-webstorage"],
+    // A late console line (a React act warning from a lazy chunk that settles as the file ends) is forwarded to the
+    // runner over the worker's RPC; if the worker is already closing, Vitest fails the whole run with
+    // EnvironmentTeardownError even though every test passed. Writing straight to the worker's stdio has no RPC to race.
+    disableConsoleIntercept: true,
     exclude: [...configDefaults.exclude, "e2e/ui/**", ...(CORE_ONLY ? ["src/modules/**"] : [])],
   },
   build: {

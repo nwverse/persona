@@ -7,6 +7,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
@@ -58,12 +59,20 @@ func (p weeklyReviewPort) CancelMeeting(ctx context.Context, id wireids.TodoID) 
 	return nil
 }
 
-// Push is the assistant's own push (pushResult) with the page it opens; the owner's settings decide where it rings.
-func (p weeklyReviewPort) Push(ctx context.Context, title, body, link string) error {
-	if !assistantwire.PushLinkOK(link) {
-		return errors.New("weekly review push: not an app path: " + link)
+// Push is the assistant's own push (pushResult) with the page it opens: P1 with Alert, else P2 (quiet); the owner's
+// settings decide where it rings. Its related key is the module's Key, so one news is pushed once.
+func (p weeklyReviewPort) Push(ctx context.Context, n modapi.WeeklyReviewPush) error {
+	if !assistantwire.PushLinkOK(n.Link) {
+		return errors.New("weekly review push: not an app path: " + n.Link)
 	}
-	_, err := p.s.pushResult(withCard(ctx, cardWeeklyReview), Notification{Subtitle: "Persona", Title: title, Body: body, Level: assistantwire.LevelP2,
-		RelatedKey: "weekly-review:" + link, Link: link})
+	if n.Key == "" {
+		return errors.New("weekly review push: no key")
+	}
+	level := assistantwire.LevelP2
+	if n.Alert {
+		level = assistantwire.LevelP1
+	}
+	_, err := p.s.pushResult(withCard(ctx, cardWeeklyReview), Notification{Subtitle: "Persona", Title: n.Title, Body: n.Body, Level: level,
+		RelatedKey: "weekly-review:" + n.Key, Link: n.Link})
 	return err
 }

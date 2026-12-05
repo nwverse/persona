@@ -1,7 +1,6 @@
 package voice
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"crypto/tls"
@@ -220,28 +219,40 @@ func sshDialer(target string) func(ctx context.Context, network, addr string) (n
 		// (for TLS the server only talks after the client, so the dial cannot wait for a first byte).
 		cmd := exec.Command("ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15",
 			"-W", addr, target)
-		in, err := cmd.StdinPipe()
+		cmd.SysProcAttr = osproc.SessionGroupAttr()
+		cmd.WaitDelay = time.Second
+		inR, inW, err := os.Pipe()
 		if err != nil {
 			return nil, err
 		}
-		out, err := cmd.StdoutPipe()
+		outR, outW, err := os.Pipe()
 		if err != nil {
+			_ = inR.Close()
+			_ = inW.Close()
 			return nil, err
 		}
 		stderr := &tailBuffer{}
+		cmd.Stdin = inR
+		cmd.Stdout = outW
 		cmd.Stderr = stderr
 		if err := cmd.Start(); err != nil {
+			_ = inR.Close()
+			_ = inW.Close()
+			_ = outR.Close()
+			_ = outW.Close()
 			return nil, fmt.Errorf("ssh %s: %w", target, err)
 		}
-		return &cmdConn{cmd: cmd, in: in, out: bufio.NewReader(out), stderr: stderr, addr: addr}, nil
+		_ = inR.Close()
+		_ = outW.Close()
+		return &cmdConn{cmd: cmd, in: inW, out: outR, stderr: stderr, addr: addr}, nil
 	}
 }
 
 // cmdConn is a net.Conn over a command's stdin and stdout.
 type cmdConn struct {
 	cmd    *exec.Cmd
-	in     io.WriteCloser
-	out    *bufio.Reader
+	in     *os.File
+	out    *os.File
 	stderr *tailBuffer
 	addr   string
 	once   sync.Once
@@ -262,19 +273,42 @@ func (c *cmdConn) Write(b []byte) (int, error) { return c.in.Write(b) }
 func (c *cmdConn) Close() error {
 	c.once.Do(func() {
 		_ = c.in.Close()
+		_ = c.out.Close()
 		if c.cmd.Process != nil {
-			_ = c.cmd.Process.Kill()
+			pid := c.cmd.Process.Pid
+			if osproc.StopGroup(pid, true) != nil {
+				_ = c.cmd.Process.Kill()
+			}
+			_ = c.cmd.Wait()
+			if runtime.GOOS != "windows" {
+				osproc.SweepGroup(pid, 200*time.Millisecond)
+			}
 		}
-		_ = c.cmd.Wait()
 	})
 	return nil
 }
 
-func (c *cmdConn) LocalAddr() net.Addr              { return sshAddr("ssh") }
-func (c *cmdConn) RemoteAddr() net.Addr             { return sshAddr(c.addr) }
-func (c *cmdConn) SetDeadline(time.Time) error      { return nil }
-func (c *cmdConn) SetReadDeadline(time.Time) error  { return nil }
-func (c *cmdConn) SetWriteDeadline(time.Time) error { return nil }
+func (c *cmdConn) LocalAddr() net.Addr  { return sshAddr("ssh") }
+func (c *cmdConn) RemoteAddr() net.Addr { return sshAddr(c.addr) }
+
+func (c *cmdConn) SetDeadline(t time.Time) error {
+	return errors.Join(c.SetReadDeadline(t), c.SetWriteDeadline(t))
+}
+
+func (c *cmdConn) SetReadDeadline(t time.Time) error {
+	return pipeDeadlineErr(c.out.SetReadDeadline(t))
+}
+
+func (c *cmdConn) SetWriteDeadline(t time.Time) error {
+	return pipeDeadlineErr(c.in.SetWriteDeadline(t))
+}
+
+func pipeDeadlineErr(err error) error {
+	if errors.Is(err, os.ErrNoDeadline) {
+		return nil
+	}
+	return err
+}
 
 type sshAddr string
 

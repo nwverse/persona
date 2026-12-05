@@ -19,10 +19,11 @@ export class GrokAcp extends EventEmitter {
     this.child = child
     this.generation++
     const lines = createInterface({ input: child.stdout, crlfDelay: Infinity })
+    this.lines = lines
     lines.on('line', (line) => {
       let msg
       try { msg = JSON.parse(line) } catch { return }
-      if (child !== this.child) return
+      if (!msg || typeof msg !== 'object' || Array.isArray(msg) || child !== this.child) return
       if (msg.method) {
         if (msg.id === undefined) this.emit('notification', msg.method, msg.params)
         else void this.answer(child, msg)
@@ -43,8 +44,9 @@ export class GrokAcp extends EventEmitter {
     this.starting = this.raw('initialize', {
       protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: 'persona', version: '0.1.0' },
     }, 30_000).then((value) => {
+      if (this.stopped || this.child !== child) throw new Error('Grok runtime is stopped')
       this.initialized = value
-      if (!value.agentCapabilities?._meta?.['x.ai/hooks']?.blockingEvents?.includes('pre_tool_use')) {
+      if (!value?.agentCapabilities?._meta?.['x.ai/hooks']?.blockingEvents?.includes('pre_tool_use')) {
         throw new Error('This Grok version does not support the tool hooks required by Persona')
       }
       return value
@@ -56,9 +58,16 @@ export class GrokAcp extends EventEmitter {
     if (this.child !== child) return
     this.child = null
     this.starting = null
+    this.lines?.close()
+    this.lines = null
     for (const pending of this.pending.values()) { clearTimeout(pending.timer); pending.reject(error) }
     this.pending.clear()
     this.emit('gone', error)
+  }
+
+  _stdinWritable(child) {
+    const stdin = child?.stdin
+    return Boolean(stdin && !stdin.destroyed && !stdin.writableEnded && stdin.writable)
   }
 
   async answer(child, msg) {
@@ -69,38 +78,88 @@ export class GrokAcp extends EventEmitter {
     } catch (error) {
       response = { error: { code: -32000, message: error.message } }
     }
-    if (this.child === child && child.stdin.writable) child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, ...response })}\n`)
+    if (this.child !== child || !this._stdinWritable(child)) return
+    let payload
+    try {
+      payload = `${JSON.stringify({ jsonrpc: '2.0', id: msg.id, ...response })}\n`
+    } catch (error) {
+      payload = `${JSON.stringify({ jsonrpc: '2.0', id: msg.id, error: { code: -32000, message: error?.message ?? 'Grok ACP response could not be serialized' } })}\n`
+    }
+    try {
+      child.stdin.write(payload)
+    } catch (error) {
+      this.log(`Grok ACP answer write failed: ${error?.message ?? error}`)
+      this.lost(child, error)
+      try { child.kill('SIGTERM') } catch {}
+    }
   }
 
   raw(method, params, timeout = 30_000) {
-    if (!this.child?.stdin.writable) return Promise.reject(new Error('Grok is not connected'))
+    if (!this._stdinWritable(this.child)) return Promise.reject(new Error('Grok is not connected'))
     const id = ++this.nextId
+    let payload
+    try {
+      payload = `${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`
+    } catch (error) {
+      return Promise.reject(error)
+    }
     return new Promise((resolve, reject) => {
       const timer = timeout ? setTimeout(() => {
         this.pending.delete(id)
         reject(new Error(`Grok ${method} timed out`))
       }, timeout) : null
+      timer?.unref?.()
       this.pending.set(id, { resolve, reject, timer })
-      this.child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`)
+      try {
+        this.child.stdin.write(payload)
+      } catch (error) {
+        clearTimeout(timer)
+        this.pending.delete(id)
+        reject(error)
+      }
     })
   }
 
   async call(method, params, timeout) { await this.ready(); return this.raw(method, params, timeout) }
 
   notify(method, params) {
-    if (this.child?.stdin.writable) this.child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method, params })}\n`)
+    const child = this.child
+    if (!this._stdinWritable(child)) return false
+    let payload
+    try {
+      payload = `${JSON.stringify({ jsonrpc: '2.0', method, params })}\n`
+    } catch (error) {
+      this.log(`Grok ACP notify serialization failed: ${error?.message ?? error}`)
+      return false
+    }
+    try {
+      child.stdin.write(payload)
+      return true
+    } catch (error) {
+      this.log(`Grok ACP notify write failed: ${error?.message ?? error}`)
+      this.lost(child, error)
+      try { child.kill('SIGTERM') } catch {}
+      return false
+    }
   }
 
-  async stop() {
+  stop() {
     this.stopped = true
-    const child = this.child
-    if (!child) return
-    this.lost(child, new Error('Grok runtime stopped'))
-    if (!child.pid || child.exitCode !== null || child.signalCode) return
-    await new Promise((resolve) => {
-      const timer = setTimeout(() => child.kill('SIGKILL'), 3000)
-      child.once('exit', () => { clearTimeout(timer); resolve() })
-      child.kill('SIGTERM')
-    })
+    return this.stopping ??= (async () => {
+      const child = this.child
+      if (!child) return
+      this.lost(child, new Error('Grok runtime stopped'))
+      if (!child.pid || child.exitCode !== null || child.signalCode) return
+      await new Promise((resolve) => {
+        const done = () => { clearTimeout(timer); resolve() }
+        const timer = setTimeout(() => {
+          if (child.exitCode !== null || child.signalCode) { done(); return }
+          try { if (!child.kill('SIGKILL')) done() } catch { done() }
+        }, 3000)
+        timer.unref?.()
+        child.once('exit', done)
+        try { if (!child.kill('SIGTERM')) done() } catch { done() }
+      })
+    })()
   }
 }

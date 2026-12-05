@@ -109,22 +109,22 @@ export struct BrowserLogin {
   }
 
   @Builder heading(label: string) {
-    Text(label).fontSize(Tokens.markdownHeading3).fontWeight(FontWeight.Bold).fontColor(Colors.ink)
+    Text(label).fontSize(Tokens.markdownHeading3).minFontScale(Tokens.typeMinScaleFor(Tokens.markdownHeading3)).maxFontScale(Tokens.interfaceScaleFor(Tokens.markdownHeading3)).fontWeight(FontWeight.Bold).fontColor(Colors.ink)
       .textAlign(TextAlign.Center).width('100%').accessibilityRole(AccessibilityRoleType.TITLE_BAR).id('browser.login.heading')
   }
 
   @Builder note(label: string) {
-    Text(label).fontSize(Tokens.body).fontColor(Colors.secondary).textAlign(TextAlign.Center).width('100%')
+    Text(label).fontSize(Tokens.body).minFontScale(Tokens.typeMinScaleFor(Tokens.body)).maxFontScale(Tokens.interfaceScaleFor(Tokens.body)).fontColor(Colors.secondary).textAlign(TextAlign.Center).width('100%')
   }
 
   @Builder browserRow(result: BrowserLoginResult) {
     Row({ space: Tokens.inset }) {
       DeviceMark({ family: browserIdentity(result.name).family, fallback: $r('sys.symbol.compass'), tint: Colors.link, markSize: Tokens.markdownHeading1 })
       Column({ space: Tokens.fine }) {
-        Text(browserIdentity(result.name).title || tr('device_kind_browser')).fontSize(Tokens.body)
+        Text(browserIdentity(result.name).title || tr('device_kind_browser')).fontSize(Tokens.body).minFontScale(Tokens.typeMinScaleFor(Tokens.body)).maxFontScale(Tokens.interfaceScaleFor(Tokens.body))
           .fontColor(Colors.ink).fontWeight(FontWeight.Medium).id('browser.login.name')
         Text([platformName(browserIdentity(result.name).system), this.provenance(result)].filter((s: string) => !!s).join(' · '))
-          .fontSize(Tokens.meta).fontColor(Colors.secondary)
+          .fontSize(Tokens.meta).minFontScale(Tokens.typeMinScaleFor(Tokens.meta)).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta)).fontColor(Colors.secondary)
       }.layoutWeight(1).alignItems(HorizontalAlign.Start)
     }.width('100%').padding(Tokens.page).backgroundColor(Colors.control).borderRadius(Tokens.card).accessibilityGroup(true)
   }
@@ -140,21 +140,21 @@ export struct BrowserLogin {
         this.note(tr(result.network === 'internet' ? 'browser_qr_remote_access' : 'browser_qr_access'))
       } else if (result.phase === 'number') {
         this.heading(tr('browser_qr_enter'))
-        Text(result.number).fontSize(Tokens.signInNumber).fontFamily('monospace').fontWeight(FontWeight.Bold)
+        Text(result.number).fontSize(Tokens.signInNumber).minFontScale(Tokens.typeMinScaleFor(Tokens.signInNumber)).maxFontScale(Tokens.interfaceScaleFor(Tokens.signInNumber)).fontFamily('monospace').fontWeight(FontWeight.Bold)
           .fontColor(Colors.ink).maxLines(1).accessibilityText(result.number.split('').join(' ')).id('browser.login.number')
         this.note(tr('browser_qr_number'))
         Row({ space: Tokens.gap }) {
           LoadingProgress().width(Tokens.meta).height(Tokens.meta).color(Colors.secondary).accessibilityLevel('no')
-          Text(tr('browser_qr_waiting')).fontSize(Tokens.meta).fontColor(Colors.secondary)
+          Text(tr('browser_qr_waiting')).fontSize(Tokens.meta).minFontScale(Tokens.typeMinScaleFor(Tokens.meta)).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta)).fontColor(Colors.secondary)
         }
       } else {
         SymbolGlyph(result.phase === 'success' ? $r('sys.symbol.checkmark_circle') : result.phase === 'denied' ? $r('sys.symbol.xmark') :
           result.phase === 'expired' ? $r('sys.symbol.clock') : $r('sys.symbol.exclamationmark_circle'))
-          .fontSize(Tokens.avatarChoice).fontColor([result.phase === 'success' ? Colors.positive :
+          .fontSize(String(Tokens.avatarChoice) + 'vp').fontColor([result.phase === 'success' ? Colors.positive :
             result.phase === 'voided' || result.phase === 'failed' ? Colors.danger : Colors.secondary]).accessibilityLevel('no')
         this.heading(tr('browser_qr_' + result.phase))
         if (result.phase === 'success') {
-          Text(result.name || tr('device_kind_browser')).fontSize(Tokens.body).fontColor(Colors.ink).textAlign(TextAlign.Center)
+          Text(result.name || tr('device_kind_browser')).fontSize(Tokens.body).minFontScale(Tokens.typeMinScaleFor(Tokens.body)).maxFontScale(Tokens.interfaceScaleFor(Tokens.body)).fontColor(Colors.ink).textAlign(TextAlign.Center)
           this.note(tr('browser_qr_manage'))
         } else if (result.phase !== 'denied') {
           this.note(tr(result.phase === 'invalid' ? 'browser_qr_scan_web' : result.phase === 'other_hub' ? 'browser_qr_switch' : 'browser_qr_refresh'))
@@ -199,7 +199,7 @@ export struct BrowserLogin {
     Button({ type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL }) {
       Row({ space: Tokens.inset }) {
         SymbolGlyph($r('sys.symbol.qrcode')).fontSize(Tokens.symbolFont).fontColor([Colors.link])
-        Text(tr('browser_qr_scan')).fontSize(Tokens.body).fontColor(Colors.link).layoutWeight(1)
+        Text(tr('browser_qr_scan')).fontSize(Tokens.body).minFontScale(Tokens.typeMinScaleFor(Tokens.body)).maxFontScale(Tokens.interfaceScaleFor(Tokens.body)).fontColor(Colors.link).layoutWeight(1)
       }.width('100%').constraintSize({ minHeight: Tokens.touch })
     }.width('100%').padding({ left: Tokens.page, right: Tokens.page }).backgroundColor(Colors.canvas)
       .borderRadius(Tokens.card).enabled(this.model.connected && !this.scanning && !this.sheetOpen)

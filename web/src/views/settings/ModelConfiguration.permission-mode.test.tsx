@@ -36,6 +36,7 @@ let lark: ModelPurpose;
 let inbox: ModelPurpose;
 let triage: ModelPurpose;
 let extraPurposes: ModelPurpose[] = [];
+let twinEnabled: boolean;
 let writes: { path: string; body: Record<string, unknown> }[] = [];
 let host: HTMLDivElement;
 let root: Root;
@@ -80,6 +81,7 @@ function makeTriage(): ModelPurpose {
 
 async function hub(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
   const path = String(input).split("?")[0];
+  if (path === "/api/v1/settings/inbox-twin") return json({ enabled: twinEnabled, writable: true });
   if (path === "/api/v1/model-profiles") return json({ error: "not found" }, 404);
   if (path === "/api/v1/execution/catalog") return json({ runtimes: [], channels: [], machines: [] });
   if (path === "/api/v1/model-config") return json({ purposes: [agents, lark, inbox, triage, ...extraPurposes], providers: PROVIDERS });
@@ -135,13 +137,19 @@ const modelPicker = () => dialog().querySelector<HTMLButtonElement>("button[aria
 const effortSelect = () => [...dialog().querySelectorAll("select")]
   .find((el) => el.closest("label")?.querySelector("span")?.textContent === t("settings-modelconfiguration.effort"))!;
 
-async function render(initialOpen: string | null = null) {
+/** The fine-grained uses are a fold (Advanced overrides) whose rows mount when it opens: render() opens it. */
+async function openOverrides() {
+  const header = document.querySelector<HTMLButtonElement>('[data-testid="model-config-advanced-overrides"] > button[aria-expanded="false"]');
+  if (header) await act(async () => header.click());
+}
+async function render(initialOpen: string | null = null, overrides = true) {
   function Harness() {
     const [open, onOpen] = useState<string | null>(initialOpen);
     return <ModelConfiguration open={open} onOpen={onOpen} onProviders={() => {}} />;
   }
   await act(async () => root.render(<Harness />));
   await flush();
+  if (overrides) await openOverrides();
 }
 
 async function openPurpose(id: string) {
@@ -184,12 +192,31 @@ beforeEach(async () => {
   inbox = makeInbox();
   triage = makeTriage();
   extraPurposes = [];
+  twinEnabled = true;
   writes = [];
   vi.mocked(toast).mockClear();
   vi.stubGlobal("fetch", vi.fn(hub));
   host = document.createElement("div");
   document.body.append(host);
   root = createRoot(host);
+});
+
+it.each([false, true])("shows the switch link in the AI twin model and permission editors when enabled=%s", async (enabled) => {
+  twinEnabled = enabled;
+  await render("inbox.agent");
+  await act(async () => vi.dynamicImportSettled());
+  await flush();
+  const link = () => dialog().querySelector<HTMLAnchorElement>('a[href$="#inbox-twin"]');
+  const check = () => {
+    if (enabled) expect(link()).toBeNull();
+    else expect(link()?.getAttribute("href")).toContain("?tab=persona&manager=assistant#inbox-twin");
+  };
+  check();
+  expect(providerSelect().disabled).toBe(false);
+  await act(async () => button("Cancel", dialog()).click());
+  await openSafety("inbox.agent");
+  check();
+  expect(permSelect()?.disabled).toBe(false);
 });
 
 afterEach(async () => {
@@ -389,9 +416,9 @@ describe("Safety & approvals permission mode", () => {
 
 describe("Advanced overrides", () => {
   it("does not expand when a deep link opens one of the three primary roles", async () => {
-    await render("agent.new");
+    await render("agent.new", false);
     expect(dialog()).not.toBeNull();
-    expect(host.querySelector<HTMLDetailsElement>('[data-testid="model-config-advanced-overrides"]')!.open).toBe(false);
+    expect(host.querySelector('[data-testid="model-config-advanced-overrides"] > button')!.getAttribute("aria-expanded")).toBe("false");
   });
 
   it("folds 24 fine-grained uses, counts custom choices, and preserves the full saved binding while closed", async () => {
@@ -410,9 +437,15 @@ describe("Advanced overrides", () => {
         provider_ids: ["launcher.claude", "launcher.codex"],
       };
     });
-    await render();
-    const advanced = host.querySelector<HTMLDetailsElement>('[data-testid="model-config-advanced-overrides"]')!;
-    expect(advanced.open).toBe(false);
+    await render(null, false);
+    const advanced = host.querySelector<HTMLElement>('[data-testid="model-config-advanced-overrides"]')!;
+    const header = advanced.querySelector<HTMLButtonElement>(":scope > button[aria-expanded]")!;
+    expect(header.getAttribute("aria-expanded")).toBe("false");
+    // folded, its rows stay mounted but inert
+    expect(advanced.querySelector("[data-model-purpose]")?.closest("[inert]")).not.toBeNull();
+    expect(host.querySelector('[data-testid="advanced-configured-count"]')?.textContent).toBe(t("settings-modelconfiguration.advanced_configured", { count: 4 }));
+    await act(async () => header.click());
+    await flush();
     expect(advanced.querySelectorAll("[data-model-purpose]")).toHaveLength(28); // the four catalog rows and 24 added uses
     expect(advanced.querySelector('[data-model-purpose="kb.dedupe"]')).not.toBeNull();
     expect(advanced.querySelector('[data-model-purpose="todo.title"]')).not.toBeNull();
@@ -420,21 +453,16 @@ describe("Advanced overrides", () => {
     expect(host.querySelector('[data-testid="advanced-configured-count"]')?.textContent).toBe(t("settings-modelconfiguration.advanced_configured", { count: 4 }));
     expect(host.querySelectorAll("[data-primary-purpose]")).toHaveLength(2); // Coding and Background lightweight in this catalog
 
-    await act(async () => advanced.querySelector<HTMLElement>("summary")!.click());
-    await flush();
-    expect(advanced.open).toBe(true);
+    expect(header.getAttribute("aria-expanded")).toBe("true");
     for (const p of extraPurposes) {
       expect(advanced.querySelector<HTMLButtonElement>(`[data-model-purpose="${p.id}"] button`)?.disabled).toBe(false);
     }
 
     await openPurpose("kb.dedupe");
     expect(dialog().querySelector("[data-permission-mode-select]")).toBeNull();
-    await act(async () => {
-      advanced.open = false;
-      advanced.dispatchEvent(new Event("toggle"));
-    });
+    await act(async () => header.click());
     await flush();
-    expect(advanced.open).toBe(false);
+    expect(header.getAttribute("aria-expanded")).toBe("false");
     await act(async () => button(t("common.save"), dialog()).click());
     await flush();
     expect(writes[0]).toEqual({
@@ -561,5 +589,205 @@ describe("Model configuration model and effort", () => {
     await pickModel("Gemini 4 Flash");
     expect(effortSelect().disabled).toBe(true);
     expect(dialog().textContent).toContain(t("settings-modelconfiguration.api_effort_unsupported"));
+  });
+
+  it("renders global default permission control, hides meeting.room, and displays effective_permission provenance and warnings", async () => {
+    let globalDefault = "";
+    const roomPurpose: ModelPurpose = {
+      id: "meeting.room", name: "In-meeting conversation", group: "Main chat", kind: "launcher", launch: "headless",
+      parent: "assistant", category_id: "assistant", override: {}, effective: { provider: "launcher.claude" },
+      revision: 1, fields: ["provider", "model", "effort"], provider_ids: ["launcher.claude"],
+    };
+    const mainChatBroken: ModelPurpose = {
+      id: "assistant.main", name: "Main chat", group: "Main chat", kind: "launcher", launch: "headless",
+      parent: "assistant", category_id: "assistant", override: { provider: "launcher.codex" }, effective: { provider: "launcher.codex" },
+      effective_permission: {
+        mode: "bypassPermissions",
+        source_kind: "implicit_fallback",
+        source_label: "Implicit fallback (no Global default set)",
+        parent_broken: true,
+        broken_parent_id: "assistant",
+        broken_parent_name: "New Persona chats",
+        implicit_bypass: true,
+      },
+      revision: 2, fields: ["provider", "model", "effort", "permission_mode"], provider_ids: ["launcher.claude", "launcher.codex"],
+    };
+    extraPurposes = [roomPurpose, mainChatBroken];
+    const assistantCalls: Record<string, unknown>[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = String(input).split("?")[0];
+      if (path === "/api/v1/assistant" && init?.method === "PUT") {
+        const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+        assistantCalls.push(body);
+        globalDefault = String(body.default_permission_mode ?? "");
+        mainChatBroken.effective_permission = {
+          mode: globalDefault,
+          source_kind: "global_default",
+          source_label: "Global default permission",
+          parent_broken: true,
+          broken_parent_id: "assistant",
+          broken_parent_name: "New Persona chats",
+          implicit_bypass: false,
+        };
+        return json({ manager: "assistant", default_permission_mode: globalDefault });
+      }
+      if (path === "/api/v1/model-config") {
+        return json({ purposes: [agents, lark, inbox, triage, ...extraPurposes], providers: PROVIDERS, default_permission_mode: globalDefault });
+      }
+      return hub(input, init);
+    }));
+    await render();
+
+    expect(host.querySelector('[data-safety-purpose="meeting.room"]')).toBeNull();
+    expect(host.querySelector('[data-testid="safety-global-default-warning"]')).not.toBeNull();
+    expect(host.querySelector('[data-safety-purpose="agent.new"]')?.textContent).toContain(t("settings-modelconfiguration.overview_coding"));
+    const mainRow = host.querySelector('[data-safety-purpose="assistant.main"]')!;
+    expect(mainRow.querySelector('[data-safety-source]')?.textContent).toContain("Implicit fallback");
+    expect(mainRow.querySelector('[data-safety-parent-broken]')?.textContent).toContain("New Persona chats");
+    expect(mainRow.querySelector('[data-safety-current-mode]')?.className).toContain("text-red");
+
+    const globalSelect = host.querySelector<HTMLSelectElement>('[data-testid="safety-global-default-select"]')!;
+    await selectValue(globalSelect, "acceptEdits");
+    expect(assistantCalls).toEqual([{ default_permission_mode: "acceptEdits" }]);
+    expect(host.querySelector('[data-testid="safety-global-default-warning"]')).toBeNull();
+    expect(host.querySelector('[data-safety-purpose="assistant.main"] [data-safety-source]')?.textContent).toBe("Global default permission");
+  });
+
+  it("warns about fallback implicit bypass and broken parent before saving when switching an explicit child back to default", async () => {
+    const assistantParent: ModelPurpose = {
+      id: "assistant", name: "New Persona chats", group: "Main chat", kind: "launcher", launch: "headless",
+      category_id: "assistant",
+      override: { provider: "launcher.claude", permission_mode: "plan" },
+      effective: { provider: "launcher.claude", permission_mode: "plan" },
+      revision: 1, fields: ["provider", "model", "effort", "permission_mode"], provider_ids: ["launcher.claude"],
+    };
+    const mainPinnedCrossProvider: ModelPurpose = {
+      id: "assistant.main", name: "Main chat", group: "Main chat", kind: "launcher", launch: "headless",
+      parent: "assistant", category_id: "assistant",
+      override: { provider: "launcher.codex", permission_mode: "default" },
+      effective: { provider: "launcher.codex", permission_mode: "default" },
+      effective_permission: {
+        mode: "default",
+        source_kind: "explicit",
+        source_label: "Set specifically for Main chat",
+        parent_broken: true,
+        broken_parent_id: "assistant",
+        broken_parent_name: "New Persona chats",
+        fallback_mode: "bypassPermissions",
+        fallback_source_kind: "implicit_fallback",
+        fallback_source_label: "Implicit fallback (no Global default set)",
+        fallback_implicit_bypass: true,
+      },
+      revision: 3, fields: ["provider", "model", "effort", "permission_mode"], provider_ids: ["launcher.claude", "launcher.codex"],
+    };
+    extraPurposes = [assistantParent, mainPinnedCrossProvider];
+    await render();
+
+    // Pinned child's list row does not display the parent-broken notice until it unpins.
+    const mainRow = host.querySelector('[data-safety-purpose="assistant.main"]')!;
+    expect(mainRow.querySelector('[data-safety-parent-broken]')).toBeNull();
+
+    await openSafety("assistant.main");
+    expect(dialog().textContent).not.toContain(BYPASS_WARNING);
+    expect(dialog().querySelector('[data-safety-editor-parent-broken]')).toBeNull();
+
+    const select = permSelect()!;
+    expect(select.options[0].textContent).toContain(modeTitle("bypassPermissions"));
+    expect(select.options[0].textContent).toContain("Implicit fallback");
+
+    await selectValue(select, "");
+    expect(dialog().textContent).toContain(BYPASS_WARNING);
+    expect(dialog().querySelector('[data-safety-editor-parent-broken]')?.textContent).toContain("New Persona chats");
+  });
+
+  it("surfaces unconfirmed error and suppresses saved toast when PUT /assistant mismatches manager or mode", async () => {
+    extraPurposes = [
+      {
+        id: "assistant", name: "New Persona chats", group: "Main chat", kind: "launcher", launch: "headless",
+        category_id: "assistant", override: { provider: "launcher.claude" }, effective: { provider: "launcher.claude" },
+        revision: 1, fields: ["provider", "model", "effort", "permission_mode"], provider_ids: ["launcher.claude"],
+      },
+    ];
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = String(input).split("?")[0];
+      if (path === "/api/v1/assistant" && init?.method === "PUT") {
+        return json({ manager: "assistant", default_permission_mode: "plan" });
+      }
+      if (path === "/api/v1/model-config") {
+        return json({ purposes: [agents, lark, inbox, triage, ...extraPurposes], providers: PROVIDERS, default_permission_mode: "" });
+      }
+      return hub(input, init);
+    }));
+    await render();
+
+    const globalSelect = host.querySelector<HTMLSelectElement>('[data-testid="safety-global-default-select"]')!;
+    await selectValue(globalSelect, "acceptEdits");
+    expect(vi.mocked(toast)).not.toHaveBeenCalledWith(t("settings-modelconfiguration.global_default_saved"), "ok");
+    expect(host.querySelector('[data-testid="safety-approvals"] [role="alert"]')?.textContent).toContain(t("settings-assistantsettings.default_permissions_unconfirmed"));
+  });
+
+  it("ignores double-clicked Undo on pinned reset so only one restore PATCH is sent", async () => {
+    const assistantDefault: ModelPurpose = {
+      id: "assistant", name: "Conversation defaults", group: "Main chat", kind: "launcher", launch: "headless",
+      category_id: "assistant", override: { provider: "launcher.claude" }, effective: { provider: "launcher.claude" },
+      revision: 1, fields: ["provider", "model", "effort", "permission_mode"], provider_ids: ["launcher.claude"],
+    };
+    const mainPinned: ModelPurpose = {
+      id: "assistant.main", name: "Main chat", group: "Main chat", kind: "launcher", launch: "headless",
+      parent: "assistant", category_id: "assistant",
+      override: { provider: "launcher.codex" }, effective: { provider: "launcher.codex" },
+      revision: 2, fields: ["provider", "model", "effort", "permission_mode"], provider_ids: ["launcher.claude", "launcher.codex"],
+    };
+    extraPurposes = [assistantDefault, mainPinned];
+    await render();
+
+    const resetBtn = host.querySelector<HTMLButtonElement>('[data-testid="reset-pinned-assistant.main"]')!;
+    await act(async () => resetBtn.click());
+    await flush();
+    expect(writes).toHaveLength(1);
+
+    const undoAction = vi.mocked(toast).mock.calls.at(-1)?.[2] as { label: string; run: () => void } | undefined;
+    expect(undoAction?.label).toBe(t("settings-modelconfiguration.undo"));
+    await act(async () => {
+      undoAction!.run();
+      undoAction!.run();
+    });
+    await flush();
+    expect(writes).toHaveLength(2);
+    expect(writes[1].body).toMatchObject({ provider: "launcher.codex" });
+  });
+
+  it("places Everyday models before Model profiles and includes active scheme name on follow buttons", async () => {
+    const assistantDefault: ModelPurpose = {
+      id: "assistant", name: "Conversation defaults", group: "Main chat", kind: "launcher", launch: "headless",
+      category_id: "assistant", override: { provider: "launcher.claude" }, effective: { provider: "launcher.claude" },
+      revision: 1, fields: ["provider", "model", "effort", "permission_mode"], provider_ids: ["launcher.claude"],
+    };
+    const mainPinned: ModelPurpose = {
+      id: "assistant.main", name: "Main chat", group: "Main chat", kind: "launcher", launch: "headless",
+      parent: "assistant", category_id: "assistant",
+      override: { provider: "launcher.codex" }, effective: { provider: "launcher.codex" },
+      revision: 2, fields: ["provider", "model", "effort", "permission_mode"], provider_ids: ["launcher.claude", "launcher.codex"],
+    };
+    extraPurposes = [assistantDefault, mainPinned];
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = String(input).split("?")[0];
+      if (path === "/api/v1/model-profiles") {
+        return json({ revision: 1, active: "work", profiles: [{ id: "work", name: "Work", purposes: {}, tiers: {} }] });
+      }
+      return hub(input, init);
+    }));
+    await render();
+
+    const overview = host.querySelector('[data-testid="model-effective-overview"]');
+    const profiles = host.querySelector('[data-settings-group="model-profiles"]');
+    expect(overview).not.toBeNull();
+    expect(profiles).not.toBeNull();
+    expect(Boolean(overview!.compareDocumentPosition(profiles!) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
+
+    const resetBtn = overview?.querySelector<HTMLButtonElement>('[data-testid="reset-pinned-assistant.main"]')!;
+    expect(resetBtn).not.toBeNull();
+    expect(resetBtn.textContent).toContain("New Persona chats");
+    expect(resetBtn.textContent).toContain("Work");
   });
 });

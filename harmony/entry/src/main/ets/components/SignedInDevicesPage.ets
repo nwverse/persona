@@ -128,12 +128,12 @@ export struct SignedInDevicesPage {
       }).id('devices.mark.' + binding.value.id)
       Column({ space: Tokens.fine }) {
         Row({ space: Tokens.gap }) {
-          Text(binding.value.browser?.title || binding.value.name || this.kindLabel(binding.value.kind)).fontSize(Tokens.body)
+          Text(binding.value.browser?.title || binding.value.name || this.kindLabel(binding.value.kind)).fontSize(Tokens.body).minFontScale(Tokens.typeMinScaleFor(Tokens.body)).maxFontScale(Tokens.interfaceScaleFor(Tokens.body))
             .fontWeight(binding.value.revoked ? FontWeight.Regular : FontWeight.Medium)
             .fontColor(binding.value.revoked ? Colors.secondary : Colors.ink)
             .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis }).flexShrink(1)
           if (binding.value.id === this.directory.currentId) {
-            Text(tr('devices_this')).fontSize(Tokens.caption).fontColor(Colors.link)
+            Text(tr('devices_this')).fontSize(Tokens.caption).minFontScale(Tokens.typeMinScaleFor(Tokens.caption)).maxFontScale(Tokens.interfaceScaleFor(Tokens.caption)).fontColor(Colors.link)
               .padding({ left: Tokens.gap, right: Tokens.gap }).backgroundColor(Colors.selection)
               .borderRadius(Tokens.capsule).flexShrink(0)
           }
@@ -143,11 +143,12 @@ export struct SignedInDevicesPage {
             DeviceMark({ family: binding.value.browser.system, markSize: Tokens.meta, tint: Colors.secondary })
               .id('devices.os.' + binding.value.id)
           }
-          Text(this.subtitle(binding.value)).fontSize(Tokens.meta).fontColor(Colors.secondary).layoutWeight(1)
+          Text(this.subtitle(binding.value)).fontSize(Tokens.meta).minFontScale(Tokens.typeMinScaleFor(Tokens.meta)).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta)).fontColor(Colors.secondary).layoutWeight(1)
         }.width('100%')
       }.alignItems(HorizontalAlign.Start).layoutWeight(1)
       if (!binding.value.revoked) {
         Button(tr('devices_revoke'), { buttonStyle: ButtonStyleMode.TEXTUAL })
+          .minFontScale(Tokens.typeMinScaleFor(Tokens.body)).maxFontScale(Tokens.interfaceScaleFor(Tokens.body))
           .fontColor(Colors.danger).constraintSize({ minHeight: Tokens.touch })
           .enabled(!this.directory.revoking && !this.directory.loading && !this.directory.error)
           .accessibilityText(tr('devices_revoke') + ' ' + (binding.value.name || this.kindLabel(binding.value.kind)))
@@ -193,13 +194,14 @@ export struct SignedInDevicesPage {
       this.groupSelector()
       if (this.directory.rows.length >= searchThreshold || this.query) {
         Search({ value: this.query, placeholder: tr('devices_search') }).width('100%').id('devices.search')
+          .minFontScale(Tokens.typeMinScaleFor(Tokens.body)).maxFontScale(Tokens.interfaceScaleFor(Tokens.body))
           .onChange((value: string) => { this.query = value; this.resetListPosition(); })
       }
       List({ scroller: this.listScroller }) {
         if (this.directory.error || (!this.directory.loading && !this.visibleRows.length)) {
           ListItem() {
             Text(tr(this.directory.error || (this.query.trim() ? 'devices_no_match' : this.revoked ? 'devices_no_history' : 'devices_empty')))
-              .fontSize(Tokens.meta).fontColor(Colors.secondary).padding(Tokens.page)
+              .fontSize(Tokens.meta).minFontScale(Tokens.typeMinScaleFor(Tokens.meta)).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta)).fontColor(Colors.secondary).padding(Tokens.page)
           }.backgroundColor(Colors.canvas).borderRadius(Tokens.card)
         }
         Repeat<BoundRow<SignedInDevice>>(this.visibleRows).each((row: RepeatItem<BoundRow<SignedInDevice>>) => {

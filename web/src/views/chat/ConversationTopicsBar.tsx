@@ -2,7 +2,7 @@
 // Empty conversations have zero presence; rolling-upgrade/unavailable states stay explicit and never show 0 pending.
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type FormEvent, type KeyboardEvent, type MouseEvent } from "react";
 import { t } from "../../i18n";
-import { ApiError, errorText } from "../../lib/api";
+import { ApiError, errorText, isAbort } from "../../lib/api";
 import {
   addConversationTopic,
   extractAtItemId,
@@ -25,6 +25,7 @@ import {
   type TodoBadgeTone,
 } from "../../lib/conversation-topics";
 import { conversationPage } from "../../lib/conversation-page";
+import { setConversationTopicsBarShown } from "../../lib/conversation-topics-bar";
 import { navigate } from "../../lib/router";
 import { onHubEvent } from "../../lib/store";
 import { PHONE, useMedia } from "../../lib/viewport";
@@ -49,7 +50,7 @@ type TopicsViewState =
   | { kind: "ready"; board: ConversationTopicBoard; labels?: ConversationTopicLabels };
 
 const TODO_TONE_CLASS: Record<TodoBadgeTone, string> = {
-  attention: "bg-inset text-attention border-attention/30",
+  attention: "bg-inset text-status-needs-ink border-status-needs/30",
   accent: "bg-inset text-accent-ink border-line",
   green: "bg-green-tint text-green border-green/20",
   red: "bg-inset text-red border-red/30",
@@ -90,18 +91,6 @@ function freshnessToneClass(freshness: ConversationTopicFreshness): string {
 
 function isResumedHello(msg: Record<string, unknown>): boolean {
   return msg.resumed === true;
-}
-
-function replaceAtQuery(itemId: string) {
-  if (typeof window === "undefined") return;
-  try {
-    const url = new URL(window.location.href);
-    if (url.searchParams.get("at") === itemId) return;
-    url.searchParams.set("at", itemId);
-    window.history.replaceState(window.history.state, "", `${url.pathname}${url.search}${url.hash}`);
-  } catch {
-    // Ignore history restrictions in non-standard environments.
-  }
 }
 
 export default function ConversationTopicsBar({
@@ -162,14 +151,15 @@ export default function ConversationTopicsBar({
     setState({ kind: "ready", board: read.board, labels: read.labels });
   }, []);
 
-  const loadBoard = useCallback(async (signal?: AbortSignal) => {
+  const loadBoard = useCallback(async (options?: { signal?: AbortSignal; lane?: "background" }) => {
+    const signal = options?.signal;
     const seq = ++readSeqRef.current;
     try {
-      const read = await fetchConversationTopics(sid, { manager, signal });
+      const read = await fetchConversationTopics(sid, { manager, ...options });
       if (signal?.aborted || !mountedRef.current || seq !== readSeqRef.current) return;
       applyRead(read);
     } catch (e) {
-      if (signal?.aborted || !mountedRef.current || seq !== readSeqRef.current) return;
+      if (isAbort(e) || signal?.aborted || !mountedRef.current || seq !== readSeqRef.current) return;
       if (e instanceof ApiError && e.status === 404) {
         if (e.code === "conversation_topics_not_found" || nonDefaultManager) {
           boardRef.current = null;
@@ -194,13 +184,15 @@ export default function ConversationTopicsBar({
       return;
     }
     const controller = new AbortController();
-    void loadBoard(controller.signal);
+    void loadBoard({ signal: controller.signal, lane: "background" });
     return () => controller.abort();
   }, [featureAvailable, loadBoard]);
 
   // Real-time WebSocket invalidation & non-resumed reconnect refresh.
   useEffect(() => {
     if (!featureAvailable) return;
+    const controller = new AbortController();
+    const load = () => void loadBoard({ signal: controller.signal, lane: "background" });
     const offTopics = onHubEvent("conversation_topics", (msg) => {
       const match = topicsEventMatchesConversation(msg, sid, manager);
       if (!match.matches) return;
@@ -208,14 +200,15 @@ export default function ConversationTopicsBar({
       if (match.version !== undefined && currentVersion !== undefined && match.version <= currentVersion) {
         return;
       }
-      void loadBoard();
+      load();
     });
     const offHello = onHubEvent("hello", (msg) => {
       if (!isResumedHello(msg)) {
-        void loadBoard();
+        load();
       }
     });
     return () => {
+      controller.abort();
       offTopics();
       offHello();
     };
@@ -372,12 +365,10 @@ export default function ConversationTopicsBar({
     if (!itemId) return;
     e.preventDefault();
     if (isSameConversationSourcePath(topic.source_path, sid)) {
-      replaceAtQuery(itemId);
       onJumpToItem(itemId);
     } else if (topic.source_path) {
       navigate(topic.source_path);
     } else {
-      replaceAtQuery(itemId);
       onJumpToItem(itemId);
     }
     if (isPhone) setOpen(false);
@@ -403,6 +394,17 @@ export default function ConversationTopicsBar({
           <span className="min-w-0 flex-1 truncate">{unavailableText}</span>
           <Button size="sm" tone="quiet" onClick={handleRetryUnavailable} busy={retrying} testId="topics-unavailable-retry">
             {t("conversation-topics.retry")}
+          </Button>
+          <Button
+            size="sm"
+            tone="quiet"
+            icon="x"
+            testId="topics-bar-hide"
+            title={t("conversation-topics.hide_bar_label")}
+            aria-label={t("conversation-topics.hide_bar_label")}
+            onClick={() => setConversationTopicsBarShown(false)}
+          >
+            {t("conversation-topics.hide_bar")}
           </Button>
         </div>
       </section>
@@ -430,7 +432,7 @@ export default function ConversationTopicsBar({
       onKeyDown={handleKeyDown}
       className="relative z-10 shrink-0 border-b border-line bg-surface"
     >
-      <div className="mx-auto w-full max-w-[880px] px-5 sm:px-8">
+      <div className="mx-auto flex w-full max-w-[880px] items-center gap-1 px-5 sm:px-8">
         <button
           ref={toggleRef}
           type="button"
@@ -439,11 +441,11 @@ export default function ConversationTopicsBar({
           aria-label={open ? t("conversation-topics.collapse") : t("conversation-topics.expand")}
           data-testid="topics-bar-toggle"
           onClick={() => setOpen((v) => !v)}
-          className="flex min-h-10 w-full min-w-0 items-center gap-2 py-1.5 text-left transition-colors hover:text-ink"
+          className="flex min-h-10 min-w-0 flex-1 items-center gap-2 py-1.5 text-left transition-colors hover:text-ink"
         >
           <span className="flex shrink-0 items-center" aria-hidden="true">
             {hasNeedsAction ? (
-              <span className="size-2 rounded-full bg-attention" />
+              <span className="size-2 rounded-full bg-status-needs" />
             ) : board.freshness === "error" ? (
               <Icon name="alertCircle" size={14} stroke={2} className="text-red" />
             ) : isFresh && counts.total > 0 ? (
@@ -487,6 +489,18 @@ export default function ConversationTopicsBar({
             className={cx("shrink-0 text-ink-3 transition-transform duration-150", open && "rotate-180")}
           />
         </button>
+        <Button
+          size="sm"
+          tone="quiet"
+          icon="x"
+          testId="topics-bar-hide"
+          title={t("conversation-topics.hide_bar_label")}
+          aria-label={t("conversation-topics.hide_bar_label")}
+          onClick={() => setConversationTopicsBarShown(false)}
+          className="shrink-0"
+        >
+          {t("conversation-topics.hide_bar")}
+        </Button>
       </div>
 
       {open && (
@@ -654,7 +668,7 @@ function TopicsCountSummary({ counts }: { counts: ConversationTopicBoard["counts
   if (counts.needs_action > 0) {
     parts.push({
       key: "needs_action",
-      node: <span className="font-medium text-attention">{t("conversation-topics.count_needs_action", { count: counts.needs_action })}</span>,
+      node: <span className="font-medium text-status-needs-ink">{t("conversation-topics.count_needs_action", { count: counts.needs_action })}</span>,
     });
   }
   if (counts.handed_off > 0) {
@@ -721,13 +735,13 @@ function TopicGroup({
     <div data-testid={`topics-group-${status}`} className="flex flex-col gap-1.5">
       <div className="flex items-center gap-1.5 text-xs font-semibold">
         {isNeedsAction ? (
-          <span className="size-1.5 rounded-full bg-attention" aria-hidden="true" />
+          <span className="size-1.5 rounded-full bg-status-needs" aria-hidden="true" />
         ) : isResolved ? (
           <Icon name="check" size={12} stroke={2.2} className="text-green" />
         ) : (
           <Icon name="arrowUpRight" size={12} stroke={2} className="text-accent-ink" />
         )}
-        <span className={cx(isNeedsAction ? "text-attention" : isResolved ? "text-ink-2" : "text-ink")}>
+        <span className={cx(isNeedsAction ? "text-status-needs-ink" : isResolved ? "text-ink-2" : "text-ink")}>
           {heading}
         </span>
         <span className="text-ink-3 tabular-nums">{topics.length}</span>
@@ -811,7 +825,7 @@ function TopicRow({
           {pendingDelivery && (
             <span
               data-testid={`topic-pending-delivery-${topic.id}`}
-              className="inline-flex items-center rounded-full border border-attention/30 bg-surface px-2 py-0.5 text-xs whitespace-nowrap text-attention"
+              className="inline-flex items-center rounded-full border border-status-needs/30 bg-surface px-2 py-0.5 text-xs whitespace-nowrap text-status-needs-ink"
             >
               {labels?.pending_delivery || t("conversation-topics.pending_delivery")}
             </span>

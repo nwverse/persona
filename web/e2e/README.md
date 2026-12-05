@@ -23,6 +23,21 @@ The same harness for worktrees pinned in Orca: two pinned Orca worktrees (one of
 refreshed and restores the ordinary order. Desktop and phone widths, light and dark. Without an executable it uses
 Playwright's own Chromium. No preference or Agent writes are allowed; a 180-second watchdog bounds the run.
 
+## Typing into an Orca terminal read by screen (#19343)
+
+```sh
+node web/e2e/orca-terminal-typing.mjs <loopback-web-origin> <artifact-directory> [Chromium-executable]
+```
+
+The real terminal panel on `/terminal/<machine>/<session>` with every hub request and the socket answered in the
+browser by a synthetic hub that cannot stream the terminal. At 390 wide (touch) it checks that the panel asks for the
+fit, shows Control (type) with the phone's grid, reads the screen at that size and types through `POST …/keys` (the
+keyboard and the key bar), that Watch subscribes without control and types nothing, that a terminal taken back at the
+computer says so and is fitted again only by Take control (with `takeover`), and that leaving the panel unsubscribes.
+At 1440 wide it checks that the fit is never asked for and typing goes through `/keys` at the computer's size. Light
+and dark; no page errors, no overflow, button text on one line. Screenshots and `results.json` go to the artifact
+directory; a 180-second watchdog bounds the run.
+
 ## Direct completion of a decision task
 
 ```sh
@@ -296,8 +311,8 @@ node web/e2e/user-navigation.mjs <loopback-web-origin> <artifact-directory>
 
 The URL is an origin without a route or token. The runner uses `playwright-core` with the installed `chrome` channel, checks the mock's HTTP health and WebSocket hello, and opens the actual app's conversation page. Browser routes supply entirely invented inputs and answers, including instructions without question marks. All browser HTTP writes and WebSocket client commands are intercepted rather than forwarded to the hub; unrelated mock messages are suppressed, external requests are blocked, and no existing browser profile or account is used. It does not exercise model delivery or claim production-hub acceptance.
 
-Checks run in light and dark at 1440 × 900 and 390 × 844. Wide cases verify the visible resting rail in the left
-gutter, rightward bell-shaped expansion, a bold single-line query and up to three lines of reply, a continuous hover
+Checks run in light and dark at 1440 × 900 and 390 × 844. Wide cases verify the visible resting rail in the right
+gutter clear of the scrollbar, leftward bell-shaped expansion, a card opening leftward over the transcript, a bold single-line query and up to three lines of reply, a continuous hover
 bridge, and immediate preview dismissal after mouse-out. They verify body-scroll ownership, click and drag landing,
 keyboard previews and jumps, Escape cancellation and Tab reachability after idle. At 390 px this short fixture has symmetric padding and a separate scrollbar. The 240-input conversation
 reaches every input by keyboard, jumps to three positions and checks native wheel scrolling and viewport-bounded
@@ -313,10 +328,9 @@ node web/e2e/chat-scrollbar.mjs <loopback-web-origin> <artifact-directory>
 
 Use the same exclusively owned mock-backed server as the navigation runner, preferably `vite preview` after a production build. All app HTTP/WebSocket traffic is answered by invented data; no writes reach the mock or a real hub. The runner checks 1600, 640 and 390 px pointer layouts, touch-only 390 px, the largest app text size, light/dark, reduced motion, forced colors and an unsupported-scrollbar-color fallback. It measures independent edge/rail hit areas and content clearance, scroll/idle colors and unchanged geometry, and drags the **native** thumb to verify real scroll movement. The 180-second deadline prints a final success/failure/timeout verdict. Screenshots and `results.json` stay outside git.
 
-The navigation hit strip is 16 px inside the left edge of the chat pane when the natural gutter fits. The native
-thumb uses the right edge. The transcript uses symmetric padding in both wide and narrow cases.
-`useChatScrollbar` reveals the thumb during scrolling, scrollbar hover or drag, then fades after one second of idle
-through `--chat-scrollbar-fade` (220 ms, disabled by Reduce Motion). Forced colors and unsupported browsers use native presentation.
+The navigation hit strip is 16 px inside the native scrollbar at the right edge of the chat pane when the natural
+gutter fits; a point on the scrollbar never reaches the rail. The transcript uses symmetric padding in both wide and narrow cases.
+`useChatScrollbar` changes native thumb color without cancelling input, changing scrollbar width between states, replacing the thumb or rerendering chat content. It reveals while scrolling or while the mouse actually moves along the strip, stays pinned only while the native thumb is being dragged, and fades 1 second after the last scroll, edge movement or drag release even when the pointer rests motionless on the edge; touch and pen visibility follows scroll events alone, so a fling collapses on its last real scroll and a touch press on the edge never starts a drag. The fade runs through `--chat-scrollbar-fade` (220 ms, disabled by Reduce Motion). The track stays transparent. Forced colors and unsupported browsers use native presentation.
 
 **Headless Chrome pitfall**: Playwright adds `--hide-scrollbars` by default. This runner removes that argument; otherwise screenshots can show no native thumb and a zero-width gutter even though CSS reports a visible color. Always inspect the actual scrolling/idle images as well as computed styles.
 
@@ -672,3 +686,14 @@ node web/e2e/desktop-glass-backdrop.mjs http://127.0.0.1:<web port> [--chromium 
 ```
 
 Opens the built web client in headless Chromium with every hub HTTP/WebSocket request answered by synthetic data. Verifies in both light and dark modes under `data-surface-style="liquid-glass"` + `data-desktop-glass="1"` (including split-panel `<aside>`, Palette, Modal, and ImageViewer) that every visible `[class*="backdrop-"]` node resolves `backdropFilter === "none"`, while Web-only Frosted Glass (`data-desktop-glass` unset) retains shell and utility blur and Default appearance remains unblurred.
+
+## Custom extension Web pages (#22675)
+
+Run the custom extension Web page flow against Vite or a production preview on loopback. The runner supplies a
+synthetic Hub, including the WebSocket revocation. It checks the risk card, sealed local resources, keyboard action,
+native confirmation, revocation while confirming, and fallback to a declarative page. Captures cover desktop and
+phone widths, light and dark, and standard and large text. Save the output outside the repository.
+
+```sh
+node web/e2e/extension-web-bundle.mjs http://127.0.0.1:5173 /tmp/persona-web-bundle chromium
+```

@@ -275,31 +275,27 @@ func (ps *extensions) forgetSandbox(ctx context.Context, id string) {
 		_ = os.RemoveAll(filepath.Join(ps.root, "run", id)) // its sockets
 	}
 	sb := &ps.sandboxes
+	sb.save.Lock()
 	sb.mu.Lock()
 	_, ok := sb.settings.On[id]
+	var out sandboxSettings
+	hasStore := ok && ps.h != nil && ps.h.store != nil
 	if ok {
 		delete(sb.settings.On, id)
+		if hasStore {
+			out = sb.settings
+			out.On = maps.Clone(sb.settings.On)
+		}
 	}
 	sb.mu.Unlock()
-	if ok && ps.h != nil && ps.h.store != nil {
-		if err := ps.saveSandboxes(ctx); err != nil {
+	if hasStore {
+		if err := ps.h.store.PutSetting(ctx, extensionSandboxKey, out); err != nil {
 			ps.logf("extensions: sandbox settings: %v", err)
 		}
 	}
+	sb.save.Unlock()
 	ps.forgetOwnerHosts(ctx, id)
-}
-
-// saveSandboxes writes the owner's choices as they are now. The copy is taken after the previous write, under the
-// lock: it has every choice so far, and its map is not the one the next choice writes to while it is encoded.
-func (ps *extensions) saveSandboxes(ctx context.Context) error {
-	sb := &ps.sandboxes
-	sb.save.Lock()
-	defer sb.save.Unlock()
-	sb.mu.Lock()
-	settings := sb.settings
-	settings.On = maps.Clone(settings.On)
-	sb.mu.Unlock()
-	return ps.h.store.PutSetting(ctx, extensionSandboxKey, settings)
+	ps.forgetEventGrants(ctx, id)
 }
 
 // setSandbox records the owner's choice (nil: back to the default) and restarts it.
@@ -313,21 +309,32 @@ func (ps *extensions) setSandbox(ctx context.Context, p *extension.Extension, on
 	if ps.h == nil || ps.h.store == nil {
 		return i18n.Err("hub-extension_sandbox.no_database")
 	}
+	key := p.Record.StorageKey()
 	sb := &ps.sandboxes
+	sb.save.Lock()
 	sb.mu.Lock()
-	if sb.settings.On == nil {
-		sb.settings.On = map[string]bool{}
+	candidate := sb.settings
+	candidate.On = maps.Clone(sb.settings.On)
+	if candidate.On == nil {
+		candidate.On = map[string]bool{}
 	}
 	if on == nil {
-		delete(sb.settings.On, p.Record.StorageKey())
+		delete(candidate.On, key)
 	} else {
-		sb.settings.On[p.Record.StorageKey()] = *on
+		candidate.On[key] = *on
 	}
-	sb.settings.Seeded = true
+	candidate.Seeded = true
+	out := candidate
+	out.On = maps.Clone(candidate.On)
 	sb.mu.Unlock()
-	if err := ps.saveSandboxes(ctx); err != nil {
+	if err := ps.h.store.PutSetting(ctx, extensionSandboxKey, out); err != nil {
+		sb.save.Unlock()
 		return err
 	}
+	sb.mu.Lock()
+	sb.settings = candidate
+	sb.mu.Unlock()
+	sb.save.Unlock()
 	st := ps.sandboxOf(ctx, p)
 	ps.reg.Audit(ctx, p.Record.ID, "sandbox", who, map[string]any{"enabled": st.Enabled, "chosen": st.Chosen})
 	ps.logf("extension %s: sandbox %v (by %s)", p.Record.ID, st.Enabled, who)
@@ -470,7 +477,7 @@ func (h *Manager) putSandbox(w http.ResponseWriter, r *http.Request, who string)
 	ps := h.extensions
 	var p *extension.Extension
 	if ps != nil {
-		p = ps.reg.Get(r.PathValue("id"))
+		p = ps.reg.Snapshot(r.PathValue("id"))
 	}
 	if p == nil {
 		writeErrCode(w, http.StatusNotFound, "not_found", errors.New("no such extension"))
@@ -486,5 +493,10 @@ func (h *Manager) putSandbox(w http.ResponseWriter, r *http.Request, who string)
 		writeErrCode(w, http.StatusConflict, "no_sandbox", err)
 		return
 	}
-	writeJSON(w, detailOut(r, ps.detail(r.Context(), ps.reg.Get(p.Record.ID))))
+	d, ok := ps.detailSnapshot(r.Context(), p.Record.ID)
+	if !ok {
+		writeErrCode(w, http.StatusNotFound, "not_found", errors.New("no such extension"))
+		return
+	}
+	writeJSON(w, detailOut(r, d))
 }

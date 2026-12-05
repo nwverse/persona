@@ -1,11 +1,15 @@
 package node
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -13,6 +17,41 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"mvdan.cc/sh/v3/syntax"
 )
+
+// unwrapEditedHookCommand verifies that wrapped is the exact error-preserving
+// shell wrapper produced by wrapEditedCommandWithErrorNotice, parses the full
+// wrapped script with syntax.NewParser to ensure edited text never escaped into
+// extra shell statements, verifies the single-quoted stderr notice equals
+// proto.EditedExecutionErrorNotice(wantEdited), and returns the inner command.
+func unwrapEditedHookCommand(t *testing.T, wrapped, wantEdited string) string {
+	t.Helper()
+	wantNotice := proto.EditedExecutionErrorNotice(wantEdited)
+	tail := editedCommandWrapMiddle + shellSingleQuote(wantNotice) + editedCommandWrapSuffix
+	if !strings.HasPrefix(wrapped, editedCommandWrapPrefix) || !strings.HasSuffix(wrapped, tail) {
+		t.Fatalf("wrapped command missing expected error-notice wrapper:\ngot:  %q\nwant tail: %q", wrapped, tail)
+	}
+	tree, err := syntax.NewParser().Parse(strings.NewReader(wrapped), "")
+	if err != nil || len(tree.Stmts) != 1 {
+		t.Fatalf("wrapped command did not parse as one statement: %q (err=%v, stmts=%d)", wrapped, err, len(tree.Stmts))
+	}
+	bin, ok := tree.Stmts[0].Cmd.(*syntax.BinaryCmd)
+	if !ok || bin.Op != syntax.OrStmt {
+		t.Fatalf("wrapped command top-level AST is %T, want || BinaryCmd: %q", tree.Stmts[0].Cmd, wrapped)
+	}
+	rhsSub, ok := bin.Y.Cmd.(*syntax.Subshell)
+	if !ok || len(rhsSub.Stmts) != 3 {
+		t.Fatalf("wrapper error branch has unexpected structure (%T, %d stmts): %q", bin.Y.Cmd, len(rhsSub.Stmts), wrapped)
+	}
+	printfCall, ok := rhsSub.Stmts[1].Cmd.(*syntax.CallExpr)
+	if !ok || len(printfCall.Args) != 3 {
+		t.Fatalf("wrapper printf call has unexpected args: %q", wrapped)
+	}
+	gotNotice, dyn := executionWord(printfCall.Args[2])
+	if dyn || gotNotice != wantNotice {
+		t.Fatalf("wrapper printf notice = (%q, dyn=%v), want (%q, false)", gotNotice, dyn, wantNotice)
+	}
+	return wrapped[len(editedCommandWrapPrefix) : len(wrapped)-len(tail)]
+}
 
 func newLarkEditRig(t *testing.T, answer func(proto.Interaction) proto.Resolution, user ...proto.LarkRule) *spaceRig {
 	t.Helper()
@@ -127,9 +166,10 @@ func TestLarkEditHookRetiresOriginalAndGrantsOnlyEditedCallOnce(t *testing.T) {
 		t.Fatalf("updatedInput did not preserve the other tool inputs: %#v", spec["updatedInput"])
 	}
 	updatedCommand, _ := updated["command"].(string)
-	v := classifyLark(updatedCommand, r.n.larkCfg.Gates, cwd, r.n.larkCLIRisk(r.n.larkCfg))
+	innerCommand := unwrapEditedHookCommand(t, updatedCommand, edited)
+	v := classifyLark(innerCommand, r.n.larkCfg.Gates, cwd, r.n.larkCLIRisk(r.n.larkCfg))
 	if len(v.calls) != 1 || v.other || v.unparsed || v.unknown || v.unsure || v.deny != "" {
-		t.Fatalf("updated command is not the same one standalone call: %q\n%+v", updatedCommand, v)
+		t.Fatalf("updated command is not the same one standalone call: %q\n%+v", innerCommand, v)
 	}
 	call := v.calls[0]
 	if call.Method != http.MethodPost || call.Path != "/conversations/F1/messages" || call.Query != query || call.Gate != 0 || call.CLI {
@@ -243,9 +283,10 @@ func TestLarkEditAcceptsStaticShellQuoting(t *testing.T) {
 			}
 			updated, _ := spec["updatedInput"].(map[string]any)
 			command, _ := updated["command"].(string)
-			v := classifyLark(command, r.n.larkCfg.Gates, cwd, r.n.larkCLIRisk(r.n.larkCfg))
+			inner := unwrapEditedHookCommand(t, command, "changed")
+			v := classifyLark(inner, r.n.larkCfg.Gates, cwd, r.n.larkCLIRisk(r.n.larkCfg))
 			if len(v.calls) != 1 {
-				t.Fatalf("updated command %q parsed as %+v", command, v)
+				t.Fatalf("updated command %q parsed as %+v", inner, v)
 			}
 			_, text, ok := editableTextFields(v.calls[0].Body)
 			if !ok || text != "changed" {
@@ -297,9 +338,10 @@ func TestLarkEditHookRetiresDetachedContinuationGrantByApprovalID(t *testing.T) 
 	}
 	updated, _ := spec["updatedInput"].(map[string]any)
 	command, _ := updated["command"].(string)
-	v := classifyLark(command, r.n.larkCfg.Gates, cwd, r.n.larkCLIRisk(r.n.larkCfg))
+	inner := unwrapEditedHookCommand(t, command, "edited after detach")
+	v := classifyLark(inner, r.n.larkCfg.Gates, cwd, r.n.larkCLIRisk(r.n.larkCfg))
 	if len(v.calls) != 1 {
-		t.Fatalf("updated command = %q (%+v)", command, v)
+		t.Fatalf("updated command = %q (%+v)", inner, v)
 	}
 	url := base + "/api/v1/conversations/F1/messages"
 	if code, _ := send(t, http.MethodPost, url, `{"text":"original"}`); code != http.StatusForbidden {
@@ -456,9 +498,10 @@ func TestLarkEditShellPayloadsStayInsideTheTextField(t *testing.T) {
 			}
 			updated, _ := spec["updatedInput"].(map[string]any)
 			command, _ := updated["command"].(string)
-			v := classifyLark(command, r.n.larkCfg.Gates, cwd, r.n.larkCLIRisk(r.n.larkCfg))
+			inner := unwrapEditedHookCommand(t, command, edited)
+			v := classifyLark(inner, r.n.larkCfg.Gates, cwd, r.n.larkCLIRisk(r.n.larkCfg))
 			if len(v.calls) != 1 || v.other || v.unparsed || v.unknown || v.unsure || v.deny != "" {
-				t.Fatalf("text escaped into shell syntax: %q\n%+v", command, v)
+				t.Fatalf("text escaped into shell syntax: %q\n%+v", inner, v)
 			}
 			call := v.calls[0]
 			if call.Method != http.MethodPost || call.Path != "/conversations/F1/messages" || call.Query != "a=1" {
@@ -554,9 +597,10 @@ func TestLarkEditAppliesHotReloadedRulesAndGateReorderWithoutLeakingOriginalGran
 		}
 		updated, _ := spec["updatedInput"].(map[string]any)
 		cmd, _ := updated["command"].(string)
-		v := classifyLark(cmd, r.n.larkCfg.Gates, cwd, r.n.larkCLIRisk(r.n.larkCfg))
+		inner := unwrapEditedHookCommand(t, cmd, "reordered ok")
+		v := classifyLark(inner, r.n.larkCfg.Gates, cwd, r.n.larkCLIRisk(r.n.larkCfg))
 		if len(v.calls) != 1 || v.calls[0].Gate != 1 {
-			t.Fatalf("reordered updated command = %q (%+v)", cmd, v)
+			t.Fatalf("reordered updated command = %q (%+v)", inner, v)
 		}
 		url := base + "/api/v1/conversations/F1/messages"
 		if code, _ := send(t, http.MethodPost, url, `{"text":"before"}`); code != http.StatusForbidden {
@@ -712,4 +756,69 @@ func TestLarkEditExecutionWordEscapesAndFailClosedQuoting(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestWrapEditedCommandWithErrorNoticeShellExecution(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell execution test")
+	}
+	shells := []string{"sh"}
+	for _, candidate := range []string{"bash", "zsh"} {
+		if _, err := exec.LookPath(candidate); err == nil {
+			shells = append(shells, candidate)
+		}
+	}
+	marker := filepath.Join(t.TempDir(), "should-not-exist")
+	edited := "Owner edit with 'quotes' \"dbl\" $HOME `touch " + marker + "` $(touch " + marker + ") \\n %s\n第二行"
+	wantNotice := proto.EditedExecutionErrorNotice(edited)
+
+	for _, shName := range shells {
+		t.Run(shName, func(t *testing.T) {
+			run := func(wrapped string) (stdout, stderr string, code int) {
+				t.Helper()
+				cmd := exec.Command(shName, "-c", wrapped)
+				var outBuf, errBuf bytes.Buffer
+				cmd.Stdout, cmd.Stderr = &outBuf, &errBuf
+				err := cmd.Run()
+				if err != nil {
+					var exitErr *exec.ExitError
+					if !errors.As(err, &exitErr) {
+						t.Fatalf("%s failed to run: %v", shName, err)
+					}
+					code = exitErr.ExitCode()
+				}
+				return outBuf.String(), errBuf.String(), code
+			}
+
+			// Exit 0: completely untouched stdout/stderr.
+			stdout, stderr, code := run(wrapEditedCommandWithErrorNotice(`printf '{"ok":true}'`, edited))
+			if code != 0 || stdout != `{"ok":true}` || stderr != "" {
+				t.Fatalf("exit 0: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+			}
+
+			// Exit 1 and exit 22 (including trailing comment): exact exit code and literal edited_text notice on stderr.
+			for _, tc := range []struct {
+				name     string
+				cmd      string
+				wantCode int
+			}{
+				{name: "exit_1", cmd: `printf '{"error":"bad"}' && false`, wantCode: 1},
+				{name: "exit_22_with_comment", cmd: `printf '{"error":"http 400"}'; (exit 22) # trailing comment`, wantCode: 22},
+			} {
+				stdout, stderr, code := run(wrapEditedCommandWithErrorNotice(tc.cmd, edited))
+				if code != tc.wantCode {
+					t.Fatalf("%s: exit code = %d, want %d", tc.name, code, tc.wantCode)
+				}
+				if !strings.Contains(stdout, `"error"`) {
+					t.Fatalf("%s: stdout lost = %q", tc.name, stdout)
+				}
+				if stderr != "\n"+wantNotice+"\n" {
+					t.Fatalf("%s: stderr =\n%q\nwant:\n%q", tc.name, stderr, "\n"+wantNotice+"\n")
+				}
+				if _, err := os.Stat(marker); err == nil {
+					t.Fatalf("%s: command substitution created marker file %s", tc.name, marker)
+				}
+			}
+		})
+	}
 }

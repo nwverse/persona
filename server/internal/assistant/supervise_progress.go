@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	taskprojection "github.com/nwverse/persona/server/internal/assistant/task/projection"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
@@ -72,9 +73,9 @@ type spinWatch struct {
 }
 
 type workflowProgressSnap struct {
-	status        string
+	status        proto.WorkflowStatus
 	running       bool
-	phase         string
+	phase         proto.WorkflowPhase
 	phaseIndex    int
 	agentsStarted int
 	agentsDone    int
@@ -96,48 +97,8 @@ type bgProgressSnap struct {
 	tasks     map[string]time.Time
 }
 
-func workflowRunning(w proto.Workflow) bool {
-	if w.Status != "" && w.Status != proto.WorkflowRunning {
-		return false
-	}
-	return w.Running || w.Status == proto.WorkflowRunning
-}
-
-// aliveBackgroundWork reports whether c has live background work (running workflows, running subagents,
-// unexpired monitors, or active non-waiting/non-stalled background tasks) that keeps it from being stalled or timed out.
-func aliveBackgroundWork(c proto.Session, now time.Time) bool {
-	for _, w := range c.Workflows {
-		if workflowRunning(w) {
-			return true
-		}
-	}
-	for _, a := range c.Subagents {
-		if a.Running {
-			return true
-		}
-	}
-	for _, t := range c.Background {
-		switch t.Kind {
-		case "workflow", "agent":
-			return true
-		case "monitor":
-			if t.ExpiresAt != nil && t.ExpiresAt.After(now) {
-				return true
-			}
-			if t.ExpiresAt == nil && !c.BackgroundWaiting && c.BackgroundStalledSince == 0 {
-				return true
-			}
-		default:
-			if !c.BackgroundWaiting && c.BackgroundStalledSince == 0 {
-				return true
-			}
-		}
-	}
-	return false
-}
-
 func workflowSnapKey(w proto.Workflow, idx int) string {
-	return cmp.Or(w.RunID, w.TaskID, w.ToolUseID, w.Name, fmt.Sprintf("idx:%d", idx))
+	return cmp.Or(string(w.RunID), string(w.TaskID), string(w.ToolUseID), w.Name, fmt.Sprintf("idx:%d", idx))
 }
 
 func workflowSnapshot(w proto.Workflow) workflowProgressSnap {
@@ -149,17 +110,17 @@ func workflowSnapshot(w proto.Workflow) workflowProgressSnap {
 		if a.UpdatedAt.After(updated) {
 			updated = a.UpdatedAt
 		}
-		if a.EndedAt != nil && a.EndedAt.After(updated) {
-			updated = *a.EndedAt
+		if !a.EndedAt.IsZero() && a.EndedAt.After(updated) {
+			updated = a.EndedAt
 		}
 	}
 	var ended time.Time
-	if w.EndedAt != nil {
-		ended = *w.EndedAt
+	if !w.EndedAt.IsZero() {
+		ended = w.EndedAt
 	}
 	return workflowProgressSnap{
 		status:        w.Status,
-		running:       workflowRunning(w),
+		running:       taskprojection.WorkflowRunning(w),
 		phase:         w.Phase,
 		phaseIndex:    w.PhaseIndex,
 		agentsStarted: w.AgentsStarted,
@@ -445,7 +406,7 @@ func (s *Service) noProgressSignal(t Todo, c proto.Session, now time.Time) (supe
 	w := b.watchLocked([2]string{c.MachineID, c.SessionID}, now)
 	bindPostPR(w, t)
 	w.observe(c, now)
-	if aliveBackgroundWork(c, now) {
+	if taskprojection.AliveBackgroundWork(c, now) {
 		return superviseSignal{}, false
 	}
 	expect := t.Supervision.ExpectMinutes

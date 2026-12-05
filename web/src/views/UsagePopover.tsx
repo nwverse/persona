@@ -13,6 +13,8 @@ import { balanceEmpty, balanceText } from "../lib/usage-balance";
 import { useCloseOnBack } from "../lib/back-close";
 import { useUsageAlertAt } from "../lib/sidebar-usage";
 import { refreshUsageWindows } from "../lib/usage-refresh";
+import { queryAGYQuota } from "../lib/manual-quota";
+import { QuotaRecheckButton } from "../ui/QuotaRecheckButton";
 import { accountPace } from "../lib/usage-pace";
 import { groupByProvider, planNote, providerTitle, remainingText, TIMELINE_CAP_MS, TIMELINE_TICKS_HOURS, timelinePosition, type PopoverAccount, type ProviderGroup } from "../lib/usage-popover";
 import {
@@ -35,7 +37,9 @@ import {
 import { isWindowPaused, unifiedTimeline, type TimelineLane, type UnifiedTimelineRow } from "../lib/usage-timeline";
 import { canAliasUsageAccount, canonicalUsageProvider, isBalanceAccount, isPinnableUsageAccount, liveAccounts, protectReserve, remainingPercent, remainingTone, resetLabel, resetPinnedUsageAccounts, sampleAge, selectSidebarUsageItems, sourceNames, togglePinnedUsageAccount, usageCanRefresh, usageWindowPinId, usePinnedUsageAccounts, useUsageWindows, windowKey, type UnconnectedProvider, type UsageAccount, type UsageWindow } from "../lib/usage-windows";
 import { mediaMatches, NARROW } from "../lib/viewport";
+import { AgentMark } from "../ui/AgentMark";
 import { Collapse, cx, IconButton, toast } from "../ui/atoms";
+import { DisclosureSection } from "../ui/DisclosureSection";
 import { Icon } from "../ui/icons";
 import { reducedMotion } from "../ui/motion";
 import { NARROW_QUERY, returnFocus, useMedia } from "../ui/overlay";
@@ -112,6 +116,9 @@ export const POPOVER_GAP_PX = 8;
 export const POPOVER_EDGE_PX = 16;
 export const POPOVER_HYSTERESIS_PX = 24;
 export const POPOVER_SINGLE_COL_COMFORT_H = 440;
+export const POPOVER_FLUSH_MIN_WIDTH = 220;
+export const POPOVER_FLUSH_FALLBACK_WIDTH = 264;
+export const POPOVER_FLUSH_PAD_X = 16;
 export const POPOVER_TABLE_MIN_WIDTH = 660;
 export const POPOVER_TABLE_MAX_WIDTH = 880;
 const CLOSE_MS = 160;
@@ -147,7 +154,9 @@ export interface UsagePopoverLayoutInput {
   spanHeight?: number;
   viewportWidth: number;
   viewportHeight: number;
-  anchorRect?: { left: number; top: number; right?: number; bottom?: number } | null;
+  anchorRect?: { left: number; top: number; right?: number; bottom?: number; width?: number } | null;
+  /** Keep Cards view single-column and flush with the anchor trigger's width (0px overflow past the sidebar, #20073). */
+  fitAnchor?: boolean;
   /** Previous settled column count for 24px hysteresis; omit or pass null on initial layout. */
   prevCols?: number | null;
   /** Number of provider cards; caps columns so multi-column never creates empty columns. */
@@ -195,8 +204,28 @@ export function computeUsagePopoverLayout(input: UsagePopoverLayoutInput): Usage
   if (input.viewMode === "table") {
     const dataCols = Math.max(1, input.tableColCount ?? 2);
     const desired = Math.min(POPOVER_TABLE_MAX_WIDTH, Math.max(POPOVER_TABLE_MIN_WIDTH, 270 + dataCols * 190 + POPOVER_PAD_X));
+    if (input.fitAnchor) {
+      const maxW = Math.max(200, vw - POPOVER_EDGE_PX * 2);
+      const width = Math.round(Math.min(maxW, desired));
+      const colWidth = Math.max(160, width - POPOVER_PAD_X);
+      const left = Math.round(Math.max(POPOVER_EDGE_PX, (vw - width) / 2));
+      return { cols: 1, colWidth, width, left, bottom: Math.round(bottom), availH: Math.round(availH), availW: Math.round(maxW) };
+    }
     const width = Math.round(Math.min(availW, desired));
     const colWidth = Math.max(160, width - POPOVER_PAD_X);
+    const left = Math.round(Math.max(8, Math.min(rawLeft, vw - POPOVER_EDGE_PX - width)));
+    return { cols: 1, colWidth, width, left, bottom: Math.round(bottom), availH: Math.round(availH), availW: Math.round(availW) };
+  }
+
+  if (input.fitAnchor) {
+    const anchorW = anchor && typeof anchor.width === "number" && anchor.width > 0
+      ? anchor.width
+      : anchor && typeof anchor.right === "number"
+        ? anchor.right - anchor.left
+        : 0;
+    const desired = anchorW > 0 ? Math.max(POPOVER_FLUSH_MIN_WIDTH, anchorW) : POPOVER_FLUSH_FALLBACK_WIDTH;
+    const width = Math.round(Math.min(availW, desired));
+    const colWidth = Math.max(160, width - POPOVER_FLUSH_PAD_X);
     const left = Math.round(Math.max(8, Math.min(rawLeft, vw - POPOVER_EDGE_PX - width)));
     return { cols: 1, colWidth, width, left, bottom: Math.round(bottom), availH: Math.round(availH), availW: Math.round(availW) };
   }
@@ -284,6 +313,15 @@ const PROVIDER_HUE: Record<string, string> = {
 
 export function providerHue(provider: string): string {
   return PROVIDER_HUE[canonicalUsageProvider(provider)] ?? "var(--hue-gray)";
+}
+
+function modelMarkAgent(label: string | undefined): string | undefined {
+  const m = label?.trim().toLowerCase();
+  if (!m) return undefined;
+  if (m.includes("gemini")) return "gemini";
+  if (m.includes("claude")) return "claude";
+  if (m.includes("codex") || m.includes("gpt")) return "codex";
+  return undefined;
 }
 
 const HOUR_MS = 3600_000;
@@ -514,7 +552,7 @@ function useUsageDialogDetails(given: UsageAccount[], open: boolean) {
   }, [open, key, samples, owner]);
 
   const refreshNow = () => {
-    if (pending.current?.owner === owner) return;
+    if (pending.current?.owner === owner) return pending.current.request;
     const mine = owner;
     const request = refreshUsageWindows((r) => {
       if (pending.current?.request !== request) return;
@@ -526,7 +564,7 @@ function useUsageDialogDetails(given: UsageAccount[], open: boolean) {
     });
     pending.current = { owner: mine, request };
     setRefresh({ owner: mine, status: "loading" });
-    request
+    return request
       .catch((e: unknown) => {
         if (pending.current?.request !== request) return;
         // Superseded (the user signed in elsewhere, the strip went away): nothing to report.
@@ -567,6 +605,7 @@ export function UsagePopover({
   accounts: given,
   unconnected = [],
   anchor,
+  fitAnchor = false,
   now: fixed,
   defaultViewMode,
   defaultTimelineOpen,
@@ -578,6 +617,8 @@ export function UsagePopover({
   accounts: UsageAccount[];
   unconnected?: readonly UnconnectedProvider[];
   anchor?: HTMLElement | null;
+  /** Pin Cards view to the anchor width directly above the sidebar strip (0px overflow into chat, #20073). */
+  fitAnchor?: boolean;
   now?: number;
   /** Optional initial view mode override (for isolated previews / tests); when omitted, reads browser-local preference (default "cards"). */
   defaultViewMode?: UsageViewMode;
@@ -714,6 +755,7 @@ export function UsagePopover({
       viewportWidth: vp.width,
       viewportHeight: vp.height,
       anchorRect: rect,
+      fitAnchor,
       prevCols: null,
       providerCount: groups.length || 1,
       viewMode: effectiveViewMode,
@@ -740,6 +782,7 @@ export function UsagePopover({
       viewportWidth: vp.width,
       viewportHeight: vp.height,
       anchorRect: rect,
+      fitAnchor,
       prevCols: effectiveViewMode === "table" ? null : prevColsRef.current,
       providerCount: groups.length || 1,
       viewMode: effectiveViewMode,
@@ -751,7 +794,7 @@ export function UsagePopover({
     prevColsRef.current = next.cols;
     setLayout((cur) => (sameLayout(cur, next) ? cur : next));
     updateScrollEdges(next.availH);
-  }, [anchor, groups.length, effectiveViewMode, tableColCount, updateScrollEdges]);
+  }, [anchor, fitAnchor, groups.length, effectiveViewMode, tableColCount, updateScrollEdges]);
 
   useLayoutEffect(() => {
     if (phase !== "open") {
@@ -766,9 +809,10 @@ export function UsagePopover({
     const vv = window.visualViewport;
     vv?.addEventListener("resize", onResize);
     let ro: ResizeObserver | undefined;
-    if (typeof ResizeObserver !== "undefined" && bodyRef.current) {
+    if (typeof ResizeObserver !== "undefined" && (bodyRef.current || anchor)) {
       ro = new ResizeObserver(() => recompute());
-      ro.observe(bodyRef.current);
+      if (bodyRef.current) ro.observe(bodyRef.current);
+      if (anchor) ro.observe(anchor);
     }
     return () => {
       if (frame && typeof cancelAnimationFrame === "function") cancelAnimationFrame(frame);
@@ -790,6 +834,7 @@ export function UsagePopover({
     const onStarter = typeof location !== "undefined" && (location.pathname === "/persona/new" || (location.pathname === "/persona" && !getState().assistant?.main));
     if (!onStarter) navigate("/persona/new");
   };
+  const flushCards = Boolean(fitAnchor && effectiveViewMode !== "table");
   const bodyStyle = {
     "--usage-cols": String(layout.cols),
     "--usage-col-w": `${layout.colWidth}px`,
@@ -808,6 +853,7 @@ export function UsagePopover({
       data-ready={ready ? "true" : undefined}
       data-cols={layout.cols}
       data-view={viewMode}
+      data-fit-anchor={flushCards ? "true" : undefined}
       className="usage-popover fixed z-50 rounded-card bg-surface shadow-overlay outline-none"
       style={{ left: `${layout.left}px`, bottom: `${layout.bottom}px`, width: `${layout.width}px` }}
       onAnimationEnd={(e) => {
@@ -820,7 +866,7 @@ export function UsagePopover({
         data-scrollable={scrollState.scrollable ? "true" : "false"}
         data-fade-top={scrollState.fadeTop ? "true" : "false"}
         data-fade-bottom={scrollState.fadeBottom ? "true" : "false"}
-        className="usage-popover-scroll p-3"
+        className={cx("usage-popover-scroll", flushCards ? "p-2" : "p-3")}
         style={{ maxHeight: `${layout.availH}px` }}
         onScroll={() => updateScrollEdges(layout.availH)}
       >
@@ -850,19 +896,27 @@ export function UsagePopover({
                     </p>
                   )}
                 </div>
-                <div className="flex shrink-0 items-center gap-1.5">
+                <div className="flex shrink-0 items-center gap-1">
                   {refreshable && (
                     <span data-usage-refresh className="shrink-0">
                       <IconButton icon="retry" size={24} iconSize={13} label={tr("usage.refresh_now")} active={refreshStatus === "loading"} onClick={refreshNow} />
                     </span>
                   )}
                   <UsageViewToggle viewMode={viewMode} onPick={pickViewMode} />
+                  {fitAnchor && onClose && (
+                    <IconButton icon="x" size={24} iconSize={13} label={tr("ui-atoms.close")} onClick={close} />
+                  )}
                 </div>
               </header>
             ) : unconnected.length > 0 ? (
-              <header data-usage-header className="usage-popover-span usage-popover-header flex items-baseline justify-between gap-2 border-b border-line pb-2">
-                <h2 className="truncate text-meta font-semibold text-ink">{tr("usage.title")}</h2>
-                <span className="shrink-0 whitespace-nowrap text-submeta text-ink-3">{tr("usage.unconnected_title")}</span>
+              <header data-usage-header className="usage-popover-span usage-popover-header flex items-center justify-between gap-2 border-b border-line pb-2">
+                <div className="flex min-w-0 items-baseline gap-2">
+                  <h2 className="truncate text-meta font-semibold text-ink">{tr("usage.title")}</h2>
+                  <span className="shrink-0 whitespace-nowrap text-submeta text-ink-3">{tr("usage.unconnected_title")}</span>
+                </div>
+                {fitAnchor && onClose && (
+                  <IconButton icon="x" size={24} iconSize={13} label={tr("ui-atoms.close")} onClick={close} />
+                )}
               </header>
             ) : null}
             {pinnedIds.length > 0 && (accounts.length > 0 || unconnected.length > 0) && (
@@ -889,13 +943,29 @@ export function UsagePopover({
               </>
             ) : (
               groups.map((g) => (
-                <ProviderCard key={g.provider} g={g} now={now} pinnedSet={pinnedSet} overlaps={overlaps} onEditAlias={editAlias} />
+                <ProviderCard key={g.provider} g={g} now={now} pinnedSet={pinnedSet} overlaps={overlaps} onEditAlias={editAlias} compact={flushCards} />
               ))
             )}
             {(timelineRows.length > 0 || unconnected.length > 0) && (
               <div className={cx("usage-popover-span flex flex-col gap-0.5", accounts.length > 0 && "usage-popover-footer")}>
-                <UnifiedTimelineSection groups={groups} rows={timelineRows} open={timelineOpen} onToggle={toggleTimeline} now={now} />
+                <UnifiedTimelineSection groups={groups} rows={timelineRows} open={timelineOpen} onToggle={toggleTimeline} now={now} compact={flushCards} />
                 <UnconnectedSection providers={unconnected} collapsible={accounts.length > 0} open={unconnectedOpen} onToggle={toggleUnconnected} onConnect={askAssistant} />
+              </div>
+            )}
+            {accounts.length > 0 && (
+              <div className="usage-popover-span flex justify-end">
+                {/* the same cards on the Resources page's quota section, beside the tokens and the computers (#21789) */}
+                <button
+                  type="button"
+                  data-usage-view-in-resources
+                  className="text-submeta font-medium text-accent-ink hover:underline"
+                  onClick={() => {
+                    onClose?.();
+                    navigate({ name: "machines" }, false, { resourcesSection: "quotas" });
+                  }}
+                >
+                  {tr("usage.view_in_resources")} ›
+                </button>
               </div>
             )}
           </div>
@@ -945,6 +1015,7 @@ function ProviderCard({
   pinnedSet,
   overlaps,
   onEditAlias,
+  compact = false,
   className,
 }: {
   g: ProviderGroup;
@@ -952,6 +1023,7 @@ function ProviderCard({
   pinnedSet: ReadonlySet<string>;
   overlaps: ReadonlyMap<string, string>;
   onEditAlias: (a: PopoverAccount) => void;
+  compact?: boolean;
   className?: string;
 }) {
   const title = providerTitle(g.provider);
@@ -983,11 +1055,15 @@ function ProviderCard({
     <section
       data-usage-provider={g.provider}
       aria-label={title}
-      className={cx("usage-popover-card @container flex flex-col gap-2 rounded-control border border-line bg-surface p-2.5", className)}
+      className={cx(
+        "usage-popover-card @container flex flex-col rounded-control border border-line",
+        compact ? "gap-1.5 bg-inset p-2" : "gap-2 bg-surface p-2.5",
+        className,
+      )}
     >
       <header className="relative flex items-center gap-1.5">
         <span className="flex min-w-0 flex-1 items-center gap-1.5">
-          <span aria-hidden data-provider-dot={g.provider} className="size-2 shrink-0 rounded-full" style={{ background: providerHue(g.provider) }} />
+          <AgentMark agent={g.provider} label={title} size={14} decorative className="text-ink" />
           <h3 className="truncate text-meta font-semibold text-ink">{title}</h3>
           {mergedSingle && singlePlan && (
             <span data-usage-plan className="max-w-36 shrink-0 truncate whitespace-nowrap rounded-chip bg-inset px-1.5 py-px text-submeta font-medium text-ink-2" title={singlePlan}>
@@ -1048,8 +1124,11 @@ export function UsagePanel({
   defaultTimelineOpen,
   defaultUnconnectedOpen,
   refreshable = usageCanRefresh(),
+  inPage,
 }: {
   onClose: () => void;
+  /** On the Resources page (#21789): its section's own, no panel header (its actions on a row of their own) and no scroll of its own. */
+  inPage?: boolean;
   accounts?: UsageAccount[];
   unconnected?: readonly UnconnectedProvider[];
   now?: number;
@@ -1137,16 +1216,14 @@ export function UsagePanel({
   const effectiveViewMode: UsageViewMode = accounts.length > 0 ? viewMode : "cards";
 
   return (
-    <div data-usage-panel data-view={effectiveViewMode} className="flex min-h-0 flex-1 flex-col bg-surface">
+    <div data-usage-panel data-view={effectiveViewMode} data-in-page={inPage || undefined} className={inPage ? undefined : "flex min-h-0 flex-1 flex-col bg-surface"}>
       {controlledUnconnected === undefined && (
         <UsageUnconnectedLoader accounts={controlledAccounts ?? storeAccounts} onChange={setLoadedUnconnected} />
       )}
-      <PanelHeader
-        icon="activity"
-        title={tr("usage.title")}
-        subtitle={hasAnyWindows ? tr("usage.card_sort_subtitle") : (!accounts.length && unconnected.length > 0 ? tr("usage.unconnected_title") : undefined)}
-        actions={
+      {(() => {
+        const actions = (
           <div className="flex shrink-0 items-center gap-1.5">
+            {(accounts.some((a) => canonicalUsageProvider(a.provider) === "antigravity") || unconnected.some((p) => canonicalUsageProvider(p.agent ?? "") === "antigravity" || canonicalUsageProvider(p.id) === "antigravity")) && <QuotaRecheckButton onCheck={queryAGYQuota} />}
             {accounts.length > 0 && refreshable && (
               <span data-usage-refresh className="shrink-0">
                 <IconButton icon="retry" size={24} iconSize={13} label={tr("usage.refresh_now")} active={refreshStatus === "loading"} onClick={refreshNow} />
@@ -1154,10 +1231,19 @@ export function UsagePanel({
             )}
             {accounts.length > 0 && <UsageViewToggle viewMode={viewMode} onPick={pickViewMode} />}
           </div>
-        }
-        onClose={onClose}
-      />
-      <div data-usage-panel-body className="@container min-h-0 flex-1 overflow-y-auto p-3">
+        );
+        if (inPage) return <div className="flex items-center justify-end gap-1.5 pb-2">{actions}</div>;
+        return (
+          <PanelHeader
+            icon="activity"
+            title={tr("usage.title")}
+            subtitle={hasAnyWindows ? tr("usage.card_sort_subtitle") : (!accounts.length && unconnected.length > 0 ? tr("usage.unconnected_title") : undefined)}
+            actions={actions}
+            onClose={onClose}
+          />
+        );
+      })()}
+      <div data-usage-panel-body className={inPage ? "@container" : "@container min-h-0 flex-1 overflow-y-auto p-3"}>
         <div className="flex flex-col gap-2.5">
           {(refreshStatus || detailsUnavailable) && (
             <div className="flex flex-col gap-0.5">
@@ -1297,10 +1383,8 @@ function PinToggle({
 /** A file sample is inspectable even when the hub has no current subscription reading. */
 function HistoricalReading({ a, now }: { a: UsageAccount; now: number }) {
   return (
-    <details className="rounded-control bg-inset px-2.5 text-submeta text-ink-2">
-      <summary className="min-h-11 cursor-pointer break-words py-3.5 font-medium">
-        {[tr("usage.codex_local_reading"), sourceNames(a).join(" · "), sampleAge(a.sampled_at, now)].filter(Boolean).join(" · ")}
-      </summary>
+    <DisclosureSection data-usage-historical-reading className="rounded-control bg-inset px-2.5 text-submeta text-ink-2" headerClassName="flex min-h-11 w-full min-w-0 items-center gap-2 py-3.5 font-medium"
+      header={<span className="min-w-0 break-words">{[tr("usage.codex_local_reading"), sourceNames(a).join(" · "), sampleAge(a.sampled_at, now)].filter(Boolean).join(" · ")}</span>}>
       <p className="mt-1 leading-snug">{tr("usage.codex_local_explanation")}</p>
       <time dateTime={a.sampled_at} className="text-ink-3">{formatDate(a.sampled_at, { dateStyle: "medium", timeStyle: "short" })}</time>
       <dl className="mt-1 flex flex-col gap-1 pb-2">
@@ -1318,7 +1402,7 @@ function HistoricalReading({ a, now }: { a: UsageAccount; now: number }) {
           </div>
         ))}
       </dl>
-    </details>
+    </DisclosureSection>
   );
 }
 
@@ -1357,7 +1441,7 @@ function AccountSection({
   const renderBody = () => (
     <>
       {a.balance && (
-        <div data-usage-balance className="flex items-baseline justify-between gap-2 rounded-control bg-inset px-2.5 py-2">
+        <div data-usage-balance className="flex items-baseline justify-between gap-2 rounded-control border border-line/60 bg-surface/80 px-2.5 py-1.5">
           <span className="text-xs text-ink-3">{tr("usage.balance_label")}</span>
           <span className={cx("text-sm font-medium tabular-nums", a.stale ? "text-ink-2" : balanceEmpty(a.balance) ? "text-orange" : "text-ink")}>{balanceText(a.balance)}</span>
         </div>
@@ -1390,15 +1474,17 @@ function AccountSection({
             />
           );
         }
+        const groupMark = section.source === "model" ? modelMarkAgent(section.title) : undefined;
         return (
           <div key={section.key} data-usage-window-group={section.title} className="flex flex-col gap-1 border-l-2 border-line pl-2">
             <div
               data-usage-group-title
               data-usage-model={section.source === "model" ? section.title : undefined}
-              className="truncate text-submeta font-medium text-ink-2"
+              className="flex items-center gap-1 truncate text-submeta font-medium text-ink-2"
               title={section.title}
             >
-              {section.title}
+              {groupMark && <AgentMark agent={groupMark} size={11} decorative className="text-ink" />}
+              <span className="min-w-0 truncate">{section.title}</span>
             </div>
             <div className="flex flex-col gap-1">
               {section.windows.map((w) => {
@@ -1991,12 +2077,14 @@ function UnifiedTimelineSection({
   open,
   onToggle,
   now,
+  compact = false,
 }: {
   groups: readonly ProviderGroup[];
   rows: readonly UnifiedTimelineRow[];
   open: boolean;
   onToggle: () => void;
   now: number;
+  compact?: boolean;
 }) {
   if (!rows.length) return null;
   const next = nextTimelineReset(rows);
@@ -2008,22 +2096,22 @@ function UnifiedTimelineSection({
         aria-expanded={open}
         aria-label={open ? tr("usage.timeline_toggle_hide") : tr("usage.timeline_toggle_show")}
         onClick={onToggle}
-        className="flex w-full items-center gap-2 rounded-control px-2 py-1.5 text-left text-submeta transition-colors hover:bg-hover/60"
+        className="flex w-full items-center gap-1.5 rounded-control px-1.5 py-1.5 text-left text-submeta transition-colors hover:bg-hover/60"
       >
-        <span className="inline-flex shrink-0 items-center gap-1.5 font-medium text-ink-2">
+        <span className="inline-flex shrink-0 items-center gap-1 font-medium text-ink-2">
           <Icon name="clock" size={12} className="shrink-0 text-ink-3" />
           <span className="whitespace-nowrap">{tr("usage.timeline_title")}</span>
         </span>
         {!open && next ? (
           <span
             data-usage-timeline-summary
-            className="flex min-w-0 flex-1 items-baseline justify-end gap-1 text-ink-3"
+            className="flex min-w-0 flex-1 items-baseline justify-end gap-1 overflow-hidden text-ink-3"
             title={tr("usage.timeline_next", { name: next.accountName, window: next.label, remaining: remainingText(next.remainingMs) })}
           >
-            <span className="shrink-0 whitespace-nowrap">{tr("usage.timeline_next_prefix")}</span>
-            <span data-usage-timeline-next-name className="min-w-0 truncate">{next.accountName}</span>
+            {!compact && <span className="shrink-0 whitespace-nowrap">{tr("usage.timeline_next_prefix")}</span>}
+            <span data-usage-timeline-next-name className={compact ? "sr-only" : "min-w-0 truncate"}>{next.accountName}</span>
             <span data-usage-timeline-next-time className="shrink-0 whitespace-nowrap tabular-nums text-ink-2">
-              {`· ${next.label} · ${compactResetText(next.resetsAt, now)}`}
+              {compact ? `${next.label} · ${compactResetText(next.resetsAt, now)}` : `· ${next.label} · ${compactResetText(next.resetsAt, now)}`}
             </span>
           </span>
         ) : (
@@ -2317,10 +2405,10 @@ function WindowRow({
   const rowTitle = [display.span, display.caption, shown(remaining), paceVerdict, fullResetWithPaused, display.note].filter(Boolean).join(" · ");
   const pinLabel = windowPinLabel(name, w, pinned);
   const gridCols = align.hasReset
-    ? "grid-cols-[1.75rem_minmax(2.5rem,1fr)_2.25rem_3.75rem_0.75rem] @[300px]:grid-cols-[1.75rem_minmax(2.5rem,1fr)_2.25rem_6.75rem_0.75rem]"
+    ? "grid-cols-[1.5rem_minmax(1.5rem,1fr)_2.125rem_3rem_0.625rem] @[300px]:grid-cols-[1.75rem_minmax(2.5rem,1fr)_2.25rem_6.75rem_0.75rem]"
     : align.hasDetail
-      ? "grid-cols-[1.75rem_minmax(2.5rem,1fr)_2.25rem_0.75rem]"
-      : "grid-cols-[1.75rem_minmax(2.5rem,1fr)_2.25rem]";
+      ? "grid-cols-[1.5rem_minmax(1.5rem,1fr)_2.125rem_0.625rem] @[300px]:grid-cols-[1.75rem_minmax(2.5rem,1fr)_2.25rem_0.75rem]"
+      : "grid-cols-[1.5rem_minmax(1.5rem,1fr)_2.125rem] @[300px]:grid-cols-[1.75rem_minmax(2.5rem,1fr)_2.25rem]";
   const pinOverlay = !pinned && !align.hasPinnedWindow;
   return (
     <div className="flex flex-col">
@@ -2336,7 +2424,7 @@ function WindowRow({
           disabled={!hasDetail}
           onClick={() => hasDetail && setExpanded((v) => !v)}
           className={cx(
-            "grid min-w-0 flex-1 items-center gap-x-1.5 rounded-sm text-left text-submeta [@media(pointer:coarse)]:min-h-11",
+            "grid min-w-0 flex-1 items-center gap-x-1 @[300px]:gap-x-1.5 rounded-sm text-left text-submeta [@media(pointer:coarse)]:min-h-11",
             gridCols,
             hasProtect && !display.caption && "mt-3.5",
             hasDetail && "hover:bg-hover/60",
@@ -2355,7 +2443,7 @@ function WindowRow({
               {display.caption}
             </span>
           )}
-          <span data-window-span className="col-start-1 w-7 truncate text-ink-2">{display.span}</span>
+          <span data-window-span className="col-start-1 truncate text-ink-2">{display.span}</span>
           <span className={cx("col-start-2 block min-w-0", stale && "opacity-70")}>
             <Meter
               remaining={remaining}
@@ -2367,7 +2455,7 @@ function WindowRow({
               tall
             />
           </span>
-          <span data-usage-percent className={cx("col-start-3 w-9 whitespace-nowrap text-right font-medium tabular-nums", stale ? "text-ink-2" : TONE_TEXT[tone])}>
+          <span data-usage-percent className={cx("col-start-3 whitespace-nowrap text-right font-medium tabular-nums", stale ? "text-ink-2" : TONE_TEXT[tone])}>
             {shown(remaining)}
           </span>
           {align.hasReset && (

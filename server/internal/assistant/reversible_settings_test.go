@@ -620,7 +620,7 @@ func TestReversibleSettingAllowlistIsExactAndNotAgentWritable(t *testing.T) {
 			t.Errorf("reversibleSettingAutoApproved(%q) = %v, want %v", o.Key, got, want)
 		}
 	}
-	for _, key := range []string{autoApproveReversibleSettingsKey, "direction.d1.prompt", "mail.accounts", "inbox.rules", "notifications.low_distraction", "extension.x"} {
+	for _, key := range []string{autoApproveReversibleSettingsKey, "direction.d1.prompt", "mail.accounts", "inbox.rules", "notifications.low_distraction", "extension.x", "extension.sample-ext.enabled"} {
 		if reversibleSettingAutoApproved(key) {
 			t.Errorf("forwarded or dynamic key %q is auto-approved", key)
 		}
@@ -677,6 +677,7 @@ func TestSensitiveSettingsStillRequireApprovalWhenSwitchOn(t *testing.T) {
 		{key: "assistant.review_sample_percent", value: `99`},
 		{key: "assistant.leaders", value: `[]`},
 		{key: "assistant.background_supervisor_keeps_context", value: `true`},
+		{key: "assistant.main_handoff_skips_background", value: `true`},
 		{key: "assistant.interject_background", value: `true`},
 		{key: "assistant.claude_interactive", value: `true`},
 		{key: "assistant.load_all_tools", value: `true`},
@@ -688,6 +689,7 @@ func TestSensitiveSettingsStillRequireApprovalWhenSwitchOn(t *testing.T) {
 		{key: "assistant.auto_supervision_messages", value: `false`},
 		{key: "assistant.main_supervises_own_tasks", value: `false`},
 		{key: "assistant.supervision_batch_minutes", value: `45`},
+		{key: "assistant.question_timeout_minutes", value: `30`},
 	} {
 		t.Run(tc.key, func(t *testing.T) {
 			s, _ := newReversibleSettingService(t, true)

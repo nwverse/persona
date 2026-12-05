@@ -37,6 +37,17 @@ func RuntimeSocketPath() string {
 // runtimeCallTimeout bounds one node → runtime call; a history page of a long session is the slow one.
 var runtimeCallTimeout = 30 * time.Second
 
+// agyRuntimeColdCallTimeout bounds node → Antigravity companion calls (session.send, /compact, session.modes)
+// that may cold-start an agy acp worker through agy_cold_start_gate, initialize, origin attestation, and loadSession.
+var agyRuntimeColdCallTimeout = 2 * time.Minute
+
+func runtimeSendCallTimeout(h *runtimeConn) time.Duration {
+	if h != nil && h.agent() == agyAgent {
+		return agyRuntimeColdCallTimeout
+	}
+	return runtimeCallTimeout
+}
+
 // runtimeIDRe: runtime ids and the session ids a runtime may use. Wider than validID (DSH names them session-<uuid>), never a path.
 var runtimeIDRe = lazyre.New(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$`)
 
@@ -52,7 +63,10 @@ type runtimeHello struct {
 	// Instance identifies the process behind the connection (the SDK makes one per runtime it creates): a reconnect
 	// says the same, another process configured with the same runtime id does not and is refused (runtime_conflict).
 	// Empty from older runtimes.
-	Instance string `json:"instance,omitempty"`
+	Instance         string `json:"instance,omitempty"`
+	CompanionSource  string `json:"companion_source,omitempty"`
+	CompanionHash    string `json:"companion_hash,omitempty"`
+	CompanionVersion string `json:"companion_version,omitempty"`
 	// Launcher, when set, is offered in the new-session form; session.start with it goes to this runtime.
 	Launcher string `json:"launcher,omitempty"`
 	// LauncherModel is what the form shows next to the launcher (e.g. the runtime's default model).
@@ -60,6 +74,9 @@ type runtimeHello struct {
 	// Launchers are more entries for the form, each with the agent it starts and its models: a runtime running
 	// several agents (Paseo: one per provider, runtimecontrol.go). runtime.launchers replaces them later.
 	Launchers []runtimeLauncher `json:"launchers,omitempty"`
+	// HostPIDs optionally names local desktop host processes (such as Antigravity Desktop's language_server)
+	// managed as siblings of a local companion runtime so child tools/shells can be OS-lineage verified for A2A.
+	HostPIDs []int `json:"host_pids,omitempty"`
 	// Package is the code the runtime runs when this node can keep it up to date (runtimepkg, docs/integrations/runtimes.md "Auto-update"):
 	// its package name and hash. A different hash than the node's gets an update offer in the reply.
 	Package *struct {
@@ -89,6 +106,10 @@ type runtimeHello struct {
 		// InboxPolicy: the built-in companion enforces Persona's Inbox origin attestation and isolation policy
 		// before exposing tools or running turns on origin:inbox.
 		InboxPolicy bool `json:"inbox_policy,omitempty"`
+		// GuestIsolation: the verified runtime enforces Persona's Guest isolation attestation and policy contract
+		// (stripped built-in tools, isolated owner setup, strict MCP tool allowlist, clean teardown) for guest
+		// conversations such as meeting.room (#20011). Opt-in; default false.
+		GuestIsolation bool `json:"guest_isolation,omitempty"`
 		// AssistantEnvironment: the local runtime applies the generic Assistant process environment (including
 		// session-scoped gate proxy addresses, never Auth-held credentials or raw upstream sockets) only to dedicated
 		// Assistant workers, including replacements, and never to shared ordinary-Agent workers.
@@ -132,6 +153,9 @@ type runtimeHello struct {
 		// History: sessions.history goes to it (its driver's listHistory), for sessions active in a time window,
 		// inactive ones too (sessions_history.go).
 		History bool `json:"history"`
+		// BinaryUpdate: runtime.binary_update updates the companion's CLI binary path in place so new sessions
+		// spawn on the updated binary immediately while active turns finish on their existing workers (#21106).
+		BinaryUpdate bool `json:"binary_update,omitempty"`
 	} `json:"caps"`
 	// CodexClaims are the Codex app-server instances the runtime serves itself, which the node leaves to it
 	// (codex_instance_claims.go): a runtime on the socket's, never a daemon's.
@@ -140,8 +164,9 @@ type runtimeHello struct {
 
 // runtimeConn is one connected runtime.
 type runtimeConn struct {
-	serial int
-	peer   *rpc.Peer
+	serial    int
+	peer      *rpc.Peer
+	readSched runtimeReadGate // per-runtime foreground read/watch priority over bulk backfill
 
 	mu sync.Mutex
 	// drop ends the connection (RuntimeHost.serve's); nil in tests that make connections by hand.
@@ -178,7 +203,10 @@ type runtimeConn struct {
 	codexThreads map[string]string
 	// agyPaneBackground holds running tasks projected for a live terminal when the ACP row hides them.
 	agyPaneBackground map[string][]proto.BackgroundTask
-	agyPreviews       map[string]agyPreview
+	// agyNative: the rows whose conversation Persona neither started nor continued, as the last list said
+	// (agy_native, agyexited.go). An older companion says nothing, and none is.
+	agyNative   map[string]bool
+	agyPreviews map[string]agyPreview
 	// inputWaits is bound to this connection, guarded by runtimeRegistry.mu.
 	inputWaits map[runtimeInputKey]*runtimeInputWait
 	// workspaces are its own workspaces, as its last runtime.workspaces said (caps.workspaces, runtimeworkspaces.go);
@@ -190,10 +218,17 @@ type runtimeConn struct {
 	// builtinAgy is true only when RuntimeHost.registerRuntime verified this connection matches the built-in
 	// Antigravity companion instance it spawned (agybridge.go).
 	builtinAgy bool
+	// updateOnly is true when an outdated external agy companion advertising a self-updatable agy package
+	// completed an update-only runtime.hello without registering as the active runtime: it may fetch
+	// updatePackage via runtime.package to converge while events are ignored and other RPCs are refused.
+	updateOnly    bool
+	updatePackage string
+	updateRuntime string
 	// pid is the process at the other end of the runtime socket; 0 when not known (a daemon's link, the Orca bridge,
 	// a system that does not tell). A runtime running the assistant vouches for its descendants' MCP servers
-	// (mcpAssistantOf).
-	pid int
+	// (mcpAssistantOf). hostPIDs optionally records verified sibling desktop host PIDs (runtime.host_pids).
+	pid      int
+	hostPIDs []int
 	// superseded is true once a newer runtime.hello of the same runtime replaced this connection as stale (guarded by
 	// runtimeRegistry.mu).
 	superseded bool
@@ -224,6 +259,40 @@ func (h *runtimeConn) id() string {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return h.hello.Runtime
+}
+
+// isUpdateOnly reports whether this connection completed an update-only hello without registering as an active runtime.
+func (h *runtimeConn) isUpdateOnly() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.updateOnly
+}
+
+// packageAccess returns the registered runtime id (if ready) and any update-only package/runtime grant.
+func (h *runtimeConn) packageAccess() (runtimeID, updatePackage, updateRuntime string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.hello.Runtime, h.updatePackage, h.updateRuntime
+}
+
+// instance is the runtime's instance identifier from hello ("" before hello or when omitted).
+func (h *runtimeConn) instance() string {
+	if h == nil {
+		return ""
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.hello.Instance
+}
+
+// supportsBinaryUpdate reports whether the runtime can switch new workers to an updated CLI binary live.
+func (h *runtimeConn) supportsBinaryUpdate() bool {
+	if h == nil {
+		return false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.hello.Caps.BinaryUpdate
 }
 
 // agent is the agent its sessions run.
@@ -356,6 +425,47 @@ func (n *Node) runtimeSupportsInbox(h *runtimeConn) bool {
 	return true
 }
 
+// guestIsolationLocked reports whether h is a verified built-in companion that satisfies Persona's Guest isolation
+// policy trust boundary (caps.guest_isolation). Callers hold h.mu.
+func (h *runtimeConn) guestIsolationLocked() bool {
+	return h != nil && h.builtinAgy && h.daemon == "" && h.hello.Runtime == agyRuntimeID &&
+		h.hello.Caps.Assistant && h.hello.Caps.GuestIsolation && h.hello.Caps.AssistantEnvironment && !h.hello.Caps.RemoteAgent
+}
+
+// guestIsolation reports whether the runtime satisfies Persona's Guest isolation trust boundary (caps.guest_isolation).
+func (h *runtimeConn) guestIsolation() bool {
+	if h == nil {
+		return false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.guestIsolationLocked()
+}
+
+// runtimeSupportsGuest reports whether h is an attested runtime advertising full Guest isolation support
+// (caps.guest_isolation). External runtimes, daemons, remote agents, and older companions are refused fail-closed.
+func (n *Node) runtimeSupportsGuest(h *runtimeConn) bool {
+	if n == nil || !n.isBuiltinAgyRuntime(h) || !h.guestIsolation() {
+		return false
+	}
+	if n.runtimeHost != nil {
+		h.mu.Lock()
+		inst := h.hello.Instance
+		peer := h.pid
+		h.mu.Unlock()
+		cur := n.runtimeHost.builtinAgyInstance()
+		if cur == "" || cur != inst {
+			return false
+		}
+		if spawned := n.runtimeHost.builtinAgyPID(); spawned > 0 && (runtime.GOOS == "linux" || runtime.GOOS == "darwin") {
+			if peer <= 0 || (peer != spawned && !strictDescendant(peer, spawned, parentPID)) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // assistantEnvironment permits local, dedicated-worker runtimes to opt into the generic Assistant environment
 // (with session-scoped local gate proxy addresses for Auth-backed / relayed gates). A daemon or remote-agent
 // runtime can run off-machine or without local filesystem access, where local command paths and local proxy
@@ -460,6 +570,26 @@ func clipRuntimeTaskText(t string) string {
 		return string(r[:maxRuntimeTaskText]) + "…"
 	}
 	return t
+}
+
+// runtimePlan keeps a runtime row's plan within the PlanInfo contract (docs/integrations/agent-goal.md "Plan"):
+// positive Total, Done within [0, Total], Current on one line clipped to 120 runes, bounded valid Items, and At in UTC.
+func runtimePlan(p *proto.PlanInfo) *proto.PlanInfo {
+	if p == nil || p.Total <= 0 {
+		return nil
+	}
+	cp := *p
+	if cp.Done < 0 {
+		cp.Done = 0
+	} else if cp.Done > cp.Total {
+		cp.Done = cp.Total
+	}
+	cp.Current = proto.ClipPlanLine(cp.Current)
+	cp.Items = proto.SanitizePlanSteps(p.Items)
+	if !cp.At.IsZero() {
+		cp.At = cp.At.UTC()
+	}
+	return &cp
 }
 
 // runtimeBackground bounds and sanitizes task metadata from the runtime wire.

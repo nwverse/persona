@@ -202,18 +202,19 @@ describe("sidebar usage card setting", () => {
     expect(host.textContent).toContain(t("usage.not_connected"));
   });
 
-  it("keeps unconnected providers in the usage panel when quota accounts exist, without cluttering the sidebar strip", async () => {
+  it("keeps unconnected providers in the sidebar-flush usage popover when quota accounts exist, without cluttering the sidebar strip", async () => {
     accounts = [{ ...baseAccount, windows: [{ ...baseAccount.windows[0], used_percent: 86 }] }];
-    await act(async () => root.render(<><SidebarUsage /><SidePanel /></>));
+    await act(async () => root.render(<SidebarUsage />));
     await act(async () => { await vi.dynamicImportSettled(); });
     expect(host.querySelector("[data-usage-unconnected]")).toBeNull();
     const strip = host.querySelector<HTMLButtonElement>("[data-usage-bars] button")!;
     await act(async () => strip.click());
     await act(async () => { await vi.dynamicImportSettled(); });
-    const panel = document.body.querySelector("[data-usage-panel]")!;
-    expect(panel.textContent).toContain("Claude Code");
-    await act(async () => panel.querySelector<HTMLButtonElement>("[data-usage-unconnected-toggle]")!.click());
-    expect(panel.textContent).toContain(t("usage.connect_action"));
+    const popover = document.body.querySelector('[data-usage-popover="open"]')!;
+    expect(popover.getAttribute("data-fit-anchor")).toBe("true");
+    expect(popover.textContent).toContain("Claude Code");
+    await act(async () => popover.querySelector<HTMLButtonElement>("[data-usage-unconnected-toggle]")!.click());
+    expect(popover.textContent).toContain(t("usage.connect_action"));
   });
 
   it("is gone once the setting is off, and back when it is turned on", async () => {
@@ -237,7 +238,7 @@ describe("sidebar usage card setting", () => {
     await act(async () => always.click());
     expect(localStorage.getItem(SIDEBAR_USAGE_KEY)).toBe("always");
     expect(host.querySelector("[data-usage-bars]")?.textContent).toContain("账号 a");
-    expect(host.querySelector("[data-usage-bars]")?.innerHTML).toContain("bg-green");
+    expect(host.querySelector("[data-usage-ring]")?.getAttribute("data-tone")).toBe("green");
   });
 
   it("moves the alert level: a quota with 40% left turns orange and shows from a level of 50", async () => {
@@ -250,7 +251,7 @@ describe("sidebar usage card setting", () => {
     await act(async () => setUsageAlertAt(50));
     expect(localStorage.getItem(SIDEBAR_USAGE_ALERT_KEY)).toBe("50");
     expect(slider().value).toBe("50");
-    expect(host.querySelector("[data-usage-bars]")?.innerHTML).toContain("bg-orange");
+    expect(host.querySelector("[data-usage-ring]")?.getAttribute("data-tone")).toBe("orange");
     // The slider stores as it moves; its late commit (600 ms after a key) stores nothing, so it cannot undo a newer value
     // another tab wrote meanwhile.
     const set = vi.spyOn(Storage.prototype, "setItem");

@@ -357,9 +357,11 @@ func (h *Hub) sendMessageOnce(w http.ResponseWriter, r *http.Request, m *Machine
 		if isText && personSent(r.Context()) {
 			spoke.Text = text
 			spoke.ClientMsgID = wireids.ClientMsgID(clientMsgID)
-			// Owner provenance (#15641) marks owner input to an Agent only, never the assistant's own conversations.
+			// Provenance (#15641) marks a send to an Agent only, never the assistant's own conversations, and says
+			// which route it came through: any full device opens the Agent-message route, so a send through it is not
+			// the owner's own input (#22055).
 			if terminal {
-				spoke.Source = assistantwire.OwnerInputTerminal
+				spoke.Source = assistantwire.InputAgentMessage
 			} else if !m.isAssistant(spokeSession) {
 				spoke.Source = assistantwire.OwnerInputApp
 			}
@@ -389,7 +391,7 @@ func (h *Hub) sendMessageOnce(w http.ResponseWriter, r *http.Request, m *Machine
 					return
 				}
 			}
-			writeSendAssistantErr(w, err)
+			writeSendAssistantErr(w, r, err)
 			return
 		}
 		if target, _ := p["owner_approval_handled"].(string); target != "" {
@@ -427,7 +429,7 @@ func (h *Hub) sendMessageOnce(w http.ResponseWriter, r *http.Request, m *Machine
 		external = found && row.SourceKind != ""
 	}
 	if external && id == "" {
-		callErr(w, &rpc.Error{Code: "codex_send_guard", Message: i18n.T(l, "hub-send.guard_need_id"), Data: json.RawMessage(`{"delivered":"none"}`)})
+		callErr(w, r, &rpc.Error{Code: "codex_send_guard", Message: i18n.T(l, "hub-send.guard_need_id"), Data: json.RawMessage(`{"delivered":"none"}`)})
 		return
 	}
 	if apply, _ := p["apply_switch"].(bool); id != "" && known && !assistantConv && todoID == "" && !fresh && !apply &&
@@ -607,7 +609,7 @@ func (h *Hub) deliverOnce(ctx context.Context, m *Machine, p map[string]any) (in
 		}
 		if outcome == "" && errors.Is(err, errManagerOffline) {
 			rec := &bufferedResponse{header: http.Header{}, lang: h.contextLang(ctx)}
-			writeSendAssistantErr(apierr.WithMachine(rec, m.name()), &rpc.Error{Code: assistantwire.CodeAssistantOffline, Message: errAssistantOffline.Error()})
+			writeSendAssistantErr(apierr.WithMachine(rec, m.name()), nil, &rpc.Error{Code: assistantwire.CodeAssistantOffline, Message: errAssistantOffline.Error()})
 			return rec.status, rec.body.Bytes(), outcome
 		}
 		status, body := callErrBytesOnMachine(h.contextLang(ctx), m.name(), apierr.OnMachine(err, m.name())) // claude_missing on "<name>'s MacBook"
@@ -748,7 +750,7 @@ func callErrBytes(l i18n.Lang, err error) (int, []byte) {
 
 func callErrBytesOnMachine(l i18n.Lang, machine string, err error) (int, []byte) {
 	rec := &bufferedResponse{header: http.Header{}, lang: l}
-	callErr(apierr.WithMachine(rec, machine), err)
+	callErrNoRequest(apierr.WithMachine(rec, machine), err)
 	return rec.status, rec.body.Bytes()
 }
 
@@ -889,7 +891,7 @@ func heldBody(err error) (int, []byte) {
 // writeSendAssistantErr answers an assistant error during sendMessageOnce / todoHandoff (before ClaimSend and
 // deliverOnce touch a node): 503 assistant_offline explicitly states delivered:"none" and retryable:true so clients
 // know nothing was sent and can safely retry once the assistant is back.
-func writeSendAssistantErr(w http.ResponseWriter, err error) {
+func writeSendAssistantErr(w http.ResponseWriter, r *http.Request, err error) {
 	var re *rpc.Error
 	if errors.As(err, &re) && re.Code == assistantwire.CodeAssistantOffline {
 		body := apierr.CodeBody(w, http.StatusServiceUnavailable, assistantwire.CodeAssistantOffline, errAssistantOffline)
@@ -899,7 +901,7 @@ func writeSendAssistantErr(w http.ResponseWriter, err error) {
 		writeErrorBody(w, http.StatusServiceUnavailable, body)
 		return
 	}
-	writeAssistantErr(w, err)
+	writeAssistantErr(w, r, err)
 }
 
 func rpcCodeOf(err error) string {

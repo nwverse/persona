@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_conversation
+
 package assistant
 
 import (
@@ -135,7 +137,7 @@ func TestConversationSwitchCancelWhileWaitingForPreparation(t *testing.T) {
 				if err := r.d.PutConversationHandoff(ctx, item.Machine, item.ConversationID, item.OperationID, json.RawMessage(`{"summary":"saved handoff"}`)); err != nil {
 					t.Fatal(err)
 				}
-				if won, err := r.d.ClaimConversationPreparation(ctx, item.Machine, item.ConversationID, item.OperationID); err != nil || !won {
+				if won, err := r.d.ClaimConversationPreparation(ctx, item.Machine, item.ConversationID, item.OperationID, ""); err != nil || !won {
 					t.Fatalf("preparation claim: won=%t, err=%v", won, err)
 				}
 			}

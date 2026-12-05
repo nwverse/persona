@@ -29,7 +29,7 @@ const systemMarks: Map<string, Resource> = new Map<string, Resource>([
 @ComponentV2
 export struct DeviceMark {
   @Param family: string = '';
-  @Param fallback: Resource = Symbols.device;
+  @Param fallback: Resource = Symbols.machine;
   @Param tint: ResourceColor = Colors.ink;
   @Param markSize: number = Tokens.symbol;
 

@@ -229,22 +229,41 @@ enum DevGrouping: String, CaseIterable, Identifiable {
     }
 }
 
-/// How the Agents list orders its agents (the same menu; remembered): the state first (default), or the latest update
-/// only. Under By Status the sections are the states, so only the rows' order inside them is the time either way.
+/// How the Agents list orders its agents (the same menu): the state first (default), the latest update only, or the
+/// fixed layout of computers, spaces, tabs and panes (#21953, the web's and Android's Fixed Order). Under By Status the
+/// sections are the states, so only the rows' order inside them is the time either way. The hub keeps one choice every
+/// device follows (`AgentsDisplayStore.sort`, #18750); this device's own (`dev.sort`) is for a hub that keeps none.
 enum AgentSort: String, CaseIterable, Identifiable {
-    case state, updated
+    case state, updated, structural
     var id: String { rawValue }
     var title: String {
         switch self {
         case .state: String(localized: "By Status [Chats View 8464f8]")
         case .updated: String(localized: "Recently Updated")
+        case .structural: String(localized: "Fixed Order")
         }
     }
     var symbol: String {
         switch self {
         case .state: Theme.Icon.byState
         case .updated: Theme.Icon.time
+        case .structural: Theme.Icon.fixedOrder
         }
+    }
+
+    /// The hub's word for it (`sort` of `/api/v1/agents/display-settings`): By Status is the hub's `priority`.
+    var hubWord: String {
+        switch self {
+        case .state: "priority"
+        case .updated: "updated"
+        case .structural: "structural"
+        }
+    }
+
+    /// The order a hub's word names; nil for "" (nobody chose one) and a word this app does not know.
+    init?(hubWord: String?) {
+        guard let match = Self.allCases.first(where: { $0.hubWord == hubWord }) else { return nil }
+        self = match
     }
 }
 
@@ -288,10 +307,11 @@ nonisolated enum AgentFilter: String, CaseIterable, Identifiable, Sendable {
     }
     /// A muted agent that is working or finished unread is not counted or listed under Unread / Working (it sits under
     /// Muted); one that needs you still is, the same as the list's order (`AgentListOrder.rank`).
-    func matches(_ s: Session, muted: Bool = false) -> Bool {
+    func matches(_ s: Session, muted: Bool = false, hideAgentIntroducedUnread: Bool = false) -> Bool {
         if let source { return s.source == source }
         if self == .backgroundWaiting { return s.waitsInBackground && !muted }
         guard let state else { return true }
+        if self == .unread && hideAgentIntroducedUnread && s.isAgentIntroduced { return false }
         // One that only waits in the background is not Working (#6045).
         return s.countedState == state && (state == .needsYou || !muted)
     }
@@ -361,6 +381,8 @@ struct ChatsView: View {
     private var newSession: Binding<Bool> { hostedNewSession ?? $showNew }
     @Environment(\.shownTree) private var shownTree
     @Environment(\.builtTree) private var builtTree
+    @Environment(\.foldNavigation) private var foldNav
+    @Environment(\.agentConsoleMode) private var agentConsoleMode
     /// This page's tree is not the one the window shows: one built before, on its way out after a fold or an unfold (or a
     /// new look), which lives on a moment (#2836). The chats asked for are the shown tree's page's to open, and what the
     /// app remembers is left alone: this page took the chat the new one opened again, and opened it where no one saw it.
@@ -692,6 +714,9 @@ struct ChatsView: View {
         #if os(iOS)
         // A phone's drawer: the page under it was replaced, the drawer goes (#6332).
         if let unified, widthClass != .regular, root.value != nil { unified.drawer.close() }
+        if !leaving, unified?.part == .whole {
+            foldNav?.recordSidebarAgent(root.value?.base as? SessionKey, tree: builtTree, shown: shownTree)
+        }
         #endif
         // Back at the conversation or a place: no Agent's page in front, the next launch starts at the conversation.
         if path.isEmpty, !agentsRootInFront, !leaving, takesAgents { AppModel.rememberChat(nil); model.chatSwitched = [:] }
@@ -752,11 +777,13 @@ struct ChatsView: View {
         // Still the same chat a turn later: going back runs onAppear before onChange(path) forgets it (#1868).
         // Not over a personal agent's conversation asked for (#4519): that one is what the app came up for.
         if takesAgents, path.isEmpty, model.openChat == nil, model.openPersonalAgent == nil, model.selectedTab == .chats,
+           (!rootsMode || unified?.root == .conversation),
            let v = AppModel.rememberedChat {
             let request = model.agentsNavigationRevision
             DispatchQueue.main.async {
                 if path.isEmpty, model.openChat == nil, model.openPersonalAgent == nil,
-                   model.selectedTab == .chats, model.agentsNavigationRevision == request,
+                   model.selectedTab == .chats, (!rootsMode || unified?.root == .conversation),
+                   model.agentsNavigationRevision == request,
                    AppModel.rememberedChat == v, !leaving {
                     model.openChat = SessionKey(path: v)
                 }
@@ -799,6 +826,11 @@ struct ChatsView: View {
                 .toolbarVisibility(.hidden, for: .navigationBar)
         } else if ownsTop, listWaits {
             AgentsListPending { listBuilt = true }
+        } else if let agentConsoleMode {
+            VStack(spacing: 0) {
+                AgentConsoleModePicker(mode: agentConsoleMode)
+                agentsList(rows: nil).onAppear { listBuilt = true }
+            }
         } else {
             agentsList(rows: nil).onAppear { listBuilt = true }
         }
@@ -1025,7 +1057,9 @@ private struct AgentsList: View {
     @StoredValue("dev.grouping") private var storedGrouping: DevGrouping = .standard // by repository first (#2108)
     /// The grouping in use (`DevGrouping.resolved`).
     private var grouping: DevGrouping { agentConsole ? .machine : DevGrouping.resolvedNow(storedGrouping) }
-    @StoredValue("dev.sort") private var sort: AgentSort = .state
+    @StoredValue("dev.sort") private var storedSort: AgentSort = .state
+    /// The order in use: the hub's where it keeps one (#21953), else this device's (`AgentSort`).
+    private var sort: AgentSort { model.isDemo ? storedSort : model.hub?.agentsDisplay.sort ?? storedSort }
     /// Opt-in By Repository toggle (#14607): off by default, aligned with Android and Web.
     @StoredValue("dev.showEmptyWorkspaces") private var showEmptyWorkspaces = false
     /// Compact List: one line per agent.
@@ -1074,6 +1108,8 @@ private struct AgentsList: View {
     /// Under a quick filter, the agents it showed stay until it is chosen again: one opened from Unread is seen now
     /// but keeps its place, so the next one is still right below it.
     @State private var kept = Set<SessionKey>()
+    /// Per-visit inline toggle inside Unread to temporarily reveal hidden agent-introduced sessions.
+    @State private var showHiddenAgentIntroduced = false
     @State private var expandedQuiet = Set<String>()
     @State private var expandedIdle = Set<String>()
     /// The agents whose Subtasks are open (`CodexTasks`), and, searching, those whose found subtasks were folded.
@@ -1193,7 +1229,9 @@ private struct AgentsList: View {
                      pinnedOnly: pinnedOnly, showEmptyWorkspaces: showEmptyWorkspaces, hub: hubFilter, multiHub: model.isMultiHub, kept: kept,
                      held: model.heldInList, heldJustFinished: model.heldJustFinished, heldSeen: heldSeen, preferences: preferences,
                      pagedGroups: Set(model.sessionLists.lists.filter { $0.value.paged }.keys),
-                     listQuery: listQuery, sideFold: model.sideFoldGroups, spaceOrders: model.sessionLists.spaceOrders)
+                     listQuery: listQuery, sideFold: model.sideFoldGroups, spaceOrders: model.sessionLists.spaceOrders,
+                     hideAgentIntroducedUnreadGroups: model.hideAgentIntroducedUnreadGroups,
+                     revealAgentIntroducedUnread: showHiddenAgentIntroduced)
     }
 
     private func listProjection() -> AgentListProjection {
@@ -1398,7 +1436,10 @@ private struct AgentsList: View {
         // update, so the list keeps its identity and state. `MainPagesStackTests` measures the page.
         observedAgentList(
             AnyView(agentList(base: base, filtered: filtered, unpinned: unpinned, pinnedAgents: pinnedAgents,
-                              needsYou: needsYou, unreadShown: unreadShown, active: active, quiet: quiet,
+                              needsYou: needsYou, unreadShown: unreadShown,
+                              agentIntroducedUnreadCount: projection.agentIntroducedUnreadCount,
+                              hiddenAgentIntroducedUnreadCount: projection.hiddenAgentIntroducedUnreadCount,
+                              active: active, quiet: quiet,
                               tree: tree, byHost: byHost, hasSearchResults: projection.hasSearchResults,
                               holdsSeen: !projection.heldSeen.isEmpty)),
             base: base, interactions: interactions, quiet: quiet, matching: matching, needsSeen: projection.needsSeen)
@@ -1428,7 +1469,8 @@ private struct AgentsList: View {
     // Opaque helper boundaries keep the same List/modifier tree while allowing
     // the minimum compiler to solve each expression independently.
     private func agentList(base: [Session], filtered: [Session], unpinned: [Session], pinnedAgents: [Session],
-                           needsYou: [AgentsNeedsYou.Row], unreadShown: [SessionKey], active: [SpaceGroup], quiet: [SpaceGroup],
+                           needsYou: [AgentsNeedsYou.Row], unreadShown: [SessionKey], agentIntroducedUnreadCount: Int, hiddenAgentIntroducedUnreadCount: Int,
+                           active: [SpaceGroup], quiet: [SpaceGroup],
                            tree: [RepoTree.Host], byHost: Bool, hasSearchResults: Bool, holdsSeen: Bool) -> some View {
         List {
             // The Sidebar layout (#6332): the pages and Persona's chats first, as the web sidebar has them over its Agents.
@@ -1488,16 +1530,10 @@ private struct AgentsList: View {
             if showingHighlights {
                 highlightsContent(base: base)
             } else {
-                if !needsYou.isEmpty && query.isEmpty {
-                    listSection {
-                        ForEach(needsYou) { row in needsYouRow(row).modifier(NeedsAnchor(unified: unified)) }
-                    } header: {
-                        SectionHeader(title: StateName.needsYou.text, count: needsYou.count, tone: StatusPalette.needsYou)
-                            .searchTraceMark("needs")
-                            .modifier(NeedsAnchor(unified: unified))
-                    }
-                    .id(UnifiedSidebar.needsAnchor)
-                }
+                // By Status draws it after its Error section, in the phases' order (#19617); every other grouping first.
+                if grouping != .state { needsYouSection(needsYou) }
+
+                if quick == .unread && agentIntroducedUnreadCount > 0 { AgentIntroducedUnreadSection(count: agentIntroducedUnreadCount, hiddenCount: hiddenAgentIntroducedUnreadCount, showing: $showHiddenAgentIntroduced, selectedHub: selectedHub, compact: compact, floating: floating) }
 
                 if quick == .unread && !unreadShown.isEmpty {
                     Section {
@@ -1563,7 +1599,7 @@ private struct AgentsList: View {
                 } else if grouping == .direction {
                     directionSections(unpinned.filter { $0.state.isLive })
                 } else if grouping == .state {
-                    stateSections(unpinned.filter { $0.state.isLive })
+                    stateSections(unpinned.filter { $0.state.isLive }, needsYou: needsYou)
                 } else if grouping == .machine {
                     machineSections(unpinned.filter { $0.state.isLive })
                 } else if grouping == .app {
@@ -1792,7 +1828,12 @@ private struct AgentsList: View {
             await model.sessionLists.select(listQuery, hub: selectedHub, model: model)
         }
         .task(id: hubFilter) { await model.sessionLists.select(listQuery, hub: selectedHub, model: model) }
-        .onChange(of: matching) { _, now in kept.formUnion(now) }
+        .onChange(of: matching) { _, now in
+            // Mark All as Seen lets its rows go while the hub acknowledges them one at a time (#22027).
+            kept = AgentListProjection.keptAfterMatchingChange(kept, matching: now, batchSeenPending: model.batchSeenPending)
+        }
+        .onChange(of: showHiddenAgentIntroduced) { _, _ in if quick == .unread { kept = matching } }
+        .onChange(of: model.hideAgentIntroducedUnreadGroups) { _, _ in if quick == .unread { kept = matching } }
         .onChange(of: noted, initial: true) { _, now in model.noteShownUnseen(now) }
         .onChange(of: query.isEmpty, initial: true) { _, empty in feed.searching = !empty }
         .onChange(of: grouping, initial: true) { _, mode in feed.recent = mode == .recent }
@@ -1892,7 +1933,8 @@ private struct AgentsList: View {
         Haptics.tap()
         storedHighlightsSelected = false
         quick = f
-        kept = Set(base.filter { f != .all && f.matches($0, muted: model.isMuted($0)) }.map(\.key))
+        if f != .unread { showHiddenAgentIntroduced = false }
+        kept = Set(base.filter { f != .all && f.matches($0, muted: model.isMuted($0), hideAgentIntroducedUnread: f == .unread && !showHiddenAgentIntroduced && model.hidesAgentIntroducedUnread(for: $0)) }.map(\.key))
         releaseSeenRows()
     }
 
@@ -3123,7 +3165,8 @@ private struct AgentsList: View {
     // MARK: By state / by machine
 
     private var order: AgentListOrder {
-        AgentListOrder(isPinned: model.isPinned, isMuted: model.isMuted, byRank: quick == .all && sort == .state, held: model.heldInList,
+        AgentListOrder(isPinned: model.isPinned, isMuted: model.isMuted, byRank: quick == .all && sort == .state,
+                       inLayout: quick == .all && sort == .structural, held: model.heldInList,
                        heldJustFinished: model.heldJustFinished, heldSeen: heldSeen)
     }
     /// The rows seen during this visit that keep their place (#12514): none when seen rows leave with their chat.
@@ -3159,11 +3202,27 @@ private struct AgentsList: View {
         return model.sessionLists.stateCounts?[filter] ?? 0
     }
 
+    /// The Needs You section: one row per session that waits for the user, its cards under it (`AgentsNeedsYou`), the
+    /// questions and approvals answered in place. Not while searching.
+    @ViewBuilder private func needsYouSection(_ needsYou: [AgentsNeedsYou.Row]) -> some View {
+        if !needsYou.isEmpty && query.isEmpty {
+            listSection {
+                ForEach(needsYou) { row in needsYouRow(row).modifier(NeedsAnchor(unified: unified)) }
+            } header: {
+                SectionHeader(title: StateName.needsYou.text, count: needsYou.count, tone: StatusPalette.needsYou)
+                    .searchTraceMark("needs")
+                    .modifier(NeedsAnchor(unified: unified))
+            }
+            .id(UnifiedSidebar.needsAnchor)
+        }
+    }
+
     /// A section per phase (`AgentListOrder.section`), its rows by the view's rank; Idle starts folded, it is the long
     /// tail, and its header is its one fold: no "N more idle" row inside it as well (2026-10-31: it took two taps where
     /// the other states take one). Error, Done and Idle rows say their reason under the phase; Needs You and Working
-    /// ones need no word, the section says it.
-    @ViewBuilder private func stateSections(_ live: [Session]) -> some View {
+    /// ones need no word, the section says it. The Needs You section (`needsYouSection`) comes right after Error, as the
+    /// phases go (#19617): what stopped first, then what waits for the owner.
+    @ViewBuilder private func stateSections(_ live: [Session], needsYou: [AgentsNeedsYou.Row]) -> some View {
         let order = self.order
         let byRank = Dictionary(grouping: live, by: order.section)
         let buckets = Self.stateTitles.enumerated().map { i, t in (key: t.key, title: t.title, rows: byRank[i] ?? [], tint: t.tint) }
@@ -3192,6 +3251,7 @@ private struct AgentsList: View {
                 }
                 .listSectionSpacing(isFolded(id) ? .custom(0) : .default)
             }
+            if b.key == AgentPhaseSection.error.key { needsYouSection(needsYou) }
         }
     }
 
@@ -4870,7 +4930,7 @@ struct StateCounts: View {
     @Environment(\.compactList) private var compact
 
     /// "3 need you, 12 working, 35 unread, 4 idle" for VoiceOver (and the UI tests).
-    static func spoken(_ group: SpaceGroup) -> String {
+    nonisolated static func spoken(_ group: SpaceGroup) -> String {
         let waiting = group.waitingInBackground
         let idle = group.count(.idle) + group.count(.unknown) - waiting
         return ([AgentState.needsYou, .working, .unread].compactMap { st in group.count(st) > 0 ? String(localized: "\(group.count(st)) \(st.label)") : nil }
@@ -5872,7 +5932,7 @@ private struct AgentsDestinations: ViewModifier {
             .navigationDestination(for: SessionKey.self) { key in ChatView(key: key).id(key).splitDetailPage(ownsBack: true) }
             .navigationDestination(for: SpaceRoute.self) { r in SpaceView(spaceKey: r.id).splitDetailPage() }
             .navigationDestination(for: MachineRoute.self) { r in MachineSpacesView(ref: r.ref).splitDetailPage() }
-            .navigationDestination(for: MachineListRoute.self) { _ in MachinesView().splitDetailPage() }
+            .navigationDestination(for: MachineListRoute.self) { r in MachinesView(initialSection: r.section).splitDetailPage() }
             .navigationDestination(for: TerminalsRoute.self) { r in TerminalsView(only: r.machine).splitDetailPage() }
             .navigationDestination(for: ArchivedAgentsRoute.self) { _ in ArchivedAgentsView(deps: .shared).splitDetailPage() }
             .navigationDestination(for: MachineDetailRoute.self) { r in MachineDetailView(ref: r.ref).splitDetailPage() }

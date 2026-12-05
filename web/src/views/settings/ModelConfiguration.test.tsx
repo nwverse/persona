@@ -10,6 +10,7 @@ vi.mock("./ConfigurationManager", () => ({ ConfigurationManager: ({ children }: 
 vi.mock("./ModelProfiles", () => ({ ModelProfiles: () => null }));
 vi.mock("../../ui/atoms", async (original) => ({ ...(await original<typeof import("../../ui/atoms")>()), toast: vi.fn() }));
 import { initI18n, t } from "../../i18n";
+import { toast } from "../../ui/atoms";
 import type { ModelBinding, ModelProvider, ModelPurpose } from "../../lib/model-config";
 import { getState, reset } from "../../lib/store";
 import type { Session } from "../../lib/types";
@@ -126,13 +127,19 @@ async function open() {
   await act(async () => row().click());
   await flush();
 }
-async function render() {
+/** The fine-grained uses are a fold (Advanced overrides) whose rows mount when it opens: render() opens it. */
+async function openOverrides() {
+  const header = document.querySelector<HTMLButtonElement>('[data-testid="model-config-advanced-overrides"] > button[aria-expanded="false"]');
+  if (header) await act(async () => header.click());
+}
+async function render(overrides = true) {
   function Harness() {
     const [open, onOpen] = useState<string | null>(null);
     return <ModelConfiguration open={open} onOpen={onOpen} onProviders={() => {}} />;
   }
   await act(async () => root.render(<Harness />));
   await flush();
+  if (overrides) await openOverrides();
 }
 beforeEach(async () => {
   await initI18n("zh-Hans");
@@ -166,7 +173,7 @@ describe.each([
   });
 
   it("keeps three everyday roles on the main screen and folds the other execution groups", async () => {
-    await render();
+    await render(false);
     const primary = [...host.querySelectorAll<HTMLElement>("[data-primary-purpose]")];
     expect(primary.map((el) => el.dataset.primaryPurpose)).toEqual(["assistant", "agent.new", "kb"]);
     expect(primary.map((el) => el.textContent)).toEqual([
@@ -174,8 +181,9 @@ describe.each([
       expect.stringContaining("编程"),
       expect.stringContaining("轻量后台任务"),
     ]);
-    const advanced = host.querySelector<HTMLDetailsElement>('[data-testid="model-config-advanced-overrides"]')!;
-    expect(advanced.open).toBe(false);
+    const advanced = host.querySelector<HTMLElement>('[data-testid="model-config-advanced-overrides"]')!;
+    expect(advanced.querySelector(":scope > button")!.getAttribute("aria-expanded")).toBe("false");
+    await openOverrides();
     expect(advanced.textContent).toContain("后台进程 · claude -p");
     expect(row().textContent).toContain("后台进程 · claude -p");
     expect(row().querySelector(".rounded-full")?.classList.contains("whitespace-normal")).toBe(true);
@@ -271,14 +279,21 @@ describe.each([
     expect(agents.revision).toBe(99);
   });
 
-  it("allows an agent-capable Messages provider with a model and effort", async () => {
+  it("saves a discovered model and effort for an agent-capable Messages provider", async () => {
     await render();
     await open();
     await choose("launcher.messages");
-    type(dialog().querySelector<HTMLInputElement>(`input[aria-label="${t("settings-modelconfiguration.specific_model")}"]`)!, "api-model");
+    const models = [...dialog().querySelectorAll("select")].find((node) =>
+      node.labels?.[0].textContent?.includes(t("settings-modelconfiguration.api_models")))!;
+    expect([...models.options].map((option) => option.value)).toEqual(["", "api-model"]);
+    await act(async () => {
+      models.value = "api-model";
+      models.dispatchEvent(new Event("change", { bubbles: true }));
+    });
     changeEffort("low");
     await act(async () => button(t("common.save"), dialog()).click());
-    expect(writes[0].body).toEqual({ revision: 7, provider: "launcher.messages", model: "api-model", effort: "low" });
+    expect(writes).toEqual([{ path: `/api/v1/model-config/purposes/${use.id}`, method: "PATCH",
+      body: { revision: 7, provider: "launcher.messages", model: "api-model", effort: "low" } }]);
   });
 
   it("allows setting effort on a Messages direct-API purpose", async () => {
@@ -684,20 +699,29 @@ describe("Server-resolved defaults, origins, warnings, and jump links (#18754)",
       await flush();
 
       const overview = host.querySelector('[data-testid="model-effective-overview"]');
+      const profilesGroup = host.querySelector('[data-testid="model-profiles-section"], [data-settings-group="model-profiles"]');
       expect(overview).not.toBeNull();
       expect(overview?.querySelector('[data-testid="overview-slot-main_chat"]')).not.toBeNull();
       expect(overview?.querySelector('[data-testid="overview-slot-scheduled"]')).toBeNull();
+      expect(overview?.querySelector('[data-testid="overview-slot-assistant_default"]')).toBeNull();
       expect(overview?.querySelector('[data-testid="overview-slot-coding"]')).not.toBeNull();
       expect(overview?.querySelector('[data-testid="overview-slot-background"]')).not.toBeNull();
       expect(overview?.querySelector('[data-testid="overview-slot-presets"]')).toBeNull();
+      if (profilesGroup && overview) {
+        expect(Boolean(overview.compareDocumentPosition(profilesGroup) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
+      }
 
-      const advanced = host.querySelector<HTMLDetailsElement>('[data-testid="model-config-advanced"]');
+      const advanced = host.querySelector<HTMLElement>('[data-testid="model-config-advanced"]');
       expect(advanced).not.toBeNull();
-      expect(advanced?.open).toBe(false);
+      const advancedHeader = advanced!.querySelector<HTMLButtonElement>(":scope > button[aria-expanded]")!;
+      expect(advancedHeader.getAttribute("aria-expanded")).toBe("false");
+      await act(async () => advancedHeader.click());
       expect(advanced?.textContent).toContain(t("settings-modelconfiguration.manage_providers"));
+      await openOverrides();
 
       const childRow = host.querySelector(`[data-model-purpose="${current.id}"]`)!;
       expect(childRow.querySelector('[data-testid="purpose-pinned-badge"]')?.textContent).toBe(t("settings-modelconfiguration.pinned_badge"));
+      expect(childRow.querySelector<HTMLButtonElement>(`[data-testid="purpose-reset-pinned-${current.id}"]`)?.textContent).toContain(t("settings-modelconfiguration.overview_coding"));
 
       await act(async () => childRow.querySelector<HTMLButtonElement>(`[data-testid="purpose-reset-pinned-${current.id}"]`)!.click());
       await flush();
@@ -758,5 +782,86 @@ describe("Server-resolved defaults, origins, warnings, and jump links (#18754)",
     await flush();
 
     expect(button(t("common.save"), dialog()).disabled).toBe(false);
+  });
+
+  it("shows assistant_default slot when assistant.main differs and supports undo on reset", async () => {
+    await initI18n("en");
+    let mainChat: ModelPurpose = {
+      id: "assistant.main",
+      name: "Main chat",
+      group: "Default",
+      kind: "launcher",
+      parent: "assistant",
+      category_id: "assistant",
+      override: { provider: "launcher.claude", model: "claude-opus" },
+      effective: { provider: "launcher.claude", model: "claude-opus" },
+      revision: 1,
+      fields: ["provider", "model", "effort"],
+      provider_ids: ["launcher.default", "launcher.claude"],
+    };
+    const assistantDefault: ModelPurpose = {
+      id: "assistant",
+      name: "Conversation defaults",
+      group: "Default",
+      kind: "launcher",
+      category_id: "assistant",
+      override: { provider: "launcher.default" },
+      effective: { provider: "launcher.default", model: "default-model" },
+      revision: 2,
+      fields: ["provider", "model", "effort"],
+      provider_ids: ["launcher.default", "launcher.claude"],
+    };
+    const patches: Record<string, unknown>[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = String(input).split("?")[0];
+      if (path.endsWith("/purposes/assistant.main") && init?.method === "PATCH") {
+        const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+        patches.push(body);
+        mainChat = {
+          ...mainChat,
+          override: body.provider ? { provider: String(body.provider), model: body.model ? String(body.model) : undefined } : {},
+          effective: body.provider ? { provider: String(body.provider), model: body.model ? String(body.model) : undefined } : { ...assistantDefault.effective },
+          revision: mainChat.revision + 1,
+        };
+        return json({ purpose: mainChat, providers });
+      }
+      if (path.endsWith("/purposes/assistant.main")) return json({ purpose: mainChat, providers });
+      if (path.endsWith("/model-config")) return json({ purposes: [assistantDefault, mainChat, agents], providers });
+      if (path.endsWith("/purposes/assistant.supervise")) return json({ error: "not found" }, 404);
+      return json({ error: "unexpected" }, 404);
+    }));
+    vi.mocked(toast).mockClear();
+    const host = document.createElement("div");
+    document.body.append(host);
+    const root = createRoot(host);
+    try {
+      await act(async () => root.render(<ModelConfiguration open={null} onOpen={() => {}} onProviders={() => {}} />));
+      await flush();
+
+      const overview = host.querySelector('[data-testid="model-effective-overview"]');
+      expect(overview?.querySelector('[data-testid="overview-slot-main_chat"]')).not.toBeNull();
+      expect(overview?.querySelector('[data-testid="overview-slot-assistant_default"]')).not.toBeNull();
+      expect(overview?.querySelector('[data-testid="overview-slot-assistant_default"]')?.textContent).toContain(t("settings-modelconfiguration.overview_assistant_default"));
+
+      const resetBtn = overview?.querySelector<HTMLButtonElement>('[data-testid="reset-pinned-assistant.main"]')!;
+      expect(resetBtn).not.toBeNull();
+      expect(resetBtn.textContent).toContain(t("settings-modelconfiguration.overview_assistant_default"));
+
+      await act(async () => resetBtn.click());
+      await flush();
+      expect(patches).toHaveLength(1);
+      expect(patches[0]).toMatchObject({ provider: null, model: null });
+
+      const undoAction = vi.mocked(toast).mock.calls[0]?.[2];
+      expect(undoAction?.label).toBe(t("settings-modelconfiguration.undo"));
+      await act(async () => undoAction!.run());
+      await flush();
+      expect(patches).toHaveLength(2);
+      expect(patches[1]).toMatchObject({ provider: "launcher.claude", model: "claude-opus" });
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+      vi.unstubAllGlobals();
+    }
   });
 });

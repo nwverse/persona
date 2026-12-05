@@ -63,14 +63,6 @@ struct ModelConfigurationView: View {
             if page.loading && !page.loaded {
                 ProgressView().frame(maxWidth: .infinity).padding(.vertical, Theme.Space.xl)
             }
-            ModelProfilesSection(
-                profiles: profiles,
-                onSelect: { selectedProfile = ModelProfileSheetRoute(id: $0.id) },
-                onCreate: { profiles.clearErrors(); creatingProfile = true },
-                onDeactivate: { Task { await deactivateProfile() } },
-                onRollback: { Task { await rollbackProfile() } },
-                onRetry: { Task { await profiles.load() } }
-            )
             if !page.purposes.isEmpty {
                 Section {
                     ForEach(page.effectiveOverviewItems) { entry in
@@ -82,6 +74,14 @@ struct ModelConfigurationView: View {
                 }
                 .accessibilityIdentifier("model-effective-overview")
             }
+            ModelProfilesSection(
+                profiles: profiles,
+                onSelect: { selectedProfile = ModelProfileSheetRoute(id: $0.id) },
+                onCreate: { profiles.clearErrors(); creatingProfile = true },
+                onDeactivate: { Task { await deactivateProfile() } },
+                onRollback: { Task { await rollbackProfile() } },
+                onRetry: { Task { await profiles.load() } }
+            )
             if !page.categories.isEmpty {
                 Section {
                     ForEach(page.categories + page.independentPurposes) { category in
@@ -222,7 +222,7 @@ struct ModelConfigurationView: View {
                     if page.resettingPurposeID == pinnedPurpose.id {
                         ProgressView().controlSize(.small)
                     } else {
-                        Text("Follow scheme [Model Configuration]").buttonLabelLine()
+                        Text(page.followTargetLabel(for: pinnedPurpose, activeProfileName: profiles.activeProfile?.displayName)).buttonLabelLine()
                     }
                 }
                 .buttonStyle(.borderless)

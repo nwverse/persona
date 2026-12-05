@@ -20,9 +20,12 @@ let root: Root;
 let host: HTMLDivElement;
 let stored: Record<string, unknown>;
 let writes: Record<string, unknown>[];
-const json = (value: unknown) => new Response(JSON.stringify(value), { status: 200 });
+let writeStatus: number;
+const json = (value: unknown, status = 200) => new Response(JSON.stringify(value), { status });
 const flush = async () => { for (let i = 0; i < 8; i++) await act(async () => { await Promise.resolve(); }); };
 const disclosure = () => host.querySelector<HTMLButtonElement>('[data-settings-group="advanced-automation"] button[aria-expanded]');
+const row = (anchor: string) => host.querySelector<HTMLElement>(`[data-settings-row="${anchor}"]`);
+const restoreButton = (anchor: string) => row(anchor)?.querySelector<HTMLButtonElement>("button");
 const click = async (node: HTMLElement) => { await act(async () => { node.click(); }); await flush(); };
 const mainSupervises = () => host.querySelector<HTMLButtonElement>(`[role="switch"][aria-label="${t("settings-assistantsettings.main_supervises")}"]`);
 
@@ -35,13 +38,16 @@ beforeEach(async () => {
     manager: "assistant", notes: "", agent_tasks: false,
     main_supervises_own_tasks: false, auto_supervision_mode: "all", auto_supervision_messages: true,
     supervision_triage: false, delivery_gate: "merged", orchestration_policy: "guided", claude_interactive: false,
+    cache_keepalive: false, cache_keepalive_minutes: 55, cache_keepalive_max: 24, work_guide: true,
   };
   writes = [];
+  writeStatus = 200;
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const path = String(input).split("?")[0];
     if (path.endsWith("/assistant")) {
       if (init?.method === "PUT") {
         const body = JSON.parse(String(init.body)); writes.push(body);
+        if (writeStatus !== 200) return json({ error: "Changed elsewhere" }, writeStatus);
         stored = { ...stored, ...body };
       }
       return json(stored);
@@ -65,8 +71,16 @@ describe("Settings › Assistant › Advanced automation", () => {
 
     await click(disclosure()!);
     expect(disclosure()?.getAttribute("aria-expanded")).toBe("true");
-    for (const key of ["main_supervises", "auto_supervision_mode", "supervision_triage", "delivery_gate", "orchestration_policy", "claude_interactive"]) {
-      expect(host.textContent).toContain(t(`settings-assistantsettings.${key}`));
+    const advanced = host.querySelector('[data-settings-group="advanced-automation"]')!;
+    expect(advanced.tagName).toBe("DIV");
+    expect(advanced.className).toBe("");
+    const card = row("delivery-gate")!.parentElement!;
+    expect(card.className).toContain("divide-y divide-line");
+    expect(card.className).toContain("bg-surface");
+    expect(row("cache-keepalive")).toBeNull();
+    expect(row("work-guide")).toBeNull();
+    for (const key of ["main-supervises", "auto-supervision-mode", "supervision-triage", "delivery-gate", "orchestration-policy", "claude-interactive"]) {
+      expect(host.querySelector(`[data-settings-row="${key}"]`)).not.toBeNull();
     }
     await click(mainSupervises()!);
     expect(writes).toEqual([{ main_supervises_own_tasks: true }]);
@@ -143,6 +157,62 @@ describe("Settings › Assistant › Advanced automation", () => {
     await render("claude-interactive");
     expect(disclosure()?.getAttribute("aria-expanded")).toBe("true");
     expect(host.querySelector('[data-settings-row="claude-interactive"]')).not.toBeNull();
+  });
+
+  it.each([
+    { patch: { cache_keepalive: true }, anchor: "cache-keepalive" },
+    { patch: { cache_keepalive_minutes: 30 }, anchor: "cache-keepalive" },
+    { patch: { cache_keepalive_max: 12 }, anchor: "cache-keepalive" },
+    { patch: { work_guide: false }, anchor: "work-guide" },
+  ])("shows a restore row and marks the fold customized for legacy value $patch", async ({ patch, anchor }) => {
+    stored = { ...stored, ...patch };
+    await render();
+    expect(disclosure()?.getAttribute("aria-expanded")).toBe("false");
+    expect(disclosure()?.textContent).toContain(t("settings-assistantsettings.advanced_automation_customized"));
+    await click(disclosure()!);
+    expect(row(anchor)).not.toBeNull();
+    expect(restoreButton(anchor)?.textContent).toBe(t("settings-assistantsettings.restore_default"));
+  });
+
+  it("restores non-default cache keepalive values and work guide through the existing assistant API", async () => {
+    stored = { ...stored, cache_keepalive: false, cache_keepalive_minutes: 30, cache_keepalive_max: 12, work_guide: false };
+    await render();
+    expect(disclosure()?.textContent).toContain(t("settings-assistantsettings.advanced_automation_customized"));
+    await click(disclosure()!);
+    expect(row("cache-keepalive")?.textContent).toContain("30");
+    expect(row("cache-keepalive")?.textContent).toContain("12");
+
+    writeStatus = 409;
+    await click(restoreButton("work-guide")!);
+    expect(writes).toEqual([{ work_guide: true, expected_work_guide: false }]);
+    expect(row("work-guide")).not.toBeNull();
+
+    writeStatus = 200;
+    await click(restoreButton("work-guide")!);
+    expect(writes.at(-1)).toEqual({ work_guide: true, expected_work_guide: false });
+    expect(row("work-guide")).toBeNull();
+    expect(disclosure()?.textContent).toContain(t("settings-assistantsettings.advanced_automation_customized"));
+
+    await click(restoreButton("cache-keepalive")!);
+    expect(writes.at(-1)).toEqual({ cache_keepalive: false, cache_keepalive_minutes: 55, cache_keepalive_max: 24 });
+    expect(row("cache-keepalive")).toBeNull();
+    expect(disclosure()?.textContent).not.toContain(t("settings-assistantsettings.advanced_automation_customized"));
+  });
+
+  it("opens legacy restore rows for search anchors and direct deep links", async () => {
+    stored = { ...stored, cache_keepalive: true, work_guide: false };
+    await render("cache-keepalive");
+    expect(location.hash).toBe("");
+    expect(disclosure()?.getAttribute("aria-expanded")).toBe("true");
+    expect(row("cache-keepalive")).not.toBeNull();
+
+    await act(async () => root.unmount());
+    history.replaceState(null, "", "/settings?tab=persona#work-guide");
+    root = createRoot(host);
+    await act(async () => root.render(<AssistantSettings />));
+    await flush();
+    expect(disclosure()?.getAttribute("aria-expanded")).toBe("true");
+    expect(row("work-guide")).not.toBeNull();
   });
 
   it("omits the disclosure when the hub has no advanced automation controls", async () => {

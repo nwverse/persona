@@ -1,0 +1,111 @@
+// Package taskworkspace serves the workspace for people coordinating multiple Agent tasks.
+//
+//persona:layer application
+package taskworkspace
+
+import (
+	_ "embed"
+	"encoding/json"
+	"net/http"
+
+	"github.com/nwverse/persona/server/internal/modapi"
+)
+
+//go:embed module.json
+var manifest []byte
+
+// Module contributes the Task Workspace board, configuration, orchestration, governance and probes.
+type Module struct{}
+
+func (Module) Info() modapi.Info {
+	var info modapi.Info
+	if err := json.Unmarshal(manifest, &info); err != nil {
+		panic("task-workspace: module.json: " + err.Error())
+	}
+	return info
+}
+
+func (m Module) Register(h modapi.Host) error {
+	tasks, todos := h.Tasks(), h.Todos()
+	feature := m.Info().Feature
+	routes := []struct {
+		pattern string
+		handle  http.HandlerFunc
+	}{
+		{"GET " + modapi.TaskWorkspacePath + "/board", boardHandler(todos, h.Logf)},
+		{"GET " + modapi.TaskWorkspacePath + "/history", historyHandler(todos, h.Logf)},
+		{"GET " + modapi.TaskWorkspacePath + "/health", func(w http.ResponseWriter, _ *http.Request) {
+			if tasks == nil || todos == nil || !tasks.FleetReady() || !todos.InventoryLoaded() {
+				http.Error(w, http.StatusText(http.StatusServiceUnavailable), http.StatusServiceUnavailable)
+				return
+			}
+			w.WriteHeader(http.StatusNoContent)
+		}},
+		{"GET " + modapi.TaskWorkspacePath + "/capabilities", func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if err := json.NewEncoder(w).Encode([]string{feature}); err != nil {
+				h.Logf("write capabilities: %v", err)
+			}
+		}},
+	}
+	for _, r := range routes {
+		if err := h.AddHubRoute(r.pattern, ownerRoute(r.handle)); err != nil {
+			return err
+		}
+	}
+	var config modapi.WorkspaceConfigPort
+	var orchestration modapi.WorkspaceOrchestrationPort
+	var governance modapi.WorkspaceGovernancePort
+	if todos != nil {
+		config = todos.WorkspaceConfig()
+		orchestration = todos.WorkspaceOrchestration()
+		governance = todos.WorkspaceGovernance()
+	}
+	if err := addWorkspaceRoutes(h, config, configRoutes(config)); err != nil {
+		return err
+	}
+	if err := addWorkspaceRoutes(h, orchestration, orchestrationRoutes(orchestration)); err != nil {
+		return err
+	}
+	if err := addWorkspaceRoutes(h, governance, governanceRoutes(governance)); err != nil {
+		return err
+	}
+	var tools []modapi.MCPTool
+	if config != nil {
+		tools = workspaceTools(config, h.Prompts())
+	}
+	if orchestration != nil {
+		tools = append(tools, orchestrationTools(orchestration, h.Prompts())...)
+	}
+	if governance != nil {
+		tools = append(tools, governanceTools(governance, h.Prompts())...)
+	}
+	for _, tool := range tools {
+		if err := h.AddMCPTool(tool); err != nil {
+			return err
+		}
+	}
+	// The triage of the owner's words into the workspace's tasks runs only while this module is loaded: its loop is
+	// this job, and with no module running it the core's triage answers unavailable (docs/assistant/owner-utterances.md
+	// "Triage").
+	words := h.OwnerUtterances()
+	if words != nil {
+		if err := h.AddBackgroundJob(ownerWordsTriageJob, words.RunOwnerUtteranceTriage); err != nil {
+			return err
+		}
+	}
+	return registerProgress(h, words, config)
+}
+
+// ownerWordsTriageJob is the background job that runs the triage of the owner's words.
+const ownerWordsTriageJob = "owner-words-triage"
+
+func ownerRoute(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !modapi.FullDeviceRequest(r) {
+			http.Error(w, http.StatusText(http.StatusForbidden), http.StatusForbidden)
+			return
+		}
+		next(w, r)
+	}
+}

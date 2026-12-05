@@ -6,6 +6,7 @@ import { machineWithHub } from "./mesh";
 import { isPinned, type AgentPins } from "./pins";
 import { plainMarkdown } from "./plain-markdown";
 import { requestHome, requestHomeMachine } from "./child-sessions";
+import { DEFAULT_DIMENSION_FILTERS, hasActiveDimensionFilters } from "./agent-list-filters";
 import type { AgentState, Interaction, Machine, Session } from "./types";
 
 export type SearchScope = "all" | "title" | "conversation" | "user" | "assistant" | "errors";
@@ -34,16 +35,8 @@ export interface AgentDimensionFilters {
   customPlanCode?: string;
 }
 
-export const DEFAULT_DIMENSION_FILTERS: AgentDimensionFilters = {
-  query: "",
-  scope: "all",
-  harnesses: [],
-  projects: [],
-  models: [],
-  machines: [],
-  pinnedOnly: false,
-  searchAsCode: false,
-};
+// Where the first screen reads them (lib/agent-list-filters.ts), so it does not load these rules.
+export { DEFAULT_DIMENSION_FILTERS, hasActiveDimensionFilters };
 
 export interface FacetOption {
   id: string;
@@ -72,6 +65,7 @@ export interface ParsedSearchQuery {
   states: AgentState[];
   pinned?: boolean;
   hasErrors?: boolean;
+  archived?: boolean;
   since?: SinceWindow;
 }
 
@@ -302,6 +296,10 @@ export function parseSearchQuery(raw: string): ParsedSearchQuery {
         }
         if (low === "error" || low === "errors" || low === "failed" || low === "blocked") {
           out.hasErrors = true;
+          continue;
+        }
+        if (low === "archived") {
+          out.archived = true;
           continue;
         }
         if (["needs_you", "working", "unread", "idle", "offline"].includes(low)) {
@@ -545,6 +543,12 @@ export function compileSearchAsCode(
     predicates.push((s, ctx) => sessionHasError(s, ctx.interactions));
   }
 
+  // 6b. Archived intent (`is:archived`)
+  if (parsed.archived) {
+    clauses.push("s.archived");
+    predicates.push((s) => Boolean(s.archived));
+  }
+
   // 7. State intent
   const stateTargets = new Set<AgentState>(parsed.states);
   if (nl && /(?:工作中|正在跑|运行中|running|working)/i.test(lowQ)) stateTargets.add("working");
@@ -648,22 +652,6 @@ function evaluateCustomPlanCode(code: string, s: Session, ctx: EvalContext): boo
   if (/\bs\.isPinned\b/.test(code) && !record.isPinned) return false;
   if (/\bs\.hasErrors\b/.test(code) && !record.hasErrors) return false;
   return true;
-}
-
-/** Whether any dimension filter, search query, scope, or Search-as-Code mode is currently active. */
-export function hasActiveDimensionFilters(f: AgentDimensionFilters): boolean {
-  return Boolean(
-    f.query.trim() ||
-      f.scope !== "all" ||
-      f.harnesses.length > 0 ||
-      f.projects.length > 0 ||
-      f.models.length > 0 ||
-      f.machines.length > 0 ||
-      f.pinnedOnly ||
-      f.since ||
-      f.searchAsCode ||
-      f.customPlanCode?.trim(),
-  );
 }
 
 /** Apply all orthogonal dimension filters, search scope, inline operators, and Search-as-Code predicates to `sessions`. */

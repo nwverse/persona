@@ -131,6 +131,9 @@ type uidSearch struct {
 // matches the caller can use (a page and one more); only a local search stops early on it, or at the page's
 // deadline (localScan.time after started, when the page's IMAP work began).
 func (s *Service) searchUIDs(ctx context.Context, c *imapclient.Client, a *MailAccount, mailbox string, beforeUID uint32, query string, want int, started time.Time) (uidSearch, error) {
+	if beforeUID == 1 {
+		return uidSearch{}, nil
+	}
 	if query != "" && a.Provider == ProviderGmail {
 		// Gmail query syntax needs X-GM-RAW, which the IMAP client library
 		// cannot express; use a short-lived raw connection.
@@ -196,6 +199,9 @@ func (s *Service) localScanLimits() localScan {
 // stops once it has want matches or when the page's budget (messages looked at, time) is spent; scannedTo then says
 // where the next page continues.
 func (s *Service) searchLocally(c *imapclient.Client, beforeUID uint32, query string, want int, started time.Time) (uidSearch, error) {
+	if beforeUID == 1 {
+		return uidSearch{headersOnly: true}, nil
+	}
 	data, err := c.UIDSearch(belowUID(beforeUID), nil).Wait()
 	if err != nil {
 		return uidSearch{}, err
@@ -451,11 +457,9 @@ func bodyStructureHasAttachments(bs imap.BodyStructure) bool {
 // hasNamedParam reports whether BODYSTRUCTURE parameters carry a non-empty key in any form: servers may pass the
 // RFC 2231 key*= and key*0= forms through undecoded.
 func hasNamedParam(params map[string]string, key string) bool {
-	for name, v := range params {
-		name = strings.ToLower(name)
-		if v != "" && (name == key || strings.HasPrefix(name, key+"*")) {
-			return true
-		}
+	if len(params) == 0 {
+		return false
 	}
-	return false
+	resolved, _ := mapParams(params)
+	return resolved[key] != ""
 }

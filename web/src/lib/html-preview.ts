@@ -34,12 +34,29 @@ export function previewDocument(html: string, p: PreviewPolicy): string {
   return html.slice(0, m[0].length) + inject + html.slice(m[0].length);
 }
 
+const CSS_URL = /url\(\s*(?:"([^"]*)"|'([^']*)'|([^'")\s]+))\s*\)/gi;
+
+function relativeCssUrls(css: string): number {
+  let n = 0;
+  for (const m of css.matchAll(CSS_URL)) {
+    if (isRelativeRef(m[1] ?? m[2] ?? m[3] ?? "")) n++;
+  }
+  return n;
+}
+
 /** How many references the page makes to files beside it (they cannot load in the frame, which has no address). */
 export function relativeRefs(html: string): number {
   let n = 0;
-  for (const m of html.matchAll(/\s(?:src|href)\s*=\s*["']?([^"'\s>]+)/gi)) {
-    const url = m[1];
-    if (!/^(?:[a-z][a-z0-9+.-]*:|#|\/\/)/i.test(url)) n++;
+  for (const m of html.matchAll(/\s(?:src|href|poster)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^"'\s>]+))/gi)) {
+    if (isRelativeRef(m[1] ?? m[2] ?? m[3] ?? "")) n++;
+  }
+  for (const m of html.matchAll(/<style\b[^>]*>([\s\S]*?)<\/style>/gi)) {
+    const css = m[1];
+    n += cssImports(css).filter(isRelativeRef).length;
+    n += relativeCssUrls(css.replace(/@import\b[^;]*;?/gi, ""));
+  }
+  for (const m of html.matchAll(/\sstyle\s*=\s*(?:"([^"]*)"|'([^']*)')/gi)) {
+    n += relativeCssUrls(m[1] ?? m[2] ?? "");
   }
   return n;
 }
@@ -63,11 +80,15 @@ export function resolveRelative(dir: string, ref: string): string {
 }
 
 /** Every url(...) in a style sheet, rewritten by `to` (which returns the replacement, or null to leave it). */
-export function rewriteCssUrls(css: string, to: (url: string) => string | null): string {
-  return css.replace(/url\(\s*(['"]?)([^'")]+)\1\s*\)/gi, (m, _q: string, url: string) => {
-    const r = to(url);
-    return r === null ? m : `url("${r}")`;
-  });
+export async function rewriteCssUrls(css: string, to: (url: string) => Promise<string | null> | string | null): Promise<string> {
+  let result = "";
+  let cursor = 0;
+  for (const match of css.matchAll(CSS_URL)) {
+    const url = await to(match[1] ?? match[2] ?? match[3]);
+    result += css.slice(cursor, match.index) + (url === null ? match[0] : `url("${url}")`);
+    cursor = match.index + match[0].length;
+  }
+  return result + css.slice(cursor);
 }
 
 /** `@import "x.css"` / `@import url(x.css)` targets in a style sheet. */

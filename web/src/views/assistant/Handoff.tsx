@@ -5,9 +5,9 @@
 // only card in the chat (#8237): a turn the model service cut off shows on it too, in place, with why.
 import { createContext, lazy, Suspense } from "react";
 import { openAgent, openTask } from "../../lib/handoff";
-import { startFailure, type DisplayLine, type FeedItem, type TaskPlan } from "../../lib/feed";
+import { field, sentByPersona, startFailure, type DisplayLine, type FeedItem, type TaskPlan } from "../../lib/feed";
 import { startFailureCardLine } from "../../lib/start-failure";
-import { interruption, TODO_STATUS_INFO, type Todo, type TodoAgent } from "../../lib/todos";
+import { interruption, todoStatusLabel, TODO_STATUS_INFO, type Todo, type TodoAgent, type TodoStatus } from "../../lib/todos";
 import { ago, stateOf } from "../../lib/format";
 import { stateName } from "../../lib/state-labels";
 import { taskSessionLookup, useStore, type State } from "../../lib/store";
@@ -18,10 +18,12 @@ import { Icon } from "../../ui/icons";
 import { StatusMark } from "../../ui/StatusMark";
 import { t } from "../../i18n";
 
-// Loaded only when 3+ hand-off cards or a consecutive hand-off run renders, keeping the summary UI and its copy
-// off the cold first screen (src/startup-preload.ts FIRST_SCREEN_BUDGET).
-const LazyHandoffGroup = lazy(() => import("./HandoffGroup").then((m) => ({ default: m.HandoffGroup })));
+// The hand-off list and its summary copy load with the first task in the transcript.
 const LazyHandoffFeedRunImpl = lazy(() => import("./HandoffGroup").then((m) => ({ default: m.HandoffFeedRun })));
+const LazyInboxForwardGroup = lazy(() => import("./InboxForwardGroup").then((m) => ({ default: m.InboxForwardGroup })));
+const LazyInboxForwardLine = lazy(() => import("./InboxForwardGroup").then((m) => ({ default: m.InboxForwardLine })));
+// The action and its strings load only for a task that has a report.
+const LazyTaskResultStatus = lazy(() => import("./TaskResultStatus").then((m) => ({ default: m.TaskResultStatus })));
 
 /** How the Agent came to the task (a `task` feed item's `wake`): started for it (New), running already when the task
  *  took it over (Already active), or closed and resumed by the hand-off's message (Resumed). A plan can start a new Agent (Started)
@@ -97,6 +99,7 @@ export interface Handoff {
   quotaNote?: string;
   /** The task has no Agent and never will: closed before one started, or removed since (no `todo`). */
   ended?: boolean;
+  taskStatus?: TodoStatus;
 }
 
 /** A task's cards: one per Agent the hand-off went to (handoffAgents), or one for the task while it has none: starting,
@@ -139,17 +142,19 @@ export function lastActive(session: Pick<Session, "activity_at" | "updated_at"> 
   return when ? t("assistant-tasks.handoff_last_active", { when }) : undefined;
 }
 
-export function HandoffCard({ handoff }: { handoff: Handoff }) {
+/** `row`: one row of a hand-off group's card (HandoffGroup.tsx), no card of its own, its open arrow on hover. */
+export function HandoffCard({ handoff, row, carriedOver }: { handoff: Handoff; row?: boolean; carriedOver?: boolean }) {
   const { mid, sid, todo, failure, wake } = handoff;
   const agent = mid && sid ? { mid, sid } : undefined;
   const session = useStore((s) => (agent ? sessionIn(s, agent.mid, agent.sid) : undefined));
   const todoItem = useStore((s) => (todo ? s.todos.find((x) => x.id === todo) : undefined));
+  const result = todoItem?.result_report;
   const closed = Boolean(todoItem?.done_at);
   const linkedAgent = agent ? todoItem?.agents?.find((a) => a.machine_id === agent.mid && a.session_id === agent.sid) : undefined;
   useNow(60_000, Boolean(agent)); // "last active" moves on by the minute
   const title = session?.title?.trim() || handoff.agentTitle?.trim() || handoff.title || t("assistant-tasks.task_fallback");
   const interactive = Boolean(agent || todo);
-  const badge = failure && !interactive && (wake === "created" || wake === "started")
+  const badge = carriedOver || failure && !interactive && (wake === "created" || wake === "started")
     ? undefined
     : t(`assistant-tasks.handoff_wake_${wake}`);
   const open = () => {
@@ -157,6 +162,9 @@ export function HandoffCard({ handoff }: { handoff: Handoff }) {
     else if (todo) openTask(todo);
   };
   const state = session ? stateOf(session) : undefined;
+  const reason = todoItem?.view?.reason;
+  const queued = reason === "queued";
+  const placement = handoff.placementWait;
   const closedFallback = !session && closed;
   // a turn the model service cut off, while the task is open: the card says so with why (the row in Needs you continues it)
   const cut = !closed ? interruption(session) : undefined;
@@ -166,7 +174,11 @@ export function HandoffCard({ handoff }: { handoff: Handoff }) {
       .find((ts): ts is string => Boolean(ts && Number.isFinite(Date.parse(ts))))
     : undefined;
   const active = lastActive(session, Date.now(), phone) ?? (fallbackAt ? lastActive({ updated_at: fallbackAt }, Date.now(), phone) : undefined);
-  const meta = agent ? (
+  const meta = carriedOver ? (
+    <span data-handoff-state={handoff.taskStatus} className="truncate text-[12px] leading-4 text-ink-2">
+      {todoItem && handoff.taskStatus ? todoStatusLabel(todoItem, handoff.taskStatus) : handoff.ended ? t("assistant-tasks.handoff_gone") : null}
+    </span>
+  ) : agent ? (
     <>
       {active ? (
         <>
@@ -183,7 +195,7 @@ export function HandoffCard({ handoff }: { handoff: Handoff }) {
           <span className="truncate">{`${TODO_STATUS_INFO.interrupted.label} · ${cut.reason}`}</span>
         </span>
       ) : state ? (
-        <span data-handoff-state={state} className={cx("inline-flex shrink-0 items-center gap-1 text-[12px] leading-4", state === "needs_you" ? "text-attention" : "text-ink-2")}>
+        <span data-handoff-state={state} className={cx("inline-flex shrink-0 items-center gap-1 text-[12px] leading-4", state === "needs_you" ? "text-status-needs-ink" : "text-ink-2")}>
           <StatusMark state={state} size="sm" label={false} />
           {stateName(state)}
         </span>
@@ -200,56 +212,67 @@ export function HandoffCard({ handoff }: { handoff: Handoff }) {
     </span>
   ) : handoff.ended ? (
     <span className="truncate text-[12px] leading-4 text-ink-3">{todo ? t("assistant-tasks.handoff_closed") : t("assistant-tasks.handoff_gone")}</span>
-  ) : handoff.placementWait ? (
-    <span className="min-w-0 break-words text-xs text-ink-2">{handoff.placementWait}</span>
+  ) : queued || placement ? (
+    <span data-handoff-state={queued ? "queued" : undefined} className="min-w-0 break-words text-xs text-ink-2">
+      {queued ? stateName("queued") : placement}{queued && placement && ` · ${placement}`}
+    </span>
   ) : (
-    <span className="truncate text-[12px] leading-4 text-ink-3">{t("assistant-tasks.starting_agent")}</span>
+    <span className="truncate text-[12px] leading-4 text-ink-3">{reason === "rest" ? stateName("not_started") : t("assistant-tasks.starting_agent")}</span>
   );
   const body = (
     <>
-      <span className="flex size-8 shrink-0 items-center justify-center rounded-full bg-field sm:size-9 transition-colors duration-150 group-hover:bg-ink">
-        <Icon name="cornerDownRight" size={18} stroke={2} className="text-ink transition-colors duration-150 group-hover:text-surface" />
+      {/* the hand-off's mark: a tile as the design system draws a row's icon (a row in a group: the mark alone) */}
+      <span className={cx("flex size-7 shrink-0 items-center justify-center text-ink-2", !row && "rounded-control bg-field")}>
+        <Icon name="cornerDownRight" size={row ? 14 : 15} stroke={2} />
       </span>
       <span className="flex min-w-0 flex-1 flex-col gap-1">
         <span className="flex min-w-0 items-center gap-2">
           <span className="min-w-0 truncate text-sm leading-5 font-semibold text-ink">{title}</span>
           {badge && (
-            <span
-              data-handoff-wake={wake}
-              className={cx(
-                "shrink-0 rounded-full px-2 py-[2px] text-[10px] leading-4 font-medium tracking-[0.4px] whitespace-nowrap uppercase",
-                // Only Already active is outlined.
-                wake === "active" ? "border border-ink bg-surface text-ink" : "bg-ink text-surface",
-              )}
-            >
+            // the design system's quiet chip (an outlined, upper-case black pill read as an alarm, the owner 2026-12-04)
+            <span data-handoff-wake={wake} className="shrink-0 rounded-chip bg-field px-1.5 py-px text-submeta font-medium whitespace-nowrap text-ink-2">
               {badge}
             </span>
           )}
         </span>
-        <span className="flex min-w-0 items-center gap-1.5">{meta}</span>
+        {(carriedOver || !result) && <span className="flex min-w-0 items-center gap-1.5">{meta}</span>}
         {handoff.quotaNote && <span className="break-words text-label text-ink-2">{handoff.quotaNote}</span>}
       </span>
       {interactive && (
-        <span className="flex size-6 shrink-0 items-center justify-center">
+        <span className={cx("flex size-6 shrink-0 items-center justify-center", row && "opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100")}>
           <Icon name="arrowUpRight" size={16} stroke={2} className="text-ink-2 transition-transform duration-150 group-hover:translate-x-0.5 group-hover:text-ink" />
         </span>
       )}
     </>
   );
-  // cindy's 16 px padding and 14 px gap; a phone's narrower card gives them back to the words
-  const look = "flex w-full min-w-0 items-center gap-3 rounded-card bg-surface p-3 text-left shadow-card sm:gap-3.5 sm:p-4";
+  // a card of its own: cindy's 16 px padding and 14 px gap, a phone's narrower card giving them back to the words; a
+  // group's row: the group card's rows, a hairline between them (HandoffGroup.tsx)
+  const look = row
+    ? "flex w-full min-w-0 items-center gap-3 px-3.5 py-2.5 text-left transition-colors hover:bg-hover"
+    : "flex w-full min-w-0 items-center gap-3 rounded-card bg-surface p-3 text-left shadow-card sm:gap-3.5 sm:p-4";
   const data = { "data-handoff-card": agent ? `${agent.mid}/${agent.sid}` : todo ? `todo:${todo}` : handoff.key };
   if (!interactive) return <div {...data} className={look}>{body}</div>;
-  return (
+  const card = (
     <button
       type="button"
       {...data}
       title={agent ? `${title} · ${shortSessionId(agent.sid)}` : title}
       onClick={open}
-      className={cx(look, "group card-interactive focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ink focus-visible:ring-offset-2 focus-visible:ring-offset-canvas")}
+      className={cx(look, result && "shadow-none", row ? "group focus-visible:outline-none focus-visible:bg-hover" : "group card-interactive focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ink focus-visible:ring-offset-2 focus-visible:ring-offset-canvas")}
     >
       {body}
     </button>
+  );
+  if (!result || !todoItem) return card;
+  return (
+    <div data-task-result-surface="card" className={row ? "min-w-0" : "min-w-0 rounded-card bg-surface shadow-card"}>
+      {card}
+      <div className={row ? "px-3.5 pb-2.5 pl-[52px]" : "px-3 pb-3 pl-14 sm:pl-16"}>
+        <Suspense fallback={result.reason && <span className="text-label text-ink-2">{result.reason}</span>}>
+          <LazyTaskResultStatus todo={todoItem} />
+        </Suspense>
+      </div>
+    </div>
   );
 }
 
@@ -259,24 +282,6 @@ export const HANDOFF_COLLAPSE_MIN = 3;
 /** Scoped expand/collapse memory for hand-off groups inside a conversation so a live batch growing from a single feed
  *  item into a consecutive run keeps the user's toggle without leaking across conversations or tests. */
 export const HandoffGroupStateContext = createContext<Map<string, boolean> | null>(null);
-
-/** The cards of one feed line (or consecutive hand-off run): 1-2 cards render directly with no extra chrome; 3+ cards
- *  collapse by default into a compact summary card with live status aggregation and urgent attention surfacing (#17766). */
-export function HandoffCards({ handoffs, groupKey }: { handoffs: Handoff[]; groupKey?: string }) {
-  if (handoffs.length === 0) return null;
-  if (handoffs.length >= HANDOFF_COLLAPSE_MIN) {
-    return (
-      <Suspense fallback={<div data-handoff-cards={handoffs.length} className="h-16 w-full rounded-card bg-surface shadow-card" />}>
-        <LazyHandoffGroup handoffs={handoffs} groupKey={groupKey} />
-      </Suspense>
-    );
-  }
-  return (
-    <div data-handoff-cards={handoffs.length} className="flex w-full min-w-0 flex-col gap-2">
-      {handoffs.map((h) => <HandoffCard key={h.key} handoff={h} />)}
-    </div>
-  );
-}
 
 /** The to-do plan task i ran on: its todo_id, or, once a later plan continued that to-do and cleared it (#11854), the
  *  one it continued or reused, else the one only this task can have made (the to-do keeps the plan it came from). A
@@ -293,12 +298,24 @@ export function planTaskTodo(plan: TaskPlan, i: number, todos: Todo[]): string |
   return bare.length === 1 && made.length === 1 ? made[0]!.id : undefined;
 }
 
-export type GroupedDisplayLine = DisplayLine | { kind: "handoff_run"; id: string; items: FeedItem[] };
+export type GroupedDisplayLine =
+  | DisplayLine
+  | { kind: "handoff_run"; id: string; items: FeedItem[] }
+  | { kind: "inbox_forward_run"; id: string; items: FeedItem[] };
 
 const isHandoffFeedKind = (item: FeedItem) => item.kind === "plan" || item.kind === "task";
 
-/** Coalesces 2+ consecutive `plan` / `task` feed lines (with no intervening messages, day lines, or other feed items)
- *  into a single hand-off run so back-to-back single-task dispatches collapse cleanly when 3+ cards accumulate. */
+export const isMainHandover = (item: FeedItem) => item.kind === "task" && item.body?.reason === "handover";
+
+/** Whether a feed item is an inbox auto-forward audit notice (`recordTodoForwardAudit`, `todo_forward_status`). */
+export function isInboxAutoForward(item: FeedItem): boolean {
+  if (!sentByPersona(item)) return false;
+  if (field(item, "todo_forward_status")) return true;
+  const text = field(item, "text") ?? "";
+  return text.startsWith("Inbox auto-forward (");
+}
+
+/** Coalesces consecutive plan/task cards and inbox auto-forward notices, including single carried-over tasks. */
 export function groupAssistantLines(lines: readonly DisplayLine[]): GroupedDisplayLine[] {
   const out: GroupedDisplayLine[] = [];
   let i = 0;
@@ -311,9 +328,26 @@ export function groupAssistantLines(lines: readonly DisplayLine[]): GroupedDispl
         if (next.kind === "feed" && isHandoffFeedKind(next.item)) j++;
         else break;
       }
-      if (j - i >= 2) {
+      if (j - i >= 2 || isMainHandover(cur.item)) {
         out.push({
           kind: "handoff_run",
+          id: cur.id,
+          items: lines.slice(i, j).map((d) => (d as Extract<DisplayLine, { kind: "feed" }>).item),
+        });
+        i = j;
+        continue;
+      }
+    }
+    if (cur.kind === "feed" && isInboxAutoForward(cur.item)) {
+      let j = i + 1;
+      while (j < lines.length) {
+        const next = lines[j]!;
+        if (next.kind === "feed" && isInboxAutoForward(next.item)) j++;
+        else break;
+      }
+      if (j - i >= 2) {
+        out.push({
+          kind: "inbox_forward_run",
           id: cur.id,
           items: lines.slice(i, j).map((d) => (d as Extract<DisplayLine, { kind: "feed" }>).item),
         });
@@ -327,10 +361,26 @@ export function groupAssistantLines(lines: readonly DisplayLine[]): GroupedDispl
   return out;
 }
 
-export function HandoffFeedRun({ items, renderOther }: { items: readonly FeedItem[]; renderOther: (item: FeedItem) => React.ReactNode }) {
+export function HandoffFeedRun({ items, renderOther }: { items: readonly FeedItem[]; renderOther?: (item: FeedItem) => React.ReactNode }) {
   return (
     <Suspense fallback={null}>
       <LazyHandoffFeedRunImpl items={items} renderOther={renderOther} />
+    </Suspense>
+  );
+}
+
+export function InboxForwardFeedRun({ items }: { items: readonly FeedItem[] }) {
+  return (
+    <Suspense fallback={null}>
+      <LazyInboxForwardGroup items={items} groupKey={items[0]?.id} />
+    </Suspense>
+  );
+}
+
+export function InboxForwardFeedLine({ item, title, onOpenTask }: { item: FeedItem; title: string; onOpenTask?: () => void }) {
+  return (
+    <Suspense fallback={null}>
+      <LazyInboxForwardLine item={item} title={title} onOpenTask={onOpenTask} />
     </Suspense>
   );
 }

@@ -2,7 +2,13 @@
 
 package all
 
-import executionpools "github.com/nwverse/persona/server/internal/modules/execution-pools"
+import (
+	"github.com/nwverse/persona/server/internal/execpoolhost"
+	executionpools "github.com/nwverse/persona/server/internal/modules/execution-pools"
+)
 
-// The execution pools module: opt-in (modapi.OptInModules); the assistant serves pools only while it is loaded.
-func init() { modules = append(modules, executionpools.Module{}) }
+// The execution pools module: opt-in (modapi.OptInModules); its layer is reached through internal/execpoolhost.
+func init() {
+	modules = append(modules, executionpools.Module{})
+	execpoolhost.Provide(executionpools.Module{}.Info().ID, func(h execpoolhost.Host) execpoolhost.Layer { return executionpools.New(h) })
+}

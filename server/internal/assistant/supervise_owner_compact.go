@@ -39,18 +39,19 @@ func (s *Service) ownerResultCompactTail(ctx context.Context, t Todo) bool {
 	if !s.taskWorkCurrent(t.ID, turn.Work) {
 		return false
 	}
-	agents := s.taskAgents(ctx, t)
-	if !taskAgentsSettled(t, s.rowsProven(agents)) {
+	agents, gone, _, ok := s.ownerResultAgents(ctx, t, turn)
+	if !ok || !taskAgentsSettledCurrent(t, s.rowsProven(agents), gone) {
 		return false
 	}
-	for _, agent := range currentTaskAgents(agents, supersededAgents(t, agents)) {
+	for _, agent := range currentTaskAgents(agents, gone) {
 		if agent.MachineID != turn.Machine || agent.SessionID != turn.Session {
 			continue
 		}
 		var page historyPage
-		if s.call(ctx, agent.MachineID, DeviceSessionItems, map[string]any{
+		meta := &historyPageMeta{}
+		if s.call(withHistoryPageMeta(ctx, meta), agent.MachineID, DeviceSessionItems, map[string]any{
 			"session_id": agent.SessionID, "turns": 1, "lazy_images": true,
-		}, &page) != nil || page.Partial || len(page.Items) == 0 {
+		}, &page) != nil || !ownerResultPageUsable(page, meta, false) || len(page.Items) == 0 {
 			return false
 		}
 		_, last := splitLastTurn(page.Items)
@@ -62,9 +63,8 @@ func (s *Service) ownerResultCompactTail(ctx context.Context, t Todo) bool {
 			return false
 		}
 		// Everything after the result turn's closing item must be compaction
-		// meta only. turnEndOf returns the closing duration as the last
-		// turn_duration (or the stopped notice); locate that close in the full
-		// page and inspect the suffix.
+		// meta only. Locate the exact duration, stopped notice, or assistant
+		// reply close proven above in the full page and inspect the suffix.
 		closeIndex := -1
 		for i := len(page.Items) - 1; i >= 0; i-- {
 			it := page.Items[i]
@@ -79,6 +79,11 @@ func (s *Service) ownerResultCompactTail(ctx context.Context, t Todo) bool {
 				}
 			}
 			if it.Kind == proto.KindNotice && it.Text == userStoppedNotice && it.ID == turn.Key {
+				closeIndex = i
+				break
+			}
+			if it.Kind == proto.KindText && it.Role == "assistant" && !it.Narration &&
+				it.TS.Equal(end.At) && strings.TrimSpace(it.Text) != "" && "reply:"+it.ID == end.Key {
 				closeIndex = i
 				break
 			}

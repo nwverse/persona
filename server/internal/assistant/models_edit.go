@@ -150,6 +150,10 @@ func inboxProviderCompatible(p ModelPurpose, v ModelProvider) bool {
 	return v.Agent == "" || v.Agent == "claude" || v.Agent == "codex" || v.Agent == "traex"
 }
 
+func traexChatPurpose(id string) bool {
+	return id == "assistant" || id == purposeMain || id == purposeSupervise || id == "schedule" || strings.HasPrefix(id, "task.") || id == assistantwire.PurposeOwnerWordsProgress
+}
+
 // modelProviderCompatible is the shared purpose and machine scope used by model settings and launcher pickers.
 func (s *Service) modelProviderCompatible(p ModelPurpose, v ModelProvider, stored []storedLauncher) bool {
 	if externalProvider(v.ID) {
@@ -200,7 +204,11 @@ func (s *Service) modelProviderCompatible(p ModelPurpose, v ModelProvider, store
 			compatible = inboxProviderCompatible(p, v)
 		default:
 			// assistant, assistant.main, schedule, task.*, assistant.supervise, lark.agent.
-			// Explicitly excludes traex (originInbox-only), pi, cursor, and non-assistant runtimes.
+			// Older nodes can run TRAE for Inbox only. Require an advertised assistant backend on the target.
+			if v.Agent == "traex" {
+				compatible = !runtimeSource(v.Source) && traexChatPurpose(p.ID) && (slices.Contains(v.assistantMachines, p.MachineID) || p.MachineID == "" && len(v.assistantMachines) > 0)
+				break
+			}
 			compatible = slices.Contains([]string{"", "claude", "codex", "agy", "omp"}, v.Agent)
 			if compatible && (v.Agent == "agy" || v.Agent == "omp" || runtimeSource(v.Source)) {
 				if v.assistantCheckedMachines != nil {
@@ -217,8 +225,8 @@ func (s *Service) modelProviderCompatible(p ModelPurpose, v ModelProvider, store
 			}
 		}
 	}
-	if compatible && p.ID == purposeMeetingRoom { // Claude Code only (models_room.go)
-		compatible = claudeCodeProvider(v, stored)
+	if compatible && p.ID == purposeMeetingRoom { // Claude Code or opt-in verified GuestIsolation runtime (models_room.go)
+		compatible = claudeCodeProvider(v, stored) || roomGuestProviderCompatible(p, v)
 	}
 	if compatible && p.Kind == "launcher" && len(v.Machines) > 0 && p.MachineID != "" {
 		compatible = slices.Contains(v.Machines, p.MachineID)
@@ -253,9 +261,18 @@ func (s *Service) modelLauncherCompatible(p ModelPurpose, l ConfiguredLauncher, 
 	if v.Kind == "launcher" {
 		v.Agent = viewAgent(LauncherView{Name: l.Name, Agent: v.Agent})
 	}
+	if v.Agent == "traex" && l.Agent == "traex" && l.Assistant && !runtimeSource(l.Source) {
+		v.assistantMachines = []string{cmp.Or(p.MachineID, "_")}
+	}
 	runtime := runtimeSource(l.Source)
-	if p.ID == purposeMeetingRoom && runtime {
-		return false // a room runs on Claude Code's CLI only
+	if p.ID == purposeMeetingRoom {
+		if runtime || v.Agent == "agy" {
+			if !guestIsolatedLauncher(l.Launcher) {
+				return false
+			}
+			v.guestMachines = []string{cmp.Or(p.MachineID, "_")}
+			v.Agent = ""
+		}
 	}
 	if p.ID == purposeAgent && v.Kind == "launcher" {
 		if runtime || v.Agent == "agy" {
@@ -330,6 +347,9 @@ func permissionModeSupported(agent string, listed proto.PermissionModeSet, mode 
 // Inbox Antigravity (agy) forbids plan (rejects Persona MCP calls) and auto (cannot guarantee command gating and must
 // never degrade to bypassPermissions).
 func permissionModeSupportedForPurpose(purpose, agent string, listed proto.PermissionModeSet, mode string) bool {
+	if agent == "traex" && traexChatPurpose(purpose) {
+		return mode == "" || slices.Contains(proto.PermissionModes, mode)
+	}
 	if purpose == purposeAgent && mode != "" {
 		if mode == proto.ModePlan {
 			return false // Plan rejects the Persona MCP calls needed for Inbox investigation and suggestions.
@@ -497,7 +517,7 @@ func (s *Service) purposeProviderTypeCompatible(p ModelPurpose, v ModelProvider,
 	}
 	switch p.ID {
 	case purposeMeetingRoom:
-		return claudeCodeProvider(v, stored)
+		return claudeCodeProvider(v, stored) || roomGuestProviderCompatible(p, v)
 	case purposeAgent:
 		if v.Agent == "agy" || runtimeSource(v.Source) {
 			if len(v.inboxMachines) == 0 {
@@ -510,6 +530,10 @@ func (s *Service) purposeProviderTypeCompatible(p ModelPurpose, v ModelProvider,
 		}
 		return v.Agent == "" || v.Agent == "claude" || v.Agent == "codex" || v.Agent == "traex"
 	default:
+		if v.Agent == "traex" {
+			return traexChatPurpose(p.ID) && !runtimeSource(v.Source) && len(v.assistantMachines) > 0 &&
+				(p.MachineID == "" || !slices.Contains(v.Machines, p.MachineID) || slices.Contains(v.assistantMachines, p.MachineID))
+		}
 		if !slices.Contains([]string{"", "claude", "codex", "agy", "omp"}, v.Agent) {
 			return false
 		}
@@ -687,6 +711,9 @@ func (s *Service) validateModel(ctx context.Context, p ModelPurpose, b ModelBind
 		if p.Kind != "launcher" {
 			return i18n.Err("assistant-models.err_permission_mode_launcher_only")
 		}
+		if p.ID == purposeMeetingRoom {
+			return i18n.Err("assistant-models.err_permission_mode_meeting_room")
+		}
 		if !slices.Contains(proto.PermissionModes, b.PermissionMode) {
 			return i18n.Err("assistant-models.err_permission_mode_unsupported")
 		}
@@ -765,7 +792,7 @@ func (s *Service) validateModel(ctx context.Context, p ModelPurpose, b ModelBind
 						return i18n.Err("assistant-models.err_agent_launcher")
 					}
 				case purposeMeetingRoom:
-					if result.Agent != "" && result.Agent != "claude" {
+					if result.Agent != "" && result.Agent != "claude" && !s.roomGuestIsolationAllowed(ctx, machine, name) {
 						return errMeetingRoomClaudeOnly // the machine runs another agent under this launcher's name
 					}
 				}

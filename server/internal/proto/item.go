@@ -231,7 +231,7 @@ type Item struct {
 	Stored    *StoredItem     `json:"stored,omitempty"`
 	ID        string          `json:"id"`
 	Seq       int             `json:"seq"`
-	TS        time.Time       `json:"ts"`
+	TS        time.Time       `json:"ts,omitzero"`
 	Role      string          `json:"role"`
 	Kind      string          `json:"kind"`
 	Text      string          `json:"text,omitempty"`
@@ -299,6 +299,11 @@ type Item struct {
 	// (never its "<synthetic>" placeholder), a Codex turn's turn_context model. Absent when the transcript does not
 	// say, on other roles, and from older nodes. Clients draw a divider where the model of the replies changes.
 	Model string `json:"model,omitempty"`
+	// TextLang is the language an assistant text item is written in: "zh", "ja" or "en" (textlang.Of). Set by the
+	// node on every path that hands items to the hub, which forwards it to the apps; they offer Translate under a reply
+	// only when it is not in their language (#21695). Absent when the node can't tell, on other items, and from older
+	// nodes and hubs: the apps then offer it.
+	TextLang string `json:"text_lang,omitempty"`
 	// Usage: the tokens of the model requests this item stands for, one entry per model and speed (TokenUsage, #5426).
 	// Claude Code: a request's usage once, on the first item its lines made. Codex: the turn's total, on its
 	// turn_duration item (on its interrupted notice when the user stopped it). A finished subagent's result or
@@ -555,6 +560,12 @@ const (
 	// SourceSideConversation is an agent_send request wrapped by RenderSideConversation: another conversation's
 	// request to an Agent that already holds a task, never the owner answering that task (prompts/assistant/side_conversation.md).
 	SourceSideConversation = "side_conversation"
+	// SourceWeeklyReview is a weekly review meeting's first message (#19127): the review the call walks through, written
+	// by Persona, never the owner's words.
+	SourceWeeklyReview = "weekly_review"
+	// SourceOwnerWordsProgress is a progress run's brief, the first message of the conversation it starts
+	// (docs/assistant/owner-utterances.md "Progress"): written by Persona, never the owner's words.
+	SourceOwnerWordsProgress = "owner_words_progress"
 )
 
 // SourceFromInjected upgrades existing metadata without guessing from ordinary text.

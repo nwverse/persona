@@ -249,7 +249,7 @@ func (s *Service) advanceTaskReplyAt(ctx context.Context, t Todo, machine, sessi
 	var accepted []acceptedReportLink
 	if len(ownedCandidates) != 0 {
 		var err error
-		accepted, err = s.importOwnedTaskRepositoryLinks(ctx, t, machine, session, ownedCandidates, text, at,
+		accepted, err = s.importOwnedTaskRepositoryLinks(ctx, t, machine, session, ownedCandidates, "", text, at,
 			func(ctx context.Context, accepted []acceptedReportLink) {
 				link := taskReplyAcceptedPR(pr, accepted)
 				if link.canonical == "" || len(s.taskRepositoryReportTurn(ctx, t, machine, session, text, at)) == 0 {
@@ -542,7 +542,7 @@ func (s *Service) forgetReportedPRLinks(ctx context.Context, id string, stage to
 				continue
 			}
 			in := repository.LinkInput{URL: link.CanonicalURL, Title: link.Title, Role: link.Role}
-			if repository.IsExtensionProvider(row.SourceSnapshot.Identity.Provider) {
+			if repository.IsCustomProvider(row.SourceSnapshot.Identity.Provider) {
 				in.Resolved = &repository.ResolvedLink{Source: row.SourceSnapshot, Link: link}
 			}
 			kept = append(kept, in)

@@ -9,11 +9,12 @@ A manager is the assistant's process, `personad assistant` (`docs/assistant/assi
 
 ## Repository references
 
-Repository bindings (#5330) belong to one manager's Settings entry `assistant.repositories`, not a hub-wide catalog.
-The document uses Settings CAS and a revision; at most 200 active records contain a stable ID, provider, HTTP(S)
-instance, full namespace path, canonical URL, optional name/aliases/purpose and `verified_at`. No credentials,
-computer or checkout are stored. HTTP(S), `git@host:path.git` and `ssh://git@host/path.git` normalize to the same
-identity. GitHub Enterprise and self-hosted GitLab require an explicit provider; nested GitLab groups are preserved.
+Repository bindings (#5330) belong to one manager's Settings entry `assistant.repositories`. The document uses
+Settings CAS and one revision for its at most 200 active records. Each record has a stable ID, provider, HTTP(S)
+instance, full namespace path, canonical URL, and optional name, aliases and purpose. Only a successful provider check
+sets `verified_at`. The catalog stores addresses and metadata without credentials, computers or checkout locations.
+In the default save mode, GitHub Enterprise and self-hosted GitLab require an explicit provider. Nested GitLab groups
+are preserved.
 A provider extension (#10330, `docs/extensions/repository-providers.md`) is the source of the hosts it claims: an
 address on one of them with no provider chosen goes to it (`repo.parse`, then `repo.check` when saving), its provider
 is `ext:<extension>/<contribution>`, and its name is kept as `provider_name`. An explicit `github` / `gitlab` still wins.
@@ -33,8 +34,8 @@ GitLab paths without `/-/` keep every namespace segment; ambiguous old page URLs
 segments. Explicit credential-bearing URLs and credential query parameters remain invalid. Only exact known
 aliases (`www.github.com`, `api.github.com/repos/...`, SSH `ssh.github.com` and `altssh.gitlab.com`) map to public
 providers; lookalike subdomains never imply trust. Public HTTP/SSH references become HTTPS web roots. Custom
-instances keep their web scheme/port, while an unknown SSH port cannot imply a web port. No `.git`, page suffix,
-query, fragment or clone form is stored. Static parsing never claims remote existence.
+instances keep their web scheme and port. SSH ports never imply web ports. Canonical URLs omit the `.git` suffix,
+page suffix, query and fragment. Static parsing never claims remote existence.
 
 The checker makes one anonymous GitHub REST or GitLab projects metadata GET, never a Git subprocess, clone, content
 fetch or model call. Its total budget stays eight seconds (including DNS/body), with three-second TCP/TLS limits,
@@ -54,16 +55,38 @@ also require the HTTP proxy to permit CONNECT to their port. A rate limit is not
 The shared server routes serve every caller; repository binding UI currently exists only on the web, not Apple or
 Android. Browser fixtures cover synthetic saves, while Go route and isolated database tests cover persistence.
 
-The manager-owned `/api/v1/assistant/repositories` routes list/create; `/{id}` reads/updates/unbinds;
-`/preview` parses without contacting a remote (a provider extension's address is read by that extension, answering
-`provider_name` beside the identity); `GET /providers` lists the sources (`docs/protocol/protocol.md`). Mutations require full access. `/{id}/restore` accepts the unbind
-receipt once within ten minutes and restores the original ID and verification evidence, without a new probe.
-The latest 20 removed references are retained for undo. A failed persistence acknowledgement is not success.
+The manager-owned `/api/v1/assistant/repositories` routes list and create bindings. `/{id}` reads, updates and unbinds
+one binding. `/preview` parses an address, and an extension's preview includes its `provider_name` beside the identity.
+`GET /providers` lists the sources (`docs/protocol/protocol.md`). Preview and mutations require full access.
+`/{id}/restore` accepts the unbind receipt once within ten minutes and restores the original ID and verification
+evidence. The latest 20 removed references are retained for undo.
 
-Creation and remote-identity changes require positive, matching provider repository metadata (including empty
-repositories). Descriptive edits and reads do not probe or synchronize. Checks are anonymous and establish only
-existence, never identity, membership, ownership, roles or push permission. Hidden/private 404, login HTML,
-authentication failures, rate limits, timeouts and ambiguous metadata cannot pass verification.
+For an offline save (#19417), send `save_mode: "reference"` to `POST /preview`, `POST /api/v1/assistant/repositories`
+or `PUT /api/v1/assistant/repositories/{id}` with a bare HTTPS or Git SSH repository root. Leave `provider` unset or
+send `"reference"`. The server parses the address locally and rejects credentials, query strings and fragments.
+HTTPS and SSH forms with the same host and path share one canonical HTTPS root. The root drops default ports and a
+trailing `.git`, preserves path case on custom hosts and retains only a nondefault port supplied on an HTTPS address.
+An optional `clone_url` must resolve to the same root. The catalog can retain the original transport, including a
+custom SSH port, for an explicitly selected to-do binding, workspace or mirror. Preview returns the canonical URL in `identity` and the proposed
+`name` (derived from the last path component when omitted) so the owner can confirm before saving. Preview leaves the
+catalog and its revision untouched.
+
+An optional `agent_check_url` links to the Agent's own check. It accepts credential-free HTTP(S) and is echoed by
+preview when present. Descriptive edits preserve the link when omitted, and a changed canonical address clears it.
+This evidence stays separate from the provider's verification status and timestamp.
+
+Catalog HTTP responses derive `verification_status` from `verified_at`. Offline rows are `"unverified"` and omit
+`verified_at`. Checked rows with a saved timestamp are `"verified"`. The list advertises
+`supports_repository_references: true`. Append `?include_references=true` to the list or detail GET to read unverified
+rows. Older clients receive the verified rows with the same catalog revision. Updates target a single ID, so editing
+the older view preserves hidden rows.
+
+Omit `save_mode` to use the provider-checked path. Creation and remote identity changes require positive, matching
+provider metadata, including for empty repositories. To check an offline row, send a provider-checked `PUT /{id}` with
+its address, the provider selection used for a checked save, and the details to keep. A successful check keeps the ID
+and records `verified_at`. A failed check leaves the row and revision intact. Descriptive edits of verified rows retain
+their timestamp. Checks establish existence only. Hidden/private 404, login HTML, authentication failures, rate limits,
+timeouts and ambiguous metadata cannot pass verification.
 
 Checks retain a self-hosted instance's HTTP(S) scheme and web port, reject redirects, use no repository
 cookies/credentials, cap body/headers/time, validate all DNS answers and dial pinned numeric destinations with
@@ -98,21 +121,20 @@ asks none (those pictures are then refused). The service learns the host names o
 {"remote_images":{"doh":"https://dns.alidns.com/resolve"}}
 ```
 
-Read-only MCP `repositories_list(query?, cursor?, limit?)` and `repository_get(id)` return only this manager's saved
-metadata. Search covers name, aliases, namespace path and purpose (200-character query, at most 50 records/page).
+Read-only MCP `repositories_list(query?, cursor?, limit?)` and `repository_get(id)` return this manager's saved
+metadata, including `verification_status` and any `agent_check_url`. Search covers name, aliases, namespace path and purpose
+(200-character query, at most 50 records/page).
 Cursors are bounded and tied to query/document revision; edits invalidate old cursors. Neither tool accepts a
 manager selector or fetches source. Their descriptions and the existing `task_plan` description guide identity
 resolution: explicit user URLs/paths win, references grant no authorization, and machine/cwd must never be inferred.
 There is no forced lookup preflight, injected list, new prompt or launcher-dependent behavior.
 
-Assistant-only MCP `repository_add(url, provider?, name?, aliases?, purpose?)` (an address on a provider extension's
-host needs no provider) adds a reference through the same
-`saveRepository` service, including normalization, anonymous existence checks, uniqueness, limits and CAS. The
-permission card shows the canonical repository URL and proposed details; only the user's own approval saves it.
-It neither clones nor grants access. The saved ID and verification time are returned and immediately visible to
-Settings and the existing retrieval tools. On a lost/uncertain response, list/get before retrying; duplicates are
-refused. Remove the binding in Settings to reverse the addition. No manager, machine, credential or verification
-selector is accepted from the model.
+Assistant-only MCP `repository_add` uses the same catalog service. It accepts a URL, an optional provider, name, aliases
+and purpose, and the optional `save_mode: "reference"` and `agent_check_url`. It checks for duplicates before it
+opens the permission card. The card shows the canonical URL, proposed name and any Agent check link. Only the owner's
+approval saves the binding. Decline, expiry or a concurrent duplicate leaves the catalog and revision alone.
+The result includes the saved `repo_id`, `verification_status` and any `agent_check_url`. On an uncertain response,
+list or get the saved entries before retrying. Remove the binding in Settings to reverse the addition.
 
 ## Steps
 
@@ -130,6 +152,18 @@ The roster is the bus's identity table `bus_identities` (`docs/protocol/protocol
 - Manager ids: `m-` plus 6 hex digits for one made in the app; `assistant` for the hub's own.
 - **The hub's own can be kept out of the switcher while it is not used (#9055)**: `PATCH /api/v1/managers/assistant {"hide": true}` stores the choice in the hub's settings (`managers.builtin_hide`). The roster then says `hide` and, while it is not the default, owns no machine and has nothing in its inbox that needs the user (`inbox_needs_you`), `hidden`. A machine that falls back to it (its manager revoked) or making it the default shows it again, the choice kept. It is refused (`409 builtin_in_use`) while it is in use; showing it again always works. It stays the carrier, and nothing else changes.
 - Names: 1–40 characters, no control characters (C0 or C1) and no bidirectional formatting characters.
+
+### Restart an online manager
+
+`POST /api/v1/managers/{id}/restart` requires the owner's full credential and takes no body. A `200` response
+`{"ok":true,"manager":"<id>","mode":"<deploy>"}` confirms that the restart was requested. The roster shows when
+the assistant reconnects. An unknown ID returns `404 no_manager`, and an offline manager returns `503 assistant_offline`.
+
+The Hub stops and starts its child and refuses with `409 manager_quiesced` during a backup or update pause. An
+independent manager advertises `manager_restart_v1` and takes `manager.restart` over the Manager Bus. It shuts down
+cleanly when running in an installed systemd, launchd or Docker service. A custom supervisor can set
+`PERSONA_SUPERVISED=1` when it restarts the process after a clean exit. `409 not_supervised` and
+`409 restart_unsupported` tell the owner to restart the assistant manually.
 
 ## Install codes
 
@@ -397,6 +431,36 @@ each deployment separately. See [Node packages](../operations/node-update.md#nod
 A remote assistant with its own storage can keep running during the Hub's backup. Another
 manager installed under the Hub's runtime, or extra databases or data roots in that backup,
 requires a pair of local quiesce and resume hooks. See [Web development updates](../operations/hub-update.md#web-development-updates).
+
+### Standalone Manager controlled updates
+
+This section is for operators and release contributors. A standalone Manager checks its local install journal
+and its existing database generation before binding, configuring, or writing to the database. An incompatible
+generation leaves a local `controlled-upgrade/compatibility.json` diagnostic next to the installation's private
+configuration. An active recovery fence points to `controlled-upgrade/attempt.json` or the legacy recovery checklist
+when it is the only surviving record.
+
+The release's `manager_from_generation` declaration opts matching standalone databases into a stopped cutover.
+Use the Manager migration registry and write range described in [Hub updates](../operations/hub-update.md#stopped-database-backup-and-recovery).
+Package follow uses the verified private image even when the installed launcher belongs to the Hub. The Hub
+confirms its own update before independent Managers follow the package. While the Manager is still serving,
+it checks the PostgreSQL tools, restore permissions, backup space, and logical subscriptions. A failed online
+check or a failure after stopping writers and before commit keeps the package eligible and defers another
+attempt for the same executable's SHA-256 for 20 seconds.
+The external Manager's supervisor waits for its previous worker to exit and records that its database writers
+stopped. The formal Darwin guardian also checks the prerequisites before it
+unloads the original launchd job and waits for that same durable acknowledgement before installing the candidate.
+An older launcher that cannot acknowledge a stop needs an ordinary update first.
+
+The candidate takes a stopped backup and runs the declared migration in one transaction with its generation
+receipt. Before `may_commit`, the local supervisor can claim rollback and restore the previous program. At or
+after `may_commit`, startup or readiness failure keeps the previous program fenced out and preserves the database
+archive, configuration, keys, and matching predecessor executable in the local recovery material. Stop the Manager and its
+supervisors, then follow the private manifest's `park_command` and `restore_command` on the original PostgreSQL
+cluster. Restore the listed files and programs to their targets, including the package selection state, before
+retiring the live journal and service markers.
+The [standalone split-table drill](../../server/internal/managerupdate/controlled_reference_test.go) runs those
+commands and starts the previous reference Manager process on the restored database.
 
 ### Release bootstrap for older managers
 

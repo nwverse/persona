@@ -142,7 +142,7 @@ function fakeEdge(handler) {
     async put(key, res) { store.set(String(key), res.clone()); },
   } };
   globalThis.fetch = async (url, init) => { calls.push({ url: String(url), init }); return handler(String(url), init); };
-  return { calls, restore() { globalThis.caches = saved.caches; globalThis.fetch = saved.fetch; } };
+  return { calls, store, restore() { globalThis.caches = saved.caches; globalThis.fetch = saved.fetch; } };
 }
 
 test("/releases/data.json reads GitHub once while fresh and serves only metadata", async (t) => {
@@ -205,6 +205,37 @@ test("a stale copy outlives GitHub, marked; with no copy the route answers 503",
   assert.equal(none.status, 503);
   assert.equal(none.headers.get("cache-control"), "no-store");
   assert.equal((await none.json()).releases_page, "https://github.com/nwverse/persona/releases");
+});
+
+test("/releases/data.json ignores malformed cached entries and cancels non-OK upstream bodies", async (t) => {
+  let fail = false;
+  let cancelled = 0;
+  const edge = fakeEdge(() => {
+    if (!fail) return Response.json([release("v0.3.0")]);
+    const body = new ReadableStream({
+      cancel() { cancelled++; },
+    }, { highWaterMark: 0 });
+    return new Response(body, { status: 502 });
+  });
+  t.after(edge.restore);
+
+  assert.equal((await get()).status, 200);
+  const [cacheKey] = [...edge.store.keys()];
+
+  // Malformed cached entry with a fresh timestamp must be ignored so upstream refreshes it.
+  edge.store.set(cacheKey, Response.json({ fetched_at: new Date().toISOString() }));
+  const refreshed = await get();
+  assert.equal(refreshed.status, 200);
+  assert.equal((await refreshed.json()).latest, "v0.3.0");
+  assert.equal(edge.calls.length, 2);
+
+  // With a malformed cached entry and a failing upstream, respond 503 and cancel the unread error body.
+  fail = true;
+  edge.store.set(cacheKey, Response.json({ fetched_at: new Date().toISOString(), releases: "bad" }));
+  const unavailable = await get();
+  assert.equal(unavailable.status, 503);
+  assert.equal(unavailable.headers.get("cache-control"), "no-store");
+  assert.equal(cancelled, 1, "non-OK upstream response body must be cancelled");
 });
 
 test("a new release replaces the old copy after it expires, without a site deployment", async (t) => {
@@ -341,10 +372,22 @@ test("each device gets the latest stable file, or the newest stable release that
 
 test("the page links only to GitHub's own download addresses", () => {
   assert.ok(isDirectDownload({ name: "a b.zip", url: `${DL}v0.3.0/a%20b.zip` }));
+  assert.ok(isDirectDownload({ name: "Persona-0.5.0-rc.1-darwin-arm64.tar.gz", url: `${DL}v0.5.0-rc.1/Persona-0.5.0-rc.1-darwin-arm64.tar.gz` }));
   for (const url of [
     "https://personaside.com/dl/a.zip", `${DL}v0.3.0/a.zip/extra`, `${DL}../a.zip`, `${DL}v0.3.0/b.zip`,
     "javascript:alert(1)", `${DL}latest/a.zip`, `http://github.com/nwverse/persona/releases/download/v0.3.0/a.zip`,
+    `${DL}v0.3.0notsemver/a.zip`, `${DL}v0.3.0%2F..%2Fother/a.zip`,
   ]) assert.equal(isDirectDownload({ name: "a.zip", url }), false, url);
+  for (const asset of [
+    { name: "", url: `${DL}v0.3.0/` },
+    { name: "   ", url: `${DL}v0.3.0/%20%20%20` },
+    { name: ".", url: `${DL}v0.3.0/.` },
+    { name: "..", url: `${DL}v0.3.0/..` },
+    { name: "a/b.zip", url: `${DL}v0.3.0/a%2Fb.zip` },
+    { name: "a\\b.zip", url: `${DL}v0.3.0/a%5Cb.zip` },
+    { name: "a\nb.zip", url: `${DL}v0.3.0/a%0Ab.zip` },
+    { name: `${"a".repeat(129)}.zip`, url: `${DL}v0.3.0/${"a".repeat(129)}.zip` },
+  ]) assert.equal(isDirectDownload(asset), false, JSON.stringify(asset));
 });
 
 test("the visitor's system is read from the browser", () => {
@@ -356,7 +399,9 @@ test("the visitor's system is read from the browser", () => {
   for (const ua of [
     "Mozilla/5.0 (Phone; HarmonyOS 7.0; API 26)",
     "Mozilla/5.0 (Linux; HarmonyOS NEXT; ALN-AL00)",
+    "Mozilla/5.0 (Linux; Android 12; HarmonyOS; ALN-AL00) AppleWebKit/537.36 ArkWeb/4.1.6.1",
     "Mozilla/5.0 (OpenHarmony 7.0)",
+    "Mozilla/5.0 (Phone; OpenHarmony 5.0) AppleWebKit/537.36 Chrome/114.0.0.0 Safari/537.36 ArkWeb/4.1.6.1 Mobile",
   ]) assert.equal(detectPlatform({ userAgent: ua }).platform, "harmony", ua);
   assert.equal(detectPlatform({ userAgentData: { platform: "HarmonyOS" } }).platform, "harmony");
   assert.deepEqual(detectPlatform({ userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64)" }), { platform: "windows", arch: "amd64" });
@@ -486,4 +531,11 @@ test("the home page offers every device's download, through the same model and n
   const webTile = /<div class="dl-tile" data-id="web">[\s\S]*?<\/div><\/div>\s*$/m.exec(section)[0];
   assert.doesNotMatch(webTile, /网页包|去下载|download/);
   assert.match(webTile, /扫码登录/);
+
+  // HarmonyOS tile in both zh and en home pages highlights HarmonyOS 7 / API 26 / .hap / AppGallery
+  assert.match(section, /data-id="harmony"[\s\S]*HarmonyOS 7 \/ API 26[\s\S]*\.hap[\s\S]*AppGallery/);
+  const enHome = await readFile(new URL("./public/en/index.html", import.meta.url), "utf8");
+  const enSection = /<section class="block" id="download"[\s\S]*?<\/section>/.exec(enHome)[0];
+  for (const id of ["ios", "android", "harmony", "macos", "windows", "linux", "web"]) assert.match(enSection, new RegExp(`data-id="${id}"`));
+  assert.match(enSection, /data-id="harmony"[\s\S]*HarmonyOS 7 \/ API 26[\s\S]*\.hap[\s\S]*AppGallery/);
 });

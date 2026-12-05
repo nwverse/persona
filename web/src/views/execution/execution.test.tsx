@@ -192,7 +192,8 @@ describe("a Persona chat's model panel", () => {
   it.each([false, true])("submits a custom ID through a discovered passthrough route in the live picker (fresh=%s)", async (fresh) => {
     const gateway: ExecutionCatalog = { ...catalog, channels: catalog.channels.map((c) => c.name === "gw" ? { ...c, model_policy: { mode: "passthrough" } } : c) };
     const { onKeepPick } = await openPanel({ catalog: gateway, fresh });
-    await click($<HTMLElement>("[data-panel-view-toggle]"));
+    expect($<HTMLElement>("[data-model-panel]")?.getAttribute("data-panel-view")).toBe("routes");
+    await click($<HTMLElement>("[data-panel-routing-toggle]"));
     const search = $<HTMLInputElement>("[data-model-panel] input")!;
     await act(async () => {
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(search, "vendor/unlisted-model");
@@ -208,21 +209,22 @@ describe("a Persona chat's model panel", () => {
     } else expect(onKeepPick).toHaveBeenCalledWith(session, { launcher: "", runtime: "claude", channel: "gw", model: "vendor/unlisted-model" });
   });
 
-  it("opens directly in an anchored model-first popover (never a modal) with human model labels and one-click switching", async () => {
+  it("opens directly in an anchored launcher-first popover (never a modal) with human model labels and one-click switching", async () => {
     expect(modelLabel(catalog, "gpt-6.2-sol")).toBe("GPT-6.2 Sol");
     await openPanel();
     const panel = $<HTMLElement>("[data-model-panel]")!;
     expect(panel).not.toBeNull();
-    expect(panel.getAttribute("data-panel-view")).toBe("models");
-    // Unavailable agy is excluded from View 1 models and no extra Use confirmation button is shown.
-    expect(panel.textContent).not.toContain("Antigravity CLI");
+    expect(panel.getAttribute("data-panel-view")).toBe("routes");
     expect(panel.textContent).toContain("Opus");
-    expect(panel.textContent).toContain("Model One");
     // Same-engine thinking effort switches immediately in one click via level column.
     const lowBtn = $<HTMLElement>('[data-panel-level="low"]')!;
     expect(lowBtn).not.toBeNull();
     await click(lowBtn);
-    // Experimental bridge combinations stay out of View 1 recommendations.
+    // By-model view excludes unavailable launchers, shows models across launchers, and hides experimental bridges.
+    await click($<HTMLElement>("[data-panel-view-toggle]"));
+    expect(panel.getAttribute("data-panel-view")).toBe("models");
+    expect(panel.textContent).not.toContain("Antigravity CLI");
+    expect(panel.textContent).toContain("Model One");
     expect(document.body.textContent).not.toContain(t("execution.bridged_experimental"));
   });
 
@@ -262,10 +264,11 @@ describe("a Persona chat's model panel", () => {
     ));
     await flush();
 
-    // Switch in-place from models view to 3-column routes view.
-    await click($<HTMLElement>("[data-panel-view-toggle]"));
+    // Starts in launcher-first routes view; toggle in-place to the Engine & channel axes.
     expect($<HTMLElement>("[data-model-panel]")?.getAttribute("data-panel-view")).toBe("routes");
-    const agySide = $<HTMLElement>('[data-panel-side="agy"]')!;
+    await click($<HTMLElement>("[data-panel-routing-toggle]"));
+    expect($<HTMLElement>("[data-model-panel]")?.getAttribute("data-panel-view")).toBe("routes");
+    const agySide = $<HTMLElement>('[data-panel-axis="runtime"] [data-panel-axis-option="agy"]')!;
     expect(agySide).not.toBeNull();
     await click(agySide);
     await settle();
@@ -293,6 +296,255 @@ describe("a Persona chat's model panel", () => {
     lastGood = { spec: { runtime: "claude", channel: "native:claude", model: "opus", effort: "high" }, machine: "mac", at: "2026-11-27T00:00:00Z" };
     await openPanel({ kept: session });
     expect(testId("panel-last-good")).toBeNull();
+  });
+
+  it("opens POST /switch confirmation (never PUT /model) when an AGY session picks a Model-First recommended Claude row", async () => {
+    const agySession = {
+      machine_id: "mac",
+      session_id: "c-agy",
+      agent: "agy",
+      launcher: "agy",
+      source_kind: "runtime",
+      source_instance_id: "agy",
+      model: "gemini-4-neon",
+      effort: "high",
+      assistant: true,
+    } as Session;
+    const agyLaunchers: AssistantLaunchers = {
+      launchers: [
+        { name: "agy", source: "agy", agent: "antigravity", display_name: "Antigravity CLI", assistant: true },
+        { name: "claude", source: "builtin", agent: "claude", display_name: "Claude Code" },
+        { name: "gw-codex", source: "persona", agent: "codex", display_name: "Codex" },
+      ],
+      unavailable: [],
+    };
+    const agyLists: Record<string, ModelList> = {
+      ...lists,
+      agy: {
+        list: {
+          agent: "agy",
+          models: [{ id: "gemini-4-neon", name: "Gemini 4 Neon", efforts: ["high"], default_effort: "high" }],
+        },
+        loading: false,
+        error: "",
+      },
+    };
+    const onKeepPick = vi.fn(async () => true);
+    const onPrepareSwitch = vi.fn(async (_s: Session, pick: ModelPick) => ({
+      operation_id: "op-agy-1",
+      expected_epoch: 2,
+      source_machine_id: agySession.machine_id,
+      machine_id: agySession.machine_id,
+      launcher: pick.launcher,
+      runtime: pick.runtime,
+      channel: pick.channel,
+      model: pick.model,
+      effort: pick.effort,
+    }));
+    const onSubmitSwitch = vi.fn(async () => {});
+    const onClose = vi.fn();
+
+    await act(async () => root.render(
+      <AssistantModelPanel
+        chat={{ session: agySession, isMain: true, followsDefault: true, kept: true }}
+        mid="mac"
+        anchor={anchorBtn}
+        onClose={onClose}
+        launchersInfo={agyLaunchers}
+        getModelList={(p) => agyLists[p] ?? { list: undefined, loading: false, error: "" }}
+        setup={{ provider: "agy", model: "gemini-4-neon", effort: "high", source: "own" }}
+        canSwitch={true}
+        typed={true}
+        startServiceTier={false}
+        supervisionRequired={false}
+        quotas={{}}
+        getLatestSession={() => agySession}
+        onKeepPick={onKeepPick}
+        onDropPick={vi.fn()}
+        onPrepareSwitch={onPrepareSwitch}
+        onSubmitSwitch={onSubmitSwitch}
+        onRefreshAssistant={vi.fn()}
+        onNotice={vi.fn()}
+        execution={catalog}
+      />,
+    ));
+    await flush();
+
+    // Starts in launcher-first routes view; switch to Model-First view which offers recommended Opus from Claude Code.
+    expect($<HTMLElement>("[data-model-panel]")?.getAttribute("data-panel-view")).toBe("routes");
+    await click($<HTMLElement>("[data-panel-view-toggle]"));
+    expect($<HTMLElement>("[data-model-panel]")?.getAttribute("data-panel-view")).toBe("models");
+    const opusRow = [...document.querySelectorAll<HTMLElement>("[data-panel-row]")].find((el) => el.textContent?.includes("Opus"));
+    expect(opusRow).toBeTruthy();
+    await click(opusRow!);
+
+    expect(onKeepPick).not.toHaveBeenCalled();
+    const dialogs = [...document.querySelectorAll<HTMLElement>('[role="dialog"]')];
+    const switchDialog = dialogs.find((d) => d.textContent?.includes(t("chat-modelpanel.switch_title")));
+    expect(switchDialog).toBeTruthy();
+    expect(switchDialog!.textContent).toContain("Claude Code");
+
+    const confirmBtn = [...switchDialog!.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.trim() === t("chat-modelpanel.switch_confirm"))!;
+    expect(confirmBtn).toBeTruthy();
+    await click(confirmBtn);
+    expect(onPrepareSwitch).toHaveBeenCalledWith(agySession, {
+      launcher: "claude",
+      runtime: "claude",
+      channel: "native:claude",
+      model: "opus",
+      // #22187 carries the canonical model's default effort on the switch payload;
+      // the Opus catalog in this fixture declares default_effort "high".
+      effort: "high",
+    });
+    expect(onSubmitSwitch).toHaveBeenCalledTimes(1);
+    expect(onKeepPick).not.toHaveBeenCalled();
+    expect(calls.some((c) => c.url.includes("/launchers/execution"))).toBe(false);
+  });
+
+  it("stages POST /switch for synthetic execution: routes on AGY when canSwitch=true and blocks client-side when canSwitch=false", async () => {
+    const agySession = {
+      machine_id: "mac",
+      session_id: "c-agy-exec",
+      agent: "agy",
+      launcher: "agy",
+      source_kind: "runtime",
+      source_instance_id: "agy",
+      model: "gemini-4-neon",
+      effort: "high",
+      assistant: true,
+    } as Session;
+    const gateway: ExecutionCatalog = {
+      ...catalog,
+      channels: catalog.channels.map((c) => (c.name === "gw" ? { ...c, model_policy: { mode: "passthrough" } } : c)),
+    };
+    const agyLaunchers: AssistantLaunchers = {
+      launchers: [
+        { name: "agy", source: "agy", agent: "agy", display_name: "Antigravity CLI", assistant: true },
+        { name: "claude", source: "builtin", agent: "claude", display_name: "Claude Code" },
+      ],
+      unavailable: [],
+    };
+    const agyLists: Record<string, ModelList> = {
+      ...lists,
+      agy: {
+        list: { agent: "agy", models: [{ id: "gemini-4-neon", name: "Gemini 4 Neon", efforts: ["high"] }] },
+        loading: false,
+        error: "",
+      },
+    };
+    const onKeepPick = vi.fn(async () => true);
+    const onPrepareSwitch = vi.fn(async (_s: Session, pick: ModelPick) => ({
+      operation_id: "op-agy-exec-1",
+      expected_epoch: 3,
+      source_machine_id: agySession.machine_id,
+      machine_id: agySession.machine_id,
+      launcher: pick.launcher,
+      runtime: pick.runtime,
+      channel: pick.channel,
+      model: pick.model,
+    }));
+    const onSubmitSwitch = vi.fn(async () => {});
+
+    await act(async () => root.render(
+      <AssistantModelPanel
+        chat={{ session: agySession, isMain: true, followsDefault: true, kept: true }}
+        mid="mac"
+        anchor={anchorBtn}
+        onClose={vi.fn()}
+        launchersInfo={agyLaunchers}
+        getModelList={(p) => agyLists[p] ?? { list: undefined, loading: false, error: "" }}
+        setup={{ provider: "agy", model: "gemini-4-neon", effort: "high", source: "own" }}
+        canSwitch={true}
+        typed={true}
+        startServiceTier={false}
+        supervisionRequired={false}
+        quotas={{}}
+        getLatestSession={() => agySession}
+        onKeepPick={onKeepPick}
+        onDropPick={vi.fn()}
+        onPrepareSwitch={onPrepareSwitch}
+        onSubmitSwitch={onSubmitSwitch}
+        onRefreshAssistant={vi.fn()}
+        onNotice={vi.fn()}
+        execution={gateway}
+      />,
+    ));
+    await flush();
+
+    // Switch to Engine & channel axes and pick a typed model on the synthetic execution:gw:claude route.
+    expect($<HTMLElement>("[data-model-panel]")?.getAttribute("data-panel-view")).toBe("routes");
+    await click($<HTMLElement>("[data-panel-routing-toggle]"));
+    const search = $<HTMLInputElement>("[data-model-panel] input")!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(search, "vendor/custom-claude");
+      search.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await flush();
+    const row = [...document.querySelectorAll<HTMLElement>("[data-panel-row]")].find((el) => el.dataset.panelRow === "typed:execution:gw:claude\nvendor/custom-claude");
+    expect(row).toBeTruthy();
+    await click(row!);
+
+    expect(onKeepPick).not.toHaveBeenCalled();
+    const dialogs = [...document.querySelectorAll<HTMLElement>('[role="dialog"]')];
+    const switchDialog = dialogs.find((d) => d.textContent?.includes(t("chat-modelpanel.switch_title")));
+    expect(switchDialog).toBeTruthy();
+    expect(switchDialog!.textContent).toContain("Team gateway · Claude Code");
+
+    const confirmBtn = [...switchDialog!.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.trim() === t("chat-modelpanel.switch_confirm"))!;
+    expect(confirmBtn).toBeTruthy();
+    await click(confirmBtn);
+    expect(onPrepareSwitch).toHaveBeenCalledWith(agySession, {
+      launcher: "",
+      runtime: "claude",
+      channel: "gw",
+      model: "vendor/custom-claude",
+    });
+    expect(onSubmitSwitch).toHaveBeenCalledTimes(1);
+    expect(calls.some((c) => c.url.includes("/launchers/execution"))).toBe(false);
+
+    // With switching disabled, the route can be inspected but its model cannot be picked.
+    onPrepareSwitch.mockClear();
+    onSubmitSwitch.mockClear();
+    await act(async () => root.render(
+      <AssistantModelPanel
+        key="can-switch-false"
+        chat={{ session: agySession, isMain: true, followsDefault: true, kept: true }}
+        mid="mac"
+        anchor={anchorBtn}
+        onClose={vi.fn()}
+        launchersInfo={agyLaunchers}
+        getModelList={(p) => agyLists[p] ?? { list: undefined, loading: false, error: "" }}
+        setup={{ provider: "agy", model: "gemini-4-neon", effort: "high", source: "own" }}
+        canSwitch={false}
+        typed={true}
+        startServiceTier={false}
+        supervisionRequired={false}
+        quotas={{}}
+        getLatestSession={() => agySession}
+        onKeepPick={onKeepPick}
+        onDropPick={vi.fn()}
+        onPrepareSwitch={onPrepareSwitch}
+        onSubmitSwitch={onSubmitSwitch}
+        onNotice={vi.fn()}
+        execution={gateway}
+      />,
+    ));
+    await flush();
+    expect($<HTMLElement>("[data-model-panel]")?.getAttribute("data-panel-view")).toBe("routes");
+    await click($<HTMLElement>("[data-panel-routing-toggle]"));
+    await click($('[data-panel-axis="runtime"] [data-panel-axis-option="claude"]'));
+    const channel = $('[data-panel-axis="channel"] [data-panel-axis-option="gw:teamgateway"]');
+    const reason = t("chat-modelpanel.other_engine", { from: "Antigravity", to: "Claude Code" });
+    expect(channel?.querySelector("[data-panel-axis-reason]")?.textContent).toBe(reason);
+    await click(channel);
+    expect(channel?.getAttribute("aria-pressed")).toBe("true");
+    const blocked = [...document.querySelectorAll<HTMLElement>("[data-panel-row]")].find((el) => el.dataset.panelRow === "model:execution:gw:claude\nm1");
+    expect(blocked?.getAttribute("aria-disabled")).toBe("true");
+    await click(blocked!);
+    expect(onKeepPick).not.toHaveBeenCalled();
+    expect(onPrepareSwitch).not.toHaveBeenCalled();
+    expect(onSubmitSwitch).not.toHaveBeenCalled();
+    expect(calls.some((c) => c.url.includes("/launchers/execution"))).toBe(false);
   });
 });
 
@@ -410,6 +662,13 @@ it("offers recommendations and an arbitrary ID only for passthrough channels", a
   expect(onChange).toHaveBeenLastCalledWith({ channel: "gw", model: "m1" });
   await act(async () => root.render(<RouteFields catalog={catalog} spec={{ channel: "gw" }} onChange={onChange} />));
   expect(testId("route-model-id")).toBeNull();
+});
+
+it("names no effort for what then runs, as the model panel does, and leaves the route Automatic", async () => {
+  await act(async () => root.render(<RouteFields catalog={catalog} spec={{ runtime: "claude", channel: "gw", model: "m1" }} onChange={vi.fn()} />));
+  expect(options("route-effort")[0]).toBe(t("ui-modelpanel.effort_unset"));
+  expect(t("ui-modelpanel.effort_unset")).not.toBe(t("execution.automatic"));
+  for (const id of ["route-runtime", "route-channel", "route-model"]) expect(options(id)[0]).toBe(t("execution.automatic"));
 });
 
 it("renders an unlisted default as Automatic, and permits IDs on legacy empty channels", async () => {

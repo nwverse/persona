@@ -103,3 +103,53 @@ func TestLocalConnectorReadsMessages(t *testing.T) {
 		t.Errorf("search = %s", raw)
 	}
 }
+
+func TestContactsAreaCodeAmbiguityNodeValidationAndTypedstream(t *testing.T) {
+	// 1. Contacts: 10-digit stored contact must NOT match a 10+-digit handle from another area code;
+	// shared 10-digit numbers across two contacts must resolve to "" (ambiguous).
+	c := &contacts{byNumber: map[string]string{}, bySeven: map[string]string{}, byEmail: map[string]string{}}
+	c.addNumber("(415) 555-0100", "Example B")
+	c.addNumber("555 0101", "Example Seven")
+	if got := c.name("+12125550100"); got != "" {
+		t.Fatalf("cross-area-code 10-digit handle matched %q, want empty", got)
+	}
+	if got := c.name("5550100"); got != "Example B" {
+		t.Fatalf("7-digit handle = %q, want Example B", got)
+	}
+	if got := c.name("+12125550101"); got != "Example Seven" {
+		t.Fatalf("area-code handle for 7-digit contact = %q, want Example Seven", got)
+	}
+	c.addNumber("(415) 555-0142", "Alice Example")
+	c.addNumber("+1 415 555 0142", "Bob Example")
+	if got := c.name("+14155550142"); got != "" {
+		t.Fatalf("shared 10-digit number = %q, want empty (ambiguous)", got)
+	}
+
+	// 2. serveLocalConnector: unknown method and malformed JSON params must return *rpc.Error; huge days must not overflow.
+	ctx := context.Background()
+	r := &Reader{Home: messagesHome, SQLite: sqlite3WithJSON(t)}
+	for _, tc := range []struct{ method, params string }{
+		{"connector.unknown", `{"id":"imessage"}`},
+		{"connector.chats", `{"id":"imessage"`},
+	} {
+		_, err := serveLocalConnector(ctx, r, true, tc.method, json.RawMessage(tc.params))
+		var re *rpc.Error
+		if !errors.As(err, &re) {
+			t.Fatalf("%s(%s): err=%T (%v), want *rpc.Error", tc.method, tc.params, err, err)
+		}
+	}
+	res, err := serveLocalConnector(ctx, r, true, "connector.changes", json.RawMessage(`{"id":"imessage","days":200000000,"limit":100}`))
+	if err != nil || len(res.(ChangesPage).Batches) != 4 {
+		t.Fatalf("huge days changes = %+v, err=%v", res, err)
+	}
+
+	// 3. bodyText: scan past an earlier \x08NSString symbol in class metadata that has no cStringType within 16 bytes.
+	plain := blobs(t)["plain"]
+	prefixed := append([]byte{}, typedMagic...)
+	prefixed = append(prefixed, "\x08NSString"...)
+	prefixed = append(prefixed, make([]byte, 24)...) // >16 bytes without cStringType
+	prefixed = append(prefixed, plain[len(typedMagic):]...)
+	if got, err := bodyText(prefixed); err != nil || got != "示例消息：周五下午三点见" { // i18n-ignore: synthetic archive fixture
+		t.Fatalf("bodyText after earlier NSString symbol = %q, err=%v", got, err)
+	}
+}

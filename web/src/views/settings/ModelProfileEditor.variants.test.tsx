@@ -29,7 +29,7 @@ const effort = (scope: ParentNode, label = t("settings-modelconfiguration.effort
   [...scope.querySelectorAll("select")].find((node) => node.closest("label")?.querySelector("span")?.textContent === label)!;
 const launcherEffort = (name: string) => effort(card(`launcher-${name}`), t("settings-modelprofiles.field_effort"));
 const modelPicker = (scope: ParentNode) =>
-  [...scope.querySelectorAll<HTMLButtonElement>("button[aria-expanded]")].filter((node) => !node.closest("details")).at(-1)!;
+  [...scope.querySelectorAll<HTMLButtonElement>("button[aria-expanded]")].filter((node) => !node.closest("[data-launcher-extra-fields]")).at(-1)!;
 
 async function render(profile: Partial<ModelProfile>) {
   await act(async () => root.render(<ModelProfileEditor manager="assistant" revision={2}
@@ -177,7 +177,7 @@ it("keeps an AGY launcher override saveable when legacy effort is unsupported on
 it("restores effort to leave unchanged when reverting an explicit AGY variant model back to leave unchanged", async () => {
   await render({ launchers: { agy: {}, claude: { model: "sonnet", effort: "" } } });
   const primaryOptions = (scope: ParentNode) =>
-    [...scope.querySelectorAll<HTMLButtonElement>('[role="option"]')].filter((node) => !node.closest("details"));
+    [...scope.querySelectorAll<HTMLButtonElement>('[role="option"]')].filter((node) => !node.closest("[data-launcher-extra-fields]"));
 
   const agyCard = card("launcher-agy");
   if (modelPicker(agyCard).getAttribute("aria-expanded") !== "true") await act(async () => modelPicker(agyCard).click());
@@ -227,12 +227,12 @@ it("restores effort to leave unchanged when reverting an explicit AGY variant mo
 it("clears stale speed when switching a tier candidate from codex to agy", async () => {
   await render({ tiers: { review: { launcher: "codex", model: "gpt-5.5", speed: "fast" } } });
   const tierCard = card("tier-edit-review");
-  const launcherSelect = tierCard.querySelector<HTMLSelectElement>(`select[aria-label="${t("settings-modelprofiles.tier_launcher")}"]`)!;
   const speedSelect = tierCard.querySelector<HTMLSelectElement>(`select[aria-label="${t("settings-modelprofiles.tier_speed")}"]`)!;
   expect(speedSelect.value).toBe("fast");
   expect(speedSelect.disabled).toBe(false);
 
-  await choose(launcherSelect, "agy");
+  // four-dimension picker: Antigravity is chosen in the engine chips (its native sign-in follows)
+  await act(async () => tierCard.querySelector<HTMLButtonElement>('[data-panel-axis="runtime"] [data-panel-axis-option="agy"]')!.click());
   expect(speedSelect.value).toBe("");
   expect(speedSelect.disabled).toBe(true);
 

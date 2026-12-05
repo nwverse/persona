@@ -16,18 +16,22 @@ import (
 )
 
 type runtimeCompaction struct {
-	runtime    *runtimeConn
-	state      *proto.Compaction
-	prevStatus string
-	silent     bool
-	revision   int64
-	turnError  string
-	sawWork    bool
-	settled    chan string
-	done       chan struct{}
-	doneOnce   sync.Once
-	mu         sync.Mutex
-	failure    string
+	runtime          *runtimeConn
+	state            *proto.Compaction
+	prevStatus       string
+	prevUpdatedAt    time.Time
+	settledUpdatedAt time.Time
+	settledRev       int64
+	postCompactWork  bool
+	silent           bool
+	revision         int64
+	turnError        string
+	sawWork          bool
+	settled          chan string
+	done             chan struct{}
+	doneOnce         sync.Once
+	mu               sync.Mutex
+	failure          string
 }
 
 func (c *runtimeCompaction) failureMessage() string {
@@ -71,28 +75,61 @@ func (n *Node) startRuntimeCompactionLocked(ctx context.Context, host *runtimeCo
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	callCtx, cancel := context.WithTimeout(ctx, runtimeCallTimeout)
+	var st sessionState
+	if n.state != nil {
+		st, _ = n.state.get(id)
+	}
+	isInbox := n.assistantOrigin(id) == originInbox && n.guestOf(id) == nil
+	if isInbox && host != nil && !n.runtimeSupportsInbox(host) {
+		return nil, refusal(
+			proto.CodeLauncherIncompatible,
+			i18n.T(i18n.From(ctx), "rpc-errors.inbox_launcher_unsupported"),
+			map[string]any{"retryable": false, "reason": "inbox_launcher_unsupported"},
+		)
+	}
+	var agyChannel *agyChannelSpec
+	if host != nil && host.agent() == agyAgent && st.Launcher != "" {
+		var err error
+		agyChannel, err = n.agyChannelFor(ctx, st.Launcher)
+		if err != nil {
+			return nil, err
+		}
+	}
+	callCtx, cancel := context.WithTimeout(ctx, runtimeSendCallTimeout(host))
 	defer cancel()
 	compaction, err := n.runtimes.beginCompaction(ctx, host, id, silent, onlyRunning)
 	if err != nil {
 		return nil, err
 	}
 	var agyCompaction *agyCompactionCursor
-	if isAssistant && localAgyCompactionRuntime(host) {
+	if (isAssistant || isInbox) && localAgyCompactionRuntime(host) {
 		agyCompaction = n.observeAgyCompactionsLocked(id, false)
 		defer n.observeAgyCompactionsLocked(id, false)
 	}
 	n.publishSessionsSoon()
 	params := map[string]any{"session_id": id, "text": "/compact"}
-	if isAssistant {
+	cwd := n.runtimeAssistantCwd(id, "", st)
+	if isAssistant || isInbox {
 		params["assistant"] = true
-		var st sessionState
-		if n.state != nil {
-			st, _ = n.state.get(id)
-		}
-		if env := n.assistantEnvForRuntime(host, n.runtimeAssistantCwd(id, "", st), id); env != nil {
+		if env := n.assistantEnvForRuntime(host, cwd, id); env != nil {
 			params["env"] = env
 		}
+	}
+	if agyChannel != nil {
+		params["channel"] = agyChannel
+	}
+	var compactToken string
+	if isInbox {
+		compactToken = randHex(16)
+		n.runtimes.beginOriginStart(host, compactToken, originInbox, st.Launcher, cwd, id)
+		defer func() {
+			if compactToken != "" {
+				n.runtimes.endOriginStart(compactToken)
+			}
+		}()
+		params["origin"] = originInbox
+		params["origin_token"] = compactToken
+		params["inbox_policy"] = n.inboxRuntimePolicy(cwd)
 	}
 	var reply struct {
 		Queued bool `json:"queued"`
@@ -101,6 +138,10 @@ func (n *Node) startRuntimeCompactionLocked(ctx context.Context, host *runtimeCo
 	finishAgy := n.runtimes.agyWorkBegin(host, "session.send", id)
 	err = host.peer.Call(callCtx, "session.send", params, &reply)
 	finishAgy(err, false)
+	if compactToken != "" {
+		n.runtimes.releaseOriginStartForCall(compactToken, reply.Queued, err)
+		compactToken = ""
+	}
 	if err != nil {
 		n.finishRuntimeCompaction(id, compaction, err.Error())
 		return nil, err
@@ -108,7 +149,7 @@ func (n *Node) startRuntimeCompactionLocked(ctx context.Context, host *runtimeCo
 	if host.agent() == agyAgent && n.clearAgyStopped(id, sentAt) {
 		n.publishSessionsSoon()
 	}
-	if isAssistant {
+	if isAssistant || isInbox {
 		n.explicitRuntimeContextCompacted(id, agyCompaction)
 	}
 	if reply.Queued {
@@ -169,7 +210,7 @@ func (b *runtimeRegistry) beginCompaction(ctx context.Context, host *runtimeConn
 		prevStatus = ""
 	}
 	compaction := &runtimeCompaction{
-		runtime: host, prevStatus: prevStatus, silent: silent, revision: row.Rev, turnError: row.TurnError,
+		runtime: host, prevStatus: prevStatus, prevUpdatedAt: row.UpdatedAt, silent: silent, revision: row.Rev, turnError: row.TurnError,
 		settled: make(chan string, 1), done: make(chan struct{}),
 		state: &proto.Compaction{State: proto.CompactionRunning, StartedAt: time.Now().UTC()},
 	}
@@ -238,6 +279,12 @@ func (n *Node) finishRuntimeCompaction(id string, compaction *runtimeCompaction,
 	compaction.mu.Unlock()
 	b := n.runtimes
 	b.mu.Lock()
+	if compaction.silent && compaction.runtime != nil {
+		if row, ok := compaction.runtime.row(id); ok {
+			compaction.settledUpdatedAt = row.UpdatedAt
+			compaction.settledRev = row.Rev
+		}
+	}
 	finished := *compaction.state
 	now := time.Now().UTC()
 	finished.FinishedAt = &now
@@ -306,7 +353,7 @@ func (n *Node) agyRuntimeHandoffSummary(host *runtimeConn, id string, items []pr
 	return clipHandoffUTF8Bytes(h.checkpointSummary, handoffSummaryMaxBytes), after
 }
 
-func (n *Node) assistantHandoffRuntime(ctx context.Context, id string) (Handoff, error) {
+func (n *Node) assistantHandoffRuntime(ctx context.Context, id string, skipBackground bool) (Handoff, error) {
 	ctx, cancel := context.WithTimeout(ctx, runtimeCallTimeout)
 	defer cancel()
 	host, err := n.runtimeFor(ctx, "session.items", id)
@@ -324,5 +371,5 @@ func (n *Node) assistantHandoffRuntime(ctx context.Context, id string) (Handoff,
 		return Handoff{}, err
 	}
 	summary, after := n.agyRuntimeHandoffSummary(host, id, page.Items)
-	return Handoff{Summary: summary, Recent: recentTurns(page.Items, after)}, nil
+	return Handoff{Summary: summary, Recent: recentTurns(page.Items, after, skipBackground)}, nil
 }

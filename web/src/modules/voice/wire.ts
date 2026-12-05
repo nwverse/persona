@@ -44,8 +44,10 @@ export function cleanLine(raw: string): string {
 
 /** At most `limit` characters (code points), the last one an ellipsis when cut. */
 export function cutLine(text: string, limit: number): string {
+  const max = Math.trunc(limit);
+  if (max <= 0) return "";
   const chars = Array.from(text);
-  return chars.length <= limit ? text : chars.slice(0, limit - 1).join("") + "…";
+  return chars.length <= max ? text : chars.slice(0, max - 1).join("") + "…";
 }
 
 /** The conversation's last three turns as `start.recent`: what the user and the agent wrote, nothing else (tool calls,
@@ -82,7 +84,10 @@ export type VoiceStamp = string | number;
 /** When it started: a number is Unix seconds, or milliseconds when it is that large. */
 export function stampDate(stamp: VoiceStamp | undefined): number | undefined {
   if (stamp === undefined) return undefined;
-  if (typeof stamp === "number") return stamp > 100_000_000_000 ? stamp : stamp * 1000;
+  if (typeof stamp === "number") {
+    if (!Number.isFinite(stamp) || stamp <= 0) return undefined;
+    return stamp > 100_000_000_000 ? stamp : stamp * 1000;
+  }
   const ms = Date.parse(stamp);
   return Number.isFinite(ms) ? ms : undefined;
 }

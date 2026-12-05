@@ -169,20 +169,18 @@ func (s *Service) transferPendingAsks(ctx context.Context, t Todo) error {
 	for _, g := range pending {
 		state.SupervisePending[g.id()] = g
 	}
-	if st := s.store(); st != nil {
-		if err := st.PutSetting(ctx, relayKey, state); err != nil {
-			s.fleet.mu.Lock()
-			for id, route := range previous {
-				if p := s.fleet.interactions[id]; p != nil && p.route != nil {
-					*p.route = route
-				}
+	committed, err := s.commitRelayLocked(ctx, state)
+	if err != nil {
+		s.fleet.mu.Lock()
+		for id, route := range previous {
+			if p := s.fleet.interactions[id]; p != nil && p.route != nil {
+				*p.route = route
 			}
-			s.fleet.mu.Unlock()
-			return fmt.Errorf("supervisor saved; pending card checkpoint failed: retry the transfer: %w", err)
 		}
+		s.fleet.mu.Unlock()
+		return fmt.Errorf("supervisor saved; pending card checkpoint failed: retry the transfer: %w", err)
 	}
-	r.st = state
-	b.pending = maps.Clone(state.SupervisePending)
+	b.pending = maps.Clone(committed.SupervisePending)
 	for _, g := range moved {
 		delete(b.sent, g.id())
 	}
@@ -205,8 +203,11 @@ func (s *Service) transferPendingAsks(ctx context.Context, t Todo) error {
 // currentSupervisorSignal uses the same persisted ordinary recipient at admission, dispatch and queue recheck.
 // Ask rungs and owner escalations retain their distinct state. It also repairs a supervisor-write/queue-checkpoint crash.
 func (s *Service) currentSupervisorSignal(g superviseSignal) superviseSignal {
+	if g.Kind == sigAgentSendReplies || g.TaskResultID != "" {
+		return g // a send already bound to a conversation keeps its destination
+	}
 	if g.Kind != sigAsk {
-		if t, ok := s.todoNow(g.Todo); ok && t.Supervision.assigned() && g.Kind != sigEscalated {
+		if t, ok := s.todoNow(g.Todo); ok && t.Supervision.assigned() && g.Kind != sigEscalated && g.Kind != sigStuckEscalated {
 			to := t.Supervision.Supervisor
 			if g.todoV2Wake() && s.agentSupervised(t) {
 				to = "" // the worker signal goes through leaderRoute to the assigned Agent session

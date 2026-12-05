@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/ai"
+	"github.com/nwverse/persona/server/internal/assistant/launcherlist"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -63,6 +64,7 @@ type ModelProvider struct {
 	assistantMachines        []string
 	assistantCheckedMachines []string
 	inboxMachines            []string
+	guestMachines            []string
 }
 
 type ModelChoice = assistantwire.ModelChoice
@@ -79,23 +81,25 @@ type ModelPurpose struct {
 	Name       string     `json:"name"`
 	// Description is what the use is for, in a sentence in the request's language (#5086): wording only, it names no
 	// model and changes no binding. Built-in uses have one; a scheduled task's own, an extension's and a plugin's do not.
-	Description          string           `json:"description,omitempty"`
-	Group                string           `json:"group"`
-	Kind                 string           `json:"kind"`
-	Launch               string           `json:"launch,omitempty"` // derived from the purpose, never stored or edited
-	Parent               string           `json:"parent,omitempty"`
-	MachineID            string           `json:"machine_id,omitempty"`
-	Override             ModelBinding     `json:"override"`
-	Effective            ModelBinding     `json:"effective"`
-	EffectiveResolved    *ResolvedBinding `json:"effective_resolved,omitempty"`
-	Revision             int64            `json:"revision"`
-	InheritedFrom        string           `json:"inherited_from,omitempty"`
-	Status               string           `json:"status,omitempty"`
-	ProviderIncompatible bool             `json:"provider_incompatible,omitempty"`
-	Limit                *ai.Pause        `json:"limit,omitempty"` // the connection is held: quota used up or busy (ai/limit.go)
-	Fields               []string         `json:"fields"`
-	ProviderIDs          []string         `json:"provider_ids"`
-	ConfigDirs           []string         `json:"config_dirs,omitempty"` // assistant only: the profiles its new conversations can start in
+	Description          string              `json:"description,omitempty"`
+	Group                string              `json:"group"`
+	Kind                 string              `json:"kind"`
+	Launch               string              `json:"launch,omitempty"` // derived from the purpose, never stored or edited
+	Parent               string              `json:"parent,omitempty"`
+	MachineID            string              `json:"machine_id,omitempty"`
+	Override             ModelBinding        `json:"override"`
+	Effective            ModelBinding        `json:"effective"`
+	EffectiveResolved    *ResolvedBinding    `json:"effective_resolved,omitempty"`
+	EffectivePermission  *ResolvedPermission `json:"effective_permission,omitempty"`
+	Revision             int64               `json:"revision"`
+	InheritedFrom        string              `json:"inherited_from,omitempty"`
+	APIWarning           string              `json:"api_warning,omitempty"`
+	Status               string              `json:"status,omitempty"`
+	ProviderIncompatible bool                `json:"provider_incompatible,omitempty"`
+	Limit                *ai.Pause           `json:"limit,omitempty"` // the connection is held: quota used up or busy (ai/limit.go)
+	Fields               []string            `json:"fields"`
+	ProviderIDs          []string            `json:"provider_ids"`
+	ConfigDirs           []string            `json:"config_dirs,omitempty"` // assistant only: the profiles its new conversations can start in
 	// Candidates (an extension's purpose only, #10398): its candidate models as the extension sends them, and as the
 	// user keeps, switches off or replaces them (model_candidates.go).
 	Candidates *ModelCandidates `json:"candidates,omitempty"`
@@ -160,6 +164,11 @@ var modelPurposes = []ModelPurpose{
 	// Sorting a quick capture into a track and tagging it, in one call (capture_sort.go, #13502): Sorting's model
 	// until it is given its own.
 	{ID: purposeCaptureSort, Group: "group_triage", Kind: "api", Parent: "inbox.triage"},
+	// Judging which conversation turns set direction or reach a conclusion for timeline highlights
+	// (timeline_importance.go, #18813): short calls with no tools, always on Sorting's model.
+	{ID: purposeTimelineImportance, Group: "group_triage", Kind: "api", Parent: "inbox.triage"},
+	{ID: assistantwire.PurposeOwnerWordsTriage, Group: "group_triage", Kind: "api", Parent: "inbox.triage"}, // ownerwords/triage
+	{ID: assistantwire.PurposeOwnerWordsProgressRead, Group: "group_processing", Kind: "api", Parent: "kb"}, // ownerwords/progress
 	{ID: "inbox.draft", Group: "group_processing", Kind: "api", Parent: "kb"},
 	{ID: "kb.compress", Group: "group_processing", Kind: "api", Parent: "kb"},
 	{ID: "kb.project", Group: "group_processing", Kind: "api", Parent: "kb"},
@@ -187,6 +196,7 @@ var modelPurposes = []ModelPurpose{
 	// assistant's conversations, on the main chat's model, not new Agents (#1544; #697 had them under Agents, plain Claude Code
 	// by default, which is not logged in on every hub machine).
 	{ID: "schedule", Group: "group_assistant", Kind: "launcher", Parent: "assistant"},
+	{ID: assistantwire.PurposeOwnerWordsProgress, Group: "group_assistant", Kind: "launcher", Parent: "assistant"}, // ownerwords/progress
 	// The background supervisor (supervise_background.go, #4927): the main chat's model until it is given its own, which
 	// may be a cheaper or a stronger one. In the catalog the apps list (modelConfigIDs, #5806): each app that asked for
 	// it by its own id draws it once, and one from before draws the row with the name sent here.
@@ -202,7 +212,7 @@ var modelPurposes = []ModelPurpose{
 // the opt-in overrides of Agents, a scheduled task's own use, the background supervisor's, the In-meeting
 // conversation's and Meeting minutes' (#7980). With nothing saved it follows its category.
 func ownModelRecord(id string) bool {
-	return agentsOverride(id) || isTaskPurpose(id) || id == purposeMain || id == purposeSupervise || id == purposeMeetingRoom || id == purposeMeetingMinutes
+	return agentsOverride(id) || isTaskPurpose(id) || id == purposeMain || id == purposeSupervise || id == purposeMeetingRoom || id == purposeMeetingMinutes || id == assistantwire.PurposeOwnerWordsProgress
 }
 
 // mc is a assistant-models text in l.
@@ -303,8 +313,9 @@ type modelsState struct {
 	localDefaultsAt map[string]time.Time // machine \x00 launcher (or \x00 agent:<name>) → LocalCLIDefault cache timestamp
 	localDefaults   map[string]*proto.LocalCLIDefault
 
-	customMu    sync.Mutex // one change of the remembered typed ids at a time (models_custom.go)
-	requestedMu sync.Mutex // one change of the extensions' requested candidate lists at a time (model_candidates.go)
+	customMu     sync.Mutex // one change of the remembered typed ids at a time (models_custom.go)
+	requestedMu  sync.Mutex // one change of the extensions' requested candidate lists at a time (model_candidates.go)
+	discoveredMu sync.Mutex // serializes first-boot grandfathering and updates of execution.discovered_opt_in
 
 	zshrcMu           sync.Mutex
 	zshrcWrite        sync.Mutex // serialize source-scoped snapshot persistence without holding the reader lock
@@ -318,7 +329,7 @@ type modelsState struct {
 	ownMu sync.Mutex
 	own   map[string]ownSeen // machine + "/" + agent → its own service as the node said (models_launchers_scope.go)
 
-	launcherLists launcherListCache // per-(machine, host) short-TTL launchers.list cache with singleflight (launcher_list_cache.go)
+	launcherLists launcherlist.Cache // per-(machine, host) launchers.list cache (assistant/launcherlist; its Host: models_launchers_list.go)
 }
 
 func (s *Service) modelRecord(ctx context.Context, id string) (modelRecord, error) {
@@ -475,6 +486,22 @@ func viewAgent(v LauncherView) string {
 }
 
 func (s *Service) modelProviders(ctx context.Context) []ModelProvider {
+	launchers := s.zshrcLaunchers(ctx, false)
+	out := s.connectionProviders(ctx, launchers)
+	if p, ok := s.claudeDesktopProvider(ctx, launchers, out); ok {
+		out = append(out, p) // Agents' only (models_desktop.go)
+	}
+	for _, p := range s.voicePlugins(ctx) {
+		models := make([]proto.ProviderModel, len(p.Models))
+		for i, m := range p.Models {
+			models[i] = proto.ProviderModel{ID: m.ID, Name: m.Name}
+		}
+		out = append(out, ModelProvider{ID: "plugin." + p.ID, Name: p.Name, Kind: "plugin", Model: p.Default, Models: models, Status: p.Error})
+	}
+	return out
+}
+
+func (s *Service) connectionProviders(ctx context.Context, launchers []zshrcLaunchers) []ModelProvider {
 	l := s.requestCtxLang(ctx)
 	out := []ModelProvider{}
 	for _, x := range []struct{ id, name string }{{"legacy.ai", mc(l, "provider_legacy_ai")}, {"legacy.triage", mc(l, "provider_legacy_triage")}, {"legacy.judge", mc(l, "provider_legacy_judge")}, {"legacy.kb", mc(l, "provider_legacy_kb")}} {
@@ -488,7 +515,7 @@ func (s *Service) modelProviders(ctx context.Context) []ModelProvider {
 		}
 		out = append(out, ModelProvider{ID: x.id, Name: x.name, Kind: "api", API: apiName, ChatEffort: apiName == "chat", Model: c.Model, HasKey: c.APIKeyFile != "" || c.APIKey != ""})
 	}
-	for _, v := range s.launcherViews(ctx) {
+	for _, v := range s.launcherViewsOf(ctx, launchers) {
 		kind := v.Kind
 		if kind == "" {
 			kind = "launcher"
@@ -516,24 +543,14 @@ func (s *Service) modelProviders(ctx context.Context) []ModelProvider {
 				}
 			}
 		}
-		out = append(out, ModelProvider{ID: "launcher." + v.Name, Name: cmp.Or(v.DisplayName, v.Name), Kind: kind, Source: v.Source, Agent: agent, API: apiName, ChatEffort: kind == "api" && apiName == "chat", Effort: v.Effort, Model: v.Model, Machines: v.Machines, Hidden: v.Hidden, HasKey: v.HasKey, PermissionModes: v.PermissionModes, Models: v.Models, ModelAliases: aliases, builtinCompanion: v.builtinCompanion, modelRunMachines: v.modelRunMachines, assistantMachines: v.assistantMachines, assistantCheckedMachines: v.assistantCheckedMachines, inboxMachines: v.inboxMachines})
+		out = append(out, ModelProvider{ID: "launcher." + v.Name, Name: cmp.Or(v.DisplayName, v.Name), Kind: kind, Source: v.Source, Agent: agent, API: apiName, ChatEffort: kind == "api" && apiName == "chat", Effort: v.Effort, Model: v.Model, Machines: v.Machines, Hidden: v.Hidden, HasKey: v.HasKey, PermissionModes: v.PermissionModes, Models: v.Models, ModelAliases: aliases, builtinCompanion: v.builtinCompanion, modelRunMachines: v.modelRunMachines, assistantMachines: v.assistantMachines, assistantCheckedMachines: v.assistantCheckedMachines, inboxMachines: v.inboxMachines, guestMachines: v.guestMachines})
 	}
 	if !slices.ContainsFunc(out, func(p ModelProvider) bool { return p.ID == "launcher.claude" }) {
 		p := ModelProvider{ID: "launcher.claude", Name: mc(l, "provider_claude_default"), Kind: "launcher", Source: "builtin", Agent: "claude"}
-		if b, ok := s.builtinClaude(ctx, s.zshrcLaunchers(ctx, false)); ok {
+		if b, ok := s.builtinClaude(ctx, launchers); ok {
 			p.Machines = b.Machines // where plain claude is: Settings › Model Providers lists it by machine
 		}
 		out = append(out, p)
-	}
-	if p, ok := s.claudeDesktopProvider(ctx, s.zshrcLaunchers(ctx, false), out); ok {
-		out = append(out, p) // Agents' only (models_desktop.go)
-	}
-	for _, p := range s.voicePlugins(ctx) {
-		models := make([]proto.ProviderModel, len(p.Models))
-		for i, m := range p.Models {
-			models[i] = proto.ProviderModel{ID: m.ID, Name: m.Name}
-		}
-		out = append(out, ModelProvider{ID: "plugin." + p.ID, Name: p.Name, Kind: "plugin", Model: p.Default, Models: models, Status: p.Error})
 	}
 	return out
 }

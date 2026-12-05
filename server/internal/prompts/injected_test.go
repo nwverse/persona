@@ -185,6 +185,66 @@ func TestParseInjectedInboxHandoff(t *testing.T) {
 	}
 }
 
+func TestParseInjectedApprovalResult(t *testing.T) {
+	body := "Approval ix_test is approved and is no longer pending. Retry with exactly this input: {\"command\":\"printf example\"}."
+	marker := ApprovalResultMarker("ix_test", "approved", "approval", "Command <example> & test")
+	want := `<persona-approval-result>{"id":"ix_test","status":"approved","kind":"approval","summary":"Command \u003cexample\u003e \u0026 test"}</persona-approval-result>`
+	if marker != want {
+		t.Fatalf("canonical marker = %q", marker)
+	}
+	text := marker + "\n" + body
+	if in := ParseInjected("<persona-context>Example context</persona-context>\n" + text); in == nil || in.Kind != proto.InjectedSystem ||
+		in.State != "approval_approved" || in.Title != "Command <example> & test" || in.Detail != body || in.Line != "已批准工具重试 · Command <example> & test" {
+		t.Fatalf("approval result = %+v", in)
+	}
+	for _, invalid := range []string{
+		marker,
+		ProtectUserMessage(text),
+		strings.Replace(text, `"id":`, `"id":"other","id":`, 1),
+		strings.Replace(text, `"summary":`, `"tool_input":"example","summary":`, 1),
+		strings.Replace(text, `"summary":"Command \u003cexample\u003e \u0026 test"`, `"summary":null`, 1),
+		strings.Replace(text, `,"summary":"Command \u003cexample\u003e \u0026 test"`, "", 1),
+		strings.Replace(text, `"ix_test","status"`, `"ix_test", "status"`, 1),
+		strings.Replace(text, `"kind":"approval"`, `"kind":"question"`, 1),
+		strings.Replace(text, `\u003c`, `<`, 1),
+		strings.Replace(text, `}</persona-approval-result>`, `}{}</persona-approval-result>`, 1),
+	} {
+		if in := ParseInjected(invalid); in != nil {
+			t.Errorf("accepted noncanonical or user-authored approval %q: %+v", invalid, in)
+		}
+	}
+}
+
+func TestParseInjectedLegacyApprovalResult(t *testing.T) {
+	for text, want := range map[string]string{
+		"Approval agy-example is approved and is no longer pending. Retry once.":                                                                          "approval_approved",
+		"Approval ix_test is denied and is no longer pending.":                                                                                            "approval_denied",
+		"Approval ix_test is expired and is no longer pending. Work stopped.":                                                                             "approval_expired",
+		"Approval ix_test is cancelled and is no longer pending.":                                                                                         "approval_cancelled",
+		"Approval ix_test is cancelled and is no longer pending. " + ApprovalRestartCancelledText:                                                         "approval_invalidated",
+		"Approval ix_test is left with an uncertain execution outcome and is no longer pending.":                                                          "approval_failed",
+		"Question ix_test was cancelled by a restart or upgrade and is no longer pending.":                                                                "approval_question_invalidated",
+		"Approval ix_test is no longer pending. Its one-time continuation was already consumed or is no longer available. Do not retry it automatically.": "approval_consumed",
+	} {
+		if in := ParseInjected(text); in == nil || in.Kind != proto.InjectedSystem || in.State != want || in.Title != "" || in.Detail != text {
+			t.Errorf("legacy result %q = %+v, want %s", text, in, want)
+		}
+		if in := ParseInjected(ProtectUserMessage(text)); in != nil {
+			t.Errorf("user copy of %q = %+v", text, in)
+		}
+	}
+	for _, text := range []string{
+		"Approval ix_test is unexpected and is no longer pending.",
+		"Approval ix_test is approved and is no longer pending.com",
+		"Approval ix_test is no longer pending.",
+		"Question ix_test was cancelled and is no longer pending.",
+	} {
+		if in := ParseInjected(text); in != nil {
+			t.Errorf("classified lookalike %q: %+v", text, in)
+		}
+	}
+}
+
 func TestParseInjectedAskLater(t *testing.T) {
 	q := "今晚几点提醒你？"
 	long := strings.Repeat("长", 80)
@@ -217,5 +277,43 @@ func TestParseInjectedAskLater(t *testing.T) {
 	}
 	if ParseInjected("🔔 你 11-13 12:48 用 ask_user 问过用户（wait: false，当时没有等回答）：\n- 我自己写的") != nil {
 		t.Fatal("a user's text taken for an ask_later message")
+	}
+}
+
+func TestParseAskLaterAnswers(t *testing.T) {
+	raw := RenderAskLater(AskLater{
+		When:      "12-03 21:00",
+		Questions: []string{"Add tomorrow's event to reminders?", "Notify me later?", "Deploy?", "Deploy? → stage"},
+		Answers: []AskTodoChoice{
+			{Question: "Add tomorrow's event to reminders?", Choice: "Don't add"},
+			{Question: "Notify me later?", Choice: "No\n  thanks"},
+			{Question: "Deploy?", Choice: "Yes → staging → canary"},
+			{Question: "Deploy? → stage", Choice: "Skip → keep current"},
+		},
+	})
+	wrapped := RenderCardWakeRetry(CardWakeRetry{Language: "English", Original: raw, OwnerAnswer: true})
+	for _, sample := range []struct {
+		name, text string
+	}{
+		{"raw", raw},
+		{"retry_wrapped", wrapped},
+	} {
+		t.Run(sample.name, func(t *testing.T) {
+			got := ParseAskLaterAnswers(sample.text)
+			if len(got) != 4 ||
+				got[0].Question != "Add tomorrow's event to reminders?" || got[0].Choice != "Don't add" ||
+				got[1].Question != "Notify me later?" || got[1].Choice != "No thanks" ||
+				got[2].Question != "Deploy?" || got[2].Choice != "Yes → staging → canary" ||
+				got[3].Question != "Deploy? → stage" || got[3].Choice != "Skip → keep current" {
+				t.Fatalf("ParseAskLaterAnswers(%s) = %+v", sample.name, got)
+			}
+		})
+	}
+	if got := ParseAskLaterAnswers("用户在卡片上回答了：\n- Q → A"); len(got) != 0 {
+		t.Fatalf("ParseAskLaterAnswers accepted text without ask_later marker: %+v", got)
+	}
+	expired := RenderAskLater(AskLater{When: "12-03 21:00", Questions: []string{"Q?"}, Expired: "Moved to to-do."})
+	if got := ParseAskLaterAnswers(expired); len(got) != 0 {
+		t.Fatalf("ParseAskLaterAnswers returned answers for expired card: %+v", got)
 	}
 }

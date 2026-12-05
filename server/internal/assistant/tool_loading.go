@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"slices"
 
+	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -20,7 +21,8 @@ import (
 // coreTools are the tools assistant conversations call often: those called at least 5 times in 30 days of one
 // install's assistant conversations, less the ones whose every call failed for want of setup (mail_accounts with no
 // mail account, ask_escalate with no leader). The Lark tools are listed under both of their names: the Lark extension's
-// and the lark-cli connector's (connector/larkcli). Any other tool, a new one too, is deferred until it is added here.
+// and the lark-cli connector's (connector/larkcli). New tools are deferred by default. The Task Kernel experiment
+// adjusts the eager task tools in withToolLoading.
 var coreTools = []string{
 	"agent_archive", "agent_interrupt", "agent_read", "agent_send", "agent_start", "agent_supervise", "agents_list",
 	"ask_user", "cancel_followup", "conversation_read", "conversation_send", "conversations_list", "interaction_answer",
@@ -30,10 +32,9 @@ var coreTools = []string{
 	"task_scope", "todo_get", "todo_list", "todo_update",
 }
 
-// leaderCoreTools supplement the shared list for current direction supervisors. Loading
-// these definitions does not change each tool's caller authorization. agent_transfer joins
-// them because a lead hands off its own open tasks with it (#13192): behind lazy loading,
-// leads only discover that path after an extra ToolSearch round.
+// leaderCoreTools supplement the shared defaults for current direction supervisors.
+// agent_transfer lets a lead hand off its own open tasks (#13192). Task Kernel
+// moves it to discovery with the other less frequent tools.
 var leaderCoreTools = []string{"agent_transfer", "leader_progress", "todo_create", "ask_escalate", "direction_name"}
 
 // The operations taught by persona-work. Match built-in names exactly: an
@@ -44,9 +45,13 @@ var workGuideTools = []string{
 	"agent_supervise", "agent_transfer", "task_plan", "task_plan_withdraw", "task_scope", "task_retry",
 	"task_start_screen", "task_start_keys", "task_review", "task_decided", "leader_progress", "direction_name",
 	"todo_list", "todo_get", "todo_create", "todo_update", "todo_complete", "todo_reopen", "todo_delete", "concern_report",
+	"personal_todo_list", "personal_todo_create", "personal_todo_update", "personal_todo_complete", "personal_todo_delegate",
 	"conversations_list", "conversations_switch", "conversation_read", "conversation_rename", "conversation_tags_set", "conversation_new",
 	"conversation_send", "conversation_archive", "conversation_unarchive", "repositories_list", "repository_get",
 	"repository_add", "todo_repositories_get", "todo_repositories_set", "todo_repository_links_add", "todo_repository_links_set",
+	// Agent-to-Agent: a conversation in a space hands work to its own Agents with a2a_sessions (presets) and a2a_send
+	// (persona-work's delegate.md); listed only where the session gets them (sessionMCPToolsVisible).
+	"a2a_sessions", "a2a_send", "a2a_get", "a2a_cancel", "a2a_read", "a2a_report",
 }
 
 // withToolLoading is a conversation's tools with DeferLoading set by the manager alone, whatever the list came with (a
@@ -54,21 +59,36 @@ var workGuideTools = []string{
 // all but coreTools (plus leaderCoreTools for leaders) are deferred, unless assistant.load_all_tools is on; otherwise (a guest, an agent) none is. A copy:
 // the list it is given may be shared.
 func (s *Service) withToolLoading(ctx context.Context, self string, tools []proto.Tool, deferring bool) []proto.Tool {
-	settings := s.settings(ctx)
-	guide := deferring && settings.workGuideOn() && toolSetOf(ctx) == ""
+	cfg := s.settings(ctx)
+	taskKernel := cfg.tasksKernelOn()
+	guide := deferring && cfg.workGuideOn() && toolSetOf(ctx) == ""
 	cleanRound := guide && s.cleanRoundSession(self)
-	deferring = deferring && !(settings.LoadAllTools != nil && *settings.LoadAllTools)
+	deferring = deferring && !(cfg.LoadAllTools != nil && *cfg.LoadAllTools)
 	leader := deferring && s.isLeader(ctx, self)
 	pageRoutine := deferring && s.isPageRoutineSession(ctx, self)
 	out := slices.Clone(tools)
 	for i := range out {
+		name := out[i].Name
 		// Keep planning and its allowed preflight reads directly available in a granted round.
 		// Discovery would add a separate tool call to the grant's transcript check.
-		out[i].WorkGuideTool = guide && slices.Contains(workGuideTools, out[i].Name) &&
-			!(cleanRound && (out[i].Name == "task_plan" || grantSafeTools[out[i].Name]))
-		out[i].DeferLoading = deferring && !slices.Contains(coreTools, out[i].Name) &&
-			!(leader && slices.Contains(leaderCoreTools, out[i].Name)) &&
-			!(pageRoutine && out[i].Name == pageToolName)
+		out[i].WorkGuideTool = guide && (slices.Contains(workGuideTools, name) || (taskKernel && slices.Contains(taskKernelToolNames, name))) &&
+			!(cleanRound && (name == "task_plan" || grantSafeTools[name]))
+		eager := slices.Contains(coreTools, name) || (leader && slices.Contains(leaderCoreTools, name)) ||
+			(pageRoutine && name == pageToolName)
+		if name == settings.ToolName && cfg.SettingsV2.enabled() {
+			eager = false
+		}
+		if deferring && taskKernel {
+			// Load the small, frequent task operations up front. The rest stay discoverable.
+			switch name {
+			case "task_list", "task_get", "task_create", "task_update":
+				eager = true
+			case "agent_archive", "agent_supervise", "agent_transfer", "direction_name",
+				"task_scope", "todo_get", "todo_list", "todo_update", "todo_create":
+				eager = false
+			}
+		}
+		out[i].DeferLoading = deferring && !eager
 	}
 	return out
 }
@@ -93,7 +113,7 @@ func (s *Service) setLoadAllTools(ctx context.Context, v json.RawMessage) (*ownC
 		out, err := apply(ctx)
 		if err == nil {
 			// Saved first, so every watch this wakes lists its tools with the new setting.
-			s.mcpChanges.notify()
+			s.mcpChanges.Notify()
 		}
 		return out, err
 	}

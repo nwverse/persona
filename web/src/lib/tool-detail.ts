@@ -53,7 +53,13 @@ export interface HandoffVariable {
   title: string;
 }
 
-/** A hand-off card's variables, the Agent, the computer, where it runs and the start of what it is asked. */
+/** What a hand-off's Agent starts through (`launcher_kind`, #20563), named on the card as it is. */
+export type HandoffLauncherKind = "provider" | "claude" | "script" | "function" | "alias" | "shell";
+const launcherKinds: readonly string[] = ["provider", "claude", "script", "function", "alias", "shell"];
+
+/** A hand-off card's variables, the Agent, the computer, where it runs and the start of what it is asked; for a browser
+ *  fill (#20352) the website (`site`), for an app's fill the app (`app`, its bundle id `appId`), and for an Agent what
+ *  it starts through (`launcher`, `launcherKind`). */
 export function secretHandoffInput(input: Record<string, unknown> | undefined): {
   variables: HandoffVariable[];
   store: boolean;
@@ -61,6 +67,11 @@ export function secretHandoffInput(input: Record<string, unknown> | undefined): 
   machine: string;
   cwd: string;
   prompt: string;
+  site: string;
+  app: string;
+  appId: string;
+  launcher: string;
+  launcherKind: HandoffLauncherKind | "";
 } {
   const raw = Array.isArray(input?.variables) ? input.variables : [];
   const variables = raw.flatMap((v): HandoffVariable[] => {
@@ -69,7 +80,13 @@ export function secretHandoffInput(input: Record<string, unknown> | undefined): 
     const name = s(o.name);
     return name ? [{ name, provider: s(o.provider_name) || s(o.provider), title: s(o.title) }] : [];
   });
-  return { variables, store: input?.store_operation === "create" || input?.store_operation === "edit", agent: s(input?.agent), machine: s(input?.machine_name), cwd: s(input?.cwd), prompt: s(input?.prompt) };
+  const kind = s(input?.launcher_kind);
+  const launcher = s(input?.launcher);
+  return {
+    variables, store: input?.store_operation === "create" || input?.store_operation === "edit", agent: s(input?.agent), machine: s(input?.machine_name),
+    cwd: s(input?.cwd), prompt: s(input?.prompt), site: s(input?.site), app: s(input?.app), appId: s(input?.app_id), launcher,
+    launcherKind: launcher && launcherKinds.includes(kind) ? (kind as HandoffLauncherKind) : "",
+  };
 }
 
 /** A command an Agent runs that stopped at a prompt (`command_input`, #14527): the owner types the line it waits for,
@@ -163,7 +180,8 @@ const CUT_MARK = "\n…（已截断"; // i18n-ignore: matches the hub's text
 /** A cut text without the hub's note (the "Show all" button says it instead). */
 export function withoutCutMark(text: string): string {
   const at = text.lastIndexOf(CUT_MARK);
-  return at >= 0 ? text.slice(0, at) : text;
+  if (at < 0) return text;
+  return text.slice(0, at > 0 && text[at - 1] === "\r" ? at - 1 : at);
 }
 
 

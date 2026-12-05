@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -270,4 +271,324 @@ func TestDeviceLoginNetworkFailure(t *testing.T) {
 			})
 		}
 	}
+}
+
+// Concurrent device-login polls receiving slow_down and authorization_pending must not race on pending.interval.
+func TestPollDeviceConcurrentIntervalRace(t *testing.T) {
+	ctx := context.Background()
+	const workers = 8
+	var (
+		mu       sync.Mutex
+		n        int
+		released = make(chan struct{})
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/login/device/code":
+			_, _ = w.Write([]byte(`{"device_code":"dc1","user_code":"ABCD-1234","verification_uri":"https://github.com/login/device","expires_in":900,"interval":5}`))
+		case "/login/oauth/access_token":
+			mu.Lock()
+			n++
+			idx := n
+			ch := released
+			if n == workers {
+				close(released)
+			}
+			mu.Unlock()
+			<-ch
+			if idx%2 == 0 {
+				_, _ = w.Write([]byte(`{"error":"slow_down","interval":10}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"error":"authorization_pending"}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	c := New(Config{}, "", nil)
+	c.web, c.api = srv.URL, srv.URL
+	c.UseSecrets(&memSecrets{})
+	if _, err := c.LoginStep(ctx, "", nil); err != nil {
+		t.Fatalf("start device: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			p, err := c.LoginStep(ctx, "device", nil)
+			if err != nil {
+				t.Errorf("poll device: %v", err)
+				return
+			}
+			if p.Step != "device" || p.Interval < 5 {
+				t.Errorf("unexpected prompt: %+v", p)
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+type gatedSecrets struct {
+	mu      sync.Mutex
+	data    []byte
+	saveErr error
+	onLoad  func(call int, data []byte) ([]byte, error)
+	onSave  func(call int, data []byte) error
+	loads   int
+	saves   int
+}
+
+func (g *gatedSecrets) Load(context.Context) ([]byte, error) {
+	g.mu.Lock()
+	g.loads++
+	call := g.loads
+	data := append([]byte(nil), g.data...)
+	hook := g.onLoad
+	g.mu.Unlock()
+	if hook != nil {
+		return hook(call, data)
+	}
+	return data, nil
+}
+
+func (g *gatedSecrets) Save(_ context.Context, d []byte) error {
+	g.mu.Lock()
+	g.saves++
+	call := g.saves
+	hook := g.onSave
+	err := g.saveErr
+	g.mu.Unlock()
+	if hook != nil {
+		if herr := hook(call, d); herr != nil {
+			return herr
+		}
+	}
+	if err != nil {
+		return err
+	}
+	g.mu.Lock()
+	g.data = append([]byte(nil), d...)
+	g.mu.Unlock()
+	return nil
+}
+
+func (g *gatedSecrets) Delete(context.Context) error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.data = nil
+	return nil
+}
+
+func TestDeviceStateStaleLoadDoesNotResurrectLogoutOrClobberLogin(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("stale load does not resurrect logged-out token", func(t *testing.T) {
+		loadStarted := make(chan struct{})
+		releaseLoad := make(chan struct{})
+		sec := &gatedSecrets{
+			data: []byte(`{"token":"gho_old"}`),
+			onLoad: func(call int, data []byte) ([]byte, error) {
+				if call == 1 {
+					close(loadStarted)
+					<-releaseLoad
+				}
+				return data, nil
+			},
+		}
+		c := New(Config{}, "", nil)
+		c.UseSecrets(sec)
+
+		loadDone := make(chan deviceLogin, 1)
+		go func() { loadDone <- c.deviceState(ctx) }()
+		<-loadStarted
+
+		if err := c.forgetDevice(ctx); err != nil {
+			t.Fatalf("forgetDevice: %v", err)
+		}
+
+		close(releaseLoad)
+		<-loadDone
+
+		if got := c.deviceState(ctx).Token; got != "" {
+			t.Fatalf("stale load resurrected logged-out token %q", got)
+		}
+		if err := c.saveDevice(ctx, func(d *deviceLogin) {
+			d.Account = &accountRecord{Login: "alice"}
+		}); err != nil {
+			t.Fatalf("saveDevice after logout: %v", err)
+		}
+		var persisted deviceLogin
+		_ = json.Unmarshal(sec.data, &persisted)
+		if persisted.Token != "" {
+			t.Fatalf("subsequent save re-persisted logged-out token %q", persisted.Token)
+		}
+	})
+
+	t.Run("stale load does not overwrite newer saveDevice login", func(t *testing.T) {
+		loadStarted := make(chan struct{})
+		releaseLoad := make(chan struct{})
+		sec := &gatedSecrets{
+			data: []byte(`{}`),
+			onLoad: func(call int, data []byte) ([]byte, error) {
+				if call == 1 {
+					close(loadStarted)
+					<-releaseLoad
+				}
+				return data, nil
+			},
+		}
+		c := New(Config{}, "", nil)
+		c.UseSecrets(sec)
+
+		loadDone := make(chan deviceLogin, 1)
+		go func() { loadDone <- c.deviceState(ctx) }()
+		<-loadStarted
+
+		if err := c.saveDevice(ctx, func(d *deviceLogin) { d.Token = "gho_fresh" }); err != nil {
+			t.Fatalf("saveDevice: %v", err)
+		}
+
+		close(releaseLoad)
+		<-loadDone
+
+		if got := c.deviceState(ctx).Token; got != "gho_fresh" {
+			t.Fatalf("stale load overwrote saved token: got %q, want %q", got, "gho_fresh")
+		}
+	})
+
+	t.Run("stale load does not mask Reload", func(t *testing.T) {
+		loadStarted := make(chan struct{})
+		releaseLoad := make(chan struct{})
+		sec := &gatedSecrets{
+			data: []byte(`{"token":"gho_before"}`),
+			onLoad: func(call int, data []byte) ([]byte, error) {
+				if call == 1 {
+					close(loadStarted)
+					<-releaseLoad
+				}
+				return data, nil
+			},
+		}
+		c := New(Config{}, "", nil)
+		c.UseSecrets(sec)
+
+		loadDone := make(chan deviceLogin, 1)
+		go func() { loadDone <- c.deviceState(ctx) }()
+		<-loadStarted
+
+		sec.mu.Lock()
+		sec.data = []byte(`{"token":"gho_after"}`)
+		sec.mu.Unlock()
+		c.Reload()
+
+		close(releaseLoad)
+		<-loadDone
+
+		if got := c.deviceState(ctx).Token; got != "gho_after" {
+			t.Fatalf("stale load masked Reload: got %q, want %q", got, "gho_after")
+		}
+	})
+}
+
+func TestSaveDeviceFailureDoesNotPoisonInMemoryState(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("failed token save does not leave unsaved token in memory", func(t *testing.T) {
+		sec := &gatedSecrets{data: []byte(`{}`), saveErr: errors.New("disk full")}
+		c := New(Config{}, "", nil)
+		c.UseSecrets(sec)
+
+		if err := c.saveDevice(ctx, func(d *deviceLogin) { d.Token = "gho_unsaved" }); err == nil {
+			t.Fatal("expected saveDevice error")
+		}
+		if got := c.deviceState(ctx).Token; got != "" {
+			t.Fatalf("failed save poisoned in-memory token: got %q, want empty", got)
+		}
+	})
+
+	t.Run("failed message cursor save does not poison previousMessageLast", func(t *testing.T) {
+		sec := &gatedSecrets{data: []byte(`{}`), saveErr: errors.New("disk full")}
+		c := New(Config{}, "", nil)
+		c.UseSecrets(sec)
+
+		last := `gh-message:{"at":"2026-12-01T00:00:00Z","ids":["comment:1"]}`
+		if err := c.rememberMessageLast(ctx, "org/repo#1", last, time.Now()); err == nil {
+			t.Fatal("expected rememberMessageLast error")
+		}
+		if got := c.previousMessageLast(ctx, "org/repo#1"); got != "" {
+			t.Fatalf("failed save poisoned previousMessageLast: got %q, want empty", got)
+		}
+	})
+
+	t.Run("concurrent forgetDevice during in-flight save preserves both logout and account update", func(t *testing.T) {
+		saveStarted := make(chan struct{})
+		releaseSave := make(chan struct{})
+		sec := &gatedSecrets{
+			data: []byte(`{"token":"gho_old"}`),
+			onSave: func(call int, _ []byte) error {
+				if call == 1 {
+					close(saveStarted)
+					<-releaseSave
+				}
+				return nil
+			},
+		}
+		c := New(Config{}, "", nil)
+		c.UseSecrets(sec)
+		if got := c.deviceState(ctx).Token; got != "gho_old" {
+			t.Fatalf("initial token = %q", got)
+		}
+
+		saveDone := make(chan error, 1)
+		go func() {
+			saveDone <- c.saveDevice(ctx, func(d *deviceLogin) {
+				d.Account = &accountRecord{Login: "alice"}
+			})
+		}()
+		<-saveStarted
+
+		forgetDone := make(chan error, 1)
+		go func() {
+			forgetDone <- c.forgetDevice(ctx)
+		}()
+		// Wait until forgetDevice has cleared the in-memory token before releasing the first save.
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if c.deviceState(ctx).Token == "" {
+				break
+			}
+			runtime.Gosched()
+		}
+		if got := c.deviceState(ctx).Token; got != "" {
+			close(releaseSave)
+			t.Fatalf("forgetDevice did not clear token in memory before save released: %q", got)
+		}
+		close(releaseSave)
+		if err := <-saveDone; err != nil {
+			t.Fatalf("saveDevice: %v", err)
+		}
+		if err := <-forgetDone; err != nil {
+			t.Fatalf("forgetDevice: %v", err)
+		}
+
+		got := c.deviceState(ctx)
+		if got.Token != "" {
+			t.Fatalf("token resurrected after concurrent save + forget: %q", got.Token)
+		}
+		if got.Account == nil || got.Account.Login != "alice" {
+			t.Fatalf("account lost after concurrent save + forget: %+v", got.Account)
+		}
+		var persisted deviceLogin
+		sec.mu.Lock()
+		raw := append([]byte(nil), sec.data...)
+		sec.mu.Unlock()
+		_ = json.Unmarshal(raw, &persisted)
+		if persisted.Token != "" || persisted.Account == nil || persisted.Account.Login != "alice" {
+			t.Fatalf("persisted = %+v", persisted)
+		}
+	})
 }

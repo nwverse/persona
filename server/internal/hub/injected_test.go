@@ -79,6 +79,38 @@ func TestWithInjectedLogicalSupervision(t *testing.T) {
 	}
 }
 
+func TestWithInjectedApprovalResults(t *testing.T) {
+	h := &Hub{}
+	body := "Approval ix_test is denied and is no longer pending. The command did not run."
+	marked := prompts.ApprovalResultMarker("ix_test", "denied", "approval", "Terminal") + "\n" + body
+	for _, text := range []string{body, marked} {
+		item := proto.Item{Role: "user", Kind: proto.KindText, Text: text}
+		logical, user, pasted, peer := item, item, item, item
+		logical.ClientMsgID = proto.SegmentOnceIDPrefix + "relay-000000000000000000000001"
+		user.ClientMsgID = "owner-input"
+		pasted.Text = prompts.ProtectUserMessage(text)
+		peer.From = "another conversation"
+		got := h.withInjected([]proto.Item{item, logical, user, pasted, peer})
+		for _, it := range got[:2] {
+			if in := it.Injected; in == nil || in.State != "approval_denied" || in.Detail != body || it.Text != text {
+				t.Fatalf("approval result did not retain its detail: %+v", it)
+			}
+		}
+		for _, it := range got[2:] {
+			if it.Injected != nil {
+				t.Fatalf("protected message misclassified: %+v", it)
+			}
+		}
+	}
+	in := prompts.ParseInjected(marked)
+	if got := injectedLine(i18n.En, in); got != "Approval denied · Terminal" {
+		t.Fatalf("English result line = %q", got)
+	}
+	if got := injectedLine(i18n.Ja, in); got != "承認を拒否 · Terminal" {
+		t.Fatalf("Japanese result line = %q", got)
+	}
+}
+
 // The manager's note to a conversation an inbox item was handed to (#1194) is one line in the user's language; the
 // same words sent by an app (client_msg_id) stay the user's.
 func TestWithInjectedInboxNote(t *testing.T) {

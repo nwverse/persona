@@ -1,7 +1,7 @@
 import { IconActions } from '../design/IconActions';
 import { Colors } from '../design/Colors';
 import { ButtonStyles } from '../design/Controls';
-import { Binding, UIUtils } from '@kit.ArkUI';
+import { Binding, LengthMetrics, UIUtils } from '@kit.ArkUI';
 import { common } from '@kit.AbilityKit';
 import { dataSharePredicates } from '@kit.ArkData';
 import { fileIo, picker } from '@kit.CoreFileKit';
@@ -21,6 +21,8 @@ import { Motion } from '../design/Motion';
 import { PhoneOutlineIcon } from '../design/PhoneOutlineIcon';
 import { Haptics } from '../platform/Haptics';
 import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironment';
+import { nativeHealthSync } from '../platform/NativeHealthSync';
+import { HealthKitDailySummary, HealthKitSyncState, healthKitStatusStringKey } from '../core/HealthKitBridge';
 import { compactDraftRoom } from '../core/ComposerSize';
 import { workspaceGridColumns, workspaceGridGutter, workspaceHorizontalPadding } from '../core/WorkspaceGrid';
 
@@ -52,28 +54,43 @@ export struct HealthWorkspacePage {
   @Local editingMemory: boolean = false;
   @Local pickerBusy: boolean = false;
   @Local pickerError: string = '';
+  @Local private healthSyncEnabled: boolean = false;
+  @Local private healthSyncState: HealthKitSyncState = 'unavailable';
+  @Local private healthSyncSummary: HealthKitDailySummary | undefined = undefined;
+  @Local private healthSyncBusy: boolean = false;
+  @Local private refreshing: boolean = false;
   private active: boolean = false;
   private routedKey: string = '';
   private pickerRevision: number = 0;
+  private healthSyncRevision: number = 0;
 
   aboutToAppear(): void {
-    this.active = true; this.routedKey = ''; this.pickerRevision++;
+    this.active = true; this.routedKey = ''; this.pickerRevision++; this.healthSyncRevision++;
     this.syncRowBindings();
     this.workspace.open(this.model).then(() => this.routeRow()).catch(() => undefined);
+    this.refreshHealthKitSyncState().catch(() => {});
   }
   aboutToDisappear(): void {
-    this.active = false; this.pickerRevision++; this.pickerBusy = false; this.pickerError = ''; this.workspace.hide();
+    this.active = false; this.pickerRevision++; this.healthSyncRevision++; this.pickerBusy = false; this.pickerError = ''; this.healthSyncBusy = false; this.workspace.hide();
   }
 
   @Monitor('row') rowChanged(): void { if (this.active) this.workspace.open(this.model).then(() => this.routeRow()).catch(() => undefined); }
   @Monitor('list') listChanged(): void { if (this.active) this.workspace.open(this.model).then(() => this.routeRow()).catch(() => undefined); }
   @Monitor('model.profile') profileChanged(): void {
-    this.pickerRevision++; this.pickerBusy = false; this.pickerError = '';
+    this.pickerRevision++; this.healthSyncRevision++; this.pickerBusy = false; this.pickerError = '';
+    this.healthSyncEnabled = false;
+    this.healthSyncState = 'unavailable';
+    this.healthSyncSummary = undefined;
+    this.healthSyncBusy = false;
     this.syncRowBindings();
-    if (this.active) this.workspace.open(this.model).then(() => this.routeRow()).catch(() => undefined);
+    if (this.active) {
+      this.workspace.open(this.model).then(() => this.routeRow()).catch(() => undefined);
+      this.refreshHealthKitSyncState().catch(() => {});
+    }
   }
   @Monitor('model.connected', 'model.features') connectionChanged(): void {
     if (!this.active) return;
+    this.healthSyncRevision++;
     if (this.model.connected) this.workspace.refresh().catch(() => undefined);
     else this.workspace.intake.close();
   }
@@ -250,6 +267,10 @@ export struct HealthWorkspacePage {
     if (row) this.onOpenResource(row);
   }
 
+  private listCompact(): boolean {
+    return this.environment.isCompactSlab || Tokens.isCompactWidth(this.paneWidth);
+  }
+
   private healthColumns(): number {
     return workspaceGridColumns(this.paneWidth, this.environment.fontScale, 2);
   }
@@ -261,14 +282,19 @@ export struct HealthWorkspacePage {
   @Builder memoryDetail(binding: Binding<HealthMemoryFile>) {
     Column({ space: Tokens.gap }) {
       Row({ space: Tokens.gap }) {
-        Text(binding.value.name === 'MEMORY.md' ? tr('health_memory_index') : binding.value.name).fontSize(Tokens.body).fontWeight(FontWeight.Medium).layoutWeight(1)
+        Text(binding.value.name === 'MEMORY.md' ? tr('health_memory_index') : binding.value.name)
+          .fontSize(Tokens.typeSize('cardTitle', this.listCompact())).minFontScale(Tokens.typeMinScale('cardTitle')).maxFontScale(Tokens.typeMaxScale('cardTitle'))
+          .fontWeight(FontWeight.Medium).layoutWeight(1)
         if (binding.value.name !== 'MEMORY.md' && !this.editingMemory) Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('health_memory_edit')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('health_memory_edit', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('health_memory_edit')).bindTips(tr('health_memory_edit'))
           .onClick(() => { Haptics.tap(); this.editingMemory = true; }).id('health.memory.edit')
       }.width('100%')
       if (this.editingMemory && binding.value.name !== 'MEMORY.md') {
-        TextArea({ text: this.workspace.memoryDraft, placeholder: tr('health_memory_content') }).height(Tokens.inputExpanded)
+        TextArea({ text: this.workspace.memoryDraft, placeholder: tr('health_memory_content') })
+          .fontSize(Tokens.typeSize('bodyReading', this.listCompact())).minFontScale(Tokens.typeMinScale('bodyReading')).maxFontScale(Tokens.typeMaxScale('bodyReading'))
+          .constraintSize({ minHeight: Tokens.inputExpanded })
           .onChange((value: string) => this.workspace.setMemoryDraft(value)).id('health.memory.editor')
-        if (this.workspace.memoryError) Text(tr(this.workspace.memoryError)).fontSize(Tokens.meta)
+        if (this.workspace.memoryError) Text(tr(this.workspace.memoryError))
+          .fontSize(Tokens.typeSize('secondary', this.listCompact())).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
           .fontColor($r('app.color.persona_danger')).width('100%')
         Row({ space: Tokens.gap }) {
           Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('cancel')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('cancel', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('cancel')).bindTips(tr('cancel')).onClick(() => {
@@ -282,8 +308,9 @@ export struct HealthWorkspacePage {
             .onClick(() => { Haptics.attention(); this.confirmDeleteMemory(binding.value); }).id('health.memory.delete')
         }.width('100%')
       } else {
-        MarkdownText({ text: this.workspace.memoryDraft, onLink: (url: string) => this.safeLink(url) })
-        if (this.workspace.memoryError) Text(tr(this.workspace.memoryError)).fontSize(Tokens.meta)
+        MarkdownText({ text: this.workspace.memoryDraft, chatReply: true, onLink: (url: string) => this.safeLink(url) })
+        if (this.workspace.memoryError) Text(tr(this.workspace.memoryError))
+          .fontSize(Tokens.typeSize('secondary', this.listCompact())).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
           .fontColor($r('app.color.persona_danger')).width('100%')
         if (binding.value.name !== 'MEMORY.md') Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('delete')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('delete', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('delete')).bindTips(tr('delete')).enabled(this.workspace.canEditMemory() && !this.workspace.busy)
           .onClick(() => { Haptics.attention(); this.confirmDeleteMemory(binding.value); }).id('health.memory.delete')
@@ -301,14 +328,14 @@ export struct HealthWorkspacePage {
 
   @Builder memorySection() {
     Column({ space: Tokens.gap }) {
-      Text(tr('health_memory')).fontSize(Tokens.body).fontWeight(600).fontColor(Colors.ink).width('100%')
+      Text(tr('health_memory')).fontSize(Tokens.typeSize('cardTitle', this.listCompact())).minFontScale(Tokens.typeMinScale('cardTitle')).maxFontScale(Tokens.typeMaxScale('cardTitle')).fontWeight(600).fontColor(Colors.ink).width('100%')
       if (this.workspace.loading && !this.workspace.memories.length) LoadingProgress().width(Tokens.touch).height(Tokens.touch)
       else if (!this.workspace.memoryEntries().length && !this.workspace.indexMemory()) Text(tr('health_no_memory'))
-        .fontSize(Tokens.meta).fontColor($r('sys.color.font_secondary')).width('100%')
-      ForEach(this.memoryRowBindings, (binding: BoundRow<HealthMemoryFile>) => Button({ type: ButtonType.Normal }) { Row({ space: Tokens.inset }) { Text(binding.value.name).fontSize(Tokens.body).fontColor(Colors.ink).layoutWeight(1); SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(Tokens.meta).fontColor([Colors.secondary]) }.width('100%').constraintSize({ minHeight: Tokens.touch }) }.buttonStyle(ButtonStyleMode.TEXTUAL).backgroundColor(Color.Transparent).padding({ left: Tokens.page, right: Tokens.page }).width('100%')
+        .fontSize(Tokens.typeSize('secondary', this.listCompact())).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontColor($r('sys.color.font_secondary')).width('100%')
+      ForEach(this.memoryRowBindings, (binding: BoundRow<HealthMemoryFile>) => Button({ type: ButtonType.Normal }) { Row({ space: Tokens.inset }) { Text(binding.value.name).fontSize(Tokens.typeSize('bodyUi', this.listCompact())).minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi')).fontColor(Colors.ink).layoutWeight(1); SymbolGlyph($r('sys.symbol.chevron_right')).fontSize('14vp').fontColor([Colors.secondary]) }.width('100%').constraintSize({ minHeight: Tokens.touch }) }.buttonStyle(ButtonStyleMode.TEXTUAL).backgroundColor(Color.Transparent).padding({ left: Tokens.page, right: Tokens.page }).width('100%')
         .onClick(() => { Haptics.tap(); this.editingMemory = false; this.workspace.openMemory(binding.value); }).id('health.memory.' + binding.value.name),
         (binding: BoundRow<HealthMemoryFile>) => binding.key)
-      if (this.workspace.indexMemory()) Button({ type: ButtonType.Normal }) { Row({ space: Tokens.inset }) { Text(tr('health_memory_index')).fontSize(Tokens.body).fontColor(Colors.ink).layoutWeight(1); SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(Tokens.meta).fontColor([Colors.secondary]) }.width('100%').constraintSize({ minHeight: Tokens.touch }) }.buttonStyle(ButtonStyleMode.TEXTUAL).backgroundColor(Color.Transparent).width('100%').padding({ left: Tokens.page, right: Tokens.page })
+      if (this.workspace.indexMemory()) Button({ type: ButtonType.Normal }) { Row({ space: Tokens.inset }) { Text(tr('health_memory_index')).fontSize(Tokens.typeSize('bodyUi', this.listCompact())).minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi')).fontColor(Colors.ink).layoutWeight(1); SymbolGlyph($r('sys.symbol.chevron_right')).fontSize('14vp').fontColor([Colors.secondary]) }.width('100%').constraintSize({ minHeight: Tokens.touch }) }.buttonStyle(ButtonStyleMode.TEXTUAL).backgroundColor(Color.Transparent).width('100%').padding({ left: Tokens.page, right: Tokens.page })
         .onClick(() => { Haptics.tap(); this.editingMemory = false; const index = this.workspace.indexMemory(); if (index) this.workspace.openMemory(index); })
         .id('health.memory.index')
       if (this.workspace.selectedMemory) this.memoryDetail(UIUtils.makeBinding((): HealthMemoryFile => this.workspace.selectedMemory || new HealthMemoryFile()))
@@ -319,19 +346,22 @@ export struct HealthWorkspacePage {
 
   @Builder reportsSection() {
     Column({ space: Tokens.gap }) {
-      Text(tr('health_checkup_reports')).fontSize(Tokens.body).fontWeight(600).fontColor(Colors.ink).width('100%')
+      Text(tr('health_checkup_reports')).fontSize(Tokens.typeSize('cardTitle', this.listCompact())).minFontScale(Tokens.typeMinScale('cardTitle')).maxFontScale(Tokens.typeMaxScale('cardTitle')).fontWeight(600).fontColor(Colors.ink).width('100%')
       if (this.workspace.loading && !this.workspace.reports.length) LoadingProgress().width(Tokens.touch).height(Tokens.touch)
       else if (!this.workspace.reports.length && !this.workspace.error) Text(tr('health_no_reports'))
-        .fontSize(Tokens.meta).fontColor($r('sys.color.font_secondary')).width('100%')
+        .fontSize(Tokens.typeSize('secondary', this.listCompact())).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontColor($r('sys.color.font_secondary')).width('100%')
       ForEach(this.reportRowBindings, (binding: BoundRow<HealthReport>) => {
         Column({ space: Tokens.fine }) {
-          Text(binding.value.title || binding.value.name).fontSize(Tokens.body).fontWeight(FontWeight.Medium).maxLines(2).width('100%')
-          if (!binding.value.recordPath) Text(tr('health_report_not_summarized')).fontSize(Tokens.meta)
+          Text(binding.value.title || binding.value.name)
+            .fontSize(Tokens.typeSize('bodyUi', this.listCompact())).minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi'))
+            .fontWeight(FontWeight.Medium).maxLines(2).width('100%')
+          if (!binding.value.recordPath) Text(tr('health_report_not_summarized'))
+            .fontSize(Tokens.typeSize('secondary', this.listCompact())).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
             .fontColor($r('sys.color.font_secondary')).width('100%')
-          Row({ space: Tokens.gap }) {
-            if (binding.value.recordPath) Button({ type: ButtonType.Normal }) { Row({ space: Tokens.inset }) { Text(tr('health_report_summary')).fontSize(Tokens.body).fontColor(Colors.ink).layoutWeight(1); SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(Tokens.meta).fontColor([Colors.secondary]) }.width('100%').constraintSize({ minHeight: Tokens.touch }) }.buttonStyle(ButtonStyleMode.TEXTUAL).backgroundColor(Color.Transparent).width('100%').padding({ left: Tokens.page, right: Tokens.page }).layoutWeight(1)
+          Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center, space: { main: LengthMetrics.vp(Tokens.gap), cross: LengthMetrics.vp(Tokens.spaceXs) } }) {
+            if (binding.value.recordPath) Button({ type: ButtonType.Normal }) { Row({ space: Tokens.inset }) { Text(tr('health_report_summary')).fontSize(Tokens.typeSize('bodyUi', this.listCompact())).minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi')).fontColor(Colors.ink).flexShrink(1); SymbolGlyph($r('sys.symbol.chevron_right')).fontSize('14vp').fontColor([Colors.secondary]) }.constraintSize({ minHeight: Tokens.touch }) }.buttonStyle(ButtonStyleMode.TEXTUAL).backgroundColor(Color.Transparent).padding({ left: Tokens.page, right: Tokens.page }).flexGrow(1)
               .onClick(() => this.openReport(binding.value, true)).id('health.report.summary.' + binding.value.name)
-            if (binding.value.path) Button({ type: ButtonType.Normal }) { Row({ space: Tokens.inset }) { Text(tr('health_report_original')).fontSize(Tokens.body).fontColor(Colors.ink).layoutWeight(1); SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(Tokens.meta).fontColor([Colors.secondary]) }.width('100%').constraintSize({ minHeight: Tokens.touch }) }.buttonStyle(ButtonStyleMode.TEXTUAL).backgroundColor(Color.Transparent).width('100%').padding({ left: Tokens.page, right: Tokens.page }).layoutWeight(1)
+            if (binding.value.path) Button({ type: ButtonType.Normal }) { Row({ space: Tokens.inset }) { Text(tr('health_report_original')).fontSize(Tokens.typeSize('bodyUi', this.listCompact())).minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi')).fontColor(Colors.ink).flexShrink(1); SymbolGlyph($r('sys.symbol.chevron_right')).fontSize('14vp').fontColor([Colors.secondary]) }.constraintSize({ minHeight: Tokens.touch }) }.buttonStyle(ButtonStyleMode.TEXTUAL).backgroundColor(Color.Transparent).padding({ left: Tokens.page, right: Tokens.page }).flexGrow(1)
               .onClick(() => this.openReport(binding.value, false)).id('health.report.original.' + binding.value.name)
             Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('delete')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('delete', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('delete')).bindTips(tr('delete')).enabled(!this.workspace.busy)
               .onClick(() => { Haptics.attention(); this.confirmDeleteReport(binding.value); }).id('health.report.delete.' + binding.value.name)
@@ -357,7 +387,7 @@ export struct HealthWorkspacePage {
           PhoneOutlineIcon({name:'sparkles',iconScale:PhoneStyle.formSize(1,4/3,this.environment.fontScale),color:this.reportTint()})
         }
       }.width(PhoneStyle.formSize(24,32,this.environment.fontScale))
-      Text(tr(key)).fontSize(17).maxFontScale(Tokens.interfaceScaleFor(17)).fontColor(upload ? this.reportTint() : Colors.ink)
+      Text(tr(key)).fontSize(Tokens.typeSize('cardTitle', this.listCompact())).minFontScale(Tokens.typeMinScale('cardTitle')).maxFontScale(Tokens.typeMaxScale('cardTitle')).fontColor(upload ? this.reportTint() : Colors.ink)
         .layoutWeight(1).maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis})
     }.width('100%').padding({left:20,right:20})
   }
@@ -370,8 +400,9 @@ export struct HealthWorkspacePage {
 
   @Builder suggestions() {
     Column() {
-      Text(tr('health_try_asking')).fontSize(15).maxFontScale(Tokens.interfaceScaleFor(15)).fontColor(Colors.secondary)
-        .width('100%').height(PhoneStyle.formSize(40.3,47.7,this.environment.fontScale)).padding({left:20,right:20})
+      Text(tr('health_try_asking')).fontSize(Tokens.typeSize('sectionHeader', this.listCompact()))
+        .minFontScale(Tokens.typeMinScale('sectionHeader')).maxFontScale(Tokens.typeMaxScale('sectionHeader')).fontWeight(600).fontColor(Colors.secondary)
+        .width('100%').constraintSize({minHeight:PhoneStyle.formSize(40.3,47.7,this.environment.fontScale)}).padding({left:20,right:20})
       Column() {
         Button({type:ButtonType.Normal}) { this.suggestionLabel('health_upload_report', true) }
           .width('100%').constraintSize({minHeight:PhoneStyle.formSize(52.3,59.3,this.environment.fontScale)})
@@ -379,13 +410,16 @@ export struct HealthWorkspacePage {
           .overlay(this.suggestionDivider('health_upload_report'),{align:Alignment.Bottom})
           .accessibilityText(tr('health_upload_report')).bindMenu(this.reportUploadMenu)
           .enabled(!this.pickerBusy && this.workspace.canUploadReports()).id('health.report.upload')
-        if (this.workspace.error) Text(tr(this.workspace.error)).fontSize(15).maxFontScale(Tokens.interfaceScaleFor(15))
+        if (this.workspace.error) Text(tr(this.workspace.error)).fontSize(Tokens.typeSize('secondary', this.listCompact()))
+          .minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
           .fontColor(Colors.secondary).width('100%').padding({left:20,right:20})
         if (this.pickerBusy || this.workspace.reportUploadState === 'sending') Row({space:Tokens.gap}) {
           LoadingProgress().width(Tokens.touch).height(Tokens.touch)
-          Text(tr('health_report_uploading')).fontSize(15).maxFontScale(Tokens.interfaceScaleFor(15)).fontColor(Colors.secondary)
+          Text(tr('health_report_uploading')).fontSize(Tokens.typeSize('secondary', this.listCompact()))
+            .minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontColor(Colors.secondary)
         }.width('100%').padding({left:20,right:20})
-        if (this.pickerError) Text(tr(this.pickerError)).fontSize(15).maxFontScale(Tokens.interfaceScaleFor(15))
+        if (this.pickerError) Text(tr(this.pickerError)).fontSize(Tokens.typeSize('secondary', this.listCompact()))
+          .minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
           .fontColor(Colors.danger).width('100%').padding({left:20,right:20})
         ForEach(HEALTH_SUGGESTIONS, (key: string) => {
           Button({type:ButtonType.Normal}) { this.suggestionLabel(key, false) }
@@ -401,14 +435,199 @@ export struct HealthWorkspacePage {
     }.width('100%').alignItems(HorizontalAlign.Start)
   }
 
+  private isDemoSession(): boolean {
+    return this.model.demo || this.model.profile.id === 'demo';
+  }
+
+  private isHealthSyncCurrent(rev: number, scope: string): boolean {
+    return this.active && rev === this.healthSyncRevision && scope === this.model.scope() && !this.isDemoSession();
+  }
+
+  private async refreshHealthKitSyncState(): Promise<void> {
+    const rev = ++this.healthSyncRevision;
+    const scope = this.model.scope();
+    if (this.isDemoSession()) {
+      this.healthSyncEnabled = false;
+      this.healthSyncState = 'unavailable';
+      this.healthSyncSummary = undefined;
+      this.healthSyncBusy = false;
+      return;
+    }
+    const host = this.getUIContext().getHostContext();
+    const optedIn = await nativeHealthSync.isOptedIn(host, scope);
+    if (!this.isHealthSyncCurrent(rev, scope)) return;
+    this.healthSyncEnabled = optedIn;
+    const status = await nativeHealthSync.checkStatus(host);
+    if (!this.isHealthSyncCurrent(rev, scope)) return;
+    this.healthSyncState = status;
+  }
+
+  private async toggleHealthKitSync(enabled: boolean): Promise<void> {
+    if (this.isDemoSession()) return;
+    const rev = ++this.healthSyncRevision;
+    const scope = this.model.scope();
+    const host = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
+    this.healthSyncEnabled = enabled;
+    this.healthSyncBusy = true;
+    try {
+      await nativeHealthSync.setOptIn(host, scope, enabled);
+      if (!this.isHealthSyncCurrent(rev, scope)) return;
+      if (enabled) {
+        const authState = await nativeHealthSync.requestAuthorization(host);
+        if (!this.isHealthSyncCurrent(rev, scope) || !this.healthSyncEnabled) return;
+        this.healthSyncState = authState;
+        if (authState === 'ready') {
+          await this.runHealthKitSyncNow(rev, scope);
+        }
+      } else {
+        this.healthSyncSummary = undefined;
+        const status = await nativeHealthSync.checkStatus(host);
+        if (!this.isHealthSyncCurrent(rev, scope)) return;
+        this.healthSyncState = status;
+      }
+    } finally {
+      if (rev === this.healthSyncRevision) {
+        this.healthSyncBusy = false;
+      }
+    }
+  }
+
+  private async runHealthKitSyncNow(rev: number, scope: string): Promise<void> {
+    if (!this.isHealthSyncCurrent(rev, scope) || !this.healthSyncEnabled) return;
+    this.healthSyncState = 'syncing';
+    const host = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
+    const waterMl = this.workspace.intake.data?.water.today ?? 0;
+    const proteinGrams = this.workspace.intake.data?.protein.today ?? 0;
+    const result = await nativeHealthSync.syncDailySummary(host, waterMl, proteinGrams);
+    if (!this.isHealthSyncCurrent(rev, scope) || !this.healthSyncEnabled) return;
+    this.healthSyncState = result.state;
+    if (result.summary) {
+      this.healthSyncSummary = result.summary;
+    }
+  }
+
+  private async triggerHealthKitSyncNow(): Promise<void> {
+    if (this.isDemoSession() || !this.healthSyncEnabled || this.healthSyncBusy || this.healthSyncState === 'syncing') return;
+    Haptics.tap();
+    const rev = ++this.healthSyncRevision;
+    const scope = this.model.scope();
+    this.healthSyncBusy = true;
+    try {
+      await this.runHealthKitSyncNow(rev, scope);
+    } finally {
+      if (rev === this.healthSyncRevision) {
+        this.healthSyncBusy = false;
+      }
+    }
+  }
+
+  @Builder healthKitSyncSection() {
+    if (!this.isDemoSession()) {
+      Column({ space: Tokens.gap }) {
+        Row({ space: Tokens.gap }) {
+          SymbolGlyph($r('sys.symbol.heart'))
+            .fontSize(Tokens.interfaceFontVp(17, this.environment.fontScale))
+            .fontColor([Colors.healthRose])
+            .accessibilityLevel('no')
+          Text(tr('health_kit_sync_title'))
+            .fontSize(Tokens.typeHeading)
+            .minFontScale(Tokens.typeMinScale('navTitle'))
+            .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeHeading))
+            .fontWeight(600)
+            .fontColor(Colors.ink)
+            .layoutWeight(1)
+        }
+        .width('100%')
+
+        Row({ space: Tokens.inset }) {
+          Column({ space: Tokens.spaceXxs }) {
+            Text(tr('health_kit_sync_toggle'))
+              .fontSize(Tokens.typeBody)
+              .minFontScale(Tokens.typeMinScale('bodyUi'))
+              .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeBody))
+              .fontColor(Colors.ink)
+              .width('100%')
+            Text(tr('health_kit_sync_desc'))
+              .fontSize(Tokens.typeCaption)
+              .minFontScale(Tokens.typeMinScale('caption'))
+              .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeCaption))
+              .fontColor(Colors.secondary)
+              .width('100%')
+          }
+          .layoutWeight(1)
+          .alignItems(HorizontalAlign.Start)
+
+          Toggle({ type: ToggleType.Switch, isOn: this.healthSyncEnabled })
+            .selectedColor(Colors.healthRose)
+            .constraintSize({ minWidth: Tokens.controlBar, minHeight: Tokens.controlBar })
+            .onChange((isOn: boolean) => {
+              if (isOn !== this.healthSyncEnabled) {
+                this.toggleHealthKitSync(isOn).catch(() => {});
+              }
+            })
+            .id('health.kit.sync.toggle')
+        }
+        .width('100%')
+        .constraintSize({ minHeight: Tokens.touch })
+        .alignItems(VerticalAlign.Center)
+
+        Row({ space: Tokens.gap }) {
+          Column({ space: Tokens.spaceXxs }) {
+            Text(tr(healthKitStatusStringKey(this.healthSyncState)))
+              .fontSize(Tokens.typeSecondary)
+              .minFontScale(Tokens.typeMinScale('secondary'))
+              .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeSecondary))
+              .fontColor(this.healthSyncState === 'error' ? Colors.danger : Colors.secondary)
+              .id('health.kit.sync.status')
+            if (this.healthSyncSummary) {
+              Text(tr('health_kit_sync_summary')
+                .replace('{steps}', String(this.healthSyncSummary.steps))
+                .replace('{calories}', String(this.healthSyncSummary.calories)))
+                .fontSize(Tokens.typeSize('caption', this.listCompact()))
+                .minFontScale(Tokens.typeMinScale('caption'))
+                .maxFontScale(Tokens.typeMaxScale('caption'))
+                .fontFeature(Tokens.tabularNumerals)
+                .fontColor(Colors.secondary)
+                .id('health.kit.sync.summary')
+            }
+          }
+          .layoutWeight(1)
+          .alignItems(HorizontalAlign.Start)
+
+          Button(tr('health_kit_sync_now'), { type: ButtonType.Capsule, buttonStyle: ButtonStyleMode.NORMAL })
+            .fontSize(Tokens.typeSecondary)
+            .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+            .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeSecondary))
+            .fontColor(Colors.ink)
+            .backgroundColor(Colors.control)
+            .constraintSize({ minHeight: Tokens.controlBar })
+            .enabled(this.healthSyncEnabled && !this.healthSyncBusy && this.healthSyncState !== 'syncing')
+            .onClick(() => { this.triggerHealthKitSyncNow().catch(() => {}); })
+            .id('health.kit.sync.now')
+        }
+        .width('100%')
+        .constraintSize({ minHeight: Tokens.controlBar })
+        .alignItems(VerticalAlign.Center)
+      }
+      .width('100%')
+      .alignItems(HorizontalAlign.Start)
+      .padding({ left: 20, right: 20, top: 16, bottom: 16 })
+      .backgroundColor(Colors.surface)
+      .borderRadius(Tokens.radiusPanel)
+      .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.environment.dark), radius: Tokens.radiusPanel })
+      .shadow(PhoneStyle.cardElevation(this.environment.dark))
+      .id('health.kit.sync')
+    }
+  }
+
   @Builder privacy() {
     Column({space:Tokens.gap}) {
       Row({space:Tokens.gap}) {
         SymbolGlyph($r('sys.symbol.checkmark_shield')).fontSize(Tokens.interfaceFontVp(17,this.environment.fontScale))
           .fontColor([Colors.ink]).accessibilityLevel('no')
-        Text(tr('privacy')).fontSize(Tokens.typeHeading).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeHeading)).fontWeight(600).fontColor(Colors.ink)
+        Text(tr('privacy')).fontSize(Tokens.typeHeading).minFontScale(Tokens.typeMinScale('navTitle')).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeHeading)).fontWeight(600).fontColor(Colors.ink)
       }
-      Text(tr('health_privacy_note')).fontSize(Tokens.typeSecondary).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeSecondary)).fontColor(Colors.secondary)
+      Text(tr('health_privacy_note')).fontSize(Tokens.typeSecondary).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeSecondary)).fontColor(Colors.secondary)
         .width('100%').id('health.privacy.note')
     }.width('100%').alignItems(HorizontalAlign.Start).padding({left:20,right:20,top:16,bottom:16})
       .backgroundColor(Colors.surface).borderRadius(Tokens.radiusPanel)
@@ -417,6 +636,7 @@ export struct HealthWorkspacePage {
   }
 
   @Builder home() {
+    Refresh({ refreshing: $$this.refreshing }) {
     Scroll() {
       Column({ space: 14 }) {
         HealthToday({intake:this.workspace.intake,model:this.model,resolving:this.workspace.loading,unavailable:this.workspace.error,onLink:(link:string) => this.onLink(link)})
@@ -430,18 +650,31 @@ export struct HealthWorkspacePage {
               }.width('100%').alignItems(HorizontalAlign.Start)
             }
             GridCol({ span: 1 }) { this.memorySection() }
-            GridCol({ span: 1 }) { this.privacy() }
+            GridCol({ span: 1 }) {
+              Column({ space: 14 }) {
+                this.healthKitSyncSection()
+                this.privacy()
+              }.width('100%').alignItems(HorizontalAlign.Start)
+            }
           }.width('100%')
         } else {
           this.suggestions()
           this.reportsSection()
           this.conversationSection()
           this.memorySection()
+          this.healthKitSyncSection()
           this.privacy()
         }
       }.padding({left:this.healthSidePadding(),right:this.healthSidePadding(),bottom:Tokens.page,top:PhoneStyle.formSize(4,0,this.environment.fontScale)})
         .width('100%').alignItems(HorizontalAlign.Start)
-    }.scrollable(ScrollDirection.Vertical).scrollBar(BarState.Auto).layoutWeight(1).width('100%')
+    }.scrollable(ScrollDirection.Vertical).scrollBar(BarState.Auto).height('100%').width('100%')
+    }.layoutWeight(1).width('100%').onRefreshing(() => {
+      this.refreshing = true;
+      Promise.all([
+        this.model.connected ? this.workspace.refresh().catch(() => undefined) : Promise.resolve(),
+        this.refreshHealthKitSyncState().catch(() => undefined)
+      ]).finally(() => { this.refreshing = false; });
+    })
   }
 
   private draftOwner(): string {
@@ -474,12 +707,14 @@ export struct HealthWorkspacePage {
       }.width(this.composerControl()).height(this.composerControl()).padding(0).backgroundColor(Color.Transparent).accessibilityText(tr('health_upload_report'))
         .bindMenu(this.reportUploadMenu).enabled(!this.pickerBusy && this.workspace.canUploadReports()).id('health.composer.add')
       TextArea({ text: this.workspace.draft, placeholder: tr('health_ask_placeholder') })
-        .height(this.workspace.draft.includes('\n') ? 80 : this.composerControl()).fontSize(17).maxFontScale(Tokens.interfaceScaleFor(17))
+        .constraintSize({ minHeight: this.composerControl(), maxHeight: 120 })
+        .fontSize(Tokens.typeSize('bodyUi', this.listCompact()))
+        .minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi'))
         .padding({left:0,right:0,top:PhoneStyle.formSize(13,8,this.environment.fontScale),bottom:4}).fontColor(Colors.ink).backgroundColor(Color.Transparent).layoutWeight(1)
         .onChange((value:string) => this.workspace.setDraft(value)).id('health.composer')
       if (this.workspace.draft.trim()) {
         Button({type:ButtonType.Circle}) {
-          SymbolGlyph(IconActions.symbol('send')).fontSize(19).fontColor([Colors.onAction])
+          SymbolGlyph(IconActions.symbol('send')).fontSize('19vp').fontColor([Colors.onAction])
         }.attributeModifier(ButtonStyles.iconPrimary).accessibilityText(tr('send')).bindTips(tr('send'))
           .enabled(this.draftActive(this.draftOwner())).onClick(() => this.send(this.workspace.draft)).id('health.send')
       } else {
@@ -487,7 +722,7 @@ export struct HealthWorkspacePage {
           active:this.model.connected && this.workspace.canStartConversation() && !this.pickerBusy,language:this.model.language,
           chooseLanguage:() => this.model.dictationLocaleForChat(),onListeningIn:(locale:string) => this.model.rememberDictationLocale(locale),
           allowed:(owner:string):boolean => this.draftActive(owner),
-          keyboard:() => this.getUIContext().getFocusController().requestFocus('health.composer'),
+          keyboard:() => { try { this.getUIContext().getFocusController().requestFocus('health.composer'); } catch (_) {} },
           insert:(text:string,owner:string):boolean => {
             if (!this.draftActive(owner) || !text) return false;
             const draft=this.workspace.draft,separator=/[a-zA-Z0-9]$/.test(draft) ? ' ' : '';

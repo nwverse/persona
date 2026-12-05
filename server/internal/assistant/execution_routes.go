@@ -172,7 +172,7 @@ func (s *Service) executionRoutes() {
 		changed(w, r, err, map[string]any{})
 	}))
 	s.handle("POST /api/v1/execution/channels/{name}/adopt-extension", full(func(w http.ResponseWriter, r *http.Request) {
-		var in AdoptExtensionChannelRequest
+		var in assistantwire.AdoptExtensionChannelRequest
 		if err := decodeBody(w, r, &in, 1<<16); err != nil {
 			writeBodyErr(w, err, err)
 			return
@@ -247,11 +247,8 @@ func (s *Service) executionRoutes() {
 	s.handle("GET /api/v1/execution/catalog", func(w http.ResponseWriter, r *http.Request) {
 		purpose := strings.TrimSpace(r.URL.Query().Get("purpose"))
 		d := s.execDeclFor(r.Context(), purpose)
-		out := d.catalog()
-		if machine := strings.TrimSpace(r.URL.Query().Get("machine")); machine != "" {
-			out.Verdicts = d.verdicts(machine, s.requestLang(r))
-		}
-		apierr.WriteJSON(w, out)
+		machine := strings.TrimSpace(r.URL.Query().Get("machine"))
+		apierr.WriteJSON(w, d.executionCatalog(machine, s.requestLang(r)))
 	})
 	s.handle("POST /api/v1/execution/validate", func(w http.ResponseWriter, r *http.Request) {
 		var in proto.ExecutionValidateRequest
@@ -272,6 +269,27 @@ func (s *Service) executionRoutes() {
 		}
 		apierr.WriteJSON(w, out)
 	})
+	s.handle("GET /api/v1/execution/discovered", func(w http.ResponseWriter, r *http.Request) {
+		machine := strings.TrimSpace(r.URL.Query().Get("machine"))
+		apierr.WriteJSON(w, s.discoveredToolsView(r.Context(), machine))
+	})
+	s.handle("PUT /api/v1/execution/discovered", full(func(w http.ResponseWriter, r *http.Request) {
+		var in putDiscoveredRequest
+		if err := decodeBody(w, r, &in, 1<<18); err != nil {
+			writeBodyErr(w, err, err)
+			return
+		}
+		out, err := s.updateDiscoveredOptIn(r.Context(), in)
+		if err != nil {
+			status := http.StatusInternalServerError
+			if errors.Is(err, errInvalidDiscoveredRequest) {
+				status = http.StatusBadRequest
+			}
+			apierr.Write(w, status, err)
+			return
+		}
+		apierr.WriteJSON(w, out)
+	}))
 }
 
 // queryRevision is the ?revision= of a change: nil when none is given, false when it is not a number.

@@ -9,6 +9,7 @@ import { ToolGlyph } from '../design/ToolGlyph';
 import type { ClientModel } from '../models/ClientModel';
 import { Tokens } from '../design/Tokens';
 import { tr } from '../design/Strings';
+import { NativeImageInspectorSheet } from './NativeImageInspectorSheet';
 
 @ComponentV2
 export struct TranscriptImage {
@@ -26,11 +27,15 @@ export struct TranscriptImage {
   private thumbnailVisible: boolean = false;
   @Event onPreview: (request: ConversationPhotoRequest) => void = () => {};
   @Event onEdit: (image: LoadedMessageImage) => void = (_image: LoadedMessageImage): void => {};
+  @Event onAskPersonaText: (text: string) => void = (_text: string): void => {};
+  @Event onQuoteText: (text: string) => void = (_text: string): void => {};
+  @Event onCreateTodoText: (text: string) => Promise<void> = async (_text: string): Promise<void> => {};
   private loaded: LoadedMessageImage | undefined;
   @Local pixels: image.PixelMap | undefined;
   @Local busy: boolean = false;
   @Local failed: boolean = false;
   @Local ratio: number = 1;
+  @Local inspectorOpen: boolean = false;
   private mounted: boolean = false;
   private revision: number = 0;
   private activityVisit: number = 0;
@@ -87,6 +92,7 @@ export struct TranscriptImage {
   }
 
   private resetThumbnail(): void {
+    this.inspectorOpen = false;
     this.pixels?.release(); this.pixels = undefined; this.loaded = undefined;
     this.busy = false; this.failed = false;
   }
@@ -183,6 +189,9 @@ export struct TranscriptImage {
             if (valid()) await writeThumbnail(cache, small, valid);
           } finally { await packer.release(); }
         }
+        if (valid() && typeof model.indexVisualArchiveImage === 'function') {
+          void model.indexVisualArchiveImage(cache, model.selected, this.itemId, this.remotePath || this.itemId).catch(() => {});
+        }
       }
     } catch (_) {
       if (valid()) this.failed = true;
@@ -194,6 +203,7 @@ export struct TranscriptImage {
   aboutToDisappear(): void {
     this.mounted = false;
     this.thumbnailVisible = false;
+    this.inspectorOpen = false;
     this.activityVisit++;
     this.sourceVisit++;
     this.revision++;
@@ -210,6 +220,11 @@ export struct TranscriptImage {
     const path = this.cachePath();
     this.onPreview({ gallery, scope:this.model.scope(), hub:this.model.profile.hubId || this.model.profile.id,
       thumbnail:path ? readThumbnail(path) : undefined, original:this.loadedOwnerCurrent() ? this.loaded : undefined });
+  }
+
+  private openInspector(): void {
+    if (!this.pixels) return;
+    this.inspectorOpen = true;
   }
 
   private async editLoaded(): Promise<void> {
@@ -235,6 +250,7 @@ export struct TranscriptImage {
 
   @Builder imageMenu() {
     Menu() {
+      MenuItem({ content: tr('image_inspector_title') }).enabled(!!this.pixels).onClick(() => this.openInspector())
       MenuItem({ content: tr('edit') }).enabled(!!this.pixels && this.model.connected && !this.busy &&
         (!this.loaded || ['image/jpeg', 'image/png'].includes(this.loaded.mime))).onClick(() => { void this.editLoaded(); })
     }
@@ -243,14 +259,32 @@ export struct TranscriptImage {
   @Computed get thumbnailSize(): number[] {
     return fittedThumbnail(this.pixels ? this.ratio : 1.25, this.maximumThumbnailWidth, this.maximumThumbnailHeight);
   }
+
+  @Builder inspectorSheet() {
+    if (this.pixels) {
+      NativeImageInspectorSheet({
+        pixelMap: this.pixels!,
+        ratio: this.ratio,
+        canEdit: !!this.pixels && this.model.connected && !this.busy && (!this.loaded || ['image/jpeg', 'image/png'].includes(this.loaded.mime)),
+        showGalleryAction: true,
+        onClose: () => { this.inspectorOpen = false; },
+        onOpenGallery: () => { void this.preview(); },
+        onEdit: () => { this.inspectorOpen = false; void this.editLoaded(); },
+        onAskPersona: (text: string) => this.onAskPersonaText(text),
+        onQuote: (text: string) => this.onQuoteText(text),
+        onCreateTodo: (text: string) => this.onCreateTodoText(text)
+      })
+    }
+  }
+
   build() {
     Column() {
       if (this.pixels) {
         Stack({ alignContent: Alignment.BottomEnd }) {
           Image(this.pixels).width(this.maximumThumbnailWidth > 0 ? this.thumbnailSize[0] : '100%')
             .aspectRatio(this.ratio).objectFit(ImageFit.Contain).borderRadius(this.maximumThumbnailWidth > 0 ? Tokens.gap : 0)
-          SymbolGlyph($r('sys.symbol.picture')).fontSize(13).fontColor([Color.White])
-            .padding(4).backgroundColor('#99000000').borderRadius(5).margin(5)
+          SymbolGlyph($r('sys.symbol.picture')).fontSize('13vp').fontColor([Color.White])
+            .padding(4).backgroundColor(Colors.mediaBadge).borderRadius(5).margin(5)
             .hitTestBehavior(HitTestMode.None).accessibilityLevel('no')
         }.width('100%').height(this.maximumThumbnailWidth > 0 ? '100%' : undefined)
           .onClick(() => this.preview()).bindContextMenu(this.imageMenu, ResponseType.LongPress)
@@ -262,9 +296,9 @@ export struct TranscriptImage {
         Button({ type:ButtonType.Normal, buttonStyle:ButtonStyleMode.TEXTUAL }) {
           Column({space:Tokens.fine}) {
             ToolGlyph({name:'image', ink:Colors.activity})
-            if (this.label) Text(this.label).fontSize(Tokens.toolMeta).fontColor(Colors.secondary).maxLines(2).textOverflow({overflow:TextOverflow.Ellipsis})
+            if (this.label) Text(this.label).fontSize(Tokens.toolMeta).minFontScale(Tokens.typeMinScaleFor(Tokens.toolMeta)).maxFontScale(Tokens.interfaceScaleFor(Tokens.toolMeta)).fontColor(Colors.secondary).maxLines(2).textOverflow({overflow:TextOverflow.Ellipsis})
             if (!this.model.connected || this.failed) Text(tr(this.model.connected ? 'retry' : 'chat_photo_offline'))
-              .fontSize(Tokens.toolMeta).fontColor(Colors.secondary).maxLines(2).textAlign(TextAlign.Center)
+              .fontSize(Tokens.toolMeta).minFontScale(Tokens.typeMinScaleFor(Tokens.toolMeta)).maxFontScale(Tokens.interfaceScaleFor(Tokens.toolMeta)).fontColor(Colors.secondary).maxLines(2).textAlign(TextAlign.Center)
           }
         }.padding(Tokens.fine).backgroundColor(Color.Transparent)
           .enabled(this.model.connected).accessibilityText(tr(!this.model.connected ? 'chat_photo_offline' : this.failed ? 'retry' : 'image'))
@@ -280,6 +314,12 @@ export struct TranscriptImage {
       .onVisibleAreaChange([0, 0.01, 1], (_increasing: boolean, ratio: number) => {
         this.thumbnailVisible = ratio > 0;
         if (this.thumbnailVisible && !this.failed) this.load();
+      })
+      .bindSheet($$this.inspectorOpen, this.inspectorSheet(), {
+        showClose: false,
+        height: SheetSize.LARGE,
+        backgroundColor: Colors.sheetBackground,
+        onDisappear: () => { this.inspectorOpen = false; }
       })
   }
 }

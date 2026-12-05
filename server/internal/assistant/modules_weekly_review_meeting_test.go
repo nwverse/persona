@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
@@ -71,21 +72,32 @@ func indexOfWeeklyReviewTodo(todos []modapi.WeeklyReviewTodo, id wireids.TodoID)
 	return -1
 }
 
-// TestWeeklyReviewPush: the review's push is the assistant's own, with the page a tap opens; anything but an app path
-// is refused before it reaches the hub.
+// TestWeeklyReviewPush: the review's push is the assistant's own, with the page a tap opens: quiet (P2) unless it
+// alerts (P1), and keyed by the module's key, so two kinds of news about the same review are not one. Anything but an
+// app path, or a push without a key, is refused before it reaches the hub.
 func TestWeeklyReviewPush(t *testing.T) {
 	ctx := context.Background()
 	f := newFakeHub().withMachine()
 	port := weeklyReviewPort{s: newTestService(t, f)}
-	if err := port.Push(ctx, "Week 49 review is ready", "Pick a time.", "https://example.com/x"); err == nil {
+	ready := modapi.WeeklyReviewPush{Title: "Week 49 review is ready", Body: "Pick a time.", Link: "https://example.com/x", Key: "ready:2026-W49"}
+	if err := port.Push(ctx, ready); err == nil {
 		t.Fatal("a URL was pushed as a link")
 	}
-	if err := port.Push(ctx, "Week 49 review is ready", "Pick a time.", "/reviews/2026-W49"); err != nil {
+	ready.Link = "/reviews/2026-W49"
+	if err := port.Push(ctx, modapi.WeeklyReviewPush{Title: ready.Title, Link: ready.Link}); err == nil {
+		t.Fatal("a push without a key was sent")
+	}
+	if err := port.Push(ctx, ready); err != nil {
+		t.Fatal(err)
+	}
+	missed := modapi.WeeklyReviewPush{Title: "Missed your review meeting", Link: ready.Link, Key: "missed:2026-W49", Alert: true}
+	if err := port.Push(ctx, missed); err != nil {
 		t.Fatal(err)
 	}
 	pushed := f.pushed()
-	if len(pushed) != 1 || pushed[0].Link != "/reviews/2026-W49" || pushed[0].Title != "Week 49 review is ready" ||
-		pushed[0].Kind != NotifyPush {
+	if len(pushed) != 2 || pushed[0].Link != "/reviews/2026-W49" || pushed[0].Title != "Week 49 review is ready" ||
+		pushed[0].Kind != NotifyPush || pushed[0].Level != assistantwire.LevelP2 || pushed[1].Level != assistantwire.LevelP1 ||
+		pushed[0].RelatedKey == pushed[1].RelatedKey {
 		t.Fatalf("pushed %+v", pushed)
 	}
 }

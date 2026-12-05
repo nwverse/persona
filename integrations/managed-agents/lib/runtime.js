@@ -3,7 +3,7 @@
 // as items, sends messages and interrupts, starts new sessions on a configured agent, streams live text while a
 // session is watched, and asks the phone what the agent waits on a person for.
 
-import { readFile, writeFile, mkdir, rename, stat } from 'node:fs/promises'
+import { readFile, writeFile, mkdir, rename, stat, unlink } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { createRuntime, interactionId, light, page, RpcError } from '../../runtime-sdk/index.js'
 import { ApiError, createClient } from './client.js'
@@ -51,6 +51,7 @@ export function createManagedAgentsRuntime(o = {}) {
   const timers = new Set()
   const pollTimers = new Map() // pid -> { ms, timer }
   let stopped = false
+  let stopCtl = new AbortController()
   let loopsRunning = false
   let rtStarted = false
   let startupReconcile = false
@@ -114,15 +115,24 @@ export function createManagedAgentsRuntime(o = {}) {
         for (const [k, s] of sessions) if (s.pid === id) dropSession(k)
       }
     }
-    for (const p of config.profiles) {
-      const had = profiles.get(p.id)
-      if (had && JSON.stringify(had.profile) === JSON.stringify(p)) continue
-      profiles.set(p.id, { profile: p, client: createClient(p, secrets, { fetch: o.fetch }), listUnsupported: false, rows: had?.rows ?? new Map(), polling: false })
-      for (const s of sessions.values()) if (s.pid === p.id) s.client = profiles.get(p.id).client
-    }
     const nextRuntime = o.runtimeOptions?.runtime ?? config.runtime
     const nextName = o.runtimeOptions?.name ?? config.name
     const identityChanged = nextRuntime !== prevRuntime || nextName !== prevName
+    for (const p of config.profiles) {
+      const had = profiles.get(p.id)
+      if (had && JSON.stringify(had.profile) === JSON.stringify(p)) continue
+      const nextClient = createClient(p, secrets, { fetch: o.fetch })
+      profiles.set(p.id, { profile: p, client: nextClient, listUnsupported: false, rows: had?.rows ?? new Map(), polling: false })
+      for (const s of sessions.values()) {
+        if (s.pid !== p.id) continue
+        s.client = nextClient
+        if (s.stream) {
+          s.stream.abort()
+          s.stream = undefined
+        }
+        if (s.watched && p.stream && !stopped && !(rtStarted && identityChanged)) openStream(s)
+      }
+    }
     sdkOptions.runtime = nextRuntime
     sdkOptions.name = nextName
     sdkOptions.launchers = launchers()
@@ -171,15 +181,23 @@ export function createManagedAgentsRuntime(o = {}) {
     } catch {}
   }
 
-  async function saveState() {
-    try {
-      await mkdir(dirname(statePath), { recursive: true, mode: 0o700 })
-      const tmp = `${statePath}.${process.pid}.tmp`
-      await writeFile(tmp, JSON.stringify({ started }), { mode: 0o600 })
-      await rename(tmp, statePath)
-    } catch (err) {
-      say(`state: ${err.message}`)
-    }
+  let stateSeq = 0
+  let stateChain = Promise.resolve()
+  function saveState() {
+    const snapshot = [...started]
+    const run = stateChain.then(async () => {
+      const tmp = `${statePath}.${process.pid}.${++stateSeq}.tmp`
+      try {
+        await mkdir(dirname(statePath), { recursive: true, mode: 0o700 })
+        await writeFile(tmp, JSON.stringify({ started: snapshot }), { mode: 0o600 })
+        await rename(tmp, statePath)
+      } catch (err) {
+        await unlink(tmp).catch(() => {})
+        say(`state: ${err.message}`)
+      }
+    })
+    stateChain = run.catch(() => {})
+    return run
   }
 
   // --- sessions ------------------------------------------------------------------------------------------------
@@ -200,16 +218,22 @@ export function createManagedAgentsRuntime(o = {}) {
   function dropSession(key) {
     const s = sessions.get(key)
     if (!s) return
+    s.watched = false
     s.stream?.abort()
+    s.stream = undefined
     for (const a of s.asking.values()) a.abort()
+    s.asking.clear()
     sessions.delete(key)
   }
 
   function sessionByKey(key) {
+    if (typeof key !== 'string') throw new RpcError('no Managed Agents session', 'not_found')
     const s = sessions.get(key)
     if (s) return s
     const dot = key.indexOf('.')
-    if (dot > 0 && profiles.has(key.slice(0, dot))) return sessionFor(key.slice(0, dot), key.slice(dot + 1))
+    const pid = dot > 0 ? key.slice(0, dot) : ''
+    const maId = dot > 0 ? key.slice(dot + 1) : ''
+    if (pid && maId && !/[\s/?#]/.test(maId) && profiles.has(pid)) return sessionFor(pid, maId)
     throw new RpcError(`no Managed Agents session ${key}`, 'not_found')
   }
 
@@ -229,11 +253,12 @@ export function createManagedAgentsRuntime(o = {}) {
     } catch (err) {
       s.failed = err.message
       if (err instanceof ApiError && err.status === 404) {
-        if (!s.loaded) sessions.delete(s.key) // asked about a session that is not ours (the node asks every runtime)
+        if (!s.loaded) dropSession(s.key) // asked about a session that is not ours (the node asks every runtime)
         throw new RpcError(err.message, 'not_found')
       }
       throw err
     }
+    if (stopped || sessions.get(s.key) !== s) return
     s.failed = ''
     const fresh = res.events.filter((e) => e && typeof e.id === 'string' && !s.ids.has(e.id) && typeof e.type === 'string')
     const from = s.events.length
@@ -471,6 +496,20 @@ export function createManagedAgentsRuntime(o = {}) {
 
   // --- live text -------------------------------------------------------------------------------------------------
 
+  function sleepAbortable(ms, signal) {
+    if (signal?.aborted) return Promise.resolve()
+    return new Promise((resolve) => {
+      const done = () => {
+        clearTimeout(timer)
+        signal?.removeEventListener('abort', done)
+        resolve()
+      }
+      const timer = setTimeout(done, ms)
+      timer.unref?.()
+      signal?.addEventListener('abort', done, { once: true })
+    })
+  }
+
   function openStream(s) {
     const p = profiles.get(s.pid)?.profile
     if (!p?.stream || s.stream || stopped) return
@@ -490,7 +529,8 @@ export function createManagedAgentsRuntime(o = {}) {
           warnOnce(`streamerr:${s.key}`, `${s.key}: ${err.message}`)
           backoff = Math.min(backoff * 2, 30_000)
         }
-        await new Promise((r) => setTimeout(r, backoff))
+        if (!s.watched || ctl.signal.aborted || stopped) break
+        await sleepAbortable(backoff, ctl.signal)
       }
       if (s.stream === ctl) s.stream = undefined
     }
@@ -544,6 +584,7 @@ export function createManagedAgentsRuntime(o = {}) {
     },
     async image(params) {
       const s = sessionByKey(params.session_id)
+      if (!s.loaded) await sync(s)
       const img = s.images.get(params.item_id)
       if (!img) throw new RpcError(`no image ${params.item_id}`, 'not_found')
       return img
@@ -563,6 +604,7 @@ export function createManagedAgentsRuntime(o = {}) {
       try {
         await s.client.sendEvents(s.maId, [{ type: 'user.message', content }])
       } catch (err) {
+        if (err.status === 404 && !s.loaded) dropSession(s.key)
         throw new RpcError(err.message, err.status === 404 ? 'not_found' : 'send_failed', { delivered: err.status >= 400 && err.status < 500 ? 'none' : 'unknown' })
       }
       s.active = Date.now()
@@ -571,7 +613,15 @@ export function createManagedAgentsRuntime(o = {}) {
     },
     async interrupt(params) {
       const s = sessionByKey(params.session_id)
-      await s.client.sendEvents(s.maId, [{ type: 'user.interrupt' }])
+      try {
+        await s.client.sendEvents(s.maId, [{ type: 'user.interrupt' }])
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 404) {
+          if (!s.loaded) dropSession(s.key)
+          throw new RpcError(err.message, 'not_found')
+        }
+        throw err
+      }
       s.active = Date.now()
       const until = Date.now() + 10_000 * pollScale
       while (Date.now() < until && !stopped) {
@@ -581,7 +631,7 @@ export function createManagedAgentsRuntime(o = {}) {
           rt.streamEnd(s.key)
           return { settled: true }
         }
-        await new Promise((r) => setTimeout(r, 500 * pollScale))
+        await sleepAbortable(500 * pollScale, stopCtl.signal)
       }
       return {}
     },
@@ -636,6 +686,7 @@ export function createManagedAgentsRuntime(o = {}) {
     /** Reads the config and state, reconciles followed sessions, starts the loops, and connects (or listens, as a daemon). */
     async start() {
       stopped = false
+      stopCtl = new AbortController()
       loopsRunning = false
       rtStarted = false
       await loadState()
@@ -658,6 +709,7 @@ export function createManagedAgentsRuntime(o = {}) {
     },
     async stop() {
       stopped = true
+      stopCtl.abort()
       loopsRunning = false
       rtStarted = false
       for (const t of timers) clearInterval(t)

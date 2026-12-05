@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_task
+
 package assistant
 
 import (
@@ -512,7 +514,7 @@ func TestExtensionLiveChannelConcurrentSyncRace(t *testing.T) {
 			}},
 		}, nil
 	})
-	if err := s.adoptExtensionChannel(ctx, "race-gw", AdoptExtensionChannelRequest{
+	if err := s.adoptExtensionChannel(ctx, "race-gw", assistantwire.AdoptExtensionChannelRequest{
 		ExtensionID:    "race-ext",
 		ContributionID: "gw",
 	}); err != nil {

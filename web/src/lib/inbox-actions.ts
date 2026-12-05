@@ -7,8 +7,8 @@ import { itemHeaders, otherManager } from "./manager-choice";
 import { t } from "../i18n";
 import { toast } from "../ui/atoms";
 
-/** When a to-do made from a row is due: an hour from now, today (all day), a moment, or never. */
-export type DueChoice = { kind: "hour" } | { kind: "today" } | { kind: "at"; at: Date } | { kind: "none" };
+/** When a to-do made from a row is due: an hour from now, today or tomorrow (all day), a moment, or never. */
+export type DueChoice = { kind: "hour" } | { kind: "today" } | { kind: "tomorrow" } | { kind: "at"; at: Date } | { kind: "none" };
 
 const pad = (n: number) => String(n).padStart(2, "0");
 
@@ -24,6 +24,8 @@ export function dueBody(c: DueChoice, now = new Date()): { due_at?: string; due_
       return { due_at: new Date(now.getTime() + 3600_000).toISOString() };
     case "today":
       return { due_date: localDay(now) };
+    case "tomorrow":
+      return { due_date: localDay(new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1)) };
     case "at":
       return { due_at: c.at.toISOString() };
     default:
@@ -101,16 +103,21 @@ interface TodoAnswer {
   undo?: { items: { id: string; todo_id: string }[] };
 }
 
-/** "Add to to-dos": one to-do per row, all with the same due choice, each titled like its row (`titles`: the title the user made of
+/** "Add to to-dos": one to-do per row, all with the same due choice and optional Personal To-dos section, each titled like its row (`titles`: the title the user made of
  * a row, by item key). The rows count as handled; the toast has Undo. Resolves to how many were added. */
-export async function addTodos(items: InboxItem[], due: DueChoice, titles: Record<string, string> = {}): Promise<number> {
+export async function addTodos(items: InboxItem[], due: DueChoice, titles: Record<string, string> = {}, section?: string): Promise<number> {
   let added = 0;
   const undo: { manager: string | undefined; items: { id: string; todo_id: string }[] }[] = [];
   let failure: unknown;
+  const trimmedSection = section?.trim();
   for (const [m, list] of byManager(items)) {
     const manager = m || undefined;
     try {
-      const body = { items: list.map((it) => ({ id: it.id, version: it.version, title: titles[itemKey(it)] || undefined })), ...dueBody(due) };
+      const body = {
+        items: list.map((it) => ({ id: it.id, version: it.version, title: titles[itemKey(it)] || undefined })),
+        ...dueBody(due),
+        ...(trimmedSection ? { section: trimmedSection } : {}),
+      };
       const r = await api<TodoAnswer>("/inbox/todo", { method: "POST", json: body, headers: itemHeaders(manager) });
       applyInboxChange(r.changed ?? [], [], manager);
       added += r.todos?.length ?? 0;

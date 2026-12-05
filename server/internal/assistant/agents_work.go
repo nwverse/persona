@@ -66,7 +66,7 @@ func (sw TriageSwitches) wakes(w proto.WorkState) bool {
 	switch {
 	case w.CloseoutAsk == closeoutAskPending:
 		return sw.Enabled && sw.CloseoutAsk
-	case w.On == proto.WaitTransient && w.ResetsAt == nil:
+	case w.On == proto.WaitTransient && w.ResetsAt.IsZero():
 		return sw.transientOn()
 	case !sw.Enabled:
 		return false
@@ -124,6 +124,25 @@ const (
 	workBackfill  = 24 * time.Hour // turns that ended this long ago still get triaged when they were missed
 	workSampleGap = 5 * time.Minute
 )
+
+// A card that asks the user only comes from a structured ask: ask_user, an Agent's own question, a permission or
+// approval request, or a rule the manager applies to a stop it can name (a model error, a usage limit, a closeout).
+// Nothing reads a reply's prose into a card. Older managers did, and their work records are only retired at the
+// boundary (retiredInferredCard), never created:
+//   - workByConversationReply marked an assistant chat's reply read as a question (#21098, withdrawn by #21630).
+//   - workByModel marks a stop the triage model classified; its questions, copied from an Agent's plain-text reply,
+//     once became a card. The model now only classifies.
+const (
+	workByConversationReply = "conversation_reply"
+	workByModel             = "model"
+	// workByRule marks a state the manager's own rules decided: the cards it asks with are its own questions.
+	workByRule = "rule"
+)
+
+// retiredInferredCard: e is an older manager's card read off a reply's prose, which is retired when work loads.
+func retiredInferredCard(e db.SessionWork) bool {
+	return e.Work.By == workByConversationReply || e.Work.By == workByModel && (e.InteractionID != "" || len(e.Work.Questions) > 0)
+}
 
 // continueText (tasks_start.go) is what goes on a turn the model service cut off, as the chat's "Retry" on an API error card.
 
@@ -462,7 +481,7 @@ func (s *Service) workDB() workStore {
 // clearWorkWake removes a completed or cancelled wake and its retry display.
 // A failure that stops at the retry policy keeps its counts instead.
 func clearWorkWake(e *db.SessionWork) {
-	e.WakeAt, e.Work.WakeAt = nil, nil
+	e.WakeAt, e.Work.WakeAt = nil, time.Time{}
 	if e.Work.On == proto.WaitTransient {
 		e.Work.Attempts, e.Work.Max = 0, 0
 	}
@@ -475,7 +494,7 @@ func sameTurn(c proto.Session, turnAt time.Time) bool {
 }
 
 func workRetiredForTurn(w proto.WorkState, turnAt time.Time) bool {
-	return w.RetiredAt != nil && (w.RetiredTurnAt == nil || turnAt.Before(w.RetiredTurnAt.Add(2*time.Second)))
+	return !w.RetiredAt.IsZero() && (w.RetiredTurnAt.IsZero() || turnAt.Before(w.RetiredTurnAt.Add(2*time.Second)))
 }
 
 // retiredRetry retires a transient retry when a later stopped row no longer carries its model failure. The node has
@@ -484,13 +503,14 @@ func workRetiredForTurn(w proto.WorkState, turnAt time.Time) bool {
 func retiredRetry(c proto.Session, e db.SessionWork) (db.SessionWork, bool) {
 	retry := e.Work.On == proto.WaitTransient || e.Work.On == proto.WaitUser && e.Retries > 0
 	failure, _ := latestTurnError(c)
-	if !retry || c.Status != proto.StatusDone || !c.UpdatedAt.After(e.TurnAt) || failure != "" {
+	if !retry || c.Status != proto.StatusDone || !c.UpdatedAt.After(e.TurnAt) || failure != "" || transientRateLimited(c) {
 		return e, false
 	}
 	e.TurnAt = c.UpdatedAt
 	e.Work = proto.WorkState{TurnAt: c.UpdatedAt, At: time.Now().UTC(), By: "rule"}
 	e.WakeAt, e.InteractionID = nil, ""
 	e.Retries, e.Wakes = 0, 0
+	e.RateLimitRetries, e.RateLimitLauncher = 0, ""
 	return e, true
 }
 
@@ -521,10 +541,31 @@ func (s *Service) loadWork(ctx context.Context) bool {
 	now := time.Now()
 	var forgot []db.SessionWork
 	var forgotIDs []string
+	var retiredInferredIDs []string
 	cards := map[string]proto.Interaction{}
 	var up map[string]proto.Interaction
 	for i := range rows {
 		e := rows[i]
+		// Retire legacy cards read off a reply's prose before either hub-card or DB restoration.
+		if retiredInferredCard(e) {
+			if e.InteractionID != "" {
+				forgotIDs = append(forgotIDs, e.InteractionID)
+				retiredInferredIDs = append(retiredInferredIDs, e.InteractionID)
+			}
+			e.InteractionID, e.Work.InteractionID = "", ""
+			if e.Work.By == workByConversationReply {
+				e.WakeAt = nil
+				e.Work = proto.WorkState{TurnAt: e.TurnAt}
+			} else {
+				// The model's classification stays; its copied questions and its wait on the user go.
+				e.Work.Questions = nil
+				clearUnsupportedUserWait(&e.Work, s.lang(ctx))
+			}
+			e.UpdatedAt = now.UTC()
+			rows[i] = e
+			forgot = append(forgot, e)
+			continue
+		}
 		if c, ok := v.session(e.MachineID, e.SessionID); ok {
 			if retired, recovered := retiredRetry(c, e); recovered {
 				rows[i] = retired
@@ -579,6 +620,11 @@ func (s *Service) loadWork(ctx context.Context) bool {
 	for _, id := range forgotIDs {
 		s.recordEnd(id, "cancelled", nil) // kept pending across the restart for this (db ExpireStaleInteractions)
 	}
+	for _, id := range retiredInferredIDs {
+		// The interaction inventory can restore a legacy card before work loads.
+		// Ending history alone would leave that live card keeping sessionBusy true.
+		s.finishInteraction(id)
+	}
 	return true
 }
 
@@ -629,6 +675,18 @@ func (s *Service) startEventWrite(write func()) {
 
 func (s *Service) workEvent(machine, session, kind string, detail map[string]any) {
 	e := db.WorkEvent{At: time.Now().UTC(), MachineID: machine, SessionID: session, Kind: kind, Detail: detail}
+	st := s.workDB()
+	if st == nil {
+		s.rememberWorkEvent(e)
+		return
+	}
+	s.startEventWrite(func() { s.writeWorkEvent(context.Background(), st, e) })
+}
+
+// workEventAt is workEvent for something that happened at a time the caller knows (the hub's report of when it took
+// the owner's message), not when the write runs.
+func (s *Service) workEventAt(machine, session, kind string, at time.Time, detail map[string]any) {
+	e := db.WorkEvent{At: at.UTC(), MachineID: machine, SessionID: session, Kind: kind, Detail: detail}
 	st := s.workDB()
 	if st == nil {
 		s.rememberWorkEvent(e)
@@ -693,7 +751,7 @@ func (s *Service) putWork(_ context.Context, e db.SessionWork) {
 	}
 	if current != nil && current.Work.Deferred && current.TurnAt.Equal(e.TurnAt) {
 		e.Work.Deferred = true
-		e.InteractionID, e.Work.InteractionID, e.WakeAt, e.Work.WakeAt = "", "", nil, nil
+		e.InteractionID, e.Work.InteractionID, e.WakeAt, e.Work.WakeAt = "", "", nil, time.Time{}
 	}
 	old, out := s.supersededCardLocked(current, e)
 	c := e
@@ -748,7 +806,7 @@ func (s *Service) putTriageWork(e db.SessionWork, generation uint64) bool {
 		return false
 	}
 	if e.Work.CI != nil && s.work.viewed[key] {
-		e.WakeAt, e.Work.WakeAt, e.Work.CI = nil, nil, nil
+		e.WakeAt, e.Work.WakeAt, e.Work.CI = nil, time.Time{}, nil
 	}
 	e.UpdatedAt = time.Now().UTC()
 	old, out := s.supersededCardLocked(current, e)
@@ -807,7 +865,7 @@ func (s *Service) workReport(ctx context.Context) *WorkReport {
 			continue // triage off: report only mechanical retries and their stopped failures
 		}
 		w := e.Work
-		w.CI, w.RetiredAt, w.RetiredTurnAt, w.CloseoutAsk = nil, nil, nil, "" // internal state stays in the manager's store
+		w.CI, w.RetiredAt, w.RetiredTurnAt, w.CloseoutAsk = nil, time.Time{}, time.Time{}, "" // internal state stays in the manager's store
 		w.TurnAt = e.TurnAt
 		r.Sessions = append(r.Sessions, SessionWork{MachineID: e.MachineID, SessionID: e.SessionID, Work: w})
 	}
@@ -822,11 +880,11 @@ func (s *Service) workReport(ctx context.Context) *WorkReport {
 // workCards are the cards out (the snapshot's interactions besides ask_user's), oldest first.
 func (s *Service) workCards() []proto.Interaction {
 	s.work.mu.Lock()
-	defer s.work.mu.Unlock()
 	out := make([]proto.Interaction, 0, len(s.work.cards))
 	for _, ix := range s.work.cards {
 		out = append(out, ix)
 	}
+	s.work.mu.Unlock()
 	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.Before(out[j].CreatedAt) })
 	return out
 }

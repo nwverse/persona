@@ -1,4 +1,5 @@
 import type { JsonObject, JsonValue, TranscriptItem } from './Domain';
+import { legacyContextTag } from './WireCompatibility.ts';
 
 export type EventWords = (key: string) => string;
 export type EventTone = 'normal' | 'attention' | 'danger';
@@ -22,9 +23,12 @@ export function eventClock(value: JsonValue | undefined): string {
   return Number.isFinite(date.getTime()) ? String(date.getHours()).padStart(2, '0') + ':' + String(date.getMinutes()).padStart(2, '0') : '';
 }
 
-const contextBlock = /^\s*<(persona-context|jarvis-context)\b([^>]*)>([\s\S]*?)<\/\1>\s*/;
+// The legacy tag is read through the compatibility boundary constant so the
+// old/new context envelope dual-read stays in the registered carrier (#21448).
+const contextBlock = new RegExp('^\\s*<(persona-context|' + legacyContextTag + ')\\b([^>]*)>([\\s\\S]*?)<\\/\\1>\\s*');
 function inputSource(item: TranscriptItem): JsonObject | undefined {
   const explicit = obj(item.source), injected = obj(item.injected);
+  if (str(injected?.kind) === 'task_notice') return injected;
   if (str(explicit?.kind)) return explicit?.kind === 'user' ? undefined : explicit;
   if (str(item.from)) return { kind: 'conversation', title: item.from };
   if (item.client_msg_id) return undefined;
@@ -57,7 +61,7 @@ export function taskStateKey(status: string): string {
 }
 const sourceLabels: Record<string, string> = {
   conversation: 'ev_peer', patrol: 'ev_patrol', followup: 'ev_followup', supervision: 'ev_supervision',
-  scheduled_task: 'ev_scheduled', meeting: 'ev_meeting', task_notice: 'ev_task', system: 'ev_system'
+  scheduled_task: 'ev_scheduled', meeting: 'ev_meeting', task_notice: 'ev_task', notice: 'work_notice', system: 'ev_system'
 };
 const taskLabels: Record<string, string> = {
   agent: 'ev_agent', shell: 'ev_background_command', monitor: 'ev_monitor', workflow: 'ev_workflow'
@@ -77,10 +81,13 @@ export function agentEventDisplay(item: TranscriptItem, t: EventWords): AgentEve
     view.title = str(source?.title) || str(injected?.title);
     if (item.from === '另一个会话' && view.title === item.from) view.title = ''; // Canonical untitled peer from the Paseo bridge.
     if (injected?.line) view.body = [str(injected.line), str(injected.detail)].filter(Boolean).join('\n');
-    else for (let count = 0; count < 32; count++) {
-      const block = contextBlock.exec(view.body);
-      if (!block) break;
-      view.body = view.body.slice(block[0].length);
+    else {
+      for (let count = 0; count < 32; count++) {
+        const block = contextBlock.exec(view.body);
+        if (!block) break;
+        view.body = view.body.slice(block[0].length);
+      }
+      view.body = view.body.replace(/<\/?persona-untrusted-inbox-event\s*>/gi, '').trim();
     }
     if (item.queued === true) view.label += ' · ' + t('ev_queued');
   } else if (item.kind === 'recap') {

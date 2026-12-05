@@ -80,6 +80,9 @@ describe("NewAgent directory requests", () => {
     const first = pending[0]!;
     clickMachine("Second computer");
     await flush();
+    // the folder field is under Advanced options, a fold that mounts its fields when it opens
+    const advanced = host.querySelector<HTMLButtonElement>('[data-testid="new-agent-advanced"] > button[aria-expanded]')!;
+    if (advanced.getAttribute("aria-expanded") === "false") act(() => advanced.click());
     const spinner = () => host.querySelector('span[style*="width: 10px"]');
     expect(spinner()).not.toBeNull();
     await act(async () => first.reject(new DOMException("Aborted", "AbortError")));
@@ -194,6 +197,9 @@ describe("NewAgent Orchestrator role validation (#18756)", () => {
     act(() => pill.click());
     await act(async () => { await vi.dynamicImportSettled(); });
     for (let i = 0; i < 10; i++) await flush();
+    // four-dimension picker: New Agent opens on model + effort; the presets are in the engine & channel view
+    act(() => document.body.querySelector<HTMLButtonElement>('[data-panel-view="models"] [data-panel-view-toggle]')?.click());
+    for (let i = 0; i < 4; i++) await flush();
 
     const tierRow = [...document.body.querySelectorAll<HTMLElement>("[data-panel-row]")].find((el) => el.textContent?.includes("orch"))!;
     expect(tierRow).toBeDefined();

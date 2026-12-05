@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { registerHooks, stripTypeScriptTypes } from 'node:module';
 import { herdrTabName } from '../entry/src/main/ets/core/SessionNaming.ts';
+import { sessionNeedsYouTime } from '../entry/src/main/ets/core/NeedsYouTime.ts';
 
 registerHooks({
   resolve(specifier, context, next) {
@@ -19,8 +20,8 @@ registerHooks({
 const { viewPhase, viewReason, viewStatusKey } = await import('../entry/src/main/ets/models/AgentViews.ets');
 // The rows below carry the manager's view (Session.view); a row written without one reads as the hub's simplest
 // translation of its state, standing in for the core fallback these source-level tests do not load.
-const stubViews = { needs_you: { phase: 'needs_you', reason: { kind: 'terminal_dialog' }, counted: true, rank: 0 },
-  working: { phase: 'working', reason: { kind: 'turn' }, rank: 20 }, idle: { phase: 'idle', reason: { kind: 'seen' }, rank: 40 } };
+const stubViews = { needs_you: { phase: 'needs_you', reason: { kind: 'terminal_dialog' }, counted: true, rank: 10 },
+  working: { phase: 'working', reason: { kind: 'turn' }, rank: 30 }, idle: { phase: 'idle', reason: { kind: 'seen' }, rank: 40 } };
 const displayView = (row) => {
   const data = JSON.parse(row.raw);
   if (data.view) return data.view;
@@ -72,12 +73,12 @@ const BoundAgentGroup = new Function('return ' + stripTypeScriptTypes(classCode(
 function pageClass(wire, translate) {
   const familyClass = stripTypeScriptTypes(block(source.indexOf('class BoundAgentFamily {'), 'BoundAgentFamily'));
   const BoundAgentFamily = new Function('return ' + familyClass)();
-  return new Function('BoundAgentRow', 'AgentRowPresentation', 'BoundAgentGroup', 'BoundAgentFamily', 'Wire', 'tr', 'Colors', 'reconcileBoundRows',
+  return new Function('BoundAgentRow', 'AgentRowPresentation', 'BoundAgentGroup', 'BoundAgentFamily', 'Wire', 'tr', 'Colors', 'reconcileBoundRows', 'sessionNeedsYouTime',
     'agentRowPreview', 'agentRowTone', 'runningSubagents', 'herdrTabName', 'agentFamilySummary', 'viewPhase', 'viewReason', 'viewStatusKey',
     stripTypeScriptTypes('class Page {\n' + ['isRowSelected','syncRowBindings','syncFamilyBindings', 'bindAgentRows', 'updateAgentRowPresentation', 'rowTime', 'rowStatus', 'rowStatusColor', 'needsStatusLabel', 'rowPlace','rowSpoken','subagentLine','rowTitle']
       .map(methodCode).join('\n') + '\n}\n') + '\nreturn Page;')(
         BoundAgentRow, AgentRowPresentation, BoundAgentGroup, BoundAgentFamily, wire, translate,
-        { needs: 'needs', working: 'working', unread: 'unread', danger: 'danger', secondary: 'secondary' }, reconcileBoundRows,
+        { needs: 'needs', working: 'working', unread: 'unread', danger: 'danger', secondary: 'secondary' }, reconcileBoundRows, sessionNeedsYouTime,
         agentRowPreview, agentRowTone, runningSubagents, herdrTabName, agentFamilySummary, viewPhase, viewReason, viewStatusKey);
 }
 
@@ -306,8 +307,9 @@ test('phase section headers replace repeated status words, while machine and spa
 
 test('phone search starts folded, reveals only from a downward top pull, and a saved query survives leaving',()=>{
  const TouchType={Down:0,Move:1,Up:2};
- const Search=new Function('TouchType','return '+stripTypeScriptTypes('class Search {'+
-   ['searchVisible','setSearchEditing','resetSearchReveal','trackPull','refreshAgents'].map(methodCode).join('\n')+'}'))(TouchType);
+ const Motion={layout:()=>undefined,run:(_ui,_p,fn)=>fn()};
+ const Search=new Function('TouchType','Motion','return '+stripTypeScriptTypes('class Search {'+
+   ['searchVisible','setSearchEditing','resetSearchReveal','trackPull','refreshAgents'].map(methodCode).join('\n')+'}'))(TouchType,Motion);
  const page=new Search(); page.refreshGroupingSupport=()=>{};page.reloadDecisions=()=>{};page.refreshPersonalAgents=()=>Promise.resolve();
  let top=0,refreshes=0;
  page.workspace={search:'',setReadingDetail(){},refresh(){refreshes++;return Promise.resolve();},isBoundTo(){return true;}};
@@ -488,6 +490,7 @@ test('list actions tap on folds and filters, Interrupt taps once it is sent, and
   let interruptResult = true, markResult = 2, canFold = true;
   const authorized = new Set(['a', 'b']);
   page.filterSheetOpen = true;
+  page.taskSections = [];
   page.workspace = {
     quickFilter: 'all', unread: ['a', 'b'],
     toggleFold: (id) => calls.push('fold ' + id), toggleFamily: (row) => calls.push('family ' + row.id), toggleIdleRows: (id) => calls.push('idle ' + id),
@@ -540,10 +543,11 @@ test('Interrupt, Mark all as read and Collapse / Expand all sit where iOS puts t
   const sheet = source.slice(source.indexOf('  @Builder filterSheet('), source.indexOf('  private isRowSelected('));
   assert.ok(sheet.includes('this.foldAllButton(true, false); this.foldAllButton(false, false)'));
   assert.ok(sheet.includes('this.environment.fontScale >= 1.5'), 'stacked with large text');
-  assert.ok(source.includes('.enabled(this.workspace.canFoldAll(fold))'));
+  assert.ok(source.includes('.enabled(this.workspace.canFoldAll(fold, this.taskSections))'));
   const haptics = readFileSync(new URL('../entry/src/main/ets/platform/Haptics.ets', import.meta.url), 'utf8');
-  assert.ok(haptics.includes("EFFECT_SOFT, 'touch'"), 'the phone touch-vibration setting governs it');
-  assert.ok(haptics.includes('EFFECT_NOTICE_SUCCESS'));
+  const tiers = readFileSync(new URL('../entry/src/main/ets/core/HapticTiers.ts', import.meta.url), 'utf8');
+  assert.ok(haptics.includes('HapticTiers') && tiers.includes("haptic.effect.soft") && tiers.includes("usage: 'touch'"), 'the phone touch-vibration setting governs it');
+  assert.ok(tiers.includes('haptic.notice.success'));
   const module = readFileSync(new URL('../entry/src/main/module.json5', import.meta.url), 'utf8');
   assert.ok(module.includes('"ohos.permission.VIBRATE"'));
 });
@@ -577,11 +581,13 @@ test('choosing an Agents filter fades its fill and reveals the actual chip by th
 
   const render = block(source.indexOf('  @Builder filters('), 'filters');
   const chips = render.slice(render.indexOf('ForEach(this.shownQuickFilters'), render.indexOf(".id('agents.quick')"));
-  assert.doesNotMatch(chips, /Motion\.run|animateTo|\.scale\(|FontWeight\.Bold/);
+  assert.doesNotMatch(chips, /animateTo|\.scale\(|FontWeight\.Bold/);
+  assert.match(chips, /Motion\.geometryId\('agents\.quick', 'active'/);
+  assert.match(chips, /Motion\.run\(/);
   assert.equal((chips.match(/\.animation\(/g) || []).length, 1, 'only the selection fill animates');
   assert.match(chips, /\.backgroundColor\(this\.workspace\.quickFilter === key \? Colors\.selection : this\.compactRoot \? Colors\.surface : Colors\.control\)/);
   assert.match(chips, /\.animation\(this\.workspace\.quickFilter === key \? Motion\.press\(this\.environment\.reduceMotion\) : undefined\)/);
-  assert.match(chips, /\.fontFeature\('tnum 1'\)/);
+  assert.match(chips, /\.fontFeature\(Tokens\.tabularNumerals\)/);
 });
 
 
@@ -744,4 +750,15 @@ test('space list keeps one idle heading, scoped row identities and each project 
   q1.rows=q1.value.rows=[];q1.value.folded=true;
   assert.deepEqual(page.spaceListLines,collapsed);
   page.groupBindings=[open];assert.deepEqual(page.spaceListLines.map(item=>item.kind),['header','session']);
+});
+
+test('row brand keeps source-kind precedence over the agent field', () => {
+  const { page } = fixture();
+  const brand = (raw) => { const presentation = new AgentRowPresentation(); page.updateAgentRowPresentation(presentation, row(raw)); return presentation.brand; };
+  assert.equal(brand({ source_kind: 'codex_app_server', agent: 'claude' }), 'codex');
+  assert.equal(brand({ source_kind: 'codex_history', agent_type: 'claude' }), 'codex');
+  assert.equal(brand({ agent_label: 'OpenAI Codex' }), 'codex');
+  assert.equal(brand({ agent: 'claude' }), 'claude');
+  assert.equal(brand({ agent: 'pi' }), '');
+  assert.equal(brand({}), 'claude');
 });

@@ -70,6 +70,7 @@ type InboxReplyPolicyConfig = assistantwire.InboxReplyPolicyConfig
 // inboxSources is this code's part of the inbox: the wake-ups, one collection at a time, and what the manager
 // reported.
 type inboxSources struct {
+	twinMu  sync.Mutex
 	once    sync.Once
 	kick    chan struct{}
 	wide    atomic.Bool   // a kick asked for more than the Feishu chats (kickInbox)
@@ -290,6 +291,9 @@ func mergeRounds(old, n assistantwire.InboxRound) assistantwire.InboxRound {
 	switch {
 	case n.Mail == nil:
 		out.Mail = old.Mail
+		if _, registered := n.Names["mail"]; n.Round != assistantwire.RoundFull && (n.Names == nil || registered) {
+			out.MailReadError = old.MailReadError
+		}
 	case old.Mail != nil:
 		m := &assistantwire.InboxMailRead{Accounts: slices.Clone(n.Mail.Accounts), Failed: n.Mail.Failed}
 		got := map[string]int{}

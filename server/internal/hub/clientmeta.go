@@ -18,6 +18,9 @@ type clientMeta struct {
 	Platform string          `json:"platform"`
 	Version  string          `json:"version"`
 	Build    json.RawMessage `json:"build"`
+	// Optional capabilities used only by a candidate with an explicit client policy.
+	ClientProtocol int `json:"client_protocol"`
+	MinHubProtocol int `json:"min_hub_protocol"`
 	// Locale: the interface language the client shows (zh-Hans / en / ja, docs/protocol/i18n.md); kept when a later hello omits it.
 	Locale string `json:"locale"`
 	OS     struct {
@@ -81,6 +84,7 @@ func (h *Hub) onClientHello(c *client, data []byte) {
 	wasLiveTools := c.wants(proto.FeatureSessionLiveTools)
 	wasCounts := c.wants(proto.FeatureCountsView)
 	wasLang := c.lang()
+	h.mu.Lock()
 	c.mu.Lock()
 	hb := c.meta.heartbeat
 	if hb.Interval == 0 {
@@ -108,8 +112,9 @@ func (h *Hub) onClientHello(c *client, data []byte) {
 	}
 	c.canonicalContracts.Store(msg.features[compat.Feature])
 	c.meta = msg.clientMeta
-	updates, done := c.meta.updates, c.meta.done
 	c.mu.Unlock()
+	ring := h.rememberNotify(c, msg.features)
+	h.mu.Unlock()
 	if osName := strings.TrimSpace(msg.OS.Name); osName != "" && c.device != "" && !strings.HasPrefix(c.device, "pair_") {
 		h.mu.Lock()
 		if h.clientOS == nil {
@@ -120,7 +125,7 @@ func (h *Hub) onClientHello(c *client, data []byte) {
 	}
 	if c.role != roleReadOnly {
 		// Last, after the cards it can now answer: the notify events kept while it had no ws_notify socket (notifyring.go).
-		defer h.replayNotifyRing(c)
+		defer h.replayNotifyRing(c, ring, msg.features)
 		go h.fleetClientsChanged() // its features (elicitation) count now (fleet_link.go)
 		h.noteClientApp(c)         // its version, for the assistant (client_apps.go)
 		if c.role == roleFull && c.hub != nil {
@@ -148,18 +153,28 @@ func (h *Hub) onClientHello(c *client, data []byte) {
 	if !wasCounts && c.wants(proto.FeatureCountsView) {
 		defer h.sendCountsViews(c) // the views kept so far; the new ones follow (counts_view.go)
 	}
-	if updates == nil {
-		c.helloAck(hb)
-		return
-	}
-	select {
-	case updates <- hb:
-	case <-done:
-	}
+	c.helloAck(hb)
 }
 
 func (c *client) helloAck(hb heartbeatConfig) {
-	c.sendJSON(map[string]any{"type": "client_hello_ack", "heartbeat": hb})
+	c.mu.Lock()
+	updates, done := c.meta.updates, c.meta.done
+	c.mu.Unlock()
+	if updates == nil {
+		c.sendJSON(heartbeatAck{Heartbeat: hb, Type: "client_hello_ack"})
+		return
+	}
+	// Only the app reader negotiates. Reserve the ack's place among ordinary
+	// frames so the writer applies these settings at that point.
+	select {
+	case updates <- hb:
+	case <-done:
+		return
+	}
+	select {
+	case c.out <- heartbeatMarker[:]:
+	case <-done:
+	}
 }
 
 // onAppPing echoes a string id, including an empty string, without interpreting it.

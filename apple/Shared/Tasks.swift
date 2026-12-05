@@ -147,7 +147,7 @@ nonisolated struct TaskPlan: Codable, Hashable, Identifiable, Sendable {
     var updatedAt: Date?
     /// A standing rule the hub suggests on this open plan (#4929, #5802): the owner started this kind three times. Filled
     /// in where the plan is read, never stored with it; a hub from before sends none.
-    var suggestion: RuleSuggestion?
+    var suggestion: TodoDecisionRuleSuggestion?
     /// The space of the conversation that made it ("health", a domain space's slug; nil: the assistant's own). Main's
     /// Needs You lists every open plan but Health's, which stay in Health. A hub from before sends none.
     var space: String?
@@ -183,6 +183,22 @@ nonisolated struct TaskPlan: Codable, Hashable, Identifiable, Sendable {
         guard let task = tasks.first(where: { $0.schedule != nil }), let id = task.schedule,
               tasks.contains(where: { !$0.isReadOnly }) else { return nil }
         return (id, task.scheduleTitle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "")
+    }
+}
+
+nonisolated extension TaskPlan {
+    /// As the synthesized decoder, but a suggestion in a shape this build does not know is read as none: the plan stays.
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(id: try c.decode(String.self, forKey: .id),
+                  conversation: try c.decode(String.self, forKey: .conversation),
+                  tasks: try c.decode([PlanTask].self, forKey: .tasks),
+                  state: try c.decode(State.self, forKey: .state),
+                  createdAt: try c.decodeIfPresent(Date.self, forKey: .createdAt),
+                  updatedAt: try c.decodeIfPresent(Date.self, forKey: .updatedAt),
+                  suggestion: (try? c.decodeIfPresent(TodoDecisionRuleSuggestion.self, forKey: .suggestion)) ?? nil,
+                  space: try c.decodeIfPresent(String.self, forKey: .space),
+                  start: try c.decodeIfPresent(PlanStartView.self, forKey: .start))
     }
 }
 
@@ -434,6 +450,43 @@ nonisolated struct FeedItem: Codable, Hashable, Identifiable, Sendable {
     /// it is drawn folded as Persona's (`AgentSentLine`), never as the user's bubble. What the user sent has no `from`.
     var sentByPersona: Bool { kind == .routed && string("from") == "assistant" }
 
+    /// `routed`: the hub relayed an answer of the user's to the task's agent (a decision option, a recommendation, or a
+    /// reply to a card; #3804, #19825), rather than words the user typed directly to the task. Drawn as a compact
+    /// expandable capsule (`AnsweredLine`), never as a right-aligned user bubble.
+    var relayedAnswer: Bool { kind == .routed && string("from") != "assistant" && string("relay") == "answer" }
+
+    /// Concise single-line label for a relayed answer (`routed` with `relay: "answer"`): uses the server's structured
+    /// `answer` field when present, and falls back in a language-agnostic way for historical records that only carry the
+    /// third-person prompt `text` (whose first non-empty line ends with `:` or full-width U+FF1A followed by the chosen
+    /// option or reply).
+    var relayedAnswerSummary: String? {
+        if let structured = answer?.trimmingCharacters(in: .whitespacesAndNewlines), !structured.isEmpty {
+            return structured
+        }
+        guard let text else { return nil }
+        var first: String?
+        for line in text.split(whereSeparator: \.isNewline) {
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            if let header = first {
+                return header.hasSuffix(":") || header.hasSuffix("\u{FF1A}") ? trimmed : header
+            }
+            first = trimmed
+            if !(trimmed.hasSuffix(":") || trimmed.hasSuffix("\u{FF1A}")) {
+                return trimmed
+            }
+        }
+        return first
+    }
+
+    /// Full relayed prompt text shown when a relayed-answer capsule expands; nil when absent or blank.
+    var relayedAnswerDetail: String? {
+        guard relayedAnswer, let trimmed = text?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
+    }
+
     /// `today`: the day's card (TodayBody).
     var today: TodayBody? {
         guard kind == .today, let body, let data = try? JSON.encoder.encode(body) else { return nil }
@@ -674,6 +727,12 @@ nonisolated struct TodoItem: Codable, Hashable, Identifiable, Sendable {
     /// `concern` for something the owner raised in the main conversation; nil for an ordinary to-do or an older hub.
     /// Kept as a string so a kind this build does not know remains an ordinary to-do (#3582).
     var kind: String?
+    /// The effective item type sent on list reads by hubs with To-dos v2 enabled.
+    var itemType: TodoBoardItemType?
+    private var audience: String?
+    /// Older list responses use the presence of a brief to identify work. Keep just that marker in the cache.
+    private nonisolated struct BriefMarker: Codable, Hashable, Sendable {}
+    private var brief: BriefMarker?
     var planID: String?
     /// The task's agent did not start, and why: the hub ended the todo there (it is done, #1077).
     var startError: String?
@@ -751,7 +810,8 @@ nonisolated struct TodoItem: Codable, Hashable, Identifiable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case id, title, notes, origin, kind, agents, spaces, quiet, stage, supervision, priority, ask, delivery, lineage, manager, orphaned, project, check, after, wait
-        case decisionReview = "decision_review"
+        case audience, brief
+        case decisionReview = "decision_review", itemType = "item_type"
         case doneAt = "done_at", createdAt = "created_at", updatedAt = "updated_at", reopenedAt = "reopened_at", seenAt = "seen_at", planID = "plan_id", startError = "start_error",
              doneBy = "done_by", doneReason = "done_reason", cancelledAt = "cancelled_at", cancelledReason = "cancelled_reason", prURL = "pr_url", dueAt = "due_at", dueDate = "due_date",
              prStatus = "pr_status", otherPRs = "other_prs", remindAt = "remind_at", remindedAt = "reminded_at", partOf = "part_of", restoredAt = "restored_at",
@@ -824,6 +884,9 @@ nonisolated struct TodoItem: Codable, Hashable, Identifiable, Sendable {
         createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt)
         updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt)
         origin = try c.decodeIfPresent(String.self, forKey: .origin)
+        itemType = try c.decodeIfPresent(TodoBoardItemType.self, forKey: .itemType)
+        audience = try c.decodeIfPresent(String.self, forKey: .audience)
+        brief = try c.decodeIfPresent(BriefMarker.self, forKey: .brief)
         planID = try c.decodeIfPresent(String.self, forKey: .planID)
         startError = try c.decodeIfPresent(String.self, forKey: .startError)
         doneBy = try c.decodeIfPresent(String.self, forKey: .doneBy)
@@ -883,6 +946,27 @@ nonisolated struct TodoItem: Codable, Hashable, Identifiable, Sendable {
     /// for every other.
     var orphanedLine: String? { doneAt == nil ? orphaned?.line : nil }
     var activeAgents: [Agent] { agents.filter(\.isActive) }
+    /// Write replies can omit the effective type and the brief included with a list row.
+    mutating func keepListClassification(from previous: TodoItem) {
+        itemType = itemType ?? previous.itemType
+        brief = brief ?? previous.brief
+    }
+
+    /// Mirrors Web's `isAgentTask`: use the hub's type first, then its audience and legacy task fields.
+    var isAgentTask: Bool {
+        switch itemType {
+        case .personal, .quick, .concern: return false
+        case .task, .goal: return true
+        case .unknown, nil: break
+        }
+        switch audience {
+        case "autonomous": return true
+        case "human": return false
+        default:
+            return !agents.isEmpty || supervision != nil || brief != nil
+                || origin?.isEmpty == false || planID?.isEmpty == false || failedToStart
+        }
+    }
     /// The hub ended it because its agent did not start.
     var failedToStart: Bool { !(startError ?? "").isEmpty }
     /// Only the exact kind is a concern; missing and future kinds stay ordinary to-dos.
@@ -1341,10 +1425,11 @@ nonisolated extension APIClient {
         var viewBlocks: [String]?
         /// nil: legacy hub; empty: the frozen recovery window is complete.
         var nextCursor: String?
+        var clearFloorAt: Date?
 
         enum CodingKeys: String, CodingKey {
             case items, plans, views
-            case nextCursor = "next_cursor"
+            case nextCursor = "next_cursor", clearFloorAt = "clear_floor_at"
             case viewActions = "view_actions"
             case viewBlocks = "view_blocks"
         }
@@ -1401,8 +1486,12 @@ nonisolated extension APIClient {
         return try await post("/api/v1/assistant/feed/\(Self.pathPart(id))/undo-dismiss", body: Body(dismissalID: receipt), as: ItemResponse.self).item
     }
 
+    /// The feature a feed read declares: the app clips the feed to its loaded history itself (ChatLines.mergeFeed), so a
+    /// read without `since` gets all of it; a client that does not declare it gets the last day plus open cards (#23048).
+    static let feedFullFeature = "feed_full"
+
     /// A conversation's feed after `since` (nil: all of it), with the plans its `plan` items name.
-    func feed(conversation: String, since: Date? = nil, cursor: String? = nil) async throws -> FeedResponse {
+    func feed(conversation: String, since: Date? = nil, cursor: String? = nil, beforeClear: Bool = false) async throws -> FeedResponse {
         let id = conversation.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed.subtracting(CharacterSet(charactersIn: "/?#"))) ?? conversation
         var query: [String: String]
         if let cursor {
@@ -1411,7 +1500,10 @@ nonisolated extension APIClient {
             query = ["paginate": "1"]
             if let since { query["since"] = Self.feedTime.string(from: since) }
         }
-        return try await get("/api/v1/assistant/conversations/\(id)/feed", query: query)
+        if beforeClear { query["before_clear"] = "1" }
+        let data = try await request("GET", "/api/v1/assistant/conversations/\(id)/feed", query: query,
+                                     extraHeaders: ["X-Persona-Features": Self.feedFullFeature])
+        return try JSON.decoder.decode(FeedResponse.self, from: data)
     }
 
     func todos() async throws -> [TodoItem] {

@@ -463,6 +463,9 @@ func (m *Map) start(key string, roots []string, deep map[string]bool, deadline t
 	j := newJob(key, roots, deep, deadline, m.opt.Budget, m.opt.Walkers)
 	m.jobs[key] = j
 	go func() {
+		// Close j.done only after finish populates the cache and clears the running
+		// job entry so waiters waking on <-j.done observe KnownBytes and Cached hits.
+		defer close(j.done)
 		j.run(m.gate)
 		m.finish(j)
 	}()
@@ -552,7 +555,7 @@ func Facts(path string) (exists, dir, regular, link, mount bool) {
 
 // Refusal is the protection rules' answer for path (resolved: Resolve) and purpose, read on the real file; and its
 // kind (proto.UsageKind*: file, dir or app; "" when it is not there).
-func (m *Map) Refusal(path, purpose string) (refusal, kind string) {
+func (m *Map) Refusal(path, purpose string) (refusal string, kind proto.StorageUsageKind) {
 	exists, dir, regular, link, mount := Facts(path)
 	f := facts{exists: exists, dir: dir, regular: regular, link: link, mount: mount}
 	switch {

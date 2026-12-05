@@ -44,11 +44,17 @@ func (n *Node) stoppedRefusal(id string) error {
 		map[string]any{"delivered": "none"})
 }
 
-// freshFork says session id is a branch nothing has started yet (fork.go): its first message starts it.
+// freshFork says session id is a branch nothing has started yet (fork.go): its first message starts it. The mark is
+// kept in the session's state too (sessionState.FreshFork), which outlives a node restart (#23004).
 func (n *Node) freshFork(id string) bool {
 	n.mu.Lock()
-	defer n.mu.Unlock()
-	return n.freshForks[id]
+	fresh := n.freshForks[id]
+	n.mu.Unlock()
+	if fresh || n.state == nil {
+		return fresh
+	}
+	st, ok := n.state.get(id)
+	return ok && st.FreshFork
 }
 
 // forkStarted: session id's branch has run, and is an agent like any other from now on.
@@ -56,6 +62,15 @@ func (n *Node) forkStarted(id string) {
 	n.mu.Lock()
 	delete(n.freshForks, id)
 	n.mu.Unlock()
+	if n.state != nil {
+		n.state.update(id, func(v *sessionState) bool {
+			if !v.FreshFork {
+				return false
+			}
+			v.FreshFork = false
+			return true
+		})
+	}
 }
 
 // markStopped makes a stopped agent's row read-only: it can be read and its terminal opened (the shell it left, or
@@ -260,16 +275,27 @@ func (n *Node) closeFinished(ctx context.Context, only string, preview bool) (ma
 				kept = append(kept, t)
 				return
 			}
-			fg, ok := c.h.(host.ForegroundNamer)
 			org, ok2 := c.h.(host.Organizer)
-			if !ok || !ok2 {
+			if !ok2 {
 				t.Why = "this engine cannot close it from here"
 				kept = append(kept, t)
 				return
 			}
 			ref := n.hosts.Ref(c.p.PaneID)
-			names, err := fg.PaneForeground(ctx, ref)
-			if err != nil || len(names) == 0 || !allShells(names) {
+			var idle bool
+			switch h := c.h.(type) {
+			case restingShell:
+				rest, err := h.PaneShellAtRest(ctx, ref)
+				idle = err == nil && rest
+			case host.ForegroundNamer:
+				names, err := h.PaneForeground(ctx, ref)
+				idle = err == nil && len(names) > 0 && allShells(names)
+			default:
+				t.Why = "this engine cannot close it from here"
+				kept = append(kept, t)
+				return
+			}
+			if !idle {
 				t.Why = "something runs in it" // the user is using it
 				kept = append(kept, t)
 				return

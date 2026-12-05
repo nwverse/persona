@@ -85,6 +85,7 @@ type Host interface {
 	NextMeeting(ctx context.Context, now time.Time) *assistantwire.WorkbenchMeeting
 	TodayBody(ctx context.Context) json.RawMessage
 	TasksOverview(ctx context.Context) (cards []*botcard.Card, fallbacks []string)
+	DecisionGroupsCards(ctx context.Context) (cards []*botcard.Card, fallbacks []string)
 	// BoardCard is the waiting list as a card (the core's board_rows.go), drawn as of now; said is the card without its
 	// "updated at" note. FleetReady: the pending cards are read (before it a board would say nothing is waiting).
 	BoardCard(ctx context.Context, now time.Time) (card *botcard.Card, fallback, said string)
@@ -170,6 +171,7 @@ type Host interface {
 	ClarifyInteraction(ctx context.Context, id, question, clientMsgID, action, chatID, messageID string) (bool, error)
 	ClarifyInteractionAt(ctx context.Context, id, question, clientMsgID, action, chatID, messageID string, expected *time.Time) (bool, error)
 	AcceptAction(ctx context.Context, a *botcard.CardAction) (kind, text string)
+	BatchDecisionAction(ctx context.Context, a *botcard.CardAction) *botcard.CardResponse
 	LaterHandled(ctx context.Context, id string) (bool, error)
 	TabName(ctx context.Context, prompt string) string
 	ApplyModel(ctx context.Context, kind string, params map[string]any) error
@@ -235,11 +237,21 @@ type Host interface {
 type Layer struct {
 	h     Host
 	turns *turns
-	done  agentDigest
+	// done is the single background-Agent completion digest window (#19008); tasks is the
+	// per-conversation scheduled-task digest coalescer (Feishu-PR1). Both share keyedCoalescer.
+	done  *keyedCoalescer[agentDigestEntry]
+	tasks *keyedCoalescer[taskDigestEntry]
 }
 
 // New is the layer of one manager's host.
-func New(h Host) *Layer { return &Layer{h: h, turns: newTurns(h)} }
+func New(h Host) *Layer {
+	l := &Layer{h: h, turns: newTurns(h)}
+	l.done = newKeyedCoalescer[agentDigestEntry](digestWindow, digestRenotify, digestMost, agentDigestDriver{l: l})
+	l.tasks = newKeyedCoalescer[taskDigestEntry](digestWindow, digestRenotify, digestMost, taskDigestDriver{l: l})
+	// Same turn replayed (mirror retry/redrive) counts once per task window via turn.Turn.
+	l.tasks.dedupKey = func(e taskDigestEntry) string { return e.turnID }
+	return l
+}
 
 // Status is the bot as the hub has it now: on and paired, its switches.
 func (l *Layer) Status(ctx context.Context) (assistantwire.FeishuStatus, error) {

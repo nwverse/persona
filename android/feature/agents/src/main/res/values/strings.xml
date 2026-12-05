@@ -503,29 +503,12 @@
     <string name="agents_todo_notes_empty">Tap Edit to add details and requirements…</string>
     <string name="agents_todo_auto_reason">Auto-completed because: %1$s</string>
     <!-- Server-computed waiting reason on a to-do's row and detail page (#16170) -->
-    <string name="agents_todo_wait_kind_person_reply">Waiting for reply</string>
-    <string name="agents_todo_wait_kind_merge_review">Waiting for review</string>
-    <string name="agents_todo_wait_kind_pr_merge">Waiting to merge</string>
-    <string name="agents_todo_wait_kind_external_event">Waiting on external event</string>
-    <string name="agents_todo_wait_kind_date">Waiting until date</string>
-    <string name="agents_todo_wait_kind_todo_handoff">Waiting on another to-do</string>
-    <string name="agents_todo_wait_kind_agent">Waiting on another Agent</string>
-    <string name="agents_todo_wait_kind_usage_limit">Usage limit reached</string>
-    <string name="agents_todo_wait_kind_parked">Parked</string>
-    <string name="agents_todo_wait_kind_unknown">Waiting</string>
     <string name="agents_todo_wait_limit_reached">%1$s reached its usage limit</string>
-    <string name="agents_todo_wait_to_merge">Waiting to merge %1$s</string>
-    <string name="agents_todo_wait_on">Waiting on %1$s</string>
     <string name="agents_todo_wait_back_at">Back %1$s</string>
     <string name="agents_todo_wait_wakes_at">Wakes %1$s</string>
     <string name="agents_todo_wait_check_in_at">Check-in due (%1$s)</string>
     <string name="agents_todo_wait_until_at">Until %1$s</string>
     <string name="agents_todo_wait_since_at">Since %1$s</string>
-    <string name="agents_todo_wait_blocker_review_required">Needs review</string>
-    <string name="agents_todo_wait_blocker_changes_requested">Changes requested</string>
-    <string name="agents_todo_wait_blocker_checks_pending">Checks running</string>
-    <string name="agents_todo_wait_blocker_checks_failing">Checks failing</string>
-    <string name="agents_todo_wait_blocker_conflicts">Merge conflicts</string>
     <string name="agents_todo_wait_section_title">Waiting</string>
     <string name="agents_todo_wait_from_step">From step: %1$s</string>
     <string name="agents_todo_wait_waiting_on">Waiting on</string>
@@ -605,6 +588,7 @@
     <string name="agents_menu_sort">Sort: %1$s</string>
     <string name="agents_sort_state">Status first</string>
     <string name="agents_sort_updated">Recently updated</string>
+    <string name="agents_sort_structural">Fixed order</string>
     <string name="agents_empty_search_title">Nothing found for “%1$s”</string>
     <string name="agents_empty_search_hint">Spaces, tabs, and session titles and contents are all searched. Try another word.</string>
     <string name="agents_empty_first_title">Start your first coding session</string>
@@ -638,6 +622,7 @@
     <string name="agents_todos_section_awaiting_review">Delivered · awaiting review</string>
     <string name="agents_todos_section_pr">PR to merge</string>
     <string name="agents_todos_section_other">Other open</string>
+    <string name="agents_todos_section_check">Check and close</string>
     <string name="agents_todos_section_shelved">Shelved</string>
     <string name="agents_todos_filter_button">Filter and sort</string>
     <string name="agents_todos_filter_show">Show</string>
@@ -667,7 +652,8 @@
     </plurals>
     <string name="agents_todo_restore">Restore</string>
     <string name="agents_todo_seen">Got it</string>
-    <string name="agents_todo_seen_moved">Moved to Done</string>
+    <string name="agents_todo_seen_moved">Moved to Check and close</string>
+    <string name="agents_todo_seen_acknowledged">Marked as seen</string>
     <string name="agents_todo_seen_moved_open">Moved to Other open</string>
     <string name="agents_todo_seen_undo">Undo</string>
     <string name="agents_todo_seen_failed">Something went wrong: %1$s</string>
@@ -847,4 +833,20 @@
     <string name="agents_orch_custom_placeholder">Model ID (optional)</string>
     <string name="agents_orch_err_recursive">Planner and Executor cannot use an Orchestrator model.</string>
     <string name="agents_orch_err_model_id">Orchestrator role model ID is invalid.</string>
+    <plurals name="agents_agent_introduced_unread_hidden">
+        <item quantity="one">%d agent-introduced hidden</item>
+        <item quantity="other">%d agent-introduced hidden</item>
+    </plurals>
+    <plurals name="agents_agent_introduced_unread_shown">
+        <item quantity="one">Showing %d agent-introduced</item>
+        <item quantity="other">Showing %d agent-introduced</item>
+    </plurals>
+    <plurals name="agents_agent_introduced_unread_hint">
+        <item quantity="one">%d unread session was started by an Agent.</item>
+        <item quantity="other">%d unread sessions were started by Agents.</item>
+    </plurals>
+    <string name="agents_agent_introduced_unread_show">Show</string>
+    <string name="agents_agent_introduced_unread_hide">Hide</string>
+    <string name="agents_agent_introduced_unread_enable">Quiet in Unread</string>
+    <string name="agents_agent_introduced_unread_dismiss">Dismiss tip</string>
 </resources>

@@ -3,12 +3,10 @@ import assert from 'node:assert/strict';
 import { registerHooks, stripTypeScriptTypes } from 'node:module';
 import { readFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
+import { helperPath as coreHelper } from './support/host-replay.mjs';
+import { testFixture, waitForRequest } from './support/test-resources.mjs';
 
-const coreHelper = process.env.PERSONA_CORE_HOST_REPLAY;
 globalThis.agentWorkspaceCoreSort = (input) => {
-  if (!coreHelper) throw new Error('PERSONA_CORE_HOST_REPLAY is required for the real-core AgentWorkspace tests');
-  if (!coreHelper) throw new Error('PERSONA_CORE_HOST_REPLAY is required for the real-core AgentWorkspace tests');
-  if (!coreHelper) throw new Error('PERSONA_CORE_HOST_REPLAY is required for the real-core AgentWorkspace tests');
   const result = spawnSync(coreHelper, [], {input: (() => {
     const payload = Buffer.from(input);
     const frame = Buffer.alloc(5);
@@ -51,6 +49,7 @@ const { AgentViewCore } = await import('../entry/src/main/ets/models/AgentViews.
 const { hostAgentViews } = await import('./agent-view-core.mjs');
 AgentViewCore.fallback = hostAgentViews;
 const { AgentWorkspace, coreRowId } = await import('../entry/src/main/ets/models/AgentWorkspace.ets');
+const createAgentWorkspace = testFixture(AgentWorkspace, workspace => workspace.hide());
 const { ResourceRow, Wire } = await import('../entry/src/main/ets/models/Wire.ets');
 
 function agent(id, fields = {}) {
@@ -113,7 +112,7 @@ function clientFixture(options = {}) {
 }
 
 async function opened(options = {}) {
-  const fixture = clientFixture(options), workspace = new AgentWorkspace();
+  const fixture = clientFixture(options), workspace = createAgentWorkspace();
   await workspace.open(fixture.client);
   return { ...fixture, workspace };
 }
@@ -205,15 +204,15 @@ test('unprioritized heartbeat cannot reorder working spaces or siblings inside a
 test('the Agents list reads the manager\'s view over the frozen state and cards', async () => {
   const view = (phase, reason, rank, counted) => ({ phase, reason, rank, ...(counted ? { counted } : {}) });
   const sessions = [
-    agent('held', { state: 'needs_you', view: view('working', { kind: 'turn' }, 20) }),
-    agent('asks', { state: 'idle', view: view('done', { kind: 'asks', question: 'Tuesday?' }, 31) }),
-    agent('failed', { state: 'unread', view: view('error', { kind: 'restart_interrupted', resumable: true }, 10) }),
-    agent('dialog', { state: 'working', view: view('needs_you', { kind: 'terminal_dialog' }, 0, true) }),
-    agent('muted', { state: 'needs_you', view: view('needs_you', { kind: 'cards', n: 1 }, 1) }),
+    agent('held', { state: 'needs_you', view: view('working', { kind: 'turn' }, 30) }),
+    agent('asks', { state: 'idle', view: view('done', { kind: 'asks', question: 'Tuesday?' }, 21) }),
+    agent('failed', { state: 'unread', view: view('error', { kind: 'restart_interrupted', resumable: true }, 0) }),
+    agent('dialog', { state: 'working', view: view('needs_you', { kind: 'terminal_dialog' }, 10, true) }),
+    agent('muted', { state: 'needs_you', view: view('needs_you', { kind: 'cards', n: 1 }, 11) }),
   ];
   const { workspace } = await opened({ sessions });
   assert.deepEqual(workspace.groups.map((group) => [group.id, group.rows.map((row) => row.id)]), [
-    ['state/needs', ['dialog', 'muted']], ['state/error', ['failed']], ['state/working', ['held']], ['state/done', ['asks']]
+    ['state/error', ['failed']], ['state/needs', ['dialog', 'muted']], ['state/done', ['asks']], ['state/working', ['held']]
   ]);
   assert.equal(workspace.filterCounts.needsYou, 2);
 });
@@ -245,7 +244,7 @@ test('the phone app and recent groupings read the native filtered inventory, ret
 });
 
 test('phone grouping preference survives temporarily unavailable tasks and the same choice is restored after lookup', async () => {
-  const fixture=clientFixture(), workspace=new AgentWorkspace(undefined,'repo');
+  const fixture=clientFixture(), workspace=createAgentWorkspace(undefined,'repo');
   await workspace.open(fixture.client);
   assert.equal(workspace.groupingMode,'repo');
   assert.deepEqual(workspace.groupingOptions(),['repo','space','state','machine','app','recent']);
@@ -508,7 +507,7 @@ test('a scope change while reading pins prevents the old pairing from writing', 
     return undefined;
   };
   const pending = workspace.togglePin(client.sessions[0]);
-  await entered;
+  await waitForRequest(entered, pending);
   client.profile.manager = 'personal'; state.manager = 'personal'; state.scope = 'hub:personal'; state.generation++;
   release();
   assert.equal(await pending, false);
@@ -533,7 +532,7 @@ test('list filters and selection restore within their manager scope', async () =
 });
 
 test('the first loaded live catalog populates a cold Agents list before membership is frozen',async()=>{
- const {client}=clientFixture({sessions:[]});client.sessionsReady=false;const workspace=new AgentWorkspace();await workspace.open(client,true);assert.equal(workspace.groups.length,0);
+ const {client}=clientFixture({sessions:[]});client.sessionsReady=false;const workspace=createAgentWorkspace();await workspace.open(client,true);assert.equal(workspace.groups.length,0);
  client.sessions=[agent('first')];client.sessionsReady=true;workspace.update(client,true);assert.deepEqual(workspace.groups.flatMap(g=>g.rows.map(r=>r.id)),['first']);
  client.sessions=[agent('later'),agent('first',{state:'needs_you'})];workspace.update(client,true);assert.deepEqual(workspace.groups.flatMap(g=>g.rows.map(r=>r.id)),['first']);
 });
@@ -548,7 +547,7 @@ test('manager-qualified machine filters keep same-Hub same-ID owners independent
   const first = agent('shared-id', {manager: 'alpha'}), second = agent('shared-id', {manager: 'beta'});
   first.group = 'hub-a'; second.group = 'hub-a';
   a.client.directorySessions = [first, second];
-  const w = new AgentWorkspace(); await w.open(a.client);
+  const w = createAgentWorkspace(); await w.open(a.client);
   w.setGroupingMode('machine');
   assert.deepEqual(w.groups.map((group) => group.id).sort(), ['machine/hub-a|alpha|m1', 'machine/hub-a|beta|m1']);
   assert.equal(w.groups.every((group) => group.rows.length === 1), true);
@@ -565,7 +564,7 @@ test('per-Hub pins and allowed exceptions cannot affect another Hub with the sam
   first.group = 'hub-a'; second.group = 'hub-b';
   a.client.directoryReady = true; a.client.directorySessions = [first, second];
   a.client.directoryOwners = () => [a.client, b.client]; a.client.directoryOwnerFor = (row) => row.group === 'hub-b' ? b.client : a.client;
-  const w = new AgentWorkspace(); await w.open(a.client);
+  const w = createAgentWorkspace(); await w.open(a.client);
   assert.equal(w.isPinned(first), true); assert.equal(w.isPinned(second), false);
   assert.equal(w.isMuted(first), true); assert.equal(w.isMuted(second), false);
   assert.equal(w.groups.find((group) => group.id === 'pinned').rows[0].group, 'hub-a');
@@ -584,7 +583,7 @@ test('same-Hub manager preferences and held state remain isolated', async () => 
   first.group = 'hub'; second.group = 'hub';
   a.client.directoryReady = true; a.client.directorySessions = [first, second];
   a.client.directoryOwners = () => [a.client, b.client]; a.client.directoryOwnerFor = (row) => row.manager === 'beta' ? b.client : a.client;
-  const w = new AgentWorkspace(); await w.open(a.client);
+  const w = createAgentWorkspace(); await w.open(a.client);
   assert.equal(w.groups.find((group) => group.id === 'pinned').rows[0].manager, 'alpha');
   assert.equal(w.groups.find((group) => group.id === 'pinned').rows.length, 1);
   w.selectRow(first);
@@ -622,14 +621,14 @@ function switchedHubs() {
 
 test('All Hubs retains a deliberately chosen foreign machine across reloads and identical machine IDs', async () => {
   const {home, work} = switchedHubs();
-  const workspace = new AgentWorkspace();
+  const workspace = createAgentWorkspace();
   await workspace.open(home.client);
   assert.deepEqual(workspace.visibleRows().map((row) => row.group).sort(), ['home', 'work']);
   const selected = workspace.machineIdentity(work.client.machines[0]);
   await workspace.setMachineFilter(selected,'Notebook');
   assert.deepEqual(workspace.visibleRows().map((row) => row.group), ['work']);
   await new Promise((resolve) => setTimeout(resolve, 240));
-  const restored = new AgentWorkspace();
+  const restored = createAgentWorkspace();
   await restored.open(home.client);
   assert.equal(restored.machineFilterName,'Notebook');
   restored.rememberMachineName(workspace.machineIdentity(home.client.machines[0]), 'Different computer');
@@ -641,7 +640,7 @@ test('All Hubs retains a deliberately chosen foreign machine across reloads and 
 
 test('one-Hub mode follows the current pairing at first appearance, external switch and cold start', async () => {
   const {home, work} = switchedHubs();
-  const workspace = new AgentWorkspace();
+  const workspace = createAgentWorkspace();
   await workspace.open(home.client);
   const oldMachine = workspace.machineIdentity(home.client.machines[0]);
   await workspace.setMachineFilter(oldMachine);
@@ -654,7 +653,7 @@ test('one-Hub mode follows the current pairing at first appearance, external swi
   assert.equal(workspace.currentHubOnly, true);
   assert.equal(workspace.machineFilter, '');
   assert.deepEqual(workspace.visibleRows().map((row) => row.group), ['work']);
-  const restored = new AgentWorkspace();
+  const restored = createAgentWorkspace();
   await restored.open(work.client);
   assert.equal(restored.currentHubOnly, true);
   assert.equal(restored.machineFilter, '');
@@ -665,7 +664,7 @@ test('one-Hub mode follows the current pairing at first appearance, external swi
 
 test('narrowing a live archive invalidates foreign rows and ignores its older in-flight response', async () => {
   const {home, work} = switchedHubs();
-  const workspace = new AgentWorkspace();
+  const workspace = createAgentWorkspace();
   await workspace.open(home.client);
   home.state.history = [JSON.parse(agent('home-archived').raw)];
   let release, started;
@@ -685,7 +684,7 @@ test('narrowing a live archive invalidates foreign rows and ignores its older in
 
 test('All Hubs archives target the selected owner even when its computer has left the live inventory', async () => {
   const {home, work} = switchedHubs();
-  const workspace = new AgentWorkspace();
+  const workspace = createAgentWorkspace();
   work.state.history = [JSON.parse(agent('old-work', {machine_id:'retired'}).raw)];
   work.client.machines = [];
   await workspace.open(home.client);
@@ -773,7 +772,7 @@ test('forgetting a Hub refolds frozen groups without resurrecting rows', async (
   first.group = 'hub-a'; second.group = 'hub-b';
   a.client.directoryReady = true; a.client.directorySessions = [first, second];
   a.client.directoryOwners = () => [a.client, b.client]; a.client.directoryOwnerFor = (row) => row.group === 'hub-b' ? b.client : a.client;
-  const w = new AgentWorkspace(); await w.open(a.client, true);
+  const w = createAgentWorkspace(); await w.open(a.client, true);
   w.toggleFold('state/working');
   w.toggleFold('state/working');
   w.forgetHub('hub-b');
@@ -785,7 +784,7 @@ test('forgetting a Hub refolds frozen groups without resurrecting rows', async (
 test('archived sessions get a registry entry for machine grouping', async () => {
   const a = clientFixture({history: [agent('archived', {archived: true, state: 'working', machine_id: 'retired'})]});
   a.client.features = ['agent_session_archives'];
-  const w = new AgentWorkspace(); await w.open(a.client);
+  const w = createAgentWorkspace(); await w.open(a.client);
   await w.setHistory(true);
   w.setGroupingMode('machine');
   assert.ok(w.groups.some((group) => group.id.includes('retired')));
@@ -796,8 +795,8 @@ test('the whole group header announces the section, count and next fold action; 
   const source = readFileSync(new URL('../entry/src/main/ets/components/AgentListPage.ets', import.meta.url), 'utf8');
   const header=source.slice(source.indexOf('  @Builder groupHeader('),source.indexOf('  private rowStatus('));
   assert.match(source,/return tr\(STATE_LABELS\[group\.id\] \|\| ''\) \|\| group\.machineName/);
-  assert.match(header,/Button\(\{ type: ButtonType.Normal \}\)[\s\S]*Text\(this\.groupTitle\(binding\.value\)\)[\s\S]*String\(binding\.value\.totalRowCount\)/);
-  assert.match(header,/accessibilityText\(this\.groupTitle\(binding\.value\)[\s\S]*binding\.value\.totalRowCount[\s\S]*tr\(binding\.value\.folded \? 'agent_expand' : 'agent_collapse'\)/);
+  assert.match(header,/Button\(\{ type: ButtonType.Normal \}\)[\s\S]*Text\(this\.groupTitle\(binding\.value\)\)[\s\S]*String\(this\.groupHeaderCount\(binding\.value\)\)/);
+  assert.match(header,/accessibilityText\(this\.groupTitle\(binding\.value\)[\s\S]*groupHeaderCount\(binding\.value\)[\s\S]*tr\(binding\.value\.folded \? 'agent_expand' : 'agent_collapse'\)/);
   assert.match(header,/\.onClick\(\(\) => this\.toggleGroup\(binding\.value\.id\)\)\.id\('agents\.group\.toggle.'/);
   assert.match(source,/String\(binding\.value\.totalRowCount\s*-\s*binding\.value\.rows\.length\)\s*\+\s*' '\s*\+\s*tr\('agent_group_more_idle'\)/);
   assert.ok(source.includes('this.toggleIdle(binding.value.id)'));
@@ -808,7 +807,7 @@ test('merged rows with identical runtime ids isolate pin, mute and mutation owne
  const first=agent('same'),second=agent('same');first.group='hub-a';second.group='hub-b';a.client.sessions=[first];b.client.sessions=[second];
  a.client.directoryReady=true;a.client.directorySessions=[first,second];a.client.directoryOwners=()=>[a.client,b.client];a.client.directoryOwnerFor=row=>row.group==='hub-b'?b.client:a.client;
  a.client.groupName=row=>row.group==='hub-b'?'Second Hub':'First Hub';
- const w=new AgentWorkspace();await w.open(a.client);assert.equal(w.visibleRows().length,2);
+ const w=createAgentWorkspace();await w.open(a.client);assert.equal(w.visibleRows().length,2);
  b.state.calls=[];a.state.calls=[];assert.equal(await w.togglePin(second),true);
  assert.equal(b.state.calls.some(c=>c.method==='PUT'&&c.path==='/api/v1/pins'),true);assert.equal(a.state.calls.length,0);
  assert.equal(w.isPinned(second),true);assert.equal(w.isPinned(first),false);
@@ -817,14 +816,14 @@ test('merged rows with identical runtime ids isolate pin, mute and mutation owne
  assert.ok(w.rowMetadata(second)[0].includes('Second Hub'));
 });
 test('a mutation journal admission is revoked when its captured Hub goes away',async()=>{
- const f=clientFixture(),w=new AgentWorkspace();await w.open(f.client);let dispatched=0;
+ const f=clientFixture(),w=createAgentWorkspace();await w.open(f.client);let dispatched=0;
  f.repo.call=async(path,method,body,op,admit)=>{f.state.generation++;if(admit&&!admit())throw Error('request_updated');dispatched++;return{};};
  assert.equal(await w.rename(f.client.sessions[0],'changed',''),false);assert.equal(dispatched,0);
 });
 
 test('a background directory load cannot bypass established reading membership',async()=>{const first=agent('frozen-a'),second=agent('frozen-b'),{workspace,client}=await opened({sessions:[first,second]});workspace.setReadingDetail(true);client.directoryReady=true;client.directoryLoading=true;workspace.toggleFold('state/idle');client.directorySessions=[agent('new-member'),agent('frozen-a',{state:'idle'}),second];workspace.update(client,true);assert.deepEqual(workspace.visibleRows().map(row=>row.id),['frozen-a','frozen-b']);assert.equal(workspace.visibleRows()[0].state,'idle');});
-test('forgetting a foreign Hub removes frozen rows, history, selection and action authority',async()=>{const a=clientFixture(),b=clientFixture();a.client.profile.id='hub-a';b.client.profile.id='hub-b';b.state.scope='hub-b:work';const first=agent('same'),second=agent('same');first.group='hub-a';second.group='hub-b';a.client.directoryReady=true;a.client.directorySessions=[first,second];a.client.directoryOwners=()=>[a.client,b.client];a.client.directoryOwnerFor=row=>row.group==='hub-b'?b.client:a.client;const w=new AgentWorkspace();await w.open(a.client,true);w.selectExternal(second);w.historyRows=[second];const ticket=w.actionTicket(second);assert.equal(ticket(),true);w.forgetHub('hub-b');assert.deepEqual(w.visibleRows().map(row=>row.group),['hub-a']);assert.equal(w.selectedKey,'');assert.equal(w.historyRows.length,0);assert.equal(ticket(),false);});
-test('an archive-only foreign owner is included and its open confirmation cannot survive reconnect',async()=>{const a=clientFixture(),b=clientFixture({history:[agent('archived',{archived:true,state:'offline'})]});a.client.profile.id='hub-a';b.client.profile.id='hub-b';b.state.scope='hub-b:work';b.client.features=['agent_session_archives'];b.client.sessions=[];a.client.directoryOwners=()=>[a.client,b.client];a.client.directoryOwnerFor=row=>row.group==='hub-b'?b.client:a.client;const w=new AgentWorkspace();await w.open(a.client);assert.equal(w.historySupported(),true);await w.setHistory(true);assert.ok(b.state.calls.some(call=>call.path.startsWith('/api/v1/sessions/archived')));w.toggleFold('state/idle');assert.equal(w.visibleRows().length,1,'the archived offline Agent remains readable history');await w.setHistory(false);const row=a.client.sessions[0],ticket=w.actionTicket(row);assert.equal(ticket(),true);a.state.generation++;assert.equal(ticket(),false);});
+test('forgetting a foreign Hub removes frozen rows, history, selection and action authority',async()=>{const a=clientFixture(),b=clientFixture();a.client.profile.id='hub-a';b.client.profile.id='hub-b';b.state.scope='hub-b:work';const first=agent('same'),second=agent('same');first.group='hub-a';second.group='hub-b';a.client.directoryReady=true;a.client.directorySessions=[first,second];a.client.directoryOwners=()=>[a.client,b.client];a.client.directoryOwnerFor=row=>row.group==='hub-b'?b.client:a.client;const w=createAgentWorkspace();await w.open(a.client,true);w.selectExternal(second);w.historyRows=[second];const ticket=w.actionTicket(second);assert.equal(ticket(),true);w.forgetHub('hub-b');assert.deepEqual(w.visibleRows().map(row=>row.group),['hub-a']);assert.equal(w.selectedKey,'');assert.equal(w.historyRows.length,0);assert.equal(ticket(),false);});
+test('an archive-only foreign owner is included and its open confirmation cannot survive reconnect',async()=>{const a=clientFixture(),b=clientFixture({history:[agent('archived',{archived:true,state:'offline'})]});a.client.profile.id='hub-a';b.client.profile.id='hub-b';b.state.scope='hub-b:work';b.client.features=['agent_session_archives'];b.client.sessions=[];a.client.directoryOwners=()=>[a.client,b.client];a.client.directoryOwnerFor=row=>row.group==='hub-b'?b.client:a.client;const w=createAgentWorkspace();await w.open(a.client);assert.equal(w.historySupported(),true);await w.setHistory(true);assert.ok(b.state.calls.some(call=>call.path.startsWith('/api/v1/sessions/archived')));w.toggleFold('state/idle');assert.equal(w.visibleRows().length,1,'the archived offline Agent remains readable history');await w.setHistory(false);const row=a.client.sessions[0],ticket=w.actionTicket(row);assert.equal(ticket(),true);a.state.generation++;assert.equal(ticket(),false);});
 
 const nativePageSource=readFileSync(new URL('../entry/src/main/ets/components/AgentListPage.ets',import.meta.url),'utf8');
 function nativePageMethod(name){const start=nativePageSource.search(new RegExp('^  private (?:async )?'+name+'\\(','m'));assert.ok(start>=0);const body=nativePageSource.indexOf('{',start);let depth=1,quote='',escape=false,at=body+1;for(;at<nativePageSource.length&&depth;at++){const c=nativePageSource[at];if(quote){if(escape)escape=false;else if(c==='\\')escape=true;else if(c===quote)quote='';}else if(c==='"'||c==="'"||c==='`')quote=c;else if(c==='{')depth++;else if(c==='}')depth--;}return nativePageSource.slice(start,at);}
@@ -832,18 +831,18 @@ const AgentNativeActions=new Function('tr','Wire','return '+stripTypeScriptTypes
 test('native rename, close and delete retain the owner generation captured when the editor or confirmation opened',async()=>{
  for(const action of ['rename','close','delete']){
   const a=clientFixture(),b=clientFixture();a.client.profile.id='hub-a';b.client.profile.id='hub-b';b.state.scope='hub-b:work';const row=agent('foreign',{state:'offline',status:'offline'});row.group='hub-b';a.client.directoryReady=true;a.client.directorySessions=[row];a.client.directoryOwners=()=>[a.client,b.client];a.client.directoryOwnerFor=()=>b.client;
-  const workspace=new AgentWorkspace();await workspace.open(a.client);b.state.calls=[];const page=new AgentNativeActions();page.workspace=workspace;page.model=a.client;page.active=true;let dialog;page.getUIContext=()=>({showAlertDialog:value=>dialog=value});
+  const workspace=createAgentWorkspace();await workspace.open(a.client);b.state.calls=[];const page=new AgentNativeActions();page.workspace=workspace;page.model=a.client;page.active=true;let dialog;page.getUIContext=()=>({showAlertDialog:value=>dialog=value});
   if(action==='rename'){page.openRename(row);page.renameTitle='Changed';b.state.generation++;await page.saveRename();assert.equal(page.editorOpen,false);}
   else{page[action==='close'?'confirmClose':'confirmDelete'](row);b.state.generation++;dialog.secondaryButton.action();await new Promise(resolve=>setImmediate(resolve));}
   assert.equal(b.state.calls.some(call=>call.method!=='GET'),false);
  }
 });
 
-test('forget cancels an aggregate history pass even after that Hub rows were collected',async()=>{const a=clientFixture(),b=clientFixture({history:[agent('b-history')]}),c=clientFixture();a.client.profile.id='hub-a';b.client.profile.id='hub-b';c.client.profile.id='hub-c';b.state.scope='hub-b:work';c.state.scope='hub-c:work';b.client.features=c.client.features=['agent_session_archives'];a.client.directoryOwners=()=>[a.client,b.client,c.client];a.client.directoryOwnerFor=row=>row.group==='hub-b'?b.client:row.group==='hub-c'?c.client:a.client;let release,started;const gate=new Promise(r=>release=r),entered=new Promise(r=>started=r);c.state.request=async call=>{if(call.path.startsWith('/api/v1/sessions/archived')){started();return gate;}};const w=new AgentWorkspace();await w.open(a.client);const history=w.setHistory(true);await entered;w.forgetHub('hub-b');release({sessions:[agent('c-history').data()]});await history;assert.equal(w.loading,false);assert.equal(w.historyRows.some(row=>row.group==='hub-b'),false);assert.equal(w.visibleRows().some(row=>row.group==='hub-b'),false);});
-test('turning history off invalidates its pending response before restoring the live list',async()=>{const f=clientFixture();f.client.features=['agent_session_archives'];let release,started;const gate=new Promise(r=>release=r),entered=new Promise(r=>started=r);f.state.request=async call=>{if(call.path.startsWith('/api/v1/sessions/archived')){started();return gate;}};const w=new AgentWorkspace();await w.open(f.client);const old=w.setHistory(true);await entered;await w.setHistory(false);release({sessions:[agent('stale-archive').data()]});await old;assert.equal(w.history,false);assert.deepEqual(w.visibleRows().map(row=>row.id),['s1']);assert.equal(w.loading,false);});
+test('forget cancels an aggregate history pass even after that Hub rows were collected',async()=>{const a=clientFixture(),b=clientFixture({history:[agent('b-history')]}),c=clientFixture();a.client.profile.id='hub-a';b.client.profile.id='hub-b';c.client.profile.id='hub-c';b.state.scope='hub-b:work';c.state.scope='hub-c:work';b.client.features=c.client.features=['agent_session_archives'];a.client.directoryOwners=()=>[a.client,b.client,c.client];a.client.directoryOwnerFor=row=>row.group==='hub-b'?b.client:row.group==='hub-c'?c.client:a.client;let release,started;const gate=new Promise(r=>release=r),entered=new Promise(r=>started=r);c.state.request=async call=>{if(call.path.startsWith('/api/v1/sessions/archived')){started();return gate;}};const w=createAgentWorkspace();await w.open(a.client);const history=w.setHistory(true);await waitForRequest(entered, history);w.forgetHub('hub-b');release({sessions:[agent('c-history').data()]});await history;assert.equal(w.loading,false);assert.equal(w.historyRows.some(row=>row.group==='hub-b'),false);assert.equal(w.visibleRows().some(row=>row.group==='hub-b'),false);});
+test('turning history off invalidates its pending response before restoring the live list',async()=>{const f=clientFixture();f.client.features=['agent_session_archives'];let release,started;const gate=new Promise(r=>release=r),entered=new Promise(r=>started=r);f.state.request=async call=>{if(call.path.startsWith('/api/v1/sessions/archived')){started();return gate;}};const w=createAgentWorkspace();await w.open(f.client);const old=w.setHistory(true);await waitForRequest(entered, old);await w.setHistory(false);release({sessions:[agent('stale-archive').data()]});await old;assert.equal(w.history,false);assert.deepEqual(w.visibleRows().map(row=>row.id),['s1']);assert.equal(w.loading,false);});
 
 test('detail activation while opening cannot freeze an empty list before its saved view loads', async () => {
-  const { client } = clientFixture(), workspace = new AgentWorkspace();
+  const { client } = clientFixture(), workspace = createAgentWorkspace();
   const opening = workspace.open(client, true);
   workspace.setReadingDetail(true);
   await opening;
@@ -861,18 +860,36 @@ test('leaving a retained list revokes an in-flight pin while keeping grouping pr
  const {workspace,client,state}=await opened();workspace.setGroupingMode('machine');
  let release,entered;const ready=new Promise(r=>entered=r),gate=new Promise(r=>release=r);
  state.request=async call=>{if(call.path==='/api/v1/pins' && call.method==='GET'){entered();await gate;return {spaces:[],sessions:[]};}};
- const pending=workspace.togglePin(client.sessions[0]);await ready;workspace.revokeRowActions();release();
+ const pending=workspace.togglePin(client.sessions[0]);await waitForRequest(ready, pending);workspace.revokeRowActions();release();
  assert.equal(await pending,false);assert.equal(state.calls.some(c=>c.method==='PUT'),false);assert.equal(workspace.groupingMode,'machine');assert.equal(workspace.isBoundTo(client),true);
 });
 
 
-test('a retired pin completion cannot release the busy lock of a new list operation', async () => {
- const {workspace,client,state}=await opened({sessions:[agent('s1'),agent('s2')]});
- const releases=[],arrivals=[];state.request=async call=>{if(call.path==='/api/v1/pins'&&call.method==='GET'){const n=arrivals.length;let release;const gate=new Promise(r=>release=r);releases.push(release);arrivals.push(n);await gate;return {spaces:[],sessions:[]};}};
- const old=workspace.togglePin(client.sessions[0]);while(arrivals.length<1)await new Promise(r=>setImmediate(r));
- workspace.revokeRowActions();const fresh=workspace.togglePin(client.sessions[1]);while(arrivals.length<2)await new Promise(r=>setImmediate(r));
- releases[0]();assert.equal(await old,false);assert.equal(workspace.busy,true,'old finally must not release new operation');
- releases[1]();assert.equal(await fresh,true);assert.equal(workspace.busy,false);assert.equal(state.calls.filter(c=>c.method==='PUT').length,1);
+test('a retired pin completion cannot release the busy lock of a new list operation', async t => {
+  const { workspace, client, state } = await opened({sessions: [agent('s1'), agent('s2')]});
+  const requests = [0, 1].map(() => ({ started: Promise.withResolvers(), release: Promise.withResolvers() }));
+  t.after(() => { for (const request of requests) request.release.resolve(); });
+  let reads = 0;
+  state.request = async call => {
+    if (call.path === '/api/v1/pins' && call.method === 'GET') {
+      const request = requests[reads++];
+      request.started.resolve();
+      await request.release.promise;
+      return { spaces: [], sessions: [] };
+    }
+  };
+  const old = workspace.togglePin(client.sessions[0]);
+  await waitForRequest(requests[0].started.promise, old);
+  workspace.revokeRowActions();
+  const fresh = workspace.togglePin(client.sessions[1]);
+  await waitForRequest(requests[1].started.promise, fresh);
+  requests[0].release.resolve();
+  assert.equal(await old, false);
+  assert.equal(workspace.busy, true, 'old finally must not release new operation');
+  requests[1].release.resolve();
+  assert.equal(await fresh, true);
+  assert.equal(workspace.busy, false);
+  assert.equal(state.calls.filter(call => call.method === 'PUT').length, 1);
 });
 
 test('machine idle rows expand, survive a directory update, and collapse again', async () => {
@@ -924,7 +941,7 @@ test('a Projects query uses the same real Hub and machine source inventory witho
   const other=input('one','outside','w:p3','other'), native=input('one','orca','orca:p1','weather');
   const masked=input('two','else','w:p2','weather');
   const {client}=clientFixture();client.directoryMachines=[];
-  const workspace=new AgentWorkspace(undefined,'repo');
+  const workspace=createAgentWorkspace(undefined,'repo');
   workspace.search='other tab';workspace.quickFilter='unread';workspace.machineFilter='unrelated';
   const inventory=[one,two,other,native,masked], filter=JSON.stringify(['one','work',one.machine]);
   const query=(quick,machineFilter='')=>workspace.repositoryQuery(client,inventory,'weather',quick,machineFilter);
@@ -956,9 +973,9 @@ test('project grouping changes the native result groups and keeps its machine, q
   const own=clientFixture({sessions:[chosen],machines:[machine('m1'),machine('m2')]}), peer=clientFixture({sessions:[foreign]});
   own.client.profile.id='one';peer.client.profile.id='two';own.client.directoryOwners=()=>[own.client,peer.client];
   own.client.directoryOwnerFor=row=>row.group==='two'?peer.client:own.client;
-  const standalone=new AgentWorkspace(undefined,'repo');await standalone.open(own.client);
+  const standalone=createAgentWorkspace(undefined,'repo');await standalone.open(own.client);
   standalone.setSearch('other tab');standalone.setQuickFilter('unread');await standalone.setMachineFilter('m2');
-  const projected=new AgentWorkspace(undefined,'repo',false);await projected.open(own.client);
+  const projected=createAgentWorkspace(undefined,'repo',false);await projected.open(own.client);
   const machineKey=JSON.stringify(['one','work','m1']);
   const {AgentDecisionQueue}=await import('../entry/src/main/ets/models/AgentDecisionQueue.ets');
   const page=Object.assign(new Page(),{model:own.client,groupedSearchRows:()=>{},spaceDecisions:new AgentDecisionQueue(),searchMode:true,quick:'working',
@@ -1009,7 +1026,7 @@ test('a Projects search uses one decision snapshot for its query count, grouped 
   root.directoryOwners=()=>[root,peer.client];
   root.directoryOwnerFor=row=>row.group==='peer'?peer.client:row.group==='primary'?root:undefined;
   const sessions=[...root.sessions,...peer.client.sessions];
-  const queue=new AgentDecisionQueue(),workspace=new AgentWorkspace(undefined,'repo',false),scheduled=[];
+  const queue=new AgentDecisionQueue(),workspace=createAgentWorkspace(undefined,'repo',false),scheduled=[];
   const Page=projectSearchMethods(['refreshSpaceDecisions','syncSearchGroups'],fn=>{scheduled.push(fn);return -1;});
   const page=Object.assign(new Page(),{page:'projects',model:root,searchMode:true,groupedSearchRows:()=>{},quick:'needsYou',
     catalog:{browser:{query:'',machine:'',searchGrouping:'state'}},spaceDecisions:queue,searchGroups:workspace,directorySearchRows:sessions});
@@ -1437,4 +1454,27 @@ test('the quick filter chips leave out a muted row that is unread or working, as
   }
   workspace.setSearch('Agent first');
   assert.equal(workspace.counts.unread, 1);
+});
+
+test('Collapse all and Expand all fold the To-do and Direction sections and stay off in Recently Used', async () => {
+  const { workspace } = await opened({ sessions: [agent('w1'), agent('i1', { state: 'idle', status: 'idle' })], machines: [machine('m1')] });
+  workspace.supportsTodos = true;
+  workspace.setGroupingMode('recent');
+  assert.equal(workspace.groupingMode, 'recent');
+  assert.deepEqual([workspace.canFoldAll(true), workspace.canFoldAll(false)], [false, false], 'nothing in Recently Used folds');
+
+  workspace.setGroupingMode('todo');
+  assert.equal(workspace.groupingMode, 'todo');
+  const sections = [{ key: 'todo/a', folded: false }, { key: 'todo/b', folded: true }];
+  assert.deepEqual([workspace.canFoldAll(true, sections), workspace.canFoldAll(false, sections)], [true, true]);
+  workspace.foldAll(true, sections);
+  assert.deepEqual(sections.map((section) => workspace.groupingFolded(section.key, section.folded)), [true, true]);
+  assert.equal(workspace.canFoldAll(true, sections), false, 'everything is folded');
+  workspace.foldAll(false, sections);
+  assert.deepEqual(sections.map((section) => workspace.groupingFolded(section.key, section.folded)), [false, false],
+    'Expand all opens a section folded by default too');
+  assert.equal(workspace.canFoldAll(false, sections), false);
+  assert.equal(workspace.folded.filter((entry) => entry.includes('todo/')).length, 2, 'one entry per section');
+  workspace.setSearch('w');
+  assert.equal(workspace.canFoldAll(true, sections), false, 'not during search');
 });

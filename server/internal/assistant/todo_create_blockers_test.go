@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_todo
+
 package assistant
 
 import (
@@ -21,7 +23,6 @@ func TestTodoCreateBlockerBindingsPostgres(t *testing.T) {
 	}
 	t.Cleanup(st.Close)
 	s, _ := newQuietServiceTimed(t, st, heldSuperviseTimings())
-	setBlockersTodosV2Flag(t, s, true, false)
 	root := createRequestAndPiece(t, s, "", "Release", "", "", nil)
 	prereq := createRequestAndPiece(t, s, "", "Build", "", root.ID, nil)
 	const title, pr = "Ship", "https://github.com/example/app/pull/100"

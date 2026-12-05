@@ -4,6 +4,7 @@ package hub
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
 	"log"
@@ -50,11 +51,12 @@ type Hub struct {
 	// tests: replaces os.Hostname
 	hostname func() (string, error)
 
-	cfg      *Config
-	version  string
-	build    update.Build    // channel, build number, where updates come from (docs/operations/hub-update.md)
-	upd      *updater        // updating itself to the publisher's release (selfupdate.go)
-	recovery recoveryService // read-only whole-install Recovery inventory (recovery_routes.go)
+	cfg        *Config
+	readOnlyMu sync.RWMutex // leaf lock guarding runtime toggles of cfg.Security.AllowReadOnlySessions
+	version    string
+	build      update.Build    // channel, build number, where updates come from (docs/operations/hub-update.md)
+	upd        *updater        // updating itself to the publisher's release (selfupdate.go)
+	recovery   recoveryService // read-only whole-install Recovery inventory (recovery_routes.go)
 	// quiesce and assistantProc pause the hub's own writers for a Web
 	// development snapshot (quiesce.go).
 	quiesce       writeQuiescer
@@ -94,8 +96,9 @@ type Hub struct {
 	terms terminals  // the terminal tab's live streams (terminal.go)
 	fulls fullRelays // the web's full herdr views (herdrclient.go)
 
-	devices devicesState // the manager's machines as it reports them (devices_link.go)
-	trust   machineTrust // the computers waiting to be confirmed (machine_trust.go)
+	devices      devicesState     // the manager's machines as it reports them (devices_link.go)
+	backfillGate readPriorityGate // yields bulk history backfills to foreground reads/watches (read_priority.go)
+	trust        machineTrust     // the computers waiting to be confirmed (machine_trust.go)
 	// machineAdd: one computer is added for a pairing code at a time (machines_add.go), so two get different ids.
 	machineAdd sync.Mutex
 	// linkSwitch: the switches of ssh computers to Persona Link under way (link_switch.go).
@@ -194,13 +197,14 @@ type Hub struct {
 
 	deletedConversationContent map[[2]string]bool // Manager/conversation transport tombstones; guarded by mu.
 
-	secret       secretState  // secretkey.go
-	devtok       devTokens    // device token lookups (devicetokens.go)
-	readonlyMu   sync.Mutex   // serializes active-cap checks on read-only session issuance (readonly_sessions.go)
-	shareIngress shareIngress // anonymous admission limits; no sharing business state
-	public       publicState  // TLS identity, listener and advertised addresses (public.go)
-	sends        sendLog      // messages being / just sent, by client_msg_id (send.go)
-	fresh        freshStarts  // agents started for a todo without a prompt, until their first message (assistant_todos.go)
+	secret       secretState   // secretkey.go
+	devtok       devTokens     // device token lookups (devicetokens.go)
+	readonlyMu   sync.Mutex    // serializes active-cap checks on read-only session issuance (readonly_sessions.go)
+	viewLinks    viewLinkStore // short-lived read-only view link tokens (view_links.go)
+	shareIngress shareIngress  // anonymous admission limits; no sharing business state
+	public       publicState   // TLS identity, listener and advertised addresses (public.go)
+	sends        sendLog       // messages being / just sent, by client_msg_id (send.go)
+	fresh        freshStarts   // agents started for a todo without a prompt, until their first message (assistant_todos.go)
 	// ext is what the hub keeps of the extensions, connectors and bots, the manager's (extensions_link.go).
 	ext   extLink
 	admin adminState // the admin UI (admin.go, docs/operations/admin.md)
@@ -284,30 +288,39 @@ func Run(ctx context.Context, b update.Build) error {
 	claimInherited() // before anything can start a process: runHub starts the manager before it listens (listen.go)
 	logger := log.New(os.Stderr, "", log.LstdFlags)
 	// An update that keeps failing goes back before anything else can fail, the config included (selfupdate.go).
-	updating, err := newUpdater(&Hub{build: b, version: b.Version, logger: logger}).boot()
+	boot := newUpdater(&Hub{build: b, version: b.Version, logger: logger})
+	updating, err := boot.boot()
 	if err != nil {
 		return fmt.Errorf("update recovery: %w", err)
 	}
-	cfg, err := LoadConfig()
+	cfg, err := boot.loadStartupConfig()
 	if err != nil {
+		if boot.controlledBoot != nil {
+			return boot.failedControlledStart(*boot.controlledBoot, err)
+		}
 		return err
 	}
-	return runConfigured(ctx, b, cfg, updating, nil)
+	err = runConfigured(ctx, b, cfg, updating, nil, boot.controlledBoot)
+	if err != nil && boot.controlledBoot != nil {
+		return boot.failedControlledStart(*boot.controlledBoot, err)
+	}
+	return err
 }
 
 // runConfigured runs the hub until ctx ends; updating: an update is under way, this process confirms it. slot: the
 // edge started it (nil: it listens itself).
-func runConfigured(ctx context.Context, b update.Build, cfg *Config, updating bool, slot *hubedge.Slot) error {
+func runConfigured(ctx context.Context, b update.Build, cfg *Config, updating bool, slot *hubedge.Slot, controlled *update.Pending) error {
 	budget := newShutdownBudget(cfg)
 	defer budget.close()
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	return budget.run(ctx, func() error { return runHub(ctx, b, cfg, budget, updating, slot) })
+	return budget.run(ctx, func() error { return runHub(ctx, b, cfg, budget, updating, slot, controlled) })
 }
 
-func runHub(ctx context.Context, b update.Build, cfg *Config, budget *shutdownBudget, updating bool, slot *hubedge.Slot) error {
+func runHub(ctx context.Context, b update.Build, cfg *Config, budget *shutdownBudget, updating bool, slot *hubedge.Slot, controlled *update.Pending) (runErr error) {
 	// The stop asked for (stop) begins with beginStop, before anything sees its context end (restart.go).
-	stop := ctx
+	stop, requestStop := context.WithCancel(ctx)
+	defer requestStop()
 	ctx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	defer cancel()
 
@@ -326,13 +339,31 @@ func runHub(ctx context.Context, b update.Build, cfg *Config, budget *shutdownBu
 		return err // before anything starts that could reach past the private network
 	}
 	h.upd = newUpdater(h)
+	h.upd.controlledBoot = controlled
+	h.upd.requestCutoverStop = requestStop
 	h.upd.confirmed = !updating // an update under way is confirmed by this process (its watchdog waits for that)
 	h.upd.logSource()
-	database, err := db.Open(ctx, cfg.DatabaseURL, db.HubSet)
+	var replayCutover func()
+	if controlled != nil {
+		var err error
+		replayCutover, err = h.upd.executeControlled(stop, *controlled)
+		if err != nil {
+			return err
+		}
+	}
+	database, err := db.Open(ctx, cfg.DatabaseURL, db.HubSet, db.WithMigrationCompatibility(db.CurrentCompatibility(db.HubMigrationTrack())))
 	if err != nil {
 		return err
 	}
-	defer h.closeDatabaseAfterWorkers(cancel, database.CloseContext)
+	defer func() {
+		stopped := h.closeDatabaseAfterWorkers(cancel, database.CloseContext)
+		if p := h.upd.cutoverShutdown.Load(); p != nil {
+			if !h.stopping.Load() {
+				stopped = errors.Join(stopped, errors.New("controlled switch requires a planned Hub shutdown"))
+			}
+			runErr = errors.Join(runErr, h.upd.finishControlledShutdown(*p, errors.Join(runErr, stopped)))
+		}
+	}()
 	h.store = database
 	h.startHelloWriters()
 	go func() {
@@ -350,6 +381,9 @@ func runHub(ctx context.Context, b update.Build, cfg *Config, budget *shutdownBu
 		return err
 	}
 	h.loadEventLog(ctx)
+	if replayCutover != nil {
+		replayCutover()
+	}
 	// The interactions left pending are the manager's to take back (assistant/fleet_ix.go restoreInteractions).
 	h.importLegacy(ctx)
 	h.loadUserLang(ctx)
@@ -373,6 +407,7 @@ func runHub(ctx context.Context, b update.Build, cfg *Config, budget *shutdownBu
 	h.push.attention = h.attentionMode
 	h.push.privateOnly = cfg.Security.PrivateNetworkOnly          // own APNs key only, sealed (push.go relayed, push_send.go)
 	h.push.devicesChanged = func() { go h.fleetClientsChanged() } // a phone that takes MCP forms by push (fleet_link.go)
+	h.push.onZeroAccepted = h.pushZeroAccepted                    // zero-acceptance alert push report to originating manager
 	go h.projectReviewOwnerLoop(ctx)
 	go h.push.maintenanceLoop(ctx)
 	// The machines are the manager's to connect (devices_link.go); until it reports them they show as before a
@@ -384,6 +419,9 @@ func runHub(ctx context.Context, b update.Build, cfg *Config, budget *shutdownBu
 	go h.terminalKeepalive(ctx)
 	go h.fullKeepalive(ctx)
 	go h.live.run(ctx)
+	// A deploy's one-shot SIGHUP can land while this slot is still accepting the
+	// resident. Ask again, throttled, while that process is still the previous executable.
+	startResidentHandoverWatch(ctx, h.version, h.build.Number, h.logf)
 	h.sayMovedSections()
 	h.sayRetiredKeys()
 	// The assistant, its own process on the bus (assistant_process.go); it carries the machines, so the hub's stop
@@ -397,7 +435,9 @@ func runHub(ctx context.Context, b update.Build, cfg *Config, budget *shutdownBu
 	h.loadAssistantProfile(ctx) // the user's zone and the main conversation before the assistant reports (assistant_profile.go)
 	h.loadExtReport(ctx)        // what the apps saw of the extensions, until the manager reports (extensions_link.go)
 	go h.personaTiersLoop(ctx)
-	h.upd.start(ctx)
+	if controlled == nil {
+		h.upd.start(ctx)
+	}
 	go h.adminStartup(ctx) // the admin UI's first-run setup code, while it has no password (admin_setupcode.go)
 	if err := h.startPublic(ctx); err != nil {
 		return err
@@ -408,22 +448,29 @@ func runHub(ctx context.Context, b update.Build, cfg *Config, budget *shutdownBu
 
 // closeDatabaseAfterWorkers is runHub's real cleanup sequence. serveHTTP has already closed and joined app socket
 // handlers when this starts; accepted hello reports drain before the finite node workers and the database close.
-func (h *Hub) closeDatabaseAfterWorkers(cancel context.CancelFunc, closeDatabase func(context.Context) error) {
+func (h *Hub) closeDatabaseAfterWorkers(cancel context.CancelFunc, closeDatabase func(context.Context) error) error {
 	cancel()
-	h.shutdown.step(h, "hello writes", func(context.Context) error {
+	hello := h.shutdown.step(h, "hello writes", func(context.Context) error {
 		h.stopHelloWriters()
 		return nil
 	})
-	h.shutdown.step(h, "node connections", func(context.Context) error {
+	nodes := h.shutdown.stepWithin(h, "node connections", shutdownWorkersTimeout, func(context.Context) error {
 		h.nodeWorkers.Wait()
 		return nil
 	})
+	var handover error
 	if h.stopping.Load() {
-		h.shutdown.step(h, "hand over the event log", func(ctx context.Context) error { h.saveEventLog(ctx); return nil })
+		handover = h.shutdown.step(h, "hand over the event log", h.saveEventLog)
 	}
 	// Every stop, planned or not: the next process may be a build from before hub_push_sent (push_grading.go mirrorSent).
-	h.shutdown.step(h, "delivered pushes for an older build", h.push.mirrorSent)
-	h.shutdown.step(h, "close database", closeDatabase)
+	push := h.shutdown.step(h, "delivered pushes for an older build", func(ctx context.Context) error {
+		if h.upd != nil && h.upd.cutoverShutdown.Load() != nil {
+			ctx = withQuiesceHeld(ctx)
+		}
+		return h.push.mirrorSent(ctx)
+	})
+	closed := h.shutdown.step(h, "close database", closeDatabase)
+	return errors.Join(hello, nodes, handover, push, closed)
 }
 
 func (h *Hub) logf(format string, args ...any) { h.logger.Printf(format, args...) }

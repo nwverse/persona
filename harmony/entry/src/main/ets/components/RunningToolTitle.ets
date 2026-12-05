@@ -1,3 +1,4 @@
+import { nativeEnvironment } from '../platform/NativeEnvironment';
 import type { AnimatorResult } from '@kit.ArkUI';
 import { Colors } from '../design/Colors';
 import { Tokens } from '../design/Tokens';
@@ -40,7 +41,7 @@ export struct RunningToolTitle {
     ] });
   }
   build() {
-    Text(this.title).fontSize(Tokens.toolLabel).fontWeight(FontWeight.Medium).lineHeight(Tokens.toolLeading).fontColor(Colors.ink)
+    Text(this.title).fontSize(Tokens.typeSize('caption', nativeEnvironment.isCompactSlab)).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption')).fontWeight(FontWeight.Medium).lineHeight(Tokens.typeLineHeightVp('caption', nativeEnvironment.fontScale, nativeEnvironment.isCompactSlab)).fontColor(Colors.ink)
       .shaderStyle(this.ink).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).wordBreak(WordBreak.BREAK_ALL)
       .onVisibleAreaChange([0], (visible: boolean, _ratio: number): void => { this.visible = visible; })
   }

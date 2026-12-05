@@ -1,3 +1,4 @@
+import { nativeEnvironment } from '../platform/NativeEnvironment';
 import { pasteboard } from '@kit.BasicServicesKit';
 import { CodeInk, CodeRun, chatCodeLanguageLabel, chatCodeRuns } from '../core/ChatCode';
 import { workExcerpt } from '../core/WorkPresentation';
@@ -31,7 +32,7 @@ export struct ConversationCodeText {
         ForEach(this.runs, (run: CodeRun) => { Span(run.text).fontColor(this.ink(run.ink)) },
           (run: CodeRun) => String(run.offset) + ':' + run.ink + ':' + run.text)
       }
-    }.fontFamily('monospace').fontSize(this.compact ? Tokens.toolLabel : Tokens.meta).lineHeight(Tokens.codeLeading).fontColor(Colors.ink)
+    }.fontFamily('monospace').fontSize(Tokens.typeSize(this.compact ? 'codeBlock' : 'secondary', nativeEnvironment.isCompactSlab)).minFontScale(Tokens.typeMinScale(this.compact ? 'codeBlock' : 'secondary')).maxFontScale(Tokens.typeMaxScale(this.compact ? 'codeBlock' : 'secondary')).lineHeight(Tokens.typeLineHeightVp(this.compact ? 'codeBlock' : 'secondary', nativeEnvironment.fontScale, nativeEnvironment.isCompactSlab)).fontColor(Colors.ink)
       .wordBreak(this.wrap && !this.compact ? WordBreak.BREAK_ALL : WordBreak.BREAK_WORD).copyOption(CopyOptions.LocalDevice)
       .width(this.wrap ? '100%' : undefined).onClick(this.onBodyTap)
   }
@@ -62,14 +63,14 @@ export struct ConversationCode {
   build() {
     Column() {
       Row({ space: Tokens.fine }) {
-        Text(this.caption || chatCodeLanguageLabel(this.language)).fontFamily(this.caption ? 'sans-serif' : 'monospace').fontSize(Tokens.caption).fontWeight(FontWeight.Medium).fontColor(Colors.secondary)
+        Text(this.caption || chatCodeLanguageLabel(this.language)).fontFamily(this.caption ? 'sans-serif' : 'monospace').fontSize(Tokens.typeSize('caption', nativeEnvironment.isCompactSlab)).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption')).fontWeight(FontWeight.Medium).fontColor(Colors.secondary)
           .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
         Button({ type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL }) {
-          SymbolGlyph($r('sys.symbol.return_down_left')).fontSize(16).fontColor([this.wrap ? Colors.link : Colors.secondary])
+          SymbolGlyph($r('sys.symbol.return_down_left')).fontSize('16vp').fontColor([this.wrap ? Colors.link : Colors.secondary])
         }.width(44).height(44).padding(0).backgroundColor(Color.Transparent).accessibilityText(tr(this.wrap ? 'ev_no_wrap' : 'ev_wrap'))
           .bindTips(tr(this.wrap ? 'ev_no_wrap' : 'ev_wrap')).onClick(() => this.hold(() => { this.wrap = !this.wrap; }))
         Button({ type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL }) {
-          SymbolGlyph(IconActions.symbol('copy')).fontSize(16).fontColor([Colors.secondary])
+          SymbolGlyph(IconActions.symbol('copy')).fontSize('16vp').fontColor([Colors.secondary])
         }.width(44).height(44).padding(0).backgroundColor(Color.Transparent)
           .accessibilityText(tr('ev_copy_code')).bindTips(tr('ev_copy_code')).onClick(() => this.copyCode())
       }.width('100%').padding({ left: Tokens.inset, right: Tokens.fine })
@@ -78,7 +79,7 @@ export struct ConversationCode {
         Scroll() { this.body() }.scrollable(ScrollDirection.Horizontal).scrollBar(BarState.Auto).align(Alignment.TopStart).width('100%')
       }
       if (this.prefix !== this.code) Button(tr(this.full ? 'ev_less' : 'ev_more'), { buttonStyle: ButtonStyleMode.TEXTUAL })
-        .fontSize(Tokens.meta).constraintSize({ minHeight: Tokens.touch }).onClick(() => this.hold(() => { this.full = !this.full; }))
+        .fontSize(Tokens.typeSize('buttonSecondary', nativeEnvironment.isCompactSlab)).minFontScale(Tokens.typeMinScale('buttonSecondary')).maxFontScale(Tokens.typeMaxScale('buttonSecondary')).constraintSize({ minHeight: Tokens.touch }).onClick(() => this.hold(() => { this.full = !this.full; }))
     }.width('100%').alignItems(HorizontalAlign.Start).backgroundColor(Colors.grouped)
       .border({ width: this.embedded ? 0 : Tokens.hairline, color: Colors.divider, radius: Tokens.gap }).borderRadius(this.embedded ? 0 : Tokens.gap).clip(true)
   }

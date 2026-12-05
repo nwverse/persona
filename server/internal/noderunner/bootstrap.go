@@ -65,15 +65,56 @@ func Prepare(ctx context.Context, binary, dir, logs, conv string, resources runn
 	if err = cmd.Start(); err != nil {
 		return nil, err
 	}
+	// Capture the child's process identity before starting Wait so a fast exit
+	// cannot be reaped and have its PID reused before Identify runs.
+	pid := cmd.Process.Pid
+	procID := osproc.Identify(pid)
 	done := make(chan struct{})
 	go func() { _ = cmd.Wait(); close(done) }()
-	// Closing the listener wakes Accept on cancellation; no polling or fixed sleep.
+	abort := func() {
+		select {
+		case <-done:
+			return
+		default:
+		}
+		if procID.Start != "" {
+			if procID.StillIs(pid) {
+				if err := osproc.StopGroup(pid, true); err != nil {
+					_ = cmd.Process.Kill()
+				}
+			}
+		} else {
+			_ = cmd.Process.Kill()
+		}
+		timer := time.NewTimer(5 * time.Second)
+		defer timer.Stop()
+		select {
+		case <-done:
+		case <-timer.C:
+		}
+	}
+	// Closing the listener wakes Accept on cancellation or early child exit;
+	// no polling or fixed sleep.
 	stop := context.AfterFunc(ctx, func() { _ = ln.Close() })
 	defer stop()
+	acceptDone := make(chan struct{})
+	watchDone := make(chan struct{})
+	go func() {
+		defer close(watchDone)
+		select {
+		case <-done:
+			_ = ln.Close()
+		case <-acceptDone:
+		}
+	}()
 	c, err := ln.Accept()
+	close(acceptDone)
+	<-watchDone
 	if err != nil {
+		abort()
 		return nil, fmt.Errorf("runner bootstrap: %w", err)
 	}
+	stopConn := context.AfterFunc(ctx, func() { _ = c.Close() })
 	deadline, ok := ctx.Deadline()
 	if !ok {
 		deadline = time.Now().Add(30 * time.Second)
@@ -83,8 +124,15 @@ func Prepare(ctx context.Context, binary, dir, logs, conv string, resources runn
 	if err = json.NewEncoder(c).Encode(resources); err == nil {
 		err = p.dec.Decode(&p.endpoints)
 	}
+	if !stopConn() && err == nil {
+		err = ctx.Err()
+		if err == nil {
+			err = context.Canceled
+		}
+	}
 	if err != nil {
 		p.Close()
+		abort()
 		return nil, errors.New("runner resources unavailable")
 	}
 	return p, nil
@@ -154,8 +202,11 @@ func runBootstrap(ctx context.Context, socket, dir, conv, version string) error 
 		return errors.New("invalid runner child")
 	}
 	o := NewOptions(dir, conv, version, child.Argv)
-	o.environment, o.cwd, o.cache = child.Env, child.Cwd, cache
-	o.cachePolicy = resources.CachePolicy
+	o.environment, o.cwd, o.runtime = child.Env, child.Cwd, child.Runtime
+	if cache != nil { // a nil *cachewarm.Proxy must stay a nil capability
+		o.cache = cache
+		o.cachePolicy = resources.CachePolicy
+	}
 	o.commandLine = child.CommandLine
 	o.ready = func(m runnerproto.Metadata) error {
 		if err := json.NewEncoder(c).Encode(m); err != nil {
@@ -202,7 +253,11 @@ func resourceProxy(env map[string]string) func(*http.Request) (*url.URL, error) 
 		return nil, nil
 	}
 }
-func applyCache(p *cachewarm.Proxy, data []byte) error {
+
+// A conversation's cache proxy is the host's optional cache capability.
+var _ cacheCapability = (*cachewarm.Proxy)(nil)
+
+func applyCache(p cacheCapability, data []byte) error {
 	var control runnerproto.CacheControl
 	if json.Unmarshal(data, &control) != nil {
 		return errors.New("invalid cache control")
@@ -252,4 +307,5 @@ func (p *Prepared) Wait() {
 	_ = os.Remove(socket)
 	_ = os.Remove(meta)
 	_ = os.RemoveAll(filepath.Join(filepath.Dir(socket), m.Conv+".events"))
+	_ = os.Remove(filepath.Join(filepath.Dir(socket), m.Conv+".ended"))
 }

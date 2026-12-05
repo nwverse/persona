@@ -53,7 +53,19 @@ enum class SidebarLayout(val key: String) {
     Merged("merged");
 
     companion object {
-        fun fromKey(key: String?): SidebarLayout = entries.firstOrNull { it.key == key } ?: Separate
+        /** Parses an explicitly saved layout choice, or null when unset/unknown. */
+        fun fromKeyOrNull(key: String?): SidebarLayout? = entries.firstOrNull { it.key == key }
+
+        /**
+         * Resolves the layout in effect for a window width class (matching iOS `NavigationLayout.effective`):
+         * an explicit user choice wins; otherwise regular windows (tablets / unfolded foldables) default to
+         * [Merged] and compact screens default to [Separate].
+         */
+        fun effective(picked: SidebarLayout?, regular: Boolean): SidebarLayout =
+            picked ?: if (regular) Merged else Separate
+
+        /** Backward-compatible compact fallback when window size class is unavailable. */
+        fun fromKey(key: String?): SidebarLayout = fromKeyOrNull(key) ?: Separate
     }
 }
 
@@ -64,6 +76,17 @@ enum class AgentIconBackdrop(val key: String) {
 
     companion object {
         fun fromKey(key: String?): AgentIconBackdrop = entries.firstOrNull { it.key == key } ?: None
+    }
+}
+
+/** Settings › Appearance › Sidebar icons (#10822): neutral monochrome ink (default) or per-page named color. */
+enum class SidebarIconMode(val key: String) {
+    Monochrome("monochrome"),
+    Colored("colored");
+
+    companion object {
+        val Default = Monochrome
+        fun fromKey(key: String?): SidebarIconMode = entries.firstOrNull { it.key == key } ?: Default
     }
 }
 
@@ -121,12 +144,44 @@ class AppStyleStore(context: Context) {
         false
     }
 
-    private val currentSidebar = MutableStateFlow(SidebarLayout.fromKey(preferences.getString(KEY_SIDEBAR, null)))
+    private val currentSidebarChoice = MutableStateFlow(SidebarLayout.fromKeyOrNull(preferences.getString(KEY_SIDEBAR, null)))
+    /** Explicit device-local layout choice, or null when automatic (Merged on regular windows, Separate on compact). */
+    val sidebarChoice: StateFlow<SidebarLayout?> = currentSidebarChoice.asStateFlow()
+
+    /** Resolves the effective layout for a window with [regular] width class. */
+    fun effectiveSidebar(regular: Boolean): SidebarLayout = SidebarLayout.effective(currentSidebarChoice.value, regular)
+
+    private val currentSidebar = MutableStateFlow(SidebarLayout.effective(currentSidebarChoice.value, regular = false))
     val sidebar: StateFlow<SidebarLayout> = currentSidebar.asStateFlow()
 
     fun setSidebar(layout: SidebarLayout) {
         preferences.edit().putString(KEY_SIDEBAR, layout.key).apply()
+        currentSidebarChoice.value = layout
         currentSidebar.value = layout
+    }
+
+    fun clearSidebarChoice() {
+        preferences.edit().remove(KEY_SIDEBAR).apply()
+        currentSidebarChoice.value = null
+        currentSidebar.value = SidebarLayout.Separate
+    }
+
+    /** Settings › Appearance › Sidebar icons (#10822): Monochrome (default, stores no key) or Colored. */
+    private val currentSidebarIconMode = MutableStateFlow(readSidebarIconMode())
+    val sidebarIconMode: StateFlow<SidebarIconMode> = currentSidebarIconMode.asStateFlow()
+
+    fun setSidebarIconMode(mode: SidebarIconMode) {
+        preferences.edit().apply {
+            if (mode == SidebarIconMode.Colored) putString(KEY_SIDEBAR_ICON_MODE, mode.key)
+            else remove(KEY_SIDEBAR_ICON_MODE)
+        }.apply()
+        currentSidebarIconMode.value = mode
+    }
+
+    private fun readSidebarIconMode(): SidebarIconMode = try {
+        SidebarIconMode.fromKey(preferences.getString(KEY_SIDEBAR_ICON_MODE, null))
+    } catch (_: ClassCastException) {
+        SidebarIconMode.Default
     }
 
     private val currentTheme = MutableStateFlow(preferences.getString(KEY_THEME, null))
@@ -252,6 +307,7 @@ class AppStyleStore(context: Context) {
         const val KEY_RETURN_KEY_SENDS = "return_key_sends"
         const val KEY_AGENT_ICON_BACKDROP = "agent_icon_backdrop"
         const val KEY_AGENT_ENGINE_BADGE = "agent_engine_badge"
+        const val KEY_SIDEBAR_ICON_MODE = "sidebar_icons"
     }
 }
 
