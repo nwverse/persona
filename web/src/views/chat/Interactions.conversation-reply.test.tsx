@@ -52,7 +52,7 @@ function Dock() {
 let host: HTMLDivElement;
 let root: Root;
 // the card's secondary actions are in its ⋯ (#23278): open it, then its rows
-const openMore = () => act(() => host.querySelector<HTMLButtonElement>(`[data-pending-card] button[aria-label="${t("chat-interactions.more_actions")}"]`)!.click());
+const openMore = () => act(() => host.querySelector<HTMLButtonElement>(`[data-pending-card] button[aria-label="${t("chat-chatview.more_actions")}"]`)!.click());
 const menuRow = (label: string) => [...document.querySelectorAll<HTMLButtonElement>("[role=menuitem]")].find((r) => r.textContent?.trim() === label);
 
 beforeEach(() => {
@@ -122,7 +122,7 @@ describe("conversation-reply fallback card presentation", () => {
 describe("Skip on a cancellable question, in the dock as in To decide", () => {
   const skipLabel = t("chat-interactions.decision_skip_label");
   const skipButton = () => {
-    if (!host.querySelector(`[aria-label="${t("chat-interactions.more_actions")}"]`)) return null;
+    if (!host.querySelector(`[aria-label="${t("chat-chatview.more_actions")}"]`)) return null;
     if (!menuRow(skipLabel)) openMore();
     return menuRow(skipLabel) ?? null;
   };

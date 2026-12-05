@@ -2,7 +2,6 @@
   "bash_source": "From {origin} · {session}",
   "decision_view_source": "View in Chat",
   "decision_skip_label": "Skip",
-  "more_actions": "More actions",
   "decision_collapse": "Collapse",
   "decision_skip_terminal": "This request can’t be skipped. Reply in Chat to answer it.",
   "decision_skip_terminal_chat": "This request can’t be skipped here. Reply in Chat to handle it.",

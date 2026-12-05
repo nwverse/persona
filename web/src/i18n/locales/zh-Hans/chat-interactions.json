@@ -2,7 +2,6 @@
   "bash_source": "来自 {origin} · {session}",
   "decision_view_source": "在对话中查看",
   "decision_skip_label": "跳过",
-  "more_actions": "更多操作",
   "decision_collapse": "折叠",
   "decision_skip_terminal": "此请求无法跳过，请在「对话」中回复。",
   "decision_skip_terminal_chat": "此请求需在「对话」中处理。",

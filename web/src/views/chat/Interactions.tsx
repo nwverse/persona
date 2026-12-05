@@ -411,7 +411,7 @@ function CardMore({ items, disabled }: { items: MenuItem[]; disabled?: boolean }
   if (!items.length) return null;
   return (
     <>
-      <IconButton icon="more" label={t("chat-interactions.more_actions")} onClick={menu.open} active={Boolean(menu.anchor)} disabled={disabled} />
+      <IconButton icon="more" label={t("chat-chatview.more_actions")} onClick={menu.open} active={Boolean(menu.anchor)} disabled={disabled} />
       {menu.anchor && <Menu anchor={menu.anchor} onClose={menu.close} side="top" align="right" width={196} items={items} />}
     </>
   );

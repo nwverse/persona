@@ -364,7 +364,7 @@ describe("cards the chat's own turn waits on", () => {
     await flush();
     act(() => above()!.querySelector<HTMLButtonElement>(`[aria-label="${t("assistant-tasks.next_decision")}"]`)!.click());
     // a question keeps Skip in its ⋯ (#23278)
-    const more = card(skippableQuestion.id)?.querySelector<HTMLButtonElement>(`button[aria-label="${t("chat-interactions.more_actions")}"]`);
+    const more = card(skippableQuestion.id)?.querySelector<HTMLButtonElement>(`button[aria-label="${t("chat-chatview.more_actions")}"]`);
     expect(more?.disabled).toBe(false);
     act(() => more!.click());
     const skip = [...document.querySelectorAll<HTMLButtonElement>("[role=menuitem]")]

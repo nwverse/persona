@@ -83,7 +83,7 @@ afterEach(() => {
 const card = () => host.querySelector<HTMLElement>("[data-pending-card]")!;
 const options = () => [...host.querySelectorAll<HTMLButtonElement>("button[data-tap-answer]")];
 const handBack = () => card().querySelector<HTMLButtonElement>(`button[aria-label="${t("chat-interactions.hand_back")}"]`);
-const more = () => card().querySelector<HTMLButtonElement>(`button[aria-label="${t("chat-interactions.more_actions")}"]`);
+const more = () => card().querySelector<HTMLButtonElement>(`button[aria-label="${t("chat-chatview.more_actions")}"]`);
 const menuRows = () => [...document.querySelectorAll<HTMLButtonElement>("[role=menuitem]")];
 const plainButton = (label: string) => [...card().querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.trim() === label);
 
