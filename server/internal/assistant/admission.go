@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/admissionpolicy"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -33,27 +34,14 @@ const admissionSettingsKey = "assistant.admission"
 // the tighter memory line and its own process cap; every other computer gets the generic line. All are overridable in
 // the setting, per machine, without naming any machine in code.
 const (
-	admissionLoadPerCore = 4.0
-	// admissionMaxSwapPercent is the swap line (#16757): a computer whose swap is at least this full while less than
-	// admissionSwapFreeShare of its memory is available takes no new Agent. Past physical memory a machine does not slow
-	// down evenly, it falls off a cliff (every build an Agent starts swaps), and the load line only sees that once load1
-	// is far past it. The memory condition keeps a computer whose swap holds stale pages but whose memory is free (a
-	// long-running Linux box) admitting.
-	admissionMaxSwapPercent = 80.0
-	admissionSwapFreeShare  = 4 // the swap line applies while available memory is under total / 4
-	// admissionDarwinSwapBudgetNum / admissionDarwinSwapBudgetDen is the fraction of physical memory used as the swap
-	// reference ceiling on macOS (2/5 = 40% of RAM, #18742). Unlike Linux's fixed swap partition, macOS creates and
-	// reclaims /System/Volumes/VM/swapfile* dynamically in 1 GiB blocks right above swap_used, so swap_used / swap_total
-	// stays above 80% during ordinary use and can even rise when swap drops. Scaling max_swap_percent against 2/5 of
-	// physical RAM keeps the default 80% line at 32% of RAM (e.g. 5.1 GiB on 16 GiB, 11.5 GiB on 36 GiB), preserving
-	// #16757's protection against heavy swapping while staying monotonic in swap_used.
-	admissionDarwinSwapBudgetNum = 2
-	admissionDarwinSwapBudgetDen = 5
-	// admissionDirectionCap is the fallback when no direction, project or global setting names a positive line.
-	// Zero leaves direction concurrency unlimited; a positive configured value opts in to a limit.
-	admissionDirectionCap   = 0
-	admissionMinMemoryBytes = int64(2) * 1024 * 1024 * 1024        // 2 GiB
-	admissionHubMinMemory   = int64(2.5 * float64(1024*1024*1024)) // 2.5 GiB
+	admissionLoadPerCore         = admissionpolicy.DefaultLoadPerCore
+	admissionMaxSwapPercent      = admissionpolicy.DefaultMaxSwapPercent
+	admissionSwapFreeShare       = admissionpolicy.SwapFreeShare
+	admissionDarwinSwapBudgetNum = admissionpolicy.DarwinSwapBudgetNum
+	admissionDarwinSwapBudgetDen = admissionpolicy.DarwinSwapBudgetDen
+	admissionDirectionCap        = 0
+	admissionMinMemoryBytes      = admissionpolicy.DefaultMinMemoryBytes
+	admissionHubMinMemory        = admissionpolicy.DefaultHubMinMemoryBytes
 	// recommendMinMemoryBytes is the healthy-candidate available memory floor (4 GiB) for automatic selection
 	// when the effective admission floor is lower.
 	recommendMinMemoryBytes = int64(4) * 1024 * 1024 * 1024 // 4 GiB
@@ -74,7 +62,8 @@ const (
 type AdmissionSettings struct {
 	// Enabled nil means on. Set it false to switch the whole gate off without redeploying.
 	Enabled *bool `json:"enabled,omitempty"`
-	// LoadPerCore refuses when load1 exceeds cores times this (4 by default).
+	// LoadPerCore refuses non-macOS starts when load1 exceeds cores times this (4 by default); macOS skips the hard
+	// 1-minute load gate and uses load per core only as a low-priority tie-breaker (#22207).
 	LoadPerCore *float64 `json:"load_per_core,omitempty"`
 	// MaxSwapPercent refuses when swap usage reaches this percent (80 by default) while less than a quarter of memory
 	// is available. Fixed-swap systems compare swap_used against swap_total; macOS compares swap_used against 40% of
@@ -232,13 +221,6 @@ func (s *Service) admissionEnabled(ctx context.Context) bool {
 	return v.Enabled == nil || *v.Enabled
 }
 
-func positiveOr64(v *int64, def int64) int64 {
-	if v != nil && *v > 0 {
-		return *v
-	}
-	return def
-}
-
 func positiveOrInt(v *int, def int) int {
 	if v != nil && *v > 0 {
 		return *v
@@ -264,20 +246,23 @@ func percentOr(v *float64, def float64) float64 {
 // limitsFor resolves the lines for machineID and the starting task's direction and project.
 func (s *Service) limitsFor(ctx context.Context, machineID, direction, project string, cfg AdmissionSettings) admissionLimits {
 	hubMachine := s.settings(ctx).MachineID
-	minMemory := positiveOr64(cfg.MinMemoryBytes, admissionMinMemoryBytes)
+	var osName string
+	if s.devs != nil {
+		if m, _, _ := s.devs.MachineResources(machineID); m != nil {
+			osName = machinePlatformOS(m)
+		}
+	}
+	over, hasOver := cfg.Machines[machineID]
+	minMemory := admissionpolicy.ResolveMinMemoryBytes(osName, machineID == hubMachine, cfg.MinMemoryBytes, cfg.HubMinMemoryBytes, over.MinMemoryBytes)
 	maxProcs := positiveOrInt(cfg.MaxClaudeProcs, admissionMaxClaudeProcs)
 	if machineID == hubMachine {
-		minMemory = positiveOr64(cfg.HubMinMemoryBytes, admissionHubMinMemory)
 		maxProcs = positiveOrInt(cfg.HubMaxClaudeProcs, admissionHubMaxClaudeProcs)
-	}
-	if over, ok := cfg.Machines[machineID]; ok {
-		minMemory = positiveOr64(over.MinMemoryBytes, minMemory)
-		maxProcs = positiveOrInt(over.MaxClaudeProcs, maxProcs)
 	}
 	directionCap := s.directionCap(ctx, direction, project, cfg)
 	loadPerCore := positiveOrFloat(cfg.LoadPerCore, admissionLoadPerCore)
 	maxSwap := percentOr(cfg.MaxSwapPercent, admissionMaxSwapPercent)
-	if over, ok := cfg.Machines[machineID]; ok {
+	if hasOver {
+		maxProcs = positiveOrInt(over.MaxClaudeProcs, maxProcs)
 		loadPerCore = positiveOrFloat(over.LoadPerCore, loadPerCore)
 		maxSwap = percentOr(over.MaxSwapPercent, maxSwap)
 	}
@@ -448,7 +433,7 @@ func (s *Service) machineViolationWith(p *placement, machineID string, lim admis
 		hit(admissionMessage("assistant-tasks.admission_procs", i18n.Args{
 			"count": *facts.claudeProcs + claims, "limit": lim.maxProcs}))
 	}
-	if facts.load1 != nil && *facts.load1 > float64(facts.cores)*lim.loadPerCore {
+	if admissionpolicy.EnforcesLoadGate(facts.os) && facts.load1 != nil && *facts.load1 > float64(facts.cores)*lim.loadPerCore {
 		hit(admissionMessage("assistant-tasks.admission_load", i18n.Args{
 			"load": fmt.Sprintf("%.1f", *facts.load1), "cores": facts.cores, "multiplier": lim.loadPerCore}))
 	}
@@ -469,37 +454,21 @@ var admissionProblemKeys = map[proto.MachineProblemKind]string{
 	proto.ProblemOpenFiles: "assistant-tasks.admission_out_of_files",
 }
 
-// swapViolation evaluates the swap admission line (#16757, #18742). Fixed-swap systems (Linux, Windows) compare
-// swap_used against swap_total. On macOS, vm.swapusage reports dynamically allocated 1 GiB swapfiles whose total stays
-// just above used, so swap_used is compared against maxSwap% of the RAM-based swap budget (2/5 of physical RAM, giving
-// 32% of RAM at the default 80%). Both paths require available memory under a quarter of RAM and skip missing or
-// out-of-range swap readings (swapTotal == 0).
+// swapViolation evaluates the swap admission line (#16757, #18742) via admissionpolicy.CheckSwap.
 func swapViolation(facts admissionMachineFacts, maxSwap float64) *i18n.Message {
-	if facts.swapTotal <= 0 || facts.available >= facts.memTotal/admissionSwapFreeShare {
+	violated, darwin, limit := admissionpolicy.CheckSwap(facts.os, facts.available, facts.memTotal, facts.swapUsed, facts.swapTotal, maxSwap)
+	if !violated {
 		return nil
 	}
-	if facts.os == "darwin" {
-		if float64(facts.swapUsed)*100*admissionDarwinSwapBudgetDen <
-			maxSwap*admissionDarwinSwapBudgetNum*float64(facts.memTotal) {
-			return nil
-		}
-		limit := int64(math.Round(float64(facts.memTotal) * admissionDarwinSwapBudgetNum * maxSwap / (100 * admissionDarwinSwapBudgetDen)))
+	if darwin {
 		return admissionMessage("assistant-tasks.admission_swap_memory", i18n.Args{
-			"used":      humanBytes(facts.swapUsed),
-			"percent":   int(facts.swapUsed * 100 / facts.memTotal),
-			"memory":    humanBytes(facts.memTotal),
-			"limit":     humanBytes(limit),
-			"available": humanBytes(facts.available),
+			"used": humanBytes(facts.swapUsed), "percent": int(facts.swapUsed * 100 / facts.memTotal),
+			"memory": humanBytes(facts.memTotal), "limit": humanBytes(limit), "available": humanBytes(facts.available),
 		})
 	}
-	if float64(facts.swapUsed)*100 < maxSwap*float64(facts.swapTotal) {
-		return nil
-	}
 	return admissionMessage("assistant-tasks.admission_swap", i18n.Args{
-		"percent":   int(facts.swapUsed * 100 / facts.swapTotal),
-		"used":      humanBytes(facts.swapUsed),
-		"total":     humanBytes(facts.swapTotal),
-		"available": humanBytes(facts.available),
+		"percent": int(facts.swapUsed * 100 / facts.swapTotal), "used": humanBytes(facts.swapUsed),
+		"total": humanBytes(facts.swapTotal), "available": humanBytes(facts.available),
 	})
 }
 
