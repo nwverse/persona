@@ -178,7 +178,8 @@ final class ConversationOrderUITests: XCTestCase {
         XCTAssertEqual(Array(try savedOrder().prefix(4)), [Chat.repair, Chat.spanish, Chat.trip, Chat.water], "Undo did not bring the order back")
     }
 
-    /// The review screenshots (SHOT_DIR): the sidebar's Recent, a row's menu, and with SHOT_DRAG=1 a row held mid-drag.
+    /// The review screenshots (SHOT_DIR): the sidebar's Recent; with SHOT_DRAG=1 a row held mid-drag (shot by the run
+    /// script) and the list after the drop; then a row's menu. SHOT_PREFIX=before takes the list only.
     @MainActor func testShots() throws {
         let env = ProcessInfo.processInfo.environment
         guard let dir = env["SHOT_DIR"] else { throw XCTSkip("SHOT_DIR: where the screenshots go") }
@@ -186,20 +187,19 @@ final class ConversationOrderUITests: XCTestCase {
         openSidebar()
         sleep(2)
         shot("list")
+        guard env["SHOT_PREFIX"] != "before" else { return }
+        if env["SHOT_DRAG"] == "1" {
+            let shown = shownRows()
+            let marker = "\(dir)/\(env["SHOT_PREFIX"] ?? "after")-drag-\(env["SHOT_SUFFIX"] ?? "light").ready"
+            FileManager.default.createFile(atPath: marker, contents: Data())
+            shown[0].coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+                .press(forDuration: 1.0, thenDragTo: shown[2].coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.7)),
+                       withVelocity: .slow, thenHoldForDuration: 6)
+            sleep(3)
+            shot("dropped")
+        }
         shownRows()[1].press(forDuration: 1.0)
         sleep(2)
         shot("menu")
-        // Away from the menu: a tap on the dimmed page above it closes it without choosing anything.
-        app.coordinate(withNormalizedOffset: CGVector(dx: 0.9, dy: 0.06)).tap()
-        sleep(2)
-        guard env["SHOT_DRAG"] == "1" else { return }
-        let shown = shownRows()
-        let marker = "\(dir)/\(env["SHOT_PREFIX"] ?? "after")-drag-\(env["SHOT_SUFFIX"] ?? "light").ready"
-        FileManager.default.createFile(atPath: marker, contents: Data())
-        shown[0].coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
-            .press(forDuration: 1.0, thenDragTo: shown[2].coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.7)),
-                   withVelocity: .slow, thenHoldForDuration: 6)
-        sleep(2)
-        shot("dropped")
     }
 }
