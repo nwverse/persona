@@ -68,8 +68,7 @@ func todoRelatedKeys(t *Todo) []string {
 	return projection.RelatedKeys(projection.Facts{Title: t.Title, PlanID: t.PlanID, PRURL: t.PRURL})
 }
 
-// todoSupersededFor finds each failed start in rows covered by a related active or finished to-do,
-// returning its covering to-do's [id, title].
+// todoSupersededFor maps each superseded failed start in rows to its covering to-do's [id, title].
 func (s *Service) todoSupersededFor(rows []listedTodo, now time.Time) map[string][2]string {
 	s.todos.mu.RLock()
 	defer s.todos.mu.RUnlock()

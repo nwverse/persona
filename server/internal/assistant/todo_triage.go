@@ -618,8 +618,7 @@ func supersededFacts(t Todo) projection.Facts {
 	}
 }
 
-// triageSupersededFailedStarts delegates to projection.SupersededAt so legacy triage matches the projection's active
-// work-identity, Someday exclusion, and closed-row supersession rules (#3713, #21809).
+// triageSupersededFailedStarts delegates to projection.SupersededAt (#3713, #21809).
 func triageSupersededFailedStarts(list []listedTodo, now time.Time) map[string]bool {
 	facts := make([]projection.Facts, len(list))
 	for i, t := range list {
