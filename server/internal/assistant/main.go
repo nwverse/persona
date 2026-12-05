@@ -300,6 +300,10 @@ func run(ctx context.Context, build update.Build, o runOptions) error {
 	version := build.Version
 	hub, token, deploy, home := o.Hub, o.Token, o.Deploy, o.Dir
 	logf := o.Logf
+	poolLimits, err := loadManagerPoolLimits()
+	if err != nil {
+		return err
+	}
 	if o.SecretKey == "" {
 		o.SecretKey = filepath.Join(home, managerconf.SecretKey)
 	}
@@ -339,7 +343,7 @@ func run(ctx context.Context, build update.Build, o runOptions) error {
 			share.Release()
 		}()
 	}
-	database, err := db.Open(ctx, o.DatabaseURL, db.ManagerSet, managerPools(logf)...)
+	database, err := db.Open(ctx, o.DatabaseURL, db.ManagerSet, poolLimits.options(logf)...)
 	if err != nil {
 		return fmt.Errorf("database: %w", err)
 	}
@@ -349,7 +353,7 @@ func run(ctx context.Context, build update.Build, o runOptions) error {
 		}
 		database.Close()
 	}()
-	checkPoolCapacity(ctx, database, logf)
+	poolLimits.checkCapacity(ctx, database, logf)
 	// Acquire the single-writer manager lease with a strictly monotonic epoch before starting background loops or
 	// state writers; fence every manager setting write against this epoch and release it after in-flight work drains.
 	writerLease, err := acquireManagerWriterLease(ctx, database, writerLeaseHolderID(o.ID), defaultWriterLeaseTTL, defaultWriterLeaseRetry, logf)
