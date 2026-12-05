@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/devices"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -461,4 +462,122 @@ func TestServiceSupervisorRoutedBurstCoalescesWakesAndTripsFailClosed(t *testing
 	for _, ch := range doneChs {
 		<-ch
 	}
+}
+
+func TestServiceCodexAnnounceOnlyPermissionStormStaysSuppressedWhenTripped(t *testing.T) {
+	t.Run("owner_facing_codex_storm", func(t *testing.T) {
+		hub := newSpyHub()
+		store := &platformtest.MemStore{}
+		svc := assistant.New(assistant.Options{
+			Hub:     hub,
+			Store:   func() assistant.Store { return store },
+			Devices: devices.New(devices.Options{}),
+			Logf:    func(string, ...any) {},
+		})
+
+		syncOne := func(ix proto.Interaction) {
+			raw, err := json.Marshal(map[string]any{"interactions": []proto.Interaction{ix}})
+			if err != nil {
+				t.Fatalf("marshal codex.interactions: %v", err)
+			}
+			svc.NodeEvent("host-a", "codex.interactions", raw)
+		}
+
+		// Cards 1..10 arrive through the announce-only Codex node-listed ingress (no blocking waiter).
+		// Cards 1-2 push normally; cards 3-5 coalesce; cards 6-10 trip the breaker and must STAY suppressed
+		// instead of resuming full-volume phone pushes.
+		for i := 1; i <= 10; i++ {
+			id := fmt.Sprintf("codex-%d", i)
+			syncOne(makeBashCard(id, "sess-storm", fmt.Sprintf("curl -sL https://example.com/item-%d.tar.gz -o /tmp/item-%d.tar.gz", i, i)))
+			hub.waitCard(t, id)
+		}
+		hub.waitPushCount(t, 2)
+
+		// Distinct higher-risk command on the same Codex session still pushes normally (proves non-interference
+		// and also acts as a synchronization barrier confirming cards 3..10 produced zero pushes).
+		syncOne(makeBashCard("codex-delete", "sess-storm", "curl -s -X DELETE https://example.com/item-1.tar.gz"))
+		hub.waitCard(t, "codex-delete")
+		hub.waitPushCount(t, 3)
+
+		gotPushes := hub.pushIDs()
+		if len(gotPushes) != 3 || gotPushes[0] != "codex-1" || gotPushes[1] != "codex-2" || gotPushes[2] != "codex-delete" {
+			t.Fatalf("expected pushes only for [codex-1 codex-2 codex-delete], got %v", gotPushes)
+		}
+
+		// A hook-wait permission request (interaction.create) for the same tripped pattern still fails closed
+		// inline with Allow=false before any byID lookup or announce.
+		hookRaw, err := json.Marshal(map[string]any{
+			"interaction": makeBashCard("hook-after-codex-trip", "sess-storm", "curl -sL https://example.com/item-99.tar.gz -o /tmp/item-99.tar.gz"),
+		})
+		if err != nil {
+			t.Fatalf("marshal interaction.create: %v", err)
+		}
+		anyRes, handled, err := svc.NodeRequest(context.Background(), "host-a", "interaction.create", hookRaw)
+		if err != nil || !handled {
+			t.Fatalf("hook-wait interaction.create failed: handled=%v err=%v", handled, err)
+		}
+		res, ok := anyRes.(proto.Resolution)
+		if !ok {
+			t.Fatalf("hook-wait interaction.create returned %T, want proto.Resolution", anyRes)
+		}
+		if res.Allow == nil || *res.Allow {
+			t.Fatalf("SECURITY VIOLATION: tripped hook-wait card must fail closed with Allow=false, got %+v", res.Allow)
+		}
+		if !strings.Contains(res.Message, "Burst circuit breaker active") {
+			t.Fatalf("hook-wait card expected inline fail-closed breaker denial, got %q", res.Message)
+		}
+	})
+
+	t.Run("supervisor_routed_codex_storm", func(t *testing.T) {
+		hub := newSpyHub()
+		store := &platformtest.MemStore{}
+		if err := store.PutSetting(context.Background(), "assistant", map[string]any{
+			"main":                   "conv-main",
+			"machine_id":             "host-a",
+			"main_machine_id":        "host-a",
+			"agent_card_supervision": "all",
+		}); err != nil {
+			t.Fatalf("seed assistant settings: %v", err)
+		}
+		svc := assistant.New(assistant.Options{
+			Hub:     hub,
+			Store:   func() assistant.Store { return store },
+			Devices: devices.New(devices.Options{}),
+			Logf:    func(string, ...any) {},
+		})
+
+		for i := 1; i <= 10; i++ {
+			id := fmt.Sprintf("codex-sup-%d", i)
+			ix := makeBashCard(id, "sess-storm", fmt.Sprintf("curl -sL https://example.com/sup-%d.bin -o /tmp/sup-%d.bin", i, i))
+			ix.OutwardWrite = false
+			raw, err := json.Marshal(map[string]any{"interactions": []proto.Interaction{ix}})
+			if err != nil {
+				t.Fatalf("marshal codex.interactions: %v", err)
+			}
+			svc.NodeEvent("host-a", "codex.interactions", raw)
+			shown := hub.waitCard(t, id)
+			if !shown.Delegating {
+				t.Fatalf("card %s expected Delegating=true on supervisor route", id)
+			}
+		}
+
+		var relayState struct {
+			Queue map[string][]struct {
+				Card string `json:"card"`
+			} `json:"queue"`
+		}
+		ok, err := store.Setting(context.Background(), "assistant.relays", &relayState)
+		if err != nil {
+			t.Fatalf("read assistant.relays: %v", err)
+		}
+		if ok {
+			for _, item := range relayState.Queue["conv-main"] {
+				for i := 3; i <= 10; i++ {
+					if item.Card == fmt.Sprintf("codex-sup-%d", i) {
+						t.Fatalf("coalesced/tripped Codex card %s must not queue duplicate supervisor wake relay", item.Card)
+					}
+				}
+			}
+		}
+	})
 }

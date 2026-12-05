@@ -21,6 +21,9 @@ const (
 	DefaultBreakerAt = 6
 	// DefaultMaxBuckets bounds in-memory burst state across long-running hub processes.
 	DefaultMaxBuckets = 512
+	// DefaultMaxTrackedIDs bounds per-interaction verdict entries kept for notification suppression
+	// and idempotent Observe calls (including inline fail-closed hook-wait IDs).
+	DefaultMaxTrackedIDs = 2048
 )
 
 type bucketKey struct {
@@ -167,20 +170,22 @@ func formatShortDuration(d time.Duration) string {
 type trackedID struct {
 	key     bucketKey
 	verdict Verdict
+	seenAt  time.Time
 }
 
 // Tracker maintains bounded in-memory sliding-window burst counts and short-window fail-closed
 // circuit breakers per (scope, normalized pattern). It is safe for concurrent use.
 type Tracker struct {
-	mu         sync.Mutex
-	window     time.Duration
-	cooldown   time.Duration
-	coalesceAt int
-	breakerAt  int
-	maxBuckets int
-	now        func() time.Time
-	buckets    map[bucketKey]*bucket
-	byID       map[string]trackedID
+	mu            sync.Mutex
+	window        time.Duration
+	cooldown      time.Duration
+	coalesceAt    int
+	breakerAt     int
+	maxBuckets    int
+	maxTrackedIDs int
+	now           func() time.Time
+	buckets       map[bucketKey]*bucket
+	byID          map[string]trackedID
 }
 
 // New creates a Tracker with default burst thresholds and wall-clock time.
@@ -207,14 +212,15 @@ func NewWith(window, cooldown time.Duration, coalesceAt, breakerAt int, now func
 		now = time.Now
 	}
 	return &Tracker{
-		window:     window,
-		cooldown:   cooldown,
-		coalesceAt: coalesceAt,
-		breakerAt:  breakerAt,
-		maxBuckets: DefaultMaxBuckets,
-		now:        now,
-		buckets:    map[bucketKey]*bucket{},
-		byID:       map[string]trackedID{},
+		window:        window,
+		cooldown:      cooldown,
+		coalesceAt:    coalesceAt,
+		breakerAt:     breakerAt,
+		maxBuckets:    DefaultMaxBuckets,
+		maxTrackedIDs: DefaultMaxTrackedIDs,
+		now:           now,
+		buckets:       map[bucketKey]*bucket{},
+		byID:          map[string]trackedID{},
 	}
 }
 
@@ -274,9 +280,7 @@ func (t *Tracker) Observe(scope string, ix proto.Interaction) Verdict {
 			window:            t.window,
 			cooldownRemaining: b.openUntil.Sub(now),
 		}
-		if ix.ID != "" && !canFailClosedDeny(ix) {
-			t.byID[ix.ID] = trackedID{key: key, verdict: v}
-		}
+		t.recordIDLocked(ix.ID, key, v, now)
 		return v
 	}
 
@@ -312,9 +316,7 @@ func (t *Tracker) Observe(scope string, ix proto.Interaction) Verdict {
 			window:            t.window,
 			cooldownRemaining: t.cooldown,
 		}
-		if ix.ID != "" && !canFailClosedDeny(ix) {
-			t.byID[ix.ID] = trackedID{key: key, verdict: v}
-		}
+		t.recordIDLocked(ix.ID, key, v, now)
 		return v
 	}
 
@@ -333,14 +335,8 @@ func (t *Tracker) Observe(scope string, ix proto.Interaction) Verdict {
 		suppressed:  b.suppressed,
 		window:      t.window,
 	}
-	if ix.ID != "" {
-		t.byID[ix.ID] = trackedID{key: key, verdict: v}
-	}
+	t.recordIDLocked(ix.ID, key, v, now)
 	return v
-}
-
-func canFailClosedDeny(ix proto.Interaction) bool {
-	return ix.Kind == proto.IxPermission || ix.Kind == proto.IxPlan
 }
 
 // ShouldSuppressNotification returns the recorded burst verdict for ixID when notifications and
@@ -409,6 +405,20 @@ func (t *Tracker) OnFinished(ixID string) {
 	delete(t.byID, ixID)
 }
 
+// ResetPattern clears the burst bucket and tracked IDs for ix's normalized pattern in scope
+// (for example when the owner explicitly hands a Codex card back to the computer).
+func (t *Tracker) ResetPattern(scope string, ix proto.Interaction) {
+	if t == nil || strings.TrimSpace(scope) == "" || !Eligible(ix) {
+		return
+	}
+	fp, _, _ := Pattern(ix)
+	key := bucketKey{scope: scope, fingerprint: fp}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	delete(t.buckets, key)
+	t.deleteBucketIDsLocked(key)
+}
+
 // ResetScope clears all burst buckets and open breakers for a scope (for example when a task closes).
 func (t *Tracker) ResetScope(scope string) {
 	if t == nil || strings.TrimSpace(scope) == "" {
@@ -450,8 +460,29 @@ func (t *Tracker) ensureMapsLocked() {
 	if t.maxBuckets <= 0 {
 		t.maxBuckets = DefaultMaxBuckets
 	}
+	if t.maxTrackedIDs <= 0 {
+		t.maxTrackedIDs = DefaultMaxTrackedIDs
+	}
 	if t.now == nil {
 		t.now = time.Now
+	}
+}
+
+func (t *Tracker) recordIDLocked(id string, key bucketKey, verdict Verdict, now time.Time) {
+	if id == "" {
+		return
+	}
+	if _, exists := t.byID[id]; !exists && len(t.byID) >= t.maxTrackedIDs {
+		t.evictOldestIDLocked()
+	}
+	t.byID[id] = trackedID{key: key, verdict: verdict, seenAt: now}
+}
+
+func (t *Tracker) deleteBucketIDsLocked(key bucketKey) {
+	for id, rec := range t.byID {
+		if rec.key == key {
+			delete(t.byID, id)
+		}
 	}
 }
 
@@ -463,6 +494,13 @@ func (t *Tracker) pruneExpiredLocked(now time.Time) {
 		}
 		if b.lastSeen.Before(cutoff) {
 			delete(t.buckets, k)
+			t.deleteBucketIDsLocked(k)
+		}
+	}
+	idCutoff := now.Add(-max(t.window, t.cooldown))
+	for id, rec := range t.byID {
+		if rec.seenAt.Before(idCutoff) {
+			delete(t.byID, id)
 		}
 	}
 }
@@ -480,5 +518,22 @@ func (t *Tracker) evictOldestLocked() {
 	}
 	if !first {
 		delete(t.buckets, oldestKey)
+		t.deleteBucketIDsLocked(oldestKey)
+	}
+}
+
+func (t *Tracker) evictOldestIDLocked() {
+	var oldestID string
+	var oldestAt time.Time
+	first := true
+	for id, rec := range t.byID {
+		if first || rec.seenAt.Before(oldestAt) {
+			oldestID = id
+			oldestAt = rec.seenAt
+			first = false
+		}
+	}
+	if !first {
+		delete(t.byID, oldestID)
 	}
 }

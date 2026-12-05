@@ -1456,11 +1456,12 @@ method flags (`-X DELETE`, `-rf`, `--force`, redirections, command substitutions
 - **Coalescing (3rd–5th matching card in a 5-minute window)**: the card still appears in the apps for manual review
   (never auto-allowed), carrying a repeat note with the burst count, while duplicate phone pushes, channel alerts, and
   repeated supervisor wake relays are suppressed (`card_burst_coalesced`).
-- **Fail-closed circuit breaker (6th+ matching card in a 5-minute window, 3-minute cooldown)**: permission and plan
-  requests are immediately denied fail-closed (`Allow: false` / `Approve: false`) with a clear summary naming the repeat
-  count, normalized pattern, latest sample, and cooldown (`card_burst_tripped`), stopping card storms without ever
-  granting permission. Question, screen, and elicitation bursts keep notifications and supervisor wakes suppressed while
-  remaining manually answerable.
+- **Fail-closed circuit breaker (6th+ matching card in a 5-minute window, 3-minute cooldown)**: hook-waited permission
+  and plan requests are immediately denied fail-closed (`Allow: false` / `Approve: false`) with a clear summary naming
+  the repeat count, normalized pattern, latest sample, and cooldown (`card_burst_tripped`), stopping card storms without
+  ever granting permission. Announce-only permission or plan ingresses (such as node-listed Codex cards) and question,
+  screen, or elicitation bursts keep notifications and supervisor wakes suppressed while remaining manually answerable
+  (never auto-allowed).
 - **Clean reset and non-interference**: different tools, different risk classes, different interaction kinds, and
   different tasks or sessions are unaffected. Explicit approval or answering a card resets that pattern's burst state
   immediately, and open breakers reset automatically once the cooldown window expires; denials, cancellations, and

@@ -42,6 +42,9 @@ func TestTrackerStormCoalescesThenTripsFailClosed(t *testing.T) {
 			if !v.Tripped() || !v.SuppressNotification() {
 				t.Fatalf("card %d: expected tripped verdict", i)
 			}
+			if sv, ok := tr.ShouldSuppressNotification(ix.ID); !ok || !sv.Tripped() || sv.Count() != i {
+				t.Fatalf("card %d: expected ShouldSuppressNotification true while tripped with count %d, got ok=%v tripped=%v count=%d", i, i, ok, sv.Tripped(), sv.Count())
+			}
 			if v.JustTripped() {
 				justTrippedCount++
 			}
@@ -241,4 +244,141 @@ func TestTrackerConcurrentSafety(t *testing.T) {
 		}(g)
 	}
 	wg.Wait()
+}
+
+func TestTrackerAnnounceOnlyTrippedPermissionAndPlanStaySuppressed(t *testing.T) {
+	cases := []struct {
+		name      string
+		makeIx    func(i int) proto.Interaction
+		approve   proto.Resolution
+		checkDeny func(t *testing.T, res proto.Resolution)
+	}{
+		{
+			name: "codex_permission",
+			makeIx: func(i int) proto.Interaction {
+				return bashPermission(fmt.Sprintf("codex-perm-%d", i), "sess-codex", fmt.Sprintf("curl -sL https://example.com/pkg/%d -o /tmp/pkg-%d.tar.gz", i, i))
+			},
+			approve: func() proto.Resolution { allow := true; return proto.Resolution{Allow: &allow} }(),
+			checkDeny: func(t *testing.T, res proto.Resolution) {
+				if res.Allow == nil || *res.Allow {
+					t.Fatalf("SECURITY VIOLATION: permission fail-closed resolution must set Allow=false, got %+v", res.Allow)
+				}
+			},
+		},
+		{
+			name: "codex_plan",
+			makeIx: func(i int) proto.Interaction {
+				return proto.Interaction{
+					ID:        fmt.Sprintf("codex-plan-%d", i),
+					SessionID: "sess-codex",
+					Kind:      proto.IxPlan,
+					Plan:      fmt.Sprintf("Step %d: download batch archive", i),
+				}
+			},
+			approve: func() proto.Resolution { approve := true; return proto.Resolution{Approve: &approve} }(),
+			checkDeny: func(t *testing.T, res proto.Resolution) {
+				if res.Approve == nil || *res.Approve {
+					t.Fatalf("SECURITY VIOLATION: plan fail-closed resolution must set Approve=false, got %+v", res.Approve)
+				}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Date(2026, 12, 5, 2, 0, 0, 0, time.UTC)
+			tr := NewWith(5*time.Minute, 3*time.Minute, 3, 6, func() time.Time { return now })
+			const scope = "session:host-a\x00sess-codex"
+
+			for i := 1; i <= 12; i++ {
+				now = now.Add(time.Second)
+				ix := tc.makeIx(i)
+				v := tr.Observe(scope, ix)
+				switch {
+				case i <= 2:
+					if !v.AllowNormal() {
+						t.Fatalf("card %d: expected normal verdict", i)
+					}
+					if _, sup := tr.ShouldSuppressNotification(ix.ID); sup {
+						t.Fatalf("card %d: normal card must not be suppressed", i)
+					}
+				case i <= 5:
+					if !v.Coalesced() || v.Tripped() {
+						t.Fatalf("card %d: expected coalesced (not tripped)", i)
+					}
+					if sv, sup := tr.ShouldSuppressNotification(ix.ID); !sup || !sv.Coalesced() || sv.Count() != i {
+						t.Fatalf("card %d: expected coalesced suppression count=%d, got sup=%v count=%d", i, i, sup, sv.Count())
+					}
+				default:
+					if !v.Tripped() || !v.SuppressNotification() {
+						t.Fatalf("card %d: expected tripped verdict", i)
+					}
+					// Announce-only ingresses rely on ShouldSuppressNotification(ix.ID) after Observe.
+					sv, sup := tr.ShouldSuppressNotification(ix.ID)
+					if !sup || !sv.Tripped() || sv.Count() != i {
+						t.Fatalf("card %d: announce-only tripped card must remain suppressed; got sup=%v tripped=%v count=%d", i, sup, sv.Tripped(), sv.Count())
+					}
+					// Fail-closed helper must still refuse (never auto-allow).
+					res, ok := v.FailClosedResolution(ix)
+					if !ok {
+						t.Fatalf("card %d: expected deterministic fail-closed resolution", i)
+					}
+					tc.checkDeny(t, res)
+					// Withdrawing a tripped announce-only card drops its ID entry without resetting the open breaker.
+					tr.OnFinished(ix.ID)
+					if _, still := tr.ShouldSuppressNotification(ix.ID); still {
+						t.Fatalf("card %d: OnFinished should release per-ID entry", i)
+					}
+				}
+			}
+
+			// Explicit positive approval resets both the open breaker and suppression state cleanly.
+			if !tr.OnResolved(scope, tc.makeIx(1), tc.approve, "resolved") {
+				t.Fatal("expected positive approval to reset open breaker")
+			}
+			fresh := tc.makeIx(100)
+			vFresh := tr.Observe(scope, fresh)
+			if !vFresh.AllowNormal() || vFresh.Count() != 1 {
+				t.Fatalf("expected clean reset after approval, got normal=%v count=%d", vFresh.AllowNormal(), vFresh.Count())
+			}
+			if _, sup := tr.ShouldSuppressNotification(fresh.ID); sup {
+				t.Fatal("fresh card after approval reset must not be suppressed")
+			}
+		})
+	}
+}
+
+func TestTrackerTrackedIDsBoundedAndPruned(t *testing.T) {
+	now := time.Date(2026, 12, 5, 3, 0, 0, 0, time.UTC)
+	tr := NewWith(5*time.Minute, 3*time.Minute, 3, 6, func() time.Time { return now })
+	tr.maxTrackedIDs = 32
+
+	const scope = "task:bounded"
+	for i := 1; i <= 100; i++ {
+		now = now.Add(time.Second)
+		ix := bashPermission(fmt.Sprintf("hook-denied-%d", i), "sess-1", fmt.Sprintf("curl -s https://example.com/item/%d", i))
+		v := tr.Observe(scope, ix)
+		if i >= 6 && !v.Tripped() {
+			t.Fatalf("card %d: expected tripped verdict", i)
+		}
+	}
+	tr.mu.Lock()
+	countDuringStorm := len(tr.byID)
+	tr.mu.Unlock()
+	if countDuringStorm > tr.maxTrackedIDs {
+		t.Fatalf("byID exceeded maxTrackedIDs cap: got %d > %d", countDuringStorm, tr.maxTrackedIDs)
+	}
+
+	// After window + cooldown expire, observing a fresh card prunes all stale tracked IDs.
+	now = now.Add(6 * time.Minute)
+	fresh := bashPermission("after-expiry", "sess-1", "curl -s https://example.com/fresh")
+	if v := tr.Observe(scope, fresh); !v.AllowNormal() {
+		t.Fatalf("expected fresh card after expiry to be normal, got coalesced=%v tripped=%v", v.Coalesced(), v.Tripped())
+	}
+	tr.mu.Lock()
+	countAfterPrune := len(tr.byID)
+	tr.mu.Unlock()
+	if countAfterPrune != 1 {
+		t.Fatalf("expected stale byID entries pruned leaving only fresh card, got %d", countAfterPrune)
+	}
 }
