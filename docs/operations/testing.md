@@ -338,7 +338,7 @@ repair worker may not edit baselines (`docs/operations/main-verification.md`), s
 | Prompt sizes | bytes per instruction section, tool description and supervision event | `server/internal/assistant/testdata/prompt_sizes.json` | `TestPromptSizeRatchet` (server lane) | `PROMPT_SIZE_UPDATE=1` |
 | Inbox book readers | places per file that reach the Inbox's in-memory book | `inboxBookReaders` in `server/internal/archguard/inbox_slice_test.go` | `TestInboxBookStaysInTheInbox` (server lane) | by hand |
 | Domain rules | the domain rules' findings per package in server code that predates them, and the application and library packages' exported-field records, named primitive types (adapters' too), `DoneAt` / `DoneBy` writes and uses of an adapter's `Wire` (`docs/server/architecture.md` "Domain model"; its strict rule `contract-bare-id` takes no count and reads the Wire types row's baseline instead: a bare `*ID` field of a contract package fails unless its name is in `scripts/ci/wire_types_baseline.json`) | `server/internal/archguard/testdata/domain_layers/baseline.txt` | `TestDomainLayers` (server lane; check-fast, with its merge base) and each declared package's `rules_test.go` | `DOMAIN_LAYERS_UPDATE=1`, which also takes an allowance whose type landed into its count; `scripts/test/name_freezes.py pending --write --only domain_layers_baseline`, on a checkout of `main`, drops one whose PRs closed; `scripts/test/name_freezes.py moves` carries a moved package's lines |
-| Wire types | weak types in the contract packages (`server/internal/archguard/testdata/contracts.txt`) and the hub's handlers: bare `string` enum and `*ID` fields, `map[string]any`, `json.RawMessage`, `*time.Time` / `*bool` / `*string` `*Error` fields, inline `map[string]any{"type": ...}` events, `writeJSON(map...)` calls, `.Call(ctx, "literal", ...)`; counted with `go/parser` by `server/internal/archguard/wirecount`, as names with an occurrence count and no package, so a type that moves between packages is neutral; the baseline's `wide` counts (the same field names over every non-test package under `server/internal`, modules included) also make a field lifted into a contract package from a Core package or a module neutral, while a field written anew raises both and fails; a rename is a new name (lower the old, add an exception) | `scripts/ci/wire_types_baseline.json` | `scripts/ci/wire_types_ratchet.py` (guards job); `scripts/hooks/merge-pr.sh` counts the merge result with `scripts/ci/merge_wire_types.py` and refuses a weak name the base does not already fail; with a base, both refuse an exception that adds room (an exception may only replace a name the change removed) | `--update`; an exception that must stay goes in the baseline's `exceptions` with a PR reference and a reason |
+| Wire types | weak types in the contract packages (`server/internal/archguard/testdata/contracts.txt`) and the hub's handlers: bare `string` enum and `*ID` fields, `map[string]any`, `json.RawMessage`, `*time.Time` / `*bool` / `*string` `*Error` fields, inline `map[string]any{"type": ...}` events, `writeJSON(map...)` calls, `.Call(ctx, "literal", ...)`; counted with `go/parser` by `server/internal/archguard/wirecount`, as names with an occurrence count and no package, so a type that moves between packages is neutral; the baseline's `wide` counts (the same field names over every non-test package under `server/internal`, modules included) also make a field lifted into a contract package from a Core package or a module neutral, while a field written anew raises both and fails; a rename is a new name (lower the old, add an exception) | `scripts/ci/wire_types_baseline.json` | `scripts/ci/wire_types_ratchet.py` (guards job); `scripts/hooks/merge-pr.sh` counts the merge result with `scripts/ci/merge_wire_types.py` and refuses a weak name the base does not already fail; with a base, both refuse an exception that adds room (an exception may only replace a name the change removed). The default count backend runs the Go counter with `go test -run ^TestEmit$`; `--counts-file` (or the `WIRE_COUNTS_FILE` environment variable) instead reads the JSON document `wirecount.TestEmit` writes to `WIRE_COUNTS_OUT`, validates it and runs the same comparison without spawning Go, so the count can be produced on a Go-capable gate runner and consumed on a machine that never compiles Go; CI, `guards.sh` and the merge gate keep the Go default (#23480) | `--update`; an exception that must stay goes in the baseline's `exceptions` with a PR reference and a reason; `--counts-file <counts.json>` for the artifact backend |
 | Apple design rules | per Swift file: `SecureField(` outside `SecretEntry.swift`, `AppStyle.current` outside `apple/Shared/Design` and `apple/Persona/DesignSystem`, `.launchPersona(` in the UI tests; the same file holds the zero-count rules (no direct glass, no branch on `AppStyle`, every UI-test launch pins a style) | `scripts/test/apple_design_rules_baseline.json` | `scripts/test/test_apple_design_rules.py` (scripts lane) | `--update` |
 | Assistant root package | source files, test files, the fields declared in `Service`, and source and test lines of the root package `server/internal/assistant` (hard; the lines since the platform base and the knowledge component landed, #22547), and its `Service` methods (printed only), counted from the source; the files and fields open PRs were adding the day it landed have a row each in `assistant_root_pending.txt` beside the baseline (`docs/server/architecture.md` "The assistant root package") | `server/internal/archguard/testdata/assistant_root.txt` | `TestAssistantRootOnlyShrinks` (server lane; check-fast, with its merge base; `scripts/hooks/merge-pr.sh` on the merge result through `scripts/ci/merge_assistant_root.py`) | `ASSISTANT_ROOT_UPDATE=1`; `scripts/test/assistant_root_pending.py fold --write`, on a checkout of `main`, takes a landed row into the baseline and drops a closed one |
 | Android text | hard-coded Chinese / Japanese and English UI text per Kotlin file | each module's `i18n-baseline.json` and `i18n-english-baseline.json` | `scripts/app/android_i18n_check.py` (Android lane, check-fast) | `--update` |
@@ -469,11 +469,14 @@ The Codex app-server fixture registers a reply waiter before sending each reques
 JSON-RPC response. Its five-second request budget, approval assertions and recorded responses remain intact;
 cancellation, transport errors and EOF remove pending waiters without leaving its reader blocked.
 
-### Shard tags for the assistant root package's tests (#22546)
+### Shard tags for the assistant root package's tests (#22546, #22704)
 
 Compiling the test binary of `server/internal/assistant` builds every test file of the package, whatever `-run`
-selects. While the package is being split into components, the test files of its six largest clusters (todo,
-fleet, inbox, task, supervise, conversation) carry an opt-in, exclusive build tag:
+selects. While the package is being split into components, the test files of fourteen clusters carry an opt-in,
+exclusive build tag: todo, fleet, inbox, task, supervise, conversation (#22546), models, schedule, channels_ext,
+approvals_asks, cards_views, repo_pr, launcher and tools_prompts (#22704). The knowledge-base files (`kb_*`), the
+plumbing files (store, settings, service, hub…) and files that match no cluster stay untagged, so every shard
+compiles them.
 
 ```go
 //go:build !assistant_shard || assistant_todo
@@ -481,7 +484,7 @@ fleet, inbox, task, supervise, conversation) carry an opt-in, exclusive build ta
 
 A build without tags (CI, the pre-merge run, gopls, `go vet`, a plain `go test`) compiles every file, as before. A
 change that only touches one cluster's tests can compile the package's sources, the untagged tests and that
-cluster's tests only:
+cluster's tests only; the tag to use is on the first line of the test file being changed:
 
 ```sh
 cd server
@@ -496,8 +499,15 @@ Fuzz and Example functions, and accepts only the clusters above in that form (af
 prefix: `workspace_`, `decision_` and `plan_` files are todo tests, and some prefixes (`agent_`, `owner_`) are
 split between clusters. For a new test file, copy the tag of the existing test files that share the longest name
 prefix with it, or leave it untagged: every shard then compiles it, slower but complete. A shard build that fails because a test uses a helper from another
-cluster's file fails loudly at compile time; move the helper into that cluster's testkit file. The tags are
-temporary: remove them once the root package's tests are under 250,000 lines.
+cluster's file fails loudly at compile time; move the helper into that cluster's testkit file. CI compiles no shard,
+so `TestAssistantShardRefs` (`server/internal/archguard/assistant_shard_refs_test.go`) finds such a use from the
+source with go/parser, in well under a second: an untagged test file, or one of cluster X, that names a function,
+type, variable, constant, or unexported field or method only test files of other clusters declare. One mistake
+does not fail to compile: an exported method that a tagged file declares on a type every shard compiles (the fake store
+`memStore`, a source type, another cluster's type). The code type-asserts the store to optional interfaces at run
+time (`s.store().(placementAuditStore)`), so the other shards would run without the method and take another
+branch; such a method belongs in a testkit file, and `TestAssistantShardTags` refuses it in a tagged file. The tags
+are temporary: remove them once the root package's tests are under 250,000 lines.
 
 ## Go build cache across worktrees
 
