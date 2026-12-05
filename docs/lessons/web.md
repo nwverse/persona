@@ -1,5 +1,25 @@
 # Lessons: web UI and interactions
 
+## Clamp Markdown to whole lines, never to a height in `lh` (#23466)
+
+A relayed message folded its Markdown body with `max-height: 3lh`. A paragraph's margin pushed the third line across
+that height, so the folded card showed the top half of a line, with a bare "Expand" word under it. Clamp rendered
+Markdown with `-webkit-line-clamp` on the block that holds it (it counts lines across the paragraphs inside), measure the
+cut with `useClamped`, and fold with the shared `DisclosureButton kind="full"`. A height cut is only safe for one plain
+paragraph at one line height.
+
+## Queue acceptance must not drop pre-echo handoff continuity (#22388)
+
+Deleting local `pending`, outbox, and `message_send` tracking when `QueuePanel.onAccepted` sees a queued send leaves a
+5–10s blackout window once the server shifts that entry out of `Session.queued` and before the next turn echoes
+`client_msg_id`. Keep the entry tracked as `queueAccepted` in the queue slice, partition render ownership
+synchronously (assigning remaining `ownQueued` slots from the newest tail so FIFO dequeue releases the oldest head), and
+promote dequeued entries to `handoff` bubbles with `Processing` feedback until `items` echoes. Keep explicit user
+`Delete`, `Pull back`, and `Interrupt` separate (`removing`) so cancelled entries never resurrect on queue clear, only
+mark `removing` once an authoritative queue edit actually starts (never blocking deferred in-flight POST deletion), keep
+`flight.accepted()` so late HTTP failures after `Session.queued` admission never invent failed bubbles, and check
+`backgroundEndedRef` before putting background-round sends into silent queue mode.
+
 ## A terminal already opened owns its connection state (#19589)
 
 A pane inventory read can fail while keeping its cached layout, and a session refresh can briefly project a live
@@ -1915,3 +1935,11 @@ as background activity. Reuse its supervision source and `backgroundSource` for 
 when presenting Send/Stop, including streamed background output. A new owner input must restore foreground controls. Test both empty and
 typed drafts, sending, and the transition back to an interruptible owner turn. Include generic session routes:
 the session's Assistant identity is authoritative even when the page does not pass the `assistant` prop.
+
+
+## A sent record's row number belongs to one assistant (#22476)
+
+Bind the ledger, pagination, recall and chat rules to the same assistant as the page title. A linked Settings page
+can name another assistant while the sidebar still shows the current one. Key the dialog and scoped requests by
+the visit as well as the assistant. After a switch away and back, an earlier write can finish and otherwise cancel
+the new visit's reads for the same resource.

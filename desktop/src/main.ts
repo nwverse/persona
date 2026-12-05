@@ -4,10 +4,22 @@ import { parseDeepLink, parseHubAddress, inHub, allowHubPermission } from "./url
 import { AdminWindow, keepNavigation, openNewWindowLink } from "./hub-links.js";
 import type { HubAddress } from "./urls.js";
 import { appPairingURL } from "./pairing.js";
-import { parseConnectInput } from "./connect-input.js";
+import { parseConnectInput, usesViaPairing, withInitialToken } from "./connect-input.js";
 import { classifyConnectError } from "./connect-errors.js";
+import {
+  HubRouteController,
+  buildSavedHubRoute,
+  isConnectivityFailureError,
+  pairingCandidates,
+  parseSavedHubRoute,
+  pickRoute,
+  probePairing,
+  routeCandidates,
+} from "./hub-route.js";
+import type { SavedHubRoute } from "./hub-route.js";
 import { allowPinnedSessionRequest, isValidPin, verifyPinnedCertificate } from "./tls-pin.js";
 import type { HubPin } from "./tls-pin.js";
+import { HtmlSandboxController, isSandboxedWindowOpen } from "./html-sandbox.js";
 import { setBadge } from "./badge.js";
 import { installDesktopIPC, DesktopNotifications } from "./ipc.js";
 import { applyDesktopThemeSource, parseDesktopThemeSource } from "./theme-source.js";
@@ -18,6 +30,7 @@ import type { ConnectResponse } from "./setup-ipc.js";
 import { SETUP_SCHEME, SETUP_URL } from "./setup-page.js";
 import { JSONStore } from "./store.js";
 import { restoreWindow, DEFAULT_WINDOW } from "./window-state.js";
+import { WindowZoom } from "./window-zoom.js";
 import { closeToTray, installTray } from "./tray.js";
 import type { DesktopTray } from "./tray.js";
 import { desktopLocale, loadStrings } from "./strings.js";
@@ -46,6 +59,8 @@ protocol.registerSchemesAsPrivileged([
 
 let mainWindow: BrowserWindow | undefined;
 let hub: HubAddress | undefined;
+let hubRoute: SavedHubRoute | undefined;
+let routeController: HubRouteController | undefined;
 let hubPins: Record<string, string> = {};
 const verifiedLinkPins = new Map<string, string>();
 let pendingInitialURL: { readonly origin: string; readonly href: string } | undefined;
@@ -57,6 +72,7 @@ let screenLocked = false;
 let presenceTimer: ReturnType<typeof setInterval> | undefined;
 const hubWindow = new HubWindowLifecycle<BrowserWindow | undefined>();
 const store = () => JSONStore.inUserData(app.getPath("userData"));
+const windowZoom = new WindowZoom(process.platform, zoomFactor => store().update({ zoomFactor }));
 
 // Calls and meetings (live.ts, #21379): what the page keeps live, which the tray offers to act on; the system is kept
 // from suspending the app while one is, and Quit asks first. The tray's words come with the strings, once loaded.
@@ -123,6 +139,7 @@ function activePinFor(address: HubAddress | undefined): HubPin | undefined {
   return { origin: address.url.origin, fp };
 }
 const windowPins = new WeakMap<BrowserWindow, string | undefined>();
+const windowHtmlSandboxes = new WeakMap<BrowserWindow, HtmlSandboxController>();
 function sessionPinKey(pin: HubPin | undefined): string | undefined {
   return pin ? `${pin.origin}#${pin.fp}` : undefined;
 }
@@ -130,13 +147,18 @@ async function applySessionPin(window: BrowserWindow, owner: HubAddress): Promis
   if (window.isDestroyed()) return;
   const pin = activePinFor(owner);
   const ses = window.webContents.session;
-  ses.webRequest.onBeforeRequest(
-    pin
-      ? (details, callback) => {
-          callback({ cancel: !allowPinnedSessionRequest(details.url, pin) });
-        }
-      : null,
-  );
+  const sandbox = windowHtmlSandboxes.get(window);
+  if (sandbox) {
+    sandbox.applySessionPin(pin);
+  } else {
+    ses.webRequest.onBeforeRequest(
+      pin
+        ? (details, callback) => {
+            callback({ cancel: !allowPinnedSessionRequest(details.url, pin) });
+          }
+        : null,
+    );
+  }
   ses.setCertificateVerifyProc((request, callback) => {
     callback(verifyPinnedCertificate({
       hostname: request.hostname,
@@ -169,13 +191,87 @@ const island = new NotchIsland(route => {
   liveAction(action);
 });
 
+function allowLoopbackVia(): boolean {
+  return !app.isPackaged;
+}
+
+function configuredHubAddress(): HubAddress | undefined {
+  if (hubRoute) {
+    try { return parseHubAddress(hubRoute.primary); } catch { /* fall back to active hub */ }
+  }
+  return hub;
+}
+
+function stopRouteController(): void {
+  routeController?.stop();
+  routeController = undefined;
+}
+
+async function rerouteTo(target: HubAddress): Promise<boolean> {
+  if (quitting || !hubRoute || hub?.url.href === target.url.href) return false;
+  if (setupWindow && !setupWindow.isDestroyed()) return false;
+  const previousHub = hub;
+  try {
+    await replaceMainWindow(target, window => window.destroy());
+    if (quitting || (setupWindow && !setupWindow.isDestroyed())) return false;
+    hub = target;
+    const loaded = await showMain();
+    return Boolean(loaded && !loaded.isDestroyed());
+  } catch {
+    if (!quitting && previousHub && hub?.url.href === target.url.href) {
+      hub = previousHub;
+      await showMain().catch(() => {});
+    }
+    return false;
+  }
+}
+
+function syncRouteController(): void {
+  stopRouteController();
+  if (quitting || !hub || !hubRoute || !mainWindow || mainWindow.isDestroyed()) return;
+  const candidates = routeCandidates(hubRoute, hubPins, { allowLoopbackHTTP: allowLoopbackVia() });
+  if (candidates.length <= 1) return;
+  routeController = new HubRouteController({
+    route: hubRoute,
+    active: hub,
+    pins: hubPins,
+    allowLoopbackHTTP: allowLoopbackVia(),
+    canRecheck: () => !quitting && !screenLocked && !live.busy() && Boolean(mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible()),
+    onReroute: async target => rerouteTo(target.hub),
+  });
+  routeController.start();
+}
+
+function attachFailoverWatch(window: BrowserWindow, owner: HubAddress): void {
+  window.webContents.on("did-fail-load", (_event, _code, errorDescription, validatedURL, isMainFrame) => {
+    if (!isMainFrame || window !== mainWindow || window.isDestroyed()) return;
+    if (inHub(owner, validatedURL) && isConnectivityFailureError(errorDescription)) {
+      void routeController?.handleActiveFailure();
+    }
+  });
+  window.webContents.session.webRequest.onErrorOccurred(details => {
+    if (window !== mainWindow || window.isDestroyed()) return;
+    if (inHub(owner, details.url) && isConnectivityFailureError(details.error)) {
+      void routeController?.handleActiveFailure();
+    }
+  });
+  window.on("show", () => {
+    if (window === mainWindow && !window.isDestroyed()) {
+      void routeController?.recheckPreferred();
+    }
+  });
+}
+
 function navigateFromDeepLink(raw: string): void {
   const link = parseDeepLink(raw);
   if (!link) return;
   if (!hub || !mainWindow || mainWindow.isDestroyed()) { pendingDeepLink = raw; void showSetup(); return; }
   if (link.kind === "open" && link.route) openRoute(mainWindow, link.route);
   if (link.kind === "pair-app") {
-    const pairing = appPairingURL(hub, raw);
+    const pairing = appPairingURL(hub, raw, {
+      ...(hubRoute?.hubId ? { hubId: hubRoute.hubId } : {}),
+      allowLoopbackHTTP: allowLoopbackVia(),
+    });
     if (pairing) {
       void mainWindow?.loadURL(pairing);
     }
@@ -191,7 +287,9 @@ function navigateFromDeepLink(raw: string): void {
 function secureHubWindow(window: BrowserWindow, openAdmin?: (url: string) => void): void {
   const contents = window.webContents;
   const targets = { admin: openAdmin, browser: (url: string) => { void shell.openExternal(url); } };
-  contents.setWindowOpenHandler(({ url }) => {
+  contents.setWindowOpenHandler(details => {
+    if (isSandboxedWindowOpen(details)) return { action: "deny" };
+    const { url } = details;
     openNewWindowLink(hub, url, { ...targets, here: page => { void window.loadURL(page); } });
     return { action: "deny" };
   });
@@ -250,6 +348,7 @@ function createAdminWindow(owner: HubAddress | undefined): BrowserWindow {
       ...(owner ? { partition: hubPartition(owner) } : {}),
     },
   });
+  windowZoom.attach(admin.webContents);
   secureHubWindow(admin);
   admin.once("ready-to-show", () => {
     if (!quitting && !admin.isDestroyed()) admin.show();
@@ -295,6 +394,7 @@ async function showMain(): Promise<BrowserWindow | undefined> {
     if (initial) await mainWindow.loadURL(initial);
     if (quitting || owner !== hub || generation !== hubWindow.generation || mainWindow.isDestroyed()) return undefined;
     mainWindow.show();
+    syncRouteController();
     return mainWindow;
   }
   const saved = await store().read<{ window?: unknown; surfaceStyle?: unknown; themeSource?: unknown }>();
@@ -335,6 +435,7 @@ async function showMain(): Promise<BrowserWindow | undefined> {
     },
   });
   mainWindow = current;
+  windowZoom.attach(current.webContents);
   installHubBadgeReset(current, () => mainWindow, setBadge);
   let surfaceStyle: DesktopSurfaceStyle = initialStyle;
   if (process.platform === "darwin") {
@@ -380,6 +481,12 @@ async function showMain(): Promise<BrowserWindow | undefined> {
   // Hub Admin opens beside this window, never in it; it closes with this window, whose hub it belongs to.
   const admin = new AdminWindow(() => createAdminWindow(owner));
   secureHubWindow(current, url => { admin.open(url); });
+  // Tier 1 native HTML sandbox (ADR-2): frame-level navigation + webRequest blocking and non-persistent detached views.
+  const htmlSandbox = new HtmlSandboxController(current, {
+    getPin: () => activePinFor(owner),
+  });
+  windowHtmlSandboxes.set(current, htmlSandbox);
+  htmlSandbox.install();
   closeToTray(current, () => quitting);
   // A call ringing in this window's page (ring.ts, #21403): its notification's Answer and Decline, the Dock bouncing
   // (the taskbar flashing elsewhere), and the window shown in front without taking the keyboard.
@@ -441,6 +548,7 @@ async function showMain(): Promise<BrowserWindow | undefined> {
       applyDesktopThemeSource(nativeTheme, theme, () => applySurfaceStyle(current, surfaceStyle));
       void store().update({ themeSource: theme });
     },
+    htmlSandbox,
   });
   const save = () => {
     if (current.isDestroyed() || current.isMinimized()) return;
@@ -463,7 +571,7 @@ async function showMain(): Promise<BrowserWindow | undefined> {
   // The island's state is this page's (#7669): once the page is gone (a hub change destroys this window, its renderer
   // crashed), the island forgets it, so nothing of this hub stays at the notch; a newer page's state stays.
   current.webContents.on("render-process-gone", () => island.forget(page));
-  current.once("closed", () => { nativeTheme.removeListener("updated", onThemeUpdated); removeIPC(); island.forget(page); admin.close(); if (mainWindow === current) mainWindow = undefined; });
+  current.once("closed", () => { nativeTheme.removeListener("updated", onThemeUpdated); removeIPC(); htmlSandbox.dispose(); island.forget(page); admin.close(); if (mainWindow === current) mainWindow = undefined; });
   if (owner) {
     await applySessionPin(current, owner);
     const targetURL = pendingInitialURL && pendingInitialURL.origin === owner.url.origin && inHub(owner, pendingInitialURL.href)
@@ -474,6 +582,7 @@ async function showMain(): Promise<BrowserWindow | undefined> {
       await current.loadURL(targetURL);
     } catch (error) {
       removeIPC();
+      htmlSandbox.dispose();
       if (mainWindow === current) mainWindow = undefined;
       if (!current.isDestroyed()) current.destroy();
       if (owner === hub && generation === hubWindow.generation) connectionFailed = true;
@@ -482,11 +591,14 @@ async function showMain(): Promise<BrowserWindow | undefined> {
     }
     if (quitting || owner !== hub || generation !== hubWindow.generation || current.isDestroyed()) {
       removeIPC();
+      htmlSandbox.dispose();
       if (mainWindow === current) mainWindow = undefined;
       if (!current.isDestroyed()) current.destroy();
       return undefined;
     }
     connectionFailed = false;
+    attachFailoverWatch(current, owner);
+    syncRouteController();
     return current;
   }
   return undefined;
@@ -522,6 +634,7 @@ async function showSetup(): Promise<void> {
     },
   });
   setupWindow = setup;
+  windowZoom.attach(setup.webContents);
   setup.once("ready-to-show", () => {
     if (!quitting && !setup.isDestroyed()) setup.show();
   });
@@ -529,6 +642,7 @@ async function showSetup(): Promise<void> {
     generation?: number;
     next: HubAddress;
     previousHub: HubAddress | undefined;
+    previousRoute: SavedHubRoute | undefined;
     previousPins: Record<string, string>;
     previousConnectionFailed: boolean;
     persisting?: boolean;
@@ -550,6 +664,7 @@ async function showSetup(): Promise<void> {
       const currentOwner = hub === attempt.next || hub === attempt.previousHub;
       if (currentGeneration && currentOwner) {
         hub = attempt.previousHub;
+        hubRoute = attempt.previousRoute;
         hubPins = attempt.previousPins;
         connectionFailed = attempt.previousConnectionFailed;
         pendingInitialURL = undefined;
@@ -579,14 +694,14 @@ async function showSetup(): Promise<void> {
     }
   });
   const removeIPC = installSetupIPC(setup, {
-    hub: () => hub,
+    hub: () => configuredHubAddress(),
     hasMainWindow: () => Boolean(mainWindow && !mainWindow.isDestroyed()),
     connectionFailed: () => connectionFailed,
     onVerifiedLinkPin: pin => {
       if (isValidPin(pin.fp)) verifiedLinkPins.set(pin.origin, pin.fp);
     },
     connect: async (raw: string): Promise<ConnectResponse> => {
-      const parsed = parseConnectInput(raw);
+      const parsed = parseConnectInput(raw, { allowLoopbackHTTP: allowLoopbackVia() });
       if (parsed.kind === "link-pair") {
         return {
           ok: false,
@@ -596,30 +711,85 @@ async function showSetup(): Promise<void> {
           error: "This is a Persona Link pairing code for running Agents on this computer.",
         };
       }
-      const next = parsed.hub;
       const verifiedPin = parsed.pin ?? (() => {
-        const fp = verifiedLinkPins.get(next.url.origin);
-        return fp && isValidPin(fp) ? { origin: next.url.origin, fp } : undefined;
+        const fp = verifiedLinkPins.get(parsed.hub.url.origin);
+        return fp && isValidPin(fp) ? { origin: parsed.hub.url.origin, fp } : undefined;
       })();
+      let next: HubAddress = parsed.hub;
+      let nextInitialURL: string | undefined = parsed.autoSignIn ? parsed.initialURL : undefined;
+      let nextRoute: SavedHubRoute | undefined;
+
+      if (usesViaPairing(parsed)) {
+        const probeAbort = new AbortController();
+        const cancelProbe = () => probeAbort.abort();
+        setup.once("closed", cancelProbe);
+        let probed;
+        try {
+          probed = await probePairing(pairingCandidates(parsed), { signal: probeAbort.signal });
+        } finally {
+          if (!setup.isDestroyed()) setup.removeListener("closed", cancelProbe);
+        }
+        if (quitting || setup.isDestroyed()) {
+          return { ok: false, replaced: true, error: "The hub connection was replaced before it finished." };
+        }
+        if (!probed.winner) {
+          if (probed.tried.some(t => t.outcome === "not_your_hub")) {
+            return {
+              ok: false,
+              errorCode: "unknown",
+              error: "This hub does not match the pairing link.",
+            };
+          }
+          const primaryError = probed.tried[0]?.error;
+          const info = classifyConnectError(primaryError ?? new Error("ERR_CONNECTION_REFUSED"), Boolean(verifiedPin));
+          return {
+            ok: false,
+            errorCode: info.code,
+            ...(info.technical ? { technical: info.technical } : {}),
+            error: "Could not reach the hub or any linked member.",
+          };
+        }
+        next = probed.winner.hub;
+        nextInitialURL = withInitialToken(probed.winner.hub, parsed.initialURL);
+        nextRoute = buildSavedHubRoute({
+          primary: parsed.hub,
+          hubId: parsed.hubId,
+          ...(parsed.alt ? { alt: parsed.alt } : {}),
+          ...(parsed.via ? { via: parsed.via } : {}),
+          ...(!probed.winner.center ? { answeredMember: probed.winner.hub } : {}),
+        });
+      } else if (!parsed.autoSignIn && hubRoute && parsed.hub.url.href === hubRoute.primary) {
+        nextRoute = hubRoute;
+        const picked = await pickRoute(routeCandidates(hubRoute, hubPins, { allowLoopbackHTTP: allowLoopbackVia() }));
+        if (picked) next = picked.hub;
+      }
+
       const previous = connectQueue;
       let generation: number | undefined;
       const run = async (): Promise<ConnectResponse> => {
       if (quitting || setup.isDestroyed()) return { ok: false, replaced: true, error: "The hub connection was replaced before it finished." };
       const previousHub = hub;
+      const previousRoute = hubRoute;
       const previousPins = { ...hubPins };
-      const attempt: ConnectionAttempt = { next, previousHub, previousPins, previousConnectionFailed: connectionFailed };
+      const attempt: ConnectionAttempt = { next, previousHub, previousRoute, previousPins, previousConnectionFailed: connectionFailed };
       activeConnection = attempt;
       try {
+        stopRouteController();
         await replaceMainWindow(next, window => window.destroy());
         if (quitting || setup.isDestroyed()) return { ok: false, replaced: true, error: "The hub connection was replaced before it finished." };
         const generationValue = hubWindow.generation;
         generation = generationValue;
         attempt.generation = generationValue;
         hub = next;
-        if (verifiedPin) {
-          hubPins = { ...hubPins, [verifiedPin.origin]: verifiedPin.fp };
+        hubRoute = nextRoute;
+        if (verifiedPin || parsed.altPins) {
+          hubPins = {
+            ...hubPins,
+            ...(parsed.altPins ?? {}),
+            ...(verifiedPin ? { [verifiedPin.origin]: verifiedPin.fp } : {}),
+          };
         }
-        pendingInitialURL = parsed.autoSignIn ? { origin: next.url.origin, href: parsed.initialURL } : undefined;
+        pendingInitialURL = nextInitialURL ? { origin: next.url.origin, href: nextInitialURL } : undefined;
         const loadedWindow = await showMain();
         // An obsolete or destroyed load cannot persist or close setup.
         if (generation !== hubWindow.generation || hub?.url.href !== next.url.href ||
@@ -629,14 +799,21 @@ async function showSetup(): Promise<void> {
         try {
           attempt.persisting = true;
           await store().update({ hub: next.url.href });
-          if (verifiedPin) {
+          await store().update(
+            nextRoute
+              ? { hub: nextRoute.primary, hubRoute: nextRoute }
+              : { hubRoute: undefined },
+          );
+          if (verifiedPin || parsed.altPins) {
             await store().update({ pins: hubPins });
           }
         } catch (error) {
           // Do not leave a live window using a hub that the setup state no longer owns.
           if (generation === hubWindow.generation && hub?.url.href === next.url.href) {
             hub = undefined;
+            hubRoute = previousRoute;
             hubPins = previousPins;
+            stopRouteController();
             hubWindow.replace();
             const failedWindow = mainWindow;
             mainWindow = undefined;
@@ -665,10 +842,12 @@ async function showSetup(): Promise<void> {
         }
         const info = classifyConnectError(error, Boolean(activePinFor(next)));
         hub = previousHub;
+        hubRoute = previousRoute;
         hubPins = previousPins;
         pendingInitialURL = undefined;
         connectionFailed = attempt.previousConnectionFailed;
         hubWindow.replace();
+        syncRouteController();
         return {
           ok: false,
           errorCode: info.code,
@@ -713,10 +892,10 @@ else {
       mainWindow.webContents.send("desktop:presence-changed", presence);
     };
     powerMonitor.on("lock-screen", () => { screenLocked = true; publishPresence(); });
-    powerMonitor.on("unlock-screen", () => { screenLocked = false; publishPresence(); });
+    powerMonitor.on("unlock-screen", () => { screenLocked = false; publishPresence(); void routeController?.recheckPreferred(); });
     powerMonitor.on("suspend", () => { screenLocked = true; publishPresence(); });
     // Resume by itself is not proof that the person unlocked the computer; only unlock-screen restores presence.
-    powerMonitor.on("resume", publishPresence);
+    powerMonitor.on("resume", () => { publishPresence(); void routeController?.recheckPreferred(); });
     presenceTimer = setInterval(publishPresence, 30_000);
     const strings = await loadStrings(join(import.meta.dirname, "locales"), desktopLocale(app.getLocale()));
     liveLabels = {
@@ -737,6 +916,8 @@ else {
     if (applicationMenu) {
       Menu.setApplicationMenu(Menu.buildFromTemplate(applicationMenu));
       app.setAboutPanelOptions({ applicationName: "Persona" });
+    } else {
+      windowZoom.connectMenu(Menu.getApplicationMenu());
     }
     // The first check starts here, before any window loads; its state is kept until the tray exists to show it.
     let tray: DesktopTray | undefined;
@@ -746,7 +927,8 @@ else {
       prepareQuit: () => { quitting = true; },
       mayQuit,
     });
-    const saved = await store().read<{ hub?: string; island?: boolean; pins?: Record<string, string> }>();
+    const saved = await store().read<{ hub?: string; hubRoute?: unknown; island?: boolean; pins?: Record<string, string>; zoomFactor?: unknown }>();
+    windowZoom.restore(saved?.zoomFactor);
     if (saved?.pins && typeof saved.pins === "object" && !Array.isArray(saved.pins)) {
       for (const [origin, fp] of Object.entries(saved.pins)) {
         if (typeof fp === "string" && isValidPin(fp)) {
@@ -757,6 +939,13 @@ else {
       }
     }
     try { hub = parseHubAddress(process.env.PERSONA_HUB_URL ?? saved?.hub ?? ""); } catch { hub = undefined; }
+    hubRoute = hub && !process.env.PERSONA_HUB_URL
+      ? parseSavedHubRoute(saved?.hubRoute, { expectedPrimary: hub, allowLoopbackHTTP: allowLoopbackVia() })
+      : undefined;
+    if (hub && hubRoute) {
+      const picked = await pickRoute(routeCandidates(hubRoute, hubPins, { allowLoopbackHTTP: allowLoopbackVia() }));
+      if (picked) hub = picked.hub;
+    }
     if (saved?.island === true) island.setEnabled(true);
     for (const scheme of ["persona", "jarvis"]) {
       if (!app.isDefaultProtocolClient(scheme)) app.setAsDefaultProtocolClient(scheme);
@@ -786,6 +975,14 @@ app.on("before-quit", event => {
   if (event.defaultPrevented) return; // kept on (a call or a recording is live, above)
   quitting = true;
   if (presenceTimer) clearInterval(presenceTimer);
+  stopRouteController();
+});
+app.on("will-quit", event => {
+  // Preserve the last zoom when a shortcut is immediately followed by a normal quit.
+  const savingZoom = windowZoom.pendingSave();
+  if (!savingZoom) return;
+  event.preventDefault();
+  void savingZoom.then(() => app.quit());
 });
 app.on("window-all-closed", () => {
   // Closing to the tray deliberately keeps the app alive; an explicit Quit exits on every platform.

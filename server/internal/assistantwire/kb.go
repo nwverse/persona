@@ -154,6 +154,17 @@ var (
 	KBArchivedChatsMethod = buswire.Method[KBPosts, KBArchivedChatsResult]{Name: MethodKBArchivedChats}
 )
 
+// The knowledge base's bus methods and events are its kernel module's (module_methods.go; the assistant's
+// internal/assistant/knowledge registers them), in the order its own switches had them.
+func init() {
+	addModuleMethods(MethodKBProviderCheckpoint, MethodKBProviderSentMarkers, MethodKBBodylessItems, MethodKBList,
+		MethodKBRecent, MethodKBGet, MethodKBDay, MethodKBExtensionDay, MethodKBSearch, MethodKBUpdate,
+		MethodKBExtensionUpdate, MethodKBExtensionPutRecording, MethodKBPutRecording, MethodKBExtensionPutDoc,
+		MethodKBPutDoc, MethodKBOwner, MethodKBContext, MethodKBProjects, MethodKBForget, MethodKBPostsPut,
+		MethodKBPostsComments, MethodKBPostsPending, MethodKBArchivedChats)
+	addModuleEvents(EventKBKick, EventKBAgentTurn)
+}
+
 // KBKick is EventKBKick's params: the connector that has something new, and what (a connector scope: chats, items).
 type KBKick struct {
 	Connector string `json:"connector,omitempty"`
@@ -194,6 +205,9 @@ type KBSettings struct {
 	// LarkMinutes is kb.lark_minutes, importing the owner's Lark minutes and document titles through lark-cli (nil or
 	// not enabled: off). Like History it is read afresh every round, so a change never reopens the knowledge base.
 	LarkMinutes *KBLarkMinutes `json:"lark_minutes,omitempty"`
+	// ProjectsExistingOnly enables top-down project governance: automatic compression only classifies into existing
+	// projects and never auto-creates new standalone top-level projects; explicit user creation still works.
+	ProjectsExistingOnly bool `json:"projects_existing_only,omitempty"`
 }
 
 // KBSourceChatID identifies a chat in its connector account, before filing in the knowledge base.

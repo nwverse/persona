@@ -166,9 +166,10 @@ public nonisolated enum ExtensionScheduleState: Codable, Hashable, Sendable {
 
 /// The newest occurrence's outcome: `ok` the program finished without error; `failed` the program returned a typed
 /// RPC error with a kept `error_code`; `interrupted` the run lost its lease, timed out or was replaced (a durable job
-/// may retry the same run id); `skipped` the occurrence was not run, with a `skip_reason`; `running` an open
-/// occurrence has a live lease (the view shows its `attempt`). Closed: a client decodes a newer value as unknown and
-/// uses the localized `status_text`.
+/// may retry the same run id); a lease-loss crash is written as a closed record carrying `started` but omitting
+/// `finished` and `duration_ms`, since the real end is unknown; `skipped` the occurrence was not run, with a
+/// `skip_reason`; `running` an open occurrence has a live lease (the view shows its `attempt`). Closed: a client
+/// decodes a newer value as unknown and uses the localized `status_text`.
 /// A value this app does not know decodes to .unknown with the raw value, and encodes back as it came.
 public nonisolated enum ExtensionScheduleRunStatus: Codable, Hashable, Sendable {
     case ok
@@ -287,16 +288,25 @@ public nonisolated struct ExtensionScheduleRule: Codable, Hashable, Sendable {
 
 /// One occurrence of a scheduled job: the open run with a live lease, or the newest closed record from the job's
 /// history (at most 20, newest first). The stored record carries no localized words; the owner view fills
-/// `status_text` in the request language.
+/// `status_text` in the request language. A closed `interrupted` record for a run whose lease expired (a crash) keeps
+/// its stamped `started` and `start_delay_ms` but omits `finished` and `duration_ms`: the process died without a
+/// finish, so the real end instant and execution duration are unknowable and the discovery clock is not the run's
+/// finish.
 public nonisolated struct ExtensionScheduleRun: Codable, Hashable, Sendable {
     /// The occurrence id; the same value across a durable job's retries.
     public var run: ExtensionScheduleRunID
     /// The occurrence's scheduled due time as RFC 3339 UTC. Late interval occurrences keep their original due time;
     /// missed cron occurrences are recorded against it.
     public var due: String
-    /// When the manager stamped the run as started; absent for an occurrence that was skipped before dispatch.
+    /// When the manager stamped the run as started. It is present for every attempt that reached dispatch, including
+    /// a closed `interrupted` crash record whose lease expired: the stamped start is the only known instant of that
+    /// attempt. It is absent for an occurrence skipped before dispatch (`skipped` with `missed` or `unavailable`).
     public var started: String?
-    /// When the run closed (ok, failed, interrupted or skipped record written); absent while `status` is `running`.
+    /// When the run reached a known close with a known end instant (an `ok` or `failed` record, or an `interrupted`
+    /// outcome classified from a returned error, timeout, drop or replacement). Absent while `status` is `running`.
+    /// It is also absent on a closed `interrupted` crash record discovered after the lease expired: the run died with
+    /// the process and no finish was written, so the real end instant is unknowable and the manager must not
+    /// substitute the discovery clock.
     public var finished: String?
     /// The occurrence's current outcome.
     public var status: ExtensionScheduleRunStatus
@@ -311,13 +321,21 @@ public nonisolated struct ExtensionScheduleRun: Codable, Hashable, Sendable {
     /// Why the occurrence was skipped when `status` is `skipped`; absent otherwise.
     public var skipReason: ExtensionScheduleSkipReason?
     /// Start delay in milliseconds: `started - due`, the queueing and scheduling latency separate from execution
-    /// time; absent when the run never started.
-    public var startDelayMs: Int?
-    /// Execution duration in milliseconds: `finished - started`; absent while the run is still running or never
-    /// started.
+    /// time; absent when the run never started. An explicit 0 is a real measured delay and stays on the wire (the Go
+    /// field is a pointer so zero is not omitted). Every client reads it as a 64-bit integer: a late interval
+    /// occurrence is dispatched with its original due time however late, so this value can exceed the 32-bit
+    /// millisecond range (2,147,483,647 ms, about 24.9 days).
+    public var startDelayMs: Int64?
+    /// Execution duration in milliseconds: `finished - started`. Present only when both `started` and a known
+    /// `finished` are present; an explicit 0 is a valid instant finish and stays on the wire (the Go field is a
+    /// pointer so zero is not omitted). Absent while the run is still running, when it never started, or on a crash
+    /// `interrupted` record whose finish is unknown, so the manager never sends the length of the whole outage. A
+    /// known run is bounded by the lease and the schedule call timeout and stays within the generated integer widths;
+    /// the Android model reads this field as a nullable 32-bit `Int`, which is why an unbounded fabricated outage
+    /// duration must never be produced.
     public var durationMs: Int?
 
-    public init(run: ExtensionScheduleRunID = ExtensionScheduleRunID(""), due: String = "", started: String? = nil, finished: String? = nil, status: ExtensionScheduleRunStatus = .unknown(""), statusText: String? = nil, attempt: Int = 0, errorCode: ExtensionScheduleErrorCode? = nil, skipReason: ExtensionScheduleSkipReason? = nil, startDelayMs: Int? = nil, durationMs: Int? = nil) {
+    public init(run: ExtensionScheduleRunID = ExtensionScheduleRunID(""), due: String = "", started: String? = nil, finished: String? = nil, status: ExtensionScheduleRunStatus = .unknown(""), statusText: String? = nil, attempt: Int = 0, errorCode: ExtensionScheduleErrorCode? = nil, skipReason: ExtensionScheduleSkipReason? = nil, startDelayMs: Int64? = nil, durationMs: Int? = nil) {
         self.run = run
         self.due = due
         self.started = started
@@ -356,15 +374,16 @@ public nonisolated struct ExtensionScheduleRun: Codable, Hashable, Sendable {
         self.attempt = (try? c.decodeIfPresent(Int.self, forKey: .attempt)) ?? 0
         self.errorCode = try? c.decodeIfPresent(ExtensionScheduleErrorCode.self, forKey: .errorCode)
         self.skipReason = try? c.decodeIfPresent(ExtensionScheduleSkipReason.self, forKey: .skipReason)
-        self.startDelayMs = try? c.decodeIfPresent(Int.self, forKey: .startDelayMs)
+        self.startDelayMs = try? c.decodeIfPresent(Int64.self, forKey: .startDelayMs)
         self.durationMs = try? c.decodeIfPresent(Int.self, forKey: .durationMs)
     }
 }
 
 /// One row of the owner-facing Automatic runs section on an extension's page (#13402, design section 8): the
 /// translated title, the typed rule with its server-worded `rule_text`, the server-computed state, the next due time
-/// while on, and the newest run. The section lists every manifest job, including switched-off ones; the per-job
-/// switch is the existing contribution switch elsewhere on the page.
+/// while on with its server-worded `next_text` in the owner's zone and language, and the newest run. The section
+/// lists every manifest job, including switched-off ones; the per-job switch is the existing contribution switch
+/// elsewhere on the page.
 public nonisolated struct ExtensionScheduleView: Codable, Hashable, Sendable {
     /// The job's contribution id, unique within the extension.
     public var id: ExtensionScheduleID
@@ -384,11 +403,20 @@ public nonisolated struct ExtensionScheduleView: Codable, Hashable, Sendable {
     /// The next due time as RFC 3339 UTC while the job is `on`; absent when the job is off or held and the schedule
     /// is paused.
     public var nextRun: String?
+    /// The next run as one owner-facing phrase written by the server in the request language and in the owner's time
+    /// zone — the same zone the scheduler reads the cron rule in (the manager's configured owner zone, falling back
+    /// to the machine zone), and the same language as `rule_text`. It carries a short unambiguous zone label (the UTC
+    /// offset, for example `GMT+8` or `GMT-5`), so a reader on a device in another zone is never misled; for example
+    /// `Next: Mon, Dec 7, 07:00 GMT+8`, worded the same way in Chinese and Japanese. Present exactly when `next_run`
+    /// is present (state `on` with a due pointer); absent for `off`, `held` and paused rows and when the store has no
+    /// row. Clients show this verbatim and never derive the owner's zone; `next_run` stays unchanged as the RFC 3339
+    /// UTC instant for older clients and for the older-hub fallback.
+    public var nextText: String?
     /// The newest run record, or absent when the job has never run (for example an interval job armed before its
     /// first occurrence).
     public var lastRun: ExtensionScheduleRun?
 
-    public init(id: ExtensionScheduleID = ExtensionScheduleID(""), title: String = "", rule: ExtensionScheduleRule = ExtensionScheduleRule(), ruleText: String = "", durable: Bool? = nil, state: ExtensionScheduleState = .unknown(""), nextRun: String? = nil, lastRun: ExtensionScheduleRun? = nil) {
+    public init(id: ExtensionScheduleID = ExtensionScheduleID(""), title: String = "", rule: ExtensionScheduleRule = ExtensionScheduleRule(), ruleText: String = "", durable: Bool? = nil, state: ExtensionScheduleState = .unknown(""), nextRun: String? = nil, nextText: String? = nil, lastRun: ExtensionScheduleRun? = nil) {
         self.id = id
         self.title = title
         self.rule = rule
@@ -396,6 +424,7 @@ public nonisolated struct ExtensionScheduleView: Codable, Hashable, Sendable {
         self.durable = durable
         self.state = state
         self.nextRun = nextRun
+        self.nextText = nextText
         self.lastRun = lastRun
     }
 
@@ -407,6 +436,7 @@ public nonisolated struct ExtensionScheduleView: Codable, Hashable, Sendable {
         case durable
         case state
         case nextRun = "next_run"
+        case nextText = "next_text"
         case lastRun = "last_run"
     }
 
@@ -419,6 +449,7 @@ public nonisolated struct ExtensionScheduleView: Codable, Hashable, Sendable {
         self.durable = try? c.decodeIfPresent(Bool.self, forKey: .durable)
         self.state = (try? c.decodeIfPresent(ExtensionScheduleState.self, forKey: .state)) ?? .unknown("")
         self.nextRun = try? c.decodeIfPresent(String.self, forKey: .nextRun)
+        self.nextText = try? c.decodeIfPresent(String.self, forKey: .nextText)
         self.lastRun = try? c.decodeIfPresent(ExtensionScheduleRun.self, forKey: .lastRun)
     }
 }

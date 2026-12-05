@@ -1,5 +1,7 @@
 # Lessons: assistant (headless Claude / Codex)
 
+- An `ask_user` question with no explicit deadline has a zero `askTodo.Deadline`, so `askTodoDeadlineDue` can never select it. The independent `todos.review_at` clock is the review path for those cards; do not invent a deadline that would also trigger default answers or overdue pushes. An expiry-only lifecycle claim needs its own observation fence, and finishing a claimed round must compare against that claim's `review_at` lease rather than a value reread after another worker may have stolen the lease.
+
 - A copy of an assistant chat is an ordinary chat with every tool unless its origin says otherwise. Branch to new chat
   copies the transcript and the supervision instructions, and the hub sees an ordinary conversation: it may supervise what
   it starts (`liveSideSupervisor`), send to Agents and leads, and raise its own cards, while the model believes it is the
@@ -1271,6 +1273,10 @@ Keep the deduplication key independent of the Inbox row and the binding that mat
 the same comment, and the row can collect a later comment while the first is waiting for its digest. Commit the
 source receipt with the Inbox write. Reserve only one action owner and pin the delivery before contacting the
 Agent. Record uncertain delivery against that recipient so a restarted worker does not try another one.
+
+Record routing ownership when journaling the receipt. Record triage after an Inbox rule or the routing model has
+classified the update. When a cursor carries several source events, keep each event's routing decision in its own
+receipt. A single event's chatter verdict cannot fold the rest of that batch.
 
 ## Recovery attempts follow the checkpointed session (#18343)
 

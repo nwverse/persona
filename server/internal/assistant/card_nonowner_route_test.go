@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_cards_views
+
 package assistant
 
 import (
@@ -11,22 +13,6 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
 )
-
-func hasRelayFrom(s *Service, to, from, needle string) bool {
-	for _, m := range append(laterFor(s, to), queuedRelays(s, to)...) {
-		if m.From == from && (needle == "" || strings.Contains(m.Text, needle)) {
-			return true
-		}
-	}
-	s.fleet.mu.Lock()
-	defer s.fleet.mu.Unlock()
-	for _, p := range s.fleet.interactions {
-		if p.route != nil && !p.route.standaloneUntil.IsZero() && p.route.at() == to && (needle == "" || strings.Contains("interaction_id="+p.ix.ID, needle)) && s.inputCardSource(p.ix, false) == from {
-			return true
-		}
-	}
-	return false
-}
 
 // Source 1 (agent_permission): non-six-class tool permissions from an unsupervised agent go to the main
 // conversation instead of pushing to the owner, while six-class permissions (secret/form, outward/delete
@@ -193,24 +179,6 @@ func TestStandalonePermissionReturnsToAppWhenMainIsUnavailable(t *testing.T) {
 	}
 	if n := e.pushesOf(ix.ID); n != 0 {
 		t.Fatalf("permission fallback pushed %d times", n)
-	}
-}
-
-func TestStandalonePermissionResolvedWhileQueued(t *testing.T) {
-	e := newRouteEnv(t, nil, true)
-	busyMain(t, e)
-	ix := askPermission("ix_standalone_resolved", "standalone-agent")
-	ix.ToolInput = json.RawMessage(`{"command":"git status"}`)
-	done := e.raise(ix)
-	waitFor(t, "permission queued before resolution", func() bool { return len(queuedRelays(e.s, "conv1")) == 1 })
-	if err := e.s.resolve(ix.ID, proto.Resolution{Dismiss: true}); err != nil {
-		t.Fatal(err)
-	}
-	answerOf(t, done)
-	e.supervisorState(proto.StatusIdle, proto.StatusIdle)
-	waitFor(t, "resolved permission removed from the queue", func() bool { return len(queuedRelays(e.s, "conv1")) == 0 })
-	if n := len(e.f.noticesTo("conv1")); n != 0 {
-		t.Fatalf("main conversation received %d messages about a resolved permission", n)
 	}
 }
 
@@ -751,24 +719,6 @@ func TestScheduleFailedGoesToSupervisorOrMainAndBriefFallbackStillPushes(t *test
 	waitFor(t, "brief_fallback pushed to owner", func() bool {
 		return cardsToday(t, s)[cardBriefFallback].N == 1
 	})
-}
-
-func withTurn(t *testing.T, e *routeEnv, input proto.Item) {
-	t.Helper()
-	e.f.mu.Lock()
-	e.f.items = []proto.Item{input}
-	e.f.mu.Unlock()
-}
-
-func ownerTurnAsk(id, session, toolUse, question string) proto.Interaction {
-	ix := askQuestion(id, session)
-	ix.ToolName = "AskUserQuestion"
-	ix.ToolUseID = toolUse
-	ix.Questions = []proto.Question{{
-		Question: question, Header: "Ask",
-		Options: []proto.QuestionOption{{Label: "Yes"}, {Label: "No"}},
-	}}
-	return ix
 }
 
 func ownerQuestionScreenCard(id, session, question string) proto.Interaction {

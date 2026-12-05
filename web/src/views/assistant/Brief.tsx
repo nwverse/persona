@@ -7,6 +7,7 @@ import { CriterionReviewActions } from "./CriterionReviewActions";
 import { VerificationFollowUp } from "./VerificationFollowUp";
 import { EvidenceLinks } from "./EvidenceLink";
 import { leaveChat, openAgent, openTask } from "../../lib/handoff";
+import { clickLink, linkHref } from "../../lib/links";
 import { conversationRoute } from "../../lib/conversation-page";
 import { type ReactNode, Suspense, useEffect, useRef, useState } from "react";
 import { lazyPage } from "../../lib/lazy-page";
@@ -16,7 +17,8 @@ import { updateTodo, type Todo } from "../../lib/todos";
 import { sameManager } from "../../lib/manager-choice";
 import { timeNs } from "../../lib/times";
 import { briefBody } from "../../lib/brief-rows";
-import { acceptBrief, feedItemManager, failedKey, handledLater, type BriefBody, type BriefRow, type FeedItem } from "../../lib/feed";
+import { acceptBrief, feedItemManager, failedKey, type BriefBody, type BriefRow, type FeedItem } from "../../lib/feed";
+import { handledLater } from "../../lib/feed-actions";
 import { safeWebURL, shortDuration } from "../../lib/format";
 import { formatDate, t } from "../../i18n";
 import { Button, cx, toast } from "../../ui/atoms";
@@ -67,7 +69,7 @@ function RowOpen({ row }: { row: BriefRow }) {
   const { machine_id: mid, session_id: sid } = row;
   if (mid && sid) return <Button title={title} onClick={() => openChat(mid, sid)}>{t("assistant-brief.open")}</Button>;
   const link = webLink(row.link);
-  return link ? <Button href={link} title={title}>{t("assistant-brief.open")}</Button> : null;
+  return link ? <Button href={linkHref(link)} onClick={(e) => clickLink(e, link, row.title)} title={title}>{t("assistant-brief.open")}</Button> : null;
 }
 
 /** What a row's meta line is made of: numbers and text only. A row typed as BriefRow cannot carry an object here: a

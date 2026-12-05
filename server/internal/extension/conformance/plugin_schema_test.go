@@ -231,12 +231,24 @@ var goTypes = map[string]any{
 
 	// The manager asks a routine_facts contribution with the generated wire params and reads its answer into the
 	// generated result (extmgr/routine_contributions.go), re-checking it before the routine uses it.
-	"RoutineFactsParams":       wire.RoutineFactsParams{},
-	"RoutineFactsResult":       wire.RoutineFactsResult{},
+	"RoutineFactsParams": wire.RoutineFactsParams{},
+	"RoutineFactsResult": wire.RoutineFactsResult{},
+
+	// The extension SDK answers schedule.run from Program.Schedules (sdk/go/ext/schedules.go); the manager-side
+	// scheduler that sends the call lands in the later runner slice of #13402.
+	"ScheduleRunParams":        wire.ScheduleRunParams{},
+	"ScheduleRunResult":        wire.ScheduleRunResult{},
 	"InboxScopeListParams":     wire.InboxScopeListParams{},
 	"InboxScopeListResult":     wire.InboxScopeListResult{},
 	"InboxScopeChannelsParams": wire.InboxScopeChannelsParams{},
 	"InboxScopeChannelsResult": wire.InboxScopeChannelsResult{},
+
+	// The mcp_tools protocol's calls (schema/extension/mcp_tools.schema.json, #13401) use the generated wire params and
+	// results; the manager's call path that sends them lands in the following #13401 slices.
+	"MCPToolCallParams":     wire.MCPToolCallParams{},
+	"MCPToolDoParams":       wire.MCPToolDoParams{},
+	"MCPToolCallResult":     wire.MCPToolCallResult{},
+	"MCPToolDescribeResult": wire.MCPToolDescribeResult{},
 
 	// The manager asks a model_channels contribution with the generated wire params and reads its live spec into
 	// the generated result (extmgr/extension_model_channels.go), validating before applying to stored channels.
@@ -591,6 +603,23 @@ func (s schemas) compare(t *testing.T, at string, node map[string]any, g reflect
 	for g.Kind() == reflect.Pointer {
 		g = g.Elem()
 	}
+	switch asString(node["x-legacy-type"]) {
+	case "string":
+		if g.Kind() != reflect.String {
+			t.Errorf("%s: x-legacy-type says string, Go has %s", at, g)
+		}
+		return
+	case "number":
+		if g.Kind() != reflect.Float64 && g.Kind() != reflect.Float32 {
+			t.Errorf("%s: x-legacy-type says number, Go has %s", at, g)
+		}
+		return
+	case "map:string":
+		if g.Kind() != reflect.Map || g.Elem().Kind() != reflect.String {
+			t.Errorf("%s: x-legacy-type says map:string, Go has %s", at, g)
+		}
+		return
+	}
 	if ref, ok := node["$ref"].(string); ok {
 		name, target := s.ref(t, ref)
 		if target["type"] == "string" {
@@ -732,6 +761,11 @@ func (s schemas) compare(t *testing.T, at string, node map[string]any, g reflect
 	case "object":
 		props, _ := node["properties"].(map[string]any)
 		if props == nil && node["additionalProperties"] != false {
+			if g.Kind() == reflect.Struct && g.Implements(marshalerType) && reflect.PointerTo(g).Implements(unmarshalerType) {
+				if f, ok := g.FieldByName("AdditionalProperties"); ok && f.Type.Kind() == reflect.Map {
+					return
+				}
+			}
 			kind(reflect.Map)
 			if ap, ok := node["additionalProperties"].(map[string]any); ok && g.Kind() == reflect.Map {
 				s.compare(t, at+"{}", ap, g.Elem(), seen)

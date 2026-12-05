@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/segmentrotate"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -98,6 +99,8 @@ type conversationSwitchBatch struct {
 	Fallback *conversationSwitchFallback `json:"fallback,omitempty"`
 	// MachineFallback marks a batch automatic cross-machine failover opened (machine_fallback.go).
 	MachineFallback *conversationSwitchMachineFallback `json:"machine_fallback,omitempty"`
+	// AutoFresh marks a batch automatic idle fresh_segment rotation opened (auto_fresh_segment.go).
+	AutoFresh *conversationSwitchAutoFresh `json:"auto_fresh,omitempty"`
 }
 
 type conversationSwitchState struct {
@@ -118,7 +121,8 @@ type conversationSwitchBook struct {
 	scheduled bool
 	idle      bool
 	// due: when a usage-limit fallback next needs a look though nothing is under way (its restore); zero: none.
-	due time.Time
+	due       time.Time
+	autoFresh segmentrotate.Book
 }
 
 // settle records what state leaves to do, with b.mu held: idle when no item is under way and no fallback has its
@@ -793,6 +797,9 @@ func (s *Service) runConversationSwitchesLocked(ctx context.Context, state *conv
 	if s.machineFallbacksLocked(ctx, state, now) {
 		changed = true
 	}
+	if s.autoFreshSegmentsLocked(state, now) {
+		changed = true
+	}
 	return changed
 }
 
@@ -1138,7 +1145,7 @@ func (s *Service) toolConversationsSwitch(ctx context.Context, machine, self str
 	a.Machine = defaultMachine
 	resolve := func(ctx context.Context, targetMachine, id string) (proto.Session, error) {
 		if explicitMachine == "" && (targetMachine == "" || targetMachine == defaultMachine) {
-			row, err := s.ownSpaceConversation(ctx, self, id)
+			row, err := s.accessibleConversation(ctx, self, id)
 			if err != nil {
 				return proto.Session{}, err
 			}
@@ -1146,7 +1153,7 @@ func (s *Service) toolConversationsSwitch(ctx context.Context, machine, self str
 			return row, nil
 		}
 		target := cmp.Or(targetMachine, defaultMachine)
-		row, err := s.ownSpaceConversationOnMachine(ctx, target, self, id)
+		row, err := s.accessibleConversationOnMachine(ctx, target, self, id)
 		if err != nil {
 			return proto.Session{}, err
 		}

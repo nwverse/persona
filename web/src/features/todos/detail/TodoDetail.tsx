@@ -3,7 +3,8 @@ import { TodoDirectionPicker } from "../../../components/TodoDirectionPicker";
 import { TodoParentPicker } from "../../../components/TodoParentPicker";
 import { t } from "../../../i18n";
 import { api, credentialOwner, enc, errorText } from "../../../lib/api";
-import { retryKey, retryTask, useFeed } from "../../../lib/feed";
+import { useFeed } from "../../../lib/feed";
+import { retryKey, retryTask } from "../../../lib/feed-actions";
 import { activityOf, ago, clock, shortPath, tabLabel } from "../../../lib/format";
 import { openFromPage } from "../../../lib/handoff";
 import { lazyPage } from "../../../lib/lazy-page";
@@ -25,8 +26,6 @@ import { boundThread, todoThreadsOn } from "../../../lib/todo-thread";
 import { openMergePRs, triage, type TriageSection } from "../../../lib/todo-triage";
 import { todoLook, waitOf } from "../../../lib/todo-wait-reason";
 import {
-  addTodoExternalPRBlocker,
-  cancelTodoBlocker,
   isAutoDone,
   isCancelled,
   isOverdue,
@@ -64,6 +63,7 @@ import { useTodoField } from "../../../views/use-todo-field";
 import { ExternalSourcesEntry } from "../../external-sources/ExternalSourcesEntry";
 import { boardRowStatus } from "../board-row-status";
 import { repoGatePRLook } from "../repo-gate";
+import { addTodoExternalPRBlocker, cancelTodoBlocker } from "../todo-actions";
 import { TodoCausalTraceSection } from "../TodoCausalTraceSection";
 
 import { askText, ownerCard } from "../ask-text";
@@ -86,10 +86,15 @@ const TaskBriefPanel = lazy(() => import("../../../views/assistant/TaskBrief").t
 const WorkspaceNaming = lazyPage(() => import("../../../ui/WorkspaceNaming").then((m) => m.WorkspaceNaming));
 const TaskBriefHistory = lazy(() => import("../../../views/assistant/TaskBrief").then((m) => ({ default: m.TaskBriefHistory })));
 const TodoTimeline = lazy(() => import("../../../views/todos/TodoTimelineLazy").then((m) => ({ default: m.TodoTimeline })));
+const TodoJourneyView = lazy(() => import("../journey/TodoJourneyView").then((m) => ({ default: m.TodoJourneyView })));
 // the question a failed start's tab stopped on, answered on its page (#10365): only for such a failure
 const ShellQuestion = lazy(() => import("../../../views/ShellQuestionCard"));
 export function TodoDetail({
   todo,
+  notesReady = true,
+  detailLoading = false,
+  detailFailed = false,
+  onRetryDetail,
   categoryCatalog,
   categoryManager,
   owner,
@@ -119,6 +124,10 @@ export function TodoDetail({
   mergeTrainBadge,
 }: {
   todo: Todo;
+  notesReady?: boolean;
+  detailLoading?: boolean;
+  detailFailed?: boolean;
+  onRetryDetail?: () => void;
   categoryCatalog?: TodoCategoryCatalog;
   categoryManager?: string;
   owner: string;
@@ -154,9 +163,9 @@ export function TodoDetail({
   const saveField = async (field: "title" | "notes", value: string) => {
     const saved = await updateTodo(todo.id, { [field]: value }, todo.manager);
     const confirmed = saved[field] ?? "";
-    if (owner === credentialOwner()) {
+    if (field === "title" && owner === credentialOwner()) {
       const current = getState().todos.find((td) => td.id === todo.id && sameManager(td.manager, todo.manager));
-      if (current) putTodo({ ...current, [field]: confirmed, updated_at: timeMs(current.updated_at) > timeMs(saved.updated_at) ? current.updated_at : saved.updated_at });
+      if (current) putTodo({ ...current, title: confirmed, updated_at: timeMs(current.updated_at) > timeMs(saved.updated_at) ? current.updated_at : saved.updated_at });
     }
     return confirmed;
   };
@@ -322,11 +331,8 @@ export function TodoDetail({
     try {
       const updated = await unseeTodo(todo.id, todo.manager);
       onUnseen?.(todo.id);
-      if (updated) {
-        putTodo({ ...updated, seen_at: updated.seen_at ?? null });
-      } else {
-        putTodo({ ...todo, seen_at: null });
-      }
+      const current = getState().todos.find((td) => td.id === todo.id && sameManager(td.manager, todo.manager));
+      if (current && owner === credentialOwner()) putTodo({ ...current, seen_at: updated?.seen_at ?? null });
       await refreshTodos();
       toast(t("todos.detail_marked_unread"), "ok");
     } catch (e) {
@@ -734,9 +740,10 @@ export function TodoDetail({
         <textarea
           ref={todosV2 === true ? notesRef : undefined}
           rows={3}
-          value={notes.value}
+          value={notesReady ? notes.value : todo.notes_preview ?? ""}
+          disabled={!notesReady}
           aria-label={t("todos.notes_label")}
-          aria-busy={notes.saving}
+          aria-busy={notes.saving || (!notesReady && detailLoading)}
           data-testid={todosV2 === true ? "todo-detail-notes-input" : undefined}
           onChange={(e) => notes.edit(e.target.value)}
           onBlur={notes.save}
@@ -753,6 +760,10 @@ export function TodoDetail({
           </div>
         )}
       </div>
+      {detailFailed && <div role="alert" className="flex items-center gap-2 text-meta text-ink-2">
+        {t("todos.detail_load_failed")}
+        <Button size="sm" icon="retry" onClick={onRetryDetail}>{t("todos.retry")}</Button>
+      </div>}
     </div>
   );
   const hasAuditGroupV2 =
@@ -992,7 +1003,7 @@ export function TodoDetail({
 
       {/* What it waits on from the user and how to answer it (#2056) */}
       {reviewState(todo) === "user_check" ? (
-        <VerificationReport todo={todo} lookup={lookup} />
+        todosV2 === true ? <div data-testid="todo-verification" tabIndex={-1}><VerificationReport todo={todo} lookup={lookup} /></div> : <VerificationReport todo={todo} lookup={lookup} />
       ) : (
         <TodoAskPanel
           todo={todo}
@@ -1021,14 +1032,21 @@ export function TodoDetail({
       )}
       {!hasFocusBanner && prBlockerFormNode}
 
-      {/* Elevate Notes / Description directly beneath header + focus banner under todos_v2 (#17938) */}
+      {/* Authority action first, then the bounded factual canvas; both stay ahead of long-form notes. */}
+      {todosV2 === true && (
+        <Suspense fallback={null}>
+          <TodoJourneyView key={`${todo.manager ?? ""}:${todo.id}`} todoId={todo.id} manager={todo.manager} updatedAt={todo.updated_at} personal={isPersonalV2} />
+        </Suspense>
+      )}
+
+      {/* Long-form notes follow the authority area and bounded visual canvas. */}
       {todosV2 === true && notesBlock}
 
       {/* Due date, reminder, priority (#1683) */}
       <TodoPlanEditor todo={todo} todosV2={todosV2} owner={owner} />
       {/* The brief its work is held to (#3822): who asked and in what words above the criteria; the scope changes
           and who worked on it under them. */}
-      {todo.brief && (
+      {todo.brief?.id && (
         <Suspense fallback={null}>
           <TaskBriefPanel todo={todo} />
         </Suspense>
@@ -1037,7 +1055,7 @@ export function TodoDetail({
       {reviewState(todo) !== "user_check" && (
         <ReviewChecklist todo={todo} lookup={lookup} compact={todosV2 === true} hideWaitInfo={todosV2 === true} />
       )}
-      {todo.brief && (
+      {todo.brief?.id && (
         <Suspense fallback={null}>
           <TaskBriefHistory todo={todo} onOpenTodo={onOpenTodo} />
         </Suspense>
