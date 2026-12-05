@@ -200,6 +200,9 @@ func (n *Node) hasProtectedDescendant(real string) bool {
 
 // isHome: the folded path p is the home itself, as written or with its links followed.
 func isHome(p, home string) bool {
+	if home == "" {
+		return false
+	}
 	home = filepath.Clean(home)
 	if p == fold(home) {
 		return true
