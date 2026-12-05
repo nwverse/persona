@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_channels_ext
+
 package assistant
 
 import (
@@ -10,7 +12,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/db"
@@ -22,129 +23,11 @@ import (
 // A message from a group chat's topic (the lark module's thread.go, #5279): the todo bound to the topic records it as a decision
 // and its agent gets it; the answer goes back into the topic. All ids are placeholders.
 
-const (
-	testChat   = "oc_test"
-	testThread = "omt_test"
-)
-
-// threadEnv is a paired bot on a fake hub with the assistant's machine "server" (main conversation m1, another
-// conversation c1x1x1) and a machine "box" with one agent (agent01).
-type threadEnv struct {
-	*todoEnv
-	features    FeishuFeatures
-	publicURL   string // the hub's web address the status carries ("" for none)
-	topicModes  map[string]assistantwire.TopicTodoMode
-	topicSpaces map[string]string
-	chats       []string
-}
-
-func newThreadEnv(t *testing.T, st Store) *threadEnv {
-	t.Helper()
-	return withFeishuThread(newTodoEnv(t, st))
-}
-
-func withFeishuThread(env *todoEnv) *threadEnv {
-	t := env.t
-	t.Helper()
-	e := &threadEnv{todoEnv: env, features: FeishuFeatures{Main: true, Agents: true, Cards: true},
-		topicModes: map[string]assistantwire.TopicTodoMode{testChat: assistantwire.TopicAlwaysTodo},
-		chats:      []string{"oc_private", testChat}}
-	setSettings(t, e.s, func(v *Settings) { v.MachineID, v.Main = "server", "m1" })
-	empty := func(json.RawMessage) (any, error) { return map[string]any{}, nil }
-	e.f.answerApp(AppFeishu, FeishuStatusGet, func(json.RawMessage) (any, error) {
-		return FeishuStatus{Ready: true, Enabled: true, Owner: "ou_owner", PairedAt: time.Unix(100, 0), Features: e.features,
-			PublicURL: e.publicURL, Chats: e.chats, TopicTodoModes: e.topicModes, TopicSpaces: e.topicSpaces}, nil
-	})
-	e.f.answerApp(AppFeishu, FeishuReact, func(json.RawMessage) (any, error) { return map[string]any{"reaction_id": "r1"}, nil })
-	e.f.answerApp(AppFeishu, FeishuPost, func(json.RawMessage) (any, error) { return map[string]any{"message_id": "om_post"}, nil })
-	for _, m := range []string{FeishuUnreact, FeishuText, FeishuUpdateCard, FeishuMessages, FeishuUserName} {
-		e.f.answerApp(AppFeishu, m, empty)
-	}
-	e.sessions("server", proto.Session{SessionID: "m1", Assistant: true}, proto.Session{SessionID: "c1x1x1", Assistant: true})
-	e.sessions("box", proto.Session{SessionID: "agent01", Title: "修发版"})
-	return e
-}
-
-// topicTodo makes a todo and binds it to the topic.
-func (e *threadEnv) topicTodo(title string) string {
-	e.t.Helper()
-	id := e.create(title).ID
-	e.must("PUT", "/api/v1/todos/"+id+"/thread", `{"channel":"feishu","chat_id":"`+testChat+`","thread_id":"`+testThread+`","title":"t"}`)
-	return id
-}
-
-// topicEvent is a reply in the topic (from the owner: the hub checks who); rootEvent is the message that starts it.
-func topicEvent(id, text string) botcard.MessageEvent {
-	var ev botcard.MessageEvent
-	ev.Message.MessageID, ev.Message.ChatID, ev.Message.ChatType, ev.Message.ThreadID = id, testChat, "group", testThread
-	ev.Message.RootID, ev.Message.ParentID = "om_root", "om_root"
-	ev.Message.MessageType = "text"
-	c, _ := json.Marshal(map[string]string{"text": text})
-	ev.Message.Content = string(c)
-	ev.Sender.SenderType, ev.Sender.SenderID.OpenID = "user", "ou_owner"
-	return ev
-}
-
-func rootEvent(id, text string) botcard.MessageEvent {
-	ev := topicEvent(id, text)
-	ev.Message.RootID, ev.Message.ParentID = "", ""
-	return ev
-}
-
 func privateEvent(id, text string) botcard.MessageEvent {
 	ev := topicEvent(id, text)
 	ev.Message.ChatType, ev.Message.ChatID, ev.Message.ThreadID = "p2p", "oc_private", ""
 	ev.Message.RootID, ev.Message.ParentID = "", ""
 	return ev
-}
-
-// deliver hands ev to the handler the way FeishuMessage does once it has taken it.
-func (e *threadEnv) deliver(ev botcard.MessageEvent) {
-	e.t.Helper()
-	feishuSay(e.t, e.s, e.f, nil, ev, "")
-	e.s.todos.titling.Wait() // the model naming a to-do a topic opened (the fake has none to ask: the title stays)
-}
-
-// handoff is a message sent on to a conversation.
-type handoff struct{ machine, session, text string }
-
-func handoffs(f *fakeHub) []handoff {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	var out []handoff
-	for _, c := range f.calls {
-		if c.Method != DeviceSessionSendOnce {
-			continue
-		}
-		var p map[string]any
-		_ = json.Unmarshal(c.Params, &p)
-		sid, _ := p["session_id"].(string)
-		text, _ := p["text"].(string)
-		out = append(out, handoff{c.Device, sid, text})
-	}
-	return out
-}
-
-// onlyHandoff is the one message sent on.
-func onlyHandoff(t *testing.T, f *fakeHub) handoff {
-	t.Helper()
-	got := handoffs(f)
-	if len(got) != 1 {
-		t.Fatalf("%d messages sent on, want 1: %+v", len(got), got)
-	}
-	return got[0]
-}
-
-// topicNotes are the notes the bot wrote, by their params.
-func topicNotes(f *fakeHub) []map[string]any { return f.appParams(AppFeishu, FeishuText) }
-
-func decisionsOf(t *testing.T, database *db.DB, todo string) []db.TodoDecisionRow {
-	t.Helper()
-	list, err := database.ListTodoDecisions(context.Background(), todo, true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return list
 }
 
 // A reply in the topic of an open todo is a decision of it, written as said, and goes to the agent working on it with

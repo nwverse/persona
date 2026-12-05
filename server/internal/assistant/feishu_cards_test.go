@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_channels_ext
+
 package assistant
 
 import (
@@ -182,18 +184,6 @@ func startCardAction(mid string) *botcard.CardAction {
 	a.Action.FormValue = map[string]any{"machine": "box", "cwd": "/home/me/work"} // prompt is optional on the card
 	a.Context.MessageID = mid
 	return &a
-}
-
-func (f *fakeHub) startCount() int {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return len(f.starts)
-}
-
-func (f *fakeHub) agentCount() int { // successful session.start calls only (the fake counts failed attempts in starts)
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return f.agents
 }
 
 // waitForStart polls until the fake saw wantStarts session starts and drains the newPosts started-cards that go
