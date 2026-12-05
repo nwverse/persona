@@ -106,6 +106,15 @@ type scheduler struct {
 	// call is the schedule.run transport (schedules_run.go). Nil in production and in the loop path, where
 	// dispatch defaults to callProgram; tests inject a fake to classify outcomes without a real program.
 	call scheduleCallFunc
+
+	// snapshotGap is a deterministic test seam invoked by wantedJobs for each listed id AFTER the list snapshot
+	// (Registry.Snapshots) returns and BEFORE the paired exact-slot-plus-epoch read
+	// (SnapshotExactWithSettingsEpoch). Production leaves it nil. A regression uses it to complete a real registry
+	// mutation (whose synchronous Change hook pauses the row) inside that window, proving the walk derives each job
+	// from the exact snapshot paired with its epoch rather than labeling the older list snapshot with the newer
+	// epoch (#23098 round-5 blocking finding). The seam must be re-entrancy-safe: the mutation's hook runs
+	// settleOff, which walks wantedJobs again.
+	snapshotGap func(id string)
 }
 
 // beginShutdown marks the scheduler as stopping: runDue stops admitting claims. It is called
@@ -441,9 +450,15 @@ func (s *scheduler) scheduleJobsOf(ctx context.Context, reg *extension.Registry,
 	return jobs
 }
 
-// wantedJobs walks every registry snapshot and returns the runnable jobs keyed by row identity, each carrying the
-// exact slot's current settings epoch (possibly odd while a mutation is active). The map is the reconcile and hook
-// settle pass's view of what SHOULD be armed; odd-epoch entries are used for pause decisions but never bound.
+// wantedJobs walks every registry id and returns the runnable jobs keyed by row identity, each carrying the exact
+// slot's settings epoch (possibly odd while a mutation is active). The job is built from the snapshot returned by
+// the SAME SnapshotExactWithSettingsEpoch call that returns its epoch: that read holds the registry lock and copies
+// the slot and epoch together, so a mutation completing before the read is reflected in both and one completing
+// after the read leaves the consistent previous pair. The earlier Snapshots() list supplies only the id set; using
+// its older snapshot with the newer epoch would let a disable/switch-off that completes between the two reads label
+// the old runnable job with the stable new epoch, and the stale reconcile could then Arm (clear the hook's pause) a
+// row the registry no longer wants. A nil exact slot (uninstall/rename in the gap) skips the id. Odd-epoch entries
+// are used for pause decisions but never bound.
 func (s *scheduler) wantedJobs(ctx context.Context) map[db.ExtensionScheduleKey]scheduleJob {
 	out := make(map[db.ExtensionScheduleKey]scheduleJob)
 	ps := s.h.extensions
@@ -451,9 +466,15 @@ func (s *scheduler) wantedJobs(ctx context.Context) map[db.ExtensionScheduleKey]
 		return out
 	}
 	reg := ps.reg
-	for _, p := range reg.Snapshots() {
-		id := p.Record.ID
-		_, epoch := reg.SnapshotExactWithSettingsEpoch(id)
+	for _, listed := range reg.Snapshots() {
+		id := listed.Record.ID
+		if s.snapshotGap != nil {
+			s.snapshotGap(id)
+		}
+		p, epoch := reg.SnapshotExactWithSettingsEpoch(id)
+		if p == nil {
+			continue
+		}
 		for _, job := range s.scheduleJobsOf(ctx, reg, p, epoch) {
 			out[job.key] = job
 		}

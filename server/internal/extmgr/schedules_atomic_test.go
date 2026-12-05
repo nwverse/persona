@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/db"
 )
 
@@ -319,5 +320,91 @@ func TestScheduleReconcileRenameDeleteAtomic(t *testing.T) {
 		t.Fatal(err)
 	} else if len(rows) != 0 {
 		t.Fatalf("the follow-up reconcile recreated old-id rows: %+v", rows)
+	}
+}
+
+// TestScheduleWantedJobsPairsExactSnapshotWithEpoch retains the round-5 GPT blocking finding on the reconcile walk.
+// wantedJobs used to take the runnable Extension from Registry.Snapshots() and only afterwards read the settings epoch
+// with SnapshotExactWithSettingsEpoch, discarding the exact snapshot that call returned. A disable completing in the
+// gap between the two reads left the OLD runnable list snapshot labeled with the NEW stable epoch. The registry
+// Change hook had already paused the row synchronously, but the stale reconcile saw the paused row as "runnable
+// again"; armBound's epoch/existence check passed because the stale job carried the current even epoch, and Arm
+// cleared the pause — resurrecting a row the registry no longer wants (and, with a quick re-enable, defeating the
+// off→on re-arm-from-enable-time guarantee). The fix builds each job from the exact (snapshot, epoch) pair returned
+// by one registry-locked read and skips a nil exact slot.
+//
+// The interleaving is deterministic through the scheduler's snapshotGap seam: the seam fires after the list snapshot
+// and before the paired read and runs the REAL disable route, whose synchronous Change hook runs settleOff (and a
+// re-entrant wantedJobs walk) and pauses the row before SetEnabled returns. The gap fires once via an atomic CAS
+// because the hook's re-entrant walk reaches the same seam. Reverting the paired read to the list snapshot makes the
+// post-reconcile row unpaused and the stale job bound, so this test fails on the old code.
+func TestScheduleWantedJobsPairsExactSnapshotWithEpoch(t *testing.T) {
+	h, _ := extensionTestHub(t)
+	s, mem, clk := newTestScheduleScheduler(t, h)
+	const id = "sched-wanted-pair"
+	key := bindScheduleFixture(t, h, s, id,
+		`[{"id":"job","title":"Job","every_minutes":5}]`, scheduleRunFixtureOpts{})
+	ctx := context.Background()
+
+	boundEpoch := scheduleBoundEpoch(t, s, key)
+	if boundEpoch&1 != 0 {
+		t.Fatalf("the setup-bound epoch must be even, got %d", boundEpoch)
+	}
+	setupRow := memScheduleRow(t, mem, key)
+	if !setupRow.PausedAt.IsZero() {
+		t.Fatalf("the setup reconcile must arm an unpaused row: %+v", setupRow)
+	}
+
+	var gapFired atomic.Bool
+	sawRunnableSlotAtGap := false
+	s.snapshotGap = func(gapID string) {
+		if gapID != id || !gapFired.CompareAndSwap(false, true) {
+			// The Change hook's settleOff walks wantedJobs re-entrantly; only the outer walk fires the mutation.
+			return
+		}
+		if p := h.extensions.reg.SnapshotExact(id); p != nil && p.Record.Enabled {
+			sawRunnableSlotAtGap = true
+		}
+		// The real disable completes here: its registry mutation moves the epoch and its synchronous Change hook
+		// pauses the row, all inside the list-snapshot / paired-read gap.
+		if err := h.extensions.reg.SetEnabled(ctx, id, false, "test"); err != nil {
+			t.Fatalf("disable inside the snapshot/epoch gap: %v", err)
+		}
+	}
+
+	s.reconcile(ctx)
+
+	if !gapFired.Load() || !sawRunnableSlotAtGap {
+		t.Fatal("the snapshot gap seam did not observe the pre-mutation runnable slot")
+	}
+	if !h.extensions.reg.SettingsMoved(id, boundEpoch) {
+		t.Fatalf("the disable must move the setup bound epoch %d", boundEpoch)
+	}
+
+	// The stale reconcile must not clear the pause the disable hook wrote inside the gap.
+	row := memScheduleRow(t, mem, key)
+	if row.PausedAt.IsZero() {
+		t.Fatalf("the stale reconcile unpaused the row the disable hook paused in the snapshot gap: %+v", row)
+	}
+	s.mu.Lock()
+	_, bound := s.jobs[key]
+	s.mu.Unlock()
+	if bound {
+		t.Fatalf("the old-snapshot/new-epoch stale job must not be bound after the disable: %+v", s.jobs[key])
+	}
+
+	// The paused row is not claimable even when its pointer is forced due on the injected clock.
+	forceMemScheduleNextDue(mem, key, clk.now().Add(-time.Second))
+	var calls atomic.Int32
+	s.call = func(context.Context, *hubExtension, wire.ScheduleRunParams) error {
+		calls.Add(1)
+		return nil
+	}
+	s.runDue(ctx)
+	if calls.Load() != 0 {
+		t.Fatalf("the paused row produced %d schedule.run calls", calls.Load())
+	}
+	if row := memScheduleRow(t, mem, key); row.LeaseToken != "" || row.RunID != "" {
+		t.Fatalf("the paused row must not be claimed: %+v", row)
 	}
 }
