@@ -3402,7 +3402,7 @@ catalogs and `Localizable.xcstrings`.
 
 ### 5.8 Times
 
-When something happened reads one way on every screen and client (the card audit's D12, the user's call of 2026-12-05):
+When something happened reads one way on every screen and client (the card audit's D12, decided 2026-12-05):
 
 - Within today: "Just now" under 45 seconds, then whole minutes ("18 min. ago", 18分钟前), then whole hours ("3 hr. ago",
   3小时前), each rounded to the nearest; a rounding that reaches 60 minutes reads 1 hour, and today's hours stop at 23.
