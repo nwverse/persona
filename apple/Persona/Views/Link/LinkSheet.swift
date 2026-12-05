@@ -1465,7 +1465,7 @@ struct ContextGroup: View {
                 .unfolding(unfold)
             }
         }
-        .frame(maxWidth: .infinity, alignment: .trailing)
+        .frame(maxWidth: .infinity, alignment: Alignment(horizontal: alignment, vertical: .center))
         .chatPinned(pinKey)
     }
 }
