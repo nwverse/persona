@@ -213,13 +213,35 @@ public nonisolated struct ExtensionSurfaceStreamReducer: Equatable, Sendable {
             guard !f.sectionKey.isEmpty else { throw .missingKey("section_key") }
             let idx = sections.firstIndex { $0.key == f.sectionKey }
             if f.remove == true {
-                if let idx { sections.remove(at: idx) }
+                if let idx {
+                    for entry in sections[idx].items {
+                        bindings.keyedBindings.removeValue(forKey: entry.key)
+                        bindings.keyedSubItemBindings.removeValue(forKey: entry.key)
+                    }
+                    sections.remove(at: idx)
+                }
                 lastSeq = f.seq
                 return
             }
             if let idx {
-                sections[idx].title = f.title
-                sections[idx].footer = f.footer
+                var slot = sections[idx]
+                if let title = f.title, !title.isEmpty {
+                    slot.title = title
+                }
+                if let footer = f.footer, !footer.isEmpty {
+                    slot.footer = footer
+                }
+                if let before = f.beforeSection, !before.isEmpty, before != f.sectionKey,
+                   sections.contains(where: { $0.key == before }) {
+                    sections.remove(at: idx)
+                    if let pos = sections.firstIndex(where: { $0.key == before }) {
+                        sections.insert(slot, at: pos)
+                    } else {
+                        sections.append(slot)
+                    }
+                } else {
+                    sections[idx] = slot
+                }
             } else {
                 let slot = SectionSlot(key: f.sectionKey, title: f.title, footer: f.footer, items: [])
                 if let before = f.beforeSection, !before.isEmpty,
@@ -261,15 +283,35 @@ public nonisolated struct ExtensionSurfaceStreamReducer: Equatable, Sendable {
             }
             let entry = (key: f.itemKey, component: item)
             if let itemIdx {
-                sections[sIdx].items[itemIdx] = entry
+                if let before = f.beforeItem, !before.isEmpty, before != f.itemKey,
+                   sections[sIdx].items.contains(where: { $0.key == before }) {
+                    sections[sIdx].items.remove(at: itemIdx)
+                    if let pos = sections[sIdx].items.firstIndex(where: { $0.key == before }) {
+                        sections[sIdx].items.insert(entry, at: pos)
+                    } else {
+                        sections[sIdx].items.append(entry)
+                    }
+                } else {
+                    sections[sIdx].items[itemIdx] = entry
+                }
             } else if let before = f.beforeItem, !before.isEmpty,
                       let pos = sections[sIdx].items.firstIndex(where: { $0.key == before }) {
                 sections[sIdx].items.insert(entry, at: pos)
             } else {
                 sections[sIdx].items.append(entry)
             }
-            if let itemBindings, !itemBindings.isEmpty {
-                bindings.merge(itemBindings)
+            // Clear stale bindings for this item before merging the replacement item's bindings so
+            // removed `$expr` fields cannot survive and override new literal values.
+            bindings.keyedBindings.removeValue(forKey: f.itemKey)
+            bindings.keyedSubItemBindings.removeValue(forKey: f.itemKey)
+            if var itemBindings, !itemBindings.isEmpty {
+                // Stream protocol 2 items are addressed by stable `itemKey`; drop synthetic `(0, 0)`
+                // positional paths so replaced or reordered items never leak stale positional bindings.
+                itemBindings.itemBindings.removeAll()
+                itemBindings.subItemBindings.removeAll()
+                if !itemBindings.isEmpty {
+                    bindings.merge(itemBindings)
+                }
             }
             lastSeq = f.seq
 

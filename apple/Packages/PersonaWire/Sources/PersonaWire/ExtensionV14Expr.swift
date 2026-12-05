@@ -109,7 +109,7 @@ public nonisolated enum ExtensionV14Expr {
             throw .modelTooDeep(depth: depth)
         }
         for (k, v) in obj {
-            if k.isEmpty || k.count > 128 {
+            if k.isEmpty || k.unicodeScalars.count > 128 {
                 throw .modelInvalidKey(k)
             }
             if isForbiddenProtoKey(k) {
@@ -132,8 +132,9 @@ public nonisolated enum ExtensionV14Expr {
         case .null, .bool:
             return
         case .string(let s):
-            if s.count > dataModelStringMost {
-                throw .modelStringTooLong(count: s.count)
+            let scalarCount = s.unicodeScalars.count
+            if scalarCount > dataModelStringMost {
+                throw .modelStringTooLong(count: scalarCount)
             }
         case .number(let d):
             guard d.isFinite else {
@@ -189,8 +190,9 @@ public nonisolated enum ExtensionV14Expr {
         case .null, .bool:
             return
         case .string(let s):
-            if s.count > dataModelStringMost {
-                throw .modelStringTooLong(count: s.count)
+            let scalarCount = s.unicodeScalars.count
+            if scalarCount > dataModelStringMost {
+                throw .modelStringTooLong(count: scalarCount)
             }
         case .number(let d):
             guard d.isFinite else {
@@ -274,7 +276,7 @@ public nonisolated enum ExtensionV14Expr {
             throw .setActionInvalid("set must mutate 1..\(setActionKeysMost) keys")
         }
         for (k, v) in map {
-            if k.isEmpty || k.count > 64 {
+            if k.isEmpty || k.unicodeScalars.count > 64 {
                 throw .setActionInvalid("key '\(k)' must be 1..64 characters")
             }
             if isForbiddenProtoKey(k) {
@@ -612,7 +614,7 @@ public nonisolated enum ExtensionV14Expr {
         case ExtensionExprOp.len:
             guard let firstVal = vals.first else { return finiteJSON(0) }
             switch firstVal {
-            case .string(let s): return finiteJSON(Double(s.count))
+            case .string(let s): return finiteJSON(Double(s.unicodeScalars.count))
             case .array(let list): return finiteJSON(Double(list.count))
             case .object(let map): return finiteJSON(Double(map.count))
             default: return finiteJSON(0)

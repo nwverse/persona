@@ -331,4 +331,135 @@ struct ExtensionV14Tests {
         #expect(reducer.fallback == "Safe abort fallback")
         #expect(reducer.committedView == nil)
     }
+
+    @Test func streamProtocol2PatchSectionAndItemReorderPreserveFields() throws {
+        var reducer = ExtensionSurfaceStreamReducer(surfaceID: "surf_order")
+        let frames = [
+            #"{"op":"surface_begin","protocol":2,"surface_id":"surf_order","seq":1,"ui_version":14,"fallback":"Order test"}"#,
+            #"{"op":"patch_section","protocol":2,"surface_id":"surf_order","seq":2,"section_key":"a","title":"Alpha","footer":"Foot A"}"#,
+            #"{"op":"patch_section","protocol":2,"surface_id":"surf_order","seq":3,"section_key":"b","title":"Beta","footer":"Foot B"}"#,
+            #"{"op":"patch_section","protocol":2,"surface_id":"surf_order","seq":4,"section_key":"c","title":"Gamma","footer":"Foot C"}"#,
+            // Reorder-only patch on existing section c (omitting title/footer) moves c before a and keeps Gamma/Foot C.
+            #"{"op":"patch_section","protocol":2,"surface_id":"surf_order","seq":5,"section_key":"c","before_section":"a"}"#,
+            // Explicit empty title/footer and self-reference before_section must be a safe no-op preserving title/footer.
+            #"{"op":"patch_section","protocol":2,"surface_id":"surf_order","seq":6,"section_key":"c","title":"","footer":"","before_section":"c"}"#,
+            // Nonexistent before_section must be a safe no-op and preserve title/footer.
+            #"{"op":"patch_section","protocol":2,"surface_id":"surf_order","seq":7,"section_key":"a","before_section":"nonexistent"}"#,
+            // Forward reorder: move c (index 0) before b (index 2) while updating only footer.
+            #"{"op":"patch_section","protocol":2,"surface_id":"surf_order","seq":8,"section_key":"c","before_section":"b","footer":"Foot C2"}"#,
+            // Add items and reorder an existing item within section a (backward, self-ref, nonexistent, and forward).
+            #"{"op":"patch_item","protocol":2,"surface_id":"surf_order","seq":9,"section_key":"a","item_key":"i1","item":{"type":"text","key":"i1","text":"one"}}"#,
+            #"{"op":"patch_item","protocol":2,"surface_id":"surf_order","seq":10,"section_key":"a","item_key":"i2","item":{"type":"text","key":"i2","text":"two"}}"#,
+            #"{"op":"patch_item","protocol":2,"surface_id":"surf_order","seq":11,"section_key":"a","item_key":"i3","item":{"type":"text","key":"i3","text":"three"}}"#,
+            #"{"op":"patch_item","protocol":2,"surface_id":"surf_order","seq":12,"section_key":"a","item_key":"i2","before_item":"i1","item":{"type":"text","key":"i2","text":"two-moved"}}"#,
+            // Self-reference and unknown before_item keep order while replacing content.
+            #"{"op":"patch_item","protocol":2,"surface_id":"surf_order","seq":13,"section_key":"a","item_key":"i2","before_item":"i2","item":{"type":"text","key":"i2","text":"two-self"}}"#,
+            #"{"op":"patch_item","protocol":2,"surface_id":"surf_order","seq":14,"section_key":"a","item_key":"i1","before_item":"missing","item":{"type":"text","key":"i1","text":"one-kept"}}"#,
+            // Forward reorder: move i2 (index 0) before i3 (index 2).
+            #"{"op":"patch_item","protocol":2,"surface_id":"surf_order","seq":15,"section_key":"a","item_key":"i2","before_item":"i3","item":{"type":"text","key":"i2","text":"two-before-three"}}"#,
+        ]
+
+        for raw in frames {
+            try reducer.applyJSON(Data(raw.utf8))
+        }
+
+        let view = reducer.buildView()
+        #expect(view.sections.map(\.key) == ["a", "c", "b"])
+        #expect(view.sections[0].title == "Alpha")
+        #expect(view.sections[0].footer == "Foot A")
+        #expect(view.sections[1].title == "Gamma")
+        #expect(view.sections[1].footer == "Foot C2")
+        #expect(view.sections[2].title == "Beta")
+        #expect(view.sections[2].footer == "Foot B")
+
+        let itemKeys = reducer.sections[0].items.map(\.key)
+        #expect(itemKeys == ["i1", "i2", "i3"])
+        if case .text(let first) = view.sections[0].items[0],
+           case .text(let second) = view.sections[0].items[1],
+           case .text(let third) = view.sections[0].items[2] {
+            #expect(first.text == "one-kept")
+            #expect(second.text == "two-before-three")
+            #expect(third.text == "three")
+        } else {
+            Issue.record("Expected three text components in section a")
+        }
+    }
+
+    @Test func streamProtocol2PatchItemReplacementClearsStaleBindings() throws {
+        var reducer = ExtensionSurfaceStreamReducer(surfaceID: "surf_bind")
+        let initialFrames = [
+            #"{"op":"surface_begin","protocol":2,"surface_id":"surf_bind","seq":1,"ui_version":14,"fallback":"Bindings test","model":{"x":42,"y":99}}"#,
+            #"{"op":"patch_section","protocol":2,"surface_id":"surf_bind","seq":2,"section_key":"main","title":"Main"}"#,
+            // Insert a text item with an $expr binding on `text`.
+            #"{"op":"patch_item","protocol":2,"surface_id":"surf_bind","seq":3,"section_key":"main","item_key":"summary","item":{"type":"text","key":"summary","text":{"$expr":["fmt","X={0}",["get","x"]]}}}"#,
+            // Insert a stat_grid with $expr bindings on stats[0].value and stats[1].value.
+            #"{"op":"patch_item","protocol":2,"surface_id":"surf_bind","seq":4,"section_key":"main","item_key":"grid","item":{"type":"stat_grid","key":"grid","stats":[{"label":"A","value":{"$expr":["fmt","{0}",["get","x"]]}},{"label":"B","value":{"$expr":["fmt","{0}",["get","y"]]}}]}}"#,
+        ]
+        for raw in initialFrames {
+            try reducer.applyJSON(Data(raw.utf8))
+        }
+
+        #expect(reducer.bindings.binding(componentKey: "summary", sectionIndex: 0, itemIndex: 0, field: "text") != nil)
+        #expect(reducer.bindings.subBinding(componentKey: "grid", sectionIndex: 0, itemIndex: 1, subIndex: 0, field: "value") != nil)
+        #expect(reducer.bindings.subBinding(componentKey: "grid", sectionIndex: 0, itemIndex: 1, subIndex: 1, field: "value") != nil)
+
+        // Replace `summary` with a plain literal text (no $expr): stale binding must be cleared.
+        try reducer.applyJSON(Data(#"{"op":"patch_item","protocol":2,"surface_id":"surf_bind","seq":5,"section_key":"main","item_key":"summary","item":{"type":"text","key":"summary","text":"Literal summary"}}"#.utf8))
+        #expect(reducer.bindings.keyedBindings["summary"] == nil)
+        #expect(reducer.bindings.binding(componentKey: "summary", sectionIndex: 0, itemIndex: 0, field: "text") == nil)
+
+        // Replace `grid` so stats[0] uses a new $expr (reading y) and stats[1] is a literal string.
+        try reducer.applyJSON(Data(#"{"op":"patch_item","protocol":2,"surface_id":"surf_bind","seq":6,"section_key":"main","item_key":"grid","item":{"type":"stat_grid","key":"grid","stats":[{"label":"A","value":{"$expr":["fmt","Y={0}",["get","y"]]}},{"label":"B","value":"Literal B"}]}}"#.utf8))
+        let newStat0 = try #require(reducer.bindings.subBinding(componentKey: "grid", sectionIndex: 0, itemIndex: 1, subIndex: 0, field: "value"))
+        #expect(ExtensionV14Expr.evalString(newStat0, model: reducer.model) == "Y=99")
+        #expect(reducer.bindings.subBinding(componentKey: "grid", sectionIndex: 0, itemIndex: 1, subIndex: 1, field: "value") == nil)
+    }
+
+    @Test func exprLenAndStringBudgetsCountUnicodeScalars() throws {
+        // Decomposed combining mark: 1 grapheme cluster, 2 Unicode scalars (Go runes).
+        let combining = "e\u{0301}"
+        #expect(combining.count == 1)
+        #expect(combining.unicodeScalars.count == 2)
+
+        // ZWJ family emoji: 1 grapheme cluster, 5 Unicode scalars (Go runes).
+        let zwjEmoji = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}"
+        #expect(zwjEmoji.count == 1)
+        #expect(zwjEmoji.unicodeScalars.count == 5)
+
+        let model: [String: JSONValue] = [
+            "combining": .string(combining),
+            "emoji": .string(zwjEmoji),
+        ]
+        #expect(try ExtensionV14Expr.evaluate(.object(["$expr": .array([.string("len"), .array([.string("get"), .string("combining")])])]), model: model) == .number(2))
+        #expect(try ExtensionV14Expr.evaluate(.object(["$expr": .array([.string("len"), .array([.string("get"), .string("emoji")])])]), model: model) == .number(5))
+
+        // Exactly 2000 Unicode scalars (1000 combining graphemes) passes both DataModel and $expr budgets.
+        let exactLimit = String(repeating: combining, count: 1000)
+        #expect(exactLimit.count == 1000)
+        #expect(exactLimit.unicodeScalars.count == 2000)
+        try ExtensionV14Expr.validateDataModel(["s": .string(exactLimit)])
+        try ExtensionV14Expr.validateExprNode(.string(exactLimit))
+
+        // 1001 combining graphemes = 2002 Unicode scalars (> 2000) fails even though String.count < 2000.
+        let overCombining = String(repeating: combining, count: 1001)
+        #expect(overCombining.count == 1001)
+        #expect(overCombining.unicodeScalars.count == 2002)
+        #expect(throws: ExtensionV14Error.modelStringTooLong(count: 2002)) {
+            try ExtensionV14Expr.validateDataModel(["s": .string(overCombining)])
+        }
+        #expect(throws: ExtensionV14Error.modelStringTooLong(count: 2002)) {
+            try ExtensionV14Expr.validateExprNode(.string(overCombining))
+        }
+
+        // 401 ZWJ emojis = 2005 Unicode scalars (> 2000) fails even though String.count == 401.
+        let overEmoji = String(repeating: zwjEmoji, count: 401)
+        #expect(overEmoji.count == 401)
+        #expect(overEmoji.unicodeScalars.count == 2005)
+        #expect(throws: ExtensionV14Error.modelStringTooLong(count: 2005)) {
+            try ExtensionV14Expr.validateDataModel(["s": .string(overEmoji)])
+        }
+        #expect(throws: ExtensionV14Error.modelStringTooLong(count: 2005)) {
+            try ExtensionV14Expr.validateExprNode(.string(overEmoji))
+        }
+    }
 }
