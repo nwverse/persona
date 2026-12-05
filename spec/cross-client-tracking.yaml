@@ -18,8 +18,8 @@ items:
         status: experiment
         note: Labs toggle `tasks_kernel` (default off) activates `/tasks` (`TasksBasicPage`) and split Personal To-dos views via `tasks_contracts_v1` capability discovery.
       ios:
-        status: gap
-        note: No Core Tasks `/tasks` view or `tasks_kernel` Labs capability handling; remains on the existing To-dos surface.
+        status: experiment
+        note: "`apple/Packages/TasksKernel` (`TasksKernel` and `PersonalTodos`), `apple/project.yml`, `TasksKernelTransport.swift`, `TasksKernelSession.swift`, `TasksKernelPlaceView.swift`, `CoreTasksListView.swift`, `CoreTaskDetailView.swift`, `PersonalTodosView.swift`, and `TasksKernelLabSection.swift` wire manager-scoped `TasksDiscovery`, assistant-scoped `tasks_kernel` Labs toggle, server-ordered `/api/v1/tasks` cursor/ETag/revision split views, isolated Personal To-dos CRUD/calendar/delegation to Core `TaskAddress`, and smooth fallback to `TodosView` when `tasks_contracts_v1` is absent."
       android:
         status: gap
         note: No Core Tasks `/tasks` view or `tasks_kernel` capability routing; remains on the existing To-dos surface.
@@ -28,7 +28,7 @@ items:
         note: "`LabsSettings.ts`, `LabsSettingsPage.ets`, `TasksKernel.ts`, `CoreTasksView.ets`, `ClientModel.ets`, and `TodoWorkspacePage.ets` wire the assistant-scoped `tasks_kernel` Labs toggle (default off with `expected_tasks_kernel` optimistic locking), `tasks_contracts_v1` capability discovery, `/api/v1/tasks` cursor/ETag/revision split views, and Personal vs Work To-dos scope filtering (`TodoScopeFilter.ts`), keeping the `/todos` workflow intact when off."
     exit_bar: All mobile clients support `tasks_kernel` capability discovery and Core Tasks vs Personal To-dos routes matching Server contracts, enabling Stage 2 graduation evaluation.
     evidence:
-      issues: [19908, 23118]
+      issues: [19908, 23118, 23382]
       paths:
         - server/internal/assistant/profile.go
         - server/internal/assistant/modules_task_workspace.go
@@ -37,6 +37,14 @@ items:
         - web/src/lib/labs-tasks-kernel.ts
         - web/src/features/tasks/api.ts
         - web/src/views/tasks/TasksBasicPage.tsx
+        - apple/Packages/TasksKernel/README.md
+        - apple/Persona/Features/TasksKernel/TasksKernelTransport.swift
+        - apple/Persona/Features/TasksKernel/TasksKernelSession.swift
+        - apple/Persona/Features/TasksKernel/TasksKernelPlaceView.swift
+        - apple/Persona/Features/TasksKernel/CoreTasksListView.swift
+        - apple/Persona/Features/TasksKernel/CoreTaskDetailView.swift
+        - apple/Persona/Features/TasksKernel/PersonalTodosView.swift
+        - apple/Persona/Features/TasksKernel/TasksKernelLabSection.swift
         - harmony/entry/src/main/ets/core/LabsSettings.ts
         - harmony/entry/src/main/ets/core/TasksKernel.ts
         - harmony/entry/src/main/ets/core/TodoScopeFilter.ts
@@ -145,8 +153,7 @@ items:
     kind: api-migration
     client_changes:
       - Advertise `counts_view` in client capabilities and consume relayed per-manager `counts` WebSocket snapshots across primary tabs, sidebar badges, and summary counters.
-      - Retain local count fallbacks only for older hubs or managers that omit `counts_view`, keeping one count definition per `docs/protocol/counts.md`.
-      - Wire decoded `CountsWire` values into iOS primary navigation surfaces and add full `counts_view` ingestion on Harmony.
+      - Restore and save views by pairing credential on iOS. Use the whole legacy count only when every hub in scope omits `counts_view` from its authenticated hello.
     impact: Clients computing badges locally disagree with Web and Android on Needs you, Inbox, and To-dos counts and block retiring legacy client-side count derivation code.
     rollout: Additive capability `counts_view` advertised by hub and managers; clients without `counts_view` support continue falling back to legacy local derivation without wire breakage.
     clients:
@@ -157,21 +164,23 @@ items:
         status: shipped
         note: Advertises `counts_view` in `CLIENT_FEATURES` and drives sidebar and tab counts from server `counts_view` snapshots.
       ios:
-        status: gap
-        note: "`PersonaWire` defines `CountsWire` decoders and tests, but app navigation surfaces do not yet consume `counts_view` snapshots in production."
+        status: shipped
+        note: "iPhone and iPad read `agents_needs_you` and `persona_cards` for primary navigation, and `todos_needs_you` for the drawer and sidebar. The Inbox keeps its existing source. The app icon and assistant switcher withhold totals that require a missing Inbox field. Agent list headings, widgets, watch, and Siri are outside this rollout."
       android:
         status: shipped
         note: "`CountsViewRepository` and `ShellCounts` consume server `counts_view` snapshots across primary navigation surfaces with old-hub fallback."
       harmony:
         status: shipped
         note: "`CountsView.ts` and `ClientModel.ets` advertise `counts_view` and consume per-manager `counts` snapshots across primary navigation and summary counters with legacy fallback."
-    exit_bar: iOS and Harmony consume authoritative `counts_view` snapshots for every surface listed in `docs/protocol/counts.md`, verified against shared count fixtures with fallback limited to old hubs.
+    exit_bar: Primary navigation reads authoritative snapshots for the available count IDs. The iOS fallback requires an old-hub hello, and composite counts require every input.
     evidence:
       issues: [15397, 18022]
       paths:
         - server/internal/hub/counts_view.go
         - web/src/lib/counts-view.ts
-        - apple/Packages/PersonaWire/Sources/PersonaWire/CountsWire.swift
+        - apple/Packages/PersonaWire/Sources/PersonaWire/CountsViewStore.swift
+        - apple/Persona/App/NavigationCounts.swift
+        - apple/PersonaTests/NavigationCountsTests.swift
         - android/core/data/src/main/kotlin/persona/core/data/CountsViewRepository.kt
         - android/app/src/main/java/persona/android/ui/ShellCounts.kt
         - harmony/entry/src/main/ets/core/CountsView.ts
@@ -185,7 +194,7 @@ items:
     client_changes:
       - Read and advance per-question read receipts through the server `question-reads` API alongside existing session `/seen` updates.
       - Reconcile live `question_reads` updates so viewing a question on mobile clears unread question markers on Web and vice versa.
-    impact: Opening a conversation on iOS, Android, or Harmony posts session `/seen` without advancing per-question read state, leaving stale unread question badges on Web and other devices.
+    impact: Opening a conversation on Android posts session `/seen` without advancing per-question read state, leaving stale unread question badges on Web and other devices.
     rollout: Additive manager `question-reads` endpoints and persistence; older hubs omitting the route degrade safely to session-level `/seen`.
     clients:
       server:
@@ -195,8 +204,8 @@ items:
         status: shipped
         note: Tracks and syncs per-question read receipts via `web/src/lib/question-reads.ts` and `useQuestionMarks`.
       ios:
-        status: gap
-        note: Posts session `/seen` on view but does not read or update the `question-reads` API.
+        status: shipped
+        note: Chat loads Hub marks on a foreground opening and reports completed answers through the paired Hub client when sufficiently visible or selected in question navigation. Session `/seen` remains independent, and HTTP 404 or 405 keeps receipts local.
       android:
         status: gap
         note: Posts session and to-do `/seen` endpoints but does not integrate per-question `question-reads` sync.
@@ -205,13 +214,17 @@ items:
         note: "`QuestionReads.ts`, `ClientModel.ets`, and `Conversation.ets` read and advance per-question read state through the server `question-reads` API alongside session `/seen`."
     exit_bar: Viewing a question on iOS, Android, or Harmony updates `question-reads` on the hub and clears the matching unread marker on Web (and the reverse) across reconnects.
     evidence:
-      issues: [18592]
+      issues: [18592, 23394]
       paths:
         - server/internal/assistant/question_reads.go
         - server/internal/assistantwire/question_reads.go
         - web/src/lib/question-reads.ts
         - web/src/views/chat/useQuestionMarks.ts
-        - apple/Persona/App/AppModel.swift
+        - apple/Persona/App/HubLinks.swift
+        - apple/Persona/Views/Chat/ChatQuestionReads.swift
+        - apple/Persona/Views/Chat/ChatView.swift
+        - apple/PersonaTests/ChatQuestionReadsTests.swift
+        - apple/PersonaTests/ChatQuestionReadLayoutTests.swift
         - android/core/contracts/src/main/kotlin/persona/core/contracts/api/TasksApi.kt
         - harmony/entry/src/main/ets/core/QuestionReads.ts
         - harmony/entry/src/main/ets/models/ClientModel.ets
@@ -357,8 +370,8 @@ items:
         status: shipped
         note: "`cron-schedule.ts` and `CronScheduleFields.tsx` provide visual presets, custom Cron editing, validation, and lossless preservation."
       ios:
-        status: gap
-        note: "`AssistantRoutinesModel.swift` and `AssistantProactiveViews.swift` display schedules read-only for Cron expressions without a visual or custom Cron editor."
+        status: shipped
+        note: "`PersonaNavigationSchedules`, `CronScheduleEditorModel.swift`, `CronScheduleEditorView.swift`, `AssistantRoutinesModel.swift`, and `AssistantProactiveViews.swift` provide visual Cron presets (daily, weekdays, weekly, monthly, clock steps), custom 5-field Cron editing with localized validation, debounced `/api/v1/assistant/tasks/cron` previews, `task_cron` hub feature gating, elapsed interval compatibility, and lossless complex-expression preservation."
       android:
         status: shipped
         note: "`CronSchedule.kt` and `CronScheduleSection.kt` ship visual and custom Cron editing with validation and complex-expression preservation."
@@ -367,14 +380,19 @@ items:
         note: "`CronSchedule.ts`, `CronScheduleEditor.ets`, `ScheduleTemplates.ts`, and `SettingsPage.ets` provide visual presets, custom 5-field Cron editing with server `/tasks/cron` validation, and lossless preservation of complex Cron expressions."
     exit_bar: iOS and Harmony provide visual and custom Cron editors with client-side validation and lossless round-trip preservation of arbitrary server-valid Cron expressions.
     evidence:
-      issues: [18026]
+      issues: [18026, 23392]
       paths:
         - server/internal/cronrule/cronrule.go
         - server/internal/assistant/schedule_cron.go
         - web/src/views/assistant/cron-schedule.ts
         - web/src/views/assistant/CronScheduleFields.tsx
+        - apple/Packages/PersonaNavigationSchedules/Sources/PersonaNavigationSchedules/CronSchedule.swift
+        - apple/Packages/PersonaNavigationSchedules/Sources/PersonaNavigationSchedules/CronValidator.swift
+        - apple/Persona/Features/NavigationSchedules/CronScheduleEditorModel.swift
+        - apple/Persona/Features/NavigationSchedules/CronScheduleEditorView.swift
         - apple/Persona/Views/Settings/AssistantRoutinesModel.swift
         - apple/Persona/Views/Settings/AssistantProactiveViews.swift
+        - apple/PersonaTests/CronScheduleEditorTests.swift
         - android/feature/assistant/src/main/kotlin/persona/feature/assistant/proactive/CronSchedule.kt
         - android/feature/assistant/src/main/kotlin/persona/feature/assistant/proactive/CronScheduleSection.kt
         - harmony/entry/src/main/ets/core/CronSchedule.ts
@@ -398,8 +416,8 @@ items:
         status: shipped
         note: "`sidebar-api.ts` reads, edits, and live-syncs full sidebar page order and visibility through `/api/v1/navigation`."
       ios:
-        status: gap
-        note: "`HubPageVisibility.swift` reads only hidden flags for `inbox`, `todos`, and `routines` without full ordering or bidirectional `PUT /api/v1/navigation` writes."
+        status: shipped
+        note: "`PersonaNavigationSchedules`, `SidebarNavigationController.swift`, `SidebarPagesSettingsView.swift`, `AssistantSidebar.swift`, `HubPageVisibility.swift`, and `LiveConnection.swift` implement bidirectional `GET`/`PUT /api/v1/navigation` sync, drag-to-reorder and shown/hidden/default visibility editing, live `navigation` WebSocket updates, and old-hub 404/405 fallback while keeping Settings fixed and Assistant/Agents primary."
       android:
         status: shipped
         note: "`SidebarNavigationRepository.kt` and `SidebarPagesSettingsPage.kt` implement bidirectional `/api/v1/navigation` sync and live updates."
@@ -408,11 +426,16 @@ items:
         note: "`SidebarNavigation.ts`, `NavigationOrderSheet.ets`, and `ClientModel.ets` implement bidirectional `GET`/`PUT /api/v1/navigation` sync with live WebSocket updates while keeping Settings fixed and preserving unknown fields."
     exit_bar: iOS and Harmony support full bidirectional `GET`/`PUT /api/v1/navigation` sync with live WebSocket updates, matching Web and Android canonical page keys.
     evidence:
-      issues: [18026]
+      issues: [18026, 23392]
       paths:
         - server/internal/assistant/navigation.go
         - web/src/lib/sidebar-api.ts
+        - apple/Packages/PersonaNavigationSchedules/Sources/PersonaNavigationSchedules/NavigationStore.swift
+        - apple/Packages/PersonaNavigationSchedules/Sources/PersonaNavigationSchedules/NavigationClient.swift
         - apple/Persona/App/HubPageVisibility.swift
+        - apple/Persona/Features/NavigationSchedules/SidebarNavigationController.swift
+        - apple/Persona/Features/NavigationSchedules/SidebarPagesSettingsView.swift
+        - apple/PersonaTests/SidebarNavigationSyncTests.swift
         - android/core/data/src/main/kotlin/persona/core/data/SidebarNavigationRepository.kt
         - android/feature/settings/src/main/kotlin/persona/feature/settings/SidebarPagesSettingsPage.kt
         - harmony/entry/src/main/ets/core/SidebarNavigation.ts
@@ -594,8 +617,8 @@ items:
         status: shipped
         note: "`launcher-models.ts` and `NewAgent.tsx` keep the current default's concrete ID selectable alongside follow-default so pinned starts do not drift."
       ios:
-        status: gap
-        note: "`LauncherModelPicker.swift` filters out `isDefault` entries from `choices` and clears selected default IDs back to `nil`."
+        status: shipped
+        note: "`LauncherModelPicker.swift` keeps concrete `isDefault` models selectable with a Current Default badge alongside follow-default (`picked == \"\"`) and preserves their concrete ID in `LauncherModelChoice.sent`."
       android:
         status: gap
         note: "`NewAgentViewModel.kt` strips `entry.isDefault` selections back to empty string instead of pinning the concrete model ID."
