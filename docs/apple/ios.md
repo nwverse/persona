@@ -96,8 +96,8 @@ Mac's previous / next Agent follows pinned order then recent activity in this mo
 ## Changed files after each reply (#23287)
 
 Who it serves: Agents users who find the Changed files card noisy, and those who want it everywhere. Settings › Agent ›
-**Changed files after each reply** is the hub's switch (`GET`/`PUT /api/v1/agents/turn-changes/settings`, in
-docs/protocol/protocol.md), the same one the web shows, so every device follows it. Default: off.
+**Changed files after each reply** is the hub's switch (`GET`/`PUT /api/v1/agents/turn-changes/settings`,
+docs/protocol/protocol.md "Changed files after each reply"), the same one the web shows, so every device follows it. Default: off.
 
 - **The chat**: `ChatView.showsTurnChanges` holds the card to the session's hub switch (`AgentsDisplayStore.turnChangesOn`);
   off, `ChatLines` builds no `.turnChanges` line, so the card is neither drawn nor counted.
