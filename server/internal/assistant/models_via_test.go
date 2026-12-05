@@ -160,7 +160,7 @@ func TestAPIConnectionSendsThroughAComputer(t *testing.T) {
 }
 
 // A routed API call or probe authenticates as the computer that sends it, not as the provider's global account or
-// another computer. The sentinel values are synthetic and are never included in test output.
+// another computer (#23745). The sentinel values are synthetic and are never included in test output.
 func TestViaMachineRoutedMachineKeyAndProbeOverrides(t *testing.T) {
 	const (
 		globalKey   = "sk-test-via-global-sentinel"
@@ -170,14 +170,15 @@ func TestViaMachineRoutedMachineKeyAndProbeOverrides(t *testing.T) {
 		headerValue = "synthetic-header"
 	)
 	s, _, _ := modelService(t)
-	putLaunchers(t, s, storedLauncher{
+	direct := storedLauncher{
 		ManagedLauncher: proto.ManagedLauncher{
 			Name: "direct", Kind: "api", API: "messages", BaseURL: "https://gateway.invalid", Model: "m",
 		},
 		KeySealed:     sealedKey(t, s, globalKey),
 		HeadersSealed: sealedKey(t, s, headerName+": "+headerValue),
 		ViaMachine:    " server ",
-	})
+	}
+	putLaunchers(t, s, direct)
 	putMachineKeys(t, s, machineKey{Launcher: "direct", Machine: "other", KeySealed: sealedKey(t, s, otherKey)},
 		machineKey{Launcher: "direct", Machine: "server", KeySealed: sealedKey(t, s, routedKey)})
 	check := func(name, gotKey, gotVia, wantKey, wantVia string) {
@@ -232,4 +233,13 @@ func TestViaMachineRoutedMachineKeyAndProbeOverrides(t *testing.T) {
 		t.Fatal(err)
 	}
 	check("probe global fallback", target.key, target.via, globalKey, "server")
+
+	// Unrouted launchers keep the manager's global-key path even when a per-computer key exists (#23745).
+	direct.ViaMachine = ""
+	putLaunchers(t, s, direct)
+	cfg, err = s.apiConfig(context.Background(), ModelBinding{Provider: "launcher.direct"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	check("unrouted API config", cfg.APIKey, cfg.ViaMachine, globalKey, "")
 }

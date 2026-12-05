@@ -342,6 +342,7 @@ func (s *Service) apiConfig(ctx context.Context, b ModelBinding) (ai.Config, err
 					return c, err
 				}
 				c.Model, b.Model = model, ""
+				// Routed and manager-owned calls share the selection/opening path (#23745), as do provider probes.
 				key, _, via, err := s.openRoutedManagedKey(ctx, l, l.ViaMachine)
 				if err != nil {
 					return c, err
