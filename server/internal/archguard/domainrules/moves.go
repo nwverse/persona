@@ -17,15 +17,15 @@ type Base struct {
 	Measure Measure // the merge base's tree, measured with its files put back
 	Lists   Lists   // the merge base's undeclared.txt, legacy_edges.txt and baseline.txt
 	Moves   []Move
-	Structs map[string]map[string]bool // the struct types the moved files declared there (MovedStructs)
+	Structs map[string]map[string]Shape // the struct types the moved files declared there (MovedStructs)
 }
 
 // recordRule is the count a move may carry a record into although the move exported it (Base.exports).
 const recordRule = "app-exported-record"
 
-// MovedStructs is the struct types each file of moves declared in pkgs, the merge base's tree, by its path there:
-// each one's name, and whether its shape was a record's (an exported name and an exported field). Base.Structs.
-func MovedStructs(pkgs []*Pkg, moves []Move) (map[string]map[string]bool, error) {
+// MovedStructs is the struct types each file of moves declared in pkgs, the merge base's tree, by its path there, and
+// their shapes. Base.Structs.
+func MovedStructs(pkgs []*Pkg, moves []Move) (map[string]map[string]Shape, error) {
 	old := map[string]bool{}
 	for _, m := range moves {
 		old[m.Old] = true
@@ -34,12 +34,14 @@ func MovedStructs(pkgs []*Pkg, moves []Move) (map[string]map[string]bool, error)
 }
 
 // exports is, by group ("<group> app-exported-record"), the records the moves carried although the move exported
-// them. A file renamed from one package directory to another carries as many of the records it counts now that the
-// group's packages did not count at the merge base as it had struct types there that were no record (an unexported
-// name, or no exported field) and that the group's packages no longer declare uncounted under that name: the types
-// the move exported or renamed. A record a moved file adds beyond those, one in a file that is no rename, one whose
-// original the group still declares uncounted (a copy) and one outside the moves' groups are new, and only the
-// merge base holds them. The records named like a type the file had (Foo for foo) are taken first, for the messages.
+// them. A file renamed from one package directory to another carries each record it declares now that the group's
+// packages did not count at the merge base and that comes from a struct type the file declared there that was no
+// record (an unexported name, or no exported field): one named like it (Foo for foo, or Foo), or else one with the
+// same fields, a type the move renamed. Each such type carries one record, and only while the group's packages no
+// longer declare it uncounted, under its name or its exported one: one still there is a copy, and one exported by its
+// name only, still no record, carries nothing. A record a moved file adds beyond those, one in a file that is no
+// rename and one outside the moves' groups are new: a type the move deleted carries none, and only the merge base's
+// count holds them.
 func (b *Base) exports(now Measure, pkgs []*Pkg, g groups) (map[string][]string, error) {
 	out := map[string][]string{}
 	nowStructs, err := structs(pkgs, func(rel string) bool { return g.moved(dirOf(rel)) })
@@ -68,18 +70,19 @@ func (b *Base) exports(now Measure, pkgs []*Pkg, g groups) (map[string][]string,
 			continue
 		}
 		group := g.of(m.To)
-		var added, freed []string
-		for name := range nowStructs[m.New] {
-			if counted(now, m.To, name) && !had[group+" "+name] {
+		var added []string
+		for name, s := range nowStructs[m.New] {
+			if s.Record && counted(now, m.To, name) && !had[group+" "+name] {
 				added = append(added, name)
 			}
 		}
-		for name, record := range b.Structs[m.Old] {
-			if !record && !kept[group+" "+name] {
-				freed = append(freed, name)
+		freed := map[string]Shape{}
+		for name, s := range b.Structs[m.Old] {
+			if !s.Record && !kept[group+" "+name] && !kept[group+" "+upper(name)] {
+				freed[name] = s
 			}
 		}
-		out[group+" "+recordRule] = append(out[group+" "+recordRule], paired(added, freed)...)
+		out[group+" "+recordRule] = append(out[group+" "+recordRule], paired(added, freed, nowStructs[m.New])...)
 	}
 	for _, names := range out {
 		sortStrings(names)
@@ -108,44 +111,58 @@ func exportNotices(g groups, carried map[string][]string) []string {
 		}
 		sortStrings(keys)
 		n := itoa(len(carried[gid]))
-		out = append(out, strings.Join(keys, ", ")+" "+rule+": "+n+" records the moves exported are carried: the "+
-			"merge base declared them in the moved files with an unexported name or no exported field, so their count "+
-			"and lines may rise by "+n+" ("+movesHint+" writes the lines): "+strings.Join(carried[gid], ", "))
+		out = append(out, strings.Join(keys, ", ")+" "+rule+": "+n+" records the moves exported are carried: each "+
+			"is a struct type a moved file declared at the merge base with an unexported name or no exported field "+
+			"(named like it, or with the same fields), so their count and lines may rise by "+n+" ("+movesHint+
+			" writes the lines): "+strings.Join(carried[gid], ", "))
 	}
 	return out
 }
 
-// paired is as many of added as there are freed, the ones named like one of freed (Foo for foo or Foo) first.
-func paired(added, freed []string) []string {
+// paired is the records of added (shaped as shapes says) that come from a type of freed: one named like it (Foo for
+// foo, or Foo) first, then one with the same fields. Each of freed gives at most one.
+func paired(added []string, freed, shapes map[string]Shape) []string {
 	sortStrings(added)
-	left := map[string]bool{}
-	for _, f := range freed {
-		left[f] = true
-	}
 	var out, rest []string
 	for _, a := range added {
-		f := strings.ToLower(a[:1]) + a[1:]
-		if !left[f] {
+		f := lower(a)
+		if _, ok := freed[f]; !ok {
 			f = a
 		}
-		if left[f] {
-			delete(left, f)
+		if _, ok := freed[f]; ok {
+			delete(freed, f)
 			out = append(out, a)
 		} else {
 			rest = append(rest, a)
 		}
 	}
+	var left []string
+	for f := range freed {
+		left = append(left, f)
+	}
+	sortStrings(left)
 	for _, a := range rest {
-		if len(left) == 0 {
-			break
+		for i, f := range left {
+			if freed[f].Fields == shapes[a].Fields {
+				left = append(left[:i], left[i+1:]...)
+				out = append(out, a)
+				break
+			}
 		}
-		for f := range left {
-			delete(left, f)
-			break
-		}
-		out = append(out, a)
 	}
 	return out
+}
+
+// upper and lower are name with its first letter upper- or lower-cased: the spelling exporting a name gives, and the
+// one it had.
+func upper(name string) string {
+	first := name[:min(len(name), 1)]
+	return strings.ToUpper(first) + name[len(first):]
+}
+
+func lower(name string) string {
+	first := name[:min(len(name), 1)]
+	return strings.ToLower(first) + name[len(first):]
 }
 
 // groups is the package directories the moves connect: moved code takes its counts and its frozen names along, so the
@@ -353,9 +370,9 @@ func (b *Base) fresh(allowed []BaselineEntry, g groups, keys []string) int {
 func (b *Base) movedRises(now Measure, lists Lists, g groups, carried map[string][]string, byID map[string]Count,
 	found map[string][]Finding) []string {
 	type total struct {
-		now, base int
-		keys      []string
-		allowed   []BaselineEntry
+		now     int
+		keys    []string
+		allowed []BaselineEntry
 	}
 	totals := map[string]*total{}
 	var order []string
@@ -381,10 +398,8 @@ func (b *Base) movedRises(now Measure, lists Lists, g groups, carried map[string
 			t.now += n
 		}
 	}
-	for id, n := range b.Measure.Counts {
-		if t, rule := at(id); t != nil && !strict(rule) {
-			t.base += n
-		}
+	for id := range b.Measure.Counts {
+		at(id)
 	}
 	for _, e := range lists.Baseline.Entries {
 		if t, _ := at(e.ID()); t != nil && e.Allowance() && now.Names[e.ID()][e.Name] {
@@ -397,7 +412,7 @@ func (b *Base) movedRises(now Measure, lists Lists, g groups, carried map[string
 		t := totals[gid]
 		_, rule, _ := strings.Cut(gid, " ")
 		exported := carried[gid]
-		top := t.base + b.fresh(t.allowed, g, t.keys) + len(exported)
+		top := b.held(gid, g, t.allowed, carried)
 		if t.now <= top {
 			continue
 		}
@@ -439,6 +454,22 @@ func (b *Base) movedRises(now Measure, lists Lists, g groups, carried map[string
 	return out
 }
 
+// held is the most the packages of group gid ("<group> <rule>") may count together with a base: their count at the
+// merge base, one for each of allowed (its allowances whose types are in the tree) that the merge base's baseline lists
+// while its tree lacks the type, and the records the moves exported (carried). movedRises fails a group above it, and
+// Carried raises no line beyond it.
+func (b *Base) held(gid string, g groups, allowed []BaselineEntry, carried map[string][]string) int {
+	n := 0
+	var keys []string
+	for id, c := range b.Measure.Counts {
+		if key, rule, _ := strings.Cut(id, " "); g.of(key)+" "+rule == gid {
+			n += c
+			keys = append(keys, key)
+		}
+	}
+	return n + b.fresh(allowed, g, keys) + len(carried[gid])
+}
+
 // recordsAdded is the records keys' packages count now that none of them counted at the merge base and that are not
 // among exported, sorted.
 func (b *Base) recordsAdded(now Measure, keys, exported []string) []string {
@@ -465,10 +496,10 @@ type ListTexts struct{ Undeclared, Edges, Baseline string }
 // renames since the merge base, base.Moves). In each group of directories the moves connect: undeclared.txt lists the
 // group's packages that declare no layer, if it listed one of the group's before; legacy_edges.txt holds the group's
 // frozen imports under their names now, if it held them before; and baseline.txt's count lines become the group's
-// counts now, if its lines held them all before, with the records the moves exported (Base.exports), the allowances
-// whose types are in the tree taken in, and a waiting allowance of a package that is gone moves to the package most
-// of its files went to. It adds no other room: a group whose counts rose beyond that keeps its lines, and the check
-// fails on it.
+// counts now, if its lines held them all before, or held them but for the records the moves exported (Base.exports)
+// and the group is no higher than the check holds it to (Base.held), with the allowances whose types are in the tree
+// taken in, and a waiting allowance of a package that is gone moves to the package most of its files went to. It adds
+// no other room: a group whose counts rose beyond that keeps its lines, and the check fails on it.
 func Carried(t ListTexts, l Lists, findings []Finding, counts []Count, pkgs []*Pkg, base *Base) (ListTexts, error) {
 	moves := base.Moves
 	g := newGroups(moves)
@@ -536,12 +567,12 @@ func Carried(t ListTexts, l Lists, findings []Finding, counts []Count, pkgs []*P
 	}
 	out.Edges = renamed(t.Edges, l.Edges, drop, add)
 
-	out.Baseline = carriedBaseline(t.Baseline, l.Baseline, now, g, exists, moves, exported)
+	out.Baseline = carriedBaseline(t.Baseline, l.Baseline, now, g, exists, base, exported)
 	return out, nil
 }
 
 // carriedBaseline is Carried on baseline.txt: see there.
-func carriedBaseline(text string, b Baseline, now Measure, g groups, exists map[string]bool, moves []Move,
+func carriedBaseline(text string, b Baseline, now Measure, g groups, exists map[string]bool, base *Base,
 	carried map[string][]string) string {
 	type total struct {
 		lines, now int
@@ -571,7 +602,7 @@ func carriedBaseline(text string, b Baseline, now Measure, g groups, exists map[
 	}
 	// where[d] is the directory most of d's moved files went to.
 	went := map[string]map[string]int{}
-	for _, m := range moves {
+	for _, m := range base.Moves {
 		if m.From != m.To {
 			if went[m.From] == nil {
 				went[m.From] = map[string]int{}
@@ -588,10 +619,14 @@ func carriedBaseline(text string, b Baseline, now Measure, g groups, exists map[
 		}
 		return best
 	}
+	// A group's lines hold its counts now, or they rose only by the records the moves exported: then no further than
+	// the check holds the group to (Base.held), which counts from the merge base, so lines that carried them already
+	// give no more room on a second run.
 	carries := func(e BaselineEntry) bool {
 		gid := g.of(e.Key) + " " + e.Rule
 		t := totals[gid]
-		return t != nil && g.moved(e.Key) && t.now <= t.lines+len(t.allowed)+len(carried[gid])
+		return t != nil && g.moved(e.Key) && (t.now <= t.lines+len(t.allowed) ||
+			len(carried[gid]) > 0 && t.now <= base.held(gid, g, t.allowed, carried))
 	}
 	var kept []BaselineEntry
 	for _, e := range b.Entries {

@@ -40,10 +40,11 @@ runs TestDomainLayers with DOMAIN_LAYERS_MOVES, which reads git's renames of .go
 base with --base and rewrites the three domain lists along them (domainrules.Carried): undeclared.txt names the
 packages a frozen one's files moved to, legacy_edges.txt the frozen imports under their new names, and baseline.txt's
 counts of the packages files moved between become their counts now, as long as their total has not risen beyond the
-records the moves exported: a struct type a moved file declared with an unexported name or no exported field that the
-move exports is carried, and the run prints which. It adds no other room: a new record keeps the lines and the test
-fails on it. With CI_BASE_SHA, which check-fast's diff mode sets, TestDomainLayers then checks that each line it lacks
-at the merge base is one a move carried.
+records the moves exported: a record a moved file declares in place of a struct type it declared with an unexported
+name or no exported field (exported by name, or renamed with the same fields) is carried, and the run prints which. It
+adds no other room: a total that rose beyond that keeps the lines and the test fails on it. With CI_BASE_SHA, which
+check-fast's diff mode sets, TestDomainLayers then checks that each line it lacks at the merge base is one a move
+carried.
 
 Both domain lists read the open PRs' trees, BATCH PRs at a time, so the temporary directory holds a few PRs'
 directories, not every one. Once a domain list is on --base, a run leaves it out unless `--only` names it: it takes

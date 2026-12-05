@@ -444,11 +444,11 @@ class MovesTests(unittest.TestCase):
 
     def test_the_records_a_move_exported_are_shown(self):
         notice = ("    domain_test.go:74: notice: internal/a, internal/a/b app-exported-record: 2 records the moves exported "
-                  "are carried: the merge base declared them ...: Foo, Bar\n")
+                  "are carried: each is a struct type a moved file declared ...: Foo, Bar\n")
         code, err, _ = self.carry(0, "    domain_test.go:74: notice: internal/a is gone: delete line 3\n" + notice)
         self.assertEqual(code, 0, err)
         self.assertIn("carried: internal/a, internal/a/b app-exported-record: 2 records the moves exported are carried: "
-                      "the merge base declared them ...: Foo, Bar\n", err)
+                      "each is a struct type a moved file declared ...: Foo, Bar\n", err)
         self.assertNotIn("is gone", err)
 
     def test_a_rise_no_move_carries_fails(self):

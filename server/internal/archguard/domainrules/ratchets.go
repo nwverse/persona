@@ -3,6 +3,7 @@ package domainrules
 import (
 	"go/ast"
 	"go/token"
+	"strings"
 )
 
 // A Count is one shrink-only count of an application package: how many of a habit the domain model replaces its
@@ -102,11 +103,18 @@ func Ratchets(pkgs []*Pkg, idx Index) ([]Count, error) {
 	return out, nil
 }
 
-// structs is the struct types the production files of pkgs that keep selects declare, found as Ratchets finds them,
-// by file (its path under the root): each one's name, and whether its shape is a record's (an exported name and an
-// exported field), the shape app-exported-record counts. It parses the files.
-func structs(pkgs []*Pkg, keep func(rel string) bool) (map[string]map[string]bool, error) {
-	out := map[string]map[string]bool{}
+// A Shape is a struct type as the moves read it (Base.exports): whether it is a record, an exported name with an
+// exported field, the shape app-exported-record counts; and its fields' names (an embedded one's type name), each
+// with its first letter lowered, sorted and joined by spaces.
+type Shape struct {
+	Record bool
+	Fields string
+}
+
+// structs is the struct types the production files of pkgs that keep selects declare at their top level, by file (its
+// path under the root), and their shapes. It parses the files.
+func structs(pkgs []*Pkg, keep func(rel string) bool) (map[string]map[string]Shape, error) {
+	out := map[string]map[string]Shape{}
 	for _, p := range pkgs {
 		for _, f := range p.Files {
 			if f.Test || !keep(f.Rel) {
@@ -115,19 +123,35 @@ func structs(pkgs []*Pkg, keep func(rel string) bool) (map[string]map[string]boo
 			if err := f.parse(); err != nil {
 				return nil, err
 			}
-			names := map[string]bool{}
-			ast.Inspect(f.ast, func(n ast.Node) bool {
-				if x, ok := n.(*ast.TypeSpec); ok && x.Assign == 0 {
-					if st, ok := x.Type.(*ast.StructType); ok {
-						names[x.Name.Name] = exported(x.Name.Name) && exportedField(st)
+			names := map[string]Shape{}
+			for _, d := range f.ast.Decls {
+				gd, ok := d.(*ast.GenDecl)
+				if !ok || gd.Tok != token.TYPE {
+					continue
+				}
+				for _, spec := range gd.Specs {
+					x := spec.(*ast.TypeSpec)
+					if st, ok := x.Type.(*ast.StructType); ok && x.Assign == 0 {
+						names[x.Name.Name] = Shape{Record: exported(x.Name.Name) && exportedField(st), Fields: shapeFields(st)}
 					}
 				}
-				return true
-			})
+			}
 			out[f.Rel] = names
 		}
 	}
 	return out, nil
+}
+
+// shapeFields is a struct type's fields as a Shape names them.
+func shapeFields(st *ast.StructType) string {
+	var names []string
+	for _, f := range st.Fields.List {
+		for _, n := range fieldNames(f) {
+			names = append(names, lower(n))
+		}
+	}
+	sortStrings(names)
+	return strings.Join(names, " ")
 }
 
 // exportedField says whether a struct type has an exported field, an embedded exported type included.

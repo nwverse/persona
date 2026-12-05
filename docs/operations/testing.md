@@ -362,8 +362,8 @@ repair worker may not edit baselines (`docs/operations/main-verification.md`), s
   rise above its count at the merge base, and a name or allowance its lists add over the merge base's, or a count line
   raised or added so that it gives more room than there, fails unless it followed code that moved
   (`scripts/test/name_freezes.py moves`; `docs/server/architecture.md` "The rules and their checks"). A record a move
-  exports, a struct type a moved file declared with an unexported name or no exported field, moves with its code; a new
-  record does not.
+  exports, from a struct type a moved file declared with an unexported name or no exported field (exported by name, or
+  renamed with the same fields), moves with its code; a new record does not.
   check-fast's diff mode sets it to its merge base for the repo-wide guards, while the hosted server lane, a shallow
   clone without it, holds them to the baseline only.
 - **With no base, only the baseline holds**, so a full-tree run on `main` checks only `count > baseline`. There is no fallback to
