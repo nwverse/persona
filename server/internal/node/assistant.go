@@ -2437,6 +2437,11 @@ func (n *Node) assistantSessions() []proto.Session {
 				// Background shells outlive the turn, as in a pane's session: a channel run (Lark) waits for the turn
 				// they start, and a list shows them (channel.Background).
 				n.setBackground(&s, m)
+				if p.cx == nil && (p.agent == "" || p.agent == "claude") {
+					s.Activity, s.ActivityAt = m.activityOf()
+					s.Loop, s.Goal, s.Plan = m.loop, m.goal, m.plan
+					s.Subagents = n.subagents(p.id)
+				}
 				s.ModelFallback = m.modelFallback
 				n.setModelRestore(&s, path, m)
 				untitled(&s, m)

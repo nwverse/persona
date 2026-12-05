@@ -38,6 +38,7 @@ type startDialog struct {
 const (
 	startDialogBypass          = "claude_bypass_confirm"
 	startDialogAutoMode        = "claude_auto_mode_default"
+	startDialogAutoCompact     = "claude_autocompact_threshold"
 	startDialogExternalImports = "claude_external_imports"
 )
 
@@ -64,6 +65,7 @@ var claudeStartDialogs = []startDialog{
 	{Name: "claude_security_notes", Keys: securityNotesKeys},
 	{Name: startDialogBypass, Keys: bypassConfirmKeys, ChangesUserSettings: true, Started: true, OnlyAcceptBypass: true},
 	{Name: startDialogAutoMode, Keys: autoModeDefaultKeys, Started: true, Shows: autoModeDefaultShown},
+	{Name: startDialogAutoCompact, Keys: autoCompactOfferKeys, Started: true, Shows: autoCompactOfferShown},
 	{Name: startDialogExternalImports, Keys: externalImportsKeys, Started: true, Shows: externalImportsShown, OnlyDeclineExternalImports: true},
 }
 
@@ -161,6 +163,22 @@ func autoModeDefaultKeys(s string) []string {
 	return declineStartDialog(s)
 }
 
+// autoCompactOfferShown: Claude Code 2.1.334+ offers to change the auto-compact threshold at start
+// ("... threshold at any time with /autocompact." with choices such as Apply (all models) / Apply (<model> only) / Keep 1M).
+func autoCompactOfferShown(s string) bool {
+	low := strings.ToLower(unframed(s))
+	return strings.Contains(low, "/autocompact") && strings.Contains(low, "threshold")
+}
+
+// autoCompactOfferKeys answers the /autocompact threshold offer by keeping the existing behavior (e.g. "Keep 1M")
+// rather than modifying the user's global settings; when no keep/decline option is readable, Esc dismisses the offer.
+func autoCompactOfferKeys(s string) []string {
+	if !autoCompactOfferShown(s) {
+		return nil
+	}
+	return declineStartDialog(s)
+}
+
 func externalImportsShown(s string) bool {
 	low := strings.ToLower(unframed(s))
 	return strings.Contains(low, "allow external") && strings.Contains(low, "claude.md") && strings.Contains(low, "import")
@@ -174,11 +192,11 @@ func externalImportsKeys(s string) []string {
 }
 
 func declineStartDialog(s string) []string {
+	if inputBoxVisible(s) {
+		return nil // the words in a banner or the conversation above claude's input box: no dialog to answer
+	}
 	d := screen.ParseDialog(s)
 	if d == nil || len(d.Options) == 0 {
-		if inputBoxVisible(s) {
-			return nil // the words in a banner or the conversation above claude's input box: no dialog to answer
-		}
 		return []string{"esc"}
 	}
 	for i, o := range d.Options {

@@ -114,6 +114,7 @@ func TestUnknownStartDialog(t *testing.T) {
 		"trust":              screenFixture(t, "claude-2.1.312-trust-162.txt"),
 		"bypass":             bypassConfirm(t),
 		"auto mode":          autoModeOffer(" ❯ 1. Yes", "   2. No"),
+		"autocompact":        autoCompactOffer(" ❯ 1. Apply (all models)", "   2. Apply (Opus 5.5 only)", "   3. Keep 1M"),
 		"theme, no cursor":   "Choose the text style that looks best with your terminal\n  Auto (match terminal)\n  Dark mode",
 		"shell":              "~/proj % ",
 		"agent list in chat": "⏺ I will:\n  1. read\n  2. fix\n\n> \n  ? for shortcuts",
@@ -280,5 +281,86 @@ func TestHerdrStartExternalImports(t *testing.T) {
 				t.Errorf("ordinary workspace dialog was handled: keys %v, closes %v", keys, f.trace("tab.close"))
 			}
 		})
+	}
+}
+
+func autoCompactOffer(choices ...string) string {
+	return "──────────────────────────────────────────────────────────────\n" +
+		" Lower your auto-compact threshold for faster responses?\n" +
+		" You can adjust this threshold at any time with /autocompact.\n\n" +
+		strings.Join(choices, "\n") + "\n\n" +
+		" Enter to confirm · Esc to cancel\n"
+}
+
+func TestAutoCompactOfferKeepsExistingSetting(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		screen string
+		want   []string
+	}{
+		{"numbered, cursor on Apply all", autoCompactOffer(" ❯ 1. Apply (all models)", "   2. Apply (Opus 5.5 only)", "   3. Keep 1M"),
+			[]string{"down", "down", "enter"}},
+		{"numbered, cursor on Apply model", autoCompactOffer("   1. Apply (all models)", " ❯ 2. Apply (Opus 5.5 only)", "   3. Keep 1M"),
+			[]string{"down", "enter"}},
+		{"numbered, cursor on Keep 1M", autoCompactOffer("   1. Apply (all models)", "   2. Apply (Opus 5.5 only)", " ❯ 3. Keep 1M"),
+			[]string{"enter"}},
+		{"numbered, no cursor drawn", autoCompactOffer("   1. Apply (all models)", "   2. Apply (Opus 5.5 only)", "   3. Keep 1M"),
+			[]string{"down", "down", "enter"}},
+		{"unnumbered, cursor on Apply all", autoCompactOffer("  ❯ Apply (all models)", "    Apply (Opus 5.5 only)", "    Keep 1M"),
+			[]string{"down", "down", "enter"}},
+		{"unnumbered, cursor on Keep 1M", autoCompactOffer("    Apply (all models)", "    Apply (Opus 5.5 only)", "  ❯ Keep 1M"),
+			[]string{"enter"}},
+		{"no keep option falls back to esc", autoCompactOffer(" ❯ 1. Apply (all models)", "   2. Apply (Opus 5.5 only)"),
+			[]string{"esc"}},
+		{"unread choices fall back to esc", strings.ReplaceAll(autoCompactOffer("  [Apply]   [Keep 1M]"), "Enter to confirm · Esc to cancel", ""),
+			[]string{"esc"}},
+		{"wrapped in a box", "╭─────────────────────────────────╮\n│ Change threshold at any time    │\n│ with /autocompact.              │\n" +
+			"│ ❯ 1. Apply (all models)         │\n│   2. Keep 1M                    │\n╰─────────────────────────────────╯\n",
+			[]string{"esc"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d, keys := matchStartDialog(claudeStartDialogs, tc.screen, startDialogPolicy{})
+			if d == nil || d.Name != startDialogAutoCompact || !d.Started || d.ChangesUserSettings || !slices.Equal(keys, tc.want) {
+				t.Fatalf("got %s started=%v changes=%v keys=%v, want %s started=true changes=false keys=%v",
+					dialogName(d), d != nil && d.Started, d != nil && d.ChangesUserSettings, keys, startDialogAutoCompact, tc.want)
+			}
+			if u := unknownStartDialog(tc.screen, startDialogPolicy{}); u != nil {
+				t.Errorf("autocompact offer reported as unknown: %+v", u)
+			}
+		})
+	}
+}
+
+func TestAutoCompactOfferLeavesOtherScreens(t *testing.T) {
+	empty := screenFixture(t, "claude-2.1.312-empty-162.txt")
+	for name, s := range map[string]string{
+		"banner over input box": "Change threshold at any time with /autocompact.\n" + empty,
+		"chat with list over input box": "You can adjust this threshold at any time with /autocompact.\n" +
+			" 1. Apply (all models)\n 2. Keep 1M\n\n" + empty,
+		"empty input box": empty,
+		"model picker":    screenFixture(t, "claude-2.1.312-model-picker-162.txt"),
+	} {
+		if keys := autoCompactOfferKeys(s); keys != nil {
+			t.Errorf("%s: got %v, want nil", name, keys)
+		}
+	}
+}
+
+func TestHerdrStartKeepsAutoCompactSetting(t *testing.T) {
+	n, f, home := herdrNode(t)
+	cwd := mkdir(t, filepath.Join(home, "proj"))
+	f.reply("tab.create", map[string]any{"tab": map[string]any{"tab_id": "w1:t2"}, "root_pane": map[string]any{"pane_id": "w1:p2"}})
+	startHerdr(f, "w1:p2", proto.StatusIdle)
+	f.screenSteps("w1:p2", isKeys(), autoCompactOffer(" ❯ 1. Apply (all models)", "   2. Apply (Opus 5.5 only)", "   3. Keep 1M"),
+		screenFixture(t, "claude-2.1.312-empty-162.txt"))
+	promptLands(t, f, home, cwd)
+	if _, err := request(t, n, "session.start", map[string]any{"cwd": cwd, "workspace_id": "w1", "prompt": "check status"}); err != nil {
+		t.Fatal(err)
+	}
+	n.firstWait.Wait()
+	got := f.trace("pane.send_keys", "agent.prompt")
+	if len(got) != 2 || got[0] != sendKeys("w1:p2", "down", "down", "enter") ||
+		got[1] != call("agent.prompt", map[string]any{"target": "w1:p2", "text": "check status"}) {
+		t.Errorf("trace %v", got)
 	}
 }

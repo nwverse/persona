@@ -124,6 +124,8 @@ func (n *Node) waitReady(ctx context.Context, pane string, probe *startProbe) (*
 				log.Printf("start in pane %s: accepting Claude Code's Bypass Permissions confirmation (the start asked for bypass)", pane)
 			} else if d.Name == startDialogAutoMode {
 				log.Printf("start in pane %s: declining Claude Code's offer to make auto mode the default (keys %v)", pane, keys)
+			} else if d.Name == startDialogAutoCompact {
+				log.Printf("start in pane %s: keeping current auto-compact threshold on Claude Code's /autocompact offer (keys %v)", pane, keys)
 			} else if d.Name == startDialogExternalImports {
 				log.Printf("start in pane %s: declining Claude Code's external instructions import (keys %v)", pane, keys)
 			}
