@@ -175,12 +175,12 @@ func (c *Component) registerInlineViewItems(ctx context.Context, st InlineViewSt
 	}
 }
 
-// InlineViewTurns is the bounded recent-turn window scanned by registerInlineTurn / registerInlineTurnSettled.
+// InlineViewTurns is the bounded recent-turn window scanned by RegisterInlineTurn / RegisterInlineTurnSettled.
 // Scanning more than one turn ensures a reply whose native transcript flushes after TurnEnded (replacing temporary
 // live item ids with final persisted ids) — or whose TurnEnded edge was coalesced by an immediate background wake —
 // still registers its final persona-view blocks when a background task, reminder, relay, or quick follow-up starts
 // another turn before settle. All node and runtime session.items implementations cap turns at 10 (and items at 2000),
-// and registerInlineViews is idempotent on already-registered blocks and timestamp-watermarked view errors.
+// and RegisterInlineViews is idempotent on already-registered blocks and timestamp-watermarked view errors.
 const InlineViewTurns = 5
 
 type WorkingInlineUpdate struct {

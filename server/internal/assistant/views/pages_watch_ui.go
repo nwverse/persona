@@ -59,7 +59,7 @@ type watchGlance struct {
 type pageDrawExtra struct {
 	readings []db.AssistantPageReadingRow // newest first, as db.AssistantPageReadings returns them
 	routine  *pageRoutine
-	refresh  string // "", refreshStateChecking, refreshStateNoReading, refreshStateFailed
+	refresh  string // "", RefreshStateChecking, refreshStateNoReading, refreshStateFailed
 	platform string
 }
 
@@ -481,7 +481,7 @@ type pageRefreshState struct {
 
 type pageRefreshEntry struct {
 	id       int64
-	state    string // refreshStateChecking, refreshStateNoReading, refreshStateFailed
+	state    string // RefreshStateChecking, refreshStateNoReading, refreshStateFailed
 	tapAt    time.Time
 	startAt  time.Time
 	watching bool
@@ -917,7 +917,7 @@ func (s *Component) runPageRefresh(watchCtx context.Context, pageID, routineID s
 		s.notePageRefreshWatching(pageID, runID)
 	}, false)
 	if watchCtx.Err() != nil {
-		return // cleared by pageReadingWritten, pause, or remove
+		return // cleared by PageReadingWritten, pause, or remove
 	}
 	// Check whether a reading already landed right before waitTurnEnd returned.
 	if st, ok := s.PageStore(); ok {

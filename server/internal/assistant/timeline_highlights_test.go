@@ -447,7 +447,7 @@ func (d *timelineOldNodeDevices) Request(_ context.Context, method string, param
 func TestTimelineHighlightsColdNonPersistedNodeStarSeqAndFixtures(t *testing.T) {
 	ctx := t.Context()
 
-	// 1. Verify all shared cross-client star-seq fixtures against overlayTimelineHighlights
+	// 1. Verify all shared cross-client star-seq fixtures against OverlayTimelineHighlights
 	// simulating an older cold node with zero durable rows in Postgres conversation_items.
 	fixturePath := filepath.Join("..", "..", "..", "spec", "fixtures", "timeline-highlights", "star-seq-cases.json")
 	rawFixture, err := os.ReadFile(fixturePath)

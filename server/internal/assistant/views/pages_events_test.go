@@ -25,7 +25,7 @@ func pageEventsTold(q *pageEventQueue, start, end time.Time, write func(now time
 	return out
 }
 
-// mostInWindow is the most of times in any pageEventWindow.
+// mostInWindow is the most of times in any PageEventWindow.
 func mostInWindow(times []time.Time) int {
 	slices.SortFunc(times, func(a, b time.Time) int { return a.Compare(b) })
 	most, first := 0, 0

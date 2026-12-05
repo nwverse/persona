@@ -90,7 +90,7 @@ func (c *Component) PageReadingWritten(ctx context.Context, p *db.AssistantPageR
 	}
 	l := c.host.Lang(ctx)
 	readingWords := watchReadingText(watch, reading, l)
-	// Deep link destination is pageAlertDeepLink(p.ID) (`/extension/-pages/<id>`); Notification currently carries
+	// Deep link destination is PageAlertDeepLink(p.ID) (`/extension/-pages/<id>`); Notification currently carries
 	// no URL/DeepLink field in assistantwire, so clients route by RelatedKey until the push wire carries deep links.
 	_ = PageAlertDeepLink(p.ID)
 	title, body := p.Title, pageAlertBody(watch.Question, readingWords, rows[0].AlertText, l)

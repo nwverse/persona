@@ -316,7 +316,7 @@ func TestFeedOfNeverNotedChatIsNotToldByAnotherComputersAssistantRow(t *testing.
 	})
 }
 
-// #12216 item 16: an extension's feed of a visible conversation keeps non-health feedView items
+// #12216 item 16: an extension's feed of a visible conversation keeps non-health views.FeedView items
 // aligned with its views, view_actions and view_blocks snapshot, while omitting empty-ref and
 // health-prefixed view items/views/view_actions defensively. A health conversation's feed stays 404.
 func TestConversationFeedViewsToAnExtension(t *testing.T) {

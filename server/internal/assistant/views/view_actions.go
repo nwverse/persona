@@ -40,7 +40,7 @@ type ViewActionStore interface {
 	PendingAssistantViewActions(context.Context, int) ([]db.AssistantViewActionRow, error)
 }
 
-// viewActionInput and htmlActionInput are generated from schema/extension/view.schema.json (the apps share them).
+// ViewActionInput and htmlActionInput are generated from schema/extension/view.schema.json (the apps share them).
 type (
 	ViewActionInput = wire.ViewActionInput
 	htmlActionInput = wire.AssistantHTMLActionInput
@@ -519,7 +519,7 @@ func (c *Component) clearViewActionWaiting(conversation, key string) {
 	b.mu.Unlock()
 }
 
-// ViewActionsSeen wakes viewActionLoop when a conversation with a pending card action settles (leaves working or
+// ViewActionsSeen wakes ViewActionLoop when a conversation with a pending card action settles (leaves working or
 // compacting), avoiding a 20s poll wait while not re-waking on steady-state heartbeats.
 func (c *Component) ViewActionsSeen(d assistantwire.DeviceSessions) {
 	b := &c.viewActions

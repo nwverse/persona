@@ -501,7 +501,7 @@ func TestInlineTurnRegistersPreviousTurnFinalIDAfterImmediateBackgroundWake(t *t
 			}
 		}
 
-		// Turn A's settleDelay elapses: registerInlineTurnSettled scans recent turns and registers Turn A's final id.
+		// Turn A's settleDelay elapses: RegisterInlineTurnSettled scans recent turns and registers Turn A's final id.
 		elapse(delay - 3*time.Second)
 		keys, err = st.AssistantViewBlockKeys(ctx, conversation)
 		if err != nil || !slices.Equal(keys, []string{"1785#0/0", "1790@abcd#1/0"}) {
@@ -1604,7 +1604,7 @@ func TestLogicalMultiSegmentInlineViewUnlockWhileWorking(t *testing.T) {
 		}
 		st := &memLogicalInlineStore{memLogicalStore: logical, inline: inline, hist: hist}
 
-		// Seed retired frozen Segment 1 into durable history so we can prove inlineViewSourceKey does NOT hit the node for it.
+		// Seed retired frozen Segment 1 into durable history so we can prove InlineViewSourceKey does NOT hit the node for it.
 		t0 := time.Now().UTC()
 		if err := hist.PutConversationPage(ctx, db.ConversationPage{
 			MachineID:  "server",

@@ -20,10 +20,10 @@ import (
 //
 // So the invalidations are gathered: each page's once a second at most, the index's at once for a change of its list
 // and once a minute at most for a time it shows ("Updated today 8:02"). All of them together keep to a budget of
-// pageEventBudget in pageEventWindow: past it a page's status line (a tap delivered, its turn started or ended) is not
+// PageEventBudget in PageEventWindow: past it a page's status line (a tap delivered, its turn started or ended) is not
 // told at all (the page shows it when drawn next), and a page's contents and the index's times go once a minute at
 // most, and only as the window makes room. A change of the list is always told. A write (S3's page tool) calls
-// pageWritten; an owner's change of the places calls pagesListChanged.
+// pageWritten; an owner's change of the places calls PagesListChanged.
 
 // pageChange is what changed of a -pages ui since it was last told.
 type pageChange uint8
@@ -44,7 +44,7 @@ const (
 	pageEventGather = time.Second
 	// pageEventSlow is how often the index's times are told, and a page's contents past the budget.
 	pageEventSlow = time.Minute
-	// PageEventWindow and pageEventBudget: at most pageEventBudget -pages events in any pageEventWindow, the list's
+	// PageEventWindow and PageEventBudget: at most PageEventBudget -pages events in any PageEventWindow, the list's
 	// changes aside (they are always told, and counted).
 	PageEventWindow = 15 * time.Minute
 	PageEventBudget = 150

@@ -42,7 +42,7 @@ func (c *Component) PrepareHighlightParams(ctx context.Context, machine string, 
 		for _, star := range stars {
 			if proto.PositionalItemID(star.Item) {
 				// Positional IDs require SourceFingerprint verification against conversation_items;
-				// handle them in overlayTimelineHighlights rather than forwarding bare IDs to nodes.
+				// handle them in OverlayTimelineHighlights rather than forwarding bare IDs to nodes.
 				continue
 			}
 			if !slices.Contains(starredIDs, star.Item) {

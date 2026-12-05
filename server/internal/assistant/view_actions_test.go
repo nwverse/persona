@@ -438,7 +438,7 @@ func TestViewActionLoopWakesOnIdleAndCompactionSettled(t *testing.T) {
 			// Reporting the conversation as still busy/compacting must not wake the loop.
 			s.SessionsChanged(context.Background(), DeviceSessions{MachineID: "server", Sessions: []proto.Session{tc.stillBusy}})
 
-			// Conversation settles and node accepts the message: SessionsChanged wakes viewActionLoop immediately.
+			// Conversation settles and node accepts the message: SessionsChanged wakes ViewActionLoop immediately.
 			mu.Lock()
 			sendErr = nil
 			mu.Unlock()

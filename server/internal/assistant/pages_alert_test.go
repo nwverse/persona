@@ -19,7 +19,7 @@ import (
 )
 
 // Every `pushes` sequence in spec/fixtures/dashboards/watch.json runs through the real reading, switch, rule-change
-// and pageReadingWritten path against real Postgres, capturing pushes and verifying exact push/no-push behavior,
+// and PageReadingWritten path against real Postgres, capturing pushes and verifying exact push/no-push behavior,
 // card ledger category 1 (page_alert), P1 level, title, body and related key.
 func TestWatchFixturePushesSequences(t *testing.T) {
 	fx := loadWatchFixture(t)
@@ -128,7 +128,7 @@ func TestWatchFixturePushesSequences(t *testing.T) {
 }
 
 // alert_text is included in the push body when present, deep link points to /extension/-pages/<id>, and
-// pageReadingWritten invalidates the page, Dashboards index and Overview card.
+// PageReadingWritten invalidates the page, Dashboards index and Overview card.
 func TestWatchAlertTextDeepLinkAndInvalidations(t *testing.T) {
 	s, hub, database := pagesTestService(t)
 	hub.fakeHub.hello.Locale = string(i18n.En)

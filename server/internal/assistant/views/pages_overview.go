@@ -53,7 +53,7 @@ func pageOverviewPlace(p db.AssistantPageRow) extmgr.UIPlace {
 }
 
 // overviewCard answers POST /api/v1/extensions/-pages/-/ui/g_<hex>: the page's title and watch section alone (tables
-// capped to overviewTableRows rows), read-only.
+// capped to OverviewTableRows rows), read-only.
 func (r *pageRequest) overviewCard(ctx context.Context, gid string) (extension.ActionResult, error) {
 	if r.in.Action != "" {
 		return extension.ActionResult{}, pagesRefusal(http.StatusBadRequest, "bad_request", "bad_action")

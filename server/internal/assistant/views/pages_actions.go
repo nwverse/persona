@@ -24,7 +24,7 @@ import (
 )
 
 // The owner's taps on a page's own buttons (Dashboards, #15017). A tap is checked against the page as stored (only a
-// declared action, only the fields it declares, 2000 characters a value, never a secret: viewReplyMessage, as for a
+// declared action, only the fields it declares, 2000 characters a value, never a secret: ViewReplyMessage, as for a
 // card), written down with the message its conversation gets (the action's words, the values, and the
 // <persona-action view="-pages/pg_…"> tag the apps already hide), and answered at once: Received. The hub's side ends
 // there (receipt); the message goes in the background to the conversation that owns the page (delivery), as the owner
@@ -221,7 +221,7 @@ func (c *Component) sendPageTap(ctx context.Context, p *db.AssistantPageRow, a *
 		params, err := c.PageTapParams(ctx, machine, conversation, a)
 		if err == nil {
 			if interject, _ := params["interject_background"].(bool); interject {
-				c.pages.preempted.Add(1) // counted, so the daily line would show it: never (pageTapParams)
+				c.pages.preempted.Add(1) // counted, so the daily line would show it: never (PageTapParams)
 			}
 			err = c.host.SendOnce(ctx, machine, params)
 		}
