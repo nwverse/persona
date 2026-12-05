@@ -713,6 +713,15 @@ export function Menu({
   );
 }
 
+/** The edge a placed menu grows from, next to what opened it, and the 2 px it comes in from (pop-in's `--pop-dy`):
+ *  above its opener it comes up from its bottom edge, below it down from its top; a submenu from the side its row is
+ *  on; otherwise from the side its opener's edge lines up with. */
+export function growFrom(at: { left: number; top: number; width: number }, height: number, opener: { left: number; right: number; top: number }, submenu = false): { origin: string; dy: string } {
+  const above = !submenu && at.top + height <= opener.top + 1;
+  const right = submenu ? at.left < opener.left : Math.abs(at.left + at.width - opener.right) < Math.abs(at.left - opener.left);
+  return { origin: `${above ? "bottom" : "top"} ${right ? "right" : "left"}`, dy: above ? "2px" : "-2px" };
+}
+
 /** The height of the fade a cut menu draws at an edge with more rows beyond it (`data-menu-more`, h-6). */
 const MENU_FADE = 24;
 
@@ -770,7 +779,10 @@ function MenuPanel({
   // only lines to read (#4054): a popover that explains something, not a menu to choose from
   const reading = items.length > 0 && items.every((it) => it.note);
   const root = place.rect === undefined;
-  const origin = root && place.point ? "top left" : root && place.side === "top" ? `bottom ${place.align}` : root ? `top ${place.align}` : "top left";
+  // It grows from the edge next to what opened it, on the side it ended up (#23823): a menu with no room below its
+  // button opens above it and comes up from its bottom edge, one with no room on the right grows from its right edge
+  // (set with its place, before it is first painted)
+  const [from, setFrom] = useState({ origin: "top left", dy: "-2px" });
 
   useLayoutEffect(() => {
     const reposition = () => {
@@ -792,14 +804,22 @@ function MenuPanel({
       el.style.maxHeight = capped;
       el.scrollTop = scrollTop;
       let at: MenuPlace;
-      if (place.rect) at = placeSubmenu(place.rect, h, { width: place.width, screenW: innerWidth, screenH: innerHeight, view });
-      else if (place.point) {
+      let opener: { left: number; right: number; top: number };
+      if (place.rect) {
+        opener = place.rect;
+        at = placeSubmenu(place.rect, h, { width: place.width, screenW: innerWidth, screenH: innerHeight, view });
+      } else if (place.point) {
         const { x, y } = place.point;
+        opener = { left: x, right: x, top: y };
         const right = x + Math.min(place.width, innerWidth - 16) + 8 > innerWidth; // no room on the right: it opens leftwards
         at = placeMenu({ left: x, right: x, top: y, bottom: y }, h, { width: place.width, align: right ? "right" : "left", side: "bottom", screenW: innerWidth, screenH: innerHeight, view, gap: 0, beside: !narrow });
       } else if (place.anchor) {
-        at = placeMenu(place.anchor.getBoundingClientRect(), h, { width: place.width, align: place.align, side: place.side, screenW: innerWidth, screenH: innerHeight, view, beside: !narrow });
+        const r = place.anchor.getBoundingClientRect();
+        opener = r;
+        at = placeMenu(r, h, { width: place.width, align: place.align, side: place.side, screenW: innerWidth, screenH: innerHeight, view, beside: !narrow });
       } else return;
+      const grow = growFrom(at, Math.min(h, at.maxHeight ?? h), opener, Boolean(place.rect));
+      setFrom((was) => (was.origin === grow.origin && was.dy === grow.dy ? was : grow));
       const { maxHeight, ...rest } = at;
       // as tall as the window (or what the keyboard leaves) allows, 8px inside it, as placeMenu keeps it (the class's cap)
       setPos(maxHeight === undefined ? rest : { ...rest, maxHeight: `${maxHeight}px` });
@@ -843,7 +863,7 @@ function MenuPanel({
       data-menu={id}
       data-side-panel={inSidePanel ? "" : undefined}
       className="fixed z-50 max-h-[calc(100dvh-(--spacing(4)))] overflow-y-auto rounded-card bg-surface p-1 shadow-overlay"
-      style={{ ...pos, animation: "pop-in 180ms var(--ease-spring) both", transformOrigin: origin }}
+      style={{ ...pos, animation: "pop-in 180ms var(--ease-spring) both", transformOrigin: from.origin, ["--pop-dy" as string]: from.dy }}
       onMouseEnter={onEnter}
       onMouseLeave={onLeave}
       onScroll={measureMore}
