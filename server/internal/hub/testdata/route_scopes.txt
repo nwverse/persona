@@ -242,6 +242,7 @@ machines.read        GET /api/v1/assistant/machine-resources
 -                    GET /api/v1/assistant/notifications
 -                    GET /api/v1/assistant/organization/snapshot
 -                    GET /api/v1/assistant/outbound-messages
+-                    GET /api/v1/assistant/overview-digest
 tasks.schedule       GET /api/v1/assistant/placement/audit
 tasks.schedule       GET /api/v1/assistant/placement/pending
 -                    GET /api/v1/assistant/places
@@ -568,6 +569,7 @@ todos.read           GET /api/v1/todos/{id}/decisions
 -                    GET /api/v1/todos/{id}/deliverables
 -                    GET /api/v1/todos/{id}/handoffs
 -                    GET /api/v1/todos/{id}/images/{image}
+-                    GET /api/v1/todos/{id}/journey
 todos.read           GET /api/v1/todos/{id}/repositories
 todos.read           GET /api/v1/todos/{id}/timeline
 -                    GET /api/v1/todos/{id}/trace
@@ -604,6 +606,7 @@ agents.read          GET /api/v1/workspaces
 -                    GET {link.StreamPath}
 -                    GET {peerPath}
 -                    PATCH /api/v1/agent-shares/{share_id}
+-                    PATCH /api/v1/assistant
 -                    PATCH /api/v1/assistant/conversations/{id}/topics/items/{item_id}
 -                    PATCH /api/v1/assistant/extension-trust/{id}
 -                    PATCH /api/v1/assistant/memory/{name}
@@ -1014,6 +1017,8 @@ todos.write          POST /api/v1/tasks/{id}/decisions
 -                    POST /api/v1/tasks/{id}/inbox-entity-binding
 -                    POST /api/v1/tasks/{id}/inbox-items
 -                    POST /api/v1/tasks/{id}/inbox-items/undo
+-                    POST /api/v1/tasks/{id}/inbox-items/{inbox_id}/confirm
+-                    POST /api/v1/tasks/{id}/inbox-items/{inbox_id}/rebind
 -                    POST /api/v1/tasks/{id}/links
 -                    POST /api/v1/tasks/{id}/retry
 -                    POST /api/v1/tasks/{id}/start/answer
