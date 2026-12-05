@@ -140,7 +140,7 @@ What an extension contributes where is written in the manifest's `contributes`: 
 | `shortcuts` (version 1) | `shortcut.` | `id`, `title` (1–40 characters), `description?` (≤ 200 characters), `params?` (≤ 8 `{name, title, kind: text / number / toggle / choice, choices?, required?}`), `ui?` (a full page from the same extension) | Process speaks the protocol | Actions in Shortcuts and Siri (iPhone, Mac, Apple Watch), see "System-level placements" below |
 | `skills` (version 1) | — | `id`, `title?` (≤ 40 characters, for the contribution switch), `dir` (a directory in the package with `SKILL.md`), `source?` (`package` / `data`: with `data`, `dir` is in the extension's data directory and holds one skill per subdirectory), `programs?` (program name → one package path per `darwin-*` / `linux-*` / `windows-*`; at most 2, not with `source: data`), `agents?` (`true`: the Agents Persona starts on every computer get the skill too; not with `source: data`; only a package from the official market or one under `personad extension dev`) | Declarative is enough | The assistant's skills, delivered the same way as `assistant.skills`, and with `agents` the Agents' plugin on every computer, see "Declarative contributions", "Programs in a skill", "Skills for Agents on every computer" and "Assistant content from the data directory" below |
 | `prompts` (version 1) | — | `id`, `kind`: `instructions` (`file`: an `.md` in the package, or in the data directory with `source: "data"`) / `quick` (`title`, `text`) / `project_context` (`dir` in the data directory) / `inbox_context` (`file` in the data directory, `never_quote?`); `source?` (`package` / `data`, not for `quick`; the two context kinds are always `data`) | Declarative is enough | Instructions appended to the assistant's CLAUDE.md; quick prompts in the App's input box; a new Agent's project background; the Inbox's triage and draft prompts; see "Declarative contributions" and "Assistant content from the data directory" |
-| `themes` (version 1) | — | `id`, `name`, `light` / `dark`: `#RRGGBB` for the role colors `accent` (required), `positive`, `caution`, `danger`, `ai` | Declarative is enough | One more option in **Settings › Appearance › Theme Color**, see "Declarative contributions" |
+| `themes` (version 1) | — | `id`, `name`, `light` / `dark`: `#RRGGBB` for the role colors `accent` (required), `positive`, `caution`, `danger`, `ai`. Optional `tokens` for Settings v2 | Declarative is enough | Theme Color or [static theme Design Tokens](#static-theme-design-tokens) |
 | `looks` (version 1) | — | `id` (`^[a-z0-9][a-z0-9-]{0,31}$`), `name`, `names?`, `subtitle?`, `subtitles?`, `avatar` (`sizes`: PNG, `svg?`, `safe?`, `dark?`), `colors?`, `dot?`, `app_icon_fallback` (id of a built-in avatar) | Declarative is enough; the package has the images it names | One more **Avatar** in settings: Persona's name, picture, colors and status dot, plus the App icon where it can be changed; see "Avatars" below |
 | `triage_templates` (version 1) | — | `id`, `title` (≤ 40 characters), `text` (≤ 4000 characters) | Declarative is enough | Templates to pick from when filling in Inbox triage rules (`triage_rules`), see "Declarative contributions" |
 | `agent_filters` (version 1) | — | `id`, `title?` (≤ 40 characters), `when?` (name of a boolean field in the config), `agents?` (`claude` / `codex`), `originators?`, `added_dirs?`, `first_message_prefixes?` (at least one kind) | Declarative is enough | Which Agent sessions on your computers stay out of Agents, see "Agent filters" below |
@@ -4948,6 +4948,25 @@ What extensions with only a manifest and a few files, no program, can do (model 
   then pass through each client's own checks such as `StyleSpecTests` (real backgrounds, every style); failing themes are likewise hidden. Disabling the extension or contribution resets users of that theme to the default.
 - **Quick prompts**: clients list them in input quick prompts / slash menus (single-line truncated titles); selection puts `text` in the input, without sending it.
 - **Triage templates**: when editing a source's **Triage Rules** in Settings, available templates add **Fill from Template**; selection fills `text` (confirm before replacing).
+
+### Static theme Design Tokens
+
+An extension author can add `tokens` to a `themes` item to describe the appearance of ordinary content and message
+bubbles. The manifest still requires the light and dark role-color fields. Persona owns the colors and placement of
+official approval cards, identity chrome, and recovery controls.
+
+| Token | Accepted values |
+| --- | --- |
+| `colors` | `light` and `dark`, each with a `content` pair and an optional `bubble` pair. Each pair supplies an opaque `surface`, `text`, and optional `muted_text` in `#RRGGBB`. The hub requires at least 4.5:1 contrast for each text color against its paired surface. A host applies the text and surface together. |
+| `radii` | Both `panel` and `bubble`, whole numbers from 0 to 24 logical pixels |
+| `shadow` | `none`, `subtle`, `raised` |
+| `border_strength` | `subtle`, `standard`, `strong` |
+| `density` | `compact`, `comfortable`, `spacious` |
+| `typography` | `system`, `sans`, `serif` |
+| `bubble_style` | `filled`, `outlined`, `plain` |
+
+Supply at least one token. Unknown fields are rejected at every level. The contract accepts only the listed values,
+so selectors, CSS declarations, external fonts and URLs, and layout or visibility controls are invalid.
 
 ### Apple management and declarative contributions (#1861)
 

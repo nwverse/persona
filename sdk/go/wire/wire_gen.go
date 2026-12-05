@@ -523,14 +523,101 @@ type ThemeColors struct {
 	Ai       string `json:"ai,omitempty"`
 }
 
-// ThemeItem: A theme (Theme Color): the design system's role colors for light and dark; the apps check the contrast
-// and do not offer one that fails.
+// ThemeItem: A theme with role colors for light and dark. Themes declaring static content tokens are offered only in
+// Settings v2.
 type ThemeItem struct {
-	ID    string      `json:"id"`
-	Name  string      `json:"name"`
-	Light ThemeColors `json:"light"`
-	Dark  ThemeColors `json:"dark"`
+	ID     string       `json:"id"`
+	Name   string       `json:"name"`
+	Light  ThemeColors  `json:"light"`
+	Dark   ThemeColors  `json:"dark"`
+	Tokens *ThemeTokens `json:"tokens,omitempty"`
 }
+
+// ThemeTokens: settings v2 tokens for ordinary content and message bubbles. Persona owns the appearance and placement
+// of approval cards, identity chrome, and recovery controls.
+type ThemeTokens struct {
+	Colors         *ThemeTokenColors `json:"colors,omitempty"`
+	Radii          *ThemeTokenRadii  `json:"radii,omitempty"`
+	Shadow         string            `json:"shadow,omitempty"`
+	BorderStrength string            `json:"border_strength,omitempty"`
+	Density        string            `json:"density,omitempty"`
+	Typography     string            `json:"typography,omitempty"`
+	BubbleStyle    string            `json:"bubble_style,omitempty"`
+}
+
+type ThemeTokenColors struct {
+	Light ThemeTokenPalette `json:"light"`
+	Dark  ThemeTokenPalette `json:"dark"`
+}
+
+type ThemeTokenPalette struct {
+	Content ThemeTextSurface  `json:"content"`
+	Bubble  *ThemeTextSurface `json:"bubble,omitempty"`
+}
+
+// ThemeTextSurface: an opaque surface and its text colors. The hub requires each text color to have at least 4.5:1
+// contrast against this surface.
+type ThemeTextSurface struct {
+	Surface   string `json:"surface"`
+	Text      string `json:"text"`
+	MutedText string `json:"muted_text,omitempty"`
+}
+
+// ThemeTokenRadii: panel and message-bubble corner radii in logical pixels.
+type ThemeTokenRadii struct {
+	Panel  int `json:"panel"`
+	Bubble int `json:"bubble"`
+}
+
+// Values of ThemeShadow.
+const (
+	ThemeShadowNone   = "none"
+	ThemeShadowSubtle = "subtle"
+	ThemeShadowRaised = "raised"
+)
+
+// ThemeShadows are the values of ThemeShadow, in order.
+var ThemeShadows = []string{"none", "subtle", "raised"}
+
+// Values of ThemeBorderStrength.
+const (
+	ThemeBorderStrengthSubtle   = "subtle"
+	ThemeBorderStrengthStandard = "standard"
+	ThemeBorderStrengthStrong   = "strong"
+)
+
+// ThemeBorderStrengths are the values of ThemeBorderStrength, in order.
+var ThemeBorderStrengths = []string{"subtle", "standard", "strong"}
+
+// Values of ThemeDensity.
+const (
+	ThemeDensityCompact     = "compact"
+	ThemeDensityComfortable = "comfortable"
+	ThemeDensitySpacious    = "spacious"
+)
+
+// ThemeDensities are the values of ThemeDensity, in order.
+var ThemeDensities = []string{"compact", "comfortable", "spacious"}
+
+// Values of ThemeTypography.
+const (
+	ThemeTypographySystem = "system"
+	ThemeTypographySans   = "sans"
+	ThemeTypographySerif  = "serif"
+)
+
+// ThemeTypographies are the values of ThemeTypography, in order.
+var ThemeTypographies = []string{"system", "sans", "serif"}
+
+// Values of ThemeBubbleStyle.
+const (
+	ThemeBubbleStyleFilled   = "filled"
+	ThemeBubbleStyleOutlined = "outlined"
+	ThemeBubbleStylePlain    = "plain"
+)
+
+// ThemeBubbleStyles are the values of ThemeBubbleStyle, in order.
+var ThemeBubbleStyles = []string{"filled", "outlined", "plain"}
 
 // BuiltinLook: the look every app draws itself: Mochi (the default).
 const (
@@ -10861,6 +10948,11 @@ var newDef = map[string]func() any{
 	"PromptItem":                     func() any { return new(PromptItem) },
 	"ThemeColors":                    func() any { return new(ThemeColors) },
 	"ThemeItem":                      func() any { return new(ThemeItem) },
+	"ThemeTokens":                    func() any { return new(ThemeTokens) },
+	"ThemeTokenColors":               func() any { return new(ThemeTokenColors) },
+	"ThemeTokenPalette":              func() any { return new(ThemeTokenPalette) },
+	"ThemeTextSurface":               func() any { return new(ThemeTextSurface) },
+	"ThemeTokenRadii":                func() any { return new(ThemeTokenRadii) },
 	"LookTexts":                      func() any { return new(LookTexts) },
 	"LookAvatarDark":                 func() any { return new(LookAvatarDark) },
 	"LookAvatar":                     func() any { return new(LookAvatar) },

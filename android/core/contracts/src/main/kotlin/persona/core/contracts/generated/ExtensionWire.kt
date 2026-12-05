@@ -844,8 +844,8 @@ data class ExtensionThemeColors(
 )
 
 /**
- * A theme (Theme Color): the design system's role colors for light and dark; the apps check the contrast and do not
- * offer one that fails.
+ * A theme with role colors for light and dark. Themes declaring static content tokens are offered only in Settings
+ * v2.
  */
 @Serializable
 data class ExtensionThemeItem(
@@ -853,7 +853,105 @@ data class ExtensionThemeItem(
     val name: String = "",
     val light: ExtensionThemeColors = ExtensionThemeColors(),
     val dark: ExtensionThemeColors = ExtensionThemeColors(),
+    val tokens: ExtensionThemeTokens? = null,
 )
+
+/**
+ * Settings v2 tokens for ordinary content and message bubbles. Persona owns the appearance and placement of approval
+ * cards, identity chrome, and recovery controls.
+ */
+@Serializable
+data class ExtensionThemeTokens(
+    val colors: ExtensionThemeTokenColors? = null,
+    val radii: ExtensionThemeTokenRadii? = null,
+    val shadow: String? = null,
+    @SerialName("border_strength") val borderStrength: String? = null,
+    val density: String? = null,
+    val typography: String? = null,
+    @SerialName("bubble_style") val bubbleStyle: String? = null,
+)
+
+@Serializable
+data class ExtensionThemeTokenColors(
+    val light: ExtensionThemeTokenPalette = ExtensionThemeTokenPalette(),
+    val dark: ExtensionThemeTokenPalette = ExtensionThemeTokenPalette(),
+)
+
+@Serializable
+data class ExtensionThemeTokenPalette(
+    val content: ExtensionThemeTextSurface = ExtensionThemeTextSurface(),
+    val bubble: ExtensionThemeTextSurface? = null,
+)
+
+/**
+ * An opaque surface and its text colors. The hub requires each text color to have at least 4.5:1 contrast against
+ * this surface.
+ */
+@Serializable
+data class ExtensionThemeTextSurface(
+    val surface: String = "",
+    val text: String = "",
+    @SerialName("muted_text") val mutedText: String? = null,
+)
+
+/**
+ * Panel and message-bubble corner radii in logical pixels.
+ */
+@Serializable
+data class ExtensionThemeTokenRadii(
+    val panel: Int = 0,
+    val bubble: Int = 0,
+)
+
+/**
+ * Values of ThemeShadow.
+ */
+object ExtensionThemeShadow {
+    const val NONE = "none"
+    const val SUBTLE = "subtle"
+    const val RAISED = "raised"
+    val ALL = listOf("none", "subtle", "raised")
+}
+
+/**
+ * Values of ThemeBorderStrength.
+ */
+object ExtensionThemeBorderStrength {
+    const val SUBTLE = "subtle"
+    const val STANDARD = "standard"
+    const val STRONG = "strong"
+    val ALL = listOf("subtle", "standard", "strong")
+}
+
+/**
+ * Values of ThemeDensity.
+ */
+object ExtensionThemeDensity {
+    const val COMPACT = "compact"
+    const val COMFORTABLE = "comfortable"
+    const val SPACIOUS = "spacious"
+    val ALL = listOf("compact", "comfortable", "spacious")
+}
+
+/**
+ * Values of ThemeTypography.
+ */
+object ExtensionThemeTypography {
+    const val SYSTEM = "system"
+    const val SANS = "sans"
+    const val SERIF = "serif"
+    val ALL = listOf("system", "sans", "serif")
+}
+
+/**
+ * Values of ThemeBubbleStyle.
+ */
+object ExtensionThemeBubbleStyle {
+    const val FILLED = "filled"
+    const val OUTLINED = "outlined"
+    const val PLAIN = "plain"
+    val ALL = listOf("filled", "outlined", "plain")
+}
 
 /**
  * The look every app draws itself: Mochi (the default).

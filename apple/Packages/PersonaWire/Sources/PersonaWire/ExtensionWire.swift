@@ -1426,19 +1426,21 @@ public nonisolated struct ExtensionThemeColors: Codable, Hashable, Sendable {
     }
 }
 
-/// A theme (Theme Color): the design system's role colors for light and dark; the apps check the contrast and do not
-/// offer one that fails.
+/// A theme with role colors for light and dark. Themes declaring static content tokens are offered only in Settings
+/// v2.
 public nonisolated struct ExtensionThemeItem: Codable, Hashable, Sendable {
     public var id: String
     public var name: String
     public var light: ExtensionThemeColors
     public var dark: ExtensionThemeColors
+    public var tokens: ExtensionThemeTokens?
 
-    public init(id: String = "", name: String = "", light: ExtensionThemeColors = ExtensionThemeColors(), dark: ExtensionThemeColors = ExtensionThemeColors()) {
+    public init(id: String = "", name: String = "", light: ExtensionThemeColors = ExtensionThemeColors(), dark: ExtensionThemeColors = ExtensionThemeColors(), tokens: ExtensionThemeTokens? = nil) {
         self.id = id
         self.name = name
         self.light = light
         self.dark = dark
+        self.tokens = tokens
     }
 
     enum CodingKeys: String, CodingKey {
@@ -1446,6 +1448,7 @@ public nonisolated struct ExtensionThemeItem: Codable, Hashable, Sendable {
         case name
         case light
         case dark
+        case tokens
     }
 
     public init(from decoder: Decoder) throws {
@@ -1454,7 +1457,182 @@ public nonisolated struct ExtensionThemeItem: Codable, Hashable, Sendable {
         self.name = (try? c.decodeIfPresent(String.self, forKey: .name)) ?? ""
         self.light = (try? c.decodeIfPresent(ExtensionThemeColors.self, forKey: .light)) ?? ExtensionThemeColors()
         self.dark = (try? c.decodeIfPresent(ExtensionThemeColors.self, forKey: .dark)) ?? ExtensionThemeColors()
+        self.tokens = try? c.decodeIfPresent(ExtensionThemeTokens.self, forKey: .tokens)
     }
+}
+
+/// Settings v2 tokens for ordinary content and message bubbles. Persona owns the appearance and placement of approval
+/// cards, identity chrome, and recovery controls.
+public nonisolated struct ExtensionThemeTokens: Codable, Hashable, Sendable {
+    public var colors: ExtensionThemeTokenColors?
+    public var radii: ExtensionThemeTokenRadii?
+    public var shadow: String?
+    public var borderStrength: String?
+    public var density: String?
+    public var typography: String?
+    public var bubbleStyle: String?
+
+    public init(colors: ExtensionThemeTokenColors? = nil, radii: ExtensionThemeTokenRadii? = nil, shadow: String? = nil, borderStrength: String? = nil, density: String? = nil, typography: String? = nil, bubbleStyle: String? = nil) {
+        self.colors = colors
+        self.radii = radii
+        self.shadow = shadow
+        self.borderStrength = borderStrength
+        self.density = density
+        self.typography = typography
+        self.bubbleStyle = bubbleStyle
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case colors
+        case radii
+        case shadow
+        case borderStrength = "border_strength"
+        case density
+        case typography
+        case bubbleStyle = "bubble_style"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.colors = try? c.decodeIfPresent(ExtensionThemeTokenColors.self, forKey: .colors)
+        self.radii = try? c.decodeIfPresent(ExtensionThemeTokenRadii.self, forKey: .radii)
+        self.shadow = try? c.decodeIfPresent(String.self, forKey: .shadow)
+        self.borderStrength = try? c.decodeIfPresent(String.self, forKey: .borderStrength)
+        self.density = try? c.decodeIfPresent(String.self, forKey: .density)
+        self.typography = try? c.decodeIfPresent(String.self, forKey: .typography)
+        self.bubbleStyle = try? c.decodeIfPresent(String.self, forKey: .bubbleStyle)
+    }
+}
+
+public nonisolated struct ExtensionThemeTokenColors: Codable, Hashable, Sendable {
+    public var light: ExtensionThemeTokenPalette
+    public var dark: ExtensionThemeTokenPalette
+
+    public init(light: ExtensionThemeTokenPalette = ExtensionThemeTokenPalette(), dark: ExtensionThemeTokenPalette = ExtensionThemeTokenPalette()) {
+        self.light = light
+        self.dark = dark
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case light
+        case dark
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.light = (try? c.decodeIfPresent(ExtensionThemeTokenPalette.self, forKey: .light)) ?? ExtensionThemeTokenPalette()
+        self.dark = (try? c.decodeIfPresent(ExtensionThemeTokenPalette.self, forKey: .dark)) ?? ExtensionThemeTokenPalette()
+    }
+}
+
+public nonisolated struct ExtensionThemeTokenPalette: Codable, Hashable, Sendable {
+    public var content: ExtensionThemeTextSurface
+    public var bubble: ExtensionThemeTextSurface?
+
+    public init(content: ExtensionThemeTextSurface = ExtensionThemeTextSurface(), bubble: ExtensionThemeTextSurface? = nil) {
+        self.content = content
+        self.bubble = bubble
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case content
+        case bubble
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.content = (try? c.decodeIfPresent(ExtensionThemeTextSurface.self, forKey: .content)) ?? ExtensionThemeTextSurface()
+        self.bubble = try? c.decodeIfPresent(ExtensionThemeTextSurface.self, forKey: .bubble)
+    }
+}
+
+/// An opaque surface and its text colors. The hub requires each text color to have at least 4.5:1 contrast against
+/// this surface.
+public nonisolated struct ExtensionThemeTextSurface: Codable, Hashable, Sendable {
+    public var surface: String
+    public var text: String
+    public var mutedText: String?
+
+    public init(surface: String = "", text: String = "", mutedText: String? = nil) {
+        self.surface = surface
+        self.text = text
+        self.mutedText = mutedText
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case surface
+        case text
+        case mutedText = "muted_text"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.surface = (try? c.decodeIfPresent(String.self, forKey: .surface)) ?? ""
+        self.text = (try? c.decodeIfPresent(String.self, forKey: .text)) ?? ""
+        self.mutedText = try? c.decodeIfPresent(String.self, forKey: .mutedText)
+    }
+}
+
+/// Panel and message-bubble corner radii in logical pixels.
+public nonisolated struct ExtensionThemeTokenRadii: Codable, Hashable, Sendable {
+    public var panel: Int
+    public var bubble: Int
+
+    public init(panel: Int = 0, bubble: Int = 0) {
+        self.panel = panel
+        self.bubble = bubble
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case panel
+        case bubble
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.panel = (try? c.decodeIfPresent(Int.self, forKey: .panel)) ?? 0
+        self.bubble = (try? c.decodeIfPresent(Int.self, forKey: .bubble)) ?? 0
+    }
+}
+
+/// Values of ThemeShadow.
+public nonisolated enum ExtensionThemeShadow {
+    public static let none = "none"
+    public static let subtle = "subtle"
+    public static let raised = "raised"
+    public static let all = ["none", "subtle", "raised"]
+}
+
+/// Values of ThemeBorderStrength.
+public nonisolated enum ExtensionThemeBorderStrength {
+    public static let subtle = "subtle"
+    public static let standard = "standard"
+    public static let strong = "strong"
+    public static let all = ["subtle", "standard", "strong"]
+}
+
+/// Values of ThemeDensity.
+public nonisolated enum ExtensionThemeDensity {
+    public static let compact = "compact"
+    public static let comfortable = "comfortable"
+    public static let spacious = "spacious"
+    public static let all = ["compact", "comfortable", "spacious"]
+}
+
+/// Values of ThemeTypography.
+public nonisolated enum ExtensionThemeTypography {
+    public static let system = "system"
+    public static let sans = "sans"
+    public static let serif = "serif"
+    public static let all = ["system", "sans", "serif"]
+}
+
+/// Values of ThemeBubbleStyle.
+public nonisolated enum ExtensionThemeBubbleStyle {
+    public static let filled = "filled"
+    public static let outlined = "outlined"
+    public static let plain = "plain"
+    public static let all = ["filled", "outlined", "plain"]
 }
 
 /// The look every app draws itself: Mochi (the default).
