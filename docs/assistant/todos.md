@@ -535,6 +535,8 @@ blocker labels looked up by ID. Rank belongs to a list section, so a single deta
   `duegroups.Board` reads each due the way the list's projection does (`projection.DueMoments`), and
   `projection.NextReadBoundary` includes the start of a due day so the cached list expires when a bucket changes.
   Buckets, order and merge rules: [Due buckets on the to-do board](../protocol/protocol.md#due-buckets-on-the-to-do-board-19376).
+  The web and the iPhone draw them as the list's **By due date** grouping, offered only while the board carries `due`
+  (the web in [web.md](../web/web.md), the iPhone and iPad in [ios.md](../apple/ios.md#pinned-directions-4352)).
 - The complete list and assistant settings expose `settings_revision` for the effective to-do settings and
   `todo_contract` for backend capabilities. The layout setting is independent of capability advertisement.
   A merged list advertises the common capabilities and includes settings revisions by manager.
