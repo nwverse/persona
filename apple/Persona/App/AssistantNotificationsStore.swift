@@ -7,8 +7,8 @@ import PersonaWire
 /// and `push_grading` WebSocket invalidations, `POST /api/v1/assistant/notifications/{id}/ack`, and (when
 /// Low-Distraction Mode is enabled) today's hub-intercepted pushes from `GET /api/v1/push/intercepts`.
 ///
-/// Pre-computes filtered lists and counts on every change (P4) and retains existing entries during reloads so the
-/// unread badge never flickers between 0 and N.
+/// Pre-computes the History list's lines on every change (P4) and retains existing entries during reloads so the list
+/// never flickers empty.
 @MainActor @Observable final class AssistantNotificationsStore {
     static let shared = AssistantNotificationsStore(deps: .live)
 
@@ -20,10 +20,9 @@ import PersonaWire
     /// answers (and after a read without an answer) this is on, never a made-up off; 404 / 405 (a hub without it) is off.
     private(set) var lowDistractionEnabled = true
     private(set) var entries: [AssistantNotificationEntry] = []
-    /// The records the hub left unhandled. A held push (`intercept`) cannot be marked, so it is in All only (#22964);
-    /// nothing here is counted for a badge: a count of what needs you comes from the hub.
-    private(set) var unhandledEntries: [AssistantNotificationEntry] = []
-    private(set) var handledEntries: [AssistantNotificationEntry] = []
+    /// The History list's lines (#23228): `entries`, with a scheduled task's successes in a row folded into one. History
+    /// shows no handled state and counts nothing: a count of what needs you comes from the hub.
+    private(set) var items: [InboxHistoryItem] = []
     private(set) var busyIDs: Set<String> = []
     private(set) var isRefreshing = false
     private(set) var errorMessage: String?
@@ -257,14 +256,6 @@ import PersonaWire
         }
     }
 
-    func entries(for filter: AssistantNotificationsFilter) -> [AssistantNotificationEntry] {
-        switch filter {
-        case .unhandled: unhandledEntries
-        case .handled: handledEntries
-        case .all: entries
-        }
-    }
-
     private func concerns(eventManager: String?) -> Bool {
         let shown = manager ?? defaultManager
         let target = eventManager ?? defaultManager
@@ -309,11 +300,10 @@ import PersonaWire
             shownManager: manager,
             defaultManager: defaultManager
         )
-        let unhandled = built.filter { !$0.isHandled && $0.intercept == nil }
-        let handled = built.filter(\.isHandled)
-        if entries != built { entries = built }
-        if unhandledEntries != unhandled { unhandledEntries = unhandled }
-        if handledEntries != handled { handledEntries = handled }
+        if entries != built {
+            entries = built
+            items = InboxHistoryRows.items(built)
+        }
     }
 }
 

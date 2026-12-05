@@ -3,52 +3,26 @@ import BeautifulUI
 import SwiftUI
 
 /// The Inbox's History tab (#22964; the Notifications page before): what Persona told you, from
-/// `GET /api/v1/assistant/notifications`, newest first. Shows silent and held notifications even when push grading is
-/// off, explains in plain words why each held one did not ring, opens the source conversation on tap, and marks a record
-/// handled or reopens it. All is the first view; Unhandled holds only what the hub left unhandled (a held push, which
-/// cannot be marked, is in All only); nothing is counted: a count of what needs you comes from the hub. `focus`: a
-/// record a link named, scrolled to and outlined once it is listed.
+/// `GET /api/v1/assistant/notifications`, newest first, one compact two-line row each (#23228): a tile whose color says
+/// the kind and outcome, the title, the outcome and summary under it, and the time (`WhenText`). Silent and held
+/// notifications are listed even when push grading is off, with the plain-words reason each did not ring. Tapping a row
+/// opens its conversation; its long-press shows the whole record and the exact time, opens it, and marks it handled or
+/// reopens it. Successes of one scheduled task in a row fold into one line that opens in place. History is a record:
+/// it shows no handled state, has no filter and counts nothing (what needs you is in Needs you; a count of it comes
+/// from the hub). `focus`: a record a link named, scrolled to and picked out once it is listed.
 struct InboxHistoryList: View {
     var focus: String?
-    @State private var filter: AssistantNotificationsFilter = .all
-    /// The record landed on (a link's `focus`), outlined; once per record named.
+    /// The record landed on (a link's `focus`), picked out; once per record named.
     @State private var landed: String?
+    /// The folded lines opened in place.
+    @State private var opened: Set<String> = []
     private var store: AssistantNotificationsStore { .shared }
 
-    private static let filterItems: [CapsuleFilterItemData] = [
-        CapsuleFilterItemData(id: AssistantNotificationsFilter.unhandled.rawValue,
-                              title: String(localized: "Unhandled [Notifications]")),
-        CapsuleFilterItemData(id: AssistantNotificationsFilter.handled.rawValue,
-                              title: String(localized: "Handled [Notifications]")),
-        CapsuleFilterItemData(id: AssistantNotificationsFilter.all.rawValue,
-                              title: String(localized: "All [Notifications]")),
-    ]
-
     var body: some View {
-        let shown = store.entries(for: filter)
+        let items = store.items
         ScrollViewReader { reader in
             List {
-                Section {
-                    CapsuleFilterBar(
-                        items: Self.filterItems,
-                        selection: filter.rawValue,
-                        choose: { raw in
-                            if let picked = AssistantNotificationsFilter(rawValue: raw) { filter = picked }
-                        },
-                        scrollID: "notifications.filters.scroll",
-                        itemIDPrefix: "notifications.filter.",
-                        revealsSelection: true,
-                        showsTrailing: false
-                    ) {
-                        EmptyView()
-                    }
-                    .listRowInsets(EdgeInsets(top: Theme.Space.xs, leading: Theme.Space.page,
-                                              bottom: Theme.Space.xs, trailing: Theme.Space.page))
-                    .listRowSeparator(.hidden)
-                    .listRowBackground(Color.clear)
-                }
-
-                if let error = store.errorMessage, !shown.isEmpty {
+                if let error = store.errorMessage, !items.isEmpty {
                     Section {
                         HStack(spacing: Theme.Space.s) {
                             ThemedIcon(Theme.Icon.error)
@@ -67,38 +41,37 @@ struct InboxHistoryList: View {
                             .lineLimit(1)
                             .buttonStyle(.borderless)
                         }
-                        .padding(Theme.Space.m)
-                        .background(Theme.Fill.well, in: .rect(cornerRadius: Theme.Radius.control, style: .continuous))
-                        .listRowInsets(EdgeInsets(top: Theme.Space.xs, leading: Theme.Space.page,
-                                                  bottom: Theme.Space.xs, trailing: Theme.Space.page))
-                        .listRowSeparator(.hidden)
-                        .listRowBackground(Color.clear)
                     }
                 }
 
-                if !shown.isEmpty {
+                if !items.isEmpty {
                     Section {
-                        ForEach(shown) { entry in
-                            AssistantNotificationRow(entry: entry, busy: store.busyIDs.contains(entry.id),
-                                                     focused: entry.id == landed) {
-                                Task { await store.setAck(id: entry.id, handled: !entry.isHandled) }
+                        ForEach(items) { item in
+                            switch item {
+                            case .record(let entry):
+                                row(entry)
+                            case .runs(let runs):
+                                InboxHistoryRunsRow(runs: runs, opened: opened.contains(runs.id)) {
+                                    withAnimation(Theme.Motion.standard) {
+                                        if opened.contains(runs.id) { opened.remove(runs.id) } else { opened.insert(runs.id) }
+                                    }
+                                }
+                                .id(runs.id)
+                                if opened.contains(runs.id) {
+                                    ForEach(runs.entries) { row($0) }
+                                }
                             }
-                            .id(entry.id)
-                            .listRowInsets(EdgeInsets(top: Theme.Space.xs, leading: Theme.Space.page,
-                                                      bottom: Theme.Space.xs, trailing: Theme.Space.page))
-                            .listRowSeparator(.hidden)
-                            .listRowBackground(Color.clear)
                         }
                     }
                 }
             }
-            .listStyle(.plain)
+            .listStyle(.insetGrouped)
             .themedPage()
-            .overlay { if shown.isEmpty { emptyState } }
-            // A link's record: once it is listed, All shows it, the list scrolls to it and it is outlined.
+            .overlay { if items.isEmpty { emptyState } }
+            // A link's record: once it is listed, its folded line opens, the list scrolls to it and it is picked out.
             .task(id: LandingKey(focus: focus, ids: focus == nil ? [] : store.entries.map(\.id))) {
                 guard let target = Self.focused(store.entries, focus), landed != target else { return }
-                filter = .all
+                if let runs = Self.runs(holding: target, in: store.items) { opened.insert(runs) }
                 landed = target
                 try? await Task.sleep(for: .milliseconds(50))
                 withAnimation(Theme.Motion.standard) { reader.scrollTo(target, anchor: .center) }
@@ -116,6 +89,13 @@ struct InboxHistoryList: View {
         .accessibilityIdentifier("inbox.history")
     }
 
+    private func row(_ entry: AssistantNotificationEntry) -> some View {
+        InboxHistoryRow(entry: entry, busy: store.busyIDs.contains(entry.id), focused: entry.id == landed) {
+            Task { await store.setAck(id: entry.id, handled: !entry.isHandled) }
+        }
+        .id(entry.id)
+    }
+
     /// What the landing waits on: the record named and the records listed.
     private struct LandingKey: Equatable {
         var focus: String?
@@ -126,6 +106,12 @@ struct InboxHistoryList: View {
     static func focused(_ entries: [AssistantNotificationEntry], _ focus: String?) -> String? {
         guard let focus, !focus.isEmpty else { return nil }
         return entries.first(where: { $0.id == focus || $0.record?.id == focus })?.id
+    }
+
+    /// The folded line a record is in, if any.
+    static func runs(holding id: String, in items: [InboxHistoryItem]) -> String? {
+        for case .runs(let runs) in items where runs.entries.contains(where: { $0.id == id }) { return runs.id }
+        return nil
     }
 
     @ViewBuilder private var emptyState: some View {
@@ -154,190 +140,115 @@ struct InboxHistoryList: View {
             }
             .accessibilityIdentifier("notifications-error")
         case .ready:
-            switch filter {
-            case .unhandled:
-                ContentUnavailableView(
-                    String(localized: "All Caught Up [Notifications]"),
-                    systemImage: Theme.Icon.notification,
-                    description: Text("Nothing here is waiting on you. [Notifications]")
-                )
-            case .handled:
-                ContentUnavailableView(
-                    String(localized: "No Handled Notifications [Notifications]"),
-                    systemImage: Theme.Icon.success,
-                    description: Text("Notifications you mark as handled will appear here. [Notifications]")
-                )
-            case .all:
-                ContentUnavailableView(
-                    String(localized: "No Notifications Yet [Notifications]"),
-                    systemImage: Theme.Icon.notification,
-                    description: Text("Alerts and silent notifications from Persona will appear here. [Notifications]")
-                )
-            }
+            ContentUnavailableView(
+                String(localized: "No Notifications Yet [Notifications]"),
+                systemImage: Theme.Icon.notification,
+                description: Text("Alerts and silent notifications from Persona will appear here. [Notifications]")
+            )
         }
     }
 }
 
-private struct AssistantNotificationRow: View {
+/// A History line's tile color.
+private extension InboxHistoryLook.Tone {
+    var color: Color {
+        switch self {
+        case .positive: Theme.positive
+        case .danger: Theme.danger
+        case .info: Theme.Hue.blue
+        case .quiet: Theme.Hue.gray
+        }
+    }
+}
+
+private extension InboxHistoryLook.Status {
+    var text: String {
+        switch self {
+        case .done: String(localized: "Done [History]")
+        case .didNotRun: String(localized: "Didn't run [History]")
+        case .skipped: String(localized: "Skipped [History]")
+        }
+    }
+}
+
+/// One record: tile · title over the outcome and summary · time. Tapping opens its conversation (or to-do, or link);
+/// the long-press shows the whole record with the exact time and holds the actions the card used to show.
+private struct InboxHistoryRow: View {
     @Environment(AppModel.self) private var model
     @Environment(\.openLink) private var openLink
     @Environment(\.pushInboxChat) private var pushChat
     let entry: AssistantNotificationEntry
     let busy: Bool
-    /// The record a link named: outlined.
+    /// The record a link named: picked out.
     var focused = false
     let onToggleAck: () -> Void
 
-    /// The one time rule (`WhenText`, DESIGN_SYSTEM.md "5.8 Times"); VoiceOver reads the exact time.
-    private var time: (text: String, exact: String)? {
-        entry.date.map { (WhenText.text($0), WhenText.exact($0)) }
+    private var look: InboxHistoryLook { InboxHistoryRows.look(entry) }
+
+    private var title: String {
+        entry.title.isEmpty ? String(localized: "Notification [Notifications]") : entry.title
+    }
+
+    /// The second line: the outcome word, or why a held push did not ring, then the summary (or where it came from).
+    private var detail: String? {
+        let lead = look.status?.text ?? entry.heldReason.map { String(localized: $0.localizedResource) }
+        let rest = entry.summary ?? (lead == nil ? entry.sourceLabel : nil)
+        let parts = [lead, rest].compactMap { $0 }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: Theme.Space.s) {
+        Group {
             if let destination = entry.destination {
                 Button {
                     Haptics.tap()
                     open(destination)
                 } label: {
-                    cardContent
+                    line
                 }
                 .buttonStyle(.plain)
                 .accessibilityIdentifier("notifications.row.open.\(entry.id)")
             } else {
-                cardContent
+                line
             }
-
-            if entry.destination != nil || entry.canAck {
-                HStack(spacing: Theme.Space.s) {
-                    if let destination = entry.destination {
-                        Button {
-                            Haptics.tap()
-                            open(destination)
-                        } label: {
-                            HStack(spacing: Theme.Space.xs) {
-                                Text(openLabel(for: destination))
-                                    .lineLimit(1)
-                                ThemedIcon(Theme.Icon.open)
-                                    .font(Theme.Font.label)
-                                    .accessibilityHidden(true)
-                            }
-                            .font(Theme.Font.labelStrong)
-                            .foregroundStyle(Color.primary)
-                            .padding(.horizontal, Theme.Space.m)
-                            .padding(.vertical, Theme.Space.sm)
-                            .background(Theme.Fill.well, in: .capsule)
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityIdentifier("notifications.row.source.\(entry.id)")
-                    }
-
-                    if entry.canAck {
-                        Button {
-                            Haptics.tap()
-                            onToggleAck()
-                        } label: {
-                            HStack(spacing: Theme.Space.xs) {
-                                if busy {
-                                    ProgressView()
-                                        .controlSize(.mini)
-                                }
-                                Text(entry.isHandled
-                                     ? String(localized: "Reopen [Notifications]")
-                                     : String(localized: "Mark Handled [Notifications]"))
-                                    .lineLimit(1)
-                            }
-                            .font(Theme.Font.labelStrong)
-                            .foregroundStyle(entry.isHandled ? Color.secondary : Color.primary)
-                            .padding(.horizontal, Theme.Space.m)
-                            .padding(.vertical, Theme.Space.sm)
-                            .background(Theme.Fill.chip, in: .capsule)
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(busy)
-                        .accessibilityIdentifier("notifications.row.ack.\(entry.id)")
-                    }
-
-                    Spacer(minLength: Theme.Space.flush)
+        }
+        .contextMenu {
+            if let date = entry.date {
+                Text(WhenText.exact(date))
+            }
+            if let destination = entry.destination {
+                Button {
+                    open(destination)
+                } label: {
+                    Label(openLabel(for: destination), systemImage: Theme.Icon.open)
                 }
+                .accessibilityIdentifier("notifications.row.source.\(entry.id)")
             }
-        }
-        .padding(Theme.Space.m)
-        .surface(in: .rect(cornerRadius: Theme.Radius.card, style: .continuous))
-        .overlay {
-            if focused {
-                RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous)
-                    .strokeBorder(Theme.accent, lineWidth: Theme.Size.lineMedium)
+            if entry.canAck {
+                Button {
+                    onToggleAck()
+                } label: {
+                    if entry.isHandled {
+                        Label(String(localized: "Reopen [Notifications]"), systemImage: Theme.Icon.undo)
+                    } else {
+                        Label(String(localized: "Mark Handled [Notifications]"), systemImage: Theme.Icon.success)
+                    }
+                }
+                .disabled(busy)
+                .accessibilityIdentifier("notifications.row.ack.\(entry.id)")
             }
+        } preview: {
+            InboxHistoryRecordPreview(entry: entry, title: title, look: look)
         }
-        .accessibilityElement(children: .contain)
+        .listRowBackground(focused ? Theme.accentTint : nil)
         .accessibilityIdentifier("notifications.row.\(entry.id)")
     }
 
-    private var cardContent: some View {
-        VStack(alignment: .leading, spacing: Theme.Space.xs) {
-            HStack(alignment: .firstTextBaseline, spacing: Theme.Space.xs) {
-                ThemedIcon(entry.isRoutine ? Theme.Icon.schedule : Theme.Icon.notification)
-                    .font(Theme.Font.label)
-                    .foregroundStyle(.secondary)
-                    .accessibilityHidden(true)
-                if let source = entry.sourceLabel ?? (entry.isRoutine ? String(localized: "Scheduled Tasks") : nil) {
-                    Text(source)
-                        .font(Theme.Font.captionStrong)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-                Spacer(minLength: Theme.Space.xs)
-                if let time {
-                    Text(time.text)
-                        .font(Theme.Font.caption)
-                        .foregroundStyle(.secondary)
-                        .monospacedDigit()
-                        .lineLimit(1)
-                        .accessibilityLabel(time.exact)
-                }
-            }
-
-            Text(entry.title.isEmpty ? String(localized: "Notification [Notifications]") : entry.title)
-                .font(Theme.Font.bodyStrong)
-                .foregroundStyle(.primary)
-                .lineLimit(3)
-                .fixedSize(horizontal: false, vertical: true)
-
-            if let summary = entry.summary {
-                Text(summary)
-                    .font(Theme.Font.secondary)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(3)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-
-            ForEach(Array(entry.extraLines.enumerated()), id: \.offset) { _, line in
-                Text(line)
-                    .font(Theme.Font.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(2)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-
-            if let reason = entry.heldReason {
-                HStack(alignment: .top, spacing: Theme.Space.xs) {
-                    ThemedIcon(Theme.Icon.muted)
-                        .font(Theme.Font.label)
-                        .foregroundStyle(.secondary)
-                        .accessibilityHidden(true)
-                    Text(reason.localizedResource)
-                        .font(Theme.Font.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                .padding(.horizontal, Theme.Space.s)
-                .padding(.vertical, Theme.Space.xs)
-                .background(Theme.Fill.well, in: .rect(cornerRadius: Theme.Radius.badge, style: .continuous))
-                .accessibilityIdentifier("notifications.row.held-reason.\(entry.id)")
-            }
+    private var line: some View {
+        InboxHistoryLine(icon: look.icon, tint: look.tone.color, title: title, detail: detail,
+                         detailTint: look.tone == .danger ? Theme.danger : nil, date: entry.date) {
+            EmptyView()
         }
-        .contentShape(.rect)
     }
 
     private func openLabel(for destination: AssistantNotificationDestination) -> String {
@@ -366,6 +277,128 @@ private struct AssistantNotificationRow: View {
         case .url(let url):
             openLink?(url)
         }
+    }
+}
+
+/// The folded line: the task's successes in a row ("Done 2 times"), at the newest one's time; tapping opens or closes
+/// it in place, its runs listed under it as rows of their own.
+private struct InboxHistoryRunsRow: View {
+    let runs: InboxHistoryRuns
+    let opened: Bool
+    let toggle: () -> Void
+
+    var body: some View {
+        Button {
+            Haptics.tap()
+            toggle()
+        } label: {
+            InboxHistoryLine(icon: Theme.Icon.schedule, tint: Theme.positive, title: runs.title,
+                             detail: String(localized: "Done \(runs.entries.count) times [History]"),
+                             detailTint: nil, date: runs.date) {
+                ThemedIcon(opened ? Theme.Icon.collapse : Theme.Icon.expand)
+                    .font(Theme.Font.caption)
+                    .foregroundStyle(.tertiary)
+                    .accessibilityHidden(true)
+            }
+        }
+        .buttonStyle(.plain)
+        .accessibilityValue(opened ? String(localized: "Expanded") : String(localized: "Collapsed"))
+        .accessibilityIdentifier("notifications.runs.\(runs.key)")
+    }
+}
+
+/// A History line's layout: tile · title over one line of detail · time and an optional trailing mark. VoiceOver reads
+/// it as one element, with the exact time.
+private struct InboxHistoryLine<Trailing: View>: View {
+    let icon: String
+    let tint: Color
+    let title: String
+    let detail: String?
+    let detailTint: Color?
+    let date: Date?
+    @ViewBuilder let trailing: Trailing
+
+    var body: some View {
+        HStack(spacing: Theme.Space.m) {
+            IconTile(icon, tint: tint)
+            VStack(alignment: .leading, spacing: Theme.Space.xxs) {
+                Text(title)
+                    .font(Theme.Font.secondaryMedium)
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                if let detail {
+                    Text(detail)
+                        .font(Theme.Font.caption)
+                        .foregroundStyle(detailTint.map(AnyShapeStyle.init) ?? AnyShapeStyle(.secondary))
+                        .lineLimit(1)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            if let date {
+                Text(WhenText.text(date))
+                    .font(Theme.Font.label)
+                    .foregroundStyle(.tertiary)
+                    .monospacedDigit()
+                    .lineLimit(1)
+                    .accessibilityLabel(WhenText.exact(date))
+            }
+            trailing
+        }
+        .padding(.vertical, Theme.Space.xs)
+        .contentShape(.rect)
+        .accessibilityElement(children: .combine)
+    }
+}
+
+/// The long-press preview: the whole record (title, summary, the lines a held push folded, why it did not ring) and
+/// the exact time, which the one-line row cuts.
+private struct InboxHistoryRecordPreview: View {
+    let entry: AssistantNotificationEntry
+    let title: String
+    let look: InboxHistoryLook
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Theme.Space.xs) {
+            HStack(spacing: Theme.Space.s) {
+                IconTile(look.icon, tint: look.tone.color)
+                if let date = entry.date {
+                    Text(WhenText.exact(date))
+                        .font(Theme.Font.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            Text(title)
+                .font(Theme.Font.bodyStrong)
+                .fixedSize(horizontal: false, vertical: true)
+            if let status = look.status {
+                Text(status.text)
+                    .font(Theme.Font.secondary)
+                    .foregroundStyle(look.tone == .danger ? Theme.danger : Color.secondary)
+            }
+            if let summary = entry.summary {
+                Text(summary)
+                    .font(Theme.Font.secondary)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            ForEach(Array(entry.extraLines.enumerated()), id: \.offset) { _, line in
+                Text(line)
+                    .font(Theme.Font.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if let reason = entry.heldReason {
+                Label {
+                    Text(reason.localizedResource)
+                } icon: {
+                    ThemedIcon(Theme.Icon.muted)
+                }
+                .font(Theme.Font.caption)
+                .foregroundStyle(.secondary)
+            }
+        }
+        .padding(Theme.Space.l)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
