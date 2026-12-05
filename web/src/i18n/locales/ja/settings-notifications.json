@@ -74,5 +74,8 @@
   "urgent_computers": "コンピュータでも鳴らす",
   "extension_alerts_title": "拡張機能の通知",
   "extension_alerts_footer": "オフにすると、すべてのデバイスでこの通知が届かなくなります。",
-  "extension_alerts_failed": "この通知を変更できませんでした：{error}"
+  "extension_alerts_failed": "この通知を変更できませんでした：{error}",
+  "extension_alerts_reason_required": "この通知は必須のためオフにできません",
+  "extension_alerts_reason_readonly": "この通知を変更できるのはオーナーだけです",
+  "extension_alerts_saving": "保存中…"
 }

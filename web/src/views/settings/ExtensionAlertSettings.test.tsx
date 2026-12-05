@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
 // Settings › Notifications › Extension alerts (#13402): hidden without the hub feature or an empty list, one switch
-// per category with the extension name as hint, optimistic toggles that persist through the contribution PUT, and a
-// revert plus a failure toast when the hub refuses.
+// per category with the extension name as hint (plus a plain-words reason when the switch is dimmed: required
+// can_disable=false, read-only session, or Saving while pending), optimistic toggles that persist through the
+// contribution PUT, and a revert plus a failure toast when the hub refuses.
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -91,13 +92,99 @@ describe("Extension alerts settings", () => {
       const sw = switchNamed(c.title);
       expect(sw).toBeTruthy();
       expect(sw?.getAttribute("aria-checked")).toBe(String(c.enabled));
-      const row = sw?.closest("[data-row]");
-      expect(row?.querySelector("[data-row-hint]")?.textContent).toBe(c.extension_name);
+      const hint = sw?.closest("[data-row]")?.querySelector("[data-row-hint]")?.textContent ?? "";
+      // The extension name leads the secondary line; only the server-required (can_disable:false) row appends a
+      // reason in the owner session, and it uses the shared cross-client wording.
+      expect(hint.startsWith(c.extension_name)).toBe(true);
+      if (!c.can_disable) {
+        expect(hint).toBe(`${c.extension_name} · 这类提醒为必需项，无法关闭`);
+      } else {
+        expect(hint).toBe(c.extension_name);
+      }
     }
-    // The fixture's P0 category is marked cannot-disable (a read-only extension): its switch is disabled.
+    // The fixture's P0 category is marked cannot-disable (a read-only extension): its switch is disabled and the
+    // secondary line says why instead of showing only the extension name (#23142 controller point 2).
     expect(switchNamed("Medication reminders")?.disabled).toBe(true);
+    expect(
+      switchNamed("Medication reminders")
+        ?.closest("[data-row]")
+        ?.querySelector("[data-row-hint]")
+        ?.textContent,
+    ).toBe("Health reminders · 这类提醒为必需项，无法关闭");
     expect(switchNamed("Water reminders")?.disabled).toBe(false);
     expect(switchNamed("Movement reminders")?.getAttribute("aria-checked")).toBe("false");
+  });
+
+  it("explains the read-only view session on every row's secondary line", async () => {
+    hub.features = [FLAG];
+    hub.readOnlySession = true;
+    alerts.load.mockResolvedValue(categories);
+    await render();
+    await flush();
+    for (const c of categories) {
+      const sw = switchNamed(c.title)!;
+      expect(sw.disabled, c.title).toBe(true);
+      const hint = sw.closest("[data-row]")?.querySelector("[data-row-hint]")?.textContent ?? "";
+      if (!c.can_disable) {
+        // The stable server-required reason takes precedence over the session reason.
+        expect(hint).toBe(`${c.extension_name} · 这类提醒为必需项，无法关闭`);
+      } else {
+        // Every otherwise-editable row in a read-only/view session names the owner-only reason.
+        expect(hint).toBe(`${c.extension_name} · 只有所有者可以更改这类提醒`);
+      }
+    }
+    // Explicit anchors for the two states the finding calls out.
+    expect(
+      switchNamed("Medication reminders")
+        ?.closest("[data-row]")
+        ?.querySelector("[data-row-hint]")
+        ?.textContent,
+    ).toContain("这类提醒为必需项，无法关闭");
+    expect(
+      switchNamed("Water reminders")
+        ?.closest("[data-row]")
+        ?.querySelector("[data-row-hint]")
+        ?.textContent,
+    ).toBe("Health reminders · 只有所有者可以更改这类提醒");
+    expect(
+      switchNamed("Morning briefing")
+        ?.closest("[data-row]")
+        ?.querySelector("[data-row-hint]")
+        ?.textContent,
+    ).toBe("Daily briefing · 只有所有者可以更改这类提醒");
+  });
+
+  it("shows the Saving word on the row whose own PUT is in flight", async () => {
+    hub.features = [FLAG];
+    hub.readOnlySession = false;
+    alerts.load.mockResolvedValue(categories);
+    await render();
+    await flush();
+
+    let settlePut: (error?: unknown) => void = () => {};
+    alerts.set.mockImplementationOnce(
+      () => new Promise<void>((resolve, reject) => { settlePut = (error) => (error ? reject(error) : resolve()); }),
+    );
+    const water = switchNamed("Water reminders")!;
+    await act(async () => water.click());
+    const pendingHint = switchNamed("Water reminders")
+      ?.closest("[data-row]")
+      ?.querySelector("[data-row-hint]")
+      ?.textContent;
+    expect(pendingHint).toBe("Health reminders · 正在保存…");
+    expect(switchNamed("Water reminders")?.disabled).toBe(true);
+
+    await act(async () => {
+      settlePut();
+      await Promise.resolve();
+    });
+    await flush();
+    expect(
+      switchNamed("Water reminders")
+        ?.closest("[data-row]")
+        ?.querySelector("[data-row-hint]")
+        ?.textContent,
+    ).toBe("Health reminders");
   });
 
   it("flips the switch at once and saves through the category contribution", async () => {
@@ -148,17 +235,6 @@ describe("Extension alerts settings", () => {
     expect(switchNamed("Movement reminders")?.getAttribute("aria-checked")).toBe("false"); // reverted
     expect(toast).toHaveBeenCalledWith(expect.stringContaining("无法更改这类提醒"), "error");
     expect(toast).toHaveBeenCalledWith(expect.stringContaining("500 hub refused"), "error");
-  });
-
-  it("disables every switch in a read-only view session even when the category allows it", async () => {
-    hub.features = [FLAG];
-    hub.readOnlySession = true;
-    alerts.load.mockResolvedValue(categories);
-    await render();
-    await flush();
-    for (const c of categories) {
-      expect(switchNamed(c.title)?.disabled, c.title).toBe(true);
-    }
   });
 });
 
