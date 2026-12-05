@@ -134,6 +134,7 @@ go server/internal/assistant/launch core
 go server/internal/assistant/launcherlist core
 go server/internal/assistant/launch/launchadapt core
 go server/internal/assistant/launch/launchtest core
+go server/internal/assistant/lifecycle core
 go server/internal/assistant/mcpdedup core
 go server/internal/assistant/memrecall core
 go server/internal/assistant/modeleval core
@@ -458,6 +459,7 @@ apple apple/Persona/Views/Knowledge knowledge-ui
 apple apple/Persona/Views/Mail mail
 
 apple apple/Packages/BeautifulUI appearance-styles
+apple apple/Packages/PersonaAgentSwitch core
 apple apple/Packages/PersonaCore core
 apple apple/Packages/PersonaInputKit core
 apple apple/Packages/PersonaIntegrations core
