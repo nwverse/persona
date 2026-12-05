@@ -62,6 +62,23 @@ struct InboxHistoryRowsTests {
         #expect(InboxHistoryList.runs(holding: "r9", in: after) == nil)
     }
 
+    /// VoiceOver reads a line's title, its second line and the exact time (`WhenText.exact`), never the short time the
+    /// row shows: the long-press and the label are where the exact time lives.
+    @Test func voiceOverReadsTheExactTime() throws {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = try #require(TimeZone(identifier: "Asia/Shanghai"))
+        let zh = Locale(identifier: "zh-Hans")
+        let at = try #require(ISO8601DateFormatter().date(from: "2026-12-05T06:41:00+08:00"))
+        let now = try #require(ISO8601DateFormatter().date(from: "2026-12-05T09:41:00+08:00"))
+        let spoken = InboxHistoryRows.spoken(title: "Morning brief", detail: "Done", date: at, calendar: cal, locale: zh)
+        #expect(spoken.hasPrefix("Morning brief"))
+        #expect(spoken.contains("Done"))
+        #expect(spoken.contains(WhenText.exact(at, calendar: cal, locale: zh)))
+        #expect(spoken.contains("2026年12月5日 06:41")) // i18n-ignore: the exact time in zh-Hans
+        #expect(!spoken.contains(WhenText.text(at, now: now, calendar: cal, locale: zh)))
+        #expect(InboxHistoryRows.spoken(title: "Morning brief", detail: nil, date: nil) == "Morning brief")
+    }
+
     @Test func tilesSayKindAndOutcome() throws {
         #expect(InboxHistoryRows.look(routine("ok", task: "A")) ==
             InboxHistoryLook(icon: Theme.Icon.schedule, tone: .positive, status: .done))

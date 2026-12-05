@@ -1219,8 +1219,14 @@ where something needs you.
 - **No counts**: History has no badge, the sidebar has no Notifications row, and its filters carry no numbers. The Inbox badge keeps
   counting unread Needs-you items only. A count of what needs you is the hub's to give (`docs/protocol/counts.md`); the iPhone's
   former Notifications badge and the main conversation's "Notifications N" capsule counted the list on the device, often 99+.
-- **Filters**: Unhandled · Handled · All, All first (the web adds the kind chips). A held push cannot be marked handled, so it is in All
-  only. Marking a record handled or reopening it stays.
+- **Rows (iPhone, #23228)**: one compact two-line row per record in one grouped list: a tile whose color says the kind and outcome (a
+  success green, a failure red, a reminder blue, a held push gray), the title over the outcome word and the summary, and the time by the
+  one time rule (`docs/design/DESIGN_SYSTEM.md` "5.8 Times"). Tapping a row opens its conversation; its long-press shows the whole record
+  and the exact time and holds Open Chat and Mark Handled / Reopen. A scheduled task's successes in a row fold into one line ("Done 2
+  times") that opens in place. VoiceOver reads the title, the line under it and the exact time.
+- **Filters**: the web has Unhandled · Handled · All, All first, and the kind chips; a held push cannot be marked handled, so it is in
+  All only. iPhone has none (#23228): History is a record and shows no handled state, and what needs you is in Needs you. Marking a
+  record handled or reopening it stays (iPhone: the row's long-press).
 - **Ways in**: the switch; web `/inbox?view=history` (`&focus=<id>` lands on a record), `/notifications` and `/notifications/<id>`, the
   Overview's and Scheduled Tasks' "Notification history" links, and ⌘K "Notifications", in the app's language (**Inbox › History**); iPhone a link
   to any of those addresses (`HubPage.inboxHistory`, not yet in `spec/fixtures/deep-links`: Android follows in its own issue). A push

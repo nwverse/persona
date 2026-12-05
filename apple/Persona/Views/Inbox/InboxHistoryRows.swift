@@ -82,6 +82,17 @@ nonisolated enum InboxHistoryRows {
         return nil
     }
 
+    /// What VoiceOver reads for a line: its title, its second line and the exact time (`WhenText.exact`), never the
+    /// short "3 hr. ago" the row shows.
+    static func spoken(title: String, detail: String?, date: Date?, calendar: Calendar = .autoupdatingCurrent,
+                       locale: Locale? = nil) -> String {
+        [title, detail, date.map { WhenText.exact($0, calendar: calendar, locale: locale) }]
+            .compactMap { $0 }
+            .joined(separator: separator)
+    }
+
+    private static let separator = String(localized: ", ")
+
     static func look(_ entry: AssistantNotificationEntry) -> InboxHistoryLook {
         if entry.intercept != nil {
             return InboxHistoryLook(icon: Theme.Icon.muted, tone: .quiet, status: nil)

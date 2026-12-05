@@ -1,0 +1,85 @@
+import XCTest
+
+/// The Inbox History tab's compact rows (#23228) against scripts/mock/mock_hub.py with MOCK_NOTIFICATIONS=1
+/// (PERSONA_MOCK_HUB): a row's VoiceOver label carries the exact time, its long-press starts with the exact time and
+/// opens the record, and a scheduled task's successes in a row fold into one line that opens in place. With
+/// PERSONA_SHOTS set it keeps each screen (PERSONA_SHOTS_APPEARANCE names the appearance).
+final class InboxHistoryUITests: XCTestCase {
+    private var hub: String!
+
+    override func setUpWithError() throws {
+        continueAfterFailure = false
+        guard let value = ProcessInfo.processInfo.environment["PERSONA_MOCK_HUB"] else {
+            throw XCTSkip("needs scripts/mock/mock_hub.py with MOCK_NOTIFICATIONS=1 (PERSONA_MOCK_HUB)")
+        }
+        hub = value
+    }
+
+    /// The record as the mock lists it; skips when this mock has no notification log.
+    @MainActor private func record(_ id: String) async throws -> [String: Any] {
+        var r = URLRequest(url: try XCTUnwrap(URL(string: hub + "/api/v1/assistant/notifications")))
+        r.setValue("Bearer mock", forHTTPHeaderField: "Authorization")
+        let (data, response) = try await URLSession.shared.data(for: r)
+        guard (response as? HTTPURLResponse)?.statusCode == 200,
+              let list = (try JSONSerialization.jsonObject(with: data) as? [String: Any])?["notifications"] as? [[String: Any]],
+              let found = list.first(where: { $0["id"] as? String == id })
+        else { throw XCTSkip("this mock hub has no notification log (MOCK_NOTIFICATIONS=1)") }
+        return found
+    }
+
+    @MainActor private func launch() -> XCUIApplication {
+        let app = XCUIApplication()
+        let pair = "persona://pair?url=" + hub.addingPercentEncoding(withAllowedCharacters: .alphanumerics)! + "&token=mock"
+        app.launchArguments = ["-pairURL", pair, "-openChatsFresh", "YES", "-openShellPage", "inbox", "-showInboxHistory", "YES"]
+        app.launchPinned(navigation: false)
+        return app
+    }
+
+    private func element(_ app: XCUIApplication, _ id: String) -> XCUIElement { app.descendants(matching: .any)[id].firstMatch }
+
+    @MainActor private func shot(_ app: XCUIApplication, _ name: String) throws {
+        let env = ProcessInfo.processInfo.environment
+        let image = app.screenshot()
+        let a = XCTAttachment(screenshot: image)
+        a.name = name
+        a.lifetime = .keepAlways
+        add(a)
+        guard let dir = env["PERSONA_SHOTS"] else { return }
+        let appearance = env["PERSONA_SHOTS_APPEARANCE"] ?? "unknown"
+        try image.pngRepresentation.write(to: URL(fileURLWithPath: "\(dir)/history-\(appearance)-\(name).png"))
+    }
+
+    /// The row shows a short time ("Dec 4"); VoiceOver and the long-press say the exact one, to the minute.
+    @MainActor func testTheExactTimeIsInTheLabelAndTheLongPress() async throws {
+        let flight = try await record("ntf_mock_flight")
+        let at = try XCTUnwrap(ISO8601DateFormatter().date(from: try XCTUnwrap(flight["at"] as? String)))
+        let minute = String(format: ":%02d", Calendar.current.component(.minute, from: at))
+        let app = launch()
+        let row = element(app, "notifications.row.ntf_mock_flight")
+        XCTAssertTrue(row.waitForExistence(timeout: 30), "no flight row:\n\(app.debugDescription)")
+        XCTAssertTrue(row.label.contains(minute), "the row's label has no exact time: \(row.label)")
+        try shot(app, "list")
+
+        row.press(forDuration: 1.2)
+        let open = app.buttons["notifications.row.source.ntf_mock_flight"].firstMatch
+        XCTAssertTrue(open.waitForExistence(timeout: 5), "no long-press menu:\n\(app.debugDescription)")
+        let exact = app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@", minute))
+        XCTAssertGreaterThan(exact.count, 0, "the long-press shows no exact time:\n\(app.debugDescription)")
+        try shot(app, "long-press")
+    }
+
+    /// The pushed result and the run of one task, next to each other, are one line until it is opened.
+    @MainActor func testSuccessesInARowFoldAndOpenInPlace() async throws {
+        _ = try await record("ntf_mock_result")
+        let app = launch()
+        let fold = element(app, "notifications.runs.task-r104")
+        XCTAssertTrue(fold.waitForExistence(timeout: 30), "no folded line:\n\(app.debugDescription)")
+        XCTAssertFalse(element(app, "notifications.row.run:r104").exists)
+        try shot(app, "folded")
+
+        fold.tap()
+        XCTAssertTrue(element(app, "notifications.row.run:r104").waitForExistence(timeout: 5))
+        XCTAssertTrue(element(app, "notifications.row.ntf_mock_result").exists)
+        try shot(app, "fold-open")
+    }
+}

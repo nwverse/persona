@@ -207,7 +207,6 @@ private struct InboxHistoryRow: View {
                     line
                 }
                 .buttonStyle(.plain)
-                .accessibilityIdentifier("notifications.row.open.\(entry.id)")
             } else {
                 line
             }
@@ -308,7 +307,8 @@ private struct InboxHistoryRunsRow: View {
 }
 
 /// A History line's layout: tile · title over one line of detail · time and an optional trailing mark. VoiceOver reads
-/// it as one element, with the exact time.
+/// it as one element: the title, the detail and the exact time (`InboxHistoryRows.spoken`). The time is `WhenText`'s
+/// only: a row never formats one itself.
 private struct InboxHistoryLine<Trailing: View>: View {
     let icon: String
     let tint: Color
@@ -340,13 +340,13 @@ private struct InboxHistoryLine<Trailing: View>: View {
                     .foregroundStyle(.tertiary)
                     .monospacedDigit()
                     .lineLimit(1)
-                    .accessibilityLabel(WhenText.exact(date))
             }
             trailing
         }
         .padding(.vertical, Theme.Space.xs)
         .contentShape(.rect)
-        .accessibilityElement(children: .combine)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(InboxHistoryRows.spoken(title: title, detail: detail, date: date))
     }
 }
 
