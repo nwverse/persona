@@ -3,7 +3,7 @@ import SwiftUI
 
 /// The hub took a conversation order without keeping it (#23285): a hub from before `conversation_order` answers a
 /// write without the field, which must not pass for an order saved (the web's conversation-order-save.ts).
-struct ConversationOrderUnsupported: LocalizedError {
+nonisolated struct ConversationOrderUnsupported: LocalizedError {
     var errorDescription: String? {
         String(localized: "The hub is too old to keep a chat order. Update the hub and try again.")
     }
@@ -13,9 +13,14 @@ struct ConversationOrderUnsupported: LocalizedError {
 /// web's `conversation-order-save.ts`, Android's `ConversationArranger`. A move shows at once; its write waits for every
 /// write asked before it; the hub's answer goes into the held settings (`keep`), and the newest move asked stays shown
 /// until its own write has settled, so an older answer or a refresh in between never puts an older order back. A
-/// failed write shows the hub's order again.
+/// failed write shows the hub's order again, unless a newer move is already on its way: that one carries the whole
+/// order (Android's `ConversationArranger` rolls back only its newest revision too).
 @MainActor @Observable final class ConversationArrange {
     static let shared = ConversationArrange()
+
+    /// How a write ended when it did not fail: saved, or failed after a newer move was asked for, which writes the whole
+    /// order again after it (nothing to put back or say).
+    enum Outcome: Equatable { case saved, superseded }
 
     /// The newest order asked for and not settled yet, and the lists it is for (`AppModel.conversationOrderScope`).
     struct Pending: Equatable {
@@ -35,15 +40,16 @@ struct ConversationOrderUnsupported: LocalizedError {
 
     /// Shows `order` at once and writes it with `put` after the writes before it. `put` answers the hub's order (nil
     /// when its answer named none, as the hub does for an empty one), which goes to `keep`. Throws the write's error,
-    /// or `ConversationOrderUnsupported` for a non-empty order answered without one.
+    /// or `ConversationOrderUnsupported` for a non-empty order answered without one, when no newer move was asked for.
+    @discardableResult
     func save(_ order: [String], in scope: String,
               put: @escaping @MainActor ([String]) async throws -> [String]?,
-              keep: @escaping @MainActor ([String]) -> Void) async throws {
+              keep: @escaping @MainActor ([String]) -> Void) async throws -> Outcome {
         revision += 1
         let mine = revision
         pending = Pending(scope: scope, order: order)
         let previous = tail
-        let write = Task { @MainActor () async throws -> [String] in
+        let write = Task { () async throws -> [String] in
             await previous?.value
             let answer = try await put(order)
             if answer == nil && !order.isEmpty { throw ConversationOrderUnsupported() }
@@ -53,8 +59,10 @@ struct ConversationOrderUnsupported: LocalizedError {
         do {
             keep(try await write.value)
             if revision == mine { pending = nil }
+            return .saved
         } catch {
-            if revision == mine { pending = nil }
+            guard revision == mine else { return .superseded }
+            pending = nil
             throw error
         }
     }
@@ -113,17 +121,16 @@ extension AppModel {
     }
 
     /// Saves `order` through `ConversationArrange` and says when it could not: the order shown goes back to the hub's,
-    /// read again. Whether it was saved.
+    /// read again. Whether it was saved (false too when a newer move took over from a failed write).
     @discardableResult
     private func saveConversationOrder(_ order: [String]) async -> Bool {
         guard let api else { return false }
         do {
-            try await ConversationArrange.shared.save(order, in: conversationOrderScope, put: { order in
+            return try await ConversationArrange.shared.save(order, in: conversationOrderScope, put: { order in
                 try await api.setAssistant(APIClient.AssistantConfigBody(conversationOrder: order)).conversationOrder
             }, keep: { [weak self] answer in
                 self?.keepConversationOrder(answer, from: api)
-            })
-            return true
+            }) == .saved
         } catch {
             if showsPage(of: api) { await refreshAssistant() }
             // A move that did not hold is put back where everyone sees it, so a timeout is said too (no network: the

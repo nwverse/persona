@@ -118,10 +118,13 @@ struct ConversationOrderTests {
 /// until its own write settles, and a failed or unacknowledged write puts the hub's order back.
 @MainActor
 struct ConversationArrangeTests {
-    /// A hub whose answers the test gives, one at a time.
+    /// A hub whose answers the test gives, one at a time, and what the writer kept of them.
     @MainActor final class Hub {
         var asked: [[String]] = []
+        var kept: [[String]] = []
         private var answers: [CheckedContinuation<[String]?, Error>] = []
+
+        func keep(_ order: [String]) { kept.append(order) }
 
         func put(_ order: [String]) async throws -> [String]? {
             asked.append(order)
@@ -143,14 +146,14 @@ struct ConversationArrangeTests {
     @Test func aMoveShowsAtOnceAndKeepsTheHubsAnswer() async throws {
         let arrange = ConversationArrange()
         let hub = Hub()
-        var kept: [[String]] = []
-        let saving = Task { try await arrange.save([" b ", "a", "b"], in: Self.scope, put: hub.put, keep: { kept.append($0) }) }
+        let saving = Task { try await arrange.save([" b ", "a", "b"], in: Self.scope, put: hub.put, keep: hub.keep) }
+        await until { arrange.pending != nil } // the move is shown before the hub has answered
         #expect(arrange.shown(in: Self.scope, saved: ["a", "b"]) == [" b ", "a", "b"])
         #expect(arrange.shown(in: "other|", saved: ["x"]) == ["x"]) // another hub's or assistant's lists
         await until { hub.waiting == 1 }
         hub.answer(["b", "a"]) // the hub's normalized order
-        try await saving.value
-        #expect(kept == [["b", "a"]])
+        #expect(try await saving.value == .saved)
+        #expect(hub.kept == [["b", "a"]])
         #expect(arrange.pending == nil)
         #expect(arrange.shown(in: Self.scope, saved: ["b", "a"]) == ["b", "a"])
     }
@@ -158,12 +161,11 @@ struct ConversationArrangeTests {
     @Test func aFailedWriteShowsTheHubsOrderAgain() async {
         let arrange = ConversationArrange()
         let hub = Hub()
-        var kept: [[String]] = []
-        let saving = Task { try await arrange.save(["b", "a"], in: Self.scope, put: hub.put, keep: { kept.append($0) }) }
+        let saving = Task { try await arrange.save(["b", "a"], in: Self.scope, put: hub.put, keep: hub.keep) }
         await until { hub.waiting == 1 }
         hub.fail()
         await #expect(throws: URLError.self) { try await saving.value }
-        #expect(kept.isEmpty)
+        #expect(hub.kept.isEmpty)
         #expect(arrange.shown(in: Self.scope, saved: ["a", "b"]) == ["a", "b"])
     }
 
@@ -172,56 +174,53 @@ struct ConversationArrangeTests {
     @Test func anAnswerWithoutTheOrderIsAnOldHub() async throws {
         let arrange = ConversationArrange()
         let hub = Hub()
-        var kept: [[String]] = []
-        let move = Task { try await arrange.save(["b", "a"], in: Self.scope, put: hub.put, keep: { kept.append($0) }) }
+        let move = Task { try await arrange.save(["b", "a"], in: Self.scope, put: hub.put, keep: hub.keep) }
         await until { hub.waiting == 1 }
         hub.answer(nil)
         await #expect(throws: ConversationOrderUnsupported.self) { try await move.value }
         #expect(arrange.shown(in: Self.scope, saved: nil) == [])
-        let reset = Task { try await arrange.save([], in: Self.scope, put: hub.put, keep: { kept.append($0) }) }
+        let reset = Task { try await arrange.save([], in: Self.scope, put: hub.put, keep: hub.keep) }
         await until { hub.waiting == 1 }
         hub.answer(nil)
-        try await reset.value
-        #expect(kept == [[]])
+        _ = try await reset.value
+        #expect(hub.kept == [[]])
     }
 
     @Test func rapidMovesWriteOneAtATimeAndTheNewestStaysShown() async throws {
         let arrange = ConversationArrange()
         let hub = Hub()
-        var kept: [[String]] = []
-        let first = Task { try await arrange.save(["b", "a"], in: Self.scope, put: hub.put, keep: { kept.append($0) }) }
+        let first = Task { try await arrange.save(["b", "a"], in: Self.scope, put: hub.put, keep: hub.keep) }
         await until { hub.waiting == 1 }
-        let second = Task { try await arrange.save(["c", "b", "a"], in: Self.scope, put: hub.put, keep: { kept.append($0) }) }
+        let second = Task { try await arrange.save(["c", "b", "a"], in: Self.scope, put: hub.put, keep: hub.keep) }
         await until { arrange.pending?.order == ["c", "b", "a"] }
         for _ in 0..<50 { await Task.yield() }
         #expect(hub.asked == [["b", "a"]]) // the second waits for the first's answer
         hub.answer(["b", "a"])
-        try await first.value
+        _ = try await first.value
         // the older answer is kept as the hub's, but the newer move stays shown
         #expect(arrange.shown(in: Self.scope, saved: ["b", "a"]) == ["c", "b", "a"])
         await until { hub.waiting == 1 }
         #expect(hub.asked == [["b", "a"], ["c", "b", "a"]])
         hub.answer(["c", "b", "a"])
-        try await second.value
-        #expect(kept == [["b", "a"], ["c", "b", "a"]])
+        _ = try await second.value
+        #expect(hub.kept == [["b", "a"], ["c", "b", "a"]])
         #expect(arrange.pending == nil)
     }
 
     @Test func anOlderFailedWriteLeavesTheNewerMoveShown() async throws {
         let arrange = ConversationArrange()
         let hub = Hub()
-        var kept: [[String]] = []
-        let first = Task { try await arrange.save(["b", "a"], in: Self.scope, put: hub.put, keep: { kept.append($0) }) }
+        let first = Task { try await arrange.save(["b", "a"], in: Self.scope, put: hub.put, keep: hub.keep) }
         await until { hub.waiting == 1 }
-        let second = Task { try await arrange.save(["c", "b", "a"], in: Self.scope, put: hub.put, keep: { kept.append($0) }) }
+        let second = Task { try await arrange.save(["c", "b", "a"], in: Self.scope, put: hub.put, keep: hub.keep) }
         await until { arrange.pending?.order == ["c", "b", "a"] }
         hub.fail()
-        await #expect(throws: URLError.self) { try await first.value }
+        #expect(try await first.value == .superseded) // nothing put back or said: the newer move writes the whole order
         #expect(arrange.shown(in: Self.scope, saved: ["a", "b"]) == ["c", "b", "a"])
         await until { hub.waiting == 1 }
         hub.answer(["c", "b", "a"])
-        try await second.value
-        #expect(kept == [["c", "b", "a"]])
+        _ = try await second.value
+        #expect(hub.kept == [["c", "b", "a"]])
         #expect(arrange.pending == nil)
     }
 }

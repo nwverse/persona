@@ -5,7 +5,8 @@ import XCTest
 /// release saves the whole order without opening the row, and the row's menu has Move Up / Move Down and Use Activity
 /// Time (with Undo). Against scripts/mock/mock_hub.py with MOCK_RECENT=1 and MOCK_CONVERSATION_ORDER=1 at
 /// PERSONA_ORDER_HUB; each test writes the order it starts from. SHOT_DIR keeps screenshots of `testShots`, named
-/// SHOT_PREFIX-<what>-SHOT_SUFFIX (before / after, the look); with SHOT_DRAG=1 it also holds a drag still after writing
+/// SHOT_PREFIX-<what>-SHOT_SUFFIX (the look); SHOT_PREFIX=before starts with no saved order, the activity-time list the
+/// app drew before it read the hub's order. With SHOT_DRAG=1 it also holds a drag still after writing
 /// `<SHOT_DIR>/<prefix>-drag-<suffix>.ready`, for the run script to shoot the simulator mid-drag.
 final class ConversationOrderUITests: XCTestCase {
     private var hub: String!
@@ -13,10 +14,10 @@ final class ConversationOrderUITests: XCTestCase {
 
     /// The mock's own conversations (MOCK_RECENT=1) this test arranges, newest first by activity: Recent lists five.
     private enum Chat {
-        static let notes = "b2e4d6f8-0000-4000-8000-000000000004" // 整理这个季度的读书笔记, the oldest of the four
-        static let repair = "mine0001-0000-4000-8000-000000000001" // 1112 | 写作 | 给物业的报修邮件
-        static let trip = "mine0000-0000-4000-8000-000000000000" // 1112 | 规划 | 周末去杭州的行程
-        static let briefing = "b2e4d6f8-0000-4000-8000-000000000002" // 早报 · 周三
+        static let notes = "b2e4d6f8-0000-4000-8000-000000000004" // the quarter's reading notes, the oldest of the four
+        static let repair = "mine0001-0000-4000-8000-000000000001" // a repair email, 7 hours old
+        static let trip = "mine0000-0000-4000-8000-000000000000" // a weekend trip, the newest
+        static let briefing = "b2e4d6f8-0000-4000-8000-000000000002" // the morning briefing, 5 hours old
     }
 
     /// The order the tests start from: the oldest of them first, then three of the newest in another order.
@@ -31,7 +32,8 @@ final class ConversationOrderUITests: XCTestCase {
         guard (try call("GET", "/mock/conversation_order"))["order"] != nil else {
             throw XCTSkip("the mock at PERSONA_ORDER_HUB has no conversation order (MOCK_CONVERSATION_ORDER=1)")
         }
-        try call("PUT", "/api/v1/assistant", body: ["conversation_order": seeded])
+        let before = ProcessInfo.processInfo.environment["SHOT_PREFIX"] == "before"
+        try call("PUT", "/api/v1/assistant", body: ["conversation_order": before ? [] : seeded])
     }
 
     // MARK: Helpers
