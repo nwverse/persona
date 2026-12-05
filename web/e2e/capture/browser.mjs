@@ -90,7 +90,7 @@ export async function crop(page, locator, path, pad = 16) {
   await page.screenshot({ path, clip: { x, y, width: Math.min(view.width - x, box.width + 2 * pad), height: Math.min(view.height - y, box.height + 2 * pad) } });
 }
 
-/** The directory the shots go in (never inside the repository: CLAUDE.md, "Screenshots in PRs"). */
+/** The directory the shots go in (never inside the repository: CLAUDE.md, "Screenshots go in the PR, never in the repository"). */
 export function outDir(dir) {
   mkdirSync(dir, { recursive: true });
   return dir;

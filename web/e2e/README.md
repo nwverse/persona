@@ -35,7 +35,7 @@ executable; without it Playwright's own is used, and when that build is not down
 without `npx playwright install`) the newest Chromium in the same cache is, with a line saying which.
 
 Builds go under `TMPDIR` (`PERSONA_SHOTS_WORK` moves them) and the shots where you say. Neither belongs in the
-repository: review evidence goes in the pull request (`CLAUDE.md`, "Screenshots in PRs").
+repository: review evidence goes in the pull request (`CLAUDE.md`, "Screenshots go in the PR, never in the repository").
 
 `inbox-history-keys.mjs` is the first script written this way, and its section below says what it shows.
 

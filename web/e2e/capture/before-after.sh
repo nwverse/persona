@@ -1,7 +1,7 @@
 #!/bin/bash
 # Before / after screenshots of one web change (#23922): build each side, serve both against one mock hub, and run
 # the same shoot script on each. Nothing of a machine's own is written here; the builds go under TMPDIR and the shots
-# where you say (never inside the repository: CLAUDE.md, "Screenshots in PRs").
+# where you say (never inside the repository: CLAUDE.md, "Screenshots go in the PR, never in the repository").
 #
 #   web/e2e/capture/before-after.sh <before worktree> <after worktree> <shoot script> <out directory> [--skip-build]
 #
