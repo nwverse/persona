@@ -158,3 +158,78 @@ func TestAPIConnectionSendsThroughAComputer(t *testing.T) {
 		t.Fatalf("launcher with via_machine: %d", code)
 	}
 }
+
+// A routed API call or probe authenticates as the computer that sends it, not as the provider's global account or
+// another computer. The sentinel values are synthetic and are never included in test output.
+func TestViaMachineRoutedMachineKeyAndProbeOverrides(t *testing.T) {
+	const (
+		globalKey   = "sk-test-via-global-sentinel"
+		routedKey   = "sk-test-via-routed-sentinel"
+		otherKey    = "sk-test-via-other-sentinel"
+		headerName  = "X-Route-Sentinel"
+		headerValue = "synthetic-header"
+	)
+	s, _, _ := modelService(t)
+	putLaunchers(t, s, storedLauncher{
+		ManagedLauncher: proto.ManagedLauncher{
+			Name: "direct", Kind: "api", API: "messages", BaseURL: "https://gateway.invalid", Model: "m",
+		},
+		KeySealed:     sealedKey(t, s, globalKey),
+		HeadersSealed: sealedKey(t, s, headerName+": "+headerValue),
+		ViaMachine:    " server ",
+	})
+	putMachineKeys(t, s, machineKey{Launcher: "direct", Machine: "other", KeySealed: sealedKey(t, s, otherKey)},
+		machineKey{Launcher: "direct", Machine: "server", KeySealed: sealedKey(t, s, routedKey)})
+	check := func(name, gotKey, gotVia, wantKey, wantVia string) {
+		t.Helper()
+		if gotKey != wantKey {
+			t.Fatalf("%s selected the wrong credential source", name)
+		}
+		if gotVia != wantVia {
+			t.Fatalf("%s selected the wrong destination", name)
+		}
+	}
+
+	cfg, err := s.apiConfig(context.Background(), ModelBinding{Provider: "launcher.direct"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	check("API config", cfg.APIKey, cfg.ViaMachine, routedKey, "server")
+	if cfg.Headers[headerName] != headerValue {
+		t.Fatal("routed API config did not preserve the provider headers")
+	}
+	target, err := s.probeTarget(context.Background(), probeInput{Name: "direct"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	check("stored-route probe", target.key, target.via, routedKey, "server")
+	if target.headers != headerName+": "+headerValue {
+		t.Fatal("stored-route probe did not preserve the provider headers")
+	}
+
+	here := ""
+	target, err = s.probeTarget(context.Background(), probeInput{Name: "direct", ViaMachine: &here})
+	if err != nil {
+		t.Fatal(err)
+	}
+	check("explicit-manager probe", target.key, target.via, globalKey, "")
+	other := " other "
+	target, err = s.probeTarget(context.Background(), probeInput{Name: "direct", ViaMachine: &other})
+	if err != nil {
+		t.Fatal(err)
+	}
+	check("form-override probe", target.key, target.via, otherKey, "other")
+
+	// With no override for the routed computer, both paths use the global key rather than another computer's key.
+	putMachineKeys(t, s, machineKey{Launcher: "direct", Machine: "other", KeySealed: sealedKey(t, s, otherKey)})
+	cfg, err = s.apiConfig(context.Background(), ModelBinding{Provider: "launcher.direct"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	check("API config global fallback", cfg.APIKey, cfg.ViaMachine, globalKey, "server")
+	target, err = s.probeTarget(context.Background(), probeInput{Name: "direct"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	check("probe global fallback", target.key, target.via, globalKey, "server")
+}
