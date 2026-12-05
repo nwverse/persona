@@ -113,7 +113,7 @@ func snapshotFailedStartsWithConfig(failed []Todo, all []listedTodo, now time.Ti
 		}
 		return open
 	}
-	superseded := triageSupersededFailedStarts(all)
+	superseded := triageSupersededFailedStarts(all, now)
 	open := make(map[string]bool, len(failed))
 	for _, t := range failed {
 		l := listedTodo{Todo: t}
@@ -256,6 +256,8 @@ func (s *Service) snapshotTasksIncludingRecent(ctx context.Context, web string, 
 				switch {
 				case review == reviewParked:
 					st = "parked"
+				case reconnectStartPending(t, queued[t.ID]):
+					st = "waiting"
 				case t.Kind == db.KindConcern:
 					st = "tracking"
 				}
@@ -297,7 +299,11 @@ func (s *Service) snapshotTasksIncludingRecent(ctx context.Context, web string, 
 		}
 		task := snapshotTask(t, st, agents, now)
 		if t.DoneAt == nil {
-			task.PlacementWait = s.placementWaitReason(ctx, queued[t.ID])
+			if pending := queued[t.ID]; reconnectStartPending(t, pending) {
+				task.PlacementWait = pending.Queue.Reason
+			} else {
+				task.PlacementWait = s.placementWaitReason(ctx, pending)
+			}
 			if task.PlacementWait != "" && (st == "not_started" || st == "followup") {
 				task.State = task.PlacementWait
 				task.PlacementWait = "" // the wait is already the task's status line

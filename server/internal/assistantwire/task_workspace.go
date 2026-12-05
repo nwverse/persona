@@ -6,6 +6,7 @@ const TaskWorkspacePath = "/api/v1/modules/task-workspace"
 func init() {
 	Routes = append(Routes,
 		"GET "+TaskWorkspacePath+"/board",
+		"GET "+TaskWorkspacePath+"/history",
 		"GET "+TaskWorkspacePath+"/health",
 		"GET "+TaskWorkspacePath+"/capabilities",
 		"GET "+TaskWorkspacePath+"/directions",
@@ -38,6 +39,11 @@ func init() {
 		"POST "+TaskWorkspacePath+"/reorganize",
 		"POST "+TaskWorkspacePath+"/retitle",
 		"GET "+TaskWorkspacePath+"/tasks/{id}/trace",
+		"POST "+TaskWorkspacePath+"/progress", // the Progress button (docs/assistant/owner-utterances.md "Progress")
+		// The triage of a past window and the owner's corrections, for the command line (owner-utterances.md "Sorting a past window").
+		"POST "+TaskWorkspacePath+"/triage/window",
+		"GET "+TaskWorkspacePath+"/triage/window",
+		"POST "+TaskWorkspacePath+"/triage/corrections",
 	)
 }
 

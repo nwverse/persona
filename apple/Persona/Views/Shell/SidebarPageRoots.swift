@@ -21,6 +21,7 @@ enum SidebarPageRoot: Hashable {
         switch value?.base {
         case let route as ShellRoute:
             switch route {
+            case .overview: .overview
             case .inbox: .inbox
             case .todos: .todos
             case .machines: .machines
@@ -29,7 +30,6 @@ enum SidebarPageRoot: Hashable {
             case .knowledge: .knowledge
             #if os(iOS)
             case .starred: .starred
-            case .notifications: .notifications
             #endif
             case .recordings: .recordings
             case .extensionPage(let r): .extensionPage(r)
@@ -133,6 +133,7 @@ extension SidebarPageRoot {
     static func of(_ page: ShellPage) -> SidebarPageRoot? {
         switch page {
         case .conversation: .conversation
+        case .overview: .page(ShellRoute.overview)
         case .inbox: .page(ShellRoute.inbox)
         case .todos: .page(ShellRoute.todos)
         case .machines: .page(ShellRoute.machines)
@@ -141,7 +142,6 @@ extension SidebarPageRoot {
         case .knowledge: .page(ShellRoute.knowledge)
         #if os(iOS)
         case .starred: .page(ShellRoute.starred)
-        case .notifications: .page(ShellRoute.notifications)
         #endif
         case .recordings: .page(ShellRoute.recordings)
         case .extensionPage(let r): .page(ShellRoute.extensionPage(r))
@@ -162,7 +162,7 @@ struct SidebarAgentsRootPage: View {
         case let key as SessionKey: ChatView(key: key).id(key)
         case let r as SpaceRoute: SpaceView(spaceKey: r.id)
         case let r as MachineRoute: MachineSpacesView(ref: r.ref)
-        case is MachineListRoute: MachinesView()
+        case let r as MachineListRoute: MachinesView(initialSection: r.section)
         case let r as TerminalsRoute: TerminalsView(only: r.machine)
         case let r as MachineDetailRoute: MachineDetailView(ref: r.ref)
         case let r as MachineUsageMapRoute: UsageMapView(route: r)

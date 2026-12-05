@@ -16,7 +16,8 @@ import { resetAgentListFilters, filterAgentList, getAgentListFilters } from "../
 import { connect, refresh, reset, upsertSession } from "../lib/store";
 import type { Session } from "../lib/types";
 import { Sidebar } from "./Sidebar";
-import { preloadAgentFilterMenu } from "./agents/AgentChatListControls";
+import { checkedGrouping } from "./sidebar-grouping.testkit";
+import { preloadAgentFilterMenu } from "./agents/AgentFilterEntry";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 beforeAll(async () => { await preloadAgentFilterMenu(); });
@@ -40,10 +41,12 @@ const agentsText = () => host.querySelector("[data-sidebar-agents]")?.textConten
 const listMenu = () => host.querySelector<HTMLButtonElement>('[data-sidebar-agents] [data-testid="agents-list-menu"]');
 const menuRow = (label: string) => [...document.querySelectorAll<HTMLElement>('[role^="menuitem"]')].find((el) => el.textContent?.includes(label));
 const click = async (el: Element | null | undefined) => { await act(async () => { (el as HTMLElement).click(); }); await flush(); };
-/** The ⋯ opened and its Filter row chosen: the Filter's menu opens at the ⋯. */
+/** The ⋯ opened and its Filter row chosen: the Filter's menu opens at the ⋯, once its code is in (its own chunk, which
+ *  `flush`'s microtasks do not wait for: a case run first or alone found it still on its way). */
 const openFilter = async () => {
   await click(listMenu());
   await click(menuRow(t("lib-agent-filter.filter")));
+  await vi.waitFor(() => expect(menuRow(t("lib-agent-filter.search_in"))).toBeDefined());
 };
 const display = (patch: { sort_by_activity?: boolean; show_filter?: boolean }) => seedAgentsDisplay({ show_botmux: true, configured: true, ...patch });
 
@@ -149,11 +152,13 @@ describe("Filter availability", () => {
     await click(listMenu());
     expect(menuRow(t("lib-agent-filter.filter"))?.textContent).toBe(`${t("lib-agent-filter.filter")}1`);
     await click(listMenu());
-    expect(host.querySelector('[data-chip="query"]')?.textContent).toContain("旧会话");
+    // the chip is drawn by the chat list's controls, their own chunk (chatListParts)
+    await vi.waitFor(() => expect(host.querySelector('[data-chip="query"]')?.textContent).toContain("旧会话"));
     expect(getAgentListFilters().query).toBe("旧会话");
     expect(agentsText()).toContain("旧会话");
-    // the grouping is unaffected (this "全部" once matched the fold-all button's hidden tooltip, 全部折叠, not a quick filter)
-    expect(agentsText()).toContain(t("lib-agent-groups.by_todo"));
+    // the grouping is unaffected (this "全部" once matched the fold-all button's hidden tooltip, 全部折叠, not a quick filter);
+    // it is the ⋯'s checked grouping since #22669, no chip on the title row
+    expect(await checkedGrouping(host)).toBe(t("lib-agent-groups.by_todo"));
     display({ show_filter: true });
     await flush();
     expect(getAgentListFilters().query).toBe("旧会话");

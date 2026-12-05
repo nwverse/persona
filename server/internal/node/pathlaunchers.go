@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -47,6 +48,7 @@ type pathScan struct {
 	list     []proto.Launcher
 	settings map[string]string
 	files    map[string]string
+	agyEnvs  map[string]map[string]string
 }
 
 var lastPathScan struct {
@@ -58,11 +60,16 @@ var lastPathScan struct {
 // pathLaunchers lists the first executable wrapper of each name on pathVar, skipping names shadowed by a function
 // or alias. It returns Claude's --settings and each script's path keyed by name. On timeout it returns the last scan.
 func pathLaunchers(pathVar string, taken map[string]bool) (list []proto.Launcher, settings, files map[string]string) {
+	list, settings, files, _ = pathLaunchersWithAgyEnv(pathVar, taken)
+	return list, settings, files
+}
+
+func pathLaunchersWithAgyEnv(pathVar string, taken map[string]bool) (list []proto.Launcher, settings, files map[string]string, agyEnvs map[string]map[string]string) {
 	lastPathScan.Lock()
 	if lastPathScan.running {
 		got := lastPathScan.got
 		lastPathScan.Unlock()
-		return got.result(taken)
+		return got.resultWithAgyEnv(taken)
 	}
 	lastPathScan.running = true
 	lastPathScan.Unlock()
@@ -76,27 +83,34 @@ func pathLaunchers(pathVar string, taken map[string]bool) (list []proto.Launcher
 	}()
 	select {
 	case s := <-done:
-		return s.result(taken)
+		return s.resultWithAgyEnv(taken)
 	case <-time.After(pathScanTimeout):
 		lastPathScan.Lock()
 		got := lastPathScan.got
 		lastPathScan.Unlock()
-		return got.result(taken)
+		return got.resultWithAgyEnv(taken)
 	}
 }
 
 // result is the scan without the names taken now (a function defined since it ran is what the shell runs).
 func (s *pathScan) result(taken map[string]bool) ([]proto.Launcher, map[string]string, map[string]string) {
+	list, settings, files, _ := s.resultWithAgyEnv(taken)
+	return list, settings, files
+}
+
+func (s *pathScan) resultWithAgyEnv(taken map[string]bool) ([]proto.Launcher, map[string]string, map[string]string, map[string]map[string]string) {
 	if s == nil {
-		return nil, map[string]string{}, map[string]string{}
+		return nil, map[string]string{}, map[string]string{}, map[string]map[string]string{}
 	}
 	list := slices.DeleteFunc(slices.Clone(s.list), func(l proto.Launcher) bool { return taken[l.Name] })
 	settings, files := mapsClone(s.settings), mapsClone(s.files)
+	agyEnvs := maps.Clone(s.agyEnvs)
 	for name := range taken {
 		delete(settings, name)
 		delete(files, name)
+		delete(agyEnvs, name)
 	}
-	return list, settings, files
+	return list, settings, files, agyEnvs
 }
 
 func mapsClone(m map[string]string) map[string]string {
@@ -108,7 +122,7 @@ func mapsClone(m map[string]string) map[string]string {
 }
 
 func scanPath(pathVar string, taken map[string]bool) *pathScan {
-	s := &pathScan{settings: map[string]string{}, files: map[string]string{}}
+	s := &pathScan{settings: map[string]string{}, files: map[string]string{}, agyEnvs: map[string]map[string]string{}}
 	first := map[string]bool{}
 	seenDir := map[string]bool{}
 	for _, dir := range filepath.SplitList(pathVar) {
@@ -149,6 +163,9 @@ func scanPath(pathVar string, taken map[string]bool) *pathScan {
 			if w.agent == agyAgent {
 				l.Agent = agyAgent
 				l.RemoteAgent = slices.Contains(w.args, agyRemoteAgentFlag)
+				if env, ok := agyWrapperChannelEnv(w); ok {
+					s.agyEnvs[name] = env
+				}
 			} else {
 				l.BaseURL = w.shown("ANTHROPIC_BASE_URL")
 				l.ConfigDir = literalConfigDir(w.env["CLAUDE_CONFIG_DIR"], userHome())
@@ -200,7 +217,32 @@ type wrapper struct {
 	args     []string          // the agent's arguments, "$@" where the script's own go
 	settings string            // Claude's own --settings (the last one, as Claude Code takes it)
 	// branch: the command may be skipped at runtime.
-	branch bool
+	branch     bool
+	envUnknown bool // the script may have changed inherited variables the probe cannot reconstruct
+}
+
+// The companion runs its own executable and records history in its own profile. Only replay
+// account settings it can carry to that worker; terminal arguments and other profiles stay in the shell.
+func agyWrapperChannelEnv(w wrapper) (map[string]string, bool) {
+	if w.agent != agyAgent || w.branch || w.envUnknown || len(w.env) == 0 {
+		return nil, false
+	}
+	for _, arg := range w.args {
+		if !isScriptArgs(arg) && arg != "--dangerously-skip-permissions" {
+			return nil, false
+		}
+	}
+	for key, value := range w.env {
+		switch key {
+		case "AGY_ACCOUNT", "GEMINI_API_KEY", "GOOGLE_GEMINI_BASE_URL", "PERSONA_AGY_MODEL_PROVIDER":
+		default:
+			return nil, false
+		}
+		if value == "" || strings.ContainsAny(value, "$`") || strings.HasPrefix(value, "~") {
+			return nil, false
+		}
+	}
+	return w.env, true
 }
 
 // shown is the variable k as the list shows it: "" when the text alone does not say (another variable, a command's
@@ -321,8 +363,8 @@ func fixedClaudeArgs(args []string) bool {
 var claudeSwitches = []string{"--dangerously-skip-permissions", "--allow-dangerously-skip-permissions", "--verbose", "--continue",
 	"--ide", "--strict-mcp-config", "--chrome", "--no-chrome", "--fork-session", "--replay-user-messages", "--include-partial-messages"}
 
-// claudeTextFlags take free text (spaces and all) as their value.
-var claudeTextFlags = []string{"--append-system-prompt", "--system-prompt"}
+// claudeTextFlags accept values containing spaces, including a quoted settings path.
+var claudeTextFlags = []string{"--append-system-prompt", "--system-prompt", "--settings"}
 
 // varRef is $NAME or ${NAME}; any other ${…} form (${A:-b}, ${A%/}) is left as written, which makes the value unknown.
 var varRef = lazyre.New(`\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)`)
@@ -349,6 +391,7 @@ var (
 func wrapperScript(text string) (wrapper, bool) {
 	vars := map[string]string{}
 	exported := map[string]bool{}
+	var varsUnknown, envUnknown, literalDollar, otherSetup bool
 	depth := 0 // how many branches and loops the line is in
 	heredoc := ""
 	lines := logicalLines(text)
@@ -363,10 +406,12 @@ func wrapperScript(text string) (wrapper, bool) {
 			continue
 		}
 		if m := heredocStart.FindStringSubmatch(line); m != nil {
+			otherSetup = true
 			heredoc = m[1]
 			continue
 		}
 		literal := singleQuotedDollar.MatchString(line)
+		literalDollar = literalDollar || literal || strings.Contains(line, `\$`)
 		expand := func(v string) string {
 			if literal {
 				return v
@@ -381,6 +426,7 @@ func wrapperScript(text string) (wrapper, bool) {
 		}
 		segs, ok := shellcmd.Split(line)
 		if !ok {
+			otherSetup = true
 			continue
 		}
 		seps := separators(line, segs)
@@ -391,6 +437,7 @@ func wrapperScript(text string) (wrapper, bool) {
 			}
 			switch {
 			case slices.Contains(blockOpen, cmd[0]):
+				otherSetup = true
 				depth++
 				continue // its condition is no command of the script's own
 			case slices.Contains(blockClose, cmd[0]):
@@ -406,34 +453,47 @@ func wrapperScript(text string) (wrapper, bool) {
 			guarded := depth > 0 || si > 0 && (seps[si-1] == "&&" || seps[si-1] == "||")
 			switch {
 			case cmd[0] == "export":
+				varsUnknown = varsUnknown || guarded
 				for _, w := range cmd[1:] {
 					if k, v, ok := strings.Cut(w, "="); ok && shellcmd.AssignRe.MatchString(w) {
 						vars[k], exported[k] = expand(v), true
 					} else if shellcmd.NameRe.MatchString(w) {
 						exported[w] = true
+						if _, known := vars[w]; !known {
+							otherSetup = true
+						}
+					} else {
+						otherSetup = true
 					}
 				}
 			case cmd[0] == "unset":
+				envUnknown = true
+				varsUnknown = varsUnknown || guarded || slices.Contains(cmd[1:], "HOME")
 				for _, k := range cmd[1:] {
 					delete(vars, k)
 					delete(exported, k)
 				}
 			case !slices.ContainsFunc(cmd, func(w string) bool { return !shellcmd.AssignRe.MatchString(w) }): // A=1 B=2
+				varsUnknown = varsUnknown || guarded
 				for _, w := range cmd {
 					k, v, _ := strings.Cut(w, "=")
 					vars[k] = expand(v)
 				}
 			case cmd[0] == "exit" && !guarded:
 				return wrapper{}, false // the script ends before it reaches an agent
+			case cmd[0] == "." || cmd[0] == "source" || cmd[0] == "eval":
+				varsUnknown = true
 			default:
 				words := normalizeWrapperEnv(cmd)
 				front := map[string]string{}
 				i, reset := shellcmd.CommandEnvironment(words, front)
 				if i < 0 {
+					otherSetup = true
 					continue
 				}
 				agent := filepath.Base(words[i])
 				if agent != "claude" && agent != agyAgent {
+					otherSetup = true
 					if slices.Contains(words[:i], "exec") {
 						return wrapper{}, false // the script becomes something else here
 					}
@@ -450,7 +510,8 @@ func wrapperScript(text string) (wrapper, bool) {
 				} else if !forwardsArgs(args) || !fixedClaudeArgs(args) || si > 0 && seps[si-1] == "|" || si < len(seps) && seps[si] == "|" {
 					return wrapper{}, false
 				}
-				w := wrapper{agent: agent, env: map[string]string{}, branch: guarded}
+				w := wrapper{agent: agent, env: map[string]string{}, branch: guarded,
+					envUnknown: envUnknown || varsUnknown || (agent == agyAgent && otherSetup) || reset || envOptions(words[:i])}
 				if !reset {
 					for k := range exported {
 						if v, ok := vars[k]; ok {
@@ -464,14 +525,23 @@ func wrapperScript(text string) (wrapper, bool) {
 				for _, a := range args {
 					w.args = append(w.args, expand(a))
 				}
-				if agent == "claude" {
-					w.settings = settingsArg(w.args)
+				if agent == "claude" && !guarded && !varsUnknown {
+					settings := settingsArg(w.args)
+					if !strings.ContainsAny(settings, "$`") || !literalDollar && literalConfigDir(settings, userHome()) != "" {
+						w.settings = settings
+					}
 				}
 				return w, true
 			}
 		}
 	}
 	return wrapper{}, false
+}
+
+// envOptions reports whether a wrapper uses env options the static probe does not reconstruct.
+func envOptions(prefix []string) bool {
+	i := slices.Index(prefix, "env")
+	return i >= 0 && slices.ContainsFunc(prefix[i+1:], func(word string) bool { return strings.HasPrefix(word, "-") && word != "--" })
 }
 
 // normalizeWrapperEnv recognizes an env executable by path in a command prefix.
@@ -561,7 +631,7 @@ func scriptProbe(path string, args []string) (Probe, error) {
 	if !ok || w.branch {
 		return Probe{}, errProbeUnseen
 	}
-	p := Probe{Agent: w.agent, Env: map[string]string{}}
+	p := Probe{Agent: w.agent, Env: map[string]string{}, File: path, envUnknown: w.envUnknown}
 	for _, a := range w.args {
 		if isScriptArgs(a) {
 			p.Args = append(p.Args, args...)
@@ -572,7 +642,12 @@ func scriptProbe(path string, args []string) (Probe, error) {
 	for k, v := range w.env {
 		if v == "" || w.shown(k) != "" {
 			p.Env[k] = v
+		} else {
+			p.envUnknown = true
 		}
+	}
+	if _, ok := p.Env["HOME"]; ok {
+		p.envUnknown = true
 	}
 	return p, nil
 }

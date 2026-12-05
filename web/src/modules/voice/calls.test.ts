@@ -6,8 +6,8 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vite
 import type { VoiceAudio, VoiceDeps, VoiceSocket } from "./conversation";
 
 const reported = vi.hoisted(() => ({ list: [] as { boundary: string; chunk: boolean }[] }));
-vi.mock("../../lib/error-reports", async (load) => ({
-  ...(await load<typeof import("../../lib/error-reports")>()),
+vi.mock("../../lib/error-hook", async (load) => ({
+  ...(await load<typeof import("../../lib/error-hook")>()),
   reportBoundary: (_e: unknown, boundary: string, chunk: boolean) => void reported.list.push({ boundary, chunk }),
 }));
 
@@ -212,9 +212,11 @@ describe("a call away from its page", () => {
     const { voiceCalls } = await live();
     expect(add.mock.calls.filter(([type]) => type === "beforeunload")).toHaveLength(1);
     const handler = add.mock.calls.find(([type]) => type === "beforeunload")![1] as (e: Event) => void;
-    const e = new Event("beforeunload", { cancelable: true });
-    handler(e);
+    // a plain object: Node's own Event has `returnValue` as a getter only, a browser's BeforeUnloadEvent a setter
+    const e = { defaultPrevented: false, returnValue: "x", preventDefault() { this.defaultPrevented = true; } };
+    handler(e as unknown as Event);
     expect(e.defaultPrevented).toBe(true);
+    expect(e.returnValue).toBe("");
     voiceCalls.leave(owner);
     expect(remove.mock.calls.filter(([type]) => type === "beforeunload")).toHaveLength(0);
     voiceCalls.end();

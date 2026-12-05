@@ -3,8 +3,6 @@ package node
 import (
 	"encoding/json"
 	"fmt"
-	"io"
-	"log"
 	"slices"
 	"testing"
 	"time"
@@ -147,7 +145,6 @@ func TestCodexRemoteShortBudgetReadsBusyAndLeftOutThreadsFirst(t *testing.T) {
 	}
 	busy := remoteRaw
 	f, c := connectRemoteFixture(t, n, home, "one", slices.Concat(idle, []string{busy})...)
-	n.logger = log.New(io.Discard, "", 0)
 	ephemeral := ephemeralReads(home, map[string]bool{helper: true})
 	f.mu.Lock()
 	// The busy thread comes last in the loaded list: reads in list order would reach it only after every idle one.
@@ -201,6 +198,12 @@ func TestCodexRemoteShortBudgetReadsBusyAndLeftOutThreadsFirst(t *testing.T) {
 		}
 		if !slices.Equal(asked, want) {
 			t.Fatalf("budget refresh %d asked for %v, want %v", round+1, asked, want)
+		}
+		c.mu.Lock()
+		backedOff := len(c.slow)
+		c.mu.Unlock()
+		if backedOff != 0 {
+			t.Fatalf("budget refresh %d backed off %d threads whose reads it cut short, want none", round+1, backedOff)
 		}
 	}
 }

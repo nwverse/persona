@@ -122,14 +122,14 @@ struct ShellView: View {
                          drawer: shell.drawer,
                          openInbox: { go(.inbox) },
                          openTodos: { go(.todos) },
+                         onOverview: { go(.overview) },
                          onMachines: { go(.machines) },
                          onOpenExtension: { go(.extensionPage($0)) },
                          openHealth: { go(.health) },
                          openSpace: { go(.space($0)) },
                          openNewSpace: { go(.newSpace) },
                          openRecordingsPage: openRecordingsPage,
-                         openStarred: openStarredPage,
-                         openNotifications: openNotificationsPage)
+                         openStarred: openStarredPage)
             // Keep the drawer's route closures out of the page strip's opaque type (#6735, #12249).
             .stackSegment()
     }
@@ -142,13 +142,6 @@ struct ShellView: View {
         #endif
     }
 
-    private var openNotificationsPage: (() -> Void)? {
-        #if os(iOS)
-        { go(.notifications) }
-        #else
-        nil
-        #endif
-    }
 
     /// The drawer's Recordings: the page, which shows the recording running, else Record to start one.
     private var openRecordingsPage: (() -> Void)? {

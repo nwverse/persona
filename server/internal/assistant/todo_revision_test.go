@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_todo
+
 package assistant
 
 import (
@@ -232,7 +234,7 @@ func TestTodosRevisionChangesWithDirectionNamesWithoutRows(t *testing.T) {
 	}
 	tag := readTodosRevision(s, "").Header().Get("ETag")
 	writes := s.trevision.writes.Load()
-	st.setFailPut(errors.New("test write failure"))
+	st.FailPuts(errors.New("test write failure"))
 	put := doTodoHTTP(s, http.MethodPut, "/api/v1/assistant/directions/"+lead+"/name", `{"name":"Unsaved name"}`)
 	if put.Code != http.StatusServiceUnavailable {
 		t.Fatalf("failed rename: %d %s", put.Code, put.Body.String())

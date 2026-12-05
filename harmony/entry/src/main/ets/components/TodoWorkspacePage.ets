@@ -2,7 +2,25 @@ import { phoneDueDate, phoneTodoPlanDate, relativeActivityDate } from '../core/P
 import { nativeEnvironment, NativeEnvironment } from '../platform/NativeEnvironment';
 import { nativeSheetInset } from '../platform/NativeInsets';
 import { common } from '@kit.AbilityKit';
+import { unifiedDataChannel } from '@kit.ArkData';
+import { KeyCode } from '@kit.InputKit';
 import { i18n } from '@kit.LocalizationKit';
+import { formatCrossPaneComposerSnippet, serializeCrossPaneDrop } from '../core/DragDropPayload';
+import {
+  clearBatchItems,
+  computeBatchEligibility,
+  computeTodoRescheduleDue,
+  createBatchSelectionState,
+  enterBatchSelection,
+  exitBatchSelection,
+  isBatchItemSelected,
+  reconcileBatchSelection,
+  selectAllBatchItems,
+  toggleBatchItem
+} from '../core/BatchSelection';
+import type { BatchDomainItemMeta, BatchSelectionState, TodoReschedulePreset } from '../core/BatchSelection';
+import { BatchSelectionBar } from './BatchSelectionBar';
+import type { BatchActionDescriptor } from './BatchSelectionBar';
 import settings from '@ohos.settings';
 import { IconActions } from '../design/IconActions';
 import { Symbols } from '../design/Symbols';
@@ -47,6 +65,17 @@ import {
 } from '../core/TodoCalendarDayCard';
 import { TodoCalendarDayCard } from './TodoCalendarDayCard';
 import { TodoCalendarYearView } from './TodoCalendarYearView';
+import { TodoKanbanBoard } from './TodoKanbanBoard';
+import type { TodoEntityPrefill } from '../core/NlpEntityFallback';
+import { NativeNlpEntities } from '../platform/NativeNlpEntities';
+import { EdgeFadeScroller } from './EdgeFade';
+import { PersonaEmptyState } from './PersonaEmptyState';
+import { PersonaSkeleton } from './PersonaSkeleton';
+import { CoreTasksView } from './CoreTasksView';
+import { TODO_SCOPE_OPTIONS, todoScopeLabelKey } from '../core/TodoScopeFilter';
+import type { TodoScopeChoice } from '../core/TodoScopeFilter';
+import { CORE_TASKS_SPLIT_TABS, shouldShowCoreTasksSwitcher } from '../core/TasksKernel';
+import type { CoreTasksSplitTab, TasksKernelManagerEntry } from '../core/TasksKernel';
 
 interface TodoWindowFrame { left:number; top:number; width:number; height:number; }
 
@@ -73,13 +102,24 @@ export struct TodoWorkspacePage {
   @Param phoneDetail: boolean = false;
   @Param createRevision: number = 0;
   @Param visible: boolean = true;
+  @Param keyboardCommand: string = '';
+  @Param keyboardSeq: number = 0;
   @Event onOpen: (row: ResourceRow) => void = (_row: ResourceRow) => {};
   @Event onOpenResource: (row: ResourceRow) => void = (_row: ResourceRow) => {};
   @Event onLink: (address: string) => void = (_address: string) => {};
   @Event onCreateAgent: (todo: ResourceRow) => void = (_todo: ResourceRow) => {};
+  @Event onBatchHandoffPrompt: (snippet: string, count: number) => void = () => {};
   @Event onTitle: (title: string) => void = (_title: string) => {};
   @Local workspace: TodoWorkspace = new TodoWorkspace();
+  @Local private tasksKernelSplitTab: CoreTasksSplitTab = 'core_tasks';
+  @Local private coreTaskCreateRevision: number = 0;
   @Local private env: NativeEnvironment = nativeEnvironment;
+  @Local private batchSelection: BatchSelectionState = createBatchSelectionState();
+  @Local private batchBusy: boolean = false;
+  @Local private batchRescheduleOpen: boolean = false;
+  @Local private shiftHeld: boolean = false;
+  @Local private focusedRowIndex: number = -1;
+  private searchInputFocused: boolean = false;
   @Local private refreshing: boolean = false;
   @Local private footerInset: number = 0;
   @Local listWidth: number = 0;
@@ -98,6 +138,9 @@ export struct TodoWorkspacePage {
   private calendarScroll:Scroller = new Scroller();
   private dragTimer:number = -1;
   private edge:number = 0;
+  @Local private nlpPrefill: TodoEntityPrefill | undefined = undefined;
+  private nlpTimer: number = -1;
+  private nlpGeneration: number = 0;
   private dragX:number = 0;
   private dragY:number = 0;
   private ignoreClickUntil:number = 0;
@@ -141,10 +184,23 @@ export struct TodoWorkspacePage {
     this.lastVisible = this.visible;
     this.previousAgentsOpen = false;
     this.syncRowBindings();
-    this.openWorkspace();
+    if (!this.isCoreTasksTabActive()) {
+      this.openWorkspace();
+    }
   }
+  private setTodoSearchFocused(focused: boolean): void {
+    if (this.searchInputFocused === focused) return;
+    this.searchInputFocused = focused;
+    if (focused) this.env.enterTextInput();
+    else this.env.leaveTextInput();
+  }
+
   aboutToDisappear(): void {
+    this.setTodoSearchFocused(false);
+    this.shiftHeld = false;
     clearTimeout(this.seenNoticeTimer);
+    if (this.nlpTimer !== -1) { clearTimeout(this.nlpTimer); this.nlpTimer = -1; }
+    this.nlpGeneration++;
     this.pageAvailable = false; this.dayCardOpen = false; this.clearDrag();
     clearInterval(this.clockTimer); this.clockTimer=-1;
     this.openSerial++;
@@ -158,9 +214,16 @@ export struct TodoWorkspacePage {
     }
   }
 
-  @Monitor('row', 'list') routeChanged(): void { this.syncRowBindings(); if (this.pageAvailable) this.openWorkspace(); }
+  @Monitor('row', 'list') routeChanged(): void {
+    this.syncRowBindings();
+    if (this.pageAvailable && !this.isCoreTasksTabActive()) this.openWorkspace();
+  }
   @Monitor('createRevision') createRequested(): void {
     if (!this.phoneList || !this.list || !this.visible) return;
+    if (this.isCoreTasksTabActive()) {
+      this.coreTaskCreateRevision++;
+      return;
+    }
     if (this.workspace.calendarOpen) this.calendarCreate();
     else this.workspace.startCreate();
   }
@@ -170,12 +233,19 @@ export struct TodoWorkspacePage {
     this.expandedGroups=[]; this.showDone=false; this.showShelved=false; this.dayCardOpen = false; this.clearDrag();
     this.previousAgentsOpen = false;
     this.syncRowBindings();
-    if (this.pageAvailable) this.openWorkspace();
+    if (this.pageAvailable && !this.isCoreTasksTabActive()) this.openWorkspace();
   }
   @Monitor('model.connected') connectionChanged(): void {
-    if (!this.pageAvailable) return;
+    if (!this.pageAvailable || this.isCoreTasksTabActive()) return;
     if (this.model.connected) this.refreshWhenReady(true);
     else this.workspace.error = 'offline';
+  }
+  @Monitor('model.tasksKernel', 'model.features', 'model.managers')
+  tasksKernelCapabilityChanged(): void {
+    if (!this.pageAvailable || !this.list) return;
+    if (!this.isCoreTasksTabActive() && !this.workspaceInitialized && !this.workspaceOpening) {
+      this.openWorkspace();
+    }
   }
   @Monitor('visible') visibilityChanged(): void {
     const becameVisible = !this.lastVisible && this.visible;
@@ -207,7 +277,7 @@ export struct TodoWorkspacePage {
   }
   @Monitor('workspace.items', 'workspace.search', 'workspace.statusFilter', 'workspace.groupBy', 'workspace.directions', 'model.todosV2', 'workspace.dueFilter','workspace.order','clock',
     'workspace.hubCounts', 'workspace.hubChoice','workspace.seenPreview',
-    'workspace.projects', 'workspace.sessions', 'workspace.machines') rowsChanged(): void { this.syncRowBindings(); }
+    'workspace.projects', 'workspace.sessions', 'workspace.machines', 'workspace.scopeFilter') rowsChanged(): void { this.syncRowBindings(); }
 
   @Monitor('workspace.calendarOpen', 'workspace.calendarAnchor', 'workspace.calendarMode', 'workspace.calendarShowSystemEvents', 'visible')
   calendarEventsTrigger(): void {
@@ -285,7 +355,7 @@ export struct TodoWorkspacePage {
   }
 
   private refreshWhenReady(retryOpening: boolean = false): void {
-    if (!this.pageAvailable || !this.visible) return;
+    if (!this.pageAvailable || !this.visible || this.isCoreTasksTabActive()) return;
     if (this.workspaceOpening) {
       // The initial open loads the workspace and detail target. A connection retry
       // still needs a fresh read once that open has rebound its owner.
@@ -293,6 +363,42 @@ export struct TodoWorkspacePage {
       return;
     }
     if (this.workspaceInitialized) this.workspace.refresh().catch(() => undefined);
+  }
+
+  private kernelRosterEntries(): TasksKernelManagerEntry[] {
+    return this.model.managers.map((m: ResourceRow): TasksKernelManagerEntry => {
+      const data = m.data();
+      return {
+        id: m.id,
+        online: m.state === 'online' || Wire.bool(data, 'online', true),
+        tasks_contracts_v1: Wire.has(data, 'tasks_contracts_v1') ? Wire.bool(data, 'tasks_contracts_v1') : undefined,
+        tasks_write_routes_v1: Wire.has(data, 'tasks_write_routes_v1') ? Wire.bool(data, 'tasks_write_routes_v1') : undefined,
+        tasks_inbox_v1: Wire.has(data, 'tasks_inbox_v1') ? Wire.bool(data, 'tasks_inbox_v1') : undefined
+      };
+    });
+  }
+
+  private coreTasksSwitcherEnabled(): boolean {
+    return shouldShowCoreTasksSwitcher({
+      features: this.model.features,
+      assistantTasksKernel: this.model.tasksKernel,
+      roster: this.kernelRosterEntries(),
+      defaultManager: this.model.rosterDefaultId,
+      targetManager: this.model.profile.manager || this.model.rosterDefaultId
+    });
+  }
+
+  private isCoreTasksTabActive(): boolean {
+    return this.list && this.coreTasksSwitcherEnabled() && this.tasksKernelSplitTab === 'core_tasks';
+  }
+
+  private selectKernelSplitTab(tab: CoreTasksSplitTab): void {
+    if (this.tasksKernelSplitTab === tab) return;
+    Haptics.selection();
+    this.tasksKernelSplitTab = tab;
+    if (tab === 'personal_todos' && !this.workspaceInitialized && !this.workspaceOpening) {
+      this.openWorkspace();
+    }
   }
 
   private publishTitle(): void {
@@ -353,6 +459,9 @@ export struct TodoWorkspacePage {
       this.rowBindingOwner, this.model, this.rowBindingScope, scope);
     this.rowBindingOwner = this.model;
     this.rowBindingScope = scope;
+    if (this.batchSelection.active) {
+      this.batchSelection = reconcileBatchSelection(this.batchSelection, this.visibleTodoIds());
+    }
   }
 
   private statusOptions(): SelectOption[] {
@@ -967,6 +1076,303 @@ export struct TodoWorkspacePage {
     if (group.phone.summaryKind === 'failure') return Colors.danger;
     return group.phone.summaryKind === 'session' && group.phone.urgentState === 'needs_you' ? Colors.needs : Colors.secondary;
   }
+  private visibleLeadTodos(): TodoWorkspaceItem[] {
+    const out: TodoWorkspaceItem[] = [];
+    for (const section of this.sectionBindings) {
+      if (!this.sectionOpen(section.value)) continue;
+      for (const row of section.rows) {
+        if (row.value.lead && row.value.lead.id) out.push(row.value.lead);
+      }
+    }
+    return out;
+  }
+
+  private visibleTodoIds(): string[] {
+    return this.visibleLeadTodos().map((todo: TodoWorkspaceItem) => todo.id);
+  }
+
+  private focusedTodoId(): string {
+    const rows = this.visibleLeadTodos();
+    if (this.focusedRowIndex < 0 || this.focusedRowIndex >= rows.length) return '';
+    return rows[this.focusedRowIndex].id;
+  }
+
+  private toggleTodoBatchMode(): void {
+    Haptics.selection();
+    if (this.batchSelection.active) {
+      this.batchSelection = exitBatchSelection();
+      this.batchRescheduleOpen = false;
+      this.shiftHeld = false;
+    } else {
+      this.batchSelection = enterBatchSelection();
+    }
+  }
+
+  private shiftFromClick(event?: ClickEvent): boolean {
+    let fromClick = false;
+    try {
+      fromClick = event?.getModifierKeyState ? (event.getModifierKeyState(['Shift']) === true) : false;
+    } catch (_) {
+      fromClick = false;
+    }
+    return fromClick || this.shiftHeld;
+  }
+
+  private toggleTodoSelected(id: string, event?: ClickEvent): void {
+    Haptics.selection();
+    this.batchSelection = toggleBatchItem(this.batchSelection, id, this.visibleTodoIds(), this.shiftFromClick(event));
+  }
+
+  private startTodoRowDrag(event: DragEvent, todo: TodoWorkspaceItem): DragItemInfo {
+    const plain = new unifiedDataChannel.PlainText();
+    plain.textContent = serializeCrossPaneDrop({
+      kind: 'todo_item',
+      id: todo.id,
+      title: todo.title,
+      status: todo.isDone() ? 'done' : this.workspace.state(todo),
+      dueLabel: Number.isFinite(todo.due) ? this.dueTitle(todo) : undefined,
+      notes: todo.notes || undefined,
+      manager: todo.manager || this.model.profile.manager
+    });
+    event.setData(new unifiedDataChannel.UnifiedData(plain));
+    Haptics.tick();
+    return {};
+  }
+
+  private todoBatchActions(): BatchActionDescriptor[] {
+    const rows = this.visibleLeadTodos();
+    const meta: BatchDomainItemMeta[] = rows.map((todo: TodoWorkspaceItem): BatchDomainItemMeta => ({
+      id: todo.id,
+      done: this.completionShown(todo),
+      canReschedule: this.model.connected && !this.workspace.saving && this.workspace.canMove(todo),
+      canHandoff: !this.completionShown(todo)
+    }));
+    const eligibility = computeBatchEligibility('todos', this.batchSelection.selectedIds, meta);
+    return [
+      {
+        id: 'complete',
+        label: tr('batch_action_done'),
+        symbol: Symbols.check,
+        enabled: eligibility.canMarkDone && this.model.connected,
+        primary: true
+      },
+      {
+        id: 'reopen',
+        label: tr('batch_action_reopen'),
+        symbol: $r('sys.symbol.arrow_counterclockwise'),
+        enabled: eligibility.canReopen && this.model.connected
+      },
+      {
+        id: 'reschedule',
+        label: tr('batch_action_reschedule'),
+        symbol: Symbols.calendar,
+        enabled: eligibility.canReschedule && this.model.connected
+      },
+      {
+        id: 'handoff',
+        label: tr('batch_action_handoff'),
+        symbol: $r('sys.symbol.paperplane'),
+        enabled: eligibility.canHandoff
+      }
+    ];
+  }
+
+  private selectedTodoItems(): TodoWorkspaceItem[] {
+    const picked = new Set<string>(this.batchSelection.selectedIds);
+    return this.visibleLeadTodos().filter((todo: TodoWorkspaceItem) => picked.has(todo.id));
+  }
+
+  private async runTodoBatchDone(done: boolean): Promise<void> {
+    const targets = this.selectedTodoItems().filter((todo: TodoWorkspaceItem) => this.completionShown(todo) !== done);
+    if (!targets.length || this.batchBusy) return;
+    this.batchBusy = true;
+    let updated = 0;
+    try {
+      for (const todo of targets) {
+        const ok = await this.workspace.setDone(todo, done, true);
+        if (ok) updated++;
+      }
+      if (updated > 0) {
+        Haptics.success();
+        toastCenter.success(tr('batch_toast_todos_updated').replace('{count}', String(updated)));
+        this.batchSelection = exitBatchSelection();
+        this.batchRescheduleOpen = false;
+        this.shiftHeld = false;
+      }
+    } finally {
+      this.batchBusy = false;
+    }
+  }
+
+  private async runTodoBatchReschedule(preset: TodoReschedulePreset): Promise<void> {
+    const targets = this.selectedTodoItems().filter((todo: TodoWorkspaceItem) => this.workspace.canMove(todo));
+    if (!targets.length || this.batchBusy) return;
+    const due = computeTodoRescheduleDue(preset);
+    this.batchBusy = true;
+    let updated = 0;
+    try {
+      for (const todo of targets) {
+        const ok = await this.workspace.reschedule(todo, { at: due.at, day: due.day });
+        if (ok) updated++;
+      }
+      this.batchRescheduleOpen = false;
+      if (updated > 0) {
+        Haptics.success();
+        toastCenter.success(tr('batch_toast_todos_rescheduled').replace('{count}', String(updated)));
+        this.batchSelection = exitBatchSelection();
+        this.shiftHeld = false;
+      }
+    } finally {
+      this.batchBusy = false;
+    }
+  }
+
+  private handleTodoBatchAction(actionId: string): void {
+    if (actionId === 'complete') {
+      this.batchRescheduleOpen = false;
+      void this.runTodoBatchDone(true);
+    } else if (actionId === 'reopen') {
+      this.batchRescheduleOpen = false;
+      void this.runTodoBatchDone(false);
+    } else if (actionId === 'reschedule') {
+      this.batchRescheduleOpen = !this.batchRescheduleOpen;
+    } else if (actionId === 'handoff') {
+      const picked = this.selectedTodoItems().filter((todo: TodoWorkspaceItem) => !this.completionShown(todo));
+      this.batchRescheduleOpen = false;
+      if (picked.length === 1) {
+        this.batchSelection = exitBatchSelection();
+        this.shiftHeld = false;
+        this.onCreateAgent(this.workspace.todoResource(picked[0]));
+      } else if (picked.length > 1) {
+        const snippets = picked.map((todo: TodoWorkspaceItem) => formatCrossPaneComposerSnippet({
+          kind: 'todo_item',
+          id: todo.id,
+          title: todo.title,
+          status: this.workspace.state(todo),
+          dueLabel: Number.isFinite(todo.due) ? this.dueTitle(todo) : undefined,
+          notes: todo.notes || undefined,
+          manager: todo.manager
+        }));
+        this.batchSelection = exitBatchSelection();
+        this.shiftHeld = false;
+        Haptics.success();
+        this.onBatchHandoffPrompt(snippets.join('\n\n'), picked.length);
+      }
+    }
+  }
+
+  private todoSectionKey(section: BoundTodoSection): string {
+    const selectedInSection = this.batchSelection.active
+      ? section.rows.filter((b: BoundRow<TodoWorkspaceGroup>) => isBatchItemSelected(this.batchSelection, b.value.lead.id)).length
+      : 0;
+    const focusId = this.focusedTodoId();
+    const hasFocus = !!focusId && section.rows.some((b: BoundRow<TodoWorkspaceGroup>) => b.value.lead.id === focusId);
+    return section.key + ':' + (this.batchSelection.active ? 's' : 'n') + ':' + String(selectedInSection) + ':' + (hasFocus ? focusId : '0');
+  }
+
+  @Monitor('keyboardSeq')
+  onTodoKeyboardCommand(): void {
+    if (!this.visible || !this.list || !this.keyboardCommand) return;
+    const rows = this.visibleLeadTodos();
+    if (this.keyboardCommand === 'next' && rows.length > 0) {
+      this.focusedRowIndex = (this.focusedRowIndex + 1) % rows.length;
+      Haptics.tick();
+    } else if (this.keyboardCommand === 'prev' && rows.length > 0) {
+      this.focusedRowIndex = this.focusedRowIndex <= 0 ? rows.length - 1 : this.focusedRowIndex - 1;
+      Haptics.tick();
+    } else if (this.keyboardCommand === 'done' && this.focusedRowIndex >= 0 && rows[this.focusedRowIndex]) {
+      this.setRowDone(rows[this.focusedRowIndex]);
+    } else if (this.keyboardCommand === 'primary' && this.focusedRowIndex >= 0 && rows[this.focusedRowIndex]) {
+      Haptics.selection();
+      this.onOpenResource(this.workspace.todoResource(rows[this.focusedRowIndex]));
+    } else if (this.keyboardCommand === 'select_all' && rows.length > 0) {
+      Haptics.selection();
+      this.batchSelection = selectAllBatchItems(this.visibleTodoIds());
+    } else if (this.keyboardCommand === 'search') {
+      try { this.getUIContext().getFocusController().requestFocus('todos.search'); } catch (_) {}
+    } else if (this.keyboardCommand === 'escape' && this.batchSelection.active) {
+      this.batchSelection = exitBatchSelection();
+      this.batchRescheduleOpen = false;
+      this.shiftHeld = false;
+    }
+  }
+
+  private handleTodoListKey(event: KeyEvent): void {
+    if (event.keyCode === KeyCode.KEYCODE_SHIFT_LEFT || event.keyCode === KeyCode.KEYCODE_SHIFT_RIGHT) {
+      this.shiftHeld = event.type === KeyType.Down;
+      return;
+    }
+    if (event.type !== KeyType.Down) return;
+    let ctrlOrMeta = event.metaKey > 0;
+    if (!ctrlOrMeta) {
+      try {
+        ctrlOrMeta = event.getModifierKeyState ? (event.getModifierKeyState(['Ctrl']) === true) : false;
+      } catch (_) {
+        ctrlOrMeta = false;
+      }
+    }
+    if (ctrlOrMeta && event.keyCode === KeyCode.KEYCODE_A && !this.env.hasActiveTextInput && !this.searchInputFocused) {
+      this.batchSelection = selectAllBatchItems(this.visibleTodoIds());
+      Haptics.selection();
+      event.stopPropagation();
+    } else if (event.keyCode === KeyCode.KEYCODE_ESCAPE && this.batchSelection.active) {
+      this.batchSelection = exitBatchSelection();
+      this.batchRescheduleOpen = false;
+      this.shiftHeld = false;
+      event.stopPropagation();
+    }
+  }
+
+  @Builder batchRescheduleStrip() {
+    if (this.batchSelection.active && this.batchRescheduleOpen) {
+      Row({ space: Tokens.spaceS }) {
+        Button(tr('batch_reschedule_today'), { type: ButtonType.Capsule })
+          .constraintSize({ minHeight: Tokens.controlBar })
+          .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
+          .fontSize(Tokens.typeSize('caption', this.listCompact()))
+          .minFontScale(Tokens.typeMinScale('caption'))
+          .maxFontScale(Tokens.typeMaxScale('caption'))
+          .fontWeight(FontWeight.Medium)
+          .backgroundColor(Colors.sheetControl)
+          .fontColor(Colors.ink)
+          .enabled(!this.batchBusy)
+          .onClick(() => { void this.runTodoBatchReschedule('today'); })
+          .id('todos.batch.reschedule.today')
+        Button(tr('batch_reschedule_tomorrow'), { type: ButtonType.Capsule })
+          .constraintSize({ minHeight: Tokens.controlBar })
+          .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
+          .fontSize(Tokens.typeSize('caption', this.listCompact()))
+          .minFontScale(Tokens.typeMinScale('caption'))
+          .maxFontScale(Tokens.typeMaxScale('caption'))
+          .fontWeight(FontWeight.Medium)
+          .backgroundColor(Colors.sheetControl)
+          .fontColor(Colors.ink)
+          .enabled(!this.batchBusy)
+          .onClick(() => { void this.runTodoBatchReschedule('tomorrow'); })
+          .id('todos.batch.reschedule.tomorrow')
+        Button(tr('batch_reschedule_next_week'), { type: ButtonType.Capsule })
+          .constraintSize({ minHeight: Tokens.controlBar })
+          .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
+          .fontSize(Tokens.typeSize('caption', this.listCompact()))
+          .minFontScale(Tokens.typeMinScale('caption'))
+          .maxFontScale(Tokens.typeMaxScale('caption'))
+          .fontWeight(FontWeight.Medium)
+          .backgroundColor(Colors.sheetControl)
+          .fontColor(Colors.ink)
+          .enabled(!this.batchBusy)
+          .onClick(() => { void this.runTodoBatchReschedule('next_week'); })
+          .id('todos.batch.reschedule.next_week')
+      }
+      .padding({ left: Tokens.spaceM, right: Tokens.spaceM, top: Tokens.spaceS, bottom: Tokens.spaceS })
+      .backgroundColor(Colors.elevatedGlass)
+      .backgroundBlurStyle(BlurStyle.COMPONENT_THICK)
+      .borderRadius(Tokens.radiusCapsule)
+      .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.floatingBorder(nativeEnvironment.dark), radius: Tokens.radiusCapsule })
+      .shadow(PhoneStyle.floatingElevation(nativeEnvironment.dark))
+      .id('todos.batch.reschedule.strip')
+    }
+  }
+
   @Builder rowMenu(todo:TodoWorkspaceItem) {
     Menu() {
       if (this.hubMode()) MenuItem({ content: tr('open') }).onClick(() => this.onOpenResource(this.workspace.todoResource(todo)))
@@ -975,6 +1381,13 @@ export struct TodoWorkspacePage {
           .onClick(() => this.setRowDone(todo))
         MenuItem({content:tr('edit')}).onClick(() => this.workspace.beginEdit(todo))
       }
+      MenuItem({ content: tr('batch_select_row') })
+        .onClick(() => {
+          Haptics.selection();
+          if (!this.batchSelection.active) this.batchSelection = enterBatchSelection(todo.id);
+          else this.toggleTodoSelected(todo.id);
+        })
+        .id('todos.ctx.select')
     }
   }
   @Builder metadata(todo:TodoWorkspaceItem) {
@@ -1189,7 +1602,24 @@ export struct TodoWorkspacePage {
     ListItem() {
       Column() {
         Row({space:this.phoneList && !this.hubMode() ? 12 : 7}) {
-          if (this.hubMode()) {
+          if (this.batchSelection.active) {
+            Stack() {
+              Circle()
+                .width(22)
+                .height(22)
+                .fill(isBatchItemSelected(this.batchSelection, binding.value.lead.id) ? Colors.action : Color.Transparent)
+                .stroke(isBatchItemSelected(this.batchSelection, binding.value.lead.id) ? Colors.action : Colors.secondary)
+                .strokeWidth(1.5)
+              if (isBatchItemSelected(this.batchSelection, binding.value.lead.id)) {
+                SymbolGlyph(Symbols.check).fontSize('12vp').fontColor([Colors.onAction])
+              }
+            }
+            .width(38)
+            .height(44)
+            .flexShrink(0)
+            .onClick((event: ClickEvent) => this.toggleTodoSelected(binding.value.lead.id, event))
+            .id('todos.row.check.' + binding.value.lead.id)
+          } else if (this.hubMode()) {
             Column() {
               if (this.rowClosed(binding.value.lead)) SymbolGlyph(Symbols.check).fontSize('17vp').fontColor([Colors.positive])
               else if (binding.value.state === 'working') WorkingArcSpinner({diameter:14,tint:Colors.workingMark,surface:Color.Transparent,showCoreDot:true})
@@ -1255,7 +1685,13 @@ export struct TodoWorkspacePage {
               .width(this.phoneList && !this.hubMode() ? this.phoneMeasure(12,16) : undefined)
           }.layoutWeight(1).constraintSize({minHeight:44}).accessibilityGroup(!(this.phoneList && !this.hubMode() &&
             (binding.value.members.length>1 || binding.value.phone.canFileSeen && this.workspace.supportsSeen())))
-            .onClick((event:ClickEvent) => this.openLeadAt(binding,event))
+            .onClick((event:ClickEvent) => {
+              if (this.batchSelection.active) {
+                this.toggleTodoSelected(binding.value.lead.id, event);
+                return;
+              }
+              this.openLeadAt(binding,event);
+            })
             .bindContextMenu(this.rowMenu(binding.value.lead),ResponseType.LongPress).id('todos.open.'+binding.value.lead.id)
         }.width('100%').alignItems(this.phoneList && !this.hubMode() ? VerticalAlign.Top : VerticalAlign.Center)
           .padding(this.phoneList && !this.hubMode() ? {left:20,right:20,top:15,bottom:15} : {left:8,right:14,top:10,bottom:10})
@@ -1281,17 +1717,29 @@ export struct TodoWorkspacePage {
           },(todo:TodoWorkspaceItem) => todo.id + ':' + todo.title)
         }
         if (this.todoColumns() === 1 && this.phoneList && !this.hubMode() && section.rows[section.rows.length-1]!==binding) Divider().strokeWidth(0.5).color(Colors.divider).margin({left:20})
-      }.width('100%').backgroundColor(Colors.surface).borderRadius(this.todoColumns() === 1 && this.phoneList && !this.hubMode() ?
+      }.width('100%').backgroundColor(
+        isBatchItemSelected(this.batchSelection, binding.value.lead.id)
+          ? Colors.selection
+          : this.focusedTodoId() === binding.value.lead.id
+            ? Colors.needsWash
+            : Colors.surface
+      ).borderRadius(this.todoColumns() === 1 && this.phoneList && !this.hubMode() ?
         {topLeft:section.rows[0]===binding ? PhoneStyle.cardRadius : 0,topRight:section.rows[0]===binding ? PhoneStyle.cardRadius : 0,
           bottomLeft:section.rows[section.rows.length-1]===binding ? PhoneStyle.cardRadius : 0,bottomRight:section.rows[section.rows.length-1]===binding ? PhoneStyle.cardRadius : 0} : PhoneStyle.cardRadius)
-        .border(this.todoColumns() === 1 && this.phoneList && !this.hubMode() ?
-          {width:{left:PhoneStyle.surfaceEdgeWidth(0.5),right:PhoneStyle.surfaceEdgeWidth(0.5),
-            top:section.rows[0]===binding ? PhoneStyle.surfaceEdgeWidth(0.5) : 0,
-            bottom:section.rows[section.rows.length-1]===binding ? PhoneStyle.surfaceEdgeWidth(0.5) : 0},
-            color:PhoneStyle.cardBorder(nativeEnvironment.dark)} :
-          {width:PhoneStyle.surfaceEdgeWidth(0.5),color:PhoneStyle.cardBorder(nativeEnvironment.dark),radius:PhoneStyle.cardRadius})
+        .border(
+          isBatchItemSelected(this.batchSelection, binding.value.lead.id) || this.focusedTodoId() === binding.value.lead.id
+            ? { width: 1.5, color: Colors.link, radius: PhoneStyle.cardRadius }
+            : this.todoColumns() === 1 && this.phoneList && !this.hubMode() ?
+              {width:{left:PhoneStyle.surfaceEdgeWidth(0.5),right:PhoneStyle.surfaceEdgeWidth(0.5),
+                top:section.rows[0]===binding ? PhoneStyle.surfaceEdgeWidth(0.5) : 0,
+                bottom:section.rows[section.rows.length-1]===binding ? PhoneStyle.surfaceEdgeWidth(0.5) : 0},
+                color:PhoneStyle.cardBorder(nativeEnvironment.dark)} :
+              {width:PhoneStyle.surfaceEdgeWidth(0.5),color:PhoneStyle.cardBorder(nativeEnvironment.dark),radius:PhoneStyle.cardRadius}
+        )
         .shadow(PhoneStyle.cardElevation(nativeEnvironment.dark))
-    }.swipeAction(!this.hubMode() ? {
+    }.draggable(!this.batchSelection.active)
+      .onDragStart((event: DragEvent): DragItemInfo => this.startTodoRowDrag(event, binding.value.lead))
+      .swipeAction(!this.hubMode() && !this.batchSelection.active ? {
       start: {
         builder: () => this.todoSwipeStart(binding.value.lead),
         actionAreaDistance: 56,
@@ -1361,7 +1809,7 @@ export struct TodoWorkspacePage {
       .id('todos.section.'+binding.value.key)
   }
   @Builder hubChoiceBar() {
-    Scroll() {
+    EdgeFadeScroller({ fadeColor: Colors.grouped, identity: 'todos.hub.choices' }) {
       Row({ space: 5 }) {
         ForEach(this.workspace.hubCounts?.choices(this.workspace.hubChoice) || [], (key: string) => {
           Button({ type: ButtonType.Capsule }) {
@@ -1390,7 +1838,7 @@ export struct TodoWorkspacePage {
             }).id('todos.hub.choice.' + key)
         }, (key: string) => key + '/' + String(this.workspace.hubCounts?.choiceCount(key) || 0))
       }.padding({ left: this.todoSidePadding(), right: this.todoSidePadding() })
-    }.scrollable(ScrollDirection.Horizontal).scrollBar(BarState.Off).align(Alignment.Start).width('100%').id('todos.hub.choices')
+    }
   }
   @Builder listFilters() {
     Menu() {
@@ -1425,23 +1873,23 @@ export struct TodoWorkspacePage {
 
   @Builder modePicker() {
     Row() {
-      ForEach(['list','calendar'],(mode:string) => {
+      ForEach(['list','board','calendar'],(mode:string) => {
         Button({type:ButtonType.Capsule}) {
-          Text(tr(mode==='list' ? 'phone_todo_list' : 'calendar'))
+          Text(tr(mode==='list' ? 'phone_todo_list' : mode==='board' ? 'kanban_mode_board' : 'calendar'))
             .fontSize(Tokens.typeSize('secondary', this.listCompact()))
             .minFontScale(Tokens.typeMinScale('secondary'))
             .maxFontScale(Tokens.navigationTextMaxScale)
-            .fontWeight(this.workspace.calendarOpen===(mode==='calendar') ? FontWeight.Bold : FontWeight.Normal).fontColor(Colors.ink)
+            .fontWeight(this.workspace.viewMode===mode ? FontWeight.Bold : FontWeight.Normal).fontColor(Colors.ink)
         }.constraintSize({minHeight:32}).padding({left:9,right:9,top:3,bottom:3})
-          .backgroundColor(this.workspace.calendarOpen===(mode==='calendar') ? Colors.surface : Color.Transparent)
-          .geometryTransition(this.workspace.calendarOpen===(mode==='calendar') ? Motion.geometryId('todos.mode', 'active', nativeEnvironment.reduceMotion) : '')
+          .backgroundColor(this.workspace.viewMode===mode ? Colors.surface : Color.Transparent)
+          .geometryTransition(this.workspace.viewMode===mode ? Motion.geometryId('todos.mode', 'active', nativeEnvironment.reduceMotion) : '')
           .animation(Motion.state(nativeEnvironment.reduceMotion))
-          .accessibilitySelected(this.workspace.calendarOpen===(mode==='calendar')).enabled(this.workspace.calendarReady)
+          .accessibilitySelected(this.workspace.viewMode===mode).enabled(this.workspace.calendarReady)
           .onClick(() => {
             Haptics.selection();
             if (mode !== 'calendar' || this.workspace.calendarMode !== 'month') this.dayCardOpen = false;
             Motion.run(this.getUIContext(), Motion.state(nativeEnvironment.reduceMotion), () => {
-              this.workspace.setCalendar(mode==='calendar');
+              this.workspace.setViewMode(mode);
             });
           }).id('todos.mode.'+mode)
       },(mode:string) => mode)
@@ -1747,6 +2195,7 @@ export struct TodoWorkspacePage {
                 .backgroundColor(item.isDone() ? Colors.positive : Color.Transparent)
             }
               .width(Tokens.controlBar).height(Tokens.controlBar).padding(0).backgroundColor(Color.Transparent)
+              .accessibilityText(tr(item.isDone() ? 'reopen' : 'todo_complete') + ' · ' + item.title)
               .enabled(this.model.connected && !this.workspace.saving)
               .onClick(() => { void this.toggleCalendarListTodoDone(item); })
               .id('todos.calendar.month_list.tick.' + item.id)
@@ -1875,10 +2324,136 @@ export struct TodoWorkspacePage {
       Divider().strokeWidth(0.5).color(Colors.divider)
     },(hour:number)=>String(hour))
   }
+  @Builder scopeMenu() {
+    Menu() {
+      MenuItemGroup({ header: tr('todo_scope_label') }) {
+        ForEach(TODO_SCOPE_OPTIONS.slice(), (scope: TodoScopeChoice) => {
+          MenuItem({ content: tr(todoScopeLabelKey(scope)) })
+            .selected(this.workspace.scopeFilter === scope)
+            .selectIcon(true)
+            .onClick(() => {
+              Haptics.selection();
+              this.workspace.setScopeFilter(scope);
+            })
+            .id('todos.scope.' + scope)
+        }, (scope: TodoScopeChoice) => scope)
+      }
+    }
+    .width(Tokens.popupWidth)
+  }
+
+  @Builder scopeButton() {
+    Button({ type: ButtonType.Capsule }) {
+      Row({ space: Tokens.spaceXs }) {
+        Text(tr(todoScopeLabelKey(this.workspace.scopeFilter)))
+          .fontSize(Tokens.typeSize('caption', this.listCompact()))
+          .minFontScale(Tokens.typeMinScale('caption'))
+          .maxFontScale(Tokens.typeMaxScale('caption'))
+          .fontWeight(this.workspace.scopeFilter === 'all' ? FontWeight.Medium : FontWeight.Bold)
+          .fontColor(this.workspace.scopeFilter === 'all' ? Colors.link : Colors.onAction)
+          .maxLines(1)
+        SymbolGlyph(Symbols.down)
+          .fontSize('10vp')
+          .fontColor([this.workspace.scopeFilter === 'all' ? Colors.secondary : Colors.onAction])
+          .accessibilityLevel('no')
+      }
+    }
+    .constraintSize({ minWidth: Tokens.controlBar, minHeight: Tokens.controlBar })
+    .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
+    .backgroundColor(this.workspace.scopeFilter === 'all' ? Colors.control : Colors.action)
+    .accessibilityText(tr('todo_scope_label') + ' · ' + tr(todoScopeLabelKey(this.workspace.scopeFilter)))
+    .bindMenu(this.scopeMenu)
+    .id('todos.scope')
+  }
+
+  @Builder scopeRecoveryBanner() {
+    if (this.workspace.outOfScopeTodoTitle && this.workspace.scopeFilter !== 'all') {
+      Row({ space: Tokens.spaceS }) {
+        SymbolGlyph($r('sys.symbol.info_circle'))
+          .fontSize('16vp')
+          .fontColor([Colors.link])
+          .accessibilityLevel('no')
+        Text(
+          tr('todo_scope_added_outside')
+            .replace('{title}', this.workspace.outOfScopeTodoTitle)
+            .replace('{scope}', tr(todoScopeLabelKey(this.workspace.scopeFilter)))
+        )
+          .fontSize(Tokens.typeSize('caption', this.listCompact()))
+          .minFontScale(Tokens.typeMinScale('caption'))
+          .maxFontScale(Tokens.typeMaxScale('caption'))
+          .fontColor(Colors.ink)
+          .layoutWeight(1)
+          .maxLines(2)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+        Button(tr('todo_scope_show_all'), { type: ButtonType.Capsule })
+          .constraintSize({ minWidth: Tokens.controlBar, minHeight: Tokens.controlBar })
+          .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
+          .backgroundColor(Colors.action)
+          .fontColor(Colors.onAction)
+          .fontSize(Tokens.typeSize('caption', this.listCompact()))
+          .minFontScale(Tokens.typeMinScale('caption'))
+          .maxFontScale(Tokens.typeMaxScale('caption'))
+          .onClick(() => {
+            Haptics.selection();
+            this.workspace.setScopeFilter('all');
+          })
+          .id('todos.scope.show_all')
+        Button({ type: ButtonType.Circle }) {
+          SymbolGlyph($r('sys.symbol.xmark')).fontSize('12vp').fontColor([Colors.secondary])
+        }
+          .width(Tokens.controlBar)
+          .height(Tokens.controlBar)
+          .backgroundColor(Color.Transparent)
+          .accessibilityText(tr('close'))
+          .onClick(() => {
+            Haptics.selection();
+            this.workspace.dismissOutOfScopeBanner();
+          })
+          .id('todos.scope.banner_dismiss')
+      }
+      .width('100%')
+      .padding({ left: Tokens.spaceM, right: Tokens.spaceXs, top: Tokens.spaceXs, bottom: Tokens.spaceXs })
+      .backgroundColor(Colors.surface)
+      .borderRadius(Tokens.radiusCard)
+      .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(nativeEnvironment.dark), radius: Tokens.radiusCard })
+      .shadow(PhoneStyle.cardElevation(nativeEnvironment.dark))
+      .alignItems(VerticalAlign.Center)
+      .id('todos.scope.recovery_banner')
+    }
+  }
+
+  @Builder kernelSplitSwitcher() {
+    Row({ space: Tokens.spaceXs }) {
+      ForEach(CORE_TASKS_SPLIT_TABS.slice(), (tab: CoreTasksSplitTab) => {
+        Button({ type: ButtonType.Capsule }) {
+          Text(tr(tab === 'core_tasks' ? 'core_tasks_tab_label' : 'core_tasks_personal_tab_label'))
+            .fontSize(Tokens.typeSize('secondary', this.listCompact()))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.navigationTextMaxScale)
+            .fontWeight(this.tasksKernelSplitTab === tab ? FontWeight.Bold : FontWeight.Medium)
+            .fontColor(this.tasksKernelSplitTab === tab ? Colors.onAction : Colors.ink)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+        }
+        .constraintSize({ minWidth: Tokens.controlBar, minHeight: Tokens.controlBar })
+        .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
+        .backgroundColor(this.tasksKernelSplitTab === tab ? Colors.action : Colors.surface)
+        .accessibilitySelected(this.tasksKernelSplitTab === tab)
+        .onClick(() => { this.selectKernelSplitTab(tab); })
+        .id('todos.kernel.tab.' + tab)
+      }, (tab: CoreTasksSplitTab) => tab)
+    }
+    .padding(Tokens.spaceXs)
+    .backgroundColor(Colors.control)
+    .borderRadius(Tokens.radiusCapsule)
+    .id('todos.kernel.switcher')
+  }
+
   @Builder calendarContent() {
     Column({space:7}) {
       Flex({wrap:FlexWrap.Wrap,alignItems:ItemAlign.Center,alignContent:FlexAlign.Center,space:{main:LengthMetrics.vp(5),cross:LengthMetrics.vp(5)}}) {
         this.modePicker()
+        this.scopeButton()
         Blank().flexGrow(1)
         ForEach(TODO_CALENDAR_MODES,(mode:string) => {
           Button(tr('phone_calendar_'+mode),{type:ButtonType.Capsule}).constraintSize({minHeight:32})
@@ -1982,6 +2557,7 @@ export struct TodoWorkspacePage {
       }.width('100%')
       if (this.workspace.error) Text(tr(this.workspace.error)).fontSize(Tokens.typeSize('secondary', this.listCompact()))
         .minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontColor(Colors.danger).id('todos.calendar.error')
+      this.scopeRecoveryBanner()
       if (this.workspace.undoTodo) Row({space:8}) {
         Text(this.moveNotice()).fontSize(Tokens.typeSize('secondary', this.listCompact()))
           .minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontColor(Colors.ink).layoutWeight(1)
@@ -2017,7 +2593,7 @@ export struct TodoWorkspacePage {
               .geometryTransition(Motion.geometryId('todo.cal.month', this.calendarMonthKey(), nativeEnvironment.reduceMotion))
             else this.calendarTimeline()
             Button({buttonStyle:ButtonStyleMode.TEXTUAL}) {
-              Text(tr('flow_todo_no_due')+' '+String(this.workspace.items.filter((i:TodoWorkspaceItem)=>!Number.isFinite(i.due)).length))
+              Text(tr('flow_todo_no_due')+' '+String(this.workspace.noDueCount()))
                 .fontSize(Tokens.typeSize('buttonSecondary', this.listCompact()))
                 .minFontScale(Tokens.typeMinScale('buttonSecondary')).maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
                 .fontFeature(Tokens.tabularNumerals).fontColor(Colors.link)
@@ -2115,8 +2691,7 @@ export struct TodoWorkspacePage {
     }
   }
   private filterCountLabel(key:string):string {
-    const count=this.workspace.items.filter((item:TodoWorkspaceItem) => this.workspace.searchMatches(item,this.workspace.search) &&
-      todoMatchesDue(item,key,this.clock,this.weekStart)).length;
+    const count = this.workspace.dueFilterCount(key, this.clock, this.weekStart);
     return tr('phone_todo_filter_count').replace('{count}',String(count));
   }
   @Builder phoneFilters() {
@@ -2154,31 +2729,35 @@ export struct TodoWorkspacePage {
     }.accessibilityLevel('no')
   }
   @Builder phoneListControls() {
-    Row({space:12}) {
+    Flex({
+      wrap: FlexWrap.Wrap,
+      alignItems: ItemAlign.Center,
+      alignContent: FlexAlign.Center,
+      space: { main: LengthMetrics.vp(Tokens.spaceSm), cross: LengthMetrics.vp(Tokens.spaceXs) }
+    }) {
       Row() {
-        ForEach(['list','calendar'],(mode:string) => {
+        ForEach(['list','board','calendar'],(mode:string) => {
           Button({type:ButtonType.Capsule}) {
-            Text(tr(mode==='list' ? 'phone_todo_list' : 'calendar'))
+            Text(tr(mode==='list' ? 'phone_todo_list' : mode==='board' ? 'kanban_mode_board' : 'calendar'))
               .fontSize(Tokens.typeSize('caption', this.listCompact()))
               .minFontScale(Tokens.typeMinScale('caption'))
               .maxFontScale(Tokens.navigationTextMaxScale)
-              .fontColor(mode==='list' && Colors.systemControls ? $r('app.color.phone_filter_segment_ink') : Colors.ink)
-              .fontWeight(mode==='list' ? 600 : FontWeight.Normal).maxLines(1)
-          }.constraintSize({minHeight:27}).padding({left:8,right:8}).backgroundColor(mode==='list' ?
+              .fontColor(this.workspace.viewMode===mode && Colors.systemControls ? $r('app.color.phone_filter_segment_ink') : Colors.ink)
+              .fontWeight(this.workspace.viewMode===mode ? 600 : FontWeight.Normal).maxLines(1)
+          }.constraintSize({minHeight:27}).padding({left:8,right:8}).backgroundColor(this.workspace.viewMode===mode ?
             Colors.systemControls ? $r('app.color.phone_filter_segment_fill') : Colors.surface : Color.Transparent)
-            .geometryTransition(mode==='list' ? Motion.geometryId('todos.mode', 'active', nativeEnvironment.reduceMotion) : '')
+            .geometryTransition(this.workspace.viewMode===mode ? Motion.geometryId('todos.mode', 'active', nativeEnvironment.reduceMotion) : '')
             .responseRegion({ x: 0, y: -8, width: '100%', height: Tokens.controlBar })
             .animation(Motion.state(nativeEnvironment.reduceMotion))
-            .accessibilitySelected(mode==='list').enabled(this.workspace.calendarReady).onClick(() => {
+            .accessibilitySelected(this.workspace.viewMode===mode).enabled(this.workspace.calendarReady).onClick(() => {
               Haptics.selection();
               if (mode !== 'calendar' || this.workspace.calendarMode !== 'month') this.dayCardOpen = false;
               Motion.run(this.getUIContext(), Motion.state(nativeEnvironment.reduceMotion), () => {
-                this.workspace.setCalendar(mode==='calendar');
+                this.workspace.setViewMode(mode);
               });
             }).id('todos.mode.'+mode)
         },(mode:string) => mode)
       }.constraintSize({minHeight:31}).padding(2).borderRadius(Tokens.radiusCapsule).backgroundColor(Colors.control)
-      Blank().layoutWeight(1)
       Button({type:ButtonType.Normal}) {
         Row({space:Tokens.spaceXs}) {
           if (this.workspace.effectiveGroup()==='status') SymbolGlyph($r('sys.symbol.list_checkmark'))
@@ -2193,8 +2772,9 @@ export struct TodoWorkspacePage {
             .fontColor(Colors.link).maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis})
         }
       }.padding({left:Tokens.spaceSm,right:Tokens.spaceSm}).constraintSize({minWidth:Tokens.controlBar,minHeight:Tokens.controlBar}).borderRadius(Tokens.radiusCapsule)
-        .backgroundColor(Color.Transparent).flexShrink(1).accessibilityText(tr('todo_group_by')+' · '+this.groupOptions()[Math.max(0,this.groupIndex())].value)
+        .backgroundColor(Color.Transparent).accessibilityText(tr('todo_group_by')+' · '+this.groupOptions()[Math.max(0,this.groupIndex())].value)
         .bindMenu(this.groupMenu).id('todos.group')
+      this.scopeButton()
       if (this.workspace.dueFilter!=='all') Button({type:ButtonType.Capsule}) {
         Row({space:4}) {
           Text('×').fontSize(Tokens.typeSize('caption', this.listCompact())).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption')).fontColor(Colors.onAction).accessibilityLevel('no')
@@ -2204,6 +2784,21 @@ export struct TodoWorkspacePage {
       }.padding({left:9,right:9}).constraintSize({minWidth:this.phoneMeasure(70,66.7),minHeight:this.phoneMeasure(30,37.3)})
         .backgroundColor(Colors.action).accessibilitySelected(true).accessibilityText(tr('phone_todo_clear_filter').replace('{filter}',this.dueFilterLabel(this.workspace.dueFilter)))
         .onClick(()=>this.workspace.setDueFilter('all')).id('todos.due.clear')
+      Button({ type: ButtonType.Capsule }) {
+        Text(tr(this.batchSelection.active ? 'done' : 'batch_select_toggle'))
+          .fontSize(Tokens.typeSize('caption', this.listCompact()))
+          .minFontScale(Tokens.typeMinScale('caption'))
+          .maxFontScale(Tokens.typeMaxScale('caption'))
+          .fontWeight(FontWeight.Medium)
+          .fontColor(this.batchSelection.active ? Colors.onAction : Colors.link)
+          .maxLines(1)
+      }
+      .constraintSize({ minHeight: Tokens.controlBar })
+      .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
+      .backgroundColor(this.batchSelection.active ? Colors.action : Colors.control)
+      .accessibilityText(tr('batch_select_toggle'))
+      .onClick(() => this.toggleTodoBatchMode())
+      .id('todos.toolbar.select')
       Button({type:ButtonType.Circle}) { this.filterMark() }
         .width(this.phoneMeasure(44,57.7)).aspectRatio(1).padding(0).backgroundColor(Color.Transparent)
         .accessibilityText(tr('phone_todo_filter_sort')+' · '+this.dueFilterLabel(this.workspace.dueFilter)+' · '+tr('flow_todo_'+this.workspace.order))
@@ -2217,6 +2812,8 @@ export struct TodoWorkspacePage {
           .fontSize(Tokens.typeSize('bodyUi', this.listCompact())).minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi'))
           .fontColor(Colors.ink).placeholderColor(Colors.tertiary).placeholderFont({size:Tokens.cappedFontVp('bodyUi', nativeEnvironment.fontScale, this.listCompact())})
           .backgroundColor(Color.Transparent).padding(0).constraintSize({minHeight:this.phoneMeasure(22,28)}).layoutWeight(1).enterKeyType(EnterKeyType.Search)
+          .onFocus(() => this.setTodoSearchFocused(true))
+          .onBlur(() => this.setTodoSearchFocused(false))
           .onChange((value:string) => this.workspace.setSearch(value)).id('todos.search')
         if (this.workspace.search) Button({type:ButtonType.Circle}) {
           SymbolGlyph($r('sys.symbol.xmark_circle_fill')).fontSize(Tokens.cappedFontVp('bodyUi', nativeEnvironment.fontScale, this.listCompact())).fontColor([Colors.secondary])
@@ -2240,28 +2837,54 @@ export struct TodoWorkspacePage {
         .backgroundColor($r('app.color.todo_notice_fill'))
         .border({width:PhoneStyle.surfaceEdgeWidth(0.5),color:PhoneStyle.cardBorder(nativeEnvironment.dark),radius:Tokens.radiusCard})
         .shadow(PhoneStyle.cardElevation(nativeEnvironment.dark)).id('todos.due.hidden')
+      if (this.workspace.outOfScopeTodoTitle && this.workspace.scopeFilter !== 'all') {
+        Column() {
+          this.scopeRecoveryBanner()
+        }.width('100%').margin({ top: Tokens.spaceS })
+      }
     }.width('100%').padding({left:this.todoSidePadding(),right:this.todoSidePadding(),top:this.phoneMeasure(10,8),bottom:this.hiddenWaitingCount ? 8 : this.phoneMeasure(10.3,8)})
   }
   @Builder listContent() {
+    Stack({ alignContent: Alignment.Bottom }) {
     Column() {
       if (this.phoneList && !this.hubMode()) this.phoneListControls()
       else Column() {
-      Row({ space: Tokens.gap }) {
+      Flex({
+        wrap: FlexWrap.Wrap,
+        alignItems: ItemAlign.Center,
+        alignContent: FlexAlign.Center,
+        space: { main: LengthMetrics.vp(Tokens.spaceSm), cross: LengthMetrics.vp(Tokens.spaceXs) }
+      }) {
         this.modePicker()
-        Flex({wrap:FlexWrap.Wrap,alignItems:ItemAlign.Center,alignContent:FlexAlign.Center,space:{main:LengthMetrics.vp(5),cross:LengthMetrics.vp(5)}}) {
-          Button({type:ButtonType.Capsule}) {
-            Row({space:5}) {
-              Text(this.groupOptions()[Math.max(0,this.groupIndex())].value)
-                .fontSize(Tokens.typeSize('secondary', this.listCompact())).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontColor(Colors.ink)
-              SymbolGlyph(Symbols.down).fontSize('10vp').fontColor([Colors.secondary])
-            }
-          }.padding({left:12,right:12}).constraintSize({minHeight:Math.max(38,Math.ceil(21*Math.min(nativeEnvironment.fontScale,Tokens.interfaceScaleFor(17)))+10)}).backgroundColor(Colors.surface).bindMenu(this.listFilters).id('todos.group')
-          if (this.workspace.dueFilter !== 'all') Button(this.dueFilterLabel(this.workspace.dueFilter) + ' ×', {type:ButtonType.Capsule})
-            .fontColor(Colors.onAction).backgroundColor(Colors.action)
-            .fontSize(Tokens.typeSize('secondary', this.listCompact())).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
-            .constraintSize({minHeight:Math.max(38,Math.ceil(21*Math.min(nativeEnvironment.fontScale,Tokens.interfaceScaleFor(17)))+10)}).padding({left:12,right:12})
-            .onClick(() => this.workspace.setDueFilter('all')).id('todos.due.clear')
-        }.layoutWeight(1)
+        Button({type:ButtonType.Capsule}) {
+          Row({space:5}) {
+            Text(this.groupOptions()[Math.max(0,this.groupIndex())].value)
+              .fontSize(Tokens.typeSize('secondary', this.listCompact())).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontColor(Colors.ink)
+              .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+            SymbolGlyph(Symbols.down).fontSize('10vp').fontColor([Colors.secondary]).accessibilityLevel('no')
+          }
+        }.padding({left:12,right:12}).constraintSize({minHeight:Tokens.controlBar}).backgroundColor(Colors.surface).bindMenu(this.listFilters).id('todos.group')
+        this.scopeButton()
+        if (this.workspace.dueFilter !== 'all') Button(this.dueFilterLabel(this.workspace.dueFilter) + ' ×', {type:ButtonType.Capsule})
+          .fontColor(Colors.onAction).backgroundColor(Colors.action)
+          .fontSize(Tokens.typeSize('secondary', this.listCompact())).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
+          .constraintSize({minHeight:Tokens.controlBar}).padding({left:12,right:12})
+          .onClick(() => this.workspace.setDueFilter('all')).id('todos.due.clear')
+        Button({ type: ButtonType.Capsule }) {
+          Text(tr(this.batchSelection.active ? 'done' : 'batch_select_toggle'))
+            .fontSize(Tokens.typeSize('caption', this.listCompact()))
+            .minFontScale(Tokens.typeMinScale('caption'))
+            .maxFontScale(Tokens.typeMaxScale('caption'))
+            .fontWeight(FontWeight.Medium)
+            .fontColor(this.batchSelection.active ? Colors.onAction : Colors.link)
+            .maxLines(1)
+        }
+        .constraintSize({ minHeight: Tokens.controlBar })
+        .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
+        .backgroundColor(this.batchSelection.active ? Colors.action : Colors.surface)
+        .accessibilityText(tr('batch_select_toggle'))
+        .onClick(() => this.toggleTodoBatchMode())
+        .id('todos.toolbar.select')
         Badge({ count: (!this.hubMode() && this.workspace.statusFilter !== 'all' ? 1 : 0) + (this.workspace.effectiveGroup() !== 'status' ? 1 : 0) + (this.workspace.dueFilter !== 'all' ? 1 : 0) + (this.workspace.order !== 'recent' ? 1 : 0),
           style: { color: Colors.onAction, badgeColor: Colors.action, borderWidth: 0, borderColor: Color.Transparent, badgeSize: 17, fontSize: '11vp' } }) {
         Button({ type: ButtonType.Circle }) { SymbolGlyph(Symbols.filter).fontSize(Tokens.symbolFont).fontColor([Colors.link]) }
@@ -2269,13 +2892,16 @@ export struct TodoWorkspacePage {
           .bindMenu(this.listFilters).id('todos.filters')
         }
         if (!this.phoneList) Button({ type: ButtonType.Circle }) { SymbolGlyph(Symbols.plus).fontSize(Tokens.symbolFont).fontColor([Colors.link]) }.attributeModifier(ButtonStyles.chrome).accessibilityText(tr('add')).onClick(() => { Haptics.impactMedium(); this.workspace.startCreate(); }).id('todos.add')
-      }.padding({ left: Tokens.inset, right: Tokens.inset, top: Tokens.inset, bottom: Tokens.gap })
+      }.width('100%').padding({ left: Tokens.inset, right: Tokens.inset, top: Tokens.inset, bottom: Tokens.gap })
       Search({value:this.workspace.search,placeholder:tr('todo_search')})
         .textFont({size:Tokens.cappedFontVp('bodyUi', nativeEnvironment.fontScale, this.listCompact())})
         .placeholderFont({size:Tokens.cappedFontVp('bodyUi', nativeEnvironment.fontScale, this.listCompact())})
         .minFontScale(Tokens.typeMinScale('bodyUi'))
         .maxFontScale(Tokens.typeMaxScale('bodyUi')).width('100%').constraintSize({minHeight:Math.max(40,Math.ceil(24*Math.min(nativeEnvironment.fontScale,Tokens.interfaceScaleFor(17)))+8)})
-        .padding({left:Tokens.page,right:Tokens.page}).onChange((value:string) => this.workspace.setSearch(value)).id('todos.search')
+        .padding({left:Tokens.page,right:Tokens.page})
+        .onFocus(() => this.setTodoSearchFocused(true))
+        .onBlur(() => this.setTodoSearchFocused(false))
+        .onChange((value:string) => this.workspace.setSearch(value)).id('todos.search')
       if (this.hiddenWaitingCount) Column({space:4}) {
         Row({space:8}) {
           SymbolGlyph(Symbols.inbox).fontSize('16vp').fontColor([Colors.needs])
@@ -2289,6 +2915,11 @@ export struct TodoWorkspacePage {
           .alignSelf(ItemAlign.Start).constraintSize({minHeight:Math.max(36,Math.ceil(22*Math.min(nativeEnvironment.fontScale,Tokens.interfaceScaleFor(17)))+8)}).padding({left:6,right:6}).onClick(() => this.workspace.setDueFilter('all')).id('todos.due.show_all')
       }.width('100%').padding({left:13,right:10,top:6,bottom:6}).constraintSize({minHeight:44})
         .backgroundColor(Colors.surface).borderRadius(Tokens.radiusCard).margin({top:6}).id('todos.due.hidden')
+      if (this.workspace.outOfScopeTodoTitle && this.workspace.scopeFilter !== 'all') {
+        Column() {
+          this.scopeRecoveryBanner()
+        }.width('100%').padding({ left: Tokens.page, right: Tokens.page, top: Tokens.spaceS })
+      }
       }.width('100%')
       if (this.hubMode() && !this.workspace.hubCalm() && !this.workspace.search.trim()) this.hubChoiceBar()
       if (this.workspace.error) Text(tr(this.workspace.error))
@@ -2296,28 +2927,77 @@ export struct TodoWorkspacePage {
         .fontColor($r('app.color.persona_danger')).padding(Tokens.inset).width('100%')
       Refresh({ refreshing: $$this.refreshing }) {
       List({space:this.todoColumns() > 1 ? 10 : (this.phoneList && !this.hubMode() ? 6 : 8)}) {
-        if (this.workspace.loading && !this.refreshing && !this.workspace.items.length) ListItemGroup() { ListItem() { LoadingProgress().height(Tokens.touch).width(Tokens.touch).padding(Tokens.page) } }
+        if (this.workspace.loading && !this.refreshing && !this.workspace.items.length) ListItemGroup() {
+          ListItem() {
+            PersonaSkeleton({ variant: 'list_row', rows: 4, identity: 'todos.skeleton' })
+          }
+        }
         ForEach(this.sectionBindings, (section: BoundTodoSection) => {
           ListItemGroup({ header: () => this.sectionHeader(section), space: this.todoColumns() > 1 ? 10 : 0 }) {
-            if (this.sectionOpen(section.value)) ForEach(section.rows, (binding: BoundRow<TodoWorkspaceGroup>) => this.todoRow(binding,section),
-              (binding: BoundRow<TodoWorkspaceGroup>) => binding.key)
+            if (this.sectionOpen(section.value)) {
+              if (this.batchSelection.active) {
+                ForEach(section.rows, (binding: BoundRow<TodoWorkspaceGroup>) => this.todoRow(binding, section),
+                  (binding: BoundRow<TodoWorkspaceGroup>) => binding.key + ':sel:' + (isBatchItemSelected(this.batchSelection, binding.value.lead.id) ? '1' : '0') + ':' + (this.focusedTodoId() === binding.value.lead.id ? 'f' : '0'))
+              } else {
+                ForEach(section.rows, (binding: BoundRow<TodoWorkspaceGroup>) => this.todoRow(binding,section),
+                  (binding: BoundRow<TodoWorkspaceGroup>) => binding.key)
+              }
+            }
           }.id(section.key)
-        }, (section: BoundTodoSection) => section.key)
+        }, (section: BoundTodoSection) => this.todoSectionKey(section))
         if (!this.sectionBindings.length && !this.workspace.loading) ListItemGroup() {
           ListItem() {
-            Text(tr(this.workspace.search ? 'no_results' : 'empty'))
-              .fontSize(Tokens.typeSize('secondary', this.listCompact())).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
-              .padding(Tokens.page).width('100%')
+            PersonaEmptyState({
+              symbol: this.workspace.search ? Symbols.search : $r('sys.symbol.list_checkmark'),
+              title: this.workspace.search ? tr('craft_empty_search_title') : tr('craft_empty_todos_title'),
+              message: this.workspace.search ? tr('craft_empty_search_hint') : tr('craft_empty_todos_hint'),
+              actionLabel: this.workspace.search
+                ? tr('craft_empty_clear_search')
+                : (this.workspace.scopeFilter !== 'all' && this.workspace.items.length > 0 ? tr('todo_scope_show_all') : tr('refresh')),
+              identity: 'todos.empty',
+              onAction: () => {
+                if (this.workspace.search) {
+                  this.workspace.setSearch('');
+                } else if (this.workspace.scopeFilter !== 'all' && this.workspace.items.length > 0) {
+                  this.workspace.setScopeFilter('all');
+                } else {
+                  void this.workspace.refresh();
+                }
+              }
+            })
           }
         }
       }.cachedCount(5).lanes(this.todoColumns(), workspaceGridGutter(this.todoColumns()))
-        .width('100%').height('100%').padding({ left: this.todoSidePadding(), right: this.todoSidePadding(), bottom: Tokens.inset })
+        .width('100%').height('100%').padding({ left: this.todoSidePadding(), right: this.todoSidePadding(), bottom: this.batchSelection.active ? 156 : Tokens.inset })
       }.layoutWeight(1).width('100%').onRefreshing(() => {
         this.refreshing = true;
         this.workspace.refresh().finally(() => { this.refreshing = false; });
       })
     }.width('100%').height('100%').backgroundColor(Colors.grouped)
       .onAreaChange((_:Area,area:Area)=>{ const w=Number(area.width); if (Number.isFinite(w) && w>0 && Math.abs(w-this.listWidth)>0.5) this.listWidth=w; })
+      .onBlur(() => { this.shiftHeld = false; })
+      .onKeyEvent((event: KeyEvent) => this.handleTodoListKey(event))
+
+    if (this.batchSelection.active) {
+      Column({ space: Tokens.spaceS }) {
+        this.batchRescheduleStrip()
+        BatchSelectionBar({
+          selectedCount: this.batchSelection.selectedIds.length,
+          totalCount: this.visibleTodoIds().length,
+          busy: this.batchBusy || this.workspace.saving,
+          actions: this.todoBatchActions(),
+          barIdentity: 'todos.batch.bar',
+          onSelectAll: () => { this.batchSelection = selectAllBatchItems(this.visibleTodoIds()); },
+          onClearAll: () => { this.batchSelection = clearBatchItems(this.batchSelection); },
+          onCancel: () => { this.batchSelection = exitBatchSelection(); this.batchRescheduleOpen = false; this.shiftHeld = false; },
+          onAction: (actionId: string) => { this.handleTodoBatchAction(actionId); }
+        })
+      }
+      .width('100%')
+      .padding({ left: this.todoSidePadding(), right: this.todoSidePadding(), bottom: Tokens.spaceM })
+      .alignItems(HorizontalAlign.Center)
+    }
+    }.width('100%').height('100%')
   }
 
   @Builder agentRow(binding: BoundRow<TodoWorkspaceAgent>) {
@@ -2569,6 +3249,43 @@ export struct TodoWorkspacePage {
       .onAreaChange((_:Area,area:Area)=>{this.detailWidth=Number(area.width);})
   }
 
+  private clearNlpPrefill(): void {
+    if (this.nlpTimer !== -1) {
+      clearTimeout(this.nlpTimer);
+      this.nlpTimer = -1;
+    }
+    this.nlpGeneration++;
+    this.nlpPrefill = undefined;
+  }
+
+  @Monitor('workspace.editorOpen', 'workspace.selected')
+  private editorSelectionChanged(): void {
+    if (!this.workspace.editorOpen || this.workspace.selected.id) {
+      this.clearNlpPrefill();
+    }
+  }
+
+  private scheduleNlpExtraction(title: string): void {
+    if (this.nlpTimer !== -1) {
+      clearTimeout(this.nlpTimer);
+      this.nlpTimer = -1;
+    }
+    if (this.workspace.selected.id || !this.workspace.editorOpen || title.trim().length < 3) {
+      this.nlpPrefill = undefined;
+      return;
+    }
+    const gen = ++this.nlpGeneration;
+    this.nlpTimer = setTimeout(() => {
+      this.nlpTimer = -1;
+      NativeNlpEntities.extractTodoPrefill(title).then((prefill: TodoEntityPrefill) => {
+        if (gen !== this.nlpGeneration || !this.workspace.editorOpen || this.workspace.selected.id) return;
+        this.nlpPrefill = (prefill.dueDate || prefill.dueAt || prefill.location) ? prefill : undefined;
+      }).catch(() => {
+        if (gen === this.nlpGeneration) this.nlpPrefill = undefined;
+      });
+    }, 250);
+  }
+
   @Builder editor() {
     Column({ space: Tokens.page }) {
       if (!this.workspace.selected.id && Number.isFinite(this.workspace.selected.due))
@@ -2577,8 +3294,59 @@ export struct TodoWorkspacePage {
           .fontFeature(Tokens.tabularNumerals).fontColor(Colors.secondary).width('100%').id('todos.calendar.create_due')
       TextInput({ text: this.workspace.titleDraft, placeholder: tr('title') })
         .fontSize(Tokens.typeSize('bodyUi', this.detailCompact())).minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi'))
-        .onChange((value: string) => this.workspace.setTitleDraft(value))
+        .onChange((value: string) => {
+          this.workspace.setTitleDraft(value);
+          this.scheduleNlpExtraction(value);
+        })
         .id('todos.title')
+      if (!this.workspace.selected.id && this.nlpPrefill && (this.nlpPrefill.dueDate || this.nlpPrefill.dueAt || this.nlpPrefill.location)) {
+        Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center }) {
+          if (this.nlpPrefill.dueAt || this.nlpPrefill.dueDate) {
+            Text(tr('nlp_detected_due').replace('{value}', this.nlpPrefill.dueAt ? this.nlpPrefill.dueAt.slice(0, 16).replace('T', ' ') : this.nlpPrefill.dueDate))
+              .fontSize(Tokens.typeSize('caption', this.detailCompact()))
+              .minFontScale(Tokens.typeMinScale('caption'))
+              .maxFontScale(Tokens.typeMaxScale('caption'))
+              .fontFeature(Tokens.tabularNumerals)
+              .fontColor(Colors.link)
+              .padding({ left: 10, right: 10, top: 6, bottom: 6 })
+              .margin({ right: Tokens.spaceS, bottom: 4 })
+              .backgroundColor(Colors.selection)
+              .borderRadius(Tokens.radiusCapsule)
+              .id('todos.nlp.due')
+          }
+          if (this.nlpPrefill.location) {
+            Text(tr('nlp_detected_location').replace('{value}', this.nlpPrefill.location))
+              .fontSize(Tokens.typeSize('caption', this.detailCompact()))
+              .minFontScale(Tokens.typeMinScale('caption'))
+              .maxFontScale(Tokens.typeMaxScale('caption'))
+              .fontColor(Colors.ink)
+              .padding({ left: 10, right: 10, top: 6, bottom: 6 })
+              .margin({ right: Tokens.spaceS, bottom: 4 })
+              .backgroundColor(Colors.control)
+              .borderRadius(Tokens.radiusCapsule)
+              .id('todos.nlp.location')
+          }
+          Button(tr('nlp_apply_prefill'), { type: ButtonType.Capsule })
+            .constraintSize({ minHeight: Tokens.controlBar })
+            .padding({ left: 14, right: 14 })
+            .margin({ bottom: 4 })
+            .fontSize(Tokens.typeSize('caption', this.detailCompact()))
+            .minFontScale(Tokens.typeMinScale('caption'))
+            .maxFontScale(Tokens.typeMaxScale('caption'))
+            .fontWeight(FontWeight.Medium)
+            .fontColor(Colors.onAction)
+            .backgroundColor(Colors.action)
+            .onClick(() => {
+              const found = this.nlpPrefill;
+              if (!found) return;
+              Haptics.tap();
+              this.workspace.applyNlpPrefill(found.dueDate, found.dueAt, found.location, tr('nlp_location_note_prefix'));
+              this.nlpPrefill = undefined;
+            })
+            .id('todos.nlp.apply')
+        }
+        .width('100%')
+      }
       TextArea({ text: this.workspace.notesDraft, placeholder: tr('todo_notes') })
         .fontSize(Tokens.typeSize('bodyReading', this.detailCompact())).minFontScale(Tokens.typeMinScale('bodyReading')).maxFontScale(Tokens.typeMaxScale('bodyReading'))
         .onChange((value: string) => this.workspace.setNotesDraft(value))
@@ -2624,7 +3392,50 @@ export struct TodoWorkspacePage {
   build() {
     Stack() {
       Column() {
-        if (this.list && this.workspace.calendarOpen) this.calendarContent()
+        if (this.list && this.coreTasksSwitcherEnabled()) {
+          Row({ space: Tokens.spaceS }) {
+            this.kernelSplitSwitcher()
+          }
+          .width('100%')
+          .padding({ left: Tokens.page, right: Tokens.page, top: Tokens.spaceS, bottom: Tokens.spaceXs })
+          .justifyContent(FlexAlign.Center)
+        }
+        if (this.isCoreTasksTabActive()) {
+          CoreTasksView({
+            model: this.model,
+            visible: this.visible,
+            createRevision: this.coreTaskCreateRevision,
+            onLink: (address: string) => { this.onLink(address); }
+          }).layoutWeight(1)
+        } else if (this.list && this.workspace.viewMode === 'board') {
+          Column({ space: 0 }) {
+            Flex({
+              wrap: FlexWrap.Wrap,
+              alignItems: ItemAlign.Center,
+              alignContent: FlexAlign.Center,
+              space: { main: LengthMetrics.vp(Tokens.spaceS), cross: LengthMetrics.vp(Tokens.spaceXs) }
+            }) {
+              this.modePicker()
+              this.scopeButton()
+            }
+            .width('100%')
+            .padding({ left: Tokens.page, right: Tokens.page, top: Tokens.spaceS })
+            if (this.workspace.outOfScopeTodoTitle && this.workspace.scopeFilter !== 'all') {
+              Column() {
+                this.scopeRecoveryBanner()
+              }.width('100%').padding({ left: Tokens.page, right: Tokens.page, top: Tokens.spaceXs })
+            }
+            TodoKanbanBoard({
+              workspace: this.workspace,
+              onOpenTodo: (todo: TodoWorkspaceItem) => {
+                this.onOpenResource(this.workspace.todoResource(todo));
+              }
+            }).layoutWeight(1)
+          }
+          .width('100%')
+          .layoutWeight(1)
+        }
+        else if (this.list && this.workspace.calendarOpen) Column() { this.calendarContent() }.layoutWeight(1).width('100%')
         else if (this.list && this.phoneList) Stack({alignContent:Alignment.Bottom}) {
           this.listContent()
           if (this.workspace.seenUndo) Row({space:12}) {
@@ -2637,9 +3448,9 @@ export struct TodoWorkspacePage {
               .fontColor(Colors.link).onClick(()=>this.workspace.undoSeen()).id('todos.seen.undo')
           }.padding({left:16,right:8}).constraintSize({minHeight:Tokens.controlBar,maxWidth:'94%'}).margin({bottom:12})
             .backgroundColor(Colors.surface).borderRadius(Tokens.radiusSheetCard).shadow(ShadowStyle.OUTER_DEFAULT_SM).id('todos.seen.notice')
-        }.width('100%').height('100%')
-        else if (this.list) this.listContent()
-        else this.detailContent()
+        }.width('100%').layoutWeight(1)
+        else if (this.list) Column() { this.listContent() }.layoutWeight(1).width('100%')
+        else Column() { this.detailContent() }.layoutWeight(1).width('100%')
       }.width('100%').height('100%')
         .bindSheet($$this.workspace.editorOpen, this.editor(), { title: { title: tr(this.workspace.selected.id ? 'edit' : 'create') }, height: SheetSize.LARGE, showClose: true })
 

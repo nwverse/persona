@@ -7,6 +7,12 @@ import type {
   NotificationFallbackBadge
 } from '../core/AssistantNotifications';
 import { formatNotificationRelativeTime } from '../core/AssistantNotifications';
+import {
+  DEFAULT_HISTORY_FILTER,
+  HISTORY_FILTER_OPTIONS,
+  filterHistoryEntries,
+  resolveFocusedHistoryEntryId
+} from '../core/InboxHistoryTab';
 import { Colors } from '../design/Colors';
 import { ButtonStyles } from '../design/Controls';
 import { PersonaSheetHeader, PersonaStatusPill } from '../design/NormalizedPrimitives';
@@ -16,32 +22,45 @@ import { tr } from '../design/Strings';
 import { Symbols } from '../design/Symbols';
 import { Tokens } from '../design/Tokens';
 import { AssistantNotificationsStore, assistantNotificationsStore } from '../models/AssistantNotificationsStore';
+import { ActiveRecordingsStore, activeRecordingsStore } from '../models/ActiveRecordingsStore';
+import { toastCenter } from '../models/ToastCenter';
 import { ClientModel } from '../models/ClientModel';
 import { ResourceRow, Wire } from '../models/Wire';
 import { Haptics } from '../platform/Haptics';
 import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironment';
 
-const FILTER_OPTIONS: AssistantNotificationsFilter[] = ['unhandled', 'handled', 'all'];
-
 @ComponentV2
 export struct AssistantNotificationsPage {
   @Require @Param model: ClientModel;
+  @Param embedded: boolean = false;
+  @Param focusId: string = '';
+  @Param focusSeq: number = 0;
+  @Param externalRefreshSeq: number = 0;
+  @Param waitingCardIds: string[] = [];
   @Event onOpenSession: (row: ResourceRow) => void = () => {};
   @Event onOpenTodo: (todoId: string) => void = () => {};
   @Event onOpenTaskRun: (taskId: string, runId?: string) => void = () => {};
   @Event onOpenLink: (url: string) => void = () => {};
   @Event onOpenSettings: () => void = () => {};
+  @Event onOpenWeeklyReview: (reviewId?: string) => void = () => {};
   @Event onClose: () => void = () => {};
 
   @Local private store: AssistantNotificationsStore = assistantNotificationsStore;
+  @Local private activeRecordings: ActiveRecordingsStore = activeRecordingsStore;
   @Local private env: NativeEnvironment = nativeEnvironment;
-  @Local private filter: AssistantNotificationsFilter = 'unhandled';
+  @Local private filter: AssistantNotificationsFilter = DEFAULT_HISTORY_FILTER;
   @Local private refreshing: boolean = false;
   @Local private pressedId: string = '';
+  @Local private focusedEntryId: string = '';
+  private listScroller: Scroller = new Scroller();
+  private appliedFocusToken: string = '';
 
   aboutToAppear(): void {
     this.store.configure(this.model);
     this.store.setVisible(true);
+    this.activeRecordings.configure(this.model);
+    this.activeRecordings.refresh(this.model).catch(() => undefined);
+    this.syncFocusLanding();
   }
 
   aboutToDisappear(): void {
@@ -51,6 +70,7 @@ export struct AssistantNotificationsPage {
   @Monitor('model', 'model.profile', 'model.connected', 'model.demo')
   onModelScopeChanged(): void {
     this.store.configure(this.model);
+    this.activeRecordings.configure(this.model);
   }
 
   @Monitor('model.todos', 'model.machines', 'model.mainMachineId')
@@ -58,24 +78,56 @@ export struct AssistantNotificationsPage {
     this.store.refreshDestinations(this.model);
   }
 
+  @Monitor('focusId', 'focusSeq', 'store.entries', 'waitingCardIds')
+  onFocusLandingChanged(): void {
+    this.syncFocusLanding();
+  }
+
+  @Monitor('externalRefreshSeq')
+  onExternalRefreshChanged(): void {
+    if (this.embedded && this.externalRefreshSeq > 0) {
+      void this.refreshList();
+    }
+  }
+
+  private waitingSet(): Set<string> {
+    return new Set<string>(this.waitingCardIds);
+  }
+
+  private syncFocusLanding(): void {
+    const cleanFocus = this.focusId.trim();
+    if (!cleanFocus) {
+      this.focusedEntryId = '';
+      this.appliedFocusToken = '';
+      return;
+    }
+    const token = String(this.focusSeq) + ':' + cleanFocus;
+    const allVisible = filterHistoryEntries(this.store.entries, 'all', this.waitingSet());
+    const target = resolveFocusedHistoryEntryId(allVisible, cleanFocus);
+    if (!target || this.appliedFocusToken === token) return;
+    this.appliedFocusToken = token;
+    this.filter = DEFAULT_HISTORY_FILTER;
+    this.focusedEntryId = target;
+    const idx = allVisible.findIndex((entry: AssistantNotificationEntry) => entry.id === target);
+    if (idx >= 0) {
+      Promise.resolve().then(() => {
+        try { this.listScroller.scrollToIndex(idx, true, ScrollAlign.CENTER); } catch (_) {}
+      });
+    }
+  }
+
   private cardRim(): ResourceColor {
     return this.env.dark ? (Colors.styleEdge || Colors.hairlineGlass) : PhoneStyle.cardBorder(this.env.dark);
   }
 
   private filteredEntries(): AssistantNotificationEntry[] {
-    return this.store.entriesForFilter(this.filter);
+    return filterHistoryEntries(this.store.entries, this.filter, this.waitingSet());
   }
 
   private filterTitle(option: AssistantNotificationsFilter): string {
     if (option === 'unhandled') return tr('notif_filter_unhandled');
     if (option === 'handled') return tr('notif_filter_handled');
     return tr('notif_filter_all');
-  }
-
-  private filterCount(option: AssistantNotificationsFilter): number {
-    if (option === 'unhandled') return this.store.unhandledCount;
-    if (option === 'handled') return this.store.handledCount;
-    return this.store.entries.length;
   }
 
   private openDestinationLabel(dest: AssistantNotificationDestination): string {
@@ -171,6 +223,25 @@ export struct AssistantNotificationsPage {
     return badge.tone + '|' + badge.labelKey + '|' + badge.channel + '|' + (badge.detail || '');
   }
 
+  private isRecordingActiveForEntry(entry: AssistantNotificationEntry): boolean {
+    if (!entry.recordingId) return false;
+    return this.activeRecordings.recordings.some((r) => r.id === entry.recordingId);
+  }
+
+  private stopRecordingForEntry(entry: AssistantNotificationEntry): void {
+    if (!entry.recordingId) return;
+    Haptics.attention();
+    void this.activeRecordings.stopRecording(this.model, entry.recordingId).then((state) => {
+      if (state) {
+        if (entry.canAck && !entry.isHandled) {
+          void this.store.toggleAck(this.model, entry.id, true);
+        }
+      } else if (this.activeRecordings.lastError) {
+        toastCenter.error(tr(this.activeRecordings.lastError));
+      }
+    });
+  }
+
   private entryRenderKey(entry: AssistantNotificationEntry): string {
     return [
       entry.id,
@@ -188,7 +259,10 @@ export struct AssistantNotificationsPage {
       this.destinationKey(entry.destination),
       this.deliveryBadgeKey(entry.deliveryBadge),
       this.fallbackBadgeKey(entry.fallbackBadge),
-      this.store.isBusy(entry.id) ? '1' : '0'
+      this.store.isBusy(entry.id) ? '1' : '0',
+      this.focusedEntryId === entry.id ? '1' : '0',
+      this.isRecordingActiveForEntry(entry) ? '1' : '0',
+      entry.recordingId && this.activeRecordings.isStopping(entry.recordingId) ? '1' : '0'
     ].join('\u001e');
   }
 
@@ -256,7 +330,7 @@ export struct AssistantNotificationsPage {
         alignContent: FlexAlign.Center,
         space: { main: LengthMetrics.vp(Tokens.spaceSm), cross: LengthMetrics.vp(Tokens.spaceXs) }
       }) {
-        ForEach(FILTER_OPTIONS, (option: AssistantNotificationsFilter) => {
+        ForEach(HISTORY_FILTER_OPTIONS.slice(), (option: AssistantNotificationsFilter) => {
           Button({ type: ButtonType.Capsule }) {
             Row({ space: Tokens.spaceXs }) {
               Text(this.filterTitle(option))
@@ -266,14 +340,7 @@ export struct AssistantNotificationsPage {
                 .fontWeight(this.filter === option ? 600 : FontWeight.Medium)
                 .fontColor(this.filter === option ? Colors.selectedFilterInk : Colors.ink)
                 .maxLines(1)
-              Text(String(this.filterCount(option)))
-                .fontSize(Tokens.typeSize('badge', this.env.isCompactSlab))
-                .minFontScale(Tokens.typeMinScale('badge'))
-                .maxFontScale(Tokens.typeMaxScale('badge'))
-                .fontFeature(Tokens.tabularNumerals)
-                .fontWeight(FontWeight.Medium)
-                .fontColor(this.filter === option ? Colors.selectedFilterInk : Colors.secondary)
-                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
             }
             .padding({ left: Tokens.spaceM, right: Tokens.spaceM, top: Tokens.spaceXs, bottom: Tokens.spaceXs })
             .constraintSize({ minHeight: Tokens.controlBar })
@@ -291,6 +358,27 @@ export struct AssistantNotificationsPage {
       }
       .layoutWeight(1)
 
+      if (this.embedded && this.store.state !== 'unsupported') {
+        Button({ type: ButtonType.Circle }) {
+          SymbolGlyph(Symbols.refresh)
+            .fontSize('16vp')
+            .fontColor([Colors.ink])
+        }
+        .width(Tokens.controlBar)
+        .height(Tokens.controlBar)
+        .padding(0)
+        .backgroundColor(Colors.control)
+        .responseRegion(ButtonStyles.touchRegion(Tokens.controlBar))
+        .accessibilityText(tr('inbox_history_refresh'))
+        .bindTips(tr('inbox_history_refresh'))
+        .enabled(!this.refreshing)
+        .onClick(() => {
+          Haptics.tap();
+          void this.refreshList();
+        })
+        .id('notifications.center.refresh')
+      }
+
       Button({ type: ButtonType.Circle }) {
         SymbolGlyph(Symbols.gear)
           .fontSize('16vp')
@@ -305,7 +393,7 @@ export struct AssistantNotificationsPage {
       .bindTips(tr('notifications'))
       .onClick(() => {
         Haptics.tap();
-        this.onClose();
+        if (!this.embedded) this.onClose();
         this.onOpenSettings();
       })
       .id('notifications.center.settings')
@@ -335,6 +423,7 @@ export struct AssistantNotificationsPage {
             .backgroundColor(Colors.workingWash)
             .borderRadius(Tokens.radiusBadge)
             .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
         }
         if (entry.sourceLabel) {
           Text(entry.sourceLabel)
@@ -502,14 +591,41 @@ export struct AssistantNotificationsPage {
         .alignItems(HorizontalAlign.Start)
       }
 
-      // Action bar: Open Destination + Mark Handled / Reopen
-      if (entry.destination || entry.canAck) {
+      // Action bar: Open Destination + End Recording (if meeting reminder) + Mark Handled / Reopen
+      if (entry.destination || entry.canAck || this.isRecordingActiveForEntry(entry)) {
         Flex({
           wrap: FlexWrap.Wrap,
           alignItems: ItemAlign.Center,
           alignContent: FlexAlign.Center,
           space: { main: LengthMetrics.vp(Tokens.spaceS), cross: LengthMetrics.vp(Tokens.spaceXs) }
         }) {
+          if (this.isRecordingActiveForEntry(entry)) {
+            Button({ type: ButtonType.Capsule }) {
+              Row({ space: Tokens.spaceXs }) {
+                if (this.activeRecordings.isStopping(entry.recordingId!)) {
+                  LoadingProgress().width(14).height(14).color(Colors.danger)
+                }
+                Text(tr(this.activeRecordings.isStopping(entry.recordingId!) ? 'supervision_meeting_stopping' : 'supervision_meeting_stop'))
+                  .fontSize(Tokens.typeSize('label', this.env.isCompactSlab))
+                  .minFontScale(Tokens.typeMinScale('label'))
+                  .maxFontScale(Tokens.typeMaxScale('label'))
+                  .fontWeight(600)
+                  .fontColor(Colors.danger)
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+              }
+              .padding({ left: Tokens.spaceM, right: Tokens.spaceM, top: Tokens.spaceSm, bottom: Tokens.spaceSm })
+              .constraintSize({ minHeight: Tokens.controlBar })
+              .alignItems(VerticalAlign.Center)
+            }
+            .padding(0)
+            .backgroundColor(Colors.dangerWash)
+            .enabled(!this.activeRecordings.isStopping(entry.recordingId!))
+            .onClick(() => {
+              this.stopRecordingForEntry(entry);
+            })
+            .id('notifications.row.stop_recording.' + entry.id)
+          }
           if (entry.destination) {
             Button({ type: ButtonType.Capsule }) {
               Row({ space: Tokens.spaceXs }) {
@@ -520,6 +636,7 @@ export struct AssistantNotificationsPage {
                   .fontWeight(600)
                   .fontColor(Colors.link)
                   .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
                 SymbolGlyph(Symbols.expand)
                   .fontSize('12vp')
                   .fontColor([Colors.link])
@@ -550,6 +667,7 @@ export struct AssistantNotificationsPage {
                   .fontWeight(FontWeight.Medium)
                   .fontColor(entry.isHandled ? Colors.secondary : Colors.ink)
                   .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
               }
               .padding({ left: Tokens.spaceM, right: Tokens.spaceM, top: Tokens.spaceSm, bottom: Tokens.spaceSm })
               .constraintSize({ minHeight: Tokens.controlBar })
@@ -571,11 +689,11 @@ export struct AssistantNotificationsPage {
     }
     .width('100%')
     .padding(Tokens.spaceL)
-    .backgroundColor(this.pressedId === entry.id ? Colors.pressOverlay : Colors.sheetCard)
+    .backgroundColor(this.pressedId === entry.id ? Colors.pressOverlay : this.focusedEntryId === entry.id ? Colors.selection : Colors.sheetCard)
     .borderRadius(PhoneStyle.cardRadius)
     .border({
-      width: PhoneStyle.surfaceEdgeWidth(0.5),
-      color: this.cardRim(),
+      width: this.focusedEntryId === entry.id ? 1.5 : PhoneStyle.surfaceEdgeWidth(0.5),
+      color: this.focusedEntryId === entry.id ? Colors.link : this.cardRim(),
       radius: PhoneStyle.cardRadius
     })
     .shadow(PhoneStyle.cardElevation(this.env.dark))
@@ -680,20 +798,56 @@ export struct AssistantNotificationsPage {
 
   build() {
     Column({ space: 0 }) {
-      PersonaSheetHeader({
-        title: tr('notif_center_title'),
-        subtitle: this.store.unhandledCount > 0
-          ? tr('notif_center_count_unhandled').replace('{count}', String(this.store.unhandledCount))
-          : tr('notif_center_subtitle'),
-        closeIdentity: 'notifications.center.close',
-        trailingLabel: this.store.state !== 'unsupported' ? tr('refresh') : '',
-        trailingIdentity: 'notifications.center.refresh',
-        showDivider: true,
-        onClose: () => this.onClose(),
-        onTrailing: () => { void this.refreshList(); }
-      })
+      if (!this.embedded) {
+        PersonaSheetHeader({
+          title: tr('notif_center_title'),
+          subtitle: tr('inbox_history_subtitle'),
+          closeIdentity: 'notifications.center.close',
+          trailingLabel: this.store.state !== 'unsupported' ? tr('refresh') : '',
+          trailingIdentity: 'notifications.center.refresh',
+          showDivider: true,
+          onClose: () => this.onClose(),
+          onTrailing: () => { void this.refreshList(); }
+        })
+      }
 
       this.filterBar()
+
+      Row({ space: Tokens.spaceS }) {
+        Button({ type: ButtonType.Normal }) {
+          Row({ space: Tokens.spaceS }) {
+            SymbolGlyph(Symbols.calendar)
+              .fontSize('16vp')
+              .fontColor([Colors.link])
+            Text(tr('weekly_review_title'))
+              .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('secondary'))
+              .maxFontScale(Tokens.typeMaxScale('secondary'))
+              .fontWeight(FontWeight.Medium)
+              .fontColor(Colors.ink)
+              .layoutWeight(1)
+              .textAlign(TextAlign.Start)
+            SymbolGlyph(Symbols.expand)
+              .fontSize('14vp')
+              .fontColor([Colors.secondary])
+          }
+          .width('100%')
+          .padding({ left: Tokens.spaceM, right: Tokens.spaceM, top: Tokens.spaceS, bottom: Tokens.spaceS })
+        }
+        .buttonStyle(ButtonStyleMode.TEXTUAL)
+        .backgroundColor(Colors.surface)
+        .borderRadius(PhoneStyle.cardRadius)
+        .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: this.cardRim(), radius: PhoneStyle.cardRadius })
+        .constraintSize({ minHeight: Tokens.touch })
+        .width('100%')
+        .onClick(() => {
+          Haptics.tap();
+          this.onOpenWeeklyReview('');
+        })
+        .id('notifications.weekly_review')
+      }
+      .width('100%')
+      .padding({ left: Tokens.spaceL, right: Tokens.spaceL, bottom: Tokens.spaceS })
 
       if (this.store.errorMessage && this.filteredEntries().length > 0) {
         Flex({
@@ -735,7 +889,7 @@ export struct AssistantNotificationsPage {
         this.emptyStateView()
       } else {
         Refresh({ refreshing: $$this.refreshing }) {
-          List({ space: Tokens.spaceM }) {
+          List({ space: Tokens.spaceM, scroller: this.listScroller }) {
             ForEach(this.filteredEntries(), (entry: AssistantNotificationEntry) => {
               ListItem() {
                 this.notificationCard(entry)
@@ -760,7 +914,7 @@ export struct AssistantNotificationsPage {
     }
     .width('100%')
     .height('100%')
-    .backgroundColor(Colors.sheetBackground)
-    .id('notifications.center.sheet')
+    .backgroundColor(this.embedded ? Colors.grouped : Colors.sheetBackground)
+    .id(this.embedded ? 'inbox.history.panel' : 'notifications.center.sheet')
   }
 }

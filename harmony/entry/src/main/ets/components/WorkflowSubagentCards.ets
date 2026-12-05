@@ -190,10 +190,11 @@ export struct WorkflowCallCard {
 
   @Builder agentRow(agent: WorkflowAgent) {
     Button({ type: ButtonType.Normal }) {
-      Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center, space: { main: LengthMetrics.vp(Tokens.spaceS), cross: LengthMetrics.vp(Tokens.spaceXxs) } }) {
+      Row({ space: Tokens.spaceS }) {
         SymbolGlyph(this.agentStatusIcon(agent))
           .fontSize('13vp')
           .fontColor([this.agentStatusColor(agent)])
+          .flexShrink(0)
         Column({ space: 1 }) {
           Text(workflowAgentTitle(agent))
             .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
@@ -214,10 +215,11 @@ export struct WorkflowCallCard {
           }
         }.alignItems(HorizontalAlign.Start).layoutWeight(1)
         if (this.agentTargetSession(agent)) {
-          SymbolGlyph(Symbols.expand).fontSize('12vp').fontColor([Colors.link])
+          SymbolGlyph(Symbols.expand).fontSize('12vp').fontColor([Colors.link]).flexShrink(0)
         }
       }
       .width('100%')
+      .alignItems(VerticalAlign.Center)
       .constraintSize({ minHeight: Tokens.controlBar })
       .padding({ left: Tokens.spaceS, right: Tokens.spaceS, top: Tokens.spaceXs, bottom: Tokens.spaceXs })
     }
@@ -244,7 +246,7 @@ export struct WorkflowCallCard {
           .maxFontScale(Tokens.typeMaxScale('caption'))
           .fontWeight(FontWeight.Medium)
           .fontColor(block.current ? Colors.ink : Colors.secondary)
-          .layoutWeight(1)
+          .flexGrow(1)
         Text(String(block.done) + '/' + String(block.started))
           .fontSize(Tokens.typeSize('label', this.env.isCompactSlab))
           .minFontScale(Tokens.typeMinScale('label'))
@@ -287,18 +289,25 @@ export struct WorkflowCallCard {
       Button({ type: ButtonType.Normal }) {
         Column({ space: Tokens.spaceXs }) {
           Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center, space: { main: LengthMetrics.vp(Tokens.spaceS), cross: LengthMetrics.vp(Tokens.spaceXxs) } }) {
-            SymbolGlyph($r('sys.symbol.arrow_triangle_merge'))
-              .fontSize('15vp')
-              .fontColor([this.outcomeColor()])
-            Text(workflowTitle(this.run))
-              .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
-              .minFontScale(Tokens.typeMinScale('secondary'))
-              .maxFontScale(Tokens.typeMaxScale('secondary'))
-              .fontWeight(FontWeight.Medium)
-              .fontColor(Colors.ink)
-              .layoutWeight(1)
-              .maxLines(2)
-              .textOverflow({ overflow: TextOverflow.Ellipsis })
+            Row({ space: Tokens.spaceS }) {
+              SymbolGlyph($r('sys.symbol.arrow_triangle_merge'))
+                .fontSize('15vp')
+                .fontColor([this.outcomeColor()])
+                .flexShrink(0)
+              Text(workflowTitle(this.run))
+                .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('secondary'))
+                .maxFontScale(Tokens.typeMaxScale('secondary'))
+                .fontWeight(FontWeight.Medium)
+                .fontColor(Colors.ink)
+                .layoutWeight(1)
+                .maxLines(2)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+            }
+            .alignItems(VerticalAlign.Center)
+            .flexBasis(180)
+            .flexGrow(1)
+            .flexShrink(1)
             if (workflowCountsLabel(this.run)) {
               Text(workflowCountsLabel(this.run))
                 .fontSize(Tokens.typeSize('label', this.env.isCompactSlab))
@@ -433,41 +442,48 @@ export struct SubagentCard {
   build() {
     Button({ type: ButtonType.Normal }) {
       Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center, space: { main: LengthMetrics.vp(Tokens.spaceS), cross: LengthMetrics.vp(Tokens.spaceXs) } }) {
-        SymbolGlyph(this.subagent.running ? $r('sys.symbol.clock') : $r('sys.symbol.checkmark_circle_fill'))
-          .fontSize('16vp')
-          .fontColor([this.subagent.running ? Colors.working : Colors.positive])
-        Column({ space: 2 }) {
-          Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center, space: { main: LengthMetrics.vp(Tokens.spaceXs), cross: LengthMetrics.vp(Tokens.spaceXxs) } }) {
-            Text(this.titleText())
-              .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
-              .minFontScale(Tokens.typeMinScale('secondary'))
-              .maxFontScale(Tokens.typeMaxScale('secondary'))
-              .fontWeight(FontWeight.Medium)
-              .fontColor(Colors.ink)
-              .maxLines(2)
-              .textOverflow({ overflow: TextOverflow.Ellipsis })
-            if (this.subagent.type) {
-              Text(this.subagent.type)
-                .fontSize(Tokens.typeSize('label', this.env.isCompactSlab))
-                .minFontScale(Tokens.typeMinScale('label'))
-                .maxFontScale(Tokens.typeMaxScale('label'))
+        Row({ space: Tokens.spaceS }) {
+          SymbolGlyph(this.subagent.running ? $r('sys.symbol.clock') : $r('sys.symbol.checkmark_circle_fill'))
+            .fontSize('16vp')
+            .fontColor([this.subagent.running ? Colors.working : Colors.positive])
+            .flexShrink(0)
+          Column({ space: 2 }) {
+            Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center, space: { main: LengthMetrics.vp(Tokens.spaceXs), cross: LengthMetrics.vp(Tokens.spaceXxs) } }) {
+              Text(this.titleText())
+                .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('secondary'))
+                .maxFontScale(Tokens.typeMaxScale('secondary'))
+                .fontWeight(FontWeight.Medium)
+                .fontColor(Colors.ink)
+                .maxLines(2)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+              if (this.subagent.type) {
+                Text(this.subagent.type)
+                  .fontSize(Tokens.typeSize('label', this.env.isCompactSlab))
+                  .minFontScale(Tokens.typeMinScale('label'))
+                  .maxFontScale(Tokens.typeMaxScale('label'))
+                  .fontColor(Colors.secondary)
+                  .padding({ left: Tokens.spaceXs, right: Tokens.spaceXs, top: 2, bottom: 2 })
+                  .backgroundColor(Colors.control)
+                  .borderRadius(Tokens.radiusCapsule)
+              }
+            }.width('100%')
+            if (this.subtitleText()) {
+              Text(this.subtitleText())
+                .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('caption'))
+                .maxFontScale(Tokens.typeMaxScale('caption'))
                 .fontColor(Colors.secondary)
-                .padding({ left: Tokens.spaceXs, right: Tokens.spaceXs, top: 2, bottom: 2 })
-                .backgroundColor(Colors.control)
-                .borderRadius(Tokens.radiusCapsule)
+                .maxLines(2)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+                .width('100%')
             }
-          }.width('100%')
-          if (this.subtitleText()) {
-            Text(this.subtitleText())
-              .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
-              .minFontScale(Tokens.typeMinScale('caption'))
-              .maxFontScale(Tokens.typeMaxScale('caption'))
-              .fontColor(Colors.secondary)
-              .maxLines(2)
-              .textOverflow({ overflow: TextOverflow.Ellipsis })
-              .width('100%')
-          }
-        }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+          }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+        }
+        .alignItems(VerticalAlign.Center)
+        .flexBasis(180)
+        .flexGrow(1)
+        .flexShrink(1)
         Row({ space: Tokens.spaceXxs }) {
           Text(tr('subagent_view_transcript'))
             .fontSize(Tokens.typeSize('label', this.env.isCompactSlab))

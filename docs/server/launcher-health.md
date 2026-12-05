@@ -314,6 +314,14 @@ multiplier stays four for every computer: memory is the swap line's job, and a l
 also hold back CPU-light Agents on a small computer that has room. A computer that needs a tighter load line sets
 `machines.<id>.load_per_core`.
 
+The health line (#20496) refuses a computer whose latest sample carries a machine problem that would make every start
+fail there ([machines.md](machines.md) "Health problems"): the user's processes or the node's open files at their limit,
+or a full disk holding Persona's data or the home directory. The reason names the numbers ("The computer's processes are
+at their limit (2666 of 2666)"). Warnings, a full temporary disk, a full disk holding only another Agent's directory, a
+kind this manager does not know and an older node's sample (no problems) never refuse; the node itself still checks the
+start's own directory and refuses `session.start` with `machine_unhealthy`. The line has no setting: switching the gate
+off removes it with the others.
+
 `persona_settings` changes `assistant.admission` behind an approval card. The card lists each line that changes, one per
 row, with the old value and the new one in words: what the number bounds, on which computer, direction, project or
 launcher group, and memory in binary units. A value the setting does not carry is shown as the line it falls back to,
@@ -352,6 +360,18 @@ rechecks flexible alternatives through ordinary placement. After two consecutive
 a pinned task with a healthy recommended computer, the task's supervisor receives one notice for that wait with the
 reason and recommendation. The queue keeps retrying. After 10 refusals or 30 minutes the start fails with the last
 reason. A refused `agent_start` tool call is answered immediately.
+
+A start that a runtime refuses because it has no room right now waits in the same queue (#23413,
+`server/internal/assistant/runtime_busy_queue.go`). These are the Antigravity companion's `agy_pool_full` (its shared
+worker pool is at `PERSONA_AGY_SHARED_MAX`), `agy_upgrading` and `agy_cold_start_timeout`, and any other coded
+`session.start` refusal whose data says both `"delivered": "none"` and `"retryable": true` (a cancelled start is not
+one). Nothing ran on the computer, so a later start cannot open a second Agent. The task stays open, its card reads
+as waiting with the reason, its supervisor is not woken and the stuck watch treats it as starting. The queue loop starts
+it again on the next minute sweep until it starts. The admission queue's 10 attempts and 30 minutes do not apply: the
+wait is bounded by `runtime_busy_max_wait_minutes` in `assistant.admission` (one hour by default, a positive number of
+minutes, changed through the same approval card), counted from the first busy refusal. Only past that bound does the
+start fail, with the ordinary receipt, supervisor signal and escalation. A non-retryable refusal such as
+`agy_incompatible` still fails at once.
 
 **Launcher groups** (#9674) cap tasks across launchers that draw on one shared resource, such as one subscription account pool behind several
 Claude Code compatible launchers, while other launchers stay free. Off by default: without `launcher_groups` no launcher line applies. Each

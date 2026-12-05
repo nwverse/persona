@@ -1,54 +1,121 @@
 package assistant
 
 import (
+	"context"
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/prompts"
-	"github.com/nwverse/persona/server/internal/textfmt"
+	"github.com/nwverse/persona/sdk/go/wire"
+	"github.com/nwverse/persona/server/internal/ai"
+	"github.com/nwverse/persona/server/internal/assistant/ownerwords"
+	"github.com/nwverse/persona/server/internal/assistant/ownerwords/progress"
+	"github.com/nwverse/persona/server/internal/assistant/ownerwords/source"
+	"github.com/nwverse/persona/server/internal/assistant/ownerwords/utterance/utteranceadapt"
+	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/modapi"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// What the owner sent their Agents from their own app (#22076). The weekly review reads it as the owner's words
-// (modules_weekly_review_digest.go OwnerAgentWords), so only their own app's send counts: the Agent-message route is
-// open to every full device and cannot prove who wrote what it delivers (#22055), and Persona's own sends to an Agent
-// carry their source instead.
-//
-// The hub tells the manager before the message is delivered (session.user_spoke), so there is no transcript line to
-// point at yet. The node's link from a send to the line it became lives a day at most and only while that computer is
-// connected, and a review reads a whole week, so an event that only pointed at the line would read as empty most of
-// the time. The event therefore keeps the words, clipped, in session_work_events beside the Agents' own turn lines and
-// under the same 30-day pruning (db.PruneSessionWork).
+// ownerWords is the queue of the owner's words (ownerwords) with this service as its host; it holds no state.
+func (s *Service) ownerWords() ownerwords.Words { return ownerwords.New(s) }
 
-// ownerAgentInputEvent is the kind of the work event that records one such message.
-const ownerAgentInputEvent = "owner_input"
-
-// noteOwnerAgentInput records a message the owner sent an Agent from their own app, for the weekly review. Anything
-// else that reaches an Agent (another Agent through the Agent-message route, Persona's own notices and relays, an
-// extension) is not the owner's words and is not recorded.
-func (s *Service) noteOwnerAgentInput(ref SessionRef, text, source string, at time.Time) {
-	if source != assistantwire.OwnerInputApp {
+// noteOwnerAgentInput records an owner message that AgentInput says to keep, and queues its words and known session
+// metadata in a counted background write outside health-space sessions.
+func (s *Service) noteOwnerAgentInput(ref SessionRef, text, inputSource, clientMsgID string, at time.Time) {
+	detail, at, ok := ownerwords.AgentInput(text, inputSource, clientMsgID, at)
+	if !ok || ref.MachineID == "" || ref.SessionID == "" {
 		return
 	}
-	text = strings.TrimSpace(text)
-	// A command and a message carrying someone else's provenance are not the owner's words here either, the way the
-	// chat search index leaves them out of what the owner wrote to Persona (chatsearch.IndexText, #22046).
-	if text == "" || strings.HasPrefix(text, "/") || prompts.DeliveredSource(text) != nil || prompts.ParseInjected(text) != nil {
-		return
+	s.workEventAt(ref.MachineID, ref.SessionID, source.OwnerInputEvent, at, detail)
+	if c, ok := s.nodeSession(ref.MachineID, ref.SessionID); !ok || runSpace(c) != SpaceHealth {
+		send := utteranceadapt.Record{At: at, Machine: ref.MachineID, Session: ref.SessionID, Text: strings.TrimSpace(text), TabTitle: c.RenamableTabName(), Directory: c.Cwd, ConversationTitle: ownTitle(c)}
+		s.startEventWrite(func() { s.ownerWords().AgentSend(context.Background(), send, clientMsgID) })
 	}
-	if ref.MachineID == "" || ref.SessionID == "" {
-		return
-	}
-	detail := map[string]any{"text": textfmt.Clip(text, weeklyReviewWordsMax)}
-	if at.IsZero() {
-		s.workEvent(ref.MachineID, ref.SessionID, ownerAgentInputEvent, detail)
-		return
-	}
-	s.workEventAt(ref.MachineID, ref.SessionID, ownerAgentInputEvent, at.UTC(), detail)
 }
 
-// ownerAgentInputText is the owner's words an event of ownerAgentInputEvent holds; "" for anything else.
-func ownerAgentInputText(detail map[string]any) string {
-	text, _ := detail["text"].(string)
-	return strings.TrimSpace(text)
+// ownerWordsHost is source.Host and triage.Host: the Service's platform.Base and what only the assistant answers.
+type ownerWordsHost struct{ *Service }
+
+func (h ownerWordsHost) Canonical(id string) string             { return h.canonical(id) }
+func (h ownerWordsHost) PurposeModel(id string) *ai.Client      { return h.purposeModel(id) }
+func (h ownerWordsHost) TasksKernelOn(ctx context.Context) bool { return h.tasksKernelEnabled(ctx) }
+func (h ownerWordsHost) TriageSetting(ctx context.Context) []byte {
+	return moduleStored(h.settings(ctx), modapi.OwnerWordsTriageEnabledKey)
+}
+
+// CreateTask is task_create's create path, with the triage's id for the task.
+func (h ownerWordsHost) CreateTask(ctx context.Context, id, title, notes, project string) error {
+	row := h.newTaskTodoRow(ctx, id, title, notes, "", "", project, "", "", "")
+	row.ItemType = db.ItemTypeTask
+	_, err := h.insertTodo(ctx, row)
+	return err
+}
+
+func (h ownerWordsHost) PersonaConversations(ctx context.Context, since time.Time) []proto.Session {
+	list, main := h.conversations(ctx, true, "")
+	out := list[:0]
+	for _, c := range list {
+		if (c.UpdatedAt.IsZero() || !c.UpdatedAt.Before(since)) && runSpace(c) != SpaceHealth {
+			c.Title = conversationName(c, main)
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+func (h ownerWordsHost) AgentSessions(machine string, since time.Time) []proto.Session {
+	fm, known := h.fleetMachine(machine) // not under the devices' lock, where the filter runs
+	rows, _ := h.nodeSessionsWhere(machine, func(c *proto.Session) bool {
+		return !assistantRow(*c, fm, known) && !c.IsSubagent && !c.LogicalPlaceholder && !c.IsDeleted() &&
+			(c.UpdatedAt.IsZero() || !c.UpdatedAt.Before(since)) && runSpace(*c) != SpaceHealth
+	})
+	return rows
+}
+
+// OwnersOwn: a call from one of the owner's own conversations: not a guest, none that writes to other people, never
+// the hub's own run (which names no conversation).
+func (h ownerWordsHost) OwnersOwn(ctx context.Context) bool {
+	c, _ := ctx.Value(toolCallerKey{}).(toolCaller)
+	_, guest, err := h.guestOf(ctx, c.machine, c.conversation)
+	return c.conversation != "" && !isOutwardReader(ctx) && err == nil && !guest
+}
+
+// The progress conversation's host (ownerwords/progress): the main chat, a run's conversation and its card there.
+func (h ownerWordsHost) MainConversation(ctx context.Context) (string, string) {
+	return h.settings(ctx).mainRouteMachine(), h.settings(ctx).Main
+}
+func (h ownerWordsHost) AwaySetting(ctx context.Context) []byte {
+	return moduleStored(h.settings(ctx), modapi.OwnerWordsProgressAwayKey)
+}
+func (h ownerWordsHost) ArchiveConversation(ctx context.Context, machine, id string) (bool, error) {
+	return h.setArchived(ctx, machine, id, true, titleByAssistant)
+}
+func (h ownerWordsHost) DrawCard(ctx context.Context, conversation, id string, v wire.View) error {
+	return h.rewriteView(ctx, conversation, id, func(old *wire.View) bool { *old = v; return true })
+}
+
+func (h ownerWordsHost) StartConversation(ctx context.Context, text string, src *proto.MessageSource, title string) (string, string, error) {
+	c, err := h.startConversation(ctx, startParams{Text: text, Purpose: progress.Purpose, Origin: OriginTask, Source: src})
+	if err == nil {
+		h.titleSet(c.MachineID, c.SessionID, title, titleByAssistant)
+	}
+	return c.MachineID, c.SessionID, err
+}
+
+func (h ownerWordsHost) ShowCard(ctx context.Context, machine, conversation, id string, v wire.View) error {
+	st, err := h.viewsStore()
+	if err == nil {
+		_, err = h.showView(ctx, st, machine, conversation, id, &v)
+	}
+	return err
+}
+
+func (h ownerWordsHost) CloseTask(ctx context.Context, id string) error {
+	_, err := h.editTodoWithCloseActivity(ctx, id, db.TodoEdit{Done: new(true)}, false)
+	return err
+}
+
+// assistantRow: c is an assistant conversation, by its flag or fm's directory (the devices' rows do not mark them).
+func assistantRow(c proto.Session, fm fleetMachine, known bool) bool {
+	return c.Assistant || known && fm.isAssistant(c)
 }

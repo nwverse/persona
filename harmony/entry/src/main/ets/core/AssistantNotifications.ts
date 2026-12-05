@@ -10,6 +10,7 @@ import type {
   PushInterceptRecord
 } from './PushIntercepts';
 import { resolvePushInterceptDestination } from './PushIntercepts';
+import { extractRecordingIdFromRelatedKey } from './SupervisionFleet';
 
 export type HeldPushRecord = PushInterceptRecord;
 
@@ -33,6 +34,8 @@ export interface NotificationRecord {
   readonly task_title?: string;
   readonly run_id?: string;
   readonly run_status?: string;
+  readonly recording_id?: string;
+  readonly related_key?: string;
   readonly space?: string;
   readonly held?: boolean;
   readonly held_reason?: string;
@@ -87,6 +90,7 @@ export interface AssistantNotificationEntry {
   readonly deliveryBadge?: NotificationDeliveryBadge;
   readonly fallbackBadge?: NotificationFallbackBadge;
   readonly destination: AssistantNotificationDestination | null;
+  readonly recordingId?: string;
 }
 
 export interface MergeNotificationsInput {
@@ -205,6 +209,8 @@ export function parseNotificationRecord(raw: Object | undefined | null): Notific
     task_title: str(rec, 'task_title'),
     run_id: str(rec, 'run_id'),
     run_status: str(rec, 'run_status'),
+    recording_id: str(rec, 'recording_id'),
+    related_key: str(rec, 'related_key'),
     space: str(rec, 'space'),
     held: boolOpt(rec, 'held'),
     held_reason: str(rec, 'held_reason'),
@@ -268,7 +274,7 @@ export function resolveFallbackBadge(record: NotificationRecord): NotificationFa
   if (status === 'not_configured') {
     return { tone: 'neutral', channel, labelKey: 'notif_fallback_not_configured', detail };
   }
-  return channel ? { tone: 'neutral', channel, labelKey: 'notif_fallback_generic', detail } : undefined;
+  return (channel || status) ? { tone: 'neutral', channel, labelKey: 'notif_fallback_generic', detail } : undefined;
 }
 
 export function resolveNotificationDestination(
@@ -406,7 +412,8 @@ export function notificationsEntriesFromRecords(
       heldReasonKey: heldReasonExplanationKey(rec.held, rec.held_reason),
       deliveryBadge: resolveDeliveryBadge(rec),
       fallbackBadge: resolveFallbackBadge(rec),
-      destination: resolveNotificationDestination(rec, defaultMachineId)
+      destination: resolveNotificationDestination(rec, defaultMachineId),
+      recordingId: trimmed(rec.recording_id).toLowerCase() || extractRecordingIdFromRelatedKey(rec.related_key) || undefined
     });
   }
   return sortNotificationEntries(out);
@@ -512,7 +519,8 @@ export function mergeNotificationsAndIntercepts(input: MergeNotificationsInput):
       isRoutine: false,
       runStatus: '',
       heldReasonKey: heldReasonExplanationKey(true, rec.reason),
-      destination: toNotificationDestination(resolvePushInterceptDestination(rec, knownTodoIds))
+      destination: toNotificationDestination(resolvePushInterceptDestination(rec, knownTodoIds)),
+      recordingId: extractRecordingIdFromRelatedKey(rec.related_key) || undefined
     });
   }
 
@@ -523,17 +531,11 @@ export function filterNotifications(
   entries: readonly AssistantNotificationEntry[],
   filter: AssistantNotificationsFilter
 ): AssistantNotificationEntry[] {
-  if (filter === 'unhandled') return entries.filter((item: AssistantNotificationEntry) => !item.isHandled);
+  if (filter === 'unhandled') {
+    return entries.filter((item: AssistantNotificationEntry) => !item.isHandled && !item.intercept && item.canAck);
+  }
   if (filter === 'handled') return entries.filter((item: AssistantNotificationEntry) => item.isHandled);
   return entries.slice();
-}
-
-export function countUnhandledNotifications(entries: readonly AssistantNotificationEntry[]): number {
-  let count = 0;
-  for (const entry of entries) {
-    if (!entry.isHandled) count++;
-  }
-  return count;
 }
 
 export function assistantNotificationConcernsManager(
