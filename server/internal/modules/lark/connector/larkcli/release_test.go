@@ -68,6 +68,32 @@ func TestReleaseCardVerification(t *testing.T) {
 		})
 	}
 }
+
+// TestReleaseCardRepeatedDetailLinks mirrors the real card shape: the same release appears in several buttons
+// with different query parameters, while unrelated links (for example an environment ticket) use another path.
+// Identical entities are not ambiguity, and unrelated paths are ignored rather than making the card ambiguous.
+func TestReleaseCardRepeatedDetailLinks(t *testing.T) {
+	rule := exampleReleaseRule()
+	rule.Query = map[string]string{"is_from_lark_aggregate": "true"}
+	m := exampleReleaseMessage()
+	text := messageText(m) + `
+[Pipeline](https://releases.example.com/workspaces/example/releases/0009007199254740993?is_from_lark_aggregate=true&pipelineId=1)
+[Pipeline](https://releases.example.com/workspaces/example/releases/0009007199254740993?is_from_lark_aggregate=true&stage=2)
+[Environment](https://releases.example.com/environments/tickets/3)
+`
+	m.Content, _ = json.Marshal(text)
+	e := releaseFromMessage(m, []ReleaseCardRule{rule})
+	if e == nil || e.ID != "0009007199254740993" || e.Scope != "example" {
+		t.Fatal("repeated links to one verified release were not normalized")
+	}
+	// A second release on the same configured path is still ambiguous.
+	ambiguous := text + " [Other](https://releases.example.com/workspaces/example/releases/4?is_from_lark_aggregate=true)"
+	m.Content, _ = json.Marshal(ambiguous)
+	if e := releaseFromMessage(m, []ReleaseCardRule{rule}); e != nil {
+		t.Fatal("two releases on one card accepted")
+	}
+}
+
 func TestReleaseGroupingEditsAndOptions(t *testing.T) {
 	c := &Connector{}
 	raw, _ := json.Marshal(InboxOptions{ReleaseCardRules: []ReleaseCardRule{exampleReleaseRule()}})
