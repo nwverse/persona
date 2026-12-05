@@ -51,8 +51,7 @@ export function settingsV2LabsSource(manager: string): ConfigurationSource {
       const enabled = update.reset?.includes(field) ? false : update.changes?.[field] === true;
       try {
         const profile = await api<Profile>("/assistant", { method: "PUT", headers, signal, json: { [field]: enabled } });
-        // The first preview-capable hubs can acknowledge an off write by omitting the field (#23334).
-        if (profile.manager !== manager || (profile.settings_v2 ?? false) !== enabled) {
+        if (profile.manager !== manager || profile.settings_v2 !== enabled) {
           throw new ConfigurationError("configuration_unavailable");
         }
         if (sameManager(manager, shownManager())) {
