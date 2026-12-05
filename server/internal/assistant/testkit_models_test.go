@@ -35,10 +35,9 @@ import (
 // LatestModelRouting answers a to-do's latest active model_routing row from the rows written so far, as the database
 // does (candidate_keep.go taskKeep).
 func (m *memStore) LatestModelRouting(_ context.Context, todo string) (*db.ModelRoutingRow, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	for i := len(m.routing) - 1; i >= 0; i-- {
-		if r := m.routing[i]; r.Active && r.TodoID == todo {
+	routing := m.ModelRoutings()
+	for i := len(routing) - 1; i >= 0; i-- {
+		if r := routing[i]; r.Active && r.TodoID == todo {
 			return &r, nil
 		}
 	}
@@ -417,9 +416,7 @@ func profileNodeStarts(f *fakeHub) []DeviceCall {
 }
 
 func profileStoreSnapshot(st *memStore) (map[string][]byte, int) {
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	return maps.Clone(st.vals), st.puts
+	return maps.Clone(st.RawPrefix("")), st.Puts()
 }
 
 func requireProfileStoreUnchanged(t *testing.T, st *memStore, values map[string][]byte, puts int) {
