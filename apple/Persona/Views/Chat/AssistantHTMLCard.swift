@@ -224,6 +224,7 @@ struct AssistantHTMLCard: View {
     }
 
     var body: some View {
+        let isSeamlessFlush = seamless && executing && density != .textOnly && !(density == .compact && !compactExpanded)
         Group {
             if density == .textOnly {
                 textOnlyView
@@ -236,7 +237,7 @@ struct AssistantHTMLCard: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .card(padding: seamless && executing && density != .textOnly && !(density == .compact && !compactExpanded) ? Theme.Space.flush : Theme.Space.m)
+        .modifier(HTMLCardSurface(seamless: seamless, padding: isSeamlessFlush ? Theme.Space.flush : (seamless ? EditorialV35.cardPadding : Theme.Space.m)))
         .onScrollVisibilityChange(threshold: Theme.Visibility.richCardThreshold) { onScreen = $0 }
         // Scrolling away, inactive tabs and background scenes release the WebView even in retained shells.
         .onChange(of: eligible) { _, eligible in
@@ -304,9 +305,8 @@ struct AssistantHTMLCard: View {
         }
     }
 
-    /// Seamless / Flat / Compact de-noised container (`intelligent_ui_v1`): removes the full-width header divider &
-    /// permanent subtitle row, keeping only a quiet floating micro-controls bar at the bottom-trailing edge so it
-    /// never overlaps rendered HTML content.
+    /// v3.5 Borderless Seamless Flat container (`intelligent_ui_v1`): zero outer stroke, 20pt radius, and quiet
+    /// borderless bottom micro-controls so rendered HTML content never overlaps chrome.
     private var seamlessBody: some View {
         Group {
             if executing {
@@ -314,11 +314,11 @@ struct AssistantHTMLCard: View {
                     sandboxWebView(presentation: .inline)
                         .frame(height: effectiveInlineHeight)
                         .animation(reduceMotion ? nil : Theme.Motion.layout, value: effectiveInlineHeight)
-                        .clipShape(.rect(cornerRadius: Theme.Radius.card, style: .continuous))
+                        .clipShape(.rect(cornerRadius: EditorialV35.cardRadius, style: .continuous))
                         .accessibilityIdentifier("html-card-page")
                     seamlessControlsOverlay
-                        .padding(.horizontal, Theme.Space.m)
-                        .padding(.bottom, Theme.Space.s)
+                        .padding(.horizontal, EditorialV35.cardPadding)
+                        .padding(.bottom, Theme.Space.m)
                         .padding(.top, Theme.Space.xs)
                 }
                 .accessibilityElement(children: .contain)
@@ -326,7 +326,11 @@ struct AssistantHTMLCard: View {
             } else {
                 VStack(alignment: .leading, spacing: Theme.Space.s) {
                     if let title, !title.isEmpty {
-                        Text(title).font(Theme.Font.heading).lineLimit(2).accessibilityAddTraits(.isHeader)
+                        Text(title)
+                            .font(EditorialV35.cardTitleFont)
+                            .foregroundStyle(EditorialV35.ink)
+                            .lineLimit(2)
+                            .accessibilityAddTraits(.isHeader)
                     }
                     idle
                 }
@@ -335,23 +339,32 @@ struct AssistantHTMLCard: View {
     }
 
     private var seamlessControlsOverlay: some View {
-        HStack(spacing: Theme.Space.xs) {
+        HStack(spacing: Theme.Space.s) {
             Text("Drawn by assistant")
                 .font(Theme.Font.label)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(EditorialV35.ink3)
                 .lineLimit(1)
             Spacer(minLength: Theme.Space.s)
             Button { fullscreenPresented = true } label: {
                 ThemedIcon(Theme.Icon.expandMessage)
                     .font(Theme.Font.labelStrong)
+                    .foregroundStyle(EditorialV35.ink2)
+                    .frame(width: EditorialV35.microButtonSize, height: EditorialV35.microButtonSize)
+                    .background(EditorialV35.inset, in: .circle)
             }
-            .themedButton()
+            .buttonStyle(.plain)
             .accessibilityLabel(String(localized: "Expand"))
             .accessibilityIdentifier("html-card-expand")
-            Button("Stop [Assistant H T M L Card ca4d97]", systemImage: Theme.Icon.interrupt) { stop() }
-                .labelStyle(.iconOnly)
-                .themedButton()
-                .accessibilityIdentifier("html-card-stop")
+            Button { stop() } label: {
+                ThemedIcon(Theme.Icon.interrupt)
+                    .font(Theme.Font.labelStrong)
+                    .foregroundStyle(EditorialV35.ink2)
+                    .frame(width: EditorialV35.microButtonSize, height: EditorialV35.microButtonSize)
+                    .background(EditorialV35.inset, in: .circle)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(String(localized: "Stop [Assistant H T M L Card ca4d97]"))
+            .accessibilityIdentifier("html-card-stop")
         }
     }
 
@@ -369,24 +382,48 @@ struct AssistantHTMLCard: View {
 
     private var compactCollapsedView: some View {
         VStack(alignment: .leading, spacing: Theme.Space.s) {
-            HStack(spacing: Theme.Space.s) {
-                VStack(alignment: .leading, spacing: Theme.Space.xxs) {
+            HStack(spacing: Theme.Space.m) {
+                VStack(alignment: .leading, spacing: Theme.Space.xs) {
                     if let title, !title.isEmpty {
-                        Text(title).font(Theme.Font.heading).lineLimit(1).accessibilityAddTraits(.isHeader)
+                        Text(title)
+                            .font(seamless ? EditorialV35.cardTitleFont : Theme.Font.heading)
+                            .foregroundStyle(seamless ? EditorialV35.ink : Color.primary)
+                            .lineLimit(1)
+                            .accessibilityAddTraits(.isHeader)
                     }
                     if let fallback, !fallback.isEmpty {
-                        Text(fallback).font(Theme.Font.secondary).foregroundStyle(.secondary).lineLimit(2)
+                        Text(fallback)
+                            .font(Theme.Font.secondary)
+                            .foregroundStyle(seamless ? EditorialV35.ink2 : Color.secondary)
+                            .lineLimit(2)
                     }
                 }
                 Spacer(minLength: Theme.Space.s)
-                Button {
-                    compactExpanded = true
-                    if displayMode.iosPresentationMode == .fullscreen { fullscreenPresented = true }
-                } label: {
-                    Label(String(localized: "Expand"), systemImage: Theme.Icon.expandMessage).lineLimit(1)
+                if seamless {
+                    Button {
+                        compactExpanded = true
+                        if displayMode.iosPresentationMode == .fullscreen { fullscreenPresented = true }
+                    } label: {
+                        Label(String(localized: "Expand"), systemImage: Theme.Icon.expandMessage)
+                            .font(Theme.Font.captionStrong)
+                            .foregroundStyle(EditorialV35.inkInverse)
+                            .lineLimit(1)
+                            .padding(.horizontal, EditorialV35.ctaPadH)
+                            .padding(.vertical, EditorialV35.pillPadV)
+                            .background(EditorialV35.ink, in: .capsule)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("html-card-compact-expand")
+                } else {
+                    Button {
+                        compactExpanded = true
+                        if displayMode.iosPresentationMode == .fullscreen { fullscreenPresented = true }
+                    } label: {
+                        Label(String(localized: "Expand"), systemImage: Theme.Icon.expandMessage).lineLimit(1)
+                    }
+                    .themedButton()
+                    .accessibilityIdentifier("html-card-compact-expand")
                 }
-                .themedButton()
-                .accessibilityIdentifier("html-card-compact-expand")
             }
         }
     }
@@ -492,6 +529,19 @@ struct AssistantHTMLCard: View {
             actions.complete(r, success: true)
         case .reply(let text):
             actions.complete(r, success: await onReply(text))
+        }
+    }
+}
+
+private struct HTMLCardSurface: ViewModifier {
+    var seamless: Bool
+    var padding: CGFloat
+
+    func body(content: Content) -> some View {
+        if seamless {
+            content.editorialCard(padding: padding)
+        } else {
+            content.card(padding: padding)
         }
     }
 }
@@ -1041,12 +1091,14 @@ private struct HTMLCardSample: ViewModifier {
     @State private var shown = UserDefaults.standard.bool(forKey: "showSampleHTMLCard")
         || UserDefaults.standard.string(forKey: "showSampleHTMLCard") == "open"
         || UserDefaults.standard.string(forKey: "showSampleHTMLCard") == "v14"
+        || UserDefaults.standard.string(forKey: "showSampleHTMLCard") == "v14-matrix"
         || UserDefaults.standard.string(forKey: "showSampleHTMLCard") == "seamless"
     @State private var replied: String?
     @State private var opened: URL?
     private let mode = UserDefaults.standard.string(forKey: "showSampleHTMLCard") ?? ""
     private var showingLinks: Bool { mode == "open" }
     private var showingV14Demo: Bool { mode == "v14" }
+    private var showingV14MatrixDemo: Bool { mode == "v14-matrix" }
     private var showingSeamlessDemo: Bool { mode == "seamless" }
 
     // i18n-ignore
@@ -1080,27 +1132,65 @@ private struct HTMLCardSample: ViewModifier {
         <!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1">
         <style>
           *{box-sizing:border-box}
-          body{padding:14px;background:var(--p-surface);color:var(--p-ink);font-family:var(--p-font-sans)}
-          .hdr{display:flex;align-items:center;justify-content:space-between;margin-bottom:10px}
-          .title{font-size:15px;font-weight:600}
-          .pill{font-size:11px;padding:3px 8px;border-radius:999px;background:var(--p-accent-tint);color:var(--p-accent);font-weight:600}
-          .grid{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-bottom:10px}
-          .box{background:var(--p-inset);border:1px solid var(--p-border);border-radius:var(--p-radius-control);padding:8px 10px}
-          .k{font-size:11px;color:var(--p-ink-2)}
-          .v{font-size:15px;font-weight:700;margin-top:2px;font-variant-numeric:tabular-nums}
-          .bar-wrap{height:8px;border-radius:999px;background:var(--p-inset);overflow:hidden;display:flex;gap:2px}
-          .seg1{width:76%;background:var(--p-accent)}
-          .seg2{width:24%;background:var(--p-orange)}
-          .note{margin-top:8px;font-size:12px;color:var(--p-ink-2)}
+          body{margin:0;padding:20px 20px 14px;background:var(--p-surface);color:var(--p-ink);font-family:var(--p-font-sans);font-variant-numeric:tabular-nums;-webkit-font-smoothing:antialiased}
+          .hdr{display:flex;align-items:baseline;justify-content:space-between;gap:12px;margin-bottom:18px}
+          .title{font-size:17px;font-weight:600;letter-spacing:-0.02em;color:var(--p-ink)}
+          .meta{font-family:var(--p-font-mono);font-size:11px;font-weight:500;color:var(--p-ink-3);white-space:nowrap}
+          .metrics{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px 18px;margin-bottom:20px}
+          .m-label{font-size:12px;font-weight:500;color:var(--p-ink-3);line-height:1.3}
+          .m-val-row{display:flex;align-items:baseline;gap:4px;margin-top:4px;white-space:nowrap}
+          .m-num{font-size:22px;font-weight:600;letter-spacing:-0.025em;color:var(--p-ink);line-height:1.15}
+          .m-unit{font-size:12px;font-weight:500;color:var(--p-ink-3)}
+          .m-sub{display:flex;align-items:center;gap:6px;margin-top:5px;font-size:12px;color:var(--p-ink-2)}
+          .dot{width:5.5px;height:5.5px;border-radius:999px;flex-shrink:0}
+          .dot-sage{background:var(--p-green)}
+          .dot-iris{background:var(--p-ai)}
+          .dot-slate{background:var(--p-accent)}
+          .dot-ochre{background:var(--p-orange)}
+          .section-label{font-size:12px;font-weight:500;color:var(--p-ink-3);margin-bottom:10px}
+          .bar-wrap{height:7px;border-radius:999px;background:var(--p-inset);overflow:hidden;display:flex;gap:2px}
+          .seg1{width:77.4%;background:var(--p-accent);border-radius:3px}
+          .seg2{width:22.6%;background:var(--p-orange);border-radius:3px}
+          .legend{display:flex;flex-wrap:wrap;gap:14px;margin-top:10px;font-size:12px;color:var(--p-ink-2)}
+          .leg-item{display:inline-flex;align-items:center;gap:6px;white-space:nowrap}
+          .leg-val{font-family:var(--p-font-mono);font-weight:600;color:var(--p-ink)}
+          .foot{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-top:18px}
+          .note{font-size:12px;color:var(--p-ink-3);line-height:1.35}
+          .cta{border:none;border-radius:999px;padding:8px 15px;font:600 12.5px/1.2 var(--p-font-sans);background:var(--p-ink);color:var(--p-accent-ink);white-space:nowrap;cursor:pointer}
         </style></head><body>
-        <div class="hdr"><span class="title">Seamless Tier-1 HTML Sandbox</span><span class="pill">host v1.1 · --p-*</span></div>
-        <div class="grid">
-          <div class="box"><div class="k">Theme Vars</div><div class="v" id="vc">25</div></div>
-          <div class="box"><div class="k">Isolation</div><div class="v" style="color:var(--p-green)">0 Leaks</div></div>
-          <div class="box"><div class="k">Bridge</div><div class="v" style="color:var(--p-ai)">SEP-1865</div></div>
+        <div class="hdr"><span class="title">Seamless Tier-1 Sandbox</span><span class="meta">SEP-1865 · v1.1</span></div>
+        <div class="metrics">
+          <div>
+            <div class="m-label">Semantic Tokens</div>
+            <div class="m-val-row"><span class="m-num">25</span><span class="m-unit">vars</span></div>
+            <div class="m-sub"><span class="dot dot-slate"></span><span>90/8/2 palette</span></div>
+          </div>
+          <div>
+            <div class="m-label">Network Isolation</div>
+            <div class="m-val-row"><span class="m-num">0</span><span class="m-unit">leaks</span></div>
+            <div class="m-sub"><span class="dot dot-sage"></span><span>Verified sandbox</span></div>
+          </div>
+          <div>
+            <div class="m-label">AI Bridge</div>
+            <div class="m-val-row"><span class="m-num">1.1</span><span class="m-unit">JSON-RPC</span></div>
+            <div class="m-sub"><span class="dot dot-iris"></span><span>Host context sync</span></div>
+          </div>
+          <div>
+            <div class="m-label">Auto Height</div>
+            <div class="m-val-row"><span class="m-num">65</span><span class="m-unit">ms</span></div>
+            <div class="m-sub"><span>ResizeObserver</span></div>
+          </div>
         </div>
+        <div class="section-label">Token Budget Distribution</div>
         <div class="bar-wrap"><div class="seg1"></div><div class="seg2"></div></div>
-        <div class="note">Auto-sized via ResizeObserver · Live synced to active AppStyle &amp; ColorScheme</div>
+        <div class="legend">
+          <span class="leg-item"><span class="dot dot-slate"></span><span>Weights</span><span class="leg-val">77.4%</span></span>
+          <span class="leg-item"><span class="dot dot-ochre"></span><span>KV Cache</span><span class="leg-val">4.10 GB</span></span>
+        </div>
+        <div class="foot">
+          <span class="note">Borderless surface · Live synced to Light &amp; Dark</span>
+          <button class="cta" onclick="persona.reply('Inspect sandbox metrics')">Inspect</button>
+        </div>
         </body></html>
         """
 
@@ -1108,14 +1198,14 @@ private struct HTMLCardSample: ViewModifier {
         content.sheet(isPresented: $shown) {
             NavigationStack {
                 ScrollView {
-                    if showingV14Demo {
-                        IntelligentChatUIV14DemoSheet()
+                    if showingV14Demo || showingV14MatrixDemo {
+                        IntelligentChatUIV14DemoSheet(matrixFirst: showingV14MatrixDemo)
                     } else if showingSeamlessDemo {
-                        VStack(spacing: Theme.Space.l) {
+                        VStack(spacing: EditorialV35.sectionGap) {
                             AssistantHTMLCard(
                                 title: "Seamless Tier-1 HTML Sandbox", // i18n-ignore
                                 html: Self.seamlessDemoHTML,
-                                height: 220,
+                                height: 340,
                                 fallback: "Seamless Tier-1 HTML card with 25 --p-* CSS variables and ResizeObserver.", // i18n-ignore
                                 autoRun: true,
                                 onReply: { replied = $0; return true },
@@ -1125,8 +1215,8 @@ private struct HTMLCardSample: ViewModifier {
                             AssistantHTMLCard(
                                 title: "Compact Density Mode", // i18n-ignore
                                 html: Self.seamlessDemoHTML,
-                                height: 220,
-                                fallback: "Tap Expand to open the interactive visualization on demand.", // i18n-ignore
+                                height: 340,
+                                fallback: "Tap Expand to open the interactive view.", // i18n-ignore
                                 autoRun: true,
                                 onReply: { replied = $0; return true },
                                 onOpen: { opened = $0 },
@@ -1151,7 +1241,9 @@ private struct HTMLCardSample: ViewModifier {
                         .padding(Theme.Space.page)
                     }
                 }
-                .navigationTitle(showingV14Demo ? "Intelligent Chat UI v14" : showingSeamlessDemo ? "Seamless Tier-1 HTML" : "HTML 卡片") // i18n-ignore
+                .background(showingV14Demo || showingV14MatrixDemo || showingSeamlessDemo ? EditorialV35.page : Theme.systemPage)
+                .navigationTitle(showingV14Demo || showingV14MatrixDemo ? "Intelligent Chat UI v3.5" : showingSeamlessDemo ? "Seamless Tier-1 HTML" : "HTML 卡片") // i18n-ignore
+                .navigationBarTitleDisplayMode(.inline)
             }
         }
     }

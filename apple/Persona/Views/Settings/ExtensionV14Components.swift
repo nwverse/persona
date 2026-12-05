@@ -1,35 +1,77 @@
 import PersonaWire
 import SwiftUI
 
-// Native SwiftUI renderers for UI v14 declarative primitives:
+// Native SwiftUI renderers for UI v14 declarative primitives in the canonical v3.5 Editorial Borderless Seamless Flat
+// + 90/8/2 Semantic Color visual language:
 // `cell_strip`, `matrix_grid`, `diagram` (Canvas/Path allowlist), `formula`, and `control_bar` (`pills` and `slider`).
-// All visuals use Theme.* tokens and render cleanly in both live interactive mode and static `extensionPicture` exports.
+// All visuals use EditorialV35 / Theme tokens and render cleanly in both live interactive mode and static exports.
 
-// MARK: - Shared Color Resolution
+// MARK: - Shared v3.5 Semantic Color Resolution
 
 private enum V14Color {
-    static func fill(tone: String?, color: String?, active: Bool) -> Color {
-        if let c = ExtensionUIStyle.color(color) {
-            return c.opacity(active ? 0.22 : 0.12)
+    static func seriesFill(index: Int, tone: String?, color: String?, active: Bool) -> Color {
+        if !active { return EditorialV35.inset }
+        if let c = color {
+            switch c {
+            case "blue", "indigo": return EditorialV35.slateIndigo
+            case "amber", "orange", "yellow": return EditorialV35.ochreSand
+            case "green", "teal": return EditorialV35.botanicalSage
+            case "red": return EditorialV35.terracotta
+            case "purple", "pink": return EditorialV35.iris
+            case "gray": return EditorialV35.ink3
+            default: break
+            }
         }
-        if let t = tone, t != "neutral" {
-            return ExtensionUIStyle.tone(t).opacity(active ? 0.22 : 0.12)
+        if let t = tone {
+            switch t {
+            case "positive": return EditorialV35.botanicalSage
+            case "caution": return EditorialV35.ochreSand
+            case "danger": return EditorialV35.terracotta
+            default: break
+            }
         }
-        return active ? Theme.accentTint : Theme.Fill.well
+        switch index {
+        case 0: return EditorialV35.slateIndigo
+        case 1: return EditorialV35.ochreSand
+        case 2: return EditorialV35.botanicalSage
+        default: return EditorialV35.ink3
+        }
     }
 
-    static func accent(tone: String?, color: String?) -> Color {
-        if let c = ExtensionUIStyle.color(color) { return c }
-        if let t = tone, t != "neutral" { return ExtensionUIStyle.tone(t) }
-        return Theme.accent
+    static func diagramColor(tone: String?, color: String?, dark: Bool) -> Color? {
+        EditorialV35.diagramPaint(tone: tone, color: color, dark: dark)
     }
 
-    static func stroke(tone: String?, color: String?, active: Bool) -> Color {
-        if active {
-            return accent(tone: tone, color: color).opacity(0.65)
+    static func formulaInk(tone: String?, color: String?, role: FormulaTermRole) -> Color {
+        if role == .numerator {
+            return EditorialV35.formulaNumeratorInk
         }
-        return Color.primary.opacity(0.08)
+        if let t = tone {
+            switch t {
+            case "positive": return EditorialV35.formulaResultInk
+            case "caution": return EditorialV35.formulaDenominatorInk
+            case "danger": return EditorialV35.terracotta
+            default: break
+            }
+        }
+        if let c = color {
+            switch c {
+            case "blue", "indigo": return EditorialV35.formulaNumeratorInk
+            case "amber", "orange", "yellow": return EditorialV35.formulaDenominatorInk
+            case "green", "teal": return EditorialV35.formulaResultInk
+            case "red": return EditorialV35.terracotta
+            case "purple", "pink": return EditorialV35.iris
+            default: break
+            }
+        }
+        return EditorialV35.ink
     }
+}
+
+private enum FormulaTermRole {
+    case topLevel
+    case numerator
+    case denominator
 }
 
 // MARK: - 1. cell_strip
@@ -52,19 +94,22 @@ struct ExtensionCellStripView: View {
 
     var body: some View {
         let cells = Array(component.cells.prefix(64))
-        VStack(alignment: .leading, spacing: Theme.Space.s) {
+        VStack(alignment: .leading, spacing: Theme.Space.m) {
             if let title = titleText, !title.isEmpty {
-                Text(title).font(Theme.Font.captionStrong).foregroundStyle(.secondary)
+                Text(title)
+                    .font(EditorialV35.metricLabelFont)
+                    .foregroundStyle(EditorialV35.ink3)
             }
             if !cells.isEmpty {
                 proportionalBar(cells)
                 legendRows(cells)
             }
             if let caption = captionText, !caption.isEmpty {
-                Text(caption).font(Theme.Font.label).foregroundStyle(.secondary)
+                Text(caption)
+                    .font(Theme.Font.label)
+                    .foregroundStyle(EditorialV35.ink3)
             }
         }
-        .padding(.vertical, Theme.Space.xs)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("plugin-ui-cell-strip")
     }
@@ -85,46 +130,43 @@ struct ExtensionCellStripView: View {
             HStack(spacing: gap) {
                 ForEach(Array(cells.enumerated()), id: \.offset) { idx, cell in
                     let fraction = ratios[idx] / total
-                    let segWidth = max(Theme.Space.sm, usableWidth * CGFloat(fraction))
+                    let segWidth = max(EditorialV35.minSegmentWidth, usableWidth * CGFloat(fraction))
                     let tone = runtime?.tone(cell.tone) ?? ExtensionV14Expr.evalTone(cell.tone, model: [:])
                     let color = runtime?.color(cell.color) ?? ExtensionV14Expr.evalColor(cell.color, model: [:])
                     let active = runtime?.bool(cell.active, fallback: true) ?? ExtensionV14Expr.evalBool(cell.active, model: [:], fallback: true)
-                    let valueText = runtime?.optionalString(cell.value) ?? ExtensionV14Expr.evalOptionalString(cell.value, model: [:])
-                    RoundedRectangle(cornerRadius: Theme.Radius.badge, style: .continuous)
-                        .fill(V14Color.accent(tone: tone, color: color).opacity(active ? 0.88 : 0.35))
-                        .overlay {
-                            if segWidth > Theme.Size.box50, let valueText, !valueText.isEmpty {
-                                Text(valueText)
-                                    .font(Theme.Font.labelStrong.monospacedDigit())
-                                    .foregroundStyle(Theme.onSolid)
-                                    .lineLimit(1)
-                                    .minimumScaleFactor(0.7)
-                                    .padding(.horizontal, Theme.Space.xs)
-                            }
-                        }
+                    RoundedRectangle(cornerRadius: EditorialV35.barSegRadius, style: .continuous)
+                        .fill(V14Color.seriesFill(index: idx, tone: tone, color: color, active: active))
                         .frame(width: segWidth)
                 }
             }
             .animation(reduceMotion ? nil : Theme.Motion.layout, value: ratios)
         }
-        .frame(height: Theme.Size.wellS)
+        .frame(height: EditorialV35.stripHeight)
+        .background(EditorialV35.barTrack, in: .capsule)
+        .clipShape(.capsule)
     }
 
     private func legendRows(_ cells: [ExtensionCellItem]) -> some View {
-        FlowLayoutRow(spacing: Theme.Space.m) {
-            ForEach(Array(cells.enumerated()), id: \.offset) { _, cell in
+        FlowLayoutRow(spacing: Theme.Space.l) {
+            ForEach(Array(cells.enumerated()), id: \.offset) { idx, cell in
                 let label = runtime?.string(cell.label) ?? ExtensionV14Expr.evalString(cell.label, model: [:])
                 let value = runtime?.optionalString(cell.value) ?? ExtensionV14Expr.evalOptionalString(cell.value, model: [:])
                 let tone = runtime?.tone(cell.tone) ?? ExtensionV14Expr.evalTone(cell.tone, model: [:])
                 let color = runtime?.color(cell.color) ?? ExtensionV14Expr.evalColor(cell.color, model: [:])
                 let active = runtime?.bool(cell.active, fallback: true) ?? ExtensionV14Expr.evalBool(cell.active, model: [:], fallback: true)
-                HStack(spacing: Theme.Space.xs) {
+                HStack(spacing: Theme.Space.sm) {
                     Circle()
-                        .fill(V14Color.accent(tone: tone, color: color).opacity(active ? 1.0 : 0.4))
-                        .scaledFrame(width: Theme.Size.dot, height: Theme.Size.dot)
-                    Text(label).font(Theme.Font.label).foregroundStyle(.secondary).lineLimit(1)
+                        .fill(V14Color.seriesFill(index: idx, tone: tone, color: color, active: active))
+                        .frame(width: EditorialV35.legendDot, height: EditorialV35.legendDot)
+                    Text(label)
+                        .font(Theme.Font.label)
+                        .foregroundStyle(EditorialV35.ink2)
+                        .lineLimit(1)
                     if let value, !value.isEmpty {
-                        Text(value).font(Theme.Font.labelStrong.monospacedDigit()).lineLimit(1)
+                        Text(value)
+                            .font(Theme.Font.labelStrong.monospacedDigit())
+                            .foregroundStyle(EditorialV35.ink)
+                            .lineLimit(1)
                     }
                 }
                 .accessibilityElement(children: .combine)
@@ -140,6 +182,7 @@ struct ExtensionMatrixGridView: View {
     @Environment(\.extensionV14Runtime) private var runtime
     @Environment(\.extensionItemLocation) private var location
     @Environment(\.extensionPicture) private var picture
+    @Environment(\.colorScheme) private var colorScheme
 
     private var titleText: String? {
         runtime?.boundOptionalString(literal: component.title, componentKey: component.key, location: location, field: "title")
@@ -152,40 +195,41 @@ struct ExtensionMatrixGridView: View {
         let rows = Int(ceil(Double(cells.count) / Double(cols)))
         let hasRowLabels = !(component.rowLabels ?? []).isEmpty
 
-        VStack(alignment: .leading, spacing: Theme.Space.s) {
+        VStack(alignment: .leading, spacing: Theme.Space.m) {
             if let title = titleText, !title.isEmpty {
-                Text(title).font(Theme.Font.captionStrong).foregroundStyle(.secondary)
+                Text(title)
+                    .font(EditorialV35.metricLabelFont)
+                    .foregroundStyle(EditorialV35.ink3)
             }
             if !cells.isEmpty {
                 let gridContent = matrixContent(cols: cols, rows: rows, cells: cells, hasRowLabels: hasRowLabels)
                 if picture || cols <= 6 {
                     gridContent
                 } else {
-                    ScrollView(.horizontal) { gridContent }
+                    ScrollView(.horizontal, showsIndicators: false) { gridContent }
                 }
             }
         }
-        .padding(.vertical, Theme.Space.xs)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("plugin-ui-matrix-grid")
     }
 
     private func matrixContent(cols: Int, rows: Int, cells: [ExtensionCellItem], hasRowLabels: Bool) -> some View {
-        Grid(alignment: .center, horizontalSpacing: Theme.Space.xs, verticalSpacing: Theme.Space.xs) {
+        Grid(alignment: .center, horizontalSpacing: Theme.Space.sm, verticalSpacing: Theme.Space.sm) {
             if let colLabels = component.colLabels, !colLabels.isEmpty {
                 GridRow {
                     if hasRowLabels {
-                        Color.clear.frame(width: Theme.Space.xs, height: Theme.Space.xs)
+                        Color.clear.frame(width: EditorialV35.matrixRowLabelWidth, height: Theme.Space.xs)
                     }
                     ForEach(0..<cols, id: \.self) { c in
                         let text = c < colLabels.count
                             ? (runtime?.string(colLabels[c]) ?? ExtensionV14Expr.evalString(colLabels[c], model: [:]))
                             : ""
                         Text(text)
-                            .font(Theme.Font.labelStrong.monospacedDigit())
-                            .foregroundStyle(.secondary)
+                            .font(EditorialV35.matrixHeaderFont)
+                            .foregroundStyle(EditorialV35.ink3)
                             .lineLimit(1)
-                            .minimumScaleFactor(0.75)
+                            .minimumScaleFactor(0.8)
                     }
                 }
             }
@@ -197,15 +241,15 @@ struct ExtensionMatrixGridView: View {
                             ? (runtime?.string(rLabels[r]) ?? ExtensionV14Expr.evalString(rLabels[r], model: [:]))
                             : ""
                         Text(label)
-                            .font(Theme.Font.labelStrong.monospacedDigit())
-                            .foregroundStyle(.secondary)
+                            .font(EditorialV35.matrixHeaderFont)
+                            .foregroundStyle(EditorialV35.ink3)
                             .lineLimit(1)
-                            .gridColumnAlignment(.trailing)
+                            .frame(width: EditorialV35.matrixRowLabelWidth, alignment: .trailing)
                     }
                     ForEach(0..<cols, id: \.self) { c in
                         let idx = r * cols + c
                         if idx < cells.count {
-                            matrixCell(cells[idx])
+                            matrixCell(cells[idx], row: r, col: c, rows: rows, cols: cols)
                         } else {
                             Color.clear
                         }
@@ -213,38 +257,49 @@ struct ExtensionMatrixGridView: View {
                 }
             }
         }
+        .frame(maxWidth: .infinity)
     }
 
-    private func matrixCell(_ cell: ExtensionCellItem) -> some View {
+    private func matrixCell(_ cell: ExtensionCellItem, row: Int, col: Int, rows: Int, cols: Int) -> some View {
         let label = runtime?.string(cell.label) ?? ExtensionV14Expr.evalString(cell.label, model: [:])
         let value = runtime?.optionalString(cell.value) ?? ExtensionV14Expr.evalOptionalString(cell.value, model: [:])
-        let tone = runtime?.tone(cell.tone) ?? ExtensionV14Expr.evalTone(cell.tone, model: [:])
-        let color = runtime?.color(cell.color) ?? ExtensionV14Expr.evalColor(cell.color, model: [:])
         let active = runtime?.bool(cell.active, fallback: false) ?? ExtensionV14Expr.evalBool(cell.active, model: [:], fallback: false)
+        let dark = colorScheme == .dark
+        let intensity = Self.tileIntensity(label: label, value: value, row: row, col: col, rows: rows, cols: cols)
+        let fill = active ? EditorialV35.activeTileWash(intensity: intensity, dark: dark) : EditorialV35.tileIdle
 
         return VStack(spacing: Theme.Space.xxs) {
             Text(label)
-                .font(Theme.Font.labelStrong.monospacedDigit())
-                .foregroundStyle(active ? V14Color.accent(tone: tone, color: color) : Color.primary)
+                .font(EditorialV35.matrixLabelFont)
+                .foregroundStyle(active ? EditorialV35.ink : EditorialV35.ink3)
                 .lineLimit(1)
-                .minimumScaleFactor(0.7)
+                .minimumScaleFactor(0.8)
             if let value, !value.isEmpty {
                 Text(value)
-                    .font(Theme.Font.label.monospacedDigit())
-                    .foregroundStyle(.secondary)
+                    .font(EditorialV35.matrixReadoutFont)
+                    .foregroundStyle(active ? EditorialV35.tileReadoutInk : EditorialV35.ink3.opacity(0.72))
                     .lineLimit(1)
-                    .minimumScaleFactor(0.7)
+                    .minimumScaleFactor(0.8)
             }
         }
-        .padding(.horizontal, Theme.Space.sm)
-        .padding(.vertical, Theme.Space.xs)
+        .padding(.horizontal, EditorialV35.tilePadH)
+        .padding(.vertical, EditorialV35.tilePadV)
         .frame(maxWidth: .infinity)
-        .background(V14Color.fill(tone: tone, color: color, active: active), in: .rect(cornerRadius: Theme.Radius.badge, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: Theme.Radius.badge, style: .continuous)
-                .strokeBorder(V14Color.stroke(tone: tone, color: color, active: active), lineWidth: Theme.Size.rule)
-        )
+        .background(fill, in: .rect(cornerRadius: EditorialV35.tileRadius, style: .continuous))
         .accessibilityElement(children: .combine)
+    }
+
+    /// Maps either a percentage readout (0..100%) or spatial coordinate into `[0, 1]` so active matrix tiles
+    /// breathe subtly across the exact v3.5 Slate-Indigo wash range (`8.5%–14.5%` light / `12%–20%` dark).
+    private static func tileIntensity(label: String, value: String?, row: Int, col: Int, rows: Int, cols: Int) -> Double {
+        for candidate in [label, value ?? ""] {
+            let trimmed = candidate.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasSuffix("%"), let pct = Double(trimmed.dropLast().trimmingCharacters(in: .whitespaces)), pct.isFinite {
+                return min(max(pct / 100.0, 0), 1)
+            }
+        }
+        let denom = max(1, (rows - 1) + (cols - 1))
+        return 1.0 - (Double(row + col) / Double(denom)) * 0.75
     }
 }
 
@@ -253,6 +308,7 @@ struct ExtensionMatrixGridView: View {
 struct ExtensionDiagramView: View {
     var component: ExtensionDiagramComponent
     @Environment(\.extensionV14Runtime) private var runtime
+    @Environment(\.colorScheme) private var colorScheme
 
     private var viewBox: CGRect {
         let vb = component.viewBox
@@ -274,6 +330,7 @@ struct ExtensionDiagramView: View {
     var body: some View {
         let model = runtime?.model ?? [:]
         let vb = viewBox
+        let dark = colorScheme == .dark
         Canvas { ctx, size in
             guard size.width > 0, size.height > 0, vb.width > 0, vb.height > 0 else { return }
             let scaleX = size.width / vb.width
@@ -287,6 +344,7 @@ struct ExtensionDiagramView: View {
                     node,
                     in: &ctx,
                     model: model,
+                    dark: dark,
                     scale: uniformScale,
                     origin: CGPoint(x: offsetX, y: offsetY),
                     parentOpacity: 1.0,
@@ -305,20 +363,17 @@ struct ExtensionDiagramView: View {
         ExtensionV14Expr.evalNumber(node, model: model, fallback: fallback) ?? fallback
     }
 
-    private func resolveColor(tone: JSONValue?, color: JSONValue?, model: [String: JSONValue]) -> Color? {
-        if let c = ExtensionV14Expr.evalColor(color, model: model), let resolved = ExtensionUIStyle.color(c) {
-            return resolved
-        }
-        if let t = ExtensionV14Expr.evalTone(tone, model: model) {
-            return t == "neutral" ? Color.secondary : ExtensionUIStyle.tone(t)
-        }
-        return nil
+    private func resolveColor(tone: JSONValue?, color: JSONValue?, model: [String: JSONValue], dark: Bool) -> Color? {
+        let evalTone = ExtensionV14Expr.evalTone(tone, model: model)
+        let evalColor = ExtensionV14Expr.evalColor(color, model: model)
+        return V14Color.diagramColor(tone: evalTone, color: evalColor, dark: dark)
     }
 
     private func drawNode(
         _ node: ExtensionDiagramNode,
         in ctx: inout GraphicsContext,
         model: [String: JSONValue],
+        dark: Bool,
         scale: CGFloat,
         origin: CGPoint,
         parentOpacity: Double,
@@ -329,9 +384,10 @@ struct ExtensionDiagramView: View {
         let opacity = parentOpacity * localOpacity
         guard opacity > 0 else { return }
 
-        let fillColor = resolveColor(tone: node.fillTone, color: node.fillColor, model: model)
-        let strokeColor = resolveColor(tone: node.strokeTone, color: node.strokeColor, model: model)
-        let strokeWidth = max(0.5, CGFloat(evalNum(node.strokeWidth, model: model, default: 1.5)) * scale)
+        let fillColor = resolveColor(tone: node.fillTone, color: node.fillColor, model: model, dark: dark)
+        let strokeColor = resolveColor(tone: node.strokeTone, color: node.strokeColor, model: model, dark: dark)
+        let rawStroke = evalNum(node.strokeWidth, model: model, default: Double(EditorialV35.ridgeTickWidth))
+        let strokeWidth = max(EditorialV35.ridgeTickWidth, CGFloat(rawStroke) * min(scale, 1.0))
 
         func pt(_ x: Double, _ y: Double) -> CGPoint {
             CGPoint(x: origin.x + CGFloat(x) * scale, y: origin.y + CGFloat(y) * scale)
@@ -370,8 +426,9 @@ struct ExtensionDiagramView: View {
             var path = Path()
             path.move(to: p1)
             path.addLine(to: p2)
-            let stroke = strokeColor ?? fillColor ?? Color.secondary
-            ctx.stroke(path, with: .color(stroke.opacity(opacity)), style: StrokeStyle(lineWidth: strokeWidth, lineCap: .round))
+            let stroke = strokeColor ?? fillColor ?? EditorialV35.diagramInk3(dark: dark)
+            let lineW = rawStroke <= 2.0 ? EditorialV35.ridgeTickWidth : strokeWidth
+            ctx.stroke(path, with: .color(stroke.opacity(opacity)), style: StrokeStyle(lineWidth: lineW, lineCap: .round))
 
         case ExtensionDiagramNodeKind.path:
             if let d = node.d, !d.isEmpty, d.count <= 4096 {
@@ -388,13 +445,13 @@ struct ExtensionDiagramView: View {
             let textStr = ExtensionV14Expr.evalString(node.text, model: model)
             guard !textStr.isEmpty else { return }
             let pos = pt(evalNum(node.x, model: model), evalNum(node.y, model: model))
-            let ink = fillColor ?? strokeColor ?? Color.primary
+            let ink = fillColor ?? strokeColor ?? EditorialV35.diagramInk2(dark: dark)
             let anchor: UnitPoint = switch node.textAnchor {
             case ExtensionDiagramTextAnchor.middle: .center
             case ExtensionDiagramTextAnchor.end: .trailing
             default: .leading
             }
-            let resolved = ctx.resolve(Text(textStr).font(Theme.Font.labelStrong).foregroundStyle(ink.opacity(opacity)))
+            let resolved = ctx.resolve(Text(textStr).font(EditorialV35.diagramCaptionFont).foregroundStyle(ink.opacity(opacity)))
             ctx.draw(resolved, at: pos, anchor: anchor)
 
         case ExtensionDiagramNodeKind.group:
@@ -402,7 +459,7 @@ struct ExtensionDiagramView: View {
             let dy = CGFloat(evalNum(node.y, model: model)) * scale
             let childOrigin = CGPoint(x: origin.x + dx, y: origin.y + dy)
             for child in (node.children ?? []).prefix(64) {
-                drawNode(child, in: &ctx, model: model, scale: scale, origin: childOrigin, parentOpacity: opacity, depth: depth + 1)
+                drawNode(child, in: &ctx, model: model, dark: dark, scale: scale, origin: childOrigin, parentOpacity: opacity, depth: depth + 1)
             }
 
         default:
@@ -505,13 +562,12 @@ nonisolated enum SVGPathParser {
     }
 }
 
-// MARK: - 4. formula
+// MARK: - 4. formula (frameless editorial typography — zero wrapper box, zero candy pills)
 
 struct ExtensionFormulaView: View {
     var component: ExtensionFormulaComponent
     @Environment(\.extensionV14Runtime) private var runtime
     @Environment(\.extensionItemLocation) private var location
-    @Environment(\.extensionPicture) private var picture
 
     private var titleText: String? {
         runtime?.boundOptionalString(literal: component.title, componentKey: component.key, location: location, field: "title")
@@ -524,66 +580,103 @@ struct ExtensionFormulaView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: Theme.Space.s) {
+        let terms = Array(component.terms.prefix(32))
+        let splitIdx = Self.resultSplitIndex(in: terms)
+
+        VStack(alignment: .leading, spacing: Theme.Space.m) {
             if let title = titleText, !title.isEmpty {
-                Text(title).font(Theme.Font.captionStrong).foregroundStyle(.secondary)
+                Text(title)
+                    .font(EditorialV35.metricLabelFont)
+                    .foregroundStyle(EditorialV35.ink3)
             }
-            let termsRow = HStack(alignment: .center, spacing: Theme.Space.sm) {
-                ForEach(Array(component.terms.prefix(32).enumerated()), id: \.offset) { _, term in
-                    FormulaTermView(term: term, depth: 1)
+
+            ViewThatFits(in: .horizontal) {
+                HStack(alignment: .center, spacing: Theme.Space.s) {
+                    ForEach(Array(terms.enumerated()), id: \.offset) { idx, term in
+                        FormulaTermView(term: term, depth: 1, role: .topLevel, isResult: idx == terms.count - 1 && terms.count >= 3)
+                    }
+                }
+                .fixedSize(horizontal: true, vertical: false)
+
+                if let splitIdx {
+                    VStack(alignment: .leading, spacing: Theme.Space.s) {
+                        HStack(alignment: .center, spacing: Theme.Space.s) {
+                            ForEach(0..<splitIdx, id: \.self) { idx in
+                                FormulaTermView(term: terms[idx], depth: 1, role: .topLevel, isResult: false)
+                            }
+                        }
+                        HStack(alignment: .center, spacing: Theme.Space.s) {
+                            ForEach(splitIdx..<terms.count, id: \.self) { idx in
+                                FormulaTermView(term: terms[idx], depth: 1, role: .topLevel, isResult: idx == terms.count - 1)
+                            }
+                        }
+                    }
+                } else {
+                    FlowLayoutRow(spacing: Theme.Space.s) {
+                        ForEach(Array(terms.enumerated()), id: \.offset) { idx, term in
+                            FormulaTermView(term: term, depth: 1, role: .topLevel, isResult: idx == terms.count - 1 && terms.count >= 3)
+                        }
+                    }
                 }
             }
-            .padding(.horizontal, Theme.Space.m)
-            .padding(.vertical, Theme.Space.s)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Theme.Fill.well, in: .rect(cornerRadius: Theme.Radius.control, style: .continuous))
-
-            if picture {
-                termsRow
-            } else {
-                ScrollView(.horizontal, showsIndicators: false) { termsRow }
-            }
 
             if let caption = captionText, !caption.isEmpty {
-                Text(caption).font(Theme.Font.label).foregroundStyle(.secondary)
+                Text(caption)
+                    .font(Theme.Font.label)
+                    .foregroundStyle(EditorialV35.ink3)
             }
         }
-        .padding(.vertical, Theme.Space.xs)
         .accessibilityElement(children: .combine)
         .accessibilityIdentifier("plugin-ui-formula")
+    }
+
+    /// Finds the final `= <result>` operator index so a long formula wraps cleanly onto two lines on narrow phones.
+    private static func resultSplitIndex(in terms: [ExtensionFormulaTerm]) -> Int? {
+        guard terms.count >= 4 else { return nil }
+        let idx = terms.count - 2
+        if terms[idx].kind == ExtensionFormulaTermKind.op {
+            return idx
+        }
+        return nil
     }
 }
 
 private struct FormulaTermView: View {
     var term: ExtensionFormulaTerm
     var depth: Int
+    var role: FormulaTermRole
+    var isResult: Bool
     @Environment(\.extensionV14Runtime) private var runtime
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         if depth <= 8 {
             switch term.kind {
             case ExtensionFormulaTermKind.fraction:
-                VStack(spacing: Theme.Space.xxs) {
+                VStack(spacing: Theme.Space.xs) {
                     HStack(spacing: Theme.Space.xs) {
                         ForEach(Array((term.num ?? []).prefix(16).enumerated()), id: \.offset) { _, t in
-                            FormulaTermView(term: t, depth: depth + 1)
+                            FormulaTermView(term: t, depth: depth + 1, role: .numerator, isResult: false)
                         }
                     }
+                    .padding(.horizontal, Theme.Space.xs)
                     Rectangle()
-                        .fill(Color.primary.opacity(0.35))
-                        .frame(height: Theme.Size.rule)
+                        .fill(EditorialV35.fractionLine)
+                        .frame(height: Theme.Size.line)
                     HStack(spacing: Theme.Space.xs) {
                         ForEach(Array((term.den ?? []).prefix(16).enumerated()), id: \.offset) { _, t in
-                            FormulaTermView(term: t, depth: depth + 1)
+                            FormulaTermView(term: t, depth: depth + 1, role: .denominator, isResult: false)
                         }
                     }
+                    .padding(.horizontal, Theme.Space.xs)
                 }
                 .fixedSize(horizontal: true, vertical: false)
 
             case ExtensionFormulaTermKind.group:
                 HStack(spacing: Theme.Space.xs) {
                     ForEach(Array((term.children ?? []).prefix(16).enumerated()), id: \.offset) { _, t in
-                        FormulaTermView(term: t, depth: depth + 1)
+                        FormulaTermView(term: t, depth: depth + 1, role: role, isResult: false)
                     }
                 }
 
@@ -591,42 +684,81 @@ private struct FormulaTermView: View {
                 let text = runtime?.string(term.text) ?? ExtensionV14Expr.evalString(term.text, model: [:])
                 let tone = runtime?.tone(term.tone) ?? ExtensionV14Expr.evalTone(term.tone, model: [:])
                 let color = runtime?.color(term.color) ?? ExtensionV14Expr.evalColor(term.color, model: [:])
-                let accent = V14Color.accent(tone: tone, color: color)
-                Text(text)
-                    .font(Theme.Font.captionStrong.monospacedDigit())
-                    .foregroundStyle(tone != nil || color != nil ? accent : Color.primary)
-                    .padding(.horizontal, Theme.Space.sm)
-                    .padding(.vertical, Theme.Space.xxs)
-                    .background(V14Color.fill(tone: tone, color: color, active: true), in: .rect(cornerRadius: Theme.Radius.badge, style: .continuous))
+                let ink = V14Color.formulaInk(tone: tone, color: color, role: role)
+                if isResult {
+                    Text(text)
+                        .font(EditorialV35.formulaResultFont)
+                        .foregroundStyle(ink)
+                        .padding(.horizontal, EditorialV35.resultPadH)
+                        .padding(.vertical, EditorialV35.resultPadV)
+                        .background(
+                            EditorialV35.formulaResultWash(tone: tone, dark: colorScheme == .dark),
+                            in: .rect(cornerRadius: EditorialV35.resultPillRadius, style: .continuous)
+                        )
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                } else if role == .denominator, let split = Self.splitAdditiveKV(text) {
+                    // Calm neutral constant + Warm Ochre-Sand KV term without any pill box.
+                    HStack(spacing: Theme.Space.flush) {
+                        Text(split.leading)
+                            .font(EditorialV35.formulaValueFont)
+                            .foregroundStyle(EditorialV35.ink2)
+                        Text(" + ")
+                            .font(EditorialV35.formulaValueFont)
+                            .foregroundStyle(EditorialV35.ink3)
+                        Text(split.trailing)
+                            .font(EditorialV35.formulaValueFont)
+                            .foregroundStyle(EditorialV35.formulaDenominatorInk)
+                    }
                     .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                } else {
+                    Text(text)
+                        .font(EditorialV35.formulaValueFont)
+                        .foregroundStyle(ink)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                }
 
             case ExtensionFormulaTermKind.op:
                 let text = runtime?.string(term.text) ?? ExtensionV14Expr.evalString(term.text, model: [:])
                 Text(text)
-                    .font(Theme.Font.secondaryStrong)
-                    .foregroundStyle(.secondary)
+                    .font(EditorialV35.formulaOpFont)
+                    .foregroundStyle(EditorialV35.ink3)
                     .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
 
             default:
-                // symbol (with optional sub/sup scripts)
                 let text = runtime?.string(term.text) ?? ExtensionV14Expr.evalString(term.text, model: [:])
                 let sub = runtime?.optionalString(term.sub) ?? ExtensionV14Expr.evalOptionalString(term.sub, model: [:])
                 let sup = runtime?.optionalString(term.sup) ?? ExtensionV14Expr.evalOptionalString(term.sup, model: [:])
                 HStack(alignment: .firstTextBaseline, spacing: Theme.Space.xxs) {
-                    Text(text).font(Theme.Font.secondaryStrong).italic().lineLimit(1)
+                    Text(text)
+                        .font(EditorialV35.formulaSymbolFont)
+                        .foregroundStyle(EditorialV35.ink)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                     if sub != nil || sup != nil {
                         VStack(alignment: .leading, spacing: Theme.Space.flush) {
-                            if let sup { Text(sup).font(Theme.Font.label).foregroundStyle(.secondary).lineLimit(1) }
-                            if let sub { Text(sub).font(Theme.Font.label).foregroundStyle(.secondary).lineLimit(1) }
+                            if let sup { Text(sup).font(Theme.Font.label).foregroundStyle(EditorialV35.ink3).lineLimit(1) }
+                            if let sub { Text(sub).font(Theme.Font.label).foregroundStyle(EditorialV35.ink3).lineLimit(1) }
                         }
                     }
                 }
             }
         }
     }
+
+    private static func splitAdditiveKV(_ text: String) -> (leading: String, trailing: String)? {
+        guard let range = text.range(of: " + ") else { return nil }
+        let leading = String(text[..<range.lowerBound])
+        let trailing = String(text[range.upperBound...])
+        guard !leading.isEmpty, !trailing.isEmpty else { return nil }
+        return (leading, trailing)
+    }
 }
 
-// MARK: - 5. control_bar (pills & slider)
+// MARK: - 5. control_bar (matte-ink segmented pills & borderless Slate-Indigo slider)
 
 struct ExtensionControlBarView: View {
     var component: ExtensionControlBarComponent
@@ -635,27 +767,28 @@ struct ExtensionControlBarView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        VStack(alignment: .leading, spacing: Theme.Space.xs) {
+        VStack(alignment: .leading, spacing: Theme.Space.s) {
             if component.kind == ExtensionControlBarKind.slider {
                 sliderControl
             } else {
                 pillsControl
             }
         }
-        .padding(.vertical, Theme.Space.xxs)
         .accessibilityIdentifier("plugin-ui-control-bar-\(component.bind)")
     }
 
     private var pillsControl: some View {
         let options = Array((component.options ?? []).prefix(8))
         let current = runtime?.model[component.bind]
-        return VStack(alignment: .leading, spacing: Theme.Space.xs) {
+        return VStack(alignment: .leading, spacing: Theme.Space.s) {
             if let label = component.label, !label.isEmpty {
-                Text(label).font(Theme.Font.captionStrong).foregroundStyle(.secondary)
+                Text(label)
+                    .font(EditorialV35.metricLabelFont)
+                    .foregroundStyle(EditorialV35.ink3)
             }
-            HStack(spacing: Theme.Space.xs) {
-                ForEach(Array(options.enumerated()), id: \.offset) { _, opt in
-                    let isSelected = current.map { ExtensionV14Expr.exprEqual($0, opt.value) } ?? false
+            HStack(spacing: Theme.Space.xxs) {
+                ForEach(Array(options.enumerated()), id: \.offset) { idx, opt in
+                    let isSelected = current.map { ExtensionV14Expr.exprEqual($0, opt.value) } ?? (idx == 0)
                     if picture || runtime == nil || runtime?.readOnly == true {
                         pillLabel(opt.label, selected: isSelected)
                     } else {
@@ -673,23 +806,22 @@ struct ExtensionControlBarView: View {
                     }
                 }
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(EditorialV35.groovePadding)
+            .frame(maxWidth: .infinity)
+            .background(EditorialV35.inset, in: .capsule)
         }
     }
 
     private func pillLabel(_ title: String, selected: Bool) -> some View {
         Text(title)
-            .font(selected ? Theme.Font.captionStrong : Theme.Font.caption)
-            .foregroundStyle(selected ? Theme.onSolid : Color.primary)
+            .font((selected ? Theme.Font.captionStrong : Theme.Font.captionMedium).monospacedDigit())
+            .foregroundStyle(selected ? EditorialV35.inkInverse : EditorialV35.ink2)
             .lineLimit(1)
             .minimumScaleFactor(0.8)
-            .padding(.horizontal, Theme.Space.m)
-            .padding(.vertical, Theme.Space.s)
+            .padding(.horizontal, EditorialV35.pillPadH)
+            .padding(.vertical, EditorialV35.pillPadV)
             .frame(maxWidth: .infinity)
-            .background(
-                selected ? Theme.accent : Theme.Fill.chip,
-                in: .capsule
-            )
+            .background(selected ? EditorialV35.ink : Color.clear, in: .capsule)
     }
 
     private var sliderControl: some View {
@@ -698,95 +830,140 @@ struct ExtensionControlBarView: View {
         let step = (component.step ?? 1) > 0 ? (component.step ?? 1) : 1
         let current = runtime?.model[component.bind].flatMap(ExtensionV14Expr.toNumber) ?? lo
         let clamped = min(max(current, lo), hi)
-        let formattedValue = ExtensionV14Expr.exprString(ExtensionV14Expr.finiteJSON(clamped))
-            + (component.unit.map { $0.isEmpty ? "" : " \($0)" } ?? "")
+        let ratio = min(max((clamped - lo) / (hi - lo), 0), 1)
+        let valueStr = ExtensionV14Expr.exprString(ExtensionV14Expr.finiteJSON(clamped))
+        let unitStr = component.unit?.trimmingCharacters(in: .whitespaces) ?? ""
+        let loStr = ExtensionV14Expr.exprString(ExtensionV14Expr.finiteJSON(lo)) + (unitStr.isEmpty ? "" : " \(unitStr)")
+        let hiStr = ExtensionV14Expr.exprString(ExtensionV14Expr.finiteJSON(hi)) + (unitStr.isEmpty ? "" : " \(unitStr)")
+        let interactive = !picture && runtime != nil && runtime?.readOnly != true
 
-        return VStack(alignment: .leading, spacing: Theme.Space.xs) {
-            HStack(spacing: Theme.Space.s) {
+        return VStack(alignment: .leading, spacing: Theme.Space.sm) {
+            HStack(alignment: .firstTextBaseline, spacing: Theme.Space.s) {
                 if let label = component.label, !label.isEmpty {
-                    Text(label).font(Theme.Font.captionStrong).foregroundStyle(.secondary).lineLimit(1)
+                    Text(label)
+                        .font(EditorialV35.metricLabelFont)
+                        .foregroundStyle(EditorialV35.ink2)
+                        .lineLimit(1)
                 }
                 Spacer(minLength: Theme.Space.s)
-                Text(formattedValue)
-                    .font(Theme.Font.captionStrong.monospacedDigit())
-                    .foregroundStyle(Theme.accent)
-                    .lineLimit(1)
+                HStack(alignment: .firstTextBaseline, spacing: unitStr == "%" ? Theme.Space.xxs : Theme.Space.xs) {
+                    Text(valueStr)
+                        .font(EditorialV35.formulaResultFont)
+                        .foregroundStyle(EditorialV35.ink)
+                        .lineLimit(1)
+                    if !unitStr.isEmpty {
+                        Text(unitStr)
+                            .font(EditorialV35.metricUnitFont)
+                            .foregroundStyle(EditorialV35.ink3)
+                            .lineLimit(1)
+                    }
+                }
             }
-            if picture || runtime == nil || runtime?.readOnly == true {
-                let ratio = CGFloat((clamped - lo) / (hi - lo))
-                ExtensionPictureBar(ratio: Double(ratio), tint: Theme.accent)
-            } else {
-                Slider(
-                    value: Binding(
-                        get: { clamped },
-                        set: { next in
-                            _ = runtime?.setValue(ExtensionV14Expr.finiteJSON(next), forKey: component.bind)
-                        }
-                    ),
-                    in: lo...hi,
-                    step: step
-                )
-                .tint(Theme.accent)
-                .accessibilityIdentifier("control-bar-slider-\(component.bind)")
+
+            EditorialFlatSliderTrack(
+                ratio: ratio,
+                interactive: interactive,
+                onRatioChange: { nextRatio in
+                    let raw = lo + nextRatio * (hi - lo)
+                    let snapped = min(max(lo + ((raw - lo) / step).rounded() * step, lo), hi)
+                    if abs(snapped - clamped) >= 0.0001 {
+                        _ = runtime?.setValue(ExtensionV14Expr.finiteJSON(snapped), forKey: component.bind)
+                        Haptics.selection()
+                    }
+                }
+            )
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(component.label ?? component.bind)
+            .accessibilityValue(unitStr.isEmpty ? valueStr : "\(valueStr) \(unitStr)")
+            .accessibilityAdjustableAction { direction in
+                guard interactive else { return }
+                let delta = direction == .increment ? step : -step
+                let next = min(max(clamped + delta, lo), hi)
+                _ = runtime?.setValue(ExtensionV14Expr.finiteJSON(next), forKey: component.bind)
+            }
+            .accessibilityIdentifier("control-bar-slider-\(component.bind)")
+
+            HStack {
+                Text(loStr)
+                    .font(EditorialV35.matrixHeaderFont)
+                    .foregroundStyle(EditorialV35.ink3)
+                Spacer(minLength: Theme.Space.s)
+                Text(hiStr)
+                    .font(EditorialV35.matrixHeaderFont)
+                    .foregroundStyle(EditorialV35.ink3)
             }
         }
     }
 }
 
-// MARK: - DEBUG Demo Sheet (RFC 4.4 LLM Decode + Matrix Grid + Seamless HTML Card)
+/// Custom engineered borderless flat range slider: `3.5pt` neutral track, Muted Slate-Indigo active fill & `14pt` flat
+/// thumb with card-colored gap ring (zero drop shadow).
+private struct EditorialFlatSliderTrack: View {
+    var ratio: Double
+    var interactive: Bool
+    var onRatioChange: (Double) -> Void
+
+    var body: some View {
+        GeometryReader { geo in
+            let thumb = EditorialV35.sliderThumbSize
+            let trackWidth = max(1, geo.size.width - thumb)
+            let clamped = min(max(ratio, 0), 1)
+            let thumbCenter = thumb / 2 + CGFloat(clamped) * trackWidth
+
+            ZStack(alignment: .leading) {
+                Capsule()
+                    .fill(EditorialV35.sliderTrack)
+                    .frame(height: EditorialV35.sliderTrackHeight)
+                Capsule()
+                    .fill(EditorialV35.slateIndigo)
+                    .frame(width: max(EditorialV35.sliderTrackHeight, thumbCenter), height: EditorialV35.sliderTrackHeight)
+                Circle()
+                    .fill(EditorialV35.slateIndigo)
+                    .frame(width: thumb, height: thumb)
+                    .overlay(
+                        Circle()
+                            .stroke(EditorialV35.card, lineWidth: EditorialV35.sliderThumbRing)
+                    )
+                    .offset(x: thumbCenter - thumb / 2)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+            .contentShape(.rect)
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { value in
+                        guard interactive else { return }
+                        let next = Double((value.location.x - thumb / 2) / trackWidth)
+                        onRatioChange(min(max(next, 0), 1))
+                    }
+            )
+        }
+        .frame(height: EditorialV35.sliderTouchHeight)
+    }
+}
+
+// MARK: - DEBUG Demo Sheet (v3.5 Borderless Flat + 90/8/2 Semantic Palette Showcase)
 
 #if DEBUG
 struct IntelligentChatUIV14DemoSheet: View {
+    var matrixFirst: Bool = false
     @State private var decodeModel: AssistantViewModel? = nil
     @State private var matrixRuntime: ExtensionV14Runtime? = nil
     @State private var repliedText: String?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: Theme.Space.l) {
-            // 1. UI v14 RFC 4.4 LLM Decode Card (live reactive control_bar + stat_grid + formula + cell_strip + diagram)
-            if let decodeModel {
-                VStack(alignment: .leading, spacing: Theme.Space.m) {
-                    if let title = decodeModel.view.title {
-                        Text(title).font(Theme.Font.heading).accessibilityAddTraits(.isHeader)
-                    }
-                    ExtensionViewStack(view: decodeModel.view, model: decodeModel, cards: false, titles: true, link: .constant(nil))
-                        .environment(\.pluginUICompact, true)
-                        .environment(\.extensionV14Runtime, decodeModel.v14Runtime)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .card(padding: Theme.Space.m)
-                .accessibilityIdentifier("demo-v14-decode-card")
+        VStack(alignment: .leading, spacing: EditorialV35.sectionGap) {
+            if matrixFirst {
+                matrixCard
+                decodeCard
+            } else {
+                decodeCard
+                matrixCard
             }
-
-            // 2. UI v14 Matrix Grid + Slider Demo Card
-            if let matrixRuntime {
-                VStack(alignment: .leading, spacing: Theme.Space.m) {
-                    Text("Attention Tile Matrix (UI v14 · Slider + Matrix Grid)") // i18n-ignore
-                        .font(Theme.Font.heading)
-                    ExtensionViewStack(view: Self.sampleMatrixView, model: nil, cards: false, titles: true, link: .constant(nil))
-                        .environment(\.pluginUICompact, true)
-                        .environment(\.extensionV14Runtime, matrixRuntime)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .card(padding: Theme.Space.m)
-                .accessibilityIdentifier("demo-v14-matrix-card")
-            }
-
-            // 3. Phase 1 & 3 Seamless Tier-1 HTML Card (--p-* semantic tokens + ResizeObserver + SEP-1865 host v1.1)
-            AssistantHTMLCard(
-                title: "Seamless Tier-1 HTML Sandbox", // i18n-ignore
-                html: Self.seamlessDemoHTML,
-                height: 200,
-                fallback: "Seamless Tier-1 HTML card with 25 --p-* CSS variables and ResizeObserver.", // i18n-ignore
-                autoRun: true,
-                onReply: { repliedText = $0; return true },
-                onOpen: { _ in },
-                seamless: true
-            )
-            .accessibilityIdentifier("demo-seamless-html-card")
 
             if let repliedText {
-                Text(repliedText).font(Theme.Font.caption).foregroundStyle(Theme.positive)
+                Text(repliedText)
+                    .font(Theme.Font.caption)
+                    .foregroundStyle(EditorialV35.botanicalSage)
             }
         }
         .padding(Theme.Space.page)
@@ -796,34 +973,44 @@ struct IntelligentChatUIV14DemoSheet: View {
         }
     }
 
-    // i18n-ignore
-    private static let seamlessDemoHTML = """
-        <!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1">
-        <style>
-          *{box-sizing:border-box}
-          body{padding:14px;background:var(--p-surface);color:var(--p-ink);font-family:var(--p-font-sans)}
-          .hdr{display:flex;align-items:center;gap:8px;margin-bottom:10px;padding-right:110px}
-          .title{font-size:15px;font-weight:600}
-          .pill{font-size:11px;padding:3px 8px;border-radius:999px;background:var(--p-accent-tint);color:var(--p-accent);font-weight:600}
-          .grid{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-bottom:10px}
-          .box{background:var(--p-inset);border:1px solid var(--p-border);border-radius:var(--p-radius-control);padding:8px 10px}
-          .k{font-size:11px;color:var(--p-ink-2)}
-          .v{font-size:15px;font-weight:700;margin-top:2px;font-variant-numeric:tabular-nums}
-          .bar-wrap{height:8px;border-radius:999px;background:var(--p-inset);overflow:hidden;display:flex;gap:2px}
-          .seg1{width:76%;background:var(--p-accent)}
-          .seg2{width:24%;background:var(--p-orange)}
-          .note{margin-top:8px;font-size:12px;color:var(--p-ink-2)}
-        </style></head><body>
-        <div class="hdr"><span class="title">Tier-1 Sandbox</span><span class="pill">--p-* v1.1</span></div>
-        <div class="grid">
-          <div class="box"><div class="k">Tokens</div><div class="v">25 Vars</div></div>
-          <div class="box"><div class="k">Network</div><div class="v" style="color:var(--p-green)">0 Leaks</div></div>
-          <div class="box"><div class="k">Bridge</div><div class="v" style="color:var(--p-ai)">SEP-1865</div></div>
-        </div>
-        <div class="bar-wrap"><div class="seg1"></div><div class="seg2"></div></div>
-        <div class="note">ResizeObserver auto-height · Live synced to AppStyle &amp; ColorScheme</div>
-        </body></html>
-        """
+    @ViewBuilder
+    private var decodeCard: some View {
+        // 1. UI v14 RFC 4.4 LLM Decode Card (pills + stat_grid + frameless formula + dual-tone cell_strip + roofline diagram)
+        if let decodeModel {
+            VStack(alignment: .leading, spacing: EditorialV35.sectionGap) {
+                if let title = decodeModel.view.title {
+                    Text(title)
+                        .font(EditorialV35.cardTitleFont)
+                        .foregroundStyle(EditorialV35.ink)
+                        .accessibilityAddTraits(.isHeader)
+                }
+                ExtensionViewStack(view: decodeModel.view, model: decodeModel, cards: false, titles: true, link: .constant(nil))
+                    .environment(\.pluginUICompact, true)
+                    .environment(\.extensionV14Runtime, decodeModel.v14Runtime)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .editorialCard()
+            .accessibilityIdentifier("demo-v14-decode-card")
+        }
+    }
+
+    @ViewBuilder
+    private var matrixCard: some View {
+        // 2. UI v14 SIMD & Matrix Tiling (Slate-Indigo slider + 9 / 16 & 288 B metrics + borderless 4x4 heatmap matrix)
+        if let matrixRuntime {
+            VStack(alignment: .leading, spacing: EditorialV35.sectionGap) {
+                Text("SIMD & Matrix Tiling · 4×4 Tile") // i18n-ignore
+                    .font(EditorialV35.cardTitleFont)
+                    .foregroundStyle(EditorialV35.ink)
+                ExtensionViewStack(view: Self.sampleMatrixView, model: nil, cards: false, titles: true, link: .constant(nil))
+                    .environment(\.pluginUICompact, true)
+                    .environment(\.extensionV14Runtime, matrixRuntime)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .editorialCard()
+            .accessibilityIdentifier("demo-v14-matrix-card")
+        }
+    }
 
     private static func makeDecodeModel() -> AssistantViewModel {
         let decoded = ExtensionV14Bindings.decodeView(from: Data(rfc44LLMDecodeJSON.utf8))
@@ -841,33 +1028,61 @@ struct IntelligentChatUIV14DemoSheet: View {
         )
     }
 
+    // i18n-ignore
     private static let sampleMatrixView: ExtensionView = {
+        var tileEntries: [String] = []
+        for r in 0..<4 {
+            for c in 0..<4 {
+                tileEntries.append("""
+                { "label": "T\(r),\(c)", "value": "32 B", "active": { "$expr": ["and", ["lt", \(r), ["get", "tile_dim"]], ["lt", \(c), ["get", "tile_dim"]]] } }
+                """)
+            }
+        }
         let json = """
         {
-          "title": "FlashAttention Tile",
-          "fallback": "2x4 tile utilization matrix.",
-          "model": { "threshold": 60 },
+          "title": "SIMD & Matrix Tiling",
+          "fallback": "4x4 tile coverage matrix: 3x3 active = 9 / 16 tiles, 288 B.",
+          "model": { "tile_dim": 3 },
           "sections": [
             {
-              "key": "s1",
+              "key": "controls",
               "items": [
-                { "type": "control_bar", "key": "thr", "kind": "slider", "label": "Highlight Threshold", "bind": "threshold", "min": 20, "max": 90, "step": 10, "unit": "%" },
+                {
+                  "type": "control_bar",
+                  "key": "tile-dim",
+                  "kind": "slider",
+                  "label": "Active Tile Window",
+                  "bind": "tile_dim",
+                  "min": 1,
+                  "max": 4,
+                  "step": 1,
+                  "unit": "× N"
+                },
+                {
+                  "type": "stat_grid",
+                  "key": "tile-stats",
+                  "stats": [
+                    {
+                      "label": "Active Tiles",
+                      "value": { "$expr": ["fmt", "{0} / 16", ["mul", ["get", "tile_dim"], ["get", "tile_dim"]]] },
+                      "detail": "SIMD lane coverage",
+                      "tone": "positive"
+                    },
+                    {
+                      "label": "SRAM Footprint",
+                      "value": { "$expr": ["fmt", "{0} B", ["mul", ["mul", ["get", "tile_dim"], ["get", "tile_dim"]], 32]] },
+                      "detail": "32 B per tile"
+                    }
+                  ]
+                },
                 {
                   "type": "matrix_grid",
-                  "key": "attn",
+                  "key": "tile-grid",
+                  "title": "Register Tile Utilization",
                   "columns": 4,
-                  "row_labels": ["Q0", "Q1"],
-                  "col_labels": ["K0", "K1", "K2", "K3"],
-                  "cells": [
-                    { "label": "92%", "tone": { "$expr": ["if", ["gte", 92, ["get", "threshold"]], "positive", "neutral"] }, "active": { "$expr": ["gte", 92, ["get", "threshold"]] } },
-                    { "label": "48%", "tone": { "$expr": ["if", ["gte", 48, ["get", "threshold"]], "positive", "neutral"] }, "active": { "$expr": ["gte", 48, ["get", "threshold"]] } },
-                    { "label": "74%", "tone": { "$expr": ["if", ["gte", 74, ["get", "threshold"]], "positive", "neutral"] }, "active": { "$expr": ["gte", 74, ["get", "threshold"]] } },
-                    { "label": "31%", "tone": { "$expr": ["if", ["gte", 31, ["get", "threshold"]], "positive", "neutral"] }, "active": { "$expr": ["gte", 31, ["get", "threshold"]] } },
-                    { "label": "25%", "tone": { "$expr": ["if", ["gte", 25, ["get", "threshold"]], "positive", "neutral"] }, "active": { "$expr": ["gte", 25, ["get", "threshold"]] } },
-                    { "label": "86%", "tone": { "$expr": ["if", ["gte", 86, ["get", "threshold"]], "positive", "neutral"] }, "active": { "$expr": ["gte", 86, ["get", "threshold"]] } },
-                    { "label": "63%", "tone": { "$expr": ["if", ["gte", 63, ["get", "threshold"]], "positive", "neutral"] }, "active": { "$expr": ["gte", 63, ["get", "threshold"]] } },
-                    { "label": "95%", "tone": { "$expr": ["if", ["gte", 95, ["get", "threshold"]], "positive", "neutral"] }, "active": { "$expr": ["gte", 95, ["get", "threshold"]] } }
-                  ]
+                  "row_labels": ["R0", "R1", "R2", "R3"],
+                  "col_labels": ["C0", "C1", "C2", "C3"],
+                  "cells": [\(tileEntries.joined(separator: ","))]
                 }
               ]
             }
@@ -880,7 +1095,7 @@ struct IntelligentChatUIV14DemoSheet: View {
     // i18n-ignore
     private static let rfc44LLMDecodeJSON = """
     {
-      "title": "LLM Decode Bottleneck (7B BF16 · A100)",
+      "title": "LLM Decode Bottleneck · 7B BF16 on A100",
       "display_mode": "inline",
       "fallback": "7B BF16 decode on A100 (ridge 156 FLOP/B): B=32 is 30.87 FLOP/B (Memory-Bound); B=256 is 198.05 FLOP/B (Compute-Bound).",
       "model": {
@@ -951,7 +1166,7 @@ struct IntelligentChatUIV14DemoSheet: View {
                 {
                   "kind": "fraction",
                   "num": [{ "kind": "value", "text": { "$expr": ["fmt", "{0} × 14 GF", ["get", "batch"]] }, "color": "blue" }],
-                  "den": [{ "kind": "value", "text": { "$expr": ["fmt", "14 + {0} GB", ["fixed", ["mul", ["get", "batch"], ["get", "kv_gb_per_seq"]], 2]] }, "color": "amber" }]
+                  "den": [{ "kind": "value", "text": { "$expr": ["fmt", "14 GB + {0} GB KV", ["fixed", ["mul", ["get", "batch"], ["get", "kv_gb_per_seq"]], 2]] }, "color": "amber" }]
                 },
                 { "kind": "op", "text": "=" },
                 {
@@ -964,7 +1179,7 @@ struct IntelligentChatUIV14DemoSheet: View {
             {
               "type": "cell_strip",
               "key": "traffic-split",
-              "title": "HBM Traffic Split (Weights vs KV Cache)",
+              "title": "HBM Traffic Split",
               "cells": [
                 {
                   "id": "weights",
@@ -988,22 +1203,43 @@ struct IntelligentChatUIV14DemoSheet: View {
               "type": "diagram",
               "key": "roofline-bar",
               "alt": "Roofline arithmetic intensity position relative to A100 156 FLOP/B ridge",
-              "view_box": [0, 0, 320, 68],
+              "view_box": [0, 0, 340, 62],
               "aspect": "wide",
               "nodes": [
-                { "kind": "rect", "x": 12, "y": 22, "w": 296, "h": 14, "rx": 4, "fill_color": "gray", "opacity": 0.2 },
+                { "kind": "rect", "x": 4, "y": 26, "w": 332, "h": 7, "rx": 3.5, "fill_color": "gray", "opacity": 0.16 },
                 {
                   "kind": "rect",
-                  "x": 12,
-                  "y": 22,
-                  "w": { "$expr": ["mul", 296, ["clamp", ["div", ["div", ["mul", ["get", "batch"], ["get", "flops_per_tok_g"]], ["add", ["get", "weights_gb"], ["mul", ["get", "batch"], ["get", "kv_gb_per_seq"]]]], 220], 0.02, 1]] },
-                  "h": 14,
-                  "rx": 4,
+                  "x": 4,
+                  "y": 26,
+                  "w": { "$expr": ["mul", 332, ["clamp", ["div", ["div", ["mul", ["get", "batch"], ["get", "flops_per_tok_g"]], ["add", ["get", "weights_gb"], ["mul", ["get", "batch"], ["get", "kv_gb_per_seq"]]]], 220], 0.02, 1]] },
+                  "h": 7,
+                  "rx": 3.5,
                   "fill_tone": { "$expr": ["if", ["gte", ["div", ["mul", ["get", "batch"], ["get", "flops_per_tok_g"]], ["add", ["get", "weights_gb"], ["mul", ["get", "batch"], ["get", "kv_gb_per_seq"]]]], ["get", "ridge_point"]], "positive", "caution"] }
                 },
-                { "kind": "line", "x": 222, "y": 12, "x2": 222, "y2": 44, "stroke_color": "red", "stroke_width": 2 },
-                { "kind": "text", "x": 222, "y": 58, "text": "A100 Ridge (156)", "text_anchor": "middle", "fill_color": "red" }
+                { "kind": "text", "x": 239, "y": 11, "text": "Ridge 156", "text_anchor": "middle", "fill_color": "red" },
+                { "kind": "line", "x": 239, "y": 19, "x2": 239, "y2": 39, "stroke_color": "red", "stroke_width": 1.5 },
+                { "kind": "text", "x": 4, "y": 53, "text": "0", "text_anchor": "start", "fill_color": "gray" },
+                { "kind": "text", "x": 122, "y": 53, "text": "78", "text_anchor": "middle", "fill_color": "gray" },
+                { "kind": "text", "x": 239, "y": 53, "text": "156", "text_anchor": "middle", "fill_color": "gray" },
+                { "kind": "text", "x": 336, "y": 53, "text": "220 FLOP/B", "text_anchor": "end", "fill_color": "gray" }
               ]
+            }
+          ]
+        },
+        {
+          "key": "actions",
+          "items": [
+            {
+              "type": "button",
+              "key": "apply-batch",
+              "title": "Analyze VRAM & Latency",
+              "action": {
+                "id": "ask_selected_batch",
+                "reply": "Analyze VRAM ceiling and latency breakdown for the selected Batch Size",
+                "values": {
+                  "selected_batch": { "$expr": ["fmt", "{0}", ["get", "batch"]] }
+                }
+              }
             }
           ]
         }

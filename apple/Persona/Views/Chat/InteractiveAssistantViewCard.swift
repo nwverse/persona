@@ -76,20 +76,37 @@ struct InteractiveAssistantViewCard: View {
         let density = app.visualAnswersDensity
         let textOnly = density == .textOnly
         let compactCollapsed = density == .compact && hasRichVisuals && !compactExpanded
-        VStack(alignment: .leading, spacing: Theme.Space.m) {
+        let useEditorialV35 = app.intelligentUIV1Enabled || hasRichVisuals || model.root.model != nil
+        VStack(alignment: .leading, spacing: useEditorialV35 ? EditorialV35.sectionGap : Theme.Space.m) {
             if let title = model.view.title, !title.isEmpty {
                 HStack(spacing: Theme.Space.s) {
                     if model.page != nil {
                         Button { model.back() } label: { ThemedIcon(Theme.Icon.back) }
                             .themedButton().accessibilityLabel("Back to the card's previous page")
                     }
-                    Text(title).font(Theme.Font.heading).accessibilityAddTraits(.isHeader)
+                    Text(title)
+                        .font(useEditorialV35 ? EditorialV35.cardTitleFont : Theme.Font.heading)
+                        .foregroundStyle(useEditorialV35 ? EditorialV35.ink : Color.primary)
+                        .accessibilityAddTraits(.isHeader)
                     Spacer(minLength: Theme.Space.xs)
                     if supported && !textOnly && !compactCollapsed && allowsFullscreen {
-                        Button { fullscreenPresented = true } label: { ThemedIcon(Theme.Icon.expandMessage) }
-                            .themedButton()
+                        if useEditorialV35 {
+                            Button { fullscreenPresented = true } label: {
+                                ThemedIcon(Theme.Icon.expandMessage)
+                                    .font(Theme.Font.captionStrong)
+                                    .foregroundStyle(EditorialV35.ink3)
+                                    .frame(width: EditorialV35.microButtonSize, height: EditorialV35.microButtonSize)
+                                    .background(EditorialV35.inset, in: .circle)
+                            }
+                            .buttonStyle(.plain)
                             .accessibilityLabel(String(localized: "Expand"))
                             .accessibilityIdentifier("assistant-view-expand")
+                        } else {
+                            Button { fullscreenPresented = true } label: { ThemedIcon(Theme.Icon.expandMessage) }
+                                .themedButton()
+                                .accessibilityLabel(String(localized: "Expand"))
+                                .accessibilityIdentifier("assistant-view-expand")
+                        }
                     }
                 }
             } else if model.page != nil {
@@ -104,7 +121,7 @@ struct InteractiveAssistantViewCard: View {
             } else if compactCollapsed {
                 HStack(spacing: Theme.Space.s) {
                     if let fallback = model.view.fallback ?? model.root.fallback {
-                        Text(fallback).font(Theme.Font.secondary).foregroundStyle(.secondary).lineLimit(2)
+                        Text(fallback).font(Theme.Font.secondary).foregroundStyle(EditorialV35.ink2).lineLimit(2)
                     }
                     Spacer(minLength: Theme.Space.s)
                     Button {
@@ -113,9 +130,15 @@ struct InteractiveAssistantViewCard: View {
                             fullscreenPresented = true
                         }
                     } label: {
-                        Label(String(localized: "Expand"), systemImage: Theme.Icon.expandMessage).lineLimit(1)
+                        Label(String(localized: "Expand"), systemImage: Theme.Icon.expandMessage)
+                            .font(Theme.Font.captionStrong)
+                            .foregroundStyle(EditorialV35.inkInverse)
+                            .lineLimit(1)
+                            .padding(.horizontal, EditorialV35.ctaPadH)
+                            .padding(.vertical, EditorialV35.pillPadV)
+                            .background(EditorialV35.ink, in: .capsule)
                     }
-                    .themedButton()
+                    .buttonStyle(.plain)
                     .accessibilityIdentifier("assistant-view-compact-expand")
                 }
             }
@@ -124,17 +147,17 @@ struct InteractiveAssistantViewCard: View {
             }
             if let record = model.record {
                 HStack(spacing: Theme.Space.s) {
-                    ThemedIcon(Theme.Icon.success).foregroundStyle(Theme.positive)
-                    Text(status(record)).font(Theme.Font.caption).foregroundStyle(.secondary)
+                    ThemedIcon(Theme.Icon.success).foregroundStyle(useEditorialV35 ? EditorialV35.botanicalSage : Theme.positive)
+                    Text(status(record)).font(Theme.Font.caption).foregroundStyle(useEditorialV35 ? EditorialV35.ink2 : Color.secondary)
                         .accessibilityIdentifier("assistant-view-answer")
                 }
-                if let error = record.error, !error.isEmpty { Text(error).font(Theme.Font.caption).foregroundStyle(Theme.danger) }
+                if let error = record.error, !error.isEmpty { Text(error).font(Theme.Font.caption).foregroundStyle(useEditorialV35 ? EditorialV35.terracotta : Theme.danger) }
                 if let text = record.text, !text.isEmpty { Text(text).font(Theme.Font.secondary).textSelection(.enabled) }
                 ForEach((record.values ?? [:]).keys.sorted(), id: \.self) { name in
                     Text("\(name): \(record.values?[name] ?? "")").font(Theme.Font.secondary).textSelection(.enabled)
                 }
             } else if let attempt = model.attempt, !attempt.sending {
-                Text("The submission isn't confirmed yet; it won't change the choice or send twice.").font(Theme.Font.caption).foregroundStyle(Theme.caution)
+                Text("The submission isn't confirmed yet; it won't change the choice or send twice.").font(Theme.Font.caption).foregroundStyle(useEditorialV35 ? EditorialV35.ochreSand : Theme.caution)
                 Button { Task { ExtensionOutcome.show(await model.retry(), app: app, link: link) } } label: {
                     Label("Retry Original Choice", systemImage: Theme.Icon.retry).lineLimit(1)
                 }
@@ -142,7 +165,7 @@ struct InteractiveAssistantViewCard: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .card(padding: Theme.Space.m)
+        .modifier(AssistantCardSurface(editorial: useEditorialV35))
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("assistant-view-card")
         .accessibilityValue(model.pending != nil ? String(localized: "Waiting for confirmation") : model.record != nil ? String(localized: "Selected [Interactive Assistant View Card 3f4ebc]") : String(localized: "Ready [Interactive Assistant View Card 1ee890]"))
@@ -231,6 +254,18 @@ struct InteractiveAssistantViewCard: View {
         case "sent": String(localized: "Selected · Sent")
         case "failed": String(localized: "Selected · Send failed")
         default: String(localized: "Selected · Syncing status")
+        }
+    }
+}
+
+private struct AssistantCardSurface: ViewModifier {
+    var editorial: Bool
+
+    func body(content: Content) -> some View {
+        if editorial {
+            content.editorialCard()
+        } else {
+            content.card(padding: Theme.Space.m)
         }
     }
 }

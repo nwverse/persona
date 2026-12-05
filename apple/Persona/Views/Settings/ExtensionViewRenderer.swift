@@ -349,17 +349,53 @@ struct ExtensionItemRow: View {
             .extensionRowActions(resolvedRow.actions, model: model, link: $link)
         case .button(let b):
             if let model {
-                ExtensionActionButton(action: b.action, title: b.title, destructive: b.role == "destructive", model: model, link: $link) {
-                    HStack(spacing: Theme.Space.s) {
-                        if model.selected(b.action.id) {
-                            ThemedIcon(Theme.Icon.success).foregroundStyle(Theme.positive).accessibilityLabel("Selected [Extension Components 7ecf1c]")
+                if v14Runtime != nil {
+                    ExtensionActionButton(action: b.action, title: b.title, destructive: b.role == "destructive", model: model, link: $link) {
+                        HStack(spacing: Theme.Space.s) {
+                            if model.selected(b.action.id) {
+                                ThemedIcon(Theme.Icon.success).foregroundStyle(EditorialV35.botanicalSage).accessibilityLabel("Selected [Extension Components 7ecf1c]")
+                            }
+                            Text(b.title)
+                                .font(Theme.Font.captionStrong)
+                                .foregroundStyle(b.role == "destructive" ? EditorialV35.terracotta : EditorialV35.inkInverse)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.8)
+                            if model.running == b.action.id { ProgressView().controlSize(.small) }
                         }
-                        Text(b.title).lineLimit(1).minimumScaleFactor(0.8)
-                        if model.running == b.action.id { ProgressView().controlSize(.small) }
+                        .padding(.horizontal, EditorialV35.ctaPadH)
+                        .padding(.vertical, EditorialV35.ctaPadV)
+                        .background(
+                            b.role == "destructive" ? EditorialV35.terracotta.opacity(0.12) : EditorialV35.ink,
+                            in: .capsule
+                        )
+                    }
+                    .buttonStyle(.plain)
+                } else {
+                    ExtensionActionButton(action: b.action, title: b.title, destructive: b.role == "destructive", model: model, link: $link) {
+                        HStack(spacing: Theme.Space.s) {
+                            if model.selected(b.action.id) {
+                                ThemedIcon(Theme.Icon.success).foregroundStyle(Theme.positive).accessibilityLabel("Selected [Extension Components 7ecf1c]")
+                            }
+                            Text(b.title).lineLimit(1).minimumScaleFactor(0.8)
+                            if model.running == b.action.id { ProgressView().controlSize(.small) }
+                        }
                     }
                 }
             } else if picture {
-                ExtensionPictureButton(title: b.title, destructive: b.role == "destructive")
+                if v14Runtime != nil {
+                    Text(b.title)
+                        .font(Theme.Font.captionStrong)
+                        .foregroundStyle(b.role == "destructive" ? EditorialV35.terracotta : EditorialV35.inkInverse)
+                        .lineLimit(1)
+                        .padding(.horizontal, EditorialV35.ctaPadH)
+                        .padding(.vertical, EditorialV35.ctaPadV)
+                        .background(
+                            b.role == "destructive" ? EditorialV35.terracotta.opacity(0.12) : EditorialV35.ink,
+                            in: .capsule
+                        )
+                } else {
+                    ExtensionPictureButton(title: b.title, destructive: b.role == "destructive")
+                }
             }
         case .link(let l):
             if let url = URL(string: l.url), url.scheme == "https" {
@@ -568,6 +604,7 @@ struct ExtensionViewStack: View {
 
     @Environment(\.assistantHTMLRendering) private var htmlContext
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.extensionV14Runtime) private var v14Runtime
     var view: ExtensionView
     var model: (any ExtensionViewControlling)?
     /// The first section's heading when it has none of its own.
@@ -579,7 +616,7 @@ struct ExtensionViewStack: View {
     @Binding var link: LinkTarget?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: cards ? Theme.Space.l : Theme.Space.m) {
+        VStack(alignment: .leading, spacing: v14Runtime != nil ? EditorialV35.sectionGap : (cards ? Theme.Space.l : Theme.Space.m)) {
             if let search = view.search, let model, model.managesConfirmation {
                 ExtensionSearchRow(search: search, model: model, link: $link)
             }
