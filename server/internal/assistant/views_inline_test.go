@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_cards_views
+
 package assistant
 
 import (
@@ -140,137 +142,12 @@ func TestInlineTurnRegistersWithoutAnAppAndReadsFullText(t *testing.T) {
 	}
 }
 
-type memViewError struct {
-	errors    []string
-	reported  bool
-	createdAt time.Time
-}
-
-type memInlineViewStore struct {
-	*memStore
-	vmu                  sync.Mutex
-	blocks               map[string]map[string]db.AssistantViewBlockRow
-	viewErrs             map[[3]string]*memViewError
-	passMarks            map[[2]string]time.Time
-	failRegisterKey      string
-	registrationAttempts []string
-	errorWrites          int
-}
-
-var (
-	_ Store           = (*memInlineViewStore)(nil)
-	_ inlineViewStore = (*memInlineViewStore)(nil)
-)
-
 func newMemInlineViewStore() *memInlineViewStore {
 	return &memInlineViewStore{
 		memStore:  &memStore{},
 		blocks:    map[string]map[string]db.AssistantViewBlockRow{},
 		viewErrs:  map[[3]string]*memViewError{},
 		passMarks: map[[2]string]time.Time{},
-	}
-}
-
-func (m *memInlineViewStore) RegisterAssistantViewBlock(_ context.Context, row db.AssistantViewBlockRow) (bool, error) {
-	m.vmu.Lock()
-	defer m.vmu.Unlock()
-	m.registrationAttempts = append(m.registrationAttempts, row.Key)
-	if m.failRegisterKey != "" && row.Key == m.failRegisterKey {
-		m.failRegisterKey = ""
-		return false, errors.New("transient block store failure")
-	}
-	conv := m.blocks[row.Conversation]
-	if conv == nil {
-		conv = map[string]db.AssistantViewBlockRow{}
-		m.blocks[row.Conversation] = conv
-	}
-	if _, exists := conv[row.Key]; exists {
-		return false, nil
-	}
-	conv[row.Key] = row
-	return true, nil
-}
-
-func (m *memInlineViewStore) AssistantViewBlockKeys(_ context.Context, conversation string) ([]string, error) {
-	m.vmu.Lock()
-	defer m.vmu.Unlock()
-	conv := m.blocks[conversation]
-	out := make([]string, 0, len(conv))
-	for k := range conv {
-		out = append(out, k)
-	}
-	slices.Sort(out)
-	return out, nil
-}
-
-func (m *memInlineViewStore) block(conversation, key string) (db.AssistantViewBlockRow, bool) {
-	m.vmu.Lock()
-	defer m.vmu.Unlock()
-	row, ok := m.blocks[conversation][key]
-	return row, ok
-}
-
-func (m *memInlineViewStore) RecordAssistantViewErrors(_ context.Context, conversation, machine, item string, problems []string, at time.Time) error {
-	if conversation == "" || machine == "" || item == "" {
-		return nil
-	}
-	m.vmu.Lock()
-	defer m.vmu.Unlock()
-	m.errorWrites++
-	scope := [2]string{conversation, machine}
-	if len(problems) == 0 {
-		if at.IsZero() {
-			if row := m.viewErrs[[3]string{conversation, machine, item}]; row != nil {
-				row.reported = true
-			}
-			return nil
-		}
-		if cur := m.passMarks[scope]; at.After(cur) {
-			m.passMarks[scope] = at
-		}
-		for k, row := range m.viewErrs {
-			if k[0] == conversation && k[1] == machine && !row.reported && (k[2] == item || row.createdAt.Before(at)) {
-				row.reported = true
-			}
-		}
-		return nil
-	}
-	passed := m.passMarks[scope]
-	if passed.IsZero() {
-		passed = time.Unix(0, 0).UTC()
-	}
-	redone := !at.IsZero() && !at.After(passed)
-	key := [3]string{conversation, machine, item}
-	if existing := m.viewErrs[key]; existing != nil {
-		if slices.Equal(existing.errors, problems) {
-			return nil
-		}
-		existing.errors = slices.Clone(problems)
-		existing.reported = redone
-		return nil
-	}
-	m.viewErrs[key] = &memViewError{errors: slices.Clone(problems), reported: redone, createdAt: at}
-	return nil
-}
-
-func (m *memInlineViewStore) pendingViewErrorItems(conversation, machine string) []string {
-	m.vmu.Lock()
-	defer m.vmu.Unlock()
-	var out []string
-	for k, row := range m.viewErrs {
-		if k[0] == conversation && k[1] == machine && !row.reported {
-			out = append(out, k[2])
-		}
-	}
-	slices.Sort(out)
-	return out
-}
-
-func (m *memInlineViewStore) ackViewErrorItem(conversation, machine, item string) {
-	m.vmu.Lock()
-	defer m.vmu.Unlock()
-	if row := m.viewErrs[[3]string{conversation, machine, item}]; row != nil {
-		row.reported = true
 	}
 }
 
@@ -296,10 +173,6 @@ func runtimePageTurns(items []proto.Item, turns int) []proto.Item {
 		}
 	}
 	return slices.Clone(items[start:])
-}
-
-func (m *memInlineViewStore) Feed(context.Context, string, time.Time, int) ([]db.FeedRow, error) {
-	return nil, nil
 }
 
 const antigravityInlineCard = "```persona-view\n" +
@@ -527,102 +400,6 @@ func TestInlineTurnRegistersFinalIDAfterSettleAndIsIdempotent(t *testing.T) {
 		}
 		if got := strings.Count(f.eventTypes(), "assistant_view_block"); got != 2 {
 			t.Fatalf("after idempotent replay: assistant_view_block count=%d, want 2 (%q)", got, f.eventTypes())
-		}
-	})
-}
-
-func TestInlineTurnRegistersWhenStoppedAssistantRevAdvances(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		f := newFakeHub()
-		f.ownModels = true
-		f.settings = &Settings{Timezone: "Asia/Shanghai"}
-		d := newFleetDevs()
-		d.add("mac", "Mac")
-		f.setSessions("mac") // transcript reads use the same machine the fleet lists
-		st := newMemInlineViewStore()
-		s := New(Options{Hub: f, Store: func() Store { return st }, Logf: testLogf(t), Devices: d})
-		ft := &fleetTest{t: t, s: s, d: d, f: f}
-		t.Cleanup(func() {
-			if q := s.fleet.q.ch; q != nil {
-				close(q)
-			}
-		})
-		const delay = time.Minute
-		f.mu.Lock()
-		f.hello.DoneDelayMS = delay.Milliseconds()
-		f.hello.Notify = assistantwire.NotifyTimings{DoneDelayMS: delay.Milliseconds(), LongTurnMS: 60_000}
-		f.mu.Unlock()
-
-		ctx := context.Background()
-		f.setSessions("mac") // the node's transcript reads go through the hub
-		machine, ok := s.fleetMachine("mac")
-		if !ok {
-			t.Fatal("missing fleet machine mac")
-		}
-		conversation := "agy-rev-advance"
-		card := `{"fallback":"Choose","sections":[{"items":[{"type":"button","title":"Yes","action":{"id":"yes","reply":"Choose yes"}}]}]}`
-		text := "Options:\n```persona-view\n" + card + "\n```\n"
-
-		ft.sessions("mac", proto.Session{
-			SessionID: conversation,
-			Agent:     "agy",
-			Cwd:       machine.assistantCwd(),
-			Status:    proto.StatusWorking,
-			Rev:       1780,
-			UpdatedAt: time.Now(),
-		})
-		synctest.Wait()
-
-		// Turn ends before native transcript export; only the temporary item id is available.
-		f.setItems(proto.Item{ID: "1785#0", Seq: 1785, Role: "assistant", Kind: proto.KindText, Text: text})
-		ft.sessions("mac", proto.Session{
-			SessionID: conversation,
-			Agent:     "agy",
-			Cwd:       machine.assistantCwd(),
-			Status:    proto.StatusDone,
-			Rev:       1785,
-			LastText:  "Options",
-			UpdatedAt: time.Now(),
-		})
-		synctest.Wait()
-
-		keys, err := st.AssistantViewBlockKeys(ctx, conversation)
-		if err != nil || !slices.Equal(keys, []string{"1785#0/0"}) {
-			t.Fatalf("after TurnEnded: keys=%v err=%v", keys, err)
-		}
-		if got := strings.Count(f.eventTypes(), "assistant_view_block"); got != 1 {
-			t.Fatalf("after TurnEnded: assistant_view_block count=%d, want 1 (%q)", got, f.eventTypes())
-		}
-
-		// Native transcript flushes while still within the settle window, advancing rev to 1790.
-		f.setItems(proto.Item{ID: "1790@abcd#1", Seq: 1790, Role: "assistant", Kind: proto.KindText, Text: text})
-		ft.sessions("mac", proto.Session{
-			SessionID: conversation,
-			Agent:     "agy",
-			Cwd:       machine.assistantCwd(),
-			Status:    proto.StatusDone,
-			Rev:       1790,
-			LastText:  "Options",
-			UpdatedAt: time.Now(),
-		})
-		synctest.Wait()
-
-		keys, err = st.AssistantViewBlockKeys(ctx, conversation)
-		if err != nil || !slices.Equal(keys, []string{"1785#0/0", "1790@abcd#1/0"}) {
-			t.Fatalf("after rev advance: keys=%v err=%v", keys, err)
-		}
-		if got := strings.Count(f.eventTypes(), "assistant_view_block"); got != 2 {
-			t.Fatalf("after rev advance: assistant_view_block count=%d, want 2 (%q)", got, f.eventTypes())
-		}
-
-		// Once afterSettle fires later, re-registration is idempotent and emits no duplicate event.
-		elapse(delay)
-		keys, err = st.AssistantViewBlockKeys(ctx, conversation)
-		if err != nil || !slices.Equal(keys, []string{"1785#0/0", "1790@abcd#1/0"}) {
-			t.Fatalf("after settleDelay: keys=%v err=%v", keys, err)
-		}
-		if got := strings.Count(f.eventTypes(), "assistant_view_block"); got != 2 {
-			t.Fatalf("after settleDelay: assistant_view_block count=%d, want 2 (%q)", got, f.eventTypes())
 		}
 	})
 }

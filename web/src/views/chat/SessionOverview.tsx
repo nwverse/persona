@@ -15,6 +15,7 @@ import { tsMs, workDuration } from "../../lib/work-groups";
 import type { Item, Session } from "../../lib/types";
 import { AgentMark } from "../../ui/AgentMark";
 import { cx, useNow } from "../../ui/atoms";
+import { DisclosureBody, DisclosureHeader, DisclosureSection } from "../../ui/DisclosureSection";
 import { Icon, type IconName } from "../../ui/icons";
 import { StatusMark } from "../../ui/StatusMark";
 import { usePanelMotion } from "../../ui/use-panel-motion";
@@ -158,20 +159,19 @@ function SwarmRoster({ mid, sid }: { mid: string; sid: string }) {
     unknown: t("chat-sessionoverview.swarm_unknown"),
   };
   return (
-    <details data-swarm-roster className="group border-t border-line py-2">
-      <summary className="flex min-h-11 w-full cursor-pointer list-none items-center gap-2 rounded-control px-1 text-left text-xs hover:bg-hover [&::-webkit-details-marker]:hidden">
+    <DisclosureSection data-swarm-roster className="border-t border-line py-2" chevron="end" chevronSize={13} chevronClassName="text-ink-3"
+      headerClassName="flex min-h-11 w-full min-w-0 items-center gap-2 rounded-control px-1 text-xs hover:bg-hover" header={<>
         <Icon name="agent" size={15} className="shrink-0 text-ink-3" />
         <span className="flex-1 font-semibold text-ink-2">{t("chat-sessionoverview.swarm")}</span>
         <span className="shrink-0 text-ink-3 tabular-nums">{t("chat-sessionoverview.swarm_workers", { count: workers.length })}</span>
-        <Icon name="chevron" size={13} className="shrink-0 text-ink-3 group-open:rotate-180" />
-      </summary>
+      </>}>
       <ul className="mt-1 flex flex-col gap-0.5">
         {workers.map(({ name, state }) => <li key={name} className="flex min-h-9 items-center gap-2 px-2 py-1.5 text-xs">
           <span className="min-w-0 flex-1 truncate text-ink" title={name}>{name}</span>
           <span className={cx("shrink-0", state === "working" ? "text-accent-ink" : "text-ink-3")}>{labels[state] ?? labels.unknown}</span>
         </li>)}
       </ul>
-    </details>
+    </DisclosureSection>
   );
 }
 
@@ -354,13 +354,8 @@ function SubagentsSection({
 
       {ended.length > 0 && (
         <div data-subagents-group="ended" className={running.length > 0 ? "mt-2" : "mt-1.5"}>
-          <button
-            type="button"
-            data-subagents-ended-toggle
-            aria-expanded={endedOpen}
-            onClick={() => setEndedOpen((v) => !v)}
-            className="flex min-h-9 w-full items-center gap-2 rounded-control px-2 text-left text-xs hover:bg-hover"
-          >
+          <DisclosureHeader open={endedOpen} onToggle={() => setEndedOpen((v) => !v)} chevron="end" chevronSize={13} chevronClassName="text-ink-3"
+            testId="subagents-ended-toggle" className="flex min-h-9 w-full items-center gap-2 rounded-control px-2 text-xs hover:bg-hover">
             {!endedOpen && (
               <span data-subagents-ended-avatars className="subagent-avatar-stack flex shrink-0 items-center" aria-hidden>
                 {avatars.map(({ item }) => (
@@ -373,15 +368,14 @@ function SubagentsSection({
                 ? t("chat-sessionoverview.group_ended", { count: ended.length })
                 : t("chat-sessionoverview.ended_count", { count: ended.length })}
             </span>
-            <Icon name="chevron" size={13} className={cx("shrink-0 text-ink-3 transition-transform", endedOpen && "rotate-180")} />
-          </button>
-          {endedOpen && (
+          </DisclosureHeader>
+          <DisclosureBody open={endedOpen} lazy>
             <ul className="mt-0.5 flex flex-col gap-0.5">
               {ended.map((row) => (
                 <SubagentListRow key={row.item.key} row={row} now={now} onOpen={onOpen} />
               ))}
             </ul>
-          )}
+          </DisclosureBody>
         </div>
       )}
     </section>
@@ -402,12 +396,11 @@ function FinishedTasks({ finished, session, onOpenOutput, onJumpToCall }: Pick<O
   if (!ended.length) return null;
   return (
     <section className="pb-3">
-      <button type="button" aria-expanded={open} onClick={() => setOpen(!open)}
-        className="flex min-h-9 w-full items-center gap-2 rounded-control px-2 text-left text-xs text-ink-2 hover:bg-hover">
+      <DisclosureHeader open={open} onToggle={() => setOpen(!open)} chevron="end" chevronSize={13} chevronClassName="text-ink-3"
+        className="flex min-h-9 w-full items-center gap-2 rounded-control px-2 text-xs text-ink-2 hover:bg-hover">
         <Icon name="check" size={14} className="text-green" />
         <span className="flex-1 truncate whitespace-nowrap">{t("chat-sessionoverview.finished_count", { count: ended.length })}</span>
-        <Icon name="chevron" size={13} className={cx("text-ink-3", open && "rotate-180")} />
-      </button>
+      </DisclosureHeader>
       {open && (
         <ul ref={list} className="divide-y divide-line rounded-control border border-line">
           {ended.map(({ id, task, title, call, at, startedAt }) => {

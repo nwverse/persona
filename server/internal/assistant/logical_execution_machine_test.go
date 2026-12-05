@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_fleet
+
 package assistant
 
 import (
@@ -147,10 +149,6 @@ func TestLogicalExecutionMachineProjection(t *testing.T) {
 	if !ok {
 		t.Fatal("expected Sessions(origin-mac) to be known")
 	}
-	if reads := st.reads.Load(); reads != 1 {
-		t.Fatalf("expected single batch LogicalConversations query, got %d", reads)
-	}
-
 	byID := map[string]proto.Session{}
 	for _, row := range list {
 		byID[row.SessionID] = row

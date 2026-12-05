@@ -1,13 +1,14 @@
+//go:build !assistant_shard || assistant_fleet
+
 package assistant
 
 import (
 	"context"
 	"encoding/json"
 	"errors"
-	"net/http/httptest"
+	"net/http"
 	"regexp"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -21,108 +22,6 @@ import (
 // The Agents business (agents_*.go, docs/assistant/agent-work.md): the triage of a stopped turn, what the manager does about
 // it, its cards and their answers, the switches. The hub's machine "box" is the fake's; what the hub shows of it is
 // the hub's tests' (hub/agents_link_test.go).
-
-// workStarted is workStartedObserved for a turn that just began.
-func (s *Service) workStarted(ctx context.Context, machine, sid string, now time.Time) {
-	s.workStartedObserved(ctx, machine, sid, now, true)
-}
-
-// The unit tests read the snapshot right after a change.
-func init() { workPublishDelay = 0 }
-
-func workService(t *testing.T) (*Service, *fakeHub) {
-	t.Helper()
-	f := newFakeHub()
-	f.sessions["box"] = nil
-	s := newTestService(t, f)
-	s.work.switches = &TriageSwitches{Enabled: true, AutoContinue: true, Wake: true, Decide: true}
-	return s, f
-}
-
-var turnEnd = time.Date(2026, 1, 2, 9, 0, 0, 0, time.UTC)
-
-// stopped is a session as the hub lists it once its turn ended unseen.
-func stopped(id, last string) proto.Session {
-	return proto.Session{SessionID: id, Title: "修登录", Cwd: "/code/app", Status: proto.StatusDone, State: proto.StateUnread,
-		UpdatedAt: turnEnd, LastText: last}
-}
-
-// apiErrorTurn is stopped with the model API error its turn ended in (the hub's turn_error).
-func apiErrorTurn(id, errText string) proto.Session {
-	c := stopped(id, errText)
-	c.TurnError = errText
-	return c
-}
-
-func entryOf(t *testing.T, s *Service, sid string) db.SessionWork {
-	t.Helper()
-	e, ok := s.workEntry([2]string{"box", sid})
-	if !ok {
-		t.Fatalf("no work entry for %s", sid)
-	}
-	return e
-}
-
-// triage triages sid's turn on box as the hub lists it now.
-func triage(t *testing.T, s *Service, sid string) {
-	t.Helper()
-	ctx := context.Background()
-	v := s.newWorkView(ctx)
-	c, ok := v.session("box", sid)
-	if !ok {
-		t.Fatalf("no session %s", sid)
-	}
-	s.triageTurn(ctx, v, "box", c)
-}
-
-// sentToAgents are the session.send the manager made, as "session: text".
-func (f *fakeHub) sentToAgents() []string {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	var out []string
-	for _, p := range f.agentSent {
-		out = append(out, p["session_id"].(string)+": "+p["text"].(string))
-	}
-	return out
-}
-
-// answerCard is the user's answer to card id (manager.action).
-func answerCard(t *testing.T, s *Service, id string, r proto.Resolution) {
-	t.Helper()
-	raw, _ := json.Marshal(r)
-	if _, err := s.Action(context.Background(), Action{Op: "answer", InteractionID: id, Answer: raw}); err != nil {
-		t.Fatal(err)
-	}
-}
-
-// serveAs is an app's request as the hub relays it, from a device with role ("" a full one).
-func serveAs(s *Service, role, method, path, body string) *httptest.ResponseRecorder {
-	r := httptest.NewRequest(method, path, strings.NewReader(body))
-	if role != "" {
-		r.Header.Set(RoleHeader, role)
-	}
-	w := httptest.NewRecorder()
-	s.ServeHTTP(w, r)
-	return w
-}
-
-func serve(s *Service, method, path, body string) *httptest.ResponseRecorder {
-	return serveAs(s, "", method, path, body)
-}
-
-func reportOf(t *testing.T, s *Service, sid string) (proto.WorkState, bool) {
-	t.Helper()
-	r := s.workReport(context.Background())
-	if r == nil {
-		t.Fatal("no report")
-	}
-	for _, w := range r.Sessions {
-		if w.SessionID == sid {
-			return w.Work, true
-		}
-	}
-	return proto.WorkState{}, false
-}
 
 func TestTransientErrors(t *testing.T) {
 	for text, want := range map[string]bool{
@@ -419,7 +318,7 @@ func TestDecisionCard(t *testing.T) {
 	ruleCard(t, s, "s1", "等你选方案", decision...)
 	cards := s.workCards()
 	if len(cards) != 1 || len(cards[0].Questions) != 2 || cards[0].Questions[0].Options[0].Label != "用 D4" ||
-		cards[0].SessionTitle != "修登录" || cards[0].Summary != "等你选方案" || !cards[0].ExpiresAt.Equal(turnEnd.Add(workCardTTL)) {
+		cards[0].SessionTitle != "修登录" || cards[0].Summary != "等你选方案" || !cards[0].NoHandBack || !cards[0].ExpiresAt.Equal(turnEnd.Add(workCardTTL)) {
 		t.Fatalf("cards %+v", cards)
 	}
 	if w, _ := reportOf(t, s, "s1"); w.InteractionID != wireids.InteractionID(cards[0].ID) || w.Line != "等你选方案" {
@@ -715,55 +614,6 @@ func TestGoldenAgentTriage(t *testing.T) {
 	golden(t, "agent_triage_input.task_approved", prompts.RenderAgentTriageInput(prompts.AgentTriageInput{Now: "2026-01-02 09:00 Fri",
 		Agent: "修登录", Machine: "示例电脑", Reply: "质检还在跑", ApprovedWait: "发布质检跑完", ApprovedThen: "推进后续发布", ApprovedByTask: true}))
 	golden(t, "agent_answer", renderAnswer([]agentAnswerItem{{"用哪个方案？", "用 D4"}, {"要不要推到 beta？", "先不推"}}, ""))
-}
-
-// workMemStore is a store with session_work and its events in memory, as Postgres keeps them.
-type workMemStore struct {
-	memStore
-	wmu    sync.Mutex
-	rows   map[[2]string]db.SessionWork
-	events []db.WorkEvent
-	// eventLag makes each event insert take this long, as a database round trip does (the service writes them
-	// in the background, #4179).
-	eventLag time.Duration
-}
-
-func (m *workMemStore) PutSessionWork(_ context.Context, w db.SessionWork) error {
-	m.wmu.Lock()
-	defer m.wmu.Unlock()
-	if m.rows == nil {
-		m.rows = map[[2]string]db.SessionWork{}
-	}
-	m.rows[[2]string{w.MachineID, w.SessionID}] = w
-	return nil
-}
-
-func (m *workMemStore) SessionWorks(_ context.Context, since time.Time) ([]db.SessionWork, error) {
-	m.wmu.Lock()
-	defer m.wmu.Unlock()
-	var out []db.SessionWork
-	for _, w := range m.rows {
-		if w.TurnAt.After(since) || w.WakeAt != nil && (w.Work.CI != nil || w.Work.On == proto.WaitTransient) || !w.Work.RetiredAt.IsZero() && w.UpdatedAt.After(since) {
-			out = append(out, w)
-		}
-	}
-	return out, nil
-}
-
-func (m *workMemStore) PruneSessionWork(context.Context, time.Time) error { return nil }
-
-func (m *workMemStore) AddWorkEvent(_ context.Context, e db.WorkEvent) error {
-	time.Sleep(m.eventLag)
-	m.wmu.Lock()
-	defer m.wmu.Unlock()
-	m.events = append(m.events, e)
-	return nil
-}
-
-func (m *workMemStore) WorkEvents(context.Context, time.Time) ([]db.WorkEvent, error) {
-	m.wmu.Lock()
-	defer m.wmu.Unlock()
-	return append([]db.WorkEvent(nil), m.events...), nil
 }
 
 // The manager restarts: what it found and the cards it had out come back from the database (a card whose machine is
@@ -1263,5 +1113,306 @@ func TestApprovedWaitIsNotAskedAgain(t *testing.T) {
 	triage(t, s2, "s1")
 	if e := entryOf(t, s2, "s1"); e.WakeAt != nil || e.InteractionID != "" {
 		t.Fatalf("approval outlived the user's own message: %+v", e)
+	}
+}
+
+const testBrokenModelRouteError = "There's an issue with the selected model (provider/missing-model). It may not exist or you may not have access to it. Run /model to pick a different model."
+
+func brokenModelCardFixture(t *testing.T, supervised bool) (*Service, *fakeHub, Todo, proto.Interaction) {
+	t.Helper()
+	ft := newFleetTest(t)
+	s, f := ft.s, ft.f
+	on := true
+	f.setHello(func(h *Hello) { h.Agents.Delegate.Enabled = &on })
+	turn := time.Now().UTC().Truncate(time.Second)
+	row := apiErrorTurn("s1", testBrokenModelRouteError)
+	row.MachineID, row.UpdatedAt = "mac", turn
+	ft.d.setSessions("mac", []proto.Session{row})
+	f.setSessions("mac", row)
+
+	var todo Todo
+	if supervised {
+		f.settings = &Settings{Main: "main-conv"}
+		todo = Todo{
+			ID:          "todo_broken_model",
+			Title:       "Arbitrate report",
+			Origin:      "main-conv",
+			Supervision: &Supervision{Supervisor: "main-conv"},
+			Agents: []TodoAgent{{
+				MachineID: "mac",
+				SessionID: row.SessionID,
+			}},
+		}
+		putTodo(s, todo)
+	}
+
+	question := workT("en", "model_error_ask", map[string]any{"error": testBrokenModelRouteError})
+	w := proto.WorkState{
+		Phase:  proto.WorkBlocked,
+		On:     proto.WaitUser,
+		TurnAt: turn,
+		Questions: []proto.Question{{
+			Question: question,
+			Options:  []proto.QuestionOption{{Label: answerLabel("en", answerHandled)}, {Label: answerLabel("en", answerSkip)}},
+		}},
+	}
+	ix := workCard("mac", row, w, "work_broken_model")
+	w.InteractionID = wireids.InteractionID(ix.ID)
+	entry := db.SessionWork{MachineID: "mac", SessionID: row.SessionID, TurnAt: turn, InteractionID: ix.ID, Work: w}
+	s.work.mu.Lock()
+	s.work.init()
+	s.work.entries[[2]string{"mac", row.SessionID}] = &entry
+	s.work.cards[ix.ID] = ix
+	s.work.loaded = true
+	s.work.mu.Unlock()
+	putPending(s, &pending{ix: ix, local: func(ctx context.Context, r proto.Resolution) error {
+		_, err := s.workAnswer(ctx, ix.ID, r)
+		return err
+	}})
+	return s, f, todo, ix
+}
+
+func TestModelRouteCustomAnswerHandsOffToSupervisor(t *testing.T) {
+	s, f, todo, ix := brokenModelCardFixture(t, true)
+	question := ix.Questions[0].Question
+	if err := s.resolve(ix.ID, proto.Resolution{Answers: map[string]string{question: "Switch to Gemini 4"}}); err != nil {
+		t.Fatalf("resolve custom answer on broken model card: %v", err)
+	}
+	if got := f.sentToAgents(); len(got) != 0 {
+		t.Fatalf("custom answer was sent to broken-model session: %v", got)
+	}
+	if cards := s.workCards(); len(cards) != 0 {
+		t.Fatalf("broken-model card still pending: %+v", cards)
+	}
+	stored, ok := s.workEntry([2]string{"mac", "s1"})
+	if !ok || !stored.Work.Deferred {
+		t.Fatalf("expected deferred work entry after handoff, got ok=%v work=%+v", ok, stored.Work)
+	}
+	s.supervise.mu.Lock()
+	g, pending := s.supervise.pending[todo.ID+"|"+sigIdle]
+	s.supervise.mu.Unlock()
+	if !pending || !g.Handoff || !strings.Contains(g.Detail, "Switch to Gemini 4") {
+		t.Fatalf("supervisor signal missing replacement instruction: pending=%v signal=%+v", pending, g)
+	}
+}
+
+func TestModelRouteReanswerHandsOffToSupervisor(t *testing.T) {
+	s, f, todo, ix := brokenModelCardFixture(t, true)
+	question := ix.Questions[0].Question
+	skipLabel := answerLabel("en", answerSkip)
+	res := proto.Resolution{
+		AnsweredBy: proto.AnsweredByAssistant,
+		Reason:     "skip first",
+		Answers:    map[string]string{question: skipLabel},
+	}
+	if err := s.resolve(ix.ID, res); err != nil {
+		t.Fatalf("assistant answer: %v", err)
+	}
+	// Persist the assistant-delegated resolution in the interaction store as resolveAnswer records it.
+	if st, ok := s.store().(*fleetMem); ok {
+		st.fmu.Lock()
+		st.recs = append(st.recs, db.InteractionRecord{Interaction: ix, Status: "resolved", Resolution: &res})
+		st.status[ix.ID] = "resolved"
+		st.res[ix.ID] = &res
+		st.fmu.Unlock()
+	}
+
+	code, err := s.reanswer(context.Background(), ix.ID, map[string]string{question: "Switch to Gemini 4"})
+	if code != 0 || err != nil {
+		t.Fatalf("reanswer returned (%d, %v), want (0, nil)", code, err)
+	}
+	if got := f.sentToAgents(); len(got) != 0 {
+		t.Fatalf("reanswer sent to broken-model session: %v", got)
+	}
+	if !strings.Contains(f.eventTypes(), "interaction_reanswered") {
+		t.Fatalf("missing interaction_reanswered event: %s", f.eventTypes())
+	}
+	s.supervise.mu.Lock()
+	g, pending := s.supervise.pending[todo.ID+"|"+sigIdle]
+	s.supervise.mu.Unlock()
+	if !pending || !g.Handoff || !strings.Contains(g.Detail, "Switch to Gemini 4") {
+		t.Fatalf("supervisor signal missing reanswer handoff: pending=%v signal=%+v", pending, g)
+	}
+}
+
+func TestModelRouteStandaloneCustomAnswerRefusedWithoutSend(t *testing.T) {
+	s, f, _, ix := brokenModelCardFixture(t, false)
+	question := ix.Questions[0].Question
+
+	err := s.resolve(ix.ID, proto.Resolution{Answers: map[string]string{question: "Switch to Gemini 4"}})
+	var rpcErr *rpc.Error
+	if !errors.As(err, &rpcErr) || rpcErr.Code != errModelRouteUnavailable.Code {
+		t.Fatalf("expected %s error, got %v", errModelRouteUnavailable.Code, err)
+	}
+	if got := f.sentToAgents(); len(got) != 0 {
+		t.Fatalf("refused answer still sent to session: %v", got)
+	}
+	if cards := s.workCards(); len(cards) != 1 {
+		t.Fatalf("expected card to remain pending after refusal, got %+v", cards)
+	}
+
+	// Standalone reanswer on an assistant-resolved card returns 409 Conflict without sending.
+	delegatedIx := ix
+	delegatedIx.ID = "work_broken_reanswer"
+	delegatedRes := proto.Resolution{
+		AnsweredBy: proto.AnsweredByAssistant,
+		Reason:     "skip first",
+		Answers:    map[string]string{question: answerLabel("en", answerSkip)},
+	}
+	if st, ok := s.store().(*fleetMem); ok {
+		st.fmu.Lock()
+		st.recs = append(st.recs, db.InteractionRecord{Interaction: delegatedIx, Status: "resolved", Resolution: &delegatedRes})
+		st.status[delegatedIx.ID] = "resolved"
+		st.res[delegatedIx.ID] = &delegatedRes
+		st.fmu.Unlock()
+	}
+	code, reErr := s.reanswer(context.Background(), delegatedIx.ID, map[string]string{question: "Switch to Gemini 4"})
+	if code != http.StatusConflict || !errors.Is(reErr, errModelRouteUnavailable) {
+		t.Fatalf("expected 409 errModelRouteUnavailable from reanswer, got (%d, %v)", code, reErr)
+	}
+	if got := f.sentToAgents(); len(got) != 0 {
+		t.Fatalf("reanswer refusal still sent to session: %v", got)
+	}
+
+	// Explicit "Continue" option stays allowed when the user fixed the provider externally.
+	if err := s.resolve(ix.ID, proto.Resolution{Answers: map[string]string{question: answerLabel("en", answerHandled)}}); err != nil {
+		t.Fatalf("continue option unexpectedly refused: %v", err)
+	}
+	if got := f.sentToAgents(); len(got) != 1 || !strings.Contains(got[0], continueText) {
+		t.Fatalf("expected explicit Continue to send %q, got %v", continueText, got)
+	}
+}
+
+func TestModelRouteCustomAnswerRefusedWhenSupervisionOff(t *testing.T) {
+	s, f, _, ix := brokenModelCardFixture(t, true)
+	f.settings = &Settings{Main: "main-conv", AutoSupervisionMode: supervisionModeOff}
+	s.prefs.mu.Lock()
+	s.prefs.cached = &Settings{Main: "main-conv", AutoSupervisionMode: supervisionModeOff}
+	s.prefs.mu.Unlock()
+	question := ix.Questions[0].Question
+
+	err := s.resolve(ix.ID, proto.Resolution{Answers: map[string]string{question: "Switch to Gemini 4"}})
+	var rpcErr *rpc.Error
+	if !errors.As(err, &rpcErr) || rpcErr.Code != errModelRouteUnavailable.Code {
+		t.Fatalf("expected %s error with supervision off, got %v", errModelRouteUnavailable.Code, err)
+	}
+	if got := f.sentToAgents(); len(got) != 0 {
+		t.Fatalf("custom answer sent while supervision off: %v", got)
+	}
+	if cards := s.workCards(); len(cards) != 1 {
+		t.Fatalf("card should stay pending when supervision cannot accept handoff, got %+v", cards)
+	}
+}
+
+func TestModelRouteFallbackUnavailableRefusesTypedContinue(t *testing.T) {
+	ft := newFleetTest(t)
+	s, f := ft.s, ft.f
+	turn := time.Now().UTC().Truncate(time.Second)
+	row := apiErrorTurn("s1", fallbackRouteError)
+	row.MachineID, row.UpdatedAt = "mac", turn
+	row.ModelFallback = refusalFallback()
+	ft.d.setSessions("mac", []proto.Session{row})
+	f.setSessions("mac", row)
+
+	question := workT("en", "model_error_ask", map[string]any{"error": fallbackRouteError})
+	w := proto.WorkState{
+		Phase:  proto.WorkBlocked,
+		On:     proto.WaitUser,
+		TurnAt: turn,
+		Questions: []proto.Question{{
+			Question: question,
+			Options:  []proto.QuestionOption{{Label: answerLabel("en", answerSkip)}},
+		}},
+	}
+	ix := workCard("mac", row, w, "work_fallback_unavailable")
+	w.InteractionID = wireids.InteractionID(ix.ID)
+	s.work.mu.Lock()
+	s.work.init()
+	s.work.entries[[2]string{"mac", row.SessionID}] = &db.SessionWork{MachineID: "mac", SessionID: row.SessionID, TurnAt: turn, InteractionID: ix.ID, Work: w}
+	s.work.cards[ix.ID] = ix
+	s.work.loaded = true
+	s.work.mu.Unlock()
+	putPending(s, &pending{ix: ix, local: func(ctx context.Context, r proto.Resolution) error {
+		_, err := s.workAnswer(ctx, ix.ID, r)
+		return err
+	}})
+
+	err := s.resolve(ix.ID, proto.Resolution{Answers: map[string]string{question: answerLabel("en", answerHandled)}})
+	var rpcErr *rpc.Error
+	if !errors.As(err, &rpcErr) || rpcErr.Code != errModelRouteUnavailable.Code {
+		t.Fatalf("expected %s error on typed continue for fallback-unavailable card, got %v", errModelRouteUnavailable.Code, err)
+	}
+	if got := f.sentToAgents(); len(got) != 0 {
+		t.Fatalf("typed continue sent on fallback-unavailable card: %v", got)
+	}
+}
+
+// A stopped Agent cannot receive Continue, but the manager can still retire its own card. Resolving that card removes
+// the pending count that made the offline session Needs you and kept archive disabled (#6600).
+func TestStoppedAgentWorkCardDismissClearsNeedsYou(t *testing.T) {
+	ft := newFleetTestNoStore(t)
+	s := ft.s
+	turn := time.Now().UTC().Truncate(time.Second)
+	row := stopped("s1", "API Error: model unavailable")
+	row.MachineID, row.Status, row.State = "mac", proto.StatusOffline, proto.StateOffline
+	row.UpdatedAt = turn
+	row.Capabilities = &proto.SessionCapabilities{Read: true, Terminal: true}
+	row.ReadOnlyReason = "stopped"
+	ft.d.setSessions("mac", []proto.Session{row})
+
+	question := "The model service failed. What next?"
+	w := proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitUser, TurnAt: turn, Questions: []proto.Question{{
+		Question: question,
+		Options:  []proto.QuestionOption{{Label: answerLabel("en", answerHandled)}, {Label: answerLabel("en", answerSkip)}},
+	}}}
+	ix := workCard("mac", row, w, "work_stopped")
+	if ix.Questions[0].Options[0].Action != "" || ix.Questions[0].Options[1].Action != proto.QuestionOptionDefer {
+		t.Fatalf("work-card actions were not explicit: %+v", ix.Questions[0].Options)
+	}
+	w.InteractionID = wireids.InteractionID(ix.ID)
+	entry := db.SessionWork{MachineID: "mac", SessionID: row.SessionID, TurnAt: turn, InteractionID: ix.ID, Work: w}
+	s.work.mu.Lock()
+	s.work.init()
+	s.work.entries[[2]string{"mac", row.SessionID}] = &entry
+	s.work.cards[ix.ID] = ix
+	s.work.loaded = true
+	s.work.mu.Unlock()
+	putPending(s, &pending{ix: ix, local: func(_ context.Context, r proto.Resolution) error {
+		_, err := s.workAnswer(context.Background(), ix.ID, r)
+		return err
+	}})
+
+	before := listed(t, s, "mac", row.SessionID)
+	if before.State != proto.StateNeedsYou || before.PendingInteractions != 1 || !agentArchiveBusy(before) {
+		t.Fatalf("pending stopped session: state %s, pending %d, busy %v", before.State, before.PendingInteractions, agentArchiveBusy(before))
+	}
+	if err := s.resolve(ix.ID, proto.Resolution{Answers: map[string]string{question: answerLabel("en", answerHandled)}}); err == nil {
+		t.Fatal("Continue was accepted for a stopped Agent")
+	} else {
+		var rpcErr *rpc.Error
+		if !errors.As(err, &rpcErr) || rpcErr.Code != "agent_stopped" {
+			t.Fatalf("Continue refusal: %v", err)
+		}
+	}
+	if got := ft.f.sentToAgents(); len(got) != 0 {
+		t.Fatalf("Continue sent to a stopped Agent: %v", got)
+	}
+	if got := listed(t, s, "mac", row.SessionID); got.State != proto.StateNeedsYou || got.PendingInteractions != 1 {
+		t.Fatalf("refused answer changed the pending card: %+v", got)
+	}
+
+	if err := s.resolve(ix.ID, proto.Resolution{Dismiss: true}); err != nil {
+		t.Fatalf("dismiss stopped Agent's work card: %v", err)
+	}
+	after := listed(t, s, "mac", row.SessionID)
+	if after.State != proto.StateOffline || after.PendingInteractions != 0 || agentArchiveBusy(after) {
+		t.Fatalf("after dismiss: state %s, pending %d, busy %v", after.State, after.PendingInteractions, agentArchiveBusy(after))
+	}
+	stored, ok := s.workEntry([2]string{"mac", row.SessionID})
+	if len(s.workCards()) != 0 || !ok || !stored.Work.Deferred {
+		t.Fatal("the manager did not retire the dismissed work card")
+	}
+	if got := ft.f.sentToAgents(); len(got) != 0 {
+		t.Fatalf("dismiss sent a message: %v", got)
 	}
 }

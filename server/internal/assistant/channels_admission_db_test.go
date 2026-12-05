@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_channels_ext
+
 package assistant
 
 import (
@@ -75,7 +77,6 @@ func TestPluginChannelCrashReplaysTopicInOrder(t *testing.T) {
 
 	after, f, node := admissionChannelService(t, true, store)
 	close(node.release)
-	setIntegrationsV2(t, after, true)
 	var notes []string
 	var notesMu sync.Mutex
 	f.answerApp(AppChannels, ChannelsSend, func(raw json.RawMessage) (any, error) {
@@ -162,10 +163,8 @@ func TestPluginChannelAdmissionCrashHelper(t *testing.T) {
 		return
 	}
 	s, _, node := admissionChannelService(t, true, openChannelDB(t, dsn))
-	setIntegrationsV2(t, s, false)
 	receiveDBAdmission(t, s, channel.Message{ID: "first", Thread: testLegacyThreadKey, Text: "First request."})
 	waitChannelTestSignal(t, node.entered)
-	setIntegrationsV2(t, s, true)
 	m := testDualThreadMessage()
 	m.ID, m.Text = "bridge", "Bridge request."
 	receiveDBAdmission(t, s, m)
@@ -339,36 +338,6 @@ func (h *channelReceiptTestHub) DeviceCall(ctx context.Context, call DeviceCall)
 		h.results[key] = raw
 	}
 	return raw, err
-}
-
-func openChannelDB(t *testing.T, dsn string) *db.DB {
-	t.Helper()
-	store, err := db.Open(t.Context(), dsn, db.ManagerSet)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(store.Close)
-	return store
-}
-
-func receiveDBAdmission(t *testing.T, service *Service, m channel.Message) {
-	t.Helper()
-	raw, err := json.Marshal(m)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := service.ChannelReceive(t.Context(), ChannelReceive{Channel: "examplechat", Message: raw, Action: "original-owner-action"}); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func channelReceipt(t *testing.T, store channelAdmissionStore, seq int64) db.ChannelAdmission {
-	t.Helper()
-	row, err := store.ChannelAdmission(t.Context(), seq)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return row
 }
 
 func waitChannelTestSignal(t *testing.T, signal <-chan struct{}) {

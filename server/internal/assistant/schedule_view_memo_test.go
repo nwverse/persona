@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_schedule
+
 package assistant
 
 import (
@@ -7,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/launcherlist"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -56,14 +59,11 @@ func taskViewReadsIn(trace []DeviceCall) (devices int, lists map[string]int) {
 func TestTasksViewMemoSharesDiscovery(t *testing.T) {
 	s, _, tasks := taskViewFixture(t)
 	// Expire the manager cache between reads to exercise the request's reuse (#22219).
-	cache := &s.models.launcherLists
-	cache.mu.Lock()
 	now := time.Now()
-	cache.now = func() time.Time {
-		now = now.Add(2 * launcherListCacheTTL)
+	s.models.launcherLists.UseClock(func() time.Time {
+		now = now.Add(2 * launcherlist.CacheTTL)
 		return now
-	}
-	cache.mu.Unlock()
+	})
 
 	var trace []DeviceCall
 	ctx := context.WithValue(t.Context(), deviceCallsForTest{}, &trace)
@@ -158,6 +158,7 @@ func TestTasksViewMemoSkipsLauncherRecovery(t *testing.T) {
 
 func TestTasksViewMemoLeavesFailedDiscoveryUnknown(t *testing.T) {
 	s, f, _ := taskViewFixture(t)
+	advance := launcherListTestClock(s)
 	f.mu.Lock()
 	remote := f.zshrc["remote"]
 	delete(f.zshrc, "remote")
@@ -182,6 +183,9 @@ func TestTasksViewMemoLeavesFailedDiscoveryUnknown(t *testing.T) {
 	f.mu.Lock()
 	f.zshrc["remote"] = remote
 	f.mu.Unlock()
+	// The launcher cache remembers the failed read for launcherlist.FailureTTL (#22271), so a view does not wait on a
+	// failing computer again; the request memo keeps nothing, so the first request past that window reads it anew.
+	advance(launcherlist.FailureTTL)
 	view, ok := s.taskView(ctx, "remote")
 	if !ok || view.Execution == nil || view.Execution.Fingerprint == "" || view.Execution.Agent != "claude" {
 		t.Fatalf("next request did not observe the recovered catalog: %+v", view.Execution)

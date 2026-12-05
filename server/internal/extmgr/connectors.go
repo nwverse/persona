@@ -36,6 +36,26 @@ import (
 // to the connector first. A connector may share a prefix with the hub's tools ("lark") as long as it does not offer
 // them; the hub's own then move to it (docs/plans/plan-connectors.md M4).
 func (h *Manager) addConnector(c connector.Connector) error {
+	if err := h.checkConnectorTools(c); err != nil {
+		return err
+	}
+	return h.connectors.Add(c)
+}
+
+// replaceConnector registers c by atomically replacing the connector already holding its id. It is the hand-off
+// path for a reserved id whose previous provider is the compiled-in module (the imessage module Remote -> the
+// official package's proc.Conn, #16271 T16271-5 follow-up): the hub-tool shadow check and the registry swap both
+// complete before the incumbent is dropped, so a refused replacement leaves the previous connector serving.
+func (h *Manager) replaceConnector(c connector.Connector) error {
+	if err := h.checkConnectorTools(c); err != nil {
+		return err
+	}
+	_, err := h.connectors.Replace(c)
+	return err
+}
+
+// checkConnectorTools refuses a connector that offers a tool the hub has itself ("kb_search", "phone_…").
+func (h *Manager) checkConnectorTools(c connector.Connector) error {
 	for _, t := range connector.ToolNames(c) {
 		for _, b := range h.builtinTools() {
 			if t == b || strings.HasSuffix(b, "_") && strings.HasPrefix(t, b) {
@@ -43,7 +63,7 @@ func (h *Manager) addConnector(c connector.Connector) error {
 			}
 		}
 	}
-	return h.connectors.Add(c)
+	return nil
 }
 
 // builtinTools are the names of every tool the hub offers besides connectors', whether or not it is set up to offer
@@ -595,6 +615,9 @@ func (h *Manager) restoreConnectorSwitches(ctx context.Context) {
 		}
 		ch := h.connectorChange(c.ID())
 		ch.mu.Lock()
+		// Startup runs applyIMessage (which publishes the Messages bridge and reconciles the switch) before this
+		// restore (startConnectors order); the single imessage derivation then applies the regime equation with
+		// readiness as an input.
 		h.restoreConnectorPreferences(c, cs, err, ch)
 		ch.mu.Unlock()
 	}
@@ -624,6 +647,10 @@ func (h *Manager) connectorOn(cs connectorSettings, id string) bool {
 	return on
 }
 
+// restoreSwitchesOf applies one registered connector's saved options and feeds, then its effective main switch.
+// For id imessage the switch is the single regime derivation imessageSwitchLocked (package equation with readiness
+// as an input; the built-in/other regimes keep the base stored-generic value), so every restore path computes the
+// same E and a pre-bridge package with no bridge stays off without a caller-supplied hold flag.
 func (h *Manager) restoreSwitchesOf(c connector.Connector, cs connectorSettings) {
 	if raw, ok := cs.Options[c.ID()]; ok {
 		if o, ok := connector.As[connector.Options](c); ok {
@@ -641,7 +668,11 @@ func (h *Manager) restoreSwitchesOf(c connector.Connector, cs connectorSettings)
 			}
 		}
 	}
-	if on := h.connectorOn(cs, c.ID()); h.connectors.Enabled(c.ID()) != on {
+	on := h.connectorOn(cs, c.ID())
+	if c.ID() == imessagewire.ID {
+		on = h.imessageSwitchLocked(c, on, false)
+	}
+	if h.connectors.Enabled(c.ID()) != on {
 		_ = h.connectors.SetEnabled(c.ID(), on)
 	}
 }

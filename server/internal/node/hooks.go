@@ -36,6 +36,7 @@ func (n *Node) listenHookSocket(ctx context.Context) (net.Listener, error) {
 	if err != nil {
 		return nil, err
 	}
+	n.refreshReadonlySocket(ctx)
 	// A node from an earlier hub connection may still be shutting down; if its cleanup (or anything else) removes
 	// our socket file, hooks silently fall back to the terminal. Re-create it whenever it disappears, or when another
 	// file took its place that nothing answers on (a node that started, listened and exited without unlinking: every
@@ -90,6 +91,9 @@ func (n *Node) listenOnce(ctx context.Context) (net.Listener, error) {
 	// of it while the file there is still it.
 	ln, fi, ok := keptView(path)
 	if !ok {
+		if err := prepareNodeSocketDir(path); err != nil {
+			return nil, err
+		}
 		_ = os.Remove(path)
 		raw, err := osproc.Listen("unix", path)
 		if err != nil {
@@ -98,6 +102,11 @@ func (n *Node) listenOnce(ctx context.Context) (net.Listener, error) {
 		// Never unlink on close: by then the path may belong to a newer node.
 		raw.(*osproc.UnixListener).SetUnlinkOnClose(false)
 		_ = os.Chmod(path, 0o600)
+		if err := verifyNodeSocketDACL(path); err != nil {
+			_ = raw.Close()
+			_ = os.Remove(path)
+			return nil, err
+		}
 		fi, _ = os.Stat(path)
 		ln = keepListener(path, raw, fi)
 	}
@@ -120,6 +129,10 @@ func (n *Node) listenOnce(ctx context.Context) (net.Listener, error) {
 }
 
 func (n *Node) serveSock(ctx context.Context, c net.Conn) {
+	if n.restrictReadonlySocket(ctx, c) {
+		c.Close()
+		return
+	}
 	defer c.Close()
 	if ctx.Err() != nil { // this node is going away (its listener closes): it answers nothing, not even a ping
 		return
@@ -251,7 +264,7 @@ func (n *Node) serveSock(ctx context.Context, c net.Conn) {
 			break
 		}
 		resp = n.handleNotify(ctx, req)
-	case "direction.create", "direction.progress": // personad create-direction / write-progress
+	case "direction.create", "direction.progress", "conversation.quiet_send": // personad create-direction / write-progress / quiet-send
 		if n.asideCaller(c) {
 			resp = map[string]any{"status": "unavailable", "error": asideScriptRefusal}
 			break
@@ -264,6 +277,12 @@ func (n *Node) serveSock(ctx context.Context, c net.Conn) {
 		} else {
 			resp = out
 		}
+	case nodeclient.DirectionFileKind: // personad file-session
+		if n.asideCaller(c) {
+			resp = map[string]any{"status": "unavailable", "error": asideScriptRefusal}
+			break
+		}
+		resp = n.handleDirectionFile(ctx, req)
 	case assistantwire.MethodDecisionRaise, assistantwire.MethodDecisionGet, assistantwire.MethodDecisionWithdraw:
 		if req.Kind != assistantwire.MethodDecisionGet && n.asideCaller(c) {
 			resp = assistantwire.OutsideDecisionReply{Code: "unavailable", Error: asideScriptRefusal}
@@ -277,6 +296,10 @@ func (n *Node) serveSock(ctx context.Context, c net.Conn) {
 	case "secret.env": // personad launch --ticket (secretenv.go)
 		resp = n.secretEnvFor(req)
 	case "mcp.tools":
+		if webBundleSessionReserved(req.SessionID) {
+			resp = map[string]any{"tools": []proto.Tool{}}
+			break
+		}
 		if req.A2AToken != "" {
 			resp = n.scopedA2AMCP(ctx, req)
 			break
@@ -330,6 +353,10 @@ func (n *Node) serveSock(ctx context.Context, c net.Conn) {
 	case "cli.call": // personad tg: the node, not the caller, says whether it is the assistant (clicall.go)
 		resp = n.cliCall(ctx, c, req)
 	case "mcp.call":
+		if webBundleSessionReserved(req.SessionID) {
+			resp = proto.TextResult(errWebBundleReviewSession.Error(), true)
+			break
+		}
 		req.Name = compat.MCPToolIdentity(req.Name)
 		if req.A2AToken != "" {
 			resp = n.scopedA2AMCP(ctx, req)
@@ -401,7 +428,7 @@ func (n *Node) serveSock(ctx context.Context, c net.Conn) {
 			mcpSID = n.guestMCPSessionID(sid)
 		}
 		params := map[string]any{"name": req.Name, "args": req.Args, "session_id": mcpSID,
-			"assistant": assistant, "guest": guest}
+			"assistant": assistant, "guest": guest, "op_id": mcpOpID(req.OpID)}
 		if req.Name == assistantwire.ExpandEventTool {
 			params["verified_event_caller"] = true
 		}

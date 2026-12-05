@@ -15,13 +15,26 @@ import { NeedsYouPulseDot } from './StatusMotionMarks';
 import { workspaceGridColumns, workspaceGridGutter, workspaceHorizontalPadding } from '../core/WorkspaceGrid';
 import { ClientModel } from '../models/ClientModel';
 import { HubProfile, ResourceRow, Wire } from '../models/Wire';
-import { DashboardPoint, MachineAgent, MachineAlert, MachineReading, formatMachineLoad, machineAgents, machineAlerts, machineBytes,
-  machineConcern, machineAgentTimeBeside, machineKey, machineOnline, machinePending, machinePercent, machineTokens, machineTokenTotal,
+import { DashboardPoint, MachineAgent, MachineAlert, MachineReading, formatGpuPercent, formatGpuSummaryText, formatGpuVramUsage, formatMachineLoad, machineAgents, machineAlerts, machineBytes,
+  machineConcern, machineAgentTimeBeside, machineGpus, machineKey, machineOnline, machinePending, machinePercent, machineTokens, machineTokenTotal,
   dashboardLabelTicks, dashboardTickLeft, machineTrace, machineAvatarSymbol, osFamily, percentOf } from '../models/MachineDashboard';
+import type { MachineGpuReading, MachineProblem } from '../models/MachineDashboard';
 import { nativeEnvironment } from '../platform/NativeEnvironment';
 import { MachineChart } from './MachineChart';
+import { MachineLimitSheet } from './MachineLimitSheet';
 import { MachineSubscriptionUsage,SubscriptionAccount } from '../models/MachineSubscriptionUsage';
 import { MachineSubscriptionCards } from './MachineSubscriptionCards';
+import { parseCoreUsages } from '../core/MachineOps';
+import {
+  MachineAlertChips,
+  MachineClipboardSection,
+  MachineComputerControlSection,
+  MachineCoreBarsCard,
+  MachineDesktopSection,
+  MachineEngineSection,
+  MachineNodeDoctorSection,
+  machineAlertDisplayLabel
+} from './MachineOpsSections';
 
 const MARKS: Record<string,Resource> = {
   'macos':$r('app.media.machine_os_macos'), 'ubuntu':$r('app.media.machine_os_ubuntu'), 'debian':$r('app.media.machine_os_debian'),
@@ -103,7 +116,7 @@ class ComputerCard {
     this.needs = this.agents.filter((a:MachineAgent) => a.counted === 'needs_you').length;
     this.working = this.agents.filter((a:MachineAgent) => a.counted === 'working').length;
     this.idle = this.agents.length - this.needs - this.working;
-    this.priority = machineConcern(this.raw,this.online,this.alerts,this.needs);
+    this.priority = machineConcern(this.raw,this.online,this.alerts,this.needs,sample?.latest);
     this.tokens = sample ? machineTokenTotal(Wire.object(sample.usage,'today')) : 0;
     this.stamp = JSON.stringify([this.key,row.raw,sample?.latest,sample?.usage,this.needs,this.working,this.idle]);
   }
@@ -156,6 +169,7 @@ export struct MachineDirectory {
   @Event onManage: () => void = () => {};
   @Event onMachine: (row: ResourceRow) => void = () => {};
   @Event onComputer: (row: ResourceRow) => void = () => {};
+  @Event onComputerUnlock: (row: ResourceRow) => void = () => {};
   @Event onDetails: (row: ResourceRow) => void = () => {};
   @Event onSession: (row: ResourceRow) => void = () => {};
   @Event onStorageMap: (row: ResourceRow) => void = () => {};
@@ -171,6 +185,11 @@ export struct MachineDirectory {
   @Local private range: number = 0;
   @Local private shownRange: number = 0;
   @Local private inspected: number = 0;
+  @Local private limitSheetOpen: boolean = false;
+  @Local private limitSheetMachineKey: string = '';
+  @Local private limitSheetMachineName: string = '';
+  @Local private limitSheetKind: 'processes' | 'open_files' = 'processes';
+  @Local private limitSheetFallback: MachineProblem | undefined = undefined;
   private revision: number = 0;
   private timer: number = -1;
   private bound: string = '';
@@ -197,7 +216,15 @@ export struct MachineDirectory {
       this.bound = identity; this.readings = new Map(); this.detailSample = undefined; this.expanded = false;
       this.inspected = 0; this.range = 0; this.shownRange = 0; this.failed = false;
     }
-    if (this.active && this.model.connected) this.load(this.revision,roster);
+    if (this.active && this.model.connected) {
+      if (this.selected) {
+        const owner = this.model.directoryOwnerFor(this.selected);
+        if (owner?.connected && !owner.demo && typeof owner.prefetchComputerStatus === 'function') {
+          owner.prefetchComputerStatus(this.selected).catch(() => {});
+        }
+      }
+      this.load(this.revision,roster);
+    }
   }
   private async load(revision:number, roster:boolean):Promise<void> {
     const root = this.model, epoch = root.connectionGeneration(), scope = root.scope();
@@ -360,12 +387,30 @@ export struct MachineDirectory {
       Text(label).fontSize(Tokens.typeSize('label', this.isCompact)).minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.typeMaxScale('label')).fontColor(Colors.secondary).maxLines(1)
     }.constraintSize({minWidth:'30%'}).flexGrow(1).flexShrink(0)
   }
-  @Builder tag(a:MachineAlert) {
-    Row({space:Tokens.spaceXs}) {
-      SymbolGlyph(a.severity === 2 ? $r('sys.symbol.exclamationmark_circle_fill') : $r('sys.symbol.exclamationmark_triangle_fill')).fontSize('12vp').fontColor([a.severity === 2 ? Colors.danger : Colors.working])
-      Text(tr(a.key)).fontSize(Tokens.typeSize('label', this.isCompact)).minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.typeMaxScale('label')).fontWeight(FontWeight.Medium).fontColor(Colors.ink)
-    }.padding({left:Tokens.spaceS,right:Tokens.spaceS,top:Tokens.spaceXs,bottom:Tokens.spaceXs}).borderRadius(Tokens.radiusCapsule)
-      .backgroundColor(a.severity === 2 ? Colors.dangerWash : Colors.workingWash)
+  private openLimitSheet(card: ComputerCard, alert: MachineAlert): void {
+    if (!alert.problem || (alert.kind !== 'processes' && alert.kind !== 'open_files')) return;
+    this.limitSheetMachineKey = card.key;
+    this.limitSheetMachineName = card.row.title && card.row.title !== card.row.id ? card.row.title : (card.row.title || card.row.id || tr('machine'));
+    this.limitSheetKind = alert.kind === 'open_files' ? 'open_files' : 'processes';
+    this.limitSheetFallback = alert.problem;
+    this.limitSheetOpen = true;
+  }
+
+  private liveLimitSample(): Record<string, Object> | undefined {
+    if (this.selected) return this.detailSample?.latest;
+    return this.readings.get(this.limitSheetMachineKey)?.latest;
+  }
+
+  @Builder limitSheetBuilder() {
+    if (this.limitSheetFallback) {
+      MachineLimitSheet({
+        machineName: this.limitSheetMachineName,
+        kind: this.limitSheetKind,
+        fallbackProblem: this.limitSheetFallback,
+        liveSample: this.liveLimitSample(),
+        onClose: () => { this.limitSheetOpen = false; }
+      })
+    }
   }
   private canViewScreen(row: ResourceRow): boolean {
     const owner = this.model.directoryOwnerFor(row);
@@ -414,9 +459,16 @@ export struct MachineDirectory {
           }
         }.layoutWeight(1).alignItems(HorizontalAlign.Start)
       }.width('100%').alignItems(VerticalAlign.Top)
-      if (c.alerts.length > 0) Flex({wrap:FlexWrap.Wrap,alignItems:ItemAlign.Center,alignContent:FlexAlign.Center,space:{main:LengthMetrics.vp(6),cross:LengthMetrics.vp(3)}}) {
-        ForEach(c.alerts,(a:MachineAlert) => { this.tag(a) },(a:MachineAlert) => a.key+String(a.severity))
-      }.width('100%')
+      if (c.alerts.length > 0) {
+        MachineAlertChips({
+          alerts: c.alerts,
+          compact: this.isCompact,
+          machineId: c.row.id,
+          hasStorageMap: true,
+          onSelectLimit: (a: MachineAlert) => this.openLimitSheet(c, a),
+          onSelectDisk: () => this.onStorageMap(c.row)
+        })
+      }
       if (c.online) Flex({wrap:FlexWrap.Wrap,alignItems:ItemAlign.Center,alignContent:FlexAlign.Center,space:{main:LengthMetrics.vp(8),cross:LengthMetrics.vp(4)}}) {
         this.count(tr('needs_you'),c.needs,Colors.needs,Colors.needsMark)
         this.count(tr('working'),c.working,Colors.working,Colors.workingMark)
@@ -431,6 +483,7 @@ export struct MachineDirectory {
       if (Wire.bool(c.raw,'node_mismatch') || Wire.bool(c.raw,'deploying')) Text(tr(Wire.bool(c.raw,'deploying') ? 'admin_node_deploying' : 'machine_update_needed'))
         .fontSize(Tokens.typeSize('caption', this.isCompact)).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption')).fontColor(Colors.working)
       if (!selected && c.online && c.sample && Object.keys(c.sample.latest).length) this.metrics(c.sample,Wire.number(c.system,'cores'))
+      if (!selected && c.online && c.sample && machineGpus(c.sample).length > 0) this.summaryGpuStrip(c.row.id, machineGpus(c.sample))
       if (!selected) {
         Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center, space: { main: LengthMetrics.vp(Tokens.spaceXs), cross: LengthMetrics.vp(Tokens.spaceXs) } }) {
           Button({type:ButtonType.Normal}) {
@@ -462,7 +515,7 @@ export struct MachineDirectory {
       .shadow(PhoneStyle.cardElevation(nativeEnvironment.dark))
       .onClick(() => { Haptics.tap(); if (selected) this.onDetails(c.row); else this.onMachine(c.row); })
       .accessibilityGroup(true).accessibilityText([c.row.title,this.status(c),this.hardware(c),c.online ? [c.needs+' '+tr('needs_you'),c.working+' '+tr('working'),c.idle+' '+tr('machine_agent_idle')].join(' · ') : this.reason(c),
-        ...c.alerts.map((a:MachineAlert) => tr(a.key))].filter((v:string) => !!v).join(' · ')).id(selected ? 'machines.selected' : 'machines.row')
+        ...c.alerts.map((a:MachineAlert) => machineAlertDisplayLabel(a))].filter((v:string) => !!v).join(' · ')).id(selected ? 'machines.selected' : 'machines.row')
   }
 
   private ageLabel(stamp: number): string {
@@ -767,7 +820,7 @@ export struct MachineDirectory {
       Row({space:5}) {
         Text(tile.title).fontSize(Tokens.typeSize('caption', this.isCompact)).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption')).fontColor(Colors.secondary).maxLines(2).flexShrink(1)
         if (alert) SymbolGlyph($r('sys.symbol.exclamationmark_circle_fill')).fontSize('13vp')
-          .fontColor([alert.severity === 2 ? Colors.danger : Colors.working]).accessibilityText(tr(alert.key))
+          .fontColor([alert.severity === 2 ? Colors.danger : Colors.working]).accessibilityText(machineAlertDisplayLabel(alert))
       }
       Text(tile.value).fontSize(Tokens.typeSize('pageTitle', this.isCompact)).minFontScale(Tokens.typeMinScale('pageTitle')).maxFontScale(Tokens.typeMaxScale('pageTitle')).fontFeature(Tokens.tabularNumerals).minFontSize(16).maxFontSize(22).maxLines(1).fontWeight(FontWeight.Bold).fontColor(Colors.ink)
       Text(tile.detail || ' ').fontSize(Tokens.typeSize('label', this.isCompact)).minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.typeMaxScale('label')).fontFeature(Tokens.tabularNumerals).minFontSize(9).maxFontSize(12)
@@ -841,9 +894,120 @@ export struct MachineDirectory {
       .border({width:PhoneStyle.surfaceEdgeWidth(0.5),color:PhoneStyle.cardBorder(nativeEnvironment.dark),radius:PhoneStyle.cardRadius})
       .shadow(PhoneStyle.cardElevation(nativeEnvironment.dark))
   }
+  @Builder summaryGpuStrip(machineId: string, gpus: MachineGpuReading[]) {
+    Column({ space: 6 }) {
+      ForEach(gpus.slice(0, 2), (gpu: MachineGpuReading) => {
+        Column({ space: 3 }) {
+          Row({ space: 6 }) {
+            Text(gpu.name)
+              .fontSize(Tokens.typeSize('label', this.isCompact))
+              .minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.typeMaxScale('label'))
+              .fontWeight(FontWeight.Medium).fontColor(Colors.ink)
+              .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
+            Text(formatGpuSummaryText(gpu) || '—')
+              .fontSize(Tokens.typeSize('label', this.isCompact))
+              .minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.typeMaxScale('label'))
+              .fontFeature(Tokens.tabularNumerals).fontColor(Colors.secondary).maxLines(1)
+          }.width('100%')
+          if (gpu.utilizationPercent >= 0 || gpu.memoryPercent >= 0) {
+            Progress({
+              value: Math.min(100, Math.max(0, gpu.utilizationPercent >= 0 ? gpu.utilizationPercent : gpu.memoryPercent)),
+              total: 100,
+              type: ProgressType.Linear
+            })
+              .width('100%').height(4).style({ strokeWidth: 4 })
+              .color((gpu.utilizationPercent >= 90 || gpu.memoryPercent >= 90) ? Colors.danger : (gpu.utilizationPercent >= 75 || gpu.memoryPercent >= 80) ? Colors.working : Colors.link)
+              .backgroundColor(Colors.control).accessibilityLevel('no')
+          }
+        }.width('100%').id('machines.card.gpu.' + machineId + '.' + String(gpu.index))
+      }, (gpu: MachineGpuReading) => String(gpu.index) + ':' + gpu.name + ':' + String(gpu.utilizationPercent) + ':' + String(gpu.memoryUsedBytes) + ':' + String(gpu.memoryTotalBytes) + ':' + String(gpu.tempC))
+    }.width('100%').padding({ left: 10, right: 10, top: 8, bottom: 8 }).borderRadius(Tokens.radiusControl)
+      .backgroundColor($r('app.color.machine_count_surface')).id('machines.card.gpus.' + machineId)
+  }
+
+  @Builder gpuDetailSection(gpus: MachineGpuReading[]) {
+    Column({ space: 8 }) {
+      Text(tr('gpu_section_title'))
+        .fontSize(Tokens.typeSize('caption', this.isCompact))
+        .minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption'))
+        .fontWeight(FontWeight.Medium).fontColor(Colors.secondary)
+        .padding({ left: 4 })
+      ForEach(gpus, (gpu: MachineGpuReading) => {
+        Column({ space: 6 }) {
+          Row({ space: 8 }) {
+            Text(tr('gpu_index_label').replace('{index}', String(gpu.index)))
+              .fontSize(Tokens.typeSize('label', this.isCompact))
+              .minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.typeMaxScale('label'))
+              .fontFeature(Tokens.tabularNumerals).fontColor(Colors.secondary)
+            Text(gpu.name)
+              .fontSize(Tokens.typeSize('secondary', this.isCompact))
+              .minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
+              .fontWeight(FontWeight.Bold).fontColor(Colors.ink)
+              .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
+            if (gpu.tempC > 0) {
+              Text(String(Math.round(gpu.tempC)) + '°C')
+                .fontSize(Tokens.typeSize('label', this.isCompact))
+                .minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.typeMaxScale('label'))
+                .fontFeature(Tokens.tabularNumerals)
+                .fontColor(gpu.tempC >= 85 ? Colors.danger : Colors.secondary)
+            }
+          }.width('100%')
+          Row({ space: 12 }) {
+            Column({ space: 3 }) {
+              Text(tr('gpu_utilization_label'))
+                .fontSize(Tokens.typeSize('label', this.isCompact))
+                .minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.typeMaxScale('label'))
+                .fontColor(Colors.secondary)
+              Text(formatGpuPercent(gpu.utilizationPercent))
+                .fontSize(Tokens.typeSize('bodyUi', this.isCompact))
+                .minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi'))
+                .fontFeature(Tokens.tabularNumerals).fontWeight(FontWeight.Bold).fontColor(Colors.ink)
+              if (gpu.utilizationPercent >= 0) {
+                Progress({ value: Math.min(100, gpu.utilizationPercent), total: 100, type: ProgressType.Linear })
+                  .width('100%').height(4).style({ strokeWidth: 4 })
+                  .color(gpu.utilizationPercent >= 90 ? Colors.danger : gpu.utilizationPercent >= 75 ? Colors.working : Colors.link)
+                  .backgroundColor(Colors.control).accessibilityLevel('no')
+              }
+            }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+            Column({ space: 3 }) {
+              Text(tr('gpu_memory_label'))
+                .fontSize(Tokens.typeSize('label', this.isCompact))
+                .minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.typeMaxScale('label'))
+                .fontColor(Colors.secondary)
+              Text(formatGpuVramUsage(gpu.memoryUsedBytes, gpu.memoryTotalBytes))
+                .fontSize(Tokens.typeSize('bodyUi', this.isCompact))
+                .minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi'))
+                .fontFeature(Tokens.tabularNumerals).fontWeight(FontWeight.Bold).fontColor(Colors.ink)
+                .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+              if (gpu.memoryPercent >= 0) {
+                Progress({ value: Math.min(100, gpu.memoryPercent), total: 100, type: ProgressType.Linear })
+                  .width('100%').height(4).style({ strokeWidth: 4 })
+                  .color(gpu.memoryPercent >= 90 ? Colors.danger : gpu.memoryPercent >= 80 ? Colors.working : Colors.positive)
+                  .backgroundColor(Colors.control).accessibilityLevel('no')
+              }
+            }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+          }.width('100%')
+        }
+        .width('100%')
+        .padding(12)
+        .backgroundColor(Colors.card(this.selected !== undefined))
+        .borderRadius(PhoneStyle.cardRadius)
+        .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(nativeEnvironment.dark), radius: PhoneStyle.cardRadius })
+        .shadow(PhoneStyle.cardElevation(nativeEnvironment.dark))
+        .id('machines.gpu.' + String(gpu.index))
+      }, (gpu: MachineGpuReading) => String(gpu.index) + ':' + gpu.name + ':' + String(gpu.utilizationPercent) + ':' + String(gpu.memoryUsedBytes) + ':' + String(gpu.memoryTotalBytes) + ':' + String(gpu.tempC))
+    }.width('100%').alignItems(HorizontalAlign.Start).id('machines.gpus')
+  }
+
   @Builder monitor() {
     Column({space:Tokens.inset}) {
       if (this.liveTiles.length) this.liveGrid()
+      if (this.cards[0]?.online && this.detailSample && machineGpus(this.detailSample).length > 0) {
+        this.gpuDetailSection(machineGpus(this.detailSample))
+      }
+      if (this.cards[0]?.online && this.detailSample && parseCoreUsages(this.detailSample.latest).length > 1) {
+        MachineCoreBarsCard({ cores: parseCoreUsages(this.detailSample.latest), elevated: this.selected !== undefined })
+      }
       Row({space:2}) {
         ForEach(RANGE_LABELS,(key:string,i:number) => {
           Button({type:ButtonType.Normal}) {
@@ -928,6 +1092,7 @@ export struct MachineDirectory {
       .shadow(PhoneStyle.cardElevation(nativeEnvironment.dark))
   }
   build() {
+    Stack() {
     Refresh({refreshing:$$this.refreshing}) {
       List({space:Tokens.inset}) {
         if (this.selected) {
@@ -940,6 +1105,55 @@ export struct MachineDirectory {
             ListItem() { this.monitor() }
             ListItem() { this.section(tr('system')) }
             ListItem() { this.systemCard(this.cards[0]) }
+            if (this.cards[0].row.isLinuxDesktop()) {
+              ListItem() {
+                MachineDesktopSection({
+                  model: this.model,
+                  row: this.cards[0].row,
+                  online: this.cards[0].online,
+                  onOpenVnc: (row: ResourceRow): void => {
+                    const owner = this.model.directoryOwnerFor(row);
+                    if (this.active && this.selected?.key() === row.key() && !!owner && owner.connected && !owner.demo) {
+                      this.onComputer(row);
+                    }
+                  }
+                })
+              }
+            } else {
+              ListItem() {
+                MachineComputerControlSection({
+                  model: this.model,
+                  row: this.cards[0].row,
+                  online: this.cards[0].online,
+                  onOpenScreen: (row: ResourceRow, unlock: boolean): void => {
+                    if (unlock) this.onComputerUnlock(row);
+                    else this.onComputer(row);
+                  }
+                })
+              }
+            }
+            ListItem() {
+              MachineClipboardSection({
+                model: this.model,
+                row: this.cards[0].row,
+                online: this.cards[0].online
+              })
+            }
+            ListItem() {
+              MachineNodeDoctorSection({
+                model: this.model,
+                row: this.cards[0].row,
+                online: this.cards[0].online
+              })
+            }
+            ListItem() {
+              MachineEngineSection({
+                model: this.model,
+                row: this.cards[0].row,
+                online: this.cards[0].online,
+                onUpdated: (): void => this.sync(true)
+              })
+            }
           } else if (this.loading) ListItem() { LoadingProgress().width(28).height(28) }
           else ListItem() { Text(tr('machine_time_unavailable')).fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontColor(Colors.secondary).padding(14) }
         } else {
@@ -995,5 +1209,14 @@ export struct MachineDirectory {
       this.sync(true); this.refreshing=this.active && this.model.connected;
     }).width('100%').height('100%').backgroundColor(Colors.listGroup(this.selected !== undefined))
       .onAreaChange((_:Area,area:Area)=>{ const w=Number(area.width); if (Number.isFinite(w) && w>0 && Math.abs(w-this.paneWidth)>0.5) this.paneWidth=w; })
+    Column() {}.width(0).height(0)
+      .bindSheet($$this.limitSheetOpen, this.limitSheetBuilder(), {
+        height: SheetSize.LARGE,
+        showClose: false,
+        dragBar: true,
+        backgroundColor: Colors.sheetBackground,
+        onDisappear: () => { this.limitSheetOpen = false; }
+      })
+    }.width('100%').height('100%')
   }
 }

@@ -15,6 +15,7 @@ import { usageKey } from "../../lib/turn-usage";
 import type { Item } from "../../lib/types";
 import { ENGINE_SWITCH_KIND } from "../../lib/engine-switch";
 import { isApprovalResult } from "../../lib/injected";
+import { parseInternalCardReview } from "../../lib/internal-card-review";
 import { planCardStep, turnWorkId, workBlocks, type ToolStep, type WorkNode } from "../../lib/work-groups";
 import { NO_WORKFLOW_CALLS } from "../../lib/workflows";
 import { channelOf, useChannels } from "../../lib/channel-source";
@@ -22,7 +23,7 @@ import { splitQuotes } from "../../lib/drafts";
 import { cx, EASE } from "../../ui/atoms";
 import { ChannelMark, OriginMark } from "../../ui/ChannelMark";
 import { openerFrom, type ExternalOrigin } from "../../lib/conversation-origins";
-import { Markdown } from "../../ui/Markdown";
+import { MarkdownOnDemand } from "../../ui/MarkdownOnDemand";
 import { CardConversation, CardItem } from "../../ui/AssistantCard";
 import { cardReply } from "../../lib/assistant-blocks";
 import { InjectedHint, LoopTick, MergedBubble, PeerMessage } from "./Messages";
@@ -49,6 +50,8 @@ import { useFoldScroll } from "./fold-scroll";
 import { useChatContext } from "./chat-context";
 import { useFreshWords } from "./fresh-words";
 import { Icon } from "../../ui/icons";
+import { DisclosureButton } from "../../ui/Disclosure";
+import { DisclosureBody, DisclosureHeader } from "../../ui/DisclosureSection";
 import { WorkGroup, WorkNodes, type WorkProps } from "./WorkGroup";
 import { turnChanges, turnChangesHeight } from "../../lib/turn-changes";
 import { useTurnChangesShown } from "../../lib/turn-changes-shown";
@@ -58,7 +61,7 @@ import { t } from "../../i18n";
 import { useMessageFeedback } from "../../lib/message-send";
 import { segmentItemIds } from "../../lib/chat-search";
 import { useReveal } from "./search-reveal";
-import { inOpenedFold, useWorkGroupExpansion } from "./expanded";
+import { inOpenedFold, useExpanded, useWorkGroupExpansion } from "./expanded";
 
 // a finished reply's Sources row (#9132): its chunk loads only for a turn that looked something up on the web
 const TurnSources = lazy(() => import("./TurnSources").then((m) => ({ default: m.TurnSources })));
@@ -264,8 +267,8 @@ export function UserBubble({ msg, mid, sid, pending, sendState, dimmed, gutterSt
   ) : render();
 }
 
-/** The bubble's words, folded to ten lines past fourteen; the fold scrolls (the wheel, a trackpad, a finger), with a
- *  fade at its bottom while there is more (fold-scroll.ts). `dimmed` (offline waiting or failed/in-doubt): 0.6 opacity,
+/** The bubble's words, folded to ten lines past fourteen; the fold scrolls (the wheel, a trackpad, a finger), fading
+ *  each edge that has more past it (fold-scroll.tsx). `dimmed` (offline waiting or failed/in-doubt): 0.6 opacity,
  *  the same fold. A leading `> ` block ("Quote") is a folded quote card at its top instead of `>` lines (Quote.tsx). */
 function BubbleText({ text, quotes, forwards, blocks, fromCard, ts, mid, sid, own, dimmed, gutterState, gutterProcessing, inline }: {
   text: string; quotes?: string[]; forwards: Context[]; blocks: Context[]; fromCard?: string;
@@ -295,7 +298,7 @@ function BubbleText({ text, quotes, forwards, blocks, fromCard, ts, mid, sid, ow
     <div
       ref={ref}
       {...fold}
-      className={`text-[length:var(--chat-body)] leading-[1.6] whitespace-pre-wrap [overflow-wrap:anywhere] ${folded ? `${FOLDED} user-bubble-fade` : ""}`}
+      className={`text-[length:var(--chat-body)] leading-[1.6] whitespace-pre-wrap [overflow-wrap:anywhere] ${folded ? FOLDED : ""}`}
       data-folded={folded || undefined}
       data-bubble-text
     >
@@ -324,11 +327,7 @@ function BubbleText({ text, quotes, forwards, blocks, fromCard, ts, mid, sid, ow
           </div>
         )}
       </div>
-      {long && (
-        <button type="button" onClick={() => setOpen((o) => !o)} aria-expanded={open} className="rounded-[6px] px-1.5 py-0.5 text-[12px] font-medium whitespace-nowrap text-ink-3 transition-colors hover:bg-hover-2 hover:text-ink-2">
-          {open ? t("chat-segmentview.collapse") : t("chat-segmentview.expand")}
-        </button>
-      )}
+      {long && <DisclosureButton kind="full" open={open} onToggle={() => setOpen((o) => !o)} />}
       {inline?.details}
     </div>
   );
@@ -406,7 +405,7 @@ export const Answer = memo(function Answer({ item, streaming, mid, sid, fade, st
       <div className={ANSWER} data-answer={live ? "streaming" : true} data-source-fingerprint={item?.source_fingerprint} data-items={item?.id}>
         {/* the cards in it are this item's blocks (ui/AssistantCard.tsx): `<item id>/<n>` */}
         <CardItem.Provider value={item?.id ? { id: item.id, text } : null}>
-          <Markdown text={text} mid={mid} cwd={cwd} replyItem={item?.id} streaming={live || undefined} fade={fade || undefined} lineBreaks />
+          <MarkdownOnDemand text={text} mid={mid} cwd={cwd} replyItem={item?.id} streaming={live || undefined} fade={fade || undefined} lineBreaks />
         </CardItem.Provider>
       </div>
       {full.more}
@@ -644,9 +643,15 @@ export const SegmentView = memo(function SegmentView({
     </Suspense>
   );
   const moveAnswer = latestAnswer && wasLive.current && typeof document !== "undefined";
-  return (
-    <section ref={box} className={offscreen ? "seg-cv flex flex-col gap-3.5" : "flex flex-col gap-3.5"} style={guess} data-segment data-comment-turn={seg.user?.id}>
-      {mounted ? <Fragment>
+  const internalReview = useMemo(() => (!trace ? parseInternalCardReview(seg.user) : null), [trace, seg.user]);
+  const [reviewOpen, setReviewOpen] = useExpanded(`${scope}review:${seg.id}`);
+  useReveal(scope, internalReview ? revealIds : [], () => {
+    if (reviewOpen) return;
+    setReviewOpen(true);
+    return () => setReviewOpen(false);
+  });
+  const segmentBody = (
+    <Fragment>
       {/* the first message the conversation's new engine got (#5054): the switch divider above it, the user's words below */}
       {seg.engineSwitch && <EngineSwitchDivider sw={seg.engineSwitch} id={seg.id} item={switchItem(seg)} mid={mid} sid={sid} />}
       {seg.user && (renderTraceInput?.(seg.user, mid, sid) ?? (
@@ -660,7 +665,8 @@ export const SegmentView = memo(function SegmentView({
           : isLoopTick(seg.user) ? <LoopTick msg={seg.user} />
           : <UserBubble msg={seg.user} mid={mid} sid={sid} />))}
       {/* the reply below came from another model than the one before it (cindy: after the message that started it) */}
-      {seg.modelChange && <ModelChangeDivider from={seg.modelChange.from} to={seg.modelChange.to} />}
+      {/* a Persona conversation's upstream refusal says why on this line, its notice drawing nothing (#23233) */}
+      {seg.modelChange && <ModelChangeDivider from={seg.modelChange.from} to={seg.modelChange.to} refusal={lineStyle === "assistant" ? seg.modelChange.refusal : undefined} />}
       {live && <Fragment key="before-words">{beforeWords}</Fragment>}
       <WorkNodes nodes={nodes.slice(0, cut)} p={p} live={live} fade liveAnswerTarget={moveAnswer && narrationInWork ? workAnswer : undefined} />
       {liveRow}
@@ -676,7 +682,26 @@ export const SegmentView = memo(function SegmentView({
       {own.some(botmuxStep) && <Suspense key="botmux-replies" fallback={null}><BotmuxPart steps={own} mid={mid} /></Suspense>}
       {sourced && <Suspense key="turn-sources" fallback={null}><TurnSources steps={own} /></Suspense>}
       {changes && <LazyTurnChanges key="turn-changes" changes={changes} mid={mid} sid={sid} cwd={cwd} />}
-      </Fragment> : <div className="whitespace-pre-wrap" style={{ blockSize: "var(--seg-est)" }} data-segment-placeholder>{placeholder}</div>}
+    </Fragment>
+  );
+  return (
+    <section ref={box} className={offscreen ? "seg-cv flex flex-col gap-3.5" : "flex flex-col gap-3.5"} style={guess} data-segment data-comment-turn={seg.user?.id}>
+      {mounted ? (
+        internalReview ? (
+          <div data-internal-card-review={internalReview.source} className="rounded-control border border-line bg-inset/60 px-3 py-2">
+            <DisclosureHeader open={reviewOpen} onToggle={() => setReviewOpen((v) => !v)} chevron="end" chevronSize={11} chevronClassName="text-ink-3"
+              className="flex w-full min-w-0 items-center gap-2 text-label text-ink-2 transition-colors hover:text-ink">
+              <Icon name="eye" size={13} stroke={2} className="shrink-0 text-ink-3" />
+              <span className="min-w-0 flex-1 truncate">
+                {t(live ? "chat-delegate.review_turn_live" : "chat-delegate.review_turn_done", { source: internalReview.source })}
+              </span>
+            </DisclosureHeader>
+            <DisclosureBody open={reviewOpen} lazy className="mt-2.5 flex flex-col gap-3.5 border-t border-line pt-2.5">{segmentBody}</DisclosureBody>
+          </div>
+        ) : (
+          segmentBody
+        )
+      ) : <div className="whitespace-pre-wrap" style={{ blockSize: "var(--seg-est)" }} data-segment-placeholder>{placeholder}</div>}
     </section>
   );
 });

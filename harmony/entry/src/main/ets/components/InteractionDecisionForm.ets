@@ -1,13 +1,16 @@
 import { IconActions } from '../design/IconActions';
 import { composerReadingSize } from '../core/ComposerSize';
 import { agentReplyBodySize } from '../core/Markdown';
-import { PhoneStyle } from '../design/PhoneStyle';
+import { CraftDualShadowUnderlay, CraftSpecularTopRim, PhoneStyle } from '../design/PhoneStyle';
+import type { ApprovalStepperAnswers, ApprovalStepperChoice, ApprovalStepperQuestion } from '../core/VisualCraft';
+import { BeautifulApprovalCard } from './BeautifulUI';
 import { LengthMetrics } from '@kit.ArkUI';
 import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironment';
 import { PhoneOutlineIcon } from '../design/PhoneOutlineIcon';
 import { QuestionDraft } from '../models/QuestionWorkspace';
 import { Symbols } from '../design/Symbols';
 import { MarkdownText } from './MarkdownText';
+import { OutboundSenderPicker } from './OutboundSenderPicker';
 import { RuleSuggestionBar } from './RuleSuggestionBar';
 import { PermissionDiffView } from './PermissionDiffView';
 import { SecretHandoffForm, SecretRunForm } from './SecretCardsForm';
@@ -19,7 +22,15 @@ import { util } from '@kit.ArkTS';
 import { HttpFailure } from '../platform/HubTransport';
 import type { PermissionDiff } from '../core/PermissionDiff';
 import { extractPermissionDiff } from '../core/PermissionDiff';
+import type { OutboundSenderState } from '../core/OutboundSenders';
+import {
+  isPermissionEditedTextBlank,
+  isPermissionTextEdited,
+  outboundSenderErrorKey,
+  pickAvailableSenderKey
+} from '../core/OutboundSenders';
 import { delegateContextDisplay } from '../core/DelegateDecisions';
+import { describeAnsweredBy, describeAnsweredVia, extractCardProvenance } from '../core/SupervisionFleet';
 import {
   InteractionChoice, InteractionSchemaField, InteractionValidation,
   interactionCardAgent, interactionCanHandBack, interactionQuestionHeader, interactionPermissionTool, interactionPermissionSubject, interactionSessionAllowance, interactionAllowanceScope,
@@ -29,7 +40,10 @@ import {
   interactionElicitationMode, interactionElicitationSupported, interactionElicitationUrl, interactionHistoryResolution,
   interactionPermissionFieldPlaceholder, interactionPlanTitle, interactionQuestionOptions,
   interactionSchemaFields, interactionSkipReason, interactionScreenCanCancel, interactionScreenMulti, interactionScreenOptions,
-  interactionScreenQuestion, interactionScreenSubmitLabel, validateInteractionElicitation
+  interactionScreenQuestion, interactionScreenSubmitLabel, validateInteractionElicitation,
+  interactionSenderOptions, interactionHasSenderOptions, interactionHasEditableText, interactionEditableText,
+  interactionOccurrenceKey, interactionSenderState, interactionPermissionOffersAlways,
+  interactionCanUseOwnerApprovalPhrase, interactionPermissionAnsweredEcho
 } from '../models/InteractionDecision';
 import { Tokens } from '../design/Tokens';
 import { Colors } from '../design/Colors';
@@ -52,7 +66,7 @@ export struct InteractionDecisionForm {
   @Local private planNaturalHeight: number = 0;
   @Local private skipReasonOpen: boolean = false;
   @Local private denyExplaining: boolean = false;
-  @Monitor('request.id') resetSkipReason(): void { this.skipReasonOpen = false; this.denyExplaining = false; }
+  @Monitor('request', 'request.id', 'request.raw') resetSkipReason(): void { this.skipReasonOpen = false; this.denyExplaining = false; }
   @Computed get dockPlanPreview(): string {
     return this.taskPlanSource().split('\n',31).slice(0,30).join('\n');
   }
@@ -176,12 +190,18 @@ export struct InteractionDecisionForm {
   @Local questionOptions: Record<string, InteractionChoice[]> = {};
   @Local questionPicks: Record<string, string[]> = Wire.payload([], []) as Record<string, string[]>;
   @Local formValues: Record<string, Object> = Wire.payload([], []);
+  @Local private senderChoice: string = '';
+  @Local private editedTextDraft: string = '';
+  @Local private editingOutboundText: boolean = false;
+  @Local private activeOccurrenceKey: string = '';
   private cachedDiffKey: string = '';
   private cachedDiffValue: PermissionDiff | undefined = undefined;
+  private cachedStepperKey: string = '';
+  private cachedStepperQuestions: ApprovalStepperQuestion[] = [];
 
   aboutToAppear(): void { this.resetForm(); if (this.draft && this.draft.id === this.request.id && this.draft.raw === this.request.raw && this.draft.owns(this.draftSession)) { const text: Record<string, string> = {}, picks: Record<string, string[]> = {}; Object.keys(this.draft.text).forEach((key: string) => text[key] = this.draft!.text[key]); Object.keys(this.draft.picks).forEach((key: string) => picks[key] = this.draft!.picks[key].slice()); this.textValues = text; this.questionPicks = picks; } }
   aboutToDisappear(): void { this.fullPlan=false; if (interactionScreenSecret(this.request)) this.screenText = ''; if (this.draft && this.draft.id === this.request.id && this.draft.raw === this.request.raw) this.draft.save(this.textValues, this.questionPicks, this.draftSession); }
-  @Monitor('request.id', 'request.raw') requestChanged(): void { this.resetForm(); }
+  @Monitor('request', 'request.id', 'request.raw', 'request.machine', 'request.session') requestChanged(): void { this.resetForm(); }
   @Monitor('request.revision') revisionChanged(): void {
     this.selectedScreen = '';
     this.screenOptions = [];
@@ -200,12 +220,69 @@ export struct InteractionDecisionForm {
     this.openedUrl = '';
     this.busy = false;
     this.deferred = false;
+    this.senderChoice = '';
+    this.editedTextDraft = interactionEditableText(this.request);
+    this.editingOutboundText = false;
+    this.activeOccurrenceKey = interactionOccurrenceKey(this.request);
     this.textValues = Wire.payload([], []) as Record<string, string>;
     this.questionPicks = Wire.payload([], []) as Record<string, string[]>;
     this.formValues = interactionElicitationDefaults(this.request);
     const choices: Record<string, InteractionChoice[]> = {};
     if (this.request.kind === 'question') this.request.fields.forEach((field: DecisionField) => choices[field.key] = interactionQuestionOptions(this.request, field.key));
     this.questionOptions = choices;
+  }
+
+  private ensureOccurrenceScoped(): void {
+    const currentKey = interactionOccurrenceKey(this.request);
+    if (currentKey !== this.activeOccurrenceKey) {
+      this.senderChoice = '';
+      this.editedTextDraft = interactionEditableText(this.request);
+      this.editingOutboundText = false;
+      this.activeOccurrenceKey = currentKey;
+    }
+  }
+
+  private permissionSenderState(): OutboundSenderState {
+    const choice = this.activeOccurrenceKey === interactionOccurrenceKey(this.request) ? this.senderChoice : '';
+    return interactionSenderState(this.request, choice);
+  }
+
+  private selectPermissionSender(key: string): void {
+    if (!this.canRespond()) return;
+    this.ensureOccurrenceScoped();
+    const picked = pickAvailableSenderKey(interactionSenderOptions(this.request), key);
+    if (picked) this.senderChoice = picked;
+  }
+
+  private currentEditedTextDraft(): string {
+    return this.activeOccurrenceKey === interactionOccurrenceKey(this.request)
+      ? this.editedTextDraft
+      : interactionEditableText(this.request);
+  }
+
+  private isEditingOutboundText(): boolean {
+    return this.activeOccurrenceKey === interactionOccurrenceKey(this.request)
+      ? this.editingOutboundText
+      : false;
+  }
+
+  private permissionTextEdited(): boolean {
+    if (!interactionHasEditableText(this.request)) return false;
+    return isPermissionTextEdited(true, interactionEditableText(this.request), this.currentEditedTextDraft());
+  }
+
+  private permissionEditedTextBlank(): boolean {
+    if (!interactionHasEditableText(this.request)) return false;
+    return isPermissionEditedTextBlank(true, interactionEditableText(this.request), this.currentEditedTextDraft());
+  }
+
+  private permissionHasDenyReason(): boolean {
+    return (this.denyExplaining || this.selected === 'deny') && (this.textValues['feedback'] || '').trim().length > 0;
+  }
+
+  private permissionOffersAlways(): boolean {
+    const denyReason = this.permissionHasDenyReason() ? (this.textValues['feedback'] || '') : '';
+    return interactionPermissionOffersAlways(this.request, this.currentEditedTextDraft(), denyReason);
   }
 
   private persistQuestionDraft(): void { if (this.request.kind === 'question' && this.draft && this.draft.id===this.request.id && this.draft.raw===this.request.raw && this.draft.owns(this.draftSession) && this.admission()) this.draft.save(this.textValues, this.questionPicks, this.draftSession); }
@@ -352,8 +429,7 @@ export struct InteractionDecisionForm {
     if (this.request.kind === 'plan' || this.request.kind === 'permission') {
       if (!this.selected) return false;
       if (this.selected === 'deny') return true;
-      if (this.request.kind === 'permission') return !this.request.fields.some((field: DecisionField) =>
-        field.required && !(this.textValues[field.key] || '').trim());
+      if (this.request.kind === 'permission') return this.permissionAllowed();
       return true;
     }
     if (this.request.kind === 'question') return this.request.fields.length > 0 && this.request.fields.every((field: DecisionField) =>
@@ -393,6 +469,13 @@ export struct InteractionDecisionForm {
           const value = (this.textValues[field.key] || '').trim();
           if (value) values[field.key] = value;
         });
+        const senderState = this.permissionSenderState();
+        if (senderState.hasOptions && senderState.effectiveKey) {
+          values['selected_sender'] = senderState.effectiveKey;
+        }
+        if (this.permissionTextEdited()) {
+          values['edited_text'] = this.currentEditedTextDraft();
+        }
       }
     } else if (this.request.kind === 'screen') {
       values['options'] = this.screenOptions;
@@ -446,6 +529,11 @@ export struct InteractionDecisionForm {
 
   private ownerApprovalTargetAvailable(): boolean {
     if (this.readOnly || !this.ownerApprovalPhrase()) return false;
+    const senderState = this.permissionSenderState();
+    const denyReason = this.permissionHasDenyReason() ? (this.textValues['feedback'] || '') : '';
+    if (!interactionCanUseOwnerApprovalPhrase(this.request, senderState.selectedKey, this.currentEditedTextDraft(), denyReason)) {
+      return false;
+    }
     const raw = interactionRawData(this.request);
     const machine = this.request.machine || Wire.text(raw, 'machine_id') || this.model.selected.machine;
     const session = this.request.session || Wire.text(raw, 'session_id') || this.model.selected.session ||
@@ -502,8 +590,15 @@ export struct InteractionDecisionForm {
     }).catch((err: Object) => {
       if (request === this.request && request.raw === raw && this.admission()) {
         Haptics.error();
-        if (err instanceof HttpFailure && ['secret_handoff_elsewhere', 'secret_run_env_elsewhere'].includes(err.code)) {
-          this.model.error = err.code;
+        if (err instanceof HttpFailure) {
+          const senderErr = outboundSenderErrorKey(err.status, err.code, err.rawBody, err.message);
+          if (senderErr) {
+            this.model.error = senderErr;
+          } else if (['secret_handoff_elsewhere', 'secret_run_env_elsewhere', 'outbound_card_only'].includes(err.code)) {
+            this.model.error = err.code;
+          } else if (!this.model.error) {
+            this.model.error = 'failed';
+          }
         } else if (!this.model.error) {
           this.model.error = 'failed';
         }
@@ -530,6 +625,10 @@ export struct InteractionDecisionForm {
       if (!interactionScreenCanCancel(this.request)) return;
     } else if (this.request.kind === 'elicitation' && (option === 'decline' || option === 'cancel')) {
       // Decline and cancel remain available when a form is unsupported or incomplete.
+    } else if (this.request.kind === 'permission' && option === 'allow_session' && !this.permissionOffersAlways()) {
+      return;
+    } else if (this.request.kind === 'permission' && option !== 'deny' && !this.permissionAllowed()) {
+      return;
     } else if (!this.canSubmit()) return;
     const values = option === 'dismiss' || this.request.kind === 'question' && option === 'cancel' || this.request.kind === 'elicitation' && option !== 'accept' ?
       Wire.payload([], []) : this.answerValues();
@@ -544,7 +643,19 @@ export struct InteractionDecisionForm {
         this.onResolved();
       }
     })
-      .catch((err: Object) => { if (request===this.request && request.raw===raw && this.admission()) { Haptics.error(); if (err instanceof HttpFailure && err.code) this.model.error = err.code; else if (!this.model.error) this.model.error='failed'; } })
+      .catch((err: Object) => {
+        if (request===this.request && request.raw===raw && this.admission()) {
+          Haptics.error();
+          if (err instanceof HttpFailure) {
+            const senderErr = outboundSenderErrorKey(err.status, err.code, err.rawBody, err.message);
+            if (senderErr) this.model.error = senderErr;
+            else if (err.code) this.model.error = err.code;
+            else if (!this.model.error) this.model.error = 'failed';
+          } else if (!this.model.error) {
+            this.model.error = 'failed';
+          }
+        }
+      })
       .finally(() => { if (request===this.request && request.raw===raw) this.busy=false; });
   }
 
@@ -566,10 +677,20 @@ export struct InteractionDecisionForm {
       else if (result['approve'] === false) rows.push(tr('deny'));
       if (Wire.text(result, 'feedback')) rows.push(Wire.text(result, 'feedback'));
     } else if (this.request.kind === 'permission') {
-      if (result['allow'] === true) rows.push(tr('allow'));
-      else if (result['allow'] === false) rows.push(tr('deny'));
-      const msg = Wire.text(result, 'message') || Wire.text(result, 'feedback');
-      if (msg) rows.push(msg);
+      const echo = interactionPermissionAnsweredEcho(this.request);
+      if (echo) {
+        if (echo.denyReason) {
+          rows.push(tr('decision_denied_reason').replace('{reason}', echo.denyReason));
+        } else {
+          const base = tr(echo.outcomeKey);
+          rows.push(echo.senderLabel ? base + ' · ' + echo.senderLabel : base);
+        }
+      } else {
+        if (result['allow'] === true) rows.push(tr('allow'));
+        else if (result['allow'] === false) rows.push(tr('deny'));
+        const msg = Wire.text(result, 'message') || Wire.text(result, 'feedback');
+        if (msg) rows.push(msg);
+      }
     } else if (this.request.kind === 'screen') {
       const choice = Wire.text(result, 'option_label');
       if (choice) rows.push(choice);
@@ -587,6 +708,14 @@ export struct InteractionDecisionForm {
     return rows.join('\n');
   }
 
+  private selectActionChoice(value: string): void {
+    this.selected = value;
+    if (this.request.kind === 'permission' && value !== 'deny') {
+      this.denyExplaining = false;
+      if (this.textValues['feedback']) this.setText('feedback', '');
+    }
+  }
+
   @Builder actionChoice(label: string, value: string) {
     Row({ space: Tokens.inset }) {
       Text(label)
@@ -598,9 +727,9 @@ export struct InteractionDecisionForm {
         .checked(this.selected === value)
         .radioStyle({ checkedBackgroundColor: Colors.action, uncheckedBorderColor: Colors.secondary, indicatorColor: Colors.onAction })
         .accessibilityText(label).enabled(this.canRespond())
-        .onChange((checked: boolean) => { if (checked) this.selected = value; })
+        .onChange((checked: boolean) => { if (checked) this.selectActionChoice(value); })
     }.width('100%').constraintSize({ minHeight: Tokens.touch }).padding({ left: Tokens.inset, right: Tokens.inset, top: Tokens.fine, bottom: Tokens.fine })
-      .enabled(this.canRespond()).onClick(() => { if (this.canRespond()) this.selected = value; })
+      .enabled(this.canRespond()).onClick(() => { if (this.canRespond()) this.selectActionChoice(value); })
       .id('interaction.action.' + value)
   }
 
@@ -866,10 +995,110 @@ export struct InteractionDecisionForm {
     }.width('100%').alignItems(HorizontalAlign.Start)
   }
 
+  private usesBeautifulQuestionStepper(): boolean {
+    return this.model.style === 'beautiful' && !this.readOnly && !this.deferred &&
+      this.request.kind === 'question' && this.request.fields.length > 0 && !this.isSecretCard();
+  }
+
+  private beautifulStepperQuestions(): ApprovalStepperQuestion[] {
+    const cacheKey = this.request.id + '|' + this.request.raw;
+    if (this.cachedStepperKey === cacheKey && this.cachedStepperQuestions.length > 0) {
+      return this.cachedStepperQuestions;
+    }
+    const built = this.request.fields.map((field: DecisionField): ApprovalStepperQuestion => {
+      const recommended = this.recommendedChoicesFor(field.key);
+      const choices: ApprovalStepperChoice[] = this.questionChoices(field).map((choice: InteractionChoice, idx: number): ApprovalStepperChoice => ({
+        key: choice.key || String(idx),
+        label: choice.label,
+        detail: choice.detail || undefined,
+        tag: recommended.includes(choice.label) ? tr('delegate_assistant_pick') : undefined,
+        enabled: true
+      }));
+      return {
+        key: field.key,
+        prompt: field.title,
+        eyebrow: interactionQuestionHeader(this.request, field.key) || undefined,
+        multiSelect: field.kind === 'multi_choice',
+        choices,
+        allowsCustom: true
+      };
+    });
+    this.cachedStepperKey = cacheKey;
+    this.cachedStepperQuestions = built;
+    return built;
+  }
+
+  private beautifulStepperAnswers(): ApprovalStepperAnswers {
+    const picks: Record<string, readonly string[]> = {};
+    const custom: Record<string, string> = {};
+    for (const field of this.request.fields) {
+      picks[field.key] = (this.questionPicks[field.key] || []).slice();
+      custom[field.key] = this.textValues[field.key + ':other'] || '';
+    }
+    return { picks, custom };
+  }
+
+  private applyBeautifulStepperAnswers(next: ApprovalStepperAnswers): void {
+    if (!this.admission()) return;
+    const nextPicks: Record<string, string[]> = Wire.payload([], []) as Record<string, string[]>;
+    const nextText: Record<string, string> = Wire.payload([], []) as Record<string, string>;
+    Object.keys(this.textValues).forEach((k: string) => nextText[k] = this.textValues[k]);
+    for (const field of this.request.fields) {
+      nextPicks[field.key] = (next.picks[field.key] || []).slice();
+      nextText[field.key + ':other'] = next.custom[field.key] || '';
+    }
+    this.questionPicks = nextPicks;
+    this.textValues = nextText;
+    this.persistQuestionDraft();
+  }
+
+  @Builder beautifulQuestionStepper(drawsSurface: boolean) {
+    Column({ space: Tokens.spaceS }) {
+      DelegateNotes({ request: this.request })
+      BeautifulApprovalCard({
+        questions: this.beautifulStepperQuestions(),
+        answers: this.beautifulStepperAnswers(),
+        canRespond: this.canRespond(),
+        busy: this.busy,
+        autoAdvance: true,
+        canSkip: this.canDefer() || interactionScreenCanCancel(this.request),
+        skipLabel: this.canDefer() ? tr('interaction_question_later') : tr('craft_bui_approval_skip'),
+        sendLabel: tr('answer'),
+        drawsSurface: drawsSurface,
+        identity: 'interaction.bui.approval.' + this.request.id + '.' + String(this.request.revision),
+        onAnswersChange: (next: ApprovalStepperAnswers) => this.applyBeautifulStepperAnswers(next),
+        onSubmit: (finalAnswers: ApprovalStepperAnswers) => {
+          this.applyBeautifulStepperAnswers(finalAnswers);
+          this.submit('answer');
+        },
+        onSkip: () => {
+          if (this.canDefer()) {
+            this.deferred = true;
+            this.onLater();
+          } else if (interactionScreenCanCancel(this.request)) {
+            this.submit('cancel');
+          }
+        }
+      })
+      if (this.taskQueue ? this.taskQueue.error : this.model.error) {
+        Text(trError(this.taskQueue ? this.taskQueue.error : this.model.error))
+          .fontSize(Tokens.typeSize('caption', this.headerEnvironment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('caption'))
+          .maxFontScale(Tokens.typeMaxScale('caption'))
+          .fontColor(Colors.danger)
+          .width('100%')
+      }
+    }.width('100%').alignItems(HorizontalAlign.Start)
+  }
+
   @Builder bodyContent() {
     if (this.request.kind === 'question') {
-      DelegateNotes({ request: this.request })
-      ForEach(this.request.fields, (field: DecisionField) => this.questionField(field), (field: DecisionField) => field.key)
+      if (this.usesBeautifulQuestionStepper()) {
+        this.beautifulQuestionStepper(!this.agentCard && !this.docked && this.heightLimit === 0)
+      } else {
+        DelegateNotes({ request: this.request })
+        ForEach(this.request.fields, (field: DecisionField) => this.questionField(field), (field: DecisionField) => field.key)
+      }
     } else if (this.request.kind === 'plan') {
       this.actionChoice(tr('approve'), 'approve')
       this.actionChoice(tr('deny'), 'deny')
@@ -906,6 +1135,7 @@ export struct InteractionDecisionForm {
         if (this.permissionDiff()) {
           PermissionDiffView({ diff: this.permissionDiff()!, requestKey: this.request.id + ':' + this.request.raw })
         }
+        this.permissionOutboundSection()
         ForEach(this.request.fields, (field: DecisionField) => this.permissionField(field), (field: DecisionField) => field.key)
         this.actionChoice(tr('allow'), 'approve')
         this.actionChoice(tr('deny'), 'deny')
@@ -1451,12 +1681,122 @@ export struct InteractionDecisionForm {
   }
 
   private sendPermission(action:string):void {
-    if (!this.canRespond() || action==='allow_session' && !interactionSessionAllowance(this.request)) return;
+    if (!this.canRespond()) return;
+    if (action==='allow_session' && !interactionSessionAllowance(this.request)) return;
+    if (action==='deny' && !this.denyExplaining && this.textValues && this.textValues['feedback']) this.setText('feedback', '');
     this.selected=action==='deny' ? 'deny' : 'approve';
     this.submit(action);
   }
   private permissionAllowed():boolean {
-    return this.canRespond() && !this.request.fields.some((field:DecisionField) => field.required && !(this.textValues[field.key] || '').trim());
+    return this.canRespond() &&
+      this.permissionSenderState().canSend &&
+      !this.permissionEditedTextBlank() &&
+      !this.permissionHasDenyReason() &&
+      !this.request.fields.some((field:DecisionField) => field.required && !(this.textValues[field.key] || '').trim());
+  }
+  @Builder permissionOutboundSection() {
+    if (interactionHasSenderOptions(this.request)) {
+      OutboundSenderPicker({
+        state: this.permissionSenderState(),
+        forApproval: true,
+        disabled: !this.canRespond(),
+        identityPrefix: 'interaction.permission.sender',
+        onSelect: (key: string) => this.selectPermissionSender(key)
+      })
+    }
+    if (interactionHasEditableText(this.request)) {
+      Column({ space: Tokens.spaceXs }) {
+        Row({ space: Tokens.spaceS }) {
+          Text(tr('permission_message_label'))
+            .fontSize(Tokens.typeSize('caption', this.headerEnvironment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('caption'))
+            .maxFontScale(Tokens.typeMaxScale('caption'))
+            .fontWeight(FontWeight.Medium)
+            .fontColor(Colors.secondary)
+            .layoutWeight(1)
+          if (this.permissionTextEdited() && !this.readOnly) {
+            Button(tr('permission_reset_text'), { type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL })
+              .constraintSize({ minHeight: Tokens.touch })
+              .fontSize(Tokens.typeSize('caption', this.headerEnvironment.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('caption'))
+              .maxFontScale(Tokens.typeMaxScale('caption'))
+              .fontColor(Colors.secondary)
+              .backgroundColor(Color.Transparent)
+              .enabled(this.canRespond())
+              .onClick(() => {
+                Haptics.tap();
+                this.ensureOccurrenceScoped();
+                this.editedTextDraft = interactionEditableText(this.request);
+              })
+              .id('interaction.permission.reset_text')
+          }
+          if (!this.readOnly) {
+            Button(tr(this.isEditingOutboundText() ? 'permission_done_editing' : 'permission_edit_text'), { type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL })
+              .constraintSize({ minHeight: Tokens.touch })
+              .fontSize(Tokens.typeSize('caption', this.headerEnvironment.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('caption'))
+              .maxFontScale(Tokens.typeMaxScale('caption'))
+              .fontColor(Colors.link)
+              .backgroundColor(Color.Transparent)
+              .enabled(this.canRespond())
+              .onClick(() => {
+                Haptics.tap();
+                const wasEditing = this.isEditingOutboundText();
+                this.ensureOccurrenceScoped();
+                this.editingOutboundText = !wasEditing;
+              })
+              .id('interaction.permission.toggle_edit')
+          }
+        }.width('100%').alignItems(VerticalAlign.Center)
+
+        if (this.isEditingOutboundText() && !this.readOnly) {
+          TextArea({ text: this.currentEditedTextDraft(), placeholder: tr('permission_edit_placeholder') })
+            .width('100%')
+            .constraintSize({ minHeight: 88 })
+            .fontSize(Tokens.typeSize('bodyReading', this.headerEnvironment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('bodyReading'))
+            .maxFontScale(Tokens.typeMaxScale('bodyReading'))
+            .lineHeight(Tokens.typeLineHeightVp('bodyReading', this.headerEnvironment.fontScale, this.headerEnvironment.isCompactSlab))
+            .fontColor(Colors.ink)
+            .placeholderColor(Colors.secondary)
+            .caretColor(Colors.action)
+            .backgroundColor(Colors.subtle)
+            .borderRadius(Tokens.radiusControl)
+            .padding(Tokens.spaceS)
+            .enabled(this.canRespond())
+            .onChange((value: string) => {
+              if (this.activeOccurrenceKey !== interactionOccurrenceKey(this.request)) {
+                this.ensureOccurrenceScoped();
+                return;
+              }
+              this.editedTextDraft = value;
+            })
+            .id('interaction.permission.editable_text')
+        } else {
+          Text(this.currentEditedTextDraft())
+            .fontSize(Tokens.typeSize('bodyReading', this.headerEnvironment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('bodyReading'))
+            .maxFontScale(Tokens.typeMaxScale('bodyReading'))
+            .lineHeight(Tokens.typeLineHeightVp('bodyReading', this.headerEnvironment.fontScale, this.headerEnvironment.isCompactSlab))
+            .fontColor(Colors.ink)
+            .width('100%')
+            .padding(Tokens.spaceM)
+            .backgroundColor(Colors.subtle)
+            .borderRadius(Tokens.radiusControl)
+            .id('interaction.permission.editable_preview')
+        }
+
+        if (this.permissionEditedTextBlank()) {
+          Text(tr('permission_edited_text_empty'))
+            .fontSize(Tokens.typeSize('caption', this.headerEnvironment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('caption'))
+            .maxFontScale(Tokens.typeMaxScale('caption'))
+            .fontColor(Colors.danger)
+            .width('100%')
+            .id('interaction.permission.editable_error')
+        }
+      }.width('100%').alignItems(HorizontalAlign.Start)
+    }
   }
   private permissionScope():string {
     const scope=interactionAllowanceScope(this.request);
@@ -1513,6 +1853,7 @@ export struct InteractionDecisionForm {
             });
           }).id('interaction.permission.expand')
       }
+      this.permissionOutboundSection()
       ForEach(this.request.fields,(field:DecisionField) => this.permissionField(field),(field:DecisionField) => field.key)
     }.width('100%').alignItems(HorizontalAlign.Start)
   }
@@ -1541,7 +1882,7 @@ export struct InteractionDecisionForm {
             .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
             .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
             .backgroundColor(this.secondaryButtonFill()).fontColor(this.secondaryButtonInk())
-            .onClick(() => { this.denyExplaining = false; this.selected = ''; })
+            .onClick(() => { this.denyExplaining = false; this.selected = ''; this.setText('feedback', ''); })
           Button(tr('deny_explain_send'), { type: ButtonType.Capsule }).layoutWeight(1).constraintSize({ minHeight: Tokens.controlBar })
             .fontSize(Tokens.typeSize('buttonPrimary', this.headerEnvironment.isCompactSlab))
             .minFontScale(Tokens.typeMinScale('buttonPrimary'))
@@ -1614,7 +1955,7 @@ export struct InteractionDecisionForm {
             .onClick(() => { Haptics.tap(); this.denyExplaining = true; this.selected = 'deny'; })
             .id('interaction.permission.deny_explain')
         }.width('100%')
-        if (interactionSessionAllowance(this.request)) {
+        if (this.permissionOffersAlways()) {
           Row() {
             Text(tr('decision_allow_session'))
               .fontSize(Tokens.typeSize('caption', this.headerEnvironment.isCompactSlab))
@@ -1769,7 +2110,7 @@ export struct InteractionDecisionForm {
     }.width('100%')
   }
   @Builder agentBody() {
-    if (this.readOnly) this.formBody()
+    if (this.readOnly || this.request.status === 'resolved') this.formBody()
     else if (this.isSecretHandoff()) {
       SecretHandoffForm({
         request: this.request,
@@ -1793,28 +2134,32 @@ export struct InteractionDecisionForm {
     } else if (this.request.kind==='permission') this.agentPermissionBody()
     else if (this.request.kind==='plan') MarkdownText({text:this.taskPlanSource(),chatReply:true,onLink:this.onLink})
     else if (this.request.kind==='question' && this.request.fields.length) {
-      Column({ space: 10 }) {
-        DelegateNotes({ request: this.request })
-        if (this.reviewingQuestions) Column({space:8}) {
-          ForEach(this.request.fields,(field:DecisionField) => {
-            Text(field.title)
-              .fontSize(Tokens.typeSize('secondary', this.headerEnvironment.isCompactSlab))
-              .minFontScale(Tokens.typeMinScale('secondary'))
-              .maxFontScale(Tokens.typeMaxScale('secondary'))
-              .fontWeight(600).fontColor(Colors.ink).width('100%')
-            Text(this.pickedAnswer(field))
-              .fontSize(Tokens.typeSize('secondary', this.headerEnvironment.isCompactSlab))
-              .minFontScale(Tokens.typeMinScale('secondary'))
-              .maxFontScale(Tokens.typeMaxScale('secondary'))
-              .fontColor(Colors.secondary).width('100%')
-          },(field:DecisionField) => field.key)
+      if (this.usesBeautifulQuestionStepper()) {
+        this.beautifulQuestionStepper(false)
+      } else {
+        Column({ space: 10 }) {
+          DelegateNotes({ request: this.request })
+          if (this.reviewingQuestions) Column({space:8}) {
+            ForEach(this.request.fields,(field:DecisionField) => {
+              Text(field.title)
+                .fontSize(Tokens.typeSize('secondary', this.headerEnvironment.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('secondary'))
+                .maxFontScale(Tokens.typeMaxScale('secondary'))
+                .fontWeight(600).fontColor(Colors.ink).width('100%')
+              Text(this.pickedAnswer(field))
+                .fontSize(Tokens.typeSize('secondary', this.headerEnvironment.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('secondary'))
+                .maxFontScale(Tokens.typeMaxScale('secondary'))
+                .fontColor(Colors.secondary).width('100%')
+            },(field:DecisionField) => field.key)
+          }.width('100%').alignItems(HorizontalAlign.Start)
+          else this.agentQuestion(this.request.fields[this.questionPage])
         }.width('100%').alignItems(HorizontalAlign.Start)
-        else this.agentQuestion(this.request.fields[this.questionPage])
-      }.width('100%').alignItems(HorizontalAlign.Start)
+      }
     } else this.formBody()
   }
   private agentHasFooter():boolean {
-    if (this.readOnly || this.isSecretCard()) return false;
+    if (this.readOnly || this.request.status === 'resolved' || this.isSecretCard() || this.usesBeautifulQuestionStepper()) return false;
     if (this.isRawScreen()) return !!(this.taskQueue ? this.taskQueue.error : this.model.error);
     if (this.request.kind!=='question' || this.request.fields.length!==1) return true;
     const field=this.request.fields[0];
@@ -1859,7 +2204,9 @@ export struct InteractionDecisionForm {
       }
     }.width('100%').alignItems(HorizontalAlign.Start).padding({left:16,right:16,top:12,bottom:16})
       .backgroundColor(this.panelSurface())
-      .backgroundBlurStyle(Colors.styleID === 'glass' ? BlurStyle.COMPONENT_THICK : BlurStyle.NONE)
+      .backgroundBlurStyle(PhoneStyle.usesBlurMaterial() ? BlurStyle.COMPONENT_THICK : BlurStyle.NONE)
+      .background(this.dockBacklight)
+      .overlay(this.cardSpecularRim(), { align: Alignment.Top })
       .border({width:PhoneStyle.surfaceEdgeWidth(0.5),color:PhoneStyle.floatingBorder(this.headerEnvironment.dark),radius:22}).borderRadius(22)
       .shadow(PhoneStyle.floatingElevation(this.headerEnvironment.dark))
       .id('interaction.card')
@@ -1870,7 +2217,7 @@ export struct InteractionDecisionForm {
     Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.End, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center, space: { main: LengthMetrics.vp(Tokens.gap), cross: LengthMetrics.vp(Tokens.gap) } }) {
       if (this.deferred && !this.readOnly) Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('interaction_question_reopen')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('interaction_question_reopen', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('interaction_question_reopen')).bindTips(tr('interaction_question_reopen'))
         .onClick(() => this.deferred = false).id('interaction.reopen')
-      else if (!this.readOnly && this.request.kind === 'question') {
+      else if (!this.readOnly && this.request.status !== 'resolved' && this.request.kind === 'question') {
         if (this.pinFooter || this.fillAvailable) Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.End, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center, space: { main: LengthMetrics.vp(0), cross: LengthMetrics.vp(Tokens.gap) } }) {
           if (this.pinFooter || this.canDefer()) Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('interaction_question_later')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('interaction_question_later', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('interaction_question_later')).bindTips(tr('interaction_question_later')).flexShrink(0).margin({ end: LengthMetrics.vp(Tokens.gap) }).enabled(this.canDefer())
             .onClick(() => { this.deferred = true; this.onLater(); }).id('interaction.later')
@@ -1904,7 +2251,7 @@ export struct InteractionDecisionForm {
             .accessibilityText(tr('answer')).enabled(this.canSubmit())
             .onClick(() => this.submit('answer')).id('interaction.submit')
         }
-      } else if (!this.readOnly && this.request.kind === 'elicitation') {
+      } else if (!this.readOnly && this.request.status !== 'resolved' && this.request.kind === 'elicitation') {
         if (interactionElicitationMode(this.request) === 'url' && interactionElicitationUrl(this.request)) {
           Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('open')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('open', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('open')).bindTips(tr('open')).enabled(this.canRespond())
             .onClick(() => this.openUrl()).id('interaction.open')
@@ -1918,7 +2265,7 @@ export struct InteractionDecisionForm {
           .onClick(() => this.submit('decline')).id('interaction.decline')
         Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('cancel')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('cancel', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('cancel')).bindTips(tr('cancel')).enabled(this.canRespond())
           .onClick(() => this.submit('cancel')).id('interaction.cancel')
-      } else if (!this.readOnly && !this.isSecretCard() && !this.isRawScreen()) {
+      } else if (!this.readOnly && this.request.status !== 'resolved' && !this.isSecretCard() && !this.isRawScreen()) {
         Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol(this.submitIconKey())).fontSize(Tokens.symbolFont).fontColor([IconActions.color(this.submitIconKey(), this.submitIconKey() !== 'deny')]) }.attributeModifier(this.submitIconKey() === 'deny' ? ButtonStyles.icon : ButtonStyles.iconPrimary).accessibilityText(this.submitIconLabel()).bindTips(this.submitIconLabel()).enabled(this.canSubmit())
           .onClick(() => this.submit(this.submitButtonOption())).id('interaction.submit')
       }
@@ -1930,12 +2277,39 @@ export struct InteractionDecisionForm {
 
   }
 
+  private resolvedProvenance(): string {
+    const provenance = extractCardProvenance(Wire.parse(this.request.raw), this.request.resolution);
+    const parts: string[] = [];
+    const bySpec = describeAnsweredBy(provenance.answeredBy);
+    if (bySpec) {
+      const label = tr(bySpec.key);
+      parts.push(bySpec.param ? label.replace('{who}', bySpec.param) : label);
+    }
+    const viaSpec = describeAnsweredVia(provenance.answeredVia);
+    if (viaSpec) {
+      const base = tr(viaSpec.key);
+      if (viaSpec.channelKey) parts.push(base.replace('{channel}', tr(viaSpec.channelKey)));
+      else if (viaSpec.param !== undefined) parts.push(base.replace('{device}', viaSpec.param).replace('{extension}', viaSpec.param).replace('{channel}', viaSpec.param));
+      else parts.push(base);
+    }
+    return parts.join(' · ');
+  }
+
   @Builder formBody() {
     this.headerContent()
-    if (this.readOnly) {
+    if (this.readOnly || this.request.status === 'resolved') {
+      if (this.resolvedProvenance()) {
+        Text(this.resolvedProvenance())
+          .fontSize(Tokens.typeSize('caption', this.headerEnvironment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('caption'))
+          .maxFontScale(Tokens.typeMaxScale('caption'))
+          .fontColor(Colors.secondary)
+          .width('100%')
+          .id('interaction.answered.provenance')
+      }
       if (this.historySummary()) Text(this.historySummary())
         .fontSize(Tokens.body).minFontScale(Tokens.typeMinScale('bodyReading')).maxFontScale(Tokens.typeMaxScale('bodyReading'))
-        .fontColor(Colors.ink).width('100%')
+        .fontColor(Colors.ink).width('100%').id('interaction.answered.echo')
     } else if (!this.deferred) this.bodyContent()
   }
 
@@ -1996,11 +2370,14 @@ export struct InteractionDecisionForm {
     return Math.max(minBody,this.heightLimit-header-this.inlineFooterHeight-(this.resizeDock ? 16 : 12)-16-headerGap-12);
   }
   @Builder dockBacklight() {
-    if (Colors.styleID === 'clay') {
-      Rect().width('100%').height('100%').radius(22).fill(Colors.surface)
-        .shadow({ radius: 6, color: Colors.decisionTopRim, offsetX: -4, offsetY: -4 })
-        .hitTestBehavior(HitTestMode.None).accessibilityLevel('no')
-    }
+    CraftDualShadowUnderlay({
+      radius: 22,
+      fillColor: this.panelSurface(),
+      tier: 'floating'
+    })
+  }
+  @Builder cardSpecularRim() {
+    CraftSpecularTopRim({ radius: 22 })
   }
   private ruleSuggestionObject(): Record<string, Object> {
     const envelope = Wire.parse(this.request.raw);
@@ -2055,16 +2432,17 @@ export struct InteractionDecisionForm {
           }
           if (this.taskQueue && this.request.kind==='plan' && this.model.style==='beautiful') this.beautifulPlanSubmit()
           else if (this.taskQueue && this.request.kind==='plan') this.taskPlanActions()
-          else this.responseFooter()
+          else if (!this.usesBeautifulQuestionStepper()) this.responseFooter()
         }.width('100%').alignItems(HorizontalAlign.Start).onAreaChange((_before:Area,area:Area):void => {
           const h=Number(area.height);if (h>=0 && Math.abs(h-this.inlineFooterHeight)>0.5) this.inlineFooterHeight=h;
         })
       }.width('100%').padding({top:this.dockHeadingAway() ? 0 : 12})
     }.width('100%').padding({left:16,right:16,top:this.resizeDock && !this.cardFolded ? 0 : 12,bottom:16})
       .alignItems(HorizontalAlign.Start).backgroundColor(this.panelSurface())
-      .backgroundBlurStyle(Colors.styleID === 'glass' ? BlurStyle.COMPONENT_THICK : BlurStyle.NONE)
+      .backgroundBlurStyle(PhoneStyle.usesBlurMaterial() ? BlurStyle.COMPONENT_THICK : BlurStyle.NONE)
       .borderRadius(22)
       .background(this.dockBacklight)
+      .overlay(this.cardSpecularRim(), { align: Alignment.Top })
       .border({width:PhoneStyle.surfaceEdgeWidth(0.5),color:PhoneStyle.floatingBorder(this.headerEnvironment.dark),radius:22})
       .shadow(PhoneStyle.floatingElevation(this.headerEnvironment.dark)).id('interaction.card')
       .bindSheet($$this.fullPlan,this.planReader(),{height:SheetSize.LARGE,showClose:false,dragBar:false,preferType:SheetType.BOTTOM})
@@ -2079,7 +2457,9 @@ export struct InteractionDecisionForm {
       if (!this.cardFolded) this.supervisorNote()
     }.width('100%').padding({left:16,right:16,top:12,bottom:16}).alignItems(HorizontalAlign.Start)
       .backgroundColor(this.panelSurface())
-      .backgroundBlurStyle(Colors.styleID === 'glass' ? BlurStyle.COMPONENT_THICK : BlurStyle.NONE)
+      .backgroundBlurStyle(PhoneStyle.usesBlurMaterial() ? BlurStyle.COMPONENT_THICK : BlurStyle.NONE)
+      .background(this.dockBacklight)
+      .overlay(this.cardSpecularRim(), { align: Alignment.Top })
       .border({width:PhoneStyle.surfaceEdgeWidth(0.5),color:PhoneStyle.floatingBorder(this.headerEnvironment.dark),radius:22}).borderRadius(22)
       .shadow(PhoneStyle.floatingElevation(this.headerEnvironment.dark)).id('interaction.card')
       .bindSheet($$this.fullPlan,this.planReader(),{height:SheetSize.LARGE,showClose:false,dragBar:false,preferType:SheetType.BOTTOM})
@@ -2108,7 +2488,7 @@ export struct InteractionDecisionForm {
         .constraintSize({maxHeight: this.inlineSpace()}).scrollBar(BarState.Auto).align(Alignment.TopStart).id('interaction.body')
       if (!this.cardFolded) Column() {
         if (this.taskQueue && this.request.kind==='plan') this.taskPlanActions()
-        else this.responseFooter()
+        else if (!this.usesBeautifulQuestionStepper()) this.responseFooter()
         if (Object.keys(this.ruleSuggestionObject()).length > 0) {
           RuleSuggestionBar({
             model: this.model,
@@ -2124,7 +2504,9 @@ export struct InteractionDecisionForm {
       })
     }.width('100%').padding({left:this.docked ? 16 : 14,right:this.docked ? 16 : 14,top:10,bottom:12}).alignItems(HorizontalAlign.Start)
       .backgroundColor(this.panelSurface())
-      .backgroundBlurStyle(Colors.styleID === 'glass' ? BlurStyle.COMPONENT_THICK : BlurStyle.NONE)
+      .backgroundBlurStyle(PhoneStyle.usesBlurMaterial() ? BlurStyle.COMPONENT_THICK : BlurStyle.NONE)
+      .background(this.dockBacklight)
+      .overlay(this.cardSpecularRim(), { align: Alignment.Top })
       .border({width:PhoneStyle.surfaceEdgeWidth(0.5),color:PhoneStyle.floatingBorder(this.headerEnvironment.dark),radius:22}).borderRadius(22)
       .shadow(PhoneStyle.floatingElevation(this.headerEnvironment.dark)).id('interaction.card')
       .bindSheet($$this.fullPlan,this.planReader(),{height:SheetSize.LARGE,showClose:false,dragBar:false,preferType:SheetType.BOTTOM})
@@ -2137,7 +2519,7 @@ export struct InteractionDecisionForm {
         Column({ space: Tokens.gap }) { this.formBody() }.width('100%').alignItems(HorizontalAlign.Start)
       }.width('100%').layoutWeight(1).scrollBar(BarState.Auto).align(Alignment.TopStart).id('interaction.body')
       else this.formBody()
-      this.responseFooter()
+      if (!this.usesBeautifulQuestionStepper()) this.responseFooter()
     }.width('100%').height(this.pinFooter || this.fillAvailable ? '100%' : undefined)
       .padding({ left: this.fillAvailable ? 0 : Tokens.page, right: this.fillAvailable ? 0 : Tokens.page, top: Tokens.page, bottom: this.pinFooter || this.fillAvailable ? 0 : Tokens.page }).alignItems(HorizontalAlign.Start)
   }

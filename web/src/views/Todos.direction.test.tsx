@@ -111,7 +111,7 @@ describe("To-dos grouped by 常驻", () => {
     // no "在做 N" beside it (one meaning, one expression)
     expect(infra.querySelector("[data-direction-counts] [data-shape=\"arc\"][data-state=\"working\"]")).not.toBeNull();
     expect(infra.querySelector("[data-direction-counts]")!.textContent).toBe("");
-    expect(infra.querySelector("button")!.textContent).not.toContain("在做");
+    expect(infra.querySelector("button")!.textContent).not.toContain("进行中");
     const text = product.textContent ?? "";
     expect(text.indexOf("Ask")).toBeGreaterThan(-1);
     expect(text.indexOf("Ask")).toBeLessThan(text.indexOf("Card"));
@@ -501,7 +501,7 @@ describe("To-dos grouped by 常驻", () => {
           closed_cursors: { assistant: { next_cursor: "closed-1", has_more: true } },
         };
       }
-      if (path === "/todos?limit=50&cursor=closed-1") {
+      if (path === "/todos?limit=50&cursor=closed-1&fields=list") {
         return { todos: [olderDone], has_more: false };
       }
       return {};
@@ -547,7 +547,7 @@ describe("To-dos grouped by 常驻", () => {
 
     expect(prodFoldToggle.getAttribute("aria-expanded")).toBe("true");
     expect(scrollIntoView).toHaveBeenCalledWith({ behavior: "smooth", block: "nearest" });
-    expect(apiMock).toHaveBeenCalledWith("/todos?limit=50&cursor=closed-1", expect.anything());
+    expect(apiMock).toHaveBeenCalledWith("/todos?limit=50&cursor=closed-1&fields=list", expect.anything());
 
     // Filter chips include All + Infrastructure (merged from paginated older closed history!) + Product + trailing Uncategorized.
     const chips = () => [...host.querySelectorAll<HTMLButtonElement>("[data-testid=todos-done-direction-chip]")];

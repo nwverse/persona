@@ -3,6 +3,7 @@ import { beforeAll, describe, expect, it } from "vitest";
 import type { Item } from "../../lib/types";
 import type { Step } from "../../lib/turns";
 import type { ToolStep, WorkGroupNode } from "../../lib/work-groups";
+import { Icon } from "../../ui/icons";
 import { ActionRow, argumentLines, computeIntralineDiff, DIFF_FOLD_LINES, DiffBlocks, diffStats, editDiffs, foldDiffs, formatUnifiedDiff, inlineInput, lineDiff, presentAction, truncateParam } from "./ActionRow";
 import { inOpenedFold, MAX_EXPANDED_ENTRIES, openFoldRange } from "./expanded";
 import { PlanCard } from "./PlanCard";
@@ -96,41 +97,53 @@ describe("WorkGroup", () => {
     const six = [...five, tool("t6", "Bash", { command: "echo 6" })];
     const html = renderToStaticMarkup(<WorkGroup g={group(six, true)} p={props} />);
     expect(html).not.toMatch(/^<div[^>]*><button[^>]*disabled/);
-    expect(html).toContain(">正在工作…<");
+    expect(html).toContain(">进行中<");
     expect(html).not.toContain("echo 1");
     expect(html).not.toContain("echo 6");
   });
 
-  it("thinking-only nested group omits the fallback layers icon and keeps spinner when live (#14866, #20097)", () => {
+  it("nested thinking-only groups show a light icon when done and a spinner when live", () => {
     const thought: Step = { kind: "thinking", id: "th#0", item: { id: "th#0", seq: 1, role: "assistant", kind: "thinking", text: "Checking details" } };
     const doneHtml = renderToStaticMarkup(<WorkGroup g={group([thought], false, 1000)} p={{ ...props, nested: true }} />);
     // #20097: a finished thinking-only nested run gets the static Thinking label,
     // not the redundant duration title ("Worked for 1s" / "已工作 1 秒").
     expect(doneHtml).toContain(">正在思考<");
     expect(doneHtml).not.toContain(">已工作 1 秒<");
-    expect(doneHtml.match(/<svg\b/g)).toHaveLength(1); // chevron only, no leading layers icon
+    expect(doneHtml).toContain(renderToStaticMarkup(<Icon name="light" size={14} />));
+    expect(doneHtml.match(/<svg\b/g)).toHaveLength(2);
     expect(doneHtml).not.toContain("border-l-2");
     expect(doneHtml).toContain("pl-3");
 
     const liveHtml = renderToStaticMarkup(<WorkGroup g={group([thought], true)} p={{ ...props, nested: true }} />);
-    expect(liveHtml).toContain("animation:spin");
+    expect(liveHtml).toMatch(/width:14px;height:14px;animation:spin/);
+    expect(liveHtml.match(/<svg\b/g)).toHaveLength(1);
+  });
+
+  it("a generic nested group without tool actions shows only the chevron (#14866)", () => {
+    const text: Step = { kind: "text", id: "txt#0", item: { id: "txt#0", seq: 1, role: "assistant", kind: "text", text: "Checking details" } };
+    const html = renderToStaticMarkup(<WorkGroup g={group([text], false, 1000)} p={{ ...props, nested: true, rowsLive: true }} />);
+    expect(html).toMatch(/>已工作 1 秒<\/span><svg/);
+    expect(html.match(/<svg\b/g)).toHaveLength(1);
   });
 });
 
 describe("ActionRow", () => {
-  it("keeps a command visible inside the trace and its description in the detail", () => {
+  it("shows a run verb and keeps the full command available on hover", () => {
     const p = presentAction(use("t1", "Bash", { command: "npm test", description: "跑单测" }));
-    expect(p).toEqual({ param: { text: "npm test", title: "npm test" } });
+    expect(p).toEqual({ verb: "运行", param: { text: "npm test", title: "npm test" } });
     const html = renderToStaticMarkup(<ActionRow step={tool("t1", "Bash", { command: "npm test", description: "跑单测" })} mid="m" sid="s" />);
     expect(html).toContain("py-[3px]");
     expect(html).toContain("rounded-[8px]");
-    expect(html).not.toContain("运行命令");
+    expect(html).toContain('aria-label="运行 npm test"');
+    expect(html).toContain('title="npm test"');
+    expect(html).toMatch(/font-mono text-meta[^>]*>npm test</);
   });
 
-  it("one without: 运行命令 and the command on a quieter line under it", () => {
+  it("uses the command as the hover title when there is no description", () => {
     const html = renderToStaticMarkup(<ActionRow step={tool("t1", "Bash", { command: "git status --short" })} mid="m" sid="s" />);
     expect(html).toContain(">git status --short<");
-    expect(html).not.toContain("pl-[30px]");
+    expect(html).toContain('aria-label="运行 git status --short"');
+    expect(html).toContain('title="git status --short"');
   });
 
   it("a file is a chip with its name only; long parameters stop at 60 characters", () => {
@@ -156,7 +169,7 @@ describe("ActionRow", () => {
     expect(presentAction(use("n", "TaskCreate", { subject: "Write tests", description: "…" }))).toEqual({ verb: "添加待办", param: { text: "Write tests", title: "Write tests" } });
     expect(presentAction(use("n", "ListAgents", {}))).toEqual({ verb: "查看 Agent 列表" });
     expect(presentAction(use("n", "Monitor", { command: "tail -f x", description: "errors in x" })).verb).toBe("监视");
-    expect(presentAction(use("n", "PowerShell", { command: "Get-ChildItem" }))).toEqual({ param: { text: "Get-ChildItem", title: "Get-ChildItem" } });
+    expect(presentAction(use("n", "PowerShell", { command: "Get-ChildItem" }))).toEqual({ verb: "运行", param: { text: "Get-ChildItem", title: "Get-ChildItem" } });
     expect(inlineInput(use("n", "Monitor", { command: "tail -f x", description: "d" }))).toBe("tail -f x");
   });
 
@@ -236,17 +249,16 @@ describe("thought rows (cindy's ThinkingActivityRow, #5155)", () => {
     expect(renderToStaticMarkup(<ThinkingRow item={thought("  \n ")} />)).toBe("");
   });
 
-  it("one with words is one row: the sparkle in the 16 px slot, its words italic on one line, the whole as its title", () => {
+  it("shows a short thought as one italic line with its full text as the hover title", () => {
     const html = renderToStaticMarkup(<ThinkingRow item={thought("先看测试，  再看实现")} />);
     expect(html).toContain('data-thinking="words"');
-    expect(html).toMatch(/h-\[18px\] w-4[^>]*><svg/);
+    expect(html).not.toContain("<svg");
     expect(html).toMatch(/class="[^"]*truncate[^"]*"[^>]*>先看测试， 再看实现</);
     expect(html).toContain('title="先看测试， 再看实现"');
-    expect(html).toContain("text-thinking-ink italic");
-    expect(html).toContain("text-[length:var(--chat-secondary)]");
-    // the tool rows' chrome: the same radius, padding and chevron slot
+    expect(html).toContain("text-meta text-thinking-ink italic");
+    // Keep the tool rows' radius and padding, but omit the chevron slot for static thoughts.
     expect(html).toContain("rounded-[8px] px-2 py-[3px]");
-    expect(html).toContain("size-[18px]");
+    expect(html).not.toContain("size-[18px]");
     // it fits: nothing to open (measured once drawn), so no chevron and no toggle
     expect(html).not.toContain('role="button"');
     expect(html).not.toContain("aria-expanded");
@@ -260,6 +272,7 @@ describe("thought rows (cindy's ThinkingActivityRow, #5155)", () => {
     expect(html).toMatch(/<div role="button" tabindex="0" aria-expanded="false"/);
     expect(html).not.toContain("<button");
     expect(html).toContain(">先看测试 再看实现<");
+    expect(html).toMatch(/size-\[18px\][^>]*><svg/);
   });
 
   it("reads **strong** and backtick code as cindy does, on the row and opened, and nothing else", () => {

@@ -799,7 +799,7 @@ struct ChatsView: View {
         }
         // `-openMonitor all|<machine id>` (with `-tab dev`): Machines, or one machine's page.
         if path.isEmpty, let m = UserDefaults.standard.string(forKey: "openMonitor") {
-            if m == "all" { openFromList(MachineListRoute()) } else { openFromList(MachineDetailRoute(id: m)) }
+            if m == "all" { openFromList(MachineListRoute(section: .computers)) } else { openFromList(MachineDetailRoute(id: m)) }
         }
         #endif
         if !machineFilter.isEmpty, !model.machines.isEmpty, model.machine(MachineRef(path: machineFilter)) == nil { machineFilter = "" }
@@ -1403,7 +1403,7 @@ private struct AgentsList: View {
                                            setFolded(Set(Self.foldedByDefault.union(Self.foldedByChoice).map { "!" + $0 }))
                                        }
                                    },
-                                   onMachines: { openFromList(MachineListRoute()) },
+                                   onMachines: { openFromList(MachineListRoute(section: .computers)) },
                                    onTerminals: { openFromList(TerminalsRoute()) },
                                    onArchived: { openFromList(ArchivedAgentsRoute()) },
                                    showingHidden: showHiddenDirectories,
@@ -1828,7 +1828,10 @@ private struct AgentsList: View {
             await model.sessionLists.select(listQuery, hub: selectedHub, model: model)
         }
         .task(id: hubFilter) { await model.sessionLists.select(listQuery, hub: selectedHub, model: model) }
-        .onChange(of: matching) { _, now in kept.formUnion(now) }
+        .onChange(of: matching) { _, now in
+            // Mark All as Seen lets its rows go while the hub acknowledges them one at a time (#22027).
+            kept = AgentListProjection.keptAfterMatchingChange(kept, matching: now, batchSeenPending: model.batchSeenPending)
+        }
         .onChange(of: showHiddenAgentIntroduced) { _, _ in if quick == .unread { kept = matching } }
         .onChange(of: model.hideAgentIntroducedUnreadGroups) { _, _ in if quick == .unread { kept = matching } }
         .onChange(of: noted, initial: true) { _, now in model.noteShownUnseen(now) }
@@ -5929,7 +5932,7 @@ private struct AgentsDestinations: ViewModifier {
             .navigationDestination(for: SessionKey.self) { key in ChatView(key: key).id(key).splitDetailPage(ownsBack: true) }
             .navigationDestination(for: SpaceRoute.self) { r in SpaceView(spaceKey: r.id).splitDetailPage() }
             .navigationDestination(for: MachineRoute.self) { r in MachineSpacesView(ref: r.ref).splitDetailPage() }
-            .navigationDestination(for: MachineListRoute.self) { _ in MachinesView().splitDetailPage() }
+            .navigationDestination(for: MachineListRoute.self) { r in MachinesView(initialSection: r.section).splitDetailPage() }
             .navigationDestination(for: TerminalsRoute.self) { r in TerminalsView(only: r.machine).splitDetailPage() }
             .navigationDestination(for: ArchivedAgentsRoute.self) { _ in ArchivedAgentsView(deps: .shared).splitDetailPage() }
             .navigationDestination(for: MachineDetailRoute.self) { r in MachineDetailView(ref: r.ref).splitDetailPage() }

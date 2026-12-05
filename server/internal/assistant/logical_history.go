@@ -128,10 +128,7 @@ func (s *Service) logicalHistoryCall(ctx context.Context, st logicalConversation
 				Text string `json:"text"`
 			}{it.Role, clip(text, 800)})
 		}
-		if len(h.Recent) > 12 {
-			h.Recent = h.Recent[len(h.Recent)-12:]
-		}
-		return json.Marshal(h)
+		return json.Marshal(boundLogicalHandoff(h))
 	}
 	if p.UserInputs {
 		return s.logicalUserInputs(ctx, st, c, p)
@@ -150,16 +147,18 @@ func (s *Service) logicalFullItem(ctx context.Context, c *db.LogicalConversation
 	}
 	seg, source := segs[0], p.ItemID
 	if id, item, ok := proto.ParseSegmentItemID(p.ItemID); ok {
-		for _, candidate := range segs {
-			if candidate.Ordinal > 1 && candidate.ID == id {
-				seg, source = candidate, item
-				break
-			}
+		i := slices.IndexFunc(segs, func(candidate conversationlog.Segment) bool { return candidate.Ordinal > 1 && candidate.ID == id })
+		if i < 0 {
+			return nil, logicalRefusal(ctx, "private_segment")
 		}
+		seg, source = segs[i], item
 	}
 	st, ok := s.store().(logicalConversationStore)
 	if !ok {
 		return nil, logicalRefusal(ctx, "unavailable")
+	}
+	if seg.State == "retired" && seg.FrozenEnd != nil {
+		ctx = withFrozenSegmentRead(ctx, seg.SourceHistory, *seg.FrozenEnd)
 	}
 	check := func() error {
 		var tail historyPage
@@ -188,11 +187,10 @@ func (s *Service) logicalFullItem(ctx context.Context, c *db.LogicalConversation
 	if !ok || projected.ID != p.ItemID {
 		return nil, logicalRefusal(ctx, "private_segment")
 	}
-	if seg.State == "retired" {
-		projected.RetiredSegment = true
-	}
+	projected.RetiredSegment = projected.RetiredSegment || seg.State == "retired"
 	if method == "session.image" {
 		var image proto.Image
+		params["preview"] = p.Preview
 		if err := s.physicalHistoryCall(ctx, seg.MachineID, method, params, &image); err != nil {
 			return nil, err
 		}

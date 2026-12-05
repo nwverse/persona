@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import fs, { appendFileSync, chmodSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
+import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -447,6 +448,50 @@ test('autonomous wake retires when idle with background work so a follow-up wake
     ],
   )
   assert.equal(node.last('session.delta').text, 'Checking job 2 logs now.')
+})
+
+test('live chunks do not reread an unchanged transcript once a scan found no background wake', { timeout: 20_000 }, async (t) => {
+  // Slow export polling so only the live chunks themselves can reread the transcript.
+  const { node, directory, chunk, promptCount } = await fixture(t, { exportPollMs: 60_000, watchPollMs: 60_000 }, { assistant: true })
+  await node.peer.call('session.send', { session_id: SESSION, text: 'Summarize the plan.', assistant: true })
+  await promptCount(1)
+  const steps = [userStep(0, 'Summarize the plan.'), ...Array.from({ length: 200 }, (_, i) => replyStep(i + 1, `Earlier reply ${i} `.repeat(20)))]
+  transcripts(directory, steps, steps)
+  // A modification time that never ages past the racy window keeps every uncached read on the full prefix hash.
+  const full = join(directory, 'config/brain', RAW, '.system_generated/logs/transcript_full.jsonl')
+  const future = new Date(Date.now() + 10 * 60_000)
+  utimesSync(full, future, future)
+
+  let reads = 0
+  const { openSync, readFileSync: readFile } = fs
+  fs.openSync = function (path, ...rest) {
+    if (String(path) === full) reads++
+    return openSync.call(this, path, ...rest)
+  }
+  fs.readFileSync = function (path, ...rest) {
+    if (String(path) === full) reads++
+    return readFile.call(this, path, ...rest)
+  }
+  syncBuiltinESMExports()
+  t.after(() => {
+    fs.openSync = openSync
+    fs.readFileSync = readFile
+    syncBuiltinESMExports()
+  })
+
+  let text = ''
+  for (let i = 0; i < 40; i++) {
+    text += `w${i}.`
+    await chunk(`w${i}.`, text)
+  }
+  assert.ok(reads <= 2, `40 live chunks reread the unchanged transcript ${reads} times`)
+
+  // A changed export is scanned again, so a wake that lands later is still found.
+  const grown = [...steps, replyStep(201, 'One more exported reply.')]
+  transcripts(directory, grown, grown)
+  const before = reads
+  await chunk('after.', `${text}after.`)
+  assert.ok(reads > before, 'a changed transcript is read again')
 })
 
 for (const mode of ['thought-then-progress', 'direct-progress', 'late-flush-race']) {
@@ -1844,4 +1889,75 @@ test('short conversation rewrite exceeding byte cap emits a lightweight history-
   assert.deepEqual(resetBatch.items, [])
   assert.equal(resetBatch.from_seq, 6)
   assert.equal(resetBatch.to_seq, 6)
+})
+
+test('mid-turn steer delivers session/prompt immediately without queuing or ending the active turn', { timeout: 20_000 }, async (t) => {
+  const { node, calls, update, chunk, promptCount } = await fixture(t)
+  const row = () => node.last('runtime.sessions')?.sessions.find((s) => s.session_id === SESSION)
+  await node.peer.call('session.send', { session_id: SESSION, text: 'Initial task.' })
+  await promptCount(1)
+  await chunk('Working on step 1.')
+
+  // Mid-turn steer (e.g. agent_send) delivers immediately without entering queuedTurns.
+  const steered = await node.peer.call('session.send', { session_id: SESSION, text: 'Mid-turn interjection.', steer: true })
+  assert.deepEqual(steered, { ok: true })
+  await promptCount(2)
+  assert.equal(row()?.queued, undefined)
+  await until('session stays working across steer handoff', () => row()?.status === 'working', 10_000)
+
+  await chunk('Steered reply.')
+  update({ end: true })
+  await until('steered turn finishes cleanly', () => row()?.status === 'done' && node.last('session.delta')?.text === '', 10_000)
+  const prompts = calls().filter((c) => c.method === 'session/prompt')
+  assert.equal(prompts.length, 2)
+  assert.equal(prompts[1].params.prompt[0].text, 'Mid-turn interjection.')
+})
+
+test('mid-turn steer falls back to queuedTurns when an earlier queued message is already waiting', { timeout: 20_000 }, async (t) => {
+  const { node, calls, update, chunk, promptCount } = await fixture(t)
+  const row = () => node.last('runtime.sessions')?.sessions.find((s) => s.session_id === SESSION)
+  await node.peer.call('session.send', { session_id: SESSION, text: 'Initial task.' })
+  await promptCount(1)
+  await chunk('Working.')
+
+  // Normal composer follow-up queues first; a later steer must preserve FIFO order instead of jumping ahead.
+  assert.deepEqual(await node.peer.call('session.send', { session_id: SESSION, text: 'User follow-up.' }), { ok: true, queued: true })
+  assert.deepEqual(await node.peer.call('session.send', { session_id: SESSION, text: 'Agent interjection.', steer: true }), { ok: true, queued: true })
+  await until('both messages queued in order', () => row()?.queued?.length === 2, 10_000)
+  assert.deepEqual(row().queued, ['User follow-up.', 'Agent interjection.'])
+  assert.equal(calls().filter((c) => c.method === 'session/prompt').length, 1)
+
+  update({ end: true })
+  await promptCount(2)
+  await chunk('Reply 2.')
+  update({ end: true })
+  await promptCount(3)
+  await chunk('Reply 3.')
+  update({ end: true })
+  await until('all turns finished', () => row()?.status === 'done', 10_000)
+})
+
+test('mid-turn steer suppresses original prompt replay on empty end_turn and transient 401 before model output', { timeout: 20_000 }, async (t) => {
+  const { node, calls, update, promptCount } = await fixture(t, { promptRetryDelayMs: 10 })
+  const row = () => node.last('runtime.sessions')?.sessions.find((s) => s.session_id === SESSION)
+
+  // Case 1: steer lands before any model output, then ends with an empty end_turn.
+  await node.peer.call('session.send', { session_id: SESSION, text: 'Initial task 1.' })
+  await promptCount(1)
+  assert.deepEqual(await node.peer.call('session.send', { session_id: SESSION, text: 'Steer 1.', steer: true }), { ok: true })
+  await promptCount(2)
+  update({ end: true })
+  await until('empty steered turn finishes without replaying original prompt', () => row()?.status === 'done', 10_000)
+  const firstTurnPrompts = calls().filter((c) => c.method === 'session/prompt').map((c) => c.params.prompt[0].text)
+  assert.deepEqual(firstTurnPrompts, ['Initial task 1.', 'Steer 1.'])
+
+  // Case 2: steer lands before any model output, then fails with a transient 401.
+  await node.peer.call('session.send', { session_id: SESSION, text: 'Initial task 2.' })
+  await promptCount(3)
+  assert.deepEqual(await node.peer.call('session.send', { session_id: SESSION, text: 'Steer 2.', steer: true }), { ok: true })
+  await promptCount(4)
+  update({ error: { code: -32000, message: '401 UNAUTHENTICATED: missing required authentication credentials' } })
+  await until('401 steered turn surfaces error without replaying original prompt', () => row()?.status === 'done' && !!row()?.turn_error, 10_000)
+  const allPrompts = calls().filter((c) => c.method === 'session/prompt').map((c) => c.params.prompt[0].text)
+  assert.deepEqual(allPrompts, ['Initial task 1.', 'Steer 1.', 'Initial task 2.', 'Steer 2.'])
 })

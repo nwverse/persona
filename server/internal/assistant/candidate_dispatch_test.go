@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_models
+
 package assistant
 
 import (
@@ -5,22 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"testing"
-
-	"github.com/nwverse/persona/server/internal/db"
 )
-
-// LatestModelRouting answers a to-do's latest active model_routing row from the rows written so far, as the database
-// does (candidate_keep.go taskKeep).
-func (m *memStore) LatestModelRouting(_ context.Context, todo string) (*db.ModelRoutingRow, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	for i := len(m.routing) - 1; i >= 0; i-- {
-		if r := m.routing[i]; r.Active && r.TodoID == todo {
-			return &r, nil
-		}
-	}
-	return nil, nil
-}
 
 // A start with the previous Agent's dispatch keeps that candidate while it is listed, present and healthy; a clear
 // problem (two rework rounds, three failed starts in a row) re-picks among the others with the rule named; a candidate
@@ -172,7 +159,7 @@ func TestContinuationKeepsTheCandidate(t *testing.T) {
 	if got := continueOn(t, s, f, todo, nil); got != [3]string{"first", "model-one", "high"} {
 		t.Fatalf("continuation started %v, want the kept candidate [first model-one high]", got)
 	}
-	rows := s.store().(restartHistoryStore).memStore.modelRoutings()
+	rows := s.store().(restartHistoryStore).memStore.ModelRoutings()
 	if last := rows[len(rows)-1]; last.Reason != dispatchKept || last.Launcher != "first" || last.TodoID != todo {
 		t.Fatalf("the continuation's model_routing row: %+v", last)
 	}

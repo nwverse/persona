@@ -10,6 +10,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/assistant/memrecall"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -41,8 +42,9 @@ func (s *Service) Context(ctx context.Context, p ContextParams) ContextResult {
 	snapshot := ""
 	var revision int64
 	cleanRound := s.cleanRoundSession(p.SessionID)
+	dedup := memrecall.NewTurnDedup()
 	if firstAfterClear {
-		snapshot = s.directionClearSnapshot(ctx, p.MachineID, p.SessionID)
+		snapshot = s.directionClearSnapshotWith(ctx, p.MachineID, p.SessionID, dedup)
 	} else if !cleanRound { // a granted schedule's round reads nothing from outside (schedule_grant.go)
 		track, suppressMain, mainKnown := s.contextSpace(ctx, p, background)
 		if track != "" || suppressMain {
@@ -50,26 +52,25 @@ func (s *Service) Context(ctx context.Context, p ContextParams) ContextResult {
 			text := ""
 			if track != "" {
 				text = s.spaceContext(ctx, track)
-				// The owner's standing memory as the assembler lets it through for this track (its own entries and the
-				// owner's general ones, never a sensitive one from elsewhere): read-only, nothing of the space goes back.
 				if text != "" {
-					text = s.withStandingMemory(ctx, p.MachineID, p.SessionID, text)
+					text = s.withStandingMemoryWith(ctx, p.MachineID, p.SessionID, text, dedup)
+					text = appendSnapshotSection(text, s.conversationTopicsSection(ctx, p.MachineID, p.SessionID, track))
 				}
 			}
+			s.live.turnRecall.BeginTurn(p.SessionID, dedup)
 			return s.contextResult(ctx, p, text, "", false)
 		}
 		snapshot, revision = s.contextSnapshotRev(ctx, s.snapshotScope(ctx, p.SessionID), background, s.isMain(ctx, p.SessionID), mainKnown, func() string {
 			return s.tierLookup(ctx, p.MachineID, p.SessionID, background)
 		})
-		// The memory extension's standing entries this conversation may use, a section of its own (memory_extension_source.go).
-		snapshot = s.withStandingMemory(ctx, p.MachineID, p.SessionID, snapshot)
-		// Main chat: deterministically attach <=1536B of non-sensitive local memory for high-discriminability entities mentioned in this turn.
-		if section := s.mainEntityMemorySection(ctx, p.MachineID, p.SessionID, p.Query); section != "" {
-			snapshot = appendSnapshotSection(snapshot, section)
+		snapshot = s.withStandingMemoryWith(ctx, p.MachineID, p.SessionID, snapshot, dedup)
+		snapshot = appendSnapshotSection(snapshot, s.mainEntityMemorySectionWith(ctx, p.MachineID, p.SessionID, p.Query, dedup))
+		snapshot = s.withLeaderMemoryWith(ctx, p.MachineID, p.SessionID, snapshot, dedup)
+		if !background && mainKnown {
+			snapshot = appendSnapshotSection(snapshot, s.conversationTopicsSection(ctx, p.MachineID, p.SessionID, ""))
 		}
-		// Leader sessions: attach bound-project extension memory and active scoped user decisions on start/resume/compaction.
-		snapshot = s.withLeaderMemory(ctx, p.MachineID, p.SessionID, snapshot)
 	}
+	s.live.turnRecall.BeginTurn(p.SessionID, dedup)
 	modelLed := s.modelLedOrchestration(ctx)
 	c := prompts.AssistantContext{ScheduledWorkPlan: cleanRound && s.settings(ctx).workGuideOn(), ModelLed: modelLed, Snapshot: snapshot, Owner: s.owner(ctx),
 		Main: s.isMain(ctx, p.SessionID), Leader: s.isLeader(ctx, p.SessionID), Background: background}
@@ -102,6 +103,10 @@ func (s *Service) Context(ctx context.Context, p ContextParams) ContextResult {
 }
 
 func (s *Service) directionClearSnapshot(ctx context.Context, machine, session string) string {
+	return s.directionClearSnapshotWith(ctx, machine, session, nil)
+}
+
+func (s *Service) directionClearSnapshotWith(ctx context.Context, machine, session string, dedup *memrecall.TurnDedup) string {
 	cfg := s.settings(ctx)
 	loc := zoneOf(cfg.Timezone)
 	web := s.webBase(ctx)
@@ -113,7 +118,7 @@ func (s *Service) directionClearSnapshot(ctx context.Context, machine, session s
 	}
 	text := fitSnapshot(scopeSnapshot(snapshot, session))
 	text = appendSnapshotSection(text, prompts.RenderDirectionNotes(s.directionPrompt(ctx, session)))
-	text = appendSnapshotSection(text, s.leaderRulebooksSection(ctx, machine, session))
+	text = appendSnapshotSection(text, s.leaderRulebooksSectionWith(ctx, machine, session, dedup))
 	return appendSnapshotSection(text, s.leaderDecisionsSection(ctx, machine, session))
 }
 
@@ -138,12 +143,13 @@ func (s *Service) contextResult(ctx context.Context, p ContextParams, text, back
 
 // contextState is the last snapshot taken for the live context.
 type contextState struct {
-	mu       sync.Mutex
-	snap     *prompts.Snapshot
-	at       time.Time
-	took     time.Duration // how long the read snap came from took
-	snapping chan struct{} // closed when the snapshot being taken is in
-	rev      contextRevisions
+	mu         sync.Mutex
+	snap       *prompts.Snapshot
+	at         time.Time
+	took       time.Duration // how long the read snap came from took
+	snapping   chan struct{} // closed when the snapshot being taken is in
+	rev        contextRevisions
+	turnRecall memrecall.TurnRecallLedger
 }
 
 // contextSnapshot is the live snapshot each message to the assistant starts with: the time, which machines are up,
@@ -479,7 +485,7 @@ func (s *Service) takeSnapshot(done chan struct{}) {
 	snap.Unaccepted, snap.UnacceptedTotal = s.snapshotUnaccepted(ctx, loc)
 	snap.Plans, snap.PlansTotal = s.snapshotPlans(ctx, loc, now)
 	snap.Asked = s.snapshotAsked(ctx)
-	if e, err := s.kbGet(ctx); err == nil {
+	if e, err := s.knowledge.Get(ctx); err == nil {
 		snap.KB = e.Prompt(6, 8)
 	}
 	snap.FollowingEnabled = s.inboxConfig(ctx).Agent.Enabled && s.inboxReady(ctx) == nil
@@ -525,7 +531,7 @@ func (s *Service) snapshotOld() {
 // ProfileChanged makes the next message take a new snapshot (the time zone changed), and the settings be read again
 // (the hub's defaults for them changed, or someone changed them behind the assistant's back).
 func (s *Service) ProfileChanged(context.Context) {
-	s.mcpChanges.notify() // language/settings changes invalidate the model's tool descriptions too
+	s.mcpChanges.Notify() // language/settings changes invalidate the model's tool descriptions too
 	cs := &s.live
 	cs.mu.Lock()
 	cs.snap, cs.at = nil, time.Time{}

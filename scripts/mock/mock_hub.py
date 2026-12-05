@@ -595,6 +595,8 @@ def metric_latest(mid):
            "disk_used": v["disk"], "disk_total": {"nas": 4000, "studio": 2000}.get(mid, 1000) * GB}
     if mid == "server":
         out["cores"] = [round(min(100, max(1, v["cpu"] + 9 * ((i * 37) % 7 - 3))), 1) for i in range(sys_["cores"])]
+    if mid in machine_alerts.PROBLEMS:  # MOCK_MACHINE_PROBLEMS=1 (#20496)
+        out["problems"] = machine_alerts.PROBLEMS[mid]
     return out
 
 
@@ -610,6 +612,20 @@ def machine_metrics(mid, span, step):
 # names no launcher), the NAS is offline (its monitoring stops 3 hours ago, and so does its usage).
 MOCK_TOKENS = os.environ.get("MOCK_TOKENS", "")
 MOCK_BUSY_TODAY = os.environ.get("MOCK_BUSY_TODAY") == "1"
+# MOCK_PACE=none: GET /api/v1/usage/hours without `pace`, as a hub from before #21788 answers (the Resources tile then shows
+# today's tokens alone). MOCK_USAGE_HOUR=<0-23>: the token usage routes answer as if it were half past that hour today,
+# so shots of today's curve and pace look the same whenever they are taken.
+MOCK_PACE = os.environ.get("MOCK_PACE", "")
+MOCK_USAGE_HOUR = os.environ.get("MOCK_USAGE_HOUR", "")
+
+
+def usage_now():
+    """Now for the token usage routes: the real time, or half past MOCK_USAGE_HOUR today."""
+    now = time.time()
+    if not MOCK_USAGE_HOUR.isdigit():
+        return now
+    lt = time.localtime(now)
+    return time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, min(23, int(MOCK_USAGE_HOUR)), 30, 0, 0, 0, -1))
 USAGE_MIX = {  # machine: [(model, launcher, share)]
     "server": [("claude-opus-5-5", "claude", 0.62), ("gpt-5.5", "codex", 0.3), ("claude-haiku-5-5", "claude", 0.08)],
     "macbook": [("claude-opus-5-5", "claude", 0.7), ("claude-sonnet-5-5", "sonnetcc", 0.3)],
@@ -715,7 +731,7 @@ def usage_history_day(day, part=1.0):
 def usage_history_days(n):
     """GET /api/v1/usage/days (#9480): the last n days in the mock's zone, oldest first, the last today (so far)."""
     import datetime
-    now = time.localtime()
+    now = time.localtime(usage_now())
     today = datetime.date(now.tm_year, now.tm_mon, now.tm_mday)
     part = (now.tm_hour * 3600 + now.tm_min * 60) / 86400
     days = []
@@ -729,7 +745,7 @@ def usage_history_hours(n):
     """GET /api/v1/usage/hours (#9480): the last n days by the hour, each machine's share, the total."""
     import datetime
     import math
-    now = time.time()
+    now = usage_now()
     lt = time.localtime(now)
     midnight = time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, 0, 0, 0, 0, 0, -1)) - (n - 1) * 86400
     hours, total = [], {"in": 0, "cache_write": 0, "cache_read": 0, "out": 0, "req": 0}
@@ -753,7 +769,7 @@ def usage_history_hours(n):
     agents = [{"agent": a, **{k: int(v * f) for k, v in total.items()}}
               for a, f in (("claude", 0.62), ("codex", 0.21), ("opencode", 0.08), ("pi", 0.05), ("", 0.04))]
     return {"zone": time.strftime("%Z") or "UTC", "hours": hours, "machines": machines, "agents": agents, "total": total,
-            "stored": True, **({"pace": pace} if (pace := usage_pace(now)) else {})}
+            "stored": True, **({"pace": pace} if MOCK_PACE != "none" and (pace := usage_pace(now)) else {})}
 
 
 def usage_history_hour(t):
@@ -813,7 +829,7 @@ MOCK_PROJECTS = [  # key, kind, group, name, host, share of a day, computers
 def mock_project_days():
     """The last 7 days (oldest first) of the calendar: (date, tokens), today so far."""
     import datetime
-    now = time.localtime()
+    now = time.localtime(usage_now())
     today = datetime.date(now.tm_year, now.tm_mon, now.tm_mday)
     part = (now.tm_hour * 3600 + now.tm_min * 60) / 86400
     return [(today - datetime.timedelta(days=i), usage_history_day(today - datetime.timedelta(days=i), part if i == 0 else 1.0))
@@ -854,7 +870,72 @@ def usage_projects():
                     for key, kind, group, name, host, _, machines in MOCK_PROJECTS if mock_tokens_total(per[key]) > 0]
         projects.sort(key=lambda x: -mock_tokens_total(x["tokens"]))
         ranges.append({"days": n, "total": total, "projects": projects, "not_split": not_split})
-    return {"zone": time.strftime("%Z") or "UTC", "ranges": ranges, "stored": True}
+    out = {"zone": time.strftime("%Z") or "UTC", "ranges": ranges, "stored": True}
+    if USAGE_MODELS:
+        usage_models(out, days)
+    return out
+
+
+# Token usage by model (#23284): the same days split into made-up models, the work moving from one model to another
+# over the week; the week's five largest named models have a slot (1-5), the rest and "" are Other (0).
+# usage_models_mock.py turns this off for a hub before them (By project alone).
+USAGE_MODELS = True
+MOCK_MODELS = [  # key, share of a day at the week's start, at its end
+    ("claude-opus-5-5", 0.62, 0.36),
+    ("gpt-5.5-codex", 0.14, 0.44),
+    ("claude-sonnet-5-5", 0.11, 0.09),
+    ("claude-haiku-5-5", 0.04, 0.04),
+    ("gemini-3-pro", 0.03, 0.02),
+    ("kimi-k3", 0.02, 0.02),
+    ("glm-5", 0.015, 0.01),
+    ("", 0.025, 0.02),
+]
+
+
+def mock_model_split(tokens, i):
+    """tokens (a day's or an hour's) by model, i: the day of the week, 0 oldest; Codex reads less from the cache."""
+    shares = {k: a + (b - a) * i / 6 for k, a, b in MOCK_MODELS}
+    whole = sum(shares.values())
+    per = {}
+    for k, f in shares.items():
+        t = mock_scaled(tokens, f / whole)
+        if k == "gpt-5.5-codex":
+            moved = int(t["cache_read"] * 0.08)
+            t["cache_read"] -= moved
+            t["in"] += moved
+        per[k] = t
+    return per
+
+
+def usage_models(out, days):
+    """Each range's models, the week's columns by slot and today's hours (#23284), into the projects' answer."""
+    per_day = [mock_model_split(day, i) for i, (_, day) in enumerate(days)]
+    week = {}
+    for per in per_day:
+        for k, t in per.items():
+            week[k] = mock_tokens_total(t) + week.get(k, 0)
+    named = sorted((k for k in week if k and week[k] > 0), key=lambda k: -week[k])
+    slot = {k: i + 1 for i, k in enumerate(named[:5])}
+    for r in out["ranges"]:
+        sums = {}
+        for per in per_day[7 - r["days"]:]:
+            for k, t in per.items():
+                sums[k] = mock_add(sums.get(k, {}), t)
+        all_ = max(1, sum(mock_tokens_total(t) for t in sums.values()))
+        r["models"] = sorted(({"key": k, "slot": slot.get(k, 0), "share": mock_tokens_total(t) / all_, "tokens": t}
+                              for k, t in sums.items() if mock_tokens_total(t) > 0), key=lambda m: -mock_tokens_total(m["tokens"]))
+
+    def by_slot(per):
+        slots = [0] * 6
+        for k, t in per.items():
+            slots[slot.get(k, 0)] += mock_tokens_total(t)
+        return slots
+
+    out["model_days"] = [{"date": date.isoformat(), "slots": by_slot(per)} for (date, _), per in zip(days, per_day)]
+    lt = time.localtime()
+    midnight = int(time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, 0, 0, 0, 0, 0, -1)))
+    out["model_hours"] = [{"t": midnight + hr * 3600, "hour": hr, "slots": by_slot(mock_model_split(usage_history_hour(midnight + hr * 3600), 6))}
+                          for hr in range(lt.tm_hour + 1)]
 
 
 def usage_project_detail(key):
@@ -2249,7 +2330,22 @@ ORIG_STATE = {s["session_id"]: (s["state"], s["status"]) for s in SESSIONS}
 # Just finished rows (#9751) as they started, so /mock/reset brings back a mark a seen took off
 ORIG_JUST_FINISHED = {s["session_id"] for s in SESSIONS if (s.get("work") or {}).get("just_finished")}
 SEEN = []  # session ids marked seen (GET /mock/seen)
-SESSION_CLOSE = {"fail": False, "attempts": [], "closed": [], "interactions": []}
+SESSION_CLOSE = {"fail": False, "occupied": "", "attempts": [], "closed": [], "interactions": []}
+# ?occupied=agent|command|shell: a stopped Agent's terminal holds something else now (#22965, node/close_occupant.go):
+# its close is refused (409 agent_busy, terminal_changed) with what it holds and a close_token; a close that sends that
+# token back as terminal_token closes it.
+SESSION_CLOSE_TOKEN = "mock-close-token-22965"
+SESSION_CLOSE_WORDS = {  # the hub's rpc-errors words (server/internal/i18n/locales)
+    "agent": {"en": "This Agent’s terminal now runs a different Claude Code conversation, “Crash analysis”, so it wasn’t closed.",
+              "zh-Hans": "这个 Agent 的终端里现在是另一个 Claude Code 对话「Crash analysis」，所以没有关闭。",
+              "ja": "この Agent のターミナルでは別の Claude Code の会話「Crash analysis」が動いているため、閉じていません。"},
+    "command": {"en": "This Agent’s terminal is running vim in “api” now, so it wasn’t closed.",
+                "zh-Hans": "这个 Agent 的终端现在正在「api」里运行 vim，所以没有关闭。",
+                "ja": "この Agent のターミナルでは今「api」で vim が動いているため、閉じていません。"},
+    "shell": {"en": "This Agent’s terminal is now an idle command line in “api” that no longer belongs to it, so it wasn’t closed.",
+              "zh-Hans": "这个 Agent 的终端现在是「api」里一个空闲的命令行，已经不属于它了，所以没有关闭。",
+              "ja": "この Agent のターミナルは「api」の空いたコマンドラインになっていて、もうこの Agent のものではないため、閉じていません。"},
+}
 # GET /mock/send-fail?on=1: sends to sessions fail (502) until ?on=0, as MOCK_SEND_FAIL=1 makes them for the whole run.
 SEND_FAIL = {"on": False}
 # Low-distraction mode (#7782): MOCK_LN=1 starts it on; GET /mock/ln?on=0|1 switches it until /mock/reset.
@@ -2830,6 +2926,7 @@ SCHEDULE_RAN = []  # what "Run now" started (UI tests read it back at /mock/sche
 ASSISTANT_HUB_NOTES = "代码都在 ~/code 下，平时用 MacBook 开发。\n周报每周五下班前先给我草稿，不要直接发。\n服务器上的 /srv 目录不要动。"
 ASSISTANT_CONFIG = {"machine_id": "server", "launcher": "claude", "timezone": "Asia/Shanghai", "notes": None, "main": ASK1,
                     "main_tasks_quiet": True,  # Notify tasks dispatched from the main chat only in that chat (#1731), on by default
+                    "interject_background": False,  # Follow-up messages while replying (#3278, #23266): queue by default
                     # Every agent Persona starts is a supervised task (#3617), off by default; new Inbox messages on a
                     # supervised task reach its supervisor (#4293), off by default; closed sessions archive themselves
                     # after this many idle days (#3618), 0 is never. Left out with MOCK_LEGACY_HUB.
@@ -2911,6 +3008,7 @@ def assistant_state(space="", archived=False):
                    claude_interactive=cfg["claude_interactive"],
                    start_requested_tasks=cfg["start_requested_tasks"], task_workspace_preference=cfg["task_workspace_preference"],
                    default_permission_mode=cfg["default_permission_mode"],
+                   interject_background=cfg["interject_background"],
                    agent_auto_naming=cfg["agent_auto_naming"], agent_auto_naming_max=cfg["agent_auto_naming_max"],
                    agent_auto_naming_interval_hours=cfg["agent_auto_naming_interval_hours"],
                    **({} if os.environ.get("MOCK_RECENT_TASK_CHATS") == "absent" else {"recent_task_chats": cfg["recent_task_chats"]}))
@@ -2927,6 +3025,8 @@ def assistant_state(space="", archived=False):
     if meeting_transcription_on():
         out.update({k: cfg[k] for k in ("meeting_transcription_default", "meeting_glossary", "meeting_transcription_extension")})
         out["meeting_transcription_ready"] = transcription_ready()
+        # the reminders while a meeting records (#22603; recording_stop_mock.py checks and keeps them)
+        out.update({k: cfg[k] for k in ("meeting_quiet_minutes", "meeting_limit_minutes", "meeting_quiet_auto_end") if k in cfg})
     if MOCK_LEADERS and not space:
         out["leaders"] = MOCK_LEADERS
     return out
@@ -5146,7 +5246,7 @@ def managers_route(h, method, p):
     """GET/POST /api/v1/managers, POST …/{id}/code, PATCH / DELETE …/{id} (hub/managers.go)."""
     if not (p == "/api/v1/managers" or p.startswith("/api/v1/managers/")): return False
     if os.environ.get("MOCK_MANAGERS") == "0":
-        return h.send_json({"error": "not found"}, 404) or True
+        return h.send_json({"error": "not found"}, 404, add_error_code=False) or True
     # As the hub: a manager never installed stays (its code expired: installing in the past) until 7 days after
     # its last code expired, then leaves the roster (db.ManagerInstallKept).
     MANAGERS["list"] = [m for m in MANAGERS["list"] if not m.get("installing") or
@@ -10376,6 +10476,9 @@ INTERACTION_HISTORY = [  # GET /api/v1/interactions/history: requests already an
      "cwd": "/Users/me/code/blog", "kind": "permission", "created_at": ago(hours=6), "tool_name": "Bash",
      "tool_input": {"command": "npm run build", "description": "构建站点"}, "resolution": "allow", "resolved_at": ago(hours=6)},
 ]
+# Answered cards saying where each was answered (#22663): answered_via_mock.py fills this for MOCK_ANSWERED_VIA=1;
+# GET /api/v1/interactions/history appends it.
+ANSWERED_VIA_HISTORY = []
 INTERACTIONS = [
     {"id": "ix_tests", "machine_id": "macbook", "session_id": TESTS, "session_title": "补齐网络层的单元测试",
      "cwd": "/Users/me/code/weather", "kind": "question", "created_at": ago(minutes=2), "expires_at": later(minutes=28),
@@ -23526,7 +23629,7 @@ def churn(rounds, ms, steps=1, final=False, inbox=False, waiting=False, real=Fal
 
 # ---------- truth and single changes (ScreenTruthTests, RenderBudgetTests; docs/apple/ios-state.md) ----------
 # GET /mock/truth: what the hub holds now, shaped like the app's probe.agents-list (`states` and `last` by
-# "<machine>/<session>", `asks` the questions about agents): the tests compare the screen with it.
+# "<machine>/<session>", `asks` the questions about agents, `needs_you` the agents that need the user).
 # GET /mock/bump?what=rev|last|needs|ask|resolve: one change, pushed like the real hub (the machine's whole session list,
 # or one interaction): `rev` a working agent's transcript grew (rev, updated_at: most real pushes), `last` its last line, `needs` a working agent starts needing the user, `ask` a
 # question comes for an agent, `resolve` it is answered. Returns what changed. /mock/reset undoes them.
@@ -23536,10 +23639,15 @@ BUMPED = {"asks": [], "n": 0}
 def truth():
     agents = [s for s in out_by_machine(all_sessions()) if not s.get("assistant")]
     keys = {s["session_id"]: s["machine_id"] + "/" + s["session_id"] for s in agents}
+    interactions = mock_interactions()
+    asking = {(ix.get("machine_id"), ix["session_id"]) for ix in interactions}
     return {"states": {keys[s["session_id"]]: s["state"] for s in agents},
             "last": {keys[s["session_id"]]: s.get("last_text") or "" for s in agents},
             # What GET /api/v1/interactions serves (the expanded inbox too), not only INTERACTIONS: the app shows those.
-            "asks": sorted(ix["id"] for ix in mock_interactions() if ix["session_id"] in keys),
+            "asks": sorted(ix["id"] for ix in interactions if ix["session_id"] in keys),
+            # The badge counts each Agent once, including terminal waits without a card (#22027).
+            "needs_you": sorted(s["machine_id"] + "/" + s["session_id"] for s in agents
+                                if s["state"] == "needs_you" or (s["machine_id"], s["session_id"]) in asking),
             "titles": {keys[s["session_id"]]: s.get("title") or "" for s in agents}}
 
 
@@ -25643,6 +25751,19 @@ def _widget_view(family):
     return {"sections": [{"items": items}]}
 
 
+def speech_setup_route(handler, p, method, req):
+    """MOCK_VOLC: the hub's speech setup (#23457) and its meetings button (volc_mock.py)."""
+    pl = PLUGINS.get(volc_mock.EXT)
+    calls = any(x.get("kind") == "voice" and x.get("enabled") and x.get("status") == "running" for x in PLUGINS.values())
+    if p == "/api/v1/extensions/-/speech-setup/meetings" and method == "POST" and pl is not None:
+        failed = volc_mock.setup_meetings(pl, ASSISTANT_CONFIG, str(req.get("key") or ""))
+        if failed:
+            handler.send_json({"error": failed[0], "code": failed[1]}, 400); return True
+    elif p != "/api/v1/extensions/-/speech-setup" or method != "GET":
+        handler.send_json({"error": "not found", "code": "not_found"}, 404); return True
+    handler.send_json(volc_mock.speech_setup(pl, ASSISTANT_CONFIG, transcription_ready(), calls)); return True
+
+
 def system_route(handler, p, req):
     """MOCK_EXTENSIONS: widgets and shortcuts under /api/v1/extensions/…, and the widgets each device has. False otherwise."""
     method = handler.command
@@ -25650,6 +25771,8 @@ def system_route(handler, p, req):
     parts = p.split("/")
     if p == "/api/v1/extensions/-/widgets" and method == "GET":
         handler.send_json({"widgets": _WIDGETS if on else []}); return True
+    if volc_mock.ENABLED and p.startswith("/api/v1/extensions/-/speech-setup"):
+        return speech_setup_route(handler, p, method, req)
     if p == "/api/v1/extensions/-/shortcuts" and method == "GET":
         handler.send_json({"shortcuts": _SHORTCUTS if on else []}); return True
     if len(parts) == 8 and parts[3] == "extensions" and parts[5] == "-" and parts[6] == "widget" and method == "POST":
@@ -26461,6 +26584,9 @@ def plugins_route(handler, p, body):
     if not PLUGINS_MODE: return False
     if (p.startswith("/api/v1/extensions/") or p.startswith("/api/v1/devices/") and p.endswith("/widgets")) and \
             system_route(handler, p, json.loads(body or b"{}") if body else {}): return True
+    if volc_mock.ENABLED and p.startswith("/api/v1/plugins/-/speech-setup"):  # as EXTENSIONS_API passes it on
+        return speech_setup_route(handler, "/api/v1/extensions" + p[len("/api/v1/plugins"):], handler.command,
+                                  json.loads(body or b"{}") if body else {})
     if not p.startswith("/api/v1/plugins"): return False
     if markets_route(handler, p, body): return True
     if p == "/api/v1/plugins":
@@ -27463,7 +27589,7 @@ class H(BaseHTTPRequestHandler):
         if p == "/api/v1/fleet":
             return self.send_json({"fleet": mock_fleet() if MOCK_FLEET else {"phase": "", "needsYou": 0, "working": 0, "unread": 0, "items": []}})
         if p == "/api/v1/interactions/history":
-            return self.send_json({"interactions": out_by_machine(INTERACTION_HISTORY) + delegate_history(q)})
+            return self.send_json({"interactions": out_by_machine(INTERACTION_HISTORY) + delegate_history(q) + ANSWERED_VIA_HISTORY})
         if p == "/mock/delegate": return self.send_json(*mock_delegate(q))
         if p == "/mock/reanswered": return self.send_json({"reanswered": REANSWERED})
         if p == "/mock/resolved": return self.send_json({"resolved": RESOLVED})
@@ -27553,7 +27679,7 @@ class H(BaseHTTPRequestHandler):
                            for x in SESSIONS]
             del RECONNECTS[:], STARTED[:], SEEN[:], PLAN_START_LOG[:]
             INTERACTIONS.extend(SESSION_CLOSE["interactions"])
-            SESSION_CLOSE.update(fail=False, attempts=[], closed=[], interactions=[])
+            SESSION_CLOSE.update(fail=False, occupied="", attempts=[], closed=[], interactions=[])
             SESSIONS.extend(SESSION_DELETED); del SESSION_DELETED[:]
             ARCHIVE_CLOSE["mode"] = os.environ.get("MOCK_ARCHIVE_CLOSE", "")
             reset_agent_archives()  # MOCK_AGENT_ARCHIVES: the two archived agents again, the rest back in the list as they were
@@ -27593,7 +27719,8 @@ class H(BaseHTTPRequestHandler):
             return self.send_json({"ok": True})
         if p == "/mock/session_close":
             if "fail" in q: SESSION_CLOSE["fail"] = q["fail"][0] == "1"
-            return self.send_json({k: SESSION_CLOSE[k] for k in ("fail", "attempts", "closed")})
+            if "occupied" in q: SESSION_CLOSE["occupied"] = q["occupied"][0] if q["occupied"][0] in SESSION_CLOSE_WORDS else ""
+            return self.send_json({k: SESSION_CLOSE[k] for k in ("fail", "occupied", "attempts", "closed")})
         if p == "/mock/subagent-step" and os.environ.get("MOCK_SUBAGENT_CARDS") == "1":
             return self.send_json(subagent_step())
         if p == "/mock/monitor_event":
@@ -29691,6 +29818,17 @@ class H(BaseHTTPRequestHandler):
             if SESSION_CLOSE["fail"]: return self.send_json({"error": "节点离线，停止失败，标签已保留"}, 503)
             s = next((s for s in SESSIONS if s["machine_id"] == mid and s["session_id"] == sid), None)
             if s is None: return self.send_json({"error": "没有这个 Agent"}, 404)
+            occupied = SESSION_CLOSE["occupied"]
+            if occupied and json.loads(self.last_body or b"{}").get("terminal_token") != SESSION_CLOSE_TOKEN:
+                refusal = {"error": SESSION_CLOSE_WORDS[occupied][cron_lang(self.headers.get("Accept-Language"))],
+                           "code": "agent_busy", "delivered": "none", "reason": "terminal_changed", "occupant": occupied,
+                           "folder": "api", "close_token": SESSION_CLOSE_TOKEN}
+                if occupied == "agent":
+                    refusal.update(program="Claude Code", title="Crash analysis", working=False,
+                                   occupant_session_id="0d000000-0000-4000-8000-000000022965")
+                elif occupied == "command":
+                    refusal["program"] = "vim"
+                return self.send_json(refusal, 409)
             s.update(state="offline", status="offline")
             SESSION_CLOSE["closed"].append(key)
             ended = [x for x in INTERACTIONS if x["machine_id"] == mid and x["session_id"] == sid]
@@ -29880,6 +30018,8 @@ class H(BaseHTTPRequestHandler):
                 ASSISTANT_CONFIG["main"] = "" if body["main"] == "-" else body["main"]
             if isinstance(body.get("main_tasks_quiet"), bool):
                 ASSISTANT_CONFIG["main_tasks_quiet"] = body["main_tasks_quiet"]
+            if isinstance(body.get("interject_background"), bool) and not os.environ.get("MOCK_LEGACY_HUB"):
+                ASSISTANT_CONFIG["interject_background"] = body["interject_background"]
             if isinstance(body.get("recent_task_chats"), bool) and not os.environ.get("MOCK_LEGACY_HUB") \
                     and os.environ.get("MOCK_RECENT_TASK_CHATS") != "absent":
                 ASSISTANT_CONFIG["recent_task_chats"] = body["recent_task_chats"]
@@ -32162,10 +32302,12 @@ if os.environ.get("MOCK_EXTENSION_NOTIFICATIONS") == "1" and EXTENSIONS_API:
 
 
 # ---------- MOCK_NOTIFICATIONS: the assistant's notification log (GET /api/v1/assistant/notifications, #22037) ----------
-# MOCK_NOTIFICATIONS=1: a log like a hub with a few daily scheduled tasks: runs synthesized from the run log (each still
-# unhandled, as hubs before #22038 list them), a pushed result, a failed run and a main-chat reminder. =raw-titles: the
-# titles as a hub before #22037 wrote them (the task conversation's prompt, the main chat's directory name "assistant").
-MOCK_HELP.append("MOCK_NOTIFICATIONS=1|raw-titles  The Notifications page lists scheduled-task runs, a pushed result, a failed run and a main-chat reminder (#22037); raw-titles: conversation titles as hubs before #22037 sent them")
+# MOCK_NOTIFICATIONS=1: a log like a hub with a few daily scheduled tasks: runs synthesized from the run log, a pushed
+# result, a failed run and a main-chat reminder. Each starts as the hub's startingAck has it since #22089: a scheduled
+# task's record unhandled only when its run failed, a reminder (notify_user) always; the rest handled at its own time.
+# =raw-titles: the titles as a hub before #22037 wrote them (the task conversation's prompt, the main chat's directory
+# name "assistant").
+MOCK_HELP.append("MOCK_NOTIFICATIONS=1|raw-titles  The Inbox's History tab lists scheduled-task runs, a pushed result, a failed run and a main-chat reminder (#22037), unhandled only for the failed run and the reminder (#22089); raw-titles: conversation titles as hubs before #22037 sent them")
 if os.environ.get("MOCK_NOTIFICATIONS"):
     _notification_acks = {}
     _plugins_route_without_assistant_notifications = plugins_route
@@ -32202,7 +32344,10 @@ if os.environ.get("MOCK_NOTIFICATIONS"):
                     "conversation_title": task_chat("周报整理", tasks[2][2]), "task_id": "task-r105", "task_title": "周报整理",  # i18n-ignore: mock data
                     "run_id": "r105", "run_status": "failed"})
         for rec in out:
-            handled = _notification_acks.get(rec["id"])
+            if rec["id"] in _notification_acks:  # the owner's own mark: a time when handled, None when reopened
+                handled = _notification_acks[rec["id"]]
+            else:  # the hub's startingAck (#22089); the mock's records never fail delivery or ask the owner
+                handled = None if rec["kind"] != "routine_push" or rec.get("run_status") == "failed" else rec["at"]
             rec["ack"] = {"state": "handled", "at": handled} if handled else {"state": "unhandled"}
         return out
 
@@ -32215,7 +32360,7 @@ if os.environ.get("MOCK_NOTIFICATIONS"):
             if state == "handled":
                 _notification_acks[nid] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
             else:
-                _notification_acks.pop(nid, None)
+                _notification_acks[nid] = None
             rec = next((r for r in _assistant_notifications() if r["id"] == nid), None)
             if rec is None:
                 return handler.send_json({"error": "notification not found"}, 404) or True

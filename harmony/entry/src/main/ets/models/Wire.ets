@@ -6,6 +6,8 @@ import type { BranchGroupMeta } from '../core/RewindEdit';
 import type { ReplyTokenUsage } from '../core/ChatDiagnostics';
 import type { EngineSwitchContext } from '../core/EngineSwitch';
 import type { BotmuxMessage } from '../core/BotmuxPresentation';
+import type { MachineDesktopInfo } from '../core/MachineDesktop';
+import type { ScreenVideoAdvertiseInfo } from '../core/ScreenVideoProtocol';
 
 export class Wire {
   static readonly legacyStartedBy: string = 'started_by_jarvis';
@@ -211,9 +213,60 @@ export class ResourceRow {
       (!row.group || row.group === group) && (!row.manager || row.manager === manager));
   }
   supportsScreen(): boolean {
-    const data = this.cachedData(), os = Wire.text(data, 'os', Wire.text(Wire.object(data, 'system'), 'os'));
-    return this.kind === 'machine' && ['', 'mac', 'macos', 'darwin'].includes(os.toLowerCase()) && Wire.bool(data, 'online') &&
-      !Wire.bool(data, 'pending') && !Wire.bool(data, 'pending_confirm') && ['', 'confirmed', 'personal', 'work'].includes(Wire.text(data, 'trust'));
+    if (this.kind !== 'machine') return false;
+    const data = this.cachedData();
+    const online = Wire.bool(data, 'online');
+    const pending = Wire.bool(data, 'pending') || Wire.bool(data, 'pending_confirm');
+    const trust = Wire.text(data, 'trust');
+    if (!online || pending || !['', 'confirmed', 'personal', 'work'].includes(trust)) return false;
+    const os = Wire.text(data, 'os', Wire.text(Wire.object(data, 'system'), 'os')).toLowerCase();
+    if (['', 'mac', 'macos', 'darwin'].includes(os)) return true;
+    if (os === 'linux') {
+      const desktop = this.desktopInfo();
+      return desktop.vnc && desktop.signsIn;
+    }
+    return false;
+  }
+  isLinuxDesktop(): boolean {
+    if (this.kind !== 'machine') return false;
+    const data = this.cachedData();
+    return Wire.text(data, 'os', Wire.text(Wire.object(data, 'system'), 'os')).toLowerCase() === 'linux';
+  }
+  desktopInfo(): MachineDesktopInfo {
+    const rec = Wire.object(this.cachedData(), 'desktop');
+    const present = Object.keys(rec).length > 0;
+    const vnc = Wire.bool(rec, 'vnc');
+    const rawPort = Math.floor(Wire.number(rec, 'port', 0));
+    const vncPort = Number.isInteger(rawPort) && rawPort >= 1 && rawPort <= 65535 ? rawPort : 5900;
+    const securityTypes: number[] = [];
+    if (Array.isArray(rec['security_types'])) {
+      for (const item of rec['security_types'] as Object[]) {
+        if (typeof item === 'number' && Number.isInteger(item)) securityTypes.push(item);
+      }
+    }
+    const signsIn = securityTypes.length === 0 || securityTypes.some((t: number) => [1, 2, 19, 30].includes(t));
+    return {
+      present,
+      vnc,
+      port: rawPort,
+      vncPort,
+      version: Wire.text(rec, 'version'),
+      security_types: securityTypes,
+      checked: Wire.text(rec, 'checked'),
+      signsIn
+    };
+  }
+  screenVideoInfo(): ScreenVideoAdvertiseInfo {
+    const computer = Wire.object(this.cachedData(), 'computer');
+    const sv = Wire.object(computer, 'screen_video');
+    const rawCodecs = Wire.strings(sv, 'codecs').map((c: string) => c.toLowerCase());
+    return {
+      version: Math.max(0, Math.floor(Wire.number(sv, 'version', 0))),
+      codecs: rawCodecs.length > 0 ? rawCodecs : ['hevc', 'h264'],
+      permission: Wire.text(sv, 'permission'),
+      asked: Wire.bool(sv, 'asked', false),
+      x264: Wire.text(sv, 'x264')
+    };
   }
   badgeFields(): SessionBadgeFields {
     const known = sessionBadgeFields.get(this);
@@ -352,16 +405,17 @@ export class ChatMessage {
 
 @ObservedV2
 export class Decision {
-  id: string = '';
-  machine: string = '';
-  session: string = '';
+  @Trace id: string = '';
+  @Trace machine: string = '';
+  @Trace session: string = '';
   kind: string = '';
   prompt: string = '';
   options: string[] = [];
   fields: DecisionField[] = [];
   @Trace status: string = 'open';
-  revision: string = '';
-  raw: string = '{}';
+  @Trace revision: string = '';
+  @Trace raw: string = '{}';
+  @Trace resolution: Record<string, Object> | undefined = undefined;
 }
 export class DecisionField {
   key: string = '';
@@ -376,6 +430,7 @@ export class HubProfile {
   name: string = '';
   baseUrl: string = '';
   addresses: string[] = [];
+  viaAddresses: string[] = [];
   hubId: string = '';
   pin: string = '';
   manager: string = '';

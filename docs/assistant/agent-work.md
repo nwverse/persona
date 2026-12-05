@@ -88,6 +88,22 @@ background's change count is left as it is (a request neither spends nor resets 
 cooldown are cleared by a successful request, and a failed request records nothing. Requests for one session
 share one model call. Persona's own conversations are refused.
 
+**Named after a start in Claude's desktop app (#13728).** A session the `claude-desktop` launcher starts is seeded
+under its folder's name, never its first message (`docs/integrations/claude-integration.md`, "New sessions in the
+desktop app"). When the hub's `session.start_ended` carries it (`started`, an app's start), or the manager's own
+`session.start` made it (`agent_start`, `dispatch_start` and its other starts: `desktopStartCalled`), the manager names
+it in the background from the start's first message or name hint (at most 2,000 characters), with the same prompt,
+model and validity check as the background pass
+(`agentNameFromDialogue`, `desktop_start_naming.go`); the dialogue is not read, so the seed's `/rename` line cannot
+name it. The start has already been answered, and it has no tab, so no tab name is asked for it
+(`agentTabNameStart`). The result is recorded as a requested name over the placeholder:
+it is published with `title_source: "auto"`, holds until the native title changes or the user renames the session,
+and nothing is typed into the session. It respects the automatic-naming switch. Reports of one start, and an
+**Auto Rename** request meanwhile, share one model call; a session already named or renamed by hand is not asked
+about again, and a rename in Claude during the call wins. When the model is not set up, fails, times out or returns
+an unusable name, the placeholder stays, the static reason is logged and kept as `last_failure`, and nothing retries
+on its own: **Auto Rename** names it from the dialogue later.
+
 The assistant-only `agent_autoname` tool is a narrow second entry to that same request, for an explicitly requested
 name in a Persona conversation. It accepts only an exact machine and full session id, never a URL, credential or
 arbitrary request. The usual assistant-source check applies, so a task Agent cannot call it. Every invocation asks
@@ -495,6 +511,43 @@ A GitHub extension may opt into machine-readable polling with the read tool `git
   - *A new turn* includes a later turn whose start Persona did not hear of: its triage replaces the session's earlier card, so a session has one card at a time.
   - *The session disappears* means it has been missing from its computer's list for 10 minutes while the computer is online and listing, or its computer refused an answer because it no longer has the session (#6709). The wait covers a node, an engine's bridge or the engine itself coming back and listing the session again. An engine away for longer takes its sessions' cards with it, and the turn's work line stays on the session for when it is back. Before #6709 a Paseo Agent's id moved with each fork Paseo made of its Claude session, and every API error left a card under an id nothing listed any more ([paseo.md](../integrations/paseo.md) "Session IDs").
 
+### Unanswered questions: go on with best judgment
+
+An Agent's question nobody answers keeps the Agent blocked: a supervised task's question parks with its supervisor
+(`docs/assistant/unified-entry.md` "Asks go to the supervisor first"), a Claude Code hook card goes back to the terminal
+after its 30 minutes, and the task is eventually stopped as stalled. For an ordinary question (which approach, which
+default, what to call something) the Agent can go on with its own judgment instead (#20507).
+
+- **Switch**: `assistant.question_timeout_minutes` (`persona_settings`, approved on the phone; `question_timeout_minutes`
+  in `GET/PUT /api/v1/assistant`), a whole number from 0 to 1440. **0, off, is the default**: going on without an answer
+  changes what the Agent does and costs its tokens. 30 is a reasonable value.
+- **What it does**: an Agent's question still unanswered that many minutes after it was asked is answered by the manager,
+  each question with `prompts/agents/question_timed_out.md` in the owner's language: nobody answered within N minutes, do
+  not wait, go on with your best judgment and state the assumption you made. The card closes with `answered_by:
+  "timeout"` and a `reason` (history `ended_by` `timeout`), so it is never the user's answer, allow or decision; a closed
+  channel card says nobody answered in time. An `ask_timed_out` work event records it (`GET /api/v1/agents/work/stats`
+  `actions`). The Agent's transcript shows the answer, and its next reply states the assumption.
+- **Only Agents' ordinary questions**: Claude Code's `AskUserQuestion` and Codex's `request_user_input`, whose answer
+  may be any text, waited on by their hook or runtime. Never: tool approvals, plans, terminal dialogs (a Codex TUI's
+  included), forms, passwords and MCP elicitations, the assistant's own `ask_user` and the manager's own cards, other
+  runtimes' questions, private cards, cards with a decision class (the six kinds, `card_layers.go`), questions a
+  supervisor escalated to the owner (`ask_escalate`) or the assistant left to the owner with context, ones the asker
+  said cannot be undone, and a question in a turn the owner started with no open task supervising its session
+  (`owner_turn_question`). A question whose turn cannot be read (a message typed in the terminal, a transcript not
+  read) is not known to be anyone else's: it waits, and is read again five minutes later. An ordinary question the
+  owner gets straight because of `assistant.agent_card_supervision` (`agent_cards_to_owner`,
+  `docs/assistant/unified-entry.md` "Agents' cards to the owner") is not one of their decisions by what it asks, and
+  goes on like the others.
+- **When**: the manager's card check (every 30 seconds) answers a question once `created_at` plus the setting has
+  passed, or one minute before the card's own deadline when that comes first, so a hook card is answered before it goes
+  back to the terminal; the message names the minutes it actually waited. Both times are kept with the card, and a
+  restart restores pending resumable cards with them, so the first check after a restart answers what came due
+  meanwhile. Turning the setting on applies to questions already waiting too.
+- **Answers first win**: the timeout claims the card the way any answer does (`resolve`, under the fleet lock). An
+  answer from the owner, a supervisor or the assistant that came first stays, and a later one finds the card answered.
+
+Code: `server/internal/assistant/ask_timeout.go`; tests `ask_timeout_test.go`.
+
 ## Repeated tool calls
 
 The optional `tool_loop` triage switch is off by default and requires the main switch. It can be set as an initial value in `manager.json` under `agents.triage` and is exposed in the triage settings API. While an agent is working, its node reports a candidate containing only the tool name, repetition count and start time. The manager asks the Session Triage model at most three times per turn, with a five-second timeout; an error, timeout or unrecognized answer leaves the agent running. At 30 repetitions it asks the user without another model call. The node excludes recognized waits, terminal-output polls, log-tail reads, CI status checks and calls spaced 30 seconds or more apart; other polling forms may not be recognized. For shell commands, every component must be recognized as waiting or observation; commands with shell expansion or redirection remain eligible for triage. To bound memory, the node scans at most an 8 MiB transcript tail and skips lines larger than that limit; large calls or rapid writes can therefore be missed. The question offers **Interrupt** and **Let it run**; the latter silences the current candidate. The card, the silence and the model-check budget are saved separately from `session_work` and restored after a manager or hub restart. The first working session list after a manager restart, or a working list after an offline period, is an observation of the current turn and does not by itself clear its restored card or budget. A temporarily unavailable node or missing candidate does not by itself withdraw a restored card. Once this manager has seen the same candidate and its transcript revision, a larger revision with no candidate withdraws the old card. After reconnection, an unconfirmed missing candidate is retained; two subsequent revision increases with no candidate withdraw the card but keep the same-tool silence. The revision is the transcript's size, so unrelated transcript writes can also advance it; without an explicit node scan-completion signal this distinction remains an approximation. After reconnection or manager restart, a transcript tail rescan can change the candidate's start time. If a previously asked or silenced candidate comes back with the same tool and a different start time, Persona withdraws any old card and stays quiet until a new turn or different tool makes the change unambiguous. This can suppress a genuinely new same-tool loop in the same turn, because the summary does not contain enough information to distinguish it from a rescan. A new message, queued input or turn removes the card. A user's choice is saved before it is acknowledged; on a storage failure the card stays retryable. An interrupt is marked consumed before the existing `session.interrupt` call, so an uncertain delivery is not automatically repeated after a restart. If the request fails while the same candidate remains, the question reappears with a new id: a repeated delivery of the old answer cannot interrupt again, and the user can retry. The manager rechecks the candidate immediately before interrupting, but direct terminal input can still start another turn in the short interval before the runtime receives the interrupt. Older clients can update other switches without resetting this one.
@@ -711,6 +764,28 @@ Agent progress or a genuinely new source message can produce a new pending card 
 the same Inbox ref. The periodic handling sweep does not itself create draft cards;
 creation remains at `inbox_suggest` / `inbox_draft` submission.
 
+## Feed windows (#23048)
+
+A feed read without `since`, without `cursor` and without `before_clear=1` used to return the conversation's whole
+feed. A client that draws every card it receives, without clipping the feed to the history it has loaded, then stacks
+months of cards above its first page. The manager therefore bounds such a read unless the client declares that it
+clips the feed itself (`server/internal/assistant/feedwindow`):
+
+- A client that clips declares the feature `feed_full` in `X-Persona-Features`, the header every other client
+  capability uses. Its reads keep their meaning: without `since`, the whole feed. The web app (`CLIENT_FEATURES`),
+  the Apple apps (`APIClient.feed`) and the Android app (`HttpTasksApi.readFeed`) declare it.
+- An explicit `since`, a `cursor` or `before_clear=1` is honored as before, with or without the feature.
+- Any other read is bounded: it starts 24 hours before the request (`since` is set to that time, so `paginate=1`
+  pages and its `next_cursor` keep that window), and the first page adds every older card after the clear floor that
+  still asks something of the owner: a plan card whose plan is open (to approve or to start), a `task` or
+  `start_remedy` card whose to-do is not done, and a message card that has not been sent, dismissed or filed
+  (`db.FeedOpen`, `feedwindow.Open`). At most the newest 500 of them are added, in `(at, id)` order with the rest of
+  the page and never twice. `pending_plan_ids` and the views snapshot do not depend on the window, so Needs you keeps
+  every open plan and pending card; `plans` and `task_cards` follow the items returned.
+
+The rule is the same for every caller: there is no exception by client build or user agent. A client that has
+already loaded the whole feed keeps it in memory until the app restarts; the bound applies from its next cold read.
+
 ## Switches (requested 2026-11-05: all off by default)
 
 Triage calls a model after every stopped turn; continuation and wakeups also make the Agent run another turn on its own model. All consume the user's tokens. Therefore **everything defaults to off**,
@@ -734,6 +809,21 @@ Users enable them under **Settings › Session Triage**. The switches are stored
 - A `GET` whose first read of the database fails answers `503` with an `error` in the request's language (Chinese, English or Japanese) saying why, instead of returning the defaults as if they were the saved switches (#4553). Failures are not cached: the next request reads again. Switches once read or saved stay cached in memory; `manager.json`'s initial values apply only when the database really has no setting. Triage itself still falls back to the defaults when its own read fails, and `PUT` saves as before.
 - `agents.triage` in the manager's `manager.json` (`docs/operations/config.md` ("manager.json"); in hub.json before 2026-11-06) retains limits: `max_retries` (consecutive automatic continuations, default 4), `retry_base_seconds` (default 15), `account_exhaustion_max_retries` (default 0; the all-conversation account-pool policy in "Transient errors: automatic continuation"), `max_wakes` (default 6), `settle_seconds` (default 15), and `just_finished_hours` (default 3).
   Hand edits take effect on manager restart (a hub restart for the built-in manager) or the next hello (a reconnect or `manager.updated`), as described by "Edits" in the configuration manual. Its triage switches are initial values only when settings have never been saved in the App (omitted means off). The manager reads this section itself and lays it over the hub's handshake reply (`assistantwire.Hello.Agents`); the hub no longer reads or sends it.
+
+## Custody: who answers for an Agent
+
+Every launch records the party that started an Agent in one table, `assistant_custody` (one row per Agent session: the
+parent, a conversation or another Agent, and how it was started), beside the records each launch path already kept: the
+subagent index (A2A, dispatch and `task_spawn` links) and a to-do's supervision. The domain package
+`server/internal/assistant/custody` turns those records into the chain an Agent's cards climb, nearest first: the Agents
+that started it, the conversation that dispatched it, the lead of that conversation's space, and the main conversation.
+The owner is never a level of the chain. A conversation covers only the Agents it started (and theirs); a space's lead
+covers every Agent of every conversation in its space; main covers all of them.
+
+The manager reads custody through one layer (`server/internal/assistant/custody_ledger.go`): an Agent an open to-do holds
+answers to the to-do's current supervisor (a supervisor moves without a custody write), then the stored row, then the
+subagent index, so Agents started before the table existed resolve the same way. An Agent no record names has no chain,
+and its cards stay where they go today. The table is additive: an older manager never reads it.
 
 ## Storage
 

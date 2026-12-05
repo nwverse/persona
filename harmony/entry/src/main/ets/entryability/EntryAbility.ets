@@ -5,6 +5,8 @@ import { isPairingLink } from '../core/WireCompatibility';
 import { encodeContinuationState } from '../core/ContinuationState';
 import { parseXiaoYiWant } from '../core/XiaoYiRoutes';
 import { DeviceFeatures, deviceFeatures } from '../models/DeviceFeatures';
+import { UrgentCallCenter, urgentCallCenter } from '../models/UrgentCallCenter';
+import { nativeVoipCall } from '../platform/NativeVoipCall';
 import { XiaoYiRuntimeContext } from '../xiaoyi/XiaoYiRuntimeContext';
 import { IntentSuggestionsService } from '../xiaoyi/IntentSuggestionsService';
 import { ShareReceiver } from '../xiaoyi/ShareReceiver';
@@ -21,6 +23,13 @@ import { LIVE_VIEW_BACKGROUND_GRACE_MS } from '../core/FleetLiveState';
 import { Wire } from '../models/Wire';
 import { AgentViewCore } from '../models/AgentViews';
 import { clearAgentListSortCaches, nativeAgentViews } from '../core/AgentListAdapter';
+import {
+  clearNativeCoreCaches,
+  registerNativeCoreContinuity,
+  registerNativeCoreProjections
+} from '../platform/NativeCore';
+import { registerNativeScreenVideoDecoder } from '../platform/NativeScreenVideoAdapter';
+import { nativeMemoryOptimizer } from '../platform/NativeMemoryOptimizer';
 import { KnowledgeRecording } from '../models/KnowledgeRecording';
 import { NativeRecording } from '../platform/NativeRecording';
 import { HubTransport } from '../platform/HubTransport';
@@ -35,11 +44,33 @@ import { deviceLook } from '../models/DeviceLook';
 import { NativeDictation } from '../platform/NativeDictation';
 import { nativeEnvironment } from '../platform/NativeEnvironment';
 import { parseShortcutWant, resolveShortcutRoute } from '../core/NativeShortcuts';
-import { clearShortcutsOnForget, syncShortcutsOnStatus } from '../platform/NativeShortcutsSync';
+import {
+  SHORTCUT_ACTION_OPEN_CHAT,
+  encodeHomeShortcutRoute,
+  parseHomeLaunchWant
+} from '../core/HomeShortcuts';
+import {
+  clearHomeShortcutsOnForget,
+  nativeHomeShortcuts,
+  readCachedRecentChatShortcutsSync,
+  syncHomeShortcutsFromModel
+} from '../platform/NativeHomeShortcuts';
 import { nativeHandPreference } from '../platform/NativeHandPreference';
 import { nativeReadAloud } from '../platform/NativeReadAloud';
 import { nativeHarmonyShare } from '../platform/NativeHarmonyShare';
-import { refreshWidgetFromModelNow } from '../platform/NativeFormSync';
+import {
+  drainPendingWidgetTodoToggles,
+  prunePendingWidgetTogglesForHub,
+  refreshWidgetFromModelNow
+} from '../platform/NativeFormSync';
+import { cancelWorkSchedulerOnForget, nativeWorkScheduler } from '../platform/NativeWorkScheduler';
+import { clipboardOfferWatcher } from '../platform/NativeClipboardOffer';
+import { documentScanBridge } from '../platform/NativeVisionTools';
+import { nativeDesktopStatusBar } from '../platform/NativeDesktopStatusBar';
+import { nativeFloatWindow } from '../platform/NativeFloatWindow';
+import type { DesktopQuickMenuActionId } from '../core/MultiWindowState';
+import { extractShareHandoffTokenFromWant } from '../core/ShareExtensionFlow';
+import { consumePendingShareHandoff, purgeShareHandoffsForHub } from '../platform/ShareHandoffStore';
 
 class WidgetCallParcelable implements rpc.Parcelable {
   marshalling(_dataOut: rpc.MessageSequence): boolean { return true; }
@@ -61,13 +92,26 @@ export default class EntryAbility extends UIAbility {
   private visible: boolean = true;
   private pendingNotification: Record<string, Object> | undefined;
   private pendingXiaoYiRoute: string = '';
+  private pendingShareHandoffToken: string = '';
+  private consumingShareHandoff: boolean = false;
+  private pendingShareHandoffRecheck: boolean = false;
+  private drainingWidgetToggles: boolean = false;
+  private reconcilingBackgroundFlag: boolean = false;
+  private lastColdStartMs: number = 0;
   private unsubscribeNet: (() => void) | undefined;
   private unsubscribeTaskCancel: (() => void) | undefined;
+  coldStartElapsedMs(): number { return this.lastColdStartMs; }
   onCreate(want: Want, launchParam: AbilityConstant.LaunchParam): void {
     // Sessions from an older manager get their five-phase view from the shared core (#15397).
     AgentViewCore.fallback = nativeAgentViews;
+    registerNativeCoreProjections();
+    registerNativeCoreContinuity();
+    registerNativeScreenVideoDecoder();
     TranscriptModel.snapshotPacker = packTranscriptSnapshot;
-    ClientModel.registerMemoryTrimHook((_level: number): void => { clearAgentListSortCaches(); });
+    ClientModel.registerMemoryTrimHook((_level: number): void => {
+      clearAgentListSortCaches();
+      clearNativeCoreCaches();
+    });
     nativeBackgroundContinuity.initialize(this.context);
     this.unsubscribeTaskCancel = nativeBackgroundContinuity.onTaskCancelled((_reason: number, activeKinds: ContinuousTaskKind[]): void => {
       if (activeKinds.includes('audio_recording')) {
@@ -76,6 +120,9 @@ export default class EntryAbility extends UIAbility {
       }
       if (activeKinds.includes('voip')) {
         deviceFeatures.stopBackgroundVoiceIfCancelled().catch(() => {});
+        if (!this.visible && urgentCallCenter.hasActiveCall()) {
+          urgentCallCenter.hangUp().catch(() => {});
+        }
         if (!this.visible) client.suspendBackgroundTransport();
       }
     });
@@ -97,8 +144,46 @@ export default class EntryAbility extends UIAbility {
     XiaoYiRuntimeContext.bind(this.context);
     ClientModel.registerForgetHook(clearXiaoYiSuggestionsOnForget);
     ClientModel.registerStatusHook(syncXiaoYiSuggestionsOnStatus);
-    ClientModel.registerForgetHook(clearShortcutsOnForget);
-    ClientModel.registerStatusHook(syncShortcutsOnStatus);
+    // Single authoritative forget/sync registration: scoped per-Hub shortcut cleanup, widget toggle pruning & WorkScheduler lifecycle.
+    ClientModel.registerForgetHook(async (hubId: string, context: common.Context): Promise<void> => {
+      const activeId = client.profile?.id || '';
+      const remainingOtherHubs = Array.isArray(client.profiles)
+        ? client.profiles.filter((p) => p.id !== hubId).length
+        : 0;
+      const shouldCancelWork = !activeId || activeId === hubId || remainingOtherHubs === 0;
+      await clearHomeShortcutsOnForget(hubId, context, activeId);
+      await prunePendingWidgetTogglesForHub(context, hubId);
+      await cancelWorkSchedulerOnForget(hubId, context, shouldCancelWork);
+      await nativeDesktopStatusBar.forgetProfile(hubId, activeId);
+      await nativeFloatWindow.forgetProfile(hubId);
+      if (typeof purgeShareHandoffsForHub === 'function') {
+        await purgeShareHandoffsForHub(context, hubId, shouldCancelWork);
+      }
+    });
+    ClientModel.registerModelSyncHook((model: ClientModel, context: common.Context): void => {
+      syncHomeShortcutsFromModel(model, context);
+      nativeDesktopStatusBar.syncFromModel(model, context).catch(() => {});
+      nativeFloatWindow.syncFromModel(model);
+      this.syncFloatWindowPulse(model);
+      if (model.demo) {
+        nativeWorkScheduler.cancelPeriodicRefresh(context);
+      }
+      if (model.ready && (model.connected || model.demo)) {
+        this.reconcileBackgroundWorkOnResume();
+      }
+    });
+    nativeFloatWindow.bindAbilityContext(this.context);
+    nativeFloatWindow.setRestoreActionHandler((routePayload?: Record<string, Object>): void => {
+      if (routePayload && Wire.text(routePayload, 'machine') && Wire.text(routePayload, 'session')) {
+        this.pendingNotification = routePayload;
+        this.dispatchNotification();
+      }
+    });
+    nativeDesktopStatusBar.setActionHandler((action: DesktopQuickMenuActionId): void => {
+      this.handleDesktopStatusBarAction(action);
+    });
+    nativeDesktopStatusBar.initialize(this.context).catch(() => {});
+    nativeHomeShortcuts.loadRecentChats(this.context).catch(() => {});
     phoneTextSize.attach(this.context);
     nativeHandPreference.attach(this.context).catch(() => {});
     try {
@@ -114,12 +199,46 @@ export default class EntryAbility extends UIAbility {
     this.receiveContinuation(want, launchParam);
     if (want.action === NOTIFICATION_ACTION || want.action === LIVE_VIEW_ACTION) this.pendingNotification = Wire.record(want.parameters);
     client.initialize(this.context).then(() => {
+      if (client.bootstrapMetrics) {
+        this.lastColdStartMs = client.bootstrapMetrics.totalMs;
+      }
+      if (client.demo) {
+        nativeWorkScheduler.cancelPeriodicRefresh(this.context);
+      } else if (client.profile.id) {
+        nativeWorkScheduler.schedulePeriodicRefresh(this.context);
+      }
+      this.reconcileBackgroundWorkOnResume();
+      syncHomeShortcutsFromModel(client, this.context);
+      nativeDesktopStatusBar.syncFromModel(client, this.context).catch(() => {});
+      nativeFloatWindow.syncFromModel(client);
+      this.syncFloatWindowPulse(client);
       if (!this.visible) return;
       this.context.getApplicationContext().setColorMode(client.appearance === 1 ? ConfigurationConstant.ColorMode.COLOR_MODE_LIGHT :
         client.appearance === 2 ? ConfigurationConstant.ColorMode.COLOR_MODE_DARK : ConfigurationConstant.ColorMode.COLOR_MODE_NOT_SET);
       this.dispatchNotification();
       this.dispatchXiaoYiRoute();
+      this.consumeShareHandoffOnResume();
     }).catch(() => { client.error = 'failed'; client.ready = true; });
+  }
+  private reconcileBackgroundWorkOnResume(): void {
+    if (!client.ready) return;
+    if (client.connected && !this.reconcilingBackgroundFlag) {
+      this.reconcilingBackgroundFlag = true;
+      nativeWorkScheduler.peekReconcileNeededOnResume(this.context).then(async (flag): Promise<void> => {
+        if (flag && flag.pendingCount > 0 && client.ready && client.connected) {
+          await client.reconcileWrites();
+          await nativeWorkScheduler.clearReconcileNeededOnResume(this.context);
+        }
+      }).catch(() => {}).finally((): void => {
+        this.reconcilingBackgroundFlag = false;
+      });
+    }
+    if ((client.connected || client.demo) && !this.drainingWidgetToggles) {
+      this.drainingWidgetToggles = true;
+      drainPendingWidgetTodoToggles(this.context, client).catch(() => {}).finally((): void => {
+        this.drainingWidgetToggles = false;
+      });
+    }
   }
   private receiveWant(want: Want): void {
     const params = Wire.record(want.parameters);
@@ -128,6 +247,12 @@ export default class EntryAbility extends UIAbility {
     if (phonePasswordLogin.receive(uri)) return;
     if (uri.length <= 16384 && isPairingLink(uri)) { client.pairingLink = uri; return; }
     if (want.action !== NOTIFICATION_ACTION) {
+      const handoffToken = extractShareHandoffTokenFromWant(uri, params);
+      if (handoffToken) {
+        this.shareGeneration++;
+        this.pendingShareHandoffToken = handoffToken;
+        return;
+      }
       if (ShareReceiver.isShareWant(want)) {
         const gen = ++this.shareGeneration;
         ShareReceiver.parseWant(want).then((shared) => {
@@ -145,12 +270,31 @@ export default class EntryAbility extends UIAbility {
         this.pendingXiaoYiRoute = JSON.stringify(Wire.payload(['dest'], [decided.dest]));
         return;
       }
-      const widgetDest = params['personaWidgetDest'];
-      if (widgetDest === 'assistant' || widgetDest === 'todos' || widgetDest === 'usage') {
-        this.pendingXiaoYiRoute = JSON.stringify(Wire.payload(['dest'], [widgetDest]));
+      const cachedRecents = readCachedRecentChatShortcutsSync(this.context);
+      const rawShortcutAction = Wire.text(params, 'personaShortcutAction') || (want.action || '');
+      if (
+        rawShortcutAction === SHORTCUT_ACTION_OPEN_CHAT &&
+        !Wire.text(params, 'machine') &&
+        cachedRecents.length === 0
+      ) {
+        const gen = ++this.shareGeneration;
+        nativeHomeShortcuts.loadRecentChats(this.context).then((loaded) => {
+          if (gen !== this.shareGeneration || this.destroyed) return;
+          const resolved = parseHomeLaunchWant(want.action, params, loaded);
+          if (resolved) {
+            this.pendingXiaoYiRoute = encodeHomeShortcutRoute(resolved);
+            this.dispatchXiaoYiRoute();
+          }
+        }).catch(() => {});
         return;
       }
-      const route = parseXiaoYiWant(uri, params);
+      const homeRoute = parseHomeLaunchWant(want.action, params, cachedRecents);
+      if (homeRoute) {
+        this.pendingXiaoYiRoute = encodeHomeShortcutRoute(homeRoute);
+        return;
+      }
+      const deepLink = Wire.text(params, 'deep_link');
+      const route = parseXiaoYiWant(uri || deepLink, params);
       if (route) { this.pendingXiaoYiRoute = JSON.stringify(route); return; }
       if (!uri && params['personaPage'] === 'projects') client.projectsRequested = true;
     }
@@ -169,6 +313,7 @@ export default class EntryAbility extends UIAbility {
     this.receiveContinuation(want, launchParam);
     if (want.action === NOTIFICATION_ACTION || want.action === LIVE_VIEW_ACTION) { this.pendingNotification = Wire.record(want.parameters); this.dispatchNotification(); }
     this.dispatchXiaoYiRoute();
+    this.consumeShareHandoffOnResume();
   }
   onContinue(wantParam: Record<string, Object>): AbilityConstant.OnContinueResult {
     if (!client.ready || (!client.demo && !client.connected && !client.profile.id)) {
@@ -190,12 +335,14 @@ export default class EntryAbility extends UIAbility {
   }
   onWindowStageRestore(stage: window.WindowStage): void {
     nativeEnvironment.bindWindow(stage.getMainWindowSync());
+    nativeFloatWindow.bindWindowStage(stage, this.context);
     stage.loadContent('pages/Index', (error) => { if (error.code) client.error = 'failed'; });
   }
   onConfigurationUpdate(_configuration: Configuration): void {
     phoneTextSize.refresh(_configuration.fontSizeScale || 0);
     nativeEnvironment.update(_configuration);
     if (client.language === 'default') { Strings.refresh(); client.announceLanguage(); }
+    nativeDesktopStatusBar.refreshForLocaleOrLock().catch(() => {});
   }
   private dispatchNotification(): void {
     if (!this.visible || !client.ready || !this.pendingNotification) return;
@@ -207,9 +354,104 @@ export default class EntryAbility extends UIAbility {
     const route = this.pendingXiaoYiRoute; this.pendingXiaoYiRoute = '';
     client.openXiaoYiRoute(route);
   }
+  private consumeShareHandoffOnResume(): void {
+    if (this.destroyed || !this.visible || !client.ready) return;
+    if (this.consumingShareHandoff) {
+      this.pendingShareHandoffRecheck = true;
+      return;
+    }
+    if (typeof consumePendingShareHandoff !== 'function') return;
+    this.consumingShareHandoff = true;
+    const expected = this.pendingShareHandoffToken;
+    this.pendingShareHandoffToken = '';
+    consumePendingShareHandoff(this.context, expected).then((envelope): void => {
+      if (this.destroyed) return;
+      if (envelope && typeof client.receiveShareHandoff === 'function') {
+        client.receiveShareHandoff(envelope);
+      }
+    }).catch(() => {}).finally((): void => {
+      this.consumingShareHandoff = false;
+      if (this.pendingShareHandoffRecheck) {
+        this.pendingShareHandoffRecheck = false;
+        this.consumeShareHandoffOnResume();
+      }
+    });
+  }
   onWindowStageCreate(stage: window.WindowStage): void {
     nativeEnvironment.bindWindow(stage.getMainWindowSync());
+    nativeFloatWindow.bindWindowStage(stage, this.context);
     stage.loadContent('pages/Index', (error) => { if (error.code) client.error = 'failed'; });
+  }
+  private syncFloatWindowPulse(model: ClientModel): void {
+    const dirRows = model.directoryReady && Array.isArray(model.directorySessions) ? model.directorySessions : [];
+    const baseRows = Array.isArray(model.sessions) ? model.sessions : [];
+    const rows = dirRows.length ? dirRows : baseRows;
+    let needsYou = 0;
+    let working = 0;
+    let unread = 0;
+    let topTitle = '';
+    let topManager = '';
+    let topMachine = '';
+    let topSession = '';
+    for (const row of rows) {
+      if (row.kind !== 'session') continue;
+      const data = row.data();
+      if (Wire.bool(data, 'archived') || Wire.bool(data, 'assistant') || Wire.bool(data, 'hidden_by_directory')) continue;
+      const rawState = row.state || Wire.text(data, 'status');
+      if (Wire.bool(data, 'needs_you') || rawState === 'needs_you' || rawState === 'blocked') {
+        needsYou++;
+        if (!topTitle) {
+          topTitle = row.title || Wire.text(data, 'title') || row.id;
+          topManager = row.manager || model.profile?.manager || '';
+          topMachine = row.machine;
+          topSession = row.session || row.id;
+        }
+      } else if (Wire.bool(data, 'working') || rawState === 'working' || rawState === 'running') {
+        working++;
+      } else if (rawState === 'done' || rawState === 'unread' || Wire.bool(data, 'unread')) {
+        unread++;
+      }
+    }
+    nativeFloatWindow.updatePulseSummary({
+      hubId: model.profile?.id || (model.demo ? 'demo' : ''),
+      scope: typeof model.scope === 'function' ? model.scope() : '',
+      connected: model.connected || model.demo,
+      needsYou: needsYou,
+      working: working,
+      unread: unread,
+      topPendingTitle: topTitle,
+      topPendingManager: topManager,
+      topPendingMachine: topMachine,
+      topPendingSession: topSession
+    });
+  }
+  private handleDesktopStatusBarAction(action: DesktopQuickMenuActionId): void {
+    nativeFloatWindow.focusMainWindow().catch(() => {});
+    if (!client.ready) return;
+    if (action === 'open_main_chat') {
+      client.openXiaoYiRoute(JSON.stringify(Wire.payload(['dest'], ['assistant'])));
+      return;
+    }
+    if (action === 'jump_needs_you') {
+      const rows = client.directoryReady && client.directorySessions.length ? client.directorySessions : client.sessions;
+      const urgent = rows.find((row) => {
+        if (row.kind !== 'session') return false;
+        const data = row.data();
+        if (Wire.bool(data, 'archived') || Wire.bool(data, 'assistant') || Wire.bool(data, 'hidden_by_directory')) return false;
+        const rawState = row.state || Wire.text(data, 'status');
+        return Wire.bool(data, 'needs_you') || rawState === 'needs_you' || rawState === 'blocked';
+      });
+      if (urgent && urgent.machine) {
+        const owner = client.directoryOwnerFor(urgent) || client;
+        this.pendingNotification = Wire.payload(
+          ['profile', 'manager', 'machine', 'session'],
+          [owner.profile.id || client.profile.id, owner.profile.manager || client.profile.manager, urgent.machine, urgent.session || urgent.id]
+        );
+        this.dispatchNotification();
+      } else {
+        client.openXiaoYiRoute(JSON.stringify(Wire.payload(['dest'], ['agents'])));
+      }
+    }
   }
   private bindContinuityHooks(): void {
     NativeRecording.onCaptureLifecycle = (active: boolean, id: string, _participant: boolean): void => {
@@ -259,7 +501,15 @@ export default class EntryAbility extends UIAbility {
         nativeBackgroundContinuity.acquireContinuousTask('voice:active', 'voip', tr('background_task_voice_title')).catch(() => {});
       } else {
         nativeBackgroundContinuity.releaseContinuousTask('voice:active').catch(() => {});
-        if (!this.visible) client.suspendBackgroundTransport();
+        if (!this.visible && !urgentCallCenter.hasActiveCall()) client.suspendBackgroundTransport();
+      }
+    };
+    UrgentCallCenter.onUrgentCallLifecycle = (active: boolean, title?: string): void => {
+      if (active) {
+        nativeBackgroundContinuity.acquireContinuousTask('urgent_call:active', 'voip', title || tr('background_task_voice_title')).catch(() => {});
+      } else {
+        nativeBackgroundContinuity.releaseContinuousTask('urgent_call:active').catch(() => {});
+        if (!this.visible && !deviceFeatures.voiceActive) client.suspendBackgroundTransport();
       }
     };
   }
@@ -278,28 +528,38 @@ export default class EntryAbility extends UIAbility {
     }
   }
   onMemoryLevel(level: AbilityConstant.MemoryLevel): void {
+    // client.trimMemory(level) invokes the registered memory trim hook (clearAgentListSortCaches + clearNativeCoreCaches).
     client.trimMemory(level);
-    try {
-      if (level >= AbilityConstant.MemoryLevel.MEMORY_LEVEL_LOW) {
-        appMemoryOptimizer.evictFilePages([
-          'libpersona_core_ohos.so',
-          'libpersona_ssh.so',
-          'libpersona_ssh_core.so'
-        ]).catch(() => {});
-      }
-    } catch (_) {}
+    nativeMemoryOptimizer.handleMemoryLevel(
+      level,
+      typeof appMemoryOptimizer?.evictFilePages === 'function'
+        ? (files: string[]): Promise<void> => appMemoryOptimizer.evictFilePages(files)
+        : undefined,
+      typeof appMemoryOptimizer?.evictModuleFilePages === 'function'
+        ? (modules: string[]): Promise<void> => appMemoryOptimizer.evictModuleFilePages(modules)
+        : undefined
+    );
   }
-  onWindowStageDestroy(): void { nativeEnvironment.unbindWindow(); }
+  onWindowStageDestroy(): void {
+    nativeFloatWindow.closeAllSubWindows().catch(() => {});
+    nativeFloatWindow.unbindWindowStage();
+    nativeEnvironment.unbindWindow();
+  }
   onBackground(): void {
+    clipboardOfferWatcher.onBackground();
+    documentScanBridge.cancelActive();
     nativeEnvironment.foreground = false;
     nativeHandPreference.onBackground();
     nativeHarmonyShare.suspend();
     NativeDictation.cancelActive();
+    if (client.ready && !client.demo && client.profile.id) {
+      nativeWorkScheduler.schedulePeriodicRefresh(this.context);
+    }
     this.visible = false;
     this.lifecycle++;
     deviceLook.bind(undefined).catch(() => {});
     const keepRecordingAlive = KnowledgeRecording.hasActiveCapture() && nativeBackgroundContinuity.hasActiveMode('audio_recording');
-    const keepVoiceAlive = deviceFeatures.voiceActive && nativeBackgroundContinuity.hasActiveMode('voip');
+    const keepVoiceAlive = (deviceFeatures.voiceActive || urgentCallCenter.hasActiveCall()) && nativeBackgroundContinuity.hasActiveMode('voip');
     nativeBackgroundContinuity.runWithSuspendDelay('persona_background_flush', async (): Promise<void> => {
       await Promise.all([
         KnowledgeRecording.backgroundAll(keepRecordingAlive).then(() => {
@@ -322,7 +582,15 @@ export default class EntryAbility extends UIAbility {
     nativeNotifications.refresh().then(async (): Promise<void> => {
       if (!this.visible || epoch !== this.lifecycle) return;
       await client.foregrounded();
-      if (this.visible && epoch === this.lifecycle) { this.dispatchNotification(); this.dispatchXiaoYiRoute(); }
+      if (this.visible && epoch === this.lifecycle) {
+        this.dispatchNotification();
+        this.dispatchXiaoYiRoute();
+        this.consumeShareHandoffOnResume();
+        this.reconcileBackgroundWorkOnResume();
+        clipboardOfferWatcher.onForeground(this.context, client).catch(() => {});
+        nativeDesktopStatusBar.syncFromModel(client, this.context).catch(() => {});
+        this.syncFloatWindowPulse(client);
+      }
     }).catch(() => { if (this.visible && epoch === this.lifecycle) client.error = 'failed'; });
     deviceFeatures.foreground().catch(() => {});
   }
@@ -338,22 +606,31 @@ export default class EntryAbility extends UIAbility {
     KnowledgeRecording.onRecordingLiveEvent = undefined;
     KnowledgeRecording.onUploadLifecycle = undefined;
     DeviceFeatures.onVoiceLifecycle = undefined;
+    UrgentCallCenter.onUrgentCallLifecycle = undefined;
     try { this.callee.off('refreshWidget'); } catch (_) {}
     IntentSuggestionsService.resetSchedule();
     phoneTextSize.detach();
     nativeHandPreference.detach();
     nativeHarmonyShare.unregisterAll();
     nativeReadAloud.shutdown().catch(() => {});
+    urgentCallCenter.hangUp().catch(() => {});
+    nativeVoipCall.cleanup().catch(() => {});
     nativeEnvironment.foreground = false;
     nativeLiveView.stopRecording().catch(() => {});
     nativeLiveView.stopNow().catch(() => {});
     nativeBackgroundContinuity.stopAll().catch(() => {});
     NativeDictation.cancelActive();
+    clipboardOfferWatcher.onBackground();
+    documentScanBridge.cancelActive();
     nativeEnvironment.unbindWindow();
+    nativeDesktopStatusBar.shutdown().catch(() => {});
+    nativeFloatWindow.shutdown().catch(() => {});
     this.visible = false;
     this.lifecycle++;
     this.pendingNotification = undefined;
     this.pendingXiaoYiRoute = '';
+    this.pendingShareHandoffToken = '';
+    this.pendingShareHandoffRecheck = false;
     deviceLook.bind(undefined).catch(() => {});
     KnowledgeRecording.backgroundAll().catch(() => {});
     deviceFeatures.background().catch(() => {});

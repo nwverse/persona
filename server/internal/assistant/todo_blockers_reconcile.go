@@ -295,6 +295,9 @@ func (s *Service) reconcilePersistedTodoBlockers(ctx context.Context, targetRef 
 	s.blockerReconcile.mu.Lock()
 	summary, wakes, err := s.observeBlockerRows(ctx, st, normalizeTodoBlockerPRRef(targetRef))
 	s.blockerReconcile.mu.Unlock()
+	for _, wake := range wakes {
+		s.refreshTodoFreshness(ctx, wake.last.TodoID)
+	}
 	changed := len(summary.ResolvedIDs) > 0
 	if changed {
 		s.todosChanged(ctx)
@@ -710,7 +713,7 @@ func (s *Service) fetchExternalPRBlockerFact(ctx context.Context, targetRef stri
 	}
 
 	if otherReviewLink(targetRef) {
-		other, _ := s.codeHostFor(targetRef)
+		other, _ := s.codeHostFor(fetchCtx, targetRef)
 		if other == nil {
 			return todoBlockerPRFact{}, false
 		}

@@ -171,6 +171,7 @@ func TestNotifyPayloadMutableContent(t *testing.T) {
 
 func TestNotifyAPI(t *testing.T) {
 	h := newTestHub(t)
+	disablePushGradingForTest(t, h.push)
 	c := &client{device: "phone-1", out: make(chan []byte, 8)}
 	addTestClient(h, c)
 	h.onClientMessage(context.Background(), c, []byte(`{"type":"client_hello","features":["ws_notify"]}`))
@@ -319,6 +320,7 @@ func TestNotifyNotForAnswerOnly(t *testing.T) {
 // Through APNs: the level and the prefixed collapse id reach the push; "Phone Muted" holds it while a desktop is online.
 func TestNotifyAPNs(t *testing.T) {
 	h, f := macHub(t)
+	disablePushGradingForTest(t, h.push)
 	// Ordinary alerts do not use the Live Activity-only store from testLive.
 	// Leave API authentication on this fixture's original in-memory path.
 	h.store = nil
@@ -427,6 +429,7 @@ func TestNotifyAPNs(t *testing.T) {
 // same muting and the same preferences; it cannot carry an extension's actions.
 func TestNodeScriptNotify(t *testing.T) {
 	h := newTestHub(t)
+	disablePushGradingForTest(t, h.push)
 	c := &client{device: "phone-1", out: make(chan []byte, 8)}
 	addTestClient(h, c)
 	h.onClientMessage(context.Background(), c, []byte(`{"type":"client_hello","features":["ws_notify"]}`))
@@ -532,6 +535,7 @@ func TestPrefsOnlyDeviceGoesWithItsCredential(t *testing.T) {
 // refused), even when its bytes would not fit a push: 1000 emoji, or 1000 of < (six bytes each in JSON), #3798.
 func TestNodeScriptNotifyCutsToFit(t *testing.T) {
 	h := newTestHub(t)
+	disablePushGradingForTest(t, h.push)
 	c := &client{device: "phone-1", out: make(chan []byte, 8), meta: clientMeta{features: map[string]bool{"ws_notify": true}}}
 	addTestClient(h, c)
 	m := &Machine{hub: h, cfg: MachineConfig{ID: "box1", Name: "Studio"}}
@@ -555,5 +559,34 @@ func TestNodeScriptNotifyCutsToFit(t *testing.T) {
 	// One that fits is left as it is.
 	if in := (notifyRequest{Title: "t", Body: strings.Repeat("a", notifyBodyMost)}); fitBody(in, "Studio") != in.Body {
 		t.Fatal("a body that fits was cut")
+	}
+}
+
+func TestNodeScriptNotifyUnderDefaultPushGrading(t *testing.T) {
+	h := newTestHub(t)
+	c := &client{device: "phone-1", out: make(chan []byte, 8)}
+	addTestClient(h, c)
+	h.onClientMessage(context.Background(), c, []byte(`{"type":"client_hello","features":["ws_notify"]}`))
+	<-c.out
+	m := &Machine{hub: h, cfg: MachineConfig{ID: "box1", Name: "Studio"}}
+	call := func(params string) map[string]any {
+		t.Helper()
+		out, err := m.onRequest(context.Background(), "notify", json.RawMessage(params))
+		if err != nil {
+			t.Fatalf("scriptNotify(%s): %v", params, err)
+		}
+		return out.(map[string]any)
+	}
+	// Plain notify omits push_level -> hub defaults to P1 and holds under default-on push grading.
+	if out := call(`{"title":"Build done","level":"active"}`); out["sent"] != false || out["held"] != true || out["reason"] != interceptReasonP1 {
+		t.Fatalf("plain notify under grading = %v, want held/%s", out, interceptReasonP1)
+	}
+	// --error defaults push_level to P0 on the node -> delivers immediately under default-on push grading.
+	if out := call(`{"title":"⚠️ Deploy failed","body":"exit 1","level":"time-sensitive","push_level":"P0"}`); out["sent"] != true {
+		t.Fatalf("P0 error notify under grading = %v, want sent=true", out)
+	}
+	// Explicit P1 override stays held even when level is time-sensitive.
+	if out := call(`{"title":"⚠️ Minor error","level":"time-sensitive","push_level":"P1"}`); out["sent"] != false || out["held"] != true || out["reason"] != interceptReasonP1 {
+		t.Fatalf("explicit P1 notify under grading = %v, want held/%s", out, interceptReasonP1)
 	}
 }
