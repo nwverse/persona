@@ -3,7 +3,8 @@ import { TodoDirectionPicker } from "../../../components/TodoDirectionPicker";
 import { TodoParentPicker } from "../../../components/TodoParentPicker";
 import { t } from "../../../i18n";
 import { api, credentialOwner, enc, errorText } from "../../../lib/api";
-import { retryKey, retryTask, useFeed } from "../../../lib/feed";
+import { useFeed } from "../../../lib/feed";
+import { retryKey, retryTask } from "../../../lib/feed-actions";
 import { activityOf, ago, clock, shortPath, tabLabel } from "../../../lib/format";
 import { openFromPage } from "../../../lib/handoff";
 import { lazyPage } from "../../../lib/lazy-page";
@@ -85,6 +86,7 @@ const TaskBriefPanel = lazy(() => import("../../../views/assistant/TaskBrief").t
 const WorkspaceNaming = lazyPage(() => import("../../../ui/WorkspaceNaming").then((m) => m.WorkspaceNaming));
 const TaskBriefHistory = lazy(() => import("../../../views/assistant/TaskBrief").then((m) => ({ default: m.TaskBriefHistory })));
 const TodoTimeline = lazy(() => import("../../../views/todos/TodoTimelineLazy").then((m) => ({ default: m.TodoTimeline })));
+const TodoJourneyView = lazy(() => import("../journey/TodoJourneyView").then((m) => ({ default: m.TodoJourneyView })));
 // the question a failed start's tab stopped on, answered on its page (#10365): only for such a failure
 const ShellQuestion = lazy(() => import("../../../views/ShellQuestionCard"));
 export function TodoDetail({
@@ -1001,7 +1003,7 @@ export function TodoDetail({
 
       {/* What it waits on from the user and how to answer it (#2056) */}
       {reviewState(todo) === "user_check" ? (
-        <VerificationReport todo={todo} lookup={lookup} />
+        todosV2 === true ? <div data-testid="todo-verification" tabIndex={-1}><VerificationReport todo={todo} lookup={lookup} /></div> : <VerificationReport todo={todo} lookup={lookup} />
       ) : (
         <TodoAskPanel
           todo={todo}
@@ -1030,7 +1032,14 @@ export function TodoDetail({
       )}
       {!hasFocusBanner && prBlockerFormNode}
 
-      {/* Elevate Notes / Description directly beneath header + focus banner under todos_v2 (#17938) */}
+      {/* Authority action first, then the bounded factual canvas; both stay ahead of long-form notes. */}
+      {todosV2 === true && (
+        <Suspense fallback={null}>
+          <TodoJourneyView key={`${todo.manager ?? ""}:${todo.id}`} todoId={todo.id} manager={todo.manager} updatedAt={todo.updated_at} personal={isPersonalV2} />
+        </Suspense>
+      )}
+
+      {/* Long-form notes follow the authority area and bounded visual canvas. */}
       {todosV2 === true && notesBlock}
 
       {/* Due date, reminder, priority (#1683) */}

@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_tools_prompts
+
 package assistant
 
 import (
@@ -7,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/prompts"
+	"github.com/nwverse/persona/server/internal/toolfold"
 )
 
 // Claude clients drop a tool whose input schema has anyOf / oneOf / allOf at the top level (the Anthropic API does
@@ -17,7 +20,7 @@ func TestToolSchemasHaveNoTopLevelCombinators(t *testing.T) {
 		t.Fatal("no tools to check")
 	}
 	seen := map[string]bool{}
-	for _, name := range slices.Concat(toolNames, agentToolNames, agentKnowledgeToolNames, taskKernelToolNames) {
+	for _, name := range slices.Concat(toolNames, agentToolNames, agentKnowledgeToolNames, toolfold.TaskKernelToolNames) {
 		if seen[name] {
 			continue
 		}

@@ -64,6 +64,9 @@ func (h *Hub) notifyDoneUnder(owner, kind, machineID, machine, sessionID, title,
 		p := withInterruption(donePayloadIn(l, machineID, machine, sessionID, title, text), summaryInterruption(policy))
 		if recordingID != "" {
 			p["recording_id"] = recordingID
+			if aps, ok := p["aps"].(map[string]any); ok && strings.HasPrefix(policy.relatedKey, assistantwire.MeetingReminderKeyPrefix) {
+				aps["category"] = assistantwire.MeetingReminderCategory // a meeting reminder: the iPhone offers End on it (#22604)
+			}
 		}
 		if policy.link != "" {
 			p["link"] = policy.link // the page it opens (#19126); an app that does not know it opens what it did
@@ -220,7 +223,8 @@ func (h *Hub) notifyWSFrom(manager, kind string, build localized, wants func(Not
 	}
 	encoded := map[form][]byte{}
 	msgFor := func(l i18n.Lang, quiet bool) []byte {
-		if b, ok := encoded[form{l, quiet}]; ok {
+		key := form{l, quiet}
+		if b, ok := encoded[key]; ok {
 			return b
 		}
 		msg := msgIn(l)
@@ -229,7 +233,7 @@ func (h *Hub) notifyWSFrom(manager, kind string, build localized, wants func(Not
 			msg["quiet"] = true
 		}
 		b, _ := json.Marshal(msg)
-		encoded[form{l, quiet}] = b
+		encoded[key] = b
 		return b
 	}
 	// Read desktop state before acquiring the socket registry lock.
@@ -240,10 +244,10 @@ func (h *Hub) notifyWSFrom(manager, kind string, build localized, wants func(Not
 		now, loc = h.push.now(), h.userLocation()
 	}
 	hushAll := rule == quietHushAll || h.push.attentionHushes() // the stricter of quiet mode and quiet hours
-	wantsOn := func(device string) (ok, quiet bool) {
+	wantsOn := func(device, credential string) (ok, quiet bool) {
 		prefs := defaultPrefs()
 		if h.push != nil {
-			prefs = h.push.prefs(device)
+			prefs = h.push.notifyPrefs(device, credential)
 		}
 		if prefs.mutes(manager) || wants != nil && !wants(prefs) {
 			return false, false
@@ -255,57 +259,61 @@ func (h *Hub) notifyWSFrom(manager, kind string, build localized, wants func(Not
 	web := h.push.webPusher()
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	capability := ""
+	if len(required) > 0 {
+		capability = required[0]
+	}
+	replaySockets := map[string]bool{}
+	for c := range h.clients {
+		if c.takesNotify(capability) && c.has(proto.FeatureNotifyReplay) {
+			replaySockets[c.device] = true
+		}
+	}
+	pending := h.notifyRingCandidates(capability, replaySockets)
 	live := map[string]bool{} // devices whose ws_notify socket accepted this event
 	for c := range h.clients {
-		if c.role == roleReadOnly || c.role == roleScoped || !c.has("ws_notify") {
+		if !c.takesNotify(capability) {
 			continue
 		}
-		if len(required) > 0 && !c.has(required[0]) {
+		event := pending[c.device]
+		if event.deliveryID != "" && replaySockets[c.device] && !c.has(proto.FeatureNotifyReplay) {
 			continue
 		}
 		reach.reachable++
-		ok, quiet := wantsOn(c.device)
+		ok, quiet := wantsOn(cmp.Or(c.pushDevice, c.helloDevice()), c.device)
 		if !ok {
 			continue
 		}
-		if b := msgFor(c.lang(), quiet); b != nil && c.queue(b) {
-			live[c.device] = true
+		if b := msgFor(c.lang(), quiet); b != nil {
+			if c.has(proto.FeatureNotifyReplay) {
+				b = event.frame(b)
+			}
+			if c.queue(b) {
+				live[c.device] = true
+			}
 		}
 		reach.selected++
 	}
-	r := &h.rings
-	at := r.clock()
-	var routed map[string]bool
-	for device, d := range r.devices {
-		if live[device] || len(required) > 0 && !d.features[required[0]] {
+	for device, event := range pending {
+		if live[device] && (event.deliveryID == "" || !replaySockets[device]) {
 			continue
 		}
-		if p := h.push; p != nil && routed == nil {
-			routed = make(map[string]bool)
-			p.mu.Lock()
-			for _, route := range p.devices {
-				if p.reachable(route) {
-					routed[route.DeviceID], routed[route.CredentialID] = true, true
-				}
-			}
-			p.mu.Unlock()
-		}
-		if device != "" && routed[device] {
-			continue
-		}
-		ok, quiet := wantsOn(device)
+		ok, quiet := wantsOn("", device)
 		if !ok {
 			continue
 		}
-		msg := msgFor(d.lang, quiet)
-		if msg == nil {
+		ring := h.rings.devices[device]
+		event.msg = msgFor(ring.lang, quiet)
+		if event.msg == nil {
 			continue
 		}
-		payload := msgIn(d.lang)
-		card, _ := payload["interaction_id"].(string)
-		occurrence, _ := payload["interaction_created_at"].(string)
-		d.add(ringedNotify{at: at, card: card, occurrence: occurrence, msg: msg})
-		reach.kept++
+		payload := msgIn(ring.lang)
+		event.card, _ = payload["interaction_id"].(string)
+		event.occurrence, _ = payload["interaction_created_at"].(string)
+		ring.add(event)
+		if !live[device] {
+			reach.kept++
+		}
 	}
 	browsers := web.list()
 	var open map[string]bool
@@ -318,7 +326,7 @@ func (h *Hub) notifyWSFrom(manager, kind string, build localized, wants func(Not
 			continue
 		}
 		reach.reachable++
-		ok, quiet := wantsOn(s.Device)
+		ok, quiet := wantsOn(s.Device, s.Credential)
 		if !ok {
 			continue
 		}
@@ -347,6 +355,10 @@ func (w *webPusher) dispatchCurrent(s webSub, plain []byte, msg webpush.Message)
 	}
 	w.dispatch(s, plain, msg)
 	return true
+}
+
+func (c *client) takesNotify(required string) bool {
+	return c.role != roleReadOnly && c.role != roleScoped && c.has("ws_notify") && (required == "" || c.has(required))
 }
 
 type wsReach struct {

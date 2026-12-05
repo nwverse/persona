@@ -1219,8 +1219,33 @@ where something needs you.
 - **No counts**: History has no badge, the sidebar has no Notifications row, and its filters carry no numbers. The Inbox badge keeps
   counting unread Needs-you items only. A count of what needs you is the hub's to give (`docs/protocol/counts.md`); the iPhone's
   former Notifications badge and the main conversation's "Notifications N" capsule counted the list on the device, often 99+.
-- **Filters**: Unhandled · Handled · All, All first (the web adds the kind chips). A held push cannot be marked handled, so it is in All
-  only. Marking a record handled or reopening it stays.
+- **Rows (2026-12-06, #23235, iPhone #23228)**: one record is one compact row, about 44 px: an icon tile in a light tint of what
+  the record is and how it went (success green, failure red, a notice blue, the rest neutral), the title, a short state word, one line
+  of what it said, the time, ›. The whole row opens where the record came from; its exact time and the other ways there (the to-do, the
+  session) are in its ⋯ and right-click menu (iPhone: long press), not in buttons over every row. Consecutive routine successes of one
+  scheduled task are one row ("Evening review · all 2 runs done") that opens in place onto each run. Records sit under the day they
+  happened, every day with a heading of its own: today's is named Today and its rows say how long ago, an earlier day's is its date and
+  its rows leave the time to the heading and the menu (DESIGN_SYSTEM 5.8). A phone has room for two lines, so it keeps the title and
+  the time on the first and the state word and the summary on the second, which makes the row about 56 px. Why a tint and not a solid
+  fill: six solid marks down a list read as six warnings, which a record that went fine is not. The owner approved this design in the
+  Persona main chat on 2026-12-06.
+- **Filters**: one "All ⌄" menu at the end of the filter row (#23839), whose trigger says the kind on show: All ·
+  Notifications · Decisions · Cards · Scheduled tasks, the same words as iPhone's (#23025).
+- **A card says what it is about (#23839)**: a permission card's row and its details say the action in the owner's words -- "Add an
+  event to your calendar", not "ol POST /calendar/events '{"summary":"..."}'" -- for the few actions Persona takes on your behalf;
+  anything else falls back to the command, which is true of any of them. The words come from a table the clients share
+  (`spec/fixtures/permission-title/cases.json`, web `web/src/lib/permission-title.ts`, iPhone #23884) and nothing there guesses.
+  Words written about the card itself win over the table, in the same order on every client: the sentence the hub will send with
+  the card (#20160), then the table, then the client's own title.
+  This is a stopgap: a card should arrive from the hub with one sentence saying what it asks for (#20160), the way shared product
+  truth does (`docs/architecture/server-first-logic.md`). The card itself, as it came, stays in the details panel.
+- **Details without leaving the list (#23839)**: a row opens what the record says — a panel at the right of the list on
+  a wide screen, the phone's sheet on a narrow one — with when it happened, where its card was answered (when the
+  record says), where it came from, how it stands, then each question with the answer it got, and for a permission card
+  what was asked as it came, with a way to copy it. Open conversation / Open to-do are its footer and the row's ⋯ menu,
+  the two ways out of the list; the row itself no longer jumps away (iPhone opens its drawer the same way, #23228). History has no handled / unhandled state of its own (the D8 decision): the Unhandled ·
+  Handled · All filter, the Handled word and Mark handled / Reopen are gone from it, and nothing on the page counts. The hub keeps
+  recording its own handled state for the records it already has (`docs/assistant/assistant.md`); stored records are not migrated.
 - **Ways in**: the switch; web `/inbox?view=history` (`&focus=<id>` lands on a record), `/notifications` and `/notifications/<id>`, the
   Overview's and Scheduled Tasks' "Notification history" links, and ⌘K "Notifications", in the app's language (**Inbox › History**); iPhone a link
   to any of those addresses (`HubPage.inboxHistory`, not yet in `spec/fixtures/deep-links`: Android follows in its own issue). A push
