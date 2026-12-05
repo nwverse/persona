@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/healthhost"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -324,7 +325,7 @@ func (f *extFeedDigestFilter) collectTodayTodos(b todayBody, ids *[]string) {
 		*ids = append(*ids, string(r.ID))
 	}
 	for _, r := range b.Failed {
-		if r.Kind == "task" {
+		if r.Kind == assistantwire.TodayFailureKindTask {
 			*ids = append(*ids, string(r.ID))
 		}
 	}
@@ -593,9 +594,9 @@ func (f *extFeedDigestFilter) filterTodayBody(b todayBody) (json.RawMessage, boo
 		for _, r := range b.Failed {
 			ok := false
 			switch r.Kind {
-			case "task":
+			case assistantwire.TodayFailureKindTask:
 				ok = f.todoShown(string(r.ID))
-			case "routine":
+			case assistantwire.TodayFailureKindRoutine:
 				ok = f.routineShown(string(r.ID))
 			}
 			if ok {

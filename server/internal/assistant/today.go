@@ -163,12 +163,12 @@ func (s *Service) todayFailures(ctx context.Context, conversation string, since 
 		if conversation != "*" && t.Origin != conversation || t.DoneAt == nil || t.StartError == "" || t.DoneAt.Before(since) {
 			continue
 		}
-		out = append(out, todayFailed{Kind: "task", ID: assistantwire.TodayFailureID(t.ID), Title: t.Title, At: t.DoneAt.In(loc),
+		out = append(out, todayFailed{Kind: assistantwire.TodayFailureKindTask, ID: assistantwire.TodayFailureID(t.ID), Title: t.Title, At: t.DoneAt.In(loc),
 			Why: clip(oneLine(t.StartError), 60)})
 	}
 	if sc, err := s.lockedSchedule(ctx); err == nil {
 		for _, r := range sc.missedRuns(since) {
-			out = append(out, todayFailed{Kind: "routine", ID: assistantwire.TodayFailureID(r.RefID), Ref: r.ID, Title: clip(r.Title, 60),
+			out = append(out, todayFailed{Kind: assistantwire.TodayFailureKindRoutine, ID: assistantwire.TodayFailureID(r.RefID), Ref: r.ID, Title: clip(r.Title, 60),
 				At: r.At.In(loc), Why: clip(oneLine(r.Error), 60), Skipped: r.Status == runSkipped})
 		}
 		sc.mu.Unlock()

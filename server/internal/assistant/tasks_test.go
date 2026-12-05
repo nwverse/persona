@@ -268,7 +268,7 @@ func TestTodayCardListsWhatFailed(t *testing.T) {
 	}
 	byID := map[string]todayFailed{}
 	for _, x := range body.Failed {
-		byID[x.Kind+"/"+string(x.ID)] = x
+		byID[string(x.Kind)+"/"+string(x.ID)] = x
 	}
 	if x, ok := byID["task/"+failed.ID]; !ok || !strings.Contains(x.Why, "offline") || x.At.IsZero() {
 		t.Fatalf("the task that did not start: %+v", body.Failed)

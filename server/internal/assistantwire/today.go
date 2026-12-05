@@ -29,15 +29,23 @@ type TodayBody struct {
 // TodayFailureID names a to-do or a scheduled routine, distinguished by TodayFailed.Kind.
 type TodayFailureID string
 
+// TodayFailureKind identifies the source of a failure in the daily overview.
+type TodayFailureKind string
+
+const (
+	TodayFailureKindTask    TodayFailureKind = "task"
+	TodayFailureKindRoutine TodayFailureKind = "routine"
+)
+
 // TodayFailed is one thing that did not go through overnight (#4124): the "Today" card says it, so the user does not have
 // to piece it together from the pushes they got at the time.
 type TodayFailed struct {
-	Kind  string         `json:"kind"`          // "task": a dispatched task whose agent did not start; "routine": a scheduled run
-	ID    TodayFailureID `json:"id"`            // the todo / the scheduled task
-	Ref   string         `json:"ref,omitempty"` // "routine": the run's id
-	Title string         `json:"title"`
-	At    time.Time      `json:"at"`            // when it failed
-	Why   string         `json:"why,omitempty"` // the reason, one line, short
+	Kind  TodayFailureKind `json:"kind"`
+	ID    TodayFailureID   `json:"id"`            // the todo / the scheduled task
+	Ref   string           `json:"ref,omitempty"` // "routine": the run's id
+	Title string           `json:"title"`
+	At    time.Time        `json:"at"`            // when it failed
+	Why   string           `json:"why,omitempty"` // the reason, one line, short
 	// Skipped: the run was skipped rather than failed (Persona was down at its time…).
 	Skipped bool `json:"skipped,omitempty"`
 }
