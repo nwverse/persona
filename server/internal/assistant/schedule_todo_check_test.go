@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_schedule
+
 package assistant
 
 import (
@@ -52,18 +54,6 @@ func addCalls(f *fakeHub, items *[]proto.Item, calls ...proto.Item) {
 	f.mu.Lock()
 	*items = append(*items, calls...)
 	f.mu.Unlock()
-}
-
-func pendingFor(s *Service, todo string) []superviseSignal {
-	s.supervise.mu.Lock()
-	defer s.supervise.mu.Unlock()
-	var out []superviseSignal
-	for _, g := range s.supervise.pending {
-		if g.Todo == todo {
-			out = append(out, g)
-		}
-	}
-	return out
 }
 
 // An Agent busy with tools when its check is linked: the first run only sets the baseline. Before #11587 it compared
@@ -240,7 +230,7 @@ func TestScheduledTodoCheckSignalNamesTheAgent(t *testing.T) {
 	if g.Kind != sigCheck || g.Report != checkNoProgressReport || g.Machine != "box" || g.Session != "worker" {
 		t.Fatalf("the check's signal is not about the task's Agent: %+v", g)
 	}
-	if g.urgent() || g.waitsOnDecision() || supervisionBatchImmediate(g) || g.id() != todo.ID+"|check:no_progress" {
+	if g.immediate() || g.waitsOnDecision() || g.id() != todo.ID+"|check:no_progress" {
 		t.Fatalf("a no-progress check jumped the supervision gap or shared a report's slot: %+v", g)
 	}
 	e, ok := s.digestEntry(t.Context(), g, "")
@@ -257,14 +247,6 @@ func TestScheduledTodoCheckSignalNamesTheAgent(t *testing.T) {
 	if !strings.Contains(worker, "a scheduled check linked to it saw no progress") || strings.Contains(worker, "the worker reports") {
 		t.Fatalf("a task leader misreads the check:\n%s", worker)
 	}
-}
-
-// agentAtWork lists todo's Agent as working, as the incident's was: an answer relayed to it would be delivered.
-func agentAtWork(f *fakeHub, todo Todo) {
-	c := idleAgent(time.Now())
-	c.MachineID, c.SessionID = todo.Agents[0].MachineID, todo.Agents[0].SessionID
-	c.Status, c.State = proto.StatusWorking, proto.StateWorking
-	f.setSessions(c.MachineID, c)
 }
 
 func TestScheduledTodoCheckLarkOptionReplyGoesToSupervisor(t *testing.T) {
@@ -345,7 +327,7 @@ func TestScheduledTodoCheckDecisionGoesToSupervisor(t *testing.T) {
 			s.supervise.mu.Lock()
 			g, ok := s.supervise.pending[todo.ID+"|"+sigCheck+":"+checkDecidedReport]
 			s.supervise.mu.Unlock()
-			if !ok || g.Detail != label || g.Decision == nil || len(g.Decision.Options) != 2 || !g.urgent() || !supervisionBatchImmediate(g) ||
+			if !ok || g.Detail != label || g.Decision == nil || len(g.Decision.Options) != 2 || !g.immediate() ||
 				g.Machine != todo.Agents[0].MachineID || g.Session != todo.Agents[0].SessionID {
 				t.Fatalf("the supervisor was not handed the owner's option: %+v", g)
 			}

@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_models
+
 package assistant
 
 import (
@@ -21,6 +23,7 @@ import (
 func TestTraexIsOfferedForTerminalAgentsAndInboxExecution(t *testing.T) {
 	s, f, _ := modelService(t)
 	f.inbox = newFakeInbox()
+	f.inbox.cfg.Agent.Enabled = true
 	f.zshrc = map[string][]proto.Launcher{"server": {{Name: "traex", Agent: "traex", Source: "zshrc"}}}
 	f.agentModels = map[string][]proto.AgentModel{"traex": {{ID: "example-fast", Name: "Example Fast", Efforts: []string{"xhigh"}}}}
 
@@ -112,6 +115,7 @@ func TestInboxReplyKeepsSessionLauncherAndModel(t *testing.T) {
 func TestInboxAgentModelOverrideAndReset(t *testing.T) {
 	s, f, st := modelService(t)
 	f.inbox = newFakeInbox()
+	f.inbox.cfg.Agent.Enabled = true
 	ctx := context.Background()
 	inherited := ModelBinding{Provider: "launcher.claude", Model: "agents-default", Effort: "medium"}
 	setModel(t, s, "agent.new", inherited)
@@ -258,10 +262,9 @@ func TestInboxAgentModelValidationAndProviderUse(t *testing.T) {
 
 // settingsSnapshot is a copy of what st holds, key by key.
 func settingsSnapshot(st *downStore) map[string][]byte {
-	st.memStore.mu.Lock()
-	defer st.memStore.mu.Unlock()
-	out := make(map[string][]byte, len(st.memStore.vals))
-	for k, v := range st.memStore.vals {
+	vals := st.memStore.RawPrefix("")
+	out := make(map[string][]byte, len(vals))
+	for k, v := range vals {
 		out[k] = bytes.Clone(v)
 	}
 	return out
@@ -673,6 +676,7 @@ func TestInboxAgentAgyPermissionModeGuard(t *testing.T) {
 	s, f, st := modelService(t)
 	ctx := context.Background()
 	f.inbox = newFakeInbox()
+	f.inbox.cfg.Agent.Enabled = true
 	f.mu.Lock()
 	f.zshrc = map[string][]proto.Launcher{
 		"server": {

@@ -30,6 +30,13 @@ import type { SideFoldChildrenMeta, SideFoldResult, SideFoldSession, SideRollup,
 import { FOLDED_AS_SIDE, SESSIONS_SIDE_FOLD_FEATURE, foldSideSessions } from '../core/SideFold';
 import type { SessionHistoryLookupRow } from '../core/EngineSwitch';
 import { engineSessionKey, engineSwitchHome, historicalEngineSessionKeys, parseEngineHistory } from '../core/EngineSwitch';
+import { canMovePinnedIndex, reorderPinnedKeys } from '../core/SupervisionFleet';
+import type { OccupiedTerminalOffer } from '../core/OccupiedTerminalClose';
+import {
+  buildSessionCloseBody,
+  parseOccupiedTerminalClose,
+  parseOccupiedTerminalOffer
+} from '../core/OccupiedTerminalClose';
 
 const AGENT_GROUPINGS: string[] = ['repo','space','todo','state','machine','app','recent','direction'];
 export const agentGroupingLabels: Record<string,string> = {
@@ -198,6 +205,8 @@ export class AgentWorkspace {
   @Trace loading: boolean = false;
   @Trace busy: boolean = false;
   @Trace error: string = '';
+  @Trace terminalCloseOffers: Map<string, OccupiedTerminalOffer> = new Map();
+  @Trace lastCloseMessage: string = '';
   @Trace pinsSpaces: string[] = [];
   @Trace pinsSessions: string[] = [];
   @Trace mutesSpaces: string[] = [];
@@ -222,7 +231,12 @@ export class AgentWorkspace {
   private viewScope: string = '';
   private revision: number = 0;
   private actionEpoch: number = 0;
-  revokeRowActions(): void { this.actionEpoch++; this.busy = false; }
+  revokeRowActions(): void {
+    this.actionEpoch++;
+    this.busy = false;
+    this.terminalCloseOffers = new Map();
+    this.lastCloseMessage = '';
+  }
   private supervisorQueue: AgentDecisionQueue | undefined;
   @Trace relations: SessionRelations = new SessionRelations([]);
   @Trace sideFold: WorkspaceSideFold | undefined = undefined;
@@ -577,6 +591,8 @@ export class AgentWorkspace {
     this.filterCounts = {}; this.unpinnedRows = []; this.unreadShownRows = []; this.agentIntroducedUnreadCount = 0; this.filterKept = []; this.keptSeenCount = 0; this.resetVisitSeen();
     this.revision++; this.openingView = false; this.client = undefined; this.groups = []; this.sourceRows = []; this.latestSourceRows = []; this.historyRows = []; this.historyLoaded = false;
     this.frozenGroups = undefined; this.readingDetail = false;
+    this.terminalCloseOffers = new Map();
+    this.lastCloseMessage = '';
     if (this.persistTimer !== -1) clearTimeout(this.persistTimer);
     this.persistTimer = -1;
   }
@@ -918,6 +934,60 @@ export class AgentWorkspace {
     return key ? this.changePreference('pins', key, space, row) : false;
   }
 
+  private pinKeyCandidates(row: ResourceRow): string[] {
+    const key = this.sessionKey(row);
+    if (!key) return [];
+    const prefix = row.manager || row.group;
+    return prefix ? [key, prefix + '|' + key] : [key];
+  }
+
+  private ownerPinnedRows(row: ResourceRow): ResourceRow[] {
+    const owner = this.ownerFor(row);
+    const pinnedGroup = this.groups.find((group: AgentWorkspaceGroup) => group.id === 'pinned');
+    if (!pinnedGroup) return [];
+    return pinnedGroup.rows.filter((candidate: ResourceRow) => this.ownerFor(candidate) === owner && this.isPinned(candidate));
+  }
+
+  canMovePin(row: ResourceRow, direction: 'up' | 'down'): boolean {
+    if (!this.isPinned(row) || !this.rowOnline(row) || this.busy) return false;
+    const rows = this.ownerPinnedRows(row);
+    const targetKey = rowKey(row);
+    const idx = rows.findIndex((candidate: ResourceRow) => candidate === row || rowKey(candidate) === targetKey);
+    return canMovePinnedIndex(idx, rows.length, direction);
+  }
+
+  async movePin(row: ResourceRow, direction: 'up' | 'down'): Promise<boolean> {
+    if (!this.client || this.busy || !this.isPinned(row)) return false;
+    const path = '/api/v1/pins';
+    const snapshot = this.captureRow(row, path);
+    if (!snapshot || this.blocked(snapshot, path)) return false;
+    const targetKeys = this.pinKeyCandidates(row);
+    if (!targetKeys.length) return false;
+    const visibleSets = this.ownerPinnedRows(row).map((r: ResourceRow) => this.pinKeyCandidates(r));
+    this.busy = true; this.error = '';
+    try {
+      const current = await snapshot.repo.call(path);
+      if (!this.active(snapshot)) return false;
+      const spaces = stringsFrom(current, 'spaces');
+      const sessions = stringsFrom(current, 'sessions');
+      const nextSessions = reorderPinnedKeys(sessions, targetKeys, visibleSets, direction);
+      if (!nextSessions) return false;
+      const body = Wire.payload(['spaces', 'sessions'], [spaces, nextSessions]);
+      if (!this.active(snapshot) || this.blocked(snapshot, path)) return false;
+      await snapshot.repo.call(path, 'PUT', body, '', (): boolean => this.active(snapshot));
+      if (!this.ownerActive(snapshot)) return false;
+      this.releaseFreeze();
+      this.applyPins(spaces, nextSessions, snapshot.client);
+      this.refreezeAfterFilter();
+      return true;
+    } catch (failure) {
+      if (this.active(snapshot)) this.fail(failure as Error);
+      return false;
+    } finally {
+      if (this.ownerActive(snapshot)) this.busy = false;
+    }
+  }
+
   async toggleMute(row: ResourceRow, space: boolean = false): Promise<boolean> {
     const key = space ? rowSpaceKey(row) : this.sessionKey(row);
     if (!key) return false;
@@ -965,18 +1035,51 @@ export class AgentWorkspace {
     finally { if (this.ownerActive(snapshot)) this.busy = false; }
   }
 
-  async close(row: ResourceRow): Promise<boolean> {
+  terminalCloseOfferFor(row: ResourceRow): OccupiedTerminalOffer | undefined {
+    return this.terminalCloseOffers.get(rowKey(row));
+  }
+
+  dropTerminalCloseOffer(row: ResourceRow): void {
+    const key = rowKey(row);
+    if (!this.terminalCloseOffers.has(key)) return;
+    const next = new Map(this.terminalCloseOffers);
+    next.delete(key);
+    this.terminalCloseOffers = next;
+  }
+
+  lastCloseErrorMessage(): string {
+    return this.lastCloseMessage;
+  }
+
+  async close(row: ResourceRow, terminalToken: string = ''): Promise<boolean> {
     if (!this.canClose(row)) return false;
+    this.dropTerminalCloseOffer(row);
+    this.lastCloseMessage = '';
     const path = this.sessionPath(row) + '/close', snapshot = this.captureRow(row, path);
     if (!snapshot || this.blocked(snapshot, path) || this.busy) return false;
     this.busy = true; this.error = '';
     try {
-      await snapshot.repo.call(path, 'POST', Wire.payload([], []), '', (): boolean => this.active(snapshot));
+      const body = buildSessionCloseBody(terminalToken);
+      await snapshot.repo.call(path, 'POST', body, '', (): boolean => this.active(snapshot));
       if (!this.ownerActive(snapshot)) return false;
       await this.refreshAfterMutation(snapshot);
       return this.ownerActive(snapshot);
-    } catch (failure) { if (this.active(snapshot)) this.fail(failure as Error); return false; }
-    finally { if (this.ownerActive(snapshot)) this.busy = false; }
+    } catch (failure) {
+      if (this.active(snapshot)) {
+        const refusal = parseOccupiedTerminalClose(failure as Object);
+        const offer = parseOccupiedTerminalOffer(failure as Object);
+        if (offer) {
+          const next = new Map(this.terminalCloseOffers);
+          next.set(rowKey(row), offer);
+          this.terminalCloseOffers = next;
+          this.lastCloseMessage = offer.message;
+        } else {
+          this.lastCloseMessage = refusal ? (refusal.message || 'occupied_close_plain_refusal') : '';
+          this.fail(failure as Error);
+        }
+      }
+      return false;
+    } finally { if (this.ownerActive(snapshot)) this.busy = false; }
   }
 
   closeSpaceTargetForRow(row: ResourceRow): CloseSpaceTarget | null {

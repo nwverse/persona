@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_todo
+
 package assistant
 
 import (
@@ -9,41 +11,6 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-// custodyWorld is a manager whose main conversation is "main", with a space "trip" whose lead is "lead" and whose
-// member conversations are "research" and "writing", and a conversation "loner" in no space. Agents started before
-// the custody table existed resolve through the older records: the subagent index and a to-do's supervision.
-func custodyWorld(t *testing.T) *Service {
-	t.Helper()
-	f := newFakeHub().withMachine()
-	s := newStorelessService(t, f)
-	setSettings(t, s, func(v *Settings) { v.Main, v.Leaders = "main", []string{"lead"} })
-	var rows []proto.Session
-	for _, id := range []string{"main", "research", "writing", "lead", "loner"} {
-		rows = append(rows, proto.Session{MachineID: "server", SessionID: id, Assistant: true})
-	}
-	f.setSessions("server", rows...)
-	s.convSpaces.mu.Lock()
-	for _, id := range []string{"research", "writing", "lead"} {
-		s.convSpaces.learnLocked(id, "trip")
-	}
-	s.convSpaces.mu.Unlock()
-	ctx := context.Background()
-	if err := s.ensureTodosLoaded(ctx); err != nil {
-		t.Fatal(err)
-	}
-	s.recordSubagentLink("box", "by-main", "server", "main", proto.SubagentOriginA2A)
-	s.recordSubagentLink("box", "by-research", "server", "research", proto.SubagentOriginDispatch)
-	s.recordSubagentLink("box", "helper", "box", "by-research", proto.SubagentOriginSpawned)
-	s.recordSubagentLink("box", "by-lead", "server", "lead", proto.SubagentOriginA2A)
-	s.recordSubagentLink("box", "by-loner", "server", "loner", proto.SubagentOriginDispatch)
-	s.todos.mu.Lock()
-	s.todos.todos["todo_w"] = &Todo{ID: "todo_w", Title: "Draft the itinerary", Origin: "writing",
-		Supervision: &Supervision{Supervisor: "writing"}}
-	s.todos.activeBySession[[2]string{"box", "by-writing"}] = "todo_w"
-	s.todos.mu.Unlock()
-	return s
-}
 
 func custodyNames(levels []custodyadapt.Record) []string {
 	out := make([]string, 0, len(levels))
@@ -128,7 +95,7 @@ func TestCustodyIsRecordedBesideEveryLaunchRecord(t *testing.T) {
 	database := todoTestDB(t)
 	f := newFakeHub().withMachine()
 	s := newServiceOn(t, f, database)
-	setSettings(t, s, func(v *Settings) { v.Main, v.Leaders = "main", []string{"lead"} })
+	setSettings(t, s, func(v *Settings) { v.Main = "main" })
 	f.setSessions("server", proto.Session{MachineID: "server", SessionID: "research", Assistant: true})
 	ctx := context.Background()
 	s.recordSubagentLink("box", "by-research", "server", "research", proto.SubagentOriginDispatch)

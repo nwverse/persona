@@ -52,17 +52,21 @@ func View(f Facts, now time.Time) assistantwire.TodoSummary {
 
 // place is f's placement at now, next_change_at included.
 func place(f *Facts, now time.Time) placement {
-	r := read(f, now)
-	if f.Canonical != nil {
-		return r.canonicalPlace()
+	p := read(f, now).place()
+	if f.Canonical == nil && p.Reason != assistantwire.TodoReasonQueued {
+		p.NextChangeAt = nextChange(f, now, p.TodoSummary)
 	}
-	p := r.legacyPlace()
-	p.NextChangeAt = nextChange(f, now, p.TodoSummary)
 	return p
 }
 
 // place is used when rendering a related row without its next change.
 func (r *reading) place() placement {
+	if wait := r.f.StartWait; wait != nil && !r.f.closed() {
+		p := r.at(assistantwire.TodoPhaseWaiting, assistantwire.TodoListSectionWaiting, assistantwire.TodoReasonParked)
+		p.wait, p.Since, p.boardSection = copyWait(*wait), wait.Since, "waiting"
+		p.Line = line(assistantwire.TodoLineKeyParked, assistantwire.TodoLineArgReason, wait.Reason)
+		return p
+	}
 	if r.f.Canonical != nil {
 		return r.canonicalPlace()
 	}
@@ -93,9 +97,22 @@ func (r *reading) legacyPlace() placement {
 			p.blocker = &r.f.ActiveBlockers[0]
 		}
 	default:
+		if p.Reason == assistantwire.TodoReasonRest && !r.f.StartQueuedAt.IsZero() {
+			return r.queued(p)
+		}
 		return p
 	}
 	p.Phase, p.Section, p.Inactive = assistantwire.TodoPhaseWaiting, assistantwire.TodoListSectionWaiting, time.Time{}
+	return p
+}
+
+func (r *reading) queued(p placement) placement {
+	p.Reason = assistantwire.TodoReasonQueued
+	p.Since = utc(r.f.StartQueuedAt)
+	if p.Since.IsZero() {
+		p.Since = utc(r.f.UpdatedAt)
+	}
+	p.Inactive = time.Time{}
 	return p
 }
 
@@ -582,7 +599,7 @@ func (r *reading) canWait() (placement, bool) {
 
 // working: Persona or an Agent works on it now, else a run starts, else one works in the background or the hub
 // retries its moment's model failure; within each kind the first such run in the list's order (the newest link first)
-// decides. queued needs the start's admission queue, which the plan keeps and the list does not carry yet.
+// decides. The admission queue is handled by legacyPlace.
 func (r *reading) working() (placement, bool) {
 	if externalRunActive(r.f) {
 		p := r.at(assistantwire.TodoPhaseWorking, assistantwire.TodoListSectionWorking, assistantwire.TodoReasonAgentRunning)

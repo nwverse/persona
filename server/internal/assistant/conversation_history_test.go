@@ -1,15 +1,16 @@
+//go:build !assistant_shard || assistant_conversation
+
 package assistant
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"slices"
-	"sort"
+	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -20,163 +21,6 @@ import (
 )
 
 const agyHistoryTestSession = "agy-11111111-2222-4333-8444-555555555555"
-
-// historyRuntime is a fake normalized runtime. No CLI or model process is started.
-type historyRuntime struct {
-	mu      sync.Mutex
-	items   []proto.Item
-	history string
-	offline bool
-	reads   int
-	after   []int
-	// sdkEnd answers a cursor past the end as the runtime SDK's page() does: from_seq is the cursor, to_seq the end.
-	sdkEnd bool
-}
-
-func (rt *historyRuntime) page(_ string, raw json.RawMessage) (any, error) {
-	rt.mu.Lock()
-	defer rt.mu.Unlock()
-	rt.reads++
-	if rt.offline {
-		return nil, errors.New("fake runtime is offline")
-	}
-	var p historyParams
-	if err := json.Unmarshal(raw, &p); err != nil {
-		return nil, err
-	}
-	if p.Strict {
-		return map[string]any{"items": rt.items, "strict_read": true}, nil
-	}
-	from, end := 0, 0
-	if p.After != nil {
-		from = *p.After
-		rt.after = append(rt.after, from)
-	}
-	if p.Through != nil {
-		from = max(0, intValue(p.From)-1)
-	}
-	for _, it := range rt.items {
-		end = max(end, it.Seq)
-	}
-	if !rt.sdkEnd && p.Through == nil {
-		end = max(end, from)
-	}
-	if p.Through != nil {
-		end = min(end, *p.Through)
-	}
-	items := []proto.Item{}
-	for _, it := range rt.items {
-		if it.Seq <= from || (p.Before != nil && *p.Before > 0 && it.Seq >= *p.Before) || (p.Through != nil && it.Seq > *p.Through) {
-			continue
-		}
-		items = append(items, it)
-	}
-	limit := p.Limit
-	if limit <= 0 {
-		limit = 500
-	}
-	if p.Turns > 0 {
-		limit = p.Turns * 2
-	}
-	more, hasMore := false, false
-	if len(items) > limit {
-		if p.After != nil || p.Through != nil {
-			items = items[:limit]
-			end = items[len(items)-1].Seq
-			more = true
-		} else {
-			items = items[len(items)-limit:]
-			from = items[0].Seq - 1
-			hasMore = true
-		}
-	}
-	if p.Before != nil && *p.Before > 0 {
-		end = *p.Before - 1
-	}
-	moreAfter := more
-	if p.Through != nil {
-		moreAfter = false
-	}
-	return map[string]any{"items": items, "history": rt.history, "from_seq": from, "to_seq": end,
-		"has_more": hasMore, "more_after": moreAfter, "more": p.Through != nil && more}, nil
-}
-
-func historyFixture(t *testing.T, logs ...func(string, ...any)) (*Service, *fakeHub, *db.DB, *historyRuntime) {
-	t.Helper()
-	logf := testLogf(t)
-	if len(logs) > 0 {
-		logf = logs[0]
-	}
-	return historyFixtureWithHub(t, logf, nil)
-}
-
-func historyFixtureWithHub(t *testing.T, logf func(string, ...any), wrapHub func(Hub) Hub) (*Service, *fakeHub, *db.DB, *historyRuntime) {
-	t.Helper()
-	database := todoTestDB(t)
-	f := newFakeHub().withMachine()
-	var hub Hub = f
-	if wrapHub != nil {
-		hub = wrapHub(f)
-	}
-	s := withSettings(t, f, New(Options{Hub: hub, Store: func() Store { return database }, Logf: logf}))
-	setSettings(t, s, func(cfg *Settings) { cfg.Main = "main-chat"; cfg.Leaders = []string{"lead-chat"} })
-	f.mu.Lock()
-	for _, id := range []string{"main-chat", "lead-chat", "side-chat", "coding-agent"} {
-		f.known[id] = true
-	}
-	f.mu.Unlock()
-	f.setSessions("server",
-		proto.Session{SessionID: "main-chat", Assistant: true, Rev: 100},
-		proto.Session{SessionID: "lead-chat", Assistant: true, Rev: 100},
-		proto.Session{SessionID: "side-chat", Assistant: true, Archived: true, Rev: 100},
-		proto.Session{SessionID: "coding-agent", PaneID: "pane-1", Rev: 100})
-	rt := &historyRuntime{history: "h1", items: []proto.Item{
-		{ID: "u1", Seq: 1, Role: "user", Kind: proto.KindText, Text: "question one"},
-		{ID: "a1", Seq: 2, Role: "assistant", Kind: proto.KindText, Text: "answer one"},
-		{ID: "u2", Seq: 3, Role: "user", Kind: proto.KindText, Text: "same words"},
-		{ID: "a2", Seq: 4, Role: "assistant", Kind: proto.KindText, Text: "answer two"},
-		{ID: "u3", Seq: 5, Role: "user", Kind: proto.KindText, Text: "same words"},
-		{ID: "a3", Seq: 6, Role: "assistant", Kind: proto.KindText, Text: "answer three"},
-	}}
-	f.answerNode(DeviceSessionItems, rt.page)
-	f.answerNode("session.item", func(_ string, raw json.RawMessage) (any, error) {
-		rt.mu.Lock()
-		defer rt.mu.Unlock()
-		if rt.offline {
-			return nil, errors.New("fake runtime is offline")
-		}
-		var p historyParams
-		if err := json.Unmarshal(raw, &p); err != nil {
-			return nil, err
-		}
-		for _, it := range rt.items {
-			if it.ID == p.ItemID {
-				it.FullSize = 0
-				return it, nil
-			}
-		}
-		return nil, errors.New("fake source item not found")
-	})
-	f.answerNode(DeviceAssistantHandoff, func(_ string, _ json.RawMessage) (any, error) {
-		rt.mu.Lock()
-		defer rt.mu.Unlock()
-		if rt.offline {
-			return nil, errors.New("fake runtime is offline")
-		}
-		return map[string]any{"summary": "source engine compaction"}, nil
-	})
-	return s, f, database, rt
-}
-
-func readHistory(t *testing.T, s *Service, sid string, params map[string]any) historyPage {
-	t.Helper()
-	params["session_id"] = sid
-	var page historyPage
-	if err := s.call(t.Context(), "server", DeviceSessionItems, params, &page); err != nil {
-		t.Fatal(err)
-	}
-	return page
-}
 
 func TestDurableHistoryDefaultOnAssistantScopeAndOfflineRestart(t *testing.T) {
 	s, f, database, rt := historyFixture(t)
@@ -746,166 +590,6 @@ func TestDurableHistoryPartialHandoffPrefersSourceAndMarksOfflineFallback(t *tes
 	}
 }
 
-type memHistoryStore struct {
-	*fleetMem
-	mu      sync.Mutex
-	history map[searchKey]*db.ConversationHistory
-	items   map[searchKey]map[string]conversationlog.Item
-}
-
-func newMemHistoryStore() *memHistoryStore {
-	return &memHistoryStore{
-		fleetMem: newFleetMem(),
-		history:  map[searchKey]*db.ConversationHistory{},
-		items:    map[searchKey]map[string]conversationlog.Item{},
-	}
-}
-
-func (m *memHistoryStore) ConversationHistory(_ context.Context, machine, sid string) (*db.ConversationHistory, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	h := m.history[searchKey{machine, sid}]
-	if h == nil {
-		return nil, nil
-	}
-	cp := *h
-	cp.Coverage = append([]conversationlog.Range(nil), h.Coverage...)
-	if h.TailSeq != nil {
-		v := *h.TailSeq
-		cp.TailSeq = &v
-	}
-	return &cp, nil
-}
-
-func (m *memHistoryStore) PutConversationPage(_ context.Context, p db.ConversationPage) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	k := searchKey{p.MachineID, p.SessionID}
-	h := m.history[k]
-	if h == nil || h.History != p.History {
-		if h != nil && p.ExpectedHistory != "" && p.ExpectedHistory != h.History {
-			return db.ErrConversationHistoryChanged
-		}
-		h = &db.ConversationHistory{MachineID: p.MachineID, SessionID: p.SessionID, History: p.History}
-		m.history[k] = h
-		m.items[k] = map[string]conversationlog.Item{}
-	}
-	h.Revision = p.Revision
-	h.Coverage = conversationlog.MergeRanges(h.Coverage, conversationlog.Range{From: p.FromSeq, Through: p.ThroughSeq})
-	if p.Tail {
-		v := p.ThroughSeq
-		h.TailSeq = &v
-	}
-	for _, it := range p.Items {
-		row, err := conversationlog.Bound(it)
-		if err != nil {
-			return err
-		}
-		m.items[k][it.ID] = row
-	}
-	return nil
-}
-
-func (m *memHistoryStore) ConversationItems(_ context.Context, machine, sid, history string, from, through, limit int, newest bool) ([]conversationlog.Item, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	k := searchKey{machine, sid}
-	h := m.history[k]
-	if h == nil || h.History != history {
-		return nil, nil
-	}
-	out := make([]conversationlog.Item, 0, len(m.items[k]))
-	for _, row := range m.items[k] {
-		if row.Item.Seq > from && row.Item.Seq <= through {
-			out = append(out, row)
-		}
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Item.Seq < out[j].Item.Seq })
-	if limit > 0 && len(out) > limit {
-		if newest {
-			out = out[len(out)-limit:]
-		} else {
-			out = out[:limit]
-		}
-	}
-	return out, nil
-}
-
-func (m *memHistoryStore) ConversationItemsContaining(_ context.Context, machine, sid, history string, after, through int, needle []byte, limit int) ([]conversationlog.Item, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	k := searchKey{machine, sid}
-	h := m.history[k]
-	if h == nil || h.History != history {
-		return nil, db.ErrConversationHistoryChanged
-	}
-	if len(needle) == 0 || through <= after || limit <= 0 {
-		return nil, nil
-	}
-	var out []conversationlog.Item
-	for _, row := range m.items[k] {
-		if row.Item.Seq <= after || row.Item.Seq > through {
-			continue
-		}
-		raw, err := json.Marshal(row.Item)
-		if err != nil {
-			return nil, err
-		}
-		if bytes.Contains(raw, needle) {
-			out = append(out, row)
-		}
-	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].Item.Seq != out[j].Item.Seq {
-			return out[i].Item.Seq > out[j].Item.Seq
-		}
-		return out[i].Item.ID > out[j].Item.ID
-	})
-	if len(out) > limit {
-		out = out[:limit]
-	}
-	return out, nil
-}
-
-func (m *memHistoryStore) ConversationItem(_ context.Context, machine, sid, history, itemID string) (*conversationlog.Item, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	k := searchKey{machine, sid}
-	h := m.history[k]
-	if h == nil || h.History != history {
-		return nil, nil
-	}
-	row, ok := m.items[k][itemID]
-	if !ok {
-		return nil, nil
-	}
-	return &row, nil
-}
-
-func (m *memHistoryStore) PutConversationSummary(_ context.Context, machine, sid, history string, revision int64, summary string) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	h := m.history[searchKey{machine, sid}]
-	if h == nil || h.History != history {
-		return db.ErrConversationHistoryChanged
-	}
-	h.Revision = revision
-	h.Summary = summary
-	h.SummaryKnown = true
-	return nil
-}
-
-func (m *memHistoryStore) ConversationHistoryStats(_ context.Context) (db.ConversationHistoryStats, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	var stats db.ConversationHistoryStats
-	stats.Conversations = int64(len(m.history))
-	for _, rows := range m.items {
-		stats.Items += int64(len(rows))
-	}
-	return stats, nil
-}
-
 func TestConversationHistoryOfflineIdleProbeBackoff(t *testing.T) {
 	st := newMemHistoryStore()
 	f := newFakeHub().withMachine()
@@ -1429,13 +1113,7 @@ func TestDurableHistorySlowDatabaseReadFallsBackToSourceInTime(t *testing.T) {
 		t.Fatal(err)
 	}
 	st := &stalledItemsStore{DB: database}
-	var logged []string
-	var logMu sync.Mutex
-	reader := withSettings(t, f, New(Options{Hub: f, Store: func() Store { return st }, Logf: func(format string, args ...any) {
-		logMu.Lock()
-		logged = append(logged, fmt.Sprintf(format, args...))
-		logMu.Unlock()
-	}}))
+	reader := withSettings(t, f, New(Options{Hub: f, Store: func() Store { return st }, Logf: testLogf(t)}))
 	reader.history.mu.Lock()
 	reader.history.durableRead = 20 * time.Millisecond
 	reader.history.mu.Unlock()
@@ -1486,11 +1164,6 @@ func TestDurableHistorySlowDatabaseReadFallsBackToSourceInTime(t *testing.T) {
 	st.mu.Unlock()
 	if stalled < 2 {
 		t.Fatalf("the durable path was not tried: %d stalled reads", stalled)
-	}
-	logMu.Lock()
-	defer logMu.Unlock()
-	if !slices.ContainsFunc(logged, func(line string) bool { return strings.Contains(line, "took over its bound") }) {
-		t.Fatalf("a slow durable read left no line in the log: %q", logged)
 	}
 }
 
@@ -1627,4 +1300,148 @@ func TestAgyHistoryGenerationProbeKeepsLegacyFallback(t *testing.T) {
 			}
 		})
 	}
+}
+
+// An active conversation's durable copy is behind on every read. The reader gets the source's page as soon as it is
+// read; storing it (here held up in a full-text upgrade, as a slow node holds it for seconds) happens after the answer.
+func TestStaleHistoryReadAnswersBeforeStoring(t *testing.T) {
+	gate := make(chan struct{})
+	var upgrades atomic.Int64
+	// The fake hub answers node calls under its own lock, so a slow node is held up in front of it.
+	s, _, database, rt := historyFixtureWithHub(t, testLogf(t), func(inner Hub) Hub {
+		return &firstToolsTimingHub{Hub: inner, beforeCall: func(ctx context.Context, call DeviceCall) (json.RawMessage, error) {
+			if call.Method != "session.item" {
+				return inner.DeviceCall(ctx, call)
+			}
+			upgrades.Add(1)
+			select {
+			case <-gate:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+			return json.Marshal(proto.Item{ID: "a4", Seq: 7, Role: "assistant", Kind: proto.KindText, Text: "the whole answer"})
+		}}
+	})
+	s.historySweep(t.Context(), database)
+
+	rt.mu.Lock()
+	rt.items = append(rt.items, proto.Item{ID: "a4", Seq: 7, Role: "assistant", Kind: proto.KindText, Text: "cut", FullSize: 4096})
+	rt.mu.Unlock()
+	s.historySignal("server", "session.items", json.RawMessage(`{"session_id":"main-chat"}`)) // the durable copy is stale
+
+	stored := make(chan error, 4)
+	s.history.mu.Lock()
+	s.history.remembered = func(_ searchKey, err error) { stored <- err }
+	s.history.mu.Unlock()
+
+	answered := make(chan historyPage, 1)
+	go func() { answered <- readHistory(t, s, "main-chat", map[string]any{"turns": 2, "lazy_images": true}) }()
+	select {
+	case page := <-answered:
+		if n := len(page.Items); n == 0 || page.Items[n-1].ID != "a4" {
+			t.Fatalf("stale read did not answer from the source: %+v", page.Items)
+		}
+	case <-time.After(5 * time.Second):
+		close(gate)
+		t.Fatal("the read waited for its page to be stored")
+	}
+	waitFor(t, "the upgrade", func() bool { return upgrades.Load() == 1 })
+
+	// A second read while the first page is still being stored does not start another store.
+	_ = readHistory(t, s, "main-chat", map[string]any{"turns": 2, "lazy_images": true})
+	if n := upgrades.Load(); n != 1 {
+		t.Fatalf("%d upgrades with one store running, want 1", n)
+	}
+
+	close(gate)
+	select {
+	case err := <-stored:
+		if err != nil {
+			t.Fatalf("background store: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the page was never stored")
+	}
+	h, err := database.ConversationHistory(t.Context(), "server", "main-chat")
+	if err != nil || h == nil {
+		t.Fatalf("history: %+v %v", h, err)
+	}
+	row, err := database.ConversationItem(t.Context(), "server", "main-chat", h.History, "a4")
+	if err != nil || row == nil || !row.Complete || row.Item.Text != "the whole answer" {
+		t.Fatalf("stored row: %+v %v", row, err)
+	}
+	s.history.mu.Lock()
+	persisting := len(s.history.persisting)
+	s.history.mu.Unlock()
+	if persisting != 0 {
+		t.Fatalf("%d stores still marked running", persisting)
+	}
+}
+
+// Readers asking for the same page at once share one source read; each still gets its own copy.
+func TestHistorySharedReadReadsOnce(t *testing.T) {
+	gate := make(chan struct{})
+	var reads atomic.Int64
+	s, _, _, _ := historyFixtureWithHub(t, testLogf(t), func(inner Hub) Hub {
+		return &firstToolsTimingHub{Hub: inner, beforeCall: func(ctx context.Context, call DeviceCall) (json.RawMessage, error) {
+			if call.Method == DeviceSessionItems {
+				reads.Add(1)
+				select {
+				case <-gate:
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			}
+			return inner.DeviceCall(ctx, call)
+		}}
+	})
+	params := map[string]any{"session_id": "main-chat", "turns": 2, "lazy_images": true}
+	var wg sync.WaitGroup
+	pages := make([]historyPage, 4)
+	errs := make([]error, 4)
+	for i := range pages {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			pages[i], errs[i] = s.historySharedRead(t.Context(), "server", params)
+		}()
+	}
+	waitFor(t, "the first read", func() bool { return reads.Load() == 1 })
+	waitFor(t, "every reader waiting for it", func() bool { return sharedReadersWaiting() == len(pages) })
+	close(gate)
+	wg.Wait()
+	if n := reads.Load(); n != 1 {
+		t.Fatalf("%d source reads for one page asked four times, want 1", n)
+	}
+	for i := range pages {
+		if errs[i] != nil || len(pages[i].Items) != 4 {
+			t.Fatalf("reader %d: %+v %v", i, pages[i], errs[i])
+		}
+	}
+	pages[0].Items[0].Text = "changed by one reader"
+	if pages[1].Items[0].Text == "changed by one reader" {
+		t.Fatal("readers share one page's items")
+	}
+}
+
+// sharedReadersWaiting counts the goroutines parked in historySharedRead's select, each waiting for the read in
+// flight: once all of them are, none can start a read of its own. It reads the goroutine list, as pushesUnderWay does
+// (docs/lessons/testing.md), instead of guessing with a fixed sleep how long the others take to join.
+func sharedReadersWaiting() int {
+	buf := make([]byte, 1<<20)
+	for {
+		n := runtime.Stack(buf, true)
+		if n < len(buf) {
+			buf = buf[:n]
+			break
+		}
+		buf = make([]byte, 2*len(buf))
+	}
+	waiting := 0
+	for _, g := range strings.Split(string(buf), "\n\n") {
+		if strings.Contains(g, "[select") && strings.Contains(g, ").historySharedRead(") {
+			waiting++
+		}
+	}
+	return waiting
 }

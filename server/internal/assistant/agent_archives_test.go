@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_fleet
+
 package assistant
 
 import (
@@ -24,31 +26,6 @@ func archiveTestService(t *testing.T) (*fleetTest, []proto.Session) {
 	}
 	ft.d.setSessions("mac", rows)
 	return ft, rows
-}
-
-func archiveRequest(s *Service, mid, sid, role string, archived bool) *httptest.ResponseRecorder {
-	w := httptest.NewRecorder()
-	r := httptest.NewRequest(http.MethodPost, "/", nil)
-	r.SetPathValue("sid", sid)
-	r.Header.Set(RoleHeader, role)
-	s.setAgentSessionArchive(w, r, mid, archived)
-	return w
-}
-
-func archiveRows(t *testing.T, s *Service) []proto.Session {
-	t.Helper()
-	w := httptest.NewRecorder()
-	s.listArchivedSessions(w, httptest.NewRequest(http.MethodGet, "/api/v1/sessions/archived", nil))
-	if w.Code != http.StatusOK {
-		t.Fatalf("archives: %d %s", w.Code, w.Body)
-	}
-	var body struct {
-		Sessions []proto.Session `json:"sessions"`
-	}
-	if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
-		t.Fatal(err)
-	}
-	return body.Sessions
 }
 
 func TestArchiveSnapshotKeepsStopCauseWithoutLiveControls(t *testing.T) {
@@ -79,9 +56,11 @@ func TestArchiveSnapshotKeepsStopCauseWithoutLiveControls(t *testing.T) {
 		t.Fatalf("snapshot inferred capabilities: %+v", got)
 	}
 	// A terminal's agy holding the conversation lasts only as long as that agy (#22517): an archive keeps no such reason.
-	c.ReadOnlyReason = proto.ReadOnlyAgyTerminal
-	if got := archiveSnapshot(c).ReadOnlyReason; got != "" {
-		t.Fatalf("archived a passing reason: %q", got)
+	for _, reason := range []string{proto.ReadOnlyAgyTerminal, proto.ReadOnlyAgyTerminalBefore22853} { // an older node's too
+		c.ReadOnlyReason = reason
+		if got := archiveSnapshot(c).ReadOnlyReason; got != "" {
+			t.Fatalf("archived a passing reason: %q", got)
+		}
 	}
 }
 

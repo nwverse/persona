@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_task
+
 package assistant
 
 import (
@@ -24,48 +26,6 @@ import (
 // The hub's end-to-end tests of tasks (real todos, a real node) are hub/tasks_test.go; these need the assistant's own
 // state or timing.
 
-// toolTaskPlan is task_plan from the conversation sessionID on the main machine. Valid fixtures get the ordinary
-// worker role centrally; the role-contract tests call MCP directly so an omitted role stays omitted.
-func (s *Service) toolTaskPlan(ctx context.Context, sessionID string, args json.RawMessage) (string, error) {
-	var in map[string]any
-	if json.Unmarshal(args, &in) == nil {
-		tasks, _ := in["tasks"].([]any)
-		for _, item := range tasks {
-			task, _ := item.(map[string]any)
-			if task != nil {
-				if _, ok := task["role"]; !ok {
-					task["role"] = "worker"
-				}
-			}
-		}
-		if raw, err := json.Marshal(in); err == nil {
-			args = raw
-		}
-	}
-	return s.toolTaskPlanFrom(ctx, s.mainMachine(ctx), sessionID, args)
-}
-
-// newTaskService is an assistant on a fake hub with machine box, whose task agents are followed at once.
-func newTaskService(t *testing.T) (*Service, *fakeHub) {
-	t.Helper()
-	return newTaskServiceOn(t, nil)
-}
-
-// newTaskServiceOn is newTaskService with st as its database (nil: none).
-func newTaskServiceOn(t testing.TB, st Store) (*Service, *fakeHub) {
-	t.Helper()
-	return newTaskServiceWithOpts(t, st, Options{})
-}
-
-// newTaskServiceWithOpts is newTaskServiceOn with caller-supplied Options installed at construction.
-func newTaskServiceWithOpts(t testing.TB, st Store, opts Options) (*Service, *fakeHub) {
-	t.Helper()
-	f := newFakeHub()
-	f.sessions["box"] = nil
-	f.settings = &Settings{Timezone: "Asia/Shanghai"}
-	return newServiceOnOpts(t, f, st, opts), f
-}
-
 func TestStoreLessFeedKeepsAnEarlierCardAtItsPosition(t *testing.T) {
 	s := New(Options{Hub: newFakeHub()})
 	ctx := t.Context()
@@ -84,48 +44,6 @@ func TestStoreLessFeedKeepsAnEarlierCardAtItsPosition(t *testing.T) {
 	if len(items) != 2 || items[0].ID != earlier.ID || items[1].ID != later.ID {
 		t.Fatalf("feed = %+v, want plan %s before task %s", items, earlier.ID, later.ID)
 	}
-}
-
-func planArgs(readonly bool) json.RawMessage {
-	permission := "bypassPermissions"
-	if readonly {
-		permission = "plan"
-	}
-	raw, _ := json.Marshal(map[string]any{"tasks": []map[string]any{{
-		"title": "修登录崩溃", "prompt": "iPad 横屏时登录页崩溃，修好并补测试", "machine": "box", "cwd": "/code/app",
-		"role": "worker", "readonly": readonly, "why": "这个仓库最近在 box 上", "permission": permission,
-	}}})
-	return raw
-}
-
-// waitFor returns as soon as ok holds; the long cap only matters on a machine loaded enough to starve the goroutine being waited on.
-func waitFor(t testing.TB, what string, ok func() bool) {
-	t.Helper()
-	for deadline := time.Now().Add(30 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
-		if ok() {
-			return
-		}
-	}
-	t.Fatalf("timed out waiting for %s", what)
-}
-
-func feedKinds(s *Service, conv string) string {
-	items, _, _ := s.feed(context.Background(), conv, time.Time{})
-	var out []string
-	for _, it := range items {
-		out = append(out, it.Kind)
-	}
-	return strings.Join(out, ",")
-}
-
-// startedTask opens a read-only task from conv1 and waits for its agent (s1 on box) to be linked.
-func startedTask(t *testing.T, s *Service, f *fakeHub) Todo {
-	t.Helper()
-	if _, err := s.toolTaskPlan(context.Background(), "conv1", planArgs(true)); err != nil {
-		t.Fatal(err)
-	}
-	waitFor(t, "the link", func() bool { return len(onlyTodo(s).Agents) == 1 })
-	return onlyTodo(s)
 }
 
 // A dropped link is retried once: the machine back by then, the task starts as usual; still down, the task ends.
@@ -296,7 +214,7 @@ func TestTodayCard(t *testing.T) {
 	if len(body.Done) != 1 || body.Done[0].Title != "夜里的活" || body.Date != it.Ref {
 		t.Fatalf("body = %+v", body)
 	}
-	if len(body.Waiting) != 1 || body.Waiting[0].ID != todo.ID {
+	if len(body.Waiting) != 1 || body.Waiting[0].ID.String() != todo.ID {
 		t.Fatalf("waiting = %+v (state %s)", body.Waiting, taskState(todo, s.taskAgents(ctx, todo)))
 	}
 	loc := s.location(ctx)
@@ -350,7 +268,7 @@ func TestTodayCardListsWhatFailed(t *testing.T) {
 	}
 	byID := map[string]todayFailed{}
 	for _, x := range body.Failed {
-		byID[x.Kind+"/"+x.ID] = x
+		byID[string(x.Kind)+"/"+string(x.ID)] = x
 	}
 	if x, ok := byID["task/"+failed.ID]; !ok || !strings.Contains(x.Why, "offline") || x.At.IsZero() {
 		t.Fatalf("the task that did not start: %+v", body.Failed)
@@ -428,16 +346,6 @@ func TestTaskTrust(t *testing.T) {
 	}
 }
 
-// storedTrust is tasks.trust as st keeps it.
-func storedTrust(t *testing.T, st *memStore) []string {
-	t.Helper()
-	var keys []string
-	if _, err := st.Setting(context.Background(), trustSetting, &keys); err != nil {
-		t.Fatal(err)
-	}
-	return keys
-}
-
 // Remembering a kind while tasks.trust cannot be read remembers nothing rather than replacing the kinds remembered
 // before with the new plan's; once the read works again the kind is added to them.
 func TestTrustFailedReadKeepsRememberedKinds(t *testing.T) {
@@ -446,12 +354,12 @@ func TestTrustFailedReadKeepsRememberedKinds(t *testing.T) {
 	s := newServiceOn(t, newFakeHub(), st)
 	s.trustKinds(ctx, []PlanTask{{Machine: "m1", Cwd: "/a"}, {Machine: "m1", Cwd: "/b", Readonly: true}})
 
-	st.failKey(trustSetting, errors.New("db blip"))
+	st.FailKey(trustSetting, errors.New("db blip"))
 	s.trustKinds(ctx, []PlanTask{{Machine: "m2", Cwd: "/c"}})
 	if s.planStartsAtOnce(ctx, []PlanTask{{Machine: "m1", Cwd: "/a"}}) {
 		t.Fatal("a plan started at once on a trust list that could not be read")
 	}
-	st.failKey(trustSetting, nil)
+	st.FailKey(trustSetting, nil)
 
 	want := []string{"m1|/a|edit", "m1|/b|read"}
 	if got := storedTrust(t, st); !reflect.DeepEqual(got, want) {
@@ -508,11 +416,11 @@ func TestTrustForgetWithFailedReadKeepsTheList(t *testing.T) {
 	s := newServiceOn(t, newFakeHub(), st)
 	s.trustKinds(ctx, []PlanTask{{Machine: "box", Cwd: "/a"}, {Machine: "box", Cwd: "/b"}})
 
-	st.failKey(trustSetting, errors.New("db blip"))
+	st.FailKey(trustSetting, errors.New("db blip"))
 	if ok, err := s.forgetTrust(ctx, "box|/a|edit"); err == nil || ok {
 		t.Fatalf("forget on a failed read: %v %v, want an error", ok, err)
 	}
-	st.failKey(trustSetting, nil)
+	st.FailKey(trustSetting, nil)
 
 	want := []string{"box|/a|edit", "box|/b|edit"}
 	if got := storedTrust(t, st); !reflect.DeepEqual(got, want) {
@@ -1049,7 +957,7 @@ func TestTodayCardListsEachTaskOnce(t *testing.T) {
 	_ = json.Unmarshal(it.Body, &body)
 	var ids []string
 	for _, d := range body.Done {
-		ids = append(ids, d.ID)
+		ids = append(ids, d.ID.String())
 	}
 	if strings.Join(ids, ",") != "todo_a,todo_c" {
 		t.Fatalf("done = %v, want each finished task once (todo_b was cut off after)", ids)

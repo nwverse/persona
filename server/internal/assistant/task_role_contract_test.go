@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_task
+
 package assistant
 
 import (
@@ -9,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -43,13 +46,6 @@ func roleContractGeneralCall(t *testing.T, s *Service, self string, task map[str
 		t.Fatal(err)
 	}
 	return s.mcpCall(context.Background(), "server", self, "task_plan", raw, true)
-}
-
-func roleContractStoredService(t *testing.T) (*Service, *fakeHub, *profileTaskStore) {
-	t.Helper()
-	st := &profileTaskStore{memStore: &memStore{}, plans: map[string]db.TaskPlanRow{}}
-	s, f := newQuietServiceOn(t, st)
-	return s, f, st
 }
 
 func roleContractStoredPlanCount(st *profileTaskStore) int {
@@ -284,12 +280,13 @@ func TestTaskPlanRoleContractTierDefaultsUnchanged(t *testing.T) {
 	}
 	for _, role := range []string{"worker", "leader", ""} {
 		t.Run("role_"+role, func(t *testing.T) {
-			task := PlanTask{Role: role, Tier: "standard"}
-			if err := s.applyTaskTier(ctx, &task); err != nil {
+			task := PlanTask{Machine: "box", Role: role, Tier: "standard"}
+			r, _, _, _, err := s.resolvePlanTask(ctx, &task, launchadapt.DraftFromTaskPlan, nil)
+			if err != nil {
 				t.Fatal(err)
 			}
-			if task.Launcher != "claude" || task.Model != model || task.Effort != "low" || task.Tier != "standard" {
-				t.Fatalf("role %q changed tier defaults: %+v", role, task)
+			if r.LegacyLauncher != "claude" || r.Model != model || r.Effort != "low" || r.Preset != "dev" || task.Tier != "standard" {
+				t.Fatalf("role %q changed tier defaults: %+v", role, r)
 			}
 		})
 	}

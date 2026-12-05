@@ -109,8 +109,8 @@ type Props = {
   id: string;
   /** Its name as the row shows it, for the disclosure's label. */
   name: string;
-  /** The row #4610 draws for it. */
-  row: React.ReactNode;
+  /** The row #4610 draws for it, or a render function receiving the disclosure control to embed inside its highlight container. */
+  row: React.ReactNode | ((leading: React.ReactNode) => React.ReactNode);
   reg: RegFn;
   hover: (k: string | null) => void;
   go: GoFn;
@@ -136,7 +136,7 @@ function StoreSidebarDirectionRow(p: Omit<Props, "directionTree">) {
 
 function SidebarDirectionRowInner({ id, row, directionTree, agentSessions, ...p }: Omit<Props, "directionTree"> & { directionTree: DirectionTree | null }) {
   const node = useMemo(() => directionTree?.directions.find((d) => d.id === id && !d.secretary), [directionTree, id]);
-  if (!node) return <>{row}</>;
+  if (!node) return <>{typeof row === "function" ? row(null) : row}</>;
   return <DirectionTasks key={id} id={id} row={row} node={node} agentSessions={agentSessions} {...p} />;
 }
 
@@ -145,14 +145,14 @@ type MainChatTasksProps = Pick<Props, "row" | "reg" | "hover" | "go" | "onNaviga
 /** The wide sidebar's main chat can fold open its secretary tasks in Labs (#22401). */
 export function SidebarMainChatTasks({ id, ...p }: MainChatTasksProps & { id?: string }) {
   const enabled = useSyncExternalStore(subscribeSidebarMainTasks, sidebarMainTasks, sidebarMainTasks);
-  if (!enabled || !id) return <>{p.row}</>;
+  if (!enabled || !id) return <>{typeof p.row === "function" ? p.row(null) : p.row}</>;
   return <MainChatDirectionTasks id={id} {...p} />;
 }
 
 function MainChatDirectionTasks({ id, ...p }: MainChatTasksProps & { id: string }) {
   const tree = useDirectionTree();
   const node = tree?.directions.find((d) => d.secretary && d.id === id);
-  if (!node?.tasks?.length) return <>{p.row}</>;
+  if (!node?.tasks?.length) return <>{typeof p.row === "function" ? p.row(null) : p.row}</>;
   return <DirectionTasks key={node.id} id={node.id} name={t("sidebar.main_chat")} node={node} {...p} />;
 }
 
@@ -160,7 +160,7 @@ export type SidebarDirectionsSectionProps = {
   directions: readonly SidebarDirectionEntry[];
   label?: string;
   nameOf: (entry: SidebarDirectionEntry) => string;
-  renderRow: (entry: SidebarDirectionEntry) => React.ReactNode;
+  renderRow: (entry: SidebarDirectionEntry) => React.ReactNode | ((leading: React.ReactNode) => React.ReactNode);
   reg: RegFn;
   hover: (k: string | null) => void;
   go: GoFn;
@@ -237,24 +237,27 @@ const DirectionTasksView = memo(function DirectionTasksView({ id, name, row, nod
   }, [agentSessions, node]);
   const tasks = todos.length;
   const hasDisclosure = tasks > 0 || canFile;
-  // leading, as every fold in the tree under it; small, so the row keeps #4610's width for its name, with a finger's
-  // 44 on a touch screen (touch-hit) from a wider box that keeps that area inside the sidebar. The label says the
+  // leading inside the row's highlight container, matching TreeBranch's chevron grammar (size 9, stroke 2.4) with a
+  // 20×20 rounded-chip inner hit target and a 44px touch-hit box on coarse pointers. The label says the
   // action in words (#6214): a bare glyph alone read as a dead "fork" icon.
-  const chevron = "touch-hit relative z-20 -mr-1 flex size-4 shrink-0 items-center justify-center rounded-chip text-ink-3 transition-colors hover:bg-hover hover:text-ink-2 [@media(pointer:coarse)]:w-7";
+  const chevron = "group/chevron touch-hit relative z-20 flex size-5 shrink-0 items-center justify-center rounded-chip text-ink-3 transition-colors hover:bg-hover-2 hover:text-ink group-has-[[aria-current=page]]/row:hover:bg-hover [@media(pointer:coarse)]:w-7";
   const foldLabel = folded ? t("sidebar.direction_tasks_expand", { name }) : t("sidebar.direction_tasks_collapse", { name });
+  const disclosure = hasDisclosure ? (
+    <button type="button" aria-expanded={!folded} aria-label={foldLabel} title={foldLabel} onClick={toggle} className={chevron}>
+      <Icon name="chevron" size={9} stroke={2.4} className="opacity-60 transition-transform group-hover/chevron:opacity-100" style={{ ...sidebarFoldMotion(!folded), transform: folded ? "rotate(-90deg)" : "none" }} />
+    </button>
+  ) : (
+    // nothing to open: the name stays in the column of the others
+    <span aria-hidden className={cx(chevron, "invisible")} />
+  );
   return (
     <div data-direction={id}>
-      <div className="flex items-center">
-        {hasDisclosure ? (
-          <button type="button" aria-expanded={!folded} aria-label={foldLabel} title={foldLabel} onClick={toggle} className={chevron}>
-            <Icon name="chevron" size={10} stroke={2.4} className="transition-transform" style={{ ...sidebarFoldMotion(!folded), transform: folded ? "rotate(-90deg)" : "none" }} />
-          </button>
-        ) : (
-          // nothing to open: the name stays in the column of the others
-          <span aria-hidden className={cx(chevron, "invisible")} />
-        )}
-        <div className="min-w-0 flex-1">{row}</div>
-      </div>
+      {typeof row === "function" ? row(disclosure) : (
+        <div className="flex items-center">
+          {disclosure}
+          <div className="min-w-0 flex-1">{row}</div>
+        </div>
+      )}
       {hasDisclosure && (
         <Collapse open={!folded} sidebarFold>
           <div className="flex flex-col gap-px sidebar-indent" inert={folded || undefined}>

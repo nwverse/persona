@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_schedule
+
 package assistant
 
 import (
@@ -7,14 +9,12 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/todo/statestore"
-	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/assistant/schedulebackoff"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -24,18 +24,18 @@ func TestNextRun(t *testing.T) {
 	loc, _ := time.LoadLocation("Asia/Shanghai")
 	weekdays := Task{Repeat: repeatDaily, Time: "09:00", Weekdays: []int{1, 2, 3, 4, 5}, Enabled: true}
 	fri := time.Date(2026, 10, 30, 10, 0, 0, 0, loc) // Friday after the run
-	if got := nextRun(weekdays, fri, loc); !got.Equal(time.Date(2026, 11, 2, 9, 0, 0, 0, loc)) {
+	if got := schedulebackoff.NextDailyRun(weekdays.Time, weekdays.Weekdays, fri, loc); !got.Equal(time.Date(2026, 11, 2, 9, 0, 0, 0, loc)) {
 		t.Fatalf("after Friday 10:00 the next weekday run is Monday 09:00, got %v", got)
 	}
 	before := time.Date(2026, 10, 26, 8, 59, 0, 0, loc)
-	if got := nextRun(weekdays, before, loc); !got.Equal(time.Date(2026, 10, 26, 9, 0, 0, 0, loc)) {
+	if got := schedulebackoff.NextDailyRun(weekdays.Time, weekdays.Weekdays, before, loc); !got.Equal(time.Date(2026, 10, 26, 9, 0, 0, 0, loc)) {
 		t.Fatalf("same day, got %v", got)
 	}
 	every := Task{Repeat: repeatDaily, Time: "21:30"}
-	if got := nextRun(every, time.Date(2026, 10, 31, 22, 0, 0, 0, loc), loc); !got.Equal(time.Date(2026, 11, 1, 21, 30, 0, 0, loc)) {
+	if got := schedulebackoff.NextDailyRun(every.Time, every.Weekdays, time.Date(2026, 10, 31, 22, 0, 0, 0, loc), loc); !got.Equal(time.Date(2026, 11, 1, 21, 30, 0, 0, loc)) {
 		t.Fatalf("every day, got %v", got)
 	}
-	if got := nextRun(Task{Time: "9am"}, before, loc); !got.IsZero() {
+	if got := schedulebackoff.NextDailyRun("9am", nil, before, loc); !got.IsZero() {
 		t.Fatalf("bad time should never run, got %v", got)
 	}
 	at := before.Add(time.Hour)
@@ -63,11 +63,11 @@ func TestNextRunAcrossClockChanges(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			loc := mustZone(t, tc.zone)
-			first := nextRun(daily, tc.after, loc)
+			first := schedulebackoff.NextDailyRun(daily.Time, daily.Weekdays, tc.after, loc)
 			if !first.Equal(tc.first) {
 				t.Fatalf("first run = %v (%v), want %v", first, first.In(loc), tc.first)
 			}
-			if following := nextRun(daily, first, loc); !following.Equal(tc.following) {
+			if following := schedulebackoff.NextDailyRun(daily.Time, daily.Weekdays, first, loc); !following.Equal(tc.following) {
 				t.Fatalf("following run = %v (%v), want %v", following, following.In(loc), tc.following)
 			}
 		})
@@ -115,32 +115,6 @@ func TestRelativeRejectsOverflow(t *testing.T) {
 	if _, err := parseWhen("213504d", time.Now(), time.UTC); err == nil {
 		t.Error("at=213504d is refused, not scheduled about 25 minutes from now")
 	}
-}
-
-// readyHub is a fake hub whose main conversation is ready (the computer "server" with Claude Code on it), so
-// scheduled runs are not skipped for want of one (schedule_ready.go).
-func readyHub() *fakeHub {
-	f := newFakeHub().withMachine()
-	f.doctor = map[string]string{"server": "2.1.308"}
-	return f
-}
-
-func setTasks(s *Service, tasks ...Task) *schedule {
-	sc := s.loadSchedule(context.Background())
-	sc.mu.Lock()
-	sc.tasks = tasks
-	sc.mu.Unlock()
-	return sc
-}
-
-func taskByID(s *Service, id string) (Task, bool) {
-	sc := s.loadSchedule(context.Background())
-	sc.mu.Lock()
-	defer sc.mu.Unlock()
-	if i := sc.indexLocked(id); i >= 0 {
-		return sc.tasks[i], true
-	}
-	return Task{}, false
 }
 
 func TestDueTasksRunOnceAndStaleDailyOnesAreSkipped(t *testing.T) {
@@ -690,46 +664,6 @@ func TestStripScheduleHeader(t *testing.T) {
 	}
 }
 
-func scheduleStore(t *testing.T) *db.DB {
-	t.Helper()
-	url := os.Getenv("PERSONA_TEST_DATABASE_URL")
-	if url == "" {
-		t.Skip("PERSONA_TEST_DATABASE_URL not set (scripts/test/test-server.sh runs this on the hub machine)")
-	}
-	database, err := db.Open(context.Background(), url, db.ManagerSet)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(database.Close)
-	database.UseTodoState(statestore.Machine{}) // tests write to-dos and ledgers through it directly
-	// The process shares one database (dbtest.Main), so also forget the settings an earlier test saved: a main
-	// conversation left there reroutes this test's schedule notices (scheduleFailureTarget) away from the owner push.
-	for _, k := range []string{tasksKey, routinesKey, followupsKey, runsKey, settingsKey} {
-		if err := database.PutSetting(context.Background(), k, nil); err != nil {
-			t.Fatal(err)
-		}
-	}
-	return database
-}
-
-func waitRuns(t *testing.T, s *Service, n int) []ScheduleRun {
-	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		sc := s.loadSchedule(context.Background())
-		sc.mu.Lock()
-		runs := append([]ScheduleRun(nil), sc.runs...)
-		sc.mu.Unlock()
-		if len(runs) >= n {
-			return runs
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("timed out waiting for %d runs, have %+v", n, runs)
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-}
-
 // The first hub with one task list moves the routines and follow-ups over: ids, times and last runs kept, the
 // follow-up still runs once, the old list is emptied, and a second boot doesn't move anything again.
 func TestTasksMovedFromTheOldLists(t *testing.T) {
@@ -893,24 +827,6 @@ func (s *flakyScheduleStore) failReads(fail bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.failRead, s.puts = fail, 0
-}
-
-// writes is how many writes there were since failReads.
-func (s *flakyScheduleStore) writes() int {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.puts
-}
-
-// stored is what is stored now, as text.
-func (s *flakyScheduleStore) stored() map[string]string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	out := make(map[string]string, len(s.data))
-	for k, v := range s.data {
-		out[k] = string(v)
-	}
-	return out
 }
 
 // A failed read used to mark the schedule loaded with the two default routines, and the next save wrote them over
@@ -1144,7 +1060,7 @@ func TestTaskArmedDuringItsMinuteRunsToday(t *testing.T) {
 	if a.ArmedAt.IsZero() || !a.ArmedAt.Before(now.Truncate(time.Minute)) {
 		t.Fatalf("armed from the start of the minute: %v (now %v)", a.ArmedAt, now)
 	}
-	if next := nextRun(a, a.ArmedAt, time.Local); next.After(now) {
+	if next := schedulebackoff.NextDailyRun(a.Time, a.Weekdays, a.ArmedAt, time.Local); next.After(now) {
 		t.Fatalf("switched on during its minute, its run is due now, not %v", next)
 	}
 }

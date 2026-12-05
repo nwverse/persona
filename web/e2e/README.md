@@ -1,4 +1,16 @@
-# Bounded Agents list verification
+# Browser end-to-end checks
+
+Two kinds of check live here:
+
+- **`ui/*.spec.ts`, the Playwright suite**, is the one to keep running: `cd web && npm run build && npm run test:e2e`, or
+  `scripts/ci/web-ui-e2e.sh`. A browser check that should keep guarding after its change merges is written there, on its
+  shared runner and fixtures (`ui/fixtures/`).
+- **The other scripts (`*.mjs`, `*.py`) are acceptance evidence for the change that added them**: its author runs one
+  before merging and shows the result (checks, screenshots) in the PR. Nothing runs them afterwards. Each takes its own
+  arguments (its usage line, or its section below), and many need a mock-hub switch. One that no longer passes on `main` is
+  left as it is unless someone needs it again; then it is repaired, or rewritten as a spec.
+
+The sections below are the scripts' own notes.
 
 ## Paseo workspace pins
 
@@ -686,3 +698,14 @@ node web/e2e/desktop-glass-backdrop.mjs http://127.0.0.1:<web port> [--chromium 
 ```
 
 Opens the built web client in headless Chromium with every hub HTTP/WebSocket request answered by synthetic data. Verifies in both light and dark modes under `data-surface-style="liquid-glass"` + `data-desktop-glass="1"` (including split-panel `<aside>`, Palette, Modal, and ImageViewer) that every visible `[class*="backdrop-"]` node resolves `backdropFilter === "none"`, while Web-only Frosted Glass (`data-desktop-glass` unset) retains shell and utility blur and Default appearance remains unblurred.
+
+## Custom extension Web pages (#22675)
+
+Run the custom extension Web page flow against Vite or a production preview on loopback. The runner supplies a
+synthetic Hub, including the WebSocket revocation. It checks the risk card, sealed local resources, keyboard action,
+native confirmation, revocation while confirming, and fallback to a declarative page. Captures cover desktop and
+phone widths, light and dark, and standard and large text. Save the output outside the repository.
+
+```sh
+node web/e2e/extension-web-bundle.mjs http://127.0.0.1:5173 /tmp/persona-web-bundle chromium
+```

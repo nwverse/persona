@@ -3,7 +3,8 @@
 
 scripts/ci/guards.sh fails when a Go test file has more fixed time.Sleep calls than scripts/ci/sleep_baseline.json
 allows (sleep_ratchet.py), a web/src file more hard-coded px font sizes than scripts/ci/web_font_baseline.json
-allows (web_font_ratchet.py), or more everyday-copy violations than scripts/ci/everyday_copy_baseline.json allows. Those scan the whole tree: seconds, and a failure in any file. This reads only the files
+allows (web_font_ratchet.py), more everyday-copy violations than scripts/ci/everyday_copy_baseline.json allows, or a doc
+more lines in Chinese, Japanese or Korean than scripts/ci/docs_english_baseline.json allows (docs_english_ratchet.py). Those scan the whole tree: seconds, and a failure in any file. This reads only the files
 the change touches and the baseline entries it edits, from Git objects, as the merge leaves them: the change's version,
 merged three ways (git merge-file) with the base's where the base changed the file too. No checkout is needed. Each
 ratchet's own counting and messages apply, and only what the merge adds is reported. A count ratchet fails only when a
@@ -13,6 +14,8 @@ has above its baseline is the base's failure, unless the change moves it further
 conflicting ways is left to the merge itself, which refuses it. Holding a changed file to its count at the base, as
 the checkers do with --base, is not done here: a change that raises a count back into the room a fall left under the
 baseline merges.
+
+A Go test file the change adds under a review-round name (`*_review8_test.go`, `*_r6_fix_test.go`) is refused (#22918).
 
 Every other count baseline the change edits is held to never rising (#22564): any file with "baseline" in its name
 (.json or .txt), the prompt sizes and Android lint's baseline, read as counts by baseline_counts below. No entry may
@@ -41,6 +44,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import sleep_ratchet  # noqa: E402
 import web_font_ratchet  # noqa: E402
 import everyday_copy_ratchet  # noqa: E402
+import docs_english_ratchet  # noqa: E402
 import wire_types_ratchet  # noqa: E402
 
 GIT_TIMEOUT = 120  # seconds for one git command; a large change lists and reads its files in a few
@@ -81,6 +85,11 @@ def _font_covers(path):
             and not web_font_ratchet.is_test(parts[-1]) and "node_modules" not in parts)
 
 
+def _docs_covers(path):
+    """The files docs_english_ratchet.scan counts: Markdown under docs/, docs/archive/ left out."""
+    return docs_english_ratchet.covers(path)
+
+
 def _copy_covers(path):
     """The files everyday_copy_ratchet.scan counts: everyday web sources and locale values, with its explicit allowlist."""
     return everyday_copy_ratchet.covers(path)
@@ -98,6 +107,11 @@ RATCHETS = (
             everyday_copy_ratchet.count_findings, everyday_copy_ratchet.parse_baseline,
             everyday_copy_ratchet.violations, everyday_copy_ratchet.CopyError,
             lambda data: data.decode("utf-8", "replace"), raised=everyday_copy_ratchet.raised_against),
+    # Docs are English only (#23256): a doc the change leaves with more CJK lines than its baseline is refused. The
+    # baseline itself never rising is the generic baseline check below (baseline_raises).
+    Ratchet("docs English only", docs_english_ratchet.BASELINE_REL, _docs_covers, docs_english_ratchet.count_lines,
+            docs_english_ratchet.parse_baseline, docs_english_ratchet.violations, docs_english_ratchet.DocsEnglishError,
+            lambda data: data.decode("utf-8", "replace")),
 )
 
 
@@ -311,6 +325,38 @@ def global_failures(change):
             + wire_types_ratchet.exceptions_grow(candidate[0], candidate[1], previous[0], previous[1], change.base[:12])), []
 
 
+# Go test files named for the review round that added them, not for what they test (#22918): a file per round, next to
+# the feature's own, left the same scenario tested in several places (73 such files were folded back in 12-2026). A new
+# one is refused; the files the tree has stay. A segment of the name before _test.go: reviewN, roundN, rN_fix,
+# adversarial (with _rN), final_audit / final_review / final_round, hardening, regression, gaps, fix. A feature's own
+# name (project_review, supervise_review_cards) is none of them.
+ROUND_NAME = re.compile(r"(?:^|_)(review\d+|round\d+|r\d+_fix|adversarial(?:_r\d+)?|final_(?:audit|review|round)|hardening"
+                        r"|regression|gaps|fix)(?=_|$)")
+
+
+def round_name(path):
+    """The review-round part of a Go test file's name, None for any other path."""
+    name = path.rsplit("/", 1)[-1]
+    if not name.endswith("_test.go"):
+        return None
+    found = ROUND_NAME.search(name[:-len("_test.go")])
+    return found.group(1) if found else None
+
+
+def round_files(change):
+    """Failure lines for the Go test files the change adds (or renames to) under a review-round name: absent where the
+    branch started and on the base, present at the head."""
+    named = [path for path in change.touched if round_name(path)]
+    if not named:
+        return [], []
+    head = change.repo.blobs(change.head, named)
+    before = change.repo.blobs(change.ancestor, named)
+    base = change.repo.blobs(change.base, named)
+    return ["{0}: a new test file named for a review round ({1}): put its tests in the test file of the feature they "
+            "cover (docs/operations/testing.md, \"Test files by feature\")".format(path, round_name(path))
+            for path in named if path in head and path not in before and path not in base], []
+
+
 # Baselines with their own never-raise check above (wire types, fixed sleeps, everyday copy), and files named like a
 # baseline that hold no counts (source files, Android's baseline profile, test fixtures).
 OWN_CHECK = {wire_types_ratchet.BASELINE_REL, sleep_ratchet.BASELINE_REL, everyday_copy_ratchet.BASELINE_REL}
@@ -495,7 +541,7 @@ def check(root, base, head):
     """(failure lines, notes, number of files checked) for merging head onto base."""
     change = Change(Repository(root), base, head)
     failures, notes, checked = [], [], set()
-    for gate in (global_failures, baseline_raises):
+    for gate in (global_failures, baseline_raises, round_files):
         found, skipped = gate(change)
         failures.extend(found)
         notes.extend(skipped)
@@ -523,7 +569,8 @@ def main(argv=None):
     if failures:
         print("\n".join(failures), file=sys.stderr)
         return 1
-    print("changed ratchets: {0} changed file(s) under the fixed-sleep, web font and everyday-copy ratchets; the "
+    print("changed ratchets: {0} changed file(s) under the fixed-sleep, web font, everyday-copy and docs English "
+          "ratchets; the "
           "merge adds no failure and raises no baseline".format(checked))
     return 0
 

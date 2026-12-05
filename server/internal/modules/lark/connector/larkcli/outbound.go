@@ -4,9 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"time"
+	"unicode"
 
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -270,6 +273,30 @@ func (c *Connector) PrepareOutbound(ctx context.Context, req connectorwire.Outbo
 		}
 	}
 
+	if len(req.Mentions) > 0 {
+		degradedByIdx := make([][]string, len(options))
+		var wg sync.WaitGroup
+		for i := range options {
+			if options[i].Disabled {
+				continue
+			}
+			wg.Add(1)
+			go func(idx int, opt connectorwire.OutboundOption) {
+				defer wg.Done()
+				degradedByIdx[idx] = c.prepareOptionDegradedMentions(ctx, opt, target, req.Mentions)
+			}(i, options[i])
+		}
+		wg.Wait()
+		for i := range options {
+			if degraded := degradedByIdx[i]; len(degraded) > 0 {
+				mentionHint := i18n.T(lang, "assistant-outbound.larkcli_mentions_plain_text", i18n.Args{
+					"mentions": formatLarkCLIMentionHintList(degraded),
+				})
+				options[i].Hint = appendLarkCLIHint(options[i].Hint, mentionHint)
+			}
+		}
+	}
+
 	return connectorwire.OutboundPrepareResult{
 		Supported:    true,
 		Options:      options,
@@ -339,14 +366,16 @@ func (c *Connector) SendOutbound(ctx context.Context, req connectorwire.Outbound
 		}
 	}
 
+	sendText := c.resolveOutboundTextMentions(ctx, identity, target, req.Text, req.Mentions)
+
 	var (
 		raw json.RawMessage
 		err error
 	)
 	if useReply {
-		raw, err = c.runner.ReplyTextAs(ctx, identity, replyTo, req.Text, requestKey, req.ReplyInThread)
+		raw, err = c.runner.ReplyTextAs(ctx, identity, replyTo, sendText, requestKey, req.ReplyInThread)
 	} else {
-		raw, err = c.runner.SendTextAs(ctx, identity, target, req.Text, requestKey)
+		raw, err = c.runner.SendTextAs(ctx, identity, target, sendText, requestKey)
 	}
 	if err != nil {
 		return mapOutboundSendError(lang, err), nil
@@ -720,4 +749,55 @@ func mapOutboundSendError(lang i18n.Lang, err error) connectorwire.OutboundSendR
 			Reason:  i18n.T(lang, "assistant-outbound.larkcli_unavailable"),
 		}
 	}
+}
+
+// isLarkCLIAtTagRef reports whether ref can be rendered natively as a lark-cli
+// <at user_id="..."> XML tag ("all" or an Open Platform "ou_..." open_id).
+// Pure numeric user IDs, whitespace-padded refs, and other non-open_id refs
+// cannot be emitted as <at> tags and degrade to plain text on lark-cli.
+func isLarkCLIAtTagRef(ref string) bool {
+	if isAllMentionRef(ref) {
+		return true
+	}
+	return adapter.ValidOpenID(ref)
+}
+
+func sanitizeLarkCLIMentionLabel(raw string) string {
+	var b strings.Builder
+	for _, r := range raw {
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) || r == 0x2028 || r == 0x2029 || unicode.Is(unicode.Cf, r) {
+			b.WriteByte(' ')
+			continue
+		}
+		b.WriteRune(r)
+	}
+	clean := strings.Join(strings.Fields(b.String()), " ")
+	runes := []rune(clean)
+	if len(runes) > 80 {
+		return string(runes[:80]) + "…"
+	}
+	return clean
+}
+
+func formatLarkCLIMentionHintList(labels []string) string {
+	const maxListed = 4
+	if len(labels) <= maxListed {
+		return strings.Join(labels, ", ")
+	}
+	return strings.Join(labels[:3], ", ") + fmt.Sprintf(" +%d", len(labels)-3)
+}
+
+func appendLarkCLIHint(existing, addition string) string {
+	existing = strings.TrimSpace(existing)
+	addition = strings.TrimSpace(addition)
+	if addition == "" {
+		return existing
+	}
+	if existing == "" {
+		return addition
+	}
+	if strings.Contains(existing, addition) {
+		return existing
+	}
+	return existing + " " + addition
 }

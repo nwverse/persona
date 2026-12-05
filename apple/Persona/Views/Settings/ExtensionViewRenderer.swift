@@ -418,7 +418,7 @@ struct ExtensionItemRow: View {
             #else
             EmptyView()
             #endif
-        case .divider, .unknown: EmptyView()
+        case .divider, .unknown, .cellStrip, .matrixGrid, .diagram, .formula, .controlBar: EmptyView()
         // UI version 4–5's code-hosting components: a whole page with them is drawn by the code page (`ExtensionCodePage`,
         // #2961); a card or a section says what they say (`ExtensionCodeSummary`).
         case .header, .breadcrumb, .fileTree, .code, .diff, .commentThread, .composer:
@@ -794,6 +794,7 @@ private struct ExtensionSearchField: ViewModifier {
                     if let execute { o = await execute(); page.searched(query, outcome: o) }
                     else { o = await page.search() }
                     if let e = o.error { app.toast = Toast(e, style: .error) }
+                    else { _ = ExtensionOutcome.openCompose(o, app: app) }
                 }
         } else {
             content

@@ -4,7 +4,7 @@
 // the page says so before the first one, and says why when the hub can't. Above it, a meeting this browser did not finish
 // (a tab closed, the hub out of reach at the end) is being finished, or how that went (recorder.ts finishKeptMeetings).
 import { useEffect, useState, useSyncExternalStore } from "react";
-import { t } from "../../../i18n";
+import { formatDate, t } from "../../../i18n";
 import { api } from "../../../lib/api";
 import type { KBEntry, KBList } from "../../../lib/kb";
 import { navigate } from "../../../lib/router";
@@ -19,6 +19,7 @@ import {
 import { liveClock, sourceSupport, sourceWords } from "./meeting-parts";
 import { ElsewhereConfirm, ElsewhereRows, useRecordingsElsewhere, type RecordingNow } from "./Elsewhere";
 import { LiveAsk, useJustMeOn } from "./LiveAsk";
+import { MeetingReminder } from "./MeetingReminder";
 import { PhotoButton, PhotoStrip, usePhotosOn } from "./LivePhotos";
 
 const SOURCE_KEY = "persona.meetings.source";
@@ -298,6 +299,7 @@ function LiveMeeting({ rec }: { rec: Recording }) {
         {/* what the microphone hears, the dictation bar's wave: a level, never a progress bar */}
         <DictationWave level={meterLevel} paused={paused || rec.phase === "starting"} />
       </div>
+      <MeetingReminder rec={rec} onEnd={() => setEnding(true)} />
       <div data-testid="meeting-captions" className="flex min-h-24 flex-col gap-1.5">
         {shown.length === 0 ? (
           <p className="text-meta text-ink-3">{t("recording.meet_live_empty")}</p>
@@ -361,6 +363,7 @@ function EndedMeeting({ rec }: { rec: Recording }) {
   return (
     <section data-testid="meeting-ended" className="flex flex-col gap-3 rounded-card bg-surface p-4 shadow-card">
       <div className="text-card-title font-semibold text-ink">{rec.title || t("recording.meet_meeting_now")}</div>
+      {rec.endedElsewhere && <p className="text-meta text-ink-2">{t("recording.meet_ended_elsewhere")}</p>}
       <ol className="flex flex-col gap-2 text-meta">
         <li className={cx("flex items-center gap-2", done ? "text-green" : "text-orange")}>
           <Icon name={done ? "check" : "clock"} size={14} stroke={2.2} />
@@ -421,5 +424,5 @@ function MeetingList() {
 
 function ago(now: number, iso: string): string {
   const d = new Date(iso);
-  return Number.isNaN(d.getTime()) ? "" : d.toLocaleDateString(undefined, now - d.getTime() < 6 * 864e5 ? { weekday: "short" } : { month: "short", day: "numeric" });
+  return Number.isNaN(d.getTime()) ? "" : formatDate(d, now - d.getTime() < 6 * 864e5 ? { weekday: "short" } : { month: "short", day: "numeric" });
 }

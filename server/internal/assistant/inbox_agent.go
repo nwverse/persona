@@ -214,6 +214,22 @@ func (s *Service) handInbox(ctx context.Context) {
 	}()
 }
 
+// inboxTwinChangedCall applies a committed switch without waiting for a source collection or a full handling pass.
+func (s *Service) inboxTwinChangedCall(ctx context.Context, change assistantwire.InboxTwinChanged) (assistantwire.InboxAck, error) {
+	b := &s.inbox
+	b.cfgMu.Lock()
+	b.cfg.Agent.Enabled, b.cfgAt = change.Enabled, time.Time{}
+	b.cfgMu.Unlock()
+	if err := s.inboxReady(ctx); err != nil {
+		return assistantwire.InboxAck{}, err
+	}
+	if !change.Enabled {
+		s.releaseInboxAgents(ctx)
+	}
+	s.handInbox(ctx)
+	return assistantwire.InboxAck{}, nil
+}
+
 // handPass is one pass of handInbox, with b.handing held.
 func (s *Service) handPass(ctx context.Context) {
 	fullCfg, err := s.inboxConfigFresh(ctx)
@@ -363,6 +379,9 @@ func (s *Service) startInboxAgents(ctx context.Context, cfg InboxAgentConfig, on
 		s.logf("inbox: fresh settings before queue admission: %v", err)
 		return
 	}
+	if !fullCfg.Agent.Enabled {
+		return
+	}
 	replyPolicy := fullCfg.ReplyPolicy
 	policy := compileReplyPolicy(replyPolicy)
 	// Tests and internal callers may start a queue pass without a preceding handPass. Apply the same fresh visibility
@@ -451,12 +470,12 @@ func (s *Service) startInboxAgents(ctx context.Context, cfg InboxAgentConfig, on
 		todoID := it.Agent.TodoID
 		a := b.inboxAgentForIn(it, owner, linked[todoID], larkDefault, loc, language)
 		a.ReplyPolicy = replyPolicyItemApplies(replyPolicy, it)
-		a.KnowledgeDir = s.kb.dir // the heading of what the knowledge base knows names where it is
+		a.KnowledgeDir = s.knowledge.Dir() // the heading of what the knowledge base knows names where it is
 		turn := rand.Text()
 		it.Agent.ProcessingTurn = turn
 		jobs = append(jobs, job{it: it, todoID: todoID, chat: b.kbChatOf(it), styleTarget: b.ownerStyleTargetLocked(it), prompt: func(kbc *prompts.KBContext, allowKBContext bool, targets []prompts.InboxHandoffTarget, style ownerStyleGuidance) string {
 			if allowKBContext {
-				a.KnowledgeDir = s.kb.dir // the heading of what the knowledge base knows names where it is
+				a.KnowledgeDir = s.knowledge.Dir() // the heading of what the knowledge base knows names where it is
 				if len(style.Samples) > 0 {
 					a.OwnerStyleSamples = style.Samples
 					a.OwnerStyleTag = newOwnerStyleTag(style.Samples, style.Profile)
@@ -531,7 +550,7 @@ func (s *Service) startInboxAgents(ctx context.Context, cfg InboxAgentConfig, on
 				promptAgent := b.inboxAgentForIn(j.it, owner, linked[a.TodoID], larkDefault, loc, language)
 				promptAgent.ReplyPolicy = replyPolicyItemApplies(jobCfg.ReplyPolicy, j.it)
 				if allowKBContext {
-					promptAgent.KnowledgeDir = s.kb.dir
+					promptAgent.KnowledgeDir = s.knowledge.Dir()
 				}
 				turn := j.turn
 				j.todoID = a.TodoID
@@ -541,7 +560,7 @@ func (s *Service) startInboxAgents(ctx context.Context, cfg InboxAgentConfig, on
 				j.contentVersion = replyPolicyContentVersion(j.it)
 				j.prompt = func(kbc *prompts.KBContext, allowKBContext bool, targets []prompts.InboxHandoffTarget, style ownerStyleGuidance) string {
 					if allowKBContext {
-						promptAgent.KnowledgeDir = s.kb.dir
+						promptAgent.KnowledgeDir = s.knowledge.Dir()
 						if len(style.Samples) > 0 {
 							promptAgent.OwnerStyleSamples = style.Samples
 							promptAgent.OwnerStyleTag = newOwnerStyleTag(style.Samples, style.Profile)
@@ -575,7 +594,7 @@ func (s *Service) startInboxAgents(ctx context.Context, cfg InboxAgentConfig, on
 		var style ownerStyleGuidance
 		if allowKBContext {
 			if j.chat != "" {
-				kbc = s.kbChatContext(ctx, j.chat)
+				kbc = s.knowledge.ChatContext(ctx, j.chat)
 			}
 			if !j.styleTarget.empty() {
 				style = s.ownerStyleGuidanceWithVisibility(ctx, j.styleTarget, jobCfg.Visibility)
@@ -678,7 +697,7 @@ func (s *Service) startInboxAgentAuthorized(ctx context.Context, cfg InboxAgentC
 	// Device/KB preparation may block. Reauthorize the live row after it and before Start creates an outward session:
 	// content, processing turn and policy revision must still be exactly those used to build the prompt.
 	freshCfg, configErr := s.inboxConfigFresh(ctx)
-	if configErr != nil {
+	if configErr != nil || !freshCfg.Agent.Enabled {
 		return "", "", errInboxStartAuthorization
 	}
 	policy := compileReplyPolicy(freshCfg.ReplyPolicy)
