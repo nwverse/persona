@@ -109,6 +109,53 @@ esac
 	}
 }
 
+// Picking Allow All for a running Claude whose profile the probe authoritatively reports signed out must answer
+// session.modes with the structured sign-in refusal synchronously, before the restart is queued: no waiting restart
+// row, no BypassPending row, no Ctrl+C and no resumed command. The later async restart gate stays as a race defense.
+func TestClaudeStartSignedOutGateBlocksAllowAllPickBeforeQueue(t *testing.T) {
+	fakeClaudeHomeBash(t, `case " $* " in
+  *" auth status "*) echo '{"loggedIn":false,"authMethod":"none","apiProvider":"firstParty"}'; exit 1 ;;
+  *" --version"*) echo '2.1.308' ;;
+esac
+`)
+	n, f, _, cwd, _ := switchNode(t, proto.StatusIdle, nil)
+	knownProcess(t, n, 4101)
+	quitsToShell(f, cwd)
+	n.claudeV.set("2.1.308")
+	n.claudeStart = 100 * time.Millisecond
+	n.claudeReady = 100 * time.Millisecond
+
+	err := pick(t, n, map[string]any{"permission_mode": proto.ModeBypass})
+	if err == nil {
+		t.Fatal("Allow All pick accepted a signed-out Claude profile")
+	}
+	code, data := refusalOf(t, err)
+	if code != claudeStartNotLoggedInCode {
+		t.Fatalf("refusal code = %q, want %q (error: %v)", code, claudeStartNotLoggedInCode, err)
+	}
+	if msg := err.Error(); !strings.Contains(msg, "claude auth login") {
+		t.Fatalf("refusal does not name the sign-in command: %q", msg)
+	}
+	if data["delivered"] != "none" || data["retryable"] != false {
+		t.Fatalf("refusal data = %#v, want delivered=none retryable=false", data)
+	}
+	if n.switches().restartMode(sidA) != "" {
+		t.Fatal("a restart was queued despite the synchronous signed-out gate")
+	}
+	if rowOf(t, n, sidA).BypassPending {
+		t.Fatal("the session row says an Allow All restart waits")
+	}
+	if drove := f.trace("pane.send_keys", "pane.send_input", "pane.send_text", "agent.prompt"); len(drove) != 0 {
+		t.Fatalf("the pick drove the terminal before the gate:\n  %s", strings.Join(drove, "\n  "))
+	}
+	if restartTyped(f) != "" {
+		t.Fatalf("a resume command was typed: %q", restartTyped(f))
+	}
+	if tabs := f.trace("tab.create", "workspace.create", "pane.create", "tab.close", "pane.close"); len(tabs) != 0 {
+		t.Fatalf("tabs changed before the gate:\n  %q", strings.Join(tabs, "\n  "))
+	}
+}
+
 // Only an authoritative loggedIn:false answer closes the gate. A healthy login, unreadable JSON,
 // an old CLI without auth status, a timeout and any other unknown probe state must fail open so an
 // auth-probe problem cannot block a start that the terminal readiness path can still handle.

@@ -98,6 +98,7 @@ func TestBypassRestartWaitsForTheTurnToEnd(t *testing.T) {
 
 // Picking another mode before the restart ran drops it: the agent keeps running, switched with shift+tab as always.
 func TestAnotherModeDropsAWaitingRestart(t *testing.T) {
+	useSignedInClaudeProbe(t)
 	n, f, _, _, _ := switchNode(t, proto.StatusWorking, nil)
 	knownProcess(t, n, 4101)
 	if err := pick(t, n, map[string]any{"permission_mode": proto.ModeBypass}); err != nil {
@@ -239,6 +240,7 @@ func hookedProcess(n *Node, id string, pid int, start string) {
 // before the next try (here at the computer, in its own mode), the pick goes with the old process: the new one is
 // never quit and restarted into Allow All.
 func TestAWaitingBypassRestartGoesWithItsProcess(t *testing.T) {
+	useSignedInClaudeProbe(t)
 	n, f, _, cwd, _ := switchNode(t, proto.StatusWorking, nil)
 	run := knownProcess(t, n, 4101)
 	f.reset()
@@ -286,6 +288,7 @@ func TestAWaitingBypassRestartGoesWithItsProcess(t *testing.T) {
 // The claude a restart waits for exits and nothing takes its place: the pick goes at the next look at the session, and
 // the row stops saying a restart waits (#10296).
 func TestAWaitingBypassRestartGoesWhenItsProcessExits(t *testing.T) {
+	useSignedInClaudeProbe(t)
 	n, f, _, _, _ := switchNode(t, proto.StatusWorking, nil)
 	run := knownProcess(t, n, 4101)
 	if err := pick(t, n, map[string]any{"permission_mode": proto.ModeBypass}); err != nil {

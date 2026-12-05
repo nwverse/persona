@@ -5581,7 +5581,9 @@ on or off, and from which device:
   older nodes say `replaced`), `process_exited`, `process_replaced` or `process_unknown` (the
   process it was picked for is gone, docs/integrations/claude-integration.md "Full access by a restart"), `expired`
   (picked over two hours ago); done with `already_in` (put in the mode at the computer meanwhile); failed with
-  `not_stopped`, `start_failed` (it runs as before) or `stopped`. `""` says nothing more; rows from before the codes hold
+  `not_stopped`, `start_failed` (it runs as before), `stopped`, or `claude_not_logged_in` (the pre-start sign-in gate
+  refused the resume before the running process was quit; the synchronous `session.modes` pick normally returns this
+  code as the HTTP 409 first). `""` says nothing more; rows from before the codes hold
   English words, which the apps leave out, as they leave out a code they do not know yet (the plain line, no error).
 
 Rows are never changed or deleted. `GET /api/v1/sessions/{mid}/{sid}/mode-changes` gives a session's latest 200 to the
