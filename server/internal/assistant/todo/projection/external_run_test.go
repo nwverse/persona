@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 func TestExternalRunProjection(t *testing.T) {
@@ -72,10 +73,10 @@ func TestExternalRunWaitingAndEndLines(t *testing.T) {
 			assistantwire.TodoLineKeyAgentAsks, map[string]string{"run": "muse", "text": "waiting"}},
 		{"running unchanged", assistantwire.TodoExternalRunStatusRunning, "Writing tests", assistantwire.TodoReasonAgentRunning,
 			assistantwire.TodoLineKeyWorking, map[string]string{"run": "muse", "text": "Writing tests"}},
-		{"failed with reason", assistantwire.TodoExternalRunStatusFailed, "额度用尽", assistantwire.TodoReasonRest,
-			assistantwire.TodoLineKeyFinished, map[string]string{"run": "muse", "reason": "额度用尽"}},
-		{"cancelled with reason", assistantwire.TodoExternalRunStatusCancelled, "电脑离线", assistantwire.TodoReasonRest,
-			assistantwire.TodoLineKeyFinished, map[string]string{"run": "muse", "reason": "电脑离线"}},
+		{"failed with reason", assistantwire.TodoExternalRunStatusFailed, "Usage limit reached", assistantwire.TodoReasonRest,
+			assistantwire.TodoLineKeyFinished, map[string]string{"run": "muse", "reason": "Usage limit reached"}},
+		{"cancelled with reason", assistantwire.TodoExternalRunStatusCancelled, "Computer offline", assistantwire.TodoReasonRest,
+			assistantwire.TodoLineKeyFinished, map[string]string{"run": "muse", "reason": "Computer offline"}},
 		{"failed without reason", assistantwire.TodoExternalRunStatusFailed, "", assistantwire.TodoReasonRest,
 			assistantwire.TodoLineKeyFinished, map[string]string{"run": "muse"}},
 	} {
@@ -116,5 +117,35 @@ func TestExternalRunWaitingKeepsCanonicalLocalState(t *testing.T) {
 	}
 	if got := View(f, now); got.Section != assistantwire.TodoListSectionWorking {
 		t.Fatalf("running local axis: view = %+v, want working", got)
+	}
+}
+
+// Legacy projection (no materialized state) agrees with the canonical one: a waiting external run files the to-do under
+// Needs you only while no local run works, and keeps the to-do's own open decision on that row.
+func TestExternalRunWaitingLegacyGuards(t *testing.T) {
+	now := time.Date(2026, 12, 3, 9, 0, 0, 0, time.UTC)
+	base := func() Facts {
+		return Facts{
+			ID: "todo_external", Title: "Ensemble", CreatedAt: now.Add(-time.Hour), UpdatedAt: now.Add(-time.Hour), TodosV2: true,
+			ExternalRun: &assistantwire.TodoExternalRun{Source: "muse", RunID: "run-1", Status: assistantwire.TodoExternalRunStatusWaiting,
+				Summary: "Approve the file write?", UpdatedAt: now.Add(-time.Minute)},
+		}
+	}
+
+	f := base()
+	f.Agents = []Agent{{MachineID: "m1", SessionID: "s1", Title: "Local fix"}}
+	f.Sessions = []proto.Session{{MachineID: "m1", SessionID: "s1", State: proto.StateWorking, StateSince: now.Add(-time.Minute)}}
+	if got := View(f, now); got.Section != assistantwire.TodoListSectionWorking {
+		t.Fatalf("local run working: view = %+v, want working", got)
+	}
+
+	f = base()
+	f.Ask = &Ask{Outcome: outcomeDecide, Verdict: "Needs your decision", AskedAt: now.Add(-2 * time.Minute), Question: "Which date works?"}
+	got := View(f, now)
+	if got.Section != assistantwire.TodoListSectionNeedsYou || got.Reason != assistantwire.TodoReasonAgentAsks {
+		t.Fatalf("own decision: view = %+v, want needs_you agent_asks", got)
+	}
+	if len(got.Asks) != 1 || got.Asks[0].Kind != assistantwire.OwnerAskKindDecision || got.Asks[0].Text != "Which date works?" {
+		t.Fatalf("own decision: asks = %+v, want the to-do's own decision", got.Asks)
 	}
 }

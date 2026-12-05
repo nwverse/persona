@@ -484,8 +484,10 @@ The binding is opt-in and gated by `todos_v2`. A to-do without one keeps its exi
 `running` and `waiting` keep the to-do out of idle and inactive states. On an open to-do with idle local execution,
 `running` projects as working (`agent_running`, line `working` with the summary as `text`), while `waiting` means the
 outside Agent waits on the owner (a choice or permission card in its runner) and projects under Needs you with reason
-and line `agent_asks`: `run` is the `source`, `text` the `summary`, else the status. It lists no `asks`; the card is
-answered in the runner, and clients that know `agent_asks` already treat it as an Agent asking. `done` is finished
+and line `agent_asks`: `run` is the `source`, `text` the `summary`, else the status. It lists no `asks` of its own (the card is
+answered in the runner) but keeps the to-do's own open decision, as every Needs-you row does. Without materialized
+state (the legacy reading) the same idle rule holds: a local run that works, starts or runs in the background keeps
+the to-do in Working. Clients that know `agent_asks` already treat it as an Agent asking. `done` is finished
 work awaiting review; `failed` and `cancelled` remain open for follow-up, and their `finished` line carries the
 `summary` (why it stopped, such as a usage limit, an expired sign-in or an offline computer) as `reason` when the
 runner gave one; clients that ignore unknown line arguments are unaffected. For a supervised task, an active-to-terminal
