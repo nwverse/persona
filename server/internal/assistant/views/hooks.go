@@ -61,3 +61,7 @@ func (c *Component) ViewMemoConversations() int {
 	defer c.viewMemo.mu.Unlock()
 	return len(c.viewMemo.index)
 }
+
+// ViewActionWaits are the card actions' retry waits (view_actions.go): the tick, which the root's wake-up test
+// lengthens so only a wake-up retries, and the give-up age, which its expiry tests date their actions past.
+func ViewActionWaits() (tick, giveUp *time.Duration) { return &viewActionTick, &viewActionGiveUp }

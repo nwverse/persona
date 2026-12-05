@@ -378,9 +378,10 @@ func TestViewActionLoopWakesOnIdleAndCompactionSettled(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			oldTick := views.ViewActionTick
-			views.ViewActionTick = time.Hour
-			t.Cleanup(func() { views.ViewActionTick = oldTick })
+			tick, _ := views.ViewActionWaits()
+			oldTick := *tick
+			*tick = time.Hour
+			t.Cleanup(func() { *tick = oldTick })
 
 			conv := "main-wake"
 			key := "view_wake"
@@ -516,6 +517,7 @@ func TestDeliverViewActionTerminalFailuresAndGiveUp(t *testing.T) {
 
 	t.Run("give up after retry TTL expires on busy", func(t *testing.T) {
 		ctx := context.Background()
+		_, giveUp := views.ViewActionWaits()
 		conv := "main-expired"
 		key := "view_expired"
 		st := newMemViewActionStore(db.AssistantViewActionRow{
@@ -527,7 +529,7 @@ func TestDeliverViewActionTerminalFailuresAndGiveUp(t *testing.T) {
 			MachineID:    "server",
 			Text:         "Trusted reply",
 			Status:       "pending",
-			At:           time.Now().UTC().Add(-views.ViewActionGiveUp - time.Minute),
+			At:           time.Now().UTC().Add(-*giveUp - time.Minute),
 		})
 		f := newFakeHub().withMachine()
 		f.setSessions("server", proto.Session{SessionID: conv, MachineID: "server", Assistant: true, Status: proto.StatusWorking})
@@ -549,6 +551,7 @@ func TestDeliverViewActionTerminalFailuresAndGiveUp(t *testing.T) {
 
 	t.Run("give up after retry TTL expires when session offline", func(t *testing.T) {
 		ctx := context.Background()
+		_, giveUp := views.ViewActionWaits()
 		conv := "main-expired-offline"
 		key := "view_expired_offline"
 		st := newMemViewActionStore(db.AssistantViewActionRow{
@@ -560,7 +563,7 @@ func TestDeliverViewActionTerminalFailuresAndGiveUp(t *testing.T) {
 			MachineID:    "server",
 			Text:         "Trusted reply",
 			Status:       "pending",
-			At:           time.Now().UTC().Add(-views.ViewActionGiveUp - time.Minute),
+			At:           time.Now().UTC().Add(-*giveUp - time.Minute),
 		})
 		f := newFakeHub().withMachine()
 		s := newServiceOn(t, f, st)

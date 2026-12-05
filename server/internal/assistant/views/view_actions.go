@@ -463,11 +463,11 @@ func (c *Component) viewActionChanged(ctx context.Context, a db.AssistantViewAct
 	c.host.Event(ctx, event)
 }
 
-// ViewActionTick is how often pending view actions are retried without an idle/compaction wakeup.
-var ViewActionTick = 20 * time.Second
+// viewActionTick is how often pending view actions are retried without an idle/compaction wakeup.
+var viewActionTick = 20 * time.Second
 
-// ViewActionGiveUp is how long a pending view action retries transient refusals before settling as failed.
-var ViewActionGiveUp = 24 * time.Hour
+// viewActionGiveUp is how long a pending view action retries transient refusals before settling as failed.
+var viewActionGiveUp = 24 * time.Hour
 
 type viewActionWakeBook struct {
 	mu      sync.Mutex
@@ -575,7 +575,7 @@ func (c *Component) DeliverViewAction(parent context.Context, conversation, key 
 	if err != nil || a == nil {
 		return
 	}
-	expired := !a.At.IsZero() && ViewActionGiveUp > 0 && time.Since(a.At) > ViewActionGiveUp
+	expired := !a.At.IsZero() && viewActionGiveUp > 0 && time.Since(a.At) > viewActionGiveUp
 	status, reason := "sent", ""
 	if session, known := c.host.Session(ctx, a.MachineID, a.Conversation); !known || !session.Assistant {
 		reason = i18n.T(c.host.Lang(ctx), "assistant-view_actions.waiting_machine")
@@ -628,7 +628,7 @@ func (c *Component) ViewActionParams(ctx context.Context, a db.AssistantViewActi
 
 func (c *Component) ViewActionLoop(ctx context.Context) {
 	wake := c.viewActionWakeChan()
-	ticker := time.NewTicker(ViewActionTick)
+	ticker := time.NewTicker(viewActionTick)
 	defer ticker.Stop()
 	for {
 		if !c.host.Hello(ctx).Assistant.Standby {
