@@ -1410,6 +1410,19 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   tests of those clusters that need no root production code are internal tests of the component, so a change to it
   runs them without compiling the root package; the key rotation's take their own database (`dbtest`) in the
   component's own `TestMain`.
+- **The views component** is `assistant/views` (#23800): the conversation cards (the view tools, their stored cards
+  and the feed snapshot's memo, the card actions and their delivery, the inline views a reply carries), the pages
+  (Dashboards: the page tool, their drawing, events, taps, alerts, Overview cards, history and refresh) and the
+  timeline's highlights and importance judge, moved with the same codemod (`server/scripts/assistant_extract/views.map`
+  has the replay command). Its state (the pages' events, taps and refreshes, the card notifications and memo, the
+  card actions waiting for their conversation, the inline views' books, the importance judge's workers) is the
+  component's; the root reaches it through `s.viewsComp()` (`views_wire.go`, with its `Host`; `Service.views` is the
+  managed rulebooks' copies). The root keeps the pages' routines (`pages_routine.go`), which are the schedule's, and
+  answers what the views ask of its settings, fleet, task plans and conversation history in `views_wire.go`, so the
+  views name none of the root's types. The root's integration tests of these files stay in the root while they build a
+  `Service`, reading the views' state through its `hooks.go`; the 18 tests that need no root code (the page events'
+  budget, the page preview, the watch fixture's draws, the view replies' checks, the importance judge's payload,
+  answers and offline evaluation, the feed snapshot's memo) are the component's own, on a `platformtest.FakeBase`.
 
 - **The ratchet**: `TestAssistantRootOnlyShrinks` (`server/internal/archguard/assistant_root_test.go`) counts the root
   package from its source, every file whatever its build constraints, against
