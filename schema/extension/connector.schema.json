@@ -1071,6 +1071,13 @@
       },
       "required": ["batch", "new"]
     },
+    "ConnectorReleaseID": {
+      "type": "string",
+      "x-id": "ConnectorReleaseID",
+      "minLength": 1,
+      "maxLength": 256,
+      "description": "The original provider release identifier, kept as a string: leading zeroes and values larger than a JavaScript integer are preserved."
+    },
     "ConnectorReleaseEntity": {
       "type": "object",
       "description": "A verified release identity. All four nonempty strings participate in identity; scope is the provider namespace, workspace or service. Omit when unverified or ambiguous. Older hosts ignore it.",
@@ -1079,7 +1086,7 @@
         "platform": {"type": "string"},
         "site": {"type": "string"},
         "scope": {"type": "string"},
-        "id": {"type": "string"}
+        "id": {"$ref": "#/$defs/ConnectorReleaseID"}
       }
     },
     "ConnectorThingParent": {

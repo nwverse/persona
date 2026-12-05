@@ -6151,13 +6151,20 @@ type ConnectorThingGroup struct {
 	New   []string `json:"new"`
 }
 
+// ConnectorReleaseID: the original provider release identifier, kept as a string: leading zeroes and values larger
+// than a JavaScript integer are preserved.
+type ConnectorReleaseID string
+
+// String returns the ID as it is on the wire.
+func (v ConnectorReleaseID) String() string { return string(v) }
+
 // ConnectorReleaseEntity: A verified release identity. All four nonempty strings participate in identity; scope is
 // the provider namespace, workspace or service. Omit when unverified or ambiguous. Older hosts ignore it.
 type ConnectorReleaseEntity struct {
-	Platform string `json:"platform"`
-	Site     string `json:"site"`
-	Scope    string `json:"scope"`
-	ID       string `json:"id"`
+	Platform string             `json:"platform"`
+	Site     string             `json:"site"`
+	Scope    string             `json:"scope"`
+	ID       ConnectorReleaseID `json:"id"`
 }
 
 // ConnectorThingParent: what the thing grew out of: kind inbox (an item's id), todo (a todo's id), session (a coding

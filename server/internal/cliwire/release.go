@@ -5,9 +5,17 @@ package cliwire
 // ReleaseBotID names an authenticated application sender.
 type ReleaseBotID string
 
+// ReleaseBotIDType is the verified sender identity kind: an application ID or an open ID.
+type ReleaseBotIDType string
+
+const (
+	ReleaseBotIDAppID  ReleaseBotIDType = "app_id"
+	ReleaseBotIDOpenID ReleaseBotIDType = "open_id"
+)
+
 type ReleaseCardRule struct {
 	BotID     ReleaseBotID      `json:"bot_id"`
-	BotIDType string            `json:"bot_id_type"`
+	BotIDType ReleaseBotIDType  `json:"bot_id_type"`
 	Host      string            `json:"host"`
 	Path      string            `json:"path"`
 	Platform  string            `json:"platform"`

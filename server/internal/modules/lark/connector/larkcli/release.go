@@ -38,7 +38,7 @@ func releaseFromMessage(m adapter.Message, rules []ReleaseCardRule) *connectorwi
 	}
 	var entity *connectorwire.ReleaseEntity
 	for _, rule := range rules {
-		if m.Sender.ID != string(rule.BotID) || m.Sender.IDType != rule.BotIDType {
+		if m.Sender.ID != string(rule.BotID) || m.Sender.IDType != string(rule.BotIDType) {
 			continue
 		}
 		re, err := releaseRulePathRE(rule)

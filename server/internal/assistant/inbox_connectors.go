@@ -8,6 +8,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/extwire"
@@ -16,36 +17,8 @@ import (
 // The inbox items of connectors (GitHub…): their things become items with one generic block the apps draw without
 // knowing the source (docs/plans/plan-connectors.md "1 · 5. Inbox"). Feishu and mail keep their own blocks.
 
-// InboxConnector is an item's thread in a connector, and how it is answered.
-type InboxConnector struct {
-	ReleaseEntity *connectorwire.ReleaseEntity `json:"release_entity,omitempty"`
-	PreviewMedia  []connectorwire.ThreadMedia  `json:"preview_media,omitempty"`
-	Thread        string                       `json:"thread"`
-	Label         string                       `json:"label,omitempty"` // the row's tag: "Review requested"
-	URL           string                       `json:"url,omitempty"`   // the thread on the web, opened in the app
-	ThreadState   string                       `json:"thread_state,omitempty"`
-	OpenURL       string                       `json:"open_url,omitempty"` // a link the system opens (sms:…), not the app
-	ReplyTo       string                       `json:"reply_to,omitempty"` // where a reply goes and who sees it
-	CanReply      bool                         `json:"can_reply,omitempty"`
-	// Avatar is the thread's picture as its connector names it (InboxThing.Avatar: a media ref or an https address),
-	// kept, not listed. AvatarURL is what the apps load it from instead, listed only: the avatars route's path
-	// (extwire.AvatarURL, docs/protocol/protocol.md "Avatars"); without one they draw the initial. Both apart from the
-	// item's own Avatar (Feishu's URL).
-	Avatar    string `json:"avatar,omitempty"`
-	AvatarURL string `json:"avatar_url,omitempty"`
-	// RuleTier is the connector's tier for triage without a model.
-	RuleTier string `json:"rule_tier,omitempty"`
-	// OwnerAssigned preserves a source-verified responsibility card's sender-mute exception.
-	OwnerAssigned bool `json:"owner_assigned,omitempty"`
-	// Replay identifies an exact recovered move until ordinary activity advances the row.
-	Replay bool `json:"replay,omitempty"`
-	// Tags are what the thread is about (its repository, chat, sender…): what it can be muted by.
-	Tags         []connector.Tag             `json:"tags,omitempty"`
-	OwnerPromise *connectorwire.OwnerPromise `json:"owner_promise,omitempty"`
-	// Channel is the conversation of the connector the thread is in (InboxThing.Channel), listed for the apps'
-	// "By channel" groups and matched by an Inbox scope (inbox_scope.go). None unless the connector names one.
-	Channel *connectorwire.ThingChannel `json:"channel,omitempty"`
-}
+// InboxConnector is the wire shape kept in assistantwire.
+type InboxConnector = assistantwire.InboxConnector
 
 // settleConnector files the connector's open items its rules now leave out (made under older rules, a muted
 // source…) as done, with why; nothing is deleted. The hub asks the connector (inbox.settle).

@@ -6200,6 +6200,16 @@ export interface ConnectorThingGroup {
 }
 
 /**
+ * The original provider release identifier, kept as a string: leading zeroes and values larger than a JavaScript
+ * integer are preserved.
+ */
+export type ConnectorReleaseID = string & { readonly __brand: "ConnectorReleaseID" };
+/** A ConnectorReleaseID from its raw string. */
+export function connectorReleaseID(raw: string): ConnectorReleaseID {
+  return raw as ConnectorReleaseID;
+}
+
+/**
  * A verified release identity. All four nonempty strings participate in identity; scope is the provider namespace,
  * workspace or service. Omit when unverified or ambiguous. Older hosts ignore it.
  */
@@ -6207,7 +6217,7 @@ export interface ConnectorReleaseEntity {
   platform: string;
   site: string;
   scope: string;
-  id: string;
+  id: ConnectorReleaseID;
 }
 
 /**
