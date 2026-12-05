@@ -10,6 +10,9 @@
   "name_info_tag": "情報の分類",
   "name_capture_sort": "クイックメモの振り分け",
   "name_timeline_importance": "タイムラインの重要ターン",
+  "name_owner_words_triage": "メッセージのタスクへの振り分け",
+  "name_owner_words_progress": "各件の進み具合のお知らせ",
+  "name_owner_words_progress_read": "進み具合カードのための Agent の作業の読み取り",
   "name_agent_delegate": "質問の代理回答",
   "name_inbox_draft": "返信の下書き",
   "name_translate": "テキストとメールの翻訳",
@@ -43,6 +46,9 @@
   "desc_info_tag": "会話の内容に健康やお金などの分類を付け、ふさわしい場面でだけ使われるようにします。",
   "desc_capture_sort": "さっと書き留めた内容をスペースに振り分け、分類を付けます。短い呼び出し1回で行います。",
   "desc_timeline_importance": "会話の中で方向を決めたターンや結論が出たターンを判定し、タイムラインに強調表示します。「タイムラインの重要ターン」がオンのときだけ実行されます。",
+  "desc_owner_words_triage": "Task Workspace がオンの間、Persona や各 Agent に話したことを数分ごとにタスクへ振り分けます。",
+  "desc_owner_words_progress": "しばらく離れて戻ったときや進み具合を尋ねたとき、各 Agent があなたのメッセージをどう扱ったかを読み、メインチャットの先頭にカードを 1 枚置きます。",
+  "desc_owner_words_progress_read": "進み具合カードのために 1 件のタスクの Agent の会話を読みます。複数を同時に読み、中程度のモデルで足ります。",
   "desc_inbox_draft": "あなたが確認して送る返信を下書きします。",
   "desc_translate": "独立した低コストのデフォルトモデルでテキストとメールを翻訳します。",
   "desc_kb_compress": "長いチャットを圧縮し、タグを付けてナレッジに保存します。",
@@ -183,5 +189,6 @@
   "perm_source_global_default": "全体のデフォルト権限",
   "perm_source_implicit_bypass": "全体デフォルト未設定時の暗黙フォールバック",
   "perm_source_launcher_default": "ランチャーのデフォルト",
-  "err_permission_mode_meeting_room": "会議中チャットは制限付きゲストとして実行されるため、権限モードは設定できません"
+  "err_permission_mode_meeting_room": "会議中チャットは制限付きゲストとして実行されるため、権限モードは設定できません",
+  "claude_api_warning": "Claude API のアカウントリスク：この API リクエストは Claude Code を経由せず Persona が送信します。中継サービスの API キーや Bearer トークンの背後で Claude サブスクリプションの OAuth が使われている場合があります。この利用は Anthropic の規約に違反し、アカウントの利用制限や停止につながる可能性があります。中国本土など非対応地域からのアクセスは、プロキシ経由でも地域制限の対象です。対応地域で公式 API キー、Bedrock、Vertex を使うか、お住まいの地域で利用できる別のプロバイダーを選んでください。接続テストの成功は利用の許可を保証しません。"
 }

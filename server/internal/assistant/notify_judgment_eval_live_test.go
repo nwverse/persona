@@ -1,10 +1,11 @@
-//go:build eval
+//go:build eval && (!assistant_shard || assistant_inbox)
 
 package assistant
 
 import (
 	"context"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/ai"
+	"github.com/nwverse/persona/server/internal/assistant/modeleval"
 )
 
 // TestNotifyJudgmentLiveEval runs the notify judgment sets against an explicit model endpoint configured through
@@ -43,9 +45,34 @@ func TestNotifyJudgmentLiveEval(t *testing.T) {
 		f := os.Getenv("NOTIFY_EVAL_CASES")
 		return f == "" || strings.Contains(","+f+",", ","+id+",")
 	}
-	tools := behaviourTools(t)
+	tools := modeleval.Tools(t, filepath.Join("..", "hub"))
 	client := ai.New(cfg)
-	for _, s := range loadNotifyEvalSets(t) {
+	// A filter that names nothing that exists is a mistake, not an empty pass.
+	sets := loadNotifyEvalSets(t)
+	known := map[string]bool{}
+	for _, s := range sets {
+		known[s.Name] = true
+	}
+	for _, name := range strings.FieldsFunc(only, func(r rune) bool { return r == ',' }) {
+		if !known[name] {
+			t.Fatalf("NOTIFY_EVAL_SETS names %q: the sets are %s", name, strings.Join(notifyEvalSetNames, ", "))
+		}
+	}
+	matched := 0
+	for _, s := range sets {
+		if only != "" && !strings.Contains(","+only+",", ","+s.Name+",") {
+			continue
+		}
+		for _, id := range s.ids() {
+			if wanted(id) {
+				matched++
+			}
+		}
+	}
+	if matched == 0 {
+		t.Fatalf("NOTIFY_EVAL_SETS=%q NOTIFY_EVAL_CASES=%q matched no case", only, os.Getenv("NOTIFY_EVAL_CASES"))
+	}
+	for _, s := range sets {
 		if only != "" && !strings.Contains(","+only+",", ","+s.Name+",") {
 			continue
 		}
@@ -90,7 +117,7 @@ func TestNotifyJudgmentLiveEval(t *testing.T) {
 						go func() {
 							defer wg.Done()
 							defer func() { <-slots }()
-							calls, _, err := runBehaviour(cfg, system, user, tools, nil)
+							calls, _, err := modeleval.Run(cfg, system, user, tools, nil)
 							p := s.predict(c.ID, calls, "")
 							if err != nil {
 								p.Invalid = append(p.Invalid, "error: "+err.Error())
@@ -107,7 +134,7 @@ func TestNotifyJudgmentLiveEval(t *testing.T) {
 					delete(expect, id)
 				}
 			}
-			rep := scoreNotifyEval(expect, boundary, preds)
+			rep := scoreNotifyEval(expect, boundary, preds, runs)
 			t.Logf("model=%s runs=%d elapsed=%s\n%s", model, runs, time.Since(started).Round(time.Second), formatNotifyEvalReport(s.Name, rep))
 			for _, m := range rep.Misses {
 				t.Logf("  miss %s", m)

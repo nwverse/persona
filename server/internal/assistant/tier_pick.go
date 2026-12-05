@@ -44,9 +44,11 @@ type tierFacts struct {
 	Keep *tierKeep
 	// Launcher and Model are the start's explicit fields, applied before candidate validation: a different
 	// launcher bypasses the tier, while an explicit model replaces the saved candidate model for the check.
-	Launcher     string
-	Model        string
-	taskDispatch bool
+	Launcher           string
+	Model              string
+	taskDispatch       bool
+	scheduledChat      bool
+	requireTaskCatalog bool
 }
 
 // tierPick is the candidate chosen for a start on a tier, and why.
@@ -133,7 +135,7 @@ func (s *Service) pickTierCandidateIn(ctx context.Context, p *ModelProfile, acti
 
 // pickTierCandidateKeeping is pickTierCandidateIn for a start that may keep its previous Agent's candidate (keep).
 func (s *Service) pickTierCandidateKeeping(ctx context.Context, p *ModelProfile, active bool, tier string, facts tierFacts) (tierPick, error) {
-	name, ok := p.lookupTier(tier)
+	name, ok := p.LookupTier(tier)
 	if !ok {
 		return tierPick{}, i18n.ErrEnglish("assistant-model_profiles.err_tier_not_found", i18n.Args{
 			"profile": i18n.Verbatim(cmp.Or(p.Name, p.ID)), "tier": i18n.Verbatim(strings.TrimSpace(tier)),
@@ -141,9 +143,16 @@ func (s *Service) pickTierCandidateKeeping(ctx context.Context, p *ModelProfile,
 		})
 	}
 	t := p.Tiers[name]
-	configured := slices.Clone(s.reprojectCandidates(ctx, t.list()))
+	configured := slices.Clone(s.reprojectCandidates(ctx, t.List()))
+	if facts.scheduledChat {
+		var err error
+		configured, err = s.taskTierCandidates(ctx, name, facts.Machine, configured, facts.requireTaskCatalog)
+		if err != nil {
+			return tierPick{}, err
+		}
+	}
 	list := slices.Clone(configured)
-	pick := tierPick{Profile: p.ID, Active: active, Name: name, description: t.Description, Policy: t.policy(), Of: len(list), Reason: tierReasonOnly}
+	pick := tierPick{Profile: p.ID, Active: active, Name: name, description: t.Description, Policy: t.Policy(), Of: len(list), Reason: tierReasonOnly}
 	if facts.Launcher != "" && facts.Launcher != list[0].Launcher {
 		pick.Candidate, pick.Bypass = -1, true
 		return pick, nil
@@ -153,7 +162,7 @@ func (s *Service) pickTierCandidateKeeping(ctx context.Context, p *ModelProfile,
 			list[i].Model = facts.Model
 		}
 	}
-	if !s.keepTierCandidate(ctx, p, facts.Machine, facts.Keep, &pick, list) && len(list) > 1 {
+	if !s.keepTierCandidate(ctx, p, facts.Machine, facts.Keep, &pick, list) && len(t.List()) > 1 {
 		usable := s.chooseTierCandidate(ctx, facts.Machine, &pick, list, -1)
 		if !usable && allTierModelsRejected(pick.Checks) {
 			return tierPick{}, s.tierCandidatesRejected(ctx, name, pick.Checks)
@@ -179,7 +188,7 @@ func (s *Service) pickTierCandidateKeeping(ctx context.Context, p *ModelProfile,
 		pick.ResolvedModel = c.Model
 		c = configured[pick.Candidate]
 	}
-	pick.Tier = t.on(c)
+	pick.Tier = t.On(c)
 	return pick, nil
 }
 
@@ -275,29 +284,6 @@ func (s *Service) tierCandidatesRejected(ctx context.Context, tier string, check
 	return i18n.Err("assistant-model_profiles.err_tier_models", i18n.Args{
 		"tier": i18n.Verbatim(tier), "reasons": i18n.Verbatim(strings.Join(reasons, "; ")),
 	})
-}
-
-// ---- a start's pick, carried through resolveStart ----
-
-type tierStartKey struct{}
-
-// tierStart carries a start's computer into applyStartTier and its pick back out, so resolveStart's signature stays
-// as every caller has it.
-type tierStart struct {
-	machine      string
-	taskDispatch bool
-	keep         *tierKeep // the previous Agent's candidate a continuation or retry keeps (candidate_keep.go)
-	pick         *tierPick // the tier's pick when the tier gave the start its launcher; nil otherwise
-}
-
-func withTierStart(ctx context.Context, machine string) (context.Context, *tierStart) {
-	slot := &tierStart{machine: machine}
-	return context.WithValue(ctx, tierStartKey{}, slot), slot
-}
-
-func tierStartOf(ctx context.Context) *tierStart {
-	slot, _ := ctx.Value(tierStartKey{}).(*tierStart)
-	return slot
 }
 
 // ---- what a dispatch records ----

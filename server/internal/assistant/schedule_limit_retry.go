@@ -111,6 +111,11 @@ func (s *Service) scheduledLimitRetryDue(ctx context.Context, w delayedWait) (Ta
 }
 
 func (s *Service) dispatchScheduledLimitRetry(cur Task, w delayedWait) {
+	if s.stopping.Load() {
+		return
+	}
+	s.sched.startInflight()
+	defer s.sched.endInflight()
 	failed := w.Retry.Run
 	due := time.Now()
 	if (cur.Facts || cur.Report) && !failed.Due.IsZero() {
@@ -177,11 +182,12 @@ func (s *Service) recoverScheduledLimitRetry(ctx context.Context, w delayedWait)
 	}
 	name := run.RefID
 	space, text := "", "" // a task gone is named by its id, which says nothing
+	spaceKnown := false   // and is of no space we know
 	if sc, err := s.lockedSchedule(ctx); err == nil {
 		if i := sc.indexLocked(run.RefID); i >= 0 {
 			t := sc.tasks[i]
 			name = t.labelIn(s.lang(ctx))
-			space, text = t.Space, name
+			space, text, spaceKnown = t.Space, name, true
 		}
 		sc.mu.Unlock()
 	}
@@ -191,21 +197,28 @@ func (s *Service) recoverScheduledLimitRetry(ctx context.Context, w delayedWait)
 			name, _ = s.redactedNotice(ctx, s.lang(ctx), space)
 		}
 		retryTitle := i18n.T(s.lang(ctx), "assistant-schedule.run_failed", i18n.Args{"name": name})
-		s.push(withCard(ctx, cardScheduleLimitRetry), Notification{Subtitle: retry.MachineName, DeviceID: run.MachineID, SessionID: run.SessionID,
+		notifID := "ntf_" + randomHex(8)
+		res, err := s.pushResult(withCard(ctx, cardScheduleLimitRetry), Notification{ID: notifID, Subtitle: retry.MachineName, DeviceID: run.MachineID, SessionID: run.SessionID,
 			Title: retryTitle, Body: body})
-		s.recordNotification(ctx, notificationEntry{
-			kind:      assistantwire.NotificationKindRoutinePush,
-			source:    cardScheduleLimitRetry,
-			title:     retryTitle,
-			body:      body,
-			machineID: run.MachineID,
-			sessionID: run.SessionID,
-			taskID:    run.RefID,
-			taskTitle: name,
-			runID:     run.ID,
-			runStatus: assistantwire.NotificationRunStatusFailed,
-			space:     space,
-		})
+		if err == nil {
+			s.recordNotification(ctx, notificationEntry{
+				id:         notifID,
+				kind:       assistantwire.NotificationKindRoutinePush,
+				source:     cardScheduleLimitRetry,
+				title:      retryTitle,
+				body:       body,
+				machineID:  run.MachineID,
+				sessionID:  run.SessionID,
+				taskID:     run.RefID,
+				taskTitle:  name,
+				runID:      run.ID,
+				runStatus:  assistantwire.NotificationRunStatusFailed,
+				space:      space,
+				spaceKnown: spaceKnown,
+				held:       res.Held,
+				heldReason: res.Reason,
+			})
+		}
 	}
 	if err := s.finishUnknownScheduledRetry(context.Background(), w.ID, w.Claim); err != nil {
 		s.logf("finish recovered scheduled retry %s: %v", w.ID, err)

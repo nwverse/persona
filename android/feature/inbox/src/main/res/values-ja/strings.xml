@@ -98,6 +98,7 @@
     <string name="inbox_empty_action_title">対応が必要なものはありません</string>
     <string name="inbox_empty_working_title">進行中のものはありません</string>
     <string name="inbox_empty_fyi_title">読むものはありません</string>
+    <string name="inbox_empty_noise_title">折りたたまれたものはありません</string>
     <string name="inbox_empty_done_title">完了したものはまだありません</string>
     <string name="inbox_empty_section_text">残りは上のほかの区分にあります。</string>
     <string name="inbox_empty_done_text">対応済みにしたものがここに表示されます。</string>

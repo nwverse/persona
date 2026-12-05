@@ -38,6 +38,24 @@ var (
 	agyEmptySubagentRe = lazyre.New(`^You have 0 active subagent\(s\):(?:\s*\[\])?$`)
 )
 
+// agyTaskEndIn and agyTaskMessageIn look for their patterns only in content holding the literal text every match
+// has. Neither pattern starts with a literal, so the regexp engine tries one at every byte of every system message,
+// a fifth of what parsing a transcript cost.
+func agyTaskEndIn(content string) []string {
+	// `Task id "` in any case: it has `d "` or `D "`.
+	if !strings.Contains(content, `d "`) && !strings.Contains(content, `D "`) {
+		return nil
+	}
+	return agyTaskEnd.FindStringSubmatch(content)
+}
+
+func agyTaskMessageIn(content string) []string {
+	if !strings.Contains(content, "[Message] timestamp=") {
+		return nil
+	}
+	return agyTaskMessage.FindStringSubmatch(content)
+}
+
 func agyBackgroundNotice(content string) string {
 	content = strings.TrimSpace(content)
 	if strings.HasPrefix(content, "Created At:") {
@@ -280,7 +298,7 @@ func agyBackgroundAt(steps []agyStep, conversation, dir string, brain *os.Root, 
 				}
 			}
 		case "SYSTEM_MESSAGE":
-			end := agyTaskEnd.FindStringSubmatch(step.Content)
+			end := agyTaskEndIn(step.Content)
 			if end != nil {
 				status := proto.BackgroundTaskStatusKilled
 				switch strings.ToLower(end[2]) {
@@ -291,7 +309,7 @@ func agyBackgroundAt(steps []agyStep, conversation, dir string, brain *os.Root, 
 				}
 				byID[agyQualifiedTaskID(conversation, end[1])].finish(status, at, false)
 			}
-			m := agyTaskMessage.FindStringSubmatch(step.Content)
+			m := agyTaskMessageIn(step.Content)
 			if restartAt, ok := agyServerRestartTime(step.Content, m, at); ok {
 				restarts = append(restarts, agyReconcileEvent{at: restartAt, order: i, status: proto.BackgroundTaskStatusKilled})
 				continue
@@ -808,28 +826,45 @@ func agyStopped(status string) bool {
 	return status == proto.StatusOffline || status == proto.StatusInterrupted
 }
 
-// agyPaneBackgroundFromRows reads the tasks the companion hides on ACP history rows.
-func agyPaneBackgroundFromRows(params json.RawMessage) map[string][]proto.BackgroundTask {
+// agyRowExtras is what the Antigravity companion says on its rows beyond what the apps see.
+type agyRowExtras struct {
+	// background: the tasks it hides on ACP history rows for a live pane (agy_pane_background).
+	background map[string][]proto.BackgroundTask
+	// native: the rows whose conversation Persona neither started nor continued (agy_native, agyexited.go).
+	native map[string]bool
+}
+
+// agyRowExtrasFrom reads both of a runtime.sessions push in one pass.
+func agyRowExtrasFrom(params json.RawMessage) agyRowExtras {
 	var push struct {
 		Sessions []struct {
-			ID    string                 `json:"session_id"`
-			Tasks []proto.BackgroundTask `json:"agy_pane_background"`
+			ID     string                 `json:"session_id"`
+			Tasks  []proto.BackgroundTask `json:"agy_pane_background"`
+			Native bool                   `json:"agy_native"`
 		} `json:"sessions"`
 	}
 	if json.Unmarshal(params, &push) != nil {
-		return nil
+		return agyRowExtras{}
 	}
-	var background map[string][]proto.BackgroundTask
+	var x agyRowExtras
 	for _, row := range push.Sessions {
-		if len(row.Tasks) == 0 || !runtimeIDRe.MatchString(row.ID) {
+		if !runtimeIDRe.MatchString(row.ID) {
 			continue
 		}
-		if background == nil {
-			background = make(map[string][]proto.BackgroundTask)
+		if len(row.Tasks) > 0 {
+			if x.background == nil {
+				x.background = make(map[string][]proto.BackgroundTask)
+			}
+			x.background[row.ID] = runtimeBackground(row.Tasks, maxRuntimeBackground, true)
 		}
-		background[row.ID] = runtimeBackground(row.Tasks, maxRuntimeBackground, true)
+		if row.Native {
+			if x.native == nil {
+				x.native = make(map[string]bool)
+			}
+			x.native[row.ID] = true
+		}
 	}
-	return background
+	return x
 }
 
 // agyPaneRuntimeRow reads the companion row and its pane inventory from the same list update.

@@ -46,6 +46,38 @@ func (s *Service) modelQuotaUnavailable(ctx context.Context, machine, launcher, 
 	return h, blocked
 }
 
+// agyDefaultModelExhausted: launcher, an Antigravity launcher on machine, has a live quota record naming the model it
+// runs when no model is given, so a start with no model (a retry's launcher-only alternative) would hit that limit
+// again. AGY quota is per model and keeps the launcher selectable (#19402); an automatic retry still falls back from an
+// exhausted agy to Claude (#18963). The default comes from the cached model list, else the node's when there is such a
+// record; an unknown default, or a record naming no model, keeps the launcher.
+func (s *Service) agyDefaultModelExhausted(ctx context.Context, machine, launcher, agent string) bool {
+	if launcher != "agy" && agent != "agy" {
+		return false
+	}
+	h, ok := s.launcherHealth(ctx, machine, launcher)
+	if !ok || !h.agyQuota() || h.State == healthOK || len(h.limitModels()) == 0 {
+		return false
+	}
+	rows := s.cachedLauncherModelRows(ctx, machine, launcher)
+	if len(rows) == 0 {
+		if res, err := s.askLauncherModels(ctx, machine, launcher, false); err == nil {
+			rows = res.Models
+		}
+	}
+	for _, m := range rows {
+		if !m.Default {
+			continue
+		}
+		for _, id := range []string{m.ID, m.Resolved} {
+			if _, blocked := h.agyModelQuota(id); blocked {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (s *Service) launcherModelQuotaView(ctx context.Context, machine, launcher string, models proto.LauncherModels) map[string]*time.Time {
 	h, _ := s.launcherHealth(ctx, machine, launcher)
 	var limits map[string]*time.Time
@@ -130,18 +162,23 @@ func (r *LauncherHealth) recordModelCooldown(result healthResult, at time.Time) 
 	}
 }
 
-// Wake at a model's cooldown boundary instead of waiting for the next general five-minute tick.
-func (s *Service) healthRoundDelay(now time.Time) time.Duration {
+// Wake at an upcoming recovery boundary instead of waiting for the next general tick. Overdue work is left to
+// regular rounds so an unreachable or busy computer cannot cause a tight loop.
+func (s *Service) healthRoundDelay(now time.Time, interval time.Duration) time.Duration {
 	delay := healthTick
 	book := &s.health
 	book.mu.Lock()
 	defer book.mu.Unlock()
-	consider := func(c modelQuotaCooldown) {
-		if wait := c.CheckedAt.Add(c.delay()).Sub(now); wait > 0 && wait < delay {
-			delay = wait
+	consider := func(at time.Time) {
+		if wait := at.Sub(now); wait > 0 {
+			delay = min(delay, max(time.Second, wait))
 		}
 	}
 	for _, h := range book.recs {
+		for probe := range h.probeRecords {
+			consider(probe.quotaResetRetryAt())
+			consider(probe.transientRetryAt(now, interval))
+		}
 		if !h.agyQuota() || h.State == healthOK {
 			continue
 		}
@@ -150,10 +187,10 @@ func (s *Service) healthRoundDelay(now time.Time) time.Duration {
 			if len(h.limitModels()) > 0 {
 				failures = 1
 			}
-			consider(modelQuotaCooldown{Failures: failures, CheckedAt: h.CheckedAt})
+			consider(h.CheckedAt.Add((modelQuotaCooldown{Failures: failures}).delay()))
 		} else {
 			for _, c := range h.ModelCooldowns {
-				consider(c)
+				consider(c.CheckedAt.Add(c.delay()))
 			}
 		}
 	}

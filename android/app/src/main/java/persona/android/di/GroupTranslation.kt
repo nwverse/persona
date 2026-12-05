@@ -14,6 +14,9 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import java.io.File
 
+internal fun acknowledgeGroupNotify(deliveryId: String, connection: (String?) -> HubConnection?): Boolean =
+    connection(GroupKeys.namespaceOf(deliveryId))?.acknowledgeNotify(GroupKeys.raw(deliveryId)) ?: false
+
 /**
  * Moves one group's values between its own plain machine ids (what its hubs, data and repositories use) and the ids
  * the merged lists show (GroupKeys: `~<group id>` on every group but the primary one). A null [namespace] is the
@@ -75,7 +78,7 @@ internal class GroupNames(val namespace: String?) {
         is InteractionResolvedEvent -> value.copy(id = interactionId(value.id))
         is InteractionReansweredEvent -> value.copy(id = interactionId(value.id))
         is NotifyEvent -> value.copy(machineId = machineId(value.machineId), interactionId = value.interactionId?.let(::interactionId),
-            id = value.id?.let(::interactionId))
+            id = value.id?.let(::interactionId), deliveryId = value.deliveryId?.let(::interactionId))
         is FleetEvent -> value.copy(fleet = fleet(value.fleet))
         is DeltaEvent -> value.copy(machineId = machineId(value.machineId))
         is ScreenEvent -> value.copy(machineId = machineId(value.machineId))
@@ -523,6 +526,8 @@ internal fun AgentCreationService.inGroup(names: GroupNames): AgentCreationServi
         override suspend fun start(request: AgentStartRequest, operationId: String) =
             result(source.start(request.copy(machineId = names.rawMachine(request.machineId)), operationId))
         override suspend fun operation(operationId: String) = result(source.operation(operationId))
+        override suspend fun operation(operationId: String, machineId: String) =
+            result(source.operation(operationId, names.rawMachine(machineId)))
         override suspend fun newAgentModel() = source.newAgentModel()
         override suspend fun newAgentModel(machineId: String) = source.newAgentModel(names.rawMachine(machineId))
         override suspend fun launcherModels(machineId: String, launcher: String, refresh: Boolean) =
@@ -580,6 +585,8 @@ internal fun SessionFiles.inGroup(names: GroupNames): SessionFiles {
         override suspend fun directory(machineId: String, cwd: String, path: String) = source.directory(names.rawMachine(machineId), cwd, path)
         override suspend fun file(machineId: String, cwd: String, path: String) = source.file(names.rawMachine(machineId), cwd, path)
         override suspend fun filePreview(machineId: String, cwd: String, path: String) = source.filePreview(names.rawMachine(machineId), cwd, path)
+        override suspend fun boundedFile(machineId: String, cwd: String, path: String, budget: InlineFileBudget, preview: Boolean) =
+            source.boundedFile(names.rawMachine(machineId), cwd, path, budget, preview)
         override suspend fun status(machineId: String, cwd: String) = source.status(names.rawMachine(machineId), cwd)
         override suspend fun diff(machineId: String, cwd: String, path: String, staged: Boolean) =
             source.diff(names.rawMachine(machineId), cwd, path, staged)
@@ -589,6 +596,14 @@ internal fun SessionFiles.inGroup(names: GroupNames): SessionFiles {
         override suspend fun stat(machineId: String, cwd: String, paths: List<String>) = source.stat(names.rawMachine(machineId), cwd, paths)
         override suspend fun download(machineId: String, cwd: String, path: String, into: java.io.File) =
             source.download(names.rawMachine(machineId), cwd, path, into)
+        override suspend fun download(
+            machineId: String, cwd: String, path: String, into: java.io.File,
+            onProgress: (downloaded: Long, total: Long) -> Unit,
+        ) = source.download(names.rawMachine(machineId), cwd, path, into, onProgress)
+        override suspend fun download(
+            machineId: String, cwd: String, path: String, into: java.io.OutputStream,
+            onProgress: (downloaded: Long, total: Long) -> Unit,
+        ) = source.download(names.rawMachine(machineId), cwd, path, into, onProgress)
         override suspend fun readLogTail(machineId: String, cwd: String, path: String, manager: String?) =
             source.readLogTail(names.rawMachine(machineId), cwd, path, manager)
         override fun comparesVersions(machineId: String) = source.comparesVersions(names.rawMachine(machineId))
@@ -604,6 +619,9 @@ internal fun SessionFiles.inGroup(names: GroupNames): SessionFiles {
             source.move(names.rawMachine(machineId), cwd, path, directory, conflict)
         override suspend fun trash(machineId: String, cwd: String, paths: List<String>) = source.trash(names.rawMachine(machineId), cwd, paths)
         override suspend fun restore(machineId: String, trashIds: List<String>) = source.restore(names.rawMachine(machineId), trashIds)
+        override fun reviewsChanges(machineId: String) = source.reviewsChanges(names.rawMachine(machineId))
+        override suspend fun review(machineId: String, cwd: String, target: GitReviewTargetSpec) =
+            source.review(names.rawMachine(machineId), cwd, target)
     }
 }
 

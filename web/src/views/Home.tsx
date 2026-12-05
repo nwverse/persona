@@ -26,11 +26,12 @@ import { makeSessionLookup } from "../lib/todos";
 import type { Machine } from "../lib/types";
 import { cx, IconButton, useNow } from "../ui/atoms";
 import { Icon } from "../ui/icons";
-import { OverviewArrangeButton } from "./extensions/ExtensionSlots";
+import { OverviewArrangeButton } from "./extensions/ExtensionPlaces";
 import { OverviewBody, type OverviewSections } from "./OverviewBody";
 import { Rule } from "./overview/MorningParts";
 import { FollowUps, Today, Yesterday } from "./overview/MorningStory";
 import { Computers, Knowledge, PersonaRunning, Tokens } from "./overview/MorningSystem";
+import { OverviewDigest } from "./overview/digest/OverviewDigest";
 
 const OverviewNeedsYouDecisions = lazyPage(() => import("./OverviewNeedsYouDecisions").then((m) => m.default));
 
@@ -110,8 +111,8 @@ export function Home({ onToggleSidebar }: { onToggleSidebar: () => void }) {
         <span className="flex-1" />
         <a
           data-overview-notifications-link
-          href={href({ name: "notifications" })}
-          onClick={(e) => onLinkClick(e, { name: "notifications" })}
+          href={href({ name: "inbox", view: "history" })}
+          onClick={(e) => onLinkClick(e, { name: "inbox", view: "history" })}
           className="inline-flex h-8 items-center gap-1.5 rounded-control bg-field px-2.5 text-label font-medium text-ink-2 transition-colors hover:bg-hover hover:text-ink"
         >
           <Icon name="bell" size={14} stroke={2.1} className="shrink-0" />
@@ -126,7 +127,7 @@ export function Home({ onToggleSidebar }: { onToggleSidebar: () => void }) {
             <div className="flex min-w-0 flex-col gap-10 lg:col-span-3">
               {decisionTodos.length > 0 && (
                 <section data-overview-needs-you>
-                  <Rule title={t("assistant-tasks.tray_needs_you")} count={decisionTodos.length} tone="text-attention" link={{ to: { name: "todos" }, label: t("overview-morning.follow_all") }} />
+                  <Rule title={t("lib-state-labels.needs_you")} count={decisionTodos.length} tone="text-status-needs-ink" link={{ to: { name: "todos" }, label: t("overview-morning.follow_all") }} />
                   <div className="flex flex-col gap-1.5">
                     <Suspense fallback={null}>
                       <OverviewNeedsYouDecisions todos={decisionTodos} />
@@ -142,6 +143,7 @@ export function Home({ onToggleSidebar }: { onToggleSidebar: () => void }) {
               <OverviewBody editing={arranging} onDone={() => setArranging(false)} sections={sections} />
             </div>
           </div>
+          <OverviewDigest />
         </div>
       </div>
     </div>
@@ -169,7 +171,7 @@ function Headline({ greeting, date, done, meetings, follow, failed, needs }: { g
           {failed > 0 && <span className="inline-flex items-center gap-1.5"><Icon name="x" size={13} stroke={2.6} className="text-red" />{t("overview-morning.failed", { count: failed })}</span>}
           {needs > 0 && (
             <a href={href(mainChat)} onClick={(e) => onLinkClick(e, mainChat)} className={cx("inline-flex items-center gap-1.5 hover:text-ink")}>
-              <span aria-hidden className="size-1.5 rounded-full bg-attention" />
+              <span aria-hidden className="size-1.5 rounded-full bg-status-needs" />
               {t("overview-morning.needs", { count: needs })}
               <Icon name="arrowRight" size={12} stroke={2.2} />
             </a>

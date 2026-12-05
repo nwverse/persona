@@ -28,6 +28,12 @@ const AnsweredByTerminal = "terminal"
 // answered a card"). Only the history carries it, on a card that expired first (Resolution.Late).
 const AnsweredByDefault = "default"
 
+// AnsweredByTimeout marks a resolution nobody gave either: an Agent's question waited the owner's question timeout
+// (assistant.question_timeout_minutes) unanswered, and the manager told the Agent to go on with its best judgment and
+// state the assumption it made (Resolution.AnsweredBy; docs/assistant/agent-work.md "Unanswered questions: go on with
+// best judgment"). Reason says how long it waited.
+const AnsweredByTimeout = "timeout"
+
 // DismissedInChat is the Reason of a Dismiss for an assistant question taken back because the user wrote in the
 // conversation instead of answering it (#9): channels say "replied in the chat" on its card, not "dismissed".
 const DismissedInChat = "replied_in_chat"
@@ -120,8 +126,12 @@ type GatedCommandSummary struct {
 type Interaction struct {
 	// CanQueueAnswer is advertised by a node that can defer a terminal question without typing.
 	CanQueueAnswer bool `json:"can_queue_answer,omitempty"`
-	// AnswerDelivery is set by the manager while an accepted answer is queued or its delivery is unconfirmed.
-	AnswerDelivery string `json:"answer_delivery,omitempty"`
+	// CanAnswerWorking advertises native question or protocol in-turn delivery.
+	CanAnswerWorking bool `json:"can_answer_working,omitempty"`
+	// AnswerState owns the delivery phase and its accepted-at timestamp. Its wire adapter preserves the legacy fields.
+	AnswerState        AnswerDelivery `json:"-"`
+	AnswerWaitReason   string         `json:"answer_wait_reason,omitempty"`
+	CanInterruptAnswer bool           `json:"can_interrupt_answer,omitempty"`
 	// Manager is the manager it belongs to (docs/assistant/managers.md, "Ownership"); the hub stamps it on what it sends the apps.
 	Manager string `json:"manager,omitempty"`
 	// Private: a Just me turn raised it (docs/assistant/meeting-minutes.md "Just me"): its push and the Fleet Live

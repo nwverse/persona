@@ -12,7 +12,10 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/wire"
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extmgr"
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -50,15 +53,10 @@ func (f *fakeMemoryReader) MemorySourcesGeneration() uint64 {
 // readsNow is how many reads f answered, once c's background read (if any) is done.
 func (f *fakeMemoryReader) readsNow(t *testing.T, c *memoryExtensionCache) int {
 	t.Helper()
-	c.mu.Lock()
-	wait := c.reading
-	c.mu.Unlock()
-	if wait != nil {
-		select {
-		case <-wait:
-		case <-time.After(5 * time.Second):
-			t.Fatal("the background read did not finish in 5s")
-		}
+	waitCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := c.cache().Wait(waitCtx); err != nil {
+		t.Fatal("the background read did not finish in 5s")
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -98,10 +96,15 @@ func TestMemoryExtensionMerge(t *testing.T) {
 // The cache reads once per minute and generation, again sooner after a read in which a source failed, and its batch
 // is what the sources answered.
 func TestMemoryExtensionCache(t *testing.T) {
+	if memoryExtensionCallTimeout != 10*time.Second {
+		t.Fatalf("memoryExtensionCallTimeout = %s, want 10s", memoryExtensionCallTimeout)
+	}
 	ctx := context.Background()
+	now := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
 	r := &fakeMemoryReader{out: []extmgr.MemorySourceRead{{Extension: "qa-memory", Name: "QA Memory",
 		Pages: qaMemoryPage(wire.MemoryEntry{ID: "qa-a", Text: "qa: a", Status: "active", Standing: true})}}}
-	c := &memoryExtensionCache{r: r}
+	advance := func(d time.Duration) { r.mu.Lock(); now = now.Add(d); r.mu.Unlock() }
+	c := &memoryExtensionCache{r: r, now: func() time.Time { r.mu.Lock(); defer r.mu.Unlock(); return now }}
 	for range 3 {
 		if b, err := c.MemoryExtensionEntries(ctx, true); err != nil || len(b.Entries) != 1 || !b.Entries[0].Standing {
 			t.Fatalf("%+v %v", b, err)
@@ -118,9 +121,7 @@ func TestMemoryExtensionCache(t *testing.T) {
 		t.Fatalf("an extension changed: read %d times, want 2", n)
 	}
 	// A minute later the kept batch is used at once and read again in the background.
-	c.mu.Lock()
-	c.at = time.Now().Add(-memoryExtensionFresh - time.Second)
-	c.mu.Unlock()
+	advance(memoryExtensionFresh + time.Second)
 	if b, err := c.MemoryExtensionEntries(ctx, true); err != nil || len(b.Entries) != 1 {
 		t.Fatalf("a stale batch is used while read again: %+v %v", b, err)
 	}
@@ -137,9 +138,7 @@ func TestMemoryExtensionCache(t *testing.T) {
 	if n := r.readsNow(t, c); n != 4 {
 		t.Fatalf("a failed read: read %d times, want 4", n)
 	}
-	c.mu.Lock()
-	c.at = time.Now().Add(-memoryExtensionRetry - time.Second)
-	c.mu.Unlock()
+	advance(memoryExtensionRetry + time.Second)
 	_, _ = c.MemoryExtensionEntries(ctx, true)
 	if n := r.readsNow(t, c); n != 5 {
 		t.Fatalf("after a failure: read %d times, want 5", n)
@@ -217,17 +216,12 @@ func TestDecisionsQueryMemoryTags(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			var out struct {
-				Memory []recalledMemory `json:"memory"`
-			}
-			if err := json.Unmarshal([]byte(raw), &out); err != nil {
-				t.Fatal(err)
-			}
+			mem, _ := parseRecalledMemory(t, raw)
 			if tc.want == "" {
-				if len(out.Memory) != 0 {
+				if len(mem) != 0 {
 					t.Fatalf("unrelated or hidden entries returned: %s", raw)
 				}
-			} else if len(out.Memory) != 1 || out.Memory[0].ID != memoryExtensionIDPrefix+tc.want {
+			} else if len(mem) != 1 || mem[0].ID != memoryExtensionIDPrefix+tc.want {
 				t.Fatalf("tag %q: %s", tc.tag, raw)
 			}
 		})
@@ -240,13 +234,7 @@ func TestDecisionsQueryMemoryTags(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var out struct {
-		Memory []recalledMemory `json:"memory"`
-	}
-	if err := json.Unmarshal([]byte(raw), &out); err != nil {
-		t.Fatal(err)
-	}
-	if len(out.Memory) != 2 || out.Memory[0].ID != memoryExtensionIDPrefix+"qa-finance" || out.Memory[1].ID != memoryExtensionIDPrefix+"qa-workflow" {
+	if mem, _ := parseRecalledMemory(t, raw); len(mem) != 2 || mem[0].ID != memoryExtensionIDPrefix+"qa-finance" || mem[1].ID != memoryExtensionIDPrefix+"qa-workflow" {
 		t.Fatalf("category recall: %s", raw)
 	}
 	for _, args := range []string{`{"tag":"workflow","by":"user"}`, `{"tag":"workflow","trust":"user_verbatim"}`, `{"tag":"workflow","status":"superseded"}`} {
@@ -254,14 +242,7 @@ func TestDecisionsQueryMemoryTags(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		var out struct {
-			Memory  []recalledMemory `json:"memory"`
-			Omitted string           `json:"memory_omitted"`
-		}
-		if err := json.Unmarshal([]byte(raw), &out); err != nil {
-			t.Fatal(err)
-		}
-		if len(out.Memory) != 0 || out.Omitted != "ledger_filters" {
+		if mem, omitted := parseRecalledMemory(t, raw); len(mem) != 0 || omitted != "ledger_filters" {
 			t.Fatalf("filter semantics: %s", raw)
 		}
 	}
@@ -347,7 +328,7 @@ func TestMemoryExtensionStandingOnlyStanding(t *testing.T) {
 		t.Errorf("standing section = %q", got)
 	}
 	var ids []string
-	for _, m := range s.recallExtensionMemory(ctx, "qa-main", "") {
+	for _, m := range s.recallExtensionMemory(ctx, "qa-main", "", "") {
 		ids = append(ids, m.ID)
 	}
 	if got, want := strings.Join(ids, ","), extID(named)+","+extID(extQAMain); got != want {
@@ -406,7 +387,7 @@ func TestRecallExtensionMemory(t *testing.T) {
 	s, _ := memoryExtensionService(t, true)
 	ids := func(tag string) string {
 		var out []string
-		for _, m := range s.recallExtensionMemory(ctx, "qa-main", tag) {
+		for _, m := range s.recallExtensionMemory(ctx, "qa-main", tag, "") {
 			out = append(out, m.ID)
 		}
 		return strings.Join(out, ",")
@@ -493,16 +474,10 @@ func TestDecisionsQueryMemoryBeyondFirstThousand(t *testing.T) {
 	}
 	s.memoryExtension = &memoryExtensionCache{r: &fakeMemoryReader{out: []extmgr.MemorySourceRead{{Pages: pages}}}}
 	raw, err := s.toolEntries(t.Context(), "qa-machine", "qa-main", "decisions_query", json.RawMessage(`{"tag":"qa-late-project"}`))
-	var out struct {
-		Memory []recalledMemory `json:"memory"`
-	}
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := json.Unmarshal([]byte(raw), &out); err != nil {
-		t.Fatal(err)
-	}
-	if len(out.Memory) != 1 || out.Memory[0].ID != memoryExtensionIDPrefix+"qa-24000" {
+	if mem, _ := parseRecalledMemory(t, raw); len(mem) != 1 || mem[0].ID != memoryExtensionIDPrefix+"qa-24000" {
 		t.Fatalf("late entry not recalled: %s", raw)
 	}
 }
@@ -526,18 +501,287 @@ func TestDecisionsQueryMemoryRankedFallbackAndBudget(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var out struct {
-		Memory []recalledMemory `json:"memory"`
-	}
-	if err := json.Unmarshal([]byte(raw), &out); err != nil {
-		t.Fatal(err)
-	}
-	got := make([]string, len(out.Memory))
-	for i, m := range out.Memory {
-		got[i] = strings.TrimPrefix(m.ID, memoryExtensionIDPrefix)
-	}
+	got, _ := parseRecalledMemoryIDs(t, raw)
 	want := []string{"qa-full", "qa-two-high", "qa-two-low", "qa-one-high"}
 	if !slices.Equal(got, want) {
 		t.Fatalf("order = %v, want %v (raw=%s)", got, want, raw)
+	}
+}
+
+func parseRecalledMemory(t *testing.T, raw string) ([]recalledMemory, string) {
+	t.Helper()
+	var out struct {
+		Memory        []recalledMemory `json:"memory"`
+		MemoryOmitted string           `json:"memory_omitted"`
+	}
+	if err := json.Unmarshal([]byte(raw), &out); err != nil {
+		t.Fatalf("unmarshal decisions_query output %q: %v", raw, err)
+	}
+	return out.Memory, out.MemoryOmitted
+}
+
+func parseRecalledMemoryIDs(t *testing.T, raw string) ([]string, string) {
+	t.Helper()
+	mem, omitted := parseRecalledMemory(t, raw)
+	ids := make([]string, len(mem))
+	for i, m := range mem {
+		ids[i] = strings.TrimPrefix(m.ID, memoryExtensionIDPrefix)
+	}
+	return ids, omitted
+}
+
+// End-to-end HC-3 and HC-4 wiring: Context() turnGen/dedup, Ack/RecoveryOnly no-op, and leader project fallback.
+func TestContextTurnDedupAndLeaderFallback(t *testing.T) {
+	ctx := context.Background()
+	s, _, st, _ := memoryAssembleService(t)
+	s.memoryEntries = &memEntrySource{}
+	s.setStore(func() Store { return &entriesMemStore{infoCategoryMemStore: st} })
+	setSettings(t, s, func(v *Settings) { v.Main = "qa-main"; v.Leaders = []string{"qa-lead"} })
+	s.noteConversationSpaces(ctx, []db.ConversationSpace{{MachineID: "qa-machine", SessionID: "qa-lead", Space: ""}})
+	_ = st.AddInfoCategories(ctx, db.InfoCategoryConversation, "qa-lead", []string{infoNoneTagged}, infoTaggedByModel, "")
+	s.directions.mu.Lock()
+	s.directions.loaded, s.directions.m = true, map[string]*direction{"qa-lead": {Project: "proj-alpha"}}
+	s.directions.mu.Unlock()
+	page := wire.MemoryEntriesResult{Tagged: true, Entries: []wire.MemoryEntry{
+		{ID: "qa-stand", Text: "deploy standing baseline rule", Standing: true, Rank: 950, Status: "active"},
+		{ID: "qa-ent", Text: "deploy proj-alpha bare note", Subjects: []string{"proj-alpha"}, Rank: 850, Status: "active"},
+		{ID: "qa-alpha-pref", Text: "deploy proj-alpha scoped rule", Subjects: []string{"scope:project:proj-alpha"}, Rank: 800, Status: "active"},
+		{ID: "qa-beta", Text: "deploy proj-beta scoped rule", Subjects: []string{"scope:project:proj-beta"}, Rank: 900, Status: "active"},
+		{ID: "qa-global", Text: "deploy global checklist", Subjects: []string{"scope:global"}, Rank: 700, Status: "active"},
+	}}
+	s.memoryExtension = &memExtensionSource{batch: memoryExtensionBatchOf([]wire.MemoryEntriesResult{page})}
+	queryIDs := func(session, args string) []string {
+		t.Helper()
+		raw, err := s.toolEntries(ctx, "qa-machine", session, "decisions_query", json.RawMessage(args))
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids, _ := parseRecalledMemoryIDs(t, raw)
+		return ids
+	}
+	// Leader fallback before Context(): excludes qa-beta, boosts both bare and prefix proj-alpha entries above standing.
+	if got, want := queryIDs("qa-lead", `{"tag":"deploy"}`), []string{"qa-ent", "qa-alpha-pref", "qa-stand", "qa-global"}; !slices.Equal(got, want) {
+		t.Fatalf("leader auto-fallback recall = %v, want %v", got, want)
+	}
+	// Main chat without explicit project does not infer a project and keeps qa-beta.
+	if got := queryIDs("qa-main", `{"tag":"deploy"}`); !slices.Contains(got, "qa-beta") {
+		t.Fatalf("main recall unexpectedly excluded qa-beta: %v", got)
+	}
+	// Main Context() starts turn 1, seeds standing + entity; Ack and RecoveryOnly keep turnGen unchanged.
+	s.Context(ctx, ContextParams{MachineID: "qa-machine", SessionID: "qa-main", Query: "check proj-alpha"})
+	s.Context(ctx, ContextParams{MachineID: "qa-machine", SessionID: "qa-main", Ack: []assistantwire.ViewErrorReceipt{{ItemID: "v1"}}})
+	s.Context(ctx, ContextParams{MachineID: "qa-machine", SessionID: "qa-main", RecoveryOnly: true, RecoveryID: "r1"})
+	if gen := s.live.turnRecall.SessionGen("qa-main"); gen != 1 {
+		t.Fatalf("main turnGen = %d, want 1", gen)
+	}
+	if got, want := queryIDs("qa-main", `{"tag":"deploy"}`), []string{"qa-beta", "qa-alpha-pref", "qa-global"}; !slices.Equal(got, want) {
+		t.Fatalf("main turn 1 recall = %v, want %v", got, want)
+	}
+	if got := queryIDs("qa-main", `{"tag":"deploy"}`); len(got) != 0 {
+		t.Fatalf("main turn 1 repeat recall = %v, want empty", got)
+	}
+	// Next Context() increments turnGen and resets turn dedup while re-seeding standing.
+	s.Context(ctx, ContextParams{MachineID: "qa-machine", SessionID: "qa-main", Query: "general status"})
+	if gen := s.live.turnRecall.SessionGen("qa-main"); gen != 2 {
+		t.Fatalf("main turn 2 gen = %d, want 2", gen)
+	}
+	if got := queryIDs("qa-main", `{"tag":"deploy"}`); slices.Contains(got, "qa-stand") || !slices.Contains(got, "qa-beta") {
+		t.Fatalf("main turn 2 recall = %v", got)
+	}
+	// Leader Context() delivers standing + leader project (bare & prefix); decisions_query skips them and excludes qa-beta.
+	s.Context(ctx, ContextParams{MachineID: "qa-machine", SessionID: "qa-lead"})
+	if got, want := queryIDs("qa-lead", `{"tag":"deploy"}`), []string{"qa-global"}; !slices.Equal(got, want) {
+		t.Fatalf("leader turn 1 recall = %v, want %v", got, want)
+	}
+}
+
+// recallExtensionMemory keeps existing behavior when project is empty/whitespace; when project is non-empty, it
+// excludes non-matching scope:project:* entries, boosts matching scope:project:<project> entries by +200 in score,
+// preserves global entries unchanged, normalizes case/whitespace, ignores empty scope:project:, and handles multi-tag
+// entries without mistakenly dropping them.
+func TestRecallExtensionMemoryProjectFilteringAndBoost(t *testing.T) {
+	ctx := context.Background()
+	s, _, st, _ := memoryAssembleService(t)
+	s.memoryEntries = &memEntrySource{}
+	s.setStore(func() Store { return &entriesMemStore{infoCategoryMemStore: st} })
+
+	page := wire.MemoryEntriesResult{Tagged: true, Entries: []wire.MemoryEntry{
+		{ID: "qa-beta", Text: "qa: deploy alpha checklist from beta", Subjects: []string{"deploy", "scope:project:beta"}, Rank: 950, Status: "active"},
+		{ID: "qa-alpha-prefix", Text: "qa: deploy checklist for alpha-v2", Subjects: []string{"scope:project:alpha-v2"}, Rank: 940, Status: "active"},
+		{ID: "qa-global-high", Text: "qa: deploy global high rule", Subjects: []string{"scope:global"}, Rank: 950, Status: "active"},
+		{ID: "qa-alpha-boost", Text: "qa: deploy pipeline for alpha", Subjects: []string{"SCOPE:PROJECT: Alpha "}, Rank: 800, Status: "active"},
+		{ID: "qa-alpha-below", Text: "qa: deploy note below global threshold", Subjects: []string{"scope:project:alpha", "scope:project:ALPHA"}, Rank: 740, Status: "active"},
+		{ID: "qa-multi-tag", Text: "qa: deploy shared alpha and beta runbook", Subjects: []string{"scope:project:beta", "scope:project:alpha"}, Rank: 780, Status: "active"},
+		{ID: "qa-empty-scope", Text: "qa: deploy entry with empty project tag", Subjects: []string{"scope:project:", "scope:global"}, Rank: 720, Status: "active"},
+		{ID: "qa-global-low", Text: "qa: deploy global low rule", Rank: 700, Status: "active"},
+	}}
+	s.memoryExtension = &memExtensionSource{batch: memoryExtensionBatchOf([]wire.MemoryEntriesResult{page})}
+
+	idsOf := func(tag, project string) []string {
+		var ids []string
+		for _, m := range s.recallExtensionMemory(ctx, "qa-main", tag, project) {
+			ids = append(ids, strings.TrimPrefix(m.ID, memoryExtensionIDPrefix))
+		}
+		return ids
+	}
+
+	// 1. Empty and whitespace-only project keep identical baseline behavior (beta stays and ranks by score/rank).
+	baseNoTag := idsOf("", "")
+	if got := idsOf("", "  \t "); !slices.Equal(got, baseNoTag) {
+		t.Fatalf("whitespace project changed no-tag recall: %v vs %v", got, baseNoTag)
+	}
+	if !slices.Contains(baseNoTag, "qa-beta") || !slices.Contains(baseNoTag, "qa-alpha-boost") {
+		t.Fatalf("empty project dropped entries: %v", baseNoTag)
+	}
+	baseWithTag := idsOf("deploy", "")
+	if got := idsOf("deploy", "   "); !slices.Equal(got, baseWithTag) {
+		t.Fatalf("whitespace project changed tagged recall: %v vs %v", got, baseWithTag)
+	}
+	if len(baseWithTag) == 0 || baseWithTag[0] != "qa-beta" {
+		t.Fatalf("baseline top deploy match = %v, want qa-beta first", baseWithTag)
+	}
+
+	// 2. Non-empty project ("  AlPhA ") excludes beta and alpha-v2, boosts matching alpha entries by +200 (once per
+	// entry), preserves global and empty-scope entries unchanged, and keeps multi-tag entries matching alpha.
+	// Expected scores for tag="deploy":
+	//   qa-alpha-boost: 10 + 800 + 200 = 1010
+	//   qa-multi-tag:   10 + 780 + 200 = 990
+	//   qa-global-high: 10 + 950       = 960
+	//   qa-alpha-below: 10 + 740 + 200 = 950 (duplicate matching tags do not double-boost)
+	//   qa-empty-scope: 10 + 720       = 730
+	//   qa-global-low:  10 + 700       = 710
+	wantTagged := []string{"qa-alpha-boost", "qa-multi-tag", "qa-global-high", "qa-alpha-below", "qa-empty-scope", "qa-global-low"}
+	if got := idsOf("deploy", "  AlPhA "); !slices.Equal(got, wantTagged) {
+		t.Fatalf("tagged project recall = %v, want %v", got, wantTagged)
+	}
+
+	// 3. Empty tag with non-empty project still filters out other projects and applies the +200 boost.
+	if got := idsOf("", "alpha"); !slices.Equal(got, wantTagged) {
+		t.Fatalf("no-tag project recall = %v, want %v", got, wantTagged)
+	}
+
+	// 4. Multi-term fullMatch/matchedTerms still take precedence over +200 score boost, while +200 breaks ties and
+	// wins budget within memoryRecallMax when term matches are equal.
+	pageMulti := wire.MemoryEntriesResult{Tagged: true, Entries: []wire.MemoryEntry{
+		{ID: "qa-global-full", Text: "qa: deploy rollback global checklist", Subjects: []string{"scope:global"}, Rank: 500, Status: "active"},
+		{ID: "qa-alpha-partial", Text: "qa: deploy alpha pipeline", Subjects: []string{"scope:project:alpha"}, Rank: 800, Status: "active"},
+		{ID: "qa-beta-full", Text: "qa: deploy rollback beta checklist", Subjects: []string{"scope:project:beta"}, Rank: 999, Status: "active"},
+	}}
+	s.memoryExtension = &memExtensionSource{batch: memoryExtensionBatchOf([]wire.MemoryEntriesResult{pageMulti})}
+	if got, want := idsOf("deploy rollback", "alpha"), []string{"qa-global-full", "qa-alpha-partial"}; !slices.Equal(got, want) {
+		t.Fatalf("multi-term project recall = %v, want %v", got, want)
+	}
+
+	// Budget packing: boosted project entry (Rank 800 -> score 1010) claims memoryRecallMax ahead of higher-rank global
+	// entry (Rank 950 -> score 960).
+	filler := strings.Repeat("a", 2000)
+	pageBudget := wire.MemoryEntriesResult{Tagged: true, Entries: []wire.MemoryEntry{
+		{ID: "qa-global-big", Text: "qa: deploy global " + filler, Subjects: []string{"scope:global"}, Rank: 950, Status: "active"},
+		{ID: "qa-alpha-big", Text: "qa: deploy alpha " + filler, Subjects: []string{"scope:project:alpha"}, Rank: 800, Status: "active"},
+	}}
+	s.memoryExtension = &memExtensionSource{batch: memoryExtensionBatchOf([]wire.MemoryEntriesResult{pageBudget})}
+	if got, want := idsOf("deploy", "alpha"), []string{"qa-alpha-big"}; !slices.Equal(got, want) {
+		t.Fatalf("budget project recall = %v, want %v", got, want)
+	}
+}
+
+// End-to-end verification: proto.AssistantEntriesParams JSON omitempty, decisions_query MCP tool schema/description,
+// toolEntries, and mcpCall forward project cleanly into recallExtensionMemory without weakening
+// visibility isolation or ledger_filters handling.
+func TestDecisionsQueryProjectEndToEnd(t *testing.T) {
+	ctx := context.Background()
+
+	// Wire struct JSON round-trip and omitempty semantics.
+	emptyJSON, err := json.Marshal(proto.AssistantEntriesParams{Tag: "deploy"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(emptyJSON), `"project"`) {
+		t.Fatalf("empty Project was not omitted: %s", emptyJSON)
+	}
+	withProjectJSON, err := json.Marshal(proto.AssistantEntriesParams{Tag: "deploy", Project: "alpha"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded proto.AssistantEntriesParams
+	if err := json.Unmarshal(withProjectJSON, &decoded); err != nil || decoded.Project != "alpha" || decoded.Tag != "deploy" {
+		t.Fatalf("round-trip = %+v (%v) from %s", decoded, err, withProjectJSON)
+	}
+
+	// MCP tool definition exposes optional project: string and usage note.
+	tool := prompts.Tool("decisions_query")
+	if !strings.Contains(strings.ToLower(tool.Description), "project") {
+		t.Fatalf("decisions_query description does not explain project: %q", tool.Description)
+	}
+	var schema struct {
+		Properties map[string]struct {
+			Type string `json:"type"`
+		} `json:"properties"`
+		Required []string `json:"required"`
+	}
+	if err := json.Unmarshal(tool.InputSchema, &schema); err != nil {
+		t.Fatal(err)
+	}
+	if schema.Properties["project"].Type != "string" || slices.Contains(schema.Required, "project") {
+		t.Fatalf("decisions_query input_schema project = %+v, required = %v", schema.Properties["project"], schema.Required)
+	}
+
+	s, _, st, _ := memoryAssembleService(t)
+	s.memoryEntries = &memEntrySource{}
+	s.setStore(func() Store { return &entriesMemStore{infoCategoryMemStore: st} })
+	page := wire.MemoryEntriesResult{Tagged: true, Entries: []wire.MemoryEntry{
+		{ID: "qa-beta", Text: "qa: deploy beta service", Subjects: []string{"scope:project:beta"}, Rank: 950, Status: "active"},
+		{ID: "qa-global", Text: "qa: deploy global standard", Subjects: []string{"scope:global"}, Rank: 900, Status: "active"},
+		{ID: "qa-alpha", Text: "qa: deploy alpha service", Subjects: []string{"scope:project:alpha"}, Rank: 800, Status: "active"},
+		{ID: "qa-alpha-secret", Text: "qa: deploy alpha finance rule", Subjects: []string{"scope:project:alpha"}, Categories: []string{categoryFinance}, OriginSpace: "qa-finance", Rank: 990, Status: "active"},
+	}}
+	s.memoryExtension = &memExtensionSource{batch: memoryExtensionBatchOf([]wire.MemoryEntriesResult{page})}
+
+	// Direct toolEntries with tag + project: excludes beta, boosts alpha over higher-rank global, keeps sensitive out.
+	raw, err := s.toolEntries(ctx, "qa-machine", "qa-main", "decisions_query", json.RawMessage(`{"tag":"deploy","project":"  Alpha  "}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ids, omitted := parseRecalledMemoryIDs(t, raw); !slices.Equal(ids, []string{"qa-alpha", "qa-global"}) || omitted != "" {
+		t.Fatalf("toolEntries(tag+project) = %v omitted=%q (raw=%s)", ids, omitted, raw)
+	}
+
+	// Full MCP call dispatch via mcpCall -> Tool -> runTool -> toolEntries forwards project end-to-end.
+	res := s.mcpCall(ctx, "qa-machine", "qa-main", "decisions_query", json.RawMessage(`{"tag":"deploy","project":"alpha"}`), true)
+	if res.IsError || len(res.Content) == 0 {
+		t.Fatalf("unexpected mcpCall result: %+v", res)
+	}
+	if ids, omitted := parseRecalledMemoryIDs(t, res.Content[0].Text); !slices.Equal(ids, []string{"qa-alpha", "qa-global"}) || omitted != "" {
+		t.Fatalf("mcpCall(decisions_query) = %v omitted=%q (raw=%s)", ids, omitted, res.Content[0].Text)
+	}
+
+	// Project alone (no tag) through decisions_query still filters beta and boosts alpha above global.
+	raw, err = s.toolEntries(ctx, "qa-machine", "qa-main", "decisions_query", json.RawMessage(`{"project":"alpha"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ids, omitted := parseRecalledMemoryIDs(t, raw); !slices.Equal(ids, []string{"qa-alpha", "qa-global"}) || omitted != "" {
+		t.Fatalf("toolEntries(project only) = %v omitted=%q (raw=%s)", ids, omitted, raw)
+	}
+
+	// Ledger-only filters still omit extension memory even when project is passed.
+	raw, err = s.toolEntries(ctx, "qa-machine", "qa-main", "decisions_query", json.RawMessage(`{"tag":"deploy","project":"alpha","by":"user"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ids, omitted := parseRecalledMemoryIDs(t, raw); len(ids) != 0 || omitted != "ledger_filters" {
+		t.Fatalf("toolEntries(by+project) = %v omitted=%q (raw=%s)", ids, omitted, raw)
+	}
+
+	// Once conversation carries finance, the sensitive alpha entry becomes eligible while beta stays excluded.
+	if err := s.tagConversation(ctx, "qa-main", []string{categoryFinance}, infoTaggedByModel, ""); err != nil {
+		t.Fatal(err)
+	}
+	raw, err = s.toolEntries(ctx, "qa-machine", "qa-main", "decisions_query", json.RawMessage(`{"tag":"deploy","project":"alpha"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ids, _ := parseRecalledMemoryIDs(t, raw); !slices.Equal(ids, []string{"qa-alpha-secret", "qa-alpha", "qa-global"}) {
+		t.Fatalf("toolEntries(finance granted) = %v (raw=%s)", ids, raw)
 	}
 }

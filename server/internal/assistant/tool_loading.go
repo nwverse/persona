@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"slices"
 
+	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -31,10 +32,9 @@ var coreTools = []string{
 	"task_scope", "todo_get", "todo_list", "todo_update",
 }
 
-// leaderCoreTools supplement the shared list for current direction supervisors. Loading
-// these definitions does not change each tool's caller authorization. agent_transfer joins
-// them because a lead hands off its own open tasks with it (#13192): behind lazy loading,
-// leads only discover that path after an extra ToolSearch round.
+// leaderCoreTools supplement the shared defaults for current direction supervisors.
+// agent_transfer lets a lead hand off its own open tasks (#13192). Task Kernel
+// moves it to discovery with the other less frequent tools.
 var leaderCoreTools = []string{"agent_transfer", "leader_progress", "todo_create", "ask_escalate", "direction_name"}
 
 // The operations taught by persona-work. Match built-in names exactly: an
@@ -59,11 +59,11 @@ var workGuideTools = []string{
 // all but coreTools (plus leaderCoreTools for leaders) are deferred, unless assistant.load_all_tools is on; otherwise (a guest, an agent) none is. A copy:
 // the list it is given may be shared.
 func (s *Service) withToolLoading(ctx context.Context, self string, tools []proto.Tool, deferring bool) []proto.Tool {
-	settings := s.settings(ctx)
-	taskKernel := settings.tasksKernelOn()
-	guide := deferring && settings.workGuideOn() && toolSetOf(ctx) == ""
+	cfg := s.settings(ctx)
+	taskKernel := cfg.tasksKernelOn()
+	guide := deferring && cfg.workGuideOn() && toolSetOf(ctx) == ""
 	cleanRound := guide && s.cleanRoundSession(self)
-	deferring = deferring && !(settings.LoadAllTools != nil && *settings.LoadAllTools)
+	deferring = deferring && !(cfg.LoadAllTools != nil && *cfg.LoadAllTools)
 	leader := deferring && s.isLeader(ctx, self)
 	pageRoutine := deferring && s.isPageRoutineSession(ctx, self)
 	out := slices.Clone(tools)
@@ -75,13 +75,16 @@ func (s *Service) withToolLoading(ctx context.Context, self string, tools []prot
 			!(cleanRound && (name == "task_plan" || grantSafeTools[name]))
 		eager := slices.Contains(coreTools, name) || (leader && slices.Contains(leaderCoreTools, name)) ||
 			(pageRoutine && name == pageToolName)
+		if name == settings.ToolName && cfg.SettingsV2.enabled() {
+			eager = false
+		}
 		if deferring && taskKernel {
-			// Keep the legacy commands discoverable through Tools and isOwnTool.
-			// Only their eager slots change, including todo_create in direction chats.
+			// Load the small, frequent task operations up front. The rest stay discoverable.
 			switch name {
-			case "task_get":
+			case "task_list", "task_get", "task_create", "task_update":
 				eager = true
-			case "task_scope", "todo_get", "todo_list", "todo_update", "todo_create":
+			case "agent_archive", "agent_supervise", "agent_transfer", "direction_name",
+				"task_scope", "todo_get", "todo_list", "todo_update", "todo_create":
 				eager = false
 			}
 		}
@@ -110,7 +113,7 @@ func (s *Service) setLoadAllTools(ctx context.Context, v json.RawMessage) (*ownC
 		out, err := apply(ctx)
 		if err == nil {
 			// Saved first, so every watch this wakes lists its tools with the new setting.
-			s.mcpChanges.notify()
+			s.mcpChanges.Notify()
 		}
 		return out, err
 	}

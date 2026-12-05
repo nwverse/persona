@@ -64,6 +64,9 @@ var taskSettleDelay = func(c NotifyConfig) time.Duration { return c.doneDelay() 
 func (h *Hub) assistantRoutesRelayed(api *http.ServeMux) {
 	for _, pattern := range assistantwire.Routes {
 		switch pattern {
+		case assistantwire.RouteSettingsCopyPreview, assistantwire.RouteSettingsCopy:
+			api.HandleFunc(pattern, h.forwardSettingsCopy)
+			continue
 		case assistantwire.RouteTaskList:
 			api.HandleFunc(pattern, h.mergeTaskList)
 			continue
@@ -223,7 +226,8 @@ func (l assistantLink) helloBase() assistantwire.Hello {
 	h := l.h
 	// SecretHandoffGate: this hub checks who approves a hand-off card (secret_handoff.go). ArchivedApart: it takes a
 	// machine's archived rows apart from its list (fleet.archived, fleet_link.go).
-	out := assistantwire.Hello{Locale: string(h.userLang()), SecretHandoffGate: true, ArchivedApart: true, ApprovalMirrors: true}
+	out := assistantwire.Hello{Locale: string(h.userLang()), SecretHandoffGate: true, ArchivedApart: true, ApprovalMirrors: true,
+		WebBundleReviewSelection: true}
 	if m, ok := h.mutesEvent(); ok { // the hub's mutes, before the manager pushes anything (fleet_link.go)
 		out.Mutes = m.Mutes
 	}
@@ -287,8 +291,10 @@ func (l assistantLink) deviceCallFrom(ctx context.Context, from string, p assist
 					HomeReal: info.HomeReal, DataDir: info.DataDir, Online: online, Reachable: m.reachable(), Version: info.Version,
 					ModelConfiguration: info.ModelConfiguration, ClaudeVersion: info.ClaudeVersion, Engine: startEngine(info),
 					TaskInstructions:  info.Protocol > 0 && slices.Contains(info.Capabilities, nodeproto.TaskInstructions),
+					StartIdempotency:  info.Protocol > 0 && slices.Contains(info.Capabilities, nodeproto.StartIdempotency),
 					ScratchWorkspace:  info.Protocol > 0 && slices.Contains(info.Capabilities, nodeproto.ScratchWorkspace),
-					ExternalInventory: info.Protocol > 0 && slices.Contains(info.Capabilities, nodeproto.ExternalLauncherInventory)})
+					ExternalInventory: info.Protocol > 0 && slices.Contains(info.Capabilities, nodeproto.ExternalLauncherInventory),
+					RepoAdapters:      online && info.Protocol > 0 && slices.Contains(info.Capabilities, nodeproto.RepoAdapters)})
 			}
 			d := &h.devices
 			d.mu.Lock()
@@ -381,6 +387,13 @@ func (l assistantLink) deviceCallFrom(ctx context.Context, from string, p assist
 		if json.Unmarshal(identity, &named) != nil || named.Plan.Source.Manager != from || named.Plan.Source.MachineID != p.Device {
 			return nil, &rpc.Error{Code: "invalid_params", Message: "workspace routing identity mismatch"}
 		}
+	}
+	if p.Method == "session.items" && isBackfillItemsParams(p.Params) {
+		release, err := h.acquireBackfillRead(ctx, m)
+		if err != nil {
+			return nil, err
+		}
+		defer release()
 	}
 	var out json.RawMessage
 	if err := m.call(ctx, p.Method, p.Params, &out); err != nil {
@@ -548,10 +561,11 @@ func init() {
 	// ws.broadcast is relayBroadcastFrom's (bus_forward.go).
 }
 
-// notifyAnswer is notify.request's answer for a push that went where out says (nil: not reported). held/reason let
-// the assistant's notify_user tell the model the notice went to the briefing, not the phone; devices (always there when
-// out is) the devices it was handed to, and with none, reason "no_device" or "filtered" as POST /api/v1/notify; kept the
-// offline devices that get it when they connect again. A hub before devices answered only ok and held.
+// notifyAnswer is notify.request's answer for a push that went where out says (nil: not reported). held/reason mark
+// a grading, attention or structured-dedup hold. A mute or keyless cooldown has held=false with its own reason,
+// matching the delivery-drop distinction in POST /api/v1/notify. devices (always there when out is) counts selected
+// device routes, and with none, reason can also be "no_device" or "filtered"; kept counts offline devices that get it
+// on reconnect. A hub before devices answered only ok and held.
 func notifyAnswer(out *pushOutcome) assistantwire.NotifyResult {
 	res := assistantwire.NotifyResult{OK: true}
 	if out == nil {
@@ -566,6 +580,8 @@ func notifyAnswer(out *pushOutcome) assistantwire.NotifyResult {
 	case out.held != "":
 		res.Held = true
 		res.Reason = out.held
+	case out.dropped != "":
+		res.Reason = out.dropped
 	case out.devices == 0:
 		res.Reason = out.reason()
 	}

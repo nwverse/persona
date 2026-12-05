@@ -64,7 +64,8 @@ type extLink struct {
 	// calls are the requests being relayed, by caller, so a revoked device's end (extension_calls.go).
 	calls relayedCalls
 	// relays are the relay streams kept open to each manager between requests (extensions_relays.go).
-	relays relayPools
+	relays               relayPools
+	webBundleOwnerProofs sync.Map // proof -> webBundleOwnerAdmission
 }
 
 type keptAnswer struct {
@@ -87,11 +88,15 @@ func init() {
 		before := h.extReport()
 		old := h.keepExtReport(from, &r)
 		var oldBots []extwire.BotIdentity
+		var oldModules []extwire.ModuleProvider
 		if old != nil {
 			oldBots = old.BotIdentities
+			oldModules = old.Modules
 		}
 		if !slices.Equal(oldBots, r.BotIdentities) {
 			h.managersChanged()
+		} else if !slices.Equal(oldModules, r.Modules) {
+			h.tellManagers()
 		}
 		after := h.extReport()
 		h.errorReportsChanged() // error_reports came or went (error_reports.go)
@@ -233,7 +238,7 @@ func desktopEqual(a, b *proto.Desktop) bool {
 
 // features are the hub's features with those of the extensions serving part of the API.
 func (h *Hub) features() []string {
-	out := append(slices.Clone(proto.Features), featureSessionsList, featureSessionsLookup, featureSessionsPaneSource, featureSessionsManager, featureSessionsPageCounts,
+	out := append(slices.Clone(proto.Features), featureSnapshotPages, featureSessionsList, featureSessionsLookup, featureSessionsPaneSource, featureSessionsManager, featureSessionsPageCounts,
 		featureSessionsSearch, featureAgentsPageCounts, featureAgentsProviderOR, featureSessionsHierarchy, featureSessionsCrossMachineHierarchy, featureSessionsCatalog, featureSessionsTodo, featureSessionsQuickFilters, featureSessionsJustFinished, featureSessionsAgentIntroduced, featureSessionsAgentsOnly, featureMachineRename, featureDesktopUnregister, nodeproto.MCPWait, "starred_messages")
 	out = append(out, h.agentSessionArchiveFeatures()...)
 	out = append(out, h.agentAutonameFeatures()...)
@@ -252,16 +257,7 @@ func (h *Hub) features() []string {
 	out = append(out, h.conversationTopicsFeatures()...)
 	out = append(out, h.assistantPagesFeatures()...)
 	out = append(out, h.taskContractsFeatures()...)
-	for _, f := range h.defaultManagerModuleFeatures() {
-		switch f {
-		case assistantwire.CapabilityExecutionPools, assistantwire.CapabilityEntityLinks, assistantwire.CapabilityTaskContracts, assistantwire.CapabilityTaskWriteRoutes:
-			continue // publish these from negotiated manager capabilities
-		}
-		if !slices.Contains(out, f) {
-			out = append(out, f)
-		}
-	}
-	out = h.reportedModules(out)
+	out = h.appendDefaultManagerFeatures(out)
 	if h.defaultManagerNames(assistantwire.CapabilityHealthTell) {
 		out = append(out, assistantwire.CapabilityHealthTell)
 	}
@@ -287,6 +283,7 @@ func (h *Hub) features() []string {
 		out = append(out, assistantwire.CapabilityEntityLinks)
 	}
 	out = append(out, h.directionSessionsFeatures()...)
+	out = append(out, h.quietExternalMessagesFeatures()...)
 	if h.defaultManagerNames(assistantwire.CapabilityTaskInput) {
 		out = append(out, assistantwire.CapabilityTaskInput)
 	}
@@ -299,12 +296,13 @@ func (h *Hub) features() []string {
 	out = append(out, h.todoTimelineFeatures()...)
 	out = append(out, h.todoImageFeatures()...)
 	out = append(out, h.previewOriginFeatures()...)
+	out = append(out, h.sandboxOriginFeatures()...)
 	// The assistant's card interfaces, always on (docs/assistant/assistant-views.md, #5509): assistant_views is declarative
 	// actions (expected_version), live cards and transcript cards; assistant_html_bridge is …/html-actions. Neither says
 	// a client may run HTML: that is each platform's own security sign-off, else fallback.
 	out = append(out, "assistant_views", "assistant_html_bridge")
 	for _, f := range h.extReport().Features {
-		if f == "modules" || strings.HasPrefix(f, "module.") {
+		if isModuleFeature(f) {
 			continue // only the default manager's hello and its approved providers (reportedModules) publish module presence
 		}
 		switch f {
@@ -313,7 +311,7 @@ func (h *Hub) features() []string {
 		case assistantwire.CapabilityExecutionPools, assistantwire.CapabilityEntityLinks,
 			assistantwire.CapabilityHealthTell, assistantwire.CapabilityHealthItems, assistantwire.CapabilityHealthStrength, assistantwire.CapabilityHealthIntake, assistantwire.CapabilityAssistantSegments, assistantwire.CapabilityAssistantDirectionClear, featureAgentSessionArchives, featureAgentSessionArchiveClose, featureAgentSessionIdleArchive, featureAgentAutoname, featureMeetingAttendance, featureMeetingConversation,
 			featureMeetingPhotos, featureMeetingLiveView, featureMeetingHighlights, featureMeetingNotes, featureMeetingEcho, featureMeetingTranscription, featureMeetingSpeakers, featureRecordingDay,
-			assistantwire.CapabilityTaskInput, featureAssistantSearch, featureConversationTopics, featureAssistantPages, featureDirectionSessions, featureAssistantStartServiceTier, featureSessionsSideFold, featureSessionsSpaceOrder, featureRemoteImages, featureTodoView, featureTodoRevision, featureTodoPlaces, featureTodoAsks, assistantwire.CapabilityCriterionReview, featureTodoTimeline, featurePreviewOrigin:
+			assistantwire.CapabilityTaskInput, featureAssistantSearch, featureConversationTopics, featureAssistantPages, featureDirectionSessions, featureQuietExternalMessages, featureAssistantStartServiceTier, featureSessionsSideFold, featureSessionsSpaceOrder, featureRemoteImages, featureTodoView, featureTodoRevision, featureTodoPlaces, featureTodoAsks, assistantwire.CapabilityCriterionReview, featureTodoTimeline, featurePreviewOrigin, featureSandboxOrigin:
 			continue // only manager hello can promise fleet archives, requested names, meetings, all-day recordings, chat search, dashboards, direction sessions, start speed, the side-session fold, the space order, remote images, the To-dos view, its answers and its history
 		}
 		if !slices.Contains(out, f) {
@@ -323,39 +321,55 @@ func (h *Hub) features() []string {
 	return out
 }
 
-// defaultManagerModuleFeatures are the loaded built-in modules' flags from the default manager's hello. A manager
-// without the field, or one that is offline, announces none; extension reports cannot promise these module-only flags.
-func (h *Hub) defaultManagerModuleFeatures() []string {
-	id := h.defaultOwner(context.Background())
-	if h.busConnOf(id) == nil {
-		return nil
-	}
-	for _, manager := range h.busRoster() {
-		if manager.ID == id {
-			return slices.Clone(manager.Features)
-		}
-	}
-	return nil
+const managerModulesMarker = "modules" // moduleswitch.Marker, without linking moduleswitch into the hub
+
+func isModuleFeature(f string) bool {
+	return f == managerModulesMarker || strings.HasPrefix(f, "module.")
 }
 
-// reportedModules is out with the flags of the modules approved installed extensions supply (#16254): from the
-// default manager's report (Report.Modules), only while that manager is connected and its hello carries the modules
-// marker, as for its built-in modules' flags (defaultManagerModuleFeatures). An installed provider decides its module's
-// flag: one that is on adds module.<id>, one that is off removes the built-in module's flag of that id. Only ids of the
-// host's list count (modapi.ExtensionModules); an older manager reports none, and out stays as it was.
-func (h *Hub) reportedModules(out []string) []string {
+// appendDefaultManagerFeatures keeps forwarding the live default manager's hello features to older clients.
+func (h *Hub) appendDefaultManagerFeatures(out []string) []string {
 	id := h.defaultOwner(context.Background())
-	if h.busConnOf(id) == nil {
-		return out
-	}
-	marker := false
 	for _, manager := range h.busRoster() {
-		if manager.ID == id {
-			marker = slices.Contains(manager.Features, "modules") // the marker (moduleswitch.Marker, not linked into the hub)
+		if manager.ID != id {
+			continue
+		}
+		for _, f := range manager.Features {
+			switch f {
+			case assistantwire.CapabilityExecutionPools, assistantwire.CapabilityEntityLinks, assistantwire.CapabilityTaskContracts, assistantwire.CapabilityTaskWriteRoutes:
+				continue // publish these from negotiated manager capabilities
+			}
+			if !slices.Contains(out, f) {
+				out = append(out, f)
+			}
+		}
+		if slices.Contains(manager.Features, managerModulesMarker) {
+			return h.reportedModules(manager.ID, out)
+		}
+		break
+	}
+	return out
+}
+
+// managerModuleFeatures is the module list of one manager from the live bus roster.
+func (h *Hub) managerModuleFeatures(manager busPresence) []string {
+	if !slices.Contains(manager.Features, managerModulesMarker) {
+		return nil
+	}
+	var out []string
+	for _, f := range manager.Features {
+		if isModuleFeature(f) {
+			out = append(out, f)
 		}
 	}
+	return h.reportedModules(manager.ID, out)
+}
+
+// reportedModules applies approved installed providers from a live manager that announced the modules marker
+// (#16254). An installed provider decides its flag: on adds it, off removes the built-in flag of the same id.
+func (h *Hub) reportedModules(id string, out []string) []string {
 	r := h.extReportOf(id)
-	if !marker || r == nil {
+	if r == nil {
 		return out
 	}
 	for _, m := range r.Modules {
@@ -459,6 +473,9 @@ func (h *Hub) emitToExtensionsContext(ctx context.Context, owner, event string, 
 func (h *Hub) extensionRoutesRelayed(api *http.ServeMux) {
 	for _, pattern := range extwire.Routes {
 		relay := func(w http.ResponseWriter, r *http.Request) { h.relayToManager(w, r, false) }
+		if op := extwire.WebBundleRoute(pattern); op != "" {
+			relay = func(w http.ResponseWriter, r *http.Request) { h.relayWebBundleOwner(w, r, op) }
+		}
 		if strings.HasPrefix(pattern, "/api/v1/agents/") || strings.Contains(pattern, " /api/v1/agents/") {
 			// Messages to the personal Agents (terminal_controls.go), on both broad and concrete relay patterns.
 			relay = h.withoutTerminalControls(relay)
@@ -585,12 +602,14 @@ func (h *Hub) relayTo(w http.ResponseWriter, r *http.Request, admin bool, id str
 		return
 	}
 	keep := r.Method == http.MethodGet && slices.Contains(extwire.KeptRoutes, r.URL.Path)
-	key := r.URL.Path + "?" + r.URL.RawQuery
-	if id != devicesOwner {
-		key = id + " " + key // each manager's own (the carrier's keys as before)
-	}
+	platform := relayedUIPlatform(r)
+	key := keptAnswerKey(r, id, platform)
 	if h.busConnOf(id) == nil && (id != devicesOwner || !h.awaitManager(r.Context(), linkManagerWait)) {
 		if keep && h.writeKept(w, key) {
+			return
+		}
+		if errors.Is(r.Context().Err(), context.Canceled) {
+			w.WriteHeader(statusClientClosedRequest)
 			return
 		}
 		writeErrCode(w, http.StatusServiceUnavailable, assistantwire.CodeAssistantOffline, errAssistantOffline)
@@ -606,6 +625,8 @@ func (h *Hub) relayTo(w http.ResponseWriter, r *http.Request, admin bool, id str
 		}
 	}
 	set(extwire.HeaderHub, h.hubID())
+	set(extwire.HeaderUIPlatform, platform)
+	set(extwire.HeaderWebBundleOwnerProof, webBundleOwnerProofOf(r.Context()))
 	if rc := requestClientOf(r.Context()); rc.Platform != "" {
 		v := rc.Platform
 		if rc.Version != "" {
@@ -636,6 +657,9 @@ func (h *Hub) relayTo(w http.ResponseWriter, r *http.Request, admin bool, id str
 	if admin {
 		set(extwire.HeaderAdmin, "1")
 	}
+	// Capture the caller's original context before trackRelayed swaps in a child context that credential
+	// revocation can cancel: a revoked relay is a server-side failure (502), not a client 499 (ports.go, preview.go).
+	origCtx := r.Context()
 	// Kept under its caller's credential: revoking a device ends its WebSockets and streams (extension_calls.go).
 	r, done := h.trackRelayed(r)
 	defer done()
@@ -672,6 +696,10 @@ func (h *Hub) relayTo(w http.ResponseWriter, r *http.Request, admin bool, id str
 			}
 			pr.Out.Header.Del("Authorization")
 			pr.Out.Header.Del("Cookie")
+			if keep {
+				// Kept replies are replayed to both gzip and identity clients; let Transport negotiate and decode gzip into identity bytes.
+				pr.Out.Header.Del("Accept-Encoding")
+			}
 			if q := pr.Out.URL.Query(); q.Has("token") { // a WebSocket's credential in the query: the hub's too
 				q.Del("token")
 				pr.Out.URL.RawQuery = q.Encode()
@@ -696,6 +724,10 @@ func (h *Hub) relayTo(w http.ResponseWriter, r *http.Request, admin bool, id str
 			if changes {
 				h.inboxAnswers.changed(id)
 			}
+			if errors.Is(origCtx.Err(), context.Canceled) {
+				w.WriteHeader(statusClientClosedRequest)
+				return
+			}
 			if errors.Is(err, errBusOffline) || h.busConnOf(id) == nil {
 				writeErrCode(w, http.StatusServiceUnavailable, assistantwire.CodeAssistantOffline, errAssistantOffline)
 				return
@@ -704,13 +736,35 @@ func (h *Hub) relayTo(w http.ResponseWriter, r *http.Request, admin bool, id str
 		},
 	}
 	proxy.ServeHTTP(w, r)
-	if rec != nil && rec.status == http.StatusOK && !rec.over {
+	if rec != nil && rec.wroteHeader && rec.status == http.StatusOK && !rec.over && rec.header.Get("Content-Encoding") == "" {
 		h.ext.keptMu.Lock()
 		if h.ext.kept == nil {
 			h.ext.kept = map[string]keptAnswer{}
 		}
-		h.ext.kept[key] = keptAnswer{header: rec.Header().Clone(), body: rec.body}
+		h.ext.kept[key] = keptAnswer{header: rec.header, body: rec.body}
 		h.ext.keptMu.Unlock()
+	}
+}
+
+func keptAnswerKey(r *http.Request, manager, platform string) string {
+	key := r.URL.Path + "?" + r.URL.RawQuery
+	if manager != devicesOwner {
+		key = manager + " " + key
+	}
+	if platform != "" {
+		key = platform + " " + key
+	}
+	return key
+}
+
+// The kept key and the relay must name the same renderer. Older hubs forward
+// the diagnostic client header but cannot keep different answers by platform.
+func relayedUIPlatform(r *http.Request) string {
+	switch r.URL.Path {
+	case "/api/v1/extensions/-/ui", "/api/v1/extensions/-/widgets", "/api/v1/plugins/-/ui", "/api/v1/plugins/-/widgets":
+		return requestClientOf(r.Context()).uiPlatform(r.URL.Query().Get("platform"))
+	default:
+		return ""
 	}
 }
 
@@ -730,7 +784,10 @@ func (h *Hub) writeKept(w http.ResponseWriter, key string) bool {
 		return false
 	}
 	for name, v := range k.header {
-		w.Header()[name] = v
+		if http.CanonicalHeaderKey(name) == "X-Request-Id" {
+			continue
+		}
+		w.Header()[name] = slices.Clone(v)
 	}
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(k.body)
@@ -740,14 +797,30 @@ func (h *Hub) writeKept(w http.ResponseWriter, key string) bool {
 // keptRecorder copies what it writes, to keep it.
 type keptRecorder struct {
 	http.ResponseWriter
-	status int
-	body   []byte
-	over   bool
+	status      int
+	header      http.Header
+	wroteHeader bool
+	body        []byte
+	over        bool
 }
 
-func (k *keptRecorder) WriteHeader(code int) { k.status = code; k.ResponseWriter.WriteHeader(code) }
+func (k *keptRecorder) captureHeader(code int) {
+	if k.wroteHeader || code < 200 {
+		return
+	}
+	k.wroteHeader = true
+	k.status = code
+	k.header = k.Header().Clone()
+	k.header.Del("X-Request-Id")
+}
+
+func (k *keptRecorder) WriteHeader(code int) {
+	k.captureHeader(code)
+	k.ResponseWriter.WriteHeader(code)
+}
 
 func (k *keptRecorder) Write(p []byte) (int, error) {
+	k.captureHeader(http.StatusOK)
 	if !k.over {
 		if len(k.body)+len(p) > keptMost {
 			k.over, k.body = true, nil

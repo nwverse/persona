@@ -221,8 +221,10 @@ func (n *Node) spawnAssistantWith(id, cwd, launcher string, resume, spare bool, 
 		// this; a compaction (assistant_compact.go) resumes a process that is not running through here alone.
 		return nil, errGuestAgent
 	}
-	if agent == "codex" || agent == traexAgent {
-		return n.spawnAssistantAppServer(agent, id, cwd, launcher, resume, spare, "", options...)
+	if rt, ok := runnerRuntimes[agent].(codexRunner); ok {
+		// Codex and the TRAE CLI run their app-server through their runtime adapter, hosted in a runner with runner
+		// hosting on (sessionhost_codex.go).
+		return rt.spawn(n, id, cwd, launcher, resume, spare, "", options...)
 	}
 	if id == "" {
 		id = newUUID()
@@ -254,7 +256,13 @@ func (n *Node) claudeAssistantMCPAndToolsFor(id, cwd string, legacyMCP bool, too
 	var allow, deny []string
 	builtins := assistantBuiltinTools
 	inbox := toolSet == "" && n.assistantOrigin(id) == originInbox
-	if toolSet == "" {
+	// A side chat (assistant_aside.go) mounts only Persona's server, which the manager narrows to the side's read
+	// tools, and gets only the read-only built-ins and the shell.
+	aside := toolSet == "" && n.assistantOrigin(id) == originAside
+	if aside {
+		env["PERSONA_TOOL_SET"] = asideToolSet
+		builtins = assistantAsideBuiltinTools
+	} else if toolSet == "" {
 		if inbox {
 			builtins = assistantInboxBuiltinTools
 		}
@@ -275,7 +283,7 @@ func (n *Node) claudeAssistantMCPAndToolsFor(id, cwd string, legacyMCP bool, too
 	}
 	allow = append(allow, healthReportRules(cwd)...) // healthdeny.go
 	toolFlags := []string{"--mcp-config", string(mcp), "--allowedTools", strings.Join(append([]string{n.assistantTools(legacyMCP)}, allow...), ","), "--tools", builtins}
-	if toolSet != "" {
+	if toolSet != "" || aside {
 		toolFlags = append(toolFlags, "--strict-mcp-config")
 	}
 	// One --disallowedTools with a word per rule (it takes several, up to the next flag): a path may hold a comma.
@@ -386,7 +394,7 @@ func (n *Node) spawnClaudeWith(id, cwd, launcher string, resume, spare bool, rou
 	var runner *runnerProcess
 	var cacheProxy assistantCacheProxy
 	var cacheNoProxyUpper, cacheNoProxyLower string
-	if runnerHostingEnabled() && !proto.IsExternalLauncher(launcher) {
+	if runnerHostingEnabled() {
 		runner, cacheProxy, cacheNoProxyUpper, cacheNoProxyLower, err = n.prepareClaudeRunner(startCtx, id, launcher, cwd, settings, configPath, compaction, execution, spare || guest || round.anchor != "")
 		if err != nil {
 			return nil, err
@@ -480,7 +488,14 @@ func (n *Node) spawnClaudeWith(id, cwd, launcher string, resume, spare bool, rou
 	// Claude Code's own rule that keeps tool search off there, so a gateway gets false (every tool up front), and a
 	// start that cannot tell where its requests go gets nothing: Claude Code decides, as before #7371. A value the
 	// node inherited never reaches claude.
+	procOrigin := execution.Origin
+	if procOrigin == "" && !execution.OriginKnown && id != "" {
+		procOrigin = n.assistantOrigin(id)
+	}
 	startEnv := []string{"PERSONA_ASSISTANT=1"}
+	if procOrigin == originInbox {
+		startEnv = append(startEnv, "CLAUDE_CODE_DISABLE_AUTO_MEMORY=1")
+	}
 	if toolSearch.env != "" {
 		startEnv = append(startEnv, toolSearchEnv+"="+toolSearch.env)
 	}
@@ -510,14 +525,7 @@ func (n *Node) spawnClaudeWith(id, cwd, launcher string, resume, spare bool, rou
 		}
 	}()
 	if runner != nil {
-		gp := n.gates()
-		gp.mu.Lock()
-		local := ""
-		if gp.ln != nil {
-			local = gp.ln.Addr().String()
-		}
-		gp.mu.Unlock()
-		gateEnv = runnerGateEnv(gateEnv, runner.endpoints().GateBase, local)
+		gateEnv = runnerGateEnv(gateEnv, runner.endpoints().GateBase, n.gateProxyAddr())
 	}
 	env = identity.Environment(env, gateEnv...)
 	if guest {
@@ -566,9 +574,17 @@ func (n *Node) spawnClaudeWith(id, cwd, launcher string, resume, spare bool, rou
 	instructions := instructionsDigest(cwd)
 	if runner != nil {
 		ctx, cancel := context.WithTimeout(startCtx, 30*time.Second)
-		err = runner.start(ctx, noderunner.CommandSpec(cmd))
+		if proto.IsExternalLauncher(launcher) {
+			// Its own runtime (external:<adapter id>), handed over with its adapter's target (sessionhost_external.go).
+			err = n.startExternalHosted(ctx, runner, id, launcher, cmd)
+		} else {
+			err = runner.start(ctx, noderunner.CommandSpec(cmd))
+		}
 		cancel()
 		if err != nil {
+			if proto.IsExternalLauncher(launcher) {
+				return nil, externalAdapterError(startCtx, err)
+			}
 			return nil, err
 		}
 		stdin, stdout, stderr = runner, runner.stdout, runner.stderr
@@ -614,7 +630,7 @@ func (n *Node) spawnClaudeWith(id, cwd, launcher string, resume, spare bool, rou
 	// receive its ACK before the user's first input, just as for live changes.
 	p := &assistantProc{runner: runner, cacheProxy: cacheProxy, id: id, agent: "claude", launcher: launcher, cwd: cwd, cmd: cmd, stdin: stdin, exited: make(chan struct{}), exitDone: make(chan struct{}), ready: make(chan struct{}),
 		stderrDone: make(chan struct{}), born: time.Now(), lastActive: time.Now(), mode: startMode, canBypass: startMode == proto.ModeBypass, model: processExecution, fingerprint: n.executionFingerprint(launcher, processExecution), procKey: n.processKey(launcher, processExecution),
-		instructions: instructions, noAskSkills: noAskSkills, noAsk: noAsk, personaMCPOnly: !legacyMCP, categories: categories, guest: guest, origin: execution.Origin, compactIdleAt: compaction.idle(), declaredWindow: compaction.declared(),
+		instructions: instructions, noAskSkills: noAskSkills, noAsk: noAsk, personaMCPOnly: !legacyMCP, categories: categories, guest: guest, origin: procOrigin, compactIdleAt: compaction.idle(), declaredWindow: compaction.declared(),
 		round: round.anchor != "" && !round.rewind, requireInit: round.anchor != "", toolSet: round.toolSet, toolSearch: toolSearch, endpoint: compaction.endpoint, tui: tui, tuiNote: tuiNote,
 		pidStart: assistantPIDStart(cmd)}
 	startedCacheProxy = true

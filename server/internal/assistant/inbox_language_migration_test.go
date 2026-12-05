@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_inbox
+
 package assistant
 
 import (
@@ -60,7 +62,7 @@ func TestGoldenInboxMigrationModelRoutes(t *testing.T) {
 			save("judge", onlyCall(t, calls()))
 
 			h, calls = makeHub(`{"state":"replied","reason":"result"}`)
-			how, _, _, answered := h.askSettled(ctx, settleSnapshot{last: "100", title: "原題 #42", summary: "元の要約", context: "元の会話"}, []settleMsg{{Pos: "101", Text: "原文 reply", Mine: false, Sender: "Example sender", ReplyTo: "100", Thread: "topic_1"}})
+			how, _, _, _, answered := h.askSettled(ctx, settleSnapshot{last: "100", title: "原題 #42", summary: "元の要約", context: "元の会話"}, []settleMsg{{Pos: "101", Text: "原文 reply", Mine: false, Sender: "Example sender", ReplyTo: "100", Thread: "topic_1"}})
 			if !answered || how != SettledOver {
 				t.Fatalf("a model must not invent an owner reply: %q %v", how, answered)
 			}
@@ -207,6 +209,7 @@ func TestInboxMigrationStartsWithOwnerLanguage(t *testing.T) {
 	for _, locale := range []string{"en", "ja"} {
 		t.Run(locale, func(t *testing.T) {
 			h := agentHub(t)
+			h.enableTwin()
 			h.f.hello.Locale = locale
 			it := actionItem("x", time.Now())
 			it.Agent = &InboxAgent{State: AgentQueued, Task: "Original task #42"}

@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	taskprojection "github.com/nwverse/persona/server/internal/assistant/task/projection"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -162,15 +163,11 @@ func stuckOf(t Todo, agents []proto.Session, starting bool, progressAt, now time
 		if st := v.state(t); st == reviewAccepted || st == reviewCancelled {
 			return stuckCase{}, false
 		}
-		// At once after the failure; once its supervisor did something with it and it still did not start, again
-		// after stuckAfter.
-		since, after := failed, time.Duration(0)
+		// A handled failure is history. A later failed attempt has its own failure time.
 		if handled.After(failed) {
-			since, after = handled, stuckAfter
-		}
-		if now.Sub(since) < after {
 			return stuckCase{}, false
 		}
+		since := failed
 		return stuckCase{cause: stuckFailed, since: since, minutes: int(now.Sub(failed).Minutes()),
 			key: stuckFailed + "@" + failed.UTC().Truncate(time.Microsecond).Format(time.RFC3339Nano) + "@" +
 				since.UTC().Truncate(time.Microsecond).Format(time.RFC3339Nano)}, true
@@ -206,10 +203,10 @@ func stuckOf(t Todo, agents []proto.Session, starting bool, progressAt, now time
 	}
 	working := false
 	for _, c := range agents {
-		if c.State == proto.StateNeedsYou || c.PendingInteractions > 0 || aliveBackgroundWork(c, now) {
+		if c.State == proto.StateNeedsYou || c.PendingInteractions > 0 || taskprojection.AliveBackgroundWork(c, now) {
 			return stuckCase{}, false // waits for an answer (needs_you), or has live background work
 		}
-		clock = stuckLater(clock, stalledSessionMoved(c))
+		clock = stuckLater(clock, taskprojection.LastSessionProgress(c))
 		working = working || c.State == proto.StateWorking
 	}
 	if now.Sub(clock) < stuckAfter {
@@ -267,7 +264,7 @@ func (s *Service) stuckStartQueued(ctx context.Context, t Todo) bool {
 	if len(t.Agents) > 0 {
 		return s.taskStartOnWay(t.ID)
 	}
-	_, waiting := s.stuckStart(ctx, t, s.planExecutionHistory)
+	_, waiting := s.stuckStart(ctx, t, nil)
 	return waiting
 }
 
@@ -314,12 +311,18 @@ func (s *Service) stuckParentWaiting(t Todo, dispatchedAt time.Time) bool {
 		})
 }
 
-// stuckWatch is one pass of the stuck watch (see above) at now, with the machines' lists read in this pass. It
+type stuckWatchReads struct {
+	lists   machineSessions
+	history func(context.Context) ([]*TaskPlan, error)
+}
+
+// stuckWatch is one pass of the stuck watch (see above) at now, with the reads shared by the supervision tick. It
 // returns the signals it raised.
-func (s *Service) stuckWatch(ctx context.Context, now time.Time, lists machineSessions) []superviseSignal {
-	if lists == nil {
-		lists = machineSessions{}
+func (s *Service) stuckWatch(ctx context.Context, now time.Time, reads *stuckWatchReads) []superviseSignal {
+	if reads == nil {
+		reads = &stuckWatchReads{lists: machineSessions{}, history: s.planHistoryOnce()}
 	}
+	lists := reads.lists
 	cfg, loc := s.settings(ctx), s.location(ctx)
 	tasks := s.todosWhere(ctx, "*", func(t *Todo) bool {
 		return t.Supervision != nil && (t.DoneAt == nil || t.failedStart())
@@ -332,7 +335,6 @@ func (s *Service) stuckWatch(ctx context.Context, now time.Time, lists machineSe
 	var cases []found
 	open := map[string]bool{}
 	unread := map[string]bool{} // its machines could not be asked: its stretch, if any, is kept as it is
-	history := s.planHistoryOnce()
 	for _, t := range tasks {
 		open[t.ID] = true
 		var agents []proto.Session
@@ -354,7 +356,7 @@ func (s *Service) stuckWatch(ctx context.Context, now time.Time, lists machineSe
 			}
 			agents = s.taskAgentsIn(ctx, t, lists)
 			if len(t.Agents) == 0 {
-				dispatchedAt, starting = s.stuckStart(ctx, t, history)
+				dispatchedAt, starting = s.stuckStart(ctx, t, reads.history)
 			} else {
 				starting = s.stuckStartQueued(ctx, t)
 			}
@@ -437,15 +439,54 @@ func (s *Service) stuckWatch(ctx context.Context, now time.Time, lists machineSe
 	return out
 }
 
+// noteFailedStartWake shares the immediate failed event with the watch's escalation backstop.
+func (s *Service) noteFailedStartWake(ctx context.Context, t Todo, now time.Time) bool {
+	c, ok := stuckOf(t, nil, false, time.Time{}, now)
+	if !ok || c.cause != stuckFailed {
+		return true
+	}
+	sup := s.effectiveSupervisor(ctx, s.settings(ctx), t)
+	detail := stuckDetail(t, c, s.startAutoRetriesOf(ctx, t.ID))
+	fresh := true
+	s.updateStuckLedger(ctx, func(doc *stuckLedger) bool {
+		if inc := doc.Incidents[t.ID]; inc != nil && inc.Key == c.key {
+			fresh = false
+			return false
+		}
+		if doc.Incidents == nil {
+			doc.Incidents = map[string]*stuckIncident{}
+		}
+		doc.Incidents[t.ID] = &stuckIncident{Key: c.key, Cause: c.cause, Supervisor: sup, Detail: detail, WokeAt: now.UTC()}
+		return true
+	})
+	return fresh
+}
+
 // stuckSignalHolds: stuck signal g still names the to-do's current stretch, and for an escalation, one its supervisor
 // has not taken up since.
 func (s *Service) stuckSignalHolds(ctx context.Context, g superviseSignal) bool {
+	t, ok := s.todoNow(g.Todo)
+	if !ok || t.Supervision == nil || t.Cancelled() {
+		return false
+	}
+	if t.DoneAt != nil && !t.failedStart() || t.Supervision.Waits != nil || s.stuckStartQueued(ctx, t) {
+		return false
+	}
 	holds := false
 	var cause string
 	var wokeAt time.Time
 	s.readStuckLedger(ctx, func(doc *stuckLedger) {
 		inc := doc.Incidents[g.Todo]
-		if inc == nil {
+		if inc == nil || !inc.HandledAt.IsZero() || stuckHandledAt(t.Supervision).After(inc.WokeAt) ||
+			t.ReopenedAt != nil && t.ReopenedAt.After(inc.WokeAt) {
+			return
+		}
+		for _, a := range activeTodoAgents(t) {
+			if a.LinkedAt.After(inc.WokeAt) {
+				return
+			}
+		}
+		if inc.Cause == stuckFailed && (!t.failedStart() || t.DoneAt.After(inc.WokeAt)) {
 			return
 		}
 		switch g.Kind {
@@ -460,14 +501,14 @@ func (s *Service) stuckSignalHolds(ctx context.Context, g superviseSignal) bool 
 		return holds
 	}
 	// A signal restored from the outbox can reach delivery before the first watch pass prunes the old incident.
-	t, ok := s.todoNow(g.Todo)
+	t, ok = s.todoNow(g.Todo)
 	if !ok || t.DoneAt != nil || t.Cancelled() {
 		return false
 	}
 	if len(t.Agents) != 0 {
 		return cause == stuckOverdue && !s.stuckStartQueued(ctx, t)
 	}
-	at, waiting := s.stuckStart(ctx, t, s.planExecutionHistory)
+	at, waiting := s.stuckStart(ctx, t, nil)
 	if cause == stuckOverdue {
 		return !waiting && !s.stuckParentWaiting(t, at)
 	}

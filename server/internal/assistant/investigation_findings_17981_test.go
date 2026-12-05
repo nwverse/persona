@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_supervise
+
 package assistant
 
 import (
@@ -622,12 +624,6 @@ func TestIssue17981FindingsRequireExplicitOptIn(t *testing.T) {
 	if got := todoNow(s, todo.ID).Supervision.Investigation; got != nil {
 		t.Fatalf("rejected findings polluted the task: %+v", got)
 	}
-}
-
-func reviewAs(s *Service, self, todo string, fields map[string]any) (string, error) {
-	fields["todo_id"] = todo
-	raw, _ := json.Marshal(fields)
-	return s.runTool(context.Background(), "server", self, "task_review", raw)
 }
 
 func TestIssue17981SplitAndCrossDirectionFollowUps(t *testing.T) {

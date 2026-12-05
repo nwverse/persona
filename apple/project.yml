@@ -25,6 +25,8 @@ include:
     enable: ${PERSONA_HOMEKIT}
   - path: meta-wearables.yml
     enable: ${PERSONA_META_WEARABLES}
+  - path: meta-wearables-applinks.yml
+    enable: ${PERSONA_META_UNIVERSAL_LINK}
   # "Call Persona using Persona" through SiriKit (docs/apple/siri.md「Calling Persona」): the Intents extension,
   # Siri entitlement and PersonaSiriCalls flag, merged in only when config.json app.siri_calls is true
   # (PERSONA_SIRI_CALLS=YES, set by env). NSSiriUsageDescription stays in targets.Persona.info.properties below.
@@ -78,6 +80,22 @@ packages:
   # module list (Persona/App/Modules.swift). Nothing in Shared/ imports it, so the watch, widgets and extensions never link it.
   PersonaModuleAPI:
     path: Packages/PersonaModuleAPI
+  # Bidirectional sidebar navigation sync and Cron schedule validation (#23392, #18026): the iOS app and its tests only.
+  # Vision compiles the same sources and skips it with `#if os(iOS) && canImport(PersonaNavigationSchedules)`.
+  PersonaNavigationSchedules:
+    path: Packages/PersonaNavigationSchedules
+  # Unified assistant integrations projection and editor store (#23381, docs/apple/integrations.md): the iOS app and its
+  # tests only. Vision compiles the same Settings sources and guards it with `#if os(iOS) && canImport`.
+  PersonaIntegrations:
+    path: Packages/PersonaIntegrations
+  # Running terminal Agent switch between Claude Code and Codex (#23393, Refs #5302): the iOS app and its tests.
+  # Vision compiles the same Persona sources and guards usage with `#if canImport(PersonaAgentSwitch)`.
+  PersonaAgentSwitch:
+    path: Packages/PersonaAgentSwitch
+  # Headless Core Tasks and Personal To-dos data/store layer (#23388, Refs #19908): the iOS app and its tests only.
+  # Nothing in Shared/ imports it, so watch, widgets, Vision and extensions never link it.
+  TasksKernel:
+    path: Packages/TasksKernel
   # The composer's glow while a reply is generating (Settings › Appearance › Glow While Replying, `ComposerGlow`): the iOS
   # app only. Vision compiles the same sources and skips it with `#if os(iOS) && canImport`.
   MarqueeGlow:
@@ -133,6 +151,13 @@ targets:
       - package: PersonaScreenKit
       - package: PersonaInputKit
       - package: PersonaModuleAPI
+      - package: PersonaNavigationSchedules
+      - package: PersonaIntegrations
+      - package: PersonaAgentSwitch
+      - package: TasksKernel
+        product: TasksKernel
+      - package: TasksKernel
+        product: PersonalTodos
     # app-entitlements.yml or a later opt-in include selects the file. XcodeGen writes these properties there and derives
     # CODE_SIGN_ENTITLEMENTS from the same path.
     entitlements:
@@ -726,6 +751,13 @@ targets:
     dependencies:
       - package: PersonaWire
       - package: PersonaModuleAPI
+      - package: PersonaNavigationSchedules
+      - package: PersonaIntegrations
+      - package: PersonaAgentSwitch
+      - package: TasksKernel
+        product: TasksKernel
+      - package: TasksKernel
+        product: PersonalTodos
       - target: Persona
       # The test bundle directly imports LiveCommunicationKit too; keep its symbols weak on a Mac.
       - sdk: LiveCommunicationKit.framework

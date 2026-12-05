@@ -9,6 +9,7 @@
 
 import { isObject, openTarget } from "./assistant-card-actions";
 import { KNOWN_ITEMS } from "./extension-ui";
+import { isForbiddenProtoKey, SET_ACTION_KEYS_MOST, validateDataModel, validateExprNode } from "./view-expr";
 
 export { cardReply, openTarget, type CardReply, type OpenTarget } from "./assistant-card-actions";
 
@@ -108,6 +109,30 @@ export function cardFallback(raw: unknown): string {
   return raw.fallback.trim().slice(0, TEXT_MOST);
 }
 
+/** A card's readable text while it cannot be drawn, including the title of a legacy card. */
+export function assistantCardSummary(language: string, code: string): string {
+  try {
+    const raw: unknown = JSON.parse(code);
+    const title = language === "persona-card" && isObject(raw) && typeof raw.title === "string" ? raw.title.trim() : "";
+    return title || cardFallback(raw);
+  } catch {
+    return "";
+  }
+}
+
+/** Replace card fences with their readable text. Keep the surrounding lines intact. */
+export function assistantCardText(markdown: string): string {
+  if (!/persona-(?:view|card)/i.test(markdown)) return markdown;
+  let out = "";
+  let at = 0;
+  for (const block of assistantBlocks(markdown)) {
+    const lineEnd = /(?:\r\n|\r|\n)$/.exec(markdown.slice(block.start, block.end))?.[0] ?? "";
+    out += markdown.slice(at, block.start) + assistantCardSummary(block.language, block.raw) + lineEnd;
+    at = block.end;
+  }
+  return out + markdown.slice(at);
+}
+
 /** The JSON a card is, read and held to the hub's rules, or why it is not one (it then shows its fallback). */
 export function checkCard(code: string): { raw: Record<string, unknown> } | { problem: string; fallback: string } {
   if (new TextEncoder().encode(code).length > CARD_MOST) return { problem: "too_large", fallback: "" };
@@ -126,6 +151,10 @@ export function checkCard(code: string): { raw: Record<string, unknown> } | { pr
   }
   const view = raw as Record<string, unknown>;
   if (!Array.isArray(view.sections)) return { problem: "sections", fallback };
+  if (view.model !== undefined) {
+    const modelCheck = validateDataModel(view.model);
+    if (!modelCheck.ok) return { problem: "model", fallback };
+  }
   const pages = isObject(view.pages) ? view.pages : {};
   if (Object.keys(pages).length > PAGES_MOST) return { problem: "pages", fallback };
   const ids = new Set<string>();
@@ -165,12 +194,28 @@ export function cardKnown(raw: Record<string, unknown>): boolean {
   });
 }
 
-/** checkAssistantAction: exactly one of reply, open, push (a root page) or pop; submit only with reply. */
+/** checkAssistantAction: exactly one of reply, open, push (a root page), pop, or set (UI v14); submit only with reply; set cannot carry confirm or submit. */
 function actionProblem(a: Record<string, unknown>, pages: Record<string, unknown>): string {
   const push = isObject(a.push) ? a.push : undefined;
-  const kinds = [typeof a.reply === "string" && a.reply !== "", typeof a.open === "string" && a.open !== "", !!push, a.pop === true].filter(Boolean).length;
+  const setTarget = isObject(a.set) ? a.set : undefined;
+  const kinds = [
+    typeof a.reply === "string" && a.reply !== "",
+    typeof a.open === "string" && a.open !== "",
+    !!push,
+    a.pop === true,
+    !!setTarget,
+  ].filter(Boolean).length;
   if (kinds !== 1) return "action_kind";
   if (a.submit === true && !a.reply) return "action_submit";
+  if (setTarget) {
+    if (a.confirm !== undefined && a.confirm !== "") return "action_set_confirm";
+    const entries = Object.entries(setTarget);
+    if (entries.length < 1 || entries.length > SET_ACTION_KEYS_MOST) return "action_set";
+    for (const [k, v] of entries) {
+      if (!k || isForbiddenProtoKey(k)) return "action_set";
+      if (!validateExprNode(v).ok) return "action_set";
+    }
+  }
   if (typeof a.reply === "string" && a.reply && !a.reply.trim()) return "action_reply";
   if (typeof a.open === "string" && a.open && openProblem(a.open)) return "action_open";
   if (push && (typeof push.page !== "string" || !push.page || push.ui || push.state || !(push.page in pages))) return "action_push";

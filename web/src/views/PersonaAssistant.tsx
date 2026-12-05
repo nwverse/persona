@@ -5,20 +5,24 @@ import { api, errorText } from "../lib/api";
 // message on `/` starts it.
 import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { MentionSource } from "./chat/ComposerPanel";
-import { startConversation } from "../lib/assistant-start";
+import { startConversation, type StartRetry } from "../lib/assistant-start";
 import { feedCacheScope, mainConversationMachine, readFeedCache } from "../lib/feed-cache";
+import { openFirstScreenGate, startFirstScreenItemsCap } from "../lib/first-screen-gate";
 import { startOfDay } from "../lib/feed";
 import { uuid } from "../lib/format";
 import { codedFailure, helpTopic, passesBySelf, refreshReadiness, type CodedFailure } from "../lib/readiness";
-import { conversationPage } from "../lib/conversation-page";
+import { conversationPage, spacePage } from "../lib/conversation-page";
+import { healthModuleOff, healthReadOnly } from "../lib/health-archive";
 import { navigate } from "../lib/router";
 import { hubHas, refreshAssistant, useStore } from "../lib/store";
 import { effectiveLauncher, NEW_CONVERSATION, pickedExecutionRoute, pickedEffort, pickedLauncher, pickedModel, pickedServiceTier, pickedStartMachine, pickEffort, pickLauncher, pickServiceTier, pickStartMachine, usePickedLauncher, usePickedStartMachine } from "../lib/assistant-chat";
 import { ASSISTANT_START_SERVICE_TIER_FEATURE } from "../lib/assistant-models";
 import { adoptedConversation, noteSent, outboxMessage } from "../lib/outbox";
 import { CLEAR_MAIN_FEATURE, isClearCommand, mainCommands, useMainCleared } from "../lib/main-clear";
-import { Button, cx, EASE, IconButton, Loading } from "../ui/atoms";
+import { cx, EASE, IconButton, Loading } from "../ui/atoms";
 import { Icon } from "../ui/icons";
+import { warmMarkdown } from "../ui/MarkdownOnDemand";
+import { whenIdle } from "../ui/stream/idle";
 import { ChatView, Header } from "./chat/ChatView";
 import { MainRotationNotice } from "./assistant/MainRotationNotice";
 import { MainRuntimeSlot } from "./assistant/MainRuntimeSlot";
@@ -38,6 +42,7 @@ import type { AssistantInfo, Session } from "../lib/types";
 
 /** Every computer's tokens a day under the things to ask (#9506): a lazy chunk, not on the first screen. */
 const TokenCalendar = lazy(() => import("./assistant/TokenCalendar"));
+const LoadFailed = lazy(() => import("./assistant/AssistantLoadFailed"));
 
 /** The example questions of a hub without readiness (its `suggestions` replace them, docs/assistant/onboarding.md 4.7). */
 const SUGGESTIONS = [t("personaassistant.suggestion_meetings"), t("personaassistant.suggestion_agents"), t("personaassistant.suggestion_lark"), t("personaassistant.suggestion_projects")];
@@ -149,6 +154,24 @@ export function PersonaAssistant({ sid, fresh, routed, at, onToggleSidebar }: { 
   useEffect(() => {
     if (sid && !fresh && !assistant && !assistantError) void refreshAssistant({ coalesce: true }).catch(() => {});
   }, [sid, fresh, assistant, assistantError, manager]);
+  // A stored Health conversation whose module is off is the read-only archive, not this writer chat: a `/persona/<id>`
+  // link (a starred message's `?at=` one included) moves there once the session list says it is Health's, target kept.
+  // With the module on the selector does no scanning. Off, summary rows count too (a paged hub lists a conversation
+  // only there), and before the first list arrives a cold start waits instead of mounting the writer chat.
+  const healthArchive = useStore((s) => {
+    if (!sid || fresh || !healthModuleOff()) return "";
+    let row: Session | undefined;
+    for (const list of Object.values(s.sessions)) {
+      row = list.find((x) => x.session_id === sid);
+      if (row) break;
+    }
+    row ??= s.sessionSummaries.find((x) => x.session_id === sid) ?? s.assistant?.conversations.find((x) => x.session_id === sid);
+    if (row?.assistant && row.space && healthReadOnly(row.space)) return row.space;
+    return !row && !s.loaded && healthModuleOff(true) ? "wait" : "";
+  });
+  useEffect(() => {
+    if (healthArchive && healthArchive !== "wait" && sid) navigate(spacePage(healthArchive, sid, at), true);
+  }, [healthArchive, sid, at]);
   const cached = useMemo(() => {
     if (sid || fresh || assistant) return null;
     const page = readFeedCache(scope);
@@ -160,8 +183,19 @@ export function PersonaAssistant({ sid, fresh, routed, at, onToggleSidebar }: { 
   const cleared = useMainCleared(manager);
   const ownConvMachine = sid ? assistant?.conversations.find((c) => c.session_id === sid)?.machine_id : undefined;
   const machine = home ? homeMachine || read.machine : ((sid && sid !== main ? (ownConvMachine || assistant?.machine_id) : mainConversationMachine(assistant)) ?? cached?.machineID);
-  if (fresh) return <Starter onToggleSidebar={onToggleSidebar} />;
   const id = sid ?? main;
+  const mainPage = !fresh && !sid;
+  const waitingForAssistant = !loaded && !assistant && !assistantError;
+  // Start the renderer while the hub is still resolving the main conversation and its first messages.
+  useEffect(() => {
+    if (import.meta.env.PROD && mainPage) return whenIdle(warmMarkdown);
+  }, [mainPage]);
+
+  useEffect(() => {
+    if (mainPage && !id && !waitingForAssistant) openFirstScreenGate();
+  }, [mainPage, id, waitingForAssistant]);
+  if (healthArchive) return <Centered><Loading /></Centered>;
+  if (fresh) return <Starter onToggleSidebar={onToggleSidebar} />;
   if (id) {
     if (home && !machine) {
       // another assistant's, its computer being read
@@ -187,6 +221,8 @@ export function PersonaAssistant({ sid, fresh, routed, at, onToggleSidebar }: { 
         onToggleSidebar={onToggleSidebar}
         topCenter={topCenter}
         mainCache={id === main && scope ? { scope, manager } : undefined}
+        onNewestItemsRequested={mainPage ? startFirstScreenItemsCap : undefined}
+        onFirstItemsRead={mainPage ? openFirstScreenGate : undefined}
         refreshError={id === main ? assistantError ?? undefined : undefined}
         onRefresh={id === main ? () => void refreshAssistant().catch(() => {}) : undefined}
         offline={offline?.composer}
@@ -194,38 +230,15 @@ export function PersonaAssistant({ sid, fresh, routed, at, onToggleSidebar }: { 
       />
     );
   }
-  if (!loaded && !assistant && !assistantError) return <Centered><Loading /></Centered>;
+  if (waitingForAssistant) return <Centered><Loading /></Centered>;
   if (!sid && assistantError && !assistant && !offline) {
     return <AssistantLoadFailed error={assistantError} onToggleSidebar={onToggleSidebar} />;
   }
   return <Starter main cleared={cleared} onToggleSidebar={onToggleSidebar} />;
 }
 
-function AssistantLoadFailed({ error, onToggleSidebar }: { error: string; onToggleSidebar: () => void }) {
-  const [retrying, setRetrying] = useState(false);
-  const retry = async () => {
-    setRetrying(true);
-    try {
-      await refreshAssistant();
-    } catch {
-      // Keep the failure displayed with the latest error
-    } finally {
-      setRetrying(false);
-    }
-  };
-  return (
-    <div className="flex h-full flex-col">
-      <header className="flex h-14 shrink-0 items-center gap-2 px-3 sm:px-4">
-        <ShellHeaderSlots page="assistant" onToggleSidebar={onToggleSidebar} end={<IconButton icon="info" label={t("personaassistant.profile")} onClick={() => navigate({ name: "profile" })} />} />
-      </header>
-      <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-3 px-5 text-center">
-        <p className="text-[13px] text-ink-2">{t("personaassistant.load_failed", { error })}</p>
-        <Button onClick={retry} busy={retrying} icon="retry">
-          {t("personaassistant.retry")}
-        </Button>
-      </div>
-    </div>
-  );
+function AssistantLoadFailed(props: { error: string; onToggleSidebar: () => void }) {
+  return <Suspense fallback={<Centered><Loading /></Centered>}><LoadFailed {...props} /></Suspense>;
 }
 
 function Centered({ children }: { children: React.ReactNode }) {
@@ -254,6 +267,7 @@ function Starter({ main, cleared, onToggleSidebar }: { main?: boolean; cleared?:
   const mainTitle = useAssistantTitle();
   // the first message while its start is on its way (#1697): the page is the conversation's already, the message at its
   // top and "Preparing" under it, the box at the bottom, so nothing moves when the conversation itself takes over
+  const startRetry = useRef<StartRetry["current"]>(null);
   const [sending, setSending] = useState<{ out: Outgoing; launcher: string; at: number } | null>(null);
   const slow = useSlowStart(Boolean(sending));
   // the conversation's layout (its header, the box docked at the bottom): while the first message's start is on its
@@ -318,7 +332,7 @@ function Starter({ main, cleared, onToggleSidebar }: { main?: boolean; cleared?:
     const opId = uuid();
     for (let attempt = 0; ; attempt++) {
       try {
-        const r = await startConversation(body, headers, opId);
+        const r = await startConversation(body, headers, opId, startRetry);
         // its own requests (feed, stop…) go to the manager it started with, whatever the page shows later
         noteConversation(r.session.session_id, chosen);
         starting.add(r.session.session_id);

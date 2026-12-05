@@ -115,7 +115,9 @@ nonisolated struct CodingAgentIdentity: Equatable, Sendable {
         case Theme.Brand.trae:
             let lowered = rawName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             return lowered == "trae" ? "TRAE" : Session.traeCLIName
-        case Theme.Brand.agy: return "Antigravity CLI"
+        case Theme.Brand.agy:
+            let key = rawName.lowercased().filter { !$0.isWhitespace && !".-_".contains($0) }
+            return key == "antigravitydesktop" ? "Antigravity Desktop" : "Antigravity CLI"
         case Theme.Brand.cursor: return "Cursor"
         case Theme.Brand.gemini: return "Gemini CLI"
         case Theme.Brand.grok: return "Grok"

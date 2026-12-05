@@ -105,6 +105,8 @@ data class ItemsEvent(
     @SerialName("has_more") val hasMore: Boolean? = null,
     @SerialName("more_after") val moreAfter: Boolean = false,
     @SerialName("tail_branches") val tailBranches: List<TailBranch>? = null,
+    /** True when the hub pushed a degraded fallback snapshot rather than an authoritative page. */
+    val fallback: Boolean = false,
 ) : ServerEvent
 
 @KeepGeneratedSerializer
@@ -188,6 +190,7 @@ data class InteractionResolvedEvent(
     @SerialName("answers") val answersJson: JsonElement? = null,
     /** The occurrence that ended; absent from an older hub, whose ID-only behavior stays unchanged. */
     @WireTime @SerialName("created_at") val createdAt: String? = null,
+    @SerialName("answer_delivery") val answerDelivery: String? = null,
 ) : ServerEvent {
     val byAssistant: Boolean get() = answeredBy == DelegatedAnswer.ASSISTANT
     val answers: Map<String, String> get() = textValues(answersJson)
@@ -244,6 +247,7 @@ data class NotifyEvent(
     val quiet: Boolean = false,
     /** An extension's page and declared notification buttons; absent on older hubs and ordinary alerts. */
     @SerialName("extension_notification") val extensionNotification: ExtensionNotification? = null,
+    @SerialName("delivery_id") val deliveryId: String? = null,
 ) : ServerEvent
 
 /**
@@ -339,6 +343,20 @@ data class NavigationEvent(
     val overview: JsonElement? = null,
 ) : ServerEvent
 
+/** Broadcast when the default manager updates the Workspace Board (`server/internal/assistant/workspace_board.go`). */
+@Serializable
+data class WorkspaceBoardEvent(
+    val revision: Long? = null,
+    val manager: String? = null,
+) : ServerEvent
+
+/** Broadcast when the Workspace Board enabled switch changes (`server/internal/assistant/workspace_board_settings.go`). */
+@Serializable
+data class WorkspaceBoardSettingsEvent(
+    val enabled: Boolean? = null,
+    val manager: String? = null,
+) : ServerEvent
+
 /**
  * Whose an extension push is (`extension_ui`, `extension_operation`, `extension_auth`): the hub puts a top-level
  * `manager` on every manager's but the assistant's it starts, so none is the assistant's (docs/assistant/managers.md,
@@ -366,6 +384,16 @@ data class CountsEvent(
 data object UnknownEvent : ServerEvent
 
 /** A malformed optional `pages` payload is ignored instead of wiping the arrangement or dropping the event. */
+private fun decodeWorkspaceBoardEvent(obj: JsonObject): WorkspaceBoardEvent = WorkspaceBoardEvent(
+    revision = (obj["revision"] as? JsonPrimitive)?.takeUnless { it.isString }?.longOrNull,
+    manager = (obj["manager"] as? JsonPrimitive)?.takeIf { it.isString && it.content.isNotBlank() }?.content,
+)
+
+private fun decodeWorkspaceBoardSettingsEvent(obj: JsonObject): WorkspaceBoardSettingsEvent = WorkspaceBoardSettingsEvent(
+    enabled = (obj["enabled"] as? JsonPrimitive)?.takeUnless { it.isString }?.booleanOrNull,
+    manager = (obj["manager"] as? JsonPrimitive)?.takeIf { it.isString && it.content.isNotBlank() }?.content,
+)
+
 private fun decodeNavigationEvent(obj: JsonObject): NavigationEvent = NavigationEvent(
     start = (obj["start"] as? JsonPrimitive)?.takeIf { it.isString }?.content,
     pages = decodeSidebarPrefsOrNull(obj["pages"]),
@@ -455,11 +483,16 @@ object ServerEventSerializer : KSerializer<ServerEvent> {
             "directions" -> DirectionsEvent
             "assistant_pages" -> AssistantPagesEvent
             "navigation" -> decodeNavigationEvent(obj)
+            "workspace_board" -> decodeWorkspaceBoardEvent(obj)
+            "workspace_board_settings" -> decodeWorkspaceBoardSettingsEvent(obj)
             "task_plan" -> input.json.decodeFromJsonElement<TaskPlanEvent>(obj)
             "assistant_view" -> input.json.decodeFromJsonElement<AssistantViewEvent>(obj)
             "assistant_view_action" -> input.json.decodeFromJsonElement<AssistantViewActionEvent>(obj)
             "assistant_view_block" -> input.json.decodeFromJsonElement<AssistantViewBlockEvent>(obj).also {
                 require(it.conversation.isNotEmpty() && it.key.isNotEmpty()) { "A block names its conversation and key" }
+            }
+            "assistant_surface_stream" -> input.json.decodeFromJsonElement<AssistantSurfaceStreamEvent>(obj).also {
+                require(it.conversation.isNotEmpty() && it.surfaceId.isNotEmpty()) { "A surface stream names its conversation and surface_id" }
             }
             "personas" -> input.json.decodeFromJsonElement<PersonasEvent>(obj)
             "look" -> input.json.decodeFromJsonElement<LookEvent>(obj).let {
@@ -521,12 +554,15 @@ object ServerEventSerializer : KSerializer<ServerEvent> {
             is StarredMessagesEvent -> "assistant_starred" to output.json.encodeToJsonElement(value)
             is ConversationTopicsEvent -> "conversation_topics" to output.json.encodeToJsonElement(value)
             is NavigationEvent -> "navigation" to output.json.encodeToJsonElement(value)
+            is WorkspaceBoardEvent -> "workspace_board" to output.json.encodeToJsonElement(value)
+            is WorkspaceBoardSettingsEvent -> "workspace_board_settings" to output.json.encodeToJsonElement(value)
             DirectionsEvent -> "directions" to JsonObject(emptyMap())
             AssistantPagesEvent -> "assistant_pages" to JsonObject(emptyMap())
             is TaskPlanEvent -> "task_plan" to output.json.encodeToJsonElement(value)
             is AssistantViewEvent -> "assistant_view" to output.json.encodeToJsonElement(value)
             is AssistantViewActionEvent -> "assistant_view_action" to output.json.encodeToJsonElement(value)
             is AssistantViewBlockEvent -> "assistant_view_block" to output.json.encodeToJsonElement(value)
+            is AssistantSurfaceStreamEvent -> "assistant_surface_stream" to output.json.encodeToJsonElement(value)
             is PersonasEvent -> "personas" to output.json.encodeToJsonElement(value)
             is LookEvent -> "look" to output.json.encodeToJsonElement(value)
             is DesktopsEvent -> "desktops" to output.json.encodeToJsonElement(value)

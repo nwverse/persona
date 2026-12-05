@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_supervise
+
 package assistant
 
 import (
@@ -10,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/taskworkspace"
 )
 
 // autoRetryTask plans one supervised task whose start fails with startErr until fail starts have been tried, and
@@ -44,6 +47,9 @@ func autoRetryTask(t *testing.T, s *Service, f *fakeHub, startErr error, fail in
 	}
 	var found Todo
 	waitFor(t, "the task's start to settle", func() bool {
+		if s.taskStarting.Load() != 0 {
+			return false
+		}
 		for _, todo := range s.todosOf(context.Background(), "conv1") {
 			if known[todo.ID] {
 				continue
@@ -64,12 +70,6 @@ func autoRetryTask(t *testing.T, s *Service, f *fakeHub, startErr error, fail in
 	return found
 }
 
-func startCount(f *fakeHub) int {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return len(f.starts)
-}
-
 func stuckSignals(list []superviseSignal, kind string) []superviseSignal {
 	var out []superviseSignal
 	for _, g := range list {
@@ -78,17 +78,6 @@ func stuckSignals(list []superviseSignal, kind string) []superviseSignal {
 		}
 	}
 	return out
-}
-
-// assignSupervisor makes conversation to the task's explicitly assigned supervisor, apart from the main one.
-func assignSupervisor(t *testing.T, s *Service, id, to string) {
-	t.Helper()
-	if _, _, err := s.updateSupervision(context.Background(), id, func(v *Supervision) bool {
-		v.Supervisor, v.SupervisorSource = to, "explicit"
-		return true
-	}); err != nil {
-		t.Fatal(err)
-	}
 }
 
 func TestAutoRetryableStartSortsPassingFromDefinite(t *testing.T) {
@@ -111,6 +100,11 @@ func TestAutoRetryableStartSortsPassingFromDefinite(t *testing.T) {
 		{errors.New("Failed to authenticate"), false},
 		{errors.New("synthetic start failure"), false},
 		{&rpc.Error{Code: "bad_request", Message: "session.start: missing cwd"}, false},
+		{taskworkspace.Failure("operation_unknown", "start", "op1", "", "/ws"), false},
+		{taskworkspace.FailureReason("operation_unknown", "start", "op1", "", "/ws", errors.New(proto.CodeAgentStartStalled+": Codex exited\nCould not stop pane: context deadline exceeded")), false},
+		{taskworkspace.FailureReason("operation_unknown", "start", "op1", "", "/ws", errors.New("Codex exited during startup")), false},
+		{taskworkspace.FailureReason("operation_unknown", "start", "op1", "", "/ws", errors.New("context deadline exceeded")), true},
+		{taskworkspace.Failure("engine_start_failed", "start", "op1", "", "/ws"), false},
 		{nil, false},
 	} {
 		if got := autoRetryableStart(tc.err); got != tc.want {
@@ -157,16 +151,22 @@ func TestPassingStartFailureExhaustsRetriesThenWakesTheSupervisor(t *testing.T) 
 	if r := s.startAutoRetriesOf(context.Background(), todo.ID); r == nil || r.Count != 3 {
 		t.Fatalf("recorded retries = %+v", r)
 	}
-	assignSupervisor(t, s, todo.ID, "conv_lead")
-	woke := stuckSignals(s.stuckWatch(context.Background(), time.Now(), nil), sigStuck)
-	if len(woke) != 1 || woke[0].Todo != todo.ID || !strings.Contains(woke[0].Detail, "retried the start automatically 3 time(s)") {
-		t.Fatalf("wake = %+v", woke)
+	// The failed event records its wake off the start's goroutine; the watch shares it once it is in the ledger
+	// (noteFailedStartWake). Wait for it, or the watch can be first and take the one wake itself.
+	var detail string
+	waitFor(t, "the failed start's wake in the stuck ledger", func() bool {
+		s.readStuckLedger(context.Background(), func(doc *stuckLedger) {
+			if inc := doc.Incidents[todo.ID]; inc != nil {
+				detail = inc.Detail
+			}
+		})
+		return detail != ""
+	})
+	if woke := s.stuckWatch(context.Background(), time.Now(), nil); len(woke) != 0 {
+		t.Fatalf("failure already notified, duplicate watch wake = %+v", woke)
 	}
-	if to := s.digestTo(context.Background(), s.settings(context.Background()), woke[0]); to != "conv_lead" {
-		t.Fatalf("the wake goes to %q, want the task's supervisor", to)
-	}
-	if e, ok := s.digestEntry(context.Background(), woke[0], ""); !ok || e.Kind != sigStuck {
-		t.Fatalf("digest entry = %+v, %v; a failed start's stuck wake must be told although it is stored done", e, ok)
+	if !strings.Contains(detail, "retried the start automatically 3 time(s)") {
+		t.Fatalf("missing retry history: %s", detail)
 	}
 }
 
@@ -181,9 +181,9 @@ func TestDefiniteStartFailureWakesTheSupervisorThenEscalatesToMain(t *testing.T)
 	assignSupervisor(t, s, todo.ID, "conv_lead")
 	ctx := context.Background()
 	now := time.Now()
-	woke := s.stuckWatch(ctx, now, nil)
-	if len(woke) != 1 || woke[0].Kind != sigStuck || !strings.Contains(woke[0].Detail, "did not retry") {
-		t.Fatalf("first pass = %+v", woke)
+	s.updateStuckLedger(ctx, func(doc *stuckLedger) bool { doc.Incidents[todo.ID].Supervisor = "conv_lead"; return true })
+	if woke := s.stuckWatch(ctx, now, nil); len(woke) != 0 {
+		t.Fatalf("failed event already woke the supervisor: %+v", woke)
 	}
 	if got := s.stuckWatch(ctx, now.Add(time.Minute), nil); len(got) != 0 {
 		t.Fatalf("the same stretch woke again: %+v", got)
@@ -217,8 +217,8 @@ func TestStuckWakeHandledInTimeIsNotEscalated(t *testing.T) {
 	todo := autoRetryTask(t, s, f, errors.New("session.start: directory /code/none does not exist"), 99)
 	ctx := context.Background()
 	now := time.Now()
-	if got := s.stuckWatch(ctx, now, nil); len(got) != 1 {
-		t.Fatalf("first pass = %+v", got)
+	if got := s.stuckWatch(ctx, now, nil); len(got) != 0 {
+		t.Fatalf("duplicate first pass = %+v", got)
 	}
 	acted := now.Add(10 * time.Minute)
 	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool { v.FollowedUpAt = &acted; return true }); err != nil {
@@ -227,16 +227,11 @@ func TestStuckWakeHandledInTimeIsNotEscalated(t *testing.T) {
 	if got := s.stuckWatch(ctx, now.Add(stuckEscalateAfter+time.Minute), nil); len(got) != 0 {
 		t.Fatalf("a handled wake was escalated or repeated: %+v", got)
 	}
-	// Still not started an hour after its supervisor's action: it is woken again, as a new stretch.
+	// Handling the failed attempt retires it even if no replacement has started yet.
 	again := stuckSignals(s.stuckWatch(ctx, acted.Add(stuckAfter+time.Minute), nil), sigStuck)
-	if len(again) != 1 {
-		t.Fatalf("no new wake for a failed start still not taken up: %+v", again)
+	if len(again) != 0 {
+		t.Fatalf("handled failure woke again: %+v", again)
 	}
-}
-
-func stuckLedgerTask(now time.Time) Todo {
-	return Todo{ID: "todo_sample", Title: "sample", CreatedAt: now.Add(-3 * time.Hour),
-		Supervision: &Supervision{Supervisor: "conv1", UpdatedAt: now.Add(-3 * time.Hour)}}
 }
 
 func TestStuckOfOpenTasks(t *testing.T) {
@@ -359,5 +354,91 @@ func TestStuckWatchWakesForASilentOpenTaskThenEscalates(t *testing.T) {
 		if g.Todo == parked.ID {
 			t.Fatalf("a task parked until a time still to come was told stuck: %+v", g)
 		}
+	}
+}
+
+func TestFailedStartSharesOneInitialWakeWithWatch(t *testing.T) {
+	s, f, _ := failedStartReviewService(t, false)
+	todo := autoRetryTask(t, s, f, errors.New("session.start: directory /code/none does not exist"), 99)
+	now := time.Now()
+	if got := s.stuckWatch(t.Context(), now, nil); len(got) != 0 {
+		t.Fatalf("failed event was followed by another wake: %+v", got)
+	}
+	var incident *stuckIncident
+	s.readStuckLedger(t.Context(), func(doc *stuckLedger) { incident = doc.Incidents[todo.ID] })
+	if incident == nil || incident.Cause != stuckFailed {
+		t.Fatalf("missing escalation backstop: %+v", incident)
+	}
+	if got := s.stuckWatch(t.Context(), now.Add(stuckEscalateAfter+time.Minute), nil); len(got) != 1 || got[0].Kind != sigStuckEscalated {
+		t.Fatalf("unhandled failure lost escalation: %+v", got)
+	}
+}
+
+func TestQueuedStuckRechecksHandlingAndRestartBeforeWatch(t *testing.T) {
+	for _, action := range []string{"followup", "retry", "continues", "new failure"} {
+		t.Run(action, func(t *testing.T) {
+			s, _, _ := failedStartReviewService(t, false)
+			now := time.Now()
+			todo, err := s.createTodo(t.Context(), "Repair a task", "", "conv1", "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			assignSupervisor(t, s, todo.ID, "conv1")
+			old := now.Add(-time.Hour)
+			s.updateStuckLedger(t.Context(), func(doc *stuckLedger) bool {
+				doc.Incidents = map[string]*stuckIncident{todo.ID: {Key: "old", Cause: stuckFailed, WokeAt: old}}
+				return true
+			})
+			s.todos.mu.Lock()
+			task := s.todos.todos[todo.ID]
+			task.DoneAt, task.StartError = &old, "launch failed"
+			switch action {
+			case "followup":
+				task.Supervision.FollowedUpAt = &now
+			case "retry":
+				task.DoneAt, task.StartError, task.ReopenedAt = nil, "", &now
+			case "continues":
+				task.DoneAt, task.StartError = nil, ""
+				task.Agents = []TodoAgent{{MachineID: "box", SessionID: "replacement", LinkedAt: now}}
+			case "new failure":
+				task.DoneAt = &now
+			}
+			s.todos.mu.Unlock()
+			for _, kind := range []string{sigStuck, sigStuckEscalated} {
+				key := "old"
+				if kind == sigStuckEscalated {
+					key = "escalated@old"
+				}
+				if s.stuckSignalHolds(t.Context(), superviseSignal{Todo: todo.ID, Kind: kind, Key: key}) {
+					t.Fatalf("%s survived %s before watch reconciliation", kind, action)
+				}
+			}
+		})
+	}
+}
+
+func TestFailedStartRetryDiscardsQueuedFailureAndStuck(t *testing.T) {
+	s, f, _ := failedStartReviewService(t, false)
+	todo := autoRetryTask(t, s, f, errors.New("session.start: directory /code/none does not exist"), 99)
+	var key string
+	s.readStuckLedger(t.Context(), func(doc *stuckLedger) { key = doc.Incidents[todo.ID].Key })
+	failedAt := time.Now()
+	failure := superviseSignal{Todo: todo.ID, Kind: sigFailed, At: failedAt, Generation: failedAt}
+	if _, ok := s.digestEntry(t.Context(), failure, ""); !ok {
+		t.Fatal("current failure was hidden")
+	}
+	f.mu.Lock()
+	f.failStart = nil
+	f.onStart = nil
+	f.mu.Unlock()
+	if _, err := s.retryTask(t.Context(), todo.ID); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "replacement agent", func() bool { return len(todoNow(s, todo.ID).Agents) > 0 })
+	if _, ok := s.digestEntry(t.Context(), failure, ""); ok {
+		t.Fatal("old failure survived retry")
+	}
+	if s.stuckSignalHolds(t.Context(), superviseSignal{Todo: todo.ID, Kind: sigStuck, Key: key}) {
+		t.Fatal("old stuck survived retry")
 	}
 }

@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_approvals_asks
+
 package assistant
 
 import (
@@ -9,196 +11,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/ownercard"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-// assistantHome is where the node's sessions are the assistant's conversations.
-const assistantHome = "/home/u/.persona/assistant"
-
-// routeEnv is a manager with one task, "修登录崩溃", handed out by leader conversation lead1 (unless leaders is false: then
-// the main conversation conv1 supervises it and no leader is configured), its agents s1 and s2 on mac.
-type routeEnv struct {
-	*fleetTest
-	todo   Todo
-	agents []proto.Session // mac's sessions
-}
-
-func newRouteEnv(t *testing.T, st Store, leaders bool) *routeEnv {
-	t.Helper()
-	return newRouteEnvWith(t, st, leaders, nil)
-}
-
-// newRouteEnvWith is newRouteEnv with server's first session list (conv1, lead1) changed by server before anything
-// reads it: a background sessions pass can read the list, then act on it after the test has moved on (#18868).
-func newRouteEnvWith(t *testing.T, st Store, leaders bool, server func(convs []proto.Session)) *routeEnv {
-	t.Helper()
-	old := askHoldFor
-	t.Cleanup(func() { askHoldFor = old }) // after the fleet drains below (Cleanup is LIFO), never beside a late digest
-	var ft *fleetTest
-	if st == nil {
-		ft = newFleetTest(t)
-	} else {
-		ft = newFleetTestOn(t, st)
-	}
-	s, f := ft.s, ft.f
-	shortSupervise(t, s)
-	noDirectionsTimers(s)
-	askHoldFor = time.Hour // tests move cards up by hand (askTick)
-	ctx := context.Background()
-	f.hello.Assistant.MachineID = "server"
-	f.known["conv1"], f.known["lead1"] = true, true
-	ft.d.add("server", "Server")
-	convs := []proto.Session{{SessionID: "conv1", MachineID: "server", Cwd: assistantHome, Assistant: true, Status: proto.StatusIdle},
-		{SessionID: "lead1", MachineID: "server", Cwd: assistantHome, Assistant: true, Status: proto.StatusIdle}}
-	if server != nil {
-		server(convs)
-	}
-	ft.sessions("server", convs...)
-	f.setSessions("server", convs...)
-	agents := []proto.Session{
-		{SessionID: "worker-1", MachineID: "mac", Title: "修登录", Cwd: "/code/app", Status: proto.StatusBlocked, UpdatedAt: time.Now().UTC()},
-		{SessionID: "worker-2", MachineID: "mac", Title: "补测试", Cwd: "/code/app", Status: proto.StatusBlocked, UpdatedAt: time.Now().UTC()}}
-	ft.sessions("mac", agents...)
-	f.setSessions("mac", agents...)
-	supervisor := "conv1"
-	setSettings(t, s, func(v *Settings) {
-		v.Main, v.MachineID = "conv1", "server"
-		if leaders {
-			v.Leaders, supervisor = []string{"lead1"}, "lead1"
-		} else {
-			off := false
-			v.MainTasksQuiet = &off // its card is pushed, as any non-quiet task's
-		}
-	})
-	todo, err := s.createTodo(ctx, "修登录崩溃", "iPad 横屏时登录页崩溃", supervisor, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	s.superviseTodo(ctx, todo.ID, supervisor, []string{"PR 合并到 main"}, 30)
-	for _, a := range agents {
-		if err := s.linkTodoAgent(ctx, todo.ID, "mac", a.SessionID, a.Title, a.Cwd, "claude"); err != nil {
-			t.Fatal(err)
-		}
-	}
-	return &routeEnv{fleetTest: ft, todo: todoNow(s, todo.ID), agents: agents}
-}
-
-func askQuestion(id, session string) proto.Interaction {
-	return proto.Interaction{ID: id, MachineID: "mac", SessionID: session, Kind: proto.IxQuestion,
-		Questions: []proto.Question{{Question: "用哪个分支？", Options: []proto.QuestionOption{{Label: "main"}, {Label: "feat/x"}}}},
-		CreatedAt: time.Now().UTC(), ExpiresAt: time.Now().Add(time.Hour).UTC()}
-}
-
-func askPermission(id, session string) proto.Interaction {
-	return proto.Interaction{ID: id, MachineID: "mac", SessionID: session, Kind: proto.IxPermission, ToolName: "Bash",
-		ToolInput: []byte(`{"command":"git push origin feat/x"}`), CreatedAt: time.Now().UTC(), ExpiresAt: time.Now().Add(time.Hour).UTC()}
-}
-
-// raise asks ix as a hook would; the channel has its answer once it has one.
-func (e *routeEnv) raise(ix proto.Interaction) <-chan proto.Resolution {
-	out := make(chan proto.Resolution, 1)
-	go func() {
-		res, _ := e.s.waitInteraction(context.Background(), ix)
-		out <- res
-	}()
-	e.waitPendingID(ix.ID)
-	return out
-}
-
-func (e *routeEnv) waitPendingID(id string) {
-	e.t.Helper()
-	waitFor(e.t, "card "+id, func() bool { _, ok := e.s.pendingIx(id); return ok })
-}
-
-// pushesOf counts the pushes of the cards ids.
-func (e *routeEnv) pushesOf(ids ...string) int {
-	n := 0
-	for _, p := range e.f.pushed() {
-		for _, id := range ids {
-			if p.Interaction != nil && p.Interaction.ID == id {
-				n++
-			}
-		}
-	}
-	return n
-}
-
-// shown is the card id as the apps were told of it last, and whether they were told of it at all: a waitFor check
-// asks this one, as a card not shown yet is "not yet" there, not a failure (#4407).
-func (e *routeEnv) shown(id string) (proto.Interaction, bool) {
-	df := &delegateFleet{fleetTest: e.fleetTest}
-	list := df.shownAs(id)
-	if len(list) == 0 {
-		return proto.Interaction{}, false
-	}
-	return list[len(list)-1], true
-}
-
-// lastShown is the card id as the apps were told of it last, for a card that must have been shown by now.
-func (e *routeEnv) lastShown(id string) proto.Interaction {
-	e.t.Helper()
-	ix, ok := e.shown(id)
-	if !ok {
-		e.t.Fatalf("card %s was never shown", id)
-	}
-	return ix
-}
-
-// noticeWith waits for a message into conversation to that says want, and answers it.
-func (e *routeEnv) noticeWith(to, want string) string {
-	e.t.Helper()
-	var got string
-	waitFor(e.t, to+" told "+want, func() bool {
-		for _, n := range e.f.noticesTo(to) {
-			if strings.Contains(n, want) {
-				got = n
-				return true
-			}
-		}
-		return false
-	})
-	return got
-}
-
-// settleService waits until s's supervision messages due have gone out. Taking the digest lock for each observation
-// covers restoration as well as delivery and closes the window where a finishing delivery arms its retry.
-func settleService(t *testing.T, s *Service) {
-	t.Helper()
-	b := &s.supervise
-	waitFor(t, "the supervision messages due to go out", func() bool {
-		b.digestMu.Lock()
-		defer b.digestMu.Unlock()
-		b.mu.Lock()
-		defer b.mu.Unlock()
-		return len(b.pending) == 0 && b.timer == nil
-	})
-}
-
-// settle is settleService for e's own manager.
-func (e *routeEnv) settle() {
-	e.t.Helper()
-	settleService(e.t, e.s)
-}
-
-// noDirectionsTimers keeps s's directions comparisons from running at all: they are timers of their own, and one left armed
-// past its test logs through that test's T (a database already closed) after it ended. The route tests do not read
-// what they compare.
-func noDirectionsTimers(s *Service) {
-	s.directions.after = func(time.Duration, func()) {}
-	s.dtree.after = func(time.Duration, func()) {}
-}
-
-// supervisorState says what the apps see the two assistant conversations in: the main conversation and the leader in
-// their statuses (working while on a turn).
-func (e *routeEnv) supervisorState(main, lead string) {
-	convs := []proto.Session{
-		{SessionID: "conv1", MachineID: "server", Cwd: assistantHome, Assistant: true, Status: main},
-		{SessionID: "lead1", MachineID: "server", Cwd: assistantHome, Assistant: true, Status: lead}}
-	e.sessions("server", convs...)
-	e.f.setSessions("server", convs...)
-}
 
 // A worker's question goes to its leader, not the user: no push, the card shown as delegating, the main
 // conversation not told.
@@ -642,7 +459,7 @@ func TestUserApproval(t *testing.T) {
 			t.Errorf("%s %s %s: the user's = %v, want %v (%q)", tc.ix.ToolName, tc.ix.ToolInput, tc.ix.Plan, got, tc.user, userApproval(tc.ix))
 		}
 	}
-	for _, w := range userApprovalWords {
+	for _, w := range ownercard.ApprovalWords {
 		if !slices.Contains(riskyWords, w) {
 			t.Errorf("%q is not one of riskyWords", w)
 		}
@@ -1148,6 +965,97 @@ func TestAskWithoutLeadersRoutesSupervisedAsksToMain(t *testing.T) {
 	}
 }
 
+func unroutedAgentPlan(id, session string) proto.Interaction {
+	now := time.Now().UTC()
+	return proto.Interaction{
+		ID: id, MachineID: "mac", SessionID: session, Kind: proto.IxPlan,
+		ToolName: "ExitPlanMode", Plan: "Run the routine checks and report the result.",
+		CreatedAt: now, ExpiresAt: now.Add(time.Hour),
+	}
+}
+
+// A task that itself waits for the user cannot put an unrouted non-six-class Agent plan back through an owner push.
+// The card stays visible in the app and records that no internal route could hold it.
+func TestNeedsUserTaskKeepsUnroutedAgentPlanInApp(t *testing.T) {
+	e := newRouteEnv(t, nil, true)
+	ctx := context.Background()
+	if _, _, err := e.s.updateSupervision(ctx, e.todo.ID, func(v *Supervision) bool {
+		v.State = reviewNeedsUser
+		return true
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ix := unroutedAgentPlan("ix_needs_user_plan", "worker-1")
+	if _, _, _, ok := e.s.askLadder(ctx, ix); ok {
+		t.Fatal("askLadder routed a plan on a task waiting for the user")
+	}
+	done := e.raise(ix)
+	waitFor(t, "route-unavailable work event", func() bool {
+		return len(workEventsOf(e.s, "ask_internal_unavailable")) == 1
+	})
+	if e.pushesOf(ix.ID) != 0 {
+		t.Fatal("an unrouted Agent plan pushed to the owner")
+	}
+	if got := e.lastShown(ix.ID); got.Delegating {
+		t.Fatal("the unrouted plan still looks held by a supervisor")
+	}
+	if _, pending := e.s.pendingIx(ix.ID); !pending {
+		t.Fatal("the unrouted plan disappeared from the app")
+	}
+	if err := e.s.resolve(ix.ID, proto.Resolution{Dismiss: true}); err != nil {
+		t.Fatal(err)
+	}
+	answerOf(t, done)
+}
+
+// An Agent-supervised worker has no screen-card supervisor ladder for other card kinds. Its non-six-class plan also
+// must not reach the owner when the ladder is unavailable.
+func TestAgentSupervisedPlanStaysInAppWithoutOwnerPush(t *testing.T) {
+	e := newRouteEnv(t, nil, true)
+	ctx := context.Background()
+	leaderTodo, err := e.s.createTodo(ctx, "Leader task", "", "conv1", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.s.superviseTodo(ctx, leaderTodo.ID, "conv1", nil, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.s.linkTodoAgentWithSource(ctx, leaderTodo.ID, "mac", "task-leader-1", "Leader", "/code/app", "claude", "", sourceLeader, ""); err != nil {
+		t.Fatal(err)
+	}
+	workerTodo, err := e.s.createTodo(ctx, "Worker task", "", leaderRef("mac", "task-leader-1"), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.s.superviseTodo(ctx, workerTodo.ID, leaderRef("mac", "task-leader-1"), nil, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.s.linkTodoAgent(ctx, workerTodo.ID, "mac", "sub-worker-1", "Worker", "/code/app", "claude"); err != nil {
+		t.Fatal(err)
+	}
+	ix := unroutedAgentPlan("ix_agent_supervised_plan", "sub-worker-1")
+	if _, _, _, ok := e.s.askLadder(ctx, ix); ok {
+		t.Fatal("askLadder routed a non-screen card for an Agent-supervised worker")
+	}
+	done := e.raise(ix)
+	waitFor(t, "route-unavailable work event", func() bool {
+		return len(workEventsOf(e.s, "ask_internal_unavailable")) == 1
+	})
+	if e.pushesOf(ix.ID) != 0 {
+		t.Fatal("an Agent-supervised worker's unrouted plan pushed to the owner")
+	}
+	if got := e.lastShown(ix.ID); got.Delegating {
+		t.Fatal("the unrouted plan still looks held by a supervisor")
+	}
+	if _, pending := e.s.pendingIx(ix.ID); !pending {
+		t.Fatal("the unrouted plan disappeared from the app")
+	}
+	if err := e.s.resolve(ix.ID, proto.Resolution{Dismiss: true}); err != nil {
+		t.Fatal(err)
+	}
+	answerOf(t, done)
+}
+
 // What a leader reads of the cards handed to it, and what the main conversation reads of the leader's escalation.
 func TestGoldenSuperviseAsk(t *testing.T) {
 	got := prompts.RenderSupervise(prompts.Supervise{Leader: true, Asked: true, AskMinutes: 5,
@@ -1424,10 +1332,10 @@ func TestAskRoutesNonScreenCardsToLiveSideConversation(t *testing.T) {
 		}
 		answerOf(t, escDone)
 
-		// Without leaders configured, noLeaderAskRoutable guards remain intact (plans & six-class owner cards stay out).
+		// Without leaders configured, an agent's plan still goes to its supervisor; six-class owner cards stay out.
 		plan := remoteAskPlan("ix_side_plan_nolead", "remote-worker-1")
-		if _, _, _, ok := e.s.askLadder(ctx, plan); ok {
-			t.Fatal("askLadder routed IxPlan when assistant.leaders is empty")
+		if ladder, _, _, ok := e.s.askLadder(ctx, plan); !ok || !slices.Equal(ladder, []string{"side1"}) {
+			t.Fatalf("askLadder(plan) without leaders = %v %v, want [side1]", ladder, ok)
 		}
 		delPerm := remoteAskPermission("ix_side_delete_nolead", "remote-worker-1")
 		delPerm.Summary = "delete production data"
@@ -1527,9 +1435,10 @@ func TestAskSideConversationFallbacksAndEdgeCases(t *testing.T) {
 			want:    []string{"conv1"},
 		},
 		{
-			name:    "non_main_space",
+			// Custody (design section 3.3.2): a conversation in a space supervises the tasks it dispatched.
+			name:    "space_conversation_supervises",
 			session: &proto.Session{SessionID: "side1", MachineID: "server", Cwd: assistantHome, Assistant: true, Space: "health", Status: proto.StatusIdle},
-			want:    []string{"conv1"},
+			want:    []string{"side1"},
 		},
 		{
 			name: "runtime_without_supervision_policy",
@@ -1685,4 +1594,18 @@ func TestAskSideConversationFallbacksAndEdgeCases(t *testing.T) {
 			t.Fatalf("main did not receive handed-over ask after side archive:\n%s", mn)
 		}
 	})
+}
+
+// ask_escalate names the task as the model wrote it when no open supervised task has that id: the id is looked up
+// trimmed, and the error keeps its spaces (the same words as before the arguments were parsed on their own).
+func TestAskEscalateUnknownTaskEchoesTheRawID(t *testing.T) {
+	e := newRouteEnv(t, nil, true)
+	_, err := runJSON(t, e.s, "lead1", "ask_escalate", map[string]any{"todo_id": " missing ", "reason": "x"})
+	if err == nil || err.Error() != "no open supervised task  missing " {
+		t.Fatalf("got %v", err)
+	}
+	if _, err := runJSON(t, e.s, "lead1", "ask_escalate", map[string]any{"todo_id": "a", "interaction_id": "b", "reason": "x"}); err == nil ||
+		err.Error() != "provide exactly one of todo_id and interaction_id" {
+		t.Fatalf("got %v", err)
+	}
 }

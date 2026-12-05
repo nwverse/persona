@@ -82,6 +82,9 @@ type AssistantClaudeMD struct {
 	// FullViewGuide retains the complete rich-view procedure for older nodes and nodes where the managed
 	// persona-views skill is not ready. The default is the compact, on-demand form.
 	FullViewGuide bool
+	// VisualAnswersDensity controls how proactively the assistant renders inline visual cards:
+	// "" or "auto" (default), "compact", or "text_only".
+	VisualAnswersDensity string
 	// UrgentCall: the owner turned urgent calls on (docs/assistant/urgent-call.md): when to call and the "what counts
 	// as urgent" rules. nil adds nothing.
 	UrgentCall *UrgentCall
@@ -366,6 +369,8 @@ type SnapshotTier struct {
 
 // Snapshot is the live context a starting assistant gets in its system prompt.
 type Snapshot struct {
+	SourceSyncHeading  string
+	SourceSync         []string
 	ModelProfile       *SnapshotProfile // nil: none in use; always refreshed outside the cached sources
 	DefaultCodingAgent string           // resolved Coding (agent.new) launcher/provider summary for main chat dispatch
 	Now                time.Time        // in the user's zone
@@ -398,6 +403,7 @@ type Snapshot struct {
 	RoutinesTotal   int                // all of them
 	Missed          []SnapshotMiss     // scheduled runs that failed or were skipped since yesterday 18:00, newest first
 	MissedTotal     int                // all of them (Missed is the newest six)
+	TasksKernel     bool               // use the Core task list for open-task lookups
 	Tasks           []SnapshotTask     // tasks opened from assistant conversations (task_plan), newest first
 	OpenTodos       []SnapshotOpenTodo // compact index of open todos, including personal todos
 	OpenTodosTotal  int                // all open todos; OpenTodos is bounded for very large lists
@@ -408,6 +414,13 @@ type Snapshot struct {
 	FollowingEnabled bool                // Inbox is enabled and available; false leaves the whole section out
 	Following        []SnapshotFollowing // open inbox matters being followed, earliest check first (at most five)
 	FollowingTotal   int                 // all of them
+	// Notified: what the assistant recently told the user (notify_user and routine pushes), oldest first, only the
+	// title: so it does not tell the same thing again in other words (assistant/notified_snapshot.go).
+	Notified      []SnapshotNotified
+	NotifiedTotal int // all of them in the window (Notified is the newest few)
+	// NotifiedUnavailable: the log could not be read just now. The line says so instead of leaving it out, which the
+	// node would report as "no longer there" (an empty window is the same, no line).
+	NotifiedUnavailable bool
 	// Asked: the assistant's ask_user questions nobody answered in time, now to-dos waiting for the user's call (#1617),
 	// oldest first.
 	Asked []SnapshotAsked
@@ -431,7 +444,7 @@ type Snapshot struct {
 // and count with where to see the rows (a tool, or the App for Inbox follow-ups), never as empty: the node sends only
 // what changed, so a section that went missing would read as gone, and one rendered without its items as "none".
 type SnapshotOmit struct {
-	Waiting, Routines, Following, Followups, Asked, KB, Unaccepted, OpenTodos, Tasks, Approvals bool
+	Notified, NotifiedAll, Waiting, Routines, Following, Followups, Asked, KB, Unaccepted, OpenTodos, Tasks, Approvals bool
 }
 
 // SnapshotCut is the line a snapshot cut short ends with (assistant/snapshot_cut).
@@ -674,12 +687,15 @@ type SpawnNotice struct {
 
 func RenderSpawnNotice(n SpawnNotice) string { return render("assistant/spawn_notice", n) }
 
-// TaskEnded tells a conversation that is not the main one that a task it handed out with task_plan, supervised by the
-// main conversation, ended (#4669): accepted or cancelled, with the task's link (or its id without one).
+// TaskEnded tells a conversation that a task it handed out with task_plan, supervised by another conversation, ended
+// (#4669): accepted or cancelled, with the task's link (or its id without one). Supervisor is that conversation's name
+// ("" for the main conversation, which the text names itself); Language is the owner's.
 type TaskEnded struct {
 	ID, Title, Link string
 	Verdict         string // accepted | cancelled
 	Note            string
+	Supervisor      string
+	Language        string
 }
 
 func RenderTaskEnded(n TaskEnded) string { return render("assistant/task_ended", n) }
@@ -715,9 +731,11 @@ type RelayLater struct {
 	Items    []RelayLaterItem
 }
 
-// RelayLaterItem is one kept message: the sending conversation, when it was sent (the owner's local time) and its words.
+// RelayLaterItem is one kept message: the sending conversation (or external source when External is true),
+// when it was sent (the owner's local time) and its words.
 type RelayLaterItem struct {
 	FromID, FromTitle, At, Text string
+	External                    bool
 }
 
 func RenderRelayLater(d RelayLater) string { return render("assistant/relay_later", d) }
@@ -959,8 +977,10 @@ func RenderInboxToAgent(d InboxToAgent) string { return render("assistant/inbox_
 // what kind of thing it waits on, until when (local), how many times in a row it was parked with no agent turn in
 // between, and how many more times it can be.
 type SuperviseParked struct {
-	Reason, WaitingOn, Until string
-	Count, Left              int
+	// Fingerprinted counts unchanged readings across turns; ReminderOnly has no hard parking cap.
+	Fingerprinted, ReminderOnly bool
+	Reason, WaitingOn, Until    string
+	Count, Left                 int
 	// Resent: a parked_due told again because no task_review followed the earlier reminder; 1 is the first resend.
 	Resent int
 }
@@ -1105,6 +1125,9 @@ type RuntimeGate struct {
 }
 
 func RenderRuntimeInstructions(r RuntimeInstructions) string {
+	if r.Dir == "" && len(r.Gates) == 0 {
+		return ""
+	}
 	return render("assistant/runtime_instructions", r)
 }
 

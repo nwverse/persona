@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_repo_pr
+
 package assistant
 
 import (
@@ -273,7 +275,7 @@ func TestPRStatusRecordedWaitRecoversAfterLedgerFailure(t *testing.T) {
 	}
 	database.down.Store(false)
 	again, _ := restartedOn(t, database)
-	holdDigest(again)
+	quietDigest(again) // the recovered review hands work back and goes at once (#22427): keep it pending to read it
 	if err := again.ensureTodosLoaded(ctx); err != nil {
 		t.Fatal(err)
 	}

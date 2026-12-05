@@ -96,10 +96,20 @@ func referenceManagerRegistry(scenario string) upgrade.Registry {
 	return registry
 }
 
+func referenceManagerCompatibility(track db.MigrationTrack) db.CompatibilityPolicy {
+	p := db.CurrentCompatibility(track)
+	p.Read = db.GenerationRange{Min: 2, Max: 2}
+	p.Write = p.Read
+	return p
+}
+
 func runReferenceManager(ctx context.Context, dir, scenario string, candidate bool) error {
 	target := referenceManagerTarget(candidate)
 	build := developmentBuild(&DevelopmentImage{Target: target})
 	standaloneRegistry = func() upgrade.Registry { return referenceManagerRegistry(scenario) }
+	if candidate && scenario != "candidate_window_refused" {
+		standaloneCompatibility = referenceManagerCompatibility
+	}
 	return RunDevelopment(ctx, dir, build, os.Stderr, func(ctx context.Context) error {
 		raw, err := os.ReadFile(filepath.Join(dir, "manager.json"))
 		if err != nil {
@@ -120,8 +130,7 @@ func runReferenceManager(ctx context.Context, dir, scenario string, candidate bo
 		policy := db.CurrentCompatibility(db.ManagerMigrationTrack())
 		sql := `SELECT string_agg(label, ',' ORDER BY id) FROM reference_entries`
 		if candidate {
-			policy.Write = db.GenerationRange{Min: 2, Max: 2}
-			policy.Read = policy.Write
+			policy = referenceManagerCompatibility(db.ManagerMigrationTrack())
 			sql = `SELECT string_agg(d.label, ',' ORDER BY e.id) FROM reference_entries e JOIN reference_details d USING (id)`
 		}
 		if err := db.RequireMigrationCompatibility(ctx, cfg.DatabaseURL, policy); err != nil {
@@ -137,17 +146,25 @@ func runReferenceManager(ctx context.Context, dir, scenario string, candidate bo
 		if found, err := update.Load(offer, &next); err != nil {
 			return err
 		} else if found && !candidate {
-			if err := os.Remove(offer); err != nil {
+			active, err := db.Attach(ctx, cfg.DatabaseURL, db.ManagerSet)
+			if err != nil {
 				return err
 			}
-			// The shutdown write must be in the stopped snapshot, including when the old DB is restored.
-			if _, err := conn.Exec(ctx, `INSERT INTO reference_entries VALUES (2, 'second', 'shutdown') ON CONFLICT DO NOTHING`); err != nil {
+			admitted, err := next.PreflightStandalone(ctx, dir, active)
+			active.Close()
+			if err != nil {
 				return err
 			}
-			if err := conn.QueryRow(ctx, `SELECT system_identifier::text || '/' || current_database() FROM pg_control_system()`).Scan(&next.ActiveDatabase); err != nil {
-				return err
+			if admitted {
+				if err := os.Remove(offer); err != nil {
+					return err
+				}
+				// The shutdown write must be in the stopped snapshot, including when the old DB is restored.
+				if _, err := conn.Exec(ctx, `INSERT INTO reference_entries VALUES (2, 'second', 'shutdown') ON CONFLICT DO NOTHING`); err != nil {
+					return err
+				}
+				return &next
 			}
-			return &next
 		}
 		var data string
 		if err := conn.QueryRow(ctx, sql).Scan(&data); err != nil {
@@ -195,7 +212,7 @@ func TestReferenceStandaloneManagerSplitTableRecovery(t *testing.T) {
 	if err := errors.Join(err, f.Close()); err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{"complete", "precommit_backup_failure", "post_commit_startup_failure", "commit_unknown"} {
+	for _, name := range []string{"complete", "precommit_backup_failure", "external_writer", "candidate_window_refused", "post_commit_startup_failure", "commit_unknown"} {
 		t.Run(name, func(t *testing.T) {
 			t.Setenv(managerDrill, name)
 			t.Setenv("GORACE", "atexit_sleep_ms=0")
@@ -209,6 +226,14 @@ func TestReferenceStandaloneManagerSplitTableRecovery(t *testing.T) {
 			}
 			dir := t.TempDir()
 			url := prepareManagerDrillDB(t, base)
+			var writer *pgx.Conn
+			if name == "external_writer" {
+				writer, err = pgx.Connect(t.Context(), url)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer writer.Close(t.Context())
+			}
 			if err := update.Save(filepath.Join(dir, "manager.json"), map[string]string{"id": "work", "database_url": url}); err != nil {
 				t.Fatal(err)
 			}
@@ -257,7 +282,7 @@ func TestReferenceStandaloneManagerSplitTableRecovery(t *testing.T) {
 				if err := run(t.Context()); !errors.Is(err, upgrade.ErrInstallState) {
 					t.Fatalf("damaged compatible worker restored an incompatible program: %v", err)
 				}
-			case "precommit_backup_failure":
+			case "precommit_backup_failure", "external_writer", "candidate_window_refused":
 				if err := run(t.Context()); err != nil {
 					t.Fatal(err)
 				}
@@ -266,10 +291,34 @@ func TestReferenceStandaloneManagerSplitTableRecovery(t *testing.T) {
 					t.Fatalf("pre-commit failure did not resolve rollback: %v, %v", status.Phase(), err)
 				}
 				if tried, err := DevelopmentTried(dir, candidate.Target); tried || err != nil {
-					t.Fatalf("failed pg_dump blacklisted the candidate: tried=%t err=%v", tried, err)
+					t.Fatalf("pre-commit failure blacklisted the candidate: tried=%t err=%v", tried, err)
+				}
+				if name == "candidate_window_refused" {
+					break // the previous Manager is serving on the original database
+				}
+				var retry developmentRetry
+				if found, err := update.Load(developmentRetryPath(dir), &retry); err != nil || !found ||
+					retry.SHA256 != candidate.SHA256 || !time.Now().Before(retry.Until) {
+					t.Fatalf("post-stop failure did not defer this digest: %+v, %v", retry, err)
 				}
 				t.Setenv("PATH", workingPath)
-				if err := update.Save(filepath.Join(dir, "fixture-offer.json"), candidate); err != nil {
+				if writer != nil {
+					if err := writer.Close(t.Context()); err != nil {
+						t.Fatal(err)
+					}
+				}
+				offer := filepath.Join(dir, "fixture-offer.json")
+				if err := update.Save(offer, candidate); err != nil {
+					t.Fatal(err)
+				}
+				if err := run(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := os.Stat(offer); err != nil {
+					t.Fatalf("the next poll stopped the previous Manager for the same digest: %v", err)
+				}
+				retry.Until = time.Now().Add(-time.Second)
+				if err := update.Save(developmentRetryPath(dir), retry); err != nil {
 					t.Fatal(err)
 				}
 				verifyReferenceCandidate(t, dir, true, run)
@@ -412,7 +461,7 @@ func restoreReferenceManager(t *testing.T, base, dir string, state upgrade.Insta
 	t.Helper()
 	root, _, _ := status.Intent().RecoveryMaterial()
 	var manifest struct {
-		Programs  []string           `json:"previous_programs"`
+		Programs  []struct{ Path, Target string }
 		Files     []backup.FileEntry `json:"files"`
 		Databases []struct {
 			Part    string `json:"part"`
@@ -425,7 +474,7 @@ func restoreReferenceManager(t *testing.T, base, dir string, state upgrade.Insta
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := json.Unmarshal(b, &manifest); err != nil || len(manifest.Programs) != 1 || manifest.Programs[0] != previous ||
+	if err := json.Unmarshal(b, &manifest); err != nil || len(manifest.Programs) != 1 || manifest.Programs[0].Target != previous ||
 		len(manifest.Databases) != 1 || manifest.Databases[0].Part != "manager" || !strings.Contains(manifest.Databases[0].Restore, "pg_restore") {
 		t.Fatalf("invalid standalone recovery manifest: %v", err)
 	}
@@ -469,10 +518,22 @@ func restoreReferenceManager(t *testing.T, base, dir string, state upgrade.Insta
 	if restored, err := os.ReadFile(key); err != nil || string(restored) != "reference key" {
 		t.Fatalf("manifest did not restore the previous key: %v", err)
 	}
+	program := filepath.Join(root, manifest.Programs[0].Path)
+	before, err := hashFile(previous)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(previous, []byte("later build"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := update.Restore(previous, program); err != nil {
+		t.Fatal(err)
+	}
+	if after, err := hashFile(previous); err != nil || after != before {
+		t.Fatalf("snapshot did not restore the previous worker: %v", err)
+	}
 	evidence := t.TempDir()
-	for _, name := range []string{"attempt.json", "recovery.json"} {
-		if err := os.Rename(filepath.Join(filepath.Dir(state.DiagnosticPath()), name), filepath.Join(evidence, name)); err != nil {
-			t.Fatal(err)
-		}
+	if err := os.Rename(state.DiagnosticPath(), filepath.Join(evidence, "attempt.json")); err != nil {
+		t.Fatal(err)
 	}
 }

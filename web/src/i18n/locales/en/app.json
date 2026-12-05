@@ -14,7 +14,7 @@
   "title_kb": "Knowledge",
   "title_workspace_board": "Workflow board",
   "title_todos": "To-dos",
-  "title_machines": "Machines",
+  "title_machines": "Resources",
   "title_settings": "Settings",
   "title_agents": "Personal agents",
   "title_extension": "Extensions",
@@ -40,5 +40,6 @@
   "title_compare_runs": "Compare runs",
   "title_space": "Space",
   "title_new_space": "New space",
-  "title_weekly_review": "Weekly review"
+  "title_weekly_review": "Weekly review",
+  "title_authorize_browser": "Authorize browser extension"
 }

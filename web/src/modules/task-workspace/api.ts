@@ -1,6 +1,7 @@
 // HTTP client, scoped snapshot cache, and pure helpers for the Task Workspace module
 // (/api/v1/modules/task-workspace/*, #19908 P4-6). Kept inside src/modules/task-workspace so
 // zero bytes ship on the first screen or while the module is off.
+import type { TaskSummary } from "../../features/tasks";
 import { api, ApiError, credentialOwner, enc, onCredentialChange, pastHub } from "../../lib/api";
 import { currentHeaders, MANAGER_HEADER } from "../../lib/manager-choice";
 import {
@@ -30,11 +31,46 @@ import type { RepositoriesTransport } from "../../views/settings/Repositories";
 const PREFIX = "/modules/task-workspace";
 
 export const DEFAULT_STALE_HOURS = 72;
+export const DEFAULT_HISTORY_LIMIT = 20;
+
+export type WorkspaceHistoryStatus = "done" | "cancelled";
+
+export interface WorkspaceHistoryItem {
+  id: string;
+  title: string;
+  phase: WorkspaceHistoryStatus;
+  updated_at: string;
+  direction_id: string;
+  direction_label: string;
+  part_of: string;
+  parent_title: string;
+}
+
+export interface WorkspaceHistoryPage {
+  items: WorkspaceHistoryItem[];
+  total_count: number;
+  next_cursor?: string;
+}
+
+export interface WorkspaceHistoryQuery {
+  manager?: string;
+  status?: WorkspaceHistoryStatus;
+  direction?: string;
+  repository?: string;
+  repositories?: readonly string[];
+  q?: string;
+  limit?: number;
+  cursor?: string;
+  signal?: AbortSignal;
+  owner?: string;
+}
 
 export interface WorkspaceBoardQuery {
   manager?: string;
   direction?: string;
   repository?: string;
+  repositories?: readonly string[];
+  includeOpenChildren?: boolean;
   stale?: boolean;
   staleHours?: number;
   signal?: AbortSignal;
@@ -72,6 +108,8 @@ export interface WorkspaceHierarchyLink {
 
 export interface WorkspaceHierarchy extends WorkspaceHierarchyLink {
   children: string[];
+  parent?: TaskSummary;
+  child_items?: TaskSummary[];
 }
 
 export type WorkspaceDecisionCauseKind =
@@ -475,19 +513,35 @@ export function isWorkspaceManagerOfflineError(err: unknown): boolean {
 }
 
 export async function fetchWorkspaceBoard(opts: WorkspaceBoardQuery = {}): Promise<TodoBoardProjection> {
-  const query: Record<string, string> = {};
+  const params = new URLSearchParams();
   const dir = opts.direction?.trim();
-  const repo = opts.repository?.trim();
-  if (dir) query.direction = dir;
-  if (repo) query.repository = repo;
+  const selectedRepos: string[] = [];
+  const seenRepos = new Set<string>();
+  const addRepo = (raw?: string) => {
+    const id = raw?.trim();
+    if (!id || seenRepos.has(id)) return;
+    seenRepos.add(id);
+    selectedRepos.push(id);
+  };
+  if (opts.repositories) {
+    for (const item of opts.repositories) addRepo(item);
+  }
+  addRepo(opts.repository);
+
+  const includeOpenChildren = opts.includeOpenChildren ?? true;
+  if (dir) params.set("direction", dir);
+  for (const repoId of selectedRepos) {
+    params.append("repository", repoId);
+  }
+  if (includeOpenChildren) params.set("include_open_children", "true");
   if (opts.stale) {
-    query.stale = "true";
+    params.set("stale", "true");
     if (opts.staleHours !== undefined && Number.isFinite(opts.staleHours) && opts.staleHours > 0) {
-      query.stale_hours = String(opts.staleHours);
+      params.set("stale_hours", String(opts.staleHours));
     }
   }
-  const raw = await api<TodoBoardProjection>(`${PREFIX}/board`, {
-    query: Object.keys(query).length ? query : undefined,
+  const qs = params.toString();
+  const raw = await api<TodoBoardProjection>(qs ? `${PREFIX}/board?${qs}` : `${PREFIX}/board`, {
     headers: managerHeaders(opts.manager),
     signal: opts.signal,
     dedupe: false,
@@ -495,10 +549,120 @@ export async function fetchWorkspaceBoard(opts: WorkspaceBoardQuery = {}): Promi
   });
   const board = normalizeBoard(raw);
   const owner = opts.owner ?? credentialOwner();
-  if (!dir && !repo && !opts.stale && owner === credentialOwner()) {
+  if (!dir && selectedRepos.length === 0 && !opts.stale && includeOpenChildren && owner === credentialOwner()) {
     mergeSnapshot(owner, opts.manager, { board });
   }
   return board;
+}
+
+function normalizeHistoryItem(
+  raw: Partial<WorkspaceHistoryItem>,
+  fallbackPhase: WorkspaceHistoryStatus,
+): WorkspaceHistoryItem {
+  const phase: WorkspaceHistoryStatus =
+    raw.phase === "cancelled" || raw.phase === "done" ? raw.phase : fallbackPhase;
+  return {
+    id: typeof raw.id === "string" ? raw.id : "",
+    title: typeof raw.title === "string" ? raw.title : "",
+    phase,
+    updated_at: typeof raw.updated_at === "string" ? raw.updated_at : "",
+    direction_id: typeof raw.direction_id === "string" ? raw.direction_id : "",
+    direction_label: typeof raw.direction_label === "string" ? raw.direction_label : "",
+    part_of: typeof raw.part_of === "string" ? raw.part_of : "",
+    parent_title: typeof raw.parent_title === "string" ? raw.parent_title : "",
+  };
+}
+
+/** Merges a new page of history items into existing items, deduplicating by task ID. */
+export function mergeWorkspaceHistoryItems(
+  existing: readonly WorkspaceHistoryItem[],
+  incoming: readonly WorkspaceHistoryItem[],
+): WorkspaceHistoryItem[] {
+  if (incoming.length === 0) return [...existing];
+  if (existing.length === 0) {
+    const seen = new Set<string>();
+    const out: WorkspaceHistoryItem[] = [];
+    for (const item of incoming) {
+      if (!item.id || seen.has(item.id)) continue;
+      seen.add(item.id);
+      out.push(item);
+    }
+    return out;
+  }
+  const indexById = new Map<string, number>();
+  const out = [...existing];
+  for (let i = 0; i < out.length; i++) {
+    if (out[i].id) indexById.set(out[i].id, i);
+  }
+  for (const item of incoming) {
+    if (!item.id) continue;
+    const idx = indexById.get(item.id);
+    if (idx !== undefined) {
+      out[idx] = item;
+    } else {
+      indexById.set(item.id, out.length);
+      out.push(item);
+    }
+  }
+  return out;
+}
+
+export async function fetchWorkspaceHistory(opts: WorkspaceHistoryQuery = {}): Promise<WorkspaceHistoryPage> {
+  const params = new URLSearchParams();
+  const status: WorkspaceHistoryStatus = opts.status === "cancelled" ? "cancelled" : "done";
+  params.set("status", status);
+
+  const dir = opts.direction?.trim();
+  if (dir) params.set("direction", dir);
+
+  const seenRepos = new Set<string>();
+  const addRepo = (raw?: string) => {
+    const id = raw?.trim();
+    if (!id || seenRepos.has(id)) return;
+    seenRepos.add(id);
+    params.append("repository", id);
+  };
+  if (opts.repositories) {
+    for (const item of opts.repositories) addRepo(item);
+  }
+  addRepo(opts.repository);
+
+  const q = opts.q?.trim();
+  if (q) params.set("q", q);
+
+  if (opts.limit !== undefined && Number.isFinite(opts.limit)) {
+    const limit = Math.floor(opts.limit);
+    if (limit >= 1 && limit <= 100) {
+      params.set("limit", String(limit));
+    }
+  }
+
+  const cursor = opts.cursor?.trim();
+  if (cursor) params.set("cursor", cursor);
+
+  const qs = params.toString();
+  const raw = await api<Partial<WorkspaceHistoryPage>>(`${PREFIX}/history?${qs}`, {
+    headers: managerHeaders(opts.manager),
+    signal: opts.signal,
+    dedupe: false,
+    isAuthContextCurrent: authFence(opts.owner),
+  });
+  const items = Array.isArray(raw?.items)
+    ? raw.items.map((item) => normalizeHistoryItem(item, status)).filter((item) => Boolean(item.id))
+    : [];
+  const totalCount =
+    typeof raw?.total_count === "number" && Number.isFinite(raw.total_count) && raw.total_count >= 0
+      ? raw.total_count
+      : items.length;
+  const nextCursor =
+    typeof raw?.next_cursor === "string" && raw.next_cursor.trim()
+      ? raw.next_cursor.trim()
+      : undefined;
+  return {
+    items,
+    total_count: totalCount,
+    ...(nextCursor ? { next_cursor: nextCursor } : {}),
+  };
 }
 
 export async function fetchWorkspaceDirections(
@@ -560,6 +724,8 @@ export async function fetchWorkspaceHierarchy(
     task_id: res.task_id || taskId,
     part_of: res.part_of || "",
     children: Array.isArray(res.children) ? res.children : [],
+    ...(res.parent && typeof res.parent === "object" ? { parent: res.parent } : {}),
+    ...(Array.isArray(res.child_items) ? { child_items: res.child_items } : {}),
   };
 }
 
@@ -994,6 +1160,149 @@ export function buildRepositoryOptions(
     }
   }
   return [...byId.values()].sort((a, b) => a.label.localeCompare(b.label));
+}
+
+/**
+ * Projects a full workspace board down to a single direction scope for the right-hand
+ * Direction Workspace Canvas without removing sibling directions from the left rail tree.
+ */
+export function scopeBoardToDirection(
+  board: TodoBoardProjection | null | undefined,
+  directionId: string,
+): TodoBoardProjection | null {
+  if (!board) return null;
+  const dir = directionId.trim();
+  if (!dir) return board;
+
+  const matchedGroup = board.direction_groups.find((g) => g.direction_id?.trim() === dir);
+  const scopedIds = new Set<string>(matchedGroup?.todo_ids ?? []);
+
+  const closedKeys = new Set<string>(["done", "cancelled"]);
+  let openTotal = 0;
+  const countByKey = new Map<string, number>();
+
+  const status_groups = board.status_groups.map((group) => {
+    const entries = group.entries.filter((entry) => scopedIds.has(entry.todo_id));
+    let totalCount = entries.length;
+    if (group.key === "done" && matchedGroup) {
+      totalCount = Math.max(entries.length, matchedGroup.counts.done);
+    }
+    countByKey.set(group.key, totalCount);
+    if (!closedKeys.has(group.key)) {
+      openTotal += totalCount;
+    }
+    return {
+      ...group,
+      total_count: totalCount,
+      visible_count: entries.length,
+      entries,
+    };
+  });
+
+  const direction_groups = matchedGroup ? [matchedGroup] : [];
+  const project_groups = (board.project_groups ?? []).filter(
+    (pg) => pg.direction_id?.trim() === dir || pg.todo_ids.some((tid) => scopedIds.has(tid)),
+  );
+  const pending_decisions = (board.pending_decisions ?? []).filter((item) => scopedIds.has(item.todo_id));
+
+  const needsYou = matchedGroup ? matchedGroup.counts.needs_you : (countByKey.get("needs_you") ?? 0);
+  const inProgress = matchedGroup ? matchedGroup.counts.in_progress : (countByKey.get("in_progress") ?? 0);
+  const pendingReview = matchedGroup ? matchedGroup.counts.pending_review : (countByKey.get("pending_review") ?? 0);
+  const waiting = matchedGroup ? matchedGroup.counts.waiting : (countByKey.get("waiting") ?? 0);
+  const done = matchedGroup ? matchedGroup.counts.done : (countByKey.get("done") ?? 0);
+  const minOpen = needsYou + inProgress + pendingReview + waiting;
+
+  return {
+    ...board,
+    status_groups,
+    direction_groups,
+    project_groups,
+    pending_decisions,
+    counts: {
+      needs_you: needsYou,
+      can_wait: countByKey.get("can_wait") ?? 0,
+      in_progress: inProgress,
+      pending_review: pendingReview,
+      waiting,
+      todo: countByKey.get("todo") ?? 0,
+      someday: countByKey.get("someday") ?? 0,
+      done,
+      cancelled: countByKey.get("cancelled") ?? 0,
+      open_total: Math.max(openTotal, minOpen),
+    },
+  };
+}
+
+/**
+ * Collects the set of task IDs belonging to a selected direction scope (`null` when viewing the
+ * global workspace). Combines `direction_groups` from both the active filtered board and the
+ * cached unfiltered board, plus visible status-group entries of the direction-filtered board.
+ */
+export function collectDirectionScopedTaskIds(
+  directionId: string,
+  board: TodoBoardProjection | null | undefined,
+  unfilteredBoard?: TodoBoardProjection | null,
+): ReadonlySet<string> | null {
+  const dir = directionId.trim();
+  if (!dir) return null;
+  const ids = new Set<string>();
+  const addFromBoard = (source: TodoBoardProjection | null | undefined) => {
+    if (!source) return;
+    for (const dg of source.direction_groups ?? []) {
+      if (dg.direction_id?.trim() === dir) {
+        for (const tid of dg.todo_ids ?? []) ids.add(tid);
+      }
+    }
+  };
+  addFromBoard(unfilteredBoard);
+  addFromBoard(board);
+  return ids;
+}
+
+/** Filters pending decision groups to tasks inside the active direction scope. */
+export function filterDecisionGroupsByTasks(
+  data: WorkspaceDecisionGroups,
+  scopedTaskIds: ReadonlySet<string> | null | undefined,
+): WorkspaceDecisionGroups {
+  if (!scopedTaskIds) return data;
+  const groups: WorkspaceDecisionGroup[] = [];
+  let totalPending = 0;
+  for (const group of data.groups) {
+    const items = group.items.filter((item) => scopedTaskIds.has(item.task_id));
+    if (items.length === 0) continue;
+    groups.push({ ...group, items, count: items.length });
+    totalPending += items.length;
+  }
+  return { groups, total_pending: totalPending };
+}
+
+/** Filters active write-scope conflicts to pairs touching at least one task in the active scope. */
+export function filterWriteConflictsByTasks(
+  conflicts: readonly WorkspaceWriteConflict[],
+  scopedTaskIds: ReadonlySet<string> | null | undefined,
+): WorkspaceWriteConflict[] {
+  if (!scopedTaskIds) return [...conflicts];
+  return conflicts.filter((c) => scopedTaskIds.has(c.task_a) || scopedTaskIds.has(c.task_b));
+}
+
+/** Filters the read-only merge train snapshot to pull requests belonging to tasks in the active scope. */
+export function filterMergeTrainByTasks(
+  snapshot: WorkspaceMergeTrainSnapshot,
+  scopedTaskIds: ReadonlySet<string> | null | undefined,
+): WorkspaceMergeTrainSnapshot {
+  if (!scopedTaskIds) return snapshot;
+  const repos: WorkspaceMergeTrainRepoQueue[] = [];
+  for (const repo of snapshot.repos) {
+    const head = repo.head && scopedTaskIds.has(repo.head.todo_id) ? repo.head : undefined;
+    const queue = repo.queue.filter((item) => scopedTaskIds.has(item.todo_id));
+    if (!head && queue.length === 0) continue;
+    repos.push({ repo_key: repo.repo_key, ...(head ? { head } : {}), queue });
+  }
+  const byTodo: Record<string, WorkspaceMergeTrainTodoBadge> = {};
+  for (const [tid, badge] of Object.entries(snapshot.by_todo)) {
+    if (scopedTaskIds.has(tid)) byTodo[tid] = badge;
+  }
+  return { repos, by_todo: byTodo };
 }
 
 /** Extracts lightweight workspace metadata for a single task from the board projection and catalogs. */

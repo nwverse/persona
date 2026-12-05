@@ -27,9 +27,9 @@ var movedClusters = []struct {
 	{"node", "node/nodekit", nil, nil},                                  // helpers shared by the clusters: no file prefix, names only
 	{"assistant", "assistant/chatsearch", []string{"search_text"}, nil},
 	{"assistant", "assistant/saved", []string{"saved_"}, nil},
-	{"assistant", "modules/knowledge-ui/kbhistory", []string{"kb_history"}, nil}, // moved on into the knowledge-ui module (#14407)
+	{"assistant", "modules/knowledge-history/kbhistory", []string{"kb_history"}, nil}, // moved on into the history import module (#14407, #16266)
 	{"assistant", "assistant/archiverecovery", []string{"kb_archive_recovery"}, nil},
-	{"assistant", "assistant/kbsent", []string{"kb_sent"}, nil}, // into the knowledge-ui module (#14407), back to the core as its own package (#16266)
+	{"assistant", "assistant/kbsent", []string{"kb_sent"}, nil}, // into the knowledge-ui module, now knowledge-history (#14407), back to the core as its own package (#16266)
 	{"db", "assistant/repositorystore", []string{"todo_repositories", "workspace_naming", "task_workspaces"}, nil},
 	// The needs-you rules (#15250): fleetcount.AgentsNeedsYou decides them, fleetcountadapt renders them, fleetview
 	// writes the text they share with the working rows. agentKey and keyOf stay with foldSidesIn until it moves too.
@@ -37,9 +37,17 @@ var movedClusters = []struct {
 		"supervisorHeldCard", "supervisorHeldOnly"}},
 	{"assistant", "assistant/fleetcount/fleetcountadapt", nil, []string{"needItem", "linkItem"}},
 	{"assistant", "assistant/fleetview", nil, []string{"agentTitle", "agentPlace", "interactionDetail", "unixSeconds"}},
+	// The knowledge base as the first component on platform.Base (#22547): kb.go, kb_* and its two service files. Each
+	// name is a prefix, so kb.go and the service files are listed by their own names, not only by the kb_ prefix.
+	{"assistant", "assistant/knowledge", []string{"kb_", "kb.go", "kbhistory_service", "kbrecovery_service"}, nil},
 }
 
 const clusterHint = "put the code in the subpackage instead (docs/server/architecture.md, tracking issue #7891)"
+
+// componentNames are what every component of the assistant (#22547) exports under the same names as the old package's
+// own Service: its constructor and what it is built with. The old package declaring them is not the cluster coming
+// back.
+var componentNames = []string{"New", "Options"}
 
 func TestMovedClustersStayOut(t *testing.T) {
 	for _, c := range movedClusters {
@@ -80,7 +88,7 @@ func TestMovedClustersStayOut(t *testing.T) {
 				continue
 			}
 			for _, n := range topLevelNames(t, f, true) {
-				if where, ok := declared[n]; ok {
+				if where, ok := declared[n]; ok && !slices.Contains(componentNames, n) {
 					t.Errorf("internal/%s/%s declares %s again, which internal/%s exports; %s", c.oldPkg, where, n, c.subPkg, clusterHint)
 				}
 			}

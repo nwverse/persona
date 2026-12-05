@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_conversation
+
 package assistant
 
 import (
@@ -12,70 +14,6 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
-
-func shortenStartAdoptForTest(t *testing.T) {
-	t.Helper()
-	oldWait, oldPoll, oldRetry := taskStartAdoptWait, taskStartAdoptPoll, agentStartAdoptRetry
-	taskStartAdoptWait = 5 * time.Millisecond
-	taskStartAdoptPoll = time.Millisecond
-	agentStartAdoptRetry = time.Millisecond
-	t.Cleanup(func() {
-		taskStartAdoptWait, taskStartAdoptPoll, agentStartAdoptRetry = oldWait, oldPoll, oldRetry
-	})
-}
-
-func planDedicatedWorkspaceTask(t *testing.T, s *Service, over map[string]any) Todo {
-	t.Helper()
-	known := map[string]bool{}
-	for _, todo := range s.todosOf(context.Background(), "conv1") {
-		known[todo.ID] = true
-	}
-	fields := map[string]any{
-		"title":     "fix runtime startup race",
-		"readonly":  false,
-		"workspace": "new",
-		"launcher":  "agy",
-	}
-	for k, v := range over {
-		fields[k] = v
-	}
-	raw, err := json.Marshal(briefTask(fields))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s.toolTaskPlan(context.Background(), "conv1", raw); err != nil {
-		t.Fatal(err)
-	}
-	if _, plans, err := s.feed(context.Background(), "conv1", time.Time{}); err == nil {
-		for _, p := range plans {
-			if p.State == planOpen {
-				if _, err := s.startPlan(context.Background(), p.ID, nil, false); err != nil {
-					t.Fatal(err)
-				}
-			}
-		}
-	}
-	var found Todo
-	waitFor(t, "the dedicated-workspace task start to settle", func() bool {
-		for _, todo := range s.todosOf(context.Background(), "conv1") {
-			if known[todo.ID] {
-				continue
-			}
-			if len(todo.Agents) == 1 {
-				found = todo
-				return true
-			}
-			if todo.StartError != "" && todo.DoneAt != nil {
-				if p, i, err := s.currentPlanAssignment(context.Background(), todo); err == nil && p.Tasks[i].Error != "" {
-					found = todo
-					return true
-				}
-			}
-		}
-		return false
-	})
-	return found
-}
 
 // Regression for #21106: after a timed-out session.start, a late runtime session
 // appears in the task's dedicated workspace without a creation_id (stripped for
@@ -221,6 +159,18 @@ func TestManualTaskRetryAdoptsLateSessionInsteadOfSpawningDuplicateInWorkspace(t
 	})
 	if afterStarts := startCount(f); afterStarts != beforeStarts {
 		t.Fatalf("manual retry launched %d extra session.start call(s); want 0 when workspace already has a live session", afterStarts-beforeStarts)
+	}
+	cur, ok := s.todoNow(todo.ID)
+	if !ok {
+		t.Fatal("adopted manual-retry todo disappeared")
+	}
+	p, idx, err = s.currentPlanAssignment(context.Background(), cur)
+	if err != nil {
+		t.Fatal(err)
+	}
+	placement := p.Tasks[idx].Placement
+	if placement == nil || placement.Status != placementStatusChosen || placement.SessionID != "agy-late-before-retry" || placement.Choice != "box" {
+		t.Fatalf("manual retry adoption placement = %+v, want chosen with box/agy-late-before-retry", placement)
 	}
 }
 

@@ -1,46 +1,88 @@
 import { inputMethod } from '@kit.IMEKit';
 import { KeyCode } from '@kit.InputKit';
 import { unifiedDataChannel, uniformTypeDescriptor } from '@kit.ArkData';
-import { COMPOSER_GLOW_OUTSET, PhoneComposerGlow } from './PhoneComposerGlow';
+import { PhoneComposerGlow } from './PhoneComposerGlow';
 import { PhoneChatForward } from '../models/PhoneChatForward';
 import { PhoneChatPickBar, PhoneChatForwardTray, PhoneForwardSentCard } from './PhoneChatForward';
 import { SessionComposerModeChip } from './SessionComposerModeChip';
 import { ComposerSize, restingComposerSize, ComposerReadingSize, composerReadingSize, composerTypeSample, CompactDraftRoom, compactDraftRoom } from '../core/ComposerSize';
 import { PhoneMessageLift, PhoneMessageLiftHost, PhoneLiftPresentation } from './PhoneMessageLift';
 import { MessageLiftFrame } from '../core/MessageLift';
-import { PhoneDictationControl } from './PhoneDictationControl';
 import { ConversationRecap } from './ConversationRecap';
 import { AssistantWelcome } from './AssistantWelcome';
+import { agentBrand, agentBrandColor } from '../design/AgentBrand';
+import { ComposerIdentity, sessionComposerIdentity } from '../core/ComposerIdentity';
+import { messageSentTime, pendingDesktopProposal, waitsOnClaudeDesktop } from '../core/ConversationMetadata';
+import type { DesktopSessionProposal } from '../core/ConversationMetadata';
+import { deviceLookQuoteInk, DeviceLookColorSet } from '../core/DeviceLook';
+import { ConversationMarkdownCache, parseMarkdown, markdownInlineText, structuredBubble } from '../core/Markdown';
+import { ToolGlyph } from '../design/ToolGlyph';
 import { IconActions } from '../design/IconActions';
-import { Theme, SymbolGlyphModifier } from '@kit.ArkUI';
+import { Theme, UIContext, UIObserver, SymbolGlyphModifier, FoldSplitContainer, HoverModeStatus, FrameCallback, LengthMetrics, window, promptAction } from '@kit.ArkUI';
 import { ComposerOverlayWorkspace, ComposerOverlaySession } from '../models/ComposerOverlayWorkspace';
 import { composerPopupLayout, ComposerPopupLayout } from '../core/ComposerPopupLayout';
 import { util } from '@kit.ArkTS';
-import { FoldSplitContainer, HoverModeStatus, FrameCallback, LengthMetrics, window } from '@kit.ArkUI';
 import type { AgentReadingHeader } from '../models/AgentReadingHeader';
+import { HttpFailure } from '../platform/HubTransport';
+import { i18n } from '@kit.LocalizationKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
+import { archiveSourceTranslationSpec, parseArchiveSource } from '../core/AssistantSearch';
+import { isQuestionAnswerUnread, questionEntryKey } from '../core/QuestionReads';
 import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironment';
 import { DeviceLook, deviceLook } from '../models/DeviceLook';
 import { nativeMessageTheme } from '../design/LookTheme';
 import { AssistantMessage } from './AssistantMessage';
+import { OfflineQueueBanner } from './OfflineQueueBanner';
+import { AgentEventLine } from './AgentEventLine';
+import { agentEventDisplay, AgentEventDisplay, eventClock, recordedDuration, sessionIssueDisplay } from '../core/AgentEvents';
+import { transcriptRecord } from '../core/Domain';
+import type { JsonObject, ToolInspectionStep, TranscriptItem, ToolTurnProjection, WorkInspectionStep } from '../core/Domain';
+import { SessionLinks } from './SessionLinks';
+import { NextStepCard } from './NextStepCard';
+import { ConversationPlanCard } from './ConversationPlanCard';
+import { onlyPlanUpdates, planPinned, planPosition } from '../core/ConversationPlan';
+import type { ConversationPlan } from '../core/ConversationPlan';
+import { ConversationWork } from './ConversationWork';
+import { NativeNlpEntities } from '../platform/NativeNlpEntities';
 import { pasteboard } from '@kit.BasicServicesKit';
 import { SessionRevision, SessionRevisionOutcome } from '../models/SessionRevision';
 import type { SessionRevisionRestore } from '../core/SessionRevision';
 import { blockReasonToStringKey } from '../core/RewindEdit';
-import type { BranchBannerState, BranchSwitcherState, RewindEligibility, TailDisclosureState } from '../core/RewindEdit';
-import type { JsonObject } from '../core/Domain';
+import type { BranchBannerState, BranchGroupMeta, BranchSwitcherState, RewindEligibility, TailDisclosureState } from '../core/RewindEdit';
 import { ConversationRevisionLease, restoreAcknowledgedSessionDraft } from '../core/ConversationRevisionLease';
+import { insertMentionTrigger } from '../core/MentionMenu';
+import type { MentionRowItem } from '../core/MentionMenu';
+import { MentionMenuModel } from '../models/MentionMenuModel';
+import { MentionMenuOverlay } from './MentionMenuOverlay';
+import { computeContextUsage } from '../core/ContextUsage';
+import type { UnifiedContextUsage } from '../core/ContextUsage';
+import { ContextUsagePill } from './ContextUsageGauge';
+import { InPlaceEditBubble } from './InPlaceEditBubble';
+import {
+  classifyClaudeTakeoverError,
+  claudeTakeoverReasonMessageKey
+} from '../core/ClaudeTakeover';
+import { BranchHistorySheet, BranchSwitcherPill, HistoryBranchBanner, HistoryReadOnlyComposer, RewoundTailRow } from './BranchHistoryViews';
 import { TranscriptImage } from './TranscriptImage';
 import { BeautifulSendStatus } from './BeautifulSendStatus';
-import { conversationImageEntries, conversationImageKey } from '../core/MessageImageGallery';
-import type { MessageImageGalleryEntry, LoadedMessageImage } from '../core/MessageImageGallery';
+import { BeautifulElapsedTimer, BeautifulSendStatusAccessory, PixelLoader } from './BeautifulUI';
+import { ConversationPhotoViewer } from './ConversationPhotoViewer';
+import { ImageAnnotationEditor } from './ImageAnnotationEditor';
+import { buildDemoAnnotationSamplePng } from '../core/ImageAnnotation';
+import { conversationImageEntries, conversationImageKey, attachmentFileName, messageAttachmentImages } from '../core/MessageImageGallery';
+import type { MessageImageGalleryEntry, LoadedMessageImage, ConversationPhotoRequest } from '../core/MessageImageGallery';
 import { MarkdownText } from './MarkdownText';
+import { offersReplyTranslation, ttsLocaleForTarget } from '../core/ReplyTranslation';
+import type { ReplyTranslationMode } from '../core/ReplyTranslation';
+import { replyTranslationStore, ReplyTranslationEntry, ReplyTranslationStore } from '../models/ReplyTranslationStore';
 import { AssistantCards } from './AssistantCards';
 import { canDirectSendSuggestion, ComposerSuggestionChip, extractSessionSuggestions } from '../core/NextSuggestions';
 import { DecisionPager } from '../models/DecisionPager';
 import { QuestionWorkspace, QuestionSheet, questionPrompt } from '../models/QuestionWorkspace';
 import { InteractionDecisionForm } from './InteractionDecisionForm';
 import { AgentPendingCards } from './AgentPendingCards';
+import { DelegatedCard, ReanswerSheet } from './DelegateViews';
+import type { DelegatedAnswer } from '../core/DelegateDecisions';
 import { AssistantFeedModel } from '../models/AssistantFeed';
 import { ChatAttachments, ChatAttachment } from '../models/ChatAttachments';
 import { AttachmentStrip } from './AttachmentStrip';
@@ -49,8 +91,17 @@ import { previewAttachment } from '../platform/NativePreview';
 import { mergeConversationTimeline, reconcileTimelineRows, TimelineMessage, TimelineCard } from '../core/ConversationTimeline';
 import { ClientModel } from '../models/ClientModel';
 import { ChatMessage, Decision, ResourceRow, Wire } from '../models/Wire';
+import { EngineStretchesLoader } from '../models/EngineStretches';
+import { SideSessionRow, SideSessionsState, collectSidesForTarget } from '../models/SideSessions';
+import type { ModelChangeCandidateLine, ModelChangePoint } from '../core/EngineSwitch';
+import { markModelChanges } from '../core/EngineSwitch';
+import { shouldUseSideSplitPane } from '../core/SideFold';
+import { pickerAvailable } from '../core/AssistantModelSwitchLogic';
+import { EngineSwitchDivider, ModelChangeDivider } from './ModelChangeDivider';
+import { AskOnSideSheetContent, SideSessionPage, SideSessionsSheet } from './SideSessionsViews';
+import { AssistantModelSheet } from './AssistantModelSheet';
 import { Tokens } from '../design/Tokens';
-import { PhoneStyle } from '../design/PhoneStyle';
+import { CraftDualShadowUnderlay, CraftSpecularTopRim, PhoneStyle } from '../design/PhoneStyle';
 import { tr, trError } from '../design/Strings';
 import { Colors } from '../design/Colors';
 import { Symbols } from '../design/Symbols';
@@ -59,40 +110,57 @@ import { nativeSheetInset } from '../platform/NativeInsets';
 import { ContextPicker } from './ContextPicker';
 import type { ClientViewLease } from '../models/ClientModel';
 import { measuredReadingBoundary, parseReadingAnchor, readingAnchorIndex, readingSizeClassChanges } from '../core/ConversationReading';
-import type { ReadingAnchor, ReadingBoundary } from '../core/ConversationReading';
+import type { ReadingAnchor, ReadingBoundary, RelatedReadingPosition } from '../core/ConversationReading';
 import { workingTurnLabel } from '../core/PhoneDate';
 import { Motion } from '../design/Motion';
 import { MotionTokens } from '../core/MotionTokens';
 import { Haptics } from '../platform/Haptics';
 import { WorkingArcSpinner } from './StatusMotionMarks';
-import {
-  extractTurnChangesFromRaw,
-  extractWorkNowFromRaw,
-  extractWorkStepsFromRaw
-} from '../core/WorkPresentation';
-import type { TurnChangeSet, WorkStepView } from '../core/WorkPresentation';
-import { WorkStepTimeline, TurnChangesCard } from './WorkStepsCard';
+import { TurnChangesCard } from './WorkStepsCard';
+import { CloseoutCard } from './CloseoutCard';
+import { shownSessionCloseout, stripCloseoutBlock } from '../core/Closeout';
+import { WorkflowCallCard, WorkflowSection, SubagentCard } from './WorkflowSubagentCards';
+import { buildSubagentPayload, parseSessionSubagents, parseSessionWorkflows, shownWorkflows, workflowRunId } from '../core/WorkflowCards';
+import type { SubagentItem, WorkflowRun } from '../core/WorkflowCards';
+import { BotmuxExternalTriggerBanner, BotmuxMessagesView, BotmuxModeBar } from './BotmuxMessagesView';
+import { extractBotmuxRepliesFromWork, hidesBotmuxSentinel, isBotmuxSessionData, parseBotmuxExternalTrigger } from '../core/BotmuxPresentation';
+import type { BotmuxDisplayMode, BotmuxExternalTrigger, BotmuxSyntheticReply } from '../core/BotmuxPresentation';
+import { TurnReviewSheet } from './TurnReviewSheet';
+import { canReviewTurnChanges, routeTurnReview } from '../core/TurnChanges';
+import type { TurnChangedFile, TurnChangeSet } from '../core/WorkPresentation';
 import { evaluateBubbleFold } from '../core/BubbleFold';
 import type { BubbleFoldDecision } from '../core/BubbleFold';
 import { buildEdgeScrubMarks } from '../core/EdgeScrub';
 import type { EdgeScrubMark, EdgeScrubSourceLine } from '../core/EdgeScrub';
 import { ChatEdgeScrubOverlay } from './ChatEdgeScrubOverlay';
-import {
-  canMutateQueueIndex,
-  extractComposerQueue,
-  mergeQueuedTakeBackDraft,
-  queueKeepSwapped,
-  queueKeepWithout
-} from '../core/ComposerQueue';
+import { ImportantTurnsSheet } from './ImportantTurnsSheet';
+import type { HighlightTurnItem } from '../core/TimelineHighlights';
+import { TimelineHighlightsStore, type HighlightJumpHost } from '../models/TimelineHighlightsStore';
+import { canMutateQueueIndex, extractComposerQueue, mergeQueuedTakeBackDraft, queueKeepSwapped, queueKeepWithout } from '../core/ComposerQueue';
 import type { ComposerQueueState } from '../core/ComposerQueue';
 import { ComposerTopStrip } from './ComposerTopStrip';
 import { isVerifiedStarSource } from '../core/StarredMessages';
 import type { StarredSnapshot, StarredSource } from '../core/StarredMessages';
 import { starredStore, StarredStore } from '../models/StarredStore';
 import { toastCenter } from '../models/ToastCenter';
-import { mergeDroppedTextIntoDraft, RawDropRecord, sanitizeDropRecords } from '../core/DragDropPayload';
-import { ComposerTalkCapsuleButton, ComposerTalkFloatingBubble, ComposerTalkModeButton } from './ComposerTalkCapsule';
-import type { TalkCapsulePhase, TalkReleaseZone } from '../core/TalkCapsuleState';
+import {
+  extractCrossPanePayloads,
+  formatCrossPaneComposerSnippet,
+  formatCrossPaneDropChipLabel,
+  mergeDroppedTextIntoDraft,
+  RawDropRecord,
+  sanitizeDropRecords
+} from '../core/DragDropPayload';
+import type { CrossPaneDropPayload } from '../core/DragDropPayload';
+import {
+  ConversationDictationButton,
+  ConversationTalkCapsuleStrip,
+  ConversationTalkModeControl,
+  ConversationVoiceCoordinator,
+  ConversationVoiceHost,
+  ConversationVoiceStartButton
+} from './ConversationVoiceHost';
+import type { ComposerFieldHoldCallbacks } from './ComposerTalkCapsule';
 import {
   DiagnosticLineLike,
   SessionContextDiagnostic,
@@ -106,6 +174,16 @@ import { nativeReadAloud, NativeReadAloudController } from '../platform/NativeRe
 import { buildTextSharedData, nativeHarmonyShare } from '../platform/NativeHarmonyShare';
 import { buildConversationSharePayload } from '../core/HarmonySharePayload';
 import { NativeVisionTools } from '../platform/NativeVisionTools';
+import type { ConversationCategories } from '../core/SpacesWorkspace';
+import {
+  buildConversationCategoriesPayload,
+  conversationCategoriesPath,
+  infoCategoryLabelKey,
+  isCategoryRemovable,
+  parseConversationCategories
+} from '../core/SpacesWorkspace';
+
+const EMPTY_AGENT_EVENT: AgentEventDisplay = { label: '', title: '', body: '', meta: '', tone: 'normal' };
 
 class ConversationFrame extends FrameCallback {
   private action: () => void;
@@ -136,8 +214,13 @@ struct MessageSurface {
   @Param own: boolean = false;
   @Param agentPrompt: boolean = false;
   @Param personaReply: boolean = false;
+  @Param agentTranscript: boolean = false;
+  @Param structured: boolean = false;
+  @Param text: string = '';
   @Param maximum: number = Tokens.readingMax;
   @Param sourceId: string = '';
+  @Param timeHint: string = '';
+  @Event onTime: () => void = () => {};
   @BuilderParam content: () => void;
   @Local fill: ResourceColor = Color.Transparent;
   @Local private env: NativeEnvironment = nativeEnvironment;
@@ -150,18 +233,37 @@ struct MessageSurface {
     }
     return Color.Transparent;
   }
-  build() {
-    Column() { this.content() }.width(this.own ? undefined : '100%').constraintSize({ maxWidth: this.maximum })
+  @Computed get structuredWidth(): number {
+    if (!this.text.startsWith('>') || this.text.length > 256 || nativeEnvironment.fontScale <= 0) return this.maximum;
+    const blocks = parseMarkdown(this.text);
+    const ui = this.getUIContext();
+    let width = 0;
+    for (const block of blocks) {
+      const quoted = block.kind === 'quote';
+      const paragraph = quoted && block.children.length === 1 ? block.children[0] : block;
+      if (paragraph.kind !== 'paragraph' || paragraph.inlines.some(node => node.kind !== 'text')) return this.maximum;
+      const size = Tokens.userBody + 'fp';
+      for (const line of markdownInlineText(paragraph.inlines).split('\n')) {
+        width = Math.max(width, ui.px2vp(ui.getMeasureUtils().measureText({textContent:line, fontSize:size})));
+      }
+    }
+    return Math.min(this.maximum, Math.ceil(width) + 2 * Tokens.inset + 2);
+  }
+  @Builder surface() {
+    Column() { this.content() }.width(this.own ? (this.structured ? this.structuredWidth : undefined) : '100%').constraintSize({ maxWidth: this.maximum })
       .padding(this.agentPrompt ? { left: Tokens.page, right: Tokens.page, top: Tokens.inset, bottom: Tokens.inset } :
         this.personaReply ? { left: 16, right: 16, top: 12, bottom: 12 } :
-          this.own ? { left: 14, right: 14, top: 10, bottom: 10 } : 0)
+          this.own ? { left: Tokens.inset, right: Tokens.inset, top: 10, bottom: 10 } : 0)
       .backgroundColor(this.surfaceFill())
       .borderRadius(this.own || this.personaReply ? Tokens.bubble : 0)
-      .border(this.own || this.personaReply
-        ? { width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.env.dark), radius: Tokens.bubble }
-        : { width: 0 })
+      .border(!this.agentTranscript && (this.own || this.personaReply) ? { width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.env.dark), radius: Tokens.bubble } : { width: 0 })
       .shadow(this.personaReply ? PhoneStyle.cardElevation(this.env.dark) : { radius: 0, color: Color.Transparent })
-      .id(this.sourceId)
+      .clip(this.own).id(this.sourceId)
+  }
+  build() {
+    if (this.timeHint) {
+      Column() { this.surface() }.onClick(() => this.onTime()).accessibilityDescription(this.timeHint)
+    } else { this.surface() }
   }
 }
 
@@ -246,12 +348,37 @@ interface ReadingFrameOrigin {
   rows: Map<number, MeasuredReadingRow>;
 }
 
+// Long disclosures participate in the transcript's own virtual list. Only nearby batches acquire ArkUI nodes.
+const workBatchSize: number = 6;
+// A failed history page is read again on the next pull at the top, but not more often than this.
+const historyRetryMs: number = 3000;
+const inlineWorkLimit: number = 18;
+interface SlashCommandChoice {
+  name: string;
+  detailKey: string;
+  switchMode: boolean;
+}
+
 class ConversationLine {
+  workBatch?: WorkInspectionStep[];
+  continuation: boolean = false;
+  joinsNext: boolean = false;
   id: string;
   readingId: string;
   message: ChatMessage | undefined;
   card: Record<string, Object> | undefined;
   decision: Decision | undefined;
+  plan?: ConversationPlan;
+  /** The plan stays under the newest content because the owner wrote after it (planPinned). */
+  planPinned: boolean = false;
+  processReply?: ChatMessage;
+  modelChange?: ModelChangePoint;
+  static same(a: ConversationLine, b: ConversationLine): boolean {
+    return a.workBatch === b.workBatch && a.joinsNext === b.joinsNext && a.message === b.message && a.card === b.card && a.decision === b.decision && a.plan === b.plan && a.planPinned === b.planPinned &&
+      a.processReply === b.processReply && a.hasProcess === b.hasProcess && a.soleProcessGroup === b.soleProcessGroup && a.modelChange === b.modelChange;
+  }
+  hasProcess: boolean = false;
+  soleProcessGroup: boolean = false;
   constructor(id: string, message?: ChatMessage, card?: Record<string, Object>, decision?: Decision) {
     this.id = id; this.readingId = message ? 'message:' + (message.itemId || message.id) : id; this.message = message; this.card = card; this.decision = decision;
   }
@@ -274,30 +401,57 @@ export struct Conversation {
   @Param actionsVisible: boolean = false;
   @Param actionsRequest: number = 0;
   @Event onOpenTriage: () => void = () => {};
+  @Event onOpenVoiceSettings: (page: string, row: ResourceRow) => void = (_page: string, _row: ResourceRow): void => {};
   @Event onPlace: (name: string) => void = () => {};
+  @Event onOpenComputer: (row: ResourceRow) => void = () => {};
+  @Event onOpenInChatScreen: (row: ResourceRow) => void = () => {};
   @Event onShowActions: () => void = () => {};
   @Event onHideActions: (request: number) => void = () => {};
+  @Param askSideRequest: number = 0;
+  @Param assistantModelRequest: number = 0;
+  @Param importantTurnsRequest: number = 0;
+  @Local private engineStretches: EngineStretchesLoader = new EngineStretchesLoader();
+  @Local private askSideOpen: boolean = false;
+  @Local private sideListOpen: boolean = false;
+  @Local private sideSheetOpen: boolean = false;
+  @Local private activeSideRow: ResourceRow | undefined = undefined;
+  @Local private pendingSideRow: ResourceRow | undefined = undefined;
+  @Local private assistantModelSheetOpen: boolean = false;
+  @Local private assistantModelSwitchMode: boolean = false;
+  @Local private importantTurnsOpen: boolean = false;
+  @Local private highlightsStore: TimelineHighlightsStore = new TimelineHighlightsStore();
+  @Local private modeMenuRequest: number = 0;
+  private sideContextTarget: string = '';
+  private handledAskSideRequest: number = 0;
+  private handledAssistantModelRequest: number = 0;
+  private handledImportantTurnsRequest: number = 0;
   @Event admission: () => boolean = (): boolean => true;
   @Event onOpenCard: (itemId: string, kind: string) => void = () => {};
   @Event onLongDraftHeader: (floating: boolean) => void = () => {};
   @Event onPrimaryStop: (shown: boolean) => void = () => {};
   @Event onOpenFile: (path: string) => void = () => {};
+  @Event onOpenTerminal: () => void = () => {};
   @Event onLink: (address: string) => void = () => {};
+  @Event onRelated: (row: ResourceRow, anchor?: RelatedReadingPosition) => void = () => {};
+  @Event takeReturnAnchor: () => RelatedReadingPosition | undefined = () => undefined;
+  private relationAnchor: ReadingAnchor | undefined;
+  private relationLoading: boolean = false;
   @Event onOpenResource: (row: ResourceRow) => void = () => {};
   @Local feed: AssistantFeedModel = new AssistantFeedModel();
   @Local look: DeviceLook = deviceLook;
   @Local attachments: ChatAttachments = new ChatAttachments();
   @Local sending: boolean = false;
+  @Local takingOver: boolean = false;
   @Local private dropHighlighted: boolean = false;
-  @Local private talkMode: boolean = false;
-  @Local private talkOverlayVisible: boolean = false;
-  @Local private talkOverlayPhase: TalkCapsulePhase = 'idle';
-  @Local private talkOverlayZone: TalkReleaseZone = 'release-send';
-  @Local private talkOverlayHeard: string = '';
-  @Local private talkOverlayTranscribing: boolean = false;
-  @Local private talkOverlayPulse: number = 0;
+  @Local private droppedRefChips: CrossPaneDropPayload[] = [];
+  private droppedRefSnippets: Map<string, string> = new Map();
+  private droppedChipsTargetKey: string = '';
+  private inlineTextInputActive: boolean = false;
+  private pageTextInputActive: boolean = false;
+  @Local private voiceHost: ConversationVoiceCoordinator = new ConversationVoiceCoordinator();
   @Local private handPref: NativeHandPreference = nativeHandPreference;
   @Local private readAloud: NativeReadAloudController = nativeReadAloud;
+  @Local private translationStore: ReplyTranslationStore = replyTranslationStore;
   @Local private docScannerSheet: boolean = false;
   private docScannerOwner: ClientModel | undefined = undefined;
   private docScannerGeneration: number = 0;
@@ -312,7 +466,11 @@ export struct Conversation {
   @Local branchPartial: boolean = false;
   @Local branchSwitchers: Record<string, BranchSwitcherState> = {};
   @Local tailDisclosure: TailDisclosureState | null = null;
+  @Local private branchPickerOpen: boolean = false;
+  @Local private branchPickerGroup: BranchGroupMeta | undefined = undefined;
+  @Local private mentionMenu: MentionMenuModel = new MentionMenuModel();
   private revisionKey: string = '';
+  private revisionVersion: number = -1;
   private revisionContextKey: string = '';
   private revisionVisibilityRevision: number = 0;
   private revisionMenuLease: ConversationRevisionLease | undefined = undefined;
@@ -320,12 +478,28 @@ export struct Conversation {
   private mounted: boolean = false;
   private focusTimer: number = -1;
   @Local lines: ConversationLine[] = [];
+  private photoDialog: promptAction.DialogController | undefined;
+  private annotationDialog: promptAction.DialogController | undefined;
+  private annotationDialogId: number = -1;
+  private annotationUiContext: UIContext | undefined = undefined;
+  @Local photoOpen: boolean = false;
   @Local imageGallery: MessageImageGalleryEntry[] = [];
   private imageIndices: Map<string, number> = new Map();
   private feedKey: string = '';
   private feedTimer: number = -1;
   @Local expanded: string[] = [];
   @Local private unfoldedBubbles: string[] = [];
+  @Local private botmuxMode: BotmuxDisplayMode = 'decode';
+  @Local private turnReviewOpen: boolean = false;
+  @Local private turnReviewChanges: TurnChangeSet | undefined = undefined;
+  @Local private turnReviewTargetPath: string = '';
+  @Local timeMessageId: string = '';
+  @Local workReady: boolean = false;
+  private workTarget: string = '';
+  private shownPlanReport: string = '';
+  private readingPlan: string = '';
+  private beforePlan: string = '';
+  private workView: ClientViewLease | undefined;
   private scroller: Scroller = new Scroller();
   private readingLease: ClientViewLease | undefined;
   private readingKey: string = '';
@@ -345,6 +519,7 @@ export struct Conversation {
   private lastReadingFrame: ReadingFrameOrigin | undefined;
   private priorReadingFrame: ReadingFrameOrigin | undefined;
   private scrollingByHand: boolean = false;
+  private lastDragSample: number = 0;
   private lastManualAnchor: ReadingAnchor | undefined = undefined;
   private manuallyReading: boolean = false;
   private selectedReadingLine: string = '';
@@ -358,6 +533,14 @@ export struct Conversation {
   private liftScope: string = '';
   private readingCursors: Set<string> = new Set();
   @Local readingFailed: boolean = false;
+  private inspectingWork: boolean = false;
+  private inspectionRevision: number = 0;
+  @Local openProcesses: string[] = [];
+  @Local closedSoloGroups: string[] = [];
+  private processRevision: number = 0;
+  private documents: ConversationMarkdownCache = new ConversationMarkdownCache();
+  private workBatches: WeakMap<ToolTurnProjection, WorkInspectionStep[][]> = new WeakMap();
+  private hiddenProcessAnchors: Map<string, string> = new Map();
   private firstVisibleIndex: number = 0;
   private lastVisibleIndex: number = -1;
   private searchedHit: string = '';
@@ -372,11 +555,7 @@ export struct Conversation {
       (line.message.id === hit || line.message.itemId === hit || (line.message.role === 'recap' && line.message.recaps.some((recap) => recap.id === hit))));
     if (direct >= 0) return direct;
     return this.lines.findIndex((line:ConversationLine) => {
-      if (!line.message?.work || !line.message.raw.startsWith('[')) return false;
-      try {
-        const items = JSON.parse(line.message.raw) as Object[];
-        return Array.isArray(items) && items.some((item:Object) => Wire.text(Wire.record(item),'id') === hit);
-      } catch (_) { return false; }
+      return line.message?.work?.events.some((item: TranscriptItem) => item.id === hit) === true;
     });
   }
   private clearSearchHighlight(): void {
@@ -428,6 +607,7 @@ export struct Conversation {
   private anchor: ReadingAnchor = { id: '', offset: 0, atEnd: true };
   private showWelcome(): boolean {
     return this.model.selected.kind === 'conversation' && this.active && this.model.connected && this.model.transcriptHistoryReady &&
+      this.model.itemsAnchored && !this.model.itemsPageError &&
       !this.viewingHistory && this.tailDisclosure === null &&
       !this.model.hasMoreMessages && !this.lines.length && !this.model.error && !this.feed.error;
   }
@@ -435,32 +615,115 @@ export struct Conversation {
     return this.composerAvailable() && !this.model.draftLoading && !this.model.draft && !this.model.sourceContext &&
       !this.attachments.busy && !this.attachments.attachments.length && !this.sending;
   }
+  private resumeHistory?: () => void;
+  private timelinePending: boolean = false;
+  private autoPageCursor: number = -1;
+  private revealOlder: boolean = false;
+  @Local earlierFailed: boolean = false;
+  private earlierFailedAt: number = 0;
+  private userScrolling: boolean = false;
+  private followEpoch: number = -1;
+  private tailMarker: string = '';
+  @Local unseenLatest: boolean = false;
+  // The feed notice and Load more rows are always in the list, empty when unused. A notice or the control coming and
+  // going would otherwise shift every row index, and the list keeps indices, not content (docs/lessons/harmony.md).
   private readingPrefix(): number {
-    return (this.readingFailed ? 1 : 0) + (this.feed.error && this.feed.error !== this.model.error ? 1 : 0) + (this.showWelcome() ? 1 : 0) + (this.model.hasMoreMessages || this.feed.nextCursor ? 1 : 0);
+    return (this.model.selected.kind === 'conversation' ? 1 : 0) + 2;
   }
   private saveReading(): void {
     if (!this.readingRestoring && this.readingLease?.valid()) this.readingLease.write(JSON.stringify(this.lastManualAnchor || this.anchor)).catch(() => {});
   }
+  @Local dismissedNextStep: string = '';
+  @Local answeredNextStepId: string = '';
+  @Local nextStepAnswer: string = '';
+  @Local nextStepStateReady: boolean = false;
+  private selectedNextStep(message: ChatMessage): string {
+    return message.nextStep?.selected || (message.id === this.answeredNextStepId ? this.nextStepAnswer : '');
+  }
+  private nextStepCurrent(message: ChatMessage): boolean {
+    return this.sendCurrent() && !this.selectedNextStep(message) && this.dismissedNextStep !== message.id && message.ownerTarget === this.model.target() &&
+      this.model.messages.some((row: ChatMessage) => row.id === message.id && !!row.nextStep &&
+        JSON.stringify(row.nextStep) === JSON.stringify(message.nextStep));
+  }
+  private dismissNextStep(message: ChatMessage): void {
+    if (!this.nextStepCurrent(message)) return;
+    this.dismissedNextStep = message.id;
+    this.syncTimeline();
+    void this.model.captureView('next-step:' + this.model.target()).write(message.id).catch(() => {});
+  }
+  private canSendNextStep(): boolean {
+    return this.nextStepStateReady && !this.sending && !this.model.draftLoading && !this.model.decision && this.model.canSend() &&
+      !['pending', 'unknown'].includes(this.model.operationState);
+  }
+  private async useNextStep(message: ChatMessage, label: string): Promise<void> {
+    if (!this.canSendNextStep() || !this.nextStepCurrent(message)) return;
+    const model = this.model, owner = this.composerOwnerKey(), epoch = this.readingEpoch;
+    const current = (): boolean => this.model === model && this.composerOwnerKey() === owner &&
+      this.readingEpoch === epoch && this.nextStepCurrent(message);
+    this.sending = true;
+    try {
+      if (await model.send(current, label) && current()) {
+        this.answeredNextStepId = message.id; this.nextStepAnswer = label;
+        void model.captureView('next-step:' + model.target()).write(JSON.stringify({id:message.id,answer:label})).catch(() => {});
+      }
+    } catch (error) { if (current()) model.reportError(error as Error); }
+    finally { this.sending = false; }
+  }
   private syncReading(): void {
     const key = JSON.stringify([this.model.scope(), this.model.target()]);
-    if (this.readingKey === key) return;
-    this.talkMode = false; this.talkOverlayVisible = false; this.talkOverlayHeard = ''; this.talkOverlayTranscribing = false;
-    this.manuallyReading = false; this.selectedReadingLine = ''; this.readingMenuLine = ''; this.tailPosition = undefined;
-    this.measuredRows.clear(); this.precedingRows.clear();
-    this.lastReadingFrame = undefined; this.priorReadingFrame = undefined; if (this.ownedLift) this.closeOwnedLift();
-    this.saveReading(); this.lastManualAnchor = undefined; this.scrollingByHand = false; this.jumpAvailable = false; this.lastVisibleIndex = -1; this.readingKey = key; this.searchedHit = ''; this.seekingHit = ''; if (this.highlightedLine) this.clearSearchHighlight();
-    const epoch = ++this.readingEpoch, lease = this.model.captureView('reading:' + this.model.target());
-    this.readingLease = lease; this.readingCursors.clear(); this.readingFetching = false; this.readingRestoring = true; this.readingAnchorReady = false; this.readingFailed = false;
-    lease.read().then((value: string) => {
-      if (epoch !== this.readingEpoch || key !== this.readingKey || !lease.valid()) return;
-      this.anchor = parseReadingAnchor(value); this.atEnd = this.anchor.atEnd; this.readingAnchorReady = true;
-      if (this.anchor.id && !this.atEnd) this.lastManualAnchor = { id: this.anchor.id, offset: this.anchor.offset, atEnd: false };
-      this.scheduleReading();
-    }).catch(() => {
-      if (epoch !== this.readingEpoch || key !== this.readingKey || !lease.valid()) return;
-      this.readingFailed = true;
-      if (this.searchHitId || this.decisionTool !== undefined) this.scheduleReading();
-    });
+    if (!this.active || this.readingKey === key) return;
+    this.voiceHost?.reset();
+    this.saveReading();
+    this.manuallyReading = false; this.selectedReadingLine = ''; this.lastManualAnchor = undefined;
+    this.documents = new ConversationMarkdownCache();
+    if (this.resumeHistory) this.releaseHistoryRendering();
+    const epoch = ++this.readingEpoch;
+    this.readingKey = key;
+    this.inspectionRevision++; this.inspectingWork = false; this.readingPlan = ''; this.beforePlan = '';
+    this.followEpoch = -1; this.userScrolling = false; this.scrollingByHand = false; this.unseenLatest = false; this.tailMarker = '';
+    const position = this.takeReturnAnchor();
+    this.relationAnchor = position;
+    this.relationLoading = false;
+    this.openProcesses = position?.openProcesses || [];
+    this.expanded = position?.expandedTools || [];
+    this.closedSoloGroups = position?.closedSoloGroups || [];
+    this.hiddenProcessAnchors.clear();
+    this.autoPageCursor = -1; this.earlierFailed = false; this.readingLoading = false; this.revealOlder = false;
+    this.retirePhoto();
+    this.timeMessageId = '';
+    this.branchPickerOpen = false;
+    this.branchPickerGroup = undefined;
+    this.mentionMenu?.close();
+    this.atEnd = true; this.firstVisibleIndex = 0; this.lastVisibleIndex = 0;
+    this.dismissedNextStep = ''; this.answeredNextStepId = ''; this.nextStepAnswer = ''; this.nextStepStateReady = false;
+    const saved = this.model.captureView('next-step:' + this.model.target());
+    const current = (): boolean => saved.valid() && this.readingEpoch === epoch && this.readingKey === key;
+    void saved.read().then((value: string) => {
+      if (!value || !current() || this.dismissedNextStep) return;
+      if (value.startsWith('{')) {
+        const record = Wire.parse(value);
+        this.answeredNextStepId = Wire.text(record,'id'); this.nextStepAnswer = Wire.text(record,'answer');
+      } else this.dismissedNextStep = value;
+      this.syncTimeline();
+    }).catch(() => {}).finally(() => { if (current()) this.nextStepStateReady = true; });
+    this.readingLease = undefined; this.readingCursors.clear(); this.readingFetching = false;
+    this.readingAnchorReady = true; this.readingFailed = false; this.readingRestoring = false;
+    if (this.model.selected.kind === 'conversation') {
+      const lease = this.model.captureView('reading:' + this.model.target());
+      this.readingLease = lease; this.readingCursors.clear(); this.readingFetching = false; this.readingRestoring = true; this.readingAnchorReady = false; this.readingFailed = false;
+      lease.read().then((value: string) => {
+        if (epoch !== this.readingEpoch || key !== this.readingKey || !lease.valid()) return;
+        this.anchor = parseReadingAnchor(value); this.atEnd = this.anchor.atEnd; this.readingAnchorReady = true;
+        if (this.anchor.id && !this.atEnd) this.lastManualAnchor = { id: this.anchor.id, offset: this.anchor.offset, atEnd: false };
+        this.scheduleReading();
+      }).catch(() => {
+        if (epoch !== this.readingEpoch || key !== this.readingKey || !lease.valid()) return;
+        this.readingFailed = true;
+        if (this.searchHitId || this.decisionTool !== undefined) this.scheduleReading();
+      });
+    } else if (this.searchHitId || this.decisionTool !== undefined) this.scheduleReading();
+    else if (this.relationAnchor) this.atEnd = false;
+    else this.followReading();
   }
   private scheduleReading(): void {
     const epoch = this.readingEpoch;
@@ -498,6 +761,65 @@ export struct Conversation {
       if (before === after || results.some((ok: boolean) => ok === false)) this.readingFailed = true;
     } finally { if (epoch === this.readingEpoch) { this.readingFetching = false; if (!this.readingFailed) this.scheduleReading(); } }
   }
+  @Monitor('model.chatHistoryLoading') chatHistoryLoaded(): void {
+    if (!this.model.chatHistoryLoading) this.restoreRelationAnchor();
+  }
+  private restoreRelationAnchor(): void {
+    const anchor = this.relationAnchor;
+    if (!anchor || !this.active || this.relationLoading || this.model.chatHistoryLoading) return;
+    const epoch = this.readingEpoch;
+    this.atEnd = false;
+    const current = (): boolean => this.active && epoch === this.readingEpoch && this.relationAnchor === anchor;
+    const visibleId = this.hiddenProcessAnchors.get(anchor.id) || anchor.id;
+    const found = this.lines.some(line => line.readingId === visibleId);
+    if (!found && !this.model.transcriptHistoryReady) return;
+    if (!found && this.model.connected && this.model.hasMoreMessages) {
+      const before = this.model.oldestTranscriptSeq;
+      this.relationLoading = true;
+      this.model.loadOlder().then((ok: boolean) => {
+        if (!current()) return;
+        if (!ok || before === this.model.oldestTranscriptSeq) this.jumpToLatest();
+      }).finally(() => {
+        if (epoch !== this.readingEpoch) return;
+        this.relationLoading = false;
+        if (current()) this.syncTimeline();
+      });
+      return;
+    }
+    if (!found) { this.jumpToLatest(); return; }
+    this.relationLoading = true;
+    this.getUIContext().postFrameCallback(new ConversationFrame(() => {
+      if (epoch !== this.readingEpoch) return;
+      if (!current()) { this.relationLoading = false; return; }
+      const targetId = this.hiddenProcessAnchors.get(anchor.id) || anchor.id;
+      const target = this.lines.findIndex(line => line.readingId === targetId);
+      if (target < 0) { this.relationLoading = false; this.restoreRelationAnchor(); return; }
+      const wantedY = targetId === anchor.id ? anchor.offset : 0;
+      this.scroller.scrollToIndex(target + this.readingPrefix(), false, ScrollAlign.START,
+        {extraOffset:LengthMetrics.vp(targetId === anchor.id ? -anchor.offset : 0)});
+      // Virtual rows before the target can still have estimated heights at scrollToIndex.
+      // Once it is laid out, correct its measured position without overriding a new gesture.
+      this.getUIContext().postFrameCallback(new ConversationFrame(() => {
+        if (epoch !== this.readingEpoch) return;
+        this.relationLoading = false;
+        if (!current()) return;
+        this.relationAnchor = undefined;
+        const index = this.lines.findIndex(line => line.readingId === targetId);
+        if (index < 0) return;
+        try {
+          const rect = this.scroller.getItemRect(index + this.readingPrefix());
+          const delta = rect.y - wantedY;
+          if (rect.height > 0 && Number.isFinite(delta) && Math.abs(delta) > 0.5) this.scroller.scrollBy(0, delta);
+        } catch (_) { /* The list may have detached before the layout callback. */ }
+      }));
+    }));
+  }
+  private relatedReadingPosition(): RelatedReadingPosition | undefined {
+    const anchor = this.atEnd ? undefined : this.visibleReadingAnchor();
+    if (!anchor) return undefined;
+    return {id:anchor.id, offset:anchor.offset, atEnd:anchor.atEnd, openProcesses:this.openProcesses.slice(),
+      expandedTools:this.expanded.slice(), closedSoloGroups:this.closedSoloGroups.slice()};
+  }
   private readingProgress(): string { return JSON.stringify([this.model.transcriptItems().map((item) => item.id), this.model.hasMoreMessages, this.feed.nextCursor]); }
   private visibleReadingAnchor(): ReadingAnchor | undefined {
     const prefix = this.readingPrefix(), index = Math.max(prefix, this.firstVisibleIndex), line = this.lines[index - prefix];
@@ -508,22 +830,50 @@ export struct Conversation {
     } catch (_) {}
     return undefined;
   }
-  private async loadEarlier(): Promise<void> {
-    if (!this.active || this.readingLoading || this.readingRestoring) return;
-    const anchor = this.visibleReadingAnchor(), owner = this.model, generation = owner.connectionGeneration(), scope = owner.scope(), target = owner.target();
+  private async loadEarlier(manual: boolean = true): Promise<void> {
+    if (!this.active || !this.model.connected) return;
+    if (this.readingLoading) { if (manual) this.revealOlder = true; return; }
+    const anchor = this.visibleReadingAnchor(), known = new Set(this.lines.map(line => line.readingId));
+    const owner = this.model, generation = owner.connectionGeneration(), scope = owner.scope(), target = owner.target();
     const epoch = this.readingEpoch, key = this.readingKey, motion = this.readingMotion;
-    const valid = (): boolean => this.active && this.model === owner && owner.owns(generation, scope) && owner.target() === target && this.readingEpoch === epoch && this.readingKey === key && this.readingMotion === motion;
-    this.atEnd = false; this.readingLoading = true;
+    const valid = (): boolean => this.active && this.model === owner && owner.owns(generation, scope) && owner.target() === target &&
+      this.readingEpoch === epoch && this.readingKey === key && this.readingMotion === motion;
+    this.atEnd = false; this.readingLoading = true; this.earlierFailed = false; this.revealOlder = manual;
     try {
-      await Promise.all([owner.hasMoreMessages ? owner.loadOlder() : Promise.resolve(true), this.feed.nextCursor ? this.feed.loadMore() : Promise.resolve(true)]);
-      if (anchor && valid()) this.getUIContext().postFrameCallback(new ConversationFrame(() => {
+      let boundary = 0;
+      do {
+        const before = owner.oldestTranscriptSeq, cursor = this.feed.nextCursor;
+        const results = await Promise.all([owner.hasMoreMessages ? owner.loadOlder() : Promise.resolve(true),
+          cursor ? this.feed.loadMore() : Promise.resolve(true)]);
         if (!valid()) return;
-        const index = readingAnchorIndex(this.lines.map((line: ConversationLine) => line.readingId), anchor);
-        if (index < 0) return;
-        this.scroller.scrollToIndex(index + this.readingPrefix(), false, ScrollAlign.START, { extraOffset: LengthMetrics.vp(-anchor.offset) });
-        this.anchor = anchor; this.atEnd = false;
-      }));
-    } finally { this.readingLoading = false; }
+        // A gesture keeps its momentum: the older rows go in when it settles, above the row the reader is on (finishScroll).
+        if (this.userScrolling && !this.revealOlder) this.timelinePending = true;
+        else { this.syncTimeline(); boundary = this.lines.findIndex(line => known.has(line.readingId)); }
+        const stalled = owner.oldestTranscriptSeq === before && this.feed.nextCursor === cursor;
+        this.earlierFailed = results.some(ok => !ok) || (stalled && boundary === 0 && (owner.hasMoreMessages || !!this.feed.nextCursor));
+        if (this.earlierFailed) this.earlierFailedAt = Date.now();
+        if (boundary !== 0 || !this.revealOlder || this.earlierFailed) break;
+      } while (owner.hasMoreMessages || this.feed.nextCursor);
+      if (!valid()) return;
+      const reveal = this.revealOlder && boundary > 0;
+      let destination: ReadingAnchor | undefined = anchor;
+      if (reveal) {
+        let index = boundary - 1;
+        for (let i = index; i >= 0; i--) {
+          if (this.lines[i].message?.role === 'user') { index = i; break; }
+        }
+        destination = { id:this.lines[index].readingId, offset:0, atEnd:false };
+      }
+      if (destination && (reveal || !this.userScrolling)) {
+        const focus = destination;
+        this.getUIContext().postFrameCallback(new ConversationFrame(() => {
+          if (!valid()) return;
+          const index = this.lines.findIndex(line => line.readingId === focus.id);
+          if (index < 0) return;
+          this.scroller.scrollToIndex(index + this.readingPrefix(), false, ScrollAlign.START, { extraOffset:LengthMetrics.vp(-focus.offset) });
+        }));
+      }
+    } finally { if (epoch === this.readingEpoch) { this.readingLoading = false; this.revealOlder = false; } }
   }
   private retryReading(): void {
     if (!this.readingAnchorReady) { this.readingKey = ''; this.syncReading(); }
@@ -531,7 +881,9 @@ export struct Conversation {
   }
   private recordReading(start: number): void {
     if (!this.active || this.readingRestoring) return;
-    this.atEnd = this.scroller.isAtEnd();
+    // A growing or newly laid out Agent transcript can be off the bottom before the pending scroll runs.
+    // Only a user gesture or an explicit navigation target detaches it from the latest output.
+    if (this.model.selected.kind !== 'session') this.atEnd = this.scroller.isAtEnd();
     this.updateJumpAvailability();
     const prefix = this.readingPrefix(), index = Math.max(prefix, start), line = this.lines[index - prefix];
     if (!line) return;
@@ -554,6 +906,14 @@ export struct Conversation {
     this.readingMotion++; this.scrollingByHand = true;
     if (this.searchHitId && this.seekingHit) this.readingRestoring = false;
   }
+  private sampleDragAnchor(): void {
+    if (!this.scrollingByHand) return;
+    const now = Date.now();
+    if (now - this.lastDragSample < 100) return;
+    this.lastDragSample = now;
+    this.recordReading(this.firstVisibleIndex);
+  }
+
   private finishReadingMotion(): void {
     if (!this.scrollingByHand) return;
     this.scrollingByHand = false;
@@ -839,6 +1199,26 @@ export struct Conversation {
     };
     observer.on('didLayout', afterLayout);
   }
+  private approachHistory(start: number): void {
+    if (start < this.firstVisibleIndex) this.pageHistory(start);
+  }
+  /** At the top, a pull reads the next page even when the list did not move; a failed page is read again. */
+  private pullHistory(offset: number): void {
+    if (offset < 0 && this.firstVisibleIndex < this.readingPrefix()) this.pageHistory(this.firstVisibleIndex);
+  }
+  private reachedEarliest(): void {
+    if (this.userScrolling) this.pageHistory(this.firstVisibleIndex);
+  }
+  /** Read the next older page as the reader nears the top. Each page is read once, unless its read failed. */
+  private pageHistory(start: number): void {
+    const cursor = this.model.oldestTranscriptSeq;
+    const retry = this.earlierFailed && Date.now() - this.earlierFailedAt >= historyRetryMs;
+    if (this.model.selected.kind !== 'session' || !this.userScrolling || this.atEnd ||
+      this.readingLoading || !this.model.hasMoreMessages || cursor <= 0 || (this.autoPageCursor === cursor && !retry) ||
+      start > this.readingPrefix() + 5) return;
+    this.autoPageCursor = cursor;
+    void this.loadEarlier(false);
+  }
   @Local atEnd: boolean = true;
   @Local jumpAvailable: boolean = false;
   @Local private latestPressed: boolean = false;
@@ -857,7 +1237,11 @@ export struct Conversation {
       const epoch = this.readingEpoch, motion = this.readingMotion;
       this.getUIContext().postFrameCallback(new ConversationFrame(() => {
         if (!this.active || this.readingEpoch !== epoch || this.readingRestoring || this.showWelcome()) return;
-        if (this.atEnd && this.readingMotion === motion) this.scroller.scrollEdge(Edge.Bottom);
+        if (this.atEnd && this.readingMotion === motion) {
+          Motion.run(this.getUIContext(), Motion.keyboard(this.environment), () => {
+            this.scroller.scrollEdge(Edge.Bottom);
+          });
+        }
       }));
     }
   }
@@ -883,15 +1267,32 @@ export struct Conversation {
       this.jumpAvailable = last.height > 0 && last.y + last.height - this.transcriptHeight > 100;
     } catch (_) { /* The row can leave the viewport between the index and geometry callbacks. */ }
   }
+  private userScroll(offset: number, source: ScrollSource): void {
+    if (!offset || ![ScrollSource.DRAG, ScrollSource.FLING, ScrollSource.OTHER_USER_INPUT,
+      ScrollSource.SCROLL_BAR, ScrollSource.SCROLL_BAR_FLING].includes(source)) return;
+    this.trackScrollMotion(offset, source);
+    this.userScrolling = true;
+    this.relationAnchor = undefined;
+    if (offset < 0) this.atEnd = false;
+    if (!this.atEnd && !this.resumeHistory) this.trackHistoryRendering(this.lastVisibleIndex);
+  }
+  private reachedLatest(): void {
+    if (!this.active || this.relationAnchor || this.photoOpen || !this.scroller.isAtEnd()) return;
+    this.atEnd = true; this.unseenLatest = false;
+  }
   private jumpToLatest(): void {
-    if (this.readingHeader && this.headerOwner && this.admission()) this.readingHeader.jumped(this.headerOwner);
-    this.manuallyReading = false;
-    this.tailPosition = undefined;
-    this.readingMotion++; this.scrollingByHand = false; this.lastManualAnchor = undefined;
-    this.atEnd = true;
-    this.anchor.atEnd = true;
-    this.jumpAvailable = false;
+    this.relationAnchor = undefined;
+    if (this.readingHeader && this.headerOwner) this.readingHeader.overlay(this.headerOwner,'jump',false);
+    this.readingMotion++; this.inspectionRevision++; this.inspectingWork = false; this.userScrolling = false;
+    this.tailPosition = undefined; this.scrollingByHand = false; this.lastManualAnchor = undefined; this.jumpAvailable = false;
+    if (this.anchor) this.anchor.atEnd = true;
+    this.followEpoch = -1;
+    this.atEnd = true; this.unseenLatest = false;
+    if (this.resumeHistory) this.releaseHistoryRendering();
+    if (this.timelinePending) this.syncTimeline();
+    if (this.readingPlan) this.setPlanReading(this.readingPlan, false);
     this.scroller.scrollEdge(Edge.Bottom);
+    this.followReading();
   }
   private smoothJumpToLatest(): void {
     Haptics.tap();
@@ -901,6 +1302,33 @@ export struct Conversation {
   readingOverlayChanged():void {
     this.readingHeader?.overlay(this.headerOwner,'chat-editor',this.questions.shown || this.attachmentSheet || this.draftEditorOpen ||
       this.modeMenuOpen || this.searchPresented || this.fieldFocused || !!this.selectedReadingLine);
+  }
+  private releaseHistoryRendering(): void {
+    const resume = this.resumeHistory;
+    this.resumeHistory = undefined;
+    resume?.();
+  }
+  private trackHistoryRendering(last: number): void {
+    const hold = this.active && this.userScrolling && !this.atEnd &&
+      this.model.selected.kind === 'session' && (this.scrollingByHand || last < this.readingPrefix() + this.lines.length - 1);
+    if (hold && !this.resumeHistory) this.resumeHistory = this.model.holdHistoryRendering();
+    else if (!hold && this.resumeHistory) this.releaseHistoryRendering();
+  }
+  private finishScroll(): void {
+    if (this.userScrolling) this.reachedLatest();
+    if (this.scrollingByHand) {
+      this.recordReading(this.firstVisibleIndex);
+      this.rememberTailPosition();
+    }
+    this.lastDragSample = 0;
+    this.finishReadingMotion();
+    this.userScrolling = false;
+    if (this.resumeHistory) this.releaseHistoryRendering();
+    if (this.timelinePending) this.syncTimeline();
+    this.tailLayoutChanged();
+  }
+  private tailLayoutChanged(): void {
+    if (this.active && this.atEnd && !this.userScrolling && !this.scroller.isAtEnd()) this.followReading();
   }
   @Local availableHeight: number = 800;
   @Local availableWidth: number = 360;
@@ -916,6 +1344,41 @@ export struct Conversation {
   @Local modeMenuOpen:boolean=false;
   @Local draftEditorFocused: boolean = false;
   private inlineField: TextAreaController = new TextAreaController();
+  @Local private inlineDraftLines: number = 1;
+  private inlineLayoutObserver?: UIObserver;
+  private readonly readInlineLayout = (): void => {
+    if (!this.fieldFocused || this.draftEditorOpen || !this.active) return;
+    const count = this.inlineField.getTextContentLineCount();
+    if (Number.isFinite(count) && count >= 0) {
+      const lines = Math.max(1, Math.min(7, count));
+      if (lines !== this.inlineDraftLines) this.inlineDraftLines = lines;
+    }
+  };
+  private setComposerTextInputFocus(page: boolean, focused: boolean): void {
+    if (page) {
+      if (this.pageTextInputActive === focused) return;
+      this.pageTextInputActive = focused;
+    } else {
+      if (this.inlineTextInputActive === focused) return;
+      this.inlineTextInputActive = focused;
+    }
+    if (focused) this.environment.enterTextInput();
+    else this.environment.leaveTextInput();
+  }
+  private focusInlineEditor(): void {
+    this.fieldFocused = true;
+    if (!this.inlineLayoutObserver) {
+      // Nested conversation pages share the accessibility id. Read only this focused
+      // controller after the window's layout; never select a text field by that shared id.
+      this.inlineLayoutObserver = this.getUIContext().getUIObserver();
+      this.inlineLayoutObserver.on('didLayout', this.readInlineLayout);
+    }
+    this.readInlineLayout();
+  }
+  private releaseInlineLayout(): void {
+    this.inlineLayoutObserver?.off('didLayout', this.readInlineLayout);
+    this.inlineLayoutObserver = undefined;
+  }
   private composingReturn: boolean = false;
   private allowLineBreak: boolean = false;
   private returnKeyMode: string = '';
@@ -929,6 +1392,15 @@ export struct Conversation {
   private parkedStart: number = 0;
   private parkedEnd: number = 0;
   private refocusInline: boolean = false;
+  @Local editorDismissed: boolean = false;
+  private editorController: TextAreaController = new TextAreaController();
+  private dismissEditor(): void {
+    if (!this.fieldFocused) return;
+    this.editorDismissed = true;
+    this.editorController.stopEditing();
+    this.getUIContext().getFocusController().clearFocus();
+    this.fieldFocused = false;
+  }
   @Local composerWidth: number = 360;
   @Local composerFrameWidth: number = 0;
   @Local composerFrameHeight: number = 0;
@@ -937,6 +1409,10 @@ export struct Conversation {
   @Local decisionPager: DecisionPager = new DecisionPager();
   @Local questions: QuestionWorkspace = new QuestionWorkspace();
   @Local questionInset: number = 0;
+  @Local private reanswerOpen: boolean = false;
+  @Local private reanswerTarget: DelegatedAnswer | undefined = undefined;
+  @Local private reanswerBusy: boolean = false;
+  @Local private reanswerError: string = '';
   private questionNodeId: string = 'chat.question.' + util.generateRandomUUID();
   private questionLayoutReady: boolean = false;
   private presentedQuestion: QuestionSheet | undefined;
@@ -958,22 +1434,23 @@ export struct Conversation {
   @Computed get restingSize(): ComposerSize { return restingComposerSize(this.environment.fontScale, this.environment.isCompactSlab); }
   private composerActionSize(): number { return this.composerAvailable() ? this.restingSize.target : Tokens.touch; }
   private inlineKeyboardAction(): boolean { return this.fieldFocused || this.environment.keyboardHeightPx > 0; }
-  private leftActionWidth(size: number): number { return !this.model.demo || this.showContextMenu ? size : 0; }
+  private leftActionWidth(size: number): number { return size; }
   private hasComposerAction(): boolean {
-    return this.primaryStop() || this.sending || !!this.model.draft.trim() || this.attachments.attachments.length > 0 || !!this.model.sourceContext;
+    return this.sending || !!this.model.draft.trim() || this.attachments.attachments.length > 0 || !!this.model.sourceContext || this.primaryStop();
   }
   private trailingActionWidth(size: number): number {
     const explicitlyExpanded = this.fieldFocused || this.modeMenuOpen || this.model.draft.length > 0 ||
       this.attachments.attachments.length > 0 || !!this.model.sourceContext;
-    const micWidth = this.talkMode && !explicitlyExpanded && this.composerAvailable() ? 0 : size;
+    const micWidth = this.voiceHost?.talkMode && !explicitlyExpanded && this.composerAvailable() ? 0 : size;
     return micWidth + (this.hasComposerAction() ? Tokens.touch : 0);
   }
   private expandedComposer(): boolean {
+    if (this.fieldFocused || this.modeMenuOpen || (!this.editorDismissed && this.model.draft.length > 0) ||
+      this.attachments.attachments.length > 0 || !!this.model.sourceContext) return true;
     const candidate = this.environment.keyboardHeightPx === 0 && this.composerAvailable() ? this.restingSize.target : Tokens.touch;
     const leading = this.leftActionWidth(candidate);
     const available = this.composerWidth - leading - this.trailingActionWidth(candidate) - (leading ? 2 : 1) * Tokens.gap;
-    return this.fieldFocused || this.modeMenuOpen || this.model.draft.length > 0 || this.attachments.attachments.length > 0 ||
-      !!this.model.sourceContext || available < Tokens.minimumInput;
+    return available < Tokens.minimumInput;
   }
   private restingComposer(): boolean {
     return this.environment.keyboardHeightPx === 0 && !this.expandedComposer() && this.composerAvailable();
@@ -1052,9 +1529,13 @@ export struct Conversation {
       leading + (leading ? Tokens.gap : 0);
     return Math.ceil(width * this.composerColumns() / this.composerWidth);
   }
-  private primaryStop(): boolean { return this.composerAvailable() && this.model.canStop() && !this.model.draft.trim() && !this.model.hasSendableContext() && !this.attachments.attachments.length; }
-  @Monitor('active', 'model.selected', 'model.sessions', 'model.connected', 'model.draft', 'model.decision', 'attachments.attachments', 'model.interruptPendingKey')
-  primaryStopChanged(): void { this.onPrimaryStop(this.active && this.primaryStop()); }
+  private primaryStop(): boolean {
+    return !this.model.draft.trim() && !this.attachments.attachments.length && this.composerAvailable() &&
+      !this.model.hasSendableContext() && this.model.canStop();
+  }
+  @Computed get stopActionVisible(): boolean { return this.active && this.primaryStop(); }
+  @Monitor('stopActionVisible')
+  primaryStopChanged(): void { this.onPrimaryStop(this.stopActionVisible); }
   private maxControlsHeight(): number {
     // The shell already resizes this view to the top of the IME.
     if (this.environment.keyboardHeightPx > 0) return this.availableHeight;
@@ -1067,6 +1548,10 @@ export struct Conversation {
   @Local agentComposerHeight: number = 0;
   @Local private assistantFooterHeight: number = 0;
   @Local private assistantDockVisible: boolean = false;
+  @Local private spaceCats: ConversationCategories | null = null;
+  @Local private spaceCatsTarget: string = '';
+  @Local private spaceCatsBusy: boolean = false;
+  private spaceCatsSeq: number = 0;
   private mainDockSpace():number {
     const row=this.model.selected, env=this.environment, ui=this.getUIContext();
     if (!this.model.mainId || row.kind!=='conversation' || row.id!==this.model.mainId ||
@@ -1164,23 +1649,37 @@ export struct Conversation {
   }
   private preserveInput(event: ClickEvent): boolean { return this.fieldFocused && event.source === SourceType.TouchScreen; }
   private assignChooser(session: ComposerOverlaySession): void {
-    this.chooserItems = session.kind === 'attachments' ? [
-      new ComposerChoice(session, 'photos', tr('photos'), Symbols.apps),
-      new ComposerChoice(session, 'files', tr('files'), Symbols.document),
-      new ComposerChoice(session, 'knowledge', tr('knowledge'), Symbols.document),
-      new ComposerChoice(session, 'todo', tr('todos'), Symbols.calendar),
-      new ComposerChoice(session, 'inbox', tr('inbox'), Symbols.inbox)
-    ] : this.actionItems.map((item: SheetInfo, index: number) => new ComposerChoice(session, String(index), item.title, undefined, item.action));
-    if (session.kind === 'attachments') {
-      if (NativeVisionTools.isOcrSupported()) {
+    if (session.kind === 'attachments' && this.model.demo) {
+      this.chooserItems = [
+        new ComposerChoice(session, 'demo_annotate', tr('image_editor_demo_entry'), $r('sys.symbol.paintbrush_pointed'))
+      ];
+    } else {
+      this.chooserItems = session.kind === 'attachments' ? [
+        new ComposerChoice(session, 'photos', tr('photos'), Symbols.apps),
+        new ComposerChoice(session, 'files', tr('files'), Symbols.document),
+        new ComposerChoice(session, 'knowledge', tr('knowledge'), Symbols.document),
+        new ComposerChoice(session, 'todo', tr('todos'), Symbols.calendar),
+        new ComposerChoice(session, 'inbox', tr('inbox'), Symbols.inbox)
+      ] : this.actionItems.map((item: SheetInfo, index: number) => new ComposerChoice(session, String(index), item.title, undefined, item.action));
+      if (session.kind === 'attachments') {
+        if (typeof this.model.canAskOnTheSide === 'function' && this.model.canAskOnTheSide(this.model.selected)) {
+          this.chooserItems = this.chooserItems.concat([
+            new ComposerChoice(session, 'ask_side', tr('ask_on_side'), Symbols.persona)
+          ]);
+        }
         this.chooserItems = this.chooserItems.concat([
-          new ComposerChoice(session, 'ocr', tr('vision_ocr_extract'), Symbols.document)
+          new ComposerChoice(session, 'mention', tr('mention_menu_action'), Symbols.agents)
         ]);
-      }
-      if (NativeVisionTools.isDocScanSupported()) {
-        this.chooserItems = this.chooserItems.concat([
-          new ComposerChoice(session, 'doc_scan', tr('vision_scan_document'), Symbols.document)
-        ]);
+        if (NativeVisionTools.isOcrSupported()) {
+          this.chooserItems = this.chooserItems.concat([
+            new ComposerChoice(session, 'ocr', tr('vision_ocr_extract'), Symbols.document)
+          ]);
+        }
+        if (NativeVisionTools.isDocScanSupported()) {
+          this.chooserItems = this.chooserItems.concat([
+            new ComposerChoice(session, 'doc_scan', tr('vision_scan_document'), Symbols.document)
+          ]);
+        }
       }
     }
     if (session.kind==='attachments' && this.showContextMenu) this.chooserItems=this.chooserItems.concat([new ComposerChoice(session,'actions',tr('more'),Symbols.apps)]);
@@ -1248,18 +1747,21 @@ export struct Conversation {
     this.chooser.sync(this.model, true);
     if (session.owner !== this.model || !this.chooser.current(session) || session.kind === 'actions' && (!this.actionsVisible || session.request !== this.actionsRequest)) return;
     if (session.kind === 'actions') { this.closeChooser(session); choice.action?.(); return; }
-    const local = choice.key === 'photos' || choice.key === 'files' || choice.key === 'ocr' || choice.key === 'doc_scan';
+    const local = choice.key === 'photos' || choice.key === 'files' || choice.key === 'ocr' || choice.key === 'doc_scan' || choice.key === 'mention' || choice.key === 'demo_annotate' || choice.key === 'ask_side';
     if (!local && !this.chooser.current(session, true)) return;
     this.closeChooser(session);
     if (choice.key === 'actions') this.requestComposerActions(session.preserveInput);
+    else if (choice.key === 'ask_side') { this.askSideOpen = true; }
     else if (choice.key === 'photos') this.attachments.choosePhotos();
     else if (choice.key === 'files') this.attachments.chooseFiles();
+    else if (choice.key === 'demo_annotate') { this.openDemoAnnotateEditor(); }
+    else if (choice.key === 'mention') { this.triggerMentionInput(); }
     else if (choice.key === 'ocr') { void this.runComposerOcr(); }
     else if (choice.key === 'doc_scan') { this.openDocScanner(); }
     else { this.contextKind = choice.key; this.attachmentSheet = true; }
   }
   private itemEnabled(choice: ComposerChoice): boolean {
-    return this.composerAvailable() && choice.session.owner === this.model && this.chooser.current(choice.session, choice.session.kind === 'attachments' && !['photos', 'files', 'ocr', 'doc_scan'].includes(choice.key));
+    return this.composerAvailable() && choice.session.owner === this.model && this.chooser.current(choice.session, choice.session.kind === 'attachments' && !['photos', 'files', 'ocr', 'doc_scan', 'mention', 'demo_annotate', 'ask_side'].includes(choice.key));
   }
   private nativeChooser(kind: string): boolean { const session = this.chooser.session; return this.chooser.shown && session?.kind === kind && !session.preserveInput; }
   private recordChooserHeight(choice: ComposerChoice, index: number, height: number): void {
@@ -1298,7 +1800,7 @@ export struct Conversation {
           }.constraintSize({ minHeight: Tokens.input }).padding({ left: Tokens.page, right: Tokens.page, top: Tokens.gap, bottom: Tokens.gap }).width('100%')
             .onAreaChange((_old: Area, area: Area) => this.recordChooserHeight(choice, index, Number(area.height)))
         }.enabled(this.itemEnabled(choice)).onClick(() => this.chooseItem(choice)).attributeModifier(choice)
-          .id('chat.' + (choice.session.kind === 'attachments' ? 'attachment.choice.' : 'action.choice.') + choice.key)
+          .id(choice.key === 'demo_annotate' ? 'chat.attach.demo_annotate' : 'chat.' + (choice.session.kind === 'attachments' ? 'attachment.choice.' : 'action.choice.') + choice.key)
       }, (choice: ComposerChoice) => choice.session.id + ':' + choice.key)
     }.width(this.chooserLayout().width).height(this.chooserLayout().maximumHeight).scrollBar(BarState.Auto)
       .divider({ strokeWidth: Tokens.divider, startMargin: Tokens.page, endMargin: Tokens.page, color: Colors.divider })
@@ -1308,7 +1810,7 @@ export struct Conversation {
       ForEach(this.chooserItems, (choice: ComposerChoice) => {
         MenuItem({ content: choice.title, symbolStartIcon: choice.symbol ? new SymbolGlyphModifier(choice.symbol) : undefined })
           .constraintSize({ minHeight: Tokens.touch }).enabled(this.itemEnabled(choice)).onClick(() => this.chooseItem(choice))
-          .id('chat.' + (choice.session.kind === 'attachments' ? 'attachment.choice.' : 'action.choice.') + choice.key)
+          .id(choice.key === 'demo_annotate' ? 'chat.attach.demo_annotate' : 'chat.' + (choice.session.kind === 'attachments' ? 'attachment.choice.' : 'action.choice.') + choice.key)
       }, (choice: ComposerChoice) => choice.session.id + ':' + choice.key)
     }
   }
@@ -1327,15 +1829,170 @@ export struct Conversation {
     return Math.max(1, (this.foldContainerHeight || this.availableHeight) - secondary) / secondary;
   }
   @Monitor('model.messages', 'model.transcriptHistoryReady', 'model.tailBranches') messagesChanged(): void {
-    this.syncRevision(); this.syncTimeline(); this.refreshFeed();
-    this.timelinePositionChanged();
+    this.syncRevision(); this.refreshFeed();
+    if (this.userScrolling && !this.atEnd && this.active && this.model.selected.kind === 'session' &&
+      this.lastVisibleIndex < this.readingPrefix() + this.lines.length - 1) {
+      this.timelinePending = true;
+      return;
+    }
+    this.syncTimeline(); this.timelinePositionChanged();
   }
   @Monitor('revisions.branchRevision', 'revisions.editState', 'revisions.editItemId', 'revisions.editOptimisticText')
   revisionViewChanged(): void {
     this.syncTimeline();
   }
+  @Monitor('engineStretches.revision')
+  engineStretchesChanged(): void {
+    this.syncTimeline();
+  }
+  @Monitor('askSideRequest')
+  askSideTriggered(): void {
+    if (this.askSideRequest > this.handledAskSideRequest) {
+      this.handledAskSideRequest = this.askSideRequest;
+      if (this.active && this.model.canAskOnTheSide(this.model.selected)) {
+        this.askSideOpen = true;
+      }
+    }
+  }
+  @Monitor('assistantModelRequest')
+  assistantModelTriggered(): void {
+    if (this.assistantModelRequest > this.handledAssistantModelRequest) {
+      this.handledAssistantModelRequest = this.assistantModelRequest;
+      if (this.active && this.model.selected.kind === 'conversation' && pickerAvailable(true, this.model.features)) {
+        this.assistantModelSwitchMode = false;
+        this.assistantModelSheetOpen = true;
+      }
+    }
+  }
+  @Monitor('importantTurnsRequest') importantTurnsTriggered(): void {
+    if (this.importantTurnsRequest <= this.handledImportantTurnsRequest) return;
+    this.handledImportantTurnsRequest = this.importantTurnsRequest;
+    if (this.active && this.model.isChat() && this.model.timelineHighlights === true) { this.importantTurnsOpen = true; this.highlightsStore.refresh(this.model, () => this.active, () => this.mounted, true); }
+  }
+  @Monitor('active', 'model.selected', 'model.connected', 'model.timelineHighlights') timelineHighlightsScopeChanged(): void {
+    if (this.model.timelineHighlights !== true && this.importantTurnsOpen) this.importantTurnsOpen = false;
+    this.highlightsStore.refresh(this.model, () => this.active, () => this.mounted, false);
+  }
+  @Monitor('model.starredRevision') timelineHighlightsStarredChanged(): void { this.highlightsStore.refresh(this.model, () => this.active, () => this.mounted, true); }
+  @Monitor('model.timelineHighlightsRevision') timelineHighlightsServerEvent(): void {
+    const conv = this.model.timelineHighlightsEventConversation, sid = this.model.selected.session || this.model.selected.id;
+    if (!conv || conv === sid) this.highlightsStore.refresh(this.model, () => this.active, () => this.mounted, true);
+  }
+  @Monitor('model.messages', 'model.pendingDecisions') timelineHighlightsActivityChanged(): void { this.highlightsStore.onActivityChanged(this.model, () => this.active, () => this.mounted); }
+  @Monitor('model.sideLanding')
+  sideLandingChanged(): void {
+    this.consumeSideLanding();
+  }
+  private consumeSideLanding(): void {
+    const landing = this.model.sideLanding;
+    if (!this.active || !landing) return;
+    const sel = this.model.selected;
+    if (landing.parentKey === sel.key() || (landing.parentKey && landing.parentKey === (sel.session || sel.id))) {
+      this.model.sideLanding = undefined;
+      this.activeSideRow = landing.sideRow;
+      this.sideSheetOpen = !this.usesSideSplitPane;
+    }
+  }
+  @Computed get sideSessionsState(): SideSessionsState {
+    if (this.model.selected.kind === 'session' && !this.model.features.includes('sessions_side_fold')) {
+      return new SideSessionsState();
+    }
+    return collectSidesForTarget(this.model.selected, this.model.sessions, this.model.conversations);
+  }
+  @Computed get usesSideSplitPane(): boolean {
+    return !!this.activeSideRow && shouldUseSideSplitPane(this.environment.foldPosture, this.availableWidth || this.environment.windowWidthVp);
+  }
+  private matchingSlashCommands(): SlashCommandChoice[] {
+    const raw = this.model.draft;
+    if (!raw || !raw.startsWith('/') || raw.includes('\n') || raw.includes(' ')) return [];
+    const needle = raw.slice(1).toLowerCase();
+    const out: SlashCommandChoice[] = [];
+    const isAssistant = this.model.selected.kind === 'conversation' || Wire.bool(this.model.selected.data(), 'assistant');
+    if (isAssistant ? pickerAvailable(true, this.model.features) : this.model.selected.kind === 'session') {
+      if ('model'.startsWith(needle)) {
+        out.push({ name: '/model', detailKey: 'slash_model_detail', switchMode: false });
+      }
+    }
+    const switchOk = isAssistant
+      ? pickerAvailable(true, this.model.features)
+      : (this.model.features.includes('engine_switch') || this.model.features.includes('launcher_switch'));
+    if (switchOk && 'switch'.startsWith(needle)) {
+      out.push({ name: '/switch', detailKey: 'slash_switch_detail', switchMode: true });
+    }
+    return out;
+  }
+  private executeSlashCommand(cmd: SlashCommandChoice): void {
+    const isAssistant = this.model.selected.kind === 'conversation' || Wire.bool(this.model.selected.data(), 'assistant');
+    if (isAssistant && pickerAvailable(true, this.model.features)) {
+      this.model.updateDraft('');
+      this.assistantModelSwitchMode = cmd.switchMode;
+      this.assistantModelSheetOpen = true;
+      return;
+    }
+    if (this.model.selected.kind === 'session') {
+      const canSwitch = this.model.features.includes('engine_switch') || this.model.features.includes('launcher_switch');
+      if (cmd.switchMode && !canSwitch) return;
+      this.model.updateDraft('');
+      this.modeMenuRequest++;
+      this.requestFocusSafely('chat.composer.mode');
+    }
+  }
+  private tryHandleSlashSubmit(draftText: string): boolean {
+    const trimmed = draftText.trim().toLowerCase();
+    if (trimmed !== '/model' && trimmed !== '/switch') return false;
+    const isAssistant = this.model.selected.kind === 'conversation' || Wire.bool(this.model.selected.data(), 'assistant');
+    if (isAssistant && pickerAvailable(true, this.model.features)) {
+      this.model.updateDraft('');
+      this.assistantModelSwitchMode = trimmed === '/switch';
+      this.assistantModelSheetOpen = true;
+      return true;
+    }
+    if (this.model.selected.kind === 'session') {
+      const canSwitch = this.model.features.includes('engine_switch') || this.model.features.includes('launcher_switch');
+      if (trimmed === '/switch' && !canSwitch) return false;
+      this.model.updateDraft('');
+      this.modeMenuRequest++;
+      this.requestFocusSafely('chat.composer.mode');
+      return true;
+    }
+    return false;
+  }
   @Monitor('feed.items', 'feed.hasLoaded', 'feed.feedUnavailable') feedChanged(): void { this.syncTimeline(); this.timelinePositionChanged(); }
-  @Monitor('active', 'model.selected', 'model.connected') feedContextChanged(): void { if (!this.active) { this.manuallyReading = false; this.readingMotion++; this.saveReading(); } else this.syncReading(); this.syncFeed(); this.syncAttachments(); this.syncRevision(); }
+  @Monitor('active', 'model.selected', 'model.connected') feedContextChanged(): void {
+    this.turnReviewOpen = false;
+    this.turnReviewChanges = undefined;
+    this.turnReviewTargetPath = '';
+    this.botmuxMode = 'decode';
+    const nextTarget = this.model.selected.id ? this.model.target() : '';
+    if (nextTarget !== this.sideContextTarget) {
+      this.sideContextTarget = nextTarget;
+      this.activeSideRow = undefined;
+      this.pendingSideRow = undefined;
+      this.sideSheetOpen = false;
+      this.sideListOpen = false;
+      this.askSideOpen = false;
+      this.assistantModelSheetOpen = false;
+    }
+    if (this.active) {
+      this.syncReading();
+      if (this.model.selected.kind === 'session') {
+        this.engineStretches?.sync(this.model, this.model.selected);
+      } else {
+        this.engineStretches?.dispose();
+      }
+      if (typeof this.consumeSideLanding === 'function') this.consumeSideLanding();
+    } else {
+      this.readingMotion++; this.readingEpoch++; this.readingKey = '';
+      this.activeSideRow = undefined;
+      this.pendingSideRow = undefined;
+      this.askSideOpen = false;
+      this.sideListOpen = false;
+      this.sideSheetOpen = false;
+      this.assistantModelSheetOpen = false;
+      if (this.resumeHistory) this.releaseHistoryRendering();
+    }
+    this.syncFeed(); this.syncAttachments(); this.syncRevision();
+  }
   @Monitor('active', 'model.selected', 'model.connected') harmonyShareContextChanged(): void {
     this.syncHarmonyShare();
     if (this.docScannerSheet && (!this.active || this.model !== this.docScannerOwner ||
@@ -1361,6 +2018,37 @@ export struct Conversation {
       else this.updateJumpAvailability();
     }));
   }
+  private holdWorkReading(change: () => void): void {
+    const anchor = this.active ? this.visibleReadingAnchor() : undefined;
+    if (!anchor) { change(); return; }
+    const epoch = this.readingEpoch, motion = this.readingMotion, ticket = ++this.inspectionRevision;
+    this.inspectingWork = true;
+    change();
+    this.getUIContext().postFrameCallback(new ConversationFrame(() => {
+      if (ticket !== this.inspectionRevision) return;
+      this.inspectingWork = false;
+      if (!this.active || epoch !== this.readingEpoch || motion !== this.readingMotion) return;
+      const visibleId = this.hiddenProcessAnchors.get(anchor.id) || anchor.id;
+      const index = this.lines.findIndex(line => line.readingId === visibleId);
+      if (index < 0) return;
+      const nativeIndex = this.readingPrefix() + index;
+      try {
+        const rect = this.scroller.getItemRect(nativeIndex);
+        if (!rect.height || Math.abs(rect.y - anchor.offset) > Tokens.hairline) {
+          this.scroller.scrollToIndex(nativeIndex, false, ScrollAlign.START, { extraOffset: LengthMetrics.vp(-anchor.offset) });
+        }
+      } catch (_) { /* The destination can disappear between measuring the row and the layout callback. */ }
+    }));
+  }
+  private followReading(): void {
+    if (this.relationAnchor || !this.active || !this.atEnd || this.userScrolling || this.inspectingWork || this.photoOpen || this.followEpoch === this.readingEpoch) return;
+    const epoch = this.readingEpoch, inspection = this.inspectionRevision;
+    this.followEpoch = epoch;
+    this.getUIContext().postFrameCallback(new ConversationFrame(() => {
+      if (this.followEpoch === epoch) this.followEpoch = -1;
+      if (epoch === this.readingEpoch && inspection === this.inspectionRevision && !this.inspectingWork && !this.userScrolling && !this.photoOpen && this.active && this.atEnd) this.scroller.scrollEdge(Edge.Bottom);
+    }));
+  }
   private syncFeed(): void {
     if (!this.active || !this.model.connected || this.model.selected.kind !== 'conversation') {
       if (this.feedTimer !== -1) clearTimeout(this.feedTimer); this.feedTimer = -1;
@@ -1377,11 +2065,21 @@ export struct Conversation {
   private syncAttachments(): void {
     if (!this.active) this.attachmentSheet = false;
     if (!this.active && this.attachments.picking && !this.model.demo && this.model.isChat() && this.attachmentKey === this.model.target()) return;
-    if (!this.active || !this.model.isChat() || this.model.demo) { this.attachmentKey = ''; this.attachments.close(); return; }
+    if (!this.active || !this.model.isChat()) {
+      this.retireAnnotation();
+      this.attachmentKey = '';
+      this.attachments.close();
+      return;
+    }
     // System pickers may pause the ability and reconnect its transport; the local draft keeps its owner.
     const key = this.model.target(); if (key === this.attachmentKey) return;
+    this.retireAnnotation();
     const host = this.getUIContext().getHostContext(); if (!host) return;
     this.attachmentKey = key;
+    if (this.model.demo) {
+      this.attachments.openDemo(this.model, host as common.UIAbilityContext, this.model.selected);
+      return;
+    }
     const row = this.model.selected; this.attachments.busy = true;
     this.model.restoreLocalDelivery().then(async (): Promise<void> => {
       if (!this.active || this.attachmentKey !== key || this.model.target() !== key) return;
@@ -1414,13 +2112,15 @@ export struct Conversation {
       letterSpacing: String(this.draftTracking) + 'vp', maxLines: 7, wordBreak: WordBreak.BREAK_WORD });
     return Math.max(1, Math.min(7, Math.round(ui.px2vp(Number(metrics.height)) / this.readingSize.advance)));
   }
-  @Computed get unreservedDraftLines(): number { return this.nativeDraftLines(this.composerWidth - 2 * Tokens.inset); }
+  @Computed get unreservedDraftLines(): number { return this.fieldFocused || this.draftEditorOpen ? this.inlineDraftLines : this.nativeDraftLines(this.composerWidth - 2 * Tokens.inset); }
   private offersDraftEditor(): boolean {
-    if (this.fieldFocused) return true;
+    if (this.fieldFocused || this.draftEditorOpen) return true;
     const text = this.model.draft;
     return !!text && (text.includes('\n') || this.unreservedDraftLines >= 6);
   }
   @Computed get visibleDraftLines(): number {
+    // The focused editor already lays out committed text and IME previews at the reserved width.
+    if (this.fieldFocused || this.draftEditorOpen) return this.inlineDraftLines;
     if (!this.offersDraftEditor()) return this.unreservedDraftLines;
     return this.nativeDraftLines(this.composerWidth - 2 * Tokens.inset - this.restingSize.target);
   }
@@ -1490,20 +2190,48 @@ export struct Conversation {
   draftEditorContextChanged(): void {
     if (this.draftEditorOpen && !this.draftEditorCurrent()) { this.refocusInline = false; this.draftEditorOpen = false; }
   }
-  private primaryEnabled(): boolean {
-    return this.sendCurrent() && (this.primaryStop() || this.model.canSend() && !this.model.stopPending() && !this.sending &&
-      !this.attachments.busy && !this.model.draftLoading && (this.model.draft.trim().length > 0 || this.attachments.attachments.length > 0 || this.model.hasSendableContext()) &&
-      this.model.operationState !== 'pending' && this.model.operationState !== 'unknown');
+  private canOfflineStageTextDraft(): boolean {
+    return !this.model.connected && !this.model.demo && this.model.isChat() && this.model.canCompose() &&
+      !this.model.decisionBlocksMessage() && !this.attachments.busy && !this.model.draftLoading &&
+      !this.attachments.attachments.length && !this.model.sourceContext && this.model.draft.trim().length > 0 &&
+      this.model.operationState !== 'pending' && this.model.operationState !== 'unknown';
   }
-  private dictationOwner(): string { return JSON.stringify([this.model.connectionGeneration(), this.model.scope(), this.model.target()]); }
+  private primaryEnabled(): boolean {
+    const onlineReady = this.model.canSend() && !this.model.stopPending() && !this.sending &&
+      !this.attachments.busy && !this.model.draftLoading &&
+      (this.model.draft.trim().length > 0 || this.attachments.attachments.length > 0 || this.model.hasSendableContext()) &&
+      this.model.operationState !== 'pending' && this.model.operationState !== 'unknown';
+    const offlineOptInReady = this.model.offlineQueueOptIn && !this.sending && this.canOfflineStageTextDraft();
+    return this.sendCurrent() && (this.primaryStop() || onlineReady || offlineOptInReady);
+  }
   private sendCurrent(): boolean { return this.mounted && this.active && this.admission(); }
   private async sendDraft(): Promise<void> {
-    if (!this.sendCurrent() || this.sending || this.attachments.busy || !this.model.canSend()) return;
+    if (!this.sendCurrent() || this.sending || this.attachments.busy) return;
+    if (!this.model.connected && this.model.offlineQueueOptIn && this.canOfflineStageTextDraft()) {
+      await this.model.queueOfflineMessage(this.model.draft, false);
+      return;
+    }
+    if (!this.model.canSend()) return;
+    if (!this.attachments.attachments.length && !this.model.sourceContext && this.tryHandleSlashSubmit(this.model.draft)) {
+      return;
+    }
     const owner = this.model, generation = owner.connectionGeneration(), scope = owner.scope(), target = owner.target(), draft = owner.draft, context = owner.sourceContext;
     const current = (): boolean => this.sendCurrent() && this.model === owner && owner.owns(generation, scope) && owner.target() === target;
     if (!this.attachments.attachments.length) {
       const sent = await owner.send(current);
       if (sent && owner.demo && current() && typeof owner.refresh === 'function') void owner.refresh();
+      return;
+    }
+    if (owner.demo) {
+      const names = this.attachments.attachments.map((item: ChatAttachment) => item.name).join(', ');
+      const messageText = draft.trim() ? owner.prepareMessageText(draft, 'chat_context_image_note') : '[' + tr('annotate') + ': ' + names + ']';
+      const sent = await owner.send(current, messageText);
+      if (sent && current()) {
+        this.attachments.clearDemo();
+        owner.sourceContext = '';
+        owner.updateDraft('');
+        if (typeof owner.refresh === 'function') void owner.refresh();
+      }
       return;
     }
     this.sending = true;
@@ -1519,13 +2247,18 @@ export struct Conversation {
     finally { this.sending = false; }
   }
   private async preview(item: ChatAttachment): Promise<void> {
+    if (this.model.demo && item.kind === 'image') {
+      this.editAttachmentImage(item.id);
+      return;
+    }
     const host = this.getUIContext().getHostContext(), key = this.attachmentKey; if (!host) return;
     try { await previewAttachment(host as common.UIAbilityContext, item.localPath, item.name, item.mime); }
     catch (_) { if (key === this.attachmentKey) this.attachments.errorKey = 'preview_unavailable'; }
   }
   private syncRevision(): void {
     this.starred.configure(this.model);
-    if (!this.active || !this.model.connected || !this.model.isChat() || this.model.demo) {
+    this.mentionMenu.syncOwner(this.model, this.active && this.composerAvailable() && !this.draftEditorOpen);
+    if (!this.active || !this.model.connected || !this.model.isChat()) {
       if (this.revisionContextKey) this.invalidateRevisionMenuContext();
       this.revisionContextKey = '';
       this.revisions.hide(); this.revisionKey = ''; return;
@@ -1538,8 +2271,11 @@ export struct Conversation {
     if (key !== this.revisionKey) {
       this.revisionKey = key; this.revisionResult = ''; this.revisionCacheError = '';
       this.revisions.open(this.model, this.model.selected, this.model.transcriptItems(), true, this.model.transcriptHistory(), this.model.tailBranches);
+      this.revisionVersion = this.model.transcriptVersion;
+    } else if (this.revisionVersion !== this.model.transcriptVersion) {
+      this.revisions.updateItems(this.model.transcriptItems(), this.model.transcriptHistory(), this.model.tailBranches);
+      this.revisionVersion = this.model.transcriptVersion;
     }
-    else this.revisions.updateItems(this.model.transcriptItems(), this.model.transcriptHistory(), this.model.tailBranches);
   }
   private messageEligibility(message: ChatMessage): RewindEligibility {
     const empty: RewindEligibility = {
@@ -1652,7 +2388,23 @@ export struct Conversation {
     copy.toolCount = source.toolCount;
     copy.thoughtCount = source.thoughtCount;
     copy.imageId = source.imageId;
+    copy.imageIds = source.imageIds;
+    copy.taskBrief = source.taskBrief;
+    copy.userTextClipped = source.userTextClipped;
+    copy.narration = source.narration;
+    copy.queued = source.queued;
+    copy.event = source.event;
+    copy.turnChanges = source.turnChanges;
+    copy.turnDuration = source.turnDuration;
+    copy.turnMilliseconds = source.turnMilliseconds;
+    copy.processIds = source.processIds;
+    copy.leadIds = source.leadIds;
+    copy.partialProcess = source.partialProcess;
+    copy.liveSummary = source.liveSummary;
+    copy.providerRetry = source.providerRetry;
+    copy.nextStep = source.nextStep;
     copy.itemId = source.itemId;
+    copy.textLang = source.textLang;
     copy.sourceFingerprint = source.sourceFingerprint;
     copy.ownerTarget = source.ownerTarget;
     copy.imagePaths = source.imagePaths;
@@ -1675,7 +2427,7 @@ export struct Conversation {
   private captureRevisionMenuLease(message: ChatMessage): void {
     this.revisionMenuLease = undefined;
     const id = message.itemId, target = this.model.target(), generation = this.model.connectionGeneration(), scope = this.model.scope();
-    if (!id || message.ownerTarget !== target || !this.active || !this.model.connected || this.model.demo || !this.model.isChat() ||
+    if (!id || message.ownerTarget !== target || !this.active || !this.model.connected || !this.model.isChat() ||
       !this.model.owns(generation, scope) || !this.revisions.isCurrent()) return;
     const fingerprint = this.revisions.fingerprint(id);
     if (!fingerprint || (!this.revisions.canFork(id) && !this.revisions.canRewind(id))) return;
@@ -1736,7 +2488,10 @@ export struct Conversation {
       : '';
     this.getUIContext().showAlertDialog({ title: tr(titleKey),
       message: header + '\n\n' + tr(consequenceKey) + hiddenNote + (message.text ? '\n\n' + message.text : ''),
-      primaryButton: { value: tr('cancel'), action: () => {} }, secondaryButton: { value: tr('confirm'), action: () => {
+      primaryButton: { value: tr('cancel'), action: () => {} }, secondaryButton: {
+        value: tr('confirm'),
+        fontColor: restore === 'code_and_conversation' ? Colors.danger : undefined,
+        action: () => {
         if (!this.revisionLeaseCurrent(lease, message) || !this.revisions.canRewind(id)) return;
         this.revisionResult = ''; this.revisionCacheError = '';
         this.revisions.rewind(id, restore, fingerprint, 'rewind').then((outcome: SessionRevisionOutcome) => this.rewindFinished(outcome, lease, message));
@@ -1770,11 +2525,130 @@ export struct Conversation {
     if (this.revisionOwnerCurrent(lease, message)) await this.restoreRevisionDraft(outcome, lease, message);
     if (this.revisionOwnerCurrent(lease, message)) this.model.loadChat(this.model.selected).catch(() => {});
   }
-  private async copyMessage(message: ChatMessage, text: string = message.text): Promise<void> {
+  private async copyMessage(message: ChatMessage, text?: string): Promise<void> {
     if (message.ownerTarget !== this.model.target()) return;
+    const payload = text !== undefined ? text : this.copyTextForMessage(message);
     const generation = this.model.connectionGeneration(), scope = this.model.scope(), target = this.model.target();
-    try { await pasteboard.getSystemPasteboard().setData(pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, text)); }
+    try { await pasteboard.getSystemPasteboard().setData(pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, payload)); }
     catch (_) { if (this.model.owns(generation, scope) && this.model.target() === target) this.model.error = 'failed'; }
+  }
+  private isTranslationCandidate(message: ChatMessage): boolean {
+    return message.role === 'assistant' && !message.narration && !!message.text.trim() &&
+      !this.isStreamingMessage(message) && message.ownerTarget === this.model.target();
+  }
+  private translationEntry(message: ChatMessage): ReplyTranslationEntry | undefined {
+    if (!this.isTranslationCandidate(message)) return undefined;
+    return this.translationStore.entryFor(
+      this.model.scope(),
+      message.id,
+      message.text,
+      this.model.replyTranslationTarget(),
+      this.viewingHistory || message.historical
+    );
+  }
+  private offersInlineTranslateButton(message: ChatMessage): boolean {
+    if (!this.isTranslationCandidate(message)) return false;
+    const entry = this.translationEntry(message);
+    if (entry && (entry.shown || entry.running || !!entry.error)) return true;
+    return offersReplyTranslation(message.textLang, this.model.replyTranslationTarget());
+  }
+  private renderedMessageText(message: ChatMessage): string {
+    const entry = this.translationEntry(message);
+    if (entry && entry.visible) {
+      return entry.inPlace ? entry.translatedMarkdown() : entry.bilingualMarkdown();
+    }
+    if (this.showsCloseoutCard && message.role === 'assistant' && !message.narration && message.id === this.lastAssistantLineId) {
+      return stripCloseoutBlock(message.text);
+    }
+    return message.text;
+  }
+  private extractsTranslationSlots(message: ChatMessage): boolean {
+    const entry = this.translationEntry(message);
+    return !!(entry && entry.visible && !entry.inPlace);
+  }
+  private copyTextForMessage(message: ChatMessage): string {
+    const entry = this.translationEntry(message);
+    if (entry && entry.visible) return entry.copiedText();
+    return message.text;
+  }
+  private toggleMessageTranslation(message: ChatMessage): void {
+    if (!this.isTranslationCandidate(message)) return;
+    Haptics.tap();
+    this.model.toggleReplyTranslation(
+      message.id,
+      message.text,
+      this.viewingHistory || message.historical
+    );
+  }
+  private retryMessageTranslation(message: ChatMessage): void {
+    if (!this.isTranslationCandidate(message)) return;
+    Haptics.tap();
+    this.model.retryReplyTranslation(
+      message.id,
+      message.text,
+      this.viewingHistory || message.historical
+    );
+  }
+  private readAloudTranslationArticleId(message: ChatMessage): string {
+    return (message.itemId || message.id) + ':tr';
+  }
+  private isReadingTranslation(message: ChatMessage): boolean {
+    return this.readAloud.active && this.readAloud.activeArticleId === this.readAloudTranslationArticleId(message);
+  }
+  private readAloudTranslation(message: ChatMessage): void {
+    const entry = this.translationEntry(message);
+    if (!entry || !entry.hasSpeakableText) return;
+    const articleId = this.readAloudTranslationArticleId(message);
+    if (this.readAloud.active && this.readAloud.activeArticleId === articleId) {
+      void this.readAloud.stop();
+      return;
+    }
+    const text = entry.speakableText();
+    if (!text.trim()) return;
+    Haptics.tap();
+    const locale = ttsLocaleForTarget(entry.target, text);
+    void this.readAloudText(text, this.model.selected.title || tr('persona'), articleId, locale);
+  }
+  private translationButtonLabel(entry: ReplyTranslationEntry | undefined): string {
+    if (entry && entry.running) return tr('reply_translate_stop');
+    if (entry && entry.error && !entry.visible) return tr('reply_translate');
+    if (entry && entry.shown) return tr('reply_translate_show_original');
+    return tr('reply_translate');
+  }
+  private translationErrorText(codeOrMessage: string): string {
+    const trimmed = (codeOrMessage || '').trim();
+    if (!trimmed) return tr('reply_translate_failed');
+    if (!/^[a-z0-9_]+$/.test(trimmed)) return trimmed;
+    if (trimmed === 'model_busy') return tr('reply_translate_busy');
+    if (trimmed === 'model_quota') return tr('reply_translate_quota');
+    if (trimmed === 'model_refused') return tr('reply_translate_refused');
+    if (trimmed === 'translation_gone') return tr('reply_translate_gone');
+    if (trimmed === 'translation_failed') return tr('reply_translate_failed');
+    const mapped = trError(trimmed);
+    return mapped !== trimmed && mapped !== tr('failed') ? mapped : tr('reply_translate_failed');
+  }
+  private translationModeMenuBuilder(entry: ReplyTranslationEntry): CustomBuilder {
+    return (): void => { this.translationModeMenu(entry); };
+  }
+  @Builder translationModeMenu(entry: ReplyTranslationEntry) {
+    Menu() {
+      MenuItem({ content: tr('reply_translate_mode_bilingual') })
+        .selected(!entry.inPlace)
+        .selectIcon(true)
+        .onClick(() => {
+          Haptics.selection();
+          entry.setMode('bilingual');
+        })
+        .id('chat.translate.mode.bilingual')
+      MenuItem({ content: tr('reply_translate_mode_translation') })
+        .selected(entry.inPlace)
+        .selectIcon(true)
+        .onClick(() => {
+          Haptics.selection();
+          entry.setMode('translation');
+        })
+        .id('chat.translate.mode.translation')
+    }
   }
   private messageMenuBuilder(entry: RepeatItem<ConversationLine>): CustomBuilder {
     return (): void => { const message = entry.item.message; if (message) this.messageMenu(message); };
@@ -1830,6 +2704,7 @@ export struct Conversation {
       ? tr('chat_lift_me')
       : (this.composerAgentName() || tr(this.model.selected.kind === 'conversation' ? 'persona' : 'assistant'));
     const writtenAt = message.at > 0 ? new Date(message.at).toISOString() : undefined;
+    const itemSeq = this.model.transcriptItems().find((it: TranscriptItem) => it.id === source.item_id)?.seq;
     const draft: StarredSnapshot = {
       id: '',
       machine_id: source.machine_id,
@@ -1837,6 +2712,7 @@ export struct Conversation {
       item_id: source.item_id,
       conversation: source.conversation,
       source_fingerprint: source.source_fingerprint,
+      seq: itemSeq,
       role: message.role,
       title: this.model.selected.title || tr('conversation'),
       speaker: speaker,
@@ -1850,6 +2726,53 @@ export struct Conversation {
     Menu() {
       if (message.text) MenuItem({ content: tr('copy') }).onClick(() => this.copyMessage(message))
       if (message.text) MenuItem({ content: tr('use_as_context') }).onClick(() => this.model.useMessageContext(message))
+      if (message.role === 'assistant' && message.text.trim() && this.model.sideParentRow()) {
+        MenuItem({
+          content: tr('side_send_to_main'),
+          symbolStartIcon: new SymbolGlyphModifier($r('sys.symbol.arrowshape_turn_up_left'))
+        })
+          .onClick(() => {
+            const parent = this.model.sideParentRow();
+            if (!parent) return;
+            this.model.quoteSideReplyToParent(parent, this.model.selected, this.copyTextForMessage(message))
+              .then((ok: boolean) => {
+                if (ok) this.getUIContext().getPromptAction().showToast({ message: tr('side_sent_to_parent') });
+                else if (this.model.error) this.getUIContext().getPromptAction().showToast({ message: tr(this.model.error) });
+              })
+              .catch(() => {});
+          })
+          .id('chat.message.send_to_main')
+      }
+      if (this.isTranslationCandidate(message)) {
+        MenuItem({
+          content: this.translationButtonLabel(this.translationEntry(message)),
+          symbolStartIcon: new SymbolGlyphModifier($r('sys.symbol.translate'))
+        })
+          .onClick(() => this.toggleMessageTranslation(message))
+          .id('chat.message.translate')
+        if (this.translationEntry(message)?.shown && this.translationEntry(message)?.switchable) {
+          MenuItem({
+            content: tr(this.translationEntry(message)!.inPlace ? 'reply_translate_mode_bilingual' : 'reply_translate_mode_translation'),
+            symbolStartIcon: new SymbolGlyphModifier($r('sys.symbol.textformat'))
+          })
+            .onClick(() => {
+              const entry = this.translationEntry(message);
+              if (entry) {
+                const nextMode: ReplyTranslationMode = entry.inPlace ? 'bilingual' : 'translation';
+                entry.setMode(nextMode);
+              }
+            })
+            .id('chat.message.translate_mode')
+        }
+        if (this.translationEntry(message)?.shown && this.translationEntry(message)?.hasSpeakableText) {
+          MenuItem({
+            content: tr(this.isReadingTranslation(message) ? 'reply_translate_stop_reading' : 'reply_translate_read_aloud'),
+            symbolStartIcon: new SymbolGlyphModifier($r('sys.symbol.speaker_wave_2'))
+          })
+            .onClick(() => this.readAloudTranslation(message))
+            .id('chat.message.read_translation')
+        }
+      }
       if (message.role === 'assistant' && message.text.trim()) {
         MenuItem({
           content: tr(this.readAloud.active && this.readAloud.activeArticleId === (message.itemId || message.id) ? 'read_aloud_stop' : 'read_aloud'),
@@ -1896,7 +2819,11 @@ export struct Conversation {
       }
     }.onAppear(() => this.captureRevisionMenuLease(message))
   }
+  @Monitor('model.sessions') sessionReportChanged(): void {
+    if (JSON.stringify(this.currentSessionData?.plan ?? null) !== this.shownPlanReport) this.syncTimeline();
+  }
   private syncTimeline(): void {
+    this.timelinePending = false;
     const rawFeed: JsonObject[] = this.feed.items.map((item: Record<string, Object>) => item as Object as JsonObject);
     const view = this.revisions.branchView(rawFeed);
     this.viewingHistory = view.viewing_history;
@@ -1905,13 +2832,14 @@ export struct Conversation {
     this.branchSwitchers = view.switchers;
     this.tailDisclosure = view.tail_disclosure;
 
+    if (!view.viewing_history && this.active && this.model.transcriptHistoryReady && this.model.hasMoreMessages) this.model.prefetchOlder();
     let displayMessages: ChatMessage[];
     let displayFeed: Record<string, Object>[];
     if (view.viewing_history) {
       displayMessages = this.model.projectTranscriptItems(view.visible_items, false, true);
       displayFeed = view.visible_feed.map((card: JsonObject) => card as Object as Record<string, Object>);
     } else {
-      displayMessages = this.model.messages.slice();
+      displayMessages = this.model.messages;
       displayFeed = this.feed.items;
       if ((this.revisions.editState === 'rewinding' || this.revisions.editState === 'sending' || this.revisions.editState === 'send_failed') &&
         this.revisions.editItemId) {
@@ -1926,7 +2854,17 @@ export struct Conversation {
           const pending = new ChatMessage('edit-pending:' + this.revisions.editItemId, 'user', editedText);
           pending.itemId = this.revisions.editItemId;
           pending.ownerTarget = this.model.target();
-          displayMessages.push(pending);
+          displayMessages = displayMessages.concat([pending]);
+        }
+      }
+      if (this.model.selected.kind === 'session') {
+        const stretchProj = this.engineStretches.project(
+          this.model.selected.session || this.model.selected.id,
+          this.model.transcriptItems(),
+          (items, running, historical) => this.model.projectTranscriptItems(items, running, historical)
+        );
+        if (stretchProj.messages.length > 0) {
+          displayMessages = stretchProj.messages.concat(displayMessages);
         }
       }
     }
@@ -1944,10 +2882,230 @@ export struct Conversation {
     })
       .map((item: Record<string, Object>): TimelineCard => { const id = Wire.text(item, 'id'), stamp = Date.parse(Wire.text(item, 'at')); cards.set(id, item); return { id: id, at: Number.isFinite(stamp) ? stamp : 0 }; });
     const lines = mergeConversationTimeline(inputs, activities).map((entry) => new ConversationLine(entry.id, messages.get(entry.messageId), cards.get(entry.cardId)));
-    if (!view.viewing_history) {
-      this.model.personaQuestions.forEach((request: Decision) => lines.push(new ConversationLine('persona-question:' + request.id, undefined, undefined, request)));
+    const report = transcriptRecord(this.currentSessionData?.plan);
+    this.shownPlanReport = JSON.stringify(report ?? null);
+    const plan = view.viewing_history ? undefined : this.model.executionPlan(report);
+    if (plan) {
+      const card = new ConversationLine('plan:' + this.model.target());
+      card.plan = plan; card.planPinned = planPinned(lines, plan, this.model.turnWorking());
+      const anchor = this.readingPlan === card.id ? lines.findIndex((line: ConversationLine) => line.id === this.beforePlan) : -1;
+      lines.splice(anchor >= 0 ? anchor + 1 : planPosition(lines, plan.sourceId, card.planPinned), 0, card);
     }
-    reconcileTimelineRows(this.lines, lines);
+    if (!view.viewing_history) this.model.personaQuestions.forEach((request: Decision) => lines.push(new ConversationLine('persona-question:' + request.id, undefined, undefined, request)));
+    if ((!plan || this.readingPlan !== 'plan:' + this.model.target()) && this.readingPlan) this.setPlanReading(this.readingPlan, false);
+    const visible = lines.filter((line: ConversationLine) => (line.message?.id !== this.dismissedNextStep || !!line.message?.nextStep?.selected) && !onlyPlanUpdates(line.message?.work));
+    this.markLatest(visible);
+    const display = this.insertModelChangeDividers(this.virtualWorkLines(this.processLines(visible, plan)));
+    const place = this.readingPlace(), placed = place ? this.lines.findIndex(line => line.readingId === place.id) : -1;
+    reconcileTimelineRows(this.lines, display, ConversationLine.same);
+    this.restoreRelationAnchor();
+    this.keepReadingPlace(place, placed);
+    this.pinLatest();
+    this.followReading();
+  }
+  private insertModelChangeDividers(lines: ConversationLine[]): ConversationLine[] {
+    if (lines.length < 2) return lines;
+    const candidates: ModelChangeCandidateLine[] = lines.map((line: ConversationLine): ModelChangeCandidateLine => ({
+      id: line.id,
+      role: line.message ? line.message.role : (line.card ? 'card' : line.decision ? 'decision' : ''),
+      startsExchange: !!line.processReply || line.message?.role === 'work' || !!line.message?.engineSwitch,
+      inFoldedRound: false,
+      isSupervisionOrRecap: !!line.decision || line.message?.role === 'recap' || !!line.card,
+      isUserNoticeOrImages: line.message?.role === 'user' && !line.message.text && (line.message.imagePaths.length > 0 || !!line.message.imageId),
+      replyModel: line.message?.role === 'assistant' ? line.message.replyModel : '',
+      replySeq: line.message?.role === 'assistant' ? line.message.replySeq : 0
+    }));
+    const marks = markModelChanges(candidates);
+    if (!marks.length) return lines;
+    const out: ConversationLine[] = [];
+    let markIdx = 0;
+    for (let i = 0; i < lines.length; i++) {
+      while (markIdx < marks.length && marks[markIdx].before && marks[markIdx].lineIndex === i) {
+        const mc = new ConversationLine(marks[markIdx].id);
+        mc.modelChange = marks[markIdx];
+        out.push(mc);
+        markIdx++;
+      }
+      out.push(lines[i]);
+      while (markIdx < marks.length && !marks[markIdx].before && marks[markIdx].lineIndex === i) {
+        const mc = new ConversationLine(marks[markIdx].id);
+        mc.modelChange = marks[markIdx];
+        out.push(mc);
+        markIdx++;
+      }
+    }
+    return out;
+  }
+  /** The row the reader is on, unless the view follows the latest. Work disclosure and a linked-chat return keep their own anchors. */
+  private readingPlace(): ReadingAnchor | undefined {
+    return this.active && !this.atEnd && !this.inspectingWork && !this.relationAnchor ? this.visibleReadingAnchor() : undefined;
+  }
+  /** Rows added or removed above the reader leave that row where it was, in the same layout pass. */
+  private keepReadingPlace(place: ReadingAnchor | undefined, before: number): void {
+    if (!place) return;
+    const index = this.lines.findIndex(line => line.readingId === place.id);
+    if (index < 0 || index === before) return;
+    try {
+      this.scroller.scrollToIndex(this.readingPrefix() + index, false, ScrollAlign.START, { extraOffset: LengthMetrics.vp(-place.offset) });
+    } catch (_) { /* A list that is not laid out yet has no place to keep. */ }
+  }
+  /** While the view follows the latest, the next layout starts at the end; the frame callback then settles measured rows. */
+  private pinLatest(): void {
+    if (!this.active || !this.atEnd || this.userScrolling || this.inspectingWork || this.photoOpen || !this.lines.length) return;
+    try { this.scroller.scrollEdge(Edge.Bottom); } catch (_) { /* A list that is not laid out yet starts at its end. */ }
+  }
+  private historyLabel(): string {
+    return !this.model.connected ? 'offline' : this.readingLoading ? 'loading' : this.earlierFailed ? 'chat_history_failed' : 'load_more';
+  }
+  @Monitor('expanded', 'closedSoloGroups') expandedWorkChanged(): void {
+    if (this.mounted) this.syncTimeline();
+  }
+  private virtualWorkLines(lines: ConversationLine[]): ConversationLine[] {
+    const result: ConversationLine[] = [];
+    for (const header of lines) {
+      result.push(header);
+      const message = header.message, work = message?.work;
+      if (!message || !work || work.inspectionSteps.length <= inlineWorkLimit) continue;
+      const open = header.soleProcessGroup ? !this.closedSoloGroups.includes(message.id) : this.expanded.includes(message.id);
+      if (!open) continue;
+      let batches = this.workBatches.get(work);
+      if (!batches) {
+        const rows = work.inspectionSteps;
+        batches = [];
+        for (let i = 0; i < rows.length; i += workBatchSize) batches.push(rows.slice(i, i + workBatchSize));
+        this.workBatches.set(work, batches);
+      }
+      header.workBatch = batches[0]; header.joinsNext = batches.length > 1;
+      for (let i = 1; i < batches.length; i++) {
+        const batch = batches[i];
+        const id = 'work-batch:' + JSON.stringify([header.readingId, batch[0].kind, batch[0].id]);
+        const line = new ConversationLine(id, message);
+        line.readingId = id; line.workBatch = batch; line.continuation = true; line.joinsNext = i + 1 < batches.length;
+        result.push(line);
+      }
+    }
+    return result;
+  }
+  private processLines(lines: ConversationLine[], plan?: ConversationPlan): ConversationLine[] {
+    const owners = new Map<string, ChatMessage>(), leads = new Map<string, ChatMessage>();
+    for (const line of lines) {
+      const reply = line.message;
+      if (reply?.processIds) {
+        for (const id of reply.processIds) owners.set(id, reply);
+        for (const id of reply.leadIds ?? []) leads.set(id, reply);
+      }
+    }
+    this.hiddenProcessAnchors.clear();
+    const counts = new Map<string, number>(), visibleProcess = new Set<string>();
+    for (const line of lines) {
+      const owner = line.message && owners.get(line.message.id);
+      if (!owner) continue;
+      visibleProcess.add(owner.itemId);
+      if (line.message?.work) counts.set(owner.itemId, (counts.get(owner.itemId) ?? 0) + 1);
+    }
+    const planOwner = plan?.sourceId ? this.model.messages.find((m: ChatMessage) =>
+      m.work?.inspectionSteps.some(step => step.id === plan.sourceId)) : undefined;
+    const shown = new Set<string>(), hidden = new Set<string>(), result: ConversationLine[] = [];
+    const addHeader = (reply: ChatMessage): void => {
+      if (shown.has(reply.itemId)) return;
+      const header = new ConversationLine('process:' + reply.itemId);
+      header.processReply = reply; result.push(header); shown.add(reply.itemId);
+    };
+    for (const line of lines) {
+      const lead = line.message && leads.get(line.message.id);
+      if (lead && visibleProcess.has(lead.itemId)) addHeader(lead);
+      // A pinned plan has left its update, so it neither folds nor hides with the process of that turn.
+      const owner = owners.get(line.message?.id || (line.plan && !line.planPinned ? planOwner?.id || '' : ''));
+      if (owner) {
+        const key = owner.itemId;
+        if (line.plan && !visibleProcess.has(key) && !(owner.partialProcess && this.model.hasMoreMessages)) continue;
+        if (owner.leadIds?.length) addHeader(owner);
+        if (!this.openProcesses.includes(key)) {
+          hidden.add(key); this.hiddenProcessAnchors.set(line.readingId, 'process:' + key);
+          if (line.plan && this.readingPlan === line.id) this.setPlanReading(line.id, false);
+          continue;
+        }
+        addHeader(owner);
+        line.soleProcessGroup = !!line.message?.work && counts.get(key) === 1;
+      }
+      const reply = line.message;
+      if (reply && (hidden.has(reply.itemId) || (reply.partialProcess && this.model.hasMoreMessages))) addHeader(reply);
+      line.hasProcess = !!reply && shown.has(reply.itemId);
+      result.push(line);
+    }
+    return result;
+  }
+  private toggleProcess(reply: ChatMessage): void {
+    if (!this.active || reply.ownerTarget !== this.model.target()) return;
+    const opening = !this.openProcesses.includes(reply.itemId);
+    const revision = ++this.processRevision, epoch = this.readingEpoch, motion = this.readingMotion;
+    const headerId = 'process:' + reply.itemId;
+    const nativeIndex = this.lines.findIndex(line => line.id === headerId) + this.readingPrefix();
+    const offset = this.scroller.getItemRect(nativeIndex).y;
+    this.holdWorkReading(() => {
+      if (opening) {
+        this.atEnd = false;
+        this.openProcesses = this.openProcesses.concat([reply.itemId]);
+      } else this.openProcesses = this.openProcesses.filter(id => id !== reply.itemId);
+      this.syncTimeline();
+    });
+    if (!opening) return;
+    const isOpen = (): boolean => this.mounted && this.active && epoch === this.readingEpoch && this.openProcesses.includes(reply.itemId);
+    void this.model.expandTurnProcess(reply, isOpen).then(() => {
+      if (!isOpen()) return;
+      this.getUIContext().postFrameCallback(new ConversationFrame(() => {
+        if (!isOpen() || this.processRevision !== revision || this.readingMotion !== motion || !Number.isFinite(offset)) return;
+        const index = this.lines.findIndex(line => line.id === headerId);
+        if (index < 0) return;
+        const nativeIndex = this.readingPrefix() + index, rect = this.scroller.getItemRect(nativeIndex);
+        if (!rect.height || Math.abs(rect.y - offset) > Tokens.hairline) {
+          this.scroller.scrollToIndex(nativeIndex, false, ScrollAlign.START, {extraOffset:LengthMetrics.vp(-offset)});
+        }
+      }));
+    });
+  }
+  private planRunning(plan: ConversationPlan, pinned: boolean = false): boolean {
+    if (!this.model.turnWorking()) return false;
+    if (!plan.sourceId || pinned) return true;
+    const origin = this.model.messages.find(message => message.work?.inspectionSteps.some(step => step.id === plan.sourceId));
+    return origin?.work?.latestExchange === true && origin.work.running;
+  }
+  private processLabel(reply: ChatMessage): string {
+    const ms = reply.turnMilliseconds;
+    if (ms === undefined || !Number.isFinite(ms) || ms < 0) return tr('turn_process');
+    const sec = Math.floor(ms / 1000), min = Math.floor(sec / 60);
+    const key = min >= 60 ? 'turn_elapsed_hours' : min ? 'turn_elapsed_minutes' : ms > 0 && ms < 1000 ? 'turn_elapsed_short' : 'turn_elapsed_seconds';
+    return tr(key).replace('{h}', String(Math.floor(min / 60))).replace('{m}', String(min % 60)).replace('{s}', String(sec % 60));
+  }
+  @Builder processHeader(reply: ChatMessage) {
+    Button({type:ButtonType.Normal, buttonStyle:ButtonStyleMode.TEXTUAL}) {
+      Row({space:5}) {
+        Text(this.processLabel(reply)).fontSize(Tokens.progressBody).minFontScale(Tokens.typeMinScaleFor(Tokens.progressBody)).maxFontScale(Tokens.interfaceScaleFor(Tokens.progressBody)).fontColor(Colors.activity).fontWeight(FontWeight.Normal)
+        SymbolGlyph(Symbols.expand).fontSize('12vp').fontColor([Colors.activity])
+          .rotate({angle:this.openProcesses.includes(reply.itemId) ? 90 : 0}).animation({duration:this.environment.reduceMotion ? 0 : 160,curve:Curve.EaseOut})
+      }.constraintSize({minHeight:32}).width('100%').justifyContent(FlexAlign.Start)
+    }.width('100%').height('auto').padding(0).backgroundColor(Color.Transparent)
+      .responseRegion({ x:0, y:-12, width:'100%', height:'140%' })
+      .accessibilityText(this.processLabel(reply)).accessibilityStateDescription(tr(this.openProcesses.includes(reply.itemId) ? 'work_expanded' : 'work_collapsed'))
+      .onClick(() => this.toggleProcess(reply)).id('chat.turn.process.' + reply.itemId)
+  }
+  private markLatest(lines: ConversationLine[]): void {
+    const m = this.model.messages[this.model.messages.length - 1], last = lines[lines.length - 1];
+    const work = m?.work, steps = work?.inspectionSteps;
+    const step = steps?.length ? steps[steps.length - 1] : undefined;
+    const result = step?.kind === 'tool' ? step.result : undefined;
+    const text = m?.text || '';
+    const marker = last ? JSON.stringify([last.id, last.plan?.current, last.plan?.done, last.decision?.status, m?.id,
+      text.length, text.slice(-128), m?.liveSummary, m?.deliveryState, m?.failed, m?.turnDuration,
+      work?.toolCount, work?.unresolvedToolCount, work?.thoughtCount, step?.id, result?.id, result?.text?.length]) : '';
+    if (this.tailMarker && marker && marker !== this.tailMarker && (!this.atEnd || this.photoOpen)) this.unseenLatest = true;
+    this.tailMarker = marker;
+  }
+  private setPlanReading(id: string, open: boolean): void {
+    if (!open && id !== this.readingPlan) return;
+    this.readingPlan = open ? id : '';
+    const index = open ? this.lines.findIndex((line: ConversationLine) => line.id === id) : -1;
+    this.beforePlan = index > 0 ? this.lines[index - 1].id : '';
   }
   aboutToAppear(): void {
     this.onLongDraftHeader(this.floatsDraftHeader);
@@ -1955,11 +3113,19 @@ export struct Conversation {
     this.questions.sync(this.model, this.active); this.chooser.sync(this.model, this.active);
     this.syncReading(); this.syncFeed(); this.syncAttachments(); this.syncRevision(); this.syncTimeline(); this.primaryStopChanged();
     this.syncHarmonyShare();
-    const target = this.model.target(); this.model.loadView('work:' + target).then((value: string) => {
-      if (target === this.model.target() && value) { try { this.expanded = Wire.strings(Wire.parse(value), 'expanded'); } catch (_) {} }
-    });
+    this.syncWork();
+    this.syncSpaceCategories();
+    this.highlightsStore.refresh(this.model, () => this.active, () => this.mounted, false);
   }
   aboutToDisappear(): void {
+    this.highlightsStore.dispose();
+    this.setComposerTextInputFocus(false, false);
+    this.setComposerTextInputFocus(true, false);
+    this.voiceHost.cancelFieldHold();
+    this.releaseInlineLayout();
+    this.mounted = false; if (this.resumeHistory) this.releaseHistoryRendering();
+    this.inspectionRevision++; this.inspectingWork = false;
+    this.workView = undefined; this.workTarget = '';
     this.closeOwnedLift();
     this.clearFocusTimer();
     this.seekingHit = ''; this.clearSearchHighlight();
@@ -1967,14 +3133,147 @@ export struct Conversation {
     this.docScannerSheet = false;
     nativeHarmonyShare.unregister(this.harmonyShareProviderId);
     this.questions.retire(); this.actionIntent = undefined; this.chooser.retire();
-    this.onLongDraftHeader(false); this.onPrimaryStop(false); this.saveReading(); this.readingEpoch++;
+    this.onLongDraftHeader(false);
+    this.retirePhoto();
+    this.retireAnnotation();
+    this.onPrimaryStop(false); this.readingKey = ''; this.readingEpoch++;
+    this.model.pauseTranscriptAutoRetry();
     if (this.feedTimer !== -1) clearTimeout(this.feedTimer); this.feedTimer = -1; this.feed.close(); this.feedKey = '';
     this.attachmentKey = ''; this.attachments.close(); this.invalidateRevisionMenuContext(); this.revisionContextKey = '';
     this.revisions.hide(); this.revisionKey = '';
   }
-  private toggle(id: string): void {
+  @Monitor('model', 'model.selected', 'model.profile', 'model.connected') workContextChanged(): void {
+    if (this.mounted) {
+      this.syncWork();
+      this.syncSpaceCategories();
+    }
+  }
+  private syncSpaceCategories(): void {
+    const space = Wire.text(this.model.selected.data(), 'space');
+    const convId = this.model.selected.session || this.model.selected.id;
+    if (!this.mounted || this.model.selected.kind !== 'conversation' || !space || !convId) {
+      this.spaceCats = null;
+      this.spaceCatsTarget = '';
+      return;
+    }
+    if (!this.model.connected && !this.model.demo) return;
+    const scopeKey = this.model.scope() + '|' + convId;
+    if (this.spaceCatsTarget === scopeKey && this.spaceCats !== null) return;
+    this.spaceCatsTarget = scopeKey;
+    const seq = ++this.spaceCatsSeq;
+    const owner = this.model, gen = owner.connectionGeneration(), scope = owner.scope();
+    owner.repo().call(conversationCategoriesPath(convId)).then((raw: Record<string, Object>) => {
+      if (this.mounted && seq === this.spaceCatsSeq && this.model === owner && owner.owns(gen, scope)) {
+        this.spaceCats = parseConversationCategories(raw);
+      }
+    }).catch(() => {});
+  }
+  private async mutateSpaceCategory(add: string[], remove: string[]): Promise<void> {
+    if (this.spaceCatsBusy) return;
+    const convId = this.model.selected.session || this.model.selected.id;
+    if (!convId || (!this.model.connected && !this.model.demo)) return;
+    this.spaceCatsBusy = true;
+    try {
+      const raw = await this.model.repo().call(
+        conversationCategoriesPath(convId),
+        'PUT',
+        buildConversationCategoriesPayload(add, remove)
+      );
+      this.spaceCats = parseConversationCategories(raw);
+      Haptics.selection();
+    } catch (_) {
+    } finally {
+      this.spaceCatsBusy = false;
+    }
+  }
+  @Builder restoreSpaceCategoryMenu() {
+    Menu() {
+      if (this.spaceCats) {
+        ForEach(this.spaceCats.removed, (cat: string) => {
+          MenuItem({ content: tr(infoCategoryLabelKey(cat) || cat) || cat })
+            .onClick(() => { void this.mutateSpaceCategory([cat], []); })
+            .id('chat.space.cat.restore.' + cat)
+        }, (cat: string) => cat)
+      }
+    }
+  }
+  @Builder spaceCategoriesStrip() {
+    if (this.model.selected.kind === 'conversation' && Wire.text(this.model.selected.data(), 'space') &&
+      this.spaceCats && (this.spaceCats.categories.length > 0 || this.spaceCats.removed.length > 0)) {
+      Scroll() {
+        Row({ space: Tokens.spaceXs }) {
+          ForEach(this.spaceCats.categories, (cat: string) => {
+            Row({ space: Tokens.spaceXxs }) {
+              Text(tr(infoCategoryLabelKey(cat) || cat) || cat)
+                .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('caption'))
+                .maxFontScale(Tokens.typeMaxScale('caption'))
+                .fontColor(Colors.ink)
+                .maxLines(1)
+              if (!isCategoryRemovable(this.spaceCats, cat)) {
+                SymbolGlyph($r('sys.symbol.lock')).fontSize('11vp').fontColor([Colors.secondary])
+                  .accessibilityText(tr('space_cat_locked'))
+              } else {
+                Button({ type: ButtonType.Circle }) {
+                  SymbolGlyph($r('sys.symbol.xmark')).fontSize('10vp').fontColor([Colors.secondary])
+                }
+                .width(Tokens.controlCompact)
+                .height(Tokens.controlCompact)
+                .padding(0)
+                .backgroundColor(Color.Transparent)
+                .responseRegion(ButtonStyles.touchRegion(Tokens.controlCompact))
+                .accessibilityText(tr('space_cat_remove'))
+                .enabled(!this.spaceCatsBusy)
+                .onClick(() => { void this.mutateSpaceCategory([], [cat]); })
+                .id('chat.space.cat.remove.' + cat)
+              }
+            }
+            .padding({ left: Tokens.spaceS, right: isCategoryRemovable(this.spaceCats, cat) ? Tokens.spaceXxs : Tokens.spaceS, top: Tokens.spaceXxs, bottom: Tokens.spaceXxs })
+            .backgroundColor(Colors.control)
+            .borderRadius(Tokens.radiusCapsule)
+            .id('chat.space.cat.' + cat)
+          }, (cat: string) => cat)
+          if (this.spaceCats.removed.length > 0) {
+            Button({ type: ButtonType.Circle }) {
+              SymbolGlyph(Symbols.plus).fontSize('13vp').fontColor([Colors.link])
+            }
+            .width(Tokens.controlBar)
+            .height(Tokens.controlBar)
+            .padding(0)
+            .backgroundColor(Colors.control)
+            .responseRegion(ButtonStyles.touchRegion(Tokens.controlBar))
+            .accessibilityText(tr('space_cat_restore'))
+            .bindMenu(this.restoreSpaceCategoryMenu)
+            .id('chat.space.cat.restore')
+          }
+        }
+        .padding({ left: Tokens.page, right: Tokens.page, top: Tokens.spaceXs, bottom: Tokens.spaceXs })
+      }
+      .scrollable(ScrollDirection.Horizontal)
+      .scrollBar(BarState.Off)
+      .width('100%')
+      .id('chat.space.categories')
+    }
+  }
+  private async syncWork(): Promise<void> {
+    const target = this.model.target();
+    if (this.workTarget === target && this.workView?.valid()) return;
+    const lease = this.model.captureView('work:' + target);
+    this.workTarget = target; this.workView = lease; this.workReady = false; this.expanded = [];
+    try {
+      const value = await lease.read();
+      if (value && this.workView === lease && lease.valid()) this.expanded = Wire.strings(Wire.parse(value), 'expanded');
+    } catch (_) { /* Unreadable preferences start folded. */ }
+    if (this.workView === lease && lease.valid()) this.workReady = true;
+  }
+  private toggleWork(message: ChatMessage): void {
+    const lease = this.workView, id = message.id;
+    if (!this.active || !this.workReady || !lease?.valid() || message.ownerTarget !== this.model.target() || this.workTarget !== message.ownerTarget) return;
     this.expanded = this.expanded.includes(id) ? this.expanded.filter((value: string) => value !== id) : this.expanded.concat([id]);
-    this.model.saveView('work:' + this.model.target(), JSON.stringify(Wire.payload(['expanded'], [this.expanded]))).catch(() => this.model.error = 'failed');
+    lease.write(JSON.stringify(Wire.payload(['expanded'], [this.expanded]))).catch(() => {
+      if (this.workView === lease && lease.valid()) this.model.error = 'cache_unavailable';
+    });
+    if (this.expanded.includes(id)) this.model.expandWork(message);
   }
   private confirmChecked(id: string): void {
     this.getUIContext().showAlertDialog({ title: tr('confirm'), message: tr('checked_no_effect'), primaryButton: { value: tr('cancel'), action: () => {} },
@@ -1993,9 +3292,10 @@ export struct Conversation {
     return this.imageIndices.get(this.imageKey(message, kind, source, index)) ?? -1;
   }
   private editReceivedImage(image: LoadedMessageImage): void {
-    const attachments = this.attachments;
-    if (!this.active || this.sending || this.model.demo || image.target !== this.model.target() || this.attachmentKey !== image.target) return;
-    void attachments.editReceivedImage(image.data, image.mime, image.target, image.scope, image.generation, image.hub);
+    if (!this.active || this.sending || image.target !== this.model.target()) return;
+    if (!this.model.demo && this.attachmentKey !== image.target) return;
+    const name = image.source.remotePath ? attachmentFileName(image.source.remotePath) : 'image.png';
+    this.openAnnotationEditor(image.data, image.mime, name, undefined);
   }
   private syncHarmonyShare(): void {
     if (!this.mounted || !this.active) {
@@ -2036,18 +3336,35 @@ export struct Conversation {
     });
   }
   private async createTodoFromSelection(selectedText: string): Promise<void> {
-    const created = await this.model.createTodoFromText(selectedText, this.model.selected.title || tr('persona'));
+    const prefill = await NativeNlpEntities.extractTodoPrefill(selectedText);
+    // Only auto-attach due date/location in 1-click chat-to-todo when extracted by native NaturalLanguageKit;
+    // heuristic fallback prefill remains interactive inside TodoWorkspacePage editor chips so users review it first.
+    const applyAuto = prefill.source === 'native_nlp';
+    const dueDate = applyAuto ? prefill.dueDate : '';
+    const dueAt = applyAuto ? prefill.dueAt : '';
+    const location = applyAuto ? prefill.location : '';
+    const created = await this.model.createTodoFromText(
+      selectedText,
+      this.model.selected.title || tr('persona'),
+      dueDate,
+      dueAt,
+      location,
+      tr('nlp_location_note_prefix')
+    );
     if (created) {
       Haptics.success();
-      toastCenter.success(tr('todo_created_toast'));
+      const dueShown = dueAt ? dueAt.slice(0, 16).replace('T', ' ') : dueDate;
+      toastCenter.success(dueShown
+        ? tr('todo_created_with_due_toast').replace('{value}', dueShown)
+        : tr('todo_created_toast'));
     } else {
       Haptics.error();
       toastCenter.error(tr('failed'));
     }
   }
-  private async readAloudText(text: string, title: string, articleId: string): Promise<void> {
+  private async readAloudText(text: string, title: string, articleId: string, preferredLocale?: string): Promise<void> {
     const ctx = this.getUIContext().getHostContext() as common.Context | undefined;
-    await nativeReadAloud.speak(ctx, text, title, articleId);
+    await nativeReadAloud.speak(ctx, text, title, articleId, preferredLocale);
   }
   private insertTextIntoDraft(text: string): void {
     const clean = (text || '').trim();
@@ -2209,6 +3526,7 @@ export struct Conversation {
     return elig.actionLabel === 'edit_as_new' || elig.canEditInPlace;
   }
   private liftHasMore(message: ChatMessage): boolean {
+    if (this.isTranslationCandidate(message)) return true;
     if (this.viewingHistory || message.historical) return false;
     if (this.canStarMessage(message)) return true;
     if (!message.itemId || message.ownerTarget !== this.model.target()) return false;
@@ -2218,7 +3536,7 @@ export struct Conversation {
   }
   @Builder liftedContent() {
     if (this.liftMessage && this.liftFrame) {
-      PhoneMessageLift({text:this.liftMessage!.text,own:this.liftMessage!.role==='user',frame:this.liftFrame!,
+      PhoneMessageLift({text:this.copyTextForMessage(this.liftMessage!),own:this.liftMessage!.role==='user',frame:this.liftFrame!,
         canForward:!this.viewingHistory && !this.liftMessage!.historical && this.model.connected && this.forwardState.isEligible(this.model,this.liftMessage!),
         editLabelKey:this.liftEditLabelKey(this.liftMessage!),
         editEnabled:this.liftEditEnabled(this.liftMessage!),
@@ -2236,6 +3554,454 @@ export struct Conversation {
         .stroke(picked || brought ? Colors.interfaceAccent : Colors.secondary).strokeWidth(1)
       if (picked || brought) SymbolGlyph($r('sys.symbol.checkmark')).fontSize(Tokens.cappedFontVp('caption', this.environment.fontScale, this.environment.isCompactSlab)).fontColor([Color.White])
     }.width(24).height(32).margin({left:Tokens.page,top:3}).opacity(brought ? .33 : 1)
+  }
+  @Computed get bubbleColors(): DeviceLookColorSet {
+    const palette = this.look.palette(this.model.style);
+    return this.environment.dark ? palette.dark : palette.light;
+  }
+  @Computed get bubbleMaximum(): number {
+    return Math.max(Tokens.touch, Math.min(this.availableWidth, Tokens.readingMax) - Tokens.page * 2 - Tokens.touch);
+  }
+  private messageMaximum(message: ChatMessage): number {
+    const hasAttachments = message.imagePaths.length > 0 || message.imageIds.length > 0 || !!message.imageId || message.filePaths.length > 0;
+    return this.bubbleMaximum + (hasAttachments ? Tokens.touch - Tokens.section : 0);
+  }
+  @Computed get markdownWorkspace(): string {
+    const row = this.model.selected;
+    return row.machine ? row.path || Wire.text(row.data(), 'cwd') : '';
+  }
+
+  @Computed get currentSessionData(): JsonObject | undefined {
+    if (this.model.selected.kind !== 'session') return undefined;
+    const row = this.model.sessions.find((item: ResourceRow) => item.machine === this.model.selected.machine &&
+      (item.session || item.id) === (this.model.selected.session || this.model.selected.id)) || this.model.selected;
+    return row.data() as Object as JsonObject;
+  }
+  @Computed get sessionWorkflows(): WorkflowRun[] {
+    return parseSessionWorkflows(this.currentSessionData as Object as Record<string, Object> | undefined);
+  }
+  @Computed get visibleHeaderWorkflows(): WorkflowRun[] {
+    return shownWorkflows(this.sessionWorkflows);
+  }
+  @Computed get sessionSubagents(): SubagentItem[] {
+    return parseSessionSubagents(this.currentSessionData as Object as Record<string, Object> | undefined);
+  }
+  @Computed get showsCloseoutCard(): boolean {
+    if (this.model.selected.kind !== 'session' || this.model.turnWorking()) return false;
+    return !!shownSessionCloseout(this.currentSessionData as Object as Record<string, Object> | undefined);
+  }
+  @Computed get lastAssistantLineId(): string {
+    for (let i = this.lines.length - 1; i >= 0; i--) {
+      const candidate = this.lines[i]?.message;
+      if (!candidate) continue;
+      if (candidate.role === 'user' || candidate.event?.supervision_user === true) break;
+      if (candidate.role === 'assistant' && !candidate.narration) return candidate.id;
+    }
+    return '';
+  }
+  @Computed get isBotmuxSession(): boolean {
+    if (this.model.selected.kind !== 'session') return false;
+    return isBotmuxSessionData(this.currentSessionData as Object as Record<string, Object> | undefined) ||
+      this.model.messages.some((m: ChatMessage) => !!m.botmux);
+  }
+  @Computed get botmuxExternalTrigger(): BotmuxExternalTrigger | undefined {
+    return parseBotmuxExternalTrigger(this.currentSessionData as Object as Record<string, Object> | undefined);
+  }
+  @Computed get canReviewTurnChanges(): boolean {
+    return canReviewTurnChanges(this.model.features, this.markdownWorkspace);
+  }
+  private workflowsForWork(work: ToolTurnProjection): WorkflowRun[] {
+    const toolIds = new Set<string>();
+    for (const step of work.inspectionSteps) {
+      if (step.kind === 'tool') {
+        const tid = step.use.tool_use_id || step.use.toolUseId || step.id;
+        if (tid) toolIds.add(tid);
+      }
+    }
+    const matched = this.sessionWorkflows.filter((run: WorkflowRun) => !!run.tool_use_id && toolIds.has(run.tool_use_id));
+    if (matched.length > 0) return matched;
+    if (work.latestExchange) {
+      return this.sessionWorkflows.filter((run: WorkflowRun) => !run.tool_use_id && run.running);
+    }
+    return [];
+  }
+  private subagentsForWork(work: ToolTurnProjection): SubagentItem[] {
+    const toolIds = new Set<string>();
+    for (const step of work.inspectionSteps) {
+      if (step.kind === 'tool') {
+        const tid = step.use.tool_use_id || step.use.toolUseId || step.id;
+        if (tid) toolIds.add(tid);
+      }
+    }
+    return this.sessionSubagents.filter((sub: SubagentItem) => !!sub.tool_use_id && toolIds.has(sub.tool_use_id));
+  }
+  private openSubagentSession(sessionId: string): void {
+    if (!sessionId || !this.active || !this.sendCurrent()) return;
+    const subject = this.model.selected.group ? this.model.selected : this.model.selected.copy(this.model.profile.id);
+    const existing = this.model.sessionFamily(subject).rows.find((r: ResourceRow) =>
+      r.machine === this.model.selected.machine && (r.session || r.id) === sessionId);
+    if (existing) {
+      this.onRelated(existing, this.relatedReadingPosition());
+      return;
+    }
+    const parentData = (this.currentSessionData as Object as Record<string, Object> | undefined) || this.model.selected.data();
+    const matchedSub = this.sessionSubagents.find((s: SubagentItem) => s.session_id === sessionId || s.id === sessionId);
+    const matchedWf = this.sessionWorkflows.flatMap((w: WorkflowRun) => w.agents)
+      .find((a) => a.session_id === sessionId || a.id === sessionId);
+    const agentInfo = matchedSub ?? matchedWf;
+    if (!agentInfo) return;
+    const payload = buildSubagentPayload(parentData, agentInfo);
+    const row = ResourceRow.from(payload, 'session');
+    row.group = this.model.profile.id;
+    row.machine = this.model.selected.machine;
+    row.manager = this.model.selected.manager || this.model.profile.manager;
+    this.onRelated(row, this.relatedReadingPosition());
+  }
+  private handleTurnReview(changes: TurnChangeSet): void {
+    if (!changes.files.length) return;
+    if (!this.canReviewTurnChanges && changes.files.length === 1) {
+      this.onOpenFile(changes.files[0].path);
+      return;
+    }
+    this.turnReviewChanges = changes;
+    this.turnReviewTargetPath = '';
+    this.turnReviewOpen = true;
+  }
+  private handleTurnReviewFile(file: TurnChangedFile, changes: TurnChangeSet): void {
+    const action = routeTurnReview(file.path, this.canReviewTurnChanges, this.markdownWorkspace);
+    if (action.kind === 'review') {
+      this.turnReviewChanges = changes;
+      this.turnReviewTargetPath = file.path;
+      this.turnReviewOpen = true;
+    } else if (action.kind === 'file') {
+      this.onOpenFile(action.path);
+    }
+  }
+  @Builder turnReviewSheetContent() {
+    if (this.turnReviewChanges) {
+      TurnReviewSheet({
+        model: this.model,
+        changes: this.turnReviewChanges!,
+        machineId: this.model.selected.machine,
+        cwd: this.markdownWorkspace,
+        canReview: this.canReviewTurnChanges,
+        initialTargetPath: this.turnReviewTargetPath,
+        onOpenFile: (path: string): void => {
+          this.turnReviewOpen = false;
+          this.onOpenFile(path);
+        },
+        onClose: (): void => {
+          this.turnReviewOpen = false;
+          this.turnReviewTargetPath = '';
+        }
+      })
+    }
+  }
+  @Computed get desktopWait(): boolean {
+    if (!this.active || !this.model.connected || this.model.demo || this.model.decision || this.model.personaQuestions.length) return false;
+    const row = this.model.selected;
+    const live = this.model.sessions.find(item => item.machine === row.machine && (item.session || item.id) === (row.session || row.id));
+    return row.kind === 'session' && !!live && waitsOnClaudeDesktop(live.data() as Object as JsonObject);
+  }
+  @Computed get desktopProposal(): DesktopSessionProposal | undefined {
+    if (!this.desktopWait) return undefined;
+    const rows = this.model.messages;
+    for (let i = rows.length - 1; i >= 0; i--) {
+      const row = rows[i];
+      if (row.ownerTarget !== this.model.target() || row.held || row.localOperation) continue;
+      if (row.work) return pendingDesktopProposal(row.work);
+      if (row.role === 'user' || row.role === 'assistant') break;
+    }
+    return undefined;
+  }
+  @Computed get handoffComputer(): ResourceRow | undefined {
+    return this.model.selectedScreenMachine();
+  }
+  @Builder desktopWaitContent() {
+    Column({space:3}) {
+      Row({space:8}) {
+        Text(tr(this.desktopProposal ? 'claude_start_needs_input' : 'claude_desktop_needs_input'))
+          .fontSize(Tokens.meta).minFontScale(Tokens.typeMinScaleFor(Tokens.meta)).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta)).fontWeight(FontWeight.Medium).fontColor(Colors.ink).layoutWeight(1)
+        if (this.handoffComputer) {
+          Button(tr('claude_desktop_view_request'), { buttonStyle: ButtonStyleMode.TEXTUAL })
+            .fontSize(Tokens.meta).minFontScale(Tokens.typeMinScaleFor(Tokens.meta)).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta)).fontColor(Colors.link).height('auto').constraintSize({minHeight:36})
+            .onClick(() => {
+              const computer = this.handoffComputer;
+              if (this.admission() && this.desktopWait && computer) this.onOpenComputer(computer);
+            }).id('chat.desktop.wait.open')
+        }
+      }.width('100%')
+      if (this.desktopProposal?.title) Text(this.desktopProposal!.title).fontSize(Tokens.meta).minFontScale(Tokens.typeMinScaleFor(Tokens.meta)).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta)).fontColor(Colors.ink).maxLines(2).textOverflow({overflow:TextOverflow.Ellipsis})
+      if (this.desktopProposal?.branch) Text(tr('claude_desktop_worktree_branch').replace('{branch}', () => this.desktopProposal!.branch))
+        .fontSize(Tokens.caption).minFontScale(Tokens.typeMinScaleFor(Tokens.caption)).maxFontScale(Tokens.interfaceScaleFor(Tokens.caption)).fontColor(Colors.secondary).maxLines(2).textOverflow({overflow:TextOverflow.Ellipsis})
+      if (!this.handoffComputer) Text(tr('claude_desktop_handle_on_computer')).fontSize(Tokens.caption).minFontScale(Tokens.typeMinScaleFor(Tokens.caption)).maxFontScale(Tokens.interfaceScaleFor(Tokens.caption)).fontColor(Colors.secondary)
+    }.width('100%').alignItems(HorizontalAlign.Start).padding({left:12,right:8,top:4,bottom:8})
+      .backgroundColor(Colors.grouped).borderRadius(Tokens.inset).id('chat.desktop.wait')
+  }
+  @Computed get sessionIssue(): AgentEventDisplay | undefined {
+    if (!this.currentSessionData) return undefined;
+    return sessionIssueDisplay(this.currentSessionData, tr);
+  }
+  @Computed get issueEchoId(): string {
+    const issue = this.sessionIssue;
+    if (!issue) return '';
+    const last = this.model.messages.filter(m => m.role === 'assistant' || m.role === 'user' || m.event?.kind === 'provider_error').pop();
+    if (!last || last.role === 'user') return '';
+    const text = last.event?.kind === 'provider_error' ? last.event.text : last.text;
+    if (!text) return '';
+    if (text.trim() === issue.body.trim()) return last.id;
+    // The Hub prefixes the recorded Codex failure but stores the unprefixed session error.
+    return last.event?.kind === 'provider_error' && text.trim().replace(/^API Error:\s*/i, '') === issue.body.trim()
+      ? last.id : '';
+  }
+  private showPhoto(request: ConversationPhotoRequest): void {
+    const item = request.gallery.entries[request.gallery.selectedIndex];
+    if (this.photoDialog || !this.active || !item || item.target !== this.model.target() || request.scope !== this.model.scope() ||
+      request.hub !== (this.model.profile.hubId || this.model.profile.id)) return;
+    // A page cover hides the NavDestination and pauses its live session. A dialog keeps the chat visible.
+    const dialog = new promptAction.DialogController();
+    this.photoDialog = dialog;
+    this.photoOpen = true;
+    this.getUIContext().getPromptAction().presentCustomDialog(() => this.photoContent(request, dialog), dialog, {
+      width:'100%', height:'100%', alignment:DialogAlignment.Center, cornerRadius:0,
+      maskColor:Color.Transparent, backgroundColor:Color.Transparent, backgroundBlurStyle:BlurStyle.NONE,
+      transition: this.environment.reduceMotion
+        ? TransitionEffect.IDENTITY
+        : TransitionEffect.OPACITY.combine(TransitionEffect.scale({ x: 0.94, y: 0.94 })).animation(Motion.reveal(this.environment.reduceMotion)),
+      onDidDisappear:() => this.finishPhoto(dialog)
+    }).then(() => {
+      if (this.photoDialog !== dialog) dialog.close();
+    }).catch(() => {
+      if (this.photoDialog !== dialog) return;
+      this.finishPhoto(dialog);
+      if (this.mounted && this.active) this.getUIContext().getPromptAction().showToast({ message:tr('preview_unavailable') });
+    });
+  }
+  private finishPhoto(dialog: promptAction.DialogController): void {
+    if (this.photoDialog !== dialog) return;
+    this.photoDialog = undefined;
+    if (this.unseenLatest) { this.atEnd = false; }
+    this.photoOpen = false;
+  }
+  private retirePhoto(): void {
+    const dialog = this.photoDialog;
+    if (!dialog) return;
+    this.finishPhoto(dialog);
+    dialog.close();
+  }
+  @Builder photoContent(request: ConversationPhotoRequest, dialog: promptAction.DialogController) {
+    ConversationPhotoViewer({
+      request,
+      model: this.model,
+      active: this.active,
+      canAnnotate: true,
+      onClose: () => dialog.close(),
+      onAnnotate: (data: ArrayBuffer, mime: string) => {
+        const entry = request.gallery.entries[request.gallery.selectedIndex];
+        const name = entry?.remotePath ? attachmentFileName(entry.remotePath) : 'annotated.png';
+        dialog.close();
+        this.openAnnotationEditor(data, mime, name, undefined);
+      }
+    })
+  }
+  private openDemoAnnotateEditor(): void {
+    if (!this.active || this.sending || !this.model.isChat()) return;
+    if (!this.attachmentKey) {
+      const host = this.getUIContext().getHostContext();
+      if (host && this.model.demo) {
+        this.attachmentKey = this.model.target();
+        this.attachments.openDemo(this.model, host as common.UIAbilityContext, this.model.selected);
+      }
+    }
+    const sample = buildDemoAnnotationSamplePng();
+    const buf = new ArrayBuffer(sample.byteLength);
+    new Uint8Array(buf).set(sample);
+    this.openAnnotationEditor(buf, 'image/png', 'demo-sample.png', undefined);
+  }
+  private editAttachmentImage(id: string): void {
+    if (!this.active || this.sending || this.attachments.busy) return;
+    const item = this.attachments.attachments.find((entry: ChatAttachment) => entry.id === id);
+    if (!item || item.kind !== 'image') return;
+    const bytes = this.attachments.readAttachmentBytes(id);
+    if (!bytes) {
+      this.getUIContext().getPromptAction().showToast({ message: tr('preview_unavailable') });
+      return;
+    }
+    this.openAnnotationEditor(bytes, item.mime || 'image/png', item.name || 'image.png', item.id);
+  }
+  private openAnnotationEditor(bytes: ArrayBuffer, mime: string, name: string, replaceId?: string): void {
+    if (this.annotationDialog || !this.active || !this.mounted || !this.model.isChat()) return;
+    if (!bytes || !bytes.byteLength) return;
+    const target = this.model.target();
+    const scope = this.model.scope();
+    const hub = this.model.profile.hubId || this.model.profile.id;
+    const uiContext: UIContext = this.getUIContext();
+    const dialog = new promptAction.DialogController();
+    this.annotationDialog = dialog;
+    this.annotationDialogId = -1;
+    this.annotationUiContext = uiContext;
+    uiContext.getPromptAction().presentCustomDialog(
+      () => this.annotationContent(bytes, mime, name, replaceId, target, scope, hub, dialog, uiContext),
+      dialog,
+      {
+        width: '100%',
+        height: '100%',
+        alignment: DialogAlignment.Center,
+        cornerRadius: 0,
+        maskColor: Color.Transparent,
+        backgroundColor: Color.Transparent,
+        backgroundBlurStyle: BlurStyle.NONE,
+        transition: this.environment.reduceMotion ? TransitionEffect.IDENTITY : TransitionEffect.OPACITY.animation({ duration: 160 }),
+        onDidDisappear: () => this.finishAnnotation(dialog)
+      }
+    ).then((dialogId: number) => {
+      if (this.annotationDialog !== dialog) {
+        try { uiContext.getPromptAction().closeCustomDialog(dialogId); } catch (_) {}
+        return;
+      }
+      this.annotationDialogId = dialogId;
+    }).catch(() => {
+      if (this.annotationDialog !== dialog) return;
+      this.finishAnnotation(dialog);
+      if (this.mounted && this.active) {
+        uiContext.getPromptAction().showToast({ message: tr('preview_unavailable') });
+      }
+    });
+  }
+  private finishAnnotation(dialog: promptAction.DialogController): void {
+    if (this.annotationDialog !== dialog) return;
+    this.annotationDialog = undefined;
+    this.annotationDialogId = -1;
+    this.annotationUiContext = undefined;
+  }
+  private closeAnnotationDialog(dialog: promptAction.DialogController, uiContext: UIContext): void {
+    const activeDialogId = this.annotationDialog === dialog ? this.annotationDialogId : -1;
+    if (this.annotationDialog === dialog) {
+      this.finishAnnotation(dialog);
+    }
+    uiContext.runScopedTask(() => {
+      if (activeDialogId >= 0) {
+        try { uiContext.getPromptAction().closeCustomDialog(activeDialogId); } catch (_) {}
+      }
+      try { dialog.close(); } catch (_) {}
+    });
+  }
+  private retireAnnotation(): void {
+    const dialog = this.annotationDialog;
+    if (!dialog) return;
+    const uiContext = this.annotationUiContext || this.getUIContext();
+    this.closeAnnotationDialog(dialog, uiContext);
+  }
+  @Builder annotationContent(
+    bytes: ArrayBuffer,
+    mime: string,
+    name: string,
+    replaceId: string | undefined,
+    expectedTarget: string,
+    expectedScope: string,
+    expectedHub: string,
+    dialog: promptAction.DialogController,
+    uiContext: UIContext
+  ) {
+    ImageAnnotationEditor({
+      sourceBytes: bytes,
+      sourceMime: mime,
+      sourceName: name,
+      onCancel: () => this.closeAnnotationDialog(dialog, uiContext),
+      onDone: (pngBytes: ArrayBuffer, outMime: string, outName: string) => {
+        this.closeAnnotationDialog(dialog, uiContext);
+        if (!this.active || !this.mounted || this.model.target() !== expectedTarget ||
+          this.model.scope() !== expectedScope || (this.model.profile.hubId || this.model.profile.id) !== expectedHub) {
+          return;
+        }
+        void this.attachments.attachAnnotatedImageBytes(pngBytes, outMime, outName, replaceId);
+      }
+    })
+  }
+  @Builder workImages(message: ChatMessage, step: ToolInspectionStep) {
+    ForEach(step.images.slice(), (item: TranscriptItem) => {
+      TranscriptImage({ model: this.model, itemId: item.id, active: this.active && message.ownerTarget === this.model.target(),
+        sourceKey: this.imageKey(message, 'tool', item.id), galleryEntries: this.imageGallery,
+        galleryIndex: this.imageIndex(message, 'tool', item.id), onPreview:(request: ConversationPhotoRequest) => this.showPhoto(request), onEdit: (image: LoadedMessageImage) => this.editReceivedImage(image),
+        onAskPersonaText:(text: string) => this.insertTextIntoDraft(text), onQuoteText:(text: string) => this.quoteTextFromImage(text),
+        onCreateTodoText:(text: string): Promise<void> => this.createTodoFromSelection(text) })
+    }, (item: TranscriptItem) => this.imageKey(message, 'tool', item.id))
+  }
+  @Builder userThumbnail(message: ChatMessage, source: MessageImageGalleryEntry, width: number, height: number) {
+    TranscriptImage({ model:this.model, remotePath:source.remotePath, itemId:source.itemId, sourceKey:source.key,
+      active:this.active && message.ownerTarget === this.model.target(), galleryEntries:this.imageGallery,
+      galleryIndex:this.imageIndices.get(source.key) ?? -1, maximumThumbnailWidth:width, maximumThumbnailHeight:height,
+      onPreview:(request: ConversationPhotoRequest) => this.showPhoto(request), onEdit:(image: LoadedMessageImage) => this.editReceivedImage(image),
+            onAskPersonaText:(text: string) => this.insertTextIntoDraft(text), onQuoteText:(text: string) => this.quoteTextFromImage(text),
+            onCreateTodoText:(text: string): Promise<void> => this.createTodoFromSelection(text) })
+  }
+  @Builder userImages(message: ChatMessage, sources: MessageImageGalleryEntry[]) {
+    if (sources.length === 1) {
+      this.userThumbnail(message, sources[0], Math.min(this.bubbleMaximum, Tokens.attachmentSingleWidth), Tokens.attachmentSingleHeight)
+    } else if (sources.length > 1) {
+      Scroll() {
+        Row({space:Tokens.gap}) {
+          ForEach(sources, (source: MessageImageGalleryEntry) => {
+            this.userThumbnail(message, source, Math.min(this.bubbleMaximum, Tokens.attachmentItem), Tokens.attachmentPreview)
+          }, (source: MessageImageGalleryEntry) => source.key)
+        }.alignItems(VerticalAlign.Center)
+      }.scrollable(ScrollDirection.Horizontal).scrollBar(BarState.Auto).align(Alignment.End)
+        .width(Math.min(this.bubbleMaximum, sources.length * Tokens.attachmentItem + (sources.length - 1) * Tokens.gap))
+        .height(Tokens.attachmentPreview).clip(true).id('chat.attachments.images.' + message.id)
+    } else if (message.localImageCount > 0) {
+      Text(tr('photos') + ' · ' + message.localImageCount).fontSize(Tokens.meta).minFontScale(Tokens.typeMinScaleFor(Tokens.meta)).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta)).fontColor(Colors.secondary)
+    }
+  }
+  @Builder attachedFile(path: string) {
+    Button({type:ButtonType.Normal, buttonStyle:ButtonStyleMode.TEXTUAL}) {
+      Row({space:Tokens.gap}) {
+        SymbolGlyph(Symbols.document).fontSize(String(Tokens.meta) + 'vp').fontColor([Colors.activity])
+        Text(attachmentFileName(path)).fontSize(Tokens.meta).minFontScale(Tokens.typeMinScaleFor(Tokens.meta)).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta)).fontColor(Colors.link)
+          .maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis}).ellipsisMode(EllipsisMode.CENTER).flexShrink(1)
+      }
+    }.constraintSize({maxWidth:this.bubbleMaximum,minHeight:Tokens.touch}).padding({left:Tokens.gap,right:Tokens.gap})
+      .backgroundColor(Color.Transparent).accessibilityText(attachmentFileName(path)).onClick(() => this.onOpenFile(path))
+  }
+  private timeHint(message: ChatMessage): string {
+    if (message.role !== 'user' || !(message.at > 0)) return '';
+    return tr(this.timeMessageId === message.id ? 'chat_hide_sent_time' : 'chat_show_sent_time');
+  }
+  private displayLanguage(): string | undefined {
+    if (this.model.language !== 'default') return this.model.language;
+    try { return i18n.getSystemLanguage() || undefined; } catch (_) { return undefined; }
+  }
+  private toggleMessageTime(message: ChatMessage): void {
+    if (!this.active || !this.timeHint(message) || (message.ownerTarget && message.ownerTarget !== this.model.target())) return;
+    this.holdWorkReading(() => { this.timeMessageId = this.timeMessageId === message.id ? '' : message.id; });
+  }
+  @Builder messageTime(message: ChatMessage) {
+    if (this.timeMessageId === message.id) {
+      Text(messageSentTime(message.at, this.displayLanguage())).fontSize(Tokens.toolMeta).minFontScale(Tokens.typeMinScaleFor(Tokens.toolMeta)).maxFontScale(Tokens.interfaceScaleFor(Tokens.toolMeta)).fontColor(Colors.secondary)
+        .textAlign(TextAlign.End).margin({ right:Tokens.fine }).onClick(() => this.toggleMessageTime(message))
+        .accessibilityDescription(this.timeHint(message)).id('chat.sentTime.' + message.id)
+    } else if (!message.text) {
+      Button({ type:ButtonType.Normal, buttonStyle:ButtonStyleMode.TEXTUAL }) {
+        SymbolGlyph($r('sys.symbol.clock')).fontSize(String(Tokens.meta) + 'vp').fontColor([Colors.secondary])
+      }.width(Tokens.touch).height(28).padding(0).backgroundColor(Color.Transparent)
+        .responseRegion({ x: 0, y: -8, width: '100%', height: Tokens.controlBar })
+        .accessibilityText(this.timeHint(message)).onClick(() => this.toggleMessageTime(message)).id('chat.attachmentTime.' + message.id)
+    }
+  }
+  @Builder workBody(entry: RepeatItem<ConversationLine>) {
+    ConversationWork({ work: entry.item.message!.work!, ownerTarget: entry.item.message!.ownerTarget,
+          beautifulStyle: this.model.style === 'beautiful',
+          batch:entry.item.workBatch, batched:entry.item.message!.work!.inspectionSteps.length > inlineWorkLimit, continuation:entry.item.continuation, joinsNext:entry.item.joinsNext, liveSummary:entry.item.message!.liveSummary, providerRetry:entry.item.message!.providerRetry, expanded: entry.item.continuation || (entry.item.soleProcessGroup ? !this.closedSoloGroups.includes(entry.item.message!.id) : this.expanded.includes(entry.item.message!.id)),
+          hold: (change: () => void): void => this.holdWorkReading(change),
+          images: (step: ToolInspectionStep): void => this.workImages(entry.item.message!, step),
+          ready: this.workReady, active: this.active, onToggle: () => {
+            const message = entry.item.message!;
+            if (!entry.item.soleProcessGroup) { this.toggleWork(message); return; }
+            if (this.closedSoloGroups.includes(message.id)) {
+              this.closedSoloGroups = this.closedSoloGroups.filter(id => id !== message.id);
+              void this.model.expandWork(message);
+            } else this.closedSoloGroups = this.closedSoloGroups.concat([message.id]);
+          },
+          onLoad: () => { if (this.active) this.model.expandWork(entry.item.message!); } })
   }
   @Builder message(entry: RepeatItem<ConversationLine>) {
     if (this.forwardState.isPicking(this.model) && this.forwardState.isEligible(this.model,entry.item.message!)) {
@@ -2272,21 +4038,8 @@ export struct Conversation {
     return false;
   }
 
-  private workNowText(message: ChatMessage): string {
-    if (!message.running) return '';
-    const live = extractWorkNowFromRaw(message.raw, true);
-    if (!live) return '';
-    return live.more > 0 ? live.text + ' +' + String(live.more) : live.text;
-  }
 
-  private workStepsFor(message: ChatMessage): WorkStepView[] {
-    return extractWorkStepsFromRaw(message.raw, message.running);
-  }
 
-  private turnChangesFor(message: ChatMessage): TurnChangeSet | undefined {
-    if (message.running) return undefined;
-    return extractTurnChangesFromRaw(message.raw);
-  }
 
   private userBubbleFold(message: ChatMessage, maxBubbleWidth: number): BubbleFoldDecision {
     if (message.role !== 'user' || !message.text) {
@@ -2304,341 +4057,549 @@ export struct Conversation {
     });
   }
 
+  @Builder transcriptList() {
+        List({ scroller: this.scroller }) {
+          if (this.model.selected.kind === 'session' && this.model.chatHistoryLoading && !this.model.transcriptHistoryReady &&
+            !this.lines.length && !this.model.error && !this.model.itemsPageError) ListItem() {
+            Text(tr('loading')).fontSize(Tokens.meta).minFontScale(Tokens.typeMinScaleFor(Tokens.meta)).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta)).fontColor(Colors.secondary).padding(Tokens.page).id('chat.history.loading')
+          }
+          ListItem() {
+            if (this.feed.error && this.feed.error !== this.model.error) Row({ space: Tokens.gap }) { Text(tr(this.feed.error)).fontSize(Tokens.meta).minFontScale(Tokens.typeMinScaleFor(Tokens.meta)).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta)).layoutWeight(1); Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('retry')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('retry', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('retry')).bindTips(tr('retry')).onClick(() => this.feed.refresh()) }.padding(Tokens.inset)
+            else if (this.readingFailed) Button({ type: ButtonType.Circle }) {
+              SymbolGlyph(IconActions.symbol('retry')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('retry', false)])
+            }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('retry')).bindTips(tr('retry')).onClick(() => this.retryReading())
+          }
+          if (this.model.selected.kind === 'conversation') ListItem() {
+            if (this.showWelcome()) {
+              AssistantWelcome({ model: this.model, canAsk: this.welcomeCanAsk(), onPlace: (name: string) => this.onPlace(name),
+                onOpenResource: (row: ResourceRow) => this.onOpenResource(row),
+                onFocusComposer: () => this.requestFocusSafely('chat.input'),
+                onAsk: (prompt: string) => {
+                  if (this.sendCurrent() && this.welcomeCanAsk()) { this.model.updateDraft(prompt); this.sendDraft(); }
+                } })
+            } else if (!this.viewingHistory) AssistantCards({ model: this.model, feed: this.feed, active: this.active && this.model.connected, onOpenResource: (row: ResourceRow) => this.onOpenResource(row), dockOnly: true, onOpenCard: (itemId: string, kind: string) => this.onOpenCard(itemId, kind), onOpenSession: (row: ResourceRow) => this.onOpenResource(row),
+              onOpenTodo: (row: ResourceRow) => this.onOpenResource(row), onOpenInbox: (row: ResourceRow) => this.onOpenResource(row), onLink: (address: string) => this.onLink(address) })
+          }
+          ListItem() {
+            if (this.model.hasMoreMessages || this.feed.nextCursor) Row() {
+              if (!this.viewingHistory) Button({ type:ButtonType.Normal, buttonStyle:ButtonStyleMode.TEXTUAL }) {
+                Row({space:4}) {
+                  if (this.readingLoading && this.model.connected) LoadingProgress().width(Tokens.symbol).height(Tokens.symbol).color(Colors.activity)
+                  else SymbolGlyph(this.earlierFailed ? IconActions.symbol('retry') : Symbols.up).fontSize('12vp').fontColor([Colors.activity])
+                  Text(tr(this.historyLabel())).fontSize(Tokens.toolLabel).minFontScale(Tokens.typeMinScaleFor(Tokens.toolLabel)).maxFontScale(Tokens.interfaceScaleFor(Tokens.toolLabel)).fontColor(Colors.activity)
+                    .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+                }
+              }.width('100%').constraintSize({ minHeight: 44 }).padding({left:8,right:8}).backgroundColor(Color.Transparent).enabled(this.model.connected)
+                .accessibilityText(tr(this.historyLabel())).onClick(() => this.loadEarlier()).id('chat.history.more')
+            }.width('100%').justifyContent(FlexAlign.Center)
+            else if (!this.viewingHistory && this.model.selected.kind === 'session' &&
+              (this.engineStretches.hasMore || this.engineStretches.loading || !!this.engineStretches.errorAgent)) Row({ space: Tokens.gap }) {
+              Button({ type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL }) {
+                Row({ space: Tokens.spaceXs }) {
+                  if (this.engineStretches.loading) {
+                    LoadingProgress().width(16).height(16).color(Colors.activity)
+                    Text(tr('engine_earlier_loading').replace('{engine}', this.engineStretches.nextLegAgentLabel || this.engineStretches.errorAgent || tr('agents')))
+                      .fontSize(Tokens.toolLabel).minFontScale(Tokens.typeMinScaleFor(Tokens.toolLabel)).maxFontScale(Tokens.interfaceScaleFor(Tokens.toolLabel)).fontColor(Colors.activity)
+                  } else if (this.engineStretches.errorAgent) {
+                    SymbolGlyph(IconActions.symbol('retry')).fontSize('13vp').fontColor([Colors.danger])
+                    Text(tr('engine_earlier_failed').replace('{engine}', this.engineStretches.errorAgent))
+                      .fontSize(Tokens.toolLabel).minFontScale(Tokens.typeMinScaleFor(Tokens.toolLabel)).maxFontScale(Tokens.interfaceScaleFor(Tokens.toolLabel)).fontColor(Colors.danger)
+                  } else {
+                    SymbolGlyph(Symbols.up).fontSize('12vp').fontColor([Colors.activity])
+                    Text(tr('engine_load_more_earlier').replace('{engine}', this.engineStretches.nextLegAgentLabel || tr('agents')))
+                      .fontSize(Tokens.toolLabel).minFontScale(Tokens.typeMinScaleFor(Tokens.toolLabel)).maxFontScale(Tokens.interfaceScaleFor(Tokens.toolLabel)).fontColor(Colors.activity)
+                  }
+                }
+              }
+              .constraintSize({ minHeight: Tokens.touch })
+              .padding({ left: Tokens.gap, right: Tokens.gap })
+              .backgroundColor(Color.Transparent)
+              .enabled(!this.engineStretches.loading && this.model.connected)
+              .onClick(() => { void this.engineStretches.loadOlder(this.model, this.model.selected); })
+              .id('chat.engine.earlier_more')
+            }.width('100%').justifyContent(FlexAlign.Center)
+          }
+          Repeat(this.lines)
+            .each((entry: RepeatItem<ConversationLine>) => {
+              ListItem() {
+                Column() {
+                  if (this.firstUnreadLineId && entry.item.id === this.firstUnreadLineId) this.unreadSeparatorRow()
+                  if (entry.item.modelChange) {
+                    ModelChangeDivider({ rawFrom: entry.item.modelChange!.from, rawTo: entry.item.modelChange!.to, identity: entry.item.id })
+                  } else if (entry.item.processReply) this.processHeader(entry.item.processReply!)
+                  else if (entry.item.message?.nextStep) {
+                    NextStepCard({ proposal: entry.item.message!.nextStep!, selected: this.selectedNextStep(entry.item.message!), choicesEnabled: this.canSendNextStep(),
+                      choose: (label: string): void => { void this.useNextStep(entry.item.message!, label); },
+                      dismiss: (): void => this.dismissNextStep(entry.item.message!) })
+                  } else if (entry.item.plan) {
+                    ConversationPlanCard({ plan: entry.item.plan!, scope: entry.item.id, active: this.active, running: this.planRunning(entry.item.plan!, entry.item.planPinned),
+                      note: entry.item.planPinned ? tr('plan_before_last_message') : '',
+                      onExpansion: (open: boolean): void => this.setPlanReading(entry.item.id, open),
+                      hold: (change: () => void): void => this.holdWorkReading(change),
+                      read: (plan: ConversationPlan, valid: () => boolean): Promise<ConversationPlan | undefined> => this.model.readPlanDetails(plan, valid) })
+                  } else if (entry.item.continuation) {
+                    Column() { this.workBody(entry) }.width('100%').padding({left:Tokens.page,right:Tokens.page})
+                  } else if (entry.item.message?.role === 'recap') {
+                    ConversationRecap({ model:this.model, message:entry.item.message!, active:this.active,
+                      onSheetChange:(shown:boolean) => this.readingHeader?.overlay(this.headerOwner,'recap',shown), onLink:(address:string) => this.onLink(address) })
+                  } else if (entry.item.message) {
+                    if (entry.item.message!.engineSwitch) {
+                      EngineSwitchDivider({ engineSwitch: entry.item.message!.engineSwitch!, identity: entry.item.id })
+                    }
+                    this.message(entry)
+                  }
+                  else if (entry.item.card) AssistantCards({ model: this.model, feed: this.feed, active: this.active && this.model.connected, onOpenResource: (row: ResourceRow) => this.onOpenResource(row), item: entry.item.card, onOpenCard: (itemId: string, kind: string) => this.onOpenCard(itemId, kind), onOpenSession: (row: ResourceRow) => this.onOpenResource(row),
+                    onOpenTodo: (row: ResourceRow) => this.onOpenResource(row), onOpenInbox: (row: ResourceRow) => this.onOpenResource(row), onLink: (address: string) => this.onLink(address) })
+                  else if (entry.item.decision) this.questionCard(entry)
+                }.width('100%')
+              }.padding({ left: entry.item.message && !entry.item.message.nextStep ? 0 : Tokens.page, right: entry.item.message && !entry.item.message.nextStep ? 0 : Tokens.page }).margin({bottom:entry.item.processReply || entry.item.joinsNext ? 0 : Tokens.fine}).id('chat.line.' + entry.item.id)
+                .onSizeChange(() => this.followReading())
+            })
+            .template('message', (entry: RepeatItem<ConversationLine>) => {
+              ListItem() {
+                Column() {
+                  this.message(entry)
+                }.width('100%')
+              }.padding({ left: 0, right: 0 }).margin({ bottom: entry.item.joinsNext ? 0 : Tokens.fine }).id('chat.line.' + entry.item.id)
+                .onSizeChange(() => this.followReading())
+            }, { cachedCount: 8 })
+            .template('message_user', (entry: RepeatItem<ConversationLine>) => {
+              ListItem() {
+                Column() {
+                  this.message(entry)
+                }.width('100%')
+              }.padding({ left: 0, right: 0 }).margin({ bottom: entry.item.joinsNext ? 0 : Tokens.fine }).id('chat.line.' + entry.item.id)
+                .onSizeChange(() => this.followReading())
+            }, { cachedCount: 6 })
+            .template('message_work', (entry: RepeatItem<ConversationLine>) => {
+              ListItem() {
+                Column() {
+                  this.message(entry)
+                }.width('100%')
+              }.padding({ left: 0, right: 0 }).margin({ bottom: entry.item.joinsNext ? 0 : Tokens.fine }).id('chat.line.' + entry.item.id)
+                .onSizeChange(() => this.followReading())
+            }, { cachedCount: 6 })
+            .template('message_event', (entry: RepeatItem<ConversationLine>) => {
+              ListItem() {
+                Column() {
+                  this.message(entry)
+                }.width('100%')
+              }.padding({ left: 0, right: 0 }).margin({ bottom: entry.item.joinsNext ? 0 : Tokens.fine }).id('chat.line.' + entry.item.id)
+                .onSizeChange(() => this.followReading())
+            }, { cachedCount: 3 })
+            .template('message_engine_switch', (entry: RepeatItem<ConversationLine>) => {
+              ListItem() {
+                Column() {
+                  if (entry.item.message?.engineSwitch) {
+                    EngineSwitchDivider({ engineSwitch: entry.item.message!.engineSwitch!, identity: entry.item.id })
+                  }
+                  this.message(entry)
+                }.width('100%')
+              }.padding({ left: 0, right: 0 }).margin({ bottom: entry.item.joinsNext ? 0 : Tokens.fine }).id('chat.line.' + entry.item.id)
+                .onSizeChange(() => this.followReading())
+            }, { cachedCount: 2 })
+            .template('continuation', (entry: RepeatItem<ConversationLine>) => {
+              ListItem() {
+                Column() {
+                  Column() { this.workBody(entry) }.width('100%').padding({ left: Tokens.page, right: Tokens.page })
+                }.width('100%')
+              }.padding({ left: 0, right: 0 }).margin({ bottom: entry.item.joinsNext ? 0 : Tokens.fine }).id('chat.line.' + entry.item.id)
+                .onSizeChange(() => this.followReading())
+            }, { cachedCount: 4 })
+            .template('process_reply', (entry: RepeatItem<ConversationLine>) => {
+              ListItem() {
+                Column() {
+                  if (entry.item.processReply) this.processHeader(entry.item.processReply!)
+                }.width('100%')
+              }.padding({ left: Tokens.page, right: Tokens.page }).margin({ bottom: 0 }).id('chat.line.' + entry.item.id)
+                .onSizeChange(() => this.followReading())
+            }, { cachedCount: 4 })
+            .template('plan', (entry: RepeatItem<ConversationLine>) => {
+              ListItem() {
+                Column() {
+                  if (entry.item.plan) {
+                    ConversationPlanCard({ plan: entry.item.plan!, scope: entry.item.id, active: this.active, running: this.planRunning(entry.item.plan!, entry.item.planPinned),
+                      note: entry.item.planPinned ? tr('plan_before_last_message') : '',
+                      onExpansion: (open: boolean): void => this.setPlanReading(entry.item.id, open),
+                      hold: (change: () => void): void => this.holdWorkReading(change),
+                      read: (plan: ConversationPlan, valid: () => boolean): Promise<ConversationPlan | undefined> => this.model.readPlanDetails(plan, valid) })
+                  }
+                }.width('100%')
+              }.padding({ left: Tokens.page, right: Tokens.page }).margin({ bottom: entry.item.joinsNext ? 0 : Tokens.fine }).id('chat.line.' + entry.item.id)
+                .onSizeChange(() => this.followReading())
+            }, { cachedCount: 2 })
+            .template('next_step', (entry: RepeatItem<ConversationLine>) => {
+              ListItem() {
+                Column() {
+                  if (entry.item.message?.nextStep) {
+                    NextStepCard({ proposal: entry.item.message!.nextStep!, selected: this.selectedNextStep(entry.item.message!), choicesEnabled: this.canSendNextStep(),
+                      choose: (label: string): void => { void this.useNextStep(entry.item.message!, label); },
+                      dismiss: (): void => this.dismissNextStep(entry.item.message!) })
+                  }
+                }.width('100%')
+              }.padding({ left: Tokens.page, right: Tokens.page }).margin({ bottom: entry.item.joinsNext ? 0 : Tokens.fine }).id('chat.line.' + entry.item.id)
+                .onSizeChange(() => this.followReading())
+            }, { cachedCount: 2 })
+            .template('recap', (entry: RepeatItem<ConversationLine>) => {
+              ListItem() {
+                Column() {
+                  if (entry.item.message) {
+                    ConversationRecap({ model: this.model, message: entry.item.message!, active: this.active,
+                      onSheetChange: (shown: boolean) => this.readingHeader?.overlay(this.headerOwner, 'recap', shown), onLink: (address: string) => this.onLink(address) })
+                  }
+                }.width('100%')
+              }.padding({ left: 0, right: 0 }).margin({ bottom: entry.item.joinsNext ? 0 : Tokens.fine }).id('chat.line.' + entry.item.id)
+                .onSizeChange(() => this.followReading())
+            }, { cachedCount: 2 })
+            .template('card', (entry: RepeatItem<ConversationLine>) => {
+              ListItem() {
+                Column() {
+                  if (entry.item.card) AssistantCards({ model: this.model, feed: this.feed, active: this.active && this.model.connected, onOpenResource: (row: ResourceRow) => this.onOpenResource(row), item: entry.item.card, onOpenCard: (itemId: string, kind: string) => this.onOpenCard(itemId, kind), onOpenSession: (row: ResourceRow) => this.onOpenResource(row),
+                    onOpenTodo: (row: ResourceRow) => this.onOpenResource(row), onOpenInbox: (row: ResourceRow) => this.onOpenResource(row), onLink: (address: string) => this.onLink(address) })
+                }.width('100%')
+              }.padding({ left: Tokens.page, right: Tokens.page }).margin({ bottom: entry.item.joinsNext ? 0 : Tokens.fine }).id('chat.line.' + entry.item.id)
+                .onSizeChange(() => this.followReading())
+            }, { cachedCount: 4 })
+            .template('decision', (entry: RepeatItem<ConversationLine>) => {
+              ListItem() {
+                Column() {
+                  if (entry.item.decision) this.questionCard(entry)
+                }.width('100%')
+              }.padding({ left: Tokens.page, right: Tokens.page }).margin({ bottom: entry.item.joinsNext ? 0 : Tokens.fine }).id('chat.line.' + entry.item.id)
+                .onSizeChange(() => this.followReading())
+            }, { cachedCount: 2 })
+            .template('model_change', (entry: RepeatItem<ConversationLine>) => {
+              ListItem() {
+                Column() {
+                  if (entry.item.modelChange) {
+                    ModelChangeDivider({ rawFrom: entry.item.modelChange!.from, rawTo: entry.item.modelChange!.to, identity: entry.item.id })
+                  }
+                }.width('100%')
+              }.padding({ left: Tokens.page, right: Tokens.page }).margin({ bottom: entry.item.joinsNext ? 0 : Tokens.fine }).id('chat.line.' + entry.item.id)
+                .onSizeChange(() => this.followReading())
+            }, { cachedCount: 2 })
+            .templateId((line: ConversationLine): string => this.lineTemplateId(line))
+            .key((line: ConversationLine) => line.id)
+            .virtualScroll({
+              totalCount: this.lines.length,
+              reusable: true,
+              memoryOptimizationStrategy: RepeatMemOptStrategy.ENABLE_AUTO_CACHE_OPTIMIZATION
+            })
+      if (!this.viewingHistory && this.tailDisclosure !== null && this.tailDisclosure.count > 0) ListItem() {
+        RewoundTailRow({
+          count: this.tailDisclosure?.count ?? 0,
+          enabledState: !this.revisions.branchLoading && this.revisions.editState === 'idle',
+          rowId: 'chat.branch.tail_disclosure',
+          onOpen: () => {
+            if (this.model.tailBranches.length > 1) {
+              this.branchPickerGroup = undefined;
+              this.branchPickerOpen = true;
+            } else {
+              const firstBranchId = this.tailDisclosure?.branch_ids?.[0];
+              if (firstBranchId) void this.revisions.openTailBranch(firstBranchId);
+            }
+          }
+        })
+      }
+      if (this.active && !this.viewingHistory && this.model.sendFeedbackPhase()) ListItem() {
+        Row({ space: 0 }) {
+          Column() {
+            if (this.model.style === 'beautiful') BeautifulSendStatus({phase:this.model.sendFeedbackPhase(),workHeader:this.model.sendFeedbackWorkHeader()})
+            else ChatSendStatus({phase:this.model.sendFeedbackPhase(),reduced:this.environment.reduceMotion})
+          }.layoutWeight(1)
+          if (this.model.style === 'beautiful') {
+            BeautifulSendStatusAccessory({
+              workHeader: this.model.sendFeedbackWorkHeader(),
+              showLoader: this.model.sendFeedbackPhase() !== 'queued',
+              startedAt: this.model.sendFeedbackStartedAt(),
+              active: this.active
+            })
+          }
+        }.width('100%').alignItems(VerticalAlign.Center)
+      }
+          if (!this.viewingHistory && this.model.delegatedForSelected().length > 0) {
+            ForEach(this.model.delegatedForSelected(), (answer: DelegatedAnswer) => {
+              ListItem() {
+                DelegatedCard({
+                  answer: answer,
+                  reanswered: this.model.reansweredFor(answer.id),
+                  onChangeAnswer: () => {
+                    this.reanswerTarget = answer;
+                    this.reanswerError = '';
+                    this.reanswerOpen = true;
+                  },
+                  onDismiss: () => { this.model.dropDelegated(answer.id); }
+                }).padding({ left: Tokens.page, right: Tokens.page, top: 4, bottom: 4 })
+              }.id('chat.delegated.' + answer.interactionId)
+            }, (answer: DelegatedAnswer) => answer.id + ':' + String(this.model.delegatedRevision))
+          }
+          if (!this.viewingHistory && this.sessionIssue && !this.issueEchoId) ListItem() {
+            AgentEventLine({ event: this.sessionIssue ?? EMPTY_AGENT_EVENT, identity: this.model.target() + (this.sessionIssue?.label ?? '') })
+          }.padding({ left: Tokens.page, right: Tokens.page }).id('chat.turn.issue')
+        }.cachedCount(6).contentEndOffset(this.transcriptEndInset()).width('100%').height('100%').id('chat.transcript')
+          .onAreaChange((_old: Area, area: Area) => this.transcriptViewportChanged(Number(area.height)))
+          .bindSheet(this.questions.shown, this.questionContent(), { title: { title: tr('interaction_question_reopen') }, height: SheetSize.LARGE, keyboardAvoidMode: SheetKeyboardAvoidMode.RESIZE_ONLY, showClose: true, onWillAppear: () => this.presentedQuestion = this.questions.beginPresentation(), onAppear: () => { this.questionLayoutReady = true; this.measureQuestion(); }, onWillDismiss: (action: DismissSheetAction) => this.questions.dismiss(this.presentedQuestion, () => action.dismiss()), onDisappear: () => { this.questionLayoutReady = false; this.questions.endPresentation(this.presentedQuestion); this.presentedQuestion = undefined; } })
+          .maintainVisibleContentPosition(!this.atEnd || this.photoOpen)
+          .onWillScroll((offset: number, _state: ScrollState, source: ScrollSource) => { this.userScroll(offset, source); this.pullHistory(offset); })
+          .onReachStart(() => this.reachedEarliest())
+          .onScrollIndex((start: number, end: number) => {
+            this.trackHistoryRendering(end);
+            this.approachHistory(start);
+            this.lastVisibleIndex = end;
+            this.firstVisibleIndex = start;
+            this.markVisibleQuestionsInViewport(start, end);
+            if (!this.scrollingByHand) { this.recordReading(start); this.rememberTailPosition(); }
+          })
+          .onDidScroll(() => this.sampleDragAnchor())
+          .onReachEnd(() => this.reachedLatest())
+          .onScrollStop(() => this.finishScroll())
+  }
+
+  private lineTemplateId(line: ConversationLine): string {
+    if (this.firstUnreadLineId && line.id === this.firstUnreadLineId) return 'unread_wrapped';
+    if (line.modelChange) return 'model_change';
+    if (line.processReply) return 'process_reply';
+    if (line.message?.nextStep) return 'next_step';
+    if (line.plan) return 'plan';
+    if (line.continuation) return 'continuation';
+    if (line.message?.role === 'recap') return 'recap';
+    if (line.message) {
+      if (line.message.engineSwitch) return 'message_engine_switch';
+      if (line.message.role === 'user') return 'message_user';
+      if (line.message.role === 'work' || !!line.message.work) return 'message_work';
+      if (!!line.message.event) return 'message_event';
+      return 'message';
+    }
+    if (line.card) return 'card';
+    if (line.decision) return 'decision';
+    return 'other';
+  }
+
+  @Computed get highlightTurns(): HighlightTurnItem[] { return this.highlightsStore.buildHighlightTurns(this.model, this.starred, this.lines); }
   @Computed get edgeScrubMarks(): EdgeScrubMark[] {
+    if (this.model.timelineHighlights === true) return this.highlightsStore.toEdgeScrubMarks(this.highlightTurns);
     const sources: EdgeScrubSourceLine[] = [];
     for (let i = 0; i < this.lines.length; i++) {
       const msg = this.lines[i].message;
-      if (!msg) continue;
-      sources.push({
-        id: this.lines[i].id,
-        role: msg.role,
-        text: msg.text,
-        hasImages: msg.imagePaths.length > 0 || !!msg.imageId || msg.localImageCount > 0
-      });
+      if (msg) sources.push({ id: this.lines[i].id, role: msg.role, text: msg.text, hasImages: msg.imagePaths.length > 0 || !!msg.imageId || msg.localImageCount > 0 });
     }
     return buildEdgeScrubMarks(sources);
   }
+  private jumpHost(): HighlightJumpHost {
+    return { model: this.model, isActive: () => this.active, isMounted: () => this.mounted, lines: this.lines, syncTimeline: () => this.syncTimeline(),
+      scrollToLine: (idx: number, lineId: string) => this.getUIContext().postFrameCallback(new ConversationFrame(() => {
+        if (!this.mounted || !this.active || idx < 0 || idx >= this.lines.length) return;
+        try {
+          this.atEnd = false;
+          this.scroller.scrollToIndex(this.readingPrefix() + idx, !this.environment.reduceMotion, ScrollAlign.START);
+          if (this.model.timelineHighlights === true) {
+            this.clearSearchHighlight(); this.highlightedLine = lineId;
+            this.searchHighlightTimer = setTimeout(() => { this.highlightedLine = ''; this.searchHighlightTimer = -1; }, 2200);
+          }
+        } catch (_) {}
+      })) };
+  }
+  private jumpToEdgeMark(mark: EdgeScrubMark): void { void this.highlightsStore.jumpToTurn(this.jumpHost(), mark.itemId || mark.id, mark.lineIndex, mark.seq || 0); }
+  private jumpToImportantTurn(turn: HighlightTurnItem): void { this.importantTurnsOpen = false; void this.highlightsStore.jumpToTurn(this.jumpHost(), turn.id, turn.lineIndex ?? -1, turn.seq); }
+  private markVisibleQuestionsInViewport(start: number, end: number): void {
+    if (!this.active || !this.model.isChat()) return;
+    const prefix = this.readingPrefix();
+    const firstIdx = Math.max(0, start - prefix);
+    const lastIdx = Math.min(this.lines.length - 1, end - prefix);
+    if (lastIdx < firstIdx || !this.lines.length) return;
+    const reads = this.model.questionReadsFor(this.model.selected);
+    const toMark: string[] = [];
+    for (let i = 0; i <= lastIdx && i < this.lines.length; i++) {
+      const msg = this.lines[i]?.message;
+      if (!msg || msg.role !== 'user') continue;
+      // Scan forward across intermediate process/work/plan lines until the next user turn
+      // to find this question's assistant reply line and check whether it entered the viewport.
+      let firstReplyIdx = -1;
+      let replyMsg: ChatMessage | undefined = undefined;
+      for (let j = i + 1; j < this.lines.length; j++) {
+        const candidateMsg = this.lines[j]?.message;
+        if (candidateMsg?.role === 'user') break;
+        if (candidateMsg?.role === 'assistant') {
+          if (firstReplyIdx < 0) firstReplyIdx = j;
+          if (!candidateMsg.narration) {
+            firstReplyIdx = j;
+            replyMsg = candidateMsg;
+            break;
+          }
+          if (!replyMsg) replyMsg = candidateMsg;
+        }
+      }
+      if (firstReplyIdx < firstIdx || firstReplyIdx > lastIdx || !replyMsg) continue;
+      const key = questionEntryKey(msg.itemId || msg.id);
+      if (key && isQuestionAnswerUnread(key, replyMsg.at, reads) && !toMark.includes(key)) {
+        toMark.push(key);
+      }
+    }
+    if (toMark.length > 0) {
+      void this.model.markQuestionAnswersRead(toMark, this.model.selected);
+    }
+  }
 
-  private jumpToEdgeMark(mark: EdgeScrubMark): void {
-    Haptics.tap();
-    try {
-      this.scroller.scrollToIndex(this.readingPrefix() + mark.lineIndex, !this.environment.reduceMotion, ScrollAlign.START);
-    } catch (_) {}
+  @Builder taskInstructions(entry: RepeatItem<ConversationLine>) {
+    Column({ space: Tokens.spaceS }) {
+      Text(tr('relation_task_instructions')).fontSize(Tokens.caption).minFontScale(Tokens.typeMinScaleFor(Tokens.caption)).maxFontScale(Tokens.interfaceScaleFor(Tokens.caption)).fontWeight(FontWeight.Medium)
+        .fontColor(Colors.secondary).id('chat.task.instructions.'+entry.item.message!.itemId)
+      MarkdownText({ documents:this.documents, text:entry.item.message!.text, transcript:true, agentTranscript:true, ownMessage:true,
+        ownWidth:Math.max(1,Math.min(Tokens.readingMax,this.availableWidth - 2 * Tokens.page) - 2 * Tokens.inset),
+        messageId:entry.item.message!.id, clipped:entry.item.message!.userTextClipped, messageInk:Colors.ink,
+        readOriginal:() => this.model.readFullUserText(entry.item.message!), hold:(change: () => void) => this.holdWorkReading(change),
+        onBodyTap:() => this.toggleMessageTime(entry.item.message!), workspaceRoot:this.markdownWorkspace,
+        onOpenFile:(path: string) => this.onOpenFile(path), onLink:(address: string) => this.onLink(address) })
+    }.width('100%').constraintSize({ maxWidth: Tokens.readingMax }).alignItems(HorizontalAlign.Start)
+      .padding(Tokens.inset).backgroundColor(this.environment.dark ? Colors.surface : Colors.grouped)
+      .borderRadius(Tokens.card).id('chat.lift.source.'+entry.item.id)
   }
 
   @Builder inlineEditBubble() {
-    Column({ space: Tokens.spaceS }) {
-      TextArea({ text: this.revisions.editText, placeholder: tr('edit_message_placeholder') })
-        .keyboardAppearance(this.environment.dark ? KeyboardAppearance.DARK_IMMERSIVE : KeyboardAppearance.LIGHT_IMMERSIVE)
-        .maxLength(Tokens.maxMessage)
-        .width('100%')
-        .constraintSize({ minHeight: Tokens.controlTouch })
-        .fontSize(Tokens.typeSize('bodyReading', this.environment.isCompactSlab))
-        .minFontScale(Tokens.typeMinScale('bodyReading'))
-        .maxFontScale(Tokens.typeMaxScale('bodyReading'))
-        .lineHeight(Tokens.typeLineHeightVp('bodyReading', this.environment.fontScale, this.environment.isCompactSlab))
-        .fontColor(Colors.ink)
-        .placeholderColor(Colors.tertiary)
-        .caretColor(Colors.link)
-        .backgroundColor(Colors.surface)
-        .borderRadius(Tokens.radiusControl)
-        .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: Colors.divider, radius: Tokens.radiusControl })
-        .padding({ left: Tokens.spaceM, right: Tokens.spaceM, top: Tokens.spaceS, bottom: Tokens.spaceS })
-        .onChange((value: string) => this.revisions.updateEditText(value))
-        .id('chat.inline_edit.input')
-      if (this.revisions.editBranchChanged) {
-        Row({ space: Tokens.spaceS }) {
-          Text(tr('edit_branch_changed_notice'))
-            .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
-            .minFontScale(Tokens.typeMinScale('caption'))
-            .maxFontScale(Tokens.typeMaxScale('caption'))
-            .fontColor(Colors.working)
-            .layoutWeight(1)
-          Button(tr('edit_review_again'), { type: ButtonType.Capsule })
-            .fontSize(Tokens.typeSize('label', this.environment.isCompactSlab))
-            .minFontScale(Tokens.typeMinScale('label'))
-            .maxFontScale(Tokens.typeMaxScale('label'))
-            .fontColor(Colors.link)
-            .backgroundColor(Colors.control)
-            .constraintSize({ minHeight: Tokens.controlBar })
-            .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
-            .labelStyle({ maxLines: 1, minFontSize: 10, maxFontSize: Tokens.typeSize('label', this.environment.isCompactSlab), overflow: TextOverflow.Ellipsis })
-            .onClick(() => { this.revisions.acknowledgeEditBranchChange(); })
-            .id('chat.inline_edit.review_again')
-        }.width('100%').alignItems(VerticalAlign.Center)
-      } else if (this.revisions.editError) {
-        Text(trError(this.revisions.editError))
-          .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
-          .minFontScale(Tokens.typeMinScale('caption'))
-          .maxFontScale(Tokens.typeMaxScale('caption'))
-          .fontColor(Colors.danger)
-          .width('100%')
-          .id('chat.inline_edit.error')
-      }
-      Text(this.inlineEditNoticeText())
-        .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
-        .minFontScale(Tokens.typeMinScale('caption'))
-        .maxFontScale(Tokens.typeMaxScale('caption'))
-        .fontColor(Colors.secondary)
-        .width('100%')
-        .id('chat.inline_edit.notice')
-      Row({ space: Tokens.spaceS }) {
-        Blank().layoutWeight(1)
-        Button(tr('cancel'), { type: ButtonType.Capsule })
-          .fontSize(Tokens.typeSize('buttonSecondary', this.environment.isCompactSlab))
-          .minFontScale(Tokens.typeMinScale('buttonSecondary'))
-          .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
-          .fontColor(Colors.ink)
-          .backgroundColor(Colors.control)
-          .constraintSize({ minHeight: Tokens.controlBar })
-          .padding({ left: Tokens.spaceL, right: Tokens.spaceL })
-          .labelStyle({ maxLines: 1, minFontSize: 11, maxFontSize: Tokens.typeSize('buttonSecondary', this.environment.isCompactSlab), overflow: TextOverflow.Ellipsis })
-          .onClick(() => { Haptics.tap(); this.revisions.cancelEdit(); })
-          .id('chat.inline_edit.cancel')
-        Button(tr('send'), { type: ButtonType.Capsule })
-          .fontSize(Tokens.typeSize('buttonSecondary', this.environment.isCompactSlab))
-          .minFontScale(Tokens.typeMinScale('buttonSecondary'))
-          .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
-          .fontColor(Colors.onAction)
-          .backgroundColor(Colors.action)
-          .constraintSize({ minHeight: Tokens.controlBar })
-          .padding({ left: Tokens.spaceL, right: Tokens.spaceL })
-          .labelStyle({ maxLines: 1, minFontSize: 11, maxFontSize: Tokens.typeSize('buttonSecondary', this.environment.isCompactSlab), overflow: TextOverflow.Ellipsis })
-          .enabled(this.revisions.canSubmitEdit())
-          .onClick(() => { Haptics.tap(); void this.submitInPlaceEdit(); })
-          .id('chat.inline_edit.send')
-      }.width('100%').alignItems(VerticalAlign.Center)
-    }
-    .width('100%')
-    .constraintSize({ maxWidth: Math.max(Tokens.touch, Math.min(this.availableWidth, Tokens.readingMax) - Tokens.page * 2) })
-    .padding(Tokens.spaceM)
-    .backgroundColor(Colors.surface)
-    .borderRadius(Tokens.radiusCard)
-    .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: Colors.divider, radius: Tokens.radiusCard })
-    .id('chat.inline_edit.bubble')
+    InPlaceEditBubble({
+      revisions: this.revisions,
+      noticeText: this.inlineEditNoticeText(),
+      maxBubbleWidth: Math.max(Tokens.touch, Math.min(this.availableWidth, Tokens.readingMax) - Tokens.page * 2),
+      inputId: 'chat.inline_edit.input',
+      cancelId: 'chat.inline_edit.cancel',
+      sendId: 'chat.inline_edit.send',
+      onSubmit: () => { void this.submitInPlaceEdit(); }
+    })
   }
 
   @Builder branchSwitcherPill(itemId: string, switcher: BranchSwitcherState) {
-    Row({ space: Tokens.spaceXs }) {
-      Button({ type: ButtonType.Normal }) {
-        SymbolGlyph(Symbols.collapse)
-          .fontSize('12vp')
-          .fontColor([switcher.can_prev && !this.revisions.branchLoading ? Colors.ink : Colors.tertiary])
+    BranchSwitcherPill({
+      itemId,
+      switcher,
+      loading: this.revisions.branchLoading,
+      showPicker: (this.revisions.branchGroupFor(itemId)?.versions.length ?? 0) > 1,
+      onStep: (groupId: string, delta: -1 | 1) => { void this.revisions.stepBranch(groupId, delta); },
+      onOpenPicker: () => {
+        const group = this.revisions.branchGroupFor(itemId);
+        if (group && group.versions.length > 1) {
+          this.branchPickerGroup = group;
+          this.branchPickerOpen = true;
+        }
       }
-      .padding({ left: Tokens.spaceS, right: Tokens.spaceXs })
-      .constraintSize({ minHeight: Tokens.controlCompact, minWidth: 28 })
-      .responseRegion({ x: -8, y: -4, width: Tokens.controlBar, height: Tokens.controlBar })
-      .backgroundColor(Color.Transparent)
-      .enabled(switcher.can_prev && !this.revisions.branchLoading)
-      .accessibilityText(tr('branch_prev_version'))
-      .onClick(() => { Haptics.tap(); void this.revisions.stepBranch(switcher.group_id, -1); })
-      .id('chat.branch.prev.' + itemId)
-
-      Text(String(switcher.current_index) + '/' + String(switcher.total))
-        .fontSize(Tokens.typeSize('label', this.environment.isCompactSlab))
-        .minFontScale(Tokens.typeMinScale('label'))
-        .maxFontScale(Tokens.typeMaxScale('label'))
-        .fontFeature(Tokens.tabularNumerals)
-        .fontWeight(FontWeight.Medium)
-        .fontColor(Colors.secondary)
-        .maxLines(1)
-        .id('chat.branch.count.' + itemId)
-
-      Button({ type: ButtonType.Normal }) {
-        SymbolGlyph(Symbols.expand)
-          .fontSize('12vp')
-          .fontColor([switcher.can_next && !this.revisions.branchLoading ? Colors.ink : Colors.tertiary])
-      }
-      .padding({ left: Tokens.spaceXs, right: Tokens.spaceS })
-      .constraintSize({ minHeight: Tokens.controlCompact, minWidth: 28 })
-      .responseRegion({ x: -8, y: -4, width: Tokens.controlBar, height: Tokens.controlBar })
-      .backgroundColor(Color.Transparent)
-      .enabled(switcher.can_next && !this.revisions.branchLoading)
-      .accessibilityText(tr('branch_next_version'))
-      .onClick(() => { Haptics.tap(); void this.revisions.stepBranch(switcher.group_id, 1); })
-      .id('chat.branch.next.' + itemId)
-    }
-    .alignItems(VerticalAlign.Center)
-    .backgroundColor(Colors.control)
-    .borderRadius(Tokens.radiusCapsule)
-    .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: Colors.divider, radius: Tokens.radiusCapsule })
-    .accessibilityText(
-      tr('branch_version_a11y')
-        .replace('{current}', String(switcher.current_index))
-        .replace('{total}', String(switcher.total))
-    )
-    .id('chat.branch.switcher.' + itemId)
+    })
   }
 
   @Builder branchHistoryBanner() {
-    if (this.viewingHistory && this.branchBanner !== null) {
-      Column({ space: Tokens.spaceXs }) {
-        Row({ space: Tokens.spaceS }) {
-          Text(
-            tr('branch_viewing_banner')
-              .replace('{current}', String(this.branchBanner!.version_index))
-              .replace('{total}', String(this.branchBanner!.total))
-          )
-            .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
-            .minFontScale(Tokens.typeMinScale('caption'))
-            .maxFontScale(Tokens.typeMaxScale('caption'))
-            .fontFeature(Tokens.tabularNumerals)
-            .fontWeight(FontWeight.Medium)
-            .fontColor(Colors.ink)
-            .maxLines(2)
-            .layoutWeight(1)
-            .id('chat.branch.banner.text')
-          Button(
-            tr('branch_return_current')
-              .replace('{current}', String(this.branchBanner!.return_version_index))
-              .replace('{total}', String(this.branchBanner!.total)),
-            { type: ButtonType.Capsule }
-          )
-            .fontSize(Tokens.typeSize('label', this.environment.isCompactSlab))
-            .minFontScale(Tokens.typeMinScale('label'))
-            .maxFontScale(Tokens.typeMaxScale('label'))
-            .fontColor(Colors.onAction)
-            .backgroundColor(Colors.action)
-            .constraintSize({ minHeight: Tokens.controlCompact })
-            .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
-            .labelStyle({ maxLines: 1, minFontSize: 10, maxFontSize: Tokens.typeSize('label', this.environment.isCompactSlab), overflow: TextOverflow.Ellipsis })
-            .onClick(() => { Haptics.tap(); this.revisions.returnToCurrentBranch(); })
-            .id('chat.branch.return')
-        }.width('100%').alignItems(VerticalAlign.Center)
-        if (this.branchPartial) {
-          Text(tr('branch_partial_notice'))
-            .fontSize(Tokens.typeSize('label', this.environment.isCompactSlab))
-            .minFontScale(Tokens.typeMinScale('label'))
-            .maxFontScale(Tokens.typeMaxScale('label'))
-            .fontColor(Colors.secondary)
-            .width('100%')
-        }
-      }
-      .width('100%')
-      .padding({ left: Tokens.page, right: Tokens.page, top: Tokens.spaceS, bottom: Tokens.spaceS })
-      .backgroundColor(Colors.control)
-      .border({ width: { bottom: PhoneStyle.surfaceEdgeWidth(0.5) }, color: Colors.divider })
-      .id('chat.branch.banner')
-    }
+    HistoryBranchBanner({
+      viewingHistory: this.viewingHistory,
+      banner: this.branchBanner,
+      branchLoading: this.revisions.branchLoading,
+      branchError: this.revisions.branchError,
+      branchPartial: this.branchPartial,
+      archivedNoticeCurrent: this.revisions.archivedNoticeCurrent,
+      archivedNoticeTotal: this.revisions.archivedNoticeTotal,
+      bannerId: 'chat.branch.banner',
+      returnId: 'chat.branch.return',
+      onRetry: () => { void this.revisions.retrySelectedBranch(); },
+      onReturn: () => this.revisions.returnToCurrentBranch()
+    })
   }
 
   @Builder branchReadOnlyComposer() {
-    Row({ space: Tokens.spaceM }) {
-      Text(tr('branch_composer_readonly'))
-        .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
-        .minFontScale(Tokens.typeMinScale('secondary'))
-        .maxFontScale(Tokens.typeMaxScale('secondary'))
-        .fontColor(Colors.secondary)
-        .maxLines(2)
-        .layoutWeight(1)
-        .id('chat.branch.composer_readonly.text')
-      Button(tr('branch_return_current_short'), { type: ButtonType.Capsule })
-        .fontSize(Tokens.typeSize('buttonSecondary', this.environment.isCompactSlab))
-        .minFontScale(Tokens.typeMinScale('buttonSecondary'))
-        .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
-        .fontColor(Colors.onAction)
-        .backgroundColor(Colors.action)
-        .constraintSize({ minHeight: Tokens.controlCompact })
-        .padding({ left: Tokens.spaceL, right: Tokens.spaceL })
-        .labelStyle({ maxLines: 1, minFontSize: 11, maxFontSize: Tokens.typeSize('buttonSecondary', this.environment.isCompactSlab), overflow: TextOverflow.Ellipsis })
-        .onClick(() => { Haptics.tap(); this.revisions.returnToCurrentBranch(); })
-        .id('chat.branch.composer_return')
-    }
-    .width('100%')
-    .alignItems(VerticalAlign.Center)
-    .padding({ left: Tokens.spaceL, right: Tokens.spaceM, top: Tokens.spaceS, bottom: Tokens.spaceS })
-    .backgroundColor(this.composerSurface())
-    .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: this.composerRim(), radius: Tokens.radiusPanel })
-    .borderRadius(Tokens.radiusPanel)
-    .id('chat.branch.composer_readonly')
+    HistoryReadOnlyComposer({
+      surfaceFill: this.composerSurface(),
+      rimColor: this.composerRim(),
+      onReturn: () => this.revisions.returnToCurrentBranch()
+    })
+  }
+
+  @Builder branchHistorySheetContent() {
+    BranchHistorySheet({
+      revisions: this.revisions,
+      group: this.branchPickerGroup,
+      tailBranches: this.model.tailBranches,
+      onClose: () => {
+        this.branchPickerOpen = false;
+        this.branchPickerGroup = undefined;
+      }
+    })
   }
 
   @Builder messageBody(entry: RepeatItem<ConversationLine>) {
     Column({ space: Tokens.gap }) {
       if (entry.item.message!.role === 'work' && entry.item.message!.running && !entry.item.message!.work) {
         Row({ space: 6 }) {
-          WorkingArcSpinner({ diameter: 14, tint: Colors.working, surface: Color.Transparent, showCoreDot: false })
-          if (this.workNowText(entry.item.message!)) {
-            Text(this.workNowText(entry.item.message!))
+          if (this.model.style === 'beautiful') {
+            PixelLoader({ pattern: 'drive', tint: Colors.ink, active: this.active, identity: 'chat.bui.work.pixel.' + entry.item.message!.id })
+            Text(tr('working'))
               .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
               .minFontScale(Tokens.typeMinScale('caption'))
               .maxFontScale(Tokens.typeMaxScale('caption'))
               .fontColor(Colors.secondary)
-              .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).flexShrink(1)
+              .maxLines(1)
+            BeautifulElapsedTimer({ startedAt: entry.item.message!.at, active: this.active, identity: 'chat.bui.work.timer.' + entry.item.message!.id })
+          } else {
+            WorkingArcSpinner({ diameter: 14, tint: Colors.working, surface: Color.Transparent, showCoreDot: false })
+            RunningTurnLabel({ start: entry.item.message!.at, active: this.active })
           }
-          RunningTurnLabel({ start: entry.item.message!.at, active: this.active })
-        }.id('chat.work.' + entry.item.message!.id)
+        }.alignItems(VerticalAlign.Center).id('chat.work.' + entry.item.message!.id)
       } else if (entry.item.message!.work) {
-        Button({ type: ButtonType.Normal }) {
-          Row({ space: 7 }) {
-            if (entry.item.message!.running) WorkingArcSpinner({ diameter: 14, tint: Colors.working, surface: Color.Transparent, showCoreDot: false })
-            else SymbolGlyph($r('sys.symbol.list_bullet')).fontSize(Tokens.cappedFontVp('secondary', this.environment.fontScale, this.environment.isCompactSlab)).fontColor([Colors.secondary])
-            if (entry.item.message!.running && this.workNowText(entry.item.message!)) {
-              Text(this.workNowText(entry.item.message!))
-                .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
-                .minFontScale(Tokens.typeMinScale('caption'))
-                .maxFontScale(Tokens.typeMaxScale('caption'))
-                .fontWeight(FontWeight.Medium).fontColor(Colors.ink)
-                .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).flexShrink(1)
-              RunningTurnLabel({ start: entry.item.message!.at, active: this.active })
-            } else if (entry.item.message!.running) {
-              RunningTurnLabel({ start: entry.item.message!.at, active: this.active })
-            } else {
-              Text(tr('work_summary'))
-                .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
-                .minFontScale(Tokens.typeMinScale('secondary'))
-                .maxFontScale(Tokens.typeMaxScale('secondary'))
-                .fontWeight(FontWeight.Medium).fontColor(Colors.secondary)
-            }
-            if (entry.item.message!.toolCount > 0) Text(tr('tool') + ' ' + String(entry.item.message!.toolCount))
-              .fontSize(Tokens.typeSize('label', this.environment.isCompactSlab))
-              .minFontScale(Tokens.typeMinScale('label'))
-              .maxFontScale(Tokens.typeMaxScale('label'))
-              .fontFeature(Tokens.tabularNumerals)
-              .fontColor(Colors.secondary)
-            if (entry.item.message!.thoughtCount > 0) Text(tr('phone_chat_thoughts') + ' ' + String(entry.item.message!.thoughtCount))
-              .fontSize(Tokens.typeSize('label', this.environment.isCompactSlab))
-              .minFontScale(Tokens.typeMinScale('label'))
-              .maxFontScale(Tokens.typeMaxScale('label'))
-              .fontFeature(Tokens.tabularNumerals)
-              .fontColor(Colors.secondary)
-            SymbolGlyph(Symbols.down).fontSize(Tokens.cappedFontVp('label', this.environment.fontScale, this.environment.isCompactSlab)).fontColor([Colors.secondary])
-              .rotate({ angle: this.expanded.includes(entry.item.message!.id) ? 0 : -90 })
-              .animation(Motion.state(this.environment.reduceMotion))
-          }.constraintSize({ minHeight: 32, maxWidth: '100%' })
-        }.padding({ left: 10, right: 10 }).borderRadius(Tokens.radiusCard)
-          .responseRegion({ x: 0, y: -6, width: '100%', height: Tokens.controlBar })
-          .backgroundColor(this.model.style==='beautiful' ? this.composerSurface() : Colors.control)
-          .outline({width:this.model.style==='beautiful' ? 1 : PhoneStyle.surfaceEdgeWidth(0.5),color:this.model.style==='beautiful' ? this.composerRim() : PhoneStyle.cardBorder(this.environment.dark),radius:Tokens.radiusCard})
-          .accessibilityText(tr('work_summary') + ' · ' + tr(this.expanded.includes(entry.item.message!.id) ? 'agent_collapse' : 'agent_expand'))
-          .onClick(() => {
-            Haptics.tap();
-            Motion.run(this.getUIContext(), Motion.layout(this.environment.reduceMotion), () => {
-              this.toggle(entry.item.message!.id);
-            });
-            if (this.expanded.includes(entry.item.message!.id)) this.model.expandWork(entry.item.message!);
+        this.workBody(entry)
+        Repeat<WorkflowRun>(this.workflowsForWork(entry.item.message!.work!))
+          .each((wf: RepeatItem<WorkflowRun>) => {
+            WorkflowCallCard({
+              run: wf.item,
+              onOpenAgent: (sessionId: string): void => this.openSubagentSession(sessionId)
+            })
           })
-          .id('chat.work.' + entry.item.message!.id)
-        if (this.expanded.includes(entry.item.message!.id)) {
-          WorkStepTimeline({
-            steps: this.workStepsFor(entry.item.message!),
-            fallbackText: entry.item.message!.work,
-            onOpenFile: (path: string) => this.onOpenFile(path)
-          }).transition(Motion.slideFade(this.environment.reduceMotion, -6))
+          .key((run: WorkflowRun) => workflowRunId(run))
+        Repeat<SubagentItem>(this.subagentsForWork(entry.item.message!.work!))
+          .each((sub: RepeatItem<SubagentItem>) => {
+            SubagentCard({
+              subagent: sub.item,
+              onOpenAgent: (sessionId: string): void => this.openSubagentSession(sessionId)
+            })
+          })
+          .key((subagent: SubagentItem) => subagent.id)
+        if (this.botmuxMode === 'decode') {
+          ForEach(extractBotmuxRepliesFromWork(entry.item.message!.work!), (reply: BotmuxSyntheticReply) => {
+            BotmuxMessagesView({
+              itemId: reply.itemId,
+              role: 'assistant',
+              rawText: reply.botmux.text,
+              botmux: reply.botmux,
+              workspaceRoot: this.markdownWorkspace,
+              onOpenFile: (path: string): void => this.onOpenFile(path),
+              onLink: (address: string): void => this.onLink(address)
+            })
+          }, (reply: BotmuxSyntheticReply) => reply.id)
         }
-        if (this.turnChangesFor(entry.item.message!)) {
+        if (entry.item.message!.turnChanges && (entry.item.soleProcessGroup ?
+          !this.closedSoloGroups.includes(entry.item.message!.id) : this.expanded.includes(entry.item.message!.id))) {
           TurnChangesCard({
-            changes: this.turnChangesFor(entry.item.message!)!,
-            onOpenFile: (path: string) => this.onOpenFile(path)
+            changes: entry.item.message!.turnChanges!,
+            onOpenFile: (path: string) => this.onOpenFile(path),
+            onReview: (changes: TurnChangeSet) => this.handleTurnReview(changes),
+            onReviewFile: (file: TurnChangedFile, changes: TurnChangeSet) => this.handleTurnReviewFile(file, changes)
           })
         }
       }
-      if (entry.item.message!.localImageCount > 0) Text(tr('photos') + ' · ' + entry.item.message!.localImageCount)
-        .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
-        .minFontScale(Tokens.typeMinScale('secondary'))
-        .maxFontScale(Tokens.typeMaxScale('secondary'))
-        .fontFeature(Tokens.tabularNumerals)
-        .fontColor($r('sys.color.font_secondary'))
+      if (entry.item.message!.id === this.issueEchoId && this.sessionIssue) {
+        AgentEventLine({ event: this.sessionIssue ?? EMPTY_AGENT_EVENT, identity: this.model.target() + ':' + entry.item.message!.id })
+      } else if (entry.item.message!.event) {
+        if (entry.item.message!.event!.kind === 'model_change') {
+          Row({space:8}) {
+            Divider().layoutWeight(1).color(Colors.divider)
+            Text(tr('chat_model_change').replace('{from}', entry.item.message!.event!.text || '').replace('{to}', String(entry.item.message!.event!.model || '')))
+              .fontSize(Tokens.caption).minFontScale(Tokens.typeMinScaleFor(Tokens.caption)).maxFontScale(Tokens.interfaceScaleFor(Tokens.caption)).fontColor(Colors.secondary).constraintSize({maxWidth:'86%'}).textAlign(TextAlign.Center)
+            Divider().layoutWeight(1).color(Colors.divider)
+          }.width('100%').padding({top:8,bottom:8})
+        } else if (entry.item.message!.event!.kind === 'turn_duration') {
+          Text(tr('ev_elapsed') + ' · ' + recordedDuration(transcriptRecord(entry.item.message!.event!.turn_duration)?.duration_ms))
+            .fontSize(Tokens.caption).minFontScale(Tokens.typeMinScaleFor(Tokens.caption)).maxFontScale(Tokens.interfaceScaleFor(Tokens.caption)).fontColor(Colors.secondary)
+        } else {
+          AgentEventLine({ event: agentEventDisplay(entry.item.message!.event!, tr), sourceMessage: entry.item.message!.event!.kind === 'text',
+            onLink: (address: string): void => this.onLink(address), hold: (change: () => void): void => this.holdWorkReading(change),
+            identity: this.model.target() + entry.item.message!.id,
+            clock: eventClock(entry.item.message!.event!.ts) })
+        }
+      }
+      if (entry.item.message!.queued) Text(tr('ev_queued')).fontSize(Tokens.caption).minFontScale(Tokens.typeMinScaleFor(Tokens.caption)).maxFontScale(Tokens.interfaceScaleFor(Tokens.caption)).fontColor(Colors.secondary)
       if (entry.item.message!.source) {
         if (this.model.sentForwards(entry.item.message!).length) PhoneForwardSentCard({model:this.model,message:entry.item.message!,
           onOpen:(row:ResourceRow,item:string):void => this.onForwardOrigin(row,item)})
@@ -2649,84 +4610,64 @@ export struct Conversation {
             .maxFontScale(Tokens.typeMaxScale('secondary'))
             .fontColor($r('sys.color.font_secondary')).width('100%')
       }
-      if (entry.item.message!.ownerTarget === this.model.target()) ForEach(entry.item.message!.imagePaths, (path: string, index: number) => {
-        TranscriptImage({ model: this.model, remotePath: path, active: this.active,
-          sourceKey: this.imageKey(entry.item.message!, 'path', path, index), galleryEntries: this.imageGallery,
-          galleryIndex: this.imageIndex(entry.item.message!, 'path', path, index), onEdit: (image: LoadedMessageImage) => this.editReceivedImage(image),
-          onAskPersonaText: (text: string) => this.insertTextIntoDraft(text),
-          onQuoteText: (text: string) => this.quoteTextFromImage(text),
-          onCreateTodoText: (text: string): Promise<void> => this.createTodoFromSelection(text) })
-      }, (path: string, index: number) => this.imageKey(entry.item.message!, 'path', path, index))
-      ForEach(entry.item.message!.filePaths, (path: string) => {
-        Button(path.split('/').pop() || path, { buttonStyle: ButtonStyleMode.TEXTUAL })
-          .fontSize(Tokens.typeSize('buttonSecondary', this.environment.isCompactSlab))
-          .minFontScale(Tokens.typeMinScale('buttonSecondary'))
-          .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
-          .constraintSize({ minHeight: Tokens.touch })
-          .onClick(() => this.onOpenFile(path))
-      }, (path: string) => path)
-      if (entry.item.message!.imageId && entry.item.message!.ownerTarget === this.model.target()) TranscriptImage({ model: this.model, itemId: entry.item.message!.imageId, active: this.active,
-        sourceKey: this.imageKey(entry.item.message!, 'item', entry.item.message!.imageId), galleryEntries: this.imageGallery,
-        galleryIndex: this.imageIndex(entry.item.message!, 'item', entry.item.message!.imageId), onEdit: (image: LoadedMessageImage) => this.editReceivedImage(image),
-        onAskPersonaText: (text: string) => this.insertTextIntoDraft(text),
-        onQuoteText: (text: string) => this.quoteTextFromImage(text),
-        onCreateTodoText: (text: string): Promise<void> => this.createTodoFromSelection(text) })
-      if (this.revisions.editState === 'editing' && !this.viewingHistory && entry.item.message!.role === 'user' &&
+      if (entry.item.message!.taskBrief && entry.item.message!.text) this.taskInstructions(entry)
+      if (entry.item.message!.role === 'user') {
+        if (entry.item.message!.ownerTarget === this.model.target()) this.userImages(entry.item.message!, messageAttachmentImages(entry.item.message!, this.model.target()))
+      } else if (entry.item.message!.ownerTarget === this.model.target()) {
+        ForEach(messageAttachmentImages(entry.item.message!, this.model.target()), (source: MessageImageGalleryEntry) => {
+          TranscriptImage({ model:this.model, remotePath:source.remotePath, itemId:source.itemId, active:this.active,
+            sourceKey:source.key, galleryEntries:this.imageGallery, galleryIndex:this.imageIndices.get(source.key) ?? -1,
+            onPreview:(request: ConversationPhotoRequest) => this.showPhoto(request), onEdit:(image: LoadedMessageImage) => this.editReceivedImage(image),
+            onAskPersonaText:(text: string) => this.insertTextIntoDraft(text), onQuoteText:(text: string) => this.quoteTextFromImage(text),
+            onCreateTodoText:(text: string): Promise<void> => this.createTodoFromSelection(text) })
+        }, (source: MessageImageGalleryEntry) => source.key)
+      }
+      ForEach(entry.item.message!.filePaths, (path: string) => this.attachedFile(path), (path: string, index: number) => String(index) + ':' + path)
+      if (entry.item.message!.role === 'live_activity') {
+        Row({ space:6 }) {
+          if (entry.item.message!.providerRetry) ToolGlyph({ name:'wifi', ink:Colors.activity }).id('chat.provider.retry')
+          Text(entry.item.message!.text).fontSize(Tokens.toolLabel).minFontScale(Tokens.typeMinScaleFor(Tokens.toolLabel)).maxFontScale(Tokens.interfaceScaleFor(Tokens.toolLabel)).fontColor(Colors.activity)
+            .lineHeight(Tokens.typeLineHeightVp('caption', this.environment.fontScale)).wordBreak(WordBreak.BREAK_WORD).layoutWeight(1)
+        }.width('100%').alignItems(VerticalAlign.Center).padding({top:4,bottom:4}).id('chat.live.activity')
+      } else if (this.revisions.editState === 'editing' && !this.viewingHistory && entry.item.message!.role === 'user' &&
         entry.item.message!.itemId && entry.item.message!.itemId === this.revisions.editItemId) {
         this.inlineEditBubble()
-      } else if (entry.item.message!.text) {
+      } else if (hidesBotmuxSentinel(entry.item.message!.text, entry.item.message!.role, this.botmuxMode)) {
+        // Hidden in Decoded BotMux mode when assistant returns BOTMUX_NOTHING_TO_SEND.
+      } else if (this.botmuxMode === 'decode' && entry.item.message!.botmux) {
+        BotmuxMessagesView({
+          itemId: entry.item.message!.id,
+          role: entry.item.message!.role,
+          rawText: entry.item.message!.text,
+          botmux: entry.item.message!.botmux!,
+          clipped: entry.item.message!.userTextClipped,
+          workspaceRoot: this.markdownWorkspace,
+          onReadOriginal: () => this.model.readFullUserText(entry.item.message!),
+          onOpenFile: (path: string): void => this.onOpenFile(path),
+          onLink: (address: string): void => this.onLink(address)
+        })
+      } else if (!entry.item.message!.taskBrief && (entry.item.message!.role === 'assistant'
+        ? this.renderedMessageText(entry.item.message!).trim().length > 0
+        : entry.item.message!.text.length > 0) && entry.item.message!.id !== this.issueEchoId) {
         WithTheme({ colorMode: this.environment.dark ? ThemeColorMode.DARK : ThemeColorMode.LIGHT, theme: nativeMessageTheme(this.look, this.model.style, entry.item.message!.role === 'user', this.environment.dark) }) {
-        MessageSurface({ sourceId: 'chat.lift.source.'+entry.item.id, own: entry.item.message!.role === 'user', agentPrompt: this.model.selected.kind === 'session' && entry.item.message!.role === 'user',
-          personaReply: this.model.selected.kind === 'conversation' && entry.item.message!.role === 'assistant', maximum: entry.item.message!.role === 'user' ? Math.max(Tokens.touch, Math.min(this.availableWidth, Tokens.readingMax) - Tokens.page * 2 - Tokens.touch) : Tokens.readingMax }) {
-          if (entry.item.message!.role === 'assistant' && this.model.selected.kind === 'conversation') AssistantMessage({
-            model: this.model, feed: this.feed, message: entry.item.message!, active: this.active,
-            streaming: this.isStreamingMessage(entry.item.message!),
-            onLink: (address: string) => this.onLink(address),
-            onOpenResource: (row: ResourceRow) => this.onOpenResource(row),
-            onQuoteSelection: (text: string) => this.quoteSelectionFromMessage(entry.item.message!, text),
-            onCreateTodoSelection: (text: string) => { void this.createTodoFromSelection(text); },
-            onReadAloudSelection: (text: string) => { void this.readAloudText(text, this.model.selected.title || tr('persona'), (entry.item.message!.itemId || entry.item.message!.id) + ':sel'); }
-          })
-          else Column({ space: 6 }) {
-            MarkdownText({
-              text: this.userBubbleFold(entry.item.message!, Math.max(Tokens.touch, Math.min(this.availableWidth, Tokens.readingMax) - Tokens.page * 2 - Tokens.touch)).foldable &&
-                !this.unfoldedBubbles.includes(entry.item.message!.id)
-                ? this.userBubbleFold(entry.item.message!, Math.max(Tokens.touch, Math.min(this.availableWidth, Tokens.readingMax) - Tokens.page * 2 - Tokens.touch)).foldedText
-                : entry.item.message!.text,
-              chatReply: entry.item.message!.role === 'assistant',
-              streaming: this.isStreamingMessage(entry.item.message!),
-              agentReply: this.model.selected.kind === 'session' && entry.item.message!.role === 'assistant',
-              agentPrompt: this.model.selected.kind === 'session' && entry.item.message!.role === 'user',
-              agentFontScale: this.environment.fontScale, nativeTextSelection: !this.canLiftMessage(entry.item.message!), fitContent: entry.item.message!.role === 'user',
-              onSelectionChange: (selected: boolean) => this.selectReadingText(entry.item.id, selected),
-              onLink: (address: string) => this.onLink(address),
-              onQuoteSelection: (text: string) => this.quoteSelectionFromMessage(entry.item.message!, text),
-              onCreateTodoSelection: (text: string) => { void this.createTodoFromSelection(text); },
-              onReadAloudSelection: (text: string) => { void this.readAloudText(text, this.model.selected.title || tr('persona'), (entry.item.message!.itemId || entry.item.message!.id) + ':sel'); }
-            })
-            if (this.userBubbleFold(entry.item.message!, Math.max(Tokens.touch, Math.min(this.availableWidth, Tokens.readingMax) - Tokens.page * 2 - Tokens.touch)).foldable) {
-              Button({ type: ButtonType.Normal }) {
-                Row({ space: 4 }) {
-                  Text(tr(this.unfoldedBubbles.includes(entry.item.message!.id) ? 'bubble_show_less' : 'bubble_show_more'))
-                    .fontSize(Tokens.cappedFontVp('caption', this.environment.fontScale, this.environment.isCompactSlab))
-                    .fontWeight(FontWeight.Medium)
-                    .fontColor(Colors.link)
-                  SymbolGlyph(Symbols.down)
-                    .fontSize('11vp')
-                    .fontColor([Colors.link])
-                    .rotate({ angle: this.unfoldedBubbles.includes(entry.item.message!.id) ? 180 : 0 })
-                    .animation(Motion.state(this.environment.reduceMotion))
-                }.padding({ top: 4, bottom: 2 })
-              }
-              .padding(0)
-              .responseRegion({ x: 0, y: -8, width: '100%', height: Tokens.controlBar })
-              .backgroundColor(Color.Transparent)
-              .onClick(() => this.toggleBubbleFold(entry.item.message!.id))
-              .id('chat.bubble.fold.' + entry.item.message!.id)
-            }
-          }.alignItems(HorizontalAlign.Start)
+        MessageSurface({ sourceId:'chat.lift.source.'+entry.item.id, agentTranscript:this.model.selected.kind === 'session', personaReply:entry.item.message!.role === 'assistant' && this.model.selected.kind === 'conversation', own: entry.item.message!.role === 'user', structured: entry.item.message!.role === 'user' && structuredBubble(entry.item.message!.text), text: entry.item.message!.role === 'assistant' ? this.renderedMessageText(entry.item.message!) : entry.item.message!.text, maximum: entry.item.message!.role === 'user' ? this.messageMaximum(entry.item.message!) : Tokens.readingMax,
+          timeHint:this.timeHint(entry.item.message!), onTime:() => this.toggleMessageTime(entry.item.message!) }) {
+          if (entry.item.message!.role === 'assistant' && this.model.selected.kind === 'conversation') AssistantMessage({ streaming:this.isStreamingMessage(entry.item.message!), model: this.model, documents:this.documents, feed: this.feed, message: entry.item.message!, translation:this.translationEntry(entry.item.message!), translationVersion:this.translationEntry(entry.item.message!)?.version ?? 0, active: this.active, workspaceRoot:this.markdownWorkspace, mediaWidth:Math.min(Tokens.readingMax,this.availableWidth - 2 * Tokens.page), onPreview:(request: ConversationPhotoRequest) => this.showPhoto(request), onEditImage:(image: LoadedMessageImage) => this.editReceivedImage(image), onOpenFile:(path: string) => this.onOpenFile(path), onLink: (address: string) => this.onLink(address), onOpenResource: (row: ResourceRow) => this.onOpenResource(row), onQuoteSelection: (text: string) => this.quoteSelectionFromMessage(entry.item.message!, text), onCreateTodoSelection: (text: string) => { void this.createTodoFromSelection(text); },
+            onReadAloudSelection: (text: string) => { void this.readAloudText(text, this.model.selected.title || tr('persona'), (entry.item.message!.itemId || entry.item.message!.id) + ':sel'); } })
+          else MarkdownText({ streaming:this.isStreamingMessage(entry.item.message!), transcript: true, agentTranscript:this.model.selected.kind === 'session', documents:this.documents, text: entry.item.message!.role === 'assistant' ? this.renderedMessageText(entry.item.message!) : entry.item.message!.text, translation:this.translationEntry(entry.item.message!), extractTranslationSlots:this.extractsTranslationSlots(entry.item.message!), narration:entry.item.message!.narration, ownMessage:entry.item.message!.role === 'user',
+            onBodyTap:entry.item.message!.role === 'user' && entry.item.message!.at > 0 ? () => this.toggleMessageTime(entry.item.message!) : undefined,
+            messageId:entry.item.message!.id, clipped:entry.item.message!.userTextClipped,
+            readOriginal:() => this.model.readFullUserText(entry.item.message!),
+            messageInk:entry.item.message!.role === 'user' ? this.bubbleColors.userBubbleText : undefined,
+            messageQuoteInk:entry.item.message!.role === 'user' ? deviceLookQuoteInk(this.bubbleColors) : undefined, ownWidth:Math.max(1,this.messageMaximum(entry.item.message!) - 2 * Tokens.inset),
+            hold:(change: () => void) => this.holdWorkReading(change), fitContent: entry.item.message!.role === 'user' && !structuredBubble(entry.item.message!.text),
+            workspaceRoot:this.markdownWorkspace, mediaModel:entry.item.message!.role === 'assistant' ? this.model : undefined,
+            mediaActive:this.active, mediaTarget:entry.item.message!.ownerTarget, mediaWidth:Math.min(Tokens.readingMax,this.availableWidth - 2 * Tokens.page),
+            onPreview:(request: ConversationPhotoRequest) => this.showPhoto(request), onEditImage:(image: LoadedMessageImage) => this.editReceivedImage(image),
+            onOpenFile: (path: string) => this.onOpenFile(path), onLink: (address: string) => this.onLink(address), onQuoteSelection: (text: string) => this.quoteSelectionFromMessage(entry.item.message!, text), onCreateTodoSelection: (text: string) => { void this.createTodoFromSelection(text); },
+            onReadAloudSelection: (text: string) => { void this.readAloudText(text, this.model.selected.title || tr('persona'), (entry.item.message!.itemId || entry.item.message!.id) + ':sel'); } })
         }
-        }
+      }
       }
       if (!this.viewingHistory && entry.item.message!.role === 'user' && entry.item.message!.itemId &&
         entry.item.message!.itemId === this.revisions.editItemId &&
@@ -2799,35 +4740,50 @@ export struct Conversation {
         .accessibilityText(tr('starred_badge'))
         .id('chat.starred.badge.' + (entry.item.message!.itemId || entry.item.message!.id))
       }
-      if (entry.item.message!.role === 'assistant' && entry.item.message!.replyUsage !== null) {
-        Text(entry.item.message!.replyUsage!.compactLabel)
-          .fontSize(Tokens.typeSize('label', this.environment.isCompactSlab))
-          .minFontScale(Tokens.typeMinScale('label'))
-          .maxFontScale(Tokens.typeMaxScale('label'))
-          .fontFeature(Tokens.tabularNumerals)
-          .fontColor(Colors.secondary)
-          .padding({ left: Tokens.spaceS, right: Tokens.spaceS, top: Tokens.spaceXxs, bottom: Tokens.spaceXxs })
+      if (entry.item.message!.role === 'user' && entry.item.message!.at > 0) this.messageTime(entry.item.message!)
+      if (!hidesBotmuxSentinel(entry.item.message!.text, entry.item.message!.role, this.botmuxMode) &&
+        (this.isTranslationCandidate(entry.item.message!) || (entry.item.message!.role === 'assistant' && entry.item.message!.replyUsage !== null))) {
+        this.assistantFooterBar(entry.item.message!, this.translationEntry(entry.item.message!))
+      }
+      if (entry.item.message!.role === 'assistant' && entry.item.message!.text.trim() && !this.isStreamingMessage(entry.item.message!) && this.model.sideParentRow()) {
+        Button({ type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL }) {
+          Row({ space: Tokens.spaceXs }) {
+            SymbolGlyph($r('sys.symbol.arrowshape_turn_up_left')).fontSize('12vp').fontColor([Colors.link]).accessibilityLevel('no')
+            Text(tr('side_send_to_main'))
+              .fontSize(Tokens.typeSize('label', this.environment.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('label'))
+              .maxFontScale(Tokens.typeMaxScale('label'))
+              .fontWeight(FontWeight.Medium)
+              .fontColor(Colors.link)
+          }
+          .padding({ left: Tokens.spaceM, right: Tokens.spaceM, top: Tokens.spaceXs, bottom: Tokens.spaceXs })
           .backgroundColor(Colors.control)
           .borderRadius(Tokens.radiusCapsule)
-          .maxLines(1)
-          .id('chat.reply.usage.' + entry.item.message!.id)
+        }
+        .padding(0)
+        .backgroundColor(Color.Transparent)
+        .constraintSize({ minHeight: Tokens.touch })
+        .onClick(() => {
+          const parent = this.model.sideParentRow();
+          if (!parent) return;
+          void this.model.quoteSideReplyToParent(parent, this.model.selected, this.copyTextForMessage(entry.item.message!))
+            .then((ok: boolean) => {
+              if (ok) this.getUIContext().getPromptAction().showToast({ message: tr('side_sent_to_parent') });
+              else if (this.model.error) this.getUIContext().getPromptAction().showToast({ message: tr(this.model.error) });
+            });
+        })
+        .id('chat.aside.send_to_main.' + entry.item.message!.id)
       }
       if (entry.item.message!.held) this.heldStatus(entry.item.message!)
-      if (entry.item.message!.deliveryState && entry.item.message!.deliveryState !== 'done' && !entry.item.message!.failed &&
-        !(entry.item.message!.deliveryState === 'pending' && this.model.isSendingMessage(entry.item.message!.localOperation))) Text(tr(entry.item.message!.deliveryState === 'unknown' ? 'result_unknown' : entry.item.message!.deliveryState))
-        .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
-        .minFontScale(Tokens.typeMinScale('secondary'))
-        .maxFontScale(Tokens.typeMaxScale('secondary'))
-        .fontColor($r('sys.color.font_secondary'))
+      if (entry.item.message!.turnDuration && !entry.item.hasProcess) Text(tr('ev_elapsed') + ' ' + entry.item.message!.turnDuration)
+        .fontSize(Tokens.caption).minFontScale(Tokens.typeMinScaleFor(Tokens.caption)).maxFontScale(Tokens.interfaceScaleFor(Tokens.caption)).fontColor(Colors.secondary)
+      if (entry.item.message!.deliveryState && entry.item.message!.deliveryState !== 'done' && !entry.item.message!.failed) Text(tr(entry.item.message!.deliveryState === 'unknown' ? 'result_unknown' : entry.item.message!.deliveryState)).fontSize(Tokens.meta).minFontScale(Tokens.typeMinScaleFor(Tokens.meta)).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta)).fontColor($r('sys.color.font_secondary'))
       if (entry.item.message!.failed) Text(tr('failed')).fontColor($r('app.color.persona_danger'))
-        .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
-        .minFontScale(Tokens.typeMinScale('secondary'))
-        .maxFontScale(Tokens.typeMaxScale('secondary'))
+        .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
       if (entry.item.message!.localOperation && this.model.canCheckLocalMessage(entry.item.message!.localOperation)) Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('checked')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('checked', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('checked')).bindTips(tr('checked')).onClick(() => this.confirmChecked(entry.item.message!.localOperation))
       if (entry.item.message!.localOperation && this.model.canRestoreMessage(entry.item.message!.localOperation)) Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('restore_draft')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('restore_draft', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('restore_draft')).bindTips(tr('restore_draft')).onClick(() => this.restoreDraft(entry.item.message!))
-    }.width('100%').alignItems(entry.item.message!.role === 'user' ? HorizontalAlign.End : HorizontalAlign.Start)
-      .padding({ left: Tokens.page, right: Tokens.page, top: 3, bottom: this.messageBottomPad(entry) })
-
+    }.width('100%').alignItems(entry.item.message!.role === 'user' && !entry.item.message!.taskBrief ? HorizontalAlign.End : HorizontalAlign.Start)
+      .padding({ left: Tokens.page, right: Tokens.page, top: entry.item.message!.work ? 0 : Tokens.fine, bottom: entry.item.message!.work ? 0 : Tokens.fine })
   }
   @Builder actionsMenu() {
     Menu() {
@@ -2846,14 +4802,161 @@ export struct Conversation {
       primaryButton: { value: tr('cancel'), defaultFocus: true, action: () => {} },
       secondaryButton: { value: tr('delete'), action: () => model.actOnHeld(message, false, current) } });
   }
+  @Builder assistantFooterBar(message: ChatMessage, trEntry: ReplyTranslationEntry | undefined) {
+    Column({ space: Tokens.fine }) {
+      Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center, space: { main: LengthMetrics.vp(Tokens.spaceXs), cross: LengthMetrics.vp(Tokens.spaceXs) } }) {
+        if (this.offersInlineTranslateButton(message)) {
+          Button({ type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL }) {
+            Row({ space: Tokens.spaceXs }) {
+              if (trEntry && trEntry.running) {
+                LoadingProgress().width(13).height(13).color(Colors.secondary)
+              } else {
+                SymbolGlyph($r('sys.symbol.translate'))
+                  .fontSize('13vp')
+                  .fontColor([trEntry && trEntry.visible ? Colors.link : Colors.secondary])
+                  .accessibilityLevel('no')
+              }
+              Text(this.translationButtonLabel(trEntry))
+                .fontSize(Tokens.typeSize('label', this.environment.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('label'))
+                .maxFontScale(Tokens.typeMaxScale('label'))
+                .fontColor(trEntry && trEntry.visible && !trEntry.running ? Colors.link : Colors.secondary)
+                .maxLines(1)
+            }
+            .padding({ left: Tokens.spaceS, right: Tokens.spaceS, top: Tokens.spaceXs, bottom: Tokens.spaceXs })
+            .backgroundColor(trEntry && (trEntry.running || trEntry.visible) ? Colors.selection : Colors.control)
+            .borderRadius(Tokens.radiusCapsule)
+          }
+          .constraintSize({ minHeight: Tokens.controlBar })
+          .backgroundColor(Color.Transparent)
+          .padding(0)
+          .accessibilityText(this.translationButtonLabel(trEntry))
+          .onClick(() => this.toggleMessageTranslation(message))
+          .id('chat.translate.' + message.id)
+        }
+        if (trEntry && trEntry.shown && trEntry.switchable) {
+          Button({ type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL }) {
+            Row({ space: 3 }) {
+              Text(tr(trEntry.inPlace ? 'reply_translate_mode_translation' : 'reply_translate_mode_bilingual'))
+                .fontSize(Tokens.typeSize('label', this.environment.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('label'))
+                .maxFontScale(Tokens.typeMaxScale('label'))
+                .fontColor(Colors.secondary)
+                .maxLines(1)
+              SymbolGlyph($r('sys.symbol.chevron_down'))
+                .fontSize('11vp')
+                .fontColor([Colors.secondary])
+                .accessibilityLevel('no')
+            }
+            .padding({ left: Tokens.spaceS, right: Tokens.spaceS, top: Tokens.spaceXs, bottom: Tokens.spaceXs })
+            .backgroundColor(Colors.control)
+            .borderRadius(Tokens.radiusCapsule)
+          }
+          .constraintSize({ minHeight: Tokens.controlBar })
+          .backgroundColor(Color.Transparent)
+          .padding(0)
+          .accessibilityText(tr('reply_translate_mode_menu'))
+          .bindMenu(this.translationModeMenuBuilder(trEntry))
+          .id('chat.translate.mode.' + message.id)
+        }
+        if (trEntry && trEntry.shown && trEntry.hasSpeakableText) {
+          Button({ type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL }) {
+            Row({ space: Tokens.spaceXs }) {
+              SymbolGlyph($r('sys.symbol.speaker_wave_2'))
+                .fontSize('13vp')
+                .fontColor([this.isReadingTranslation(message) ? Colors.link : Colors.secondary])
+                .accessibilityLevel('no')
+              Text(tr(this.isReadingTranslation(message) ? 'reply_translate_stop_reading' : 'reply_translate_read_aloud'))
+                .fontSize(Tokens.typeSize('label', this.environment.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('label'))
+                .maxFontScale(Tokens.typeMaxScale('label'))
+                .fontColor(this.isReadingTranslation(message) ? Colors.link : Colors.secondary)
+                .maxLines(1)
+            }
+            .padding({ left: Tokens.spaceS, right: Tokens.spaceS, top: Tokens.spaceXs, bottom: Tokens.spaceXs })
+            .backgroundColor(this.isReadingTranslation(message) ? Colors.selection : Colors.control)
+            .borderRadius(Tokens.radiusCapsule)
+          }
+          .constraintSize({ minHeight: Tokens.controlBar })
+          .backgroundColor(Color.Transparent)
+          .padding(0)
+          .accessibilityText(tr(this.isReadingTranslation(message) ? 'reply_translate_stop_reading' : 'reply_translate_read_aloud'))
+          .onClick(() => this.readAloudTranslation(message))
+          .id('chat.translate.read.' + message.id)
+        }
+        if (message.replyUsage !== null) {
+          Text(message.replyUsage!.compactLabel)
+            .fontSize(Tokens.typeSize('label', this.environment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('label'))
+            .maxFontScale(Tokens.typeMaxScale('label'))
+            .fontFeature(Tokens.tabularNumerals)
+            .fontColor(Colors.secondary)
+            .padding({ left: Tokens.spaceS, right: Tokens.spaceS, top: Tokens.spaceXxs, bottom: Tokens.spaceXxs })
+            .backgroundColor(Colors.control)
+            .borderRadius(Tokens.radiusCapsule)
+            .maxLines(1)
+            .id('chat.reply.usage.' + message.id)
+        }
+      }.width('100%')
+
+      if (trEntry && trEntry.notice) {
+        Text(this.translationErrorText(trEntry.notice))
+          .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('caption'))
+          .maxFontScale(Tokens.typeMaxScale('caption'))
+          .fontColor(Colors.secondary)
+          .width('100%')
+          .id('chat.translate.notice.' + message.id)
+      }
+      if (trEntry && trEntry.shown && trEntry.nothingToTranslate) {
+        Text(tr('reply_translate_nothing'))
+          .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('caption'))
+          .maxFontScale(Tokens.typeMaxScale('caption'))
+          .fontColor(Colors.secondary)
+          .width('100%')
+          .id('chat.translate.nothing.' + message.id)
+      }
+      if (trEntry && trEntry.error) {
+        Row({ space: Tokens.spaceS }) {
+          Text(this.translationErrorText(trEntry.error))
+            .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('caption'))
+            .maxFontScale(Tokens.typeMaxScale('caption'))
+            .fontColor(Colors.danger)
+            .layoutWeight(1)
+          Button(tr('retry'), { type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL })
+            .fontSize(Tokens.typeSize('label', this.environment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('label'))
+            .maxFontScale(Tokens.typeMaxScale('label'))
+            .fontColor(Colors.link)
+            .constraintSize({ minHeight: Tokens.controlBar })
+            .accessibilityText(tr('retry'))
+            .onClick(() => this.retryMessageTranslation(message))
+            .id('chat.translate.retry.' + message.id)
+        }.width('100%').alignItems(VerticalAlign.Center).id('chat.translate.error.' + message.id)
+      }
+    }.width('100%').alignItems(HorizontalAlign.Start)
+  }
+
   @Builder heldStatus(message: ChatMessage) {
     Column({ space: Tokens.fine }) {
-      Text(message.held!.line || tr(message.held!.state === 'failed' ? 'agent_delivery_failed' : 'agent_delivery_waiting').replace('{computer}', () => message.held!.computer))
-        .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
-        .minFontScale(Tokens.typeMinScale('secondary'))
-        .maxFontScale(Tokens.typeMaxScale('secondary'))
-        .fontColor(message.held!.state === 'failed' ? Colors.danger : Colors.working)
-        .constraintSize({ maxWidth: '100%' }).id('chat.held.status.' + message.held!.id)
+      Row({ space: Tokens.spaceXs }) {
+        if (message.held!.queued && message.held!.state !== 'failed') {
+          SymbolGlyph($r('sys.symbol.clock'))
+            .fontSize('13vp')
+            .fontColor([Colors.secondary])
+            .accessibilityLevel('no')
+        }
+        Text(message.held!.line || tr(message.held!.state === 'failed'
+          ? 'agent_delivery_failed'
+          : (message.held!.queued ? 'chat_undelivered_queued_default' : 'agent_delivery_waiting')).replace('{computer}', () => message.held!.computer))
+          .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('secondary'))
+          .maxFontScale(Tokens.typeMaxScale('secondary'))
+          .fontColor(message.held!.state === 'failed' ? Colors.danger : (message.held!.queued ? Colors.secondary : Colors.working))
+          .constraintSize({ maxWidth: '100%' }).id('chat.held.status.' + message.held!.id)
+      }.alignItems(VerticalAlign.Center).justifyContent(FlexAlign.End).constraintSize({ maxWidth: '100%' })
       if (this.model.heldRetryPending(message)) Text(tr('agent_delivery_updating'))
         .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
         .minFontScale(Tokens.typeMinScale('secondary'))
@@ -2874,6 +4977,107 @@ export struct Conversation {
           .onClick(() => this.confirmHeldDelete(message)).id('chat.held.cancel.' + message.held!.id)
       }.width('100%')
     }.alignItems(HorizontalAlign.End).width('100%')
+  }
+  private async takeOver(continuation: boolean): Promise<void> {
+    if (!this.sendCurrent() || this.takingOver) return;
+    const model = this.model, key = this.composerOwnerKey(), visibility = this.revisionVisibilityRevision;
+    const current = (): boolean => this.sendCurrent() && this.model === model && this.composerOwnerKey() === key && this.revisionVisibilityRevision === visibility;
+    this.takingOver = true;
+    try {
+      const next = await model.takeOverSession(continuation, (fresh: boolean): Promise<boolean> => new Promise<boolean>((resolve) => {
+        if (!current()) { resolve(false); return; }
+        const label = tr(fresh ? 'agent_continue_session' : 'agent_resume_session');
+        this.getUIContext().showAlertDialog({ title:label, message:tr(fresh ? 'agent_confirm_continue' : 'agent_confirm_resume'),
+          primaryButton:{value:tr('cancel'),action:() => resolve(false)}, secondaryButton:{value:label,action:() => resolve(current())},
+          cancel:() => resolve(false) });
+      }), current);
+      if (next && current()) this.onOpenResource(next);
+    } catch (error) { if (current()) model.reportError(error as Error); }
+    finally { this.takingOver = false; }
+  }
+  private offerClaudeForkFallbackDialog(messageKey: string, current: () => boolean): void {
+    if (!current()) return;
+    if (!this.model.claudeTakeoverCanForkFallback()) {
+      toastCenter.error(tr(messageKey));
+      return;
+    }
+    this.getUIContext().showAlertDialog({
+      title: tr('claude_takeover_title'),
+      message: tr(messageKey),
+      primaryButton: { value: tr('cancel'), action: () => {} },
+      secondaryButton: {
+        value: tr('claude_takeover_fork_action'),
+        action: () => { void this.forkClaudeFallback(); }
+      },
+      cancel: () => {}
+    });
+  }
+  private async takeOverClaude(): Promise<void> {
+    if (!this.sendCurrent() || this.takingOver) return;
+    const model = this.model, key = this.composerOwnerKey(), visibility = this.revisionVisibilityRevision;
+    const current = (): boolean => this.sendCurrent() && this.model === model && this.composerOwnerKey() === key && this.revisionVisibilityRevision === visibility;
+    this.takingOver = true;
+    try {
+      const plan = await model.prepareClaudeTakeover(current);
+      if (!plan || !current()) return;
+      if (!plan.can_resume) {
+        this.takingOver = false;
+        this.offerClaudeForkFallbackDialog(claudeTakeoverReasonMessageKey(plan.reason), current);
+        return;
+      }
+      const confirmed = await new Promise<boolean>((resolve) => {
+        if (!current()) { resolve(false); return; }
+        this.getUIContext().showAlertDialog({
+          title: tr('claude_takeover_title'),
+          message: tr(plan.running ? 'claude_takeover_running_confirm' : 'claude_takeover_stopped_confirm'),
+          primaryButton: { value: tr('cancel'), action: () => resolve(false) },
+          secondaryButton: { value: tr('claude_takeover_confirm'), action: () => resolve(current()) },
+          cancel: () => resolve(false)
+        });
+      });
+      if (!confirmed || !current()) return;
+      const resumed = await model.commitClaudeTakeover(plan.token, true, current);
+      if (resumed && current()) {
+        Haptics.success();
+        toastCenter.success(tr('claude_takeover_done'));
+        this.onOpenResource(resumed);
+      }
+    } catch (error) {
+      if (!current()) return;
+      if (error instanceof Error && error.message === 'pending_action' || (error instanceof HttpFailure && error.resultUnknown)) {
+        model.reportError(error as Error);
+        return;
+      }
+      const status = error instanceof HttpFailure ? error.status : 0;
+      const code = error instanceof HttpFailure ? error.code : '';
+      const info = classifyClaudeTakeoverError(status, code);
+      if (info.offerForkFallback && model.claudeTakeoverCanForkFallback()) {
+        this.takingOver = false;
+        this.offerClaudeForkFallbackDialog(info.messageKey, current);
+        return;
+      }
+      toastCenter.error(tr(info.messageKey));
+    } finally {
+      this.takingOver = false;
+    }
+  }
+  private async forkClaudeFallback(): Promise<void> {
+    if (!this.sendCurrent() || this.takingOver) return;
+    const model = this.model, key = this.composerOwnerKey(), visibility = this.revisionVisibilityRevision;
+    const current = (): boolean => this.sendCurrent() && this.model === model && this.composerOwnerKey() === key && this.revisionVisibilityRevision === visibility;
+    this.takingOver = true;
+    try {
+      const branched = await model.forkClaudeTakeoverFallback(current);
+      if (branched && current()) {
+        Haptics.success();
+        toastCenter.success(tr('claude_takeover_forked'));
+        this.onOpenResource(branched);
+      }
+    } catch (error) {
+      if (current()) model.reportError(error as Error);
+    } finally {
+      this.takingOver = false;
+    }
   }
   private agentNotice(): string {
     return tr(this.model.agentInputNotice()).replace('{computer}', () => this.model.machineName(this.model.selected.machine));
@@ -2957,19 +5161,19 @@ export struct Conversation {
   }
 
   @Builder readingDiagnosticsStrip() {
-    if (this.sessionDiagnostics !== null || this.userTurnCount >= 2) {
+    if (this.sessionDiagnostics !== null || this.userTurnCount >= 2 || (this.handoffComputer && !this.viewingHistory)) {
       Row({ space: Tokens.spaceS }) {
         if (this.sessionDiagnostics !== null) {
-          Text(this.sessionDiagnostics!.compactLabel)
+          Text(this.sessionDiagnostics?.compactLabel ?? '')
             .fontSize(Tokens.typeSize('label', this.environment.isCompactSlab))
             .minFontScale(Tokens.typeMinScale('label'))
             .maxFontScale(Tokens.typeMaxScale('label'))
             .fontFeature(Tokens.tabularNumerals)
             .fontWeight(FontWeight.Medium)
             .fontColor(
-              this.sessionDiagnostics!.tier === 'danger'
+              this.sessionDiagnostics?.tier === 'danger'
                 ? Colors.danger
-                : this.sessionDiagnostics!.tier === 'warn'
+                : this.sessionDiagnostics?.tier === 'warn'
                   ? Colors.working
                   : Colors.secondary
             )
@@ -2982,6 +5186,36 @@ export struct Conversation {
             .id('chat.diagnostics.context')
         }
         Blank().layoutWeight(1)
+        if (this.handoffComputer && !this.viewingHistory) {
+          Button({ type: ButtonType.Capsule }) {
+            Row({ space: 4 }) {
+              SymbolGlyph($r('sys.symbol.display'))
+                .fontSize('13vp')
+                .fontColor([Colors.link])
+                .accessibilityLevel('no')
+              Text(tr('in_chat_screen_open'))
+                .fontSize(Tokens.typeSize('label', this.environment.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('label'))
+                .maxFontScale(Tokens.typeMaxScale('label'))
+                .fontWeight(FontWeight.Medium)
+                .fontColor(Colors.link)
+                .maxLines(1)
+            }
+            .padding({ left: Tokens.spaceS, right: Tokens.spaceS, top: Tokens.spaceXs, bottom: Tokens.spaceXs })
+          }
+          .constraintSize({ minHeight: 30 })
+          .responseRegion(ButtonStyles.barTouchRegion(30))
+          .backgroundColor(Colors.control)
+          .accessibilityText(tr('in_chat_screen_open'))
+          .onClick(() => {
+            const computer = this.handoffComputer;
+            if (this.admission() && computer) {
+              Haptics.tap();
+              this.onOpenInChatScreen(computer);
+            }
+          })
+          .id('chat.diagnostics.screen')
+        }
         if (this.userTurnCount >= 2) {
           Row({ space: Tokens.spaceXs }) {
             Button({ type: ButtonType.Circle }) {
@@ -3019,16 +5253,175 @@ export struct Conversation {
     }
   }
 
+  private archivedOriginBannerText(): string {
+    const data = this.model.selected.data();
+    if (!Wire.bool(data, 'archived')) return '';
+    const spec = archiveSourceTranslationSpec(parseArchiveSource(data['archive_source']));
+    if (!spec.key) return tr('phone_chat_archived');
+    const detail = spec.param ? tr(spec.key).replace('{arg}', spec.param) : tr(spec.key);
+    return tr('phone_chat_archived') + ' · ' + detail;
+  }
+
+  @Builder itemsLoadErrorBanner() {
+    Column() {
+      Row({ space: Tokens.spaceS }) {
+        Column({ space: Tokens.spaceXxs }) {
+          Text(tr(this.model.itemsPageError))
+            .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
+            .fontWeight(FontWeight.Medium)
+            .fontColor(Colors.danger)
+            .width('100%')
+            .id('chat.items.error.headline')
+          if (this.model.itemsPageErrorDetail) {
+            Text(this.model.itemsPageErrorDetail)
+              .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('caption'))
+              .maxFontScale(Tokens.typeMaxScale('caption'))
+              .fontColor(Colors.secondary)
+              .width('100%')
+              .id('chat.items.error.detail')
+          }
+          if (this.model.itemsAutoRetryPending && !this.model.itemsRetrying) {
+            Text(tr('items_auto_retrying'))
+              .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('caption'))
+              .maxFontScale(Tokens.typeMaxScale('caption'))
+              .fontColor(Colors.secondary)
+              .width('100%')
+              .id('chat.items.error.auto_retrying')
+          }
+        }
+        .layoutWeight(1)
+        .alignItems(HorizontalAlign.Start)
+
+        Button(tr(this.model.itemsRetrying ? 'items_retrying' : 'retry'), { type: ButtonType.Capsule })
+          .fontSize(Tokens.typeSize('buttonSecondary', this.environment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+          .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+          .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+          .fontWeight(FontWeight.Medium)
+          .fontColor(Colors.danger)
+          .backgroundColor(Colors.surface)
+          .constraintSize({ minHeight: Tokens.controlBar })
+          .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
+          .enabled(!this.model.itemsRetrying && this.model.connected)
+          .onClick(() => {
+            Haptics.tap();
+            void this.model.retryTranscriptLoad();
+          })
+          .id('chat.items.error.retry')
+      }
+      .width('100%')
+      .padding(Tokens.inset)
+      .backgroundColor(Colors.dangerWash)
+      .borderRadius(Tokens.radiusCard)
+      .border({
+        width: PhoneStyle.surfaceEdgeWidth(0.5),
+        color: Colors.hairlineGlass,
+        radius: Tokens.radiusCard
+      })
+      .alignItems(VerticalAlign.Center)
+      .id('chat.items.error.banner')
+    }
+    .width('100%')
+    .padding({ left: Tokens.page, right: Tokens.page, top: Tokens.spaceXs, bottom: Tokens.spaceXs })
+  }
+
   @Builder readingContent() {
     Column() {
       this.branchHistoryBanner()
+      if (this.model.isReadOnlySideSession()) {
+        Row({ space: Tokens.gap }) {
+          SymbolGlyph($r('sys.symbol.lock_shield')).fontSize('15vp').fontColor([Colors.secondary]).accessibilityLevel('no')
+          Column({ space: 2 }) {
+            Text(tr('side_read_only'))
+              .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('caption'))
+              .maxFontScale(Tokens.typeMaxScale('caption'))
+              .fontWeight(FontWeight.Medium)
+              .fontColor(Colors.ink)
+            Text(tr('side_read_only_hint'))
+              .fontSize(Tokens.typeSize('label', this.environment.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('label'))
+              .maxFontScale(Tokens.typeMaxScale('label'))
+              .fontColor(Colors.secondary)
+              .maxLines(2)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+          }
+          .alignItems(HorizontalAlign.Start)
+          .layoutWeight(1)
+          if (this.model.sideParentRow()) {
+            Button(tr('side_back_to_parent'), { type: ButtonType.Capsule })
+              .fontSize(Tokens.typeSize('label', this.environment.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('label'))
+              .maxFontScale(Tokens.typeMaxScale('label'))
+              .fontColor(Colors.link)
+              .backgroundColor(Colors.control)
+              .constraintSize({ minHeight: Tokens.touch })
+              .onClick(() => {
+                const parent = this.model.sideParentRow();
+                if (parent) this.onOpenResource(parent);
+              })
+              .id('chat.aside.back_to_parent')
+          }
+        }
+        .width('100%')
+        .padding({ left: Tokens.page, right: Tokens.page, top: Tokens.gap, bottom: Tokens.gap })
+        .backgroundColor(Colors.subtle)
+        .border({ width: { bottom: Tokens.divider }, color: Colors.divider })
+        .id('chat.aside.provenance')
+      }
+      this.spaceCategoriesStrip()
+      if (Wire.bool(this.model.selected.data(), 'archived')) {
+        Row({ space: Tokens.spaceS }) {
+          SymbolGlyph($r('sys.symbol.archivebox')).fontSize('14vp').fontColor([Colors.secondary])
+          Text(this.archivedOriginBannerText())
+            .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('caption'))
+            .maxFontScale(Tokens.typeMaxScale('caption'))
+            .fontColor(Colors.secondary)
+            .maxLines(2)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .layoutWeight(1)
+        }
+        .width('100%')
+        .padding({ left: Tokens.page, right: Tokens.page, top: Tokens.spaceXs, bottom: Tokens.spaceXs })
+        .backgroundColor(Colors.control)
+        .id('chat.archived.banner')
+      }
       this.readingDiagnosticsStrip()
-      if (this.revisions.branchLoading) LoadingProgress().width(Tokens.controlCompact).height(Tokens.controlCompact)
-      if (this.revisions.branchError) Text(trError(this.revisions.branchError))
-        .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
-        .minFontScale(Tokens.typeMinScale('secondary'))
-        .maxFontScale(Tokens.typeMaxScale('secondary'))
-        .fontColor(Colors.danger).padding(Tokens.inset).width('100%').id('chat.branch.error')
+      if (!this.viewingHistory && this.isBotmuxSession) {
+        Column({ space: Tokens.spaceXs }) {
+          if (this.botmuxExternalTrigger) {
+            BotmuxExternalTriggerBanner({ trigger: this.botmuxExternalTrigger! })
+          }
+          BotmuxModeBar({
+            mode: this.botmuxMode,
+            onChangeMode: (next: BotmuxDisplayMode): void => { this.botmuxMode = next; }
+          })
+        }.width('100%').padding({ left: Tokens.page, right: Tokens.page, top: Tokens.spaceXs, bottom: Tokens.spaceXs })
+      }
+      if (!this.viewingHistory && this.model.selected.kind === 'session' && this.visibleHeaderWorkflows.length > 0) {
+        Column() {
+          WorkflowSection({
+            runs: this.visibleHeaderWorkflows,
+            onOpenAgent: (sessionId: string): void => this.openSubagentSession(sessionId)
+          })
+        }.width('100%').padding({ left: Tokens.page, right: Tokens.page, top: Tokens.spaceXs, bottom: Tokens.spaceXs })
+      }
+      if (!this.viewingHistory && this.showsCloseoutCard && this.currentSessionData) {
+        Column() {
+          CloseoutCard({
+            sessionData: this.currentSessionData!,
+            startsOpen: this.visibleHeaderWorkflows.length === 0,
+            maxHeight: 280,
+            onOpenLink: (url: string): void => this.onLink(url),
+            onNeedDetail: (): void => { void this.model.refreshSessionDetail(this.model.selected); }
+          })
+        }.width('100%').padding({ left: Tokens.page, right: Tokens.page, top: Tokens.spaceXs, bottom: Tokens.spaceXs })
+      }
       if (this.revisions.forkState === 'branching' || (this.revisions.rewindState === 'rewinding' && this.revisions.editState === 'idle')) LoadingProgress().width(Tokens.touch).height(Tokens.touch)
       if (this.revisionResult || this.revisions.forkError || (this.revisions.rewindError && this.revisions.editState === 'idle')) Text(trError(this.revisions.forkError || (this.revisions.editState === 'idle' ? this.revisions.rewindError : '') || this.revisionResult))
         .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
@@ -3040,7 +5433,10 @@ export struct Conversation {
         .minFontScale(Tokens.typeMinScale('secondary'))
         .maxFontScale(Tokens.typeMaxScale('secondary'))
         .fontColor($r('app.color.persona_danger')).padding(Tokens.inset).width('100%')
-      if (this.model.error) {
+      if (this.model.itemsPageError) {
+        this.itemsLoadErrorBanner()
+      }
+      if (this.model.error && this.model.error !== this.model.itemsPageError) {
         Row() {
           Text(tr(this.model.error))
             .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
@@ -3065,12 +5461,10 @@ export struct Conversation {
       Stack({ alignContent: this.handPref.effectiveSide === 'left' ? Alignment.BottomStart : Alignment.BottomEnd }) {
         this.transcriptList()
         if (this.active && this.edgeScrubMarks.length >= 2) {
-          ChatEdgeScrubOverlay({
-            marks: this.edgeScrubMarks,
-            viewportHeight: this.transcriptHeight,
-            side: this.handPref.effectiveSide,
-            onJump: (mark: EdgeScrubMark) => this.jumpToEdgeMark(mark)
-          })
+          ChatEdgeScrubOverlay({ marks: this.edgeScrubMarks, viewportHeight: this.transcriptHeight, side: this.handPref.effectiveSide,
+            timelineHighlightsEnabled: this.model.timelineHighlights, activeLineIndex: Math.max(-1, this.firstVisibleIndex - this.readingPrefix()),
+            onJump: (mark: EdgeScrubMark) => this.jumpToEdgeMark(mark),
+            onPreviewMark: (mark: EdgeScrubMark) => { if (this.model.timelineHighlights === true && mark.loadPreview && mark.itemId && mark.seq) this.highlightsStore.requestPreviewFor(this.model, () => this.active, () => this.mounted, mark.itemId, mark.seq); } })
         }
         if (!this.legacyInterface && !Colors.stylePage) {
           Row()
@@ -3087,7 +5481,7 @@ export struct Conversation {
             .accessibilityLevel('no')
             .id('chat.footer.fog')
         }
-        if (this.jumpAvailable) {
+        if (this.jumpAvailable || this.unseenLatest || (!this.atEnd && this.lines.length > 0)) {
           Button({ type: ButtonType.Normal }) {
             Stack() {
               SymbolGlyph(IconActions.symbol('latest')).fontSize(String(this.latestArrowSize)+'vp')
@@ -3110,95 +5504,9 @@ export struct Conversation {
             .accessibilityText(tr('latest')).bindTips(tr('latest')).id('chat.latest')
             .onClick(() => this.smoothJumpToLatest())
         }
-      }.width('100%').layoutWeight(1)
+      }.layoutWeight(1).width('100%')
     }.width('100%').constraintSize({ maxWidth: Tokens.readingMax }).height('100%')
-  }
-  @Builder transcriptList() {
-    List({ scroller: this.scroller, space: Tokens.gap }) {
-      if (this.readingFailed) ListItem() { Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('retry')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('retry', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('retry')).bindTips(tr('retry')).onClick(() => this.retryReading()) }
-      if (this.feed.error && this.feed.error !== this.model.error) ListItem() {
-        Row({ space: Tokens.gap }) {
-          Text(tr(this.feed.error))
-            .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
-            .minFontScale(Tokens.typeMinScale('secondary'))
-            .maxFontScale(Tokens.typeMaxScale('secondary'))
-            .layoutWeight(1)
-          Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('retry')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('retry', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('retry')).bindTips(tr('retry')).onClick(() => this.feed.refresh())
-        }.padding(Tokens.inset)
-      }
-      if (this.showWelcome()) ListItem() {
-          AssistantWelcome({ model: this.model, canAsk: this.welcomeCanAsk(), onPlace: (name: string) => this.onPlace(name), onAsk: (prompt: string) => {
-            if (this.sendCurrent() && this.welcomeCanAsk()) {
-              this.model.updateDraft(prompt); this.sendDraft();
-            }
-          } })
-      }
-      if (this.model.hasMoreMessages || this.feed.nextCursor) ListItem() { Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('load_more')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('load_more', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('load_more')).bindTips(tr('load_more')).enabled(!this.readingLoading).onClick(() => this.loadEarlier()) }
-      Repeat(this.lines).each((entry: RepeatItem<ConversationLine>) => {
-        ListItem() {
-          Column() {
-            if (this.firstUnreadLineId && entry.item.id === this.firstUnreadLineId) {
-              this.unreadSeparatorRow()
-            }
-            if (entry.item.message?.role === 'recap') {
-              ConversationRecap({ model: this.model, message: entry.item.message!, active: this.active,
-                onSheetChange:(shown:boolean) => this.readingHeader?.overlay(this.headerOwner,'recap',shown),
-                onLink: (address: string) => this.onLink(address) })
-            } else if (entry.item.message) this.message(entry)
-            else if (entry.item.card) AssistantCards({ model: this.model, feed: this.feed, active: this.active && this.model.connected, onOpenResource: (row: ResourceRow) => this.onOpenResource(row), item: entry.item.card, onOpenTriage: () => this.onOpenTriage(), onOpenCard: (itemId: string, kind: string) => this.onOpenCard(itemId, kind), onOpenSession: (row: ResourceRow) => this.onOpenResource(row),
-              onOpenTodo: (row: ResourceRow) => this.onOpenResource(row), onOpenInbox: (row: ResourceRow) => this.onOpenResource(row), onLink: (address: string) => this.onLink(address) })
-            else if (entry.item.decision) this.questionCard(entry)
-          }.width('100%')
-        }.padding({ left: entry.item.message ? 0 : Tokens.page, right: entry.item.message ? 0 : Tokens.page })
-          .backgroundColor(entry.item.id === this.highlightedLine ? Colors.selection : Color.Transparent).borderRadius(Tokens.radiusCard)
-          .id('chat.line.' + entry.item.id)
-      }).key((line: ConversationLine) => line.id).virtualScroll({ totalCount: this.lines.length, reusable: true })
-      if (!this.viewingHistory && this.tailDisclosure !== null && this.tailDisclosure.count > 0) ListItem() {
-        Row() {
-          Button({ type: ButtonType.Capsule }) {
-            Row({ space: Tokens.spaceXs }) {
-              SymbolGlyph(IconActions.symbol('back')).fontSize('13vp').fontColor([Colors.secondary])
-              Text(tr('branch_rewound_tail').replace('{count}', String(this.tailDisclosure!.count)))
-                .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
-                .minFontScale(Tokens.typeMinScale('caption'))
-                .maxFontScale(Tokens.typeMaxScale('caption'))
-                .fontFeature(Tokens.tabularNumerals)
-                .fontColor(Colors.secondary)
-                .maxLines(1)
-                .textOverflow({ overflow: TextOverflow.Ellipsis })
-            }.alignItems(VerticalAlign.Center)
-          }
-          .constraintSize({ minHeight: Tokens.controlCompact })
-          .responseRegion({ x: 0, y: -4, width: '100%', height: Tokens.controlBar })
-          .padding({ left: Tokens.spaceM, right: Tokens.spaceM, top: Tokens.spaceXs, bottom: Tokens.spaceXs })
-          .backgroundColor(Colors.control)
-          .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: Colors.divider, radius: Tokens.radiusCapsule })
-          .enabled(!this.revisions.branchLoading && this.revisions.editState === 'idle')
-          .onClick(() => { Haptics.tap(); void this.revisions.openTailBranch(this.tailDisclosure!.branch_ids[0]); })
-          .id('chat.branch.tail_disclosure')
-        }.width('100%').justifyContent(FlexAlign.Center).padding({ top: Tokens.spaceS, bottom: Tokens.spaceS })
-      }
-      if (this.active && !this.viewingHistory && this.model.sendFeedbackPhase()) ListItem() {
-        if (this.model.style === 'beautiful') BeautifulSendStatus({phase:this.model.sendFeedbackPhase(),workHeader:this.model.sendFeedbackWorkHeader()})
-        else ChatSendStatus({phase:this.model.sendFeedbackPhase(),reduced:this.environment.reduceMotion})
-      }
-    }.stackFromEnd(!this.showWelcome())
-      .cachedCount(6)
-      // The native Agent list leaves 48 points between its last text and the footer.
-      // Four are already inside the message row. This space scrolls with its contents.
-      .contentEndOffset(this.transcriptEndInset())
-      .height('100%').width('100%').id('chat.transcript')
-      .onAreaChange((_old: Area, area: Area) => this.transcriptViewportChanged(Number(area.height)))
-      .bindSheet(this.questions.shown, this.questionContent(), { title: { title: tr('interaction_question_reopen') }, height: SheetSize.LARGE, keyboardAvoidMode: SheetKeyboardAvoidMode.RESIZE_ONLY, showClose: true, onWillAppear: () => this.presentedQuestion = this.questions.beginPresentation(), onAppear: () => { this.questionLayoutReady = true; this.measureQuestion(); }, onWillDismiss: (action: DismissSheetAction) => this.questions.dismiss(this.presentedQuestion, () => action.dismiss()), onDisappear: () => { this.questionLayoutReady = false; this.questions.endPresentation(this.presentedQuestion); this.presentedQuestion = undefined; } })
-      .maintainVisibleContentPosition(true)
-      .onWillScroll((offset: number, _state: ScrollState, source: ScrollSource) => this.trackScrollMotion(offset, source))
-      .onScrollStop(() => { this.rememberTailPosition(); this.finishReadingMotion(); })
-      .onScrollIndex((start: number, end: number) => {
-        this.firstVisibleIndex = start; this.lastVisibleIndex = end; this.recordReading(start); this.rememberTailPosition();
-      })
-      .onDidScroll(() => this.recordReading(this.firstVisibleIndex))
-      .onReachEnd(() => { if (this.active && !this.readingRestoring) { this.atEnd = true; this.anchor.atEnd = true; this.jumpAvailable = false; } })
-      .onScrollFrameBegin((offset: number) => { if (offset < 0 && !this.readingRestoring) { this.atEnd = false; this.anchor.atEnd = false; } return { offsetRemain: offset }; })
+      .parallelGesture(TapGesture().onAction(() => this.dismissEditor()))
   }
 
   // The iPhone glass button has a circular face inside a slightly wider native hit area.
@@ -3225,16 +5533,47 @@ export struct Conversation {
       Button({ type: ButtonType.Circle }) { if (IconActions.busy(entry.item.decision!.status === 'open' ? 'interaction_question_reopen' : entry.item.decision!.status === 'unknown' ? 'result_unknown' : 'pending')) LoadingProgress().width(Tokens.symbol).height(Tokens.symbol).color(Colors.link); else SymbolGlyph(IconActions.symbol(entry.item.decision!.status === 'open' ? 'interaction_question_reopen' : entry.item.decision!.status === 'unknown' ? 'result_unknown' : 'pending')).fontSize(Tokens.symbolFont).fontColor([IconActions.color(entry.item.decision!.status === 'open' ? 'interaction_question_reopen' : entry.item.decision!.status === 'unknown' ? 'result_unknown' : 'pending', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr(entry.item.decision!.status === 'open' ? 'interaction_question_reopen' : entry.item.decision!.status === 'unknown' ? 'result_unknown' : 'pending')).bindTips(tr(entry.item.decision!.status === 'open' ? 'interaction_question_reopen' : entry.item.decision!.status === 'unknown' ? 'result_unknown' : 'pending'))
         .enabled(this.active && this.model.canApprove() && entry.item.decision!.status === 'open').onClick(() => this.openQuestion(entry.item.decision!)).id('interaction.open.' + entry.item.decision!.id)
     }.width('100%').padding(Tokens.page).alignItems(VerticalAlign.Center).backgroundColor(Colors.question).borderRadius(Tokens.card)
-    else InteractionDecisionForm({ model: this.model, request: entry.item.decision!, readOnly: true, onLink: (address: string) => this.onLink(address) })
+    else InteractionDecisionForm({ model: this.model, request: entry.item.decision!, readOnly: true, onLink: (address: string) => this.onLink(address), onViewTerminal: () => this.onOpenTerminal() })
   }
   @Builder questionContent() {
     Column() {
       if (this.questions.sheet) ForEach([this.questions.sheet], (sheet: QuestionSheet) => {
         InteractionDecisionForm({ model: this.model, request: sheet.request, pinFooter: true, draft: sheet.draft, draftSession: sheet.id, admission: this.questions.ticket(sheet),
-          onLater: () => this.questions.close(sheet), onResolved: () => this.questions.close(sheet), onLink: this.questionLink(sheet) })
+          onLater: () => this.questions.close(sheet), onResolved: () => this.questions.close(sheet), onLink: this.questionLink(sheet),
+          onViewTerminal: () => { this.questions.close(sheet); this.onOpenTerminal(); } })
       }, (sheet: QuestionSheet) => sheet.id)
     }.width('100%').height('100%').padding({ bottom: this.questionInset + Tokens.page }).id(this.questionNodeId)
       .onAreaChange(() => this.measureQuestion())
+  }
+
+  private async submitReanswer(changed: Record<string, string>): Promise<void> {
+    if (!this.reanswerTarget || this.reanswerBusy) return;
+    this.reanswerBusy = true;
+    this.reanswerError = '';
+    const err = await this.model.reanswerDelegated(this.reanswerTarget, changed);
+    this.reanswerBusy = false;
+    if (err) {
+      this.reanswerError = err;
+      return;
+    }
+    this.reanswerOpen = false;
+    this.reanswerTarget = undefined;
+    try {
+      this.getUIContext().getPromptAction().showToast({ message: tr('delegate_sent_toast') });
+    } catch (_) {}
+  }
+
+  @Builder reanswerSheetContent() {
+    if (this.reanswerTarget) {
+      ReanswerSheet({
+        answer: this.reanswerTarget,
+        reanswered: this.model.reansweredFor(this.reanswerTarget.id),
+        busy: this.reanswerBusy,
+        errorKey: this.reanswerError,
+        onSubmit: (changed: Record<string, string>) => { void this.submitReanswer(changed); },
+        onCancel: () => { this.reanswerOpen = false; }
+      })
+    }
   }
 
   // Shell ComposerRoundButton uses its own ink/canvas pair in every style.
@@ -3315,6 +5654,22 @@ export struct Conversation {
     return this.look.returnSends && this.fieldFocused && this.sendCurrent() && !this.draftEditorOpen &&
       !this.modeMenuOpen && !this.actionsVisible && !this.chooser.session && !this.attachmentSheet && this.composerAvailable();
   }
+  private shortcutSendAllowed(): boolean {
+    return (this.fieldFocused || this.draftEditorOpen) && this.sendCurrent() &&
+      !this.modeMenuOpen && !this.actionsVisible && !this.chooser.session && !this.attachmentSheet && this.composerAvailable();
+  }
+  private triggerShortcutSend(): boolean {
+    if (!this.shortcutSendAllowed() || this.composingReturn || this.returnDispatching ||
+      this.primaryStop() || !this.primaryEnabled()) return false;
+    if (this.draftEditorOpen) {
+      this.refocusInline = false;
+      this.pageField?.stopEditing?.();
+      this.draftEditorOpen = false;
+    }
+    this.returnDispatching = true;
+    this.sendDraft().finally(() => { this.returnDispatching = false; });
+    return true;
+  }
   private allowNextLineBreak():void {
     const revision=++this.inputRevision;
     this.allowLineBreak=true;
@@ -3327,7 +5682,11 @@ export struct Conversation {
   }
   private inputChanged(value: string, preview?: PreviewText): void {
     this.observeComposition(preview);
-    if (!this.draftEditorOpen) this.model.updateDraft(value);
+    if (!this.draftEditorOpen && value !== this.model.draft) {
+      const prev = this.model.draft;
+      this.model.updateDraft(value);
+      this.syncMentionForDraft?.(prev, value);
+    }
   }
   private returnSend():void {
     if (!this.returnActive() || this.allowLineBreak || this.composingReturn || this.returnDispatching ||
@@ -3345,18 +5704,21 @@ export struct Conversation {
     } catch (_) { return true; }
   }
   private observeReturnModifiers(event:KeyEvent):boolean {
-    // Leave the actual key event to the editor and its IME.
+    // Leave the actual key event to the editor and its IME, except Ctrl/Cmd+Enter which sends unconditionally.
     if (event.type===KeyType.Down) {
       this.modifierRevision++;
       this.returnKeyMode='';
     }
     if (event.keyCode!==KeyCode.KEYCODE_ENTER && event.keyCode!==KeyCode.KEYCODE_NUMPAD_ENTER) return false;
+    const modified=(key:string):boolean => event.getModifierKeyState?.([key]) ?? false;
+    if (event.type===KeyType.Down && (event.metaKey || modified('Ctrl'))) {
+      this.returnKeyMode = 'shortcut';
+      return this.triggerShortcutSend();
+    }
     if (event.type===KeyType.Down && this.returnActive()) {
-      const modified=(key:string):boolean => event.getModifierKeyState?.([key]) ?? false;
       // A visible software keyboard can keep a private candidate strip without publishing marked text.
       // ArkUI still submits an external Return in that state. Keep Return with an IME that may own such a candidate strip.
-      if (event.metaKey || modified('Ctrl')) this.returnKeyMode = 'shortcut';
-      else if (modified('Shift') || modified('Alt')) {
+      if (modified('Shift') || modified('Alt')) {
         this.returnKeyMode = 'line';
         if (this.composingReturn || this.softwareImeMayOwnReturn()) return false;
         this.allowNextLineBreak();
@@ -3380,6 +5742,58 @@ export struct Conversation {
     if (this.active && this.look.composerGlow && this.model.assistantReplyWorking() && !this.draftEditorOpen &&
         this.composerFrameWidth > 0 && this.composerFrameHeight > 0) {
       PhoneComposerGlow({barWidth:this.composerFrameWidth,barHeight:this.composerFrameHeight})
+    }
+  }
+  private syncMentionForDraft(prev: string, next: string): void {
+    const caret = this.inferCaretAfterEdit(prev, next);
+    this.rememberSelection(caret, caret);
+    this.mentionMenu.onDraftChange(this.model, next, caret);
+  }
+  private inferCaretAfterEdit(prev: string, next: string): number {
+    if (this.selectionStart >= 0 && this.selectionEnd >= this.selectionStart && this.selectionEnd <= prev.length) {
+      const prefix = prev.slice(0, this.selectionStart);
+      const suffix = prev.slice(this.selectionEnd);
+      if (next.startsWith(prefix) && next.endsWith(suffix)) {
+        return Math.max(this.selectionStart, next.length - suffix.length);
+      }
+    }
+    return next.length;
+  }
+  private triggerMentionInput(): void {
+    const caret = this.fieldFocused ? this.selectionEnd : this.model.draft.length;
+    const triggered = insertMentionTrigger(this.model.draft, caret);
+    this.model.updateDraft(triggered.text);
+    this.rememberSelection(triggered.caret, triggered.caret);
+    this.mentionMenu.onDraftChange(this.model, triggered.text, triggered.caret);
+    this.getUIContext().postFrameCallback(new ConversationFrame(() => {
+      if (this.active && this.admission()) {
+        this.requestFocusSafely('chat.input');
+        try { this.inlineField.setTextSelection(triggered.caret, triggered.caret); } catch (_) {}
+      }
+    }));
+  }
+  private async pickMentionRow(row: MentionRowItem): Promise<void> {
+    const owner = this.model, generation = owner.connectionGeneration(), scope = owner.scope(), target = owner.target();
+    const outcome = await this.mentionMenu.pickRow(owner, row, owner.draft, {
+      workspaceTitle: tr('mention_workspace_title'),
+      workspaceMachine: tr('mention_workspace_machine'),
+      quoteCwd: tr('mention_quote_cwd'),
+      workspaceBranch: tr('mention_workspace_branch'),
+      quoteSession: tr('mention_quote_session'),
+      quoteLast: tr('mention_quote_last'),
+      untitled: tr('agent_untitled')
+    });
+    if (!this.active || this.model !== owner || !owner.owns(generation, scope) || owner.target() !== target) return;
+    if (outcome.nextDraft !== undefined) {
+      owner.updateDraft(outcome.nextDraft);
+      const caret = outcome.nextCaret ?? outcome.nextDraft.length;
+      this.rememberSelection(caret, caret);
+      this.getUIContext().postFrameCallback(new ConversationFrame(() => {
+        if (this.active && this.model === owner && owner.target() === target) {
+          this.requestFocusSafely('chat.input');
+          try { this.inlineField.setTextSelection(caret, caret); } catch (_) {}
+        }
+      }));
     }
   }
   private composerPlaceholder():string {
@@ -3420,9 +5834,11 @@ export struct Conversation {
             .placeholderFont({size:String(this.readingSize.shellPoints)+'vp'}).fontColor(Colors.ink)
             .lineHeight(String(this.readingSize.advance)+'vp').letterSpacing(String(this.draftTracking)+'vp').wordBreak(WordBreak.BREAK_WORD).backgroundColor(Color.Transparent).caretColor(Colors.link)
             .padding({left:6,right:6,top:Tokens.gap,bottom:Tokens.gap}).enabled(!this.sending && !this.model.draftLoading)
-            .onFocus(() => this.draftEditorFocused=true).onBlur(() => this.draftEditorFocused=false)
+            .onFocus(() => { this.draftEditorFocused=true; this.setComposerTextInputFocus(true, true); })
+            .onBlur(() => { this.draftEditorFocused=false; this.setComposerTextInputFocus(true, false); })
+            .onKeyPreIme((event: KeyEvent) => this.observeReturnModifiers(event))
             .onTextSelectionChange((start:number,end:number) => { if (this.draftEditorOpen && this.draftEditorCurrent()) this.rememberSelection(start,end); })
-            .onChange((text:string) => { if (this.draftEditorOpen && this.draftEditorCurrent()) this.model.updateDraft(text); })
+            .onChange((text:string) => { if (this.draftEditorOpen && text !== this.model.draft && this.draftEditorCurrent()) this.model.updateDraft(text); })
             .id('chat.editor.input')
         }.layoutWeight(1).width('100%').padding({left:Tokens.inset,right:Tokens.inset}).clip(true)
         Row() {
@@ -3434,13 +5850,16 @@ export struct Conversation {
             .enabled(this.draftEditorCurrent() && this.primaryEnabled()).id('chat.editor.send')
             .onClick(() => {
               if (!this.draftEditorCurrent() || !this.primaryEnabled()) return;
-              if (this.primaryStop()) { this.model.stop(() => this.draftEditorCurrent()); return; }
+              if (this.primaryStop()) { Haptics.warning(); this.model.stop(() => this.draftEditorCurrent()); return; }
+              Haptics.impactMedium();
               this.refocusInline=false; this.pageField.stopEditing(); this.draftEditorOpen=false; this.sendDraft();
             })
         }.width('100%').height(this.pageSendSize()+2*Tokens.gap)
           .padding({left:Tokens.page,right:Tokens.page,top:Tokens.gap,bottom:Tokens.gap})
       }.width('100%').height('100%').constraintSize({maxWidth:Tokens.readingMax})
-        .padding({top:Tokens.gap,bottom:this.pageSheetInset+(this.compactDraftSpace?.bottomLift ?? 0)}).id('chat.editor')
+        .padding({top:Tokens.gap,bottom:this.pageSheetInset+(this.compactDraftSpace?.bottomLift ?? 0)})
+        .animation(Motion.keyboard(this.environment))
+        .id('chat.editor')
     }.width('100%').height('100%').backgroundColor(Colors.surface).id(this.pageSheetNodeId)
       .onAreaChange(() => this.measurePageSheet())
   }
@@ -3708,6 +6127,48 @@ export struct Conversation {
   private canAcceptDrop(): boolean {
     return this.composerAvailable() && !this.sending && !this.model.draftLoading;
   }
+  private dropChipKey(payload: CrossPaneDropPayload): string {
+    return payload.kind === 'code_file' ? 'code:' + payload.path : payload.kind + ':' + payload.id;
+  }
+
+  private dropChipSymbol(payload: CrossPaneDropPayload): Resource {
+    if (payload.kind === 'code_file') return Symbols.document;
+    if (payload.kind === 'inbox_item') return Symbols.inbox;
+    return $r('sys.symbol.list_checkmark');
+  }
+
+  private removeDroppedRefChip(target: CrossPaneDropPayload): void {
+    const key = this.dropChipKey(target);
+    const snippet = this.droppedRefSnippets.get(key) || formatCrossPaneComposerSnippet(target);
+    this.droppedRefSnippets.delete(key);
+    this.droppedRefChips = this.droppedRefChips.filter((item: CrossPaneDropPayload) => this.dropChipKey(item) !== key);
+    if (snippet && this.model.draft.includes(snippet)) {
+      const idx = this.model.draft.indexOf(snippet);
+      const before = this.model.draft.slice(0, idx);
+      const after = this.model.draft.slice(idx + snippet.length);
+      const joined = (before.replace(/[ \t]+$/, '') + (before.trim() && after.trim() && !before.endsWith('\n') && !after.startsWith('\n') ? '\n' : '') + after.replace(/^[ \t]+/, '')).replace(/\n{3,}/g, '\n\n').trim();
+      this.model.updateDraft(joined);
+    }
+    Haptics.tap();
+  }
+
+  @Monitor('model.selected', 'model.draft')
+  syncDroppedChipsState(): void {
+    const currentKey = this.model.selected?.key() || '';
+    if (currentKey !== this.droppedChipsTargetKey) {
+      this.droppedChipsTargetKey = currentKey;
+      if (this.droppedRefChips.length > 0 || this.droppedRefSnippets.size > 0) {
+        this.droppedRefChips = [];
+        this.droppedRefSnippets.clear();
+      }
+      return;
+    }
+    if (!this.model.draft.trim() && this.droppedRefChips.length > 0) {
+      this.droppedRefChips = [];
+      this.droppedRefSnippets.clear();
+    }
+  }
+
   private handleComposerDrop(event: DragEvent): void {
     this.dropHighlighted = false;
     if (!this.canAcceptDrop()) {
@@ -3720,8 +6181,42 @@ export struct Conversation {
     } catch (_) {
       rawRecords = [];
     }
-    const payload = sanitizeDropRecords(rawRecords);
+    const split = extractCrossPanePayloads(rawRecords);
     let handled = 0;
+    let firstStructured: CrossPaneDropPayload | undefined = undefined;
+    if (split.structured.length > 0) {
+      const currentKey = this.model.selected?.key() || '';
+      if (currentKey !== this.droppedChipsTargetKey) {
+        this.droppedChipsTargetKey = currentKey;
+        this.droppedRefChips = [];
+        this.droppedRefSnippets.clear();
+      }
+      let nextDraft = this.model.draft;
+      const nextChips = this.droppedRefChips.slice();
+      const existingKeys = new Set<string>(nextChips.map((item: CrossPaneDropPayload) => this.dropChipKey(item)));
+      for (const item of split.structured) {
+        const snippet = formatCrossPaneComposerSnippet(item);
+        if (!snippet) continue;
+        if (item.kind === 'code_file' && nextDraft && !/\s$/.test(nextDraft)) {
+          nextDraft = (nextDraft + ' ' + snippet).slice(0, Tokens.maxMessage);
+        } else {
+          nextDraft = mergeDroppedTextIntoDraft(nextDraft, snippet, Tokens.maxMessage);
+        }
+        const chipKey = this.dropChipKey(item);
+        this.droppedRefSnippets.set(chipKey, snippet);
+        if (!existingKeys.has(chipKey)) {
+          existingKeys.add(chipKey);
+          nextChips.push(item);
+        }
+        if (!firstStructured) firstStructured = item;
+        handled++;
+      }
+      if (handled > 0) {
+        this.model.updateDraft(nextDraft);
+        this.droppedRefChips = nextChips;
+      }
+    }
+    const payload = sanitizeDropRecords(split.remainingRecords);
     if (payload.texts.length > 0) {
       this.model.updateDraft(mergeDroppedTextIntoDraft(this.model.draft, payload.texts.join('\n'), Tokens.maxMessage));
       handled++;
@@ -3730,44 +6225,109 @@ export struct Conversation {
       this.attachments.addDroppedUris(payload.uris).catch(() => {});
       handled++;
     }
+    const totalRejected = split.rejectedCount + payload.rejectedCount;
     if (handled === 0) {
       event.setResult(DragResult.DRAG_FAILED);
-      if (payload.rejectedCount > 0 || (this.model.demo && payload.uris.length > 0)) {
+      if (totalRejected > 0 || (this.model.demo && payload.uris.length > 0)) {
         toastCenter.error(tr('composer_drop_rejected'));
       }
       return;
     }
-    Haptics.tap();
-    toastCenter.success(tr('composer_drop_added'));
+    Haptics.tick();
+    if (firstStructured && firstStructured.kind === 'code_file') {
+      toastCenter.success(tr('dnd_dropped_file_toast').replace('{file}', formatCrossPaneDropChipLabel(firstStructured)));
+    } else if (firstStructured) {
+      toastCenter.success(tr('dnd_dropped_context_toast').replace('{title}', formatCrossPaneDropChipLabel(firstStructured)));
+    } else {
+      toastCenter.success(tr('composer_drop_added'));
+    }
     event.setResult(DragResult.DRAG_SUCCESSFUL);
   }
   @Computed get quoteRemoveSize(): number { return Math.min(68,44*this.environment.fontScale); }
-  @Builder talkFloatingOverlay() {
-    Column() {
-      ComposerTalkFloatingBubble({
-        visible: this.talkOverlayVisible,
-        phase: this.talkOverlayPhase,
-        zone: this.talkOverlayZone,
-        heard: this.talkOverlayHeard,
-        transcribing: this.talkOverlayTranscribing,
-        pulseStep: this.talkOverlayPulse
+  @Computed get sessionIdentity(): ComposerIdentity { return sessionComposerIdentity(this.currentSessionData); }
+  @Computed get unifiedContextUsage(): UnifiedContextUsage | null {
+    const row = this.model.selected;
+    if (row.kind === 'session') return computeContextUsage(this.currentSessionData);
+    if (row.kind !== 'conversation') return null;
+    const usage = computeContextUsage(row.data() as Object as JsonObject);
+    if (usage || !row.session || !row.machine) return usage;
+    const session = this.model.sessions.find((item: ResourceRow) => item.machine === row.machine && (item.session || item.id) === row.session);
+    return session ? computeContextUsage(session.data() as Object as JsonObject) : null;
+  }
+  @Builder identityOptions() {
+    Row({space:Tokens.fine}) {
+      if (this.sessionIdentity.effort) Text(this.sessionIdentity.effort).fontSize(Tokens.caption).minFontScale(Tokens.typeMinScaleFor(Tokens.caption)).maxFontScale(Tokens.interfaceScaleFor(Tokens.caption)).fontColor(Colors.secondary)
+        .maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis}).flexShrink(1)
+      if (this.sessionIdentity.speed && this.sessionIdentity.effort) Text('·').fontSize(Tokens.caption).minFontScale(Tokens.typeMinScaleFor(Tokens.caption)).maxFontScale(Tokens.interfaceScaleFor(Tokens.caption)).fontColor(Colors.secondary)
+      if (this.sessionIdentity.speed) Text(this.sessionIdentity.speed).fontSize(Tokens.caption).minFontScale(Tokens.typeMinScaleFor(Tokens.caption)).maxFontScale(Tokens.interfaceScaleFor(Tokens.caption)).fontColor(Colors.secondary)
+        .maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis}).flexShrink(1)
+    }.constraintSize({ maxWidth:'48%' })
+  }
+  @Builder composerIdentity() {
+    Row({space:Tokens.gap}) {
+      if (this.sessionIdentity.agent) {
+        if (agentBrand(this.sessionIdentity.brand)) {
+          Image(agentBrand(this.sessionIdentity.brand)).width(Tokens.page).height(Tokens.page).objectFit(ImageFit.Contain)
+            .fillColor(agentBrandColor(this.sessionIdentity.brand))
+            .accessibilityText(this.sessionIdentity.agent)
+        } else {
+          SymbolGlyph(Symbols.agents).fontSize(String(Tokens.page) + 'vp').fontColor([Colors.teal]).accessibilityText(this.sessionIdentity.agent)
+        }
+      }
+      if (this.sessionIdentity.model) {
+        Text(this.sessionIdentity.model).fontSize(Tokens.caption).minFontScale(Tokens.typeMinScaleFor(Tokens.caption)).maxFontScale(Tokens.interfaceScaleFor(Tokens.caption)).fontColor(Colors.secondary)
+          .maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis}).layoutWeight(1)
+      } else { Blank().layoutWeight(1) }
+      if (this.sessionIdentity.effort || this.sessionIdentity.speed) this.identityOptions()
+      if (this.unifiedContextUsage !== null) ContextUsagePill({
+        usage: this.unifiedContextUsage,
+        language: this.displayLanguage(),
+        reduceMotion: this.environment.reduceMotion
       })
-    }
-    .width('100%')
-    .hitTestBehavior(HitTestMode.None)
-    .position({ x: 0, y: 0 })
-    .markAnchor({ x: 0, y: '100%' })
-    .offset({ y: -Tokens.spaceM })
+    }.width('100%').alignItems(VerticalAlign.Center).padding({left:Tokens.gap,right:Tokens.gap})
+      .accessibilityGroup(this.unifiedContextUsage === null).accessibilityText([this.sessionIdentity.agent, this.sessionIdentity.model,
+        this.sessionIdentity.effort ? tr('effort') + ' ' + this.sessionIdentity.effort : '',
+        this.sessionIdentity.speed ? tr('composer_speed') + ' ' + this.sessionIdentity.speed : ''].filter(s => !!s).join(', '))
+      .id('chat.composer.identity')
+  }
+
+  private fieldHoldCallbacks(): ComposerFieldHoldCallbacks {
+    return this.voiceHost.makeFieldHoldCallbacks(
+      this.model,
+      (): boolean => this.active && !this.draftEditorOpen && !this.sending && !this.model.draftLoading && this.composerAvailable(),
+      (): boolean => this.sendCurrent(),
+      (): boolean => this.composerAvailable(),
+      (): boolean => this.admission(),
+      (): boolean => this.mounted,
+      (): Object | undefined => this.getUIContext().getHostContext(),
+      (): void => { void this.sendDraft(); },
+      (): void => { this.requestFocusSafely('chat.input', 60); }
+    );
+  }
+
+  @Builder composerDualShadowUnderlay() {
+    CraftDualShadowUnderlay({
+      radius: 25,
+      fillColor: this.dropHighlighted ? Colors.selection : this.composerSurface(),
+      tier: 'floating'
+    })
+  }
+  @Builder composerSpecularTopRim() {
+    CraftSpecularTopRim({ radius: 25 })
   }
   @Builder composer() {
     // The shell measures the decorated editor. Its extra paint area never changes editing layout or hit targets.
-    Stack() { this.composerContent() }.width('100%')
-      .onAreaChange((_: Area, area: Area) => {
-        this.composerFrameWidth = Number(area.width);
-        this.composerFrameHeight = Number(area.height);
-      })
-      .overlay(this.replyGlow(), {align:Alignment.TopStart,offset:{x:-COMPOSER_GLOW_OUTSET,y:-COMPOSER_GLOW_OUTSET}})
-      .overlay(this.talkFloatingOverlay(), { align: Alignment.TopStart })
+    ConversationVoiceHost({
+      model: this.model,
+      coordinator: this.voiceHost,
+      composerBody: () => { this.composerContent(); },
+      replyGlowOverlay: () => { this.replyGlow(); },
+      onComposerAreaChange: (width: number, height: number): void => {
+        this.composerFrameWidth = width;
+        this.composerFrameHeight = height;
+      },
+      onOpenVoiceSettings: (page: string, row: ResourceRow): void => this.onOpenVoiceSettings(page, row)
+    })
   }
   @Builder composerContent() {
     Column({ space: Tokens.gap }) {
@@ -3783,7 +6343,7 @@ export struct Conversation {
       }
       if (this.model.hasForwardContext()) PhoneChatForwardTray({model:this.model})
       AttachmentStrip({ attachments: this.attachments.attachments, errorKey: this.attachments.errorKey, actionsEnabled: !this.sending && !this.attachments.busy,
-          onRemove: (id: string) => this.attachments.remove(id), onEdit: (id: string) => this.attachments.editPhoto(id), onPreview: (item: ChatAttachment) => this.preview(item) })
+          onRemove: (id: string) => this.attachments.remove(id), onEdit: (id: string) => this.editAttachmentImage(id), onPreview: (item: ChatAttachment) => this.preview(item) })
       ForEach(this.model.draftMessageQuotes(),(ref:Record<string,Object>) => {
         Row({space:Tokens.gap}) {
           Rect().width(3).height(28).fill(Colors.ai).borderRadius(Tokens.radiusCapsule)
@@ -3810,76 +6370,178 @@ export struct Conversation {
           .backgroundColor(this.model.style==='beautiful' ? Colors.beautifulControl : Colors.control)
           .borderRadius(Tokens.inset).id('chat.context.quote')
       },(ref:Record<string,Object>, index:number) => Wire.text(ref,'msg',Wire.text(ref,'item_id'))+':'+String(index))
-      if (this.model.otherContextTitle()) Row({ space: Tokens.gap }) {
-        Text(this.model.otherContextTitle())
+      ForEach(this.model.draftMentionContexts(), (ref: Record<string, Object>, index: number) => {
+        Row({ space: Tokens.gap }) {
+          SymbolGlyph(Wire.text(ref, 'kind') === 'workspace' ? Symbols.apps : Symbols.agents)
+            .fontSize(Tokens.cappedFontVp('caption', this.environment.fontScale, this.environment.isCompactSlab))
+            .fontColor([Wire.text(ref, 'kind') === 'workspace' ? Colors.ai : Colors.teal])
+          Text(Wire.text(ref, 'title'))
+            .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
+            .fontColor(Colors.ink)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .layoutWeight(1)
+          Button({ type: ButtonType.Circle }) {
+            SymbolGlyph(IconActions.symbol('remove')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('remove', false)])
+          }
+          .attributeModifier(ButtonStyles.icon)
+          .accessibilityText(tr('remove'))
+          .bindTips(tr('remove'))
+          .enabled(!this.sending)
+          .onClick(() => this.model.removeMentionContext(ref))
+        }
+        .width('100%')
+        .padding({ left: Tokens.inset, right: Tokens.fine, top: 3, bottom: 3 })
+        .backgroundColor(this.model.style === 'beautiful' ? Colors.beautifulControl : Colors.control)
+        .borderRadius(Tokens.inset)
+        .id('chat.context.mention.' + String(index))
+      }, (ref: Record<string, Object>, index: number) => Wire.text(ref, 'kind') + ':' + Wire.text(ref, 'title') + ':' + Wire.text(ref, 'cwd') + ':' + String(index))
+      if (this.model.nonMentionOtherContextTitle()) Row({ space: Tokens.gap }) {
+        Text(this.model.nonMentionOtherContextTitle())
           .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
           .minFontScale(Tokens.typeMinScale('secondary'))
           .maxFontScale(Tokens.typeMaxScale('secondary'))
           .fontColor(Colors.ink).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
-        Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('remove')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('remove', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('remove')).bindTips(tr('remove')).enabled(!this.sending).onClick(() => this.model.removeOtherContexts())
+        Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('remove')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('remove', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('remove')).bindTips(tr('remove')).enabled(!this.sending).onClick(() => this.model.removeNonMentionOtherContexts())
       }.width('100%')
+      if (this.mentionMenu.open && this.composerAvailable() && !this.draftEditorOpen) {
+        MentionMenuOverlay({
+          state: this.mentionMenu,
+          onPick: (row: MentionRowItem) => { void this.pickMentionRow(row); }
+        })
+      }
+      if (this.matchingSlashCommands().length > 0 && this.composerAvailable() && !this.draftEditorOpen && !this.mentionMenu.open) {
+        Column({ space: Tokens.spaceXs }) {
+          ForEach(this.matchingSlashCommands(), (cmd: SlashCommandChoice) => {
+            Button({ type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL }) {
+              Row({ space: Tokens.gap }) {
+                Text(cmd.name)
+                  .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+                  .minFontScale(Tokens.typeMinScale('caption'))
+                  .maxFontScale(Tokens.typeMaxScale('caption'))
+                  .fontWeight(FontWeight.Bold)
+                  .fontColor(Colors.link)
+                Text(tr(cmd.detailKey))
+                  .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+                  .minFontScale(Tokens.typeMinScale('caption'))
+                  .maxFontScale(Tokens.typeMaxScale('caption'))
+                  .fontColor(Colors.secondary)
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  .layoutWeight(1)
+              }
+              .width('100%')
+              .padding({ left: Tokens.inset, right: Tokens.inset, top: Tokens.spaceXs, bottom: Tokens.spaceXs })
+            }
+            .padding(0)
+            .backgroundColor(Colors.sheetCard)
+            .borderRadius(Tokens.radiusControl)
+            .constraintSize({ minHeight: Tokens.touch })
+            .width('100%')
+            .onClick(() => this.executeSlashCommand(cmd))
+            .id('chat.slash.' + cmd.name.slice(1))
+          }, (cmd: SlashCommandChoice) => cmd.name)
+        }
+        .width('100%')
+        .padding({ left: Tokens.gap, right: Tokens.gap })
+        .id('chat.slash.overlay')
+      }
+      if (this.droppedRefChips.length > 0) {
+        Scroll() {
+          Row({ space: Tokens.spaceXs }) {
+            ForEach(this.droppedRefChips, (chip: CrossPaneDropPayload, index: number) => {
+              Row({ space: Tokens.spaceXs }) {
+                SymbolGlyph(this.dropChipSymbol(chip))
+                  .fontSize('12vp')
+                  .fontColor([Colors.link])
+                Text(formatCrossPaneDropChipLabel(chip))
+                  .fontSize(Tokens.typeSize('label', this.environment.isCompactSlab))
+                  .minFontScale(Tokens.typeMinScale('label'))
+                  .maxFontScale(Tokens.typeMaxScale('label'))
+                  .fontFamily(chip.kind === 'code_file' ? 'monospace' : 'sans-serif')
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(Colors.ink)
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  .constraintSize({ maxWidth: 190 })
+                Button({ type: ButtonType.Circle }) {
+                  SymbolGlyph($r('sys.symbol.xmark')).fontSize('10vp').fontColor([Colors.secondary])
+                }
+                .width(20)
+                .height(20)
+                .padding(0)
+                .responseRegion(ButtonStyles.touchRegion(20))
+                .backgroundColor(Color.Transparent)
+                .accessibilityText(tr('dnd_chip_remove'))
+                .onClick(() => this.removeDroppedRefChip(chip))
+                .id('chat.composer.drop_chip.remove.' + String(index))
+              }
+              .padding({ left: Tokens.spaceS, right: Tokens.spaceXs, top: Tokens.spaceXs, bottom: Tokens.spaceXs })
+              .backgroundColor(Colors.needsWash)
+              .borderRadius(Tokens.radiusCapsule)
+              .border({
+                width: PhoneStyle.surfaceEdgeWidth(0.5),
+                color: Colors.hairlineGlass,
+                radius: Tokens.radiusCapsule
+              })
+              .alignItems(VerticalAlign.Center)
+              .id('chat.composer.drop_chip.' + String(index))
+            }, (chip: CrossPaneDropPayload) => this.dropChipKey(chip))
+          }
+          .padding({ left: Tokens.spaceXs, right: Tokens.spaceXs, bottom: Tokens.spaceXs })
+        }
+        .scrollable(ScrollDirection.Horizontal)
+        .scrollBar(BarState.Off)
+        .width('100%')
+        .id('chat.composer.drop_chips')
+      }
+      if (this.dropHighlighted) {
+        Row({ space: Tokens.spaceXs }) {
+          SymbolGlyph(Symbols.plus).fontSize('13vp').fontColor([Colors.link])
+          Text(tr('dnd_drop_hint_composer'))
+            .fontSize(Tokens.typeSize('label', this.environment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('label'))
+            .maxFontScale(Tokens.typeMaxScale('label'))
+            .fontWeight(FontWeight.Medium)
+            .fontColor(Colors.link)
+            .maxLines(1)
+        }
+        .width('100%')
+        .padding({ left: Tokens.spaceS, right: Tokens.spaceS, bottom: Tokens.spaceXs })
+        .alignItems(VerticalAlign.Center)
+        .id('chat.composer.drop_hint')
+      }
       GridRow({ columns: this.composerColumns(), gutter: { x: 0, y: 0 } }) {
         GridCol({ span: this.expandedComposer() ? this.composerColumns() : this.composerColumns() - this.leftColumns() - this.sendColumns(), order: this.expandedComposer() ? 0 : 1 }) {
           Row({ space: Tokens.spaceXs }) {
             if (!this.expandedComposer() && this.composerAvailable()) {
-              ComposerTalkModeButton({
-                modeOn: this.talkMode,
+              ConversationTalkModeControl({
+                coordinator: this.voiceHost,
                 ink: this.toolInk(),
-                target: this.composerActionSize(),
-                symbolSize: this.restingSize.microphone,
-                active: this.active && !this.draftEditorOpen && !this.sending && !this.model.draftLoading,
-                onToggle: () => {
-                  const next = !this.talkMode;
-                  this.talkMode = next;
-                  if (next) {
-                    this.clearFocusTimer();
-                    this.inlineField.stopEditing();
-                  } else {
-                    this.talkOverlayVisible = false;
-                    this.requestFocusSafely('chat.input', 60);
-                  }
-                }
+                actionSize: this.composerActionSize(),
+                microphoneSize: this.restingSize.microphone,
+                controlsActive: this.active && !this.draftEditorOpen && !this.sending && !this.model.draftLoading,
+                onStopEditing: () => {
+                  this.clearFocusTimer();
+                  this.inlineField.stopEditing();
+                },
+                onRequestInputFocus: () => this.requestFocusSafely('chat.input', 60)
               })
             }
-            if (this.talkMode && !this.expandedComposer() && this.composerAvailable()) {
-              ComposerTalkCapsuleButton({
-                owner: this.dictationOwner(),
-                draft: this.model.draft,
-                queued: this.model.agentQueuesMessages(),
-                active: this.active && !this.draftEditorOpen && !this.sending && !this.model.draftLoading,
-                demo: this.model.demo,
-                language: this.model.language,
-                minHeight: this.composerActionSize(),
-                chooseLanguage: () => this.model.dictationLocaleForChat(),
-                onStateChange: (visible: boolean, phase: TalkCapsulePhase, zone: TalkReleaseZone, heard: string, transcribing: boolean, pulseStep: number) => {
-                  this.talkOverlayVisible = visible;
-                  this.talkOverlayPhase = phase;
-                  this.talkOverlayZone = zone;
-                  this.talkOverlayHeard = heard;
-                  this.talkOverlayTranscribing = transcribing;
-                  this.talkOverlayPulse = pulseStep;
-                },
-                onSendText: (text: string, owner: string) => {
-                  if (owner !== this.dictationOwner() || !this.sendCurrent() || !this.composerAvailable()) return;
-                  this.talkMode = false;
-                  this.model.updateDraft(text);
-                  void this.sendDraft();
-                },
-                onEditText: (text: string, owner: string) => {
-                  if (owner !== this.dictationOwner() || !this.sendCurrent() || !this.composerAvailable()) return;
-                  this.talkMode = false;
-                  this.model.updateDraft(text);
-                  this.requestFocusSafely('chat.input', 60);
-                },
-                onAbandonText: (text: string, owner: string) => {
-                  if (!this.mounted || owner !== this.dictationOwner() || !this.admission() || !this.composerAvailable()) return;
-                  this.talkMode = false;
-                  this.model.updateDraft(text);
-                },
-                onSwitchKeyboard: () => {
-                  this.talkMode = false;
-                  this.requestFocusSafely('chat.input', 60);
-                }
+            if (this.voiceHost.talkMode && !this.expandedComposer() && this.composerAvailable()) {
+              ConversationTalkCapsuleStrip({
+                model: this.model,
+                coordinator: this.voiceHost,
+                actionSize: this.composerActionSize(),
+                controlsActive: this.active && !this.draftEditorOpen && !this.sending && !this.model.draftLoading,
+                canSendCurrent: (): boolean => this.sendCurrent(),
+                canAdmission: (): boolean => this.admission(),
+                isMounted: (): boolean => this.mounted,
+                isComposerAvailable: (): boolean => this.composerAvailable(),
+                onSendDraft: (): void => { void this.sendDraft(); },
+                onRequestInputFocus: (): void => this.requestFocusSafely('chat.input', 60)
               })
                 .layoutWeight(1)
             } else {
@@ -3897,14 +6559,16 @@ export struct Conversation {
                 .letterSpacing(this.expandedComposer() ? String(this.draftTracking) + 'vp' : 0).wordBreak(WordBreak.BREAK_WORD)
                 .padding(this.expandedComposer() ? 0 : { left: Tokens.gap, right: Tokens.gap, top: Tokens.inset, bottom: Tokens.inset })
                 .height(this.expandedComposer() ? this.expandedFieldHeight() : this.composerActionSize())
-                .enabled(!this.sending && !this.model.draftLoading).onFocus(() => { this.fieldFocused = true; this.talkMode = false; })
-                .onBlur(() => { this.fieldFocused=false;this.composingReturn=false;this.returnKeyMode='';this.modifierRevision++;this.allowLineBreak=false;this.inputRevision++; })
+                .enabled(!this.sending && !this.model.draftLoading && !this.voiceHost.fieldHoldActive)
+                .hitTestBehavior(this.voiceHost.fieldHoldActive ? HitTestMode.None : HitTestMode.Default)
+                .onFocus(() => { this.focusInlineEditor(); this.setComposerTextInputFocus(false, true); this.voiceHost.talkMode = false; })
+                .onBlur(() => { this.setComposerTextInputFocus(false, false); this.releaseInlineLayout(); this.fieldFocused=false;this.composingReturn=false;this.returnKeyMode='';this.modifierRevision++;this.allowLineBreak=false;this.inputRevision++; })
                 .enterKeyType(this.look.returnSends ? EnterKeyType.Send : EnterKeyType.NEW_LINE).enablePreviewText(true)
                 .onKeyPreIme((event:KeyEvent) => this.observeReturnModifiers(event))
                 .onWillChange((change:EditableTextChangeValue) => { this.observeComposition(change.previewText); return true; })
                 .onPaste(() => this.allowNextLineBreak())
                 .onSubmit((key:EnterKeyType,event?:SubmitEvent) => this.submittedInline(key,event))
-                .onTextSelectionChange((start:number,end:number) => { if (!this.draftEditorOpen) this.rememberSelection(start,end); })
+                .onTextSelectionChange((start:number,end:number) => { if (!this.draftEditorOpen) { this.rememberSelection(start,end); if (this.fieldFocused && start === end) this.mentionMenu.onDraftChange(this.model, this.model.draft, end); } })
                 .onChange((value:string,preview?:PreviewText) => this.inputChanged(value,preview)).id('chat.input')
               // The native editor keeps its accessible hint and reading size. Its visible prompt uses the shell's single line.
               if (!this.model.draft) {
@@ -3926,12 +6590,42 @@ export struct Conversation {
             {height:this.pageSheetHeight(),showClose:false,dragBar:false,backgroundColor:Colors.surface,keyboardAvoidMode:SheetKeyboardAvoidMode.RESIZE_ONLY,
               onAppear:() => { this.measurePageSheet(); this.focusDraftPage(); },onWillDismiss:(action:DismissSheetAction) => { this.finishPageInput(); action.dismiss(); },
               onDisappear:() => this.draftPageGone()})
+            .parallelGesture(
+              LongPressGesture({ repeat: false, duration: 320 })
+                .onAction(() => {
+                  this.voiceHost.handleFieldLongPress(
+                    this.expandedComposer(),
+                    this.composerAvailable(),
+                    this.model.draft,
+                    (): void => {
+                      this.clearFocusTimer();
+                      this.inlineField.stopEditing();
+                    },
+                    (): ComposerFieldHoldCallbacks => this.fieldHoldCallbacks()
+                  );
+                })
+            )
+            .onTouch((event: TouchEvent) => {
+              this.voiceHost.handleFieldTouch(event, (): ComposerFieldHoldCallbacks => this.fieldHoldCallbacks());
+            })
+            }
+            if (!this.expandedComposer() && !this.voiceHost.talkMode && this.composerAvailable() && this.voiceHost.canStartVoiceInChat(this.model)) {
+              ConversationVoiceStartButton({
+                model: this.model,
+                ink: this.toolInk(),
+                actionSize: this.composerActionSize(),
+                controlsActive: this.active && !this.draftEditorOpen && !this.sending,
+                onStopEditing: () => {
+                  this.clearFocusTimer();
+                  this.inlineField.stopEditing();
+                }
+              })
             }
           }.width('100%').alignItems(VerticalAlign.Center)
         }.id(this.editorAnchorId)
           .onAreaChange((_old: Area, area: Area) => { this.editorLeft = Number(area.globalPosition.x); this.editorTop = Number(area.globalPosition.y); this.editorWidth = Number(area.width); this.editorHeight = Number(area.height); })
           .bindPopup(this.chooser.shown && this.chooser.session?.preserveInput === true, this.chooserPopupOptions())
-        if (!this.model.demo || this.showContextMenu || this.expandedComposer() && this.inlineKeyboardAction()) GridCol({ span: this.verticalActions() ? this.composerColumns() : this.leftColumns(), order: this.expandedComposer() ? this.verticalActions() ? 2 : 1 : 0 }) {
+        GridCol({ span: this.verticalActions() ? this.composerColumns() : this.leftColumns(), order: this.expandedComposer() ? this.verticalActions() ? 2 : 1 : 0 }) {
           Row({ space: this.expandedComposer() ? Tokens.fine : Tokens.gap }) {
             if (!this.model.demo) Button({ type: ButtonType.Circle }) { SymbolGlyph(Symbols.plus).fontSize(String(this.restingSize.plus) + 'vp').fontWeight(FontWeight.Regular).fontColor([this.toolInk()]) }
               .attributeModifier(ButtonStyles.quiet).width(this.composerActionSize()).height(this.composerActionSize()).padding(0)
@@ -3941,37 +6635,51 @@ export struct Conversation {
               .bindMenu(this.nativeChooser('attachments'), this.attachmentNativeMenu, this.attachmentMenuOptions())
               .parallelGesture(LongPressGesture().onAction(() => { if (this.showContextMenu) this.requestComposerActions(false); }))
               .bindContextMenu(this.nativeChooser('actions'), this.attachmentNativeMenu, this.actionContextMenuOptions())
-            if (this.showContextMenu && this.model.demo) Button({ type: ButtonType.Circle }) {
+            else if (this.showContextMenu && this.model.demo) Button({ type: ButtonType.Circle }) {
               SymbolGlyph(Symbols.plus).fontSize(String(this.restingSize.plus) + 'vp').fontWeight(FontWeight.Regular).fontColor([this.toolInk()])
             }
-              .attributeModifier(ButtonStyles.quiet).width(this.composerActionSize()).height(this.composerActionSize()).padding(0).accessibilityText(tr('more')).onClick((event: ClickEvent) => { Haptics.tap(); this.openComposerActions(event); })
+              .attributeModifier(ButtonStyles.quiet).width(this.composerActionSize()).height(this.composerActionSize()).padding(0)
+              .responseRegion(ButtonStyles.touchRegion(this.composerActionSize()))
+              .accessibilityText(tr('attach'))
+              .enabled(!this.sending && !this.attachments.busy && !this.model.draftLoading)
+              .onClick((event: ClickEvent) => { Haptics.tap(); this.openAttachmentChooser(event); }).id('chat.attach')
+              .bindMenu(this.nativeChooser('attachments'), this.attachmentNativeMenu, this.attachmentMenuOptions())
               .parallelGesture(LongPressGesture().onAction(() => this.requestComposerActions(false)))
-              .bindContextMenu(this.nativeChooser('actions'), this.attachmentNativeMenu, this.actionContextMenuOptions()).id('chat.more')
+              .bindContextMenu(this.nativeChooser('actions'), this.attachmentNativeMenu, this.actionContextMenuOptions())
+            else Button({ type: ButtonType.Circle }) {
+              SymbolGlyph(Symbols.plus).fontSize(String(this.restingSize.plus) + 'vp').fontWeight(FontWeight.Regular).fontColor([this.toolInk()])
+            }
+              .attributeModifier(ButtonStyles.quiet).width(this.composerActionSize()).height(this.composerActionSize()).padding(0)
+              .responseRegion(ButtonStyles.touchRegion(this.composerActionSize()))
+              .accessibilityText(tr('attach'))
+              .enabled(!this.sending && !this.attachments.busy && !this.model.draftLoading)
+              .onClick((event: ClickEvent) => { Haptics.tap(); this.openAttachmentChooser(event); }).id('chat.attach')
+              .bindMenu(this.nativeChooser('attachments'), this.attachmentNativeMenu, this.attachmentMenuOptions())
             if (this.expandedComposer() && this.inlineKeyboardAction()) this.hideKeyboard(false)
           }.width('100%').padding({left:this.expandedComposer() ? Tokens.fine : 0}).constraintSize({ minHeight: this.composerActionSize() }).alignItems(VerticalAlign.Center)
         }
         if (this.expandedComposer() && !this.verticalActions()) GridCol({ span: this.composerColumns() - this.leftColumns() - this.sendColumns(), order: 3 }) {
           Row() {
-            SessionComposerModeChip({model:this.model,active:this.active && !this.draftEditorOpen,onMenu:(open:boolean) => this.modeMenuOpen=open}).layoutWeight(1)
+            SessionComposerModeChip({model:this.model,active:this.active && !this.draftEditorOpen,openMenuRequest:this.modeMenuRequest,onMenu:(open:boolean) => this.modeMenuOpen=open}).layoutWeight(1)
           }.width('100%').constraintSize({ minHeight: this.composerActionSize() })
         }
-        if (!(this.talkMode && !this.expandedComposer() && this.composerAvailable()) || this.hasComposerAction() || this.verticalActions()) GridCol({ span: this.verticalActions() ? this.composerColumns() : this.sendColumns(), order: this.expandedComposer() ? this.verticalActions() ? 1 : 4 : 2 }) {
+        if (!(this.voiceHost.talkMode && !this.expandedComposer() && this.composerAvailable()) || this.hasComposerAction() || this.verticalActions()) GridCol({ span: this.verticalActions() ? this.composerColumns() : this.sendColumns(), order: this.expandedComposer() ? this.verticalActions() ? 1 : 4 : 2 }) {
           Row({space:this.expandedComposer() ? Tokens.fine : 0}) {
-          if (this.verticalActions()) SessionComposerModeChip({model:this.model,active:this.active && !this.draftEditorOpen,onMenu:(open:boolean) => this.modeMenuOpen=open}).layoutWeight(1)
-          if (!this.talkMode || this.expandedComposer() || !this.composerAvailable()) {
-            PhoneDictationControl({owner: this.dictationOwner(),ink:this.toolInk(), target:this.composerActionSize(),
-              resting:this.composerAvailable(), symbolSize:this.restingSize.microphone,
-              active: this.active && !this.draftEditorOpen && !this.sending && !this.model.draftLoading, language: this.model.language,
-              chooseLanguage: () => this.model.dictationLocaleForChat(), onListeningIn: (locale: string) => this.model.rememberDictationLocale(locale),
-              allowed: (owner: string) => owner === this.dictationOwner() && this.sendCurrent() && this.composerAvailable(),
-              keyboard: () => this.requestFocusSafely('chat.input'),
-              insert: (text: string, owner: string): boolean => {
-                if (owner !== this.dictationOwner() || !this.sendCurrent() || !this.composerAvailable() || this.model.draftLoading || this.sending) return false;
-                const draft = this.model.draft, separator = /[a-zA-Z0-9]$/.test(draft) ? ' ' : '';
-                if (draft.length + separator.length + text.length > Tokens.maxMessage) return false;
-                this.model.updateDraft(draft + separator + text);
-                return true;
-              }})
+          if (this.verticalActions()) SessionComposerModeChip({model:this.model,active:this.active && !this.draftEditorOpen,openMenuRequest:this.modeMenuRequest,onMenu:(open:boolean) => this.modeMenuOpen=open}).layoutWeight(1)
+          if (!this.voiceHost.talkMode || this.expandedComposer() || !this.composerAvailable()) {
+            ConversationDictationButton({
+              model: this.model,
+              coordinator: this.voiceHost,
+              ink: this.toolInk(),
+              actionSize: this.composerActionSize(),
+              microphoneSize: this.restingSize.microphone,
+              resting: this.composerAvailable(),
+              controlsActive: this.active && !this.draftEditorOpen && !this.sending && !this.model.draftLoading,
+              sending: this.sending,
+              canSendCurrent: (): boolean => this.sendCurrent(),
+              isComposerAvailable: (): boolean => this.composerAvailable(),
+              onRequestInputFocus: (): void => this.requestFocusSafely('chat.input')
+            })
           }
           if (this.hasComposerAction()) Button({ type: ButtonType.Circle }) {
             this.composerRound(this.expandedComposer() ? this.composerActionSize() : 44, this.expandedComposer())
@@ -3989,15 +6697,17 @@ export struct Conversation {
             })
             .onClick(() => {
               if (!this.sendCurrent()) return;
-              if (this.primaryStop()) { Haptics.attention(); this.model.stop(() => this.sendCurrent()); }
-              else { Haptics.tap(); this.sendDraft(); }
+              if (this.primaryStop()) { Haptics.warning(); this.model.stop(() => this.sendCurrent()); }
+              else { Haptics.impactMedium(); this.sendDraft(); }
             }).id('chat.send')
           }.width('100%').height(this.composerActionSize()).alignItems(VerticalAlign.Center).justifyContent(FlexAlign.End)
             .padding({ right: this.expandedComposer() ? Tokens.fine : 0 })
         }
       }.width('100%').onAreaChange((_old: Area, area: Area) => { const width = Number(area.width); if (Number.isFinite(width) && width > 0) this.composerWidth = width; })
     }.padding(this.composerPadding()).backgroundColor(this.dropHighlighted ? Colors.selection : this.composerSurface())
-      .backgroundBlurStyle(Colors.styleID === 'glass' && !this.legacyInterface && this.model.style !== 'beautiful' ? BlurStyle.COMPONENT_THICK : BlurStyle.NONE)
+      .backgroundBlurStyle(PhoneStyle.usesBlurMaterial(this.model.style === 'beautiful' ? 'beautiful' : Colors.styleID) && !this.legacyInterface ? BlurStyle.COMPONENT_THICK : BlurStyle.NONE)
+      .background(this.composerDualShadowUnderlay)
+      .overlay(this.composerSpecularTopRim(), { align: Alignment.Top })
       .border({width:this.dropHighlighted ? 1.5 : this.restingComposer() ? String(this.restingStrokePx()) + 'px' : this.composerStroke,
         color:this.dropHighlighted ? Colors.link : this.composerRim(),radius:25}).borderRadius(25).width('100%').id('chat.composer')
       .allowDrop([
@@ -4006,13 +6716,11 @@ export struct Conversation {
         uniformTypeDescriptor.UniformDataType.IMAGE,
         uniformTypeDescriptor.UniformDataType.FILE_URI
       ])
-      .onDragEnter(() => { if (this.canAcceptDrop()) this.dropHighlighted = true; })
+      .onDragEnter(() => { if (this.canAcceptDrop()) { this.dropHighlighted = true; Haptics.tick(); } })
       .onDragLeave(() => { this.dropHighlighted = false; })
       .onDrop((event: DragEvent) => { this.handleComposerDrop(event); })
       .animation(Motion.layout(this.environment.reduceMotion))
-      .shadow(this.model.style==='beautiful'
-        ? {radius:8,color:Colors.floatingShadow,offsetY:5}
-        : PhoneStyle.floatingElevation(this.environment.dark))
+      .shadow(PhoneStyle.floatingElevation(this.environment.dark))
   }
 
   @Builder taskDock(horizontalInset: number = 0) {
@@ -4026,10 +6734,10 @@ export struct Conversation {
     Column({ space: Tokens.gap }) {
       if (this.model.selected.kind === 'session') {
         AgentPendingCards({ model: this.model, room: this.agentCardsRoom(), keyboard: this.environment.keyboardHeightPx > 0,
-          onCountHeight:(height:number) => { if (Math.abs(height-this.agentCountHeight)>.5) this.agentCountHeight=height; }, admission: () => this.sendCurrent(), onLink: (address: string) => this.onLink(address) })
+          onCountHeight:(height:number) => { if (Math.abs(height-this.agentCountHeight)>.5) this.agentCountHeight=height; }, admission: () => this.sendCurrent(), onLink: (address: string) => this.onLink(address), onViewTerminal: () => this.onOpenTerminal() })
           .padding({ left: 12, right: 12 })
-        if (this.viewingHistory) Column() { this.branchReadOnlyComposer() }.width('100%').padding(this.controlsPadding())
-        else if (this.composerAvailable()) Column() { this.composer() }.width('100%').padding(this.controlsPadding())
+        if (this.viewingHistory) Column() { this.branchReadOnlyComposer() }.width('100%').padding(this.controlsPadding()).animation(Motion.keyboard(this.environment))
+        else if (this.composerAvailable()) Column() { this.composer() }.width('100%').padding(this.controlsPadding()).animation(Motion.keyboard(this.environment))
           .onAreaChange((_old: Area, area: Area) => {
             const h = Number(area.height);
             if (Number.isFinite(h) && Math.abs(h - this.agentComposerHeight) > 0.5) this.agentComposerHeight = h;
@@ -4051,33 +6759,89 @@ export struct Conversation {
       })
   }
   @Builder interactionContent() {
-    if (this.model.decision) this.blockingContent()
+    if (this.model.decision && !this.viewingHistory) this.blockingContent()
     else Scroll(this.controlsScroller) {
       Column({ space: Tokens.gap }) {
       if (this.showContextMenu && (this.model.decision || !this.model.canCompose())) Button({ type: ButtonType.Circle }) { this.moreDotsGlyph(Colors.ink) }
         .attributeModifier(ButtonStyles.quiet).width(Tokens.touch).height(Tokens.touch).padding(0).accessibilityText(tr('more')).onClick(() => { Haptics.tap(); this.openFallbackActions(); })
         .bindMenu(this.actionsVisible, this.actionsMenu, this.actionMenuOptions(this.actionsRequest)).id('chat.more.fallback')
-      this.taskDock()
+      if (!this.viewingHistory) this.taskDock()
       Column({ space: Tokens.gap }) {
+        if (!this.viewingHistory && this.desktopWait) this.desktopWaitContent()
+        if (!this.viewingHistory && (this.unifiedContextUsage !== null || (this.model.canCompose() && this.sessionIdentity.agent))) this.composerIdentity()
         if (this.viewingHistory) {
           this.branchReadOnlyComposer()
-        } else if (this.model.canCompose()) {
+        } else if (this.model.canCompose() && !this.model.decision) {
           if (this.attachments.busy && !this.sending && (this.attachments.errorKey === 'chat_attachment_storage_unavailable' || this.model.error === 'cache_unavailable')) Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('retry')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('retry', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('retry')).bindTips(tr('retry')).onClick(() => { this.attachmentKey = ''; this.syncAttachments(); })
           this.suggestionChipsBar()
+          if (!this.model.demo && (this.model.offlineQueueItems.length > 0 || !this.model.connected)) {
+            OfflineQueueBanner({
+              items: this.model.offlineQueueItems,
+              connected: this.model.connected,
+              canSendOnline: this.model.canSendOfflineQueuedNow() && !this.sending,
+              optIn: this.model.offlineQueueOptIn,
+              canStageDraft: this.canOfflineStageTextDraft(),
+              busy: this.model.offlineQueueBusy || this.sending,
+              onToggleOptIn: (enabled: boolean) => { void this.model.setOfflineQueueOptIn(enabled); },
+              onStageDraft: () => { void this.model.queueOfflineMessage(this.model.draft, false); },
+              onEditItem: (id: string) => { void this.model.editOfflineQueueItem(id); },
+              onRemoveItem: (id: string) => { void this.model.removeOfflineQueueItem(id); },
+              onSendNow: (id: string) => { void this.model.sendOfflineQueueItemNow(id); },
+              onToggleAutoSend: (id: string, enabled: boolean) => { void this.model.toggleOfflineItemAutoSend(id, enabled); }
+            })
+          }
           this.composer()
-        } else if (!this.model.canSend()) {
-          if (this.model.canAttach()) Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('attach_live')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('attach_live', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('attach_live')).bindTips(tr('attach_live')).onClick(() => this.model.attach())
+        } else if (!this.model.canSend() && !this.model.decision) {
+          if (this.model.takeoverOffered()) Row({space:Tokens.gap}) {
+            if (this.model.takeoverCanResume()) Button(tr('agent_resume_session')).attributeModifier(ButtonStyles.secondary).enabled(!this.takingOver)
+              .onClick(() => { void this.takeOver(false); }).id('chat.takeover')
+            Button(tr('agent_continue_session')).attributeModifier(ButtonStyles.quiet).enabled(!this.takingOver)
+              .onClick(() => { void this.takeOver(true); }).id('chat.continue')
+          }.width('100%').justifyContent(FlexAlign.Center)
+          if (this.model.claudeTakeoverOffered()) Column({ space: Tokens.spaceXs }) {
+            Row({ space: Tokens.gap }) {
+              if (this.model.claudeTakeoverCanResume()) {
+                Button(tr('claude_takeover_action'))
+                  .attributeModifier(ButtonStyles.secondary)
+                  .constraintSize({ minHeight: Tokens.controlBar })
+                  .enabled(!this.takingOver)
+                  .onClick(() => { void this.takeOverClaude(); })
+                  .id('chat.claude_takeover')
+              }
+              if (this.model.claudeTakeoverCanForkFallback()) {
+                Button(tr('claude_takeover_fork_action'))
+                  .attributeModifier(this.model.claudeTakeoverCanResume() ? ButtonStyles.quiet : ButtonStyles.secondary)
+                  .constraintSize({ minHeight: Tokens.controlBar })
+                  .enabled(!this.takingOver)
+                  .onClick(() => { void this.forkClaudeFallback(); })
+                  .id('chat.claude_takeover.fork')
+              }
+            }
+            .width('100%')
+            .justifyContent(FlexAlign.Center)
+            if (!this.model.claudeTakeoverCanResume() && this.model.claudeTakeoverCapability()) {
+              Text(tr(claudeTakeoverReasonMessageKey(this.model.claudeTakeoverCapability()!.reason)))
+                .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('caption'))
+                .maxFontScale(Tokens.typeMaxScale('caption'))
+                .fontColor(Colors.secondary)
+                .textAlign(TextAlign.Center)
+                .padding({ left: Tokens.page, right: Tokens.page })
+                .id('chat.claude_takeover.reason')
+            }
+          }.width('100%')
+          if (this.model.canAttach()) Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('attach_live')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('attach_live', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('attach_live')).bindTips(tr('attach_live')).onClick(() => this.model.attach(() => this.sendCurrent()))
           Text(this.model.agentInputNotice() ? this.agentNotice() : tr('read_only'))
-            .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
-            .minFontScale(Tokens.typeMinScale('secondary'))
-            .maxFontScale(Tokens.typeMaxScale('secondary'))
+            .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
             .padding(Tokens.page)
         }
       }.width('100%').onAreaChange((_before:Area,area:Area):void => {
         if (this.model.selected.kind!=='conversation') return;
         const h=Number(area.height);if (h>0 && Math.abs(h-this.assistantFooterHeight)>0.5) this.assistantFooterHeight=h;
       })
-      }.width('100%').constraintSize({ maxWidth: Tokens.readingMax }).padding(this.controlsPadding()).onAreaChange((_before: Area, area: Area): void => {
+      }.width('100%').constraintSize({ maxWidth: Tokens.readingMax }).padding(this.controlsPadding())
+        .animation(Motion.keyboard(this.environment))
+        .onAreaChange((_before: Area, area: Area): void => {
         const height = Number(area.height);
         if (Number.isFinite(height) && height > 0 && Math.abs(height - this.controlsHeight) > 1) {
           this.controlsHeight = height;
@@ -4088,29 +6852,184 @@ export struct Conversation {
       .onAreaChange(() => this.revealOverflowingActions())
   }
 
+  @Builder askSideSheetBuilder() {
+    AskOnSideSheetContent({
+      model: this.model,
+      targetRow: this.model.selected,
+      onCreated: (created: ResourceRow) => {
+        this.askSideOpen = false;
+        this.activeSideRow = created;
+        this.sideSheetOpen = !this.usesSideSplitPane;
+      },
+      onCancel: () => { this.askSideOpen = false; }
+    })
+  }
+
+  @Builder sideListSheetBuilder() {
+    SideSessionsSheet({
+      sides: this.sideSessionsState,
+      onPick: (entry: SideSessionRow) => {
+        this.pendingSideRow = entry.row;
+        this.sideListOpen = false;
+      },
+      onClose: () => { this.sideListOpen = false; }
+    })
+  }
+
+  @Builder sideSessionPageBuilder() {
+    if (this.activeSideRow) {
+      SideSessionPage({
+        parentModel: this.model,
+        parentRow: this.model.selected,
+        sideRow: this.activeSideRow!,
+        sides: this.sideSessionsState,
+        splitMode: this.usesSideSplitPane,
+        active: this.active && (this.sideSheetOpen || this.usesSideSplitPane),
+        onSelectSide: (entry: ResourceRow) => { this.activeSideRow = entry; },
+        onSentToParent: () => {
+          if (!this.usesSideSplitPane && this.environment.isCompactSlab) {
+            this.sideSheetOpen = false;
+          }
+        },
+        onClose: () => {
+          this.sideSheetOpen = false;
+          this.activeSideRow = undefined;
+        }
+      })
+    }
+  }
+
+  @Builder assistantModelPickerBuilder() {
+    AssistantModelSheet({
+      model: this.model,
+      conversationRow: this.model.selected,
+      startOnSwitch: this.assistantModelSwitchMode,
+      onClose: () => { this.assistantModelSheetOpen = false; }
+    })
+  }
+
+  @Builder importantTurnsSheetContent() { ImportantTurnsSheet({ turns: this.highlightTurns, pending: this.highlightsStore.pending, jumpingTurnId: this.highlightsStore.jumpingTurnId, onSelectTurn: (turn: HighlightTurnItem) => this.jumpToImportantTurn(turn), onRequestPreview: (turn: HighlightTurnItem) => { if (this.model.timelineHighlights === true && turn.loadPreview && turn.seq > 0) this.highlightsStore.requestPreviewFor(this.model, () => this.active, () => this.mounted, turn.id, turn.seq); }, onClose: () => { this.importantTurnsOpen = false; } }) }
+
   build() {
     Column() {
-      if (this.useNativeHover) {
-      FoldSplitContainer({ primary: (): void => this.readingContent(), secondary: (): void => this.interactionContent(),
-        expandedLayoutOptions: { verticalSplitRatio: this.ordinarySplitRatio() },
-        foldedLayoutOptions: { verticalSplitRatio: this.ordinarySplitRatio() },
-        hoverModeLayoutOptions: { showExtraRegion: false }, animationOptions: null,
-        onHoverStatusChange: (status: HoverModeStatus): void => {
-          hilog.info(0x0000, 'PersonaLayout', 'fold=%{public}d hover=%{public}s rotation=%{public}d window=%{public}d',
-            status.foldStatus, String(status.isHoverMode), status.appRotation, status.windowStatusType);
-        } }).onAreaChange((_old: Area, area: Area): void => { const height = Number(area.height); if (Number.isFinite(height) && height > 0 && Math.abs(height - this.foldContainerHeight) > 0.1) this.foldContainerHeight = height; })
-      } else {
-        Column() { this.readingContent() }.width('100%').layoutWeight(1).clip(true)
-        if (this.forwardState.isPicking(this.model)) PhoneChatPickBar({source:this.model,state:this.forwardState})
-        else if (this.model.decision) this.blockingContent()
-        else Column() { this.interactionContent() }.width('100%')
-          .height(Math.max(1, Math.min(this.controlsHeight, this.maxControlsHeight())))
-      }
+      Row() {
+        Column() {
+          if (this.active && (this.model.selected.kind === 'session' || !this.sideSessionsState.isEmpty)) {
+            SessionLinks({
+              model: this.model,
+              active: this.active,
+              sides: this.sideSessionsState,
+              onOpenSides: () => { this.sideListOpen = true; },
+              navigate: (row: ResourceRow) => { if (this.sendCurrent()) this.onRelated(row, this.relatedReadingPosition()); }
+            })
+          }
+          if (this.useNativeHover) {
+            FoldSplitContainer({ primary: (): void => this.readingContent(), secondary: (): void => this.interactionContent(),
+              expandedLayoutOptions: { verticalSplitRatio: this.ordinarySplitRatio() },
+              foldedLayoutOptions: { verticalSplitRatio: this.ordinarySplitRatio() },
+              hoverModeLayoutOptions: { showExtraRegion: false }, animationOptions: null,
+              onHoverStatusChange: (status: HoverModeStatus): void => {
+                hilog.info(0x0000, 'PersonaLayout', 'fold=%{public}d hover=%{public}s rotation=%{public}d window=%{public}d',
+                  status.foldStatus, String(status.isHoverMode), status.appRotation, status.windowStatusType);
+              } }).onAreaChange((_old: Area, area: Area): void => { const height = Number(area.height); if (Number.isFinite(height) && height > 0 && Math.abs(height - this.foldContainerHeight) > 0.1) this.foldContainerHeight = height; })
+          } else {
+            Column() { this.readingContent() }.width('100%').layoutWeight(1).clip(true)
+            if (this.forwardState.isPicking(this.model)) PhoneChatPickBar({source:this.model,state:this.forwardState})
+            else if (this.model.decision && !this.viewingHistory) this.blockingContent()
+            else Column() { this.interactionContent() }.width('100%')
+              .height(Math.max(1, Math.min(this.controlsHeight, this.maxControlsHeight())))
+          }
+        }.layoutWeight(1).height('100%')
+
+        if (this.usesSideSplitPane && this.activeSideRow) {
+          Column() {
+            this.sideSessionPageBuilder()
+          }
+          .width('44%')
+          .constraintSize({ minWidth: 320, maxWidth: 460 })
+          .height('100%')
+          .border({ width: { left: Tokens.divider }, color: Colors.divider })
+          .id('chat.side.split_pane')
+        }
+      }.width('100%').layoutWeight(1)
+
+      Column().width(0).height(0).bindSheet($$this.askSideOpen, this.askSideSheetBuilder(), {
+        height: SheetSize.MEDIUM,
+        detents: [SheetSize.MEDIUM, SheetSize.LARGE],
+        showClose: false,
+        dragBar: true,
+        backgroundColor: Colors.sheetBackground,
+        keyboardAvoidMode: SheetKeyboardAvoidMode.RESIZE_ONLY,
+        onDisappear: () => { this.askSideOpen = false; }
+      })
+      Column().width(0).height(0).bindSheet($$this.sideListOpen, this.sideListSheetBuilder(), {
+        height: SheetSize.MEDIUM,
+        detents: [SheetSize.MEDIUM, SheetSize.LARGE],
+        showClose: false,
+        dragBar: true,
+        backgroundColor: Colors.sheetBackground,
+        onDisappear: () => {
+          this.sideListOpen = false;
+          if (this.pendingSideRow) {
+            const picked = this.pendingSideRow;
+            this.pendingSideRow = undefined;
+            this.activeSideRow = picked;
+            this.sideSheetOpen = !this.usesSideSplitPane;
+          }
+        }
+      })
+      Column().width(0).height(0).bindSheet($$this.sideSheetOpen, this.sideSessionPageBuilder(), {
+        height: SheetSize.LARGE,
+        detents: ['60%', SheetSize.LARGE],
+        enableOutsideInteractive: true,
+        showClose: false,
+        dragBar: true,
+        backgroundColor: Colors.sheetBackground,
+        onDisappear: () => {
+          this.sideSheetOpen = false;
+          if (!this.usesSideSplitPane) this.activeSideRow = undefined;
+        }
+      })
+      Column().width(0).height(0).bindSheet($$this.assistantModelSheetOpen, this.assistantModelPickerBuilder(), {
+        height: SheetSize.LARGE,
+        detents: ['60%', SheetSize.LARGE],
+        showClose: false,
+        dragBar: true,
+        backgroundColor: Colors.sheetBackground,
+        onDisappear: () => { this.assistantModelSheetOpen = false; }
+      })
+      Column().width(0).height(0)
+        .bindSheet($$this.attachmentSheet, this.attachmentContent(), { title: { title: tr(this.contextKind === 'knowledge' ? 'knowledge' : this.contextKind === 'todo' ? 'todos' : this.contextKind === 'inbox' ? 'inbox' : 'attach') }, height: SheetSize.LARGE, showClose: true, onAppear: () => { this.attachmentLayoutReady = true; this.measureAttachment(); }, onDisappear: () => this.attachmentLayoutReady = false })
+      Column().width(0).height(0)
+        .bindSheet($$this.reanswerOpen, this.reanswerSheetContent(), {
+          title: { title: tr('delegate_change_answer') },
+          height: SheetSize.LARGE,
+          showClose: true,
+          onDisappear: () => {
+            this.reanswerTarget = undefined;
+            this.reanswerError = '';
+            this.reanswerBusy = false;
+          }
+        })
+      Column().width(0).height(0)
+        .bindSheet($$this.docScannerSheet, this.docScannerContent(), { title: { title: tr('vision_scan_document') }, height: SheetSize.LARGE, showClose: true, onDisappear: () => { this.docScannerSheet = false; } })
+      Column().width(0).height(0)
+        .bindSheet($$this.branchPickerOpen, this.branchHistorySheetContent(), { height: SheetSize.MEDIUM, showClose: false, dragBar: true, backgroundColor: Colors.sheetBackground, onDisappear: () => { this.branchPickerOpen = false; this.branchPickerGroup = undefined; } })
+      Column().width(0).height(0).bindSheet($$this.importantTurnsOpen, this.importantTurnsSheetContent(), { height: SheetSize.LARGE, detents: [SheetSize.MEDIUM, SheetSize.LARGE], preferType: this.availableWidth >= 600 ? SheetType.CENTER : SheetType.BOTTOM, dragBar: true, showClose: false, backgroundColor: Colors.sheetBackground, onDisappear: (): void => { this.importantTurnsOpen = false; } })
+      Column().width(0).height(0).bindSheet($$this.turnReviewOpen, this.turnReviewSheetContent(), {
+        height: SheetSize.LARGE,
+        preferType: this.availableWidth >= 600 ? SheetType.CENTER : SheetType.BOTTOM,
+        dragBar: true,
+        showClose: false,
+        backgroundColor: Colors.sheetBackground,
+        onDisappear: (): void => {
+          this.turnReviewOpen = false;
+          this.turnReviewTargetPath = '';
+        }
+      })
     }.width('100%').height('100%')
       .backgroundColor(this.legacyInterface || Colors.stylePage ? Colors.canvas : this.environment.dark ? Color.Black : Color.White)
       .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.BOTTOM])
-      .bindSheet($$this.attachmentSheet, this.attachmentContent(), { title: { title: tr(this.contextKind === 'knowledge' ? 'knowledge' : this.contextKind === 'todo' ? 'todos' : this.contextKind === 'inbox' ? 'inbox' : 'attach') }, height: SheetSize.LARGE, showClose: true, onAppear: () => { this.attachmentLayoutReady = true; this.measureAttachment(); }, onDisappear: () => this.attachmentLayoutReady = false })
-      .bindSheet($$this.docScannerSheet, this.docScannerContent(), { title: { title: tr('vision_scan_document') }, height: SheetSize.LARGE, showClose: true, onDisappear: () => { this.docScannerSheet = false; } })
       .onAreaChange((_before: Area, area: Area): void => {
       const height = Number(area.height);
       const width = Number(area.width);

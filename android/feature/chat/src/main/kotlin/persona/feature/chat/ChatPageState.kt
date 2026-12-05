@@ -211,8 +211,16 @@ internal fun rememberChatPageLinks(key: SessionKey, chrome: ChatChromeBindings, 
     val mentions = if (readOnly || !canSend) null
         else ComposerMentions(mentionFiles, session?.cwd.orEmpty(), sessionList, key, taskMentions, mentionFolders)
     // An assistant conversation's cards answer through its hub's store (docs/assistant/assistant-views.md); elsewhere they only draw.
-    val cardsHost = remember(tasks, key.sessionId, readOnly, canSend) {
-        tasks?.let { persona.core.domain.views.AssistantCardsHost(key.sessionId, it.cards, it.cardActions, interactive = !readOnly && canSend) }
+    val cardsHost = remember(tasks, key.sessionId, readOnly, canSend, chrome.onOpenMachineFile) {
+        tasks?.let {
+            persona.core.domain.views.AssistantCardsHost(
+                key.sessionId,
+                it.cards,
+                it.cardActions,
+                interactive = !readOnly && canSend,
+                openFile = chrome.onOpenMachineFile,
+            )
+        }
     }
     // A task's notice jumps to the call that started it through the task bar's navigation (ChatTasks).
     val callJumps = remember(key) { ChatCallJumps() }
@@ -272,7 +280,7 @@ internal class ChatPageContent(
     val contentPlans: Map<String, LinePlan?>,
 )
 
-/** ChatPage's assistant trays and the background-fold setting, with their three effects (moved as is). */
+/** ChatPage's assistant trays and the background-fold setting, with their two effects (moved as is). */
 @Composable
 internal fun rememberChatPageTrays(key: SessionKey, chrome: ChatChromeBindings, renderStyle: ChatRenderStyle,
     connection: ConnectionState?): ChatPageTrays {
@@ -280,21 +288,11 @@ internal fun rememberChatPageTrays(key: SessionKey, chrome: ChatChromeBindings, 
     val trayApprovingState = remember(key) { mutableStateOf(false) }
     val traySendingState = remember(key) { mutableStateOf(false) }
     val trayPlanState = remember(key) { mutableStateOf<persona.core.contracts.TaskPlan?>(null) }
-    val trayScheduleState = remember(key) { mutableStateOf<ScheduledTask?>(null) }
     val traySendIds = remember(chrome.inboxScope, chrome.inboxTrays) { mutableMapOf<AssistantInboxDraft, String>() }
     val trayDraftSource = remember(chrome.inboxTrays, chrome.inboxScope) {
         chrome.inboxScope?.let { chrome.inboxTrays?.drafts(it) } ?: kotlinx.coroutines.flow.flowOf(emptyList())
     }
     val inboxDraftsState = trayDraftSource.collectAsStateWithLifecycle(emptyList())
-    val traySchedulesState = remember(chrome.assistantManagement) { mutableStateOf(emptyList<persona.core.contracts.api.ScheduledTask>()) }
-    var traySchedules by traySchedulesState
-    LaunchedEffect(chrome.assistantManagement, connection, assistantTrays.expanded) {
-        if (renderStyle == ChatRenderStyle.Assistant && assistantTrays.expanded == AssistantTray.Running) {
-            try { traySchedules = chrome.assistantManagement?.tasks().orEmpty() }
-            catch (cancelled: CancellationException) { throw cancelled }
-            catch (_: Exception) { /* A failed read retains the last confirmed schedule list. */ }
-        }
-    }
     // #4314 "Fold background rounds" (#6595 widens it to the leader conversations): the hub's switch (until read, the
     // value last read this run, else on; on for a hub without it), the main conversation and the hub's leader ids.
     var foldSetting by remember(chrome.assistantManagement, key) { mutableStateOf(BackgroundFoldSetting.lastKnown(key.sessionId)) }
@@ -324,8 +322,8 @@ internal fun rememberChatPageTrays(key: SessionKey, chrome: ChatChromeBindings, 
             catch (_: Exception) { /* Live or cached drafts remain visible. */ }
         }
     }
-    return ChatPageTrays(assistantTrays, trayApprovingState, traySendingState, trayPlanState, trayScheduleState, traySendIds,
-        inboxDraftsState, traySchedulesState, foldsBackground, supervisingConversation)
+    return ChatPageTrays(assistantTrays, trayApprovingState, traySendingState, trayPlanState, traySendIds,
+        inboxDraftsState, foldsBackground, supervisingConversation)
 }
 
 /** What [rememberChatPageTrays] hands back to ChatPage: plain values, and the state objects ChatPage reads and writes. */
@@ -334,10 +332,8 @@ internal class ChatPageTrays(
     val trayApproving: MutableState<Boolean>,
     val traySending: MutableState<Boolean>,
     val trayPlan: MutableState<persona.core.contracts.TaskPlan?>,
-    val traySchedule: MutableState<ScheduledTask?>,
     val traySendIds: MutableMap<AssistantInboxDraft, String>,
     val inboxDrafts: State<List<AssistantInboxDraft>>,
-    val traySchedules: MutableState<List<persona.core.contracts.api.ScheduledTask>>,
     val foldsBackground: Boolean,
     val supervisingConversation: Boolean,
 )
@@ -357,8 +353,10 @@ internal fun rememberChatPageLines(key: SessionKey, renderStyle: ChatRenderStyle
     // Glass draws the hub's task records among the lines, as iOS does (#4339 C13), and folds a supervision round into one
     // line there rather than moving it to the background record; Brief and Board keep both behind the trays.
     val inlineRecords = PersonaTheme.style == AppStyle.Glass
-    val backgroundFolding = if (foldsBackground || ((inlineRecords || !supervisingConversation) && renderStyle.compactToolSummary))
-        persona.core.domain.tasks.BackgroundFolding(openWork, search.selected?.itemId ?: jumpItem, rounds = foldsBackground) else null
+    val resolvedJumpItem = jumpItem?.let(snapshot.canonicalItemIds::displayItemId)
+    // Every Persona conversation folds a routed internal card review (web #22683), whatever the background rounds switch says.
+    val backgroundFolding = if (renderStyle.compactToolSummary)
+        persona.core.domain.tasks.BackgroundFolding(openWork, search.selected?.itemId ?: resolvedJumpItem, rounds = foldsBackground) else null
     val assistantPresentation = remember(projection, snapshot.items, feed, renderStyle, backgroundFolding, inlineRecords, supervisingConversation) {
         if (renderStyle.compactToolSummary) {
             val presentation = persona.core.domain.tasks.AssistantConversation.project(projection.lines, snapshot.items, backgroundFolding,
@@ -377,10 +375,12 @@ internal fun rememberChatPageLines(key: SessionKey, renderStyle: ChatRenderStyle
     val modelChanges = PersonaTheme.style == AppStyle.Glass
     val childPlaces = remember(key) { persona.core.domain.lines.ChildSessionPlaces() }
     val places = remember(children) { childPlaces.places(children) }
-    val earliest = remember(snapshot.hasOlder, snapshot.items) { loadedEarliest(snapshot.items, snapshot.hasOlder) }
-    val baseLines = remember(assistantPresentation, search.selected, jumpItem, feed, tasks, taskPlans, taskTodos,
+    val earliest = remember(snapshot.hasOlder, snapshot.olderBoundaryKnown, snapshot.loading, snapshot.items) {
+        loadedEarliest(snapshot.items, snapshot.hasOlder, snapshot.olderBoundaryKnown, snapshot.loading)
+    }
+    val baseLines = remember(assistantPresentation, search.selected, resolvedJumpItem, feed, tasks, taskPlans, taskTodos,
         taskCardProjection, renderStyle, inlineRecords, nestedSubagents, viewedStrips, modelChanges, places, snapshot.hasOlder, earliest, openWork) {
-        searchVisibleLines(assistantPresentation.foreground, search.selected?.itemId ?: jumpItem)
+        searchVisibleLines(assistantPresentation.foreground, search.selected?.itemId ?: resolvedJumpItem)
             .let {
                 when {
                     tasks == null -> it
@@ -412,14 +412,36 @@ internal fun rememberChatPageLines(key: SessionKey, renderStyle: ChatRenderStyle
 }
 
 /**
+ * A timeline projection paired atomically with the snapshot window it was built from, so
+ * [rememberChatPageLines] never mixes an older projection's line IDs with a newer snapshot's items
+ * or pagination boundary while `Dispatchers.Default` computes the next projection.
+ */
+internal data class ProjectedTimeline(
+    val snapshot: persona.core.domain.lines.ChatSnapshot =
+        persona.core.domain.lines.ChatSnapshot(emptyList(), emptyList(), persona.core.domain.lines.TaskIndex()),
+    val items: List<Item>? = null,
+    val hasOlder: Boolean = false,
+    val olderBoundaryKnown: Boolean = false,
+    val loading: Boolean = true,
+)
+
+/**
  * When the oldest loaded transcript item happened while older pages remain unloaded (web `loadedFrom`,
  * `ModeChanges` `earliest`): holds back older feed items, task cards and mode changes until those pages load.
- * Returns [java.time.Instant.MAX] when [hasOlder] is true but no loaded item carries a timestamp yet, so older
- * history never floods an empty or untimed partial page.
+ * Also holds back timed history while the initial transcript page is still loading or its older-history
+ * boundary is unknown, and returns [java.time.Instant.MAX] when no loaded item carries a timestamp yet, so
+ * older feed items never flood an empty, loading, or untimed partial page.
  */
-internal fun loadedEarliest(items: List<Item>, hasOlder: Boolean): java.time.Instant? =
-    if (!hasOlder) null
-    else items.firstNotNullOfOrNull { item -> persona.core.contracts.parseTime(item.ts) } ?: java.time.Instant.MAX
+internal fun loadedEarliest(
+    items: List<Item>,
+    hasOlder: Boolean,
+    olderBoundaryKnown: Boolean = true,
+    loading: Boolean = false,
+): java.time.Instant? = when {
+    loading && items.isEmpty() -> java.time.Instant.MAX
+    !hasOlder && olderBoundaryKnown -> null
+    else -> items.firstNotNullOfOrNull { item -> persona.core.contracts.parseTime(item.ts) } ?: java.time.Instant.MAX
+}
 
 /** What [rememberChatPageLines] hands back to ChatPage: plain values, and the state objects ChatPage reads and writes. */
 internal class ChatPageLines(
@@ -667,20 +689,37 @@ internal fun rememberChatPageSession(key: SessionKey, chrome: ChatChromeBindings
         (AgentModelPanel.LAUNCHER_SWITCH in features || AgentModelPanel.ENGINE_SWITCH in features)
     val exact = "sessions_lookup" in features
     val listed = remember(listedSessions, key) { listedSessions.firstOrNull { it.key == key && it.waiting == null } }
+    val needsSummaryDetail = !readOnly && row?.waiting != null
     val needsOptimisticReconcile = !readOnly && exact && optimisticUndelivered.isNotEmpty() && listed == null
     val refreshDetail: suspend () -> Unit = {
         val actions = chrome.actions
         if (actions != null && row != null && exact &&
-            (trackSwitch || renderStyle == ChatRenderStyle.Assistant && row.waiting != null || needsOptimisticReconcile)) {
+            (trackSwitch || needsSummaryDetail || needsOptimisticReconcile)) {
             details.read(row, actions, trackSwitch, sessions)
         }
     }
     val refreshLatest by rememberUpdatedState(refreshDetail)
-    val observeComplete = trackSwitch || (!readOnly && exact && (renderStyle == ChatRenderStyle.Assistant || optimisticUndelivered.isNotEmpty()))
+    val observeComplete = trackSwitch ||
+        (!readOnly && exact && (row?.waiting != null || renderStyle == ChatRenderStyle.Assistant || optimisticUndelivered.isNotEmpty()))
     LaunchedEffect(details, trackSwitch, exact, listed) {
-        if (trackSwitch && !exact && listed != null) details.pushed(listed, trackSwitch = true)
+        if (listed != null && (!exact || !trackSwitch)) details.pushed(listed, trackSwitch = trackSwitch && !exact)
     }
-    LaunchedEffect(details, row?.key, row?.waiting != null, row?.rev, exact, trackSwitch, keptReceipts) {
+    val lastReadProgress = remember(details) { arrayOfNulls<Pair<String?, String?>>(1) }
+    LaunchedEffect(
+        details, row?.key, row?.waiting != null, row?.rev, row?.status, row?.state, row?.queuedRelayed,
+        exact, trackSwitch, keptReceipts,
+    ) {
+        lastReadProgress[0] = row?.let { it.updatedAt to it.lastText }
+        try { refreshLatest() }
+        catch (cancelled: CancellationException) { throw cancelled }
+        catch (_: Exception) { /* Until a complete read arrives, keep what the chat last saw. */ }
+    }
+    LaunchedEffect(details, row?.updatedAt, row?.lastText) {
+        val progress = row?.takeIf { it.waiting != null }?.let { it.updatedAt to it.lastText } ?: return@LaunchedEffect
+        val previous = lastReadProgress[0]
+        lastReadProgress[0] = progress
+        if (previous == null || previous == progress) return@LaunchedEffect
+        if (details.completeRow?.queued.isNullOrEmpty() && lastSession?.queued.isNullOrEmpty()) return@LaunchedEffect
         try { refreshLatest() }
         catch (cancelled: CancellationException) { throw cancelled }
         catch (_: Exception) { /* Until a complete read arrives, keep what the chat last saw. */ }
@@ -973,10 +1012,11 @@ internal class ChatPageListKeys(
 @Composable
 internal fun rememberChatPageForkRewind(key: SessionKey, chrome: ChatChromeBindings, renderStyle: ChatRenderStyle,
     session: Session?, readOnly: Boolean, historyReadOnly: Boolean, managerOffline: Boolean, ownPage: Boolean,
-    canSend: Boolean, sending: Boolean, messages: List<OutboxMessage>, items: List<Item>, composer: ChatComposerState,
+    canSend: Boolean, localSending: Boolean, localQueued: Boolean, items: List<Item>, composer: ChatComposerState,
     flags: ChatPageFlags, notice: MutableState<String?>, res: android.content.res.Resources,
     scope: kotlinx.coroutines.CoroutineScope, sessions: SessionsRepository,
-    history: String? = null, viewingHistory: Boolean = false): ChatPageForkRewind {
+    history: String? = null, viewingHistory: Boolean = false,
+    canonicalItemIds: Map<String, String> = emptyMap()): ChatPageForkRewind {
     var forking by flags.forking
     var rewindBusy by flags.rewindBusy
     var shownNotice by notice
@@ -990,7 +1030,7 @@ internal fun rememberChatPageForkRewind(key: SessionKey, chrome: ChatChromeBindi
             forking = true
             scope.launch {
                 try {
-                    val id = forkService.fork(from, itemId)
+                    val id = forkService.fork(from, canonicalItemIds.canonicalItemId(itemId))
                     shownNotice = res.getString(R.string.chat_menu_forked)
                     try { sessions.refresh() } catch (e: CancellationException) { throw e } catch (_: Exception) { }
                     openFork(SessionKey(from.machineId, id))
@@ -1000,18 +1040,20 @@ internal fun rememberChatPageForkRewind(key: SessionKey, chrome: ChatChromeBindi
             }
         }
     } else null
-    val rewindBlock = Rewind.block(session, busy = sending || Rewind.outgoing(messages.map { it.state }) || rewindBusy)
     val isAssistant = renderStyle == ChatRenderStyle.Assistant || session?.assistant == true
+    val rewindBlock = Rewind.block(session, busy = localSending, assistant = isAssistant, localQueued = localQueued)
     val rewindMenu = if (actionsService != null && canSend && !readOnly && !viewingHistory) RewindMenu(
         block = rewindBlock?.let { res.getString(when (it) {
             Rewind.Block.ClaudeOnly -> R.string.chat_rewind_block_claude_only
             Rewind.Block.Unsupported -> R.string.chat_rewind_block_unsupported
             Rewind.Block.Offline -> R.string.chat_rewind_block_offline
+            Rewind.Block.Switching -> R.string.chat_rewind_block_switching
             Rewind.Block.NeedsYou -> R.string.chat_rewind_block_needs_you
             Rewind.Block.Working -> R.string.chat_rewind_block_working
+            Rewind.Block.Queued -> R.string.chat_rewind_block_queued
         }) },
         // "Code and conversation" only where the node says it puts files back too (#6294), or says nothing (a Claude terminal); never on Assistant (#18238).
-        code = Rewind.restoresCode(session),
+        code = !isAssistant && Rewind.restoresCode(session),
         assistant = isAssistant,
         run = { target, restore ->
             val on = session
@@ -1031,13 +1073,13 @@ internal fun rememberChatPageForkRewind(key: SessionKey, chrome: ChatChromeBindi
                         val done = actionsService.rewind(on, at, restore)
                         // Legacy terminal Claude puts the message back into the composer; modern edit-in-place / Assistant
                         // rewinds keep any unsent composer draft untouched and fold rewound turns into history (#18238).
-                        if (done.inputCleared && !on.assistant && on.capabilities?.editInPlace != true) {
+                        if (done.inputCleared && !isAssistant && on.capabilities?.editInPlace != true) {
                             composer.edit(target.editText)
                         }
                         shownNotice = res.getString(when {
                             // Claude's own box on the computer: only Claude's /rewind in its terminal (a session whose node
                             // declares no rewind of its own) has one to say this of; a runtime or Codex goes back itself (#6294).
-                            !done.inputCleared && !on.assistant && on.capabilities?.rewind != true -> R.string.chat_rewind_input_kept
+                            !done.inputCleared && !isAssistant && on.capabilities?.rewind != true -> R.string.chat_rewind_input_kept
                             restore == RewindRestore.CodeAndConversation && !done.codeRestored -> R.string.chat_rewind_done_no_code_changes
                             done.codeRestored -> R.string.chat_rewind_done_code_and_conversation
                             else -> R.string.chat_rewind_done_conversation
@@ -1129,22 +1171,38 @@ internal fun rememberChatPageProjection(
         streaming = snapshot.streamingItemIds.isNotEmpty(),
     )
     val currentEmptyGuards = rememberUpdatedState(emptyGuards)
-    val projection by produceState(persona.core.domain.lines.ChatSnapshot(emptyList(), emptyList(), persona.core.domain.lines.TaskIndex()),
-        items, live, openWork, emptyGuards, projectionVersion) {
-        value = withContext(Dispatchers.Default) {
+    // Pair the async projection atomically with the snapshot window it was built from, so folding and feed clipping
+    // never mix an older projection's line IDs with a newer snapshot's items or pagination boundary (#23181 keeps
+    // display IDs stable; canonicalItemIds stays the newest map, a superset for the paired items).
+    val hasOlder = snapshot.hasOlder
+    val olderBoundaryKnown = snapshot.olderBoundaryKnown
+    val loading = snapshot.loading
+    val projected by produceState(ProjectedTimeline(),
+        items, hasOlder, olderBoundaryKnown, loading, live, openWork, emptyGuards, projectionVersion) {
+        val lines = withContext(Dispatchers.Default) {
             timeline.lines(items, live, openWork.toSet(), emptyGuards)
         }
+        value = ProjectedTimeline(lines, items, hasOlder, olderBoundaryKnown, loading)
         projectedFrom.value = items
+    }
+    val projection = projected.snapshot
+    val projectedSnapshot = remember(snapshot, projected) {
+        projected.items?.let { built ->
+            snapshot.copy(items = built, hasOlder = projected.hasOlder,
+                olderBoundaryKnown = projected.olderBoundaryKnown, loading = projected.loading)
+        } ?: snapshot.copy(items = emptyList(), hasOlder = false, olderBoundaryKnown = false, loading = true)
     }
     // Where the header counts "Working 22 min" from: the start of the turn that runs now (iOS `Turn.startedAt`).
     val runningSince = remember(projection) { projection.liveTurnId?.let { id -> projection.turns.firstOrNull { it.id == id }?.start } }
     val liveWorkLines = remember(projection) { liveWorkIds(projection.lines) }
-    return ChatPageProjection(projection, runningSince, liveWorkLines, emptyGuards, currentEmptyGuards)
+    return ChatPageProjection(projection, projectedSnapshot, runningSince, liveWorkLines, emptyGuards, currentEmptyGuards)
 }
 
 /** What [rememberChatPageProjection] hands back to ChatPage. */
 internal class ChatPageProjection(
     val projection: persona.core.domain.lines.ChatSnapshot,
+    /** The snapshot window [projection] was built from: what [rememberChatPageLines] presents alongside it. */
+    val projectedSnapshot: persona.core.contracts.api.ChatSnapshot,
     val runningSince: java.time.Instant?,
     val liveWorkLines: Set<String>,
     val emptyGuards: EmptyResponseGuards,

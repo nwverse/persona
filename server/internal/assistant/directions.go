@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -110,17 +111,55 @@ func directionName(d *direction, title, projectName string) string {
 	return title
 }
 
-// projectNames are the knowledge base's project names by slug; false when it could not be read.
-func (s *Service) projectNames(ctx context.Context) (map[string]string, bool) {
-	e, err := s.kbGet(ctx)
+// projectNames are the knowledge base's names of the projects slugs name, by slug (one missing from the knowledge base
+// has none); false when it could not be read. Callers name the few projects they show, the directions' own
+// (directionProjects): each is one meta.json, where listing every project read thousands of them every few seconds
+// (#21958).
+func (s *Service) projectNames(ctx context.Context, slugs ...string) (map[string]string, bool) {
+	e, err := s.knowledge.Get(ctx)
 	if err != nil || e == nil {
 		return nil, false
 	}
-	out := map[string]string{}
-	for _, p := range e.Store.Projects() {
-		out[p.Slug] = p.Name
+	out := make(map[string]string, len(slugs))
+	for _, slug := range slugs {
+		if _, done := out[slug]; done {
+			continue
+		}
+		if p, ok := kbProjectBySlug(e, slug); ok {
+			out[slug] = p.Name
+		}
 	}
 	return out, true
+}
+
+// kbProjectBySlug is the knowledge base's project slug, read from its own meta.json (not found among every project's).
+func kbProjectBySlug(e *kb.Engine, slug string) (*kb.Project, bool) {
+	if slug == "" {
+		return nil, false
+	}
+	p, ok := e.Store.Project(slug)
+	if !ok || p.Slug != slug {
+		return nil, false
+	}
+	return p, true
+}
+
+// directionProjects are the projects the directions are filed under, then more: the slugs projectNames is asked for
+// to name every direction.
+func (s *Service) directionProjects(ctx context.Context, more ...string) []string {
+	b := &s.directions
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	out := slices.Clone(more)
+	if !s.directionsLocked(ctx) {
+		return out
+	}
+	for _, d := range b.m {
+		if d.Project != "" {
+			out = append(out, d.Project)
+		}
+	}
+	return out
 }
 
 // nameOf is direction d's name with the project names pn (ok false: unreadable; then a project's name last told
@@ -229,9 +268,6 @@ func (s *Service) directionsSoon() {
 	f := func() {
 		s.directionsSync(context.Background())
 		s.leaderReportsSync(context.Background(), time.Now(), false) // a review just written (leader_reports.go)
-		// A name or a record changed without a publish (setDirectionName, a new leader's project) changes the
-		// direction tree's names too; an unchanged tree is not told again (direction_tree.go).
-		s.directionTreeSoon()
 	}
 	if after != nil {
 		after(directionsSettle, f)
@@ -357,21 +393,41 @@ func (s *Service) directionsSync(ctx context.Context) {
 	if !s.todosLoaded() {
 		return // the projects come from the todos: the next publish after they load compares again
 	}
+	if err := s.repairDirectionLeaders(ctx); err != nil {
+		s.logf("reconcile direction leaders: %v", err)
+		return
+	}
 	cfg := s.settings(ctx)
 	titles, ok := s.conversationTitles()
 	if !ok {
 		return
 	}
 	projects := s.leaderProjects()
-	pnames, pok := s.projectNames(ctx)
+	pnames, pok := s.projectNames(ctx, s.directionProjects(ctx, slices.Collect(maps.Values(projects))...)...)
 	now := time.Now().UTC()
 	tell := s.todoEventsOn()
+	var deleted map[string]deletedConversation
+	if len(cfg.Leaders) != 0 {
+		var err error
+		if deleted, err = s.deletedConversationsSnapshot(ctx); err != nil {
+			return
+		}
+	}
 	leaderMachines := make(map[string]string, len(cfg.Leaders))
 	for _, id := range cfg.Leaders {
 		if id == "" || id == cfg.Main {
 			continue
 		}
-		leaderMachines[id] = s.directionMachine(ctx, cfg, id)
+		host := s.directionMachine(ctx, cfg, id)
+		// Routing may fall back to the manager. Never record a deleted location as this
+		// direction's host: a later reconciliation would mistake that guess for deletion proof.
+		if len(deleted) != 0 && slices.ContainsFunc(s.physicalAliases(host), func(alias string) bool {
+			row, ok := lookupRuntimeListID(deleted, alias, id)
+			return ok && !row.Hidden
+		}) {
+			continue
+		}
+		leaderMachines[id] = host
 	}
 
 	b.mu.Lock()
@@ -442,6 +498,9 @@ func (s *Service) directionsSync(ctx context.Context) {
 	labelsChanged := !maps.Equal(b.todoLabels, labels)
 	b.todoLabels = labels
 	b.mu.Unlock()
+	if changed || labelsChanged {
+		s.directionTreeSoon()
+	}
 	if labelsChanged {
 		s.todoRevisionChanged()
 	}
@@ -565,7 +624,7 @@ func (s *Service) directionRoutes() {
 
 func (s *Service) directionList(ctx context.Context) ([]leaderView, error) {
 	titles, ok := s.conversationTitles()
-	pnames, pok := s.projectNames(ctx)
+	pnames, pok := s.projectNames(ctx, s.directionProjects(ctx)...)
 	b := &s.directions
 	b.mu.Lock()
 	if !ok || !s.directionsLocked(ctx) {

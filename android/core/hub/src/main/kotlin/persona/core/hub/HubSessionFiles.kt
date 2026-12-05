@@ -8,17 +8,29 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
 import persona.core.contracts.api.SessionGitPull
+import persona.core.contracts.GIT_REVIEW_FEATURE
+import persona.core.contracts.GitReview
+import persona.core.contracts.GitReviewTargetSpec
 import persona.core.contracts.JsonCodec
 import persona.core.contracts.api.*
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.InternalCoroutinesApi
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlin.coroutines.coroutineContext
 import kotlinx.serialization.SerializationException
+import kotlinx.serialization.ExperimentalSerializationApi
+import kotlinx.serialization.json.decodeFromStream
 import okhttp3.HttpUrl
 import okhttp3.Response
+import okio.Buffer
+import okio.ForwardingSource
+import okio.buffer
 import java.io.File
+import java.io.IOException
+import java.io.OutputStream
 
 /** Uses the active pairing's authenticated route, including its certificate policy. */
 class HubSessionFiles internal constructor(
@@ -40,22 +52,38 @@ class HubSessionFiles internal constructor(
     /** File Range reads stay unbuffered until the response has proved its size and range. */
     private val range: suspend (String, Map<String, String>) -> SessionLogTail =
         { _, _ -> throw UnsupportedOperationException("log tail") },
+    /** Unbuffered streaming download with an explicit read timeout ([DOWNLOAD_TIMEOUT_SECONDS]). */
+    private val downloadStream: suspend (String, Long) -> Response = { path, _ -> stream(path) },
+    private val readInline: suspend (String, InlineFileBudget) -> SessionFileContent = { path, budget ->
+        stream(path).use { response -> withContext(decoding) { readInlineFile(response, budget) } }
+    },
 ) : SessionFiles {
     constructor(connection: OkHttpHubConnection, decoding: CoroutineDispatcher = Dispatchers.Default) :
-        this({ path -> connection.request(path, "GET", null) }, decoding, { path -> connection.request(path, "GET", null, buffered = false) },
+        this(
+            { path -> connection.request(path, "GET", null) },
+            decoding,
+            { path -> connection.request(path, "GET", null, buffered = false, readTimeoutSeconds = DOWNLOAD_TIMEOUT_SECONDS) },
             { path, seconds -> connection.request(path, "GET", null, readTimeoutSeconds = seconds) },
             { path, body -> connection.request(path, "POST", body.toRequestBody(JSON), readTimeoutSeconds = 100) },
             { connection.serverFeatures.value },
             { path, body -> connection.request(path, "POST", body.toRequestBody(JSON), readTimeoutSeconds = EDIT_TIMEOUT_SECONDS) },
-            { path, headers -> connection.consumeStream(path, headers, ::readSessionLogTail) })
+            { path, headers -> connection.consumeStream(path, headers, ::readSessionLogTail) },
+            { path, seconds -> connection.request(path, "GET", null, buffered = false, readTimeoutSeconds = seconds) },
+            { path, budget -> connection.consumeStream(path, emptyMap()) { readInlineFile(it, budget) } },
+        )
 
     companion object {
+        /** Aligns with iOS FileViewer's 120 s timeout for streaming file/download over slow links or large files. */
+        const val DOWNLOAD_TIMEOUT_SECONDS = 120L
         /** Past the hub's 2 minutes for file/convert (the node gives LibreOffice 90 s), as agent creation waits 130 s. */
         const val CONVERT_TIMEOUT_SECONDS = 130L
         /** Past the hub's 30 s for file/thumb (25 s at the node). */
         const val THUMB_TIMEOUT_SECONDS = 35L
         /** Past the hub's 2 minutes for a file change, as iOS waits 130 s for a trash or a restore. */
         const val EDIT_TIMEOUT_SECONDS = 130L
+        /** Past the hub's 75 s node RPC budget for `git/review` (`server/internal/hub/gitreview.go`). */
+        const val REVIEW_TIMEOUT_SECONDS = 80L
+        private const val STREAM_BUFFER_BYTES = 64 * 1024
     }
 
     override suspend fun directory(machineId: String, cwd: String, path: String) =
@@ -64,6 +92,12 @@ class HubSessionFiles internal constructor(
         get<SessionFileContent>(machineId, "file", cwd, "path" to path)
     override suspend fun filePreview(machineId: String, cwd: String, path: String) =
         get<SessionFileContent>(machineId, "file", cwd, "path" to path, "stream" to "1")
+    override suspend fun boundedFile(machineId: String, cwd: String, path: String, budget: InlineFileBudget, preview: Boolean): SessionFileContent {
+        require(machineId.isNotBlank() && cwd.isNotBlank())
+        val url = if (preview) apiUrl(machineId, "file", cwd, "path" to path, "stream" to "1")
+            else apiUrl(machineId, "file", cwd, "path" to path)
+        return readInline(url, budget)
+    }
     override suspend fun status(machineId: String, cwd: String) =
         get<SessionGitStatus>(machineId, "git/status", cwd)
     override suspend fun diff(machineId: String, cwd: String, path: String, staged: Boolean) =
@@ -77,6 +111,18 @@ class HubSessionFiles internal constructor(
     override fun comparesVersions(machineId: String) = "git_blob" in features()
     override suspend fun blob(machineId: String, cwd: String, path: String, rev: String) =
         get<SessionGitBlob>(machineId, "git/blob", cwd, "path" to path, "rev" to rev)
+    override fun reviewsChanges(machineId: String) = GIT_REVIEW_FEATURE in features()
+    override suspend fun review(machineId: String, cwd: String, target: GitReviewTargetSpec): GitReview {
+        val params = buildList {
+            add("scope" to target.scope)
+            target.base?.takeIf(String::isNotBlank)?.let { add("base" to it) }
+            target.session?.takeIf(String::isNotBlank)?.let { add("session" to it) }
+            target.target?.takeIf(String::isNotBlank)?.let { add("target" to it) }
+            if (target.live) add("live" to "1")
+            target.paths.forEach { path -> add("path" to path) }
+        }
+        return get(machineId, "git/review", cwd, *params.toTypedArray(), timeout = REVIEW_TIMEOUT_SECONDS)
+    }
 
     override suspend fun pull(machineId: String, cwd: String): SessionGitPull {
         require(machineId.isNotBlank() && cwd.isNotBlank())
@@ -157,37 +203,99 @@ class HubSessionFiles internal constructor(
         }
     }
 
-    override suspend fun download(machineId: String, cwd: String, path: String, into: File): Long {
+    override suspend fun download(machineId: String, cwd: String, path: String, into: File): Long =
+        download(machineId, cwd, path, into) { _, _ -> }
+
+    override suspend fun download(
+        machineId: String,
+        cwd: String,
+        path: String,
+        into: File,
+        onProgress: (downloaded: Long, total: Long) -> Unit,
+    ): Long {
         require(machineId.isNotBlank() && cwd.isNotBlank())
         val url = apiUrl(machineId, "file/download", cwd, "path" to path)
-        return stream(url).use { response ->
+        return downloadStream(url, DOWNLOAD_TIMEOUT_SECONDS).use { response ->
             if (!response.isSuccessful) throw HubFailure.from(response)
             withContext(Dispatchers.IO) {
-                into.parentFile?.mkdirs()
+                val _ = into.parentFile?.mkdirs()
                 // A part file renamed at the end: a download cut short never passes for the whole file.
                 // Its own part name: two pages fetching one file don't write into each other.
                 val part = File(into.path + ".part-" + System.nanoTime())
                 try {
-                    var n = 0L
-                    part.outputStream().use { out ->
-                        requireNotNull(response.body).byteStream().use { input ->
-                            val buffer = ByteArray(64 * 1024)
-                            while (true) {
-                                // Leaving the page stops the download between chunks, not at the end of the file.
-                                coroutineContext.ensureActive()
-                                val read = input.read(buffer)
-                                if (read < 0) break
-                                out.write(buffer, 0, read)
-                                n += read
-                            }
-                        }
+                    val n = part.outputStream().use { out ->
+                        copyResponseBody(response, out, onProgress)
                     }
-                    if (!part.renameTo(into)) throw java.io.IOException("rename")
+                    if (!part.renameTo(into)) throw IOException("rename")
                     n
                 } finally {
-                    part.delete()
+                    val _ = part.delete()
                 }
             }
+        }
+    }
+
+    override suspend fun download(
+        machineId: String,
+        cwd: String,
+        path: String,
+        into: OutputStream,
+        onProgress: (downloaded: Long, total: Long) -> Unit,
+    ): Long {
+        require(machineId.isNotBlank() && cwd.isNotBlank())
+        val url = apiUrl(machineId, "file/download", cwd, "path" to path)
+        return downloadStream(url, DOWNLOAD_TIMEOUT_SECONDS).use { response ->
+            if (!response.isSuccessful) throw HubFailure.from(response)
+            withContext(Dispatchers.IO) {
+                copyResponseBody(response, into, onProgress)
+            }
+        }
+    }
+
+    @OptIn(InternalCoroutinesApi::class)
+    private suspend fun copyResponseBody(
+        response: Response,
+        out: OutputStream,
+        onProgress: (downloaded: Long, total: Long) -> Unit,
+    ): Long {
+        val body = requireNotNull(response.body)
+        val total = body.contentLength()
+        // Closing the response as soon as the job enters Cancelling unblocks a stalled socket read immediately
+        // instead of waiting out DOWNLOAD_TIMEOUT_SECONDS.
+        val cancelRegistration = coroutineContext[Job]?.invokeOnCompletion(onCancelling = true) { cause ->
+            if (cause != null) {
+                val _ = runCatching { response.close() }
+            }
+        }
+        try {
+            return body.byteStream().use { input ->
+                val buffer = ByteArray(STREAM_BUFFER_BYTES)
+                var n = 0L
+                onProgress(0L, total)
+                while (true) {
+                    // Leaving the page or tapping Cancel stops the download between chunks, not at the end of the file.
+                    coroutineContext.ensureActive()
+                    val read = try {
+                        input.read(buffer)
+                    } catch (e: IOException) {
+                        coroutineContext.ensureActive()
+                        throw e
+                    } catch (e: RuntimeException) {
+                        coroutineContext.ensureActive()
+                        throw e
+                    }
+                    if (read < 0) break
+                    coroutineContext.ensureActive()
+                    out.write(buffer, 0, read)
+                    n += read
+                    onProgress(n, total)
+                }
+                coroutineContext.ensureActive()
+                out.flush()
+                n
+            }
+        } finally {
+            cancelRegistration?.dispose()
         }
     }
 
@@ -223,3 +331,27 @@ class HubSessionFiles internal constructor(
 }
 
 private val JSON = "application/json".toMediaType()
+
+@OptIn(ExperimentalSerializationApi::class)
+private fun readInlineFile(response: Response, budget: InlineFileBudget): SessionFileContent {
+    if (!response.isSuccessful) throw HubFailure.from(response)
+    val body = requireNotNull(response.body)
+    if (body.contentLength() > budget.maxResponseBytes) throw InlineFileTooLarge()
+    var remaining = budget.maxResponseBytes
+    val limited = object : ForwardingSource(body.source()) {
+        override fun read(sink: Buffer, byteCount: Long): Long {
+            val count = super.read(sink, minOf(byteCount, remaining + 1))
+            if (count > 0) remaining -= count
+            if (remaining < 0) throw InlineFileTooLarge()
+            return count
+        }
+    }
+    return limited.buffer().inputStream().use { input ->
+        try {
+            budget.check(JsonCodec.decodeFromStream(SessionFileContent.serializer(), input))
+        } catch (error: SerializationException) {
+            if (remaining < 0) throw InlineFileTooLarge()
+            throw HubFailure(HubError.Protocol, retryable = false, cause = error)
+        }
+    }
+}

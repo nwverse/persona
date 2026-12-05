@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_fleet
+
 package assistant
 
 import (
@@ -330,7 +332,6 @@ func TestExternalEventParkRefusesOwnWorkerURL(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			before := todoNow(s, todo.ID).Supervision
 			a := parkEvidenceArgs("external_event")
-			delete(a, "until")
 			a["evidence"].(map[string]any)["url"] = "https://example.org" + tc.path
 			if _, err := reviewErr(s, todo.ID, a); err == nil || !strings.Contains(err.Error(), "own Agent conversation") {
 				t.Fatalf("expected the park to refuse its own Agent conversation, got %v", err)
@@ -415,7 +416,8 @@ func TestExternalEventParkRequiresWorkerTabLookup(t *testing.T) {
 	s, f, todo := newSupervisedService(t)
 	worker := todo.Agents[0]
 	f.mu.Lock()
-	f.sessionsFail[worker.MachineID] = 1
+	// Fail multiple reads so background token-sync session lists cannot consume the sole injected failure before reviewErr.
+	f.sessionsFail[worker.MachineID] = 10
 	f.mu.Unlock()
 	a := parkEvidenceArgs("external_event")
 	a["evidence"].(map[string]any)["url"] = "https://example.test/t/" + worker.MachineID + "/space/slot"

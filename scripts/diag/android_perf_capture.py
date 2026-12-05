@@ -6,6 +6,15 @@ import subprocess
 from tempfile import NamedTemporaryFile
 
 
+def select_scenarios(available, only):
+    if not only:
+        return available
+    names = {name.strip() for name in only.split(',')}
+    if names.difference(available):
+        raise SystemExit(f"ONLY must list available scenarios: {', '.join(available)}")
+    return {name: scenario for name, scenario in available.items() if name in names}
+
+
 def adb_command(serial, *args, timeout, capture=False):
     command = ['adb', '-s', serial, *args]
     try:
@@ -17,6 +26,18 @@ def adb_command(serial, *args, timeout, capture=False):
         raise SystemExit(f"adb {' '.join(args[:2])} timed out after {timeout:g}s") from None
     except FileNotFoundError:
         raise SystemExit("adb not found on PATH") from None
+
+
+def activity_started(text):
+    """Older Android shells may omit status from the launch report."""
+    status = re.search(r"^Status:[ \t]*(.*)$", text, re.MULTILINE)
+    return status is None or status.group(1).strip() == "ok"
+
+
+def launch_activity(adb, *args):
+    # The shell can exit successfully even when the activity did not start in time.
+    if not activity_started(adb("shell", "am", "start", "-W", *args, capture=True)):
+        raise SystemExit("adb shell am start did not complete")
 
 
 def frame_counts(text):

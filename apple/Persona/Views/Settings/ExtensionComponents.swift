@@ -1,4 +1,5 @@
 import MarkdownUI
+import PersonaKit
 import SwiftUI
 import PersonaWire
 
@@ -180,7 +181,7 @@ struct ExtensionMarkdown: View {
     @Environment(\.extensionPicture) private var picture
 
     var body: some View {
-        Markdown(text)
+        Markdown(SingleTildeEscape.apply(text))
             // In a picture the share card's theme: its code blocks wrap (`ImageRenderer` draws no scroll views).
             .markdownTheme(picture ? .card : .persona)
             .markdownImageProvider(NoImages())
@@ -388,6 +389,15 @@ enum ExtensionOutcome {
         } else if let t = o.toast {
             app.toast = Toast(t, style: .success)
         }
+        if let target = o.openTarget {
+            link.wrappedValue = nil
+            app.openExtensionTarget(target, group: o.openGroup)
+            return
+        }
+        if openCompose(o, app: app) {
+            link.wrappedValue = nil
+            return
+        }
         if let url = o.url, !app.openIfExtensionSettings(url, from: o.settingsOwner), !app.openIfAsk(url), !app.openIfSourcesGraph(url) {
             if let key = ExtensionConversationLink.session(url) {
                 app.extensionOpen = nil
@@ -397,6 +407,11 @@ enum ExtensionOutcome {
                 link.wrappedValue = LinkTarget(url: url)
             }
         }
+    }
+
+    @MainActor static func openCompose(_ outcome: ExtensionViewModel.Outcome, app: AppModel) -> Bool {
+        guard let url = outcome.url, case .page(let manager) = outcome.settingsOwner else { return false }
+        return app.openIfCompose(url, manager: manager, group: outcome.openGroup)
     }
 }
 
@@ -628,7 +643,7 @@ struct ExtensionActionButton<Content: View>: View {
     }
 
     private func run() {
-        if action.push != nil { onPush?() }
+        if action.push != nil || action.open?.isEmpty == false { onPush?() }
         let execute = model.prepared(action, with: values, displayed: displayed)
         if model.managesConfirmation && displayed == nil { Keyboard.dismiss() }
         Task {

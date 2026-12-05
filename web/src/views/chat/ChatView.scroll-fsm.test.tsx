@@ -240,6 +240,8 @@ describe("ChatView scroll FSM regression guards", () => {
     const pill = host.querySelector<HTMLButtonElement>("[data-jump-pill]")!;
     expect(pill).toBeTruthy();
 
+    // Reading has started preloading the glide. Finish that import before advancing the animation's fake clock.
+    await act(async () => { await import("./glide"); });
     scrollWrites = [];
     act(() => pill.click());
 
@@ -252,13 +254,6 @@ describe("ChatView scroll FSM regression guards", () => {
         await vi.advanceTimersByTimeAsync(32);
       });
     }
-    // Cold worker dynamic import("./glide") can consume 1-2 frame ticks before glide starts.
-    for (let extra = 0; extra < 8 && host.querySelector("[data-jump-pill]"); extra++) {
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(32);
-      });
-    }
-
     // Never reversed upward mid-glide and never fired loadEarlier on departure from top.
     expect(scrollWrites.length).toBeGreaterThanOrEqual(2);
     for (let i = 1; i < scrollWrites.length; i++) {
@@ -660,8 +655,10 @@ describe("ChatView scroll FSM regression guards", () => {
     Object.assign(transcript, { items: [baseItems[2]!, baseItems[3]!], loading: false, hasMore: true, loadEarlier: loadEarlierPending });
     act(() => root.render(<ChatView mid="mac" sid="s1" landAt="u1#0" inPage />));
     await act(async () => {
+      await vi.dynamicImportSettled();
       await vi.advanceTimersByTimeAsync(50);
     });
+    expect(loadEarlierPending).toHaveBeenCalledTimes(2);
     window.history.replaceState(null, "", "/s/mac/s2?at=u9%230");
     Object.assign(transcript, { items: [], loading: true, hasMore: false });
     act(() => root.render(<ChatView mid="mac" sid="s2" landAt="u9#0" inPage />));

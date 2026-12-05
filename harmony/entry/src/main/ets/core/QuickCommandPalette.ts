@@ -4,8 +4,14 @@
  */
 
 import { herdrTabName } from './SessionNaming.ts';
+import type { SavedPrompt } from './SavedPrompts.ts';
+import {
+  filterSavedPrompts,
+  matchComposerSlashPrompt,
+  savedPromptPreview
+} from './SavedPrompts.ts';
 
-export type QuickCommandCategory = 'agents' | 'workspaces' | 'actions';
+export type QuickCommandCategory = 'agents' | 'workspaces' | 'prompts' | 'actions';
 
 export type QuickCommandTone = 'needs_you' | 'working' | 'unread' | 'idle' | 'accent' | 'neutral';
 
@@ -34,6 +40,8 @@ export interface QuickCommandEntry {
   readonly sessionKey?: string;
   readonly workspaceKind?: string;
   readonly actionId?: string;
+  readonly promptId?: string;
+  readonly promptText?: string;
   readonly keywords: string[];
 }
 
@@ -66,9 +74,11 @@ export interface QuickCommandLabels {
   readonly allChats?: string;
   readonly openSpaces?: string;
   readonly openDirections?: string;
+  readonly openNotifications?: string;
   readonly openPushIntercepts?: string;
   readonly openOwnerApproval?: string;
   readonly openStorageMap?: string;
+  readonly openSavedPrompts?: string;
   readonly needsYou?: string;
   readonly working?: string;
   readonly unread?: string;
@@ -91,15 +101,20 @@ export interface QuickCommandBuildOptions {
   readonly showAllChats?: boolean;
   readonly showSpaces?: boolean;
   readonly showDirections?: boolean;
+  readonly showNotifications?: boolean;
+  readonly unhandledNotificationCount?: number;
   readonly showPushIntercepts?: boolean;
   readonly showOwnerApproval?: boolean;
   readonly showStorageMap?: boolean;
+  readonly showSavedPrompts?: boolean;
+  readonly savedPrompts?: readonly SavedPrompt[];
   readonly showShortcuts?: boolean;
   readonly isDark?: boolean;
   readonly labels?: QuickCommandLabels;
 }
 
 const MAX_EMPTY_QUERY_AGENTS = 6;
+const MAX_EMPTY_QUERY_PROMPTS = 4;
 
 function normalizeSessionState(rawState: string | undefined): 'needs_you' | 'working' | 'unread' | 'idle' {
   const s = (rawState || '').trim().toLowerCase();
@@ -557,6 +572,20 @@ function buildActionEntries(
     });
   }
 
+  if (options.showNotifications === true) {
+    candidates.push({
+      id: 'action:open_notifications',
+      category: 'actions',
+      title: labels?.openNotifications || 'Inbox › History',
+      subtitle: '',
+      badge: '',
+      tone: 'accent',
+      iconKey: 'notifications',
+      actionId: 'open_notifications',
+      keywords: ['notifications', 'alerts', 'briefing', 'silent', 'held', 'history', 'inbox', '通知', '提醒', '记录', '收件箱', '通知センター', '履歴']
+    });
+  }
+
   if (options.showPushIntercepts === true) {
     candidates.push({
       id: 'action:open_push_intercepts',
@@ -599,9 +628,55 @@ function buildActionEntries(
     });
   }
 
+  if (options.showSavedPrompts === true) {
+    candidates.push({
+      id: 'action:open_saved_prompts',
+      category: 'actions',
+      title: labels?.openSavedPrompts || 'Saved Prompts',
+      subtitle: '',
+      badge: '',
+      tone: 'accent',
+      iconKey: 'saved_prompts',
+      actionId: 'open_saved_prompts',
+      keywords: ['saved', 'prompts', 'templates', 'slash', '/', '提示词', '模板', 'プロンプト']
+    });
+  }
+
   return candidates.filter((entry: QuickCommandEntry) =>
     matchesQuickQuery(tokens, entry.title, entry.subtitle, '', entry.keywords)
   );
+}
+
+function buildPromptEntries(
+  cleanQuery: string,
+  tokens: readonly string[],
+  options: QuickCommandBuildOptions
+): QuickCommandEntry[] {
+  if (options.showSavedPrompts !== true || !options.savedPrompts || options.savedPrompts.length === 0) {
+    return [];
+  }
+  const source = options.savedPrompts;
+  let matched: SavedPrompt[];
+  if (cleanQuery.startsWith('/') && !/\s/.test(cleanQuery)) {
+    matched = matchComposerSlashPrompt(source, cleanQuery);
+  } else if (tokens.length === 0) {
+    matched = source.slice(0, MAX_EMPTY_QUERY_PROMPTS);
+  } else {
+    matched = filterSavedPrompts(source, cleanQuery);
+  }
+
+  return matched.map((prompt: SavedPrompt) => ({
+    id: 'prompt:' + prompt.id,
+    category: 'prompts',
+    title: '/' + prompt.name,
+    subtitle: savedPromptPreview(prompt.text, 96).replace(/\n+/g, ' '),
+    badge: '',
+    tone: 'accent',
+    iconKey: 'prompt',
+    promptId: prompt.id,
+    promptText: prompt.text,
+    keywords: [prompt.name, '/' + prompt.name, prompt.text]
+  }));
 }
 
 /**
@@ -623,6 +698,10 @@ export function buildQuickCommandGroups(
   const workspaces = buildWorkspaceEntries(tokens, options);
   if (workspaces.length > 0) {
     groups.push({ category: 'workspaces', entries: workspaces });
+  }
+  const prompts = buildPromptEntries(cleanQuery, tokens, options);
+  if (prompts.length > 0) {
+    groups.push({ category: 'prompts', entries: prompts });
   }
   const actions = buildActionEntries(tokens, options);
   if (actions.length > 0) {

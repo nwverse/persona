@@ -55,6 +55,7 @@ type RuntimeHost struct {
 	leaseDisconnectGrace time.Duration                   // zero: runtimeLeaseDisconnectGrace (tests shorten it)
 	pendingReleases      map[string]*pendingLeaseRelease // runtime id -> deferred disconnect release while same instance may reconnect
 	closed               bool                            // Listen context ended; no new deferred timers are armed
+	hubGate              hubGate                         // when the hub went away, for mcp.call to wait out a switch (runtimehost_hubwait.go)
 
 	// The daemons it dials (daemons.go), by id: their ids are reserved against runtimes on the socket.
 	dmu        sync.Mutex
@@ -123,6 +124,7 @@ func (rh *RuntimeHost) attach(n *Node) {
 		rh.reg.clearAssistantPIDs()
 	}
 	rh.node = n
+	rh.hubGate.upLocked()
 	rh.hubSeq++
 	rh.hubEpoch++
 	seq, epoch := rh.hubSeq, rh.hubEpoch
@@ -146,6 +148,7 @@ func (rh *RuntimeHost) detach(n *Node) {
 		rh.gp = gp
 	}
 	rh.node = nil
+	rh.hubGate.downLocked(time.Now())
 	rh.hubSeq++
 	seq, epoch := rh.hubSeq, rh.hubEpoch
 	rh.reg.clearAssistantPIDs()
@@ -517,7 +520,7 @@ func (rh *RuntimeHost) serveConn(ctx context.Context, c io.ReadWriteCloser, daem
 	defer c.Close()
 	peer := rpc.New("r", c)
 	peer.TrackReplies = true
-	peer.Cancels = map[string]bool{"session.start": true}
+	peer.Cancels = map[string]bool{"session.start": true, "session.items": true, "session.item": true, "session.image": true}
 	pid := 0
 	var procID osproc.ProcIdentity
 	if nc, ok := c.(net.Conn); ok {
@@ -925,7 +928,9 @@ func (rh *RuntimeHost) request(ctx context.Context, h *runtimeConn, method strin
 			})
 		}
 		if h.isDaemon() {
-			res.Tools = slices.DeleteFunc(res.Tools, func(tool proto.Tool) bool { return !assistantwire.IsA2ATool(tool.Name) })
+			res.Tools = slices.DeleteFunc(res.Tools, func(tool proto.Tool) bool {
+				return !assistantwire.IsA2ATool(tool.Name) && tool.Name != assistantwire.ExpandEventTool
+			})
 		}
 		if res.Tools == nil {
 			res.Tools = []proto.Tool{}
@@ -934,25 +939,32 @@ func (rh *RuntimeHost) request(ctx context.Context, h *runtimeConn, method strin
 			Tools []proto.Tool `json:"tools"`
 		}{res.Tools}, nil
 	case "mcp.call":
-		n := rh.current()
-		if n == nil || n.peer == nil {
-			return proto.TextResult("Persona hub is not connected", true), nil
-		}
 		var p struct {
 			Name      string          `json:"name"`
 			Args      json.RawMessage `json:"args"`
 			SessionID string          `json:"session_id"`
 			Assistant bool            `json:"assistant"`
+			OpID      string          `json:"op_id"` // the caller's; one is made when it sends none
 		}
 		if err := json.Unmarshal(params, &p); err != nil {
 			return nil, fmt.Errorf("bad mcp.call: %w", err)
 		}
+		// A hub that went away moments ago is switching (a planned restart or a slot switch): the call waits for the
+		// next one instead of failing at once (awaitHub). Nothing was sent yet, so it cannot run twice.
+		n := rh.awaitHub(ctx)
+		if n == nil || n.peer == nil {
+			return proto.TextResult("Persona hub is not connected", true), nil
+		}
+		p.OpID = mcpOpID(p.OpID)
 		p.Name = compat.MCPToolIdentity(p.Name)
-		if h.isDaemon() && !assistantwire.IsA2ATool(p.Name) {
+		if h.isDaemon() && !assistantwire.IsA2ATool(p.Name) && p.Name != assistantwire.ExpandEventTool {
 			return nil, errUnsupportedForDaemons("non-A2A tools")
 		}
 		// As the assistant only for one of the assistant's conversations that this runtime runs.
 		owned := rh.reg.owns(h, p.SessionID)
+		if p.Name == assistantwire.ExpandEventTool && (!owned || p.SessionID == "") {
+			return proto.TextResult(verifiedSessionRequiredMsg(p.Name), true), nil
+		}
 		assistant := p.Assistant && h.assistant() && owned && n.isAssistantSession(p.SessionID)
 		guestTools := n.guestOf(p.SessionID)
 		isGuest := p.SessionID != "" && guestTools != nil
@@ -992,7 +1004,11 @@ func (rh *RuntimeHost) request(ctx context.Context, h *runtimeConn, method strin
 		if isGuest {
 			mcpSID = n.guestMCPSessionID(p.SessionID)
 		}
-		params := map[string]any{"name": p.Name, "args": p.Args, "session_id": mcpSID, "assistant": assistant, "guest": isGuest}
+		params := map[string]any{"name": p.Name, "args": p.Args, "session_id": mcpSID, "assistant": assistant, "guest": isGuest,
+			"op_id": p.OpID}
+		if p.Name == assistantwire.ExpandEventTool {
+			params["verified_event_caller"] = true
+		}
 		if p.SessionID != "" && !owned {
 			params["visibility_unattributed"] = true
 		}
@@ -1086,7 +1102,7 @@ func (rh *RuntimeHost) event(h *runtimeConn, event string, params json.RawMessag
 			return
 		}
 		var moved []string
-		var agyPaneBackground map[string][]proto.BackgroundTask
+		var agy agyRowExtras
 		var waits map[runtimeInputKey]runtimeInputReport
 		if !h.isDaemon() { // a daemon's offline sessions are not resumed in this machine's terminal engine
 			if h.reportsInput() {
@@ -1094,7 +1110,7 @@ func (rh *RuntimeHost) event(h *runtimeConn, event string, params json.RawMessag
 			}
 			x := runtimeRowExtras(params, len(p.Sessions))
 			if h.id() == agyRuntimeID {
-				agyPaneBackground = agyPaneBackgroundFromRows(params)
+				agy = agyRowExtrasFrom(params)
 			}
 			h.setResume(x.resume)
 			// …nor read from this machine's transcripts: a daemon names none (runtimetranscript.go).
@@ -1112,7 +1128,7 @@ func (rh *RuntimeHost) event(h *runtimeConn, event string, params json.RawMessag
 		if cap(list) > 2*len(list)+8 { // the list shrank: keep no array of the old size
 			list = append(make([]proto.Session, 0, len(list)), list...)
 		}
-		rewatch, driven := rh.reg.setSessionList(h, list, agyPaneBackground, waits)
+		rewatch, driven := rh.reg.setSessionList(h, list, agy, waits)
 		for _, id := range driven { // started for the hub by another runtime: its cards go to the phone first here too
 			if h.peer != nil {
 				_ = h.peer.Notify("runtime.driven", map[string]any{"session_id": id})
@@ -1351,36 +1367,101 @@ func (rh *RuntimeHost) attestSessionOrigin(h *runtimeConn, params json.RawMessag
 			return nil, &rpc.Error{Code: "session_conflict", Message: "session_id already exists in session state"}
 		}
 	}
-	if err := rh.reg.bindAttestedAssistantWorker(h, p.SessionID, p.WorkerPID, requireFresh); err != nil {
+	if !requireFresh && n.guestOf(p.SessionID) != nil {
+		return nil, &rpc.Error{Code: "invalid_origin_token", Message: "guest session cannot attest inbox origin"}
+	}
+	if !requireFresh && !rec.allowTransition && n.assistantOrigin(p.SessionID) != originInbox {
+		return nil, &rpc.Error{Code: "invalid_origin_token", Message: "session is no longer origin inbox"}
+	}
+	if err := rh.reg.bindAttestedAssistantWorkerWithEpoch(h, p.SessionID, p.WorkerPID, requireFresh, !requireFresh, rec.epoch); err != nil {
 		if errors.Is(err, errAttestedSessionConflict) {
 			return nil, &rpc.Error{Code: "session_conflict", Message: err.Error()}
+		}
+		if errors.Is(err, errOriginTokenRevoked) {
+			return nil, &rpc.Error{Code: "invalid_origin_token", Message: err.Error()}
 		}
 		return nil, &rpc.Error{Code: "invalid_worker_pid", Message: err.Error()}
 	}
 	if n.state != nil {
-		st, exists := n.state.get(p.SessionID)
-		if !exists {
-			st = sessionState{
+		if !requireFresh && !rec.allowTransition {
+			stateValid := false
+			found := n.state.update(p.SessionID, func(st *sessionState) bool {
+				if st.Origin != originInbox || len(st.Guest) > 0 {
+					return false
+				}
+				stateValid = true
+				changed := false
+				if st.Launcher == "" && rec.launcher != "" {
+					st.Launcher = rec.launcher
+					changed = true
+				}
+				if st.Cwd == "" && rec.cwd != "" {
+					st.Cwd = rec.cwd
+					changed = true
+				}
+				if st.StartedAt.IsZero() {
+					st.StartedAt = time.Now().UTC()
+					changed = true
+				}
+				if !st.RuntimeAssistant {
+					st.RuntimeAssistant = true
+					changed = true
+				}
+				if !st.OriginKnown {
+					st.OriginKnown = true
+					changed = true
+				}
+				return changed
+			})
+			if !found || !stateValid || !rh.reg.originEpochMatches(p.SessionID, rec.epoch) {
+				rh.reg.clearAttestedWorkerPID(h, p.SessionID, p.WorkerPID)
+				return nil, &rpc.Error{Code: "invalid_origin_token", Message: "session is no longer origin inbox"}
+			}
+		} else if !requireFresh && rec.allowTransition {
+			guestBlocked := false
+			found := n.state.update(p.SessionID, func(st *sessionState) bool {
+				if len(st.Guest) > 0 {
+					guestBlocked = true
+					return false
+				}
+				if st.Launcher == "" {
+					st.Launcher = rec.launcher
+				}
+				if st.Cwd == "" {
+					st.Cwd = rec.cwd
+				}
+				if st.StartedAt.IsZero() {
+					st.StartedAt = time.Now().UTC()
+				}
+				st.RuntimeAssistant = true
+				st.Origin = originInbox
+				st.OriginKnown = true
+				return true
+			})
+			if guestBlocked || !rh.reg.originEpochMatches(p.SessionID, rec.epoch) {
+				rh.reg.clearAttestedWorkerPID(h, p.SessionID, p.WorkerPID)
+				return nil, &rpc.Error{Code: "invalid_origin_token", Message: "session cannot attest inbox origin"}
+			}
+			if !found {
+				n.state.put(p.SessionID, sessionState{
+					Launcher:         rec.launcher,
+					Cwd:              rec.cwd,
+					StartedAt:        time.Now().UTC(),
+					RuntimeAssistant: true,
+					Origin:           originInbox,
+					OriginKnown:      true,
+				})
+			}
+		} else {
+			n.state.put(p.SessionID, sessionState{
 				Launcher:         rec.launcher,
 				Cwd:              rec.cwd,
 				StartedAt:        time.Now().UTC(),
 				RuntimeAssistant: true,
-			}
-		} else {
-			if st.Launcher == "" {
-				st.Launcher = rec.launcher
-			}
-			if st.Cwd == "" {
-				st.Cwd = rec.cwd
-			}
-			if st.StartedAt.IsZero() {
-				st.StartedAt = time.Now().UTC()
-			}
-			st.RuntimeAssistant = true
+				Origin:           originInbox,
+				OriginKnown:      true,
+			})
 		}
-		st.Origin = originInbox
-		st.OriginKnown = true
-		n.state.put(p.SessionID, st)
 	}
 	rh.reg.recordOriginAttested(rec, p.SessionID)
 	return map[string]any{"ok": true}, nil

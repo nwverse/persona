@@ -163,6 +163,17 @@ func TestRouteScopes(t *testing.T) {
 	}
 }
 
+func TestReconcileDecisionsRequireFullCredentials(t *testing.T) {
+	for _, pattern := range []string{assistantwire.RouteTodoReconcileConfirm, assistantwire.RouteTodoReconcileDismiss} {
+		if !slices.Contains(routePatterns(t), pattern) {
+			t.Errorf("missing reconcile decision route %s", pattern)
+		}
+		if scope := extwire.RouteScopes[pattern]; scope != "" {
+			t.Errorf("reconcile decision %s grants extension scope %q", pattern, scope)
+		}
+	}
+}
+
 func TestTakeoverRequiresFullCredentials(t *testing.T) {
 	patterns := routePatterns(t)
 	for _, agent := range []string{"codex", "claude"} {
@@ -245,5 +256,15 @@ func TestOutboundToneAdaptRequiresFullCredentials(t *testing.T) {
 	}
 	if scope := extwire.RouteScopes[assistantwire.RouteOutboundAdaptTone]; scope != "" {
 		t.Fatalf("outbound tone adapt must not grant extension tokens: %s", scope)
+	}
+}
+
+func TestApprovalExplanationRequiresFullCredentials(t *testing.T) {
+	pattern := assistantwire.RouteApprovalExplanation
+	if !slices.Contains(routePatterns(t), pattern) {
+		t.Fatalf("missing approval explanation route: %s", pattern)
+	}
+	if scope := extwire.RouteScopes[pattern]; scope != "" || readOnlyAllowedRoutes[pattern] || allowed(principal{Role: roleAnswer}, "POST", "/api/v1/assistant/approvals/example/explanation") {
+		t.Fatalf("approval explanations must require full credentials: %s", pattern)
 	}
 }
