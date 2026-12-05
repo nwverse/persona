@@ -3871,7 +3871,6 @@ Server → client:
 | `workspace_board` | `revision`: a board change was saved; the client re-reads the full state; doesn't indicate an Agent state change |
 | `workspace_board_settings` | `enabled`: the board switch changed (`PUT /api/v1/workspace-board/settings`); clients show or hide the entry accordingly |
 | `navigation` | `start`, `pages` and / or `overview`, whichever changed (`PUT /api/v1/navigation`, "Navigation"): clients keep the start page for their next opening and draw the sidebar's arrangement and Overview's cards and sections |
-| `turn_changes_settings` | `shown`: the Changed files switch changed (`PUT /api/v1/agents/turn-changes/settings`, "Changed files after each reply"); clients draw or drop the card at once |
 | `urgent_call` | `{id, state, conversation}`: an urgent call moved on (answered, declined, missed, ended, cancelled when its card was answered elsewhere); a phone still ringing for it ends the call (`docs/assistant/urgent-call.md`) |
 | `live_calls` | `end?`: the calls going on now changed (a call started, ended, moved to another conversation or is being ended; never on a heartbeat); clients re-read `GET /api/v1/assistant/live-calls`. `end` names the calls another device asked to end: the device or the voice extension carrying one hangs up (#21320). An older hub drops the type and the apps show no call elsewhere |
 | `kb_selection` | —: the knowledge base's selection was saved (`PUT /api/v1/kb/selection`, or a per-item change from the assistant); clients re-read `GET /api/v1/kb/selection` |
@@ -8369,7 +8368,9 @@ owner's follows it. It is off until someone turns it on. While it is off, client
 - `PUT /api/v1/agents/turn-changes/settings` with `{"shown": bool}` saves it and answers like `GET`; `full` only (403),
   a body without a boolean `shown` is 400, a failed write 503. With `"only_if_unset": true` it saves only when nobody
   chose yet and answers what is kept now, another device's choice included: how a browser carries over the choice it
-  kept before (`persona.turnChanges`, then forgotten). After a save the hub pushes `turn_changes_settings` with `shown`.
+  kept before (`persona.turnChanges`, then forgotten).
+- Nothing is pushed: like the Agents display settings, clients read it again on each connection (hello), when the
+  default manager becomes known or moves, when Settings opens and, on the web, when the page comes back to the front.
 - Rolling upgrades: a hub or default manager from before the switch answers 404. Clients then keep the card off, show
   the switch off and unavailable with a note to update the hub, and never show a change as saved; the web keeps its old
   local choice until a hub that has the switch takes it.

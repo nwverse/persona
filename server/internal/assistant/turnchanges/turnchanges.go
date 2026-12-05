@@ -2,8 +2,8 @@
 // files after each reply"): whether a finished Agent reply ends with a card of the files it changed. The default
 // manager keeps it for the hub, and a hub has one owner, so every device of theirs follows it. It is off until the
 // owner turns it on; the apps draw the card, and count it, only while it is on. This package only keeps the choice:
-// it serves GET and PUT /api/v1/agents/turn-changes/settings through the assistant's kernel (Module) and tells the
-// apps when it changes.
+// it serves GET and PUT /api/v1/agents/turn-changes/settings through the assistant's kernel (Module). There is no push:
+// the apps read it again on each connection, as they read the Agents display settings.
 //
 //persona:layer application
 package turnchanges
@@ -23,9 +23,6 @@ import (
 
 // settingKey is the switch in the settings table: a JSON bool, absent until someone chose.
 const settingKey = "agents.turn_changes"
-
-// eventType is the event the apps get after a change: {"type": eventType, "shown": bool}.
-const eventType = "turn_changes_settings"
 
 // bodyLimit bounds a PUT's body: {"shown": true, "only_if_unset": true} and nothing else.
 const bodyLimit = 4 << 10
@@ -53,7 +50,7 @@ type onceStore interface {
 // NewModule makes one.
 type Module struct{ base platform.Base }
 
-// NewModule is the switch over base: its store keeps the choice, its events tell the apps. A nil base is a defect.
+// NewModule is the switch over base, whose store keeps the choice. A nil base is a defect.
 func NewModule(base platform.Base) Module {
 	if base == nil {
 		defect.Raise("turnchanges.NewModule", "the base is nil")
@@ -146,7 +143,6 @@ func (s routes) put(w http.ResponseWriter, r *http.Request) {
 		apierr.Write(w, http.StatusServiceUnavailable, err)
 		return
 	}
-	s.base.Event(r.Context(), map[string]any{"type": eventType, "shown": out.Shown})
 	out.CanWrite = true
 	apierr.WriteJSON(w, out)
 }

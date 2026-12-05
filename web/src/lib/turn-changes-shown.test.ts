@@ -2,7 +2,7 @@
 // never shown as saved when the hub did not keep it, and this browser's choice from before is carried over once.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiError } from "./api";
-import { resetManagerChoice, settleRosterDefault } from "./manager-choice";
+import { resetManagerChoice } from "./manager-choice";
 import { getTurnChangesSetting, refreshTurnChangesSetting, resetTurnChangesSettingForTest, retryTurnChangesSetting, setTurnChangesShown, turnChangesShown } from "./turn-changes-shown";
 
 const pushes = vi.hoisted(() => new Map<string, (msg: Record<string, unknown>) => void>());
@@ -81,12 +81,12 @@ describe("the Changed files switch", () => {
     expect(getTurnChangesSetting().error).toBeUndefined();
   });
 
-  it("follows another device's change pushed by the default manager, not another manager's", async () => {
-    settleRosterDefault();
-    pushes.get("turn_changes_settings")!({ type: "turn_changes_settings", shown: true });
-    expect(turnChangesShown()).toBe(true);
-    pushes.get("turn_changes_settings")!({ type: "turn_changes_settings", shown: false, manager: "another" });
-    expect(turnChangesShown()).toBe(true);
+  it("asks the hub nothing on a hello while nothing shows it", async () => {
+    hub(() => ({ body: { shown: true, configured: true, can_write: true } }));
+    pushes.get("hello")!({ type: "hello" });
+    await Promise.resolve();
+    expect(sent).toEqual([]);
+    expect(turnChangesShown()).toBe(false);
   });
 });
 

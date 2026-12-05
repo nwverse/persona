@@ -2,14 +2,16 @@
 // ends with the card of the files it changed (views/chat/TurnChanges.tsx). The switch is the hub's
 // (GET/PUT /agents/turn-changes/settings, docs/protocol/protocol.md "Changed files after each reply"), so every browser
 // and the iPhone follow it. Off by default and until the hub answers; off, the card is neither drawn nor counted.
-// A hub from before the switch (404) keeps it off and offers nothing to turn on.
+// A hub from before the switch (404) keeps it off and offers nothing to turn on. The hub pushes nothing: while a chat or
+// Settings shows it, it is read again on each hello, when the default manager is known or moves, and when the page
+// comes back to the front.
 //
 // This browser's own choice from before (persona.turnChanges, #21988) is carried over once: turned on here, it is saved
 // on the hub unless someone already chose there (only_if_unset), then forgotten. A hub that cannot keep it yet leaves
 // it for the next hub that can.
 import { useSyncExternalStore } from "react";
 import { api, ApiError } from "./api";
-import { defaultKnown, fromDefaultManager, onDefaultManager } from "./manager-choice";
+import { onDefaultManager } from "./manager-choice";
 import { appSocketReady, onHubEvent } from "./store";
 
 const PATH = "/agents/turn-changes/settings";
@@ -141,20 +143,16 @@ export function retryTurnChangesSetting(): Promise<void> {
   return failed === undefined ? refreshTurnChangesSetting() : setTurnChangesShown(failed);
 }
 
-// a new connection, or the default manager known or moved: what it says may have changed meanwhile
+// a new connection, the default manager known or moved, or the page back in front: another device may have changed it
 const changedUnderneath = () => {
   stale = true;
   if (listeners.size) void refreshTurnChangesSetting();
 };
 onHubEvent("hello", changedUnderneath);
-// another browser or device changed it
-onHubEvent("turn_changes_settings", (e) => {
-  // the switch is the default manager's (no X-Persona-Manager): another manager's is not it
-  if (typeof e.shown !== "boolean" || !defaultKnown() || !fromDefaultManager(e)) return;
-  rev++;
-  set({ ...state, shown: e.shown, unsupported: false, saving: false });
-});
 onDefaultManager(changedUnderneath);
+if (typeof document !== "undefined") {
+  document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") changedUnderneath(); });
+}
 
 const subscribe = (l: () => void) => {
   listeners.add(l);

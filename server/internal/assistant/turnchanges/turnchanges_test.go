@@ -116,7 +116,7 @@ func TestOffUntilTheOwnerChooses(t *testing.T) {
 	}
 }
 
-func TestASaveIsEveryDevicesAndTellsTheApps(t *testing.T) {
+func TestASaveIsEveryDevices(t *testing.T) {
 	base := platformtest.NewBase(t)
 	p := served(t, base)
 	code, a := call(t, p, http.MethodPut, `{"shown":true}`)
@@ -127,10 +127,6 @@ func TestASaveIsEveryDevicesAndTellsTheApps(t *testing.T) {
 	if raw, _ := base.MemStore().Raw("agents.turn_changes"); string(raw) != "true" {
 		t.Errorf("stored %s, want true", raw)
 	}
-	ev := base.Events()
-	if len(ev) != 1 || ev[0]["type"] != "turn_changes_settings" || ev[0]["shown"] != true {
-		t.Errorf("events: %v", ev)
-	}
 	p.full = false // another device, one that may only read, sees it too
 	_, a = call(t, p, http.MethodGet, "")
 	want(t, a, true, true, false)
@@ -138,9 +134,6 @@ func TestASaveIsEveryDevicesAndTellsTheApps(t *testing.T) {
 	p.full = true
 	_, a = call(t, p, http.MethodPut, `{"shown":false}`)
 	want(t, a, false, true, true)
-	if ev := base.Events(); len(ev) != 2 || ev[1]["shown"] != false {
-		t.Errorf("events: %v", ev)
-	}
 }
 
 func TestOnlyAFullDeviceMayChangeIt(t *testing.T) {
@@ -150,8 +143,8 @@ func TestOnlyAFullDeviceMayChangeIt(t *testing.T) {
 	if code, _ := call(t, p, http.MethodPut, `{"shown":true}`); code != http.StatusForbidden {
 		t.Errorf("PUT from a read-only device: %d, want 403", code)
 	}
-	if n, ev := base.MemStore().Puts(), base.Events(); n != 0 || len(ev) != 0 {
-		t.Errorf("a refused PUT wrote %d settings and sent %v", n, ev)
+	if n := base.MemStore().Puts(); n != 0 {
+		t.Errorf("a refused PUT wrote %d settings", n)
 	}
 }
 
@@ -222,9 +215,6 @@ func TestAStoreFailureIsNotAnAnswer(t *testing.T) {
 	base.MemStore().FailPuts(errors.New("down"))
 	if code, _ := call(t, p, http.MethodPut, `{"shown":true}`); code != http.StatusServiceUnavailable {
 		t.Errorf("PUT on a failing store: %d, want 503", code)
-	}
-	if ev := base.Events(); len(ev) != 0 {
-		t.Errorf("a failed save told the apps %v", ev)
 	}
 }
 
