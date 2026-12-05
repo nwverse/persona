@@ -550,7 +550,10 @@ struct RecordingCaptureControls: View {
         }
         .sheet(isPresented: $speechSetupOpen) {
             if let setup {
-                MeetingSpeechSetupSheet(offer: setup) { Task { await model.refreshAssistant() } }
+                SpeechSetupSheet(offer: setup, setUp: { key in
+                    guard let api = model.api else { return }
+                    try await MeetingSpeechSetup.shared.setUp(api: api, key: key)
+                }) { Task { await model.refreshAssistant() } }
             }
         }
         #if DEBUG
