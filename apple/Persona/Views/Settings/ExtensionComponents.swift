@@ -557,12 +557,12 @@ struct ExtensionStatGrid: View {
     }
 
     private func editorialRow(_ items: [ExtensionStat]) -> some View {
-        HStack(alignment: .top, spacing: EditorialV35.statColumnGap) {
+        HStack(alignment: .top, spacing: Theme.Space.flush) {
             ForEach(Array(items.enumerated()), id: \.offset) { idx, s in
                 editorialCell(s, index: idx)
                     .fixedSize(horizontal: true, vertical: false)
                 if idx < items.count - 1 {
-                    Spacer(minLength: EditorialV35.statColumnGap)
+                    Spacer(minLength: Theme.Space.s)
                 }
             }
         }

@@ -437,4 +437,35 @@ struct IntelligentChatUIV14Tests {
         #expect(requests == [.reply("From SEP-1865")])
         #expect(!resizedHeights.isEmpty)
     }
+
+    @Test func standaloneSeamlessHTMLCardAvoidsDoubleSurfaceWrapping() {
+        let htmlItem = ExtensionComponent.html(ExtensionHtmlComponent(key: "sandbox", html: "<p>ok</p>", height: 320, title: "Sandbox"))
+        let htmlOnly = ExtensionView(sections: [ExtensionSection(items: [htmlItem])], fallback: "Fallback")
+        let mixed = ExtensionView(sections: [ExtensionSection(items: [htmlItem, .text(ExtensionTextComponent(text: "Note"))])], fallback: "Fallback")
+
+        #expect(InteractiveAssistantViewCard.usesBareHTMLSurface(
+            view: htmlOnly, intelligentUIV1: true, density: .auto, onSubPage: false, hasRecord: false, hasAttempt: false
+        ))
+        #expect(InteractiveAssistantViewCard.usesBareHTMLSurface(
+            view: htmlOnly, intelligentUIV1: true, density: .compact, onSubPage: false, hasRecord: false, hasAttempt: false
+        ))
+        #expect(!InteractiveAssistantViewCard.usesBareHTMLSurface(
+            view: htmlOnly, intelligentUIV1: false, density: .auto, onSubPage: false, hasRecord: false, hasAttempt: false
+        ))
+        #expect(!InteractiveAssistantViewCard.usesBareHTMLSurface(
+            view: htmlOnly, intelligentUIV1: true, density: .textOnly, onSubPage: false, hasRecord: false, hasAttempt: false
+        ))
+        #expect(!InteractiveAssistantViewCard.usesBareHTMLSurface(
+            view: htmlOnly, intelligentUIV1: true, density: .auto, onSubPage: true, hasRecord: false, hasAttempt: false
+        ))
+        #expect(!InteractiveAssistantViewCard.usesBareHTMLSurface(
+            view: htmlOnly, intelligentUIV1: true, density: .auto, onSubPage: false, hasRecord: true, hasAttempt: false
+        ))
+        #expect(!InteractiveAssistantViewCard.usesBareHTMLSurface(
+            view: htmlOnly, intelligentUIV1: true, density: .auto, onSubPage: false, hasRecord: false, hasAttempt: true
+        ))
+        #expect(!InteractiveAssistantViewCard.usesBareHTMLSurface(
+            view: mixed, intelligentUIV1: true, density: .auto, onSubPage: false, hasRecord: false, hasAttempt: false
+        ))
+    }
 }
