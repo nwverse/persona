@@ -246,14 +246,18 @@ struct ShareCardPartView: View {
 /// nothing to use, tables wrapped instead of scrolling.
 struct ShareCardViewCard: View {
     var view: ExtensionView
+    var liveModel: ExtensionDataModel? = nil
 
     var body: some View {
+        let resolved = ShareCardParts.snapshot(view: view, liveModel: liveModel)
+        let runtime = ExtensionV14Runtime(view: resolved, readOnly: true)
         VStack(alignment: .leading, spacing: Theme.Space.m) {
-            if let title = view.title, !title.isEmpty {
+            if let title = resolved.title, !title.isEmpty {
                 Text(title).font(Theme.Font.heading).fixedSize(horizontal: false, vertical: true)
             }
-            ExtensionViewStack(view: view, model: nil, cards: false, titles: true, link: .constant(nil))
+            ExtensionViewStack(view: resolved, model: nil, cards: false, titles: true, link: .constant(nil))
                 .environment(\.pluginUICompact, true)
+                .environment(\.extensionV14Runtime, runtime)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .card(padding: Theme.Space.m)

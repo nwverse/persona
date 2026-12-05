@@ -22,6 +22,8 @@ struct InteractiveAssistantViewCard: View {
     @State private var openedFile: FileRef?
     @State private var openedKnowledge: KBEntry?
     @State private var openedWeb: LinkTarget?
+    @State private var compactExpanded = false
+    @State private var fullscreenPresented = false
     @Environment(AppModel.self) private var app
     @Environment(\.openLink) private var openLink
     /// The conversation's stack: an Agent a card links to is pushed on it, with Back to the card (#12006).
@@ -36,8 +38,44 @@ struct InteractiveAssistantViewCard: View {
     private var link: Binding<LinkTarget?> {
         Binding(get: { nil }, set: { if let url = $0?.url { openCardURL(url) } })
     }
+    private var hasRichVisuals: Bool {
+        model.view.sections.flatMap(\.items).contains { item in
+            switch item {
+            case .cellStrip, .matrixGrid, .diagram, .formula, .controlBar, .chart, .graph, .scene, .map, .html:
+                return true
+            default:
+                return false
+            }
+        }
+    }
+    private var allowsFullscreen: Bool {
+        let mode = AssistantCardDisplayMode.parse(model.root.displayMode)
+        return mode != .inline || model.root.model != nil || hasRichVisuals
+    }
+    private var htmlRenderingContext: AssistantHTMLRenderingContext {
+        AssistantHTMLRenderingContext(
+            version: model.version,
+            fallback: model.root.fallback,
+            answered: model.record != nil || model.attempt != nil,
+            enabled: AssistantHTMLSafety.executionVerified && app.features(location.scope.group).contains("assistant_html_bridge"),
+            bridgeAvailable: model.registered && app.features(location.scope.group).contains("assistant_html_bridge"),
+            displayMode: model.root.displayMode,
+            density: app.visualAnswersDensity,
+            intelligentUIV1: app.intelligentUIV1Enabled,
+            isStreaming: !model.complete,
+            onRequest: { request, component, expectedVersion in
+                let result = await model.html(request, component: component, expectedVersion: expectedVersion)
+                ExtensionOutcome.show(result, app: app, link: link)
+                if case .reply = request { return model.record != nil }
+                return result.url != nil
+            }
+        )
+    }
     var body: some View {
         let supported = AssistantRichMarkdown.supports(model.root)
+        let density = app.visualAnswersDensity
+        let textOnly = density == .textOnly
+        let compactCollapsed = density == .compact && hasRichVisuals && !compactExpanded
         VStack(alignment: .leading, spacing: Theme.Space.m) {
             if let title = model.view.title, !title.isEmpty {
                 HStack(spacing: Theme.Space.s) {
@@ -46,26 +84,42 @@ struct InteractiveAssistantViewCard: View {
                             .themedButton().accessibilityLabel("Back to the card's previous page")
                     }
                     Text(title).font(Theme.Font.heading).accessibilityAddTraits(.isHeader)
+                    Spacer(minLength: Theme.Space.xs)
+                    if supported && !textOnly && !compactCollapsed && allowsFullscreen {
+                        Button { fullscreenPresented = true } label: { ThemedIcon(Theme.Icon.expandMessage) }
+                            .themedButton()
+                            .accessibilityLabel(String(localized: "Expand"))
+                            .accessibilityIdentifier("assistant-view-expand")
+                    }
                 }
             } else if model.page != nil {
                 Button { model.back() } label: { Label("Back [Task Sheets 572cf4]", systemImage: Theme.Icon.back).lineLimit(1) }
                     .themedButton()
             }
-            if supported {
+            if supported && !textOnly && !compactCollapsed {
                 ExtensionViewStack(view: model.view, model: model, cards: false, titles: true, link: link)
                     .environment(\.pluginUICompact, true)
-                    .environment(\.assistantHTMLRendering, AssistantHTMLRenderingContext(version: model.version, fallback: model.root.fallback,
-                        answered: model.record != nil || model.attempt != nil,
-                        enabled: AssistantHTMLSafety.executionVerified && app.features(location.scope.group).contains("assistant_html_bridge"),
-                        bridgeAvailable: model.registered && app.features(location.scope.group).contains("assistant_html_bridge"),
-                        onRequest: { request, component, expectedVersion in
-                            let result = await model.html(request, component: component, expectedVersion: expectedVersion)
-                            ExtensionOutcome.show(result, app: app, link: link)
-                            if case .reply = request { return model.record != nil }
-                            return result.url != nil
-                        }))
+                    .environment(\.extensionV14Runtime, model.v14Runtime)
+                    .environment(\.assistantHTMLRendering, htmlRenderingContext)
+            } else if compactCollapsed {
+                HStack(spacing: Theme.Space.s) {
+                    if let fallback = model.view.fallback ?? model.root.fallback {
+                        Text(fallback).font(Theme.Font.secondary).foregroundStyle(.secondary).lineLimit(2)
+                    }
+                    Spacer(minLength: Theme.Space.s)
+                    Button {
+                        compactExpanded = true
+                        if AssistantCardDisplayMode.parse(model.root.displayMode).iosPresentationMode == .fullscreen {
+                            fullscreenPresented = true
+                        }
+                    } label: {
+                        Label(String(localized: "Expand"), systemImage: Theme.Icon.expandMessage).lineLimit(1)
+                    }
+                    .themedButton()
+                    .accessibilityIdentifier("assistant-view-compact-expand")
+                }
             }
-            if !supported || model.view.sections.flatMap(\.items).isEmpty, let fallback = model.view.fallback ?? model.root.fallback {
+            if !supported || textOnly || model.view.sections.flatMap(\.items).isEmpty, let fallback = model.view.fallback ?? model.root.fallback {
                 Text(fallback).font(Theme.Font.body).textSelection(.enabled)
             }
             if let record = model.record {
@@ -107,6 +161,27 @@ struct InteractiveAssistantViewCard: View {
         .sheet(item: $openedFile) { FileViewer(ref: $0) }
         .sheet(item: $openedKnowledge) { entry in
             NavigationStack { KnowledgeDetailView(entry: entry).toolbar { SheetClose { openedKnowledge = nil } } }
+        }
+        .fullScreenCover(isPresented: $fullscreenPresented) {
+            NavigationStack {
+                ScrollView {
+                    ExtensionViewStack(view: model.view, model: model, cards: false, titles: true, link: link)
+                        .environment(\.pluginUICompact, false)
+                        .environment(\.extensionV14Runtime, model.v14Runtime)
+                        .environment(\.assistantHTMLRendering, htmlRenderingContext)
+                        .padding(Theme.Space.page)
+                }
+                .navigationTitle(model.view.title ?? "")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button { fullscreenPresented = false } label: { ThemedIcon(Theme.Icon.close) }
+                            .accessibilityLabel(String(localized: "Close"))
+                            .accessibilityIdentifier("assistant-view-fullscreen-close")
+                    }
+                }
+            }
+            .accessibilityIdentifier("assistant-view-fullscreen")
         }
         .onAppear { model.update(source, version: version, complete: complete); model.registered = registered }
         .onDisappear { model.decline() }

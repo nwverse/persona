@@ -519,6 +519,9 @@ struct ExtensionSparkLine: View {
 /// there is room), each with what it is and a line under it in its tone.
 struct ExtensionStatGrid: View {
     var stats: [ExtensionStat]
+    var componentKey: String? = nil
+    @Environment(\.extensionV14Runtime) private var v14Runtime
+    @Environment(\.extensionItemLocation) private var itemLocation
 
     var body: some View {
         let shown = Array(stats.prefix(6))
@@ -532,7 +535,7 @@ struct ExtensionStatGrid: View {
 
     private func row(_ items: [ExtensionStat], columns: Int) -> some View {
         HStack(alignment: .top, spacing: Theme.Space.l) {
-            ForEach(Array(items.enumerated()), id: \.offset) { _, s in cell(s).fixedSize() }
+            ForEach(Array(items.enumerated()), id: \.offset) { idx, s in cell(s, index: idx).fixedSize() }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -542,20 +545,24 @@ struct ExtensionStatGrid: View {
             ForEach(Array(stride(from: 0, to: items.count, by: columns)), id: \.self) { start in
                 GridRow {
                     ForEach(start..<min(start + columns, items.count), id: \.self) { i in
-                        cell(items[i]).frame(maxWidth: .infinity, alignment: .leading)
+                        cell(items[i], index: i).frame(maxWidth: .infinity, alignment: .leading)
                     }
                 }
             }
         }
     }
 
-    private func cell(_ s: ExtensionStat) -> some View {
-        VStack(alignment: .leading, spacing: Theme.Space.xxs) {
-            Text(s.label).font(Theme.Font.label).foregroundStyle(.secondary).lineLimit(1)
-            ExtensionChangingText(s.value).font(Theme.Font.heading.monospacedDigit()).lineLimit(1).minimumScaleFactor(0.6)
+    private func cell(_ s: ExtensionStat, index: Int) -> some View {
+        let label = v14Runtime?.boundSubString(literal: s.label, componentKey: componentKey, location: itemLocation, subIndex: index, field: "label") ?? s.label
+        let value = v14Runtime?.boundSubString(literal: s.value, componentKey: componentKey, location: itemLocation, subIndex: index, field: "value") ?? s.value
+        let detail = v14Runtime?.boundSubOptionalString(literal: s.detail, componentKey: componentKey, location: itemLocation, subIndex: index, field: "detail") ?? s.detail
+        let tone = v14Runtime?.boundSubTone(literal: s.tone, componentKey: componentKey, location: itemLocation, subIndex: index, field: "tone") ?? s.tone
+        return VStack(alignment: .leading, spacing: Theme.Space.xxs) {
+            Text(label).font(Theme.Font.label).foregroundStyle(.secondary).lineLimit(1)
+            ExtensionChangingText(value).font(Theme.Font.heading.monospacedDigit()).lineLimit(1).minimumScaleFactor(0.6)
             if let spark = s.spark { ExtensionSparkLine(spark: spark) }
-            if let d = s.detail, !d.isEmpty {
-                Text(d).font(Theme.Font.label).foregroundStyle(ExtensionUIStyle.tone(s.tone)).lineLimit(1).minimumScaleFactor(0.8)
+            if let d = detail, !d.isEmpty {
+                Text(d).font(Theme.Font.label).foregroundStyle(ExtensionUIStyle.tone(tone)).lineLimit(1).minimumScaleFactor(0.8)
             }
         }
         .accessibilityElement(children: .combine)
