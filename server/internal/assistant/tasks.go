@@ -951,11 +951,20 @@ func (s *Service) planStartsAtOnce(ctx context.Context, tasks []PlanTask) bool {
 	return s.planAutoStartReasons(ctx, tasks, nil) != nil
 }
 
-// planAutoStartReasons gives each task's reason in plan order, or nil if the whole plan must wait. A scheduled
-// round's grant is read only if a task needs it (schedule_grant.go).
+// planAutoStartReasons reads the hub's world (trustCover, start_requested_tasks) and gives each task's reason to
+// start in plan order, or nil if the whole plan must wait. A scheduled round's grant is read only if a task needs it
+// (schedule_grant.go).
 func (s *Service) planAutoStartReasons(ctx context.Context, tasks []PlanTask, granted func() func(PlanTask) bool) []string {
-	trusted := s.trustCover(ctx)
-	requested := s.startRequestedTasks(ctx)
+	return planAutoStartReasonsRule(tasks, s.trustCover(ctx), s.startRequestedTasks(ctx), granted)
+}
+
+// planAutoStartReasonsRule is the start rule itself, with the world as arguments so the dispatch behaviour checker
+// (#4829) can derive a case's start through the same contract production uses: a task starts for its own readonly
+// declaration (the field task_plan receives, not the permission string), for having been asked for by the user in
+// this turn while start_requested_tasks is on, for being a kind (machine, directory or repository, read/edit) the
+// user said to start without asking, or, under a scheduled round's grant, by that grant; nil when any task has no
+// reason and the plan waits for the user's Start.
+func planAutoStartReasonsRule(tasks []PlanTask, covered func(string) bool, requested bool, granted func() func(PlanTask) bool) []string {
 	reasons := make([]string, len(tasks))
 	var cover func(PlanTask) bool
 	for i, t := range tasks {
@@ -964,7 +973,7 @@ func (s *Service) planAutoStartReasons(ctx context.Context, tasks []PlanTask, gr
 			reasons[i] = "read-only"
 		case requested && t.UserRequested:
 			reasons[i] = "requested by the user this turn"
-		case trustedTask(trusted, t):
+		case trustedTask(covered, t):
 			reasons[i] = "trusted directory or repository"
 		default:
 			if cover == nil && granted != nil {
