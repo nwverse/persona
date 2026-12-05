@@ -18,7 +18,8 @@ import (
 // kernel offers.
 //
 // What does not come through the kernel yet, and why: the internal path-only fallbacks (Host.HandleFallback), since
-// seam.NewRoute takes only a pattern the hub relays.
+// seam.NewRoute takes only a pattern the hub relays. The root still builds the component (its newKnowledge) and its
+// features call it directly, as the port it is (Get, Dir, Writable, AgentTurn for a turn the manager saw end, Wake).
 //
 // The zero Module has no component; only NewModule makes one.
 type Module struct{ c *Component }
@@ -46,14 +47,15 @@ func (m Module) Register(k seam.Kernel) {
 	m.c.kernel = &k
 	m.c.routes()
 	m.c.bus(k)
-	k.Loop(seam.NewLoop("archive", m.c.Loop))        // archiving, compressing and keeping it up (kb.go)
-	k.Loop(seam.NewLoop("history", m.c.HistoryLoop)) // importing chats' older history, off by default (kbhistory_service.go)
-	k.Helloed(m.c.FileWaiting)                       // the agents' turns that wait for the hub's kb settings
-	k.Stopped(m.c.End)                               // the data directory goes for good
+	k.Loop(seam.NewLoopName("knowledge-archive"), m.c.Loop)        // archiving, compressing and keeping it up (kb.go)
+	k.Loop(seam.NewLoopName("knowledge-history"), m.c.HistoryLoop) // importing chats' older history, off by default
+	k.Helloed(m.c.FileWaiting)                                     // the agents' turns that wait for the hub's kb settings
+	k.Stopped(m.c.End)                                             // the data directory goes for good
 }
 
 // bus registers through k the hub's kb.* calls and events (assistantwire lists them as this module's, kb.go), each
-// answered by the function Request and Event answer it with, so the bus and the root's tests reach the same code.
+// answered by the function Request and Event answer it with, so the bus and the tests that still call those test hooks
+// (kb_bus.go) reach the same code.
 func (c *Component) bus(k seam.Kernel) {
 	// The calls that share the apps' and MCP's strict decoder (DecodeParams), as RPCRequest answers them (kb_rpc.go).
 	k.Bus(seam.NewTypedRawBusMethod(assistantwire.KBProviderCheckpointMethod,

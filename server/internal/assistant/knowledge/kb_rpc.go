@@ -76,8 +76,14 @@ func rpcAnswer[R any](result *R, err error) (any, bool, error) {
 	return *result, true, err
 }
 
-// RPCRequest shares the engine with the apps and MCP tools, without invoking an HTTP handler or exposing agents.
+// RPCRequest shares the engine with the apps and MCP tools, without invoking an HTTP handler or exposing agents: the
+// kb.* calls that decode as their entry does (DecodeParams), answered with the functions the kernel answers them with
+// (module.go); false for any other, one assistantwire does not list as the module's included. A test hook, as Request
+// is (kb_bus.go).
 func (c *Component) RPCRequest(ctx context.Context, method string, raw json.RawMessage) (any, bool, error) {
+	if !assistantwire.IsModuleMethod(method) {
+		return nil, false, nil
+	}
 	switch method {
 	case assistantwire.MethodKBProviderCheckpoint:
 		return handleKBRPC(ctx, assistantwire.KBProviderCheckpointMethod, method, raw, c.kbProviderCheckpointRPC)

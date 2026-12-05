@@ -73,6 +73,30 @@ func TestModuleRegistersOnce(t *testing.T) {
 	raises(t, "the component is nil", func() { NewModule(nil) })
 }
 
+// The knowledge base's archive and history-import loops are registered by name, and a loop name is taken once in the
+// whole registry: another module's loop of either name is refused.
+func TestModuleRegistersItsLoopsByName(t *testing.T) {
+	f := newFakeHub()
+	c := New(f, Options{Dir: t.TempDir()})
+	t.Cleanup(c.End)
+	p := &kernelRoutes{}
+	reg := seam.NewRegistry(p, p, p, p)
+	reg.Register(NewModule(c))
+	for _, name := range []string{"knowledge-archive", "knowledge-history"} {
+		raises(t, `loop "`+name+`" is registered twice, by "knowledge" and "other-`+name+`"`, func() {
+			reg.Register(otherLoop(name))
+		})
+	}
+}
+
+// otherLoop is a module with one loop, named as the string; the module is "other-" and that name.
+type otherLoop string
+
+func (o otherLoop) Name() seam.ModuleName { return seam.NewModuleName("other-" + string(o)) }
+func (o otherLoop) Register(k seam.Kernel) {
+	k.Loop(seam.NewLoopName(string(o)), func(context.Context) {})
+}
+
 // kernelComponent is the knowledge base on f in a directory of its own, on with the hub's default kb settings, and the
 // sealed registry it registered through: the assistant's New, with the kernel at hand.
 func kernelComponent(t *testing.T, f *fakeHub) (*Component, *seam.Registry) {

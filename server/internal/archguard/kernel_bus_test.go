@@ -127,6 +127,63 @@ func TestModuleBusEventsGuardFindsPlantedCases(t *testing.T) {
 	}
 }
 
+// The knowledge base's bus calls, events, loops and hello and stop hooks come through its kernel module (#22702,
+// internal/assistant/knowledge/module.go), so the central lines that wired them name it no more: bus.go (BusHub.request,
+// event, onHello and Serve) and Service.Run (schedule.go) use no identifier with "knowledge" in it, in any case.
+// Comments do not count. The rest of the root may still call the component as the port it is (s.knowledge.Get, Dir).
+const knowledgeCentralHint = "register the knowledge base's entry through its module instead " +
+	"(internal/assistant/knowledge/module.go: Kernel.Bus, Event, Loop, Helloed, Stopped; " +
+	"docs/server/architecture.md \"Validated and sealed\")"
+
+// TestCentralLinesNameNoKnowledgeCode fails on an identifier with "knowledge" in it in bus.go or in Service.Run.
+func TestCentralLinesNameNoKnowledgeCode(t *testing.T) {
+	fset := token.NewFileSet()
+	files := assistantFiles(t, fset)
+	bus, schedule := files["bus.go"], files["schedule.go"]
+	if bus == nil || schedule == nil {
+		t.Fatalf("%s/bus.go or schedule.go is gone: move this guard with its lines", assistantDir)
+	}
+	var run *ast.FuncDecl
+	for _, d := range schedule.Decls {
+		if fn, ok := d.(*ast.FuncDecl); ok && fn.Name.Name == "Run" && fn.Recv != nil && len(fn.Recv.List) == 1 &&
+			receiverType(fn.Recv.List[0].Type) == "Service" {
+			run = fn
+		}
+	}
+	if run == nil {
+		t.Fatalf("%s/schedule.go has no Service.Run: move this guard with its loops", assistantDir)
+	}
+	for _, c := range []struct {
+		where string
+		n     ast.Node
+	}{{"bus.go", bus}, {"Service.Run", run}} {
+		for _, id := range knowledgeIdents(c.n) {
+			t.Errorf("%s: %s names the knowledge base's %s: %s", pos(fset, id), c.where, id.Name, knowledgeCentralHint)
+		}
+	}
+	// Planted: the central line #22702 removed from BusHub.request is found again.
+	f, err := parser.ParseFile(token.NewFileSet(), "planted.go", "package assistant\n\nfunc (b *BusHub) request() {\n"+
+		"\tif out, ok, err := s.knowledge.Request(ctx, method, params); ok {\n\t\treturn out, err\n\t}\n}\n", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := knowledgeIdents(f); len(got) != 1 || got[0].Name != "knowledge" {
+		t.Errorf("the guard finds %v in a planted s.knowledge.Request, want the one knowledge", got)
+	}
+}
+
+// knowledgeIdents are the identifiers under n with "knowledge" in their name, in any case.
+func knowledgeIdents(n ast.Node) []*ast.Ident {
+	var out []*ast.Ident
+	ast.Inspect(n, func(n ast.Node) bool {
+		if id, ok := n.(*ast.Ident); ok && strings.Contains(strings.ToLower(id.Name), "knowledge") {
+			out = append(out, id)
+		}
+		return true
+	})
+	return out
+}
+
 // The guard on planted sources: a case for a listed name in BusHub.request, a comparison in a function it hands the
 // name to, a listed name the devices answer, a name listed twice and a case it cannot read each fail. It reads the
 // cases of every part of the dispatch, the functions it is handed to included.

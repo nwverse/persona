@@ -14,7 +14,7 @@ import (
 // "Validated and sealed"): each slot runs where the central line it replaced ran.
 //   - Routes: Service.handle, or routesThrough below for route functions written before the kernel.
 //   - Bus methods and events: s.kernel.Answer and Event after BusHub.request's and BusHub.event's own cases (bus.go).
-//   - Loops: s.kernel.Loops where Service.Run starts its own (schedule.go).
+//   - Loops: s.kernel.StartLoops after the loops Service.Run lists, before its scheduleLoop (schedule.go).
 //   - Settled-turn hooks: turnSettledHooks below, inside turnEnded's !meeting branch (service.go).
 //   - Hello and handshake hooks: s.kernel.Helloed once a hello is kept, s.kernel.Connected once the connection is
 //     up, each on a goroutine of its own (BusHub.onHello); stop hooks: s.kernel.Stopped as BusHub.Serve returns.

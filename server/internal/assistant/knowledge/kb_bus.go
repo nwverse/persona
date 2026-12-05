@@ -24,8 +24,17 @@ import (
 // turn.
 
 // Request answers one of the hub's kb.* calls with the functions the kernel answers it with (module.go); false for any
-// other method.
+// other method, a kb.* one assistantwire does not list as the module's (kb.go) included, so a case added here alone
+// fails its own tests, and TestModuleAnswersTheHubsCallsAsRequestDoes holds the listed ones to the kernel's answers.
+//
+// Only tests call Request, Event and RPCRequest since the bus answers through the kernel (#22702): the root's kb tests
+// and knowledge_ui_test.go, and this package's. They are test hooks outside hooks.go, which archguard's
+// TestComponentTestHooksOnlyShrink does not count: unexport or delete them once those tests ask the kernel
+// (Registry.Answer and Event) or move into this package (#22701).
 func (c *Component) Request(ctx context.Context, method string, params json.RawMessage) (any, bool, error) {
+	if !assistantwire.IsModuleMethod(method) {
+		return nil, false, nil
+	}
 	if out, ok, err := c.RPCRequest(ctx, method, params); ok {
 		return out, true, err
 	}
@@ -110,8 +119,11 @@ func (c *Component) kbArchivedChatsCall(ctx context.Context, p assistantwire.KBP
 }
 
 // Event takes one of the hub's kb.* events with the functions the kernel takes it with (module.go); false for any
-// other.
+// other, one assistantwire does not list as the module's (kb.go) included. A test hook, as Request is.
 func (c *Component) Event(ctx context.Context, name string, params json.RawMessage) (bool, error) {
+	if !assistantwire.IsModuleEvent(name) {
+		return false, nil
+	}
 	switch name {
 	case assistantwire.EventKBKick:
 		return true, c.kickEvent(ctx, params)

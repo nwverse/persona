@@ -1130,8 +1130,8 @@ of entry goes through the same design. The central lists keep the entries they h
   2. the Inbox's routes, bus methods, hooks and snapshot part (S4, #15418), as the module "inbox"
      (`server/internal/assistant/inbox_module.go`);
   3. the knowledge base's bus methods, events, loops and hello and stop hooks (#22702), as the module "knowledge"
-     (`server/internal/assistant/knowledge/module.go`), with the raw bus method and the event, loop, hello and stop
-     slots;
+     (`server/internal/assistant/knowledge/module.go`), with the raw bus method and the event, hello and stop slots,
+     and the `Loop` slot `registerLoop` adds its loops through (#16163);
   4. `registerRoutes` and `registerLoop` (#7891);
   5. `registerTools`, with or just before the Inbox's tools (S5).
 
@@ -1210,10 +1210,11 @@ func (Module) Name() seam.ModuleName { return seam.NewModuleName("saved") }
   error is logged with the event's name, as one of the central cases' is. archguard's
   `TestModuleBusEventsAreNoCentralCase` reads the cases of `BusHub.event` and of each function it hands the name to,
   and fails on a listed name among them.
-- **Loops.** `seam.NewLoop(name, fn)` refuses an empty name, one with a character outside `[a-z0-9-]` and a nil
-  `fn`; `Kernel.Loop` refuses a name its module gave a loop already. `Service.Run` calls `Registry.Loops` once, where it
-  starts its own loops, and each module loop runs on a goroutine of its own until Run's context ends: the knowledge
-  base's archive and history-import loops.
+- **Loops.** `seam.NewLoopName(name)` refuses what `seam.NewModuleName` does; `Kernel.Loop(name, run)` refuses a
+  zero name, a name another loop took (whichever module registered it) and a nil `run`. `Service.Run` calls
+  `Registry.StartLoops` once, after the loops it lists and before `scheduleLoop`, and each registered loop runs on a
+  goroutine of its own until Run's context ends, with no recover around it, as the listed ones have none: the knowledge
+  base's `knowledge-archive` and `knowledge-history` loops.
 - **Tools.** `seam.NewTool(name, fn)` refuses an empty name, one that is not lower-case words of `[a-z0-9]` joined by
   single underscores (`owner_messages`), and a nil `fn`; `Kernel.Tool` refuses a name another module registered.
   `Service.runTool` asks `Registry.RunTool` after its own cases and before the feature modules' tools, so a call has
@@ -1243,7 +1244,7 @@ func (Module) Name() seam.ModuleName { return seam.NewModuleName("saved") }
 - **Sealed.** `New` seals the registry before it returns. `Register`, any slot (`Route`, `Bus`, `Event`, `Tool`,
   `Loop`, `TurnSettled`, `Connected`, `Helloed`, `Stopped`, `Snapshot`) or `Seal` after that is a defect; `Full` and
   `BodyError` stay open, because requests use them, and so do the `Registry` methods that run the slots (`Answer`,
-  `Event`, `RunTool`, `Loops`, `TurnSettled`, `Connected`, `Helloed`, `Stopped`, `Snapshot`).
+  `Event`, `RunTool`, `StartLoops`, `TurnSettled`, `Connected`, `Helloed`, `Stopped`, `Snapshot`).
 - **One catch site.** Each route registered through the kernel is served under `defer defect.Catch(…)` in
   `server/internal/assistant/kernel/seam/dispatch.go`: a defect raised while serving is reported (the assistant logs it
   with its stack) and answered with 500 (`internal`), so that request fails alone and the manager goes on. Any other
@@ -1367,11 +1368,14 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   from its own package.
 - **The first component** is `assistant/knowledge` (#22547): the knowledge base, 27 files moved out of the root with
   the codemod `server/scripts/assistant_extract` (a `report`, `host` and `rewrite` mode over `go/types`; its doc
-  comment says how to replay a move). It is built with `knowledge.New(host, options)` and registers its routes, the
-  hub's kb.* calls and events, its loops and its hello and stop hooks through the kernel as `knowledge.Module`
-  (`server/internal/assistant/kernel/seam`, #22702), so the root wires nothing of it beyond that registration;
-  `knowledge_wire.go` is its `Host` in the root, one line per method. What it still takes through its `Host` that the
-  kernel could carry, and why, is in its `module.go`.
+  comment says how to replay a move). The root builds it with `knowledge.New(host, options)` (`newKnowledge` in
+  `knowledge_wire.go`, its `Host` in the root, one line per method), and it registers its routes, the hub's kb.* calls
+  and events, its loops and its hello and stop hooks through the kernel as `knowledge.Module`
+  (`server/internal/assistant/kernel/seam`, #22702): `New`'s `reg.Register(knowledge.NewModule(…))` is the only
+  central line for those. The root's features still call the component directly, as the port it is (`Get`, `Dir`,
+  `Writable`; `AgentTurn` for an agent's turn the manager saw end itself; `Wake`), and archguard's
+  `TestCentralLinesNameNoKnowledgeCode` keeps it out of `bus.go` and `Service.Run`. What it still takes through its
+  `Host` that the kernel could carry, and why, is in its `module.go`.
   A component's test hooks, the entry points only the root's integration tests still use, live in one `hooks.go` and
   only shrink: `TestComponentTestHooksOnlyShrink` holds their number and
   `TestComponentTestHooksAreNotCalledInProduction` keeps production code off them.
