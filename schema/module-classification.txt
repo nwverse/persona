@@ -458,6 +458,7 @@ apple apple/Packages/PersonaCore core
 apple apple/Packages/PersonaInputKit core
 apple apple/Packages/PersonaKit core
 apple apple/Packages/PersonaModuleAPI core
+apple apple/Packages/PersonaNavigationSchedules core
 apple apple/Packages/PersonaScreenCore screen-share
 apple apple/Packages/PersonaScreenKit screen-share
 apple apple/Packages/PersonaSSH core
