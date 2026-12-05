@@ -64,7 +64,8 @@
         "layout": {"$ref": "#/$defs/Layout", "x-since": 4},
         "review": {"$ref": "#/$defs/Review", "x-since": 5},
         "fallback": {"type": "string", "minLength": 1, "maxLength": 2000, "description": "Plain text for an assistant card: required by CheckAssistantView; not required for extension views."},
-        "pages": {"type": "object", "additionalProperties": {"$ref": "#/$defs/View"}, "description": "Assistant card details keyed by page name; at most 8. A detail page cannot contain pages itself. Push.page refers to this root map."}
+        "pages": {"type": "object", "additionalProperties": {"$ref": "#/$defs/View"}, "description": "Assistant card details keyed by page name; at most 8. A detail page cannot contain pages itself. Push.page refers to this root map."},
+        "counts": {"type": "array", "maxItems": 4, "items": {"$ref": "#/$defs/ViewCount"}, "description": "An assistant card's few numbers that say it at a glance (#23000), in the order drawn: a client that folds the card (a pinned card's bar) shows them beside its title, and keeps them on top as the open card's index. Absent for none. The card's root only: a detail page carries none, and extension views leave it out."}
       },
       "required": ["sections"]
     },
@@ -1254,6 +1255,16 @@
         "action": {"$ref": "#/$defs/Action"}
       },
       "required": ["title", "action"]
+    },
+    "ViewCount": {
+      "description": "One of an assistant card's counts (#23000): how many there are of one thing the card lists, its short label and its named color. The hub's words and color: a client draws them as they come, never counting the card's rows itself.",
+      "type": "object",
+      "properties": {
+        "label": {"type": "string", "minLength": 1, "maxLength": 40},
+        "count": {"type": "integer", "minimum": 0, "maximum": 9999},
+        "color": {"$ref": "#/$defs/Color"}
+      },
+      "required": ["label", "count"]
     },
     "Badge": {
       "type": "object",

@@ -2495,6 +2495,12 @@ export interface View {
    * to this root map.
    */
   pages?: Record<string, View>;
+  /**
+   * An assistant card's few numbers that say it at a glance (#23000), in the order drawn: a client that folds the
+   * card (a pinned card's bar) shows them beside its title, and keeps them on top as the open card's index. Absent
+   * for none. The card's root only: a detail page carries none, and extension views leave it out.
+   */
+  counts?: ViewCount[];
 }
 
 export interface Section {
@@ -3805,6 +3811,16 @@ export interface TableColumn {
 export interface EmptyButton {
   title: string;
   action: Action;
+}
+
+/**
+ * One of an assistant card's counts (#23000): how many there are of one thing the card lists, its short label and its
+ * named color. The hub's words and color: a client draws them as they come, never counting the card's rows itself.
+ */
+export interface ViewCount {
+  label: string;
+  count: number;
+  color?: Color;
 }
 
 export interface Badge {
