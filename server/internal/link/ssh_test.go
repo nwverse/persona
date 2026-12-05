@@ -49,16 +49,17 @@ func TestMain(m *testing.M) {
 }
 
 type standInRun struct {
-	PID     int      `json:"pid"`
-	Args    []string `json:"args"`
-	Forward string   `json:"forward"`
-	Port    string   `json:"port"`
-	Dest    string   `json:"dest"`
+	PID     int       `json:"pid"`
+	Started time.Time `json:"started"`
+	Args    []string  `json:"args"`
+	Forward string    `json:"forward"`
+	Port    string    `json:"port"`
+	Dest    string    `json:"dest"`
 }
 
 func standInSSHMain(args []string) int {
+	rec := standInRun{PID: os.Getpid(), Started: time.Now(), Args: append([]string(nil), args...)}
 	dir := os.Getenv(standInSSHDirEnv)
-	rec := standInRun{PID: os.Getpid(), Args: append([]string(nil), args...)}
 	for i := 0; i < len(args); i++ {
 		switch args[i] {
 		case "-o":
@@ -568,6 +569,22 @@ type gatedDirectListener struct {
 	url      string
 	allowed  atomic.Bool
 	attempts atomic.Int32
+
+	mu        sync.Mutex
+	dialTimes []time.Time
+}
+
+// since returns the arrival times of TLS dials after t.
+func (g *gatedDirectListener) since(t time.Time) []time.Time {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	var times []time.Time
+	for _, at := range g.dialTimes {
+		if at.After(t) {
+			times = append(times, at)
+		}
+	}
+	return times
 }
 
 func newGatedDirectListener(t *testing.T, targetAddr string, startAllowed bool) *gatedDirectListener {
@@ -583,15 +600,15 @@ func newGatedDirectListener(t *testing.T, targetAddr string, startAllowed bool) 
 			if err != nil {
 				return
 			}
-			go g.serve(c, targetAddr)
+			go g.serve(c, targetAddr, time.Now())
 		}
 	}()
 	return g
 }
 
-// serve counts c as an attempt only when it opens with a TLS record: other programs on this machine probe local
-// ports too (a node's port scan, user agent persona-ports; docs/lessons/testing.md).
-func (g *gatedDirectListener) serve(c net.Conn, targetAddr string) {
+// serve records the arrival of c only when it opens with a TLS record. Other programs probe local ports too
+// (a node's port scan, user agent persona-ports, see docs/lessons/testing.md).
+func (g *gatedDirectListener) serve(c net.Conn, targetAddr string, arrived time.Time) {
 	first := make([]byte, 1)
 	_ = c.SetReadDeadline(time.Now().Add(3 * time.Second))
 	if _, err := io.ReadFull(c, first); err != nil || first[0] != 0x16 {
@@ -599,6 +616,9 @@ func (g *gatedDirectListener) serve(c net.Conn, targetAddr string) {
 		return
 	}
 	_ = c.SetReadDeadline(time.Time{})
+	g.mu.Lock()
+	g.dialTimes = append(g.dialTimes, arrived)
+	g.mu.Unlock()
 	g.attempts.Add(1)
 	if !g.allowed.Load() {
 		_ = c.Close()
@@ -656,33 +676,85 @@ func TestSSHRoutingOrderFallbackStickyReconnectAndDirectRecovery(t *testing.T) {
 	cancel1()
 	<-done1
 
-	// Phase 2: direct is down, Always is false -> tries direct first, falls back to SSH; reconnect goes straight to SSH
-	// without trying direct first; once direct comes back, periodic DirectRetryEvery switches back to direct and closes ssh.
+	fallBackThenReconnect := func(ch chan Status, started time.Time) time.Time {
+		t.Helper()
+		stFallback := waitFor(t, ch, connectedVia(KindSSH))
+		firstSSHLink := receiveWithin(t, hub.links, 5*time.Second, "hub did not receive the fallback SSH link")
+		requireThat(t, len(direct.since(started)) > 0, "direct was not tried before falling back to SSH")
+
+		dropped := time.Now()
+		_ = firstSSHLink.conn.Close(websocket.StatusGoingAway, "restart")
+		waitFor(t, ch, func(s Status) bool {
+			return s.State == "connected" && s.Kind == KindSSH && s.Conn > stFallback.Conn
+		})
+		receiveWithin(t, hub.links, 5*time.Second, "hub did not receive the reconnected SSH link")
+		return dropped
+	}
+
+	// Phase 2: keep periodic probes outside the reconnect window so each direct dial in it comes from route selection.
+	// A failed SSH attempt can still fall back to direct after SSH starts.
+	type retryLog struct {
+		at   time.Time
+		text string
+	}
+	var logMu sync.Mutex
+	var retries []retryLog
+	o := Options{Path: path, SSHBin: ssh.bin, PairCheck: 30 * time.Millisecond, DirectRetryEvery: time.Hour,
+		Logf: func(format string, args ...any) {
+			if !strings.HasPrefix(format, "link: ") || !strings.Contains(format, "; next attempt in ") {
+				return
+			}
+			logMu.Lock()
+			defer logMu.Unlock()
+			retries = append(retries, retryLog{at: time.Now(), text: fmt.Sprintf(format, args...)})
+		},
+	}
 	direct.allowed.Store(false)
-	direct.attempts.Store(0)
-	ch2, cancel2, done2 := startReportingRun(Options{Path: path, SSHBin: ssh.bin, PairCheck: 30 * time.Millisecond,
-		DirectRetryEvery: 300 * time.Millisecond}, 128)
-	t.Cleanup(func() { cancel2(); <-done2 })
+	phase2 := time.Now()
+	ch2, stop2 := runLink(t, o)
+	dropped := fallBackThenReconnect(ch2, phase2)
+	stop2()
 
-	stFallback := waitFor(t, ch2, connectedVia(KindSSH))
-	firstSSHLink := <-hub.links
-	afterFallbackAttempts := direct.attempts.Load()
-	requireThat(t, afterFallbackAttempts >= 1, "direct was not tried before falling back to SSH (attempts = %d)", afterFallbackAttempts)
+	var firstSSHStart time.Time
+	runs := ssh.runs()
+	for _, run := range runs {
+		if run.Started.After(dropped) && (firstSSHStart.IsZero() || run.Started.Before(firstSSHStart)) {
+			firstSSHStart = run.Started
+		}
+	}
+	requireThat(t, !firstSSHStart.IsZero(), "no SSH stand-in start recorded after the link dropped at %s (%d runs recorded)", dropped, len(runs))
 
-	// Drop the hub's WebSocket immediately (before DirectRetryEvery fires) while direct is still down: reconnect must go
-	// straight to SSH without dialing direct first.
-	_ = firstSSHLink.conn.Close(websocket.StatusGoingAway, "restart")
-	waitFor(t, ch2, func(s Status) bool {
-		return s.State == "connected" && s.Kind == KindSSH && s.Conn > stFallback.Conn
-	})
-	_ = <-hub.links
-	got := direct.attempts.Load()
-	requireThat(t, got == afterFallbackAttempts, "reconnect after working SSH tried direct first: attempts went from %d to %d", afterFallbackAttempts, got)
-	stickyPID := ssh.runs()[len(ssh.runs())-1].PID
+	dials := direct.since(dropped)
+	for _, at := range dials {
+		requireThat(t, !at.Before(firstSSHStart), "reconnect dialed direct at %s before starting SSH at %s", at, firstSSHStart)
+	}
+	if len(dials) > 0 {
+		var failures []string
+		logMu.Lock()
+		for _, retry := range retries {
+			if !retry.at.Before(firstSSHStart) {
+				failures = append(failures, retry.text)
+			}
+		}
+		logMu.Unlock()
+		if len(failures) == 0 {
+			failures = append(failures, "(no retry error recorded)")
+		}
+		t.Logf("SSH-first reconnect dialed direct %d time(s) after SSH started. Link errors since that start:\n%s",
+			len(dials), strings.Join(failures, "\n"))
+	}
 
-	// Bring direct back: DirectRetryEvery probes direct, reconnects over LAN, and closes the SSH tunnel.
+	// Phase 3: start with the default route order again. Once direct is back, the periodic probe takes over and closes SSH.
+	removeRouteHint(path)
+	o.DirectRetryEvery = 300 * time.Millisecond
+	o.Logf = nil
+	phase3 := time.Now()
+	ch3, _ := runLink(t, o)
+	fallBackThenReconnect(ch3, phase3)
+	runs = ssh.runs()
+	stickyPID := runs[len(runs)-1].PID
 	direct.allowed.Store(true)
-	stRecovered := waitFor(t, ch2, connectedVia("lan"))
+	stRecovered := waitFor(t, ch3, connectedVia("lan"))
 	requireEqual(t, stRecovered.Address, direct.url)
 	waitCondition(t, 3*time.Second, "direct recovery ssh cleanup", func() bool { return !osproc.AliveMine(stickyPID) })
 }
