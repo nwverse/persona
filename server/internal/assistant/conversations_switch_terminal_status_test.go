@@ -15,7 +15,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/conversationlog"
 	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -321,7 +320,7 @@ func TestLogicalSwitchNonTimeoutRejectedNoticesAreIdempotent(t *testing.T) {
 		s, _, st, c := setupPreparing(t, "op-policy-err", false)
 		setSettings(t, s, func(cfg *Settings) { cfg.Leaders = []string{"fresh-chat"} })
 		base := st.Store.(*memStore)
-		base.failKey(guestsKey, errors.New("guest registry unavailable"))
+		base.FailKey(guestsKey, errors.New("guest registry unavailable"))
 		err := s.advanceLogicalSwitch(context.Background(), st, c, nil)
 		if err == nil || !strings.Contains(err.Error(), "guest registry unavailable") {
 			t.Fatalf("expected supervisionInstructions policy error, got %v", err)
@@ -552,15 +551,4 @@ func TestLogicalSwitchNonTimeoutRejectedNoticesAreIdempotent(t *testing.T) {
 			}
 		}
 	})
-}
-
-func TestConversationSwitchToolPromptDescribesAsyncPollingAndTerminalStates(t *testing.T) {
-	for _, lang := range []string{"", "en", "ja"} {
-		tool := prompts.Tool("conversations_switch", lang)
-		for _, want := range []string{"asynchronously", "settled: false", "batch_id", `outcome: "switched"`, "settled: true", `phase: "accepted"`, `phase: "rejected"`, "reason"} {
-			if !strings.Contains(tool.Description, want) {
-				t.Errorf("conversations_switch(%q) description missing %q: %s", lang, want, tool.Description)
-			}
-		}
-	}
 }

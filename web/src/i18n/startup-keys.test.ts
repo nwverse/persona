@@ -36,6 +36,9 @@ import inboxDetailZh from "./locales/zh-Hans/inbox-inboxdetail.json";
 import inboxLineEn from "./locales/en/inbox-inboxline.json";
 import inboxLineJa from "./locales/ja/inbox-inboxline.json";
 import inboxLineZh from "./locales/zh-Hans/inbox-inboxline.json";
+import inboxTaskLinkEn from "./locales/en/inbox-task-link.json";
+import inboxTaskLinkJa from "./locales/ja/inbox-task-link.json";
+import inboxTaskLinkZh from "./locales/zh-Hans/inbox-task-link.json";
 
 describe("startupMatcher", () => {
   const inStartup = startupMatcher(["common", "settings.avatar", "todos.stage_"]);
@@ -87,6 +90,12 @@ describe("startupMatcher", () => {
     }
     expect(inboxDetailZh.linked_task).toBe("关联任务");
     expect(inboxDetailZh.linked_personal_todo).toBe("已加入待办");
+    for (const key of Object.keys(inboxTaskLinkEn)) {
+      expect(configured(`inbox-task-link.${key}`), key).toBe(false);
+    }
+    for (const key of ["action_short", "menu_link_existing", "menu_create_task", "route_agent_if_live", "route_supervisor_first"] as const) {
+      for (const catalog of [inboxTaskLinkEn, inboxTaskLinkJa, inboxTaskLinkZh]) expect(catalog[key], key).toMatch(/\S/);
+    }
   });
 
   it("loads update pipeline copy with Hub settings", () => {
@@ -115,15 +124,15 @@ describe("startupMatcher", () => {
     }
   });
 
-  it("keeps main-chat header feedback eager without loading the new-main dialog's words", () => {
+  it("keeps main-chat header feedback eager and defers clear and new-main action copy", () => {
     const configured = startupMatcher(startup);
     for (const key of [
       "back_to_main", "clear", "clear_failed", "close", "compact", "compacting", "compacted",
-      "compact_failed", "compact_start_failed", "copy_info", "details", "knowledge", "new_main_ellipsis", "new_main_elsewhere",
+      "compact_failed", "compact_start_failed", "copy_info", "details", "knowledge", "new_main_ellipsis",
     ]) expect(configured(`assistant-assistantchat.${key}`), key).toBe(true);
     for (const key of [
       "new_main_done_carried", "new_main_done", "new_main_failed", "new_main_title", "new_main", "new_main_body",
-      "carry_summary", "carry_summary_hint",
+      "carry_summary", "carry_summary_hint", "new_main_elsewhere", "open_archived",
     ]) expect(configured(`assistant-assistantchat.${key}`), key).toBe(false);
   });
 
@@ -142,7 +151,7 @@ describe("startupMatcher", () => {
     }
   });
 
-  it("keeps only the cold engine, workflow, attached-photo and side-panel words in startup", () => {
+  it("keeps only the cold engine, workflow and side-panel words in startup", () => {
     const configured = startupMatcher(startup);
     const catalogs: Record<string, Record<string, string>> = {
       "lib-engines": engineMessages,
@@ -157,7 +166,9 @@ describe("startupMatcher", () => {
         "untitled", "running_in_background", "line_name", "line_more", "agent", "agents_progress", "agent_failed",
         "phase_untitled", "expand_run", "collapse_run",
       ]),
-      "chat-attachedphotos": new Set(["photo", "more_one", "more_other"]),
+      // the photo blocks draw from a chunk of their own (views/chat/LazyPhotos.tsx), which waits for the rest of the
+      // catalog like every lazy import, so their words load with it (#23435)
+      "chat-attachedphotos": new Set(),
       sidepanel: new Set(["back", "background", "close", "conversation_tasks", "conversation_tasks_empty"]),
     };
     for (const [namespace, messages] of Object.entries(catalogs)) {
@@ -195,7 +206,7 @@ describe("startupMatcher", () => {
     expect(configured("chat-composer.dictate")).toBe(true);
     for (const key of [
       "assistant-tasks.tray_finished",
-      "assistant-tasks.tray_needs_you",
+      "lib-state-labels.needs_you",
       "assistant-tasks.tray_review",
       "assistant-tasks.tray_running",
       "assistant-tasks.tray_verify",
@@ -239,8 +250,6 @@ describe("startupMatcher", () => {
       "assistant-tasks.tray_empty_progress",
       "assistant-tasks.tray_empty_review",
       "assistant-tasks.tray_empty_verify",
-      "assistant-tasks.tray_expand",
-      "assistant-tasks.tray_restore",
       "assistant-tasks.tray_shelved_hint",
       "assistant-tasks.tray_shelved_one",
       "assistant-tasks.tray_shelved_other",
@@ -277,7 +286,7 @@ describe("startupMatcher", () => {
       expect(configured(`conversation-menu.${key}`), key).toBe(false);
     }
 
-    for (const key of ["tray_needs_you", "today_failed_n", "start_cause_", "handoff_wake_"]) {
+    for (const key of ["today_failed_n", "start_cause_", "handoff_wake_"]) {
       expect(configured(`assistant-tasks.${key}`), key).toBe(true);
     }
     for (const key of ["plan_start", "plan_waiting", "today_title", "workspace", "perm_default", "dispatch_reason_first", "review_title"]) {

@@ -7,7 +7,15 @@ import { act, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { initI18n } from "../../i18n";
-import type { ExtensionWebBundleClient, WebBundlePageStatus, WebBundlePayload } from "../../lib/extension-web-bundle";
+import { ApiError } from "../../lib/api";
+import {
+  reviewOptionKey,
+  WEB_BUNDLE_GRANT_REVOKED,
+  type ExtensionWebBundleClient,
+  type WebBundlePageStatus,
+  type WebBundlePayload,
+  type WebBundleReviewOption,
+} from "../../lib/extension-web-bundle";
 import { FRAME_SANDBOX } from "../../lib/html-runtime/sanitize";
 
 // Stub runCard so tests exercise host chrome, digest checks, and worker teardown synchronously in jsdom without WASM.
@@ -18,6 +26,15 @@ vi.mock("../../lib/html-runtime/host", async (orig) => {
     runCard: vi.fn(),
   };
 });
+const hubEvents = vi.hoisted(() => new Map<string, Set<(msg: Record<string, unknown>) => void>>());
+vi.mock("../../lib/store", async (orig) => ({
+  ...await orig<typeof import("../../lib/store")>(),
+  onHubEvent(type: string, f: (msg: Record<string, unknown>) => void) {
+    if (!hubEvents.has(type)) hubEvents.set(type, new Set());
+    hubEvents.get(type)!.add(f);
+    return () => hubEvents.get(type)?.delete(f);
+  },
+}));
 
 import { runCard, type RunOptions } from "../../lib/html-runtime/host";
 import { ExtensionWebBundleHost, ExtensionWebBundleView } from "./ExtensionWebBundleHost";
@@ -62,6 +79,29 @@ function makePayload(overrides: Partial<WebBundlePayload> = {}): WebBundlePayloa
   };
 }
 
+function enabledStatus(overrides: Partial<WebBundlePageStatus> = {}): WebBundlePageStatus {
+  return baseStatus({
+    state: "enabled",
+    activation_id: "active-page",
+    grant_id: "active-grant",
+    authorized_at: "2026-12-04T12:05:00Z",
+    receipt: {
+      receipt_id: "r-pass", digest: DIGEST_V1, revision: "fixture-revision-1",
+      verdict: "PASS", report: "Reviewed the example bundle.", reviewed_at: "2026-12-04T12:00:00Z",
+    },
+    ...overrides,
+  });
+}
+
+function clientFor(status: WebBundlePageStatus): ExtensionWebBundleClient {
+  return {
+    getStatus: vi.fn(async () => status), startReview: vi.fn(async () => status),
+    authorize: vi.fn(async () => status), revoke: vi.fn(async () => status),
+    loadBundle: vi.fn(async () => makePayload()),
+    invokeAction: vi.fn(async () => ({ state: "complete" })),
+  };
+}
+
 let container: HTMLDivElement;
 let root: Root | null = null;
 
@@ -83,6 +123,20 @@ function click(el: HTMLElement) {
     el.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
   });
 }
+
+function selectValue(el: HTMLSelectElement, value: string) {
+  act(() => {
+    const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value")!.set!;
+    setter.call(el, value);
+    el.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+}
+
+const REVIEW_OPTIONS: WebBundleReviewOption[] = [
+  { provider: "openai", model: "gpt-5", label: "OpenAI · GPT-5" },
+  { provider: "launcher.codex", model: "codex-mini", effort: "high", label: "Codex Local", default: true },
+  { provider: "anthropic", label: "Claude Direct" },
+];
 
 beforeAll(async () => {
   (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
@@ -249,9 +303,182 @@ describe("ExtensionWebRiskCard", () => {
     click(authBtn);
     expect(onAuthorize).toHaveBeenCalledTimes(1);
   });
+
+  it("hides the review-model picker when options are empty/omitted and renders a read-only pill for a single option", () => {
+    const onStartReview = vi.fn();
+    mount(<ExtensionWebRiskCard status={baseStatus()} onStartReview={onStartReview} onAuthorize={vi.fn()} />);
+    expect(container.querySelector("[data-review-model-row]")).toBeNull();
+    click(byTestId("ext-web-review-btn"));
+    expect(onStartReview).toHaveBeenCalledWith();
+
+    onStartReview.mockClear();
+    mount(
+      <ExtensionWebRiskCard
+        status={baseStatus({ review_options: [REVIEW_OPTIONS[1]] })}
+        onStartReview={onStartReview}
+        onAuthorize={vi.fn()}
+      />,
+    );
+    expect(container.querySelector('[data-testid="ext-web-review-model-select"]')).toBeNull();
+    const readonly = byTestId("ext-web-review-model-readonly");
+    expect(readonly.textContent).toContain("Review model");
+    expect(readonly.textContent).toContain("Codex Local");
+    click(byTestId("ext-web-review-btn"));
+    expect(onStartReview).toHaveBeenCalledWith({
+      provider: "launcher.codex",
+      model: "codex-mini",
+      effort: "high",
+    });
+  });
+
+  it("defaults to the server-marked default option, switches models cleanly, disables while reviewing, and works for retry/re-run", () => {
+    const onStartReview = vi.fn();
+    mount(
+      <ExtensionWebRiskCard
+        status={baseStatus({ review_options: REVIEW_OPTIONS })}
+        onStartReview={onStartReview}
+        onAuthorize={vi.fn()}
+      />,
+    );
+
+    const select = byTestId<HTMLSelectElement>("ext-web-review-model-select");
+    expect(select.disabled).toBe(false);
+    expect(select.value).toBe(reviewOptionKey(REVIEW_OPTIONS[1]));
+    expect(Array.from(select.options).map((o) => o.textContent)).toEqual([
+      "OpenAI · GPT-5",
+      "Codex Local (Default)",
+      "Claude Direct",
+    ]);
+
+    // Switch to an option without model/effort and start review
+    selectValue(select, reviewOptionKey(REVIEW_OPTIONS[2]));
+    click(byTestId("ext-web-review-btn"));
+    expect(onStartReview).toHaveBeenLastCalledWith({ provider: "anthropic" });
+
+    // Disabled while busyAction === "review" or gateState === "reviewing"
+    mount(
+      <ExtensionWebRiskCard
+        status={baseStatus({ review_options: REVIEW_OPTIONS })}
+        busyAction="review"
+        onStartReview={onStartReview}
+        onAuthorize={vi.fn()}
+      />,
+    );
+    expect(byTestId<HTMLSelectElement>("ext-web-review-model-select").disabled).toBe(true);
+
+    mount(
+      <ExtensionWebRiskCard
+        status={baseStatus({
+          review_options: REVIEW_OPTIONS,
+          review_job: { job_id: "j-1", status: "running", digest: DIGEST_V1 },
+        })}
+        onStartReview={onStartReview}
+        onAuthorize={vi.fn()}
+      />,
+    );
+    expect(byTestId<HTMLSelectElement>("ext-web-review-model-select").disabled).toBe(true);
+
+    // Re-run after PASS and Retry after INCOMPLETE can both switch models and re-submit
+    for (const verdict of ["INCOMPLETE", "PASS", "HIGH_RISK"] as const) {
+      mount(
+        <ExtensionWebRiskCard
+          status={baseStatus({
+            state: "reviewed_pending_owner",
+            review_options: REVIEW_OPTIONS,
+            receipt: {
+              receipt_id: `r-${verdict}`,
+              digest: DIGEST_V1,
+              revision: "fixture-revision-1",
+              verdict,
+              report: `Report for ${verdict}`,
+              reviewed_at: "2026-12-05T10:00:00Z",
+            },
+          })}
+          onStartReview={onStartReview}
+          onAuthorize={vi.fn()}
+        />,
+      );
+      const rerunSelect = byTestId<HTMLSelectElement>("ext-web-review-model-select");
+      expect(rerunSelect.disabled).toBe(false);
+      selectValue(rerunSelect, reviewOptionKey(REVIEW_OPTIONS[0]));
+      click(byTestId("ext-web-review-btn"));
+      expect(onStartReview).toHaveBeenLastCalledWith({ provider: "openai", model: "gpt-5" });
+    }
+  });
 });
 
 describe("ExtensionWebBundleHost and ExtensionWebBundleView", () => {
+  it("opens a Persona confirmation outside the iframe and forwards only allowlisted, confirmed actions", async () => {
+    const status = enabledStatus({ tier: "privileged", backend_artifact_digest: "backend",
+      allowed_actions: ["solve", "reset"], destructive_actions: ["reset"] });
+    const client = clientFor(status);
+    const signal = new AbortController().signal;
+    mount(<ExtensionWebBundleHost status={status} payload={makePayload()} client={client} onRevoke={vi.fn()} />);
+    const options = vi.mocked(runCard).mock.lastCall![0];
+    expect(options.info.bridge).toBe("extension_action");
+    expect(await options.onAction!("unlisted", {}, signal)).toBe(false);
+    expect(client.invokeAction).not.toHaveBeenCalled();
+    expect(await options.onAction!("solve", { input: "example" }, signal)).toEqual({ state: "complete" });
+    expect(client.invokeAction).toHaveBeenLastCalledWith("steam", "mahjong-table", "solve", expect.objectContaining({
+      grant_id: status.grant_id, activation_id: status.activation_id, backend_artifact_digest: "backend", confirmed: false,
+    }));
+    let result: ReturnType<NonNullable<RunOptions["onAction"]>>;
+    act(() => { result = options.onAction!("reset", {}, signal); });
+    const dialog = document.querySelector('[role="dialog"]')!;
+    expect(dialog.textContent).toContain("This action can change or remove data.");
+    expect(container.querySelector("iframe")!.contains(dialog)).toBe(false);
+    expect(client.invokeAction).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      (dialog.querySelector('[data-testid="ext-web-confirm-action"]') as HTMLButtonElement).click();
+      expect(await result).toEqual({ state: "complete" });
+    });
+    expect(client.invokeAction).toHaveBeenLastCalledWith("steam", "mahjong-table", "reset", expect.objectContaining({ confirmed: true }));
+  });
+
+  it("synchronously clears the live frame on its Hub grant revocation and rejects a stale enabled status", async () => {
+    const status = enabledStatus();
+    const client = clientFor(status);
+    const terminate = vi.fn();
+    mount(<ExtensionWebBundleView extensionId="steam" pageId="mahjong-table" manager="manager-example"
+      initialStatus={status} client={client} worker={() => ({ terminate }) as unknown as Worker} />);
+    await act(async () => {});
+    const frame = container.querySelector("iframe")!;
+    expect(frame).toBeTruthy();
+    frame.srcdoc = "<p>Previous drawing</p>";
+    const emit = (manager: string, grant: string) => hubEvents.get(WEB_BUNDLE_GRANT_REVOKED)?.forEach(
+      (receive) => receive({ manager, grant_id: grant }),
+    );
+    act(() => { emit("manager-other", "active-grant"); emit("manager-example", "old-grant"); });
+    expect(terminate).not.toHaveBeenCalled();
+    await act(async () => {
+      emit("manager-example", "active-grant");
+      expect(terminate).toHaveBeenCalledTimes(1);
+      expect(frame.srcdoc).toBe("");
+      expect(container.querySelector("iframe")).toBeNull();
+      expect(container.querySelector("[data-extension-web-risk-card]")).toBeTruthy();
+    });
+    expect(client.getStatus).toHaveBeenCalledTimes(1);
+    expect(client.loadBundle).toHaveBeenCalledTimes(1);
+    expect(container.querySelector("iframe")).toBeNull();
+  });
+
+  it("never loads an initial status whose grant was revoked before the queued render", async () => {
+    const status = enabledStatus();
+    const client = clientFor(status);
+    let reply!: (status: WebBundlePageStatus) => void;
+    vi.mocked(client.getStatus).mockReturnValueOnce(new Promise((resolve) => { reply = resolve; }));
+    mount(<ExtensionWebBundleView extensionId="steam" pageId="mahjong-table" manager="manager-example" client={client} />);
+    await act(async () => {
+      reply(status);
+      await Promise.resolve();
+      for (const receive of hubEvents.get(WEB_BUNDLE_GRANT_REVOKED) ?? []) {
+        receive({ manager: "manager-example", grant_id: status.grant_id });
+      }
+    });
+    expect(container.querySelector("[data-extension-web-risk-card]")).toBeTruthy();
+    expect(client.loadBundle).not.toHaveBeenCalled();
+  });
+
   it("renders unforgeable host chrome outside sandbox iframe and terminates worker immediately on revoke", () => {
     const terminate = vi.fn();
     const fakeWorker = () => ({ terminate, postMessage: vi.fn() }) as unknown as Worker;
@@ -466,6 +693,7 @@ describe("ExtensionWebBundleHost and ExtensionWebBundleView", () => {
       }),
       revoke: vi.fn(() => new Promise<WebBundlePageStatus>((resolve) => { acknowledgeRevoke = resolve; })),
       loadBundle: vi.fn(async () => makePayload()),
+      invokeAction: vi.fn(),
     };
 
     mount(
@@ -520,7 +748,9 @@ describe("ExtensionWebBundleHost and ExtensionWebBundleView", () => {
       revision: "fixture-revision-1",
       manager: undefined,
     });
-    expect(client.loadBundle).toHaveBeenCalledWith("steam", "mahjong-table", { digest: DIGEST_V1, manager: undefined });
+    expect(client.loadBundle).toHaveBeenCalledWith("steam", "mahjong-table", {
+      digest: DIGEST_V1, manager: undefined, signal: expect.any(AbortSignal),
+    });
 
     // 5. Revoke -> immediately terminates worker and returns to locked Risk Card
     await act(async () => {
@@ -537,5 +767,160 @@ describe("ExtensionWebBundleHost and ExtensionWebBundleView", () => {
     await act(async () => acknowledgeRevoke(baseStatus({ state: "reviewed_pending_owner", revision: "fixture-revision-2" })));
     await vi.waitFor(() => expect(byTestId<HTMLButtonElement>("ext-web-authorize-btn").disabled).toBe(true));
     expect(client.revoke).toHaveBeenCalledTimes(1);
+  });
+
+  it("preserves manual reviewer selection across polls and resets when options disappear or digest changes", async () => {
+    const optionsV1 = REVIEW_OPTIONS;
+    const optionsWithoutAnthropic = REVIEW_OPTIONS.slice(0, 2);
+    let pollStatus = baseStatus({
+      review_options: optionsV1,
+      review_job: { job_id: "j-poll", status: "running", digest: DIGEST_V1 },
+    });
+    const client: ExtensionWebBundleClient = {
+      getStatus: vi.fn(async () => pollStatus),
+      // Mirrors the server's POST /review reply which omits review_options.
+      startReview: vi.fn(async () => baseStatus({ review_job: { job_id: "j-poll", status: "running", digest: DIGEST_V1 } })),
+      authorize: vi.fn(async () => baseStatus()),
+      revoke: vi.fn(async () => baseStatus()),
+      loadBundle: vi.fn(async () => makePayload()),
+      invokeAction: vi.fn(async () => ({ state: "complete" })),
+    };
+
+    mount(
+      <ExtensionWebBundleView
+        extensionId="steam"
+        pageId="mahjong-table"
+        initialStatus={baseStatus({ review_options: optionsV1 })}
+        client={client}
+      />,
+    );
+
+    const select = byTestId<HTMLSelectElement>("ext-web-review-model-select");
+    expect(select.value).toBe(reviewOptionKey(optionsV1[1]));
+
+    // Manually select Claude Direct and start review
+    selectValue(select, reviewOptionKey(optionsV1[2]));
+    expect(select.value).toBe(reviewOptionKey(optionsV1[2]));
+
+    vi.useFakeTimers();
+    try {
+      await act(async () => {
+        byTestId("ext-web-review-btn").dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+        await Promise.resolve();
+      });
+      expect(client.startReview).toHaveBeenCalledWith("steam", "mahjong-table", {
+        digest: DIGEST_V1,
+        revision: "fixture-revision-1",
+        manager: undefined,
+        reviewer: { provider: "anthropic" },
+      });
+      // Picker stays visible, disabled, and keeps the user's pick even though POST /review omitted review_options
+      const duringReview = byTestId<HTMLSelectElement>("ext-web-review-model-select");
+      expect(duringReview.disabled).toBe(true);
+      expect(duringReview.value).toBe(reviewOptionKey(optionsV1[2]));
+
+      // First poll still includes Claude Direct -> manual selection preserved
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2100);
+      });
+      expect(byTestId<HTMLSelectElement>("ext-web-review-model-select").value).toBe(reviewOptionKey(optionsV1[2]));
+
+      // Next poll drops Claude Direct and completes review -> resets cleanly to server default (Codex Local)
+      pollStatus = baseStatus({
+        state: "reviewed_pending_owner",
+        review_options: optionsWithoutAnthropic,
+        receipt: {
+          receipt_id: "r-pass-2",
+          digest: DIGEST_V1,
+          revision: "fixture-revision-1",
+          verdict: "PASS",
+          report: "Looks safe.",
+          reviewed_at: "2026-12-05T10:05:00Z",
+        },
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2100);
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+
+    expect(byTestId<HTMLSelectElement>("ext-web-review-model-select").value).toBe(reviewOptionKey(optionsWithoutAnthropic[1]));
+    expect(byTestId<HTMLSelectElement>("ext-web-review-model-select").disabled).toBe(false);
+
+    // Selecting another option then upgrading to a new digest resets cleanly to the default
+    selectValue(byTestId<HTMLSelectElement>("ext-web-review-model-select"), reviewOptionKey(optionsWithoutAnthropic[0]));
+    expect(byTestId<HTMLSelectElement>("ext-web-review-model-select").value).toBe(reviewOptionKey(optionsWithoutAnthropic[0]));
+    mount(
+      <ExtensionWebBundleView
+        extensionId="steam"
+        pageId="mahjong-table"
+        initialStatus={baseStatus({ digest: DIGEST_V2, revision: "fixture-revision-2", review_options: optionsWithoutAnthropic })}
+        client={client}
+      />,
+    );
+    expect(byTestId<HTMLSelectElement>("ext-web-review-model-select").value).toBe(reviewOptionKey(optionsWithoutAnthropic[1]));
+  });
+
+  it("shows a localized inline error and refreshes stale options on 400 web_bundle_invalid_reviewer", async () => {
+    const staleOptions: WebBundleReviewOption[] = [
+      { provider: "launcher.codex", model: "codex-old", label: "Codex Old", default: true },
+      { provider: "openai", model: "gpt-5", label: "OpenAI · GPT-5" },
+    ];
+    const freshOptions: WebBundleReviewOption[] = [
+      { provider: "openai", model: "gpt-5", label: "OpenAI · GPT-5", default: true },
+      { provider: "anthropic", model: "claude-sonnet", label: "Claude Direct" },
+    ];
+    const client: ExtensionWebBundleClient = {
+      getStatus: vi.fn(async () => baseStatus({ review_options: freshOptions })),
+      startReview: vi.fn()
+        .mockRejectedValueOnce(new ApiError(400, "invalid request", { code: "web_bundle_invalid_reviewer" }))
+        .mockResolvedValueOnce(baseStatus({ review_job: { job_id: "j-fresh", status: "running", digest: DIGEST_V1 } })),
+      authorize: vi.fn(async () => baseStatus()),
+      revoke: vi.fn(async () => baseStatus()),
+      loadBundle: vi.fn(async () => makePayload()),
+      invokeAction: vi.fn(async () => ({ state: "complete" })),
+    };
+
+    mount(
+      <ExtensionWebBundleView
+        extensionId="steam"
+        pageId="mahjong-table"
+        initialStatus={baseStatus({ review_options: staleOptions })}
+        client={client}
+      />,
+    );
+
+    const select = byTestId<HTMLSelectElement>("ext-web-review-model-select");
+    expect(select.value).toBe(reviewOptionKey(staleOptions[0]));
+
+    await act(async () => {
+      byTestId("ext-web-review-btn").dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    await vi.waitFor(() => {
+      expect(container.querySelector('[role="alert"]')?.textContent).toContain("no longer available");
+    });
+    expect(client.getStatus).toHaveBeenCalledTimes(1);
+    const refreshedSelect = byTestId<HTMLSelectElement>("ext-web-review-model-select");
+    expect(Array.from(refreshedSelect.options).map((o) => o.textContent)).toEqual([
+      "OpenAI · GPT-5 (Default)",
+      "Claude Direct",
+    ]);
+    expect(refreshedSelect.value).toBe(reviewOptionKey(freshOptions[0]));
+
+    // User can immediately start review with the refreshed default model
+    await act(async () => {
+      byTestId("ext-web-review-btn").dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+      await Promise.resolve();
+    });
+    expect(client.startReview).toHaveBeenLastCalledWith("steam", "mahjong-table", {
+      digest: DIGEST_V1,
+      revision: "fixture-revision-1",
+      manager: undefined,
+      reviewer: { provider: "openai", model: "gpt-5" },
+    });
   });
 });

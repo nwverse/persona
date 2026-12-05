@@ -13,21 +13,24 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ItemManager, useKnownDefault } from "../../lib/manager-choice";
 import { hasEvent, itemAtUid } from "../../lib/inbox-events";
-import { agentDraft, isDone, itemKey, kindLabel, muteItem, setDone, shortTime, useInbox, useUnsentReply, type InboxItem } from "../../lib/inbox";
+import { agentDraft, isDone, itemKey, kindLabel, muteItem, setDone, useInbox, useUnsentReply, type InboxItem } from "../../lib/inbox";
 import { lineSummary } from "../../lib/inbox-markdown";
 import { agentWorking, canDraft, labelIsUrgent, muteShortName, muteTitle, openTitle, openURL, policyMenuTitle, sourceLine } from "../../lib/inbox-page";
 import { rowMeta } from "../../lib/inbox-now";
 import { dueMenu, openTodoDialog } from "./InboxTodoDialog";
+import { openLinkTaskDialog, preloadInboxTaskDialogs, taskActionMenu } from "./InboxTaskDialogsHost";
 import { openFolderDialog, useFoldersShown } from "./InboxFolders";
 import { openPolicyDialog } from "./PolicyDialog";
 import { useInboxItemPlace } from "../../lib/extension-slots";
 import { PHONE, useMedia } from "../../lib/viewport";
 import { backToInboxList } from "../../lib/inbox-nav";
-import { canAddInboxTodo, useInboxWorkScope } from "../../lib/inbox-work";
+import { canAddInboxTodo, canLinkInboxTask, readPersonalTodoSections, useInboxWorkScope } from "../../lib/inbox-work";
 import { useCloseOnBack } from "../../lib/back-close";
 import { useInboxView } from "../../lib/inbox-view-memory";
 import { hubTranslation, useTranslatePrefs } from "../../lib/translate";
 import { t } from "../../i18n";
+import { when } from "../../lib/format";
+import { When } from "../../ui/When";
 import { Button, cx, IconButton, Loading, Menu, useMenu, type MenuItem } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 import { ConnectorBody, openSystem, safeSystemURL } from "./ConnectorThread";
@@ -99,7 +102,9 @@ function ItemDetail({ item, loaded, keys }: { item?: InboxItem; loaded: boolean;
   const [ownShown, setOwnShown] = useState(false); // under an extension's page: it fell back to the item's own body
   const moreMenu = useMenu();
   const todoMenu = useMenu();
+  const taskMenu = useMenu();
   const todoButton = useRef<HTMLButtonElement>(null);
+  const taskButton = useRef<HTMLButtonElement>(null);
   const field = useRef<HTMLTextAreaElement>(null);
   const bar = useRef<BarControl | null>(null);
   // the item's own read: what its manager offers for handing it off (#19151); not for the assistant's own rows
@@ -165,6 +170,15 @@ function ItemDetail({ item, loaded, keys }: { item?: InboxItem; loaded: boolean;
   }
   const done = isDone(item);
   const offerTodo = !done && canAddInboxTodo(workScope);
+  const offerTaskLink = canLinkInboxTask(workScope);
+  const openTodoDropdown = (anchor: HTMLElement | null) => {
+    if (anchor && workScope.personalTodos) void readPersonalTodoSections(workScope.manager);
+    todoMenu.openAt(anchor);
+  };
+  const openTaskDropdown = (anchor: HTMLElement | null) => {
+    if (anchor) preloadInboxTaskDialogs();
+    taskMenu.openAt(anchor);
+  };
   const ref = item.external_path?.[0];
   const connectSource = () => { if (ref) setBindingSource({ ref, label: item.where || item.title }); };
   const label = kindLabel(item);
@@ -173,7 +187,6 @@ function ItemDetail({ item, loaded, keys }: { item?: InboxItem; loaded: boolean;
   const draft = item.suggestion ? undefined : agentDraft(item);
   const hasDraft = Boolean((draft && !done) || unsentDraft);
   const translated = hubTranslation(item, prefs);
-  const time = shortTime(item.updated_at);
   const detailMeta = item.where ? rowMeta(item) : sourceLine(item);
   const canPin = Boolean(item.lark) && (chatAside || ((!embed || originalOpen) && (embed || !place || ownShown) && (!showEvent || embed)));
   const toggleOriginal = () => {
@@ -213,9 +226,10 @@ function ItemDetail({ item, loaded, keys }: { item?: InboxItem; loaded: boolean;
   const draftChip = canDraft(item) && (!readOnly || hasDraft) ? { label: draft && !done ? t("inbox-inboxdetail.view_draft") : t("inbox-quick.draft_reply"), open: () => setDialog("draft") } : undefined;
   const openTarget = safeSystemURL(openURL(item));
   const larkOpen = item.source === "larkcli" && openTarget ? openTarget : undefined;
-  // ⋯: what is not one of the two buttons, the to-do's due times on a phone first
+  // ⋯: what is not one of the header buttons; on a phone task linking and to-dos fold in first
   const moreRows: MenuItem[] = [
-    ...(offerTodo && phone ? [{ key: "todo", label: t("inbox-inboxlist.todo_add_short"), icon: "todo" as const, children: dueMenu([item]), onSelect: () => openTodoDialog([item]) }] : []),
+    ...(offerTaskLink && phone ? [{ key: "task-link", label: t("inbox-task-link.action_short"), icon: "link" as const, children: taskActionMenu([item]), onSelect: () => openLinkTaskDialog([item]) }] : []),
+    ...(offerTodo && phone ? [{ key: "todo", label: t("inbox-inboxlist.todo_add_short"), icon: "todo" as const, children: dueMenu([item], { personalTodos: workScope.personalTodos }), onSelect: () => openTodoDialog([item]) }] : []),
     // answered in the source's own app (a CI run has nothing to answer)
     ...(openTarget && !larkOpen ? [{ key: "open", label: openTitle(item), icon: "external" as const, onSelect: () => openSystem(openTarget.href) }] : []),
     ...(larkOpen ? [{ key: "open", label: larkOpen.href.startsWith("https://applink.larksuite.com/") ? t("inbox-inboxdetail.open_in_lark") : t("inbox-inboxdetail.open_in_feishu"), icon: "external" as const, onSelect: () => openSystem(larkOpen.href) }] : []),
@@ -231,7 +245,7 @@ function ItemDetail({ item, loaded, keys }: { item?: InboxItem; loaded: boolean;
   const presets = handOff ? handOffPresets(page?.handoff) : [];
   keyActions.current = {
     done: done ? undefined : markDone,
-    todo: offerTodo ? () => (todoButton.current ? todoMenu.openAt(todoButton.current) : openTodoDialog([item])) : undefined,
+    todo: offerTodo ? () => (todoButton.current ? openTodoDropdown(todoButton.current) : openTodoDialog([item])) : undefined,
     background: handOff ? () => {
       const p = backgroundPreset(presets);
       if (p) bar.current?.ask(p);
@@ -258,11 +272,11 @@ function ItemDetail({ item, loaded, keys }: { item?: InboxItem; loaded: boolean;
   return (
     <ItemManager.Provider value={item.manager}>
       <div className="flex h-full min-h-0 flex-col" key={item.id}>
-        <div className="shrink-0 border-b border-line px-4 pt-4 pb-3 sm:px-6">
+        <div className="@container/detail-head shrink-0 border-b border-line px-4 pt-4 pb-3 sm:px-6">
           <div className="mx-auto max-w-[760px]">
-            <div className="flex items-start gap-3">
+            <div className="flex flex-wrap items-start gap-x-3 gap-y-2">
               <ItemAvatar it={item} size={36} />
-              <div className="min-w-0 flex-1">
+              <div className="min-w-0 flex-1 basis-44">
                 {/* where a narrow page puts the keyboard when the item opens (Inbox.tsx), so its ring shows there. A phone
                     wraps the title in full whatever its source, not cut to a few letters beside Done */}
                 <h2 tabIndex={-1} data-item-title className={cx("flex min-w-0 items-center gap-2 rounded-chip text-[15px] font-semibold text-ink outline-none focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent", phone && "flex-wrap gap-y-1")}>
@@ -270,31 +284,49 @@ function ItemDetail({ item, loaded, keys }: { item?: InboxItem; loaded: boolean;
                   {label && <Tag urgent={labelIsUrgent(item)}>{label}</Tag>}
                 </h2>
                 {/* with a place, the small line gives way to Original / Handling (at its end); an older item keeps its
-                    time right after where it came from, "Lark · DM · 08:29": the words take only their width, so the
-                    time no longer sits at the far end as a stray " · 08:29" (audit item 60), and on a narrow screen the
+                    time right after where it came from, "Lark · DM · 3 hours ago": the words take only their width, so the
+                    time no longer sits at the far end as a stray " · 3 hours ago" (audit item 60), and on a narrow screen the
                     words are cut before it, which stays whole */}
                 <p className="mt-0.5 flex min-w-0 items-center text-[12px] text-ink-3" data-detail-meta>
                   <span className="min-w-0 truncate">{detailMeta}</span>
-                  {!item.where && time && <span className="shrink-0 whitespace-pre">{detailMeta ? ` · ${time}` : time}</span>}
+                  {!item.where && when(item.updated_at) && <span className="shrink-0 whitespace-pre">{detailMeta && " · "}<When at={item.updated_at} /></span>}
                   {sourceToggle}
                 </p>
               </div>
-              {offerTodo && !phone && (
-                <Button ref={todoButton} tone="secondary" icon="todo" expanded={Boolean(todoMenu.anchor)} title={withKey(t("inbox-inboxlist.todo_add_short"), "T")} onClick={() => todoMenu.openAt(todoMenu.anchor ? null : todoButton.current)}>
-                  {t("inbox-inboxlist.todo_add_short")}
-                  <Icon name="chevron" size={11} className="-mr-0.5 text-ink-3" />
-                </Button>
-              )}
-              {offerTodo && todoMenu.anchor && <Menu anchor={todoMenu.anchor} onClose={todoMenu.close} align="right" width={200} items={dueMenu([item])} />}
-              {done ? (
-                <Button tone="secondary" icon="inbox" onClick={() => void setDone(item, false)}>{t("inbox-inboxdetail.move_back")}</Button>
-              ) : (
-                <Button tone="primary" icon="check" title={withKey(t("inbox-inboxdetail.done"), "E")} onClick={markDone}>
-                  {t("inbox-inboxdetail.done")}
-                </Button>
-              )}
-              <IconButton icon="more" label={t("inbox-inboxdetail.more")} onClick={moreMenu.open} active={Boolean(moreMenu.anchor)} size={32} />
-              {moreMenu.anchor && <Menu anchor={moreMenu.anchor} onClose={moreMenu.close} align="right" width={240} items={moreRows} />}
+              <div className="ml-auto flex shrink-0 items-center gap-1.5" data-testid="inbox-detail-actions">
+                {offerTaskLink && !phone && (
+                  <Button
+                    ref={taskButton}
+                    tone="secondary"
+                    icon="link"
+                    expanded={Boolean(taskMenu.anchor)}
+                    testId="inbox-link-task-trigger"
+                    onClick={() => openTaskDropdown(taskMenu.anchor ? null : taskButton.current)}
+                  >
+                    {t("inbox-task-link.action_short")}
+                    <Icon name="chevron" size={11} className="-mr-0.5 text-ink-3" />
+                  </Button>
+                )}
+                {offerTaskLink && taskMenu.anchor && (
+                  <Menu anchor={taskMenu.anchor} onClose={taskMenu.close} align="right" width={200} items={taskActionMenu([item])} />
+                )}
+                {offerTodo && !phone && (
+                  <Button ref={todoButton} tone="secondary" icon="todo" expanded={Boolean(todoMenu.anchor)} testId="inbox-add-todo-trigger" title={withKey(t("inbox-inboxlist.todo_add_short"), "T")} onClick={() => openTodoDropdown(todoMenu.anchor ? null : todoButton.current)}>
+                    {t("inbox-inboxlist.todo_add_short")}
+                    <Icon name="chevron" size={11} className="-mr-0.5 text-ink-3" />
+                  </Button>
+                )}
+                {offerTodo && todoMenu.anchor && <Menu anchor={todoMenu.anchor} onClose={todoMenu.close} align="right" width={216} items={dueMenu([item], { personalTodos: workScope.personalTodos })} />}
+                {done ? (
+                  <Button tone="secondary" icon="inbox" onClick={() => void setDone(item, false)}>{t("inbox-inboxdetail.move_back")}</Button>
+                ) : (
+                  <Button tone="primary" icon="check" title={withKey(t("inbox-inboxdetail.done"), "E")} onClick={markDone}>
+                    {t("inbox-inboxdetail.done")}
+                  </Button>
+                )}
+                <IconButton icon="more" label={t("inbox-inboxdetail.more")} onClick={moreMenu.open} active={Boolean(moreMenu.anchor)} size={32} />
+                {moreMenu.anchor && <Menu anchor={moreMenu.anchor} onClose={moreMenu.close} align="right" width={240} items={moreRows} />}
+              </div>
             </div>
             <InboxTaskLinks item={item} scope={workScope} />
             {item.summary && !showEvent && (

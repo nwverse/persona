@@ -1,14 +1,13 @@
 import { inputMethod } from '@kit.IMEKit';
 import { KeyCode } from '@kit.InputKit';
 import { unifiedDataChannel, uniformTypeDescriptor } from '@kit.ArkData';
-import { COMPOSER_GLOW_OUTSET, PhoneComposerGlow } from './PhoneComposerGlow';
+import { PhoneComposerGlow } from './PhoneComposerGlow';
 import { PhoneChatForward } from '../models/PhoneChatForward';
 import { PhoneChatPickBar, PhoneChatForwardTray, PhoneForwardSentCard } from './PhoneChatForward';
 import { SessionComposerModeChip } from './SessionComposerModeChip';
 import { ComposerSize, restingComposerSize, ComposerReadingSize, composerReadingSize, composerTypeSample, CompactDraftRoom, compactDraftRoom } from '../core/ComposerSize';
 import { PhoneMessageLift, PhoneMessageLiftHost, PhoneLiftPresentation } from './PhoneMessageLift';
 import { MessageLiftFrame } from '../core/MessageLift';
-import { PhoneDictationControl } from './PhoneDictationControl';
 import { ConversationRecap } from './ConversationRecap';
 import { AssistantWelcome } from './AssistantWelcome';
 import { agentBrand, agentBrandColor } from '../design/AgentBrand';
@@ -33,6 +32,7 @@ import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironm
 import { DeviceLook, deviceLook } from '../models/DeviceLook';
 import { nativeMessageTheme } from '../design/LookTheme';
 import { AssistantMessage } from './AssistantMessage';
+import { OfflineQueueBanner } from './OfflineQueueBanner';
 import { AgentEventLine } from './AgentEventLine';
 import { agentEventDisplay, AgentEventDisplay, eventClock, recordedDuration, sessionIssueDisplay } from '../core/AgentEvents';
 import { transcriptRecord } from '../core/Domain';
@@ -133,6 +133,9 @@ import type { BubbleFoldDecision } from '../core/BubbleFold';
 import { buildEdgeScrubMarks } from '../core/EdgeScrub';
 import type { EdgeScrubMark, EdgeScrubSourceLine } from '../core/EdgeScrub';
 import { ChatEdgeScrubOverlay } from './ChatEdgeScrubOverlay';
+import { ImportantTurnsSheet } from './ImportantTurnsSheet';
+import type { HighlightTurnItem } from '../core/TimelineHighlights';
+import { TimelineHighlightsStore, type HighlightJumpHost } from '../models/TimelineHighlightsStore';
 import { canMutateQueueIndex, extractComposerQueue, mergeQueuedTakeBackDraft, queueKeepSwapped, queueKeepWithout } from '../core/ComposerQueue';
 import type { ComposerQueueState } from '../core/ComposerQueue';
 import { ComposerTopStrip } from './ComposerTopStrip';
@@ -150,15 +153,14 @@ import {
 } from '../core/DragDropPayload';
 import type { CrossPaneDropPayload } from '../core/DragDropPayload';
 import {
-  ComposerFieldHoldCatcher,
-  ComposerTalkCapsuleButton,
-  ComposerTalkFloatingBubble,
-  ComposerTalkModeButton
-} from './ComposerTalkCapsule';
+  ConversationDictationButton,
+  ConversationTalkCapsuleStrip,
+  ConversationTalkModeControl,
+  ConversationVoiceCoordinator,
+  ConversationVoiceHost,
+  ConversationVoiceStartButton
+} from './ConversationVoiceHost';
 import type { ComposerFieldHoldCallbacks } from './ComposerTalkCapsule';
-import { VoiceBar } from './VoiceBar';
-import { DeviceFeatures, deviceFeatures } from '../models/DeviceFeatures';
-import type { TalkCapsulePhase, TalkReleaseZone } from '../core/TalkCapsuleState';
 import {
   DiagnosticLineLike,
   SessionContextDiagnostic,
@@ -399,12 +401,15 @@ export struct Conversation {
   @Param actionsVisible: boolean = false;
   @Param actionsRequest: number = 0;
   @Event onOpenTriage: () => void = () => {};
+  @Event onOpenVoiceSettings: (page: string, row: ResourceRow) => void = (_page: string, _row: ResourceRow): void => {};
   @Event onPlace: (name: string) => void = () => {};
   @Event onOpenComputer: (row: ResourceRow) => void = () => {};
+  @Event onOpenInChatScreen: (row: ResourceRow) => void = () => {};
   @Event onShowActions: () => void = () => {};
   @Event onHideActions: (request: number) => void = () => {};
   @Param askSideRequest: number = 0;
   @Param assistantModelRequest: number = 0;
+  @Param importantTurnsRequest: number = 0;
   @Local private engineStretches: EngineStretchesLoader = new EngineStretchesLoader();
   @Local private askSideOpen: boolean = false;
   @Local private sideListOpen: boolean = false;
@@ -413,10 +418,13 @@ export struct Conversation {
   @Local private pendingSideRow: ResourceRow | undefined = undefined;
   @Local private assistantModelSheetOpen: boolean = false;
   @Local private assistantModelSwitchMode: boolean = false;
+  @Local private importantTurnsOpen: boolean = false;
+  @Local private highlightsStore: TimelineHighlightsStore = new TimelineHighlightsStore();
   @Local private modeMenuRequest: number = 0;
   private sideContextTarget: string = '';
   private handledAskSideRequest: number = 0;
   private handledAssistantModelRequest: number = 0;
+  private handledImportantTurnsRequest: number = 0;
   @Event admission: () => boolean = (): boolean => true;
   @Event onOpenCard: (itemId: string, kind: string) => void = () => {};
   @Event onLongDraftHeader: (floating: boolean) => void = () => {};
@@ -440,18 +448,7 @@ export struct Conversation {
   private droppedChipsTargetKey: string = '';
   private inlineTextInputActive: boolean = false;
   private pageTextInputActive: boolean = false;
-  @Local private talkMode: boolean = false;
-  @Local private talkOverlayVisible: boolean = false;
-  @Local private talkOverlayPhase: TalkCapsulePhase = 'idle';
-  @Local private talkOverlayZone: TalkReleaseZone = 'release-send';
-  @Local private talkOverlayHeard: string = '';
-  @Local private talkOverlayTranscribing: boolean = false;
-  @Local private talkOverlayPulse: number = 0;
-  @Local private fieldHoldActive: boolean = false;
-  @Local private device: DeviceFeatures = deviceFeatures;
-  private readonly fieldHoldCatcher: ComposerFieldHoldCatcher = new ComposerFieldHoldCatcher();
-  private fieldHoldTouchX: number = 0;
-  private fieldHoldTouchY: number = 0;
+  @Local private voiceHost: ConversationVoiceCoordinator = new ConversationVoiceCoordinator();
   @Local private handPref: NativeHandPreference = nativeHandPreference;
   @Local private readAloud: NativeReadAloudController = nativeReadAloud;
   @Local private translationStore: ReplyTranslationStore = replyTranslationStore;
@@ -675,9 +672,7 @@ export struct Conversation {
   private syncReading(): void {
     const key = JSON.stringify([this.model.scope(), this.model.target()]);
     if (!this.active || this.readingKey === key) return;
-    this.talkMode = false; this.talkOverlayVisible = false; this.talkOverlayHeard = ''; this.talkOverlayTranscribing = false;
-    this.fieldHoldActive = false;
-    this.fieldHoldCatcher?.cancel();
+    this.voiceHost?.reset();
     this.saveReading();
     this.manuallyReading = false; this.selectedReadingLine = ''; this.lastManualAnchor = undefined;
     this.documents = new ConversationMarkdownCache();
@@ -1446,7 +1441,7 @@ export struct Conversation {
   private trailingActionWidth(size: number): number {
     const explicitlyExpanded = this.fieldFocused || this.modeMenuOpen || this.model.draft.length > 0 ||
       this.attachments.attachments.length > 0 || !!this.model.sourceContext;
-    const micWidth = this.talkMode && !explicitlyExpanded && this.composerAvailable() ? 0 : size;
+    const micWidth = this.voiceHost?.talkMode && !explicitlyExpanded && this.composerAvailable() ? 0 : size;
     return micWidth + (this.hasComposerAction() ? Tokens.touch : 0);
   }
   private expandedComposer(): boolean {
@@ -1869,6 +1864,21 @@ export struct Conversation {
       }
     }
   }
+  @Monitor('importantTurnsRequest') importantTurnsTriggered(): void {
+    if (this.importantTurnsRequest <= this.handledImportantTurnsRequest) return;
+    this.handledImportantTurnsRequest = this.importantTurnsRequest;
+    if (this.active && this.model.isChat() && this.model.timelineHighlights === true) { this.importantTurnsOpen = true; this.highlightsStore.refresh(this.model, () => this.active, () => this.mounted, true); }
+  }
+  @Monitor('active', 'model.selected', 'model.connected', 'model.timelineHighlights') timelineHighlightsScopeChanged(): void {
+    if (this.model.timelineHighlights !== true && this.importantTurnsOpen) this.importantTurnsOpen = false;
+    this.highlightsStore.refresh(this.model, () => this.active, () => this.mounted, false);
+  }
+  @Monitor('model.starredRevision') timelineHighlightsStarredChanged(): void { this.highlightsStore.refresh(this.model, () => this.active, () => this.mounted, true); }
+  @Monitor('model.timelineHighlightsRevision') timelineHighlightsServerEvent(): void {
+    const conv = this.model.timelineHighlightsEventConversation, sid = this.model.selected.session || this.model.selected.id;
+    if (!conv || conv === sid) this.highlightsStore.refresh(this.model, () => this.active, () => this.mounted, true);
+  }
+  @Monitor('model.messages', 'model.pendingDecisions') timelineHighlightsActivityChanged(): void { this.highlightsStore.onActivityChanged(this.model, () => this.active, () => this.mounted); }
   @Monitor('model.sideLanding')
   sideLandingChanged(): void {
     this.consumeSideLanding();
@@ -2180,15 +2190,28 @@ export struct Conversation {
   draftEditorContextChanged(): void {
     if (this.draftEditorOpen && !this.draftEditorCurrent()) { this.refocusInline = false; this.draftEditorOpen = false; }
   }
-  private primaryEnabled(): boolean {
-    return this.sendCurrent() && (this.primaryStop() || this.model.canSend() && !this.model.stopPending() && !this.sending &&
-      !this.attachments.busy && !this.model.draftLoading && (this.model.draft.trim().length > 0 || this.attachments.attachments.length > 0 || this.model.hasSendableContext()) &&
-      this.model.operationState !== 'pending' && this.model.operationState !== 'unknown');
+  private canOfflineStageTextDraft(): boolean {
+    return !this.model.connected && !this.model.demo && this.model.isChat() && this.model.canCompose() &&
+      !this.model.decisionBlocksMessage() && !this.attachments.busy && !this.model.draftLoading &&
+      !this.attachments.attachments.length && !this.model.sourceContext && this.model.draft.trim().length > 0 &&
+      this.model.operationState !== 'pending' && this.model.operationState !== 'unknown';
   }
-  private dictationOwner(): string { return JSON.stringify([this.model.connectionGeneration(), this.model.scope(), this.model.target()]); }
+  private primaryEnabled(): boolean {
+    const onlineReady = this.model.canSend() && !this.model.stopPending() && !this.sending &&
+      !this.attachments.busy && !this.model.draftLoading &&
+      (this.model.draft.trim().length > 0 || this.attachments.attachments.length > 0 || this.model.hasSendableContext()) &&
+      this.model.operationState !== 'pending' && this.model.operationState !== 'unknown';
+    const offlineOptInReady = this.model.offlineQueueOptIn && !this.sending && this.canOfflineStageTextDraft();
+    return this.sendCurrent() && (this.primaryStop() || onlineReady || offlineOptInReady);
+  }
   private sendCurrent(): boolean { return this.mounted && this.active && this.admission(); }
   private async sendDraft(): Promise<void> {
-    if (!this.sendCurrent() || this.sending || this.attachments.busy || !this.model.canSend()) return;
+    if (!this.sendCurrent() || this.sending || this.attachments.busy) return;
+    if (!this.model.connected && this.model.offlineQueueOptIn && this.canOfflineStageTextDraft()) {
+      await this.model.queueOfflineMessage(this.model.draft, false);
+      return;
+    }
+    if (!this.model.canSend()) return;
     if (!this.attachments.attachments.length && !this.model.sourceContext && this.tryHandleSlashSubmit(this.model.draft)) {
       return;
     }
@@ -2681,6 +2704,7 @@ export struct Conversation {
       ? tr('chat_lift_me')
       : (this.composerAgentName() || tr(this.model.selected.kind === 'conversation' ? 'persona' : 'assistant'));
     const writtenAt = message.at > 0 ? new Date(message.at).toISOString() : undefined;
+    const itemSeq = this.model.transcriptItems().find((it: TranscriptItem) => it.id === source.item_id)?.seq;
     const draft: StarredSnapshot = {
       id: '',
       machine_id: source.machine_id,
@@ -2688,6 +2712,7 @@ export struct Conversation {
       item_id: source.item_id,
       conversation: source.conversation,
       source_fingerprint: source.source_fingerprint,
+      seq: itemSeq,
       role: message.role,
       title: this.model.selected.title || tr('conversation'),
       speaker: speaker,
@@ -3090,11 +3115,13 @@ export struct Conversation {
     this.syncHarmonyShare();
     this.syncWork();
     this.syncSpaceCategories();
+    this.highlightsStore.refresh(this.model, () => this.active, () => this.mounted, false);
   }
   aboutToDisappear(): void {
+    this.highlightsStore.dispose();
     this.setComposerTextInputFocus(false, false);
     this.setComposerTextInputFocus(true, false);
-    this.fieldHoldCatcher?.cancel();
+    this.voiceHost.cancelFieldHold();
     this.releaseInlineLayout();
     this.mounted = false; if (this.resumeHistory) this.releaseHistoryRendering();
     this.inspectionRevision++; this.inspectingWork = false;
@@ -4348,33 +4375,32 @@ export struct Conversation {
     return 'other';
   }
 
+  @Computed get highlightTurns(): HighlightTurnItem[] { return this.highlightsStore.buildHighlightTurns(this.model, this.starred, this.lines); }
   @Computed get edgeScrubMarks(): EdgeScrubMark[] {
+    if (this.model.timelineHighlights === true) return this.highlightsStore.toEdgeScrubMarks(this.highlightTurns);
     const sources: EdgeScrubSourceLine[] = [];
     for (let i = 0; i < this.lines.length; i++) {
       const msg = this.lines[i].message;
-      if (!msg) continue;
-      sources.push({
-        id: this.lines[i].id,
-        role: msg.role,
-        text: msg.text,
-        hasImages: msg.imagePaths.length > 0 || !!msg.imageId || msg.localImageCount > 0
-      });
+      if (msg) sources.push({ id: this.lines[i].id, role: msg.role, text: msg.text, hasImages: msg.imagePaths.length > 0 || !!msg.imageId || msg.localImageCount > 0 });
     }
     return buildEdgeScrubMarks(sources);
   }
-
-  private jumpToEdgeMark(mark: EdgeScrubMark): void {
-    Haptics.tap();
-    try {
-      this.scroller.scrollToIndex(this.readingPrefix() + mark.lineIndex, !this.environment.reduceMotion, ScrollAlign.START);
-    } catch (_) {}
-    const line = mark.lineIndex >= 0 && mark.lineIndex < this.lines.length ? this.lines[mark.lineIndex] : undefined;
-    const rawKey = line?.message?.itemId || line?.message?.id || '';
-    const qKey = rawKey ? questionEntryKey(rawKey) : '';
-    if (qKey && this.model.isChat()) {
-      void this.model.markQuestionAnswersRead([qKey], this.model.selected);
-    }
+  private jumpHost(): HighlightJumpHost {
+    return { model: this.model, isActive: () => this.active, isMounted: () => this.mounted, lines: this.lines, syncTimeline: () => this.syncTimeline(),
+      scrollToLine: (idx: number, lineId: string) => this.getUIContext().postFrameCallback(new ConversationFrame(() => {
+        if (!this.mounted || !this.active || idx < 0 || idx >= this.lines.length) return;
+        try {
+          this.atEnd = false;
+          this.scroller.scrollToIndex(this.readingPrefix() + idx, !this.environment.reduceMotion, ScrollAlign.START);
+          if (this.model.timelineHighlights === true) {
+            this.clearSearchHighlight(); this.highlightedLine = lineId;
+            this.searchHighlightTimer = setTimeout(() => { this.highlightedLine = ''; this.searchHighlightTimer = -1; }, 2200);
+          }
+        } catch (_) {}
+      })) };
   }
+  private jumpToEdgeMark(mark: EdgeScrubMark): void { void this.highlightsStore.jumpToTurn(this.jumpHost(), mark.itemId || mark.id, mark.lineIndex, mark.seq || 0); }
+  private jumpToImportantTurn(turn: HighlightTurnItem): void { this.importantTurnsOpen = false; void this.highlightsStore.jumpToTurn(this.jumpHost(), turn.id, turn.lineIndex ?? -1, turn.seq); }
   private markVisibleQuestionsInViewport(start: number, end: number): void {
     if (!this.active || !this.model.isChat()) return;
     const prefix = this.readingPrefix();
@@ -5135,7 +5161,7 @@ export struct Conversation {
   }
 
   @Builder readingDiagnosticsStrip() {
-    if (this.sessionDiagnostics !== null || this.userTurnCount >= 2) {
+    if (this.sessionDiagnostics !== null || this.userTurnCount >= 2 || (this.handoffComputer && !this.viewingHistory)) {
       Row({ space: Tokens.spaceS }) {
         if (this.sessionDiagnostics !== null) {
           Text(this.sessionDiagnostics?.compactLabel ?? '')
@@ -5160,6 +5186,36 @@ export struct Conversation {
             .id('chat.diagnostics.context')
         }
         Blank().layoutWeight(1)
+        if (this.handoffComputer && !this.viewingHistory) {
+          Button({ type: ButtonType.Capsule }) {
+            Row({ space: 4 }) {
+              SymbolGlyph($r('sys.symbol.display'))
+                .fontSize('13vp')
+                .fontColor([Colors.link])
+                .accessibilityLevel('no')
+              Text(tr('in_chat_screen_open'))
+                .fontSize(Tokens.typeSize('label', this.environment.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('label'))
+                .maxFontScale(Tokens.typeMaxScale('label'))
+                .fontWeight(FontWeight.Medium)
+                .fontColor(Colors.link)
+                .maxLines(1)
+            }
+            .padding({ left: Tokens.spaceS, right: Tokens.spaceS, top: Tokens.spaceXs, bottom: Tokens.spaceXs })
+          }
+          .constraintSize({ minHeight: 30 })
+          .responseRegion(ButtonStyles.barTouchRegion(30))
+          .backgroundColor(Colors.control)
+          .accessibilityText(tr('in_chat_screen_open'))
+          .onClick(() => {
+            const computer = this.handoffComputer;
+            if (this.admission() && computer) {
+              Haptics.tap();
+              this.onOpenInChatScreen(computer);
+            }
+          })
+          .id('chat.diagnostics.screen')
+        }
         if (this.userTurnCount >= 2) {
           Row({ space: Tokens.spaceXs }) {
             Button({ type: ButtonType.Circle }) {
@@ -5405,12 +5461,10 @@ export struct Conversation {
       Stack({ alignContent: this.handPref.effectiveSide === 'left' ? Alignment.BottomStart : Alignment.BottomEnd }) {
         this.transcriptList()
         if (this.active && this.edgeScrubMarks.length >= 2) {
-          ChatEdgeScrubOverlay({
-            marks: this.edgeScrubMarks,
-            viewportHeight: this.transcriptHeight,
-            side: this.handPref.effectiveSide,
-            onJump: (mark: EdgeScrubMark) => this.jumpToEdgeMark(mark)
-          })
+          ChatEdgeScrubOverlay({ marks: this.edgeScrubMarks, viewportHeight: this.transcriptHeight, side: this.handPref.effectiveSide,
+            timelineHighlightsEnabled: this.model.timelineHighlights, activeLineIndex: Math.max(-1, this.firstVisibleIndex - this.readingPrefix()),
+            onJump: (mark: EdgeScrubMark) => this.jumpToEdgeMark(mark),
+            onPreviewMark: (mark: EdgeScrubMark) => { if (this.model.timelineHighlights === true && mark.loadPreview && mark.itemId && mark.seq) this.highlightsStore.requestPreviewFor(this.model, () => this.active, () => this.mounted, mark.itemId, mark.seq); } })
         }
         if (!this.legacyInterface && !Colors.stylePage) {
           Row()
@@ -6237,76 +6291,18 @@ export struct Conversation {
       .id('chat.composer.identity')
   }
 
-  @Builder talkFloatingOverlay() {
-    Column() {
-      ComposerTalkFloatingBubble({
-        visible: this.talkOverlayVisible,
-        phase: this.talkOverlayPhase,
-        zone: this.talkOverlayZone,
-        heard: this.talkOverlayHeard,
-        transcribing: this.talkOverlayTranscribing,
-        pulseStep: this.talkOverlayPulse
-      })
-    }
-    .width('100%')
-    .hitTestBehavior(HitTestMode.None)
-    .position({ x: 0, y: 0 })
-    .markAnchor({ x: 0, y: '100%' })
-    .offset({ y: -Tokens.spaceM })
-  }
-  private voiceActiveHere(): boolean {
-    const row = this.model.selected;
-    if (!row || (row.kind !== 'session' && row.kind !== 'conversation')) return false;
-    const machine = row.machine || (this.model.demo ? 'demo-mac' : '');
-    const session = row.session || row.id;
-    return this.device.isVoiceBoundTo(machine, session);
-  }
-
-  private voiceBarLabel(): string {
-    const row = this.model.selected;
-    if (!row) return tr('persona');
-    if (row.kind === 'conversation' || Wire.bool(row.data(), 'assistant')) {
-      return this.model.profile.name || tr('persona');
-    }
-    return Wire.text(row.data(), 'agent') || Wire.text(row.data(), 'launcher') || row.title || tr('persona');
-  }
-
   private fieldHoldCallbacks(): ComposerFieldHoldCallbacks {
-    return {
-      owner: (): string => this.dictationOwner(),
-      draft: (): string => this.model.draft,
-      active: (): boolean => this.active && !this.draftEditorOpen && !this.sending && !this.model.draftLoading && this.composerAvailable(),
-      demo: (): boolean => this.model.demo,
-      language: (): string => this.model.language,
-      chooseLanguage: (): string => this.model.dictationLocaleForChat(),
-      hostContext: (): Object | undefined => this.getUIContext().getHostContext(),
-      onStateChange: (visible: boolean, phase: TalkCapsulePhase, zone: TalkReleaseZone, heard: string, transcribing: boolean, pulseStep: number): void => {
-        this.fieldHoldActive = visible;
-        this.talkOverlayVisible = visible;
-        this.talkOverlayPhase = phase;
-        this.talkOverlayZone = zone;
-        this.talkOverlayHeard = heard;
-        this.talkOverlayTranscribing = transcribing;
-        this.talkOverlayPulse = pulseStep;
-      },
-      onSendText: (text: string, owner: string): void => {
-        if (owner !== this.dictationOwner() || !this.sendCurrent() || !this.composerAvailable()) return;
-        this.model.updateDraft(text);
-        void this.sendDraft();
-      },
-      onEditText: (text: string, owner: string): void => {
-        if (owner !== this.dictationOwner() || !this.sendCurrent() || !this.composerAvailable()) return;
-        this.model.updateDraft(text);
-        this.requestFocusSafely('chat.input', 60);
-      },
-      onAbandonText: (text: string, owner: string): void => {
-        if (!this.mounted || owner !== this.dictationOwner() || !this.admission() || !this.composerAvailable()) return;
-        this.model.updateDraft(text);
-      },
-      onSwitchKeyboard: (): void => {
-        this.requestFocusSafely('chat.input', 60);
-      }
-    };
+    return this.voiceHost.makeFieldHoldCallbacks(
+      this.model,
+      (): boolean => this.active && !this.draftEditorOpen && !this.sending && !this.model.draftLoading && this.composerAvailable(),
+      (): boolean => this.sendCurrent(),
+      (): boolean => this.composerAvailable(),
+      (): boolean => this.admission(),
+      (): boolean => this.mounted,
+      (): Object | undefined => this.getUIContext().getHostContext(),
+      (): void => { void this.sendDraft(); },
+      (): void => { this.requestFocusSafely('chat.input', 60); }
+    );
   }
 
   @Builder composerDualShadowUnderlay() {
@@ -6321,20 +6317,17 @@ export struct Conversation {
   }
   @Builder composer() {
     // The shell measures the decorated editor. Its extra paint area never changes editing layout or hit targets.
-    if (this.voiceActiveHere()) {
-      VoiceBar({
-        model: this.model,
-        label: this.voiceBarLabel()
-      }).width('100%')
-    } else {
-      Stack() { this.composerContent() }.width('100%')
-        .onAreaChange((_: Area, area: Area) => {
-          this.composerFrameWidth = Number(area.width);
-          this.composerFrameHeight = Number(area.height);
-        })
-        .overlay(this.replyGlow(), {align:Alignment.TopStart,offset:{x:-COMPOSER_GLOW_OUTSET,y:-COMPOSER_GLOW_OUTSET}})
-        .overlay(this.talkFloatingOverlay(), { align: Alignment.TopStart })
-    }
+    ConversationVoiceHost({
+      model: this.model,
+      coordinator: this.voiceHost,
+      composerBody: () => { this.composerContent(); },
+      replyGlowOverlay: () => { this.replyGlow(); },
+      onComposerAreaChange: (width: number, height: number): void => {
+        this.composerFrameWidth = width;
+        this.composerFrameHeight = height;
+      },
+      onOpenVoiceSettings: (page: string, row: ResourceRow): void => this.onOpenVoiceSettings(page, row)
+    })
   }
   @Builder composerContent() {
     Column({ space: Tokens.gap }) {
@@ -6524,64 +6517,31 @@ export struct Conversation {
         GridCol({ span: this.expandedComposer() ? this.composerColumns() : this.composerColumns() - this.leftColumns() - this.sendColumns(), order: this.expandedComposer() ? 0 : 1 }) {
           Row({ space: Tokens.spaceXs }) {
             if (!this.expandedComposer() && this.composerAvailable()) {
-              ComposerTalkModeButton({
-                modeOn: this.talkMode,
+              ConversationTalkModeControl({
+                coordinator: this.voiceHost,
                 ink: this.toolInk(),
-                target: this.composerActionSize(),
-                symbolSize: this.restingSize.microphone,
-                active: this.active && !this.draftEditorOpen && !this.sending && !this.model.draftLoading,
-                onToggle: () => {
-                  const next = !this.talkMode;
-                  this.talkMode = next;
-                  if (next) {
-                    this.clearFocusTimer();
-                    this.inlineField.stopEditing();
-                  } else {
-                    this.talkOverlayVisible = false;
-                    this.requestFocusSafely('chat.input', 60);
-                  }
-                }
+                actionSize: this.composerActionSize(),
+                microphoneSize: this.restingSize.microphone,
+                controlsActive: this.active && !this.draftEditorOpen && !this.sending && !this.model.draftLoading,
+                onStopEditing: () => {
+                  this.clearFocusTimer();
+                  this.inlineField.stopEditing();
+                },
+                onRequestInputFocus: () => this.requestFocusSafely('chat.input', 60)
               })
             }
-            if (this.talkMode && !this.expandedComposer() && this.composerAvailable()) {
-              ComposerTalkCapsuleButton({
-                owner: this.dictationOwner(),
-                draft: this.model.draft,
-                queued: this.model.agentQueuesMessages(),
-                active: this.active && !this.draftEditorOpen && !this.sending && !this.model.draftLoading,
-                demo: this.model.demo,
-                language: this.model.language,
-                minHeight: this.composerActionSize(),
-                chooseLanguage: () => this.model.dictationLocaleForChat(),
-                onStateChange: (visible: boolean, phase: TalkCapsulePhase, zone: TalkReleaseZone, heard: string, transcribing: boolean, pulseStep: number) => {
-                  this.talkOverlayVisible = visible;
-                  this.talkOverlayPhase = phase;
-                  this.talkOverlayZone = zone;
-                  this.talkOverlayHeard = heard;
-                  this.talkOverlayTranscribing = transcribing;
-                  this.talkOverlayPulse = pulseStep;
-                },
-                onSendText: (text: string, owner: string) => {
-                  if (owner !== this.dictationOwner() || !this.sendCurrent() || !this.composerAvailable()) return;
-                  this.talkMode = false;
-                  this.model.updateDraft(text);
-                  void this.sendDraft();
-                },
-                onEditText: (text: string, owner: string) => {
-                  if (owner !== this.dictationOwner() || !this.sendCurrent() || !this.composerAvailable()) return;
-                  this.talkMode = false;
-                  this.model.updateDraft(text);
-                  this.requestFocusSafely('chat.input', 60);
-                },
-                onAbandonText: (text: string, owner: string) => {
-                  if (!this.mounted || owner !== this.dictationOwner() || !this.admission() || !this.composerAvailable()) return;
-                  this.talkMode = false;
-                  this.model.updateDraft(text);
-                },
-                onSwitchKeyboard: () => {
-                  this.talkMode = false;
-                  this.requestFocusSafely('chat.input', 60);
-                }
+            if (this.voiceHost.talkMode && !this.expandedComposer() && this.composerAvailable()) {
+              ConversationTalkCapsuleStrip({
+                model: this.model,
+                coordinator: this.voiceHost,
+                actionSize: this.composerActionSize(),
+                controlsActive: this.active && !this.draftEditorOpen && !this.sending && !this.model.draftLoading,
+                canSendCurrent: (): boolean => this.sendCurrent(),
+                canAdmission: (): boolean => this.admission(),
+                isMounted: (): boolean => this.mounted,
+                isComposerAvailable: (): boolean => this.composerAvailable(),
+                onSendDraft: (): void => { void this.sendDraft(); },
+                onRequestInputFocus: (): void => this.requestFocusSafely('chat.input', 60)
               })
                 .layoutWeight(1)
             } else {
@@ -6599,9 +6559,9 @@ export struct Conversation {
                 .letterSpacing(this.expandedComposer() ? String(this.draftTracking) + 'vp' : 0).wordBreak(WordBreak.BREAK_WORD)
                 .padding(this.expandedComposer() ? 0 : { left: Tokens.gap, right: Tokens.gap, top: Tokens.inset, bottom: Tokens.inset })
                 .height(this.expandedComposer() ? this.expandedFieldHeight() : this.composerActionSize())
-                .enabled(!this.sending && !this.model.draftLoading && !this.fieldHoldActive)
-                .hitTestBehavior(this.fieldHoldActive ? HitTestMode.None : HitTestMode.Default)
-                .onFocus(() => { this.focusInlineEditor(); this.setComposerTextInputFocus(false, true); this.talkMode = false; })
+                .enabled(!this.sending && !this.model.draftLoading && !this.voiceHost.fieldHoldActive)
+                .hitTestBehavior(this.voiceHost.fieldHoldActive ? HitTestMode.None : HitTestMode.Default)
+                .onFocus(() => { this.focusInlineEditor(); this.setComposerTextInputFocus(false, true); this.voiceHost.talkMode = false; })
                 .onBlur(() => { this.setComposerTextInputFocus(false, false); this.releaseInlineLayout(); this.fieldFocused=false;this.composingReturn=false;this.returnKeyMode='';this.modifierRevision++;this.allowLineBreak=false;this.inputRevision++; })
                 .enterKeyType(this.look.returnSends ? EnterKeyType.Send : EnterKeyType.NEW_LINE).enablePreviewText(true)
                 .onKeyPreIme((event:KeyEvent) => this.observeReturnModifiers(event))
@@ -6633,51 +6593,33 @@ export struct Conversation {
             .parallelGesture(
               LongPressGesture({ repeat: false, duration: 320 })
                 .onAction(() => {
-                  if (!this.expandedComposer() && !this.talkMode && this.composerAvailable() && !this.model.draft.trim()) {
-                    this.clearFocusTimer();
-                    this.inlineField.stopEditing();
-                    this.fieldHoldCatcher.begin(this.fieldHoldTouchX, this.fieldHoldTouchY, this.fieldHoldCallbacks());
-                  }
+                  this.voiceHost.handleFieldLongPress(
+                    this.expandedComposer(),
+                    this.composerAvailable(),
+                    this.model.draft,
+                    (): void => {
+                      this.clearFocusTimer();
+                      this.inlineField.stopEditing();
+                    },
+                    (): ComposerFieldHoldCallbacks => this.fieldHoldCallbacks()
+                  );
                 })
             )
             .onTouch((event: TouchEvent) => {
-              const t = event.touches[0];
-              if (!t) return;
-              if (event.type === TouchType.Down) {
-                this.fieldHoldTouchX = t.windowX;
-                this.fieldHoldTouchY = t.windowY;
-              } else if (this.fieldHoldCatcher.isActive()) {
-                if (event.type === TouchType.Move) {
-                  this.fieldHoldCatcher.move(t.windowX, t.windowY, this.fieldHoldCallbacks());
-                } else if (event.type === TouchType.Up) {
-                  this.fieldHoldCatcher.end(this.fieldHoldCallbacks());
-                } else if (event.type === TouchType.Cancel) {
-                  this.fieldHoldCatcher.cancel(this.fieldHoldCallbacks());
-                }
-              }
+              this.voiceHost.handleFieldTouch(event, (): ComposerFieldHoldCallbacks => this.fieldHoldCallbacks());
             })
             }
-            if (!this.expandedComposer() && !this.talkMode && this.composerAvailable() && this.device.canStartVoiceInChat(this.model)) {
-              Button({ type: ButtonType.Circle }) {
-                SymbolGlyph($r('sys.symbol.phone_fill'))
-                  .fontSize('18vp')
-                  .fontColor([this.toolInk()])
-              }
-              .attributeModifier(ButtonStyles.quiet)
-              .width(this.composerActionSize())
-              .height(this.composerActionSize())
-              .padding(0)
-              .responseRegion(ButtonStyles.touchRegion(this.composerActionSize()))
-              .accessibilityText(tr('voice_start'))
-              .bindTips(tr('voice_start'))
-              .enabled(this.active && !this.draftEditorOpen && !this.sending)
-              .onClick(() => {
-                Haptics.impactMedium();
-                this.clearFocusTimer();
-                this.inlineField.stopEditing();
-                this.device.startVoiceInChat(this.model).catch(() => {});
+            if (!this.expandedComposer() && !this.voiceHost.talkMode && this.composerAvailable() && this.voiceHost.canStartVoiceInChat(this.model)) {
+              ConversationVoiceStartButton({
+                model: this.model,
+                ink: this.toolInk(),
+                actionSize: this.composerActionSize(),
+                controlsActive: this.active && !this.draftEditorOpen && !this.sending,
+                onStopEditing: () => {
+                  this.clearFocusTimer();
+                  this.inlineField.stopEditing();
+                }
               })
-              .id('chat.voice.start')
             }
           }.width('100%').alignItems(VerticalAlign.Center)
         }.id(this.editorAnchorId)
@@ -6721,23 +6663,23 @@ export struct Conversation {
             SessionComposerModeChip({model:this.model,active:this.active && !this.draftEditorOpen,openMenuRequest:this.modeMenuRequest,onMenu:(open:boolean) => this.modeMenuOpen=open}).layoutWeight(1)
           }.width('100%').constraintSize({ minHeight: this.composerActionSize() })
         }
-        if (!(this.talkMode && !this.expandedComposer() && this.composerAvailable()) || this.hasComposerAction() || this.verticalActions()) GridCol({ span: this.verticalActions() ? this.composerColumns() : this.sendColumns(), order: this.expandedComposer() ? this.verticalActions() ? 1 : 4 : 2 }) {
+        if (!(this.voiceHost.talkMode && !this.expandedComposer() && this.composerAvailable()) || this.hasComposerAction() || this.verticalActions()) GridCol({ span: this.verticalActions() ? this.composerColumns() : this.sendColumns(), order: this.expandedComposer() ? this.verticalActions() ? 1 : 4 : 2 }) {
           Row({space:this.expandedComposer() ? Tokens.fine : 0}) {
           if (this.verticalActions()) SessionComposerModeChip({model:this.model,active:this.active && !this.draftEditorOpen,openMenuRequest:this.modeMenuRequest,onMenu:(open:boolean) => this.modeMenuOpen=open}).layoutWeight(1)
-          if (!this.talkMode || this.expandedComposer() || !this.composerAvailable()) {
-            PhoneDictationControl({owner: this.dictationOwner(),ink:this.toolInk(), target:this.composerActionSize(),
-              resting:this.composerAvailable(), symbolSize:this.restingSize.microphone,
-              active: this.active && !this.draftEditorOpen && !this.sending && !this.model.draftLoading, language: this.model.language,
-              chooseLanguage: () => this.model.dictationLocaleForChat(), onListeningIn: (locale: string) => this.model.rememberDictationLocale(locale),
-              allowed: (owner: string) => owner === this.dictationOwner() && this.sendCurrent() && this.composerAvailable(),
-              keyboard: () => this.requestFocusSafely('chat.input'),
-              insert: (text: string, owner: string): boolean => {
-                if (owner !== this.dictationOwner() || !this.sendCurrent() || !this.composerAvailable() || this.model.draftLoading || this.sending) return false;
-                const draft = this.model.draft, separator = /[a-zA-Z0-9]$/.test(draft) ? ' ' : '';
-                if (draft.length + separator.length + text.length > Tokens.maxMessage) return false;
-                this.model.updateDraft(draft + separator + text);
-                return true;
-              }})
+          if (!this.voiceHost.talkMode || this.expandedComposer() || !this.composerAvailable()) {
+            ConversationDictationButton({
+              model: this.model,
+              coordinator: this.voiceHost,
+              ink: this.toolInk(),
+              actionSize: this.composerActionSize(),
+              microphoneSize: this.restingSize.microphone,
+              resting: this.composerAvailable(),
+              controlsActive: this.active && !this.draftEditorOpen && !this.sending && !this.model.draftLoading,
+              sending: this.sending,
+              canSendCurrent: (): boolean => this.sendCurrent(),
+              isComposerAvailable: (): boolean => this.composerAvailable(),
+              onRequestInputFocus: (): void => this.requestFocusSafely('chat.input')
+            })
           }
           if (this.hasComposerAction()) Button({ type: ButtonType.Circle }) {
             this.composerRound(this.expandedComposer() ? this.composerActionSize() : 44, this.expandedComposer())
@@ -6832,6 +6774,22 @@ export struct Conversation {
         } else if (this.model.canCompose() && !this.model.decision) {
           if (this.attachments.busy && !this.sending && (this.attachments.errorKey === 'chat_attachment_storage_unavailable' || this.model.error === 'cache_unavailable')) Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('retry')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('retry', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('retry')).bindTips(tr('retry')).onClick(() => { this.attachmentKey = ''; this.syncAttachments(); })
           this.suggestionChipsBar()
+          if (!this.model.demo && (this.model.offlineQueueItems.length > 0 || !this.model.connected)) {
+            OfflineQueueBanner({
+              items: this.model.offlineQueueItems,
+              connected: this.model.connected,
+              canSendOnline: this.model.canSendOfflineQueuedNow() && !this.sending,
+              optIn: this.model.offlineQueueOptIn,
+              canStageDraft: this.canOfflineStageTextDraft(),
+              busy: this.model.offlineQueueBusy || this.sending,
+              onToggleOptIn: (enabled: boolean) => { void this.model.setOfflineQueueOptIn(enabled); },
+              onStageDraft: () => { void this.model.queueOfflineMessage(this.model.draft, false); },
+              onEditItem: (id: string) => { void this.model.editOfflineQueueItem(id); },
+              onRemoveItem: (id: string) => { void this.model.removeOfflineQueueItem(id); },
+              onSendNow: (id: string) => { void this.model.sendOfflineQueueItemNow(id); },
+              onToggleAutoSend: (id: string, enabled: boolean) => { void this.model.toggleOfflineItemAutoSend(id, enabled); }
+            })
+          }
           this.composer()
         } else if (!this.model.canSend() && !this.model.decision) {
           if (this.model.takeoverOffered()) Row({space:Tokens.gap}) {
@@ -6950,6 +6908,8 @@ export struct Conversation {
     })
   }
 
+  @Builder importantTurnsSheetContent() { ImportantTurnsSheet({ turns: this.highlightTurns, pending: this.highlightsStore.pending, jumpingTurnId: this.highlightsStore.jumpingTurnId, onSelectTurn: (turn: HighlightTurnItem) => this.jumpToImportantTurn(turn), onRequestPreview: (turn: HighlightTurnItem) => { if (this.model.timelineHighlights === true && turn.loadPreview && turn.seq > 0) this.highlightsStore.requestPreviewFor(this.model, () => this.active, () => this.mounted, turn.id, turn.seq); }, onClose: () => { this.importantTurnsOpen = false; } }) }
+
   build() {
     Column() {
       Row() {
@@ -7055,6 +7015,7 @@ export struct Conversation {
         .bindSheet($$this.docScannerSheet, this.docScannerContent(), { title: { title: tr('vision_scan_document') }, height: SheetSize.LARGE, showClose: true, onDisappear: () => { this.docScannerSheet = false; } })
       Column().width(0).height(0)
         .bindSheet($$this.branchPickerOpen, this.branchHistorySheetContent(), { height: SheetSize.MEDIUM, showClose: false, dragBar: true, backgroundColor: Colors.sheetBackground, onDisappear: () => { this.branchPickerOpen = false; this.branchPickerGroup = undefined; } })
+      Column().width(0).height(0).bindSheet($$this.importantTurnsOpen, this.importantTurnsSheetContent(), { height: SheetSize.LARGE, detents: [SheetSize.MEDIUM, SheetSize.LARGE], preferType: this.availableWidth >= 600 ? SheetType.CENTER : SheetType.BOTTOM, dragBar: true, showClose: false, backgroundColor: Colors.sheetBackground, onDisappear: (): void => { this.importantTurnsOpen = false; } })
       Column().width(0).height(0).bindSheet($$this.turnReviewOpen, this.turnReviewSheetContent(), {
         height: SheetSize.LARGE,
         preferType: this.availableWidth >= 600 ? SheetType.CENTER : SheetType.BOTTOM,

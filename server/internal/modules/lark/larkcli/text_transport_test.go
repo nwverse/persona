@@ -18,23 +18,15 @@ func TestTextTransportLiteralBytes(t *testing.T) {
 				t.Run(text+identity+map[bool]string{true: "reply", false: "send"}[reply], func(t *testing.T) {
 					dir := t.TempDir()
 					bin := filepath.Join(dir, "cli")
-					expected := filepath.Join(dir, "expected")
-					if err := os.WriteFile(expected, []byte(text), 0600); err != nil {
-						t.Fatal(err)
-					}
-					t.Setenv("TEXT_EXPECTED", expected)
-					// Model the CLI's @file and '-' semantics, then compare the actual body bytes.
+					contentPath := filepath.Join(dir, "content.json")
+					t.Setenv("TEXT_CONTENT", contentPath)
+					// Capture the single --content argument, then decode it as the CLI does.
 					script := `#!/bin/sh
 while [ "$#" -gt 0 ]; do
- if [ "$1" = "--text" ]; then shift; value="$1"; fi
+ if [ "$1" = "--text" ]; then printf '%s\n' 'unexpected --text' >&2; exit 2; fi
+ if [ "$1" = "--content" ]; then shift; printf '%s' "$1" > "$TEXT_CONTENT"; fi
  shift
 done
-case "$value" in
- -) cat > "$TEXT_EXPECTED.actual" ;;
- @*) cat "${value#@}" > "$TEXT_EXPECTED.actual" || exit 2 ;;
- *) printf '%s' "$value" > "$TEXT_EXPECTED.actual" ;;
-esac
-cmp "$TEXT_EXPECTED" "$TEXT_EXPECTED.actual" || exit 2
 printf '{"ok":true}'
 `
 					if err := os.WriteFile(bin, []byte(script), 0700); err != nil {
@@ -49,6 +41,19 @@ printf '{"ok":true}'
 					}
 					if err != nil {
 						t.Fatal(err)
+					}
+					raw, err := os.ReadFile(contentPath)
+					if err != nil {
+						t.Fatalf("CLI did not receive --content: %v", err)
+					}
+					var content struct {
+						Text string `json:"text"`
+					}
+					if err := json.Unmarshal(raw, &content); err != nil {
+						t.Fatalf("content %q: %v", raw, err)
+					}
+					if content.Text != text {
+						t.Fatalf("decoded text = %q, want %q", content.Text, text)
 					}
 				})
 			}
@@ -81,7 +86,6 @@ func TestTextFailureDiagnosticSubprocess(t *testing.T) {
 	dir := t.TempDir()
 	bin := filepath.Join(dir, "cli")
 	script := `#!/bin/sh
-cat >/dev/null
 printf '%s\n' '{"error":{"type":"validation","subtype":"invalid_argument","param":"--text","message":"private body token"}}' >&2
 exit 2
 `

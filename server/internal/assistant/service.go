@@ -19,17 +19,23 @@ import (
 	"golang.org/x/sync/singleflight"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/asktimeout"
 	"github.com/nwverse/persona/server/internal/assistant/autopull"
 	"github.com/nwverse/persona/server/internal/assistant/commandgate"
 	"github.com/nwverse/persona/server/internal/assistant/exttools"
 	"github.com/nwverse/persona/server/internal/assistant/handoffstats"
+	"github.com/nwverse/persona/server/internal/assistant/inturn"
 	"github.com/nwverse/persona/server/internal/assistant/keptwatch"
 	"github.com/nwverse/persona/server/internal/assistant/kernel"
 	"github.com/nwverse/persona/server/internal/assistant/kernel/seam"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
+	"github.com/nwverse/persona/server/internal/assistant/ownerwords/source"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	"github.com/nwverse/persona/server/internal/assistant/routinecheck"
 	"github.com/nwverse/persona/server/internal/assistant/saved"
 	"github.com/nwverse/persona/server/internal/assistant/todo/statestore"
+	"github.com/nwverse/persona/server/internal/assistant/turnchanges"
+	"github.com/nwverse/persona/server/internal/assistant/writerlease"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
@@ -130,7 +136,7 @@ type Service struct {
 	a2aWake            chan struct{}
 	a2aLogicalWrites   chan struct{}
 	a2aWakes           a2aWakeBook
-	a2aInTurn          a2aInTurnBook // children's reports for the parent's next tool call (a2a_inturn.go)
+	a2aInTurn          inturn.Book[inTurnNote] // reports and chain cards for a conversation's next tool call (a2a_inturn.go)
 	history            conversationHistoryBook
 	notifs             notificationBook
 	branches           branchBook
@@ -189,6 +195,8 @@ type Service struct {
 	toolNodeWait map[string]time.Duration
 	// ext is the extensions' tools in this process (extensions.go SetExtensions); nil: none (tests).
 	ext ExtensionTools
+	// clubAgents follows personal Agent sessions tracked as to-do external runs (club_agent_runs.go).
+	clubAgents clubAgentRuns
 	// trackKindsExt supplies declarative domain-space kinds from enabled extensions.
 	trackKindsExt domainTrackKinds
 	// extOwners keeps the extensions the user marked as their own for the profile (extension_trust.go).
@@ -220,7 +228,7 @@ type Service struct {
 	originDevices  conversationOriginDevices
 	storeApprovals storeApprovals
 	ownerWaits     ownerActionWaits
-	routineChecks  routineCheckApprovalBook
+	routineChecks  routinecheck.ApprovalBook
 	preparedExec   preparedExecutorBook
 
 	hubMu       sync.Mutex
@@ -333,9 +341,8 @@ type Service struct {
 	stopping atomic.Bool
 	// shutdownDrain overrides defaultShutdownDrainTimeout in tests (0 uses the default).
 	shutdownDrain time.Duration
-	// onWriterLeaseLost is invoked at most once when a state write observes db.ErrWriterLeaseLost.
-	onWriterLeaseLost   atomic.Pointer[func()]
-	writerLeaseLostOnce sync.Once
+	// writerLease: the handler a state write's confirmed lease loss calls, at most once, and its reclaim guard.
+	writerLease writerlease.Watch
 
 	// interrupts: the interrupted receipts re-sent when their tasks change (interruptions.go).
 	interrupts interruptBook
@@ -368,7 +375,6 @@ type Service struct {
 	handovers        handoverBook           // relay_handover.go: the owner's words handed to and from a direction's lead
 	avail            availBook              // availability.go
 	quiet            quietBook              // quiet.go
-	taskFileBook     taskFileBook           // task_files.go: the files tasks handed over, by todo id
 	supervise        superviseBook          // supervise_signals.go
 	progress         progressBook           // supervise_progress.go
 	stuck            stuckBook              // stuck_watch.go
@@ -466,7 +472,6 @@ type Service struct {
 	askTodos           askTodoBook                  // ask_todo.go: the questions nobody answered, now to-dos
 	askLaters          askLaterBook                 // ask_later.go: the questions asked without waiting, still out
 	approvals          approvalBook                 // approval_clarify.go: clarified prepared approvals and their result delivery
-	detached           detachedGrantBook            // approval_detached.go: one-time continuation grants for command gates
 	cards              cardLedger                   // card_layers.go: the cards pushed to the owner, counted by day, source and which of the six kinds
 	cardAsks           sync.Map                     // card_layers.go: the source of each card ask has up (interaction id → source)
 	ownerQuestionMu    sync.Mutex                   // fleet_ix.go: ownerQuestionRings
@@ -522,6 +527,7 @@ type Service struct {
 	quietRuns            quietRunBook              // scheduled runs with nothing to report (schedule_quiet.go)
 	nextSug              nextSuggestBook           // suggest_next.go: the hub-made next-message suggestions
 	askUp                escalationBook            // cards that reached the user through an escalation (ask_route.go), under fleet.mu
+	qTimeout             asktimeout.Book           // due questions left waiting for the owner (ask_timeout.go)
 	// delegateHook stands in for Delegate in tests (fleet_delegate.go).
 	delegateHook func(context.Context, DelegateParams) (DelegateResult, error)
 	// fleetEnded, when set, sees every card's end the channels are told (tests).
@@ -689,6 +695,7 @@ func New(o Options) *Service {
 	s.healthRoutes() // the Health module (health_layer.go)
 	s.scheduleRoutes()
 	s.scheduleGrantRoutes()
+	s.overviewDigestRoutes() // PR-D2: server-owned overview digest (overviewdigest component)
 	s.placeRoutes()
 	reg := s.newRegistry() // the typed seam the modules register through (seam_ports.go)
 	defer reg.Seal()       // New returns it sealed: registering later is a defect
@@ -697,7 +704,8 @@ func New(o Options) *Service {
 	reg.Register(externalSourceRoutes{service: s})
 	reg.Register(externalWatchRoutes{service: s})
 	reg.Register(integrationRoutes{s: s})
-	reg.Register(ownerWordsModule{s: s}) // owner_messages, a component of its own (owner_agent_words.go)
+	reg.Register(source.NewModule(ownerWordsHost{s})) // owner_messages (ownerwords/source; its host: owner_agent_words.go)
+	reg.Register(turnchanges.NewModule(s))            // the Changed files card's switch (#23287)
 	s.resourceRoutes()
 	s.repositoryRoutes()
 	s.repoMirrorRoutes()
@@ -721,7 +729,7 @@ func New(o Options) *Service {
 	s.lark.timings, s.lark.lists = maps.Clone(o.LarkTimings), maps.Clone(o.LarkTimingLists)
 	s.loadRecording()
 	s.loadKnowledgeUI()                            // the knowledge history import's module (knowledge_ui.go)
-	reg.Register(knowledge.NewModule(s.knowledge)) // the knowledge base's routes, through its own Kernel
+	reg.Register(knowledge.NewModule(s.knowledge)) // the knowledge base's entries, through its own Kernel
 	s.searchRoutes()
 	s.historyRoutes()
 	reg.Register(newInboxModule(s)) // the Inbox's routes, bus methods, hooks and snapshot part (inbox_module.go)
@@ -954,7 +962,7 @@ func (s *Service) call(ctx context.Context, device, method string, params, out a
 			if source == nil {
 				source = prompts.ItemSource(proto.Item{Role: "user", Kind: proto.KindText, Text: text})
 			}
-			roundKind = backgroundRoundKind(text, source)
+			roundKind = prompts.BackgroundRoundKind(text, source)
 			if source != nil {
 				p["message_source"] = source
 				p["text"] = prompts.MessageSourceText(text, source)
@@ -1109,6 +1117,11 @@ func (s *Service) call(ctx context.Context, device, method string, params, out a
 				s.notePersonaAssignment(actx, device, id, assignmentAt)
 				cancel()
 			}
+		}
+	}
+	if err == nil && startsSession(method) {
+		if started, ok := desktopStartCalled(params, res); ok {
+			s.nameDesktopStart(device, started) // a session it made in Claude's desktop app (desktop_start_naming.go)
 		}
 	}
 	laterTaken(err == nil)
@@ -1497,7 +1510,7 @@ func (s *Service) userSpokeMessage(ctx context.Context, r SessionRef, text, clie
 	s.meetingTurnUserSpoke(r.MachineID, r.SessionID)
 	s.clearAutopullQuietTurn(r.MachineID, r.SessionID)
 	s.clearAutopullReplenishTurn(r.MachineID, r.SessionID)
-	s.releasePushes(ctx, r.SessionID) // the user speaks: its turns are pushed as ever (supervise_digest.go)
+	s.releasePushes(ctx, r.SessionID) // the new input may still be queued behind the supervision round
 	s.withdrawAskUser(r.SessionID)    // a question it waits on is taken back: the user's words are not left behind its turn
 	s.askLaterSpoke(ctx, r.SessionID) // one asked without waiting stays up; that they wrote is kept (ask_later.go)
 	s.unarchiveOnSend(r.MachineID, r.SessionID)

@@ -93,12 +93,27 @@ const SHARED_INDEX: SearchGroup[] = [
   { tab: "general", group: t("settings.disconnect_browser"), hint: t("disconnect.sign_out"), anchor: "disconnect" },
   { tab: "general", group: t("settings.source_code"), hint: t("settings.about_persona"), anchor: "about-persona" },
   // Advanced
-  { tab: "advanced", group: t("approval-impact.setting"), hint: t("approval-impact.hint"), anchor: "outward-confirmation" },
+  { tab: "general", group: t("approval-impact.setting"), hint: t("approval-impact.hint"), anchor: "outward-confirmation" },
   // the assistant's profile
+  { tab: "persona", group: t("settings-inbox-twin.title"), hint: t("settings-inbox-twin.search"), anchor: "inbox-twin" },
   { tab: "persona", group: t("settings-assistantsettings.routines"), hint: t("settings-assistantsettings.proactive_title"), anchor: "routines" },
   { tab: "persona", group: t("assistant-watches.title"), hint: t("settings-assistantsettings.proactive_title"), anchor: "watches" },
   { tab: "persona", group: t("settings-assistantsettings.quiet_tasks"), anchor: "quiet-tasks" },
   { tab: "persona", group: t("settings-assistantsettings.background_folded"), anchor: "background-folded" },
+  {
+    tab: "persona",
+    group: t("settings-assistantsettings.follow_up_behavior"),
+    hint: words(
+      t("settings-assistantsettings.follow_up_behavior_queue"),
+      t("settings-assistantsettings.follow_up_behavior_immediate"),
+      t("settings-assistantsettings.follow_up_behavior_footer"),
+      "queue",
+      "steer",
+      "follow-up",
+      "interject",
+    ),
+    anchor: "follow-up-behavior",
+  },
   { tab: "persona", group: t("settings-assistantsettings.relay_replies"), anchor: "relay-replies" },
   { tab: "persona", group: t("settings-assistantsettings.recent_task_chats"), anchor: "recent-task-chats" },
   { tab: "persona", group: t("settings-assistantsettings.next_suggestions"), anchor: "next-suggestions" },
@@ -243,7 +258,7 @@ const SHARED_INDEX: SearchGroup[] = [
   { tab: "agents", group: t("settings.hide_agent_introduced_unread"), hint: t("settings.hide_agent_introduced_unread_hint"), anchor: "quiet-agent-introduced-unread" },
   { tab: "agents", group: t("herdr-sessions.title"), hint: t("herdr-sessions.footer"), anchor: "settings-herdr-sessions" },
   { tab: "hub", group: t("workspace-board.setting_label"), anchor: "workflow-board" },
-  { tab: "hub", group: t("settings-hubsettings.mirrors"), hint: words(t("settings-hubsettings.registry_mirror"), t("settings-hubsettings.catalog_mirror")), anchor: "mirrors" },
+  { tab: "integrations", sub: "-markets", group: t("settings-hubsettings.mirrors"), hint: words(t("settings-hubsettings.registry_mirror"), t("settings-hubsettings.catalog_mirror")), anchor: "mirrors" },
   // Devices: the list (each with its own token, revoked there) and pairing a new one
   { tab: "devices", group: t("settings.device_tokens"), anchor: "devices" },
   { tab: "devices", group: t("settings.revoke"), anchor: "devices" },

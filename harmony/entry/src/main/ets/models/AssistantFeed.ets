@@ -4,6 +4,12 @@ import { receiptWireState } from './AssistantReceipt';
 import { Wire, ResourceRow } from './Wire';
 import type { ClientModel } from './ClientModel';
 import type { HubRepository } from './HubRepository';
+import {
+  SURFACE_STREAM_EVENT_TYPE,
+  SurfaceStreamReducer,
+  SurfaceStreamStore
+} from '../core/SurfaceStream';
+import type { SurfaceStreamEnvelopeResult } from '../core/SurfaceStream';
 import type {
   OutboundMention,
   OutboundSendersSnapshot,
@@ -24,6 +30,8 @@ import {
   sanitizeOutboundMentions,
   shouldInvalidateInboxSenders
 } from '../core/OutboundSenders';
+
+const ASSISTANT_FEED_FULL_FEATURE: string = 'feed_full';
 
 function makeMessageClientId(counter: number): string {
   return 'msg-' + Date.now().toString(36) + '-' + String(counter) + '-' + Math.random().toString(36).slice(2, 10);
@@ -147,6 +155,8 @@ export class AssistantFeedModel {
   @Trace views: Record<string, Object> = {};
   @Trace viewActions: Record<string, Object> = {};
   @Trace viewBlocks: string[] = [];
+  @Trace surfaceRevision: number = 0;
+  private surfaceStore: SurfaceStreamStore = new SurfaceStreamStore();
   @Trace nextCursor: string = '';
   @Trace hasLoaded: boolean = false;
   @Trace feedUnavailable: boolean = false;
@@ -220,7 +230,7 @@ export class AssistantFeedModel {
     this.loading = false; this.loadingMore = false; this.error = ''; this.todoError = ''; this.todosReady = false; this.itemLookupStatus = '';
     this.machineId = ''; this.mainPendingIds = undefined; this.pageRead = 0; this.lastPlanPage = 0;
     this.conversationId = ''; this.owner = ''; this.items = []; this.plans = {}; this.freshPlanIds = []; this.loadingPlanIds = []; this.planActionErrors = {}; this.planActionMessages = {}; this.planActionTodoIds = {}; this.taskCards = []; this.todos = []; this.directoryTodos = [];
-    this.views = {}; this.viewActions = {}; this.viewBlocks = []; this.nextCursor = ''; this.hasLoaded = false; this.feedUnavailable = false;
+    this.views = {}; this.viewActions = {}; this.viewBlocks = []; this.surfaceStore.clear(); this.surfaceRevision++; this.nextCursor = ''; this.hasLoaded = false; this.feedUnavailable = false;
     this.editing = false; this.editingPlanId = ''; this.editingPlanVersion = ''; this.editTasks = []; this.rememberPlans = [];
     this.busyKeys = []; this.uncertainKeys = []; this.pendingMessageIds = []; this.messageDrafts = {};
     this.messageSenders = {}; this.messageSendersLoading = []; this.messageSendersFailed = []; this.messageSendersRevision = 0;
@@ -303,6 +313,29 @@ export class AssistantFeedModel {
     for (const key of keys) if (key && key.length <= 512 && !/[\u0000-\u001f\u007f]/.test(key) && !next.includes(key)) next.push(key);
     this.viewBlocks = next;
   }
+  surfaceReducer(key: string): SurfaceStreamReducer | undefined {
+    return this.surfaceStore.get(key);
+  }
+  applySurfaceStreamEnvelope(frame: Record<string, Object>): SurfaceStreamEnvelopeResult {
+    const res = this.surfaceStore.applyEnvelope(frame);
+    if (res.ok) {
+      this.surfaceRevision++;
+      if (res.registered && res.viewKey && res.version >= 1) {
+        const reducer = this.surfaceStore.get(res.surfaceId);
+        if (reducer) {
+          const envelope = Wire.payload(
+            ['id', 'conversation', 'version', 'view'],
+            [res.viewKey, this.conversationId, res.version, reducer.buildView()]
+          );
+          this.mergeViews(Wire.payload([res.viewKey], [envelope]));
+          if (!res.viewKey.startsWith('view_')) {
+            this.mergeViewBlocks([res.viewKey]);
+          }
+        }
+      }
+    }
+    return res;
+  }
   private receiveEvent(raw: string, run: number): void {
     if (!this.current(run) || raw.length > 2 * 1024 * 1024) return;
     const frame = Wire.parse(raw);
@@ -325,7 +358,9 @@ export class AssistantFeedModel {
     } else if (type === 'assistant_view_action') {
       const action = Wire.object(frame, 'action'), key = Wire.text(action, 'key'); if (key) this.mergeViewActions(Wire.payload([key], [action]));
     } else if (type === 'assistant_view_block') this.mergeViewBlocks([Wire.text(frame, 'key')]);
-    else if (type === 'assistant_feed') {
+    else if (type === SURFACE_STREAM_EVENT_TYPE) {
+      this.applySurfaceStreamEnvelope(frame);
+    } else if (type === 'assistant_feed') {
       const item = Wire.object(frame, 'item');
       if (Wire.text(item, 'conversation', this.conversationId) !== this.conversationId || Wire.text(item, 'manager', this.owner) !== this.owner) return;
       this.mergeItems([item]);
@@ -618,7 +653,18 @@ export class AssistantFeedModel {
   private async readPage(run: number, cursor: string = '', since: string = ''): Promise<Record<string, Object> | undefined> {
     if (!this.current(run) || !this.repository) return undefined;
     const path = this.feedPath(cursor, since), sequence=++this.pageRead;
-    const result = await this.repository.call(path);
+    const result = await this.repository.call(
+      path,
+      'GET',
+      {},
+      '',
+      undefined,
+      false,
+      undefined,
+      false,
+      undefined,
+      { 'X-Persona-Features': ASSISTANT_FEED_FULL_FEATURE }
+    );
     if (!this.current(run)) return undefined;
     this.mergePage(result,sequence,!cursor && !since);
     return result;

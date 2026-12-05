@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_launcher
+
 package assistant
 
 import (
@@ -17,69 +19,6 @@ import (
 	"github.com/nwverse/persona/server/internal/devices"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-func countLauncherListRPCs(f *fakeHub, machine string) int {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	n := 0
-	for _, call := range f.calls {
-		if call.Method == DeviceLaunchersList && (machine == "" || call.Device == machine) {
-			n++
-		}
-	}
-	return n
-}
-
-func TestLauncherListCacheHitAcrossHotPaths(t *testing.T) {
-	f := newFakeHub().withMachine()
-	f.devices = []Device{{ID: "server", Name: "server", Online: true, Reachable: true, ClaudeVersion: "2.1.308"}}
-	f.zshrc = map[string][]proto.Launcher{
-		"server": {
-			{Name: "claude"},
-			{Name: "opencode", Source: "opencode", Agent: "opencode", Assistant: true},
-		},
-	}
-	f.doctor = map[string]string{"server": "2.1.308"}
-	s := newTestService(t, f)
-	setModel(t, s, "assistant", ModelBinding{Provider: "launcher.opencode"})
-
-	// 1. Machine launchers picker (?purpose=assistant) populates the per-machine cache.
-	if names := pickerNames(t, s, "assistant"); !slices.Contains(names, "opencode") {
-		t.Fatalf("assistant picker = %v, want opencode", names)
-	}
-	if got := countLauncherListRPCs(f, "server"); got != 1 {
-		t.Fatalf("after first picker: launchers.list RPCs = %d, want 1", got)
-	}
-
-	// 2. Subsequent picker calls across purposes share the same host="" cache entry.
-	for _, purpose := range []string{"assistant", "task", "agent.new", ""} {
-		if names := pickerNames(t, s, purpose); !slices.Contains(names, "opencode") {
-			t.Fatalf("picker(%q) = %v, want opencode", purpose, names)
-		}
-	}
-
-	// 3. GET /api/v1/assistant/readiness hits the same cache entry.
-	r := request(s, "GET", "/api/v1/assistant/readiness", "")
-	if r.Code != http.StatusOK {
-		t.Fatalf("readiness: %d %s", r.Code, r.Body.String())
-	}
-
-	// 4. POST /api/v1/assistant/conversations reuses the cache across mainChatFit,
-	// finishMainChatModel, withNewConversationProfile, startPermissionModeSupported, and launcherAgent.
-	r = request(s, "POST", "/api/v1/assistant/conversations", `{"prompt":"hello","launcher":"opencode"}`)
-	if r.Code != http.StatusOK {
-		t.Fatalf("start conversation: %d %s", r.Code, r.Body.String())
-	}
-
-	// 5. runtimeAssistantLauncher also shares the cache.
-	if !s.runtimeAssistantLauncher(context.Background(), "server", "opencode") {
-		t.Fatal("runtimeAssistantLauncher returned false for opencode")
-	}
-
-	if got := countLauncherListRPCs(f, "server"); got != 1 {
-		t.Fatalf("total launchers.list RPCs across all hot paths = %d, want 1", got)
-	}
-}
 
 func TestLauncherListCachePerMachineAndHostIsolation(t *testing.T) {
 	f := newFakeHub().withMachine()
@@ -131,21 +70,6 @@ func TestLauncherListCachePerMachineAndHostIsolation(t *testing.T) {
 	}
 }
 
-func launcherListTestClock(s *Service) func(time.Duration) {
-	var mu sync.Mutex
-	now := time.Date(2026, 11, 23, 12, 0, 0, 0, time.UTC)
-	s.models.launcherLists.UseClock(func() time.Time {
-		mu.Lock()
-		defer mu.Unlock()
-		return now
-	})
-	return func(d time.Duration) {
-		mu.Lock()
-		defer mu.Unlock()
-		now = now.Add(d)
-	}
-}
-
 type launcherListTestRead struct {
 	list launcherListing
 	err  error
@@ -168,10 +92,17 @@ func TestLauncherListCacheServesStaleWhileRefreshing(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := newFakeHub().withMachine()
 		f.launcherList = []proto.Launcher{{Name: "before"}}
-		s := New(Options{Hub: f, Logf: testLogf(t)})
+		h := &concurrentLauncherHub{fakeHub: f, onLaunchersList: func(ctx context.Context, call DeviceCall) (json.RawMessage, error) {
+			if ctx.Value(requestDeviceMemoKey{}) != nil || ctx.Value(settingsMemoKey{}) != nil {
+				t.Error("shared launcher list flight inherited a request memo")
+			}
+			return f.DeviceCall(ctx, call)
+		}}
+		s := New(Options{Hub: h, Logf: testLogf(t)})
 		advance := launcherListTestClock(s)
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
+		ctx = withRequestDeviceMemo(ctx)
 		readLauncherListForTest(ctx, s).want(t, "before")
 
 		gate := make(chan struct{})
@@ -210,6 +141,35 @@ func TestLauncherListCacheServesStaleWhileRefreshing(t *testing.T) {
 		readLauncherListForTest(context.Background(), s).want(t, "after")
 		if got := countLauncherListRPCs(f, "server"); got != 2 {
 			t.Fatalf("RPCs after refresh = %d, want 2", got)
+		}
+	})
+}
+
+func TestLauncherBackgroundRefreshReadsFreshDevices(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFakeHub().withMachine()
+		f.devices = []Device{{ID: "server"}}
+		f.zshrc = map[string][]proto.Launcher{"server": {{Name: "fresh-launcher"}}}
+		st := &memStore{}
+		s := New(Options{Hub: f, Store: func() Store { return st }, Logf: testLogf(t)})
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		ctx = withRequestDeviceMemo(ctx)
+		if d, ok := s.device(ctx, "server"); !ok || d.Online {
+			t.Fatalf("request device = %+v, found = %v, want offline server", d, ok)
+		}
+		f.mu.Lock()
+		f.devices[0].Online = true
+		f.mu.Unlock()
+
+		s.refreshZshrcLaunchers(ctx, "server")
+		cancel()
+		synctest.Wait()
+
+		var snapshot map[string][]proto.Launcher
+		found, err := st.Setting(t.Context(), launchersZshrcKey, &snapshot)
+		if err != nil || !found || !slices.ContainsFunc(snapshot["server"], func(l proto.Launcher) bool { return l.Name == "fresh-launcher" }) {
+			t.Fatalf("saved background snapshot = %+v, found = %v, err = %v; want the newly online server's launchers", snapshot, found, err)
 		}
 	})
 }

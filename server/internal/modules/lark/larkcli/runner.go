@@ -14,6 +14,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -612,6 +614,186 @@ func (r *Runner) GetChatAs(ctx context.Context, identity, chatID string) (Chat, 
 	return chat, nil
 }
 
+const (
+	chatMembersPageLimit = 10
+	chatMembersTimeout   = 8 * time.Second
+)
+
+// ValidOpenID reports whether id is a strict Lark Open Platform open_id
+// ("ou_" followed by 1..125 ASCII letters, digits, underscores, or hyphens,
+// with no leading or trailing whitespace).
+func ValidOpenID(id string) bool {
+	if !strings.HasPrefix(id, "ou_") || len(id) < 4 || len(id) > 128 || strings.TrimSpace(id) != id {
+		return false
+	}
+	for i := 3; i < len(id); i++ {
+		ch := id[i]
+		if !(ch >= 'a' && ch <= 'z' || ch >= 'A' && ch <= 'Z' || ch >= '0' && ch <= '9' || ch == '_' || ch == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+// ListChatMembersAs reads the member roster (`users[]` and `bots[]`) of an
+// exact `oc_...` chat under the explicit identity ("bot" or "user") using
+// read-only `im +chat-members-list --member-id-type open_id --page-all`.
+// Results are cached briefly per (profile, identity, chatID); identities never
+// share cache entries and errors are never cached.
+func (r *Runner) ListChatMembersAs(ctx context.Context, identity, chatID string) (ChatMembers, error) {
+	if r == nil {
+		return ChatMembers{}, &Error{Kind: KindNotInstalled}
+	}
+	if identity != "bot" && identity != "user" {
+		return ChatMembers{}, ErrInvalidIdentity
+	}
+	if !strings.HasPrefix(chatID, "oc_") || len(chatID) < 4 || !ValidChatID(chatID) {
+		return ChatMembers{}, ErrInvalidChatID
+	}
+	if err := ctx.Err(); err != nil {
+		return ChatMembers{}, cliError(KindTimeout, err)
+	}
+	profile, err := r.resolveProfile(ctx)
+	if err != nil {
+		return ChatMembers{}, err
+	}
+	cacheKey := profile + "\x00" + identity + "\x00" + chatID
+	if cached, ok := r.cachedChatMembers(cacheKey, r.cacheNow()); ok {
+		return cached, nil
+	}
+	r.cache.mu.Lock()
+	gen := r.cache.authGen
+	r.cache.mu.Unlock()
+	flightKey := "chat_members\x00" + cacheKey + "\x00" + strconv.FormatUint(gen, 10)
+	v, err := r.shared(ctx, flightKey, func(loadCtx context.Context) (any, error) {
+		if cached, ok := r.cachedChatMembers(cacheKey, r.cacheNow()); ok {
+			return cached, nil
+		}
+		lookupCtx, cancel := context.WithTimeout(loadCtx, chatMembersTimeout)
+		defer cancel()
+		args := []string{
+			"im", "+chat-members-list",
+			"--chat-id", chatID,
+			"--member-id-type", "open_id",
+			"--page-all",
+			"--page-limit", strconv.Itoa(chatMembersPageLimit),
+			"--page-delay", "0",
+		}
+		out, execErr := r.executeAs(lookupCtx, args, outputJSON, identity)
+		if execErr != nil {
+			return ChatMembers{}, execErr
+		}
+		members, parseErr := parseChatMembersOutput(out, chatID)
+		if parseErr != nil {
+			if identity == "user" && signedOut(KindOf(parseErr)) {
+				r.invalidateAuth()
+			}
+			return ChatMembers{}, parseErr
+		}
+		r.storeChatMembers(cacheKey, gen, members, r.cacheNow())
+		return members, nil
+	})
+	if err != nil {
+		return ChatMembers{}, err
+	}
+	return cloneChatMembers(v.(ChatMembers)), nil
+}
+
+func parseChatMembersOutput(out []byte, chatID string) (ChatMembers, error) {
+	trimmed := bytes.TrimSpace(out)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return ChatMembers{}, cliError(KindOther, errors.New("invalid chat members JSON"))
+	}
+	var env struct {
+		OK    *bool           `json:"ok"`
+		Code  json.RawMessage `json:"code"`
+		Error json.RawMessage `json:"error"`
+	}
+	if err := json.Unmarshal(trimmed, &env); err != nil {
+		return ChatMembers{}, cliError(KindOther, errors.New("invalid chat members JSON"))
+	}
+	code := parseErrorCode(env.Code)
+	if (env.OK != nil && !*env.OK) || (code != "" && code != "0") || hasJSONError(env.Error) {
+		classified := classifyFailure(commandResult{stdout: trimmed})
+		if classified == nil {
+			classified = cliError(KindOther, errors.New("chat members query failed"))
+		}
+		return ChatMembers{}, classified
+	}
+	type rawChatMember struct {
+		MemberID  string `json:"member_id"`
+		OpenID    string `json:"open_id"`
+		Name      string `json:"name"`
+		AppID     string `json:"app_id"`
+		TenantKey string `json:"tenant_key"`
+	}
+	var raw struct {
+		ChatID      string                 `json:"chat_id"`
+		Users       *[]rawChatMember       `json:"users"`
+		Bots        *[]rawChatMember       `json:"bots"`
+		UserTotal   int                    `json:"user_total"`
+		BotTotal    int                    `json:"bot_total"`
+		Truncations []ChatMemberTruncation `json:"truncations"`
+		HasMore     bool                   `json:"has_more"`
+	}
+	if err := decodeData(trimmed, &raw); err != nil {
+		return ChatMembers{}, cliError(KindOther, errors.New("invalid chat members JSON"))
+	}
+	if raw.Users == nil && raw.Bots == nil {
+		return ChatMembers{}, cliError(KindOther, errors.New("invalid chat members JSON"))
+	}
+	if raw.ChatID != "" && raw.ChatID != chatID {
+		return ChatMembers{}, cliError(KindOther, errors.New("chat members chat_id mismatch"))
+	}
+	extractOpenID := func(m rawChatMember) string {
+		if ValidOpenID(m.MemberID) {
+			return m.MemberID
+		}
+		if ValidOpenID(m.OpenID) {
+			return m.OpenID
+		}
+		return ""
+	}
+	var users []ChatMember
+	if raw.Users != nil {
+		users = make([]ChatMember, 0, len(*raw.Users))
+		for _, m := range *raw.Users {
+			users = append(users, ChatMember{
+				OpenID:    MemberOpenID(extractOpenID(m)),
+				Name:      strings.TrimSpace(m.Name),
+				TenantKey: strings.TrimSpace(m.TenantKey),
+				IsBot:     false,
+			})
+		}
+	}
+	var bots []ChatMember
+	if raw.Bots != nil {
+		bots = make([]ChatMember, 0, len(*raw.Bots))
+		for _, m := range *raw.Bots {
+			bots = append(bots, ChatMember{
+				OpenID: MemberOpenID(extractOpenID(m)),
+				Name:   strings.TrimSpace(m.Name),
+				AppID:  BotAppID(strings.TrimSpace(m.AppID)),
+				IsBot:  true,
+			})
+		}
+	}
+	incomplete := raw.HasMore || len(raw.Truncations) > 0 ||
+		raw.UserTotal < 0 || raw.BotTotal < 0 ||
+		(raw.UserTotal > 0 && len(users) < raw.UserTotal) ||
+		(raw.BotTotal > 0 && len(bots) < raw.BotTotal)
+	return ChatMembers{
+		ChatID:      MemberChatID(chatID),
+		Users:       users,
+		Bots:        bots,
+		UserTotal:   raw.UserTotal,
+		BotTotal:    raw.BotTotal,
+		Truncations: slices.Clone(raw.Truncations),
+		HasMore:     raw.HasMore,
+		Incomplete:  incomplete,
+	}, nil
+}
+
 // MessageChatIDAs looks up the chat_id that owns messageID via read-only
 // `im +messages-mget` under the explicit identity ("bot" or "user").
 // Returns ("", false, nil) when the command returned a valid response without
@@ -1162,6 +1344,21 @@ func (r *Runner) SearchLimit(ctx context.Context, kind, query string, limit int)
 	return r.rawSearch(ctx, args)
 }
 
+// marshalTextMessageContent encodes a Lark text message body as JSON so
+// SendTextAs and ReplyTextAs pass --msg-type text --content '{"text":...}'
+// instead of --text <value>. Real lark-cli treats a --text value starting with
+// "@" as a local file path (@file) and "-" as stdin, which both crashes on
+// leading plain-text @mentions and risks local file disclosure.
+func marshalTextMessageContent(text string) (string, error) {
+	b, err := json.Marshal(struct {
+		Text string `json:"text"`
+	}{Text: text})
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
+
 // SendText sends a plain text message as the bot identity. The idempotency key
 // is optional and is passed through to lark-cli when supplied.
 func (r *Runner) SendText(ctx context.Context, chatID, text, idempotencyKey string) (json.RawMessage, error) {
@@ -1178,11 +1375,15 @@ func (r *Runner) SendTextAs(ctx context.Context, identity, chatID, text, idempot
 	if text == "" {
 		return nil, errors.New("text is required")
 	}
-	args := []string{"im", "+messages-send", "--chat-id", chatID, "--text", "-"}
+	content, err := marshalTextMessageContent(text)
+	if err != nil {
+		return nil, err
+	}
+	args := []string{"im", "+messages-send", "--chat-id", chatID, "--msg-type", "text", "--content", content}
 	if idempotencyKey != "" {
 		args = append(args, "--idempotency-key", idempotencyKey)
 	}
-	return r.executeInput(ctx, args, outputJSON, identity, []byte(text))
+	return r.RunAs(ctx, identity, args...)
 }
 
 // ReplyText replies to a known message as the bot identity. The caller may ask
@@ -1201,14 +1402,18 @@ func (r *Runner) ReplyTextAs(ctx context.Context, identity, messageID, text, ide
 	if text == "" {
 		return nil, errors.New("text is required")
 	}
-	args := []string{"im", "+messages-reply", "--message-id", messageID, "--text", "-"}
+	content, err := marshalTextMessageContent(text)
+	if err != nil {
+		return nil, err
+	}
+	args := []string{"im", "+messages-reply", "--message-id", messageID, "--msg-type", "text", "--content", content}
 	if idempotencyKey != "" {
 		args = append(args, "--idempotency-key", idempotencyKey)
 	}
 	if inThread {
 		args = append(args, "--reply-in-thread")
 	}
-	return r.executeInput(ctx, args, outputJSON, identity, []byte(text))
+	return r.RunAs(ctx, identity, args...)
 }
 
 const (
@@ -1877,6 +2082,8 @@ func unwrapData(raw []byte) (json.RawMessage, error) {
 }
 
 func classifyFailure(result commandResult) (failure *Error) {
+	const stalePageTokenCode = "1020"
+	var stalePageTokenText bool
 	defer func() {
 		if failure != nil {
 			failure.Diagnostic = cliwire.ParseDiagnostic(result.stdout, result.stderr)
@@ -1899,6 +2106,7 @@ func classifyFailure(result commandResult) (failure *Error) {
 			} `json:"error"`
 		}
 		if json.Unmarshal(raw, &env) != nil {
+			stalePageTokenText = stalePageTokenText || stalePageTokenMessage(strings.ToLower(string(raw)))
 			continue
 		}
 		// Validation messages can quote the reply body; do not classify those words.
@@ -1906,30 +2114,34 @@ func classifyFailure(result commandResult) (failure *Error) {
 			continue
 		}
 		words := strings.ToLower(env.Msg + " " + env.Error.Message + " " + env.Error.Subtype)
+		if parseErrorCode(env.Code) == stalePageTokenCode || parseErrorCode(env.Error.Code) == stalePageTokenCode {
+			return &Error{Kind: KindStalePageToken}
+		}
 		if strings.Trim(string(env.Code), `"`) == "230002" || strings.Trim(string(env.Error.Code), `"`) == "230002" ||
 			strings.Contains(words, "bot not in the chat") || strings.Contains(words, "bot is not in the group") ||
 			strings.Contains(words, "bot_not_in_chat") {
 			return &Error{Kind: KindBotNotInChat}
 		}
-		if env.Error.Type == "" && env.Error.Subtype == "" {
-			continue
-		}
 		sub := strings.ToLower(env.Error.Subtype)
 		typ := strings.ToLower(env.Error.Type)
-		scopes := append(env.Error.MissingScopes, env.Error.MissingScopes2...)
-		if len(scopes) == 0 {
-			scopes = scopesFromMessage(env.Error.Message)
-		}
 		switch {
 		case sub == "missing_scope" || sub == "permission_denied" || sub == "forbidden" || sub == "not_found" || sub == "resource_not_found" || sub == "document_not_found" || typ == "permission":
+			scopes := append(env.Error.MissingScopes, env.Error.MissingScopes2...)
+			if len(scopes) == 0 {
+				scopes = scopesFromMessage(env.Error.Message)
+			}
 			return &Error{Kind: KindMissingPermission, MissingScopes: scopes}
 		case sub == "rate_limited" || sub == "too_many_requests" || typ == "rate_limit":
 			return &Error{Kind: KindRateLimited}
-		case sub == "token_expired" || sub == "expired" || sub == "not_logged_in" || sub == "unauthorized" || typ == "authentication":
+		case sub == "token_expired" || sub == "not_logged_in" || sub == "unauthorized" || typ == "authentication":
 			if sub == "token_expired" || sub == "expired" {
 				return cliError(KindExpired, nil)
 			}
 			return cliError(KindNotLoggedIn, nil)
+		case stalePageTokenMessage(words):
+			return &Error{Kind: KindStalePageToken}
+		case sub == "expired":
+			return cliError(KindExpired, nil)
 		}
 	}
 	if d := cliwire.ParseDiagnostic(result.stdout, result.stderr); d != nil {
@@ -1937,11 +2149,14 @@ func classifyFailure(result commandResult) (failure *Error) {
 	}
 	text := strings.ToLower(string(result.stdout) + "\n" + string(result.stderr))
 	switch {
+	case stalePageTokenText:
+		return &Error{Kind: KindStalePageToken}
 	case strings.Contains(text, "missing scope") || strings.Contains(text, "missing_scope"):
 		return &Error{Kind: KindMissingPermission, MissingScopes: scopesFromMessage(text)}
 	case strings.Contains(text, "rate limit") || strings.Contains(text, "too many requests"):
 		return &Error{Kind: KindRateLimited}
-	case strings.Contains(text, "token expired") || strings.Contains(text, "expired"):
+	case containsAny(text, "token_expired", "token expired", "token has expired", "token is expired",
+		"login expired", "login has expired", "login is expired"):
 		return &Error{Kind: KindExpired}
 	case strings.Contains(text, "not found") || strings.Contains(text, "does not exist"):
 		return &Error{Kind: KindMissingPermission}
@@ -1949,6 +2164,11 @@ func classifyFailure(result commandResult) (failure *Error) {
 		return &Error{Kind: KindNotLoggedIn}
 	}
 	return nil
+}
+
+func stalePageTokenMessage(text string) bool {
+	return containsAny(text, "page_token", "page token", "page-token", "pagetoken") &&
+		containsAny(text, "invalid", "expired")
 }
 
 func scopesFromMessage(message string) []string {

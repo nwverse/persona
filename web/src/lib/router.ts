@@ -8,6 +8,7 @@ import { decodeURIComponentSafe } from "./uri";
 import { moduleExtensionAt, moduleKBKindAt, modulePath, moduleRouteAt } from "../core/module-host";
 import { healthReadOnlyRoute } from "./health-archive";
 import { resetSeenVisitOnNavigation } from "./seen-rows";
+import { preserveSafeUi } from "./settings/safe-ui";
 
 // Persona's main conversation is the front door (like the app, which opens on the assistant): `/` and `/persona` open it, `/persona/<id>` is
 // one conversation, `/persona/new` starts a one-off one, and "Overview" lives at `/overview`. `/extension/<id>/<ui>` is an extension's page
@@ -44,12 +45,13 @@ export type Route =
   | { name: "track-new" }
   | { name: "profile" }
   // `manager`: whose item it is when that is another manager than the default (`?manager=`, docs/assistant/managers.md
-  // "Clients"): two managers may list the same id
-  | { name: "inbox"; id?: string; manager?: string }
+  // "Clients"): two managers may list the same id. `view: "history"`: the Inbox's History tab (`/inbox?view=history`,
+  // #22964), the record of what Persona told you; `focus` names one record to land on (`&focus=<id>`). The former
+  // Notifications page's `/notifications` and `/notifications/<id>` open it too.
+  | { name: "inbox"; id?: string; manager?: string; view?: "history"; focus?: string }
   // First-class Messages surface: aggregates enabled `contributes.messaging` sources, AI assistants, and coding Agents.
   | { name: "messages"; path: string[] }
   | { name: "starred" }
-  | { name: "notifications" }
   | { name: "routines" }
   | { name: "kb"; kind?: string; id?: string }
   | { name: "machines" }
@@ -98,6 +100,11 @@ function conversationQuery(search: string): { mid?: string; manager?: string; at
 export function parseView(search: string): SessionView | undefined {
   const v = new URLSearchParams(search).get("view");
   return v === "term" || v === "chat" ? v : undefined;
+}
+
+/** The Inbox's History tab, landing on the record `focus` when one is named. */
+function inboxHistory(focus: string | null | undefined): Route {
+  return focus ? { name: "inbox", view: "history", focus } : { name: "inbox", view: "history" };
 }
 
 function authorizeBrowserRoute(search: string): Route {
@@ -155,12 +162,14 @@ export function parse(path: string, search = "", hash = ""): Route {
   }
   if (p[0] === "assistant") return { name: "profile" };
   if (p[0] === "inbox") {
-    const manager = p[1] ? new URLSearchParams(search).get("manager") : null;
+    const q = new URLSearchParams(search);
+    if (!p[1] && q.get("view") === "history") return inboxHistory(q.get("focus"));
+    const manager = p[1] ? q.get("manager") : null;
     return manager ? { name: "inbox", id: p[1], manager } : { name: "inbox", id: p[1] };
   }
   if (p[0] === "messages") return { name: "messages", path: p.slice(1) };
   if (p[0] === "starred" && p.length === 1) return { name: "starred" };
-  if (p[0] === "notifications" && p.length === 1) return { name: "notifications" };
+  if (p[0] === "notifications" && p.length <= 2) return inboxHistory(p[1]);
   if (p[0] === "routines") return { name: "routines" };
   // An entry of a kind only a feature module draws is unknown while that module is off. Existing recordings are the
   // exception: their data and Core read-only detail stay available.
@@ -276,13 +285,12 @@ export function routePath(r: Route): string {
     case "profile":
       return "/assistant";
     case "inbox":
-      return r.id ? `/inbox/${encodeURIComponent(r.id)}${r.manager ? `?manager=${encodeURIComponent(r.manager)}` : ""}` : "/inbox";
+      if (r.id) return `/inbox/${encodeURIComponent(r.id)}${r.manager ? `?manager=${encodeURIComponent(r.manager)}` : ""}`;
+      return r.view === "history" ? `/inbox?view=history${r.focus ? `&focus=${encodeURIComponent(r.focus)}` : ""}` : "/inbox";
     case "messages":
       return r.path.length ? `/messages/${r.path.map(encodeURIComponent).join("/")}` : "/messages";
     case "starred":
       return "/starred";
-    case "notifications":
-      return "/notifications";
     case "routines":
       return "/routines";
     case "kb":
@@ -394,7 +402,7 @@ if (typeof addEventListener !== "undefined") {
 
 /** Redirect the entry just reached by Back or Forward, keeping scroll restoration on its final URL. */
 export function replaceReturnedEntry(url: string, state: unknown) {
-  history.replaceState(state, "", url);
+  history.replaceState(state, "", preserveSafeUi(url, location));
   returnedTo = location.pathname + location.search;
 }
 
@@ -418,7 +426,7 @@ export function takeReturn(): boolean {
 /** `r` as a string is a path in the app ("/settings?tab=…"), without the sub-path. `state` goes with the new entry
  *  (history.state), so Back / Forward to it bring it back and other ways to the same page do not have it. */
 export function navigate(r: Route | string, replace = false, state: Record<string, unknown> | null = null) {
-  const to = typeof r === "string" ? BASE + r : href(r);
+  const to = preserveSafeUi(typeof r === "string" ? BASE + r : href(r), location);
   // the query is part of the address (/s/…?view=term): the same page with another view is somewhere else.
   // A replace still applies at the same address: reselecting a drill-down as a root clears its entry state (#12055).
   if (to === location.pathname + location.search && !replace) {
@@ -429,6 +437,9 @@ export function navigate(r: Route | string, replace = false, state: Record<strin
     return;
   }
   if (!replace && typeof r !== "string" && r.name === "machine") state = { ...state, machineBack: location.pathname + location.search };
+  if (!replace && (typeof r === "string" ? /^\/(?:extension|plugin)\//.test(r) : r.name === "extension")) {
+    state = { ...state, extensionBack: location.pathname + location.search };
+  }
   returnedTo = "";
   // From inside an open overlay (a drawer's link, a sheet's action): the new page takes the overlay's entry, so Back
   // from it goes to the page under the overlay, not to a dead copy of it (#1996). A replace keeps the entry's state:

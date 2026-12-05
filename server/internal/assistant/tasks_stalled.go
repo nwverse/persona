@@ -7,8 +7,12 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
+	taskprojection "github.com/nwverse/persona/server/internal/assistant/task/projection"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // stallCloseAfter is how long a stalled terminal Agent may go with no supervisor action or real progress before the
@@ -23,42 +27,6 @@ func timeoutOwnedTerminal(c proto.Session) bool {
 	return c.SourceKind == "" && c.SourceInstanceID == "" && !c.Assistant && c.StartedByPersona && !c.Starting
 }
 
-func stalledSessionMoved(c proto.Session) time.Time {
-	at := c.UpdatedAt
-	advance := func(t time.Time) {
-		if t.After(at) {
-			at = t
-		}
-	}
-	if c.ActivityAt != nil {
-		advance(*c.ActivityAt)
-	}
-	for _, w := range c.Workflows {
-		advance(w.StartedAt)
-		advance(w.UpdatedAt)
-		if !w.EndedAt.IsZero() {
-			advance(w.EndedAt)
-		}
-		for _, a := range w.Agents {
-			advance(a.StartedAt)
-			advance(a.UpdatedAt)
-			if !a.EndedAt.IsZero() {
-				advance(a.EndedAt)
-			}
-		}
-	}
-	for _, a := range c.Subagents {
-		if a.Running {
-			advance(a.StartedAt)
-		}
-		advance(a.UpdatedAt)
-	}
-	for _, b := range c.Background {
-		advance(b.StartedAt)
-	}
-	return at
-}
-
 // stalledSince is the later of supervisor action and the relevant activity. A spinning Agent's transcript movement is
 // not progress: its no-progress stretch, not its latest sleep or poll, supplies the activity side of the clock.
 func (s *Service) stalledSince(t Todo, c proto.Session, spinning bool) time.Time {
@@ -67,7 +35,7 @@ func (s *Service) stalledSince(t Todo, c proto.Session, spinning bool) time.Time
 		at = t.Supervision.UpdatedAt
 	}
 	if !spinning {
-		if moved := stalledSessionMoved(c); moved.After(at) {
+		if moved := taskprojection.LastSessionProgress(c); moved.After(at) {
 			at = moved
 		}
 	}
@@ -93,11 +61,11 @@ func (s *Service) stalledCloseDue(ctx context.Context, t Todo, c proto.Session, 
 		return time.Time{}, false
 	}
 	s.observeProgressForTask(t, c, now)
-	if aliveBackgroundWork(c, now) {
+	if taskprojection.AliveBackgroundWork(c, now) {
 		return time.Time{}, false
 	}
 	npSig, spinning := s.noProgressSignal(t, c, now)
-	moved := stalledSessionMoved(c)
+	moved := taskprojection.LastSessionProgress(c)
 	silent := !moved.IsZero() && now.Sub(moved) >= stallAfter(t.Supervision.ExpectMinutes)
 	if !spinning && !silent {
 		return time.Time{}, false
@@ -128,7 +96,7 @@ func (s *Service) progressAfter(machine, session string, at time.Time) bool {
 // supervisor-handled stalls, silent-stall activity and real progress count.
 func (s *Service) timeoutActivityAfter(ctx context.Context, t Todo, c proto.Session, intent, now time.Time) bool {
 	s.observeProgressForTask(t, c, now)
-	if aliveBackgroundWork(c, now) || s.progressAfter(c.MachineID, c.SessionID, intent) {
+	if taskprojection.AliveBackgroundWork(c, now) || s.progressAfter(c.MachineID, c.SessionID, intent) {
 		return true
 	}
 	npSig, spinning := s.noProgressSignal(t, c, now)
@@ -136,7 +104,7 @@ func (s *Service) timeoutActivityAfter(ctx context.Context, t Todo, c proto.Sess
 		handled, known := s.stalledHandled(ctx, t.ID, sigNoProgress, c.SessionID, npSig.Key)
 		return !known || handled
 	}
-	moved := stalledSessionMoved(c)
+	moved := taskprojection.LastSessionProgress(c)
 	if moved.After(intent) {
 		return true
 	}
@@ -319,15 +287,27 @@ func (s *Service) continueTimedOut(ctx context.Context, task Todo) (json.RawMess
 		if !ok || !m.Reachable {
 			return nil, machineOffline(cmp.Or(m.Name, a.MachineID))
 		}
-		var result struct {
-			Session proto.Session `json:"session"`
-		}
 		sctx, cancel := context.WithTimeout(ctx, agentStartTimeout)
 		sctx = context.WithValue(sctx, placementTaskKey{}, task.ID)
-		err := s.call(sctx, a.MachineID, DeviceSessionStart, map[string]any{
+		var prevDefs *assistantwire.LaunchDefaultsInput
+		if prev, ok := s.resolvedLaunchFor(sctx, a.MachineID, a.SessionID); ok {
+			d := prev.DefaultsInput()
+			prevDefs = &d
+		}
+		resolved, _, err := s.resolveLaunch(sctx, launchResolveReq{
+			Draft:         assistantwire.LaunchDraftInput{Machine: a.MachineID, Todo: task.ID},
+			DraftFn:       launchadapt.DraftFromTimeoutContinue,
+			SpaceDefaults: prevDefs,
+			Caller:        assistantwire.LaunchCallerInput{Ceiling: "full", Outbound: "allowed"},
+		})
+		if err != nil {
+			// Original session resumes on its node even if no fresh launcher defaults are configured.
+			resolved = assistantwire.ResolvedLaunchWire{Machine: wireids.MachineID(a.MachineID)}
+		}
+		_, err = s.startResolved(sctx, resolved, map[string]any{
 			"resume_session_id": a.SessionID,
 			"prompt":            continueText,
-		}, &result)
+		}, launchCustodyMeta{Origin: "timeout_continue", TodoID: task.ID})
 		cancel()
 		if err != nil {
 			return nil, fmt.Errorf("continue timed-out task in its original session: %w", err)
