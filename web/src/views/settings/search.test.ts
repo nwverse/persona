@@ -143,6 +143,12 @@ describe("the settings search's index", () => {
     finds(t("settings-notifications.input"), "notifications", "notify-input");
     finds(t("settings-hubsettings.auto_update"), "hub", "hub-auto-update");
     finds(t("settings-hubsettings.channel"), "hub", "hub-channel");
+    finds(t("approval-impact.setting"), "general", "outward-confirmation");
+    for (const key of ["mirrors", "registry_mirror", "catalog_mirror"]) {
+      const result = searchSettings(t(`settings-hubsettings.${key}`)).groups;
+      expect(result).toContainEqual(expect.objectContaining({ tab: "integrations", sub: "-markets", anchor: "mirrors" }));
+      expect(result.some((group) => group.tab === "hub" && group.anchor === "mirrors")).toBe(false);
+    }
     finds(t("settings-knowledge.topics_switch"), "knowledge", "knowledge-topics-switch");
     finds(t("settings-extensions.secrets_title"), "integrations", "integrations");
     finds(t("settings.revoke"), "devices", "devices");
@@ -294,6 +300,14 @@ describe("the settings search's index", () => {
         expect.objectContaining({ tab: "persona", anchor }),
       ]);
     }
+  });
+
+  it.each(languages)("finds the follow-up behavior setting in $lang", ({ t, searchSettings }) => {
+    const groups = searchSettings(t("settings-assistantsettings.follow_up_behavior")).groups;
+    expect(groups).toContainEqual(expect.objectContaining({
+      tab: "persona",
+      anchor: "follow-up-behavior",
+    }));
   });
 
   it("lands every entry on something a page draws, and lists each once", { timeout: 20_000 }, () => {

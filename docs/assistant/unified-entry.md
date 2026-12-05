@@ -1444,6 +1444,29 @@ kept for one conversation come together as one block, and a wake that delivers o
 carries the others kept for it (`server/internal/assistant/a2a_inturn.go`, `server/internal/assistant/inturn`). A
 dispatched task's end notice names the conversation supervising it.
 
+#### Repeated card burst coalescing and fail-closed circuit breaker
+
+**Audience: people who run long-lived Agents and supervisors through Persona.** When a looping Agent repeatedly triggers
+similar permission or ask cards within one task or session, `server/internal/assistant/cardburst` groups requests by
+`(task or session scope, interaction kind, risk/gate class, normalized tool/command pattern)`. Dynamic argument values
+(URLs, paths, numbers, IDs) are normalized into placeholders while preserving tool identity, command verbs, mutating or
+method flags (`-X DELETE`, `-rf`, `--force`, redirections, command substitutions), and gate markers (`DecisionClass`,
+`OutwardWrite`, `Secret`, `Fields`, `Private`, `GatedCommand`) so distinct or higher-risk actions are never conflated.
+
+- **Coalescing (3rd–5th matching card in a 5-minute window)**: the card still appears in the apps for manual review
+  (never auto-allowed), carrying a repeat note with the burst count, while duplicate phone pushes, channel alerts, and
+  repeated supervisor wake relays are suppressed (`card_burst_coalesced`).
+- **Fail-closed circuit breaker (6th+ matching card in a 5-minute window, 3-minute cooldown)**: hook-waited permission
+  and plan requests are immediately denied fail-closed (`Allow: false` / `Approve: false`) with a clear summary naming
+  the repeat count, normalized pattern, latest sample, and cooldown (`card_burst_tripped`), stopping card storms without
+  ever granting permission. Announce-only permission or plan ingresses (such as node-listed Codex cards) and question,
+  screen, or elicitation bursts keep notifications and supervisor wakes suppressed while remaining manually answerable
+  (never auto-allowed).
+- **Clean reset and non-interference**: different tools, different risk classes, different interaction kinds, and
+  different tasks or sessions are unaffected. Explicit approval or answering a card resets that pattern's burst state
+  immediately, and open breakers reset automatically once the cooldown window expires; denials, cancellations, and
+  expirations keep the burst count so sequential retry storms of denied commands still trip fail-closed.
+
 #### Agents' cards to the owner (#20354, #22285)
 
 **Audience: owners who control which Agents go to a supervisor first.** Settings › Assistant › Agent follow-up › "Which
@@ -1452,16 +1475,21 @@ Agents go to a supervisor first" (`agent_card_supervision` in `GET/PUT /api/v1/a
 questions, tool permissions, plans and parsed terminal dialogs go to a supervising conversation before reaching the
 owner. Four scopes:
 
-- **`main_only` (default)**: only ordinary Agents on an open supervised to-do originated by Persona's main conversation
-  (including a task-leader worker whose parent task came from main; `Origin` follows main conversation handover) go to
-  a supervisor first. Manual standalone Agents and Agents started by other conversations go straight to the owner.
-- **`supervised`**: any ordinary Agent on an open supervised to-do (main, direction leads, live side conversations) goes
-  to its supervisor first; standalone Agents with no open supervised to-do go straight to the owner.
+- **`main_only` (default)**: of the Agents no party started, only those on an open supervised to-do originated by
+  Persona's main conversation (`Origin` follows main conversation handover) go to a supervisor first; the rest go
+  straight to the owner.
+- **`supervised`**: of the Agents no party started, any on an open supervised to-do goes to its supervisor first;
+  standalone Agents with no open supervised to-do go straight to the owner.
 - **`all`**: every ordinary Agent goes to a supervisor first (supervised tasks via `askLadder`, standalone Agents'
   ordinary permissions/questions via `handNonOwnerCard` to the main conversation).
 - **`off`**: no ordinary Agent goes to a supervisor first (`askLadder`, `handNonOwnerCard` and, with `agents.delegate`
   on, `delegable` all decline), so every ordinary Agent's card is announced to the owner at once and is never shown as
   `delegating`.
+
+In every scope but `off`, an Agent a party dispatched (a to-do's worker, a task leader's worker, an Agent a space's
+conversation started with `task_plan` or `agent_start`) has its cards climb its custody chain ("One route for every
+card"): the scope never sends them straight to the owner. Without configured leaders, a dispatched Agent's plan still
+goes to its to-do's supervisor. A space's conversation is told by its directory (`tracks/<slug>`), as its node lists it.
 
 The older boolean switch (`agent_cards_to_owner` / `assistant.agent_cards_to_owner`) stays supported for rolling
 upgrades: it reads `true` only when `agent_card_supervision` is `off`, and writing `true`/`false` maps to `off`/

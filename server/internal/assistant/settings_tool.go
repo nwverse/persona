@@ -15,10 +15,12 @@ import (
 	"unicode/utf8"
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistant/settingcard"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/kb"
+	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -36,7 +38,7 @@ type personaSettingsInput struct {
 	Key    string          `json:"key"`
 	Value  json.RawMessage `json:"value"`
 	ID     string          `json:"id"` // remove's, as the hub's own settings take it
-	// Reason and UserQuote are what the approval card shows besides the change (settingCardContext): why the
+	// Reason and UserQuote are what the approval card shows besides the change (settingcard): why the
 	// assistant asks, and the owner's own words that asked for it. Optional; never the setting's value.
 	Reason    string `json:"reason,omitempty"`
 	UserQuote string `json:"user_quote,omitempty"`
@@ -295,7 +297,7 @@ func (s *Service) ownSettings() []ownSetting {
 }
 
 // moduleSettingKeys are the keys below that a feature module serves (modules.go moduleStored).
-var moduleSettingKeys = map[string]bool{"assistant.briefing_waits": true, weeklyReviewSettingKey: true}
+var moduleSettingKeys = map[string]bool{"assistant.briefing_waits": true, weeklyReviewSettingKey: true, modapi.OwnerWordsProgressAwayKey: true}
 
 func (s *Service) allOwnSettings() []ownSetting {
 	getSet := []string{"get", "set"}
@@ -337,6 +339,11 @@ func (s *Service) allOwnSettings() []ownSetting {
 			Value: "true or false"},
 			get: func(ctx context.Context) (string, error) { return fmt.Sprint(s.approvalMirrorMain(ctx)), nil },
 			set: s.setApprovalMirrorMain},
+		{Setting: Setting{Key: approvalPlainExplainKey, Title: i18n.T(i18n.Default, "assistant-settings_tool.title_approval_plain_explain"), Actions: getSet,
+			About: "Off by default. When on, the Sorting model receives the tool name and arguments of hard-to-summarize Web approvals to explain their effects.",
+			Value: "true or false"},
+			get: func(ctx context.Context) (string, error) { return fmt.Sprint(s.approvalPlainExplainOn(ctx)), nil },
+			set: s.setApprovalPlainExplain},
 		{Setting: Setting{Key: "assistant.start_requested_tasks", Title: "我在对话里说过的，直接开始", Actions: getSet,
 			About: "on (the default): task_plan tasks marked user_requested (the user asked for that very task in this turn) start at once " +
 				"instead of waiting for 开始 on the plan card; off: only read-only tasks and remembered kinds start without asking",
@@ -597,13 +604,18 @@ func (s *Service) allOwnSettings() []ownSetting {
 			get: s.moduleSettingGet(weeklyReviewSettingKey),
 			set: s.moduleSettingSet(weeklyReviewSettingKey, "change_weekly_review",
 				weeklyReviewSettingKey+" updated; the next weekly review follows it.")},
-		{Setting: Setting{Key: "assistant.interject_background", Title: "Move running work to the background when I interject", Actions: getSet,
-			About: "off (the default): a message the user sends while a Claude conversation is still answering waits until the command " +
-				"or subagent running in the foreground ends; on: that work moves to the background (it goes on and reports when done) " +
-				"and the message is answered at once. " +
+		{Setting: Setting{Key: modapi.OwnerWordsProgressAwayKey, Title: "Summary when I come back", Actions: getSet, Value: "hours: 0 (off) or 0.5–24; null restores the default, 2",
+			About: "after how many hours away Persona sums up, when you come back, what became of your messages and tasks (Task Workspace)"},
+			get: s.moduleSettingGet(modapi.OwnerWordsProgressAwayKey), set: s.moduleSettingSet(modapi.OwnerWordsProgressAwayKey, "change_progress_away", modapi.OwnerWordsProgressAwayKey+" updated.")},
+		{Setting: Setting{Key: "assistant.interject_background", Title: "Follow-up messages while replying", Actions: getSet,
+			About: "false (the default, Queue): a message the user sends while the assistant is still replying waits in queue on runtimes " +
+				"(such as Antigravity) or until the foreground command or subagent ends in a Claude conversation; true (Send immediately): " +
+				"follow-ups steer into the active turn at once on Antigravity (falling back to queue if options changed or an approval is open), " +
+				"and on Claude Code 2.1.139 or later move foreground work to the background (it keeps running and reports when done) so " +
+				"the message is answered at once. " +
 				"Either way, a message the user sends into a round they did not start (supervision, a scheduled task or follow-up, another " +
-				"conversation's message, a task's notice) moves that round's work to the background. " +
-				"Needs Claude Code 2.1.139 or later on the conversation's computer; applies from the next message",
+				"conversation's message, a task's notice) preempts that round at once. " +
+				"Applies from the next message",
 			Value: "true or false"},
 			get: func(ctx context.Context) (string, error) { return fmt.Sprint(s.interjectBackground(ctx)), nil },
 			set: s.setInterjectBackground},
@@ -999,7 +1011,7 @@ func (s *Service) toolPersonaSettings(ctx context.Context, call ToolCall, args j
 	if err := s.checkPersonaSettingLocation(ctx, call, a); err != nil {
 		return fail(err)
 	}
-	ctx = withSettingCardContext(ctx, a.Reason, a.UserQuote)
+	ctx = settingcard.With(ctx, a.Reason, a.UserQuote)
 	own := s.managedOwnSettings(ctx)
 	if a.Action == "" || a.Action == "list" {
 		text, err := s.listSettings(ctx, own)
@@ -1134,7 +1146,7 @@ func (s *Service) ownSettingActionExact(ctx context.Context, call ToolCall, o ow
 		class = proto.SettingDecisionClass(o.Key, action, false)
 	}
 	card := proto.Interaction{ID: "ix_" + randomHex(6), MachineID: call.MachineID, SessionID: call.SessionID,
-		Kind: proto.IxPermission, ToolName: toolName, Summary: cardSummary + settingCardContextText(ctx, l, title, o.Key, class, sensitive),
+		Kind: proto.IxPermission, ToolName: toolName, Summary: cardSummary + settingcard.Text(ctx, l, title, o.Key, class, sensitive),
 		ToolInput: shown, SessionTitle: "Persona",
 		DecisionClass: class, CreatedAt: now, ExpiresAt: now.Add(settingCardWait)}
 	replacement := call.MachineID + "\x00" + call.SessionID + "\x00setting\x00" + o.Key
@@ -1274,6 +1286,7 @@ var settingTitles = map[string]string{modulesKey: "title_modules", standingAutho
 	"assistant.review_sample_percent": "title_review_sample_percent", "assistant.leaders": "title_leaders", "assistant.briefing_waits": "title_briefing_waits", "assistant.background_supervisor_keeps_context": "title_background_supervisor_keeps_context", "assistant.main_handoff_skips_background": "title_main_handoff_skips_background", "assistant.chat_reply_relay": "title_chat_reply_relay", chatReplyMutedChatsKey: "title_chat_reply_relay_muted_chats",
 	"assistant.interject_background": "title_interject_background", "assistant.claude_interactive": "title_claude_interactive", "assistant.agent_tasks": "title_agent_tasks", "assistant.task_lessons": "title_task_lessons", "assistant.memory_dreaming": "title_memory_dreaming", "assistant.close_ended_terminals": "title_close_ended_terminals", "assistant.agent_card_supervision": "title_agent_card_supervision", "assistant.agent_cards_to_owner": "title_agent_cards_to_owner", "assistant.inbox_signals": "title_inbox_signals", "assistant.auto_supervision_messages": "title_auto_supervision_messages", "assistant.auto_supervision_mode": "title_auto_supervision_mode", "inbox.todo_forward.enabled": "title_inbox_todo_forward", "assistant.pr_events_route_to_agent": "title_pr_events_route_to_agent", "assistant.main_supervises_own_tasks": "title_main_supervises_own_tasks", "assistant.supervision_batch_minutes": "title_supervision_batch_minutes", "assistant.question_timeout_minutes": "title_question_timeout_minutes", modelProfileBindingsKey: "title_model_bindings", "model_profiles.tiers": "title_model_tiers",
 	supervisionTriageSettingKey:               "title_supervision_triage",
+	approvalPlainExplainKey:                   "title_approval_plain_explain",
 	"assistant.load_all_tools":                "title_load_all_tools",
 	"assistant.meeting_transcription_default": "title_meeting_transcription_default",
 	"assistant.meeting_attendance_default":    "title_meeting_attendance_default", "assistant.minutes_days": "title_minutes_days",
@@ -1642,6 +1655,22 @@ func (s *Service) setSupervisedTasksQuietUnread(ctx context.Context, v json.RawM
 		return i18n.T(l, "assistant-settings_tool.change_supervised_tasks_quiet_unread", i18n.Args{"before": before, "after": after})
 	}, func(v *Settings) **bool { return &v.SupervisedTasksQuietUnread },
 		"assistant.supervised_tasks_quiet_unread is %v now.")
+}
+
+const approvalPlainExplainKey = "assistant.approval_plain_explain"
+
+func (s *Service) approvalPlainExplainOn(ctx context.Context) bool {
+	on := s.settings(ctx).ApprovalPlainExplain
+	return on != nil && *on
+}
+
+func (s *Service) setApprovalPlainExplain(ctx context.Context, v json.RawMessage) (*ownChange, error) {
+	if bytes.Equal(bytes.TrimSpace(v), []byte("null")) {
+		return nil, errors.New("value must be true or false")
+	}
+	return s.setBoolSetting(ctx, v, s.approvalPlainExplainOn, approvalPlainExplainKey+" is unchanged", func(l i18n.Lang, before, after string) string {
+		return i18n.T(l, "assistant-settings_tool.change_approval_plain_explain", i18n.Args{"before": before, "after": after})
+	}, func(v *Settings) **bool { return &v.ApprovalPlainExplain }, approvalPlainExplainKey+" is %v.")
 }
 
 func (s *Service) setApprovalMirrorMain(ctx context.Context, v json.RawMessage) (*ownChange, error) {
