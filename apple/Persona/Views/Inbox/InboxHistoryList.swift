@@ -447,6 +447,9 @@ private struct InboxHistoryDetails: View {
         }
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
+        // A solid panel, as the Sources graph's details: on the half-height glass sheet the rows' tiles showed through
+        // behind its words.
+        .presentationBackground(Theme.card)
         .accessibilityIdentifier("notifications.details")
     }
 
