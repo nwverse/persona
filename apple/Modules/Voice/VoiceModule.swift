@@ -67,12 +67,16 @@ final class ConversationVoiceState: ConversationVoice {
     }
 
     /// The hub's offer of a speech service for calls (#23457), where only the hub's side is missing: the icon shows and
-    /// opens its steps, so a call works once they are done.
+    /// opens its steps, so a call works once they are done. The steps sheet is iPhone-only: visionOS keeps today's page.
     private func setupOffer(_ availability: VoiceAvailability, group: String) -> SpeechSetupOffer? {
+        #if os(iOS)
         switch availability {
-        case .noExtension, .needsSetup: VoiceSupport.shared.callsOffer(group: group)
-        default: nil
+        case .noExtension, .needsSetup: return VoiceSupport.shared.callsOffer(group: group)
+        default: return nil
         }
+        #else
+        return nil
+        #endif
     }
 
     func iconLabel(_ key: SessionKey) -> String { VoiceEntry.iconLabel(key) }
@@ -165,6 +169,7 @@ private struct VoiceComposerSupport: View {
                 }
             }
             #endif
+            #if os(iOS)
             .sheet(item: Binding(get: { state.setups[key].map { SetupShown(key: key, offer: $0) } },
                                  set: { if $0 == nil { state.setups[key] = nil } })) { shown in
                 SpeechSetupSheet(offer: shown.offer, setUp: { typed in
@@ -175,12 +180,14 @@ private struct VoiceComposerSupport: View {
                     await VoiceSupport.shared.refresh(group: key.group, api: api)
                 }) {}
             }
+            #endif
     }
 
     #if DEBUG
     private static var setupShown = false
     #endif
 
+    #if os(iOS)
     private struct SetupShown: Identifiable {
         let key: SessionKey
         let offer: SpeechSetupOffer
@@ -190,4 +197,5 @@ private struct VoiceComposerSupport: View {
     private nonisolated struct CallsSetUp: Encodable {
         var key: String?
     }
+    #endif
 }
