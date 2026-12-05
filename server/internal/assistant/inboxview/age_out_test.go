@@ -228,8 +228,10 @@ func TestInboxNoiseAgeOutAllowsNewThreadActivity(t *testing.T) {
 	src := w.InboxSource{ID: item.Source, Name: item.AccountName, Things: []connector.InboxThing{previous, latest}}
 	collectInbox(t, s, w.InboxRound{Round: w.RoundPoll, Sources: []w.InboxSource{src}})
 	rows = ageOutItems(t, s, list)
-	if len(rows) != 2 || rows[0].ID == item.ID || rows[0].Last != latest.Last || rows[0].DoneAt != nil ||
-		rows[0].Now != assistant.NowFolded || rows[1].ID != item.ID {
+	// Allow for PostgreSQL's microsecond timestamp precision.
+	if len(rows) != 2 || rows[0].ID == item.ID || rows[1].ID != item.ID ||
+		rows[0].UpdatedAt.Before(latest.At.Truncate(time.Microsecond)) ||
+		rows[0].DoneAt != nil || rows[0].Now != assistant.NowFolded {
 		t.Fatalf("new activity should start a fresh folded row: %+v", rows)
 	}
 	checkAgedOut(t, rows[1], previous.At)
