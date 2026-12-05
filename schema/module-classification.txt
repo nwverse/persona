@@ -97,6 +97,7 @@ go server/internal/assistant/autopull core
 go server/internal/assistant/capability core
 go server/internal/assistant/capability/capabilityadapt core
 go server/internal/assistant/cardanswer core
+go server/internal/assistant/cardburst core
 go server/internal/assistant/cardpolicy core
 go server/internal/assistant/chatsearch core
 go server/internal/assistant/commandgate core
@@ -368,8 +369,6 @@ go server/internal/textlang core
 go server/internal/tmux core
 go server/internal/tokenuse core
 go server/internal/toolcli core
-go server/internal/toolrisk core
-go server/internal/toolrisk/toolriskadapt core
 go server/internal/toolschema core
 go server/internal/transcribejob core
 go server/internal/transcript core
