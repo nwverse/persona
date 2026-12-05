@@ -16,7 +16,6 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -29,6 +28,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -59,6 +59,7 @@ import kotlinx.serialization.json.doubleOrNull
 import persona.core.contracts.ClientLanguage
 import persona.core.contracts.JsonCodec
 import persona.core.contracts.api.ExtensionViewItem
+import persona.core.designsystem.EditorialV35
 import persona.core.designsystem.GroupPosition
 import persona.core.designsystem.JButton
 import persona.core.designsystem.JButtonKind
@@ -380,8 +381,8 @@ private data class PendingHtmlConfirm(val request: HtmlBridgeRequest, val rpcId:
 @Composable
 internal fun AssistantHtmlItem(item: ExtensionViewItem, card: AssistantCard, modifier: Modifier, bridge: HtmlBridgeHost?) {
     val palette = PersonaTheme.palette
+    val v35 = EditorialV35.of(palette.dark)
     val type = PersonaTheme.type
-    val shapes = PersonaTheme.shapes
     val visualSettings = LocalAssistantVisualSettings.current
     val title = item.title?.takeIf { it.isNotBlank() } ?: stringResource(R.string.settings_card_html_title)
     val initialHeight = (item.height ?: 320).coerceIn(AssistantHtmlSandbox.MinHeightDp, AssistantHtmlSandbox.MaxHeightDp)
@@ -389,12 +390,12 @@ internal fun AssistantHtmlItem(item: ExtensionViewItem, card: AssistantCard, mod
     var fullScreen by remember(item) { mutableStateOf(false) }
 
     if (visualSettings.intelligentUiV1 && AssistantHtmlSandbox.runnable()) {
+        val v35CardShape = RoundedCornerShape(Tokens.Radius.Standard.bubble)
         Box(
             modifier
                 .fillMaxWidth()
-                .clip(shapes.cardShape)
-                .background(palette.surfaceOpaque)
-                .border(Tokens.Size.hairline, palette.line, shapes.cardShape),
+                .clip(v35CardShape)
+                .background(v35.card),
         ) {
             HtmlPage(
                 item = item,
@@ -610,7 +611,6 @@ private fun HtmlPage(
             }
 
             if (seamless && !fullScreen) {
-                Box(Modifier.fillMaxWidth().height(Tokens.Size.hairline).background(palette.line))
                 SeamlessHtmlFooterControls(
                     stopped = stopped,
                     showExpandHint = showExpandHint,
@@ -680,19 +680,19 @@ private fun SeamlessHtmlFooterControls(
     onRetry: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val palette = PersonaTheme.palette
+    val v35 = EditorialV35.of(PersonaTheme.palette.dark)
     val type = PersonaTheme.type
     Row(
         modifier
             .fillMaxWidth()
-            .padding(start = Tokens.Space.m, end = Tokens.Space.xs),
+            .padding(start = Tokens.Radius.Standard.bubble, end = Tokens.Space.s, bottom = Tokens.Space.xs),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(
             stringResource(if (showExpandHint) R.string.settings_card_fullscreen else R.string.settings_card_visual_badge),
             Modifier.weight(1f),
             style = type.micro,
-            color = palette.ink3,
+            color = v35.ink3,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )

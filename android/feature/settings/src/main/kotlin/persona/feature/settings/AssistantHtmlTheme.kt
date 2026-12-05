@@ -2,15 +2,14 @@ package persona.feature.settings
 
 import androidx.compose.runtime.Immutable
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.lerp
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import persona.core.designsystem.EditorialV35
 import persona.core.designsystem.PersonaPalette
 import persona.core.designsystem.PersonaShapes
-import persona.core.designsystem.Tone
-import persona.core.designsystem.tone
+import persona.core.designsystem.hasCustomAccent
 import kotlin.math.roundToInt
 
 /**
@@ -71,44 +70,39 @@ internal data class HtmlThemeTokens(
             "--p-radius-card", "--p-radius-control",
         )
 
-        fun from(palette: PersonaPalette, shapes: PersonaShapes): HtmlThemeTokens {
-            val page = palette.background.copy(alpha = 1f)
-            val surface = palette.surfaceOpaque.copy(alpha = 1f)
-            val inset = blendOver(palette.sunken, surface)
-            val hover = blendOver(palette.surfaceStrong, surface)
-            val border = blendOver(palette.line, surface)
-            val borderStrong = blendOver(lerp(palette.line, palette.ink3, 0.35f), surface)
-
-            val positiveRole = palette.tone(Tone.Positive)
-            val cautionRole = palette.tone(Tone.Caution)
-            val dangerRole = palette.danger
+        fun from(palette: PersonaPalette, @Suppress("UNUSED_PARAMETER") shapes: PersonaShapes): HtmlThemeTokens {
+            val v35 = EditorialV35.of(palette.dark)
+            val surface = v35.card
+            val accent = if (palette.hasCustomAccent()) blendOver(palette.accent, surface) else v35.slateIndigo
+            val tintAlpha = if (palette.dark) 0.14f else 0.10f
+            val accentTintAlpha = if (palette.dark) 0.16f else 0.10f
 
             val vars = linkedMapOf(
-                "--p-page" to cssHex(page),
-                "--p-canvas" to cssHex(page),
+                "--p-page" to cssHex(v35.page),
+                "--p-canvas" to cssHex(if (palette.dark) v35.page else v35.card),
                 "--p-surface" to cssHex(surface),
-                "--p-inset" to cssHex(inset),
-                "--p-hover" to cssHex(hover),
-                "--p-ink" to cssHex(blendOver(palette.ink, surface)),
-                "--p-ink-2" to cssHex(blendOver(palette.ink2, surface)),
-                "--p-ink-3" to cssHex(blendOver(palette.ink3, surface)),
-                "--p-border" to cssHex(border),
-                "--p-border-strong" to cssHex(borderStrong),
-                "--p-accent" to cssHex(blendOver(palette.accent, surface)),
-                "--p-accent-ink" to cssHex(blendOver(palette.onAccent, blendOver(palette.accent, surface))),
-                "--p-accent-tint" to cssHex(blendOver(palette.accentSoft, surface)),
-                "--p-green" to cssHex(blendOver(palette.positive, surface)),
-                "--p-green-tint" to cssHex(blendOver(positiveRole.tint, surface)),
-                "--p-orange" to cssHex(blendOver(palette.caution, surface)),
-                "--p-orange-tint" to cssHex(blendOver(cautionRole.tint, surface)),
-                "--p-red" to cssHex(blendOver(dangerRole.dot, surface)),
-                "--p-red-tint" to cssHex(blendOver(dangerRole.tint, surface)),
-                "--p-ai" to cssHex(blendOver(palette.ai, surface)),
-                "--p-ai-tint" to cssHex(blendOver(palette.aiSoft, surface)),
+                "--p-inset" to cssHex(v35.inset),
+                "--p-hover" to cssHex(v35.hover),
+                "--p-ink" to cssHex(v35.ink),
+                "--p-ink-2" to cssHex(v35.ink2),
+                "--p-ink-3" to cssHex(v35.ink3),
+                "--p-border" to cssHex(v35.border),
+                "--p-border-strong" to cssHex(v35.borderStrong),
+                "--p-accent" to cssHex(accent),
+                "--p-accent-ink" to cssHex(v35.onInk),
+                "--p-accent-tint" to cssHex(blendOver(accent.copy(alpha = accentTintAlpha), surface)),
+                "--p-green" to cssHex(v35.tealSage),
+                "--p-green-tint" to cssHex(blendOver(v35.tealResultWash, surface)),
+                "--p-orange" to cssHex(v35.ochreSand),
+                "--p-orange-tint" to cssHex(blendOver(v35.ochreSand.copy(alpha = tintAlpha), surface)),
+                "--p-red" to cssHex(v35.terracotta),
+                "--p-red-tint" to cssHex(blendOver(v35.terracotta.copy(alpha = tintAlpha), surface)),
+                "--p-ai" to cssHex(v35.iris),
+                "--p-ai-tint" to cssHex(blendOver(v35.iris.copy(alpha = tintAlpha), surface)),
                 "--p-font-sans" to FontSans,
                 "--p-font-mono" to FontMono,
-                "--p-radius-card" to "${shapes.card.value.roundToInt()}px",
-                "--p-radius-control" to "${shapes.control.value.roundToInt()}px",
+                "--p-radius-card" to "20px",
+                "--p-radius-control" to "12px",
             )
             return HtmlThemeTokens(
                 dark = palette.dark,
