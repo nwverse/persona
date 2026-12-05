@@ -5806,7 +5806,7 @@ One connection carries everything between a manager and a node, and until #10660
 → {"event":"rpc.lanes","params":{"version":1}}                    the manager's last line: frames follow
 ```
 
-Each side switches its output under its writer's lock right after the line that announces it, and its input in its read loop right after the other side's announcing line, so a line in flight on either side is read the way it was written. A peer that does not know the method answers an error (`unknown method rpc.lanes`, or `lanes_refused` from one that will not switch now), and both sides keep lines. The answer switches the manager whether or not its call still waits for it; a manager that gave up waiting (10 s) still frames its own output, and logs that lanes are on after all. A machine whose connections broke on frames three times in ten minutes (`rpc.ErrFrame`: something in between that does not carry the bytes as they are) is not asked for an hour, which the manager logs. Extensions, connectors, runtimes and every other user of `rpc` never enable lanes, so `rpc.lanes` is an ordinary (unknown) request there.
+Each side switches its output under its writer's lock right after the line that announces it, and its input in its read loop right after the other side's announcing line, so a line in flight on either side is read the way it was written. A peer that does not know the method answers an error (`unknown method rpc.lanes`, or `lanes_refused` from one that will not switch now), and both sides keep lines. The answer switches the manager whether or not its call still waits for it; a manager that gave up waiting (10 s) still frames its own output, and logs that lanes are on after all. A machine whose connections broke on frames three times in ten minutes (`rpc.ErrFrame`: something in between that does not carry the bytes as they are) is not asked for an hour, which the manager logs. The manager bus also negotiates lanes as described in "Bus" below. Where lanes are disabled, including on extension, connector and runtime connections, `rpc.lanes` is an ordinary (unknown) request.
 
 **Frames.** A 16-byte header, then up to 32 KiB − 16 bytes of one line (its newline left out); a frame with its header is at most 32 KiB:
 
@@ -6270,6 +6270,16 @@ A manager names `tasks_contracts_v1` in `manager.hello.capabilities` when it sup
 It names `tasks_read_routes_v1` and `tasks_write_routes_v1` when it serves the respective HTTP routes.
 It sends its saved opt-in as `tasks_kernel: true` in `manager.snapshot`. Omission in a later snapshot clears the
 opt-in for that connection. A new connection needs its own snapshot before the hub publishes the flag for it.
+
+A manager that names `bus_lanes` can switch to RPC frames. A supporting hub replies with `bus_lanes: true` only
+when the manager named it. The manager then asks for `rpc.lanes` version 1 using the exchange in "Lanes" above.
+Each direction sends WebSocket text messages up to its final JSON line and then sends RPC frame batches in
+binary messages of at most 32 KiB before compression. A missing capability or confirmation keeps JSON lines
+and WebSocket ping/pong. A late upgrade grant still switches both ends.
+After the switch, both ends send RPC pings on the control lane alongside cancellation and credit traffic.
+Large replies such as `http.request` and `http.request_streamed` use credit on the interactive lane, so they
+leave room for heartbeats and small calls. Reply bytes still arriving during a probe count as activity.
+HTTP body relays and other separate streams keep their own sockets.
 
 An independent manager advertises `devices.development_packages` to receive the Hub's confirmed
 `devices.development_target` in this handshake and later `devices.config` events. The target carries
@@ -6953,6 +6963,39 @@ in plan order (a task without `todo_id` did not start and has no link); no extra
 
 The live state of task cards and plan cards isn't in the feed: clients read the plan (`task_plan` push) and the to-do + the session state of its attached Agents by `ref` (status rules as in [todos.md](../assistant/todos.md)).
 Questions from a task's Agent are interactions as usual; clients draw them at the bottom of the chat by to-do.
+
+#### Opening the latest feed window (#23341)
+
+Clients can request `GET /api/v1/assistant/conversations/{id}/feed?tail=N` when the conversation's manager has
+`feed_tail: true` in `GET /api/v1/managers`. The manager declares the `feed_tail` capability in `manager.hello` and the
+hub publishes it on that manager's roster entry while connected. `X-Persona-Features: feed_full` still describes
+the client's handling of the ordinary feed. Older clients and managers use the existing read modes.
+
+| Request | Response |
+| --- | --- |
+| `tail=N`, integer 1–500 | `items` contains up to the newest N timeline entries, in ascending `(at,id)` order. Receipts, reports and reviews are task evidence. The response also includes `older_cursor`, `watermark`, `pending_items`, `pending_cursor`, and the usual plans, task cards and page-one view snapshot. |
+| `since=<RFC3339 timestamp>` | Reads changes after `since`, including updates to older plans and cards at their original timeline positions. Managers with `feed_tail` include a `watermark` even when `items` is empty. |
+| `older_cursor=<opaque token>` | `items` contains the immediately preceding timeline range of up to N entries in the same order. The cursor keeps the first read's upper time boundary and page size. An empty `older_cursor` ends the timeline. |
+| `pending_cursor=<opaque token>` | Continues the pending set in `pending_items`, `plans`, `task_cards`, and on Main, `pending_plan_ids`. `items` is empty on this page. An empty `pending_cursor` ends the set. |
+
+Pending pages include this conversation's open plans, unanswered drafts, open start remedies, and active tasks with
+their current plans and latest in-window receipt and report. Main also includes `pending_plan_ids` for open plans
+across the manager, with its usual conversation visibility rules. A page holds up to 100 pending units. A task and its
+evidence stay together. Plans without feed entries can still appear in `plans`. Merge items by feed ID across reads.
+An item already in the first page's `items` is represented there. A historical page can revisit an item from the
+pending set. Pending status and plan and task projections reflect current state when each page is served.
+
+The RFC3339 `watermark` on the initial tail or incremental page is the manager's upper change-window boundary.
+Use it verbatim as `since` for the next refresh, independently of the timestamps on timeline, pending and live items.
+With `paginate=1`, follow `next_cursor` until it is empty before using the incremental page's watermark. Each cursor
+continues the same window. An unpaged read that hits the cap with changes remaining returns its original `since`
+as the watermark. Retry that range with `paginate=1` to read the remaining changes. Empty reads can advance the
+watermark. Older clients can ignore the extra field. The two tail continuations reuse the first read's boundary
+and omit `views`, `view_actions` and `view_blocks`.
+
+The three tail selectors are exclusive and cannot be combined with `since`, `paginate`, `cursor` or `before_clear=1`.
+The conversation's `clear_floor_at` bounds timeline and pending feed items. A cursor for another conversation or a
+clear floor that has changed receives HTTP 400. Use the existing `before_clear=1` mode to read pre-clear history.
 
 ## MCP tools (`personad mcp`)
 
