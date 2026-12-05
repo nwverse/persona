@@ -36,7 +36,9 @@ func TestWebBundlePrivilegedBackendProcess(t *testing.T) {
 					return nil, err
 				}
 				if p.Contribution == "standard" {
-					return extension.View{Title: "Standard page", Sections: []extension.Section{}}, nil
+					return extension.View{Title: "Standard page", Sections: []extension.Section{{Items: []extension.UIElem{{
+						Type: "button", Title: "Open custom page", Action: &extension.UIAction{ID: "open", Push: &extension.Push{UI: "page"}},
+					}}}}}, nil
 				}
 				if method != "action" || p.Contribution != "page" || p.Platform != "web" || p.OwnerUIToken != "" {
 					return nil, errors.New("unexpected bridge dispatch")
@@ -104,10 +106,10 @@ func TestWebBundlePrivilegedActionRoutesBindBackendAndRate(t *testing.T) {
 	write("bin/backend", launcher, 0o700)
 	manifest := fmt.Sprintf(`{"manifest_version":1,"id":"fixture-privileged","name":"Fixture extension","version":"1.0.0",
 		"engines":{"plugin_protocol":1},"runtime":{"command":{%q:"bin/backend"}},"activation_events":["on_startup"],"clients":["web","ios"],
-		"contributes":{"ui":[{"id":"page","title":"Custom page","placement":"nav_page","clients":["web"],"fallback_ui":"standard",
+		"contributes":{"ui":[{"id":"page","title":"Custom page","placement":"extension_page","clients":["web"],"fallback_ui":"standard",
 		"web_bundle":{"tier":"privileged","entry":"index.html","allowed_actions":["solve","reset"],"action_metadata":{"reset":{"destructive":true}},"files":[
 		{"path":"index.html","sha256":"%x","bytes":%d},{"path":"local.css","sha256":"%x","bytes":%d},{"path":"local.js","sha256":"%x","bytes":%d}]}},
-		{"id":"standard","title":"Standard page","placement":"extension_page"}]}}`, runtime.GOOS+"-"+runtime.GOARCH,
+		{"id":"standard","title":"Standard page","placement":"nav_page"}]}}`, runtime.GOOS+"-"+runtime.GOARCH,
 		sha256.Sum256([]byte(entry)), len(entry), sha256.Sum256([]byte(style)), len(style), sha256.Sum256([]byte(script)), len(script))
 	write(extension.ManifestFile, manifest, 0o600)
 	addDev := func() {
@@ -172,8 +174,17 @@ func TestWebBundlePrivilegedActionRoutesBindBackendAndRate(t *testing.T) {
 
 	const discovery = "/api/v1/extensions/-/ui?platform="
 	if code, body := request(http.MethodGet, discovery+"web", nil); code != http.StatusOK ||
+		!strings.Contains(body, `"id":"page","title":"Custom page","placement":"extension_page"`) ||
 		!strings.Contains(body, `"web_bundle":{"tier":"privileged","entry":"index.html"},"fallback_ui":"standard"`) {
 		t.Fatalf("Web discovery of custom page: %d %s", code, body)
+	}
+	if code, body := request(http.MethodGet, discovery+"web&placement=nav_page", nil); code != http.StatusOK ||
+		!strings.Contains(body, `"id":"standard"`) || strings.Contains(body, `"id":"page"`) {
+		t.Fatalf("sidebar discovery: %d %s", code, body)
+	}
+	if code, body := request(http.MethodPost, base+"/-/ui/standard?platform=web", map[string]int{"ui_version": 3}); code != http.StatusOK ||
+		!strings.Contains(body, `"push":{"ui":"page"}`) {
+		t.Fatalf("parent view pushing a custom subpage: %d %s", code, body)
 	}
 	if code, body := request(http.MethodGet, discovery+"ios", nil); code != http.StatusOK ||
 		strings.Contains(body, `"web_bundle"`) || !strings.Contains(body, `"id":"page"`) || !strings.Contains(body, `"id":"standard"`) {
