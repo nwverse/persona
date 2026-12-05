@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inboxage"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/lazyre"
 )
@@ -408,7 +409,7 @@ func (b *inboxBook) file(it *InboxItem, at time.Time, by string) {
 		key = "done_user"
 	case "dismissed":
 		key = "done_dismissed"
-	case doneByAgedOut:
+	case inboxage.Reason:
 		key = NowDoneAgedOut
 	case "read":
 		key = "done_read"

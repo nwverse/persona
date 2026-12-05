@@ -1,6 +1,10 @@
 package assistant
 
-import "time"
+import (
+	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/inboxage"
+)
 
 // Following a matter up (docs/assistant/inbox.md "Following up"): an item stays one matter for as long as it goes on.
 // It says where it happens (InboxItem.Where), who wrote its title (TitleBy), what it waits on and when to look at it
@@ -86,7 +90,7 @@ func (it *InboxItem) nowKey() string {
 			return NowDoneDismissed
 		case "superseded":
 			return NowDoneSuperseded
-		case doneByAgedOut:
+		case inboxage.Reason:
 			return NowDoneAgedOut
 		default:
 			return ""
