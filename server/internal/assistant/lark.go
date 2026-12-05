@@ -19,18 +19,13 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// The Feishu / Lark module's assistant layer (internal/modules/lark, docs/architecture/core-and-modules.md "Lark",
-// #13404). Core code reaches the owner's chat only through the outbound channel port (s.chat(), larkhost.Outbound):
-// what the channel supports (Status, Features), a card (Post), a line under a message (Note, Reply), a card edited in
-// place (UpdateCard) and a line for a to-do's chat thread (ThreadPost). With the module in the build the port is the
-// module's layer; without it (persona_without_lark, persona_core_only) it is larkhost.None, which posts nothing and
-// says so. The transport that posts and edits cards (feishu_transport.go) is still the core's and is served to the
-// module through larkHost; the chat itself (its state, the owner's messages and presses) is the module's, reached through larkhost.Chat
-// (lark_chat.go).
+// The Feishu / Lark module's assistant layer (internal/modules/lark, docs/architecture/core-and-modules.md "Lark", #13404). Core code reaches the owner's chat only through the outbound channel port (s.chat(), larkhost.Outbound): what the
+// channel supports (Status, Features), a card (Post), a line under a message (Note, Reply), a card edited in place (UpdateCard) and a line for a to-do's chat thread (ThreadPost). With the module in the build the port is the module's layer;
+// without it (persona_without_lark, persona_core_only) it is larkhost.None, which posts nothing and says so. The transport that posts and edits cards (feishu_transport.go) is still the core's and is served to the module through larkHost; the
+// chat itself (its state, the owner's messages and presses) is the module's, reached through larkhost.Chat (lark_chat.go).
 
-// larkLayer is the module's layer, made once per service on first use (a service a test makes without New has one
-// too), the module's times over its defaults (Options.LarkTimings; tests change them while it runs) and the chat's
-// clock (nil: the time now; tests set it).
+// larkLayer is the module's layer, made once per service on first use (a service a test makes without New has one too), the module's times over its defaults (Options.LarkTimings; tests change them while it runs) and the chat's clock (nil: the
+// time now; tests set it).
 type larkLayer struct {
 	once    sync.Once
 	layer   larkhost.Layer
@@ -54,8 +49,7 @@ func (s *Service) larkModule() larkhost.Layer {
 // chat is the outbound channel port: the lark module's layer, or larkhost.None without the module.
 func (s *Service) chat() larkhost.Outbound { return s.larkModule() }
 
-// larkAbsent says the lark module is not in this hub (built out or switched off), as opposed to on with the bot not
-// ready: its pushes have nowhere to go and are skipped, not failed.
+// larkAbsent says the lark module is not in this hub (built out or switched off), as opposed to on with the bot not ready: its pushes have nowhere to go and are skipped, not failed.
 func (s *Service) larkAbsent() bool {
 	_, none := s.larkModule().(larkhost.None)
 	return none
@@ -178,7 +172,10 @@ func (h larkHost) DeliverTopicLine(ctx context.Context, todoID, chatID, threadID
 	return h.s.deliverOutbound(ctx, reply, send)
 }
 
-func (h larkHost) TodoLink(web, todoID string) string  { return todoLink(web, todoID) }
+func (h larkHost) TodoLink(web, todoID string) string { return todoLink(web, todoID) }
+func (h larkHost) ReportTodoRecipientInvalid(ctx context.Context, todoID string, code int) {
+	h.s.reportTodoRecipientInvalid(ctx, todoID, code)
+}
 func (h larkHost) PostNow() time.Time                  { return h.s.tposts.clock() }
 func (h larkHost) PostLater(d time.Duration, f func()) { h.s.tposts.later(d, f) }
 
@@ -284,8 +281,7 @@ func (h larkHost) SaveRuns() {
 	h.s.saveChannelStateLocked()
 }
 
-// larkWait waits, at most d, for the lark module's background work (the Feishu agent messages' workers, the chat's
-// messages being handled) to end.
+// larkWait waits, at most d, for the lark module's background work (the Feishu agent messages' workers, the chat's messages being handled) to end.
 func (s *Service) larkWait(d time.Duration) {
 	ctx, cancel := context.WithTimeout(context.Background(), d)
 	defer cancel()

@@ -2,22 +2,23 @@ package assistant
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"sort"
 	"strconv"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/lifecycle"
+	"github.com/nwverse/persona/server/internal/assistant/reconcile"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/larkhost"
 	"github.com/nwverse/persona/server/internal/prompts"
 )
 
-// acceptMorningHour is when, in the user's zone, the cards not accepted the day before are posted again, when the
-// morning briefing (the "Morning briefing" routine) is off or gone; while it is on, its own time.
+// acceptMorningHour is when, in the user's zone, the cards not accepted the day before are posted again, when the morning briefing (the "Morning briefing" routine) is off or gone; while it is on, its own time.
 const acceptMorningHour = 9
 
-// acceptLoop posts the cards that did not go out when their ask was made (retryAcceptance), and again, each morning, the
-// cards not accepted by then (once a day each); every minute it handles the decisions past their deadline.
+// acceptLoop posts the cards that did not go out when their ask was made (retryAcceptance), and again, each morning, the cards not accepted by then (once a day each); every minute it handles the decisions past their deadline.
 func (s *Service) acceptLoop(ctx context.Context) {
 	tick := time.NewTicker(10 * time.Minute)
 	defer tick.Stop()
@@ -27,7 +28,8 @@ func (s *Service) acceptLoop(ctx context.Context) {
 	deploys := time.NewTicker(time.Minute)
 	defer deploys.Stop()
 	s.verifySupervisedAsks(ctx) // the asks its supervisor passed while this hub was older (#3240)
-	go lifecycle.RunRootLoop(ctx, s.store(), func(ctx context.Context) bool { return s.hello(ctx).Assistant.Standby }, s.askTodoDecided, s.logf)
+	go lifecycle.RunRootLoop(ctx, s.store(), func(ctx context.Context) bool { return s.hello(ctx).Assistant.Standby }, s.askTodoDecided, s.logf,
+		lifecycle.WithReconciler(s.reconciler().Reconcile))
 	for {
 		select {
 		case <-ctx.Done():
@@ -46,12 +48,90 @@ func (s *Service) acceptLoop(ctx context.Context) {
 	}
 }
 
-// retryAcceptance posts the card of each ask still waiting for one (acceptCardDue, one its supervisor passed included,
-// #9253), under the round's key, so a try that landed unseen is not posted twice. The round guards are a reminder's: an
-// ask whose todo is gone or ended without the hub's auto-judge, that is from before its latest reopen, or whose
-// supervisor's pass no longer stands, is dropped, never posted. With the bot off or its reports off no card is due, and
-// past acceptPostWindow none is tried: either way the ask stays card-less (NoCard), still listed while it waits for the
-// owner. A status that cannot be read, or a send that fails, waits for the next tick.
+// reconciler is rebuilt from the current store; all durable state and safety decisions live in assistant/reconcile.
+func (s *Service) reconciler() *reconcile.Reconciler {
+	return reconcile.NewRoot(s.store(), s.reconcilePR, func(ctx context.Context, id string) (bool, error) {
+		return s.machinePhysicallyOnline(ctx, id), nil
+	}, s.reconcileProtection, func(ctx context.Context, id, reason string, work time.Time) (bool, error) {
+		return s.autoDoneTodo(ctx, id, reason, work)
+	})
+}
+
+// reconcilePR reads only the todo's cached pr_status and todo_blockers_reconcile observations; it never calls a forge.
+func (s *Service) reconcilePR(_ context.Context, row db.TodoRow) ([]reconcile.PRFact, bool, error) {
+	t, ok := s.todoNow(row.ID)
+	if !ok {
+		return nil, false, nil
+	}
+	statuses := slices.Clone(t.OtherPRs)
+	if t.PRStatus != nil {
+		statuses = append(statuses, *t.PRStatus)
+	}
+	refs := append(slices.Clone(t.PRs), t.PRURL)
+	byURL := map[string]reconcile.PRFact{}
+	for _, status := range statuses {
+		ref := normalizeTodoBlockerPRRef(status.URL)
+		if ref != "" {
+			refs = append(refs, ref)
+			byURL[ref] = reconcile.PRFact{URL: ref, State: status.State, Merged: status.State == "merged", ObservedAt: status.CheckedAt}
+		}
+	}
+	for i := range refs {
+		refs[i] = normalizeTodoBlockerPRRef(refs[i])
+	}
+	refs = slices.DeleteFunc(refs, func(ref string) bool { return ref == "" })
+	slices.Sort(refs)
+	refs = slices.Compact(refs)
+	facts := make([]reconcile.PRFact, 0, len(refs))
+	for _, ref := range refs {
+		fact := byURL[ref]
+		if cached, found := s.blockerReconcile.prs.lookup(ref, time.Now()); found && !cached.CheckedAt.Before(fact.ObservedAt) {
+			fact = reconcile.PRFact{State: cached.State, Merged: cached.merged(), ObservedAt: cached.CheckedAt}
+		}
+		fact.URL = ref
+		facts = append(facts, fact)
+	}
+	return facts, len(facts) > 0, nil
+}
+
+// reconcileProtection fails closed on unreadable risk state. PR2a conservatively keeps every original ask proposal-only.
+func (s *Service) reconcileProtection(_ context.Context, row db.TodoRow) (reconcile.Protection, error) {
+	if row.LifecycleProtected || isAskTodo(row.ID) {
+		return reconcile.Protection{Protected: true}, nil
+	}
+	ask, readable, ok := s.askCopyReadable(row.ID)
+	if !readable {
+		return reconcile.Protection{}, errors.New("owner decision protection is unreadable")
+	}
+	if ok {
+		return reconcile.Protection{Protected: neverDefault(ask.WhyOwner) || !ask.Deadline.IsZero() && !ask.Reversible,
+			WhyOwner: ask.WhyOwner}, nil
+	}
+	return reconcile.Protection{}, nil
+}
+
+// ReconcileExternalAttestation is the generic internal adapter seam for external business systems. The server, not the caller, reads the owner policy and auto-close sub-switch before accepting the explicitly bound evidence.
+func (s *Service) ReconcileExternalAttestation(ctx context.Context, in reconcile.ExternalAttestation) (*reconcile.Proposal, error) {
+	mode, auto, err := lifecycle.ReadReconcilePolicy(ctx, s.store())
+	if err != nil {
+		return nil, err
+	}
+	return s.reconciler().ExternalAttestation(ctx, mode, auto, in)
+}
+
+func (s *Service) reportTodoRecipientInvalid(ctx context.Context, todoID string, code int) {
+	mode, _, err := lifecycle.ReadReconcilePolicy(ctx, s.store())
+	if err == nil {
+		err = s.reconciler().RecipientInvalid(ctx, todoID, mode, code)
+	}
+	if err != nil {
+		s.logf("todo %s: recipient_invalid report: %v", todoID, err)
+	}
+}
+
+// retryAcceptance posts the card of each ask still waiting for one (acceptCardDue, one its supervisor passed included, #9253), under the round's key, so a try that landed unseen is not posted twice. The round guards are a reminder's: an ask
+// whose todo is gone or ended without the hub's auto-judge, that is from before its latest reopen, or whose supervisor's pass no longer stands, is dropped, never posted. With the bot off or its reports off no card is due, and past
+// acceptPostWindow none is tried: either way the ask stays card-less (NoCard), still listed while it waits for the owner. A status that cannot be read, or a send that fails, waits for the next tick.
 func (s *Service) retryAcceptance(now time.Time) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
@@ -95,8 +175,7 @@ func (s *Service) retryAcceptance(now time.Time) {
 			continue
 		}
 		if !ok || acceptAskEnded(a, t) || acceptAskStale(a, t) {
-			// The todo is gone, it ended without the hub's auto-judge, or the ask is from before its latest reopen: it
-			// can never be passed, so its card is not posted and the ask is dropped (as remindAcceptance does).
+			// The todo is gone, it ended without the hub's auto-judge, or the ask is from before its latest reopen: it can never be passed, so its card is not posted and the ask is dropped (as remindAcceptance does).
 			delete(b.asks, id)
 			s.saveAcceptLocked(ctx)
 			b.mu.Unlock()
@@ -129,8 +208,7 @@ func (s *Service) retryAcceptance(now time.Time) {
 		mid, err := s.chat().Post(ctx, larkhost.Target{}, "", s.acceptCard(ctx, t, cp, false), askSummary(s.botLang(ctx), &cp), acceptCardKey(id, cp.AskedAt))
 		if err != nil {
 			if visualUpdated {
-				// Persist newly uploaded img_keys even when card post fails transiently so the
-				// next retry tick reuses them instead of re-uploading to Feishu.
+				// Persist newly uploaded img_keys even when card post fails transiently so the next retry tick reuses them instead of re-uploading to Feishu.
 				b.mu.Lock()
 				if cur := b.asks[id]; cur != nil && cur.AskedAt.Equal(cp.AskedAt) {
 					cur.VisualEvidence = cp.VisualEvidence.Clone()
@@ -185,8 +263,7 @@ func (s *Service) remindAcceptance(now time.Time) {
 	var due []string
 	seen := map[string]time.Time{} // each due card's AskedAt: the round the sweep judges
 	for id, a := range b.asks {
-		// A card again only for an ask that has a card; a card-less one (NoCard) is listed by the briefing and the board,
-		// and so is a conclusion: it was pushed once, and the next pushes are the briefing's (#1226).
+		// A card again only for an ask that has a card; a card-less one (NoCard) is listed by the briefing and the board, and so is a conclusion: it was pushed once, and the next pushes are the briefing's (#1226).
 		if a.MessageID != "" && !a.Conclusion && a.AcceptedAt.IsZero() && a.AskedAt.Before(today) && a.RemindedAt.Before(today) {
 			due = append(due, id)
 			seen[id] = a.AskedAt
@@ -218,8 +295,7 @@ func (s *Service) remindAcceptance(now time.Time) {
 			continue
 		}
 		if !ok || acceptAskEnded(a, t) || acceptAskStale(a, t) {
-			// The todo is gone, it ended without the hub's auto-judge (the owner closed it or a review did), or the
-			// card is from before its latest reopen: it can never be passed, so stop asking and drop it.
+			// The todo is gone, it ended without the hub's auto-judge (the owner closed it or a review did), or the card is from before its latest reopen: it can never be passed, so stop asking and drop it.
 			delete(b.asks, id)
 			s.saveAcceptLocked(ctx)
 			b.mu.Unlock()
@@ -253,8 +329,7 @@ func (s *Service) remindAcceptance(now time.Time) {
 	}
 }
 
-// briefingClock is when the morning briefing goes out (the enabled "Morning briefing" routine's time), else acceptMorningHour: the
-// reminders come with it, and the briefing lists what waits (snapshotUnaccepted).
+// briefingClock is when the morning briefing goes out (the enabled "Morning briefing" routine's time), else acceptMorningHour: the reminders come with it, and the briefing lists what waits (snapshotUnaccepted).
 func (s *Service) briefingClock(ctx context.Context) (int, int) {
 	sc, err := s.lockedSchedule(ctx)
 	if err != nil {
@@ -274,8 +349,7 @@ func (s *Service) briefingClock(ctx context.Context) (int, int) {
 	return acceptMorningHour, 0
 }
 
-// snapshotUnaccepted are the deployed tasks still waiting for the user to check them, oldest first, and how many there
-// are (the snapshot's "waiting for the user to verify", which the morning briefing brings up; scopeSnapshot shows a
+// snapshotUnaccepted are the deployed tasks still waiting for the user to check them, oldest first, and how many there are (the snapshot's "waiting for the user to verify", which the morning briefing brings up; scopeSnapshot shows a
 // conversation the oldest snapshotAcceptLimit of its own).
 func (s *Service) snapshotUnaccepted(ctx context.Context, loc *time.Location) ([]prompts.SnapshotAccept, int) {
 	b := &s.accept
