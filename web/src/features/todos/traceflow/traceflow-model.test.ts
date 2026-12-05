@@ -10,22 +10,58 @@ import {
 import type { TodoJourneyGraph } from "./traceflow-types";
 
 describe("trace-flow layering", () => {
-  it("places origin relations left, the selected to-do in the center, and outcomes right", () => {
+  it("places direct upstream relations left, the selected to-do in the center, and downstream relations right", () => {
     const graph = richTraceFlowGraph("todo-current");
     const layout = buildTraceFlowLayout(graph, "todo-current");
     expect(layout.origin.map((item) => [item.node.id, item.relation])).toEqual([
       ["todo-current:origin", "origin"],
       ["todo-current:blocker", "blocker"],
       ["todo-current:after", "after"],
+      ["todo-current:split", "split_from"],
     ]);
     expect(layout.current?.node.id).toBe("todo-current");
     expect(layout.current?.current).toBe(true);
-    expect(layout.outcomes.map((item) => item.relation)).toEqual(["part_of", "split_from", "merged_into", "pr", "session"]);
+    expect(layout.outcomes.map((item) => item.relation)).toEqual(["part_of", "merged_into", "pr", "session"]);
     expect(layout.layerCount).toBe(3);
   });
 
-  it("handles empty, single-node and missing-current graphs without dropping nodes", () => {
+  it("places parents and split sources left but children and merged targets right by edge direction", () => {
+    const graph: TodoJourneyGraph = {
+      nodes: ["current", "parent", "split-source", "child", "merged-target"].map((id) => ({
+        id,
+        kind: "todo",
+        label: id,
+        status: "open",
+      })),
+      edges: [
+        { from: "parent", to: "current", relation: "part_of" },
+        { from: "split-source", to: "current", relation: "split_from" },
+        { from: "current", to: "child", relation: "part_of" },
+        { from: "current", to: "merged-target", relation: "merged_into" },
+      ],
+      truncated: false,
+    };
+    const layout = buildTraceFlowLayout(graph, "current");
+    expect(layout.origin.map((item) => item.node.id)).toEqual(["parent", "split-source"]);
+    expect(layout.outcomes.map((item) => item.node.id)).toEqual(["child", "merged-target"]);
+  });
+
+  it("uses a relation as the fallback only when its edge has no direction to the current to-do", () => {
+    const graph: TodoJourneyGraph = {
+      nodes: [
+        { id: "current", kind: "todo", label: "Current", status: "open" },
+        { id: "legacy-origin", kind: "todo", label: "Legacy origin", status: "done" },
+      ],
+      edges: [{ from: "legacy-origin", to: "not-in-graph", relation: "Origin" }],
+    };
+    const layout = buildTraceFlowLayout(graph, "current");
+    expect(layout.origin.map((item) => item.node.id)).toEqual(["legacy-origin"]);
+    expect(layout.outcomes).toEqual([]);
+  });
+
+  it("handles empty, omitted, single-node and missing-current graphs without dropping nodes", () => {
     expect(buildTraceFlowLayout(emptyTraceFlowGraph(), "missing").layerCount).toBe(0);
+    expect(buildTraceFlowLayout({}, "missing")).toEqual({ origin: [], current: null, outcomes: [], layerCount: 0 });
     const single = buildTraceFlowLayout(singleTraceFlowGraph("only"), "only");
     expect(single.current?.node.id).toBe("only");
     expect(single.layerCount).toBe(1);
@@ -67,8 +103,9 @@ describe("status presentation", () => {
 });
 
 describe("the Mermaid toggle predicate", () => {
-  it("stays off for empty and single-node graphs", () => {
+  it("stays off for empty, omitted and single-node graphs", () => {
     expect(shouldOfferTraceFlowMermaid(emptyTraceFlowGraph(), "current")).toBe(false);
+    expect(shouldOfferTraceFlowMermaid({}, "current")).toBe(false);
     expect(shouldOfferTraceFlowMermaid(singleTraceFlowGraph("current"), "current")).toBe(false);
   });
 
@@ -90,7 +127,7 @@ describe("the Mermaid toggle predicate", () => {
       edges: [],
       truncated: false,
     };
-    expect(graph.nodes).toHaveLength(4);
+    expect(graph.nodes ?? []).toHaveLength(4);
     expect(shouldOfferTraceFlowMermaid(graph, "a")).toBe(true);
   });
 });

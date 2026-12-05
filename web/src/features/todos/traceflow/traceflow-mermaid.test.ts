@@ -76,6 +76,22 @@ describe("toMermaidFlowchart", () => {
     expect(escapeTraceFlowMermaidLabel("計画 & 计划 <ready>")).toBe("計画 &#38; 计划 &#60;ready&#62;");
   });
 
+  it("escapes every percent sign so a label cannot start a Mermaid %% comment", () => {
+    expect(escapeTraceFlowMermaidLabel("CPU 100%% alert")).toBe("CPU 100&#37;&#37; alert");
+    expect(escapeTraceFlowMermaidLabel("100%")).toBe("100&#37;");
+  });
+
+  it("normalizes case and hyphens in default relation labels", () => {
+    const graph: TodoJourneyGraph = {
+      nodes: [
+        { id: "a", kind: "todo", label: "A", status: "open" },
+        { id: "b", kind: "todo", label: "B", status: "open" },
+      ],
+      edges: [{ from: "a", to: "b", relation: " Part-Of " }],
+    };
+    expect(toMermaidFlowchart(graph)).toContain('n0 -->|"Part of"| n1');
+  });
+
   it("ignores missing edge endpoints and duplicate node ids", () => {
     const graph: TodoJourneyGraph = {
       nodes: [
@@ -91,7 +107,8 @@ describe("toMermaidFlowchart", () => {
     expect(toMermaidFlowchart(graph)).toBe('flowchart LR\n  n0["First"]');
   });
 
-  it("returns a valid header for an empty graph", () => {
+  it("returns a valid header for empty arrays and omitted arrays", () => {
     expect(toMermaidFlowchart(emptyTraceFlowGraph())).toBe("flowchart LR");
+    expect(toMermaidFlowchart({})).toBe("flowchart LR");
   });
 });

@@ -17,7 +17,8 @@ export interface TodoJourneyEdge {
 }
 
 export interface TodoJourneyGraph {
-  nodes: TodoJourneyNode[];
-  edges: TodoJourneyEdge[];
-  truncated: boolean;
+  // Go's omitempty can omit empty arrays and false on the wire.
+  nodes?: TodoJourneyNode[];
+  edges?: TodoJourneyEdge[];
+  truncated?: boolean;
 }

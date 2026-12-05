@@ -1,4 +1,4 @@
-import { traceFlowStatusKind } from "./traceflow-model";
+import { normalizeTraceFlowValue, traceFlowStatusKind } from "./traceflow-model";
 import type { TodoJourneyGraph, TodoJourneyNode } from "./traceflow-types";
 
 export interface TraceFlowMermaidOptions {
@@ -22,7 +22,8 @@ export function escapeTraceFlowMermaidLabel(value: string): string {
   const oneLine = value.replace(/[\p{Cc}\p{Zl}\p{Zp}]+/gu, " ").trim();
   let out = "";
   for (const char of oneLine) {
-    if (/[\p{L}\p{N}]/u.test(char) || " _.,:;!?()/@%+=-".includes(char)) out += char;
+    // '%' is excluded: Mermaid treats a %% prefix as a comment, even inside an otherwise valid label.
+    if (/[\p{L}\p{N}]/u.test(char) || " _.,:;!?()/@+=-".includes(char)) out += char;
     else out += `&#${char.codePointAt(0)};`;
   }
   return out || "&#8203;";
@@ -52,9 +53,11 @@ function nodeShape(node: TodoJourneyNode): { open: string; close: string } {
  * Synthetic ids make statements impossible to inject; missing edge endpoints are ignored.
  */
 export function toMermaidFlowchart(graph: TodoJourneyGraph, options: TraceFlowMermaidOptions = {}): string {
+  const nodes = graph?.nodes ?? [];
+  const edges = graph?.edges ?? [];
   const ids = new Map<string, string>();
   const unique: TodoJourneyNode[] = [];
-  for (const node of graph.nodes) {
+  for (const node of nodes) {
     if (ids.has(node.id)) continue;
     ids.set(node.id, `n${unique.length}`);
     unique.push(node);
@@ -66,7 +69,7 @@ export function toMermaidFlowchart(graph: TodoJourneyGraph, options: TraceFlowMe
     const label = escapeTraceFlowMermaidLabel(options.nodeLabel?.(node) ?? node.label);
     lines.push(`  n${index}${shape.open}${label}${shape.close}`);
   });
-  for (const edge of graph.edges) {
+  for (const edge of edges) {
     const from = ids.get(edge.from);
     const to = ids.get(edge.to);
     if (!from || !to) continue;
@@ -74,7 +77,8 @@ export function toMermaidFlowchart(graph: TodoJourneyGraph, options: TraceFlowMe
       lines.push(`  ${from} --> ${to}`);
       continue;
     }
-    const relation = options.relationLabel?.(edge.relation) ?? DEFAULT_RELATIONS[edge.relation] ?? "Related";
+    const relation =
+      options.relationLabel?.(edge.relation) ?? DEFAULT_RELATIONS[normalizeTraceFlowValue(edge.relation)] ?? "Related";
     lines.push(`  ${from} -->|"${escapeTraceFlowMermaidLabel(relation)}"| ${to}`);
   }
   return lines.join("\n");

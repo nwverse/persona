@@ -82,18 +82,21 @@ export interface TraceFlowLayout {
   layerCount: number;
 }
 
-function uniqueNodes(graph: TodoJourneyGraph): TodoJourneyNode[] {
+function uniqueNodes(nodes: TodoJourneyNode[]): TodoJourneyNode[] {
   const seen = new Set<string>();
-  return graph.nodes.filter((node) => {
+  return nodes.filter((node) => {
     if (seen.has(node.id)) return false;
     seen.add(node.id);
     return true;
   });
 }
 
-/** Maps the server's one-hop graph to stable origin → current → outcomes presentation columns. */
+type TraceFlowDirection = "incoming" | "outgoing";
+
+/** Maps upstream → current → downstream. Direct arrows win; relation names are only a legacy fallback. */
 export function buildTraceFlowLayout(graph: TodoJourneyGraph, currentTodoId: string): TraceFlowLayout {
-  const nodes = uniqueNodes(graph);
+  const nodes = uniqueNodes(graph?.nodes ?? []);
+  const edges = graph?.edges ?? [];
   const currentNode =
     nodes.find((node) => node.id === currentTodoId) ??
     (nodes.length === 1 ? nodes[0] : undefined) ??
@@ -102,10 +105,20 @@ export function buildTraceFlowLayout(graph: TodoJourneyGraph, currentTodoId: str
   if (!currentNode) return { origin: [], current: null, outcomes: [], layerCount: 0 };
 
   const relationByNode = new Map<string, string>();
-  for (const edge of graph.edges) {
-    const other = edge.from === currentNode.id ? edge.to : edge.to === currentNode.id ? edge.from : undefined;
-    if (!other || other === currentNode.id || relationByNode.has(other)) continue;
-    relationByNode.set(other, normalizeTraceFlowValue(edge.relation));
+  const directionByNode = new Map<string, TraceFlowDirection>();
+  for (const edge of edges) {
+    const relation = normalizeTraceFlowValue(edge.relation);
+    // Keep a relation-only fallback for old or malformed one-hop data that does not name the current to-do.
+    if (!relationByNode.has(edge.from)) relationByNode.set(edge.from, relation);
+    if (!relationByNode.has(edge.to)) relationByNode.set(edge.to, relation);
+
+    const incoming = edge.to === currentNode.id && edge.from !== currentNode.id;
+    const outgoing = edge.from === currentNode.id && edge.to !== currentNode.id;
+    if (!incoming && !outgoing) continue;
+    const other = incoming ? edge.from : edge.to;
+    if (directionByNode.has(other)) continue;
+    directionByNode.set(other, incoming ? "incoming" : "outgoing");
+    relationByNode.set(other, relation);
   }
 
   const origin: TraceFlowPresentationNode[] = [];
@@ -113,9 +126,13 @@ export function buildTraceFlowLayout(graph: TodoJourneyGraph, currentTodoId: str
   for (const node of nodes) {
     if (node.id === currentNode.id) continue;
     const relation = relationByNode.get(node.id);
+    const direction = directionByNode.get(node.id);
     const item = { node, relation, current: false };
-    if (relation && TRACE_FLOW_ORIGIN_RELATIONS.has(relation)) origin.push(item);
-    else outcomes.push(item);
+    if (direction === "incoming" || (direction === undefined && relation && TRACE_FLOW_ORIGIN_RELATIONS.has(relation))) {
+      origin.push(item);
+    } else {
+      outcomes.push(item);
+    }
   }
 
   return {
@@ -128,5 +145,5 @@ export function buildTraceFlowLayout(graph: TodoJourneyGraph, currentTodoId: str
 
 /** The optional diagram is progressive disclosure for connected or four-plus-node graphs, never for a lone node. */
 export function shouldOfferTraceFlowMermaid(graph: TodoJourneyGraph, currentTodoId: string): boolean {
-  return graph.nodes.length >= 4 || buildTraceFlowLayout(graph, currentTodoId).layerCount > 1;
+  return (graph?.nodes ?? []).length >= 4 || buildTraceFlowLayout(graph, currentTodoId).layerCount > 1;
 }

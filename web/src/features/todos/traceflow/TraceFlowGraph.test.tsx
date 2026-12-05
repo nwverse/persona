@@ -42,9 +42,9 @@ describe("TraceFlowGraph render smoke", () => {
 
   it("renders multiple layers, clipped node links and the highlighted current to-do", async () => {
     await render(richTraceFlowGraph("todo-current"));
-    expect(host.querySelectorAll('[data-column="origin"]')).toHaveLength(3);
+    expect(host.querySelectorAll('[data-column="origin"]')).toHaveLength(4);
     expect(host.querySelectorAll('[data-column="current"]')).toHaveLength(1);
-    expect(host.querySelectorAll('[data-column="outcomes"]')).toHaveLength(5);
+    expect(host.querySelectorAll('[data-column="outcomes"]')).toHaveLength(4);
     const current = host.querySelector<HTMLAnchorElement>('[data-column="current"]')!;
     expect(current.getAttribute("aria-current")).toBe("page");
     expect(current.getAttribute("href")).toBe("/todos?id=todo-current");
@@ -66,6 +66,10 @@ describe("TraceFlowGraph render smoke", () => {
 
   it("renders an empty graph gracefully", async () => {
     await render(emptyTraceFlowGraph());
+    expect(host.querySelector('[data-testid="todo-traceflow-empty"]')?.textContent).toContain("No linked work yet.");
+    expect(host.querySelector('[data-testid="todo-traceflow-graph"]')).toBeNull();
+
+    await render({});
     expect(host.querySelector('[data-testid="todo-traceflow-empty"]')?.textContent).toContain("No linked work yet.");
     expect(host.querySelector('[data-testid="todo-traceflow-graph"]')).toBeNull();
   });
