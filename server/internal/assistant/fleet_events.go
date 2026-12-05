@@ -461,12 +461,22 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 		if !p.WithVisibility {
 			delete(out, "tool_visibility")
 		}
-		// Only an assistant conversation defers tools: a guest, by the node's word or by the manager's own record
-		// (guest.go), has no ToolSearch to load one with (node/assistant_guest.go). An unchanged or failed answer
-		// carries no list to mark.
+		// Only an assistant conversation defers tools on the legacy path: a guest, by the node's word or by the
+		// manager's own record (guest.go), has no ToolSearch to load one with (node/assistant_guest.go). An unchanged
+		// or failed answer carries no list to mark. With assistant.tool_folding on (ST1) the shared toolfold policy
+		// decides per Scene and Agents are marked too; the reply carries folding:true only when the fold engages.
 		if tools, ok := out["tools"].([]proto.Tool); ok {
 			deferring := p.Assistant && !p.Guest && !s.isGuest(ctx, machine, session)
-			out["tools"] = s.withToolLoading(ctx, session, tools, deferring)
+			if s.toolFoldingOn(ctx) {
+				scene := s.toolFoldingScene(ctx, machine, session, p.Assistant, p.Guest, tools)
+				marked, folded := s.withToolFolding(ctx, session, scene, tools, deferring)
+				out["tools"] = marked
+				if folded {
+					out["folding"] = true
+				}
+			} else {
+				out["tools"] = s.withToolLoading(ctx, session, tools, deferring)
+			}
 		}
 		return out, true, nil
 	case "mcp.call":

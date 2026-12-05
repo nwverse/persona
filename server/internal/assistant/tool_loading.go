@@ -3,94 +3,231 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"slices"
 
-	"github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/toolfold"
 )
 
-// Which Persona tools an assistant conversation loads up front (#7317). Claude Code sends a tool personad mcp marks
-// alwaysLoad in full with every request; any other it lists by name only, and the model loads it with ToolSearch when
-// it needs it (the assistant's --tools has ToolSearch, node/assistant.go). Every Persona tool used to be marked, about
-// 22K tokens a request for tools most conversations never call; now only coreTools and a leader's
-// leaderCoreTools are, unless assistant.load_all_tools is on. Changing it wakes every running personad mcp's tool watch (mcp_tools_changes.go), so a
-// running conversation is sent its new list at once; one whose personad mcp is older than tool refresh lists its tools
-// only when its process starts, and keeps them until it restarts.
+// Tool loading policy (ST1 of the unified MCP tool folding design, #23568): the tables and the decision rule live
+// in the pure, standard-library package server/internal/toolfold. This file is the assistant-root adapter: it reads
+// the Service settings and session facts, builds toolfold.Input, applies the marks to a copy of the node's list and
+// owns the two assistant.tool_folding* settings. With assistant.tool_folding off (the default) Decide runs the
+// migrated legacy rule mark for mark, so the wire output is byte-identical to the pre-ST1 withToolLoading (golden
+// tests in toolfold and the root loading tests pin it).
 
-// coreTools are the tools assistant conversations call often: those called at least 5 times in 30 days of one
-// install's assistant conversations, less the ones whose every call failed for want of setup (mail_accounts with no
-// mail account, ask_escalate with no leader). The Lark tools are listed under both of their names: the Lark extension's
-// and the lark-cli connector's (connector/larkcli). New tools are deferred by default. The Task Kernel experiment
-// adjusts the eager task tools in withToolLoading.
-var coreTools = []string{
-	"agent_archive", "agent_interrupt", "agent_read", "agent_send", "agent_start", "agent_supervise", "agents_list",
-	"ask_user", "cancel_followup", "conversation_read", "conversation_send", "conversations_list", "interaction_answer",
-	"kb_get", "kb_list", "kb_search", "kb_update", "lark_chats", "lark_image", "lark_messages", "lark_search", "larkcli_chats",
-	"larkcli_messages", "larkcli_search", "list_followups", "machines_list", "model_profiles_list", "notify_user",
-	"persona_settings", "schedule_followup", "schedule_routine", "supervision_finish", "task_plan", "task_review",
-	"task_scope", "todo_get", "todo_list", "todo_update",
-}
+// Root aliases keep the assistant package's existing call sites and pinned tests on the tables' single home in
+// toolfold. The tables themselves are not duplicated here.
+var (
+	coreTools           = toolfold.LegacyCoreTools
+	leaderCoreTools     = toolfold.LegacyLeaderCoreTools
+	workGuideTools      = toolfold.WorkGuideTools
+	taskKernelToolNames = toolfold.TaskKernelToolNames
+	grantSafeTools      = toolfold.GrantSafeTools
+)
 
-// leaderCoreTools supplement the shared defaults for current direction supervisors.
-// agent_transfer lets a lead hand off its own open tasks (#13192). Task Kernel
-// moves it to discovery with the other less frequent tools.
-var leaderCoreTools = []string{"agent_transfer", "leader_progress", "todo_create", "ask_escalate", "direction_name"}
-
-// The operations taught by persona-work. Match built-in names exactly: an
-// extension sharing a prefix must keep its own loading policy.
-var workGuideTools = []string{
-	"machines_list", "agents_list", "agent_read", "agent_send", "agent_start", "agent_interrupt", "agent_modes",
-	"agent_switch", "agents_switch", "agent_archive", "agent_unarchive", "agent_autoname", "agent_autoname_receipt",
-	"agent_supervise", "agent_transfer", "task_plan", "task_plan_withdraw", "task_scope", "task_retry",
-	"task_start_screen", "task_start_keys", "task_review", "task_decided", "leader_progress", "direction_name",
-	"todo_list", "todo_get", "todo_create", "todo_update", "todo_complete", "todo_reopen", "todo_delete", "concern_report",
-	"personal_todo_list", "personal_todo_create", "personal_todo_update", "personal_todo_complete", "personal_todo_delegate",
-	"conversations_list", "conversations_switch", "conversation_read", "conversation_rename", "conversation_tags_set", "conversation_new",
-	"conversation_send", "conversation_archive", "conversation_unarchive", "repositories_list", "repository_get",
-	"repository_add", "todo_repositories_get", "todo_repositories_set", "todo_repository_links_add", "todo_repository_links_set",
-	// Agent-to-Agent: a conversation in a space hands work to its own Agents with a2a_sessions (presets) and a2a_send
-	// (persona-work's delegate.md); listed only where the session gets them (sessionMCPToolsVisible).
-	"a2a_sessions", "a2a_send", "a2a_get", "a2a_cancel", "a2a_read", "a2a_report",
-}
-
-// withToolLoading is a conversation's tools with DeferLoading set by the manager alone, whatever the list came with (a
-// connector program's tools are decoded as it sent them): when deferring (an assistant conversation that has ToolSearch)
-// all but coreTools (plus leaderCoreTools for leaders) are deferred, unless assistant.load_all_tools is on; otherwise (a guest, an agent) none is. A copy:
-// the list it is given may be shared.
+// withToolLoading is the switch-off path: a conversation's tools with DeferLoading set by the manager alone,
+// whatever the list came with. See toolfold.Decide (legacy mode) for the rule and its golden coverage.
 func (s *Service) withToolLoading(ctx context.Context, self string, tools []proto.Tool, deferring bool) []proto.Tool {
 	cfg := s.settings(ctx)
 	taskKernel := cfg.tasksKernelOn()
 	guide := deferring && cfg.workGuideOn() && toolSetOf(ctx) == ""
 	cleanRound := guide && s.cleanRoundSession(self)
 	deferring = deferring && !(cfg.LoadAllTools != nil && *cfg.LoadAllTools)
-	leader := deferring && s.isLeader(ctx, self)
-	pageRoutine := deferring && s.isPageRoutineSession(ctx, self)
+	plan := toolfold.Decide(toolfold.NewInput(toolfold.SceneMain, toolNamesOf(tools),
+		toolfold.WithDeferring(deferring),
+		toolfold.WithLeader(deferring && s.isLeader(ctx, self)),
+		toolfold.WithPageRoutine(deferring && s.isPageRoutineSession(ctx, self)),
+		toolfold.WithGuide(guide), toolfold.WithCleanRound(cleanRound),
+		toolfold.WithTaskKernel(taskKernel), toolfold.WithSettingsV2(cfg.SettingsV2.enabled())))
+	return applyToolPlan(tools, plan)
+}
+
+// withToolFolding is the assistant.tool_folding=on path (ST1 manager annotation; the protocol meta-tools and the
+// personad mcp advertisement arrive in ST2). It returns the marked list and whether the new fold engages; the
+// caller puts "folding": true on the reply only when it does.
+func (s *Service) withToolFolding(ctx context.Context, self string, scene toolfold.Scene, tools []proto.Tool, deferring bool) ([]proto.Tool, bool) {
+	cfg := s.settings(ctx)
+	taskKernel := cfg.tasksKernelOn()
+	guide := deferring && cfg.workGuideOn() && toolSetOf(ctx) == ""
+	cleanRound := guide && s.cleanRoundSession(self)
+	loadAll := cfg.LoadAllTools != nil && *cfg.LoadAllTools
+	legacyDefer := deferring && !loadAll
+	plan := toolfold.Decide(toolfold.NewInput(scene, toolNamesOf(tools),
+		toolfold.WithFolding(true), toolfold.WithLoadAll(loadAll), toolfold.WithDeferring(legacyDefer),
+		toolfold.WithLeader(legacyDefer && s.isLeader(ctx, self)),
+		toolfold.WithPageRoutine(legacyDefer && s.isPageRoutineSession(ctx, self)),
+		toolfold.WithGuide(guide), toolfold.WithCleanRound(cleanRound),
+		toolfold.WithTaskKernel(taskKernel), toolfold.WithSettingsV2(cfg.SettingsV2.enabled()),
+		toolfold.WithSizes(toolSizesOf(tools))))
+	return applyToolPlan(tools, plan), plan.Fold()
+}
+
+// toolFoldingScene derives the toolfold scene from the same session facts the list builder and the legacy loader
+// use. It is a root adapter fact: toolfold is pure and never reads sessions.
+func (s *Service) toolFoldingScene(ctx context.Context, machine, session string, assistant, guest bool, tools []proto.Tool) toolfold.Scene {
+	if guest || s.isGuest(ctx, machine, session) {
+		return toolfold.SceneGuest
+	}
+	if !assistant {
+		names := toolNameSet(tools)
+		if names["task_plan"] && names["task_review"] {
+			return toolfold.SceneAgentLeader
+		}
+		return toolfold.SceneAgent
+	}
+	switch toolSetOf(ctx) {
+	case toolSetSupervise:
+		return toolfold.SceneBackground
+	case toolSetAside:
+		return toolfold.SceneAside
+	}
+	if s.asideListing(ctx, machine, session) {
+		return toolfold.SceneAside
+	}
+	if role, known := s.toolVisibilityRole(ctx, machine, session); known {
+		switch role {
+		case assistantwire.ToolRoleLeader:
+			return toolfold.SceneLeader
+		case assistantwire.ToolRoleBackground:
+			return toolfold.SceneBackground
+		case assistantwire.ToolRoleMain:
+			return toolfold.SceneMain
+		}
+	}
+	if s.agentCallerSpace(ctx, machine, session) != "" {
+		return toolfold.SceneSpace
+	}
+	return toolfold.SceneOrdinary
+}
+
+// applyToolPlan copies the given list (the node's list may be shared) and applies the plan's per-index marks.
+func applyToolPlan(tools []proto.Tool, plan toolfold.Plan) []proto.Tool {
 	out := slices.Clone(tools)
 	for i := range out {
-		name := out[i].Name
-		// Keep planning and its allowed preflight reads directly available in a granted round.
-		// Discovery would add a separate tool call to the grant's transcript check.
-		out[i].WorkGuideTool = guide && (slices.Contains(workGuideTools, name) || (taskKernel && slices.Contains(taskKernelToolNames, name))) &&
-			!(cleanRound && (name == "task_plan" || grantSafeTools[name]))
-		eager := slices.Contains(coreTools, name) || (leader && slices.Contains(leaderCoreTools, name)) ||
-			(pageRoutine && name == pageToolName)
-		if name == settings.ToolName && cfg.SettingsV2.enabled() {
-			eager = false
-		}
-		if deferring && taskKernel {
-			// Load the small, frequent task operations up front. The rest stay discoverable.
-			switch name {
-			case "task_list", "task_get", "task_create", "task_update":
-				eager = true
-			case "agent_archive", "agent_supervise", "agent_transfer", "direction_name",
-				"task_scope", "todo_get", "todo_list", "todo_update", "todo_create":
-				eager = false
-			}
-		}
-		out[i].DeferLoading = deferring && !eager
+		out[i].WorkGuideTool = plan.WorkGuideAt(i)
+		out[i].DeferLoading = plan.DeferAt(i)
 	}
 	return out
+}
+
+func toolNamesOf(tools []proto.Tool) []string {
+	names := make([]string, len(tools))
+	for i, t := range tools {
+		names[i] = t.Name
+	}
+	return names
+}
+
+func toolNameSet(tools []proto.Tool) map[string]bool {
+	set := make(map[string]bool, len(tools))
+	for _, t := range tools {
+		set[t.Name] = true
+	}
+	return set
+}
+
+// toolSizesOf measures each tool's compact {"name","description","inputSchema"} definition bytes, the same unit the
+// toolfold core budget tests measure with prompts.Tool.
+func toolSizesOf(tools []proto.Tool) map[string]int {
+	sizes := make(map[string]int, len(tools))
+	for _, t := range tools {
+		raw, err := json.Marshal(struct {
+			Name        string          `json:"name"`
+			Description string          `json:"description"`
+			InputSchema json.RawMessage `json:"inputSchema"`
+		}{Name: t.Name, Description: t.Description, InputSchema: t.InputSchema})
+		if err != nil {
+			sizes[t.Name] = len(t.Name) + len(t.Description) + len(t.InputSchema)
+			continue
+		}
+		sizes[t.Name] = len(raw)
+	}
+	return sizes
+}
+
+// toolFoldingOn reads assistant.tool_folding (off by default). In ST1 it changes only the manager's marks and the
+// reply's folding flag; the protocol folding is ST2.
+func (s *Service) toolFoldingOn(ctx context.Context) bool {
+	v := s.settings(ctx).ToolFolding
+	return v != nil && *v
+}
+
+// toolFoldingSensitiveMode reads assistant.tool_folding_sensitive ("exclude" by default; "fold" keeps S2 folded
+// only). ST1 stores and exposes the setting; the S2 exclusion wiring is ST4.
+func (s *Service) toolFoldingSensitiveMode(ctx context.Context) string {
+	if m := s.settings(ctx).ToolFoldingSensitive; m == toolfold.SensitiveModeFold {
+		return toolfold.SensitiveModeFold
+	}
+	return toolfold.SensitiveModeExclude
+}
+
+// notifyMCPChangesAfterApply wraps a setting change's apply so the tool watch is woken after the save, matching
+// setLoadAllTools: every watch this wakes then lists tools with the new decision.
+func (s *Service) notifyMCPChangesAfterApply(change *ownChange) *ownChange {
+	if change == nil || change.apply == nil {
+		return change
+	}
+	apply := change.apply
+	change.apply = func(ctx context.Context) (string, error) {
+		out, err := apply(ctx)
+		if err == nil {
+			s.mcpChanges.Notify()
+		}
+		return out, err
+	}
+	return change
+}
+
+func (s *Service) setToolFolding(ctx context.Context, v json.RawMessage) (*ownChange, error) {
+	change, err := s.setBoolSetting(ctx, v, s.toolFoldingOn, "assistant.tool_folding is unchanged",
+		func(l i18n.Lang, before, after string) string {
+			return i18n.T(l, "assistant-settings_tool.change_tool_folding", i18n.Args{"before": before, "after": after})
+		}, func(v *Settings) **bool { return &v.ToolFolding },
+		"assistant.tool_folding is %v: running conversations are sent their new tool list now, and new ones use the scene core sets.")
+	if err != nil {
+		return change, err
+	}
+	return s.notifyMCPChangesAfterApply(change), nil
+}
+
+func (s *Service) setToolFoldingSensitive(ctx context.Context, v json.RawMessage) (*ownChange, error) {
+	var mode string
+	if err := json.Unmarshal(v, &mode); err != nil ||
+		(mode != toolfold.SensitiveModeExclude && mode != toolfold.SensitiveModeFold) {
+		return nil, errors.New("value must be exclude or fold")
+	}
+	before := s.toolFoldingSensitiveMode(ctx)
+	if mode == before {
+		return &ownChange{summary: "assistant.tool_folding_sensitive is unchanged"}, nil
+	}
+	if s.store() == nil {
+		return nil, errors.New("no database on this hub")
+	}
+	modeName := func(l i18n.Lang, m string) string {
+		return i18n.T(l, "assistant-settings_tool.tool_folding_sensitive_"+m)
+	}
+	change := &ownChange{
+		cardText: func(l i18n.Lang) string {
+			return i18n.T(l, "assistant-settings_tool.change_tool_folding_sensitive",
+				i18n.Args{"before": modeName(l, before), "after": modeName(l, mode)})
+		},
+		apply: func(ctx context.Context) (string, error) {
+			if _, err := s.updateSettings(ctx, func(v *Settings) error {
+				v.ToolFoldingSensitive = mode
+				return nil
+			}); err != nil {
+				return "", err
+			}
+			s.settingsChanged(ctx)
+			return fmt.Sprintf("assistant.tool_folding_sensitive is %s now.", mode), nil
+		},
+	}
+	return s.notifyMCPChangesAfterApply(change), nil
 }
 
 // loadAllTools: every Persona tool loads up front (assistant.load_all_tools, off by default).
@@ -108,14 +245,5 @@ func (s *Service) setLoadAllTools(ctx context.Context, v json.RawMessage) (*ownC
 	if err != nil || change.apply == nil {
 		return change, err
 	}
-	apply := change.apply
-	change.apply = func(ctx context.Context) (string, error) {
-		out, err := apply(ctx)
-		if err == nil {
-			// Saved first, so every watch this wakes lists its tools with the new setting.
-			s.mcpChanges.Notify()
-		}
-		return out, err
-	}
-	return change, nil
+	return s.notifyMCPChangesAfterApply(change), nil
 }

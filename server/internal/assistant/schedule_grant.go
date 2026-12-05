@@ -416,12 +416,9 @@ func scheduledPrompt(it proto.Item, label string) bool {
 
 // ---- outside content ----
 
-// grantSafeTools are Persona's own tools a clean round may call and still use its schedule's grant: each reads nothing
-// written outside Persona (no mail, Inbox, web page, chat, agent transcript or file) and only says where work can run
-// or plans it. Any other tool, built-in or not, keeps the card.
-var grantSafeTools = map[string]bool{
-	"machines_list": true, "repositories_list": true, "repository_get": true, "todo_repositories_get": true, "notify_user": true,
-}
+// grantSafeTools (the alias in tool_loading.go to toolfold.GrantSafeTools) are Persona's own tools a clean round may
+// call and still use its schedule's grant: each reads nothing written outside Persona and only says where work can
+// run or plans it. Any other tool, built-in or not, keeps the card.
 
 // grantSafeBuiltins are the agent's own tools that read nothing: Claude Code's to-do list and its loading of a
 // deferred tool's schema (it loads task_plan's).
