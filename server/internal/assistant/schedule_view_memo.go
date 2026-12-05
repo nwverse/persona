@@ -23,8 +23,9 @@ type taskViewMemo struct {
 	identities taskViewReads[taskViewLauncherKey, *taskLauncherIdentity]
 }
 
-func withTaskViewMemo(ctx context.Context) context.Context {
-	return context.WithValue(withRequestDeviceMemo(withCachedDevices(ctx)), taskViewMemoKey{}, &taskViewMemo{})
+// withLauncherViewMemo is ctx with a task view's memo of the launchers' reads (withTaskViewMemo).
+func withLauncherViewMemo(ctx context.Context) context.Context {
+	return context.WithValue(ctx, taskViewMemoKey{}, &taskViewMemo{})
 }
 
 func taskViewMemoFrom(ctx context.Context) *taskViewMemo {
@@ -53,6 +54,14 @@ func (m *taskViewReads[K, V]) read(key K, load func() V) V {
 }
 
 type taskViewLauncherKey struct{ machine, name string }
+
+// taskLauncherIdentity is what a computer's launcher list says a task's launcher is (taskExecutionFingerprints).
+type taskLauncherIdentity struct{ Agent, Source, BaseURL, Model string }
+
+// identity is launcher name's identity on machine, read once per view with load.
+func (m *taskViewMemo) identity(machine, name string, load func() *taskLauncherIdentity) *taskLauncherIdentity {
+	return m.identities.read(taskViewLauncherKey{machine, name}, load)
+}
 
 type taskViewCatalogKey struct {
 	machine, host, unhidden string

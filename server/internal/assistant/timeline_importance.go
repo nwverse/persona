@@ -31,7 +31,6 @@ import (
 //     never wait on the model and rewind / in-place edits invalidate automatically.
 
 const (
-	purposeTimelineImportance       = "timeline.importance"
 	timelineImportancePromptVer     = 2
 	timelineImportanceBackfillMax   = 40
 	timelineImportanceBatchSize     = 8

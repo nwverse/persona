@@ -20,8 +20,6 @@ import (
 // small model can propose one for a watched chat. All three go through the same risk check. The fill and
 // send actions belong to the owner (docs/assistant/assistant.md "Next-message suggestions").
 
-const purposeSuggestNext = "suggest.next"
-
 const (
 	suggestMaxMessages = 8
 	suggestMaxChars    = 12000

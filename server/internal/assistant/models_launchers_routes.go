@@ -678,7 +678,7 @@ func (s *Service) pickMachine(ctx context.Context, has []string, want string) (s
 			break
 		}
 	}
-	order := append([]string{want, s.settings(ctx).MachineID, local}, has...)
+	order := append([]string{want, s.modelSettings(ctx).MachineID, local}, has...)
 	for _, id := range order {
 		if id == "" || !slices.Contains(has, id) {
 			continue

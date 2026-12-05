@@ -12,10 +12,6 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
-// The four background API categories have their own model_config records. Uses that only inherit from a category stay
-// out of persona_settings: changing the category here has the same effect as changing it in Model Settings.
-var backgroundModelGroupIDs = []string{"kb", "inbox.triage", "agent.delegate", "translate"}
-
 // modelGroupOwnSettings exposes the existing model configuration through the same approval gate as other own settings.
 // Provider IDs, effective bindings and revisions come from modelPurpose; no credential field is part of either view.
 func (s *Service) modelGroupOwnSettings() []ownSetting {

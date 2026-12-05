@@ -30,9 +30,6 @@ type backgroundBook struct {
 	rounds superviseRounds
 }
 
-// purposeSupervise is the model purpose the background supervisor runs under; it inherits the main chat's.
-const purposeSupervise = "assistant.supervise"
-
 // backgroundGrace is how long after its start a legacy background conversation counts as there without its machine
 // listing it yet.
 var backgroundGrace = 2 * time.Minute

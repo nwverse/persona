@@ -390,24 +390,3 @@ func (s *Service) recordModelRouting(ctx context.Context, row db.ModelRoutingRow
 		})
 	}
 }
-
-// taskPlanRoutingNotes carries the recorded skip reasons into a synchronous task_plan receipt.
-func taskPlanRoutingNotes(tasks []PlanTask) string {
-	var b strings.Builder
-	for _, task := range tasks {
-		if task.Dispatch == nil {
-			continue
-		}
-		if note := task.Dispatch.QuotaNote; note != "" {
-			b.WriteString("\n" + task.Title + ": " + note)
-		}
-		// Plans read back from storage decode argument arrays as []any.
-		raw, _ := json.Marshal(task.Dispatch.Args["passed_over_reasons"])
-		var reasons []string
-		_ = json.Unmarshal(raw, &reasons)
-		for _, reason := range reasons {
-			b.WriteString("\n" + task.Title + ": " + reason)
-		}
-	}
-	return b.String()
-}

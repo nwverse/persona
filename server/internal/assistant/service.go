@@ -808,6 +808,9 @@ func (s *Service) store() Store {
 	return nil
 }
 
+// storeInstalled: a store accessor is installed (New installs one; a bare Service has none).
+func (s *Service) storeInstalled() bool { return s.storeFn.Load() != nil }
+
 // storeAccessor returns the installed store accessor (nil on a bare Service created without New).
 func (s *Service) storeAccessor() func() Store {
 	if fn := s.storeFn.Load(); fn != nil {
@@ -1210,6 +1213,10 @@ func (s *Service) sessionState(ctx context.Context, machine, id string) (proto.S
 }
 
 // devices are the user's machines.
+// standalone: the assistant runs with neither a hub nor a devices layer (a test's, an embedder's), so there is no
+// computer to sync with.
+func (s *Service) standalone() bool { return s.hub == nil && s.devs == nil }
+
 func (s *Service) devices(ctx context.Context) []Device {
 	return slices.Clone(s.deviceInventory(ctx).Devices)
 }

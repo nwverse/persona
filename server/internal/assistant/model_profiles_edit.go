@@ -330,7 +330,7 @@ func (s *Service) checkProfilePermissionModes(ctx context.Context, p ModelProfil
 		}
 		machine := ""
 		if id == "assistant" {
-			machine = s.settings(ctx).MachineID
+			machine = s.modelSettings(ctx).MachineID
 		}
 		agent, listed := s.launcherPermissionModeDetails(ctx, machine, name, nil)
 		if !permissionModeSupportedForPurpose(id, agent, listed, b.PermissionMode) {
@@ -568,4 +568,68 @@ func (s *Service) saveTierProfilesLocked(ctx context.Context, edit func(int64, [
 	}
 	s.ProfileChanged(ctx)
 	return state.Active, nil
+}
+
+// modelProfileChangedFields is the save audit's ground truth. It deliberately excludes UpdatedAt and describes the
+// stored value, not ModelProfileView.Changes (which is drift from the current configuration).
+func modelProfileChangedFields(before, after ModelProfile) []string {
+	var changed []string
+	if before.Name != after.Name {
+		changed = append(changed, "name")
+	}
+	if before.Description != after.Description {
+		changed = append(changed, "description")
+	}
+	purposeIDs := map[string]bool{}
+	for id := range before.Purposes {
+		purposeIDs[id] = true
+	}
+	for id := range after.Purposes {
+		purposeIDs[id] = true
+	}
+	for _, id := range slices.Sorted(maps.Keys(purposeIDs)) {
+		a, aok := before.Purposes[id]
+		b, bok := after.Purposes[id]
+		if aok != bok || a != b {
+			changed = append(changed, "purposes."+id)
+		}
+	}
+	launcherNames := map[string]bool{}
+	for name := range before.Launchers {
+		launcherNames[name] = true
+	}
+	for name := range after.Launchers {
+		launcherNames[name] = true
+	}
+	for _, name := range slices.Sorted(maps.Keys(launcherNames)) {
+		a, aok := before.Launchers[name]
+		b, bok := after.Launchers[name]
+		fieldChanged := false
+		af, bf := launcherModelFields(&a, nil), launcherModelFields(&b, nil)
+		for i := range af {
+			av, bv := *af[i].set, *bf[i].set
+			if (av == nil) != (bv == nil) || av != nil && *av != *bv {
+				changed = append(changed, "launchers."+name+"."+af[i].name)
+				fieldChanged = true
+			}
+		}
+		if aok != bok && !fieldChanged {
+			changed = append(changed, "launchers."+name)
+		}
+	}
+	tierNames := map[string]bool{}
+	for name := range before.Tiers {
+		tierNames[name] = true
+	}
+	for name := range after.Tiers {
+		tierNames[name] = true
+	}
+	for _, name := range slices.Sorted(maps.Keys(tierNames)) {
+		a, aok := before.Tiers[name]
+		b, bok := after.Tiers[name]
+		if aok != bok || !a.Equal(b) {
+			changed = append(changed, "tiers."+name)
+		}
+	}
+	return changed
 }

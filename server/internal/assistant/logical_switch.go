@@ -1734,3 +1734,42 @@ func (s *Service) logicalUnhealthyTargetRefusal(ctx context.Context, machine, la
 		Data:    json.RawMessage(`{"delivered":"none","reason":"launcher_unhealthy"}`),
 	}
 }
+
+// specSwitchRequest is p with its spec and alias (projectSpec) on its target computer: a switch that names a runtime
+// or a channel runs that spec, one that names only a launcher the spec it stands for. A switch to a launcher no
+// declaration stands for (an external adapter, a computer's own) is p as it is.
+func (s *Service) specSwitchRequest(ctx context.Context, p logicalSwitchRequest) (logicalSwitchRequest, error) {
+	p.Launcher, p.Runtime, p.Channel = strings.TrimSpace(p.Launcher), strings.TrimSpace(p.Runtime), strings.TrimSpace(p.Channel)
+	if (proto.IsExternalLauncher(p.Launcher) && p.Runtime == "" && p.Channel == "") || p.Launcher == "" && p.Runtime == "" && p.Channel == "" {
+		return p, nil
+	}
+	on := ""
+	if p.Runtime != "" || p.Channel != "" {
+		on = p.MachineID
+	}
+	got, err := s.execDecl(ctx).projectSpec(p.Launcher, proto.ExecutionSpec{Runtime: p.Runtime, Channel: p.Channel, Model: p.Model, Effort: p.Effort}, on)
+	if err != nil {
+		return p, &rpc.Error{Code: CodeBadRequest, Message: err.Error(), Data: json.RawMessage(`{"delivered":"none"}`)}
+	}
+	p.Launcher, p.Runtime, p.Channel, p.Model, p.Effort = got.launcher, got.spec.Runtime, got.spec.Channel, got.spec.Model, got.spec.Effort
+	return p, nil
+}
+
+// withSwitchExec puts the turn a switch's target segment runs into params (assistant.segment.prepare / receipt), as
+// withExecTurn does for a send: "exec", and the upstream's model and effort beside the alias.
+func (s *Service) withSwitchExec(ctx context.Context, params map[string]any, p logicalSwitchRequest) {
+	out, ok := s.execDecl(ctx).execTurnOn(proto.ExecutionSpec{Runtime: p.Runtime, Channel: p.Channel, Model: p.Model, Effort: p.Effort}, p.MachineID)
+	if !ok {
+		return
+	}
+	params["exec"] = out.turn
+	if out.turn.WireModel != "" {
+		params["model"] = out.turn.WireModel
+	}
+	switch {
+	case out.folded:
+		delete(params, "effort")
+	case out.turn.WireEffort != "":
+		params["effort"] = out.turn.WireEffort
+	}
+}

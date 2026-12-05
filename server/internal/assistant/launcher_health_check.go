@@ -520,31 +520,26 @@ func (s *Service) healthyMachine(ctx context.Context, launcher, except string, s
 		if d.ID == except {
 			continue
 		}
-		p := placementOf(ctx)
-		if p != nil {
-			p.candidate(d.ID)
-		}
+		s.placementCandidate(ctx, d.ID, nil)
 		if !d.Reachable {
-			p.hit(d.ID, "offline", nil)
+			s.placementHit(ctx, d.ID, "offline", nil)
 			continue
 		}
 		r, ok := s.launcherHealth(ctx, d.ID, launcher)
 		n := 1
 		switch {
 		case ok && r.unusable():
-			p.hit(d.ID, "launcher_unhealthy", i18n.Args{"kind": r.Kind})
+			s.placementHit(ctx, d.ID, "launcher_unhealthy", i18n.Args{"kind": r.Kind})
 			continue
 		case ok && r.State == healthOK:
 			n = 0
 		}
-		if p != nil {
-			p.candidate(d.ID).HealthRank = &n
-		}
+		s.placementCandidate(ctx, d.ID, &n)
 		if n >= rank {
 			continue
 		}
 		if !s.launcherOn(ctx, d.ID, launcher) {
-			p.hit(d.ID, "launcher_missing", nil)
+			s.placementHit(ctx, d.ID, "launcher_missing", nil)
 			continue
 		}
 		if slices.ContainsFunc(suitable, func(accept func(Device) bool) bool { return !accept(d) }) {
@@ -673,10 +668,10 @@ func (s *Service) healthDetour(ctx context.Context, m Device, launcher string, s
 	if !bad {
 		return m, "", false
 	}
-	placementOf(ctx).hit(m.ID, "launcher_unhealthy", i18n.Args{"launcher": launcher, "kind": r.Kind})
+	s.placementHit(ctx, m.ID, "launcher_unhealthy", i18n.Args{"launcher": launcher, "kind": r.Kind})
 	alt, moved := s.healthyMachine(ctx, launcher, m.ID, suitable...)
-	if p := placementOf(ctx); p != nil && moved {
-		p.ReasonKey = "healthy_launcher"
+	if moved {
+		s.placementReason(ctx, "healthy_launcher")
 	}
 	// The pool is provider-level: resolve it once from the failed machine. Missing or stale data gives no note, and
 	// a pool with any schedulable account stays quiet too. Read only after the on-the-spot recheck, since a passing

@@ -103,7 +103,7 @@ func (s *Service) modelPicksSet() (map[string]modelPick, bool) {
 	}
 	out := maps.Clone(b.m)
 	b.mu.Unlock()
-	if s.storeFn.Load() != nil {
+	if s.storeInstalled() {
 		rows, _, err := s.logicalIndex()
 		if err != nil {
 			return out, false
@@ -218,7 +218,7 @@ func (s *Service) evictModelPicks(ctx context.Context, picks map[string]modelPic
 	if len(picks) <= maxModelPicks {
 		return
 	}
-	main := s.settings(ctx).Main
+	main := s.modelSettings(ctx).Main
 	for len(picks) > maxModelPicks {
 		oldest := ""
 		for id, p := range picks {
@@ -355,57 +355,6 @@ func (s *Service) nodeCallDone(ctx context.Context, params json.RawMessage) {
 	s.pickEffortSet(ctx, c.MachineID, m.SessionID, m.Effort)
 }
 
-// conversationMachine is where conversation sid runs: machine when the app named one, the main conversation's
-// machine for the main one, else the computer that lists it as the assistant's, else its persisted direction
-// machine when offline, else the assistant's own.
-func (s *Service) conversationMachine(ctx context.Context, sid, machine string) string {
-	if machine != "" {
-		return machine
-	}
-	cfg := s.settings(ctx)
-	if sid == "" {
-		return cfg.MachineID
-	}
-	if cfg.Main != "" && cfg.Main == sid {
-		return cfg.mainRouteMachine()
-	}
-	if s.devs != nil {
-		for _, m := range s.fleetMachines() {
-			if sess, ok := s.devs.Session(m.ID, sid); ok && (m.isAssistant(sess) || sess.LogicalPlaceholder && sess.Assistant) {
-				return m.ID
-			}
-		}
-	} else {
-		if cfg.MachineID != "" {
-			if sess, ok := s.session(ctx, cfg.MachineID, sid); ok && sess.Assistant {
-				return cfg.MachineID
-			}
-		}
-		for _, d := range s.devices(ctx) {
-			if d.ID == "" || d.ID == cfg.MachineID {
-				continue
-			}
-			if sess, ok := s.session(ctx, d.ID, sid); ok && sess.Assistant {
-				return d.ID
-			}
-		}
-	}
-	if d := s.directionOf(sid); d != nil && d.Outside == nil && d.MachineID != "" {
-		return d.MachineID
-	}
-	if m := s.originMachine(ctx, sid); m != "" {
-		if _, ok := s.device(ctx, m); ok {
-			return m
-		}
-	}
-	if m := s.titleMachine(ctx, sid); m != "" {
-		if _, ok := s.device(ctx, m); ok {
-			return m
-		}
-	}
-	return cfg.MachineID
-}
-
 // pickError is a refused pick with the status the route answers.
 type pickError struct {
 	status int
@@ -494,8 +443,8 @@ func (s *Service) pickModel(ctx context.Context, sid, machine string, in proto.M
 // keepsPickOn: sid on machine is a conversation that may keep a pick: the main one on its route machine, or any other
 // assistant conversation the computer has.
 func (s *Service) keepsPickOn(ctx context.Context, sid, machine string) bool {
-	if cfg := s.settings(ctx); cfg.Main != "" && cfg.Main == sid {
-		return cfg.mainRouteMachine() == machine
+	if cfg := s.modelSettings(ctx); cfg.Main != "" && cfg.Main == sid {
+		return cfg.MainRouteMachine == machine
 	}
 	c, ok := s.session(ctx, machine, sid)
 	return ok && c.Assistant

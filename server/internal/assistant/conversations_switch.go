@@ -40,18 +40,6 @@ const (
 	conversationSwitchRefused   = "refused"
 )
 
-type conversationExecution struct {
-	Machine string `json:"machine"`
-	// Runtime and Channel with Model and Effort are the spec (docs/assistant/execution-spec.md "Execution identity");
-	// Launcher is its alias, or what an item planned before specs names alone.
-	Runtime        string `json:"runtime,omitempty"`
-	Channel        string `json:"channel,omitempty"`
-	Launcher       string `json:"launcher"`
-	Model          string `json:"model,omitempty"`
-	Effort         string `json:"effort,omitempty"`
-	PermissionMode string `json:"permission_mode,omitempty"`
-}
-
 type conversationSwitchItem struct {
 	Machine        string                `json:"machine"`
 	ConversationID string                `json:"conversation_id"`
@@ -247,13 +235,6 @@ func conversationExecutionNow(machine string, row proto.Session, c *db.LogicalCo
 		model = *row.RequestedModel
 	}
 	return conversationExecution{Machine: cmp.Or(row.MachineID, machine), Launcher: cmp.Or(row.Launcher, sessionEngineAgent(row)), Model: model, Effort: row.Effort, PermissionMode: row.PermissionMode}
-}
-
-func sameConversationExecution(a, b conversationExecution) bool {
-	permission := func(v string) string { return cmp.Or(v, "default") }
-	// An item planned before specs names no runtime or channel: its launcher alone says what it ran.
-	sameSpec := a.Runtime == "" || b.Runtime == "" || a.Runtime == b.Runtime && a.Channel == b.Channel
-	return a.Machine == b.Machine && sameSpec && a.Launcher == b.Launcher && a.Model == b.Model && a.Effort == b.Effort && permission(a.PermissionMode) == permission(b.PermissionMode)
 }
 
 func conversationSwitchPending(state conversationSwitchState, machine, id string) bool {

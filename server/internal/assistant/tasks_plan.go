@@ -1202,3 +1202,35 @@ func (s *Service) planCapabilityCovers(ctx context.Context, machine, sessionID s
 	}
 	return true
 }
+
+func quotaPreviewNotes(lang i18n.Lang, tasks []PlanTask, notes []string) string {
+	var out strings.Builder
+	for i, task := range tasks {
+		if i >= len(notes) || notes[i] == "" || task.Error != "" || task.Dispatch != nil {
+			continue
+		}
+		out.WriteString("\n" + task.Title + ": " + i18n.T(lang, "assistant-tasks.quota_preview", i18n.Args{"route": notes[i]}))
+	}
+	return out.String()
+}
+
+// taskPlanRoutingNotes carries the recorded skip reasons into a synchronous task_plan receipt.
+func taskPlanRoutingNotes(tasks []PlanTask) string {
+	var b strings.Builder
+	for _, task := range tasks {
+		if task.Dispatch == nil {
+			continue
+		}
+		if note := task.Dispatch.QuotaNote; note != "" {
+			b.WriteString("\n" + task.Title + ": " + note)
+		}
+		// Plans read back from storage decode argument arrays as []any.
+		raw, _ := json.Marshal(task.Dispatch.Args["passed_over_reasons"])
+		var reasons []string
+		_ = json.Unmarshal(raw, &reasons)
+		for _, reason := range reasons {
+			b.WriteString("\n" + task.Title + ": " + reason)
+		}
+	}
+	return b.String()
+}

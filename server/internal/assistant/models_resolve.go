@@ -71,7 +71,7 @@ func (s *Service) modelBaselineWith(ctx context.Context, p ModelPurpose, resolve
 		return ModelBinding{Provider: provider, Model: c.Model, Effort: c.ReasoningEffort}, mc(l, "source_hub_config"), nil
 	}
 	if p.ID == "assistant" { // the assistant's own launcher (its settings, else hub.json's)
-		return ModelBinding{Provider: "launcher." + s.settings(ctx).Launcher}, mc(l, "source_assistant_default"), nil
+		return ModelBinding{Provider: "launcher." + s.modelSettings(ctx).Launcher}, mc(l, "source_assistant_default"), nil
 	}
 	if p.Kind == "launcher" {
 		return ModelBinding{Provider: "launcher.claude"}, mc(l, "source_default"), nil
@@ -379,7 +379,7 @@ func (s *Service) apiConfig(ctx context.Context, b ModelBinding) (ai.Config, err
 			// Claude Code, Codex, and Antigravity launchers (an empty agent is Claude Code) known to the manager and
 			// backed by a CLI or the verified built-in Antigravity companion: a deleted or unsupported launcher/runtime
 			// is an error (#12027).
-			viaMachine := s.settings(ctx).MachineID
+			viaMachine := s.modelSettings(ctx).MachineID
 			if name != "claude" && !s.modelRunViewSupported(ctx, name, viaMachine) {
 				return c, i18n.Err("assistant-models.err_not_callable")
 			}

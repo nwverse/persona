@@ -410,15 +410,17 @@ func (s *Service) prepareModelProfileRollback(ctx context.Context) (modelProfile
 	return approval, err
 }
 
-func modelProfileApprovalMatches(fresh modelProfileApproval, item ownerActionItem) bool {
-	return item.Revision != nil && fresh.revision == *item.Revision && item.Display != "" && fresh.display == item.Display
+// modelProfileApprovalMatches: the approval prepared now is the one the owner's batch card showed, its revision and
+// display.
+func modelProfileApprovalMatches(fresh modelProfileApproval, revision *int64, display string) bool {
+	return revision != nil && fresh.revision == *revision && display != "" && fresh.display == display
 }
 
-func (s *Service) applyApprovedModelProfileSwitch(ctx context.Context, id string, by ProfileActor, item ownerActionItem) (modelProfileSwitch, error) {
+func (s *Service) applyApprovedModelProfileSwitch(ctx context.Context, id string, by ProfileActor, revision *int64, display string) (modelProfileSwitch, error) {
 	s.models.mu.Lock()
 	var fresh modelProfileApproval
 	_, _, err := s.modelProfileSwitchLocked(ctx, id, by, &fresh)
-	if err == nil && !modelProfileApprovalMatches(fresh, item) {
+	if err == nil && !modelProfileApprovalMatches(fresh, revision, display) {
 		err = fmt.Errorf("the model profile switch changed after the batch card was shown: %w", approvalops.ErrStale)
 	}
 	var sw modelProfileSwitch
@@ -433,11 +435,11 @@ func (s *Service) applyApprovedModelProfileSwitch(ctx context.Context, id string
 	return sw, err
 }
 
-func (s *Service) applyApprovedModelProfileRollback(ctx context.Context, by ProfileActor, item ownerActionItem) (modelProfileSwitch, error) {
+func (s *Service) applyApprovedModelProfileRollback(ctx context.Context, by ProfileActor, revision *int64, display string) (modelProfileSwitch, error) {
 	s.models.mu.Lock()
 	var fresh modelProfileApproval
 	_, _, err := s.modelProfileRollbackLocked(ctx, "", by, &fresh)
-	if err == nil && !modelProfileApprovalMatches(fresh, item) {
+	if err == nil && !modelProfileApprovalMatches(fresh, revision, display) {
 		err = fmt.Errorf("the model profile rollback changed after the batch card was shown: %w", approvalops.ErrStale)
 	}
 	var sw modelProfileSwitch

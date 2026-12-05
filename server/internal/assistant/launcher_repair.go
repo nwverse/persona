@@ -113,7 +113,7 @@ func (s *Service) repairMachine(ctx context.Context, d Device, cfg healthConfig,
 func (s *Service) startRepairAgent(ctx context.Context, broken Device, left []LauncherHealth, cfg healthConfig) error {
 	where := cfg.repair.Machine
 	if where == "" {
-		where = s.settings(ctx).MachineID
+		where = s.modelSettings(ctx).MachineID
 	}
 	am, ok := s.machineByName(ctx, where)
 	if !ok || !am.Reachable {
@@ -184,20 +184,17 @@ func (s *Service) startRepairAgent(ctx context.Context, broken Device, left []La
 	sid := started.SessionID
 	// A quiet todo with no conversation: the hub pushes nothing about its agent, and nothing tells a conversation.
 	title := fmt.Sprintf("修复 %s 上的启动器", broken.Name)
-	todo, err := s.newTodo(ctx, title, prompt, "", "", true)
-	if err == nil {
-		err = s.linkTodoAgent(ctx, todo.ID, am.ID, sid, title, cwd, started.Agent)
-	}
+	todoID, err := s.newLinkedTodo(ctx, title, prompt, am.ID, sid, cwd, started.Agent)
 	if err != nil {
 		s.logf("launcher health: %s: repair todo: %v", broken.ID, err)
 	}
-	fixed := LauncherFixed{Action: "agent", At: time.Now().UTC(), Machine: am.ID, SessionID: sid, TodoID: todo.ID}
+	fixed := LauncherFixed{Action: "agent", At: time.Now().UTC(), Machine: am.ID, SessionID: sid, TodoID: todoID}
 	for _, name := range names {
 		s.setHealthState(ctx, broken.ID, name, healthRepairing, "", &fixed)
 	}
 	b := &s.health
 	b.mu.Lock()
-	b.repairs[broken.ID] = &machineRepair{Machine: broken.ID, Launchers: names, AgentMachine: am.ID, SessionID: sid, TodoID: todo.ID, StartedAt: fixed.At}
+	b.repairs[broken.ID] = &machineRepair{Machine: broken.ID, Launchers: names, AgentMachine: am.ID, SessionID: sid, TodoID: todoID, StartedAt: fixed.At}
 	s.healthSaveLocked(ctx)
 	b.mu.Unlock()
 	s.logf("launcher health: %s: repair agent %s on %s for %s", broken.ID, short(sid), am.ID, strings.Join(names, ", "))

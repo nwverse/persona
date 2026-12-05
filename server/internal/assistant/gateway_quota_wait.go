@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"maps"
-	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/db"
@@ -14,21 +13,6 @@ import (
 
 const gatewayQuotaWaitKey = "assistant-tasks.gateway_quota_wait"
 const gatewayQuotaMaxWait = 30 * time.Minute
-
-// GatewayQuotaPool is an explicit operator assertion about the shared account
-// pool behind the named launchers in a group. Gateway IDs and provider names
-// must agree with usage.gateway_accounts. Nothing is inferred from the engine.
-type GatewayQuotaPool struct {
-	Source   string `json:"source"`
-	Provider string `json:"provider"`
-}
-
-func (p GatewayQuotaPool) valid() bool {
-	return len(p.Source) <= 128 && p.Source != "" && strings.TrimSpace(p.Source) == p.Source &&
-		strings.IndexFunc(p.Source, func(r rune) bool {
-			return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-' || r == '_' || r == '.')
-		}) < 0 && (p.Provider == "claude" || p.Provider == "codex" || p.Provider == "antigravity" || p.Provider == "auto")
-}
 
 type taskGatewayWait struct {
 	Pool     GatewayQuotaPool `json:"pool"`

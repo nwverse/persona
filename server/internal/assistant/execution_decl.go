@@ -186,7 +186,7 @@ func (s *Service) execDeclOf(ctx context.Context, computers bool, purpose string
 	for _, c := range catalog {
 		d.channels[c.Name] = c.supply()
 	}
-	cfg := s.admissionSettings(ctx)
+	groups, _ := s.admissionLauncherGroups(ctx)
 	stored := s.storedLaunchers(ctx)
 	var mkeys []machineKey
 	if st := s.store(); st != nil {
@@ -230,7 +230,7 @@ func (s *Service) execDeclOf(ctx context.Context, computers bool, purpose string
 			if p != "" {
 				sup.Endpoints = []proto.WireProtocol{p}
 			}
-			if g, ok := cfg.launcherGroup(l.Name); ok && g.QuotaPool != nil && g.QuotaPool.valid() {
+			if g, ok := launcherGroupOf(groups, l.Name); ok && g.QuotaPool != nil && g.QuotaPool.valid() {
 				sup.Quota = &proto.ChannelQuota{Source: g.QuotaPool.Source, Provider: g.QuotaPool.Provider}
 			}
 			d.channels[channel] = sup

@@ -45,13 +45,13 @@ func (s *Service) toolModelProfile(ctx context.Context, machine, self, name stri
 			return "", fmt.Errorf("id is required; use model_profiles_list")
 		}
 		if execution != nil {
-			_, err = s.applyApprovedModelProfileSwitch(ctx, a.ID, by, execution.Item)
+			_, err = s.applyApprovedModelProfileSwitch(ctx, a.ID, by, execution.Item.Revision, execution.Item.Display)
 		} else {
 			_, err = s.applyModelProfile(ctx, a.ID, by)
 		}
 	case "model_profile_rollback":
 		if execution != nil {
-			_, err = s.applyApprovedModelProfileRollback(ctx, by, execution.Item)
+			_, err = s.applyApprovedModelProfileRollback(ctx, by, execution.Item.Revision, execution.Item.Display)
 		} else {
 			_, err = s.rollbackModelProfile(ctx, by)
 		}
@@ -221,22 +221,4 @@ func (s *Service) modelProfileContext(ctx context.Context) *prompts.SnapshotProf
 			PermissionMode: t.PermissionMode, Description: t.Description, More: len(t.List()) - 1, Aliases: t.Aliases})
 	}
 	return out
-}
-
-// activeModelProfile is the profile in use and its id: nil with "" when none is,
-// nil with its id when it is gone (a rollback to a profile deleted since).
-func (s *Service) activeModelProfile(ctx context.Context) (*ModelProfile, string, error) {
-	ps, _, err := s.readModelProfiles(ctx)
-	if err != nil {
-		return nil, "", err
-	}
-	st, err := s.readModelProfileState(ctx)
-	if err != nil {
-		return nil, "", err
-	}
-	i := slices.IndexFunc(ps.Profiles, func(p ModelProfile) bool { return p.ID == st.Active })
-	if st.Active == "" || i < 0 {
-		return nil, st.Active, nil
-	}
-	return &ps.Profiles[i], st.Active, nil
 }

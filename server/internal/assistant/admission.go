@@ -100,30 +100,16 @@ type AdmissionSettings struct {
 	RuntimeBusyMaxWaitMinutes *int `json:"runtime_busy_max_wait_minutes,omitempty"`
 }
 
-// LauncherGroup is a set of launchers, by name, that share one budget, and the most tasks that may run on them at once
-// across every computer. Names are matched exactly, because a launcher's agent kind cannot tell a launcher that draws on
-// the pool from a compatible one that does not. A launcher belongs to at most one group.
-type LauncherGroup struct {
-	Name      string            `json:"name"`
-	Launchers []string          `json:"launchers"`
-	Cap       int               `json:"cap"`
-	QuotaPool *GatewayQuotaPool `json:"quota_pool,omitempty"`
-}
-
 // launcherGroup is the group launcher belongs to; false when no group names it.
 func (cfg AdmissionSettings) launcherGroup(launcher string) (LauncherGroup, bool) {
-	launcher = strings.TrimSpace(launcher)
-	if launcher == "" {
-		return LauncherGroup{}, false
-	}
-	for _, g := range cfg.LauncherGroups {
-		for _, name := range g.Launchers {
-			if strings.TrimSpace(name) == launcher {
-				return g, true
-			}
-		}
-	}
-	return LauncherGroup{}, false
+	return launcherGroupOf(cfg.LauncherGroups, launcher)
+}
+
+// admissionLauncherGroups are the admission setting's launcher groups, and whether the admission gate is on: the
+// models read the gateways' quota pools from them.
+func (s *Service) admissionLauncherGroups(ctx context.Context) ([]LauncherGroup, bool) {
+	cfg := s.admissionSettings(ctx)
+	return cfg.LauncherGroups, cfg.Enabled == nil || *cfg.Enabled
 }
 
 // MachineAdmission is one machine's line overrides.

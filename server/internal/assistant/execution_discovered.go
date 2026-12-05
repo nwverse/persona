@@ -385,8 +385,8 @@ func (s *Service) discoveredActiveReferences(ctx context.Context) map[string][]s
 		}
 	}
 
-	if cfg, ok := s.savedSettings(ctx); ok && strings.TrimSpace(cfg.Launcher) != "" {
-		addRef(cfg.Launcher, "assistant.settings")
+	if launcher, ok := s.savedLauncher(ctx); ok && strings.TrimSpace(launcher) != "" {
+		addRef(launcher, "assistant.settings")
 	}
 
 	for name := range refs {

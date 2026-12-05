@@ -31,22 +31,6 @@ type ownerBuiltinPreparation struct {
 	clearsProfiles    bool
 }
 
-type ownerProfilePlan struct {
-	loaded   bool
-	profiles modelProfiles
-}
-
-type ownerProfilePlanContextKey struct{}
-
-func withOwnerProfilePlan(ctx context.Context) context.Context {
-	return context.WithValue(ctx, ownerProfilePlanContextKey{}, &ownerProfilePlan{})
-}
-
-func ownerProfilePlanFrom(ctx context.Context) *ownerProfilePlan {
-	plan, _ := ctx.Value(ownerProfilePlanContextKey{}).(*ownerProfilePlan)
-	return plan
-}
-
 // advanceOwnerProfilePlan applies one prepared catalog write only to the
 // batch's private planning snapshot. The database remains untouched until each
 // approved direct call passes its exact revision and display checks.

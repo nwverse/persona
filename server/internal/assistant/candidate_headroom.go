@@ -26,6 +26,48 @@ import (
 // account-window (0.17 = 17 points). What was not used earlier stays available later, because the elapsed share only
 // grows. A stale reading, or none at all, is unknown, never full and never empty.
 
+// GatewayQuotaPool is an explicit operator assertion about the shared account
+// pool behind the named launchers in a group. Gateway IDs and provider names
+// must agree with usage.gateway_accounts. Nothing is inferred from the engine.
+type GatewayQuotaPool struct {
+	Source   string `json:"source"`
+	Provider string `json:"provider"`
+}
+
+func (p GatewayQuotaPool) valid() bool {
+	return len(p.Source) <= 128 && p.Source != "" && strings.TrimSpace(p.Source) == p.Source &&
+		strings.IndexFunc(p.Source, func(r rune) bool {
+			return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-' || r == '_' || r == '.')
+		}) < 0 && (p.Provider == "claude" || p.Provider == "codex" || p.Provider == "antigravity" || p.Provider == "auto")
+}
+
+// LauncherGroup is a set of launchers, by name, that share one budget, and the most tasks that may run on them at once
+// across every computer (the admission setting's launcher_groups). Names are matched exactly, because a launcher's
+// agent kind cannot tell a launcher that draws on the pool from a compatible one that does not. A launcher belongs to
+// at most one group.
+type LauncherGroup struct {
+	Name      string            `json:"name"`
+	Launchers []string          `json:"launchers"`
+	Cap       int               `json:"cap"`
+	QuotaPool *GatewayQuotaPool `json:"quota_pool,omitempty"`
+}
+
+// launcherGroupOf is the group of groups launcher belongs to; false when no group names it.
+func launcherGroupOf(groups []LauncherGroup, launcher string) (LauncherGroup, bool) {
+	launcher = strings.TrimSpace(launcher)
+	if launcher == "" {
+		return LauncherGroup{}, false
+	}
+	for _, g := range groups {
+		for _, name := range g.Launchers {
+			if strings.TrimSpace(name) == launcher {
+				return g, true
+			}
+		}
+	}
+	return LauncherGroup{}, false
+}
+
 // paceWindow is one window length's start share and reserve.
 type paceWindow struct {
 	start, reserve float64
@@ -388,11 +430,9 @@ func (s *Service) machineUsageMatchers(ctx context.Context, machine string) (ids
 	addID(machine)
 	if s.devs != nil {
 		addID(s.devs.Canonical(machine))
-		if ld, ok := s.devs.(*logicalDevices); ok {
-			if target, redirected := ld.liveTarget(machine); redirected {
-				addID(target)
-				addID(ld.Devices.Canonical(target))
-			}
+		if target, canonical, redirected := s.logicalLiveTarget(machine); redirected {
+			addID(target)
+			addID(canonical)
 		}
 		if phys := s.physicalDevices(); phys != nil {
 			addID(phys.Canonical(machine))
@@ -525,9 +565,8 @@ func (s *Service) gatewayPoolFor(ctx context.Context, machine, launcher string) 
 			record(pool)
 		}
 	}
-	cfg := s.admissionSettings(ctx)
-	if cfg.Enabled == nil || *cfg.Enabled {
-		for _, g := range cfg.LauncherGroups {
+	if groups, on := s.admissionLauncherGroups(ctx); on {
+		for _, g := range groups {
 			if g.QuotaPool == nil || !g.QuotaPool.valid() {
 				continue
 			}

@@ -23,6 +23,19 @@ const (
 	switchHandoff = proto.SwitchHandoff
 )
 
+// conversationExecution is where and on what a conversation runs (a conversation switch's from and to).
+type conversationExecution struct {
+	Machine string `json:"machine"`
+	// Runtime and Channel with Model and Effort are the spec (docs/assistant/execution-spec.md "Execution identity");
+	// Launcher is its alias, or what an item planned before specs names alone.
+	Runtime        string `json:"runtime,omitempty"`
+	Channel        string `json:"channel,omitempty"`
+	Launcher       string `json:"launcher"`
+	Model          string `json:"model,omitempty"`
+	Effort         string `json:"effort,omitempty"`
+	PermissionMode string `json:"permission_mode,omitempty"`
+}
+
 // switchSpec is e as a spec: its own runtime and channel, else its launcher's; the model canonical. false for an
 // external adapter or a launcher no declaration stands for.
 func (d execDecl) switchSpec(e conversationExecution) (proto.ExecutionSpec, bool) {
@@ -135,4 +148,11 @@ func (s *Service) sameExecutionNow(ctx context.Context, a, b conversationExecuti
 	}
 	d := s.execDecl(ctx)
 	return sameConversationExecution(d.normalExecution(a), d.normalExecution(b))
+}
+
+func sameConversationExecution(a, b conversationExecution) bool {
+	permission := func(v string) string { return cmp.Or(v, "default") }
+	// An item planned before specs names no runtime or channel: its launcher alone says what it ran.
+	sameSpec := a.Runtime == "" || b.Runtime == "" || a.Runtime == b.Runtime && a.Channel == b.Channel
+	return a.Machine == b.Machine && sameSpec && a.Launcher == b.Launcher && a.Model == b.Model && a.Effort == b.Effort && permission(a.PermissionMode) == permission(b.PermissionMode)
 }

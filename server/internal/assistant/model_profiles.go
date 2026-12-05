@@ -295,22 +295,6 @@ func (s *Service) migratableProvider(ctx context.Context, provider string) strin
 	return provider
 }
 
-// assistantDefaultLauncher returns the main chat's effective default launcher without mutating s.prefs' cache.
-func (s *Service) assistantDefaultLauncher(ctx context.Context) string {
-	var v Settings
-	s.prefs.mu.Lock()
-	if s.prefs.cached != nil && (s.store() == nil || time.Since(s.prefs.at) < settingsFresh) {
-		v = *s.prefs.cached
-		s.prefs.mu.Unlock()
-		return s.effective(ctx, v).Launcher
-	}
-	s.prefs.mu.Unlock()
-	if st := s.store(); st != nil {
-		_, _ = st.Setting(ctx, settingsKey, &v)
-	}
-	return s.effective(ctx, v).Launcher
-}
-
 // resolveLegacyModelProvider resolves the predictable provider for a legacy model-only binding (Provider == "" and
 // Model != "") on category id, preferring overlay (the profile's own bindings) over live records and reusing any
 // already-loaded records without extra store reads.
@@ -673,4 +657,38 @@ func withTier(t ModelTier, launcher, model, effort *string) {
 	if *effort == "" {
 		*effort = t.Effort
 	}
+}
+
+type ownerProfilePlan struct {
+	loaded   bool
+	profiles modelProfiles
+}
+
+type ownerProfilePlanContextKey struct{}
+
+func withOwnerProfilePlan(ctx context.Context) context.Context {
+	return context.WithValue(ctx, ownerProfilePlanContextKey{}, &ownerProfilePlan{})
+}
+
+func ownerProfilePlanFrom(ctx context.Context) *ownerProfilePlan {
+	plan, _ := ctx.Value(ownerProfilePlanContextKey{}).(*ownerProfilePlan)
+	return plan
+}
+
+// activeModelProfile is the profile in use and its id: nil with "" when none is,
+// nil with its id when it is gone (a rollback to a profile deleted since).
+func (s *Service) activeModelProfile(ctx context.Context) (*ModelProfile, string, error) {
+	ps, _, err := s.readModelProfiles(ctx)
+	if err != nil {
+		return nil, "", err
+	}
+	st, err := s.readModelProfileState(ctx)
+	if err != nil {
+		return nil, "", err
+	}
+	i := slices.IndexFunc(ps.Profiles, func(p ModelProfile) bool { return p.ID == st.Active })
+	if st.Active == "" || i < 0 {
+		return nil, st.Active, nil
+	}
+	return &ps.Profiles[i], st.Active, nil
 }

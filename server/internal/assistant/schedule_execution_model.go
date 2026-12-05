@@ -100,8 +100,6 @@ func (s *Service) recoverTaskLauncher(ctx context.Context, machine string, b Mod
 	return b, nil
 }
 
-type taskLauncherIdentity struct{ Agent, Source, BaseURL, Model string }
-
 // Compare the binding even when the selected computer cannot report a launcher identity.
 func (s *Service) taskExecutionFingerprints(ctx context.Context, machine string, b ModelBinding) (binding, observed string) {
 	prefix := s.modelBindingFingerprint(ctx, b) + "\x00" + machine + "\x00"
@@ -120,7 +118,7 @@ func (s *Service) taskExecutionFingerprints(ctx context.Context, machine string,
 
 func (s *Service) taskObservedLauncher(ctx context.Context, machine, name string) *taskLauncherIdentity {
 	if memo := taskViewMemoFrom(ctx); memo != nil {
-		return memo.identities.read(taskViewLauncherKey{machine, name}, func() *taskLauncherIdentity {
+		return memo.identity(machine, name, func() *taskLauncherIdentity {
 			return s.readTaskObservedLauncher(ctx, machine, name)
 		})
 	}

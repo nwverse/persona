@@ -108,28 +108,6 @@ func isRunbookOpsTier(name, description string) bool {
 	return containsAnySubstring(descLower, "运维", "部署", "照手册", "按手册", "手册执行", "巡检", "值守") // i18n-ignore
 }
 
-// isRunbookOpsTask reports whether a task's tier or text explicitly describes
-// mechanical runbook/ops execution. Read-only tasks and ordinary engineering/design/
-// investigation tasks return false so Codex is only offered as a last-resort fallback.
-func isRunbookOpsTask(t PlanTask, tierDesc string) bool {
-	if strings.TrimSpace(t.Tier) != "" {
-		return isRunbookOpsTier(t.Tier, tierDesc)
-	}
-	if t.Readonly {
-		return false
-	}
-	combined := strings.ToLower(strings.TrimSpace(t.Title + " " + t.Why))
-	if combined == "" {
-		return false
-	}
-	if containsWordToken(combined, devWorkTokens) ||
-		containsAnySubstring(combined, "开发", "研发", "编码", "排查", "调试", "设计", "架构", "研究") { // i18n-ignore
-		return false
-	}
-	return containsWordToken(combined, runbookOpsTokens) ||
-		containsAnySubstring(combined, "运维", "部署", "照手册", "按手册", "手册执行", "巡检", "值守") // i18n-ignore
-}
-
 func containsWordToken(text string, tokens []string) bool {
 	if text == "" {
 		return false

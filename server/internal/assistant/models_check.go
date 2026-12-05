@@ -45,7 +45,7 @@ func (s *Service) checkModelProvider(ctx context.Context, provider ModelProvider
 		return "", proto.LauncherCheck{}, i18n.Err("external-adapter.scope_required")
 	}
 	if _, ok := s.device(ctx, machine); !ok {
-		machine = s.settings(ctx).MachineID
+		machine = s.modelSettings(ctx).MachineID
 	}
 	if _, ok := s.device(ctx, machine); !ok {
 		return "", proto.LauncherCheck{}, errNoLauncherCheckMachine
@@ -72,3 +72,7 @@ func (s *Service) checkModelProvider(ctx context.Context, provider ModelProvider
 	}
 	return machine, res, nil
 }
+
+// The four background API categories have their own model_config records. Uses that only inherit from a category stay
+// out of persona_settings: changing the category here has the same effect as changing it in Model Settings.
+var backgroundModelGroupIDs = []string{"kb", "inbox.triage", "agent.delegate", "translate"}

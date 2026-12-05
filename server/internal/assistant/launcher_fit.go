@@ -40,13 +40,6 @@ type startPick struct {
 // neither field and still gives way to one the computer has.
 func (p startPick) explicitLauncher() bool { return p.launcher != "" || p.tier != "" }
 
-// launchPick is what task t holds of its launch now, as pickOf reads it from a start's params, with its ultracode and agy_mode.
-func (t *PlanTask) launchPick() startPick {
-	return startPick{launcher: strings.TrimSpace(t.Launcher), effort: strings.TrimSpace(t.Effort),
-		model: strings.TrimSpace(t.Model), speed: strings.TrimSpace(t.Speed), tier: strings.TrimSpace(t.Tier), permission: strings.TrimSpace(t.Permission),
-		ultracode: copyBool(t.Ultracode), agyMode: copyString(t.AgyMode)}
-}
-
 // startFill is what a start-defaults policy filled in on one start try: a preset (which then decided the launcher,
 // model, effort, tier, and with the agent it runs the permission mode its launcher sets), the policy's effort, its
 // ultracode, or its agy_mode. A rule that fits but fills nothing leaves it empty, and the start is the one without the feature.
@@ -59,50 +52,6 @@ func (f startFill) any() bool { return f.preset || f.effort || f.ultracode || f.
 // engine runs in place of the one asked (#8140); noModel, that launcher runs its own default model, not the one asked;
 // effort, the effort an engine ran in place of the one asked (#8140).
 type startNamed struct{ launcher, noModel, effort bool }
-
-// storedLaunch is the launch task t keeps in its plan: the task's own launcher, model, effort, speed and tier
-// (callerPick), not what this try resolved for it from a tier, Model configuration › Agents or a start-defaults
-// policy. Those are for that one start (the Agent's session shows what it runs with, a failed start's error args its
-// launcher): kept with the task, a retry (task_retry, the card's Retry), a remedy or a queued start, which read the
-// task back from the store, would take them for the task's own choice and stay on them after the default changed
-// (#12618). The candidate a tier gave the start is recorded apart, as the hub's Dispatch: the next Agent of the task
-// keeps it while the tier still lists it (candidate_keep.go, #14701), without it ever becoming the task's own launch,
-// so a changed tier or profile still decides once the candidate is gone. What this try put in place of the resolved launch (startNamed) is kept, as the card
-// shows it, unless a policy's preset (or, for the effort, the policy's effort) decided it. The permission mode is the
-// one this try settled, except one a policy's preset brought. CallerPermission separately drives the next start.
-func (t PlanTask) storedLaunch() startPick {
-	kept := t.launchPick()
-	if t.callerPick == nil {
-		return kept
-	}
-	own := *t.callerPick
-	ran := kept
-	kept.launcher, kept.model, kept.effort, kept.speed, kept.tier = own.launcher, own.model, own.effort, own.speed, own.tier
-	if t.startFilled.preset {
-		kept.permission = own.permission
-		if t.CallerPermission != nil && *t.CallerPermission == "" {
-			kept.permission = ran.permission
-		}
-	}
-	if named := t.startNamed; !t.startFilled.preset {
-		if named.launcher {
-			kept.launcher, kept.tier = ran.launcher, ""
-		}
-		if named.noModel {
-			kept.model = ""
-		}
-		if named.effort && !t.startFilled.effort {
-			kept.effort = ran.effort
-		}
-	}
-	if t.startFilled.ultracode {
-		kept.ultracode = copyBool(own.ultracode)
-	}
-	if t.startFilled.agyMode {
-		kept.agyMode = copyString(own.agyMode)
-	}
-	return kept
-}
 
 // copyBool is a copy of an optional switch, so the copy and the original never change together.
 func copyBool(b *bool) *bool {

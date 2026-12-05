@@ -117,16 +117,6 @@ func limitFallbacksOf(v Settings) []string {
 	return cleanLimitFallbacks(v.LimitFallbacks)
 }
 
-func cleanLimitFallbacks(names []string) []string {
-	var out []string
-	for _, name := range names {
-		if name = strings.TrimSpace(name); name != "" && !slices.Contains(out, name) {
-			out = append(out, name)
-		}
-	}
-	return out
-}
-
 // limitFallbackModelRoute reports a model this launcher cannot run, not an upstream outage that may recover on retry.
 func limitFallbackModelRoute(sess proto.Session) bool {
 	if strings.TrimSpace(sess.TurnError) == "" {

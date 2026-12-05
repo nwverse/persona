@@ -3,7 +3,7 @@ package assistant
 import (
 	"context"
 	"maps"
-	"strings"
+	"slices"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -139,17 +139,6 @@ func (s *Service) dispatchHeadroom(ctx context.Context, c TierCandidate, scope s
 	return s.candidateHeadroomAtFor(ctx, accounts, machine, c.Launcher, c.Model, now, policy)
 }
 
-func quotaPreviewNotes(lang i18n.Lang, tasks []PlanTask, notes []string) string {
-	var out strings.Builder
-	for i, task := range tasks {
-		if i >= len(notes) || notes[i] == "" || task.Error != "" || task.Dispatch != nil {
-			continue
-		}
-		out.WriteString("\n" + task.Title + ": " + i18n.T(lang, "assistant-tasks.quota_preview", i18n.Args{"route": notes[i]}))
-	}
-	return out.String()
-}
-
 // quotaExplanation is an observation made at dispatch time. One hub-generated
 // sentence is carried into the tool receipt and the clients' task cards.
 func (p tierPick) quotaExplanation(lang i18n.Lang, now time.Time) (string, bool) {
@@ -208,4 +197,133 @@ func quotaWait(lang i18n.Lang, d time.Duration) string {
 		return i18n.T(lang, "assistant-tasks.quota_wait_minutes", i18n.Args{"n": max(1, int(d.Round(time.Minute)/time.Minute))})
 	}
 	return i18n.T(lang, "assistant-tasks.quota_wait_hours", i18n.Args{"n": int(d.Round(time.Hour) / time.Hour)})
+}
+
+// candidateAgentLookup mirrors fitLauncher's managed, last-seen and configured metadata decisions for one inventory.
+// An unknown wrapper stays unknown; only real launcher metadata or a named built-in determines the agent.
+func (s *Service) candidateAgentLookup(ctx context.Context, machine string, list []proto.Launcher, known bool) func(string) string {
+	discovered := make([]ConfiguredLauncher, 0, len(list))
+	for _, l := range list {
+		discovered = append(discovered, ConfiguredLauncher{Launcher: l})
+	}
+	agentOf := configuredStartAgentLookup(discovered, s.hello(ctx).Models.Launchers[machine])
+	return func(name string) string {
+		if agent, err := s.launcherWithoutInventory(ctx, machine, name); agent.agent != "" || err != nil {
+			return agent.agent
+		}
+		if !known {
+			return s.lastSeenAgent(ctx, machine, name).agent
+		}
+		return agentOf(name).agent
+	}
+}
+
+type hiddenCandidateMetadata struct {
+	usable   bool
+	agent    string
+	launcher proto.Launcher
+}
+
+// launcherAvailability judges launchers on one machine the way a start does: its ordinary launcher list read once,
+// a hidden launcher probed once (its health check passes: it still starts, #4661), then the launcher's health
+// (launcherUnusable). profileCandidateSource and pickTierCandidate share it, so a preset offered, a candidate picked
+// and the start that follows agree.
+type launcherAvailability struct {
+	s          *Service
+	machine    string
+	loaded     bool
+	list       []proto.Launcher
+	listKnown  bool
+	agentOf    func(string) string
+	hidden     []string
+	hiddenRows map[string]hiddenCandidateMetadata
+}
+
+func (s *Service) availabilityOn(machine string) *launcherAvailability {
+	return &launcherAvailability{s: s, machine: machine, hiddenRows: map[string]hiddenCandidateMetadata{}}
+}
+
+// check says whether launcher can start on the machine now, why not, and the agent it runs (configured metadata;
+// "" unknown).
+func (a *launcherAvailability) check(ctx context.Context, launcher string, model ...string) (available bool, reason, agent string) {
+	status := a.checkQuota(ctx, launcher, model...)
+	return status.available, status.reason, status.agent
+}
+
+type launcherAvailabilityResult struct {
+	available bool
+	reason    string
+	agent     string
+	label     string
+	scope     string
+	reset     time.Time
+}
+
+func (a *launcherAvailability) checkQuota(ctx context.Context, launcher string, model ...string) launcherAvailabilityResult {
+	result := launcherAvailabilityResult{label: launcher}
+	if err := a.s.launcherScopeErr(ctx, a.machine, launcher); err != nil {
+		result.reason = err.Error()
+		return result
+	}
+	if !a.loaded {
+		a.list, a.listKnown = a.s.launchersHere(ctx, a.machine)
+		a.agentOf = a.s.candidateAgentLookup(ctx, a.machine, a.list, a.listKnown)
+		a.hidden = a.s.hiddenLaunchers(ctx)
+		a.loaded = true
+	}
+	result.agent = a.agentOf(launcher)
+	// A hidden launcher is startable when its health check passes; a plain one must be in the machine's list.
+	var target proto.Launcher
+	index := slices.IndexFunc(a.list, func(l proto.Launcher) bool { return l.Name == launcher })
+	has := !a.listKnown || index >= 0
+	if index >= 0 {
+		target = a.list[index]
+	}
+	if !has && slices.Contains(a.hidden, launcher) {
+		row, probed := a.hiddenRows[launcher]
+		if !probed {
+			hiddenList, known, usable := a.s.hiddenLauncherInventory(ctx, a.machine, launcher)
+			row = hiddenCandidateMetadata{usable: usable, agent: a.s.candidateAgentLookup(ctx, a.machine, hiddenList, known)(launcher)}
+			if i := slices.IndexFunc(hiddenList, func(l proto.Launcher) bool { return l.Name == launcher }); i >= 0 {
+				row.launcher = hiddenList[i]
+			}
+			a.hiddenRows[launcher] = row
+		}
+		has = row.usable
+		if has {
+			result.agent, target = row.agent, row.launcher
+		}
+	}
+	if a.listKnown && !has {
+		result.reason = "this computer has no launcher " + launcher
+		return result
+	}
+	if target.DisplayName != "" {
+		result.label = target.DisplayName
+	}
+	result.scope = target.QuotaScope
+	r, bad := a.s.candidateLauncherHealth(ctx, a.machine, launcher, target.QuotaScope)
+	if !bad && len(model) > 0 {
+		r, bad = a.s.modelQuotaUnavailable(ctx, a.machine, launcher, model[0])
+	}
+	if bad {
+		reason := launcher + " is not available yet"
+		if r.Kind == errKindUsageLimit {
+			reason += " (usage_limit"
+			if note := r.resetNote(); note != "" {
+				if r.agyQuota() {
+					note = "estimated " + note
+				}
+				reason += "; " + note
+			}
+			reason += ")"
+		}
+		if !r.agyQuota() {
+			result.reset, _ = r.limitReset()
+		} // AGY estimates must not drive dispatch decisions.
+		result.reason = reason
+		return result
+	}
+	result.available = true
+	return result
 }

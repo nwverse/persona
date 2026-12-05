@@ -24,8 +24,6 @@ import (
 // takes one away. The categories only grow otherwise.
 
 const (
-	// purposeInfoTag is the model use that tags: Sorting's model, always (models.go).
-	purposeInfoTag = "info.tag"
 	// infoTagTurnText bounds how much of a turn (what the user said, then the reply) is tagged.
 	infoTagTurnText = 1000
 	// infoTagTurnTimeout bounds tagging a turn after it ended; a text leaving Persona is tagged with a tighter one.

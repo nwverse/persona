@@ -2700,3 +2700,12 @@ func (s *Service) dismissPlan(ctx context.Context, id string) (*TaskPlan, error)
 	s.broadcastEvent(ctx, assistantwire.TaskPlanEvent[*TaskPlan]{Type: assistantwire.TaskPlanChanged, Plan: s.planWithSpace(ctx, p)})
 	return p, nil
 }
+
+// failedStart is whether a start's error counts against its candidate: a start that waits in a queue (admission, a
+// workspace, a gateway's quota) or was handled elsewhere did not fail.
+func failedStart(err error) bool {
+	var quota *gatewayQuotaWaitError
+	var wsWait *workspaceBusyQueueError
+	return err != nil && !errors.As(err, &quota) && !errors.As(err, &wsWait) && !isAdmissionDenied(err) &&
+		!errors.Is(err, errGatewayTaskHandled)
+}

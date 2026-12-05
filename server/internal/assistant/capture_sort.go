@@ -27,8 +27,6 @@ import (
 // conversation gets a turn. A sensitive capture's push says only "1 capture".
 
 const (
-	// purposeCaptureSort is the model use that sorts and tags a capture: Sorting's model until it is given its own.
-	purposeCaptureSort = "capture.sort"
 	// captureNoteMax bounds how much of a capture the model reads, in characters.
 	captureNoteMax = 2000
 	// captureSortTimeout bounds one sorting call; captureFileTimeout one write on the node.

@@ -671,7 +671,7 @@ func (s *Service) validateModel(ctx context.Context, p ModelPurpose, b ModelBind
 		agent := ""
 		if p.Kind == "api" && provider != nil && provider.Kind == "launcher" {
 			if name, ok := strings.CutPrefix(b.Provider, "launcher."); ok {
-				agent = s.runLauncherAgent(ctx, cmp.Or(p.MachineID, s.settings(ctx).MachineID), name)
+				agent = s.runLauncherAgent(ctx, cmp.Or(p.MachineID, s.modelSettings(ctx).MachineID), name)
 			}
 		}
 		if !slices.Contains(effortLevelsForPurpose(p.Kind, provider, agent), b.Effort) {
@@ -698,7 +698,7 @@ func (s *Service) validateModel(ctx context.Context, p ModelPurpose, b ModelBind
 		}
 		if agent == "" {
 			if p.Kind == "api" {
-				agent = s.runLauncherAgent(ctx, cmp.Or(p.MachineID, s.settings(ctx).MachineID), name)
+				agent = s.runLauncherAgent(ctx, cmp.Or(p.MachineID, s.modelSettings(ctx).MachineID), name)
 			} else {
 				agent, _ = s.launcherPermissionModeDetails(ctx, p.MachineID, name, provider)
 			}

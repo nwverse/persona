@@ -143,6 +143,40 @@ func agentsOverride(id string) bool { return id == purposeAgent || id == purpose
 
 const purposeMain = "assistant.main"
 
+// settingsView is what the models read of the assistant's settings (the root's Settings, in effect): the root fills it
+// (modelSettings).
+type settingsView struct {
+	// MachineID is the assistant's own computer.
+	MachineID string
+	// Main is the main conversation, and MainRouteMachine the computer it runs on.
+	Main, MainRouteMachine string
+	// Launcher is the main chat's launcher.
+	Launcher string
+	// DefaultPermissionMode is new conversations' permission mode ("": the built-in default).
+	DefaultPermissionMode string
+	// LimitFallbacks are the launchers a usage limit falls back to, as saved (cleanLimitFallbacks cleans them).
+	LimitFallbacks []string
+}
+
+// The purposes the rest of the assistant runs its models under, declared with the list that names them.
+const (
+	purposeAgent = "inbox.agent" // the inbox's model 3: the AI twin's own conversation (a launcher)
+	// purposeTranslate translates mail and short texts (translation, inbox_translate.go).
+	purposeTranslate = "translate"
+	// purposeCaptureSort is the model use that sorts and tags a capture: Sorting's model until it is given its own.
+	purposeCaptureSort = "capture.sort"
+	// purposeInfoTag is the model use that tags: Sorting's model, always.
+	purposeInfoTag = "info.tag"
+	// purposeLarkAgent is the model purpose the Feishu plugin's /agent conversations run under.
+	purposeLarkAgent = "lark.agent"
+	// purposeSuggestNext is the small model that proposes a next message for a watched chat (suggest_next.go).
+	purposeSuggestNext = "suggest.next"
+	// purposeSupervise is the model purpose the background supervisor runs under; it inherits the main chat's.
+	purposeSupervise = "assistant.supervise"
+	// purposeTimelineImportance judges a chat timeline's highlights (timeline_importance.go).
+	purposeTimelineImportance = "timeline.importance"
+)
+
 // modelPurposes are the uses; Name, Group and Uses hold catalog names (assistant-models), read in a language by
 // localized.
 var modelPurposes = []ModelPurpose{
@@ -404,7 +438,7 @@ func (s *Service) modelPurposeDef(ctx context.Context, id string) (ModelPurpose,
 			p = p.localized(l)
 			p.CategoryID = modelCategoryID(id)
 			if p.Kind == "launcher" && p.ID != "agent.new" {
-				p.MachineID = s.settings(ctx).MachineID
+				p.MachineID = s.modelSettings(ctx).MachineID
 			}
 			if p.ID == "inbox.agent" {
 				h := s.hello(ctx)
@@ -425,7 +459,7 @@ func (s *Service) modelPurposeDef(ctx context.Context, id string) (ModelPurpose,
 				// A task's own conversation starts on the assistant's machine (schedule.go runTask), so its override
 				// is held to that machine's launchers. A conversation it came from keeps its own launcher and does not
 				// use this purpose.
-				machine := cmp.Or(t.ExecutionMachineID, s.settings(ctx).MachineID, t.MachineID)
+				machine := cmp.Or(t.ExecutionMachineID, s.modelSettings(ctx).MachineID, t.MachineID)
 				return ModelPurpose{ID: id, CategoryID: "assistant", Name: t.Label, Group: mc(l, "group_assistant"), Kind: "launcher", Parent: "assistant", MachineID: machine}, nil
 			}
 		}

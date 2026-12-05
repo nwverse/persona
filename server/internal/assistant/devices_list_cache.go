@@ -53,6 +53,12 @@ func withRequestDeviceMemo(ctx context.Context) context.Context {
 	return context.WithValue(withSettingsMemo(ctx), requestDeviceMemoKey{}, &requestDeviceMemo{})
 }
 
+// withTaskViewMemo lets a task view share its reads across rows: the hub's inventory, the settings and the
+// launchers' (#22219).
+func withTaskViewMemo(ctx context.Context) context.Context {
+	return withLauncherViewMemo(withRequestDeviceMemo(withCachedDevices(ctx)))
+}
+
 // withoutRequestDeviceMemo keeps caller metadata for a launcher refresh but hides its read-only snapshots.
 // context.WithoutCancel alone preserves context values.
 func withoutRequestDeviceMemo(ctx context.Context) context.Context {

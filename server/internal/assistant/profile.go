@@ -51,6 +51,29 @@ func (s *Service) assistantRel() string {
 // writes them itself; another hub sharing the database might too).
 const settingsFresh = 5 * time.Second
 
+// modelSettings are the settings in effect as the models read them (settingsView).
+func (s *Service) modelSettings(ctx context.Context) settingsView {
+	v := s.settings(ctx)
+	return settingsView{MachineID: v.MachineID, Main: v.Main, MainRouteMachine: v.mainRouteMachine(), Launcher: v.Launcher,
+		DefaultPermissionMode: v.DefaultPermissionMode, LimitFallbacks: v.LimitFallbacks}
+}
+
+// savedLauncher is the main chat's launcher as saved ("": none); false while the settings cannot be read.
+func (s *Service) savedLauncher(ctx context.Context) (string, bool) {
+	v, ok := s.savedSettings(ctx)
+	return v.Launcher, ok
+}
+
+// savedEffectiveLauncher is the main chat's launcher the saved settings put in effect; false while they cannot be
+// read.
+func (s *Service) savedEffectiveLauncher(ctx context.Context) (string, bool) {
+	v, ok := s.savedSettings(ctx)
+	if !ok {
+		return "", false
+	}
+	return s.effective(ctx, v).Launcher, true
+}
+
 // Settings are the assistant's settings, as saved.
 type Settings struct {
 	// WorkspaceRules are used only by explicit backend preparation.
@@ -1657,4 +1680,20 @@ func (s *Service) memory(ctx context.Context, op map[string]any, out any) error 
 	}
 	op["cwd"] = cwd
 	return s.call(ctx, d.ID, DeviceAssistantMemory, op, out)
+}
+
+// assistantDefaultLauncher returns the main chat's effective default launcher without mutating s.prefs' cache.
+func (s *Service) assistantDefaultLauncher(ctx context.Context) string {
+	var v Settings
+	s.prefs.mu.Lock()
+	if s.prefs.cached != nil && (s.store() == nil || time.Since(s.prefs.at) < settingsFresh) {
+		v = *s.prefs.cached
+		s.prefs.mu.Unlock()
+		return s.effective(ctx, v).Launcher
+	}
+	s.prefs.mu.Unlock()
+	if st := s.store(); st != nil {
+		_, _ = st.Setting(ctx, settingsKey, &v)
+	}
+	return s.effective(ctx, v).Launcher
 }

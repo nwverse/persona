@@ -1261,3 +1261,37 @@ func readTaskNotice(item FeedItem) FeedItem {
 	}
 	return item
 }
+
+// taskKeep is what a start of t keeps of its previous Agent: the dispatch its plan recorded (a retry, a queued or
+// restarted start read back), else the latest dispatch recorded for its to-do (a task_plan continuation, which shares
+// the to-do it continues). nil for a first start, or when the previous Agent did not run on a tier.
+func (s *Service) taskKeep(ctx context.Context, t *PlanTask) *tierKeep {
+	todo := cmp.Or(t.TodoID, t.ReuseTodo, t.Continues)
+	var prev *TaskDispatch
+	if t.Dispatch != nil {
+		d := *t.Dispatch
+		prev = &d
+	} else if st, ok := s.store().(modelRoutingLatest); ok && todo != "" {
+		read, cancel := context.WithTimeout(ctx, estimateReadTimeout)
+		row, err := st.LatestModelRouting(read, todo)
+		cancel()
+		if err != nil {
+			s.logf("task %s: previous dispatch: %v", todo, err)
+		}
+		if row != nil {
+			var detail modelRoutingDetail
+			_ = json.Unmarshal(row.Detail, &detail)
+			prev = &TaskDispatch{Tier: row.Tier, Candidate: row.Candidate, Of: row.Of, Launcher: row.Launcher, Model: row.Model, Reason: row.Reason, Args: detail.Args}
+		}
+	}
+	if prev == nil || strings.TrimSpace(prev.Tier) == "" || presetDispatch(prev.Args) {
+		return nil
+	}
+	keep := &tierKeep{Prev: *prev}
+	if todo != "" {
+		if td, ok, err := s.todo(ctx, todo); err == nil && ok && td.Supervision != nil {
+			keep.Rework = td.Supervision.Round
+		}
+	}
+	return keep
+}

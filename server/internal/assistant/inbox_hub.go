@@ -22,9 +22,6 @@ const (
 	purposeTriage = "inbox.triage" // model 1: triage and summary, relating batches to events
 	purposeJudge  = "inbox.judge"  // model 2: which "Needs you" items the AI twin takes
 	purposeDraft  = "inbox.draft"  // "AI draft reply"
-	purposeAgent  = "inbox.agent"  // model 3: the AI twin's own conversation (a launcher)
-	// purposeTranslate translates mail and short texts (translation, inbox_translate.go).
-	purposeTranslate = "translate"
 )
 
 // inboxModelJSON asks purpose's model (the assistant's model configuration, models.go) for a JSON object into out;

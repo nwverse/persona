@@ -223,6 +223,30 @@ func (p *placement) hit(id, key string, args i18n.Args) {
 	}
 }
 
+// placementHit notes on ctx's placement, when it carries one, that machine was passed over for key (the launcher
+// checks' part).
+func (s *Service) placementHit(ctx context.Context, machine, key string, args i18n.Args) {
+	placementOf(ctx).hit(machine, key, args)
+}
+
+// placementCandidate notes machine as a candidate of ctx's placement, when it carries one, with its health rank when
+// rank is not nil.
+func (s *Service) placementCandidate(ctx context.Context, machine string, rank *int) {
+	if p := placementOf(ctx); p != nil {
+		c := p.candidate(machine)
+		if rank != nil {
+			c.HealthRank = rank
+		}
+	}
+}
+
+// placementReason says why ctx's placement, when it carries one, chose its computer.
+func (s *Service) placementReason(ctx context.Context, key string) {
+	if p := placementOf(ctx); p != nil {
+		p.ReasonKey = key
+	}
+}
+
 func (p *placement) violation(machine string, why *i18n.Message) {
 	if why != nil {
 		p.hit(machine, why.Key, why.Args)

@@ -155,11 +155,11 @@ func (m *tierAliasMigration) providerFor(id string, overlay map[string]ModelBind
 		return launcherProvider(fallbackAPIProviderFrom(stored, m.hidden)), nil
 	}
 	if p.ID == "assistant" {
-		settings, ok := m.service.savedSettings(m.ctx)
+		launcher, ok := m.service.savedEffectiveLauncher(m.ctx)
 		if !ok {
 			return "", errors.New("the assistant's settings could not be read")
 		}
-		return launcherProvider(m.service.effective(m.ctx, settings).Launcher), nil
+		return launcherProvider(launcher), nil
 	}
 	if p.Kind == "launcher" {
 		return "launcher.claude", nil

@@ -808,8 +808,8 @@ func (s *Service) resolveHealthyPurposeFallback(ctx context.Context, purpose str
 		}
 	}
 
-	settings := s.settings(ctx)
-	for _, name := range limitFallbacksOf(settings) {
+	settings := s.modelSettings(ctx)
+	for _, name := range cleanLimitFallbacks(settings.LimitFallbacks) {
 		candidates = append(candidates, ModelBinding{Provider: launcherProvider(name)})
 	}
 	if primaryName, ok := strings.CutPrefix(primary.Provider, "launcher."); ok && primaryName != "" {
@@ -1012,4 +1012,14 @@ func (s *Service) validatePurposeFallbacks(ctx context.Context, raw map[string][
 		}
 	}
 	return out, nil
+}
+
+func cleanLimitFallbacks(names []string) []string {
+	var out []string
+	for _, name := range names {
+		if name = strings.TrimSpace(name); name != "" && !slices.Contains(out, name) {
+			out = append(out, name)
+		}
+	}
+	return out
 }
