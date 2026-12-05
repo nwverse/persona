@@ -749,8 +749,9 @@ func classifyLarkAt(cmd string, gates []proto.CommandGate, cwd string, risk lark
 				}
 			}
 			// A program whose code the command does not show may run lark-cli; inline code that runs nothing
-			// else is read by its own words above.
-			seg.opaque = (indirectLarkCommand(name) || sortExecutesProgram(words)) && !selfContainedCode(words) && !inert
+			// else is read by its own words above, provided no shell expansion, glob/brace, xargs, or unsafe env can alter it.
+			staticSeg := staticSelfContainedSegment(s.Text, s.Words, words)
+			seg.opaque = (indirectLarkCommand(name) || sortExecutesProgram(words)) && !(staticSeg && (selfContainedCode(words) || inert))
 			// Code the shell fills in at run time ("$CODE", "${CODE}") is not the code inertPythonCode read.
 			seg.inline = inert && !strings.ContainsAny(strings.Join(words[1:], " "), "$`")
 			sequential = sequential && name != "trap" // its code runs later
@@ -842,7 +843,7 @@ func larkSubstitutionFilter(cmd string, inlineCode bool) bool {
 			return false
 		}
 		words, ok := unwrapCommand(s.Words)
-		if !ok || len(words) == 0 || len(words) != len(s.Words) || !isLarkFilter(words) && (!inlineCode || !selfContainedCode(words)) {
+		if !ok || len(words) == 0 || len(words) != len(s.Words) || !isLarkFilter(words) && (!inlineCode || !selfContainedSegment(words, s.Words, s.Text)) {
 			return false
 		}
 	}
@@ -937,7 +938,12 @@ func indirectLarkCommand(name string) bool {
 var larkExecutableEnv = map[string]bool{
 	"PATH": true, "NODE_OPTIONS": true, "NODE_PATH": true, "BASH_ENV": true, "ENV": true, "ZDOTDIR": true,
 	"LD_PRELOAD": true, "LD_LIBRARY_PATH": true, "DYLD_INSERT_LIBRARIES": true,
-	"PYTHONPATH": true, "PYTHONSTARTUP": true,
+	"PYTHONPATH": true, "PYTHONSTARTUP": true, "PYTHONUSERBASE": true, "PYTHONHOME": true,
+	"RUBYOPT": true, "RUBYLIB": true,
+	"PERL5OPT": true, "PERL5LIB": true, "PERL5DB": true,
+	"LUA_INIT": true, "LUA_INIT_5_3": true, "LUA_INIT_5_4": true, "LUA_PATH": true, "LUA_CPATH": true,
+	"AWKPATH": true, "AWKLIBPATH": true,
+	"PHPRC": true, "PHP_INI_SCAN_DIR": true,
 }
 
 var larkInterpreter = lazyre.New(`^(?:python|node|perl|ruby|lua|php)(?:[0-9]+(?:\.[0-9]+)*)?$`)
