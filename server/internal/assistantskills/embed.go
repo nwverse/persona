@@ -57,6 +57,7 @@ type Selection struct {
 	WorkGuide         bool
 	WorkGuideFeatures nodeproto.WorkGuideFeatures
 	MachineOps        bool
+	SettingsV2        bool
 }
 
 // builtinRule is how one built-in skill shares its name with an extension's skill and the user's (#16265). A built-in
@@ -132,6 +133,8 @@ const (
 	runtimeGuideLink        = "../../.claude/skills/" + workGuideName
 	workGuideName           = "persona-work"
 	settingsSkillName       = "persona-settings"
+	settingsSkillLink       = "../../.claude/skills/" + settingsSkillName
+	settingsSkillMarker     = ".persona-settings-managed"
 	viewsGuideName          = "persona-views"
 	viewsGuideOwnershipFile = ".persona-managed"
 	viewsGuideOwnershipLink = ".persona-views-managed"
@@ -173,6 +176,12 @@ func embeddedBuiltinNames(includeSettings bool) []string {
 		}
 	}
 	return out
+}
+
+// assistantBuiltinNames makes the settings guide available without claiming a name already in use.
+func (s Selection) assistantBuiltinNames(mine []string) []string {
+	return embeddedBuiltinNames(s.SettingsV2 && !containsFolded(mine, settingsSkillName) &&
+		!containsFolded(pluginNames(PluginDir()), settingsSkillName))
 }
 
 // userNames lists the skills in the user's space: directories with a SKILL.md, not hidden.
@@ -430,6 +439,25 @@ func workGuideFilePresent(dir string) bool {
 	return err == nil && st.Mode().IsRegular()
 }
 
+// SettingsSkillReady reports whether the workspace has Persona's managed settings guide for Claude.
+func SettingsSkillReady(cwd string) bool {
+	return settingsSkillInstalled(filepath.Join(cwd, ".claude", "skills"))
+}
+
+func settingsSkillInstalled(dir string) bool {
+	return ownsSettingsSkill(dir) && filePresent(filepath.Join(dir, settingsSkillName, "SKILL.md"))
+}
+
+func ownsSettingsSkill(dir string) bool {
+	at := filepath.Join(dir, settingsSkillName)
+	if codexSkillDir(dir) {
+		link, err := os.Readlink(at)
+		return err == nil && link == filepath.FromSlash(settingsSkillLink)
+	}
+	marker, err := os.Lstat(filepath.Join(at, settingsSkillMarker))
+	return err == nil && marker.Mode().IsRegular() && isCopy(at)
+}
+
 // installBuiltins copies the built-in skills into dir, except those the user has their own of and those whose
 // connector is not signed in; the stamp (version and what was copied) skips an identical install and lets a copy no
 // longer carried, or no longer wanted, be removed.
@@ -439,9 +467,12 @@ func installBuiltins(dir string, mine []string, selection Selection) error {
 	installed := installedNames(old)
 	ownsGuide := slices.Contains(installed, workGuideName) && ownsWorkGuide(dir, old)
 	ownsOps := slices.Contains(installed, MachineOpsSkillName) && ownsManagedMachineOps(dir)
-	var guideLink string
+	ownsSettings := ownsSettingsSkill(dir)
+	var guideLink, settingsLink string
 	if codexSkillDir(dir) {
 		guideLink = filepath.FromSlash(runtimeGuideLink)
+		settingsLink = filepath.FromSlash(settingsSkillLink)
+		selection.SettingsV2 = selection.SettingsV2 && settingsSkillInstalled(filepath.Dir(filepath.Join(dir, settingsLink)))
 		if selection.WorkGuide {
 			selection.WorkGuide = WorkGuideInstalled(filepath.Dir(filepath.Join(dir, guideLink)))
 			// Older nodes drop unknown names from their inventory but leave symlinks.
@@ -452,7 +483,7 @@ func installBuiltins(dir string, mine []string, selection Selection) error {
 		}
 	}
 	var names []string
-	for _, n := range builtinNames() {
+	for _, n := range selection.assistantBuiltinNames(mine) {
 		if n == workGuideName && !ownsGuide {
 			// An upgrade may find a handwritten skill here. Leave it in place.
 			if _, err := os.Lstat(filepath.Join(dir, n)); err == nil {
@@ -477,6 +508,13 @@ func installBuiltins(dir string, mine []string, selection Selection) error {
 				return err
 			}
 		}
+		if n == settingsSkillName && !ownsSettings {
+			if _, err := os.Lstat(filepath.Join(dir, n)); err == nil {
+				continue
+			} else if !os.IsNotExist(err) {
+				return err
+			}
+		}
 		if (!slices.Contains(mine, n) || reserved(n)) && selection.wanted(n) {
 			names = append(names, n)
 		}
@@ -484,7 +522,14 @@ func installBuiltins(dir string, mine []string, selection Selection) error {
 	// Older binaries remove names in this shared stamp that their own inventory does not know. Keep the always-on
 	// views guide out of it so a downgrade cannot delete the skill a compact resumed prompt still references.
 	stampNames := slices.DeleteFunc(slices.Clone(names), func(n string) bool { return n == viewsGuideName })
-	version := builtinVersion()
+	wantSettings := slices.Contains(names, settingsSkillName)
+	if ownsSettings && !wantSettings {
+		// The in-directory marker or exact link still identifies a copy if writing the shared stamp failed.
+		if err := os.RemoveAll(filepath.Join(dir, settingsSkillName)); err != nil {
+			return err
+		}
+	}
+	version := embeddedBuiltinVersion(wantSettings)
 	if guideLink == "" && slices.Contains(names, workGuideName) {
 		// The canonical guide changes with availability. Codex reads it through its existing link.
 		features := selection.WorkGuideFeatures
@@ -499,15 +544,16 @@ func installBuiltins(dir string, mine []string, selection Selection) error {
 		}
 		opsOK := !slices.Contains(names, MachineOpsSkillName) || (ownsManagedMachineOps(dir) && filePresent(filepath.Join(dir, MachineOpsSkillName, "SKILL.md")))
 		viewsOK := !slices.Contains(names, viewsGuideName) || viewsGuideInstalled(dir)
+		settingsOK := !wantSettings || (ownsSettings && filePresent(filepath.Join(dir, settingsSkillName, "SKILL.md")))
 		// A no-ask built-in is written again when its copy is no longer the node's (a link, an edited script).
 		grantsOK := !slices.ContainsFunc(names, func(n string) bool { return reserved(n) && !(wroteBuiltin(dir, n) && builtinCopyIntact(dir, n)) })
-		if workOK && opsOK && viewsOK && grantsOK {
+		if workOK && opsOK && viewsOK && settingsOK && grantsOK {
 			return nil
 		}
 	}
 	for _, n := range installed {
-		if n == viewsGuideName {
-			continue // ownership is marked inside the directory; older shared stamps may still name it
+		if n == viewsGuideName || n == settingsSkillName {
+			continue // ownership of these guides is independent of the shared stamp
 		}
 		if fs.ValidPath(n) && n != "." && filepath.Base(n) == n && !slices.Contains(names, n) {
 			if n == workGuideName && !ownsGuide {
@@ -529,8 +575,15 @@ func installBuiltins(dir string, mine []string, selection Selection) error {
 	for _, name := range names {
 		tmp := filepath.Join(dir, "."+name+".new")
 		_ = os.RemoveAll(tmp)
-		if name == workGuideName && guideLink != "" {
-			if err := os.Symlink(guideLink, tmp); err != nil {
+		var link string
+		switch name {
+		case workGuideName:
+			link = guideLink
+		case settingsSkillName:
+			link = settingsLink
+		}
+		if link != "" {
+			if err := os.Symlink(link, tmp); err != nil {
 				return err
 			}
 		} else if err := copyBuiltin(name, tmp, selection.WorkGuideFeatures); err != nil {
@@ -538,6 +591,11 @@ func installBuiltins(dir string, mine []string, selection Selection) error {
 		}
 		if name == viewsGuideName {
 			if err := writeFileMode(filepath.Join(tmp, viewsGuideOwnershipFile), []byte("managed by Persona\n"), 0o644); err != nil {
+				return err
+			}
+		}
+		if name == settingsSkillName && link == "" {
+			if err := writeFileMode(filepath.Join(tmp, settingsSkillMarker), []byte("managed by Persona\n"), 0o644); err != nil {
 				return err
 			}
 		}
@@ -625,7 +683,7 @@ func List(user string, selection Selection) []Skill {
 		b, _ := os.ReadFile(filepath.Join(user, n, "SKILL.md"))
 		out = append(out, Skill{Name: n, Description: description(string(b)), Source: "user"})
 	}
-	for _, n := range builtinNames() {
+	for _, n := range selection.assistantBuiltinNames(mine) {
 		if !slices.Contains(mine, n) && selection.wanted(n) {
 			b, _ := fs.ReadFile(builtin, n+"/SKILL.md")
 			out = append(out, Skill{Name: n, Description: description(string(b)), Source: "builtin"})

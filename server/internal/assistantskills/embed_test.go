@@ -183,6 +183,95 @@ func TestSettingsSkillRouting(t *testing.T) {
 	}
 }
 
+func TestSettingsSkillSyncFollowsSelection(t *testing.T) {
+	t.Setenv("PERSONA_PLUGIN_SKILLS_DIR", t.TempDir())
+	cwd, user := t.TempDir(), t.TempDir()
+	skill(t, user, "notes", "My notes")
+	claude := filepath.Join(cwd, ".claude", "skills")
+	codex := filepath.Join(cwd, ".agents", "skills")
+	selection := Selection{WorkGuide: true}
+	var legacyList string
+	var legacyStamps []string
+	for _, enabled := range []bool{false, true, false} {
+		selection.SettingsV2 = enabled
+		var stamps []string
+		for _, dir := range []string{claude, codex} {
+			if err := Sync(dir, user, selection, t.Logf); err != nil {
+				t.Fatal(err)
+			}
+			stamps = append(stamps, readString(t, filepath.Join(dir, builtinStamp)))
+			at := filepath.Join(dir, settingsSkillName)
+			if !enabled {
+				if _, err := os.Lstat(at); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("disabled guide remains at %s: %v", at, err)
+				}
+				continue
+			}
+			if err := fs.WalkDir(builtin, settingsSkillName, func(path string, entry fs.DirEntry, err error) error {
+				if err != nil || entry.IsDir() {
+					return err
+				}
+				want, err := fs.ReadFile(builtin, path)
+				if err != nil {
+					return err
+				}
+				if got := readString(t, filepath.Join(dir, filepath.FromSlash(path))); got != string(want) {
+					t.Errorf("the installed %s differs from its embedded file", path)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		listed := List(user, selection)
+		if got := slices.ContainsFunc(listed, func(s Skill) bool { return s.Name == settingsSkillName && s.Source == "builtin" }); got != enabled {
+			t.Fatalf("settings_v2=%t, List contains guide: %t", enabled, got)
+		}
+		entries, err := LocalCatalog([]Root{{Path: claude, Source: "project"}, {Path: codex, Source: "project"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		entries = slices.DeleteFunc(entries, func(e Entry) bool { return e.Name != settingsSkillName })
+		if enabled && len(entries) != 1 || !enabled && len(entries) != 0 {
+			t.Fatalf("settings_v2=%t, native catalog entries: %+v", enabled, entries)
+		}
+		if !enabled {
+			encoded, err := json.Marshal(listed)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if legacyStamps == nil {
+				legacyList, legacyStamps = string(encoded), stamps
+			} else if string(encoded) != legacyList || !slices.Equal(stamps, legacyStamps) {
+				t.Fatal("turning off Settings v2 changed the legacy skill list or installation stamps")
+			}
+		}
+	}
+}
+
+func TestSettingsSkillSyncKeepsLocalReplacement(t *testing.T) {
+	t.Setenv("PERSONA_PLUGIN_SKILLS_DIR", t.TempDir())
+	dir, user := t.TempDir(), t.TempDir()
+	if err := Sync(dir, user, Selection{SettingsV2: true}, t.Logf); err != nil {
+		t.Fatal(err)
+	}
+	at := filepath.Join(dir, settingsSkillName)
+	if err := os.RemoveAll(at); err != nil {
+		t.Fatal(err)
+	}
+	skill(t, dir, settingsSkillName, "My own settings guide")
+	path := filepath.Join(at, "SKILL.md")
+	want := readString(t, path)
+	for _, enabled := range []bool{false, true} {
+		if err := Sync(dir, user, Selection{SettingsV2: enabled}, t.Logf); err != nil {
+			t.Fatal(err)
+		}
+		if got := readString(t, path); got != want {
+			t.Fatalf("settings_v2=%t replaced the local skill", enabled)
+		}
+	}
+}
+
 func TestListAndDescriptions(t *testing.T) {
 	t.Setenv("PERSONA_PLUGIN_SKILLS_DIR", t.TempDir()) // not this machine's plugins' skills
 	user := t.TempDir()
