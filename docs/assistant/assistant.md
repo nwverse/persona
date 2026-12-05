@@ -511,8 +511,11 @@ starting a second copy of the same built-in handler. Old or unknown hubs keep th
 2.1.322 resume verified that a transcript containing `mcp__jarvis__*` tool calls can continue with only `persona` offered;
 existing transcript readers, hooks and read-only-worker supervision continue recognizing both names. The generated
 assistant instructions map old names in stored routines to `mcp__persona__*`. Only `persona_settings` is advertised;
-the legacy `jarvis_settings` call is still normalized and runs. The shared `mcp.json` for ordinary Agent launches and
-automatic resumes remains dual-namespace.
+the legacy `jarvis_settings` call is still normalized and runs. The shared `mcp.json` for ordinary Claude Code Agent
+launches and herdr resumes uses the same negotiation: each Agent start rewrites it from the node's current
+`persona_contracts_v1` snapshot and its `--allowedTools` uses the identical selection, so a capable hub registers one
+`persona` namespace while an old or unknown hub keeps the dual `persona` + `jarvis` file and allow list; node startup
+and the standalone doctor still default to the dual file before a snapshot exists.
 See [rolling-upgrade-compatibility.md](../protocol/rolling-upgrade-compatibility.md) ("MCP namespace / tools") for the
 negotiation boundary. Extension permissions, guest tool restrictions and tool-specific confirmation gates remain in force.
 
@@ -3414,8 +3417,12 @@ waits at most 300 ms (`historyStoreWait`) for its page to be stored; a slower st
 from the node, one by one) finishes after the answer, one store per conversation at a time, and a page arriving while
 one runs is left to the sweep (#19306: an 80 MB transcript's newest page used to wait 10–30 s for its own store, past
 the hub's 30 s deadline).
-Identical page requests in flight share one source read (`historySharedRead`), bounded and detached from the reader
-that started it; each reader still stops at its own deadline. A page or checkpoint equal to the stored one is not
+Identical page requests in flight share one source read and one decode (`historySharedRead`,
+`server/internal/assistant/histguard`), bounded and detached from the reader that started it; each reader gets its own
+copy of the items and still stops at its own deadline, and one conversation has at most two distinct source page reads
+in flight. When durable reads run out of their bound three times within a minute, the background page stores and the
+history sweep wait 30 s, doubling up to 5 minutes while the timeouts go on (#23433): they would add writes to a database
+already too slow for its readers. A page or checkpoint equal to the stored one is not
 written again. A page read whose client went away is logged by the hub as 499, not as its own 502.
 
 Each stored item has a 64 KiB serialized JSON limit enforced in the application and database. Raw JSON bytes retain

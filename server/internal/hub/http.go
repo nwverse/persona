@@ -248,7 +248,13 @@ func (h *Hub) auth(next http.Handler) http.Handler {
 				failures = failed.fail(authSourceKey(r), time.Now(), h.cfg.Security)
 			}
 			if ext && sure { // nobody's: a manager's relay holds its extensions' requests till its next bus connection
-				authRefused(w, r, extwire.RefusedToken)
+				if h.proofNamesAnAwayManager(r.Context(), proof) {
+					// Still enrolled but unreachable: the relay may turn the 401 into a retryable 503. Revocation
+					// removes the roster identity first, so its token refusal stays terminal.
+					authRefused(w, r, extwire.RefusedManagerOffline)
+				} else {
+					authRefused(w, r, extwire.RefusedToken)
+				}
 			}
 			h.securityError(w, r, http.StatusUnauthorized, "", failures)
 			return
@@ -811,11 +817,35 @@ func (h *Hub) sessionItemFull(w http.ResponseWriter, r *http.Request, m *Machine
 	writeItemsJSON(w, full)
 }
 
-// sessionImage serves one item's image as raw bytes. An item's image never changes, so the app may cache it forever.
+// sessionImage serves an item's original or its explicitly requested preview as raw bytes.
 func (h *Hub) sessionImage(w http.ResponseWriter, r *http.Request, m *Machine) {
 	defer h.enterForegroundRead(m)()
+	query := r.URL.Query()
+	params := map[string]any{"session_id": r.PathValue("sid"), "item_id": r.PathValue("iid")}
+	var preview int
+	if query.Has("preview") {
+		preview = atoi(query.Get("preview"))
+		if preview <= 0 || preview > proto.ThumbMax {
+			writeErr(w, http.StatusBadRequest, errors.New("invalid image preview size"))
+			return
+		}
+		params["preview"] = preview
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
 	var img proto.Image
-	if !readSessionItem(w, r, m, "session.image", false, &img) {
+	if err := m.call(ctx, "session.image", params, &img); err != nil {
+		callErr(w, r, err)
+		return
+	}
+	if preview != 0 && (img.Preview != preview || img.Version == "") {
+		// An older peer ignored the preview request. Keep the original on its own URL.
+		query.Del("preview")
+		query.Del("v")
+		w.Header().Set("Cache-Control", "private, no-store")
+		u := *r.URL
+		u.RawQuery = query.Encode()
+		http.Redirect(w, r, u.RequestURI(), http.StatusFound)
 		return
 	}
 	data, err := base64.StdEncoding.DecodeString(img.Data)
@@ -823,10 +853,33 @@ func (h *Hub) sessionImage(w http.ResponseWriter, r *http.Request, m *Machine) {
 		writeErr(w, http.StatusBadGateway, err)
 		return
 	}
-	if img.Mime != "" {
-		w.Header().Set("Content-Type", img.Mime)
+	mime := img.Mime
+	cache := "private, max-age=31536000, immutable"
+	var tag string
+	if preview != 0 {
+		var ok bool
+		if mime, ok = safeThumbMime(img.Mime); !ok {
+			writeErr(w, http.StatusBadGateway, errors.New("invalid image preview"))
+			return
+		}
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Content-Security-Policy", "sandbox")
+		tag = fmt.Sprintf("%q", fmt.Sprintf("preview-%d-%s", preview, img.Version))
+		if query.Get("v") != img.Version {
+			cache = "private, no-cache"
+		}
+	} else {
+		tag = fmt.Sprintf(`"original-%s"`, img.ContentVersion())
 	}
-	w.Header().Set("Cache-Control", "private, max-age=31536000, immutable")
+	w.Header().Set("Cache-Control", cache)
+	w.Header().Set("ETag", tag)
+	if tagMatches(r.Header.Values("If-None-Match"), tag) {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+	if mime != "" {
+		w.Header().Set("Content-Type", mime)
+	}
 	_, _ = w.Write(data)
 }
 
@@ -1695,6 +1748,7 @@ type client struct {
 	desktop bool
 	// device, role and kind: whose credential opened the connection (devicetokens.go); device is empty for the pairing token.
 	device, role, kind string
+	devicePrefs        devicePrefSocket
 	scopes             []string
 	expiresAt          time.Time
 	uiConnection       string // hub-owned identity for targeted extension page transport
@@ -2279,6 +2333,7 @@ func (h *Hub) serveWS(w http.ResponseWriter, r *http.Request) {
 		delta:    who.Role != roleScoped && who.Role != roleReadOnly && wantsFeature(r, featureSessionsDelta),
 		listMode: who.Role != roleScoped && wantsFeature(r, featureSessionsList), have: map[string]map[string][]byte{},
 		urlFeatures: urlFeatures(r), acceptLang: i18n.FromRequest(r), meta: clientMeta{updates: make(chan heartbeatConfig, 1), done: ctx.Done()}}
+	c.devicePrefs.target.Name = clip(who.Name, 80)
 	appCtx := ctx
 	if c.role == roleReadOnly {
 		// A 4001 handshake owns the transport until its close frame goes out.
@@ -2486,6 +2541,10 @@ func (h *Hub) onClientMessage(ctx context.Context, c *client, data []byte) {
 	c.activeAt = time.Now()
 	h.mu.Unlock()
 	switch msg.Type {
+	case string(devicewire.DevicePrefFrameDevicePrefReady):
+		c.readyDevicePrefs(data)
+	case string(devicewire.DevicePrefFrameDevicePrefReceipt):
+		c.receiveDevicePref(data)
 	case "extension_ui_stream":
 		h.forwardUIStream(ctx, c, data)
 	case "client_hello":
