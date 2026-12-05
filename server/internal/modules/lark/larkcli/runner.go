@@ -2109,14 +2109,17 @@ func classifyFailure(result commandResult) (failure *Error) {
 			stalePageTokenText = stalePageTokenText || stalePageTokenMessage(strings.ToLower(string(raw)))
 			continue
 		}
-		// Validation messages can quote the reply body; do not classify those words.
+		// A numeric stale-cursor code remains authoritative even when the CLI labels the failure validation;
+		// other validation text is skipped because it can quote the reply body.
+		if parseErrorCode(env.Code) == stalePageTokenCode || parseErrorCode(env.Error.Code) == stalePageTokenCode {
+			return &Error{Kind: KindStalePageToken}
+		}
+		// Validation messages can quote the reply body; do not classify their other words. The numeric stale-cursor
+		// code above remains authoritative, so a mislabeled 1020 still clears the saved search token.
 		if env.Error.Type == "validation" {
 			continue
 		}
 		words := strings.ToLower(env.Msg + " " + env.Error.Message + " " + env.Error.Subtype)
-		if parseErrorCode(env.Code) == stalePageTokenCode || parseErrorCode(env.Error.Code) == stalePageTokenCode {
-			return &Error{Kind: KindStalePageToken}
-		}
 		if strings.Trim(string(env.Code), `"`) == "230002" || strings.Trim(string(env.Error.Code), `"`) == "230002" ||
 			strings.Contains(words, "bot not in the chat") || strings.Contains(words, "bot is not in the group") ||
 			strings.Contains(words, "bot_not_in_chat") {
