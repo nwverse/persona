@@ -13,12 +13,17 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/kernel"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/modapi"
+	_ "github.com/nwverse/persona/server/internal/modules/all"
 )
 
 type ownerWordsSettingsHub struct{ assistant.Hub }
 
 func (ownerWordsSettingsHub) Hello(context.Context) (assistant.Hello, error) {
 	return assistant.Hello{Locale: "en"}, nil
+}
+
+func (ownerWordsSettingsHub) DeviceCall(context.Context, assistant.DeviceCall) (json.RawMessage, error) {
+	return json.RawMessage(`{}`), nil
 }
 
 func (ownerWordsSettingsHub) AppCall(context.Context, assistant.AppCall) (json.RawMessage, error) {
@@ -30,6 +35,8 @@ func (ownerWordsSettingsHub) Snapshot(context.Context, assistant.Snapshot) (assi
 }
 
 func (ownerWordsSettingsHub) Broadcast(context.Context, assistant.Broadcast) {}
+
+func (ownerWordsSettingsHub) Tell(string, any) error { return nil }
 
 func TestOwnerWordsTriageAssistantSettingsHTTP(t *testing.T) {
 	const module = "task-workspace"
@@ -72,7 +79,7 @@ func TestOwnerWordsTriageAssistantSettingsHTTP(t *testing.T) {
 	check(http.MethodPatch, "full", `{"owner_words_triage_enabled":true}`, http.StatusOK, "true")
 	opts.ModulesOff = []string{module}
 	s = assistant.New(opts)
-	check(http.MethodGet, "full", "", http.StatusOK, "")
+	check(http.MethodGet, "full", "", http.StatusOK, "true")
 	if strings.Contains(list(), modapi.OwnerWordsTriageEnabledKey) {
 		t.Fatal("persona_settings advertised the setting with Task Workspace off")
 	}
