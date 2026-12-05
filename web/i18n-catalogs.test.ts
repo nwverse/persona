@@ -1,4 +1,4 @@
-// The build and Vitest inline each catalog as one module (i18n-catalogs.ts); the dev server imports each namespace
+// The build inlines each catalog as one module and Vitest reads the same JSON from a file (i18n-catalogs.ts); the dev server imports each namespace
 // file. These tests pin that the inlined catalog holds exactly the strings the import form builds, so the page and
 // the tests see the same keys whichever form loaded them, and that the client catalog's two parts make up the whole.
 import { readdirSync, readFileSync } from "node:fs";
@@ -137,11 +137,22 @@ describe("catalogModule", () => {
     expect(code).toMatch(/^export default JSON\.parse\(/);
   });
 
-  it("inlines under Vitest and watches every namespace file, the fallback languages' too", () => {
+  it("reads the inlined catalog from a file under Vitest", () => {
+    const code = catalogModule(meta, "admin", "file");
+    const inline = catalogModule(meta, "admin", true);
+    const file = /readFileSync\(("[^"]+"), "utf8"\)/.exec(code)?.[1];
+    expect(file).toBeDefined();
+    expect(code).toMatch(/^import \{ readFileSync \} from "node:fs";$/m);
+    // the same JSON and the same fallbacks as the inline form
+    expect(readFileSync(JSON.parse(file!) as string, "utf8")).toBe(JSON.parse(/^export default JSON\.parse\((".*")\);$/m.exec(inline)![1]));
+    expect(code.split("\n").at(-1)).toBe(inline.split("\n").at(-1));
+  });
+
+  it("uses the file form under Vitest and watches every namespace file, the fallback languages' too", () => {
     const watched: string[] = [];
     const load = i18nCatalogs.load as (this: { addWatchFile(file: string): void }, id: string) => string;
     const code = load.call({ addWatchFile: (file) => watched.push(file) }, `\0i18n-catalog:client:${meta}.js`);
-    expect(code).toBe(catalogModule(meta, "client", true));
+    expect(code).toBe(catalogModule(meta, "client", "file"));
     // en falls back only to zh-Hans: its files feed `fallbacks`
     const zh = fileURLToPath(new URL("./src/i18n/locales/zh-Hans/_meta.json", import.meta.url));
     expect(watched).toEqual([meta, ...catalogFiles(meta, "client"), ...catalogFiles(zh, "client")]);

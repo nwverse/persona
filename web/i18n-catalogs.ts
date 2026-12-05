@@ -14,8 +14,10 @@
 // zh-Hans, for a key the language lacks (docs/protocol/i18n.md), so each catalog module also exports `fallbacks`: the entries
 // of those two languages that t() could still reach from this one, computed here at build time. With complete
 // catalogs (src/i18n/catalog.test.ts) that is almost nothing, instead of two more full catalogs on the first load.
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import type { Plugin } from "vite";
 import { flatten } from "./src/i18n/locales/flatten";
 import { startupMatcher } from "./src/i18n/startup-keys";
@@ -144,9 +146,17 @@ export function catalogFallbacks(dir: string, kind: Kind): Record<string, Catalo
 // (each key's namespace prefix repeated, and per-module wrapping), and engines parse JSON faster than the same object
 // as code; under Vitest every test file loads the catalogs, and ~300 JSON modules per language through the module
 // runner were most of the suite's setup time.
-export function catalogModule(metaPath: string, kind: Kind, inline = false): string {
+//
+// The file form (Vitest) holds the same JSON in a file the module reads: every test file is a fresh worker that
+// fetches and runs the catalog modules again (src/i18n/test-setup.ts), and a module holding client-rest as one
+// ~0.8 MB string literal took about 70 ms of each file's ~100 ms setup, where reading and parsing the file takes a few.
+export function catalogModule(metaPath: string, kind: Kind, inline: boolean | "file" = false): string {
   const dir = dirname(metaPath);
   const fallbacks = `export const fallbacks = ${JSON.stringify(catalogFallbacks(dir, kind))};`;
+  if (inline === "file") {
+    const file = catalogJSONFile(JSON.stringify(readCatalog(dir, kind)));
+    return [`import { readFileSync } from "node:fs";`, `export default JSON.parse(readFileSync(${JSON.stringify(file)}, "utf8"));`, fallbacks].join("\n");
+  }
   if (inline) {
     return [`export default JSON.parse(${JSON.stringify(JSON.stringify(readCatalog(dir, kind)))});`, fallbacks].join("\n");
   }
@@ -172,6 +182,23 @@ export function catalogModule(metaPath: string, kind: Kind, inline = false): str
   ].join("\n");
 }
 
+/**
+ * The file form's JSON, written once under web/node_modules/.cache and named by its content: concurrent runs write
+ * the same bytes, and an edit (Vitest's watch mode) gets a file of its own instead of changing one a worker may be
+ * reading.
+ */
+export function catalogJSONFile(json: string): string {
+  const dir = fileURLToPath(new URL("./node_modules/.cache/persona-i18n-catalogs/", import.meta.url));
+  const file = join(dir, `${createHash("sha256").update(json).digest("hex").slice(0, 24)}.json`);
+  if (!existsSync(file)) {
+    mkdirSync(dir, { recursive: true });
+    const partial = `${file}.${process.pid}.partial`;
+    writeFileSync(partial, json);
+    renameSync(partial, file);
+  }
+  return file;
+}
+
 /** Whether Vite is building (not serving): set by configResolved. */
 let building = false;
 
@@ -194,7 +221,7 @@ export const i18nCatalogs: Plugin = {
     const [, kind, path] = match;
     this.addWatchFile(path);
     if (kind.startsWith("client-")) this.addWatchFile(startupNamespacesFile(path));
-    const inline = building || Boolean(process.env.VITEST);
+    const inline = building || (process.env.VITEST ? "file" : false);
     // Inlined JSON is no longer an import, so watch each file for Vitest's (and vite build --watch's) watch mode to
     // rerun on an edit.
     if (inline) for (const file of catalogFiles(path, kind as Kind)) this.addWatchFile(file);
