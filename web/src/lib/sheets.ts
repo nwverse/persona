@@ -2,6 +2,7 @@
 // parsing into sheets of display text, column letters and widths, and what a selection copies. No DOM: the worker
 // (sheets.worker.ts) runs the parsing, SheetView.tsx draws; tested in sheets.test.ts.
 import type { WorkBook } from "xlsx";
+import { DOCUMENT_TEXT_CHARS, DocumentPreviewLimit, WORKBOOK_ROWS, WORKBOOK_SHEETS } from "./document-preview-limits";
 
 /** A merged block of cells, inclusive on both ends (0-based). */
 export interface Merge {
@@ -26,7 +27,7 @@ export interface Sheet {
 /** Rows kept per sheet: beyond this the viewer says it shows only the start. */
 export const MAX_ROWS = 500_000;
 /** Cells kept per workbook, across sheets (a wide sheet hits this before MAX_ROWS). */
-export const MAX_CELLS = 20_000_000;
+export const MAX_CELLS = 250_000;
 
 /** Which separator a delimited text file uses: TSV by name, else the commonest of , ; tab on the first lines. */
 export function separatorOf(name: string, text: string): string {
@@ -128,19 +129,22 @@ export function delimitedSheet(name: string, text: string): Sheet {
 
 /** A parsed workbook's sheets as display text (each cell's formatted value, as the spreadsheet app shows it). */
 export function workbookSheets(XLSX: typeof import("xlsx"), wb: WorkBook): Sheet[] {
+  if (wb.SheetNames.length > WORKBOOK_SHEETS) throw new DocumentPreviewLimit();
   const out: Sheet[] = [];
   let cells = 0;
+  let chars = 0;
   for (const name of wb.SheetNames) {
     const ws = wb.Sheets[name];
     if (!ws) continue;
     const ref = ws["!ref"];
     if (!ref) {
-      out.push({ name, rows: [], cols: 0, merges: [], widths: [], cut: false });
+      out.push({ name, rows: [], cols: 0, merges: [], widths: [], cut: Boolean(ws["!fullref"]) });
       continue;
     }
     const range = XLSX.utils.decode_range(ref);
     const cols = range.e.c + 1;
-    const budget = Math.max(0, Math.min(MAX_ROWS, Math.floor((MAX_CELLS - cells) / Math.max(1, cols))));
+    if (cols > 1024) throw new DocumentPreviewLimit();
+    const budget = Math.max(0, Math.min(WORKBOOK_ROWS, Math.floor((MAX_CELLS - cells) / Math.max(1, cols))));
     const all = range.e.r + 1;
     const keep = Math.min(all, budget);
     const rows: string[][] = [];
@@ -151,6 +155,8 @@ export function workbookSheets(XLSX: typeof import("xlsx"), wb: WorkBook): Sheet
       for (let c = 0; c < cols; c++) {
         const cell = dense ? dense[r]?.[c] : (ws[XLSX.utils.encode_cell({ r, c })] as { w?: string; v?: unknown } | undefined);
         const text = cell ? (cell.w ?? (cell.v == null ? "" : String(cell.v))) : "";
+        chars += text.length;
+        if (chars > DOCUMENT_TEXT_CHARS) throw new DocumentPreviewLimit();
         line.push(text);
         if (text !== "") last = c;
       }
@@ -158,9 +164,11 @@ export function workbookSheets(XLSX: typeof import("xlsx"), wb: WorkBook): Sheet
       rows.push(line);
     }
     cells += keep * cols;
-    const merges = (ws["!merges"] ?? []).map((m) => ({ r0: m.s.r, c0: m.s.c, r1: m.e.r, c1: m.e.c })).filter((m) => m.r0 < keep);
-    const widths = (ws["!cols"] ?? []).map((c) => (c?.wpx ? c.wpx : c?.wch ? Math.round(c.wch * 7 + 10) : undefined));
-    out.push({ name, rows, cols, merges, widths, cut: keep < all });
+    if ((ws["!merges"]?.length ?? 0) > 2048) throw new DocumentPreviewLimit();
+    const merges = (ws["!merges"] ?? []).filter(m => m.s.r < keep && m.s.c < cols)
+      .map(m => ({ r0: m.s.r, c0: m.s.c, r1: Math.min(m.e.r, keep - 1), c1: Math.min(m.e.c, cols - 1) }));
+    const widths = (ws["!cols"] ?? []).slice(0, cols).map((c) => (c?.wpx ? c.wpx : c?.wch ? Math.round(c.wch * 7 + 10) : undefined));
+    out.push({ name, rows, cols, merges, widths, cut: keep < all || Boolean(ws["!fullref"] && ws["!fullref"] !== ref) });
   }
   return out;
 }

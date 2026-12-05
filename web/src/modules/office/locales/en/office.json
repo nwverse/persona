@@ -1,4 +1,5 @@
 {
+  "preview_limit": "This document is too large or complex to preview in the browser.",
   "opening": "Opening",
   "reading_preview": "Reading the file's built-in preview",
   "opening_size": "Opening · {size}",
