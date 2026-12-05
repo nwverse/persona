@@ -19,6 +19,7 @@ import (
 
 const startAnswerSessionID = "sess-new"
 
+// startAnswerHub is a fake hub that waits for release to close before handing received snapshots to the test and replying to manager.snapshot.
 type startAnswerHub struct {
 	release         <-chan struct{}
 	testDone        <-chan struct{}
@@ -65,6 +66,8 @@ func (h *startAnswerHub) Snapshot(_ context.Context, snapshot assistant.Snapshot
 	return assistant.SnapshotResult{}, nil
 }
 
+// This regression test for #23537 verifies that a new conversation responds without waiting for the hub to acknowledge its snapshot.
+// The snapshot is still sent with the session's origin.
 func TestNewConversationAnswersBeforeTheHubAcknowledgesTheSnapshot(t *testing.T) {
 	const timeout = 5 * time.Second
 	release := make(chan struct{})
