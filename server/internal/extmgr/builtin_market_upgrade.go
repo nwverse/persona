@@ -72,6 +72,20 @@ func builtinHandoffShape(id string, m *extension.Manifest) bool {
 	return true
 }
 
+// imessageTriageRulesExempt is the Registry.TriageRulesExempt policy for the Messages hand-off (#16271): only the
+// imessage-shaped package that arrived from the market verified against the pinned official signing key may skip
+// the generic triage_rules gate, because its inbox is admitted through the compiled-in Messages connector's own
+// path. The manifest id and hand-off shape identify the slot but never prove the source: a dev directory, a browser
+// upload, a remote plugin or a private-market package carrying the same id and shape is an ordinary inbox extension
+// and must declare triage_rules like every other. Occupied/dormant slot identity is enforced separately by the
+// hand-off and dormant-adoption checks (ErrIdentity), which this gate does not bypass.
+func imessageTriageRulesExempt(m *extension.Manifest, source extension.Source, verifiedOfficial bool) bool {
+	if m == nil || m.ID != imessagewire.ID || !builtinHandoffShape(imessagewire.ID, m) {
+		return false
+	}
+	return source.Kind == "market" && verifiedOfficial
+}
+
 // imessageStaysBuiltin says whether the built-in Messages extension is still reading manager.json's imessage.machine
 // with no Mac in its own configuration, so the official package could not carry that Mac over (#16271, T16271-8):
 // the upgrade is not offered and the built-in keeps serving. Once the row has a picked Mac (the normal migrated

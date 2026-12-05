@@ -599,14 +599,17 @@ func TestIMessageLocalUploadOverOrphanRefused(t *testing.T) {
 
 	mux := h.routes()
 	master := h.cfg.Token
+	// The upload declares triage_rules so it clears the generic admission gate (the source-aware exemption is only
+	// for the verified official market); it must then be refused by the dormant-slot identity guard at commit.
 	code, pv := call(t, mux, "POST", "/api/v1/plugins/-/preview", master,
-		`{"source": "dir:`+imessagePackageDir(t, "2.0.0")+`"}`)
-	if code == 200 && pv["preview_id"] != nil {
-		code, out := call(t, mux, "POST", "/api/v1/plugins/-/install", master,
-			fmt.Sprintf(`{"preview_id": %q, "permissions_digest": %q}`, pv["preview_id"], pv["permissions_digest"]))
-		if code == 200 || (!strings.Contains(fmt.Sprint(out), "identity") && !strings.Contains(fmt.Sprint(out), "身份")) {
-			t.Fatalf("the local upload was installed over the orphan: %d %+v", code, out)
-		}
+		`{"source": "dir:`+imessagePackageDirWithTriage(t, "2.0.0")+`"}`)
+	if code != 200 || pv["preview_id"] == nil {
+		t.Fatalf("the triage-compliant local upload should preview past admission: %d %+v", code, pv)
+	}
+	code, out := call(t, mux, "POST", "/api/v1/plugins/-/install", master,
+		fmt.Sprintf(`{"preview_id": %q, "permissions_digest": %q}`, pv["preview_id"], pv["permissions_digest"]))
+	if code == 200 || (!strings.Contains(fmt.Sprint(out), "identity") && !strings.Contains(fmt.Sprint(out), "身份")) {
+		t.Fatalf("the local upload was installed over the orphan: %d %+v", code, out)
 	}
 	after := storedIMessageRow(t, h)
 	if after.Source != before.Source || after.Version != before.Version || !sameValue(after.Config, before.Config) ||

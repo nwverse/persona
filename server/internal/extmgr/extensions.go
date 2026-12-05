@@ -599,11 +599,11 @@ func (h *Manager) attachExtensions(ctx context.Context) {
 	reg.SettingsCheck = ps.settingsCheck // settings_check (extension_settings_check.go)
 	// The official imessage package is the built-in Messages connector's hand-off successor with the same inbox
 	// admission (its Inbox items enter through the host's built-in path, not extension triage), and its manifest
-	// carries only the machines setting by the hand-off shape; exempt that shape from the generic triage_rules
-	// install gate. Every other package keeps the gate (the hook returns false).
-	reg.TriageRulesExempt = func(m *extension.Manifest) bool {
-		return m != nil && m.ID == imessagewire.ID && builtinHandoffShape(imessagewire.ID, m)
-	}
+	// carries only the machines setting by the hand-off shape; exempt that verified official-market package from the
+	// generic triage_rules install gate. The exemption is source- and slot-aware (imessageTriageRulesExempt): the
+	// id/shape alone is not proof of admission, so a dev directory, browser upload, remote plugin or private-market
+	// package with the same shape keeps the gate.
+	reg.TriageRulesExempt = imessageTriageRulesExempt
 	var own []string
 	for _, c := range h.connectors.All() {
 		if !slices.Contains(connector.MigratableConnectors, c.ID()) { // a plugin may take these over (connectors_migrate.go)
