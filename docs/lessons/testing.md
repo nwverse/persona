@@ -4,6 +4,10 @@
   A text reader can decode several lines at once and raise before handing the bad line to the parser. Decode UTF-8
   inside the numbered row loop so both failures identify the damaged line without an incomplete report.
 
+- Validate explicit transcript selections against physical lines before publishing a redacted fixture (#23367).
+  A range may extend past the end if it starts inside the source. A selection entirely past the end is an input error,
+  even when an earlier source produced rows. Existing lines still count when their records are skipped.
+
 - A manager route's response contract is also asserted by hub relay tests (#13234). When making a closed plan's
   dismiss response idempotent, update both the manager's route test and the hub's end-to-end plan lifecycle test;
   verify the returned state and persisted state, rather than only replacing the expected HTTP status.
@@ -130,6 +134,8 @@ Pitfalls, odd behavior, and the tradeoffs made at the time (originally in `CLAUD
 - To keep a fake hub answer out (a press past `cardAnswerWait`), block it on a channel the test closes, not a fixed sleep (2026-11-11, #4274). The assistant's `fakeHub` runs app answers under its lock, so a held answer blocks every other fake call: close the channel before the test touches the hub again, and register the close with `t.Cleanup` so a failed assertion cannot leave it blocked (`heldAnswer` in `server/internal/assistant/feishu_answer_ended_test.go`). Then wait for the last effect of the late path (its note), not for a fixed time.
 
 - `synctest.Wait` is not a general goroutine barrier (#1836): mutex contention and real socket I/O, including an `httptest` server's accept loop, do not count as durably blocked. A test waiting for quiescence can hang even though its target operation is waiting as intended. For these integration tests, use explicit entered/release/completed channels and bounded waits; reserve `synctest` for fixtures whose blocking operations it can track.
+
+- When a test reads a log before a timer fires, use a buffer that locks both writes and reads (`TestBusStatsFlushesPerMinute`, #23689). `synctest.Wait` orders completed work before the test resumes. Elapsed fake time does not order the test's read before a later timer write. [Go issue 74352](https://github.com/golang/go/issues/74352)
 
 - A channel created in a `synctest` bubble belongs to that bubble: closing it, sending on it or waiting on it from
   another bubble is a runtime fatal that stops the whole test binary (#18498, #18525). Process-wide state a test reaches
@@ -503,6 +509,7 @@ The `scripts/ci/` lanes are written for the hosted runners; on a Mac developer m
 - `server/internal/extension/denohost` needs `bun` on PATH at the version `.github/workflows/server-test.yml` pins (1.4.2); without it `TestTrustedAdapterMatchesOfficialSDK` fails with "Bun is required", and with another version the committed `adapter.mjs` looks stale. A pinned copy outside the global environment works: `npm install --prefix <dir> bun@1.4.2`.
 - `scripts/ci/scripts.sh` expects Python 3.11 or later with `scripts/ci/requirements.txt` (PyYAML, Pillow) and `actionlint` (CI: `go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12`). Xcode's `/usr/bin/python3` (3.9, no PyYAML) fails about twenty suites for reasons unrelated to the change; use a venv first on PATH.
 - `scripts/ci/apple.sh` refuses anything but Xcode 26.0.x (`DEVELOPER_DIR` defaults to `/Applications/Xcode_26.0.1.app`) and creates its own stock 26.0 simulator. On a Mac with only a newer Xcode, run a copy kept outside the repository that changes only those two things (drops the version check, picks the simulator runtime matching the selected Xcode's SDK) and sources the worktree's `common.sh`; every other step runs as written. Say in the PR which Xcode ran it.
+- The wire-types ratchet (`scripts/ci/wire_types_ratchet.py`) used to spawn `go test -count=1 -run ^TestEmit$ ./internal/archguard/wirecount/` from inside the Python comparison. Every local `merge-pr.sh` run (`merge_wire_types.py` counts the merge result and the base), every direct ratchet or `--update` run and every Python suite run on a Mac with Go on `PATH` therefore compiled the counter and rewrote the shared `go-build` cache (a cold rebuild is about 100 MiB for this package; after a cache cleanup the regeneration was visible several times a day). The Go counter already emitted its JSON document to `WIRE_COUNTS_OUT`; #23480 added the matching Python backend: `--counts-file` or `WIRE_COUNTS_FILE` reads that document and runs the identical comparison with no Go process. The Go backend stays the default for `guards.sh`, the scripts lane and the merge gate, so CI strictness is unchanged; a machine that must not compile Go produces the artifact on a Go-capable gate runner and points the ratchet at it. The Go-backed `CounterTests`/`MergeGateTests` still enable themselves when `go` is on `PATH`; on a Mac, check the no-Go path with `scripts/test/test_wire_ratchet_backend.py` and the `RatchetTests` under a `PATH` that has no Go.
 
 ## Test database setup (2026-11-10, #2786)
 
@@ -873,6 +880,15 @@ first, and the old copy's state goes its own way.
   The app's terminate and relaunch are good anchors.
 - Body-count tests (`RenderBudgetTests`) wait for the page to settle before measurement (2026-11-03, #475). Launch still loads/layouts history, and the first measured `rev` push
   gets blamed for those bubbles, looking like "unchanged-screen push redraws 6 bubbles"; order changes or a second measurement remove it. Now wait for unchanged counts for 1 second (`settled()`).
+- **A UI test nobody can run keeps checking what used to be true** (2026-12-05, #22907). Three `MultiHubTests` cases waited for
+  `navigationBars["hub"]` for weeks after Settings › Hub Connection was renamed (and translated in zh-Hans), so they stopped at their
+  first line. Behind it were three more stale premises: the documented mocks' hub names had been translated (Home, Work) while the tests
+  still looked for the old Chinese ones, the second group's Disconnect row had moved below the screen, and the agent the relaunch looked
+  for had moved to another assistant in the mock. Every check that something was absent passed whatever the app did. Find a page by an
+  identifier on its list (`hubs.page`, like `connectors-list`), not by its title, and prove each changed check with a run that must fail:
+  a deliberately broken build, a mock that cannot merge the hubs, a step left out. Those runs also showed that a relaunch with
+  `-pairURL` pairs afresh, so it cannot show what a disconnect left (a cold launch without it does), and that `HubNoticeUITests`' check
+  that OK does not open the hub page did work: it failed on a broken build, since that page's title still is `hub`.
 
 ## Disconnection does not mean refusal logging finished (2026-11-05, #2243)
 
@@ -1524,3 +1540,15 @@ parts are still listed under it: the icon's image, and the `Text` as a static te
 that label finds two elements for one line, so a count of the matches said the words twice where the page draws them
 once (`FirstMessageFailedTests`, which checks that Persona's page says why once). To count the places a text is drawn,
 count the matches that have no match inside them (`places(saying:)`); to find one, any match does.
+
+## Making the web suite faster without changing what it runs (2026-12-05, #23131)
+
+Every Vitest file runs in a fresh worker process, so anything a worker does once is done ~2,300 times. Three traps came
+up while cutting that. Setting `NODE_COMPILE_CACHE` for the workers alone does nothing: Node writes the cache at a normal
+exit and Vitest stops each fork with `SIGTERM`, so the cache never received jsdom's files; `web/src/test-compile-cache.ts`
+writes it from an `afterAll`. `pool: "threads"` looked 6% faster in one run but failed 35 tests in 10 files: a test that
+sets `process.env.TZ` does not change the time zone inside a worker thread, so forks stay. And a module that holds a big
+string literal is not cheap because `JSON.parse` is fast: the 0.8 MB `client-rest` catalog cost about 70 ms per file to
+fetch from the Vitest process and compile before parsing, so the tests' catalogs are read from a file (#23152). To find
+such costs, time each step of the setup inside a worker and compare base, change, change, base on the same machine; the
+summary's `setup` / `environment` / `import` sums show where the time went.

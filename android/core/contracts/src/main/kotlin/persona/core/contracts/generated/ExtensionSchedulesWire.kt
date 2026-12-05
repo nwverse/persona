@@ -133,10 +133,11 @@ object ExtensionScheduleStateSerializer : KSerializer<ExtensionScheduleState> {
 /**
  * The newest occurrence's outcome: `ok` the program finished without error; `failed` the program returned a typed RPC
  * error with a kept `error_code`; `interrupted` the run lost its lease, timed out or was replaced (a durable job may
- * retry the same run id); `skipped` the occurrence was not run, with a `skip_reason`; `running` an open occurrence
- * has a live lease (the view shows its `attempt`). Closed: a client decodes a newer value as unknown and uses the
- * localized `status_text`. A value this app does not know decodes to Unknown with the raw value, and encodes back as
- * it came.
+ * retry the same run id); a lease-loss crash is written as a closed record carrying `started` but omitting `finished`
+ * and `duration_ms`, since the real end is unknown; `skipped` the occurrence was not run, with a `skip_reason`;
+ * `running` an open occurrence has a live lease (the view shows its `attempt`). Closed: a client decodes a newer
+ * value as unknown and uses the localized `status_text`. A value this app does not know decodes to Unknown with the
+ * raw value, and encodes back as it came.
  */
 @Serializable(with = ExtensionScheduleRunStatusSerializer::class)
 sealed interface ExtensionScheduleRunStatus {
@@ -245,7 +246,10 @@ data class ExtensionScheduleRule(
 /**
  * One occurrence of a scheduled job: the open run with a live lease, or the newest closed record from the job's
  * history (at most 20, newest first). The stored record carries no localized words; the owner view fills
- * `status_text` in the request language.
+ * `status_text` in the request language. A closed `interrupted` record for a run whose lease expired (a crash) keeps
+ * its stamped `started` and `start_delay_ms` but omits `finished` and `duration_ms`: the process died without a
+ * finish, so the real end instant and execution duration are unknowable and the discovery clock is not the run's
+ * finish.
  */
 @Serializable
 data class ExtensionScheduleRun(
@@ -259,11 +263,17 @@ data class ExtensionScheduleRun(
      */
     val due: String = "",
     /**
-     * When the manager stamped the run as started; absent for an occurrence that was skipped before dispatch.
+     * When the manager stamped the run as started. It is present for every attempt that reached dispatch, including a
+     * closed `interrupted` crash record whose lease expired: the stamped start is the only known instant of that
+     * attempt. It is absent for an occurrence skipped before dispatch (`skipped` with `missed` or `unavailable`).
      */
     val started: String? = null,
     /**
-     * When the run closed (ok, failed, interrupted or skipped record written); absent while `status` is `running`.
+     * When the run reached a known close with a known end instant (an `ok` or `failed` record, or an `interrupted`
+     * outcome classified from a returned error, timeout, drop or replacement). Absent while `status` is `running`. It
+     * is also absent on a closed `interrupted` crash record discovered after the lease expired: the run died with the
+     * process and no finish was written, so the real end instant is unknowable and the manager must not substitute
+     * the discovery clock.
      */
     val finished: String? = null,
     /**
@@ -297,9 +307,13 @@ data class ExtensionScheduleRun(
      */
     @SerialName("start_delay_ms") val startDelayMs: Long? = null,
     /**
-     * Execution duration in milliseconds: `finished - started`; absent while the run is still running or never
-     * started. An explicit 0 is a valid instant finish and stays on the wire (the Go field is a pointer so zero is
-     * not omitted).
+     * Execution duration in milliseconds: `finished - started`. Present only when both `started` and a known
+     * `finished` are present; an explicit 0 is a valid instant finish and stays on the wire (the Go field is a
+     * pointer so zero is not omitted). Absent while the run is still running, when it never started, or on a crash
+     * `interrupted` record whose finish is unknown, so the manager never sends the length of the whole outage. A
+     * known run is bounded by the lease and the schedule call timeout and stays within the generated integer widths;
+     * the Android model reads this field as a nullable 32-bit `Int`, which is why an unbounded fabricated outage
+     * duration must never be produced.
      */
     @SerialName("duration_ms") val durationMs: Int? = null,
 )
@@ -307,8 +321,9 @@ data class ExtensionScheduleRun(
 /**
  * One row of the owner-facing Automatic runs section on an extension's page (#13402, design section 8): the
  * translated title, the typed rule with its server-worded `rule_text`, the server-computed state, the next due time
- * while on, and the newest run. The section lists every manifest job, including switched-off ones; the per-job switch
- * is the existing contribution switch elsewhere on the page.
+ * while on with its server-worded `next_text` in the owner's zone and language, and the newest run. The section lists
+ * every manifest job, including switched-off ones; the per-job switch is the existing contribution switch elsewhere
+ * on the page.
  */
 @Serializable
 data class ExtensionScheduleView(
@@ -344,6 +359,17 @@ data class ExtensionScheduleView(
      * paused.
      */
     @SerialName("next_run") val nextRun: String? = null,
+    /**
+     * The next run as one owner-facing phrase written by the server in the request language and in the owner's time
+     * zone — the same zone the scheduler reads the cron rule in (the manager's configured owner zone, falling back to
+     * the machine zone), and the same language as `rule_text`. It carries a short unambiguous zone label (the UTC
+     * offset, for example `GMT+8` or `GMT-5`), so a reader on a device in another zone is never misled; for example
+     * `Next: Mon, Dec 7, 07:00 GMT+8`, worded the same way in Chinese and Japanese. Present exactly when `next_run`
+     * is present (state `on` with a due pointer); absent for `off`, `held` and paused rows and when the store has no
+     * row. Clients show this verbatim and never derive the owner's zone; `next_run` stays unchanged as the RFC 3339
+     * UTC instant for older clients and for the older-hub fallback.
+     */
+    @SerialName("next_text") val nextText: String? = null,
     /**
      * The newest run record, or absent when the job has never run (for example an interval job armed before its first
      * occurrence).

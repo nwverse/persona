@@ -9,7 +9,7 @@ const read = (path: string) => readFileSync(new URL(path, import.meta.url), "utf
 // The pages the search covers, by the files that draw their rows. Lists of things (connectors, channels, extensions,
 // assistants, purposes, profiles) are named by what is in them, not by fixed labels, and are left out.
 const PAGES = [
-  "../Settings.tsx",
+  "../SettingsLegacy.tsx",
   "./LookSettings.tsx",
   "./LanguageRow.tsx",
   "./AccountLanguageRow.tsx",
@@ -18,6 +18,7 @@ const PAGES = [
   "./TerminalModeSetting.tsx",
   "./SidebarPages.tsx",
   "./AssistantSettings.tsx",
+  "./InboxTwinSettings.tsx",
   "./AgentAutoNaming.tsx",
   "./TaskTrust.tsx",
   "./StandingAuthorizations.tsx",
@@ -142,13 +143,39 @@ describe("the settings search's index", () => {
     finds(t("settings-notifications.input"), "notifications", "notify-input");
     finds(t("settings-hubsettings.auto_update"), "hub", "hub-auto-update");
     finds(t("settings-hubsettings.channel"), "hub", "hub-channel");
+    finds(t("approval-impact.setting"), "general", "outward-confirmation");
+    for (const key of ["mirrors", "registry_mirror", "catalog_mirror"]) {
+      const result = searchSettings(t(`settings-hubsettings.${key}`)).groups;
+      expect(result).toContainEqual(expect.objectContaining({ tab: "integrations", sub: "-markets", anchor: "mirrors" }));
+      expect(result.some((group) => group.tab === "hub" && group.anchor === "mirrors")).toBe(false);
+    }
     finds(t("settings-knowledge.topics_switch"), "knowledge", "knowledge-topics-switch");
-    finds(t("settings-extensions.secrets_title"), "integrations", "extensions");
+    finds(t("settings-extensions.secrets_title"), "integrations", "integrations");
     finds(t("settings.revoke"), "devices", "devices");
     finds(t("lib-shortcuts.cmd_jump"), "shortcuts", "shortcut-jump");
     finds(t("settings.device_tokens"), "devices", "devices");
     finds("API Key", "models", "settings-providers");
     if (lang !== "ja") finds("token", "devices", "devices");
+  });
+
+  it.each(languages)("finds the assistant compaction chapter and its four groups in $lang", ({ t, searchSettings }) => {
+    for (const [key, anchor] of [
+      ["title", "main-compact-window"],
+      ["main_title", "main-compact-window"],
+      ["idle_title", "idle-auto-compact"],
+      ["agy_title", "agy-idle-auto-compact"],
+      ["release_title", "idle-release"],
+    ]) {
+      const label = t(`settings-autocompact.${key}`);
+      expect(searchSettings(label).groups, label).toContainEqual(expect.objectContaining({ tab: "persona", anchor }));
+    }
+  });
+
+  it.each(languages)("finds the AI twin by name and related words in $lang", ({ lang, t, searchSettings }) => {
+    const queries: Record<string, string> = { en: "draft replies", "zh-Hans": "分身总开关", ja: "AI ツイン" };
+    for (const label of [t("settings-inbox-twin.title"), t("settings-inbox-twin.chapter"), queries[lang]]) {
+      expect(searchSettings(label).groups).toContainEqual(expect.objectContaining({ tab: "persona", anchor: "inbox-twin" }));
+    }
   });
 
   it.each(languages)("finds registered feature switches and their group in General in $lang", ({ t, searchSettings, registerModule, resetModulesForTest }) => {
@@ -179,8 +206,8 @@ describe("the settings search's index", () => {
     expect(found("时区")).toContain("persona/runs-on/时区");
     // Revoke is named Revoke, not Connect a new device; the API key is found as a key and a secret
     expect(found("撤销")).toEqual(["devices/devices/撤销"]);
-    expect(found("密钥")).toEqual(expect.arrayContaining(["integrations/extensions/密钥", "models/settings-providers/新增供应商"]));
-    expect(found("token")).toEqual(expect.arrayContaining(["devices/devices/设备 token", "integrations/market/管理市场"]));
+    expect(found("密钥")).toEqual(expect.arrayContaining(["integrations/integrations/密钥", "models/settings-providers/新增供应商"]));
+    expect(found("token")).toEqual(expect.arrayContaining(["devices/devices/设备 token", "integrations//管理市场"]));
   });
 
   it("finds a label typed without its spaces, or with other case", () => {
@@ -233,7 +260,7 @@ describe("the settings search's index", () => {
       ]);
     }
     expect(searchSettings(t("settings-extensions.title"), true).groups).toContainEqual(expect.objectContaining({
-      tab: "integrations", anchor: "extensions", group: t("settings-integrations.group_extensions"),
+      tab: "integrations", anchor: "integrations", group: t("settings-integrations.group_extensions"),
     }));
   });
 
@@ -273,6 +300,14 @@ describe("the settings search's index", () => {
         expect.objectContaining({ tab: "persona", anchor }),
       ]);
     }
+  });
+
+  it.each(languages)("finds the follow-up behavior setting in $lang", ({ t, searchSettings }) => {
+    const groups = searchSettings(t("settings-assistantsettings.follow_up_behavior")).groups;
+    expect(groups).toContainEqual(expect.objectContaining({
+      tab: "persona",
+      anchor: "follow-up-behavior",
+    }));
   });
 
   it("lands every entry on something a page draws, and lists each once", { timeout: 20_000 }, () => {

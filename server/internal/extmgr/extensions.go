@@ -34,6 +34,7 @@ import (
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/imessagewire"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -149,12 +150,13 @@ var extensionIDPattern = lazyre.New(`^[a-z0-9][a-z0-9_-]{0,31}$`)
 
 // hubExtension is one plugin as the hub runs it now.
 type hubExtension struct {
-	recordUpdatedAt time.Time
-	settingsEpoch   *uint64
-	contributionsMu sync.Mutex
-	contributions   map[string][]extension.ExportedContribution
-	invalid         invalidations
-	modelChannel    modelChannelDebouncer
+	recordUpdatedAt  time.Time
+	settingsEpoch    *uint64
+	contributionsMu  sync.Mutex
+	contributions    map[string][]extension.ExportedContribution
+	invalid          invalidations
+	modelChannel     modelChannelDebouncer
+	webBundleActions checkLimiter
 
 	id     string
 	kind   string
@@ -690,6 +692,18 @@ func (h *Manager) startExtensions(ctx context.Context) {
 // changed is the registry's news: the plugin runs again as it is now; one just upgraded that fails to come up is
 // rolled back.
 func (ps *extensions) changed(c extension.Change) {
+	if ps.h != nil {
+		prune := c.Old != nil && c.Old.Full != nil && len(c.Old.Full.WebBundleItems()) != 0
+		if c.Kind == "enabled" && !prune {
+			next := ps.reg.Snapshot(c.ID)
+			prune = next != nil && next.Full != nil && len(next.Full.WebBundleItems()) != 0
+		}
+		ctx := ps.runtimeContext(nil)
+		if c.Old != nil && c.Old.Record.ID != c.ID {
+			ps.h.webBundleInstallationChanged(ctx, c.Old.Record.ID, prune)
+		}
+		ps.h.webBundleInstallationChanged(ctx, c.ID, prune)
+	}
 	memorySourcesChanged()                                               // the memory sources are read again at the next assembly (memory_sources.go)
 	go ps.refreshLeaseReadiness(ps.runtimeContext(context.Background())) // read the readiness again off the lease round's path
 	if ps.h != nil && ps.h.opts.TranscriptionChanged != nil {
@@ -837,6 +851,19 @@ func (ps *extensions) changed(c extension.Change) {
 			}
 		}()
 	}
+	if ps.h != nil {
+		// The scheduler reconciles the declared jobs with the registry after every change; the kick makes its loop
+		// wake at once instead of waiting for the 30 s tick (#13402).
+		ps.h.schedulesChanged()
+		// An uninstall (the id is gone from the registry) deletes the host bookkeeping rows; a rename moves the
+		// public id, so the old id's rows go with it. Pause-on-disable and drop-by-upgrade are reconcile's job.
+		if c.Kind == "removed" && ps.reg.Get(c.ID) == nil {
+			ps.h.deleteExtensionSchedules(ctx, c.ID)
+		}
+		if c.Old != nil && c.Old.Record.ID != c.ID {
+			ps.h.deleteExtensionSchedules(ctx, c.Old.Record.ID)
+		}
+	}
 }
 
 // watchUpgrade rolls an upgraded plugin back when it does not come up (only one that runs by itself or for a
@@ -968,6 +995,8 @@ func (ps *extensions) applyRuntime(ctx context.Context, id string, rollbackFrom 
 		return nil, nil
 	}
 	hp := &hubExtension{id: id, kind: p.Manifest.Kind(), stats: ps.stats.of(id), recordUpdatedAt: p.Record.UpdatedAt, settingsEpoch: &epoch}
+	hp.webBundleActions.most = 8
+	hp.webBundleActions.window = webBundleActionWindow
 	if p.Manifest.Exports != nil {
 		hp.contributions = ps.reg.ContributionsToContext(ctx, id)
 	}
@@ -1549,6 +1578,12 @@ func (ps *extensions) specOf(ctx context.Context, p *extension.Extension, hp *hu
 		}
 		if p.Record.Source == extension.SourceBuiltin {
 			extensionConnectors.Delete(c.ID)
+		} else if c.ID == imessagewire.ID && ps.h != nil && approvedIMessageProvider(p.Record, ps.h.marketSpec) {
+			// The approved official Messages package supplies the same id the built-in module used: its connector is
+			// admitted like the built-in's (its Inbox items enter directly, without extension triage), and
+			// addExtensionConnector atomically swaps the module Remote for this proc.Conn so the id has one connector
+			// at every step of the hand-off.
+			extensionConnectors.Delete(c.ID)
 		} else {
 			extensionConnectors.Store(c.ID, p.Record.Source)
 		}
@@ -1709,6 +1744,13 @@ func (h *Manager) addExtensionConnector(ctx context.Context, c *proc.Conn, off b
 	ch := h.connectorChange(c.ID())
 	ch.mu.Lock()
 	defer ch.mu.Unlock()
+	// The official package's connector takes the id from the built-in module Remote (#16271, T16271-5 follow-up).
+	// The Remote is retained until the package connector passes the hub-tool shadow check and registry validation,
+	// and the registry swaps the two atomically (Registry.Replace): readers never observe zero or two connectors of
+	// id imessage during the hand-off, and a registration that fails leaves the module Remote serving. This path holds
+	// connectorChange(imessage).mu and must not take imessageSettingsMu (the lock order is the other way:
+	// imessageSettingsMu first, then this lock).
+	swapIMessageRemote := c.ID() == imessagewire.ID && h.imessage() != nil
 	if off {
 		h.connectorsOff.Store(c.ID(), true)
 	}
@@ -1728,13 +1770,37 @@ func (h *Manager) addExtensionConnector(ctx context.Context, c *proc.Conn, off b
 	}
 	defer endRegistration()
 	h.yieldOwnConnector(c.ID())
-	if h.connectors.Get(c.ID()) == nil {
-		h.connectors.StartOff(c.ID()) // apply the saved preferences before it can run
+	// Every imessage registration enters the package derivation with the host-off marker and StartOff's the id so
+	// Registry.Replace/Add inherit off and the package's Run/Watch cannot start before the saved switches are
+	// derived. The single equation makes the pre-bridge window E=false itself (the bridge is still nil, readiness is
+	// an input), so no caller-supplied hold flag is needed and retry/commit paths share the same transition state.
+	// Every other id with no incumbent uses the same StartOff so its saved preferences apply before it can run.
+	if c.ID() == imessagewire.ID {
+		h.imessageMarkHostOffLocked()
+		h.connectors.StartOff(c.ID())
+	} else if h.connectors.Get(c.ID()) == nil {
+		h.connectors.StartOff(c.ID())
 	}
-	if err := h.addConnector(c); err != nil {
+	var addErr error
+	if swapIMessageRemote {
+		addErr = h.replaceConnector(c)
+	} else {
+		addErr = h.addConnector(c)
+	}
+	if addErr != nil {
+		if c.ID() == imessagewire.ID {
+			// The package registration was rejected after StartOff marked/cancelled the incumbent (the swap case):
+			// reconcile the retained incumbent from this registration's own settings read under the same connector
+			// lock. The regime classifier sees the module Remote (Builtin) plus the hostOff marker, so the
+			// reconciler restores exactly the stored generic switch G (or the unread fail-closed state) instead of
+			// leaving the id disabled by the package hold.
+			h.applyIMessageHoldLocked(ctx, ch, &connectorSettingsRead{cs: cs, err: readErr})
+		}
 		h.restoreOwnConnector(c.ID())
-		return err
+		return addErr
 	}
+	// Apply the saved options/feeds and derive the effective switch through the single imessage equation; with the
+	// bridge still absent the package stays off for the whole restore (no transient SetEnabled(true)).
 	h.restoreConnectorPreferences(c, cs, readErr, ch)
 	endRegistration()
 	if c.ID() == "github" {
@@ -1847,6 +1913,9 @@ func (ps *extensions) connectorSwitched(ctx context.Context, id string, on bool)
 		state = "on"
 	}
 	ps.logf("plugin %s: restarted for its connector %s switched %s", owner, id, state)
+	if id == imessagewire.ID && ps.h != nil && ps.h.imessageRestartTrace != nil {
+		ps.h.imessageRestartTrace(id)
+	}
 	ps.apply(ps.runtimeContext(ctx), owner)
 }
 

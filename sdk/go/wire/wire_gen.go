@@ -4,10 +4,17 @@
 package wire
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"time"
 )
+
+// ExprBindings maps JSON field or entry names to their raw $expr binding objects (UI version 14).
+type ExprBindings map[string]json.RawMessage
+
+// ExtraJSON holds additional JSON properties preserved at an object's top level on the wire.
+type ExtraJSON map[string]json.RawMessage
 
 // Values of ActivationEvent.
 const (
@@ -336,49 +343,53 @@ type StoragePermission struct {
 // Contributes: contributions by extension point. A point this hub does not know installs with a warning, not taking
 // effect.
 type Contributes struct {
-	Connectors          []ConnectorItem          `json:"connectors,omitempty"`
-	Voice               []NamedItem              `json:"voice,omitempty"`
-	Transcription       []NamedItem              `json:"transcription,omitempty"`
-	Speech              []NamedItem              `json:"speech,omitempty"`
-	Computer            []NamedItem              `json:"computer,omitempty"`
-	Browser             []NamedItem              `json:"browser,omitempty"`
-	Iphone              []NamedItem              `json:"iphone,omitempty"`
-	Quota               []QuotaItem              `json:"quota,omitempty"`
-	Usage               []UsageItem              `json:"usage,omitempty"`
-	Providers           []ProviderItem           `json:"providers,omitempty"`
-	ModelChannels       []ModelChannelItem       `json:"model_channels,omitempty"`
-	API                 []APIItem                `json:"api,omitempty"`
-	Assistant           []AssistantItem          `json:"assistant,omitempty"`
-	McpServers          []MCPServerItem          `json:"mcp_servers,omitempty"`
-	McpTools            []MCPToolItem            `json:"mcp_tools,omitempty"`
-	UI                  []UIItem                 `json:"ui,omitempty"`
-	TrackKinds          []TrackKindItem          `json:"track_kinds,omitempty"`
-	AgentSources        []AgentSourceItem        `json:"agent_sources,omitempty"`
-	Channel             []ChannelItem            `json:"channel,omitempty"`
-	Events              []EventsItem             `json:"events,omitempty"`
-	Shortcuts           []ShortcutItem           `json:"shortcuts,omitempty"`
-	Skills              []SkillItem              `json:"skills,omitempty"`
-	Prompts             []PromptItem             `json:"prompts,omitempty"`
-	Themes              []ThemeItem              `json:"themes,omitempty"`
-	Looks               []LookItem               `json:"looks,omitempty"`
-	TriageTemplates     []TriageTemplateItem     `json:"triage_templates,omitempty"`
-	AgentFilters        []AgentFilterItem        `json:"agent_filters,omitempty"`
-	Tunnels             []TunnelItem             `json:"tunnels,omitempty"`
-	RoutineFacts        []RoutineFactsItem       `json:"routine_facts,omitempty"`
-	InboxScopes         []InboxScopeItem         `json:"inbox_scopes,omitempty"`
-	ErrorReports        []ErrorReportsItem       `json:"error_reports,omitempty"`
-	AuthRelay           []AuthRelayItem          `json:"auth_relay,omitempty"`
-	SecretProviders     []SecretProviderItem     `json:"secret_providers,omitempty"`
-	RepositoryProviders []RepositoryProviderItem `json:"repository_providers,omitempty"`
-	TextLookup          []TextLookupItem         `json:"text_lookup,omitempty"`
-	MemorySources       []MemorySourceItem       `json:"memory_sources,omitempty"`
-	DiskOffload         []DiskOffloadItem        `json:"disk_offload,omitempty"`
-	WebShells           []WebShellItem           `json:"web_shells,omitempty"`
-	CloudHosts          []CloudHostItem          `json:"cloud_hosts,omitempty"`
-	CodeIntelligence    []CodeIntelligenceItem   `json:"code_intelligence,omitempty"`
-	Messaging           []MessagingItem          `json:"messaging,omitempty"`
+	Connectors             []ConnectorItem            `json:"connectors,omitempty"`
+	Voice                  []NamedItem                `json:"voice,omitempty"`
+	Transcription          []NamedItem                `json:"transcription,omitempty"`
+	Speech                 []NamedItem                `json:"speech,omitempty"`
+	Computer               []NamedItem                `json:"computer,omitempty"`
+	Browser                []NamedItem                `json:"browser,omitempty"`
+	Iphone                 []NamedItem                `json:"iphone,omitempty"`
+	Quota                  []QuotaItem                `json:"quota,omitempty"`
+	Usage                  []UsageItem                `json:"usage,omitempty"`
+	Providers              []ProviderItem             `json:"providers,omitempty"`
+	ModelChannels          []ModelChannelItem         `json:"model_channels,omitempty"`
+	API                    []APIItem                  `json:"api,omitempty"`
+	Assistant              []AssistantItem            `json:"assistant,omitempty"`
+	McpServers             []MCPServerItem            `json:"mcp_servers,omitempty"`
+	McpTools               []MCPToolItem              `json:"mcp_tools,omitempty"`
+	PromptSections         []PromptSectionItem        `json:"prompt_sections,omitempty"`
+	UI                     []UIItem                   `json:"ui,omitempty"`
+	TrackKinds             []TrackKindItem            `json:"track_kinds,omitempty"`
+	AgentSources           []AgentSourceItem          `json:"agent_sources,omitempty"`
+	Channel                []ChannelItem              `json:"channel,omitempty"`
+	Events                 []EventsItem               `json:"events,omitempty"`
+	Shortcuts              []ShortcutItem             `json:"shortcuts,omitempty"`
+	Skills                 []SkillItem                `json:"skills,omitempty"`
+	Prompts                []PromptItem               `json:"prompts,omitempty"`
+	Themes                 []ThemeItem                `json:"themes,omitempty"`
+	Looks                  []LookItem                 `json:"looks,omitempty"`
+	TriageTemplates        []TriageTemplateItem       `json:"triage_templates,omitempty"`
+	AgentFilters           []AgentFilterItem          `json:"agent_filters,omitempty"`
+	Tunnels                []TunnelItem               `json:"tunnels,omitempty"`
+	RoutineFacts           []RoutineFactsItem         `json:"routine_facts,omitempty"`
+	Schedules              []ScheduleItem             `json:"schedules,omitempty"`
+	NotificationCategories []NotificationCategoryItem `json:"notification_categories,omitempty"`
+	InboxScopes            []InboxScopeItem           `json:"inbox_scopes,omitempty"`
+	ErrorReports           []ErrorReportsItem         `json:"error_reports,omitempty"`
+	AuthRelay              []AuthRelayItem            `json:"auth_relay,omitempty"`
+	SecretProviders        []SecretProviderItem       `json:"secret_providers,omitempty"`
+	RepositoryProviders    []RepositoryProviderItem   `json:"repository_providers,omitempty"`
+	TextLookup             []TextLookupItem           `json:"text_lookup,omitempty"`
+	MemorySources          []MemorySourceItem         `json:"memory_sources,omitempty"`
+	DiskOffload            []DiskOffloadItem          `json:"disk_offload,omitempty"`
+	WebShells              []WebShellItem             `json:"web_shells,omitempty"`
+	WebSurfaces            []WebSurfaceItem           `json:"web_surfaces,omitempty"`
+	CloudHosts             []CloudHostItem            `json:"cloud_hosts,omitempty"`
+	CodeIntelligence       []CodeIntelligenceItem     `json:"code_intelligence,omitempty"`
+	Messaging              []MessagingItem            `json:"messaging,omitempty"`
 	// Extra keys stay at this object's level on the wire; they cannot replace declared fields.
-	AdditionalProperties map[string]json.RawMessage `json:"-"`
+	AdditionalProperties ExtraJSON `json:"-"`
 }
 
 func (v *Contributes) UnmarshalJSON(data []byte) error {
@@ -387,7 +398,7 @@ func (v *Contributes) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	declared := map[string]json.RawMessage{}
-	for _, key := range []string{"connectors", "voice", "transcription", "speech", "computer", "browser", "iphone", "quota", "usage", "providers", "model_channels", "api", "assistant", "mcp_servers", "mcp_tools", "ui", "track_kinds", "agent_sources", "channel", "events", "shortcuts", "skills", "prompts", "themes", "looks", "triage_templates", "agent_filters", "tunnels", "routine_facts", "inbox_scopes", "error_reports", "auth_relay", "secret_providers", "repository_providers", "text_lookup", "memory_sources", "disk_offload", "web_shells", "cloud_hosts", "code_intelligence", "messaging"} {
+	for _, key := range []string{"connectors", "voice", "transcription", "speech", "computer", "browser", "iphone", "quota", "usage", "providers", "model_channels", "api", "assistant", "mcp_servers", "mcp_tools", "prompt_sections", "ui", "track_kinds", "agent_sources", "channel", "events", "shortcuts", "skills", "prompts", "themes", "looks", "triage_templates", "agent_filters", "tunnels", "routine_facts", "schedules", "notification_categories", "inbox_scopes", "error_reports", "auth_relay", "secret_providers", "repository_providers", "text_lookup", "memory_sources", "disk_offload", "web_shells", "web_surfaces", "cloud_hosts", "code_intelligence", "messaging"} {
 		if value, ok := extra[key]; ok {
 			declared[key] = value
 			delete(extra, key)
@@ -419,7 +430,7 @@ func (v Contributes) MarshalJSON() ([]byte, error) {
 	}
 	for key, value := range v.AdditionalProperties {
 		switch key {
-		case "connectors", "voice", "transcription", "speech", "computer", "browser", "iphone", "quota", "usage", "providers", "model_channels", "api", "assistant", "mcp_servers", "mcp_tools", "ui", "track_kinds", "agent_sources", "channel", "events", "shortcuts", "skills", "prompts", "themes", "looks", "triage_templates", "agent_filters", "tunnels", "routine_facts", "inbox_scopes", "error_reports", "auth_relay", "secret_providers", "repository_providers", "text_lookup", "memory_sources", "disk_offload", "web_shells", "cloud_hosts", "code_intelligence", "messaging":
+		case "connectors", "voice", "transcription", "speech", "computer", "browser", "iphone", "quota", "usage", "providers", "model_channels", "api", "assistant", "mcp_servers", "mcp_tools", "prompt_sections", "ui", "track_kinds", "agent_sources", "channel", "events", "shortcuts", "skills", "prompts", "themes", "looks", "triage_templates", "agent_filters", "tunnels", "routine_facts", "schedules", "notification_categories", "inbox_scopes", "error_reports", "auth_relay", "secret_providers", "repository_providers", "text_lookup", "memory_sources", "disk_offload", "web_shells", "web_surfaces", "cloud_hosts", "code_intelligence", "messaging":
 			continue
 		}
 		fields[key] = value
@@ -465,6 +476,22 @@ type WebShellItem struct {
 	// Short summary of the layout or workflow this shell provides.
 	Description string `json:"description,omitempty"`
 	// Directory inside the package containing index.html and static assets.
+	Dir string `json:"dir"`
+}
+
+// WebSurfaceID: identifies one web_surfaces contribution within its extension.
+type WebSurfaceID string
+
+// String returns the ID as it is on the wire.
+func (v WebSurfaceID) String() string { return string(v) }
+
+// WebSurfaceItem: A read-only Web surface for the credential-free HTML runtime. Settings v2 must be enabled on the
+// owning manager.
+type WebSurfaceItem struct {
+	ID          WebSurfaceID `json:"id"`
+	Name        string       `json:"name"`
+	Description string       `json:"description,omitempty"`
+	// A package-relative directory of local files, including index.html.
 	Dir string `json:"dir"`
 }
 
@@ -520,14 +547,101 @@ type ThemeColors struct {
 	Ai       string `json:"ai,omitempty"`
 }
 
-// ThemeItem: A theme (Theme Color): the design system's role colors for light and dark; the apps check the contrast
-// and do not offer one that fails.
+// ThemeItem: A theme with role colors for light and dark. Themes declaring static content tokens are offered only in
+// Settings v2.
 type ThemeItem struct {
-	ID    string      `json:"id"`
-	Name  string      `json:"name"`
-	Light ThemeColors `json:"light"`
-	Dark  ThemeColors `json:"dark"`
+	ID     string       `json:"id"`
+	Name   string       `json:"name"`
+	Light  ThemeColors  `json:"light"`
+	Dark   ThemeColors  `json:"dark"`
+	Tokens *ThemeTokens `json:"tokens,omitempty"`
 }
+
+// ThemeTokens: settings v2 tokens for ordinary content and message bubbles. Persona owns the appearance and placement
+// of approval cards, identity chrome, and recovery controls.
+type ThemeTokens struct {
+	Colors         *ThemeTokenColors `json:"colors,omitempty"`
+	Radii          *ThemeTokenRadii  `json:"radii,omitempty"`
+	Shadow         string            `json:"shadow,omitempty"`
+	BorderStrength string            `json:"border_strength,omitempty"`
+	Density        string            `json:"density,omitempty"`
+	Typography     string            `json:"typography,omitempty"`
+	BubbleStyle    string            `json:"bubble_style,omitempty"`
+}
+
+type ThemeTokenColors struct {
+	Light ThemeTokenPalette `json:"light"`
+	Dark  ThemeTokenPalette `json:"dark"`
+}
+
+type ThemeTokenPalette struct {
+	Content ThemeTextSurface  `json:"content"`
+	Bubble  *ThemeTextSurface `json:"bubble,omitempty"`
+}
+
+// ThemeTextSurface: an opaque surface and its text colors. The hub requires each text color to have at least 4.5:1
+// contrast against this surface.
+type ThemeTextSurface struct {
+	Surface   string `json:"surface"`
+	Text      string `json:"text"`
+	MutedText string `json:"muted_text,omitempty"`
+}
+
+// ThemeTokenRadii: panel and message-bubble corner radii in logical pixels.
+type ThemeTokenRadii struct {
+	Panel  int `json:"panel"`
+	Bubble int `json:"bubble"`
+}
+
+// Values of ThemeShadow.
+const (
+	ThemeShadowNone   = "none"
+	ThemeShadowSubtle = "subtle"
+	ThemeShadowRaised = "raised"
+)
+
+// ThemeShadows are the values of ThemeShadow, in order.
+var ThemeShadows = []string{"none", "subtle", "raised"}
+
+// Values of ThemeBorderStrength.
+const (
+	ThemeBorderStrengthSubtle   = "subtle"
+	ThemeBorderStrengthStandard = "standard"
+	ThemeBorderStrengthStrong   = "strong"
+)
+
+// ThemeBorderStrengths are the values of ThemeBorderStrength, in order.
+var ThemeBorderStrengths = []string{"subtle", "standard", "strong"}
+
+// Values of ThemeDensity.
+const (
+	ThemeDensityCompact     = "compact"
+	ThemeDensityComfortable = "comfortable"
+	ThemeDensitySpacious    = "spacious"
+)
+
+// ThemeDensities are the values of ThemeDensity, in order.
+var ThemeDensities = []string{"compact", "comfortable", "spacious"}
+
+// Values of ThemeTypography.
+const (
+	ThemeTypographySystem = "system"
+	ThemeTypographySans   = "sans"
+	ThemeTypographySerif  = "serif"
+)
+
+// ThemeTypographies are the values of ThemeTypography, in order.
+var ThemeTypographies = []string{"system", "sans", "serif"}
+
+// Values of ThemeBubbleStyle.
+const (
+	ThemeBubbleStyleFilled   = "filled"
+	ThemeBubbleStyleOutlined = "outlined"
+	ThemeBubbleStylePlain    = "plain"
+)
+
+// ThemeBubbleStyles are the values of ThemeBubbleStyle, in order.
+var ThemeBubbleStyles = []string{"filled", "outlined", "plain"}
 
 // BuiltinLook: the look every app draws itself: Mochi (the default).
 const (
@@ -541,7 +655,7 @@ var BuiltinLooks = []string{"persona"}
 // characters (the hub checks).
 type LookTexts struct {
 	// Extra keys stay at this object's level on the wire; they cannot replace declared fields.
-	AdditionalProperties map[string]json.RawMessage `json:"-"`
+	AdditionalProperties ExtraJSON `json:"-"`
 }
 
 func (v *LookTexts) UnmarshalJSON(data []byte) error {
@@ -900,6 +1014,74 @@ type RoutineFactsItem struct {
 	Title string                `json:"title"`
 }
 
+// ScheduleContributionID: identifies one scheduled job within its extension.
+type ScheduleContributionID string
+
+// String returns the ID as it is on the wire.
+func (v ScheduleContributionID) String() string { return string(v) }
+
+// ScheduleItem: A job the extension host runs on a schedule through schedule.run (#13402). Exactly one of
+// every_minutes and cron must be given: every_minutes is 5 to 10080 minutes; cron is a standard 5-field rule (or an
+// alias) read in the owner's time zone with runs at least 5 minutes apart. Requires an RPC runtime. At most 8 jobs
+// per manifest.
+type ScheduleItem struct {
+	ID ScheduleContributionID `json:"id"`
+	// Shown to the owner and translated with l10n/<lang>.json schedules.<id>.
+	Title string `json:"title"`
+	// Run every N minutes, 5 to 10080 (at most once a week).
+	EveryMinutes int `json:"every_minutes,omitempty"`
+	// A 5-field cron rule or an alias (@hourly, @daily, @midnight, @weekly, @monthly, @yearly, @annually), in the
+	// owner's time zone; runs at least 5 minutes apart. @every, a seconds field and TZ= are refused.
+	Cron string `json:"cron,omitempty"`
+	// When true, an occurrence that ended interrupted or unavailable is retried (same run id, at most 3 attempts).
+	// Defaults to false.
+	Durable bool `json:"durable,omitempty"`
+}
+
+// NotificationCategoryID: identifies one notification category within its extension.
+type NotificationCategoryID string
+
+// String returns the ID as it is on the wire.
+func (v NotificationCategoryID) String() string { return string(v) }
+
+// NotificationPriority: the category's default alert priority, with the same meaning as POST /api/v1/notify
+// push_level: P0 must interrupt, P1 is the default (worth knowing), P2 is background news. The manifest default is
+// P1; an alert without an explicit push level takes its category's priority. Closed: a newer value is decoded as
+// unknown and the alert keeps its own level.
+// A value this side does not know keeps its raw string and is not Valid.
+type NotificationPriority string
+
+const (
+	NotificationPriorityP0 NotificationPriority = "P0"
+	NotificationPriorityP1 NotificationPriority = "P1"
+	NotificationPriorityP2 NotificationPriority = "P2"
+)
+
+// NotificationPriorities are the values of NotificationPriority, in order.
+var NotificationPriorities = []NotificationPriority{NotificationPriorityP0, NotificationPriorityP1, NotificationPriorityP2}
+
+// Valid reports whether v is one of NotificationPriorities.
+func (v NotificationPriority) Valid() bool {
+	switch v {
+	case NotificationPriorityP0, NotificationPriorityP1, NotificationPriorityP2:
+		return true
+	}
+	return false
+}
+
+// NotificationCategoryItem: A kind of alert the extension sends with contributes.notification_categories (#13402): an
+// id, a 1 to 40 character title and a default priority. The extension needs the notify scope (permissions.hub:
+// [notify]) or hub_api. At most 16 categories per manifest. Categories are shown at install but not agreed to; each
+// appears as a contribution whose switch later becomes the owner's mute. Alerts are not categorized yet in this
+// slice.
+type NotificationCategoryItem struct {
+	ID NotificationCategoryID `json:"id"`
+	// Shown to the owner and translated with l10n/<lang>.json notification_categories.<id>.
+	Title string `json:"title"`
+	// Default push grading urgency P0/P1/P2; omitted reads as P1.
+	Priority NotificationPriority `json:"priority,omitempty"`
+}
+
 // InboxScopeContributionID: identifies one Inbox scope provider within its extension.
 type InboxScopeContributionID string
 
@@ -1224,6 +1406,26 @@ type MCPToolItem struct {
 	Agents bool `json:"agents,omitempty"`
 }
 
+// PromptSectionContributionID: identifies one prompt section within its extension.
+type PromptSectionContributionID string
+
+// String returns the ID as it is on the wire.
+func (v PromptSectionContributionID) String() string { return string(v) }
+
+// PromptSectionItem: A section of the assistant's instructions, static Markdown in one package file per language
+// (docs/extensions/extensions.md "Assistant prompt sections (`prompt_sections`, #13401)"). At most 3 per extension;
+// the manifest and its files are checked at install, and rendering into the assistant's instructions comes in a
+// following #13401 PR.
+type PromptSectionItem struct {
+	ID PromptSectionContributionID `json:"id"`
+	// The section's .md file in the package by language (zh-Hans, en, ja); zh-Hans or en is required. Each file is a
+	// regular UTF-8 file inside the package and at most 6 KB.
+	Files map[string]string `json:"files"`
+	// Tools of this extension's mcp_tools the section is about: the section is included only while all of them are
+	// switched on. Every name must be one of this manifest's mcp_tools.
+	Tools []MCPToolName `json:"tools,omitempty"`
+}
+
 // UIItem: A place in the apps the extension draws (docs "UI slots").
 type UIItem struct {
 	ID        string `json:"id"`
@@ -1286,6 +1488,15 @@ type WebBundle struct {
 	Files []WebBundleFile `json:"files"`
 	// Privileged only. Exact extension action names that the page may request.
 	AllowedActions []string `json:"allowed_actions,omitempty"`
+	// Privileged only. Optional confirmation requirements keyed by allowed action name.
+	ActionMetadata map[string]WebBundleActionMetadata `json:"action_metadata,omitempty"`
+}
+
+type WebBundleActionMetadata struct {
+	// Persona asks the user for confirmation before invoking the action.
+	Confirm bool `json:"confirm,omitempty"`
+	// Persona asks for destructive confirmation before invoking the action.
+	Destructive bool `json:"destructive,omitempty"`
 }
 
 type WebBundleFile struct {
@@ -2173,6 +2384,10 @@ type ExtensionNotification struct {
 	UI        string         `json:"ui,omitempty"`
 	State     string         `json:"state,omitempty"`
 	Actions   []NotifyAction `json:"actions,omitempty"`
+	// The extension's notification category id (one of its manifest notification_categories), when the alert named one
+	// (#13402). Older hubs omit it and older apps ignore it. Declared after actions so the generated positional
+	// constructors keep the historical (extension, ui, state, actions) parameter order.
+	Category NotificationCategoryID `json:"category,omitempty"`
 }
 
 // Tone: A role color the app picks, never one of the extension's own. An unknown tone draws as neutral.
@@ -2439,6 +2654,11 @@ type View struct {
 	// Assistant card details keyed by page name; at most 8. A detail page cannot contain pages itself. Push.page refers
 	// to this root map.
 	Pages map[string]View `json:"pages,omitempty"`
+	// Bounded client-local reactive data store (UI version 14): max 32 KB UTF-8, max 128 keys recursively, max depth 4,
+	// max array length 256, finite leaf primitives only.
+	Model *DataModel `json:"model,omitempty"`
+	// Preferred presentation mode for the card (UI version 14): inline (default), side_panel, or fullscreen.
+	DisplayMode string `json:"display_mode,omitempty"`
 }
 
 type Section struct {
@@ -2592,7 +2812,22 @@ type Component struct {
 	Static bool `json:"static,omitempty"`
 	// When true (or when multiple routes/stops exist without a compact override), shows a companion route/stop list
 	// beneath the map.
-	ShowList bool `json:"show_list,omitempty"`
+	ShowList      bool               `json:"show_list,omitempty"`
+	Cells         []CellItem         `json:"cells,omitempty"`
+	MatrixColumns int                `json:"-"`
+	RowLabels     []BindableString   `json:"row_labels,omitempty"`
+	ColLabels     []BindableString   `json:"col_labels,omitempty"`
+	ViewBox       []float64          `json:"view_box,omitempty"`
+	DiagramNodes  []DiagramNode      `json:"-"`
+	Terms         []FormulaTerm      `json:"terms,omitempty"`
+	Bind          string             `json:"bind,omitempty"`
+	Options       []ControlBarOption `json:"options,omitempty"`
+	Min           *float64           `json:"min,omitempty"`
+	Max           *float64           `json:"max,omitempty"`
+	// Positive step size (> 0, checked by the hub).
+	Step *float64 `json:"step,omitempty"`
+	// Bindings holds $expr bindings decoded from Bindable* fields (UI version 14).
+	Bindings ExprBindings `json:"-"`
 }
 
 // Component types.
@@ -2626,13 +2861,113 @@ const (
 	ComponentGraph         = "graph"
 	ComponentScene         = "scene"
 	ComponentMap           = "map"
+	ComponentCellStrip     = "cell_strip"
+	ComponentMatrixGrid    = "matrix_grid"
+	ComponentDiagram       = "diagram"
+	ComponentFormula       = "formula"
+	ComponentControlBar    = "control_bar"
 )
 
 // ComponentTypes are the types of Component, in order.
-var ComponentTypes = []string{"text", "metric", "progress", "row", "button", "link", "field", "divider", "chart", "stat_grid", "segmented", "markdown", "table", "empty", "loading", "html", "header", "breadcrumb", "file_tree", "code", "diff", "comment_thread", "composer", "image", "grid", "carousel", "graph", "scene", "map"}
+var ComponentTypes = []string{"text", "metric", "progress", "row", "button", "link", "field", "divider", "chart", "stat_grid", "segmented", "markdown", "table", "empty", "loading", "html", "header", "breadcrumb", "file_tree", "code", "diff", "comment_thread", "composer", "image", "grid", "carousel", "graph", "scene", "map", "cell_strip", "matrix_grid", "diagram", "formula", "control_bar"}
+
+func (v *Component) UnmarshalJSON(data []byte) error {
+	if string(bytes.TrimSpace(data)) == "null" {
+		return nil
+	}
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	var discVal string
+	if b, ok := raw["type"]; ok {
+		_ = json.Unmarshal(b, &discVal)
+	}
+	var dispMatrixColumns int
+	if discVal == "matrix_grid" {
+		if b, ok := raw["columns"]; ok {
+			if err := json.Unmarshal(b, &dispMatrixColumns); err != nil {
+				return err
+			}
+			delete(raw, "columns")
+		}
+	}
+	var dispDiagramNodes []DiagramNode
+	if discVal == "diagram" {
+		if b, ok := raw["nodes"]; ok {
+			if err := json.Unmarshal(b, &dispDiagramNodes); err != nil {
+				return err
+			}
+			delete(raw, "nodes")
+		}
+	}
+	var bindings map[string]json.RawMessage
+	for _, k := range []string{"text", "label", "value", "detail", "tone", "icon_color", "ratio", "title", "subtitle", "caption"} {
+		if b, ok := raw[k]; ok {
+			trimmed := bytes.TrimSpace(b)
+			if len(trimmed) > 0 && trimmed[0] == '{' {
+				if bindings == nil {
+					bindings = map[string]json.RawMessage{}
+				}
+				bindings[k] = append(json.RawMessage(nil), trimmed...)
+				delete(raw, k)
+			}
+		}
+	}
+	rebuilt, err := json.Marshal(raw)
+	if err != nil {
+		return err
+	}
+	type plain Component
+	var out plain
+	if err := json.Unmarshal(rebuilt, &out); err != nil {
+		return err
+	}
+	out.Bindings = bindings
+	out.MatrixColumns = dispMatrixColumns
+	out.DiagramNodes = dispDiagramNodes
+	*v = Component(out)
+	return nil
+}
+
+func (v Component) MarshalJSON() ([]byte, error) {
+	type plain Component
+	if len(v.Bindings) == 0 && v.Type != "matrix_grid" && v.Type != "diagram" {
+		return json.Marshal(plain(v))
+	}
+	data, err := json.Marshal(plain(v))
+	if err != nil {
+		return nil, err
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return nil, err
+	}
+	if fields == nil {
+		fields = map[string]json.RawMessage{}
+	}
+	for k, val := range v.Bindings {
+		fields[k] = val
+	}
+	if v.Type == "matrix_grid" && v.MatrixColumns != 0 {
+		mb, err := json.Marshal(v.MatrixColumns)
+		if err != nil {
+			return nil, err
+		}
+		fields["columns"] = mb
+	}
+	if v.Type == "diagram" && len(v.DiagramNodes) > 0 {
+		mb, err := json.Marshal(v.DiagramNodes)
+		if err != nil {
+			return nil, err
+		}
+		fields["nodes"] = mb
+	}
+	return json.Marshal(fields)
+}
 
 // ComponentSince is the UI version that brought each type.
-var ComponentSince = map[string]int{"text": 1, "metric": 1, "progress": 1, "row": 1, "button": 1, "link": 1, "field": 1, "divider": 1, "chart": 2, "stat_grid": 2, "segmented": 2, "markdown": 3, "table": 3, "empty": 3, "loading": 3, "html": 4, "header": 4, "breadcrumb": 4, "file_tree": 4, "code": 4, "diff": 4, "comment_thread": 4, "composer": 4, "image": 6, "grid": 6, "carousel": 6, "graph": 10, "scene": 11, "map": 12}
+var ComponentSince = map[string]int{"text": 1, "metric": 1, "progress": 1, "row": 1, "button": 1, "link": 1, "field": 1, "divider": 1, "chart": 2, "stat_grid": 2, "segmented": 2, "markdown": 3, "table": 3, "empty": 3, "loading": 3, "html": 4, "header": 4, "breadcrumb": 4, "file_tree": 4, "code": 4, "diff": 4, "comment_thread": 4, "composer": 4, "image": 6, "grid": 6, "carousel": 6, "graph": 10, "scene": 11, "map": 12, "cell_strip": 14, "matrix_grid": 14, "diagram": 14, "formula": 14, "control_bar": 14}
 
 // GraphNode: one node of a graph (UI version 10): a box with a title, a state line, a badge, an icon and a progress
 // bar, in tone's role color or color's named color (never both), with optional timing and inspector details.
@@ -3159,6 +3494,8 @@ type AssistantView struct {
 	View         View      `json:"view"`
 	CreatedAt    time.Time `json:"created_at"`
 	UpdatedAt    time.Time `json:"updated_at"`
+	// Fail-closed context sensitivity classification for Phase 3 HTML/MCP execution routing.
+	Sensitivity string `json:"sensitivity,omitempty"`
 }
 
 type ViewAction struct {
@@ -3282,9 +3619,92 @@ type Action struct {
 	// Open a page on top of this one instead of calling ui.action (an app of UI version 3; an older one calls ui.action
 	// with id).
 	Push *Push `json:"push,omitempty"`
-	// Values the action carries (UI version 4): sent with the page's and the component's values, these winning on a name
-	// they share. An older app sends none.
+	// Local DataModel mutation map (UI version 14). Mutually exclusive with reply/open/push/pop; cannot combine with
+	// confirm or submit; never consumes persistent reply.
+	Set *SetActionTarget `json:"set,omitempty"`
+	// Values the action carries (UI version 4; BindableString entries in UI version 14): sent with the page's and the
+	// component's values, these winning on a name they share. An older app sends none.
 	Values map[string]string `json:"values,omitempty"`
+	// ValueBindings holds $expr bindings decoded from map entries (UI version 14).
+	ValueBindings ExprBindings `json:"-"`
+}
+
+func (v *Action) UnmarshalJSON(data []byte) error {
+	if string(bytes.TrimSpace(data)) == "null" {
+		return nil
+	}
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	var valueBindings map[string]json.RawMessage
+	if b, ok := raw["values"]; ok {
+		var entries map[string]json.RawMessage
+		if err := json.Unmarshal(b, &entries); err == nil && entries != nil {
+			plainEntries := map[string]json.RawMessage{}
+			for ek, ev := range entries {
+				trimmed := bytes.TrimSpace(ev)
+				if len(trimmed) > 0 && trimmed[0] == '{' {
+					if valueBindings == nil {
+						valueBindings = map[string]json.RawMessage{}
+					}
+					valueBindings[ek] = append(json.RawMessage(nil), trimmed...)
+				} else {
+					plainEntries[ek] = ev
+				}
+			}
+			if len(plainEntries) == 0 {
+				delete(raw, "values")
+			} else if mb, err := json.Marshal(plainEntries); err == nil {
+				raw["values"] = mb
+			}
+		}
+	}
+	rebuilt, err := json.Marshal(raw)
+	if err != nil {
+		return err
+	}
+	type plain Action
+	var out plain
+	if err := json.Unmarshal(rebuilt, &out); err != nil {
+		return err
+	}
+	out.ValueBindings = valueBindings
+	*v = Action(out)
+	return nil
+}
+
+func (v Action) MarshalJSON() ([]byte, error) {
+	type plain Action
+	if len(v.ValueBindings) == 0 {
+		return json.Marshal(plain(v))
+	}
+	data, err := json.Marshal(plain(v))
+	if err != nil {
+		return nil, err
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return nil, err
+	}
+	if fields == nil {
+		fields = map[string]json.RawMessage{}
+	}
+	if len(v.ValueBindings) > 0 {
+		merged := map[string]json.RawMessage{}
+		if b, ok := fields["values"]; ok {
+			_ = json.Unmarshal(b, &merged)
+		}
+		for k, val := range v.ValueBindings {
+			merged[k] = val
+		}
+		mb, err := json.Marshal(merged)
+		if err != nil {
+			return nil, err
+		}
+		fields["values"] = mb
+	}
+	return json.Marshal(fields)
 }
 
 // Push: A page pushed on the navigation stack: ui.render of the extension's ui (this one when empty; a full page:
@@ -3376,6 +3796,65 @@ type Badge struct {
 	Text  string `json:"text"`
 	Tone  string `json:"tone,omitempty"`
 	Color string `json:"color,omitempty"`
+	// Bindings holds $expr bindings decoded from Bindable* fields (UI version 14).
+	Bindings ExprBindings `json:"-"`
+}
+
+func (v *Badge) UnmarshalJSON(data []byte) error {
+	if string(bytes.TrimSpace(data)) == "null" {
+		return nil
+	}
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	var bindings map[string]json.RawMessage
+	for _, k := range []string{"text", "tone", "color"} {
+		if b, ok := raw[k]; ok {
+			trimmed := bytes.TrimSpace(b)
+			if len(trimmed) > 0 && trimmed[0] == '{' {
+				if bindings == nil {
+					bindings = map[string]json.RawMessage{}
+				}
+				bindings[k] = append(json.RawMessage(nil), trimmed...)
+				delete(raw, k)
+			}
+		}
+	}
+	rebuilt, err := json.Marshal(raw)
+	if err != nil {
+		return err
+	}
+	type plain Badge
+	var out plain
+	if err := json.Unmarshal(rebuilt, &out); err != nil {
+		return err
+	}
+	out.Bindings = bindings
+	*v = Badge(out)
+	return nil
+}
+
+func (v Badge) MarshalJSON() ([]byte, error) {
+	type plain Badge
+	if len(v.Bindings) == 0 {
+		return json.Marshal(plain(v))
+	}
+	data, err := json.Marshal(plain(v))
+	if err != nil {
+		return nil, err
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return nil, err
+	}
+	if fields == nil {
+		fields = map[string]json.RawMessage{}
+	}
+	for k, val := range v.Bindings {
+		fields[k] = val
+	}
+	return json.Marshal(fields)
 }
 
 type Choice struct {
@@ -3411,6 +3890,65 @@ type Stat struct {
 	Detail string `json:"detail,omitempty"`
 	Tone   string `json:"tone,omitempty"`
 	Spark  *Spark `json:"spark,omitempty"`
+	// Bindings holds $expr bindings decoded from Bindable* fields (UI version 14).
+	Bindings ExprBindings `json:"-"`
+}
+
+func (v *Stat) UnmarshalJSON(data []byte) error {
+	if string(bytes.TrimSpace(data)) == "null" {
+		return nil
+	}
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	var bindings map[string]json.RawMessage
+	for _, k := range []string{"label", "value", "detail", "tone"} {
+		if b, ok := raw[k]; ok {
+			trimmed := bytes.TrimSpace(b)
+			if len(trimmed) > 0 && trimmed[0] == '{' {
+				if bindings == nil {
+					bindings = map[string]json.RawMessage{}
+				}
+				bindings[k] = append(json.RawMessage(nil), trimmed...)
+				delete(raw, k)
+			}
+		}
+	}
+	rebuilt, err := json.Marshal(raw)
+	if err != nil {
+		return err
+	}
+	type plain Stat
+	var out plain
+	if err := json.Unmarshal(rebuilt, &out); err != nil {
+		return err
+	}
+	out.Bindings = bindings
+	*v = Stat(out)
+	return nil
+}
+
+func (v Stat) MarshalJSON() ([]byte, error) {
+	type plain Stat
+	if len(v.Bindings) == 0 {
+		return json.Marshal(plain(v))
+	}
+	data, err := json.Marshal(plain(v))
+	if err != nil {
+		return nil, err
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return nil, err
+	}
+	if fields == nil {
+		fields = map[string]json.RawMessage{}
+	}
+	for k, val := range v.Bindings {
+		fields[k] = val
+	}
+	return json.Marshal(fields)
 }
 
 // ActionResult: what ui.action answers: a new view, a short message, an https link to open, a page to push or to pop
@@ -3487,6 +4025,326 @@ type CardPart struct {
 	Label string  `json:"label"`
 	Value float64 `json:"value"`
 	Note  string  `json:"note,omitempty"`
+}
+
+// ViewDisplayMode: presentation mode for an assistant or extension card (UI version 14).
+const (
+	ViewDisplayModeInline     = "inline"
+	ViewDisplayModeSidePanel  = "side_panel"
+	ViewDisplayModeFullscreen = "fullscreen"
+)
+
+// ViewDisplayModes are the values of ViewDisplayMode, in order.
+var ViewDisplayModes = []string{"inline", "side_panel", "fullscreen"}
+
+// ViewSensitivity: fail-closed context sensitivity classification for assistant HTML/MCP cards (UI version 14).
+const (
+	ViewSensitivitySensitive    = "sensitive"
+	ViewSensitivityNonSensitive = "non_sensitive"
+)
+
+// ViewSensitivities are the values of ViewSensitivity, in order.
+var ViewSensitivities = []string{"sensitive", "non_sensitive"}
+
+// DataModel: bounded client-local reactive data store for UI version 14 (max 32 KB UTF-8, <= 128 keys total
+// recursively, max depth 4, max array length 256, leaf primitives only).
+type DataModel struct {
+	// Extra keys stay at this object's level on the wire; they cannot replace declared fields.
+	AdditionalProperties ExtraJSON `json:"-"`
+}
+
+func (v *DataModel) UnmarshalJSON(data []byte) error {
+	var extra map[string]json.RawMessage
+	if err := json.Unmarshal(data, &extra); err != nil {
+		return err
+	}
+	declared := map[string]json.RawMessage{}
+	for _, key := range []string{} {
+		if value, ok := extra[key]; ok {
+			declared[key] = value
+			delete(extra, key)
+		}
+	}
+	data, err := json.Marshal(declared)
+	if err != nil {
+		return err
+	}
+	type known DataModel
+	var fields known
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return err
+	}
+	fields.AdditionalProperties = extra
+	*v = DataModel(fields)
+	return nil
+}
+
+func (v DataModel) MarshalJSON() ([]byte, error) {
+	type known DataModel
+	data, err := json.Marshal(known(v))
+	if err != nil {
+		return nil, err
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return nil, err
+	}
+	for key, value := range v.AdditionalProperties {
+		fields[key] = value
+	}
+	return json.Marshal(fields)
+}
+
+// ExprOp: exact allowlist of 28 deterministic pure expression operators (UI version 14).
+const (
+	ExprOpAdd     = "add"
+	ExprOpSub     = "sub"
+	ExprOpMul     = "mul"
+	ExprOpDiv     = "div"
+	ExprOpMod     = "mod"
+	ExprOpRound   = "round"
+	ExprOpClamp   = "clamp"
+	ExprOpMin     = "min"
+	ExprOpMax     = "max"
+	ExprOpEq      = "eq"
+	ExprOpNe      = "ne"
+	ExprOpLt      = "lt"
+	ExprOpLte     = "lte"
+	ExprOpGt      = "gt"
+	ExprOpGte     = "gte"
+	ExprOpAnd     = "and"
+	ExprOpOr      = "or"
+	ExprOpNot     = "not"
+	ExprOpIf      = "if"
+	ExprOpFmt     = "fmt"
+	ExprOpConcat  = "concat"
+	ExprOpFixed   = "fixed"
+	ExprOpPercent = "percent"
+	ExprOpGet     = "get"
+	ExprOpLen     = "len"
+	ExprOpMap     = "map"
+	ExprOpIndex   = "index"
+	ExprOpLookup  = "lookup"
+)
+
+// ExprOps are the values of ExprOp, in order.
+var ExprOps = []string{"add", "sub", "mul", "div", "mod", "round", "clamp", "min", "max", "eq", "ne", "lt", "lte", "gt", "gte", "and", "or", "not", "if", "fmt", "concat", "fixed", "percent", "get", "len", "map", "index", "lookup"}
+
+// ExprArg: one element of an $expr S-expression array (operator name, scalar literal, or nested $expr call) (UI
+// version 14).
+// It stays opaque: An $expr array holds an allowlisted operator name followed by JSON scalar literals or recursive
+// $expr AST nodes validated by CheckExpr.
+type ExprArg json.RawMessage
+
+// MarshalJSON writes the JSON as it is (null when empty).
+func (v ExprArg) MarshalJSON() ([]byte, error) { return json.RawMessage(v).MarshalJSON() }
+
+// UnmarshalJSON keeps a copy of the JSON as it is.
+func (v *ExprArg) UnmarshalJSON(data []byte) error { return (*json.RawMessage)(v).UnmarshalJSON(data) }
+
+// ExprCall: deterministic allowlisted expression call node (UI version 14): {"$expr": [op, ...args]} (array length
+// 1..16, max AST depth 8, max 200 nodes).
+type ExprCall struct {
+	Expr []ExprArg `json:"$expr"`
+}
+
+// Deterministic allowlisted expression AST node (max AST depth 8, max 200 nodes). Form: {"$expr": [op, ...args]} or
+// JSON scalar.
+type ExprNode = json.RawMessage
+
+// String literal (<= 2000 chars) or $expr binding (UI version 14).
+type BindableString = json.RawMessage
+
+// Finite number literal or $expr binding (UI version 14).
+type BindableNumber = json.RawMessage
+
+// Boolean literal or $expr binding (UI version 14).
+type BindableBoolean = json.RawMessage
+
+// Semantic Tone or $expr binding (UI version 14).
+type BindableTone = json.RawMessage
+
+// Named Color or $expr binding (UI version 14).
+type BindableColor = json.RawMessage
+
+// SetActionTarget: local DataModel mutation map (UI version 14). Mutates 1..16 keys in View.model locally with zero
+// Hub roundtrip and never consumes persistent reply.
+type SetActionTarget struct {
+	// Extra keys stay at this object's level on the wire; they cannot replace declared fields.
+	AdditionalProperties ExtraJSON `json:"-"`
+}
+
+func (v *SetActionTarget) UnmarshalJSON(data []byte) error {
+	var extra map[string]json.RawMessage
+	if err := json.Unmarshal(data, &extra); err != nil {
+		return err
+	}
+	declared := map[string]json.RawMessage{}
+	for _, key := range []string{} {
+		if value, ok := extra[key]; ok {
+			declared[key] = value
+			delete(extra, key)
+		}
+	}
+	data, err := json.Marshal(declared)
+	if err != nil {
+		return err
+	}
+	type known SetActionTarget
+	var fields known
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return err
+	}
+	fields.AdditionalProperties = extra
+	*v = SetActionTarget(fields)
+	return nil
+}
+
+func (v SetActionTarget) MarshalJSON() ([]byte, error) {
+	type known SetActionTarget
+	data, err := json.Marshal(known(v))
+	if err != nil {
+		return nil, err
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return nil, err
+	}
+	for key, value := range v.AdditionalProperties {
+		fields[key] = value
+	}
+	return json.Marshal(fields)
+}
+
+// CellID: stable identifier of a cell within a cell_strip or matrix_grid (UI version 14).
+type CellID string
+
+// String returns the ID as it is on the wire.
+func (v CellID) String() string { return string(v) }
+
+// CellItem: one cell of a cell_strip or matrix_grid (UI version 14).
+type CellItem struct {
+	ID         CellID           `json:"id,omitempty"`
+	Label      BindableString   `json:"label"`
+	Value      *BindableString  `json:"value,omitempty"`
+	Tone       *BindableTone    `json:"tone,omitempty"`
+	Color      *BindableColor   `json:"color,omitempty"`
+	Active     *BindableBoolean `json:"active,omitempty"`
+	WidthRatio *BindableNumber  `json:"width_ratio,omitempty"`
+}
+
+// DiagramNodeKind: allowlisted vector primitive kind inside a diagram component (UI version 14).
+// A value this side does not know keeps its raw string and is not Valid.
+type DiagramNodeKind string
+
+const (
+	DiagramNodeKindRect   DiagramNodeKind = "rect"
+	DiagramNodeKindCircle DiagramNodeKind = "circle"
+	DiagramNodeKindLine   DiagramNodeKind = "line"
+	DiagramNodeKindPath   DiagramNodeKind = "path"
+	DiagramNodeKindText   DiagramNodeKind = "text"
+	DiagramNodeKindGroup  DiagramNodeKind = "group"
+)
+
+// DiagramNodeKinds are the values of DiagramNodeKind, in order.
+var DiagramNodeKinds = []DiagramNodeKind{DiagramNodeKindRect, DiagramNodeKindCircle, DiagramNodeKindLine, DiagramNodeKindPath, DiagramNodeKindText, DiagramNodeKindGroup}
+
+// Valid reports whether v is one of DiagramNodeKinds.
+func (v DiagramNodeKind) Valid() bool {
+	switch v {
+	case DiagramNodeKindRect, DiagramNodeKindCircle, DiagramNodeKindLine, DiagramNodeKindPath, DiagramNodeKindText, DiagramNodeKindGroup:
+		return true
+	}
+	return false
+}
+
+// DiagramTextAnchor: horizontal text alignment inside a diagram node (UI version 14).
+const (
+	DiagramTextAnchorStart  = "start"
+	DiagramTextAnchorMiddle = "middle"
+	DiagramTextAnchorEnd    = "end"
+)
+
+// DiagramTextAnchors are the values of DiagramTextAnchor, in order.
+var DiagramTextAnchors = []string{"start", "middle", "end"}
+
+// DiagramNode: one declarative vector node inside a diagram component (UI version 14). No scripts, external
+// href/url() or foreignObject.
+type DiagramNode struct {
+	Kind        DiagramNodeKind `json:"kind"`
+	X           *BindableNumber `json:"x,omitempty"`
+	Y           *BindableNumber `json:"y,omitempty"`
+	X2          *BindableNumber `json:"x2,omitempty"`
+	Y2          *BindableNumber `json:"y2,omitempty"`
+	W           *BindableNumber `json:"w,omitempty"`
+	H           *BindableNumber `json:"h,omitempty"`
+	R           *BindableNumber `json:"r,omitempty"`
+	Rx          *BindableNumber `json:"rx,omitempty"`
+	D           string          `json:"d,omitempty"`
+	Text        *BindableString `json:"text,omitempty"`
+	TextAnchor  string          `json:"text_anchor,omitempty"`
+	FillTone    *BindableTone   `json:"fill_tone,omitempty"`
+	FillColor   *BindableColor  `json:"fill_color,omitempty"`
+	StrokeTone  *BindableTone   `json:"stroke_tone,omitempty"`
+	StrokeColor *BindableColor  `json:"stroke_color,omitempty"`
+	StrokeWidth *BindableNumber `json:"stroke_width,omitempty"`
+	Opacity     *BindableNumber `json:"opacity,omitempty"`
+	Children    []DiagramNode   `json:"children,omitempty"`
+}
+
+// FormulaTermKind: node kind inside a structured formula component (UI version 14).
+// A value this side does not know keeps its raw string and is not Valid.
+type FormulaTermKind string
+
+const (
+	FormulaTermKindSymbol   FormulaTermKind = "symbol"
+	FormulaTermKindOp       FormulaTermKind = "op"
+	FormulaTermKindValue    FormulaTermKind = "value"
+	FormulaTermKindFraction FormulaTermKind = "fraction"
+	FormulaTermKindGroup    FormulaTermKind = "group"
+)
+
+// FormulaTermKinds are the values of FormulaTermKind, in order.
+var FormulaTermKinds = []FormulaTermKind{FormulaTermKindSymbol, FormulaTermKindOp, FormulaTermKindValue, FormulaTermKindFraction, FormulaTermKindGroup}
+
+// Valid reports whether v is one of FormulaTermKinds.
+func (v FormulaTermKind) Valid() bool {
+	switch v {
+	case FormulaTermKindSymbol, FormulaTermKindOp, FormulaTermKindValue, FormulaTermKindFraction, FormulaTermKindGroup:
+		return true
+	}
+	return false
+}
+
+// FormulaTerm: one structured term of a formula (UI version 14).
+type FormulaTerm struct {
+	Kind     FormulaTermKind `json:"kind"`
+	Text     *BindableString `json:"text,omitempty"`
+	Sub      *BindableString `json:"sub,omitempty"`
+	Sup      *BindableString `json:"sup,omitempty"`
+	Tone     *BindableTone   `json:"tone,omitempty"`
+	Color    *BindableColor  `json:"color,omitempty"`
+	Num      []FormulaTerm   `json:"num,omitempty"`
+	Den      []FormulaTerm   `json:"den,omitempty"`
+	Children []FormulaTerm   `json:"children,omitempty"`
+}
+
+// ControlBarKind: control bar interaction kind (UI version 14): pills or slider.
+const (
+	ControlBarKindPills  = "pills"
+	ControlBarKindSlider = "slider"
+)
+
+// ControlBarKinds are the values of ControlBarKind, in order.
+var ControlBarKinds = []string{"pills", "slider"}
+
+// Scalar value assigned to View.model by a control_bar option (UI version 14).
+type ControlBarValue = json.RawMessage
+
+// ControlBarOption: one selectable pill option of a control_bar (UI version 14).
+type ControlBarOption struct {
+	Label string          `json:"label"`
+	Value ControlBarValue `json:"value"`
 }
 
 // MessagingCapability: what a source supports (docs "3. Capabilities"). The apps show only what is supported; an
@@ -8657,6 +9515,87 @@ func (v UIPageSnapshot) MarshalJSON() ([]byte, error) {
 	})
 }
 
+// SurfaceID: opaque stable identifier of a stream protocol 2 surface (UI version 14). Never an authority claim or a
+// credential.
+type SurfaceID string
+
+// String returns the ID as it is on the wire.
+func (v SurfaceID) String() string { return string(v) }
+
+// SurfaceStreamFrame: one JSONL frame of stream protocol 2 (UI version 14) carrying surface_id and monotonic seq. One
+// struct for every variant: op says which fields mean something.
+type SurfaceStreamFrame struct {
+	Op            string     `json:"op"`
+	Protocol      int        `json:"protocol,omitempty"`
+	SurfaceID     SurfaceID  `json:"surface_id,omitempty"`
+	Seq           int64      `json:"seq,omitempty"`
+	UIVersion     int        `json:"ui_version,omitempty"`
+	Title         string     `json:"title,omitempty"`
+	Fallback      string     `json:"fallback,omitempty"`
+	DisplayMode   string     `json:"display_mode,omitempty"`
+	Model         *DataModel `json:"model,omitempty"`
+	Patch         *DataModel `json:"patch,omitempty"`
+	SectionKey    string     `json:"section_key,omitempty"`
+	Footer        string     `json:"footer,omitempty"`
+	BeforeSection string     `json:"before_section,omitempty"`
+	Remove        bool       `json:"remove,omitempty"`
+	ItemKey       string     `json:"item_key,omitempty"`
+	BeforeItem    string     `json:"before_item,omitempty"`
+	Item          *Component `json:"item,omitempty"`
+	// Set true by the Hub only after CheckAssistantView and durable registration succeed, lifting the read-only lock on
+	// persistent reply/open actions.
+	Registered bool   `json:"registered,omitempty"`
+	ViewKey    string `json:"view_key,omitempty"`
+	Version    int64  `json:"version,omitempty"`
+	Reason     string `json:"reason,omitempty"`
+}
+
+// SurfaceStreamFrame ops.
+const (
+	SurfaceStreamFrameSurfaceBegin  = "surface_begin"
+	SurfaceStreamFramePatchModel    = "patch_model"
+	SurfaceStreamFramePatchSection  = "patch_section"
+	SurfaceStreamFramePatchItem     = "patch_item"
+	SurfaceStreamFrameSurfaceCommit = "surface_commit"
+	SurfaceStreamFrameSurfaceAbort  = "surface_abort"
+)
+
+// SurfaceStreamFrameOps are the ops of SurfaceStreamFrame, in order.
+var SurfaceStreamFrameOps = []string{"surface_begin", "patch_model", "patch_section", "patch_item", "surface_commit", "surface_abort"}
+
+// SurfaceStreamFrameSince is the UI version that brought each op.
+var SurfaceStreamFrameSince = map[string]int{"surface_begin": 14, "patch_model": 14, "patch_section": 14, "patch_item": 14, "surface_commit": 14, "surface_abort": 14}
+
+// SurfaceStreamEnvelopeType: webSocket event type of a stream protocol 2 surface envelope.
+// A value this side does not know keeps its raw string and is not Valid.
+type SurfaceStreamEnvelopeType string
+
+const (
+	SurfaceStreamEnvelopeTypeAssistantSurfaceStream SurfaceStreamEnvelopeType = "assistant_surface_stream"
+)
+
+// SurfaceStreamEnvelopeTypes are the values of SurfaceStreamEnvelopeType, in order.
+var SurfaceStreamEnvelopeTypes = []SurfaceStreamEnvelopeType{SurfaceStreamEnvelopeTypeAssistantSurfaceStream}
+
+// Valid reports whether v is one of SurfaceStreamEnvelopeTypes.
+func (v SurfaceStreamEnvelopeType) Valid() bool {
+	switch v {
+	case SurfaceStreamEnvelopeTypeAssistantSurfaceStream:
+		return true
+	}
+	return false
+}
+
+// SurfaceStreamEnvelope: hub-relayed WebSocket envelope for assistant stream protocol 2 surface updates.
+type SurfaceStreamEnvelope struct {
+	Type         SurfaceStreamEnvelopeType `json:"type"`
+	Conversation string                    `json:"conversation"`
+	SurfaceID    SurfaceID                 `json:"surface_id"`
+	// True while streaming or aborted; becomes false only on a Hub-verified surface_commit with registered: true.
+	Readonly bool                `json:"readonly"`
+	Frame    *SurfaceStreamFrame `json:"frame,omitempty"`
+}
+
 // TranscriptionErrorCode: error.code of the transcription calls besides permission_denied (data {scope:
 // "transcription"}): invalid_params (a field missing or wrong, audio that is not base64 PCM16 or over 256 KiB a call,
 // a job that is not this extension's or no longer runs); assistant_offline (the manager is away: try again);
@@ -9989,6 +10928,26 @@ type RoutineFactsResult struct {
 	Sections []RoutineReportSection `json:"sections,omitempty"`
 }
 
+type ScheduleRunParams struct {
+	Contribution ScheduleContributionID `json:"contribution"`
+	// The occurrence's opaque identity, for example 20261204T070000Z-3fa9c1. A durable job's retry repeats the same run
+	// id with a higher attempt.
+	Run string `json:"run"`
+	// The occurrence's due time as RFC 3339.
+	Due time.Time `json:"due"`
+	// 1 for the first dispatch; a durable retry uses 2 or 3.
+	Attempt int `json:"attempt"`
+	// The owner's language for any words the run produces.
+	Language string `json:"language"`
+	// The owner's IANA time zone, for example Asia/Shanghai.
+	TimeZone string `json:"time_zone"`
+}
+
+// ScheduleRunResult: reserved for later additive fields. A successful run returns an empty object; a failed run
+// returns a JSON-RPC error with a code instead.
+type ScheduleRunResult struct {
+}
+
 // InboxScopeLocalID: A provider's own id of one of its scopes.
 type InboxScopeLocalID string
 
@@ -10053,6 +11012,76 @@ type InboxScopeChannel struct {
 // InboxScopeChannelsResult: what the scope covers now. An unknown scope is the error not_found.
 type InboxScopeChannelsResult struct {
 	Channels []InboxScopeChannel `json:"channels,omitempty"`
+}
+
+// MCPToolArguments: the model's arguments for one tool call: a JSON object the tool's input_schema describes. The hub
+// forwards the bytes unread; the program decodes them against the schema it declared.
+// It stays opaque: The model's arguments, an object the tool's input_schema describes; the hub forwards them unread.
+type MCPToolArguments json.RawMessage
+
+// MarshalJSON writes the JSON as it is (null when empty).
+func (v MCPToolArguments) MarshalJSON() ([]byte, error) { return json.RawMessage(v).MarshalJSON() }
+
+// UnmarshalJSON keeps a copy of the JSON as it is.
+func (v *MCPToolArguments) UnmarshalJSON(data []byte) error {
+	return (*json.RawMessage)(v).UnmarshalJSON(data)
+}
+
+// MCPToolRequestID: the hub's id for one approved write run. The program runs mcp_tools.do once per request_id; the
+// hub never resends a do and never retries a call.
+type MCPToolRequestID string
+
+// String returns the ID as it is on the wire.
+func (v MCPToolRequestID) String() string { return string(v) }
+
+// MCPToolCallParams: mcp_tools.call (a read tool) and mcp_tools.describe (a write tool's card text). contribution is
+// the declared tool's id, the manifest's mcp_tools[].id.
+type MCPToolCallParams struct {
+	Contribution MCPToolName      `json:"contribution"`
+	Args         MCPToolArguments `json:"args,omitempty"`
+	// The calling conversation's information categories (health, finance, relationships, emotion, legal_id); empty is
+	// general. Absent means not known (an older hub, a turn not tagged yet): take it for sensitive. Whether the phone
+	// confirms a write stays the hub's decision.
+	Categories     []string                `json:"categories,omitempty"`
+	ConversationID ConnectorConversationID `json:"conversation_id,omitempty"`
+	OriginDeviceID ConnectorOriginDeviceID `json:"origin_device_id,omitempty"`
+}
+
+// MCPToolDoParams: mcp_tools.do: the same fields as MCPToolCallParams plus request_id, the hub's id for this approved
+// write. The very args the card showed are sent; the program runs the write once for the request_id.
+type MCPToolDoParams struct {
+	Contribution MCPToolName      `json:"contribution"`
+	Args         MCPToolArguments `json:"args,omitempty"`
+	RequestID    MCPToolRequestID `json:"request_id"`
+	// The calling conversation's information categories (health, finance, relationships, emotion, legal_id); empty is
+	// general. Absent means not known (an older hub, a turn not tagged yet): take it for sensitive. Whether the phone
+	// confirms a write stays the hub's decision.
+	Categories     []string                `json:"categories,omitempty"`
+	ConversationID ConnectorConversationID `json:"conversation_id,omitempty"`
+	OriginDeviceID ConnectorOriginDeviceID `json:"origin_device_id,omitempty"`
+}
+
+// MCPToolCallResult: the answer of mcp_tools.call and mcp_tools.do.
+type MCPToolCallResult struct {
+	// The tool's answer for the model, as plain text; it must stand on its own.
+	Text string `json:"text"`
+	// mcp_tools.call only (mcp_tools.do ignores it): pictures for the model after the text, on a hub whose initialize
+	// lists the capability tool_images (an older hub ignores them; the text must stand on its own). At most 16, each a
+	// whole JPEG, PNG or WebP of at most 1 MiB and 2000 pixels a side, together at most 4 MiB and 8 million pixels; the
+	// hub leaves out any over a limit and says so after the text.
+	Images []ConnectorToolImage `json:"images,omitempty"`
+	// mcp_tools.call only (mcp_tools.do ignores it): declarative Views rendered out-of-band inline on the tool call item
+	// in chat (never added to the model's context), on a hub whose initialize lists the capability tool_views. At most 4
+	// views and 128 KiB JSON total; the text must still stand on its own.
+	Views []View `json:"views,omitempty"`
+}
+
+// MCPToolDescribeResult: mcp_tools.describe: the card text the owner approves before the write. The call has no
+// network side effect; an error refuses the write before the owner is asked.
+type MCPToolDescribeResult struct {
+	// The card's text: one or more plain sentences naming what the write will do and what it changes; non-blank, at most
+	// 2000 characters.
+	Summary string `json:"summary"`
 }
 
 // requiredJSONComponent preserves required fields only inside stream payloads.
@@ -10522,6 +11551,109 @@ func (v requiredJSONComponent) MarshalJSON() ([]byte, error) {
 				return out
 			}(),
 		})
+	case "cell_strip":
+		return json.Marshal(struct {
+			plain
+			Shapes []requiredJSONSceneShape `json:"shapes,omitempty"`
+			Cells  []CellItem               `json:"cells"`
+		}{
+			plain: plain(v),
+			Shapes: func() []requiredJSONSceneShape {
+				if v.Shapes == nil {
+					return nil
+				}
+				out := make([]requiredJSONSceneShape, len(v.Shapes))
+				for i, item := range v.Shapes {
+					out[i] = (requiredJSONSceneShape)(item)
+				}
+				return out
+			}(),
+			Cells: v.Cells,
+		})
+	case "matrix_grid":
+		return json.Marshal(struct {
+			plain
+			Columns []TableColumn            `json:"columns"`
+			Shapes  []requiredJSONSceneShape `json:"shapes,omitempty"`
+			Cells   []CellItem               `json:"cells"`
+		}{
+			plain:   plain(v),
+			Columns: v.Columns,
+			Shapes: func() []requiredJSONSceneShape {
+				if v.Shapes == nil {
+					return nil
+				}
+				out := make([]requiredJSONSceneShape, len(v.Shapes))
+				for i, item := range v.Shapes {
+					out[i] = (requiredJSONSceneShape)(item)
+				}
+				return out
+			}(),
+			Cells: v.Cells,
+		})
+	case "diagram":
+		return json.Marshal(struct {
+			plain
+			Alt     string                   `json:"alt"`
+			Nodes   []GraphNode              `json:"nodes"`
+			Shapes  []requiredJSONSceneShape `json:"shapes,omitempty"`
+			ViewBox []float64                `json:"view_box"`
+		}{
+			plain: plain(v),
+			Alt:   v.Alt,
+			Nodes: v.Nodes,
+			Shapes: func() []requiredJSONSceneShape {
+				if v.Shapes == nil {
+					return nil
+				}
+				out := make([]requiredJSONSceneShape, len(v.Shapes))
+				for i, item := range v.Shapes {
+					out[i] = (requiredJSONSceneShape)(item)
+				}
+				return out
+			}(),
+			ViewBox: v.ViewBox,
+		})
+	case "formula":
+		return json.Marshal(struct {
+			plain
+			Shapes []requiredJSONSceneShape `json:"shapes,omitempty"`
+			Terms  []FormulaTerm            `json:"terms"`
+		}{
+			plain: plain(v),
+			Shapes: func() []requiredJSONSceneShape {
+				if v.Shapes == nil {
+					return nil
+				}
+				out := make([]requiredJSONSceneShape, len(v.Shapes))
+				for i, item := range v.Shapes {
+					out[i] = (requiredJSONSceneShape)(item)
+				}
+				return out
+			}(),
+			Terms: v.Terms,
+		})
+	case "control_bar":
+		return json.Marshal(struct {
+			plain
+			Kind   string                   `json:"kind"`
+			Shapes []requiredJSONSceneShape `json:"shapes,omitempty"`
+			Bind   string                   `json:"bind"`
+		}{
+			plain: plain(v),
+			Kind:  v.Kind,
+			Shapes: func() []requiredJSONSceneShape {
+				if v.Shapes == nil {
+					return nil
+				}
+				out := make([]requiredJSONSceneShape, len(v.Shapes))
+				for i, item := range v.Shapes {
+					out[i] = (requiredJSONSceneShape)(item)
+				}
+				return out
+			}(),
+			Bind: v.Bind,
+		})
 	default:
 		return json.Marshal(plain(v))
 	}
@@ -10664,9 +11796,15 @@ var newDef = map[string]func() any{
 	"Contributes":                    func() any { return new(Contributes) },
 	"SkillItem":                      func() any { return new(SkillItem) },
 	"WebShellItem":                   func() any { return new(WebShellItem) },
+	"WebSurfaceItem":                 func() any { return new(WebSurfaceItem) },
 	"PromptItem":                     func() any { return new(PromptItem) },
 	"ThemeColors":                    func() any { return new(ThemeColors) },
 	"ThemeItem":                      func() any { return new(ThemeItem) },
+	"ThemeTokens":                    func() any { return new(ThemeTokens) },
+	"ThemeTokenColors":               func() any { return new(ThemeTokenColors) },
+	"ThemeTokenPalette":              func() any { return new(ThemeTokenPalette) },
+	"ThemeTextSurface":               func() any { return new(ThemeTextSurface) },
+	"ThemeTokenRadii":                func() any { return new(ThemeTokenRadii) },
 	"LookTexts":                      func() any { return new(LookTexts) },
 	"LookAvatarDark":                 func() any { return new(LookAvatarDark) },
 	"LookAvatar":                     func() any { return new(LookAvatar) },
@@ -10688,6 +11826,8 @@ var newDef = map[string]func() any{
 	"MemorySourceItem":               func() any { return new(MemorySourceItem) },
 	"RepositoryLinkLabel":            func() any { return new(RepositoryLinkLabel) },
 	"RoutineFactsItem":               func() any { return new(RoutineFactsItem) },
+	"ScheduleItem":                   func() any { return new(ScheduleItem) },
+	"NotificationCategoryItem":       func() any { return new(NotificationCategoryItem) },
 	"InboxScopeItem":                 func() any { return new(InboxScopeItem) },
 	"ErrorReportsItem":               func() any { return new(ErrorReportsItem) },
 	"TunnelItem":                     func() any { return new(TunnelItem) },
@@ -10711,8 +11851,10 @@ var newDef = map[string]func() any{
 	"AssistantItem":                  func() any { return new(AssistantItem) },
 	"MCPServerItem":                  func() any { return new(MCPServerItem) },
 	"MCPToolItem":                    func() any { return new(MCPToolItem) },
+	"PromptSectionItem":              func() any { return new(PromptSectionItem) },
 	"UIItem":                         func() any { return new(UIItem) },
 	"WebBundle":                      func() any { return new(WebBundle) },
+	"WebBundleActionMetadata":        func() any { return new(WebBundleActionMetadata) },
 	"WebBundleFile":                  func() any { return new(WebBundleFile) },
 	"UIGroup":                        func() any { return new(UIGroup) },
 	"AgentSourceItem":                func() any { return new(AgentSourceItem) },
@@ -10845,6 +11987,13 @@ var newDef = map[string]func() any{
 	"PersonaCard":                    func() any { return new(PersonaCard) },
 	"CardAmount":                     func() any { return new(CardAmount) },
 	"CardPart":                       func() any { return new(CardPart) },
+	"DataModel":                      func() any { return new(DataModel) },
+	"ExprCall":                       func() any { return new(ExprCall) },
+	"SetActionTarget":                func() any { return new(SetActionTarget) },
+	"CellItem":                       func() any { return new(CellItem) },
+	"DiagramNode":                    func() any { return new(DiagramNode) },
+	"FormulaTerm":                    func() any { return new(FormulaTerm) },
+	"ControlBarOption":               func() any { return new(ControlBarOption) },
 	"MessagingComposerMode":          func() any { return new(MessagingComposerMode) },
 	"MessagingLink":                  func() any { return new(MessagingLink) },
 	"MessagingItem":                  func() any { return new(MessagingItem) },
@@ -11213,6 +12362,8 @@ var newDef = map[string]func() any{
 	"UIStreamFailure":                func() any { return new(UIStreamFailure) },
 	"UIStreamServerEnvelope":         func() any { return new(UIStreamServerEnvelope) },
 	"UIPageSnapshot":                 func() any { return new(UIPageSnapshot) },
+	"SurfaceStreamFrame":             func() any { return new(SurfaceStreamFrame) },
+	"SurfaceStreamEnvelope":          func() any { return new(SurfaceStreamEnvelope) },
 	"TranscriptionStartParams":       func() any { return new(TranscriptionStartParams) },
 	"TranscriptionStartResult":       func() any { return new(TranscriptionStartResult) },
 	"TranscriptionAudioParams":       func() any { return new(TranscriptionAudioParams) },
@@ -11296,6 +12447,8 @@ var newDef = map[string]func() any{
 	"RoutineFactsParams":             func() any { return new(RoutineFactsParams) },
 	"RoutineReportSection":           func() any { return new(RoutineReportSection) },
 	"RoutineFactsResult":             func() any { return new(RoutineFactsResult) },
+	"ScheduleRunParams":              func() any { return new(ScheduleRunParams) },
+	"ScheduleRunResult":              func() any { return new(ScheduleRunResult) },
 	"InboxScopeListParams":           func() any { return new(InboxScopeListParams) },
 	"InboxScopeSession":              func() any { return new(InboxScopeSession) },
 	"InboxScope":                     func() any { return new(InboxScope) },
@@ -11303,6 +12456,10 @@ var newDef = map[string]func() any{
 	"InboxScopeChannelsParams":       func() any { return new(InboxScopeChannelsParams) },
 	"InboxScopeChannel":              func() any { return new(InboxScopeChannel) },
 	"InboxScopeChannelsResult":       func() any { return new(InboxScopeChannelsResult) },
+	"MCPToolCallParams":              func() any { return new(MCPToolCallParams) },
+	"MCPToolDoParams":                func() any { return new(MCPToolDoParams) },
+	"MCPToolCallResult":              func() any { return new(MCPToolCallResult) },
+	"MCPToolDescribeResult":          func() any { return new(MCPToolDescribeResult) },
 }
 
 // Call is one call or event of an extension point's protocol (the schemas' x-methods and x-events): who
@@ -11443,6 +12600,10 @@ var Calls = map[string]Call{
 	"code_intel.hover":                {Name: "code_intel.hover", From: "hub", Params: "CodeIntelPositionParams", Result: "CodeIntelHoverResult"},
 	"code_intel.symbols":              {Name: "code_intel.symbols", From: "hub", Params: "CodeIntelFileParams", Result: "CodeIntelSymbolsResult"},
 	"routine_facts.collect":           {Name: "routine_facts.collect", From: "hub", Params: "RoutineFactsParams", Result: "RoutineFactsResult"},
+	"schedule.run":                    {Name: "schedule.run", From: "hub", Params: "ScheduleRunParams", Result: "ScheduleRunResult"},
 	"inbox_scope.list":                {Name: "inbox_scope.list", From: "hub", Params: "InboxScopeListParams", Result: "InboxScopeListResult"},
 	"inbox_scope.channels":            {Name: "inbox_scope.channels", From: "hub", Params: "InboxScopeChannelsParams", Result: "InboxScopeChannelsResult"},
+	"mcp_tools.call":                  {Name: "mcp_tools.call", From: "hub", Params: "MCPToolCallParams", Result: "MCPToolCallResult"},
+	"mcp_tools.describe":              {Name: "mcp_tools.describe", From: "hub", Params: "MCPToolCallParams", Result: "MCPToolDescribeResult"},
+	"mcp_tools.do":                    {Name: "mcp_tools.do", From: "hub", Params: "MCPToolDoParams", Result: "MCPToolCallResult"},
 }

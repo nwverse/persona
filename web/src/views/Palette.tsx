@@ -11,7 +11,7 @@ import { createPortal } from "react-dom";
 import { ago, sessionDisplayTab, sessionTitle, sessionTitleDetail, shortPath, activityOf, tabLabel } from "../lib/format";
 import { useHerdrTabName } from "../lib/agents-display";
 import { appCommands, commandKeys, contextCommands, filterCommands, inboxHits, matchPaletteWords, orderGroups, parseQuery, placeHits, openPaletteWith, setPaletteQuery, terminalHits, usePalette, type InboxHit, type MachinePanes, type PaletteCommand, type PaletteContext, type PlaceHit, type PlaceInput, type TerminalHit } from "../lib/palette";
-import { isDone, itemRoute, useInbox, type InboxItem } from "../lib/inbox";
+import { isDone, itemRoute, needFullInbox, useInbox, type InboxItem } from "../lib/inbox";
 import { useNavPages, type NavPage } from "./Sidebar";
 import { NavPageIcon } from "./extensions/NavPageIcon";
 import type { EvidenceSnippet } from "../lib/agent-chatlist-filter";
@@ -560,6 +560,7 @@ function DefaultFilesBridge(props: Omit<PaletteViewProps, "resolvedFiles">) {
 
 function PaletteView({
   open,
+  inboxItems: controlledInboxItems,
   onClose,
   onNewAgent,
   pane,
@@ -657,6 +658,8 @@ function PaletteView({
   const agentSearch = saved.module;
   // `machine:`, `project:`, `is:pinned`, `since:`… speak of Agent sessions: with one, only they are listed (#6589)
   const operators = mode === "jump" && Boolean(agentSearch?.hasSearchOperators(text));
+  const listsInbox = open && mode === "jump" && !operators && controlledInboxItems === undefined;
+  useEffect(() => { if (listsInbox) needFullInbox(); }, [listsInbox]);
   const [selection, setSelection] = useState<{ query: string; key: string }>({ query: q, key: "" });
   const [box, setBox] = useState<{ top: number; height: number } | null>(null);
   const formatHref = resolveHref ?? (onNavigate ? JSON.stringify : href);
@@ -680,6 +683,8 @@ function PaletteView({
     () => [
       ...(hasAssistant ? [{ key: "persona", title: t("palette.place_persona"), icon: "home" as const, to: { name: "persona" } as Route }, { key: "history", title: t("sidebar.all_chats"), icon: "list" as const, to: { name: "history" } as Route }] : []),
       ...pages.map((p) => ({ key: p.k, title: p.label, icon: p.icon, ...(p.navIconUrl ? { navIconUrl: p.navIconUrl } : {}), to: p.to })),
+      // the Inbox's History tab, which was the Notifications page (#22964): "Notifications" still finds it
+      ...(pages.some((p) => p.k === "inbox") ? [{ key: "inbox-history", title: t("palette.place_inbox_history"), icon: "bell" as const, to: { name: "inbox", view: "history" } as Route }] : []),
       // the Sessions and Terminal page's Terminals list (#4754): every plain terminal, to open one and type
       ...(panesOn ? [{ key: "terminals", title: t("palette.place_terminals"), icon: "terminal" as const, to: { name: "terminal", view: "terminals" } as Route }] : []),
     ].map((p) => ({ ...p, words: agentSearch?.placeWords(p.key) ?? "" })),

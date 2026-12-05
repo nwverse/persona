@@ -165,7 +165,7 @@ type durableDeletionCountingStore struct {
 }
 
 func newDurableDeletionCountingStore() *durableDeletionCountingStore {
-	return &durableDeletionCountingStore{memStore: &memStore{vals: map[string][]byte{}}}
+	return &durableDeletionCountingStore{memStore: &memStore{}}
 }
 
 func (st *durableDeletionCountingStore) Setting(ctx context.Context, key string, v any) (bool, error) {
@@ -557,7 +557,7 @@ const sealedCompaction = "This conversation was compacted natively by <account>:
 
 // extensionDo is a request of an extension's token, the hub naming the extension.
 func extensionDo(e *todoEnv, method, path, body string) *httptest.ResponseRecorder {
-	r := httptest.NewRequest(method, path, strings.NewReader(body))
+	r := asApp(httptest.NewRequest(method, path, strings.NewReader(body)))
 	r.Header.Set(RoleHeader, roleExtension)
 	r.Header.Set(ExtensionHeader, "example-mover")
 	w := httptest.NewRecorder()
@@ -1629,7 +1629,7 @@ func (st *ownerBuiltinTestStore) PutSettings(ctx context.Context, values map[str
 	return nil
 }
 
-func (st *ownerBuiltinTestStore) CompareSetting(_ context.Context, key string, revision int64, value any) (bool, error) {
+func (st *ownerBuiltinTestStore) CompareSetting(ctx context.Context, key string, revision int64, value any) (bool, error) {
 	if st.down() {
 		return false, errors.New("database unavailable")
 	}
@@ -1637,25 +1637,23 @@ func (st *ownerBuiltinTestStore) CompareSetting(_ context.Context, key string, r
 	if err != nil {
 		return false, err
 	}
-	st.memStore.mu.Lock()
-	defer st.memStore.mu.Unlock()
-	var current struct {
-		Revision int64 `json:"revision"`
-	}
-	if len(st.memStore.vals[key]) > 0 {
-		if err := json.Unmarshal(st.memStore.vals[key], &current); err != nil {
-			return false, err
+	written := false
+	_, err = st.memStore.UpdateSetting(ctx, key, func(stored json.RawMessage) (json.RawMessage, error) {
+		var current struct {
+			Revision int64 `json:"revision"`
 		}
-	}
-	if current.Revision != revision {
-		return false, nil
-	}
-	if st.memStore.vals == nil {
-		st.memStore.vals = map[string][]byte{}
-	}
-	st.memStore.vals[key] = raw
-	st.memStore.puts++
-	return true, nil
+		if len(stored) > 0 {
+			if err := json.Unmarshal(stored, &current); err != nil {
+				return nil, err
+			}
+		}
+		if current.Revision != revision {
+			return nil, nil
+		}
+		written = true
+		return raw, nil
+	})
+	return written && err == nil, err
 }
 
 func ownerBuiltinService(t *testing.T) (*Service, *fakeHub, *downStore, *ownerActionBook) {
@@ -2040,9 +2038,8 @@ func (c *countingRelayStore) relayWrites() int {
 }
 
 func (c *countingRelayStore) relayRaw() []byte {
-	c.memStore.mu.Lock()
-	defer c.memStore.mu.Unlock()
-	return slices.Clone(c.memStore.vals[relayKey])
+	stored, _ := c.memStore.Raw(relayKey)
+	return slices.Clone(stored)
 }
 
 func requestSendParams(t *testing.T, s *Service, machine, id string, params map[string]any) (map[string]any, error) {

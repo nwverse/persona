@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import { MODULES } from "../modules";
 import { clearAtQuery } from "./chat-scroll-fsm";
 import { cardState, focusedCard, focusedCardKey } from "./card-focus";
-import { navigate, parse, showsSession, subscribeRoute, syncRouteAfterReplace } from "./router";
+import { navigate, parse, routePath, showsSession, subscribeRoute, syncRouteAfterReplace } from "./router";
 // the health module, when this run has it (the core-only lane, #13932, runs with no module)
 const HEALTH = MODULES.some((m) => m.id === "health");
 
@@ -21,6 +21,18 @@ describe("showsSession", () => {
 it("opens a request by its own id without inventing a session", () => {
   expect(parse("/requests/request-one")).toEqual({ name: "request", id: "request-one" });
   expect(showsSession(parse("/requests/request-one"), "example-computer", "")).toBe(false);
+});
+
+it("keeps safe UI when replacing a deep link with its SPA route", () => {
+  const replaceState = vi.fn();
+  vi.stubGlobal("location", new URL("https://hub.example.test/s/m1/abc?safe_ui=1"));
+  vi.stubGlobal("history", { state: null, replaceState });
+  try {
+    navigate("/persona/c1?at=i1%230#latest", true);
+    expect(replaceState).toHaveBeenCalledWith(null, "", "/persona/c1?at=i1%230&safe_ui=1#latest");
+  } finally {
+    vi.unstubAllGlobals();
+  }
 });
 
 describe("a Persona chat opened at a message (#6283)", () => {
@@ -95,6 +107,22 @@ describe("a Persona chat opened at a message (#6283)", () => {
   });
 });
 
+describe("the Inbox's History tab (#22964)", () => {
+  it("has an address of its own, landing on a record when one is named", () => {
+    expect(parse("/inbox", "?view=history")).toEqual({ name: "inbox", view: "history" });
+    expect(parse("/inbox", "?view=history&focus=ntf_1")).toEqual({ name: "inbox", view: "history", focus: "ntf_1" });
+    expect(routePath({ name: "inbox", view: "history" })).toBe("/inbox?view=history");
+    expect(routePath({ name: "inbox", view: "history", focus: "run:r 1" })).toBe("/inbox?view=history&focus=run%3Ar%201");
+    expect(parse("/inbox", "?view=history&focus=run%3Ar%201")).toEqual({ name: "inbox", view: "history", focus: "run:r 1" });
+    // an opened item is the list's
+    expect(parse("/inbox/item_1", "?view=history")).toEqual({ name: "inbox", id: "item_1" });
+  });
+  it("is where the former Notifications page's addresses go", () => {
+    expect(parse("/notifications")).toEqual({ name: "inbox", view: "history" });
+    expect(parse("/notifications/ntf_1")).toEqual({ name: "inbox", view: "history", focus: "ntf_1" });
+  });
+});
+
 describe("an address that is no page (web usability audit item 42)", () => {
   it("is not found, keeping the address as it came, instead of Overview", async () => {
     const { routePath } = await import("./router");
@@ -109,9 +137,17 @@ describe("an address that is no page (web usability audit item 42)", () => {
   it("leaves every page's own address alone", () => {
     expect(parse("/")).toEqual({ name: "persona" });
     expect(parse("/overview")).toEqual({ name: "home" });
-    for (const path of ["/inbox", "/inbox/nope", "/messages", "/messages/oc_1", "/kb", "/kb/x/y", "/todos", "/settings", "/machines", "/machines/nope", "/a", "/a/nope", "/agents", "/agents/archived", "/history", ...(HEALTH ? ["/health"] : []), "/routines", "/assistant", "/terminal", "/subscriptions", "/workspace-board", "/plugin/x/y", "/persona/new"]) {
+    for (const path of ["/inbox", "/inbox/nope", "/messages", "/messages/oc_1", "/kb", "/kb/x/y", "/todos", "/settings", "/machines", "/machines/nope", "/a", "/a/nope", "/agents", "/agents/archived", "/history", ...(HEALTH ? ["/health"] : []), "/routines", "/assistant", "/terminal", "/subscriptions", "/workspace-board", "/plugin/x/y", "/persona/new", "/authorize-browser"]) {
       expect(parse(path).name, path).not.toBe("not-found");
     }
+  });
+
+  it("parses authorize-browser from path or hash fragment (#19490)", async () => {
+    const { routePath } = await import("./router");
+    expect(parse("/authorize-browser", "?request=req-1")).toEqual({ name: "authorize-browser", request: "req-1" });
+    expect(parse("/", "", "#/authorize-browser?request=req-2")).toEqual({ name: "authorize-browser", request: "req-2" });
+    expect(parse("/", "", "#/authorize-browser")).toEqual({ name: "authorize-browser" });
+    expect(routePath({ name: "authorize-browser", request: "req-1" })).toBe("/authorize-browser?request=req-1");
   });
 });
 

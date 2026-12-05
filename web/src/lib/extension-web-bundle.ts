@@ -8,9 +8,13 @@
 //   - Only a matching PASS receipt for the exact (digest, revision) unlocks owner authorization;
 //   - HIGH_RISK and INCOMPLETE receipts hard-block authorization (no bypass);
 //   - Any digest/revision mismatch (such as an extension upgrade) drops authorization back to unreviewed.
-import { api, enc } from "./api";
-import { extRoot } from "./extension-api";
+import { api, ApiError, enc } from "./api";
+import { t } from "../i18n";
 import { stampedHeaders } from "./manager-choice";
+import { ACTION_BYTES_MOST } from "./html-runtime/limits";
+import type { ActionPayload, ActionResult, BundleResources } from "./html-runtime/protocol";
+
+export const WEB_BUNDLE_GRANT_REVOKED = "extensions.web_bundle_grant_revoked";
 
 /** Server-derived 3-state authorization model for custom extension Web pages (PR 3). */
 export type WebBundleAuthState = "unreviewed" | "reviewed_pending_owner" | "enabled";
@@ -47,8 +51,8 @@ export interface WebBundleFileEntry {
 
 export interface StaticScanFinding {
   id: string;
-  code: string;
-  severity: StaticScanSeverity;
+  code?: string;
+  severity?: StaticScanSeverity;
   path?: string;
   line?: number;
   summary: string;
@@ -66,7 +70,7 @@ export interface WebBundleReviewReceipt {
   receipt_id: string;
   /** Bound page digest D = sha256(owner, manager, install, extension_id, page_id, tier, entry, sorted files, contract[, backend_digest]). */
   digest: string;
-  revision: number;
+  revision: string;
   verdict: WebBundleReviewVerdict;
   /** Plain-text risk report produced by the owner's restricted Agent. Rendered strictly as plain text, never HTML/Markdown. */
   report: string;
@@ -77,6 +81,17 @@ export interface WebBundleReviewReceipt {
   reviewed_at: string;
   /** Bound backend executable digest for Tier 2 privileged pages. */
   backend_artifact_digest?: string;
+}
+
+export interface WebBundleReviewerSelection {
+  provider: string;
+  model?: string;
+  effort?: string;
+}
+
+export interface WebBundleReviewOption extends WebBundleReviewerSelection {
+  label: string;
+  default?: boolean;
 }
 
 export interface WebBundleReviewJob {
@@ -103,28 +118,36 @@ export interface WebBundlePageStatus {
   /** Server-derived 3-state status: unreviewed | reviewed_pending_owner | enabled. */
   state: WebBundleAuthState;
   digest: string;
-  revision: number;
+  revision: string;
+  activation_id?: string;
+  grant_id?: string;
+  backend_artifact_digest?: string;
   previous_digest?: string;
   upgraded?: boolean;
   /** Explicit allowlisted backend action names (empty for Tier 1 static pages). */
   allowed_actions: string[];
+  confirm_actions?: string[];
+  destructive_actions?: string[];
   /** Declarative fallback UI page id in the same extension, when declared. */
   fallback_ui?: string;
   files: WebBundleFileEntry[];
   static_findings: StaticScanFinding[];
   receipt?: WebBundleReviewReceipt;
   review_job?: WebBundleReviewJob;
+  review_options?: WebBundleReviewOption[];
   authorized_at?: string;
 }
 
 export interface WebBundlePayload {
   digest: string;
-  revision: number;
+  revision: string;
   entry: string;
   /** Entry HTML bytes decoded as UTF-8. */
   html: string;
   /** Host-served allowlisted local image assets: normalized relative path -> data:image/(png|webp|jpeg);base64,... */
   assets: Record<string, string>;
+  /** Local executable and style text from the same seal, passed as data to QuickJS. */
+  resources?: BundleResources;
 }
 
 /** UI gate state derived strictly from the server snapshot, receipt, and active review job. */
@@ -210,7 +233,7 @@ const SEVERITY_RANK: Record<StaticScanSeverity, number> = { critical: 4, high: 3
 export function highestFindingSeverity(findings: readonly StaticScanFinding[]): StaticScanSeverity | null {
   let best: StaticScanSeverity | null = null;
   for (const f of findings) {
-    if (!best || SEVERITY_RANK[f.severity] > SEVERITY_RANK[best]) best = f.severity;
+    if (f.severity && (!best || SEVERITY_RANK[f.severity] > SEVERITY_RANK[best])) best = f.severity;
   }
   return best;
 }
@@ -229,52 +252,276 @@ export function formatByteSize(bytes: number): string {
   return `${(n / (1024 * 1024)).toFixed(2)} MB`;
 }
 
+/** Stable identity key for matching a selected reviewer across status refreshes. */
+export function reviewOptionKey(selection: WebBundleReviewerSelection): string {
+  return JSON.stringify([selection.provider, selection.model ?? "", selection.effort ?? ""]);
+}
+
+/** Strips display metadata (`label`, `default`) and omits empty optional fields for strict Hub JSON decoding. */
+export function serializeReviewerSelection(
+  reviewer?: WebBundleReviewerSelection | null,
+): WebBundleReviewerSelection | undefined {
+  if (!reviewer) return undefined;
+  const provider = text(reviewer.provider);
+  if (!provider || !provider.trim()) return undefined;
+  const model = text(reviewer.model)?.trim() ? reviewer.model : undefined;
+  const effort = text(reviewer.effort)?.trim() ? reviewer.effort : undefined;
+  return {
+    provider,
+    ...(model ? { model } : {}),
+    ...(effort ? { effort } : {}),
+  };
+}
+
+/** Picks the server-marked default review option, falling back to the first option when none is marked default. */
+export function defaultReviewOption(options?: readonly WebBundleReviewOption[]): WebBundleReviewOption | undefined {
+  if (!options?.length) return undefined;
+  return options.find((opt) => opt.default) ?? options[0];
+}
+
+/** Keeps an existing manual selection while it stays in `options`, otherwise falls back to the current default. */
+export function reconcileReviewerSelection(
+  options?: readonly WebBundleReviewOption[],
+  current?: WebBundleReviewerSelection | null,
+): WebBundleReviewOption | undefined {
+  if (!options?.length) return undefined;
+  if (current) {
+    const key = reviewOptionKey(current);
+    const match = options.find((opt) => reviewOptionKey(opt) === key);
+    if (match) return match;
+  }
+  return defaultReviewOption(options);
+}
+
 // ── Mockable Hub API Client Adapter ──
+
+type OwnerDecision = Pick<WebBundlePageStatus, "digest" | "revision"> & { manager?: string };
+
+export type StartWebBundleReviewOptions = OwnerDecision & { reviewer?: WebBundleReviewerSelection };
+
+export interface WebBundleActionBinding {
+  digest: string;
+  page_revision: string;
+  activation_id: string;
+  grant_id: string;
+  backend_artifact_digest: string;
+}
+
+type InvokeAction = WebBundleActionBinding & {
+  payload: ActionPayload;
+  confirmed: boolean;
+  signal: AbortSignal;
+  manager?: string;
+};
 
 export interface ExtensionWebBundleClient {
   getStatus(extensionId: string, pageId: string, manager?: string): Promise<WebBundlePageStatus>;
-  startReview(extensionId: string, pageId: string, opts: { digest: string; revision: number; manager?: string }): Promise<WebBundleReviewJob>;
-  authorize(extensionId: string, pageId: string, opts: { digest: string; revision: number; receiptId: string; manager?: string }): Promise<WebBundlePageStatus>;
-  revoke(extensionId: string, pageId: string, opts?: { manager?: string }): Promise<WebBundlePageStatus>;
-  loadBundle(extensionId: string, pageId: string, opts: { digest: string; manager?: string }): Promise<WebBundlePayload>;
+  startReview(extensionId: string, pageId: string, opts: StartWebBundleReviewOptions): Promise<WebBundlePageStatus>;
+  authorize(extensionId: string, pageId: string, opts: OwnerDecision): Promise<WebBundlePageStatus>;
+  revoke(extensionId: string, pageId: string, opts: OwnerDecision): Promise<WebBundlePageStatus>;
+  loadBundle(extensionId: string, pageId: string, opts: { digest: string; manager?: string; signal?: AbortSignal }): Promise<WebBundlePayload>;
+  invokeAction(extensionId: string, pageId: string, action: string, opts: InvokeAction): Promise<ActionResult>;
 }
 
 export const webBundleRoot = (extensionId: string, pageId: string) =>
-  `${extRoot()}/${enc(extensionId)}/-/web-bundles/${enc(pageId)}`;
+  `/extensions/${enc(extensionId)}/-/web-bundles/${enc(pageId)}`;
+
+const runtimeRoot = (extensionId: string, pageId: string) =>
+  `/extensions/${enc(extensionId)}/web-bundles/${enc(pageId)}`;
+
+export function actionBinding(status: WebBundlePageStatus): WebBundleActionBinding | undefined {
+  const { digest, revision, activation_id, grant_id, backend_artifact_digest } = status;
+  if (status.tier === "privileged" && activation_id && grant_id && backend_artifact_digest) {
+    return { digest, page_revision: revision, activation_id, grant_id, backend_artifact_digest };
+  }
+}
+
+export function isWebBundleUseRejected(error: unknown): boolean {
+  return error instanceof ApiError && [403, 404, 409].includes(error.status) &&
+    ["web_bundle_stale", "web_bundle_needs_pass", "web_bundle_not_found", "web_bundle_owner_required"].includes(error.code ?? "");
+}
+
+export function isInvalidWebBundleReviewerError(error: unknown): boolean {
+  return error instanceof ApiError && error.status === 400 && error.code === "web_bundle_invalid_reviewer";
+}
+
+function fields(value: unknown): Record<string, unknown> {
+  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
+}
+
+function list(value: unknown): readonly unknown[] {
+  return Array.isArray(value) ? value : [];
+}
+
+function names(value: unknown): string[] {
+  return list(value).filter((item): item is string => typeof item === "string");
+}
+
+function text(value: unknown): string | undefined {
+  return typeof value === "string" && value ? value : undefined;
+}
+
+function parseReviewOptions(value: unknown): WebBundleReviewOption[] | undefined {
+  let seenDefault = false;
+  const seenKeys = new Set<string>();
+  const options = list(value).map(fields).flatMap((item): WebBundleReviewOption[] => {
+    const provider = text(item.provider);
+    const label = text(item.label);
+    if (!provider || !provider.trim() || !label || !label.trim()) return [];
+    const model = text(item.model)?.trim() ? text(item.model) : undefined;
+    const effort = text(item.effort)?.trim() ? text(item.effort) : undefined;
+    const selection: WebBundleReviewerSelection = {
+      provider,
+      ...(model ? { model } : {}),
+      ...(effort ? { effort } : {}),
+    };
+    const key = reviewOptionKey(selection);
+    if (seenKeys.has(key)) return [];
+    seenKeys.add(key);
+    const isDefault = item.default === true && !seenDefault;
+    if (isDefault) seenDefault = true;
+    return [{
+      ...selection,
+      label,
+      ...(isDefault ? { default: true } : {}),
+    }];
+  });
+  return options.length > 0 ? options : undefined;
+}
+
+function bundleFiles(raw: Record<string, unknown>): WebBundleFileEntry[] {
+  const changes = new Map<string, { before?: string; after?: string }>();
+  for (const change of list(raw.upgrade_diff).map(fields)) {
+    const path = text(change.path);
+    if (path) changes.set(path, { before: text(change.before), after: text(change.after) });
+  }
+  const files = list(raw.files).map(fields).flatMap((file): WebBundleFileEntry[] => {
+    const path = text(file.path);
+    const sha256 = text(file.sha256);
+    if (!path || !sha256 || typeof file.bytes !== "number") return [];
+    const change = changes.get(path);
+    return [{
+      path, sha256, bytes: file.bytes, previous_sha256: change?.before,
+      diff: !change ? "unchanged" : change.before ? "modified" : "added",
+    }];
+  });
+  for (const [path, change] of changes) {
+    if (change.before && !change.after) {
+      files.push({ path, sha256: change.before, previous_sha256: change.before, bytes: 0, diff: "removed" });
+    }
+  }
+  return files;
+}
+
+function projectHubStatus(value: unknown, extensionId: string, pageId: string): WebBundlePageStatus {
+  const raw = fields(value);
+  const identity = fields(raw.identity);
+  const digest = text(raw.digest);
+  const revision = text(raw.page_revision);
+  const activation = text(raw.activation_id);
+  const entry = text(raw.entry);
+  const { state, tier } = raw;
+  if (identity.extension_id !== extensionId || identity.page_id !== pageId || !digest || !revision || !activation || !entry ||
+      (state !== "unreviewed" && state !== "reviewed_pending_owner" && state !== "enabled") ||
+      (tier !== "static" && tier !== "privileged")) {
+    throw new Error(t("extensions-webbundle.runtime_crash"));
+  }
+  const report = text(raw.risk_report) ?? "";
+  const recorded = fields(raw.receipt);
+  const id = text(recorded.id);
+  const at = text(recorded.created_at);
+  const verdict = recorded.verdict;
+  const receipt: WebBundleReviewReceipt | undefined = id && at && recorded.activation_id === activation && recorded.digest === digest &&
+    (verdict === "PASS" || verdict === "HIGH_RISK" || verdict === "INCOMPLETE")
+    ? { receipt_id: id, digest, revision, verdict, report, reviewed_at: at, backend_artifact_digest: text(raw.backend_artifact_digest),
+      review_session_id: text(recorded.session_id), review_machine_id: text(recorded.machine_id) }
+    : undefined;
+  const grant = fields(raw.grant);
+  const grantId = text(grant.id);
+  const authorizedAt = grantId && receipt?.verdict === "PASS" && grant.receipt_id === receipt.receipt_id &&
+    grant.digest === digest && grant.page_revision === revision ? text(grant.granted_at) : undefined;
+  const publisher = text(raw.publisher);
+  const job = text(raw.review_job_id);
+  const reviewOptions = parseReviewOptions(raw.review_options);
+  const files = bundleFiles(raw);
+  const contract = fields(raw.action_contract);
+  return {
+    extension_id: extensionId,
+    extension_name: text(raw.extension_name) ?? extensionId,
+    page_id: pageId,
+    page_title: text(raw.page_title) ?? pageId,
+    publisher: publisher && publisher !== "unsigned" ? { verified: true, name: publisher } : { verified: false },
+    tier,
+    entry,
+    state: state === "enabled" && !authorizedAt ? "unreviewed" : state,
+    digest,
+    revision,
+    activation_id: activation,
+    grant_id: authorizedAt ? grantId : undefined,
+    backend_artifact_digest: text(raw.backend_artifact_digest),
+    allowed_actions: Array.isArray(raw.action_contract) ? names(raw.action_contract) : names(contract.allowed_actions),
+    confirm_actions: names(contract.confirm_actions),
+    destructive_actions: names(contract.destructive_actions),
+    files,
+    upgraded: files.some((file) => file.previous_sha256),
+    static_findings: list(fields(raw.static_scan_summary).findings).flatMap((finding, index) =>
+      typeof finding === "string" ? [{ id: String(index), summary: finding }] : []),
+    receipt,
+    review_job: job ? { job_id: job, status: "running", digest, message: report } : undefined,
+    ...(reviewOptions ? { review_options: reviewOptions } : {}),
+    authorized_at: authorizedAt,
+  };
+}
 
 /** Default Hub HTTP adapter wired to PR 2/3 extension Web bundle endpoints. */
 export function createHubWebBundleClient(): ExtensionWebBundleClient {
+  async function decide(
+    extensionId: string,
+    pageId: string,
+    action: "review" | "authorize" | "revoke",
+    opts: OwnerDecision,
+    extra?: Record<string, unknown>,
+  ) {
+    const response = await api<unknown>(`${webBundleRoot(extensionId, pageId)}/${action}`, {
+      method: "POST",
+      json: { digest: opts.digest, page_revision: opts.revision, ...extra },
+      headers: stampedHeaders(opts.manager),
+    });
+    return projectHubStatus(response, extensionId, pageId);
+  }
   return {
-    getStatus(extensionId, pageId, manager) {
-      return api<WebBundlePageStatus>(`${webBundleRoot(extensionId, pageId)}/status`, {
+    async getStatus(extensionId, pageId, manager) {
+      const response = await api<unknown>(webBundleRoot(extensionId, pageId), {
         headers: stampedHeaders(manager),
+        dedupe: false,
       });
+      return projectHubStatus(response, extensionId, pageId);
     },
     startReview(extensionId, pageId, opts) {
-      return api<WebBundleReviewJob>(`${webBundleRoot(extensionId, pageId)}/review`, {
-        method: "POST",
-        json: { digest: opts.digest, revision: opts.revision },
-        headers: stampedHeaders(opts.manager),
-      });
+      const reviewer = serializeReviewerSelection(opts.reviewer);
+      return decide(extensionId, pageId, "review", opts, reviewer ? { reviewer } : undefined);
     },
     authorize(extensionId, pageId, opts) {
-      return api<WebBundlePageStatus>(`${webBundleRoot(extensionId, pageId)}/authorize`, {
-        method: "POST",
-        json: { digest: opts.digest, revision: opts.revision, receipt_id: opts.receiptId, confirmed: true },
-        headers: stampedHeaders(opts.manager),
-      });
+      return decide(extensionId, pageId, "authorize", opts);
     },
     revoke(extensionId, pageId, opts) {
-      return api<WebBundlePageStatus>(`${webBundleRoot(extensionId, pageId)}/revoke`, {
-        method: "POST",
-        json: {},
-        headers: stampedHeaders(opts?.manager),
-      });
+      return decide(extensionId, pageId, "revoke", opts);
     },
     loadBundle(extensionId, pageId, opts) {
       const q = new URLSearchParams({ digest: opts.digest });
-      return api<WebBundlePayload>(`${webBundleRoot(extensionId, pageId)}/payload?${q}`, {
+      return api<WebBundlePayload>(`${runtimeRoot(extensionId, pageId)}/payload?${q}`, {
         headers: stampedHeaders(opts.manager),
+        signal: opts.signal,
+        dedupe: false,
+      });
+    },
+    async invokeAction(extensionId, pageId, action, { manager, signal, ...intent }) {
+      const json = { ...intent, user_gesture: true };
+      if (new TextEncoder().encode(JSON.stringify(json)).length > ACTION_BYTES_MOST) {
+        throw new Error(t("extensions-webbundle.action_too_large"));
+      }
+      return api<ActionResult>(`${runtimeRoot(extensionId, pageId)}/actions/${enc(action)}`, {
+        method: "POST", json, headers: stampedHeaders(manager), signal,
       });
     },
   };

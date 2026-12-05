@@ -82,6 +82,8 @@ const (
 	Sessions = "sessions"
 	// SessionEchoStatus supports checking and conditionally resending a held message by its client_msg_id.
 	SessionEchoStatus = "session_echo_status"
+	// SessionImagePreview supports the optional preview long edge in session.image.
+	SessionImagePreview = "session_image_preview_v1"
 	// ModelConfiguration: assistant.send / assistant.warm / session.start / session.send take a launcher's model and
 	// model_fingerprint (docs/assistant/model-config.md). Older nodes said so with node.info's model_configuration.
 	ModelConfiguration = "model_configuration"
@@ -190,6 +192,8 @@ const (
 	// ModelRun: model.run, an API purpose's request answered by a launcher's CLI run headless on this computer
 	// (docs/assistant/model-config.md "Running API purposes on a launcher").
 	ModelRun = "model_run"
+	// WebBundleReviewModels adds Codex and built-in agy to the isolated Web bundle review RPC.
+	WebBundleReviewModels = "web_bundle_review_models"
 	// LauncherSwitchNow: session.send takes switch_now, the assistant's agent_switch (#5973): the switch it picked is
 	// carried out with that message now, or the message is refused (switch_busy and the other switch codes) with
 	// nothing typed and the switch dropped. A node without it would take the message as apply_switch alone: typed on the
@@ -199,6 +203,10 @@ const (
 	// moment before is carried out with no message, or refused (switch_busy and the other switch codes) with nothing
 	// done and the switch dropped.
 	LauncherSwitchIdle = "launcher_switch_idle"
+	// SessionClear restarts an idle terminal Agent with an empty conversation in its existing pane.
+	SessionClear = "session_clear"
+	// MethodSessionClear is the terminal Agent context reset operation.
+	MethodSessionClear = "session.clear"
 	// PaneCwd: panes.new takes cwd, a folder to start the new terminal in (the file page's Open Terminal Here, #5832);
 	// without it the hub answers node_outdated rather than open the terminal somewhere else.
 	PaneCwd = "pane_cwd"
@@ -266,6 +274,8 @@ const (
 	// StartOpID: session.start and session.start.work record op_id on the started session (persisted via state.put)
 	// and answer start.status for reconnect reconciliation of held Agent starts (#10674).
 	StartOpID = "start_op_id_v1"
+	// StartIdempotency reserves session.start's idempotency_key on disk before dispatch.
+	StartIdempotency = "start_idempotency_v1"
 	// OrcaBots: the node answers agentbot.roster and agentbot.items, and agentbot.describe / history / send take a
 	// bot_id they resolve to the bot's open Home Chat (docs/integrations/orca.md "Bots found on a computer",
 	// #16891). Without it the manager finds no bots there; endpoints registered by hand work as before.
@@ -391,7 +401,7 @@ const OwnerLines = "owner_lines_v1"
 const MarkdownCloseout = "closeout.markdown.v1"
 
 // Announced is what a node built from this code announces.
-var Announced = []string{MarkdownCloseout, TaskWorkspace, ScratchWorkspace, TaskInstructions, SourcePermissions, OwnerControls, SessionSkills, ShareProjection, CreationReceipt, PersonaContracts, ManagerUpdateInventory, MCPWait, Sessions, SessionExists, SessionEchoStatus, ModelConfiguration, AssistantConfigDir, AssistantSupervisionInstructions, AssistantSegmentClear, AssistantServiceTier, SessionStartSpeed, SessionStartServiceTier, SessionStartModelAliases, TaskExecution, TaskInput, NodeUpdate, Engines, MachineUID, HerdrServer, PluginNodeCall, Ultracode, HealthSpaces, Preview, SecretRun, SecretRunEnv, Clipboard, SecretEnv, LauncherSwitch, ModelHTTP, EngineSwitch, ModelRun, LauncherSwitchNow, LauncherSwitchIdle, PaneCwd, NodeUpdateIdle, NodeUpdateDrain, PaneNewSpace, MachineDiagnose, MachineStorageUsage, StartGoal, StartContinue, LauncherCheckAssistantTurn, StartAnswer, AssistantToolSearchFallback, AgentDirsBlocked, HerdrSessionsBlocked, PersonaStartedSessionsOnly, NodeLanes, ResumeOutsideHealth, DenyDirs, StartOpID, OrcaBots, NodeInstance, BrowserSiteAllowlist, NetTunnel, BrowserSecretFill, SecretEnvLaunchers, ComputerSecretFill, OwnerLines}
+var Announced = []string{MarkdownCloseout, TaskWorkspace, ScratchWorkspace, TaskInstructions, SourcePermissions, OwnerControls, SessionSkills, ShareProjection, CreationReceipt, PersonaContracts, ManagerUpdateInventory, MCPWait, Sessions, SessionExists, SessionEchoStatus, SessionImagePreview, ModelConfiguration, AssistantConfigDir, AssistantSupervisionInstructions, AssistantSegmentClear, AssistantServiceTier, SessionStartSpeed, SessionStartServiceTier, SessionStartModelAliases, TaskExecution, TaskInput, NodeUpdate, Engines, MachineUID, HerdrServer, PluginNodeCall, Ultracode, HealthSpaces, Preview, SecretRun, SecretRunEnv, Clipboard, SecretEnv, LauncherSwitch, ModelHTTP, EngineSwitch, ModelRun, WebBundleReviewModels, LauncherSwitchNow, LauncherSwitchIdle, SessionClear, PaneCwd, NodeUpdateIdle, NodeUpdateDrain, PaneNewSpace, MachineDiagnose, MachineStorageUsage, StartGoal, StartContinue, LauncherCheckAssistantTurn, StartAnswer, AssistantToolSearchFallback, AgentDirsBlocked, HerdrSessionsBlocked, PersonaStartedSessionsOnly, NodeLanes, ResumeOutsideHealth, DenyDirs, StartOpID, StartIdempotency, OrcaBots, NodeInstance, BrowserSiteAllowlist, NetTunnel, BrowserSecretFill, SecretEnvLaunchers, ComputerSecretFill, OwnerLines}
 
 // NodeInstance: node.info's instance, the node process answering now ({id, pid, started_at}; a new id each time the
 // process starts, an in-place exec included). Older nodes leave both the capability and the field out.
@@ -432,4 +442,15 @@ const ToolVisibility = "tool_visibility"
 type NodeInfoQuery struct {
 	ManagerFeatures  []string `json:"manager_features,omitempty"`
 	RouteEpochPrefix string   `json:"route_epoch_prefix,omitempty"`
+	// Replay: where the last manager's reading of this node's connection stopped, handed over when it stopped
+	// (devices/replay.go). A node that still has that connection writes again, before its answer, the events it wrote
+	// on it after that point (rpc.Unread); an older node ignores it.
+	Replay *ReplayPoint `json:"replay,omitempty"`
+}
+
+// ReplayPoint is a connection's resume token (rpc.Peer.ResumePoint) and the last frame the manager read on it. The
+// token is a credential for that connection: never logged.
+type ReplayPoint struct {
+	Token string `json:"token"`
+	Read  uint64 `json:"read"`
 }

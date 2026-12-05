@@ -9,6 +9,8 @@ const AssistantID = "assistant"
 
 // Capabilities a manager names in manager.hello's capabilities (stable names: never renamed or reused).
 const (
+	// CapabilityBusLanes: the manager can switch the bus to RPC lanes after the hub confirms it.
+	CapabilityBusLanes = "bus_lanes"
 	// CapabilityConfigOwn: the manager reads its own sections of the configuration from its manager.json (owner,
 	// notes, Agents, the knowledge base, the models, a card's wait): the hello does not carry them any more, and a
 	// manager without it runs on its built-in defaults (docs/assistant/managers.md "Configuration").
@@ -86,6 +88,8 @@ const (
 	// (#6282, docs/protocol/protocol.md "Assistant chat search"). The hub lists the assistant_search feature only while
 	// the default manager names it; the apps keep filtering titles and last messages without it.
 	CapabilityAssistantSearch = "assistant_search"
+	// CapabilityFeedTail advertises bounded conversation tail reads in this manager's roster entry.
+	CapabilityFeedTail = "feed_tail"
 	// CapabilityAssistantPages: the manager keeps the assistant's pages (Dashboards, #15017,
 	// docs/assistant/dashboards.md): the reserved extension -pages in GET /api/v1/extensions/-/ui and its pages, the
 	// dashboards switch in GET/PUT /api/v1/assistant and the assistant_pages event. Only the built-in manager names
@@ -152,6 +156,11 @@ const (
 	CapabilityTodoImages = "todo_images"
 )
 
+// BusLanesHello is the hub's matching opt-in, returned only to a manager that offered lanes.
+type BusLanesHello struct {
+	BusLanes bool `json:"bus_lanes,omitempty"`
+}
+
 // ManagerStatus is EventManagerStatus's params: live runtime status a connected manager reports to the hub's roster.
 type ManagerStatus struct {
 	PendingRestart bool `json:"pending_restart"`
@@ -202,7 +211,8 @@ const (
 	EventUpdated             = "manager.updated" // Hello again: hub.json's assistant section or the machines changed
 	EventResync              = "manager.resync"  // {}: report the whole snapshot again
 
-	// EventStartEnded (StartEnded): how an app's start the node ran before answering went (POST /api/v1/sessions).
+	// EventStartEnded (StartEnded): how an app's start the node ran before answering went (POST /api/v1/sessions), and
+	// the session it made in Claude's desktop app, to name.
 	EventStartEnded = "session.start_ended"
 
 	// EventConversationSent (ConversationSent): how an app's message to one of the assistant's conversations went, as
@@ -287,13 +297,15 @@ type HTTPRequest struct {
 	Path       string              `json:"path"`
 	Query      string              `json:"query,omitempty"`
 	Header     map[string][]string `json:"header,omitempty"`
+	// AcceptBodyGzip is set by the hub for buffered replies it can pass through to a gzip-capable app.
+	AcceptBodyGzip bool `json:"accept_body_gzip,omitempty"`
 	// BodyStream is set on MethodHTTPStreamed only, in place of Body: where the body comes from.
 	BodyStream *BodyStream `json:"body_stream,omitempty"`
 	// Body stays the last field: hub/bus_forward.go httpParams appends it to the rest as written.
 	Body []byte `json:"body,omitempty"`
 }
 
-// HTTPResponse is http.request's answer, written back to the app unchanged.
+// HTTPResponse is http.request's answer. Body uses the coding declared in Header, if any.
 type HTTPResponse struct {
 	ShareAuthority *devicewire.ShareAuthority `json:"share_authority,omitempty"`
 	Status         int                        `json:"status"`

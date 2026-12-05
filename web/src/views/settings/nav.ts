@@ -53,6 +53,7 @@ const LEGACY_APPEARANCE_ANCHORS = new Set([
   "turn-loading-icon",
   "turn-loading-surface",
   "conversation-topics-bar",
+  "nav-rail-side",
 ]);
 
 // `hint`: one short line under the category on the phone's list (#3636), so what it holds is clear without opening it.
@@ -94,8 +95,8 @@ export const TAB_INFO: Record<CoreTab, { label: string; icon: IconName; hint: st
 export type NavGroup = "assistant" | "device" | "hub" | "labs";
 export const NAV_GROUPS: { key: NavGroup; tabs: CoreTab[] }[] = [
   { key: "assistant", tabs: ["models", "persona", "prompts", "integrations", "knowledge", "agents"] },
-  { key: "device", tabs: ["general", "appearance", "messaging", "notifications", "shortcuts", "advanced"] },
-  { key: "hub", tabs: ["hub", "avatar"] },
+  { key: "device", tabs: ["general", "appearance", "messaging", "notifications", "shortcuts"] },
+  { key: "hub", tabs: ["hub", "avatar", "advanced"] },
   { key: "labs", tabs: ["labs"] },
 ];
 
@@ -196,6 +197,9 @@ export function redirectLegacySettings(
   if ((currentTab === "advanced" || currentTab === "general") && LEGACY_APPEARANCE_ANCHORS.has(hashAnchor)) {
     changed = true;
     q.set("tab", "appearance");
+  } else if (currentTab === "advanced" && hashAnchor === "outward-confirmation") {
+    changed = true;
+    q.set("tab", "general");
   }
 
   if (!changed) return null;
