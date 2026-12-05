@@ -1993,7 +1993,7 @@ extension AssistantSidebar {
         }
         .background { if !kept { SwipeRowMark() } } // the drawer leaves a drag to the left on it to the row
         .moveDisabled(kept) // the main conversation and the background supervisor keep their places (#23285)
-        .contextMenu {
+        .modifier(SidebarRowMenu(arranges: among != nil, menu: {
             if isMain { MainConversationMenu(key: s.key) } // Compact context, New Main Chat… (#1762)
             if !kept {
                 // A direction is the hub's, for every device (#4331): the long press makes a conversation one, or ends
@@ -2026,7 +2026,7 @@ extension AssistantSidebar {
             if s.status.isLive, !builtIn {
                 Button(role: .destructive) { ui.ending = s } label: { Label("End…", systemImage: Theme.Icon.end) }
             }
-        } preview: {
+        }, preview: {
             // The long-press preview: what it last said (the row itself shows only the title).
             VStack(alignment: .leading, spacing: Theme.Space.s) {
                 Text(title).font(Theme.Font.heading).lineLimit(2)
@@ -2035,7 +2035,7 @@ extension AssistantSidebar {
             }
             .padding(Theme.Space.l)
             .frame(width: Theme.Size.box280, alignment: .leading)
-        }
+        }))
     }
 
     /// The direction status shared by conversation-backed and outside rows. `state` is the row's own conversation state;
@@ -2386,6 +2386,24 @@ nonisolated enum AssistantSidebarSearch {
         return sessions.filter {
             $0.title.range(of: q, options: opts) != nil || ($0.lastText ?? "").range(of: q, options: opts) != nil
                 || (names[$0.sessionID] ?? "").range(of: q, options: opts) != nil
+        }
+    }
+}
+
+/// A conversation row's long-press menu. A row the user can arrange (`arranges`, Recent, #23285) lifts itself, as in
+/// Reminders and Files: the menu opens, and a finger that moves on drags the row instead. Its last message is then not
+/// shown in a preview of its own: with a custom preview the press stays in the menu once it has opened, and the row no
+/// longer drags. The other rows keep that preview.
+private struct SidebarRowMenu<Menu: View, Preview: View>: ViewModifier {
+    let arranges: Bool
+    @ViewBuilder let menu: () -> Menu
+    @ViewBuilder let preview: () -> Preview
+
+    @ViewBuilder func body(content: Content) -> some View {
+        if arranges {
+            content.contextMenu { menu() }
+        } else {
+            content.contextMenu { menu() } preview: { preview() }
         }
     }
 }

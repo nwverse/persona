@@ -77,15 +77,16 @@ final class ConversationOrderUITests: XCTestCase {
         app.launchPinned()
     }
 
-    /// Opens the drawer and waits for Recent's rows; returns the All Chats row (there while the drawer is out).
+    /// Opens the drawer and waits for Recent's rows; returns the All Chats row (there while the drawer is out, under
+    /// Recent: below the fold at the largest text sizes).
     @MainActor @discardableResult private func openSidebar() -> XCUIElement {
         let menu = app.buttons["assistant-sidebar-button"].firstMatch
         let all = app.buttons["sidebar-all-chats"].firstMatch
         XCTAssertTrue(menu.waitForExistence(timeout: 20), "no sidebar button:\n\(app.debugDescription)")
         sleep(1)
         menu.tapCenter()
-        XCTAssertTrue(all.waitForExistence(timeout: 10), "no All Chats row:\n\(app.debugDescription)")
         XCTAssertTrue(rows.firstMatch.waitForExistence(timeout: 10), "no Recent rows:\n\(app.debugDescription)")
+        _ = all.waitForExistence(timeout: 3)
         sleep(1)
         return all
     }
@@ -149,6 +150,32 @@ final class ConversationOrderUITests: XCTestCase {
         XCTAssertGreaterThan(saved.count, 4, "the save left out the conversations the order did not name yet")
         expectRecent(Array(saved.prefix(5)), names, "Recent does not show the saved order")
         XCTAssertTrue(all.isHittable, "the release opened a conversation: the drawer went away")
+    }
+
+    /// All Chats lists by the same order, and a row held there moves the same way, its menu open first (a hold of 1.2 s
+    /// opens it), without opening the conversation.
+    @MainActor func testAllChatsFollowsTheOrderAndAHeldRowMoves() throws {
+        launch()
+        openSidebar().tapCenter()
+        let rows = app.buttons.matching(identifier: "auto-conversation")
+        XCTAssertTrue(rows.firstMatch.waitForExistence(timeout: 10), "All Chats did not open:\n\(app.debugDescription)")
+        sleep(1)
+        let shown = (0..<rows.count).map { rows.element(boundBy: $0) }.filter(\.exists).sorted { $0.frame.minY < $1.frame.minY }
+        XCTAssertGreaterThanOrEqual(shown.count, 4)
+        let names = try titles()
+        XCTAssertTrue(shown[0].label.hasPrefix(names[Chat.spanish] ?? "?"), "All Chats does not start with the order's first chat")
+        shown[0].coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+            .press(forDuration: 1.2, thenDragTo: shown[2].coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.8)),
+                   withVelocity: .slow, thenHoldForDuration: 0.8)
+        let end = Date().addingTimeInterval(10)
+        var saved = try savedOrder()
+        while saved.first == Chat.spanish && Date() < end {
+            usleep(300_000)
+            saved = try savedOrder()
+        }
+        XCTAssertEqual(Array(saved.prefix(4)), [Chat.repair, Chat.trip, Chat.spanish, Chat.water],
+                       "the held row did not land two rows down in All Chats")
+        XCTAssertTrue(rows.firstMatch.exists, "the release opened a conversation: All Chats went away")
     }
 
     /// The row menu: Move Up and Move Down move a row one place (disabled at either end), Use Activity Time goes back to
