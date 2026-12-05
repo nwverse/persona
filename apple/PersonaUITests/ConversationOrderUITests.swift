@@ -160,7 +160,14 @@ final class ConversationOrderUITests: XCTestCase {
     /// All Chats lists by the same order, and a row held there moves the same way, without opening the conversation.
     @MainActor func testAllChatsFollowsTheOrderAndAHeldRowMoves() throws {
         launch()
-        openSidebar().tap() // scrolled into view first: under Recent's five rows it is below the fold
+        // Under Recent's five rows All Chats is below the fold, and the lazy list has not made its row yet: scroll to it.
+        let all = openSidebar()
+        for _ in 0..<4 where !(all.exists && all.isHittable) {
+            app.coordinate(withNormalizedOffset: CGVector(dx: 0.3, dy: 0.75))
+                .press(forDuration: 0.05, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.3, dy: 0.4)))
+            sleep(1)
+        }
+        all.tap()
         let rows = app.buttons.matching(identifier: "auto-conversation")
         XCTAssertTrue(rows.firstMatch.waitForExistence(timeout: 10), "All Chats did not open:\n\(app.debugDescription)")
         sleep(1)
