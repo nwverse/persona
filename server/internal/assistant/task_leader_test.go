@@ -182,30 +182,6 @@ func TestTaskLeaderTaskPlanCallEnforcement(t *testing.T) {
 	refused("a closed task's leader", call("s1", workerArgs(nil)))
 }
 
-func TestLeaderTaskPlanStartHost(t *testing.T) {
-	st := planUpdateStore{&planMemStore{memStore: &memStore{}, plans: map[string]db.TaskPlanRow{}}}
-	s, f := newQuietServiceOn(t, st)
-	f.launcherList = companionLaunchers()
-	startTaskLeader(t, s, f)
-
-	args := workerArgs(map[string]any{"launcher": "agy", "host": "tmux"})
-	res := s.mcpCall(context.Background(), "box", "s1", "task_plan", args, false)
-	if !res.IsError || !strings.Contains(res.Content[0].Text, `host "tmux" is not where an Agent can start`) {
-		t.Fatalf("invalid host: %+v", res)
-	}
-	if got := startHosts(f); !slices.Equal(got, []string{""}) {
-		t.Fatalf("session.start hosts after refusal = %q, want only the leader's start", got)
-	}
-
-	planWorker(t, s, f, map[string]any{"launcher": "agy", "host": " herdr "})
-	putTierProfiles(t, s, "economy", map[string]ModelTier{"agy-work": {Launcher: "agy", Host: new(proto.EngineHerdr)}}, nil)
-	planWorker(t, s, f, map[string]any{"tier": "agy-work"})
-	planWorker(t, s, f, map[string]any{"tier": "agy-work", "host": "agy"})
-	if got := startHosts(f); !slices.Equal(got, []string{"", "herdr", "herdr", "agy"}) {
-		t.Fatalf("session.start hosts = %q, want leader followed by explicit, inherited and overridden worker hosts", got)
-	}
-}
-
 // A worker whose own supervision ledger cannot be stored never starts. The leader is linked directly so its setup
 // does not depend on the deliberately failing worker ledger.
 func TestTaskLeaderWorkerStopsWhenSupervisionCannotBeStored(t *testing.T) {
@@ -466,25 +442,34 @@ func TestWorkerReportAfterLeaderClosedIsRehomedNotLost(t *testing.T) {
 	}
 }
 
-// With nobody above the closed leader, a worker's report cancels it with a readable result.
-func TestWorkerReportWithNobodyAboveCancelsReadably(t *testing.T) {
-	s, f := newQuietService(t)
-	ctx := context.Background()
-	todo := startTaskLeader(t, s, f)
-	w := planWorker(t, s, f, nil)
-	setSettings(t, s, func(v *Settings) { v.Main = "" })
-	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool { v.Supervisor = ""; return true }); err != nil {
-		t.Fatal(err)
-	}
-	if ok, err := s.autoDoneTodo(ctx, todo.ID, "done", time.Now().Add(-time.Minute)); err != nil || !ok {
-		t.Fatalf("closing the leader's task: %v %v", ok, err)
-	}
-	res := s.agentTool(ctx, "box", w.Agents[0].SessionID, "report_to_supervisor", json.RawMessage(`{"kind":"progress","text":"x"}`))
-	if res.IsError || !strings.Contains(res.Content[0].Text, "was cancelled") {
-		t.Fatalf("the report of a worker with nobody above: %+v", res)
-	}
-	if cur := todoNow(s, w.ID); cur.DoneAt == nil || !cur.Cancelled() {
-		t.Fatalf("the worker: %+v", cur)
+// With nobody above a closed leader, its worker is cancelled with a reason, not left with nobody to review it: when it
+// reports (a readable result), and when the leaderless workers are rehomed.
+func TestWorkerWithNobodyAboveIsCancelled(t *testing.T) {
+	for _, reports := range []bool{true, false} {
+		t.Run(map[bool]string{true: "its report", false: "rehoming"}[reports], func(t *testing.T) {
+			s, f := newQuietService(t)
+			ctx := context.Background()
+			todo := startTaskLeader(t, s, f)
+			w := planWorker(t, s, f, nil)
+			setSettings(t, s, func(v *Settings) { v.Main = "" })
+			if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool { v.Supervisor = ""; return true }); err != nil {
+				t.Fatal(err)
+			}
+			if ok, err := s.autoDoneTodo(ctx, todo.ID, "done", time.Now().Add(-time.Minute)); err != nil || !ok {
+				t.Fatalf("closing the leader's task: %v %v", ok, err)
+			}
+			if reports {
+				res := s.agentTool(ctx, "box", w.Agents[0].SessionID, "report_to_supervisor", json.RawMessage(`{"kind":"progress","text":"x"}`))
+				if res.IsError || !strings.Contains(res.Content[0].Text, "was cancelled") {
+					t.Fatalf("the report of a worker with nobody above: %+v", res)
+				}
+			} else {
+				s.rehomeLeaderlessWorkers(ctx)
+			}
+			if cur := todoNow(s, w.ID); cur.DoneAt == nil || !cur.Cancelled() {
+				t.Fatalf("the worker with nobody above it: %+v", cur)
+			}
+		})
 	}
 }
 
@@ -623,7 +608,7 @@ func TestTaskLeaderListRefreshesAfterItsLink(t *testing.T) {
 		t.Fatalf("unlinked agent has leader tools: %v", got)
 	}
 	cursor := before["revision"].(string)
-	_, changed := s.mcpChanges.snapshot()
+	_, changed := s.mcpChanges.Snapshot()
 	if err := s.linkPlanAgent(ctx, PlanTask{TodoID: todo.ID, Role: roleLeader}, "box", "sx", false); err != nil {
 		t.Fatal(err)
 	}
@@ -1186,25 +1171,6 @@ func TestClosedLeaderRehomesItsWorkers(t *testing.T) {
 	}
 	if got := todoNow(s, w.ID); got.DoneAt == nil || got.DoneBy != "review" {
 		t.Fatalf("the accepted rehomed worker: %+v", got)
-	}
-}
-
-// With no conversation above it at all the worker is cancelled with a reason, not left with nobody to review it.
-func TestLeaderlessWorkerWithNobodyAboveIsCancelled(t *testing.T) {
-	s, f := newQuietService(t)
-	ctx := context.Background()
-	todo := startTaskLeader(t, s, f)
-	w := planWorker(t, s, f, nil)
-	setSettings(t, s, func(v *Settings) { v.Main = "" })
-	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool { v.Supervisor = ""; return true }); err != nil {
-		t.Fatal(err)
-	}
-	if ok, err := s.autoDoneTodo(ctx, todo.ID, "done", time.Now().Add(-time.Minute)); err != nil || !ok {
-		t.Fatalf("closing the leader's task: %v %v", ok, err)
-	}
-	s.rehomeLeaderlessWorkers(ctx)
-	if cur := todoNow(s, w.ID); cur.DoneAt == nil || !cur.Cancelled() {
-		t.Fatalf("the worker with nobody above it: %+v", cur)
 	}
 }
 

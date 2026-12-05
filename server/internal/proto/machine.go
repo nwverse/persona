@@ -4,6 +4,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/nodeproto"
+	"github.com/nwverse/persona/server/internal/sessionhost"
 )
 
 type Machine struct {
@@ -39,6 +40,8 @@ type Machine struct {
 	// protocol, or a required capability missing: update the node) or node_protocol_new (it needs a newer manager).
 	NodeProtocol     int    `json:"node_protocol,omitempty"`
 	NodeIncompatible string `json:"node_incompatible,omitempty"`
+	// SessionImagePreview is available through this hub on nodes that announced it.
+	SessionImagePreview bool `json:"session_image_preview,omitempty"`
 	// Deploying: the hub is installing its own node build there (POST …/deploy); DeployError: why the last one failed.
 	Deploying   bool   `json:"deploying,omitempty"`
 	DeployError string `json:"deploy_error,omitempty"`
@@ -303,6 +306,10 @@ type NodeInfo struct {
 	Runners           []NodeRunner `json:"runners,omitempty"`
 	RunnersBefore     *int         `json:"runners_before,omitempty"`
 	RunnersReattached *int         `json:"runners_reattached,omitempty"`
+	// Handover is the latest SessionHost hot-handover report (capability session_host_v1,
+	// server/internal/sessionhost): generation, session counts, manifest digests and any
+	// verification failure details. Older nodes leave it out.
+	Handover *sessionhost.Report `json:"handover,omitempty"`
 	// Signing is the Mac code-signing state of this node's executable (#21415): nil off macOS and when the
 	// probe is unavailable. It is informational for the signing-setup offer; no capability gates it.
 	Signing *NodeSigning `json:"signing,omitempty"`

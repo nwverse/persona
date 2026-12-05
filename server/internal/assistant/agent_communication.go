@@ -116,6 +116,12 @@ func (s *Service) agentCommunicationGrant(ctx context.Context, machine, session,
 			if !found || t.DoneAt != nil || t.CancelledAt != nil {
 				return nil, errors.New("communication grant task has ended")
 			}
+			// The task is an additional fence, not a replacement for the exact session: once this Agent is
+			// detached or reassigned, an old, still-open task must not keep the grant usable.
+			active, ok := s.openTodoOfAgent(d.MachineID, d.SessionID)
+			if !ok || active.ID != d.TodoID {
+				return nil, errors.New("communication grant task is no longer attached to this Agent")
+			}
 		}
 		return &g, nil
 	}
@@ -184,6 +190,14 @@ func (s *Service) toolAgentCommunication(ctx context.Context, machine, session s
 			return "", err
 		}
 		page.Messages = slices.DeleteFunc(page.Messages, func(m connectorwire.ThreadMessage) bool { return m.At.Before(current.GrantedAt) })
+		// A quote carries the quoted text without its original timestamp. Do not let a new message disclose
+		// something said before approval through that embedded copy; expose only the new message itself.
+		for i := range page.Messages {
+			page.Messages[i].ReplyTo = nil
+		}
+		// The Agent needs the conversation identity and new messages, not the thread's side-panel body,
+		// labels, URLs, avatar or reply action.
+		page.Chat = connectorwire.ThreadChat{ID: page.Chat.ID, Kind: page.Chat.Kind}
 		cfg, err := s.inboxConfigFresh(ctx)
 		if err != nil {
 			return "", err
@@ -195,8 +209,12 @@ func (s *Service) toolAgentCommunication(ctx context.Context, machine, session s
 		if outboundTargetExcludedByVisibility(cfg.Visibility, g.Messages.Channel, g.Messages.Channel, in.Target, in.Target, page.Chat.ID, scope) {
 			return "", errors.New("recipient excluded by visibility settings")
 		}
-		// A visibility query may outlast the grant as well; do not return
-		// messages after the authorization expires while that query runs.
+		// Privacy policy may have changed while the connector read was in flight, and a visibility query may
+		// outlast the grant as well. Release nothing unless both the grant and the current conversation policy
+		// still allow it.
+		if s.outboundSendBlocked(ctx, machine, session) {
+			return "", errors.New("this conversation cannot read communication grant messages")
+		}
 		if _, err := s.agentCommunicationGrant(ctx, machine, session, in.AuthorizationID, in.Target, time.Now()); err != nil {
 			return "", err
 		}

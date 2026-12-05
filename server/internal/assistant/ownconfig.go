@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/aiwire"
+	"github.com/nwverse/persona/server/internal/assistant/closedtasks"
+	"github.com/nwverse/persona/server/internal/assistant/segmentrotate"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/managerconf"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -51,8 +53,10 @@ type ownConfig struct {
 		TaskExecutionWaitSeconds      *int                     `json:"task_execution_wait_seconds"`
 		TaskExecutionLegacyFallback   *bool                    `json:"task_execution_legacy_fallback"`
 		NodeUpdateHandoffGraceSeconds *int                     `json:"node_update_handoff_grace_seconds"`
+		ClosedWorktreeTTLHours        *int                     `json:"closed_worktree_ttl_hours"`
 		AssistantRewindEnabled        defaultTrueBool          `json:"assistant_rewind_enabled"`
 		CommandGate                   *proto.CommandGatePolicy `json:"command_gate,omitempty"`
+		AutoFreshSegment              *segmentrotate.Config    `json:"auto_fresh_segment,omitempty"`
 	} `json:"assistant"`
 	Agents *assistantwire.AgentsConfig `json:"agents"`
 	KB     *struct {
@@ -73,6 +77,9 @@ type ownConfig struct {
 		// SpeakerTurnsImport: debug-only switch enabling PUT /api/v1/recordings/{id}/speakers/turns (#17674); off by
 		// default, read once at manager start, and never changeable from an app or PUT /api/v1/assistant.
 		SpeakerTurnsImport bool `json:"speaker_turns_import"`
+		// ProjectsExistingOnly: when true, automatic compression only attaches activity to existing projects and never
+		// creates new projects on the fly (#21812).
+		ProjectsExistingOnly bool `json:"projects_existing_only,omitempty"`
 	} `json:"kb"`
 	AI *aiwire.Config `json:"ai"`
 	// Inbox: of it the hello carried the models and the AI twin's machine, each replaced only when it is there (the
@@ -94,7 +101,8 @@ func readOwnConfig(file string) (ownConfig, error) {
 	if file == "" {
 		return c, nil
 	}
-	b, err := managerconf.Sections(file, "project_review", "assistant.assistant_rewind_enabled", "assistant.command_gate")
+	b, err := managerconf.Sections(file, "project_review", "assistant.assistant_rewind_enabled", "assistant.command_gate", "assistant.auto_fresh_segment",
+		"assistant.closed_worktree_ttl_hours")
 	if err != nil {
 		if os.IsNotExist(err) {
 			return c, nil
@@ -115,6 +123,14 @@ func readOwnConfig(file string) (ownConfig, error) {
 		}
 		if a.NodeUpdateHandoffGraceSeconds != nil && (*a.NodeUpdateHandoffGraceSeconds < 0 || *a.NodeUpdateHandoffGraceSeconds > proto.MaxNodeUpdateHandoffGraceSeconds) {
 			return c, fmt.Errorf("assistant.node_update_handoff_grace_seconds must be between 0 and %d", proto.MaxNodeUpdateHandoffGraceSeconds)
+		}
+		if a.ClosedWorktreeTTLHours != nil && (*a.ClosedWorktreeTTLHours < 0 || *a.ClosedWorktreeTTLHours > closedtasks.MaxWorktreeTTLHours) {
+			return c, fmt.Errorf("assistant.closed_worktree_ttl_hours must be between 0 and %d", closedtasks.MaxWorktreeTTLHours)
+		}
+		if a.AutoFreshSegment != nil {
+			if err := a.AutoFreshSegment.Validate(); err != nil {
+				return c, err
+			}
 		}
 	}
 	return c, c.ProjectReview.validate()
@@ -140,6 +156,9 @@ func (c ownConfig) over(h Hello) Hello {
 		if a.NodeUpdateHandoffGraceSeconds != nil {
 			h.Assistant.NodeUpdateHandoffGraceSeconds = a.NodeUpdateHandoffGraceSeconds
 		}
+		if a.ClosedWorktreeTTLHours != nil {
+			h.Assistant.ClosedWorktreeTTLHours = a.ClosedWorktreeTTLHours
+		}
 		if a.AssistantRewindEnabled.set {
 			h.Assistant.AssistantRewindOff = !a.AssistantRewindEnabled.val
 		}
@@ -162,7 +181,7 @@ func (c ownConfig) over(h Hello) Hello {
 	if k := c.KB; k != nil {
 		h.KB = &assistantwire.KBSettings{Off: k.Enabled != nil && !*k.Enabled, ReadOnly: k.ReadOnly, TextDays: k.TextDays,
 			AttachmentDays: k.AttachmentDays, ExtraDirs: k.ExtraDirs, RemoteFolders: k.RemoteFolders, AttachmentDaysBySource: positiveDays(k.AttachmentDaysBySource), History: k.History,
-			LarkMinutes: k.LarkMinutes, ImportProvider: k.ImportProvider}
+			LarkMinutes: k.LarkMinutes, ImportProvider: k.ImportProvider, ProjectsExistingOnly: k.ProjectsExistingOnly}
 		h.Models.KBAI = k.AI
 	}
 	if c.AI != nil {

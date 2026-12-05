@@ -111,10 +111,12 @@ missing quietly.
 | `settings` | Yes | `Host.AddSetting(modapi.Setting)`: the module says what a value means (`Value`, `Check`, `Describe`); the core keeps it stored, lists it in `persona_settings` and asks the owner to approve a change |
 | `feature` | Yes | The manifest value is `module.<id>`. While the module is loaded it joins the manager hello's `features`; the hub forwards it while that default manager is connected. Every built-in module declares it, and the manager announces the client-only modules' flags itself (below) |
 | `hub_routes` | Yes | `Host.AddHubRoute(pattern, handler)`: the assistant serves the declared `METHOD /api/v1/…` route only while the module is loaded |
-| `mcp_tools` | Yes | `Host.AddMCPTool(modapi.MCPTool)`: the assistant lists and dispatches the declared tool only while the module is loaded ("Assistant tools" below) |
+| `mcp_tools` | Yes | `Host.AddMCPTool(modapi.MCPTool)`: the assistant lists and dispatches the declared tool only while the module is loaded ("Assistant tools" below). A module whose tools run through its own provider seam instead passes the manifest names to that seam's `Provide` and lists them through the seam's switch-aware `Tools` (the knowledge-history module's `kb_history_*` via `knowledgeuihost.Tools`) |
 | `background_jobs` | Yes | `Host.AddBackgroundJob(name, run)`: `Service.Run` starts the declared loop under its context; an absent module starts none |
 | `schedules`: `facts` | Yes | `Host.AddScheduleFacts(modapi.ScheduleFacts)`: the wait rules and `ScheduleFactsRunner` for scheduled routines with facts or reports, using narrow `Host` ports (`Tasks`, `Todos`, `Inbox`, `Later`, `Schedule`, `Feed`, `Delivery`, `DayRecap`, `Prompts`) |
 | `schedules` (others), `prompt_sections`, `db_migrations`, `i18n_namespaces`, `node_programs`, `channel_kinds`, `frame_handlers`, `push_categories`, `shell_places`, `chat_card_kinds`, `composer_actions`, `chat_accessories` | Not yet | Declared but not served: each gets a `Host` method when its first module moves (#13408 remaining work, #13400 to #13403) |
+
+Extensions get the same-purpose capabilities as extension points rather than module slots: an extension declares `schedules` jobs (armed and paused with the extension by the extension manager, #13402) and `notification_categories` alert kinds (#13402), while the `schedules` and `push_categories` module slots in the table stay unserved for built-in modules.
 
 Route validation uses the real `http.ServeMux` conflict rules, including equivalent wildcard patterns, against the core
 and previously accepted modules. The reserved tool names include conditional core tools and compatibility aliases. A
@@ -386,6 +388,7 @@ The iMessage connector (`server/internal/modules/imessage`, #13936) is the same 
 the reader of a Mac's Messages runs in that Mac's node. The manager reaches the connector through the contract
 `server/internal/imessagewire` (the id, manager.json's `imessage` section, the `Caller` and its errors, the `Remote`
 interface it drives) and the port `server/internal/extmgr/imessageport`, which `server/internal/modules/all` fills.
+`imessagewire` also holds the reader's page and status shapes (`reader.go`), which the manager decodes.
 The node reaches the module's handler of the hub's `connector.*` RPCs (`imessage.ServeLocal`) through the port
 `server/internal/node/imessageport`, which the node's composition root `server/internal/modules/all/node` fills;
 `server/internal/nodecmd` links that root (it is listed in `testdata/module_roots.txt`, and a root may import either
@@ -398,6 +401,33 @@ Messages connector or extension (`TestManagerWithoutIMessage` runs both ways), s
 call, and a node whose hub announces no `module.imessage` answers as a computer without Messages. "Builds without the connector
 modules" in `scripts/ci/server.sh` runs with `persona_without_imessage` too, and `scripts/ci/core-only-smoke.py`
 checks that a core-only hub has no `imessage` extension.
+
+The same id is also the seam for the official Messages package (#16271): the manager keeps one connector of id
+`imessage` at a time, including during the hand-off. The module Remote (`imessagewire.Remote` through `imessageport`)
+is built only while the registry's `imessage` row is the compiled-in built-in or absent; the manager.json
+`imessage.machine` fallback applies only in that state. An installed row of the same id makes the generic extension
+path register the package's `*proc.Conn`; the module Remote is retained until that connector passes validation and is
+then swapped atomically by `addExtensionConnector` through `connector.Registry.Replace` (one registry lock covers the
+old entry's removal and the new entry's insertion), so concurrent readers never see zero or two connectors and a
+failed registration leaves the Remote serving; `applyIMessage`'s non-built-in branch leaves the Remote in place for
+the ordering where the row reconciliation runs before the package connector is built. The reverse package ->
+built-in rollback is the same atomic swap in the other direction: `removeExtensionConnector` keeps the package
+`*proc.Conn` registered for a restorable rollback (module present, built-in row, a Mac configured) and, after
+releasing the per-id connector lock, `applyIMessage` builds the module Remote and replaces the incumbent through
+`Registry.Replace` under one registry lock, so concurrent `All`/`Get` readers never observe zero connectors during
+the rollback (the concurrent `TestIMessageProviderConnectorRollbackNeverZeroOrTwo` sampler holds it under `-race`);
+removals that cannot restore the built-in use the ordinary `Registry.Remove`. Only the
+approved official provider (`approvedIMessageProvider` in `server/internal/extmgr/imessage_provider.go`: the official
+market with the current or retired official signing key) is admitted like the built-in — its connector is not marked
+as an extension-triage source, so its Inbox items enter as the built-in's did, and the connectors list and
+Integration reads label the row as the `imessage` extension with no account auth; a non-official row of the same id
+keeps the ordinary extension triage. The lock order is the Messages settings lock before the per-id connector
+change lock. The node-side hand-off of the reader and the scoped node calls are described in
+`docs/extensions/extensions.md` ("Programs running on computers").
+
+For the official package the host also enforces **Hand to Persona** (`imessage.ai`, stored in the manager settings and defaulting to on) instead of trusting the package to honour it (#16271, T16271-7). The manager keeps one derived switch record (`Manager.imessageSwitch`, written only under `connectorChange(imessage).mu`) and classifies the live connector by regime (`imessageRegimeOf`: none / builtin `imessagewire.Remote` / approved package `*proc.Conn` with a picked Mac / other package conn / outgoing during a rollback-restart swap). The effective registry switch E is the single value written for the id: in the package regime `E = ¬U ∧ G ∧ B≠nil ∧ B.AI ∧ ¬V` (unread preferences U, the stored generic switch G, the atomic `providerReader` bridge B whose presence implies the archive fence is initialized, and the Inbox-visibility block V); outgoing is off; the built-in/other/none regimes keep the base `E = ¬U ∧ G` behaviour. The record also atomically publishes the connector manifest's Inbox-visibility capability bit (sampled from the live connector under the per-id lock); the lock-free predicate `imessageHeld` and gate `imessageContentHanded` read only the bridge AI atomic, the visibility config and one record snapshot (combining live config with the published capability) and never take `connector.Registry`'s lock via `Get/Enabled/All`, which is the slice's required no-lock predicate. The owner's switch S (`connectorSwitchShown`: the recorded G while `hostOff`, else the registry switch) is what the Settings row, the extension contribution toggle and the program's `active.connectors` read, and a generic-switch commit restarts the owning extension when S changes even while the package is held. One reconciler (`applyIMessageHoldLocked`) serves startup restore, unread retry, the settings commit, registration and removal/rollback; readiness is an input, so a transient settings-read failure during registration stays unread and every retry/commit before the fence and bridge exist derives off — the pre-bridge window is closed by the derivation rather than a caller flag. The lock order is `connectorChange(imessage).restart` → runtime lock → `imessageSettingsMu` → `connectorChange(imessage).mu` → `registering`.
+
+A held package is registry-disabled: its loops stop, it offers no `imessage_*` tool, an Inbox round marks it Off without calling `Collect`, and the id-keyed archive fence (initialized before the bridge is published) refuses archive admissions. Every `SetAI` transition on the `providerReader` surface reconciles immediately, before the fallible settings write or fence call; the module Remote surface goes through `setIMessageAI` as exactly `SetAI`, so the compiled-in path does no package hold or extra settings read. The `nodes.call` content gate (`imessageContentHanded`, a lock-free atomic snapshot of the bridge AI, the live visibility config plus the published capability bit, and the Package record's readiness/E) answers the additive contract code `imessagewire.CodeNotHanded` (`"not_handed"`) for `connector.chats/older/changes/search` unless the Package record, E and the live AI/visibility state all allow; it reads no live registry switch and takes no Registry lock; `connector.list` stays allowed, and an off AI flip closes the gate before its reconcile acquires the per-id lock while a visibility config change closes it via the live config before the enforce reconcile. In the reverse hand-off the departing package conn is derived outgoing and held off for the atomic Replace, and `applyIMessage`'s built-in branch defers the G restoration over every exit including the same-Mac fast path, using the recorded G with zero store reads when possible, so the inherited off state cannot leave the built-in falsely disabled (its own AI flag still carries the stored off choice and enforces Hand to Persona inside the module). The connectors list re-presents the stored generic switch as `enabled: true` with the provider reader's last status and the Mac name while only the package hold applies; a genuinely off G stays disabled, and the state survives a restart through `restoreConnectorSwitches`. The compiled-in module path is unchanged and the existing `TestIMessageAISwitch` and `TestIMessageArchive` tests pass unchanged; the ordering, transient-read, rollback, generic-switch and lock-free-predicate regressions are `TestIMessageProviderAIHandOffNeverEnabledBeforeBridge`, `TestIMessageProviderAIRetryAndCommitBeforeBridge`, `TestIMessageProviderAIGateClosesBeforeReconcile`, `TestIMessageProviderAIRollbackKeepsBuiltinEnabled`, `TestIMessageProviderAIGenericSwitchWhileHeld` and `TestIMessageProviderLockFreeGateAtomic` (the last also AST-pins that the lock-free reader bodies never call the Registry lock methods) in `server/internal/extmgr/imessage_provider_ai_test.go`; the Hand-to-Persona AI set and the lock-free test are race-clean.
 
 The `lark` module (#13404) is of the same kind as mail: code the manager runs in process, which the extension host
 drives. The core declares what it needs of the Feishu / Lark bot's client in `server/internal/botport` (the client's REST calls,
@@ -821,7 +851,14 @@ both core data, and the evolution guide keeps reading existing data in the core.
   in the standard library's, the knowledge base's and the contracts' types). `server/internal/modules/all/knowledgehistory.go`
   provides it under `!persona_without_knowledge_history && !persona_without_knowledge_ui && !persona_core_only` (the
   old tag still leaves it out), through a `moduleswitch.Port`; the assistant makes one layer per manager
-  (`internal/assistant/knowledge_ui.go`, `loadKnowledgeUI`) unless the `modules` row switches it off. The layer keeps
+  (`internal/assistant/knowledge_ui.go`, `loadKnowledgeUI`) unless the `modules` row switches it off. The module
+  declares its four assistant tools (`kb_history_plan`, `kb_history_status`, `kb_history_stop`,
+  `kb_history_resume`) in its `module.json` `mcp_tools`; the composition root passes those names to
+  `knowledgeuihost.Provide`, and the core lists their unchanged prompt definitions through
+  `knowledgeuihost.Tools(switch)` in `assistant/tools.go` and routes each call to the layer via
+  `historyTool` (the space `NoKBWrite` guard runs first and still refuses the three writes). `Tools` is static per
+  build and switch and needs no layer, so tool discovery before `New` builds the layer lists the tools exactly as the
+  switch says; the names are reserved against kernel modules in `reservedCoreToolNames`. The layer keeps
   the import's shared state (one call in flight, the source running, the process's instance); the core keeps the
   loop that wakes it on the knowledge base's schedule (`kbhistory_service.go`), the selection itself and its
   candidates route, which asks the layer for the chats and what each would be read as.

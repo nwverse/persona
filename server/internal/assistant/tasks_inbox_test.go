@@ -469,77 +469,77 @@ func TestTaskPlanCanDeclineInboxSourceWithSeveralHandoffs(t *testing.T) {
 	}
 }
 
-func TestExistingTaskToolsCanDeclineInboxSource(t *testing.T) {
-	for _, name := range []string{"agent_send", "agent_send with task", "task_scope"} {
-		t.Run(name, func(t *testing.T) {
-			s, f := newQuietService(t)
-			task := agentTask(t, s, f)
-			a := taskInboxItem(t, s, "example:first", "server", "conv1")
-			b := taskInboxItem(t, s, "example:second", "server", "conv1")
-			args := map[string]any{"inbox_item": "none"}
-			tool := name
-			if name == "task_scope" {
-				args["todo_id"], args["change"], args["why"] = task.ID, "Check the sample output", "It needs a second example"
-			} else {
-				tool = "agent_send"
-				args["machine"], args["session_id"], args["text"] = task.Agents[0].MachineID, task.Agents[0].SessionID, "Check the sample output"
-				if name == "agent_send with task" {
-					args["task"] = map[string]any{"title": task.Title, "done_when": []string{"Sample output checked"}}
+// agent_send and task_scope on an existing task leave its Inbox source and the conversation's handoffs alone when told
+// inbox_item "none", and when no source is named while the conversation's handoffs are another task's or done.
+func TestExistingTaskToolsLeaveUnrelatedInboxSources(t *testing.T) {
+	for _, source := range []string{"declined", "omitted"} {
+		for _, name := range []string{"agent_send", "agent_send with task", "task_scope"} {
+			t.Run(source+" "+name, func(t *testing.T) {
+				s, f := newQuietService(t)
+				task := agentTask(t, s, f)
+				a := taskInboxItem(t, s, "example:first", "server", "conv1")
+				b := taskInboxItem(t, s, "example:second", "server", "conv1")
+				args, owner := map[string]any{"inbox_item": "none"}, ""
+				if source == "omitted" {
+					s.inbox.mu.Lock()
+					a.Agent = &InboxAgent{TodoID: "another-task"}
+					now := time.Now()
+					b.DoneAt = &now
+					s.inbox.mu.Unlock()
+					args, owner = map[string]any{}, "another-task"
 				}
-			}
-			if _, err := runJSON(t, s, "conv1", tool, args); err != nil {
-				t.Fatalf("unrelated action refused: %v", err)
-			}
-			if todo := todoNow(s, task.ID); todo.InboxItem != "" {
-				t.Fatalf("unrelated action changed the task source: %s", todo.InboxItem)
-			}
-			s.inbox.mu.Lock()
-			defer s.inbox.mu.Unlock()
-			for _, it := range []*InboxItem{a, b} {
-				if it.Agent != nil && it.Agent.TodoID != "" {
-					t.Fatalf("handoff %s was attached to %s", it.ID, it.Agent.TodoID)
+				tool := name
+				if name == "task_scope" {
+					args["todo_id"], args["change"], args["why"] = task.ID, "Check the sample output", "It needs a second example"
+				} else {
+					tool = "agent_send"
+					args["machine"], args["session_id"], args["text"] = task.Agents[0].MachineID, task.Agents[0].SessionID, "Check the sample output"
+					if name == "agent_send with task" {
+						args["task"] = map[string]any{"title": task.Title, "done_when": []string{"Sample output checked"}}
+					}
 				}
-			}
-		})
+				if _, err := runJSON(t, s, "conv1", tool, args); err != nil {
+					t.Fatalf("unrelated action refused: %v", err)
+				}
+				if todo := todoNow(s, task.ID); todo.InboxItem != "" {
+					t.Fatalf("unrelated action changed the task source: %s", todo.InboxItem)
+				}
+				s.inbox.mu.Lock()
+				defer s.inbox.mu.Unlock()
+				for _, it := range []*InboxItem{a, b} {
+					if it.Agent != nil && it.Agent.TodoID != owner {
+						t.Fatalf("handoff %s was attached to %s", it.ID, it.Agent.TodoID)
+					}
+				}
+			})
+		}
 	}
 }
 
-func TestExistingTaskToolsOmittedSourceIgnoresUnrelatedHandoff(t *testing.T) {
-	for _, name := range []string{"agent_send", "agent_send with task", "task_scope"} {
-		t.Run(name, func(t *testing.T) {
-			s, f := newQuietService(t)
-			task := agentTask(t, s, f)
-			a := taskInboxItem(t, s, "example:first", "server", "conv1")
-			b := taskInboxItem(t, s, "example:second", "server", "conv1")
-			s.inbox.mu.Lock()
-			a.Agent = &InboxAgent{TodoID: "another-task"}
-			now := time.Now()
-			b.DoneAt = &now
-			s.inbox.mu.Unlock()
-			args := map[string]any{}
-			tool := name
-			if name == "task_scope" {
-				args["todo_id"], args["change"], args["why"] = task.ID, "Check the sample output", "It needs a second example"
-			} else {
-				tool = "agent_send"
-				args["machine"], args["session_id"], args["text"] = task.Agents[0].MachineID, task.Agents[0].SessionID, "Check the sample output"
-				if name == "agent_send with task" {
-					args["task"] = map[string]any{"title": task.Title, "done_when": []string{"Sample output checked"}}
-				}
-			}
-			if _, err := runJSON(t, s, "conv1", tool, args); err != nil {
-				t.Fatalf("unrelated action refused: %v", err)
-			}
-			if todo := todoNow(s, task.ID); todo.InboxItem != "" {
-				t.Fatalf("unrelated action changed the task source: %s", todo.InboxItem)
-			}
-			s.inbox.mu.Lock()
-			defer s.inbox.mu.Unlock()
-			for _, it := range []*InboxItem{a, b} {
-				if it.Agent != nil && it.Agent.TodoID != "another-task" {
-					t.Fatalf("handoff %s was attached to %s", it.ID, it.Agent.TodoID)
-				}
-			}
-		})
+func TestTaskPlanSoftMatchTombstoneDoesNotDirtyInboxItem(t *testing.T) {
+	e, st := topologyPostgres(t)
+	ctx, now := t.Context(), time.Now().UTC()
+	if err := e.s.inboxReady(ctx); err != nil {
+		t.Fatal(err)
+	}
+	todo := e.create("Example Review")
+	it := &InboxItem{ID: "example:soft-rej", Source: "example", Kind: KindMention, Where: "Example Review", Title: "Upload failure",
+		Sender: "Alice Example", Tier: TierAction, Last: "m-7", UpdatedAt: now, ArrivedAt: now}
+	e.s.inbox.mu.Lock()
+	e.s.inbox.items[it.ID] = it
+	ver := e.s.inbox.softInboxVersion([]string{it.ID})
+	e.s.inbox.mu.Unlock()
+	if _, err := st.TaskLinks().RejectInboxTaskLink(ctx, todo.ID, "link-soft-rej", it.ID, now); err != nil {
+		t.Fatal(err)
+	}
+	plan := PlanTask{Title: "Example Review", Prompt: "Ask Alice Example to investigate", InboxItem: it.ID, InboxMatch: ver}
+	if _, err := e.s.linkPlannedInbox(ctx, "c1x1x1", plan, todo); err == nil || !strings.Contains(err.Error(), "previously rejected") {
+		t.Fatalf("soft-matched plan error = %v, want previously rejected tombstone error", err)
+	}
+	if it.Agent != nil && it.Agent.TodoID != "" {
+		t.Fatalf("tombstone-blocked plan dirtied it.Agent.TodoID: %+v", it.Agent)
+	}
+	if got := todoNow(e.s, todo.ID).InboxItem; got != "" {
+		t.Fatalf("tombstone-blocked plan dirtied todos.inbox_item: %q", got)
 	}
 }

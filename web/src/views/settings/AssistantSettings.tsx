@@ -19,6 +19,7 @@ import { PERMISSION_MODES } from "../../lib/session-actions";
 import { ASSISTANT_PAGES_FEATURE } from "../../lib/extension-ui";
 import { ConfigurationManager } from "./ConfigurationManager";
 import { AgentAutoNaming, supportsAgentAutoNaming, type AgentAutoNamingState } from "./AgentAutoNaming";
+import { AutoCompactSettings, type AutoCompactProfile } from "./AutoCompactSettings";
 import { aboutMeSaves } from "./about-me-saves";
 import { memoryEntries, type MemoryEntry, type MemoryFile } from "../../lib/memory";
 import { navigate } from "../../lib/router";
@@ -26,7 +27,7 @@ import { momentLabel, upcoming, type Task } from "../../lib/routines";
 import { refreshAssistant, useStore } from "../../lib/store";
 import { Button, cx, Loading, toast } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
-import { Disclosure, Group, Pill, Row, settingsFieldClass, settingsInputClass, Switch } from "../settings/SettingsParts";
+import { Disclosure, Group, Pill, Row, settingsFieldClass, settingsInputClass, Switch, SettingMetaBadge } from "../settings/SettingsParts";
 import { MeetingGlossaryRow, MeetingServiceRow } from "./MeetingTranscriptionRows";
 import { SettingsChapter } from "./SettingsToc";
 import { SkillsGroup } from "./Skills";
@@ -40,10 +41,11 @@ import { PageBoundary } from "../PageBoundary";
 
 const StandingAuthorizations = lazyPage(() => import("./StandingAuthorizations").then((m) => m.StandingAuthorizations));
 const OutboundMessages = lazyPage(() => import("./OutboundMessages").then((m) => m.OutboundMessages));
+const InboxTwinSettings = lazyPage(() => import("./InboxTwinSettings").then((m) => m.InboxTwinSettings));
 const Repositories = lazyPage(() => import("./Repositories").then((m) => m.Repositories));
 const WorkspaceNaming = lazyPage(() => import("../../ui/WorkspaceNaming").then((m) => m.WorkspaceNamingSettingsGroup));
 
-interface AssistantState extends AgentAutoNamingState {
+interface AssistantState extends AgentAutoNamingState, AutoCompactProfile {
   dictation_transcription_mode?: DictationMode;
   dictation_transcription_extension?: string;
   dictation_transcription_ready?: boolean;
@@ -126,7 +128,6 @@ interface AssistantState extends AgentAutoNamingState {
    *  default; unset from a hub before it. */
   inbox_todo_forward?: boolean;
   /** Unified Integrations & Extensions Labs trial (#14802): off by default; unset from a hub before it. */
-  integrations_v2?: boolean;
   /** Modular Task Kernel Labs trial (#19908): off by default; unset from a hub before it. */
   tasks_kernel?: boolean;
   /** "The main chat supervises its own tasks" (#4927, #5082, docs/assistant/unified-entry.md "Background supervisor"):
@@ -169,6 +170,8 @@ interface AssistantState extends AgentAutoNamingState {
   /** Consolidate durable preferences and explicit corrections from the idle main chat into dreaming.md (#18472):
    *  off by default (or follows manager.json); unset from a hub before it. */
   memory_dreaming?: boolean;
+  /** "Follow-up messages while replying" (#3278, #23266): false = queue (default), true = send immediately; omitted on older hubs. */
+  interject_background?: boolean;
 }
 
 /** `archive_closed_days`' upper bound, the hub's (assistant/profile_write.go). */
@@ -621,6 +624,27 @@ function AssistantSettingsForManager({ manager, owner, explicitManager, bare, re
     }
   };
 
+  const [interjectBusy, setInterjectBusy] = useState(false);
+  const setInterjectBackground = async (on: boolean) => {
+    const before = info?.interject_background;
+    if (interjectBusy || typeof before !== "boolean" || before === on) return;
+    setInterjectBusy(true);
+    setInfo((i) => (i ? { ...i, interject_background: on } : i));
+    try {
+      const r = await scopedApi<AssistantState>("/assistant", { method: "PUT", json: { interject_background: on } });
+      if ((r.manager && r.manager !== manager) || r.interject_background !== on) {
+        throw new Error(t("settings-assistantsettings.follow_up_behavior_unconfirmed"));
+      }
+      setInfo((i) => (i ? { ...i, interject_background: r.interject_background } : i));
+      void Promise.resolve(refreshAssistant()).catch(() => {});
+    } catch (e) {
+      setInfo((i) => (i && typeof before === "boolean" ? { ...i, interject_background: before } : i));
+      toast(t("settings-assistantsettings.save_failed", { error: errorText(e) }), "error");
+    } finally {
+      setInterjectBusy(false);
+    }
+  };
+
   const setRelayReplies = async (on: boolean) => {
     setRelayBusy(true);
     try {
@@ -728,6 +752,15 @@ function AssistantSettingsForManager({ manager, owner, explicitManager, bare, re
     }
   };
 
+  const saveAutoCompact = async (patch: AutoCompactProfile) => {
+    const saved = await scopedApi<AssistantState>("/assistant", { method: "PUT", json: patch });
+    if (saved.manager !== manager) throw new Error(t("settings-autocompact.wrong_assistant"));
+    const fields = Object.keys(patch) as (keyof AutoCompactProfile)[];
+    const confirmed = Object.fromEntries(fields.map((field) => [field, saved[field]]));
+    setInfo((current) => current && { ...current, ...confirmed });
+    return saved;
+  };
+
   const [agentsBusy, setAgentsBusy] = useState(false);
   // One field of the Agents group (#3617, #3618, #4293, #5082, #12492): shown as chosen at once, taken back with the reason when the hub refuses.
   const setAgents = async (patch: { agent_tasks: boolean } | { close_ended_terminals: boolean } | { inbox_signals: boolean } | { inbox_todo_forward: boolean } | { main_supervises_own_tasks: boolean } | { archive_closed_days: number } | { idle_close_hours: number }) => {
@@ -788,7 +821,6 @@ function AssistantSettingsForManager({ manager, owner, explicitManager, bare, re
   const entries = useMemo(() => memoryEntries(files ?? []), [files]);
   const on = tasks?.filter((task) => task.enabled).length ?? 0;
   const next = tasks ? upcoming(tasks, 1)[0] : undefined;
-  const deduplicateInboxForward = info?.integrations_v2 === true && hasInboxSources;
   const inboxForwardSourcesHref = `${integrationHref({ kind: "data-flow", tab: "rules" }, manager)}#inbox-todo-forward`;
 
   const hasMeetingsOrRecordings =
@@ -864,6 +896,24 @@ function AssistantSettingsForManager({ manager, owner, explicitManager, bare, re
         </Row>
       </Group>
 
+      {/* Follow-up messages while replying (#3278, #23266): Queue (false, default) or Send immediately (true); hidden on older hubs. */}
+      {typeof info?.interject_background === "boolean" && (
+        <Group footer={t("settings-assistantsettings.follow_up_behavior_footer")} anchor="follow-up-behavior">
+          <Row label={t("settings-assistantsettings.follow_up_behavior")}>
+            <select
+              aria-label={t("settings-assistantsettings.follow_up_behavior")}
+              value={info.interject_background ? "immediate" : "queue"}
+              disabled={interjectBusy}
+              className={cx(settingsFieldClass, "w-full sm:w-auto")}
+              onChange={(e) => void setInterjectBackground(e.target.value === "immediate")}
+            >
+              <option value="queue">{t("settings-assistantsettings.follow_up_behavior_queue")}</option>
+              <option value="immediate">{t("settings-assistantsettings.follow_up_behavior_immediate")}</option>
+            </select>
+          </Row>
+        </Group>
+      )}
+
       {typeof info?.idle_auto_rotate === "boolean" && (
         <Group anchor="main-auto-rotate" footer={t("settings-assistantsettings.idle_auto_rotate_clear")}>
           <Row label={t("settings-assistantsettings.idle_auto_rotate")} hint={t("settings-assistantsettings.idle_auto_rotate_hint")} wrapHint>
@@ -918,6 +968,14 @@ function AssistantSettingsForManager({ manager, owner, explicitManager, bare, re
           </Row>
         </Group>
       )}
+      </SettingsChapter>
+
+      <SettingsChapter id="inbox-twin" title={t("settings-inbox-twin.chapter")}>
+        <PageBoundary page="inbox-twin">
+          <Suspense fallback={<Loading />}>
+            <InboxTwinSettings manager={manager} />
+          </Suspense>
+        </PageBoundary>
       </SettingsChapter>
 
       <SettingsChapter id="tasks-agents" title={t("settings-toc.assistant_tasks_agents")}>
@@ -1001,7 +1059,7 @@ function AssistantSettingsForManager({ manager, owner, explicitManager, bare, re
             </Row>
           )}
           {typeof info.inbox_todo_forward === "boolean" && (
-            deduplicateInboxForward ? (
+            hasInboxSources ? (
               <a
                 data-settings-row="inbox-todo-forward"
                 href={BASE + inboxForwardSourcesHref}
@@ -1146,7 +1204,7 @@ function AssistantSettingsForManager({ manager, owner, explicitManager, bare, re
       </Group>
 
       <Group title={t("settings-assistantsettings.default_permissions")} footer={t("settings-assistantsettings.default_permissions_hint")}>
-        <Row label={t("settings-assistantsettings.default_permissions")} anchor="default-permissions">
+        <Row label={<span className="flex flex-wrap items-center gap-1.5">{t("settings-assistantsettings.default_permissions")}<SettingMetaBadge kind="nextSession" /></span>} anchor="default-permissions">
           <select aria-label={t("settings-assistantsettings.default_permissions")} value={info?.default_permission_mode ?? ""} disabled={!info || info.manager !== manager || permissionBusy}
             className={settingsFieldClass}
             onChange={(e) => void setPermission(e.target.value)}>
@@ -1173,6 +1231,8 @@ function AssistantSettingsForManager({ manager, owner, explicitManager, bare, re
         </Group>
       )}
       </SettingsChapter>
+
+      {info && <AutoCompactSettings profile={info} readOnly={info.manager !== manager} onSave={saveAutoCompact} />}
 
       <SettingsChapter id="outbound-auth" title={t("settings-toc.assistant_outbound_auth")}>
       <PageBoundary page="outbound-messages">

@@ -5,7 +5,6 @@ package assistant
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"strings"
 	"sync"
 	"testing"
@@ -128,82 +127,6 @@ func TestAdmissionFlexibleReroutes(t *testing.T) {
 	}
 	if starts := taskStartMachines(f); len(starts) != 0 { // the gate itself never starts anything
 		t.Fatalf("the gate dispatched a start: %v", starts)
-	}
-}
-
-func TestAdmissionRerouteWithSchedulerBlock(t *testing.T) {
-	for _, tc := range []struct {
-		name          string
-		fallback      bool
-		scratch       bool
-		directionFull bool
-		force         bool
-		wantMachine   string
-		wantRefusal   string
-	}{
-		{name: "lower ranked eligible alternative", fallback: true, wantMachine: "calm"},
-		{name: "blocked alternative cannot host workspace", scratch: true, wantRefusal: "assistant-tasks.admission_memory"},
-		{name: "shared direction limit applies on blocked alternative", directionFull: true, wantRefusal: "assistant-tasks.admission_direction_full"},
-		{name: "explicitly justified force", force: true, wantMachine: "idle"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			s, f, d := admissionHub(t)
-			healthyIdle(d)
-			d.machines["busy"] = admissionMachine(8)
-			d.samples["busy"] = admissionSample(1.0, 16*1024*1024*1024, 15*1024*1024*1024, 2)
-			if tc.fallback {
-				f.devices = append(f.devices, Device{ID: "calm", Name: "Calm", Home: "/home/me", Online: true, Reachable: true})
-				f.sessions["calm"] = nil
-				d.add("calm", "Calm")
-				d.machines["calm"] = admissionMachine(8)
-				// Less free memory than idle and the same number of processes, so calm ranks second.
-				d.samples["calm"] = admissionSample(0.5, 16*1024*1024*1024, 8*1024*1024*1024, 2)
-			}
-			now := s.placementNow()
-			s.touchPlacementLease("sched-ext", now)
-			if !s.replacePlacementMachineVerdicts("sched-ext", []placementMachineVerdict{{
-				Machine: "idle", Level: placementMachineVerdictBlocked, Reason: "target under maintenance", ExpiresAt: now.Add(time.Minute),
-			}}, now) {
-				t.Fatal("failed to install test verdict")
-			}
-			task := admissionPlanTask("busy", machineFlexible)
-			if tc.scratch {
-				task.Workspace = &TaskWorkspace{Mode: workspaceScratch}
-			}
-			if tc.directionFull {
-				// Direction concurrency is unlimited by default, so configure the shared line explicitly.
-				eight := 8
-				s.admission.mu.Lock()
-				s.admission.cached = &AdmissionSettings{Enabled: ptrBool(true), DirectionCap: &eight}
-				s.admission.at = time.Now()
-				s.admission.directionClaims["dir-1"] = 8
-				s.admission.mu.Unlock()
-			}
-			if tc.force {
-				task.ForceMachine, task.ForceReason = true, "owner approved this start"
-			}
-			ctx := context.WithValue(context.Background(), placementKey{}, newPlacement("busy", "enforce"))
-			m, err := s.placePlanStart(ctx, task, task.launchPick(), map[string]any{"launcher": "work"}, false)
-			if task.admissionRelease != nil {
-				defer task.admissionRelease()
-			}
-			if tc.wantRefusal != "" {
-				var denied *admissionDeniedError
-				if !errors.As(err, &denied) || denied.reason == nil || denied.reason.Key != tc.wantRefusal {
-					t.Fatalf("placement refusal = %v, want %q", err, tc.wantRefusal)
-				}
-			} else if err != nil || m.ID != tc.wantMachine || task.admissionClaimMachine != tc.wantMachine {
-				t.Fatalf("placement = %q, claim = %q, err = %v, want %q", m.ID, task.admissionClaimMachine, err, tc.wantMachine)
-			}
-			audit := s.placementSched.audit
-			if tc.force {
-				if len(audit) != 1 || audit[0].Machine != "idle" || audit[0].Action != "forced" {
-					t.Fatalf("forced target audit = %+v, want one forced entry for idle", audit)
-				}
-			} else if len(audit) != 0 {
-				t.Fatalf("unselected target was audited: %+v", audit)
-			}
-		})
 	}
 }
 
@@ -655,73 +578,56 @@ func TestAdmissionDirectionCapDefaultAllowsMoreThanEight(t *testing.T) {
 	}
 }
 
-// With an explicit global cap of 2, a third working agent of that direction is refused.
-func TestAdmissionDirectionCapGlobalDeniesThird(t *testing.T) {
-	s, f, d := admissionHub(t)
-	healthyIdle(d)
-	d.machines["busy"] = admissionMachine(8)
-	d.samples["busy"] = admissionSample(0.8, 16*1024*1024*1024, 2*1024*1024*1024, 1)
-	ctx := context.Background()
-	if err := s.ensureTodosLoaded(ctx); err != nil {
-		t.Fatal(err)
-	}
-	s.todos.mu.Lock()
-	for _, sid := range []string{"s1", "s2"} {
-		id := "cap-task-" + sid
-		s.todos.todos[id] = admissionDirTask(id, "dir-1", "busy", sid, nil)
-	}
-	s.todos.mu.Unlock()
-	admissionMarkWorking(s, "busy", "s1", "s2")
+// With a direction cap of 2, explicit global or narrowed to the direction, a third working agent of that direction is
+// refused; a narrowed cap leaves another direction dispatching up to its own line.
+func TestAdmissionDirectionCapDeniesThird(t *testing.T) {
 	two := 2
-	s.admission.cached = &AdmissionSettings{Enabled: ptrBool(true), DirectionCap: &two}
-	s.admission.at = time.Now()
+	for _, tc := range []struct {
+		name     string
+		settings AdmissionSettings
+	}{
+		{"global", AdmissionSettings{Enabled: ptrBool(true), DirectionCap: &two}},
+		{"by direction", AdmissionSettings{Enabled: ptrBool(true), DirectionCapByDirection: map[string]int{"dir-1": 2}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, f, d := admissionHub(t)
+			healthyIdle(d)
+			d.machines["busy"] = admissionMachine(8)
+			d.samples["busy"] = admissionSample(0.8, 16*1024*1024*1024, 2*1024*1024*1024, 1)
+			ctx := context.Background()
+			if err := s.ensureTodosLoaded(ctx); err != nil {
+				t.Fatal(err)
+			}
+			s.todos.mu.Lock()
+			for _, sid := range []string{"s1", "s2"} {
+				id := "cap-task-" + sid
+				s.todos.todos[id] = admissionDirTask(id, "dir-1", "busy", sid, nil)
+			}
+			s.todos.mu.Unlock()
+			admissionMarkWorking(s, "busy", "s1", "s2")
+			settings := tc.settings
+			s.admission.cached = &settings
+			s.admission.at = time.Now()
 
-	if _, err := s.admitTaskStart(ctx, admissionPlanTask("busy", machineFixed)); err == nil ||
-		!strings.Contains(err.Error(), admissionText(s, "admission_direction_full", i18n.Args{
-			"running": 2, "limit": 2})) {
-		t.Fatalf("the explicit global line of 2 must refuse a third working agent, got %v", err)
+			if _, err := s.admitTaskStart(ctx, admissionPlanTask("busy", machineFixed)); err == nil ||
+				!strings.Contains(err.Error(), admissionText(s, "admission_direction_full", i18n.Args{
+					"running": 2, "limit": 2})) {
+				t.Fatalf("the %s line of 2 must refuse a third working agent, got %v", tc.name, err)
+			}
+			if starts := taskStartMachines(f); len(starts) != 0 {
+				t.Fatalf("a refused start reached a node: %v", starts)
+			}
+			if tc.settings.DirectionCapByDirection == nil {
+				return
+			}
+			// A task of another direction is not counted against dir-1's line.
+			task := admissionPlanTask("busy", machineFixed)
+			task.Supervisor = "dir-2"
+			release, err := s.admitTaskStart(ctx, task)
+			if err != nil {
+				t.Fatalf("another direction must dispatch under its own line: %v", err)
+			}
+			release()
+		})
 	}
-	if starts := taskStartMachines(f); len(starts) != 0 {
-		t.Fatalf("a refused start reached a node: %v", starts)
-	}
-}
-
-// With a narrow direction cap of 2, a third working agent of that direction is refused while another direction keeps
-// dispatching up to its own line.
-func TestAdmissionDirectionCapByDirectionDenies(t *testing.T) {
-	s, f, d := admissionHub(t)
-	healthyIdle(d)
-	d.machines["busy"] = admissionMachine(8)
-	d.samples["busy"] = admissionSample(0.8, 16*1024*1024*1024, 2*1024*1024*1024, 1)
-	ctx := context.Background()
-	if err := s.ensureTodosLoaded(ctx); err != nil {
-		t.Fatal(err)
-	}
-	s.todos.mu.Lock()
-	for _, sid := range []string{"s1", "s2"} {
-		id := "cap-task-" + sid
-		s.todos.todos[id] = admissionDirTask(id, "dir-1", "busy", sid, nil)
-	}
-	s.todos.mu.Unlock()
-	admissionMarkWorking(s, "busy", "s1", "s2")
-	s.admission.cached = &AdmissionSettings{Enabled: ptrBool(true),
-		DirectionCapByDirection: map[string]int{"dir-1": 2}}
-	s.admission.at = time.Now()
-
-	if _, err := s.admitTaskStart(ctx, admissionPlanTask("busy", machineFixed)); err == nil ||
-		!strings.Contains(err.Error(), admissionText(s, "admission_direction_full", i18n.Args{
-			"running": 2, "limit": 2})) {
-		t.Fatalf("the direction line of 2 must refuse a third working agent, got %v", err)
-	}
-	if starts := taskStartMachines(f); len(starts) != 0 {
-		t.Fatalf("a refused start reached a node: %v", starts)
-	}
-	// A task of another direction is not counted against dir-1's line.
-	task := admissionPlanTask("busy", machineFixed)
-	task.Supervisor = "dir-2"
-	release, err := s.admitTaskStart(ctx, task)
-	if err != nil {
-		t.Fatalf("another direction must dispatch under its own line: %v", err)
-	}
-	release()
 }

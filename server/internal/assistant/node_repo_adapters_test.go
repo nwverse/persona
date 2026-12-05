@@ -9,142 +9,14 @@ import (
 	"fmt"
 	"slices"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/devices"
 	"github.com/nwverse/persona/server/internal/repositorywire"
 )
-
-const (
-	adapterID       = "acme-code"
-	adapterProvider = "node:" + adapterID
-	adapterHost     = "code.example.com"
-	adapterRepo     = "https://" + adapterHost + "/team/app"
-	adapterTaskLink = adapterRepo + "/reviews/12"
-)
-
-type repositoryAdapterNode struct {
-	online, advertised bool
-	connected          time.Time
-	inventory          []repositorywire.AdapterInfo
-	reply              func(repositorywire.AdapterCallRequest) (repositorywire.AdapterCallResponse, error)
-}
-
-func adapterRegistration(hosts ...string) repositorywire.AdapterInfo {
-	return repositorywire.AdapterInfo{ID: adapterID, Name: "Acme Code", Hosts: hosts, State: repositorywire.AdapterAvailable,
-		LinkKinds: []repository.LinkLabel{{Kind: "pull_request", Label: "Review"}}}
-}
-
-func exampleAdapterNode(hosts ...string) repositoryAdapterNode {
-	return repositoryAdapterNode{online: true, advertised: true, connected: time.Unix(100, 0),
-		inventory: []repositorywire.AdapterInfo{adapterRegistration(hosts...)}, reply: exampleAdapterReply}
-}
-
-type repositoryAdapterRPC struct {
-	machine string
-	method  string
-	request repositorywire.AdapterCallRequest
-}
-
-type repositoryAdapterDevices struct {
-	fakeDevices
-	mu    sync.Mutex
-	nodes map[string]repositoryAdapterNode
-	calls []repositoryAdapterRPC
-}
-
-func (d *repositoryAdapterDevices) List() []devices.Summary {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	var out []devices.Summary
-	for id, n := range d.nodes {
-		out = append(out, devices.Summary{ID: id, Online: n.online, RepoAdapters: n.advertised})
-	}
-	return out
-}
-
-func (d *repositoryAdapterDevices) ConnectedNodeIDs() []string {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	var ids []string
-	for id, n := range d.nodes {
-		if n.online && !n.connected.IsZero() {
-			ids = append(ids, id)
-		}
-	}
-	return ids
-}
-
-func (d *repositoryAdapterDevices) ConnectedAt(id string) time.Time {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	return d.nodes[id].connected
-}
-
-func (d *repositoryAdapterDevices) CallNode(_ context.Context, id, method string, params json.RawMessage) (json.RawMessage, error) {
-	call := repositoryAdapterRPC{machine: id, method: method}
-	if method == repositorywire.MethodRepoAdapterCall {
-		if err := json.Unmarshal(params, &call.request); err != nil {
-			return nil, err
-		}
-	}
-	d.mu.Lock()
-	n := d.nodes[id]
-	d.calls = append(d.calls, call)
-	d.mu.Unlock()
-	if !n.online || !n.advertised {
-		return nil, apierr.ErrOffline
-	}
-	switch method {
-	case repositorywire.MethodRepoAdapterInventory:
-		return json.Marshal(repositorywire.AdapterInventoryResponse{Adapters: n.inventory})
-	case repositorywire.MethodRepoAdapterCall:
-		reply, err := n.reply(call.request)
-		if err != nil {
-			return nil, err
-		}
-		return json.Marshal(reply)
-	default:
-		return nil, fmt.Errorf("unexpected method %s", method)
-	}
-}
-
-func (d *repositoryAdapterDevices) set(id string, node repositoryAdapterNode) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	d.nodes[id] = node
-}
-
-func (d *repositoryAdapterDevices) takeCalls() []repositoryAdapterRPC {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	calls := d.calls
-	d.calls = nil
-	return calls
-}
-
-func adapterSuccess(data any) (repositorywire.AdapterCallResponse, error) {
-	raw, err := json.Marshal(data)
-	return repositorywire.AdapterCallResponse{OK: true, Data: raw}, err
-}
-
-func exampleAdapterReply(req repositorywire.AdapterCallRequest) (repositorywire.AdapterCallResponse, error) {
-	switch req.Op {
-	case repositorywire.AdapterOpRepoGet:
-		return adapterSuccess(repositorywire.AdapterRepoGetResult{InstanceURL: "https://" + adapterHost, Path: "team/app",
-			CanonicalURL: adapterRepo, CloneURL: "git@" + adapterHost + ":team/app.git", DisplayName: "Team App"})
-	case repositorywire.AdapterOpLinkResolve:
-		return adapterSuccess(repositorywire.AdapterLinkResolveResult{Kind: repositorywire.AdapterLinkPullRequest, Number: "12",
-			CanonicalURL: adapterTaskLink, Title: "Review the app", State: repositorywire.AdapterLinkOpen})
-	default:
-		return repositorywire.AdapterCallResponse{}, fmt.Errorf("unexpected operation %s", req.Op)
-	}
-}
 
 func listNodeAdapter(t *testing.T, s *Service) (repository.ProviderInfo, bool) {
 	t.Helper()

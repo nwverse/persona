@@ -214,7 +214,7 @@ func TestTodayCard(t *testing.T) {
 	if len(body.Done) != 1 || body.Done[0].Title != "夜里的活" || body.Date != it.Ref {
 		t.Fatalf("body = %+v", body)
 	}
-	if len(body.Waiting) != 1 || body.Waiting[0].ID != todo.ID {
+	if len(body.Waiting) != 1 || body.Waiting[0].ID.String() != todo.ID {
 		t.Fatalf("waiting = %+v (state %s)", body.Waiting, taskState(todo, s.taskAgents(ctx, todo)))
 	}
 	loc := s.location(ctx)
@@ -268,7 +268,7 @@ func TestTodayCardListsWhatFailed(t *testing.T) {
 	}
 	byID := map[string]todayFailed{}
 	for _, x := range body.Failed {
-		byID[x.Kind+"/"+x.ID] = x
+		byID[string(x.Kind)+"/"+string(x.ID)] = x
 	}
 	if x, ok := byID["task/"+failed.ID]; !ok || !strings.Contains(x.Why, "offline") || x.At.IsZero() {
 		t.Fatalf("the task that did not start: %+v", body.Failed)
@@ -354,12 +354,12 @@ func TestTrustFailedReadKeepsRememberedKinds(t *testing.T) {
 	s := newServiceOn(t, newFakeHub(), st)
 	s.trustKinds(ctx, []PlanTask{{Machine: "m1", Cwd: "/a"}, {Machine: "m1", Cwd: "/b", Readonly: true}})
 
-	st.failKey(trustSetting, errors.New("db blip"))
+	st.FailKey(trustSetting, errors.New("db blip"))
 	s.trustKinds(ctx, []PlanTask{{Machine: "m2", Cwd: "/c"}})
 	if s.planStartsAtOnce(ctx, []PlanTask{{Machine: "m1", Cwd: "/a"}}) {
 		t.Fatal("a plan started at once on a trust list that could not be read")
 	}
-	st.failKey(trustSetting, nil)
+	st.FailKey(trustSetting, nil)
 
 	want := []string{"m1|/a|edit", "m1|/b|read"}
 	if got := storedTrust(t, st); !reflect.DeepEqual(got, want) {
@@ -416,11 +416,11 @@ func TestTrustForgetWithFailedReadKeepsTheList(t *testing.T) {
 	s := newServiceOn(t, newFakeHub(), st)
 	s.trustKinds(ctx, []PlanTask{{Machine: "box", Cwd: "/a"}, {Machine: "box", Cwd: "/b"}})
 
-	st.failKey(trustSetting, errors.New("db blip"))
+	st.FailKey(trustSetting, errors.New("db blip"))
 	if ok, err := s.forgetTrust(ctx, "box|/a|edit"); err == nil || ok {
 		t.Fatalf("forget on a failed read: %v %v, want an error", ok, err)
 	}
-	st.failKey(trustSetting, nil)
+	st.FailKey(trustSetting, nil)
 
 	want := []string{"box|/a|edit", "box|/b|edit"}
 	if got := storedTrust(t, st); !reflect.DeepEqual(got, want) {
@@ -957,7 +957,7 @@ func TestTodayCardListsEachTaskOnce(t *testing.T) {
 	_ = json.Unmarshal(it.Body, &body)
 	var ids []string
 	for _, d := range body.Done {
-		ids = append(ids, d.ID)
+		ids = append(ids, d.ID.String())
 	}
 	if strings.Join(ids, ",") != "todo_a,todo_c" {
 		t.Fatalf("done = %v, want each finished task once (todo_b was cut off after)", ids)

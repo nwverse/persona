@@ -492,7 +492,8 @@ The assistant and the L2 read-only connector are available; Inbox, knowledge bas
   - Output-only allowed directly: `--help`, `--version`, `--dry-run`, `schema`, `skills`, `whoami`, `doctor`, `auth status / check / scopes / list`, `event list / schema / status`;
     `lark-cli api` uses HTTP methods: GET / HEAD allowed, other methods follow the permission mode and action classification (method, path, `--data` on a confirmation card).
   - For a gated message send or reply, the approval summary shows the conversation name (id when unavailable), the original sender and a short excerpt for a reply, topic status, and the outgoing text, rather than internal JSON fields such as `clientId` or `expectedSenderId`. `node/larkgate_card_context.go` reads that metadata with read-only Lark CLI calls (1.5 s per call); if it cannot be read, the old method / path / body summary is kept, and no gate decision changes (#5776).
-  - Reject `auth login / logout` (user handles login), `config`, `profile`, `update`, custom `--profile`, setting or unsetting `LARKSUITE_CLI_PROFILE` (reading it, `$LARKSUITE_CLI_PROFILE` or `printenv LARKSUITE_CLI_PROFILE`, is not refused), or access to `~/.lark-cli/`.
+  - `auth qrcode <url>` only draws the URL as a QR code on the machine (lark-cli's own skills ask for one beside an authorization URL; #23263): `--ascii` runs directly, and so does `--output` when every output is a `.png` directly in `/tmp` (a new file or one of this user's) or in a private directory there, or a path `allow_local_download_paths` admits; any other output, an unknown flag, more than one URL or a remote runtime gets the card.
+  - Reject `auth login / logout` and the other `auth` subcommands (user handles login), `config`, `profile`, `update`, custom `--profile`, setting or unsetting `LARKSUITE_CLI_PROFILE` (reading it, `$LARKSUITE_CLI_PROFILE` or `printenv LARKSUITE_CLI_PROFILE`, is not refused), or access to `~/.lark-cli/`.
   - The gate classifies individual calls in loops and literal shell scripts where it can. Presentation-only environment assignments such as `NO_COLOR=1` and `NO_PROGRESS=1`, local output redirection to any target and read-only filters (`jq`, `grep`, `head`) preserve a classified read. When the command names the CLI, executable-loading environment variables such as `BASH_ENV`, `NODE_OPTIONS` and `PATH`, unresolved CLI arguments and command substitutions in those arguments require whole-command confirmation. Exception: a read's argument substituted from filters alone (`$(jq …)`, `$(head …)`) or, in lark-cli's arguments only, from a file read (`$(cat file)`, `$(< file)`, #9101; in another command's argument, curl's, it stays unsure). A write with such an argument is still confirmed whole. `docs +fetch` remains a known read even without configured CLI risk discovery, and when the lookup gives no level a command named as a read (shortcuts such as `+agenda`, `+fetch`, `+search`, `+…-list`, `+get-…`; generated `list` / `get` / `search` methods) is one too, while every other name stays a write (#11193). A `$?` in a literal loop's body does not stop the loop's values from being bound into its lark-cli calls.
   - Literal scalar assignments can supply a command name or a multiword interpreter prefix for classification (#11307). Only literal fields are substituted; shell punctuation, substitutions, globs and values the node cannot prove stay unknown. The same bindings are followed through literal `bash -c` / `sh -c` scripts, literal for-list iterations and command groups, with every compound statement classified separately so a later write still asks. A literal GET / HEAD route's unmatched query-string glob remains a read only as the final argument; contact user search and chat-message listing are known reads when CLI risk metadata is unavailable, while reported write risk always wins.
   - A trusted assistant in `bypassPermissions` runs classified reads without a card. Every Lark write still asks the owner first (#22539): ordinary writes (calendar, documents, to-dos, approvals, group settings), `--as bot` sends, outbound sends as the user (messages, replies, comments and mail) and deletion, including inside compound commands. Only a configured `allow` rule runs a write without a card. Ordinary non-Lark commands such as `rm`, `git push` and `tee` remain outside this gate. Unclassifiable execution requires confirmation when the command text names `lark-cli` (including an absolute path or interpreter, `sh -c` or `eval` code), or a variable, command substitution or other expansion supplies a command name. This also covers unresolved CLI arguments. Text naming `lark-cli` where nothing can run it is not a call (#8119): here-documents written to a file (also after a literal `cd`, in `&&` / `||` lists and with `~` targets), filter patterns such as `grep`'s, a `perl -pi -e 's/…/…/'` substitution that evaluates no code, and a `for` list's values. It still counts in a program's own code, when piped through filters into a program, when written to a file while another program runs, and when the command uses the CLI and also runs a program whose code it does not show (a script, a shell or interpreter reading its input, inline code that starts programs or loads code); inline `python -c`, `node -e`, `awk` and `sed` code that does none of that is judged by its own text, so `lark-cli api GET … | python3 -c '…json…'` runs. The gate also reads what a command shows where its splitter used to stop (#8148): a `python3 -` or `node -` program in a here-document with a quoted delimiter is read as the same code given with `-c` / `-e`; inline Python that imports only pure standard modules (`json`, `re`, `sys`…), calls by bare name only safe builtins or what it defines or imports itself, and names no process, dynamic-lookup or private attribute holds `lark-cli` as data in its strings (it may still write them to a file); a `( … )` or `{ …; }` group of one command that assigns nothing and names neither `lark-cli` nor a gate is judged as that command; `$((…))` is arithmetic, not a subshell (it stays unsure; its own `$(…)` are classified); a command path assigned with `~/` or `$HOME/` resolves like an absolute one, also when that command's output is piped. In a plain `;` / `&&` / `||` list only a program after a file was written can run it, and a note (`.md`, `.txt`, `.log`, `.csv`, `.tsv`) only a program that names it. `ssh [options] host 'command'` is classified as that command: lark-cli reads there run, and its writes and anything unclassifiable are confirmed; options that run commands (`ProxyCommand` and the like), `-F` and login shells are not followed. Literal assignments earlier in the command resolve a lark-cli route (also across pipes), and a variable left in a read's flag value keeps it a read, except after `--dry-run` or `--help`, which an unquoted variable could turn off. Outside straight-line code (a loop, an `&&` list, `cd`), a variable in a gated call's route resolves only when it is constant over the whole command (#16491): assigned once, as `name=value` in a top-level statement that always runs (first, or after `cd /tmp &&` as the command's first statement), to a literal of `[A-Za-z0-9_-]` under an ordinary name (lowercase, or one capital letter, and not one bash or zsh sets itself), and used only as `$name` / `${name}` (not `$name:…` or `$name[…]`). Every command must be a gated one, `lark-cli`, or a known program or inert builtin, every assignment must be to an ordinary name, and nothing may evaluate arithmetic, a subscript or a test other than a string or file test; otherwise the route stays unresolved and the whole command is confirmed. Variables bash or zsh maintain (`PWD`, `OLDPWD`, `BASH_REMATCH`, `match`, `_`, …) are not bound by literal loop expansion either. A `PATH` made only of directories already on the node's `PATH`, the login shell's `PATH` (where the assistant's Bash resolves programs, asked once and cached) or the usual system ones does not count as replacing the executable. Such a whole-command card names Lark or a gate only when the command shows it (it names `lark-cli`, even as a variable's value, or calls the gate); a command named only by an expansion, such as a local script's `$ADMIN POST /api/…`, is asked as an ordinary Bash card showing the whole command, and declining it does not tell the model it was a Lark write (#4890). When every identified call is an ordinary read, a whole-command card says read rather than write even when an opaque non-Lark part still needs confirmation; mixed, unknown, outbound and deletion cases keep the existing wording (#10229). Local redirect targets do not change call classification. Command substitutions in redirect targets are classified recursively. A literal formatter stays outside the gate, while a dynamic command or Lark send still requires confirmation. The literal test commands `[` and `[[` are not expansions. Wrapper prefixes and their option values are parsed recursively from a shared table, including nested `env`, `sudo`, `nice`, `timeout`, `xargs` and `exec` calls. Unknown wrapper options require confirmation if remaining words contain expansions or a CLI name. Shell `-c` scripts (including combined options such as `-lc`, common shell names such as `ash`, `mksh`, `csh` and `rbash`, their path and numeric-version forms, and busybox shell applets) and literal `eval` arguments are classified recursively; dynamic shell scripts and dynamic `eval`, `source` or `.` arguments require confirmation. Ordinary interpreter calls, `awk`, `sed`, `find`, wrappers with ordinary executable names, script files, argument substitutions such as `echo $(date)` and brace arguments such as `echo {a,b}` return no gate decision when they do not name the CLI; the conversation permission mode handles them. Script-file contents are not inspected: a script invoked without a CLI name in the command text can still call the CLI internally. This is an accepted residual risk of this gate's scope. The action tables in `node/larkgate_rules.go` classify these boundaries for the card's wording; since #22539 no write skips the card in bypass, `--as bot` included (the last `--as` value names the actor on the card). Explicit deny rules still refuse them. Proxy-authenticated writes inside compound commands are refused and must be sent as standalone calls. In `bypassPermissions` only, two more shapes are read (#15860): a `for` loop over a file's words (`$(cat file…)`, `$(< file)`, either piped only through output filters) whose body runs nothing but known lark-cli reads, alone or under `timeout`, piped only into output filters or a `sed` that only prints and redirected only to files outside `/dev`, `/proc` and `/sys` whose path no variable starts, with every expansion the whole double-quoted value of a long flag other than `--as`, `--method`, `--request`, `--profile`, `--output`, `--jq` and `--format`; and a here-document or note written through a variable assigned a literal earlier in a plain list (`d=~/notes; cat > $d/note.md <<'EOF'`), also into a directory `mkdir` makes first. Any other loop over a substitution, a nested one, a variable in a command word, a flag name or `--as`, and running the written file keep the whole-command card (`node/larkgate_loops.go`, `larkFileReadLoops`). Other permission modes and health conversations retain their confirmation rules.
@@ -510,8 +511,11 @@ starting a second copy of the same built-in handler. Old or unknown hubs keep th
 2.1.322 resume verified that a transcript containing `mcp__jarvis__*` tool calls can continue with only `persona` offered;
 existing transcript readers, hooks and read-only-worker supervision continue recognizing both names. The generated
 assistant instructions map old names in stored routines to `mcp__persona__*`. Only `persona_settings` is advertised;
-the legacy `jarvis_settings` call is still normalized and runs. The shared `mcp.json` for ordinary Agent launches and
-automatic resumes remains dual-namespace.
+the legacy `jarvis_settings` call is still normalized and runs. The shared `mcp.json` for ordinary Claude Code Agent
+launches and herdr resumes uses the same negotiation: each Agent start rewrites it from the node's current
+`persona_contracts_v1` snapshot and its `--allowedTools` uses the identical selection, so a capable hub registers one
+`persona` namespace while an old or unknown hub keeps the dual file and allow list (`persona` and the pre-rename namespace, `compat.MCPServer`); node startup
+and the standalone doctor still default to the dual file before a snapshot exists.
 See [rolling-upgrade-compatibility.md](../protocol/rolling-upgrade-compatibility.md) ("MCP namespace / tools") for the
 negotiation boundary. Extension permissions, guest tool restrictions and tool-specific confirmation gates remain in force.
 
@@ -570,9 +574,24 @@ Assistant-owned cards that can prepare their operation also offer **Have a quest
 
 ## Setting cards
 
+The Settings v2 Labs preference is off by default. When enabled, chats that support tool discovery load
+`persona_settings` when needed. The tool's `list` action accepts optional `category` and `query` strings and
+returns up to 24 concise entries within 8 KiB. Category names come from each owner's catalog and default to the
+setting key's namespace. Search matches words against keys, categories, titles, and descriptions.
+
+The assistant's settings component reads the manager and extension catalogs locally and requests the hub's own
+entries through `settings.list_filtered`. Each owner filters its own metadata before returning summaries.
+A disconnected or older hub can leave its catalog unavailable while the other entries remain usable. With Labs off,
+the tool uses the original `settings.list` route and full descriptions. Setting changes continue to use the
+existing owner and its approval flow.
+
+The same Labs preference controls the built-in `persona-settings` skill in each prepared Assistant workspace.
+Its index points to one reference for the user's request. The node installs one managed copy and links it into
+the second native skill root. Turning off Settings v2 removes both on the next workspace sync.
+
 A `persona_settings` change of one of the assistant's own settings (set, add, remove) is a card on the phone. Under the
 change itself (before → after) the card's text says which setting it is (title and key), why the assistant asks and the
-owner's own words that asked for it, and whether it can be undone (`assistant/settings_card_context.go`). The tool takes
+owner's own words that asked for it, and whether it can be undone (`assistant/settingcard/settingcard.go`). The tool takes
 `reason` and `user_quote` as optional inputs; without them the card says no reason was given, and a sensitive setting's
 card never shows them (they could carry what it redacts). Everything is in the card's `summary`, the text every client
 already shows, so an app that predates it needs no update. A setting classed irreversible (`proto.SettingDecisionClass`)
@@ -693,8 +712,16 @@ tool boundary: behind a long foreground command (a download without a timeout, a
 merges such a message into the turn with `turn/steer` ("Codex" below); a Claude in a terminal pane has Send Now (#1097).
 
 - **Switch**: `interject_background` in the assistant's settings (`GET/PUT /api/v1/assistant`, `persona_settings` key
-  `assistant.interject_background`), **off by default**. The manager adds `interject_background: true` to `assistant.send` and to the
-  `session.send` parameters it fills in (`SendParams`) while it is on. It decides for rounds the owner started.
+  `assistant.interject_background`), **off by default** (**Queue**). All clients (Web, Android, and iPhone/iPad/Mac) show this as a
+  two-option **Follow-up messages** selector (**Queue (default)** vs **Send immediately**; hidden against older hubs that omit
+  `interject_background`). The manager adds `interject_background: true` to `assistant.send` and to the `session.send` parameters
+  it fills in (`SendParams`) while it is on (and node `assistant_runtime.go` translates `interject_background: true` into
+  `steer: true` on runtimes such as Antigravity). It decides for rounds the owner started: while off, Antigravity queues
+  follow-ups and Claude waits for the current foreground step; while on, Antigravity steers unchanged-option follow-ups into
+  the active turn immediately (marking steered user items `queued: true` so the active turn does not split) and Claude 2.1.139+
+  moves foreground work to the background. Users can also force immediate delivery on individual queued items via **Send now**
+  (`session.queue.send_now`), which prefers non-destructive steering on Antigravity when eligible and falls back to cancelling
+  the active turn when options change or an approval ask is open.
 - **A round the owner did not start is always preempted** (#4926, `assistant/owner_preempt.go`). The default in one sentence:
   Persona answers you first when you write into a round you did not start. On a round of the background supervisor
   ([unified-entry.md](unified-entry.md) "Each round starts clean"), your message first waits for the round's turn to end, up to
@@ -1538,7 +1565,7 @@ A recurring check-in sent back to a direction's lead conversation includes up to
 - Two runs are at least 5 minutes apart (as `interval`), checked from the minute and hour fields. `@every`, a seconds field, `TZ=` / `CRON_TZ=` and an expression that matches no date in five years are refused with the field and what it takes (`assistant-schedule.cron_*`; English for the tools).
 - The words for an expression (`cron_text`, the preview's `text`) come from `github.com/lnquy/cron` in en / zh-Hans / ja; none when a day field is a step from `*` and the other is restricted, since the words would read Vixie's "both" as "either". `next_runs` always shows what it does.
 - `schedule_routine` takes `cron` instead of `time` / `weekdays`, `schedule_followup` instead of `at` / `every` (a run of a one-off that reschedules itself with `cron` turns it into a cron task). Their replies give the expression, its words, the time zone and the next 5 runs, so the model can check them against what was asked.
-- A routine can set `run_if` through `schedule_routine` (with the owner's approval) or through `PUT /api/v1/assistant/tasks/{id}`. Give a shell `command`, an optional `timeout_s` (default 30, from 1 to 60), and `on_error` (`run` by default or `skip`). The node runs it in the owner's shell before any briefing facts or conversation turn. Exit 0 proceeds, exit 1 skips and records the first line of output, and other failures (including timeout or an unreachable node) follow `on_error`. If the run proceeds after a check failure, its history entry includes `run_if_error`. A skip sends no push and does not advance briefing state. One-off follow-ups, **Run now**, and automatic retries of an already admitted run bypass the check. Omit `run_if` to keep it, or send null to remove it.
+- A routine can set `run_if` through `schedule_routine` (with the owner's approval) or from one of the user's own signed-in devices through `POST` / `PUT` / `PATCH /api/v1/assistant/tasks`. Adding a new `run_if` or substantively changing an existing one over REST with any other credential (the hub master token, an unredeemed pairing code, an extension, or a restricted device) is refused with `403 routine_check_needs_device`; omitting `run_if`, echoing an unchanged `run_if`, or sending `null` to remove it remains allowed. Give a shell `command`, an optional `timeout_s` (default 30, from 1 to 60), and `on_error` (`run` by default or `skip`). The node runs it in the owner's shell before any briefing facts or conversation turn. Exit 0 proceeds, exit 1 skips and records the first line of output, and other failures (including timeout or an unreachable node) follow `on_error`. If the run proceeds after a check failure, its history entry includes `run_if_error`. A skip sends no push and does not advance briefing state. One-off follow-ups, **Run now**, and automatic retries of an already admitted run bypass the check. Omit `run_if` to keep it, or send null to remove it.
 - Older apps: iOS reads an unknown `repeat` as `once`, and Android and the web send it back without `cron`; a `PUT` without `cron` keeps a cron task's rule and saves the rest (title, prompt, on / off, permission mode). The legacy `GET /api/v1/assistant/followups` lists cron tasks with the other non-daily ones. Clients show cron tasks when the hub has `task_cron`.
 
 `until` is optional on a repeating task. It is stored and compared in UTC and shown in the user's time zone. One-off tasks ignore it, and saving a one-off clears it. Omitting `until` on update keeps the stored time; `null` clears it. Once that time is reached the task is turned off and a skipped run is recorded instead of running.
@@ -1776,7 +1803,7 @@ App `PUT /api/v1/assistant/tasks/{id}` omitting `push`, `inbox` or `facts` prese
 - nobody was told: the push request failed, or the hub reports later that no device took it (`PushDeliveryFailed` turns the record unhandled);
 - the finished turn asks the owner something, was cut off (⚠️) or is blocked (⏳) (`needsOwner`, set in `fleet_push.go`).
 
-Everything else (a run that went as planned, a pushed result that asks nothing, a skipped wait, a recovery) starts handled at its own time: it stays in Handled and All, and the owner can reopen it. A reopened synthesized run is remembered (`reopened_runs` beside `acked_runs` in `assistant.notifications`); a recorded one keeps the owner's state when it is written again. `notify_user` alerts always start unhandled. Clients count Unhandled from the list, so they follow without a change.
+Everything else (a run that went as planned, a pushed result that asks nothing, a skipped wait, a recovery) starts handled at its own time: it stays in Handled and All, and the owner can reopen it. A reopened synthesized run is remembered (`reopened_runs` beside `acked_runs` in `assistant.notifications`); a recorded one keeps the owner's state when it is written again. `notify_user` alerts always start unhandled. The clients show the list as the Inbox's History tab (#22964, `docs/assistant/inbox.md` "History tab"), with no count of their own.
 
 ### Nothing to report (#20495)
 
@@ -2031,8 +2058,9 @@ other conversations) goes through one per-conversation queue (`assistant.relay`,
 - **Nothing hangs.** A message that waits on a decision is held for a present owner at most 5 minutes from when it queued
   (`relayDecisionMax`, the time a card stays on one rung, `askHoldFor`), however long the owner keeps talking. These are a
   late `ask_user` answer, a supervision message carrying a signal somebody waits on (the queued message's `urgent`,
-  `waitsOnDecision`: the signals supervision sends in its 2-minute gap, `docs/assistant/unified-entry.md` "Supervision",
-  except `started` and a `report` that is neither a question nor blocked, which are told soon but wait on nobody), and a
+  `waitsOnDecision`: the Return and Decision signals supervision sends at once, `docs/assistant/unified-entry.md`
+  "Supervision", except work handed back with its result (`review`, `started`, `agent_send_replies` and a `report` that
+  is neither a question nor blocked), which is told at once but waits on nobody), and a
   task notice of state `needs`, `interrupted` or `failed`.
 - **What ends the hold.** A timer per conversation drains its queue when the first hold ends. The supervision tick (30
   seconds) rechecks queued conversations even when a hold timer still exists: the timer may reflect an owner turn
@@ -2204,19 +2232,22 @@ operation then read as accepted and the bubble waited for the transcript and wen
 - **Device signed out** (#10708). The hub gives the manager the sending device's credential ID when it keeps a
   message. Signing out that device fails its kept messages. Their rows say why and offer Delete. Messages kept
   before the hub recorded the sending credential have no device to match.
-- **Messages that need no reply** (#11614, #12867, `server/internal/assistant/relay_later.go`). `conversation_send` with
-  `wake: false` is for acknowledgements and information the receiver does not have to act on. The message is kept
-  for the receiver (`relayState.Later`, kept across a restart, at most 20 per conversation and 7 days) and goes in,
+- **Messages that need no reply** (#11614, #12867, #22979, `server/internal/assistant/relay_later.go`,
+  `server/internal/assistant/keptwatch/store.go`). `conversation_send` with `wake: false` is for acknowledgements and
+  information the receiver does not have to act on. The message is kept for the receiver (stored per item in
+  `assistant_relay_later`, with per-delivery carry reservations in `assistant_relay_later_sends` — migrated lazily and
+  idempotently out of the legacy `assistant.relay` settings JSON blob on first load so single enqueue, reservation,
+  consumption, and expiry operations touch only the target rows; at most 20 per conversation and 7 days) and goes in,
   as a context block in front (`prompts/assistant/relay_later.md`), with the next message delivered to that
   conversation for anything else: a supervision message, another conversation's message, a scheduled follow-up,
   a notice, or an owner message sent from an app or web client (`assistant.send_params` and `session.assistant_sent`,
   or kept undelivered retries). It starts no turn of its own, costs no hop and no place in the relay rate, and is
   dropped (publishing the refreshed queue state immediately) only once the message carrying it went in. Before a manager
-  send with a `once_id`, its quiet-message context (including an empty one) is saved in `relayState.LaterSends` for
+  send with a `once_id`, its quiet-message context (including an empty one) is saved in `assistant_relay_later_sends` for
   seven days and reused on retries, including after restart. For an owner send with a `client_msg_id` (unnamed sends
   without a `client_msg_id` leave `Later` untouched so every carry has a durable settlement key), a reservation is saved
   only when quiet messages are actually waiting to be carried (empty queues do zero relay writes), is deleted in the
-  same save once delivery is confirmed (or when a kept undelivered message is deleted), and expires after 24 hours
+  same transaction once delivery is confirmed (or when a kept undelivered message is deleted), and expires after 24 hours
   (`ownerLaterKeep`, matching `undeliveredGiveUp`) if never settled; reusing a `client_msg_id` for a non-carrying send
   (such as a slash command or approval reply) clears any unkept stale reservation without dropping `Later`, and an owner
   Retry of an earlier in-doubt kept send only reuses an existing reservation without picking up later arrivals. If the
@@ -2240,10 +2271,11 @@ operation then read as accepted and the bubble waited for the transcript and wen
   `(caller, target)` and 30 per caller per 10 minutes), honest `expires_at` receipts, and protected-space isolation for
   scoped callers.
 - **Per-sender wake cap and deferred wakes** (#13888, #14352, `server/internal/assistant/conversation_fanout.go`,
-  `server/internal/assistant/delayed_waits.go`). To keep one broadcast from waking every leader at once, a sender may
-  immediately wake at most `fanoutWide - 1` (2) distinct conversations within `fanoutWindow` (10 min); a conversation
-  already woken in the window and a `quote` of the owner's request still wake immediately. Wake-intended messages past
-  the cap are kept in `relayState.Later` (`DeferredWake: true`) and get a durable deferred wake in
+  `server/internal/assistant/delayed_waits.go`; the window and the queue order are
+  `server/internal/assistant/keptwatch`). To keep one broadcast from waking every leader at once, a sender may
+  immediately wake at most `keptwatch.Wide - 1` (2) distinct conversations within `keptwatch.Window` (10 min); a
+  conversation already woken in the window and a `quote` of the owner's request still wake immediately. Wake-intended
+  messages past the cap are kept in `relayState.Later` (`DeferredWake: true`) and get a durable deferred wake in
   `assistant.delayed_waits` (`conversation_fanout_wake`) at the back of the sender's wake queue. The tool answer states
   plainly that the message was kept and will wake the receiver automatically in about N minutes. When its window slot
   opens, the deferred wake counts against the sender's cap, promotes the kept message(s) atomically from `Later` to the
@@ -2251,6 +2283,17 @@ operation then read as accepted and the bubble waited for the transcript and wen
   timestamps are also persisted in `relayState.Fanout`). If the receiver wakes for any other reason first and reads the
   kept messages, the deferred wake is dropped so it never double-wakes. Messages sent with explicit `wake: false` keep
   `DeferredWake: false` and are never woken later.
+- **Kept messages are watched** (#22428, `server/internal/assistant/keptwatch`; the sweep is `sweepKeptRelays` in
+  `server/internal/assistant/relay_later.go`). A kept message is part of custody, not a side buffer. Each one
+  `conversation_send` keeps (`wake: false`, or a deferred wake) carries a look-by time, 24 hours after it was kept
+  (`keptwatch.LookBy`). Still unread then, the conversation that answers for its receiver (the lead of the receiver's
+  space, else main; `custody.ResolveConversation`) is told once, in one notice per sweep for everything that came due
+  (`prompts/assistant/relay_kept.md`); the receiver itself is not woken and the message stays kept. A receiver nobody
+  answers for above it (main) has its sender told instead. A deferred wake the relay refuses for good (a hop cap, a
+  round-trip cut) is told to its sender, who had been told no resend was needed; the message stays kept with its
+  look-by. A kept message that leaves unread, because it expired (7 days) or more than 20 waited, is told to its sender
+  instead of dropped silently. Those notes are saved in `relayState.KeptNotes` in the same write that marks or drops the
+  message, and the supervision loop's 30-second sweep tells them, so a restart in between loses none.
 - **Between conversations.** `conversation_send` to a conversation that cannot take the message now no longer fails:
   the message goes into its relay queue and is tried again under the same `once_id`. A conversation that failed to
   take a relayed message is tried again after `relayRetryGap` (30 s), not on every session list.
@@ -2647,40 +2690,22 @@ of the six kinds, and kind 0 by source. It is never pushed to the owner and the 
 only records; which cards are pushed is decided where they are made. Its report is internal-only: it is kept for
 the main conversation but left out of the queue shown above the composer.
 
-### Tool risk classes (#19851)
+## Hand-off latency (#22427, #22428)
 
-Every tool has a typed risk class, a closed set in the shared kernel `server/internal/toolrisk`, from least to most
-risky: `read_only`, `local_write` (changes something of the owner's inside Persona or on their own devices),
-`unknown`, `outward` (acts as the owner outside Persona: sends, replies, comments or posts in their name), `money`,
-`irreversible` (deletes or destroys what cannot be brought back) and `identity_only` (only the owner in person: secrets,
-forms, Persona's own settings and permissions, standing authorizations). `unknown` ranks above the two classes that need
-no owner decision and below every class that names one; `Class.Riskier` keeps the higher of two.
+How long work handed to a conversation waits for that conversation's first action on it, per day and kind
+(`server/internal/assistant/handoffstats`; the assistant records the events and its queues give what waits). The kinds
+are `return` and `decision` (a supervision signal of that custody class, from when it arose to the delivery of the
+supervision message that carries it), `send` (a waking `conversation_send`, from when it was sent to its delivery) and
+`kept` (a message kept without waking its receiver, from when it was sent to the delivery of the message it went in
+with). The first action is that delivery: the receiver's next turn starts with it. Each taken hand-off is a
+`handoff_taken` work event and each kept message that left unread a `handoff_dropped` one; both carry only the kind and
+when it was handed off. What still waits is read from the running manager's queues.
 
-Its adapter `server/internal/toolrisk/toolriskadapt` holds the rest:
-
-- **Built-in MCP tools**: one class per tool in `builtin.go`, the riskiest of what the tool does. Its ratchet
-  (`TestEveryBuiltinToolHasAClass`) fails on a tool of the prompts registry (`prompts.ToolNames`) without a class and on
-  a listed name that is no tool.
-- **Phone tools**: one class per name in `phone.go`. `TestEveryPhoneToolHasAClass` reads the names the iOS and Android
-  apps declare, file by file; CI's server lane watches those directories (`scripts/ci/paths.py`). A name the table does
-  not know is `unknown`.
-- **Connector and extension tools**: `ConnectorTool` and `ExtensionTool` derive the class from facts Persona already
-  has: whether the tool is a write behind the hub's gate, the write verb its name carries (`connector.WriteVerb`,
-  classed by `proto.ConnectorVerbDecisionClass`) and the connector's `sends_as_user`. An extension MCP server's allow and
-  deny lists say what runs without asking, not what a tool does, so they change nothing. No manifest field declares a
-  class yet. `Declared` is the rule for when one does: a declaration only raises the derived class, never lowers it.
-- **Wire names and decision classes**: `FromWire` decodes any name it does not know, the empty one included, to
-  `unknown`, never to a safer class. `DecisionClass` maps a class to the owner decision class above: none for
-  `read_only`, `local_write` and `unknown`, then `outward`, `money`, `irreversible` and `in_person`. A table test pins the
-  whole mapping.
-
-A class is the tool's worst case, not the decision for a call. A later policy decides each call from the class, the
-call's own typed facts (recipient, account, amount, target site) and the owner's explicit rules: an owner rule such as
-"mail to these contacts goes without a card" may let a single call of an `outward` or `irreversible` tool through. The
-floor that never auto-confirms by class alone limits extensions and unattested callers, not the owner's own rules. Such a
-policy must treat `unknown` as needing a card unless an owner rule names the call. Nothing reads the class yet: approval
-routing (`ask_route.go`'s words and verbs), cards and the tool lists sent to models are unchanged. Using it is the rest
-of #19440.
+`GET /api/v1/assistant/handoff-latency?days=14&tz=<IANA zone>` (default 14 days, at most 30; default zone the owner's)
+answers `{"days","zone","rows":[{"date","kind","samples","median_seconds","p90_seconds","max_seconds","pending","dropped"}]}`,
+one row per day (in `zone`, by when the hand-off was made) and kind that has anything, newest day first, `[]` when
+nothing. Medians and P90s are nearest-rank, in whole seconds. No words, titles, tasks or conversations are recorded or
+returned, so a read-only session may read it alongside a full device; an extension gets 403.
 
 ## Supervision by model (#5086)
 
@@ -2931,6 +2956,17 @@ Assistant MCP tools (`assistant/conversations.go`, descriptions `prompts/mcp/ass
   swipe / long-press Unarchive. Mac shares code (two-finger trackpad swipe).
 - Calls remain tool cards with localized Chinese source names (`ToolPresentation`: New chat, Send to chat, Rename chat, Archive chat…).
 - Measurement (2026-11-01, isolated test hub on hub machine: fake HOME, separate port / database, copied launcher pointing to fake Claude config): assistant performed new → list → rename → send → archive → list including archived → unarchive → read, all 8 succeeded. Both new-chat messages included source and hop 1; it answered only "OK", no relay reply. First-turn untitled chats were formerly "assistant" in lists / source context (directory-name title), now "New chat".
+
+## What the owner said (`owner_messages`)
+
+The assistant's `owner_messages` tool (#22324) is a component of its own, `server/internal/assistant/ownerwords/source` (the rule in its `source.go`), registered through the assistant's kernel by `server/internal/assistant/owner_agent_words.go` (a tool slot, `seam.Kernel.Tool`, so the Service keeps no field for it; its host is the Service's `platform.Base` and four methods only the assistant answers). It answers "what did the owner actually say, and where?" without anyone reading transcripts or the hub's database by hand. It reads a **fixed** window (`since` / `until`, dates or times, at most 31 days; never a relative one, which slides between two runs) from the Persona conversations and every reachable computer's Agent sessions, through each node's ordinary `sessions.list` / `session.items`, plus one search of the transcripts on each computer's disk for senders (below); nothing over ssh. Each row has its time, machine, session (with its link), the words, a `source` and the `why` behind it.
+
+- **One rule for the owner's words.** Whether a line is the owner's at all is the chat search index's rule (`chatsearch.IndexText`, #22046), the one the weekly review's `OwnerWords` reads; both leave out commands and Persona's words for the model the same way (`notOwnerWords`). What the index leaves out is sorted by why: `relay` (another conversation's delivery, the relay envelope whichever tool sent it, #22266) or `system` (notices, scheduled runs, supervision, extension events, lines the transcript does not count as a typed turn).
+- **What proves the sender**, strongest first: the owner-input record of an app send (`owner_app`, #22076; in a Persona conversation every kept line is the app's); another session's tool call that carried the same words in the 30 minutes **before** the line arrived (`agent`: herdr / tmux / `agent_send`; only before, as an Agent often copies the owner's words into a report afterwards; a line is compared by its first, middle and last 24 characters without whitespace, a shorter one whole and only within two minutes), or the caller's `agent_prefix`; Persona's send route without the owner's record (`persona_send`, #22055); nothing at all, on a computer whose disk was searched (`owner_typed`: typed at the computer, or an app send from before the records began).
+- **Senders the node lists no more.** A line nothing read proves goes to the computer it arrived on (`sessions.senders`, its row in `docs/protocol/protocol.md` "hub ↔ node RPC"): that node looks through every transcript on its disk, of sessions it no longer lists too (a lane closed days ago), and answers with the sender's session, tool, target pane and delay, never words. It reads only when asked, at background priority, parses only lines that can send or write a file, reads a file for the first time from the window's place in it, and keeps what it read in `~/.persona/cache/senders.json`, so a later query (and one after a restart) reads only what was appended. A computer whose node is older or did not finish is `unverified` for its lines without a sender, never the owner's.
+- **Copies.** `resume` and `fork` leave one message in two transcripts: rows are one per machine, second and words, the better-proven copy kept.
+- **What it could not read** is said, never counted as zero: `unread` names the computers that are offline or answered no read, `incomplete` the sessions not read back to the window's start (a failed read, or the read's budget of 4000 pages and 4 minutes). Pages (`cursor`) come from one read, kept 10 minutes. Health stays out, as it stays out of the weekly review.
+- **Its limits.** Before the owner-input records (#22076) an app send to an Agent carries no proof the manager can read once the node's day-long link from the send to its line is gone, so in older windows those are `owner_typed`. Only the owner's own conversations may call it: a guest, an inbox twin, a Lark `/agent` chat and an extension's conversation are refused.
 
 ## Dispatch policy
 
@@ -3381,8 +3417,12 @@ waits at most 300 ms (`historyStoreWait`) for its page to be stored; a slower st
 from the node, one by one) finishes after the answer, one store per conversation at a time, and a page arriving while
 one runs is left to the sweep (#19306: an 80 MB transcript's newest page used to wait 10–30 s for its own store, past
 the hub's 30 s deadline).
-Identical page requests in flight share one source read (`historySharedRead`), bounded and detached from the reader
-that started it; each reader still stops at its own deadline. A page or checkpoint equal to the stored one is not
+Identical page requests in flight share one source read and one decode (`historySharedRead`,
+`server/internal/assistant/histguard`), bounded and detached from the reader that started it; each reader gets its own
+copy of the items and still stops at its own deadline, and one conversation has at most two distinct source page reads
+in flight. When durable reads run out of their bound three times within a minute, the background page stores and the
+history sweep wait 30 s, doubling up to 5 minutes while the timeouts go on (#23433): they would add writes to a database
+already too slow for its readers. A page or checkpoint equal to the stored one is not
 written again. A page read whose client went away is logged by the hub as 499, not as its own 502.
 
 Each stored item has a 64 KiB serialized JSON limit enforced in the application and database. Raw JSON bytes retain
@@ -3466,9 +3506,13 @@ some history is missing. Handoff batch items expose optional `summary_source` (`
 `previous`, or `none`) and `summary_fallback` (non-empty when fallback degradation occurred) once handoff preparation
 completes. Waiting out a paused model used to keep switches
 `preparing` for hours while their conversations refused every message. The summary prompt names open or in-flight work,
-unresolved decisions or waits, tool evidence and key file references. Before the handoff is persisted, its summary is
-capped at 12,000 UTF-8 bytes; truncation is valid UTF-8, keeps the trailing ellipsis and marks the handoff partial.
-The existing recent-turn count and text bounds still apply independently.
+unresolved decisions or waits, tool evidence and key file references. Before the handoff is persisted or rendered, `boundLogicalHandoff` and `renderLogicalHandoff` strip any nested or
+escaped `<persona-context>`, `<persona-view-errors>`, and `<system-reminder>` blocks (preventing recursive snowball
+growth or duplication with live snapshots, Conversation Topics, and `RecoveryOnly` compaction recovery across repeated
+rotations) and enforce UTF-8 safe byte ceilings: at most 12,000 bytes for the summary, 1,200 bytes per recent turn,
+6,000 bytes across recent turns, and 16 KiB for the entire rendered `<persona-context>` handoff block without ever
+truncating the user's message. Any truncation keeps valid UTF-8, appends the trailing ellipsis, and marks the handoff
+partial.
 
 A switch that has not activated its target (`preparing`, `prepared`, or a preparation whose receipt stays unknown,
 `in_doubt` at the expected epoch) is bounded (#15317). Its retries keep the latest failure on the operation; 5 minutes
@@ -3495,6 +3539,21 @@ compaction or a pending interaction returns `refused` with `code: "busy"` instea
 The per-item intent is durable, so `restore_batch_id` also makes a real handoff segment toward the saved before-image
 rather than turning a same-execution restore into an in-place pick. Omitting `fresh_segment` preserves the ordinary
 classifier and queue behavior.
+
+#### Automatic idle fresh-segment rotation
+
+Administrators can opt into automatic idle `fresh_segment` rotation for long-lived main and active direction lead
+conversations via `assistant.auto_fresh_segment` in `manager.json` (`server/internal/assistant/auto_fresh_segment.go`,
+`docs/operations/config.md`). It defaults to off (`enabled: false`), preserving existing behavior when omitted or
+disabled. Unlike `assistant.idle_auto_rotate` (which archives the main chat into a new logical conversation ID), this
+maintenance reuses `conversations_switch` and `logical_switch` to activate a clean empty physical segment while keeping
+the exact original logical `(machine_id, session_id)`, supervision ownership, deep links, and unified logical history.
+Every candidate must pass strict fail-closed fences (enabled segments switch, non-standby manager, continuous idle time
+past `idle_minutes`, no active or starting turn, no running compaction, no terminal pane, no queued/undelivered/pending
+durable input, no pending interaction cards, no active switch or batch, healthy launcher, and active-segment compaction
+count `>= min_compactions` or item volume `>= max_items`). Completed rotations enforce `cooldown_minutes`; refused or
+failed attempts leave the original segment active without blocking subsequent messages and back off exponentially from
+`failure_cooldown_minutes`.
 `restore_batch_id` creates a new, itself-restorable batch toward the original per-conversation settings rather
 than a global default. It only includes completed items whose current epoch and execution still match that batch's
 target. An item still `switching` whose operation has not activated is restored by cancelling that operation instead:
@@ -3615,9 +3674,11 @@ optionally naming `communication_authorization_id`. An Agent cannot approve that
 `agent_communication` lists the caller's active grants, sends a scoped message, or reads the newest page of
 messages since approval. The authenticated caller supplies its identity; arguments cannot impersonate another
 session. Every operation checks the default-off switch, grant existence, exact session, deadline, recipient
-and optional task completion. Unknown grants, revocation, expiry and out-of-scope recipients fail with a reason;
-there is no fallback to per-message confirmation. Reads verify the destination and recheck revocation before
-returning data. Groups and everyone mentions need explicit permission; unknown chat types fail closed.
+and optional task completion. When `todo_id` is present, the exact session must still be actively attached to that
+same task; detaching or reassigning the Agent ends usability even if the task remains open. Unknown grants,
+revocation, expiry and out-of-scope recipients fail with a reason;
+there is no fallback to per-message confirmation. Reads verify the destination, strip quoted history and other
+chat metadata, and recheck revocation and current conversation privacy policy before returning data. Groups and everyone mentions need explicit permission; unknown chat types fail closed.
 
 Sending uses the existing identity-aware connector prepare/send protocol, visibility and privacy checks,
 idempotency claim and durable sent-as-user audit. Every attempt is recorded before transport, with authorization,

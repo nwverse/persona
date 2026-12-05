@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 func communicationFixture(t *testing.T) (*inboxHub, *outboundMemoryStore, *stubSenderConnector, StandingAuthorization) {
@@ -108,9 +109,9 @@ func TestAgentCommunicationRejectsRevoked(t *testing.T) {
 
 func TestAgentCommunicationDefaultOffAndCallerIsolation(t *testing.T) {
 	h, st, c, _ := communicationFixture(t)
-	st.mu.Lock()
-	delete(st.vals, agentCommunicationKey)
-	st.mu.Unlock()
+	if _, err := st.TakeSetting(t.Context(), agentCommunicationKey, new(bool)); err != nil {
+		t.Fatal(err)
+	}
 	if enabled, err := h.agentCommunicationEnabled(t.Context()); err != nil || enabled {
 		t.Fatalf("default=%v err=%v", enabled, err)
 	}
@@ -186,16 +187,47 @@ func TestAgentCommunicationSwitchRequiresOwnerAndPersistsBoolean(t *testing.T) {
 func TestAgentCommunicationTaskCompletionAndEveryoneDeny(t *testing.T) {
 	t.Run("task", func(t *testing.T) {
 		h, st, c, g := communicationFixture(t)
+		h.todos.loaded = true
 		done := time.Now()
 		h.todos.mu.Lock()
 		if h.todos.todos == nil {
 			h.todos.todos = map[string]*Todo{}
 		}
-		h.todos.todos["todo_example"] = &Todo{ID: "todo_example", DoneAt: &done}
+		if h.todos.activeBySession == nil {
+			h.todos.activeBySession = map[[2]string]string{}
+		}
+		h.todos.todos["todo_example"] = &Todo{ID: "todo_example"}
+		h.todos.activeBySession[[2]string{"server", "s1"}] = "todo_example"
 		h.todos.mu.Unlock()
 		g.Messages.Delegation.TodoID = "todo_example"
 		_ = st.PutSetting(t.Context(), standingAuthorizationsKey, StandingAuthorizations{Revision: 2, Authorizations: []StandingAuthorization{g}})
-		if _, err := communicationSend(t, h, "oc_example_dm", "task-ended"); err == nil || len(c.sentList()) != 0 {
+		if _, err := communicationSend(t, h, "oc_example_dm", "task-active"); err != nil || len(c.sentList()) != 1 {
+			t.Fatalf("active task: err=%v sent=%d", err, len(c.sentList()))
+		}
+		h.todos.mu.Lock()
+		h.todos.todos["todo_example"].DoneAt = &done
+		h.todos.mu.Unlock()
+		if _, err := communicationSend(t, h, "oc_example_dm", "task-ended"); err == nil || !strings.Contains(err.Error(), "ended") || len(c.sentList()) != 1 {
+			t.Fatalf("err=%v sent=%d", err, len(c.sentList()))
+		}
+	})
+	t.Run("detached", func(t *testing.T) {
+		h, st, c, g := communicationFixture(t)
+		h.todos.loaded = true
+		h.todos.mu.Lock()
+		if h.todos.todos == nil {
+			h.todos.todos = map[string]*Todo{}
+		}
+		if h.todos.activeBySession == nil {
+			h.todos.activeBySession = map[[2]string]string{}
+		}
+		h.todos.todos["todo_example"] = &Todo{ID: "todo_example"}
+		h.todos.todos["todo_other"] = &Todo{ID: "todo_other"}
+		h.todos.activeBySession[[2]string{"server", "s1"}] = "todo_other"
+		h.todos.mu.Unlock()
+		g.Messages.Delegation.TodoID = "todo_example"
+		_ = st.PutSetting(t.Context(), standingAuthorizationsKey, StandingAuthorizations{Revision: 2, Authorizations: []StandingAuthorization{g}})
+		if _, err := communicationSend(t, h, "oc_example_dm", "task-detached"); err == nil || !strings.Contains(err.Error(), "no longer attached") || len(c.sentList()) != 0 {
 			t.Fatalf("err=%v sent=%d", err, len(c.sentList()))
 		}
 	})
@@ -220,7 +252,10 @@ func TestAgentCommunicationReadOnlyNewMessagesAndRechecksRevocation(t *testing.T
 				if revoke {
 					_ = st.PutSetting(t.Context(), standingAuthorizationsKey, StandingAuthorizations{Revision: 2, Authorizations: []StandingAuthorization{}})
 				}
-				return connectorwire.ThreadPage{Chat: connectorwire.ThreadChat{ID: "oc_example_dm", Kind: "dm"}, Before: "older-cursor", Messages: []connectorwire.ThreadMessage{{ID: "old", Text: "Old text", At: g.GrantedAt.Add(-time.Second)}, {ID: "new", Text: "New reply", At: g.GrantedAt.Add(time.Second)}}}, nil
+				return connectorwire.ThreadPage{Chat: connectorwire.ThreadChat{ID: "oc_example_dm", Kind: "dm", Name: "Private chat", Body: "side-panel secret", URL: "https://chat.example/private"}, Before: "older-cursor", Messages: []connectorwire.ThreadMessage{
+					{ID: "old", Text: "Old text", At: g.GrantedAt.Add(-time.Second)},
+					{ID: "new", Text: "New reply", At: g.GrantedAt.Add(time.Second), ReplyTo: &connectorwire.ThreadQuote{ID: "old", From: "owner", Text: "Old text"}},
+				}}, nil
 			})
 			out, err := h.toolAgentCommunication(t.Context(), "server", "s1", standingJSON(t, map[string]any{"action": "read", "authorization_id": "sa_agent", "target": "oc_example_dm"}))
 			if revoke {
@@ -229,7 +264,7 @@ func TestAgentCommunicationReadOnlyNewMessagesAndRechecksRevocation(t *testing.T
 				}
 				return
 			}
-			if err != nil || strings.Contains(out, "Old text") || strings.Contains(out, "older-cursor") || !strings.Contains(out, "New reply") {
+			if err != nil || strings.Contains(out, "Old text") || strings.Contains(out, "older-cursor") || strings.Contains(out, "side-panel secret") || strings.Contains(out, "Private chat") || !strings.Contains(out, "New reply") {
 				t.Fatalf("out=%s err=%v", out, err)
 			}
 		})
@@ -297,6 +332,23 @@ func TestAgentCommunicationRechecksAfterAudit(t *testing.T) {
 				t.Fatalf("attempt audit=%d, want 1", len(st.audit))
 			}
 		})
+	}
+}
+
+func TestAgentCommunicationReadRechecksPrivacyAfterFetch(t *testing.T) {
+	h, _, _, g := communicationFixture(t)
+	h.f.mu.Lock()
+	h.f.inbox = nil
+	h.f.mu.Unlock()
+	h.f.answerApp(AppInbox, assistantwire.InboxConfigMethod, func(json.RawMessage) (any, error) { return assistantwire.InboxConfig{}, nil })
+	h.f.answerApp(AppInbox, assistantwire.InboxThreadPage, func(json.RawMessage) (any, error) {
+		// AppCall holds f.mu around the handler; update the row directly, as setSessions would deadlock here.
+		h.f.sessions["server"] = []proto.Session{{MachineID: "server", SessionID: "s1", Assistant: true, Space: SpaceHealth}}
+		return connectorwire.ThreadPage{Chat: connectorwire.ThreadChat{ID: "oc_example_dm", Kind: "dm"}, Messages: []connectorwire.ThreadMessage{{ID: "new", Text: "New reply", At: g.GrantedAt.Add(time.Second)}}}, nil
+	})
+	out, err := h.toolAgentCommunication(t.Context(), "server", "s1", standingJSON(t, map[string]any{"action": "read", "authorization_id": "sa_agent", "target": "oc_example_dm"}))
+	if err == nil || !strings.Contains(err.Error(), "cannot read communication grant messages") || out != "" {
+		t.Fatalf("out=%s err=%v", out, err)
 	}
 }
 

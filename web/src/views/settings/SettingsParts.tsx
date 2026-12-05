@@ -1,7 +1,8 @@
 import { createContext, useContext, useEffect, useId, useRef } from "react";
 import { t } from "../../i18n";
-import { Button, Collapse, cx, EASE } from "../../ui/atoms";
+import { Button, Collapse, cx, EASE, Pill } from "../../ui/atoms";
 import { Icon, type IconName } from "../../ui/icons";
+import { InsideTocGroupContext, useTocItem } from "./SettingsToc";
 
 /** Settings' one field look: every select, text, number and time box on its pages has this height, size, fill and focus
  *  ring (the owner, 2026-12-02: one design language for the controls of the long page). */
@@ -16,16 +17,51 @@ export const settingsFieldClass = `min-w-0 max-w-full ${FIELD} pointer-coarse:mi
  *  a row's hint stays one line there even where it would wrap. */
 export const HintsInPanel = createContext(false);
 
-export function Group({ title, footer, children, right, anchor }: { title?: React.ReactNode; footer?: React.ReactNode; children: React.ReactNode; right?: React.ReactNode; anchor?: string }) {
+/** Settings v2 keeps row hints to a single crisp line with the full text on hover. */
+export const CompactRowHints = createContext(false);
+
+export function Group({
+  title,
+  footer,
+  children,
+  right,
+  anchor,
+  toc = true,
+}: {
+  title?: React.ReactNode;
+  footer?: React.ReactNode;
+  children: React.ReactNode;
+  right?: React.ReactNode;
+  anchor?: string;
+  /** Whether this top-level Group registers into SettingsToc when autoGroupToc is active (default: true). */
+  toc?: boolean;
+}) {
+  const fallbackId = useId();
+  const sectionRef = useRef<HTMLElement>(null);
+  const titleRef = useRef<HTMLHeadingElement>(null);
+  const { mode, autoGroupToc } = useTocItem(
+    anchor ? `group-${anchor}-${fallbackId}` : `group-${fallbackId}`,
+    sectionRef,
+    titleRef,
+    toc && title != null,
+    title,
+  );
   return (
-    <section className="mb-6" data-group="" data-settings-group={anchor}>
+    <section
+      ref={sectionRef}
+      className={cx("mb-6", autoGroupToc && toc && title != null && (mode === "pills" ? "scroll-mt-14" : "scroll-mt-6"))}
+      data-group=""
+      data-settings-group={anchor}
+    >
       {(title || right) && (
         <div className="mb-1.5 flex items-end gap-2 px-1">
-          <h2 data-group-title="" className="flex-1 text-[12px] font-medium text-ink-3">{title}</h2>
+          <h2 ref={titleRef} data-group-title="" className="flex-1 text-[12px] font-medium text-ink-3">{title}</h2>
           {right}
         </div>
       )}
-      <div className="divide-y divide-line overflow-hidden rounded-card bg-surface shadow-card">{children}</div>
+      <InsideTocGroupContext.Provider value={true}>
+        <div className="divide-y divide-line overflow-hidden rounded-card bg-surface shadow-card">{children}</div>
+      </InsideTocGroupContext.Provider>
       {footer && <p data-group-footer="" className="mt-1.5 px-1 text-[11.5px] leading-relaxed text-ink-3">{footer}</p>}
     </section>
   );
@@ -67,15 +103,17 @@ export function SettingsHint({ children, id, caution, alert }: { children: React
 
 // A row's destructive action, confirmed in the row itself: the trigger gives way to "Cancel" and the confirm button. A
 // popover under the trigger would be clipped by the card (Group's overflow-hidden) on the card's last row (#1504).
-export function RowConfirm({ open, trigger, confirm, busy, onCancel, onConfirm }: {
+export function RowConfirm({ open, trigger, confirm, busy, onCancel, onConfirm, alignEnd }: {
   open: boolean;
   trigger: React.ReactNode;
   confirm: string;
   busy?: boolean;
   onCancel: () => void;
   onConfirm: () => void;
+  /** Keep the trigger and confirmation in one right-aligned flex item in a card footer. */
+  alignEnd?: boolean;
 }) {
-  // display:contents, so the row's flex layout sees the same children as before; it only scopes the focus moves below
+  // Settings rows lay out the controls directly. A card footer orders the whole group as its last flex item.
   const box = useRef<HTMLSpanElement>(null);
   // which of the trigger's controls had the focus, counted from the end (ShortcutSettings' recorder keeps its place there
   // while the reset / clear buttons before it come and go), so closing hands it back to the same one
@@ -101,11 +139,11 @@ export function RowConfirm({ open, trigger, confirm, busy, onCancel, onConfirm }
     if (i >= 0) fromEnd.current = list.length - 1 - i;
   };
   return (
-    <span ref={box} className="contents" onFocus={remember}>
+    <span ref={box} className={alignEnd ? "ml-auto flex min-w-0 justify-end" : "contents"} onFocus={remember}>
       {open ? (
         <span
           className="flex shrink-0 items-center gap-1"
-          style={{ animation: `pop-in 160ms ${EASE} both` }}
+          style={{ animation: `pop-in 160ms ${EASE} both`, transformOrigin: alignEnd ? "right" : undefined }}
           onKeyDown={(e) => {
             if (e.key !== "Escape" || busy) return;
             e.preventDefault();
@@ -133,7 +171,9 @@ const FOCUSABLE = 'a[href], button:not([disabled]), input:not([disabled]):not([t
  *  `anchor`: the row's `data-settings-row`, where a settings search result (settings/search.ts) scrolls to. */
 export function Row({ label, hint, children, onClick, mono, icon, wrapHint, wrapValue, stackOnNarrow, anchor }: { label: React.ReactNode; hint?: React.ReactNode; children?: React.ReactNode; onClick?: () => void; mono?: boolean; icon?: IconName; wrapHint?: boolean; wrapValue?: boolean; stackOnNarrow?: boolean; anchor?: string }) {
   const inPanel = useContext(HintsInPanel);
-  const wraps = wrapHint && !inPanel;
+  const compactHints = useContext(CompactRowHints);
+  const wraps = wrapHint && !inPanel && !compactHints;
+  const hintTitle = compactHints && typeof hint === "string" ? hint : undefined;
   const body = (
     <>
       {icon && (
@@ -143,7 +183,16 @@ export function Row({ label, hint, children, onClick, mono, icon, wrapHint, wrap
       )}
       <div className="min-w-0 flex-1">
         <div data-row-label="" className="truncate text-meta text-ink">{label}</div>
-        {hint && <div data-row-hint="" className={cx("mt-0.5 text-submeta text-ink-3", wraps ? "whitespace-normal leading-snug" : "truncate")}>{hint}</div>}
+        {hint && (
+          <div
+            data-row-hint=""
+            data-compact-hint={compactHints ? "" : undefined}
+            title={hintTitle}
+            className={cx("mt-0.5 text-submeta text-ink-3", wraps ? "whitespace-normal leading-snug" : "truncate")}
+          >
+            {hint}
+          </div>
+        )}
       </div>
       {children !== undefined && <div className={cx("flex min-w-0 items-center gap-2 text-[12.5px] text-ink-2", wrapValue ? "max-w-1/2 shrink break-all" : "shrink-0", stackOnNarrow && "max-sm:w-full", mono && "font-mono")}>{children}</div>}
       {onClick && <Icon name="chevronRight" size={12} stroke={2} className="shrink-0 text-ink-3" />}
@@ -172,4 +221,18 @@ export function RowFailed({ text, retry, onRetry }: { text: React.ReactNode; ret
 
 // The switch lives with the other atoms now (the chat's ultracode switch uses it too, #3428), and so does the pill (the idle
 // extension renderer uses it, and SettingsParts is not on the first screen); settings pages keep importing both from here.
+const settingsMetaLabels = {
+  device: "settings-meta.device",
+  synced: "settings-meta.synced",
+  assistant: "settings-meta.assistant",
+  server: "settings-meta.server",
+  nextSession: "settings-meta.next_session",
+  restart: "settings-meta.restart",
+} as const;
+
+/** Scope or timing for a setting whose effect would otherwise be easy to misread. */
+export function SettingMetaBadge({ kind }: { kind: keyof typeof settingsMetaLabels }) {
+  return <Pill tone={kind === "restart" ? "orange" : undefined} wrap>{t(settingsMetaLabels[kind])}</Pill>;
+}
+
 export { Pill, Switch } from "../../ui/atoms";

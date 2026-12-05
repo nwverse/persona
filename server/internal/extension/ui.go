@@ -27,8 +27,12 @@ type UIItem struct {
 	// on the page of a launcher whose gateway is one of Hosts, or of any launcher when there are none: the plugin then
 	// answers unsupported for gateways not its own; it may send requests there with the key, as quota does), nav_page,
 	// overview_card, capsule_card, machine_section, inbox_item.
-	Placement string   `json:"placement"`
-	Hosts     []string `json:"hosts,omitempty"`
+	Placement string `json:"placement"`
+	// Clients narrows the extension's supported clients. Omitted inherits them.
+	Clients clientPlatforms `json:"clients,omitempty"`
+	// FallbackUI names another full page in the same extension.
+	FallbackUI fallbackUIID `json:"fallback_ui,omitzero"`
+	Hosts      []string     `json:"hosts,omitempty"`
 	// Icon is a nav_page's icon, from UIIcons (each app draws its own); the default when empty.
 	Icon string `json:"icon,omitempty"`
 	// IconColor is a nav_page's icon color, one of wire.Colors as a row's icon_color: drawn only while the owner chose
@@ -45,7 +49,8 @@ type UIItem struct {
 	RefreshMinutes int      `json:"refresh_minutes,omitempty"`
 	// Group is the sidebar group a nav_page goes in unless the user put it elsewhere (#9071, docs/extensions/extensions.md
 	// "UI slots"): pages of any extension naming the same id share it. Its title is translated in l10n's groups.
-	Group *UIGroup `json:"group,omitempty"`
+	Group     *UIGroup      `json:"group,omitempty"`
+	WebBundle WebBundleSpec `json:"web_bundle,omitzero"`
 }
 
 // UIGroup is a sidebar group a nav_page names: its id (a-z, 0-9, -) and its title in the manifest's language.
@@ -125,11 +130,8 @@ const (
 	SizeFull    = "full"
 )
 
-var (
-	UIPlatforms = []string{"ios", "mac", "android", "web"}
-	// UIIcons is the fixed icon set (a nav_page's, a row's, an empty state's): the schema's NavIcon.
-	UIIcons = wire.NavIcons
-)
+// UIIcons is the fixed icon set (a nav_page's, a row's, an empty state's): the schema's NavIcon.
+var UIIcons = wire.NavIcons
 
 // UIVersion is the version of the UI this hub knows: 1 the first eight items and two slots; 2 the slots of UISlots,
 // chart and stat_grid, refresh_after and the render context; 3 markdown, table, empty and loading, a row's icon, avatar
@@ -141,10 +143,11 @@ var (
 // charts and sparks, a row's extra actions, grids and carousels, date, time, multiple choice and multi-line fields,
 // title styles, named colors and more icons (#5464); 7 a section's key for the native stream (#5956), which needs no
 // downgrade; 8 the columns layout, a section's span, icon, link and columns (#9158); 9 a tile's gauge (#9337); 10 a
-// graph (#9727); 11 a scene (#12544); 12 a map (#14730); 13 a code's navigate, go to definition. An app says which it
-// draws (context.ui_version, 1 when it says nothing); the hub leaves out of a View what the app does not know, or
-// draws it with what it knows (Fit).
-const UIVersion = 13
+// graph (#9727); 11 a scene (#12544); 12 a map (#14730); 13 a code's navigate, go to definition; 14 reactive
+// DataModel, $expr bindings, Action.set, display_mode, and cell_strip / matrix_grid / diagram / formula / control_bar
+// primitives. An app says which it draws (context.ui_version, 1 when it says nothing); the hub leaves out of a View
+// what the app does not know, or draws it with what it knows (Fit).
+const UIVersion = 14
 
 // PageSlot says whether placement is the extension's own page: extension_page, or plugin_page as it was called.
 func PageSlot(placement string) bool {

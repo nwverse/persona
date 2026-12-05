@@ -3,14 +3,13 @@ import { act, useState, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { initI18n } from "../../i18n";
-import { type InboxItem } from "../../lib/inbox";
+import { reloadInbox, resetInboxForTests, type InboxItem } from "../../lib/inbox";
 import { chooseManager, resetManagerChoice } from "../../lib/manager-choice";
 import { resetRoster, setRoster } from "../../lib/managers";
 import { parse } from "../../lib/router";
 import { getState } from "../../lib/store";
 import { TodosView } from "../../views/Todos";
 import { InboxDetail } from "../../views/inbox/InboxDetail";
-import { ChannelPage } from "../../views/settings/Channels";
 import { IntegrationDetail } from "../../test/legacy-integration-detail";
 import { SourcesUI } from "../../views/subscriptions/SourcesUI";
 import { normalizeExternalBindingSummary, readExternalPolicy, saveExternalPolicy, type BindingInput, type BindingMatch, type ExternalBinding, type ExternalPolicy, type ExternalRef } from "./api";
@@ -36,7 +35,7 @@ const inherited = {
 const inboxItem: InboxItem = {
   id: "launch-item", manager: assistant, source: "lark", kind: "mention", account: "2", account_name: "Lark",
   title: "Launch topic", where: "Launch group", preview: "The launch checklist is ready.", count: 1,
-  external_path: [ref, { ...channel, container: chat }, channel],
+  external_path: [ref, { ...channel, container: chat }, channel], status: "noise", now: "folded",
 };
 const initialBinding: ExternalBinding = {
   id: "connection-1", external_ref: { ...channel, container: { kind: "chat", id: "chat/Work" } },
@@ -76,6 +75,7 @@ let refuseNextSave: boolean;
 const ok = (data: unknown, status = 200) => Response.json(data, { status });
 
 beforeEach(async () => {
+  resetInboxForTests();
   await initI18n("en");
   resetManagerChoice();
   setRoster({ default: assistant, managers: [
@@ -104,7 +104,7 @@ beforeEach(async () => {
     const externalRef = JSON.parse(query.get("external_ref") ?? "null") as ExternalRef | null;
     switch (path) {
       case "/assistant/leaders": return ok({ leaders: [direction] });
-      case "/inbox": return ok({ items: [inboxItem] });
+      case "/inbox": return query.has("folded") ? ok({ items: [], cursor: "attention" }) : ok({ items: [inboxItem], cursor: "full" });
       case "/channels/feishu": return ok(channelDetail);
       case "/assistant/external-source-bindings":
         if (method === "POST") {
@@ -250,6 +250,7 @@ describe("external sources in work and Inbox", () => {
 
   it("draws a to-do's empty source list as a \"+\" chip on the classic page that opens the binding dialog, its linked work as a section", async () => {
     bindings = [directionBinding];
+    await reloadInbox();
     await render(<TodosView selectedId={todo.id} />);
     const chip = await vi.waitFor(() => {
       const chip = host.querySelector<HTMLButtonElement>("[data-testid=todo-add-chip-source]");
@@ -264,6 +265,8 @@ describe("external sources in work and Inbox", () => {
     expect(section.textContent).not.toContain("No source connections yet");
     await act(async () => chip.click());
     await wait(() => expect(dialog().textContent).toContain("Connect external source"));
+    await wait(() => expect(calls.filter((call) => call.path === "/inbox").map((call) => call.query.get("folded")))
+      .toEqual(["omit", null]));
   });
 
   it("keeps blank manual-source fields visible and opens the source ID only when its scope needs it", async () => {
@@ -372,8 +375,7 @@ describe("external sources in work and Inbox", () => {
 
 describe("external sources in Settings", () => {
   it.each([
-    ["legacy Channels", () => <ChannelPage id="feishu" onBack={() => {}} onSettings={() => {}} />],
-    ["unified Integration detail", () => <IntegrationDetail integrationsV2 target={{ kind: "builtin", id: "chat-fixture", channelId: "feishu", connectorId: null, manager: "assistant" }} />],
+    ["unified Integration detail", () => <IntegrationDetail target={{ kind: "builtin", id: "chat-fixture", channelId: "feishu", connectorId: null, manager: "assistant" }} />],
     ["legacy Sources", () => <SourcesUI title="Sources" />],
     ["unified Data Flow", () => <SourcesUI title="Data Flow" initialView="graph" />],
   ] as const)("edits only channel defaults and links to work in %s", async (_name, view) => {

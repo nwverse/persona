@@ -519,13 +519,69 @@ func formatOutboundTarget(l i18n.Lang, target, title string) string {
 }
 
 type outboundSendCardContext struct {
-	channel       string
-	targetDisplay string
-	scopeDisplay  string
-	senderDisplay string
-	replyTo       string
-	replyInThread bool
-	replyPreview  string
+	channel           string
+	targetDisplay     string
+	scopeDisplay      string
+	senderDisplay     string
+	replyTo           string
+	replyInThread     bool
+	replyPreview      string
+	boundMentions     []string
+	plainTextMentions []string
+}
+
+func larkCLIOptionPreviewMentions(opt assistantwire.InboxOutboundOption, bindings []outboundMentionBinding) (boundLabels, plainLabels []string) {
+	list, hasHint, truncated := parseLarkCLIDegradedHint(opt.Hint)
+	if !hasHint {
+		return outboundMentionPreviewLabels(bindings, false)
+	}
+	isDM := opt.ChatScope == connectorwire.OutboundChatScopeOwnerDM || opt.ChatScope == connectorwire.OutboundChatScopeBotDM
+	for _, b := range bindings {
+		label := "@" + b.token
+		sanitized := "@" + strings.TrimPrefix(sanitizeOutboundDisplay(b.token, maxOutboundMentionNameRunes), "@")
+		if mentionListContainsLabel(list, label) || mentionListContainsLabel(list, sanitized) ||
+			(truncated && (!b.supportsLarkAt || (isDM && b.isAll))) {
+			plainLabels = append(plainLabels, label)
+		} else {
+			boundLabels = append(boundLabels, label)
+		}
+	}
+	return boundLabels, plainLabels
+}
+
+func effectiveOutboundPreviewMentions(channel string, options []assistantwire.InboxOutboundOption, defaultSender proto.SenderKey, bindings []outboundMentionBinding) (boundLabels, plainLabels []string) {
+	if len(bindings) == 0 {
+		return nil, nil
+	}
+	if len(options) == 0 {
+		return outboundMentionPreviewLabels(bindings, channel == "larkcli")
+	}
+	if defaultSender != "" {
+		for _, opt := range options {
+			if opt.Key == defaultSender && !opt.Disabled {
+				if opt.Connector == "larkcli" {
+					return larkCLIOptionPreviewMentions(opt, bindings)
+				}
+				return outboundMentionPreviewLabels(bindings, false)
+			}
+		}
+	}
+	var firstLarkCLI *assistantwire.InboxOutboundOption
+	for i := range options {
+		if options[i].Disabled {
+			continue
+		}
+		if options[i].Connector != "larkcli" {
+			return outboundMentionPreviewLabels(bindings, false)
+		}
+		if firstLarkCLI == nil {
+			firstLarkCLI = &options[i]
+		}
+	}
+	if firstLarkCLI != nil {
+		return larkCLIOptionPreviewMentions(*firstLarkCLI, bindings)
+	}
+	return outboundMentionPreviewLabels(bindings, false)
 }
 
 func formatOutboundSendSummary(l i18n.Lang, cardCtx outboundSendCardContext, msg parsedOutboundMessage) string {
@@ -563,10 +619,23 @@ func formatOutboundSendSummary(l i18n.Lang, cardCtx outboundSendCardContext, msg
 			}))
 		}
 	}
-	if len(msg.mentionLabels) > 0 {
+	boundMentions := cardCtx.boundMentions
+	plainMentions := cardCtx.plainTextMentions
+	if boundMentions == nil && plainMentions == nil && len(msg.bindings) > 0 {
+		boundMentions, plainMentions = outboundMentionPreviewLabels(msg.bindings, cardCtx.channel == "larkcli")
+	} else if boundMentions == nil && plainMentions == nil && len(msg.mentionLabels) > 0 {
+		boundMentions = msg.mentionLabels
+	}
+	if len(boundMentions) > 0 {
 		b.WriteByte('\n')
 		b.WriteString(i18n.T(l, "assistant-outbound.send_mentions", i18n.Args{
-			"mentions": strings.Join(msg.mentionLabels, ", "),
+			"mentions": strings.Join(boundMentions, ", "),
+		}))
+	}
+	if len(plainMentions) > 0 {
+		b.WriteByte('\n')
+		b.WriteString(i18n.T(l, "assistant-outbound.send_mentions_plain_text", i18n.Args{
+			"mentions": strings.Join(plainMentions, ", "),
 		}))
 	}
 	b.WriteString("\n\n")
@@ -742,7 +811,7 @@ func isOutboundPreTransportError(err error) bool {
 }
 
 func (s *Service) prepareOutboundRequest(ctx context.Context, params assistantwire.InboxOutboundPrepareParams) (assistantwire.InboxOutboundPrepareResult, error) {
-	prepCtx, cancel := context.WithTimeout(ctx, outboundPrepareWait)
+	prepCtx, cancel := context.WithTimeout(i18n.With(ctx, s.lang(ctx)), outboundPrepareWait)
 	defer cancel()
 	var res assistantwire.InboxOutboundPrepareResult
 	err := s.appCall(prepCtx, AppInbox, assistantwire.InboxOutboundPrepare, params, &res)
@@ -1444,14 +1513,17 @@ func (s *Service) toolMessageSend(ctx context.Context, machine, session string, 
 	targetDisplay := formatOutboundTarget(lang, in.Target, chatTitle)
 	scopeDisplay := preparedOutboundScopeDisplay(lang, prepOptions, defaultSender, chatTitle)
 	senderDisplay := preparedOutboundSenderDisplay(lang, prepOptions, defaultSender, identity)
+	boundMentions, plainMentions := effectiveOutboundPreviewMentions(in.Channel, prepOptions, defaultSender, prepared.bindings)
 	summary := formatOutboundSendSummary(lang, outboundSendCardContext{
-		channel:       in.Channel,
-		targetDisplay: targetDisplay,
-		scopeDisplay:  scopeDisplay,
-		senderDisplay: senderDisplay,
-		replyTo:       in.ReplyTo,
-		replyInThread: in.ReplyInThread,
-		replyPreview:  replyPreview,
+		channel:           in.Channel,
+		targetDisplay:     targetDisplay,
+		scopeDisplay:      scopeDisplay,
+		senderDisplay:     senderDisplay,
+		replyTo:           in.ReplyTo,
+		replyInThread:     in.ReplyInThread,
+		replyPreview:      replyPreview,
+		boundMentions:     boundMentions,
+		plainTextMentions: plainMentions,
 	}, prepared)
 	if needsPrivacyReview {
 		summary = i18n.T(lang, "assistant-outbound.privacy_review") + "\n\n" + summary

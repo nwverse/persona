@@ -20,7 +20,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantskills"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/promptcontent"
@@ -373,8 +372,9 @@ func (n *Node) assistantSessionRoute(id string, pass *codexListPass) (bool, stri
 			}
 		}
 	}
-	if p := n.transcriptPathIn(id, pass); p != "" && (compat.IsAssistantTranscript(filepath.Base(filepath.Dir(p))) ||
-		isAssistantProject(filepath.Base(filepath.Dir(p)), pass.assistantProject(n))) {
+	// Only this node's own assistant directories, under any spelling of its data directory: another Persona's on this
+	// computer have the same shape (#22961).
+	if p := n.transcriptPathIn(id, pass); p != "" && pass.ownPersona(n).assistantProject(filepath.Base(filepath.Dir(p))) {
 		return true, ""
 	}
 	// A conversation an agent runtime runs (assistant_runtime.go), listed before this node kept its state.
@@ -409,6 +409,9 @@ func (n *Node) isManagedRuntimeLauncher(name string) bool {
 		return true
 	}
 	if n.autoCompanions && !shellLauncherNames()[name] && (name == agyRuntimeID || name == opencodeRuntimeID) {
+		return true
+	}
+	if n.autoCompanionsOn() && hasDiscoveredAgyWrapperEnv(name) {
 		return true
 	}
 	return false
@@ -593,6 +596,9 @@ func assistantInputOrigin(st sessionState, requested modelExecution, resume bool
 // assistantSend delivers a user message, starting or restarting the headless claude when needed.
 // id == "" starts a new conversation and returns its id.
 func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string, images []proto.Image, mode, effort string, options ...modelExecution) (_ string, sendErr error) {
+	if webBundleSessionReserved(id, newIDFrom(ctx)) {
+		return "", errWebBundleReviewSession
+	}
 	if text != "" || len(images) != 0 {
 		n.inputCacheWarm(id)
 	}
@@ -974,6 +980,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 			eff = execution.Effort
 		}
 		ctx = withRuntimeOrchestrator(ctx, execution.Orchestrator)
+		ctx = withRuntimeInterject(ctx, interject)
 		superviseRoundFrom(ctx).set(roundKept, roundWhyUnsupported) // a runtime keeps its own context (assistant_round.go)
 		return n.assistantSendRuntime(ctx, onRuntime, id, cwd, rl, text, images, mode, execution.Public, execution.Strict, callerModeExplicit, origin, originKnown, selected, previousStopAt, execution.Model, eff, policy)
 	}
@@ -2424,11 +2431,11 @@ func (n *Node) assistantSessions() []proto.Session {
 			s.Agent = p.agent
 		}
 		var record turnFailure // the transcript's word on a failed turn
+		var m quickMeta
 		if path := n.transcriptPath(p.id); path != "" {
 			if st, err := os.Stat(path); err == nil {
-				m := n.meta(path, st)
+				m = n.meta(path, st)
 				s.Title, s.Model, s.LastText, s.Rev = m.title, m.model, snippet(assistantAnswer(m)), st.Size()
-				s.PermissionMode, s.Effort = n.currentModes(p.id, m)
 				n.setSessionContext(&s, m)
 				// Background shells outlive the turn, as in a pane's session: a channel run (Lark) waits for the turn
 				// they start, and a list shows them (channel.Background).
@@ -2442,6 +2449,9 @@ func (n *Node) assistantSessions() []proto.Session {
 				}
 			}
 		}
+		// Publish persisted/acknowledged modes even before the first turn writes a transcript file
+		// (for example, an empty conversation start awaiting its first message).
+		s.PermissionMode, s.Effort = n.currentModes(p.id, m)
 		if !busy { // a finished turn's failure: what Codex's app-server said, else the transcript's (Claude Code's, a rollout's)
 			if turnError != "" {
 				record = reported(turnError, turnErrorKind, record)

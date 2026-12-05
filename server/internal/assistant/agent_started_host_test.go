@@ -216,7 +216,7 @@ func TestAgentStartedRetryIsAnsweredAsBefore(t *testing.T) {
 	h.mu.Lock()
 	h.launcherList = paneLaunchers()
 	h.mu.Unlock()
-	s.invalidateLauncherListCache("box") // launchers.list is cached for a minute (launcher_list_cache.go)
+	s.invalidateLauncherListCache("box") // launchers.list is cached for a minute (assistant/launcherlist)
 	var again a2aTaskView
 	res := startedCall(ctx, s, parent, "a2a_send", launch)
 	if res.IsError || json.Unmarshal([]byte(resultText(res)), &again) != nil || again.ID != first.ID {
@@ -294,8 +294,8 @@ func TestDispatchStartTakesTheAgentStartHost(t *testing.T) {
 		h.mu.Lock()
 		h.launcherList = paneLaunchers()
 		h.mu.Unlock()
-		s.invalidateLauncherListCache("box") // launchers.list is cached for a minute (launcher_list_cache.go)
-		res := startedCall(ctx, s, parent, "dispatch_start", `{"machine":"box","cwd":"/code/app","prompt":"Review the change.","message_id":"d-pane"}`)
+		s.invalidateLauncherListCache("box") // launchers.list is cached for a minute (assistant/launcherlist)
+		res := startedCall(ctx, s, parent, "dispatch_start", `{"machine":"box","cwd":"/code/app","launcher":"agy","prompt":"Review the change.","message_id":"d-pane"}`)
 		if text := resultText(res); !res.IsError || !strings.HasPrefix(text, "agy on box starts ") || !strings.HasSuffix(text, "launchers: claude") {
 			t.Fatalf("read-only dispatch to a pane: %s", text)
 		}
@@ -324,7 +324,7 @@ func TestDispatchStartTakesTheAgentStartHost(t *testing.T) {
 		f.hello.Locale = string(i18n.En)
 		f.launcherList = paneLaunchers()
 		setModel(t, s, "agent.new", ModelBinding{Provider: "launcher.agy", PermissionMode: "plan"})
-		r := dispatchCall(s, "mac", "caller-0001", "dispatch_start", `{"machine":"box","cwd":"/code/app","prompt":"Review the change."}`)
+		r := dispatchCall(s, "mac", "caller-0001", "dispatch_start", `{"machine":"box","cwd":"/code/app","launcher":"agy","prompt":"Review the change."}`)
 		if !r.IsError || !strings.Contains(resultText(r), "no read-only mode") || len(f.starts) != 0 || len(s.dispatched(context.Background())) != 0 {
 			t.Fatalf("legacy read-only dispatch: %q; starts %v", resultText(r), f.starts)
 		}
