@@ -1301,7 +1301,8 @@ xcrun simctl launch --terminate-running-process $SIM <bundle id> \
 - A picture that did not load (#182): `MOCK_IMAGES_FAIL=1` (or `GET /mock/images`) makes lazy chat pictures answer 503 until `GET /mock/images?ok=1`; with the variable set, pages also leave the pictures' bytes out (as the hub does for `lazy_images`), so a tool step's picture says "Image didn't load. Tap to retry" too; with `MOCK_TURN_IMAGES=many` and `-openImagesFresh YES` (drops the pictures kept on disk), `ImageViewerTests/testAPictureThatDidNotLoadSaysSoWithRetry` walks fail, tap, Retry and Close in light and dark.
 - The image viewer's zoom (#18225): `MOCK_VIEWER_SHAPES=1` adds a last turn to the blog conversation that reads three large made-up pictures (a 1000 × 4800 long page, a 4800 × 1000 banner, a 1932 × 1932 square with a diagram on top and white below), each with a dark top band and a colored mark in every corner; `-openViewedImage 3` opens the square one with the zoom transition. `ImageViewerZoomTests` (with `-showViewerPagingProbe`, the runtime CLI's `viewerZoom`) double taps, pinches, drags to every edge, hides and shows the bars and closes with them hidden, checking each edge against the bars and the status bar; `testZoomScreenshots` writes `zoom-*.png` to `PERSONA_SHOTS`, light and dark. Uninstall the app before running `ImageViewerTests` on the same simulator: its `open()` keeps chats, and the blog conversation then opens on these pictures.
 - A tile that did not load (#559): `GET /mock/images?asked=1` reads how many lazy pictures were asked for, changing nothing. With `MOCK_TURN_IMAGES=many`, `ImageViewerTests/testATileThatDidNotLoadRetriesWithoutOpeningTheViewer` checks that a tap on a wide and a narrow viewed-image tile asks the hub again and brings the picture without opening the viewer; run `testASentPhotoThatDidNotLoadRetriesWithoutOpeningTheViewer` alone with `MOCK_CHAT_IMAGES=many MOCK_IMAGES_FAIL=1` added (it skips otherwise; that mock has a second strip of viewed images).
-- A sent photo takes taps only on its square (#18234): `MOCK_SENT_SHAPES=1` ends the blog conversation with three photos sent one after another, a tall (1000 × 4800), a wide (4800 × 1000) and a square (1932 × 1932) made-up picture, each a different color at its middle. `SentPhotoHitAreaTests` checks each photo's button is its 140 pt square, taps the middle and corners of every square (the viewer must open on that photo, told by the color at the middle of the screen) and beside them (nothing opens), and shoots the chat and the square photo opened, light and dark.
+- A sent photo takes taps only on its square (#18234): `MOCK_SENT_SHAPES=1` ends the blog conversation with three photos sent one after another, a tall (1000 × 4800), a wide (4800 × 1000) and a square (1932 × 1932) made-up picture, each a different color at its middle. `SentPhotoHitAreaTests` checks each photo's button is its box (a lone picture keeps its shape between 1:2 and 2:1 in 240 pt, #23286: the tall one 120 × 240, the wide one 240 × 120, the square 240 × 240), taps the middle and corners of every box (the viewer must open on that photo, told by the color at the middle of the screen) and beside them (nothing opens), finding each photo by its box and bringing it on screen in turn (the three no longer fit at once), and shoots the chat, a tap under the tall photo and the wide one opened in the simulator's look (`-ui.scheme system`: run it with `xcrun simctl ui <udid> appearance dark` and `TEST_RUNNER_PERSONA_LOOK=dark` for dark, so no icon alert comes up).
+- A message's pictures as one block (#23286): `MOCK_MESSAGE_PICTURES=<n>` ends the blog conversation with one message of yours carrying n made-up pictures (landscape, portrait and square in turn, each its own color), for the block's rows, crops and its "+N" past nine; `MessagePictureLayoutTests` holds the layout to the web's numbers.
 - The chat's newest end (#1108, #2016): with `MOCK_TURN_IMAGES=many MOCK_QUEUE=1`, `ChatBottomGapTests` checks that at the end of a conversation the newest message sits `ChatView.newestGap` (48 pt: a row gap and the list's room at its end) above the footer's first row, with the keyboard up, with queued messages and with an upload's bar, light and dark, and that the jump-to-latest arrow stays over the list; it writes `gap-*.png` to `PERSONA_SHOTS`. Run it on an SE too.
 - Queued messages (#6088, #4475): `MOCK_QUEUE=1 PORT=<dedicated port> python3 scripts/mock/mock_hub.py` runs `PersonaUITests/QueueSteerUITests` for an Agent's Move Down and Send Now. `MOCK_PERSONA_QUEUE=1` runs `PersonaUITests/PersonaQueueUITests`: Persona wording, read-only relayed rows, take-back restoring words and photos without the photo-only stand-in, Move/Delete request bodies, Send Now leaving only relayed messages, and a photo sent from this device getting its mark. Each test starts with `GET /mock/reset`, which restores the two own plus one relayed messages and clears the queue-edit log. The overflow case uses `GET /mock/reset?photos=4` with one photo already in the composer, then checks a refused five-photo send leaves all five in place. Set `TEST_RUNNER_PERSONA_MOCK_HUB=http://127.0.0.1:<port>` and use `TEST_RUNNER_PERSONA_SHOTS` / `TEST_RUNNER_PERSONA_SHOTS_APPEARANCE=light|dark` for the screenshots; run both appearances.
 - The review page (#151): with `MOCK_REVIEW=1 MOCK_ECHO_SENT=1`, `ReviewPageTests` opens ⋯ › Review Changes on the widget chat, picks a range of lines, starts a review with a comment, sends it and finds the sent message's `Code comment 1` block (`/mock/sent`) and its card in the chat, light and dark; it also checks the clean and not-a-repository states (`/mock/review?mode=`), and draws the page, a comment and the finish sheet at the largest accessibility text size. `ReviewLogicTests` covers the rows, the picked range, the order, the message and the `Diff:` labels.
@@ -2858,6 +2859,48 @@ go run ./scripts/transcribelive -hub <hub address> -token-file <file> -kb <PERSO
   - Expect roughly 5× the meeting duration in billed upstream minutes (live multi-session pass plus 4× replay), plus
     one-time speech synthesis (not in `usage_seconds`), minutes model calls and any listener-role room conversation. Run
     the short embedded script first and extrapolate from its `usage_seconds` before running a 20+ minute script.
+
+### Speakers from the final pass
+
+After a hub with #23507 is deployed, this checks, with public meetings of several people, that a meeting Volcengine
+transcribes gets its speakers from the final pass without losing text ([meeting-minutes.md](../assistant/meeting-minutes.md)
+"Speakers from the final pass"). The owner runs it; nothing in it reads or needs the Volcengine key, which stays in the
+hub's extension.
+
+- **The hub**: a test hub as under "Running against a real upstream", with the built-in Volcengine speech extension set up
+  with a 2.0 model and turned on for meeting transcription ([volcengine-speech.md](../extensions/volcengine-speech.md)),
+  and a minutes model. The report's `meeting_transcription_extension` then names the Volcengine contribution, and the
+  warning about it is expected.
+- **The meetings**: three sessions with 2, 3 and 4 speakers from AliMeeting's far-field Test or Eval set (OpenSLR 119,
+  CC BY-SA 4.0) or AISHELL-4's test set (OpenSLR 111, CC BY-SA 4.0): each has a multichannel WAV and a Praat TextGrid with
+  one tier per speaker. Nothing from them is committed, posted or kept after the check.
+- **Steps**, from `server/`, for each session:
+  1. `go run ./scripts/transcribelive -import-wav <session>.wav -import-textgrid <session>.TextGrid -import-minutes 15 -lang zh-CN -out <dir>/<session>`
+     makes `meeting.pcm` (the first channel at 16 kHz, its first 15 minutes) and `script.json` (each interval a line by
+     its tier's speaker) and prints `RESULT import: …`. 16-bit PCM WAVs only: convert others first.
+  2. `go run ./scripts/transcribelive -hub <hub address> -token-file <file> -kb <PERSONA_HOME>/data -lang zh-CN -out <dir>/<session>`
+     streams it in real time (15 minutes), waits for the final pass and the minutes, and writes `report.json`. Its
+     `speakers` scores the hub's own labels (`detail.json`): each hub speaker is named after the script voice that
+     speaks most in its turns, and each final sentence matched to the script is right, wrong, unsure, unlabelled or
+     mixed by #16726's rule, over all sentences and the substantive ones. It also has the speaker count against the
+     voices with at least 20 s of speech, the voices over a minute that name no speaker (`merged_voices`), `quality`
+     and `covered_seconds`. The `RESULT` line ends with the substantive shares. `-rescore <dir>/<session>` scores
+     again offline.
+  3. In the hub's log, the replay job's `transcription <n>:` lines start with `replay at …, model …, speakers` and end
+     with `done after …: 1 sessions, …, speakers`: one session for the whole pass (more only after a `dropped` line),
+     never `no speakers (…)`.
+- **It passes** when every session has:
+  1. the final pass `final` with `timing` `exact` in `<dir>/<session>/hub_segments.json`, and `cer_final` at most
+     `cer_live` + 0.02;
+  2. `speakers.state` `ready`, `quality` `ok`, and `covered_seconds` at least 90% of `duration`;
+  3. among substantive sentences, `wrong` at most 10% (the 90% target in "Aligning lines to speakers") and
+     `unsure` + `unlabelled` at most 20% (the low-quality line);
+  4. `speakers.speakers` within one of `speakers.voices`, and `merged_voices` empty;
+  5. `usage_seconds` at most 2.5 times the meeting's seconds (the live pass and one final pass), `minutes_state`
+     `ready` and `audio_deleted` true.
+- **Reporting**: post the `RESULT` lines and each report's `speakers` on #23507, never a transcript line. Criteria 1
+  and 5 failing are regressions to fix first. With only 3 or 4 failing, speakers still work as designed (a low
+  `quality` keeps them off the minutes), and the numbers decide whether to tune or drop them.
 
 ## Live Activity screenshots (`LiveActivityShots`)
 

@@ -433,27 +433,25 @@ func TestSetupBlockSwitchesNothingOn(t *testing.T) {
 	}
 	store := s.store().(ruleStore)
 	snapshot := func() map[string]string {
-		store.mu.Lock()
-		defer store.mu.Unlock()
 		out := map[string]string{}
-		for k, v := range store.vals {
+		for k, v := range store.RawPrefix("") {
 			if k != setupKey {
 				out[k] = string(v)
 			}
 		}
 		return out
 	}
-	before, puts := snapshot(), store.putCount()
+	before, puts := snapshot(), store.Puts()
 
 	b := s.setupFor(ctx, now, s.location(ctx), i18n.En, testWeb)
 	if got := setupIDs(b); !slices.Equal(got, []string{setupDelegate, setupAutoContinue}) {
 		t.Fatalf("block: %v", got)
 	}
-	if after := store.putCount(); after != puts {
+	if after := store.Puts(); after != puts {
 		t.Fatalf("computing the block wrote %d settings", after-puts)
 	}
 	s.setupTold(b, now)
-	if after := store.putCount(); after != puts+1 {
+	if after := store.Puts(); after != puts+1 {
 		t.Fatalf("telling the block wrote %d settings, want its own book only", after-puts)
 	}
 	after := snapshot()
