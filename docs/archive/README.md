@@ -9,6 +9,7 @@ Place necessary historical text under its module directory and list it below.
 
 | File | Contents |
 | --- | --- |
+| `22417-result-first-acceptance-design.md` | Result-first acceptance card design gate, delivery-change refusal trace, and incumbent-style prototype review boundaries (#22417) |
 | `assistant/knowledge-prompt-language-6272.md` | Caller inventory, generated/source-language boundaries and compatibility verification |
 | `assistant/agent-prompt-language-6268.md` | Complete Agent prompt caller/parser inventory, language and source-data boundaries, legacy compatibility and synthetic verification scope (#6268) |
 | `assistant/2026-11-18-inbox-prompt-language.md` | Inbox prompt migration caller/parser inventory, bounded phases, source-language and provenance boundaries (#6271) |

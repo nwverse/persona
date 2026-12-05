@@ -23,6 +23,7 @@ import { useClamped } from "../../ui/use-clamped";
 import type { MenuItem } from "../../ui/menu-model";
 import { RecommendedTag } from "../../ui/RecommendedTag";
 import { BriefingMark } from "./BriefingMark";
+import { DecisionContent } from "./DecisionContent";
 
 /** Where answering the round stands: not yet, being sent, or answered (with what the row then says). */
 type Answering = { state: "idle" } | { state: "busy"; key: string } | { state: "done"; text: string };
@@ -105,7 +106,7 @@ function useFitting(count: number, round: string) {
   return { row, fit: Math.min(fit, count) };
 }
 
-export function DecisionRow({ todo, ask, rowKey, admission, onBusyChange, onAnswered, blocked = false, footer, hideTitle = false, hideBriefingMark = false }: { todo: Pick<Todo, "id" | "title" | "origin" | "manager" | "view">; ask: TodoAsk; rowKey?: string; admission?: { current: boolean }; onBusyChange?: (busy: boolean) => void; onAnswered?: () => void; blocked?: boolean; footer?: ReactNode; hideTitle?: boolean; hideBriefingMark?: boolean }) {
+export function DecisionRow({ todo, ask, rowKey, admission, onBusyChange, onAnswered, blocked = false, footer, hideTitle = false, hideBriefingMark = false }: { todo: Pick<Todo, "id" | "title" | "origin" | "manager" | "view" | "agents">; ask: TodoAsk; rowKey?: string; admission?: { current: boolean }; onBusyChange?: (busy: boolean) => void; onAnswered?: () => void; blocked?: boolean; footer?: ReactNode; hideTitle?: boolean; hideBriefingMark?: boolean }) {
   const options = askOptions(ask);
   const responses = askResponses(ask);
   const [answering, setAnswering] = useState<Answering>({ state: "idle" });
@@ -247,7 +248,18 @@ export function DecisionRow({ todo, ask, rowKey, admission, onBusyChange, onAnsw
     ro?.observe(ul);
     return () => ro?.disconnect();
   }, [expanded, leadsSignature]);
-  const canExpand = expanded || questionClamp.cut || backgroundClamp.cut || leadsCut;
+  const machines = [...new Set(todo.agents?.filter((agent) => !agent.dismissed_at).map((agent) => agent.machine_id))];
+  const mediaMachine = machines.length === 1 ? machines[0] : undefined;
+  const assistant = useStore((s) => s.assistant);
+  const sourceConversation = ask.from?.conversation;
+  const sourceRow = assistant?.conversations.find((row) => row.session_id === sourceConversation);
+  // A quotation belongs to its conversation's computer, not necessarily the task executor's.
+  const sourceMachine = sourceConversation && sourceConversation === assistant?.main
+    ? assistant?.main_machine_id || assistant?.machine_id
+    : sourceRow?.machine_id;
+  const longQuestion = question.length > 2000;
+  const longBackground = (ask.background?.length ?? 0) > 2000;
+  const canExpand = expanded || (longQuestion && questionClamp.cut) || (longBackground && backgroundClamp.cut) || leadsCut;
 
   return (
     <div data-needs-row={rowKey} data-decision-row={ask.why_owner || ""} className="flex min-w-0 flex-col gap-1.5 rounded-control bg-field px-3 py-2.5">
@@ -259,13 +271,13 @@ export function DecisionRow({ todo, ask, rowKey, admission, onBusyChange, onAnsw
           <span className="shrink-0 text-xs text-ink-2">{t("assistant-tasks.review_needs_user")}</span>
         </div>
       )}
-      <p ref={questionClamp.ref} data-decision-question className={`text-[13.5px] font-medium select-text whitespace-pre-wrap [overflow-wrap:anywhere]${expanded ? "" : " line-clamp-5"}`}>
-        {question}
+      <p ref={questionClamp.ref} data-decision-question className={`text-[13.5px] font-medium select-text whitespace-pre-wrap [overflow-wrap:anywhere]${!expanded && longQuestion ? " line-clamp-[30]" : ""}`}>
+        <DecisionContent text={question} mid={mediaMachine} />
       </p>
       <EvidenceLink link={ask.link} todoId={todo.id} />
       {ask.background && (
-        <p ref={backgroundClamp.ref} data-decision-background className={`text-[12px] text-ink-2 [overflow-wrap:anywhere]${expanded ? "" : " line-clamp-2"}`} title={ask.background}>
-          {ask.background}
+        <p ref={backgroundClamp.ref} data-decision-background className={`text-[12px] text-ink-2 [overflow-wrap:anywhere]${!expanded && longBackground ? " line-clamp-[30]" : ""}`}>
+          <DecisionContent text={ask.background} sourceText={ask.from?.message} mid={ask.from ? sourceMachine : mediaMachine} />
         </p>
       )}
       {options.length > 0 && (
