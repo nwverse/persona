@@ -1,8 +1,9 @@
 // A decision for the owner, answered on its card (#3804, docs/assistant/todos.md "Waiting for the owner"): in the Needs
 // you tray as a row, and over an Agent's composer as a raised card in the pending cards' chrome (`dock`, #23243). What it
-// is ("Your decision") and its task, the question in two lines, its link and what makes it the owner's call as chips, and
-// the options as rows, each with what it leads to (the recommended one first, ringed), then what happens when nobody
-// answers. Details shows the rest of the question and the background in place. The answers that are no option — "You
+// is ("Your decision") and its task, the question, its link and what makes it the owner's call as chips, and the options
+// as rows, each with what it leads to (the recommended one first, ringed), then what happens when nobody answers.
+// Needs you keeps the question, detail and source directly readable; the compact dock over an Agent's composer folds
+// the rest of the question and background into Details. The answers that are no option — "You
 // decide", "This isn't what I asked for", "Tell me the background first" — and options past the fourth are in its ⋯ menu.
 // Option answers go through POST /todos/{id}/accept (lib/feed acceptBrief), as the recommendation's OK always did; a
 // written answer uses the decision's ask or routed answer on an older hub (DecisionReply).
