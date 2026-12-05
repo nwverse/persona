@@ -655,10 +655,17 @@ func New(version string) (*Node, error) {
 	return n, nil
 }
 
-// ServeStdio runs the node protocol on stdin/stdout until the hub disconnects.
+// ServeStdio runs the node protocol on stdin/stdout until the hub disconnects or ctx ends (SIGTERM, stdio_stop.go).
 func (n *Node) ServeStdio(ctx context.Context) error {
 	n.autoCompanions = true
-	return n.Serve(ctx, os.Stdin, os.Stdout)
+	return n.serveStdio(ctx, os.Stdin, os.Stdout)
+}
+
+// serveStdio is ServeStdio on in / out. in may be a read nothing interrupts: the connection still ends with ctx.
+func (n *Node) serveStdio(ctx context.Context, in io.Reader, out io.Writer) error {
+	r, release := readUntilDone(ctx, in)
+	defer release()
+	return n.Serve(ctx, r, out)
 }
 
 // Serve runs the node protocol for one hub connection on r / w until it ends. One Node serves one connection:
@@ -3904,6 +3911,7 @@ func (n *Node) info(ctx context.Context) proto.NodeInfo {
 		Runners:            n.runnerInventory(), // runner_handover.go: only with node_runner_v1
 		RunnersBefore:      before,
 		RunnersReattached:  reattached,
+		Handover:           n.handoverReport(), // runner_handover.go: only with session_host_v1
 		Signing:            n.signingInfo(ctx), // darwin code-signing state for the signing-setup offer (#21415); nil off macOS
 	}
 }
