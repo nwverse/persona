@@ -69,6 +69,11 @@ public nonisolated struct ExtensionSurfaceStreamReducer: Equatable, Sendable {
         }
     }
 
+    private struct ItemSlotKey: Equatable, Hashable, Sendable {
+        let sectionKey: String
+        let itemKey: String
+    }
+
     public private(set) var surfaceID: String
     public private(set) var state: ExtensionSurfaceState = .idle
     public private(set) var lastSeq: Int64 = 0
@@ -83,6 +88,7 @@ public nonisolated struct ExtensionSurfaceStreamReducer: Equatable, Sendable {
     public private(set) var model: [String: JSONValue] = [:]
     public private(set) var sections: [SectionSlot] = []
     public private(set) var bindings = ExtensionV14BindingMap()
+    private var itemBindingMaps: [ItemSlotKey: ExtensionV14BindingMap] = [:]
     public private(set) var committedView: ExtensionView?
 
     public init(surfaceID: String = "") {
@@ -124,7 +130,9 @@ public nonisolated struct ExtensionSurfaceStreamReducer: Equatable, Sendable {
             model: model.isEmpty ? nil : ExtensionDataModel(additionalProperties: model),
             displayMode: displayMode
         )
-        if !bindings.isEmpty {
+        if bindings.isEmpty {
+            ExtensionV14BindingCache.shared.remove(for: view)
+        } else {
             ExtensionV14BindingCache.shared.store(bindings, for: view)
         }
         return view
@@ -190,6 +198,7 @@ public nonisolated struct ExtensionSurfaceStreamReducer: Equatable, Sendable {
             displayMode = f.displayMode
             model = f.model?.additionalProperties ?? [:]
             sections = []
+            itemBindingMaps = [:]
             bindings = ExtensionV14BindingMap()
             committedView = nil
             registered = false
@@ -215,10 +224,10 @@ public nonisolated struct ExtensionSurfaceStreamReducer: Equatable, Sendable {
             if f.remove == true {
                 if let idx {
                     for entry in sections[idx].items {
-                        bindings.keyedBindings.removeValue(forKey: entry.key)
-                        bindings.keyedSubItemBindings.removeValue(forKey: entry.key)
+                        itemBindingMaps.removeValue(forKey: ItemSlotKey(sectionKey: f.sectionKey, itemKey: entry.key))
                     }
                     sections.remove(at: idx)
+                    rebuildBindings()
                 }
                 lastSeq = f.seq
                 return
@@ -239,6 +248,7 @@ public nonisolated struct ExtensionSurfaceStreamReducer: Equatable, Sendable {
                     } else {
                         sections.append(slot)
                     }
+                    rebuildBindings()
                 } else {
                     sections[idx] = slot
                 }
@@ -259,13 +269,14 @@ public nonisolated struct ExtensionSurfaceStreamReducer: Equatable, Sendable {
             guard !f.sectionKey.isEmpty else { throw .missingKey("section_key") }
             guard !f.itemKey.isEmpty else { throw .missingKey("item_key") }
 
+            let slotKey = ItemSlotKey(sectionKey: f.sectionKey, itemKey: f.itemKey)
             if f.remove == true {
                 if let sIdx = sections.firstIndex(where: { $0.key == f.sectionKey }),
                    let itemIdx = sections[sIdx].items.firstIndex(where: { $0.key == f.itemKey }) {
                     sections[sIdx].items.remove(at: itemIdx)
                 }
-                bindings.keyedBindings.removeValue(forKey: f.itemKey)
-                bindings.keyedSubItemBindings.removeValue(forKey: f.itemKey)
+                itemBindingMaps.removeValue(forKey: slotKey)
+                rebuildBindings()
                 lastSeq = f.seq
                 return
             }
@@ -298,19 +309,22 @@ public nonisolated struct ExtensionSurfaceStreamReducer: Equatable, Sendable {
             } else {
                 sections[sIdx].items.append(entry)
             }
-            // Clear stale bindings for this item before merging the replacement item's bindings so
-            // removed `$expr` fields cannot survive and override new literal values.
-            bindings.keyedBindings.removeValue(forKey: f.itemKey)
-            bindings.keyedSubItemBindings.removeValue(forKey: f.itemKey)
+            // Store per-slot bindings and rebuild from surviving items so replaced/removed items never
+            // leave stale `$expr` entries in keyedBindings, keyedSubItemBindings, or actionValues.
             if var itemBindings, !itemBindings.isEmpty {
                 // Stream protocol 2 items are addressed by stable `itemKey`; drop synthetic `(0, 0)`
                 // positional paths so replaced or reordered items never leak stale positional bindings.
                 itemBindings.itemBindings.removeAll()
                 itemBindings.subItemBindings.removeAll()
                 if !itemBindings.isEmpty {
-                    bindings.merge(itemBindings)
+                    itemBindingMaps[slotKey] = itemBindings
+                } else {
+                    itemBindingMaps.removeValue(forKey: slotKey)
                 }
+            } else {
+                itemBindingMaps.removeValue(forKey: slotKey)
             }
+            rebuildBindings()
             lastSeq = f.seq
 
         case .surfaceCommit(let f):
@@ -360,6 +374,19 @@ public nonisolated struct ExtensionSurfaceStreamReducer: Equatable, Sendable {
     }
 
     // MARK: - Private helpers
+
+    private mutating func rebuildBindings() {
+        var rebuilt = ExtensionV14BindingMap()
+        for section in sections {
+            for entry in section.items {
+                let slotKey = ItemSlotKey(sectionKey: section.key, itemKey: entry.key)
+                if let itemMap = itemBindingMaps[slotKey], !itemMap.isEmpty {
+                    rebuilt.merge(itemMap)
+                }
+            }
+        }
+        bindings = rebuilt
+    }
 
     private mutating func checkHeader(protocol proto: Int, surfaceID sid: ExtensionSurfaceID, seq: Int64) throws(ExtensionSurfaceStreamError) {
         let rawID = sid.rawValue

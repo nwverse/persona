@@ -114,7 +114,9 @@ public nonisolated enum ExtensionV14Bindings {
     public static func decodeView(from data: Data) -> (view: ExtensionView, bindings: ExtensionV14BindingMap)? {
         guard let view = try? JSON.decoder.decode(ExtensionView.self, from: data) else { return nil }
         let bindings = extractViewBindings(from: data)
-        if !bindings.isEmpty {
+        if bindings.isEmpty {
+            ExtensionV14BindingCache.shared.remove(for: view)
+        } else {
             ExtensionV14BindingCache.shared.store(bindings, for: view)
         }
         return (view, bindings)
@@ -410,6 +412,13 @@ public final class ExtensionV14BindingCache: Sendable {
                 }
             }
             s.map[view] = bindings
+        }
+    }
+
+    public func remove(for view: ExtensionView) {
+        state.withLock { s in
+            guard s.map.removeValue(forKey: view) != nil else { return }
+            s.order.removeAll { $0 == view }
         }
     }
 

@@ -527,4 +527,57 @@ struct ExtensionV14Tests {
         let expr = try #require(reducer.bindings.binding(componentKey: headline.key, field: "text"))
         #expect(ExtensionV14Expr.evalString(expr, model: reducer.model) == "Count=7")
     }
+
+    @Test func streamProtocol2PrunesStaleActionValuesOnReplaceAndRemove() throws {
+        var reducer = ExtensionSurfaceStreamReducer(surfaceID: "surf_act_prune")
+        try reducer.applyJSON(Data(#"{"op":"surface_begin","protocol":2,"surface_id":"surf_act_prune","seq":1,"ui_version":14,"fallback":"Action prune","model":{"a":"alpha","b":"beta","c":"gamma"}}"#.utf8))
+        try reducer.applyJSON(Data(#"{"op":"patch_section","protocol":2,"surface_id":"surf_act_prune","seq":2,"section_key":"s1","title":"S1"}"#.utf8))
+        try reducer.applyJSON(Data(#"{"op":"patch_section","protocol":2,"surface_id":"surf_act_prune","seq":3,"section_key":"s2","title":"S2"}"#.utf8))
+
+        // Insert button with two $expr keys in action.values, and populate the shared binding cache via buildView().
+        try reducer.applyJSON(Data(#"{"op":"patch_item","protocol":2,"surface_id":"surf_act_prune","seq":4,"section_key":"s1","item_key":"btn1","item":{"type":"button","label":"Submit","action":{"id":"submit_act","reply":"go","values":{"k1":{"$expr":["get","a"]},"k2":{"$expr":["get","b"]}}}}}"#.utf8))
+        let viewWithExpr = reducer.buildView()
+        #expect(reducer.bindings.actionValues["submit_act"]?.count == 2)
+        #expect(ExtensionV14BindingCache.shared.bindings(for: viewWithExpr).actionValues["submit_act"]?.count == 2)
+
+        // 1) Replace item reusing the same action.id but dropping k1 and keeping only a new $expr key k3.
+        try reducer.applyJSON(Data(#"{"op":"patch_item","protocol":2,"surface_id":"surf_act_prune","seq":5,"section_key":"s1","item_key":"btn1","item":{"type":"button","label":"Submit","action":{"id":"submit_act","reply":"go","values":{"k3":{"$expr":["get","c"]}}}}}"#.utf8))
+        let updatedVals = try #require(reducer.bindings.actionValues["submit_act"])
+        #expect(Set(updatedVals.keys) == ["k3"])
+        #expect(updatedVals["k1"] == nil)
+        #expect(updatedVals["k2"] == nil)
+
+        // 2) Replace item reusing the same action.id with a literal-only action (empty/no $expr values)
+        //    and verify both reducer.bindings and ExtensionV14BindingCache are cleared (no stale cache hit).
+        try reducer.applyJSON(Data(#"{"op":"patch_item","protocol":2,"surface_id":"surf_act_prune","seq":6,"section_key":"s1","item_key":"btn1","item":{"type":"button","label":"Submit","action":{"id":"submit_act","reply":"go"}}}"#.utf8))
+        #expect(reducer.bindings.actionValues["submit_act"] == nil)
+        #expect(reducer.bindings.isEmpty)
+        let viewWithoutExpr = reducer.buildView()
+        #expect(ExtensionV14BindingCache.shared.bindings(for: viewWithoutExpr).actionValues["submit_act"] == nil)
+
+        // Also test literal-only action.values map with the same action.id after an $expr binding.
+        try reducer.applyJSON(Data(#"{"op":"patch_item","protocol":2,"surface_id":"surf_act_prune","seq":7,"section_key":"s1","item_key":"btn1","item":{"type":"button","label":"Submit","action":{"id":"submit_act","reply":"go","values":{"k1":{"$expr":["get","a"]}}}}}"#.utf8))
+        #expect(reducer.bindings.actionValues["submit_act"]?["k1"] != nil)
+        try reducer.applyJSON(Data(#"{"op":"patch_item","protocol":2,"surface_id":"surf_act_prune","seq":8,"section_key":"s1","item_key":"btn1","item":{"type":"button","label":"Submit","action":{"id":"submit_act","reply":"go","values":{"k1":"literal"}}}}"#.utf8))
+        #expect(reducer.bindings.actionValues["submit_act"] == nil)
+
+        // 3) Add two items across sections with distinct action.values bindings, then remove one via patch_item
+        //    and another via patch_section; surviving item bindings must remain intact.
+        try reducer.applyJSON(Data(#"{"op":"patch_item","protocol":2,"surface_id":"surf_act_prune","seq":9,"section_key":"s1","item_key":"btn_rm","item":{"type":"button","label":"Remove Me","action":{"id":"rm_item_act","reply":"rm","values":{"v":{"$expr":["get","a"]}}}}}"#.utf8))
+        try reducer.applyJSON(Data(#"{"op":"patch_item","protocol":2,"surface_id":"surf_act_prune","seq":10,"section_key":"s1","item_key":"btn_keep","item":{"type":"button","label":"Keep Me","action":{"id":"keep_act","reply":"keep","values":{"v":{"$expr":["get","b"]}}}}}"#.utf8))
+        try reducer.applyJSON(Data(#"{"op":"patch_item","protocol":2,"surface_id":"surf_act_prune","seq":11,"section_key":"s2","item_key":"btn_sec","item":{"type":"button","label":"Sec Btn","action":{"id":"rm_sec_act","reply":"sec","values":{"v":{"$expr":["get","c"]}}}}}"#.utf8))
+
+        #expect(reducer.bindings.actionValues["rm_item_act"] != nil)
+        #expect(reducer.bindings.actionValues["keep_act"] != nil)
+        #expect(reducer.bindings.actionValues["rm_sec_act"] != nil)
+
+        try reducer.applyJSON(Data(#"{"op":"patch_item","protocol":2,"surface_id":"surf_act_prune","seq":12,"section_key":"s1","item_key":"btn_rm","remove":true}"#.utf8))
+        #expect(reducer.bindings.actionValues["rm_item_act"] == nil)
+        #expect(reducer.bindings.actionValues["keep_act"] != nil)
+        #expect(reducer.bindings.actionValues["rm_sec_act"] != nil)
+
+        try reducer.applyJSON(Data(#"{"op":"patch_section","protocol":2,"surface_id":"surf_act_prune","seq":13,"section_key":"s2","remove":true}"#.utf8))
+        #expect(reducer.bindings.actionValues["rm_sec_act"] == nil)
+        #expect(reducer.bindings.actionValues["keep_act"] != nil)
+    }
 }
