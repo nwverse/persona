@@ -20,10 +20,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -751,6 +755,11 @@ func assertIMessageSwitchConsistent(t *testing.T, h *Manager) {
 	p := h.imessageProvider.Load()
 	ai := p != nil && p.AI()
 	blocked := h.inboxVisibilityBlocksSource(imessagewire.ID)
+	// The lock-free reader must agree with the authoritative Registry-backed V in every steady state the
+	// consistency helper runs in (the published capability bit plus the live config predicate).
+	if got := h.imessageVisibilityBlockedLockFree(); got != blocked {
+		t.Errorf("lock-free visibility block=%v want authoritative %v (rec=%+v)", got, blocked, *rec)
+	}
 	handed := h.imessageContentHanded()
 	if handed {
 		if rec.regime != imessageRegimePackage || !rec.effective || !h.connectors.Enabled(imessagewire.ID) ||
@@ -1619,4 +1628,117 @@ func TestIMessageProviderAIGenericSwitchWhileHeld(t *testing.T) {
 			t.Fatalf("content must be handed after AI re-enable: %v", err)
 		}
 	})
+}
+
+// TestIMessageProviderLockFreeGateAtomic guards the Round-4 blocking finding on PR #23067 (the GPT verifier's
+// lock-free predicate finding): the slice requires imessageHeld to read only atomics/config and take no lock, and
+// the content gate must avoid connector.Registry.Get/Enabled. The visibility capability and the derived handed
+// state are published atomically in imessageSwitchRecord; the lock-free readers combine the bridge AI atomic, the
+// live config predicate and that record. The semantic half proves a fresh visibility block is observed immediately
+// (before enforceIMessageVisibility reconciles); the structural half parses the reader bodies and fails if any of
+// them reaches the connector Registry RWMutex or the lock-taking visibility reader (the pre-fix head called
+// inboxVisibilityBlocksSource from imessageHeldBy and connectors.Enabled from imessageContentHanded).
+func TestIMessageProviderLockFreeGateAtomic(t *testing.T) {
+	h, _, _ := imessageAIHoldHub(t, imessageStatusAnswer("ok"))
+	waitIMessageProviderStatus(t, h, string(imessagewire.ReaderStateOK))
+
+	// Semantic half: set the visibility control directly (as the config owner would) and read the lock-free
+	// predicate/gate before any enforce/reconcile. The published capability bit comes from the registered package
+	// manifest (the recording plugin does not declare CapInboxVisibility), so the block is visible at once.
+	h.cfg.Inbox.Visibility = &assistantwire.InboxVisibilityConfig{
+		Sources:     []string{imessagewire.ID},
+		DirectChats: true,
+	}
+	if !h.imessageVisibilityBlockedLockFree() {
+		t.Fatal("imessageVisibilityBlockedLockFree must observe the fresh config and the published capability")
+	}
+	if !h.imessageHeld(imessagewire.ID) {
+		t.Fatal("imessageHeld must be true while visibility blocks, with no reconcile having run")
+	}
+	if h.imessageContentHanded() {
+		t.Fatal("imessageContentHanded must close on the live visibility block with no reconcile")
+	}
+	if err := imessageContent(t, h); err == nil {
+		t.Fatal("nodes.call content must answer not_handed through the lock-free gate")
+	} else {
+		imessageNotHanded(t, err)
+	}
+
+	// The same lock-free readers must stay correct after the enforcement reconcile publishes E=false.
+	h.enforceIMessageVisibility()
+	if !h.imessageHeld(imessagewire.ID) {
+		t.Fatal("imessageHeld must remain true after enforceIMessageVisibility")
+	}
+	if h.imessageContentHanded() {
+		t.Fatal("imessageContentHanded must stay closed after the visibility reconcile")
+	}
+	assertIMessageSwitchConsistent(t, h)
+
+	// Structural half: pin the no-Registry-lock property in the reader source.
+	assertIMessageLockFreeReaderBodies(t)
+}
+
+// assertIMessageLockFreeReaderBodies parses imessage_provider.go next to this test and asserts the three lock-free
+// Messages readers contain no call that acquires the connector Registry lock or the lock-taking visibility reader.
+// It is a regression guard for the PR #23067 Round-4 blocking finding; the property is architectural (the readers
+// run on RPC goroutines and must not join the Registry RWMutex / lock-order chain).
+func assertIMessageLockFreeReaderBodies(t *testing.T) {
+	t.Helper()
+	_, testFile, _, ok := runtime.Caller(0)
+	if !ok {
+		t.Fatal("runtime.Caller(0) failed")
+	}
+	src, err := os.ReadFile(filepath.Join(filepath.Dir(testFile), "imessage_provider.go"))
+	if err != nil {
+		t.Fatalf("read imessage_provider.go: %v", err)
+	}
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "imessage_provider.go", src, 0)
+	if err != nil {
+		t.Fatalf("parse imessage_provider.go: %v", err)
+	}
+	lockTakingSelectors := map[string]bool{
+		"Get": true, "Enabled": true, "All": true, "SetEnabled": true, "StartOff": true, "Remove": true,
+	}
+	lockTakingCalls := map[string]bool{
+		"inboxVisibilityBlocksSource": true, "InboxVisibilityProvider": true,
+	}
+	checked := 0
+	for _, decl := range file.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok || fn.Recv == nil {
+			continue
+		}
+		switch fn.Name.Name {
+		case "imessageHeld", "imessageHeldBy", "imessageContentHanded":
+		default:
+			continue
+		}
+		checked++
+		ast.Inspect(fn.Body, func(n ast.Node) bool {
+			call, ok := n.(*ast.CallExpr)
+			if !ok {
+				return true
+			}
+			switch fun := call.Fun.(type) {
+			case *ast.SelectorExpr:
+				if lockTakingSelectors[fun.Sel.Name] {
+					t.Errorf("%s must not call a connector Registry method (%s); the gate reads the atomic switch record",
+						fn.Name.Name, fun.Sel.Name)
+				}
+				if lockTakingCalls[fun.Sel.Name] {
+					t.Errorf("%s must not call the lock-taking visibility reader %s; use imessageVisibilityBlockedLockFree",
+						fn.Name.Name, fun.Sel.Name)
+				}
+			case *ast.Ident:
+				if lockTakingCalls[fun.Name] {
+					t.Errorf("%s must not call the lock-taking visibility reader %s", fn.Name.Name, fun.Name)
+				}
+			}
+			return true
+		})
+	}
+	if checked != 3 {
+		t.Fatalf("found %d lock-free reader functions, want 3", checked)
+	}
 }

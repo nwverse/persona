@@ -214,12 +214,14 @@ type Manager struct {
 	// while applyIMessage replaces or stops the bridge under imessageSettingsMu; the providerReader's own status
 	// fields have their mutex.
 	imessageProvider atomic.Pointer[providerReader]
-	// imessageSwitch is the single derived switch record for id imessage (#16271, T16271-7 Round 3): the connector
+	// imessageSwitch is the single derived switch record for id imessage (#16271, T16271-7): the connector
 	// regime (none/builtin/package/other/outgoing), the owner's stored generic choice G and whether it is known,
-	// the preferences-unread flag, bridge readiness, the effective registry switch E and hostOff (the last registry
-	// write was the package derivation and may differ from G). It is written only under connectorChange(imessage).mu
-	// by imessageSwitchLocked; lock-free readers load one snapshot. imessageSwitchTrace is a test seam invoked under
-	// that same lock; production leaves it nil.
+	// the preferences-unread flag, bridge readiness, the effective registry switch E, hostOff (the last registry
+	// write was the package derivation and may differ from G), the published Inbox-visibility capability bit and
+	// the sampled V. It is written only under connectorChange(imessage).mu by imessageSwitchLocked; lock-free
+	// readers (imessageHeld, imessageContentHanded, connectorSwitchShown, the list presentation) load one snapshot
+	// and read config/atomics only — they never call connector.Registry.Get/Enabled. imessageSwitchTrace is a test
+	// seam invoked under that same lock; production leaves it nil.
 	imessageSwitch      atomic.Pointer[imessageSwitchRecord]
 	imessageSwitchTrace func(imessageSwitchRecord)
 	// imessageRestartTrace is a test seam invoked whenever the Messages owning extension is restarted through the

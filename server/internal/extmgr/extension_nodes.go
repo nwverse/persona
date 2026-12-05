@@ -1058,10 +1058,12 @@ func (h *Manager) nodesCall(ctx context.Context, id string, params json.RawMessa
 			return nil, err
 		}
 		// Hand to Persona is enforced by the host, not trusted to the package (design §5):
-		// imessageContentHanded is one snapshot of the bridge, the derived Package record (E) and the live registry
-		// switch, true only when the package regime owns the id and the stored generic switch, Hand to Persona and
-		// visibility all allow content. Otherwise the four content reads answer not_handed (including the
-		// pre-reconciliation window and a generic switch changed while held). connector.list stays allowed via scope.
+		// imessageContentHanded is a lock-free atomic snapshot of the bridge (presence + the live Hand-to-Persona
+		// AI flag), the live visibility config combined with the record's published capability bit, and the derived
+		// Package record E (the switch applied to the registry under the per-id lock). It never takes the connector
+		// Registry lock, so an off AI/visibility flip closes the gate before its reconcile runs. Otherwise the four
+		// content reads answer not_handed (including the pre-reconciliation window and a generic switch changed
+		// while held). connector.list stays allowed via scope.
 		if imessageContentMethod(p.Method) && !h.imessageContentHanded() {
 			return nil, &rpc.Error{Code: imessagewire.CodeNotHanded, Message: "Hand to Persona is off for Messages"}
 		}

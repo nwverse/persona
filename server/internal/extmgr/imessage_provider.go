@@ -129,6 +129,17 @@ type imessageSwitchRecord struct {
 	ready     bool // the provider bridge is published (package regime); a non-nil bridge implies the archive fence is initialized
 	effective bool // E: the value derived for connector.Registry's switch of id imessage
 	hostOff   bool // Registry.off["imessage"] was last written by the package/outgoing derivation and may differ from G
+	// visibilityCapable is the live imessage connector's manifest declaring connector.CapInboxVisibility, the
+	// positive provider-side term of V. It is sampled from the connector reference during derivation under
+	// connectorChange(imessage).mu and published atomically so the lock-free readers can combine it with a live
+	// config read in imessageVisibilityBlockedLockFree without calling connector.Registry.Get/All (which take
+	// Registry.mu). The capability changes only at registration/replacement, and every such transition re-derives.
+	visibilityCapable bool
+	// visibilityBlocked is the authoritative V sample at the last derivation (config predicate plus the
+	// Registry-backed capability read, taken under ch.mu in the documented lock order). The derived E uses it; the
+	// lock-free gate/predicate use the live config plus visibilityCapable so a config change closes the gate before
+	// the next reconcile.
+	visibilityBlocked bool
 }
 
 // imessageRowPickedMac returns the first picked Mac of the current imessage row's config ("" when the row or its
@@ -176,15 +187,17 @@ func (h *Manager) imessageRegimeOf(c connector.Connector) int {
 }
 
 // imessageHeldBy reports the package-only hold for one published bridge snapshot: its Hand-to-Persona atomic is
-// off, or Inbox visibility blocks the imessage source. It reads only the atomic and the static config and takes no
-// lock.
+// off, or Inbox visibility blocks the imessage source. It reads only the bridge atomic, the manager config and the
+// atomically published switch record (the visibility capability bit); it takes no connector-Registry lock and does
+// not call Registry.Get/Enabled/All. The authoritative Registry-backed V is sampled only inside the ch.mu-held
+// derivation (imessageSwitchLocked).
 func (h *Manager) imessageHeldBy(p *providerReader) bool {
-	return p != nil && (!p.AI() || h.inboxVisibilityBlocksSource(imessagewire.ID))
+	return p != nil && (!p.AI() || h.imessageVisibilityBlockedLockFree())
 }
 
 // imessageHeld reports whether the published Messages provider bridge is held (Hand to Persona off or an Inbox
-// visibility block). It is the slice predicate used by tests and the presentation; the registry derivation uses the
-// fuller regime equation in imessageSwitchLocked.
+// visibility block). It is the spec-required lock-free slice predicate (id guard plus one atomic bridge snapshot);
+// the registry derivation uses the fuller regime equation in imessageSwitchLocked.
 func (h *Manager) imessageHeld(id string) bool {
 	if id != imessagewire.ID {
 		return false
@@ -202,20 +215,26 @@ func (h *Manager) imessageHeld(id string) bool {
 //	Builtin/Other/None: E = ¬U ∧ G                      (the base behaviour; the built-in enforces AI in-module, I4)
 func (h *Manager) imessageSwitchLocked(c connector.Connector, generic, unread bool) bool {
 	rec := imessageSwitchRecord{
-		regime:  h.imessageRegimeOf(c),
-		known:   !unread,
-		generic: generic && !unread,
-		unread:  unread,
+		regime:            h.imessageRegimeOf(c),
+		known:             !unread,
+		generic:           generic && !unread,
+		unread:            unread,
+		visibilityCapable: imessageConnectorVisibilityCapable(c),
 	}
 	switch rec.regime {
 	case imessageRegimePackage:
 		p := h.imessageProvider.Load()
 		rec.ready = p != nil
 		rec.hostOff = true
-		rec.effective = !unread && generic && p != nil && !h.imessageHeldBy(p)
+		// Authoritative V sampled under ch.mu; inboxVisibilityBlocksSource takes the connector Registry RLock,
+		// which the documented lock order allows after connectorChange(imessage).mu. The lock-free readers instead
+		// combine the live config with rec.visibilityCapable (imessageVisibilityBlockedLockFree).
+		rec.visibilityBlocked = h.inboxVisibilityBlocksSource(imessagewire.ID)
+		rec.effective = !unread && generic && p != nil && p.AI() && !rec.visibilityBlocked
 	case imessageRegimeOutgoing:
 		if prev := h.imessageSwitch.Load(); prev != nil {
 			rec.known, rec.generic = prev.known, prev.generic
+			rec.visibilityCapable = prev.visibilityCapable
 		}
 		rec.hostOff = true
 		rec.effective = false
@@ -227,6 +246,13 @@ func (h *Manager) imessageSwitchLocked(c connector.Connector, generic, unread bo
 		h.imessageSwitchTrace(rec)
 	}
 	return rec.effective
+}
+
+// imessageConnectorVisibilityCapable reports whether the registered connector c's manifest declares the Inbox
+// visibility provider capability (the positive term of V). It reads the connector's stable manifest reference and
+// takes no Registry lock; imessageSwitchLocked already holds connectorChange(imessage).mu and received the live c.
+func imessageConnectorVisibilityCapable(c connector.Connector) bool {
+	return c != nil && c.Manifest().Has(connector.CapInboxVisibility)
 }
 
 // imessageMarkHostOffLocked records that the id's registry switch is entering the package-derived host-off state
@@ -350,17 +376,20 @@ func (h *Manager) imessageFailSettingsReadLocked(ch *connectorChange, c connecto
 	h.imessageSwitchLocked(c, false, true)
 }
 
-// imessageContentHanded is the single-snapshot content gate for nodes.call: true only in the Package regime when the
-// derived effective switch E and the live registry switch are both on and the one bridge snapshot satisfies
-// B.AI ∧ ¬V. It is lock-free apart from atomic loads; an off AI flip closes the gate at the surface atomic before
-// its reconcile can acquire ch.mu (I5). connector.list is not a content method and is gated only by the scope check.
+// imessageContentHanded is the single-snapshot content gate for nodes.call. It is lock-free apart from atomic
+// loads and the config read: one bridge snapshot B (presence and the live Hand-to-Persona AI atomic), the live
+// visibility predicate (config plus the record's published capability bit) and one switch record rec carrying the
+// Package regime and the derived effective registry switch E (the value the ch.mu-held reconciler applies to
+// connector.Registry). It never calls Registry.Get/Enabled/All, so an off AI flip closes the gate at the surface
+// atomic before its reconcile can acquire ch.mu (I5), and a visibility config change closes it via the live config
+// before the enforce reconcile. connector.list is not a content method and is gated only by the scope check.
 func (h *Manager) imessageContentHanded() bool {
 	p := h.imessageProvider.Load()
-	if p == nil || h.imessageHeldBy(p) {
+	if p == nil || !p.AI() || h.imessageVisibilityBlockedLockFree() {
 		return false
 	}
 	rec := h.imessageSwitch.Load()
-	return rec != nil && rec.regime == imessageRegimePackage && rec.effective && h.connectors.Enabled(imessagewire.ID)
+	return rec != nil && rec.regime == imessageRegimePackage && rec.ready && rec.effective
 }
 
 // setIMessageAI flips the Messages surface's Hand-to-Persona atomic and, only for the package providerReader
