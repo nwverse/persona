@@ -10,6 +10,7 @@ import signal
 import subprocess
 import sys
 import threading
+import time
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts/test"))
@@ -24,6 +25,10 @@ AFFECTED = "affected"
 # the SIGKILL backstop. It is longer than server_test_env's own 5s forwarding grace: when the direct child is the
 # wrapper, its signal handler first reaps the go group, so the outer wait must outlast that inner sequence.
 GROUP_TERM_GRACE_SECONDS = 10.0
+# Poll interval while waiting for a process group to empty, and the bounded confirmation wait after SIGKILL (a
+# process stuck in uninterruptible IO may take a moment to die even after SIGKILL).
+GROUP_POLL_INTERVAL = 0.1
+GROUP_KILL_CONFIRM_SECONDS = 5.0
 # The conventional timeout exit status: run_grouped returns it after the group has been reaped.
 GROUP_TIMEOUT_EXIT = 124
 # The warm pre-compile and the partition listing keep their previous 600s budgets.
@@ -34,6 +39,8 @@ LISTING_TIMEOUT_SECONDS = 600
 # timeout signaling this shard's own group) can reap all child groups before the shard dies.
 ACTIVE_GROUPS = set()
 ACTIVE_GROUPS_LOCK = threading.Lock()
+# Re-entry guard for the process signal handler (a second signal must not run the reap sequence twice).
+_SIGNAL_REAP_IN_PROGRESS = False
 
 
 def spawn_group(command, *, cwd=None, stdout=None, stderr=None, stdin=None, env=None, **popen_kwargs):
@@ -53,29 +60,82 @@ def spawn_group(command, *, cwd=None, stdout=None, stderr=None, stdin=None, env=
     return process
 
 
+def _unregister_process(process):
+    """Remove a process from ACTIVE_GROUPS without blocking on the lock.
+
+    A signal handler can interrupt the main thread while it already owns ACTIVE_GROUPS_LOCK (a plain Lock is not
+    reentrant), so the discard must never block; a single set.discard under the GIL is atomic enough.
+    """
+    if ACTIVE_GROUPS_LOCK.acquire(blocking=False):
+        try:
+            ACTIVE_GROUPS.discard(process)
+        finally:
+            ACTIVE_GROUPS_LOCK.release()
+    else:
+        ACTIVE_GROUPS.discard(process)
+
+
+def group_has_members(pgid):
+    """True if the POSIX process group still has any member (signal 0 probe)."""
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        # The group exists but this process may not signal it; for our own children this does not happen.
+        return True
+    return True
+
+
+def _wait_group_empty(process, pgid, deadline):
+    """Reap the direct child and poll the whole group until it is empty or deadline passes.
+
+    The direct child can exit before its descendants (a `go` driver dying while a compile worker ignores SIGTERM),
+    so process.wait() alone is insufficient: the killpg(0) probe tracks every member of the group.
+    """
+    while time.monotonic() < deadline:
+        try:
+            process.wait(timeout=GROUP_POLL_INTERVAL)
+        except subprocess.TimeoutExpired:
+            pass
+        if not group_has_members(pgid):
+            try:
+                process.wait(timeout=0)
+            except subprocess.TimeoutExpired:
+                pass
+            return True
+        time.sleep(GROUP_POLL_INTERVAL)
+    return not group_has_members(pgid)
+
+
 def reap_group(process, grace=GROUP_TERM_GRACE_SECONDS):
     """Terminate a process started by spawn_group together with its whole group.
 
-    POSIX sends SIGTERM to the group, waits up to grace for the direct child, then SIGKILLs the group and waits for
-    reaping. Non-POSIX hosts degrade to terminate()/kill() on the direct child. Returns the child exit code and is
-    safe to call on an already-reaped process.
+    POSIX: SIGTERM the group, then wait until EVERY group member is gone up to grace (not just the direct child);
+    if members remain, SIGKILL the group and poll until the group is confirmed empty. Non-POSIX hosts degrade to
+    terminate()/kill() on the direct child. Returns the direct child exit code and is safe to call on an
+    already-reaped process.
     """
     try:
         if process.poll() is not None:
             return process.returncode
         if os.name == "posix":
+            pgid = process.pid  # start_new_session makes the direct child the group leader with PGID == PID
             try:
-                os.killpg(process.pid, signal.SIGTERM)
+                os.killpg(pgid, signal.SIGTERM)
             except ProcessLookupError:
                 pass
-            try:
-                return process.wait(timeout=grace)
-            except subprocess.TimeoutExpired:
+            if not _wait_group_empty(process, pgid, time.monotonic() + grace):
                 try:
-                    os.killpg(process.pid, signal.SIGKILL)
+                    os.killpg(pgid, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
-                return process.wait()
+                _wait_group_empty(process, pgid, time.monotonic() + GROUP_KILL_CONFIRM_SECONDS)
+            try:
+                process.wait()
+            except subprocess.TimeoutExpired:
+                pass
+            return process.returncode
         process.terminate()
         try:
             return process.wait(timeout=grace)
@@ -83,15 +143,32 @@ def reap_group(process, grace=GROUP_TERM_GRACE_SECONDS):
             process.kill()
             return process.wait()
     finally:
+        _unregister_process(process)
+
+
+def _snapshot_active_groups(signal_context=False):
+    """Snapshot tracked processes. In a signal handler never block on ACTIVE_GROUPS_LOCK: the interrupted main
+    thread may already hold the non-reentrant lock, and a blocking acquire would deadlock the handler."""
+    if not signal_context:
         with ACTIVE_GROUPS_LOCK:
-            ACTIVE_GROUPS.discard(process)
+            return list(ACTIVE_GROUPS)
+    if ACTIVE_GROUPS_LOCK.acquire(blocking=False):
+        try:
+            return list(ACTIVE_GROUPS)
+        finally:
+            ACTIVE_GROUPS_LOCK.release()
+    for _ in range(8):
+        try:
+            return list(ACTIVE_GROUPS)
+        except RuntimeError:
+            # A worker thread mutated the set during the unlocked copy; retry.
+            time.sleep(GROUP_POLL_INTERVAL)
+    return []
 
 
-def reap_all_active_groups():
-    """Reap every tracked group (used by the top-level termination signal handler)."""
-    with ACTIVE_GROUPS_LOCK:
-        processes = list(ACTIVE_GROUPS)
-    for process in processes:
+def reap_all_active_groups(signal_context=False):
+    """Reap every tracked group (used by the top-level termination signal handler and tests)."""
+    for process in _snapshot_active_groups(signal_context=signal_context):
         try:
             reap_group(process)
         except (OSError, subprocess.SubprocessError):
@@ -101,9 +178,15 @@ def reap_all_active_groups():
 def handle_termination_signal(signum, frame):
     """SIGTERM/SIGINT handler for the shard process itself: reap all live child groups, then die by the default
     disposition so the caller (the lane wrapper or a terminal) sees the conventional signal exit."""
-    reap_all_active_groups()
-    signal.signal(signum, signal.SIG_DFL)
-    os.kill(os.getpid(), signum)
+    global _SIGNAL_REAP_IN_PROGRESS
+    if _SIGNAL_REAP_IN_PROGRESS:
+        return
+    _SIGNAL_REAP_IN_PROGRESS = True
+    try:
+        reap_all_active_groups(signal_context=True)
+    finally:
+        signal.signal(signum, signal.SIG_DFL)
+        os.kill(os.getpid(), signum)
 
 
 def run_grouped(command, *, label="command", timeout=None, cwd=None, stdout=subprocess.DEVNULL,
@@ -112,16 +195,20 @@ def run_grouped(command, *, label="command", timeout=None, cwd=None, stdout=subp
 
     This replaces subprocess.run(..., timeout=...): that path SIGKILLs only the direct child, which left the wrapper's
     go/compile descendants reparented to init and still consuming memory and the temporary sandbox. Here the timeout
-    path reaps the group (SIGTERM, grace, SIGKILL) and prints one concise diagnostic.
+    path reaps the group (SIGTERM, grace, SIGKILL, confirmed empty) and prints one concise diagnostic. The finally
+    reaps/unregisters on every exit path, including a BaseException interrupt and normal completion.
     """
     process = spawn_group(command, cwd=cwd, stdout=stdout, stderr=stderr, env=env)
     try:
-        return process.wait(timeout=timeout)
-    except subprocess.TimeoutExpired:
+        try:
+            return process.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            reap_group(process, grace=grace)
+            print(f"server-shards: {label} timed out after {timeout}s; its process group was reaped",
+                  file=sys.stderr, flush=True)
+            return GROUP_TIMEOUT_EXIT
+    finally:
         reap_group(process, grace=grace)
-        print(f"server-shards: {label} timed out after {timeout}s; its process group was reaped",
-              file=sys.stderr, flush=True)
-        return GROUP_TIMEOUT_EXIT
 
 
 def capture_grouped(command, *, timeout=None, cwd=None, env=None, label="command",
@@ -129,18 +216,22 @@ def capture_grouped(command, *, timeout=None, cwd=None, env=None, label="command
     """A check_output(text=True)-style capture whose group is fully reaped on timeout.
 
     Returns the stdout text. A non-zero exit raises subprocess.CalledProcessError like check_output; a timeout reaps
-    the group first and then raises subprocess.TimeoutExpired so callers keep their existing failure handling.
+    the group first and then raises subprocess.TimeoutExpired so callers keep their existing failure handling. The
+    finally reaps/unregisters on every exit path, including a BaseException interrupt.
     """
     process = spawn_group(command, cwd=cwd, stdout=subprocess.PIPE, stderr=None, env=env)
     try:
-        stdout, _ = process.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
+        try:
+            stdout, _ = process.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            reap_group(process, grace=grace)
+            raise subprocess.TimeoutExpired(command, timeout) from None
+        text = stdout.decode() if isinstance(stdout, bytes) else stdout
+        if process.returncode != 0:
+            raise subprocess.CalledProcessError(process.returncode, command, output=text)
+        return text
+    finally:
         reap_group(process, grace=grace)
-        raise subprocess.TimeoutExpired(command, timeout) from None
-    text = stdout.decode() if isinstance(stdout, bytes) else stdout
-    if process.returncode != 0:
-        raise subprocess.CalledProcessError(process.returncode, command, output=text)
-    return text
 
 
 def shard_for(package):
@@ -376,8 +467,9 @@ def run_commands(runs, results, max_procs=0):
             return process.wait()
         finally:
             process.stdout.close()
-            if process.poll() is None:
-                reap_group(process)
+            # reap_group is idempotent: on a normal exit it only unregisters the tracked process; on a still-live
+            # worker it TERM/KILLs the whole group. This runs on every exit path, including a worker exception.
+            reap_group(process)
             with lock:
                 active.discard(process)
 

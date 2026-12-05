@@ -505,6 +505,22 @@ while time.monotonic() < deadline:
     time.sleep(0.05)
 """
 
+# Late-orphan regression variant: the grandchild installs SIG_IGN for SIGTERM before signalling ready, so it
+# outlives the direct driver (which keeps the default SIGTERM disposition and dies at once). The reaper must keep
+# polling the whole group, escalate to SIGKILL after the grace and confirm the group is empty.
+SYNTH_GRANDCHILD_IGNORE_TERM_CODE = """\
+import json, os, signal, time
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+marker = os.environ["REAP_TEST_MARKER_DIR"]
+with open(os.path.join(marker, "grandchild.json"), "w") as handle:
+    json.dump({"pid": os.getpid(), "pgid": os.getpgid(os.getpid())}, handle)
+with open(os.path.join(marker, "grandchild-ready"), "w") as handle:
+    handle.write("ready")
+deadline = time.monotonic() + 120
+while time.monotonic() < deadline:
+    time.sleep(0.05)
+"""
+
 SYNTH_DRIVER_SOURCE = """\
 import json, os, signal, subprocess, sys
 marker = os.environ["REAP_TEST_MARKER_DIR"]
@@ -554,14 +570,14 @@ def wait_pid_gone(pid, timeout=10.0):
     return False
 
 
-def write_synth_tree(root):
+def write_synth_tree(root, grandchild_code=SYNTH_GRANDCHILD_CODE):
     """Write the synthetic driver under root and return (driver path, marker dir, base env for the tree)."""
     root = Path(root)
     marker = root / "markers"
     marker.mkdir(parents=True, exist_ok=True)
     driver = root / "tree_driver.py"
     driver.write_text(SYNTH_DRIVER_SOURCE)
-    env = dict(os.environ, REAP_TEST_MARKER_DIR=str(marker), REAP_TEST_GRANDCHILD_CODE=SYNTH_GRANDCHILD_CODE)
+    env = dict(os.environ, REAP_TEST_MARKER_DIR=str(marker), REAP_TEST_GRANDCHILD_CODE=grandchild_code)
     return driver, marker, env
 
 
@@ -572,6 +588,65 @@ def synth_tree_pids(marker):
 
 
 class ServerProcessGroupReapTests(unittest.TestCase):
+    def test_group_runners_unregister_processes_on_normal_completion(self):
+        # Finding 3: a process that exits normally must still leave ACTIVE_GROUPS (the finally reap/discard path).
+        before = set(server.ACTIVE_GROUPS)
+        self.assertEqual(server.run_grouped([sys.executable, "-c", "import sys; sys.exit(0)"], timeout=10), 0)
+        captured = server.capture_grouped([sys.executable, "-c", "print('synthetic-ok')"], timeout=10)
+        self.assertEqual(captured.strip(), "synthetic-ok")
+        self.assertEqual(set(server.ACTIVE_GROUPS) - before, set())
+
+    def test_reap_group_kills_a_grandchild_that_outlives_the_terminated_direct_child(self):
+        # Finding 1 regression: the direct driver dies on SIGTERM at once (default disposition) while the
+        # grandchild ignores SIGTERM. reap_group must keep polling the whole group, escalate to SIGKILL after the
+        # grace and confirm the group is empty instead of returning when the direct child is reaped.
+        if server.os.name != "posix":
+            self.skipTest("process-group reaping is POSIX-only")
+        with tempfile.TemporaryDirectory(prefix="shard-late-orphan-") as directory:
+            driver, marker, env = write_synth_tree(directory, grandchild_code=SYNTH_GRANDCHILD_IGNORE_TERM_CODE)
+            process = server.spawn_group([sys.executable, str(driver)], cwd=directory, env=env,
+                                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            try:
+                self.assertTrue(wait_for_file(marker / "grandchild-ready", timeout=15))
+                driver_pid, driver_pgid, child_pid, child_pgid = synth_tree_pids(marker)
+                self.assertEqual(driver_pgid, driver_pid)
+                self.assertEqual(child_pgid, driver_pid)
+                exit_code = server.reap_group(process, grace=0.6)
+                self.assertEqual(exit_code, -signal.SIGTERM)  # the direct driver was terminated by SIGTERM
+                self.assertTrue(wait_pid_gone(driver_pid))
+                self.assertTrue(wait_pid_gone(child_pid),
+                                "the SIGTERM-ignoring grandchild must be SIGKILLed with the whole group")
+                self.assertFalse(server.group_has_members(driver_pgid))
+                self.assertNotIn(process, server.ACTIVE_GROUPS)
+            finally:
+                if process.poll() is None:
+                    server.reap_group(process)
+
+    def test_signal_context_reap_does_not_block_on_a_held_registry_lock(self):
+        # Finding 2 regression: simulate the signal handler interrupting the main thread while it owns the plain,
+        # non-reentrant ACTIVE_GROUPS_LOCK. The signal-context snapshot and discard must use non-blocking lock
+        # attempts (or an unlocked copy) and still reap every group instead of deadlocking.
+        if server.os.name != "posix":
+            self.skipTest("process-group reaping is POSIX-only")
+        with tempfile.TemporaryDirectory(prefix="shard-signal-lock-") as directory:
+            driver, marker, env = write_synth_tree(directory)
+            process = server.spawn_group([sys.executable, str(driver)], cwd=directory, env=env,
+                                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            try:
+                self.assertTrue(wait_for_file(marker / "grandchild-ready", timeout=15))
+                server.ACTIVE_GROUPS_LOCK.acquire()  # the interrupted critical section's lock, owned by this thread
+                try:
+                    server.reap_all_active_groups(signal_context=True)
+                finally:
+                    server.ACTIVE_GROUPS_LOCK.release()
+                driver_pid, _driver_pgid, child_pid, _child_pgid = synth_tree_pids(marker)
+                self.assertTrue(wait_pid_gone(driver_pid))
+                self.assertTrue(wait_pid_gone(child_pid))
+                self.assertNotIn(process, server.ACTIVE_GROUPS)
+            finally:
+                if process.poll() is None:
+                    server.reap_group(process)
+
     def test_reap_all_active_groups_collects_a_registered_tree(self):
         # The top-level signal handler reaps every spawn_group-tracked group, including a tree still running when
         # the shard itself is signaled by an outer lane timeout.
