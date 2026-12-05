@@ -77,6 +77,9 @@ func TestStandingAuthorizationConfiguredModelAndFallback(t *testing.T) {
 				t.Fatal("unavailable model automatically answered the card")
 			default:
 			}
+			if heldBySupervisor(e.s, ix.ID) {
+				t.Fatal("judge fallback card waits on a supervisor instead of going to the owner")
+			}
 			e.s.askTick(time.Now().Add(2 * askHoldFor))
 			waitFor(t, "manual fallback notification", func() bool { return e.pushesOf(ix.ID) == 1 })
 			if e.s.briefingOn() {
@@ -152,6 +155,9 @@ func TestStandingAuthorizationSlowJudgeReturnsManualCard(t *testing.T) {
 	case <-p.done:
 		t.Fatal("timed-out judge answered the card")
 	default:
+	}
+	if heldBySupervisor(e.s, ix.ID) {
+		t.Fatal("judge fallback card waits on a supervisor instead of going to the owner")
 	}
 	e.s.askTick(time.Now().Add(2 * askHoldFor))
 	waitFor(t, "timeout manual fallback notification", func() bool { return e.pushesOf(ix.ID) == 1 })

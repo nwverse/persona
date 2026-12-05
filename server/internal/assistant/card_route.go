@@ -158,6 +158,13 @@ func (s *Service) routeCard(ix proto.Interaction) {
 	if s.approveStandingInteraction(ix) {
 		return
 	}
+	// The judge could not decide on a card the owner's standing grant covers: it counts as escalated to the owner
+	// (#21628), so it does not wait on a supervisor's ladder, which parks a plan there until ask_escalate, and is not
+	// handed to the assistant to answer. tell keeps a hidden folder's or a quiet task's card off the push, as for any.
+	if s.standingFallbackCard(ix) {
+		s.tell(ix)
+		return
+	}
 	if s.directoryHiddenSession(ix.MachineID, ix.SessionID) {
 		s.tellApps(ix) // Retain the card for explicit inspection without routing it into Assistant context.
 		return

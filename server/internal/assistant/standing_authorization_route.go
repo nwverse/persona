@@ -533,8 +533,9 @@ func (s *Service) standingTaskAllows(ctx context.Context, task Todo, action stri
 }
 
 // markStandingFallback records that the standing-authorization judge could not decide on card ix (its model was
-// unavailable, too slow, or gave no usable verdict). The card goes back to the owner as an escalated card, so the hold
-// on unrouted internal Agent cards (holdUnroutedInternalAgentCard, #21546) does not keep it from them.
+// unavailable, too slow, or gave no usable verdict). The card goes back to the owner as an escalated card: routeCard
+// tells it at once instead of routing it to a supervisor (card_route.go), and the hold on unrouted internal Agent
+// cards (holdUnroutedInternalAgentCard, #21546) does not keep it from them.
 func (s *Service) markStandingFallback(ix proto.Interaction) {
 	s.fleet.mu.Lock()
 	defer s.fleet.mu.Unlock()
