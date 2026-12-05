@@ -166,6 +166,12 @@ extension AppModel {
                     }
                     while isLive(group), outboxCanFlush(key, store),
                           let i = store.pending.firstIndex(where: { $0.state == .waiting }) {
+                        #if canImport(PersonaAgentSwitch)
+                        if store.pending[i].waitsForSwitch == true {
+                            guard await prepareWaitingSwitchMessage(key, at: i) else { break }
+                            continue
+                        }
+                        #endif
                         if store.pending[i].refused == true, let effort = store.pending[i].requiredEffort {
                             if latest(key)?.effort != effort {
                                 // The refusal may have arrived before the node's session update. Keep that receipt
@@ -240,7 +246,8 @@ extension AppModel {
 
     private func outboxCanFlush(_ key: SessionKey, _ store: ChatStore) -> Bool {
         guard store.pending.contains(where: { $0.state == .waiting }),
-              effortRequests[key] == nil, latest(key)?.pendingEffort == nil else { return false }
+              effortRequests[key] == nil, latest(key)?.pendingEffort == nil,
+              !agentSwitch.isBusy(for: key) else { return false }
         return !store.pending.contains { $0.state == .sending && $0.requiredEffort != nil }
     }
 
