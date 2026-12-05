@@ -870,6 +870,41 @@ func TestAgyDesktopBridgeCrashBackoff(t *testing.T) {
 			t.Fatalf("connected companion waits %v, want capped at 1m", waits)
 		}
 	})
+
+	t.Run("missing_nodejs_logged_once", func(t *testing.T) {
+		oldPlat, oldFind, oldCmd := agyDesktopBridgePlatform, findAgyDesktopHub, agyDesktopBridgeCommand
+		t.Cleanup(func() {
+			agyDesktopBridgePlatform, findAgyDesktopHub, agyDesktopBridgeCommand = oldPlat, oldFind, oldCmd
+		})
+		agyDesktopBridgePlatform = "darwin"
+		findAgyDesktopHub = func() (agyDesktopHub, bool) {
+			return agyDesktopHub{Dir: "/tmp/desktop", PID: 3003, HTTPPort: 53003}, true
+		}
+		_ = useFakeAgyDesktopClock(t)
+
+		var attempts atomic.Int32
+		done := make(chan struct{})
+		agyDesktopBridgeCommand = func(context.Context, *RuntimeHost, agyDesktopHub, string) (*exec.Cmd, error) {
+			if attempts.Add(1) == 4 {
+				close(done)
+			}
+			return nil, errors.New("no Node.js found (set PERSONA_NODEJS)")
+		}
+		host := NewRuntimeHost("test", "runtime.sock")
+		logs := &lockedLog{}
+		host.logger = log.New(logs, "", 0)
+		host.setAgyDesktopBridge(true)
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("only %d attempts", attempts.Load())
+		}
+		host.setAgyDesktopBridge(false)
+
+		if got := strings.Count(logs.String(), "no Node.js found"); got != 1 {
+			t.Fatalf("logged missing Node.js %d times, want 1:\n%s", got, logs.String())
+		}
+	})
 }
 
 func TestAgyDesktopBridgeBackoffResetsAfterOffline(t *testing.T) {

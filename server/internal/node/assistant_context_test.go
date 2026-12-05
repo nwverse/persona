@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"log"
 	"strings"
 	"sync"
 	"testing"
@@ -147,6 +148,28 @@ func TestAssistantIdleCompaction(t *testing.T) {
 	}
 	if block, _ := n.turnContext(id, contextAnswer{Text: snapA}); !strings.Contains(block, "实时快照（") {
 		t.Fatalf("after a compaction the whole snapshot again:\n%s", block)
+	}
+}
+
+// A process that starts with other tools than the conversation's last one says so: that start writes the whole
+// history again.
+func TestToolsChangedIsLogged(t *testing.T) {
+	n := assistantNode(t)
+	var logs bytes.Buffer
+	n.logger = log.New(&logs, "", 0)
+	const id = "11111111-2222-3333-4444-555555555555"
+	p := &assistantProc{id: id, agent: "claude"}
+	start := func(tools string) {
+		n.readAssistant(p, strings.NewReader(`{"type":"system","subtype":"init","tools":[`+tools+`]}`+"\n"))
+	}
+	start(`"Read","mcp__persona__agents_list","mcp__persona__phone_device_info"`)
+	start(`"mcp__persona__phone_device_info","Read","mcp__persona__agents_list"`)
+	if logs.Len() != 0 {
+		t.Fatalf("the same tools in another order: %s", logs.String())
+	}
+	start(`"Read","mcp__persona__agents_list"`)
+	if !strings.Contains(logs.String(), "mcp__persona__phone_device_info") { // the tool that went, in whatever words
+		t.Fatalf("logged %q", logs.String())
 	}
 }
 
