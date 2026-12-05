@@ -16,7 +16,7 @@ func TestResolveSceneTable(t *testing.T) {
 		want                    Scene
 	}{
 		{"guest flag", true, true, false, "", "main", "", nil, SceneGuest},
-		{"guest record", false, true, false, "", "main", "", nil, SceneGuest},
+		{"guest resolved by the adapter (node flag or manager record)", true, true, false, "", "main", "", nil, SceneGuest},
 		{"plain agent", false, false, false, "", "", "", agentNames, SceneAgent},
 		{"agent with leader pair", false, false, false, "", "", "", agentLeaderNames, SceneAgentLeader},
 		{"agent with only plan", false, false, false, "", "", "", append(slicesClone(agentNames), "task_plan"), SceneAgent},

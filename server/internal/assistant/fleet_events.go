@@ -464,9 +464,12 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 		// Legacy path defers only an assistant non-guest; with tool_folding on (ST1) toolfold decides per Scene
 		// (Agents too) and sets folding:true only when the plan engages.
 		if tools, ok := out["tools"].([]proto.Tool); ok {
-			deferring := p.Assistant && !p.Guest && !s.isGuest(ctx, machine, session)
+			// The guest fact is the node's word or the manager's own record (guest.go); the legacy deferring rule
+			// and the ST1 scene resolution both consume this resolved value.
+			guest := p.Guest || s.isGuest(ctx, machine, session)
+			deferring := p.Assistant && !guest
 			if s.ToolFoldingOn(ctx) {
-				scene := s.toolFoldingScene(ctx, machine, session, p.Assistant, p.Guest, tools)
+				scene := s.toolFoldingScene(ctx, machine, session, p.Assistant, guest, tools)
 				marked, folded := s.withToolFolding(ctx, session, scene, tools, deferring)
 				out["tools"] = marked
 				if folded {

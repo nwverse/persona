@@ -12,9 +12,10 @@ func TestSensitivityClosedSet(t *testing.T) {
 			t.Fatalf("class %v invalid", s)
 		}
 	}
+	// The zero value is the default Normal class (SensitivityNormal is iota 0), as the design specifies.
 	var zero Sensitivity
-	if zero.Valid() {
-		t.Fatal("zero Sensitivity must not be a declared class")
+	if zero != SensitivityNormal || !zero.Valid() || zero.String() != "normal" {
+		t.Fatalf("zero Sensitivity = %s valid=%v, want Normal", zero.String(), zero.Valid())
 	}
 }
 

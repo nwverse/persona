@@ -1,7 +1,7 @@
 package toolfold
 
-// Settings values for assistant.tool_folding_sensitive (design #23568, section 6.1 in the tracking design). They
-// are plain string constants so the settings wire stays a closed enum validated by the assistant setter.
+// Settings values for assistant.tool_folding_sensitive (the ST1 design tracked in #23568). They are plain string
+// constants so the settings wire stays a closed enum validated by the assistant setter.
 const (
 	// SensitiveModeExclude (default): S2 tools are excluded by default in unrelated scenes (wired in ST4).
 	SensitiveModeExclude = "exclude"
@@ -112,11 +112,11 @@ func SensitivityOf(name string, declared func(string) Sensitivity) Sensitivity {
 }
 
 // DefaultExcluded reports whether an S2 tool is excluded by default for a scene under the
-// assistant.tool_folding_sensitive=exclude policy (the default; ST4 wires this into visibility). The matrix is the
-// The #23568 design matrix: Ordinary, Space, Agent, AgentLeader and Aside never expose S2 by default; Main and Leader
-// fold S2 but keep it discoverable; Background and Guest keep their existing narrow/guest semantics and are not
-// changed by this rule. Non-high classes are never excluded here. Explicit allowlists may override the exclusion at
-// the hub visibility layer (ST4); an overridden S2 tool still never enters Core(scene).
+// assistant.tool_folding_sensitive=exclude policy (the default; ST4 wires this into visibility). The #23568 design
+// matrix: Ordinary, Space, Agent, AgentLeader and Aside never expose S2 by default; Main and Leader fold S2 but
+// keep it discoverable; Background and Guest keep their existing narrow/guest semantics and are not changed by
+// this rule. Non-high classes are never excluded here. Explicit allowlists may override the exclusion at the hub
+// visibility layer (ST4); an overridden S2 tool still never enters Core(scene).
 func DefaultExcluded(scene Scene, s Sensitivity) bool {
 	if s != SensitivityHigh {
 		return false
