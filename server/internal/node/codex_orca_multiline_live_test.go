@@ -217,14 +217,14 @@ func liveSteps(ctx context.Context, t *testing.T, n *Node, h *orcaHost, pane hos
 	if err := h.c.Send(ctx, term.Target(), paste); err != nil {
 		return err
 	}
-	time.Sleep(orcaPasteGap(msg))
+	sleepCtx(ctx, orcaPasteGap(msg)) // as orcaHost.Prompt waits before its enter
 	s, _ := n.codexScreen(ctx, pane.String())
 	t.Logf("after the paste and %s: view %q, draft %q\n%s", orcaPasteGap(msg), s.View, s.Draft, liveScreen(ctx, n, pane.String()))
 	if err := h.c.Send(ctx, term.Target(), "\r"); err != nil {
 		return err
 	}
 	for _, d := range []time.Duration{codexStep, time.Second, 3 * time.Second} {
-		time.Sleep(d)
+		sleepCtx(ctx, d)
 		s, _ = n.codexScreen(ctx, pane.String())
 		t.Logf("%s after the enter: view %q, draft %q\n%s", d, s.View, s.Draft, liveScreen(ctx, n, pane.String()))
 	}
@@ -246,13 +246,13 @@ func liveCodexComposer(ctx context.Context, t *testing.T, n *Node, pane string) 
 			if keys := codexTrustKeys(text); keys != nil {
 				t.Logf("trusting the scratch directory: %v", keys)
 				_ = n.sendKeys(ctx, pane, keys...)
-				time.Sleep(time.Second)
+				sleepCtx(ctx, time.Second) // the dialog goes before the next look, as in codex_start.go
 				return false
 			}
 			if keys := codexSkipUpdateKeys(text); keys != nil {
 				t.Logf("skipping Codex's update offer")
 				_ = n.sendKeys(ctx, pane, keys...)
-				time.Sleep(time.Second)
+				sleepCtx(ctx, time.Second)
 				return false
 			}
 		}
