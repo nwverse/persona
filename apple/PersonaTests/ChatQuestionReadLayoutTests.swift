@@ -7,23 +7,46 @@ final class ChatQuestionReadLayoutTests: XCTestCase {
     private let target = ChatQuestionReadTarget(inputID: "question#0", answeredAt: nil)!
 
     func testDrawnPartIsMeasuredAgainstTheFullAnswer() {
-        let layout = ChatQuestionReadLayout()
         let parts = ChatQuestionReadLayout.Part(target: target, firstID: "answer", lastID: "last")
-        layout.place(placement(y: 80, height: 30, part: parts), at: "answer")
-        layout.place(placement(y: 40, height: 35, part: parts), at: "middle")
-        layout.place(placement(y: 0, height: 35, part: parts), at: "last")
-
-        XCTAssertTrue(layout.qualified(["answer"], viewport: rect(y: 78, height: 100)).isEmpty)
-        XCTAssertEqual(layout.qualified(["answer", "middle"], viewport: rect(y: 55, height: 100)), [target])
-        XCTAssertTrue(layout.qualified(["another"], viewport: rect(y: 55, height: 100)).isEmpty)
+        let frames = [
+            "answer": placement(y: 0, height: 35, part: parts),
+            "middle": placement(y: 40, height: 35, part: parts),
+            "last": placement(y: 80, height: 30, part: parts)
+        ]
+        func qualified(_ drawn: [String], top: CGFloat) -> [ChatQuestionReadTarget] {
+            ChatQuestionReadLayout.qualified(drawn, viewport: rect(y: top, height: 100), placement: { frames[$0] })
+        }
+        XCTAssertTrue(qualified(["last"], top: 78).isEmpty)
+        XCTAssertEqual(qualified(["last", "middle"], top: 55), [target])
+        XCTAssertTrue(qualified(["another"], top: 55).isEmpty)
     }
 
     func testMiddlePartCanProveHalfTheViewportWhileBothEndpointsAreOutsideTheLazyLayout() {
-        let layout = ChatQuestionReadLayout()
         let parts = ChatQuestionReadLayout.Part(target: target, firstID: "answer", lastID: "last")
-        layout.place(placement(y: 50, height: 140, part: parts), at: "middle")
-        XCTAssertEqual(layout.qualified(["middle"], viewport: rect(y: 0, height: 100)), [target])
-        XCTAssertTrue(layout.qualified(["middle"], viewport: rect(y: 0, height: 99)).isEmpty)
+        let middle = placement(y: 50, height: 140, part: parts)
+        func qualified(height: CGFloat) -> [ChatQuestionReadTarget] {
+            ChatQuestionReadLayout.qualified(["middle"], viewport: rect(y: 0, height: height),
+                                             placement: { $0 == "middle" ? middle : nil })
+        }
+        XCTAssertEqual(qualified(height: 100), [target])
+        XCTAssertTrue(qualified(height: 99).isEmpty)
+    }
+
+    func testLayoutOnlyQueriesTheDrawnCandidateAndItsEndpoints() {
+        let parts = ChatQuestionReadLayout.Part(target: target, firstID: "answer", lastID: "last")
+        let middle = placement(y: 0, height: 100, part: parts)
+        var measured: [String] = []
+        let result = ChatQuestionReadLayout.qualified(["middle"], viewport: rect(y: 0, height: 100), placement: { id in
+            measured.append(id)
+            return id == "middle" ? middle : nil
+        })
+        XCTAssertEqual(result, [target])
+        XCTAssertEqual(measured, ["middle", "answer", "last"])
+    }
+
+    func testCollapsedLazyRowDoesNotSupplyAnswerBounds() {
+        let part = ChatQuestionReadLayout.Part(target: target, firstID: "answer", lastID: "answer")
+        XCTAssertNil(ChatQuestionReadLayout.Placement(rect(y: 30, height: 1), part: part))
     }
 
     func testProjectionOnlyGivesTheCompletedAnswerAndItsOwningInputAReceipt() throws {
@@ -62,7 +85,7 @@ final class ChatQuestionReadLayoutTests: XCTestCase {
     private func rect(y: CGFloat, height: CGFloat) -> CGRect { CGRect(x: 0, y: y, width: 100, height: height) }
 
     private func placement(y: CGFloat, height: CGFloat, part: ChatQuestionReadLayout.Part) -> ChatQuestionReadLayout.Placement {
-        .init(rect(y: y, height: height), part: part)
+        .init(rect(y: y, height: height), part: part)!
     }
 
     private func item(_ seq: Int, role: String, text: String) -> Item {

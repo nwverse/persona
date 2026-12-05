@@ -1,5 +1,9 @@
 import Foundation
 import PersonaWire
+#if os(iOS)
+import SwiftUI
+import UIKit
+#endif
 
 nonisolated struct ChatQuestionReadRoute: Equatable {
     let key: SessionKey
@@ -165,7 +169,7 @@ extension ChatLine {
     }
 }
 
-/// Reuses the list's content-space row placements. Only drawn targets are considered in a scroll observation.
+/// Reads already laid-out bounds for drawn targets and the two ends of their answers.
 @MainActor final class ChatQuestionReadLayout {
     nonisolated struct Part: Hashable, Sendable {
         let target: ChatQuestionReadTarget
@@ -173,23 +177,49 @@ extension ChatLine {
         let lastID: String
     }
 
-    nonisolated struct Placement: Equatable, Sendable {
+    nonisolated struct Placement {
         let top: CGFloat
         let bottom: CGFloat
-        let part: Part?
+        let part: Part
 
-        init(_ frame: CGRect, part: Part?) {
+        init?(_ frame: CGRect, part: Part) {
+            // Ignore the <= 1 pt spans that signal a collapsed lazy row (#22618).
+            guard frame.height > 1 else { return nil }
             top = frame.minY
-            bottom = part == nil ? frame.minY : frame.maxY
+            bottom = frame.maxY
             self.part = part
         }
     }
 
-    private var placements: [String: Placement] = [:]
-    private var scheduled: ChatQuestionReads.Conversation?
+    #if os(iOS)
+    private struct Mounted {
+        weak var view: ChatQuestionReadBounds.Marker?
+    }
 
-    func place(_ placement: Placement, at id: String) {
-        placements[id] = placement.part == nil ? nil : placement
+    private var mounted: [String: Mounted] = [:]
+    private var scheduled: ChatQuestionReads.Conversation?
+    private let boundsChanged: (ChatQuestionReadLayout) -> Void
+
+    init(boundsChanged: @escaping (ChatQuestionReadLayout) -> Void = { _ in }) {
+        self.boundsChanged = boundsChanged
+    }
+
+    func attach(_ view: ChatQuestionReadBounds.Marker, at id: String) {
+        mounted[id] = Mounted(view: view)
+        boundsChanged(self)
+    }
+
+    func detach(_ view: ChatQuestionReadBounds.Marker, at id: String) {
+        if mounted[id]?.view === view { mounted[id] = nil }
+    }
+
+    func resized(_ view: ChatQuestionReadBounds.Marker, at id: String) {
+        if mounted[id]?.view === view { boundsChanged(self) }
+    }
+
+    private func placement(_ id: String) -> Placement? {
+        guard let view = mounted[id]?.view, let window = view.window, let part = view.part else { return nil }
+        return Placement(view.convert(view.bounds, to: window), part: part)
     }
 
     func observe(
@@ -197,7 +227,7 @@ extension ChatLine {
         latest: @escaping @MainActor () -> (drawn: [String], viewport: CGRect)?
     ) {
         guard scheduled != conversation, drawn.contains(where: { id in
-            guard let part = placements[id]?.part else { return false }
+            guard let part = mounted[id]?.view?.part else { return false }
             return hub.needsObservation(part.target, in: conversation)
         }) else { return }
         scheduled = conversation
@@ -205,35 +235,102 @@ extension ChatLine {
             guard let self, scheduled == conversation else { return }
             scheduled = nil
             guard let (drawn, viewport) = latest() else { return }
-            hub.mark(qualified(drawn, viewport: viewport) { hub.needsObservation($0, in: conversation) }, in: conversation)
+            let targets = Self.qualified(drawn, viewport: viewport, placement: placement) {
+                hub.needsObservation($0, in: conversation)
+            }
+            hub.mark(targets, in: conversation)
         }
     }
+    #endif
 
-    func qualified(
-        _ drawn: [String], viewport: CGRect, including: (ChatQuestionReadTarget) -> Bool = { _ in true }
+    static func qualified(
+        _ drawn: [String], viewport: CGRect, placement: (String) -> Placement?,
+        including: (ChatQuestionReadTarget) -> Bool = { _ in true }
     ) -> [ChatQuestionReadTarget] {
         guard viewport.height > 0 else { return [] }
         var spans: [Part: (top: CGFloat, bottom: CGFloat)] = [:]
         for id in drawn {
-            guard let placement = placements[id], let part = placement.part, including(part.target) else { continue }
+            guard let frame = placement(id), including(frame.part.target) else { continue }
+            let part = frame.part
             let prior = spans[part]
-            spans[part] = (min(prior?.top ?? placement.top, placement.top),
-                           max(prior?.bottom ?? placement.bottom, placement.bottom))
+            spans[part] = (min(prior?.top ?? frame.top, frame.top),
+                           max(prior?.bottom ?? frame.bottom, frame.bottom))
         }
         let visible = QuestionReadVisibility.Bounds(top: viewport.minY, bottom: viewport.maxY)
         return spans.compactMap { part, drawnSpan in
-            // The stack is inverted: the last part is at the low end of the content coordinate space.
-            let first = placements[part.firstID].flatMap { $0.part == part ? $0 : nil }
-            let last = placements[part.lastID].flatMap { $0.part == part ? $0 : nil }
+            let first = placement(part.firstID).flatMap { $0.part == part ? $0 : nil }
+            let last = part.firstID == part.lastID ? first : placement(part.lastID).flatMap { $0.part == part ? $0 : nil }
             if first == nil || last == nil {
                 // A lazy endpoint need not exist yet. The measured span can only prove a read once it covers
                 // half the viewport, the strictest threshold that the full answer could have.
                 let shown = min(drawnSpan.bottom, viewport.maxY) - max(drawnSpan.top, viewport.minY)
                 guard shown >= viewport.height * 0.5 else { return nil }
             }
-            let answer = QuestionReadVisibility.Bounds(top: min(last?.top ?? drawnSpan.top, drawnSpan.top),
-                                                       bottom: max(first?.bottom ?? drawnSpan.bottom, drawnSpan.bottom))
+            let answer = QuestionReadVisibility.Bounds(top: min(first?.top ?? drawnSpan.top, last?.top ?? drawnSpan.top, drawnSpan.top),
+                                                       bottom: max(first?.bottom ?? drawnSpan.bottom, last?.bottom ?? drawnSpan.bottom, drawnSpan.bottom))
             return QuestionReadVisibility.countsAsRead(.visible(answer: answer, viewport: visible), isActive: true) ? part.target : nil
         }
     }
 }
+
+#if os(iOS)
+/// A non-interactive background of a lazily mounted answer part. Scroll observations read its native frame on demand.
+struct ChatQuestionReadBounds: UIViewRepresentable {
+    let layout: ChatQuestionReadLayout
+    let id: String
+    let part: ChatQuestionReadLayout.Part
+
+    func makeUIView(context: Context) -> Marker {
+        let view = Marker()
+        view.isUserInteractionEnabled = false
+        return view
+    }
+
+    func updateUIView(_ view: Marker, context: Context) { view.bind(layout, id: id, part: part) }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: Marker, context: Context) -> CGSize? {
+        guard let width = proposal.width, let height = proposal.height else { return nil }
+        return CGSize(width: width, height: height)
+    }
+
+    static func dismantleUIView(_ view: Marker, coordinator: ()) { view.unbind() }
+
+    final class Marker: UIView {
+        private weak var layout: ChatQuestionReadLayout?
+        private var id = ""
+        private(set) var part: ChatQuestionReadLayout.Part?
+        private var lastSize = CGSize.zero
+
+        func bind(_ layout: ChatQuestionReadLayout, id: String, part: ChatQuestionReadLayout.Part) {
+            guard self.layout !== layout || self.id != id || self.part != part else { return }
+            unbind()
+            self.layout = layout
+            self.id = id
+            self.part = part
+            if window != nil { layout.attach(self, at: id) }
+        }
+
+        func unbind() {
+            layout?.detach(self, at: id)
+            layout = nil
+            part = nil
+        }
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            if window != nil {
+                layout?.attach(self, at: id)
+            } else {
+                layout?.detach(self, at: id)
+            }
+        }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            guard bounds.size != lastSize else { return }
+            lastSize = bounds.size
+            layout?.resized(self, at: id)
+        }
+    }
+}
+#endif

@@ -34,6 +34,7 @@ import { Icon } from "../../ui/icons";
 import { Markdown } from "../../ui/Markdown";
 import { ANSWERED_LIST_MAX, cardFold, cardLine, nextWaiting, PLAN_MAX, showsAnswered } from "./dock";
 import { useCardCut } from "./card-cut";
+import { FoldRow } from "./FoldRow";
 import { answeredShown, answeredTally, keptAnswers, latestAnswer, nextRun, runPosition, tallyDetail, answeredHideAt } from "./card-stack";
 import { ScrollFold } from "./fold-scroll";
 import { agentName, sessionAgent } from "../../lib/agent-kind";
@@ -48,7 +49,7 @@ import { StatusMark } from "../../ui/StatusMark";
 import { InteractionMarks, ModuleCard, useCardRenderer } from "../../core/ChatSlots";
 import { useComposition } from "../../lib/ime";
 import { ErrorNotice } from "../../ui/ErrorNotice";
-import { reportBoundary } from "../../lib/error-reports";
+import { reportBoundary } from "../../lib/error-hook";
 import { isChunkError } from "../PageBoundary";
 import { useChatCardTapGuard, useChatTapGuardView } from "./card-tap-guard";
 import { decisionKey } from "../../lib/decision-pager";
@@ -285,8 +286,18 @@ export function Card({ title, titleContent, subtitle, subtitleRole, kicker, onDi
           {from && <p data-permission-from title={from} className="mb-2 truncate text-[12px] leading-snug text-ink-3">{from}</p>}
           {children}
         </div>
-        {handBack && bottomHandBack && !handBackInHeader && (
-          <div className="mt-2 flex">{handBack}</div>
+        {/* out of To decide (where the decision actions row says it), Skip sits beside Hand back, drawn the same way */}
+        {((handBack && bottomHandBack && !handBackInHeader) || (skip && !decision)) && (
+          <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1">
+            {bottomHandBack && !handBackInHeader && handBack}
+            {skip && !decision && (
+              <button type="button" data-card-answer="" data-card-skip="" disabled={busy} onClick={skip.run}
+                className="touch-hit -ml-1.5 rounded-[6px] px-1.5 py-0.5 text-[12px] font-medium whitespace-nowrap text-ink-3 transition-colors enabled:hover:bg-hover enabled:hover:text-ink disabled:opacity-40">
+                {t(skip.error ? "assistant-tasks.retry" : "chat-interactions.decision_skip_label")}
+              </button>
+            )}
+            {skip?.error && !decision && <span role="alert" className="basis-full text-label text-attention">{skip.error}</span>}
+          </div>
         )}
         <div ref={end} aria-hidden className="h-0" />
       </div>
@@ -628,7 +639,9 @@ export function QuestionCard({ ix, canApprove, onAnswer }: { ix: Interaction; ca
     }
   };
 
-  const canSkip = Boolean(decision && ix.can_cancel && canApprove && !onAnswer);
+  // Skip wherever the request can be cancelled, as iOS offers it (can_cancel, not where the card sits): a question the
+  // manager asks itself has no terminal behind it to hand back to, so out of To decide this is how it is put aside
+  const canSkip = Boolean(ix.can_cancel && canApprove && !onAnswer);
   const skip = async () => {
     if (!canSkip || submitting.current) return;
     submitting.current = true;
@@ -1644,24 +1657,6 @@ function useSlotFocus(first: string | undefined) {
 }
 
 /** One line in place of folded cards: how many, what they are, ›. */
-function FoldRow({ label, detail, onClick }: { label: string; detail: string; onClick: () => void }) {
-  return (
-    <button
-      type="button"
-      data-chat-cards-fold
-      // the composer keeps its focus until the click (Android): the row must not move out from under the finger first
-      onMouseDown={(e) => e.preventDefault()}
-      onClick={onClick}
-      className="flex h-11 shrink-0 items-center gap-2 rounded-card bg-surface px-3.5 text-left shadow-card transition-colors hover:bg-hover"
-      style={{ animation: `fade-up 250ms ${EASE} both` }}
-    >
-      <span className="size-1.5 shrink-0 rounded-full bg-status-needs" />
-      <span className="shrink-0 text-[13px] font-medium whitespace-nowrap text-ink">{label}</span>
-      <span className="min-w-0 flex-1 truncate text-[12.5px] text-ink-3">{detail}</span>
-      <Icon name="chevronRight" size={14} stroke={2.2} className="shrink-0 text-ink-3" />
-    </button>
-  );
-}
 
 /** "N more need you · Next: <agent> · <what it asks> ›", opening that chat with that card first (lib/card-focus.ts).
  *  Mounted only right after an answer here: the cards of other chats coming and going redraw this, not the chat. */
