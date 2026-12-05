@@ -323,7 +323,7 @@ private extension InboxHistoryAnswer {
         case .device(let name): String(localized: "On \(name) [History]")
         case .extensionNamed(let name): String(localized: "By the extension \(name) [History]")
         case .channel(let channel): String(localized: "In \(channel) [History]")
-        case .lark: String(localized: "In \(String(localized: "Lark")) [History]")
+        case .lark: String(localized: "In Lark [History]")
         case nil: nil
         }
     }

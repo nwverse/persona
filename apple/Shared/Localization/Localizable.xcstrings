@@ -559,6 +559,30 @@
       },
       "extractionState": "manual"
     },
+    "In Lark [History]": {
+      "comment": "Inbox History: answered cards and decisions (#23025)",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "In Lark"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Lark で"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在飞书里"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
     "In progress [History]": {
       "comment": "Inbox History: answered cards and decisions (#23025)",
       "localizations": {
