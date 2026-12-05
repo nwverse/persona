@@ -101,6 +101,16 @@ describe("To decide's run in the card's header", () => {
     expect(host.textContent!.split(TASK)).toHaveLength(2);
   });
 
+  it("leads with the task where a subagent asks, and says the subagent in the body", () => {
+    const fromWorker = { ...question, folded_under: "lead", folded_as: "worker", session_title: "Worker" } as Interaction;
+    act(() => root.render(<Pager cards={[{ interaction: fromWorker, taskTitle: TASK }]} />));
+    expect(card().querySelector("[data-card-source]")?.textContent).toBe(TASK);
+    const from = card().querySelector<HTMLElement>("[data-permission-from]");
+    expect(from).not.toBeNull();
+    expect(from!.textContent).not.toBe(TASK);
+    expect(from!.closest(".text-label")).toBeNull();
+  });
+
   it("lists View in Chat in a tool approval's ⋯ and draws no row above its body", () => {
     act(() => root.render(<Pager cards={[{ interaction: approval }]} />));
     expect(host.querySelector("[data-decision-actions]")).toBeNull();

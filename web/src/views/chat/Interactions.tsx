@@ -306,10 +306,11 @@ export function Card({ title, titleContent, subtitle, subtitleRole, kicker, kind
                       <Icon name={kind.icon} size={13} className="shrink-0" />
                       {kind.word}
                     </span>
-                    {(from || source || kind.detail) && (
+                    {/* in To decide the task leads (a subagent that asks then says so in the body), else who asks */}
+                    {(source || from || kind.detail) && (
                       <>
                         <span aria-hidden className="shrink-0 text-ink-3">·</span>
-                        <span data-permission-from={Boolean(from) || undefined} data-card-source={!from && source ? "" : undefined} title={from || source || kind.detail} className="min-w-0 flex-1 truncate">{from || source || kind.detail}</span>
+                        <span data-permission-from={!source && from ? "" : undefined} data-card-source={source ? "" : undefined} title={source || from || kind.detail} className="min-w-0 flex-1 truncate">{source || from || kind.detail}</span>
                       </>
                     )}
                     {marks}
@@ -341,7 +342,7 @@ export function Card({ title, titleContent, subtitle, subtitleRole, kicker, kind
           {!handBackInHeader && <div className="flex shrink-0 items-center gap-1.5">{headerControls}</div>}
         </div>
         <div className={compact ? "mt-2.5" : "mt-2"}>
-          {from && !kind && <p data-permission-from title={from} className="mb-2 truncate text-[12px] leading-snug text-ink-3">{from}</p>}
+          {from && (!kind || source) && <p data-permission-from title={from} className="mb-2 truncate text-[12px] leading-snug text-ink-3">{from}</p>}
           {children}
         </div>
         {/* Skip sits in the card's ⋯: why it can't be skipped, and a skip that failed, stay in view under its answers */}
