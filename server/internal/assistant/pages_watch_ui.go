@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http"
 	"slices"
@@ -18,7 +17,6 @@ import (
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extmgr"
 	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // Dashboards phase 2 watch pages (#13020, docs/assistant/dashboards.md "Phase 2: watch pages (#13020)"):
@@ -60,9 +58,24 @@ type watchGlance struct {
 // pageDrawExtra carries the phase 2 context drawPageWith uses beyond phase 1's view and tap state.
 type pageDrawExtra struct {
 	readings []db.AssistantPageReadingRow // newest first, as db.AssistantPageReadings returns them
-	routine  *Task
+	routine  *pageRoutine
 	refresh  string // "", refreshStateChecking, refreshStateNoReading, refreshStateFailed
 	platform string
+}
+
+// pageRoutine is what a page shows of its bound routine (the schedule's task): its last and next run, and when its
+// last run's failure showed (zero: the last run did not fail).
+type pageRoutine struct {
+	lastRun, nextRun, failedAt time.Time
+}
+
+// pageRoutineView is page routine id as the page shows it (pageRoutineTimes), nil when the schedule has no such task.
+func (s *Service) pageRoutineView(ctx context.Context, id string) *pageRoutine {
+	lastRun, nextRun, failedAt, ok := s.pageRoutineTimes(ctx, id)
+	if !ok {
+		return nil
+	}
+	return &pageRoutine{lastRun: lastRun, nextRun: nextRun, failedAt: failedAt}
 }
 
 func watchWord(l i18n.Lang, key string) string { return i18n.T(l, "assistant-page-watch."+key) }
@@ -371,13 +384,13 @@ func pageFooterTimeLine(p *db.AssistantPageRow, extra pageDrawExtra, l i18n.Lang
 	switch {
 	case len(extra.readings) > 0:
 		checked = watchCheckedTime(l, loc, now, extra.readings[0].At)
-	case len(p.Watch) == 0 && extra.routine != nil && !extra.routine.LastRun.IsZero():
-		checked = watchCheckedTime(l, loc, now, extra.routine.LastRun)
+	case len(p.Watch) == 0 && extra.routine != nil && !extra.routine.lastRun.IsZero():
+		checked = watchCheckedTime(l, loc, now, extra.routine.lastRun)
 	default:
 		checked = watchWord(l, "not_checked_yet")
 	}
-	if !p.Paused && extra.routine != nil && !extra.routine.NextRun.IsZero() {
-		return checked + " · " + watchNextTime(l, loc, now, extra.routine.NextRun)
+	if !p.Paused && extra.routine != nil && !extra.routine.nextRun.IsZero() {
+		return checked + " · " + watchNextTime(l, loc, now, extra.routine.nextRun)
 	}
 	return checked
 }
@@ -483,7 +496,7 @@ type pageRefreshSample struct {
 	startToReading time.Duration
 }
 
-func (s *Service) pageRefreshStatusFor(p *db.AssistantPageRow, readings []db.AssistantPageReadingRow, routine *Task, now time.Time) string {
+func (s *Service) pageRefreshStatusFor(p *db.AssistantPageRow, readings []db.AssistantPageReadingRow, routine *pageRoutine, now time.Time) string {
 	if p == nil || p.RoutineID == "" || p.Paused {
 		return ""
 	}
@@ -507,15 +520,15 @@ func (s *Service) pageRefreshStatusFor(p *db.AssistantPageRow, readings []db.Ass
 		if !latestAt.IsZero() && !latestAt.Before(asked) {
 			return ""
 		}
-		if routine != nil && routine.LastStatus == runFailed && !routine.lastShown().Before(asked) {
+		if routine != nil && !routine.failedAt.IsZero() && !routine.failedAt.Before(asked) {
 			return refreshStateFailed
 		}
 		if now.Sub(asked) < pageRefreshWatchWindow {
 			return refreshStateChecking
 		}
 	}
-	if routine != nil && routine.LastStatus == runFailed && !routine.lastShown().IsZero() {
-		if latestAt.IsZero() || routine.lastShown().After(latestAt) {
+	if routine != nil && !routine.failedAt.IsZero() {
+		if latestAt.IsZero() || routine.failedAt.After(latestAt) {
 			return refreshStateFailed
 		}
 	}
@@ -851,10 +864,7 @@ func (r *pageRequest) pageRefresh(ctx context.Context, p *db.AssistantPageRow) (
 		return r.pageResult(ctx, p, r.state.P, watchWord(r.l, "updates_paused"))
 	}
 	readings, _ := r.st.AssistantPageReadings(ctx, p.ID, 1)
-	var routine *Task
-	if t, ok := r.s.taskView(ctx, p.RoutineID); ok {
-		routine = &t
-	}
+	routine := r.s.pageRoutineView(ctx, p.RoutineID)
 	if r.s.pageRefreshStatusFor(p, readings, routine, r.now) == refreshStateChecking {
 		return r.pageResult(ctx, p, r.state.P, watchWord(r.l, "already_checking"))
 	}
@@ -890,15 +900,8 @@ func (s *Service) runPageRefresh(watchCtx context.Context, pageID, routineID str
 	cancelRun()
 	startAt := time.Now()
 	if err != nil {
-		if errors.Is(err, errTaskBusy) {
-			if t, ok := s.taskView(watchCtx, routineID); ok && t.RunSessionID != "" {
-				machine := t.RunMachineID
-				if machine == "" {
-					machine = t.MachineID
-				}
-				sess = proto.Session{MachineID: machine, SessionID: t.RunSessionID}
-				err = nil
-			}
+		if run, ok := s.busyTaskRun(watchCtx, routineID, err); ok {
+			sess, err = run, nil
 		}
 	}
 	if err != nil {
@@ -937,7 +940,7 @@ func (s *Service) runPageRefresh(watchCtx context.Context, pageID, routineID str
 			failed = true
 		} else if c, ok := s.session(checkCtx, sess.MachineID, sess.SessionID); ok && c.TurnError != "" {
 			failed = true
-		} else if t, ok := s.taskView(checkCtx, routineID); ok && t.LastStatus == runFailed && !t.lastShown().Before(tapAt.Add(-time.Second)) {
+		} else if r := s.pageRoutineView(checkCtx, routineID); r != nil && !r.failedAt.IsZero() && !r.failedAt.Before(tapAt.Add(-time.Second)) {
 			failed = true
 		}
 		cancelCheck()

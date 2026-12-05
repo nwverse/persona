@@ -204,7 +204,7 @@ func TestWatchLocalizedWords(t *testing.T) {
 	}
 	v := 1950.0
 	readings := []watchReading{{reading: wire.PageWatchReading{Value: &v}, at: checked}}
-	routine := &Task{ID: "rt_1", Enabled: true, NextRun: next}
+	routine := &pageRoutine{nextRun: next}
 	page := &db.AssistantPageRow{ID: "pg_1111111111111111", Title: "Rent", Watch: json.RawMessage(`{"question":"Elm Street rent","display":"number","unit":"USD","alert":{"when":"below","value":2000}}`), RoutineID: "rt_1"}
 
 	checkText := func(lang i18n.Lang, label, s string) {

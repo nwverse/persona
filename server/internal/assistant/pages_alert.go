@@ -95,11 +95,11 @@ func (s *Service) pageReadingWritten(ctx context.Context, p *db.AssistantPageRow
 	_ = pageAlertDeepLink(p.ID)
 	title, body := p.Title, pageAlertBody(watch.Question, readingWords, rows[0].AlertText, l)
 	if p.OwnerKind == db.AssistantPageOwnerConversation && p.OwnerRef != "" {
-		if sp, known := s.conversationSpace(ctx, p.OwnerRef); sp != "" && (!known || s.exitPolicy(ctx, title+"\n"+body, p.OwnerRef, sp).Redact) {
+		if sp, known := s.conversationSpace(ctx, p.OwnerRef); sp != "" && (!known || s.exitRedacts(ctx, title+"\n"+body, p.OwnerRef, sp)) {
 			title, body = s.redactedNotice(ctx, l, sp)
 		}
 	}
-	s.push(withCard(ctx, cardPageAlert), Notification{
+	s.pushPageAlert(ctx, Notification{
 		Subtitle:   "Persona",
 		Title:      title,
 		Body:       body,

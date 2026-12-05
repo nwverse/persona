@@ -1008,7 +1008,7 @@ func TestPageWatchPreviewLocalization(t *testing.T) {
 			Alert:    &wire.PageWatchAlert{When: wire.PageWatchAlertRows, Rows: 3},
 		}
 		task := &Task{Repeat: repeatDaily, Time: "09:00", Weekdays: []int{1, 3, 5}}
-		v := pagePreviewWatch(nil, w, task, "Issues", "Track incoming issues.", lang)
+		v := pagePreviewWatch(nil, w, pageWatchScheduleText(task, lang), "Issues", "Track incoming issues.", lang)
 		if _, err := wire.ParseAssistantView(pageJSON(v)); err != nil {
 			t.Fatalf("%s preview invalid: %v", lang, err)
 		}

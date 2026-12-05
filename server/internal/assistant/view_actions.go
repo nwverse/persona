@@ -21,9 +21,7 @@ import (
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/visualanswers"
-	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/healthhost"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -152,7 +150,7 @@ func (s *Service) postViewAction(w http.ResponseWriter, r *http.Request) {
 		s.healthCardAction(w, r, st, conversation, key, in)
 		return
 	}
-	if serve, ours := s.modules.OwnerWordsProgress().Apply(conversation, key, in); ours {
+	if serve, ours := s.ownerWordsProgress().Apply(conversation, key, in); ours {
 		serve(w, r) // the progress card's form (ownerwords/progress)
 		return
 	}
@@ -561,36 +559,6 @@ func (s *Service) viewActionsSeen(d DeviceSessions) {
 	b.mu.Unlock()
 	if woke {
 		s.wakeViewActions()
-	}
-}
-
-// viewActionRetryable reports whether a failed view-action send was refused before anything was typed and should stay
-// pending for retry, together with the localized waiting reason shown on the card.
-func viewActionRetryable(lang i18n.Lang, err error) (bool, string) {
-	if err == nil {
-		return false, ""
-	}
-	if errors.Is(err, apierr.ErrOffline) || errors.Is(err, ErrNoDevice) {
-		return true, i18n.T(lang, "assistant-view_actions.waiting_machine")
-	}
-	code, coded := relayErrCode(err)
-	if !coded {
-		return false, ""
-	}
-	switch code {
-	case assistantwire.CodeConversationBusy, "adapter_busy":
-		if keptErrReason(err) == logicalSwitchingReason {
-			return true, i18n.T(lang, "assistant-undelivered.switch_pending")
-		}
-		return true, i18n.T(lang, "assistant-undelivered.busy")
-	case assistantwire.CodeConversationCompacting:
-		return true, i18n.T(lang, "assistant-undelivered.compacting")
-	case assistantwire.CodeUndeliveredAhead:
-		return true, i18n.T(lang, "assistant-undelivered.behind")
-	case CodeMachineOffline, assistantwire.CodeNoDevice, devicewire.CodeNodeReconnecting, "node_restarting", "runtime_away", "handover":
-		return true, i18n.T(lang, "assistant-view_actions.waiting_machine")
-	default:
-		return false, ""
 	}
 }
 

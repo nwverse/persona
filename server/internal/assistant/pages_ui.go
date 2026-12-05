@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/deeplink"
 	"net/http"
 	"net/url"
 	"slices"
@@ -120,8 +121,7 @@ func withPages(caps []string, id string, svc *Service) []string {
 
 // dashboardsOn: the owner turned Dashboards on (Settings › Assistant, `dashboards`; off until then).
 func (s *Service) dashboardsOn(ctx context.Context) bool {
-	on := s.settings(ctx).Dashboards
-	return on != nil && *on && s.pagesManager()
+	return s.dashboardsSetting(ctx) && s.pagesManager()
 }
 
 // pagesHook is the pages as extmgr draws them; svc is read when it is called (the extensions start before the
@@ -402,9 +402,7 @@ func (r *pageRequest) pageResult(ctx context.Context, p *db.AssistantPageRow, su
 			}
 		}
 		if p.RoutineID != "" {
-			if t, ok := r.s.taskView(ctx, p.RoutineID); ok {
-				extra.routine = &t
-			}
+			extra.routine = r.s.pageRoutineView(ctx, p.RoutineID)
 			extra.refresh = r.s.pageRefreshStatusFor(p, extra.readings, extra.routine, r.now)
 		}
 		v = drawPageWith(p, sub, last, extra, r.l, r.loc, r.now, r.s.webBase(ctx))
@@ -803,7 +801,7 @@ func pageTapStatus(p *db.AssistantPageRow, a *db.AssistantPageActionRow, l i18n.
 		if a.TurnStartedAt != nil && p.ContentAt.After(*a.TurnStartedAt) {
 			return nil // the turn answered on the page
 		}
-		if link := sessionLink(web, a.TargetMachine, a.TargetConversation, true); strings.HasPrefix(link, "https://") {
+		if link := deeplink.Web(web, deeplink.Conversation(a.TargetConversation)); strings.HasPrefix(link, "https://") {
 			if u, err := url.Parse(link); err == nil && u.Host != "" {
 				return []wire.Component{{Type: wire.ComponentLink, Key: "persona.status", Title: pageWord(l, "replied"), URL: link}}
 			}

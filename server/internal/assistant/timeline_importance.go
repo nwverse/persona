@@ -13,7 +13,6 @@ import (
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/ai"
-	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/db"
@@ -43,8 +42,6 @@ const (
 	timelineImportanceCooldown      = 2 * time.Minute
 	timelineImportanceSingleMax     = 256
 	timelineImportanceBatchMax      = 768
-	timelineImportanceReadPages     = 10
-	timelineImportanceReadLimit     = 200
 	timelineImportanceEventDelay    = time.Second
 	timelineImportanceSkippedMaxSes = 512
 
@@ -104,30 +101,7 @@ func (s *Service) timelineImportanceModel() timelineImportanceChatModel {
 	if s.timelineImportanceChat != nil {
 		return s.timelineImportanceChat
 	}
-	return s.models().PurposeModel(models.PurposeTimelineImportance)
-}
-
-func (s *Service) timelineHighlightsEnabled(ctx context.Context) bool {
-	v, _ := s.settingsLastGood(ctx)
-	return v.timelineHighlightsOn()
-}
-
-func (s *Service) isTimelineImportanceEligible(ctx context.Context, machine, sid string) bool {
-	if machine == "" || sid == "" {
-		return false
-	}
-	if sess, ok := s.decoratedSession(machine, sid); ok {
-		return sess.Assistant && !sess.Starting
-	}
-	if sess, ok := s.session(ctx, machine, sid); ok {
-		return sess.Assistant && !sess.Starting
-	}
-	if lst, ok := s.store().(logicalConversationStore); ok {
-		if c, err := lst.LogicalConversation(ctx, machine, sid); err == nil && c != nil && !c.Deleted {
-			return true
-		}
-	}
-	return false
+	return s.timelineImportancePurposeModel()
 }
 
 func timelineImportanceWorkerKey(machine wireids.MachineID, session wireids.SessionID) string {
@@ -375,7 +349,7 @@ func (s *Service) maybeEnqueueTimelineBackfill(ctx context.Context, machine, sid
 	}
 	// Quick check: do not advertise pending backfill when no model is configured (unless a test chat hook is set).
 	if s.timelineImportanceChat == nil {
-		if _, err := s.models().ModelFingerprint(ctx, models.PurposeTimelineImportance); modelUnconfigured(err) {
+		if _, err := s.timelineImportanceFingerprint(ctx); modelUnconfigured(err) {
 			return false
 		}
 	}
@@ -425,7 +399,7 @@ func (s *Service) executeTimelineImportanceJob(ctx context.Context, job timeline
 	}
 	modelFP := ""
 	if s.timelineImportanceChat == nil {
-		fp, err := s.models().ModelFingerprint(ctx, models.PurposeTimelineImportance)
+		fp, err := s.timelineImportanceFingerprint(ctx)
 		if modelUnconfigured(err) {
 			return
 		}
@@ -590,147 +564,6 @@ func (s *Service) timelineHighlightsChanged(session string) {
 			Conversation: wireids.ConversationID(session),
 		})
 	})
-}
-
-type timelineLiveItemsParams struct {
-	Session    wireids.SessionID `json:"session_id"`
-	Turns      int               `json:"turns"`
-	LazyImages bool              `json:"lazy_images"`
-}
-
-type timelineLiveItemsReply struct {
-	History string       `json:"history"`
-	Items   []proto.Item `json:"items"`
-}
-
-func (s *Service) readTimelineImportanceItems(ctx context.Context, machine, sid, wantHistory string, wantTurns int, allowLiveFallback bool) (string, []proto.Item, bool) {
-	if lst, ok := s.store().(logicalConversationStore); ok {
-		if c, err := lst.LogicalConversation(ctx, machine, sid); err == nil && c != nil && !c.Deleted && len(visibleSegments(c)) > 0 {
-			if wantHistory != "" && c.History != wantHistory {
-				return "", nil, false
-			}
-			items, ok := s.readLogicalTailItems(ctx, lst, c, wantTurns)
-			if ok && len(items) > 0 {
-				return c.History, items, true
-			}
-		}
-	}
-	if st := s.historyDB(ctx); st != nil {
-		if h, err := st.ConversationHistory(ctx, machine, sid); err == nil && h != nil && h.History != "" && h.TailSeq != nil && *h.TailSeq > 0 {
-			if wantHistory != "" && h.History != wantHistory {
-				return "", nil, false
-			}
-			items, ok := readPhysicalTailItems(ctx, st, h.MachineID, h.SessionID, h.History, *h.TailSeq, wantTurns)
-			if ok && len(items) > 0 {
-				return h.History, items, true
-			}
-		}
-	}
-	if !allowLiveFallback {
-		return "", nil, false
-	}
-	cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
-	var res timelineLiveItemsReply
-	if err := s.call(cctx, machine, DeviceSessionItems, timelineLiveItemsParams{
-		Session:    wireids.SessionID(sid),
-		Turns:      max(wantTurns, 3),
-		LazyImages: true,
-	}, &res); err != nil {
-		return "", nil, false
-	}
-	if res.History == "" || (wantHistory != "" && res.History != wantHistory) {
-		return "", nil, false
-	}
-	return res.History, res.Items, len(res.Items) > 0
-}
-
-func (s *Service) readLogicalTailItems(ctx context.Context, st logicalConversationStore, c *db.LogicalConversation, wantTurns int) ([]proto.Item, bool) {
-	var chunks [][]proto.Item
-	var before *int
-	turnsSeen := 0
-	for pageIdx := 0; pageIdx < timelineImportanceReadPages; pageIdx++ {
-		page, err := s.logicalHistoryPage(ctx, st, c, historyParams{
-			SessionID:  c.SessionID,
-			Before:     before,
-			Limit:      timelineImportanceReadLimit,
-			LazyImages: true,
-		})
-		if err != nil || len(page.Items) == 0 {
-			break
-		}
-		chunks = append(chunks, page.Items)
-		turnsSeen += countGenuineUserTurns(page.Items)
-		if page.HasMore == nil || !*page.HasMore || turnsSeen >= wantTurns {
-			break
-		}
-		firstSeq := page.Items[0].Seq
-		if firstSeq <= 1 || (before != nil && firstSeq >= *before) {
-			break
-		}
-		next := firstSeq
-		before = &next
-	}
-	if len(chunks) == 0 {
-		return nil, false
-	}
-	slices.Reverse(chunks)
-	total := 0
-	for _, ch := range chunks {
-		total += len(ch)
-	}
-	all := make([]proto.Item, 0, total)
-	for _, ch := range chunks {
-		all = append(all, ch...)
-	}
-	return all, true
-}
-
-func readPhysicalTailItems(ctx context.Context, st conversationHistoryStore, machine, sid, history string, tailSeq, wantTurns int) ([]proto.Item, bool) {
-	var chunks [][]proto.Item
-	through := tailSeq
-	turnsSeen := 0
-	for pageIdx := 0; pageIdx < timelineImportanceReadPages && through > 0; pageIdx++ {
-		rows, err := st.ConversationItems(ctx, machine, sid, history, 0, through, timelineImportanceReadLimit, true)
-		if err != nil || len(rows) == 0 {
-			break
-		}
-		chunk := make([]proto.Item, 0, len(rows))
-		for _, row := range rows {
-			chunk = append(chunk, row.Item)
-		}
-		chunks = append(chunks, chunk)
-		turnsSeen += countGenuineUserTurns(chunk)
-		firstSeq := chunk[0].Seq
-		if len(rows) < timelineImportanceReadLimit || firstSeq <= 1 || turnsSeen >= wantTurns {
-			break
-		}
-		through = firstSeq - 1
-	}
-	if len(chunks) == 0 {
-		return nil, false
-	}
-	slices.Reverse(chunks)
-	total := 0
-	for _, ch := range chunks {
-		total += len(ch)
-	}
-	all := make([]proto.Item, 0, total)
-	for _, ch := range chunks {
-		all = append(all, ch...)
-	}
-	return all, true
-}
-
-func countGenuineUserTurns(items []proto.Item) int {
-	positions := transcript.UserInputPositionsWithHighlights(items, true, nil, nil)
-	n := 0
-	for _, p := range positions {
-		if p.Origin == "" {
-			n++
-		}
-	}
-	return n
 }
 
 type timelineTurnMaterial struct {

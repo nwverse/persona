@@ -7,8 +7,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -95,40 +97,9 @@ func (s *Service) pageCallerOf(ctx context.Context, machine, session string, lis
 			return pageCaller{}, refusePage("only an assistant conversation makes dashboards.")
 		}
 	}
-	cfg := s.settings(ctx)
-	main := cfg.Main != "" && cfg.Main == session && s.sameMachine(machine, cfg.mainRouteMachine())
+	mainMachine, mainSession := s.mainChat(ctx)
+	main := mainSession != "" && mainSession == session && s.sameMachine(machine, mainMachine)
 	return pageCaller{machine: s.canonicalMachine(machine), session: session, space: s.agentCallerSpace(ctx, machine, session), main: main}, nil
-}
-
-// routineConversation: session on machine is a scheduled task's own conversation (Task.RunSessionID, non-source
-// ScheduleRun, or OriginTask), or the schedule cannot be read.
-func (s *Service) routineConversation(ctx context.Context, machine, session string) (bool, error) {
-	sc, err := s.lockedSchedule(ctx)
-	if err != nil {
-		return false, err
-	}
-	for _, t := range sc.tasks {
-		if t.RunSessionID == session && (t.RunMachineID == "" || s.sameMachine(t.RunMachineID, machine)) {
-			sc.mu.Unlock()
-			return true, nil
-		}
-		if t.SessionID == "" && t.LastSessionID == session && (t.RunMachineID == "" || s.sameMachine(t.RunMachineID, machine)) {
-			sc.mu.Unlock()
-			return true, nil
-		}
-	}
-	for i := len(sc.runs) - 1; i >= 0; i-- {
-		r := sc.runs[i]
-		if r.Conversation != "source" && r.SessionID == session && (r.MachineID == "" || s.sameMachine(r.MachineID, machine)) {
-			sc.mu.Unlock()
-			return true, nil
-		}
-	}
-	sc.mu.Unlock()
-	if _, isTask := s.originTaskRef(ctx, machine, session); isTask {
-		return true, nil
-	}
-	return false, nil
 }
 
 // pageToolListed narrows tools for conversation session on machine:
@@ -136,8 +107,8 @@ func (s *Service) routineConversation(ctx context.Context, machine, session stri
 //     while its grant and current-run checks pass;
 //   - any other conversation gets page only if it may write dashboards.
 func (s *Service) pageToolListed(ctx context.Context, machine, session string, tools []proto.Tool) []proto.Tool {
-	if task, ok, err := s.pageRoutineTaskFor(ctx, machine, session); err == nil && ok {
-		_, allowedErr := s.pageRoutineCallerOf(ctx, machine, session, task, "", "", true)
+	if routine, routinePage, ok, err := s.pageRoutineOf(ctx, machine, session); err == nil && ok {
+		_, _, _, allowedErr := s.pageRoutineGrant(ctx, machine, session, routine, routinePage, "", "", true)
 		out := make([]proto.Tool, 0, len(tools))
 		for _, t := range tools {
 			switch t.Name {
@@ -145,7 +116,7 @@ func (s *Service) pageToolListed(ctx context.Context, machine, session string, t
 				continue
 			case pageToolName:
 				if allowedErr == nil {
-					out = append(out, pageRoutineTool(task.PageID))
+					out = append(out, pageRoutineTool(routinePage))
 				}
 			default:
 				out = append(out, t)
@@ -201,25 +172,25 @@ func (s *Service) toolPage(ctx context.Context, machine, self string, args json.
 	if len(in.FromView) != 0 && in.Action != "create" {
 		return "", errors.New("from_view: only page create accepts a source card")
 	}
-	if task, ok, err := s.pageRoutineTaskFor(ctx, machine, self); err != nil {
+	if routine, routinePage, ok, err := s.pageRoutineOf(ctx, machine, self); err != nil {
 		return "", err
 	} else if ok {
-		rc, err := s.pageRoutineCallerOf(ctx, machine, self, task, in.Action, in.ID, false)
+		page, runMachine, runSession, err := s.pageRoutineGrant(ctx, machine, self, routine, routinePage, in.Action, in.ID, false)
 		if err != nil {
 			return "", err
 		}
 		st, _ := s.pageStore()
 		switch in.Action {
 		case "get":
-			return s.pageGetResponse(ctx, st, rc.page, false)
+			return s.pageGetResponse(ctx, st, page, false)
 		case "patch":
-			return s.pagePatch(ctx, st, rc.page, db.AssistantPageWriter{
+			return s.pagePatch(ctx, st, page, db.AssistantPageWriter{
 				Kind:    db.AssistantPageByRoutine,
-				Machine: rc.machine,
-				Session: rc.session,
+				Machine: runMachine,
+				Session: runSession,
 			}, in)
 		}
-		return "", fmt.Errorf("forbidden: a dashboard routine may only call page get and page patch on its own page (%s)", task.PageID)
+		return "", fmt.Errorf("forbidden: a dashboard routine may only call page get and page patch on its own page (%s)", routinePage)
 	}
 	c, err := s.pageCallerOf(ctx, machine, self, false)
 	if err != nil {
@@ -350,7 +321,7 @@ func (s *Service) pageCreate(ctx context.Context, st pageStore, callMachine stri
 		return "", err
 	}
 	l := s.lang(ctx)
-	preview := pagePreviewWatch(v, watch, nil, title, why, l)
+	preview := pagePreviewWatch(v, watch, s.pageRoutineRule(ctx, "", l), title, why, l)
 	card := "view_" + randomHex(8)
 	draft := db.NewAssistantPage{ID: db.NewAssistantPageID(), Title: title, Icon: icon, OwnerKind: db.AssistantPageOwnerMain,
 		CreatedMachine: c.machine, CreatedSession: c.session, OfferView: card, Why: why, View: stored, Watch: storedWatch, Note: note, At: time.Now()}
@@ -579,7 +550,7 @@ func (s *Service) pageOwnerSpaceHidden(ctx context.Context, callerSpace string, 
 		return false
 	}
 	sp, known := s.conversationSpace(ctx, p.OwnerRef)
-	return sp != "" && sp != callerSpace && (!known || s.trackPolicy(ctx, sp).DenyMainRead)
+	return sp != "" && sp != callerSpace && (!known || s.denyMainRead(ctx, sp))
 }
 
 func (s *Service) pageRemove(ctx context.Context, st pageStore, c pageCaller, in pageToolInput) (string, error) {
@@ -620,12 +591,13 @@ func (s *Service) pageRemove(ctx context.Context, st pageStore, c pageCaller, in
 // pagePreview is the card a draft is offered on: the page read-only (its first sections, without buttons, forms or
 // anything else to tap), then why it exists and the owner's three choices.
 func pagePreview(page *wire.View, title, why string, l i18n.Lang) wire.View {
-	return pagePreviewWatch(page, nil, nil, title, why, l)
+	return pagePreviewWatch(page, nil, "", title, why, l)
 }
 
 // pagePreviewWatch builds a draft's preview card, adding the watch summary (Checks, How often, Shows) and switches
-// (Alert me when …, Show on Overview) above the three submit choices when watch is non-nil.
-func pagePreviewWatch(page *wire.View, watch *wire.PageWatch, task *Task, title, why string, l i18n.Lang) wire.View {
+// (Alert me when …, Show on Overview) above the three submit choices when watch is non-nil; often is its routine's
+// rule in words (pageRoutineRule).
+func pagePreviewWatch(page *wire.View, watch *wire.PageWatch, often, title, why string, l i18n.Lang) wire.View {
 	v := wire.View{Title: title, Fallback: pagePreviewFallbackWatch(page, watch, title, l)}
 	if page != nil {
 		for _, sec := range page.Sections {
@@ -638,7 +610,7 @@ func pagePreviewWatch(page *wire.View, watch *wire.PageWatch, task *Task, title,
 		}
 	}
 	if watch != nil {
-		v.Sections = append(v.Sections, pageWatchPreviewSection(watch, task, l))
+		v.Sections = append(v.Sections, pageWatchPreviewSection(watch, often, l))
 	}
 	v.Sections = append(v.Sections, pageOfferChoicesWatch(watch, why, l))
 	if _, err := wire.ParseAssistantView(pageJSON(v)); err != nil {
@@ -649,7 +621,7 @@ func pagePreviewWatch(page *wire.View, watch *wire.PageWatch, task *Task, title,
 				Text: clip(page.Fallback, 2000)}}})
 		}
 		if watch != nil {
-			secs = append(secs, pageWatchPreviewSection(watch, task, l))
+			secs = append(secs, pageWatchPreviewSection(watch, often, l))
 		}
 		secs = append(secs, pageOfferChoicesWatch(watch, why, l))
 		v.Sections = secs
@@ -814,13 +786,8 @@ func (s *Service) redrawPageOffer(ctx context.Context, p *db.AssistantPageRow, v
 	if hasNonNullJSON(p.Watch) {
 		watch, _ = wire.ParsePageWatch(p.Watch)
 	}
-	var task *Task
-	if p.RoutineID != "" {
-		if t, ok := s.pageRoutineTask(ctx, p.RoutineID); ok {
-			task = &t
-		}
-	}
-	preview := pagePreviewWatch(v, watch, task, p.Title, p.Why, s.lang(ctx))
+	l := s.lang(ctx)
+	preview := pagePreviewWatch(v, watch, s.pageRoutineRule(ctx, p.RoutineID, l), p.Title, p.Why, l)
 	if err := s.rewriteView(ctx, p.CreatedSession, p.OfferView, func(card *wire.View) bool {
 		*card = preview
 		return true
@@ -990,4 +957,149 @@ func (s *Service) expirePageOffers(ctx context.Context, expired []db.AssistantPa
 			s.pageRoutineDeleted(ctx, expired[i].ID, expired[i].RoutineID)
 		}
 	}
+}
+
+// ---- the page routines' words, tool and watch draft preview (pages_routine.go keeps their schedule side) ----
+
+// Preview card watch section and toggle field names.
+const (
+	pageWatchSection       = "persona.watch"
+	pageOfferFieldAlert    = "alert"
+	pageOfferFieldOverview = "on_overview"
+)
+
+func pageRoutineWord(l i18n.Lang, key string, args ...i18n.Args) string {
+	return i18n.T(l, "assistant-page-routine."+key, args...)
+}
+
+// pageConversationGranter names the writing conversation that granted a routine data rights on a kept page.
+func pageConversationGranter(c pageCaller) string {
+	return c.machine + "/" + c.session
+}
+
+// pageRoutineTool returns the narrowed page tool definition listed to a page-bound routine run (get and patch only).
+func pageRoutineTool(pageID string) proto.Tool {
+	type prop struct {
+		Type        string   `json:"type"`
+		Enum        []string `json:"enum,omitempty"`
+		MaxLength   int      `json:"maxLength,omitempty"`
+		Items       *prop    `json:"items,omitempty"`
+		Description string   `json:"description,omitempty"`
+	}
+	schema, _ := json.Marshal(struct {
+		Type                 string          `json:"type"`
+		Required             []string        `json:"required"`
+		AdditionalProperties bool            `json:"additionalProperties"`
+		Properties           map[string]prop `json:"properties"`
+	}{
+		Type:                 "object",
+		Required:             []string{"action", "id"},
+		AdditionalProperties: false,
+		Properties: map[string]prop{
+			"action":     {Type: "string", Enum: []string{"get", "patch"}},
+			"id":         {Type: "string", Description: "the dashboard id (" + pageID + ")"},
+			"reading":    {Type: "object", Description: "patch: new watch reading"},
+			"items":      {Type: "array", Items: &prop{Type: "object"}, Description: "patch: replace up to 50 existing components by key and type"},
+			"alert_text": {Type: "string", MaxLength: db.AssistantPageAlertTextMost, Description: "patch: optional note for alert push if rule trips"},
+			"note":       {Type: "string", MaxLength: db.AssistantPageNoteMost, Description: "patch: one-line history note"},
+		},
+	})
+	return proto.Tool{
+		Name:        pageToolName,
+		Description: fmt.Sprintf("Read or patch dashboard %s (get and patch only; no create, update, list or remove).", pageID),
+		InputSchema: schema,
+	}
+}
+
+// pageWatchPreviewSection builds the read-only summary section (Checks, How often, Shows) shown above a watch draft's
+// switches and choices; often is its routine's rule in words (pageRoutineRule).
+func pageWatchPreviewSection(w *wire.PageWatch, often string, l i18n.Lang) wire.Section {
+	return wire.Section{
+		Key: pageWatchSection,
+		Items: []wire.Component{
+			{
+				Type:     wire.ComponentRow,
+				Key:      "persona.watch.checks",
+				Title:    pageRoutineWord(l, "preview_checks"),
+				Subtitle: w.Question,
+			},
+			{
+				Type:     wire.ComponentRow,
+				Key:      "persona.watch.often",
+				Title:    pageRoutineWord(l, "preview_often"),
+				Subtitle: often,
+			},
+			{
+				Type:     wire.ComponentRow,
+				Key:      "persona.watch.shows",
+				Title:    pageRoutineWord(l, "preview_shows"),
+				Subtitle: pageWatchDisplayText(w, l),
+			},
+		},
+	}
+}
+
+// pageWatchDisplayText names the watch display in plain words for the preview card.
+func pageWatchDisplayText(w *wire.PageWatch, l i18n.Lang) string {
+	switch w.Display {
+	case wire.PageWatchNumber:
+		if w.Unit != "" {
+			return pageRoutineWord(l, "preview_display_number_unit", i18n.Args{"unit": w.Unit})
+		}
+		return pageRoutineWord(l, "preview_display_number")
+	case wire.PageWatchStatus:
+		return pageRoutineWord(l, "preview_display_status")
+	case wire.PageWatchTable:
+		if len(w.Columns) > 0 {
+			cols := strings.Join(w.Columns, pageRoutineWord(l, "freq_day_sep"))
+			return pageRoutineWord(l, "preview_display_table_cols", i18n.Args{"columns": cols})
+		}
+		return pageRoutineWord(l, "preview_display_table")
+	case wire.PageWatchTrend:
+		if w.Unit != "" {
+			return pageRoutineWord(l, "preview_display_trend_unit", i18n.Args{"unit": w.Unit})
+		}
+		return pageRoutineWord(l, "preview_display_trend")
+	}
+	return string(w.Display)
+}
+
+// pageWatchAlertLabel formats the watch's alert rule in plain words for the preview card's toggle label.
+func pageWatchAlertLabel(w *wire.PageWatch, l i18n.Lang) string {
+	if w == nil || w.Alert == nil {
+		return ""
+	}
+	switch w.Alert.When {
+	case wire.PageWatchAlertAbove:
+		return pageRoutineWord(l, "preview_alert_above", i18n.Args{"value": formatWatchNumberUnit(w.Alert.Number, w.Unit)})
+	case wire.PageWatchAlertBelow:
+		return pageRoutineWord(l, "preview_alert_below", i18n.Args{"value": formatWatchNumberUnit(w.Alert.Number, w.Unit)})
+	case wire.PageWatchAlertStatus:
+		if w.Alert.Status == wire.PageWatchStatusProblem {
+			return pageRoutineWord(l, "preview_alert_status_problem")
+		}
+		return pageRoutineWord(l, "preview_alert_status_warning")
+	case wire.PageWatchAlertRows:
+		return pageRoutineWord(l, "preview_alert_rows", i18n.Args{"count": w.Alert.Rows})
+	}
+	return ""
+}
+
+func formatWatchNumberUnit(v float64, unit string) string {
+	if v == 0 {
+		v = 0
+	}
+	var num string
+	if math.Trunc(v) == v && math.Abs(v) < 1e15 {
+		num = strconv.FormatInt(int64(v), 10)
+	} else {
+		num = strconv.FormatFloat(v, 'f', -1, 64)
+	}
+	if unit == "" {
+		return num
+	}
+	if unit == "%" {
+		return num + unit
+	}
+	return num + " " + unit
 }

@@ -210,8 +210,7 @@ func (s *Service) sendPageTap(ctx context.Context, p *db.AssistantPageRow, a *db
 	}
 	for attempt := 0; ; attempt++ {
 		if toMain {
-			cfg := s.settings(ctx)
-			machine, conversation = cfg.mainRouteMachine(), cfg.Main
+			machine, conversation = s.mainChat(ctx)
 			if conversation == "" || machine == "" {
 				d.Status, d.Error = db.AssistantPageTapFailed, "no main conversation"
 				return d
@@ -275,13 +274,6 @@ func pageConversationGone(err error, id string) bool {
 }
 
 // ---- the turns that answer taps ----
-
-func (s *Service) canonicalMachine(machine string) string {
-	if s.devs != nil {
-		return s.devs.Canonical(machine)
-	}
-	return machine
-}
 
 // awaitPageTurn: a tap was delivered to conversation on machine; its turns are followed.
 func (s *Service) awaitPageTurn(machine, conversation string) {
@@ -431,7 +423,7 @@ func (s *Service) cleanPages(ctx context.Context, st pageStore, now time.Time) {
 // logPageTaps logs yesterday's taps (once a day): how many, the queue time (tap to delivered) and the turn wait
 // (delivered to the turn that took them up), and the deliveries that would have interrupted a turn (always 0).
 func (s *Service) logPageTaps(ctx context.Context, st pageStore, now time.Time) {
-	zone := s.settings(ctx).Timezone // a name the database knows too; "Local" is Go's alone
+	zone := s.zoneName(ctx) // a name the database knows too; "Local" is Go's alone
 	loc, err := time.LoadLocation(zone)
 	if zone == "" || err != nil {
 		zone, loc = "UTC", time.UTC
