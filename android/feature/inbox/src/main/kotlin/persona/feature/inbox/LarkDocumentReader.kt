@@ -36,6 +36,27 @@ import persona.core.designsystem.icons.PhIcons
 import persona.core.contracts.api.ConnectionState
 import persona.core.navigation.ConnectionSettingsRoute
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.foundation.border
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.LinkAnnotation
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.text.TextLinkStyles
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.TextUnit
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -252,24 +273,8 @@ fun LarkDocumentReader(url: String, source: LarkContentSource?, repository: Inbo
                         }
                     }
                     items(loaded.blocks) { block ->
-                        when (block.kind) {
-                            "heading" -> Text(block.text, Modifier.commentable(block, commentOn != null && !loaded.copyAllowed) { pressed = block },
-                                style = if (block.level <= 2) PersonaTheme.type.title else PersonaTheme.type.headline,
-                                color = PersonaTheme.palette.ink)
-                            "codeBlock" -> JCard(padding = Tokens.Space.m) {
-                                if (block.language.isNotBlank()) Text(block.language, style = PersonaTheme.type.micro, color = PersonaTheme.palette.ink3)
-                                Text(block.text, Modifier.horizontalScroll(rememberScrollState()), style = PersonaTheme.type.code, color = PersonaTheme.palette.ink)
-                            }
-                            "image" -> if (block.image.isBlank()) Text(block.text.ifBlank { stringResource(R.string.inbox_lark_doc_image_unavailable) },
-                                style = PersonaTheme.type.body, color = PersonaTheme.palette.ink2)
-                                else LarkPartContent(requireNotNull(source).image(block.image, document = true), repository) { }
-                            "divider" -> JDivider()
-                            else -> Row(Modifier.commentable(block, commentOn != null && !loaded.copyAllowed) { pressed = block },
-                                horizontalArrangement = Arrangement.spacedBy(Tokens.Space.s)) {
-                                if (block.marker.isNotEmpty()) Text(block.marker, style = PersonaTheme.type.body, color = PersonaTheme.palette.ink3)
-                                LarkLinkedText(block.text.ifBlank { if (block.kind == "unsupported") stringResource(R.string.inbox_lark_doc_block_unsupported) else "" },
-                                    source, Modifier.weight(1f))
-                            }
+                        LarkDocumentBlockView(block, source, repository) { b ->
+                            Modifier.commentable(b, commentOn != null && !loaded.copyAllowed) { pressed = b }
                         }
                     }
                     if (loaded.partial) item { JNotice(stringResource(R.string.inbox_lark_doc_partial)) }
@@ -339,6 +344,199 @@ private fun LarkDocumentSummary(summary: String) {
         }
         Text(summary, style = PersonaTheme.type.callout, color = palette.ink2, maxLines = if (expanded) Int.MAX_VALUE else 4,
             overflow = TextOverflow.Ellipsis)
+    }
+}
+
+/**
+ * One block of the document, with what a quote, a callout or a table holds (iOS FeishuDocRenderer): text keeps its marks,
+ * links and mentions, a quote has its bar, a callout its tint and emoji, a table its grid, a picture that cannot be read a
+ * placeholder. [commentable] is what a paragraph or heading takes to be commented on.
+ */
+@Composable
+private fun LarkDocumentBlockView(block: LarkDocumentBlock, source: LarkContentSource?, repository: InboxRepository,
+    commentable: (LarkDocumentBlock) -> Modifier) {
+    val palette = PersonaTheme.palette
+    when (block.kind) {
+        "heading" -> LarkDocumentText(block, source, commentable(block),
+            if (block.level <= 2) PersonaTheme.type.title else PersonaTheme.type.headline)
+        "codeBlock" -> JCard(padding = Tokens.Space.m) {
+            if (block.language.isNotBlank()) Text(block.language, style = PersonaTheme.type.micro, color = palette.ink3)
+            Text(block.text, Modifier.horizontalScroll(rememberScrollState()), style = PersonaTheme.type.code, color = palette.ink)
+        }
+        "image" -> if (block.image.isBlank() || source == null) LarkDocumentImagePlaceholder(block.text)
+            else LarkPartContent(source.image(block.image, document = true), repository) { }
+        "divider" -> JDivider()
+        "blockquote" -> {
+            val bar = palette.accent.copy(alpha = 0.5f)
+            LarkDocumentBlocks(block.children, source, repository, commentable, Modifier.fillMaxWidth().testTag("larkDoc.quote")
+                .drawBehind {
+                    drawRoundRect(bar, size = Size(RichTextTokens.quoteBar.toPx(), size.height),
+                        cornerRadius = CornerRadius(RichTextTokens.quoteBar.toPx() / 2))
+                }
+                .padding(start = RichTextTokens.quoteBar + Tokens.Space.m))
+        }
+        "callout" -> {
+            val dark = PersonaTheme.darkTheme
+            val tint = larkDocumentColor(block.background)?.let { if (dark) it.copy(alpha = it.alpha * 0.28f) else it }
+                ?: palette.accent.copy(alpha = 0.08f)
+            Row(Modifier.fillMaxWidth().testTag("larkDoc.callout").clip(RoundedCornerShape(Tokens.Radius.card)).background(tint)
+                .padding(Tokens.Space.m), horizontalArrangement = Arrangement.spacedBy(Tokens.Space.m)) {
+                if (block.emoji.isNotBlank()) Text(block.emoji, style = PersonaTheme.type.title)
+                LarkDocumentBlocks(block.children, source, repository, commentable, Modifier.weight(1f))
+            }
+        }
+        "table" -> LarkDocumentTable(block, source, repository, commentable)
+        else -> Row(commentable(block), horizontalArrangement = Arrangement.spacedBy(Tokens.Space.s)) {
+            if (block.marker.isNotEmpty()) Text(block.marker, style = PersonaTheme.type.body, color = palette.ink3)
+            if (block.spans.isEmpty()) LarkLinkedText(block.text.ifBlank {
+                if (block.kind == "unsupported") stringResource(R.string.inbox_lark_doc_block_unsupported) else ""
+            }, source, Modifier.weight(1f))
+            else LarkDocumentText(block, source, Modifier.weight(1f), PersonaTheme.type.body)
+        }
+    }
+}
+
+@Composable
+private fun LarkDocumentBlocks(blocks: List<LarkDocumentBlock>, source: LarkContentSource?, repository: InboxRepository,
+    commentable: (LarkDocumentBlock) -> Modifier, modifier: Modifier = Modifier) {
+    Column(modifier, verticalArrangement = Arrangement.spacedBy(Tokens.Space.s)) {
+        blocks.forEach { LarkDocumentBlockView(it, source, repository, commentable) }
+    }
+}
+
+/**
+ * A paragraph's or heading's text with its marks: bold, italic, underline, strike and code; a link opens as the Inbox
+ * opens links; a person is a pill, another document a link (iOS FeishuDocsInline).
+ */
+@Composable
+private fun LarkDocumentText(block: LarkDocumentBlock, source: LarkContentSource?, modifier: Modifier, style: TextStyle) {
+    val palette = PersonaTheme.palette
+    val open by rememberUpdatedState(LocalLarkLinkOpener.current)
+    val uri by rememberUpdatedState(LocalUriHandler.current)
+    val codeSize = PersonaTheme.type.code.fontSize
+    val annotated = remember(block.spans, palette, codeSize) {
+        larkDocumentAnnotated(block.spans, palette, codeSize) { url -> open?.invoke(url, source) ?: uri.openUri(url) }
+    }
+    var layout by remember { mutableStateOf<TextLayoutResult?>(null) }
+    val pill = palette.accent.copy(alpha = 0.12f)
+    Text(annotated, modifier.drawBehind {
+        val laid = layout ?: return@drawBehind
+        val pad = RichTextTokens.inlineCodePadH.toPx()
+        annotated.getStringAnnotations(LarkDocumentPill, 0, annotated.length).forEach { range ->
+            // A name broken over two lines keeps its color and goes without the pill.
+            if (laid.getLineForOffset(range.start) != laid.getLineForOffset(range.end - 1)) return@forEach
+            val box = laid.getPathForRange(range.start, range.end).getBounds()
+            drawRoundRect(pill, Offset(box.left - pad, box.top), Size(box.width + 2 * pad, box.height), CornerRadius(box.height / 2))
+        }
+    }, style = style, color = palette.ink, onTextLayout = { layout = it })
+}
+
+private const val LarkDocumentPill = "larkDoc.pill"
+
+internal fun larkDocumentAnnotated(spans: List<LarkDocumentSpan>, palette: PersonaPalette, codeSize: TextUnit,
+    open: (String) -> Unit): AnnotatedString = buildAnnotatedString {
+    for (span in spans) {
+        val decorations = listOfNotNull(TextDecoration.Underline.takeIf { "underline" in span.marks },
+            TextDecoration.LineThrough.takeIf { "strike" in span.marks })
+        val code = "code" in span.marks
+        val style = SpanStyle(
+            fontWeight = if ("bold" in span.marks) FontWeight.SemiBold else if (span.mention == "user") FontWeight.Medium else null,
+            fontStyle = if ("italic" in span.marks) FontStyle.Italic else null,
+            textDecoration = decorations.takeIf { it.isNotEmpty() }?.let { TextDecoration.combine(it) },
+            fontFamily = if (code) FontFamily.Monospace else null,
+            fontSize = if (code) codeSize else TextUnit.Unspecified,
+            background = if (code) palette.ink.copy(alpha = 0.08f) else Color.Unspecified,
+            color = if (span.mention.isNotEmpty() || span.href.isNotEmpty()) palette.accent else Color.Unspecified,
+        )
+        when {
+            span.mention == "user" -> {
+                // Thin spaces keep the pill off its neighbors.
+                append("\u2009")
+                pushStringAnnotation(LarkDocumentPill, span.mention)
+                withStyle(style) { append(span.text) }
+                pop()
+                append("\u2009")
+            }
+            span.href.isNotEmpty() -> {
+                val href = span.href
+                pushLink(LinkAnnotation.Url(href, TextLinkStyles(style)) { open(href) })
+                append(span.text)
+                pop()
+            }
+            // An address written out as text links as well, as in the Inbox's text.
+            span.mention.isEmpty() -> withStyle(style) {
+                appendLinkingUrls(span.text, TextLinkStyles(style.copy(color = palette.accent)), open)
+            }
+            else -> withStyle(style) { append(span.text) }
+        }
+    }
+}
+
+/** `#rgb`, `#rrggbb[aa]` or `rgb[a](r, g, b[, a])`, as the gateway writes a callout's colors; null for anything else. */
+internal fun larkDocumentColor(value: String): Color? {
+    val t = value.trim().lowercase()
+    if (t.startsWith("#")) {
+        val hex = t.drop(1).let { if (it.length == 3 || it.length == 4) it.map { c -> "$c$c" }.joinToString("") else it }
+        val v = hex.toLongOrNull(16)?.takeIf { hex.length == 6 || hex.length == 8 } ?: return null
+        val rgba = if (hex.length == 6) v shl 8 or 0xff else v
+        return Color(((rgba shr 24) and 0xff).toInt(), ((rgba shr 16) and 0xff).toInt(), ((rgba shr 8) and 0xff).toInt(), (rgba and 0xff).toInt())
+    }
+    if (!t.startsWith("rgb")) return null
+    val parts = t.substringAfter('(', "").substringBefore(')').split(',').map { it.trim() }
+    if (parts.size < 3) return null
+    val (r, g, b) = parts.take(3).map { it.toFloatOrNull()?.coerceIn(0f, 255f) ?: return null }
+    val a = parts.getOrNull(3)?.toFloatOrNull()?.coerceIn(0f, 1f) ?: 1f
+    return Color(r / 255f, g / 255f, b / 255f, a).takeIf { a > 0.01f }
+}
+
+/** A table with its grid: equal columns while three or fewer fit, else columns of a readable width that scroll. */
+@Composable
+private fun LarkDocumentTable(block: LarkDocumentBlock, source: LarkContentSource?, repository: InboxRepository,
+    commentable: (LarkDocumentBlock) -> Modifier) {
+    val palette = PersonaTheme.palette
+    val columns = block.children.maxOfOrNull { it.children.size } ?: 0
+    if (columns == 0) return
+    val scrolls = columns > 3
+    val line = Tokens.Size.line
+    val shape = RoundedCornerShape(Tokens.Radius.control)
+    Column(Modifier.testTag("larkDoc.table").then(if (scrolls) Modifier.horizontalScroll(rememberScrollState()) else Modifier.fillMaxWidth())
+        .clip(shape).border(line, palette.line, shape)) {
+        block.children.forEachIndexed { rowIndex, row ->
+            // Cells as tall as the row for the grid; a picture inside (measured by its loader) keeps its own height.
+            val even = !larkDocumentHasPicture(row)
+            Row(if (even) Modifier.height(IntrinsicSize.Min) else Modifier) {
+                (0 until columns).forEach { index ->
+                    val cell = row.children.getOrNull(index)
+                    val width = if (scrolls) Modifier.width(RichTextTokens.tableColumnMinimum) else Modifier.weight(1f)
+                    Box(width.then(if (even) Modifier.fillMaxHeight() else Modifier)
+                        .background(if (cell?.kind == "tableHeader") palette.sunken else Color.Transparent)
+                        .drawBehind {
+                            val stroke = line.toPx()
+                            if (index < columns - 1) drawRect(palette.line, Offset(size.width - stroke, 0f), Size(stroke, size.height))
+                            if (rowIndex < block.children.size - 1) drawRect(palette.line, Offset(0f, size.height - stroke), Size(size.width, stroke))
+                        }
+                        .padding(Tokens.Space.s)) {
+                        if (cell != null) LarkDocumentBlocks(cell.children, source, repository, commentable)
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun larkDocumentHasPicture(block: LarkDocumentBlock): Boolean =
+    (block.kind == "image" && block.image.isNotBlank()) || block.children.any(::larkDocumentHasPicture)
+
+/** A picture the reader cannot show (lark-cli has no media route): its place, with its caption or description. */
+@Composable
+private fun LarkDocumentImagePlaceholder(caption: String) {
+    val palette = PersonaTheme.palette
+    Row(Modifier.fillMaxWidth().testTag("larkDoc.imagePlaceholder").clip(RoundedCornerShape(Tokens.Radius.card))
+        .background(palette.sunken).padding(Tokens.Space.m), verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(Tokens.Space.s)) {
+        JIcon(PhIcons.Image, null, tint = palette.ink3, decorative = true)
+        Text(caption.ifBlank { stringResource(R.string.inbox_lark_doc_image_unavailable) }, style = PersonaTheme.type.caption,
+            color = palette.ink2, maxLines = 3, overflow = TextOverflow.Ellipsis)
     }
 }
 

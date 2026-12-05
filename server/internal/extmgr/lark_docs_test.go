@@ -51,7 +51,7 @@ const larkDocsSampleXML = `<title>Notes &amp; plans</title>` +
 	`<hr/><whiteboard token="W1"></whiteboard><pre lang="go"><code>fmt.Println(1)</code></pre><a href="javascript:x()">loose</a>`
 
 func TestLarkDocsTreeConvertsDocxXML(t *testing.T) {
-	title, root, partial, err := larkDocsTree(larkDocsSampleXML)
+	title, root, partial, err := larkDocsTree(larkDocsSampleXML, "https://example.feishu.cn")
 	if err != nil || title != "Notes & plans" || partial {
 		t.Fatalf("title %q partial %v err %v", title, partial, err)
 	}
@@ -59,12 +59,15 @@ func TestLarkDocsTreeConvertsDocxXML(t *testing.T) {
 	for _, n := range root.Content {
 		types = append(types, n.Type)
 	}
-	want := []string{"blockquote", "heading", "heading", "bulletList", "paragraph", "table", "columns", "horizontalRule", "whiteboard", "codeBlock", "paragraph"}
+	want := []string{"callout", "heading", "heading", "bulletList", "paragraph", "table", "columns", "horizontalRule", "whiteboard", "codeBlock", "paragraph"}
 	if !slices.Equal(types, want) {
 		t.Fatalf("blocks %v, want %v", types, want)
 	}
+	// The gateway's shapes (iOS FeishuDocRenderer): a callout with its emoji, a person as a user mention.
 	callout := root.Content[0].Content
-	if callout[0].Type != "paragraph" || callout[0].Content[1].Type != "mention" || callout[0].Content[1].Attrs["label"] != "@Example Person" ||
+	person := callout[0].Content[1]
+	if root.Content[0].Attrs["emoji"] != "x" || callout[0].Type != "paragraph" || person.Type != "mention" ||
+		person.Attrs["kind"] != "user" || person.Attrs["label"] != "Example Person" || person.Attrs["userId"] != "ou_1" ||
 		callout[0].Content[0].Marks[0].Type != "bold" || callout[1].Type != "blockquote" {
 		t.Fatalf("callout: %s", larkDocsJSON(root.Content[0]))
 	}
@@ -81,14 +84,16 @@ func TestLarkDocsTreeConvertsDocxXML(t *testing.T) {
 		t.Fatalf("nested list: %s", larkDocsJSON(list))
 	}
 	p := root.Content[4].Content
-	if p[1].Type != "hardBreak" || p[len(p)-1].Text != "Other doc" {
+	// A reference to another document: a doc mention linking to it on the read document's host.
+	if doc := p[len(p)-1]; p[1].Type != "hardBreak" || doc.Type != "mention" || doc.Attrs["kind"] != "doc" ||
+		doc.Attrs["label"] != "Other doc" || doc.Attrs["href"] != "https://example.feishu.cn/docx/D1" {
 		t.Fatalf("paragraph: %s", larkDocsJSON(root.Content[4]))
 	}
 	table := root.Content[5]
 	if table.Content[0].Content[0].Type != "tableHeader" || table.Content[1].Content[0].Content[0].Content[0].Text != "cell" {
 		t.Fatalf("table: %s", larkDocsJSON(table))
 	}
-	if img := root.Content[6].Content[0].Content[0]; img.Type != "image" || img.Attrs["src"] != nil {
+	if img := root.Content[6].Content[0].Content[0]; img.Type != "image" || img.Attrs["src"] != nil || img.Attrs["alt"] != "x" {
 		t.Fatalf("image (no media route, no src): %s", larkDocsJSON(root.Content[6]))
 	}
 	if code := root.Content[9]; code.Attrs["language"] != "go" || code.Content[0].Text != "fmt.Println(1)" {
@@ -101,12 +106,12 @@ func TestLarkDocsTreeConvertsDocxXML(t *testing.T) {
 }
 
 func TestLarkDocsTreeStopsAtTheReadersLimits(t *testing.T) {
-	_, root, partial, err := larkDocsTree(strings.Repeat("<p>x</p>", larkDocsMaxNodes))
+	_, root, partial, err := larkDocsTree(strings.Repeat("<p>x</p>", larkDocsMaxNodes), "")
 	if err != nil || !partial || len(root.Content) >= larkDocsMaxNodes {
 		t.Fatalf("partial %v, %d blocks, err %v", partial, len(root.Content), err)
 	}
 	deep := strings.Repeat("<blockquote>", 100) + "<p>bottom</p>" + strings.Repeat("</blockquote>", 100)
-	_, root, _, err = larkDocsTree(deep)
+	_, root, _, err = larkDocsTree(deep, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -291,5 +296,21 @@ func TestLarkDocsFeatureFollowsLarkCLI(t *testing.T) {
 	}
 	if raw, _ := os.ReadFile(calls); strings.TrimSpace(string(raw)) != "--version" {
 		t.Fatalf("the probe ran %q", raw)
+	}
+}
+
+func TestLarkDocsTreeKeepsAnUnlinkableReferenceAsText(t *testing.T) {
+	// No host to link on, or a kind of file it has no path for: the title as text.
+	for _, tc := range []struct{ xml, origin string }{
+		{`<p><cite doc-id="D1" file-type="docx" title="Other doc" type="doc"></cite></p>`, ""},
+		{`<p><cite doc-id="D1" file-type="unknown" title="Other doc" type="doc"></cite></p>`, "https://example.feishu.cn"},
+	} {
+		_, root, _, err := larkDocsTree(tc.xml, tc.origin)
+		if n := root.Content[0].Content[0]; err != nil || n.Type != "text" || n.Text != "Other doc" {
+			t.Fatalf("%s: %s %v", tc.xml, larkDocsJSON(root), err)
+		}
+	}
+	if got := larkDocsOrigin("https://example.feishu.cn/wiki/W1?from=x"); got != "https://example.feishu.cn" {
+		t.Fatalf("origin %q", got)
 	}
 }

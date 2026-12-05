@@ -244,7 +244,7 @@ func larkDocsAnswer(out []byte, link, kind, token string) (map[string]any, error
 	if (res.OK != nil && !*res.OK) || res.Data.Document == nil {
 		return nil, errors.New("docs +fetch returned no document")
 	}
-	title, root, partial, err := larkDocsTree(res.Data.Document.Content)
+	title, root, partial, err := larkDocsTree(res.Data.Document.Content, larkDocsOrigin(link))
 	if err != nil {
 		return nil, err
 	}
@@ -325,12 +325,12 @@ func larkDocsParse(content string) (*larkDocsElement, error) {
 }
 
 // larkDocsTree is the document's title and its tree; partial when it was cut to the readers' limits.
-func larkDocsTree(content string) (title string, root *larkDocsNode, partial bool, err error) {
+func larkDocsTree(content, origin string) (title string, root *larkDocsNode, partial bool, err error) {
 	parsed, err := larkDocsParse(content)
 	if err != nil {
 		return "", nil, false, err
 	}
-	c := &larkDocsConv{}
+	c := &larkDocsConv{origin: origin}
 	var body []any
 	for _, ch := range parsed.children {
 		if e, ok := ch.(*larkDocsElement); ok && e.name == "title" {
@@ -351,7 +351,22 @@ func larkDocsTree(content string) (title string, root *larkDocsNode, partial boo
 type larkDocsConv struct {
 	nodes int
 	cut   bool
+	// origin is the read document's scheme and host, which a reference to another document links on.
+	origin string
 }
+
+// larkDocsOrigin is link's scheme and host ("" when it has none).
+func larkDocsOrigin(link string) string {
+	u, err := url.Parse(link)
+	if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") {
+		return ""
+	}
+	return u.Scheme + "://" + u.Host
+}
+
+// larkDocsPaths is the link path of each kind of document a reference names (its `file-type`).
+var larkDocsPaths = map[string]string{"docx": "docx", "doc": "docs", "wiki": "wiki", "sheet": "sheets", "bitable": "base",
+	"mindnote": "mindnotes", "slides": "slides"}
 
 // room counts one more node, false (and the tree partial) past the limit.
 func (c *larkDocsConv) room() bool {
@@ -461,8 +476,18 @@ func (c *larkDocsConv) block(e *larkDocsElement, depth int) []*larkDocsNode {
 		return []*larkDocsNode{list}
 	case "li":
 		return container("listItem", nil)
-	case "blockquote", "callout", "quote":
+	case "blockquote", "quote":
 		return container("blockquote", nil)
+	case "callout":
+		// The gateway's callout (iOS FeishuDocRenderer): its emoji, and its colors where lark-cli gives them.
+		attrs := map[string]any{}
+		for key, name := range map[string]string{"emoji": "emoji", "backgroundColor": "background-color",
+			"borderColor": "border-color", "color": "text-color"} {
+			if v := e.attr(name); v != "" {
+				attrs[key] = v
+			}
+		}
+		return container("callout", attrs)
 	case "grid":
 		return container("columns", nil)
 	case "column":
@@ -499,7 +524,7 @@ func (c *larkDocsConv) block(e *larkDocsElement, depth int) []*larkDocsNode {
 		if !c.room() {
 			return nil
 		}
-		return []*larkDocsNode{{Type: "image", Attrs: map[string]any{"caption": e.attr("caption")}}}
+		return []*larkDocsNode{{Type: "image", Attrs: map[string]any{"caption": e.attr("caption"), "alt": e.attr("alt")}}}
 	case "colgroup", "col", "title":
 		return nil
 	case "div", "section", "fragment", "excerpt", "body":
@@ -599,20 +624,30 @@ func (c *larkDocsConv) inline(children []any, marks []larkDocsMark, depth int) [
 	return out
 }
 
-// cite is a mention of a person (its label) or a reference to another document (its title).
+// cite is a mention of a person or a reference to another document, as the gateway's `mention` (iOS FeishuDocsInline):
+// kind "user" with userId and the name, kind "doc" with the title and its link.
 func (c *larkDocsConv) cite(e *larkDocsElement, marks []larkDocsMark) []*larkDocsNode {
 	if !c.room() {
 		return nil
 	}
 	if name := e.attr("user-name"); e.attr("type") == "user" && name != "" {
-		return []*larkDocsNode{{Type: "mention", Attrs: map[string]any{"label": "@" + name}}}
+		attrs := map[string]any{"kind": "user", "label": name}
+		if id := e.attr("user-id"); id != "" {
+			attrs["userId"] = id
+		}
+		return []*larkDocsNode{{Type: "mention", Attrs: attrs, Marks: marks}}
 	}
 	text := firstNonEmpty(e.attr("title"), strings.TrimSpace(larkDocsText(e)))
 	if text == "" {
 		c.nodes--
 		return nil
 	}
-	return []*larkDocsNode{{Type: "text", Text: text, Marks: marks}}
+	path, id := larkDocsPaths[e.attr("file-type")], e.attr("doc-id")
+	if e.attr("type") != "doc" || path == "" || id == "" || c.origin == "" {
+		return []*larkDocsNode{{Type: "text", Text: text, Marks: marks}}
+	}
+	attrs := map[string]any{"kind": "doc", "label": text, "href": c.origin + "/" + path + "/" + url.PathEscape(id)}
+	return []*larkDocsNode{{Type: "mention", Attrs: attrs, Marks: marks}}
 }
 
 // larkDocsText is all the text below e.
