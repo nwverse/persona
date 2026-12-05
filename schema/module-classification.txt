@@ -157,6 +157,7 @@ go server/internal/assistant/repository core
 go server/internal/assistant/repositorystore core
 go server/internal/assistant/routinecheck core
 go server/internal/assistant/saved core
+go server/internal/assistant/schedulebackoff core
 go server/internal/assistant/screencard core
 go server/internal/assistant/segmentrotate core
 go server/internal/assistant/settingcard core
@@ -356,6 +357,7 @@ go server/internal/sessionhost/handover core
 go server/internal/sessionlist core
 go server/internal/sessionorigin core
 go server/internal/sessionsearch core
+go server/internal/settingscatalog core
 go server/internal/shareproof core
 go server/internal/shareproxy core
 go server/internal/shellcmd core
@@ -456,12 +458,15 @@ apple apple/Persona/Views/Mail mail
 apple apple/Packages/BeautifulUI appearance-styles
 apple apple/Packages/PersonaCore core
 apple apple/Packages/PersonaInputKit core
+apple apple/Packages/PersonaIntegrations core
 apple apple/Packages/PersonaKit core
 apple apple/Packages/PersonaModuleAPI core
 apple apple/Packages/PersonaScreenCore screen-share
 apple apple/Packages/PersonaScreenKit screen-share
 apple apple/Packages/PersonaSSH core
 apple apple/Packages/PersonaWire core
+apple apple/Packages/TasksKernel core
+apple apple/Packages/TasksKernel/Sources/PersonalTodos personal-todos
 
 # --- Android (android/settings.gradle.kts) ----------------------------------------------------------------------
 gradle :app core
@@ -552,6 +557,7 @@ web web/src/views/session core
 web web/src/views/session/files core
 web web/src/views/session/terminal core
 web web/src/views/settings core
+web web/src/views/settings-v2 core
 web web/src/views/settings/configuration core
 web web/src/views/settings/integrations core
 web web/src/views/settings/integrations/compat core
