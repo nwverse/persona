@@ -799,13 +799,13 @@ struct PersonalTodoDetailView: View {
                             }
                         }
 
-                        Button {
-                            showHandoffSheet = true
-                        } label: {
-                            Label(String(localized: "Send to Main Chat [Tasks Kernel]"), systemImage: Theme.Icon.handoff)
-                        }
-
                         if item.scheduleOnly != true {
+                            Button {
+                                showHandoffSheet = true
+                            } label: {
+                                Label(String(localized: "Send to Main Chat [Tasks Kernel]"), systemImage: Theme.Icon.handoff)
+                            }
+
                             Divider()
 
                             Button(role: .destructive) {

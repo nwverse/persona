@@ -80,6 +80,10 @@ packages:
   # module list (Persona/App/Modules.swift). Nothing in Shared/ imports it, so the watch, widgets and extensions never link it.
   PersonaModuleAPI:
     path: Packages/PersonaModuleAPI
+  # Bidirectional sidebar navigation sync and Cron schedule validation (#23392, #18026): the iOS app and its tests only.
+  # Vision compiles the same sources and skips it with `#if os(iOS) && canImport(PersonaNavigationSchedules)`.
+  PersonaNavigationSchedules:
+    path: Packages/PersonaNavigationSchedules
   # Headless Core Tasks and Personal To-dos data/store layer (#23388, Refs #19908): the iOS app and its tests only.
   # Nothing in Shared/ imports it, so watch, widgets, Vision and extensions never link it.
   TasksKernel:
@@ -139,6 +143,7 @@ targets:
       - package: PersonaScreenKit
       - package: PersonaInputKit
       - package: PersonaModuleAPI
+      - package: PersonaNavigationSchedules
       - package: TasksKernel
         product: TasksKernel
       - package: TasksKernel
@@ -736,6 +741,7 @@ targets:
     dependencies:
       - package: PersonaWire
       - package: PersonaModuleAPI
+      - package: PersonaNavigationSchedules
       - package: TasksKernel
         product: TasksKernel
       - package: TasksKernel
