@@ -1219,14 +1219,18 @@ where something needs you.
 - **No counts**: History has no badge, the sidebar has no Notifications row, and its filters carry no numbers. The Inbox badge keeps
   counting unread Needs-you items only. A count of what needs you is the hub's to give (`docs/protocol/counts.md`); the iPhone's
   former Notifications badge and the main conversation's "Notifications N" capsule counted the list on the device, often 99+.
-- **Rows (iPhone, #23228)**: one compact two-line row per record in one grouped list: a tile whose color says the kind and outcome (a
-  success green, a failure red, a reminder blue, a held push gray), the title over the outcome word and the summary, and the time by the
-  one time rule (`docs/design/DESIGN_SYSTEM.md` "5.8 Times"). Tapping a row opens its conversation; its long-press shows the whole record
-  and the exact time and holds Open Chat and Mark Handled / Reopen. A scheduled task's successes in a row fold into one line ("Done 2
-  times") that opens in place. VoiceOver reads the title, the line under it and the exact time.
-- **Filters**: the web has Unhandled · Handled · All, All first, and the kind chips; a held push cannot be marked handled, so it is in
-  All only. iPhone has none (#23228): History is a record and shows no handled state, and what needs you is in Needs you. Marking a
-  record handled or reopening it stays (iPhone: the row's long-press).
+- **Rows (iPhone, #23228; the History redesign the owner approved on 2026-12-06, shared with the web's #23235)**: the records under a
+  heading for each day ("Today", then the date), one compact two-line row each (about 60 pt): a soft tile, its mark in the color of the
+  kind and outcome on a light ground of it (a success green, a failure red, a reminder blue, anything else gray), the title over the
+  outcome word (in that color) and the summary, and, on today's rows only, how long ago by the one time rule
+  (`docs/design/DESIGN_SYSTEM.md` "5.8 Times"); an earlier day's rows say no time, its heading does. Tapping a row opens its details in
+  a sheet: the exact time, where it came from, its whole text and a button to its conversation (to-do, link). Its long-press shows the
+  exact time and opens the same place. A scheduled task's successes in a row on one day fold into one line ("All 2 runs done") that
+  opens in place. VoiceOver reads the title, the line under it and the exact time.
+- **No handled state**: History is a record, so it shows no handled / unhandled state and has no filter by it; what needs you is in
+  Needs you. The web still has Unhandled · Handled · All and the kind chips until its redesign (#23235) lands; a held push cannot be
+  marked handled, so it is in All only. The iPhone no longer marks a record handled or reopens it (#23228, removed with the redesign);
+  the hub's state and its `POST …/ack` are unchanged.
 - **Ways in**: the switch; web `/inbox?view=history` (`&focus=<id>` lands on a record), `/notifications` and `/notifications/<id>`, the
   Overview's and Scheduled Tasks' "Notification history" links, and ⌘K "Notifications", in the app's language (**Inbox › History**); iPhone a link
   to any of those addresses (`HubPage.inboxHistory`, not yet in `spec/fixtures/deep-links`: Android follows in its own issue). A push
