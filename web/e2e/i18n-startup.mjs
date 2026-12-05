@@ -38,7 +38,8 @@ for (const file of readdirSync(locales).filter((n) => n.endsWith(".json") && !n.
 
 // The startup catalogs are the ones index.html preloads; any other client catalog is a rest one.
 const html = await (await fetch(base)).text();
-const startup = new Set(Object.values(JSON.parse(/"catalogs":(\{[^}]*\})/.exec(html)?.[1] ?? "{}")));
+// the preload script is minified, so its object keys may be bare (catalogs:{en:"…"}): take the files it names
+const startup = new Set([...(/"?catalogs"?:(\{[^}]*\})/.exec(html)?.[1] ?? "").matchAll(/"([^"]+\.js)"/g)].map((m) => m[1]));
 if (!startup.size) {
   console.error("no startup catalogs in index.html: is this the built page (vite preview), not the dev server?");
   process.exit(2);
