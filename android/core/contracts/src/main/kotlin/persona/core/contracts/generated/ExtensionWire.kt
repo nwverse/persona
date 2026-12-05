@@ -544,6 +544,7 @@ data class ExtensionContributes(
     @SerialName("memory_sources") val memorySources: List<ExtensionMemorySourceItem>? = null,
     @SerialName("disk_offload") val diskOffload: List<ExtensionDiskOffloadItem>? = null,
     @SerialName("web_shells") val webShells: List<ExtensionWebShellItem>? = null,
+    @SerialName("web_surfaces") val webSurfaces: List<ExtensionWebSurfaceItem>? = null,
     @SerialName("cloud_hosts") val cloudHosts: List<ExtensionCloudHostItem>? = null,
     @SerialName("code_intelligence") val codeIntelligence: List<ExtensionCodeIntelligenceItem>? = null,
     val messaging: List<ExtensionMessagingItem>? = null,
@@ -594,6 +595,7 @@ private data class ExtensionContributesKnown(
     @SerialName("memory_sources") val memorySources: List<ExtensionMemorySourceItem>? = null,
     @SerialName("disk_offload") val diskOffload: List<ExtensionDiskOffloadItem>? = null,
     @SerialName("web_shells") val webShells: List<ExtensionWebShellItem>? = null,
+    @SerialName("web_surfaces") val webSurfaces: List<ExtensionWebSurfaceItem>? = null,
     @SerialName("cloud_hosts") val cloudHosts: List<ExtensionCloudHostItem>? = null,
     @SerialName("code_intelligence") val codeIntelligence: List<ExtensionCodeIntelligenceItem>? = null,
     val messaging: List<ExtensionMessagingItem>? = null,
@@ -601,7 +603,7 @@ private data class ExtensionContributesKnown(
 
 object ExtensionContributesSerializer : KSerializer<ExtensionContributes> {
     private val known = ExtensionContributesKnown.serializer()
-    private val keys = setOf<String>("connectors", "voice", "transcription", "speech", "computer", "browser", "iphone", "quota", "usage", "providers", "model_channels", "api", "assistant", "mcp_servers", "mcp_tools", "prompt_sections", "ui", "track_kinds", "agent_sources", "channel", "events", "shortcuts", "skills", "prompts", "themes", "looks", "triage_templates", "agent_filters", "tunnels", "routine_facts", "schedules", "notification_categories", "inbox_scopes", "error_reports", "auth_relay", "secret_providers", "repository_providers", "text_lookup", "memory_sources", "disk_offload", "web_shells", "cloud_hosts", "code_intelligence", "messaging")
+    private val keys = setOf<String>("connectors", "voice", "transcription", "speech", "computer", "browser", "iphone", "quota", "usage", "providers", "model_channels", "api", "assistant", "mcp_servers", "mcp_tools", "prompt_sections", "ui", "track_kinds", "agent_sources", "channel", "events", "shortcuts", "skills", "prompts", "themes", "looks", "triage_templates", "agent_filters", "tunnels", "routine_facts", "schedules", "notification_categories", "inbox_scopes", "error_reports", "auth_relay", "secret_providers", "repository_providers", "text_lookup", "memory_sources", "disk_offload", "web_shells", "web_surfaces", "cloud_hosts", "code_intelligence", "messaging")
     override val descriptor: SerialDescriptor = known.descriptor
 
     override fun deserialize(decoder: Decoder): ExtensionContributes {
@@ -651,6 +653,7 @@ object ExtensionContributesSerializer : KSerializer<ExtensionContributes> {
             memorySources = fields.memorySources,
             diskOffload = fields.diskOffload,
             webShells = fields.webShells,
+            webSurfaces = fields.webSurfaces,
             cloudHosts = fields.cloudHosts,
             codeIntelligence = fields.codeIntelligence,
             messaging = fields.messaging,
@@ -702,6 +705,7 @@ object ExtensionContributesSerializer : KSerializer<ExtensionContributes> {
             memorySources = value.memorySources,
             diskOffload = value.diskOffload,
             webShells = value.webShells,
+            webSurfaces = value.webSurfaces,
             cloudHosts = value.cloudHosts,
             codeIntelligence = value.codeIntelligence,
             messaging = value.messaging,
@@ -771,6 +775,29 @@ data class ExtensionWebShellItem(
     val description: String? = null,
     /**
      * Directory inside the package containing index.html and static assets.
+     */
+    val dir: String = "",
+)
+
+/**
+ * Identifies one web_surfaces contribution within its extension. It encodes as the bare string.
+ */
+@Serializable
+@JvmInline
+value class ExtensionWebSurfaceID(val raw: String) {
+    override fun toString(): String = raw
+}
+
+/**
+ * A read-only Web surface for the credential-free HTML runtime. Settings v2 must be enabled on the owning manager.
+ */
+@Serializable
+data class ExtensionWebSurfaceItem(
+    val id: ExtensionWebSurfaceID = ExtensionWebSurfaceID(""),
+    val name: String = "",
+    val description: String? = null,
+    /**
+     * A package-relative directory of local files, including index.html.
      */
     val dir: String = "",
 )

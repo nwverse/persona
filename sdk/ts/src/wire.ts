@@ -438,6 +438,7 @@ export interface Contributes {
   memory_sources?: MemorySourceItem[];
   disk_offload?: DiskOffloadItem[];
   web_shells?: WebShellItem[];
+  web_surfaces?: WebSurfaceItem[];
   cloud_hosts?: CloudHostItem[];
   code_intelligence?: CodeIntelligenceItem[];
   messaging?: MessagingItem[];
@@ -494,6 +495,26 @@ export interface WebShellItem {
   /** Short summary of the layout or workflow this shell provides. */
   description?: string;
   /** Directory inside the package containing index.html and static assets. */
+  dir: string;
+}
+
+/**
+ * Identifies one web_surfaces contribution within its extension.
+ */
+export type WebSurfaceID = string & { readonly __brand: "WebSurfaceID" };
+/** A WebSurfaceID from its raw string. */
+export function webSurfaceID(raw: string): WebSurfaceID {
+  return raw as WebSurfaceID;
+}
+
+/**
+ * A read-only Web surface for the credential-free HTML runtime. Settings v2 must be enabled on the owning manager.
+ */
+export interface WebSurfaceItem {
+  id: WebSurfaceID;
+  name: string;
+  description?: string;
+  /** A package-relative directory of local files, including index.html. */
   dir: string;
 }
 

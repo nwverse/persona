@@ -451,6 +451,7 @@
         "memory_sources": {"type": "array", "minItems": 1, "maxItems": 1, "items": {"$ref": "#/$defs/MemorySourceItem"}},
         "disk_offload": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/DiskOffloadItem"}},
         "web_shells": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/WebShellItem"}},
+        "web_surfaces": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/WebSurfaceItem"}},
         "cloud_hosts": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/CloudHostItem"}},
         "code_intelligence": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/CodeIntelligenceItem"}},
         "messaging": {"type": "array", "minItems": 1, "items": {"$ref": "messaging.schema.json#/$defs/MessagingItem"}}
@@ -514,6 +515,28 @@
         "name": {"type": "string", "minLength": 1, "maxLength": 40, "description": "Display name shown in Settings › Appearance."},
         "description": {"type": "string", "maxLength": 200, "description": "Short summary of the layout or workflow this shell provides."},
         "dir": {"type": "string", "description": "Directory inside the package containing index.html and static assets."}
+      },
+      "required": ["id", "name", "dir"]
+    },
+    "WebSurfaceID": {
+      "type": "string",
+      "x-id": "WebSurfaceID",
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+      "description": "Identifies one web_surfaces contribution within its extension."
+    },
+    "WebSurfaceItem": {
+      "description": "A read-only Web surface for the credential-free HTML runtime. Settings v2 must be enabled on the owning manager.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "id": {"$ref": "#/$defs/WebSurfaceID"},
+        "name": {"type": "string", "minLength": 1, "maxLength": 40},
+        "description": {"type": "string", "maxLength": 200},
+        "dir": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]*(/[A-Za-z0-9_-][A-Za-z0-9_.-]*)*$",
+          "description": "A package-relative directory of local files, including index.html."
+        }
       },
       "required": ["id", "name", "dir"]
     },

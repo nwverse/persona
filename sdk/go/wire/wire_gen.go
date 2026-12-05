@@ -377,6 +377,7 @@ type Contributes struct {
 	MemorySources          []MemorySourceItem         `json:"memory_sources,omitempty"`
 	DiskOffload            []DiskOffloadItem          `json:"disk_offload,omitempty"`
 	WebShells              []WebShellItem             `json:"web_shells,omitempty"`
+	WebSurfaces            []WebSurfaceItem           `json:"web_surfaces,omitempty"`
 	CloudHosts             []CloudHostItem            `json:"cloud_hosts,omitempty"`
 	CodeIntelligence       []CodeIntelligenceItem     `json:"code_intelligence,omitempty"`
 	Messaging              []MessagingItem            `json:"messaging,omitempty"`
@@ -390,7 +391,7 @@ func (v *Contributes) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	declared := map[string]json.RawMessage{}
-	for _, key := range []string{"connectors", "voice", "transcription", "speech", "computer", "browser", "iphone", "quota", "usage", "providers", "model_channels", "api", "assistant", "mcp_servers", "mcp_tools", "prompt_sections", "ui", "track_kinds", "agent_sources", "channel", "events", "shortcuts", "skills", "prompts", "themes", "looks", "triage_templates", "agent_filters", "tunnels", "routine_facts", "schedules", "notification_categories", "inbox_scopes", "error_reports", "auth_relay", "secret_providers", "repository_providers", "text_lookup", "memory_sources", "disk_offload", "web_shells", "cloud_hosts", "code_intelligence", "messaging"} {
+	for _, key := range []string{"connectors", "voice", "transcription", "speech", "computer", "browser", "iphone", "quota", "usage", "providers", "model_channels", "api", "assistant", "mcp_servers", "mcp_tools", "prompt_sections", "ui", "track_kinds", "agent_sources", "channel", "events", "shortcuts", "skills", "prompts", "themes", "looks", "triage_templates", "agent_filters", "tunnels", "routine_facts", "schedules", "notification_categories", "inbox_scopes", "error_reports", "auth_relay", "secret_providers", "repository_providers", "text_lookup", "memory_sources", "disk_offload", "web_shells", "web_surfaces", "cloud_hosts", "code_intelligence", "messaging"} {
 		if value, ok := extra[key]; ok {
 			declared[key] = value
 			delete(extra, key)
@@ -422,7 +423,7 @@ func (v Contributes) MarshalJSON() ([]byte, error) {
 	}
 	for key, value := range v.AdditionalProperties {
 		switch key {
-		case "connectors", "voice", "transcription", "speech", "computer", "browser", "iphone", "quota", "usage", "providers", "model_channels", "api", "assistant", "mcp_servers", "mcp_tools", "prompt_sections", "ui", "track_kinds", "agent_sources", "channel", "events", "shortcuts", "skills", "prompts", "themes", "looks", "triage_templates", "agent_filters", "tunnels", "routine_facts", "schedules", "notification_categories", "inbox_scopes", "error_reports", "auth_relay", "secret_providers", "repository_providers", "text_lookup", "memory_sources", "disk_offload", "web_shells", "cloud_hosts", "code_intelligence", "messaging":
+		case "connectors", "voice", "transcription", "speech", "computer", "browser", "iphone", "quota", "usage", "providers", "model_channels", "api", "assistant", "mcp_servers", "mcp_tools", "prompt_sections", "ui", "track_kinds", "agent_sources", "channel", "events", "shortcuts", "skills", "prompts", "themes", "looks", "triage_templates", "agent_filters", "tunnels", "routine_facts", "schedules", "notification_categories", "inbox_scopes", "error_reports", "auth_relay", "secret_providers", "repository_providers", "text_lookup", "memory_sources", "disk_offload", "web_shells", "web_surfaces", "cloud_hosts", "code_intelligence", "messaging":
 			continue
 		}
 		fields[key] = value
@@ -468,6 +469,22 @@ type WebShellItem struct {
 	// Short summary of the layout or workflow this shell provides.
 	Description string `json:"description,omitempty"`
 	// Directory inside the package containing index.html and static assets.
+	Dir string `json:"dir"`
+}
+
+// WebSurfaceID: identifies one web_surfaces contribution within its extension.
+type WebSurfaceID string
+
+// String returns the ID as it is on the wire.
+func (v WebSurfaceID) String() string { return string(v) }
+
+// WebSurfaceItem: A read-only Web surface for the credential-free HTML runtime. Settings v2 must be enabled on the
+// owning manager.
+type WebSurfaceItem struct {
+	ID          WebSurfaceID `json:"id"`
+	Name        string       `json:"name"`
+	Description string       `json:"description,omitempty"`
+	// A package-relative directory of local files, including index.html.
 	Dir string `json:"dir"`
 }
 
@@ -10945,6 +10962,7 @@ var newDef = map[string]func() any{
 	"Contributes":                    func() any { return new(Contributes) },
 	"SkillItem":                      func() any { return new(SkillItem) },
 	"WebShellItem":                   func() any { return new(WebShellItem) },
+	"WebSurfaceItem":                 func() any { return new(WebSurfaceItem) },
 	"PromptItem":                     func() any { return new(PromptItem) },
 	"ThemeColors":                    func() any { return new(ThemeColors) },
 	"ThemeItem":                      func() any { return new(ThemeItem) },
