@@ -1,6 +1,6 @@
 ---
 name: persona-views
-description: Use before constructing persona-view cards, live views, named detail pages, forms, dashboards, or free-form HTML views.
+description: Use before constructing persona-view cards, live views, named detail pages, forms, dashboards, or free-form HTML views, and proactively when explaining mechanisms, algorithms, architectures, memory or spatial layouts, formulas, interactive parameter calculators, trade-offs, comparisons, choices, or progress (unless visual_answers_density is text_only).
 ---
 
 # Building Persona views

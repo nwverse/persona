@@ -42,3 +42,43 @@ func TestPersonaViewSkillExamplesAreValid(t *testing.T) {
 		}
 	}
 }
+
+func TestPersonaViewSkillFrontmatterProactiveTriggers(t *testing.T) {
+	raw, err := fs.ReadFile(builtin, "persona-views/SKILL.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	parts := strings.SplitN(string(raw), "---\n", 3)
+	if len(parts) < 3 {
+		t.Fatalf("missing YAML frontmatter in persona-views/SKILL.md")
+	}
+	frontmatter := parts[1]
+	var desc string
+	for _, line := range strings.Split(frontmatter, "\n") {
+		if strings.HasPrefix(line, "description:") {
+			desc = strings.TrimSpace(strings.TrimPrefix(line, "description:"))
+			break
+		}
+	}
+	if desc == "" {
+		t.Fatalf("frontmatter missing description: %q", frontmatter)
+	}
+	for _, want := range []string{
+		"Use before constructing persona-view",
+		"proactively",
+		"mechanisms",
+		"algorithms",
+		"memory",
+		"formulas",
+		"interactive parameter calculators",
+		"comparisons",
+		"choices",
+		"forms",
+		"dashboards",
+		"text_only",
+	} {
+		if !strings.Contains(desc, want) {
+			t.Errorf("persona-views frontmatter description missing %q: %q", want, desc)
+		}
+	}
+}
