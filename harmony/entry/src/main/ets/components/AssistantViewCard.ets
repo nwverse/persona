@@ -26,6 +26,7 @@ export struct AssistantViewCard {
   @Local mounted: boolean = false;
   @Local visible: boolean = false;
   @Local hostVisit: number = 0;
+  @Local compactExpanded: boolean = false;
   @Local private env: NativeEnvironment = nativeEnvironment;
 
   aboutToAppear(): void { this.hostVisit++; this.mounted = true; this.bindPresentation(); }
@@ -68,7 +69,7 @@ export struct AssistantViewCard {
     if (this.mounted) this.bindPresentation();
   }
 
-  @Monitor('feed.views', 'feed.viewActions', 'feed.viewBlocks') feedChanged(): void {
+  @Monitor('feed.views', 'feed.viewActions', 'feed.viewBlocks', 'feed.surfaceRevision') feedChanged(): void {
     if (this.mounted) this.bindPresentation();
   }
 
@@ -134,6 +135,32 @@ export struct AssistantViewCard {
     return false;
   }
 
+  private hasComplexVisual(view: Record<string, Object>): boolean {
+    for (const section of Wire.rows(view, 'sections')) {
+      for (const item of Wire.rows(section, 'items')) {
+        const t = Wire.text(item, 'type');
+        if (t === 'html' || t === 'diagram' || t === 'matrix_grid' || t === 'cell_strip' || t === 'formula' || t === 'chart') {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  private densityCollapsed(): boolean {
+    if (!this.presentation) return false;
+    return this.presentation.visualAnswersDensity === 'compact' && !this.compactExpanded &&
+      this.hasComplexVisual(this.presentation.view);
+  }
+
+  private densityTextOnly(): boolean {
+    return this.presentation?.visualAnswersDensity === 'text_only';
+  }
+
+  private isDenoised(): boolean {
+    return this.presentation?.intelligentUIV1 === true;
+  }
+
   build() {
     Column({ space: Tokens.gap }) {
       if (!this.presentation) {
@@ -185,12 +212,35 @@ export struct AssistantViewCard {
         if (this.presentation.canRetryOriginal) Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('assistant_view_retry_original')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('assistant_view_retry_original', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('assistant_view_retry_original')).bindTips(tr('assistant_view_retry_original'))
           .enabled(this.effectiveActive() && !this.presentation.busy)
           .onClick(() => this.presentation?.retryOriginal().catch(() => {}))
-        if (!this.presentation.valid || !this.presentation.complete) {
+        if (!this.presentation.valid || !this.presentation.complete || this.densityTextOnly()) {
           Text(this.presentation.fallbackText || tr('assistant_feed_view_unavailable'))
             .fontSize(Tokens.typeSize('bodyReading', this.env.isCompactSlab))
             .minFontScale(Tokens.typeMinScale('bodyReading'))
             .maxFontScale(Tokens.typeMaxScale('bodyReading'))
             .width('100%')
+        } else if (this.densityCollapsed()) {
+          Column({ space: Tokens.fine }) {
+            if (this.presentation.fallbackText) {
+              Text(this.presentation.fallbackText)
+                .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('secondary'))
+                .maxFontScale(Tokens.typeMaxScale('secondary'))
+                .fontColor(Colors.secondary)
+                .maxLines(3)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+                .width('100%')
+            }
+            Button(tr('html_card_expand'), { buttonStyle: ButtonStyleMode.TEXTUAL })
+              .fontSize(Tokens.typeSize('buttonSecondary', this.env.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+              .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+              .fontColor(Colors.link)
+              .constraintSize({ minHeight: 36 })
+              .onClick((): void => {
+                this.compactExpanded = true;
+              })
+              .id('assistant.view.density_expand')
+          }.width('100%').alignItems(HorizontalAlign.Start)
         } else {
           ExtensionView({ model: this.presentation, compact: true, active: this.effectiveActive(), showTitle: false,
             onLink: (address: string) => this.onLink(address) })
@@ -203,8 +253,9 @@ export struct AssistantViewCard {
           }
         }
       }
-    }.width('100%').alignItems(HorizontalAlign.Start).padding(Tokens.page)
-      .backgroundColor($r('sys.color.comp_background_tertiary')).borderRadius(Tokens.gap)
+    }.width('100%').alignItems(HorizontalAlign.Start).padding(this.isDenoised() ? Tokens.spaceS : Tokens.page)
+      .backgroundColor(this.isDenoised() ? Colors.surface : $r('sys.color.comp_background_tertiary'))
+      .borderRadius(this.isDenoised() ? Tokens.radiusCard : Tokens.gap)
       .onVisibleAreaChange([0, 1], (visible: boolean, ratio: number) => this.visibleAreaChanged(visible, ratio))
   }
 }
