@@ -201,39 +201,43 @@ class ExtensionNotificationChannelsAndroidTest {
         assertNotNull(manager.getNotificationChannel("ext.old-ext.old-cat"))
     }
 
-    @Test fun connectSyncIsGatedByTheFeatureAndContainsFailures() = runBlocking {
-        val keys = MutableStateFlow<ExtensionChannelSyncKey?>(null)
+    @Test fun unionCoordinatorIsFeatureGatedContainsFailuresAndReconcilesAllHubs() = runBlocking {
+        val keys = MutableStateFlow<List<ExtensionChannelConnection>>(emptyList())
         var fetches = 0
         val job = launch {
-            collectExtensionChannelSyncs(
-                generations = keys,
+            collectExtensionChannelUnions(
+                connections = keys,
                 fetchCategories = { key ->
                     fetches++
                     when (key.connectionId) {
                         "fail-hub" -> throw IOException("list unavailable")
-                        else -> ExtensionAlertCategories(listOf(
+                        "ok-hub" -> ExtensionAlertCategories(listOf(
                             category(extension = "keep-ext", id = "keep-cat", title = "Keep", extensionName = "Keep"),
                         ))
+                        else -> ExtensionAlertCategories(emptyList())
                     }
                 },
-                applyCategories = { _, categories -> ExtensionNotificationChannels.sync(app, categories) },
+                applyUnion = { union -> ExtensionNotificationChannels.sync(app, union) },
             )
         }
 
-        // A hello without the feature never fetches.
-        keys.value = ExtensionChannelSyncKey("hub", 1, emptySet())
+        // A hello without the feature is listed but never fetched and does not block authority.
+        keys.value = listOf(ExtensionChannelConnection("featureless", 1, emptySet()))
         delay(150)
         assertEquals(0, fetches)
 
-        // A failed list (older hub 404 simulated as an exception) must not throw and must not delete.
+        // A failed first fetch (older hub 404 simulated as an exception) must not throw and must not delete: the
+        // pre-existing lazy channel stays with its temporary name because the set is not globally authoritative.
         ExtensionNotificationChannels.ensure(app, "keep-ext", "keep-cat")
-        keys.value = ExtensionChannelSyncKey("fail-hub", 1, setOf(ExtensionNotificationChannels.FEATURE))
+        keys.value = listOf(ExtensionChannelConnection("fail-hub", 1, setOf(ExtensionNotificationChannels.FEATURE)))
         withTimeout(5_000) { while (fetches < 1) delay(5) }
         delay(150)
-        assertNotNull(manager.getNotificationChannel("ext.keep-ext.keep-cat"))
+        val failedChannel = manager.getNotificationChannel("ext.keep-ext.keep-cat")
+        assertNotNull(failedChannel)
+        assertEquals("keep-ext · keep-cat", failedChannel!!.name.toString())
 
-        // A successful generation reconciles the lazy channel to the server name.
-        keys.value = ExtensionChannelSyncKey("ok-hub", 2, setOf(ExtensionNotificationChannels.FEATURE))
+        // A successful generation on another (or retried) hub reconciles the union and renames the lazy channel.
+        keys.value = listOf(ExtensionChannelConnection("ok-hub", 2, setOf(ExtensionNotificationChannels.FEATURE)))
         withTimeout(5_000) {
             while (manager.getNotificationChannel("ext.keep-ext.keep-cat")?.name?.toString() != "Keep") delay(5)
         }
@@ -242,5 +246,24 @@ class ExtensionNotificationChannelsAndroidTest {
         assertEquals("Keep", kept!!.name.toString())
 
         job.cancel()
+    }
+
+    @Test fun unionSyncKeepsAnotherConnectedHubsChannelsWhenSelectedHubListIsEmpty() {
+        // End-to-end holding of the multi-hub deletion finding through the real NotificationManager applier:
+        // Hub A's successful empty list plus Hub B's categories reconcile as a union; B's channel survives while
+        // A's stale ext channel is deleted.
+        ExtensionNotificationChannels.ensure(app, "hub-a-ext", "old-cat")
+        ExtensionNotificationChannels.ensure(app, "hub-b-ext", "b-cat")
+
+        val union = ExtensionNotificationChannels.unionCategories(listOf(
+            emptyList(),
+            listOf(category(extension = "hub-b-ext", id = "b-cat", title = "B alerts", extensionName = "Hub B")),
+        ))
+        ExtensionNotificationChannels.sync(app, union)
+
+        assertNull(manager.getNotificationChannel("ext.hub-a-ext.old-cat"))
+        val b = manager.getNotificationChannel("ext.hub-b-ext.b-cat")
+        assertNotNull(b)
+        assertEquals("B alerts", b!!.name.toString())
     }
 }

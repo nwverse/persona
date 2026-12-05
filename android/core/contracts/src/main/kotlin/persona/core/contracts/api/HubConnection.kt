@@ -16,14 +16,7 @@ enum class ConnectionState {
 /** Local authenticated socket identity, distinct even when two hellos have equal payloads. */
 data class SocketHello(val generation: Long, val hello: Hello)
 
-/**
- * A [SocketHello] generation of one selected connection, tagged with a stable [connectionId] that identifies the
- * selected hub/group in a multi-hub facade. Socket generations restart at 1 for each connection instance, so the
- * connection id is part of the identity for work that must run once per selected connection generation (#13402).
- */
-data class ConnectionGeneration(val connectionId: String, val socket: SocketHello)
 private val noCurrentHello = MutableStateFlow<SocketHello?>(null).asStateFlow()
-private val noHelloGeneration = MutableStateFlow<ConnectionGeneration?>(null).asStateFlow()
 
 interface HubConnection {
     val state: StateFlow<ConnectionState>
@@ -46,16 +39,6 @@ interface HubConnection {
 
     /** Current identity-checked socket hello; null immediately on loss/reconnect, even during the UI's Online grace. */
     val currentHello: StateFlow<SocketHello?> get() = noCurrentHello
-
-    /**
-     * The selected connection's current identity-checked hello generation together with that connection's stable id.
-     * It is null before the first hello and while a replacement socket is opening — including the reconnect grace in
-     * which [state] keeps publishing [ConnectionState.Online] — and a multi-hub facade emits a new value when the
-     * selected hub/group changes even if both selections are already Online. Callers that must act once per selected
-     * connection generation (the per-extension notification-channel sync, #13402) key on this instead of an Online
-     * edge on [state]. Connections that only expose [currentHello] keep the null default.
-     */
-    val helloGeneration: StateFlow<ConnectionGeneration?> get() = noHelloGeneration
 
     /**
      * Latest canonical counts views relayed before a subscriber attached to [events] (docs/protocol/counts.md),

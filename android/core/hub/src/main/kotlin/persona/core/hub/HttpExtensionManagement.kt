@@ -472,11 +472,16 @@ class HttpExtensionManagement internal constructor(
         if (row.stringField("extension_name") == null || row.stringField("title") == null) return false
         // Priority is a string; P0/P1/P2 and a newer unknown value all decode safely.
         if (row.stringField("priority") == null) return false
-        // Booleans must be real JSON booleans (a string or null fails booleanOrNull).
-        if (row["enabled"]?.let { (it as? JsonPrimitive)?.booleanOrNull } == null) return false
-        if (row["can_disable"]?.let { (it as? JsonPrimitive)?.booleanOrNull } == null) return false
+        // Booleans must be real JSON booleans. kotlinx-serialization 1.12's JsonPrimitive.booleanOrNull parses
+        // the *strings* "true"/"false" too (its content check does not reject isString), so a quoted boolean would
+        // pass here and decode as a Boolean through the lenient codec; reject string primitives explicitly.
+        if ((row["enabled"] as? JsonPrimitive)?.strictBooleanOrNull() == null) return false
+        if ((row["can_disable"] as? JsonPrimitive)?.strictBooleanOrNull() == null) return false
         return true
     }
+
+    /** A real JSON boolean only: unlike [JsonPrimitive.booleanOrNull], the quoted strings `"true"`/`"false"` fail. */
+    private fun JsonPrimitive.strictBooleanOrNull(): Boolean? = if (isString) null else booleanOrNull
 
     /** A required JSON string field: missing, non-string or JSON-null all yield null (never the lenient default). */
     private fun JsonObject.stringField(key: String): String? =

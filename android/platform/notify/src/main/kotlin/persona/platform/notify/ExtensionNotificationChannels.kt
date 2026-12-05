@@ -5,7 +5,7 @@ import android.app.NotificationChannelGroup
 import android.app.NotificationManager
 import android.content.Context
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.collectLatest
 import persona.core.contracts.generated.ExtensionAlertCategory
 import persona.core.contracts.generated.ExtensionAlertCategories
@@ -109,6 +109,23 @@ object ExtensionNotificationChannels {
     }
 
     /**
+     * Merges every connected hub's last-good category lists into the union the device channels must match. Channel
+     * ids are global (`ext.<extension>.<category>`, not hub-namespaced), so two hubs declaring the same
+     * extension/category share one channel; the first snapshot's row wins for the display name and importance.
+     * The id set is what [plan] reconciles deletions against, so a category-empty Hub A cannot drop Hub B's ids.
+     */
+    fun unionCategories(snapshots: Iterable<List<ExtensionAlertCategory>>): List<ExtensionAlertCategory> {
+        val seen = HashSet<String>()
+        val union = ArrayList<ExtensionAlertCategory>()
+        snapshots.forEach { categories ->
+            categories.forEach { category ->
+                if (seen.add(channelId(category.extension.raw, category.id.raw))) union.add(category)
+            }
+        }
+        return union
+    }
+
+    /**
      * Applies a successful category list to the system NotificationManager: ensure groups, create/rename channels,
      * then delete channels the list no longer names. Callers pass only a non-null answer; [sync] itself also treats
      * null as a no-op so the deletion safety rule lives in one place.
@@ -153,59 +170,171 @@ object ExtensionNotificationChannels {
 }
 
 /**
- * One selected-connection hello generation that should drive the channel reconciliation (#13402).
+ * One live hub group's identity and hello state for channel reconciliation (#13402, multiple hubs).
  *
- * @param connectionId stable identity of the selected connection (the selected hub/group in a multi-hub facade);
- *  changes when the owner switches between already-online hubs.
- * @param socketGeneration the identity-checked socket generation ([persona.core.contracts.api.SocketHello.generation])
- *  within that connection; a replacement socket after a drop increments it even while the public connection state
- *  stays Online through the reconnect grace.
- * @param features the feature set of that generation's hello, captured so a generation is gated on its own hello.
+ * The app emits one key per open group, not only the selected one: `ConnectionRuntime.events` merges every
+ * group's alerts and `Notifier` posts them on that hub's `ext.*` channels, so reconciling only the selected
+ * hub would let a category-empty selected Hub A delete Hub B's channels while B stays connected and alerts.
+ *
+ * @param connectionId stable group id (`GroupRuntime.id`).
+ * @param socketGeneration the identity-checked socket generation (`SocketHello.generation`); `0` before a hello.
+ * @param features that generation's hello feature set; empty while the socket has no hello.
+ * @param helloKnown false before the first hello and while a replacement socket opens. Such a connection is
+ *  still live and blocks a globally authoritative reconciliation until its hello arrives.
  */
-internal data class ExtensionChannelSyncKey(
+data class ExtensionChannelConnection(
     val connectionId: String,
     val socketGeneration: Long,
     val features: Set<String>,
-)
+    val helloKnown: Boolean = true,
+) {
+    /** The hub advertises the category list route and hub-side category enforcement. */
+    val supportsCategories: Boolean
+        get() = helloKnown && ExtensionNotificationChannels.FEATURE in features
+}
 
 /**
- * Drives the per-extension channel reconciliation once per distinct selected-connection hello generation.
- *
- * The trigger is the identity-checked generation, not an edge on `ConnectionState.Online`: `OkHttpHubConnection`
- * keeps its public state Online during the 8/30-second reconnect grace and republishes Online to a StateFlow that
- * already holds Online (no edge), and switching between two already-online selected hubs likewise leaves the state
- * unchanged. Each non-null key whose hello advertises [ExtensionNotificationChannels.FEATURE] fetches the category
- * list and applies it through [applyCategories] (production: [ExtensionNotificationChannels.sync]).
- *
- * A response is fenced against the latest generation: if a newer key superseded this one while the list was in
- * flight, the stale answer is discarded before applying, so an old list can never reconcile (and delete channels
- * against) the new selected generation. A null answer (older hub, 404 or failure) skips the sync, so no channel is
- * deleted without a successful list. Fetch/apply failures are contained because the resident service's other
- * collectors must keep running; cancellation is rethrown.
+ * Production seam for the multi-hub channel reconciliation. The notify module cannot see the app's
+ * `ConnectionRuntime`, so the Hilt binding lives in the app's DI module (`MachineManagementModule`):
+ * [connections] is the full live group-key set and [fetchCategories] reads one group's list on that group's
+ * own HTTP connection.
  */
-internal suspend fun collectExtensionChannelSyncs(
-    generations: StateFlow<ExtensionChannelSyncKey?>,
-    fetchCategories: suspend (ExtensionChannelSyncKey) -> ExtensionAlertCategories?,
-    applyCategories: suspend (ExtensionChannelSyncKey, List<ExtensionAlertCategory>) -> Unit,
-) {
-    generations.collectLatest { key ->
-        if (key == null || ExtensionNotificationChannels.FEATURE !in key.features) return@collectLatest
-        val answer = try {
-            fetchCategories(key)
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (_: Exception) {
-            null
+interface ExtensionChannelSyncSource {
+    /** Full current set of live group keys; emits on group add/remove and on any group's hello generation change. */
+    val connections: Flow<List<ExtensionChannelConnection>>
+
+    /** The category list of one group's own hub; null on 404, transport failure or a malformed body. */
+    suspend fun fetchCategories(key: ExtensionChannelConnection): ExtensionAlertCategories?
+}
+
+/**
+ * Per-connection last-good snapshots and the global authority gate for union reconciliation. The collector is
+ * the only caller and drives the tracker from one coroutine; the state machine is extracted so the deletion
+ * safety rules are unit-tested without Android or coroutines.
+ *
+ * Safety rules (the multi-hub blocking finding on #23066):
+ *  - Every live feature-advertising connection must settle its CURRENT hello generation before a union is
+ *    applied: a successful fetch for that generation, or a failed fetch after which a retained earlier snapshot
+ *    exists. A fetch still in flight (or never attempted for the current key) keeps the set non-authoritative.
+ *  - A failed/null fetch keeps the connection's previous successful list in the union; it never clears it.
+ *  - A connection that has never succeeded blocks the first reconciliation, so a fast empty answer from Hub A
+ *    cannot delete Hub B's channels before Hub B's list is known.
+ *  - A group removed from the live key set leaves the union; its channels become deletable once the remaining
+ *    live set is authoritative. A momentary hello-less reconnect keeps the group in the key set as
+ *    [ExtensionChannelConnection.helloKnown] `false`, so it cannot silently drop its snapshot.
+ */
+internal class ExtensionChannelUnionTracker {
+    private class Connection(
+        var key: ExtensionChannelConnection,
+        var lastGood: List<ExtensionAlertCategory>? = null,
+        var currentGenerationSucceeded: Boolean = false,
+        var currentGenerationFailed: Boolean = false,
+    )
+
+    private val connections = LinkedHashMap<String, Connection>()
+
+    /**
+     * Replaces the live key set and returns the keys whose current generation still needs a fetch. A generation or
+     * feature change resets the per-generation settlement flags; a result for a superseded key is fenced in
+     * [recordResult].
+     */
+    fun updateKeys(keys: List<ExtensionChannelConnection>): List<ExtensionChannelConnection> {
+        val liveIds = keys.mapTo(HashSet(keys.size)) { it.connectionId }
+        connections.keys.retainAll(liveIds)
+        val toFetch = ArrayList<ExtensionChannelConnection>()
+        keys.forEach { key ->
+            val conn = connections[key.connectionId] ?: Connection(key).also { connections[key.connectionId] = it }
+            val generationChanged = conn.key != key
+            conn.key = key
+            if (generationChanged) {
+                conn.currentGenerationSucceeded = false
+                conn.currentGenerationFailed = false
+            }
+            if (key.supportsCategories && !conn.currentGenerationSucceeded && !conn.currentGenerationFailed) {
+                toFetch.add(key)
+            }
         }
-        val categories = answer?.categories ?: return@collectLatest
-        // Fence: a newer selected generation may have replaced this one while the fetch was in flight.
-        if (generations.value != key) return@collectLatest
+        return toFetch
+    }
+
+    /**
+     * Records one fetch outcome. Returns the union categories to apply when the whole live set is authoritative,
+     * otherwise null (no reconciliation, hence no deletion). A result for a key superseded by a newer emission is
+     * ignored without touching the retained snapshot.
+     */
+    fun recordResult(key: ExtensionChannelConnection, categories: List<ExtensionAlertCategory>?): List<ExtensionAlertCategory>? {
+        val conn = connections[key.connectionId] ?: return null
+        if (conn.key != key) return null
+        if (categories != null) {
+            conn.lastGood = categories
+            conn.currentGenerationSucceeded = true
+            conn.currentGenerationFailed = false
+        } else {
+            // Retain conn.lastGood (possibly null on this connection's first contact).
+            conn.currentGenerationSucceeded = false
+            conn.currentGenerationFailed = true
+        }
+        return unionIfAuthoritative()
+    }
+
+    /** The union of every retained last-good snapshot, deduplicated by channel id. */
+    fun union(): List<ExtensionAlertCategory> =
+        ExtensionNotificationChannels.unionCategories(connections.values.mapNotNull { it.lastGood })
+
+    /** The union when every live connection is globally authoritative; null while any connection is unsettled. */
+    fun unionIfAuthoritative(): List<ExtensionAlertCategory>? = if (isAuthoritative()) union() else null
+
+    fun isAuthoritative(): Boolean = connections.values.all { conn ->
+        val key = conn.key
+        when {
+            !key.helloKnown -> false
+            !key.supportsCategories -> true
+            conn.currentGenerationSucceeded -> true
+            // A failed refetch keeps the last successful snapshot, so the union stays complete and safe.
+            conn.currentGenerationFailed && conn.lastGood != null -> true
+            else -> false
+        }
+    }
+}
+
+/**
+ * Drives per-extension channel reconciliation across EVERY connected hub group (#13402 multi-hub fix).
+ *
+ * Each emission of [connections] is the full live group-key set. The tracker decides which current generations
+ * need a fetch; each is fetched through [fetchCategories] (production: that group's own
+ * `HttpExtensionManagement.notificationCategories()`), failures are contained per key and keep the retained
+ * snapshot, and once the whole live set is authoritative the union is applied through [applyUnion] (production:
+ * [ExtensionNotificationChannels.sync], whose `plan` deletes only `ext.*` ids absent from the union).
+ *
+ * `collectLatest` cancels a sweep superseded by a newer key set; the tracker fences late results by key equality.
+ * Fetch/apply failures are contained because the resident service's other collectors must keep running;
+ * cancellation is rethrown.
+ */
+internal suspend fun collectExtensionChannelUnions(
+    connections: Flow<List<ExtensionChannelConnection>>,
+    fetchCategories: suspend (ExtensionChannelConnection) -> ExtensionAlertCategories?,
+    applyUnion: suspend (List<ExtensionAlertCategory>) -> Unit,
+) {
+    val tracker = ExtensionChannelUnionTracker()
+    connections.collectLatest { keys ->
+        val toFetch = tracker.updateKeys(keys)
+        for (key in toFetch) {
+            val answer = try {
+                fetchCategories(key)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                null
+            }
+            tracker.recordResult(key, answer?.categories)
+        }
+        val union = tracker.unionIfAuthoritative() ?: return@collectLatest
         try {
-            applyCategories(key, categories)
+            applyUnion(union)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
-            // The next connection/generation retries the reconciliation; lazy ensure() keeps arriving alerts posted.
+            // The next key/generation emission retries the reconciliation; lazy ensure() keeps arriving alerts posted.
         }
     }
 }

@@ -1,6 +1,7 @@
 package persona.android.di
 
 import java.io.File
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -64,5 +65,65 @@ class ExtensionAlertCategoriesWiringTest {
         val wire = read("android/core/contracts/src/main/kotlin/persona/core/contracts/generated/ExtensionNotificationsWire.kt")
         assertTrue(wire.contains("data class ExtensionAlertCategories("))
         assertTrue(wire.contains("data class ExtensionAlertCategory("))
+    }
+
+    // Round-3 GPT multi-hub finding (#23066): alerts arrive from every connected group, so the channel sync must
+    // cover every group's snapshot and reconcile their union, not only the selected hub. These source-text guards
+    // pin the production wiring in the style of the K2b guard above; the behavioral rules are held by
+    // ExtensionChannelUnionReconciliationTest.
+    @Test fun multiHubSyncSourceEmitsOneKeyPerOpenGroupAndFetchesOnThatGroupsConnection() {
+        val module = read("android/app/src/main/java/persona/android/di/MachineManagementModule.kt")
+        assertTrue(
+            "MachineManagementModule must provide the notify module's ExtensionChannelSyncSource seam",
+            module.contains("fun extensionChannelSyncSource(runtime: ConnectionRuntime): ExtensionChannelSyncSource"),
+        )
+        val provider = module.substringAfter("fun extensionChannelSyncSource(")
+            .substringBefore("// Settings › Hub version")
+        assertTrue(
+            "the key flow must be built from runtime.groups (every open group), not runtime.selected",
+            provider.contains("runtime.groups") && provider.contains("flatMapLatest"),
+        )
+        assertTrue(
+            "every group's current hello must map to an ExtensionChannelConnection key",
+            provider.contains("ExtensionChannelConnection(") && provider.contains("channelConnectionFlow()"),
+        )
+        assertTrue(
+            "fetchCategories must resolve the keyed group by its stable id and use that group's own connection",
+            provider.contains("firstOrNull { it.id == key.connectionId }") && provider.contains("connectionOrNull"),
+        )
+        assertTrue(
+            "the per-group fetch must build HttpExtensionManagement on the group connection with the legacy-base rule",
+            provider.contains("HttpExtensionManagement(") &&
+                provider.contains("legacy = \"extensions\" !in connection.serverFeatures.value") &&
+                provider.contains(".notificationCategories()"),
+        )
+    }
+
+    @Test fun hubServiceDrivesTheUnionCoordinatorFromTheMultiHubSource() {
+        val service = read("android/platform/notify/src/main/kotlin/persona/platform/notify/HubService.kt")
+        assertTrue(
+            "HubService must inject ExtensionChannelSyncSource",
+            service.contains("@Inject lateinit var extensionChannelSyncSource: ExtensionChannelSyncSource"),
+        )
+        assertTrue(
+            "HubService must collect the multi-connection union coordinator",
+            service.contains("collectExtensionChannelUnions(") &&
+                service.contains("connections = extensionChannelSyncSource.connections") &&
+                service.contains("ExtensionNotificationChannels.sync(this@HubService, union)"),
+        )
+        assertFalse(
+            "the superseded selected-only coordinator/key must no longer be wired",
+            service.contains("collectExtensionChannelSyncs(") || service.contains("ExtensionChannelSyncKey"),
+        )
+        val runtime = read("android/app/src/main/java/persona/android/di/ConnectionRuntime.kt")
+        assertFalse(
+            "ConnectionRuntime must not expose the removed selected-only helloGeneration trigger",
+            runtime.contains("override val helloGeneration"),
+        )
+        val contract = read("android/core/contracts/src/main/kotlin/persona/core/contracts/api/HubConnection.kt")
+        assertFalse(
+            "the HubConnection contract must not carry the removed ConnectionGeneration/helloGeneration seam",
+            contract.contains("ConnectionGeneration") || contract.contains("val helloGeneration"),
+        )
     }
 }

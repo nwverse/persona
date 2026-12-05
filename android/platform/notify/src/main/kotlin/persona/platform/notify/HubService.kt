@@ -15,7 +15,6 @@ import dagger.hilt.android.AndroidEntryPoint
 import persona.core.contracts.GroupKeys
 import persona.core.contracts.SessionKey
 import persona.core.contracts.api.ConnectionState
-import persona.core.contracts.api.ExtensionManagement
 import persona.core.contracts.api.HubConnection
 import persona.core.contracts.api.PairingService
 import persona.core.contracts.api.InteractionCenter
@@ -55,7 +54,7 @@ open class HubService : Service() {
     @Inject lateinit var sessions: SessionsRepository
     @Inject lateinit var notificationPreferences: NotificationPreferencesSource
     @Inject lateinit var fleet: FleetFeed
-    @Inject lateinit var extensionManagement: ExtensionManagement
+    @Inject lateinit var extensionChannelSyncSource: ExtensionChannelSyncSource
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var observing = false
@@ -146,28 +145,19 @@ open class HubService : Service() {
                         }
                     }
                 }
-                // #13402: reconcile the per-extension alert channels once per selected-connection identity-checked
-                // hello generation whose hello advertises extension_notify_categories. Keying on helloGeneration
-                // (currentHello socket generation + selected connection id) instead of an Online edge covers a
-                // replacement socket during the Online reconnect grace (the state flow stays Online) and a switch
-                // between two already-online selected hubs. The collector fences a slow list against a newer
-                // generation and is best-effort: a failed/null list deletes nothing; the first categorized alert
-                // also creates its channel lazily through Notifier.
+                // #13402: reconcile the per-extension alert channels across EVERY connected hub group. Alerts arrive
+                // from all groups (ConnectionRuntime.events merges them) and each hub owns its category list; the app
+                // source emits one hello-generation key per open group and fetches each list on that group's own
+                // connection. The coordinator keeps the last good snapshot per connection, reconciles their union and
+                // deletes only after the whole live set is authoritative, so a category-empty selected hub can never
+                // erase another connected hub's ext.* channels. A failed/null list retains the prior snapshot; the
+                // first categorized alert also creates its channel lazily through Notifier.
                 scope.launch {
-                    val keys = connection.helloGeneration.map { generation ->
-                        generation?.let {
-                            ExtensionChannelSyncKey(
-                                connectionId = it.connectionId,
-                                socketGeneration = it.socket.generation,
-                                features = it.socket.hello.features.toSet(),
-                            )
-                        }
-                    }.stateIn(scope, SharingStarted.Eagerly, null)
-                    collectExtensionChannelSyncs(
-                        generations = keys,
-                        fetchCategories = { extensionManagement.notificationCategories() },
-                        applyCategories = { _, categories ->
-                            ExtensionNotificationChannels.sync(this@HubService, categories)
+                    collectExtensionChannelUnions(
+                        connections = extensionChannelSyncSource.connections,
+                        fetchCategories = { key -> extensionChannelSyncSource.fetchCategories(key) },
+                        applyUnion = { union ->
+                            ExtensionNotificationChannels.sync(this@HubService, union)
                         },
                     )
                 }

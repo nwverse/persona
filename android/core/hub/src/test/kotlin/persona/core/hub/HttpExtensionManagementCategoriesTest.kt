@@ -136,6 +136,35 @@ class HttpExtensionManagementCategoriesTest {
         }
     }
 
+    @Test fun quotedTrueAndFalseBooleansAreRejectedInsteadOfDecodingAsBooleans() = withHub { server, api ->
+        // Round-3 GPT finding: kotlinx-serialization 1.12's JsonPrimitive.booleanOrNull accepts the quoted
+        // strings "true"/"false" (probed against the project jar), so the previous `booleanOrNull != null` check
+        // let malformed 2xx rows through and the lenient codec decoded them as Boolean. Such a list could become
+        // authoritative and drive deletion; every quoted boolean variant must reject the whole answer as null.
+        val bodies = listOf(
+            """{"categories":[{"extension":"example","extension_name":"E","id":"digest","title":"D","priority":"P1","enabled":"true","can_disable":true}]}""",
+            """{"categories":[{"extension":"example","extension_name":"E","id":"digest","title":"D","priority":"P1","enabled":"false","can_disable":true}]}""",
+            """{"categories":[{"extension":"example","extension_name":"E","id":"digest","title":"D","priority":"P1","enabled":true,"can_disable":"true"}]}""",
+            """{"categories":[{"extension":"example","extension_name":"E","id":"digest","title":"D","priority":"P1","enabled":true,"can_disable":"false"}]}""",
+        )
+        bodies.forEach { body ->
+            server.enqueue(MockResponse().setBody(body))
+            assertNull("quoted boolean body must be rejected: $body", api.notificationCategories())
+        }
+    }
+
+    @Test fun strictParserRejectsQuotedBooleansDirectly() {
+        val api = HttpExtensionManagement({ _, _, _ -> throw IllegalStateException("no request") })
+        assertNull(api.parseNotificationCategories("""{"categories":[{"extension":"e","extension_name":"E","id":"c","title":"C","priority":"P1","enabled":"true","can_disable":true}]}"""))
+        assertNull(api.parseNotificationCategories("""{"categories":[{"extension":"e","extension_name":"E","id":"c","title":"C","priority":"P1","enabled":true,"can_disable":"false"}]}"""))
+        // Real JSON booleans still parse.
+        val answer = requireNotNull(api.parseNotificationCategories(
+            """{"categories":[{"extension":"e","extension_name":"E","id":"c","title":"C","priority":"P1","enabled":false,"can_disable":true}]}""",
+        ))
+        assertEquals(false, answer.categories.single().enabled)
+        assertTrue(answer.categories.single().canDisable)
+    }
+
     @Test fun oneMalformedRowRejectsTheEntireListSoReconciliationCannotDelete() = withHub { server, api ->
         // A valid row alongside a default row: accepting the valid one and dropping the bad one would still be a
         // partial list; the safe contract is null for the whole answer.
