@@ -3911,7 +3911,7 @@ conversation, while what it summarizes stays relevant until the next one. Its lo
   conversation (no dim, no shadow, no line, no fade over the card): the conversation leaves the card's new height free,
   so its newest message stays over the composer. The card takes at most `pinnedCardShare` of the page under the top bar
   (iPhone `Theme.Size.pinnedCardShare`, web `max-h-[60vh]`) and its height ends between two of its rows (iPhone
-  `pinnedCardBreak()`), so none is cut in half; past that it scrolls inside, with a thin scroll indicator that flashes
+  `pinnedCardBreak()`; web `data-pinned-break` under each block, measured by `offsetTop`), so none is cut in half; past that it scrolls inside, with a thin scroll indicator that flashes
   as it opens. Drawn by the shared card renderer with its pages and actions, it leaves out on its first page the title
   and the status section, and its own card frame. Inside the pinned card only: a section's title takes its icon's
   named color (gray reads as the secondary ink; the darker text hues, so it holds its contrast on the gray), rows are a
@@ -3921,10 +3921,13 @@ conversation, while what it summarizes stays relevant until the next one. Its lo
   chevron folds it.
 - **The transcript** leaves a pinned card out wherever the page draws it; anywhere else (an embedded chat, a client
   without it) the card stays where it was shown, which is also how an older hub's cards look.
-- **Tokens and components**: `Theme.ChatBox.persona`, `Theme.Radius.card`, `Theme.Space.page`, `Theme.Size.pinnedCardLead`
-  and `pinnedCardShare`, `Theme.Font.secondaryStrong` and `label` (title and status), `title` (numbers),
-  `sectionHeader`, `secondary`, `caption`, `Theme.Hue` through `pinnedInk`, `Theme.Icon.expand` / `collapse`,
-  `Theme.Motion.standard`, the bordered capsule button at `.large`. Accessibility: the count row is one button named
+- **Tokens and components**: iPhone `Theme.ChatBox.persona`, `Theme.Radius.card`, `Theme.Space.page`,
+  `Theme.Size.pinnedCardLead` and `pinnedCardShare`, `Theme.Font.secondaryStrong` and `label` (title and status),
+  `title` (numbers), `sectionHeader`, `secondary`, `caption`, `Theme.Hue` through `pinnedInk`, `Theme.Icon.expand` /
+  `collapse`, `Theme.Motion.standard`, the bordered capsule button at `.large`. Web (`views/extensions/pinned-look.ts`, a
+  context the renderer reads only inside the pinned card): `bg-neutral-bubble`, `rounded-card`, `text-meta` /
+  `text-label`, `text-xl` numbers, `pinnedInk` (the named `--hue-*` mixed 70% toward `--ink`, so words hold 4.5:1 on the
+  gray), the button the accent's words on a 14% accent wash over `--surface`. Accessibility: the count row is one button named
   for the card, with the status and each count ("1 Your call") as its value (iPhone) or in its name (web), and a hint /
   `aria-expanded` saying whether it opens or folds; the conversation stays in reach while the card is open.
 
