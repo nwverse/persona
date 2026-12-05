@@ -229,7 +229,7 @@ func larkDocsMessage(code string) string {
 }
 
 // larkDocsAnswer is the gateway's `documents/read?format=json` answer for lark-cli's output.
-func larkDocsAnswer(out []byte, link, kind, token string) (map[string]any, error) {
+func larkDocsAnswer(out []byte, link, kind, token string) (*larkDocsDocument, error) {
 	var res struct {
 		OK   *bool `json:"ok"`
 		Data struct {
@@ -252,8 +252,21 @@ func larkDocsAnswer(out []byte, link, kind, token string) (map[string]any, error
 	if id := res.Data.Document.DocumentID; id != "" {
 		token = id
 	}
-	return map[string]any{"type": kind, "token": token, "title": title, "url": link, "content": root,
-		"outline": []any{}, "partial": partial, "isBase": false}, nil
+	return &larkDocsDocument{Type: kind, Token: token, Title: title, URL: link, Content: root, Outline: []struct{}{},
+		Partial: partial}, nil
+}
+
+// larkDocsDocument is the gateway's document answer: lark-cli has no outline, so it is always empty, and a docx or a
+// wiki page is never a Base.
+type larkDocsDocument struct {
+	Type    string        `json:"type"`
+	Token   string        `json:"token"`
+	Title   string        `json:"title"`
+	URL     string        `json:"url"`
+	Content *larkDocsNode `json:"content"`
+	Outline []struct{}    `json:"outline"`
+	Partial bool          `json:"partial"`
+	IsBase  bool          `json:"isBase"`
 }
 
 // larkDocsNode is one node of the reader's ProseMirror-style tree.
