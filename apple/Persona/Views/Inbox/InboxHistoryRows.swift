@@ -3,7 +3,7 @@ import Foundation
 import PersonaWire
 
 /// One line of the Inbox History list (#23228): a record, or a run of a scheduled task's successes in a row folded into
-/// one line ("Done 2 times"). Built when the records change (`AssistantNotificationsStore.items`), never in `body`.
+/// one line ("All 2 runs done"). Built when the records change (`AssistantNotificationsStore.items`), never in `body`.
 nonisolated enum InboxHistoryItem: Identifiable, Equatable, Sendable {
     case record(AssistantNotificationEntry)
     case runs(InboxHistoryRuns)
@@ -21,6 +21,8 @@ nonisolated enum InboxHistoryItem: Identifiable, Equatable, Sendable {
         }
     }
 
+    /// When it happened: the record's time, a folded line's newest run's, when the card was answered or the decision
+    /// made.
     var date: Date? {
         switch self {
         case .record(let entry): entry.date
@@ -31,7 +33,7 @@ nonisolated enum InboxHistoryItem: Identifiable, Equatable, Sendable {
     }
 }
 
-/// Two or more successes of one scheduled task with nothing between them, newest first.
+/// Two or more successes of one scheduled task on one day with nothing between them, newest first.
 nonisolated struct InboxHistoryRuns: Identifiable, Equatable, Sendable {
     var key: String
     var title: String
@@ -42,11 +44,42 @@ nonisolated struct InboxHistoryRuns: Identifiable, Equatable, Sendable {
     var date: Date? { entries.first?.date }
 }
 
-/// What a History line looks like: its tile (the record's kind and outcome in one color: success green, failure red,
-/// a reminder blue, a held push gray) and the outcome word its second line starts with.
+/// One day of the History list (the History redesign's P1, approved 2026-12-06): its lines under the day's heading,
+/// "Today" or the date. Today's lines say how long ago; an earlier day's say no time, its heading does.
+nonisolated struct InboxHistoryDay: Identifiable, Equatable, Sendable {
+    /// The day's first moment.
+    var day: Date
+    var isToday: Bool
+    var items: [InboxHistoryItem]
+
+    var id: String { "day:\(Int(day.timeIntervalSince1970))" }
+}
+
+/// What the History list shows, picked in its "All ⌄" menu (the History redesign's P4, approved 2026-12-06): every
+/// line, or one kind: Persona's notifications (held ones too), decisions made, cards answered, scheduled tasks' runs.
+nonisolated enum InboxHistoryKind: String, CaseIterable, Identifiable, Sendable {
+    case all, notifications, decisions, cards, scheduled
+
+    var id: String { rawValue }
+
+    func shows(_ item: InboxHistoryItem) -> Bool {
+        switch (self, item) {
+        case (.all, _): true
+        case (.notifications, .record(let entry)): !entry.isRoutine
+        case (.scheduled, .record(let entry)): entry.isRoutine
+        case (.scheduled, .runs): true
+        case (.cards, .answer): true
+        case (.decisions, .decision): true
+        default: false
+        }
+    }
+}
+
+/// What a History line looks like (the redesign's P2): its tile (the record's kind and outcome in one color: success
+/// green, failure red, a reminder blue, anything else gray) and the outcome word its second line starts with.
 nonisolated struct InboxHistoryLook: Equatable, Sendable {
     enum Tone: Equatable, Sendable { case positive, danger, info, quiet }
-    enum Status: Equatable, Sendable { case done, didNotRun, skipped }
+    enum Status: Equatable, Sendable { case done, failed, skipped, held }
 
     var icon: String
     var tone: Tone
@@ -55,15 +88,17 @@ nonisolated struct InboxHistoryLook: Equatable, Sendable {
 
 nonisolated enum InboxHistoryRows {
     /// The list's lines, newest first: the records (in their order, which the store already sorts), the cards answered
-    /// and the decisions made, each its own line, except that two or more successes of one scheduled task in a row fold
-    /// into one. A tie keeps the records first (the sort is stable).
+    /// and the decisions made, each its own line, except that two or more successes of one scheduled task in a row on
+    /// one day fold into one (a fold never reaches across midnight: each day has a heading). A tie keeps the records
+    /// first (the sort is stable).
     static func items(_ entries: [AssistantNotificationEntry], answers: [InboxHistoryAnswer] = [],
-                      decisions: [InboxHistoryDecision] = []) -> [InboxHistoryItem] {
+                      decisions: [InboxHistoryDecision] = [], calendar: Calendar = .autoupdatingCurrent) -> [InboxHistoryItem] {
         let merged = (entries.map(InboxHistoryItem.record) + answers.map(InboxHistoryItem.answer)
             + decisions.map(InboxHistoryItem.decision)).sorted { ($0.date ?? .distantPast) > ($1.date ?? .distantPast) }
         var out: [InboxHistoryItem] = []
         var run: [AssistantNotificationEntry] = []
         var runKey: String?
+        var runDay: Date?
 
         func flush() {
             if run.count >= 2, let runKey {
@@ -75,6 +110,7 @@ nonisolated enum InboxHistoryRows {
             }
             run = []
             runKey = nil
+            runDay = nil
         }
 
         for item in merged {
@@ -83,12 +119,21 @@ nonisolated enum InboxHistoryRows {
                 out.append(item)
                 continue
             }
-            if key != runKey { flush() }
+            let day = entry.date.map { calendar.startOfDay(for: $0) }
+            if key != runKey || day != runDay { flush() }
             runKey = key
+            runDay = day
             run.append(entry)
         }
         flush()
         return out
+    }
+
+    /// The lines by day, newest day first: each line under the day it happened on (one with no time under today's).
+    static func days(_ items: [InboxHistoryItem], now: Date, calendar: Calendar = .autoupdatingCurrent) -> [InboxHistoryDay] {
+        let today = calendar.startOfDay(for: now)
+        let byDay = Dictionary(grouping: items) { $0.date.map { calendar.startOfDay(for: $0) } ?? today }
+        return byDay.keys.sorted(by: >).map { InboxHistoryDay(day: $0, isToday: $0 == today, items: byDay[$0] ?? []) }
     }
 
     /// The task a scheduled-task success belongs to (its id, else its name); nil for a record that never folds: a
@@ -100,6 +145,18 @@ nonisolated enum InboxHistoryRows {
         }
         return nil
     }
+
+    /// What a record's second line says after its outcome word: a held push why it did not ring; anything else its
+    /// summary, else (with no word before it) why it did not ring or where it came from.
+    static func rest(_ entry: AssistantNotificationEntry, status: InboxHistoryLook.Status?) -> String? {
+        let reason = entry.heldReason.map { String(localized: $0.localizedResource) }
+        if status == .held { return reason ?? entry.summary }
+        if let summary = entry.summary { return status == nil ? [reason, summary].compactMap { $0 }.joined(separator: dot) : summary }
+        return status == nil ? reason ?? entry.sourceLabel : nil
+    }
+
+    /// The words between a line's outcome and the rest of it.
+    static let dot = " · "
 
     /// What VoiceOver reads for a line: its title, its second line and the exact time (`WhenText.exact`), never the
     /// short "3 hr. ago" the row shows.
@@ -114,13 +171,13 @@ nonisolated enum InboxHistoryRows {
 
     static func look(_ entry: AssistantNotificationEntry) -> InboxHistoryLook {
         if entry.intercept != nil {
-            return InboxHistoryLook(icon: Theme.Icon.muted, tone: .quiet, status: nil)
+            return InboxHistoryLook(icon: Theme.Icon.notification, tone: .quiet, status: .held)
         }
         guard entry.isRoutine else {
             return InboxHistoryLook(icon: Theme.Icon.notification, tone: .info, status: nil)
         }
         switch entry.record?.runStatus {
-        case "failed": return InboxHistoryLook(icon: Theme.Icon.schedule, tone: .danger, status: .didNotRun)
+        case "failed": return InboxHistoryLook(icon: Theme.Icon.schedule, tone: .danger, status: .failed)
         case "skipped": return InboxHistoryLook(icon: Theme.Icon.schedule, tone: .quiet, status: .skipped)
         default: return InboxHistoryLook(icon: Theme.Icon.schedule, tone: .positive, status: .done)
         }

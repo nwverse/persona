@@ -4,8 +4,8 @@ import Observation
 import PersonaWire
 
 /// In-app assistant notifications backed by `GET /api/v1/assistant/notifications`, live `assistant_notifications`
-/// and `push_grading` WebSocket invalidations, `POST /api/v1/assistant/notifications/{id}/ack`, and (when
-/// Low-Distraction Mode is enabled) today's hub-intercepted pushes from `GET /api/v1/push/intercepts`.
+/// and `push_grading` WebSocket invalidations, and (when Low-Distraction Mode is enabled) today's hub-intercepted pushes
+/// from `GET /api/v1/push/intercepts`.
 ///
 /// Pre-computes the History list's lines on every change (P4) and retains existing entries during reloads so the list
 /// never flickers empty.
@@ -20,10 +20,14 @@ import PersonaWire
     /// answers (and after a read without an answer) this is on, never a made-up off; 404 / 405 (a hub without it) is off.
     private(set) var lowDistractionEnabled = true
     private(set) var entries: [AssistantNotificationEntry] = []
-    /// The History list's lines (#23228): `entries`, with a scheduled task's successes in a row folded into one. History
-    /// shows no handled state and counts nothing: a count of what needs you comes from the hub.
+    /// The History list's lines (#23228): `entries`, with a scheduled task's successes in a row on one day folded into
+    /// one. History shows no handled state and counts nothing: a count of what needs you comes from the hub.
     private(set) var items: [InboxHistoryItem] = []
-    private(set) var busyIDs: Set<String> = []
+    /// `items` of the kind picked, by day, newest first, under the day's heading ("Today", "Dec 4"). Grouped again when
+    /// the day turns (`regroup`).
+    private(set) var days: [InboxHistoryDay] = []
+    /// The kind of line History shows (its "All ⌄" menu); every kind until one is picked.
+    private(set) var kind = InboxHistoryKind.all
     private(set) var isRefreshing = false
     private(set) var errorMessage: String?
 
@@ -52,8 +56,8 @@ import PersonaWire
     init(deps: AssistantDeps,
          knownTodoIDs: @escaping @MainActor () -> Set<String> = { Set(TasksStore.shared.todos.keys) },
          todos: @escaping @MainActor () -> [TodoItem] = { Array(TasksStore.shared.todos.values) },
-         now: @escaping () -> Date = { .now },
-         calendar: Calendar = .current) {
+         now: @escaping () -> Date = { AppClock.now },
+         calendar: Calendar = .autoupdatingCurrent) {
         self.deps = deps
         self.knownTodoIDs = knownTodoIDs
         self.currentTodos = todos
@@ -88,7 +92,6 @@ import PersonaWire
             intercepts = []
             answered = []
             lowDistractionEnabled = true // another hub's switch: its default until it answers
-            busyIDs = []
             errorMessage = nil
             isRefreshing = false
             applyRecords()
@@ -274,37 +277,6 @@ import PersonaWire
         }
     }
 
-    func setAck(id: String, handled: Bool) async {
-        guard let api = scopedClient, !busyIDs.contains(id) else { return }
-        guard let index = records.firstIndex(where: { $0.id == id }) else { return }
-        let owner = scope
-        let previous = records[index]
-        let nextState = handled ? "handled" : "unhandled"
-        busyIDs.insert(id)
-        var optimistic = previous
-        optimistic.ack = AssistantNotificationAck(state: nextState, at: handled ? Date.now.formatted(.iso8601) : nil)
-        records[index] = optimistic
-        applyRecords()
-        defer {
-            if owner == scope { busyIDs.remove(id) }
-        }
-        do {
-            let response = try await api.ackAssistantNotification(id, state: nextState)
-            guard current(owner, api) else { return }
-            if let updated = response.notification, let currentIndex = records.firstIndex(where: { $0.id == id }) {
-                records[currentIndex] = updated
-                applyRecords()
-            }
-        } catch {
-            guard current(owner, api) else { return }
-            if let currentIndex = records.firstIndex(where: { $0.id == id }) {
-                records[currentIndex] = previous
-                applyRecords()
-            }
-            deps.toast(Toast(String(localized: "Couldn't update notification. [Notifications]"), style: .error))
-        }
-    }
-
     private func concerns(eventManager: String?) -> Bool {
         let shown = manager ?? defaultManager
         let target = eventManager ?? defaultManager
@@ -351,9 +323,27 @@ import PersonaWire
         )
         let answers = InboxHistoryAnswered.answers(answered, pending: pending)
         let decisions = InboxHistoryAnswered.decisions(currentTodos())
-        let lines = InboxHistoryRows.items(built, answers: answers, decisions: decisions)
+        let lines = InboxHistoryRows.items(built, answers: answers, decisions: decisions, calendar: calendar)
         if entries != built { entries = built }
-        if items != lines { items = lines }
+        if items != lines {
+            items = lines
+            regroup()
+        }
+    }
+
+    /// Groups the lines by day again: after they change, and when the day turns (midnight, a new time zone), so
+    /// yesterday's lines leave Today.
+    func regroup() {
+        let shown = kind == .all ? items : items.filter(kind.shows)
+        let grouped = InboxHistoryRows.days(shown, now: now(), calendar: calendar)
+        if days != grouped { days = grouped }
+    }
+
+    /// Shows only lines of `kind` (every line for `.all`).
+    func show(_ kind: InboxHistoryKind) {
+        guard kind != self.kind else { return }
+        self.kind = kind
+        regroup()
     }
 }
 

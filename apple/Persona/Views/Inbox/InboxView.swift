@@ -644,6 +644,11 @@ struct InboxPage: View {
             }
             ToolbarItem(placement: .topBarTrailing) { moreMenu(selection: false) }
         }
+        #if os(iOS)
+        if history {
+            ToolbarItem(placement: .topBarTrailing) { InboxHistoryKindMenu() }
+        }
+        #endif
     }
 
     /// iPhone shell: one trailing action; selection and the hub scope join the page's other settings.
@@ -652,6 +657,11 @@ struct InboxPage: View {
         if !history {
             ToolbarItem(placement: .topBarTrailing) { moreMenu(selection: true) }
         }
+        #if os(iOS)
+        if history {
+            ToolbarItem(placement: .topBarTrailing) { InboxHistoryKindMenu() }
+        }
+        #endif
     }
 
     private func moreMenu(selection: Bool) -> some View {

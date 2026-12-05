@@ -10,6 +10,13 @@ nonisolated struct InboxHistoryAnswer: Identifiable, Equatable, Sendable {
         case answered, answeredByAssistant, allowed, declined, resolved, expired, cancelled, dismissed
     }
 
+    /// One question and its answer, for the details (several questions: each, in the questions' order).
+    struct Pair: Equatable, Sendable {
+        /// The question, after its header when it has one ("Library · Which library?").
+        var question: String
+        var answer: String
+    }
+
     /// Where it was answered, when the hub recorded something worth saying (a named device, an extension, a channel).
     enum Via: Equatable, Sendable {
         case device(String)
@@ -26,6 +33,10 @@ nonisolated struct InboxHistoryAnswer: Identifiable, Equatable, Sendable {
     var outcome: Outcome
     /// The answer given, after the status word ("Benchmark: Hand it over · Merge train: Not now" for several questions).
     var answer: String?
+    /// Each question with its answer, for the details; empty for a permission.
+    var pairs: [Pair] = []
+    /// A permission's call as it was made (the tool's name over its input), for the details' Original.
+    var raw: String?
     var via: Via?
     var destination: AssistantNotificationDestination?
 
@@ -66,6 +77,8 @@ nonisolated enum InboxHistoryAnswered {
                 isQuestion: ix.kind == .question,
                 outcome: outcome,
                 answer: answer,
+                pairs: pairs(ix, record.resolution),
+                raw: raw(ix),
                 via: via(record.answeredVia),
                 destination: destination(ix)
             ))
@@ -141,6 +154,49 @@ nonisolated enum InboxHistoryAnswered {
         }
         if let reason = r.reason?.trimmingCharacters(in: .whitespacesAndNewlines), !reason.isEmpty { return reason }
         return nil
+    }
+
+    /// Each question and its answer, in the questions' order (matched by the question's text, else its header); an
+    /// answer whose question is gone comes last, under the words it was keyed by. A single option or reason for a
+    /// question card pairs with its one question.
+    static func pairs(_ ix: Interaction, _ r: Resolution?) -> [InboxHistoryAnswer.Pair] {
+        guard let r, ix.kind == .question else { return [] }
+        let questions = ix.questions ?? []
+        func label(_ q: Question) -> String {
+            let header = q.header?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let text = q.question.trimmingCharacters(in: .whitespacesAndNewlines)
+            return header.isEmpty || header == text ? text : "\(header) · \(text)"
+        }
+        var left = (r.answers ?? [:]).compactMapValues { v -> String? in
+            let t = v.trimmingCharacters(in: .whitespacesAndNewlines)
+            return t.isEmpty ? nil : t
+        }
+        if left.isEmpty, let one = answer(ix, r), let q = questions.first, questions.count == 1 {
+            return [.init(question: label(q), answer: one)]
+        }
+        var out: [InboxHistoryAnswer.Pair] = []
+        for q in questions {
+            let header = q.header?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            guard let key = [q.question, header].first(where: { !$0.isEmpty && left[$0] != nil }),
+                  let value = left.removeValue(forKey: key) else { continue }
+            out.append(.init(question: label(q), answer: value))
+        }
+        out += left.keys.sorted().compactMap { k in left[k].map { .init(question: k, answer: $0) } }
+        return out
+    }
+
+    /// A permission's call as made: the tool's name, then its input as compact JSON (sorted keys).
+    static func raw(_ ix: Interaction) -> String? {
+        guard ix.kind == .permission else { return nil }
+        let tool = ix.toolName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        var input: String?
+        if let value = ix.toolInput {
+            let enc = JSONEncoder()
+            enc.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+            input = (try? enc.encode(value)).map { String(decoding: $0, as: UTF8.self) }
+        }
+        let parts = [tool.isEmpty ? nil : tool, input].compactMap { $0 }
+        return parts.isEmpty ? nil : parts.joined(separator: "\n")
     }
 
     /// Where it was answered, only when that says something: a named device, an extension, a channel. A device with

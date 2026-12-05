@@ -95,6 +95,36 @@ struct InboxHistoryAnsweredTests {
         #expect(parts[3] == "Kept")
     }
 
+    /// The details pair each answer with its question, in the questions' order, under its header when it has one; an
+    /// answer whose question is gone comes last. A permission has no pairs, its call as made instead.
+    @Test func detailsPairEachAnswerAndKeepAPermissionsCall() throws {
+        let rec = try record("multi", kind: "question", questions: [
+            question("How should the new items be handled?", header: "Benchmark"),
+            question("What to do with the model tests?"),
+        ], resolution: ["answers": [
+            "What to do with the model tests?": "Move them",
+            "Benchmark": "Hand it over",
+            "A question no longer asked": "Kept",
+        ]])
+        let answer = try #require(InboxHistoryAnswered.answers([rec], pending: []).first)
+        #expect(answer.pairs == [
+            .init(question: "Benchmark · How should the new items be handled?", answer: "Hand it over"),
+            .init(question: "What to do with the model tests?", answer: "Move them"),
+            .init(question: "A question no longer asked", answer: "Kept"),
+        ])
+        #expect(answer.raw == nil)
+
+        let one = try record("one", kind: "question", questions: [question("Which library?", header: "Library")],
+                             resolution: ["option": "pgx"])
+        #expect(InboxHistoryAnswered.answers([one], pending: []).first?.pairs == [
+            .init(question: "Library · Which library?", answer: "pgx"),
+        ])
+
+        let permission = try #require(InboxHistoryAnswered.answers([try record("p", resolution: ["allow": true])], pending: []).first)
+        #expect(permission.pairs.isEmpty)
+        #expect(permission.raw == "Bash\n{\"command\":\"npm run build\"}")
+    }
+
     /// Where it was answered only when that says something: a named device, an extension, a channel.
     @Test func whereItWasAnswered() {
         #expect(InboxHistoryAnswered.via(InteractionAnsweredVia(kind: "device", device: "Apple Watch")) == .device("Apple Watch"))
@@ -142,6 +172,26 @@ struct InboxHistoryAnsweredTests {
         #expect(decisions.map(\.outcome) == [.accepted, .cancelled, .dismissed, .rework])
         #expect(decisions.first?.summary == "note needs_user")
         #expect(decisions.first?.id == "todo:accepted")
+    }
+
+    /// The "All ⌄" menu (the redesign's P4) shows every line, or one kind: notifications, scheduled tasks, cards, decisions.
+    @Test func theKindMenuShowsOneKind() throws {
+        let entries = AssistantNotificationsLogic.entries(from: [
+            AssistantNotification(id: "note", title: "Note", at: iso(1)),
+            AssistantNotification(id: "run", kind: "routine_push", title: "Run", at: iso(2), taskID: "t", taskTitle: "Run",
+                                  runStatus: "ok"),
+        ])
+        let answers = InboxHistoryAnswered.answers([try record("card", at: 3, resolution: ["allow": true])], pending: [])
+        let decisions = InboxHistoryAnswered.decisions([
+            try todo("made", state: "accepted", verdicts: ["needs_user", "accepted"], done: true),
+        ])
+        let items = InboxHistoryRows.items(entries, answers: answers, decisions: decisions)
+        func ids(_ kind: InboxHistoryKind) -> Set<String> { Set(items.filter(kind.shows).map(\.id)) }
+        #expect(ids(.all) == ["note", "run", "ix:card", "todo:made"])
+        #expect(ids(.notifications) == ["note"])
+        #expect(ids(.scheduled) == ["run"])
+        #expect(ids(.cards) == ["ix:card"])
+        #expect(ids(.decisions) == ["todo:made"])
     }
 
     /// The answered cards and decisions sit among the records by time, newest first.
