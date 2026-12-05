@@ -1,4 +1,7 @@
-package assistant
+// Package dbpools configures PostgreSQL connection pools for a manager process.
+//
+//persona:layer application
+package dbpools
 
 import (
 	"context"
@@ -13,14 +16,15 @@ import (
 
 // The manager's connection bulkheads (#18578): requests, its own loops and the control plane each get a pool of
 // their own, so a loop or a stuck transaction that exhausts one cannot starve the others.
-type managerPoolLimits struct {
+type managerLimits struct {
 	foreground int32
 	background int32
 	control    int32
 }
 
-func loadManagerPoolLimits() (managerPoolLimits, error) {
-	limits := managerPoolLimits{foreground: 12, background: 6, control: 2}
+// LoadManagerLimits reads and validates the environment overrides for the manager pools.
+func LoadManagerLimits() (managerLimits, error) {
+	limits := managerLimits{foreground: 12, background: 6, control: 2}
 	for _, setting := range []struct {
 		name  string
 		limit *int32
@@ -35,14 +39,15 @@ func loadManagerPoolLimits() (managerPoolLimits, error) {
 		}
 		size, err := strconv.ParseInt(value, 10, 32)
 		if err != nil || size < 1 {
-			return managerPoolLimits{}, fmt.Errorf("%s must be a positive integer", setting.name)
+			return managerLimits{}, fmt.Errorf("%s must be a positive integer", setting.name)
 		}
 		*setting.limit = int32(size)
 	}
 	return limits, nil
 }
 
-func (limits managerPoolLimits) options(logf func(string, ...any)) []db.OpenOption {
+// Options configures the manager connection pools.
+func (limits managerLimits) Options(logf func(string, ...any)) []db.OpenOption {
 	return []db.OpenOption{
 		db.WithPoolRole(db.PoolForeground), db.WithMaxConns(limits.foreground),
 		db.WithRolePool(db.PoolBackground, limits.background), db.WithRolePool(db.PoolControl, limits.control),
@@ -50,9 +55,9 @@ func (limits managerPoolLimits) options(logf func(string, ...any)) []db.OpenOpti
 	}
 }
 
-// checkCapacity warns at start when the server's max_connections leaves no room for this manager's pools and a
+// CheckCapacity warns at start when the server's max_connections leaves no room for this manager's pools and a
 // second one overlapping a restart. Best effort: a role that may not read the setting gets a line, never a failure.
-func (limits managerPoolLimits) checkCapacity(ctx context.Context, d *db.DB, logf func(string, ...any)) {
+func (limits managerLimits) CheckCapacity(ctx context.Context, d *db.DB, logf func(string, ...any)) {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	c, err := d.CheckPoolCapacity(ctx)
