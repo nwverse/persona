@@ -10,6 +10,7 @@ import (
 	"time"
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistant/commandgate"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -132,7 +133,7 @@ func (s *Service) approvalJournalGrantRecord(ctx context.Context, id string, gra
 	if !s.loadApprovalJournalLocked(ctx) {
 		return approvalJournalEntry{}, false, errors.New("the clarification journal is unavailable")
 	}
-	digest, _ := detachedStoredFingerprintDigest(grant.Fingerprint)
+	digest, _ := commandgate.StoredFingerprintDigest(grant.Fingerprint)
 	for i := len(b.list) - 1; i >= 0; i-- {
 		a := b.list[i]
 		if a.ID == id && (a.Fingerprint != "" && digest != "" && a.Fingerprint == digest ||
@@ -156,7 +157,7 @@ func (s *Service) saveApprovalJournalLocked(ctx context.Context) error {
 
 func approvalJournalOccurrence(ix proto.Interaction) (time.Time, string, error) {
 	if ix.Detachable {
-		fingerprint, err := detachedFingerprintDigest(ix)
+		fingerprint, err := commandgate.FingerprintDigest(ix)
 		return ix.CreatedAt, fingerprint, err
 	}
 	return ix.CreatedAt, "", nil
@@ -1184,7 +1185,7 @@ func approvalJournalMatches(entry approvalJournalEntry, ix proto.Interaction) bo
 		return false
 	}
 	if entry.Fingerprint != "" {
-		fingerprint, err := detachedFingerprintDigest(ix)
+		fingerprint, err := commandgate.FingerprintDigest(ix)
 		return err == nil && fingerprint == entry.Fingerprint
 	}
 	if entry.CreatedAt.IsZero() {

@@ -10,6 +10,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/assistant/approvalexplain"
+	"github.com/nwverse/persona/server/internal/assistant/commandgate"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -215,8 +216,8 @@ func sameApprovalOccurrence(a, b proto.Interaction) bool {
 		if !a.Detachable || !b.Detachable {
 			return false
 		}
-		af, aerr := detachedFingerprint(a)
-		bf, berr := detachedFingerprint(b)
+		af, aerr := commandgate.Fingerprint(a)
+		bf, berr := commandgate.Fingerprint(b)
 		return aerr == nil && berr == nil && af == bf
 	}
 	return !a.CreatedAt.IsZero() && a.CreatedAt.Equal(b.CreatedAt)
@@ -233,8 +234,8 @@ func sameDurableApprovalOccurrence(a, b proto.Interaction) bool {
 		if !a.Detachable || !b.Detachable {
 			return false
 		}
-		af, aerr := detachedFingerprint(a)
-		bf, berr := detachedFingerprint(b)
+		af, aerr := commandgate.Fingerprint(a)
+		bf, berr := commandgate.Fingerprint(b)
 		return aerr == nil && berr == nil && af == bf
 	}
 	return a.CreatedAt.Equal(b.CreatedAt)
