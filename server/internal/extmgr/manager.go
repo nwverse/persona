@@ -190,6 +190,7 @@ type Manager struct {
 	connectorSettingsPending atomic.Bool
 	larkCLIRefreshMu         sync.Mutex
 	larkCLIRecovery          larkCLIRecovery
+	larkDocs                 larkDocsProbe // whether lark-cli runs here, for the document reader (lark_docs.go)
 	// imessageSettingsMu serializes the Messages settings/delete transitions with applyIMessage. Lock order:
 	// imessageSettingsMu first, then connectorChange(imessage).mu (the per-id connector preference lock); never the
 	// reverse. addExtensionConnector and removeExtensionConnector hold connectorChange(imessage).mu and deliberately

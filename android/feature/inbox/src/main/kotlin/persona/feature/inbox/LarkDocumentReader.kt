@@ -167,6 +167,9 @@ fun LarkDocumentReader(url: String, source: LarkContentSource?, repository: Inbo
     awaitSource: Boolean = false,
 ) {
     var document by remember(url, source?.scope) { mutableStateOf<LarkDocument?>(null) }
+    // The details and comments are the Lark extension's routes: a hub that reads the text through lark-cli alone
+    // (`lark_docs`, #22873) has neither.
+    val lark = LocalLarkFeatures.current
     var details by remember(url, source?.scope) { mutableStateOf(LarkDocumentDetails()) }
     var webpage by remember(url, source?.scope) { mutableStateOf(!isLarkDocumentUrl(url) || (source == null && !awaitSource)) }
     // The first read may come from the cache; a "Refresh" after it reads again.
@@ -181,7 +184,7 @@ fun LarkDocumentReader(url: String, source: LarkContentSource?, repository: Inbo
     }
     // What is shown around the text is read on every open and "Refresh" (never cached: its counts move), as on web and iOS.
     LaunchedEffect(url, source?.scope, refresh, webpage) {
-        if (!webpage && source != null) details = try { source.details(url) } catch (e: CancellationException) { throw e } catch (_: Exception) { LarkDocumentDetails() }
+        if (!webpage && source != null && lark.chats) details = try { source.details(url) } catch (e: CancellationException) { throw e } catch (_: Exception) { LarkDocumentDetails() }
     }
     val onWebpage by rememberUpdatedState(picks?.onWebpage ?: {})
     LaunchedEffect(webpage) { onWebpage(webpage) }
@@ -197,9 +200,8 @@ fun LarkDocumentReader(url: String, source: LarkContentSource?, repository: Inbo
     // The body's first item is the title block, so block i is item i + 1.
     val jump: (Int) -> Unit = { index -> outlineShown = false; scope.launch { list.animateScrollToItem(index + 1) } }
     // Comments (#2964): read where the hub has Feishu, written where its plugin says `lark_doc_comments`.
-    val lark = LocalLarkFeatures.current
     val unnamed = stringResource(R.string.inbox_lark_doc_comments_unnamed)
-    val comments = remember(url, source?.scope) { source?.let { LarkDocCommentsModel(url, LarkDocCommentsTransport(it), unnamed = unnamed) } }
+    val comments = remember(url, source?.scope, lark.chats) { source?.takeIf { lark.chats }?.let { LarkDocCommentsModel(url, LarkDocCommentsTransport(it), unnamed = unnamed) } }
     var commentsShown by remember(url, source?.scope) { mutableStateOf(false) }
     // "Comment on this passage" (#2964, iOS #1729): the comments open with the box on that passage (its text, the block it is in when known).
     val commentOn: ((String, String?) -> Unit)? = if (comments == null || !lark.docComments) null else { quote, block ->

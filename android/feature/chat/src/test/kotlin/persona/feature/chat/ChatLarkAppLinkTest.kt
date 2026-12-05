@@ -13,6 +13,7 @@ import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onFirst
 import androidx.compose.ui.test.onLast
@@ -32,7 +33,9 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import persona.core.contracts.LarkFeatures
 import persona.core.contracts.api.AssistantManagerChoice
+import persona.core.designsystem.LocalLarkFeatures
 import persona.core.designsystem.PersonaTheme
 import persona.core.inbox.LarkApps
 import persona.feature.inbox.LocalInboxRepository
@@ -129,6 +132,40 @@ class ChatLarkAppLinkTest {
         assertTrue(rule.runOnIdle { webViews().isEmpty() })
     }
 
+    @Test fun aHubReadingDocumentsThroughLarkCliKeepsThemInTheReader() {
+        installFeishu()
+        // lark_docs without the extension's lark (#22873): the text in the native reader, no Feishu app, no comments.
+        setHost(document, lark = LarkFeatures.of(setOf("client_ops", "lark_docs")))
+        openLink()
+        rule.waitUntil(5_000) { rule.onAllNodesWithText("Native document body").fetchSemanticsNodes().isNotEmpty() }
+        assertNull(shadowOf(app).nextStartedActivity)
+        rule.onNodeWithTag("chat_link_card").assertExists()
+        rule.onNodeWithTag("docComments.open").assertDoesNotExist()
+        assertTrue(rule.runOnIdle { webViews().isEmpty() })
+    }
+
+    @Test fun aDocumentTheHubCannotReadOpensInTheFeishuApp() {
+        installFeishu()
+        // lark_docs with a signed-out lark-cli (#22873): the read fails, the Feishu app takes the document, nothing breaks.
+        val repository = ChatLinkReopenTest.LinkRepository()
+        repository.snapshot.value = repository.snapshot.value.copy(
+            contentSource = persona.core.inbox.LarkContentSource(ChatLinkReopenTest.Documents(failing = true)))
+        // A document of its own: the reader's cache (LarkDocumentCache.shared) keeps the other tests' reads.
+        val unreadable = "https://example.feishu.cn/docx/UnreadableDocument"
+        setHost(unreadable, repository, LarkFeatures.of(setOf("client_ops", "lark_docs")))
+        openLink()
+        rule.waitUntil(5_000) { rule.onAllNodesWithTag("chat_link_card").fetchSemanticsNodes().isEmpty() }
+        assertStarted(unreadable)
+        assertTrue(rule.runOnIdle { webViews().isEmpty() })
+    }
+
+    @Test fun aHubWithTheExtensionStillOffersComments() {
+        setHost(document, lark = LarkFeatures.of(setOf("client_ops", "lark", "lark_docs")))
+        openLink()
+        rule.waitUntil(5_000) { rule.onAllNodesWithText("Native document body").fetchSemanticsNodes().isNotEmpty() }
+        rule.onNodeWithTag("docComments.open").assertExists()
+    }
+
     private fun installFeishu() =
         shadowOf(app.packageManager).installPackage(PackageInfo().apply { packageName = LarkApps.FEISHU })
 
@@ -139,12 +176,13 @@ class ChatLarkAppLinkTest {
         assertEquals(url, started.dataString)
     }
 
-    private fun setHost(target: String, repository: ChatLinkReopenTest.LinkRepository = ChatLinkReopenTest.LinkRepository()) {
+    private fun setHost(target: String, repository: ChatLinkReopenTest.LinkRepository = ChatLinkReopenTest.LinkRepository(),
+        lark: LarkFeatures = LarkFeatures.All) {
         rule.setContent {
             composeView = LocalView.current
             PersonaTheme(reduceMotion = true) {
                 CompositionLocalProvider(LocalInboxRepository provides repository,
-                    LocalChatWebFeatures provides NoWebFeatures) {
+                    LocalChatWebFeatures provides NoWebFeatures, LocalLarkFeatures provides lark) {
                     ChatLinkHost(onContext = {}) { _ ->
                         val uri = LocalUriHandler.current
                         Text("Open test link", Modifier.clickable { uri.openUri(target) })

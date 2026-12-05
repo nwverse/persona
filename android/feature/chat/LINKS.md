@@ -6,7 +6,7 @@
 
 ## 链接协议（2026-11-02 按主线旧 App 补齐，`ChatLinks.kind`）
 
-- `http(s)`：在卡片里打开。飞书链接（`feishu.cn`、`larksuite.com`、`larkoffice.com` 及子域，`isLarkUrl`）例外：卡片里的网页没有飞书登录态，飞书会弹安全校验，所以没有原生视图的飞书链接直接拉起已安装的飞书 / Lark App（`launchLarkApp`，`feature/inbox` 的 `LarkAppLauncher.kt`）；原生文档阅读器和公司圈帖子本该切到网页时（点了「切换网页」，或阅读源已就绪但读取失败）也改为拉起 App 并收起卡片；阅读源还没到（连接还在建立）时阅读器停在「正在读取」等它，不切网页也不拉起 App（`LarkDocumentLink` 的 `awaitSource`）。没装 App 或 App 都不接时照旧在卡片里开网页。候选顺序和回退见 `docs/android/android.md`「Lark through extensions」。
+- `http(s)`：在卡片里打开。飞书链接（`feishu.cn`、`larksuite.com`、`larkoffice.com` 及子域，`isLarkUrl`）例外：卡片里的网页没有飞书登录态，飞书会弹安全校验，所以没有原生视图的飞书链接直接拉起已安装的飞书 / Lark App（`launchLarkApp`，`feature/inbox` 的 `LarkAppLauncher.kt`）；原生文档阅读器和公司圈帖子本该切到网页时（点了「切换网页」，或阅读源已就绪但读取失败）也改为拉起 App 并收起卡片；阅读源还没到（连接还在建立）时阅读器停在「正在读取」等它，不切网页也不拉起 App（`LarkDocumentLink` 的 `awaitSource`）。没装 App 或 App 都不接时照旧在卡片里开网页。没有飞书扩展、但 hub 用自己的 lark-cli 读文档（特性 `lark_docs`，hub 装了 lark-cli 就默认开启）时，文档也进原生阅读器（`LarkFeatures.docs`），只是没有详情、评论和图片；读取失败（lark-cli 未登录、无权限）同样改为拉起飞书。候选顺序和回退见 `docs/android/android.md`「Lark through extensions」。
 - `persona://session/<机器>/<会话>`、`persona://tab/persona|agents|inbox`（`assistant` 当 persona）、`persona://assistant`、`persona://inbox`：只做跳转（打开那个对话 / 切 tab，开着的卡片先收起），由外壳经 `LocalChatAppLinks` 接到导航。`persona://pair`、`persona://open` 在对话里点了不认（外部打开时才配对 / 直达）。
 - `mailto:`、`tel:`、其他 App 的协议、`intent:`：先确认（「写邮件？」「拨打电话？」「用其他 App 打开？」），再交给系统；`intent:` 去掉 component、selector、clip data 和所有 URI 授权标志，数据是 `persona:` / `intent:` / `content:` / `file:` 等或目标是本 App 的一律丢掉（`externalIntent`）。没有能打开的 App 时提示。
 - `content:` `file:` `javascript:` `data:` `about:` `blob:` `vbscript:`：不打开，弹「无法打开链接」。
@@ -30,7 +30,7 @@
 
 ## 验证与边界
 
-`ChatLarkAppLinkTest` 用真实卡片覆盖飞书链接拉起 App、没装 App 时照旧开网页、原生阅读器 ⋯ 的「在飞书中打开」和切网页时改拉起 App。`ChatLinksTest` 覆盖中文链接边界、Markdown 保护、和 iOS 逐字对照的标签与默认文字、读回旧格式、预加载的新鲜度和主机、协议分类、`persona://` 解析（含拒绝 pair / open）、外跳确认文案和 intent 目标的拒绝规则。
+`ChatLarkAppLinkTest` 用真实卡片覆盖飞书链接拉起 App、没装 App 时照旧开网页、原生阅读器 ⋯ 的「在飞书中打开」和切网页时改拉起 App，以及只有 `lark_docs` 的 hub 上文档留在阅读器、不出评论入口，读取失败时拉起飞书。`ChatLinksTest` 覆盖中文链接边界、Markdown 保护、和 iOS 逐字对照的标签与默认文字、读回旧格式、预加载的新鲜度和主机、协议分类、`persona://` 解析（含拒绝 pair / open）、外跳确认文案和 intent 目标的拒绝规则。
 
 网页登录状态来自 WebView，不注入 hub 凭据。限制内嵌登录的 OAuth 站点需用户从菜单打开浏览器，尚未接 Custom Tabs。选中菜单的实际顺序、渲染进程崩溃后的恢复要在真机 / 模拟器上确认（Chromium 每个版本填菜单的方式可能不同）；跨 iframe 的选区、性能未实测。
 

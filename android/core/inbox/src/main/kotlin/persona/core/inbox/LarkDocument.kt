@@ -59,11 +59,11 @@ sealed interface LarkNativeLink {
 }
 
 /**
- * The native view [url] opens in while the hub has what it reads ([lark], the Lark extension's features, #1530);
- * null: an ordinary web page, as every Feishu link is on a hub without the extension.
+ * The native view [url] opens in while the hub has what it reads ([lark], the Lark extension's features, #1530; a document
+ * also with the hub's own lark-cli, `lark_docs`, #22873); null: an ordinary web page.
  */
 fun larkNativeLink(url: String, lark: LarkFeatures): LarkNativeLink? = when {
-    lark.chats && isLarkDocumentUrl(url) -> LarkNativeLink.Document(url)
+    lark.docs && isLarkDocumentUrl(url) -> LarkNativeLink.Document(url)
     lark.moments -> LarkMoments.postId(url)?.let(LarkNativeLink::MomentsPost)
     else -> null
 }
@@ -112,7 +112,8 @@ fun parseLarkDocument(data: JsonObject): LarkDocument {
                 val start = attrs.number("start") ?: 1
                 visit(item, level + 1, when (type) { "orderedList" -> "${start + index}."; "taskList" -> "☐"; else -> "•" })
             }
-            "doc", "listItem", "taskItem", "blockquote", "column", "columns" -> children(n).forEachIndexed { index, child ->
+            "doc", "listItem", "taskItem", "blockquote", "column", "columns",
+            "table", "tableRow", "tableCell", "tableHeader" -> children(n).forEachIndexed { index, child ->
                 visit(child, level + 1, if (index == 0) marker else "")
             }
             "horizontalRule" -> out += LarkDocumentBlock("divider")

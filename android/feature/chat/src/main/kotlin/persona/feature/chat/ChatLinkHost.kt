@@ -196,7 +196,11 @@ fun ChatLinkHost(
                 }
             }
             LaunchedEffect(opening) { if (url != null) drag.animateTo(LinkDetent.Full) }
-            LaunchedEffect(closeRequest) { if (closeRequest > 0 && url != null) drag.animateTo(LinkDetent.Hidden) }
+            // A close may come before the card has settled open (a document read that fails at once): the card never left
+            // Hidden as far as settledValue knows, so the close lets the link go itself.
+            LaunchedEffect(closeRequest) {
+                if (closeRequest > 0 && url != null) { drag.animateTo(LinkDetent.Hidden); url = null; forwarded = null }
+            }
             LaunchedEffect(drag.settledValue) { if (drag.settledValue == LinkDetent.Hidden && !drag.isAnimationRunning) { url = null; forwarded = null } }
             content(if (url != null && drag.currentValue == LinkDetent.Peek) with(density) { (geometry.pixels - geometry.above).toDp() } * 0.6f else 0.dp)
             url?.let { target ->
