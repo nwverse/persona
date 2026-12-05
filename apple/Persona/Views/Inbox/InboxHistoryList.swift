@@ -71,9 +71,11 @@ struct InboxHistoryList: View {
                                 }
                             case .answer(let answer):
                                 InboxHistoryAnswerRow(answer: answer, timed: day.isToday, show: { shown = item }, open: open)
+                                    .listRowBackground(shown?.id == item.id ? Theme.accentTint : nil)
                                     .id(answer.id)
                             case .decision(let decision):
                                 InboxHistoryDecisionRow(decision: decision, timed: day.isToday, show: { shown = item }, open: open)
+                                    .listRowBackground(shown?.id == item.id ? Theme.accentTint : nil)
                                     .id(decision.id)
                             }
                         }
@@ -128,7 +130,8 @@ struct InboxHistoryList: View {
     }
 
     private func row(_ entry: AssistantNotificationEntry, timed: Bool, folded: Bool = false) -> some View {
-        InboxHistoryRow(entry: entry, timed: timed, folded: folded, focused: entry.id == landed,
+        // Picked out: the record a link landed on, and the line whose details are open (as the web marks it).
+        InboxHistoryRow(entry: entry, timed: timed, folded: folded, focused: entry.id == landed || shown?.id == entry.id,
                         show: { shown = .record(entry) }, open: open)
             .id(entry.id)
     }
