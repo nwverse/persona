@@ -180,6 +180,7 @@ go server/internal/assistant/task/routes core
 go server/internal/assistant/task/taskapp core
 go server/internal/assistant/todo/conflict core
 go server/internal/assistant/todo/mergetrain core
+go server/internal/assistant/todo/journey core
 go server/internal/assistant/todo/projection core
 go server/internal/assistant/todo/runtime core
 go server/internal/assistant/todo/state core
@@ -515,6 +516,7 @@ web web/src/features/todos core
 web web/src/features/todos/categories core
 web web/src/features/todos/detail core
 web web/src/features/todos/dialogs core
+web web/src/features/todos/journey core
 web web/src/features/todos/list core
 web web/src/features/todos/model core
 web web/src/features/todos/testdata core
