@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // An agy in a terminal no engine runs (Warp, Terminal…) holds its conversation's presence lock, and no pane the node
@@ -66,8 +67,9 @@ func agyOutsideHolders(ctx context.Context) map[string]agyHolder {
 		return nil
 	}
 	out, twice := map[string]agyHolder{}, map[string]bool{}
+	self := os.Getpid()
 	for pid, p := range procs {
-		if p.cmd != agyAgent || ctx.Err() != nil {
+		if p.cmd != agyAgent || procUnder(procs, pid, self) || ctx.Err() != nil {
 			continue
 		}
 		token := agyServerToken(ctx, pid)
@@ -109,11 +111,21 @@ func (n *Node) agyOutsideReachable(conversation string) bool {
 }
 
 // agyOutsideLS is the language server of the agy in a terminal that holds conversation now, when it was started with a
-// token of its own: the loopback address its own process serves it on, and that token.
+// token of its own: the loopback address its own process serves it on, and that token. Not when another agy has the
+// conversation open as well (agyBrainOpen): which of them shows it cannot be told, and the message would fork it.
 func agyOutsideLS(ctx context.Context, conversation string) (agyLS, bool) {
 	h, ok := agyOutsideHolders(ctx)[conversation]
 	if !ok {
 		return agyLS{}, false
+	}
+	open, ok := agyBrainOpen(ctx)
+	if !ok {
+		return agyLS{}, false
+	}
+	for _, pid := range open[conversation] {
+		if pid != h.pid {
+			return agyLS{}, false
+		}
 	}
 	for _, l := range agyListeners(ctx, h.pid) {
 		if l.pid != h.pid {
@@ -128,9 +140,12 @@ func agyOutsideLS(ctx context.Context, conversation string) (agyLS, bool) {
 }
 
 // agyOutsideCall sends a message to, or interrupts, a conversation an agy in a terminal no engine runs has open (above).
-// Not handled when that agy has no token the node can read: the caller refuses as before.
+// Not handled when that agy has no token the node can read: the caller refuses as before. A held message the manager
+// sends again (session.send_unseen) is answered as the companion's own rows answer it (runtimes_calls.go): delivered
+// when its line is seen, else unconfirmed, for the person to decide; it never goes twice. Without a token it is refused
+// as a first send is, with the way to make the terminal reachable.
 func (n *Node) agyOutsideCall(ctx context.Context, method, id string, params json.RawMessage, msg paneMessage) (any, error, bool) {
-	if method != "session.send" && method != "session.interrupt" {
+	if method != "session.send" && method != proto.MethodSessionSendUnseen && method != "session.interrupt" {
 		return nil, nil, false
 	}
 	conversation, ok := agyConversationID(id)
@@ -149,6 +164,14 @@ func (n *Node) agyOutsideCall(ctx context.Context, method, id string, params jso
 	}
 	if n.agyCompanionDriving(conversation) { // as agyTerminalDirect: never into the companion's own turn
 		return nil, refusal(notDelivered, i18n.T(i18n.Default, "rpc-errors.not_delivered"), map[string]any{"reason": "agy_acp_active"}), true
+	}
+	if method == proto.MethodSessionSendUnseen {
+		var opts sendOpts
+		_ = json.Unmarshal(params, &opts)
+		if n.checkEcho(ctx, id, opts.ClientMsgID).state == proto.EchoSeen {
+			return map[string]any{"ok": true}, nil, true
+		}
+		return nil, echoUnconfirmed(), true
 	}
 	if method == "session.interrupt" {
 		err := agyOutsideError(ls.cancelCascadeInvocation(ctx, conversation))
