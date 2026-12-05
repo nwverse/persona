@@ -2,6 +2,7 @@
   "bash_source": "送信元：{origin} · {session}",
   "decision_view_source": "チャットで表示",
   "decision_skip_label": "スキップ",
+  "more_actions": "その他の操作",
   "decision_collapse": "折りたたむ",
   "decision_skip_terminal": "このリクエストはスキップできません。「チャットで返信」から回答してください。",
   "decision_skip_terminal_chat": "このリクエストは「チャットで返信」で処理してください。",

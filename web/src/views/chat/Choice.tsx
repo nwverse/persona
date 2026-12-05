@@ -1,7 +1,7 @@
 // A question's option, as the question card and "Change answer" (Delegated.tsx) draw it.
 import type { ReactNode } from "react";
 import { optionDisplay } from "../../lib/tool-detail";
-import { cx } from "../../ui/atoms";
+import { cx, Spinner } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 import { RecommendedTag } from "../../ui/RecommendedTag";
 
@@ -45,6 +45,8 @@ export interface ChoiceProps {
    *  ringed, and `desc` beside the label when the whole sentence fits there, else on the next line — never cut.
    *  Without it the option keeps the terminal dialog's look (a mark and the description under the label). */
   row?: boolean;
+  /** A row whose press is the answer, on its way: a spinner at the row's end, as a decision's row shows (row only). */
+  sending?: boolean;
   className?: string;
   onClick?: () => void;
   /** Controlled selection toggle callback invoked with `!on` on activation. */
@@ -65,6 +67,7 @@ export function Choice({
   disabled = false,
   marker = false,
   row = false,
+  sending = false,
   className,
   onClick,
   onChange,
@@ -105,7 +108,8 @@ export function Choice({
           <span className="shrink-0 text-meta font-semibold whitespace-nowrap">{shown.text}{tags}</span>
           {desc && <span className={cx("min-w-0 grow text-label [overflow-wrap:anywhere]", on ? "opacity-80" : "text-ink-2")}>{desc}</span>}
         </span>
-        {/* a press answers: no "›", which opens something everywhere else */}
+        {/* a press answers: no "›", which opens something everywhere else; only the answer on its way shows here */}
+        {sending && <Spinner />}
       </button>
     );
   }

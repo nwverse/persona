@@ -3,11 +3,27 @@
 // ("Question") and where it comes from — the question's own header when the card names no source — never the topic in
 // the kind's place; its options are the decision's rows: a filled row each, the recommended one ringed, what an option
 // leads to beside its label when it fits and on the next line when not, never cut, and no "›" (a press answers).
+// "Leave to computer" stays in its header (#23385) where the hub offers it; Skip and View in Chat are in its ⋯.
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+vi.hoisted(() => {
+  window.matchMedia ??= ((query: string) => ({ matches: false, media: query, onchange: null, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {}, dispatchEvent: () => false })) as typeof window.matchMedia;
+});
+const ops = vi.hoisted(() => ({ calls: [] as { path: string; body: Record<string, unknown> }[], fail: false, hold: false }));
+vi.mock("../../lib/ops", () => ({
+  apiOp: vi.fn(async (path: string, init: { json: Record<string, unknown> }) => {
+    ops.calls.push({ path, body: init.json });
+    if (ops.hold) await new Promise(() => {});
+    if (ops.fail) throw new Error("hub away");
+    return {};
+  }),
+}));
 
 import { PendingCards } from "./Interactions";
+import { DecisionPager } from "../assistant/DecisionPager";
+import { useDecisionPager } from "../assistant/decision-dock";
 import { getState, reset, upsertSession, useStore } from "../../lib/store";
 import { t } from "../../i18n";
 import type { Interaction, Session } from "../../lib/types";
@@ -18,6 +34,7 @@ await loadPages();
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 const longEffect = "Runs the whole smoke suite against staging first, which takes about twenty minutes, then ships if it passes";
+// as a terminal's AskUserQuestion reaches the hub (node hooks): cancellable, and handed back to the terminal
 const question = {
   id: "ix_shell_question",
   machine_id: "box",
@@ -44,8 +61,12 @@ function Dock() {
 
 let host: HTMLDivElement;
 let root: Root;
+const flush = async () => {
+  for (let i = 0; i < 5; i++) await act(async () => { await Promise.resolve(); });
+};
 
 beforeEach(() => {
+  Object.assign(ops, { calls: [], fail: false, hold: false });
   upsertSession({ machine_id: "box", session_id: "agent", title: "Deploy agent", status: "idle", state: "needs_you", capabilities: { read: true, send: true, approve: true } } as Session);
   Object.assign(getState(), { interactions: [question], answered: {} });
   host = document.createElement("div");
@@ -59,17 +80,21 @@ afterEach(() => {
   reset();
 });
 
+const card = () => host.querySelector<HTMLElement>("[data-pending-card]")!;
 const options = () => [...host.querySelectorAll<HTMLButtonElement>("button[data-tap-answer]")];
+const handBack = () => card().querySelector<HTMLButtonElement>(`button[aria-label="${t("chat-interactions.hand_back")}"]`);
+const more = () => card().querySelector<HTMLButtonElement>(`button[aria-label="${t("chat-interactions.more_actions")}"]`);
+const menuRows = () => [...document.querySelectorAll<HTMLButtonElement>("[role=menuitem]")];
+const plainButton = (label: string) => [...card().querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.trim() === label);
 
 describe("a question card in the shared card shell", () => {
   it("says it is a question in its header, then what it is about, not the topic in the kind's place", () => {
     act(() => root.render(<Dock />));
-    const card = host.querySelector<HTMLElement>("[data-pending-card]")!;
-    const header = card.querySelector<HTMLElement>(".text-label")!;
+    const header = card().querySelector<HTMLElement>(".text-label")!;
     expect(header.textContent).toContain(t("chat-interactions.question"));
     // no source named on the card: the question's own header stands after the kind
     expect(header.textContent).toContain("Deploy");
-    expect(card.textContent).toContain("Ship to staging first, or straight to production?");
+    expect(card().textContent).toContain("Ship to staging first, or straight to production?");
   });
 
   it("draws its options as the decision's rows: filled, the recommended one ringed, no trailing mark", () => {
@@ -91,5 +116,76 @@ describe("a question card in the shared card shell", () => {
     expect(effect.className).not.toMatch(/line-clamp|truncate|basis-/);
     expect(effect.className).toContain("grow");
     expect(effect.parentElement!.className).toContain("flex-wrap");
+  });
+
+  it("shows the answer on its way on the pressed row only", async () => {
+    // its own card: the answer never arrives, and stays on its way for this id (lib/card-answer.ts)
+    ops.hold = true;
+    Object.assign(getState(), { interactions: [{ ...question, id: "ix_shell_sending" }] });
+    act(() => root.render(<Dock />));
+    act(() => options()[1].click());
+    await flush();
+    const [first, second] = options();
+    expect(second.querySelector(".busy-motion")).not.toBeNull();
+    expect(first.querySelector(".busy-motion")).toBeNull();
+  });
+});
+
+describe("a question card's secondary actions", () => {
+  it("keeps Leave to computer in its header, beside the kind", () => {
+    act(() => root.render(<Dock />));
+    expect(handBack()).not.toBeNull();
+    expect(handBack()!.closest("[data-card-kicker-row]")).not.toBeNull();
+  });
+
+  it("has no Leave to computer where the hub offers none (a question Persona asks itself)", () => {
+    Object.assign(getState(), { interactions: [{ ...question, no_hand_back: true }] });
+    act(() => root.render(<Dock />));
+    expect(handBack()).toBeNull();
+    // still put aside through Skip, in its ⋯
+    expect(more()).not.toBeNull();
+  });
+
+  it("lists Skip in its ⋯, not on the card, and skips it from there", async () => {
+    act(() => root.render(<Dock />));
+    expect(plainButton(t("chat-interactions.decision_skip_label"))).toBeUndefined();
+    act(() => more()!.click());
+    expect(menuRows().map((r) => r.textContent?.trim())).toEqual([t("chat-interactions.decision_skip_label")]);
+    act(() => menuRows()[0].click());
+    await flush();
+    expect(ops.calls).toEqual([{ path: `/interactions/${question.id}/resolve`, body: { cancel: true } }]);
+  });
+
+  it("says a skip that failed on the card, in view", async () => {
+    ops.fail = true;
+    act(() => root.render(<Dock />));
+    act(() => more()!.click());
+    act(() => menuRows()[0].click());
+    await flush();
+    const alert = card().querySelector("[data-card-notes] [role=alert]");
+    expect(alert?.textContent).toBe(t("chat-interactions.send_failed", { error: "hub away" }));
+  });
+
+  it("in To decide keeps Leave to computer in its header beside Skip, and lists View in Chat in the same ⋯", () => {
+    const openSource = vi.fn();
+    function PagerHarness() {
+      const pager = useDecisionPager([{ interaction: question }]);
+      return <DecisionPager pager={pager} id="test-pager" conversation="main" openSource={openSource} />;
+    }
+    act(() => root.render(<PagerHarness />));
+    expect(handBack()).not.toBeNull();
+    expect(handBack()!.closest("[data-card-kicker-row]")).not.toBeNull();
+    expect(host.querySelector("[data-decision-actions]")).toBeNull();
+    act(() => more()!.click());
+    expect(menuRows().map((r) => r.textContent?.trim())).toEqual([t("chat-interactions.decision_skip_label"), t("chat-interactions.decision_view_source")]);
+    act(() => menuRows()[1].click());
+    expect(openSource).toHaveBeenCalledTimes(1);
+  });
+
+  it("has no ⋯ when there is nothing to put in it", () => {
+    Object.assign(getState(), { interactions: [{ ...question, can_cancel: false }] });
+    act(() => root.render(<Dock />));
+    expect(more()).toBeNull();
+    expect(handBack()).not.toBeNull();
   });
 });
