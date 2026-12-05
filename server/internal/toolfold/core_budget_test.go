@@ -86,7 +86,9 @@ func TestSceneCoreByteBudgets(t *testing.T) {
 		{SceneOrdinary, OrdinaryCoreBudget, 17_000},
 		{SceneSpace, SpaceCoreBudget, 17_000},
 		{SceneAgent, AgentCoreBudget, 11_500},
-		{SceneAgentLeader, AgentLeaderCoreBudget, 21_500},
+		// Measured 25,575 bytes at merge base 5773b594 (see AgentLeaderCoreBudget comment); 27_000 is the
+		// tight growth-review bound above the pinned size, 28 KiB the hard cap.
+		{SceneAgentLeader, AgentLeaderCoreBudget, 27_000},
 	}
 	for _, tc := range cases {
 		t.Run(tc.scene.Name(), func(t *testing.T) {

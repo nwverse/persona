@@ -69,14 +69,17 @@ var (
 )
 
 // Scene byte budgets for the fixed core sets (the #23568 design). The budget test measures the real compact
-// definitions with prompts.Tool and fails if a core grows past its cap. Caps are in bytes (KiB).
+// definitions with prompts.Tool and fails if a core grows past its cap. Caps are in bytes (KiB). The AgentLeader
+// cap was re-baselined to 28 KiB at merge base 5773b594: its six contract-fixed tools (== assistantwire.AgentOwnTools)
+// measure 25,575 en compact bytes there (the design's 20,357 was measured at the older f674b2ed base; the growth
+// is upstream task_plan/task_review schema content, not a change to the core list). The cap still blocks growth.
 const (
 	MainCoreBudget        = 40 * 1024
 	LeaderCoreBudget      = 60 * 1024
 	OrdinaryCoreBudget    = 18 * 1024
 	SpaceCoreBudget       = 18 * 1024
 	AgentCoreBudget       = 12 * 1024
-	AgentLeaderCoreBudget = 22 * 1024
+	AgentLeaderCoreBudget = 28 * 1024
 )
 
 // SceneBudget returns the pinned core byte budget for a folding scene, or 0 for scenes that do not use a new core

@@ -193,7 +193,7 @@ func TestLegacyBranchKeyNames(t *testing.T) {
 		"agent_transfer", "leader_progress", "todo_create", "ask_escalate", "direction_name", // leader only
 		"page",                                                // page routine
 		"task_list", "task_get", "task_create", "task_update", // kernel eager
-		"agent_archive", "todo_get", "todo_list", "todo_create", // kernel forces deferred
+		"agent_archive", "agent_supervise", "task_scope", "todo_get", "todo_list", "todo_update", "todo_create", // kernel forces deferred
 		"inbox_move", "computer_run", // never core
 		"todo_get", "task_plan", "grantSafe-probe",
 	}
