@@ -567,8 +567,7 @@ func agyModelRunAgentMarkdown(system string) string {
 		body = "Respond directly to the user's request."
 	}
 	// Frontmatter security boundaries:
-	// - tools: []: removes every built-in tool (file read/write/edit, shell run_command, search_web, read_url_content,
-	//   invoke_subagent, define_subagent, swarm, run_workflow, schedule, browser) from model declarations.
+	// - tools: []: clears the custom agent's tool allowlist. The CLI can still declare its own task management helper.
 	// - mainAgent: true, subagent: false: allows selection via --agent while disallowing subagent invocation.
 	// - commandExecutionPolicy: off: disables terminal command execution at the agent policy layer.
 	// - mcpServers: [], skills: [], plugins: []: prevents loading any MCP tools, skills, or plugins for this agent.
