@@ -229,7 +229,8 @@ struct IntegrationsAdapterTests {
 
         // Roster call sends no manager header; every assistant/domain call sends X-Persona-Manager.
         let capturedManagers = await state.capturedManagers
-        #expect(capturedManagers.first == nil)
+        let firstManager = try #require(capturedManagers.first)
+        #expect(firstManager == nil)
         #expect(capturedManagers.dropFirst().allSatisfy { $0 == "assistant" })
     }
 
