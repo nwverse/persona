@@ -255,20 +255,28 @@ type limit struct {
 // Judge holds findings and counts to the lists: frozen names suppress what they name, and a count may not rise above
 // its count line plus its allowances whose types are in the tree. Given base (a merge base whose lists have landed),
 // a count may not rise above its count there either, plus the allowances the merge base's baseline lists whose types
-// it lacks; the packages files moved between are held together (Base); and a list line the merge base's lists lack
-// fails unless a move carried it. Every other finding fails. pkgs names what exists, for the notices. scope limits it
-// to one package, as the hook runs.
+// it lacks; the packages files moved between are held together (Base), their record count raised by the records the
+// moves exported (Base.exports), which a notice names; and a list line the merge base's lists lack fails unless a
+// move carried it. Every other finding fails. pkgs names what exists, for the notices and the moved files' types.
+// scope limits it to one package, as the hook runs.
 func Judge(findings []Finding, counts []Count, pkgs []*Pkg, lists Lists, base *Base, scope string) Verdict {
 	var v Verdict
 	in := func(key string) bool { return scope == "" || key == scope }
+	now := Measured(findings, counts)
 	var g groups
+	var carried map[string][]string
 	if base != nil {
 		g = newGroups(base.Moves)
 	}
 	if scope == "" {
 		v.Failures = append(v.Failures, lists.Problems...)
 		if base != nil {
-			v.Failures = append(v.Failures, base.added(lists, g)...)
+			var err error
+			if carried, err = base.exports(now, pkgs, g); err != nil {
+				v.Failures = append(v.Failures, "the files the moves moved: "+err.Error())
+			}
+			v.Failures = append(v.Failures, base.added(lists, g, carried)...)
+			v.Notices = append(v.Notices, exportNotices(g, carried)...)
 		}
 	}
 	// Frozen names: the undeclared packages and the legacy edges.
@@ -305,7 +313,6 @@ func Judge(findings []Finding, counts []Count, pkgs []*Pkg, lists Lists, base *B
 			groupsByID[id] = append(groupsByID[id], f)
 		}
 	}
-	now := Measured(findings, counts)
 	byID := map[string]Count{}
 	for _, c := range counts {
 		id := c.Key + " " + c.Rule
@@ -370,7 +377,7 @@ func Judge(findings []Finding, counts []Count, pkgs []*Pkg, lists Lists, base *B
 			"falls; fix the code the lines above name (if it only moved here, "+movesHint+" carries its lines)")
 	}
 	if base != nil && scope == "" {
-		v.Failures = append(v.Failures, base.movedRises(now, lists, g, byID, groupsByID)...)
+		v.Failures = append(v.Failures, base.movedRises(now, lists, g, carried, byID, groupsByID)...)
 	}
 	// What can be tidied: a count under its line, an allowance whose type landed, one still waiting for its PRs.
 	for _, id := range ids {

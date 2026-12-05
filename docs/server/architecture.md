@@ -705,12 +705,15 @@ Code that moves takes its lines along. A change that moves a package's files wit
 `python3 scripts/test/name_freezes.py moves`: from git's renames of `.go` files under `server/` since its merge base
 with `origin/main`, it puts the packages a frozen one's files went to in `undeclared.txt` in its place, renames the
 moved imports in `legacy_edges.txt`, and sets the counts of the packages files moved between to their counts now,
-provided their total has not risen; a waiting allowance of a package that is gone goes to the package most of its
-files went to. With a base, the packages files moved between are held together: their total no higher than at the
-merge base, their lines' room no more than it was, and a name the merge base's lists lack passes only as one a move
-carried. A move that also adds a record
-therefore still fails. The failures of a moved package whose lines were not carried name the command, and a legacy
-core that moves is renamed in `legacyCores` in the same change.
+provided their total has not risen beyond the records the move exported (below); a waiting allowance of a package that
+is gone goes to the package most of its files went to. With a base, the packages files moved between are held
+together: their total no higher than at the merge base, their lines' room no more than it was, and a name the merge
+base's lists lack passes only as one a move carried. A record a move exports is carried too: a file git renamed into
+another package carries as many of its new records as it had struct types with an unexported name or no exported
+field that none of those packages still declares uncounted, since code that leaves a package must export what the
+package still uses (#23574). A move that also adds a record, one in a file git does not see as renamed, or a copy
+whose original stays therefore still fails. The failures of a moved package whose lines were not carried name the
+command, and a legacy core that moves is renamed in `legacyCores` in the same change.
 
 The day the rules landed, the open PRs' additions to the record and named-primitive counts became allowances,
 `<key> <rule> <Type> #PR ...`, each naming the type a PR adds. An allowance adds one to its count's limit only while

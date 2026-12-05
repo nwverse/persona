@@ -102,6 +102,34 @@ func Ratchets(pkgs []*Pkg, idx Index) ([]Count, error) {
 	return out, nil
 }
 
+// structs is the struct types the production files of pkgs that keep selects declare, found as Ratchets finds them,
+// by file (its path under the root): each one's name, and whether its shape is a record's (an exported name and an
+// exported field), the shape app-exported-record counts. It parses the files.
+func structs(pkgs []*Pkg, keep func(rel string) bool) (map[string]map[string]bool, error) {
+	out := map[string]map[string]bool{}
+	for _, p := range pkgs {
+		for _, f := range p.Files {
+			if f.Test || !keep(f.Rel) {
+				continue
+			}
+			if err := f.parse(); err != nil {
+				return nil, err
+			}
+			names := map[string]bool{}
+			ast.Inspect(f.ast, func(n ast.Node) bool {
+				if x, ok := n.(*ast.TypeSpec); ok && x.Assign == 0 {
+					if st, ok := x.Type.(*ast.StructType); ok {
+						names[x.Name.Name] = exported(x.Name.Name) && exportedField(st)
+					}
+				}
+				return true
+			})
+			out[f.Rel] = names
+		}
+	}
+	return out, nil
+}
+
 // exportedField says whether a struct type has an exported field, an embedded exported type included.
 func exportedField(st *ast.StructType) bool {
 	for _, f := range st.Fields.List {

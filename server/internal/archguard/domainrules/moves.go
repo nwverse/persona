@@ -3,12 +3,12 @@ package domainrules
 import "strings"
 
 // movesHint is how the lists follow code that moved between packages: it carries their lines along git's renames
-// (Carried), and adds no room.
+// (Carried), and adds no room beyond the records a move exported.
 const movesHint = "python3 scripts/test/name_freezes.py moves"
 
-// A Move is one .go file git found renamed since the merge base: the package directory it was in there, and the one
-// it is in now, both under the root.
-type Move struct{ From, To string }
+// A Move is one .go file git found renamed since the merge base: the package directory it was in there and the one
+// it is in now, and the file's path there and now, all under the root.
+type Move struct{ From, To, Old, New string }
 
 // A Base is what a change is held to besides its own lists, given a merge base whose lists have landed: the counts
 // there, its lists, and the files the change moved. A count may not rise above its count at the merge base, and the
@@ -17,6 +17,135 @@ type Base struct {
 	Measure Measure // the merge base's tree, measured with its files put back
 	Lists   Lists   // the merge base's undeclared.txt, legacy_edges.txt and baseline.txt
 	Moves   []Move
+	Structs map[string]map[string]bool // the struct types the moved files declared there (MovedStructs)
+}
+
+// recordRule is the count a move may carry a record into although the move exported it (Base.exports).
+const recordRule = "app-exported-record"
+
+// MovedStructs is the struct types each file of moves declared in pkgs, the merge base's tree, by its path there:
+// each one's name, and whether its shape was a record's (an exported name and an exported field). Base.Structs.
+func MovedStructs(pkgs []*Pkg, moves []Move) (map[string]map[string]bool, error) {
+	old := map[string]bool{}
+	for _, m := range moves {
+		old[m.Old] = true
+	}
+	return structs(pkgs, func(rel string) bool { return old[rel] })
+}
+
+// exports is, by group ("<group> app-exported-record"), the records the moves carried although the move exported
+// them. A file renamed from one package directory to another carries as many of the records it counts now that the
+// group's packages did not count at the merge base as it had struct types there that were no record (an unexported
+// name, or no exported field) and that the group's packages no longer declare uncounted under that name: the types
+// the move exported or renamed. A record a moved file adds beyond those, one in a file that is no rename, one whose
+// original the group still declares uncounted (a copy) and one outside the moves' groups are new, and only the
+// merge base holds them. The records named like a type the file had (Foo for foo) are taken first, for the messages.
+func (b *Base) exports(now Measure, pkgs []*Pkg, g groups) (map[string][]string, error) {
+	out := map[string][]string{}
+	nowStructs, err := structs(pkgs, func(rel string) bool { return g.moved(dirOf(rel)) })
+	if err != nil {
+		return nil, err
+	}
+	counted := func(m Measure, dir, name string) bool { return m.Names[dir+" "+recordRule][name] }
+	had := map[string]bool{} // "<group> <name>": a record the group's packages counted at the merge base
+	for id, names := range b.Measure.Names {
+		if key, rule, _ := strings.Cut(id, " "); rule == recordRule && g.moved(key) {
+			for name := range names {
+				had[g.of(key)+" "+name] = true
+			}
+		}
+	}
+	kept := map[string]bool{} // "<group> <name>": a struct type the group's packages declare now and do not count
+	for file, names := range nowStructs {
+		for name := range names {
+			if dir := dirOf(file); !counted(now, dir, name) {
+				kept[g.of(dir)+" "+name] = true
+			}
+		}
+	}
+	for _, m := range b.Moves {
+		if m.From == m.To {
+			continue
+		}
+		group := g.of(m.To)
+		var added, freed []string
+		for name := range nowStructs[m.New] {
+			if counted(now, m.To, name) && !had[group+" "+name] {
+				added = append(added, name)
+			}
+		}
+		for name, record := range b.Structs[m.Old] {
+			if !record && !kept[group+" "+name] {
+				freed = append(freed, name)
+			}
+		}
+		out[group+" "+recordRule] = append(out[group+" "+recordRule], paired(added, freed)...)
+	}
+	for _, names := range out {
+		sortStrings(names)
+	}
+	return out, nil
+}
+
+// exportNotices says, for each group the moves carried records into although they exported them (Base.exports),
+// how many and which, so that a count line that rises by them is read as carried.
+func exportNotices(g groups, carried map[string][]string) []string {
+	var gids []string
+	for gid, names := range carried {
+		if len(names) > 0 {
+			gids = append(gids, gid)
+		}
+	}
+	sortStrings(gids)
+	var out []string
+	for _, gid := range gids {
+		group, rule, _ := strings.Cut(gid, " ")
+		var keys []string
+		for d, r := range g {
+			if r == group {
+				keys = append(keys, d)
+			}
+		}
+		sortStrings(keys)
+		n := itoa(len(carried[gid]))
+		out = append(out, strings.Join(keys, ", ")+" "+rule+": "+n+" records the moves exported are carried: the "+
+			"merge base declared them in the moved files with an unexported name or no exported field, so their count "+
+			"and lines may rise by "+n+" ("+movesHint+" writes the lines): "+strings.Join(carried[gid], ", "))
+	}
+	return out
+}
+
+// paired is as many of added as there are freed, the ones named like one of freed (Foo for foo or Foo) first.
+func paired(added, freed []string) []string {
+	sortStrings(added)
+	left := map[string]bool{}
+	for _, f := range freed {
+		left[f] = true
+	}
+	var out, rest []string
+	for _, a := range added {
+		f := strings.ToLower(a[:1]) + a[1:]
+		if !left[f] {
+			f = a
+		}
+		if left[f] {
+			delete(left, f)
+			out = append(out, a)
+		} else {
+			rest = append(rest, a)
+		}
+	}
+	for _, a := range rest {
+		if len(left) == 0 {
+			break
+		}
+		for f := range left {
+			delete(left, f)
+			break
+		}
+		out = append(out, a)
+	}
+	return out
 }
 
 // groups is the package directories the moves connect: moved code takes its counts and its frozen names along, so the
@@ -92,10 +221,11 @@ func (g groups) edgeMoved(name string) bool {
 
 // added is what the lists have that the merge base's lack and no move carried: undeclared and frozen-import names,
 // allowances, and room in a count: a count line and the allowances beside it may give no more room than the merge
-// base's did, the packages files moved between taken together. A line comes only from the change that adds a list,
-// the day it lands; after that it is the merge base's, or it followed code that moved, and a count's room only falls
-// (lower_baselines.py taking an allowance into its count keeps it the same).
-func (b *Base) added(l Lists, g groups) []string {
+// base's did, the packages files moved between taken together, and the records the moves exported (carried). A line
+// comes only from the change that adds a list, the day it lands; after that it is the merge base's, or it followed
+// code that moved, and a count's room only falls (lower_baselines.py taking an allowance into its count keeps it the
+// same).
+func (b *Base) added(l Lists, g groups, carried map[string][]string) []string {
 	var out []string
 	for _, e := range l.Undeclared.Entries {
 		if !b.carriesName(b.Lists.Undeclared, e.Name, g.of) {
@@ -118,14 +248,14 @@ func (b *Base) added(l Lists, g groups) []string {
 				"and none is added since")
 		}
 	}
-	return append(out, b.roomRises(l, g)...)
+	return append(out, b.roomRises(l, g, carried)...)
 }
 
 // roomRises is the counts whose lines give more room than the merge base's: a count line's count plus one for each
 // allowance beside it that the merge base lists (one it does not list fails on its own), summed over the packages
-// files moved between. Without it, a raised or new count line would pass wherever a base holds the count and give
-// room wherever none does.
-func (b *Base) roomRises(l Lists, g groups) []string {
+// files moved between, the records the moves exported (carried) added to the merge base's. Without it, a raised or
+// new count line would pass wherever a base holds the count and give room wherever none does.
+func (b *Base) roomRises(l Lists, g groups, carried map[string][]string) []string {
 	room := func(bl Baseline, listed func(BaselineEntry) bool) (map[string]int, map[string][]BaselineEntry, []string) {
 		total, lines := map[string]int{}, map[string][]BaselineEntry{}
 		var order []string
@@ -150,7 +280,8 @@ func (b *Base) roomRises(l Lists, g groups) []string {
 	then, _, _ := room(b.Lists.Baseline, func(BaselineEntry) bool { return true })
 	var out []string
 	for _, gid := range order {
-		if now[gid] <= then[gid] {
+		exported := len(carried[gid])
+		if now[gid] <= then[gid]+exported {
 			continue
 		}
 		var at []string
@@ -164,10 +295,13 @@ func (b *Base) roomRises(l Lists, g groups) []string {
 				keys = append(keys, e.Key)
 			}
 		}
+		gives := "the " + itoa(then[gid]) + " the merge base's baseline gives"
+		if exported > 0 {
+			gives += " and the " + itoa(exported) + " records the moves exported"
+		}
 		out = append(out, baselineFile+" line "+strings.Join(at, ", ")+": "+strings.Join(keys, ", ")+" "+rule+
-			" gives room for "+itoa(now[gid])+", more than the "+itoa(then[gid])+" the merge base's baseline gives: "+
-			"a count's line only falls, so put it back and fix the code its count names; code that only moved here "+
-			"carries its lines with "+movesHint)
+			" gives room for "+itoa(now[gid])+", more than "+gives+": a count's line only falls, so put it back "+
+			"and fix the code its count names; code that only moved here carries its lines with "+movesHint)
 	}
 	return out
 }
@@ -213,9 +347,11 @@ func (b *Base) fresh(allowed []BaselineEntry, g groups, keys []string) int {
 }
 
 // movedRises is the failures of the groups whose counts rose: with a base, the packages files moved between are held
-// together to their total at the merge base, plus the room their allowances give, since moved code carries its count.
-// byID and found are the counts and the findings by "<key> <rule>", for the lines that name what was counted.
-func (b *Base) movedRises(now Measure, lists Lists, g groups, byID map[string]Count, found map[string][]Finding) []string {
+// together to their total at the merge base, plus the room their allowances give and the records the moves exported
+// (carried), since moved code carries its count. byID and found are the counts and the findings by "<key> <rule>", for
+// the lines that name what was counted; a record count's line names the records new since the merge base too.
+func (b *Base) movedRises(now Measure, lists Lists, g groups, carried map[string][]string, byID map[string]Count,
+	found map[string][]Finding) []string {
 	type total struct {
 		now, base int
 		keys      []string
@@ -260,7 +396,8 @@ func (b *Base) movedRises(now Measure, lists Lists, g groups, byID map[string]Co
 	for _, gid := range order {
 		t := totals[gid]
 		_, rule, _ := strings.Cut(gid, " ")
-		top := t.base + b.fresh(t.allowed, g, t.keys)
+		exported := carried[gid]
+		top := t.base + b.fresh(t.allowed, g, t.keys) + len(exported)
 		if t.now <= top {
 			continue
 		}
@@ -280,14 +417,44 @@ func (b *Base) movedRises(now Measure, lists Lists, g groups, byID map[string]Co
 			}
 		}
 		keys := strings.Join(t.keys, ", ")
-		if pos != "" {
-			out = append(out, pos+":1: "+message(rule, keys+" add "+countWhat(rule)+" (count "+itoa(t.now)+" > "+
-				itoa(top)+" together)")+". Counted: "+strings.Join(counted, ", ")+".")
+		over, above := itoa(top)+" together", "their "+itoa(top)+" at the merge base"
+		if len(exported) > 0 {
+			over = itoa(top) + " together: " + itoa(top-len(exported)) + " at the merge base and " +
+				itoa(len(exported)) + " records the moves exported"
+			above = "their " + itoa(top-len(exported)) + " at the merge base and the " + itoa(len(exported)) +
+				" records the moves exported (" + strings.Join(exported, ", ") + ")"
 		}
-		out = append(out, keys+" "+rule+": "+itoa(t.now)+" now together, above their "+itoa(top)+" at the merge base: "+
-			"code that moves carries its count, and the packages it moved between are held together, so the count "+
-			"only falls; fix the code the lines above name")
+		if pos != "" {
+			line := pos + ":1: " + message(rule, keys+" add "+countWhat(rule)+" (count "+itoa(t.now)+" > "+over+")") +
+				". Counted: " + strings.Join(counted, ", ") + "."
+			if fresh := b.recordsAdded(now, t.keys, exported); rule == recordRule && len(fresh) > 0 {
+				line += " New since the merge base, and no move exported them: " + strings.Join(fresh, ", ") + "."
+			}
+			out = append(out, line)
+		}
+		out = append(out, keys+" "+rule+": "+itoa(t.now)+" now together, above "+above+": code that moves carries "+
+			"its count, and the packages it moved between are held together, so the count only falls; fix the code "+
+			"the lines above name")
 	}
+	return out
+}
+
+// recordsAdded is the records keys' packages count now that none of them counted at the merge base and that are not
+// among exported, sorted.
+func (b *Base) recordsAdded(now Measure, keys, exported []string) []string {
+	var out []string
+	for _, k := range keys {
+		for name := range now.Names[k+" "+recordRule] {
+			had := contains(exported, name) || contains(out, name)
+			for _, o := range keys {
+				had = had || b.Measure.Names[o+" "+recordRule][name]
+			}
+			if !had {
+				out = append(out, name)
+			}
+		}
+	}
+	sortStrings(out)
 	return out
 }
 
@@ -295,14 +462,21 @@ func (b *Base) movedRises(now Measure, lists Lists, g groups, byID map[string]Co
 type ListTexts struct{ Undeclared, Edges, Baseline string }
 
 // Carried is the lists' texts with what moved carried along (python3 scripts/test/name_freezes.py moves, from git's
-// renames since the merge base). In each group of directories the moves connect: undeclared.txt lists the group's
-// packages that declare no layer, if it listed one of the group's before; legacy_edges.txt holds the group's frozen
-// imports under their names now, if it held them before; and baseline.txt's count lines become the group's counts now,
-// if its lines held them all before, the allowances whose types are in the tree taken in, and a waiting allowance of
-// a package that is gone moves to the package most of its files went to. It adds no room: a group whose counts rose
-// keeps its lines, and the check fails on it.
-func Carried(t ListTexts, l Lists, findings []Finding, counts []Count, pkgs []*Pkg, moves []Move) ListTexts {
+// renames since the merge base, base.Moves). In each group of directories the moves connect: undeclared.txt lists the
+// group's packages that declare no layer, if it listed one of the group's before; legacy_edges.txt holds the group's
+// frozen imports under their names now, if it held them before; and baseline.txt's count lines become the group's
+// counts now, if its lines held them all before, with the records the moves exported (Base.exports), the allowances
+// whose types are in the tree taken in, and a waiting allowance of a package that is gone moves to the package most
+// of its files went to. It adds no other room: a group whose counts rose beyond that keeps its lines, and the check
+// fails on it.
+func Carried(t ListTexts, l Lists, findings []Finding, counts []Count, pkgs []*Pkg, base *Base) (ListTexts, error) {
+	moves := base.Moves
 	g := newGroups(moves)
+	now := Measured(findings, counts)
+	exported, err := base.exports(now, pkgs, g)
+	if err != nil {
+		return t, err
+	}
 	exists, bare := map[string]bool{}, map[string]bool{}
 	for _, p := range pkgs {
 		exists[p.Rel] = true
@@ -362,12 +536,13 @@ func Carried(t ListTexts, l Lists, findings []Finding, counts []Count, pkgs []*P
 	}
 	out.Edges = renamed(t.Edges, l.Edges, drop, add)
 
-	out.Baseline = carriedBaseline(t.Baseline, l.Baseline, Measured(findings, counts), g, exists, moves)
-	return out
+	out.Baseline = carriedBaseline(t.Baseline, l.Baseline, now, g, exists, moves, exported)
+	return out, nil
 }
 
 // carriedBaseline is Carried on baseline.txt: see there.
-func carriedBaseline(text string, b Baseline, now Measure, g groups, exists map[string]bool, moves []Move) string {
+func carriedBaseline(text string, b Baseline, now Measure, g groups, exists map[string]bool, moves []Move,
+	carried map[string][]string) string {
 	type total struct {
 		lines, now int
 		allowed    []BaselineEntry
@@ -414,8 +589,9 @@ func carriedBaseline(text string, b Baseline, now Measure, g groups, exists map[
 		return best
 	}
 	carries := func(e BaselineEntry) bool {
-		t := totals[g.of(e.Key)+" "+e.Rule]
-		return t != nil && g.moved(e.Key) && t.now <= t.lines+len(t.allowed)
+		gid := g.of(e.Key) + " " + e.Rule
+		t := totals[gid]
+		return t != nil && g.moved(e.Key) && t.now <= t.lines+len(t.allowed)+len(carried[gid])
 	}
 	var kept []BaselineEntry
 	for _, e := range b.Entries {
@@ -502,13 +678,13 @@ func renamed(text string, n Names, drop, add map[string]bool) string {
 }
 
 // Moves is the package moves among git's renames, each {from, to} as paths under the root: the .go files Load reads,
-// as the directory each left and the one it is in now.
+// as the directory each left and the one it is in now, and the file's paths.
 func Moves(renames [][2]string) []Move {
 	var out []Move
 	for _, r := range renames {
 		from, to := r[0], r[1]
 		if strings.HasSuffix(from, ".go") && strings.HasSuffix(to, ".go") && !skipped(from) && !skipped(to) {
-			out = append(out, Move{From: dirOf(from), To: dirOf(to)})
+			out = append(out, Move{From: dirOf(from), To: dirOf(to), Old: from, New: to})
 		}
 	}
 	return out
