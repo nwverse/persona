@@ -439,10 +439,16 @@ registry-disabled: its loops stop, it offers no `imessage_*` tool, an Inbox roun
 initializes the fence, publishes the `atomic.Pointer[providerReader]` bridge and applies the hold; the settings route
 drives enable/retire/disable exactly as for the built-in) refuses archive admissions. Every `SetAI(false)` applies
 the hold immediately, before the fallible settings write or fence call, so an error path never leaves the registry
-enabled with the AI flag already off. The live built-in → package hand-off registers the package off through the
-pre-bridge window and releases it only after that reconciliation; the package → built-in rollback re-applies the
-stored generic switch after the module Remote `Registry.Replace`, so the inherited off state cannot leave the
-built-in falsely disabled. The `nodes.call` content gate loads one atomic bridge snapshot and answers the additive
+enabled with the AI flag already off. The live built-in → package hand-off `StartOff`s the package and passes an
+explicit pre-bridge hold into `restoreConnectorPreferences` → `restoreSwitchesOf`, so the main switch is computed
+off for the whole preference restore: with the bridge still nil `imessageHeld` is false, and without that term the
+default generic switch would `SetEnabled(true)` inside the restore and start the package's Run/Watch workers on an
+already-Started registry before the post-restore force-off (the Round-2 blocking finding;
+`TestIMessageProviderPreBridgeHoldNoWorkerDuringRestore` and
+`TestIMessageProviderPreBridgeHandOffNoPackageCall` guard the interval). The package is released only after
+`applyIMessageProvider` initializes the fence, publishes the bridge and applies the hold; the package → built-in
+rollback re-applies the stored generic switch after the module Remote `Registry.Replace`, so the inherited off
+state cannot leave the built-in falsely disabled. The `nodes.call` content gate loads one atomic bridge snapshot and answers the additive
 contract code `imessagewire.CodeNotHanded` (`"not_handed"`) for `connector.chats/older/changes/search` while held
 or without a bridge, while `connector.list` stays allowed. The connectors list re-presents the
 stored generic switch as `enabled: true` with the provider reader's last status and the Mac name while only this

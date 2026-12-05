@@ -84,14 +84,23 @@ func (h *Manager) connectorChange(id string) *connectorChange {
 }
 
 // Unread preferences keep a connector stopped until its saved switches can be recovered.
-func (h *Manager) restoreConnectorPreferences(c connector.Connector, cs connectorSettings, readErr error, ch *connectorChange) {
+//
+// registrationHoldOff is the explicit fail-closed hold for the brief pre-bridge ownership window of the approved
+// official Messages package (addExtensionConnector): its provider bridge is not published yet, so imessageHeld
+// cannot read the Hand-to-Persona choice and would report false for a nil bridge. The connector was StartOff'd
+// before registration; passing the hold here makes the main-switch calculation stay off for the WHOLE restore, so
+// restoreSwitchesOf never calls Registry.SetEnabled(true) and the package's Run/Watch workers cannot start in the
+// interval before addExtensionConnector re-asserts off and applyIMessageProvider later releases the hold after the
+// archive fence and bridge reconcile. Every other restore site passes false (the live bridge / ordinary switch
+// logic decides).
+func (h *Manager) restoreConnectorPreferences(c connector.Connector, cs connectorSettings, readErr error, ch *connectorChange, registrationHoldOff bool) {
 	ch.preferencesUnread = readErr != nil
 	if readErr != nil {
 		h.connectors.StartOff(c.ID())
 		h.connectorSettingsPending.Store(true)
 		return
 	}
-	h.restoreSwitchesOf(c, cs)
+	h.restoreSwitchesOf(c, cs, registrationHoldOff)
 }
 
 func (h *Manager) retryConnectorPreferences(ctx context.Context) {
@@ -118,7 +127,7 @@ func (h *Manager) retryConnectorPreferences(ctx context.Context) {
 	if len(waiting) > 0 {
 		cs, err := h.readConnectorSettings(ctx)
 		for _, c := range waiting {
-			h.restoreConnectorPreferences(c.Connector, cs, err, c.change)
+			h.restoreConnectorPreferences(c.Connector, cs, err, c.change, false)
 			c.change.mu.Unlock()
 		}
 	}
@@ -281,7 +290,7 @@ func (h *Manager) commitConnectorPreferences(ctx context.Context, id string, pat
 		if err != nil {
 			return false, err
 		}
-		h.restoreConnectorPreferences(c, cs, nil, ch)
+		h.restoreConnectorPreferences(c, cs, nil, ch, false)
 	}
 	if patch.Enabled != nil {
 		if err := connector.CheckSwitch(c); err != nil {

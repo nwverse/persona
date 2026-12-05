@@ -25,6 +25,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -848,4 +849,201 @@ func TestIMessageProviderAIAtomicSnapshotRace(t *testing.T) {
 
 	// The shutdown path clears the bridge exactly as Manager.Run end does.
 	h.stopIMessageProviderForShutdown()
+}
+
+// --- Round 2 blocking finding: the pre-bridge restore must never enable the package switch mid-restore ---
+//
+// In the approved pre-bridge case the provider bridge is still nil when addExtensionConnector runs the preference
+// restore, so imessageHeld is false and the default generic switch reads on. The Round-1 code let
+// restoreSwitchesOf call Registry.SetEnabled(true) at that point; on a registry that is already Started (a runtime
+// row change, unlike startup before Registry.Start) SetEnabled -> startOneLocked launches the package's Run and
+// Watch workers immediately, and only the post-restore force-off cancelled them after the interval. The fix passes
+// an explicit registration hold into the restore so the main switch computes off for the whole restoration.
+
+// imessagePreBridgeWorkerProbe is a counting Runner+Events connector used to observe whether the registry starts a
+// worker during a restore. Its Run/Watch signal an entered channel and block until their context is cancelled.
+type imessagePreBridgeWorkerProbe struct {
+	id           string
+	runStarted   atomic.Int32
+	watchStarted atomic.Int32
+	runEntered   chan struct{}
+	watchEntered chan struct{}
+}
+
+func newIMessagePreBridgeWorkerProbe(id string) *imessagePreBridgeWorkerProbe {
+	return &imessagePreBridgeWorkerProbe{
+		id:           id,
+		runEntered:   make(chan struct{}, 1),
+		watchEntered: make(chan struct{}, 1),
+	}
+}
+
+func (p *imessagePreBridgeWorkerProbe) ID() string   { return p.id }
+func (p *imessagePreBridgeWorkerProbe) Name() string { return "Messages pre-bridge worker probe" }
+func (p *imessagePreBridgeWorkerProbe) Manifest() connector.Manifest {
+	// It implements Events (Watch), so Check requires CapEvents; it implements no Accounts/Inbox/Archive interface.
+	return connector.Manifest{Capabilities: []connector.Capability{connector.CapEvents}}
+}
+func (p *imessagePreBridgeWorkerProbe) Run(ctx context.Context) {
+	p.runStarted.Add(1)
+	select {
+	case p.runEntered <- struct{}{}:
+	default:
+	}
+	<-ctx.Done()
+}
+func (p *imessagePreBridgeWorkerProbe) Watch(ctx context.Context, _ func(connector.Scope)) error {
+	p.watchStarted.Add(1)
+	select {
+	case p.watchEntered <- struct{}{}:
+	default:
+	}
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+// TestIMessageProviderPreBridgeHoldNoWorkerDuringRestore is the synchronized regression for the Round-2
+// fail-open interval. It mirrors addExtensionConnector's registration sequence (StartOff then Add into an
+// already-Started registry) with a counting Run/Watch probe and drives the same restore entry with the explicit
+// pre-bridge hold. The held restore must leave the switch off and start neither worker; a positive control running
+// the identical restore without the hold (the old nil-bridge calculation) must start both, proving the probe sees
+// the worker start the bug produced.
+func TestIMessageProviderPreBridgeHoldNoWorkerDuringRestore(t *testing.T) {
+	const id = imessagewire.ID
+	h := newTestManager(t)
+	reg := connector.NewRegistry(nil)
+	runCtx, cancelRun := context.WithCancel(context.Background())
+	t.Cleanup(func() {
+		cancelRun()
+		reg.Stop()
+	})
+	reg.Start(runCtx, func(string, connector.Scope) {}, func(string, ...any) {})
+	h.connectors = reg
+	if h.imessageProviderSnapshot() != nil {
+		t.Fatal("precondition: no imessage provider bridge in the pre-bridge window")
+	}
+
+	probe := newIMessagePreBridgeWorkerProbe(id)
+	// Mirror addExtensionConnector: StartOff marks the id off before registration; Add inherits it and must not
+	// launch the probe even though the registry is Started.
+	reg.StartOff(id)
+	if err := reg.Add(probe); err != nil {
+		t.Fatalf("add pre-bridge probe: %v", err)
+	}
+	if reg.Enabled(id) {
+		t.Fatal("precondition: the probe registers off after StartOff")
+	}
+
+	// Empty settings: the generic switch has no stored choice, so connectorOn defaults to true (the finding's case).
+	cs := connectorSettings{}
+	ch := h.connectorChange(id)
+
+	// The fixed production path: the explicit pre-bridge hold is passed into the restore.
+	h.restoreConnectorPreferences(probe, cs, nil, ch, true)
+	if reg.Enabled(id) {
+		t.Fatal("the pre-bridge-held restore left the registry switch enabled")
+	}
+	if got := probe.runStarted.Load(); got != 0 {
+		t.Errorf("Run worker started during the held restoration: %d start(s)", got)
+	}
+	if got := probe.watchStarted.Load(); got != 0 {
+		t.Errorf("Watch worker started during the held restoration: %d start(s)", got)
+	}
+	// Drain any wrongly-launched worker's entry signal for a bounded window; the held path must stay silent.
+	select {
+	case <-probe.runEntered:
+		t.Fatal("the Run worker entered during the held restoration")
+	case <-probe.watchEntered:
+		t.Fatal("the Watch worker entered during the held restoration")
+	case <-time.After(250 * time.Millisecond):
+	}
+
+	// Positive control: the same restore without the explicit hold reproduces the Round-1 calculation (nil bridge
+	// => imessageHeld false; default generic switch on) and must enable the id and start both workers.
+	h.restoreConnectorPreferences(probe, cs, nil, ch, false)
+	if !reg.Enabled(id) {
+		t.Fatal("positive control: the unheld restore should enable the default-on switch")
+	}
+	waitLong(t, "pre-bridge probe Run start", func() bool { return probe.runStarted.Load() == 1 })
+	waitLong(t, "pre-bridge probe Watch start", func() bool { return probe.watchStarted.Load() == 1 })
+	select {
+	case <-probe.runEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("positive control: the Run entry signal was not observed")
+	}
+	select {
+	case <-probe.watchEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("positive control: the Watch entry signal was not observed")
+	}
+	if err := reg.SetEnabled(id, false); err != nil {
+		t.Fatalf("positive control switch off: %v", err)
+	}
+}
+
+// imessageAIPreBridgeStagedHub stages the approved recording Messages package exactly like imessageAIHoldHub but
+// does NOT fire the row-change callback, so the caller can drive applyRuntime (the registration half) and
+// applyIMessage (fence + bridge + hold release) separately to observe the pre-bridge interval.
+func imessageAIPreBridgeStagedHub(t *testing.T, answer func(string, json.RawMessage) (any, error)) (*Manager, *Machine, string) {
+	t.Helper()
+	h, _ := imessageMarketHub(t)
+	m, _ := imessageNode(t, h, answer)
+	m.mu.Lock()
+	m.online = true
+	m.info.Arch = "arm64"
+	m.mu.Unlock()
+
+	logPath := filepath.Join(t.TempDir(), "plugin-calls.log")
+	dir := imessageAIPluginPackage(t, logPath)
+	placeIMessagePackage(t, h, dir, imessageTestVersion)
+	key := newMarketKey(t)
+	useOfficialMarket(t, "github:example/plugins", key.text)
+	row := officialIMessageRow(imessageTestMarket, true, `{"machines":["mac"]}`)
+	if err := h.store.(extension.Store).PutExtension(context.Background(), row); err != nil {
+		t.Fatal(err)
+	}
+	reg := h.extensions.reg
+	reg.AllowBuiltinHandoff(imessagewire.ID)
+	if err := reg.Load(context.Background()); err != nil {
+		t.Fatalf("reload registry with the official imessage row: %v", err)
+	}
+	seedIMessageOfficialMarket(h)
+	return h, m, logPath
+}
+
+// TestIMessageProviderPreBridgeHandOffNoPackageCall drives the real production hand-off halves with the recording
+// package. During the applyRuntime registration half (before the applyIMessage tail reconciles the fence and
+// bridge and releases the hold) the package's connector program must receive no connector-namespace call: the
+// explicit pre-bridge hold keeps the proc.Conn's Run/Watch from starting. After applyIMessage with Hand to Persona
+// on by default the release starts the package loop and its refresh reaches the recording program (positive
+// control), proving the empty log in the interval is a real boundary rather than a dead fixture.
+func TestIMessageProviderPreBridgeHandOffNoPackageCall(t *testing.T) {
+	ctx := context.Background()
+	rec := &imessageRouteRecorder{}
+	h, _, logPath := imessageAIPreBridgeStagedHub(t, rec.answer(true, "", imessageChatsPage, imessageProviderMessagesPage))
+	imessageStopProviderCleanup(t, h)
+
+	if _, hp := h.extensions.applyRuntime(ctx, imessageExtensionID, nil); hp == nil {
+		t.Fatal("applyRuntime returned no hubExtension")
+	}
+	c := requireOneIMessage(t, h)
+	if _, ok := c.(*proc.Conn); !ok {
+		t.Fatalf("pre-bridge imessage connector is %T, want *proc.Conn", c)
+	}
+	if h.connectors.Enabled(imessagewire.ID) {
+		t.Fatal("the package connector is enabled in the pre-bridge window before reconciliation")
+	}
+	if lines := imessageAICallLines(t, logPath); len(lines) != 0 {
+		t.Fatalf("the recording package received connector calls during pre-bridge restoration: %v", lines)
+	}
+
+	// The changed tail: initialize the fence, publish the AI-on bridge and apply the hold, which releases the
+	// registry switch to the stored default (generic on, Hand to Persona on).
+	h.applyIMessage()
+	waitLong(t, "recording package connector calls after the hold release", func() bool {
+		return slicesContains(imessageAICallLines(t, logPath), "status")
+	})
+	if !h.connectors.Enabled(imessagewire.ID) {
+		t.Fatal("after AI-on reconciliation the package connector must be released enabled")
+	}
 }

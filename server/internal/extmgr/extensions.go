@@ -1751,17 +1751,24 @@ func (h *Manager) addExtensionConnector(ctx context.Context, c *proc.Conn, off b
 	// connectorChange(imessage).mu and must not take imessageSettingsMu (the lock order is the other way:
 	// imessageSettingsMu first, then this lock).
 	swapIMessageRemote := c.ID() == imessagewire.ID && h.imessage() != nil
-	// The Messages package ownership transition is fail-closed (the Round-1 hand-off finding). Every imessage
-	// package registration starts the replacement off below (Registry.Replace/Add inherit the id's off state),
-	// and for the fresh pre-bridge window — the approved official row with a picked Mac whose provider bridge is
-	// not published yet (the changed callback's applyRuntime runs before its tail applyIMessage; startup's attach
-	// apply loop runs before startConnectors' applyIMessage) — the restore cannot compute the Hand-to-Persona hold
-	// from a bridge that does not exist, so the switch is forced off again after the preference restore while the
-	// registration gate is still held. applyIMessageProvider then initializes the fence, publishes the bridge and
-	// applies the real stored generic AND AI value. On a restart the bridge is already live, so the ordinary
-	// restore computes the hold immediately and no extra force is needed; a non-approved / no-Mac row has no bridge
-	// hold and keeps the ordinary generic-switch restore. This path holds connectorChange(imessage).mu and must
-	// not take imessageSettingsMu (lock order is imessageSettingsMu first, then this lock).
+	// The Messages package ownership transition is fail-closed. Every imessage package registration starts the
+	// replacement off below (Registry.Replace/Add inherit the id's off state), and for the fresh pre-bridge
+	// window — the approved official row with a picked Mac whose provider bridge is not published yet (the changed
+	// callback's applyRuntime runs before its tail applyIMessage; startup's attach apply loop runs before
+	// startConnectors' applyIMessage) — imessageHeld cannot compute the Hand-to-Persona hold from a bridge that
+	// does not exist (a nil bridge reads as "not held"). The Round-2 blocking finding was that the ordinary
+	// restore then computed the default generic switch as on and called Registry.SetEnabled(true) INSIDE
+	// restoreSwitchesOf: with the registry already Started (a runtime row change, unlike startup before
+	// Registry.Start), that immediately launches the package's Run/Watch workers; the later force-off below only
+	// cancelled them after the interval. The explicit imessagePreBridgeHold is therefore passed into
+	// restoreConnectorPreferences -> restoreSwitchesOf, so the main switch computes off for the whole restore and
+	// StartOff is preserved (no SetEnabled(true), no worker start). The SetEnabled(false) after the restore is a
+	// re-assertion before the registration gate releases. The hold is released only by applyIMessageProvider ->
+	// applyIMessageHold after the archive fence is initialized and the bridge published with the stored AI value.
+	// On a restart the bridge is already live before restoreConnectorSwitches runs, so the ordinary imessageHeld
+	// predicate computes the hold immediately and this registration-only flag is false; a non-approved / no-Mac row
+	// has no bridge hold and keeps the ordinary generic-switch restore. This path holds connectorChange(imessage).mu
+	// and must not take imessageSettingsMu (lock order is imessageSettingsMu first, then this lock).
 	imessageTransition := c.ID() == imessagewire.ID
 	imessagePreBridgeHold := imessageTransition && h.imessageProviderSnapshot() == nil && h.imessageApprovedProviderWithMac()
 	if off {
@@ -1800,19 +1807,23 @@ func (h *Manager) addExtensionConnector(ctx context.Context, c *proc.Conn, off b
 		if imessageTransition {
 			// The package registration was rejected after StartOff marked/cancelled the incumbent (the swap case):
 			// restore the incumbent's effective switch under this same connector lock (applyIMessageHold would
-			// re-lock ch.mu, so restore directly).
+			// re-lock ch.mu, so restore directly). The pre-bridge hold belongs to the rejected package connector,
+			// not to the incumbent built-in Remote, so the ordinary restore logic applies.
 			if incumbent := h.connectors.Get(c.ID()); incumbent != nil {
-				h.restoreConnectorPreferences(incumbent, cs, readErr, ch)
+				h.restoreConnectorPreferences(incumbent, cs, readErr, ch, false)
 			}
 		}
 		h.restoreOwnConnector(c.ID())
 		return addErr
 	}
-	h.restoreConnectorPreferences(c, cs, readErr, ch)
+	// Pass the pre-bridge hold into the restore so the package's main switch is computed off throughout (the
+	// Round-2 fail-closed interval); without it the nil bridge makes imessageHeld false and the default generic
+	// switch would SetEnabled(true) and start Run/Watch here.
+	h.restoreConnectorPreferences(c, cs, readErr, ch, imessagePreBridgeHold)
 	if imessagePreBridgeHold {
-		// Keep the freshly registered package off until applyIMessageProvider reconciles the fence and bridge and
-		// applyIMessageHold releases it to the stored choice. This runs before endRegistration unlocks the
-		// registration gate, so the program initialize reads the off switch.
+		// Re-assert the off switch after the restore (the restore already kept it off via the explicit hold) until
+		// applyIMessageProvider reconciles the fence and bridge and applyIMessageHold releases it to the stored
+		// choice. This runs before endRegistration unlocks the registration gate.
 		if err := h.connectors.SetEnabled(c.ID(), false); err != nil {
 			h.logf("imessage: pre-bridge hold switch: %v", err)
 		}

@@ -52,7 +52,7 @@ func (h *Manager) restoreOwnConnector(id string) {
 		return
 	}
 	// The user's switches and settings as they are now (changed while the plugin's held the id), and GitHub's source.
-	h.restoreConnectorPreferences(own, cs, readErr, h.connectorChange(id))
+	h.restoreConnectorPreferences(own, cs, readErr, h.connectorChange(id), false)
 	if id == "github" {
 		h.restoreGitHubSource(context.Background())
 	}
