@@ -94,11 +94,11 @@ func handleBusEvent(event string, fn busEvent) {
 }
 
 func init() {
-	handleBus("ping", func(*Hub, context.Context, *busConn, json.RawMessage) (any, error) { return map[string]any{}, nil })
+	handleBus(bus.MethodPing, func(*Hub, context.Context, *busConn, json.RawMessage) (any, error) { return map[string]any{}, nil })
 }
 
 // busHello is the handshake: the only call a connection may make before it went through.
-const busHello = "manager.hello"
+const busHello = assistantwire.MethodHello
 
 // busAssistant is the manager identity the assistant connects as.
 const busAssistant = assistantwire.AssistantID
@@ -109,11 +109,12 @@ var errBusOffline = errors.New("not connected to the bus")
 var errBusDropped = fmt.Errorf("dropped while the call was out: %w", errBusOffline)
 
 type busState struct {
-	audience socketAudience // app-side recipients, guarded by Hub.mu
-	mu       sync.Mutex
-	live     map[*busConn]struct{} // every open connection, handshake or not
-	current  map[string]*busConn   // the roster: identity id -> the connection whose handshake went through last
-	stopping bool
+	audience               socketAudience // app-side recipients, guarded by Hub.mu
+	mu                     sync.Mutex
+	live                   map[*busConn]struct{} // every open connection, handshake or not
+	current                map[string]*busConn   // the roster: identity id -> the connection whose handshake went through last
+	stopping               bool
+	settingsCopyAdmissions sync.Map // settingsCopyAdmissionKey -> *settingsCopyAdmission
 	// Tests shorten these; zero is the protocol's (internal/bus).
 	pingEvery, pingTimeout, helloTimeout time.Duration
 	maxMessage                           int
@@ -153,6 +154,8 @@ type busConn struct {
 	helloed         chan struct{} // closed once a handshake went through
 	once            sync.Once
 	closing         sync.Once
+
+	lanesAllowed atomic.Bool // the accepted hello offered lanes
 
 	// mutesSettled: its first word after the handshake was heard, and the mutes went once more (fleet_link.go).
 	mutesSettled atomic.Bool
@@ -315,13 +318,15 @@ func (h *Hub) serveBus(w http.ResponseWriter, r *http.Request) {
 	conn := bus.NewConn(ctx, ws)
 	tok, _ := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ") // the one busCaller took
 	c := &busConn{ctx: ctx, ident: ident, proofKey: extwire.ProofKey(tok), ws: ws, peer: rpc.New("h", conn), helloed: make(chan struct{})}
+	bus.EnableManagerLanes(c.peer)
+	c.peer.AcceptLanes = func() bool { return c.lanesAllowed.Load() && h.busCurrent(c) }
 	c.peer.ReadLimit = limit
 	c.peer.WriteLimit = limit
 	c.peer.OnWriteRejected = func(kind, op string, size, max int) {
 		h.logf("bus: [%s] rejected outgoing %s %s: %d bytes (limit %d)", ident.ID, kind, op, size, max)
 	}
 	// These manager calls can cancel their downstream work.
-	c.peer.Cancels = map[string]bool{assistantwire.MethodFleetAsk: true, assistantwire.MethodFleetAskPrepared: true, extwire.MethodHubCall: true, devicewire.MethodFileCall: true, devicewire.MethodRetireCall: true, devicewire.MethodReadCall: true, devicewire.MethodSSHProbe: true}
+	c.peer.Cancels = map[string]bool{assistantwire.MethodFleetAsk: true, assistantwire.MethodFleetAskPrepared: true, extwire.MethodHubCall: true, devicewire.MethodFileCall: true, devicewire.MethodRetireCall: true, devicewire.MethodReadCall: true, devicewire.MethodSSHProbe: true, assistantwire.MethodSettingsCopyTarget: true}
 	c.peer.OnRequest = func(ctx context.Context, method string, params json.RawMessage) (any, error) {
 		return h.busRequest(ctx, c, method, params)
 	}
@@ -337,7 +342,7 @@ func (h *Hub) serveBus(w http.ResponseWriter, r *http.Request) {
 	c.broadcastBudget = semaphore.NewWeighted(int64(limit))
 	workers.Go(func() { h.drainBroadcasts(c) })
 	workers.Go(func() {
-		err := bus.Keepalive(ctx, ws, durationOr(h.bus.pingEvery, bus.PingEvery), durationOr(h.bus.pingTimeout, bus.PingTimeout))
+		err := conn.Keepalive(ctx, c.peer, durationOr(h.bus.pingEvery, bus.PingEvery), durationOr(h.bus.pingTimeout, bus.PingTimeout))
 		if ctx.Err() == nil {
 			h.logf("bus: [%s] %v: hanging up", ident.ID, err)
 			_ = ws.CloseNow()
@@ -428,6 +433,7 @@ type busHelloReply struct {
 	Role     string            `json:"role"`
 	Managers []busManagerBrief `json:"managers"`
 	assistantwire.Hello
+	assistantwire.BusLanesHello
 	// Devices: hub.json's machines and what the manager that carries them needs (devices_handover.go); only to it.
 	Devices *devicewire.Config `json:"devices,omitempty"`
 }
@@ -488,6 +494,8 @@ func (h *Hub) managerHello(ctx context.Context, c *busConn, params json.RawMessa
 	if c.ident.ID == assistantwire.AssistantID && p.Deploy != "child" { // elsewhere, or a service of its own
 		reply.LegacyConfig = h.legacyConfig()
 	}
+	reply.BusLanes = slices.Contains(capabilities, assistantwire.CapabilityBusLanes)
+	c.lanesAllowed.Store(reply.BusLanes)
 	return reply, nil
 }
 

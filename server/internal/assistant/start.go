@@ -182,10 +182,7 @@ func (s *Service) prepareSpaceIf(ctx context.Context, machine, space string, onl
 	// conversation restarts for it anyway) instead of restarting it on their own (extmgr extension_assistant_data.go).
 	pluginParams := map[string]any{"machine_id": machine}
 	var own, onDemand, viewsGuide string
-	var settings Settings
-	if tmpl == trackTemplateAssistant || tmpl == trackTemplateSpace {
-		settings = s.settings(ctx)
-	}
+	settings := s.settings(ctx)
 	if tmpl == trackTemplateAssistant {
 		d := s.assistantPrompt(ctx, machine, conns.LarkCLI, settings)
 		viewsGuide = prompts.RenderAssistantClaudeMD(d)
@@ -239,7 +236,7 @@ func (s *Service) prepareSpaceIf(ctx context.Context, machine, space string, onl
 		}
 	}
 	given := preparedState{md: md, skills: digests, workGuide: onDemand != "", workGuideFeatures: workGuideFeatures,
-		viewsGuide: viewsGuide != "", deny: string(denyKey),
+		viewsGuide: viewsGuide != "", settingsV2: settings.SettingsV2.enabled(), deny: string(denyKey),
 		trackKind: kind, categories: strings.Join(prepCats, ","), categoriesKnown: floorKnown}
 	// A track's instructions end with its SPACE.md, which the node reads (and the user edits there): the node is asked
 	// every time, and what it read is compared after (space_md_digest).
@@ -253,14 +250,16 @@ func (s *Service) prepareSpaceIf(ctx context.Context, machine, space string, onl
 	}
 	params := map[string]any{"dir": dir, "claude_md": md,
 		"connectors": conns.Connectors, "clis": conns.CLIs, "plugin_skills": plugins.Skills, "deny_dirs": deny}
+	if given.settingsV2 {
+		params["settings_v2"] = true
+	}
 	// Older nodes read only claude_md, so they retain every complete instruction. New nodes select each compact
 	// guide only after its managed skill is ready; views_guide_md is the final form when all requested guides are ready.
-	if onDemand != "" && tmpl == trackTemplateSpace {
-		params["work_guide_md"] = onDemand // a track's instructions carry no plugin instructions (above)
-	} else if onDemand != "" {
-		params["work_guide_md"] = onDemand + plugins.Instructions
-	}
 	if onDemand != "" {
+		if tmpl != trackTemplateSpace {
+			onDemand += plugins.Instructions
+		}
+		params["work_guide_md"] = onDemand
 		params["work_guide_features"] = workGuideFeatures
 	}
 	if viewsGuide != "" {
@@ -309,15 +308,15 @@ func (s *Service) prepareSpaceIf(ctx context.Context, machine, space string, onl
 }
 
 // preparedState is what prepareSpaceIf gave a node for a directory: the CLAUDE.md, the plugin skills (skillDigests),
-// work guide selection, the denied track directories (trackDenyDirs, as JSON), and the track's kind and categories.
+// built-in guide selection, the denied track directories (trackDenyDirs, as JSON), and the track's kind and categories.
 type preparedState struct {
-	md, skills, deny  string
-	workGuide         bool
-	workGuideFeatures nodeproto.WorkGuideFeatures
-	viewsGuide        bool
-	trackKind         string
-	categories        string
-	categoriesKnown   bool
+	md, skills, deny       string
+	workGuide              bool
+	workGuideFeatures      nodeproto.WorkGuideFeatures
+	viewsGuide, settingsV2 bool
+	trackKind              string
+	categories             string
+	categoriesKnown        bool
 	// spaceMD is the digest of the SPACE.md a track's instructions ended with, as the node read it.
 	spaceMD string
 }
@@ -940,11 +939,7 @@ func (s *Service) startMainLocked(ctx context.Context, p StartParams) (proto.Ses
 			}
 			return proto.Session{}, err
 		}
-		// The start's own effort (iOS sends its last one with every start) is the first message's; the pick keeps its.
-		p.Launcher, p.Model = carried.Launcher, carried.Model
-		if p.Effort == "" {
-			p.Effort = carried.Effort
-		}
+		p.Launcher, p.Model, p.Effort = carried.Launcher, carried.Model, carried.Effort
 	}
 	sess, err := s.startConversationOn(ctx, p, true)
 	if err != nil {
