@@ -62,8 +62,8 @@ func (s *Service) leaderRulebooksSectionWith(ctx context.Context, machine, sessi
 		}
 		for _, e := range kept {
 			dedup.Add(string(e.ID), normalizeMemoryLine(e.Text))
-			if e.Rule != nil && e.Rule.Compact != "" {
-				dedup.Add("", normalizeMemoryLine(e.Rule.Compact))
+			if e.Rule != nil && e.Rule.CompactText != "" {
+				dedup.Add("", normalizeMemoryLine(e.Rule.CompactText))
 			}
 		}
 		d.Books = append(d.Books, prompts.LeaderRulebook{Slug: cfg.Slug, Markdown: md, Omitted: omitted})
