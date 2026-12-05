@@ -1,5 +1,9 @@
 # Lessons: assistant (headless Claude / Codex)
 
+- A short model-led review note is not proof that an explicit acceptance gap disappeared (#21611). Check the
+  current final work report's Missing field and review checks before closing; keep deferred or declined checks unmet
+  in the review history. Link an open follow-up or record `No follow-up: <exact gap>` with the decision's reason.
+
 - A copy of an assistant chat is an ordinary chat with every tool unless its origin says otherwise. Branch to new chat
   copies the transcript and the supervision instructions, and the hub sees an ordinary conversation: it may supervise what
   it starts (`liveSideSupervisor`), send to Agents and leads, and raise its own cards, while the model believes it is the

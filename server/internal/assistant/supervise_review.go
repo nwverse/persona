@@ -381,6 +381,11 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 	var ownerDelivery *ownerResultDelivery
 	deliveryNote := ""
 	var delivery *reviewDelivery
+	if verdict == reviewAccepted && a.Outcome != outcomeCannot && !a.UserCheck && t.DoneAt == nil {
+		if err := s.acceptedGapError(ctx, t, a.Checks, note, a.Reason, a.DeferredScope, a.FollowUpTodoID); err != nil {
+			return "", err
+		}
+	}
 	if verdict == reviewAccepted { // delivery_gate: owner wait & criteria first, then PR/issue/deploy gate (supervise_review_delivery.go)
 		ctx = withFollowupWatchHints(ctx)
 		if t.DoneAt == nil && t.Supervision != nil && t.Supervision.Waits != nil && !withdraw {
@@ -391,6 +396,8 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 			var err error
 			if modelLed {
 				err = modelLedReviewCriteriaError(t.Supervision.DoneWhen, note, a.Checks)
+			} else if !a.UserCheck {
+				err = completeGapReviewCriteriaError(t.Supervision.DoneWhen, a.Checks, note, a.Reason, a.DeferredScope, a.FollowUpTodoID)
 			} else {
 				err = completeReviewCriteriaError(t.Supervision.DoneWhen, a.Checks)
 			}
@@ -624,6 +631,8 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 			if verdict == reviewAccepted && a.Outcome != outcomeCannot {
 				if modelLed {
 					criteriaErr = modelLedReviewCriteriaError(v.DoneWhen, note, a.Checks)
+				} else if !a.UserCheck {
+					criteriaErr = completeGapReviewCriteriaError(v.DoneWhen, a.Checks, note, a.Reason, a.DeferredScope, a.FollowUpTodoID)
 				} else {
 					criteriaErr = completeReviewCriteriaError(v.DoneWhen, a.Checks)
 				}
