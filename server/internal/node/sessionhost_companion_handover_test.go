@@ -100,55 +100,55 @@ func (co *hostedAgyCompanion) takenOverBy(t *testing.T, next *RuntimeHost) {
 	}
 }
 
-// paneHost is a pty host holding one terminal Agent session, standing for herdr beside the stdio host.
-type paneHost struct {
+// stubPaneHost is a pty host holding one terminal Agent session, standing for herdr beside the stdio host.
+type stubPaneHost struct {
 	mu       sync.Mutex
 	attached int
 }
 
-var panePID = os.Getpid()
+var paneStubPID = os.Getpid()
 
-func (h *paneHost) entry() sessionhost.Hosted {
+func (h *stubPaneHost) entry() sessionhost.Hosted {
 	return sessionhost.Hosted{Conv: "pane-session-1", Runtime: "terminal:claude", HostImpl: sessionhost.ImplHerdr,
-		HostPID: panePID, HostStart: "host-start", ChildPID: panePID, ChildStart: "child-start", Phase: sessionhost.PhaseRunning}
+		HostPID: paneStubPID, HostStart: "host-start", ChildPID: paneStubPID, ChildStart: "child-start", Phase: sessionhost.PhaseRunning}
 }
 
-func (h *paneHost) Kind() sessionhost.Kind { return sessionhost.KindPTY }
-func (h *paneHost) Launch(context.Context, sessionhost.LaunchSpec) (sessionhost.Ref, error) {
+func (h *stubPaneHost) Kind() sessionhost.Kind { return sessionhost.KindPTY }
+func (h *stubPaneHost) Launch(context.Context, sessionhost.LaunchSpec) (sessionhost.Ref, error) {
 	return sessionhost.Ref{}, errors.New("not launched here")
 }
-func (h *paneHost) List(context.Context) ([]sessionhost.Hosted, error) {
+func (h *stubPaneHost) List(context.Context) ([]sessionhost.Hosted, error) {
 	return []sessionhost.Hosted{h.entry()}, nil
 }
-func (h *paneHost) Attach(_ context.Context, ref sessionhost.Ref, _ sessionhost.Cursor) (sessionhost.Stream, error) {
+func (h *stubPaneHost) Attach(_ context.Context, ref sessionhost.Ref, _ sessionhost.Cursor) (sessionhost.Stream, error) {
 	if ref != h.entry().Ref() {
 		return nil, fmt.Errorf("no pane %s", ref.Conv)
 	}
 	h.mu.Lock()
 	h.attached++
 	h.mu.Unlock()
-	return paneStream{}, nil
+	return stubPaneStream{}, nil
 }
-func (h *paneHost) Detach(sessionhost.Ref) (sessionhost.Cursor, error) {
+func (h *stubPaneHost) Detach(sessionhost.Ref) (sessionhost.Cursor, error) {
 	return sessionhost.Cursor{}, nil
 }
-func (h *paneHost) Probe(_ context.Context, ref sessionhost.Ref) (sessionhost.Health, error) {
+func (h *stubPaneHost) Probe(_ context.Context, ref sessionhost.Ref) (sessionhost.Health, error) {
 	if ref != h.entry().Ref() {
 		return sessionhost.Health{}, nil
 	}
 	e := h.entry()
 	return sessionhost.Health{Alive: true, ChildPID: e.ChildPID, ChildStart: e.ChildStart}, nil
 }
-func (h *paneHost) Release(context.Context, sessionhost.Ref, string) error { return nil }
+func (h *stubPaneHost) Release(context.Context, sessionhost.Ref, string) error { return nil }
 
-type paneStream struct{}
+type stubPaneStream struct{}
 
-func (paneStream) Next(ctx context.Context) (sessionhost.Frame, error) {
+func (stubPaneStream) Next(ctx context.Context) (sessionhost.Frame, error) {
 	<-ctx.Done()
 	return sessionhost.Frame{}, ctx.Err()
 }
-func (paneStream) Write(context.Context, sessionhost.Input) error { return nil }
-func (paneStream) Close() error                                   { return nil }
+func (stubPaneStream) Write(context.Context, sessionhost.Input) error { return nil }
+func (stubPaneStream) Close() error                                   { return nil }
 
 // The stdio host reports a runner's role from the runtime its runner recorded, the same fact a hot exit's snapshot
 // lists it under: a companion runner is a companion entry, any other runner a session.
@@ -187,7 +187,7 @@ func TestAgyCompanionHotHandoverVerifiesBesideAnotherSession(t *testing.T) {
 	t.Setenv("PERSONA_NODE_RUNNER_HOST", "1")
 	resetRunnerHandover(t)
 	co := startHostedAgyCompanion(t)
-	pane := &paneHost{}
+	pane := &stubPaneHost{}
 	store := handover.NewStore(runnerHandoverStoreDir(co.data))
 
 	// The hot exit: Freeze, Snapshot (the companion let go at its cursor), then the spawn stage, where the process is
