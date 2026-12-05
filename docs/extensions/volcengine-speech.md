@@ -90,8 +90,7 @@ steps and one button. The hub decides it (`server/internal/extmgr/speech_setup.g
 `schema/wire/speech-setup.schema.json`, fixtures in `spec/fixtures/speech-setup`):
 
 - `GET /api/v1/extensions/-/speech-setup` answers `SpeechSetup`. `meetings.ready` is the assistant's `meeting_transcription_ready`,
-  read over `meeting.transcription_choice` (its `ready`). `calls.ready`: a voice extension runs with an upstream; calls have no offer
-  until a voice upstream takes this key ("Relation to #1229").
+  read over `meeting.transcription_choice` (its `ready`). `calls.ready`: a voice extension runs with an upstream.
 - `meetings.offer`, only while not ready. With no key saved: the steps (turn the speech service on in the console, copy the API key,
   paste it), the first two with the console page they happen on, a button that asks for the key (`asks_key`, `key_title`), and a
   `note` saying where the audio goes. With a key saved and meetings on another service: no steps and a button that asks for nothing.
@@ -102,6 +101,12 @@ steps and one button. The hub decides it (`server/internal/extmgr/speech_setup.g
   what to do), and turns on **Use for Meeting Transcription** ("One switch"), then answers `SpeechSetup` again (after waiting at most
   5 s for the assistant to find the hub ready). Saving the key from the meeting's steps means using it for meetings, so the steps
   and the note say so instead of a second confirmation; the switch in the extension's settings turns it off again.
+- `calls.offer`, only while no voice extension can take a call and the built-in voice extension is in this build: the same steps
+  (the third says calls work right away) and key while this extension has no new-console key; a button that asks for nothing while
+  it has one and either it or the voice extension is off; nothing once both are on with it. Its button posts
+  `POST /api/v1/extensions/-/speech-setup/calls` `{key?}`: this extension on, the key saved with its check, then the built-in voice
+  extension on, which takes the key as its upstream ("Relation to #1229"); it waits at most 5 s for the voice extension to run. The
+  note says what is said in a call goes to Volcengine; switching this extension off ends that.
 - The words come in the request's language (`hub-volc_extension.setup_*`). The console links open Volcengine's pages directly, so the
   steps do not depend on its menu names.
 
@@ -255,7 +260,7 @@ off or on, or setting an App ID restarts the voice extension with what it now ha
   and handed over, the transcription's `/info`, speech through the apps' forward, the page's title in the request's language, the switch
   and the assistant's choice.
 - `server/internal/assistant` `TestMeetingTranscriptionChoice`.
-- `server/internal/extmgr` `TestSpeechSetupMeetingsOffer`, `TestSpeechSetupWithoutAssistantAndForExtensions`: the offer as the
+- `server/internal/extmgr` `TestSpeechSetupMeetingsOffer`, `TestSpeechSetupCallsOffer`, `TestSpeechSetupWithoutAssistantAndForExtensions`: the offer as the
   extension and the choice change, in the request's language; the button's route (no key, a refused key, a key, turning it on
   for meetings); both routes refused to extension tokens; `server/internal/extwire`
   `TestSpeechSetupRoundTrip`: the fixtures.
