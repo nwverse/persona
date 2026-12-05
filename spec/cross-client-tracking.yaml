@@ -18,8 +18,8 @@ items:
         status: experiment
         note: Labs toggle `tasks_kernel` (default off) activates `/tasks` (`TasksBasicPage`) and split Personal To-dos views via `tasks_contracts_v1` capability discovery.
       ios:
-        status: gap
-        note: No Core Tasks `/tasks` view or `tasks_kernel` Labs capability handling; remains on the existing To-dos surface.
+        status: experiment
+        note: "`apple/Packages/TasksKernel` (`TasksKernel` and `PersonalTodos`), `apple/project.yml`, `TasksKernelTransport.swift`, `TasksKernelSession.swift`, `TasksKernelPlaceView.swift`, `CoreTasksListView.swift`, `CoreTaskDetailView.swift`, `PersonalTodosView.swift`, and `TasksKernelLabSection.swift` wire manager-scoped `TasksDiscovery`, assistant-scoped `tasks_kernel` Labs toggle, server-ordered `/api/v1/tasks` cursor/ETag/revision split views, isolated Personal To-dos CRUD/calendar/delegation to Core `TaskAddress`, and smooth fallback to `TodosView` when `tasks_contracts_v1` is absent."
       android:
         status: gap
         note: No Core Tasks `/tasks` view or `tasks_kernel` capability routing; remains on the existing To-dos surface.
@@ -28,7 +28,7 @@ items:
         note: "`LabsSettings.ts`, `LabsSettingsPage.ets`, `TasksKernel.ts`, `CoreTasksView.ets`, `ClientModel.ets`, and `TodoWorkspacePage.ets` wire the assistant-scoped `tasks_kernel` Labs toggle (default off with `expected_tasks_kernel` optimistic locking), `tasks_contracts_v1` capability discovery, `/api/v1/tasks` cursor/ETag/revision split views, and Personal vs Work To-dos scope filtering (`TodoScopeFilter.ts`), keeping the `/todos` workflow intact when off."
     exit_bar: All mobile clients support `tasks_kernel` capability discovery and Core Tasks vs Personal To-dos routes matching Server contracts, enabling Stage 2 graduation evaluation.
     evidence:
-      issues: [19908, 23118]
+      issues: [19908, 23118, 23382]
       paths:
         - server/internal/assistant/profile.go
         - server/internal/assistant/modules_task_workspace.go
@@ -37,6 +37,14 @@ items:
         - web/src/lib/labs-tasks-kernel.ts
         - web/src/features/tasks/api.ts
         - web/src/views/tasks/TasksBasicPage.tsx
+        - apple/Packages/TasksKernel/README.md
+        - apple/Persona/Features/TasksKernel/TasksKernelTransport.swift
+        - apple/Persona/Features/TasksKernel/TasksKernelSession.swift
+        - apple/Persona/Features/TasksKernel/TasksKernelPlaceView.swift
+        - apple/Persona/Features/TasksKernel/CoreTasksListView.swift
+        - apple/Persona/Features/TasksKernel/CoreTaskDetailView.swift
+        - apple/Persona/Features/TasksKernel/PersonalTodosView.swift
+        - apple/Persona/Features/TasksKernel/TasksKernelLabSection.swift
         - harmony/entry/src/main/ets/core/LabsSettings.ts
         - harmony/entry/src/main/ets/core/TasksKernel.ts
         - harmony/entry/src/main/ets/core/TodoScopeFilter.ts
@@ -113,8 +121,8 @@ items:
         status: shipped
         note: Unified Integrations & Extensions is on by default with per-assistant isolation, projection reads, and revision-checked writes. Web GA and page retirement follow the server change.
       ios:
-        status: gap
-        note: Retains separate legacy Channels, Connectors, and Extensions settings pages without unified `integrations_projection_v1` or full `expected_revision` conflict handling.
+        status: shipped
+        note: "`PersonaIntegrations` (`IntegrationsClient`, `IntegrationsStore`) and `Features/Integrations/` ship the unified GA Settings › Integrations entry without a Labs switch, consuming per-assistant `integrations_projection_v1` with server counts, capability-composed details, `expected_revision` channel routing and full extension configuration editors with 409 `settings_moved` draft preservation and merge recovery, and seamless legacy domain fallback."
       android:
         status: gap
         note: Implements unified list scaffolding and `integrations_v2` toggle state, but extension/channel config writes lack full `expected_revision` optimistic locking and projection parity.
@@ -131,6 +139,12 @@ items:
         - web/src/lib/integrations-projection.ts
         - web/src/lib/extensions.ts
         - web/src/lib/channels.ts
+        - apple/Packages/PersonaIntegrations/Sources/PersonaIntegrations/IntegrationsClient.swift
+        - apple/Packages/PersonaIntegrations/Sources/PersonaIntegrations/IntegrationsStore.swift
+        - apple/Persona/Features/Integrations/IntegrationsAdapter.swift
+        - apple/Persona/Features/Integrations/IntegrationsView.swift
+        - apple/Persona/Features/Integrations/IntegrationDetailView.swift
+        - apple/Persona/Features/Integrations/IntegrationEditorSheet.swift
         - apple/Persona/Views/Settings/ChannelsModel.swift
         - android/feature/settings/src/main/kotlin/persona/feature/settings/LabsState.kt
         - harmony/entry/src/main/ets/core/IntegrationsV2.ts
@@ -324,8 +338,8 @@ items:
         status: shipped
         note: Supports pending switch handoff (`apply_switch`), `engine_history` transcript stitching, and earlier-leg route redirection (`engine-switch.ts`).
       ios:
-        status: gap
-        note: Lacks `apply_switch` send plumbing and `engine_history` earlier-leg transcript stitching.
+        status: shipped
+        note: "`PersonaAgentSwitch`, `AgentSwitchCoordinator.swift`, `AgentSwitchViews.swift`, `AppModel+AgentSwitch.swift`, `EngineSwitchTimeline.swift`, and `EngineSwitchDividerView.swift` implement Claude Code ↔ Codex switching, outbox `apply_switch: true` handoff, `engine_history` multi-leg stitching with handoff dividers, and parked-leg redirection."
       android:
         status: shipped
         note: Persists `apply_switch` in the outbox (`HttpMessageTransport.kt`) and stitches prior legs in `EarlierEngineHistory.kt`.
@@ -334,10 +348,16 @@ items:
         note: "`EngineSwitch.ts`, `HubRepository.ets`, and `Conversation.ets` implement Claude Code ↔ Codex handoff (`apply_switch: true`), `Session.engine_history` transcript stitching, and earlier-leg redirection."
     exit_bar: iOS and Harmony can trigger Claude Code ↔ Codex switches with `apply_switch` and render/redirect `Session.engine_history` legs matching Web and Android.
     evidence:
-      issues: [5302]
+      issues: [5302, 23393]
       paths:
         - server/internal/assistant/agent_switch.go
         - web/src/lib/engine-switch.ts
+        - apple/Packages/PersonaAgentSwitch/README.md
+        - apple/Persona/Views/Chat/AgentSwitchCoordinator.swift
+        - apple/Persona/Views/Chat/AgentSwitchViews.swift
+        - apple/Persona/App/AppModel+AgentSwitch.swift
+        - apple/Persona/Views/Chat/EngineSwitchTimeline.swift
+        - apple/Persona/Views/Chat/EngineSwitchDividerView.swift
         - android/core/hub/src/main/kotlin/persona/core/hub/HttpMessageTransport.kt
         - android/feature/chat/src/main/kotlin/persona/feature/chat/EarlierEngineHistory.kt
         - harmony/entry/src/main/ets/core/EngineSwitch.ts
@@ -362,8 +382,8 @@ items:
         status: shipped
         note: "`cron-schedule.ts` and `CronScheduleFields.tsx` provide visual presets, custom Cron editing, validation, and lossless preservation."
       ios:
-        status: gap
-        note: "`AssistantRoutinesModel.swift` and `AssistantProactiveViews.swift` display schedules read-only for Cron expressions without a visual or custom Cron editor."
+        status: shipped
+        note: "`PersonaNavigationSchedules`, `CronScheduleEditorModel.swift`, `CronScheduleEditorView.swift`, `AssistantRoutinesModel.swift`, and `AssistantProactiveViews.swift` provide visual Cron presets (daily, weekdays, weekly, monthly, clock steps), custom 5-field Cron editing with localized validation, debounced `/api/v1/assistant/tasks/cron` previews, `task_cron` hub feature gating, elapsed interval compatibility, and lossless complex-expression preservation."
       android:
         status: shipped
         note: "`CronSchedule.kt` and `CronScheduleSection.kt` ship visual and custom Cron editing with validation and complex-expression preservation."
@@ -372,14 +392,19 @@ items:
         note: "`CronSchedule.ts`, `CronScheduleEditor.ets`, `ScheduleTemplates.ts`, and `SettingsPage.ets` provide visual presets, custom 5-field Cron editing with server `/tasks/cron` validation, and lossless preservation of complex Cron expressions."
     exit_bar: iOS and Harmony provide visual and custom Cron editors with client-side validation and lossless round-trip preservation of arbitrary server-valid Cron expressions.
     evidence:
-      issues: [18026]
+      issues: [18026, 23392]
       paths:
         - server/internal/cronrule/cronrule.go
         - server/internal/assistant/schedule_cron.go
         - web/src/views/assistant/cron-schedule.ts
         - web/src/views/assistant/CronScheduleFields.tsx
+        - apple/Packages/PersonaNavigationSchedules/Sources/PersonaNavigationSchedules/CronSchedule.swift
+        - apple/Packages/PersonaNavigationSchedules/Sources/PersonaNavigationSchedules/CronValidator.swift
+        - apple/Persona/Features/NavigationSchedules/CronScheduleEditorModel.swift
+        - apple/Persona/Features/NavigationSchedules/CronScheduleEditorView.swift
         - apple/Persona/Views/Settings/AssistantRoutinesModel.swift
         - apple/Persona/Views/Settings/AssistantProactiveViews.swift
+        - apple/PersonaTests/CronScheduleEditorTests.swift
         - android/feature/assistant/src/main/kotlin/persona/feature/assistant/proactive/CronSchedule.kt
         - android/feature/assistant/src/main/kotlin/persona/feature/assistant/proactive/CronScheduleSection.kt
         - harmony/entry/src/main/ets/core/CronSchedule.ts
@@ -403,8 +428,8 @@ items:
         status: shipped
         note: "`sidebar-api.ts` reads, edits, and live-syncs full sidebar page order and visibility through `/api/v1/navigation`."
       ios:
-        status: gap
-        note: "`HubPageVisibility.swift` reads only hidden flags for `inbox`, `todos`, and `routines` without full ordering or bidirectional `PUT /api/v1/navigation` writes."
+        status: shipped
+        note: "`PersonaNavigationSchedules`, `SidebarNavigationController.swift`, `SidebarPagesSettingsView.swift`, `AssistantSidebar.swift`, `HubPageVisibility.swift`, and `LiveConnection.swift` implement bidirectional `GET`/`PUT /api/v1/navigation` sync, drag-to-reorder and shown/hidden/default visibility editing, live `navigation` WebSocket updates, and old-hub 404/405 fallback while keeping Settings fixed and Assistant/Agents primary."
       android:
         status: shipped
         note: "`SidebarNavigationRepository.kt` and `SidebarPagesSettingsPage.kt` implement bidirectional `/api/v1/navigation` sync and live updates."
@@ -413,11 +438,16 @@ items:
         note: "`SidebarNavigation.ts`, `NavigationOrderSheet.ets`, and `ClientModel.ets` implement bidirectional `GET`/`PUT /api/v1/navigation` sync with live WebSocket updates while keeping Settings fixed and preserving unknown fields."
     exit_bar: iOS and Harmony support full bidirectional `GET`/`PUT /api/v1/navigation` sync with live WebSocket updates, matching Web and Android canonical page keys.
     evidence:
-      issues: [18026]
+      issues: [18026, 23392]
       paths:
         - server/internal/assistant/navigation.go
         - web/src/lib/sidebar-api.ts
+        - apple/Packages/PersonaNavigationSchedules/Sources/PersonaNavigationSchedules/NavigationStore.swift
+        - apple/Packages/PersonaNavigationSchedules/Sources/PersonaNavigationSchedules/NavigationClient.swift
         - apple/Persona/App/HubPageVisibility.swift
+        - apple/Persona/Features/NavigationSchedules/SidebarNavigationController.swift
+        - apple/Persona/Features/NavigationSchedules/SidebarPagesSettingsView.swift
+        - apple/PersonaTests/SidebarNavigationSyncTests.swift
         - android/core/data/src/main/kotlin/persona/core/data/SidebarNavigationRepository.kt
         - android/feature/settings/src/main/kotlin/persona/feature/settings/SidebarPagesSettingsPage.kt
         - harmony/entry/src/main/ets/core/SidebarNavigation.ts
@@ -441,8 +471,8 @@ items:
         status: shipped
         note: "`inbox-folders.ts` and `inbox-folder-filter.ts` provide folder browsing, filtering, move actions, and folder settings management."
       ios:
-        status: gap
-        note: "`InboxView.swift` lacks folder browsing, folder filter controls, and move-to-folder actions."
+        status: shipped
+        note: "`PersonaWire` (`InboxFolders.swift`, `InboxFoldersWire.swift`), `InboxModels.swift`, `InboxFoldersModel.swift`, `InboxFoldersViews.swift`, `InboxProjection.swift`, and `InboxView.swift` ship `/api/v1/inbox/folders` and `/api/v1/inbox/{id}/folder` APIs, folder breadcrumb/child/Unfiled browsing, row folder badges, Move-to-Folder picker (path, manual Unfiled, Let AI decide), Folder Settings, and 404/405 old-hub degradation."
       android:
         status: gap
         note: "`InboxEntries.kt` lacks Inbox folder browsing, filtering, and move-to-folder controls."
@@ -451,12 +481,18 @@ items:
         note: "`InboxFolders.ts`, `InboxWorkspace.ets`, and `InboxWorkspacePage.ets` support `/api/v1/inbox/folders` tree browsing, folder filtering, Move-to-Folder / Unfile / AI re-classify actions honoring `folder_by` manual precedence, and Folder Settings."
     exit_bar: iOS, Android, and Harmony support listing Inbox folders, filtering by folder, moving items between folders, and reflecting manual-classification precedence.
     evidence:
-      issues: [18027]
+      issues: [18027, 23577]
       paths:
         - server/internal/assistant/inbox_folders.go
         - web/src/lib/inbox-folders.ts
         - web/src/lib/inbox-folder-filter.ts
+        - apple/Packages/PersonaWire/Sources/PersonaWire/InboxFolders.swift
+        - apple/Packages/PersonaWire/Sources/PersonaWire/InboxFoldersWire.swift
+        - apple/Shared/InboxModels.swift
+        - apple/Persona/Views/Inbox/InboxFoldersModel.swift
+        - apple/Persona/Views/Inbox/InboxFoldersViews.swift
         - apple/Persona/Views/Inbox/InboxView.swift
+        - apple/PersonaTests/InboxFoldersModelTests.swift
         - android/feature/inbox/src/main/kotlin/persona/feature/inbox/InboxEntries.kt
         - harmony/entry/src/main/ets/core/InboxFolders.ts
         - harmony/entry/src/main/ets/models/InboxWorkspace.ets
@@ -522,8 +558,8 @@ items:
         status: shipped
         note: The marketplace and installed details show supported clients, and direct links display the hub's unsupported-device notice.
       ios:
-        status: gap
-        note: Existing iOS request metadata enables server-side filtering and fallback. The native marketplace does not show platform badges yet.
+        status: shipped
+        note: "`ExtensionClientSupport.swift`, `ExtensionMarketModel.swift`, `ExtensionMarketViews.swift`, `ExtensionsModel.swift`, and `ExtensionsViews.swift` decode declared `clients` in canonical `ExtensionPlatform` order, render localized platform badges in marketplace and installed rows/details/previews, and display the unsupported-device notice while preserving all install and management actions."
       android:
         status: gap
         note: Existing Android request metadata enables server-side filtering and fallback. The native marketplace does not show platform badges yet.
@@ -533,12 +569,18 @@ items:
     desktop_note: The desktop shell uses the Web platform. The contract accepts mac for native Mac renderer requests.
     exit_bar: Native clients display platform support while preserving their existing install and management actions.
     evidence:
-      issues: [22675]
+      issues: [22675, 23620]
       paths:
         - schema/extension/manifest.schema.json
         - server/internal/extmgr/extension_ui.go
         - server/internal/extmgr/extension_market_catalog.go
         - web/src/views/settings/ExtensionClientSupport.tsx
+        - apple/Persona/Views/Settings/ExtensionClientSupport.swift
+        - apple/Persona/Views/Settings/ExtensionMarketModel.swift
+        - apple/Persona/Views/Settings/ExtensionMarketViews.swift
+        - apple/Persona/Views/Settings/ExtensionsModel.swift
+        - apple/Persona/Views/Settings/ExtensionsViews.swift
+        - apple/PersonaTests/ExtensionClientSupportTests.swift
         - docs/extensions/extensions.md
 
   - id: extension-compose-handoff
@@ -599,8 +641,8 @@ items:
         status: shipped
         note: "`launcher-models.ts` and `NewAgent.tsx` keep the current default's concrete ID selectable alongside follow-default so pinned starts do not drift."
       ios:
-        status: gap
-        note: "`LauncherModelPicker.swift` filters out `isDefault` entries from `choices` and clears selected default IDs back to `nil`."
+        status: shipped
+        note: "`LauncherModelPicker.swift` keeps concrete `isDefault` models selectable with a Current Default badge alongside follow-default (`picked == \"\"`) and preserves their concrete ID in `LauncherModelChoice.sent`."
       android:
         status: gap
         note: "`NewAgentViewModel.kt` strips `entry.isDefault` selections back to empty string instead of pinning the concrete model ID."

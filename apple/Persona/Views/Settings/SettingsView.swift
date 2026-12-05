@@ -276,6 +276,7 @@ struct SettingsView: View {
             p.append(SettingsPage.managers)
             if let id = d.string(forKey: "openManagerPage") { p.append(SettingsPage.manager(id)) }
         }
+        else if d.bool(forKey: "openIntegrations") { p.append(SettingsPage.integrations) } // Settings › Integrations (#23381)
         else if d.bool(forKey: "openSentAsYou") { p = SettingsPage.sentPath }
         else if d.bool(forKey: "openConnectors") { p.append(SettingsPage.connectors) }
         else if d.bool(forKey: "openSkills") { p.append(SettingsPage.skills) }
@@ -338,6 +339,7 @@ struct SettingsView: View {
             #endif
         }
         else if d.bool(forKey: "openTriageSettings") { p.append(SettingsPage.triage) }
+        else if d.bool(forKey: "openAgentSettings") { p.append(SettingsPage.agents) } // Settings › Agent (#23287)
         else if let a = d.string(forKey: "openAbout") { // About (YES), or its Export Diagnostics (export, #9460)
             p.append(SettingsPage.about)
             if a == "export" { p.append(SettingsPage.devExport) }
@@ -349,6 +351,7 @@ struct SettingsView: View {
         else if d.string(forKey: "openKnowledgeSelection") != nil { p.append(SettingsPage.knowledgeSelection) } // (rule | chat | doc: with that sheet)
         else if d.string(forKey: "openAppearance") == "layout" { p.append(SettingsPage.layout) } // Layout (#2530)
         else if d.string(forKey: "openAppearance") == "navigation" { p.append(SettingsPage.navigation) } // Navigation (#6332)
+        else if d.string(forKey: "openAppearance") == "sidebarPages" { p.append(SettingsPage.navigation); p.append(SettingsPage.sidebarPages) } // Sidebar Pages (#23392)
         else if d.string(forKey: "openAppearance") == "language" { p.append(SettingsPage.language) } // Language and dictation (#5005)
         else if let a = d.string(forKey: "openAppearance"), a != "chat" { // persona (or YES, or icon: the icon is the Avatar's) | color | style | scheme
             p.append(a == "color" ? SettingsPage.themeColor : a == "style" ? SettingsPage.style
@@ -411,6 +414,8 @@ enum SettingsPage: Hashable {
     case layout
     /// Settings › Appearance › Navigation (#6332): Separate or Sidebar (`NavigationLayout`).
     case navigation
+    /// Settings › Appearance › Sidebar › Sidebar Pages (#23392): cross-device sidebar page order and visibility.
+    case sidebarPages
     /// Settings › Knowledge Selection (docs/assistant/knowledge.md "Selection"): what the knowledge base reads and keeps.
     case knowledgeSelection
     /// Settings › hub: the hubs paired, by group (docs/protocol/multi-hub.md).
@@ -454,6 +459,8 @@ enum SettingsPage: Hashable {
     /// Settings › Managers, and one manager by its id (docs/assistant/managers.md).
     case managers
     case manager(String)
+    /// Settings › Integrations (#18024, #23381): the unified GA entry for services, channels, data sources and extensions.
+    case integrations
     /// Settings › Connectors, with individual sources and the sent ledger beneath it.
     case connectors
     /// Settings › Connectors › Records sent as you (docs/extensions/connectors.md "Sent as the user").
@@ -525,10 +532,17 @@ private struct SettingsDestinations: ViewModifier {
         #if os(iOS)
         case .layout: LayoutSettingsPage()
         case .navigation: NavigationSettingsPage()
+        case .sidebarPages:
+            #if canImport(PersonaNavigationSchedules)
+            SidebarPagesSettingsView()
+            #else
+            EmptyView()
+            #endif
         case .knowledgeSelection: KnowledgeSelectionView()
         #else
         case .layout: EmptyView()
         case .navigation: EmptyView()
+        case .sidebarPages: EmptyView()
         case .knowledgeSelection: EmptyView()
         #endif
         case .colorScheme: ColorSchemeSettingsPage()
@@ -571,6 +585,12 @@ private struct SettingsDestinations: ViewModifier {
         case .hubAddresses(let id): HubAddressesPage(hubID: id)
         case .managers: ManagersView()
         case .manager(let id): ManagerDetailView(id: id)
+        case .integrations:
+            #if os(iOS) && canImport(PersonaIntegrations)
+            IntegrationsView()
+            #else
+            EmptyView()
+            #endif
         case .connectors: ConnectorsView()
         case .sent: SentView()
         case .hub: HubSettingsPage()
