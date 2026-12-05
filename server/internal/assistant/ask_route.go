@@ -3,8 +3,6 @@ package assistant
 import (
 	"cmp"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,8 +11,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/assistant/cardburst"
 	"github.com/nwverse/persona/server/internal/assistant/ownercard"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -176,40 +174,11 @@ const (
 )
 
 func (s *Service) escalatedFingerprint(ix proto.Interaction) string {
-	if ix.Kind != proto.IxScreen && ix.Kind != proto.IxQuestion {
-		return ""
-	}
 	machine := ix.MachineID
 	if s.devs != nil && machine != "" {
 		machine = s.devs.Canonical(machine)
 	}
-	h := sha256.New()
-	switch ix.Kind {
-	case proto.IxScreen:
-		if ix.Dialog == nil {
-			return ""
-		}
-		h.Write([]byte(strings.TrimSpace(ix.Dialog.Question)))
-		h.Write([]byte{'\n'})
-		h.Write([]byte(strings.TrimSpace(ix.Dialog.Command)))
-		for _, o := range ix.Dialog.Options {
-			h.Write([]byte{'\n'})
-			h.Write([]byte(strings.TrimSpace(o.Label)))
-		}
-	case proto.IxQuestion:
-		if len(ix.Questions) == 0 {
-			return ""
-		}
-		for _, q := range ix.Questions {
-			h.Write([]byte(strings.TrimSpace(q.Question)))
-			h.Write([]byte{'\n'})
-			for _, o := range q.Options {
-				h.Write([]byte(strings.TrimSpace(o.Label)))
-				h.Write([]byte{'\n'})
-			}
-		}
-	}
-	return machine + "|" + ix.SessionID + "|" + ix.Kind + "|" + hex.EncodeToString(h.Sum(nil)[:8])
+	return cardburst.EscalatedFingerprint(machine, ix)
 }
 
 func (s *Service) ensureEscalatedLoaded(ctx context.Context) {
@@ -451,48 +420,6 @@ func (s *Service) openTaskSupervises(ctx context.Context, machine, sessionID str
 	}
 }
 
-// questionTexts are the question wordings on ix, lower-cased, for telling two cards of one ask apart.
-func questionTexts(ix proto.Interaction) []string {
-	var out []string
-	seen := map[string]bool{}
-	add := func(t string) {
-		t = strings.ToLower(strings.TrimSpace(t))
-		if t == "" || seen[t] {
-			return
-		}
-		seen[t] = true
-		out = append(out, t)
-	}
-	for _, q := range ix.Questions {
-		add(q.Question)
-		add(q.Header)
-	}
-	if ix.Dialog != nil {
-		add(ix.Dialog.Question)
-	}
-	return out
-}
-
-// questionTextsOverlap reports whether two cards ask the same thing. A short fragment does not count: a header of a
-// few letters would match an unrelated question.
-func questionTextsOverlap(a, b []string) bool {
-	for _, x := range a {
-		for _, y := range b {
-			if x == y {
-				return true
-			}
-			short, long := x, y
-			if len(long) < len(short) {
-				short, long = long, short
-			}
-			if utf8.RuneCountInString(short) >= 8 && strings.Contains(long, short) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
 // terminalQuestionText is the question and its choice labels, as plain text in the
 // supervisor's conversation and the bot's text fallback, with the command it asks about and the agent's warning when
 // it has them. A free-text row may contain what the user is typing, so only selectable labels are quoted.
@@ -544,17 +471,17 @@ func (v Settings) supervisorConversation(session string) bool {
 	return session != "" && (session == v.Main || session == v.BackgroundSupervisor || slices.Contains(v.Leaders, session))
 }
 
-// noLeaderAskRoutable reports whether ix should route through askLadder when assistant.leaders is empty (#16291).
-// Parsed terminal dialogs keep their existing route, and non-six-class agent permissions and questions on open
-// supervised tasks take the active supervision route (sigAsk + askTick) instead of falling through to
-// handNonOwnerCard's passive keepRelayLater queue. Six-class owner cards (secrets/forms, outward writes,
-// userApproval matches, manager/confirm_outbound cards) and plans stay out of askLadder when no leader is configured.
+// noLeaderAskRoutable reports whether ix routes through askLadder when assistant.leaders is empty (#16291): parsed
+// terminal dialogs, and an agent's permissions, questions and plans that are not six-class, take the active supervision
+// route (sigAsk + askTick) instead of handNonOwnerCard's passive keepRelayLater queue. Six-class owner cards
+// (secrets/forms, outward writes, userApproval matches, manager/confirm_outbound cards) stay out.
 func (s *Service) noLeaderAskRoutable(ix proto.Interaction) bool {
 	switch ix.Kind {
 	case proto.IxScreen:
 		return true
-	case proto.IxPermission:
-		return s.inputCardSource(ix, false) == cardAgentPermission && !secretOrForm(ix) && userApproval(ix) == ""
+	case proto.IxPermission, proto.IxPlan:
+		src := s.inputCardSource(ix, false)
+		return (src == cardAgentPermission || src == cardAgentPlan) && !secretOrForm(ix) && userApproval(ix) == ""
 	case proto.IxQuestion:
 		return s.inputCardSource(ix, false) == cardAgentQuestion && !secretOrForm(ix)
 	default:
@@ -566,8 +493,7 @@ func (s *Service) noLeaderAskRoutable(ix proto.Interaction) bool {
 // task, and the machine those conversations are on (the assistant's: its leaders, live side conversations, and its
 // main conversation). None when the agent is no supervised task's, the task already waits for the user, or the agent
 // is a supervising conversation (supervisorConversation). Without configured leaders, parsed terminal dialogs and
-// non-six-class agent permissions and questions still route to the task's supervisor (noLeaderAskRoutable), while
-// six-class owner cards and plans stay with the user.
+// non-six-class agent permissions, plans and questions still route to the task's supervisor (noLeaderAskRoutable).
 //
 // A task no leader or eligible side conversation supervises has one rung: the task's own supervisor (ownSupervisor,
 // supervise_background.go — the main conversation).
@@ -802,7 +728,11 @@ func (s *Service) routeAsk(ix proto.Interaction) bool {
 	shown.Delegating = true
 	s.show(shown)
 	s.workEvent(ix.MachineID, ix.SessionID, "ask_routed", map[string]any{"to": ladder[0], "kind": ix.Kind, "todo": todo, "id": ix.ID})
-	s.signalAsk(todo, ladder[0], ix, 0)
+	if v, suppressed := s.cardBurstTracker().ShouldSuppressNotification(ix.ID); suppressed {
+		s.noteCardBurstCoalesced(ix, v, "supervisor_route")
+	} else {
+		s.signalAsk(todo, ladder[0], ix, 0)
+	}
 	return true
 }
 

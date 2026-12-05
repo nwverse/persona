@@ -48,6 +48,9 @@ type Hello struct {
 	// Pins are the pinned spaces / agents (the hub's settings pins) of the manager's own machines only (as
 	// fleet.pins); nil from an older hub or while the hub cannot read them (fleet.pins brings them later).
 	Pins *Pins `json:"pins,omitempty"`
+	// DeletedSessions are the hub's session deletion notes (settings sessions.deleted) of the manager's own
+	// machines only (as fleet.deleted_sessions, #21216); nil from an older hub or while the hub cannot read them.
+	DeletedSessions *DeletedSessions `json:"deleted_sessions,omitempty"`
 	// LegacyConfig is what of the hub's hub.json the hello carried before config.own (managerconf.HelloSections:
 	// owner, notes, Agents, kb, ai, a card's wait, the inbox's models and AI twin machine), raw. Only in the handshake's
 	// answer to a built-in manager the hub did not start (its hello's deploy is not "child"), which takes them over into
@@ -65,6 +68,9 @@ type Hello struct {
 	// ApprovalMirrors: the hub validates deterministic display copies, normalizes their actions to the authoritative
 	// interaction and withdraws them with it. An older hub omits this; the manager then sends only authoritative cards.
 	ApprovalMirrors bool `json:"approval_mirrors,omitempty"`
+	// WebBundleReviewSelection means the Hub binds an optional reviewer choice
+	// to the owner request and supports jobs executed entirely by the manager.
+	WebBundleReviewSelection bool `json:"web_bundle_review_selection,omitempty"`
 	// QuietPush: the hub's push tiering switch (the low-distraction switch, docs/server/server.md) is on. The manager
 	// then holds back what is its own to send, by the same levels the hub filters pushes by: a supervised card is not
 	// handed to the owner on a timeout, a P1 escalation and conclusion / progress cards post nothing. An older hub never
@@ -73,6 +79,48 @@ type Hello struct {
 	// PushGradingCards is the effective cards section of the hub's push grading configuration for this manager when
 	// QuietPush is on. Nil from an older hub or while push grading is off for the manager.
 	PushGradingCards *PushGradingCards `json:"push_grading_cards,omitempty"`
+	// PushGrading carries the effective and owner-only base rules a manager needs for local notifications to reach
+	// the same verdict as notify_user. Nil from an older hub or while push grading is off for the manager.
+	PushGrading *PushGradingSnapshot `json:"push_grading,omitempty"`
+}
+
+// PushGradingSnapshot is the per-manager push grading configuration for local notification decisions. Base excludes
+// extension layers so an active owner attention mode cannot be weakened; Effective is the configuration delivery uses.
+type PushGradingSnapshot struct {
+	Effective PushGradingEffective `json:"effective"`
+	Base      PushGradingEffective `json:"base"`
+}
+
+// PushGradingAction is the configured delivery action for one urgency level.
+type PushGradingAction string
+
+const (
+	PushGradingActionPush    PushGradingAction = "push"
+	PushGradingActionHold    PushGradingAction = "hold"
+	PushGradingActionSilence PushGradingAction = "silence"
+)
+
+// PushGradingActions is the effective action for each urgency level.
+type PushGradingActions struct {
+	P0 PushGradingAction `json:"P0"`
+	P1 PushGradingAction `json:"P1"`
+	P2 PushGradingAction `json:"P2"`
+}
+
+// PushGradingNotifyUser is the effective level derivation for notify_user and its local phone equivalent.
+type PushGradingNotifyUser struct {
+	Main      string `json:"main"`
+	Others    string `json:"others"`
+	OthersMax string `json:"others_max,omitempty"`
+}
+
+// PushGradingEffective is the part of the hub's resolved configuration needed to agree on a local notification.
+// By records whether notify_user level fields are defaults or explicit owner/extension overrides.
+type PushGradingEffective struct {
+	Enabled    bool                  `json:"enabled"`
+	Actions    PushGradingActions    `json:"actions"`
+	NotifyUser PushGradingNotifyUser `json:"notify_user"`
+	By         map[string]string     `json:"by,omitempty"`
 }
 
 // PushGradingCards is the effective cards section of the hub's push grading configuration, delivered per manager
@@ -123,6 +171,9 @@ type Placement struct {
 	TaskExecutionLegacyFallback *bool `json:"task_execution_legacy_fallback,omitempty"`
 	// NodeUpdateHandoffGraceSeconds bounds natural-idle update waits before new headless turns are refused (default 60).
 	NodeUpdateHandoffGraceSeconds *int `json:"node_update_handoff_grace_seconds,omitempty"`
+	// ClosedWorktreeTTLHours is manager.json's assistant.closed_worktree_ttl_hours (#23208): a closed task's own
+	// worktree is reclaimed this many hours after the task closed, when nothing in it would be lost. Nil or zero is off.
+	ClosedWorktreeTTLHours *int `json:"closed_worktree_ttl_hours,omitempty"`
 	// AssistantRewindOff disables Assistant conversation rewind and in-place editing when set to true via
 	// manager.json ("assistant_rewind_enabled": false). Default is enabled (false); never disables read-only viewing
 	// of already saved historical branches (#18238).

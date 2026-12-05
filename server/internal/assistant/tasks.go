@@ -1,11 +1,11 @@
 package assistant
 
 import (
-	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"net/http"
 	"slices"
 	"sort"
@@ -90,10 +90,15 @@ type PlanTask struct {
 	backendRequest     *taskworkspace.Request
 	WorkspaceInferred  bool   `json:"workspace_inferred,omitempty"`
 	Launcher           string `json:"launcher,omitempty"`
+	Runtime            string `json:"runtime,omitempty"`
+	Channel            string `json:"channel,omitempty"`
 	Model              string `json:"model,omitempty"`
 	Effort             string `json:"effort,omitempty"`
 	Speed              string `json:"speed,omitempty"`
+	Capability         string `json:"capability,omitempty"`
 	Tier               string `json:"tier,omitempty"`
+	// Resolved holds the canonical launch.ResolvedLaunch snapshot computed at plan/preview time and reused at start.
+	Resolved *assistantwire.ResolvedLaunchWire `json:"resolved,omitempty"`
 	// Pool names an execution pool (internal/modules/execution-pools) that resolves the target machine and execution spec.
 	Pool       string `json:"pool,omitempty"`
 	Permission string `json:"permission,omitempty"`
@@ -499,8 +504,7 @@ type tasksState struct {
 	outcomeRuns sync.WaitGroup
 	// terminalRuns are the terminal cleanups an owner's Pass started (goFinishTaskTerminal; the tests wait on them).
 	terminalRuns sync.WaitGroup
-	// todayLocks: a conversation's id -> the lock ensureToday holds from looking for the day's "Today" card to
-	// appending it, so that concurrent opens of a chat make one card, not one each.
+	// todayLocks serializes a local day's Today-card writes, including across a main-chat replacement.
 	todayLocks cardLocks
 	// planEdits: a plan's lock, by its id, while one of its started tasks changes (patchPlanTask; kept only while held or
 	// waited on, as a card's). The tasks are one blob that movePlan writes whole, so two tasks changing at once (their
@@ -756,7 +760,7 @@ func (s *Service) appendFeed(ctx context.Context, conversation, kind, ref string
 	return s.appendFeedAt(ctx, conversation, kind, ref, body, time.Now())
 }
 
-// appendFeedAt is appendFeed for an item that belongs at another time (the "Today" card: the start of the day).
+// appendFeedAt is appendFeed for an item that belongs at another time (a Today card or carried-over task).
 func (s *Service) appendFeedAt(ctx context.Context, conversation, kind, ref string, body any, at time.Time) (FeedItem, error) {
 	it, _, err := s.appendFeedItem(ctx, "feed_"+randomHex(8), false, conversation, kind, ref, body, at)
 	return it, err
@@ -889,14 +893,14 @@ func (s *Service) rawFeed(ctx context.Context, conversation string, since time.T
 		}
 		s.tasks.mu.Unlock()
 		// Cards can be appended with earlier timestamps, so match the database's (at, id) order.
-		slices.SortFunc(items, func(a, b FeedItem) int { return cmp.Or(a.At.Compare(b.At), cmp.Compare(a.ID, b.ID)) })
+		feedwindow.SortItems(items)
 	} else {
 		rows, err := st.Feed(ctx, conversation, since, feedPage)
 		if err != nil {
 			return nil, err
 		}
 		for _, r := range rows {
-			items = append(items, FeedItem{ID: r.ID, Conversation: r.Conversation, At: r.At, Kind: r.Kind, Ref: r.Ref, Body: r.Body})
+			items = append(items, FeedItem(r))
 		}
 	}
 	return items, nil
@@ -913,15 +917,8 @@ func (s *Service) feed(ctx context.Context, conversation string, since time.Time
 
 // feedPlans are the plans items' plan cards name, by id. A plan that is gone is left out, and so is every plan when
 // reading them fails: the cards still show. The database reads them all in one query, not one per card.
-func (s *Service) feedPlans(ctx context.Context, items []FeedItem) map[string]*TaskPlan {
-	var ids []string
-	seen := map[string]bool{}
-	for _, it := range items {
-		if it.Kind == feedPlan && !seen[it.Ref] {
-			seen[it.Ref] = true
-			ids = append(ids, it.Ref)
-		}
-	}
+func (s *Service) feedPlans(ctx context.Context, items []FeedItem, refs ...string) map[string]*TaskPlan {
+	ids := feedwindow.PlanRefs(items, refs)
 	plans := make(map[string]*TaskPlan, len(ids))
 	st := s.store()
 	if st == nil {
@@ -1503,37 +1500,47 @@ func (s *Service) taskRoutes() {
 	s.handleTodoAndTask("POST /api/v1/todos/{id}/start/answer", assistantwire.RouteTaskStartAnswer, s.postTaskStartAnswer)
 	s.handle("GET /api/v1/assistant/conversations/{id}/feed", func(w http.ResponseWriter, r *http.Request) {
 		query := r.URL.Query()
-		read, err := feedwindow.Parse(query, r.Header, decisionNow()) // since, cursor, or the bounded default (#23048)
+		now := decisionNow()
+		read, err := feedwindow.Parse(query, r.Header, now)
 		if err != nil {
 			apierr.Write(w, http.StatusBadRequest, err)
 			return
 		}
+		ctx, id := r.Context(), r.PathValue("id")
 		since, paginated := read.Since(), read.Paginated()
-		// Continuation pages may opt out of repeating the conversation-wide snapshot (views, view_actions,
-		// view_blocks, and main pending plans) that page 1 already delivered. Honored only with cursor so
-		// first-page reads and legacy clients without snapshot=0 stay unchanged.
-		skipSnapshot := query.Has("cursor") && query.Get("snapshot") == "0"
+		skipSnapshot := read.TailContinuation() || query.Has("cursor") && query.Get("snapshot") == "0"
 		role := r.Header.Get(RoleHeader)
 		ext := role == roleExtension || role == "readonly"
-		if ext && s.feedHiddenFromExtension(r.Context(), r.PathValue("id")) { // feed_scope.go
+		if ext && s.feedHiddenFromExtension(ctx, id) { // feed_scope.go
 			apierr.Write(w, http.StatusNotFound, errNoSuchConversation)
 			return
 		}
-		window, err := s.feedClearWindow(r.Context(), r.PathValue("id"), read.BeforeClear())
+		window, err := s.feedClearWindow(ctx, id, read.BeforeClear(), now)
 		if err != nil {
 			apierr.Write(w, http.StatusServiceUnavailable, err)
 			return
 		}
 		var items []FeedItem
 		var nextCursor string
-		if paginated || window.at != nil {
-			ctx := context.WithValue(r.Context(), feedClearWindowKey{}, window)
-			items, nextCursor, err = s.pagedFeed(ctx, r.PathValue("id"), since, read.Cursor())
+		var tail feedwindow.TailPage
+		store := s.store()
+		_, supportsPages := store.(feedwindow.PageStore)
+		main := !ext && (!skipSnapshot || read.Tail()) && id == s.settings(ctx).Main
+		if read.Tail() {
+			tail, err = feedwindow.LoadTail(ctx, store, id, read, window.at, main)
+			if err == nil {
+				items = s.shownFeed(ctx, id, tail.Items())
+			}
+		} else if paginated || window.at != nil || read.Incremental() && (store == nil || supportsPages) {
+			items, nextCursor, err = s.pagedFeed(context.WithValue(ctx, feedClearWindowKey{}, window), id, since, read.Cursor())
+			if err == nil && !paginated && window.at == nil {
+				items = s.resolveInterruptions(ctx, id, items)
+			}
 		} else {
-			items, err = s.feedItems(r.Context(), r.PathValue("id"), since)
+			items, err = s.feedItems(ctx, id, since)
 		}
 		if err == nil && read.Bounded() {
-			items, err = s.openFeed(r.Context(), r.PathValue("id"), since, window.at, items)
+			items, err = s.openFeed(ctx, id, since, window.at, items)
 		}
 		if err != nil {
 			status := http.StatusServiceUnavailable
@@ -1543,12 +1550,10 @@ func (s *Service) taskRoutes() {
 			apierr.Write(w, status, err)
 			return
 		}
-		plans := s.feedPlans(r.Context(), items)
+		plans := s.feedPlans(ctx, items, tail.PlanIDs()...)
 		var pendingIDs []string
-		// Main watches pending plans from every conversation of this manager. Extension
-		// tokens retain their existing conversation-only feed and visibility rules.
-		if !skipSnapshot && !ext && r.PathValue("id") == s.settings(r.Context()).Main {
-			pending, readErr := s.mainPendingPlans(r.Context())
+		if main && (!read.Tail() || tail.IncludesPending()) {
+			pending, readErr := s.feedMainPendingPlans(ctx, read.Tail(), tail.OpenPlanIDs())
 			if readErr != nil {
 				apierr.Write(w, http.StatusServiceUnavailable, readErr)
 				return
@@ -1562,6 +1567,11 @@ func (s *Service) taskRoutes() {
 
 		var shown func(TaskCard) bool
 		if ext {
+			if read.Tail() {
+				maps.DeleteFunc(plans, func(_ string, p *TaskPlan) bool {
+					return p.Conversation != id && s.feedHiddenFromExtension(ctx, p.Conversation)
+				})
+			}
 			items, plans, shown = s.extensionFeed(r.Context(), items, plans)
 		}
 		if len(plans) > 0 {
@@ -1582,7 +1592,7 @@ func (s *Service) taskRoutes() {
 		if items == nil {
 			items = []FeedItem{}
 		}
-		cards, cardErr := s.taskCards(r.Context(), items, plans)
+		cards, cardErr := s.taskCards(ctx, items, plans, tail.TodoIDs()...)
 		if cardErr != nil {
 			s.logf("feed: task card projection: %v", cardErr)
 		}
@@ -1590,6 +1600,8 @@ func (s *Service) taskRoutes() {
 			cards = slices.DeleteFunc(cards, func(c TaskCard) bool { return !shown(c) })
 		}
 		out := map[string]any{"items": items, "plans": plans, "task_cards": cards}
+		tail.AddFields(out, items)
+		read.AddWatermark(out, now, window.at, !paginated && nextCursor != "")
 		if !skipSnapshot {
 			ctx := r.Context()
 			if window.at != nil {
@@ -1611,16 +1623,7 @@ func (s *Service) taskRoutes() {
 				return
 			}
 			if ext {
-				for id := range views {
-					if extensionViewHidden(id) {
-						delete(views, id)
-					}
-				}
-				for key := range actions {
-					if extensionViewHidden(key) {
-						delete(actions, key)
-					}
-				}
+				feedwindow.FilterViewSnapshot(views, actions, extensionViewHidden)
 			}
 			out["views"] = views
 			out["view_actions"] = actions

@@ -150,16 +150,7 @@ func validModesFor(launcher, mode, effort string) error {
 	if mode != "" && !slices.Contains(permissionModes, mode) {
 		return fmt.Errorf("unknown permission mode %q", mode)
 	}
-	levels := effortLevels
-	switch launcherAgentType(launcher) {
-	case "codex":
-		levels = append([]string{effortAuto}, proto.CodexEffortLevels...)
-	case traexAgent:
-		levels = proto.CodexEffortLevels
-	case agyAgent:
-		levels = proto.EffortLevels
-	}
-	if effort != "" && !slices.Contains(levels, effort) {
+	if !proto.ValidModelRunEffort(launcherAgentType(launcher), effort) {
 		return fmt.Errorf("unknown effort level %q", effort)
 	}
 	return nil
@@ -244,6 +235,9 @@ func (n *Node) noteModes(id, mode, effort string) {
 	now := time.Now()
 	n.mu.Lock()
 	defer n.mu.Unlock()
+	if n.modes == nil {
+		n.modes = map[string]sessionModes{}
+	}
 	m := n.modes[id]
 	if mode != "" {
 		m.Mode, m.ModeAt = mode, now
@@ -497,11 +491,23 @@ func (n *Node) updateModes(ctx context.Context, id, mode, effort string, pending
 						map[string]any{"retryable": false, "reason": "inbox_launcher_unsupported"},
 					)
 				}
-				st, _ := n.state.get(id)
+				var st sessionState
+				if n.state != nil {
+					st, _ = n.state.get(id)
+				}
 				cwd := n.runtimeAssistantCwd(id, "", st)
 				params := map[string]any{"session_id": id, "permission_mode": mode, "effort": effort, "assistant": true}
 				if env := n.assistantEnvForRuntime(h, cwd, id); env != nil {
 					params["env"] = env
+				}
+				if h.agent() == agyAgent && st.Launcher != "" {
+					ch, err := n.agyChannelForRuntime(ctx, h, st.Launcher)
+					if err != nil {
+						return err
+					}
+					if ch != nil {
+						params["channel"] = ch
+					}
 				}
 				if isInbox {
 					modeToken := randHex(16)
@@ -539,6 +545,9 @@ func (n *Node) updateModes(ctx context.Context, id, mode, effort string, pending
 						autoDegraded = true
 					}
 					mode = res.PermissionMode
+				}
+				if err == nil && mode != "" {
+					h.clearPendingPlanMode(id)
 				}
 			}
 		}

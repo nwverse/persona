@@ -7,6 +7,8 @@ import (
 	"slices"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/overviewdigest"
+	"github.com/nwverse/persona/server/internal/assistant/ownerwords"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -19,7 +21,7 @@ import (
 // modulePorts wires the narrow core ports (modapi.Ports) this Service serves to loaded modules.
 func (s *Service) modulePorts() modapi.Ports {
 	return modapi.Ports{
-		Tasks:    briefTaskPort{s: s},
+		Tasks:    briefTaskPort{s: s, CardPort: overviewdigest.NewCardPort(s, func() overviewdigest.CardSettings { return s.store() })},
 		Todos:    briefTodoPort{s: s},
 		Inbox:    briefInboxPort{s: s},
 		Later:    briefLaterPort{s: s},
@@ -30,33 +32,28 @@ func (s *Service) modulePorts() modapi.Ports {
 		Prompts:  briefPromptPort{},
 
 		WeeklyReview:    weeklyReviewPort{s: s},
-		OwnerUtterances: s.ownerWords().Port(),
+		OwnerUtterances: ownerwords.NewPort(ownerWordsHost{s}), // with its triage, which the Task Workspace runs
 	}
 }
 
 func toBriefBoardRows(rows []boardRow) []modapi.BriefBoardRow {
 	out := make([]modapi.BriefBoardRow, len(rows))
 	for i, r := range rows {
-		out[i] = modapi.BriefBoardRow{
-			Blocking: r.blocking, Waited: r.waited, ID: r.id, Summary: r.summary,
-			From: r.from, Link: r.link, Nudged: r.nudged, Detail: r.detail, EvidenceLink: r.evidenceLink,
-			Machine: r.machine, Session: r.session, Asked: r.asked,
-		}
+		out[i] = modapi.BriefBoardRow{Blocking: r.blocking, Waited: r.waited, ID: r.id, Summary: r.summary, From: r.from, Link: r.link, Nudged: r.nudged, Detail: r.detail, EvidenceLink: r.evidenceLink, Machine: r.machine, Session: r.session, Asked: r.asked}
 	}
 	return out
 }
 
 func fromBriefBoardRow(r modapi.BriefBoardRow) boardRow {
-	return boardRow{
-		blocking: r.Blocking, waited: r.Waited, id: r.ID, summary: r.Summary,
-		from: r.From, link: r.Link, nudged: r.Nudged,
-		machine: r.Machine, session: r.Session, asked: r.Asked,
-	}
+	return boardRow{blocking: r.Blocking, waited: r.Waited, id: r.ID, summary: r.Summary, from: r.From, link: r.Link, nudged: r.Nudged, machine: r.Machine, session: r.Session, asked: r.Asked}
 }
 
 // ---- TaskPort ----
 
-type briefTaskPort struct{ s *Service }
+type briefTaskPort struct {
+	s *Service
+	overviewdigest.CardPort
+}
 
 func (p briefTaskPort) BotLang(ctx context.Context) string          { return string(p.s.botLang(ctx)) }
 func (p briefTaskPort) WebBase(ctx context.Context) string          { return p.s.webBase(ctx) }
@@ -109,7 +106,7 @@ func (p briefTaskPort) TodayFailures(ctx context.Context, since time.Time, loc *
 	out := make([]modapi.BriefFailure, len(rows))
 	for i, x := range rows {
 		out[i] = modapi.BriefFailure{
-			Kind: x.Kind, ID: x.ID, Ref: x.Ref, Title: x.Title, At: x.At, Why: x.Why, Skipped: x.Skipped,
+			Kind: string(x.Kind), ID: string(x.ID), Ref: x.Ref, Title: x.Title, At: x.At, Why: x.Why, Skipped: x.Skipped,
 		}
 	}
 	return out, total

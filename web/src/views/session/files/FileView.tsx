@@ -1,7 +1,7 @@
 // The file viewer (docs/apple/ios.md "File viewer"): one file or folder on a machine, read through the hub. Markdown
 // rendered (or its source), code with line numbers and a little coloring, JSON indented, images, PDFs, folders.
 // Text files come a page (2 MB) at a time; only the lines on screen are rendered, so big files stay smooth.
-import { useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState } from "react";
 import { api, ApiError, enc, errorText, fileDownloadURL, fileThumbURL, isAbort } from "../../../lib/api";
 import { ModuleFilePreview } from "../../../core/ModuleFilePreview";
 import {
@@ -27,9 +27,11 @@ import { useQuotes } from "../../../lib/drafts";
 import { bytes, shortPath, WINDOWS_PATH } from "../../../lib/format";
 import { Button, copyText, cx, IconButton, Loading, toast } from "../../../ui/atoms";
 import { Icon } from "../../../ui/icons";
-import { Markdown, MarkdownFileLinks } from "../../../ui/Markdown";
+import { Markdown } from "../../../ui/Markdown";
+import { MarkdownFileLinks } from "../../../ui/markdown-context";
 import { scrollBehavior } from "../../../ui/stream/motion";
 import { ImageViewer, type ViewerImage } from "../../chat/ImageViewer";
+import { useImagePinch, viewTransform } from "./image-pinch";
 import { PanelHeader } from "../../../ui/PanelHeader";
 import { TOKEN_CLASS } from "./file-data";
 import { GutterNumber, LineBox, useLinePick, type LinePick } from "./LineComment";
@@ -41,9 +43,12 @@ import { MediaPlayer } from "../../../ui/Media";
 import { NotebookView } from "./NotebookView";
 import { SheetLoader } from "./SheetLoader";
 import { editProblem, FileEdit } from "./FileEdit";
+import { FILE_ARCHIVE_FEATURE, isArchiveFile } from "./archive";
 import { FILE_WRITE_FEATURE } from "../../../lib/file-ops";
 import { hubHas, useStore } from "../../../lib/store";
 import { formatNumber, t } from "../../../i18n";
+
+const LazyArchiveView = lazy(() => import("./ArchiveView").then((m) => ({ default: m.ArchiveView })));
 
 const LH = 20; // px per code line
 const PAD = 8; // px above the first line
@@ -246,8 +251,11 @@ export function FileView({
   const kind = f ? viewKind(f) : null;
   const [mode, setMode] = useState<Mode>(line ? "source" : "rendered");
   const [saving, setSaving] = useState(false);
+  const features = useStore((s) => s.features);
   // Edit (#5829): text files up to 1 MB read whole, where the hub writes files
-  const canWrite = !readOnly && hubHas(useStore((s) => s.features), FILE_WRITE_FEATURE);
+  const canWrite = !readOnly && hubHas(features, FILE_WRITE_FEATURE);
+  const canPreviewArchive = hubHas(features, FILE_ARCHIVE_FEATURE);
+  const isArchive = Boolean(f && kind === "binary" && isArchiveFile(f.name, f.mime));
   const [editing, setEditing] = useState(false);
   const machineName = useStore((s) => s.machines.find((m) => m.id === mid)?.name);
 
@@ -411,7 +419,15 @@ export function FileView({
         }
       />
     );
-    if (kind !== "binary") body = <ModuleFilePreview key={f.path} kind={kind} mid={mid} cwd={cwd} file={f} onDownload={download}>{body}</ModuleFilePreview>;
+    if (kind !== "binary") {
+      body = <ModuleFilePreview key={f.path} kind={kind} mid={mid} cwd={cwd} file={f} onDownload={download}>{body}</ModuleFilePreview>;
+    } else if (canPreviewArchive && isArchive) {
+      body = (
+        <Suspense fallback={<div className="flex flex-1 items-center justify-center"><Loading label={t("session-files-fileview.reading")} /></div>}>
+          <LazyArchiveView key={f.path} mid={mid} cwd={cwd} file={f} onDownload={download} fallback={body} />
+        </Suspense>
+      );
+    }
   } else if (kind === "markdown" && mode === "rendered") {
     body = <MarkdownView doc={doc} file={f} mid={mid} onOpenPath={onOpenPath} comment={comment} />;
   } else {
@@ -455,7 +471,7 @@ export function FileView({
       {onBack ? (
         <BackHeader title={name} subtitle={where} leading={leading} actions={actions} onBack={onBack} onClose={onClose} />
       ) : (
-        <PanelHeader icon={kind === "directory" ? "folder" : kind === "image" ? "image" : "read"} title={name} subtitle={where} leading={leading} actions={actions} onClose={onClose} />
+        <PanelHeader icon={kind === "directory" ? "folder" : kind === "image" ? "image" : isArchive ? "archive" : "read"} title={name} subtitle={where} leading={leading} actions={actions} onClose={onClose} />
       )}
       <div className="flex min-h-0 flex-1 flex-col" key={path}>
         {doc.pageError && !doc.changed && (kind !== "sheet" || mode === "source") && <div role="alert" className="flex shrink-0 flex-wrap items-center gap-2 border-b border-line px-3 py-2 text-xs text-ink-2">
@@ -717,6 +733,10 @@ export function ImageView({ file, src: original, fallback }: { file: FileContent
   const [stage, setStage] = useState<"original" | "fallback" | "failed">("original");
   const src = stage === "fallback" && fallback ? fallback : original;
   const failed = () => setStage((s) => (s === "original" && fallback ? "fallback" : "failed"));
+  const canvas = useRef<HTMLDivElement>(null);
+  const picture = useRef<HTMLImageElement>(null);
+  // a trackpad pinch zooms the picture here, not the page (#23169)
+  const pinch = useImagePinch(canvas, picture, src);
   if (stage === "failed")
     return <Empty icon="image" title={t("session-files-fileview.image_failed")} detail={t("session-files-fileview.image_failed_detail", { type: file.mime || t("session-files-fileview.image"), size: bytes(file.size) })} />;
   // A tiny image (an icon) is drawn bigger, pixel for pixel, so it can be seen.
@@ -739,17 +759,28 @@ export function ImageView({ file, src: original, fallback }: { file: FileContent
         {scale > 1 && <span className="ml-auto">{t("session-files-fileview.zoomed", { scale })}</span>}
       </div>
       <div
-        className="flex min-h-0 flex-1 items-center justify-center overflow-auto p-6"
+        ref={canvas}
+        data-image-zoomed={pinch.zoomed || undefined}
+        className={cx("flex min-h-0 flex-1 items-center justify-center p-6", pinch.zoomed ? "touch-none overflow-hidden" : "overflow-auto")}
         style={{ backgroundImage: "conic-gradient(var(--field) 25%, var(--inset) 0 50%, var(--field) 0 75%, var(--inset) 0)", backgroundSize: "20px 20px" }}
+        {...pinch.handlers}
       >
-        <button type="button" onClick={() => setBig(true)} aria-label={t("session-files-fileview.view_large")} className="max-h-full max-w-full cursor-zoom-in">
+        <button
+          type="button"
+          // zoomed, a click ends a drag; at fit it opens the full-screen viewer as before
+          onClick={() => !pinch.zoomed && setBig(true)}
+          aria-label={t("session-files-fileview.view_large")}
+          className={cx("max-h-full max-w-full", pinch.zoomed ? (pinch.dragging ? "cursor-grabbing" : "cursor-grab") : "cursor-zoom-in")}
+        >
           <img
+            ref={picture}
             src={src}
             alt={file.name}
+            draggable={false}
             onLoad={(e) => setDims([e.currentTarget.naturalWidth, e.currentTarget.naturalHeight])}
             onError={failed}
-            className="block max-h-full max-w-full shadow-hairline"
-            style={dims && scale > 1 ? { width: dims[0] * scale, imageRendering: "pixelated" } : undefined}
+            className="block max-h-full max-w-full origin-top-left shadow-hairline"
+            style={{ ...(dims && scale > 1 ? { width: dims[0] * scale, imageRendering: "pixelated" as const } : {}), transform: viewTransform(pinch.view) }}
           />
         </button>
       </div>

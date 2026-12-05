@@ -378,9 +378,16 @@ func (n *Node) continueInRuntime(ctx context.Context, id, text string, images []
 	}
 	cctx, cancel := context.WithTimeout(ctx, runtimeCallTimeout)
 	defer cancel()
-	err = h.peer.Call(cctx, "session.send", map[string]any{"session_id": to, "text": text, "images": images, "client_msg_id": clientMsgID}, nil)
-	if err != nil && !isRPCError(err) {
-		err = fmt.Errorf("%s: %w", h.label(), err)
+	sendParams := map[string]any{"session_id": to, "text": text, "client_msg_id": clientMsgID}
+	if len(images) > 0 {
+		sendParams["images"] = images
+	}
+	err = h.peer.Call(cctx, "session.send", sendParams, nil)
+	if err != nil {
+		if !isRPCError(err) {
+			err = fmt.Errorf("%s: %w", h.label(), err)
+		}
+		n.logRuntimeSendErr(h, "session.send", to, err)
 	}
 	return err
 }
@@ -399,7 +406,7 @@ func (n *Node) liveRuntimeModels(ctx context.Context, h *runtimeConn, name, requ
 	}
 	params := map[string]any{"launcher": name, "refresh": refresh}
 	if h.agent() == agyAgent {
-		ch, err := n.agyChannelFor(ctx, cmp.Or(requestedLauncher, name))
+		ch, err := n.agyChannelForRuntime(ctx, h, cmp.Or(requestedLauncher, name))
 		if err != nil {
 			return proto.LauncherModels{}, err
 		}
@@ -448,7 +455,7 @@ func (n *Node) runtimeLauncherCheck(ctx context.Context, h *runtimeConn, name, c
 		params["model"] = model
 	}
 	if h.agent() == agyAgent {
-		ch, err := n.agyChannelFor(ctx, name)
+		ch, err := n.agyChannelForRuntime(ctx, h, name)
 		if err != nil {
 			result = proto.LauncherCheck{Agent: agyAgent, Error: textfmt.LauncherErrorSummary(err.Error(), 400), Millis: int(time.Since(start).Milliseconds())}
 			return result, true

@@ -25,7 +25,7 @@ import (
 // past the newest inboxListDone done, forgotten, dropped, a rollback). A list
 // answered again with the same items gets the cursor it had (inboxSnapshots.note), so repeated reads by several apps
 // keep the few kept lists apart. A cursor this run did not hand out, one dropped (more than inboxSnapshotsMax newer
-// lists) or left unused for inboxSnapshotTTL, and one for a list of another shape (`sources`, `chain`), get the whole
+// lists) or left unused for inboxSnapshotTTL, and one for another shape (`sources`, `chain`, `folded`), get the whole
 // list again with a new cursor: costly once, never wrong. So does a `since` that names no list on purpose: the apps send "0" before they hold
 // a cursor (an empty query value is not sent).
 
@@ -34,9 +34,8 @@ const (
 	inboxSnapshotTTL  = time.Hour
 )
 
-// inboxShape is what a list holds besides its items' state: the connectors' items too (sources=all), and done items'
-// chains cut to their newest entry (chain=last, #4742). A cursor follows only a list of its own shape.
-type inboxShape struct{ all, lean, owner bool }
+// inboxShape is a list's options and role. A cursor follows only a list of its own shape.
+type inboxShape struct{ all, lean, owner, omitFolded bool }
 
 // inboxSnapshot is a list a cursor names: each item's sum by id, and a sum of the whole (ids and sums in order).
 type inboxSnapshot struct {
@@ -96,19 +95,7 @@ func (k *inboxSnapshots) find(cursor string, shape inboxShape, now time.Time) *i
 // same items, used again, else a new one, the oldest going past inboxSnapshotsMax.
 func (k *inboxSnapshots) note(shape inboxShape, ids []string, raw [][]byte, now time.Time) *inboxSnapshot {
 	k.start()
-	items := make(map[string]uint64, len(ids))
-	var whole maphash.Hash
-	whole.SetSeed(k.seed)
-	var num [8]byte
-	for i, id := range ids {
-		sum := maphash.Bytes(k.seed, raw[i])
-		items[id] = sum
-		_, _ = whole.WriteString(id)
-		_ = whole.WriteByte(0)
-		_, _ = whole.Write(strconv.AppendUint(num[:0], sum, 16))
-		_ = whole.WriteByte(0)
-	}
-	sum := whole.Sum64()
+	items, sum := inboxview.HashItems(k.seed, ids, raw)
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	k.expire(now)
@@ -147,7 +134,7 @@ func (s *Service) writeInboxSince(w http.ResponseWriter, r *http.Request, shape 
 	var hints inboxview.Hints
 	raws, ids, asOf, ok := s.inboxListBytes(shape, true, &hints)
 	if !inboxListMemoOn || !ok {
-		s.writeInboxList(w, r, shape.all)
+		s.writeInboxList(w, r, shape.all, shape.omitFolded)
 		return
 	}
 	if !s.projectInboxBytes(w, r, ids, hints, raws) {

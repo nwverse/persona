@@ -120,6 +120,7 @@ Call the SDK when things happen:
 | `rt.append(id, {items, fromSeq, toSeq, history, update})` | New content was persisted (when no one is watching, the SDK just has the list refresh `rev`). `items` can be empty: content not shown in the chat must still advance seq. Set `update: true` to replace existing items by id without advancing seq; a batch keeps the flag if any append sets it. This flag stays inside the runtime-to-node protocol: App `items` events omit it because clients already merge by id and reserve `update` for the hub-update object |
 | `rt.stream(id, text)` / `rt.streamEnd(id)` | The full text being generated / that segment ended (the SDK throttles to at most once every 120 ms) |
 | `rt.workspacesChanged(list)` | Its workspaces changed (one made, renamed or archived, a branch moved): the whole list, which the SDK also tells every node it connects to later. Only with `createWorkspace` and `prepareWorkspace` ("Workspaces" below) |
+| `rt.poolsChanged(list)` | A bounded pool of workers changed its limit or occupancy: the whole list `[{name, limit, busy, waiting}]`, which the SDK says again to every node it connects to and sends only to a node offering `runtime_pools`. The hub then waits before starting a task on the runtime's launchers while a pool is full (#23413) |
 | `rt.ask(interaction, {signal})` | A person must decide: the card goes to the phone and waits for an answer. Returns a `Resolution`; `{dismiss: true}` = handed back to the computer (tapped on the phone, expired, no hub), for the runtime's own UI. Meanwhile the session shows "Needs you" automatically |
 | `rt.phoneFirst(id)` | Whether to ask the phone or the local UI first |
 | `rt.tools()` / `rt.callTool({name, args, session_id})` | The hub's tools (the phone's `phone_*`, `mail_*`) for your own Agent: list them and register as your own tools; calls go through node to the hub (`createRuntime`'s `onHub` is called after hello and whenever the hub comes and goes, which is the right time to fetch tools) |
@@ -711,6 +712,19 @@ own. A companion from before `agy_native` does not send it, and the node lists i
 companion's rows are read this way: a remote-agent instance (`agy-remote`, "Antigravity remote agents" below) lists from
 its own agy directory, and the node lists its rows as it sends them.
 
+The list leaves out a conversation agy ran in print mode (`agy -p`), before the newest are chosen, so such runs never
+take a place in it: a script running `agy -p` is a program using agy once, not a conversation of the user's, and Claude
+Code's `claude -p` runs are left out the same way (#3828, `docs/integrations/claude-integration.md`, "Claude outside
+Persona's terminals"). agy records the mode in the conversation's summary (the `raw_summary` column of
+`conversation_summaries.db`, `trajectory_metadata.interaction_mode`): print mode is `INTERACTION_MODE_NON_INTERACTIVE`,
+while the terminal UI and `agy acp` record `INTERACTION_MODE_INTERACTIVE`, so the conversations Persona runs through
+`agy acp` and the agy it starts in panes are unaffected. A print-mode conversation stays listed when Persona has a hand
+in it (it started it, sent it a message, runs a turn on it, or the phone drove it), and when agy has titled it, since
+agy titles only the conversations it runs interactively and leaves print-mode runs untitled (#14629), so a print run agy
+later titled, for example one the user went on with in agy's terminal UI, is listed. A conversation whose summary
+records no mode (an agy from before the field) is listed as before. The summary is read once per conversation and again
+only after agy updates it (`integrations/antigravity/src/summary-db.ts`, `printMode`).
+
 #### agy in your own terminal
 
 A message from the phone reaches an agy you run yourself, in Warp, Terminal or any terminal no engine runs, when that agy
@@ -719,15 +733,29 @@ usually as an alias, `alias agy="$HOME/.persona/bin/persona-node agy"` in `~/.zs
 `PATH` (a wrapper such as agy-swap's included) with `ANTIGRAVITY_SERVER_CSRF_TOKEN` set to a fresh random 256-bit token,
 the token agy's language server asks every call for; an agy started from such a terminal keeps the one it inherits.
 
-For a conversation an agy holds (its presence lock) while no pane runs it, the node looks for the `agy` process holding
-that lock whose environment names a token (`/proc/<pid>/environ` on Linux, `ps -E` on macOS: only the same user's
+A terminal agy does not always hold the presence lock of the conversation it has open: one that opens a conversation
+while another process holds that lock runs it without one and never takes it later (agy 1.5.24, #23231). Every agy
+keeps `brain/<id>` open for each conversation it has opened, the current one included, while it runs, idle too. So a
+conversation whose lock is missing or free (or unreadable) still counts as open in a terminal while an `agy` other than
+an `agy acp` has its brain directory open (a companion's `agy acp`, under the node or an external one, opens brain
+directories too), and a missing or free one also when the node cannot read the agy processes' open files: a message, a
+side chat or a routed call is refused (`agy_in_terminal`), never handed to the companion, whose second agy would fork
+the conversation (#13603). The session list and the checks on each companion event reuse a read of those open files for
+up to 3 seconds; a call that drives the conversation reads them again. A terminal that switched away from a conversation keeps its brain directory open
+too, so that conversation stays view only until that agy exits; the cost is a refused message, never a forked one. Linux
+is read from `/proc/<pid>/fd`; whether agy there keeps a descriptor on `brain/<id>` (it watches it, and Linux watches
+take none) is not yet checked.
+
+For a conversation an agy holds (its presence lock, or with no lock its only open `brain/<id>`) while no pane runs it,
+and that no other `agy` has open, the node looks for the `agy` process holding it whose environment names a token (`/proc/<pid>/environ` on Linux, `ps -E` on macOS: only the same user's
 processes), takes the loopback port that same process serves its language server on (the one answering `GET /healthz`
 over plain HTTP; no token goes with the probe), and calls `SendUserCascadeMessage` with the token
 (`server/internal/node/agyoutside.go`). agy takes the message as the user's turn of that one conversation: the terminal
 shows it at once and agy answers it there, so the conversation stays one line and nothing forks it. While a turn runs,
 agy folds the message into that turn, as Codex's steer does. `session.interrupt` calls `CancelCascadeInvocation`. Neither
 goes in while the companion runs its own turn on the conversation or within its settle window (`not_delivered`, reason
-`agy_acp_active`, as for a pane). The
+`agy_acp_active`, as for a pane). A held message the manager sends again (`session.send_unseen`) is answered as the
+companion's rows answer it: delivered when its line was seen, else `echo_unconfirmed`, and never sent twice. The
 row stays sendable in the session list (rescanned at most every 5 seconds); a send scans again. An agy started any other
 way has no token the node can read: its conversation is view only and a message is refused (`agy_in_terminal`) as before.
 
@@ -913,7 +941,12 @@ runs (`--attach` or `--stdio`), `agy` is installed, Node.js 22.5+ (`node:sqlite`
 runtime is connected on `runtime.sock`, the node automatically writes out the embedded `persona-antigravity-runtime`
 package and supervises `antigravity/companion.mjs` (passing `--no-update --parent-stdin`, and its own program as
 `--personad-bin`), yielding whenever an external
-`agy` runtime connects (`server/internal/node/agybridge.go`). The built-in package is unpacked under the separate
+`agy` runtime connects (`server/internal/node/agybridge.go`). The companion runs in a stdio session host runner of
+its own (`server/internal/node/sessionhost_external.go`), not as the node's child, so `--parent-stdin` watches its
+runner: a node update's hot exit lists it as a companion of the handover snapshot, with its instance and `runtime.sock`
+registration as adapter state, and the next node process's bridge takes it over under the same instance instead of
+starting another one, so its agy turns go on. New starts are never refused while a restart waits; a companion taken
+over from an image that carried another package is replaced once it is idle. The built-in package is unpacked under the separate
 `runtime-packages/persona-antigravity-runtime-builtin/<hash>/` store, so its cleanup never scans external companions'
 generations or changes their `current`. The sibling layout also keeps built-in files out of legacy external-store pruning. Go writes and pruning use the same `.install.lock` and process-start identity format as JavaScript registration, so a reused PID cannot strand a lock or inherit a lease. The node reserves the generation with its own process lease before launching the companion; a cached launch refreshes that reservation and retries cleanup. Once the companion registers its own lease, it releases the node's reservation for that generation. Reserving a newly launched generation also removes this node's reservations from other generations, which is necessary after a Unix `exec` upgrade retains both PID and start identity. This closes the window before the companion can register its own lease, while idle generations and dead-process leases remain reclaimable. The node resolves `agy` when it starts the companion and
 looks again every 30 seconds while it runs (#14533): when the path or the file there changed (replaced by an update,
@@ -1008,7 +1041,8 @@ persisted closed, and retired if its shared worker is otherwise idle. Existing t
 proceeds even if work remains: this reduces agy restart-revival collisions but cannot guarantee mutual exclusion.
 External CLI starts and other companions still require an upstream live-process lock. Shared Agent workers retain their
 existing five-minute idle deadline, scale their default cap `PERSONA_AGY_SHARED_MAX` from available system memory
-(1 worker per 2 GiB, clamped to 1–64, fallback 4), fail fast with `agy_pool_full` after `PERSONA_AGY_SHARED_ADMISSION_WAIT_MS`
+and CPU (the smaller of 1 worker per 2 GiB and 2 per usable core, clamped to 1–64, fallback 4; #23413), report the
+pool's limit and occupancy to the node (`runtime.pools`) so the hub's admission gate waits while it is full, fail fast with `agy_pool_full` after `PERSONA_AGY_SHARED_ADMISSION_WAIT_MS`
 (default 5 seconds) when all slots stay busy, and cut over live to an updated `agy` binary (`runtime.binary_update`)
 while active turns finish on their existing workers.
 

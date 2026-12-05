@@ -58,14 +58,14 @@
       "outSha256": "69e80ab1f4049ed95ae1d010494a73a86779aae45c33eee2ed4ecd0ba6e94973"
     },
     "src/start-gate.ts": {
-      "srcSha256": "1a2ae8d1ac3fb782fa4606bc8a84a2e30f13674787e60f3877b27baf3057e304",
+      "srcSha256": "3dcc2352b33b35d9069774a3028cf1f69f07b22c357594a2f9acc7a9a696c7d6",
       "out": "lib/start-gate.js",
-      "outSha256": "1fa79818000089df4318fe3bdbb467648b52103c1d52d0f468a22a70210d0663"
+      "outSha256": "a1326cffd9334afe347bcb14e8904dfa2f7b2dcde350be747e731d2c5fabda4f"
     },
     "src/summary-db.ts": {
-      "srcSha256": "52ab29c094d6a1edcffa0d91b484b59230be49153d0cef5f3ce1efc202926899",
+      "srcSha256": "34fdbc2f820870827cae344f98733d3ce700393fad29fd6cc8b748ed924122b8",
       "out": "lib/summary-db.js",
-      "outSha256": "0d38bdd1177930aa9f79960dbcd639c7949174dbd103535b6ad30c9217552d2d"
+      "outSha256": "c042ab82b811159ef560d1a622310e30252cd8d6cca3aafcf0fa125275dab9df"
     },
     "src/usage.ts": {
       "srcSha256": "8f08eb3df90d7af3417d88a1158e5cc607da50ab56a4e1f6035593d470ab5cb7",

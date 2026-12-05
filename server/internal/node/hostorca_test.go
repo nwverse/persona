@@ -31,6 +31,21 @@ import (
 // runtime socket (orcarttest) and a fake process table. No test here talks to a real Orca.
 
 func TestMain(m *testing.M) {
+	// A native executable boundary for runStartFile's readonly launcher tests.
+	// The start-helper child still enters the test harness; its probe and
+	// receiver children act as a disposable Codex CLI without opening a TUI.
+	if out := os.Getenv("NODE_TEST_READONLY_CLI_OUTPUT"); out != "" && len(os.Args) > 1 && !strings.HasPrefix(os.Args[1], "-test.") {
+		if len(os.Args) == 2 && os.Args[1] == "--help" {
+			_ = os.WriteFile(out+".probed", []byte("yes"), 0o600)
+			fmt.Print(os.Getenv("NODE_TEST_READONLY_CLI_HELP"))
+		} else {
+			data, _ := json.Marshal(os.Args[1:])
+			if err := os.WriteFile(out, data, 0o600); err != nil {
+				os.Exit(1)
+			}
+		}
+		os.Exit(0)
+	}
 	if len(os.Args) > 1 && os.Args[1] == "runner" {
 		if err := noderunner.Command(context.Background(), os.Args[2:], "fixture"); err != nil {
 			os.Exit(1)
@@ -42,6 +57,8 @@ func TestMain(m *testing.M) {
 	testhome.ClearGit()
 	// No test moves a real shell into a systemd scope of the machine running it; agentscope_test.go sets its own.
 	agentScopeSupport = func() (bool, int) { return false, 0 }
+	// No test reads the agy processes running on the machine: none has a conversation open unless a test says so.
+	agyBrainOpen = func(context.Context) (map[string][]int, bool) { return nil, true }
 	if os.Getenv("NODE_TEST_TASK_TERMINAL_IDLE") == "1" {
 		fmt.Println("ready")
 		_, _ = io.Copy(io.Discard, os.Stdin)
@@ -145,9 +162,16 @@ func TestMain(m *testing.M) {
 	os.Unsetenv("HC_SESSION")
 	// Nor the user's login shell: herdr's panes run zsh, whatever the machine's is (a test that wants another sets it).
 	herdrPaneShell = func() string { return "/bin/zsh" }
+	// Nor the user's herdr config on Windows, where a restored pane's shell is its [terminal] default_shell
+	// (herdrstart_windows.go): a restored pane runs herdrPaneShell's shell, as on macOS and Linux. A test that wants
+	// Windows' sets it (withWindowsRestore).
+	herdrRestoreShells = func(string) []string { return []string{herdrPaneShell()} }
 	// A send looks at the box once after typing and confirms nothing: most fakes never write what was typed into the
 	// transcript, and would wait out the window (#6428). sendconfirm_test.go turns it on (withSubmitWindow).
 	submitWindow = 0
+	// A Codex send goes in through the host's prompt on every system the tests run on: on Windows it would wait for a
+	// box that most fakes never draw (codex_windows_send.go). codex_windows_send_test.go turns it on.
+	codexWaitsForPaste = func() bool { return false }
 	os.Exit(m.Run())
 }
 

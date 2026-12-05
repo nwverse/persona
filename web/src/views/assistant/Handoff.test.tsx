@@ -11,7 +11,8 @@ vi.hoisted(() => {
   window.matchMedia ??= ((query: string) => ({ matches: false, media: query, onchange: null, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {}, dispatchEvent: () => false })) as typeof window.matchMedia;
 });
 
-import { t } from "../../i18n";
+import { currentLanguage, initI18n, t } from "../../i18n";
+import { when } from "../../lib/format";
 import { getFeedState, type DisplayLine, type FeedItem, type TaskPlan } from "../../lib/feed";
 import { handoffFrom } from "../../lib/handoff";
 import { setAgentOpenMode } from "../../lib/agent-open";
@@ -77,11 +78,68 @@ async function show(item: FeedItem, todos: Todo[], sessions: Session[]) {
     applyCompleteSessions(sessions);
     await refreshTodos();
   });
-  act(() => root.render(<StrictMode><AssistantActionBar conversation={conversation} /><div data-chat-scroll><FeedLineView item={item} simplified /></div></StrictMode>));
+  await act(async () => root.render(<StrictMode><AssistantActionBar conversation={conversation} /><div data-chat-scroll><FeedLineView item={item} simplified /></div></StrictMode>));
   await settle();
 }
 
 describe("hand-off cards", () => {
+  it.each([
+    // a task waiting on its owner says the needs-you state's one name (lib/state-labels.ts, #23160)
+    ["en", "Carried over 4 tasks from last main chat", "Waiting", "Needs you"],
+    ["zh-Hans", "已承接旧主对话的 4 个任务", "等待中", "需要你"],
+    ["ja", "前のメインチャットから4件を引き継ぎました", "待機中", "要対応"],
+  ] as const)("folds carried tasks into one row in %s and shows their actual states", async (lang, summary, parked, pending) => {
+    const previous = currentLanguage();
+    await initI18n(lang);
+    try {
+      const idle = { ...agent, session_id: "idle-worker", state: "idle", status: "idle" } as Session;
+      served = [
+        linked("unstarted", "Unstarted task", []),
+        linked("parked", "Parked task", [], { supervision: { supervisor: conversation, state: "parked" } }),
+        linked("pending", "Owner decision", [], { supervision: { supervisor: conversation, state: "needs_user" } }),
+        linked("idle", "Idle task", [idle, agent]),
+        linked("fresh", "New task", []),
+      ];
+      await act(async () => {
+        applyCompleteSessions([idle]);
+        await refreshTodos();
+      });
+      const item = (ref: string): FeedItem => ({ id: `feed-${ref}`, at, kind: "task", ref, conversation });
+      const carried = served.slice(0, 4).map(({ id }) => ({ ...item(id), body: { reason: "handover", wake: "active" } }));
+      const single: DisplayLine = { kind: "feed", id: "single-handover", item: carried[0]! };
+      expect(groupAssistantLines([single])).toEqual([{ kind: "handoff_run", id: single.id, items: [single.item] }]);
+      await act(async () => root.render(<HandoffFeedRun items={[...carried, item("fresh")]} />));
+      await settle();
+
+      const toggle = host.querySelector<HTMLButtonElement>("[data-handoff-group-toggle]")!;
+      expect(toggle.textContent).toContain(summary);
+      expect(toggle.getAttribute("aria-expanded")).toBe("false");
+      expect(host.querySelector("[data-handoff-group-summary], [data-handoff-surfaced]")).toBeNull();
+      expect(cards().map((card) => card.dataset.handoffCard)).toEqual(["todo:fresh"]);
+      expect(cards()[0]?.textContent).toContain(t("assistant-tasks.starting_agent"));
+
+      act(() => toggle.click());
+      const list = host.querySelector<HTMLElement>("[data-handoff-group-list]")!;
+      const status = (id: string) => list.querySelector(`[data-handoff-card="todo:${id}"] [data-handoff-state]`);
+      expect(list.id).toBe(toggle.getAttribute("aria-controls"));
+      expect(list.querySelectorAll("[data-handoff-card]")).toHaveLength(4);
+      expect(status("unstarted")?.getAttribute("data-handoff-state")).toBe("not_started");
+      expect(status("parked")?.textContent).toBe(parked);
+      expect(status("pending")?.textContent).toBe(pending);
+      expect(status("idle")?.getAttribute("data-handoff-state")).toBe("follow_up");
+      expect(list.textContent).not.toContain(t("assistant-tasks.starting_agent"));
+      act(() => toggle.click());
+      expect(host.querySelector("[data-handoff-group-list]")).toBeNull();
+
+      await act(async () => root.render(<HandoffFeedRun items={[single.item]} />));
+      const lone = host.querySelector("[data-handoff-cards='1'] [data-handoff-group-toggle]");
+      expect(lone?.textContent).toContain(t("assistant-tasks.carried_over_tasks", { count: 1 }));
+      expect(lone?.getAttribute("aria-expanded")).toBe("false");
+    } finally {
+      await initI18n(previous);
+    }
+  });
+
   it.each([
     ["pending_placement", "Example computer: directory missing"],
     ["machine_reconnect", "Waiting for the computer to come online. The task will start automatically."],
@@ -328,6 +386,20 @@ describe("the card's words", () => {
     expect(lastActive({ activity_at: new Date(now - 10_000).toISOString() }, now)).toBe(t("assistant-tasks.handoff_active_now"));
     expect(lastActive({ updated_at: new Date(now - 5 * 60_000).toISOString() }, now)).toMatch(/5/);
     expect(lastActive({}, now)).toBeUndefined();
+  });
+
+  it("writes that time by the one time rule: within today how long ago, before today the date", () => {
+    // 2026-11-10 10:00 local, so the hours below stay inside the same calendar day whatever the test machine's zone
+    const now = new Date(2026, 10, 10, 10, 0, 0).getTime();
+    const hoursAgo = new Date(now - 3 * 3600_000).toISOString();
+    const beforeToday = new Date(2026, 10, 4, 21, 30, 0).toISOString();
+    expect(lastActive({ updated_at: hoursAgo }, now)).toBe(t("assistant-tasks.handoff_last_active", { when: when(hoursAgo, now) }));
+    expect(lastActive({ updated_at: hoursAgo }, now)).toContain(t("lib-format.hours_ago", { count: 3 }));
+    // the date, never "6 days ago" or a weekday
+    expect(lastActive({ updated_at: beforeToday }, now)).toContain(when(beforeToday, now));
+    expect(lastActive({ updated_at: beforeToday }, now)).not.toMatch(/ago|前|日前/);
+    // the phone's narrow card writes the same words, not a short style of its own
+    expect(lastActive({ updated_at: beforeToday }, now, true)).toBe(when(beforeToday, now));
   });
 });
 

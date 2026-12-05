@@ -10,7 +10,9 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/cardburst"
 	"github.com/nwverse/persona/server/internal/assistant/fleetcount/fleetcountadapt"
+	"github.com/nwverse/persona/server/internal/assistant/mcpdedup"
 	"github.com/nwverse/persona/server/internal/assistant/spaceorder/spaceorderadapt"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -47,6 +49,7 @@ type fleetBook struct {
 	mu               sync.Mutex
 	interactions     map[string]*pending
 	admissions       map[string]*interactionAdmission
+	cardBurst        *cardburst.Tracker
 	seen             map[[2]string]time.Time            // (machine, session) -> when the user last looked at it
 	seenLoaded       bool                               // seen holds the table's times (loadSeen succeeded once)
 	engagement       map[[2]string]db.SessionEngagement // (machine, session) -> user opens & messages (#18806)
@@ -159,6 +162,10 @@ type fleetBook struct {
 	pins   *assistantwire.Pins
 	// pins are the hub's, as fleet.pins handed them over last (nil: not yet).
 
+	deletedMu  sync.RWMutex
+	hubDeleted map[string]map[string]time.Time
+	// hubDeleted are the hub's sessions.deleted notes by machine → conversation id → deleted_at (#21216).
+
 	askMu sync.Mutex
 	asked map[string]*askedOne // the assistant's own questions and cards on the phone (by interaction id)
 	// preparedEnded: when each prepared approval's card last left the pending map (under mu). A snapshot taken before
@@ -166,8 +173,8 @@ type fleetBook struct {
 	// (reconcilePhoneAsks, #21671).
 	preparedEnded map[string]time.Time
 
-	// reanswered: the "Change answer" messages sent to agents, by interaction and answers (fleet_delegate.go): each goes once.
-	reanswered map[string]bool
+	// reanswered: "Change answer" deliveries reserved or sent, by interaction and answers (fleet_delegate.go): each goes once.
+	reanswered reanswerReservations
 
 	undelivered heldActs // answers the manager's own Action did not take yet
 
@@ -182,6 +189,7 @@ type fleetBook struct {
 	follows  map[[2]string]bool // the conversations the channels follow (fleet_follow.go)
 	// unsettled: follows the devices did not take (fleet_follow.go): the next follow asks them again
 	unsettled map[[2]string]bool
+	mcpOps    mcpdedup.Deduper
 }
 
 // fleetReport is what the session lists are decorated with from the assistant's snapshot.
