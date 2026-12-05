@@ -18,6 +18,9 @@ import { ContextGroup } from "./ContextGroup";
 
 export type SourceProps = { msg: UserMessage; mid: string; sid: string };
 
+/** A folded text's last line fading (the class LinkPanel's fold already ships, so it costs the first screen nothing). */
+export const FADE = "[mask-image:linear-gradient(to_bottom,black_70%,transparent)]";
+
 // Keep the scheduled-task disclosure off the startup path for chats without one.
 const ScheduledTaskMessage = lazy(() => import("./ScheduledTaskMessage"));
 
@@ -35,8 +38,9 @@ function RelayedSourceMessage({ msg, mid, sid }: SourceProps) {
   const full = useFullText(msg.injected ? undefined : msg.rawInput?.find((item) => item.kind === "text" && item.full_size), mid, sid);
   // a scheduled task's prompt stays out of the main conversation while background rounds fold (promptHidden)
   const text = msg.injected ? (msg.promptHidden ? "" : msg.injected.detail) || msg.injected.line : full.text ? parseUserText(full.text).text : msg.text;
-  // folded, the words are clamped to three whole lines; past them (measured, or by their length before a layout) the
-  // shared fold's "Show full text" goes under them and the last line fades (DESIGN_SYSTEM 3.10.1)
+  // folded, the words are clamped to three whole lines (line-clamp counts them across the Markdown's paragraphs; a
+  // height cut halved one, #23466); past them (measured, or by their length before a layout) the shared fold's "Show
+  // full text" goes under them and the last line fades (DESIGN_SYSTEM 3.10.1). Both classes already ship (first screen).
   const clamp = useClamped<HTMLDivElement>(open, "y", text);
   const long = clamp.cut || text.length > 180 || text.split("\n").length > 3;
   useReveal(scope, [msg.id], () => {
@@ -51,7 +55,7 @@ function RelayedSourceMessage({ msg, mid, sid }: SourceProps) {
   return (
     <div className="chat-source" data-message-source={msg.source!.kind} data-source-conversation={msg.source!.conversation_id} data-items={[msg.id, ...msg.images.map((item) => item.id)].join(" ")}>
       {(!msg.continuedSource || promoted) && <span className="chat-source-label" title={label}>@{label}</span>}
-      {!collapsed && <div ref={clamp.ref} className={cx("chat-source-body", !open && "chat-source-clamp", !open && clamp.cut && "chat-source-fade")} data-source-folded={long && !open || undefined}>
+      {!collapsed && <div ref={clamp.ref} className={cx("chat-source-body", !open && "line-clamp-3", !open && clamp.cut && FADE)} data-source-folded={long && !open || undefined}>
         <Markdown text={keepLineBreaks(text)} mid={mid} small />
       </div>}
       {(long || promoted) && <DisclosureButton kind="full" open={open} onToggle={() => setOpen((value) => !value)} />}

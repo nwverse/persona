@@ -278,16 +278,6 @@
   }
   .chat-source-body .prose-j > :first-child { margin-top: 0; }
   .chat-source-body .prose-j > :last-child { margin-bottom: 0; }
-  /* Folded to three whole lines across the Markdown's paragraphs (a height cut halves a line), the last fading. */
-  .chat-source-clamp {
-    display: -webkit-box;
-    -webkit-box-orient: vertical;
-    -webkit-line-clamp: 3;
-    overflow: hidden;
-  }
-  .chat-source-fade {
-    mask-image: linear-gradient(#000 calc(100% - 1lh), #0000);
-  }
 }
 
 /* Expose the tokens as Tailwind utilities. */
