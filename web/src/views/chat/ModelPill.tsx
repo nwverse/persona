@@ -11,7 +11,7 @@
 // words as a label, except Codex: its panel explains why. A Persona chat (and the new-chat page) has `AssistantModelPill`
 // (#5033): the same pill over what the assistant's computer can run Persona chats on, its panel saying whether the chat
 // follows the default.
-import { memo, useCallback, useEffect, useRef, useState, type ReactNode, type Ref } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode, type Ref } from "react";
 import { t } from "../../i18n";
 import { agentName } from "../../lib/agent-kind";
 import { onModelPicker, requestModelPicker, sessionLauncher } from "../../lib/model-switch";
@@ -23,7 +23,7 @@ import { launcherTitle } from "../../lib/provider-names";
 import { executionMachineId } from "../../lib/mesh";
 import { ASSISTANT_MODEL_PICK_FEATURE, ASSISTANT_START_SERVICE_TIER_FEATURE, assistantModelHost, assistantPickKey, assistantPillView, assistantSetup, canonicalLauncher, findAssistantLauncher, type AssistantChat } from "../../lib/assistant-models";
 import { isExecutionProviderId } from "../../lib/execution-id";
-import { isMainFirstScreenPending, whenFirstMessages } from "../../lib/first-screen-gate";
+import { whenFirstMessages } from "../../lib/first-screen-gate";
 import {
   agentCatalogScope, assistantCatalogScope, assistantLaunchers, machineLauncherList, modelList, pendingView, pillView, readAgentLauncherNames, readAssistantLaunchers, readForPanel, readModels, readMainDefault, mainDefault, readSuperviseDefault, sessionModelHost, useRevisionReread, sessionSwitches, superviseDefault, useModelLists, currentModelRow, type PillSetup,
 } from "../../lib/session-models";
@@ -349,22 +349,33 @@ export const AssistantModelPill = memo(function AssistantModelPill({ session, ma
       if (supervisor) void readSuperviseDefault(mid);
     });
   }, [mid, scope, supervisor, isMain]);
+  // A queued revision may outlive the catalog target it was rendered with.
+  const rereadTarget = useRef({ mid, scope, isMain, supervisor });
+  useLayoutEffect(() => {
+    rereadTarget.current = { mid, scope, isMain, supervisor };
+  }, [mid, scope, isMain, supervisor]);
   // A long-open page must still show the effective Main chat model after a hub-side change (#6542): a push that moves
   // this conversation's revision re-reads the picker, so the pill can't keep an old model the hub no longer resolves.
   // Once per turn: the revision moves with every write while the turn streams (useRevisionReread).
   useRevisionReread(session, Boolean(mid && scope), () => {
-    if (isMainFirstScreenPending()) return;
-    const read = readAssistantLaunchers(mid, { again: true });
-    if (isMain) void readMainDefault(mid, { again: true });
-    if (supervisor) void readSuperviseDefault(mid, { again: true });
-    // If this revision joined an older read, refresh after it settles. A read started by this render already covers it.
-    if (isMain && read === renderedRead) {
-      let active = true;
-      void read.then(() => {
-        if (active && scope === assistantCatalogScope()) void readAssistantLaunchers(mid, { again: true });
-      });
-      return () => { active = false; };
-    }
+    let active = true;
+    const cancel = whenFirstMessages(() => {
+      const { mid, scope, isMain, supervisor } = rereadTarget.current;
+      if (!mid || !scope || scope !== assistantCatalogScope()) return;
+      const read = readAssistantLaunchers(mid, { again: true });
+      if (isMain) void readMainDefault(mid, { again: true });
+      if (supervisor) void readSuperviseDefault(mid, { again: true });
+      // If this revision joined an older read, refresh after it settles. The gated initial read already covers it.
+      if (isMain && read === renderedRead) {
+        void read.then(() => {
+          if (active && scope === assistantCatalogScope()) void readAssistantLaunchers(mid, { again: true });
+        });
+      }
+    });
+    return () => {
+      cancel();
+      active = false;
+    };
   });
   // a pick of this page's that the list no longer offers (gone, or it can't run the assistant) goes back to the default,
   // its model and effort with it: on the new-conversation page they would otherwise go with the start

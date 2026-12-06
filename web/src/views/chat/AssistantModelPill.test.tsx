@@ -905,7 +905,12 @@ it("never fetches /launchers/execution:... models or quota when a session holds 
 describe("the model pill on a cold main conversation", () => {
   let gate: typeof import("../../lib/first-screen-gate");
   let ColdPill: typeof AssistantModelPill;
-  const launcherReads = () => calls.filter((c) => c.url.includes(`/machines/${mid()}/launchers`)).map((c) => c.url);
+  const launcherReads = () => calls.filter((c) => /\/machines\/[^/]+\/launchers/.test(c.url)).map((c) => c.url);
+  const catalogReads = () => launcherReads().filter((url) => /\/launchers\?purpose=assistant(?:\.main)?$/.test(url));
+  const catalogURLs = (machine = mid()) => [
+    `/api/v1/machines/${machine}/launchers?purpose=assistant`,
+    `/api/v1/machines/${machine}/launchers?purpose=assistant.main`,
+  ];
   const release = () => act(async () => gate.openFirstScreenGate());
   const draw = (session = chat()) => act(async () => root.render(<ColdPill session={session} />));
 
@@ -938,12 +943,46 @@ describe("the model pill on a cold main conversation", () => {
     ]));
   });
 
-  it("keeps waiting when a revision first arrives on the session row", async () => {
+  it("folds revisions received during startup into one request per catalog", async () => {
     const session = chat();
     await draw(session);
-    expect(launcherReads()).toEqual([]);
     await draw({ ...session, rev: 7 });
+    await draw({ ...session, rev: 8 });
     expect(launcherReads()).toEqual([]);
+
+    await release();
+    expect(catalogReads()).toEqual(catalogURLs());
+  });
+
+  it("refreshes the catalogs on gate release when the panel already filled the cache before a revision", async () => {
+    const session = chat();
+    await draw(session);
+    await open();
+    expect(catalogReads().sort()).toEqual(catalogURLs());
+
+    mainSetup = { provider: "relay", model: "haiku", effort: "low" };
+    await draw({ ...session, rev: 7 });
+    expect(catalogReads().sort()).toEqual(catalogURLs());
+    expect(panel.props!.state.current).toEqual(defaultSetup);
+
+    await release();
+    expect(catalogReads().sort()).toEqual([...catalogURLs(), ...catalogURLs()].sort());
+    expect(panel.props!.state.current).toEqual(mainSetup);
+  });
+
+  it("reads only for the latest execution machine when it changes twice before the gate opens", async () => {
+    const session = chat();
+    await draw(session);
+    await draw({ ...session, rev: 7 });
+    await draw({ ...session, rev: 7, execution_machine_id: "node-2" });
+    await draw({ ...session, rev: 7, execution_machine_id: "node-3" });
+    expect(launcherReads()).toEqual([]);
+
+    await release();
+    expect(catalogReads()).toEqual(catalogURLs("node-3"));
+    expect(launcherReads().filter((url) => url.includes("/launchers/"))).toEqual([
+      "/api/v1/machines/node-3/launchers/claude/models?purpose=assistant",
+    ]);
   });
 
   it("reads the launchers immediately when the user opens the panel", async () => {
@@ -957,7 +996,9 @@ describe("the model pill on a cold main conversation", () => {
   });
 
   it("cancels pending reads when the pill unmounts", async () => {
-    await draw();
+    const session = chat();
+    await draw(session);
+    await draw({ ...session, rev: 7 });
     expect(launcherReads()).toEqual([]);
 
     act(() => root.render(null));

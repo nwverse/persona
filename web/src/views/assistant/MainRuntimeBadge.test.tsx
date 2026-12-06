@@ -59,6 +59,51 @@ describe("the main chat's runtime line", () => {
     expect(line()?.getAttribute("aria-label")).toBe("主对话 · 运行中");
   });
 
+  it("skips visibility refreshes until the first messages arrive", async () => {
+    const answer = vi.fn(async () => ({ session_id: "main-1", state: "running" }));
+    hub.answer = answer;
+    gate.openFirstScreenGateForRoute({ name: "persona" });
+    await draw();
+
+    const visible = () => act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
+    expect(document.visibilityState).toBe("visible");
+    await visible();
+    expect(answer).not.toHaveBeenCalled();
+
+    await act(async () => gate.openFirstScreenGate());
+    expect(answer).toHaveBeenCalledOnce();
+    await visible();
+    expect(answer).toHaveBeenCalledTimes(2);
+  });
+
+  it("cancels the pending runtime read when the badge unmounts", async () => {
+    const answer = vi.fn(async () => ({ session_id: "main-1", state: "running" }));
+    hub.answer = answer;
+    gate.openFirstScreenGateForRoute({ name: "persona" });
+    await draw();
+
+    act(() => root.render(null));
+    await act(async () => gate.openFirstScreenGate());
+    expect(answer).not.toHaveBeenCalled();
+  });
+
+  it("reads the runtime only once after the main conversation changes twice during startup", async () => {
+    const answer = vi.fn(async () => ({ session_id: "main-3", state: "running" }));
+    hub.answer = answer;
+    gate.openFirstScreenGateForRoute({ name: "persona" });
+    await draw();
+    for (const main of ["main-2", "main-3"]) {
+      const state = store.getState();
+      state.assistant = { ...state.assistant!, main };
+      await draw();
+    }
+    expect(answer).not.toHaveBeenCalled();
+
+    await act(async () => gate.openFirstScreenGate());
+    expect(answer).toHaveBeenCalledOnce();
+    expect(line()?.getAttribute("aria-label")).toBe("主对话 · 运行中");
+  });
+
   it("is not drawn when the hub does not report where the main chat runs", async () => {
     hub.answer = () => Promise.reject(new Error("404"));
     await draw();
