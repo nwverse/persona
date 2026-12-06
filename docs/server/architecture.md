@@ -1372,11 +1372,15 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   language and the user's time zone, the hub's hello, a device or app call, the sessions and devices, publishing an
   event, a push, the run context, logging, the web base), and `platform.Store`, the store interface the root once
   declared itself. The root's `platform_host.go` forwards each one from `*Service`, so a component's `Host` interface
-  embeds `platform.Base` and declares only what it needs of the *other parts* on top of it. Its testkit,
-  `platform/platformtest`, is `MemStore` and `FakeBase` (with the calls, events, pushes and log lines it recorded), so
-  a component's tests need no fake of the root package. The root keeps `type Store = platform.Store` in
-  `aliases_platform.go`, whose alias list only shrinks: nothing new goes there, and a type a component needs is named
-  from its own package.
+  embeds `platform.Base` and declares only what it needs of the *other parts* on top of it. The root's adapter for a
+  component's `Host` (`knowledgeHost` in `knowledge_wire.go`) holds the `*Service` in a field `s` and as its
+  `platform.Base`, and its other methods call `h.s`. It does not embed `*Service`, which would make the compiler write
+  it a wrapper for each of the Service's thousands of methods: about 13,700 symbols per adapter (#23973). Only
+  `closedTasksHost` (`tasks_close.go`) still embeds it, as part of the task cluster, which is left as it is (#19908).
+  The platform's testkit, `platform/platformtest`, is `MemStore` and `FakeBase` (with the calls, events, pushes and
+  log lines it recorded), so a component's tests need no fake of the root package. The root keeps
+  `type Store = platform.Store` in `aliases_platform.go`, whose alias list only shrinks: nothing new goes there, and a
+  type a component needs is named from its own package.
 - **The first component** is `assistant/knowledge` (#22547): the knowledge base, 27 files moved out of the root with
   the codemod `server/scripts/assistant_extract` (a `report`, `host` and `rewrite` mode over `go/types`; its doc
   comment says how to replay a move). The root builds it with `knowledge.New(host, options)` (`newKnowledge` in
@@ -1395,6 +1399,17 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   `TestComponentTestEntriesOnlyShrink` and `TestComponentTestEntriesAreNotCalledInProduction` hold them the same way:
   the knowledge base's `Request`, `Event`, `RPCRequest` and `End` (#22702), which go once the root's tests ask the
   kernel (`Registry.Answer`, `Event`, `Stopped`) or move into the component.
+- **The models component** is `assistant/models` (#23574): the model configuration and profiles, the launchers and
+  their health, fit and repair, the execution channels and declarations, key rotation and the launch catalog, moved
+  with the same codemod (`server/scripts/assistant_extract/models.map` has the replay command). Its state (the model
+  configuration, the launcher and purpose health books, the model picks, the execution channels) is the component's;
+  the root reaches it through `s.models()` (`models_wire.go`, with its `Host`), which makes it for a `Service` a test
+  builds as a literal too. It still registers its routes itself through `Host.Handle`, as they were before the move.
+  The root's integration tests of these clusters stay in the root while they build a `Service`; the hooks they seed and
+  read its state through, and the two rediscovery waits the root's `TestMain` shortens, are its `hooks.go`. The 147
+  tests of those clusters that need no root production code are internal tests of the component, so a change to it
+  runs them without compiling the root package; the key rotation's take their own database (`dbtest`) in the
+  component's own `TestMain`.
 
 - **The ratchet**: `TestAssistantRootOnlyShrinks` (`server/internal/archguard/assistant_root_test.go`) counts the root
   package from its source, every file whatever its build constraints, against

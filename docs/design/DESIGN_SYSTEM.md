@@ -1398,6 +1398,11 @@ Choosing a quick filter, the scope or the hub starts the list again: rows held a
 visit" above) go where their state puts them. A section's own action on its rows (Clear Seen) is a text button in that
 section's header, not a control of the list.
 
+While selecting rows, disable every action that would act on the whole list, section or group rather than the current
+selection. The toolbar, overflow menus and action handlers must enforce the same selection guard; moving an action to
+a narrow layout's menu must not make it available again. In the web Inbox (#23990), **Clean up all** stays disabled
+until selection ends, while **Mark as Done** in the selection bar still acts on the selected rows alone.
+
 On the web a list keeps no standing search field of its own beside the app's one search (#6589, the web's Agents list; the native clients are left out, `docs/design/DECISIONS.md` 11-13). On iOS a list may carry the system's search field (`pageSearchable`), scoped to the list, with one row at the end of its results that takes the words to the app's search, never a hand-built field (the To-dos list, 3.4; iOS, hubs with `todo_view`, from #10465's switch-on). On the web: **Search chats** (⌘K) finds its rows with the list's operators (`machine:`, `project:`, `harness:`, `model:`, `state:`, `is:pinned`, `since:`), a match on the row's name first, then its project or computer, then what is inside it, and its **Filter Agents list** (⇧↵) puts the query on the list in place, as a filter chip whose text reopens ⌘K. ⌘K's own **Filter** button, at the end of its field, offers the list's filter choices (computer, project, status, harness, model, Pinned, updated within) and writes each into the query as its operator, the number of operators on it, so a choice stays text to read and change and no hint line has to name the operators. The list's filter button sits on the list's title row, with the list's other menu buttons, and says how many filters are on, as iOS keeps its Agents filter (the computer) in the top bar's list menu with the chosen one a chip over the list.
 
 - **iOS Agents filter capsule** (#7033, owner-approved final E; whole labels, #9121): `CapsuleFilterBar` below search is one fully rounded surface (`Theme.card`, `Theme.cardStroke`, `Theme.Size.hairline`). Android's `JAgentFilterCapsule` (`AgentFilterCapsule.kt`, #7034) follows the same rule. Only the existing quick filters scroll horizontally; their availability, counts and defaults are unchanged. **Every filter shows its whole name, always**, in every language and at every text size: never two characters and an ellipsis, never a name cut to fit, and a chip is as wide chosen as not (no focus or width animation). A strip whose names do not fit scrolls; the web's quick filters show whole names too, wrapping onto more lines. An edge with more past it fades out over `Theme.Size.fadeEdge` (`.edgeFade()`, a mask, as the space tab strip's): the trailing edge while content lies past it, the leading edge once the strip has scrolled from its start, so a cut-off chip reads as "more"; where nothing is hidden the chips are drawn as they are. The chosen filter keeps its highlight (`Theme.FilterCapsule.selection`, `Theme.Motion.standard`) and scrolls to the strip's middle where it can; counts never truncate. Reduce Motion turns the highlight's animation and the scroll to a chosen filter into plain changes, and the fade has no animation of its own, so it snaps. At the trailing end, a 44 pt `Theme.Icon.capsuleGrouping` control stays fixed behind a hairline of `Theme.FilterCapsule.separatorHeight` (22 pt); its menu contains only `DevGrouping.offeredNow` and checks the current grouping. The former separate grouping pill is removed. Personal Agents keeps its separate navigation entry, outside the capsule. Spoken filter labels remain complete, including counts and selection. Why: the owner requested one compact row without mixing grouping choices into state filters; this serves people monitoring Agents, not Assistant. #9121 dropped the two-character label of #7033 and #7034: in Chinese and Japanese it saved no width and could change the meaning (完成未看, "done, not seen yet", read 完成…, "done"). The Mac's segmented control and the web are unchanged.
@@ -2522,6 +2527,12 @@ DELETE waits out `Theme.Motion.todoUndo` on the device, so Undo sends nothing; a
 Today's iOS To-dos list holds a bulk Delete like this (#23288): Delete on the selection bar confirms with the count, then
 the picked rows leave with "N to-dos deleted · Undo" and their DELETEs wait until the toast is gone and the window is over.
 
+On Web To-dos, a partially successful batch shows the completed count and Undo alongside the failed count and its
+recovery actions in the same bar. Failure does not hide Undo or shorten its five-second in-bar window. The two results
+can wrap in a narrow pane, but both stay visible. Reasons open on request, and Retry only repeats temporary failures;
+for a concern, direct the user to open it and report it instead. Section Select all and Cmd/Ctrl+A share the same scope:
+rows shown in the section or list, respectively, never children hidden by a fold.
+
 In Android Agent Files (#11733), **Move…** uses a folder picker sheet with an explicit **Move Here** action. The conflict
 dialog opens for a name the hub reports as taken and offers **Keep Both**, destructive **Replace**, and **Cancel**.
 Keep Both gives the moved item a numbered name. Replace puts the existing file in the computer's Trash.
@@ -3258,6 +3269,14 @@ Claude Code's AskUserQuestion, the assistant's ask_user and Codex's questions.
   **Leave to computer** sits at the trailing edge of the question label row. Its tooltip and accessible description
   explain where to answer after the card closes.
 - **The plan pill folds** while a card asks something, so it never sits over the card's buttons.
+
+### Parent and child state on Web To-dos
+
+A child has one completion state in the list and parent detail: read the list's triage section through `checksAsOpen`
+for the checkbox, the open/completed groups and progress. A child whose start failed and still needs its owner stays
+open even if the hub recorded a completion time. Searching opens matching groups without changing their saved folds;
+a manual fold during search is temporary. Do not echo a direction's Needs you count as an identical bare total. On
+compact personal rows, direction and project labels share a width limit so they yield space to the title.
 
 ### Smart Categories on Web To-dos
 

@@ -1369,7 +1369,7 @@ Provider responses carry only the description and `has_key`, never secrets. Defa
 // Launcher (from zsh: functions listed in _claude_launchers, plus aliases that call claude; docs/integrations/launchers.md). Each item from GET …/launchers also carries agent_type
 // (claude / codex / traex / a runtime's agent; treated as Claude when an old hub lacks it): when unset it is inferred from agent, then from the name (codex, traex). hub.json's
 // machines[].launchers can add wrapper functions or override the type, e.g. [{"name":"example_wrapper","agent_type":"codex"}]; same-name config keeps the model and gateway fields it doesn't override
-// (sessionLaunchers in the manager's assistant/models_launchers_routes.go). Android filters launchers by type.
+// (sessionLaunchers in the manager's assistant/models/models_launchers_routes.go). Android filters launchers by type.
 {"name":"example_launcher","base_url":"https://example.com","model":"<model name>","agent_type":"claude"}
 // Codex launchers (codex on PATH, aliases that run codex) carry agent; starting one requires prompt and can't be async (docs/integrations/codex.md "Starting from the phone")
 {"name":"codex","model":"Default","agent":"codex","agent_type":"codex"}
@@ -4225,6 +4225,9 @@ When an Agent is blocked without a hook interaction, the hub reads the screen on
 - `rev` hashes the header, what is asked and each option's label and detail with all white space and ANSI escapes left out, so the same dialog redrawn at another pane width (a phone or the web viewing the pane resizes it) keeps its `rev` (#5538).
   The card takes the `rev` the node will check: `session.screen` with `lines` 40 (plain, visible) also returns `dialog_rev`, the node's own parse of that screen, so a hub and a node of different builds still agree.
   A node that returns no `dialog_rev` (older than #5538) gets the old formula (`LegacyRev`, which kept the wrapped rows), and a node also accepts that one from an older hub.
+  The hub also sends `dialog: true` (#23323). When the bottom 40 rows start inside a permission prompt's command and the pane shows the whole prompt, the node then reads it from the whole visible pane, from the prompt's top rule down: the card shows the command from its first row and `dialog_rev` covers all of it.
+  An answer to such a card is checked against the whole prompt, read again (a changed start is refused); when the pane cannot be read whole (herdr's 8 KB) the card is made from the bottom rows as before. Every other dialog is read from the bottom rows either way.
+  Rolling upgrades: a node from before ignores `dialog` and reads the bottom rows, the read it checks; a newer node still takes a card made from the bottom rows (an older hub's) against them.
   A `prompt_changed` refusal's data carries `rev` (the card's) and, when a dialog is on screen, `seen_rev`, `seen_question` and `seen_options`. The node logs the same with the pane the answer read and the agent's pane (the one `session.screen` reads for the card), and the hub logs the refusal's data.
   The card the hub makes after a `prompt_changed` is named by the node's `dialog_rev` too, so a dialog the node reads differently gets a new card rather than the old id again.
 - **A permission prompt for a shell command** (Claude Code's "Bash command", its description, the command between dashed rules `╌╌╌`, a boxed warning, a countdown): `dialog` also carries
@@ -7031,6 +7034,10 @@ across the manager, with its usual conversation visibility rules. A page holds u
 evidence stay together. Plans without feed entries can still appear in `plans`. Merge items by feed ID across reads.
 An item already in the first page's `items` is represented there. A historical page can revisit an item from the
 pending set. Pending status and plan and task projections reflect current state when each page is served.
+
+Add `plans=ref` to any feed read to omit `body.plan` from a plan item when the same response's `plans` contains
+its `ref` for the same conversation. This applies to both `items` and `pending_items`. Clients read the plan by
+`ref` and fall back to `body.plan` when it is absent from the index. Older managers ignore the parameter.
 
 The RFC3339 `watermark` on the initial tail or incremental page is the manager's upper change-window boundary.
 Use it verbatim as `since` for the next refresh, independently of the timestamps on timeline, pending and live items.
