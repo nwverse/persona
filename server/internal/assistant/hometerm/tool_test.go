@@ -89,10 +89,10 @@ func (ports) Full(*http.Request) bool                 { return true }
 func (ports) Write(http.ResponseWriter, error, error) {}
 func (ports) Report(*http.Request, defect.Defect)     {}
 
-// homeHost is a classic herdr host with a project space "w1" and the home space "home" (labelled "~", marked by the
-// node), whose tabs are 1 "shell", 2 "build" and 3 "shell", with panes.
+// homeHost is a classic herdr host with a project space "w1" and the home space "home" (labelled "Persona ~/", marked
+// by the node), whose tabs are 1 "shell", 2 "build" and 3 "shell", with panes.
 func homeHost(panes ...paneItem) paneHost {
-	return paneHost{Workspaces: []paneSpace{{ID: "w1", Label: "web"}, {ID: "home", Label: "~", Role: homeRole}},
+	return paneHost{Workspaces: []paneSpace{{ID: "w1", Label: "web"}, {ID: "home", Label: "Persona ~/", Role: homeRole}},
 		Tabs:  []paneTab{homeTab("t1", "shell", 1), homeTab("t2", "build", 2), homeTab("t3", "shell", 3)},
 		Panes: panes}
 }
@@ -153,12 +153,15 @@ func TestRefusedCallsReadNothing(t *testing.T) {
 	}
 }
 
-// Only the space the node marks as the home space is read: a space only labelled "~", on this host or another, is
-// not, and a computer whose node marks none (an older node) gets the update answer, with no screen read.
+// Only the space the node marks as the home space is read: a space only labelled like it ("Persona ~/", or "~", which
+// herdr names a workspace in the home folder), on this host or another, is not, and a computer whose node marks none
+// (an older node) gets the update answer, with no screen read.
 func TestOnlyTheMarkedHomeSpaceIsRead(t *testing.T) {
-	lookalike := paneHost{Workspaces: []paneSpace{{ID: "home", Label: "~"}},
-		Tabs:  []paneTab{{ID: "t1", WorkspaceID: "home", Label: "shell", Number: 1}},
-		Panes: []paneItem{{Pane: "core-1", TabID: "t1", WorkspaceID: "home"}}}
+	lookalike := paneHost{Workspaces: []paneSpace{{ID: "home", Label: "Persona ~/"}, {ID: "tilde", Label: "~"}},
+		Tabs: []paneTab{{ID: "t1", WorkspaceID: "home", Label: "shell", Number: 1},
+			{ID: "t2", WorkspaceID: "tilde", Label: "shell", Number: 2}},
+		Panes: []paneItem{{Pane: "core-1", TabID: "t1", WorkspaceID: "home"},
+			{Pane: "core-2", TabID: "t2", WorkspaceID: "tilde"}}}
 	h := newHost(t, paneList{Hosts: []paneHost{lookalike, homeHost(
 		shellPane("p1", "t1"),
 		paneItem{Pane: "w1-p", TabID: "tw", WorkspaceID: "w1"}, // a plain shell of another space
@@ -261,6 +264,20 @@ func TestTabSelection(t *testing.T) {
 	}
 	if len(h.screenReads()) != reads {
 		t.Fatal("a listing read a screen")
+	}
+}
+
+// A shell its host lists with no tab id is listed by its pane id, which reads it: a call with an empty tab would only
+// list the shells again.
+func TestAShellWithNoTabIsListedByItsPane(t *testing.T) {
+	h := newHost(t, homeList(paneItem{Pane: "p0", WorkspaceID: "home", Foreground: "zsh"}, shellPane("p1", "t1")), "x")
+	out, err := h.run(t, `{"machine":"mac"}`)
+	if err != nil || !strings.Contains(out, `- tab "p0", label ""`) || strings.Contains(out, `- tab "",`) {
+		t.Fatalf("listing: %q, %v", out, err)
+	}
+	if out, err := h.run(t, `{"machine":"mac","tab":"p0"}`); err != nil || !strings.Contains(out, `tab "p0"`) ||
+		!slices.Equal(h.screenReads(), []string{"pane:p0"}) {
+		t.Fatalf("by the listed value: %q, %v, read %v", out, err, h.screenReads())
 	}
 }
 

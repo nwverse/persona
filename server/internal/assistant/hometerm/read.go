@@ -88,12 +88,13 @@ type shell struct {
 	split bool
 }
 
-// pick is what a listing tells the model to pass as tab for s: the tab's id, or the pane's in a split tab.
+// pick is what a listing tells the model to pass as tab for s: the tab's id, or the pane's in a split tab or when the
+// host gave the pane no tab id (an empty tab is no answer: a call with it lists again), so matching finds s by it.
 func (s shell) pick() string {
 	if s.split {
 		return s.pane.Pane
 	}
-	return s.tab.ID
+	return cmp.Or(s.tab.ID, s.pane.Pane)
 }
 
 // read answers a call the gate let through: the computer's home space's plain shells, the one the call names (or the
