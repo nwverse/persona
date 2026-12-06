@@ -73,7 +73,6 @@ func TestMainExecutionKeepsRouteAndLastObservation(t *testing.T) {
 	// An older node's unknown-method error is not exposed and cannot make an old
 	// observation look live.
 	f.devices[0].Online = true
-	s.invalidateDevicesList()
 	f.nodes[assistantwire.DeviceAssistantExecution] = func(string, json.RawMessage) (any, error) {
 		return nil, errors.New("unknown method assistant.execution")
 	}
@@ -104,7 +103,6 @@ func TestMainExecutionDoesNotInventLocationOrUseAnotherDevice(t *testing.T) {
 
 	// Device ownership changed; do not look at or expose the former device.
 	f.devices = []Device{}
-	s.invalidateDevicesList()
 	f.nodes[assistantwire.DeviceAssistantExecution] = func(string, json.RawMessage) (any, error) {
 		t.Error("queried device outside this manager's fleet")
 		return nil, nil

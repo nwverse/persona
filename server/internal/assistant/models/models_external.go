@@ -95,14 +95,6 @@ func externalInventoryCode(err error) string {
 // handshake must attest an enabled local registry before this source-only RPC is sent.
 func (c *Component) listExternalLaunchers(ctx context.Context, d assistantwire.Device, refresh bool) (LauncherListing, error) {
 	var res LauncherListing
-	if live, cached := devicelist.LiveContext(ctx); cached {
-		// The display snapshot can be older than the node's authenticated advertisement.
-		fresh, ok := c.host.Device(c.host.WithoutRequestDeviceMemo(live), d.ID)
-		if !ok {
-			return res, &rpc.Error{Code: "adapter_target_not_found", Message: "adapter_target_not_found"}
-		}
-		d = fresh
-	}
 	if !d.ExternalInventory {
 		return res, &rpc.Error{Code: "adapter_disabled", Message: "adapter_disabled"}
 	}
@@ -220,8 +212,26 @@ func (s *Component) SyncExternalDirectory(ctx context.Context, d assistantwire.D
 	}
 	c.ExternalRefresh[d.ID] = pending
 	c.ZshrcMu.Unlock()
+	// The display snapshot can be older than the node's authenticated advertisement.
+	// Reuse a live inventory already read by this request for the refresh and its save.
+	var missing error
+	if live, cached := devicelist.LiveContext(ctx); cached {
+		ctx = live
+		if !s.host.InRequestDeviceMemo(ctx) {
+			ctx = s.host.WithRequestDeviceMemo(ctx)
+		}
+		if fresh, ok := s.host.Device(ctx, d.ID); ok {
+			d = fresh
+		} else {
+			missing = &rpc.Error{Code: "adapter_target_not_found", Message: "adapter_target_not_found"}
+		}
+	}
 	for {
-		res, err := s.listExternalLaunchers(ctx, d, refresh)
+		var res LauncherListing
+		err := missing
+		if err == nil {
+			res, err = s.listExternalLaunchers(ctx, d, refresh)
+		}
 		if saveErr := s.saveExternalDirectory(ctx, d, res, err); err == nil {
 			err = saveErr
 		}
@@ -240,22 +250,9 @@ func (s *Component) SyncExternalDirectory(ctx context.Context, d assistantwire.D
 }
 
 func (c *Component) refreshExternalDirectory(ctx context.Context, d assistantwire.Device, refresh bool) {
-	if !d.ExternalInventory {
-		return
-	}
-	fromRequest := c.host.InRequestDeviceMemo(ctx)
 	go func() {
-		ctx, cancel := context.WithTimeout(context.WithoutCancel(c.host.WithoutRequestDeviceMemo(ctx)), LauncherSyncTimeout+5*time.Second)
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), LauncherSyncTimeout+5*time.Second)
 		defer cancel()
-		if fromRequest {
-			// Recheck the node's advertisement using a snapshot owned by this refresh and its save.
-			ctx = c.host.WithRequestDeviceMemo(ctx)
-			fresh, ok := c.host.Device(ctx, d.ID)
-			if !ok {
-				return
-			}
-			d = fresh
-		}
 		_ = c.SyncExternalDirectory(ctx, d, refresh)
 	}()
 }
@@ -263,7 +260,6 @@ func (c *Component) refreshExternalDirectory(ctx context.Context, d assistantwir
 // externalPickerLaunchers combines the ordinary last-seen snapshot with the independently
 // loaded source. A slow or failed login shell never holds an enabled external directory.
 func (s *Component) externalPickerLaunchers(ctx context.Context, d assistantwire.Device, refresh bool) ([]assistantwire.ConfiguredLauncher, error) {
-	s.ZshrcLaunchersLastSeen(ctx)
 	s.RefreshZshrcLaunchers(ctx, d.ID)
 	if err := s.SyncExternalDirectory(ctx, d, refresh); err != nil {
 		return nil, err
@@ -278,6 +274,7 @@ func (s *Component) externalPickerLaunchers(ctx context.Context, d assistantwire
 // ExternalTarget reads this computer's advertisement, without a global provider view or
 // hub-configured overrides. Missing, disabled and unreadable sources all fail closed.
 func (c *Component) ExternalTarget(ctx context.Context, machine, name string) (*proto.ExternalLauncher, error) {
+	ctx, _ = devicelist.LiveContext(ctx)
 	d, ok := c.host.Device(ctx, machine)
 	if !ok {
 		return nil, i18n.Err("external-adapter.target_not_found")
@@ -455,6 +452,7 @@ func (s *Component) LaunchersChanged(machine string) {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), LauncherSyncTimeout+5*time.Second)
 		defer cancel()
+		ctx = s.host.WithRequestDeviceMemo(ctx)
 		if d, ok := s.host.Device(ctx, machine); ok && d.ExternalInventory {
 			_ = s.SyncExternalDirectory(ctx, d, true)
 		}

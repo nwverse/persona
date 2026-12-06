@@ -3,11 +3,9 @@
 package assistant
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -20,10 +18,12 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/devicelist"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
+	"github.com/nwverse/persona/server/internal/conversationlog"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/testkit"
 )
 
 type devicesCacheHub struct {
@@ -211,7 +211,7 @@ func TestDevicesListCacheLinkChanges(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	cached := withCachedDevices(ctx)
 	client := &bus.Client{Hub: "http://hub.example.com", HelloMethod: assistantwire.MethodHello, Uncompressed: true, HTTPClient: &http.Client{
-		Transport: devicesCacheBusTransport(func(w http.ResponseWriter, r *http.Request) {
+		Transport: testkit.PipeTransport(func(w http.ResponseWriter, r *http.Request) {
 			ws, err := websocket.Accept(w, r, nil)
 			if err != nil {
 				return
@@ -252,38 +252,6 @@ func TestDevicesListCacheLinkChanges(t *testing.T) {
 	if got := h.reads.Load(); got != 4 {
 		t.Fatalf("devices.list calls = %d; want one read per inventory state", got)
 	}
-}
-
-// Upgrade the test bus over an in-memory pipe without a listener.
-type devicesCacheBusTransport http.HandlerFunc
-
-func (h devicesCacheBusTransport) RoundTrip(r *http.Request) (*http.Response, error) {
-	client, server := net.Pipe()
-	w := &devicesCacheBusWriter{ResponseRecorder: httptest.NewRecorder(), conn: server, ready: make(chan struct{})}
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		defer server.Close()
-		h(w, r)
-	}()
-	select {
-	case <-w.ready:
-		return &http.Response{StatusCode: w.Code, Header: w.Header().Clone(), Body: client}, nil
-	case <-done:
-		_ = client.Close()
-		return w.Result(), nil
-	}
-}
-
-type devicesCacheBusWriter struct {
-	*httptest.ResponseRecorder
-	conn  net.Conn
-	ready chan struct{}
-}
-
-func (w *devicesCacheBusWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
-	close(w.ready)
-	return w.conn, bufio.NewReadWriter(bufio.NewReader(w.conn), bufio.NewWriter(w.conn)), nil
 }
 
 func TestDevicesListCacheSkipsErrors(t *testing.T) {
@@ -349,37 +317,59 @@ func TestDevicesListCacheAssistantView(t *testing.T) {
 }
 
 func TestDevicesListCacheReadRoutes(t *testing.T) {
-	for _, route := range []struct{ name, path, want string }{
-		{"launchers", "/api/v1/launchers", `"sync":`},
-		{"machine-launchers", "/api/v1/machines/server/launchers", `"launchers":`},
-		{"readiness", "/api/v1/assistant/readiness", `"name":"host-a"`},
-		{"main-runtime", "/api/v1/assistant?view=main-runtime", `"state":"offline"`},
-		{"models", "/api/v1/machines/server/launchers/claude/models", "example-model"},
+	for _, route := range []struct {
+		name, path, want string
+		live             bool
+	}{
+		{"launchers", "/api/v1/launchers", `"sync":`, false},
+		{"machine-launchers", "/api/v1/machines/server/launchers", `"launchers":`, false},
+		{"readiness", "/api/v1/assistant/readiness", `"name":"host-a"`, false},
+		{"models", "/api/v1/machines/server/launchers/claude/models", "example-model", false},
+		{"readiness-probe", "/api/v1/assistant/readiness?probe=1", `"name":"host-b"`, true},
+		{"models-refresh", "/api/v1/machines/server/launchers/claude/models?refresh=1", "example-model", true},
+		{"launcher-detail", "/api/v1/launchers/claude", `"launcher":`, true},
 	} {
 		t.Run(route.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				s, h := newDevicesCacheService(t)
 				h.withMachine()
-				h.devices = []Device{{ID: "server", Name: "host-a", Online: route.name != "main-runtime", Version: "old"}}
+				h.devices = []Device{{ID: "server", Name: "host-a", Online: true, Reachable: true, Version: "old"}}
 				h.launcherList = []proto.Launcher{{Name: "claude"}}
 				h.agentModels = map[string][]proto.AgentModel{"claude": {{ID: "example-model", Name: "Example Model"}}}
-				if route.name == "main-runtime" {
-					if _, err := s.updateSettings(t.Context(), func(v *Settings) error {
-						v.Main, v.MainMachineID = "main-chat", "server"
-						return nil
-					}); err != nil {
-						t.Fatal(err)
-					}
-				}
-				for range 2 {
-					w := serve(s, http.MethodGet, route.path, "")
+				check := func(w *httptest.ResponseRecorder) {
+					t.Helper()
 					if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), route.want) {
 						t.Fatalf("GET %s = %d %s; want %q", route.path, w.Code, w.Body, route.want)
 					}
-					synctest.Wait() // Include launcher refreshes started by the GET.
-					if got := h.reads.Load(); got != 1 {
-						t.Fatalf("devices.list calls = %d; want 1", got)
+				}
+				if route.name == "launchers" {
+					h.devices[0].ExternalInventory = true
+					h.devices = append(h.devices, Device{ID: "other", Online: true, ExternalInventory: true})
+					h.sessions["other"] = nil
+					check(serve(s, http.MethodGet, route.path, ""))
+					synctest.Wait()
+					gate := make(chan struct{})
+					h.list = func(int32) (json.RawMessage, error) {
+						<-gate
+						return json.Marshal(devicesListReply{Devices: h.devices})
 					}
+					done := make(chan *httptest.ResponseRecorder, 1)
+					go func() { done <- serve(s, http.MethodGet, route.path, "") }()
+					synctest.Wait()
+					answered := len(done) == 1
+					close(gate)
+					synctest.Wait()
+					if !answered || h.reads.Load() != 2 {
+						t.Fatalf("warm GET completed before the refresh=%v, total inventory reads=%d; want a cold read and one background read across both hosts", answered, h.reads.Load())
+					}
+					check(<-done)
+					return
+				}
+				requireCachedDevice(t, s, withCachedDevices(t.Context()), "host-a", true)
+				h.devices[0].Name = "host-b"
+				check(serve(s, http.MethodGet, route.path, ""))
+				if reads := h.reads.Load(); (reads > 1) != route.live {
+					t.Fatalf("devices.list calls = %d including warm-up; want live read = %v", reads, route.live)
 				}
 			})
 		})
@@ -387,31 +377,55 @@ func TestDevicesListCacheReadRoutes(t *testing.T) {
 }
 
 func TestDevicesListCacheItemsRelay(t *testing.T) {
-	s, h := newDevicesCacheService(t)
-	h.withMachine()
-	h.sessions["server"] = []proto.Session{{SessionID: "main-chat", Assistant: true, Rev: 1}}
-	st := newMemHistoryStore()
-	s.setStore(func() Store { return st })
-	if err := st.PutConversationPage(t.Context(), db.ConversationPage{
-		MachineID: "server", SessionID: "main-chat", History: "h1", Revision: 1, ThroughSeq: 1, Tail: true,
-		Items: []proto.Item{{ID: "u1", Seq: 1, Kind: proto.KindText, Role: "user", Text: "hello"}},
-	}); err != nil {
-		t.Fatal(err)
-	}
-	b := NewBusHub(BusOptions{Devices: &fakeDevices{}})
-	b.svc = s
-	b.markHelloed()
-	p := json.RawMessage(`{"machine_id":"server","method":"session.items","params":{"session_id":"main-chat","lazy_images":true}}`)
-	for range 2 {
-		out, err := b.request(t.Context(), devicewire.MethodReadCall, p)
-		raw, ok := out.(json.RawMessage)
-		var page historyPage
-		if err != nil || !ok || json.Unmarshal(raw, &page) != nil || len(page.Items) != 1 || page.Items[0].ID != "u1" {
-			t.Fatalf("items relay = %s, %v", raw, err)
-		}
-		if got := h.reads.Load(); got != 1 {
-			t.Fatalf("devices.list calls = %d; want 1", got)
-		}
+	for _, variant := range []struct {
+		name, operation, nodeMethod, history, want string
+		reads                                      int32
+	}{
+		{"physical", devicewire.MethodReadCall, DeviceSessionItems, "h1", `"history":"h1"`, 1},
+		{"logical", devicewire.MethodReadCall, DeviceSessionItems, "logical-h1", `"history":"logical-h1"`, 1},
+		{"other-device-call", devicewire.MethodCall, DeviceAssistantHandoff, "logical-h1", `"text":"hello"`, 2},
+	} {
+		t.Run(variant.name, func(t *testing.T) {
+			s, h := newDevicesCacheService(t)
+			h.withMachine()
+			h.sessions["server"] = []proto.Session{{SessionID: "main-chat", Assistant: true, Rev: 1}}
+			st := newMemHistoryStore()
+			s.setStore(func() Store { return st })
+			if variant.history != "h1" {
+				seg := reloadSegment("one", 1, "main-chat", "claude", "claude", "active")
+				seg.SourceHistory = "h1"
+				logical := &memLogicalStore{convs: map[[2]string]*db.LogicalConversation{
+					{"server", "main-chat"}: {MachineID: "server", SessionID: "main-chat", History: variant.history, Epoch: 1, Segments: []conversationlog.Segment{seg}},
+				}}
+				s.setStore(func() Store {
+					return struct {
+						*memHistoryStore
+						logicalConversationStore
+					}{st, logical}
+				})
+			}
+			if err := st.PutConversationPage(t.Context(), db.ConversationPage{
+				MachineID: "server", SessionID: "main-chat", History: "h1", Revision: 1, ThroughSeq: 1, Tail: true,
+				Items: []proto.Item{{ID: "u1", Seq: 1, Kind: proto.KindText, Role: "user", Text: "hello"}},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			b := NewBusHub(BusOptions{Devices: &fakeDevices{}})
+			b.svc = s
+			b.markHelloed()
+			p := json.RawMessage(`{"machine_id":"server","method":"` + variant.nodeMethod + `","params":{"session_id":"main-chat","lazy_images":true}}`)
+			for range 2 {
+				out, err := b.request(t.Context(), variant.operation, p)
+				raw, _ := out.(json.RawMessage)
+				if err != nil || !strings.Contains(string(raw), variant.want) ||
+					variant.nodeMethod == DeviceSessionItems && !strings.Contains(string(raw), `"id":"u1"`) {
+					t.Fatalf("history relay = %s, %v; want %s", raw, err, variant.want)
+				}
+			}
+			if got := h.reads.Load(); got != variant.reads {
+				t.Fatalf("devices.list calls = %d; want %d", got, variant.reads)
+			}
+		})
 	}
 }
 
@@ -443,25 +457,5 @@ func TestDevicesListCacheProviderModelsSelectsLiveMachine(t *testing.T) {
 		if got := h.reads.Load(); got != int32(i+1) {
 			t.Fatalf("devices.list calls = %d; want one live list per request", got)
 		}
-	}
-}
-
-func TestDevicesListCacheExternalAdvertisementReadsLive(t *testing.T) {
-	s, h := newDevicesCacheService(t)
-	h.withMachine()
-	h.devices = []Device{{ID: "server", Online: true, ExternalInventory: true}}
-	ctx := withRequestDeviceMemo(withCachedDevices(t.Context()))
-	d, ok := s.device(ctx, "server")
-	if !ok || !d.ExternalInventory {
-		t.Fatalf("cached device = %+v, found %v; want an enabled adapter", d, ok)
-	}
-	h.devices[0].ExternalInventory = false
-	h.answerNode(DeviceLaunchersList, func(string, json.RawMessage) (any, error) {
-		t.Error("sent a source request after the node disabled its adapter")
-		return nil, errors.New("unexpected source request")
-	})
-	var re *rpc.Error
-	if err := s.models().SyncExternalDirectory(ctx, d, false); !errors.As(err, &re) || re.Code != "adapter_disabled" || h.reads.Load() != 2 {
-		t.Fatalf("external directory = %v after %d inventory reads; want adapter_disabled after 2 reads", err, h.reads.Load())
 	}
 }

@@ -66,26 +66,34 @@ func (c *Cache[T]) Invalidate() {
 // Read uses fetch for live reads and cache misses. Live reads refill the cache.
 // Only display reads can use the stored reply or join a flight.
 func (c *Cache[T]) Read(ctx context.Context, fetch func(context.Context) (T, error)) (T, error) {
+	reply, err, _ := c.read(ctx, fetch)
+	return reply, err
+}
+
+// read also reports whether the reply came from a stored snapshot.
+func (c *Cache[T]) read(ctx context.Context, fetch func(context.Context) (T, error)) (T, error, bool) {
 	if c == nil || c.now == nil {
-		return fetch(ctx)
+		reply, err := fetch(ctx)
+		return reply, err, false
 	}
 	var zero T
 	cached := ctx.Value(cachedDevicesKey{}) == true
 	if cached {
 		if err := ctx.Err(); err != nil {
-			return zero, err
+			return zero, err, false
 		}
 	}
 	c.mu.Lock()
 	gen := c.gen
 	if !cached {
 		c.mu.Unlock()
-		return c.refresh(ctx, gen, fetch)
+		reply, err := c.refresh(ctx, gen, fetch)
+		return reply, err, false
 	}
 	if c.stored != 0 && c.now().Sub(c.at) < ttl {
 		reply := c.reply
 		c.mu.Unlock()
-		return reply, nil
+		return reply, nil, true
 	}
 
 	// Join the flight before a concurrent refresh can store its reply and finish.
@@ -100,12 +108,12 @@ func (c *Cache[T]) Read(ctx context.Context, fetch func(context.Context) (T, err
 	c.mu.Unlock()
 	select {
 	case <-ctx.Done():
-		return zero, ctx.Err()
+		return zero, ctx.Err(), false
 	case res := <-ch:
 		if res.Err != nil {
-			return zero, res.Err
+			return zero, res.Err, false
 		}
-		return res.Val.(result).reply, nil
+		return res.Val.(result).reply, nil, false
 	}
 }
 

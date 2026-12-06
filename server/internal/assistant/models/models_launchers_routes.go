@@ -25,11 +25,13 @@ func (c *Component) LauncherRoutes() {
 	c.host.Handle("GET /api/v1/launchers", func(w http.ResponseWriter, r *http.Request) {
 		ctx, cancel := context.WithTimeout(devicelist.WithCachedDevices(r.Context()), LauncherSyncTimeout+5*time.Second)
 		defer cancel()
+		ctx = c.host.WithRequestDeviceMemo(ctx)
 		// A last-seen snapshot answers at once; a first-ever list still fills before it answers.
 		zshrc, cached := c.ZshrcLaunchersLastSeen(ctx)
 		if cached {
 			c.RefreshZshrcLaunchers(ctx)
 		} else {
+			ctx, _ = devicelist.LiveContext(ctx)
 			zshrc = c.ZshrcLaunchers(ctx, true)
 		}
 		views := c.withKeyMachines(ctx, c.launcherViewsOf(ctx, zshrc))
@@ -647,8 +649,13 @@ func (c *Component) MachineLauncherRoutes() {
 		apierr.WriteJSON(w, out)
 	})
 	c.host.Handle("GET /api/v1/machines/{mid}/launchers/{name}/models", func(w http.ResponseWriter, r *http.Request) {
-		ctx, cancel := context.WithTimeout(WithLauncherPurpose(devicelist.WithCachedDevices(r.Context()), r.URL.Query().Get("purpose")), 70*time.Second)
+		ctx, cancel := context.WithTimeout(WithLauncherPurpose(r.Context(), r.URL.Query().Get("purpose")), 70*time.Second)
 		defer cancel()
+		refresh := r.URL.Query().Get("refresh") == "1"
+		if !refresh {
+			ctx = devicelist.WithCachedDevices(ctx)
+		}
+		ctx = c.host.WithRequestDeviceMemo(ctx)
 		mid := r.PathValue("mid")
 		if _, ok := c.host.Device(ctx, mid); !ok {
 			apierr.Write(w, http.StatusNotFound, ErrUnknownMachine)
@@ -657,7 +664,7 @@ func (c *Component) MachineLauncherRoutes() {
 		if host := r.URL.Query().Get("host"); launcherPurpose(ctx) == "" && (host == "agy" || proto.IsEngineHost(host)) {
 			ctx = context.WithValue(ctx, LauncherModelHostKey{}, host)
 		}
-		res, err := c.AskLauncherModels(ctx, mid, r.PathValue("name"), r.URL.Query().Get("refresh") == "1")
+		res, err := c.AskLauncherModels(ctx, mid, r.PathValue("name"), refresh)
 		if err != nil {
 			writeLauncherModelsErr(w, err)
 			return
@@ -704,7 +711,7 @@ func (c *Component) pickMachine(ctx context.Context, has []string, want string) 
 func (c *Component) providerModels(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 70*time.Second)
 	defer cancel()
-	// Share a live inventory within this request: pickMachine chooses which node receives the query.
+	// pickMachine chooses the node to query from a live inventory. WithRequestDeviceMemo also enables WithSettingsMemo.
 	ctx = c.host.WithRequestDeviceMemo(ctx)
 	name, ok := strings.CutPrefix(r.PathValue("id"), "launcher.")
 	if !ok || name == "" {

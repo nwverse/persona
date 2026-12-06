@@ -3,7 +3,6 @@ package assistant
 import (
 	"context"
 	"slices"
-	"sync"
 
 	"github.com/nwverse/persona/server/internal/assistant/devicelist"
 	"github.com/nwverse/persona/server/internal/assistant/models"
@@ -21,22 +20,20 @@ func withCachedDevices(ctx context.Context) context.Context {
 
 type requestDeviceMemoKey struct{}
 
-type requestDeviceMemo struct {
-	once  sync.Once
-	reply devicesListReply
+func requestDevicesMemo(ctx context.Context) *devicelist.Memo[devicesListReply] {
+	memo, _ := ctx.Value(requestDeviceMemoKey{}).(*devicelist.Memo[devicesListReply])
+	return memo
 }
 
 // withRequestDeviceMemo shares the first inventory read and memoizes settings for this request (#22794).
 func withRequestDeviceMemo(ctx context.Context) context.Context {
-	return context.WithValue(models.WithSettingsMemo(ctx), requestDeviceMemoKey{}, &requestDeviceMemo{})
+	return context.WithValue(models.WithSettingsMemo(ctx), requestDeviceMemoKey{}, new(devicelist.Memo[devicesListReply]))
 }
 
 // withRequestDevices is ctx with a request's device memo that already holds devs: what reads the inventory under it
 // asks the hub for no list.
 func withRequestDevices(ctx context.Context, devs ...Device) context.Context {
-	memo := &requestDeviceMemo{reply: devicesListReply{Devices: devs}}
-	memo.once.Do(func() {})
-	return context.WithValue(ctx, requestDeviceMemoKey{}, memo)
+	return context.WithValue(ctx, requestDeviceMemoKey{}, devicelist.SeededMemo(devicesListReply{Devices: devs}))
 }
 
 // withTaskViewMemo lets a task view share its reads across rows: the hub's inventory, the settings and the
@@ -48,7 +45,7 @@ func withTaskViewMemo(ctx context.Context) context.Context {
 // withoutRequestDeviceMemo keeps caller metadata for a launcher refresh but hides its read-only snapshots.
 // context.WithoutCancel alone preserves context values.
 func withoutRequestDeviceMemo(ctx context.Context) context.Context {
-	if _, ok := ctx.Value(requestDeviceMemoKey{}).(*requestDeviceMemo); !ok {
+	if requestDevicesMemo(ctx) == nil {
 		return ctx
 	}
 	ctx = context.WithValue(ctx, requestDeviceMemoKey{}, nil)
@@ -60,22 +57,19 @@ func (s *Service) invalidateDevicesList() { s.devicesList.Invalidate() }
 func (s *Service) fetchDevicesList(ctx context.Context) (devicesListReply, error) {
 	var reply devicesListReply
 	err := s.call(ctx, DeviceAll, DeviceDevicesList, map[string]any{}, &reply)
+	if err != nil {
+		s.logf("assistant: devices: %v", err)
+	}
 	return reply, err
 }
 
 func (s *Service) deviceInventory(ctx context.Context) devicesListReply {
-	read := func() devicesListReply {
-		reply, err := s.devicesList.Read(ctx, s.fetchDevicesList)
-		if err != nil {
-			s.logf("assistant: devices: %v", err)
-		}
+	if memo := requestDevicesMemo(ctx); memo != nil {
+		reply, _ := memo.Read(ctx, s.devicesList, s.fetchDevicesList)
 		return reply
 	}
-	if memo, _ := ctx.Value(requestDeviceMemoKey{}).(*requestDeviceMemo); memo != nil {
-		memo.once.Do(func() { memo.reply = read() })
-		return memo.reply
-	}
-	return read()
+	reply, _ := s.devicesList.Read(ctx, s.fetchDevicesList)
+	return reply
 }
 
 // devicesAndPhone is the hub's machine inventory, phone connection, and app versions.
