@@ -60,6 +60,10 @@ type TodoJourneyTodo struct {
 	Stage             string                    `json:"stage"`
 	StageKind         TodoJourneyStageKind      `json:"stage_kind"`
 	StageDone         bool                      `json:"stage_done"`
+	Phase             TaskPhase                 `json:"phase,omitempty"`
+	WaitState         *TaskWaitState            `json:"wait_state,omitempty"`
+	WaitingKind       string                    `json:"waiting_kind,omitempty"`
+	WaitingOn         string                    `json:"waiting_on,omitempty"`
 	Agents            []TodoJourneyAgent        `json:"agents"`
 	Supervision       *TodoJourneySupervision   `json:"supervision"`
 	PRStatus          *TodoJourneyPRStatus      `json:"pr_status"`
@@ -81,6 +85,8 @@ type TodoJourneyAgent struct {
 	DismissedAt time.Time        `json:"dismissed_at,omitzero"`
 	Title       string           `json:"title"`
 	StartError  TodoJourneyError `json:"start_error"`
+	// ObservedActive is manager-only evidence from the current session read, never decoded from a client DTO.
+	ObservedActive bool `json:"-"`
 }
 
 type TodoJourneySupervision struct {
@@ -91,8 +97,9 @@ type TodoJourneySupervision struct {
 }
 
 type TodoJourneyParked struct {
-	Reason    string `json:"reason"`
-	WaitingOn string `json:"waiting_on"`
+	Reason    string    `json:"reason"`
+	WaitingOn string    `json:"waiting_on"`
+	Until     time.Time `json:"until,omitzero"`
 }
 
 type TodoJourneyReview struct {
@@ -107,6 +114,7 @@ type TodoJourneyReview struct {
 	WhyOwner  string    `json:"why_owner"`
 	Link      string    `json:"link"`
 	UserCheck bool      `json:"user_check"`
+	Until     time.Time `json:"until,omitzero"`
 	RecheckAt time.Time `json:"recheck_at"`
 	RestateAt time.Time `json:"restate_at"`
 }
