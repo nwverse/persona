@@ -33,14 +33,15 @@ import Testing
         return api
     }
 
-    /// Places a call to Persona from `origin` on `fake` as the only hub, the microphone allowed.
+    /// Places a call to Persona from `origin` on `fake`, the microphone allowed. The group is named: with none, the call
+    /// takes the selected hub's (`model.hub`), which in the test host is whatever the simulator was last paired with.
     private func place(_ fake: FakeHub, origin: CallOrigin) async -> (rig: CallRig, group: String) {
         let group = "g-system-setup-" + UUID().uuidString
         let model = AppModel(stateFolder: FileManager.default.temporaryDirectory.appending(path: "system-setup-" + UUID().uuidString))
         model.forgetRestoredForTests()
         model.apiForTests = client(fake, group: group)
         let rig = CallRig()
-        await rig.calls.call(nil, group: nil, origin: origin, model: model, routeTimeout: .seconds(5), micPermission: { true })
+        await rig.calls.call(nil, group: group, origin: origin, model: model, routeTimeout: .seconds(5), micPermission: { true })
         return (rig, group)
     }
 
