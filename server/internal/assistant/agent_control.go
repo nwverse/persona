@@ -1564,7 +1564,8 @@ func (s *Service) reportNowSignal(ctx context.Context, t Todo, machine, session,
 	if !immediate && effectiveKind != upReportProgress && s.reportsMidTurn(ctx, machine, session) {
 		g.NotBefore = now.Add(reportStopHold) // it waits for its Agent's stop, to go out with it (releaseReportsLocked)
 	}
-	if !s.deliverReportingReport(ctx, t, g) {
+	// Suppressing a wake must still allow the report to update the ledger and feed.
+	if !s.deliverReportingReport(ctx, t, g) && s.supervisionAllowed(ctx, g) && !s.reporterStopped(ctx, t.Origin) {
 		if queued, _ := ctx.Value(queuedReportDeliveryKey{}).(bool); queued && g.level() != supervisionInfo {
 			if !s.signalReplacing(nil, g) && !s.supervisePendingDurably([]superviseSignal{g}) {
 				s.supervise.mu.Lock()
