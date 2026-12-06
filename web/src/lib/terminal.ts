@@ -463,16 +463,21 @@ export function typedWithModifiers(m: Modifiers, ch: string): { key?: string; te
 
 export const DEFAULT_SHORTCUTS = ["git status", "git diff --stat", "ls -la", "/compact", "/status"];
 
-/** The saved commands from storage: the defaults until there is a list (an empty list stays empty). */
-export function decodeShortcuts(json: string | null): string[] {
-  if (!json) return [...DEFAULT_SHORTCUTS];
+/** The Terminal page's defaults (`/shell`, a shell of the user's own, no Agent in it): Claude Code's `/compact` and
+ *  `/status` mean nothing to a shell, so a list nobody edited shows a few a shell runs instead. */
+export const SHELL_SHORTCUTS: readonly string[] = ["ls -la", "cd ~", "git status", "git pull", "df -h"];
+
+/** The saved commands from storage: `defaults` until there is a list (an empty list stays empty; one edited anywhere is
+ *  shown as it is, wherever it is opened). */
+export function decodeShortcuts(json: string | null, defaults: readonly string[] = DEFAULT_SHORTCUTS): string[] {
+  if (!json) return [...defaults];
   try {
     const v: unknown = JSON.parse(json);
     if (Array.isArray(v) && v.every((x) => typeof x === "string")) return v;
   } catch {
     // fall through
   }
-  return [...DEFAULT_SHORTCUTS];
+  return [...defaults];
 }
 
 /** A command moved up (-1) or down (+1); out of range leaves the list as it is. */

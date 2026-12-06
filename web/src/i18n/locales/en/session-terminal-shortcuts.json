@@ -6,7 +6,7 @@
   "type": "Type: {command}",
   "run": "Run: {command}",
   "done": "Done",
-  "editor_hint": "They live under the lightning bolt in the key bar: click to type into the terminal, ↵ to run with Return. Saved in this browser only.",
+  "editor_hint": "They live under the lightning bolt in the key bar (and in the Terminal page's header): click to type into the terminal, ↵ to run with Return. Saved in this browser only.",
   "editor_empty": "No shortcuts",
   "move_up": "Move up",
   "move_down": "Move down",

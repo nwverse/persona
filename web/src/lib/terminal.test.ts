@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
   AWAIT_FULL_MS,
   DEFAULT_SHORTCUTS,
+  SHELL_SHORTCUTS,
   FrameOrder,
   NO_MODIFIERS,
   type Modifiers,
@@ -310,6 +311,16 @@ describe("saved commands", () => {
     expect(decodeShortcuts('["make"]')).toEqual(["make"]);
     expect(decodeShortcuts("{")).toEqual(DEFAULT_SHORTCUTS);
     expect(decodeShortcuts("[1]")).toEqual(DEFAULT_SHORTCUTS);
+  });
+
+  it("gives the Terminal page a shell's defaults for a list nobody edited, and an edited list as it is", () => {
+    expect(decodeShortcuts(null, SHELL_SHORTCUTS)).toEqual(SHELL_SHORTCUTS);
+    expect(decodeShortcuts("{", SHELL_SHORTCUTS)).toEqual(SHELL_SHORTCUTS);
+    expect(SHELL_SHORTCUTS.some((s) => s.startsWith("/"))).toBe(false); // no Claude Code command in a shell
+    expect(decodeShortcuts('["/compact","make"]', SHELL_SHORTCUTS)).toEqual(["/compact", "make"]);
+    expect(decodeShortcuts("[]", SHELL_SHORTCUTS)).toEqual([]);
+    // a copy: the editor never changes the defaults themselves
+    expect(decodeShortcuts(null, SHELL_SHORTCUTS)).not.toBe(SHELL_SHORTCUTS);
   });
 
   it("moves a command up or down within the list", () => {

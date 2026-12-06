@@ -1,19 +1,25 @@
 // The terminal's saved commands (iOS ShortcutsPanel / TerminalPrefs.shortcuts), kept in this browser: over the key bar
-// a click types one into the terminal, its ↵ runs it (with return); the editor adds, orders and removes them.
+// (or under the Terminal page's header button) a click types one into the terminal, its ↵ runs it (with return); the
+// editor adds, orders and removes them. A list nobody edited is the surface's defaults: Claude Code's commands beside an
+// Agent, a shell's on the Terminal page (lib/terminal.ts SHELL_SHORTCUTS); an edited one is the same list everywhere.
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
-import { decodeShortcuts, moveShortcut } from "../../../lib/terminal";
+import { DEFAULT_SHORTCUTS, decodeShortcuts, moveShortcut } from "../../../lib/terminal";
 import { Button, cx, Dialog, EASE, IconButton } from "../../../ui/atoms";
 import { Icon } from "../../../ui/icons";
 import { t } from "../../../i18n";
 
 const KEY = "persona.terminal.shortcuts";
 const listeners = new Set<() => void>();
-let cached: { raw: string | null; list: string[] } | null = null;
+// one decoded list per set of defaults (two surfaces may show the list at once, each with its own)
+const cached = new Map<readonly string[], { raw: string | null; list: string[] }>();
 
-function read(): string[] {
+function read(defaults: readonly string[]): string[] {
   const raw = localStorage.getItem(KEY);
-  if (!cached || cached.raw !== raw) cached = { raw, list: decodeShortcuts(raw) };
-  return cached.list;
+  const have = cached.get(defaults);
+  if (have && have.raw === raw) return have.list;
+  const list = decodeShortcuts(raw, defaults);
+  cached.set(defaults, { raw, list });
+  return list;
 }
 
 function save(list: string[]) {
@@ -21,17 +27,35 @@ function save(list: string[]) {
   listeners.forEach((l) => l());
 }
 
-function useShortcuts(): string[] {
-  return useSyncExternalStore((l) => {
-    listeners.add(l);
-    return () => {
-      listeners.delete(l);
-    };
-  }, read);
+const subscribe = (l: () => void) => {
+  listeners.add(l);
+  return () => {
+    listeners.delete(l);
+  };
+};
+
+function useShortcuts(defaults: readonly string[]): string[] {
+  return useSyncExternalStore(subscribe, () => read(defaults));
 }
 
-export function ShortcutsPopover({ onPick, onEdit, onClose }: { onPick: (text: string, run: boolean) => void; onEdit: () => void; onClose: () => void }) {
-  const list = useShortcuts();
+/** Where the popover opens: over the key bar (upward), or under a header's button (downward, at its right edge). */
+export type ShortcutsPlacement = "keybar" | "header";
+
+export function ShortcutsPopover({
+  onPick,
+  onEdit,
+  onClose,
+  defaults = DEFAULT_SHORTCUTS,
+  placement = "keybar",
+}: {
+  onPick: (text: string, run: boolean) => void;
+  onEdit: () => void;
+  onClose: () => void;
+  /** The list shown while nobody edited it. */
+  defaults?: readonly string[];
+  placement?: ShortcutsPlacement;
+}) {
+  const list = useShortcuts(defaults);
   const ref = useRef<HTMLDivElement>(null);
   useEffect(() => {
     const down = (e: PointerEvent) => {
@@ -53,8 +77,11 @@ export function ShortcutsPopover({ onPick, onEdit, onClose }: { onPick: (text: s
       ref={ref}
       role="dialog"
       aria-label={t("session-terminal-shortcuts.title")}
-      className="absolute bottom-full left-1.5 z-20 mb-1.5 w-[min(340px,calc(100%-12px))] overflow-hidden rounded-card bg-surface shadow-overlay"
-      style={{ animation: `pop-in 160ms ${EASE} both`, transformOrigin: "bottom left" }}
+      className={cx(
+        "absolute z-20 overflow-hidden rounded-card bg-surface shadow-overlay",
+        placement === "header" ? "top-full right-0 mt-1.5 w-[min(340px,calc(100vw-24px))]" : "bottom-full left-1.5 mb-1.5 w-[min(340px,calc(100%-12px))]",
+      )}
+      style={{ animation: `pop-in 160ms ${EASE} both`, transformOrigin: placement === "header" ? "top right" : "bottom left" }}
       onMouseDown={(e) => e.preventDefault()} // the terminal keeps the focus
     >
       <div className="flex items-center gap-2 px-3 pt-2.5 pb-1.5">
@@ -67,11 +94,12 @@ export function ShortcutsPopover({ onPick, onEdit, onClose }: { onPick: (text: s
       <div className="max-h-[230px] overflow-y-auto pb-1">
         {list.map((s, i) => (
           <div key={`${i}:${s}`} className="group flex items-center gap-1 px-1.5">
+            {/* a finger's 44 px on a touch screen, as the menus' rows */}
             <button
               type="button"
               title={t("session-terminal-shortcuts.type", { command: s })}
               onClick={() => onPick(s, false)}
-              className="h-8 min-w-0 flex-1 truncate rounded-[8px] px-1.5 text-left font-mono text-[12.5px] text-ink hover:bg-hover"
+              className="h-8 min-w-0 flex-1 truncate rounded-[8px] px-1.5 text-left font-mono text-[12.5px] text-ink hover:bg-hover pointer-coarse:min-h-11"
             >
               {s}
             </button>
@@ -83,9 +111,10 @@ export function ShortcutsPopover({ onPick, onEdit, onClose }: { onPick: (text: s
   );
 }
 
-/** "Edit shortcuts": add, move up / down, remove (iOS Terminal settings › Shortcuts). */
-export function ShortcutsEditor({ open, onClose }: { open: boolean; onClose: () => void }) {
-  const list = useShortcuts();
+/** "Edit shortcuts": add, move up / down, remove (iOS Terminal settings › Shortcuts). It starts from what the popover
+ *  showed: the surface's defaults while nobody edited the list. */
+export function ShortcutsEditor({ open, onClose, defaults = DEFAULT_SHORTCUTS }: { open: boolean; onClose: () => void; defaults?: readonly string[] }) {
+  const list = useShortcuts(defaults);
   const [draft, setDraft] = useState("");
   const add = () => {
     const s = draft.trim();
