@@ -234,6 +234,8 @@ struct ChatView: View {
     /// ⋯ › Preview's list of the session's dev servers, and the one picked there, opened once the list is gone (#150).
     @State private var previewing = false
     @State private var previewPicked: PreviewOption?
+    /// ⋯ › Share: native Agent conversation sharing sheet (#24394).
+    @State private var sharingAgentSession = false
     /// Where a Model Not Connected card's Fix It goes (`ReadinessSheets`).
     @State private var readinessRoute: ReadinessRoute?
     /// A Persona conversation's own model picker, shared by its composer (Main chat) and model-route remedy (#10365).
@@ -265,6 +267,8 @@ struct ChatView: View {
     #endif
     /// Offered once this chat's pending card was answered and another conversation needs you (#4348); nil until then.
     @State private var offeredNext: SessionKey?
+    /// Explicit `#1808` session review menu availability and submission state (kept as one reference for stack budget).
+    @State private var sessionReview = SessionReviewMenuModel()
 
     /// `sidePage`: the page is a side session's or subagent's own (`SideSessionPage`, `SubagentDetailPage`), which shows
     /// that session directly without redirecting to its parent. `initialSubagent`: an embedded `parent@agent` subagent to
@@ -432,6 +436,7 @@ struct ChatView: View {
         // sheets this page presents (a tool's detail) are inside it too.
         base
             .background { DismissReader(holder: dismissChat) }
+            .background { SessionReviewMenuObserver(style: style, session: session, reviewModel: sessionReview) }
             .environment(\.rowMemoScope, RowMemo.scope(shownKey))
             // A tap on a word of a message looks it up while a text_lookup extension answers (#10977).
             .textLookupSurface(style == .assistant ? "chat" : "agent")
@@ -840,6 +845,12 @@ struct ChatView: View {
             if let cwd = session?.cwd { PreviewChooser(key: key, cwd: cwd) { o in previewPicked = o; previewing = false } }
         }
         #endif
+        .sheet(isPresented: $sharingAgentSession) {
+            if let s = session, !s.assistant {
+                AgentSharingSheet(session: s)
+                    .presentationDetents([.large])
+            }
+        }
         .stackSegment()
     }
 
@@ -4603,6 +4614,9 @@ struct ChatView: View {
             AnyView(AgentActionMenuReader(session: session, currentPane: pane, hosted: host != nil, showsSpace: openSpace != nil,
                                           showsLinkedTodo: host?.showsLinkedTodo ?? true,
                                           sides: sides, handlers: agentMenuHandlers)).stackSegment()
+            if !session.assistant, model.features(session.group).contains(CrossModelReviewWire.sessionReviewFeature) {
+                AnyView(SessionReviewMenu(session: session, interactions: model.interactions(for: key), reviewModel: sessionReview)).stackSegment()
+            }
         } else if session?.canAttach == true {
             Button { Task { await model.attach(key) } } label: { Label("Attach Live", systemImage: Theme.Icon.link).lineLimit(1) }
         }
@@ -4658,9 +4672,16 @@ struct ChatView: View {
                     Button { open(nil) } label: { Label("Review Changes", systemImage: Theme.Icon.reviewChanges).lineLimit(1) }
                 }
                 #endif
+                if let session, !session.assistant, model.features(session.group).contains(CrossModelReviewWire.sessionReviewFeature) {
+                    SessionReviewMenu(session: session, interactions: model.interactions(for: key), reviewModel: sessionReview)
+                }
                 if canPreview {
                     Button { previewing = true } label: { Label("Preview", systemImage: Theme.Icon.servedPage).lineLimit(1) }
                         .accessibilityIdentifier("chat-preview")
+                }
+                if !model.isDemo, let s = session, !s.assistant {
+                    Button { sharingAgentSession = true } label: { Label("Share", systemImage: Theme.Icon.share).lineLimit(1) }
+                        .accessibilityIdentifier("agent-share")
                 }
                 // The header's status line shows only running subagents: finished, folded and cross-machine ones live in
                 // Session Overview's Subagents section (a hosted sheet still keeps its own strip).
@@ -4741,6 +4762,8 @@ struct ChatView: View {
                 sideUI.showList = true
             case .space:
                 if let space = session?.spaceKey { openSpace?(space) }
+            case .share:
+                if session?.assistant != true { sharingAgentSession = true }
             }
         }
         handlers.rename = { renaming = $0 }
@@ -5751,6 +5774,13 @@ struct ChatView: View {
             }
             if UserDefaults.standard.bool(forKey: "openPreviewServers") { // `-openPreviewServers YES`: ⋯ › Preview's list (#150, screenshots)
                 Task { try? await Task.sleep(for: .seconds(2)); if canPreview { previewing = true } }
+            }
+            if UserDefaults.standard.bool(forKey: "openAgentSharing"), style == .dev { // `-openAgentSharing YES`: ⋯ › Share (#24394, screenshots)
+                Task {
+                    for _ in 0..<40 where session == nil { try? await Task.sleep(for: .milliseconds(250)) }
+                    try? await Task.sleep(for: .seconds(1))
+                    if session?.assistant != true { sharingAgentSession = true }
+                }
             }
             if let u = UserDefaults.standard.string(forKey: "openLinkURL").flatMap(URL.init(string:)) { // `-openLinkURL <url>`
                 Task { try? await Task.sleep(for: .seconds(3)); actions.openLink(u) } // as a tap would: localhost is the machine's

@@ -111,6 +111,33 @@ func (t *ShareTx) ShareHeaders(issuer, subject string) ([]ShareRow, error) {
 	}
 	return out, rows.Err()
 }
+
+// AdminShareHeaders returns bounded tokenless share headers for one authority in a
+// single query, never loading token hashes or full publication bodies.
+func (d *DB) AdminShareHeaders(ctx context.Context, issuer string) ([]ShareRow, error) {
+	if issuer == "" {
+		return []ShareRow{}, nil
+	}
+	rows, err := d.pool.Query(ctx,
+		`SELECT id,issuer,subject::text,machine,session_id,expires_at,live,active,header
+		 FROM agent_shares
+		 WHERE issuer=$1
+		 ORDER BY expires_at DESC, id
+		 LIMIT 2000`, issuer)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []ShareRow
+	for rows.Next() {
+		var r ShareRow
+		if err := rows.Scan(&r.ID, &r.Issuer, &r.Subject, &r.Machine, &r.Session, &r.Expires, &r.Live, &r.Active, &r.Header); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
 func (t *ShareTx) Creation(actor, id string) (digest, share string, err error) {
 	err = t.tx.QueryRow(t.ctx, `SELECT digest,share_id FROM agent_share_creations WHERE actor=$1 AND request_id::text=$2`, actor, id).Scan(&digest, &share)
 	return
@@ -165,7 +192,10 @@ func (d *DB) AttributeSession(ctx context.Context, o SessionShareOwnership, admi
 			return err
 		}
 		o.Revision = 1
-		_, err := tx.Exec(ctx, `INSERT INTO session_share_ownership(machine_id,session_id,issuer,owner_subject,incarnation,assignment_generation,audit_id) VALUES($1,$2,$3,$4,$5,$6,$7)`, o.Machine, o.SessionID, o.Issuer, o.Subject, o.Incarnation, o.Generation, o.AuditID)
+		if _, err := tx.Exec(ctx, `INSERT INTO session_share_ownership(machine_id,session_id,issuer,owner_subject,incarnation,assignment_generation,audit_id) VALUES($1,$2,$3,$4,$5,$6,$7)`, o.Machine, o.SessionID, o.Issuer, o.Subject, o.Incarnation, o.Generation, o.AuditID); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `DELETE FROM session_share_claim_candidates WHERE machine_id=$1 AND session_id=$2`, o.Machine, o.SessionID)
 		return err
 	})
 	return o, err
