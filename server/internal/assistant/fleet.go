@@ -56,8 +56,9 @@ type fleetBook struct {
 	seenLoaded       bool                               // seen holds the table's times (loadSeen succeeded once)
 	engagement       map[[2]string]db.SessionEngagement // (machine, session) -> user opens & messages (#18806)
 	engagementLoaded bool                               // engagement holds the table's rows (loadEngagement succeeded once)
-	stateSince       map[[2]string]stateMark            // (machine, session) -> its state and when it entered it
+	stateSince       map[[2]string]stateMark            // (machine, session) -> the publisher's state and when it entered it
 	stateListed      map[string]bool                    // scratch ids for pruning stateSince, cleared and reused under mu
+	stateMarkLogged  map[string]time.Time               // last large state-mark change logged per machine
 	upstream         map[[2]string]upstreamStreak       // (machine, session) -> consecutive no-work upstream 5xx turns (fleet_upstream.go)
 	notified         map[string]time.Time               // assistant conversation -> when it last pushed with notify_user
 	// reportSent: assistant conversation -> when a scheduled run or a task notice was sent into it (noteReportTurn):
@@ -649,44 +650,75 @@ type stateMark struct {
 	at    time.Time
 }
 
-// fillStateMarks fills in StateSince: the time an agent's state last changed, kept until it changes again. A complete
-// list also drops the marks and hook flags of the machine's sessions no longer listed.
-func (s *Service) fillStateMarks(machine string, list []proto.Session, now time.Time, complete bool) {
-	s.fleet.mu.Lock()
-	defer s.fleet.mu.Unlock()
-	if s.fleet.stateSince == nil {
-		s.fleet.stateSince = map[[2]string]stateMark{}
+const stateMarkLogThreshold = 20
+
+// fillStateMarks fills in StateSince from a machine's published marks. Only the publisher of a complete list may
+// change the marks or forget sessions that are no longer listed.
+func (s *Service) fillStateMarks(machine string, list []proto.Session, now time.Time, publishing bool) {
+	f := &s.fleet
+	f.mu.Lock()
+	if !publishing {
+		for i := range list {
+			// Reuse the published time even if this read computed a different state. The next publish decides
+			// whether the state changed. A row without a mark gets a time for this read only.
+			at := now
+			if mk, ok := f.stateSince[[2]string{machine, list[i].SessionID}]; ok {
+				at = mk.at
+			}
+			list[i].StateSince = at
+		}
+		f.mu.Unlock()
+		return
 	}
+	if f.stateSince == nil {
+		f.stateSince = map[[2]string]stateMark{}
+	}
+	var moved, created, deleted int
 	for i := range list {
 		k := [2]string{machine, list[i].SessionID}
-		mk, ok := s.fleet.stateSince[k]
+		mk, ok := f.stateSince[k]
 		if !ok || mk.state != list[i].State {
+			if ok {
+				moved++
+			} else {
+				created++
+			}
 			mk = stateMark{state: list[i].State, at: now}
-			s.fleet.stateSince[k] = mk
+			f.stateSince[k] = mk
 		}
 		list[i].StateSince = mk.at
 	}
-	if !complete {
-		return
-	}
-	// The list is the node's whole list, kept across a disconnect (devices.Machine.setSessions): a session no longer
-	// in it has ended. Forget its mark and its hook flag. A hook flag for a session never listed yet (its hook came
-	// before the node's next list) has no mark and stays.
-	listed := s.fleet.stateListed
+	// Only the publisher's whole list establishes absence. Forget a missing session's mark and hook flag together
+	// so a transient internal read cannot make a screen card stop waiting for its hooks. A hook that arrived before
+	// the session's first list has no mark and stays.
+	listed := f.stateListed
 	if listed == nil {
 		listed = make(map[string]bool, len(list))
-		s.fleet.stateListed = listed
+		f.stateListed = listed
 	} else {
 		clear(listed)
 	}
 	for _, sess := range list {
 		listed[sess.SessionID] = true
 	}
-	for k := range s.fleet.stateSince {
+	for k := range f.stateSince {
 		if k[0] == machine && !listed[k[1]] {
-			delete(s.fleet.stateSince, k)
-			delete(s.fleet.hooked, k)
+			delete(f.stateSince, k)
+			delete(f.hooked, k)
+			deleted++
 		}
+	}
+	last, logged := f.stateMarkLogged[machine]
+	logBatch := moved+created+deleted >= stateMarkLogThreshold && (!logged || now.Sub(last) >= time.Minute) && s.logf != nil
+	if logBatch {
+		if f.stateMarkLogged == nil {
+			f.stateMarkLogged = map[string]time.Time{}
+		}
+		f.stateMarkLogged[machine] = now
+	}
+	f.mu.Unlock()
+	if logBatch {
+		s.logf("fleet state marks: machine=%s rows=%d moved=%d created=%d deleted=%d", machine, len(list), moved, created, deleted)
 	}
 }
 

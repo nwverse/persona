@@ -502,6 +502,10 @@ func (s *Service) ownQuestionOut(machine, id string) bool {
 // waitKey names the wait session is in: the cards it waits on (their ids), else when it entered the state it is in.
 // A card answered and a new one raised is another wait.
 func (s *Service) waitKey(machine, session string, c proto.Session) string {
+	local := s.fleetOn() && machine != DeviceAll // as localFleetDeviceCall handles session.get
+	if local && c.MachineID != "" {
+		machine = c.MachineID // the returned row uses the canonical machine id
+	}
 	s.fleet.mu.Lock()
 	var ids []string
 	for id, p := range s.fleet.interactions {
@@ -514,6 +518,11 @@ func (s *Service) waitKey(machine, session string, c proto.Session) string {
 	if len(ids) > 0 {
 		slices.Sort(ids)
 		return session + "|" + strings.Join(ids, ",")
+	}
+	// A local read can see a new wait before it is published. Its provisional time (or a mark for a different
+	// state) would name a second wait once publication gives this one its time. A hub read already has a wire time.
+	if local && (!marked || mk.state != c.State) {
+		return ""
 	}
 	at := c.StateSince
 	if marked && !mk.at.IsZero() {

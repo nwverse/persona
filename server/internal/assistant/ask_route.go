@@ -967,7 +967,8 @@ func (s *Service) askTick(now time.Time) {
 	}
 }
 
-// needsYouLocked: the conversation holding the card needs the user itself, so it cannot handle an owner-only card.
+// needsYouLocked: the published state says the conversation holding the card needs the user itself, so it cannot
+// handle an owner-only card.
 // s.fleet.mu is held.
 func (r *askRoute) needsYouLocked(s *Service) bool {
 	to := r.at()

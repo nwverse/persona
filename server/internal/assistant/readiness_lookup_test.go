@@ -22,6 +22,7 @@ func TestReadinessMainLocalParityAndStateContinuity(t *testing.T) {
 	}
 	ft.d.setSessions("mac", rows)
 	ft.s.fleet.rep.sessions = map[string]SessionView{"main": {Title: "Persona", Origin: "app"}}
+	ft.s.publishListAtArchiveMark("mac") // seed the times shared by the full and single-row reads
 	ctx := context.Background()
 	full, err := ft.s.sessions(ctx, "mac")
 	if err != nil {

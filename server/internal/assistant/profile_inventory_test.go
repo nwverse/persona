@@ -34,7 +34,8 @@ func TestAssistantViewSelectsBeforeDecorating(t *testing.T) {
 	}
 	key := [2]string{"box", "coding"}
 	s.fleet.hooked = map[[2]string]bool{key: true}
-	// Populate all marks first, as a regular inventory publication would.
+	// Publish first so both kinds of reads use the same authoritative times.
+	s.publishListAtArchiveMark("box")
 	full, err := s.sessions(context.Background(), "box")
 	if err != nil {
 		t.Fatal(err)
@@ -153,8 +154,15 @@ func TestPartialStateMarksKeepOtherSessions(t *testing.T) {
 	if !s.fleet.stateSince[key].at.Equal(start) || !s.fleet.hooked[key] || !rows[0].StateSince.Equal(start.Add(time.Minute)) {
 		t.Fatal("partial decoration lost state continuity")
 	}
+	// The read time belongs to that result only. The first publish of main starts its mark.
+	if _, ok := s.fleet.stateSince[[2]string{"box", "main"}]; ok {
+		t.Fatal("partial decoration created a mark")
+	}
 	s.markStates("box", rows, start.Add(2*time.Minute))
+	if !rows[0].StateSince.Equal(start.Add(2 * time.Minute)) {
+		t.Fatalf("first publish reused the read's time: %v", rows[0].StateSince)
+	}
 	if _, ok := s.fleet.stateSince[key]; ok || s.fleet.hooked[key] {
-		t.Fatal("complete inventories must still forget removed sessions")
+		t.Fatal("a complete publish must still forget removed sessions")
 	}
 }

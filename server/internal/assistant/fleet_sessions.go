@@ -372,10 +372,10 @@ func (s *Service) publishListAtArchiveMark(machine string, fixed ...uint64) []pr
 	var list []proto.Session
 	var archived archivedPart
 	if apart {
-		list, archived = s.decoratedApart(machine, mark)
+		list, archived = s.decoratedApart(machine, mark, markPublishedStates)
 	} else {
 		var err error
-		list, _, err = s.archivedInventoryAtMark(context.Background(), machine, mark)
+		list, _, err = s.archivedInventoryAtMark(context.Background(), machine, mark, markPublishedStates)
 		if err != nil {
 			s.logf("load agent archives: %v", err)
 		}
@@ -481,8 +481,8 @@ func (s *Service) toldList(machine string, list []proto.Session, orders *spaceor
 
 // decoratedApart is decorated told apart at mark (archiveApplied.apart): the rows the apps see, folded as the whole
 // list folds them, and the archived rows.
-func (s *Service) decoratedApart(machine string, mark uint64) ([]proto.Session, archivedPart) {
-	a, _, err := s.applyArchives(context.Background(), machine, s.decoratedUnarchived(machine), mark, true)
+func (s *Service) decoratedApart(machine string, mark uint64, opts ...inventoryOption) ([]proto.Session, archivedPart) {
+	a, _, err := s.applyArchives(context.Background(), machine, s.decoratedUnarchived(machine, opts...), mark, true)
 	if err != nil {
 		s.logf("load agent archives: %v", err)
 	}
@@ -564,10 +564,9 @@ type sentList struct {
 	sum [sha256.Size]byte
 }
 
-// decorated returns a machine's sessions as the apps get them: the unified states, the pending interaction counts,
-// what the assistant says of its conversations, the work and todos.
-func (s *Service) decoratedUnarchived(machine string) []proto.Session {
-	return s.decorateInventory(machine, s.nodeSessions(machine), true) // a copy already: the devices' list stays as it is
+// decoratedUnarchived decorates a machine's whole list before applying its archive.
+func (s *Service) decoratedUnarchived(machine string, opts ...inventoryOption) []proto.Session {
+	return s.decorateInventory(machine, s.nodeSessions(machine), true, opts...) // nodeSessions already copies the devices' list
 }
 
 // addHeldRows keeps held messages reachable when their Agent is absent from a complete node list. It only changes
@@ -616,9 +615,12 @@ func (s *Service) addHeldRows(machine string, list []proto.Session, held map[str
 	return list
 }
 
-// decorateInventory owns list. A subset gets the same live fields as the full
-// inventory, but must not forget state marks belonging to rows it did not read.
-func (s *Service) decorateInventory(machine string, list []proto.Session, complete bool) []proto.Session {
+type inventoryOption uint8
+
+const markPublishedStates inventoryOption = 1 // used only by publishListAtArchiveMark
+
+// decorateInventory owns list. Both full and partial reads reuse the publisher's marks.
+func (s *Service) decorateInventory(machine string, list []proto.Session, complete bool, opts ...inventoryOption) []proto.Session {
 	m, _ := s.fleetMachine(machine)
 	r := &s.fleet.rep
 	r.mu.RLock()
@@ -766,7 +768,7 @@ func (s *Service) decorateInventory(machine string, list []proto.Session, comple
 		// The todos' alone, stripped before push to client (#762).
 		list[i].SpawnFrom, list[i].Chat, list[i].Topic, list[i].Dispatched = "", "", "", nil
 	}
-	s.fillStateMarks(machine, list, time.Now(), complete)
+	s.fillStateMarks(machine, list, time.Now(), complete && slices.Contains(opts, markPublishedStates))
 	if !complete {
 		s.foldSubset(machine, list) // a complete list is folded once its archive is applied (archivedInventory)
 	}
