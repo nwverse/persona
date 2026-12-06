@@ -36,8 +36,16 @@ type stdioNode struct {
 	down atomic.Bool
 	// busyOnceInstalled: busy while remote_bin is the hub's build (work started during the transfer).
 	busyOnceInstalled atomic.Bool
+	looks             atomic.Int64 // sessions.list calls: the hub asking whether it is busy
 	mu                sync.Mutex
 	dial              int
+}
+
+// lookedAgain waits until the hub has asked the node n more times whether it is busy.
+func (n *stdioNode) lookedAgain(t *testing.T, more int64) {
+	t.Helper()
+	want := n.looks.Load() + more
+	eventually(t, 10*time.Second, "the hub looking again", func() bool { return n.looks.Load() >= want })
 }
 
 func (n *stdioNode) dials() int {
@@ -72,6 +80,7 @@ func (n *stdioNode) dialNode(context.Context) (net.Conn, error) {
 		case "node.info":
 			return info, nil
 		case "sessions.list":
+			n.looks.Add(1)
 			busy := n.busy.Load() || n.busyOnceInstalled.Load() && n.version() == "hub-build"
 			return map[string]any{"sessions": []proto.Session{}, "update_busy": busy}, nil
 		}
@@ -173,7 +182,7 @@ func (r *sshRig) installed(t *testing.T) string {
 func TestAutomaticSSHUpdateWaitsUntilTheNodeIsIdle(t *testing.T) {
 	r := newSSHRig(t, true, true)
 	waitMachine(t, r.m, 5*time.Second, func(s proto.Machine) bool { return s.Deploying && s.DeployPhase == "waiting_idle" })
-	time.Sleep(300 * time.Millisecond) // several looks at a busy node
+	r.n.lookedAgain(t, 5) // several looks at a busy node
 	if n := r.installs(); n != 0 {
 		t.Fatalf("installed on a busy node: %d deploy scripts ran", n)
 	}
@@ -207,7 +216,7 @@ func TestAutomaticSSHUpdateLooksAgainBeforeRestarting(t *testing.T) {
 	}
 	eventually(t, 10*time.Second, "installed", func() bool { return r.installed(t) == "hub-build" })
 	waitMachine(t, r.m, 5*time.Second, func(s proto.Machine) bool { return s.Deploying && s.DeployPhase == "waiting_idle" })
-	time.Sleep(300 * time.Millisecond)
+	r.n.lookedAgain(t, 5)
 	if got := r.n.dials(); got != dials {
 		t.Fatalf("the busy node was restarted: %d connections, want %d", got, dials)
 	}
