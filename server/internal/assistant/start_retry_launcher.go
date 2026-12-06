@@ -61,12 +61,20 @@ func launcherSpecificFailure(err error) bool {
 		return true
 	}
 	kind := models.CodedLauncherErrorKind(err)
+	codedKind := kind != ""
 	if kind == "" {
 		kind = models.ClassifyLauncherError(err.Error())
 	}
 	switch kind {
 	case models.ErrKindAuth, models.ErrKindModelRoute, models.ErrKindUsageLimit:
 		return true
+	case models.ErrKindTimeout:
+		// A node-coded timeout for one launcher's registration (agy_start_timeout, #24107) means that launcher or
+		// its runtime failed on this computer and another launcher may work; the code names the class. A timeout
+		// guessed from generic wait words stays on the transient/unknown retry paths and does not suggest a switch.
+		if codedKind {
+			return true
+		}
 	}
 	return false
 }
@@ -99,6 +107,11 @@ func (s *Service) managedLauncher(ctx context.Context, name string) bool {
 // there (launcherAlternatives), suggested only for a failure of its launcher (launcherSpecificFailure); t carries the
 // failure's code and args.
 func (s *Service) retryLaunchers(ctx context.Context, m Device, t PlanTask, err error) []string {
+	if t.Readonly && t.ErrorCode == "readonly_unsupported" && t.ErrorArgs["launchers"] != "" {
+		// Only the node can inspect the permission flags on local shell launchers.
+		names := strings.Split(t.ErrorArgs["launchers"], ",")
+		return names[:min(len(names), retryWithMax)]
+	}
 	if !launcherSpecificFailure(err) {
 		return nil
 	}

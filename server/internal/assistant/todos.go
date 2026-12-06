@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/lifecycle"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/todo/duegroups"
+	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/assistant/todo/topology"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -996,7 +997,7 @@ func formatTodoWithSupervision(t Todo, supervision *Supervision) Todo {
 				}
 			}
 		}
-		out.DoneBy = db.DoneByReview
+		out.DoneBy, out.StartError = db.DoneByReview, "" // a cancelled failed start reads as #5322 leaves one (#24264)
 	}
 	if out.Spaces == nil {
 		out.Spaces = []TodoSpace{}
@@ -1096,18 +1097,17 @@ func (s *Service) todoView(ctx context.Context, id string) (json.RawMessage, err
 }
 
 // taskOf is the task (a todo opened from an assistant conversation, still open) the agent mid/sid works for.
-// Cancelled reports whether the task is cancelled (by review, cancellation marker, or interaction).
+// Cancelled reports whether the task is cancelled (by review, cancellation marker, or interaction). A legacy cancellation
+// is the compatible review marker plus its supervision verdict (#5732), or a failed start its supervisor cancelled after
+// it failed, from before #5322 closed one at the review (projection.CancelledFailedStart, #24264).
 func (t Todo) Cancelled() bool {
-	if t.CancelledAt != nil {
-		return true
+	v := t.Supervision
+	if t.CancelledAt != nil || t.DoneBy == db.DoneByCancelled || v == nil || v.state(t) != reviewCancelled {
+		return t.CancelledAt != nil || t.DoneBy == db.DoneByCancelled
 	}
-	if t.DoneBy == db.DoneByCancelled {
-		return true
-	}
-	if t.DoneBy == db.DoneByReview && t.Supervision != nil && t.Supervision.state(t) == reviewCancelled {
-		return true // legacy cancellation: the compatible review marker plus its supervision verdict (#5732)
-	}
-	return false
+	last := v.Reviews[max(len(v.Reviews), 1)-1:] // the ledger's last review; none when it has none
+	return t.DoneBy == db.DoneByReview || len(last) == 1 &&
+		projection.CancelledFailedStart(t.StartError, t.DoneBy, t.DoneAt, last[0].Verdict, last[0].At)
 }
 
 // failedStart: its agent did not start, and it still waits on the owner. Such a to-do is stored done with its
@@ -2105,6 +2105,7 @@ func (s *Service) setTodoRowLocked(id string, row db.TodoRow, guard func(*Todo) 
 	t.Title = row.Title
 	t.Notes = row.Notes
 	becameDone := t.DoneAt == nil && row.DoneAt != nil
+	becameTerminal := becameDone || (t.DoneAt != nil && t.StartError != "" && !t.Cancelled() && row.DoneAt != nil && (row.StartError == "" || row.DoneBy == db.DoneByCancelled))
 	if becameDone {
 		// A stopped Agent can keep the same binding when its task is closed and later reopened.
 		now := time.Now()
@@ -2147,12 +2148,15 @@ func (s *Service) setTodoRowLocked(id string, row db.TodoRow, guard func(*Todo) 
 	}
 	out := formatOwnedTodo(copyTodoLocked(t))
 	closing := larkhost.ThreadClosing(becameDone, t.StartError, t.DoneReason)
-	if !reopened && !becameDone && closing == nil {
+	if !reopened && !becameDone && !becameTerminal && closing == nil {
 		return out, doneKeys, nil, true
 	}
 	return out, doneKeys, func() {
 		if becameDone {
 			s.markAgentSendReplyTodoDone(id, time.Now())
+		}
+		if becameTerminal {
+			s.notifyInboxTaskTerminal(todoTerminalEvent(out))
 		}
 		if reopened {
 			s.dropSourcePlan(id) // what was planned to be told may not be what it comes to now (todo_source.go)
@@ -2613,15 +2617,18 @@ func (s *Service) failTodoIf(ctx context.Context, id, reason string, keep func(T
 	}
 	s.todos.mu.Lock()
 	t := s.todos.todos[id]
-	var before Todo
+	var before, after Todo
 	var failKeys [][2]string
 	var closing *larkhost.ThreadEvent
+	becameFailed := false
 	if t != nil {
 		before = copyTodoLocked(t)
+		becameFailed = t.DoneAt == nil && row.StartError != ""
 		closing = larkhost.ThreadClosing(t.DoneAt == nil, reason, "")
 		s.todos.indexTodoLocked(t, false)
 		t.DoneAt, t.StartError, t.UpdatedAt = row.DoneAt, row.StartError, row.UpdatedAt
 		s.todos.indexTodoLocked(t, true)
+		after = formatOwnedTodo(copyTodoLocked(t))
 		for _, a := range t.Agents {
 			key := [2]string{a.MachineID, a.SessionID}
 			if s.todos.activeBySession[key] == id {
@@ -2634,6 +2641,9 @@ func (s *Service) failTodoIf(ctx context.Context, id, reason string, keep func(T
 	s.todos.writing.Unlock()
 	if t == nil {
 		return false, db.ErrTodoNotFound
+	}
+	if becameFailed && after.ItemType != db.ItemTypePersonal && !after.isConcern() && !isAskTodo(id) {
+		s.notifyInboxTaskTerminal(todoTerminalEvent(after))
 	}
 	if closing != nil {
 		s.chat().ThreadPost(id, *closing)

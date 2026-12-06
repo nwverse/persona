@@ -25,6 +25,7 @@ func LarkRef(feed string, account int, thing connector.InboxThing) assistantwire
 		ref.Channel = assistantwire.ExternalChannelID(strconv.Itoa(account))
 	}
 	if rest, ok := strings.CutPrefix(thing.Thread, "larkcli:chat:"); ok {
+		rest, _, _ = strings.Cut(rest, ":release:")
 		chat, topic, _ = strings.Cut(rest, ":thread:")
 	}
 	if u, err := url.Parse(thing.OpenURL); err == nil && u.Scheme == "https" && u.User == nil &&
@@ -49,6 +50,18 @@ func LarkRef(feed string, account int, thing connector.InboxThing) assistantwire
 	}
 	ref.Container, ref.Item = ExternalNode("chat", chat), ExternalNode("thread", topic)
 	return ref
+}
+
+// LarkReplayMessage identifies the source message for a thread in the requested chat.
+func LarkReplayMessage(base, thread, last string) string {
+	if strings.HasPrefix(thread, base+":release:") {
+		message, _, _ := strings.Cut(last, ":release:")
+		return message
+	}
+	if thread == base || strings.HasPrefix(thread, base+":thread:") || strings.HasPrefix(thread, base+":handoff:") {
+		return last
+	}
+	return ""
 }
 
 func GitHubRef(thing connector.InboxThing) assistantwire.ExternalRef {
@@ -95,21 +108,62 @@ func GitHubRef(thing connector.InboxThing) assistantwire.ExternalRef {
 	return ref
 }
 
-// GitLabRef uses a connector's source object URL, which can describe a project in nested groups.
+// GitLabRef uses a connector's source object URL, which can describe a project in nested groups
+// or point to a GitLab MR review subpage (/diffs, /commits, /pipelines, /notes, etc.).
 func GitLabRef(thing connector.InboxThing) assistantwire.ExternalRef {
 	for _, raw := range [...]string{ThingTag(thing.Tags, connector.TagExternalObject), thing.URL, thing.OpenURL} {
-		u, err := url.Parse(raw)
-		if err != nil {
-			continue
-		}
-		u.RawQuery, u.Fragment, u.RawFragment, u.ForceQuery = "", "", "", false
-		identity, link, err := repositorywire.ParseTaskLink(u.String())
-		if err == nil && identity.Provider == "gitlab" {
+		identity, link, ok := parseGitLabTaskLink(raw)
+		if ok {
 			return assistantwire.ExternalRef{Provider: "gitlab", Channel: assistantwire.ExternalChannelID(identity.InstanceURL),
 				Container: ExternalNode("repository", identity.Path), Item: ExternalNode(link.Kind, link.Number)}
 		}
 	}
 	return assistantwire.ExternalRef{}
+}
+
+func parseGitLabTaskLink(raw string) (repositorywire.Identity, repositorywire.TaskLink, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return repositorywire.Identity{}, repositorywire.TaskLink{}, false
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || u.Host == "" {
+		return repositorywire.Identity{}, repositorywire.TaskLink{}, false
+	}
+	u.RawQuery, u.Fragment, u.RawFragment, u.ForceQuery = "", "", "", false
+	if strings.EqualFold(u.Hostname(), "www.gitlab.com") && u.Port() == "" {
+		u.Host = "gitlab.com"
+	}
+	u.Path = strings.TrimRight(u.Path, "/")
+	if u.RawPath != "" {
+		u.RawPath = strings.TrimRight(u.RawPath, "/")
+	}
+	if identity, link, err := repositorywire.ParseTaskLink(u.String()); err == nil && identity.Provider == "gitlab" {
+		return identity, link, true
+	}
+	if u.RawPath != "" {
+		return repositorywire.Identity{}, repositorywire.TaskLink{}, false
+	}
+	parts := strings.Split(strings.TrimPrefix(u.Path, "/"), "/")
+	for i := len(parts) - 1; i >= 3; i-- {
+		if !strings.EqualFold(parts[i-1], "merge_requests") {
+			continue
+		}
+		if _, err := strconv.ParseUint(parts[i], 10, 64); err != nil {
+			continue
+		}
+		if i+1 < len(parts) {
+			switch strings.ToLower(parts[i+1]) {
+			case "diffs", "diff", "commits", "pipelines", "checks", "changes", "files", "overview", "activity", "notes":
+				u.Path = "/" + strings.Join(parts[:i+1], "/")
+				if identity, link, err := repositorywire.ParseTaskLink(u.String()); err == nil && identity.Provider == "gitlab" {
+					return identity, link, true
+				}
+			}
+		}
+		break
+	}
+	return repositorywire.Identity{}, repositorywire.TaskLink{}, false
 }
 
 func ThingTag(tags []connector.Tag, key string) string {

@@ -329,6 +329,9 @@ func normalizeRuntimeRows(h *runtimeConn, list []proto.Session, preview func(id,
 		default:
 			s.Status = proto.StatusUnknown
 		}
+		if s.Archived && s.Status == proto.StatusDone {
+			s.Status = proto.StatusIdle
+		}
 		if s.Title == "" && s.Cwd != "" {
 			s.Title = filepath.Base(s.Cwd)
 		}
@@ -346,6 +349,9 @@ func normalizeRuntimeRows(h *runtimeConn, list []proto.Session, preview func(id,
 		}
 		s.LastText = preview(s.SessionID, s.LastText)
 		runtimeLastText(&s)
+		if s.Archived {
+			s.Asks, s.AsksRead = "", true
+		}
 		s.Plan = runtimePlan(s.Plan)
 		runtimeWork(&s, agy, preview)
 		out = append(out, s)
@@ -410,6 +416,12 @@ func (n *Node) runtimeAsk(ctx context.Context, h *runtimeConn, params json.RawMe
 	default:
 		return nil, fmt.Errorf("unsupported interaction kind %q", ix.Kind)
 	}
+	// ST3b (#23568 §4.4): a runtime permission card for a folded meta-call
+	// (persona_tool_call / persona_call) must present the real inner tool and
+	// arguments. The card title/risk class and the AlwaysKeys computed below all
+	// read ix, so canonicalize once here; the shared pure mapping also backs the
+	// CC hook, tool-view correlation and Codex live-tool reader.
+	canonicalizeFoldInteraction(&ix)
 	if !n.runtimes.owns(h, ix.SessionID) {
 		return nil, fmt.Errorf("session %s is not listed by this runtime", ix.SessionID)
 	}

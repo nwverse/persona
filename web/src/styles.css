@@ -110,6 +110,7 @@
 
 /* An open Assistant tray and the composer share at most half the visible viewport. */
 [data-chat-dock]:has(.assistant-action-tray) { max-height: var(--assistant-dock-open-max); }
+[data-chat-dock]:has([data-verify-drawer-preview]) { max-height: var(--assistant-dock-verify-preview-max); }
 /* a plan card's Start row, stuck to the tray's bottom edge, keeps a hairline over what scrolls under it */
 .assistant-action-tray [data-plan-actions] { box-shadow: 0 -1px 0 var(--line); }
 .task-count-meter { height: var(--task-count-meter-height); }
@@ -133,6 +134,7 @@
  * contrast tests) find by a regular expression that ends at the opening brace. */
 [data-terminal-scheme="light"], :root {
   --assistant-dock-open-max: min(calc(var(--kb-h) * 0.5), 65%);
+  --assistant-dock-verify-preview-max: min(68vh, 620px);
   --task-count-meter-height: 0.25rem;
   --page: #f7f7f9;
   --canvas: #f1f1f4;
@@ -623,9 +625,17 @@ body {
 /* Sidebar rows (#1647): a minimum height and a fixed line, not the text's own height, so a row is as tall in every
    language and script. 32px is the desktop sidebar row (macOS medium 28 + the web's larger 13px text); fingers get 44
    (touch-hit / min-h-11). */
-:root { --sidebar-row: 32px; --sidebar-row-pad: 4px; --sidebar-indent: 12px; }
+:root { --sidebar-row: 32px; --sidebar-row-pad: 4px; --sidebar-indent: 12px; --sidebar-branch-chevron: 9px; --sidebar-branch-gap: --spacing(1.5); }
 @utility sidebar-indent { padding-inline-start: var(--sidebar-indent); }
+/* Align non-branch rows inside an expanded direction body with TreeBranch's icon (pl-2 + 9px chevron + gap-1.5 = 23px). */
+@utility sidebar-branch-start { padding-inline-start: calc(--spacing(2) + var(--sidebar-branch-chevron) + var(--sidebar-branch-gap)); }
 @utility sidebar-row { min-height: var(--sidebar-row); padding-block: var(--sidebar-row-pad); line-height: 18px; }
+:root { --sidebar-inline-menu-size: --spacing(5); }
+@media (hover: none) { :root { --sidebar-inline-menu-size: --spacing(11); } }
+/* Match the direction's trailing text: its link padding plus the wrapper padding and the in-flow menu, when present. */
+.sidebar-direction:has(> [data-sidebar-trailing="plain"]) { --sidebar-direction-end: --spacing(3); }
+.sidebar-direction:has(> [data-sidebar-trailing="menu"]) { --sidebar-direction-end: calc(--spacing(2.5) + var(--sidebar-inline-menu-size)); }
+@utility sidebar-direction-end { padding-inline-end: var(--sidebar-direction-end, --spacing(2)); }
 /* The sidebar's top-level headings (#10637): Pages, Persona chats, Personal Agents and Agents each take a box this tall,
    whatever they carry beside their title, so they stand evenly apart, folded or not (iOS's SidebarHeadingBox, #10561).
    24px is the tallest control a heading carries, the Agents title row's fold-all button (`size-6`); a touch screen's 44

@@ -111,6 +111,23 @@ single action owner, and uses the existing conversation relay or task activity f
 source version bypasses the automatic legacy task routes. The worker owns its Postgres journal and schedules
 digest work independently of the hub's source collections.
 
+## Browser cookie isolation
+
+When hosted pages or other untrusted web content run on a sibling subdomain under the same registrable domain as the Persona web App, any script on that sibling subdomain can set a cookie scoped to the parent registrable domain (`Domain=<registrable-domain>`). Browsers then send that parent-domain cookie to the Persona origin alongside host-only cookies, and the HTTP server cannot tell which host set a given cookie entry.
+
+Persona enforces the following boundaries against parent-domain cookie tossing:
+
+- **App auth and public sharing do not use cookies**: the web App stores its bearer token in origin-isolated `localStorage` (`web/src/lib/api.ts`) and sends `Authorization: Bearer …`; the public share viewer authenticates via URL capability tokens and `server/internal/shareproxy/shareproxy.go` strips inbound `Cookie` and rejects upstream `Set-Cookie`; isolated dev previews already use host-only `__Host-persona_preview` (`server/internal/hub/preview_origin.go`).
+- **`__Host-` prefix over HTTPS**: every cookie the hub accepts over HTTPS uses the `__Host-` prefix (`Secure`, `Path=/`, no `Domain` attribute), which browsers refuse to accept from any sibling subdomain:
+  - Hub admin session (`server/internal/hub/admin_auth.go`, `server/internal/hub/compatibility_admin.go`, `server/internal/compat/legacy.go`): `__Host-persona_admin` (`HttpOnly`, `Secure`, `SameSite=Strict`, `Path=/`, host-only; [admin.md](../operations/admin.md) ("Admin password and sessions")).
+  - Web shell selection (`server/internal/hub/web_shells.go`, `web/src/views/settings/WebShellPicker.tsx`, `web/src/sw.ts`): `__Host-persona_web_shell` (`Secure`, `SameSite=Lax`, `Path=/`, host-only; [extensions.md](../extensions/extensions.md) ("Web shells")).
+- **Duplicate cookie names fail closed**: cookie readers inspect `r.CookiesNamed(...)` instead of first-match `r.Cookie(...)`. If a request carries more than one cookie with the active relevant name (in any order, in one or multiple `Cookie` headers), it is treated as tampered: hub admin treats the request as signed out (`401` / `logged_in: false`), and web shell selection falls back to the built-in Web UI.
+- **Upgrade migration**:
+  - Hub admin over TLS checks `__Host-persona_admin` first and reads legacy TLS names (`persona_admin_tls`, then the pre-cutover TLS alias) only when `__Host-persona_admin` is absent, so already-signed-in admins are not logged out by an upgrade. This fallback is safe because admin cookie values are 256-bit server-issued secrets verified against Postgres, and once `__Host-persona_admin` is present, tossed legacy cookies are ignored. Sign-in writes only the canonical name; sign-out clears both `__Host-persona_admin` (`Path=/`) and legacy names (`Path=/api/v1/admin/`).
+  - Web shell selection carries a predictable `<extension>/<shell-id>` identifier rather than a secret. Over HTTPS (`r.TLS != nil`, `X-Forwarded-Proto: https`, or `Forwarded: proto=https`), the hub therefore accepts only `__Host-persona_web_shell` and ignores unprefixed `persona_web_shell`; otherwise a sibling subdomain could switch any built-in-UI user to another installed shell. HTTPS reverse proxies in front of the hub must forward `X-Forwarded-Proto: https` (or `Forwarded: proto=https`). Recovery URLs (`?shell=builtin`, `?safe_ui=1`) clear both `__Host-persona_web_shell` (`Path=/`) and legacy `persona_web_shell`.
+- **Plain HTTP (LAN / localhost forwarding)**: browsers cannot store `__Host-` cookies on HTTP origins. Plain HTTP continues to use `persona_admin` (`Path=/api/v1/admin/`, reading its legacy alias only when absent) and `persona_web_shell` (`Path=/` or `<prefix>/`), both enforcing the duplicate-name fail-closed rule.
+- **Outbound proxy sanitization**: `stripPreviewOutboundCredentials` (`server/internal/hub/preview_origin.go`) strips `__Host-persona_preview`, all canonical and legacy admin cookie names, and both web shell cookie names case-insensitively before forwarding requests to proxied dev servers.
+
 ## Contract packages
 
 The parts (the hub, the managers, the node on each computer, extensions) talk only through contracts, and the Go packages that define them hold only types, constants and trivial pure helpers:
@@ -1445,12 +1462,30 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   to-dos, the readiness and the round overlap, and a run's facts (`routine_contributions.go`, the briefing's). The
   root's one device-call path (`callDevice`) stays there too; the component only waits out a task execution's
   compatibility refusals (`WaitTaskExecution`). The briefing (`briefing.go`, `briefing_waits.go`, `later.go`,
-  `today.go`), the north-star readout (`north_star.go`), the availability metrics (`availability.go`) and the health
-  files (`health.go`, `health_tell.go`, `workouts.go`) stay in the root for moves of their own: each is a cluster of its
-  own (the availability metrics name nothing of the schedule, the others read it or answer its `Host`), and moving it
-  with the schedule would widen the `Host` (`schedule.map` lists them with the numbers). The root's integration tests
+  `today.go`), the north-star readout (`north_star.go`) and the health files (`health.go`, `health_tell.go`,
+  `workouts.go`) stay in the root for moves of their own: each is a cluster of its own that reads the schedule or
+  answers its `Host`, and moving it with the schedule would widen the `Host` (`schedule.map` lists them with the
+  numbers); the availability metrics, which name nothing of the schedule, moved next (below). The root's integration tests
   seed and read the schedule's state through its `hooks.go`; its tests that need no root production code are internal
   tests of the component.
+- **The availability component** is `assistant/availability` (#24055): the owner's wait for an assistant
+  conversation's reply, what its rounds are spent on, how long system messages wait in its queue, who answers the
+  cards, and what supervision costs per accepted task, two files moved with the same codemod
+  (`server/scripts/assistant_extract/availability.map` has the replay command). Its state (the conversations an input
+  was noted for, the inputs, the owner's messages still without a reply and the ids of those seen sent) is the
+  component's; the root reaches it through `s.availability()` (`availability_wire.go`, with its `Host`), which makes
+  it on first use like `s.schedule()`. What the metrics read of the rest of the root stays there behind the `Host`:
+  the acceptance book's answered task cards, the open to-dos, the conversations with system messages waiting, the
+  window's work events and the machine a conversation runs on. The rounds the manager saw stay in the root too
+  (`availBook`, `availRound`), with the four methods the component reaches them through, because
+  `supervise_background_test.go` seeds a round through the `Service` and reads its source back and #19908's lane owns
+  that file; the same reason keeps five one-line forwarders in `availability_wire.go` (`availStartedBy` and the
+  constants `roundEvent`, `roundOther`, `askByOwner`, `taskReviewedEvent`) and the answered task cards' shim
+  `acceptedAsk` / `availabilityAsks` (`supervise_withdraw_needs_user_test.go` reads the cards by those names). All of
+  them go once those files can name the component, and with them the two comments there that still give the old paths
+  (`supervise_background.go`, `supervise_review.go`). The root's integration tests of the metrics stay in the root
+  while they build a `Service`, reading the waits through its `hooks.go`; the two tests that need no root production
+  code (the availability and the supervision read over a window of work events) are the component's own.
 
 - **The ratchet**: `TestAssistantRootOnlyShrinks` (`server/internal/archguard/assistant_root_test.go`) counts the root
   package from its source, every file whatever its build constraints, against
@@ -1466,6 +1501,20 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   landed (a fold). A line count has no allowance rows. A
   count that falls passes with a notice: `python3 scripts/ci/lower_baselines.py --only assistant-root` lowers the
   baseline ("Count ratchets" in `docs/operations/testing.md`).
+- **A component's `Host` only narrows**: `TestAssistantHostWidthOnlyShrinks`
+  (`server/internal/archguard/assistant_host_width_test.go`, #24451) counts every `type Host interface` under
+  `server/internal/assistant` with `go/parser`, every file whatever its build constraints, against
+  `server/internal/archguard/testdata/assistant_host_width.txt`. A component package is only a split if the component
+  asks the rest of the assistant for little, and a 149-method `Host` is the root package under another import path.
+  The number is the methods the interface declares itself; the interfaces it embeds are named beside it, not folded
+  in, so moving a method into a shared port is a visible act and not a way to make a number fall for free. The same
+  file holds `platform.Base` and every exported interface the `platform` package declares, and an embedded interface
+  no line caps fails until a line names it (`settings`, whose `Host` is four interfaces of its own). A component no
+  line knows takes at most 30 methods: `knowledge` at 30 is the widest `Host` anybody would call narrow today. With
+  `CI_BASE_SHA` a width is held to the merge base's too, so the room a narrowing left is not the next change's to
+  spend, and the baseline may only fall;
+  `python3 scripts/ci/lower_baselines.py --only assistant-host-width` lowers a line and drops one whose interface is
+  gone.
 - **Where new code goes**, in this order:
   1. a module, when it passes #13430's membership test (`docs/architecture/core-and-modules.md`: the owner can say "I
      never use this" and the core still works);

@@ -11,6 +11,8 @@ import (
 	"github.com/nwverse/persona/server/internal/prompts"
 )
 
+const PromptWorkerSlimKey = "assistant.prompt_worker_slim"
+
 // ManagerEntry gives a manager setting its catalog description. The owner binds the key to the supported actions.
 func ManagerEntry(key string, actions []string) assistantwire.Setting {
 	entry, ok := managerCatalog()[key]
@@ -48,6 +50,11 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 			About: "what Persona knows about the user (" + i18n.T(i18n.Default, "assistant-settings_tool.label_notes_path") + "), Markdown appended to the assistant's instructions; new conversations read it",
 			Value: "a string (Markdown; the whole text)",
 		},
+		"assistant.prompt_runtime_slim": {
+			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_prompt_runtime_slim"),
+			About: "off by default; enable shorter Assistant instructions tailored to the active runtime. Applies when the conversation loads its instructions again",
+			Value: "true or false",
+		},
 		"assistant.main_tasks_quiet": {
 			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_main_tasks_quiet"),
 			About: "on (the default): tasks the main conversation opens (task_plan, agent_start) send no pushes, stay off the Live Activity and " +
@@ -64,6 +71,11 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 		"assistant.approval_plain_explain": {
 			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_approval_plain_explain"),
 			About: "Off by default. When on, the Sorting model receives the tool name and arguments of hard-to-summarize Web approvals to explain their effects.",
+			Value: "true or false",
+		},
+		PromptWorkerSlimKey: {
+			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_prompt_worker_slim"),
+			About: "Off by default. When on, newly started task workers receive shorter instructions tailored to their assignment.",
 			Value: "true or false",
 		},
 		"assistant.start_requested_tasks": {
@@ -459,6 +471,11 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 				"Applies to new decisions as soon as the owner approves the change",
 			Value: "true or false",
 		},
+		"assistant.prompt_context_dedup": {
+			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_prompt_context_dedup"),
+			About: "off by default. On groups follow-up signals for the same task and skips repeating About Me notes when recovering after compaction",
+			Value: "true or false",
+		},
 		"assistant.auto_supervision_messages": {
 			Title: "Automatic supervision messages",
 			About: "older on/off form of assistant.auto_supervision_mode: reads true unless the mode is off; true sets the mode " +
@@ -658,8 +675,9 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 // directionPromptSettingPrefix exposes the existing direction notes through persona_settings. "prompt" is the
 // assistant-facing name; the stored value and its delivery remain direction_notes.go's single source of truth.
 const (
-	directionPromptSettingPrefix = "direction."
-	directionPromptSettingSuffix = ".prompt"
+	directionPromptSettingPrefix           = "direction."
+	directionPromptSettingSuffix           = ".prompt"
+	directionAutoReviewPolicySettingSuffix = ".auto_review_policy"
 )
 
 // DirectionPromptKey names a direction note in the catalog.
@@ -673,5 +691,19 @@ func DirectionPromptID(key string) (string, bool) {
 		return "", false
 	}
 	id := strings.TrimSuffix(strings.TrimPrefix(key, directionPromptSettingPrefix), directionPromptSettingSuffix)
+	return id, id != ""
+}
+
+// DirectionAutoReviewPolicyKey names a direction's automatic code-review policy in the catalog.
+func DirectionAutoReviewPolicyKey(id string) string {
+	return directionPromptSettingPrefix + id + directionAutoReviewPolicySettingSuffix
+}
+
+// DirectionAutoReviewPolicyID recognizes keys owned by direction automatic code-review policies.
+func DirectionAutoReviewPolicyID(key string) (string, bool) {
+	if !strings.HasPrefix(key, directionPromptSettingPrefix) || !strings.HasSuffix(key, directionAutoReviewPolicySettingSuffix) {
+		return "", false
+	}
+	id := strings.TrimSuffix(strings.TrimPrefix(key, directionPromptSettingPrefix), directionAutoReviewPolicySettingSuffix)
 	return id, id != ""
 }
