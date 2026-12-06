@@ -15,23 +15,14 @@ const OWNER = "ui/Tabs.tsx";
 const STILL_TO_MOVE: Record<string, number> = {
   "modules/weekly-review/Presenter.tsx": 1, // the slides' dots: a carousel's picker
   "ui/ExtensionNative.tsx": 1,
-  "views/NewAgent.tsx": 1,
-  "views/Sidebar.tsx": 1,
   "views/chat/TeamPanel.tsx": 1, // scrolls with arrow buttons
-  "views/extensions/ViewBody12.tsx": 1,
-  "views/knowledge/KBList.tsx": 1,
-  "views/knowledge/KnowledgeMap.tsx": 2,
-  "views/machines/FileBrowserPanel.tsx": 1,
+  "views/knowledge/KnowledgeMap.tsx": 1,
   "views/machines/PortsProcessesPanel.tsx": 1,
   "views/session/files/SheetView.tsx": 1, // a spreadsheet's sheets, docked at the bottom
-  "views/session/files/parts.tsx": 1,
   "views/settings-v2/AgentsPage.tsx": 1,
-  "views/settings-v2/AssistantScopeBar.tsx": 1,
   "views/settings-v2/SkillsPage.tsx": 1,
   "views/settings/ExtensionView.tsx": 1,
   "views/settings/HubBackupExplorer.tsx": 1,
-  "views/tasks/TasksBasicPage.tsx": 1,
-  "views/tasks/TasksViewSwitcher.tsx": 1,
 };
 
 function sources(dir: string): string[] {
