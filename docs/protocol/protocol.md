@@ -2888,6 +2888,37 @@ so more rows can fit in a projected page.
 The hub stamps the rows with their manager and computes the merged list's `ETag` from the bytes it sends. Clients
 cache validators per representation and accept a mix of summary and full rows when a manager ignores `fields`.
 
+### Due buckets on the to-do board (#19376)
+
+A `todos_v2` board on an unpaged `GET /api/v1/todos` carries `due` (`TodoBoardDue` in
+[`schema/wire/todo-board.schema.json`](../../schema/wire/todo-board.schema.json)): the open to-dos split by when they
+are due, so every client draws the same Overdue, Today and Later sections at the same moment. It comes with the board
+read the list already makes; there is no separate request. The manager computes it
+(`server/internal/assistant/todo/duegroups`); clients never bucket or reorder to-dos themselves.
+
+- `groups` always lists the three buckets in display order, an empty one too: `overdue`, `due_today`, `later`. Each
+  open to-do (the board's open status sections: Needs you, Can wait, Working, Pending review, Waiting and To do; not
+  Someday, Done or Cancelled) is in exactly one.
+- **overdue**: the owner's clock has reached the moment it falls due, its `due_at` or the midnight that ends its
+  `due_date`. The most recently due first.
+- **due_today**: due later today in the owner's time zone. All-day to-dos first, then by time.
+- **later**: due on a later day, by day (all-day first, then by time), then every to-do without a due date, after the
+  dated ones. A to-do with no due date is always in `later`.
+- Ties keep the list's order. `todo_ids` are the bucket's members in that order; `total_count` and `visible_count` both
+  equal their number (the buckets fold nothing). A client that narrows the list with a search or a filter hides rows
+  and counts the rows it shows, as for the status sections.
+- `next_boundary` (RFC 3339, in the owner's offset) is the first moment after the read when some open to-do changes
+  bucket: a Today one falls due, or a Later one's due day starts at local midnight. It is absent when none will. A
+  client showing the buckets reads the list again at that moment; the manager's cached list expires then too, so the
+  read returns the moved buckets and a new boundary.
+- `zone` names the IANA time zone the days were read in (the assistant's `timezone` setting). It is absent when the
+  owner's zone is unknown and the manager used its machine's own.
+
+When the hub merges several managers' boards it joins their buckets in manager order, each manager ordering its own
+members, takes the earliest `next_boundary`, and keeps `zone` only when every manager names the same one. If any
+contributing board lacks `due`, the merged board omits it. An older manager omits `due`; clients then keep the status
+sections and do not offer the due grouping.
+
 ### Moving work between computers (#18021)
 
 A manager that returns `machine_handoffs: true` from `GET /api/v1/assistant` accepts an owner-only
@@ -7707,7 +7738,8 @@ Media rewrite rules: throughout parts JSON, `"/api/media/` → `"/api/v1/lark/me
 
 The hub has no personal Agent sources of its own; all sources come from `agent_sources` of running extensions (`docs/extensions/extensions.md` ("Personal Agent sources")).
 With no such extension running, `GET /api/v1/agents` returns `{"sources":[]}` and `GET /api/v1/agents/sessions` returns `{"sessions":[]}`, both HTTP 200.
-With sources, `GET /api/v1/agents` has one entry per source: `{"sources":[{"source":"<contribution id>","enabled","error"?,"setup"?,"providers":[…],"accounts":[…]}]}`;
+With sources, `GET /api/v1/agents` has one entry per source: `{"sources":[{"source":"<contribution id>","extension"?,"enabled","error"?,"setup"?,"providers":[…],"accounts":[…]}]}`;
+`extension` is the id of the extension contributing the source (absent for a bot endpoint): the iPhone's conversation settings open that extension's `accounts` page for the conversation's account (#23197);
 the Lark plugin picks its own source id; keeping the same id across upgrades keeps session ids unchanged.
 `setup` explains why the source is reachable but has nothing to list yet; clients turn it into a notice when the session list is empty:
 `missing` (the backend doesn't support personal Agents, such as a gateway without agent-bridge), `disabled` (supported but not enabled, such as agent-bridge being off on the gateway),
