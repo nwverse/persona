@@ -216,6 +216,21 @@ func TestCodexGoalGuardStructuredWait(t *testing.T) {
 	if got := count("/goal resume"); got != 1 {
 		t.Fatalf("cleared wait typed resume %d times, want 1", got)
 	}
+
+	appendGoalTurn(t, n, "u2", "user", goalReport("blocked", "", "CI"))
+	waiting.Store(true)
+	step(proto.GoalActive)
+	waiting.Store(false)
+	step(proto.GoalPaused)
+	step(proto.GoalActive)
+	if pauses, resumes := count("/goal pause"), count("/goal resume"); pauses != 2 || resumes != 2 {
+		t.Fatalf("cleared structured wait with a stale blocked report typed %d pauses and %d resumes, want 2 each", pauses, resumes)
+	}
+	waiting.Store(true)
+	step(proto.GoalActive)
+	if got := count("/goal pause"); got != 3 {
+		t.Fatalf("new structured wait on the same turn typed %d pauses total, want 3", got)
+	}
 }
 
 func TestCodexGoalGuardLeavesOlderCodexAlone(t *testing.T) {

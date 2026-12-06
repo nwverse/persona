@@ -303,6 +303,8 @@ func (n *Node) stepCodexGoalGuard(ctx context.Context, id, pane, path, goalStatu
 			return // A failed lookup is not evidence that a structured wait cleared.
 		}
 		action, reason = goalGuardResume, "the task wait cleared"
+	case actedTurn == last && actedAction == goalGuardResume:
+		return // The resumed turn's old report cannot pause the goal again.
 	}
 	if action == goalGuardNone || actedTurn == last && actedAction == action {
 		return
