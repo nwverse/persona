@@ -2,6 +2,7 @@ package noderunner
 
 import (
 	"context"
+	"errors"
 	"net"
 	"os"
 	"path/filepath"
@@ -12,7 +13,7 @@ import (
 
 // A normal short data directory keeps the conventional <dataDir>/run/runners layout.
 func TestRunnerRootKeepsConventionalLayout(t *testing.T) {
-	dir := filepath.Join(t.TempDir(), ".persona")
+	dir := filepath.Join(string(filepath.Separator), "p", "d")
 	wantRoot := filepath.Join(dir, "run", "runners")
 	root := runnerRoot(dir, "conv-1234")
 	if root != wantRoot {
@@ -93,6 +94,7 @@ func TestLongDataDirSocketFallbackBindsReconnectsAndReclaims(t *testing.T) {
 	if err := os.MkdirAll(filepath.Dir(socket), 0o700); err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = os.RemoveAll(filepath.Dir(socket)) })
 	ln, err := net.Listen("unix", socket)
 	if err != nil {
 		t.Fatalf("bind on the shortened socket failed: %v", err)
@@ -130,9 +132,15 @@ func TestLongDataDirSocketFallbackBindsReconnectsAndReclaims(t *testing.T) {
 		t.Fatal("listener did not accept the reconnect")
 	}
 
-	// Cleanup through the production Reclaim path removes the short socket name for the long data directory.
-	if _, err := Reclaim(context.Background(), longDir, conv); err != nil {
-		t.Fatalf("Reclaim: %v", err)
+	// While the listener is still alive, Reclaim must report the endpoint in use.
+	if _, err := Reclaim(context.Background(), longDir, conv); !errors.Is(err, ErrEndpointInUse) {
+		t.Fatalf("Reclaim while live = %v, want %v", err, ErrEndpointInUse)
+	}
+	// Close the listener without unlinking to leave a real stale socket, then reclaim through production Reclaim.
+	ln.(*net.UnixListener).SetUnlinkOnClose(false)
+	_ = ln.Close()
+	if got, err := Reclaim(context.Background(), longDir, conv); err != nil || got != ReclaimStale {
+		t.Fatalf("Reclaim = (%q, %v), want (%q, nil)", got, err, ReclaimStale)
 	}
 	if _, err := os.Lstat(socket); !os.IsNotExist(err) {
 		t.Fatalf("short socket name still present after Reclaim: stat err=%v", err)
