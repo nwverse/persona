@@ -30,6 +30,17 @@ func readDeployRecord(t *testing.T, d *Devices, m *Machine) (nodeDeployRecord, b
 	return record, found
 }
 
+// requireNothingStarted runs updateOnConnect as a connection does and checks it started no deploy. The connection's
+// own call decides on the same state: one that already went shows as deploying or in the ssh calls, and one still to
+// come decides as this one did, so a "nothing sent" needs no wait.
+func requireNothingStarted(t *testing.T, m *Machine) {
+	t.Helper()
+	m.updateOnConnect(context.Background())
+	if s := m.snapshot(); s.Deploying {
+		t.Fatalf("an automatic update started: %+v", s)
+	}
+}
+
 // connectWithRecord connects a machine whose node.deploy record is already record, as after a hub restart.
 func connectWithRecord(t *testing.T, d *Devices, cfg MachineConfig, n *buildNode, record nodeDeployRecord) *Machine {
 	t.Helper()
@@ -74,7 +85,7 @@ func TestMachineBackOnAnotherBuildAfterASuccessGetsItOnceMore(t *testing.T) {
 	sent := len(sshCalls(t, calls))
 	m.reconnect()
 	eventually(t, 5*time.Second, "connected again", func() bool { return n.seen("sessions.list") > 1 })
-	time.Sleep(300 * time.Millisecond)
+	requireNothingStarted(t, m)
 	if got := len(sshCalls(t, calls)); got != sent {
 		t.Fatalf("a failed second attempt was sent again on the next connection: %d ssh calls, want %d", got, sent)
 	}
@@ -90,7 +101,7 @@ func TestMachineBackOnAnotherBuildAfterAResentSuccessWaitsForRedeploy(t *testing
 	n := &buildNode{info: proto.NodeInfo{Hostname: "laptop", OS: "linux", Arch: "amd64", Version: "old-build"}}
 	m := connectWithRecord(t, d, MachineConfig{ID: "laptop", Name: "laptop", Kind: "ssh", SSHHost: "laptop.invalid"}, n,
 		nodeDeployRecord{Target: "hub-build", State: "succeeded", Resent: true, At: time.Now().UTC()})
-	time.Sleep(500 * time.Millisecond)
+	requireNothingStarted(t, m)
 	if got := sshCalls(t, calls); len(got) != 0 {
 		t.Fatalf("a third automatic attempt went out: %q", got)
 	}
@@ -141,7 +152,7 @@ func TestMachineBackOnAnotherBuildAfterAFailureOrWithUpdatesOffGetsNothing(t *te
 			d.cfg.AutoUpdateNodes = tc.auto
 			n := &buildNode{info: proto.NodeInfo{Hostname: "laptop", OS: "linux", Arch: "amd64", Version: "old-build"}}
 			m := connectWithRecord(t, d, MachineConfig{ID: "laptop", Name: "laptop", Kind: "ssh", SSHHost: "laptop.invalid"}, n, tc.record)
-			time.Sleep(500 * time.Millisecond)
+			requireNothingStarted(t, m)
 			if got := sshCalls(t, calls); len(got) != 0 {
 				t.Fatalf("sent: %q", got)
 			}
