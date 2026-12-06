@@ -95,7 +95,7 @@ function OverviewDecisionRow({ todo }: { todo: Todo }) {
           </span>
         )}
       </a>
-      {ask && <div className="px-3 pb-2.5"><DecisionVisualEvidence ask={ask} /></div>}
+      {ask?.visual_evidence?.screenshots?.length ? <div className="px-3 pb-2.5"><DecisionVisualEvidence key={ask.asked_at} ask={ask} todo={todo} /></div> : null}
       <div className="flex flex-wrap items-center gap-1.5 px-3 pb-2 pl-10.5">
         {answered ? (
           <span className="inline-flex items-center gap-1 text-label text-green">

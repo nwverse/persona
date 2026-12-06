@@ -308,7 +308,7 @@ export interface TodoAsk extends TodoDecisionAsk {
   questions?: Question[];
   /** Sanitized visual evidence supplied with a needs_user decision. */
   visual_evidence?: {
-    screenshots?: { label?: string; caption?: string; img_key?: string; preview_url?: string }[];
+    screenshots?: { label?: string; caption?: string; img_key?: string; preview_url?: string; image_url?: string }[];
   };
 }
 
