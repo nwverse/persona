@@ -1033,7 +1033,7 @@ func (s *Service) scheduledWake(id string, now time.Time) {
 // quote was written; Service.quoteWords builds it.
 func relayText(msg relayMsg, w quoteWords) string {
 	return prompts.RenderRelay(prompts.Relay{FromID: msg.From, FromTitle: msg.FromTitle, Tool: msg.Tool, Hop: msg.Hop,
-		MaxHops: relayMaxHops, Text: msg.Text, Quote: relayQuoteOf(msg.Quote, w)})
+		MaxHops: relayMaxHops, Language: w.lang, Text: msg.Text, Quote: relayQuoteOf(msg.Quote, w)})
 }
 
 // queueRelay keeps a message for a conversation until it may go in: its turn ended and the owner is not talking in it
@@ -2198,13 +2198,10 @@ func (s *Service) resolveListScopeJSON(ctx context.Context, self string, raw jso
 	return callerSpace, resolved, nil
 }
 
-// mainConversationName is what the main conversation is called wherever a conversation is named by name.
-const mainConversationName = "主对话"
-
 // conversationName is how a conversation is called in tool results and relayed messages.
 func conversationName(c proto.Session, main string) string {
 	if c.SessionID == main {
-		return mainConversationName
+		return "主对话"
 	}
 	// Not named yet: the node's title is then the directory's name ("assistant") or Claude Code's default.
 	if t := strings.TrimSpace(c.Title); t != "" && t != "Claude Code" && t != path.Base(c.Cwd) {

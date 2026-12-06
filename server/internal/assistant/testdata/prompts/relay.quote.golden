@@ -3,7 +3,7 @@
 按里面说的做。要把结果告诉那段对话就用 conversation_send 发回 b2e4d6f8-0000-4000-8000-000000000001；只是确认收到就不要回，免得两段对话来回发。
 </persona-context>
 <persona-context kind="owner-request" message_id="msg-1">
-下面是用户本人的原话，Persona 按消息核对过，一字未改（11月17日 12:52，在「主对话」里说的）。
+下面是用户本人的原话，Persona 按消息核对过，一字未改（11月17日 12:52，在主对话里说的）。
 示例原话：周五前把导出修好
 </persona-context>
 示例消息：这件交给你

@@ -35,8 +35,9 @@ func TestQuotedRequestReachesTheLeadersBrief(t *testing.T) {
 	if !strings.Contains(text, `kind="owner-request" message_id="m-owner"`) || !strings.Contains(text, quotedWords) {
 		t.Fatalf("the leader did not get the owner's words:\n%s", text)
 	}
-	// Whoever reads the leader's chat reads this block: it names the conversation the owner wrote in (#24746).
-	if said := quoteSentence(text); !strings.Contains(said, "在「"+mainConversationName+"」里说的") || strings.Contains(said, d.mainID) {
+	// Whoever reads the leader's chat reads this block: it names the conversation the owner wrote in, in the owner's
+	// own language (this harness's owner reads English), and never by id (#24746).
+	if said := quoteSentence(text); !strings.Contains(said, "said in the main chat") || strings.Contains(said, d.mainID) {
 		t.Fatalf("where the owner wrote it, as the leader's chat says it: %q", said)
 	}
 
@@ -111,7 +112,7 @@ func TestQuoteIsPassedOn(t *testing.T) {
 	text, _ := d.f.lastSend(t)["text"].(string)
 	// The words reach the third conversation as the owner's own, said where the owner said them. Who passed them
 	// along is in the brief's via below, not in what that chat shows a person (#24746).
-	if !strings.Contains(text, quotedWords) || !strings.Contains(quoteSentence(text), "在「"+mainConversationName+"」里说的") ||
+	if !strings.Contains(text, quotedWords) || !strings.Contains(quoteSentence(text), "said in the main chat") ||
 		strings.Contains(quoteSentence(text), d.leaderID) {
 		t.Fatalf("the owner's words did not reach the third conversation as their own:\n%s", text)
 	}
@@ -226,16 +227,18 @@ func TestRelayedQuoteSaysWhenAndWhereInPlainWords(t *testing.T) {
 	}
 	quote := &relayRequest{BriefRequest: BriefRequest{Text: quotedWords, At: time.Date(2026, 12, 5, 11, 40, 0, 0, time.UTC),
 		Conversation: "conv-owner", MessageID: "m-owner"}}
-	msg := relayMsg{From: "conv-owner", FromTitle: mainConversationName, Tool: "conversation_send", Text: "take this one", Hop: 1, Quote: quote}
+	msg := relayMsg{From: "conv-owner", FromTitle: "主对话", Tool: "conversation_send", Text: "take this one", Hop: 1, Quote: quote}
 	for _, tc := range []struct {
 		name string
 		w    quoteWords
 		want string
 	}{
-		{"the main conversation", quoteWords{main: "conv-owner", zone: shanghai}, "（12月5日 19:40，在「主对话」里说的）"},
+		{"the main conversation", quoteWords{main: "conv-owner", zone: shanghai}, "（12月5日 19:40，在主对话里说的）"},
 		{"a conversation with a name of its own", quoteWords{titles: map[string]shownTitle{"conv-owner": {title: "1205 | 研究 | 导出"}}, zone: shanghai},
 			"（12月5日 19:40，在「1205 | 研究 | 导出」里说的）"},
 		{"no name for it: the place goes unsaid rather than as an id", quoteWords{zone: shanghai}, "（12月5日 19:40）"},
+		{"the owner reads English", quoteWords{main: "conv-owner", zone: shanghai, lang: "English"}, "(December 5, 19:40, said in the main chat)"},
+		{"the owner reads Japanese", quoteWords{main: "conv-owner", zone: shanghai, lang: "日本語"}, "（12月5日 19:40、メインチャットでの発言）"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			text := relayText(msg, tc.w)
