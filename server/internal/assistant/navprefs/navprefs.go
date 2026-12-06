@@ -7,6 +7,7 @@
 package navprefs
 
 import (
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -53,6 +54,52 @@ func CheckTabs(tabs []string) error {
 		seen[k] = true
 	}
 	return nil
+}
+
+// Check says what a PUT's body is not of the shape the apps write, and that it carries a field at all: the manager
+// answers 400 with it (docs/protocol/protocol.md "Navigation").
+func (r Record) Check() error {
+	switch {
+	case r.Start == nil && r.Pages == nil && r.Overview == nil && r.Tabs == nil:
+		return errors.New("start, pages, overview or tabs is required")
+	case r.Start != nil && !ValidStartPage(*r.Start):
+		return errors.New("start must be empty, a page's key or p:<extension>/<page>")
+	case r.Pages != nil:
+		return r.Pages.Check()
+	case r.Overview != nil:
+		return CheckOverview(*r.Overview)
+	case r.Tabs != nil:
+		return CheckTabs(*r.Tabs)
+	}
+	return nil
+}
+
+// Apply takes into r the fields body carries, and says what to tell the apps: only those fields, so an app holding an
+// unsent change of another keeps it. Overview keeps the sections a list of only cards does not name (KeepSections).
+func (r *Record) Apply(body Record) map[string]any {
+	ev := map[string]any{"type": "navigation"}
+	if body.Start != nil {
+		r.Start = body.Start
+		ev["start"] = *r.Start
+	}
+	if body.Pages != nil {
+		r.Pages = body.Pages
+		ev["pages"] = r.Pages
+	}
+	if body.Overview != nil {
+		var stored []OverviewPlace
+		if r.Overview != nil {
+			stored = *r.Overview
+		}
+		kept := KeepSections(stored, *body.Overview)
+		r.Overview = &kept
+		ev["overview"] = kept
+	}
+	if body.Tabs != nil {
+		r.Tabs = body.Tabs
+		ev["tabs"] = *r.Tabs
+	}
+	return ev
 }
 
 // OverviewPlace is one of Overview's cards (an extension's overview_card, docs/extensions/extensions.md "UI slots") as

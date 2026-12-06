@@ -6,14 +6,12 @@ import (
 	"fmt"
 	"net/http"
 	"os"
-	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/navprefs"
-	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 )
 
@@ -177,10 +175,6 @@ func TestNavigationSidebarPages(t *testing.T) {
 	if sentPages, _ := sent[0]["pages"].(map[string]any); sentPages["more"] != false {
 		t.Fatalf("the More choice was not told to the apps: %v", sent)
 	}
-	navigationCall(t, s, "PUT", `{"start":"kb"}`, roleFull)
-	if _, got = navigationCall(t, s, "GET", "", roleFull); got["pages"] == nil || got["start"] != "kb" {
-		t.Fatalf("a change of the start page kept the pages: %v", got)
-	}
 	hub.take()
 	// the shapes themselves are navprefs' (`TestPagesCheck`); here, that the route refuses one and tells no one
 	for _, bad := range []string{
@@ -196,40 +190,20 @@ func TestNavigationSidebarPages(t *testing.T) {
 	}
 }
 
-// The pages pinned to a phone's tab bar (#24479) through the route: left out until stored, kept beside the other fields
-// (an app that writes its pages cannot clear them), only the tabs told to the apps, `full` only (shape: `TestCheckTabs`).
+// The pages pinned to a phone's tab bar (#24479) through the route: only the tabs told to the apps and `full` only
+// (left out until stored: `TestNavigationStartPage`; shape and merging: navprefs'; the capability: integrations').
 func TestNavigationTabs(t *testing.T) {
 	s, hub := navigationService(t, newSettingsBoardStore())
-	navigationCall(t, s, "PUT", `{"start":"inbox","pages":{"order":["kb"],"shown":[],"hidden":["kb"]}}`, roleFull)
-	if _, got := navigationCall(t, s, "GET", "", roleFull); got["tabs"] != nil || len(hub.take()) != 1 {
-		t.Fatalf("never pinned: %v, want no tabs", got)
-	}
-	if code, got := navigationCall(t, s, "PUT", `{"tabs":["inbox","p:example-today/today"]}`, roleFull); code != http.StatusOK ||
-		fmt.Sprint(got["tabs"]) != "[inbox p:example-today/today]" || got["start"] != "inbox" || got["pages"] == nil {
+	if code, got := navigationCall(t, s, "PUT", `{"tabs":["inbox"]}`, roleFull); code != http.StatusOK || fmt.Sprint(got["tabs"]) != "[inbox]" {
 		t.Fatalf("PUT tabs: %d %v", code, got)
 	}
-	sent := hub.take()
-	if len(sent) != 1 || fmt.Sprint(sent[0]["tabs"]) != "[inbox p:example-today/today]" || sent[0]["pages"] != nil || sent[0]["start"] != nil {
+	if sent := hub.take(); len(sent) != 1 || fmt.Sprint(sent[0]["tabs"]) != "[inbox]" || sent[0]["pages"] != nil {
 		t.Fatalf("a change of the tabs told %v", sent)
 	}
-	navigationCall(t, s, "PUT", `{"pages":{"order":["inbox"],"shown":[],"hidden":[]}}`, roleFull)
-	if sent := hub.take(); len(sent) != 1 || sent[0]["tabs"] != nil {
-		t.Fatalf("a change of the pages told the tabs: %v", sent)
-	}
-	if code, _ := navigationCall(t, s, "PUT", `{"tabs":["inbox","inbox"]}`, roleFull); code != http.StatusBadRequest {
-		t.Fatalf("a refused shape: %d, want 400", code)
-	}
-	if code, _ := navigationCall(t, s, "PUT", `{"tabs":["inbox"]}`, roleAnswer); code != http.StatusForbidden {
-		t.Fatalf("an answer-only device pinned a page: %d, want 403", code)
-	}
-	if _, got := navigationCall(t, s, "GET", "", roleAnswer); fmt.Sprint(got["tabs"]) != "[inbox p:example-today/today]" {
-		t.Fatalf("the pages and the refusals changed the tabs: %v", got)
-	}
-	// the manager says it keeps them, so the hub lists navigation_tabs in hello.features and a phone without it keeps
-	// its pins on the device
-	params := NewBusHub(BusOptions{Hub: "http://127.0.0.1:18660", Token: "test-token"}).client.HelloParams().(map[string]any)
-	if !slices.Contains(params["capabilities"].([]string), assistantwire.CapabilityNavigationTabs) {
-		t.Fatal("manager.hello does not advertise navigation_tabs")
+	bad, _ := navigationCall(t, s, "PUT", `{"tabs":["inbox","inbox"]}`, roleFull)
+	answer, _ := navigationCall(t, s, "PUT", `{"tabs":["kb"]}`, roleAnswer)
+	if bad != http.StatusBadRequest || answer != http.StatusForbidden {
+		t.Fatalf("a refused shape %d (want 400), an answer-only device %d (want 403)", bad, answer)
 	}
 }
 
@@ -263,12 +237,8 @@ func TestNavigationOverview(t *testing.T) {
 		t.Fatalf("the cards came back as %v", cards)
 	}
 
-	// a PUT of another field leaves the cards alone, and tells nothing of them
+	// a PUT of another field leaves the cards alone (navprefs' Apply), and tells nothing of them
 	navigationCall(t, s, "PUT", `{"start":"kb"}`, roleFull)
-	navigationCall(t, s, "PUT", `{"pages":{"order":[],"shown":[],"hidden":["kb"]}}`, roleFull)
-	if _, got = navigationCall(t, s, "GET", "", roleAnswer); len(got["overview"].([]any)) != 3 || got["start"] != "kb" {
-		t.Fatalf("other changes moved the cards: %v", got)
-	}
 	for _, m := range hub.take() {
 		if _, has := m["overview"]; has {
 			t.Fatalf("a change of another field told the cards: %v", m)

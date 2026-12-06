@@ -104,3 +104,39 @@ func TestCheckOverviewShapes(t *testing.T) {
 		t.Errorf("CheckOverview(a whole arrangement): %v, want no error", err)
 	}
 }
+
+// Record.Check and Record.Apply (#9071, #24479): a body carries at least one field and each is of its shape; applying
+// one takes in only the fields it carries and says only those, so an app holding an unsent change of another keeps it.
+func TestRecordCheckAndApply(t *testing.T) {
+	start, tabs := "inbox", []string{"inbox"}
+	if err := (navprefs.Record{}).Check(); err == nil {
+		t.Error("a body of no fields: no error, want one")
+	}
+	bad := "Not A Key"
+	for _, r := range []navprefs.Record{{Start: &bad}, {Tabs: &[]string{"inbox", "inbox"}}, {Pages: &navprefs.Pages{Order: []string{""}}}} {
+		if err := r.Check(); err == nil {
+			t.Errorf("Check(%v): no error, want one", r)
+		}
+	}
+	if err := (navprefs.Record{Start: &start, Tabs: &tabs}).Check(); err != nil {
+		t.Errorf("a whole body: %v, want no error", err)
+	}
+	kept := navprefs.Pages{Order: []string{"kb"}}
+	n := navprefs.Record{Start: &start, Pages: &kept}
+	ev := n.Apply(navprefs.Record{Tabs: &tabs})
+	if n.Start != &start || n.Pages != &kept || n.Tabs == nil || (*n.Tabs)[0] != "inbox" {
+		t.Fatalf("applying the tabs changed another field: %+v", n)
+	}
+	if ev["tabs"] == nil || ev["start"] != nil || ev["pages"] != nil || ev["type"] != "navigation" {
+		t.Fatalf("applying the tabs says %v, want the tabs alone", ev)
+	}
+	sections := []navprefs.OverviewPlace{{Section: "needs_you"}, {Extension: "example", ID: "a"}}
+	n.Overview = &sections
+	ev = n.Apply(navprefs.Record{Overview: &[]navprefs.OverviewPlace{{Extension: "example", ID: "b"}}})
+	if got := *n.Overview; len(got) != 2 || got[0].Section != "needs_you" || got[1].ID != "b" {
+		t.Fatalf("a list of only cards lost the sections: %+v", got)
+	}
+	if ev["overview"] == nil || ev["tabs"] != nil {
+		t.Fatalf("applying Overview says %v, want Overview alone", ev)
+	}
+}
