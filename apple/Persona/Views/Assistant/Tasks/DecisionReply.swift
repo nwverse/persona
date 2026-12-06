@@ -205,7 +205,7 @@ struct DecisionReplyField: View {
             // A hardware keyboard's Escape also as a key command: the field's text view (and an input method composing in
             // it) can take the key before `onKeyPress` sees it. Outside the field, so it is no second element of its.
             .background {
-                Button(action: escape) { Color.clear.frame(width: 1, height: 1) }
+                Button(action: escape) { Color.clear.frame(width: Theme.Size.hairline, height: Theme.Size.hairline) }
                     .buttonStyle(.plain).keyboardShortcut(.cancelAction).accessibilityHidden(true)
             }
             .onAppear { if replies.takesFocus(key) { focused = true } }
