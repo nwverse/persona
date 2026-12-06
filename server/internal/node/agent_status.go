@@ -189,7 +189,9 @@ func (n *Node) claudeTranscriptWorkingOverBlocked(ctx context.Context, id string
 //   - otherwise, or while the hooks have said nothing yet, it is working while its terminal title shows Claude Code's
 //     spinner, or its transcript has a turn started and not finished (no turn_duration, no interrupt) written to
 //     within claudeFresh. A transcript whose turn has finished keeps the host's word: a title read just before Claude
-//     redrew it says nothing then.
+//     redrew it says nothing then;
+//   - before both, a turn whose message Claude Code took back (Esc before any reply, judged from the transcript and
+//     the terminal together: withdrawn.go) is over, hooks or not.
 //
 // Tern reports no state at all: there the Claude's own word (ternClaudeStatus) comes before both.
 //
@@ -220,6 +222,10 @@ func (n *Node) claudeStatus(id string, a host.Agent, now time.Time) string {
 	}
 	fresh := hasFile && now.Sub(mod) < claudeFresh
 	spinner := claudeSpinnerTitle(a.RawTitle)
+	// An open turn whose message Claude took back is over; one that may be is looked at in the terminal (withdrawn.go).
+	if hasFile && m.claudeTurn && !m.turnClosed && n.atRestOpen(id, a, m) {
+		return a.AgentStatus
+	}
 	if t, ok := n.hooks.get(id); ok {
 		if t.pid > 0 && !processAlive(t.pid, t.start) {
 			n.hooks.forget(id) // a dead process' turn is over, and a reused pid is not it
@@ -283,10 +289,7 @@ func (n *Node) ternClaudeStatus(id, pane string, hasFile bool) string {
 // dialogs and the dialogs it recognises as blocked, any other as the turn being over (#17042); its plain screen text
 // is enough to read a dialog. botmux sessions have no screen of theirs to read.
 func restingClaude(a host.Agent, status string) bool {
-	if a.Agent != "claude" || a.PaneID == "" {
-		return false
-	}
-	if k := host.ParsePane(a.PaneID).Kind; k != host.Herdr && k != host.HerdrCore && k != host.Tern && k != host.Rex && k != host.Orca {
+	if a.Agent != "claude" || a.PaneID == "" || !screenPolledPane(a.PaneID) {
 		return false
 	}
 	return status == proto.StatusDone || status == proto.StatusIdle || status == proto.StatusUnknown

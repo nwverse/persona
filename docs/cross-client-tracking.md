@@ -19,8 +19,9 @@
 
 | Item | Priority | Kind | Server | Web | iOS | Android | Harmony |
 | --- | --- | --- | --- | --- | --- | --- | --- |
+| [assistant-view-v15](#assistant-view-v15) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `gap` | `shipped` |
 | [labeled-task-deliverables](#labeled-task-deliverables) | `P1` | `sync-fix` | `gap` | `gap` | `gap` | `gap` | `gap` |
-| [settings-v2](#settings-v2) | `P2` | `feature` | `experiment` | `experiment` | `experiment` | `gap` | `gap` |
+| [settings-v2](#settings-v2) | `P2` | `feature` | `experiment` | `experiment` | `experiment` | `gap` | `experiment` |
 | [tasks-kernel](#tasks-kernel) | `P1` | `api-migration` | `experiment` | `experiment` | `experiment` | `gap` | `experiment` |
 | [todos-v2](#todos-v2) | `P1` | `api-migration` | `shipped` | `shipped` | `gap` | `shipped` | `shipped` |
 | [integrations-v2](#integrations-v2) | `P1` | `api-migration` | `shipped` | `shipped` | `shipped` | `gap` | `shipped` |
@@ -40,8 +41,30 @@
 | [main-accept-all-verifications](#main-accept-all-verifications) | `P2` | `feature` | `shipped` | `shipped` | `gap` | `gap` | `shipped` |
 | [assistant-watches](#assistant-watches) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `gap` | `shipped` |
 | [file-archive-preview](#file-archive-preview) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `gap` | `shipped` |
+| [home-terminal-space](#home-terminal-space) | `P2` | `feature` | `shipped` | `shipped` | `gap` | `gap` | `gap` |
+| [withdrawn-messages](#withdrawn-messages) | `P1` | `sync-fix` | `shipped` | `shipped` | `shipped` | `gap` | `gap` |
 
 ## Item profiles
+
+### assistant-view-v15
+
+**Title:** UI v15 visual answers contract · **Priority:** `P2` · **Kind:** `feature`
+
+1. **Client changes** (`feature`):
+   - Read the shared contract for conditional visibility, graph annotations and steps, and sortable tables with semantic cell styles.
+   - Advertise UI v15 when the renderer supports those fields.
+2. **Impact**: People can explore visual answers with local tabs, filters, and graph steps while keeping the main answer readable in chat.
+3. **Rollout**: Optional View fields with server fitting for older extension clients. Ordinary question text remains available when a client cannot display decision evidence.
+4. **Client status**:
+   - **Server** (`shipped`): Validates the v15 contract, fits extension views to the negotiated version, and accepts static graphs as decision evidence.
+   - **Web** (`shipped`): Advertises UI v15 and renders model-driven visibility, annotated graphs with local steps, sortable tables with source-row cell styles, and read-only decision evidence at the selected density. See `web/src/lib/extension-ui.ts`, `web/src/views/extensions/ViewBody.tsx`, `web/src/views/extensions/ViewBody10.tsx`, `web/src/views/extensions/ViewTable.tsx`, and `web/src/views/chat/Interactions.tsx`.
+   - **iOS** (`shipped`): Renders reactive visibility, annotated graph steps, and sortable styled tables. Advertises UI v15 and displays read-only question evidence, with plain-text fallback on Watch.
+   - **Android** (`gap`): Generated Kotlin contract is available. Rendering and version advertisement are pending.
+   - **Harmony** (`shipped`): Advertises UI v15 and renders bound visibility, styled sortable tables, native graphs, and read-only question context.
+5. **Exit bar**: Each renderer supports the optional fields and verifies the fallback with older hubs before advertising UI v15.
+6. **Evidence**:
+   - Issues: [#24593](https://github.com/nwverse/persona/issues/24593)
+   - Paths: `schema/extension/view.schema.json`, `sdk/go/wire/contextview.go`, `server/internal/extension/ui_v15.go`, `docs/assistant/assistant-views.md`
 
 ### labeled-task-deliverables
 
@@ -57,10 +80,10 @@
    - **Web** (`gap`): Draft renderer and local full-app mobile/desktop light/dark screenshots with synthetic data; no live acceptance yet.
    - **iOS** (`gap`): Draft handwritten models and shared link rows; code and unit tests only, not run on macOS; runtime evidence is an accepted delivery gap.
    - **Android** (`gap`): Draft models and shared link actions cover task asks, stored briefings, decision queues and escalated cards; focused contract, projection, Compose action and chat compilation tests pass on the merged tree, with no device or deployed acceptance.
-   - **Harmony** (`gap`): Generated link contract only; existing single-link rendering remains compatible but does not display all structured links.
+   - **Harmony** (`gap`): `CardLinks.ts`, `CardLinksView.ets`, `DelegateNotes`, `DelegatedCard` (`Conversation.ets`), `AssistantCards.ets`, `InteractionDecisionForm.ets`, `TodoDecisionsSection.ets`, `PhoneTodoDetailForm.ets`, `CoreTasksView.ets`, and `VerifyDrawer.ts` / `VerifyDrawerSheet.ets` implement labeled deliverables across tasks, briefings, escalated/delegated prompts, and decisions (#24259) with Host/HAP verification; pending on-device acceptance.
 5. **Exit bar**: Task-review and escalated cards retain every labeled destination, pass compatibility and remove-implementation regression checks, and receive native plus deployed visual acceptance.
 6. **Evidence**:
-   - Issues: [#22595](https://github.com/nwverse/persona/issues/22595)
+   - Issues: [#22595](https://github.com/nwverse/persona/issues/22595), [#24259](https://github.com/nwverse/persona/issues/24259)
    - Paths: `schema/wire/card-links.schema.json`, `server/internal/assistant/card_links.go`, `web/src/views/assistant/EvidenceLink.tsx`, `apple/Persona/Views/Interactions/DelegateViews.swift`
 
 ### settings-v2
@@ -77,10 +100,10 @@
    - **Web** (`experiment`): Labs enables the Settings v2 shell with category navigation and search.
    - **iOS** (`experiment`): Labs reads and writes `settings_v2`; when enabled, `SettingsV2Home` and `SettingsV2CategoryView` render the native 4-group shell with Hub status badge, assistant scope context, modified-only filter, and cross-category search, falling back unchanged to legacy Settings when off.
    - **Android** (`gap`): The Settings v2 preview is not available.
-   - **Harmony** (`gap`): The Settings v2 preview is not available.
+   - **Harmony** (`experiment`): `SettingsV2Registry.ts`, `SettingsV2View.ets`, `SettingsV2State.ets`, `SettingsPage.ets`, `LabsSettingsPage.ets`, `PhoneSettingsNavigation.ts`, and `ShellRouteState.ts` wire the manager-scoped `settings_v2` switch (#24260, #24293) with Preferences, Intelligence, Capabilities, and System categories, status badges, and cross-category search, falling back cleanly to legacy Settings when `settings_v2` is false, absent, offline, or demo.
 5. **Exit bar**: Native Settings v2 uses the assistant preference and exposes existing settings through categories and direct search.
 6. **Evidence**:
-   - Issues: [#24134](https://github.com/nwverse/persona/issues/24134)
+   - Issues: [#24134](https://github.com/nwverse/persona/issues/24134), [#24260](https://github.com/nwverse/persona/issues/24260)
    - Paths: `server/internal/assistant/profile_write.go`, `web/src/views/settings-v2/registry.ts`, `apple/Persona/Views/Settings/LabsSettingsView.swift`, `apple/Persona/Views/Settings/SettingsV2Registry.swift`, `apple/Persona/Views/Settings/SettingsV2View.swift`, `apple/Persona/Views/Settings/SettingsView.swift`
 
 ### tasks-kernel
@@ -277,7 +300,7 @@
 2. **Impact**: Sidebar customizations made on Web or Android do not sync bidirectionally with iOS or Harmony, and iOS only honors three hidden page flags instead of the full arrangement.
 3. **Rollout**: Additive `/api/v1/navigation` endpoint and `navigation` WebSocket broadcast; older hubs returning 404/405 fall back cleanly to local defaults.
 4. **Client status**:
-   - **Server** (`shipped`): `navigation.go` validates, stores, and broadcasts cross-device `/api/v1/navigation` sidebar preferences.
+   - **Server** (`shipped`): `navigation_route.go` stores and broadcasts cross-device `/api/v1/navigation` sidebar preferences that `navprefs` validates.
    - **Web** (`shipped`): `sidebar-api.ts` reads, edits, and live-syncs full sidebar page order and visibility through `/api/v1/navigation`.
    - **iOS** (`shipped`): `PersonaNavigationSchedules`, `SidebarNavigationController.swift`, `SidebarPagesSettingsView.swift`, `AssistantSidebar.swift`, `HubPageVisibility.swift`, and `LiveConnection.swift` implement bidirectional `GET`/`PUT /api/v1/navigation` sync, drag-to-reorder and shown/hidden/default visibility editing, live `navigation` WebSocket updates, and old-hub 404/405 fallback while keeping Settings fixed and Assistant/Agents primary.
    - **Android** (`shipped`): `SidebarNavigationRepository.kt` and `SidebarPagesSettingsPage.kt` implement bidirectional `/api/v1/navigation` sync and live updates.
@@ -285,7 +308,7 @@
 5. **Exit bar**: iOS and Harmony support full bidirectional `GET`/`PUT /api/v1/navigation` sync with live WebSocket updates, matching Web and Android canonical page keys.
 6. **Evidence**:
    - Issues: [#18026](https://github.com/nwverse/persona/issues/18026), [#23392](https://github.com/nwverse/persona/issues/23392)
-   - Paths: `server/internal/assistant/navigation.go`, `web/src/lib/sidebar-api.ts`, `apple/Packages/PersonaNavigationSchedules/Sources/PersonaNavigationSchedules/NavigationStore.swift`, `apple/Packages/PersonaNavigationSchedules/Sources/PersonaNavigationSchedules/NavigationClient.swift`, `apple/Persona/App/HubPageVisibility.swift`, `apple/Persona/Features/NavigationSchedules/SidebarNavigationController.swift`, `apple/Persona/Features/NavigationSchedules/SidebarPagesSettingsView.swift`, `apple/PersonaTests/SidebarNavigationSyncTests.swift`, `android/core/data/src/main/kotlin/persona/core/data/SidebarNavigationRepository.kt`, `android/feature/settings/src/main/kotlin/persona/feature/settings/SidebarPagesSettingsPage.kt`, `harmony/entry/src/main/ets/core/SidebarNavigation.ts`, `harmony/entry/src/main/ets/components/NavigationOrderSheet.ets`, `harmony/entry/src/main/ets/models/ClientModel.ets`
+   - Paths: `server/internal/assistant/navigation_route.go`, `server/internal/assistant/navprefs/navprefs.go`, `web/src/lib/sidebar-api.ts`, `apple/Packages/PersonaNavigationSchedules/Sources/PersonaNavigationSchedules/NavigationStore.swift`, `apple/Packages/PersonaNavigationSchedules/Sources/PersonaNavigationSchedules/NavigationClient.swift`, `apple/Persona/App/HubPageVisibility.swift`, `apple/Persona/Features/NavigationSchedules/SidebarNavigationController.swift`, `apple/Persona/Features/NavigationSchedules/SidebarPagesSettingsView.swift`, `apple/PersonaTests/SidebarNavigationSyncTests.swift`, `android/core/data/src/main/kotlin/persona/core/data/SidebarNavigationRepository.kt`, `android/feature/settings/src/main/kotlin/persona/feature/settings/SidebarPagesSettingsPage.kt`, `harmony/entry/src/main/ets/core/SidebarNavigation.ts`, `harmony/entry/src/main/ets/components/NavigationOrderSheet.ets`, `harmony/entry/src/main/ets/models/ClientModel.ets`
 
 ### inbox-folders
 
@@ -470,3 +493,47 @@
 6. **Evidence**:
    - Issues: [#23801](https://github.com/nwverse/persona/issues/23801), [#24113](https://github.com/nwverse/persona/issues/24113)
    - Paths: `server/internal/proto/archive.go`, `server/internal/proto/features_file_archive.go`, `server/internal/nodeproto/file_archive.go`, `server/internal/node/file_archive.go`, `server/internal/hub/archive.go`, `web/src/views/session/files/archive.ts`, `web/src/views/session/files/ArchiveView.tsx`, `apple/Persona/Views/Chat/ArchivePreview.swift`, `apple/Persona/Views/Chat/ArchiveFileView.swift`, `apple/Persona/Views/Chat/FileViewer.swift`, `apple/PersonaTests/ArchivePreviewTests.swift`, `harmony/entry/src/main/ets/core/FileArchive.ts`, `harmony/entry/src/main/ets/components/ArchivePreviewView.ets`, `harmony/entry/src/main/ets/components/RemoteDocumentPage.ets`, `harmony/entry/src/main/ets/components/SessionTools.ets`, `harmony/entry/src/main/ets/models/SessionWorkspace.ets`, `harmony/tests/archive-preview.test.mjs`, `docs/protocol/protocol.md`, `docs/web/web.md`, `docs/apple/ios.md`
+
+### home-terminal-space
+
+**Title:** Terminal page and My terminals (each computer's home space) · **Priority:** `P2` · **Kind:** `feature`
+
+1. **Client changes** (`feature`):
+   - Offer a Terminal entry where the hub has `pane_home_space` that opens a shell in the computer's home space (`POST /api/v1/machines/{mid}/panes` with `home` and `reuse`) and comes back to the last one.
+   - Read the home space from the pane listing (`role` home, `abilities.home_space`), show it as My terminals and never by the node's own label, and list only its plain shells.
+   - Say an older hub, an older node (409 `node_outdated`), an offline computer and one without a terminal app plainly instead of moving to another computer.
+   - Rename and close My terminals' tabs where the host does them (`abilities.rename`, `abilities.close_tab`; `tabs/rename`, `tabs/close`), ask before closing a tab where something other than a plain shell runs, and never ask for a new shell after a close.
+   - Offer saved commands on the page with every pointer, a shell's defaults until the user edits them, a pick typing the command without Return.
+2. **Impact**: People who want a shell on their own computer from a phone or another device have to pick a workspace of an Agent's repository first; the home space gives them their own shells, kept apart from Agents.
+3. **Rollout**: Additive hub feature `pane_home_space` and node capability; a hub or node without it keeps today's terminals, and clients offer no entry or say what to update.
+4. **Client status**:
+   - **Server** (`shipped`): The node's `panes.home` (the home space labelled `Persona ~/`), the listing's role and ability, sessions' `space_role`, the catalog's space role, and the hub's `home` request (#24420).
+   - **Web** (`shipped`): `/shell` (`ShellPage.tsx`, `home-terminal.ts`): the sidebar row, Mod+Alt+`, ⌘K places and commands, the computer switcher, the My terminals strip, a phone bottom bar, and the sidebar shell listing's My terminals group (#24421); each tab's menu renames and closes it, and saved commands with a shell's defaults (browser-local) sit in the header or key bar (`ShellTabs.tsx`, `home-tabs.ts`, #24422).
+   - **iOS** (`gap`): No Terminal page or My terminals yet; the native follow-up is
+   - **Android** (`gap`): No Terminal page or My terminals yet; the native follow-up is
+   - **Harmony** (`gap`): No Terminal page or My terminals yet; the native follow-up is
+5. **Exit bar**: Every client opens and comes back to a shell in the home space against the hub's `pane_home_space`, shows it as My terminals, and handles an older hub or node without asking it for a shell.
+6. **Evidence**:
+   - Issues: [#24419](https://github.com/nwverse/persona/issues/24419), [#24420](https://github.com/nwverse/persona/issues/24420), [#24421](https://github.com/nwverse/persona/issues/24421), [#24422](https://github.com/nwverse/persona/issues/24422), [#24425](https://github.com/nwverse/persona/issues/24425)
+   - Paths: `web/src/lib/home-terminal.ts`, `web/src/lib/home-tabs.ts`, `web/src/views/terminal/ShellPage.tsx`, `web/src/views/terminal/ShellTabs.tsx`, `web/e2e/home-terminal.mjs`, `web/e2e/shell-tabs.mjs`, `scripts/mock/home_terminal_mock.py`, `docs/integrations/terminal.md`, `docs/web/web.md`
+
+### withdrawn-messages
+
+**Title:** Messages Claude Code took back before answering them · **Priority:** `P1` · **Kind:** `sync-fix`
+
+1. **Client changes** (`sync-fix`):
+   - Decode `withdrawn` on transcript items and never draw a withdrawn message as a sent message or let it start a turn or an awaiting-reply state.
+   - Settle the send's pending bubble and feedback by its `client_msg_id`, and put the words, pictures and attachments back into the composer of the device that sent it, once, while it is the newest message of the owner's.
+   - Do not recall a withdrawn prompt with edit-last-message.
+2. **Impact**: A message interrupted before Claude Code answered stays as a sent bubble with "Thinking", and its words are only in the terminal's input box; sending again could glue them to the new message.
+3. **Rollout**: Additive item field from the node; older clients keep drawing the message as sent, as before. No setting.
+4. **Client status**:
+   - **Server** (`shipped`): The node judges a withdrawn turn from the transcript and the terminal together, marks the items `withdrawn`, closes the turn, keeps the send as `withdrawn`, and empties Claude's input box before the next send when it still holds exactly those words.
+   - **Web** (`shipped`): `lib/turns.ts` leaves withdrawn items out of the chat; `lib/own-sends.ts` and `views/chat/queue-restore.ts` put a tab's own withdrawn message back into its composer.
+   - **iOS** (`shipped`): `ChatStore.buildRows` leaves withdrawn items out; `WithdrawnMessages.swift` puts the device's own withdrawn message back into its composer.
+   - **Android** (`gap`): Draws a withdrawn message as an ordinary sent message (#24370).
+   - **Harmony** (`gap`): Draws a withdrawn message as an ordinary sent message.
+5. **Exit bar**: On every client, a message Claude Code took back is not drawn as sent, the sending device gets the words back once, and no client shows the turn as working.
+6. **Evidence**:
+   - Issues: [#24231](https://github.com/nwverse/persona/issues/24231), [#24370](https://github.com/nwverse/persona/issues/24370)
+   - Paths: `server/internal/node/withdrawn.go`, `server/internal/transcript/withdrawn.go`, `web/src/lib/own-sends.ts`, `apple/Persona/App/WithdrawnMessages.swift`

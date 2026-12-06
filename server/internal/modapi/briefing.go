@@ -28,6 +28,8 @@ type Ports struct {
 	WeeklyReview WeeklyReviewPort
 	// OwnerUtterances is the queue of the owner's own words and its triage (owner_utterances.go).
 	OwnerUtterances OwnerUtterancePort
+	// SecondOpinion is the second-opinion module's port (second_opinion.go).
+	SecondOpinion SecondOpinionPort
 }
 
 // TaskPort reads task/board/direction/metric state and weekly setup suggestions from the core.
@@ -53,6 +55,12 @@ type TaskPort interface {
 	TaskBriefDigest(ctx context.Context, now time.Time, loc *time.Location, markTold bool) (open, done []BriefTask)
 	SetupFor(ctx context.Context, now time.Time, loc *time.Location, lang, web string) *BriefSetup
 	SetupTold(setup *BriefSetup, at time.Time)
+}
+
+// TopicProgressPort is the optional additive Conversation Topics briefing capability. Hosts without the durable
+// sidecar keep their existing briefing behavior.
+type TopicProgressPort interface {
+	TopicProgress(ctx context.Context, routineID string) []assistantwire.ConversationTopicProgress
 }
 
 // TodoPort is the module boundary of the shared to-do ledger.
@@ -181,6 +189,8 @@ type ScheduleFactsPreflight interface {
 // BriefFacts are the facts of a morning or evening routine's run, as the model is given them (assistant/routine_facts):
 // the lines are ready to read; the totals count more than the lines when the lists were cut.
 type BriefFacts struct {
+	Language                   string
+	TopicProgress              []string
 	DeferredSupervisionHeading string
 	DeferredSupervision        []string
 
@@ -536,6 +546,7 @@ type BriefDeferredSupervision struct {
 
 // BriefSnapshot is what one run of a routine with facts on says, as it was when the run started.
 type BriefSnapshot struct {
+	TopicProgress       []assistantwire.ConversationTopicProgress
 	DeferredSupervision []BriefDeferredSupervision
 	SourceSync          []string
 
@@ -628,11 +639,12 @@ type BriefFallbackSend struct {
 	Facts  *BriefSnapshot
 }
 
-// ---- Wire JSON payload of a `brief` chat feed item (byte-identical to historical briefBody) ----
+// ---- Wire JSON payload of a `brief` chat feed item (existing fields retain their historical encoding) ----
 
 // BriefBody is a `brief` item's JSON body.
 type BriefBody struct {
-	DeferredSupervision []BriefDeferredSupervision `json:"deferred_supervision,omitempty"`
+	TopicProgress       []assistantwire.ConversationTopicProgress `json:"topic_progress,omitempty"`
+	DeferredSupervision []BriefDeferredSupervision                `json:"deferred_supervision,omitempty"`
 
 	Contributions    []RoutineContribution  `json:"contributions,omitempty"`
 	NorthStar        BriefBodyNorthStar     `json:"north_star"`

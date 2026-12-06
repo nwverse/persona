@@ -1,5 +1,42 @@
 schema_version: 1
 items:
+  - id: assistant-view-v15
+    title: UI v15 visual answers contract
+    priority: P2
+    kind: feature
+    client_changes:
+      - Read the shared contract for conditional visibility, graph annotations and steps, and sortable tables with semantic cell styles.
+      - Advertise UI v15 when the renderer supports those fields.
+    impact: People can explore visual answers with local tabs, filters, and graph steps while keeping the main answer readable in chat.
+    rollout: Optional View fields with server fitting for older extension clients. Ordinary question text remains available when a client cannot display decision evidence.
+    clients:
+      server:
+        status: shipped
+        note: Validates the v15 contract, fits extension views to the negotiated version, and accepts static graphs as decision evidence.
+      web:
+        status: shipped
+        note: >-
+          Advertises UI v15 and renders model-driven visibility, annotated graphs with local steps, sortable tables with
+          source-row cell styles, and read-only decision evidence at the selected density. See `web/src/lib/extension-ui.ts`,
+          `web/src/views/extensions/ViewBody.tsx`, `web/src/views/extensions/ViewBody10.tsx`,
+          `web/src/views/extensions/ViewTable.tsx`, and `web/src/views/chat/Interactions.tsx`.
+      ios:
+        status: shipped
+        note: Renders reactive visibility, annotated graph steps, and sortable styled tables. Advertises UI v15 and displays read-only question evidence, with plain-text fallback on Watch.
+      android:
+        status: gap
+        note: Generated Kotlin contract is available. Rendering and version advertisement are pending.
+      harmony:
+        status: shipped
+        note: Advertises UI v15 and renders bound visibility, styled sortable tables, native graphs, and read-only question context.
+    exit_bar: Each renderer supports the optional fields and verifies the fallback with older hubs before advertising UI v15.
+    evidence:
+      issues: [24593]
+      paths:
+        - schema/extension/view.schema.json
+        - sdk/go/wire/contextview.go
+        - server/internal/extension/ui_v15.go
+        - docs/assistant/assistant-views.md
   - id: labeled-task-deliverables
     title: Multiple labeled links on task conclusion and decision cards
     priority: P1
@@ -24,10 +61,10 @@ items:
         note: Draft models and shared link actions cover task asks, stored briefings, decision queues and escalated cards; focused contract, projection, Compose action and chat compilation tests pass on the merged tree, with no device or deployed acceptance.
       harmony:
         status: gap
-        note: Generated link contract only; existing single-link rendering remains compatible but does not display all structured links.
+        note: "`CardLinks.ts`, `CardLinksView.ets`, `DelegateNotes`, `DelegatedCard` (`Conversation.ets`), `AssistantCards.ets`, `InteractionDecisionForm.ets`, `TodoDecisionsSection.ets`, `PhoneTodoDetailForm.ets`, `CoreTasksView.ets`, and `VerifyDrawer.ts` / `VerifyDrawerSheet.ets` implement labeled deliverables across tasks, briefings, escalated/delegated prompts, and decisions (#24259) with Host/HAP verification; pending on-device acceptance."
     exit_bar: Task-review and escalated cards retain every labeled destination, pass compatibility and remove-implementation regression checks, and receive native plus deployed visual acceptance.
     evidence:
-      issues: [22595]
+      issues: [22595, 24259]
       paths:
         - schema/wire/card-links.schema.json
         - server/internal/assistant/card_links.go
@@ -56,11 +93,11 @@ items:
         status: gap
         note: The Settings v2 preview is not available.
       harmony:
-        status: gap
-        note: The Settings v2 preview is not available.
+        status: experiment
+        note: "`SettingsV2Registry.ts`, `SettingsV2View.ets`, `SettingsV2State.ets`, `SettingsPage.ets`, `LabsSettingsPage.ets`, `PhoneSettingsNavigation.ts`, and `ShellRouteState.ts` wire the manager-scoped `settings_v2` switch (#24260, #24293) with Preferences, Intelligence, Capabilities, and System categories, status badges, and cross-category search, falling back cleanly to legacy Settings when `settings_v2` is false, absent, offline, or demo."
     exit_bar: Native Settings v2 uses the assistant preference and exposes existing settings through categories and direct search.
     evidence:
-      issues: [24134]
+      issues: [24134, 24260]
       paths:
         - server/internal/assistant/profile_write.go
         - web/src/views/settings-v2/registry.ts
@@ -492,7 +529,7 @@ items:
     clients:
       server:
         status: shipped
-        note: "`navigation.go` validates, stores, and broadcasts cross-device `/api/v1/navigation` sidebar preferences."
+        note: "`navigation_route.go` stores and broadcasts cross-device `/api/v1/navigation` sidebar preferences that `navprefs` validates."
       web:
         status: shipped
         note: "`sidebar-api.ts` reads, edits, and live-syncs full sidebar page order and visibility through `/api/v1/navigation`."
@@ -509,7 +546,8 @@ items:
     evidence:
       issues: [18026, 23392]
       paths:
-        - server/internal/assistant/navigation.go
+        - server/internal/assistant/navigation_route.go
+        - server/internal/assistant/navprefs/navprefs.go
         - web/src/lib/sidebar-api.ts
         - apple/Packages/PersonaNavigationSchedules/Sources/PersonaNavigationSchedules/NavigationStore.swift
         - apple/Packages/PersonaNavigationSchedules/Sources/PersonaNavigationSchedules/NavigationClient.swift
@@ -895,3 +933,79 @@ items:
         - docs/protocol/protocol.md
         - docs/web/web.md
         - docs/apple/ios.md
+  - id: home-terminal-space
+    title: Terminal page and My terminals (each computer's home space)
+    priority: P2
+    kind: feature
+    client_changes:
+      - Offer a Terminal entry where the hub has `pane_home_space` that opens a shell in the computer's home space (`POST /api/v1/machines/{mid}/panes` with `home` and `reuse`) and comes back to the last one.
+      - Read the home space from the pane listing (`role` home, `abilities.home_space`), show it as My terminals and never by the node's own label, and list only its plain shells.
+      - Say an older hub, an older node (409 `node_outdated`), an offline computer and one without a terminal app plainly instead of moving to another computer.
+      - Rename and close My terminals' tabs where the host does them (`abilities.rename`, `abilities.close_tab`; `tabs/rename`, `tabs/close`), ask before closing a tab where something other than a plain shell runs, and never ask for a new shell after a close.
+      - Offer saved commands on the page with every pointer, a shell's defaults until the user edits them, a pick typing the command without Return.
+    impact: People who want a shell on their own computer from a phone or another device have to pick a workspace of an Agent's repository first; the home space gives them their own shells, kept apart from Agents.
+    rollout: Additive hub feature `pane_home_space` and node capability; a hub or node without it keeps today's terminals, and clients offer no entry or say what to update.
+    clients:
+      server:
+        status: shipped
+        note: "The node's `panes.home` (the home space labelled `Persona ~/`), the listing's role and ability, sessions' `space_role`, the catalog's space role, and the hub's `home` request (#24420)."
+      web:
+        status: shipped
+        note: "`/shell` (`ShellPage.tsx`, `home-terminal.ts`): the sidebar row, Mod+Alt+`, ⌘K places and commands, the computer switcher, the My terminals strip, a phone bottom bar, and the sidebar shell listing's My terminals group (#24421); each tab's menu renames and closes it, and saved commands with a shell's defaults (browser-local) sit in the header or key bar (`ShellTabs.tsx`, `home-tabs.ts`, #24422)."
+      ios:
+        status: gap
+        note: No Terminal page or My terminals yet; the native follow-up is #24425.
+      android:
+        status: gap
+        note: No Terminal page or My terminals yet; the native follow-up is #24425.
+      harmony:
+        status: gap
+        note: No Terminal page or My terminals yet; the native follow-up is #24425.
+    exit_bar: Every client opens and comes back to a shell in the home space against the hub's `pane_home_space`, shows it as My terminals, and handles an older hub or node without asking it for a shell.
+    evidence:
+      issues: [24419, 24420, 24421, 24422, 24425]
+      paths:
+        - web/src/lib/home-terminal.ts
+        - web/src/lib/home-tabs.ts
+        - web/src/views/terminal/ShellPage.tsx
+        - web/src/views/terminal/ShellTabs.tsx
+        - web/e2e/home-terminal.mjs
+        - web/e2e/shell-tabs.mjs
+        - scripts/mock/home_terminal_mock.py
+        - docs/integrations/terminal.md
+        - docs/web/web.md
+
+  - id: withdrawn-messages
+    title: Messages Claude Code took back before answering them
+    priority: P1
+    kind: sync-fix
+    client_changes:
+      - Decode `withdrawn` on transcript items and never draw a withdrawn message as a sent message or let it start a turn or an awaiting-reply state.
+      - Settle the send's pending bubble and feedback by its `client_msg_id`, and put the words, pictures and attachments back into the composer of the device that sent it, once, while it is the newest message of the owner's.
+      - Do not recall a withdrawn prompt with edit-last-message.
+    impact: A message interrupted before Claude Code answered stays as a sent bubble with "Thinking", and its words are only in the terminal's input box; sending again could glue them to the new message.
+    rollout: Additive item field from the node; older clients keep drawing the message as sent, as before. No setting.
+    clients:
+      server:
+        status: shipped
+        note: The node judges a withdrawn turn from the transcript and the terminal together, marks the items `withdrawn`, closes the turn, keeps the send as `withdrawn`, and empties Claude's input box before the next send when it still holds exactly those words.
+      web:
+        status: shipped
+        note: "`lib/turns.ts` leaves withdrawn items out of the chat; `lib/own-sends.ts` and `views/chat/queue-restore.ts` put a tab's own withdrawn message back into its composer."
+      ios:
+        status: shipped
+        note: "`ChatStore.buildRows` leaves withdrawn items out; `WithdrawnMessages.swift` puts the device's own withdrawn message back into its composer."
+      android:
+        status: gap
+        note: Draws a withdrawn message as an ordinary sent message (#24370).
+      harmony:
+        status: gap
+        note: Draws a withdrawn message as an ordinary sent message.
+    exit_bar: On every client, a message Claude Code took back is not drawn as sent, the sending device gets the words back once, and no client shows the turn as working.
+    evidence:
+      issues: [24231, 24370]
+      paths:
+        - server/internal/node/withdrawn.go
+        - server/internal/transcript/withdrawn.go
+        - web/src/lib/own-sends.ts
+        - apple/Persona/App/WithdrawnMessages.swift

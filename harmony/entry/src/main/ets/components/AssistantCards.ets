@@ -6,6 +6,15 @@ import { AgentDecisionQueue, AgentDecisionCard } from '../models/AgentDecisionQu
 import { InteractionDecisionForm } from './InteractionDecisionForm';
 import { OutboundSenderPicker } from './OutboundSenderPicker';
 import { RuleSuggestionBar } from './RuleSuggestionBar';
+import { SecondOpinionPanel } from './SecondOpinionPanel';
+import {
+  decisionContentHash,
+  decisionInputFromRawAsk,
+  draftTasksFromRawPlanTasks,
+  planContentHash,
+  supportsSecondOpinion
+} from '../core/CrossModelReview';
+import type { SecondOpinionDraftTask } from '../core/CrossModelReview';
 import { util } from '@kit.ArkTS';
 import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironment';
 import { nativeSheetInset } from '../platform/NativeInsets';
@@ -95,6 +104,7 @@ export struct AssistantCards {
   @Event onOpenInbox: (row: ResourceRow) => void = (_row: ResourceRow) => {};
   @Event onOpenCard: (itemId: string, kind: string) => void = (_itemId: string, _kind: string) => {};
   @Event onLink: (address: string) => void = (_address: string) => {};
+  @Event onScopedLink?: (address: string, manager: string) => void;
 
   @Local environment: NativeEnvironment = nativeEnvironment;
   @Local editorInset: number = 0;
@@ -540,6 +550,57 @@ export struct AssistantCards {
   }
   private planTasks(item: Record<string, Object>): Record<string, Object>[] { return Wire.rows(this.plan(item), 'tasks'); }
   private planState(item: Record<string, Object>): string { return Wire.text(this.plan(item), 'state', 'unknown'); }
+  private planCardDraftTasks(item: Record<string, Object>): SecondOpinionDraftTask[] {
+    return draftTasksFromRawPlanTasks(this.planTasks(item));
+  }
+  private planEditDraftTasks(): SecondOpinionDraftTask[] {
+    return this.feed.editTasks.map((task: PlanEditTask): SecondOpinionDraftTask => ({
+      title: task.title,
+      prompt: task.prompt,
+      machine: task.machine,
+      cwd: task.cwd,
+      launcher: task.launcher,
+      model: task.model,
+      effort: task.effort,
+      permission: task.permission,
+      readonly: task.readonly
+    }));
+  }
+  private todoHasNeedsUserDecision(todo: Record<string, Object>): boolean {
+    if (Wire.text(todo, 'done_at') || Wire.text(todo, 'cancelled_at')) return false;
+    const ask = Wire.object(todo, 'ask');
+    if (Object.keys(ask).length === 0) return false;
+    return Wire.text(ask, 'verdict') === 'needs_user' ||
+      !!Wire.text(ask, 'question') ||
+      !!Wire.text(ask, 'headline');
+  }
+  private decisionHashFor(todoId: string, title: string, ask: Record<string, Object>, fallbackAskedAt: string = ''): string {
+    return decisionContentHash(decisionInputFromRawAsk(todoId, title, ask, fallbackAskedAt));
+  }
+  private reviewDecisionTodoId(item: Record<string, Object>): string {
+    return Wire.text(this.itemBody(item), 'todo_id') || Wire.text(item, 'ref');
+  }
+  private reviewHasTodoAsk(item: Record<string, Object>): boolean {
+    const todoId = this.reviewDecisionTodoId(item);
+    if (!todoId) return false;
+    return Object.keys(Wire.object(this.feed.todo(todoId), 'ask')).length > 0;
+  }
+  private reviewDecisionAsk(item: Record<string, Object>): Record<string, Object> {
+    const todoId = this.reviewDecisionTodoId(item);
+    const todo = todoId ? this.feed.todo(todoId) : Wire.payload([], []);
+    const ask = Wire.object(todo, 'ask');
+    return Object.keys(ask).length > 0 ? ask : Wire.payload([], []);
+  }
+  private reviewDecisionTitle(item: Record<string, Object>): string {
+    const todoId = this.reviewDecisionTodoId(item);
+    const todo = todoId ? this.feed.todo(todoId) : Wire.payload([], []);
+    return Wire.text(todo, 'title') || Wire.text(this.itemBody(item), 'title');
+  }
+  private reviewDecisionManager(item: Record<string, Object>): string {
+    const todoId = this.reviewDecisionTodoId(item);
+    const todo = todoId ? this.feed.todo(todoId) : Wire.payload([], []);
+    return Wire.text(todo, 'manager') || this.feed.owner;
+  }
   private planSummaryTitle(item: Record<string, Object>): string {
     const tasks = this.planTasks(item);
     return tasks.length > 0 ? Wire.text(tasks[0], 'title', tr('assistant_feed_plan_unavailable')) : tr('assistant_feed_plan_unavailable');
@@ -719,6 +780,19 @@ export struct AssistantCards {
               cardKey: 'plan|' + this.planId(item),
               manager: this.feed.owner,
               onSettled: () => { this.feed.refreshPlan(this.planId(item)); }
+            })
+          }
+          if (supportsSecondOpinion(this.model.features) && this.planId(item)) {
+            SecondOpinionPanel({
+              model: this.model,
+              kind: 'plan',
+              planId: this.planId(item),
+              planTasks: this.planCardDraftTasks(item),
+              sendDraftTasks: false,
+              currentHash: planContentHash(this.planId(item), this.planCardDraftTasks(item)),
+              manager: this.feed.owner,
+              readOnly: !this.active || !this.model.canApprove(),
+              idPrefix: 'assistant.plan.second_opinion.' + this.planId(item)
             })
           }
         }
@@ -941,6 +1015,27 @@ export struct AssistantCards {
         .onClick(() => { Haptics.tap(); this.activateTray(entry); })
       if (entry.kind==='todo' && entry.status==='failed' && entry.resource) TaskTrayStartActions({model:this.model,feed:this.feed,row:entry.resource!,
         visible:():boolean=>this.trayOpen && this.active && this.trayScope()===this.trayOwner})
+      if (entry.kind === 'todo' && this.todoHasNeedsUserDecision(entry.data) && supportsSecondOpinion(this.model.features)) {
+        Column() {
+          SecondOpinionPanel({
+            model: this.model,
+            kind: 'decision',
+            todoId: entry.id,
+            decisionTitle: entry.title || Wire.text(entry.data, 'title'),
+            decisionAsk: Wire.object(entry.data, 'ask'),
+            askedAt: Wire.text(Wire.object(entry.data, 'ask'), 'asked_at'),
+            currentHash: this.decisionHashFor(
+              entry.id,
+              entry.title || Wire.text(entry.data, 'title'),
+              Wire.object(entry.data, 'ask'),
+              Wire.text(Wire.object(entry.data, 'ask'), 'asked_at')
+            ),
+            manager: Wire.text(entry.data, 'manager') || this.feed.owner,
+            readOnly: !this.active || !this.model.canApprove(),
+            idPrefix: 'assistant.tray.second_opinion.' + entry.id
+          })
+        }.width('100%').padding({ left: 12, right: 12, bottom: 6 })
+      }
       if (this.expandedEntry===entry.key() && entry.kind==='message') this.message(entry.data)
       if (this.expandedEntry===entry.key() && entry.kind==='plan') this.planCard(entry.data,this.pinnedTrayPlan?.id===entry.id)
     }.width('100%').alignItems(HorizontalAlign.Start)
@@ -1256,7 +1351,12 @@ export struct AssistantCards {
         heightLimit:this.dockCardLimit,admission:this.decisionAdmission(request),
         onDockFold:() => this.decisionPager?.fold(this.decisionIds), onLater:() => this.decisionPager?.fold(this.decisionIds),
         onViewTask:() => { if (row) this.openQuestionSource(row,scope); },
-        onLink:(address:string) => { if (this.decisionVisible(request,scope)) this.onLink(address); }})
+        onLink:(address:string) => { if (this.decisionVisible(request,scope)) this.onLink(address); },
+        onScopedLink:(address:string, manager:string) => {
+          if (!this.decisionVisible(request,scope)) return;
+          if (this.onScopedLink) this.onScopedLink(address, manager || row?.card?.manager || this.feed.owner);
+          else this.onLink(address);
+        }})
     }.width('100%').id('chat.tasks.question.'+request.id)
       .onAreaChange((_before:Area,area:Area):void => {
         const h=Number(area.height)+(this.decisionIds.length>1 ? this.pagerHeight+4 : 0);
@@ -1643,6 +1743,29 @@ export struct AssistantCards {
             .fontColor($r('sys.color.font_secondary'))
         }.width('100%')
       }, (_check: Record<string, Object>, index: number) => String(index))
+      if (Wire.text(this.itemBody(item), 'verdict') === 'needs_user' &&
+        supportsSecondOpinion(this.model.features) &&
+        this.reviewDecisionTodoId(item)) {
+        SecondOpinionPanel({
+          model: this.model,
+          kind: 'decision',
+          todoId: this.reviewDecisionTodoId(item),
+          decisionTitle: this.reviewDecisionTitle(item),
+          decisionAsk: this.reviewDecisionAsk(item),
+          askedAt: this.reviewHasTodoAsk(item) ? Wire.text(this.reviewDecisionAsk(item), 'asked_at') : '',
+          currentHash: this.reviewHasTodoAsk(item)
+            ? this.decisionHashFor(
+                this.reviewDecisionTodoId(item),
+                this.reviewDecisionTitle(item),
+                this.reviewDecisionAsk(item),
+                Wire.text(this.reviewDecisionAsk(item), 'asked_at')
+              )
+            : '',
+          manager: this.reviewDecisionManager(item),
+          readOnly: !this.active || !this.model.canApprove(),
+          idPrefix: 'assistant.review.second_opinion.' + this.reviewDecisionTodoId(item)
+        })
+      }
     }.width('100%').alignItems(HorizontalAlign.Start).padding(Tokens.page)
       .backgroundColor($r('sys.color.comp_background_tertiary'))
   }
@@ -1909,7 +2032,7 @@ export struct AssistantCards {
     else if (Wire.text(item, 'kind') === 'task') this.taskCarryover(item)
     else if (Wire.text(item, 'kind') === 'plan') { if (this.detailOnly) this.planCard(item); else this.planSummary(item) }
     else if (Wire.text(item, 'kind') === 'receipt') { if (this.detailOnly) this.receipt(item); else this.receiptSummary(item) }
-    else if (Wire.text(item,'kind')==='brief') AssistantBriefCard({model:this.model,feed:this.feed,item:item,active:this.active,onOpenTriage:() => this.onOpenTriage(),onOpen:(row:ResourceRow) => this.onOpenResource(row)})
+    else if (Wire.text(item,'kind')==='brief') AssistantBriefCard({model:this.model,feed:this.feed,item:item,active:this.active,onOpenTriage:() => this.onOpenTriage(),onOpen:(row:ResourceRow) => this.onOpenResource(row),onLink:(address:string) => { if (address.startsWith('persona://') && assistantCardResource(address, this.model.profile.id, this.feed.owner, this.model.sessions.concat(this.model.conversations))) this.openCardResource(address); else if (this.onScopedLink) this.onScopedLink(address, this.feed.owner); else this.onLink(address); }})
     else if (Wire.text(item, 'kind') === 'answered') this.answered(item)
     else if (Wire.text(item, 'kind') === 'review') this.review(item)
     else if (Wire.text(item, 'kind') === 'routed') this.routed(item)
@@ -1983,6 +2106,19 @@ export struct AssistantCards {
         Column({ space: Tokens.section }) {
           ForEach(this.feed.editTasks, (task: PlanEditTask, index: number) => this.editTask(task, index, this.planEditMachineIds()),
             (_task: PlanEditTask, index: number) => String(index))
+          if (supportsSecondOpinion(this.model.features) && this.feed.editingPlanId) {
+            SecondOpinionPanel({
+              model: this.model,
+              kind: 'plan',
+              planId: this.feed.editingPlanId,
+              planTasks: this.planEditDraftTasks(),
+              sendDraftTasks: true,
+              currentHash: planContentHash(this.feed.editingPlanId, this.planEditDraftTasks()),
+              manager: this.feed.owner,
+              readOnly: !this.active || !this.model.canApprove(),
+              idPrefix: 'assistant.plan_editor.second_opinion.' + this.feed.editingPlanId
+            })
+          }
         }.width('100%').alignItems(HorizontalAlign.Start)
       }.layoutWeight(1).width('100%').align(Alignment.TopStart)
       if (this.feed.error) Text(tr(this.feed.error))

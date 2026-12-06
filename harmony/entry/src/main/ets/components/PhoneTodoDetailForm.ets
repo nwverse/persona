@@ -13,7 +13,13 @@ import { Motion } from '../design/Motion';
 import { Haptics } from '../platform/Haptics';
 import { nativeEnvironment } from '../platform/NativeEnvironment';
 import { relativeActivityDate } from '../core/PhoneDate';
+import type { CardDeliverableLink } from '../core/CardLinks';
+import { extractTodoDetailDeliverables } from '../core/CardLinks';
+import { CardLinksView } from './CardLinksView';
+import { MarkdownText } from './MarkdownText';
 import { NeedsYouPulseDot, WorkingArcSpinner } from './StatusMotionMarks';
+import type { AutoReviewProjection, AutoReviewSemanticTone } from '../core/CrossModelReview';
+import { projectAutoReviewView } from '../core/CrossModelReview';
 
 @ComponentV2
 export struct PhoneTodoDetailForm {
@@ -26,8 +32,78 @@ export struct PhoneTodoDetailForm {
   @Param statusLine:string = '';
   @BuilderParam statusMenu: () => void;
   @Event onOpenSubtask: (subtask: TodoWorkspaceItem) => void = () => {};
+  @Event onLink: (address: string) => void = (_address: string) => {};
+  @Local private autoReviewExpanded: boolean = false;
+  @Local private autoReviewExpandedKey: string = '';
+
+  private autoReviewScopeKey(): string {
+    return [this.workspace.selected.manager, this.workspace.selected.id, this.workspace.selected.autoReview?.id || ''].join('|');
+  }
+
+  private isAutoReviewExpanded(): boolean {
+    return this.autoReviewExpanded && this.autoReviewExpandedKey === this.autoReviewScopeKey();
+  }
+
+  private toggleAutoReviewExpanded(): void {
+    Haptics.tap();
+    const key = this.autoReviewScopeKey();
+    const next = !this.isAutoReviewExpanded();
+    Motion.run(this.getUIContext(), Motion.state(nativeEnvironment.reduceMotion), () => {
+      this.autoReviewExpandedKey = key;
+      this.autoReviewExpanded = next;
+    });
+  }
+
+  private autoReviewProjection(): AutoReviewProjection | undefined {
+    return projectAutoReviewView(this.workspace.selected.autoReview, this.workspace.selected.isAutoReviewRunning());
+  }
+
+  private autoReviewToneInk(tone: AutoReviewSemanticTone): ResourceColor {
+    if (tone === 'positive') return Colors.positive;
+    if (tone === 'danger') return Colors.danger;
+    if (tone === 'caution') return Colors.working;
+    return Colors.secondary;
+  }
+
+  private autoReviewToneWash(tone: AutoReviewSemanticTone): ResourceColor {
+    if (tone === 'positive') return Colors.positiveWash;
+    if (tone === 'danger') return Colors.dangerWash;
+    if (tone === 'caution') return Colors.workingWash;
+    return Colors.control;
+  }
+
+  private autoReviewOutcomeLabel(view: AutoReviewProjection): string {
+    if (view.outcomeLabelKey) return tr(view.outcomeLabelKey);
+    return view.outcome;
+  }
+
+  private autoReviewMetadataLine(view: AutoReviewProjection): string {
+    const parts: string[] = [];
+    if (view.showFindingsCount && view.count !== undefined) {
+      parts.push(tr('auto_review_findings_count').replace('{count}', String(view.count)));
+    }
+    if (view.blocking !== undefined && view.blocking > 0) {
+      parts.push(tr('session_review_blocking').replace('{count}', String(view.blocking)));
+    }
+    if (view.reworkRound !== undefined && view.reworkRound > 0) {
+      parts.push(tr('auto_review_rework_round').replace('{round}', String(view.reworkRound)));
+    }
+    if (view.turns !== undefined && view.turns > 0) {
+      parts.push(tr('auto_review_turns').replace('{count}', String(view.turns)));
+    }
+    if (view.toolCalls !== undefined && view.toolCalls > 0) {
+      parts.push(tr('auto_review_tool_calls').replace('{count}', String(view.toolCalls)));
+    }
+    if (view.reviewerLabel) {
+      parts.push(view.reviewerLabel);
+    }
+    return parts.join(' · ');
+  }
 
   private metric(normal: number, largest: number): number { return PhoneStyle.formSize(normal,largest,nativeEnvironment.fontScale); }
+  private deliverableLinks(): CardDeliverableLink[] {
+    return extractTodoDetailDeliverables(Wire.parse(this.workspace.selected.raw), this.workspace.selected.ask);
+  }
   private canChange(field: string): boolean {
     return this.workspace.detailEditable() && !this.workspace.saving && !this.editor.unavailable.includes(field);
   }
@@ -250,6 +326,22 @@ export struct PhoneTodoDetailForm {
       .bindContextMenu(this.statusMenu,ResponseType.LongPress)
   }
 
+  @Builder autoReviewRunningChip() {
+    Row({ space: Tokens.spaceXxs + 2 }) {
+      WorkingArcSpinner({ diameter: 10, tint: Colors.workingMark, surface: Color.Transparent, showCoreDot: true })
+      Text(tr('auto_review_running'))
+        .fontSize(Tokens.typeSize('caption', nativeEnvironment.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('caption'))
+        .maxFontScale(Tokens.typeMaxScale('caption'))
+        .fontWeight(FontWeight.Medium)
+        .fontColor(Colors.secondary)
+    }
+      .padding({ left: Tokens.spaceS, right: Tokens.spaceS, top: Tokens.spaceXxs + 1, bottom: Tokens.spaceXxs + 1 })
+      .backgroundColor(Colors.control)
+      .borderRadius(Tokens.radiusCapsule)
+      .id('todo.detail.auto_review.running_chip')
+  }
+
   @Builder summary() {
     Column({space:6}) {
       TextArea({text:this.editor.title,placeholder:tr('todo_detail_title')})
@@ -274,6 +366,9 @@ export struct PhoneTodoDetailForm {
       if (nativeEnvironment.fontScale >= 1.25) {
         Column({space:Tokens.spaceXs}) {
           this.statusPill()
+          if (this.workspace.selected.isAutoReviewRunning()) {
+            this.autoReviewRunningChip()
+          }
           Text(this.activeCount()).fontSize(Tokens.typeSize('caption', nativeEnvironment.isCompactSlab))
             .minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption')).fontFeature(Tokens.tabularNumerals).fontColor(Colors.secondary)
           if (this.created()) {
@@ -284,6 +379,9 @@ export struct PhoneTodoDetailForm {
       } else {
         Flex({wrap:FlexWrap.Wrap,alignItems:ItemAlign.Center,alignContent:FlexAlign.Center,space:{main:LengthMetrics.vp(6),cross:LengthMetrics.vp(4)}}) {
           this.statusPill()
+          if (this.workspace.selected.isAutoReviewRunning()) {
+            this.autoReviewRunningChip()
+          }
           Text('·').fontSize(Tokens.typeSize('caption', nativeEnvironment.isCompactSlab))
             .minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption')).fontColor(Colors.secondary)
           Text(this.activeCount()).fontSize(Tokens.typeSize('caption', nativeEnvironment.isCompactSlab))
@@ -385,9 +483,194 @@ export struct PhoneTodoDetailForm {
       .enabled(this.canChange(field)).bindMenu(this.choices(field)).id('todo.plan.'+field)
   }
 
+  @Builder conclusionSection() {
+    Column({ space: Tokens.spaceXs }) {
+      Text(tr(this.editor.askVerdict || this.editor.askSummary || this.editor.askRecommend ? 'todo_conclusion_section_title' : 'deliverable_links_section_title'))
+        .fontSize(Tokens.typeSize('sectionHeader', nativeEnvironment.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('sectionHeader'))
+        .maxFontScale(Tokens.typeMaxScale('sectionHeader'))
+        .fontWeight(600)
+        .fontColor(Colors.secondary)
+        .width('100%')
+
+      if (this.editor.askVerdict) {
+        Text(this.editor.askVerdict)
+          .fontSize(Tokens.typeSize('cardTitle', nativeEnvironment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('cardTitle'))
+          .maxFontScale(Tokens.typeMaxScale('cardTitle'))
+          .fontWeight(FontWeight.Medium)
+          .fontColor(Colors.ink)
+          .width('100%')
+      }
+
+      if (this.editor.askSummary && this.editor.askSummary !== this.workspace.selected.doneReason) {
+        Text(this.editor.askSummary)
+          .fontSize(Tokens.typeSize('secondary', nativeEnvironment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('secondary'))
+          .maxFontScale(Tokens.typeMaxScale('secondary'))
+          .fontColor(Colors.secondary)
+          .width('100%')
+      }
+
+      if (this.editor.askRecommend) {
+        Text(tr('todo_conclusion_recommended').replace('{value}', this.editor.askRecommend))
+          .fontSize(Tokens.typeSize('caption', nativeEnvironment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('caption'))
+          .maxFontScale(Tokens.typeMaxScale('caption'))
+          .fontColor(Colors.secondary)
+          .width('100%')
+      }
+
+      if (this.deliverableLinks().length > 0) {
+        CardLinksView({
+          links: this.deliverableLinks(),
+          todoId: this.workspace.selected.id,
+          idPrefix: 'todo.detail.link',
+          onLink: (address: string) => this.onLink(address)
+        })
+      }
+    }
+    .alignItems(HorizontalAlign.Start)
+    .width('100%')
+    .padding(Tokens.spaceL)
+    .backgroundColor(Colors.surface)
+    .borderRadius(PhoneStyle.cardRadius)
+    .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(nativeEnvironment.dark), radius: PhoneStyle.cardRadius })
+    .shadow(PhoneStyle.cardElevation(nativeEnvironment.dark))
+    .id('todo.detail.conclusion')
+  }
+
+  @Builder autoReviewSection(view: AutoReviewProjection) {
+    Column({ space: Tokens.spaceS }) {
+      Button({ type: ButtonType.Normal }) {
+        Row({ space: Tokens.spaceS }) {
+          Column({ space: Tokens.spaceXxs + 2 }) {
+            Flex({
+              wrap: FlexWrap.Wrap,
+              alignItems: ItemAlign.Center,
+              alignContent: FlexAlign.Center,
+              space: { main: LengthMetrics.vp(Tokens.spaceXs), cross: LengthMetrics.vp(Tokens.spaceXxs) }
+            }) {
+              if (view.running) {
+                WorkingArcSpinner({ diameter: 12, tint: Colors.workingMark, surface: Color.Transparent, showCoreDot: true })
+              }
+              Text(tr('auto_review_title'))
+                .fontSize(Tokens.typeSize('sectionHeader', nativeEnvironment.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('sectionHeader'))
+                .maxFontScale(Tokens.typeMaxScale('sectionHeader'))
+                .fontWeight(600)
+                .fontColor(Colors.ink)
+              if (this.autoReviewOutcomeLabel(view)) {
+                Text(this.autoReviewOutcomeLabel(view))
+                  .fontSize(Tokens.typeSize('caption', nativeEnvironment.isCompactSlab))
+                  .minFontScale(Tokens.typeMinScale('caption'))
+                  .maxFontScale(Tokens.typeMaxScale('caption'))
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(this.autoReviewToneInk(view.tone))
+                  .padding({ left: Tokens.spaceS, right: Tokens.spaceS, top: Tokens.spaceXxs, bottom: Tokens.spaceXxs })
+                  .backgroundColor(this.autoReviewToneWash(view.tone))
+                  .borderRadius(Tokens.radiusCapsule)
+                  .id('todo.detail.auto_review.outcome')
+              }
+              if (view.dedupJoined) {
+                Text(tr('auto_review_dedup_joined'))
+                  .fontSize(Tokens.typeSize('caption', nativeEnvironment.isCompactSlab))
+                  .minFontScale(Tokens.typeMinScale('caption'))
+                  .maxFontScale(Tokens.typeMaxScale('caption'))
+                  .fontColor(Colors.secondary)
+                  .padding({ left: Tokens.spaceXs, right: Tokens.spaceXs, top: Tokens.spaceXxs, bottom: Tokens.spaceXxs })
+                  .backgroundColor(Colors.control)
+                  .borderRadius(Tokens.radiusCapsule)
+                  .id('todo.detail.auto_review.dedup')
+              }
+            }.width('100%')
+
+            if (this.autoReviewMetadataLine(view)) {
+              Text(this.autoReviewMetadataLine(view))
+                .fontSize(Tokens.typeSize('caption', nativeEnvironment.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('caption'))
+                .maxFontScale(Tokens.typeMaxScale('caption'))
+                .fontFeature(Tokens.tabularNumerals)
+                .fontColor(Colors.secondary)
+                .width('100%')
+                .id('todo.detail.auto_review.meta')
+            }
+          }
+          .layoutWeight(1)
+          .alignItems(HorizontalAlign.Start)
+
+          SymbolGlyph(this.isAutoReviewExpanded() ? Symbols.up : Symbols.down)
+            .fontSize('12vp')
+            .fontColor([Colors.secondary])
+            .accessibilityLevel('no')
+        }
+        .width('100%')
+        .alignItems(VerticalAlign.Center)
+      }
+        .width('100%')
+        .padding(0)
+        .backgroundColor(Color.Transparent)
+        .accessibilityText(tr('auto_review_title'))
+        .accessibilityDescription(tr(this.isAutoReviewExpanded() ? 'control_expanded' : 'control_collapsed'))
+        .onClick(() => this.toggleAutoReviewExpanded())
+        .id('todo.detail.auto_review.toggle')
+
+      if (this.isAutoReviewExpanded()) {
+        Divider().strokeWidth(0.5).color(Colors.divider)
+        if (view.findings) {
+          Column() {
+            MarkdownText({
+              text: view.findings,
+              chatReply: true,
+              onLink: (address: string) => this.onLink(address)
+            })
+          }
+            .width('100%')
+            .alignItems(HorizontalAlign.Start)
+            .id('todo.detail.auto_review.findings')
+        }
+        if (view.error) {
+          Text(view.error)
+            .fontSize(Tokens.typeSize('caption', nativeEnvironment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('caption'))
+            .maxFontScale(Tokens.typeMaxScale('caption'))
+            .fontColor(Colors.working)
+            .width('100%')
+            .padding(Tokens.spaceS)
+            .backgroundColor(Colors.workingWash)
+            .borderRadius(Tokens.radiusControl)
+            .id('todo.detail.auto_review.error')
+        }
+        if (!view.findings && !view.error) {
+          Text(tr(view.running ? 'auto_review_running_detail' : 'auto_review_no_notes'))
+            .fontSize(Tokens.typeSize('secondary', nativeEnvironment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
+            .fontColor(Colors.secondary)
+            .width('100%')
+            .id('todo.detail.auto_review.empty')
+        }
+      }
+    }
+    .alignItems(HorizontalAlign.Start)
+    .width('100%')
+    .padding(Tokens.spaceL)
+    .backgroundColor(Colors.surface)
+    .borderRadius(PhoneStyle.cardRadius)
+    .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(nativeEnvironment.dark), radius: PhoneStyle.cardRadius })
+    .shadow(PhoneStyle.cardElevation(nativeEnvironment.dark))
+    .id('todo.detail.auto_review')
+  }
+
   build() {
     Column({space:Tokens.spaceL}) {
       this.summary()
+      if (this.editor.askVerdict || this.editor.askSummary || this.editor.askRecommend || this.deliverableLinks().length > 0) {
+        this.conclusionSection()
+      }
+      if (this.autoReviewProjection()) {
+        this.autoReviewSection(this.autoReviewProjection()!)
+      }
       Column() {
         this.toggleRow('due','todo_detail_due')
         if (this.editor.plan.hasDue) {

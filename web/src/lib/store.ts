@@ -697,6 +697,11 @@ export function useStore<T>(select: (s: State) => T): T {
   return useSyncExternalStore(subscribe, get, get); // the third: static rendering (tests)
 }
 
+/** A restored display snapshot cannot authorize an assistant-scoped feature read. */
+export function liveAssistantProfile(): AssistantInfo | null {
+  return restoredAssistant ? null : state.assistant;
+}
+
 // The page's Offline (lib/shell.ts unreachable) as one flag, followed from every change of the state whatever is drawn:
 // a list drawn while the socket retries says Offline as the page does, not Loading… (audit item 36).
 let hubAway = false;
@@ -857,7 +862,6 @@ let authenticatedSocket: WebSocket | null = null;
 let socketToken = "";
 let retry = 0;
 let retryTimer: number | undefined;
-let sidebarTimer: ReturnType<typeof setTimeout> | undefined;
 let lastMessage = 0;
 let lastPing = 0;
 let stopped = true;
@@ -920,19 +924,6 @@ export function connect() {
   const sockOwner = credentialOwner();
   if (probeAbort && probeOwner !== sockOwner) cancelLinkProbe();
   let refreshOnHello = refresh;
-  if (cold && socketToken) {
-    // Give a fast hello the only read. If it takes longer, show the REST snapshots while waiting for the socket.
-    // The normal hello refresh still covers changes between these snapshots and the start of the event stream.
-    sidebarTimer = setTimeout(() => {
-      if (sockOwner !== credentialOwner()) return;
-      const current = () => ws === sock && sockOwner === credentialOwner();
-      // Wait for each startup read independently. To-dos can then use the saved ETag.
-      // An ETag on /assistant could make that read a 304 too.
-      const readAssistant = afterStartupRead(refreshAssistant({ coalesce: true }), refreshAssistant, current);
-      const readTodos = afterStartupRead(refreshTodos({ coalesce: true }), refreshTodos, current);
-      refreshOnHello = () => current() ? refreshState(readAssistant, readTodos) : refresh();
-    }, 250);
-  }
   directionTreeAwaitsHello(true); // its hello reads the direction tree: the screens wait for that read
   const sock = new WebSocket(`${proto}//${location.host}${BASE}/api/v1/ws?${wsQuery(socketToken, cursor, [SESSIONS_LIST_FEATURE, SESSIONS_LIST_CHANGES_FEATURE, SESSIONS_DELTA_FEATURE, SESSION_LIVE_FEATURE, ...CLIENT_FEATURES.slice(4, 7)])}`);
   ws = sock;
@@ -1035,6 +1026,15 @@ export function connect() {
     set(conn !== state.conn ? { conn, link } : { link }); // inside the grace: the page still looks online
     retryTimer = window.setTimeout(connect, wait);
   };
+  if (cold && socketToken) {
+    // A tunnel hello takes several round trips and arrives too late for a 250 ms head start to help.
+    // Start both reads now. Even an early hello adds at most one read per list.
+    // That read uses the ETag saved by a successful startup read when available and fetches the full list otherwise.
+    const current = () => ws === sock && sockOwner === credentialOwner();
+    const readAssistant = afterStartupRead(refreshAssistant({ coalesce: true }), refreshAssistant, current);
+    const readTodos = afterStartupRead(refreshTodos({ coalesce: true }), refreshTodos, current);
+    refreshOnHello = () => current() ? refreshState(readAssistant, readTodos) : refresh();
+  }
 }
 
 const setLinkError = (reason: string) => {
@@ -1089,7 +1089,6 @@ export function disconnect() {
   fastTries = 0;
   // a reconnect scheduled after a drop would otherwise fire connect(), which clears stopped (signed out: an empty token)
   clearTimeout(retryTimer);
-  clearTimeout(sidebarTimer);
   back();
   ws?.close();
   ws = null;
@@ -1121,6 +1120,11 @@ export function checkSocket() {
 setInterval(() => checkSocket(), 5_000);
 if (typeof document !== "undefined") {
   document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState !== "visible") return;
+    // A card may have ended while this tab was hidden (another device answered it, a review superseded it). The
+    // websocket push can be missed while frozen; a cheap list reconciliation on return retires it before the owner
+    // presses a button that can no longer work.
+    void refreshTodos({ coalesce: true });
     if (!pageInFront()) return;
     if (pushedHidden) todosPushed();
     if (!stopped && (!ws || Date.now() - lastMessage > 40_000)) connect();
@@ -1189,7 +1193,6 @@ function onMessage(msg: Record<string, unknown>, refreshOnHello: () => Promise<v
   cursor = msg.type === "hello" ? afterHello(cursor, msg) : afterEvent(cursor, msg);
   switch (msg.type) {
     case "hello": {
-      clearTimeout(sidebarTimer);
       receiptOwner = msg.message_send_state === 1 ? credentialOwner() : undefined;
       setPublishedImageLimits(msg.image_limits);
       setCompatibilityFeatures(Array.isArray(msg.features) ? msg.features as string[] : []);

@@ -226,8 +226,12 @@ func (s *Service) setArchived(ctx context.Context, machine, id string, on bool, 
 }
 
 func (s *Service) afterConversationArchived(ctx context.Context, machine, id string) {
+	recordSessionSeenAt(s, ctx, machine, id, time.Time{})
 	_ = s.call(ctx, machine, "assistant.cache_clear", map[string]any{"session_id": id}, nil)
 	s.handOverArchivedSide(ctx, id)
+	if database, ok := s.store().(*db.DB); ok {
+		_, _ = database.PauseConversationShares(context.WithoutCancel(ctx), machine, id, "conversation_archived")
+	}
 }
 
 // unarchiveOnSend brings an archived conversation back when something is sent to it (the user from the app,
@@ -381,13 +385,11 @@ type relayMsg struct {
 	// as before, its hand-over stays queued until it expires, and the one it answers stays delivered.
 	Handover string `json:"handover,omitempty"`
 	Answers  string `json:"answers,omitempty"`
-	// DeferredWake marks a message in relayState.Later that was meant to wake its receiver and was held back by the
-	// per-sender wake cap (conversation_fanout.go, #14352). Explicit wake: false messages keep this false and are never
-	// woken on their own. A version that does not know it drops it on its next save: the message stays quiet until the
-	// receiver's next message, as before.
+	// DeferredWake marks a message in relayState.Later held back by the per-sender wake cap (conversation_fanout.go, #14352).
+	// NoWake marks an explicit wake: false silent send, skipped by keptwatch/relay_kept; older versions ignore it and see zero LookBy.
 	DeferredWake bool `json:"deferred_wake,omitempty"`
-	// LookBy: when a message conversation_send kept (relayState.Later) is to have been read; LookByTold: its receiver's
-	// custodian was told it was not (keptwatch, #22428). An older version drops them: the message waits unwatched.
+	NoWake       bool `json:"no_wake,omitempty"`
+	// LookBy/LookByTold track 24h unread notices for watched kept sends (keptwatch, #22428); older versions drop them.
 	LookBy     time.Time `json:"look_by,omitzero"`
 	LookByTold bool      `json:"look_by_told,omitempty"`
 	// laterID is the row id in assistant_relay_later when dedicated persistence is active; unexported so JSON and sameRelayValue ignore it.
@@ -1594,7 +1596,9 @@ func (s *Service) drainRelays(machine string, list []proto.Session) {
 		// turned off (supervise_switch.go); the switch applies to them as soon as they are listed again.
 		go s.cancelNodeSupervision(context.Background(), machine, slices.Clone(list))
 	}
-	leads := s.queueLeads(context.Background())
+	ctx := context.Background()
+	cfg := s.settings(ctx)
+	leads := s.queueLeads(ctx)
 	placeholders := make([]bool, len(list))
 	undeliveredWaiting := make([]bool, len(list))
 	for i := range list {
@@ -1603,7 +1607,7 @@ func (s *Service) drainRelays(machine string, list []proto.Session) {
 		} else if list[i].Assistant && list[i].Cwd == "" && list[i].Space == "" {
 			placeholders[i] = s.isLogicalOfflineRow(list[i])
 		}
-		undeliveredWaiting[i] = s.hasWaitingUndelivered(list[i].SessionID) || s.directionClearInProgress(context.Background(), machine, list[i].SessionID)
+		undeliveredWaiting[i] = s.hasWaitingUndelivered(list[i].SessionID) || s.directionClearInProgress(ctx, machine, list[i].SessionID) || s.isShadowedAssistant(cfg, machine, list[i].SessionID)
 	}
 	b := &s.relays
 	b.mu.Lock()
@@ -2141,6 +2145,7 @@ func (s *Service) lookupConversationOnMachines(ctx context.Context, machines []s
 			return c, nil
 		}
 	}
+	found = s.dedupeAssistantConversations(s.settings(ctx), found)
 	switch len(found) {
 	case 1:
 		return found[0], nil
@@ -2158,28 +2163,24 @@ func (s *Service) conversations(ctx context.Context, withArchived bool, space st
 // computers, excluding spaces denied to cross-space readers (DenyMainRead).
 func (s *Service) conversationsInScope(ctx context.Context, withArchived bool, callerSpace string, scope spaceprofile.ListScope) (list []proto.Session, main string) {
 	here := s.settings(ctx)
-	seen := map[[2]string]bool{}
 	for _, machine := range s.assistantMachines(ctx, here) {
 		if machine == "" {
 			continue
 		}
 		all, _ := s.sessions(ctx, machine)
 		for _, c := range all {
-			mid := cmp.Or(c.MachineID, machine)
-			key := [2]string{s.canonical(mid), c.SessionID}
-			if seen[key] || !c.Assistant || c.IsDeleted() || (!withArchived && c.Archived) {
+			if !c.Assistant || c.IsDeleted() || (!withArchived && c.Archived) {
 				continue
 			}
 			targetSpace := spaceOf(c)
 			if s.crossSpaceDenied(ctx, callerSpace, targetSpace) || !listScopeIncludes(scope, targetSpace) {
 				continue
 			}
-			c.MachineID = mid
-			seen[key] = true
+			c.MachineID = cmp.Or(c.MachineID, machine)
 			list = append(list, c)
 		}
 	}
-	return list, here.Main
+	return s.dedupeAssistantConversations(here, list), here.Main
 }
 
 func listScopeIncludes(scope spaceprofile.ListScope, raw string) bool {
@@ -2311,6 +2312,7 @@ func (s *Service) toolConversationRead(ctx context.Context, self string, args js
 	var a struct {
 		ID    string `json:"id"`
 		Turns int    `json:"turns"`
+		transcriptReadOptions
 	}
 	_ = json.Unmarshal(args, &a)
 	c, err := s.accessibleConversation(ctx, self, a.ID)
@@ -2327,7 +2329,7 @@ func (s *Service) toolConversationRead(ctx context.Context, self string, args js
 		return "", err
 	}
 	head := fmt.Sprintf("「%s」 %s (%s)", conversationName(c, s.settings(ctx).Main), c.SessionID, stateNames[c.State])
-	return transcriptText(head, sessionLink(s.webBase(ctx), c.MachineID, c.SessionID, true), res.Items), nil
+	return readTranscriptText(ctx, head, sessionLink(s.webBase(ctx), c.MachineID, c.SessionID, true), res.Items, a.transcriptReadOptions), nil
 }
 
 func (s *Service) toolConversationRename(ctx context.Context, self string, args json.RawMessage) (string, error) {
@@ -2617,15 +2619,15 @@ func (s *Service) toolConversationSend(ctx context.Context, self string, args js
 		return "", err
 	}
 	if later {
-		// Explicit wake: false: kept for the receiver, never woken on its own (relay_later.go, #11614).
-		n, ok := s.keepRelayLater(c.SessionID, relayMsg{From: self, FromTitle: from, Tool: "conversation_send", Text: a.Text, At: time.Now().UTC()})
+		// Explicit wake: false: kept silently for the receiver, never woken on its own and unwatched by relay_kept (#11614).
+		n, ok := s.keepRelayLater(c.SessionID, relayMsg{From: self, FromTitle: from, Tool: "conversation_send", Text: a.Text, At: time.Now().UTC(), NoWake: true})
 		if !ok {
 			return "", errors.New("not kept: the relay state could not be read or saved; try again shortly")
 		}
 		s.spawnReported(self, c.SessionID) // a quiet report still answers the conversation that opened this one
 		s.publish(ctx)                     // the receiver shows it waiting above its composer
-		return fmt.Sprintf("Kept for %q without waking it (%d kept there): it goes in with the next message that conversation gets for anything else. No reply will come from it; no need to send it again. Still unread in %d hours, the conversation that answers for it is told.",
-			conversationName(c, s.settings(ctx).Main), n, int(keptwatch.LookBy.Hours())), nil
+		return fmt.Sprintf("Kept for %q without waking it (%d kept there): it goes in with the next message that conversation gets for anything else. No reply will come from it; no need to send it again.",
+			conversationName(c, s.settings(ctx).Main), n), nil
 	}
 	fanoutChecked, fanoutAccepted := false, false
 	var fanoutPrev time.Time

@@ -315,8 +315,11 @@ function isUserMessage(i: Item) {
 
 /** A runtime can replay one accepted input under a new transcript record. Keep its latest record for display,
  *  without deleting the earlier work or treating equal words from distinct sends as the same input. All blocks
- *  of a record stay together; a queued record may also contain separate sends with their own client IDs. */
-function withoutReplayedInputs(items: Item[]): Item[] {
+ *  of a record stay together; a queued record may also contain separate sends with their own client IDs.
+ *  A message Claude Code took back before answering it (Item.withdrawn, #24231) is left out too: the model never had it,
+ *  so it is neither a sent message nor the start of a turn that waits for a reply. Its items stay in the transcript. */
+function withoutReplayedInputs(all: Item[]): Item[] {
+  const items = all.some((it) => it.withdrawn) ? all.filter((it) => !it.withdrawn) : all;
   const records = new Map<string, string>();
   for (const it of items) {
     if (isUserMessage(it) && it.client_msg_id && !injectedOf(it)) records.set(it.client_msg_id, it.id.split("#")[0]);
@@ -1331,6 +1334,37 @@ export function withoutTrailingEmptyResponse(lines: ChatLine[]): ChatLine[] {
   const last = lines.at(-1);
   if (!last || last.kind !== "segment" || !last.seg.emptyResponse) return lines;
   return [...lines.slice(0, -1), { ...last, seg: { ...last.seg, emptyResponse: undefined } }];
+}
+
+/** The key a top-level segment's emptyResponse is confirmed under: the line and the message it answers. */
+export function emptyResponseKey(line: ChatLine): string | undefined {
+  if (line.kind !== "segment" || !line.seg.emptyResponse || !line.seg.user) return undefined;
+  return `${line.id}|${line.seg.user.id}`;
+}
+
+/** The top-level segments marked emptyResponse whose message `unconfirmed` holds: turns this page saw open that ended
+ *  without their reply in hand. They need not be the last line: a new message sent, queued or worked on right after
+ *  pushes an unconfirmed turn up the timeline before its reply has been read. */
+export function unconfirmedEmptyResponses(lines: ChatLine[], unconfirmed: (userId: string) => boolean): string[] {
+  const keys: string[] = [];
+  for (const line of lines) {
+    const key = emptyResponseKey(line);
+    if (key && line.kind === "segment" && unconfirmed(line.seg.user!.id)) keys.push(key);
+  }
+  return keys;
+}
+
+/** Clears emptyResponse on the top-level segments whose key is in `keys` while their confirming read is in flight. */
+export function withoutEmptyResponses(lines: ChatLine[], keys: ReadonlySet<string>): ChatLine[] {
+  if (!keys.size) return lines;
+  let changed = false;
+  const out = lines.map((line) => {
+    const key = emptyResponseKey(line);
+    if (!key || !keys.has(key) || line.kind !== "segment") return line;
+    changed = true;
+    return { ...line, seg: { ...line.seg, emptyResponse: undefined } };
+  });
+  return changed ? out : lines;
 }
 
 /** Several recaps in a row (nothing else between) are one line, keeping the first one's id. */

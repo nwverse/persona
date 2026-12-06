@@ -7,7 +7,7 @@ import { createContext, lazy, Suspense } from "react";
 import { openAgent, openTask } from "../../lib/handoff";
 import { field, sentByPersona, startFailure, type DisplayLine, type FeedItem, type TaskPlan } from "../../lib/feed";
 import { startFailureCardLine } from "../../lib/start-failure";
-import { interruption, todoStatusLabel, TODO_STATUS_INFO, type Todo, type TodoAgent, type TodoStatus } from "../../lib/todos";
+import { interruption, isSupersededFailedStart, todoStatusLabel, TODO_STATUS_INFO, type Todo, type TodoAgent, type TodoStatus } from "../../lib/todos";
 import { stateOf, when } from "../../lib/format";
 import { stateName } from "../../lib/state-labels";
 import { taskSessionLookup, useStore, type State } from "../../lib/store";
@@ -99,20 +99,44 @@ export interface Handoff {
   quotaNote?: string;
   /** The task has no Agent and never will: closed before one started, or removed since (no `todo`). */
   ended?: boolean;
+  /** Covered by an existing or replacement to-do (superseded failed start or plan overlap), or skipped in a plan. */
+  covered?: boolean;
+  /** Plan task was skipped without a covering to-do target. */
+  skipped?: boolean;
+  /** Plan task was skipped/covered before dispatch rather than started. */
+  planSkipped?: boolean;
+  /** Covering to-do id to open when clicked. */
+  coveredTodoId?: string;
+  /** Covering to-do title, when known. */
+  coveredTodoTitle?: string;
   taskStatus?: TodoStatus;
 }
 
 /** A task's cards: one per Agent the hand-off went to (handoffAgents), or one for the task while it has none: starting,
- *  why it did not start, or gone (removed since). `planned`: the plan's task, for its title and error before the to-do
+ *  why it did not start, covered by another task, or gone (removed since). `planned`: the plan's task, for its title and error before the to-do
  *  arrives (or after it was removed); `superseded`: a later plan continues its to-do, so with no Agent of its own the
  *  card shows the to-do's latest rather than starting for ever. `loaded`: the to-do list is in, so a to-do it lacks is
  *  gone rather than on its way. `since`: the card's feed line's time; `slack`: how long before it its Agents may be linked
  *  (TASK_LINE_SLACK_MS for a standalone task line, none for a plan's). */
-export function taskHandoffs(todo: Todo | undefined, planned: { key: string; title: string; error?: string; todoId?: string; superseded?: boolean; placementWait?: string; quotaNote?: string } | undefined, wake: HandoffWake, plans: Record<string, TaskPlan>, loaded = true, since?: string, slack = 0): Handoff[] {
+export function taskHandoffs(todo: Todo | undefined, planned: { key: string; title: string; error?: string; todoId?: string; superseded?: boolean; coveredBy?: { id?: string; title?: string }; placementWait?: string; quotaNote?: string } | undefined, wake: HandoffWake, plans: Record<string, TaskPlan>, loaded = true, since?: string, slack = 0): Handoff[] {
   // a task made of a running Agent, or resumed: its Agent may be linked before the line; one a plan started never is
   const shown = handoffAgents(todo?.agents ?? [], since, wake === "active" || wake === "resumed" || Boolean(planned?.superseded), slack);
   if (todo && shown.length > 0) {
     return shown.map((a) => ({ key: `${a.machine_id}/${a.session_id}`, title: todo.title, wake, mid: a.machine_id, sid: a.session_id, agentTitle: a.title, todo: todo.id, quotaNote: planned?.quotaNote }));
+  }
+  const viewSuperseded = Boolean(todo && isSupersededFailedStart(todo));
+  if (viewSuperseded || planned?.coveredBy) {
+    const targetId = todo?.view?.line?.args?.todo_id?.trim() || planned?.coveredBy?.id?.trim() || undefined;
+    const targetTitle = todo?.view?.line?.args?.todo_title?.trim() || planned?.coveredBy?.title?.trim() || undefined;
+    return [{
+      key: todo ? `todo:${todo.id}` : (planned?.key ?? "task"),
+      title: todo?.title ?? planned?.title ?? "",
+      wake: wake === "started" ? "created" : wake,
+      todo: todo?.id,
+      covered: true,
+      coveredTodoId: targetId,
+      coveredTodoTitle: targetTitle,
+    }];
   }
   const failure = ((todo ? whyNotStarted(todo, plans) : undefined) ?? planned?.error)?.trim();
   const ended = !failure && (todo ? Boolean(todo.done_at) : Boolean(planned?.todoId) && loaded);
@@ -148,17 +172,32 @@ export function HandoffCard({ handoff, row, carriedOver }: { handoff: Handoff; r
   const agent = mid && sid ? { mid, sid } : undefined;
   const session = useStore((s) => (agent ? sessionIn(s, agent.mid, agent.sid) : undefined));
   const todoItem = useStore((s) => (todo ? s.todos.find((x) => x.id === todo) : undefined));
+  const covered = !agent && Boolean(handoff.covered || (todoItem && isSupersededFailedStart(todoItem)));
+  const coveredTargetId = covered ? (handoff.coveredTodoId || todoItem?.view?.line?.args?.todo_id?.trim() || undefined) : undefined;
+  const coveredFallbackTitle = useStore((s) =>
+    covered && coveredTargetId && !handoff.coveredTodoTitle && !todoItem?.view?.line?.args?.todo_title
+      ? s.todos.find((x) => x.id === coveredTargetId)?.title
+      : undefined,
+  );
+  const coveredTargetTitle = covered
+    ? (handoff.coveredTodoTitle || todoItem?.view?.line?.args?.todo_title?.trim() || coveredFallbackTitle?.trim() || undefined)
+    : undefined;
   const result = todoItem?.result_report;
   const closed = Boolean(todoItem?.done_at);
   const linkedAgent = agent ? todoItem?.agents?.find((a) => a.machine_id === agent.mid && a.session_id === agent.sid) : undefined;
   useNow(60_000, Boolean(agent)); // "last active" moves on by the minute
-  const title = session?.title?.trim() || handoff.agentTitle?.trim() || handoff.title || t("assistant-tasks.task_fallback");
-  const interactive = Boolean(agent || todo);
-  const badge = carriedOver || failure && !interactive && (wake === "created" || wake === "started")
-    ? undefined
-    : t(`assistant-tasks.handoff_wake_${wake}`);
+  // the task's own words lead (P6 N1, the owner 2026-12-06): the Agent's session title, often a branch-like code
+  // name, is in the row's tooltip and on the Agent's page
+  const agentTitle = session?.title?.trim() || handoff.agentTitle?.trim() || "";
+  const title = handoff.title?.trim() || agentTitle || t("assistant-tasks.task_fallback");
+  const interactive = Boolean(agent || (covered ? (coveredTargetId || todo) : todo));
+  // the chip says only where the Agent came from (P6 N2, the owner 2026-12-06): it was running already, or it carries
+  // on a task. New, Started and Resumed said what the state column says, so they are gone.
+  const fromBefore = wake === "active" || wake === "continuation";
+  const badge = !carriedOver && !covered && fromBefore ? t(`assistant-tasks.handoff_wake_${wake}`) : undefined;
   const open = () => {
     if (agent) openAgent(agent.mid, agent.sid);
+    else if (covered && coveredTargetId) openTask(coveredTargetId);
     else if (todo) openTask(todo);
   };
   const state = session ? stateOf(session) : undefined;
@@ -174,60 +213,76 @@ export function HandoffCard({ handoff, row, carriedOver }: { handoff: Handoff; r
       .find((ts): ts is string => Boolean(ts && Number.isFinite(Date.parse(ts))))
     : undefined;
   const active = lastActive(session, Date.now(), phone) ?? (fallbackAt ? lastActive({ updated_at: fallbackAt }, Date.now(), phone) : undefined);
-  const meta = carriedOver ? (
-    <span data-handoff-state={handoff.taskStatus} className="truncate text-[12px] leading-4 text-ink-2">
-      {todoItem && handoff.taskStatus ? todoStatusLabel(todoItem, handoff.taskStatus) : handoff.ended ? t("assistant-tasks.handoff_gone") : null}
-    </span>
-  ) : agent ? (
-    <>
-      {active ? (
-        <>
-          <Icon name="history" size={12} className="shrink-0 text-ink-2" />
-          <span className="truncate text-[12px] leading-4 text-ink-2">{active}</span>
-        </>
-      ) : (
-        <span className="truncate text-[12px] leading-4 text-ink-3">{t("assistant-tasks.handoff_not_active")}</span>
-      )}
-      {(cut || state || closedFallback) && <span aria-hidden className="shrink-0 text-[12px] leading-4 text-ink-3">·</span>}
-      {cut ? (
-        <span data-handoff-interrupted className="inline-flex min-w-0 items-center gap-1 text-xs text-red">
-          <Icon name="info" size={12} className="shrink-0" />
-          <span className="truncate">{`${TODO_STATUS_INFO.interrupted.label} · ${cut.reason}`}</span>
-        </span>
-      ) : state ? (
-        <span data-handoff-state={state} className={cx("inline-flex shrink-0 items-center gap-1 text-[12px] leading-4", state === "needs_you" ? "text-status-needs-ink" : "text-ink-2")}>
-          <StatusMark state={state} size="sm" label={false} />
-          {stateName(state)}
-        </span>
-      ) : closedFallback && (
-        <span data-handoff-state="done" className="inline-flex shrink-0 items-center gap-1 text-xs leading-4 text-ink-2">
-          <Icon name="check" size={12} className="shrink-0" />
-          {TODO_STATUS_INFO.done.label}
-        </span>
-      )}
-    </>
-  ) : failure ? (
-    <span data-handoff-failure className="min-w-0 break-words text-[12px] leading-4 text-red">
-      {startFailureCardLine(failure, interactive)}
-    </span>
-  ) : handoff.ended ? (
-    <span className="truncate text-[12px] leading-4 text-ink-3">{todo ? t("assistant-tasks.handoff_closed") : t("assistant-tasks.handoff_gone")}</span>
-  ) : queued || placement ? (
-    <span data-handoff-state={queued ? "queued" : undefined} className="min-w-0 break-words text-xs text-ink-2">
-      {queued ? stateName("queued") : placement}{queued && placement && ` · ${placement}`}
-    </span>
-  ) : (
-    <span className="truncate text-[12px] leading-4 text-ink-3">{reason === "rest" ? stateName("not_started") : t("assistant-tasks.starting_agent")}</span>
-  );
+  // A progress row (P6 Q3, the owner 2026-12-06): the state's mark, the title, a second line saying when it last moved
+  // or what holds it, the state word in a right-hand column and a fixed end slot (task-cards.md §3.2, D1)
+  const doneMark = <StatusMark state="done" size="sm" label={false} />;
+  const quietMark = <StatusMark state="idle" size="sm" label={false} />;
+  const errorMark = <StatusMark state="error" size="sm" label={false} />;
+  let mark = quietMark;
+  let word: string | undefined;
+  let wordState: string | undefined;
+  let wordTone = "text-ink-2";
+  let sub: React.ReactNode = null;
+  let finished = false;
+  if (carriedOver) {
+    word = todoItem && handoff.taskStatus ? todoStatusLabel(todoItem, handoff.taskStatus) : handoff.ended ? t("assistant-tasks.handoff_gone") : undefined;
+    wordState = handoff.taskStatus;
+  } else if (agent) {
+    const time = active ?? t("assistant-tasks.handoff_not_active");
+    if (cut) {
+      mark = errorMark;
+      word = TODO_STATUS_INFO.interrupted.label;
+      wordTone = "font-medium text-red";
+      sub = <span data-handoff-interrupted className="min-w-0 truncate text-red">{cut.reason}</span>;
+    } else if (state) {
+      mark = <StatusMark state={state} size="sm" label={false} />;
+      word = stateName(state);
+      wordState = state;
+      if (state === "needs_you") wordTone = "font-medium text-status-needs-ink";
+      sub = <span className="min-w-0 truncate">{time}</span>;
+    } else if (closedFallback) {
+      mark = doneMark;
+      word = TODO_STATUS_INFO.done.label;
+      wordState = "done";
+      finished = true;
+      sub = <span className="min-w-0 truncate">{time}</span>;
+    } else {
+      // linked, its session not in yet: the state column says what the "Started" chip used to (D1, "Starting")
+      word = t("assistant-tasks.starting_agent");
+      wordState = "starting";
+      sub = active ? <span className="min-w-0 truncate">{active}</span> : null;
+    }
+  } else if (covered) {
+    sub = (
+      <span data-handoff-state="covered" className="min-w-0 truncate">
+        {handoff.skipped && !coveredTargetId && !coveredTargetTitle
+          ? t("assistant-tasks.handoff_skipped")
+          : coveredTargetTitle
+            ? t("assistant-tasks.handoff_covered_by", { title: coveredTargetTitle })
+            : t("assistant-tasks.handoff_covered")}
+      </span>
+    );
+    mark = doneMark;
+  } else if (failure) {
+    mark = errorMark;
+    word = stateName("failed");
+    wordTone = "font-medium text-red";
+    sub = <span data-handoff-failure className="min-w-0 break-words text-red">{startFailureCardLine(failure, interactive)}</span>;
+  } else if (handoff.ended) {
+    sub = <span className="min-w-0 truncate text-ink-3">{todo ? t("assistant-tasks.handoff_closed") : t("assistant-tasks.handoff_gone")}</span>;
+  } else if (queued || placement) {
+    word = queued ? stateName("queued") : undefined;
+    wordState = queued ? "queued" : undefined;
+    sub = placement ? <span className="min-w-0 break-words">{placement}</span> : null;
+  } else {
+    word = reason === "rest" ? stateName("not_started") : t("assistant-tasks.starting_agent");
+  }
   const body = (
     <>
-      {/* the hand-off's mark: a tile as the design system draws a row's icon (a row in a group: the mark alone) */}
-      <span className={cx("flex size-7 shrink-0 items-center justify-center text-ink-2", !row && "rounded-control bg-field")}>
-        <Icon name="cornerDownRight" size={row ? 14 : 15} stroke={2} />
-      </span>
-      <span className="flex min-w-0 flex-1 flex-col gap-1">
+      <span data-handoff-mark className="flex size-5 shrink-0 items-center justify-center">{mark}</span>
+      <span className="flex min-w-0 flex-1 flex-col gap-0.5">
         <span className="flex min-w-0 items-center gap-2">
-          <span className="min-w-0 truncate text-sm leading-5 font-semibold text-ink">{title}</span>
+          <span className="min-w-0 truncate text-meta leading-5 font-medium text-ink">{title}</span>
           {badge && (
             // the design system's quiet chip (an outlined, upper-case black pill read as an alarm, the owner 2026-12-04)
             <span data-handoff-wake={wake} className="shrink-0 rounded-chip bg-field px-1.5 py-px text-submeta font-medium whitespace-nowrap text-ink-2">
@@ -235,30 +290,31 @@ export function HandoffCard({ handoff, row, carriedOver }: { handoff: Handoff; r
             </span>
           )}
         </span>
-        {(carriedOver || !result) && <span className="flex min-w-0 items-center gap-1.5">{meta}</span>}
+        {sub && (carriedOver || !result) && <span className="flex min-w-0 items-center gap-1.5 text-label leading-4 text-ink-2">{sub}</span>}
         {handoff.quotaNote && <span className="break-words text-label text-ink-2">{handoff.quotaNote}</span>}
       </span>
+      {word && <span data-handoff-state={wordState} className={cx("max-w-[40%] shrink-0 truncate text-label", wordTone)}>{word}</span>}
       {interactive && (
-        <span className={cx("flex size-6 shrink-0 items-center justify-center", row && "opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100")}>
-          <Icon name="arrowUpRight" size={16} stroke={2} className="text-ink-2 transition-transform duration-150 group-hover:translate-x-0.5 group-hover:text-ink" />
+        <span data-handoff-slot className="flex size-5 shrink-0 items-center justify-center">
+          <Icon name={finished ? "check" : "chevronRight"} size={14} stroke={2.2} className={finished ? "text-green" : "text-ink-3 transition-colors group-hover:text-ink"} />
         </span>
       )}
     </>
   );
-  // a card of its own: cindy's 16 px padding and 14 px gap, a phone's narrower card giving them back to the words; a
-  // group's row: the group card's rows, a hairline between them (HandoffGroup.tsx)
-  const look = row
-    ? "flex w-full min-w-0 items-center gap-3 px-3.5 py-2.5 text-left transition-colors hover:bg-hover"
-    : "flex w-full min-w-0 items-center gap-3 rounded-card bg-surface p-3 text-left shadow-card sm:gap-3.5 sm:p-4";
+  // one row: in a group's card a hairline between rows (HandoffGroup.tsx); alone, the same row in a card of its own
+  const look = cx(
+    "flex min-h-11 w-full min-w-0 items-center gap-2.5 px-3.5 py-2 text-left transition-colors hover:bg-hover",
+    !row && "rounded-card bg-surface shadow-card",
+  );
   const data = { "data-handoff-card": agent ? `${agent.mid}/${agent.sid}` : todo ? `todo:${todo}` : handoff.key };
   if (!interactive) return <div {...data} className={look}>{body}</div>;
   const card = (
     <button
       type="button"
       {...data}
-      title={agent ? `${title} · ${shortSessionId(agent.sid)}` : title}
+      title={agent ? `${agentTitle || title} · ${shortSessionId(agent.sid)}` : title}
       onClick={open}
-      className={cx(look, result && "shadow-none", row ? "group focus-visible:outline-none focus-visible:bg-hover" : "group card-interactive focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ink focus-visible:ring-offset-2 focus-visible:ring-offset-canvas")}
+      className={cx(look, result && "shadow-none", row ? "group focus-visible:outline-none focus-visible:bg-hover" : "group focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ink focus-visible:ring-offset-2 focus-visible:ring-offset-canvas")}
     >
       {body}
     </button>
@@ -267,7 +323,7 @@ export function HandoffCard({ handoff, row, carriedOver }: { handoff: Handoff; r
   return (
     <div data-task-result-surface="card" className={row ? "min-w-0" : "min-w-0 rounded-card bg-surface shadow-card"}>
       {card}
-      <div className={row ? "px-3.5 pb-2.5 pl-[52px]" : "px-3 pb-3 pl-14 sm:pl-16"}>
+      <div className="px-3.5 pb-2.5 pl-11">
         <Suspense fallback={result.reason && <span className="text-label text-ink-2">{result.reason}</span>}>
           <LazyTaskResultStatus todo={todoItem} />
         </Suspense>
@@ -276,8 +332,9 @@ export function HandoffCard({ handoff, row, carriedOver }: { handoff: Handoff; r
   );
 }
 
-/** Minimum number of cards in a hand-off group before it defaults to a compact collapsible summary (#17766). */
-export const HANDOFF_COLLAPSE_MIN = 3;
+/** How many hand-offs share one card under a head that counts them (#17766; two since P6 N3, the owner 2026-12-06):
+ *  one is a row in a card of its own. */
+export const HANDOFF_COLLAPSE_MIN = 2;
 
 /** Scoped expand/collapse memory for hand-off groups inside a conversation so a live batch growing from a single feed
  *  item into a consecutive run keeps the user's toggle without leaking across conversations or tests. */

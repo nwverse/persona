@@ -25,6 +25,10 @@ PUT /api/v1/admin/owner-subjects/{subject} # trusted authentication subject rena
 GET /api/v1/admin/devices/{credential_id}/owner # credential authentication binding
 PUT /api/v1/admin/devices/{credential_id}/owner # credential authentication binding
 DELETE /api/v1/admin/devices/{credential_id}/owner # credential withdrawal
+GET /api/v1/admin/managers/{id}/owner # manager-to-owner sharing binding
+PUT /api/v1/admin/managers/{id}/owner # manager-to-owner sharing binding
+DELETE /api/v1/admin/managers/{id}/owner # manager-to-owner sharing unbind
+DELETE /api/v1/admin/shares/{share_id} # audited administrator share revocation and owner notification
 GET /api/v1/admin/machines
 GET /api/v1/admin/mesh
 GET /api/v1/admin/network
@@ -47,6 +51,7 @@ GET /api/v1/fleet
 GET /api/v1/health
 GET /api/v1/health/deep
 GET /api/v1/ready
+GET /api/v1/hub/errors/summary # hub process diagnostics
 GET /api/v1/hub/recovery # hub installation administration: read-only whole-install inventory
 GET /api/v1/hub/update
 GET /api/v1/hub/update/backup-scope # hub installation administration: declared local backup metadata

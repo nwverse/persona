@@ -36,10 +36,10 @@ import { Icon, type IconName } from "../../ui/icons";
 import { Markdown } from "../../ui/Markdown";
 import type { MenuItem } from "../../ui/menu-model";
 import { ANSWERED_LIST_MAX, cardFold, cardLine, nextWaiting, showsAnswered } from "./dock";
-import { useCardCut } from "./card-cut";
+import { useCardCut, useFitsAboveRow } from "./card-cut";
 import { FoldRow } from "./FoldRow";
 import { answeredShown, answeredTally, keptAnswers, latestAnswer, nextRun, runPosition, tallyDetail, answeredHideAt } from "./card-stack";
-import { CardText } from "./CardDetails";
+import { CardDetails, CardText, WholeText } from "./CardDetails";
 import { agentName, sessionAgent } from "../../lib/agent-kind";
 import { conversationRoute } from "../../lib/conversation-page";
 import { cardState, requestRoute } from "../../lib/card-focus";
@@ -51,6 +51,7 @@ import { t } from "../../i18n";
 import { StatusMark } from "../../ui/StatusMark";
 import { InteractionMarks, ModuleCard, useCardRenderer } from "../../core/ChatSlots";
 import { useComposition } from "../../lib/ime";
+import { ContextView } from "../../ui/ContextView";
 import { ErrorNotice } from "../../ui/ErrorNotice";
 import { reportBoundary } from "../../lib/error-hook";
 import { isChunkError } from "../PageBoundary";
@@ -666,7 +667,7 @@ export function QuestionCard({ ix, canApprove, onAnswer }: { ix: Interaction; ca
         return;
       }
       const el = e.target instanceof Element ? e.target : null;
-      if (el && (el.closest(EDITABLE) || (el as HTMLElement).isContentEditable || (el.closest("[data-card-keys]") ?? root) !== root)) return;
+      if (el && (el.closest(EDITABLE) || el.closest("[data-context-view]") || (el as HTMLElement).isContentEditable || (el.closest("[data-card-keys]") ?? root) !== root)) return;
       const opt = q.options?.[Number(e.key) - 1];
       if (!opt || (localOnly && opt.action !== "defer")) return;
       e.preventDefault();
@@ -807,6 +808,7 @@ export function QuestionCard({ ix, canApprove, onAnswer }: { ix: Interaction; ca
           </dl>
         </div>
       )}
+      {ix.context_view != null && <ContextView key={ix.id} raw={ix.context_view} />}
       <div key={qi} className="flex flex-col gap-1.5" style={{ animation: `fade-up 300ms ${EASE} both` }}>
         {(q.options ?? []).map((o, i) => (
           <Choice key={o.label} on={(picked[qi] ?? []).includes(o.label)} multi={q.multi_select} label={o.label} desc={o.description} pick={picks[qi]?.length ? picks[qi].includes(o.label) : q.recommend === o.label} hint={keys.focused && i < 9 ? i + 1 : undefined} disabled={localOnly && o.action !== "defer"} onClick={() => toggle(o.label)} marker row sending={busy && singleChoiceAutoSubmit && (picked[qi] ?? []).includes(o.label)} />
@@ -840,10 +842,13 @@ export function QuestionCard({ ix, canApprove, onAnswer }: { ix: Interaction; ca
   return <CardAbout.Provider value="">{card}</CardAbout.Provider>;
 }
 
+// The owner chose on 2026-12-06 that a plan's approval modes are rows, not a menu behind "Approve ▾": each says what it
+// allows, so what an approval gives is read before it is given. The one that asks most is first, as a decision's
+// recommended row is.
 const MODES = [
-  { key: "acceptEdits", label: t("chat-interactions.mode_accept_edits") },
-  { key: "bypassPermissions", label: t("chat-interactions.mode_bypass") },
-  { key: "default", label: t("chat-interactions.mode_default") },
+  { key: "default", label: t("chat-interactions.mode_default"), means: t("chat-interactions.mode_default_means") },
+  { key: "acceptEdits", label: t("chat-interactions.mode_accept_edits"), means: t("chat-interactions.mode_accept_edits_means") },
+  { key: "bypassPermissions", label: t("chat-interactions.mode_bypass"), means: t("chat-interactions.mode_bypass_means") },
 ];
 
 function PlanCard({ ix }: { ix: Interaction }) {
@@ -853,7 +858,6 @@ function PlanCard({ ix }: { ix: Interaction }) {
   const setFeedback = (text: string) => change({ ...draft, text });
   const setRejecting = (open: boolean) => change({ ...draft, open });
   const [busy, setBusy] = useState(false);
-  const menu = useMenu();
   const planThen = ix.plan_then && ix.plan_then !== "plan" && PERMISSION_MODES.some((m) => m.id === ix.plan_then) ? ix.plan_then : undefined;
   const go = async (body: Record<string, unknown>) => {
     setBusy(true);
@@ -868,6 +872,34 @@ function PlanCard({ ix }: { ix: Interaction }) {
     },
   });
   const tapGuard = useChatCardTapGuard(ix);
+  const modeSlot = useRef<HTMLDivElement>(null);
+  const rowsFit = useFitsAboveRow(modeSlot);
+  const modeRows = (
+    <ul className="flex min-w-0 flex-col gap-1.5">
+      {MODES.map((m, i) => (
+        <li key={m.key} className="flex min-w-0">
+          <button
+            type="button"
+            data-plan-mode={m.key}
+            disabled={busy}
+            onClick={() => go({ approve: true, mode: m.key })}
+            className={cx(
+              "flex min-h-11 w-full min-w-0 items-center gap-2.5 rounded-control bg-field px-3 py-1.5 text-left transition-colors enabled:hover:bg-hover disabled:opacity-45",
+              i === 0 && "ring-2 ring-inset ring-status-needs",
+            )}
+          >
+            <span className="flex min-w-0 flex-1 flex-wrap items-baseline gap-x-2.5">
+              <span className="shrink-0 text-meta font-semibold whitespace-nowrap">
+                {m.label}
+                {i === 0 && <RecommendedTag />}
+              </span>
+              <span className="min-w-0 grow text-label text-ink-2 [overflow-wrap:anywhere]">{m.means}</span>
+            </span>
+          </button>
+        </li>
+      ))}
+    </ul>
+  );
   return (
     <Card
       kicker={t("chat-interactions.plan_kicker")}
@@ -901,15 +933,14 @@ function PlanCard({ ix }: { ix: Interaction }) {
               {t("chat-interactions.request_changes")}
             </Button>
             <span className="flex items-center">
+              {/* the hub already recorded which mode follows: one approval, never a competing set (4.8) */}
               {planThen && <span className="mr-2 text-meta font-medium whitespace-nowrap text-ink-2">{modeTitle(planThen)}</span>}
-              <Button tone="primary" busy={busy} className={planThen ? undefined : "rounded-r-none"} onClick={() => go({ approve: true, mode: planThen ?? "acceptEdits" })}>
-                {t("chat-interactions.approve")}
-                {keys.focused && <Kbd>Enter</Kbd>}
-              </Button>
-              {!planThen && <button type="button" aria-label={t("chat-interactions.approve_mode")} disabled={busy} onClick={menu.open} className="touch-hit flex h-8 w-7 items-center justify-center rounded-r-control border-l border-white/15 bg-ink text-surface enabled:hover:opacity-90 disabled:opacity-40">
-                <Icon name="chevron" size={12} stroke={2.4} />
-              </button>}
-              {!planThen && menu.anchor && <Menu anchor={menu.anchor} onClose={menu.close} align="right" side="top" width={196} items={MODES.map((m) => ({ key: m.key, label: m.label, onSelect: () => go({ approve: true, mode: m.key }) }))} />}
+              {planThen && (
+                <Button tone="primary" busy={busy} onClick={() => go({ approve: true, mode: planThen })}>
+                  {t("chat-interactions.approve")}
+                  {keys.focused && <Kbd>Enter</Kbd>}
+                </Button>
+              )}
             </span>
           </>
         )
@@ -918,6 +949,27 @@ function PlanCard({ ix }: { ix: Interaction }) {
       {/* its first lines in the card, the whole plan in Details beside the chat, never a box scrolling inside (#24195) */}
       <CardText id={`${ix.id}:plan`} title={t("chat-interactions.plan_title")} text={ix.plan ?? ""} look="markdown" lines={6}
         className="rounded-control bg-inset px-3 py-2.5 shadow-hairline" data-plan-text="" />
+      {/* one row per approval mode, in the decision card's shape: pressing a row approves with that mode. Where the rows do
+          not fit above the card's answer row (the dock's room), one action opens the whole plan and its rows in the panel
+          or the sheet instead (#23693, the owner's option B, 2026-12-06): never rows cut off, never smaller than 44 px */}
+      {!planThen && !rejecting && (
+        <div ref={modeSlot} className="mt-2 flex min-w-0 flex-col" data-plan-modes>
+          {rowsFit ? modeRows : (
+            <CardDetails
+              id={`${ix.id}:modes`}
+              title={t("chat-interactions.plan_title")}
+              trigger={({ open, toggle, controls }) => (
+                <Button tone="primary" className="min-h-11 w-full" expanded={open} aria-controls={controls} disabled={busy} onClick={toggle} testId="plan-choose-mode">
+                  {t("chat-interactions.choose_mode")}
+                </Button>
+              )}
+            >
+              <WholeText text={ix.plan ?? ""} look="markdown" />
+              {modeRows}
+            </CardDetails>
+          )}
+        </div>
+      )}
     </Card>
   );
 }

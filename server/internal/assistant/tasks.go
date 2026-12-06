@@ -15,11 +15,13 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/conversationtopics/topicprogress"
 	"github.com/nwverse/persona/server/internal/assistant/feedwindow"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/taskworkspace"
@@ -60,6 +62,7 @@ type PlanTask struct {
 	ForceReason           string `json:"force_reason,omitempty"`
 	schedulerWarnings     []string
 	schedulerForceAudited bool
+	shareDelegation       *devicewire.ShareDelegationRequest
 	// InboxItem explicitly names the handed-off item this task is for, never the conversation's latest item.
 	InboxItem string `json:"inbox_item,omitempty"`
 	// InboxHandoff is the hub-owned operation validated when the plan was made.
@@ -817,7 +820,7 @@ func (s *Service) appendFeedItem(ctx context.Context, id string, once bool, conv
 			if err != nil || !inserted {
 				return FeedItem{}, true, err
 			}
-		} else if err := st.AppendFeed(ctx, row); err != nil {
+		} else if err := topicprogress.AppendFeed(ctx, st, row, body); err != nil {
 			if have, lookErr := st.FeedItem(ctx, id); once && lookErr == nil && have != nil {
 				return FeedItem{}, false, nil // written meanwhile by another look at the same turn
 			}
@@ -1461,6 +1464,7 @@ func (s *Service) taskRoutes() {
 			s.writePlanStartErr(w, r, err)
 			return
 		}
+		s.recordSecondOpinionPlanOutcome(ctx, p, modapi.SecondOpinionActionApprovedAsIs)
 		out := map[string]any{"plan": s.planWithSpace(r.Context(), p)}
 		if p.State == planDismissed && p.Resolution == planResolutionCovered {
 			out["auto_covered"] = true
@@ -1488,6 +1492,7 @@ func (s *Service) taskRoutes() {
 			planErr(w, err)
 			return
 		}
+		s.recordSecondOpinionPlanOutcome(r.Context(), p, modapi.SecondOpinionActionRejected)
 		apierr.WriteJSON(w, map[string]any{"plan": s.planWithSpace(r.Context(), p)})
 	})
 	s.handleTodoAndTask("POST /api/v1/todos/{id}/retry", assistantwire.RouteTaskRetry, func(w http.ResponseWriter, r *http.Request) {

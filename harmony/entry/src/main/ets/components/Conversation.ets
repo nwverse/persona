@@ -84,8 +84,9 @@ import { replyTranslationStore, ReplyTranslationEntry, ReplyTranslationStore } f
 import { AssistantCards } from './AssistantCards';
 import { canDirectSendSuggestion, ComposerSuggestionChip, extractSessionSuggestions } from '../core/NextSuggestions';
 import { DecisionPager } from '../models/DecisionPager';
-import { QuestionWorkspace, QuestionSheet, questionPrompt } from '../models/QuestionWorkspace';
+import { QuestionWorkspace, QuestionSheet } from '../models/QuestionWorkspace';
 import { InteractionDecisionForm } from './InteractionDecisionForm';
+import { ConversationQuestionCard } from './QuestionContextCard';
 import { AgentPendingCards } from './AgentPendingCards';
 import { DelegatedCard, ReanswerSheet } from './DelegateViews';
 import type { DelegatedAnswer } from '../core/DelegateDecisions';
@@ -175,6 +176,8 @@ import { isVerifiedStarSource } from '../core/StarredMessages';
 import type { StarredSnapshot, StarredSource } from '../core/StarredMessages';
 import { starredStore, StarredStore } from '../models/StarredStore';
 import { toastCenter } from '../models/ToastCenter';
+import { SessionReviewMenuState } from '../models/SessionReviewMenuState';
+import { SessionActionsChooserList, SessionActionsMenu, sessionActionsChooserHeights } from './SessionReviewMenu';
 import {
   extractCrossPanePayloads,
   formatCrossPaneComposerSnippet,
@@ -438,6 +441,7 @@ export struct Conversation {
   @Param askSideRequest: number = 0;
   @Param assistantModelRequest: number = 0;
   @Param importantTurnsRequest: number = 0;
+  @Param sessionReviewMenu: SessionReviewMenuState = new SessionReviewMenuState();
   @Local private engineStretches: EngineStretchesLoader = new EngineStretchesLoader();
   @Local private askSideOpen: boolean = false;
   @Local private sideListOpen: boolean = false;
@@ -460,6 +464,8 @@ export struct Conversation {
   @Event onOpenFile: (path: string) => void = () => {};
   @Event onOpenTerminal: () => void = () => {};
   @Event onLink: (address: string) => void = () => {};
+  @Event onScopedLink?: (address: string, manager: string) => void;
+  private forwardScopedLink(address: string, manager: string): void { if (this.onScopedLink) this.onScopedLink(address, manager || this.model.selected.manager || this.model.profile.manager); else this.onLink(address); }
   @Event onRelated: (row: ResourceRow, anchor?: RelatedReadingPosition) => void = () => {};
   @Event takeReturnAnchor: () => RelatedReadingPosition | undefined = () => undefined;
   private relationAnchor: ReadingAnchor | undefined;
@@ -1670,7 +1676,7 @@ export struct Conversation {
     } finally { this.sending = false; }
   }
   private chooserLayout(): ComposerPopupLayout {
-    const heights = this.chooserHeights.length ? this.chooserHeights : [Tokens.input], context = this.getUIContext();
+    const heights = this.chooser.session?.kind === 'actions' ? sessionActionsChooserHeights(this.chooserHeights, this.sessionReviewMenu, this.model, this.environment.fontScale) : (this.chooserHeights.length ? this.chooserHeights : [Tokens.input]), context = this.getUIContext();
     const naturalHeight = context.px2vp(heights.reduce((sum: number, value: number) => sum + Math.round(context.vp2px(value)), 0) + Math.max(0, heights.length - 1) * Math.round(context.vp2px(Tokens.divider)));
     return composerPopupLayout({ left: this.editorLeft, top: this.editorTop, width: this.editorWidth, height: this.editorHeight },
       { width: this.getUIContext().px2vp(this.environment.windowWidthPx) || this.availableWidth,
@@ -1738,7 +1744,7 @@ export struct Conversation {
   }
   private openFallbackActions(): void { if (!this.active || !this.showContextMenu || this.composerAvailable()) return; this.actionIntent = undefined; this.chooser.retire(); this.onShowActions(); }
   @Monitor('active', 'model.profile', 'model.selected', 'model.selected.raw', 'model.sessions', 'model.connected', 'model.decision', 'actionsVisible', 'actionsRequest', 'showContextMenu')
-  chooserContextChanged(): void { this.syncChooser(); }
+  chooserContextChanged(): void { this.syncChooser(); this.sessionReviewMenu.onContext(this.model, this.active && this.actionsVisible); }
   private syncChooser(): void {
     if (!this.composerAvailable()) {
       const previous = this.chooser.session, intent = this.actionIntent; this.actionIntent = undefined; this.chooser.retire();
@@ -1818,7 +1824,9 @@ export struct Conversation {
       onWillDismiss: (action: DismissPopupAction): void => { if (session) this.closeChooser(session); action.dismiss(); } };
   }
   @Builder chooserContent() {
-    List() {
+    if (this.chooser.session?.kind === 'actions') {
+      SessionActionsChooserList({ model: this.model, reviewMenu: this.sessionReviewMenu, actionItems: this.actionItems, widthVp: this.chooserLayout().width, maxHeightVp: this.chooserLayout().maximumHeight, onDismiss: (): void => { if (this.chooser.session) this.closeChooser(this.chooser.session); } })
+    } else List() {
       ForEach(this.chooserItems, (choice: ComposerChoice, index: number) => {
         ListItem() {
           Row({ space: Tokens.inset }) {
@@ -1837,7 +1845,9 @@ export struct Conversation {
       .divider({ strokeWidth: Tokens.divider, startMargin: Tokens.page, endMargin: Tokens.page, color: Colors.divider })
   }
   @Builder attachmentNativeMenu() {
-    Menu() {
+    if (this.chooser.session?.kind === 'actions') {
+      SessionActionsMenu({ model: this.model, reviewMenu: this.sessionReviewMenu, actionItems: this.actionItems, actionsRequest: this.actionsRequest })
+    } else Menu() {
       ForEach(this.chooserItems, (choice: ComposerChoice) => {
         MenuItem({ content: choice.title, symbolStartIcon: choice.symbol ? new SymbolGlyphModifier(choice.symbol) : undefined })
           .constraintSize({ minHeight: Tokens.touch }).enabled(this.itemEnabled(choice)).onClick(() => this.chooseItem(choice))
@@ -4094,7 +4104,7 @@ export struct Conversation {
                     if (this.sendCurrent() && this.welcomeCanAsk()) { this.model.updateDraft(prompt); this.sendDraft(); }
                   } })
               } else if (!this.viewingHistory) AssistantCards({ model: this.model, feed: this.feed, active: this.active && this.model.connected, onOpenResource: (row: ResourceRow) => this.onOpenResource(row), dockOnly: true, onOpenCard: (itemId: string, kind: string) => this.onOpenCard(itemId, kind), onOpenSession: (row: ResourceRow) => this.onOpenResource(row),
-                onOpenTodo: (row: ResourceRow) => this.onOpenResource(row), onOpenInbox: (row: ResourceRow) => this.onOpenResource(row), onLink: (address: string) => this.onLink(address) })
+                onOpenTodo: (row: ResourceRow) => this.onOpenResource(row), onOpenInbox: (row: ResourceRow) => this.onOpenResource(row), onLink: (address: string) => this.onLink(address), onScopedLink: (address: string, manager: string) => this.forwardScopedLink(address, manager) })
             } else {
               PersonaEmptyState({
                 symbol: $r('sys.symbol.computer'), title: tr('codex_waiting_empty_title').replace('{computer}', () => this.codexWaitingComputer()),
@@ -4177,7 +4187,7 @@ export struct Conversation {
                     this.message(entry)
                   }
                   else if (entry.item.card) AssistantCards({ model: this.model, feed: this.feed, active: this.active && this.model.connected, onOpenResource: (row: ResourceRow) => this.onOpenResource(row), item: entry.item.card, onOpenCard: (itemId: string, kind: string) => this.onOpenCard(itemId, kind), onOpenSession: (row: ResourceRow) => this.onOpenResource(row),
-                    onOpenTodo: (row: ResourceRow) => this.onOpenResource(row), onOpenInbox: (row: ResourceRow) => this.onOpenResource(row), onLink: (address: string) => this.onLink(address) })
+                    onOpenTodo: (row: ResourceRow) => this.onOpenResource(row), onOpenInbox: (row: ResourceRow) => this.onOpenResource(row), onLink: (address: string) => this.onLink(address), onScopedLink: (address: string, manager: string) => this.forwardScopedLink(address, manager) })
                   else if (entry.item.decision) this.questionCard(entry)
                 }.width('100%')
               }.padding({ left: entry.item.message && !entry.item.message.nextStep ? 0 : Tokens.page, right: entry.item.message && !entry.item.message.nextStep ? 0 : Tokens.page }).margin({bottom:entry.item.processReply || entry.item.joinsNext ? 0 : Tokens.fine}).id('chat.line.' + entry.item.id)
@@ -4283,7 +4293,7 @@ export struct Conversation {
               ListItem() {
                 Column() {
                   if (entry.item.card) AssistantCards({ model: this.model, feed: this.feed, active: this.active && this.model.connected, onOpenResource: (row: ResourceRow) => this.onOpenResource(row), item: entry.item.card, onOpenCard: (itemId: string, kind: string) => this.onOpenCard(itemId, kind), onOpenSession: (row: ResourceRow) => this.onOpenResource(row),
-                    onOpenTodo: (row: ResourceRow) => this.onOpenResource(row), onOpenInbox: (row: ResourceRow) => this.onOpenResource(row), onLink: (address: string) => this.onLink(address) })
+                    onOpenTodo: (row: ResourceRow) => this.onOpenResource(row), onOpenInbox: (row: ResourceRow) => this.onOpenResource(row), onLink: (address: string) => this.onLink(address), onScopedLink: (address: string, manager: string) => this.forwardScopedLink(address, manager) })
                 }.width('100%')
               }.padding({ left: Tokens.page, right: Tokens.page }).margin({ bottom: entry.item.joinsNext ? 0 : Tokens.fine }).id('chat.line.' + entry.item.id)
                 .onSizeChange(() => this.followReading())
@@ -4362,7 +4372,8 @@ export struct Conversation {
                     this.reanswerError = '';
                     this.reanswerOpen = true;
                   },
-                  onDismiss: () => { this.model.dropDelegated(answer.id); }
+                  onDismiss: () => { this.model.dropDelegated(answer.id); },
+                  onLink: (address: string) => this.onLink(address), onScopedLink: (address: string, manager: string) => this.forwardScopedLink(address, manager)
                 }).padding({ left: Tokens.page, right: Tokens.page, top: 4, bottom: 4 })
               }.id('chat.delegated.' + answer.interactionId)
             }, (answer: DelegatedAnswer) => answer.id + ':' + String(this.model.delegatedRevision))
@@ -4847,13 +4858,7 @@ export struct Conversation {
     }.width('100%').alignItems(entry.item.message!.role === 'user' && !entry.item.message!.taskBrief ? HorizontalAlign.End : HorizontalAlign.Start)
       .padding({ left: Tokens.page, right: Tokens.page, top: entry.item.message!.work ? 0 : Tokens.fine, bottom: entry.item.message!.work ? 0 : Tokens.fine })
   }
-  @Builder actionsMenu() {
-    Menu() {
-      ForEach(this.actionItems, (item: SheetInfo) => {
-        MenuItem({ content: item.title }).constraintSize({ minHeight: Tokens.touch }).onClick(() => item.action())
-      }, (_item: SheetInfo, index: number) => String(this.actionsRequest) + ':' + String(index))
-    }
-  }
+  @Builder actionsMenu() { SessionActionsMenu({ model: this.model, reviewMenu: this.sessionReviewMenu, actionItems: this.actionItems, actionsRequest: this.actionsRequest }) }
   private confirmHeldDelete(message: ChatMessage): void {
     const model = this.model, generation = model.connectionGeneration(), scope = model.scope(), visibility = this.revisionVisibilityRevision;
     const current = (): boolean => this.sendCurrent() && this.model === model && model.owns(generation, scope) && this.revisionVisibilityRevision === visibility;
@@ -5495,22 +5500,17 @@ export struct Conversation {
     const valid = this.questions.ticket(sheet); return (address: string): void => { if (valid()) this.onLink(address); };
   }
   @Builder questionCard(entry: RepeatItem<ConversationLine>) {
-    if (['open', 'pending', 'unknown'].includes(entry.item.decision!.status)) Row({ space: Tokens.inset }) {
-      Text(questionPrompt(entry.item.decision!) || tr('question'))
-        .fontSize(Tokens.typeSize('cardTitle', this.environment.isCompactSlab))
-        .minFontScale(Tokens.typeMinScale('cardTitle'))
-        .maxFontScale(Tokens.typeMaxScale('cardTitle'))
-        .fontWeight(FontWeight.Medium).fontColor(Colors.ink).maxLines(3).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
-      Button({ type: ButtonType.Circle }) { if (IconActions.busy(entry.item.decision!.status === 'open' ? 'interaction_question_reopen' : entry.item.decision!.status === 'unknown' ? 'result_unknown' : 'pending')) LoadingProgress().width(Tokens.symbol).height(Tokens.symbol).color(Colors.link); else SymbolGlyph(IconActions.symbol(entry.item.decision!.status === 'open' ? 'interaction_question_reopen' : entry.item.decision!.status === 'unknown' ? 'result_unknown' : 'pending')).fontSize(Tokens.symbolFont).fontColor([IconActions.color(entry.item.decision!.status === 'open' ? 'interaction_question_reopen' : entry.item.decision!.status === 'unknown' ? 'result_unknown' : 'pending', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr(entry.item.decision!.status === 'open' ? 'interaction_question_reopen' : entry.item.decision!.status === 'unknown' ? 'result_unknown' : 'pending')).bindTips(tr(entry.item.decision!.status === 'open' ? 'interaction_question_reopen' : entry.item.decision!.status === 'unknown' ? 'result_unknown' : 'pending'))
-        .enabled(this.active && this.model.canApprove() && entry.item.decision!.status === 'open').onClick(() => this.openQuestion(entry.item.decision!)).id('interaction.open.' + entry.item.decision!.id)
-    }.width('100%').padding(Tokens.page).alignItems(VerticalAlign.Center).backgroundColor(Colors.question).borderRadius(Tokens.card)
-    else InteractionDecisionForm({ model: this.model, request: entry.item.decision!, readOnly: true, onLink: (address: string) => this.onLink(address), onViewTerminal: () => this.onOpenTerminal() })
+    if (['open', 'pending', 'unknown'].includes(entry.item.decision!.status)) ConversationQuestionCard({
+      request: entry.item.decision!, active: this.active, canApprove: this.model.canApprove(),
+      density: this.model.visualAnswersDensity, onOpen: () => this.openQuestion(entry.item.decision!)
+    })
+    else InteractionDecisionForm({ model: this.model, request: entry.item.decision!, readOnly: true, onLink: (address: string) => this.onLink(address), onScopedLink: (address: string, manager: string) => this.forwardScopedLink(address, manager), onViewTerminal: () => this.onOpenTerminal() })
   }
   @Builder questionContent() {
     Column() {
       if (this.questions.sheet) ForEach([this.questions.sheet], (sheet: QuestionSheet) => {
         InteractionDecisionForm({ model: this.model, request: sheet.request, pinFooter: true, draft: sheet.draft, draftSession: sheet.id, admission: this.questions.ticket(sheet),
-          onLater: () => this.questions.close(sheet), onResolved: () => this.questions.close(sheet), onLink: this.questionLink(sheet),
+          onLater: () => this.questions.close(sheet), onResolved: () => this.questions.close(sheet), onLink: this.questionLink(sheet), onScopedLink: (address: string, manager: string) => { if (this.questions.ticket(sheet)()) this.forwardScopedLink(address, manager); },
           onViewTerminal: () => { this.questions.close(sheet); this.onOpenTerminal(); } })
       }, (sheet: QuestionSheet) => sheet.id)
     }.width('100%').height('100%').padding({ bottom: this.questionInset + Tokens.page }).id(this.questionNodeId)
@@ -6684,7 +6684,7 @@ export struct Conversation {
   @Builder taskDock(horizontalInset: number = 0) {
     if (this.model.selected.kind === 'conversation' && this.model.connected) {
           AssistantCards({ model: this.model, feed: this.feed, active: this.active && this.model.connected, onOpenResource: (row: ResourceRow) => this.onOpenResource(row), dockOnly: true, decisionPager:this.decisionPager, dockRoom:this.availableHeight, composerHeight:this.assistantFooterHeight, mainDockSpace:this.mainDockSpace(), onDockVisibility:(shown:boolean):void => { this.assistantDockVisible=shown; }, onOpenCard: (itemId: string, kind: string) => this.onOpenCard(itemId, kind), onOpenSession: (row: ResourceRow) => this.onOpenResource(row),
-            onOpenTodo: (row: ResourceRow) => this.onOpenResource(row), onOpenInbox: (row: ResourceRow) => this.onOpenResource(row), onLink: (address: string) => this.onLink(address) })
+            onOpenTodo: (row: ResourceRow) => this.onOpenResource(row), onOpenInbox: (row: ResourceRow) => this.onOpenResource(row), onLink: (address: string) => this.onLink(address), onScopedLink: (address: string, manager: string) => this.forwardScopedLink(address, manager) })
             .width('100%').padding({ left: horizontalInset, right: horizontalInset })
     }
   }
@@ -6692,7 +6692,7 @@ export struct Conversation {
     Column({ space: Tokens.gap }) {
       if (this.model.selected.kind === 'session') {
         AgentPendingCards({ model: this.model, room: this.agentCardsRoom(), keyboard: this.environment.keyboardHeightPx > 0,
-          onCountHeight:(height:number) => { if (Math.abs(height-this.agentCountHeight)>.5) this.agentCountHeight=height; }, admission: () => this.sendCurrent(), onLink: (address: string) => this.onLink(address), onViewTerminal: () => this.onOpenTerminal() })
+          onCountHeight:(height:number) => { if (Math.abs(height-this.agentCountHeight)>.5) this.agentCountHeight=height; }, admission: () => this.sendCurrent(), onLink: (address: string) => this.onLink(address), onScopedLink: (address: string, manager: string) => this.forwardScopedLink(address, manager), onViewTerminal: () => this.onOpenTerminal() })
           .padding({ left: 12, right: 12 })
         if (this.viewingHistory) Column() { this.branchReadOnlyComposer() }.width('100%').padding(this.controlsPadding()).animation(Motion.keyboard(this.environment))
         else if (this.composerAvailable()) Column() { this.composer() }.width('100%').padding(this.controlsPadding()).animation(Motion.keyboard(this.environment))
@@ -6866,9 +6866,7 @@ export struct Conversation {
         },
         onClose: () => {
           this.sideSheetOpen = false;
-          this.activeSideRow = undefined;
-        }
-      })
+          this.activeSideRow = undefined; }, onLink: (address: string) => this.onLink(address), onScopedLink: (address: string, manager: string) => this.forwardScopedLink(address, manager) })
     }
   }
 

@@ -28,7 +28,9 @@ import (
 	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/shareproof"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 const publicSharePrefix = "/api/public/agent-shares/"
@@ -131,24 +133,89 @@ func shareNotFound(w http.ResponseWriter) {
 	w.WriteHeader(404)
 	_ = json.NewEncoder(w).Encode(map[string]any{"code": "not_found", "error": i18n.T(i18n.En, "sharing.not_found")})
 }
+func shareErrorKey(code string) string {
+	switch code {
+	case "owner_enrollment_required":
+		return "sharing.enrollment_required"
+	case "source_unsupported", "source_incomplete":
+		return "sharing.source_unsupported"
+	case proto.CodeNodeOutdated:
+		return "sharing.node_outdated"
+	case devicewire.CodeMachineOffline:
+		return "sharing.machine_offline"
+	case "mesh_machine_unsupported":
+		return "sharing.mesh_machine_unsupported"
+	case "manager_owner_unbound":
+		return "sharing.manager_owner_unbound"
+	case "empty_after_filter":
+		return "sharing.empty_after_filter"
+	case "conversation_cleared":
+		return "sharing.conversation_cleared"
+	case "conversation_archived":
+		return "sharing.conversation_archived"
+	case "not_found":
+		return "sharing.not_found"
+	default:
+		return "sharing.unavailable"
+	}
+}
+
+func isAssistantShareRoute(r *http.Request) bool {
+	return r.URL.Path == "/api/v1/assistant-shares" ||
+		strings.HasPrefix(r.URL.Path, "/api/v1/assistant-shares/")
+}
 func (h *Hub) shareTransportError(w http.ResponseWriter, r *http.Request, status int, code string) {
 	shareHeaders(w)
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	key := "sharing.unavailable"
-	if code == "owner_enrollment_required" {
-		key = "sharing.enrollment_required"
-	}
-	_ = json.NewEncoder(w).Encode(map[string]any{"code": code, "error": i18n.Localize(i18n.Err(key), h.requestLang(r))})
+	_ = json.NewEncoder(w).Encode(map[string]any{"code": code, "error": i18n.Localize(i18n.Err(shareErrorKey(code)), h.requestLang(r))})
 }
-func (h *Hub) shareManagerCapable(id string) bool {
+func (h *Hub) shareManagerState(id string) (connected, capable bool) {
 	h.bus.mu.Lock()
 	defer h.bus.mu.Unlock()
 	c := h.bus.current[id]
-	return c != nil && !c.ended && !c.replaced && slices.Contains(c.presence.Capabilities, devicewire.SharingCapability)
+	if c == nil || c.ended || c.replaced {
+		return false, false
+	}
+	return true, slices.Contains(c.presence.Capabilities, devicewire.SharingCapability)
+}
+func (h *Hub) shareManagerCapable(id string) bool {
+	_, capable := h.shareManagerState(id)
+	return capable
+}
+func (m *Machine) isDerivedMachine() bool {
+	if m == nil {
+		return false
+	}
+	m.mu.Lock()
+	derived := m.derived
+	m.mu.Unlock()
+	return derived || m.kind() == viaHub
+}
+func (h *Hub) isAssistantSession(machine, session string) bool {
+	if machine == "" || session == "" {
+		return false
+	}
+	if h.isMainOn(machine, session) {
+		return true
+	}
+	m := h.localMachine(machine)
+	if m == nil {
+		return false
+	}
+	for _, s := range m.keptSessions() {
+		if s.SessionID == session {
+			return s.Assistant || m.isAssistant(s)
+		}
+	}
+	return false
 }
 func (h *Hub) forwardShareManagement(w http.ResponseWriter, r *http.Request) {
 	shareHeaders(w)
+	if h.isMember() && isShareClaimRoute(r) {
+		h.shareTransportError(w, r, http.StatusConflict, "member_hub")
+		return
+	}
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		if _, err := adminWriteCheck(r); err != nil {
 			h.shareTransportError(w, r, 400, "invalid_request")
@@ -199,6 +266,59 @@ func (h *Hub) forwardShareManagement(w http.ResponseWriter, r *http.Request) {
 		h.shareTransportError(w, r, 400, "invalid_request")
 		return
 	}
+	if isAssistantShareRoute(r) {
+		ms := h.managerOwnerStore()
+		if ms == nil {
+			h.shareTransportError(w, r, 503, "authority_unavailable")
+			return
+		}
+		mgrBinding, err := ms.ManagerOwnerBindingByID(ctx, h.hubID(), id)
+		if err != nil {
+			h.shareTransportError(w, r, 503, "authority_unavailable")
+			return
+		}
+		var aa *devicewire.AssistantShareAuthority
+		if mgrBinding != nil {
+			if mgrBinding.Subject != c.OwnerSubject {
+				if r.Method == http.MethodGet && r.URL.Path == "/api/v1/assistant-shares" && !r.URL.Query().Has("machine") && !r.URL.Query().Has("session_id") {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write([]byte(`{"shares":[]}`))
+					return
+				}
+				h.shareTransportError(w, r, http.StatusNotFound, "not_found")
+				return
+			}
+			aa = &devicewire.AssistantShareAuthority{
+				Issuer:          wireids.HubID(h.hubID()),
+				Manager:         devicewire.ManagerShareID(id),
+				OwnerSubject:    devicewire.OwnerSubjectID(mgrBinding.Subject),
+				BindingRevision: mgrBinding.Revision,
+			}
+		} else {
+			if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/share-catalog") {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"can_share":false,"reason":"manager_owner_unbound","can_include_future":false,"messages":[]}`))
+				return
+			}
+			if strings.HasPrefix(r.URL.Path, "/api/v1/assistant-shares/conversations/") || (r.URL.Path == "/api/v1/assistant-shares" && r.Method == http.MethodPost) {
+				h.shareTransportError(w, r, http.StatusConflict, "manager_owner_unbound")
+				return
+			}
+		}
+		connected, capable := h.shareManagerState(id)
+		if !connected {
+			h.shareTransportError(w, r, 503, "authority_unavailable")
+			return
+		}
+		if !capable {
+			h.shareTransportError(w, r, 409, "manager_unsupported")
+			return
+		}
+		h.shareRelay(w, r, id, c, nil, aa, body, false)
+		return
+	}
 	machine := r.PathValue("mid")
 	if r.URL.Path == "/api/v1/agent-shares" && r.Method == http.MethodPost {
 		var p struct {
@@ -212,36 +332,44 @@ func (h *Hub) forwardShareManagement(w http.ResponseWriter, r *http.Request) {
 	}
 	var a *devicewire.ShareAuthority
 	if machine != "" {
-		if h.machineOwner(machine) != id || h.localMachine(machine) == nil {
+		m := h.localMachine(machine)
+		if h.machineOwner(machine) != id || m == nil {
 			h.shareTransportError(w, r, 409, "authority_unavailable")
 			return
 		}
-		store := h.shareRoutingStore()
-		if store == nil {
-			h.shareTransportError(w, r, 503, "authority_unavailable")
-			return
+		if !m.isDerivedMachine() {
+			store := h.shareRoutingStore()
+			if store == nil {
+				h.shareTransportError(w, r, 503, "authority_unavailable")
+				return
+			}
+			route, err := store.ShareRouting(ctx, h.hubID(), machine, id)
+			if err != nil {
+				h.shareTransportError(w, r, 409, "authority_unavailable")
+				return
+			}
+			a = &route.Authority
 		}
-		route, err := store.ShareRouting(ctx, h.hubID(), machine, id)
-		if err != nil {
-			h.shareTransportError(w, r, 409, "authority_unavailable")
-			return
-		}
-		a = &route.Authority
 	}
-	if !h.shareManagerCapable(id) {
+	connected, capable := h.shareManagerState(id)
+	if !connected {
+		h.shareTransportError(w, r, 503, "authority_unavailable")
+		return
+	}
+	if !capable {
 		h.shareTransportError(w, r, 409, "manager_unsupported")
 		return
 	}
-	h.shareRelay(w, r, id, c, a, body, false)
+	h.shareRelay(w, r, id, c, a, nil, body, false)
 }
 
 // shareRelay has a positive response-header allowlist, an explicit caller, a
 // bounded deadline/body, and no operation receipt or capability response cache.
-func (h *Hub) shareRelay(w http.ResponseWriter, r *http.Request, id string, c devicewire.Caller, a *devicewire.ShareAuthority, body []byte, public bool) {
+func (h *Hub) shareRelay(w http.ResponseWriter, r *http.Request, id string, c devicewire.Caller, a *devicewire.ShareAuthority, aa *devicewire.AssistantShareAuthority, body []byte, public bool) {
 	query := r.URL.Query()
 	query.Del("token")
 	query.Del("manager")
-	req := assistantwire.HTTPRequest{Method: r.Method, Path: r.URL.EscapedPath(), Query: query.Encode(), Body: body, Caller: &c, ShareAuthority: a, Header: map[string][]string{"Content-Type": {"application/json"}, assistantwire.RoleHeader: {string(c.Kind)}, "Accept-Language": {string(h.requestLang(r))}}}
+	req := assistantwire.HTTPRequest{Method: r.Method, Path: r.URL.EscapedPath(), Query: query.Encode(), Body: body, Caller: &c, ShareAuthority: a, AssistantShareAuthority: aa, Header: map[string][]string{"Content-Type": {"application/json"}, assistantwire.RoleHeader: {string(c.Kind)}, "Accept-Language": {string(h.requestLang(r))}}}
 	if c.Kind == devicewire.CallerKindAdmin {
 		req.Header[assistantwire.AdminHeader] = []string{"1"}
 	}
@@ -267,13 +395,41 @@ func (h *Hub) shareRelay(w http.ResponseWriter, r *http.Request, id string, c de
 		return
 	}
 	if res.Status < 300 {
-		if public && res.ShareAuthority == nil {
+		if res.ShareAuthority != nil && res.AssistantShareAuthority != nil {
+			if public {
+				shareNotFound(w)
+			} else {
+				h.shareTransportError(w, r, 409, "authority_unavailable")
+			}
+			return
+		}
+		if public && res.ShareAuthority == nil && res.AssistantShareAuthority == nil {
 			shareNotFound(w)
 			return
 		}
 		if res.ShareAuthority != nil {
 			store := h.shareRoutingStore()
 			if store == nil || h.machineOwner(res.ShareAuthority.Machine) != id || (a != nil && *a != *res.ShareAuthority) || store.VerifyShareAuthority(r.Context(), id, *res.ShareAuthority) != nil {
+				if public {
+					shareNotFound(w)
+				} else {
+					h.shareTransportError(w, r, 409, "authority_unavailable")
+				}
+				return
+			}
+		}
+		if res.AssistantShareAuthority != nil {
+			ms := h.managerOwnerStore()
+			got := res.AssistantShareAuthority
+			ok := ms != nil && string(got.Issuer) == h.hubID() && string(got.Manager) == id && got.OwnerSubject.Valid()
+			if ok && aa != nil && (aa.Issuer != got.Issuer || aa.Manager != got.Manager || aa.OwnerSubject != got.OwnerSubject) {
+				ok = false
+			}
+			if ok {
+				_, verified, err := ms.VerifyManagerOwnerBinding(r.Context(), h.hubID(), id, string(got.OwnerSubject))
+				ok = err == nil && verified
+			}
+			if !ok {
 				if public {
 					shareNotFound(w)
 				} else {
@@ -293,9 +449,13 @@ func (h *Hub) shareRelay(w http.ResponseWriter, r *http.Request, id string, c de
 			Code string `json:"code"`
 		}
 		_ = json.Unmarshal(res.Body, &e)
-		allowed := map[string]bool{"share_changed": true, "revision_conflict": true, "creation_already_committed": true, "idempotency_conflict": true, "owner_enrollment_required": true, "ownership_unbound": true, "snapshot_changed": true, "preview_required": true, "preview_changed": true, "public_origin_unavailable": true, "insecure_transport_ack_required": true, "invalid_request": true, "invalid_selection": true, "invalid_expiry": true, "source_limit": true, "source_incomplete": true, "source_unsupported": true, "share_limit": true, "not_found": true, "authority_unavailable": true, "inspection_changed": true, "ownership_conflict": true}
+		allowed := map[string]bool{"share_changed": true, "revision_conflict": true, "creation_already_committed": true, "idempotency_conflict": true, "owner_enrollment_required": true, "ownership_unbound": true, "manager_owner_unbound": true, "empty_after_filter": true, "conversation_cleared": true, "conversation_archived": true, "snapshot_changed": true, "preview_required": true, "preview_changed": true, "public_origin_unavailable": true, "insecure_transport_ack_required": true, "invalid_request": true, "invalid_selection": true, "invalid_expiry": true, "source_limit": true, "source_incomplete": true, "source_unsupported": true, "source_changed": true, "member_hub": true, "share_limit": true, "not_found": true, "authority_unavailable": true, "inspection_changed": true, "ownership_conflict": true, proto.CodeNodeOutdated: true, devicewire.CodeMachineOffline: true, "mesh_machine_unsupported": true, "manager_unsupported": true}
 		if !allowed[e.Code] {
 			e.Code = "authority_unavailable"
+		}
+		if public && res.Status != 429 && e.Code != "share_changed" {
+			shareNotFound(w)
+			return
 		}
 		if res.Status == 409 && e.Code == "creation_already_committed" && !public {
 			// Only tokenless metadata survives an idempotent creation replay.
@@ -445,7 +605,7 @@ func (h *Hub) forwardSharePublic(w http.ResponseWriter, r *http.Request) {
 		shareNotFound(w)
 		return
 	}
-	h.shareRelay(w, r, id, devicewire.Caller{Kind: devicewire.CallerKindAnonymous}, nil, nil, true)
+	h.shareRelay(w, r, id, devicewire.Caller{Kind: devicewire.CallerKindAnonymous}, nil, nil, nil, true)
 }
 
 // sharingDispatcher is outside the application's ingress gate. An HTTP sharing
@@ -761,9 +921,23 @@ func (h *Hub) adminShareRoutes(mux *http.ServeMux) {
 			defer cancel()
 			r = r.WithContext(ctx)
 			machine := r.PathValue("mid")
-			id := h.machineOwner(machine)
-			if h.localMachine(machine) == nil || !h.shareManagerCapable(id) {
+			m := h.localMachine(machine)
+			if m == nil {
 				h.shareTransportError(w, r, 409, "authority_unavailable")
+				return
+			}
+			if m.isDerivedMachine() {
+				h.shareTransportError(w, r, 409, "mesh_machine_unsupported")
+				return
+			}
+			id := h.machineOwner(machine)
+			connected, capable := h.shareManagerState(id)
+			if !connected {
+				h.shareTransportError(w, r, 503, "authority_unavailable")
+				return
+			}
+			if !capable {
+				h.shareTransportError(w, r, 409, "manager_unsupported")
 				return
 			}
 			store := h.shareRoutingStore()
@@ -808,7 +982,11 @@ func (h *Hub) adminShareRoutes(mux *http.ServeMux) {
 				}
 				caller.OwnerSubject = p.Subject
 			}
-			h.shareRelay(w, r, id, caller, &route.Authority, body, false)
+			if h.isAssistantSession(machine, r.PathValue("sid")) {
+				h.shareTransportError(w, r, 409, "source_unsupported")
+				return
+			}
+			h.shareRelay(w, r, id, caller, &route.Authority, nil, body, false)
 		})
 	}
 }

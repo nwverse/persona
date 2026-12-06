@@ -65,6 +65,7 @@ func (h *Hub) routes() http.Handler {
 	if h.upd != nil {
 		h.upd.routes(api)
 	}
+	api.HandleFunc("GET /api/v1/hub/errors/summary", h.hubErrorSummary)
 	register := func(groups ...func(*http.ServeMux)) {
 		for _, routes := range groups {
 			routes(api)
@@ -112,7 +113,10 @@ func (h *Hub) routes() http.Handler {
 	h.managerInstallRoutes(mux) // GET /i/<code>: the install script (managers_install.go)
 	mux.Handle("/api/", appAPI)
 	mux.Handle("/", h.adminRoutes(mux, appAPI, h.webHandler(filepath.Join(h.cfg.dir, "web"))))
-	return h.previewDispatcher(h.outerLayers(h.privateNetworkOnly(h.sharingDispatcher(h.plaintextLoopbackOnly(jsonRouteErrors(mux))))))
+	root := h.previewDispatcher(h.outerLayers(h.privateNetworkOnly(h.sharingDispatcher(h.plaintextLoopbackOnly(h.linkTunnelDispatcher(jsonRouteErrors(mux)))))))
+	tunnelBase := idleBodies(root)
+	h.tunnel.handler.Store(&tunnelBase)
+	return root
 }
 
 func (h *Hub) outerLayers(routes http.Handler) http.Handler {
@@ -409,7 +413,7 @@ func logRequests(h *Hub, next http.Handler) http.Handler {
 		if !sw.securityFailure && (sw.status >= 400 || (!longLived(r) && time.Since(start) > 2*time.Second)) {
 			path, hideQuery := requestLogPath(r.URL.Path)
 			if !hideQuery {
-				path += loggedQueryShape(r.URL.RawQuery)
+				path = r.URL.EscapedPath() + loggedQueryShape(r.URL.RawQuery)
 			}
 			why := ""
 			if sw.status >= 500 {
@@ -480,7 +484,7 @@ func requestLogPath(p string) (path string, hideQuery bool) {
 		code, tail, _ := strings.Cut(rest, "/")
 		if code != "" {
 			if tail != "" {
-				tail = "/" + tail
+				tail = (&url.URL{Path: "/" + tail}).EscapedPath()
 			}
 			return installScriptPath + "<code>" + tail, true
 		}
@@ -490,6 +494,9 @@ func requestLogPath(p string) (path string, hideQuery bool) {
 }
 
 func longLived(r *http.Request) bool {
+	if r.Method == http.MethodConnect {
+		return true
+	}
 	path := r.URL.Path
 	return path == "/api/v1/ws" || path == link.Path || path == link.StreamPath || path == bus.Path ||
 		strings.HasPrefix(path, "/api/v1/plugins/") || strings.HasPrefix(path, "/api/v1/extensions/") || strings.HasSuffix(path, "/connect") ||
