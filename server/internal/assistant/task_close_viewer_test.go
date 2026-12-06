@@ -131,7 +131,65 @@ func TestMainConversationCancelOnlyHoldsForRecentOwnerInput(t *testing.T) {
 	}
 }
 
-// Automatic closes and reviews by the background supervisor still wait for an open page.
+func TestBackgroundAcceptWithViewerProtectsOwnerActivity(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		hold string
+	}{
+		{name: "passive viewer"},
+		{name: "expired input"},
+		{name: "recent input", hold: "within the last 10 minutes"},
+		{name: "pending interaction", hold: "unanswered user interaction"},
+		{name: "owner wait", hold: "Waiting for the owner"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, f, todo := newBackgroundService(t)
+			ctx, agent := t.Context(), todo.Agents[0]
+			const bg = "bg1"
+			f.setSessions("server",
+				proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle},
+				proto.Session{SessionID: bg, MachineID: "server", Assistant: true, Status: proto.StatusIdle})
+			setSettings(t, s, func(v *Settings) { v.BackgroundSupervisor, v.BackgroundSupervisorMachineID = bg, "server" })
+			tellLegacyBackground(t, s, f, todo.ID, bg)
+			setTaskViewer(t, s, agent.MachineID, agent.SessionID, true)
+			switch tc.name {
+			case "expired input":
+				s.taskActivity.now = func() time.Time { return time.Now().Add(-taskUserIdle - time.Minute) }
+				s.UserSpoke(ctx, SessionRef{MachineID: agent.MachineID, SessionID: agent.SessionID})
+			case "recent input":
+				s.UserSpoke(ctx, SessionRef{MachineID: agent.MachineID, SessionID: agent.SessionID})
+			case "pending interaction":
+				ix := proto.Interaction{ID: "question", MachineID: agent.MachineID, SessionID: agent.SessionID, Kind: proto.IxQuestion}
+				s.fleet.mu.Lock()
+				s.ixMapLocked()[ix.ID] = &pending{ix: ix}
+				s.fleet.mu.Unlock()
+			case "owner wait":
+				if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool {
+					v.Waits = &OwnerWait{At: time.Now(), Reason: "Waiting for the owner"}
+					return true
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			_, err := runJSON(t, s, bg, "task_review", map[string]any{
+				"todo_id": todo.ID, "verdict": reviewAccepted, "checks": completeReviewChecks(todo),
+			})
+			after := todoNow(s, todo.ID)
+			if tc.hold == "" {
+				if err != nil || after.DoneAt == nil || after.DoneBy != db.DoneByReview || after.Supervision.State != reviewAccepted {
+					t.Fatalf("background acceptance did not close the task: %v, %+v", err, after.Supervision)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), tc.hold) || after.DoneAt != nil {
+				t.Fatalf("background acceptance did not preserve %q: %v, done=%v", tc.hold, err, after.DoneAt)
+			}
+			if len(f.retires()) != 0 {
+				t.Fatal("review retired an Agent with a viewer")
+			}
+		})
+	}
+}
+
+// Automatic closes still wait for an open page.
 func TestTaskCloseExemptionDropsOnlyTheOpenPage(t *testing.T) {
 	s, _, todo := workedTask(t)
 	setTaskViewer(t, s, "box", "s1", true)

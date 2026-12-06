@@ -1120,6 +1120,13 @@ func (r *reportRate) allow(mid, sid string, now time.Time) bool {
 // joinReports is two reports of the same kind waiting together (cur first, then g): what both said and showed, so
 // a second question does not push the first one out.
 func joinReports(cur, g superviseSignal) superviseSignal {
+	if cur.Key == g.Key {
+		g.LatestReportAt = laterTime(cur.LatestReportAt, g.LatestReportAt)
+		return g
+	}
+	if gAt := g.agentReportTime(); !gAt.IsZero() {
+		g.LatestReportAt = laterTime(cur.agentReportTime(), gAt)
+	}
 	g.At = cur.At
 	// A call's permission observation cannot vouch for a report made by another call.
 	g.SourcePermission = proto.SourcePermission{}
@@ -1137,6 +1144,16 @@ func joinReports(cur, g superviseSignal) superviseSignal {
 		g.Step, g.Steps = cur.Step, cur.Steps
 	}
 	return g
+}
+
+// agentReportTime is the newest worker report's occurrence time. The key supplies the time for single reports
+// and older queue entries. A synthetic report has a non-time key and returns zero.
+func (g superviseSignal) agentReportTime() time.Time {
+	if !g.LatestReportAt.IsZero() {
+		return g.LatestReportAt
+	}
+	at, _ := time.Parse(time.RFC3339Nano, g.Key)
+	return at
 }
 
 var errNoSupervisor = errors.New("no supervisor")
