@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
 	w "github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -473,5 +474,199 @@ func TestServiceInboxReconcileEndToEndAndConcurrentRace(t *testing.T) {
 	}
 	if reopened.DoneAt != nil {
 		t.Fatalf("item still done after HTTP undo: %+v", reopened.DoneAt)
+	}
+}
+
+type failingReconcileStore struct {
+	mu      sync.RWMutex
+	items   map[string][]byte
+	failPut error
+}
+
+func (s *failingReconcileStore) Setting(context.Context, string, any) (bool, error) {
+	return false, nil
+}
+func (s *failingReconcileStore) PutSetting(context.Context, string, any) error { return nil }
+func (s *failingReconcileStore) PutPlacement(context.Context, db.PlacementRow) error {
+	return nil
+}
+func (s *failingReconcileStore) PutModelRouting(context.Context, db.ModelRoutingRow) error {
+	return nil
+}
+func (s *failingReconcileStore) CreateTaskPlan(context.Context, db.TaskPlanRow) error { return nil }
+func (s *failingReconcileStore) TaskPlan(context.Context, string) (*db.TaskPlanRow, error) {
+	return nil, db.ErrTaskPlanNotFound
+}
+func (s *failingReconcileStore) TaskPlansByID(context.Context, []string) ([]db.TaskPlanRow, error) {
+	return nil, nil
+}
+func (s *failingReconcileStore) TaskPlans(context.Context, string) ([]db.TaskPlanRow, error) {
+	return nil, nil
+}
+func (s *failingReconcileStore) UpdateTaskPlan(context.Context, string, string, string, json.RawMessage, time.Time) (bool, error) {
+	return false, nil
+}
+func (s *failingReconcileStore) AppendFeed(context.Context, db.FeedRow) error { return nil }
+func (s *failingReconcileStore) Feed(context.Context, string, time.Time, int) ([]db.FeedRow, error) {
+	return nil, nil
+}
+func (s *failingReconcileStore) FeedItem(context.Context, string) (*db.FeedRow, error) {
+	return nil, nil
+}
+func (s *failingReconcileStore) MarkFeedSent(context.Context, string, string, time.Time, json.RawMessage) ([]db.FeedRow, error) {
+	return nil, nil
+}
+func (s *failingReconcileStore) FeedByRef(context.Context, string, []string, int) ([]db.FeedRow, error) {
+	return nil, nil
+}
+func (s *failingReconcileStore) PutInboxItem(_ context.Context, id string, data []byte, _ time.Time, _ *time.Time) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.failPut != nil {
+		return s.failPut
+	}
+	cp := make([]byte, len(data))
+	copy(cp, data)
+	s.items[id] = cp
+	return nil
+}
+func (s *failingReconcileStore) InboxItems(_ context.Context, _ time.Time, each func([]byte) error) error {
+	s.mu.RLock()
+	rows := make([][]byte, 0, len(s.items))
+	for _, raw := range s.items {
+		cp := make([]byte, len(raw))
+		copy(cp, raw)
+		rows = append(rows, cp)
+	}
+	s.mu.RUnlock()
+	for _, raw := range rows {
+		if err := each(raw); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+func (s *failingReconcileStore) StoredInboxSources(context.Context) ([]string, error) {
+	return nil, nil
+}
+func (s *failingReconcileStore) DoneInboxItems(context.Context, db.InboxDoneQuery) ([]db.InboxRow, error) {
+	return nil, nil
+}
+func (s *failingReconcileStore) DoneInboxDays(context.Context, string, bool) ([]db.InboxDay, error) {
+	return nil, nil
+}
+func (s *failingReconcileStore) DoneInboxItemsByID(context.Context, []string) ([][]byte, error) {
+	return nil, nil
+}
+func (s *failingReconcileStore) PurgeInboxItems(context.Context, time.Time) (int64, error) {
+	return 0, nil
+}
+func (s *failingReconcileStore) DeleteInboxSource(context.Context, string, []string) ([]string, error) {
+	return nil, nil
+}
+
+func TestInboxReconcileFailedSaveRestoresFollow(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	updatedAt := now.Add(-10 * time.Minute)
+	checkAt := now.Add(4 * time.Hour)
+
+	seeded := assistant.InboxItem{
+		ID:        "gh:follow:77",
+		Source:    "github",
+		Kind:      assistant.KindBot,
+		Title:     "PR #77 waiting for checks",
+		Tier:      assistant.TierFYI,
+		TriagedAt: "1",
+		Last:      "1",
+		StartedAt: updatedAt,
+		UpdatedAt: updatedAt,
+		Follow: &assistant.InboxFollow{
+			Who:     "CI",
+			CheckAt: &checkAt,
+			Due:     true,
+		},
+	}
+	raw, err := json.Marshal(seeded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := &failingReconcileStore{
+		items:   map[string][]byte{seeded.ID: raw},
+		failPut: errors.New("simulated storage outage"),
+	}
+	svc := assistant.New(assistant.Options{
+		Hub:     &testHub{},
+		Store:   func() assistant.Store { return st },
+		Modules: []modapi.Module{},
+	})
+
+	getDetail := func() assistant.InboxItem {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/inbox/"+seeded.ID, nil)
+		req.Header.Set(assistant.RoleHeader, "full")
+		svc.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET item: status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		var out assistant.InboxItem
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatalf("decode item: %v", err)
+		}
+		return out
+	}
+
+	before := getDetail()
+	if before.Follow == nil || before.Follow.CheckAt == nil || !before.Follow.CheckAt.Equal(checkAt) || !before.Follow.Due {
+		t.Fatalf("seeded item missing follow schedule: %+v", before.Follow)
+	}
+
+	args, _ := json.Marshal(w.InboxReconcileRequest{
+		Action:      w.InboxReconcileDone,
+		ItemID:      w.ExternalInboxItemID(before.ID),
+		Version:     before.Version,
+		Reason:      "Pull request merged",
+		EvidenceURL: "https://github.com/org/repo/pull/77",
+		ResolvedAt:  now.Format(time.RFC3339),
+	})
+
+	// When persistence fails, the tool must return an error and restore DoneAt, Follow.CheckAt, Follow.Due, and Chain.
+	failRes := svc.Tool(t.Context(), assistant.ToolCall{
+		SessionID: "main",
+		Name:      inboxreconcile.ToolName,
+		Arguments: args,
+	})
+	if !failRes.IsError {
+		t.Fatalf("expected error on failed save, got success: %+v", failRes)
+	}
+	if strings.Contains(failRes.Content[0].Text, "guard") || strings.Contains(failRes.Content[0].Text, "suggestion") || strings.Contains(failRes.Content[0].Text, "watermark") {
+		t.Fatalf("expected persistence error, got guard error: %s", failRes.Content[0].Text)
+	}
+	afterFail := getDetail()
+	if afterFail.DoneAt != nil || afterFail.DoneBy != "" {
+		t.Fatalf("failed save left done marker: done_at=%v done_by=%q", afterFail.DoneAt, afterFail.DoneBy)
+	}
+	if afterFail.Follow == nil || afterFail.Follow.CheckAt == nil || !afterFail.Follow.CheckAt.Equal(checkAt) || !afterFail.Follow.Due {
+		t.Fatalf("failed save did not restore Follow schedule: %+v", afterFail.Follow)
+	}
+	if len(afterFail.Chain) != len(before.Chain) {
+		t.Fatalf("failed save left chain mutation: before=%d after=%d", len(before.Chain), len(afterFail.Chain))
+	}
+
+	// Once storage recovers, retrying the same reconcile call succeeds and clears Follow.CheckAt/Due.
+	st.mu.Lock()
+	st.failPut = nil
+	st.mu.Unlock()
+	okRes := svc.Tool(t.Context(), assistant.ToolCall{
+		SessionID: "main",
+		Name:      inboxreconcile.ToolName,
+		Arguments: args,
+	})
+	if okRes.IsError {
+		t.Fatalf("retry after storage recovery failed: %s", okRes.Content[0].Text)
+	}
+	afterOK := getDetail()
+	if afterOK.DoneAt == nil || afterOK.Follow == nil || afterOK.Follow.CheckAt != nil || afterOK.Follow.Due {
+		t.Fatalf("reconcile after recovery did not settle cleanly: done=%v follow=%+v", afterOK.DoneAt, afterOK.Follow)
 	}
 }

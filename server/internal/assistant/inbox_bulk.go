@@ -448,27 +448,27 @@ func (h inboxReconcileHost) Apply(ctx context.Context, req inboxreconcile.Parsed
 		b.mu.Unlock()
 		return res, err
 	}
-	why, recID := doneByManager, ""
-	if undo {
-		why = ""
-	}
-	w := b.beginFiling(it, now, why)
+	w, recID, tell := beginWrite(it), "", false
 	if undo {
 		it.reopen()
 	} else {
 		it.done(now, doneByManager)
+		tell = b.closeHandling(it, doneByManager, now)
 		it.Suggestion = nil
 		if it.Follow != nil {
 			it.Follow.CheckAt, it.Follow.Due = nil, false
 		}
 		b.chainAdd(it, InboxChainEntry{Kind: ChainDone, At: now.UTC(), By: doneByManager, Text: i18n.T(b.userLang(), "assistant-inbox_chain.done_manager"), Detail: detail})
-		recID, w.close = it.Chain[len(it.Chain)-1].ID, true
+		recID = it.Chain[len(it.Chain)-1].ID
 	}
 	ver := inboxVersion(it)
-	b.settleFiling(w)
+	b.settle(w)
 	b.mu.Unlock()
-	if h.s.saveInboxFilings(ctx, []*inboxFiling{w})[id] {
+	if h.s.saveWrites(ctx, []*inboxWrite{w}, "its inbox reconciliation")[id] {
 		return assistantwire.InboxReconcileResult{}, errInboxNotPersisted
+	}
+	if tell {
+		h.s.tellSoon(ctx, it)
 	}
 	if undo {
 		return inboxreconcile.UndoResult(req, true, ver), nil
