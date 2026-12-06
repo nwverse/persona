@@ -249,7 +249,8 @@ func (s *Service) retryOn(ctx context.Context, t *PlanTask, m Device, with retry
 			LegacyPermissionMode: t.Permission, Todo: t.TodoID,
 		},
 		DraftFn: launchadapt.DraftFromTaskPlan, SkipModelDefaults: model == "",
-		Caller: assistantwire.LaunchCallerInput{Ceiling: "full", Outbound: "allowed"},
+		FailClosedReadonly: true,
+		Caller:             assistantwire.LaunchCallerInput{Ceiling: "full", Outbound: "allowed"},
 	})
 	if err != nil {
 		var lr *assistantwire.LaunchRefusalError

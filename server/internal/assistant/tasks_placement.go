@@ -173,7 +173,8 @@ func (s *Service) fitTaskLauncher(ctx context.Context, t *PlanTask, m Device, ow
 		},
 		DraftFn: launchadapt.DraftFromTaskPlan, Target: &m, OutAgent: &agent, SpaceDefaults: defs,
 		SkipModelDefaults: defs != nil || t.LauncherDefaultModel, RequireLauncher: t.Pool != "" || params["require_launcher"] == true,
-		Caller: assistantwire.LaunchCallerInput{Ceiling: "full", Outbound: "allowed"},
+		FailClosedReadonly: true,
+		Caller:             assistantwire.LaunchCallerInput{Ceiling: "full", Outbound: "allowed"},
 	})
 	if err != nil {
 		return models.StartAgent{}, err
@@ -547,6 +548,9 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 			t.Permission = *t.CallerPermission // a different runtime settles from the caller's value, not an earlier try's mode
 			t.normalizeReadonlyPermission(readonlyModeOf(s.settings(ctx)))
 		}
+	}
+	if t.CallerPermission != nil && strings.TrimSpace(*t.CallerPermission) != "" {
+		t.preservePermission = true // X3/G20: an explicit caller mode survives the allow-all seam
 	}
 	t.Model = resolved.EffectiveModel()
 	configuredMode := resolved.ConfiguredLegacyMode()
@@ -1366,7 +1370,8 @@ func (s *Service) resolvePlanTask(ctx context.Context, t *PlanTask, draftFn func
 		},
 		DraftFn: draftFn, Space: space, Keep: keep, Target: tgt, SkipModelDefaults: t.LauncherDefaultModel,
 		RequireLauncher: t.Pool != "", OutAgent: &agent,
-		Caller: assistantwire.LaunchCallerInput{Ceiling: "full", Outbound: "allowed"},
+		FailClosedReadonly: true,
+		Caller:             assistantwire.LaunchCallerInput{Ceiling: "full", Outbound: "allowed"},
 	})
 	if err != nil {
 		return assistantwire.ResolvedLaunchWire{}, pick, models.StartAgent{}, nil, err

@@ -14,6 +14,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/agentprompt"
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/privacy"
@@ -455,7 +456,10 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 			}
 		}
 		if fitOK {
-			if !t.preservePermission {
+			// X3/G20: an explicit caller-named mode is authoritative and must not be absorbed into bypass; a
+			// readonly task's CallerPermission is empty so its readonly settlement still applies.
+			callerNamedMode := t.CallerPermission != nil && strings.TrimSpace(*t.CallerPermission) != ""
+			if !t.preservePermission && !callerNamedMode {
 				switch {
 				case t.Readonly:
 					if fit.AllowAll() {
@@ -781,12 +785,13 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		if t.Error != "" {
 			fmt.Fprintf(&b, "- %s: automatic dispatch failed (%s) on %s: %s\n", t.Title, reason, t.Machine, t.Error)
 		} else {
+			echo := dispatchcap.EchoTask(t.Resolved, t.Permission)
 			if t.Queue != nil && t.Queue.Key == workspaceQueueKey {
-				fmt.Fprintf(&b, "- %s: automatic start queued (%s) → todo %s on %s (queued: %s)\n", t.Title, reason, t.TodoID, t.Machine, t.Queue.Reason)
+				fmt.Fprintf(&b, "- %s: automatic start queued (%s) → todo %s on %s (queued: %s)%s\n", t.Title, reason, t.TodoID, t.Machine, t.Queue.Reason, echo)
 			} else if t.Queue != nil && t.Queue.Key == pendingPlacementQueueKey {
-				fmt.Fprintf(&b, "- %s: automatic start queued (%s) → todo %s (pending placement)\n", t.Title, reason, t.TodoID)
+				fmt.Fprintf(&b, "- %s: automatic start queued (%s) → todo %s (pending placement)%s\n", t.Title, reason, t.TodoID, echo)
 			} else {
-				fmt.Fprintf(&b, "- %s: automatic start initiated (%s) → todo %s on %s (dispatching)\n", t.Title, reason, t.TodoID, t.Machine)
+				fmt.Fprintf(&b, "- %s: automatic start initiated (%s) → todo %s on %s (dispatching)%s\n", t.Title, reason, t.TodoID, t.Machine, echo)
 			}
 			if todo, ok := s.todoNow(t.TodoID); ok && todo.Supervision != nil {
 				supervisor = todo.Supervision.Supervisor

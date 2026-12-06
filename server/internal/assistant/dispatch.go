@@ -223,6 +223,7 @@ func (s *Service) dispatchStart(ctx context.Context, machine, session string, ar
 				Ceiling: "full", ParentMachine: machine, ParentSession: session, Outbound: "allowed",
 			},
 			IgnorePresetPermission: true, AllowUnlistedExplicitLauncher: true, AllowManagedAgyReadonly: true,
+			FailClosedReadonly: true,
 		})
 		if rerr != nil {
 			var re *rpc.Error

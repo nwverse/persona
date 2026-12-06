@@ -87,12 +87,19 @@ type a2aTaskView struct {
 	WaitingReason  string                           `json:"waiting_reason,omitempty"`
 	Notices        []assistantwire.LaunchNoticeWire `json:"notices,omitempty"`
 	LaunchNote     string                           `json:"launch_note,omitempty"`
+	// Capability and PermissionMode echo the unified resolved level and the concrete legacy mode the launch
+	// snapshot projects, so the dispatching conversation sees what the child runs at (X3/G20).
+	Capability     string `json:"capability,omitempty"`
+	PermissionMode string `json:"permission_mode,omitempty"`
 }
 
 func (t *a2aTask) view() a2aTaskView {
 	out := a2aTaskView{ID: t.ID, Context: t.Context, Source: t.source(), Target: t.target(), State: t.State, Queued: t.State == a2aQueued, Events: t.Events, Disconnected: t.Disconnected}
-	if t.Launch != nil && t.Launch.Resolved != nil && len(t.Launch.Resolved.Notices) > 0 {
-		out.Notices = t.Launch.Resolved.Notices
+	if t.Launch != nil && t.Launch.Resolved != nil {
+		out.Capability, out.PermissionMode = t.Launch.Resolved.Capability, t.Launch.Resolved.LegacyMode
+		if len(t.Launch.Resolved.Notices) > 0 {
+			out.Notices = t.Launch.Resolved.Notices
+		}
 	}
 	if !a2aTerminal(t.State) {
 		for i := len(t.Events) - 1; i >= 0; i-- {
@@ -462,7 +469,8 @@ func (s *Service) resolveA2ALaunch(ctx context.Context, cfg assistantwire.A2ACon
 		},
 		DraftFn: launchadapt.DraftFromA2ASend, Space: callerSpace, Target: &dev,
 		IgnorePresetPermission: true, AllowUnlistedExplicitLauncher: true, AllowManagedAgyReadonly: true,
-		Caller: assistantwire.LaunchCallerInput{Ceiling: ceiling, ParentMachine: caller.Machine, ParentSession: caller.Session, Outbound: "allowed"},
+		FailClosedReadonly: true,
+		Caller:             assistantwire.LaunchCallerInput{Ceiling: ceiling, ParentMachine: caller.Machine, ParentSession: caller.Session, Outbound: "allowed"},
 	})
 	if err != nil {
 		var re *rpc.Error

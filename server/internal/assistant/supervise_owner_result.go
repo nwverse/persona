@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/reviewgate"
 	"github.com/nwverse/persona/server/internal/conversationlog"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -115,6 +116,13 @@ func (s *Service) checkOwnerResultBeforeAccept(ctx context.Context, self string,
 	}
 	if state := t.Supervision.state(t); state == reviewUserCheck || state == reviewNeedsUser {
 		return nil, errOwnerResultNeedsReview
+	}
+	// X5/G9: a space conversation that dispatched and consumed an evidence-backed read-only result may close it
+	// with a bare accepted; main/ordinary chats keep the owner-result delivery proof below (#15566/#17728).
+	if space, inSpace := s.selfSpace(ctx, self); inSpace && strings.TrimSpace(space) != "" &&
+		reviewgate.CanCloseSpaceConsumedReadonly(self == t.Origin, true, p.Tasks[i].Readonly,
+			strings.TrimSpace(in.Reason) != "" || strings.TrimSpace(in.Note) != "") {
+		return nil, nil
 	}
 	delivery := s.ownerResultDelivery(ctx, self, t, in)
 	if delivery == nil {

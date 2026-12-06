@@ -103,8 +103,9 @@ func (s *Service) taskSpawn(ctx context.Context, machine, session string, args j
 			Machine: machine, Workdir: parent.Cwd, Todo: t.ID,
 			LegacyPermissionMode: mode, ReadonlyWork: mode == "plan",
 		},
-		DraftFn:       launchadapt.DraftFromTaskSpawn,
-		SpaceDefaults: &parentDefaults,
+		DraftFn:            launchadapt.DraftFromTaskSpawn,
+		SpaceDefaults:      &parentDefaults,
+		FailClosedReadonly: true,
 		Caller: assistantwire.LaunchCallerInput{
 			Ceiling: mode, ParentMachine: machine, ParentSession: session, Outbound: "allowed",
 		},

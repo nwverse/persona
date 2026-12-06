@@ -137,8 +137,8 @@ func TestAgyAllowsAllWhenLauncherDiscoveryUnavailable(t *testing.T) {
 		}
 	})
 
-	t.Run("writable default vs readonly agy companion keeps readonly constraint only on readonly", func(t *testing.T) {
-		for _, readonly := range []bool{false, true} {
+	t.Run("writable agy companion keeps bypass and no readonly constraint; readonly agy refusal is covered by TestReadonlyAgyTaskStartsOnCompanion", func(t *testing.T) {
+		for _, readonly := range []bool{false} {
 			name := "writable"
 			if readonly {
 				name = "readonly"
