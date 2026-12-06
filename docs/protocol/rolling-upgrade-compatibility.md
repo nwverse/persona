@@ -579,7 +579,7 @@ column or capability.
 | Pair | What happens |
 | --- | --- |
 | Older client, new manager | The client ignores `context_view` and shows the ordinary question and options. The question should carry the facts needed to answer. The new server disables one-tap answers, and fallback text is available in Lark question cards and expired to-do notes. |
-| Older hub, new manager | The hub omits `context_view_push` from the manager handshake. The manager uses a reply reminder with no one-tap decision options, including on retry after reconnect. A tap opens the conversation, where the ordinary question keeps its options. |
+| Older hub, new manager | The hub omits `context_view_push` from the manager handshake. While the same question is pending and unexpired, the manager uses the hub's existing reply reminder with no one-tap decision options. This also applies on reconnect. The hub applies its usual reply-reminder priority. A tap opens the conversation, where the ordinary question keeps its options. |
 | New client, older manager or stored legacy question | The field is absent, so the ordinary question and existing answer flow apply. Models should use the parameter only when the current tool catalog lists it. |
 | Any node or runtime, new manager | The manager discards a node-supplied attachment. A new node also strips it from runtime-originated interactions. |
 

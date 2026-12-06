@@ -94,12 +94,12 @@ func TestNotifyContextViewQuestionHasNoOneTapOptionsAcrossHubVersions(t *testing
 			}
 			ringPending(h, pending)
 
-			n := (assistantwire.Notification{
+			n, send := (assistantwire.Notification{
 				ID: "ntf_context_question", Kind: assistantwire.NotifyInput, Interaction: &ix,
 				DeviceID: ix.MachineID, SessionID: ix.SessionID, Level: assistantwire.LevelP0,
-			}).ForContextViewHub(hello)
-			if n.Kind != wantKind {
-				t.Fatalf("notification kind = %q, want %q", n.Kind, wantKind)
+			}).ForContextViewHub(hello, time.Now(), func(id string) (proto.Interaction, bool) { return ix, id == ix.ID })
+			if !send || n.Kind != wantKind {
+				t.Fatalf("notification kind = %q, send = %v, want %q", n.Kind, send, wantKind)
 			}
 			if tc.current {
 				// Only the hub's authoritative pending copy has the view and the options.
