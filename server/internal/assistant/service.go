@@ -27,6 +27,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/devicelist"
 	"github.com/nwverse/persona/server/internal/assistant/exttools"
 	"github.com/nwverse/persona/server/internal/assistant/handoffstats"
+	"github.com/nwverse/persona/server/internal/assistant/hometerm"
 	"github.com/nwverse/persona/server/internal/assistant/infotagwait"
 	"github.com/nwverse/persona/server/internal/assistant/inturn"
 	"github.com/nwverse/persona/server/internal/assistant/keptwatch"
@@ -680,8 +681,9 @@ func New(o Options) *Service {
 	reg.Register(externalSourceRoutes{service: s})
 	reg.Register(externalWatchRoutes{service: s})
 	reg.Register(integrationRoutes{s: s})
-	reg.Register(source.NewModule(ownerWordsHost{s, s})) // owner_messages (ownerwords/source; its host: owner_agent_words.go)
-	reg.Register(turnchanges.NewModule(s))               // the Changed files card's switch (#23287)
+	reg.Register(source.NewModule(ownerWordsHost{s, s}))   // owner_messages (ownerwords/source; its host: owner_agent_words.go)
+	reg.Register(hometerm.NewModule(ownerWordsHost{s, s})) // home_terminal_read (#24424; listed: homeTerminalTools)
+	reg.Register(turnchanges.NewModule(s))                 // the Changed files card's switch (#23287)
 	registerAiSearch(reg, s)
 	s.resourceRoutes()
 	s.repositoryRoutes()

@@ -1460,6 +1460,17 @@ Android's `JMenu` takes a choice list in groups: an action can open a group with
   waiting count the switch carries, labels use `--text-submeta` on one line, glyphs are the sidebar's (`home`, `agent`,
   `at`, `gear`), and the bar gives its room to the composer while the keyboard is up. Who it serves: people who use
   Persona mainly as a console for their Agents and reach these four places with one thumb.
+- **A page's own bottom bar above a terminal (web, #24421)**: on a touch screen or a phone, the Terminal page (`/shell`,
+  `web/src/views/terminal/ShellPage.tsx`) puts what it switches between at the bottom instead of the header: the computer
+  switcher, the **My terminals** strip of tabs and **+**, in one row on `bg-page` with a hairline above, directly above
+  the terminal's key bar (`PaneTerminal`'s `aboveKeyBar`), every target 44 px, so the thumb that types also switches.
+  The header keeps only the page's name, the computer and the terminal's own controls. The bar hides while the on-screen
+  keyboard is up (`:root[data-kb] [data-shell-bar]`, the app shell's keyboard frame, as the phone tab bar does). On a
+  phone on its side (visible height under 500 px, `lib/viewport.ts` `SHORT`) the page draws no bar: the three move into
+  the header, which is there anyway, at the header's size with a 44 px reach (`touch-hit`), so the terminal keeps every
+  row and switching is never out of reach. The strip scrolls sideways inside the bar or header, never the page. A menu from the bar opens upward. Toasts rise above it (`data-toast-clear`,
+  `web/src/ui/toast-lift.tsx`). With a fine pointer and a wide window the same three sit in the header. Who it serves:
+  people who reach a shell on their computer from a phone and switch between a few of their own.
 - Sidebar places and tasks (#6599, one-button amendment #7799, `docs/design/sidebar-navigation.md`): a place chosen in the drawer (a conversation, Inbox, To-dos, Scheduled Tasks, Knowledge, Machines, Recordings, extension pages, Profile) switches the page under the open drawer without animation, then the drawer closes; each place keeps its stack while the user is elsewhere, and choosing the place in front returns it to its root. On iPhone a place's root shows ☰ (`ShellPlaceRoot`) in place of Back; its sub-pages show Back and no ☰. Return to the conversation by choosing one in the drawer, or with the root's system edge-swipe (Back is hidden but the existing pop-gesture delegate remains enabled). A sub-page's edge-swipe goes back to its root. The drawer's sideways pan still yields every pushed page to that system gesture, so the two never compete. A place has at most one top-trailing action on iPhone: Inbox's Select, Knowledge's filter and map, an Inbox item's Done, a Lark chat's Pins and summary, and Browser Sign-ins' Select join their existing ⋯ menus. The multi-hub Inbox's picker joins that menu, and only on iPhone does selection's Select All join the bottom action bar; outside the iPhone shell it remains at the original top leading, verified by `IPadInboxSelectionTests`. These consolidations do not change iPad or Mac layouts. A task (Settings, Archived, Auto conversations, Search) opens over the open drawer and returns to it; a conversation picked in one opens after its sheet has gone. The drawer's closing never runs with a push, a slide or a sheet.
 - **To-dos places** (#10465; iOS, hubs with `todo_view`, from #10465's switch-on;
   `docs/design/proposals/todos-redesign.md` 3.3; the V1 frames `iphone/list~drawer`, `~menu`, `~today`, `~kyoto`): the
@@ -3164,6 +3175,16 @@ ago"), the date and time past it, the exact time on hover; a question or decisio
 line. Order, kicker and the source label (#18618) are unchanged, and an opened row drops the line with its summary.
 Why a line of its own and not the kicker column: the kicker says what kind of wait it is, and a time of several parts
 would push it off a narrow row. iOS follows; Android after it, as #17115 does.
+
+**Progress is a row, not a card** (#24666, the card audit's P6, the owner 2026-12-06). Nothing that only reports
+progress is a card: a hand-off, a subagent, a child session and a workflow run are each one row — the state's mark,
+the title, a second line saying when it last moved or what holds it, the state word in a right-hand column and a
+fixed end slot. The title is the task's own words; an Agent session's own title, often a branch-like code name, lives
+in the row's tooltip and on its page. A chip on the row says only where the Agent came from (Already active,
+Continuation): a chip that repeats the state column is dropped. Two or more rows that belong to one dispatch, or that
+the agent started next to each other, share one card under a one-line head that counts them; five rows show at once
+and **Show all N** opens the rest. One of them is the same row in a card of its own. Colour says state only, never
+the kind of task. iOS follows.
 
 The task cards follow `docs/design/task-cards.md`, which holds the state tables and the reasons.
 
