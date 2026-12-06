@@ -462,6 +462,9 @@ func (s *Service) guardDiscoveryCursor(ctx context.Context, machine, session str
 	if s.externalSourceToolCaller(ctx, machine, session) {
 		base += ":external-sources"
 	}
+	if s.homeTerminalListed(ctx, machine, session) {
+		base += ":home-terminal" // a conversation's start noted it is not the owner's (an aside's): it lists again
+	}
 	denied := s.guardDeniedForDiscovery(ctx, machine, session)
 	if len(denied) == 0 {
 		return base

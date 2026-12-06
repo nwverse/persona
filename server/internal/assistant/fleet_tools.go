@@ -130,13 +130,24 @@ func (s *Service) sessionMCPTools(ctx context.Context, machine, session string, 
 	return tools
 }
 
-// homeTerminalTools lists home_terminal_read (hometerm) to the owner's own conversations the user opened, never a
-// guest's; each call also checks that the owner sent its turn from a full device.
+// homeTerminalTools lists home_terminal_read (hometerm) where homeTerminalListed says; each call also checks that the
+// owner sent its turn from a full device.
 func (s *Service) homeTerminalTools(ctx context.Context, machine, session string) []proto.Tool {
-	if !s.userOpened(ctx, session) || s.isGuest(ctx, machine, session) {
+	if !s.homeTerminalListed(ctx, machine, session) {
 		return nil
 	}
 	return localizedMCPTools(toolsNamed([]string{hometerm.ToolName}), s.toolLanguage(ctx))
+}
+
+// homeTerminalListed: never a guest's conversation; one the user opened, or one still starting on machine whose origin
+// is not noted yet (its first discovery comes while Start waits on assistant.send, startConversationOn), so the
+// first message's list has it. The discovery cursor follows this (guardDiscoveryCursor).
+func (s *Service) homeTerminalListed(ctx context.Context, machine, session string) bool {
+	if session == "" || s.isGuest(ctx, machine, session) {
+		return false
+	}
+	_, starting, several := s.startingSpace(machine, "")
+	return s.userOpened(ctx, session) || (starting || several) && !s.originNoted(ctx, machine, session)
 }
 
 // Discovery with a cursor must distinguish a denied/empty list from a failed
