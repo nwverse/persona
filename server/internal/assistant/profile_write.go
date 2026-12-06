@@ -32,21 +32,22 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	var in struct {
 		Settings
-		ConversationTagFilters       json.RawMessage `json:"conversation_tag_filters"`
-		ExpectedWorkGuide            *bool           `json:"expected_work_guide"`
-		ExpectedTodosV2              *bool           `json:"expected_todos_v2"`
-		ExpectedIntegrationsV2       *bool           `json:"expected_integrations_v2"`
-		ExpectedAgentsHighlights     *bool           `json:"expected_agents_highlights"`
-		ExpectedTimelineHighlights   *bool           `json:"expected_timeline_highlights"`
-		ExpectedVisualAnswersDensity *string         `json:"expected_visual_answers_density"`
-		ExpectedIntelligentUIV1      *bool           `json:"expected_intelligent_ui_v1"`
-		ExpectedVisualAnswersLane2B  *bool           `json:"expected_visual_answers_lane2b"`
-		VisualAnswersDensityRaw      json.RawMessage `json:"visual_answers_density"`
-		WorkspaceRulesPatch          json.RawMessage `json:"workspace_rules"`
-		Permission                   json.RawMessage `json:"default_permission_mode"`
-		Readonly                     json.RawMessage `json:"readonly_mode"`
-		OrchestrationPolicyRaw       json.RawMessage `json:"orchestration_policy"`
-		OwnerWordsTriagePatch        json.RawMessage `json:"owner_words_triage_enabled"`
+		ExpectedUILabs               map[string]*bool `json:"expected_ui_labs"`
+		ConversationTagFilters       json.RawMessage  `json:"conversation_tag_filters"`
+		ExpectedWorkGuide            *bool            `json:"expected_work_guide"`
+		ExpectedTodosV2              *bool            `json:"expected_todos_v2"`
+		ExpectedIntegrationsV2       *bool            `json:"expected_integrations_v2"`
+		ExpectedAgentsHighlights     *bool            `json:"expected_agents_highlights"`
+		ExpectedTimelineHighlights   *bool            `json:"expected_timeline_highlights"`
+		ExpectedVisualAnswersDensity *string          `json:"expected_visual_answers_density"`
+		ExpectedIntelligentUIV1      *bool            `json:"expected_intelligent_ui_v1"`
+		ExpectedVisualAnswersLane2B  *bool            `json:"expected_visual_answers_lane2b"`
+		VisualAnswersDensityRaw      json.RawMessage  `json:"visual_answers_density"`
+		WorkspaceRulesPatch          json.RawMessage  `json:"workspace_rules"`
+		Permission                   json.RawMessage  `json:"default_permission_mode"`
+		Readonly                     json.RawMessage  `json:"readonly_mode"`
+		OrchestrationPolicyRaw       json.RawMessage  `json:"orchestration_policy"`
+		OwnerWordsTriagePatch        json.RawMessage  `json:"owner_words_triage_enabled"`
 		// Supervision prompts are saved only after the persona_settings approval. Keep ignoring these keys here.
 		LeaderAcceptancePromptIgnored json.RawMessage `json:"leader_acceptance_prompt"`
 		AutoReviewFocusPromptIgnored  json.RawMessage `json:"auto_review_focus_prompt"`
@@ -107,7 +108,7 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if (in.Permission != nil || in.WorkGuide != nil || in.PromptRuntimeSlim != nil || in.TodosV2 != nil || in.RestartAutoResume != nil ||
-		in.TasksKernel.isSet() || in.SettingsV2.isSet() ||
+		in.TasksKernel.isSet() || in.SettingsV2.isSet() || in.uiLabs != (uiLabs{}) || in.AutoApproveReversibleSettings != nil ||
 		in.TodosV2AutoSeen != "" || in.TodosV2PendingReviewSLAHours != nil ||
 		in.TodosV2CanWaitSLAHours != nil || in.TodosV2FoldChildren != nil ||
 		in.TodosV2QuietHoursPatch != nil || in.TodosV2DigestWindowMinutes != nil ||
@@ -412,6 +413,12 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	saved, err := s.updateSettingsSave(ctx, func(v *Settings) error {
 		beforeTodoSettings = *v
+		if err := patchUILabs(&v.uiLabs, in.uiLabs, in.ExpectedUILabs); err != nil {
+			return err
+		}
+		if in.AutoApproveReversibleSettings != nil {
+			v.AutoApproveReversibleSettings = in.AutoApproveReversibleSettings
+		}
 		if in.OwnerWordsTriagePatch != nil {
 			v.OwnerWordsTriageEnabled = in.OwnerWordsTriageEnabled
 		}
@@ -796,27 +803,10 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 	if labsSeenChanged {
 		settings.PublishLabsSeen(ctx, settingsHost{s, s}, saved.LabsSeen)
 	}
-	settingsV2Changed := saved.SettingsV2.enabled() != beforeTodoSettings.SettingsV2.enabled()
-	if guideChanged || settingsV2Changed || saved.tasksKernelOn() != beforeTodoSettings.tasksKernelOn() {
+	if guideChanged {
 		s.mcpChanges.Notify()
 	}
-	todoProjectionChanged := todoRevisionPrefsOf(saved) != todoRevisionPrefsOf(beforeTodoSettings)
-	if todoProjectionChanged {
-		s.todoRevisionChanged()
-	}
-	if todoProjectionChanged || saved.todosV2AutoSeenMode() != beforeTodoSettings.todosV2AutoSeenMode() ||
-		saved.todosV2QuietHours() != beforeTodoSettings.todosV2QuietHours() ||
-		saved.todosV2DigestWindowMinutes() != beforeTodoSettings.todosV2DigestWindowMinutes() ||
-		saved.tasksKernelOn() != beforeTodoSettings.tasksKernelOn() ||
-		settingsV2Changed ||
-		saved.agentsHighlightsOn() != beforeTodoSettings.agentsHighlightsOn() ||
-		saved.timelineHighlightsOn() != beforeTodoSettings.timelineHighlightsOn() ||
-		settings.VisualAnswersChanged(beforeTodoSettings.VisualAnswersDensity, saved.VisualAnswersDensity, beforeTodoSettings.IntelligentUIV1, saved.IntelligentUIV1, beforeTodoSettings.VisualAnswersLane2B, saved.VisualAnswersLane2B) ||
-		saved.supervisedTasksQuietUnreadOn() != beforeTodoSettings.supervisedTasksQuietUnreadOn() {
-		s.broadcastEvent(context.WithoutCancel(ctx), assistantwire.SettingsChangedEvent{
-			Type: assistantwire.SettingsChangedEventType, Manager: assistantwire.ManagerID(s.managerIdentity()),
-		})
-	}
+	s.publishLabsSettingsChange(ctx, beforeTodoSettings, saved)
 	if agyIdleAutoCompactOf(beforeTodoSettings) != agyIdleAutoCompactOf(saved) {
 		s.logf("assistant: agy_idle_auto_compact changed: %v -> %v (route=PUT /api/v1/assistant client=%q)", agyIdleAutoCompactOf(beforeTodoSettings), agyIdleAutoCompactOf(saved), r.Header.Get("X-Persona-Client"))
 	}

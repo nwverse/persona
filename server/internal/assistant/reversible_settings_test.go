@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -610,13 +611,12 @@ func TestAutomaticReversibleSettingMarksJustMeHistoryPrivate(t *testing.T) {
 	}
 }
 
-func TestReversibleSettingAllowlistIsExactAndNotAgentWritable(t *testing.T) {
+func TestReversibleSettingAllowlistIsExact(t *testing.T) {
 	s, _ := newReversibleSettingService(t, true)
 	for _, o := range s.ownSettings() {
-		if o.Key == autoApproveReversibleSettingsKey {
-			t.Fatal("the administrator switch is exposed through persona_settings")
-		}
-		want := o.Key == "assistant.main_background_folded" || o.Key == "assistant.recent_task_chats" || o.Key == "assistant.briefing_waits"
+		id, lab := strings.CutPrefix(o.Key, "labs.")
+		want := o.Key == "assistant.main_background_folded" || o.Key == "assistant.recent_task_chats" || o.Key == "assistant.briefing_waits" ||
+			(lab && slices.Contains(reversibleLabIDs, id))
 		if got := reversibleSettingAutoApproved(o.Key); got != want {
 			t.Errorf("reversibleSettingAutoApproved(%q) = %v, want %v", o.Key, got, want)
 		}

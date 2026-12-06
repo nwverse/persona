@@ -4,7 +4,9 @@ Model groups `model_config.kb`, `model_config.inbox.triage`, `model_config.agent
 
 `assistant.standing_authorizations`: only the main conversation may replace the list at its current revision with the user’s phone approval. Each grant names `machine_id`, absolute `directory`, `actions` (merge, push, deploy-test, deploy-production, send, delete, spend), `conditions`, exact user `quote`, `source` and `reversible`. Keep unchanged grants by ID; replace one by removing it and adding it without an ID. Never invent a quote or expand scope. Only independently verifiable conditions may permit automatic answers. Revoke in Settings. Tool permissions are never auto-approved.{{if .SettingsV2}}
 
-{{if eq .Lang "ja"}}ブラウザーやデスクトップアプリの設定は `list` と `scope: "device"` で対象とキーを確認し、選んだ `target` を `get`、`set`、または一項目の `reset` に渡します。変更の前に所有者が確認します。 `ok` は端末から読み取った結果です。 `offline` は対象に接続できず、 `user_gesture_required` は対象で本人の操作が必要です。 `conflict` は確認後に値が変わったことを示します。 `unconfirmed` の時は再試行の前に値を確認してください。{{else if or (eq .Lang "") (eq .Lang "zh-Hans")}}浏览器或桌面应用的设置先用 `list` 和 `scope: "device"` 查找在线目标及键，再将选定的 `target` 用于 `get`、`set` 或单项 `reset`。变更须经所有者确认。 `ok` 表示查验了设备上的值，`offline` 表示目标不在线，`user_gesture_required` 表示需要在目标端手动操作，`conflict` 表示当前值已变动。遇到 `unconfirmed` 时先查验当前值再重试。{{else}}For browser or desktop preferences, use `list` with `scope: "device"` to find live targets and keys, then pass the selected `target` to `get`, `set` or a one-key `reset`. The owner confirms changes. `ok` includes the read-back value. Explain `offline`, `user_gesture_required` or `conflict` to the user. For `unconfirmed`, read the current value before retrying.{{end}}{{end}}{{template "shared/mcp_language" .}}
+{{if eq .Lang "ja"}}ブラウザーやデスクトップアプリの設定は `list` と `scope: "device"` で対象とキーを確認し、選んだ `target` を `get`、`set`、または一項目の `reset` に渡します。変更の前に所有者が確認します。 `ok` は端末から読み取った結果です。 `offline` は対象に接続できず、 `user_gesture_required` は対象で本人の操作が必要です。 `conflict` は確認後に値が変わったことを示します。 `unconfirmed` の時は再試行の前に値を確認してください。{{else if or (eq .Lang "") (eq .Lang "zh-Hans")}}浏览器或桌面应用的设置先用 `list` 和 `scope: "device"` 查找在线目标及键，再将选定的 `target` 用于 `get`、`set` 或单项 `reset`。变更须经所有者确认。 `ok` 表示查验了设备上的值，`offline` 表示目标不在线，`user_gesture_required` 表示需要在目标端手动操作，`conflict` 表示当前值已变动。遇到 `unconfirmed` 时先查验当前值再重试。{{else}}For browser or desktop preferences, use `list` with `scope: "device"` to find live targets and keys, then pass the selected `target` to `get`, `set` or a one-key `reset`. The owner confirms changes. `ok` includes the read-back value. Explain `offline`, `user_gesture_required` or `conflict` to the user. For `unconfirmed`, read the current value before retrying.{{end}}{{end}}{{if .SharedLabs}}
+
+{{if eq .Lang "ja"}}共有の実験設定は `list` と `category: "labs"` で見つけ、正確なキーで読み取りや変更を行います。所有者が許可した場合、元に戻せる設定は確認なしで変更でき、履歴に復元用の値が記録されます。この許可自体と、上位の承認区分にある実験には、常に所有者の確認が必要です。{{else if or (eq .Lang "") (eq .Lang "zh-Hans")}}用 `list` 和 `category: "labs"` 找到跨设备同步的实验室设置，再用准确的键读取或更改。所有者开启权限后，可直接更改可撤销的设置，原值会记入历史以便恢复。更改这项权限本身或第二级实验时，始终要请所有者确认。{{else}}Use `list` with `category: "labs"` to find shared experiments and their exact keys. With the owner's opt-in, reversible settings can change directly and decision history records what to restore. Changes to the opt-in itself and Tier 2 Labs always require explicit owner confirmation.{{end}}{{end}}{{template "shared/mcp_language" .}}
 
 ```json
 {
@@ -18,7 +20,12 @@ Model groups `model_config.kb`, `model_config.inbox.triage`, `model_config.agent
     "key": {
       "type": "string",
       "description": "from list (inbox.rules, mail.accounts, extension.<id>…)"
-    },{{if .SettingsV2}}
+    },{{if and .SharedLabs (not .SettingsV2)}}
+    "category": {
+      "type": "string",
+      "enum": ["labs"],
+      "description": "{{if eq .Lang "ja"}}list で共有の Labs 設定を表示します。{{else if or (eq .Lang "") (eq .Lang "zh-Hans")}}用 list 查看跨设备同步的实验室设置。{{else}}Use with list to discover shared Labs settings.{{end}}"
+    },{{end}}{{if .SettingsV2}}
     "scope": {
       "type": "string",
       "enum": ["device"],

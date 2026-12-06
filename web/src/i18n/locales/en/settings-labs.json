@@ -163,5 +163,6 @@
   "visual_answers_scope": "This assistant, across your devices.",
   "visual_answers_activation": "Takes effect immediately on open and newly received cards.",
   "visual_answers_saved": "Saved. Open chats update immediately.",
-  "visual_answers_unsupported": "Update this assistant to change this setting."
+  "visual_answers_unsupported": "Update this assistant to change this setting.",
+  "scope_shared_web": "This assistant on the web and desktop across your devices."
 }

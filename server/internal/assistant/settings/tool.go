@@ -12,16 +12,17 @@ import (
 	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/settingscatalog"
 )
 
 // ToolName is the settings tool's identity in discovery and execution.
 const ToolName = "persona_settings"
 
-// DescribeFilteredTool adds list filters to the settings tool in an opted-in catalog.
-func DescribeFilteredTool(tools []proto.Tool, lang string) {
+// DescribeTool advertises the shared Labs category and any opted-in Settings v2 filters.
+func DescribeTool(tools []proto.Tool, lang string, settingsV2 bool) {
 	for i := range tools {
 		if tools[i].Name == ToolName {
-			d := prompts.SettingsV2Tool(lang)
+			d := prompts.SettingsTool(lang, settingsV2)
 			tools[i].Description, tools[i].InputSchema = d.Description, d.InputSchema
 			return
 		}
@@ -40,11 +41,18 @@ func Tool(ctx context.Context, h toolHost, call assistantwire.ToolCall, action s
 		}
 		return h.RunHubSetting(ctx, call)
 	}
-	if h.SettingsV2Enabled(ctx) {
-		var filter assistantwire.SettingsFilter
-		if err := json.Unmarshal(call.Arguments, &filter); err != nil {
-			return proto.TextResult(fmt.Sprintf("invalid arguments: %v", err), true)
-		}
+	var filter assistantwire.SettingsFilter
+	filterErr := json.Unmarshal(call.Arguments, &filter)
+	labs := strings.EqualFold(strings.TrimSpace(filter.Category), "labs")
+	filtered := h.SettingsV2Enabled(ctx)
+	if (labs || filtered) && filterErr != nil {
+		return proto.TextResult(fmt.Sprintf("invalid arguments: %v", filterErr), true)
+	}
+	if labs {
+		catalog := settingscatalog.Filter(filter, h.ManagerSettings(ctx))
+		return proto.TextResult(formatCatalog(h.Lang(ctx), "", catalog), false)
+	}
+	if filtered {
 		return listFilteredSettings(ctx, h, filter)
 	}
 	text, err := listSettings(ctx, h)

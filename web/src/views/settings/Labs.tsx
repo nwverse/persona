@@ -13,10 +13,10 @@ import { labsProfileMatches, useLabsInputs } from "../../lib/labs-seen";
 import { markLabsSeen } from "../../lib/labs-seen-write";
 import { agentsHighlightsLabsSource } from "../../lib/labs-agents-highlights";
 import { getTasksKernelState, subscribeTasksKernelState, tasksKernelLabsSource } from "../../lib/labs-tasks-kernel";
-import { SIDEBAR_KEEP_PLACE_ID, sidebarKeepPlaceLabsSource } from "../../lib/labs-sidebar-keep-place";
-import { CODE_PROJECTS_LABS_ID, codeProjectsLabsSource } from "../../lib/labs-code-projects";
-import { SIDEBAR_MAIN_TASKS_ID, sidebarMainTasksLabsSource } from "../../lib/labs-sidebar-main-tasks";
-import { VERIFY_DRAWER_LABS_ID, verifyDrawerLabsSource } from "../../lib/labs-verify-drawer";
+import { sidebarKeepPlaceLabsSource } from "../../lib/labs-sidebar-keep-place";
+import { codeProjectsLabsSource } from "../../lib/labs-code-projects";
+import { sidebarMainTasksLabsSource } from "../../lib/labs-sidebar-main-tasks";
+import { verifyDrawerLabsSource } from "../../lib/labs-verify-drawer";
 import { todoDetailLayoutLabsSource } from "../../lib/labs-todo-detail-layout";
 import { reviewReportLabsSource } from "../../lib/labs-review-report";
 import { settingsV2LabsSource } from "../../lib/labs-settings-v2";
@@ -42,12 +42,6 @@ export interface LabsModule {
 }
 
 const terminal = terminalLabsSource();
-const keepPlace = sidebarKeepPlaceLabsSource();
-const codeProjects = codeProjectsLabsSource();
-const mainTasks = sidebarMainTasksLabsSource();
-const verifyDrawer = verifyDrawerLabsSource();
-const todoDetail = todoDetailLayoutLabsSource();
-const reviewReport = reviewReportLabsSource();
 const assistantSources = {
   todos_v2: todosV2LabsSource,
   tasks_kernel: tasksKernelLabsSource,
@@ -109,13 +103,13 @@ function labTocTitle(doc: ConfigurationDocument, group: ConfigurationGroup): str
 function LabCards({ manager, newIds = [] }: { manager: string; newIds?: readonly LabId[] }) {
   const offersSettingsV2 = useStore(({ assistant }) =>
     labsProfileMatches(assistant, manager) && typeof assistant.settings_v2 === "boolean");
-  const card = (id: LabId, source: ConfigurationSource) => (
-    <div key={source.key} className="mb-6">
+  const card = (id: LabId, source: ConfigurationSource, field = id as string, group?: string) => (
+    <div key={source.key} data-settings-group={group} className="mb-6">
       <ConfigurationForm
         source={source}
         tocTitle={labTocTitle}
         fieldBadge={newIds.includes(id) ? {
-          id: id === TERMINAL_LABS_ID ? TERMINAL_LABS_FIELD : id,
+          id: field,
           content: <Pill tone="accent">{t("settings-labs.new_badge")}</Pill>,
         } : undefined}
         afterFields={
@@ -139,13 +133,13 @@ function LabCards({ manager, newIds = [] }: { manager: string; newIds?: readonly
           </div>
         </>
       ) : <Loading />}
-      <div data-settings-group="todo-detail-layout-lab" className="mb-6"><ConfigurationForm source={todoDetail} /></div>
-      {card(TERMINAL_LABS_ID, terminal)}
-      <div key={SIDEBAR_KEEP_PLACE_ID} className="mb-6"><ConfigurationForm source={keepPlace} tocTitle={labTocTitle} /></div>
-      <div key={CODE_PROJECTS_LABS_ID} className="mb-6"><ConfigurationForm source={codeProjects} tocTitle={labTocTitle} /></div>
-      <div key={SIDEBAR_MAIN_TASKS_ID} className="mb-6"><ConfigurationForm source={mainTasks} tocTitle={labTocTitle} /></div>
-      <div key={VERIFY_DRAWER_LABS_ID} data-settings-group="verify-drawer-lab" className="mb-6"><ConfigurationForm source={verifyDrawer} tocTitle={labTocTitle} /></div>
-      <div key={reviewReport.key} data-settings-group="review-report-lab" className="mb-6"><ConfigurationForm source={reviewReport} tocTitle={labTocTitle} /></div>
+      {card("todo_detail_layout", todoDetailLayoutLabsSource(manager), "layout", "todo-detail-layout-lab")}
+      {card(TERMINAL_LABS_ID, terminal, TERMINAL_LABS_FIELD)}
+      {card("sidebar_keep_place", sidebarKeepPlaceLabsSource(manager), "keep_place")}
+      {card("code_projects", codeProjectsLabsSource(manager), "enabled")}
+      {card("sidebar_main_tasks", sidebarMainTasksLabsSource(manager), "main_tasks")}
+      {card("verify_drawer", verifyDrawerLabsSource(manager), "enabled", "verify-drawer-lab")}
+      {card("review_report", reviewReportLabsSource(manager), "review_report", "review-report-lab")}
     </>
   );
 }

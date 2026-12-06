@@ -164,7 +164,7 @@
   "advanced_not_configured": "No custom choices",
   "safety_approvals_title": "Safety & approvals",
   "safety_approvals_hint": "Choose what an agent may do without asking. Changing a model or preset does not change these choices.",
-  "safety_approvals_empty": "This hub has no permission settings you can change.",
+  "safety_approvals_empty": "No individual features have permission controls.",
   "safety_approvals_saved": "Permissions saved. Running chats keep their current mode.",
   "safety_approvals_conflict": "Close and reopen this dialog to load the latest choice.",
   "global_default_title": "Global default permission",
@@ -184,5 +184,7 @@
   "orchestrator_err_model_id": "Invalid model ID.",
   "search_effort_words": "thinking depth reasoning",
   "inherited_provider_incompatible": "{provider} inherited from Agents isn't compatible with this use. Saving clears this override and follows Agents; choose another launcher here to run it.",
-  "claude_api_preview_unavailable": "The API risk check is unavailable. If this connection uses Claude subscription credentials directly or through a gateway, the upstream account may be suspended or banned. A gateway API key does not prove official API use. Prefer an official API key or a provider supported in your region."
+  "claude_api_preview_unavailable": "The API risk check is unavailable. If this connection uses Claude subscription credentials directly or through a gateway, the upstream account may be suspended or banned. A gateway API key does not prove official API use. Prefer an official API key or a provider supported in your region.",
+  "reversible_settings_title": "Let Assistant change reversible settings",
+  "reversible_settings_hint": "Skip approval for some display and Labs changes. Ask Assistant to undo them."
 }

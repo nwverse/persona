@@ -167,7 +167,7 @@ func TestMCPSettingsV2Golden(t *testing.T) {
 	}
 	added := make(map[string]map[string]json.RawMessage)
 	for _, lang := range []string{"en", "zh-Hans", "ja"} {
-		legacy, enabled := Tool("persona_settings", lang), SettingsV2Tool(lang)
+		legacy, enabled := SettingsTool(lang, false), SettingsTool(lang, true)
 		var off, on schema
 		if err := json.Unmarshal(legacy.InputSchema, &off); err != nil {
 			t.Fatal(err)
@@ -190,6 +190,11 @@ func TestMCPSettingsV2Golden(t *testing.T) {
 			t.Fatalf("%s: unexpected change to the Settings v2 actions", lang)
 		}
 		on.Properties["action"] = off.Properties["action"]
+		if category := string(off.Properties["category"]); !strings.Contains(category, `"enum":["labs"]`) {
+			t.Fatalf("%s: legacy catalog must advertise the Labs category: %s", lang, category)
+		}
+		added[lang]["labs_category"] = off.Properties["category"]
+		delete(off.Properties, "category")
 		if enabled.Name != legacy.Name || enabled.Description == legacy.Description || !reflect.DeepEqual(on, off) {
 			t.Fatalf("%s: changes outside the optional Settings v2 properties", lang)
 		}

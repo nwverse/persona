@@ -1,3 +1,4 @@
+import { bindUILabProfile } from "./ui-lab-preferences";
 import { refreshAgentsDisplay, resetAgentsDisplay } from "./agents-display";
 import { setPublishedImageLimits } from "./image-limits";
 import { forgetSentHistory } from "./send-history";
@@ -683,6 +684,7 @@ export const subscribe = (l: () => void) => {
     listeners.delete(l);
   };
 };
+bindUILabProfile(() => state.assistant, subscribe);
 // a child session's card may need its row looked up (lookUpCardSessions): checked as the cards change
 subscribe(() => lookUpCardSessions());
 

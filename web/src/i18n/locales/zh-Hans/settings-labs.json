@@ -163,5 +163,6 @@
   "visual_answers_scope": "此助手，同步至你的全部设备。",
   "visual_answers_activation": "立即生效，作用于当前已打开及新收到的卡片。",
   "visual_answers_saved": "已保存，当前对话立即更新。",
-  "visual_answers_unsupported": "请更新此助手后再修改该设置。"
+  "visual_answers_unsupported": "请更新此助手后再修改该设置。",
+  "scope_shared_web": "适用于此助手在各设备上的网页版和桌面版。"
 }

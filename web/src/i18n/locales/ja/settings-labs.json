@@ -163,5 +163,6 @@
   "visual_answers_scope": "このアシスタント（すべてのデバイスで同期）。",
   "visual_answers_activation": "開いているチャットと新しいカードにすぐ反映されます。",
   "visual_answers_saved": "保存しました。開いているチャットがすぐに更新されます。",
-  "visual_answers_unsupported": "この設定を変更するにはアシスタントを更新してください。"
+  "visual_answers_unsupported": "この設定を変更するにはアシスタントを更新してください。",
+  "scope_shared_web": "このアシスタントのウェブ版とデスクトップ版で、複数のデバイスに適用されます。"
 }

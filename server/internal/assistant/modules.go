@@ -540,7 +540,7 @@ func (s *Service) moduleSettingSet(key, cardKey, applied string) func(ctx contex
 		beforeRaw := reversibleSettingJSON(moduleStored(saved, key))
 		afterRaw := reversibleSettingJSON(next)
 		before, after := m.Value(moduleStored(saved, key)), m.Value(next)
-		if s.hello(ctx).Assistant.AutoApproveReversibleSettings && reversibleSettingAutoApproved(key) {
+		if s.autoApproveReversibleSettings(ctx, saved) && reversibleSettingAutoApproved(key) {
 			if bytes.Equal(beforeRaw, afterRaw) {
 				return &ownChange{summary: key + " is unchanged"}, nil
 			}

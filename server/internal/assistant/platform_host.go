@@ -93,8 +93,13 @@ func (h settingsHost) SettingsV2Enabled(ctx context.Context) bool { return h.s.S
 
 func (h settingsHost) ManagerSettings(ctx context.Context) iter.Seq[assistantwire.Setting] {
 	return func(yield func(assistantwire.Setting) bool) {
+		v, readable := h.s.settingsLastGood(ctx)
 		for _, s := range h.s.managedOwnSettings(ctx) {
-			if !yield(s.Setting) {
+			entry := s.Setting
+			if readable && s.catalogValue != nil {
+				entry.Value = s.catalogValue(v)
+			}
+			if !yield(entry) {
 				return
 			}
 		}

@@ -210,6 +210,8 @@ type Settings struct {
 	WorkGuide *bool `json:"work_guide,omitempty"`
 	// PromptRuntimeSlim selects runtime-specific Assistant instructions. An unset preference is off.
 	PromptRuntimeSlim *bool `json:"prompt_runtime_slim,omitempty"`
+	uiLabs
+	AutoApproveReversibleSettings *bool `json:"auto_approve_reversible_settings,omitempty"`
 	// TasksKernel opts this assistant into the Task Kernel experiment (#19908). The default is off.
 	TasksKernel labsPreference `json:"tasks_kernel,omitzero"`
 	// SettingsV2 opts this assistant into the Settings v2 experiment (#23334). The default is off.
@@ -1218,25 +1220,27 @@ type assistantView struct {
 	MainBackgroundFolded    bool `json:"main_background_folded"`
 	FoldRoutineRelayReplies bool `json:"fold_routine_relay_replies"`
 	// RecentTaskChats is in effect, like DoneNeedsDelivery.
-	RecentTaskChats              bool     `json:"recent_task_chats"`
-	WorkGuide                    bool     `json:"work_guide"`
-	PromptRuntimeSlim            bool     `json:"prompt_runtime_slim"`
-	TasksKernel                  bool     `json:"tasks_kernel"`
-	SettingsV2                   bool     `json:"settings_v2"`
-	TodosV2                      bool     `json:"todos_v2"`
-	TodosV2AutoSeen              string   `json:"todos_v2_auto_seen"`
-	TodosV2PendingReviewSLAHours int      `json:"todos_v2_pending_review_sla_hours"`
-	TodosV2CanWaitSLAHours       int      `json:"todos_v2_can_wait_sla_hours"`
-	TodosV2FoldChildren          bool     `json:"todos_v2_fold_children"`
-	TodosV2QuietHours            string   `json:"todos_v2_quiet_hours"`
-	TodosV2DigestWindowMinutes   int      `json:"todos_v2_digest_window_minutes"`
-	IntegrationsV2               bool     `json:"integrations_v2"`
-	AgentsHighlights             bool     `json:"agents_highlights"`
-	TimelineHighlights           bool     `json:"timeline_highlights"`
-	VisualAnswersDensity         string   `json:"visual_answers_density"`
-	IntelligentUIV1              bool     `json:"intelligent_ui_v1"`
-	VisualAnswersLane2B          bool     `json:"visual_answers_lane2b"`
-	LabsSeen                     []string `json:"labs_seen"`
+	RecentTaskChats   bool `json:"recent_task_chats"`
+	WorkGuide         bool `json:"work_guide"`
+	PromptRuntimeSlim bool `json:"prompt_runtime_slim"`
+	uiLabs
+	AutoApproveReversibleSettings bool     `json:"auto_approve_reversible_settings"`
+	TasksKernel                   bool     `json:"tasks_kernel"`
+	SettingsV2                    bool     `json:"settings_v2"`
+	TodosV2                       bool     `json:"todos_v2"`
+	TodosV2AutoSeen               string   `json:"todos_v2_auto_seen"`
+	TodosV2PendingReviewSLAHours  int      `json:"todos_v2_pending_review_sla_hours"`
+	TodosV2CanWaitSLAHours        int      `json:"todos_v2_can_wait_sla_hours"`
+	TodosV2FoldChildren           bool     `json:"todos_v2_fold_children"`
+	TodosV2QuietHours             string   `json:"todos_v2_quiet_hours"`
+	TodosV2DigestWindowMinutes    int      `json:"todos_v2_digest_window_minutes"`
+	IntegrationsV2                bool     `json:"integrations_v2"`
+	AgentsHighlights              bool     `json:"agents_highlights"`
+	TimelineHighlights            bool     `json:"timeline_highlights"`
+	VisualAnswersDensity          string   `json:"visual_answers_density"`
+	IntelligentUIV1               bool     `json:"intelligent_ui_v1"`
+	VisualAnswersLane2B           bool     `json:"visual_answers_lane2b"`
+	LabsSeen                      []string `json:"labs_seen"`
 	// MemoryExtensionStandingBytes is in effect: 4096, 8192 or 16384.
 	MemoryExtensionStandingBytes int `json:"memory_extension_standing_bytes"`
 	// MeetingAttendanceDefault is in effect (off until changed).
@@ -1366,6 +1370,8 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		FoldRoutineRelayReplies:         v.foldRoutineRelayReplies(),
 		WorkGuide:                       v.workGuideOn(),
 		PromptRuntimeSlim:               settings.BoolOn(v.PromptRuntimeSlim),
+		uiLabs:                          v.uiLabs,
+		AutoApproveReversibleSettings:   s.autoApproveReversibleSettings(ctx, v),
 		TasksKernel:                     v.tasksKernelOn(),
 		SettingsV2:                      v.SettingsV2.enabled(),
 		TodosV2:                         v.todosV2On(),

@@ -162,7 +162,7 @@
   "advanced_not_configured": "没有自定义选择",
   "safety_approvals_title": "安全与审批",
   "safety_approvals_hint": "选择 Agent 无需询问即可执行哪些操作。更改模型或预设不会改变这些选择。",
-  "safety_approvals_empty": "此服务端没有可修改的权限设置。",
+  "safety_approvals_empty": "没有可单独设置权限的功能。",
   "safety_approvals_saved": "权限已保存。正在运行的对话保持当前模式。",
   "safety_approvals_conflict": "关闭并重新打开此弹窗，即可读取最新选择。",
   "global_default_title": "全局默认权限",
@@ -182,5 +182,7 @@
   "orchestrator_err_model_id": "模型 ID 格式无效。",
   "search_effort_words": "思考强度 推理深度",
   "inherited_provider_incompatible": "从 Agents 继承的 {provider} 不能用于此用途。保存后会清除单独设置并跟随 Agents；如需运行，请在这里改选其他启动器。",
-  "claude_api_preview_unavailable": "暂时无法检查 API 使用风险。如果此连接直接使用 Claude 订阅凭证，或经中转服务使用订阅，上游账号可能受限或封禁。代理提供的 API key 不代表官方 API。建议使用官方 API key 或当地支持的其他服务。"
+  "claude_api_preview_unavailable": "暂时无法检查 API 使用风险。如果此连接直接使用 Claude 订阅凭证，或经中转服务使用订阅，上游账号可能受限或封禁。代理提供的 API key 不代表官方 API。建议使用官方 API key 或当地支持的其他服务。",
+  "reversible_settings_title": "允许助手更改可撤销的设置",
+  "reversible_settings_hint": "部分界面和实验室设置无需确认。可以请助手撤销更改。"
 }

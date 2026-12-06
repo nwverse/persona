@@ -2,7 +2,7 @@ import { t } from "../i18n";
 import { api, ApiError } from "./api";
 import { checkUpdate, CONFIGURATION_VERSION, ConfigurationError, type ConfigurationDocument, type ConfigurationSource } from "./configuration/contract";
 import { MANAGER_HEADER, sameManager, shownManager } from "./manager-choice";
-import { patchAssistant } from "./store";
+import { onHubEvent, patchAssistant } from "./store";
 import type { AssistantInfo } from "./types";
 
 const field = "settings_v2";
@@ -38,6 +38,9 @@ export function settingsV2LabsSource(manager: string): ConfigurationSource {
   const headers = { [MANAGER_HEADER]: manager };
   return {
     key: `labs:assistant-settings-v2:${manager}`,
+    subscribe: (changed) => onHubEvent("assistant_settings", (event) => {
+      if (event.manager === manager) changed();
+    }),
     async read(signal) {
       const profile = await api<Profile>("/assistant", { headers, signal });
       if (profile.manager !== manager || typeof profile.settings_v2 !== "boolean") {

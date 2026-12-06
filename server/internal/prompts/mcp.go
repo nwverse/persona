@@ -29,6 +29,7 @@ var mcpJapanese = sync.OnceValue(func() map[string]MCPTool { return loadMCP("ja"
 type MCPData struct {
 	Lang       string
 	SettingsV2 bool
+	SharedLabs bool
 }
 
 func mcpForLanguage(lang string) map[string]MCPTool {
@@ -81,9 +82,9 @@ func renderMCPTool(name, p string, data MCPData) (MCPTool, error) {
 	return MCPTool{Name: name, Description: desc, InputSchema: b.Bytes()}, nil
 }
 
-// SettingsV2Tool renders the opted-in persona_settings definition with its optional list filters.
-func SettingsV2Tool(lang string) MCPTool {
-	tool, err := renderMCPTool("persona_settings", "mcp/assistant/persona_settings", MCPData{Lang: lang, SettingsV2: true})
+// SettingsTool renders persona_settings with the shared Labs category and optional Settings v2 filters.
+func SettingsTool(lang string, settingsV2 bool) MCPTool {
+	tool, err := renderMCPTool("persona_settings", "mcp/assistant/persona_settings", MCPData{Lang: lang, SettingsV2: settingsV2, SharedLabs: true})
 	if err != nil {
 		panic(err)
 	}

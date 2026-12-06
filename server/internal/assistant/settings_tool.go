@@ -27,7 +27,7 @@ import (
 // in the main chat") are its to read and change; the hub's (the inbox's rules, the blocked Claude config directories,
 // mail accounts…) are the hub's settings app's, which asks the user itself (app.tool persona_settings). Reads are free;
 // every change is a card on the phone that says what changes (before → after) and is applied only when approved, except
-// the exact reversible-setting allowlist when the administrator's manager.json switch is on.
+// the exact reversible-setting allowlist when the owner's switch is on.
 
 // personaSettingsInput is the complete built-in call, shared by direct and exact-batch execution.
 type personaSettingsInput struct {
@@ -44,8 +44,9 @@ type personaSettingsInput struct {
 // ownSetting is one of the assistant's own settings persona_settings offers.
 type ownSetting struct {
 	Setting
-	get func(ctx context.Context) (string, error)
-	set func(ctx context.Context, v json.RawMessage) (*ownChange, error)
+	catalogValue func(Settings) string
+	get          func(ctx context.Context) (string, error)
+	set          func(ctx context.Context, v json.RawMessage) (*ownChange, error)
 	// cardTitle localizes a dynamic setting's title (direction.<id>.prompt); static keys use settingTitles instead.
 	cardTitle func(l i18n.Lang) string
 	// toolName is the managed wrapper's card name; empty is persona_settings.
@@ -143,6 +144,7 @@ type reversibleSetting struct {
 	current func(Settings) json.RawMessage
 	assign  func(*Settings)
 	applied string
+	changed func(context.Context, Settings, Settings)
 }
 
 // reversibleSettingJSON cannot fail for the Boolean pointers and raw module values in the allowlist.
@@ -472,6 +474,7 @@ func (s *Service) allOwnSettings() []ownSetting {
 		s.trustSetting(),
 		s.urgentRulesSetting(), // urgent_call_rules.go
 	}
+	settings = append(settings, s.labsOwnSettings()...)
 	return append(settings, s.idleAutoRotateSettings(getSet)...)
 }
 
@@ -625,7 +628,7 @@ func (s *Service) ownSettingActionExact(ctx context.Context, call ToolCall, o ow
 	}
 	shown := settingCardToolInput(toolName, o.Key, title, action, value, change.preview, sensitive)
 	now := time.Now().UTC()
-	if action == "set" && s.hello(ctx).Assistant.AutoApproveReversibleSettings && reversibleSettingAutoApproved(o.Key) && change.reversible != nil {
+	if action == "set" && s.reversibleSettingsEnabled(ctx) && reversibleSettingAutoApproved(o.Key) && change.reversible != nil {
 		return s.applyAutomaticReversibleSetting(ctx, call, o.Key, cardSummary, change.reversible)
 	}
 	class := change.decisionClass
@@ -679,11 +682,17 @@ func (s *Service) applyAutomaticReversibleSetting(ctx context.Context, call Tool
 	}
 	card := proto.Interaction{ID: "ix_" + randomHex(6), MachineID: call.MachineID, SessionID: call.SessionID,
 		Private: s.justMeNow(call.MachineID, call.SessionID), Summary: proposal}
+	var previous, saved Settings
 	err := settings.ApplyReversible(ctx, writer, card, key, r.before, r.after, s.logf, func(ctx context.Context) error {
-		_, err := s.updateSettingsChecked(ctx, func(v *Settings) error {
+		var err error
+		saved, err = s.updateSettingsChecked(ctx, func(v *Settings) error {
+			previous = *v
 			r.assign(v)
 			return nil
 		}, func(v Settings) error {
+			if !s.autoApproveReversibleSettings(ctx, v) {
+				return fmt.Errorf("%w: automatic reversible settings changes were turned off", approvalops.ErrStale)
+			}
 			if !bytes.Equal(r.current(v), r.before) {
 				return fmt.Errorf("%w: %s changed concurrently", approvalops.ErrStale, key)
 			}
@@ -693,6 +702,9 @@ func (s *Service) applyAutomaticReversibleSetting(ctx context.Context, call Tool
 	})
 	if err != nil {
 		return "", err
+	}
+	if r.changed != nil {
+		r.changed(ctx, previous, saved)
 	}
 	s.settingsChanged(ctx)
 	return r.applied, nil
@@ -1033,7 +1045,7 @@ func (s *Service) setBoolSettingWith(ctx context.Context, v json.RawMessage, cur
 func (s *Service) setReversibleBoolSetting(ctx context.Context, v json.RawMessage, defaultValue bool,
 	current func(context.Context) bool, unchanged string, card func(l i18n.Lang, before, after string) string,
 	field func(*Settings) **bool, applied string) (*ownChange, error) {
-	auto := s.hello(ctx).Assistant.AutoApproveReversibleSettings
+	auto := s.reversibleSettingsEnabled(ctx)
 	var next *bool
 	if err := json.Unmarshal(v, &next); err != nil {
 		return nil, errors.New("value must be true or false")

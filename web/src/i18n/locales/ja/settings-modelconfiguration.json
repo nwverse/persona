@@ -162,7 +162,7 @@
   "advanced_not_configured": "個別設定はありません",
   "safety_approvals_title": "安全性と承認",
   "safety_approvals_hint": "Agent が確認せずに実行できる操作を選びます。モデルやプリセットを変更してもこれらの選択は変わりません。",
-  "safety_approvals_empty": "この Hub には変更できる権限設定がありません。",
+  "safety_approvals_empty": "個別に権限を設定できる機能はありません。",
   "safety_approvals_saved": "権限を保存しました。実行中のチャットは現在のモードを維持します。",
   "safety_approvals_conflict": "このダイアログを閉じて開き直し、最新の選択を読み込んでください。",
   "global_default_title": "全体のデフォルト権限",
@@ -182,5 +182,7 @@
   "orchestrator_err_model_id": "無効なモデル ID です。",
   "search_effort_words": "思考強度 推論の深さ",
   "inherited_provider_incompatible": "Agents から引き継ぐ {provider} はこの用途で使えません。保存すると個別設定を解除して Agents に従います。実行するにはここで別のランチャーを選んでください。",
-  "claude_api_preview_unavailable": "API のリスク確認が利用できません。この接続が Claude サブスクリプションの認証情報を直接または中継経由で使う場合、上流アカウントが制限・停止される可能性があります。中継サービスの API キーは公式 API の利用を保証しません。公式 API キーか、お住まいの地域で利用できるサービスを選んでください。"
+  "claude_api_preview_unavailable": "API のリスク確認が利用できません。この接続が Claude サブスクリプションの認証情報を直接または中継経由で使う場合、上流アカウントが制限・停止される可能性があります。中継サービスの API キーは公式 API の利用を保証しません。公式 API キーか、お住まいの地域で利用できるサービスを選んでください。",
+  "reversible_settings_title": "アシスタントに元に戻せる設定の変更を許可",
+  "reversible_settings_hint": "一部の表示設定や Labs の変更は確認不要です。アシスタントに取り消しを頼めます。"
 }
