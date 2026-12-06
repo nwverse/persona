@@ -1,42 +1,93 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
-import { fileDownloadURL, fileThumbURL } from "./api";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+const node = { id: "m1", node_version: "v1-202611241200" };
+const otherNode = { id: "m2", node_version: "v1-202611241100" };
+
+async function noteVersions(...machines: { id: string; node_version?: string }[]) {
+  (await import("./thumb-epoch")).noteNodeVersions(machines);
+}
+
+async function filesThumb(mid = node.id) {
+  return (await import("./file-thumbs")).thumbSrc(mid, "/w/portrait.jpg", "/w", 128, 100);
+}
 
 describe("machine file URLs", () => {
+  beforeEach(() => {
+    const storage = new Map([["persona.token", "jd test"]]);
+    vi.stubGlobal("localStorage", {
+      getItem: (key: string) => storage.get(key) ?? null,
+      setItem: (key: string, value: string) => storage.set(key, value),
+      removeItem: (key: string) => storage.delete(key),
+    });
+  });
   afterEach(() => { vi.unstubAllGlobals(); vi.resetModules(); });
 
-  it("carries the token in the query, since media elements send no header", () => {
-    vi.stubGlobal("localStorage", { getItem: () => "jd test" });
+  it("carries the token in the query, since media elements send no header", async () => {
+    await noteVersions(node);
+    const { fileDownloadURL, fileThumbURL } = await import("./api");
     expect(fileDownloadURL("m 1", "a b.mp4", "/w")).toBe("/api/v1/machines/m%201/file/download?path=a%20b.mp4&cwd=%2Fw&token=jd%20test");
     expect(fileDownloadURL("m1", "/x.pdf", undefined, { inline: true })).toBe(
       "/api/v1/machines/m1/file/download?path=%2Fx.pdf&cwd=&inline=1&token=jd%20test",
     );
-    expect(fileThumbURL("m1", "~/p.heic", "", 128)).toMatch(/^\/api\/v1\/machines\/m1\/file\/thumb\?path=~%2Fp.heic&cwd=&size=128&token=jd%20test&thumb=v2-/);
+    expect(fileThumbURL("m1", "~/p.heic", "", 128, { versioned: true })).toMatch(
+      /^\/api\/v1\/machines\/m1\/file\/thumb\?path=~%2Fp\.heic&cwd=&size=128&token=jd%20test&thumb=v2-v1-202611241200$/,
+    );
   });
 
-  it("bypasses fresh pre-upgrade thumbnails and rechecks after a later node upgrade on page reload", async () => {
-    vi.stubGlobal("localStorage", { getItem: () => "synthetic-token" });
-    const legacy = "/api/v1/machines/m1/file/thumb?path=%2Fw%2Fportrait.jpg&cwd=%2Fw&size=128&token=synthetic-token";
-    const cache = new Map([[legacy, { width: 60, height: 30 }]]);
-    let nodeUpgraded = false;
-    let requests = 0;
+  it("bypasses thumbnail URLs from before the node-version epoch", async () => {
+    await noteVersions(node);
+    const url = "/api/v1/machines/m1/file/thumb?path=%2Fw%2Fportrait.jpg&cwd=%2Fw&size=128&token=jd%20test";
+    const current = await filesThumb();
+    expect(current).not.toBe(`${url}&v=100-`);
+    expect(current).not.toBe(`${url}&thumb=v2-m2a4v7x0-oldpage&v=100-`);
+  });
+
+  it("reuses a fresh versioned thumbnail after reloading before the machines arrive", async () => {
+    const cache = new Set<string>();
+    const request = vi.fn();
     const load = (url: string) => {
-      if (!cache.has(url)) {
-        requests++;
-        cache.set(url, nodeUpgraded ? { width: 30, height: 60 } : { width: 60, height: 30 });
-      }
-      return cache.get(url);
+      if (cache.has(url)) return;
+      request(url);
+      cache.add(url);
     };
-    const before = (await import("./api")).fileThumbURL("m1", "/w/portrait.jpg", "/w", 128);
-    expect(before).not.toBe(legacy);
-    expect(load(before)).toEqual({ width: 60, height: 30 }); // new client can first see an old node
-    expect(load(before)).toEqual({ width: 60, height: 30 });
-    expect(requests).toBe(1); // stable within a page, including its fresh HTTP cache
-    nodeUpgraded = true;
-    vi.resetModules(); // next page load; source path, size and mtime did not change
-    const after = (await import("./api")).fileThumbURL("m1", "/w/portrait.jpg", "/w", 128);
+    await noteVersions(node);
+    const before = await filesThumb();
+    load(before);
+    vi.resetModules(); // next page load, with only the saved versions
+    const after = await filesThumb();
+    load(after);
+    expect(after).toBe(before);
+    expect(request).toHaveBeenCalledTimes(1);
+  });
+
+  it("changes only the upgraded machine's versioned thumbnail URL after reloading", async () => {
+    await noteVersions(node, otherNode);
+    const before = await filesThumb();
+    const otherBefore = await filesThumb(otherNode.id);
+    await noteVersions({ ...node, node_version: "v1-202611251200" }, otherNode);
+    vi.resetModules();
+    const after = await filesThumb();
     expect(after).not.toBe(before);
-    expect(load(after)).toEqual({ width: 30, height: 60 });
-    expect(requests).toBe(2);
-    expect((await import("./api")).fileThumbURL("m1", "/w/portrait.jpg", "/w", 128)).toBe(after);
+    expect(await filesThumb(otherNode.id)).toBe(otherBefore);
+  });
+
+  it("changes a path-only thumbnail's URL on reload even with a known node version", async () => {
+    const pathOnly = async () => (await import("./api")).fileThumbURL(node.id, "/w/portrait.jpg", "/w", 128);
+    await noteVersions(node);
+    const before = await pathOnly();
+    vi.resetModules();
+    expect(await pathOnly()).not.toBe(before);
+  });
+
+  it("keeps the epoch chosen before the machine version arrived until the next page", async () => {
+    await noteVersions({ id: node.id }, otherNode);
+    const before = await filesThumb();
+    const otherBefore = await filesThumb(otherNode.id);
+    expect(before).toMatch(/&thumb=v2-[a-z0-9]+-[a-z0-9]+&v=100-$/);
+    await noteVersions(node, otherNode);
+    expect(await filesThumb()).toBe(before);
+    expect(await filesThumb(otherNode.id)).toBe(otherBefore);
+    vi.resetModules();
+    expect(await filesThumb()).toContain(`&thumb=v2-${node.node_version}&`);
   });
 });
