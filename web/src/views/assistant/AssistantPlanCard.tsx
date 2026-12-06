@@ -39,6 +39,7 @@ import { TaskWorkspaceEditor, TaskWorkspaceLine } from "./TaskWorkspace";
 // The plan's brief and editor remain separate intent-loaded chunks inside this on-demand card implementation.
 const PlanBrief = lazy(() => import("./TaskBrief").then((m) => ({ default: m.PlanBrief })));
 const PlanEditDialog = lazyPage(() => import("./PlanEdit").then((m) => m.PlanEditDialog));
+const SecondOpinionPanel = lazy(() => import("./SecondOpinionPanel"));
 
 const EMPTY_TODOS: Todo[] = [];
 
@@ -158,6 +159,11 @@ type PlanCardViewProps = {
 export function PlanCardView({ plan, remember, scheduleGrant, editing, ultraChoice, workspaceChoice, setRemember, setScheduleGrant, setEditing, setUltraChoice, setWorkspaceChoice, numberClass, rememberClass, rule }: PlanCardViewProps) {
   const busy = useFeed((s) => s.busy[plan.id]);
   const machines = useStore((s) => s.machines);
+  const secondOpinionOn = useStore((s) => hubHas(s.features, "module.second-opinion"));
+  const chatManager = useLinkManager();
+  const chosen = useChosenManager();
+  const [secondOpinionPlanId, setSecondOpinionPlanId] = useState<string | null>(null);
+  const secondOpinionOpen = secondOpinionPlanId === plan.id;
   const checkSuperseded = plan.state === "started" && plan.tasks.some((task) => !task.skipped && !task.covered_by && Boolean(task.error) && Boolean(task.todo_id));
   const todosForSuperseded = useStore((s) => (checkSuperseded ? s.todos : EMPTY_TODOS));
   const grantId = useId();
@@ -503,6 +509,27 @@ export function PlanCardView({ plan, remember, scheduleGrant, editing, ultraChoi
               {t("assistant-tasks.plan_dismiss")}
             </button>
           </div>
+        </div>
+      )}
+      {secondOpinionOn && (
+        <div data-plan-second-opinion className="flex flex-col gap-2">
+          {!secondOpinionOpen ? (
+            <div className="flex items-center">
+              <Button tone="quiet" disabled={busy} onClick={() => setSecondOpinionPlanId(plan.id)} className="whitespace-nowrap">
+                {t("assistant-second-opinion.trigger")}
+              </Button>
+            </div>
+          ) : (
+            <Suspense fallback={<Loading />}>
+              <SecondOpinionPanel
+                key={plan.id}
+                kind="plan"
+                plan={editedPlan}
+                manager={chatManager ?? chosen ?? undefined}
+                onClose={() => setSecondOpinionPlanId(null)}
+              />
+            </Suspense>
+          )}
         </div>
       )}
       {/* Start stays in reach (#3822): a card taller than the tray it scrolls in (several tasks, an opened brief) keeps

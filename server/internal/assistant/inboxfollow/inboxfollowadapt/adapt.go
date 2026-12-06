@@ -55,9 +55,9 @@ func ParseFollowInput(in assistantwire.TwinFollowInput, now instant.Instant) (Re
 		}
 		kindOpt = opt.Some(k)
 	}
-	var taskOpt opt.Option[inboxfollow.TaskID]
+	var taskOpt opt.Option[inboxfollow.FollowTaskID]
 	if rawTask != "" {
-		id, fail := outcome.Unpack(inboxfollow.ParseTaskID(rawTask))
+		id, fail := outcome.Unpack(inboxfollow.ParseFollowTaskID(rawTask))
 		if fail != nil {
 			return Record{}, fmt.Errorf("follow.task_id %q: must be a valid task id without whitespace or control characters", rawTask)
 		}
@@ -120,7 +120,7 @@ func DefaultFollow(kind assistantwire.InboxFollowTargetKind, now instant.Instant
 // SanitizeTaskTerminal prepares the idempotency dedup key, prompt-safe title/summary, and chain text
 // metadata for a task terminal event.
 func SanitizeTaskTerminal(taskID assistantwire.TaskID, kind inboxfollow.TaskEventKind, eventAt instant.Instant, title, summary string) Record {
-	id, idFail := outcome.Unpack(inboxfollow.ParseTaskID(string(taskID)))
+	id, idFail := outcome.Unpack(inboxfollow.ParseFollowTaskID(string(taskID)))
 	if idFail != nil {
 		return Record{}
 	}
@@ -187,6 +187,8 @@ type TaskTerminalCheck struct {
 	twinPending        bool
 	settledOf          string
 	lastTaskEventKey   string
+	personalTask       bool
+	itemUpdatedAt      instant.Instant
 }
 
 // Event records the terminal task transition being evaluated.
@@ -238,12 +240,27 @@ func (c *TaskTerminalCheck) Settlement(settledOf, lastTaskEventKey string) {
 	c.lastTaskEventKey = strings.TrimSpace(lastTaskEventKey)
 }
 
+// PersonalTask records whether the terminal task is an explicitly bound ItemTypePersonal todo and
+// the Inbox item's latest activity timestamp so post-completion follow-ups are never archived.
+func (c *TaskTerminalCheck) PersonalTask(personal bool, itemUpdatedAt instant.Instant) {
+	c.personalTask = personal
+	c.itemUpdatedAt = itemUpdatedAt
+}
+
 // Decide evaluates the collected facts via inboxfollow.DecideTaskTerminalOutcome.
 func (c *TaskTerminalCheck) Decide() inboxfollow.TerminalDecision {
 	var zeroKind inboxfollow.TaskEventKind
-	taskID, idFail := outcome.Unpack(inboxfollow.ParseTaskID(c.taskID))
+	taskID, idFail := outcome.Unpack(inboxfollow.ParseFollowTaskID(c.taskID))
 	if idFail != nil || c.eventKind == zeroKind {
 		return inboxfollow.TerminalDecisionNoop()
+	}
+	if c.personalTask {
+		if !c.eventKind.IsDone() {
+			return inboxfollow.TerminalDecisionNoop()
+		}
+		if c.itemUpdatedAt.Known() && c.eventAt.Before(c.itemUpdatedAt) {
+			return inboxfollow.TerminalDecisionNoop()
+		}
 	}
 
 	eligibility := inboxfollow.ItemEligibilityEligible()
@@ -309,7 +326,11 @@ func (c *TaskTerminalCheck) Decide() inboxfollow.TerminalDecision {
 	if ctxFail != nil {
 		return inboxfollow.TerminalDecisionNoop()
 	}
-	return inboxfollow.DecideTaskTerminalOutcome(ctxVal)
+	dec := inboxfollow.DecideTaskTerminalOutcome(ctxVal)
+	if c.personalTask && !dec.IsArchiveDeterministic() && !dec.IsDefer() {
+		return inboxfollow.TerminalDecisionNoop()
+	}
+	return dec
 }
 
 // parseFollowDelay reads a duration that may count days ("2d", "2d12h"), which time.ParseDuration does not.
@@ -407,11 +428,11 @@ func (w *recordWriter) VisitFollowPlan(who, next inboxfollow.LabelText, target i
 	target.Accept(w)
 }
 
-func (w *recordWriter) VisitTarget(kind inboxfollow.TargetKind, taskID opt.Option[inboxfollow.TaskID], externalRef opt.Option[inboxfollow.ExternalRef]) {
+func (w *recordWriter) VisitTarget(kind inboxfollow.TargetKind, taskID opt.Option[inboxfollow.FollowTaskID], externalRef opt.Option[inboxfollow.ExternalRef]) {
 	var kw wireTargetKindWriter
 	kind.Accept(&kw)
 	w.record.TargetKind = kw.value
-	w.record.TaskID = opt.Fold(taskID, func(id inboxfollow.TaskID) assistantwire.TaskID {
+	w.record.TaskID = opt.Fold(taskID, func(id inboxfollow.FollowTaskID) assistantwire.TaskID {
 		return assistantwire.TaskID(id.Wire())
 	}, func() assistantwire.TaskID { return "" })
 	w.record.ExternalRef = opt.Fold(externalRef, func(ref inboxfollow.ExternalRef) assistantwire.InboxFollowExternalRef {
@@ -419,11 +440,15 @@ func (w *recordWriter) VisitTarget(kind inboxfollow.TargetKind, taskID opt.Optio
 	}, func() assistantwire.InboxFollowExternalRef { return "" })
 }
 
-type wireTargetKindWriter struct{ value assistantwire.InboxFollowTargetKind }
+type wireTargetKindWriter struct {
+	value assistantwire.InboxFollowTargetKind
+}
 
-func (w *wireTargetKindWriter) VisitCounterparty()   { w.value = assistantwire.FollowTargetCounterparty }
-func (w *wireTargetKindWriter) VisitTask()           { w.value = assistantwire.FollowTargetTask }
-func (w *wireTargetKindWriter) VisitExternalEntity() { w.value = assistantwire.FollowTargetExternalEntity }
+func (w *wireTargetKindWriter) VisitCounterparty() { w.value = assistantwire.FollowTargetCounterparty }
+func (w *wireTargetKindWriter) VisitTask()         { w.value = assistantwire.FollowTargetTask }
+func (w *wireTargetKindWriter) VisitExternalEntity() {
+	w.value = assistantwire.FollowTargetExternalEntity
+}
 
 type eventKindWriter struct {
 	token    string

@@ -104,6 +104,15 @@ const (
 	AnswerUnconfirmed = "unconfirmed"
 )
 
+// ReviewKind distinguishes independent code review cards from plan and decision second-opinion cards.
+type ReviewKind string
+
+const (
+	ReviewKindCode     ReviewKind = "code"
+	ReviewKindPlan     ReviewKind = "plan"
+	ReviewKindDecision ReviewKind = "decision"
+)
+
 // GatedCommandRisk is the node's static assessment for display on a permission card.
 type GatedCommandRisk string
 
@@ -172,6 +181,8 @@ type Interaction struct {
 	ReviewerSessionID   string          `json:"reviewer_session_id,omitempty"`
 	ReviewerLauncher    string          `json:"reviewer_launcher,omitempty"`
 	ReviewerModel       string          `json:"reviewer_model,omitempty"`
+	ReviewKind          ReviewKind      `json:"review_kind,omitempty"`
+	ReviewContentHash   string          `json:"review_content_hash,omitempty"`
 	ToolInput           json.RawMessage `json:"tool_input,omitempty"`
 	// GatedCommand is set by the node gate from the submitted command. Runtime-supplied values are discarded.
 	GatedCommand *GatedCommandSummary `json:"gated_command,omitempty"`
@@ -319,12 +330,13 @@ type Interaction struct {
 // Delegate is the assistant's context on a question it left to the user (Interaction.Delegate): it is a red line or
 // about the goal itself, or the assistant could not tell.
 type Delegate struct {
-	What      string     `json:"what,omitempty"`      // what this is about, in a line
-	WhyNow    string     `json:"why_now,omitempty"`   // why the agent asks now
-	Recommend string     `json:"recommend,omitempty"` // the answer it recommends (an option's label when there is one)
-	Cost      string     `json:"cost,omitempty"`      // what not taking the recommendation costs
-	Reason    string     `json:"reason,omitempty"`    // why it is the user's to answer
-	Deadline  *time.Time `json:"deadline,omitempty"`  // by when: 24 hours, or the card's expiry when that is sooner
+	Links     []TodoCardLink `json:"links,omitempty"`
+	What      string         `json:"what,omitempty"`      // what this is about, in a line
+	WhyNow    string         `json:"why_now,omitempty"`   // why the agent asks now
+	Recommend string         `json:"recommend,omitempty"` // the answer it recommends (an option's label when there is one)
+	Cost      string         `json:"cost,omitempty"`      // what not taking the recommendation costs
+	Reason    string         `json:"reason,omitempty"`    // why it is the user's to answer
+	Deadline  *time.Time     `json:"deadline,omitempty"`  // by when: 24 hours, or the card's expiry when that is sooner
 }
 
 // Field is one input of a card (Interaction.Fields).

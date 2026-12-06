@@ -46,6 +46,21 @@ const (
 
 // interactionCard is the card asking ix, with the app's choices; v is what the core says of it (Host.AskView).
 func interactionCard(l i18n.Lang, ix proto.Interaction, v assistantwire.AskView) *botcard.Card {
+	c := interactionCardBody(l, ix, v)
+	if ix.Delegate != nil {
+		for i, link := range ix.Delegate.Links {
+			if i >= 4 {
+				break
+			}
+			if u, ok := botcard.NormalizeVisualURL(strings.TrimSpace(link.URL)); ok {
+				c.AppendToLinks(botcard.LinkBtn(clip(strings.Join(strings.Fields(link.Label), " "), 60), u))
+			}
+		}
+	}
+	return c
+}
+
+func interactionCardBody(l i18n.Lang, ix proto.Interaction, v assistantwire.AskView) *botcard.Card {
 	place, secondary := feishuAgentPlace(v)
 	place = ixTaskPlace(v, place)
 	where := botcard.EscapeMarkdown(place)
@@ -241,7 +256,18 @@ func interactionCard(l i18n.Lang, ix proto.Interaction, v assistantwire.AskView)
 	return safeCard(l, botcard.NewCard(where, botcard.Grey, "").Subtitle(secondary).Buttons(open), open)
 }
 
-// sessionReviewCard renders an independent code-review card as pure Markdown + 2 action buttons (no Form, table, or
+func sessionReviewKindPrefix(l i18n.Lang, kind proto.ReviewKind) string {
+	switch kind {
+	case proto.ReviewKindPlan:
+		return i18n.T(l, "assistant-feishu_cards.review_kind_plan")
+	case proto.ReviewKindDecision:
+		return i18n.T(l, "assistant-feishu_cards.review_kind_decision")
+	default:
+		return ""
+	}
+}
+
+// sessionReviewCard renders an independent review card as pure Markdown + 2 action buttons (no Form, table, or
 // collapsible nesting), reusing the existing single-question button callback protocol.
 func sessionReviewCard(l i18n.Lang, ix proto.Interaction, v assistantwire.AskView, open botcard.Button, val func(map[string]any) map[string]any) *botcard.Card {
 	summary := strings.TrimSpace(ix.Summary)
@@ -250,6 +276,9 @@ func sessionReviewCard(l i18n.Lang, ix proto.Interaction, v assistantwire.AskVie
 	}
 	if summary == "" {
 		summary = i18n.T(l, "assistant-feishu_cards.tag_question")
+	}
+	if prefix := sessionReviewKindPrefix(l, ix.ReviewKind); prefix != "" && !strings.HasPrefix(summary, prefix) {
+		summary = prefix + " · " + summary
 	}
 	c := ixCard(l, v, "assistant-feishu_cards.tag_question", summary)
 	var q proto.Question
