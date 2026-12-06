@@ -6,6 +6,7 @@ import (
 	"errors"
 
 	"github.com/nwverse/persona/server/internal/assistant/sessionauth"
+	"github.com/nwverse/persona/server/internal/devices"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -30,13 +31,24 @@ func (m fleetMachine) isAssistant(sess proto.Session) bool {
 	return isAssistantSession(&sess, m.assistantCwd(), m.manager)
 }
 
-// fleetMachines are the machines the devices carry.
-func (s *Service) fleetMachines() []fleetMachine {
+// fleetMachines enumerates machines for fleet publication and live display.
+func (s *Service) fleetMachines() []fleetMachine { return s.listFleetMachines(true) }
+
+// strictFleetMachines enumerates machines for callers that use their identities or reach their nodes.
+func (s *Service) strictFleetMachines() []fleetMachine { return s.listFleetMachines(false) }
+
+func (s *Service) listFleetMachines(useLastGood bool) []fleetMachine {
 	if s.devs == nil {
 		return nil
 	}
+	var list []devices.Summary
+	if d, ok := s.devs.(*logicalDevices); ok && useLastGood {
+		list = d.listMachines(true)
+	} else {
+		list = s.devs.List()
+	}
 	var out []fleetMachine
-	for _, d := range s.devs.List() {
+	for _, d := range list {
 		out = append(out, fleetMachine{ID: d.ID, Name: d.Name, Home: d.Home, HomeReal: d.HomeReal, DataDir: d.DataDir, manager: s.id})
 	}
 	return out
@@ -46,10 +58,20 @@ func (s *Service) fleetMachines() []fleetMachine {
 // are asked for that one machine: every list a node sends asks several times, and building every machine's summary
 // to pick one read each machine's trust and connection for nothing.
 func (s *Service) fleetMachine(id string) (fleetMachine, bool) {
+	return s.fleetMachineByID(id, false)
+}
+
+func (s *Service) fleetMachineByID(id string, useLastGood bool) (fleetMachine, bool) {
 	if s.devs == nil || id == "" {
 		return fleetMachine{}, false
 	}
-	d, ok := s.devs.Summary(id)
+	var d devices.Summary
+	var ok bool
+	if logical, wrapped := s.devs.(*logicalDevices); wrapped && useLastGood {
+		d, ok = logical.machineSummary(id, true)
+	} else {
+		d, ok = s.devs.Summary(id)
+	}
 	if !ok {
 		return fleetMachine{}, false
 	}

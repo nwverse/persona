@@ -343,7 +343,7 @@ func (s *Service) sessionsChanged(machine string) {
 
 // publishSessions tells the hub the machine's session list as the apps get it now.
 func (s *Service) publishSessions(machine string) {
-	if _, ok := s.fleetMachine(machine); !ok {
+	if _, ok := s.fleetMachineByID(machine, true); !ok {
 		return
 	}
 	s.publishList(machine)
