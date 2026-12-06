@@ -50,10 +50,10 @@ func ReadDeadline(a DeadlineArgs, now time.Time) (Deadline, error) {
 	if err != nil || at.IsZero() {
 		return Deadline{}, err
 	}
-	if a.Reversible == nil {
+	if !a.Reversible.Known() {
 		return Deadline{}, errors.New("deadline: say whether the decision can be undone (reversible); deleting, sending to other people, spending money and production changes cannot")
 	}
-	d := Deadline{At: at, Reversible: *a.Reversible}
+	d := Deadline{At: at, Reversible: a.Reversible.Bool()}
 	for _, q := range a.Questions {
 		rec := strings.TrimSpace(q.Recommend)
 		if !slices.ContainsFunc(q.Options, func(o proto.QuestionOption) bool { return strings.TrimSpace(o.Label) == rec }) || rec == "" {
@@ -67,14 +67,14 @@ func ReadDeadline(a DeadlineArgs, now time.Time) (Deadline, error) {
 // DeadlineOf reads back the deadline stored on an ask_user interaction.
 func DeadlineOf(ix proto.Interaction) (Deadline, bool) {
 	var a DeadlineArgs
-	if ix.ToolName != "ask_user" || json.Unmarshal(ix.ToolInput, &a) != nil || a.Deadline == "" || a.Reversible == nil {
+	if ix.ToolName != "ask_user" || json.Unmarshal(ix.ToolInput, &a) != nil || a.Deadline == "" || !a.Reversible.Known() {
 		return Deadline{}, false
 	}
 	at, err := time.Parse(time.RFC3339Nano, a.Deadline)
 	if err != nil {
 		return Deadline{}, false
 	}
-	d := Deadline{At: at.UTC(), Reversible: *a.Reversible}
+	d := Deadline{At: at.UTC(), Reversible: a.Reversible.Bool()}
 	for _, q := range a.Questions {
 		d.Recommends = append(d.Recommends, strings.TrimSpace(q.Recommend))
 	}

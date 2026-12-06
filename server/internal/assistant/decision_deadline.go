@@ -249,8 +249,8 @@ func keepAskDecision(ix *proto.Interaction, a askDeadlineArgs, d askDeadline) {
 		at := d.At.UTC()
 		ix.Deadline = &at
 	}
-	if a.Reversible != nil {
-		r := *a.Reversible
+	if a.Reversible.Known() {
+		r := a.Reversible.Bool()
 		ix.Reversible = &r
 	}
 }
