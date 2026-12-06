@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -66,7 +67,8 @@ func TestGuestProcessFlags(t *testing.T) {
 	flags = n.claudeAssistantMCPAndTools("ordinary-1", t.TempDir(), true)
 	mcpJSON := mcpFlag(t, flags, "--mcp-config")
 	builtin, hasBuiltin := flagValue(flags, "--tools")
-	if servers(mcpJSON)["example"] == nil || !hasBuiltin || builtin != assistantBuiltinTools || slices.Contains(flags, "--strict-mcp-config") {
+	// The external fake is a POSIX shell executable; Windows still checks the ordinary/guest tool boundaries.
+	if runtime.GOOS != "windows" && servers(mcpJSON)["example"] == nil || !hasBuiltin || builtin != claudeShellBuiltins(runtime.GOOS, assistantBuiltinTools) || slices.Contains(flags, "--strict-mcp-config") {
 		t.Fatalf("an ordinary conversation changed: %s %q", mcpJSON, flags)
 	}
 	if v, _ := flagValue(flags, "--allowedTools"); !slices.Contains(strings.Split(v, ","), assistantAllowedTools) {
@@ -341,8 +343,10 @@ func TestMeetingRoomStartsUnderItsID(t *testing.T) {
 		t.Fatal("the node does not know the room it started")
 	}
 	line := startedArgs(t, "["+id+"]")
+	orderedTools := slices.Clone(tools)
+	slices.Sort(orderedTools)
 	for _, want := range []string{"[--tools] []", "[--strict-mcp-config]", "[--setting-sources] [project]", "[--session-id] [" + room + "]",
-		"[--allowedTools] [" + strings.Join(compat.MCPToolNames(tools), ",") + "]"} {
+		"[--allowedTools] [" + strings.Join(compat.MCPToolNames(orderedTools), ",") + "]"} {
 		if !strings.Contains(line, want) {
 			t.Fatalf("the room's process has no %s: %s", want, line)
 		}

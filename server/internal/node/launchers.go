@@ -9,6 +9,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sort"
 	"strings"
@@ -282,7 +283,11 @@ var scanLaunchersFunc = func(ctx context.Context) ([]byte, error) {
 
 func scanLaunchers(ctx context.Context, env ...string) ([]byte, error) {
 	began := time.Now()
-	out, err := launcherShellOutput(ctx, launcherScript, env...)
+	script := launcherScript
+	if runtime.GOOS == "windows" {
+		script = powerShellLauncherScript
+	}
+	out, err := launcherShellOutput(ctx, script, env...)
 	// A background child can hold stdout open after a complete scan. A partial frame can be just a banner.
 	if _, complete := launcherOutput(string(out)); !complete {
 		took := time.Since(began).Round(time.Millisecond)
