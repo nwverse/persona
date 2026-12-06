@@ -397,6 +397,10 @@ export interface Session {
   started_by_persona?: boolean;
   space_id?: string;
   space_name?: string;
+  /** What the node keeps the space for, when it is more than an ordinary one: "home" for the computer's home space, the
+   *  user's own shells (My terminals, docs/integrations/terminal.md §19). The web draws that space as My terminals, never
+   *  by `space_name` (lib/space-name.ts); left out for every other space and by an older hub. */
+  space_role?: string;
   space_index?: number;
   /** The space this one is nested under in its host, same machine and kind (Orca: a child worktree's parent, #2073). */
   parent_space_id?: string;
@@ -423,6 +427,15 @@ export interface Session {
   /** Its latest step when that is a tool call no text came after ("running tests", "reading tasks.go"), and when it started. */
   activity?: string;
   activity_at?: string;
+  /** That step in the owner's language, without the Agent's own words, worked out by the manager (#24549): a fixed
+   *  line or a step on something named is itself ("Running tests", "Reading tasks.go"); one that quotes the Agent
+   *  says only what kind of step it is ("Running a command"). Absent for a line the manager does not know, and from
+   *  an older hub: the row then says its step count alone (docs/protocol/rolling-upgrade-compatibility.md). */
+  activity_summary?: string;
+  /** The Agent's own words that step quotes (a command or its description, a gh command, a subtask, a search), as
+   *  the node clipped them (#24549, within 40 characters, a long one ending in "…"); shown only in an opened row,
+   *  never on a folded line. Absent when the line quotes nothing, and from an older hub. */
+  activity_original?: string;
   /** Its latest turn ended in a model API error (the hub sets it while it is stopped, #1516): its task is interrupted. */
   turn_error?: string;
   /** What the agent's record says of turn_error: "transient" (worth a "Continue"), "user" (the user must act),
@@ -1194,6 +1207,8 @@ export interface Interaction {
   /** The transcript call that raised this card, when its runtime supplies one. */
   tool_use_id?: string;
   questions?: Question[];
+  /** Optional read-only evidence from ask_user. Decoded independently of the question. */
+  context_view?: unknown;
   /** The hub accepts a bare cancellation for this question. */
   can_cancel?: boolean;
   plan?: string;
