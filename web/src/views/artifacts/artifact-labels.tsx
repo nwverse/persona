@@ -73,7 +73,7 @@ export function NetworkBadge({ level }: { level: ArtifactNetworkLevel }) {
       ? "bg-field text-ink-2"
       : "bg-green-tint text-green";
   return (
-    <span className={cx("inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium", tone)}>
+    <span className={cx("inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-submeta font-medium", tone)}>
       {level === "open" && <Icon name="shieldAlert" size={11} />}
       {networkLabel(level)}
     </span>
@@ -94,7 +94,7 @@ export function DraftWarningsBox({ warnings }: { warnings: readonly ArtifactWarn
             {w.kind === "secret_suspected" ? (
               <>
                 <span>{t("artifacts.warning_secret_line", { file: w.file ?? "index.html", line: w.line ?? 0 })}</span>
-                {w.snippet && <code className="ml-1.5 rounded bg-surface px-1 py-0.5 font-mono text-[11px] text-ink">{w.snippet}</code>}
+                {w.snippet && <code className="ml-1.5 rounded bg-surface px-1 py-0.5 font-mono text-submeta text-ink">{w.snippet}</code>}
               </>
             ) : (
               <span>{w.file ? `${w.file}: ` : ""}{w.message ?? w.kind}</span>

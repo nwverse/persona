@@ -141,7 +141,7 @@ export function ArtifactDraftCard({ ix, fallback }: { ix: Interaction; fallback:
         <div className="flex flex-col gap-2 text-xs text-ink-2">
           <p className="font-medium text-green">{t("artifacts.published_success")}</p>
           {published.url && (
-            <code className="block truncate rounded-control border border-line bg-inset px-2.5 py-1.5 font-mono text-[11.5px] text-ink">
+            <code className="block truncate rounded-control border border-line bg-inset px-2.5 py-1.5 font-mono text-label text-ink">
               {published.url}
             </code>
           )}
@@ -195,7 +195,7 @@ export function ArtifactDraftCard({ ix, fallback }: { ix: Interaction; fallback:
     >
       <div className="flex flex-col gap-3">
         {draft.summary && <p className="text-xs leading-snug text-ink-2">{draft.summary}</p>}
-        <div className="flex flex-wrap items-center gap-1.5 text-[11.5px] text-ink-2">
+        <div className="flex flex-wrap items-center gap-1.5 text-label text-ink-2">
           <NetworkBadge level={draft.network_level} />
           <span className="rounded-full bg-field px-2 py-0.5 font-medium text-ink-2">
             {t("artifacts.files_and_size", { count: draft.file_count, size: formatArtifactBytes(draft.total_bytes) })}
@@ -243,7 +243,7 @@ export function ArtifactDraftCard({ ix, fallback }: { ix: Interaction; fallback:
                     disabled={busy !== null}
                     onClick={() => setExpiryDays(days)}
                     className={cx(
-                      "rounded-control px-2 py-1 text-[11.5px] font-medium transition-colors",
+                      "rounded-control px-2 py-1 text-label font-medium transition-colors",
                       selected ? "bg-ink text-surface" : "bg-surface text-ink-2 shadow-hairline hover:bg-hover hover:text-ink",
                     )}
                   >
@@ -266,7 +266,7 @@ export function ArtifactDraftCard({ ix, fallback }: { ix: Interaction; fallback:
               />
               <span className="min-w-0 leading-snug">
                 <span className="font-medium text-ink">{t("artifacts.auto_update_opt_in")}</span>
-                <span className="mt-0.5 block text-[11.5px] text-ink-2">{t("artifacts.auto_update_opt_in_hint")}</span>
+                <span className="mt-0.5 block text-label text-ink-2">{t("artifacts.auto_update_opt_in_hint")}</span>
               </span>
             </label>
           )}

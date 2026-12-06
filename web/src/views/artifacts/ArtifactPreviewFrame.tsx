@@ -31,7 +31,7 @@ export function ArtifactPreviewFrame({
 
   return (
     <div className="flex flex-col overflow-hidden rounded-control border border-line bg-inset">
-      <div className="flex items-center justify-between gap-2 border-b border-line bg-surface px-2.5 py-1.5 text-[11.5px] text-ink-2">
+      <div className="flex items-center justify-between gap-2 border-b border-line bg-surface px-2.5 py-1.5 text-label text-ink-2">
         <span className="flex min-w-0 items-center gap-1.5 truncate">
           <Icon name="shield" size={13} className="shrink-0 text-ink-3" />
           <span className="truncate">{t("artifacts.preview_isolated_hint")}</span>
