@@ -406,7 +406,7 @@ func TestTaskPlanInboxExplicitLinkSurvivesURLRecheck(t *testing.T) {
 
 func TestTaskPlanInboxOneFinishedTaskDoesNotFileOtherWork(t *testing.T) {
 	ctx := context.Background()
-	s, _ := newTaskService(t)
+	s, f := newTaskService(t); f.inbox = newFakeInbox()
 	it := taskInboxItem(t, s, "example:source", "box", "c1x1x1")
 	first, _ := s.createTodo(ctx, "First task", "", "c1x1x1", "")
 	last, _ := s.createTodo(ctx, "Second task", "", "c1x1x1", "")
@@ -513,5 +513,33 @@ func TestExistingTaskToolsLeaveUnrelatedInboxSources(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestTaskPlanSoftMatchTombstoneDoesNotDirtyInboxItem(t *testing.T) {
+	e, st := topologyPostgres(t)
+	ctx, now := t.Context(), time.Now().UTC()
+	if err := e.s.inboxReady(ctx); err != nil {
+		t.Fatal(err)
+	}
+	todo := e.create("Example Review")
+	it := &InboxItem{ID: "example:soft-rej", Source: "example", Kind: KindMention, Where: "Example Review", Title: "Upload failure",
+		Sender: "Alice Example", Tier: TierAction, Last: "m-7", UpdatedAt: now, ArrivedAt: now}
+	e.s.inbox.mu.Lock()
+	e.s.inbox.items[it.ID] = it
+	ver := e.s.inbox.softInboxVersion([]string{it.ID})
+	e.s.inbox.mu.Unlock()
+	if _, err := st.TaskLinks().RejectInboxTaskLink(ctx, todo.ID, "link-soft-rej", it.ID, now); err != nil {
+		t.Fatal(err)
+	}
+	plan := PlanTask{Title: "Example Review", Prompt: "Ask Alice Example to investigate", InboxItem: it.ID, InboxMatch: ver}
+	if _, err := e.s.linkPlannedInbox(ctx, "c1x1x1", plan, todo); err == nil || !strings.Contains(err.Error(), "previously rejected") {
+		t.Fatalf("soft-matched plan error = %v, want previously rejected tombstone error", err)
+	}
+	if it.Agent != nil && it.Agent.TodoID != "" {
+		t.Fatalf("tombstone-blocked plan dirtied it.Agent.TodoID: %+v", it.Agent)
+	}
+	if got := todoNow(e.s, todo.ID).InboxItem; got != "" {
+		t.Fatalf("tombstone-blocked plan dirtied todos.inbox_item: %q", got)
 	}
 }

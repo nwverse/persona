@@ -1,5 +1,13 @@
 # Lessons: extension settings lifecycle
 
+- A model-only Web bundle review pick must clear inherited effort through the API call (#24146). The catalog clears
+  the previous model's selection, but the connection resolver can restore its configured effort. Assert the model
+  and effort in the outgoing provider request. A provider catalog can also report a level its review protocol cannot encode.
+
+- Set up fake computers before connector startup, since the first connection check reads the computer map. For
+  extension restart tests that need an official market, persist a signed fixture catalog through the market API.
+  An in-memory market entry disappears on restart and can trigger a background fetch during test cleanup.
+
 - Extension UI discovery and the hub's kept answers must use the same normalized platform (#22675). The desktop
   shell uses Web even when its render body says `desktop`. Keep that old render context for undeclared pages.
   Separate the platform-specific lists from the unfiltered list and use the same fallback resolution on a direct open.
@@ -51,13 +59,26 @@
   reauthorization of the same digest. Persist package lineage with the registry transaction so a disconnected manager
   can prove that a restored digest is a new activation. Keep the revision of each page whose sealed contents and
   backend binding are unchanged.
-- A full credential may belong to a Hub token or an unenrolled device. Verify live owner enrollment at the Hub and
-  carry a one-use proof bound to the exact page decision across the manager relay.
+- Resolve the live owner credential at the Hub and carry a one-use proof bound to the exact page decision across
+  the manager relay. A personal Hub uses the `hub:` subject namespace. Serialize its page transactions with the
+  first subject insertion so admissions and leases captured before enrollment fail once enrollment commits.
 - Send the Hub status's opaque revision and digest with every decision. The receipt stays bound to its page
   activation when owner revocation advances the revision. A client can still show the verified report after revoke.
+- Bind an explicit reviewer choice to the same one-use proof (#23259). Require the manager to echo it before
+  creating the job so an older manager cannot start the automatic reviewer for that request. An in-manager API
+  review has an empty machine ID in the ledger. A node receipt still has to match its original machine binding.
+- Check isolated CLI setup against the model request as well as the command line (#23259). Codex model metadata
+  can enable patching, clocks and delegation independently of feature flags. Antigravity's init event lists its
+  process inventory. Check the selected agent and permission mode there and reject tool and subagent steps in the turn.
 - Keep a custom page's declarative alias on the declarative renderer and action route. Dispatch its privileged
   actions only with the running instance's exact grant. A frame's browser-trusted click can authorize one
   synchronous worker callback. Startup, hover, timers and promise continuations cannot borrow it.
+- Use the manager's full discovery list to resolve a pushed Web bundle by extension and page ID. The sidebar
+  projection only has `nav_page` places. Handle the push in both Web renderers so a custom subpage opens with the
+  review and authorization gate.
+- A local surface directory can be a link even if every file under it is regular (#23336). Check the package root and
+  the declared directory's components before discovery. Open files without following links when reading the payload
+  because a development folder can change between discovery and opening.
 
 ## Settings recovery and connector identity
 

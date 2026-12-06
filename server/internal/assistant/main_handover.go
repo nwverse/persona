@@ -5,6 +5,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/db"
 )
 
@@ -26,12 +27,21 @@ func (s *Service) handOverMainTasks(ctx context.Context, from, to string) int {
 	if from == "" || to == "" || from == to || s.isLeaderRef(from) || s.isLeader(ctx, from) {
 		return 0
 	}
+	// The last cutover precedes the new chat's first send, even when a later sweep
+	// finishes the move. Leave a full millisecond for clients that sort at that precision.
+	at := time.Now()
+	cfg := s.settings(ctx)
+	if cfg.Main == to && slices.ContainsFunc(cfg.Former, func(f FormerMain) bool { return f.SessionID == from }) &&
+		!cfg.Former[0].Until.IsZero() {
+		at = cfg.Former[0].Until
+	}
+	at = at.Truncate(time.Millisecond).Add(-time.Millisecond)
 	moved := 0
 	for _, t := range s.todosWhere(ctx, "*", func(t *Todo) bool {
 		return taskOpen(*t) && (t.Origin == from || t.Supervision != nil && t.Supervision.Supervisor == from)
 	}) {
 		heldBy := func(v *Supervision) bool { return v.Supervisor == from || v.Supervisor == "" && t.Origin == from }
-		if s.handOverTask(ctx, t, from, to, heldBy) {
+		if s.handOverTask(ctx, t, from, to, at, heldBy) {
 			moved++
 		}
 	}
@@ -101,18 +111,18 @@ func (s *Service) mainTargetMachine(ctx context.Context, cfg Settings, to string
 
 // pendingOneOffRetry reports whether a one-off task whose initial attempt already flipped Enabled=false still has
 // an automatic retry eligible to run (so main handover must migrate it too instead of leaving the retry on the old main).
-func pendingOneOffRetry(t Task, runs []ScheduleRun, now time.Time) bool {
-	if !t.done() {
+func pendingOneOffRetry(t schedule.Task, runs []schedule.ScheduleRun, now time.Time) bool {
+	if !t.Done() {
 		return false
 	}
 	for _, r := range slices.Backward(runs) {
 		if r.RefID != t.ID {
 			continue
 		}
-		if r.Status != runFailed || r.Manual || r.Retried || r.DeliveryUnknown {
+		if r.Status != schedule.RunFailed || r.Manual || r.Retried || r.DeliveryUnknown {
 			return false
 		}
-		return retryCancelled(t, true, r, runs, now) == ""
+		return schedule.RetryCancelled(t, true, r, runs, now) == ""
 	}
 	return false
 }
@@ -127,22 +137,22 @@ func (s *Service) handOverMainScheduledTasks(ctx context.Context, from, to strin
 	}
 	cfg := s.settings(ctx)
 	toMachine := s.mainTargetMachine(ctx, cfg, to)
-	sc, err := s.lockedSchedule(ctx)
+	sc, err := s.schedule().LockedSchedule(ctx)
 	if err != nil {
 		return 0
 	}
 	now := time.Now().UTC()
-	tasks := slices.Clone(sc.tasks)
+	tasks := slices.Clone(sc.Tasks)
 	moved := 0
 	for i := range tasks {
 		t := &tasks[i]
 		if t.SessionID != from || t.WorkoutID != "" {
 			continue
 		}
-		if t.done() && !sc.sending[t.ID] && !pendingOneOffRetry(*t, sc.runs, now) {
+		if t.Done() && !sc.Sending[t.ID] && !pendingOneOffRetry(*t, sc.Runs, now) {
 			continue
 		}
-		if t.pushesOnlyAsked() || t.Repeat != repeatOnce || (t.Space != "" && s.trackPolicy(ctx, t.Space).ConfirmOutbound) {
+		if t.PushesOnlyAsked() || t.Repeat != schedule.RepeatOnce || (t.Space != "" && s.trackPolicy(ctx, t.Space).ConfirmOutbound) {
 			t.SessionID = ""
 		} else {
 			t.SessionID = to
@@ -153,16 +163,16 @@ func (s *Service) handOverMainScheduledTasks(ctx context.Context, from, to strin
 		moved++
 	}
 	if moved == 0 {
-		sc.mu.Unlock()
+		sc.Mu.Unlock()
 		return 0
 	}
-	if err := s.saveLocked(sc, tasks); err != nil {
-		sc.mu.Unlock()
+	if err := s.schedule().SaveLocked(sc, tasks); err != nil {
+		sc.Mu.Unlock()
 		s.logf("assistant: hand over %d scheduled task(s) from %s to %s: %v", moved, short(from), short(to), err)
 		return 0
 	}
-	sc.mu.Unlock()
-	s.broadcastSchedule()
+	sc.Mu.Unlock()
+	s.schedule().BroadcastSchedule()
 	s.logf("assistant: %d scheduled task(s) of the replaced main conversation %s handed to %s", moved, short(from), short(to))
 	return moved
 }
@@ -171,7 +181,7 @@ func (s *Service) handOverMainScheduledTasks(ctx context.Context, from, to strin
 // if a replacement main conversation already exists, a non-quiet one-off follow-up targets it; otherwise
 // (including the gap after POST /api/v1/assistant/main/new or /clear before the new main starts, or legacy
 // quiet/repeating tasks) the run falls back to its own conversation on the current assistant configuration.
-func (s *Service) retargetFormerMainTask(ctx context.Context, t *Task, run *ScheduleRun) {
+func (s *Service) retargetFormerMainTask(ctx context.Context, t *schedule.Task, run *schedule.ScheduleRun) {
 	if t.SessionID == "" || t.WorkoutID != "" || s.isLeaderRef(t.SessionID) || s.isLeader(ctx, t.SessionID) {
 		return
 	}
@@ -179,7 +189,7 @@ func (s *Service) retargetFormerMainTask(ctx context.Context, t *Task, run *Sche
 	if cfg.Main == t.SessionID || !slices.ContainsFunc(cfg.Former, func(f FormerMain) bool { return f.SessionID == t.SessionID }) {
 		return
 	}
-	if cfg.Main != "" && !t.pushesOnlyAsked() && t.Repeat == repeatOnce && !(t.Space != "" && s.trackPolicy(ctx, t.Space).ConfirmOutbound) {
+	if cfg.Main != "" && !t.PushesOnlyAsked() && t.Repeat == schedule.RepeatOnce && !(t.Space != "" && s.trackPolicy(ctx, t.Space).ConfirmOutbound) {
 		t.SessionID = cfg.Main
 		if m := s.mainTargetMachine(ctx, cfg, cfg.Main); m != "" {
 			t.MachineID = m
@@ -187,7 +197,7 @@ func (s *Service) retargetFormerMainTask(ctx context.Context, t *Task, run *Sche
 		return
 	}
 	t.SessionID = ""
-	if cfg.Main == "" && !t.pushesOnlyAsked() && t.Repeat == repeatOnce && run != nil {
+	if cfg.Main == "" && !t.PushesOnlyAsked() && t.Repeat == schedule.RepeatOnce && run != nil {
 		run.ConversationReason = "source_unavailable"
 	}
 }
@@ -196,7 +206,7 @@ func (s *Service) retargetFormerMainTask(ctx context.Context, t *Task, run *Sche
 // from, its supervisor when heldBy says the ledger is from's. Its card goes to the new conversation with its supervision
 // (a leader keeps the card it has, and a task "Move to…" already moved has its card there). False when nothing moved
 // (a write failed: the next pass tries again).
-func (s *Service) handOverTask(ctx context.Context, t Todo, from, to string, heldBy func(*Supervision) bool) bool {
+func (s *Service) handOverTask(ctx context.Context, t Todo, from, to string, at time.Time, heldBy func(*Supervision) bool) bool {
 	// Move the owner and admit its review together, as an explicit task move does.
 	s.supervise.routingMu.Lock()
 	defer s.supervise.routingMu.Unlock()
@@ -241,7 +251,10 @@ func (s *Service) handOverTask(ctx context.Context, t Todo, from, to string, hel
 		}
 	}
 	if supervised {
-		s.taskCard(ctx, to, t.ID, wakeActive) // its card follows it (the old conversation keeps its history)
+		body := taskCardBody{Wake: wakeActive, Reason: "handover"}
+		if _, err := s.appendFeedAt(ctx, to, feedTask, t.ID, body, at); err != nil {
+			s.logf("task %s: handover feed: %v", t.ID, err)
+		}
 	}
 	if moved {
 		s.logf("task %s: the main conversation %s was replaced; %s takes it over", t.ID, short(from), short(to))

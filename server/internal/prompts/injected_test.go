@@ -343,8 +343,8 @@ func TestParseInjectedRoutedCard(t *testing.T) {
 			}
 			text := RelayMessageText(raw, tc.src, "relay-card-1")
 			got := ParseInjected(text)
-			if got == nil || got.Kind != proto.InjectedSystem || got.State != "supervise" || got.Level != "triage" || got.Title != tc.data.Source {
-				t.Fatalf("ParseInjected = %+v, want state=supervise level=triage title=%q", got, tc.data.Source)
+			if !IsRoutedCardInjected(got) || got.Level != "triage" || got.Title != tc.data.Source || got.Line != RoutedCardInjectedLine {
+				t.Fatalf("ParseInjected = %+v, want state=supervise level=triage title=%q line=%q", got, tc.data.Source, RoutedCardInjectedLine)
 			}
 			if ParseInjected(ProtectUserMessage(text)) != nil {
 				t.Fatal("user-authored copy of routed card was misclassified")
@@ -360,7 +360,7 @@ func TestParseInjectedRoutedCard(t *testing.T) {
 	if ParseInjected(MessageSourceText(raw, &proto.MessageSource{Kind: proto.SourceSupervision})) != nil {
 		t.Fatal("routed card with supervision source but no relay_id was misclassified")
 	}
-	// Anti-spoofing: wrong source kind or untrusted notice title must fail open as nil.
+	// Anti-spoofing: wrong source kind or untrusted notice must fail open as nil.
 	if ParseInjected(RelayMessageText(raw, &proto.MessageSource{Kind: proto.SourceConversation, Title: "Peer"}, "relay-1")) != nil {
 		t.Fatal("conversation-sourced copy was misclassified")
 	}
@@ -371,6 +371,11 @@ func TestParseInjectedRoutedCard(t *testing.T) {
 	spoofSrc := RenderRoutedCard(RoutedCard{Language: "zh-Hans", Source: "custom_spoof", Kind: proto.IxPermission, InteractionID: "ix_spoof"})
 	if ParseInjected(RelayMessageText(spoofSrc, &proto.MessageSource{Kind: proto.SourceSupervision}, "relay-1")) != nil {
 		t.Fatal("unlisted card source name was misclassified")
+	}
+	// Owner-answer retry wrapper must not be classified as internal card review.
+	ownerRetry := RenderCardWakeRetry(CardWakeRetry{Language: "zh-Hans", Original: raw, OwnerAnswer: true})
+	if ParseInjected(RelayMessageText(ownerRetry, &proto.MessageSource{Kind: proto.SourceSupervision}, "relay-1")) != nil {
+		t.Fatal("owner-answer retry wrapper was misclassified as internal card review")
 	}
 	// Missing structural interaction_id/kind metadata must not match.
 	if ParseInjected(RelayMessageText("请审核这张内部卡片（agent_permission）。\n帮我看看", &proto.MessageSource{Kind: proto.SourceSupervision}, "relay-1")) != nil {

@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_cards_views
+
 package assistant
 
 import (
@@ -7,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -14,22 +17,6 @@ import (
 	"github.com/nwverse/persona/server/internal/screen"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
-
-func hasRelayFrom(s *Service, to, from, needle string) bool {
-	for _, m := range append(laterFor(s, to), queuedRelays(s, to)...) {
-		if m.From == from && (needle == "" || strings.Contains(m.Text, needle)) {
-			return true
-		}
-	}
-	s.fleet.mu.Lock()
-	defer s.fleet.mu.Unlock()
-	for _, p := range s.fleet.interactions {
-		if p.route != nil && !p.route.standaloneUntil.IsZero() && p.route.at() == to && (needle == "" || strings.Contains("interaction_id="+p.ix.ID, needle)) && s.inputCardSource(p.ix, false) == from {
-			return true
-		}
-	}
-	return false
-}
 
 // Source 1 (agent_permission): non-six-class tool permissions from an unsupervised agent go to the main
 // conversation instead of pushing to the owner, while six-class permissions (secret/form, outward/delete
@@ -694,18 +681,18 @@ func TestScheduleFailedGoesToSupervisorOrMainAndBriefFallbackStillPushes(t *test
 	ctx := context.Background()
 
 	// Unowned one-off follow-up fails -> main conversation (conv1), no owner push.
-	s.oneOffFailed(ctx,
-		Task{ID: "fu_main", Title: "Check batch", Repeat: repeatOnce},
-		ScheduleRun{ID: "run_1", Error: "machine offline"},
+	s.schedule().OneOffFailed(ctx,
+		schedule.Task{ID: "fu_main", Title: "Check batch", Repeat: schedule.RepeatOnce},
+		schedule.ScheduleRun{ID: "run_1", Error: "machine offline"},
 	)
 	if !hasRelayFrom(s, "conv1", cardScheduleFailed, "fu_main") {
 		t.Fatalf("unowned schedule_failed did not go to main conv1: %+v", laterFor(s, "conv1"))
 	}
 
 	// Leader-owned one-off follow-up fails -> leader (lead1), no owner push.
-	s.oneOffFailed(ctx,
-		Task{ID: "fu_lead", Title: "Leader patrol", Repeat: repeatOnce, SessionID: "lead1"},
-		ScheduleRun{ID: "run_2", Error: "upstream 503"},
+	s.schedule().OneOffFailed(ctx,
+		schedule.Task{ID: "fu_lead", Title: "Leader patrol", Repeat: schedule.RepeatOnce, SessionID: "lead1"},
+		schedule.ScheduleRun{ID: "run_2", Error: "upstream 503"},
 	)
 	if !hasRelayFrom(s, "lead1", cardScheduleFailed, "fu_lead") {
 		t.Fatalf("leader schedule_failed did not go to lead1: %+v", laterFor(s, "lead1"))
@@ -720,11 +707,11 @@ func TestScheduleFailedGoesToSupervisorOrMainAndBriefFallbackStillPushes(t *test
 	}
 
 	// Six-class briefing fallback (owner-subscribed briefing failed to start) still pushes.
-	briefTask := Task{ID: "brief_1", Title: "Morning briefing", Repeat: repeatDaily, Facts: true}
+	briefTask := schedule.Task{ID: "brief_1", Title: "Morning briefing", Repeat: schedule.RepeatDaily, Facts: true}
 	now := time.Now()
 	s.briefReportStart(ctx, briefTask, now)
 	s.briefNotStarted(ctx, briefTask,
-		ScheduleRun{ID: "run_3", RefID: briefTask.ID, Due: now, Error: "machine offline"},
+		schedule.ScheduleRun{ID: "run_3", RefID: briefTask.ID, Due: now, Error: "machine offline"},
 		false,
 	)
 	if !s.modules.Loaded("briefing") {
@@ -736,24 +723,6 @@ func TestScheduleFailedGoesToSupervisorOrMainAndBriefFallbackStillPushes(t *test
 	waitFor(t, "brief_fallback pushed to owner", func() bool {
 		return cardsToday(t, s)[cardBriefFallback].N == 1
 	})
-}
-
-func withTurn(t *testing.T, e *routeEnv, input proto.Item) {
-	t.Helper()
-	e.f.mu.Lock()
-	e.f.items = []proto.Item{input}
-	e.f.mu.Unlock()
-}
-
-func ownerTurnAsk(id, session, toolUse, question string) proto.Interaction {
-	ix := askQuestion(id, session)
-	ix.ToolName = "AskUserQuestion"
-	ix.ToolUseID = toolUse
-	ix.Questions = []proto.Question{{
-		Question: question, Header: "Ask",
-		Options: []proto.QuestionOption{{Label: "Yes"}, {Label: "No"}},
-	}}
-	return ix
 }
 
 func ownerQuestionScreenCard(id, session, question string) proto.Interaction {
@@ -929,6 +898,9 @@ func TestHandNonOwnerCardHoldsSupervisionAndAllowsSilentFinish(t *testing.T) {
 
 	done := e.raise(ix)
 	sentText := e.noticeWith("conv1", "interaction_id="+ix.ID)
+	if !strings.Contains(sentText, `supervision_finish`) {
+		t.Fatalf("routed card wake missing silent-finish instruction:\n%s", sentText)
+	}
 	send := e.f.lastSend(t)
 	if send[holdPushesParam] != true {
 		t.Fatalf("routed card send hold_pushes = %v, want true", send[holdPushesParam])

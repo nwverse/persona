@@ -5,6 +5,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -102,6 +103,21 @@ func (g superviseSignal) waitsOnDecision() bool {
 // anyDecision: one of the signals of a supervision message waits on a decision (relayMsg.Urgent).
 func anyDecision(list []superviseSignal) bool {
 	return slices.ContainsFunc(list, func(g superviseSignal) bool { return g.waitsOnDecision() })
+}
+
+// relayKind is what a queued message counts as in the availability metrics (availability/availability.go): its message
+// source, else a notice.
+func relayKind(msg relayMsg) string {
+	if src := msg.source(); src != nil {
+		return src.Kind
+	}
+	return roundNotice
+}
+
+// queuedAs is msg taking queued message old's place: it has waited since old was queued.
+func (msg relayMsg) queuedAs(old relayMsg) relayMsg {
+	msg.QueuedAt, msg.Depth = old.QueuedAt, old.Depth
+	return msg
 }
 
 // replacing is msg taking queued message old's place at now. It has waited since old was queued (queuedAs), so a
@@ -412,9 +428,9 @@ func (s *Service) ownersPresent(now time.Time) map[string]time.Time {
 // (present: ownersPresent) in the conversation it goes into: the one it came from, else its own. A run has a time
 // the owner set, so it waits relayDecisionMax past that time at most, as a message that waits on a decision does;
 // "Run now" is the owner's own and is not held (it does not come through runDue).
-func runHold(present map[string]time.Time, t Task, due, now time.Time) time.Duration {
+func runHold(present map[string]time.Time, t schedule.Task, due, now time.Time) time.Duration {
 	id := t.RunSessionID
-	if t.continuesSource() {
+	if t.ContinuesSource() {
 		id = t.SessionID
 	}
 	spoke, ok := present[id]

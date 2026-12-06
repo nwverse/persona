@@ -33,6 +33,7 @@ export interface Machine {
   claude_version?: string;
   herdr_version?: string;
   node_version?: string;
+  session_image_preview?: boolean;
   node_mismatch?: boolean;
   deploying?: boolean;
   can_deploy?: boolean;
@@ -66,6 +67,8 @@ export interface Machine {
   hub_name?: string;
   machine_uid?: string;
   route?: { via: string; hops: number; rtt_ms?: number };
+  /** Its own desktop over VNC (#18142): only for a Linux computer while the hub's screen-share module is on (lib/desktop.ts desktopEntry). */
+  desktop?: import("./desktop").MachineDesktop;
   /** Operating it through Cua Driver (the hub's extension cua, docs/extensions/computer-use.md): only while the extension is on and it is a Mac. */
   computer?: {
     enabled: boolean; installed?: boolean; daemon?: boolean; ready?: boolean; accessibility?: string; screen_recording?: string;
@@ -765,6 +768,8 @@ export interface FoldImage {
   size?: number;
   width?: number;
   height?: number;
+  version?: string;
+  source_machine?: string;
 }
 
 /** A file a folded run's successful edits changed (proto.FoldChange): its lines added and removed as the chat counts an
@@ -847,7 +852,7 @@ export interface Item {
   fold?: { items: number; tools: number; thoughts: number; until?: string; through_seq: number; through_id?: string; images?: FoldImage[]; tasks?: FoldTaskSnapshot[]; latest_thinking?: Item; supervision_user?: boolean; changes?: FoldChange[] | null; usage?: TokenUsage[]; sources?: FoldSource[]; botmux?: Botmux[]; tool_views?: FoldToolView[] };
   /** Out-of-band declarative UI views returned by a tool call (#14730); never sent to model runtimes. */
   tool_views?: unknown[];
-  image?: { mime: string; data?: string; lazy?: boolean; size?: number; width?: number; height?: number };
+  image?: { mime: string; data?: string; lazy?: boolean; size?: number; width?: number; height?: number; version?: string; source_machine?: string };
   /** A Codex visualize marker (kind "visualization"): a self-contained HTML fragment on the node, fetched through the
    *  session visualization route. `mode` is "wide" or absent; the bytes are never carried here. */
   visualization?: { path: string; mode?: string; title?: string };
@@ -971,6 +976,8 @@ export interface BranchPayload {
   replaced_item_id?: string;
   superseded_by_item_id?: string;
   version_index: number;
+  total?: number;
+  return_version_index?: number;
   kind: BranchKind;
   source?: BranchSource;
   read_only: boolean;
@@ -1351,6 +1358,8 @@ export interface TodosV2AttentionPrefs {
 export interface AssistantInfo extends TodoReadMetadata {
   /** The assistant can save and track an owner-confirmed move in its main chat. */
   machine_handoffs?: boolean;
+  /** Opt in to the Sorting model for complex approval explanations. Omitted by older managers. */
+  approval_plain_explain?: boolean;
   /** The manager that answered, including the default whose request carried no manager header. */
   manager?: string;
   dictation_transcription_mode?: "auto" | "hub" | "device";
@@ -1409,6 +1418,14 @@ export interface AssistantInfo extends TodoReadMetadata {
   timeline_highlights?: boolean;
   /** Experimental Agents Highlights tab Labs toggle (#18803, #18807); off by default and absent from older hubs. */
   agents_highlights?: boolean;
+  /** Settings preview Labs toggle (#23352); off by default and absent from older hubs. */
+  settings_v2?: boolean;
+  /** Visual answer density preference: "auto" (default), "compact", or "text_only". */
+  visual_answers_density?: "auto" | "compact" | "text_only";
+  /** Phase 1 borderless container & semantic `--p-*` theme injection Lab toggle; off by default. */
+  intelligent_ui_v1?: boolean;
+  /** Phase 3 pure-Web Lane 2B opaque-origin srcdoc sandbox Lab toggle for non-sensitive visuals; off by default. */
+  visual_answers_lane2b?: boolean;
   /** Additive receipts for Labs experiments. Older managers omit the field. */
   labs_seen?: string[];
   conversations: Session[];

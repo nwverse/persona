@@ -6,12 +6,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -102,8 +104,76 @@ func (s *interactiveLatencyStore) RecoverAssistantTurns(context.Context, time.Ti
 
 func useInteractiveLatencyStore(h *inboxHub) *interactiveLatencyStore {
 	st := &interactiveLatencyStore{inboxMemStore: h.st}
-	h.setStore(func() Store { return st })
+	h.Service.setStore(func() Store { return st })
 	return st
+}
+
+func TestInteractiveTurnStartEffortAfterClear(t *testing.T) {
+	for _, transport := range []string{"sync", "queued"} {
+		t.Run(transport, func(t *testing.T) {
+			for _, tc := range []struct {
+				name, carriedEffort, body, wantEffort, wantPickEffort string
+			}{
+				{"profile", "", `{"prompt":"hello","main":true,"effort":"high"}`, "xhigh", ""},
+				{"carried pick", "medium", `{"prompt":"hello","main":true,"effort":"high"}`, "medium", "medium"},
+				{"explicit pick", "medium", `{"prompt":"hello","main":true,"launcher":"gw","model":"opus","effort":"high"}`, "high", "high"},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					h := newInboxHub(t)
+					store := useInteractiveLatencyStore(h)
+					putLaunchers(t, h.Service, models.StoredLauncher{ManagedLauncher: proto.ManagedLauncher{
+						Name: "gw", BaseURL: "https://gw.example", Model: "opus", Effort: "high",
+					}})
+					setModel(t, h.Service, "assistant", ModelBinding{Provider: "launcher.gw", Model: "opus", Effort: "xhigh"})
+					setSettings(t, h.Service, func(v *Settings) { v.Main = "main" })
+					h.f.setSessions("server", proto.Session{SessionID: "main", Assistant: true, Launcher: "gw"})
+					pick, err := json.Marshal(proto.ModelPick{Launcher: "gw", Model: "opus", Effort: tc.carriedEffort})
+					if err != nil {
+						t.Fatal(err)
+					}
+					if res := putPick(t, h.Service, "main", string(pick)); res.Code != http.StatusOK {
+						t.Fatalf("set pick: %d %s", res.Code, res.Body.String())
+					}
+					if code, reply := inboxCall(t, h.Service, http.MethodPost, "/api/v1/assistant/main/clear", `{"expect":"main"}`); code != http.StatusOK {
+						t.Fatalf("clear: %d %v", code, reply)
+					}
+
+					path := "/api/v1/assistant/conversations"
+					if transport == "queued" {
+						path += "?defer_start=" + handoffClient
+					}
+					code, reply := inboxCall(t, h.Service, http.MethodPost, path, tc.body)
+					if transport == "queued" {
+						if code != http.StatusAccepted || reply["state"] != "queued" {
+							t.Fatalf("admit: %d %v", code, reply)
+						}
+						row, err := store.ClaimAssistantTurn(t.Context())
+						if err != nil || row == nil {
+							t.Fatalf("claim: %v %v", row, err)
+						}
+						h.Service.runInteractiveTurn(t.Context(), store, *row)
+						code, reply = inboxCall(t, h.Service, http.MethodGet, "/api/v1/assistant/turns/"+handoffClient, "")
+						if reply["state"] != "done" {
+							t.Fatalf("start receipt: %d %v", code, reply)
+						}
+					}
+					session, ok := reply["session"].(map[string]any)
+					if code != http.StatusOK || !ok {
+						t.Fatalf("start: %d %v", code, reply)
+					}
+					sent := h.f.lastSend(t)
+					if sent["launcher"] != "gw" || sent["model"] != "opus" || sent["effort"] != tc.wantEffort || session["effort"] != tc.wantEffort {
+						t.Fatalf("start effort: node=%q session=%q want=%q (launcher=%q model=%q)", sent["effort"], session["effort"], tc.wantEffort, sent["launcher"], sent["model"])
+					}
+					kept, ok := session["model_pick"].(map[string]any)
+					effort, _ := kept["effort"].(string)
+					if !ok || kept["launcher"] != "gw" || kept["model"] != "opus" || effort != tc.wantPickEffort {
+						t.Fatalf("kept pick: %v, want gw/opus effort %q", kept, tc.wantPickEffort)
+					}
+				})
+			}
+		})
+	}
 }
 
 func TestInteractiveTurnAdmissionAndReplayWhileStarting(t *testing.T) {
@@ -130,7 +200,7 @@ func TestInteractiveTurnAdmissionAndReplayWhileStarting(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		h.runInteractiveTurn(t.Context(), st, *row)
+		h.Service.runInteractiveTurn(t.Context(), st, *row)
 	}()
 	t.Cleanup(func() { <-done })
 	select {
@@ -188,7 +258,7 @@ func TestInteractiveInboxHandoffPersistsDeliveryBeforeRetryingRecord(t *testing.
 		if err != nil || row == nil {
 			t.Fatalf("claim %+v %v", row, err)
 		}
-		h.runInteractiveTurn(t.Context(), st, *row)
+		h.Service.runInteractiveTurn(t.Context(), st, *row)
 		recorded, _ := st.AssistantTurn(t.Context(), row.ID)
 		return recorded.State
 	}
@@ -206,9 +276,9 @@ func TestInteractiveInboxHandoffPersistsDeliveryBeforeRetryingRecord(t *testing.
 	}
 	// New email arrived before the Inbox record could commit. Record the turn
 	// that went in, but leave the newer item unread and open.
-	h.inbox.mu.Lock()
+	h.Service.inbox.mu.Lock()
 	it.Last = "101"
-	h.inbox.mu.Unlock()
+	h.Service.inbox.mu.Unlock()
 	st.imu.Lock()
 	st.down = nil
 	st.imu.Unlock()
@@ -236,7 +306,7 @@ func TestInteractiveTurnReceiptIsScopedToSubmittingDevice(t *testing.T) {
 	r := httptest.NewRequest("POST", path, strings.NewReader(post))
 	r.Header.Set(assistantwire.DeviceIDHeader, "dev_example")
 	w := httptest.NewRecorder()
-	h.ServeHTTP(w, r)
+	h.Service.ServeHTTP(w, r)
 	if w.Code != 202 {
 		t.Fatalf("owner admission status %d: %s", w.Code, w.Body)
 	}
@@ -247,7 +317,7 @@ func TestInteractiveTurnReceiptIsScopedToSubmittingDevice(t *testing.T) {
 	r = httptest.NewRequest("GET", receipt, nil)
 	r.Header.Set(assistantwire.DeviceIDHeader, "dev_example")
 	w = httptest.NewRecorder()
-	h.ServeHTTP(w, r)
+	h.Service.ServeHTTP(w, r)
 	if w.Code != 200 || !strings.Contains(w.Body.String(), `"state":"queued"`) {
 		t.Fatalf("owner receipt status %d: %s", w.Code, w.Body)
 	}

@@ -290,7 +290,7 @@ func TestWithInjectedRoutedCardReview(t *testing.T) {
 	})
 	for _, idx := range []int{0, 1, 2} {
 		it := got[idx]
-		if it.Source == nil || it.Source.Kind != proto.SourceSupervision || it.Injected == nil || it.Injected.State != "supervise" || it.Injected.Level != "triage" {
+		if it.Source == nil || it.Source.Kind != proto.SourceSupervision || !prompts.IsRoutedCardInjected(it.Injected) || it.Injected.Level != "triage" || it.Injected.Line != prompts.RoutedCardInjectedLine {
 			t.Fatalf("item %d routed card logical supervision = %+v", idx, it)
 		}
 	}
@@ -303,9 +303,9 @@ func TestWithInjectedRoutedCardReview(t *testing.T) {
 		t.Fatalf("item 5 forged supervision context without relay_id misclassified as routed card review: %+v", it)
 	}
 	for lang, want := range map[i18n.Lang]string{
-		i18n.En:     "Supervision: internal card review (agent_permission)",
-		i18n.Ja:     "監督：内部カード審査（agent_permission）",
-		i18n.ZhHans: "督办：内部卡片审核（agent_permission）",
+		i18n.En:     "Background card review",
+		i18n.Ja:     "バックグラウンドのカード審査",
+		i18n.ZhHans: "后台审核内部卡片",
 	} {
 		if line := injectedLine(lang, got[0].Injected); line != want {
 			t.Errorf("injectedLine(%s) = %q, want %q", lang, line, want)

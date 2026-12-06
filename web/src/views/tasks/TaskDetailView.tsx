@@ -28,6 +28,7 @@ import { todoStageIndex } from "../../lib/todo-stage";
 import { askOptions, askTake, openAsk, type AskResponse, type TodoAgent, type TodoImage } from "../../lib/todos";
 import { Button, cx, Dialog, IconButton, Loading, Menu, toast, useMenu } from "../../ui/atoms";
 import { AttachmentTray } from "../../ui/AttachmentTray";
+import { DisclosureSection } from "../../ui/DisclosureSection";
 import { Icon, type IconName } from "../../ui/icons";
 import { Markdown } from "../../ui/Markdown";
 import type { MenuItem } from "../../ui/menu-model";
@@ -89,6 +90,7 @@ import {
   type TaskDetailBreadcrumbData,
   type TaskDetailHeaderBridge,
 } from "./TaskDetailHeaderContext";
+import { TasksRailToggle } from "./TasksRailToggle";
 import {
   DEFAULT_VISIBLE_DECISION_GROUPS,
   groupTaskDecisions,
@@ -121,6 +123,10 @@ export interface TaskDetailViewProps {
   onOpenTask?: (taskId: string, manager?: string) => void;
   /** Optional mobile sidebar trigger when opened directly on narrow screens. */
   onToggleSidebar?: () => void;
+  /** Whether the desktop left task rail is collapsed (passed only by the split-pane Tasks page). */
+  railCollapsed?: boolean;
+  /** Desktop left task rail collapse/expand handler (omitted on narrow screens and standalone drawers). */
+  onToggleRail?: () => void;
 }
 
 function phaseLabel(phase: string): string {
@@ -494,6 +500,8 @@ export function TaskDetailView({
   onDeleted,
   onOpenTask,
   onToggleSidebar,
+  railCollapsed = false,
+  onToggleRail,
 }: TaskDetailViewProps) {
   const owner = useSyncExternalStore(subscribeCredentialOwner, credentialOwner, credentialOwner);
   const roster = useRoster();
@@ -1373,14 +1381,27 @@ export function TaskDetailView({
 
   // ── Error & Loading states (strict 404 vs preserved URL + Retry) ──────────
 
-  const fallbackHeaderBar = (onBack || onToggleSidebar) && (
-    <header className={cx("tasks-core-header", !onBack && "lg:hidden")}>
+  const showRailToggle = Boolean(!onBack && onToggleRail);
+  const showMobileSidebarToggle = Boolean(onToggleSidebar && !onBack && !showRailToggle);
+
+  const fallbackHeaderBar = (onBack || showRailToggle || showMobileSidebarToggle) && (
+    <header
+      className={cx("tasks-core-detail-bar", !onBack && !showRailToggle && "lg:hidden")}
+      data-testid="task-detail-fallback-bar"
+    >
       <div className="flex min-w-0 items-center gap-2">
-        {onToggleSidebar && !onBack && (
+        {showRailToggle && onToggleRail && (
+          <TasksRailToggle
+            collapsed={railCollapsed}
+            onToggle={onToggleRail}
+            testId="tasks-toggle-rail"
+          />
+        )}
+        {showMobileSidebarToggle && onToggleSidebar && (
           <IconButton icon="sidebar" label={t("app.sidebar")} onClick={onToggleSidebar} className="lg:hidden" />
         )}
         {onBack && (
-          <Button tone="quiet" icon="arrowLeft" onClick={onBack} className="whitespace-nowrap">
+          <Button tone="quiet" size="sm" icon="arrowLeft" onClick={onBack} className="whitespace-nowrap">
             {t("tasks-core.back_to_list")}
           </Button>
         )}
@@ -1391,7 +1412,11 @@ export function TaskDetailView({
 
   if (loading && !task) {
     return (
-      <div className="tasks-core-detail-pane" data-testid="task-detail-loading">
+      <div
+        className="tasks-core-detail-pane @container"
+        data-testid="task-detail-loading"
+        data-rail-collapsed={showRailToggle ? (railCollapsed ? "true" : "false") : undefined}
+      >
         {fallbackHeaderBar}
         <div className="flex flex-1 items-center justify-center p-6">
           <Loading />
@@ -1403,7 +1428,11 @@ export function TaskDetailView({
   if (error && !task) {
     if (isTaskNotFoundError(error)) {
       return (
-        <div className="tasks-core-detail-pane" data-testid="task-detail-deleted">
+        <div
+          className="tasks-core-detail-pane @container"
+          data-testid="task-detail-deleted"
+          data-rail-collapsed={showRailToggle ? (railCollapsed ? "true" : "false") : undefined}
+        >
           {fallbackHeaderBar}
           <div className="flex flex-1 flex-col items-center justify-center gap-3 p-6 text-center">
             <Icon name="info" size={24} className="text-ink-3" />
@@ -1419,7 +1448,11 @@ export function TaskDetailView({
 
     if (isTasksContractsUnavailableError(error)) {
       return (
-        <div className="tasks-core-detail-pane" data-testid="task-detail-unavailable">
+        <div
+          className="tasks-core-detail-pane @container"
+          data-testid="task-detail-unavailable"
+          data-rail-collapsed={showRailToggle ? (railCollapsed ? "true" : "false") : undefined}
+        >
           {fallbackHeaderBar}
           <div className="flex flex-1 flex-col items-center justify-center gap-3 p-6 text-center">
             <Icon name="target" size={24} className="text-ink-3" />
@@ -1440,7 +1473,11 @@ export function TaskDetailView({
 
     const offline = isTaskManagerOfflineError(error);
     return (
-      <div className="tasks-core-detail-pane" data-testid="task-detail-error">
+      <div
+        className="tasks-core-detail-pane @container"
+        data-testid="task-detail-error"
+        data-rail-collapsed={showRailToggle ? (railCollapsed ? "true" : "false") : undefined}
+      >
         {fallbackHeaderBar}
         <div className="flex flex-1 flex-col items-center justify-center gap-3 p-6 text-center" role="alert">
           <Icon name="alertCircle" size={24} className="text-orange" />
@@ -1502,11 +1539,19 @@ export function TaskDetailView({
         data-testid="task-detail-view"
         data-task-id={task.id}
         data-task-manager={task.manager}
+        data-rail-collapsed={showRailToggle ? (railCollapsed ? "true" : "false") : undefined}
       >
-        {/* Sticky v2-aligned top action bar: clean breadcrumb on left, primary CTA + ⋯ menu on right */}
+        {/* Sticky v2-aligned top action bar: rail toggle + clean breadcrumb on left, primary CTA + ⋯ menu on right */}
         <header className="tasks-core-detail-bar" data-testid="task-detail-sticky-bar">
           <div className="flex min-w-0 flex-1 items-center gap-x-2 overflow-hidden text-label text-ink-2">
-            {onToggleSidebar && !onBack && (
+            {showRailToggle && onToggleRail && (
+              <TasksRailToggle
+                collapsed={railCollapsed}
+                onToggle={onToggleRail}
+                testId="tasks-toggle-rail"
+              />
+            )}
+            {showMobileSidebarToggle && onToggleSidebar && (
               <IconButton icon="sidebar" label={t("app.sidebar")} onClick={onToggleSidebar} className="lg:hidden" />
             )}
             {onBack && (
@@ -2554,11 +2599,8 @@ export function TaskDetailView({
                         ))}
                       </div>
                     </div>
-                    <details className="text-submeta text-ink-3">
-                      <summary className="cursor-pointer select-none py-0.5 font-medium text-ink-2">
-                        {t("tasks-core.link_advanced_fields")}
-                      </summary>
-                      <div className="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-2">
+                    <DisclosureSection className="text-submeta text-ink-3" bodyClassName="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-2"
+                      headerClassName="flex w-full min-w-0 select-none items-center gap-1.5 py-0.5 font-medium text-ink-2" header={t("tasks-core.link_advanced_fields")}>
                         <input
                           type="text"
                           value={linkKind}
@@ -2573,8 +2615,7 @@ export function TaskDetailView({
                           onChange={(e) => setLinkRef(e.target.value)}
                           className="tasks-core-input"
                         />
-                      </div>
-                    </details>
+                    </DisclosureSection>
                     <div className="flex flex-wrap justify-end gap-2">
                       <Button tone="quiet" size="sm" onClick={() => setLinkFormOpen(false)}>
                         {t("tasks-core.cancel")}
@@ -2657,10 +2698,8 @@ export function TaskDetailView({
                 )}
 
                 {rounds.length > 0 && (
-                  <details className="rounded-control border border-line bg-inset/70 px-3 py-2">
-                    <summary className="cursor-pointer text-tree-row font-medium text-ink-2">
-                      {t("tasks-core.brief_rounds", { count: rounds.length })}
-                    </summary>
+                  <DisclosureSection className="rounded-control border border-line bg-inset/70 px-3 py-2"
+                    headerClassName="flex w-full min-w-0 items-center gap-1.5 text-tree-row font-medium text-ink-2" header={t("tasks-core.brief_rounds", { count: rounds.length })}>
                     <ul className="mt-2 flex flex-col gap-1.5">
                       {rounds.map((r, idx) => (
                         <li key={idx} className="flex flex-wrap items-baseline justify-between gap-2 border-t border-line pt-1.5 text-label text-ink-2">
@@ -2678,7 +2717,7 @@ export function TaskDetailView({
                         </li>
                       ))}
                     </ul>
-                  </details>
+                  </DisclosureSection>
                 )}
               </section>
             )}
@@ -3299,10 +3338,8 @@ export function TaskDetailView({
 
             {/* Tier 5 audit: Resolved/cancelled historical gates (collapsed by default near timeline) */}
             {historicalGates.length > 0 && (
-              <details className="task-detail-gates-history" data-testid="task-gates-history">
-                <summary className="task-detail-gates-history-summary">
-                  {t("tasks-core.section_gates_history", { count: historicalGates.length })}
-                </summary>
+              <DisclosureSection className="task-detail-gates-history" testId="task-gates-history"
+                headerClassName="task-detail-gates-history-summary flex w-full min-w-0 items-center gap-1.5" header={t("tasks-core.section_gates_history", { count: historicalGates.length })}>
                 <ul className="mt-2 flex flex-col gap-1.5">
                   {historicalGates.map((g) => (
                     <li key={g.id} className="tasks-core-item-row">
@@ -3319,7 +3356,7 @@ export function TaskDetailView({
                     </li>
                   ))}
                 </ul>
-              </details>
+              </DisclosureSection>
             )}
 
             {/* Tier 5 audit: Lifecycle Timeline with cause_ref at very bottom */}

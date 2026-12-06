@@ -168,7 +168,9 @@ fun UserBubbleFrame(modifier: Modifier = Modifier, footer: (@Composable () -> Un
     }
     val chrome = LocalHomeChrome.current
     val bubble = { frame: Modifier ->
-        frame.clip(shape)
+        // clipDrawing keeps rounded visuals without a GraphicsLayer path clip: Compose's asymmetric RoundRect
+        // path hit-test collapses its tiny probe rect past ~8192px (tall Brief bubbles drop bottom taps).
+        frame.clipDrawing(shape)
             .then(when (style) {
                 AppStyle.Glass -> Modifier.background(if (own) homeUserFill(palette, chrome) else palette.surface)
                     .border(HomeTokens.composerStroke, palette.line, shape)
@@ -250,6 +252,8 @@ fun WorkGroup(
     trailing: (@Composable () -> Unit)? = null,
     onTerminal: (() -> Unit)? = null,
     terminalLabel: String = "",
+    /** A meaningful [trailing] value, such as a working count, joined to the row's spoken summary; clocks leave it null. */
+    spokenTrailing: String? = null,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     // Content under the header fades over the space it takes (iOS ToolGroupView ForEach.unfolding, ToolViews.swift:342,
@@ -261,7 +265,7 @@ fun WorkGroup(
     }
     val palette = PersonaTheme.palette
     val type = PersonaTheme.type
-    val spoken = stringResource(R.string.designsystem_with_state, summary,
+    val spoken = stringResource(R.string.designsystem_with_state, listOfNotNull(summary, spokenTrailing).joinToString(" · "),
         stringResource(if (expanded || peek != null) R.string.designsystem_expanded else R.string.designsystem_collapsed))
     val header: @Composable () -> Unit = {
         Row(
@@ -959,7 +963,7 @@ fun IncomingBubbleFrame(
                 time?.let { Spacer(Modifier.width(6.dp.dense)); Text(it, style = PersonaTheme.type.micro, color = palette.ink3, maxLines = 1) }
             }
             Column(
-                Modifier.fillMaxWidth(0.9f).wrapContentWidth(Alignment.Start).clip(shape)
+                Modifier.fillMaxWidth(0.9f).wrapContentWidth(Alignment.Start).clipDrawing(shape)
                     .then(when (style) {
                         AppStyle.Glass -> Modifier.background(palette.surfaceStrong).border(1.dp, Brush.verticalGradient(listOf(palette.strokeTop.copy(alpha = 0.7f), palette.strokeBottom)), shape)
                         AppStyle.Brief -> Modifier.background(palette.surface)

@@ -222,13 +222,26 @@ func (c *Connector) pollChat(ctx context.Context) (bool, error) {
 	var found []adapter.Message
 	pageToken := state.PageToken
 	nextPageToken := ""
+	restarted := false
 	var newest time.Time
 	for pageNo := 0; !visibilityEnabled && pageNo < pageLimit; pageNo++ {
 		// A global message search returns bodies before metadata filtering could run. With visibility controls enabled,
 		// collection uses only named-chat history reads whose target was vetted before the body request.
-		page, err := c.runner.SearchMessages(ctx, "", adapter.SearchOptions{
-			Start: start, PageToken: pageToken, Limit: 50,
-		})
+		options := adapter.SearchOptions{Start: start, PageToken: pageToken, Limit: 50}
+		page, err := c.runner.SearchMessages(ctx, "", options)
+		if err != nil && pageToken != "" && !restarted && adapter.KindOf(err) == adapter.KindStalePageToken {
+			// Persist the reset before retrying so the next round can also start at page one.
+			c.inboxMu.Lock()
+			c.inboxState.PageToken = ""
+			saveErr := c.saveInboxStateLocked(ctx)
+			c.inboxMu.Unlock()
+			if saveErr != nil {
+				return promisesMoved, errors.Join(saveErr, promiseErr)
+			}
+			restarted = true
+			options.PageToken = ""
+			page, err = c.runner.SearchMessages(ctx, "", options)
+		}
 		if err != nil {
 			return promisesMoved, errors.Join(err, promiseErr)
 		}
@@ -492,6 +505,7 @@ func (c *Connector) ReplyRef(ctx context.Context, r connectorwire.InboxReply) (s
 	if c == nil || c.runner == nil {
 		return "", &adapter.Error{Kind: adapter.KindNotInstalled}
 	}
+	r.Last = releaseMessageID(r.Last)
 	chatID, ok := chatIDFromThread(r.Thread)
 	if !ok {
 		return "", fmt.Errorf("%w: the thread names no chat", connectorwire.ErrCannotReply) // never the thread: it is a private id
@@ -508,11 +522,25 @@ func (c *Connector) ReplyRef(ctx context.Context, r connectorwire.InboxReply) (s
 	if identity != "bot" && identity != "user" {
 		return "", errors.New("unsupported message sender identity")
 	}
+	if c.outboundChatExcluded(ctx, identity, chatID) {
+		return "", fmt.Errorf("%w: %s", connectorwire.ErrCannotReply, i18n.T(c.lang(ctx), "assistant-outbound.larkcli_chat_excluded"))
+	}
+	sendText := r.Text
+	if len(r.Mentions) > 0 || strings.ContainsRune(r.Text, '@') || hasAtTagPrefix(r.Text) {
+		mentions := make([]connectorwire.OutboundMention, 0, len(r.Mentions))
+		for _, m := range r.Mentions {
+			mentions = append(mentions, connectorwire.OutboundMention{
+				Ref:  string(m.ID),
+				Name: m.Name,
+			})
+		}
+		sendText = c.resolveOutboundTextMentions(ctx, identity, chatID, r.Text, mentions)
+	}
 	if strings.TrimSpace(r.Last) != "" && (strings.Contains(r.Thread, ":thread:") || strings.Contains(r.Thread, ":handoff:")) {
 		repliedTo = strings.TrimSpace(r.Last)
-		raw, err = c.runner.ReplyTextAs(ctx, identity, r.Last, r.Text, r.ClientID, true)
+		raw, err = c.runner.ReplyTextAs(ctx, identity, r.Last, sendText, r.ClientID, true)
 	} else {
-		raw, err = c.runner.SendTextAs(ctx, identity, chatID, r.Text, r.ClientID)
+		raw, err = c.runner.SendTextAs(ctx, identity, chatID, sendText, r.ClientID)
 	}
 	if err != nil {
 		return "", err
@@ -679,10 +707,11 @@ func (c *Connector) dedupMessages(messages []adapter.Message) []adapter.Message 
 		if message.MessageID == "" {
 			continue
 		}
-		if _, ok := c.inboxSeen[message.MessageID]; ok {
+		key := releaseSeenKey(message, c.releaseCardRules)
+		if _, ok := c.inboxSeen[key]; ok {
 			continue
 		}
-		c.inboxSeen[message.MessageID] = struct{}{}
+		c.inboxSeen[key] = struct{}{}
 		out = append(out, message)
 	}
 	// The persisted state is rebuilt from this bounded map on save. Remove
@@ -737,7 +766,7 @@ func (c *Connector) groupMessages(messages []adapter.Message, auth adapter.AuthS
 		if message.Deleted || (!conversationMessage(message) && !cardAssignsOwner(message, auth)) {
 			continue
 		}
-		key := messageKey(message)
+		key := c.releaseMessageKey(message)
 		if key == "" {
 			continue
 		}
@@ -814,7 +843,7 @@ func (c *Connector) thingForGroup(ctx context.Context, group *inboxGroup, auth a
 	for _, message := range contextMessages {
 		// A verified topic root can lack a thread ID in the CLI response.
 		isRoot := rootID != "" && message.MessageID == rootID && message.ChatID == group.chatID
-		if conversationMessage(message) && (messageKey(message) == group.key || isRoot) {
+		if conversationMessage(message) && (c.releaseMessageKey(message) == group.key || isRoot) {
 			visible = append(visible, message)
 		}
 	}
@@ -836,14 +865,14 @@ func (c *Connector) thingForGroup(ctx context.Context, group *inboxGroup, auth a
 		if _, incoming := currentIDs[message.MessageID]; incoming {
 			continue // History metadata cannot change an incoming message's identity or freshness.
 		}
-		if message.Deleted || messageKey(message) != group.key || message.Sender.ID == me || !after(message, latest) {
+		if message.Deleted || c.releaseMessageKey(message) != group.key || message.Sender.ID == me || !after(message, latest) {
 			continue
 		}
 		if latest.ChatType != "p2p" && group.threadID == "" && !allChat && !messageMentions(message, me) {
 			continue
 		}
 		c.inboxMu.Lock()
-		_, seen := c.inboxSeen[message.MessageID]
+		_, seen := c.inboxSeen[releaseSeenKey(message, c.releaseCardRules)]
 		c.inboxMu.Unlock()
 		if seen {
 			continue
@@ -863,7 +892,7 @@ func (c *Connector) thingForGroup(ctx context.Context, group *inboxGroup, auth a
 			break
 		}
 		// Asking the connected bot for help is a handoff, not an answer to the source request.
-		if !message.Deleted && messageKey(message) == group.key && message.Sender.ID == me &&
+		if !message.Deleted && c.releaseMessageKey(message) == group.key && message.Sender.ID == me &&
 			!mentionsBot(message, auth) && after(message, latest) {
 			if auth.AppID != "" && auth.BotOpenID == "" && len(message.Mentions) > 0 {
 				continue // unresolved bot identity must not silently file a possible handoff
@@ -930,7 +959,12 @@ func (c *Connector) thingForGroup(ctx context.Context, group *inboxGroup, auth a
 	sort.SliceStable(currentMessages, func(i, j int) bool {
 		return messageLess(currentMessages[i], currentMessages[j])
 	})
+	release := c.messageRelease(latest)
+	if release != nil {
+		thread += ":release:" + releaseSuffix(release)
+	}
 	thing := connectorwire.InboxThing{
+		ReleaseEntity: release,
 		Thread:        thread,
 		Kind:          kind,
 		Label:         label,
@@ -946,6 +980,11 @@ func (c *Connector) thingForGroup(ctx context.Context, group *inboxGroup, auth a
 		Rules:         c.rules(),
 		Tags:          tags,
 		OwnerAssigned: cardAssignsOwner(latest, auth),
+	}
+	if release != nil {
+		c.inboxMu.Lock()
+		thing.Last = releaseSeenKey(latest, c.releaseCardRules)
+		c.inboxMu.Unlock()
 	}
 	if group.addressed || thing.OwnerAssigned {
 		thing.Tier = connectorwire.TierAction
@@ -1190,6 +1229,7 @@ func chatIDFromThread(thread string) (string, bool) {
 	if !ok || rest == "" {
 		return "", false
 	}
+	rest, _, _ = strings.Cut(rest, ":release:")
 	rest, _, _ = strings.Cut(rest, ":handoff:")
 	if i := strings.Index(rest, ":thread:"); i >= 0 {
 		rest = rest[:i]

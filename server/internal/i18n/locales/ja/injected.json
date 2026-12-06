@@ -15,6 +15,7 @@
   "ask_expired": "質問は回答がないまま期限切れになりました",
   "ask_closed": "質問は回答されずに閉じられました",
   "answer_again": "Personaが再回答を求めています",
+  "internal_card_review": "バックグラウンドのカード審査",
   "extension_event": "拡張機能イベント：{title}",
   "extension_event_generic": "拡張機能イベント",
   "answer_again_failed": "アシスタントから回答がありませんでした。メッセージをもう一度送ってください。",
@@ -31,6 +32,5 @@
   "approval_finished": "承認が終了しました",
   "approval_consumed": "承認した再試行は利用できません",
   "approval_invalidated": "再起動で承認が無効になりました",
-  "approval_question_invalidated": "再起動で質問が無効になりました",
-  "supervise_card": "監督：内部カード審査（{title}）"
+  "approval_question_invalidated": "再起動で質問が無効になりました"
 }

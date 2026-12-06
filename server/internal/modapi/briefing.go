@@ -25,7 +25,7 @@ type Ports struct {
 	Prompts  PromptPort
 	// WeeklyReview is the weekly-review module's (weekly_review.go).
 	WeeklyReview WeeklyReviewPort
-	// OwnerUtterances is the queue of the owner's own words (owner_utterances.go); no module reads it yet.
+	// OwnerUtterances is the queue of the owner's own words and its triage (owner_utterances.go).
 	OwnerUtterances OwnerUtterancePort
 }
 
@@ -37,6 +37,10 @@ type TaskPort interface {
 	FleetReady() bool
 	FeishuPushesOn(ctx context.Context) bool
 	BoardRows(ctx context.Context, lang, web string, now time.Time) []BriefBoardRow
+	// OverviewDigest reads the server-owned ranked projection without an HTTP self-call.
+	OverviewDigest(ctx context.Context, axis string, limit int) (assistantwire.OverviewDigest, error)
+	// FeishuCardChartsEnabled controls native charts only; table/text fallbacks remain available.
+	FeishuCardChartsEnabled(ctx context.Context) bool
 	AskCopy(todoID, lang string) (BriefAsk, bool)
 	TodayFinished(ctx context.Context, since time.Time, loc *time.Location) []BriefDone
 	TodayFailures(ctx context.Context, since time.Time, loc *time.Location) ([]BriefFailure, int)
@@ -56,6 +60,8 @@ type TodoPort interface {
 	InventoryLoaded() bool
 	Personal() PersonalTodoPort
 	WorkspaceBoard(ctx context.Context, query WorkspaceBoardQuery) (*WorkspaceBoard, error)
+	// WorkspaceHistory reports whether the module can issue a cursor from the last row of the page.
+	WorkspaceHistory(ctx context.Context, query WorkspaceHistoryQuery) (page WorkspaceHistoryPage, more bool, err error)
 	WorkspaceConfig() WorkspaceConfigPort
 	WorkspaceOrchestration() WorkspaceOrchestrationPort
 	WorkspaceGovernance() WorkspaceGovernancePort
@@ -564,6 +570,9 @@ type BriefSnapshot struct {
 	Day               *BriefDay
 	Setup             *BriefSetup
 	Captures          []string
+	// Overview is the server-owned read-only digest for the card renderer; nil when unavailable.
+	Overview       *assistantwire.OverviewDigest
+	OverviewCharts bool
 }
 
 // BriefRun is one retained routine snapshot, kept until its turn is mirrored and pushed.

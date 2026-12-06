@@ -20,13 +20,16 @@ import (
 // known too; its tests render every template and parse the result, which keeps the two in step.
 
 var (
-	noticeHeadRe   = lazyre.New(`^🔔 任务「(.+)」(做完了|在等用户|被模型服务出错打断了|没开起来)(?:（(.+)）)?$`)
-	followupHeadRe = lazyre.New(`^⏰ (.+)（(你之前安排的跟进|定时任务(?:，每 [^）]+)?)）$`)
-	wakeHeadRe     = lazyre.New(`^⏰（Persona 叫醒你，第 \d+ 次）你上一轮停下时说在等「(.*?)」`)
-	superviseRe    = lazyre.New(`^📋 督办：你派出去的任务有 (\d+) 个要你处理$`)
-	inboxHeadRe    = lazyre.New(`^📥 收件箱事件「(.+)」有了下文$`)
+	noticeHeadRe       = lazyre.New(`^🔔 任务「(.+)」(做完了|在等用户|被模型服务出错打断了|没开起来)(?:（(.+)）)?$`)
+	followupHeadRe     = lazyre.New(`^⏰ (.+)（(你之前安排的跟进|定时任务(?:，每 [^）]+)?)）$`)
+	wakeHeadRe         = lazyre.New(`^⏰（Persona 叫醒你，第 \d+ 次）你上一轮停下时说在等「(.*?)」`)
+	superviseRe        = lazyre.New(`^📋 督办：你派出去的任务有 (\d+) 个要你处理$`)
+	inboxHeadRe        = lazyre.New(`^📥 收件箱事件「(.+)」有了下文$`)
 	askLaterHeadRe = lazyre.New(`^🔔 你 .+ 用 ask_user 问过用户（wait: false，当时没有等回答）：$`)
 )
+
+// RoutedCardInjectedLine is the canonical zh-Hans summary line for a routed internal card-review prompt.
+const RoutedCardInjectedLine = "后台审核内部卡片"
 
 // noticeMarker is in every task notice (assistant/task_notice): a first line alone could be the user's.
 const noticeMarker = "这是 Persona 的任务通知"
@@ -238,28 +241,29 @@ var routedCardSources = map[string]bool{
 	"confirm_outbound":    true,
 }
 
-func isCardWakeRetryPrefix(line string) bool {
-	return strings.HasPrefix(line, "上一个回合没有处理这张卡片。请在本回合处理。") ||
-		strings.HasPrefix(line, "前のターンでこのカードが処理されませんでした。このターンで対応してください。") ||
-		strings.HasPrefix(line, "The previous turn left this card unhandled. Take action in this turn.")
+func isRoutedCardRetryHead(head string) bool {
+	return strings.HasPrefix(head, "上一个回合没有处理这张卡片。请在本回合处理。用 interaction_answer 回答；") || // i18n-ignore: canonical server card_wake_retry prompt
+		strings.HasPrefix(head, "前のターンでこのカードが処理されませんでした。このターンで対応してください。interaction_answer で回答してください。") || // i18n-ignore: canonical server card_wake_retry prompt
+		strings.HasPrefix(head, "The previous turn left this card unhandled. Take action in this turn. Answer with interaction_answer.")
 }
 
-// IsRoutedCardReview reports whether in was parsed from an internal routed-card review prompt.
-func IsRoutedCardReview(in *proto.Injected) bool {
-	return in != nil && in.Kind == proto.InjectedSystem && in.State == "supervise" && routedCardSources[in.Title]
+// IsRoutedCardInjected reports whether in is the triage supervision mark produced for a routed internal card prompt.
+func IsRoutedCardInjected(in *proto.Injected) bool {
+	return in != nil && in.Kind == proto.InjectedSystem && in.State == "supervise" &&
+		(in.Line == RoutedCardInjectedLine || routedCardSources[in.Title])
 }
 
 // parseRoutedCardInjected recognizes the canonical internal card review prompt
-// rendered by assistant/routed_card.md (including its card_wake_retry wrapper)
-// ONLY when backed by supervision provenance (message-source metadata + relay
-// delivery ID) and an allowlisted card source, failing open on unmarked or
-// historical plain text. Callers handling untrusted/historical transcript items
-// must additionally bind to a server-authoritative delivery credential.
+// rendered by assistant/routed_card.md (including its non-owner card_wake_retry
+// wrapper) ONLY when backed by supervision provenance (message-source metadata
+// + relay delivery ID) and an allowlisted card source, failing open on unmarked
+// or historical plain text. Callers handling untrusted/historical transcript
+// items must additionally bind to a server-authoritative delivery credential.
 func parseRoutedCardInjected(head, rest string, srcMeta *proto.MessageSource, hasSrcMeta bool, relayID string) *proto.Injected {
 	if !hasSrcMeta || srcMeta == nil || relayID == "" || srcMeta.Kind != proto.SourceSupervision {
 		return nil
 	}
-	if isCardWakeRetryPrefix(head) {
+	if isRoutedCardRetryHead(head) {
 		head, rest, _ = strings.Cut(strings.TrimLeft(rest, "\r\n"), "\n")
 	}
 	var src string
@@ -287,7 +291,7 @@ func parseRoutedCardInjected(head, rest string, srcMeta *proto.MessageSource, ha
 		State: "supervise",
 		Level: "triage",
 		Title: src,
-		Line:  "督办：内部卡片审核（" + src + "）",
+		Line:  RoutedCardInjectedLine,
 	}
 }
 

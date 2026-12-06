@@ -141,6 +141,12 @@ def inbox_offers():
                 yield "InboxOffered", f"{where}.expected.offers.{key}", offered
 
 
+def card_actions():
+    """(definition, sample) of every card the shared card-actions table expects (#24104)."""
+    for where, c in domain_cases("card-actions"):
+        yield "PendingCard", f"{where}.expected", c["expected"]
+
+
 def wire_ids():
     """(definition, sample) of every ID and AgentRef in ids/ids.json."""
     for where, c in domain_cases("ids"):
@@ -256,6 +262,12 @@ def urgent_call_values():
     for where, c in domain_cases("urgent-call"):
         yield c["expected"]["definition"], f"{where}.expected.value", c["expected"]["value"]
 
+
+def device_pref_frames():
+    for where, case in domain_cases("device-prefs"):
+        yield case["expected"]["definition"], f"{where}.expected.value", case["expected"]["value"]
+
+
 def live_calls_values():
     """(definition, sample) of every value of the calls going on now (#21320)."""
     for where, c in domain_cases("live-calls"):
@@ -283,10 +295,21 @@ def extension_notifications():
                f"extension-notifications/categories.json {c['name']}.expected.categories", categories)
 
 
+def speech_setups():
+    """(definition, sample) of the SpeechSetup answers speech-setup/setup.json pins (#23457)."""
+    for c in cases("speech-setup/setup.json"):
+        yield "SpeechSetup", f"speech-setup/setup.json {c['name']}.expected.setup", c["expected"]["setup"]
+
+
 def hub_upgrade_statuses():
     for where, c in domain_cases("hub-upgrade"):
         if status := c["event"]["update"].get("upgrade"):
             yield "HubUpgradeStatus", where, status
+
+
+def agent_engine_switch():
+    for where, case in domain_cases("agent-engine-switch"):
+        yield case["expected"]["definition"], where, case["expected"]["value"]
 
 
 def criterion_evidence():
@@ -294,7 +317,9 @@ def criterion_evidence():
         yield c["expected"]["definition"], f"{where}.expected.value", c["expected"]["value"]
 
 
-SAMPLES = {"criterion-evidence.schema.json": criterion_evidence,
+SAMPLES = {"agent-engine-switch.schema.json": agent_engine_switch, "card-actions.schema.json": card_actions,
+           "criterion-evidence.schema.json": criterion_evidence,
+           "device-prefs.schema.json": device_pref_frames,
            "extension-notifications.schema.json": extension_notifications,
            "extension-schedules.schema.json": extension_schedules,
            "agent-view.schema.json": agent_views, "collab.schema.json": collab_values, "counts.schema.json": counts_views, "ids.schema.json": wire_ids,
@@ -302,7 +327,8 @@ SAMPLES = {"criterion-evidence.schema.json": criterion_evidence,
            "inbox-offers.schema.json": inbox_offers, "inbox-sources.schema.json": inbox_sources,
            "integrations-projection.schema.json": integrations_projections, "live-calls.schema.json": live_calls_values,
            "machine-handoff.schema.json": machine_handoffs, "map-tiles.schema.json": map_tiles, "plan-start.schema.json": plan_starts, "prompt-cache.schema.json": prompt_caches,
-           "recents.schema.json": recent_setups, "urgent-call.schema.json": urgent_call_values,
+           "recents.schema.json": recent_setups, "speech-setup.schema.json": speech_setups,
+           "urgent-call.schema.json": urgent_call_values,
            "task-core.schema.json": functools.partial(task_contracts, "task-core"),
            "task-external-run.schema.json": functools.partial(task_contracts, "task-external-run"),
            "task-wait.schema.json": functools.partial(task_contracts, "task-wait"),

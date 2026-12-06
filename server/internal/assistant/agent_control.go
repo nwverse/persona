@@ -946,7 +946,8 @@ const (
 
 // taskCardBody is a task card's body: none for a task that started its Agent.
 type taskCardBody struct {
-	Wake string `json:"wake,omitempty"`
+	Wake   string `json:"wake,omitempty"`
+	Reason string `json:"reason,omitempty"`
 }
 
 // dropContinuation closes an aborted takeover and removes only its own brief link and scope event. Every current or
@@ -1151,7 +1152,7 @@ func (s *Service) agentTool(ctx context.Context, machine, session, name string, 
 			return proto.TextResult(err.Error(), true)
 		}
 		return proto.TextResult(res, false)
-	case "todo_decisions", "todo_decision_add": // todo_decisions.go
+	case "todo_decisions", "todo_decision_add", "todo_visual": // todo_decisions.go
 		res, err := s.agentDecisionTool(ctx, machine, session, name, args, time.Now())
 		if err != nil {
 			return proto.TextResult(err.Error(), true)

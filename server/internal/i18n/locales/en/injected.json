@@ -16,6 +16,7 @@
   "ask_expired": "The question timed out unanswered",
   "ask_closed": "The question was closed without an answer",
   "answer_again": "Persona is asking for a reply again",
+  "internal_card_review": "Background card review",
   "extension_event": "Extension event: {title}",
   "extension_event_generic": "Extension event",
   "answer_again_failed": "The Assistant did not give an answer. Try sending your message again.",
@@ -32,6 +33,5 @@
   "approval_finished": "Approval finished",
   "approval_consumed": "Approved retry is no longer available",
   "approval_invalidated": "Approval cleared after restart",
-  "approval_question_invalidated": "Question cleared after restart",
-  "supervise_card": "Supervision: internal card review ({title})"
+  "approval_question_invalidated": "Question cleared after restart"
 }

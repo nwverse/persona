@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/views"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -55,9 +56,9 @@ func putGuard(t *testing.T, s *Service, g DispatchGuard) {
 }
 
 // conversationNames are the names of a conversation's list when no guard narrows it: the global list without page,
-// which only a conversation that writes dashboards gets (off in these tests, pages_tool.go).
+// which only a conversation that writes dashboards gets (off in these tests, views/pages_tool.go).
 func conversationNames(all []string) []string {
-	return slices.DeleteFunc(slices.Clone(all), func(name string) bool { return name == pageToolName })
+	return slices.DeleteFunc(slices.Clone(all), func(name string) bool { return name == views.PageToolName })
 }
 
 func TestDispatchGuardRefusalAndToolNarrowing(t *testing.T) {
@@ -148,7 +149,7 @@ func TestDispatchGuardDefaultsAndFallback(t *testing.T) {
 
 func TestDispatchGuardFailsClosedOnReadError(t *testing.T) {
 	f := newGuardFakeHub()
-	st := &guardDownStore{memStore: &memStore{vals: map[string][]byte{}}}
+	st := &guardDownStore{memStore: &memStore{}}
 	s := newServiceOn(t, f, st)
 	st.down = true
 
@@ -293,7 +294,7 @@ func TestDispatchGuardMalformedWritesKeepExistingPolicy(t *testing.T) {
 	s := newTestService(t, f)
 	putGuard(t, s, guardPolicy(t, "task_plan"))
 	st := s.store().(*memStore)
-	beforePuts := st.putCount()
+	beforePuts := st.Puts()
 	_, changed := s.mcpChanges.Snapshot()
 	bodies := []string{
 		`{}`,
@@ -314,7 +315,7 @@ func TestDispatchGuardMalformedWritesKeepExistingPolicy(t *testing.T) {
 			}
 		})
 	}
-	if puts := st.putCount(); puts != beforePuts {
+	if puts := st.Puts(); puts != beforePuts {
 		t.Fatalf("malformed writes changed the store: puts %d -> %d", beforePuts, puts)
 	}
 	select {
@@ -344,13 +345,13 @@ func TestDispatchGuardDuplicateRawValuesKeepExistingPolicy(t *testing.T) {
 					t.Fatalf("activate: %d %s", w.Code, w.Body.String())
 				}
 				st := s.store().(*memStore)
-				beforePuts, beforeRaw := st.snapshotRaw(dispatchGuardSetting)
+				beforePuts, beforeRaw := st.PutsAndRaw(dispatchGuardSetting)
 				_, changed := s.mcpChanges.Snapshot()
 				w = serveAs(s, role, http.MethodPut, dispatchGuardRoute, body)
 				if w.Code != http.StatusBadRequest {
 					t.Fatalf("duplicate raw value returned %d %s", w.Code, w.Body.String())
 				}
-				puts, raw := st.snapshotRaw(dispatchGuardSetting)
+				puts, raw := st.PutsAndRaw(dispatchGuardSetting)
 				if puts != beforePuts || string(raw) != string(beforeRaw) {
 					t.Fatal("duplicate raw value mutated storage")
 				}
@@ -509,7 +510,7 @@ func TestDispatchGuardNaturalExpiryUpdatesRevisionAwareList(t *testing.T) {
 
 func TestDispatchGuardReadRecoveryUpdatesRevisionAwareList(t *testing.T) {
 	f := newGuardFakeHub()
-	st := &guardRecoveryStore{memStore: &memStore{vals: map[string][]byte{}}}
+	st := &guardRecoveryStore{memStore: &memStore{}}
 	s := newServiceOn(t, f, st)
 	full := s.sessionMCPTools(context.Background(), guardMachine, guardSession, true, false)
 	st.down.Store(true)
@@ -556,7 +557,7 @@ func (s *guardSecondReadStore) Setting(ctx context.Context, key string, out any)
 }
 
 func TestDispatchGuardSecondReadFailureRecoversWholeSet(t *testing.T) {
-	st := &guardSecondReadStore{memStore: &memStore{vals: map[string][]byte{}}}
+	st := &guardSecondReadStore{memStore: &memStore{}}
 	s := newServiceOn(t, newGuardFakeHub(), st)
 	full := s.sessionMCPTools(context.Background(), guardMachine, guardSession, true, false)
 	st.reads.Store(0)
@@ -615,7 +616,7 @@ func TestDispatchGuardCaseAliasesKeepExistingPolicy(t *testing.T) {
 				s := newTestService(t, newGuardFakeHub())
 				putGuard(t, s, guardPolicy(t, "task_plan"))
 				st := s.store().(*memStore)
-				beforePuts, beforeRaw := st.snapshotRaw(dispatchGuardSetting)
+				beforePuts, beforeRaw := st.PutsAndRaw(dispatchGuardSetting)
 				_, changed := s.mcpChanges.Snapshot()
 				out := putGuardRelayed(t, s, role, c.body)
 				if out.Status != http.StatusBadRequest {
@@ -630,7 +631,7 @@ func TestDispatchGuardCaseAliasesKeepExistingPolicy(t *testing.T) {
 				if want := i18n.T(i18n.En, "assistant-dispatch_guard.invalid_json"); response.Error != want {
 					t.Fatalf("error %q, want %q", response.Error, want)
 				}
-				puts, raw := st.snapshotRaw(dispatchGuardSetting)
+				puts, raw := st.PutsAndRaw(dispatchGuardSetting)
 				if puts != beforePuts || string(raw) != string(beforeRaw) {
 					t.Fatalf("aliased write mutated storage: puts %d -> %d", beforePuts, puts)
 				}

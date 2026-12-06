@@ -9,7 +9,6 @@ import { availableConversation } from "../lib/conversation-deleted";
 import { isAside } from "../lib/conversation-origins";
 import { useDirectionSessionsOn } from "../lib/direction-sessions-gate";
 import { useDirectionTree, type Direction, type DirectionTree, type ExternalDirection } from "../lib/direction-tree";
-import { directionTaskNode } from "../lib/direction-agent-tree";
 import { sidebarMainTasks, subscribeSidebarMainTasks } from "../lib/labs";
 import { sameManager } from "../lib/manager-choice";
 import { useAgentSessions } from "../lib/sessions";
@@ -19,10 +18,9 @@ import { Collapse, cx, sidebarFoldMotion } from "../ui/atoms";
 import { Icon } from "../ui/icons";
 import type { GoFn, RegFn } from "./SidebarParts";
 import { SubHeading } from "./SidebarRows";
-import { TreeTodoRows } from "./SidebarTree";
 
 // Loaded lazily when a direction row expands while `direction_sessions` is active, keeping the cold first screen lean.
-const SidebarDirectionFiled = lazy(() => import("./SidebarDirectionFiled").then((m) => ({ default: m.SidebarDirectionFiled })));
+const SidebarDirectionContents = lazy(() => import("./SidebarDirectionContents"));
 
 export type SidebarDirectionEntry = {
   id: string;
@@ -230,17 +228,12 @@ const DirectionTasksView = memo(function DirectionTasksView({ id, name, row, nod
   const [folded, toggle] = useFolded(`direction:${id}`, true);
   const sessionsEnabled = useDirectionSessionsOn(features);
   const canFile = !node.secretary && sessionsEnabled;
-  const todos = useMemo(() => {
-    const sessions = new Map(agentSessions.map((s) => [`${s.machine_id}/${s.session_id}`, s]));
-    const placed = new Set<string>();
-    return (node.tasks ?? []).map((td) => directionTaskNode(td, sessions, placed, { keyPrefix: "direction:task:", folded: true, standIns: true }));
-  }, [agentSessions, node]);
-  const tasks = todos.length;
+  const tasks = node.tasks?.length ?? 0;
   const hasDisclosure = tasks > 0 || canFile;
   // leading inside the row's highlight container, matching TreeBranch's chevron grammar (size 9, stroke 2.4) with a
-  // concentric 20×20 rounded-[5px] inner hit target and a 44px touch-hit box on coarse pointers. The label says the
+  // 20×20 rounded-chip inner hit target and a 44px touch-hit box on coarse pointers. The label says the
   // action in words (#6214): a bare glyph alone read as a dead "fork" icon.
-  const chevron = "group/chevron touch-hit relative z-20 flex size-5 shrink-0 items-center justify-center rounded-[5px] text-ink-3 transition-colors hover:bg-hover-2 hover:text-ink group-has-[[aria-current=page]]/row:hover:bg-hover [@media(pointer:coarse)]:w-7";
+  const chevron = "group/chevron touch-hit relative z-20 flex size-5 shrink-0 items-center justify-center rounded-chip text-ink-3 transition-colors hover:bg-hover-2 hover:text-ink group-has-[[aria-current=page]]/row:hover:bg-hover [@media(pointer:coarse)]:w-7";
   const foldLabel = folded ? t("sidebar.direction_tasks_expand", { name }) : t("sidebar.direction_tasks_collapse", { name });
   const disclosure = hasDisclosure ? (
     <button type="button" aria-expanded={!folded} aria-label={foldLabel} title={foldLabel} onClick={toggle} className={chevron}>
@@ -261,23 +254,9 @@ const DirectionTasksView = memo(function DirectionTasksView({ id, name, row, nod
       {hasDisclosure && (
         <Collapse open={!folded} sidebarFold>
           <div className="flex flex-col gap-px sidebar-indent" inert={folded || undefined}>
-            {todos.map((td) => (
-              <TreeTodoRows key={td.key} td={td} keyPrefix={`d:${id}:`} reg={reg} hover={hover} activeKey="" go={go} onNavigate={onNavigate} />
-            ))}
-            {canFile && !folded && (
-              <Suspense fallback={null}>
-                <SidebarDirectionFiled
-                  directionId={id}
-                  directionName={name}
-                  hasTasks={tasks > 0}
-                  sessions={node.sessions ?? []}
-                  agentSessions={agentSessions}
-                  reg={reg}
-                  hover={hover}
-                  go={go}
-                />
-              </Suspense>
-            )}
+            <Suspense fallback={null}>
+              <SidebarDirectionContents node={node} name={name} agentSessions={agentSessions} showFiled={canFile && !folded} reg={reg} hover={hover} go={go} onNavigate={onNavigate} />
+            </Suspense>
           </div>
         </Collapse>
       )}

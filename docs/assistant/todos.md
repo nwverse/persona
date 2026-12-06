@@ -430,7 +430,7 @@ write envelopes.
 | DELETE | `/api/v1/todos/{id}/spaces/{mid}/{space...}` | Unlink the project (physically delete this project's space-linked Agents under the to-do) → `{"ok": true}`; missing 404; read-only role 403 |
 | PUT | `/api/v1/todos/{id}/agents/{mid}/{sid}` | Link an existing Agent (no message) → `{"ok": true}`; clears `dismissed_at`; completed to-do cannot be linked (409); missing 404; read-only role 403; an extension's token gets, for an Agent its computer does not list, 404 `machine_not_found` when the computer is not one of the hub's, 503 `machine_offline` with `Retry-After` when it is off, and 409 `agent_not_listed` with `Retry-After` when it is on (#10941, #12216) |
 | DELETE | `/api/v1/todos/{id}/agents/{mid}/{sid}` | Remove Agent (soft removal: sets `released_at` and `dismissed_at`, excluded from API and never automatically relinked) → `{"ok": true}`; missing 404; read-only role 403 |
-| PUT | `/api/v1/todos/{id}/external-run` | Link or update the generic external workflow run under `todos_v2` → `{"todo": Todo, "changed": bool}`. Body `{"source", "run_id", "status", "summary"?, "url"?, "updated_at"}` (`TodoExternalRun` in `schema/wire/todo-external-run.schema.json`). `running`/`waiting` count as working; `done` moves a supervised task to review; `failed`/`cancelled` wake its supervisor for follow-up. An identical repeat is a 200 no-op. A different run already linked is 409 `external_run_linked`; an older time is 409 `external_run_stale`; the same time with different fields is 409 `external_run_conflict`; a terminal run cannot change again (409 `external_run_terminal`), and a later attempt uses a new `run_id`. A closed to-do 409 `todo_closed`; missing 404; read-only role 403; `todos_v2` off 409 `todos_v2_required` |
+| PUT | `/api/v1/todos/{id}/external-run` | Link or update the generic external workflow run under `todos_v2` → `{"todo": Todo, "changed": bool}`. Body `{"source", "run_id", "status", "summary"?, "url"?, "updated_at"}` (`TodoExternalRun` in `schema/wire/todo-external-run.schema.json`). `running`/`waiting` are active (`waiting` reads as Needs you · `agent_asks` on an idle to-do; see Generic external runs); `done` moves a supervised task to review; `failed`/`cancelled` wake its supervisor for follow-up. An identical repeat is a 200 no-op. A different run already linked is 409 `external_run_linked`; an older time is 409 `external_run_stale`; the same time with different fields is 409 `external_run_conflict`; a terminal run cannot change again (409 `external_run_terminal`), and a later attempt uses a new `run_id`. A closed to-do 409 `todo_closed`; missing 404; read-only role 403; `todos_v2` off 409 `todos_v2_required` |
 | DELETE | `/api/v1/todos/{id}/external-run` | Unlink the external run without deleting the to-do → `{"todo": Todo, "changed": bool}`; no binding is an idempotent 200 with `changed: false`; missing 404; read-only role 403; `todos_v2` off 409 `todos_v2_required` |
 | PUT / DELETE | `/api/v1/todos/{id}/seen` | The owner saw it in Just finished (`PUT`: Got it, or opening it, #5707) or not (`DELETE`: Undo) → `{"todo": Todo}` with `seen_at` set or gone; `updated_at` does not move; `{"type":"todos"}` is broadcast; missing 404; read-only role 403 (`docs/assistant/todo-status-sop.md` "Seen") |
 | PUT | `/api/v1/todos/{id}/restored` | The owner brought an inactive to-do back (Restore, #10226) → `{"todo": Todo}` with `restored_at` now; `updated_at` does not move; `{"type":"todos"}` is broadcast; missing 404 `todo_not_found`; read-only role 403; to-dos not loaded yet 503 ("Restores and Someday") |
@@ -481,8 +481,16 @@ edge still names its prerequisite after a Labs rollback. The `GET /api/v1/todos/
 workflow, job or vendor-specific fields. An extension or runtime adapter owns the translation from its own API.
 
 The binding is opt-in and gated by `todos_v2`. A to-do without one keeps its existing JSON, counts and wording.
-`running` and `waiting` project as working and keep the to-do out of idle and inactive states. `done` is finished work
-awaiting review; `failed` and `cancelled` remain open for follow-up. For a supervised task, an active-to-terminal
+`running` and `waiting` keep the to-do out of idle and inactive states. On an open to-do with idle local execution,
+`running` projects as working (`agent_running`, line `working` with the summary as `text`), while `waiting` means the
+outside Agent waits on the owner (a choice or permission card in its runner) and projects under Needs you with reason
+and line `agent_asks`: `run` is the `source`, `text` the `summary`, else the status. It lists no `asks` of its own (the card is
+answered in the runner) but keeps the to-do's own open decision, as every Needs-you row does. Without materialized
+state (the legacy reading) the same idle rule holds: a local run that works, starts or runs in the background keeps
+the to-do in Working. Clients that know `agent_asks` already treat it as an Agent asking. `done` is finished
+work awaiting review; `failed` and `cancelled` remain open for follow-up, and their `finished` line carries the
+`summary` (why it stopped, such as a usage limit, an expired sign-in or an offline computer) as `reason` when the
+runner gave one; clients that ignore unknown line arguments are unaffected. For a supervised task, an active-to-terminal
 update also wakes the existing supervisor path (`review` for `done`, `idle` for a failed or cancelled run), so the
 supervisor and the list agree. A terminal run is final; a retry or later attempt links a new `run_id`.
 
@@ -530,6 +538,13 @@ blocker labels looked up by ID. Rank belongs to a list section, so a single deta
   present. A wait may also identify a target to-do or the persisted blocker edge.
 - `board.pending_decisions` contains current answerable batch decisions. Each candidate's `ask_id` and
   `asked_at` can be sent as `expected_ask_id` and `expected_asked_at`.
+- `board.due` (#19376) splits the open to-dos into `overdue`, `due_today` and `later` in the owner's time zone, with
+  the moment the next to-do changes bucket (`next_boundary`). Undated to-dos are in `later`, after the dated ones.
+  `duegroups.Board` reads each due the way the list's projection does (`projection.DueMoments`), and
+  `projection.NextReadBoundary` includes the start of a due day so the cached list expires when a bucket changes.
+  Buckets, order and merge rules: [Due buckets on the to-do board](../protocol/protocol.md#due-buckets-on-the-to-do-board-19376).
+  The web and the iPhone draw them as the list's **By due date** grouping, offered only while the board carries `due`
+  (the web in [web.md](../web/web.md), the iPhone and iPad in [ios.md](../apple/ios.md#pinned-directions-4352)).
 - The complete list and assistant settings expose `settings_revision` for the effective to-do settings and
   `todo_contract` for backend capabilities. The layout setting is independent of capability advertisement.
   A merged list advertises the common capabilities and includes settings revisions by manager.
@@ -539,8 +554,8 @@ blocker labels looked up by ID. Rank belongs to a list section, so a single deta
 
 The board and its row projections, decisions, cursors and write deltas come from
 [`schema/wire/todo-board.schema.json`](../../schema/wire/todo-board.schema.json). The hub combines the managers'
-typed groups and counts in manager order. It retains unknown enum strings on the wire. Omitted project groups or
-pending decisions on a contributing board mean the merged read cannot supply that field. Go and Web share
+typed groups and counts in manager order. It retains unknown enum strings on the wire. Omitted project groups,
+pending decisions or due buckets on a contributing board mean the merged read cannot supply that field. Go and Web share
 [response fixtures](../../spec/fixtures/todo-board/README.md) for the board and closed history.
 
 ## Whole-project linking and automatic linking
@@ -1030,6 +1045,23 @@ hourly for idle, clean workspaces. It keeps the task branch and its commits. A d
 container, a live session, an unavailable node, or an uncertain launch receipt keeps the checkout for a later pass.
 Reopening a task before cleanup starts cancels its eligibility.
 
+**Closed tasks' own worktrees** (#23208, `assistant/closedtasks/closedtasks.go`, `node/worktree_reclaim.go`): a task with
+a new workspace that is not a backend workspace gets a plain checkout of its own, on the branch `task/<to-do id>`, in
+the node's checkouts folder, and nothing removed it after the task closed. With `assistant.closed_worktree_ttl_hours`
+in `manager.json` (off by default; for example `72`), the same hourly pass asks the computer of each folder an Agent of
+a task closed (done or cancelled) at least that many hours ago worked in to reclaim it (`worktree.reclaim`). A folder
+an Agent of an open to-do works in, or under, is never asked about. The node removes the worktree only when all of
+these hold, checked right before removal: it is the top of a linked worktree Persona made, on the task's own branch;
+`git status` is empty (nothing modified, staged or untracked; ignored files don't count) and no merge, rebase,
+cherry-pick, revert or bisect is under way; the worktree is not locked; every commit of HEAD is on a remote-tracking
+branch (a repository without remotes keeps its worktrees); no Agent runs in it and no process has its working
+directory in it (`lsof` on macOS, `/proc` on Linux; on other systems, or when the listing fails, it stays). Then
+`git worktree remove` without force (the branch stays, so `git worktree add` brings the checkout back) and
+`git worktree prune`. Every outcome is logged by the manager (`task <id>: reclaimed its worktree …` or `… kept for
+now: <reason>`) and the node (`worktree <path>: …`). A refusal that can change (changes, unpushed commits, a process)
+is asked again next hour; one that cannot (not the task's own worktree, a node without the method) is not asked again
+while the manager runs. A worktree on a branch the task was given explicitly is never reclaimed.
+
 **`/exit` from the assistant**: `agent_send` with only `/exit` or `/quit` stops a running Agent as `session.stop` does (its tab stays, holding the shell) instead of typing it in; to an Agent that is not running it does nothing, so a stopped Agent is not resumed in a new tab only to quit there.
 
 **Terminals stay** (`node/personatab.go`): every tab Persona opens for an Agent carries the herdr pane token `persona_tab` (the session id when known). When its Agent exits, on its own (`/exit` typed by hand, an API error it gives up on, a launcher that quits) or stopped as above, the tab keeps its shell. Nothing closes it automatically: the ten-minute sweep of tabs left with a bare shell (#851) is gone (#4754). The user closes a terminal like any tab (on the computer, or a space's or tab's menu in the web's terminal list); the user's **Close** and **Archive and close** on a session still close its tab, and so does a finished review's reviewer, an internal helper (`assistant/supervise_autoreview.go`). Guards: `assistant/terminal_guard_test.go` pins the functions that ask a node to close, `node/terminal_guard_test.go` the functions that close a pane.
@@ -1340,7 +1372,7 @@ continue to answer the question waiting at submission.
 
 ### Decisions raised outside a supervisor
 
-(#8235, `assistant/outside_decisions.go`.) An authorized extension, or a script on a connected computer through `personad decision`, can raise a rich owner decision without holding an Agent session or a model turn open. It supplies the same question, why it is the owner's call, 2–4 options and outcomes, recommendation and cost of waiting, plus the background and whether the action is reversible. The manager derives the displayed source from the authenticated extension or computer, never from text the caller supplies. That source and the background appear in the existing decision background, so web, iOS and Android need no new field.
+(#8235, `assistant/outside_decisions.go`.) An authorized extension, or a script on a connected computer through `personad decision`, can raise a rich owner decision without holding an Agent session or a model turn open. It supplies the same question, why it is the owner's call, 2–4 options and outcomes, recommendation and cost of waiting, plus the background and whether the action is reversible. The manager derives the displayed source from the authenticated extension or computer, never from text the caller supplies. That source and the background appear in the existing decision background, so older clients need no new field; the to-do's ask also sends them apart (#23241): the source as `outside` (`kind`, `name`) in place of a `from`, the caller's background as `stands`.
 
 - **Its own backing row**: every outside decision has a durable `odc_…` caller id and a separate `todo_od_…` row carrying the ordinary Needs-you ask. An optional `todo_id` associates the backing row with an existing open to-do through `part_of`; it never replaces an ask already on that to-do. Without `todo_id` the decision stands alone and its push opens the main chat, respecting that chat's mute and health-conversation rules. The existing option buttons, one-tap recommendation, three fixed answers, text answers and decision push all answer this backing ask. The backing row is deliberately not quiet: standalone or attached, it is in the same Needs-you list, count and badges as a supervisor's decision. Its `part_of` association never rolls the ask onto the parent, so the backing row stays the request's one answer home and a quiet parent cannot hide its count. Its `NoCard` flag only stops the Lark retry from adding another card; it does not hide the ask or its explicit decision push. When the owner directly completes (`PATCH` with `done: true`) or deletes (`DELETE`) a pending backing row from the app, the manager atomically withdraws the pending decision first (`state: "withdrawn"`, no answer recorded, push/card cleared, and any bot handoff declined) before completing or deleting the row, preserving the caller's durable history so polling is never stranded. Non-owner callers (extensions with `todos.write` and assistant tools) are still refused (`outside_decision_pending`) while the decision is pending.
 - **Polling, not a second answer channel**: the caller polls its decision and gets `pending`, `answered` or `withdrawn`, the answer and its `answered_by` (`owner` or `default`). Only the authenticated caller that raised it can read or withdraw it; another caller gets the same 404 as an unknown id. A caller-stable optional `ref` makes a lost raise response safe to retry: the identical normalized request returns the original id without another card or push, while the same ref with different content is 409 `decision_ref_conflict`.
@@ -1900,6 +1932,18 @@ A row's right-click menu ends with **Select**, which starts selecting with that 
 a row picks it and opens the bar's actions there for all that is picked (the owner, 2026-12-03; `views/todo-row-menu.ts`,
 `features/todos/list/TodoBulkBar.tsx`).
 
+**Selecting several (iPhone and iPad, #23288)**, as the web's touch does it: a row's long-press menu starts with **Select**,
+which starts selecting with that row picked, and the list's menu (Filter and Sort) starts with **Select**, with none picked.
+While selecting, a tap picks or unpicks a row (its pick mark takes the tick's place, as the Inbox's rows do, #2059), the top
+bar says how many are picked with Done, which ends it, and the bar in place of the tabs has **Complete**, **Change Date**
+(Today, Tomorrow, Next Week, Pick a Date…, No Due Date; a to-do due at a time keeps its time on the new day, the web's
+`duePatch`) and **Delete**. Each ends selecting and says what it did with Undo in the toast (`Theme.Motion.todoUndo`, the
+single tick's): Complete closes the open ones and leaves concerns to their report, and Undo reopens those still closed;
+Change Date's Undo moves them back; Delete asks first with the count, then the rows leave at once while their DELETEs wait on
+the device until the toast is gone and the window is over, so Undo sends nothing (nothing undeletes a to-do on the hub; an
+app ended inside the window deletes nothing). The picks, the plans and the windows are `apple/Persona/Views/Todos/TodoBulk.swift`
+(`TodoBulkTests`); `TodosSelectUITests` walks it against the mock hub (`MOCK_TODO_LIST=1`).
+
 ## Restores and Someday
 
 #10226 (`assistant/todo_marks.go`), from stage 1 of the To-dos redesign (`docs/design/proposals/todos-redesign.md`,
@@ -2019,7 +2063,12 @@ the loop, and older clients can still view and edit their to-dos and import Remi
 
 Task Workspace serves people coordinating multiple Agent tasks. It starts off. During the Tasks Kernel experiment
 (#19908), a manager loads it on restart when `tasks_kernel` is on and the standard `modules.enabled` list includes
-`task-workspace`. The manager announces `module.task-workspace` while loaded.
+`task-workspace`. The manager announces `module.task-workspace` while loaded. While loaded it also runs the triage of
+the owner's own words into its tasks, as its background job `owner-words-triage` ([owner-utterances.md](owner-utterances.md)
+"Triage"); with the module off the triage does not run and the owner's lines wait, pending. It also runs the progress
+conversation (its job `owner-words-progress`, its tools `workspace_progress*`, its setting `assistant.progress_away_hours`
+and the Progress route below; [owner-utterances.md](owner-utterances.md) "Progress"), which keeps each task's rolling
+progress on `task_workspace_tasks`.
 
 The Hub forwards these full-device routes to the selected manager. Reads use the default manager when none is selected.
 A connected manager with the module off returns 404 for every route under `/api/v1/modules/task-workspace`.
@@ -2027,8 +2076,13 @@ A connected manager with the module off returns 404 for every route under `/api/
 | Request | Response |
 | --- | --- |
 | `GET /api/v1/modules/task-workspace/board` | `200` with status, direction and project groups, task counts, and pending decisions. |
+| `GET /api/v1/modules/task-workspace/history` | `200` with a page of completed or cancelled tasks, including folded descendants. |
 | `GET /api/v1/modules/task-workspace/capabilities` | `200` with `["module.task-workspace"]` while loaded. |
 | `GET /api/v1/modules/task-workspace/health` | `204` once the shared to-do inventory and Fleet data are ready, or `503` while waiting for them. |
+| `POST /api/v1/modules/task-workspace/progress` | The Progress button: `202` with `{started, tasks, waiting}` (a progress run started, or the one under way and its counts), `503` while the progress conversation is not available. |
+| `POST /api/v1/modules/task-workspace/triage/window` | Starts a one-off triage of a past window of the owner's words, `{since, until, max_new}`: `202` with the run; `409` `window_running` (with the run) or `triage_busy`; `503` while the triage is unavailable ([owner-utterances.md](owner-utterances.md) "Sorting a past window"). |
+| `GET /api/v1/modules/task-workspace/triage/window` | `200` with the latest window run, and with `?rows=1` what each line became (the owner's words, masked and cut short); `404` `no_window_run` before the first. |
+| `POST /api/v1/modules/task-workspace/triage/corrections` | Records the owner's correction of a line, `{line, verdict, task}` (`task` or `not_task`; `new_task` naming the task it opened): `200`; `404` `no_line` or `no_task`; `400` for a correction the queue refuses. |
 
 The board is fetched on demand. Rows with execution work stay on the board even if they have personal reminder
 fields. It uses the v2 status buckets and the Core terminal phases. A task with a saved completion time and no
@@ -2053,6 +2107,25 @@ including folded ones. `visible_count` counts the entries actually shown in a st
 Filters combine and the counts and folding reflect the matches. `child_summary` counts direct matching children,
 including cancelled children in `done`. `folded_count` counts the descendants hidden under an entry by folding.
 Invalid staleness or child option values return `400`.
+
+### Workspace history
+
+Read history on demand. The page includes the title, phase, effective direction and direct parent of each matching task.
+Using the same direction and repository filters, the `done` history total equals the board's completed count before
+folding. A parent title remains available when the parent falls outside the selected status, repository or page.
+
+- `status` selects `done` by default or `cancelled`.
+- `direction` matches an effective direction ID. Omit it for all directions or use `__uncategorized__` for tasks
+  without an effective direction.
+- `repository` matches any selected saved repository binding ID. Repeat the parameter or separate IDs with commas.
+- `q` matches a case-insensitive substring of the title, parent title, direction label or a bound repository label.
+  Leading and trailing whitespace is ignored.
+- `limit` is an integer from 1 to 100 and defaults to 20. Send the returned `next_cursor` as `cursor` with the same
+  filters to read the next page. Invalid status, limit or cursor values return `400`.
+
+Pages sort by `updated_at` newest first, falling back to the task's creation time when its update time is zero. IDs
+break timestamp ties in ascending order. `total_count` counts matches across all pages. `items` is an empty array
+when the current page has no rows. The last page omits `next_cursor`.
 
 ### Workspace configuration
 
@@ -2959,9 +3032,9 @@ source lookup or fetch is recorded as `source_fetch_timeout` in its receipt.
 
 ### Auditable context handoff across providers and launchers (#12980)
 
-When a coding Agent cannot continue a to-do on its current provider or launcher (for example Claude Code → Codex, a Claude profile whose config directory lacks the latest transcript, gateway 503s, expired sign-in, or exhausted quota), the Manager builds and persists a deterministic, size-capped `TodoContextHandoff` record in `todo_context_handoffs` (`server/internal/db/todo_context_handoffs.go`, `server/internal/assistant/todo_context_handoff.go`, `server/internal/assistant/todo_context_snapshot.go`, template `server/internal/prompts/agents/todo_context_handoff.md`).
+When a coding Agent cannot continue a to-do on its current provider or launcher (for example Claude Code → Codex, a Claude profile whose config directory lacks the latest transcript, gateway 503s, expired sign-in, or exhausted quota), the Manager builds and persists a deterministic, size-capped `TodoContextHandoff` record in `todo_context_handoffs` (`server/internal/db/todo_context_handoffs.go`, `server/internal/assistant/todo_context_handoff.go`, `server/internal/assistant/todo_context_snapshot.go`, `server/internal/assistant/todohandoff/snapshot.go`, template `server/internal/prompts/agents/todo_context_handoff.md`).
 
-- **Inputs and auditability (no model call)**: assembled deterministically from the to-do brief (with exact `brief_revision`), effective recorded decisions, bounded predecessor transcript (`session.items`, anchored to `source_ranges`), and a scoped Git workspace snapshot (`git.review` against `HEAD`, labeled with `diff_ref`). Unreadable or truncated sources are labeled explicitly in `missing_sources`. Regeneration creates a new handoff record with `supersedes_id` pointing to the prior artifact while preserving earlier artifacts for audit.
+- **Inputs and auditability (no model call)**: assembled deterministically from the to-do brief (with exact `brief_revision`), the initial task prompt (preserved from to-do notes or the predecessor's opening user turn under a dedicated high rune budget, with explicit truncation notices and recovery hints if capped), effective recorded decisions, bounded predecessor transcript (`session.items`, anchored to `source_ranges`), and a scoped Git workspace snapshot (`git.review` against `HEAD`, labeled with `diff_ref`). Unreadable or truncated sources are labeled explicitly in `missing_sources`. Regeneration creates a new handoff record with `supersedes_id` pointing to the prior artifact while preserving earlier artifacts for audit.
 - **Commit before stopping**: the owner command and plan continuation commit the snapshot before asking the
   predecessor to stop. They recheck the predecessor, brief and permissions before the stop. The shared task launch
   uses the saved snapshot and its identity for the first launch. A failed snapshot write leaves the predecessor running.
@@ -2969,6 +3042,11 @@ When a coding Agent cannot continue a to-do on its current provider or launcher 
 - **Idempotency and concurrency**: `(todo_id, operation_id)` is unique and combined with the per-to-do single-flight start claim so retrying the same operation or racing two requests cannot start two active workers or inject context twice.
 - **Safety refusal, approval, permission, and quiescence guards**:
   - A provider safety refusal stays a recorded blocker and never triggers a provider switch (`agent_switch`, `agents_switch`, `task_plan.continues`, or `POST /api/v1/todos/{id}/handoff`) or replays the refused action.
+    A refusal the runtime already got past is not a current blocker (#24015). That holds when Claude Code's
+    `model_refusal_fallback` names a fallback model, a real reply from that model followed the record (the transcript
+    reader sets `model_fallback.fallback_answered`), and the session has settled since: not working or starting, no
+    turn error, last words not a refusal. The record stays visible. A refusal with no fallback model, an unanswered or
+    newer refusal record, and rows from nodes that predate the field stay blockers, whoever asks.
   - Unresolved owner approvals or pending interactions stay visible and are never dismissed, granted, or replayed.
   - A provider/launcher switch never raises permissions above the predecessor's permission mode. For a read-only continuation, a `plan` predecessor stays in `plan` (including in `prompt` mode, even when the caller names an explicit `permission` that read-only normalization replaces); with no explicit `permission`, a `bypassPermissions` predecessor keeps that mode on an allow-all target (Claude/agy), while Codex keeps its read-only `plan` (or `default` in prompt mode). The main conversation or an authorized direction supervisor may choose another provider, launcher or owned machine under its existing dispatch authority after the continuation guards pass. `user_requested` records provenance, not extra permission. Implicit health detours, request prerequisites and private-boundary confirmations still hold the plan; ordinary conversations retain their existing start-authorization rules. Only a declared `money`, `outward` or `irreversible` owner step produces its corresponding typed plan notification. Other blocked plans stay visible in the conversation without a category-zero owner push (#17336).
   - If the predecessor execution cannot safely relinquish the workspace (offline machine or refused stop), the handoff defers without releasing links or starting a replacement.

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/conversationlog"
 	"github.com/nwverse/persona/server/internal/db"
@@ -53,8 +54,8 @@ func newConvSwitchTerminalFixture(t *testing.T) (*Service, *fakeHub, *memConvSwi
 	}
 	f.mu.Unlock()
 	putLaunchers(t, s,
-		storedLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "sub", Agent: "claude", BaseURL: "https://provider.example", Model: "old-model", Models: []proto.ProviderModel{{ID: "old-model"}, {ID: "new-model"}}}},
-		storedLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "fallback", Agent: "codex", BaseURL: "https://provider.example", Model: "codex-model", Models: []proto.ProviderModel{{ID: "codex-model"}}}},
+		models.StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "sub", Agent: "claude", BaseURL: "https://provider.example", Model: "old-model", Models: []proto.ProviderModel{{ID: "old-model"}, {ID: "new-model"}}}},
+		models.StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "fallback", Agent: "codex", BaseURL: "https://provider.example", Model: "codex-model", Models: []proto.ProviderModel{{ID: "codex-model"}}}},
 	)
 	f.answerNode("assistant.segment.check", func(_ string, raw json.RawMessage) (any, error) {
 		var p map[string]any
@@ -320,7 +321,7 @@ func TestLogicalSwitchNonTimeoutRejectedNoticesAreIdempotent(t *testing.T) {
 		s, _, st, c := setupPreparing(t, "op-policy-err", false)
 		setSettings(t, s, func(cfg *Settings) { cfg.Leaders = []string{"fresh-chat"} })
 		base := st.Store.(*memStore)
-		base.failKey(guestsKey, errors.New("guest registry unavailable"))
+		base.FailKey(guestsKey, errors.New("guest registry unavailable"))
 		err := s.advanceLogicalSwitch(context.Background(), st, c, nil)
 		if err == nil || !strings.Contains(err.Error(), "guest registry unavailable") {
 			t.Fatalf("expected supervisionInstructions policy error, got %v", err)

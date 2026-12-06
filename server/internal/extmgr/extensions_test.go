@@ -113,6 +113,10 @@ func TestMain(m *testing.M) {
 		serveSchedulesForTest()
 		return
 	}
+	if os.Getenv("PERSONA_TEST_PLUGIN") == "schedule" { // schedules_run_test.go: the run-dispatch fixture with per-job outcomes
+		serveScheduleRunForTest()
+		return
+	}
 	if os.Getenv("PERSONA_TEST_PLUGIN") == "inbox_scopes" {
 		serveInboxScopesForTest()
 		return
@@ -195,6 +199,10 @@ func TestMain(m *testing.M) {
 	}
 	if os.Getenv("PERSONA_TEST_PLUGIN") == "mcptools" { // assistant_tools_test.go: the mcp_tools read-tool fixture
 		serveMCPToolsExtensionForTest()
+		return
+	}
+	if os.Getenv("PERSONA_TEST_PLUGIN") == "imessageai" { // imessage_provider_ai_test.go: records connector calls while held
+		serveIMessageAIPluginForTest()
 		return
 	}
 	// The official market (#2351) is added only by the tests about it: the others' markets are their own.

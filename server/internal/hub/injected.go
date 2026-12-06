@@ -31,7 +31,7 @@ func (h *Hub) withInjected(items []proto.Item) []proto.Item {
 		if in == nil || logicalRelay && !logicalSupervision && !prompts.IsApprovalResult(in) {
 			continue
 		}
-		if prompts.IsRoutedCardReview(in) {
+		if prompts.IsRoutedCardInjected(in) {
 			// Routed-card review classification cannot be self-attested from historical
 			// text alone: require a non-self-attesting server/runtime delivery credential.
 			relayID := prompts.RelayMessageID(it.Text)
@@ -113,8 +113,8 @@ func injectedLine(l i18n.Lang, in *proto.Injected) string {
 	case proto.InjectedSystem:
 		switch in.State {
 		case "supervise":
-			if in.Title != "" {
-				return i18n.T(l, "injected.supervise_card", args)
+			if prompts.IsRoutedCardInjected(in) {
+				return i18n.T(l, "injected.internal_card_review")
 			}
 		case "answer_again":
 			return i18n.T(l, "injected.answer_again")

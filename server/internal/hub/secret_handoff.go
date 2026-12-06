@@ -104,12 +104,13 @@ const (
 type handoffApproverKey struct{}
 
 // personSent: ctx's credential is a person's own app, a full device's (never the hub's own token, which names no
-// device, an extension's, a computer link's or an answer-only device's). What it sends is what an Always rule may take
-// as the user's own words: a message (SendParams.Human) and a conversation's first one (HTTPRequest.Human, on POST
-// /api/v1/assistant/conversations only). The same test for both; the card's feature is not part of it.
+// device, a pairing code not yet traded, an extension's, a computer link's or an answer-only device's). What it sends
+// is what an Always rule may take as the user's own words: a message (SendParams.Human) and a conversation's first one
+// (HTTPRequest.Human, on POST /api/v1/assistant/conversations only). The same test for both; the card's feature is not
+// part of it.
 func personSent(ctx context.Context) bool {
 	p := principalOf(ctx)
-	return p.Role == roleFull && p.ID != ""
+	return p.Role == roleFull && p.ID != "" && p.PairHash == "" && p.Extension == ""
 }
 
 // originDeviceID returns the hub-authenticated paired user device ID for ctx, or "" when the caller is not a
@@ -154,17 +155,35 @@ func (h *Hub) handoffApprover(r *http.Request, features ...string) (assistantwir
 	switch {
 	case p.Role == roleAnswer:
 		return assistantwire.HandoffApprover{}, handoffAnswerOnly
-	case p.Role == roleExtension:
+	case p.Role == roleExtension || p.Extension != "":
 		return assistantwire.HandoffApprover{}, handoffExtension
-	case p.Role != roleFull:
+	case p.Role != roleFull || p.PairHash != "":
 		return assistantwire.HandoffApprover{}, handoffRole
 	case p.ID == "":
 		return assistantwire.HandoffApprover{}, handoffHubToken
+	case !p.registeredDevice:
+		return assistantwire.HandoffApprover{}, handoffRole
 	}
+	var a assistantwire.HandoffApprover
+	matched := false
 	for _, feature := range features {
-		if requestDeclares(r, feature) {
-			return assistantwire.HandoffApprover{DeviceID: p.ID, DeviceName: p.Name}, ""
+		if !requestDeclares(r, feature) {
+			continue
 		}
+		switch feature {
+		case featureSecretHandoff:
+			a.SecretHandoff = true
+			matched = true
+		case featureSecretRunEnv:
+			a.SecretRunEnv = true
+			matched = true
+		}
+	}
+	if matched {
+		a.DeviceID = p.ID
+		a.DeviceName = p.Name
+		a.Scoped = true
+		return a, ""
 	}
 	return assistantwire.HandoffApprover{}, handoffClient
 }
@@ -221,14 +240,20 @@ func (h *Hub) refuseHandoff(w http.ResponseWriter, r *http.Request, ix proto.Int
 	p := principalOf(r.Context())
 	actor := "hub token"
 	switch {
-	case p.Role == roleExtension && p.Extension != "":
+	case p.Extension != "":
 		actor = "extension:" + p.Extension
-	case p.ID != "":
+	case p.Role == roleExtension:
+		actor = "extension"
+	case p.PairHash != "":
+		actor = "pairing_code"
+	case p.registeredDevice && p.ID != "":
 		actor = "device:" + p.ID
+	case p.ID != "":
+		actor = "non_device"
 	}
 	detail := map[string]any{"interaction_id": rowText(ix.ID, 128), "machine_id": rowText(ix.MachineID, 128),
 		"session_id": rowText(ix.SessionID, 128), "role": p.Role, "reason": why}
-	if p.Name != "" && p.Role != roleExtension {
+	if p.Name != "" && p.registeredDevice && p.Role != roleExtension && p.Extension == "" && p.PairHash == "" {
 		detail["device_name"] = rowText(p.Name, 128)
 	}
 	defer writeErrCode(w, http.StatusForbidden, proto.CodeSecretHandoffElsewhere,

@@ -194,7 +194,7 @@ After reconnecting, the hub first confirms the node can read sessions normally, 
 A node with `PERSONA_NODE_RUNNER_HOST=1` updates without waiting for its headless Claude conversations to go idle: they run in runner processes outside the node's process tree, the node's control plane switches by the in-place exec above, and the new image takes the runners over ("Runner adoption" below). Without the switch nothing of this applies and deploys follow the drain described above.
 
 - Every node reports its process instance in `node.info` (`instance: {id, pid, started_at}`, capability `node_instance_v1`; [protocol.md](../protocol/protocol.md) "Node handshake"), and the machine shows it as `node_instance`. A new `id` after a deploy is evidence that the node process really restarted, even though an exec keeps the pid.
-- `node_runner_v1` (headless conversations hosted by runners) and `node_hot_update_v1` (switching without waiting for them) are defined in `server/internal/nodeproto` and never in its static `Announced` list. A resident node adds `node_runner_v1` while the switch is on, and `node_hot_update_v1` too where it can take updates and execs in place (Linux, macOS); Windows, whose supervisor starts a new process, does not announce it until runner survival there is verified natively.
+- `node_runner_v1` (headless conversations hosted by runners) and `node_hot_update_v1` (switching without waiting for them) are defined in `server/internal/nodeproto` and never in its static `Announced` list. A resident node adds `node_runner_v1` while the switch is on, and `node_hot_update_v1` with `session_host_v1` too where it can take updates and hands its sessions over at the update's exit: in place at the exec (Linux, macOS) or through the supervisor's restart of the new program (Windows). On Windows the gate fails closed while the supervisor's Job Object forbids breakaway (`osproc.CheckRunnerBreakaway`), since runners would end with the node; the node then announces neither and keeps the legacy deployment. A node announcing `session_host_v1` reports `node.info.handover` after every hot update, an empty generation included.
 ## Socket handover
 
 Hooks, `personad mcp` and runtimes reach the node on `node.sock` and `runtime.sock`, not on the attach socket. A resident node keeps each of them as one listening socket for its whole life (`server/internal/node/sockkeep.go`): standby, a connection's Node and the runtime host serve views of it in turn, so a connection that arrives between two owners waits in the socket's backlog instead of being refused, and the socket file at the path never changes.
@@ -366,6 +366,16 @@ Audience: maintainers of the node's handover (`server/internal/node/runner_hando
   `startExternalHosted` runs under runtime `external:<adapter id>`; its adapter state (`persona.external-adapter/v1`) is
   the adapter protocol version, adapter and target ids and the target's revision around the conversation's handover
   record, and an image that speaks another protocol, or a record bound to another launcher, releases it instead.
+- **A companion's role is a host fact.** The stdio host lists a runner whose recorded runtime is a companion's
+  (`companionRuntime`) as a companion entry, so the snapshot a hot exit writes and the list a take over verifies it
+  against name it the same way; verification compares sessions and companions as distinct identities and never
+  relaxes that.
+- **A companion after a crash.** Each companion the node supervises also has a record,
+  `<DataDir>/run/runner-handover/companions/<conv>.json` (written when it is supervised, refreshed with the
+  conversations' records, removed when it is released or ends in this process): its runner's exact pid and start time,
+  the applied cursor and its adapter state. A node killed outright (`SIGKILL`, a crash) leaves the companion running in
+  its runner, which reconnects to `runtime.sock` on its own; the restarted image makes a companion entry of the record
+  (`importLegacyRunnerRecords`) instead of reclaiming that runner, and takes it over under the same instance.
 - **Input sequence.** The node numbers each input of a runner-hosted conversation one above the last the runner wrote
   (`runnerInputs`), and a node that takes a session over starts from the higher of the generation's and the runner's
   own (`in_seq`), so an input replayed after a handover or a rollback never reaches the CLI twice.

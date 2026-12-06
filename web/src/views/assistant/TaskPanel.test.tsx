@@ -146,6 +146,18 @@ it("renders notes, acceptance criteria, links, a deadline and quick actions with
   expect(vi.mocked(fetch).mock.calls.some(([url, init]) => String(url).endsWith(`/todos/${todo.id}`) && init?.method === "PATCH")).toBe(true);
 });
 
+it("scopes duplicate task ids and detail reads to the panel's manager", async () => {
+  const other = { ...task([]), manager: "mgr-a", title: "Assistant A task" };
+  const owned = { ...task([]), manager: "mgr-b", title: "Assistant B task" };
+  servedListRow = other;
+  await open({ kind: "task", todo: owned.id, manager: "mgr-b" }, owned, []);
+  expect(host.querySelector("aside header")?.textContent).toContain("Assistant B task");
+  expect(host.querySelector("aside header")?.textContent).not.toContain("Assistant A task");
+  expect(vi.mocked(fetch).mock.calls.some(([url, init]) =>
+    String(url).endsWith(`/todos/${owned.id}`) && new Headers(init?.headers).get("X-Persona-Manager") === "mgr-b"
+  )).toBe(true);
+});
+
 it("opens and closes to-do details without replacing the Agent transcript", async () => {
   const todo = { ...task(), notes: "Release checklist for the worker" };
   await open({ kind: "task", todo: todo.id }, todo);
@@ -175,7 +187,9 @@ it("answers a rolled-up step's decision from its task panel", async () => {
   };
   await open({ kind: "task", todo: step.id }, step);
   await expect.poll(() => host.querySelector("aside [data-decision-question]")?.textContent).toBe(step.ask?.question);
-  const laterButton = [...host.querySelectorAll<HTMLButtonElement>("aside button")].find((button) => button.textContent === t("assistant-task-actions.later"));
+  // Later is in the decision's ⋯ (#23314)
+  act(() => host.querySelector<HTMLButtonElement>(`aside button[aria-label="${t("assistant-decisionrow.more")}"]`)!.click());
+  const laterButton = [...document.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].find((button) => button.textContent?.startsWith(t("assistant-task-actions.later")));
   expect(laterButton).toBeDefined();
   await act(async () => laterButton!.click());
   expect(host.querySelector("aside [data-decision-question]")).toBeNull();
