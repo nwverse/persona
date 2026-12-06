@@ -162,7 +162,8 @@ export default function wave30FlagshipE2ETests(): void {
         'coreProjectViewedImages',
         'coreProjectRecents',
         'coreProjectTaskIndex',
-        'coreProjectTurns'
+        'coreProjectTurns',
+        'coreProjectMarkdown'
       ];
       for (let i = 0; i < expectedHooks.length; i++) {
         expect(names.includes(expectedHooks[i])).assertTrue();
@@ -171,6 +172,7 @@ export default function wave30FlagshipE2ETests(): void {
       expect(hasCoreProjection('coreProjectStreamChunks')).assertTrue();
       expect(hasCoreProjection('coreProjectRecents')).assertTrue();
       expect(hasCoreProjection('coreProjectTurns')).assertTrue();
+      expect(hasCoreProjection('coreProjectMarkdown')).assertTrue();
 
       const okRecents = unwrapCoreRecentsPayload('{"Ok":{"after":["s:m1/a"]}}');
       expect(okRecents !== undefined).assertTrue();
