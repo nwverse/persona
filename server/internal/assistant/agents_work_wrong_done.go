@@ -3,6 +3,7 @@ package assistant
 import (
 	"slices"
 
+	"github.com/nwverse/persona/server/internal/assistant/availability"
 	"github.com/nwverse/persona/server/internal/db"
 )
 
@@ -21,9 +22,9 @@ const (
 )
 
 // wrongDoneWithin: a reopen this soon after the judge closed a to-do says the close was wrong. The supervision read
-// settles an acceptance by the same day, and owns the constant (supervisionReopenWithin,
-// availability_supervision.go).
-const wrongDoneWithin = supervisionReopenWithin
+// settles an acceptance by the same day, and owns the constant (availability.SupervisionReopenWithin,
+// availability/availability_supervision.go).
+const wrongDoneWithin = availability.SupervisionReopenWithin
 
 // wrongDoneStats is the work stats' wrong_done: how many to-dos the judge closed were reopened within wrongDoneWithin,
 // and how many supervised tasks the judge found done task_review sent back.

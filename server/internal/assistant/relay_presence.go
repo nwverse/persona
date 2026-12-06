@@ -105,8 +105,8 @@ func anyDecision(list []superviseSignal) bool {
 	return slices.ContainsFunc(list, func(g superviseSignal) bool { return g.waitsOnDecision() })
 }
 
-// relayKind is what a queued message counts as in the availability metrics (availability.go): its message source,
-// else a notice.
+// relayKind is what a queued message counts as in the availability metrics (availability/availability.go): its message
+// source, else a notice.
 func relayKind(msg relayMsg) string {
 	if src := msg.source(); src != nil {
 		return src.Kind

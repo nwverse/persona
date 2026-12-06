@@ -1,4 +1,4 @@
-package assistant
+package availability
 
 import (
 	"cmp"
@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -27,22 +28,22 @@ import (
 // (north_star.go): that one reads a single day from the database alone, this one a window of days plus the queues and
 // the acceptance book as the running manager has them. Its top-level fields do not collide with the north star's.
 const (
-	// replyWaitEvent: the owner's message to an assistant conversation got its first reply text. Detail: state (what the
+	// ReplyWaitEvent: the owner's message to an assistant conversation got its first reply text. Detail: state (what the
 	// conversation was doing when the message came, the wait* constants), wait (seconds), main, open_tasks (the open
-	// tasks when the message came; absent when not known); unanswered when no text came within replyWaitMax (wait is
+	// tasks when the message came; absent when not known); unanswered when no text came within ReplyWaitMax (wait is
 	// then that bound); by "turn_end" when a turn's end stood in for a text the session list never showed changing.
-	replyWaitEvent = "reply_wait"
-	// roundEvent: an assistant conversation's round ended. Detail: source (who started it, the round* constants and
+	ReplyWaitEvent = "reply_wait"
+	// RoundEvent: an assistant conversation's round ended. Detail: source (who started it, the round* constants and
 	// the message sources), seconds, main; stopped when it ended without a turn's end (interrupted, its process gone);
 	// model, effort and output_tokens (the conversation's output so far in all) as its node listed them at the end,
-	// each absent when not known (roundRan, availability_supervision.go).
-	roundEvent = "round"
-	// queueWaitEvent: a queued system message was delivered. Detail: kind (as roundEvent's source), wait (seconds since
+	// each absent when not known (RoundRan, availability_supervision.go).
+	RoundEvent = "round"
+	// QueueWaitEvent: a queued system message was delivered. Detail: kind (as RoundEvent's source), wait (seconds since
 	// it was first queued), depth (the queue's length with it when it was added), main.
-	queueWaitEvent = "queue_wait"
+	QueueWaitEvent = "queue_wait"
 	// askOutcomeEvent: an agent's or the assistant's card ended. Detail: interaction (its id; not "id", which the
 	// delegate's marks of a card are read back by), kind (the card's, "ask_user" for the
-	// assistant's own question), by (askByOwner, askByAssistant or askByRemembered), status, after (seconds); expired
+	// assistant's own question), by (AskByOwner, askByAssistant or AskByRemembered), status, after (seconds); expired
 	// when the card ended because nobody answered it in time.
 	askOutcomeEvent = "ask_outcome"
 )
@@ -51,39 +52,39 @@ const (
 // SourceConversation) and roundNotice (owner_preempt.go; here also a late ask_user answer and a spawned
 // conversation's report).
 const (
-	roundOwner = "owner"
-	// roundOther: the manager neither sent nor saw the input: a new conversation's first message, a background task
+	RoundOwner = "owner"
+	// RoundOther: the manager neither sent nor saw the input: a new conversation's first message, a background task
 	// reporting back, a round under way when the manager started.
-	roundOther = "other"
+	RoundOther = "other"
 )
 
 // What the conversation was doing when the owner's message came.
 const (
-	waitIdle       = "idle"
-	waitOwnerRound = "owner_round"
-	waitBackground = "background_round"
+	WaitIdle       = "idle"
+	WaitOwnerRound = "owner_round"
+	WaitBackground = "background_round"
 	// waitUnknownRound: working on a round the manager did not see start (it restarted meanwhile).
 	waitUnknownRound = "unknown_round"
 )
 
 // Who ended a card, as recorded; the read says which of the assistant's it was (the askWho* constants).
 const (
-	askByOwner      = "owner"
+	AskByOwner      = "owner"
 	askByAssistant  = "assistant"
-	askByRemembered = "remembered" // an "Always allow in this session" kept earlier
+	AskByRemembered = "remembered" // an "Always allow in this session" kept earlier
 )
 
 // Variables for the tests.
 var (
-	// availInputFor: a noted input starts the conversation's next round when that starts within this long (resuming a
+	// AvailInputFor: a noted input starts the conversation's next round when that starts within this long (resuming a
 	// stopped conversation takes a while). An owner message to an idle conversation that started no turn in this
 	// long was not delivered (a refused send) and is no wait.
-	availInputFor = 5 * time.Minute
-	// availQueuedGrace: an input noted during a round that did not take it starts the next round within this long of
+	AvailInputFor = 5 * time.Minute
+	// AvailQueuedGrace: an input noted during a round that did not take it starts the next round within this long of
 	// the round's end; later, it was taken into the round it came in.
-	availQueuedGrace = 15 * time.Second
-	// replyWaitMax: an owner message with no reply text this long after it is recorded unanswered.
-	replyWaitMax = 30 * time.Minute
+	AvailQueuedGrace = 15 * time.Second
+	// ReplyWaitMax: an owner message with no reply text this long after it is recorded unanswered.
+	ReplyWaitMax = 30 * time.Minute
 )
 
 const (
@@ -117,9 +118,9 @@ type availWait struct {
 	fresh bool
 }
 
-// availWaitBook is what the metrics need between two events, in memory: a restart loses the waits under way. The
-// rounds are the root's book beside it (availability_wire.go).
-type availWaitBook struct {
+// waitBook is what the metrics need between two events, in memory: a restart loses the waits under way. The rounds
+// are the root's book beside it (the root's availability_wire.go).
+type waitBook struct {
 	mu     sync.Mutex
 	known  map[[2]string]bool       // the conversations an input was noted for: assistant conversations
 	inputs map[[2]string]availInput // the input a conversation's next round starts with
@@ -132,7 +133,7 @@ type availWaitBook struct {
 	waiting atomic.Int32
 }
 
-func (b *availWaitBook) init() {
+func (b *waitBook) init() {
 	if b.known == nil {
 		b.known, b.inputs = map[[2]string]bool{}, map[[2]string]availInput{}
 		b.waits = map[[2]string]availWait{}
@@ -141,55 +142,55 @@ func (b *availWaitBook) init() {
 }
 
 // dropWait forgets k's wait; with b.mu held.
-func (b *availWaitBook) dropWait(k [2]string) {
+func (b *waitBook) dropWait(k [2]string) {
 	delete(b.waits, k)
 	b.waiting.Store(int32(len(b.waits)))
 }
 
-// availInput notes that an input from source goes to machine's assistant conversation now.
-func (s *Service) availInput(machine, session, source string, now time.Time) {
+// AvailInput notes that an input from source goes to machine's assistant conversation now.
+func (c *Component) AvailInput(machine, session, source string, now time.Time) {
 	if machine == "" || session == "" || source == "" || source == proto.SourceMeeting {
 		return // a meeting's batch is a side exchange, not a round (meeting_turns.go)
 	}
-	b := &s.availWaits
+	b := &c.book
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.init()
 	k := [2]string{machine, session}
 	b.known[k] = true
-	b.inputs[k] = availInput{source: source, until: now.Add(availInputFor)}
+	b.inputs[k] = availInput{source: source, until: now.Add(AvailInputFor)}
 }
 
-// availStartedBy: the manager itself started machine's assistant conversation session for source (the background
-// supervisor, supervise_background.go). Its first round is that source's, not roundOther as a new conversation's
+// AvailStartedBy: the manager itself started machine's assistant conversation session for source (the background
+// supervisor, supervise_background.go). Its first round is that source's, not RoundOther as a new conversation's
 // is: the id is known only once the start answered, by when the round may already have been seen starting.
-func (s *Service) availStartedBy(machine, session, source string, now time.Time) {
+func (c *Component) AvailStartedBy(machine, session, source string, now time.Time) {
 	if machine == "" || session == "" || source == "" {
 		return
 	}
-	b := &s.availWaits
+	b := &c.book
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.init()
 	k := [2]string{machine, session}
 	b.known[k] = true
-	if s.availRoundRenamed(machine, session, roundOther, source) {
+	if c.host.RenameRound(machine, session, RoundOther, source) {
 		return
 	}
-	b.inputs[k] = availInput{source: source, until: now.Add(availInputFor)}
+	b.inputs[k] = availInput{source: source, until: now.Add(AvailInputFor)}
 }
 
-// availOwnerSpoke: the owner's message for machine's assistant conversation was accepted. The earliest one without a
+// AvailOwnerSpoke: the owner's message for machine's assistant conversation was accepted. The earliest one without a
 // reply is what the reply wait is measured from.
-func (s *Service) availOwnerSpoke(r SessionRef, now time.Time) {
+func (s *Component) AvailOwnerSpoke(r assistantwire.SessionRef, now time.Time) {
 	if r.MachineID == "" || r.SessionID == "" {
 		return
 	}
 	k := [2]string{r.MachineID, r.SessionID}
-	c, listed := s.nodeSession(r.MachineID, r.SessionID)
+	c, listed := s.host.NodeSession(r.MachineID, r.SessionID)
 	working := listed && c.Status == proto.StatusWorking
-	tasks := s.availOpenTasks()
-	b := &s.availWaits
+	tasks := s.host.OpenTasks()
+	b := &s.book
 	b.mu.Lock()
 	b.init()
 	if at, ok := b.replayed[k]; ok {
@@ -205,14 +206,14 @@ func (s *Service) availOwnerSpoke(r SessionRef, now time.Time) {
 	} else {
 		// A round still in the book of a conversation its node lists as stopped never ended (interrupted, its
 		// process gone): the conversation is idle.
-		source, _, onRound := s.availRoundOpen(r.MachineID, r.SessionID)
+		source, _, onRound := s.host.OpenRound(r.MachineID, r.SessionID)
 		onRound = onRound && (!listed || working)
-		state := waitIdle
+		state := WaitIdle
 		switch {
-		case onRound && source == roundOwner:
-			state = waitOwnerRound
+		case onRound && source == RoundOwner:
+			state = WaitOwnerRound
 		case onRound:
-			state = waitBackground
+			state = WaitBackground
 		case working:
 			state = waitUnknownRound
 		}
@@ -220,18 +221,18 @@ func (s *Service) availOwnerSpoke(r SessionRef, now time.Time) {
 		b.waiting.Store(int32(len(b.waits)))
 	}
 	b.mu.Unlock()
-	s.availInput(r.MachineID, r.SessionID, roundOwner, now)
+	s.AvailInput(r.MachineID, r.SessionID, RoundOwner, now)
 }
 
-// availOwnerSent: the owner's message id (its client_msg_id) for machine's conversation is about to be sent
+// AvailOwnerSent: the owner's message id (its client_msg_id) for machine's conversation is about to be sent
 // (assistant.send_params). The hub says session.user_spoke before it knows a message for a replay of one it already
 // delivered, so a second sight of an id takes back the wait that replay opened, or keeps it from opening.
-func (s *Service) availOwnerSent(machine, session, id string, now time.Time) {
+func (c *Component) AvailOwnerSent(machine, session, id string, now time.Time) {
 	if machine == "" || session == "" || id == "" {
 		return
 	}
 	k := [2]string{machine, session}
-	b := &s.availWaits
+	b := &c.book
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.init()
@@ -256,90 +257,90 @@ func (s *Service) availOwnerSent(machine, session, id string, now time.Time) {
 	}
 }
 
-// availOwnerFailed: the owner's latest message for machine's conversation was not sent (the hub's
+// AvailOwnerFailed: the owner's latest message for machine's conversation was not sent (the hub's
 // session.assistant_sent, or the manager refused it): the wait and the round's input it opened are taken back. A
 // wait an earlier message opened stays.
-func (s *Service) availOwnerFailed(machine, session string) {
+func (c *Component) AvailOwnerFailed(machine, session string) {
 	k := [2]string{machine, session}
-	b := &s.availWaits
+	b := &c.book
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.takeBack(k)
 }
 
 // takeBack undoes the owner's latest message to k when it opened the wait; with b.mu held.
-func (b *availWaitBook) takeBack(k [2]string) {
+func (b *waitBook) takeBack(k [2]string) {
 	if w, ok := b.waits[k]; !ok || !w.fresh {
 		return
 	}
 	b.dropWait(k)
-	if in, ok := b.inputs[k]; ok && in.source == roundOwner {
+	if in, ok := b.inputs[k]; ok && in.source == RoundOwner {
 		delete(b.inputs, k)
 	}
 }
 
 // availConversation: k (machine, session) is one of the assistant's conversations, as far as is known without
 // asking its node.
-func (s *Service) availConversation(k [2]string) bool {
-	b := &s.availWaits
+func (c *Component) availConversation(k [2]string) bool {
+	b := &c.book
 	b.mu.Lock()
 	known := b.known[k]
 	b.mu.Unlock()
 	if known {
 		return true
 	}
-	return s.assistantCwdConversation(k[0], k[1])
+	return c.host.AssistantConversation(k[0], k[1])
 }
 
-// availTurnStarted: machine's session is seen working; newTurn: it was seen stopped before. An assistant
+// AvailTurnStarted: machine's session is seen working; newTurn: it was seen stopped before. An assistant
 // conversation's round starts with the input noted for it.
-func (s *Service) availTurnStarted(machine, session string, newTurn bool, now time.Time) {
+func (c *Component) AvailTurnStarted(machine, session string, newTurn bool, now time.Time) {
 	k := [2]string{machine, session}
-	if !s.availConversation(k) {
+	if !c.availConversation(k) {
 		return
 	}
-	b := &s.availWaits
+	b := &c.book
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.init()
 	in, noted := b.inputs[k]
 	noted = noted && now.Before(in.until)
-	if _, _, open := s.availRoundOpen(machine, session); open && !newTurn && !noted {
+	if _, _, open := c.host.OpenRound(machine, session); open && !newTurn && !noted {
 		// The same round seen again (a reconnect). With an input waiting to start a round it is a new one: the round
 		// in the book stopped unseen (its node went away with it), and is dropped rather than carried on.
 		return
 	}
-	source := roundOther
+	source := RoundOther
 	if noted {
 		source = in.source
 	}
 	delete(b.inputs, k)
-	s.availRoundStarts(machine, session, source, now)
+	c.host.StartRound(machine, session, source, now)
 }
 
 // closeRound ends k's round at now (availRoundEnds): who started it and when, false when none was under way. With
 // b.mu held. An input noted while it ran starts the next round when that follows at once, however long ago it was
 // noted.
-func (s *Service) closeRound(b *availWaitBook, k [2]string, now time.Time) (source string, started time.Time, ok bool) {
-	source, started, ok = s.availRoundEnds(k[0], k[1])
+func (c *Component) closeRound(b *waitBook, k [2]string, now time.Time) (source string, started time.Time, ok bool) {
+	source, started, ok = c.host.CloseRound(k[0], k[1])
 	if !ok {
 		return source, started, false
 	}
 	if in, open := b.inputs[k]; open {
-		in.until = now.Add(availQueuedGrace)
+		in.until = now.Add(AvailQueuedGrace)
 		b.inputs[k] = in
 	}
 	return source, started, true
 }
 
-// availTurnEnded: machine's session finished a turn: its round is recorded, and an owner message the round started
+// AvailTurnEnded: machine's session finished a turn: its round is recorded, and an owner message the round started
 // after is answered by now, whether or not the list showed its text.
-func (s *Service) availTurnEnded(ctx context.Context, machine, session string, now time.Time) {
+func (c *Component) AvailTurnEnded(ctx context.Context, machine, session string, now time.Time) {
 	k := [2]string{machine, session}
-	b := &s.availWaits
+	b := &c.book
 	b.mu.Lock()
 	b.init()
-	source, started, ok := s.closeRound(b, k, now)
+	source, started, ok := c.closeRound(b, k, now)
 	if !ok {
 		b.mu.Unlock()
 		return
@@ -350,36 +351,36 @@ func (s *Service) availTurnEnded(ctx context.Context, machine, session string, n
 	case answered:
 		b.dropWait(k)
 	case waits && !wait.began: // began: this end is of the round before the one the message started, come late
-		wait.ended = now // came during this round: answered by it, unless a turn starts at once (availSeen)
+		wait.ended = now // came during this round: answered by it, unless a turn starts at once (AvailSeen)
 		b.waits[k] = wait
 	}
 	b.mu.Unlock()
-	main := s.isMain(ctx, session)
-	s.workEvent(machine, session, roundEvent, s.roundRan(machine, session,
+	main := c.host.IsMain(ctx, session)
+	c.host.WorkEvent(machine, session, RoundEvent, c.RoundRan(machine, session,
 		map[string]any{"source": source, "seconds": now.Sub(started).Seconds(), "main": main}))
 	if answered {
-		s.replyWaited(machine, session, wait, now.Sub(wait.at), main, map[string]any{"by": "turn_end"})
+		c.replyWaited(machine, session, wait, now.Sub(wait.at), main, map[string]any{"by": "turn_end"})
 	}
 }
 
-// availStopped: machine's session went from working to stopped without a turn's end (interrupted, its process gone):
+// AvailStopped: machine's session went from working to stopped without a turn's end (interrupted, its process gone):
 // the round is over all the same, and its time was spent.
-func (s *Service) availStopped(machine, session string, now time.Time) {
+func (c *Component) AvailStopped(machine, session string, now time.Time) {
 	k := [2]string{machine, session}
-	b := &s.availWaits
+	b := &c.book
 	b.mu.Lock()
 	b.init()
-	source, started, ok := s.closeRound(b, k, now)
+	source, started, ok := c.closeRound(b, k, now)
 	b.mu.Unlock()
 	if !ok {
 		return
 	}
-	s.workEvent(machine, session, roundEvent, s.roundRan(machine, session, map[string]any{"source": source,
-		"seconds": now.Sub(started).Seconds(), "main": s.isMain(context.Background(), session), "stopped": true}))
+	c.host.WorkEvent(machine, session, RoundEvent, c.RoundRan(machine, session, map[string]any{"source": source,
+		"seconds": now.Sub(started).Seconds(), "main": c.host.IsMain(context.Background(), session), "stopped": true}))
 }
 
 // replyWaited records wait as over after waited.
-func (s *Service) replyWaited(machine, session string, wait availWait, waited time.Duration, main bool, more map[string]any) {
+func (c *Component) replyWaited(machine, session string, wait availWait, waited time.Duration, main bool, more map[string]any) {
 	detail := map[string]any{"state": wait.state, "wait": waited.Seconds(), "main": main}
 	if wait.tasks >= 0 {
 		detail["open_tasks"] = wait.tasks
@@ -387,7 +388,7 @@ func (s *Service) replyWaited(machine, session string, wait availWait, waited ti
 	for k, v := range more {
 		detail[k] = v
 	}
-	s.workEvent(machine, session, replyWaitEvent, detail)
+	c.host.WorkEvent(machine, session, ReplyWaitEvent, detail)
 }
 
 // What became of a wait at a look (availWait.look).
@@ -395,7 +396,7 @@ const (
 	waitOn         = iota
 	waitReplied    // the reply's text showed
 	waitTaken      // taken into the round it came in, which ended
-	waitUnanswered // no reply within replyWaitMax
+	waitUnanswered // no reply within ReplyWaitMax
 	waitDropped    // never delivered: no wait
 )
 
@@ -413,22 +414,22 @@ func (w *availWait) look(status string, began, changed bool, queued int, now tim
 	// The reply: text once nothing of the owner's is queued any more. For a message that came during a round, only
 	// after its node showed it queued or a turn started: before, the text is that round's own (a node that lists no
 	// queue cannot say when the message is taken in).
-	case changed && queued == 0 && (w.state == waitIdle || w.began || w.queued):
+	case changed && queued == 0 && (w.state == WaitIdle || w.began || w.queued):
 		return waitReplied
-	case w.state == waitIdle && !w.began && now.Sub(w.at) > availInputFor:
+	case w.state == WaitIdle && !w.began && now.Sub(w.at) > AvailInputFor:
 		return waitDropped
-	case !w.ended.IsZero() && status != proto.StatusWorking && queued == 0 && now.Sub(w.ended) > availQueuedGrace:
+	case !w.ended.IsZero() && status != proto.StatusWorking && queued == 0 && now.Sub(w.ended) > AvailQueuedGrace:
 		return waitTaken
-	case now.Sub(w.at) > replyWaitMax:
+	case now.Sub(w.at) > ReplyWaitMax:
 		return waitUnanswered
 	}
 	return waitOn
 }
 
-// availSeen looks at machine's session as its node lists it now (wasStatus and wasText: the status and last text it
+// AvailSeen looks at machine's session as its node lists it now (wasStatus and wasText: the status and last text it
 // listed before): the first change of its last text after the owner's message is the reply (availWait.look).
-func (s *Service) availSeen(machine string, sess *proto.Session, wasStatus, wasText string, now time.Time) {
-	b := &s.availWaits
+func (c *Component) AvailSeen(machine string, sess *proto.Session, wasStatus, wasText string, now time.Time) {
+	b := &c.book
 	if b.waiting.Load() == 0 {
 		return
 	}
@@ -442,7 +443,7 @@ func (s *Service) availSeen(machine string, sess *proto.Session, wasStatus, wasT
 	// A turn starting: from a known stopped turn, or, for a message to an idle conversation, from anything (it may
 	// have been resumed from offline).
 	began := sess.Status == proto.StatusWorking && wasStatus != proto.StatusWorking &&
-		(wait.state == waitIdle || wasStatus == proto.StatusDone || wasStatus == proto.StatusIdle || wasStatus == proto.StatusInterrupted)
+		(wait.state == WaitIdle || wasStatus == proto.StatusDone || wasStatus == proto.StatusIdle || wasStatus == proto.StatusInterrupted)
 	what := wait.look(sess.Status, began, sess.LastText != "" && sess.LastText != wasText, len(sess.Queued), now)
 	if what == waitOn {
 		b.waits[k] = wait
@@ -450,29 +451,29 @@ func (s *Service) availSeen(machine string, sess *proto.Session, wasStatus, wasT
 		b.dropWait(k)
 	}
 	b.mu.Unlock()
-	s.availWaitOver(machine, sess.SessionID, wait, what, now)
+	c.availWaitOver(machine, sess.SessionID, wait, what, now)
 }
 
 // availWaitOver records a wait that ended as what (not waitOn).
-func (s *Service) availWaitOver(machine, session string, wait availWait, what int, now time.Time) {
+func (c *Component) availWaitOver(machine, session string, wait availWait, what int, now time.Time) {
 	if what == waitOn || what == waitDropped {
 		return
 	}
-	main := s.isMain(context.Background(), session)
+	main := c.host.IsMain(context.Background(), session)
 	switch what {
 	case waitReplied:
-		s.replyWaited(machine, session, wait, now.Sub(wait.at), main, nil)
+		c.replyWaited(machine, session, wait, now.Sub(wait.at), main, nil)
 	case waitTaken:
-		s.replyWaited(machine, session, wait, wait.ended.Sub(wait.at), main, map[string]any{"by": "turn_end"})
+		c.replyWaited(machine, session, wait, wait.ended.Sub(wait.at), main, map[string]any{"by": "turn_end"})
 	case waitUnanswered:
-		s.replyWaited(machine, session, wait, replyWaitMax, main, map[string]any{"unanswered": true})
+		c.replyWaited(machine, session, wait, ReplyWaitMax, main, map[string]any{"unanswered": true})
 	}
 }
 
-// availSweep ends the waits no list will: those of machine's conversations its node no longer lists (list is its
-// whole list), and those of a machine that sent no list for longer than replyWaitMax.
-func (s *Service) availSweep(machine string, list []proto.Session, now time.Time) {
-	b := &s.availWaits
+// AvailSweep ends the waits no list will: those of machine's conversations its node no longer lists (list is its
+// whole list), and those of a machine that sent no list for longer than ReplyWaitMax.
+func (s *Component) AvailSweep(machine string, list []proto.Session, now time.Time) {
+	b := &s.book
 	if b.waiting.Load() == 0 {
 		return
 	}
@@ -488,7 +489,7 @@ func (s *Service) availSweep(machine string, list []proto.Session, now time.Time
 			if slices.ContainsFunc(list, func(c proto.Session) bool { return c.SessionID == k[1] }) {
 				continue
 			}
-		} else if now.Sub(wait.at) <= replyWaitMax+time.Minute {
+		} else if now.Sub(wait.at) <= ReplyWaitMax+time.Minute {
 			continue
 		}
 		// Gone or silent: as a look at a stopped conversation with nothing new.
@@ -504,26 +505,26 @@ func (s *Service) availSweep(machine string, list []proto.Session, now time.Time
 	}
 }
 
-// availQueueDelivered: a queued message of kind (relayKind) went into machine's conversation to. queuedAt is when it
+// AvailQueueDelivered: a queued message of kind (relayKind) went into machine's conversation to. queuedAt is when it
 // was first queued and depth how long the queue was with it then.
-func (s *Service) availQueueDelivered(machine, to, kind string, queuedAt time.Time, depth int, now time.Time) {
+func (c *Component) AvailQueueDelivered(machine, to, kind string, queuedAt time.Time, depth int, now time.Time) {
 	if queuedAt.IsZero() {
 		return // queued by a manager from before the metric
 	}
-	s.workEvent(machine, to, queueWaitEvent, map[string]any{"kind": kind, "wait": now.Sub(queuedAt).Seconds(),
-		"depth": depth, "main": s.isMain(context.Background(), to)})
+	c.host.WorkEvent(machine, to, QueueWaitEvent, map[string]any{"kind": kind, "wait": now.Sub(queuedAt).Seconds(),
+		"depth": depth, "main": c.host.IsMain(context.Background(), to)})
 }
 
-// availAskEnded: a card ended (InteractionResolved). One whose answer failed is still open and not counted.
-func (s *Service) availAskEnded(r InteractionResolved, now time.Time) {
+// AvailAskEnded: a card ended (InteractionResolved). One whose answer failed is still open and not counted.
+func (c *Component) AvailAskEnded(r assistantwire.InteractionResolved, now time.Time) {
 	ix := r.Interaction
 	if ix.ID == "" || ix.CreatedAt.IsZero() || r.Status == "failed" {
 		return
 	}
-	by := askByOwner
+	by := AskByOwner
 	switch {
 	case r.Resolution.Remembered:
-		by = askByRemembered
+		by = AskByRemembered
 	case r.Resolution.AnsweredBy != "":
 		by = askByAssistant
 	}
@@ -535,13 +536,13 @@ func (s *Service) availAskEnded(r InteractionResolved, now time.Time) {
 	if r.Resolution.Dismiss && r.Resolution.Reason == proto.DismissedExpired {
 		detail["expired"] = true
 	}
-	s.workEvent(ix.MachineID, ix.SessionID, askOutcomeEvent, detail)
+	c.host.WorkEvent(ix.MachineID, ix.SessionID, askOutcomeEvent, detail)
 }
 
 // ---- the read ----
 
-// availabilityStats is GET /api/v1/assistant/availability: the four metrics over the last hours.
-type availabilityStats struct {
+// AvailabilityStats is GET /api/v1/assistant/availability: the four metrics over the last hours.
+type AvailabilityStats struct {
 	Hours int `json:"hours"`
 	// ReplyWait: seconds from the owner's message to the conversation's first reply text.
 	ReplyWait replyWaits `json:"reply_wait"`
@@ -555,7 +556,7 @@ type availabilityStats struct {
 	// Supervision: per model and effort the reviewer ran on, the tasks it accepted, those reopened within a day and
 	// their rework rounds; per day and supervisor conversation, the tasks accepted next to the output
 	// tokens it generated (availability_supervision.go, #5086).
-	Supervision supervisionStats `json:"supervision"`
+	Supervision SupervisionStats `json:"supervision"`
 }
 
 type replyWaits struct {
@@ -598,7 +599,7 @@ type queueWaits struct {
 	ByKind     map[string]queueWaitStats `json:"by_kind"`
 	MainByKind map[string]queueWaitStats `json:"main_by_kind"`
 	// QueuedNow: the conversations with system messages waiting now, the longest wait first.
-	QueuedNow []queuedNow `json:"queued_now"`
+	QueuedNow []QueuedNow `json:"queued_now"`
 }
 
 type queueWaitStats struct {
@@ -609,28 +610,28 @@ type queueWaitStats struct {
 	MaxDepth int `json:"max_depth"`
 }
 
-type queuedNow struct {
+type QueuedNow struct {
 	Conversation  string  `json:"conversation"`
 	Main          bool    `json:"main"`
 	Depth         int     `json:"depth"`
 	OldestSeconds float64 `json:"oldest_seconds"`
 }
 
-// Who answered a card, as the read says it, besides askByOwner and askByRemembered.
+// Who answered a card, as the read says it, besides AskByOwner and AskByRemembered.
 const (
-	askWhoSupervisor = "supervisor"
-	askWhoDelegate   = "delegate"
-	askWhoStanding   = "standing_authorization"
-	askWhoDefault    = "default"
-	askWhoDismissed  = "dismissed" // ended without an answer: dismissed, cancelled, withdrawn
-	askWhoExpired    = "expired"   // ended because nobody answered it in time
+	AskWhoSupervisor = "supervisor"
+	AskWhoDelegate   = "delegate"
+	AskWhoStanding   = "standing_authorization"
+	AskWhoDefault    = "default"
+	AskWhoDismissed  = "dismissed" // ended without an answer: dismissed, cancelled, withdrawn
+	AskWhoExpired    = "expired"   // ended because nobody answered it in time
 )
 
-// taskAsk is one answered task card of the acceptance book (availAsks, availability_wire.go), for
-// summarizeAvailability.
-type taskAsk struct {
-	kind, who string
-	after     float64
+// TaskAsk is one answered task card of the acceptance book (availAsks, availability_wire.go), for
+// SummarizeAvailability.
+type TaskAsk struct {
+	Kind, Who string  `json:"-"`
+	After     float64 `json:"-"`
 }
 
 func waitsOf(v []float64) waitStats {
@@ -641,15 +642,15 @@ func waitsOf(v []float64) waitStats {
 	return waitStats{N: len(v), Median: v[len(v)/2], P90: v[min(len(v)-1, len(v)*9/10)]}
 }
 
-// summarizeAvailability reads the four metrics out of the events since since (events: oldest first, and from
+// SummarizeAvailability reads the four metrics out of the events since since (events: oldest first, and from
 // availMarkBefore earlier for the marks of whose answer a card's was); days are loc's. asks and queued are what is
 // not an event: the answered task cards and the queues as they are now.
-func summarizeAvailability(hours int, since time.Time, events []db.WorkEvent, loc *time.Location, asks []taskAsk, queued []queuedNow) availabilityStats {
-	out := availabilityStats{Hours: hours, ReplyWait: replyWaits{All: map[string]replyWaitStats{}, Main: map[string]replyWaitStats{}, MainDays: []replyWaitDay{}},
+func SummarizeAvailability(hours int, since time.Time, events []db.WorkEvent, loc *time.Location, asks []TaskAsk, queued []QueuedNow) AvailabilityStats {
+	out := AvailabilityStats{Hours: hours, ReplyWait: replyWaits{All: map[string]replyWaitStats{}, Main: map[string]replyWaitStats{}, MainDays: []replyWaitDay{}},
 		BackgroundShare: []roundDay{}, QueueWait: queueWaits{ByKind: map[string]queueWaitStats{}, MainByKind: map[string]queueWaitStats{}, QueuedNow: queued},
 		AskOutcome: map[string]map[string]waitStats{}}
 	if out.QueueWait.QueuedNow == nil {
-		out.QueueWait.QueuedNow = []queuedNow{}
+		out.QueueWait.QueuedNow = []QueuedNow{}
 	}
 	type waits struct {
 		v          []float64
@@ -708,9 +709,9 @@ func summarizeAvailability(hours int, since time.Time, events []db.WorkEvent, lo
 			continue
 		}
 		switch e.Kind {
-		case replyWaitEvent:
+		case ReplyWaitEvent:
 			unanswered, _ := e.Detail["unanswered"].(bool)
-			state := cmp.Or(str("state"), waitIdle)
+			state := cmp.Or(str("state"), WaitIdle)
 			add(replyAll, state, num("wait"), unanswered)
 			if main {
 				add(replyMain, state, num("wait"), unanswered)
@@ -720,19 +721,19 @@ func summarizeAvailability(hours int, since time.Time, events []db.WorkEvent, lo
 					dayTasks[day] = max(dayTasks[day], int(num("open_tasks")))
 				}
 			}
-		case roundEvent:
+		case RoundEvent:
 			k := [2]string{e.At.In(loc).Format(time.DateOnly), e.SessionID}
 			d := days[k]
 			if d == nil {
 				d = &roundDay{Day: k[0], Conversation: k[1], Seconds: map[string]float64{}, Rounds: map[string]int{}}
 				days[k] = d
 			}
-			source := cmp.Or(str("source"), roundOther)
+			source := cmp.Or(str("source"), RoundOther)
 			d.Main = d.Main || main
 			d.Seconds[source] += num("seconds")
 			d.Rounds[source]++
-		case queueWaitEvent:
-			kind := cmp.Or(str("kind"), roundNotice)
+		case QueueWaitEvent:
+			kind := cmp.Or(str("kind"), proto.SourceNotice)
 			addQueue(queue, kind, num("wait"), int(num("depth")))
 			if main {
 				addQueue(queueMain, kind, num("wait"), int(num("depth")))
@@ -771,12 +772,12 @@ func summarizeAvailability(hours int, since time.Time, events []db.WorkEvent, lo
 		// report is not) is on neither side of the share.
 		total := 0.0
 		for source, sec := range d.Seconds {
-			if source != roundOther {
+			if source != RoundOther {
 				total += sec
 			}
 		}
 		if total > 0 {
-			d.BackgroundShare = (total - d.Seconds[roundOwner]) / total
+			d.BackgroundShare = (total - d.Seconds[RoundOwner]) / total
 		}
 		out.BackgroundShare = append(out.BackgroundShare, *d)
 	}
@@ -794,21 +795,21 @@ func summarizeAvailability(hours int, since time.Time, events []db.WorkEvent, lo
 		who := o.by
 		switch {
 		case o.expired:
-			who = askWhoExpired
+			who = AskWhoExpired
 		case o.status != "resolved":
-			who = askWhoDismissed
+			who = AskWhoDismissed
 		case o.by != askByAssistant:
 		case standing[o.id]:
-			who = askWhoStanding
+			who = AskWhoStanding
 		case delegated[o.id]:
-			who = askWhoDelegate
+			who = AskWhoDelegate
 		default: // a conversation's interaction_answer
-			who = askWhoSupervisor
+			who = AskWhoSupervisor
 		}
 		afters[[2]string{o.kind, who}] = append(afters[[2]string{o.kind, who}], o.after)
 	}
 	for _, a := range asks {
-		afters[[2]string{a.kind, a.who}] = append(afters[[2]string{a.kind, a.who}], a.after)
+		afters[[2]string{a.Kind, a.Who}] = append(afters[[2]string{a.Kind, a.Who}], a.After)
 	}
 	for k, v := range afters {
 		if out.AskOutcome[k[0]] == nil {
@@ -816,14 +817,14 @@ func summarizeAvailability(hours int, since time.Time, events []db.WorkEvent, lo
 		}
 		out.AskOutcome[k[0]][k[1]] = waitsOf(v)
 	}
-	out.Supervision = summarizeSupervision(since, since.Add(time.Duration(hours)*time.Hour), events, loc)
+	out.Supervision = SummarizeSupervision(since, since.Add(time.Duration(hours)*time.Hour), events, loc)
 	return out
 }
 
-func (s *Service) availabilityRoutes() {
+func (c *Component) AvailabilityRoutes() {
 	// ?hours=168 (the default: a week; at most 30 days, as long as the events are kept).
-	s.handle("GET /api/v1/assistant/availability", func(w http.ResponseWriter, r *http.Request) {
-		if !fullRole(r) {
+	c.host.Handle("GET /api/v1/assistant/availability", func(w http.ResponseWriter, r *http.Request) {
+		if !c.host.FullRole(r) {
 			apierr.Write(w, http.StatusForbidden, errors.New("only a full device reads the availability metrics"))
 			return
 		}
@@ -833,7 +834,7 @@ func (s *Service) availabilityRoutes() {
 		}
 		now := time.Now()
 		since := now.Add(-time.Duration(hours) * time.Hour)
-		events, ok, err := s.availWorkEvents(r.Context(), since.Add(-availMarkBefore))
+		events, ok, err := c.host.WorkEvents(r.Context(), since.Add(-availMarkBefore))
 		if !ok {
 			apierr.Write(w, http.StatusServiceUnavailable, errors.New("no database"))
 			return
@@ -842,7 +843,7 @@ func (s *Service) availabilityRoutes() {
 			apierr.Write(w, http.StatusServiceUnavailable, err)
 			return
 		}
-		apierr.WriteJSON(w, summarizeAvailability(hours, since, events, s.location(r.Context()), s.availAsks(r.Context(), since),
-			s.availabilityQueued(r.Context(), now)))
+		apierr.WriteJSON(w, SummarizeAvailability(hours, since, events, c.host.Location(r.Context()), c.host.TaskAsks(r.Context(), since),
+			c.host.QueuedConversations(r.Context(), now)))
 	})
 }

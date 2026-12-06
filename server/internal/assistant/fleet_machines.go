@@ -91,8 +91,8 @@ func (s *Service) nodeSession(machine, id string) (proto.Session, bool) {
 }
 
 // assistantCwdConversation: machine's node lists session in this manager's assistant directory (isAssistant). The
-// availability metrics ask so of a conversation they have not seen an input for (availability.go); listedAssistant
-// takes the hub's own mark on a decorated row as well.
+// availability metrics ask so of a conversation they have not seen an input for (availability/availability.go);
+// listedAssistant takes the hub's own mark on a decorated row as well.
 func (s *Service) assistantCwdConversation(machine, session string) bool {
 	m, ok := s.fleetMachine(machine)
 	if !ok {
