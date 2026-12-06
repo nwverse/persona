@@ -116,6 +116,11 @@ type Options struct {
 	// ConfigFile is the manager's manager.json (internal/managerconf): its usage section (the account-pool gateways
 	// and their keys, usagegateways.go) is read and written there. "": none (tests).
 	ConfigFile string
+	// MachineAliases maps a legacy/logical machine id to the id that physically carries it. A hub migration can keep
+	// conversation rows whose machine_id is an old identity this manager's machine list no longer has; calls naming
+	// the old id resolve to the target machine instead of failing with no_device. Resolution only: session ownership
+	// and stored data are never rewritten.
+	MachineAliases map[string]string
 	// LauncherBalances reads the prepaid balances of the provider launchers the manager holds keys for (#11825,
 	// usagebalance.go). The assistant owns it, since it owns the launchers and their sealed keys. known false: the
 	// launcher list could not be read, so the last samples stay. nil: no balance source.
@@ -267,13 +272,13 @@ func (d *Devices) Run(ctx context.Context) error {
 	// The machines' connections end only after their state is handed over: ctx ending first would show them offline.
 	mctx, stopMachines := context.WithCancel(context.WithoutCancel(ctx))
 	defer stopMachines()
-	d.mu.Lock()
-	d.ctx = mctx
-	d.mu.Unlock()
 	d.closeOpenNetTunnels(ctx)
 	d.loadWarm(ctx)
 	d.loadPathUIDs(ctx)
 	d.restoreRuntimeUsage(ctx, time.Now())
+	d.mu.Lock()
+	d.ctx = mctx
+	d.mu.Unlock()
 	go d.reportLoop(mctx)
 	go d.probeServices(mctx)
 	go d.measureLoop(mctx)
@@ -307,6 +312,7 @@ func (d *Devices) Run(ctx context.Context) error {
 	select {
 	case <-d.gotCh:
 		d.startMachines(mctx)
+		d.fleetRegroup()
 	case <-ctx.Done():
 	}
 	<-ctx.Done()
@@ -362,8 +368,8 @@ func (d *Devices) Configure(cfg devicewire.Config) {
 		if cfg.AutoUpdateNodes && (!old.AutoUpdateNodes || old.HubVersion != cfg.HubVersion) {
 			go d.updateNodes(ctx)
 		}
+		d.fleetRegroup()
 	}
-	d.fleetRegroup()
 	d.netRecheckConfig()
 	// Where the hub is, what it is called, whether the computer waits to be confirmed: Persona Link shows them.
 	if was := linkSays(old); was != linkSays(cfg) {

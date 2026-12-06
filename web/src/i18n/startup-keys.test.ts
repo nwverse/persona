@@ -33,6 +33,9 @@ import settingsLabsMessages from "./locales/en/settings-labs.json";
 import inboxDetailEn from "./locales/en/inbox-inboxdetail.json";
 import inboxDetailJa from "./locales/ja/inbox-inboxdetail.json";
 import inboxDetailZh from "./locales/zh-Hans/inbox-inboxdetail.json";
+import inboxEventEn from "./locales/en/inbox-inboxevent.json";
+import inboxEventJa from "./locales/ja/inbox-inboxevent.json";
+import inboxEventZh from "./locales/zh-Hans/inbox-inboxevent.json";
 import inboxLineEn from "./locales/en/inbox-inboxline.json";
 import inboxLineJa from "./locales/ja/inbox-inboxline.json";
 import inboxLineZh from "./locales/zh-Hans/inbox-inboxline.json";
@@ -87,6 +90,12 @@ describe("startupMatcher", () => {
       expect(configured(`inbox-inboxdetail.${key}`), key).toBe(false);
       for (const catalog of [inboxDetailEn, inboxDetailJa, inboxDetailZh]) expect(catalog[key], key).toMatch(/\S/);
     }
+    for (const key of [
+      "waiting_task", "waiting_external", "waiting_fallback_check",
+    ] as const) {
+      expect(configured(`inbox-inboxevent.${key}`), key).toBe(false);
+      for (const catalog of [inboxEventEn, inboxEventJa, inboxEventZh]) expect(catalog[key], key).toMatch(/\S/);
+    }
     for (const key of ["kind_task", "kind_personal_todo"] as const) {
       expect(configured(`inbox-inboxline.${key}`), key).toBe(false);
       for (const catalog of [inboxLineEn, inboxLineJa, inboxLineZh]) expect(catalog[key], key).toMatch(/\S/);
@@ -100,6 +109,7 @@ describe("startupMatcher", () => {
     for (const key of [
       "action_short", "menu_link_existing", "menu_create_task", "route_agent_if_live", "route_supervisor_first",
       "rebind_title", "rebind_from_notice", "rebind_current", "submit_rebind", "rebound_toast", "rebind_failed", "no_other_active_tasks",
+      "mail_thread_grouping_hint",
     ] as const) {
       for (const catalog of [inboxTaskLinkEn, inboxTaskLinkJa, inboxTaskLinkZh]) expect(catalog[key], key).toMatch(/\S/);
     }

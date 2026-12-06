@@ -26,7 +26,7 @@ import { StatusMark } from "../../ui/StatusMark";
 import { cardLine } from "../chat/dock";
 import { TaskActivityDetail } from "./TaskActivityDetail";
 import type { AssistantTray } from "./Tasks";
-import { FinishedTasks, isDecision, NeedsYouBody, OpenEntry, openWaitingSession, ParkedTasks, ProgressTaskRow, waitingSessionTitle } from "./TaskRows";
+import { AssistantReviewRow, FinishedTasks, isDecision, NeedsYouBody, OpenEntry, openWaitingSession, ParkedTasks, ProgressTaskRow, waitingSessionTitle } from "./TaskRows";
 import { conversationTitle } from "./conversations";
 import { RunningModeToggle, RunningNotStartedSection, RunningOverviewList } from "./RunningOverview";
 import { shortSourceName, SOURCE_INLINE, SOURCE_NARROW, taskSourceId } from "../../lib/task-source";
@@ -150,7 +150,7 @@ function NeedsYouRow({ item, conversation, group, open, onToggle, onOpenChat, ve
   // Whether the To-dos page counts this to-do as open (#3331): no attribute on rows that are no to-do. The chip badge
   // is summed from this same flag, so the trays and the header tell one number.
   const countsOpenAttr = item.kind === "task" ? { "data-counts-open": item.countsOpen ? "true" : "false" } : {};
-  if (!folded) return <NeedsYouBody item={item} calmVerify={verify} onOpenChat={onOpenChat} />;
+  if (!folded) return <NeedsYouBody item={item} calmVerify={verify} onOpenChat={onOpenChat} tray />;
   const openTitle = item.kind === "agent" ? () => openWaitingSession(item.session)
     : shown.kind === "task" ? () => {
       const ask = shown.asks[0];
@@ -215,11 +215,11 @@ function NeedsYouRow({ item, conversation, group, open, onToggle, onOpenChat, ve
   return (
     <div ref={ref} data-needs-row={item.key} data-needs-open {...countsOpenAttr} className="flex scroll-m-2 flex-col gap-1">
       {head}
-      <NeedsYouBody item={shown} nested calmVerify={verify} onOpenChat={onOpenChat} />
+      <NeedsYouBody item={shown} nested calmVerify={verify} onOpenChat={onOpenChat} tray />
       {steps?.filter((step) => step !== shown).map((step) => (
         <div key={openKey(step)} className="flex min-w-0 flex-col gap-1">
           <OpenEntry title={step.todo.title} onOpen={() => openTask(step.todo.id)} />
-          <NeedsYouBody item={step} nested onOpenChat={onOpenChat} />
+          <NeedsYouBody item={step} nested onOpenChat={onOpenChat} tray />
         </div>
       ))}
     </div>
@@ -376,7 +376,7 @@ function useTrayDismiss(panel: React.RefObject<HTMLElement | null>, close: () =>
 /** The tray loads when one of the assistant's capsules is opened. */
 export function AssistantTrayContents({ tray, id, label, openBoard, close,
                                        conversation, entries, waiting, directWaiting, needsCount, ownAsks, openRows,
-                                       toggleRow, openOwn, showShelved, toggleShelved }: {
+                                       toggleRow, openOwn, showShelved, toggleShelved, clearerReview, replying }: {
   tray: AssistantTray;
   id: string;
   label: string;
@@ -393,6 +393,8 @@ export function AssistantTrayContents({ tray, id, label, openBoard, close,
   openOwn: (id: string) => void;
   showShelved: boolean;
   toggleShelved: () => void;
+  clearerReview?: boolean;
+  replying?: boolean;
 }) {
   const panel = useRef<HTMLElement>(null);
   const heading = useRef<HTMLHeadingElement>(null);
@@ -519,7 +521,10 @@ export function AssistantTrayContents({ tray, id, label, openBoard, close,
         </div>}
 
         {tray === "review" && <div className="divide-y divide-line">
-          {entries.review.map((item) => item.kind === "task" && <ProgressTaskRow key={item.key} card={item.card} conversation={conversation} countsOpen={item.countsOpen} supervisorReview />)}
+          {clearerReview && entries.review.length > 0 && <p className="border-t border-line px-3 py-2 text-meta text-ink-2">{t("assistant-tasks.review_automatic")}</p>}
+          {entries.review.map((item) => item.kind === "task" && (clearerReview
+            ? <AssistantReviewRow key={item.key} item={item} waitingForReply={Boolean(replying && item.todo.supervision?.supervisor === conversation)} />
+            : <ProgressTaskRow key={item.key} card={item.card} conversation={conversation} countsOpen={item.countsOpen} supervisorReview />))}
           {!entries.review.length && <p className="px-3 py-3 text-sm text-ink-2">{t("assistant-tasks.tray_empty_review")}</p>}
         </div>}
         {tray === "parked" && <div className="divide-y divide-line">

@@ -7,19 +7,25 @@
 // automatically scoped to the active direction) or Specific Task Mode (Core TaskDetailView).
 import { useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties } from "react";
 import type { TasksPageSlotProps } from "../../core/module-host";
-import { getCachedTaskDetail, taskCompositeKey, type TaskSummary } from "../../features/tasks";
-import { formatDate, t } from "../../i18n";
+import { getCachedTaskDetail, taskCompositeKey, taskIdleCue, type TaskSummary } from "../../features/tasks";
+import { t } from "../../i18n";
 import { credentialOwner, errorText, subscribeCredentialOwner } from "../../lib/api";
-import { ago } from "../../lib/format";
 import { navigate } from "../../lib/router";
-import { parseTodoBoardSectionKey, type TodoBoardProjection, type TodoBoardSectionKey } from "../../lib/todo-board-wire";
-import { Button, cx, IconButton, Loading, Menu, useMenu } from "../../ui/atoms";
+import { parseTodoBoardSectionKey, type TodoBoardProjection } from "../../lib/todo-board-wire";
+import { Button, cx, IconButton, Menu, PageLoading, useMenu } from "../../ui/atoms";
+import { CheckMark } from "../../ui/CheckMark";
+import { CountBadge } from "../../ui/CountBadge";
+import { DisclosureChevron } from "../../ui/Disclosure";
+import { Empty } from "../../ui/Empty";
+import { ListError, ListLoading } from "../../ui/ListError";
+import { DisclosureBody, DisclosureHeader } from "../../ui/DisclosureSection";
 import { Icon } from "../../ui/icons";
 import type { MenuItem } from "../../ui/menu-model";
 import { SearchField } from "../../ui/SearchField";
 import { StatusMark } from "../../ui/StatusMark";
 import { scrollBehavior } from "../../ui/stream/motion";
 import { TreePaneSplitter } from "../../ui/TreePaneSplitter";
+import { When } from "../../ui/When";
 import {
   buildDirectionOptions,
   buildRepositoryOptions,
@@ -40,8 +46,10 @@ import {
   type WorkspaceRepositoryItem,
   type WorkspaceWriteConflict,
 } from "./api";
-import { useTasksSplitWidth } from "../../views/tasks/tasks-split-layout";
+import { settingsFieldClass } from "../../views/settings/SettingsParts";
+import { useTasksRailCollapsed, useTasksSplitWidth } from "../../views/tasks/tasks-split-layout";
 import { TasksViewSwitcher } from "../../views/tasks/TasksViewSwitcher";
+import { TaskStatusIndicator } from "./TaskStatusMark";
 import { TaskWorkspaceCanvas, type WorkspaceCanvasTab } from "./TaskWorkspaceCanvas";
 import type { WorkspaceTaskOption } from "./TaskWorkspaceGovernance";
 import { useTaskTitleHydration } from "./useTaskTitleHydration";
@@ -64,8 +72,6 @@ import {
   type WorkspaceSidebarTask,
   type WorkspaceTreeNode,
 } from "./workspace-tree";
-
-type BucketTone = "attention" | "ai" | "green" | "orange" | "muted";
 
 const MAX_COLD_HYDRATE = 12;
 const HISTORY_SEARCH_DEBOUNCE_MS = 200;
@@ -132,24 +138,6 @@ function bucketLabel(key: string): string {
   }
 }
 
-function bucketTone(key: string): BucketTone {
-  const parsed = parseTodoBoardSectionKey(key);
-  switch (parsed) {
-    case "needs_you":
-      return "attention";
-    case "pending_review":
-      return "ai";
-    case "in_progress":
-    case "done":
-      return "green";
-    case "waiting":
-    case "can_wait":
-      return "orange";
-    default:
-      return "muted";
-  }
-}
-
 function groupingLabel(g: WorkspaceGrouping): string {
   switch (g) {
     case "status":
@@ -170,29 +158,6 @@ function groupingIcon(g: WorkspaceGrouping): "target" | "list" | "folder" {
     default:
       return "target";
   }
-}
-
-function TaskStatusIndicator({ bucket }: { bucket: TodoBoardSectionKey }) {
-  const parsed = parseTodoBoardSectionKey(bucket);
-  if (parsed === "done") {
-    return <Icon name="check" size={12} stroke={2.4} className="shrink-0 text-green" aria-hidden />;
-  }
-  if (parsed === "cancelled") {
-    return <Icon name="x" size={12} stroke={2.2} className="shrink-0 text-ink-3" aria-hidden />;
-  }
-  if (parsed === "needs_you") {
-    return <StatusMark state="needs_you" size="sm" label={false} />;
-  }
-  if (parsed === "in_progress") {
-    return <StatusMark state="working" size="sm" label={false} />;
-  }
-  if (parsed === "pending_review") {
-    return <StatusMark state="unread" size="sm" label={false} />;
-  }
-  if (parsed === "waiting" || parsed === "can_wait") {
-    return <StatusMark state="working" waiting size="sm" label={false} />;
-  }
-  return <StatusMark state="idle" size="sm" label={false} />;
 }
 
 export function TaskWorkspaceBoard({
@@ -247,11 +212,10 @@ export function TaskWorkspaceBoard({
   const [cancelledOpen, setCancelledOpen] = useState(false);
   const [doneDirectionFilter, setDoneDirectionFilter] = useState<string | null>(null);
 
-  // Right-pane workspace canvas tab, desktop rail collapse & narrow-viewport canvas drawer flag
+  // Right-pane workspace canvas tab & narrow-viewport canvas drawer flag
   const [canvasTab, setCanvasTab] = useState<WorkspaceCanvasTab>("overview");
   const [narrowCanvasOpen, setNarrowCanvasOpen] = useState(false);
-  const [railCollapsed, setRailCollapsed] = useState(false);
-  const [railAnimating, setRailAnimating] = useState(false);
+  const rail = useTasksRailCollapsed({ narrow });
   const [writeConflicts, setWriteConflicts] = useState<WorkspaceWriteConflict[]>([]);
   const [conflictsLoading, setConflictsLoading] = useState(false);
   const [conflictsError, setConflictsError] = useState<unknown>(null);
@@ -260,9 +224,9 @@ export function TaskWorkspaceBoard({
   const [liveMergeTrainCount, setLiveMergeTrainCount] = useState<number | null>(null);
 
   const filterWrapRef = useRef<HTMLDivElement>(null);
+  const filterPopoverRef = useRef<HTMLDivElement>(null);
   const doneFoldRef = useRef<HTMLDivElement>(null);
   const splitContainerRef = useRef<HTMLElement | null>(null);
-  const railAnimTimerRef = useRef<number | null>(null);
   const splitPaneId = useId();
   const groupingMenu = useMenu();
   const doneDirectionMenu = useMenu();
@@ -296,8 +260,6 @@ export function TaskWorkspaceBoard({
     doneDirectionMenu.close();
     setCanvasTab("overview");
     setNarrowCanvasOpen(false);
-    setRailCollapsed(false);
-    setRailAnimating(false);
     setWriteConflicts([]);
     setConflictsError(null);
     setLiveDecisionCount(null);
@@ -328,50 +290,20 @@ export function TaskWorkspaceBoard({
     return () => window.clearTimeout(timer);
   }, [searchQuery]);
 
-  // Close narrow workspace canvas and restore desktop left rail whenever a specific task is opened.
+  // Close narrow workspace canvas whenever a specific task is opened.
   useEffect(() => {
     if (selectedId) {
       setNarrowCanvasOpen(false);
-      setRailCollapsed(false);
-      setRailAnimating(false);
     }
   }, [selectedId]);
-
-  // Reset desktop rail collapse on narrow single-pane viewports.
-  useEffect(() => {
-    if (narrow) {
-      setRailCollapsed(false);
-      setRailAnimating(false);
-    }
-  }, [narrow]);
-
-  useEffect(() => {
-    return () => {
-      if (railAnimTimerRef.current !== null) {
-        window.clearTimeout(railAnimTimerRef.current);
-      }
-    };
-  }, []);
-
-  const handleToggleRail = useCallback(() => {
-    setRailAnimating(true);
-    setRailCollapsed((v) => !v);
-    if (railAnimTimerRef.current !== null) {
-      window.clearTimeout(railAnimTimerRef.current);
-    }
-    railAnimTimerRef.current = window.setTimeout(() => {
-      railAnimTimerRef.current = null;
-      setRailAnimating(false);
-    }, 240);
-  }, []);
 
   // Dismiss filter popover on outside click or Escape.
   useEffect(() => {
     if (!filterOpen) return;
     const onPointerDown = (e: MouseEvent) => {
-      if (filterWrapRef.current && !filterWrapRef.current.contains(e.target as Node)) {
-        setFilterOpen(false);
-      }
+      const target = e.target as Node;
+      if (filterWrapRef.current?.contains(target) || filterPopoverRef.current?.contains(target)) return;
+      setFilterOpen(false);
     };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
@@ -626,6 +558,7 @@ export function TaskWorkspaceBoard({
           manager: summary?.manager || cachedDetail?.manager || hydrated?.manager || manager,
           updatedAt: summary?.updated_at || cachedDetail?.updated_at || hydrated?.updated_at,
           waitReason: summary?.wait?.reason?.trim() || hydrated?.waitReason?.trim() || "",
+          idleCue: closed ? undefined : taskIdleCue(summary),
           hasPendingDecision: pendingDecisionByTask.has(id),
           direction: directionByTask.get(id),
           repos: reposByTask.get(id) ?? [],
@@ -1070,7 +1003,9 @@ export function TaskWorkspaceBoard({
       ? { text: t("task-workspace.pending_decision"), tone: "attention" as const }
       : task.waitReason
         ? { text: task.waitReason, tone: "muted" as const }
-        : null;
+        : task.idleCue
+          ? { text: task.idleCue, tone: "muted" as const }
+          : null;
     const hasLine2 = Boolean(line2Cue || showParentHint || showDirectionTag || showCollapsedNeedsYou);
 
     return (
@@ -1132,13 +1067,7 @@ export function TaskWorkspaceBoard({
                   }}
                   className="tw-parent-progress-btn touch-hit"
                 >
-                  <Icon
-                    name="chevron"
-                    size={10}
-                    stroke={2.4}
-                    className="shrink-0 opacity-70 transition-transform"
-                    style={{ transform: parentExpanded ? "none" : "rotate(-90deg)" }}
-                  />
+                  <DisclosureChevron open={parentExpanded} size={10} className="shrink-0 opacity-70" />
                   <span data-testid="tw-child-progress">
                     {t("task-workspace.child_progress", { done: progress.done, total: progress.total })}
                   </span>
@@ -1148,9 +1077,7 @@ export function TaskWorkspaceBoard({
                   {t("task-workspace.child_progress", { done: progress.done, total: progress.total })}
                 </span>
               ) : task.updatedAt ? (
-                <span className="whitespace-nowrap">
-                  {ago(task.updatedAt) || formatDate(task.updatedAt)}
-                </span>
+                <When at={task.updatedAt} className="whitespace-nowrap" />
               ) : null}
             </span>
           </div>
@@ -1245,44 +1172,16 @@ export function TaskWorkspaceBoard({
 
     if (feed.loading && items.length === 0) {
       return (
-        <div
-          className="tw-history-skeleton"
-          role="status"
-          aria-label={t("task-workspace.history_loading")}
-          data-testid={isDone ? "tw-done-loading" : "tw-cancelled-loading"}
-        >
-          <div className="tw-history-skeleton-row">
-            <span className="tw-history-skeleton-bar tw-history-skeleton-bar-lg" />
-            <span className="tw-history-skeleton-bar tw-history-skeleton-bar-sm" />
-          </div>
-          <div className="tw-history-skeleton-row">
-            <span className="tw-history-skeleton-bar tw-history-skeleton-bar-md" />
-            <span className="tw-history-skeleton-bar tw-history-skeleton-bar-xs" />
-          </div>
-          <div className="tw-history-skeleton-row">
-            <span className="tw-history-skeleton-bar tw-history-skeleton-bar-lg" />
-            <span className="tw-history-skeleton-bar tw-history-skeleton-bar-sm" />
-          </div>
+        <div data-testid={isDone ? "tw-done-loading" : "tw-cancelled-loading"}>
+          <ListLoading />
         </div>
       );
     }
 
     if (feed.error && items.length === 0) {
       return (
-        <div
-          className="tw-history-error"
-          role="alert"
-          data-testid={isDone ? "tw-done-error" : "tw-cancelled-error"}
-        >
-          <span className="min-w-0 flex-1 truncate">{t("task-workspace.history_load_error")}</span>
-          <button
-            type="button"
-            onClick={feed.retry}
-            data-testid={isDone ? "tw-done-retry" : "tw-cancelled-retry"}
-            className="tw-history-retry-btn touch-hit"
-          >
-            {t("task-workspace.retry")}
-          </button>
+        <div data-testid={isDone ? "tw-done-error" : "tw-cancelled-error"}>
+          <ListError text={t("task-workspace.history_load_error")} onRetry={feed.retry} />
         </div>
       );
     }
@@ -1317,7 +1216,6 @@ export function TaskWorkspaceBoard({
                 (item.direction_id ? directionLabelById.get(item.direction_id) || "" : "")
               : "";
             const hasContext = Boolean(parentTitle || dirLabel);
-            const timeLabel = item.updated_at ? ago(item.updated_at) || formatDate(item.updated_at) : "";
 
             return (
               <div
@@ -1363,12 +1261,9 @@ export function TaskWorkspaceBoard({
                     >
                       {title}
                     </span>
-                    {timeLabel && (
-                      <span
-                        data-testid="tw-history-time"
-                        className="shrink-0 whitespace-nowrap text-submeta text-ink-3 tabular-nums"
-                      >
-                        {timeLabel}
+                    {item.updated_at && (
+                      <span data-testid="tw-history-time" className="shrink-0 whitespace-nowrap text-submeta text-ink-3">
+                        <When at={item.updated_at} />
                       </span>
                     )}
                   </div>
@@ -1407,37 +1302,26 @@ export function TaskWorkspaceBoard({
         </div>
 
         {feed.error && (
-          <div
-            className="tw-history-error"
-            role="alert"
-            data-testid={isDone ? "tw-done-error" : "tw-cancelled-error"}
-          >
-            <span className="min-w-0 flex-1 truncate">{t("task-workspace.history_load_error")}</span>
-            <button
-              type="button"
-              onClick={feed.retry}
-              data-testid={isDone ? "tw-done-retry" : "tw-cancelled-retry"}
-              className="tw-history-retry-btn touch-hit"
-            >
-              {t("task-workspace.retry")}
-            </button>
+          <div data-testid={isDone ? "tw-done-error" : "tw-cancelled-error"}>
+            <ListError text={t("task-workspace.history_load_error")} onRetry={feed.retry} />
           </div>
         )}
 
         {hasMore && (
-          <button
-            type="button"
-            disabled={feed.loadingMore}
+          <Button
+            tone="secondary"
+            size="sm"
+            busy={feed.loadingMore}
             onClick={feed.loadMore}
-            data-testid={isDone ? "tw-done-load-more" : "tw-cancelled-load-more"}
-            className="tw-history-load-more touch-hit"
+            testId={isDone ? "tw-done-load-more" : "tw-cancelled-load-more"}
+            className="touch-hit w-full"
           >
             {feed.loadingMore
               ? t("task-workspace.history_loading_more")
               : remainingCount > 0
                 ? t("task-workspace.history_load_more_remaining", { count: remainingCount })
                 : t("task-workspace.history_load_more")}
-          </button>
+          </Button>
         )}
       </>
     );
@@ -1457,7 +1341,7 @@ export function TaskWorkspaceBoard({
   const hostRendersDetail = Boolean(selectedId && detailPane === null);
   const showBoardPane = !narrow || (!selectedId && !narrowCanvasOpen);
   const showRightPane = !hostRendersDetail && (!narrow || Boolean(selectedId) || narrowCanvasOpen);
-  const isRailCollapsed = !narrow && !selectedId && railCollapsed;
+  const isRailCollapsed = rail.collapsed;
   const showDesktopSplitter = !narrow && showBoardPane && !isRailCollapsed;
 
   // When hostRendersDetail is true, .tw-shell and .tw-body use display: contents so the real box
@@ -1522,7 +1406,7 @@ export function TaskWorkspaceBoard({
         onBack={narrow ? () => setNarrowCanvasOpen(false) : undefined}
         onNewTask={canWrite ? onNewTask : undefined}
         railCollapsed={isRailCollapsed}
-        onToggleRail={!narrow ? handleToggleRail : undefined}
+        onToggleRail={!narrow ? rail.toggle : undefined}
       />
     </WorkspaceScopeContext.Provider>
   );
@@ -1540,7 +1424,7 @@ export function TaskWorkspaceBoard({
             className="tw-board-pane"
             data-split-pane={!narrow ? "true" : "false"}
             data-collapsed={isRailCollapsed ? "true" : "false"}
-            data-rail-animating={railAnimating ? "true" : "false"}
+            data-rail-animating={rail.animating ? "true" : "false"}
             style={!narrow ? ({ "--tasks-split-w": `${splitPane.width}px` } as CSSProperties) : undefined}
             aria-hidden={isRailCollapsed || undefined}
             inert={isRailCollapsed || undefined}
@@ -1586,7 +1470,7 @@ export function TaskWorkspaceBoard({
             {/* Clean single-row toolbar: Search + Grouping switch + Compact Filter popover */}
             {!unavailable && (
               <div className="tw-toolbar" data-testid="tw-toolbar">
-                <div className="flex items-center gap-1.5">
+                <div className="relative flex items-center gap-1.5">
                   <SearchField
                     tone="inset"
                     size="sm"
@@ -1640,185 +1524,165 @@ export function TaskWorkspaceBoard({
                       <Icon name="filter" size={14} />
                     </button>
                     {hasServerFilters && (
-                      <span
+                      <CountBadge
+                        count={activeServerFilterCount}
+                        tone="accent"
+                        dense
+                        label={false}
                         data-testid="tw-filter-active-count"
-                        aria-hidden="true"
                         className="tw-filter-badge"
-                      >
-                        {activeServerFilterCount}
-                      </span>
+                      />
                     )}
-                    {filterOpen && (
-                      <div
-                        role="dialog"
-                        aria-label={t("task-workspace.filters_label")}
-                        data-testid="tw-filter-popover"
-                        className="tw-filter-popover"
-                      >
-                        <div className="flex flex-col gap-2">
-                          <div className="tw-filter-section-head">
-                            <div className="flex min-w-0 items-center gap-1.5">
-                              <span className="tw-filter-section-title">
-                                {t("task-workspace.filter_repository")}
-                              </span>
-                              {repositoryFilters.length > 0 && (
-                                <span
-                                  data-testid="tw-filter-repo-count"
-                                  className="tw-filter-selected-count"
-                                >
-                                  {t("task-workspace.filter_repository_selected", {
-                                    count: repositoryFilters.length,
-                                  })}
-                                </span>
-                              )}
-                            </div>
+                  </div>
+                  {/* under the toolbar row, as wide as the row allows: the list pane clips what overflows it */}
+                  {filterOpen && (
+                    <div
+                      ref={filterPopoverRef}
+                      role="dialog"
+                      aria-label={t("task-workspace.filters_label")}
+                      data-testid="tw-filter-popover"
+                      className="tw-filter-popover"
+                    >
+                      <div className="flex flex-col gap-2">
+                        <div className="tw-filter-section-head">
+                          <div className="flex min-w-0 items-center gap-1.5">
+                            <span className="tw-filter-section-title">
+                              {t("task-workspace.filter_repository")}
+                            </span>
                             {repositoryFilters.length > 0 && (
-                              <button
-                                type="button"
-                                data-testid="tw-filter-repo-clear"
-                                onClick={clearRepositoryFilters}
-                                className="tw-filter-inline-clear"
+                              <span
+                                data-testid="tw-filter-repo-count"
+                                className="tw-filter-selected-count"
                               >
-                                {t("task-workspace.clear_selection")}
-                              </button>
+                                {t("task-workspace.filter_repository_selected", {
+                                  count: repositoryFilters.length,
+                                })}
+                              </span>
                             )}
                           </div>
-
-                          {showRepoSearch && (
-                            <div className="tw-filter-search-wrap">
-                              <Icon name="search" size={12} className="shrink-0 text-ink-3" aria-hidden />
-                              <input
-                                type="search"
-                                data-testid="tw-filter-repo-search"
-                                aria-label={t("task-workspace.filter_repository_search")}
-                                placeholder={t("task-workspace.filter_repository_search")}
-                                value={repoSearchQuery}
-                                onChange={(e) => setRepoSearchQuery(e.target.value)}
-                                className="tw-filter-search-input"
-                              />
-                              {repoSearchQuery && (
-                                <button
-                                  type="button"
-                                  data-testid="tw-filter-repo-search-clear"
-                                  aria-label={t("task-workspace.clear_selection")}
-                                  onClick={() => setRepoSearchQuery("")}
-                                  className="tw-filter-search-clear"
-                                >
-                                  <Icon name="x" size={11} stroke={2.4} />
-                                </button>
-                              )}
-                            </div>
-                          )}
-
-                          {repositoryOptions.length === 0 ? (
-                            <p className="tw-repo-empty" data-testid="tw-filter-repo-empty">
-                              {t("task-workspace.filter_repository_empty")}
-                            </p>
-                          ) : filteredRepositoryOptions.length === 0 ? (
-                            <p className="tw-repo-empty" data-testid="tw-filter-repo-no-match">
-                              {t("task-workspace.filter_repository_no_match")}
-                            </p>
-                          ) : (
-                            <div
-                              role="group"
-                              aria-label={t("task-workspace.filter_repository")}
-                              data-testid="tw-filter-repository-list"
-                              className="tw-repo-checklist"
-                            >
-                              {filteredRepositoryOptions.map((opt) => {
-                                const checked = selectedRepositorySet.has(opt.id);
-                                return (
-                                  <label
-                                    key={opt.id}
-                                    data-testid="tw-filter-repo-option"
-                                    data-repo-id={opt.id}
-                                    data-checked={checked ? "true" : "false"}
-                                    className="tw-repo-option"
-                                  >
-                                    <input
-                                      type="checkbox"
-                                      checked={checked}
-                                      onChange={() => toggleRepositoryFilter(opt.id)}
-                                      className="tw-repo-checkbox-input"
-                                    />
-                                    <span className="tw-repo-checkbox-box" aria-hidden="true">
-                                      {checked && <Icon name="check" size={10} stroke={2.8} />}
-                                    </span>
-                                    <span className="tw-repo-option-label" title={opt.label}>
-                                      {opt.label}
-                                    </span>
-                                    {opt.count !== undefined && (
-                                      <span
-                                        className="tw-repo-option-count"
-                                        data-testid="tw-filter-repo-option-count"
-                                      >
-                                        {opt.count}
-                                      </span>
-                                    )}
-                                  </label>
-                                );
-                              })}
-                            </div>
-                          )}
-                        </div>
-
-                        <div className="tw-filter-stale-section">
-                          <div className="flex flex-wrap items-center justify-between gap-2">
-                            <button
-                              type="button"
-                              aria-pressed={staleOnly}
-                              data-testid="tw-filter-stale"
-                              onClick={() => setStaleOnly((v) => !v)}
-                              className="tw-stale-pill"
-                            >
-                              <Icon name="clock" size={12} />
-                              <span>{t("task-workspace.filter_stale")}</span>
-                            </button>
-
-                            {staleOnly && (
-                              <label className="flex items-center gap-1.5 text-submeta text-ink-2">
-                                <input
-                                  type="number"
-                                  min="1"
-                                  step="any"
-                                  inputMode="decimal"
-                                  aria-label={t("task-workspace.filter_stale_hours_label")}
-                                  aria-invalid={staleHoursInvalid || undefined}
-                                  data-testid="tw-stale-hours"
-                                  value={staleHoursDraft}
-                                  onChange={(e) => handleStaleHoursChange(e.target.value)}
-                                  className="tw-hours-input"
-                                />
-                                <span>{t("task-workspace.filter_stale_hours")}</span>
-                              </label>
-                            )}
-                          </div>
-
-                          {staleOnly && staleHoursInvalid && (
-                            <p role="alert" className="mt-1.5 text-submeta text-red">
-                              {t("task-workspace.filter_stale_invalid")}
-                            </p>
-                          )}
-                        </div>
-
-                        {hasAnyFilters && (
-                          <div className="flex justify-end border-t border-line pt-2">
-                            <Button
-                              tone="quiet"
-                              size="sm"
-                              testId="tw-filter-reset"
-                              onClick={() => {
-                                handleResetFilters();
-                                setFilterOpen(false);
-                              }}
-                            >
-                              {t("task-workspace.filter_reset_all")}
+                          {repositoryFilters.length > 0 && (
+                            <Button tone="quiet" size="sm" testId="tw-filter-repo-clear" onClick={clearRepositoryFilters}>
+                              {t("task-workspace.clear_selection")}
                             </Button>
+                          )}
+                        </div>
+
+                        {showRepoSearch && (
+                          <SearchField
+                            tone="inset"
+                            size="sm"
+                            value={repoSearchQuery}
+                            onChange={setRepoSearchQuery}
+                            placeholder={t("task-workspace.filter_repository_search")}
+                          />
+                        )}
+
+                        {repositoryOptions.length === 0 ? (
+                          <p className="tw-repo-empty" data-testid="tw-filter-repo-empty">
+                            {t("task-workspace.filter_repository_empty")}
+                          </p>
+                        ) : filteredRepositoryOptions.length === 0 ? (
+                          <p className="tw-repo-empty" data-testid="tw-filter-repo-no-match">
+                            {t("task-workspace.filter_repository_no_match")}
+                          </p>
+                        ) : (
+                          <div
+                            role="group"
+                            aria-label={t("task-workspace.filter_repository")}
+                            data-testid="tw-filter-repository-list"
+                            className="tw-repo-checklist"
+                          >
+                            {filteredRepositoryOptions.map((opt) => {
+                              const checked = selectedRepositorySet.has(opt.id);
+                              return (
+                                <label
+                                  key={opt.id}
+                                  data-testid="tw-filter-repo-option"
+                                  data-repo-id={opt.id}
+                                  data-checked={checked ? "true" : "false"}
+                                  className="tw-repo-option"
+                                >
+                                  <input
+                                    type="checkbox"
+                                    checked={checked}
+                                    onChange={() => toggleRepositoryFilter(opt.id)}
+                                    className="tw-repo-checkbox-input"
+                                  />
+                                  <CheckMark on={checked} />
+                                  <span className="tw-repo-option-label" title={opt.label}>
+                                    {opt.label}
+                                  </span>
+                                  {opt.count !== undefined && (
+                                    <span
+                                      className="tw-repo-option-count"
+                                      data-testid="tw-filter-repo-option-count"
+                                    >
+                                      {opt.count}
+                                    </span>
+                                  )}
+                                </label>
+                              );
+                            })}
                           </div>
                         )}
                       </div>
-                    )}
-                  </div>
+
+                      <div className="tw-filter-stale-section">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <button
+                            type="button"
+                            aria-pressed={staleOnly}
+                            data-testid="tw-filter-stale"
+                            onClick={() => setStaleOnly((v) => !v)}
+                            className="tw-stale-pill"
+                          >
+                            <Icon name="clock" size={12} />
+                            <span>{t("task-workspace.filter_stale")}</span>
+                          </button>
+
+                          {staleOnly && (
+                            <label className="flex items-center gap-1.5 text-submeta text-ink-2">
+                              <input
+                                type="number"
+                                min="1"
+                                step="any"
+                                inputMode="decimal"
+                                aria-label={t("task-workspace.filter_stale_hours_label")}
+                                aria-invalid={staleHoursInvalid || undefined}
+                                data-testid="tw-stale-hours"
+                                value={staleHoursDraft}
+                                onChange={(e) => handleStaleHoursChange(e.target.value)}
+                                className={`${settingsFieldClass} tw-hours-input w-16 tabular-nums`}
+                              />
+                              <span>{t("task-workspace.filter_stale_hours")}</span>
+                            </label>
+                          )}
+                        </div>
+
+                        {staleOnly && staleHoursInvalid && (
+                          <p role="alert" className="mt-1.5 text-submeta text-red">
+                            {t("task-workspace.filter_stale_invalid")}
+                          </p>
+                        )}
+                      </div>
+
+                      {hasAnyFilters && (
+                        <div className="flex justify-end border-t border-line pt-2">
+                          <Button
+                            tone="quiet"
+                            size="sm"
+                            testId="tw-filter-reset"
+                            onClick={() => {
+                              handleResetFilters();
+                              setFilterOpen(false);
+                            }}
+                          >
+                            {t("task-workspace.filter_reset_all")}
+                          </Button>
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
 
                 {/* Active filter chips appear ONLY when repository or stale filter is active */}
@@ -1857,14 +1721,9 @@ export function TaskWorkspaceBoard({
                       </button>
                     )}
                     {activeServerFilterCount >= 2 && (
-                      <button
-                        type="button"
-                        data-testid="tw-active-filters-clear-all"
-                        onClick={handleResetFilters}
-                        className="tw-active-filters-clear touch-hit"
-                      >
+                      <Button tone="quiet" size="sm" testId="tw-active-filters-clear-all" onClick={handleResetFilters} className="touch-hit">
                         {t("task-workspace.filter_clear_all")}
-                      </button>
+                      </Button>
                     )}
                   </div>
                 )}
@@ -1937,59 +1796,63 @@ export function TaskWorkspaceBoard({
 
             <div className="tw-scroll">
               {isColdLoading ? (
-                <div className="flex h-48 items-center justify-center" data-testid="tw-loading">
-                  <Loading />
+                <div data-testid="tw-loading">
+                  <PageLoading className="h-48" />
                 </div>
               ) : unavailable ? (
-                <div className="flex flex-col items-center gap-3 px-6 py-12 text-center" data-testid="tw-unavailable">
-                  <Icon name="layers" size={24} className="text-ink-3" />
-                  <h2 className="text-card-title font-semibold text-ink">{t("task-workspace.unavailable_title")}</h2>
-                  <p className="max-w-xs text-meta text-ink-2">{t("task-workspace.unavailable_body")}</p>
-                  <div className="flex flex-wrap items-center justify-center gap-2">
-                    <Button tone="primary" size="sm" onClick={onSwitchToBasic}>
-                      {t("task-workspace.switch_to_basic")}
-                    </Button>
-                    <Button tone="secondary" size="sm" icon="retry" onClick={handleRefresh}>
-                      {t("task-workspace.retry")}
-                    </Button>
-                  </div>
+                <div data-testid="tw-unavailable">
+                  <Empty
+                    icon="layers"
+                    title={t("task-workspace.unavailable_title")}
+                    detail={t("task-workspace.unavailable_body")}
+                    action={
+                      <div className="flex flex-wrap items-center justify-center gap-2">
+                        <Button tone="primary" size="sm" onClick={onSwitchToBasic}>
+                          {t("task-workspace.switch_to_basic")}
+                        </Button>
+                        <Button tone="secondary" size="sm" icon="retry" onClick={handleRefresh}>
+                          {t("task-workspace.retry")}
+                        </Button>
+                      </div>
+                    }
+                  />
                 </div>
               ) : activeError && !board ? (
-                <div className="flex flex-col items-center gap-3 px-6 py-12 text-center" role="alert" data-testid="tw-error">
-                  <Icon name="alertCircle" size={24} className="text-orange" />
-                  <h2 className="text-card-title font-semibold text-ink">
-                    {offline ? t("task-workspace.offline_title") : t("task-workspace.load_error_title")}
-                  </h2>
-                  <p className="max-w-xs text-meta text-ink-2">
-                    {offline ? t("task-workspace.offline_body") : errorText(activeError)}
-                  </p>
-                  <div className="flex flex-wrap items-center justify-center gap-2">
-                    <Button tone="secondary" size="sm" icon="retry" onClick={handleRefresh}>
-                      {t("task-workspace.retry")}
-                    </Button>
-                    <Button tone="quiet" size="sm" onClick={onSwitchToBasic}>
-                      {t("task-workspace.switch_to_basic")}
-                    </Button>
-                  </div>
+                <div role="alert" data-testid="tw-error">
+                  <Empty
+                    icon="alertCircle"
+                    title={offline ? t("task-workspace.offline_title") : t("task-workspace.load_error_title")}
+                    detail={offline ? t("task-workspace.offline_body") : errorText(activeError)}
+                    action={
+                      <div className="flex flex-wrap items-center justify-center gap-2">
+                        <Button tone="secondary" size="sm" icon="retry" onClick={handleRefresh}>
+                          {t("task-workspace.retry")}
+                        </Button>
+                        <Button tone="quiet" size="sm" onClick={onSwitchToBasic}>
+                          {t("task-workspace.switch_to_basic")}
+                        </Button>
+                      </div>
+                    }
+                  />
                 </div>
               ) : !hasMainContent ? (
-                <div className="flex flex-col items-center gap-2.5 px-6 py-12 text-center" data-testid="tw-empty">
-                  <Icon name="layers" size={22} className="text-ink-3" />
-                  <p className="text-meta font-medium text-ink">
-                    {hasAnyFilters ? t("task-workspace.empty_filtered_title") : t("task-workspace.empty_title")}
-                  </p>
-                  <p className="max-w-xs text-submeta text-ink-3">
-                    {hasAnyFilters ? t("task-workspace.empty_filtered_body") : t("task-workspace.empty_body")}
-                  </p>
-                  {hasAnyFilters ? (
-                    <Button tone="secondary" size="sm" onClick={handleResetFilters}>
-                      {t("task-workspace.filter_reset")}
-                    </Button>
-                  ) : canWrite && onNewTask ? (
-                    <Button tone="primary" size="sm" icon="plus" onClick={onNewTask}>
-                      {t("task-workspace.new_task")}
-                    </Button>
-                  ) : null}
+                <div data-testid="tw-empty">
+                  <Empty
+                    icon="layers"
+                    title={hasAnyFilters ? t("task-workspace.empty_filtered_title") : t("task-workspace.empty_title")}
+                    detail={hasAnyFilters ? t("task-workspace.empty_filtered_body") : t("task-workspace.empty_body")}
+                    action={
+                      hasAnyFilters ? (
+                        <Button tone="secondary" size="sm" onClick={handleResetFilters}>
+                          {t("task-workspace.filter_reset")}
+                        </Button>
+                      ) : canWrite && onNewTask ? (
+                        <Button tone="primary" size="sm" icon="plus" onClick={onNewTask}>
+                          {t("task-workspace.new_task")}
+                        </Button>
+                      ) : undefined
+                    }
+                  />
                 </div>
               ) : (
                 <div className="flex flex-col gap-1.5" data-testid="tw-buckets" data-grouping={grouping}>
@@ -2041,13 +1904,7 @@ export function TaskWorkspaceBoard({
                                 onClick={toggleDir}
                                 className="tw-dir-chevron-btn touch-hit"
                               >
-                                <Icon
-                                  name="chevron"
-                                  size={10}
-                                  stroke={2.4}
-                                  className="shrink-0 opacity-65 transition-transform"
-                                  style={{ transform: isFolded ? "rotate(-90deg)" : "none" }}
-                                />
+                                <DisclosureChevron open={!isFolded} size={11} className="shrink-0" />
                               </button>
                             ) : (
                               <span className="tw-dir-chevron-spacer" aria-hidden="true" />
@@ -2125,12 +1982,14 @@ export function TaskWorkspaceBoard({
                             )}
                           </div>
 
-                          {!isFolded && dir.roots.length > 0 && (
-                            <div className="tw-tree-group" role="list">
-                              {dir.roots.map((node) =>
-                                renderTreeNode(node, { hideDirectionTag: true, depth: 0 }),
-                              )}
-                            </div>
+                          {dir.roots.length > 0 && (
+                            <DisclosureBody open={!isFolded} lazy>
+                              <div className="tw-tree-group" role="list">
+                                {dir.roots.map((node) =>
+                                  renderTreeNode(node, { hideDirectionTag: true, depth: 0 }),
+                                )}
+                              </div>
+                            </DisclosureBody>
                           )}
                         </section>
                       );
@@ -2140,7 +1999,6 @@ export function TaskWorkspaceBoard({
                     openStatusSections.map((group) => {
                       const key = group.key;
                       const label = bucketLabel(key);
-                      const tone = bucketTone(key);
                       const holdsSelected = Boolean(selectedId && group.tasks.some((item) => item.id === selectedId));
                       const isFolded = !holdsSelected && !normalizedQuery && Boolean(foldedStatuses[key]);
 
@@ -2149,39 +2007,31 @@ export function TaskWorkspaceBoard({
                           key={key}
                           className="tw-dir-section"
                           data-tw-bucket={key}
-                          data-tone={tone}
                           aria-label={label}
                         >
-                          <button
-                            type="button"
+                          <DisclosureHeader
                             className="tw-section-header"
-                            aria-expanded={!isFolded}
-                            aria-label={t("task-workspace.bucket_toggle", { bucket: label, count: group.totalCount })}
-                            onClick={() =>
+                            open={!isFolded}
+                            chevronSize={11}
+                            chevronClassName="text-ink-3"
+                            onToggle={() =>
                               setFoldedStatuses((prev) => ({ ...prev, [key]: !isFolded }))
                             }
                           >
-                            <Icon
-                              name="chevron"
-                              size={10}
-                              stroke={2.4}
-                              className="shrink-0 opacity-65 transition-transform"
-                              style={{ transform: isFolded ? "rotate(-90deg)" : "none" }}
-                            />
-                            <span className="tw-bucket-dot" data-tone={tone} aria-hidden="true" />
+                            <TaskStatusIndicator bucket={key} />
                             <span className="min-w-0 flex-1 truncate text-meta font-semibold text-ink">
                               {label}
                             </span>
                             <span className="shrink-0 text-submeta text-ink-3 tabular-nums">
                               {group.totalCount}
                             </span>
-                          </button>
+                          </DisclosureHeader>
 
-                          {!isFolded && (
+                          <DisclosureBody open={!isFolded} lazy>
                             <div className="tw-tree-group" role="list">
                               {group.tasks.map((task) => renderTaskRow(task, { hideDirectionTag: false }))}
                             </div>
-                          )}
+                          </DisclosureBody>
                         </section>
                       );
                     })}
@@ -2199,21 +2049,15 @@ export function TaskWorkspaceBoard({
                           data-project-key={proj.key}
                           aria-label={proj.label}
                         >
-                          <button
-                            type="button"
+                          <DisclosureHeader
                             className="tw-section-header"
-                            aria-expanded={!isFolded}
-                            onClick={() =>
+                            open={!isFolded}
+                            chevronSize={11}
+                            chevronClassName="text-ink-3"
+                            onToggle={() =>
                               setFoldedProjects((prev) => ({ ...prev, [proj.key]: !isFolded }))
                             }
                           >
-                            <Icon
-                              name="chevron"
-                              size={10}
-                              stroke={2.4}
-                              className="shrink-0 opacity-65 transition-transform"
-                              style={{ transform: isFolded ? "rotate(-90deg)" : "none" }}
-                            />
                             <Icon
                               name={proj.uncategorized ? "inbox" : "folder"}
                               size={12}
@@ -2231,15 +2075,15 @@ export function TaskWorkspaceBoard({
                             <span className="shrink-0 text-submeta text-ink-3 tabular-nums">
                               {proj.openCount}
                             </span>
-                          </button>
+                          </DisclosureHeader>
 
-                          {!isFolded && (
+                          <DisclosureBody open={!isFolded} lazy>
                             <div className="tw-tree-group" role="list">
                               {proj.roots.map((node) =>
                                 renderTreeNode(node, { hideDirectionTag: false, depth: 0 }),
                               )}
                             </div>
-                          )}
+                          </DisclosureBody>
                         </section>
                       );
                     })}
@@ -2249,29 +2093,21 @@ export function TaskWorkspaceBoard({
                     <div className="tw-history-root" data-testid="tw-history-section">
                       {showDoneFold && (
                         <div ref={doneFoldRef} className="tw-history-fold">
-                          <button
-                            type="button"
-                            data-testid="tw-done-fold"
-                            aria-expanded={doneOpen}
-                            onClick={() => setDoneOpen((v) => !v)}
+                          <DisclosureHeader
+                            testId="tw-done-fold"
+                            open={doneOpen}
+                            onToggle={() => setDoneOpen((v) => !v)}
                             className="tw-history-toggle"
+                            chevronSize={11}
+                            chevronClassName="text-ink-3"
                           >
-                            <span className="flex min-w-0 items-center gap-1.5">
-                              <Icon name="check" size={12} stroke={2.2} className="shrink-0 text-ink-3" />
-                              <span className="truncate">
-                                {t("task-workspace.done_fold_label", { count: totalDoneCount })}
-                              </span>
+                            <Icon name="check" size={12} stroke={2.2} className="shrink-0 text-ink-3" />
+                            <span className="truncate">
+                              {t("task-workspace.done_fold_label", { count: totalDoneCount })}
                             </span>
-                            <Icon
-                              name="chevron"
-                              size={11}
-                              stroke={2.2}
-                              className="shrink-0 opacity-65 transition-transform"
-                              style={{ transform: doneOpen ? "rotate(180deg)" : "none" }}
-                            />
-                          </button>
+                          </DisclosureHeader>
 
-                          {doneOpen && (
+                          <DisclosureBody open={doneOpen} lazy>
                             <div className="tw-history-panel" data-testid="tw-done-fold-list">
                               {(doneDirectionBuckets.length > 1 || doneDirectionFilter !== null) && (
                                 <div
@@ -2336,35 +2172,27 @@ export function TaskWorkspaceBoard({
                                 hideDirection: Boolean(doneDirectionFilter),
                               })}
                             </div>
-                          )}
+                          </DisclosureBody>
                         </div>
                       )}
 
                       {showCancelledFold && (
                         <div className="tw-history-fold">
-                          <button
-                            type="button"
-                            data-testid="tw-cancelled-fold"
-                            aria-expanded={cancelledOpen}
-                            onClick={() => setCancelledOpen((v) => !v)}
+                          <DisclosureHeader
+                            testId="tw-cancelled-fold"
+                            open={cancelledOpen}
+                            onToggle={() => setCancelledOpen((v) => !v)}
                             className="tw-history-toggle"
+                            chevronSize={11}
+                            chevronClassName="text-ink-3"
                           >
-                            <span className="flex min-w-0 items-center gap-1.5">
-                              <Icon name="x" size={12} stroke={2.2} className="shrink-0 text-ink-3" />
-                              <span className="truncate">
-                                {t("task-workspace.cancelled_fold_label", { count: totalCancelledCount })}
-                              </span>
+                            <Icon name="x" size={12} stroke={2.2} className="shrink-0 text-ink-3" />
+                            <span className="truncate">
+                              {t("task-workspace.cancelled_fold_label", { count: totalCancelledCount })}
                             </span>
-                            <Icon
-                              name="chevron"
-                              size={11}
-                              stroke={2.2}
-                              className="shrink-0 opacity-65 transition-transform"
-                              style={{ transform: cancelledOpen ? "rotate(180deg)" : "none" }}
-                            />
-                          </button>
+                          </DisclosureHeader>
 
-                          {cancelledOpen && (
+                          <DisclosureBody open={cancelledOpen} lazy>
                             <div className="tw-history-panel" data-testid="tw-cancelled-fold-list">
                               {renderHistoryFeed({
                                 status: "cancelled",
@@ -2373,7 +2201,7 @@ export function TaskWorkspaceBoard({
                                 hideDirection: false,
                               })}
                             </div>
-                          )}
+                          </DisclosureBody>
                         </div>
                       )}
                     </div>

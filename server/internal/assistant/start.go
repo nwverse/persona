@@ -90,7 +90,8 @@ func (s *Service) assistantPrompt(ctx context.Context, here string, larkCLI bool
 	hello := s.hello(ctx)
 	d := prompts.AssistantClaudeMD{ModelLed: settings.modelLedOn(), Owner: strings.TrimSpace(hello.Owner), Notes: s.notes(ctx), ExtraDirs: s.knowledge.ExtraDirs(ctx),
 		KnowledgeDir: s.knowledge.Dir(), LarkCLI: larkCLI, Language: answerLanguage(hello.Locale), VisualAnswersDensity: assistantsettings.VisualAnswersDensityMode(settings.VisualAnswersDensity),
-		BackgroundSupervisor: s.backgroundOn(settings), UrgentCall: s.urgentPrompt(ctx)}
+		BackgroundSupervisor: s.backgroundOn(settings), UrgentCall: s.urgentPrompt(ctx),
+		PromptRuntimeSlim: assistantsettings.BoolOn(settings.PromptRuntimeSlim)}
 	for _, tool := range s.phoneTools(ctx) {
 		if strings.HasPrefix(tool.Name, "phone_") && !strings.HasPrefix(tool.Name, "phone_write_queue_") &&
 			!strings.HasPrefix(tool.Name, "phone_calendar_") {
@@ -124,6 +125,19 @@ func (s *Service) assistantPrompt(ctx context.Context, here string, larkCLI bool
 	return d
 }
 
+func renderAssistantInstructionVariants(d prompts.AssistantClaudeMD, workGuide bool) nodeproto.AssistantInstructionVariants {
+	var variants nodeproto.AssistantInstructionVariants
+	d.FullViewGuide = true
+	variants.Full = prompts.RenderAssistantClaudeMD(d)
+	if workGuide {
+		d.WorkGuide = true
+		variants.WorkGuide = prompts.RenderAssistantClaudeMD(d)
+	}
+	d.FullViewGuide = false
+	variants.Views = prompts.RenderAssistantClaudeMD(d)
+	return variants
+}
+
 // prepare tells machine's node what it needs before a message to the assistant (node assistant.prepare) and answers
 // the assistant's directory there: its CLAUDE.md with the plugins' parts, and the connectors signed in (rate limited
 // counts: still signed in), whose built-in skills it puts in the directory
@@ -140,11 +154,13 @@ func (s *Service) prepareSpace(ctx context.Context, machine, space string) (stri
 	return cwd, err
 }
 
-// prepareSpaceIf is prepareSpace; onlyChanged skips the node when it would get what this hub last gave it there, the
-// same CLAUDE.md and plugin skills (refreshInstructions), and it answers whether it was written. An answer that brings
-// a skill's files always goes: plugins.assistant hands them out once, so skipping would leave the old files on the
-// machine until the CLAUDE.md changed.
+// prepareSpaceIf reports whether it prepared the node. onlyChanged skips an unchanged preparation on the same node
+// build. A new build may embed different built-in skills. Plugin skill files always go through because
+// plugins.assistant hands them out once.
 func (s *Service) prepareSpaceIf(ctx context.Context, machine, space string, onlyChanged bool) (string, bool, error) {
+	if memo, _ := ctx.Value(requestDeviceMemoKey{}).(*requestDeviceMemo); memo == nil {
+		ctx = withRequestDeviceMemo(ctx)
+	}
 	// Read settings and publish both instruction files in the same per-directory order.
 	dir, tmpl := s.assistantRel(), trackTemplateAssistant
 	var track trackEntry
@@ -183,17 +199,16 @@ func (s *Service) prepareSpaceIf(ctx context.Context, machine, space string, onl
 	// conversation restarts for it anyway) instead of restarting it on their own (extmgr extension_assistant_data.go).
 	pluginParams := map[string]any{"machine_id": machine}
 	var own, onDemand, viewsGuide string
+	var nonClaude nodeproto.AssistantInstructionVariants
 	settings := s.settings(ctx)
 	if tmpl == trackTemplateAssistant {
 		d := s.assistantPrompt(ctx, machine, conns.LarkCLI, settings)
-		viewsGuide = prompts.RenderAssistantClaudeMD(d)
-		d.FullViewGuide = true
-		own = prompts.RenderAssistantClaudeMD(d)
-		if settings.workGuideOn() {
-			d.WorkGuide = true
-			onDemand = prompts.RenderAssistantClaudeMD(d)
-			d.FullViewGuide = false
-			viewsGuide = prompts.RenderAssistantClaudeMD(d)
+		workGuide := settings.workGuideOn()
+		variants := renderAssistantInstructionVariants(d, workGuide)
+		own, onDemand, viewsGuide = variants.Full, variants.WorkGuide, variants.Views
+		if d.PromptRuntimeSlim {
+			d.NonClaude = true
+			nonClaude = renderAssistantInstructionVariants(d, workGuide)
 		}
 		sum := sha256.Sum256([]byte(own))
 		pluginParams["base_digest"] = hex.EncodeToString(sum[:16])
@@ -236,7 +251,8 @@ func (s *Service) prepareSpaceIf(ctx context.Context, machine, space string, onl
 			prepCats = []string{}
 		}
 	}
-	given := preparedState{md: md, skills: digests, workGuide: onDemand != "", workGuideFeatures: workGuideFeatures,
+	node, _ := s.device(ctx, machine)
+	given := preparedState{md: md, skills: digests, nodeVersion: node.Version, workGuide: onDemand != "", workGuideFeatures: workGuideFeatures,
 		viewsGuide: viewsGuide != "", settingsV2: settings.SettingsV2.enabled(), deny: string(denyKey),
 		trackKind: kind, categories: strings.Join(prepCats, ","), categoriesKnown: floorKnown}
 	// A track's instructions end with its SPACE.md, which the node reads (and the user edits there): the node is asked
@@ -265,6 +281,14 @@ func (s *Service) prepareSpaceIf(ctx context.Context, machine, space string, onl
 	}
 	if viewsGuide != "" {
 		params["views_guide_md"] = viewsGuide + plugins.Instructions
+	}
+	if nonClaude.Full != "" {
+		nonClaude.Full += plugins.Instructions
+		nonClaude.Views += plugins.Instructions
+		if nonClaude.WorkGuide != "" {
+			nonClaude.WorkGuide += plugins.Instructions
+		}
+		params["non_claude_instructions"] = nonClaude
 	}
 	if tmpl == trackTemplateSpace {
 		params["space"] = map[string]any{"slug": track.Slug, "initial_space_md": s.initialSpaceMD(ctx, track)}
@@ -309,15 +333,16 @@ func (s *Service) prepareSpaceIf(ctx context.Context, machine, space string, onl
 }
 
 // preparedState is what prepareSpaceIf gave a node for a directory: the CLAUDE.md, the plugin skills (skillDigests),
-// built-in guide selection, the denied track directories (trackDenyDirs, as JSON), and the track's kind and categories.
+// built-in guide selection, denied track directories (trackDenyDirs, as JSON), and the track's kind and categories.
+// The node build identifies when those same instructions may need a fresh built-in skill sync.
 type preparedState struct {
-	md, skills, deny       string
-	workGuide              bool
-	workGuideFeatures      nodeproto.WorkGuideFeatures
-	viewsGuide, settingsV2 bool
-	trackKind              string
-	categories             string
-	categoriesKnown        bool
+	md, skills, deny, nodeVersion string
+	workGuide                     bool
+	workGuideFeatures             nodeproto.WorkGuideFeatures
+	viewsGuide, settingsV2        bool
+	trackKind                     string
+	categories                    string
+	categoriesKnown               bool
 	// spaceMD is the digest of the SPACE.md a track's instructions ended with, as the node read it.
 	spaceMD string
 }
@@ -349,12 +374,8 @@ func skillDigests(raw json.RawMessage) (digests string, files bool) {
 // instructionsEvery is how often refreshInstructions looks at the CLAUDE.md the assistant's machine should have.
 const instructionsEvery = time.Minute
 
-// instructionsLoop keeps the CLAUDE.md of the assistant and of the health space on the assistant's machine the ones
-// this hub renders: right after it starts (a new version with new prompts) and whenever what they say changes (notes,
-// machines, plugins). They used to be written only when a conversation started, so the main conversation, which goes
-// on for days, kept the prompts of the hub that started it (#3235: #3068's ring cards never reached it). The node
-// resumes a conversation in a fresh process on its next idle message once its directory's CLAUDE.md changed
-// (node assistantProc.instructionsStale): the next message reads the new one.
+// instructionsLoop refreshes instructions at startup and while conversations stay open (#3235).
+// The node reloads changed instructions on the next idle message (assistantProc.instructionsStale).
 func (s *Service) instructionsLoop(ctx context.Context) {
 	t := time.NewTicker(instructionsEvery)
 	defer t.Stop()
@@ -370,8 +391,7 @@ func (s *Service) instructionsLoop(ctx context.Context) {
 }
 
 // refreshInstructions writes the assistant's and the health space's CLAUDE.md on the assistant's machine when they
-// differ from the ones this hub last wrote there (none yet after a start: both are written), and their plugin skills
-// when those changed (prepareSpaceIf).
+// differ from the ones this hub last wrote there, or when the node build or plugin skills change.
 func (s *Service) refreshInstructions(ctx context.Context) {
 	if s.hello(ctx).Assistant.Standby {
 		return // a mesh member: the center's assistant is the one in use (docs/mesh.md)
@@ -380,6 +400,7 @@ func (s *Service) refreshInstructions(ctx context.Context) {
 	if machine == "" {
 		return
 	}
+	ctx = withRequestDeviceMemo(ctx)
 	d, ok := s.device(ctx, machine)
 	if !ok || !d.Online || d.Home == "" {
 		return
@@ -1599,7 +1620,7 @@ func (s *Service) messageParams(ctx context.Context, p SendParams, owner bool) (
 	approvalCreatedAt, _ := p.Params["approval_reply_created_at"].(string)
 	delete(p.Params, "approval_reply_created_at")
 	if id, _ := p.Params["client_msg_id"].(string); id != "" {
-		s.availOwnerSent(p.MachineID, p.SessionID, id, time.Now()) // a replay opens no reply wait (availability.go)
+		s.availability().AvailOwnerSent(p.MachineID, p.SessionID, id, time.Now()) // a replay opens no reply wait (availability/availability.go)
 	}
 	s.noteMainAutoCompactInput(p.MachineID, p.SessionID)
 	text, said := p.Params["text"].(string)

@@ -1771,8 +1771,8 @@ export interface SettingsCheckResult {
 export type HubRole = "center" | "member" | (string & {});
 export const HUB_ROLES = ["center", "member"] as const;
 
-export type HubCapability = "inbox_group" | "inbox_group_state" | "tool_images" | "tool_views" | (string & {});
-export const HUB_CAPABILITIES = ["inbox_group", "inbox_group_state", "tool_images", "tool_views"] as const;
+export type HubCapability = "inbox_group" | "inbox_group_state" | "tool_images" | "tool_views" | "release_entities" | (string & {});
+export const HUB_CAPABILITIES = ["inbox_group", "inbox_group_state", "tool_images", "tool_views", "release_entities"] as const;
 
 /**
  * What the hub sends first. The extension is under extension; hubs before the rename (#1844) send it as plugin, newer
@@ -6069,6 +6069,12 @@ export interface ConnectorInboxThing {
   /** An event's own state, kept and handed back by the hub as it is. */
   meta?: unknown;
   parent?: ConnectorThingParent;
+  release_entity?: ConnectorReleaseEntity;
+  /**
+   * Previous threads of this same connector, explicitly migrated to this release entity without replaying delivery
+   * ledgers.
+   */
+  release_legacy_threads?: string[];
   owner_promise?: ConnectorOwnerPromise;
   owner_response?: ConnectorOwnerResponse;
   channel?: ConnectorThingChannel;
@@ -6242,6 +6248,27 @@ export interface ConnectorThingExtra {
 export interface ConnectorThingGroup {
   batch: string;
   new: string[];
+}
+
+/**
+ * The original provider release identifier, kept as a string: leading zeroes and values larger than a JavaScript
+ * integer are preserved.
+ */
+export type ConnectorReleaseID = string & { readonly __brand: "ConnectorReleaseID" };
+/** A ConnectorReleaseID from its raw string. */
+export function connectorReleaseID(raw: string): ConnectorReleaseID {
+  return raw as ConnectorReleaseID;
+}
+
+/**
+ * A verified release identity. All four nonempty strings participate in identity; scope is the provider namespace,
+ * workspace or service. Omit when unverified or ambiguous. Older hosts ignore it.
+ */
+export interface ConnectorReleaseEntity {
+  platform: string;
+  site: string;
+  scope: string;
+  id: ConnectorReleaseID;
 }
 
 /**
@@ -6423,9 +6450,16 @@ export interface ConnectorArchiveChat {
   name: string;
   /**
    * The selection's kind rules match dm, group, bot, official (an official or service account) and system (the
-   * service's own notices); a source may report other kinds (mail, issue, pr…), which match no kind rule.
+   * service's own notices). A chat source should report one of these five; an empty or unrecognized kind from a chat
+   * source is treated as group by the hub (fail closed). A non-chat source may report other kinds (mail, issue, pr,
+   * subscription…), which match no kind rule and keep the pre-selection full archive.
    */
   kind: string;
+  /**
+   * The other side is a bot, an app or an AI agent (a dm with a bot, or a group that is only bots), whatever kind
+   * says. The daily-batch counterpart of ConnectorHistoryChat.bot; a source that cannot tell leaves it out.
+   */
+  bot?: boolean;
   topic?: boolean;
   /** The owner muted it (a source's automatic muting of large groups included). */
   muted?: boolean;
