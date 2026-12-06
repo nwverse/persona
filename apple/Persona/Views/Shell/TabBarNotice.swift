@@ -13,7 +13,7 @@ struct TabBarNotice: View {
     @StoredValue(TabBarNotice.seenKey) private var seen = false
 
     /// Shown once on this device, as the push-health notice is (`PushHealthStore.dismiss`): UserDefaults, not the hub,
-    /// since the layout itself is this device's.
+    /// since the layout itself is this device's. `-shell.tabs.noticeSeen NO` at launch brings it back (UI tests).
     static let seenKey = "shell.tabs.noticeSeen"
 
     var body: some View {
