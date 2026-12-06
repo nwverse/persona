@@ -233,6 +233,7 @@ func TestBusHello(t *testing.T) {
 			PersonaView: true, HTMLViews: true, // the cards, always on, for a manager from before #5509
 			SecretHandoffGate:        true, // this hub checks who approves a hand-off card (secret_handoff.go)
 			ArchivedApart:            true, // it takes a machine's archived rows apart from its list (fleet.archived, #6836)
+			SessionsPatch:            true,
 			ApprovalMirrors:          true, // display-only approval copies are capability-negotiated per client
 			WebBundleReviewSelection: true}}
 	// Push grading is on unless the owner switched it off (#22529): the hello carries the switch and effective rules.

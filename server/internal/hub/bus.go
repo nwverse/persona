@@ -156,7 +156,8 @@ type busConn struct {
 	once            sync.Once
 	closing         sync.Once
 
-	lanesAllowed atomic.Bool // the accepted hello offered lanes
+	lanesAllowed   atomic.Bool          // the accepted hello offered lanes
+	fleetListEpoch atomic.Pointer[byte] // a distinct token for each accepted hello, with no reference to the connection
 
 	// mutesSettled: its first word after the handshake was heard, and the mutes went once more (fleet_link.go).
 	mutesSettled atomic.Bool
@@ -546,6 +547,7 @@ func (h *Hub) busAccept(ctx context.Context, c *busConn, p busPresence) error {
 	}
 	putEntry(&h.bus.current, c.ident.ID, c)
 	c.presence = p
+	c.fleetListEpoch.Store(new(byte))
 	if old != nil && old != c {
 		old.replaced = true
 	}
