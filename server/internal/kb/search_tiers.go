@@ -133,9 +133,12 @@ func lineSkipped(l string, skips []func(line string) bool) bool {
 // collectTiered scans the same files SearchRankedFiltered scans, in the same order, and collects matching lines
 // tagged with their layer. match is the per-line predicate and fileKeeps the cheap whole-file gate (hasAll for
 // AND, hasAny for OR). Each layer keeps at most perLayerCap hits in scan order, so a flood in one layer cannot
-// truncate the other layer's candidate pool.
+// truncate the other layer's candidate pool. needRankMeta enables the matched-word count and recency metadata the
+// relaxed OR ordering needs; the AND ordering never reads them, so its path skips the per-file stat and the extra
+// fold per hit line. Once both layer buckets are full the remaining file walk stops entirely (a large archive has
+// tens of thousands of day files).
 func (e *Engine) collectTiered(ws []string, match func(string) bool, fileKeeps func(string) bool,
-	messages bool, perLayerCap int, skipPath func(rel string) bool, skips []func(line string) bool,
+	messages bool, perLayerCap int, needRankMeta bool, skipPath func(rel string) bool, skips []func(line string) bool,
 ) []tieredHit {
 	recording := e.Store.recordingSearchView()
 	gen := e.find.begin()
@@ -145,6 +148,9 @@ func (e *Engine) collectTiered(ws []string, match func(string) bool, fileKeeps f
 
 	var out []tieredHit
 	var kept [2]int
+	bothFull := func() bool {
+		return kept[layerOriginal] >= perLayerCap && kept[layerDerived] >= perLayerCap
+	}
 	scanFile := func(p string) {
 		rel, err := filepath.Rel(e.Store.Dir, p)
 		if err != nil || strings.HasPrefix(rel, "..") {
@@ -162,7 +168,10 @@ func (e *Engine) collectTiered(ws []string, match func(string) bool, fileKeeps f
 		if !ok || !fileKeeps(t.lower) {
 			return
 		}
-		recency := hitRecency(rel, p)
+		var recency time.Time
+		if needRankMeta {
+			recency = hitRecency(rel, p)
+		}
 		for _, l := range strings.Split(t.raw, "\n") {
 			if kept[layer] >= perLayerCap {
 				return
@@ -170,17 +179,23 @@ func (e *Engine) collectTiered(ws []string, match func(string) bool, fileKeeps f
 			if !match(l) || lineSkipped(l, skips) {
 				continue
 			}
-			out = append(out, tieredHit{
-				Hit:      Hit{Path: rel, Line: clip(strings.TrimSpace(l), 300)},
-				Layer:    layer,
-				WordHits: countWordHits(fold(l), ws),
-				Recency:  recency,
-			})
+			hit := tieredHit{
+				Hit:   Hit{Path: rel, Line: clip(strings.TrimSpace(l), 300)},
+				Layer: layer,
+			}
+			if needRankMeta {
+				hit.WordHits = countWordHits(fold(l), ws)
+				hit.Recency = recency
+			}
+			out = append(out, hit)
 			kept[layer]++
 		}
 	}
 
 	for _, d := range ordered {
+		if bothFull() {
+			break
+		}
 		scanFile(d.path)
 	}
 	for _, dir := range e.ExtraDirs {
@@ -192,6 +207,9 @@ func (e *Engine) collectTiered(ws []string, match func(string) bool, fileKeeps f
 				return filepath.SkipDir // .git and the like, as SearchRankedFiltered does
 			}
 			if !d.IsDir() && strings.HasSuffix(p, ".md") {
+				if bothFull() {
+					return filepath.SkipAll // both buckets are full: stop this walk entirely
+				}
 				scanFile(p)
 			}
 			return nil
@@ -199,31 +217,31 @@ func (e *Engine) collectTiered(ws []string, match func(string) bool, fileKeeps f
 	}
 	if messages {
 		for _, d := range o.days {
+			if bothFull() {
+				break
+			}
 			scanFile(d.path)
 		}
 	}
 	for _, d := range o.moments {
+		if bothFull() {
+			break
+		}
 		scanFile(d.path)
 	}
 	return out
 }
 
-// derivedQuota is the maximum number of derived-layer hits a limit-sized result may carry: at most a quarter of
-// limit, with a floor of two whenever limit >= 2 and the derived layer has hits (the floor that keeps curated
-// pages from being starved by a flood of original lines). limit < 2 uses the single-slot original-first boundary;
-// callers cut the cap to the available count and backfill spare slots across layers.
+// derivedQuota is the maximum number of derived-layer hits a limit-sized result may carry. The derived share is
+// the quarter share with a floor of two in the normal range, but it is never allowed to eat more than half the
+// slots (the original-first goal): d = min(max(limit/4, 2), limit/2). Thus limit 1 -> 0 (the single slot is
+// original-first), limit 2-3 -> 1, limit 4-11 -> 2, limit >= 12 -> limit/4. Callers cut the cap to the available
+// count and backfill spare slots across layers.
 func derivedQuota(limit, derivedAvailable int) int {
 	if limit <= 0 || derivedAvailable <= 0 {
 		return 0
 	}
-	if limit == 1 {
-		return 0
-	}
-	d := limit / 4
-	if d < 2 {
-		d = 2
-	}
-	return min(d, limit)
+	return min(max(limit/4, 2), limit/2)
 }
 
 // rankLayerForRelaxed orders one layer's candidates for the relaxed OR result: matched-word count descending,
@@ -313,7 +331,7 @@ func (e *Engine) searchTiered(query string, messages bool, limit int, skipPath f
 	}
 
 	andHits := e.collectTiered(ws, matcher(query), func(lowered string) bool { return hasAll(lowered, ws) },
-		messages, limit, skipPath, skip)
+		messages, limit, false, skipPath, skip)
 	if len(andHits) > 0 {
 		report.Hits = selectTiered(andHits, limit, false)
 		return report
@@ -327,7 +345,7 @@ func (e *Engine) searchTiered(query string, messages bool, limit int, skipPath f
 	// final cap; the pool stays bounded to keep the degraded path cheap.
 	pool := max(limit*6, 120)
 	orHits := e.collectTiered(ws, orLineMatcher(ws), func(lowered string) bool { return hasAny(lowered, ws) },
-		messages, pool, skipPath, skip)
+		messages, pool, true, skipPath, skip)
 	if len(orHits) == 0 {
 		return report
 	}

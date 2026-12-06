@@ -263,6 +263,30 @@ func TestSearchTieredQuotaBackfill(t *testing.T) {
 	})
 }
 
+// TestSearchTieredSmallLimitKeepsAnOriginal pins the refined small-limit boundary: at limit 2-3 the derived cap
+// is half the slots (derivedQuota = min(max(limit/4, 2), limit/2)), so a tiny result always keeps an original and
+// its first hit is an original record.
+func TestSearchTieredSmallLimitKeepsAnOriginal(t *testing.T) {
+	e, dir := tierTestEngine(t)
+	tierWrite(t, dir, filepath.Join(KindTopic, "topic-small", "summary.md"),
+		"derived smallterm line one\nderived smallterm line two\nderived smallterm line three\n")
+	tierWrite(t, dir, filepath.Join(KindChat, "chat-small", "messages", "2026-01-10.md"),
+		"original smallterm chat line one\noriginal smallterm chat line two\n")
+	for _, limit := range []int{2, 3} {
+		rep := e.searchTiered("smallterm", true, limit, nil)
+		o, d := tierLayerCounts(rep.Hits)
+		if len(rep.Hits) != limit {
+			t.Fatalf("limit %d: got %d hits, want %d", limit, len(rep.Hits), limit)
+		}
+		if o < 1 || d > limit/2 {
+			t.Fatalf("limit %d: counts original=%d derived=%d; want at least one original and derived <= %d", limit, o, d, limit/2)
+		}
+		if rep.Hits[0].Layer != layerOriginal {
+			t.Fatalf("limit %d: first hit is %s, want an original record", limit, rep.Hits[0].Layer.tag())
+		}
+	}
+}
+
 // TestSearchTieredFallbackOrdering checks the relaxed OR order: matched-word count first, then recency, with the
 // fallback marker visible in the rendered tool output.
 func TestSearchTieredFallbackOrdering(t *testing.T) {
@@ -407,8 +431,8 @@ func TestDerivedQuotaBoundaries(t *testing.T) {
 	}{
 		{0, 10, 0},
 		{1, 10, 0},
-		{2, 10, 2},
-		{3, 10, 2},
+		{2, 10, 1},
+		{3, 10, 1},
 		{4, 10, 2},
 		{7, 10, 2},
 		{8, 10, 2},
@@ -417,7 +441,7 @@ func TestDerivedQuotaBoundaries(t *testing.T) {
 		{12, 10, 3},
 		{40, 100, 10},
 		{100, 100, 25},
-		{40, 1, 10}, // the cap is the quarter/floor quota; the caller cuts it to the available count
+		{40, 1, 10}, // the cap is the quota; the caller cuts it to the available count
 	}
 	for _, tc := range cases {
 		if got := derivedQuota(tc.limit, tc.available); got != tc.want {
