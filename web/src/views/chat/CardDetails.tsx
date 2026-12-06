@@ -14,6 +14,8 @@ import { closeCardDetails, forgetCardDetails, openCardDetails, useCardDetails } 
 
 /** The fold's fading last line (the class the chat's folded source message already ships). */
 const FADE = "[mask-image:linear-gradient(to_bottom,black_70%,transparent)]";
+/** A text shown by its end (`tail`): its first line fades instead, as more lies above. */
+const FADE_TOP = "[mask-image:linear-gradient(to_top,black_70%,transparent)]";
 
 /** A code-like text in a card: the code boxes' well, wrapped, never scrolling. */
 export const CODE_WELL = "rounded-control bg-inset px-2.5 py-2 font-mono text-submeta leading-relaxed whitespace-pre-wrap break-words text-ink-2 shadow-hairline";
@@ -65,7 +67,8 @@ const WORDS: Partial<Record<CardTextLook, string>> = {
 type DataAttributes = { [key: `data-${string}`]: string | boolean | undefined };
 
 /** A card's long text: `lines` whole lines of it (`tail`: its last lines, for what a terminal printed, whose end is
- *  what matters), the last fading, and Details for the whole when that cuts any of it. `outward`: words that will be
+ *  what matters), the last fading, and Details for the whole when that cuts any of it (`details={false}`: the card's
+ *  own Details hold the whole already). A plain text's empty lines are left out while folded. `outward`: words that will be
  *  sent for others to read, drawn so nothing that goes out is hidden (ui/Markdown.tsx `outward`). `render`: how its
  *  words are drawn when not plain (a command's output with its addresses as links), folded and whole alike. */
 export function CardText({
@@ -76,6 +79,7 @@ export function CardText({
   outward = false,
   lines = 3,
   tail = false,
+  details = true,
   render,
   className,
   testId,
@@ -88,6 +92,7 @@ export function CardText({
   outward?: boolean;
   lines?: 2 | 3 | 4;
   tail?: boolean;
+  details?: boolean;
   render?: (text: string) => ReactNode;
   className?: string;
   testId?: string;
@@ -95,19 +100,22 @@ export function CardText({
   const all = text.replace(/\s+$/, "");
   const rows = all.split("\n");
   const dropped = tail && rows.length > lines;
-  const visible = dropped ? rows.slice(-lines).join("\n") : all;
+  const shown = dropped ? rows.slice(-lines).join("\n") : all;
+  const visible = look === "text" ? shown.replace(/\n[ \t]*(?:\n[ \t]*)+/g, "\n") : shown;
   const clamp = useClamped<HTMLDivElement>(false, "y", visible);
-  const cut = dropped || clamp.cut;
+  // empty lines left out are something the card does not show: the exact text is one press away then too
+  const squeezed = visible !== shown;
+  const cut = dropped || squeezed || clamp.cut;
   const clampClass = lines === 2 ? "line-clamp-2" : lines === 4 ? "line-clamp-4" : "line-clamp-3";
   const words = (shown: string) => (look === "markdown" ? <Markdown text={shown} small compact outward={outward} /> : render ? render(shown) : shown);
   return (
     <div className={cx("flex min-w-0 flex-col", className)} data-card-text={id}>
       <div className={WELL[look]}>
-        <div ref={clamp.ref} data-card-text-folded={cut || undefined} className={cx(clampClass, cut && FADE, WORDS[look])} data-testid={testId} {...data}>
+        <div ref={clamp.ref} data-card-text-folded={cut || undefined} className={cx(clampClass, (dropped || clamp.cut) && (dropped ? FADE_TOP : FADE), WORDS[look])} data-testid={testId} {...data}>
           {words(visible)}
         </div>
       </div>
-      {cut && (
+      {cut && details && (
         <CardDetails id={id} title={title}>
           <WholeText text={all} look={look} outward={outward} render={render} />
         </CardDetails>

@@ -326,7 +326,7 @@ function ApprovalDetails({ ix, complex }: { ix: Interaction; complex: boolean })
   return (
     <>
       {/* the hub's sentence, a few lines of it: its whole text is in Details, with the rest */}
-      {context && <CardText id={`${ix.id}:context`} title={title} text={context} look={look} outward={outward} data-approval-context="" />}
+      {context && <CardText id={`${ix.id}:context`} title={title} text={context} look={look} outward={outward} details={false} data-approval-context="" />}
       <div className="flex flex-wrap items-center gap-x-2 text-label">
         {gated && <span data-gated-risk={gated.risk} className="text-ink-2">{gatedCommandRiskLabel(gated.risk)}</span>}
         <CardDetails id={`${ix.id}:details`} title={title} testId="approval-details-toggle">
@@ -381,6 +381,8 @@ function ToolPermissionDetails({ ix }: { ix: Interaction }) {
   const outward = ix.outward_write === true;
   const title = detailsTitle(ix);
   const inputText = hasInput ? JSON.stringify(input, null, 2) : "";
+  // the card's Details hold the whole lead with the raw input: the lead offers none of its own then
+  const leadInDetails = Boolean(lead) && (hasInput || look === "markdown");
   return (
     <>
       {reason && <p className="text-meta leading-relaxed whitespace-pre-wrap text-ink-2">{reason}</p>}
@@ -431,7 +433,7 @@ function ToolPermissionDetails({ ix }: { ix: Interaction }) {
         </div>
       )}
       {extraShown && <p className="text-label leading-relaxed whitespace-pre-wrap text-ink-2">{extra}</p>}
-      {lead && <CardText id={`${ix.id}:lead`} title={title} text={lead} look={look} outward={outward} data-approval-lead="" />}
+      {lead && <CardText id={`${ix.id}:lead`} title={title} text={lead} look={look} outward={outward} details={!leadInDetails} data-approval-lead="" />}
       {/* nothing else says what it asks: its parameters, a few lines of them */}
       {!hasPreview && hasInput && <CardText id={`${ix.id}:input`} title={title} text={inputText} look="code" lines={4} data-permission-input="" />}
       {/* the raw parameters (and a Markdown text's source) under Details, where there is something to say beside them */}
