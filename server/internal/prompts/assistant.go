@@ -1093,12 +1093,13 @@ type Relay struct {
 	Quote *RelayQuote
 }
 
-// RelayQuote is the owner's message a relay carries: its id, when and in which conversation they wrote it, the
-// conversations that passed it on after that one (oldest first), and the text verbatim. ParseRelayQuoteID reads the id back.
+// RelayQuote is the owner's message a relay carries: its id, and in words whoever reads that chat can read, when the
+// owner wrote it by their own clock and what the conversation they wrote it in is called (empty when Persona has no
+// name for it, which leaves the place unsaid rather than print an id). The text is verbatim. ParseRelayQuoteID reads
+// the id back from the block's attribute.
 type RelayQuote struct {
 	Part                 bool // the text is an excerpt from the source message
 	ID, At, Conversation string
-	Via                  []string
 	Text                 string
 }
 

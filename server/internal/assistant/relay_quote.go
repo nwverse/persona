@@ -402,16 +402,53 @@ func quoteExcerpt(text, words string) string {
 	return ""
 }
 
+// quoteWords are the words a relayed quote says where and when the owner wrote it in: what the conversation they
+// wrote it in is called, and their own clock. Whoever reads that chat reads this block, so it says no ids (the card
+// audit's P6, the owner 2026-12-06). The zero value names no conversation and reads UTC.
+type quoteWords struct {
+	titles map[string]shownTitle
+	main   string
+	zone   *time.Location
+}
+
+// quoteWords is how a relay carrying quote says its where and when; without one there is nothing to say.
+func (s *Service) quoteWords(ctx context.Context, quote *relayRequest) quoteWords {
+	if quote == nil {
+		return quoteWords{}
+	}
+	titles, _ := s.conversationTitles()
+	return quoteWords{titles: titles, main: s.settings(ctx).Main, zone: s.location(ctx)}
+}
+
+// name is what conversation id is called, "" when Persona has no name for it: the sentence then leaves the place
+// out, because an id tells whoever reads the chat nothing.
+func (w quoteWords) name(id string) string {
+	switch {
+	case id == "":
+		return ""
+	case id == w.main:
+		return mainConversationName
+	}
+	return w.titles[id].title
+}
+
+// when is the moment the owner wrote it, on their own clock and written as they read a time.
+func (w quoteWords) when(at time.Time) string {
+	zone := w.zone
+	if zone == nil {
+		zone = time.UTC
+	}
+	local := at.In(zone)
+	return fmt.Sprintf("%d月%d日 %02d:%02d", local.Month(), local.Day(), local.Hour(), local.Minute())
+}
+
 // relayQuoteOf is the quote as the receiver reads it (assistant/relay.md).
-func relayQuoteOf(req *relayRequest) *prompts.RelayQuote {
+func relayQuoteOf(req *relayRequest, w quoteWords) *prompts.RelayQuote {
 	if req == nil {
 		return nil
 	}
-	q := &prompts.RelayQuote{ID: req.reference(), Part: req.Part, At: req.At.UTC().Format("2006-01-02 15:04 UTC"), Conversation: req.Conversation, Text: req.Text}
-	if len(req.Via) > 1 { // the first passed it on from where the owner wrote it: already named
-		q.Via = slices.Clone(req.Via[1:])
-	}
-	return q
+	return &prompts.RelayQuote{ID: req.reference(), Part: req.Part, At: w.when(req.At),
+		Conversation: w.name(req.Conversation), Text: req.Text}
 }
 
 // quoteNote is what a send's result says about the quote it carried.

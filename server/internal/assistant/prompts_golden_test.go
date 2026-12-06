@@ -79,7 +79,7 @@ func TestGoldenSessionTitleHinted(t *testing.T) {
 
 func TestGoldenRelay(t *testing.T) {
 	golden(t, "relay", relayText(relayMsg{From: "b2e4d6f8-0000-4000-8000-000000000002", FromTitle: `1101 | 研究 | "示例"<主题>`,
-		Tool: "conversation_send", Text: "示例消息：把结果整理一下", Hop: 2}))
+		Tool: "conversation_send", Text: "示例消息：把结果整理一下", Hop: 2}, quoteWords{}))
 }
 
 func TestGoldenRelayQuote(t *testing.T) {
@@ -88,10 +88,17 @@ func TestGoldenRelayQuote(t *testing.T) {
 		Conversation: "b2e4d6f8-0000-4000-8000-000000000001", MessageID: "msg-1",
 		Via: []string{"b2e4d6f8-0000-4000-8000-000000000001", "b2e4d6f8-0000-4000-8000-000000000003"},
 	}}
-	msg := relayMsg{From: q.Conversation, FromTitle: "Persona", Tool: "conversation_send", Text: "示例消息：这件交给你", Hop: 1, Quote: &q}
-	golden(t, "relay.quote", relayText(msg))
+	msg := relayMsg{From: q.Conversation, FromTitle: "主对话", Tool: "conversation_send", Text: "示例消息：这件交给你", Hop: 1, Quote: &q}
+	// What whoever reads the receiving chat reads: the owner's own clock, the conversation by name. Both are passed
+	// in, so the output depends on neither the machine's zone nor a title book.
+	shanghai, err := time.LoadLocation("Asia/Shanghai")
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := quoteWords{main: q.Conversation, zone: shanghai}
+	golden(t, "relay.quote", relayText(msg, w))
 	q.Text, q.Part, q.PartRef = "把导出修好", true, "example-part-id"
-	golden(t, "relay.quote_part", relayText(msg))
+	golden(t, "relay.quote_part", relayText(msg, w))
 }
 
 func TestGoldenTaskPrompt(t *testing.T) {
