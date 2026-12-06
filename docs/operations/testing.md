@@ -363,7 +363,11 @@ repair worker may not edit baselines (`docs/operations/main-verification.md`), s
   raised or added so that it gives more room than there, fails unless it followed code that moved
   (`scripts/test/name_freezes.py moves`; `docs/server/architecture.md` "The rules and their checks"). A record a move
   exports, a struct type with an unexported name or no exported field that moved into another of those packages, moves
-  with its code, less the records the move unexported; a new record does not.
+  with its code, less the records the move unexported; a new record does not. At merge time `changed_ratchets.py` holds
+  the domain baseline to the same carry, which `merge-pr.sh`'s own copy of archguard counts on the merge
+  (`TestDomainCarry`): the record lines of the packages the change moved files between may rise together by it and no
+  more, and the records the merge's code counts there may not pass the base's count and it; every other line still
+  never rises.
   check-fast's diff mode sets it to its merge base for the repo-wide guards, while the hosted server lane, a shallow
   clone without it, holds them to the baseline only.
 - **With no base, only the baseline holds**, so a full-tree run on `main` checks only `count > baseline`. There is no fallback to
