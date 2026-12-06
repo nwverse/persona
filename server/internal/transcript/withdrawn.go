@@ -134,23 +134,17 @@ func (t *branchTree) drainFlips(slices ...[]proto.Item) {
 	t.flips = nil
 }
 
-// Unanswered is the newest message of the user's when nothing but its own attachments was written since (UUID, its
-// words as an item shows them, and the line's time): what a turn Claude Code took back leaves, and also what a turn
-// just started looks like. Only the terminal tells the two apart (node/withdrawn.go).
-type Unanswered struct {
-	UUID string
-	Text string
-	At   time.Time
-}
-
-// Unanswered: see the type. False when the newest message was answered, withdrawn already, on an abandoned branch, or
-// something was written since that did not grow from it.
-func (f *File) Unanswered() (Unanswered, bool) {
+// Unanswered is the newest message of the user's when nothing but its own attachments was written since: its line
+// (uuid), its words as an item shows them, and the line's time. That is what a turn Claude Code took back leaves, and
+// also what a turn just started looks like: only the terminal tells the two apart (node/withdrawn.go). False when the
+// newest message was answered, withdrawn already, on an abandoned branch, or something was written since that did not
+// grow from it.
+func (f *File) Unanswered() (uuid, text string, at time.Time, ok bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	t := f.tree
 	if t == nil || len(t.recs) == 0 {
-		return Unanswered{}, false
+		return "", "", time.Time{}, false
 	}
 	last := t.recs[len(t.recs)-1].uuid
 	for i := len(t.recs) - 1; i >= 0; i-- {
@@ -159,18 +153,17 @@ func (f *File) Unanswered() (Unanswered, bool) {
 			continue
 		}
 		if t.hidden[r.uuid] || t.withdrawn[r.uuid] || !t.under(last, r.uuid) || !t.bare(r.uuid) {
-			return Unanswered{}, false
+			return "", "", time.Time{}, false
 		}
-		u := Unanswered{UUID: r.uuid, At: r.ts}
 		for _, it := range f.items {
 			if userMessage(it) && uuidOf(it.ID) == r.uuid {
-				u.Text = it.Text
+				text = it.Text
 				break
 			}
 		}
-		return u, true
+		return r.uuid, text, r.ts, true
 	}
-	return Unanswered{}, false
+	return "", "", time.Time{}, false
 }
 
 // Withdraw is told by the node that Claude Code took back the message on the line uuid: the terminal shows its words

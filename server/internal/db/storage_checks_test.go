@@ -61,7 +61,8 @@ func assertCheck(t *testing.T, set, name string, want ...string) {
 func TestStorageChecksMatchTheCode(t *testing.T) {
 	assertCheck(t, "hub", "bus_identities_role_check", bus.RoleManager)
 	for _, set := range []string{"hub", "manager"} {
-		assertCheck(t, set, "sent_messages_state_check", SendStateSending, SendStateDelivered, SendStateUnknown, SendStateLater)
+		// sent_messages_state_check, widened by 'withdrawn' (#24231) under this name
+		assertCheck(t, set, "sent_messages_send_state_check", SendStateSending, SendStateDelivered, SendStateUnknown, SendStateLater, SendStateWithdrawn)
 	}
 	assertCheck(t, "manager", "todo_pr_followups_state_check", "", repository.ReviewOpen, repository.ReviewClosed, repository.ReviewMerged)
 	assertCheck(t, "manager", "todo_pr_followups_watch_status_check", "", repository.PRFollowupWatchActive, repository.PRFollowupWatchHostNotConnected)

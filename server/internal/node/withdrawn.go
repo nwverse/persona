@@ -150,13 +150,13 @@ func (n *Node) lookOnce(id, pane string) bool {
 		return true
 	}
 	_ = n.refresh(id, f) // the lines written up to now, pushed first (it takes the push lock itself)
-	u, ok := f.Unanswered()
+	line, _, at, ok := f.Unanswered()
 	if !ok {
 		return true // answered, interrupted after a reply began, or a message after it: Claude went on
 	}
 	// A verdict made before (the hub handed its record back after a restart): the file is told again, no new look.
-	if r, ok := n.echoes.byLine(id, u.UUID); ok && !r.Withdrawn.IsZero() {
-		n.withdrawn(id, f, u, "", pane, false)
+	if r, ok := n.echoes.byLine(id, line); ok && !r.Withdrawn.IsZero() {
+		n.withdrawn(id, f, line, at, "", pane, false)
 		return true
 	}
 	unlock, free := n.typing.tryLock(id)
@@ -179,23 +179,23 @@ func (n *Node) lookOnce(id, pane string) bool {
 	if !in.Box || !in.Draft || in.Text == "" {
 		return false // not (yet) put back; or someone emptied the box
 	}
-	raw, ok := withdrawnWords(n.transcriptPath(id), u.UUID)
+	raw, ok := withdrawnWords(n.transcriptPath(id), line)
 	if !ok {
 		return true // a message the box cannot show as its words (pictures pasted in the terminal): no verdict
 	}
 	if !screen.WithdrawnBoxHolds(in.Text, raw) {
 		return false
 	}
-	n.withdrawn(id, f, u, raw, pane, true)
+	n.withdrawn(id, f, line, at, raw, pane, true)
 	return true
 }
 
-// withdrawn carries a verdict out: the file, the hub (items with the new token, the send's record), the status. seen:
-// the terminal showed it now (else a record from before says so).
-func (n *Node) withdrawn(id string, f *transcript.File, u transcript.Unanswered, raw, pane string, seen bool) {
+// withdrawn carries a verdict on the message on transcript line `line` (sent at `at`) out: the file, the hub (items with
+// the new token, the send's record), the status. seen: the terminal showed it now (else a record from before says so).
+func (n *Node) withdrawn(id string, f *transcript.File, line string, at time.Time, raw, pane string, seen bool) {
 	mu := n.pushLock(id)
 	mu.Lock()
-	span, ok := f.Withdraw(u.UUID)
+	span, ok := f.Withdraw(line)
 	if ok {
 		n.pushItems(id, nil, span) // the token moved: the apps read the chat again, with the mark
 	}
@@ -203,12 +203,12 @@ func (n *Node) withdrawn(id string, f *transcript.File, u transcript.Unanswered,
 	if !ok {
 		return
 	}
-	w := withdrawnTurn{line: u.UUID, raw: raw, at: u.At}
+	w := withdrawnTurn{line: line, raw: raw, at: at}
 	if seen {
 		w.pane = pane // its words are in that box now
 	}
 	n.withdraws.set(id, w)
-	if r, ok := n.echoes.markWithdrawn(id, u.UUID, time.Now()); ok && seen {
+	if r, ok := n.echoes.markWithdrawn(id, line, time.Now()); ok && seen {
 		n.notifyEcho(r)
 	}
 	n.forgetMeta(n.transcriptPath(id)) // the session list's quick read: the turn is over

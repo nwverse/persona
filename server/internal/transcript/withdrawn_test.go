@@ -56,7 +56,7 @@ func TestAMessageWithANewOneBesideItWasWithdrawn(t *testing.T) {
 	if !strings.HasSuffix(span.History, wtoken("u2")) || strings.Contains(span.History, ".r") {
 		t.Fatalf("history %q: one withdrawn message, no branch gone back over", span.History)
 	}
-	if _, ok := f.Unanswered(); ok {
+	if _, _, _, ok := f.Unanswered(); ok {
 		t.Fatal("the newest message was answered")
 	}
 }
@@ -136,7 +136,7 @@ func TestOnlyAMessageWithNothingUnderItIsWithdrawn(t *testing.T) {
 			under(l)
 			f := NewFile(writeLines(t, l))
 			f.RefreshSpan()
-			if _, ok := f.Unanswered(); ok {
+			if _, _, _, ok := f.Unanswered(); ok {
 				t.Fatal("Unanswered: something grew from the message")
 			}
 			if _, ok := f.Withdraw("u2"); ok {
@@ -162,9 +162,9 @@ func TestNodeToldWithdraw(t *testing.T) {
 	p := writeLines(t, l)
 	f := NewFile(p)
 	_, before, _ := f.RefreshSpan()
-	u, ok := f.Unanswered()
-	if !ok || u.UUID != "u2" || u.Text != "二" || u.At.IsZero() {
-		t.Fatalf("Unanswered %+v %v", u, ok)
+	uuid, text, at, ok := f.Unanswered()
+	if !ok || uuid != "u2" || text != "二" || at.IsZero() {
+		t.Fatalf("Unanswered %q %q %v %v", uuid, text, at, ok)
 	}
 	if _, ok := f.Withdraw("u1"); ok {
 		t.Fatal("an answered message was withdrawn")
@@ -177,7 +177,7 @@ func TestNodeToldWithdraw(t *testing.T) {
 	if !f.IsWithdrawn("u2") {
 		t.Fatal("IsWithdrawn")
 	}
-	if _, ok := f.Unanswered(); ok {
+	if _, _, _, ok := f.Unanswered(); ok {
 		t.Fatal("a withdrawn message is not waiting for an answer")
 	}
 	if _, ok := f.Withdraw("u2"); ok {
@@ -229,7 +229,7 @@ func TestWithdrawNeedsTheMessageToBeTheEnd(t *testing.T) {
 	l.awaySummary("s1", "t1", 5)
 	f := NewFile(writeLines(t, l))
 	f.RefreshSpan()
-	if _, ok := f.Unanswered(); ok {
+	if _, _, _, ok := f.Unanswered(); ok {
 		t.Fatal("Unanswered with a line written beside the message")
 	}
 	if _, ok := f.Withdraw("u2"); ok {
