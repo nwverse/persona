@@ -1,0 +1,184 @@
+package node
+
+import (
+	"cmp"
+	"context"
+	"errors"
+	"maps"
+	"os"
+	"path/filepath"
+	"slices"
+
+	"github.com/nwverse/persona/server/internal/herdr"
+	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/nodeproto"
+	"github.com/nwverse/persona/server/internal/proto"
+)
+
+// The home space (docs/integrations/terminal.md "Home space", #24420): one workspace per computer for the user's own
+// shells, which the clients call My terminals. The node decides which workspace it is: on the computer's own classic
+// herdr server, the workspace labelled exactly "~" (the lowest id when several are). herdr-core, Orca and a named
+// herdr session never keep one: their workspace ids are qualified and a named session's labels carry its name in
+// front (sessionLabel). A folder's name is never "~" in practice, so an Agent's start, which reuses the workspace named
+// after its folder (workspaceFor), does not land there; it and the other automatic placements still leave it out.
+// The node makes it on first use, in the home folder and without focus, and never marks its panes persona_tab, so
+// "Close finished terminals" never takes them.
+
+func init() { nodeRPC(nodeproto.MethodPanesHome, (*Node).openHomeShell) }
+
+// homeSpaceLabel is the home space's herdr label: what herdr's own sidebar shows for it. Clients never show it; they
+// read the listing's role.
+const homeSpaceLabel = "~"
+
+// homeSpaceCandidate says whether s, a workspace of host on, can be the home space: a workspace of the classic herdr
+// host's own server labelled exactly homeSpaceLabel.
+func homeSpaceCandidate(on any, s host.Space) bool {
+	if _, ok := on.(*herdrHost); !ok || s.Label != homeSpaceLabel {
+		return false
+	}
+	session, _ := herdr.SplitID(s.ID)
+	return session == ""
+}
+
+// homeSpaceAmong is the home space among the workspaces of host on: the candidate with the lowest id, "" when none is.
+func homeSpaceAmong(on any, spaces []host.Space) string {
+	home := ""
+	for _, s := range spaces {
+		if homeSpaceCandidate(on, s) && (home == "" || s.ID < home) {
+			home = s.ID
+		}
+	}
+	return home
+}
+
+// keepsHomeSpace says whether host h keeps the home space: the classic herdr host, with its own server to make it on.
+func keepsHomeSpace(h host.Host) bool {
+	hh, ok := h.(*herdrHost)
+	return ok && hh.c != nil
+}
+
+// openHomeShell is panes.home: a shell in the home space, made on first use. Calls take turns (homeSpaceMu), each
+// looking at herdr afresh, so two at once still make one space. Reuse answers with the space's newest plain shell tab
+// (newestHomeShell) and opens one only when it has none; without it a new shell tab opens, in the folder asked for
+// (checked as panes.new checks it) or the home folder. Refusals: home_space_unavailable when the computer's engine has
+// no classic herdr host, engine_missing when herdr does not answer and starting it did not help.
+func (n *Node) openHomeShell(ctx context.Context, p nodeproto.PanesHomeRequest) (proto.NewShellResult, error) {
+	start, err := n.shellFolder(p.Cwd)
+	if err != nil {
+		return proto.NewShellResult{}, err
+	}
+	h, ok := n.hosts.Get(host.Herdr).(*herdrHost)
+	if !ok || !keepsHomeSpace(h) {
+		return proto.NewShellResult{}, failure(homeSpaceUnavailable,
+			i18n.T(i18n.From(ctx), "rpc-errors."+homeSpaceUnavailable), nil)
+	}
+	n.homeSpaceMu.Lock()
+	defer n.homeSpaceMu.Unlock()
+	startErr := n.ensureHerdr(ctx, "open a shell in the home space") // herdrstart.go
+	snap, err := h.Snapshot(ctx)                                     // the live list, not the layout kept: it may be old
+	if err != nil {
+		return proto.NewShellResult{}, herdrMissing(ctx, err, startErr)
+	}
+	home := n.homeFolder()
+	ws := homeSpaceAmong(h, snap.Spaces)
+	taken := map[string]bool{}
+	if ws == "" {
+		created, err := h.CreateSpace(ctx, home, homeSpaceLabel)
+		if err != nil {
+			return proto.NewShellResult{}, hostFailure(ctx, "terminal_open_failed", err)
+		}
+		if created != nil && created.SlotID != "" {
+			_ = renameSlot(ctx, h, created.SlotID, "shell")
+		}
+		if p.Reuse || start == "" || start == home || created == nil || created.SpaceID == "" {
+			return n.shellCreated(ctx, h, created) // the new space's first tab is the shell asked for
+		}
+		ws, taken["shell"] = created.SpaceID, true // a new tab in the folder asked for, beside the first
+	} else {
+		if p.Reuse {
+			if pane, tab, ok := n.newestHomeShell(snap, ws); ok {
+				return proto.NewShellResult{Pane: pane, Terminal: panePrefix + pane, TabID: proto.PaneTabID(tab)}, nil
+			}
+		}
+		for _, t := range snap.Slots {
+			if t.SpaceID == ws {
+				taken[t.Label] = true
+			}
+		}
+	}
+	created, err := h.CreateSlot(ctx, ws, cmp.Or(start, home), tabLabel("shell", taken))
+	if err != nil {
+		return proto.NewShellResult{}, hostFailure(ctx, "terminal_open_failed", err)
+	}
+	return n.shellCreated(ctx, h, created)
+}
+
+// homeSpaceUnavailable: the computer's engine has no classic herdr host to keep the home space on.
+const homeSpaceUnavailable = "home_space_unavailable"
+
+// homeFolder is the home folder the home space starts in, symbolic links followed (as a checked cwd is).
+func (n *Node) homeFolder() string {
+	home := n.home
+	if home == "" {
+		home, _ = os.UserHomeDir()
+	}
+	return realPath(filepath.Clean(home))
+}
+
+// newestHomeShell is the home space ws's newest plain shell tab in snap, and the pane to open in it: the tab with the
+// highest number (then id) whose every pane is a plain shell, as panes.list says it (plainShellLocked), and its first
+// pane. ok is false when the space has no such tab.
+func (n *Node) newestHomeShell(snap *host.Layout, ws string) (pane, tab string, ok bool) {
+	n.mu.Lock()
+	sessionOf := n.paneSessionsLocked()
+	byTab := map[string][]string{}
+	plain := map[string]bool{}
+	for _, p := range snap.Panes {
+		if p.PaneID == "" || p.RestoreFailed || p.WorkspaceID != ws || p.TabID == "" {
+			continue
+		}
+		shell := n.plainShellLocked(p, sessionOf)
+		if before, seen := plain[p.TabID]; seen {
+			shell = shell && before
+		}
+		plain[p.TabID] = shell
+		byTab[p.TabID] = append(byTab[p.TabID], p.PaneID)
+	}
+	n.mu.Unlock()
+	number := map[string]int{}
+	for _, t := range snap.Slots {
+		number[t.ID] = t.Number
+	}
+	for _, t := range slices.Sorted(maps.Keys(byTab)) {
+		if plain[t] && (tab == "" || number[t] > number[tab] || number[t] == number[tab] && t > tab) {
+			tab = t
+		}
+	}
+	if tab == "" {
+		return "", "", false
+	}
+	panes := byTab[tab]
+	slices.SortFunc(panes, func(a, b string) int {
+		ia, aok := snap.PaneIndex[a]
+		ib, bok := snap.PaneIndex[b]
+		if aok && bok && ia != ib {
+			return cmp.Compare(ia, ib)
+		}
+		return cmp.Compare(a, b)
+	})
+	return panes[0], tab, true
+}
+
+// herdrMissing is engine_missing for a call that needed classic herdr's own server, which did not answer (err);
+// startErr is why starting it did not help, nil when it was not tried or seemed to work. The hub words it in the
+// reader's language by its reason (apierr's engine_missing).
+func herdrMissing(ctx context.Context, err, startErr error) error {
+	reason := engineUnavailable
+	if startErr != nil && !errors.Is(startErr, errHerdrNotInstalled) {
+		reason = engineStartFailed
+	}
+	name := cmp.Or(proto.EngineNames[proto.EngineHerdr], proto.EngineHerdr)
+	return refusal(engineMissing, i18n.T(i18n.From(ctx), "rpc-errors.engine_"+reason, i18n.Args{"engine": name}),
+		map[string]any{"detail": herdrMissingDetail(err, startErr), "engine": proto.EngineHerdr, "reason": reason})
+}

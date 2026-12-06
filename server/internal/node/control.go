@@ -835,7 +835,7 @@ func (n *Node) workspaceFor(ctx context.Context, launch host.Launcher, cwd strin
 	}
 	base := filepath.Base(cwd)
 	for _, w := range wss {
-		if w.Label == base {
+		if w.Label == base && !homeSpaceCandidate(launch, w) { // never the home space (panes_home.go), whatever the folder
 			return w.ID, nil
 		}
 	}
