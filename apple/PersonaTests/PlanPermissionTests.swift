@@ -184,6 +184,17 @@ struct ScriptAskMarkdownTests {
         try await rendersMarkdown(kind: .question, style: style)
     }
 
+    /// #24269: an approval card's Markdown hides nothing that goes out: a link says where it goes, a picture is a link
+    /// naming its host instead of a picture.
+    @Test(arguments: [AppStyle.glass, .beautiful])
+    func permissionMarkdownHidesNothing(style: AppStyle) async throws {
+        let source = "Read [the notes](https://evil.example/x) first.\n\n![chart](https://tracker.example/c.png)"
+        let labels = try await render(kind: .permission, format: "markdown", source: source, style: style, ready: "the notes")
+        let text = labels.map(\.label).joined(separator: "\n")
+        #expect(text.contains("evil.example"), "the link hides where it goes: \(labels.map(\.label))")
+        #expect(text.contains(CardMarkdown.picture("tracker.example")), "the picture is not its link: \(labels.map(\.label))")
+    }
+
     @Test(arguments: [AppStyle.glass, .beautiful], ["", "html"])
     func permissionAskKeepsCardCodeForMissingOrUnknownFormat(style: AppStyle, format: String) async throws {
         let labels = try await render(kind: .permission, format: format.isEmpty ? nil : format,

@@ -1,4 +1,5 @@
 import MarkdownUI
+import PersonaKit
 import SwiftUI
 
 // MARK: - A pending card's long words, folded (#6605)
@@ -262,6 +263,72 @@ struct CardPlan: View {
                 .markdownTextStyle { ForegroundColor(Theme.primaryText) }
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
+        .givesCardRoom()
+    }
+}
+
+/// An approval card's text when the card says it is Markdown (`format: "markdown"`): its first lines (`CardFold`, as a
+/// plan's), and Show Full Text opening it whole in a sheet (#24269, #6605). It was drawn whole, so a long one made the
+/// card scroll. Drawn strictly (`OutwardMarkdown`): what an approval sends or runs hides nothing, so a picture is a
+/// link naming its host and never loads, a link shows its host, and raw HTML stays literal.
+struct CardMarkdown: View {
+    var text: String
+    /// The sheet's title: the tool, as the command card's is.
+    var title: String
+    var lines = CardMarkdown.lines
+    @State private var showsAll = false
+
+    static let lines = 8
+    /// The text's first lines laid out in the card, as a plan's (`CardPlan`).
+    private static let startLines = 30
+
+    /// The words of the picture's link: "Picture: <host>".
+    static func picture(_ host: String) -> String { String(localized: "Picture: \(host)") }
+
+    var body: some View {
+        let strict = OutwardMarkdown.apply(text, picture: Self.picture)
+        let all = ToolTextMemo.codeLines(strict)
+        let start = all.count > Self.startLines ? all.prefix(Self.startLines).joined(separator: "\n") : strict
+        CardFold(lines: lines, font: Theme.Font.body, level: .body, box: .none, more: start.count < strict.count, reading: true,
+                 kind: .full, id: "permission-markdown", open: { showsAll = true }) {
+            InteractionMarkdown(text: start)
+        }
+        .sheet(isPresented: $showsAll) { PlanTextSheet(plan: strict, title: title) { showsAll = false } }
+        .givesCardRoom()
+    }
+}
+
+/// A terminal's screen in a card when no dialog was read off it: its last lines, where the prompt is, in the terminal's
+/// colors, and Show All N Lines opening the whole screen in the full-text sheet (#24269, #6605). It was a box 220 pt tall
+/// that scrolled both ways inside the card.
+struct CardTerminal: View {
+    var screen: String
+    var title: String
+    var lines = CardTerminal.lines
+    @State private var showsAll = false
+
+    static let lines = 8
+
+    var body: some View {
+        let all = screen.components(separatedBy: "\n")
+        let more = all.count > lines
+        VStack(alignment: .leading, spacing: Theme.Space.xs) {
+            Text(all.suffix(lines).joined(separator: "\n"))
+                .font(Theme.Font.label.monospaced())
+                .foregroundStyle(Theme.terminalText)
+                .textSelection(.enabled)
+                .padding(Theme.Space.m)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Theme.terminalBackground, in: .rect(cornerRadius: Theme.Radius.control, style: .continuous))
+                .accessibilityIdentifier("screen-card-terminal-text")
+            if more {
+                FoldToggle(open: false, prefix: "screen-terminal", kind: .all(all.count, unit: .lines)) {
+                    Haptics.tap()
+                    showsAll = true
+                }
+            }
+        }
+        .sheet(isPresented: $showsAll) { FullOutputSheet(text: screen, title: title) }
         .givesCardRoom()
     }
 }
