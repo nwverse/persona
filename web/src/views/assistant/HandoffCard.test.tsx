@@ -86,8 +86,13 @@ describe("the hand-off card", () => {
   it("shows the summary and an editable reply while the item waits for it, and Send confirms the item's suggestion with the edit", async () => {
     box.items = [open()];
     draw(<HandoffCard item={feed} />);
+    // the shell (card audit P1): what it waits for, the item on a line of its own, the question; the summary in Details
+    expect(host.querySelector("[data-card-head]")?.textContent).toContain("等你确认发回");
+    expect(host.querySelector("[data-card-head]")?.textContent).toContain("示例客户");
+    expect(host.textContent).toContain("这样回复？");
+    expect(host.textContent).not.toContain("示例客户要报价，已定周五");
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="handoff-card-recap"] button')!.click());
     expect(host.textContent).toContain("示例客户要报价，已定周五");
-    expect(host.textContent).toContain("以你的名义回复「示例客户」");
     const area = host.querySelector("textarea")!;
     expect(area.value).toBe("周五上午给你");
     const set = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!;
