@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	"github.com/nwverse/persona/server/internal/assistant/turnread"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/closeout"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -587,10 +588,10 @@ func (t Todo) waitReportedInTurn(items []proto.Item) bool {
 	}
 	// Older transcripts may lack timestamps. Require this turn's explicit closeout
 	// to reaffirm the same wait; a prior turn's declaration alone is insufficient.
-	reply := taskReplyItem(last)
+	reply := turnread.ReplyItem(last)
 	if reply.FullSize > 0 {
 		return false
 	}
-	c, _, ok := closeout.ParseForWait(turnReplyText(reply.Text, reply.FullSize > 0))
+	c, _, ok := closeout.ParseForWait(turnread.ReplyText(reply.Text, reply.FullSize > 0))
 	return ok && c.Waiting != "" && clip(oneLine(c.Waiting), 600) == t.WaitState.Reason
 }

@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/turnread"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/kb"
@@ -201,7 +202,7 @@ func (s *Service) outcomeAgents(ctx context.Context, t Todo) (out []outcomeAgent
 			continue
 		}
 		awaitingAnswer = awaitingAnswer || taskTurnAwaitingAnswer(items)
-		_, text := turnExchange(items)
+		_, text := turnread.Exchange(items)
 		cwd := a.Cwd
 		if listed {
 			if text == "" {

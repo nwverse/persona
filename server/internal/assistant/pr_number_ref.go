@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	"github.com/nwverse/persona/server/internal/assistant/turnread"
 	"github.com/nwverse/persona/server/internal/closeout"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -350,7 +351,7 @@ func (s *Service) reportedTaskPR(ctx context.Context, t Todo, current string) (p
 			}
 		}
 		from, source := taskTurnSource(t, items)
-		ask, text := turnExchange(items)
+		ask, text := turnread.Exchange(items)
 		if !ok || source != "" || from == "" && ask != "" && !sameRequest(ask, t.Notes) {
 			noPR = false
 			continue

@@ -62,6 +62,11 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 				"Applies to tasks opened from now on",
 			Value: "true or false",
 		},
+		"assistant.promise_check": {
+			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_promise_check"),
+			About: "on (the default): after a main or direction-lead reply with a narrow explicit follow-up promise and no recorded to-do, task dispatch, follow-up schedule or question card in the same turn, queue one advisory to record the work or explicitly decline it; never blocks or rewrites the reply",
+			Value: "true or false",
+		},
 		"assistant.approval_mirror_main": {
 			Title: "Show approvals in the main chat",
 			About: "on (the default): a non-private approval for a change in another Assistant conversation also appears in the main conversation; " +

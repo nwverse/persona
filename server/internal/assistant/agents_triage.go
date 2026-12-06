@@ -8,6 +8,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/assistant/turnread"
 	"github.com/nwverse/persona/server/internal/closeout"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -49,7 +50,7 @@ type triageOut struct {
 func (s *Service) triageTurnModel(ctx context.Context, v *workView, machine string, c proto.Session) (w *proto.WorkState, same bool, err error) {
 	ask, reply := s.triageRead(ctx, machine, c)
 	if reply == "" {
-		reply = turnReplyText(c.LastText, false)
+		reply = turnread.ReplyText(c.LastText, false)
 	}
 	if reply == "" {
 		return &proto.WorkState{}, false, nil
@@ -243,7 +244,7 @@ func (s *Service) triageRead(ctx context.Context, machine string, c proto.Sessio
 	if ok && t.read != nil && sameTurn(c, t.turn) {
 		return t.read.ask, t.read.reply
 	}
-	ask, reply, items, err := s.lastTurnRead(ctx, machine, c.SessionID)
+	ask, reply, items, err := turnread.Last(ctx, s, machine, c.SessionID)
 	var re *rpc.Error
 	if err != nil && !(errors.As(err, &re) && re.Code == proto.CodeNotLoaded) {
 		return "", ""
@@ -255,27 +256,6 @@ func (s *Service) triageRead(ctx context.Context, machine string, c proto.Sessio
 	}
 	s.work.mu.Unlock()
 	return ask, reply
-}
-
-// lastTurnOf is a session's latest turn: what the user asked in it ("" when none) and its last reply ("" when none);
-// err when the turn could not be read.
-func (s *Service) lastTurnOf(ctx context.Context, machine, sid string) (ask, answer string, err error) {
-	ask, answer, _, err = s.lastTurnRead(ctx, machine, sid)
-	return ask, answer, err
-}
-
-// lastTurnRead also retains the exact items, so a later asynchronous step cannot mistake a newer turn for this one.
-func (s *Service) lastTurnRead(ctx context.Context, machine, sid string) (ask, answer string, items []proto.Item, err error) {
-	var res struct {
-		Items []proto.Item `json:"items"`
-	}
-	cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
-	defer cancel()
-	if err := s.call(cctx, machine, DeviceSessionItems, map[string]any{"session_id": sid, "turns": 1, "lazy_images": true}, &res); err != nil {
-		return "", "", nil, err
-	}
-	ask, answer = turnExchange(res.Items)
-	return ask, answer, res.Items, nil
 }
 
 // clipMiddleRunes keeps a long text's first and last n runes: a last answer says what was done first and what is

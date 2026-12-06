@@ -13,6 +13,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/turnread"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -147,7 +148,7 @@ func (s *Service) infoTagTurnSettled(ctx context.Context, machine, sid string) {
 	if sess.Status == proto.StatusWorking {
 		return // a newer turn: tagged when it ends
 	}
-	ask, answer, err := s.lastTurnOf(ctx, machine, sid)
+	ask, answer, err := turnread.LastOf(ctx, s, machine, sid)
 	if err != nil {
 		return
 	}
