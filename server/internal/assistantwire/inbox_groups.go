@@ -2,11 +2,24 @@ package assistantwire
 
 import "time"
 
+// InboxItemKind names the kind of an Inbox item on the wire.
+type InboxItemKind string
+
+const (
+	InboxItemKindDM            InboxItemKind = "dm"
+	InboxItemKindGroup         InboxItemKind = "group"
+	InboxItemKindBot           InboxItemKind = "bot"
+	InboxItemKindMail          InboxItemKind = "mail"
+	InboxItemKindPost          InboxItemKind = "post"
+	InboxItemKindSystem        InboxItemKind = "system"
+	InboxItemKindAssistantPost InboxItemKind = "assistant_post"
+)
+
 // InboxExternalGroupMember is one lightweight Inbox row summary inside a read-only external_ref group.
 type InboxExternalGroupMember struct {
 	ID        ExternalInboxItemID `json:"id"`
 	Source    string              `json:"source"`
-	Kind      string              `json:"kind,omitempty"`
+	Kind      InboxItemKind       `json:"kind,omitempty"`
 	Title     string              `json:"title,omitempty"`
 	Sender    string              `json:"sender,omitempty"`
 	Tier      string              `json:"tier,omitempty"`

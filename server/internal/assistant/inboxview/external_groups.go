@@ -362,7 +362,7 @@ func GroupByExternalRef(rows []GroupRow, filterRef string, minItems int) []assis
 			a.group.Members = append(a.group.Members, assistantwire.InboxExternalGroupMember{
 				ID:        row.id,
 				Source:    row.source,
-				Kind:      row.kind,
+				Kind:      assistantwire.InboxItemKind(row.kind),
 				Title:     row.title,
 				Sender:    row.sender,
 				Tier:      row.tier,
