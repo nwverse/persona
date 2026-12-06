@@ -538,7 +538,7 @@ export function QuestionCard({ ix, canApprove, onAnswer }: { ix: Interaction; ca
           </dl>
         </div>
       )}
-      <div key={qi} data-question-answers className="flex flex-col gap-0.5" style={{ animation: `fade-up 300ms ${EASE} both` }}>
+      <div key={qi} className="flex flex-col gap-0.5" style={{ animation: `fade-up 300ms ${EASE} both` }}>
         {(q.options ?? []).map((o, i) => (
           <Choice key={o.label} on={(picked[qi] ?? []).includes(o.label)} multi={q.multi_select} label={o.label} desc={o.description} pick={picks[qi]?.length ? picks[qi].includes(o.label) : q.recommend === o.label} hint={keys.focused && i < 9 ? i + 1 : undefined} disabled={localOnly && o.action !== "defer"} onClick={() => toggle(o.label)} marker />
         ))}

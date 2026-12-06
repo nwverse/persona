@@ -94,10 +94,6 @@
    giving up the room, and fills only what it needs; expanded, it fills the chat column and the chat steps aside. Count
    meters use the small line token. */
 [data-chat-dock]:has(.assistant-action-tray) { max-height: var(--assistant-dock-open-max); }
-[data-chat-dock]:has([data-decision-pager]) { max-height: var(--assistant-dock-open-max); }
-[data-decision-pager] [data-question-answers] :is(button > span:last-child > span, input) {
-  font-size: var(--chat-body);
-}
 [data-chat-dock]:has(.assistant-action-tray[data-expanded]) { height: var(--kb-h); max-height: none; min-height: 0; }
 [data-chat-dock]:has(.assistant-action-tray[data-expanded]) > [data-chat-dock-above],
 [data-assistant-actionbar]:has(> .assistant-action-tray[data-expanded]),
