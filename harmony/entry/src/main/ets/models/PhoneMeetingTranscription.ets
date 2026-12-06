@@ -1,7 +1,7 @@
 import type { ClientModel } from './ClientModel';
 import type { HubRepository } from './HubRepository';
 import { Wire } from './Wire';
-import type { SpeechSetupOffer } from '../core/SpeechSetup';
+import type { HarmonySpeechSetupOffer } from '../core/SpeechSetup';
 import {
   buildSpeechSetupPostBody,
   parseSpeechSetup,
@@ -67,7 +67,7 @@ export class PhoneMeetingTranscription {
   @Trace quietAutoEnd:boolean=false;
   @Trace guardSaving:boolean=false;
   @Trace guardError:string='';
-  @Trace setupOffer:SpeechSetupOffer|undefined=undefined;
+  @Trace setupOffer:HarmonySpeechSetupOffer|undefined=undefined;
   private owner:ClientModel|undefined;
   private repo:HubRepository|undefined;
   private generation:number=0;

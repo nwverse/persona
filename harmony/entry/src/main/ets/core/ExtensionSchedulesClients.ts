@@ -13,7 +13,7 @@ export interface ExtensionScheduleLastRun {
   readonly ran_at?: string;
 }
 
-export interface ExtensionScheduleView {
+export interface HarmonyExtensionScheduleItem {
   readonly id: string;
   readonly title: string;
   readonly rule_text: string;
@@ -45,10 +45,10 @@ function readText(obj: Record<string, Object> | undefined, key: string): string 
   return typeof val === 'string' ? val.trim() : '';
 }
 
-export function parseExtensionSchedules(detail: Record<string, Object> | undefined | null): ExtensionScheduleView[] {
+export function parseExtensionSchedules(detail: Record<string, Object> | undefined | null): HarmonyExtensionScheduleItem[] {
   const root = asRecord(detail);
   if (!root || !Array.isArray(root['schedules'])) return [];
-  const out: ExtensionScheduleView[] = [];
+  const out: HarmonyExtensionScheduleItem[] = [];
   for (const item of root['schedules'] as Object[]) {
     const rec = asRecord(item);
     if (!rec) continue;
@@ -86,10 +86,10 @@ export function parseExtensionSchedules(detail: Record<string, Object> | undefin
 
 /**
  * Formats GMT offset minutes East of UTC identically to `scheduleGmtLabel` / `deviceGmtLabel`:
- * `0 -> "GMT"`, `480 -> "GMT+8"`, `330 -> "GMT+5:30"`, `-240 -> "GMT-4"`.
+ * `0 -> "GMT+0"`, `480 -> "GMT+8"`, `330 -> "GMT+5:30"`, `-240 -> "GMT-4"`.
  */
 export function formatScheduleGmtLabel(offsetMinutesEast: number): string {
-  if (!Number.isFinite(offsetMinutesEast) || offsetMinutesEast === 0) return 'GMT';
+  if (!Number.isFinite(offsetMinutesEast) || offsetMinutesEast === 0) return 'GMT+0';
   const sign = offsetMinutesEast > 0 ? '+' : '-';
   const absMinutes = Math.abs(Math.round(offsetMinutesEast));
   const hours = Math.floor(absMinutes / 60);
@@ -127,7 +127,7 @@ function formatDeviceLocalShortDateTime(at: Date, localeTag: string): string {
  *   `next_run` in the device timezone with an explicit GMT offset label for pre-`next_text` hubs.
  */
 export function formatExtensionScheduleNextSegment(
-  schedule: ExtensionScheduleView,
+  schedule: HarmonyExtensionScheduleItem,
   trFn: (key: string) => string,
   localeTag: string = 'en'
 ): string {
@@ -144,7 +144,7 @@ export function formatExtensionScheduleNextSegment(
 
 /** Formats the secondary summary line for one automatic run row in `extensionDetailPage`. */
 export function formatExtensionScheduleHint(
-  schedule: ExtensionScheduleView,
+  schedule: HarmonyExtensionScheduleItem,
   trFn: (key: string) => string,
   localeTag: string = 'en'
 ): string {

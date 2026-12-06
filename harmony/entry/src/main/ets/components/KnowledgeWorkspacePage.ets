@@ -1167,8 +1167,10 @@ export struct KnowledgeWorkspacePage {
                   }
                   .buttonStyle(ButtonStyleMode.TEXTUAL)
                   .backgroundColor(Color.Transparent)
-                  .constraintSize({ minHeight: PhoneStyle.groupedRowHeight(nativeEnvironment.fontScale) })
+                  .constraintSize({ minWidth: 44, minHeight: Math.max(44, PhoneStyle.groupedRowHeight(nativeEnvironment.fontScale)) })
+                  .responseRegion(ButtonStyles.barTouchRegion(Math.max(44, PhoneStyle.groupedRowHeight(nativeEnvironment.fontScale))))
                   .padding({ left: 4, right: 20 })
+                  .accessibilityText(tr('speech_setup_use_service').replace('{service}', this.meetingSpeech.setupOffer?.name || ''))
                   .onClick(() => {
                     Haptics.tap();
                     this.speechSetupOpen = true;

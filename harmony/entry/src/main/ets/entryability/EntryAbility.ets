@@ -35,7 +35,12 @@ import { activeRecordingsStore } from '../models/ActiveRecordingsStore';
 import { toastCenter } from '../models/ToastCenter';
 import { NativeRecording } from '../platform/NativeRecording';
 import { HttpFailure, HubTransport } from '../platform/HubTransport';
-import { meetingGuardEndFailureKey, parseMeetingGuardEndRequest } from '../core/MeetingGuard';
+import {
+  meetingGuardEndFailureKey,
+  meetingGuardOpenRouteJson,
+  parseMeetingGuardEndRequest,
+  parseMeetingGuardOpenRequest
+} from '../core/MeetingGuard';
 import { packTranscriptSnapshot } from '../platform/TranscriptSnapshotWorker';
 import { nativeNetResilience } from '../platform/NativeNetResilience';
 import type { NetResilienceEvent } from '../platform/NativeNetResilience';
@@ -101,6 +106,8 @@ export default class EntryAbility extends UIAbility {
   private visible: boolean = true;
   private pendingNotification: Record<string, Object> | undefined;
   private pendingMeetingGuardEnd: PendingMeetingGuardEnd | undefined;
+  private meetingGuardDispatching: boolean = false;
+  private meetingGuardSwitchedProfile: boolean = false;
   private pendingXiaoYiRoute: string = '';
   private pendingShareHandoffToken: string = '';
   private consumingShareHandoff: boolean = false;
@@ -180,6 +187,7 @@ export default class EntryAbility extends UIAbility {
       }
       if (model.ready && (model.connected || model.demo)) {
         this.reconcileBackgroundWorkOnResume();
+        this.dispatchMeetingGuardEnd();
       }
     });
     nativeFloatWindow.bindAbilityContext(this.context);
@@ -207,7 +215,8 @@ export default class EntryAbility extends UIAbility {
     deviceLook.initialize(this.context).catch(() => { deviceLook.error = 'device_look_storage_failed'; });
     this.receiveWant(want);
     this.receiveContinuation(want, launchParam);
-    if ((want.action === NOTIFICATION_ACTION || want.action === LIVE_VIEW_ACTION) && !this.pendingMeetingGuardEnd) {
+    if ((want.action === NOTIFICATION_ACTION || want.action === LIVE_VIEW_ACTION) &&
+      !this.pendingMeetingGuardEnd && !parseMeetingGuardOpenRequest(Wire.record(want.parameters))) {
       this.pendingNotification = Wire.record(want.parameters);
     }
     client.initialize(this.context).then(() => {
@@ -258,11 +267,17 @@ export default class EntryAbility extends UIAbility {
     const guardRecordingId = parseMeetingGuardEndRequest(params);
     if (guardRecordingId) {
       this.pendingNotification = undefined;
+      this.meetingGuardSwitchedProfile = false;
       this.pendingMeetingGuardEnd = {
         recordingId: guardRecordingId,
         profile: Wire.text(params, 'profile'),
         manager: Wire.text(params, 'manager')
       };
+      return;
+    }
+    if (parseMeetingGuardOpenRequest(params)) {
+      this.pendingNotification = undefined;
+      this.pendingXiaoYiRoute = meetingGuardOpenRouteJson(params);
       return;
     }
     nativeMeetingServices.receive(params);
@@ -334,7 +349,8 @@ export default class EntryAbility extends UIAbility {
     nativeEnvironment.update(this.context.config);
     this.receiveWant(want);
     this.receiveContinuation(want, launchParam);
-    if ((want.action === NOTIFICATION_ACTION || want.action === LIVE_VIEW_ACTION) && !this.pendingMeetingGuardEnd) {
+    if ((want.action === NOTIFICATION_ACTION || want.action === LIVE_VIEW_ACTION) &&
+      !this.pendingMeetingGuardEnd && !parseMeetingGuardOpenRequest(Wire.record(want.parameters))) {
       this.pendingNotification = Wire.record(want.parameters);
       this.dispatchNotification();
     }
@@ -377,23 +393,60 @@ export default class EntryAbility extends UIAbility {
     client.openNotification(target).catch(() => {});
   }
   private dispatchMeetingGuardEnd(): void {
-    if (this.destroyed || !client.ready || !this.pendingMeetingGuardEnd) return;
+    if (this.destroyed || !this.pendingMeetingGuardEnd || this.meetingGuardDispatching) return;
     const req = this.pendingMeetingGuardEnd;
-    this.pendingMeetingGuardEnd = undefined;
-    void this.performMeetingGuardEnd(req);
+    this.meetingGuardDispatching = true;
+    void this.performMeetingGuardEnd(req).finally((): void => {
+      this.meetingGuardDispatching = false;
+    });
   }
   private async performMeetingGuardEnd(req: PendingMeetingGuardEnd): Promise<void> {
     try {
       const localStopped = await KnowledgeRecording.stopActiveCaptureById(req.recordingId);
-      if (localStopped) return;
+      if (localStopped) {
+        if (this.pendingMeetingGuardEnd === req) this.pendingMeetingGuardEnd = undefined;
+        return;
+      }
     } catch (_) {}
-    if (!client.connected || client.demo) return;
-    if (req.profile && client.profile.id && req.profile !== client.profile.id) return;
+    if (!client.ready) return;
+    if (client.demo) {
+      if (this.pendingMeetingGuardEnd === req) this.pendingMeetingGuardEnd = undefined;
+      return;
+    }
+    if (req.profile && client.profile.id !== req.profile) {
+      const saved = Array.isArray(client.profiles)
+        ? client.profiles.find((p) => p.id === req.profile)
+        : undefined;
+      if (!saved) {
+        if (this.pendingMeetingGuardEnd === req) this.pendingMeetingGuardEnd = undefined;
+        return;
+      }
+      if (!this.meetingGuardSwitchedProfile && typeof client.selectProfile === 'function') {
+        this.meetingGuardSwitchedProfile = true;
+        try {
+          await client.selectProfile(saved, false, true);
+        } catch (_) {}
+      }
+      if (this.destroyed || req.profile !== client.profile.id) {
+        return;
+      }
+    }
+    if (!client.connected) {
+      return;
+    }
+    if (this.pendingMeetingGuardEnd === req) {
+      this.pendingMeetingGuardEnd = undefined;
+    }
+    this.meetingGuardSwitchedProfile = false;
     try {
       activeRecordingsStore.configure(client);
-      const result = await activeRecordingsStore.stopRecording(client, req.recordingId);
+      const result = await activeRecordingsStore.stopRecording(client, req.recordingId, req.manager);
       if (!result) {
-        const key = activeRecordingsStore.lastError || 'supervision_meeting_stop_failed';
+        const status = activeRecordingsStore.lastFailureStatus || 0;
+        const code = activeRecordingsStore.lastFailureCode || '';
+        const key = (status || code)
+          ? meetingGuardEndFailureKey(status, code)
+          : (activeRecordingsStore.lastError || 'supervision_meeting_stop_failed');
         const message = tr(key);
         if (this.visible) toastCenter.error(message);
         else await nativeNotifications.reportMeetingStopFailure(message);
@@ -694,6 +747,9 @@ export default class EntryAbility extends UIAbility {
     this.visible = false;
     this.lifecycle++;
     this.pendingNotification = undefined;
+    this.pendingMeetingGuardEnd = undefined;
+    this.meetingGuardDispatching = false;
+    this.meetingGuardSwitchedProfile = false;
     this.pendingXiaoYiRoute = '';
     this.pendingShareHandoffToken = '';
     this.pendingShareHandoffRecheck = false;

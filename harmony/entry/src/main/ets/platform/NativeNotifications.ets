@@ -92,11 +92,18 @@ export class NativeNotifications {
     const id = this.sequence = this.sequence % 2147483646 + 1, epoch = this.epoch, hubEpoch = this.hubEpochs.get(profile) || 0;
     try {
       const info = bundleManager.getBundleInfoForSelfSync(bundleManager.BundleFlag.GET_BUNDLE_INFO_DEFAULT);
-      // Only the authenticated catalog can establish a notification's navigable owner.
-      const target = Wire.payload(['profile', 'manager', 'machine', 'session'], [profile, manager, row ? machine : '', row ? session : '']);
+      const guardRecordingId = isMeetingGuardNotification(data) ? extractMeetingGuardRecordingId(data) : '';
+      const rawLink = Wire.text(data, 'link');
+      const isMeetingGuardBody = !!guardRecordingId || rawLink === '/meetings';
+      // Meeting guard notifications route to Meetings (`/meetings`), while session alerts open the authenticated catalog session.
+      const target = isMeetingGuardBody
+        ? Wire.payload(
+            ['profile', 'manager', 'notificationCategory', 'link', 'recording_id'],
+            [profile, manager, MEETING_GUARD_CATEGORY, rawLink || '/meetings', guardRecordingId]
+          )
+        : Wire.payload(['profile', 'manager', 'machine', 'session'], [profile, manager, row ? machine : '', row ? session : '']);
       const agent = await wantAgent.getWantAgent({ wants: [{ bundleName: info.name, abilityName: 'EntryAbility', action: NOTIFICATION_ACTION, parameters: target }],
         actionType: wantAgent.OperationType.START_ABILITY, requestCode: id, actionFlags: [wantAgent.WantAgentFlags.UPDATE_PRESENT_FLAG] });
-      const guardRecordingId = isMeetingGuardNotification(data) ? extractMeetingGuardRecordingId(data) : '';
       let actionButtons: Array<notificationManager.NotificationActionButton> | undefined = undefined;
       if (guardRecordingId) {
         const endParams = Wire.payload(

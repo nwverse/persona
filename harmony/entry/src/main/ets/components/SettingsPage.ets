@@ -107,7 +107,7 @@ import { common } from '@kit.AbilityKit';
 import { pasteboard } from '@kit.BasicServicesKit';
 import { i18n } from '@kit.LocalizationKit';
 import type { PushKitDiagnosticsSnapshot } from '../core/PushKitDiagnostics';
-import type { ExtensionClientSupportPresentation, ExtensionScheduleView } from '../models/ExtensionUI';
+import type { ExtensionClientSupportPresentation, HarmonyExtensionScheduleItem } from '../models/ExtensionUI';
 import {
   DEFAULT_HARMONY_EXTENSION_PLATFORM,
   formatExtensionScheduleHint,
@@ -222,6 +222,7 @@ export struct SettingsPage {
   @Local private pushKitInspectBusy: boolean = false;
   @Local private approvalPlainExplain: boolean | undefined = undefined;
   @Local private approvalExplainSaving: boolean = false;
+  private approvalExplainManager: string = '';
   private approvalExplainSeq: number = 0;
   private approvalExplainWriteSeq: number = 0;
   private extensionTrustSeq: number = 0;
@@ -337,7 +338,7 @@ export struct SettingsPage {
   @Monitor('management.extensionDetailMissing') extensionRemoved(): void { if (this.mounted && this.active && this.page === 'extension_detail' && this.management.extensionDetailMissing) this.onBack(); }
   @Monitor('active') machineVisibilityChanged(): void { this.appearanceRevision++; if (!this.active) { this.machineRevision++; this.stopConnectorStartPoll(); if (this.page === 'appearance') this.look.bind(undefined); } else if (this.mounted) { this.loadSettingsPage(); this.loadLook(); this.syncConnectorStartPoll(); } }
   @Monitor('model.connected') settingsConnectionChanged(): void { if (this.mounted && this.active) { if (this.model.connected) this.loadSettingsPage(); this.loadLook(); } this.syncConnectorStartPoll(); }
-  @Monitor('model.profile', 'model.forgottenEpoch', 'model.connected') scheduleOwnerChanged(): void { this.appearanceRevision++; this.approvalPlainExplain = undefined; this.approvalExplainSeq++; this.approvalExplainWriteSeq++; this.syncCatalogRows(); this.syncManagementRows(); this.management.scheduleReceiptChat(this.model); this.loadLook(); this.syncConnectorStartPoll(); }
+  @Monitor('model.profile', 'model.forgottenEpoch', 'model.connected') scheduleOwnerChanged(): void { this.appearanceRevision++; this.approvalPlainExplain = undefined; this.approvalExplainManager = ''; this.approvalExplainSeq++; this.approvalExplainWriteSeq++; this.syncCatalogRows(); this.syncManagementRows(); this.management.scheduleReceiptChat(this.model); this.loadLook(); this.syncConnectorStartPoll(); }
   @Monitor('page') settingsPageChanged(): void { this.appearanceRevision++; if (this.mounted && this.active && ['session_model', 'session_effort', 'session_permissions', 'session_speed'].includes(this.page)) this.loadSettingsPage(); else if (this.mounted && this.active && ['models', 'privacy'].includes(this.page)) void this.loadApprovalPlainExplain(this.model); this.syncConnectorStartPoll(); }
   @Monitor('management.catalogRows') catalogRowsChanged(): void { this.syncCatalogRows(); }
 
@@ -2374,7 +2375,7 @@ export struct SettingsPage {
     return this.rowClientSupport(this.management.extensionDetail);
   }
 
-  private detailSchedules(): ExtensionScheduleView[] {
+  private detailSchedules(): HarmonyExtensionScheduleItem[] {
     return parseExtensionSchedules(this.management.extensionDetail);
   }
 
@@ -2408,7 +2409,7 @@ export struct SettingsPage {
       }
     }
     .width('100%')
-    .padding({ left: Tokens.inset, right: Tokens.inset, top: compact ? 0 : Tokens.spaceXs, bottom: Tokens.spaceXs })
+    .padding(compact ? { top: 2, bottom: 2 } : { left: Tokens.inset, right: Tokens.inset, top: Tokens.spaceXs, bottom: Tokens.spaceXs })
     .alignItems(HorizontalAlign.Start)
   }
 
@@ -2418,8 +2419,11 @@ export struct SettingsPage {
         Column({ space: Tokens.spaceXs }) {
           PersonaSectionLabel({ text: tr('extension_schedules_title') })
           Column() {
-            ForEach(this.detailSchedules(), (sched: ExtensionScheduleView, idx: number) => {
+            ForEach(this.detailSchedules(), (sched: HarmonyExtensionScheduleItem, idx: number) => {
               Column() {
+                if (idx > 0) {
+                  Divider().strokeWidth(Tokens.divider).color(Colors.divider).margin({ left: Tokens.page })
+                }
                 Column({ space: Tokens.spaceXxs }) {
                   Text(sched.title)
                     .fontSize(Tokens.typeSize('cardTitle', this.env.isCompactSlab))
@@ -2442,14 +2446,8 @@ export struct SettingsPage {
                 .padding({ left: Tokens.page, right: Tokens.page, top: Tokens.spaceSm, bottom: Tokens.spaceSm })
                 .alignItems(HorizontalAlign.Start)
                 .id('extension.schedule.' + sched.id)
-
-                if (idx < this.detailSchedules().length - 1) {
-                  Divider().strokeWidth(Tokens.divider).color(Colors.divider).margin({ left: Tokens.page })
-                }
               }
-            }, (sched: ExtensionScheduleView, idx: number) =>
-              sched.id + ':' + sched.state + ':' + (sched.next_text || sched.next_run || '') + ':' + String(idx)
-            )
+            }, (sched: HarmonyExtensionScheduleItem) => sched.id)
           }
           .width('100%')
           .clip(true)
@@ -2478,6 +2476,7 @@ export struct SettingsPage {
   private async loadApprovalPlainExplain(owner: ClientModel): Promise<void> {
     if (!owner.connected || owner.demo) {
       this.approvalPlainExplain = undefined;
+      this.approvalExplainManager = '';
       return;
     }
     const seq = ++this.approvalExplainSeq;
@@ -2500,24 +2499,33 @@ export struct SettingsPage {
         this.extensionTrustHeaders(owner)
       );
       if (!fresh()) return;
-      this.approvalPlainExplain = parseApprovalPlainExplainConfig(data, manager);
+      const serverMgr = typeof data['manager'] === 'string' ? (data['manager'] as string).trim() : '';
+      const effectiveMgr = manager || serverMgr;
+      this.approvalExplainManager = effectiveMgr;
+      this.approvalPlainExplain = parseApprovalPlainExplainConfig(data, effectiveMgr);
     } catch (_) {
-      if (fresh()) this.approvalPlainExplain = undefined;
+      if (fresh()) {
+        this.approvalPlainExplain = undefined;
+        this.approvalExplainManager = '';
+      }
     }
   }
 
   private async saveApprovalPlainExplain(nextValue: boolean): Promise<void> {
     const owner = this.model;
-    if (this.approvalExplainSaving || this.approvalPlainExplain === undefined || nextValue === this.approvalPlainExplain) {
+    const previous = this.approvalPlainExplain;
+    if (this.approvalExplainSaving || previous === undefined || nextValue === previous) {
       return;
     }
-    if (!owner.connected || owner.demo || owner.viewerRole === 'answer_only') return;
+    if (!owner.connected || owner.demo || owner.viewerRole === 'answer_only' || owner.viewerRole === 'read_only') return;
     const seq = ++this.approvalExplainWriteSeq;
     const gen = owner.connectionGeneration(), scope = owner.scope();
-    const manager = (owner.profile.manager || owner.rosterDefaultId || '').trim();
+    const manager = (this.approvalExplainManager || owner.profile.manager || owner.rosterDefaultId || 'assistant').trim();
+    const headers: Record<string, string> = { 'X-Persona-Manager': manager };
     const admit = (): boolean =>
       this.mounted && seq === this.approvalExplainWriteSeq && this.model === owner && owner.owns(gen, scope);
     this.approvalExplainSaving = true;
+    this.approvalPlainExplain = nextValue;
     try {
       const result = await owner.repo().call(
         '/api/v1/assistant',
@@ -2529,7 +2537,7 @@ export struct SettingsPage {
         undefined,
         false,
         undefined,
-        this.extensionTrustHeaders(owner)
+        headers
       );
       if (!admit()) return;
       if (!verifyApprovalPlainExplainResponse(result, manager, nextValue)) {
@@ -2539,6 +2547,7 @@ export struct SettingsPage {
       Haptics.success();
     } catch (error) {
       if (admit()) {
+        this.approvalPlainExplain = previous;
         Haptics.error();
         const message = error instanceof HttpFailure && error.userMessage
           ? error.userMessage
@@ -2578,7 +2587,8 @@ export struct SettingsPage {
 
             Toggle({ type: ToggleType.Switch, isOn: this.approvalPlainExplain === true })
               .selectedColor(Colors.positive)
-              .enabled(!this.approvalExplainSaving && this.model.connected && !this.model.demo && this.model.viewerRole !== 'answer_only')
+              .enabled(!this.approvalExplainSaving && this.model.connected && !this.model.demo &&
+                this.model.viewerRole !== 'answer_only' && this.model.viewerRole !== 'read_only')
               .accessibilityText(tr('approval_explain_setting_title'))
               .onChange((val: boolean) => {
                 if (this.approvalPlainExplain === undefined || val === this.approvalPlainExplain) return;
@@ -3612,11 +3622,16 @@ export struct SettingsPage {
             Row() {
               Button({ type: ButtonType.Normal }) {
                 Row({ space: Tokens.gap }) {
-                  ComposeListItemV2({ contentItemV2: new ContentItemV2({ primaryText: binding.value.title,
-                    secondaryText: [
-                      Wire.text(binding.value.raw, 'error', binding.value.detail || Wire.text(binding.value.raw, 'via', Wire.text(binding.value.raw, 'status'))),
-                      page === 'extensions' && extractCodeIntelContributionsFromExtension(binding.value.raw).length > 0 ? tr('code_intel_badge') : ''
-                    ].filter((v: string) => !!v).join(' · ') }) }).layoutWeight(1)
+                  Column({ space: 2 }) {
+                    ComposeListItemV2({ contentItemV2: new ContentItemV2({ primaryText: binding.value.title,
+                      secondaryText: [
+                        Wire.text(binding.value.raw, 'error', binding.value.detail || Wire.text(binding.value.raw, 'via', Wire.text(binding.value.raw, 'status'))),
+                        page === 'extensions' && extractCodeIntelContributionsFromExtension(binding.value.raw).length > 0 ? tr('code_intel_badge') : ''
+                      ].filter((v: string) => !!v).join(' · ') }) })
+                    if (page === 'extensions' && this.rowClientSupport(binding.value.raw).hasContent) {
+                      this.extensionClientSupportView(this.rowClientSupport(binding.value.raw), 'extensions.item.' + binding.value.id, true)
+                    }
+                  }.layoutWeight(1).alignItems(HorizontalAlign.Start)
                   SymbolGlyph(Symbols.expand).fontSize(Tokens.symbolFont).fontColor([Colors.secondary])
                 }.width('100%').constraintSize({ minHeight: Tokens.touch })
               }.buttonStyle(ButtonStyleMode.TEXTUAL).backgroundColor(Color.Transparent).layoutWeight(1)

@@ -1,6 +1,6 @@
 import { common } from '@kit.AbilityKit';
 import type { Want } from '@kit.AbilityKit';
-import type { SpeechSetupOffer, SpeechSetupStep } from '../core/SpeechSetup';
+import type { HarmonySpeechSetupOffer, HarmonySpeechSetupStep } from '../core/SpeechSetup';
 import {
   isSecureSpeechSetupUrl,
   resolveSpeechSetupError
@@ -16,7 +16,7 @@ import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironm
 
 @ComponentV2
 export struct SpeechSetupSheet {
-  @Require @Param offer: SpeechSetupOffer;
+  @Require @Param offer: HarmonySpeechSetupOffer;
   @Event onSubmit: (key: string) => Promise<void> = async (_key: string): Promise<void> => {};
   @Event onDone: () => void = (): void => {};
   @Event onClose: () => void = (): void => {};
@@ -82,7 +82,7 @@ export struct SpeechSetupSheet {
     }
   }
 
-  @Builder stepRow(index: number, step: SpeechSetupStep) {
+  @Builder stepRow(index: number, step: HarmonySpeechSetupStep) {
     Row({ space: Tokens.spaceM }) {
       Stack({ alignContent: Alignment.Center }) {
         Text(String(index + 1))
@@ -138,6 +138,8 @@ export struct SpeechSetupSheet {
           .backgroundColor(Color.Transparent)
           .padding({ top: 4, bottom: 4, left: 0, right: 0 })
           .constraintSize({ minHeight: 34 })
+          .responseRegion(ButtonStyles.barTouchRegion(34))
+          .accessibilityText(step.link_label || step.url || tr('speech_setup_open_link'))
           .onClick(() => this.openExternalStepUrl(step.url || ''))
           .id('speech_setup.link.' + String(index))
         }
@@ -196,7 +198,7 @@ export struct SpeechSetupSheet {
 
           if (this.offer.steps.length > 0) {
             Column() {
-              ForEach(this.offer.steps.slice(), (step: SpeechSetupStep, index: number) => {
+              ForEach(this.offer.steps.slice(), (step: HarmonySpeechSetupStep, index: number) => {
                 if (index > 0) {
                   Divider()
                     .strokeWidth(Tokens.divider)
@@ -204,7 +206,7 @@ export struct SpeechSetupSheet {
                     .margin({ left: Tokens.spaceL + 26 + Tokens.spaceM, right: Tokens.spaceL })
                 }
                 this.stepRow(index, step)
-              }, (step: SpeechSetupStep, index: number) => String(index) + ':' + step.title)
+              }, (step: HarmonySpeechSetupStep, index: number) => String(index) + ':' + step.title)
             }
             .width('100%')
             .backgroundColor(Colors.surface)
@@ -235,6 +237,7 @@ export struct SpeechSetupSheet {
                 .borderRadius(PhoneStyle.cardRadius)
                 .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.env.dark), radius: PhoneStyle.cardRadius })
                 .enabled(!this.busy)
+                .accessibilityText(this.offer.key_title || tr('speech_setup_paste_key'))
                 .onChange((val: string) => { this.apiKey = val; })
                 .onSubmit(() => { void this.submitAction(); })
                 .id('speech_setup.key_input')

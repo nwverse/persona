@@ -20,6 +20,7 @@ import {
   extensionCategorySubtitle,
   extensionNotificationCategoriesPath,
   extensionNotificationCategoryTogglePath,
+  extensionNotificationLanguageHeaders,
   filterMutedManagersByRoster,
   formatNotifyDurationSpec,
   minutesToClock,
@@ -162,11 +163,12 @@ export struct NotificationSettingsPanel {
       if (!current()) return;
 
       const repo = owner.repo();
+      const extLangHeaders = extensionNotificationLanguageHeaders(owner.language);
       const settled = await Promise.allSettled([
         repo.call(devicePrefsPath(deviceId), 'GET', {}, '', current),
         repo.call(pushLnModePath(), 'GET', {}, '', current),
         loadExtCategories
-          ? repo.call(extensionNotificationCategoriesPath(), 'GET', {}, '', current)
+          ? repo.call(extensionNotificationCategoriesPath(), 'GET', {}, '', current, false, undefined, false, undefined, extLangHeaders)
           : Promise.resolve({} as Record<string, Object>)
       ]);
       if (!current()) return;
@@ -258,7 +260,8 @@ export struct NotificationSettingsPanel {
   }
 
   private isExtReadOnlySession(): boolean {
-    return this.model.viewerRole === 'answer_only' || !this.model.connected || this.model.demo;
+    return this.model.viewerRole === 'answer_only' || this.model.viewerRole === 'read_only' ||
+      !this.model.connected || this.model.demo;
   }
 
   private async toggleExtensionCategory(category: ExtensionNotificationCategory, nextEnabled: boolean): Promise<void> {
@@ -284,7 +287,12 @@ export struct NotificationSettingsPanel {
         'PUT',
         buildExtensionCategoryTogglePayload(nextEnabled),
         '',
-        admit
+        admit,
+        false,
+        undefined,
+        false,
+        undefined,
+        extensionNotificationLanguageHeaders(owner.language)
       );
       if (!admit()) return;
       Haptics.success();
@@ -916,6 +924,9 @@ export struct NotificationSettingsPanel {
           Column() {
             ForEach(this.extCategories, (cat: ExtensionNotificationCategory, idx: number) => {
               Column() {
+                if (idx > 0) {
+                  Divider().strokeWidth(Tokens.divider).color(Colors.divider).margin({ left: Tokens.page })
+                }
                 Row({ space: Tokens.spaceM }) {
                   Column({ space: Tokens.spaceXxs }) {
                     Text(cat.title)
@@ -952,15 +963,8 @@ export struct NotificationSettingsPanel {
                 .width('100%')
                 .constraintSize({ minHeight: Tokens.controlTouch })
                 .padding({ left: Tokens.page, right: Tokens.page, top: Tokens.spaceSm, bottom: Tokens.spaceSm })
-
-                if (idx < this.extCategories.length - 1) {
-                  Divider().strokeWidth(Tokens.divider).color(Colors.divider).margin({ left: Tokens.page })
-                }
               }
-            }, (cat: ExtensionNotificationCategory, idx: number) =>
-              cat.extension + ':' + cat.id + ':' + (cat.enabled ? '1' : '0') + ':' +
-              (this.isExtCategorySaving(cat) ? '1' : '0') + ':' + (idx < this.extCategories.length - 1 ? '1' : '0')
-            )
+            }, (cat: ExtensionNotificationCategory) => cat.extension + ':' + cat.id)
           }
           .width('100%')
           .clip(true)

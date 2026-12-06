@@ -180,6 +180,7 @@ const { PhoneMeetingTranscription } = await import('../entry/src/main/ets/models
 const { DeviceFeatures } = await import('../entry/src/main/ets/models/DeviceFeatures.ets');
 const { NativeNotifications } = await import('../entry/src/main/ets/platform/NativeNotifications.ets');
 const { parsePushPayload } = await import('../entry/src/main/ets/platform/NativePushKit.ets');
+const { ActiveRecordingsStore } = await import('../entry/src/main/ets/models/ActiveRecordingsStore.ets');
 const { HttpFailure } = await import('w38c-stub:transport');
 
 const readEts = (rel) => readFileSync(new URL(rel, etsRoot), 'utf8');
@@ -218,12 +219,41 @@ test('SpeechSetup parses fixture offers, enforces HTTPS links, builds bodies, an
     { directMessage: 'Key was refused by Volcengine', translationKey: '' }
   );
   assert.deepEqual(
+    speechSetup.resolveSpeechSetupError({
+      status: 400,
+      code: 'invalid_secret',
+      message: 'invalid_secret',
+      rawBody: '{"error":"Volcengine App ID or Access Key was rejected.","code":"invalid_secret"}'
+    }),
+    { directMessage: 'Volcengine App ID or Access Key was rejected.', translationKey: '' }
+  );
+  assert.deepEqual(
+    speechSetup.resolveSpeechSetupError({ status: 400, code: 'invalid_secret', message: 'invalid_secret' }),
+    { directMessage: '', translationKey: 'speech_setup_check_failed' }
+  );
+  assert.deepEqual(
+    speechSetup.resolveSpeechSetupError({ code: 'settings_moved', status: 409 }),
+    { directMessage: '', translationKey: 'speech_setup_settings_moved' }
+  );
+  assert.deepEqual(
+    speechSetup.resolveSpeechSetupError({ code: 'check_rate_limited', status: 429 }),
+    { directMessage: '', translationKey: 'speech_setup_rate_limited' }
+  );
+  assert.deepEqual(
+    speechSetup.resolveSpeechSetupError({ code: 'unknown_backend_code', status: 400 }),
+    { directMessage: '', translationKey: 'failed' }
+  );
+  assert.deepEqual(
     speechSetup.resolveSpeechSetupError({ code: 'old_console', status: 409 }),
     { directMessage: '', translationKey: 'speech_setup_old_console' }
   );
   assert.deepEqual(
     speechSetup.resolveSpeechSetupError({ code: 'starting', status: 503 }),
     { directMessage: '', translationKey: 'speech_setup_starting' }
+  );
+  assert.deepEqual(
+    speechSetup.resolveSpeechSetupError({ status: 403 }),
+    { directMessage: '', translationKey: 'speech_setup_read_only' }
   );
 });
 
@@ -440,6 +470,45 @@ test('MeetingHubAudio uploadGap stop=true triggers remote stop and MeetingGuard 
   );
   assert.equal(meetingGuard.shouldRemoteStopCapture(rid, rid.toUpperCase(), true), true);
   assert.equal(meetingGuard.shouldRemoteStopCapture(rid, rid, false), false);
+
+  assert.equal(meetingGuard.meetingGuardEndFailureKey(404, 'recording_not_found'), 'meeting_guard_end_already_ended');
+  assert.equal(meetingGuard.meetingGuardEndFailureKey(404, 'not_found'), 'meeting_guard_end_old_hub');
+  assert.equal(meetingGuard.meetingGuardEndFailureKey(403, 'kb_read_only'), 'meeting_guard_end_kb_read_only');
+  assert.equal(meetingGuard.meetingGuardEndFailureKey(403, 'forbidden'), 'meeting_guard_end_not_allowed');
+
+  assert.equal(meetingGuard.parseMeetingGuardOpenRequest({ notificationCategory: 'MEETING_GUARD', link: '/meetings', recording_id: rid }), true);
+  assert.equal(meetingGuard.parseMeetingGuardOpenRequest({ notificationCategory: 'MEETING_GUARD', notificationAction: 'MEETING_GUARD_END', recording_id: rid }), false);
+  assert.deepEqual(JSON.parse(meetingGuard.meetingGuardOpenRouteJson({ profile: 'hub-1', manager: 'mgr-2' })).dest, 'recording');
+
+  const storeCalls = [];
+  const store = new ActiveRecordingsStore();
+  try {
+    const fakeClient = {
+      connected: true,
+      demo: false,
+      profile: { id: 'hub-1', manager: 'assistant' },
+      connectionGeneration: () => 1,
+      scope: () => 'hub-1:assistant',
+      owns: () => true,
+      observeEvents: () => () => {},
+      repo: () => ({
+        async call(path, method, _body, _op, _admit, _c, _a, _e, _m, extraHeaders) {
+          storeCalls.push({ path, method, extraHeaders });
+          if (method === 'POST') throw new HttpFailure(404, 'recording_not_found');
+          return { now: [] };
+        }
+      })
+    };
+    const stopOutcome = await store.stopRecording(fakeClient, rid, 'mgr-2');
+    assert.equal(stopOutcome, '');
+    const postCall = storeCalls.find((c) => c.method === 'POST');
+    assert.ok(postCall);
+    assert.deepEqual(postCall.extraHeaders, { 'X-Persona-Manager': 'mgr-2' });
+    assert.equal(store.lastFailureStatus, 404);
+    assert.equal(store.lastFailureCode, 'recording_not_found');
+  } finally {
+    store.dispose();
+  }
 });
 
 test('NativeNotifications attaches MEETING_GUARD_END action button and announces extension_notify_categories', async () => {
@@ -464,11 +533,16 @@ test('NativeNotifications attaches MEETING_GUARD_END action button and announces
     type: 'notify',
     title: 'Keep recording?',
     body: 'Quiet for 20 minutes.',
+    link: '/meetings',
     related_key: `meeting-reminder:${rid}:quiet`
   });
 
   assert.equal(globalThis.__w38cNotifLog.length, 1);
   const req = globalThis.__w38cNotifLog[0];
+  const bodyParams = req.wantAgent.__wantAgentReq.wants[0].parameters;
+  assert.equal(bodyParams.notificationCategory, 'MEETING_GUARD');
+  assert.equal(bodyParams.link, '/meetings');
+  assert.equal(bodyParams.recording_id, rid);
   assert.equal(req.actionButtons.length, 1);
   assert.equal(req.actionButtons[0].title, 'meeting_guard_end_action');
   const btnParams = req.actionButtons[0].wantAgent.__wantAgentReq.wants[0].parameters;
@@ -516,7 +590,7 @@ test('Extension notification categories parse, toggle path, optimistic revert, a
 });
 
 test('Extension automatic runs use server next_text verbatim and older-hub fallback labels device GMT offset', () => {
-  assert.equal(extMeta.formatScheduleGmtLabel(0), 'GMT');
+  assert.equal(extMeta.formatScheduleGmtLabel(0), 'GMT+0');
   assert.equal(extMeta.formatScheduleGmtLabel(480), 'GMT+8');
   assert.equal(extMeta.formatScheduleGmtLabel(330), 'GMT+5:30');
   assert.equal(extMeta.formatScheduleGmtLabel(-240), 'GMT-4');
@@ -668,7 +742,10 @@ test('ApprovalExplanation classifies commands, respects privacy gates, and forma
     approvalExplain.approvalExplanationHeaders('work', 'ja-JP'),
     { 'X-Persona-Manager': 'work', 'Accept-Language': 'ja' }
   );
+  assert.equal(approvalExplain.parseApprovalPlainExplainConfig({ manager: 'work', approval_plain_explain: true }, 'work'), true);
+  assert.equal(approvalExplain.parseApprovalPlainExplainConfig({ approval_plain_explain: true }, 'work'), undefined);
   assert.equal(approvalExplain.verifyApprovalPlainExplainResponse({ manager: 'work', approval_plain_explain: true }, 'work', true), true);
+  assert.equal(approvalExplain.verifyApprovalPlainExplainResponse({ approval_plain_explain: true }, 'work', true), false);
   assert.equal(approvalExplain.verifyApprovalPlainExplainResponse({ manager: 'other', approval_plain_explain: true }, 'work', true), false);
 });
 
@@ -688,16 +765,39 @@ test('All 4 locales ship matching wave38c strings and UI/EntryAbility source wir
     assert.deepEqual(keySets[i], keySets[0], `Locale ${locales[i]} keys must match base verbatim`);
   }
 
-  assert.match(readEts('components/KnowledgeWorkspacePage.ets'), /recordings\.speech_setup\.open/);
+  const kwPage = readEts('components/KnowledgeWorkspacePage.ets');
+  const setupSheet = readEts('components/SpeechSetupSheet.ets');
+  const notifSheet = readEts('components/NotificationSettingsSheet.ets');
+  const settingsPage = readEts('components/SettingsPage.ets');
+  const decisionForm = readEts('components/InteractionDecisionForm.ets');
+
+  assert.match(kwPage, /recordings\.speech_setup\.open/);
+  assert.match(kwPage, /accessibilityText.*speech_setup_use_service/);
+  assert.match(setupSheet, /responseRegion\(ButtonStyles\.barTouchRegion\(34\)\)/);
+  assert.match(setupSheet, /accessibilityText\(step\.link_label/);
   assert.match(readEts('components/PhoneMeetingServices.ets'), /settings\.meeting\.speech_setup/);
   assert.match(readEts('components/ConversationVoiceHost.ets'), /SpeechSetupSheet/);
   assert.match(readEts('components/VoiceBar.ets'), /voicebar\.notice\.speech_setup/);
-  assert.match(readEts('components/NotificationSettingsSheet.ets'), /notifications\.prefs\.extension_alerts/);
-  assert.match(readEts('components/SettingsPage.ets'), /extension\.schedules\.section/);
-  assert.match(readEts('components/SettingsPage.ets'), /extension\.preview\.clients/);
-  assert.match(readEts('components/SettingsPage.ets'), /extension\.detail\.clients/);
-  assert.match(readEts('components/SettingsPage.ets'), /settings\.safety\.approval_plain_explain/);
-  assert.match(readEts('components/InteractionDecisionForm.ets'), /interaction\.permission\.plain_summary/);
-  assert.match(readEts('components/InteractionDecisionForm.ets'), /interaction\.permission\.ai_explanation/);
+
+  assert.match(notifSheet, /notifications\.prefs\.extension_alerts/);
+  assert.match(notifSheet, /\(cat: ExtensionNotificationCategory\) => cat\.extension \+ ':' \+ cat\.id/);
+  assert.match(notifSheet, /viewerRole === 'read_only'/);
+
+  assert.match(settingsPage, /extension\.schedules\.section/);
+  assert.match(settingsPage, /\(sched: HarmonyExtensionScheduleItem\) => sched\.id/);
+  assert.match(settingsPage, /extension\.preview\.clients/);
+  assert.match(settingsPage, /extension\.detail\.clients/);
+  assert.match(settingsPage, /extensions\.item\./);
+  assert.match(settingsPage, /settings\.safety\.approval_plain_explain/);
+  assert.match(settingsPage, /this\.approvalPlainExplain = previous;/);
+  assert.match(settingsPage, /viewerRole !== 'read_only'/);
+  assert.match(readEts('components/IntegrationsV2Page.ets'), /integrations\.v2\.detail\.clients_notice/);
+
+  assert.match(decisionForm, /interaction\.permission\.plain_summary/);
+  assert.match(decisionForm, /interaction\.permission\.ai_explanation/);
+  assert.match(decisionForm, /requestDirect\(approvalExplanationPath\(/);
+  assert.doesNotMatch(decisionForm, /repo\(\)\.call\(\s*approvalExplanationPath/);
+  assert.match(decisionForm, /@Monitor\('model', 'model\.connected', 'model\.language'\)/);
+
   assert.match(readEts('entryability/EntryAbility.ets'), /parseMeetingGuardEndRequest/);
 });

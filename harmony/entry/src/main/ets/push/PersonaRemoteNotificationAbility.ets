@@ -33,8 +33,10 @@ export default class PersonaRemoteNotificationAbility extends RemoteNotification
     if (parsed.category) params['notificationCategory'] = parsed.category;
     if (parsed.recordingId) params['recording_id'] = parsed.recordingId;
     if (parsed.relatedKey) params['related_key'] = parsed.relatedKey;
-    if (parsed.category === MEETING_GUARD_CATEGORY && parsed.recordingId) {
-      params['meeting_guard_recording_id'] = parsed.recordingId;
+    if (parsed.link) params['link'] = parsed.link;
+    if (parsed.category === MEETING_GUARD_CATEGORY) {
+      if (!params['link']) params['link'] = '/meetings';
+      if (parsed.recordingId) params['meeting_guard_recording_id'] = parsed.recordingId;
     }
     const content: pushCommon.RemoteNotificationContent = {
       title: title.slice(0, 120),

@@ -4,6 +4,7 @@
  * `409 push_registration_required` recovery.
  * Zero ArkUI dependencies so host `node --test` suites can import directly.
  */
+import { supportedInterfaceLocale } from './ClientLocale.ts';
 
 export type DonePref = 'off' | 'long' | 'always';
 
@@ -492,6 +493,14 @@ export interface ExtensionNotificationCategory {
 
 export function extensionNotificationCategoriesPath(): string {
   return '/api/v1/extensions/-/notification-categories';
+}
+
+export function extensionNotificationLanguageHeaders(
+  modelLanguage: string | undefined
+): Record<string, string> | undefined {
+  const clean = (modelLanguage || '').trim();
+  if (!clean || clean === 'default') return undefined;
+  return { 'Accept-Language': supportedInterfaceLocale(clean) };
 }
 
 export function extensionNotificationCategoryTogglePath(extensionId: string, categoryId: string): string {

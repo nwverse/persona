@@ -15,7 +15,7 @@ import {
 export type {
   ExtensionClientSupportPresentation,
   ExtensionScheduleLastRun,
-  ExtensionScheduleView
+  HarmonyExtensionScheduleItem
 } from '../core/ExtensionSchedulesClients';
 export {
   canonicalExtensionPlatforms,

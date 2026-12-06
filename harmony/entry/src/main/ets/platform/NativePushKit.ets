@@ -24,6 +24,7 @@ export interface ParsedPushMessage {
   category?: string;
   recordingId?: string;
   relatedKey?: string;
+  link?: string;
 }
 
 export interface PushKitCallbacks {
@@ -62,6 +63,7 @@ export function parsePushPayload(channel: PushChannelType, payload: pushCommon.P
   const category = extractPushNotificationCategory(parsed);
   const recordingId = extractMeetingGuardRecordingId(parsed);
   const relatedKey = readStringField(parsed, 'related_key') || readStringField(nestedData, 'related_key');
+  const link = readStringField(parsed, 'link') || readStringField(nestedData, 'link');
   return {
     channel: channel,
     kind: kind,
@@ -75,7 +77,8 @@ export function parsePushPayload(channel: PushChannelType, payload: pushCommon.P
     fleet: fleet,
     category: category || undefined,
     recordingId: recordingId || undefined,
-    relatedKey: relatedKey || undefined
+    relatedKey: relatedKey || undefined,
+    link: link || undefined
   };
 }
 

@@ -218,6 +218,7 @@ export struct InteractionDecisionForm {
   aboutToAppear(): void { this.explainMounted = true; this.resetForm(); if (this.draft && this.draft.id === this.request.id && this.draft.raw === this.request.raw && this.draft.owns(this.draftSession)) { const text: Record<string, string> = {}, picks: Record<string, string[]> = {}; Object.keys(this.draft.text).forEach((key: string) => text[key] = this.draft!.text[key]); Object.keys(this.draft.picks).forEach((key: string) => picks[key] = this.draft!.picks[key].slice()); this.textValues = text; this.questionPicks = picks; } }
   aboutToDisappear(): void { this.fullPlan=false; this.explainMounted = false; this.aiExplanationSeq++; if (interactionScreenSecret(this.request)) this.screenText = ''; if (this.draft && this.draft.id === this.request.id && this.draft.raw === this.request.raw) this.draft.save(this.textValues, this.questionPicks, this.draftSession); }
   @Monitor('request', 'request.id', 'request.raw', 'request.machine', 'request.session') requestChanged(): void { this.resetForm(); }
+  @Monitor('model', 'model.connected', 'model.language') approvalModelChanged(): void { void this.refreshApprovalExplanation(); }
   @Monitor('request.revision') revisionChanged(): void {
     this.selectedScreen = '';
     this.screenOptions = [];
@@ -271,7 +272,7 @@ export struct InteractionDecisionForm {
     const raw = interactionRawData(this.request);
     const summary = approvalAction(raw);
     if (!shouldFetchAiApprovalExplanation(raw, summary.complex, true)) return '';
-    const manager = Wire.text(raw, 'manager') || this.model.profile.manager;
+    const manager = (Wire.text(raw, 'manager') || this.model.profile.manager || this.model.rosterDefaultId || '').trim();
     const id = approvalExplanationId(raw, this.request.id);
     const createdAt = approvalExplanationCreatedAt(raw);
     const expectedKey = JSON.stringify([manager, id, createdAt, this.explanationLanguageTag()]);
@@ -287,9 +288,10 @@ export struct InteractionDecisionForm {
     const id = approvalExplanationId(raw, this.request.id);
     const createdAt = approvalExplanationCreatedAt(raw);
     if (!id || !createdAt) return;
-    const manager = Wire.text(raw, 'manager') || this.model.profile.manager;
+    const manager = (Wire.text(raw, 'manager') || this.model.profile.manager || this.model.rosterDefaultId || '').trim();
     const langTag = this.explanationLanguageTag();
     const key = JSON.stringify([manager, id, createdAt, langTag]);
+    if (this.aiExplanationKey === key && this.aiExplanation) return;
     const owner = this.model;
     const generation = owner.connectionGeneration();
     const scope = owner.scope();
@@ -306,32 +308,12 @@ export struct InteractionDecisionForm {
 
     try {
       const headers = approvalExplanationHeaders(manager, langTag);
-      const profileData = await owner.repo().call(
-        '/api/v1/assistant',
-        'GET',
-        {},
-        '',
-        current,
-        false,
-        undefined,
-        false,
-        undefined,
-        headers
-      );
+      const repo = owner.repo();
+      const profileData = await repo.requestDirect('/api/v1/assistant', 'GET', {}, undefined, headers);
       if (!current()) return;
       if (parseApprovalPlainExplainConfig(profileData, manager) !== true) return;
-      const result = await owner.repo().call(
-        approvalExplanationPath(id, createdAt),
-        'POST',
-        {},
-        '',
-        current,
-        false,
-        undefined,
-        false,
-        undefined,
-        headers
-      );
+      // Read-only AI explanation lookup must never enter MutationStore (`unresolvedWrites`).
+      const result = await repo.requestDirect(approvalExplanationPath(id, createdAt), 'POST', {}, undefined, headers);
       if (!current()) return;
       const explanation = parseApprovalExplanationResponse(result);
       if (explanation) {

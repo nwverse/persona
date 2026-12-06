@@ -29,7 +29,7 @@ import {
 } from '../core/VoiceManagerRouting';
 import type { VoiceSettingsTarget } from '../core/VoiceManagerRouting';
 import { VoiceAudioBridge } from '../platform/device/VoiceAudioBridge';
-import type { SpeechSetupOffer } from '../core/SpeechSetup';
+import type { HarmonySpeechSetupOffer } from '../core/SpeechSetup';
 import {
   buildSpeechSetupPostBody,
   parseSpeechSetup,
@@ -299,7 +299,7 @@ export class DeviceFeatures {
   @Trace voiceAskingId: string = '';
   @Trace voiceNotice: string = '';
   @Trace voiceNoticeCode: string = '';
-  @Trace voiceCallsOffer: SpeechSetupOffer | undefined = undefined;
+  @Trace voiceCallsOffer: HarmonySpeechSetupOffer | undefined = undefined;
   @Trace voiceBoundMachine: string = '';
   @Trace voiceBoundSession: string = '';
   @Trace voiceBoundKind: string = '';

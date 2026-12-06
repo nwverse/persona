@@ -645,7 +645,7 @@ export function parseApprovalPlainExplainConfig(
   if (!rec) return undefined;
   const manager = readTrimmed(rec, 'manager');
   const expected = expectedManager.trim();
-  if (expected && manager && manager !== expected) return undefined;
+  if (expected && manager !== expected) return undefined;
   return typeof rec['approval_plain_explain'] === 'boolean'
     ? (rec['approval_plain_explain'] as boolean)
     : undefined;
@@ -664,7 +664,8 @@ export function verifyApprovalPlainExplainResponse(
 ): boolean {
   const rec = asRecord(response);
   if (!rec) return false;
+  const expected = expectedManager.trim();
   const manager = readTrimmed(rec, 'manager');
-  if (expectedManager.trim() && manager && manager !== expectedManager.trim()) return false;
+  if (expected && manager !== expected) return false;
   return rec['approval_plain_explain'] === expectedValue;
 }
