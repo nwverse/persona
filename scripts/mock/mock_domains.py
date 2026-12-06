@@ -102,6 +102,7 @@ DOMAINS = [
     "recording_speakers_mock",  # meeting speakers samples and edit route (#17674), POST /api/v1/recordings/{id}/speakers
     "orca_chat_launchers_mock",  # the server's Orca chat launchers in New Agent (#17047), MOCK_ORCA_CHAT_LAUNCHERS
     "orca_chat_starts_mock",  # the server's "Start new Agents as Orca chats" switch (#17650), MOCK_ORCA_CHAT_STARTS
+    "signed_out_launcher_mock",  # the Mac Studio's default claude signed out, in New Agent (#24277), MOCK_SIGNED_OUT_LAUNCHER
     "prompt_cache_mock",  # an idle Agent whose prompt cache expired, for the line over its composer (#18249), MOCK_PROMPT_CACHE
     "plan_start_mock",  # open plan start presentation reason and legacy variant (#17853, #18546), MOCK_PLAN_START_REASON
     "feishu_group_access_mock",  # Lark bot group access policy and fixtures (#16848, #18546), MOCK_BOT_GROUP
@@ -127,6 +128,7 @@ DOMAINS = [
     "message_pictures_mock",  # a message of yours with n pictures, drawn as one block (#23286), MOCK_MESSAGE_PICTURES
     "conversation_order_mock",  # the Assistant's own conversation order on GET / PUT /api/v1/assistant (#23285), MOCK_CONVERSATION_ORDER
     "refusal_answering_mock",  # after an upstream refusal the fallback model answers (#24276), MOCK_MODEL_FALLBACK=answering
+    "card_actions_mock",  # a task decision's card as the hub declares it (#24224), MOCK_CARD_ACTIONS
     "core_tasks_mock",  # Core Task reads, idle tasks saying why they are idle (#24266), MOCK_CORE_TASKS
 ]
 
