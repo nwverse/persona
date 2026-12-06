@@ -1481,9 +1481,23 @@ extension AssistantSidebar {
         )
         ForEach(visible) { page in
             shellSyncedPageRow(page.id, openInbox: openInbox, onMachines: onMachines, extensionByID: extensionByID)
-                // the arrangement's editor from the page itself, as a long press offers a list's options (#24252)
-                .contextMenu { editPagesButton }
+                // the arrangement's editor from the page itself, as a long press offers a list's options (#24252). The
+                // pages share one row of the list, which the system would lift whole: the preview is the page alone.
+                .contextMenu { editPagesButton } preview: { pagePreview(page) }
         }
+    }
+
+    /// A page as its long press lifts it: its symbol and its name.
+    private func pagePreview(_ page: SidebarNavigationCatalog.PageItem) -> some View {
+        HStack(spacing: Theme.Sidebar.gap) {
+            ThemedIcon(page.symbol).font(Theme.Font.body)
+                .scaledFrame(width: Theme.Sidebar.glyphColumn)
+            Text(page.title).font(Theme.Font.body).lineLimit(1)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, Theme.Space.l)
+        .padding(.vertical, Theme.Space.m)
+        .frame(width: Theme.Size.box280, alignment: .leading)
     }
 
     /// Edit Pages…: Settings › Appearance › Sidebar › Sidebar Pages, opened the way this sidebar opens Settings.
