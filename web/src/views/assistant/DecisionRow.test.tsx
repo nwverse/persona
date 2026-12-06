@@ -480,6 +480,16 @@ describe("a decision in the Needs you tray", () => {
     toast.mockRestore();
   });
 
+  it("retires an expired card on a list refresh before the owner presses it", async () => {
+    await mount();
+    expect(row()).not.toBeNull();
+    listedTodo = { ...todo, ask: undefined, decision_review: undefined,
+      supervision: { ...todo.supervision!, state: "rework" } };
+    await act(async () => { await refreshTodos(); });
+    expect(posts).toEqual([]); // no answer request was needed
+    expect(getState().todos.find((value) => value.id === todo.id)?.ask).toBeUndefined();
+  });
+
   it("reconciles the to-do list when the tab becomes visible again", async () => {
     await mount();
     const todoReads = () => vi.mocked(fetch).mock.calls.filter(([url, init]) =>
