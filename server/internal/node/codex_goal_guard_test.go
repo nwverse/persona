@@ -286,6 +286,7 @@ func TestCodexGoalGuardStructuredWait(t *testing.T) {
 	step(proto.GoalActive)
 	waiting.Store(false)
 	step(proto.GoalPaused)
+	n.goalGuard = codexGoalGuards{} // A restart reloads session state, but loses the guard's turn cache.
 	step(proto.GoalActive)
 	if pauses, resumes := count("/goal pause"), count("/goal resume"); pauses != 2 || resumes != 2 {
 		t.Fatalf("cleared structured wait with a stale blocked report typed %d pauses and %d resumes, want 2 each", pauses, resumes)

@@ -206,12 +206,13 @@ type codexGoalGuard struct {
 }
 
 // codexGoalPause identifies the exact rollout update confirmed for a guard pause.
-// A zero record explicitly clears ownership across state.put and state.load.
+// A resume record has no digest and remembers the report already handled.
 type codexGoalPause struct {
-	Turn       string `json:"turn,omitempty"`
-	Offset     int64  `json:"offset,omitempty"`
-	Digest     string `json:"digest,omitempty"`
-	Structured bool   `json:"structured,omitempty"`
+	ResumedTurn string `json:"resumed_turn,omitempty"`
+	Turn        string `json:"turn,omitempty"`
+	Offset      int64  `json:"offset,omitempty"`
+	Digest      string `json:"digest,omitempty"`
+	Structured  bool   `json:"structured,omitempty"`
 }
 
 // begin claims a look at session id's rollout: false when it has not changed since the last look or a look is running.
@@ -327,7 +328,8 @@ func (n *Node) stepCodexGoalGuard(ctx context.Context, id, pane, path, goalStatu
 			return // A failed lookup is not evidence that a structured wait cleared.
 		}
 		action, reason = goalGuardResume, "the task wait cleared"
-	case actedTurn == last && actedAction == goalGuardResume:
+	case actedTurn == last && actedAction == goalGuardResume,
+		pause != nil && pause.ResumedTurn == last:
 		return // The resumed turn's old report cannot pause the goal again.
 	}
 	if action == goalGuardNone || actedTurn == last && actedAction == action {
@@ -352,7 +354,7 @@ func (n *Node) stepCodexGoalGuard(ctx context.Context, id, pane, path, goalStatu
 		update.Turn, update.Structured = last, knownWait && wait.Waiting
 		n.saveCodexGoalPause(id, update)
 	} else {
-		n.saveCodexGoalPause(id, codexGoalPause{})
+		n.saveCodexGoalPause(id, codexGoalPause{ResumedTurn: last})
 	}
 	n.goalGuard.update(id, func(s *codexGoalGuard) {
 		s.actedTurn, s.actedAction = last, action
