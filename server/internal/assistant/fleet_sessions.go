@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/logicalrow"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/spaceorder/spaceorderadapt"
 	taskprojection "github.com/nwverse/persona/server/internal/assistant/task/projection"
@@ -717,9 +718,7 @@ func (s *Service) decorateInventory(machine string, list []proto.Session, comple
 			list[i].Undelivered = &kept
 		}
 		list[i].SeenAt = seen[list[i].SessionID]
-		if list[i].LogicalPlaceholder && list[i].UpdatedAt.IsZero() && !list[i].SeenAt.IsZero() && list[i].SeenAt.Year() >= 2000 {
-			list[i].UpdatedAt = list[i].SeenAt
-		}
+		logicalrow.ApplySeenFallback(&list[i])
 		localizeSession(lang, &list[i]) // the node's Chinese activity line… (fleet_text.go)
 		if list[i].StartErrorCode != "" {
 			list[i].StartError = startErrorText(lang, cmp.Or(m.Name, machine), list[i])
