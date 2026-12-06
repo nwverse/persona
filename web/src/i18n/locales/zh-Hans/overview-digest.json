@@ -11,6 +11,7 @@
   "cluster_open": "{count} 活跃",
   "cluster_needs_you": "{count} 待你",
   "blocked_badge": "阻塞 {count} 子项",
+  "observed_at": "观测时间 {time}",
   "loading": "正在汇总总览摘要…",
   "error_load": "总览摘要加载失败",
   "retry": "重试",

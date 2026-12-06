@@ -11,6 +11,7 @@
   "cluster_open": "{count} open",
   "cluster_needs_you": "{count} needs you",
   "blocked_badge": "blocks {count} children",
+  "observed_at": "Observed {time}",
   "loading": "Building the overview digest…",
   "error_load": "Could not load the overview digest",
   "retry": "Retry",
