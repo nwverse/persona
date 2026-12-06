@@ -180,8 +180,8 @@ struct DecisionReplyField: View {
                         // A hardware keyboard's Escape also as a key command: the field's text view (and an input
                         // method composing in it) can take the key before `onKeyPress` sees it.
                         .background {
-                            Button(action: escape) { EmptyView() }.keyboardShortcut(.cancelAction)
-                                .opacity(0).allowsHitTesting(false).accessibilityHidden(true)
+                            Button(action: escape) { Color.clear.frame(width: 1, height: 1) }
+                                .buttonStyle(.plain).keyboardShortcut(.cancelAction).accessibilityHidden(true)
                         }
                         .accessibilityLabel(String(localized: "Answer \(todo.title) in your own words"))
                         .accessibilityIdentifier("decision.reply.field.\(todo.id)")
