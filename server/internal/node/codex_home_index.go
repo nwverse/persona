@@ -169,7 +169,7 @@ func (n *Node) codexListHomeStatus(home string, deadline time.Time, pass *codexL
 	c := rolloutCacheFor(home)
 	if refresh := c.refresh.Load(); refresh != nil {
 		// A fresh index timestamp cannot clear a rollout refresh that has itself stalled.
-		failure := pass.useRolloutRefresh(home, refresh)
+		failure = pass.useRolloutRefresh(home, refresh)
 		return failure.reason == "", false, failure
 	}
 	ok, absent, failure = n.codexHomeStatusWithFailure(home, deadline)

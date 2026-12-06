@@ -952,7 +952,6 @@ func (n *Node) botmuxThreads(agents []host.Agent) map[string]string {
 					pass.markHomeUnavailable(home, failure)
 					continue
 				}
-				var ok bool
 				list, ok = rolloutsIn(home, pass)
 				// The newest matching rollout determines pane identity. A refresh
 				// may still discover a newer match for the same botmux session.
