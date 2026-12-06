@@ -19,6 +19,13 @@ struct ShellView: View {
     /// Where the system puts its bars down the side (iPhone Duo's outer display, the inner one on its side): the top
     /// bars are the side rail there (`ShellSideRail`); nil on every other iPhone.
     @State private var railEdge: HorizontalEdge?
+    /// Settings › Appearance › Sidebar (#24480): the Tab Bar layout lays the places along the foot. Nothing picked is
+    /// the Tab Bar at this width (`NavigationLayout.effective`).
+    @StoredValue(NavigationLayout.key) private var navigation = ""
+
+    /// The Tab Bar layout, and so the bar along the foot: never where the system draws its bars down the side (the
+    /// iPhone Duo keeps the rail it was given, #4231).
+    private var tabBar: Bool { railEdge == nil && NavigationLayout.effective(picked: navigation, regular: false) == .tabs }
 
     var body: some View {
         #if DEBUG || PERF_SIGNPOST
@@ -40,6 +47,7 @@ struct ShellView: View {
             .onChange(of: MessagesPreference.shared.shows, initial: true) { _, enabled in
                 shell.setPageCount(enabled ? 3 : 2)
             }
+            .onChange(of: tabBar, initial: true) { _, on in shell.tabBar = on }
             // The shell takes the app's tab as it is set (`ShellState.route`): not an onChange here, which was skipped now
             // and then (docs/apple/shell.md).
             .onAppear {
@@ -93,15 +101,48 @@ struct ShellView: View {
                     MessagesView()
                         .modifier(ShellPageSlide(shell: shell, index: 2))
                 }
+                // The Tab Bar layout's last place (#24480): over the strip, so the place under it keeps its own state
+                // and comes back as it was. Built the first time it is chosen, like the strip's pages.
+                if shell.moreShown {
+                    MoreTab()
+                        .transition(.opacity)
+                }
             }
             .frame(width: g.size.width, height: g.size.height)
             .overlay(alignment: .top) { ShellMovingBar(pager: shell.pager) }
+            .overlay(alignment: .bottom) { footBar }
             #if DEBUG
             .overlay(alignment: .bottomTrailing) { ShellPagerProbe(shell: shell) }
             #endif
             .onAppear { shell.pager.width = g.size.width }
             .onChange(of: g.size.width) { _, w in shell.pager.width = w }
         }
+    }
+
+    /// The places along the foot in the Tab Bar layout (#24480): on each tab's own root only, and away while the
+    /// keyboard is up, so the composer keeps its room. A page pushed over a tab (an Agent's chat, an Inbox item) has
+    /// its own way back and no bar.
+    @ViewBuilder private var footBar: some View {
+        if shell.tabBar, shell.atRoot, !KeyboardState.shared.isUp {
+            ShellTabBar(items: tabBarItems, chosen: tabBarChosen, moreWaits: InboxStore.shared.unreadCount > 0) { item in
+                switch item {
+                case .agents: shell.leaveMore(); shell.select(1)
+                case .assistant: shell.leaveMore(); shell.select(0)
+                case .messages: shell.leaveMore(); shell.select(2)
+                case .more: shell.showMore()
+                }
+            }
+            .transition(.opacity)
+        }
+    }
+
+    private var tabBarItems: [ShellTabBar.Item] {
+        MessagesPreference.shared.shows ? [.agents, .assistant, .messages, .more] : [.agents, .assistant, .more]
+    }
+
+    private var tabBarChosen: ShellTabBar.Item {
+        if shell.moreShown { return .more }
+        return shell.page == 1 ? .agents : shell.page == 2 ? .messages : .assistant
     }
 
     private var sidebar: some View {
