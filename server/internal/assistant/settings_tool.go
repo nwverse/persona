@@ -191,6 +191,10 @@ func (s *Service) allOwnSettings() []ownSetting {
 		{Setting: settings.ManagerEntry("assistant.notes", getSet),
 			get: func(ctx context.Context) (string, error) { return orNone(s.notes(ctx)), nil },
 			set: s.setNotes},
+		{Setting: settings.ManagerEntry(promptRuntimeSlimKey, getSet),
+			get:       func(ctx context.Context) (string, error) { return fmt.Sprint(s.promptRuntimeSlimOn(ctx)), nil },
+			set:       s.setPromptRuntimeSlim,
+			cardTitle: func(l i18n.Lang) string { return i18n.T(l, "assistant-settings_tool.title_prompt_runtime_slim") }},
 		{Setting: settings.ManagerEntry("assistant.main_tasks_quiet", getSet),
 			get: func(ctx context.Context) (string, error) { return fmt.Sprint(s.mainTasksQuiet(ctx)), nil },
 			set: s.setMainTasksQuiet},
@@ -492,6 +496,9 @@ func (s *Service) checkPersonaSettingLocation(ctx context.Context, call ToolCall
 	if _, ok := directionPromptSettingID(a.Key); ok && a.Action == "set" && (call.SessionID == "" || call.SessionID != s.settings(ctx).Main) {
 		return errors.New("only the main conversation may change direction prompts")
 	}
+	if _, ok := directionAutoReviewPolicySettingID(a.Key); ok && a.Action == "set" && (call.SessionID == "" || call.SessionID != s.settings(ctx).Main) {
+		return errors.New("only the main conversation may change direction auto-review policies")
+	}
 	return nil
 }
 
@@ -547,6 +554,9 @@ func (s *Service) managedSettingTool(ctx context.Context, call ToolCall, a perso
 		return fail(fmt.Errorf("%s is no longer a managed built-in setting", a.Key))
 	}
 	if _, ok := directionPromptSettingID(a.Key); ok {
+		return proto.TextResult(errNoDirection.Error(), true), true
+	}
+	if _, ok := directionAutoReviewPolicySettingID(a.Key); ok {
 		return proto.TextResult(errNoDirection.Error(), true), true
 	}
 	// A disabled manager module still owns its stored setting. Its key does
@@ -1092,6 +1102,21 @@ func (s *Service) setSupervisedTasksQuietUnread(ctx context.Context, v json.RawM
 		return i18n.T(l, "assistant-settings_tool.change_supervised_tasks_quiet_unread", i18n.Args{"before": before, "after": after})
 	}, func(v *Settings) **bool { return &v.SupervisedTasksQuietUnread },
 		"assistant.supervised_tasks_quiet_unread is %v now.")
+}
+
+const promptRuntimeSlimKey = "assistant.prompt_runtime_slim"
+
+func (s *Service) promptRuntimeSlimOn(ctx context.Context) bool {
+	return settings.BoolOn(s.settings(ctx).PromptRuntimeSlim)
+}
+
+func (s *Service) setPromptRuntimeSlim(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
+	if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		return nil, errors.New("value must be true or false")
+	}
+	return s.setBoolSetting(ctx, raw, s.promptRuntimeSlimOn, promptRuntimeSlimKey+" is unchanged", func(l i18n.Lang, before, after string) string {
+		return i18n.T(l, "assistant-settings_tool.change_prompt_runtime_slim", i18n.Args{"before": before, "after": after})
+	}, func(v *Settings) **bool { return &v.PromptRuntimeSlim }, promptRuntimeSlimKey+" is %v.")
 }
 
 const approvalPlainExplainKey = "assistant.approval_plain_explain"

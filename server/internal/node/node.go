@@ -157,6 +157,9 @@ type Node struct {
 	Program string
 	// Edition is the edition bin was built as (nodeproto.EditionFull when nothing says), for node.info.
 	Edition nodeproto.Edition
+	// ResidentSocket is the resident node's attach socket, for a node serving its connection itself (`node --stdio`
+	// that found none listening, nodecmd): it moves to one that starts later (attach_watch.go). "" never looks.
+	ResidentSocket string
 	// managed: launchers kept by the hub (managed.go)
 	managed managedLaunchers
 	// external is registered only by this node's trusted local configuration.
@@ -673,10 +676,20 @@ func (n *Node) ServeStdio(ctx context.Context) error {
 }
 
 // serveStdio is ServeStdio on in / out. in may be a read nothing interrupts: the connection still ends with ctx.
+// Handed to a resident node that started meanwhile (moveToResident), it ends without an error.
 func (n *Node) serveStdio(ctx context.Context, in io.Reader, out io.Writer) error {
+	ctx, end := context.WithCancelCause(ctx)
+	defer end(nil)
+	if n.ResidentSocket != "" && n.onPeer == nil {
+		n.onPeer = func(p *rpc.Peer) { go n.moveToResident(ctx, p, func() { end(errMovedToResident) }) }
+	}
 	r, release := readUntilDone(ctx, in)
 	defer release()
-	return n.Serve(ctx, r, out)
+	err := n.Serve(ctx, r, out)
+	if errors.Is(context.Cause(ctx), errMovedToResident) {
+		return nil
+	}
+	return err
 }
 
 // Serve runs the node protocol for one hub connection on r / w until it ends. One Node serves one connection:
@@ -3610,6 +3623,8 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			WorkGuideFeatures nodeproto.WorkGuideFeatures `json:"work_guide_features"`
 			ViewsGuideMD      string                      `json:"views_guide_md"`
 			SettingsV2        bool                        `json:"settings_v2"`
+			// NonClaude carries runtime-neutral instructions on opt-in managers.
+			NonClaude nodeproto.AssistantInstructionVariants `json:"non_claude_instructions"`
 			// Connectors are the hub's signed in: the built-in skills that need one go in the directory (Requires).
 			Connectors []string `json:"connectors"`
 			// CLIs are their command lines (name → connector id), on the assistant's PATH (node/clicall.go).
@@ -3644,6 +3659,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			return nil, err
 		}
 		fullClaudeMD := a.ClaudeMD
+		nonClaudeMD := a.NonClaude.Full
 		compactViews := false
 		n.assistantSkillsMu.Lock()
 		defer n.assistantSkillsMu.Unlock()
@@ -3676,10 +3692,12 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			case a.ViewsGuideMD != "" && assistantskills.ViewsGuideReady(dir) && (a.WorkGuideMD == "" || workReady):
 				// This is the final compact form: if work guidance was requested, its skill is ready too.
 				a.ClaudeMD = a.ViewsGuideMD
+				nonClaudeMD = cmp.Or(a.NonClaude.Views, nonClaudeMD)
 				compactViews = true
 			case workReady:
 				// Keep the complete view procedure until its own managed skill is ready.
 				a.ClaudeMD = a.WorkGuideMD
+				nonClaudeMD = cmp.Or(a.NonClaude.WorkGuide, nonClaudeMD)
 			}
 		}
 		if a.Space != nil {
@@ -3704,11 +3722,18 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		if err := writeIfChanged(filepath.Join(dir, assistantInstructionFallback), []byte(fullClaudeMD)); err != nil {
 			return nil, err
 		}
+		nonClaudeFallback := filepath.Join(dir, assistantNonClaudeFallback)
+		if a.NonClaude.Full != "" {
+			if err := writeIfChanged(nonClaudeFallback, []byte(a.NonClaude.Full)); err != nil {
+				return nil, err
+			}
+		} else if err := os.Remove(nonClaudeFallback); err != nil && !os.IsNotExist(err) {
+			return nil, err
+		}
 		if err := writeIfChanged(filepath.Join(dir, assistantInstructionMode), []byte(mode)); err != nil {
 			return nil, err
 		}
-		// Bounded entry files and native rules preserve the same complete instructions for every launcher.
-		if err := writeAssistantInstructionFiles(dir, a.ClaudeMD); err != nil {
+		if err := writeAssistantInstructionFiles(dir, a.ClaudeMD, nonClaudeMD); err != nil {
 			return nil, err
 		}
 		return map[string]any{"cwd": dir, "plugin_skills_need": need}, nil
