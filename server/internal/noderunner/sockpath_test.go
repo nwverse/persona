@@ -26,6 +26,33 @@ func TestRunnerRootKeepsConventionalLayout(t *testing.T) {
 	}
 }
 
+// The fallback decision must judge against the longest socket name we bind: the bootstrap rendezvous
+// <conv>.sock.boot is five bytes longer than the control <conv>.sock. A conventional control path at the safe
+// limit (100 bytes) with a 105-byte bootstrap path must still move to the mirror, and the mirrored bootstrap path
+// must fit the safe limit.
+func TestRunnerRootFallsBackWhenBootSocketExceedsSafeLen(t *testing.T) {
+	conv := "c" // single-char id keeps the length arithmetic exact
+	// For conv "c": <dataDir>/run/runners/c.sock has len(dataDir)+19; set it to exactly 100 -> dataDir is 81 chars.
+	dataDir := strings.Repeat("d", 81)
+	control := filepath.Join(conventionalRoot(dataDir), conv+".sock")
+	boot := control + ".boot"
+	if len(control) != unixSocketSafeLen || len(boot) != unixSocketSafeLen+5 {
+		t.Fatalf("boundary setup lengths: control=%d boot=%d, want %d and %d", len(control), len(boot), unixSocketSafeLen, unixSocketSafeLen+5)
+	}
+
+	root := runnerRoot(dataDir, conv)
+	if root == conventionalRoot(dataDir) {
+		t.Fatal("expected the short mirror root when the .sock.boot path exceeds the safe limit")
+	}
+	socket, _, err := paths(dataDir, conv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := len(socket + ".boot"); got > unixSocketSafeLen {
+		t.Fatalf("mirrored bootstrap socket is %d bytes, want <= %d: %s", got, unixSocketSafeLen, socket+".boot")
+	}
+}
+
 // An over-long data directory (the shape t.TempDir() takes in the node tests, with the long test name) would put the
 // conventional socket past the Linux AF_UNIX 108-byte sun_path limit. The resolver must map every name to the same
 // deterministic short mirror root, and that socket must still bind, accept reconnects and be reclaimed.

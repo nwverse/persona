@@ -287,16 +287,20 @@ func (r *ResidentReload) Prepare(ctx context.Context) error {
 		}
 		r.mu.Lock()
 		ready := r.active == 0
-		idle := r.idle
-		r.mu.Unlock()
-		if ready {
+		expired := !deadline.IsZero() && !time.Now().Before(deadline)
+		if ready || expired {
+			// Freeze admission atomically with the drain check: an RPC entering between observing active==0 and
+			// pausing would be counted and then cut by the exec. enter/enterHeadless take the same lock and see
+			// paused/prepareHeadlessPaused before incrementing active.
+			r.paused = true
+			r.prepareHeadlessPaused = true
+			r.mu.Unlock()
 			break
 		}
+		idle := r.idle
+		r.mu.Unlock()
 		var timer *time.Timer
 		if !deadline.IsZero() {
-			if wait := time.Until(deadline); wait <= 0 {
-				break // the positive grace bounds the RPC drain; late RPCs meet the restarting admission below
-			}
 			timer = time.NewTimer(min(time.Until(deadline), 200*time.Millisecond))
 		} else {
 			timer = time.NewTimer(200 * time.Millisecond) // grace 0: poll until the admitted RPCs drain
@@ -311,10 +315,6 @@ func (r *ResidentReload) Prepare(ctx context.Context) error {
 			return ctx.Err()
 		}
 	}
-	r.mu.Lock()
-	r.paused = true
-	r.prepareHeadlessPaused = true
-	r.mu.Unlock()
 	var procs []*assistantProc
 	liveAssistants.Range(func(key, _ any) bool {
 		p := key.(*assistantProc)

@@ -26,13 +26,15 @@ func mirrorRoot(conventional string) string {
 }
 
 // runnerRoot returns the directory all of conv's runner names (control socket, metadata, spill directory, exit
-// evidence, gate and bootstrap sockets) live in. The conventional layout is kept whenever the conversation's control
-// socket path fits the AF_UNIX limit. When it does not (long temp data directories in tests, or an unusually long
-// custom home), the whole name set is placed under the deterministic short mirror root shared by every long-path
-// conversation of the same data directory, so every filepath.Dir(socket) derivation and every scan stays consistent.
+// evidence, gate and bootstrap sockets) live in. The conventional layout is kept whenever the longest socket name we
+// bind for the conversation — the bootstrap rendezvous <conv>.sock.boot, five bytes longer than the control
+// <conv>.sock — fits the AF_UNIX safe limit. When it does not (long temp data directories in tests, or an unusually
+// long custom home), the whole name set is placed under the deterministic short mirror root shared by every
+// long-path conversation of the same data directory, so every filepath.Dir(socket) derivation and every scan stays
+// consistent.
 func runnerRoot(dataDir, conv string) string {
 	conventional := conventionalRoot(dataDir)
-	if len(filepath.Join(conventional, conv+".sock")) <= unixSocketSafeLen {
+	if len(filepath.Join(conventional, conv+".sock.boot")) <= unixSocketSafeLen {
 		return conventional
 	}
 	mirror := mirrorRoot(conventional)
