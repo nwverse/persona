@@ -512,7 +512,7 @@ describe("TaskWorkspaceBoard governance cockpit (P4-7)", () => {
     await flush();
 
     // Board shows conflict count badge and clickable top alert strip
-    expect(host.querySelector('[data-testid="tw-tab-conflicts-count"]')?.textContent).toBe("1");
+    expect(host.querySelector('[data-testid="tw-tab-conflicts"] [data-count-badge]')?.textContent).toBe("1");
     act(() => host.querySelector<HTMLButtonElement>('[data-testid="tw-board-conflict-banner"]')!.click());
     await flush();
 
