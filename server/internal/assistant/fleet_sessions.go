@@ -13,9 +13,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/archiveread"
 	"github.com/nwverse/persona/server/internal/assistant/logicalrow"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/spaceorder/spaceorderadapt"
+	"github.com/nwverse/persona/server/internal/assistant/startfailure"
 	taskprojection "github.com/nwverse/persona/server/internal/assistant/task/projection"
 	"github.com/nwverse/persona/server/internal/assistant/views"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -384,27 +386,15 @@ func (s *Service) publishListAtArchiveMark(machine string, fixed ...uint64) []pr
 	// A deleted conversation's row is the assistant's, never an archived one: it goes with the rows the apps see.
 	list = s.deletionRows(context.Background(), machine, list, true)
 	// A review's reviewer is no agent of the user's (supervise_autoreview.go): its result is on the task it reviewed.
-	// Forked background supervisor round branches are also internal and must not flood the ordinary Agents list (#12650).
+	// Forked background supervisor round branches and shadowed cross-machine copies are hidden from the published list.
+	pubCtx := context.Background()
+	pubCfg := s.settings(pubCtx)
 	hide := s.reviewerSessions()
-	if roundForks := s.hiddenBackgroundRoundForks(context.Background(), machine, list); len(roundForks) > 0 {
-		if hide == nil {
-			hide = roundForks
-		} else {
-			for k := range roundForks {
-				hide[k] = true
-			}
-		}
-	}
+	hide = logicalrow.MergeHiddenKeys(hide, s.hiddenBackgroundRoundForks(pubCtx, machine, list))
+	hide = logicalrow.MergeHiddenKeys(hide, s.shadowedAssistantKeys(pubCfg, machine, list))
 	if apart {
-		if roundForks := s.hiddenBackgroundRoundForks(context.Background(), machine, archived.rows); len(roundForks) > 0 {
-			if hide == nil {
-				hide = roundForks
-			} else {
-				for k := range roundForks {
-					hide[k] = true
-				}
-			}
-		}
+		hide = logicalrow.MergeHiddenKeys(hide, s.hiddenBackgroundRoundForks(pubCtx, machine, archived.rows))
+		hide = logicalrow.MergeHiddenKeys(hide, s.shadowedAssistantKeys(pubCfg, machine, archived.rows))
 	}
 	reviewWorktrees := map[string]bool{}
 	for _, e := range mustSessionReviews(s) {
@@ -669,11 +659,12 @@ func (s *Service) decorateInventory(machine string, list []proto.Session, comple
 	quiet := s.quietMarks(machine)       // turns of task Agents that had no output (silent_turns.go)
 	upstream := s.upstreamMarks(machine) // consecutive no-work upstream 5xx turns (fleet_upstream.go)
 	bgMatch := s.backgroundMatcher(context.Background(), machine)
+	startedMatch := s.startedAssistantMatcher(context.Background(), m)
 	for i := range list {
 		list[i].MachineID = machine
 		list[i].PendingInteractions = counts[list[i].SessionID]
 		if !list[i].LogicalPlaceholder {
-			list[i].Assistant = isAssistantSession(&list[i], dir, m.manager)
+			list[i].Assistant = isAssistantSession(&list[i], dir, m.manager) || startedMatch.Matches(&list[i])
 		}
 		if !list[i].Assistant && bgMatch.matches(&list[i]) {
 			list[i].Assistant = true
@@ -722,7 +713,7 @@ func (s *Service) decorateInventory(machine string, list []proto.Session, comple
 		logicalrow.ApplySeenFallback(&list[i])
 		localizeSession(lang, &list[i]) // the node's Chinese activity line… (fleet_text.go)
 		if list[i].StartErrorCode != "" {
-			list[i].StartError = startErrorText(lang, cmp.Or(m.Name, machine), list[i])
+			list[i].StartError = startfailure.Text(lang, cmp.Or(m.Name, machine), list[i])
 		}
 		list[i].State, list[i].BackgroundWorking = stateWithBackground(agentState(list[i], list[i].SeenAt), list[i])
 		list[i].State = logicalDeliveryState(list[i]) // never idle while its input has not gone in (logical_undelivered.go)
@@ -752,6 +743,7 @@ func (s *Service) decorateInventory(machine string, list []proto.Session, comple
 		}
 		s.decorateWork(machine, &list[i], asking, finishedSince)
 		decorateAwaits(&list[i], asks)
+		archiveread.Settle(&list[i])
 		if list[i].SessionID == mainSession && list[i].MachineID == mainMachine &&
 			(list[i].UnseenResult || mainConversationAttentionCandidate(list[i].Assistant, list[i].Status, list[i].State, list[i].Starting, list[i].PendingInteractions)) {
 			s.applyMainConversationAttention(&list[i], mainSession, mainMachine)

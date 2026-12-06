@@ -3108,6 +3108,35 @@ func manyTodosOn(n int, o Options) *Service {
 	return s
 }
 
+func mustCreateTodo(t testing.TB, ctx context.Context, s *Service, title, notes string) Todo {
+	t.Helper()
+	todo, err := s.createTodo(ctx, title, notes, "conv1", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return todo
+}
+
+func mustAddTodoBlocker(t testing.TB, ctx context.Context, s *Service, todoID, kind, targetRef, condition string) *db.TodoBlockerRow {
+	t.Helper()
+	row, err := s.AddTodoBlocker(ctx, todoID, kind, targetRef, condition)
+	if err != nil || row == nil {
+		t.Fatalf("add blocker for %s: row=%+v err=%v", todoID, row, err)
+	}
+	return row
+}
+
+type blockerUpsertTestStore interface {
+	UpsertTodoBlocker(context.Context, db.TodoBlockerRow) (*db.TodoBlockerRow, error)
+}
+
+func mustUpsertTodoBlocker(t testing.TB, ctx context.Context, st blockerUpsertTestStore, row db.TodoBlockerRow) {
+	t.Helper()
+	if _, err := st.UpsertTodoBlocker(ctx, row); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // todoTestDB is a clean database for the tests that need Postgres; they skip without one.
 func todoTestDB(t testing.TB) *db.DB {
 	t.Helper()
@@ -4228,4 +4257,18 @@ func directionFilingSetSessions(e *todoEventEnv, extra ...proto.Session) {
 	}
 	list = append(list, extra...)
 	e.f.setSessions("server", list...)
+}
+
+func releaseDecision() map[string]any {
+	return map[string]any{
+		"verdict":   "needs_user",
+		"why_owner": "priority",
+		"reason":    "When should we ship?",
+		"recommend": "Ship Friday",
+		"options": []map[string]string{
+			{"label": "Ship Friday", "leads_to": "Goes out before the weekend"},
+			{"label": "Wait for Monday", "leads_to": "Safer monitoring window"},
+		},
+		"cost_of_waiting": "Release train slips by three days",
+	}
 }

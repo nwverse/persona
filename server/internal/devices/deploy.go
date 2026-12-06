@@ -178,6 +178,14 @@ var errFallbackOnRedeploy = errors.New("a fallback build is sent only on Redeplo
 
 var errAutoNodeUpdatesDisabled = errors.New("automatic node upgrades are disabled")
 
+// errAutoDeployDeferred: an automatic update of a node that cannot hand over stopped waiting for its machine to be idle
+// before restarting it (the hub shutting down, the machine gone, automatic updates turned off, another target). Nothing
+// is recorded, so the next connection or fleet update tries the same build again.
+var errAutoDeployDeferred = errors.New("automatic node update deferred")
+
+// errAutoDeployTarget: the hub's version changed while an automatic update waited for idle.
+var errAutoDeployTarget = errors.New("the hub's version changed")
+
 // deployRun is one deployment's private completion signal. Its error is written before done closes and never
 // overwritten by a later deployment.
 type deployRun struct {
@@ -228,7 +236,8 @@ func (m *Machine) beginDeployLocked(phase string) *deployRun {
 }
 
 func (m *Machine) endDeployLocked(err error) {
-	m.deploying, m.deployPhase = false, ""
+	m.deploying, m.deployPhase, m.deployIdleHeld = false, "", false
+	m.deployIdleSkip = nil
 	if m.deployRun != nil {
 		m.deployRun.err = err
 		close(m.deployRun.done)
@@ -261,6 +270,9 @@ func (m *Machine) startDeployOf(auto bool) (*deployRun, error) {
 	m.mu.Lock()
 	if m.deploying {
 		run := m.deployRun
+		if !auto {
+			m.skipIdleWaitLocked()
+		}
 		m.mu.Unlock()
 		return run, nil
 	}
@@ -300,6 +312,9 @@ func (m *Machine) startDeployOf(auto bool) (*deployRun, error) {
 	m.mu.Lock()
 	if m.deploying {
 		run := m.deployRun
+		if !auto {
+			m.skipIdleWaitLocked()
+		}
 		m.mu.Unlock()
 		return run, nil
 	}
@@ -307,38 +322,161 @@ func (m *Machine) startDeployOf(auto bool) (*deployRun, error) {
 	if m.info.Instance.Valid() {
 		prevInstance = m.info.Instance.ID
 	}
-	run := m.beginDeployLocked("transferring")
+	// A node that cannot hand over (a non-resident `personad node --stdio` over ssh, say) stops with its connection,
+	// and every conversation it runs with it: an update nobody asked for waits until the machine is idle, before the
+	// upload and again before the reconnect (#23086). A manual Redeploy goes at once, as it always has.
+	var skip chan struct{}
+	phase := "transferring"
+	if auto {
+		skip, phase = make(chan struct{}), "waiting_idle"
+	}
+	run := m.beginDeployLocked(phase)
+	m.deployIdleSkip = skip
 	m.mu.Unlock()
 	m.d.changed()
 	target := pkg.Version
 	go func() {
 		ctx := m.d.deployContext()
-		bin, err := m.fetchDeployment(ctx, pkg) // a release's: downloaded and checked first (still "transferring")
+		var gate func(context.Context) error
+		if skip != nil {
+			gate = func(ctx context.Context) error { return m.waitAutoDeployIdle(ctx, skip, target) }
+		}
+		var bin string
+		var err error
+		if gate != nil {
+			err = gate(ctx)
+		}
+		if err == nil {
+			m.setDeployPhase("transferring")
+			bin, err = m.fetchDeployment(ctx, pkg) // a release's: downloaded and checked first (still "transferring")
+		}
 		if err == nil {
 			err = m.d.CheckDevelopmentTarget(ctx, pkg.development)
 		}
 		if err == nil {
-			err = m.deploy(ctx, bin, target)
+			err = m.deployGated(ctx, bin, target, gate)
 		}
 		if err == nil {
 			m.refreshRelay(ctx) // a resident persona-node's ssh relay too (deploy_relay.go)
 		}
+		deferred := errors.Is(err, errAutoDeployDeferred)
 		m.mu.Lock()
 		m.endDeployLocked(err)
-		if err != nil {
+		if err != nil && !deferred {
 			m.deployErr = err.Error()
 			m.deployFailedInstance = prevInstance
 		}
 		m.mu.Unlock()
-		if err != nil {
+		switch {
+		case deferred:
+			m.d.logf("[%s] update to build %s: %v", m.cfg.ID, target, err)
+		case err != nil:
 			m.d.logf("[%s] deploy: %v", m.cfg.ID, err)
-		} else {
+		default:
 			m.d.logf("[%s] deployed build %s", m.cfg.ID, target)
 		}
-		m.saveDeployOutcome(ctx, target, prevInstance, err)
+		if !deferred {
+			m.saveDeployOutcome(ctx, target, prevInstance, err)
+		}
 		m.d.changed()
 	}()
 	return run, nil
+}
+
+// skipIdleWaitLocked lets an automatic update waiting for idle go on at once: a manual Redeploy joined it.
+func (m *Machine) skipIdleWaitLocked() {
+	if m.deployIdleSkip != nil {
+		close(m.deployIdleSkip)
+		m.deployIdleSkip = nil
+	}
+}
+
+// setDeployPhase shows the running deployment's stage on the machine's card.
+func (m *Machine) setDeployPhase(phase string) {
+	m.mu.Lock()
+	changed := m.deploying && m.deployPhase != phase
+	if changed {
+		m.deployPhase = phase
+	}
+	m.mu.Unlock()
+	if changed {
+		m.d.changed()
+	}
+}
+
+// waitAutoDeployIdle holds an automatic update of a node that cannot hand over until the machine is idle, by the
+// same check the update protocol waits on (nodeUpdateBusy), without pausing new headless turns: it asks again every
+// deployRetry. It returns nil once the machine is idle or a manual Redeploy closed skip, and an error wrapping
+// errAutoDeployDeferred when the wait ends otherwise; the caller then records nothing.
+func (m *Machine) waitAutoDeployIdle(ctx context.Context, skip <-chan struct{}, target string) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	defer m.holdFleet(false)
+	go func() { // a Redeploy does not wait for an idle check in flight
+		select {
+		case <-skip:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	skipped := func() bool {
+		select {
+		case <-skip:
+			return true
+		default:
+			return false
+		}
+	}
+	deferred := func(err error) error {
+		if skipped() {
+			return nil
+		}
+		return fmt.Errorf("%w: %w", errAutoDeployDeferred, err)
+	}
+	first := true
+	for {
+		if !first {
+			select {
+			case <-ctx.Done():
+				return deferred(ctx.Err())
+			case <-time.After(m.deployRetry):
+			}
+		}
+		first = false
+		if skipped() {
+			return nil
+		}
+		if err := ctx.Err(); err != nil {
+			return deferred(err)
+		}
+		cfg := m.d.config()
+		if !cfg.AutoUpdateNodes {
+			return deferred(errAutoNodeUpdatesDisabled)
+		}
+		if cfg.HubVersion != target {
+			return deferred(errAutoDeployTarget)
+		}
+		if !m.isOnline() {
+			return deferred(i18n.Err("hub-machine.deploy_offline"))
+		}
+		busy, err := m.nodeUpdateBusy(ctx, false)
+		if err != nil {
+			return deferred(err)
+		}
+		if !busy {
+			return nil
+		}
+		m.holdFleet(true)
+		m.setDeployPhase("waiting_idle")
+	}
+}
+
+// holdFleet marks the machine's update as waiting on a busy node (true) or not: only while it is, the fleet update
+// goes on to the other machines (updateNodes); an idle one is still updated before the next.
+func (m *Machine) holdFleet(waiting bool) {
+	m.mu.Lock()
+	m.deployIdleHeld = waiting && m.deploying
+	m.mu.Unlock()
 }
 
 // deployExitWrapper is the deploy script's exit status when bin is a script (remote_bin a wrapper that sets the node's
@@ -354,21 +492,26 @@ const deployExitWrapper = 5
 // which may run a hub or a manager too, put there since the node said what it runs). The file says which it is in
 // node-update-check; a build that does not say is personad.
 func deployScript(bin string, personaNode bool) string {
-	target := remoteShellPath(bin)
 	keep := ""
 	if personaNode {
 		keep = `if [ -e "$b" ] && ! "$b" node-update-check 2>/dev/null | grep -q '"program":"persona-node"'; then rm -f "$b.new"; ` +
 			`echo "$b is personad, which may run a hub or a manager too: not replacing it with persona-node" >&2; exit 3; fi; `
 	}
-	legacy := shellQuote(compat.DaemonBinary)
-	return posixCommand("set -e; b=" + target + `; mkdir -p -- "$(dirname -- "$b")"; d=$(cd -P -- "$(dirname -- "$b")" && pwd); b="$d/${b##*/}"; ` +
-		`if [ -L "$b" ]; then case "${b##*/}:$(readlink "$b")" in ` + legacy + `:personad|` + legacy + `:"$d/personad") b="$d/personad";; *) exit ` +
-		strconv.Itoa(deployExitWrapper) + `;; esac; fi; gzip -dc > "$b.new"; chmod 755 "$b.new"; ` + keep +
+	return posixCommand("set -e; " + resolveDeployTarget(bin) + `gzip -dc > "$b.new"; chmod 755 "$b.new"; ` + keep +
 		`if ! "$b.new" version >/dev/null; then rm -f "$b.new"; echo "$b failed its staged version check: keeping the current binary and node" >&2; exit 4; fi; ` +
 		`if [ -f "$b" ] && [ "$(head -c 2 "$b")" = '#!' ]; then rm -f "$b.new"; ` +
 		`echo "$b is a script, not personad: not replacing it (update the personad it runs instead)" >&2; exit ` + strconv.Itoa(deployExitWrapper) + `; fi; ` +
 		`if [ -f "$b" ]; then ln -f "$b" "$b.prev" 2>/dev/null || cp -p "$b" "$b.prev"; fi; ` +
 		`mv "$b.new" "$b"; ` + reloadLegacyResident)
+}
+
+// resolveDeployTarget is the start of a script that sets b to the file a deploy of bin writes: its directory made and
+// resolved, and an old daemon name that links to personad taken as personad; any other link exits deployExitWrapper.
+func resolveDeployTarget(bin string) string {
+	legacy := shellQuote(compat.DaemonBinary)
+	return "b=" + remoteShellPath(bin) + `; mkdir -p -- "$(dirname -- "$b")"; d=$(cd -P -- "$(dirname -- "$b")" && pwd); b="$d/${b##*/}"; ` +
+		`if [ -L "$b" ]; then case "${b##*/}:$(readlink "$b")" in ` + legacy + `:personad|` + legacy + `:"$d/personad") b="$d/personad";; *) exit ` +
+		strconv.Itoa(deployExitWrapper) + `;; esac; fi; `
 }
 
 // Capable nodes use update RPC directly. Older installations check their
@@ -455,6 +598,13 @@ func (m *Machine) deployBaseline() deployBaseline {
 // Transfer is bounded by inactivity (deployTransferIdle) rather than a short total deadline so slow links that keep
 // moving bytes are not cut off, and post-deploy verification keeps its own deployWait budget.
 func (m *Machine) deploy(ctx context.Context, bin, target string) error {
+	return m.deployGated(ctx, bin, target, nil)
+}
+
+// deployGated is deploy with beforeRestart, when set, run between an ssh install and the reconnect that restarts the
+// node on it (an automatic update waits for idle there again: the upload took a while). Over tailcat the node restarts
+// itself once it has the binary, so there is nothing to hold.
+func (m *Machine) deployGated(ctx context.Context, bin, target string, beforeRestart func(context.Context) error) error {
 	base := m.deployBaseline()
 	m.mu.Lock()
 	via := m.via
@@ -493,7 +643,17 @@ func (m *Machine) deploy(ctx context.Context, bin, target string) error {
 	if err := sshInstall(ctx, host, remote, bin, isPersonaNodeBuild(bin) && !update.IsDeviceFile(remote)); err != nil {
 		return err
 	}
-	return m.waitDeployedFrom(ctx, target, base)
+	if beforeRestart != nil {
+		if err := beforeRestart(ctx); err != nil {
+			return err
+		}
+		m.setDeployPhase("transferring")
+	}
+	err = m.waitDeployedFrom(ctx, target, base)
+	if err != nil && m.rollBackMissedReturn(ctx, host, remote, target) {
+		return rolledBackErr(err) // the build it had is back (deploy_rollback.go)
+	}
+	return err
 }
 
 // deployHost is the ssh host a deploy reaches m by: its ssh_host, else its id.
@@ -677,7 +837,9 @@ func (d *Devices) updateNodes(ctx context.Context) {
 		}
 		for i := 0; i < 500; i++ { // cap fleet serialization per machine so one slow update does not block the rest
 			m.mu.Lock()
-			busy := m.deploying
+			// A machine waiting for its work to finish (#23086) does not hold the rest of the fleet; one that is idle and
+			// only passing through waiting_idle still goes before the next.
+			busy := m.deploying && !m.deployIdleHeld
 			m.mu.Unlock()
 			if !busy {
 				break
