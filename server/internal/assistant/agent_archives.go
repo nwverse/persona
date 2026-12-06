@@ -404,8 +404,8 @@ func (svc *Service) archivedInventory(ctx context.Context, machine string) ([]pr
 
 // archivedInventoryAtMark applies only activity visible at mark, so a publisher cannot undo an archive written after
 // the operation whose publication it is finishing.
-func (svc *Service) archivedInventoryAtMark(ctx context.Context, machine string, mark uint64) ([]proto.Session, bool, error) {
-	list, changed, err := svc.archivedSessions(ctx, machine, svc.decoratedUnarchived(machine), mark)
+func (svc *Service) archivedInventoryAtMark(ctx context.Context, machine string, mark uint64, opts ...inventoryOption) ([]proto.Session, bool, error) {
+	list, changed, err := svc.archivedSessions(ctx, machine, svc.decoratedUnarchived(machine, opts...), mark)
 	svc.foldInventory(machine, list)
 	return list, changed, err
 }
