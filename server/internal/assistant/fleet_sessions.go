@@ -717,6 +717,9 @@ func (s *Service) decorateInventory(machine string, list []proto.Session, comple
 			list[i].Undelivered = &kept
 		}
 		list[i].SeenAt = seen[list[i].SessionID]
+		if list[i].LogicalPlaceholder && list[i].UpdatedAt.IsZero() && !list[i].SeenAt.IsZero() && list[i].SeenAt.Year() >= 2000 {
+			list[i].UpdatedAt = list[i].SeenAt
+		}
 		localizeSession(lang, &list[i]) // the node's Chinese activity line… (fleet_text.go)
 		if list[i].StartErrorCode != "" {
 			list[i].StartError = startErrorText(lang, cmp.Or(m.Name, machine), list[i])

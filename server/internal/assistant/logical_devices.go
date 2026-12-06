@@ -466,7 +466,9 @@ func (d *logicalDevices) logicalRow(c *db.LogicalConversation, resolveSpace bool
 	}
 	row, found := d.Devices.Session(a.MachineID, a.SessionID)
 	if !found {
-		row = proto.Session{Status: proto.StatusOffline, Assistant: true, LogicalPlaceholder: true}
+		row = proto.Session{Status: proto.StatusOffline, Assistant: true, LogicalPlaceholder: true, UpdatedAt: c.UpdatedAt}
+	} else if row.UpdatedAt.IsZero() && !c.UpdatedAt.IsZero() {
+		row.UpdatedAt = c.UpdatedAt
 	}
 	row.MachineID, row.SessionID = c.MachineID, c.SessionID
 	if a.MachineID != "" && !d.s.physicalSameMachine(a.MachineID, c.MachineID) {
