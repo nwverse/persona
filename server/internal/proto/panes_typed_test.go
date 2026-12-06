@@ -182,7 +182,7 @@ func TestPaneWireJSONRoundTrip(t *testing.T) {
 	}{
 		{
 			name: "panes response",
-			raw:  `{"hosts":[{"kind":"herdr","stream":true,"control":true,"new_tab":true,"worktree":true,"abilities":{"rename":true,"close_pane":true,"split":true,"close_tab":true,"git":true,"run_here":true,"home_space":true},"workspaces":[{"id":"workspace-1","label":"Workspace","number":1,"cwd":"/workspace","branch":"main"},{"id":"workspace-2","label":"~","number":2,"role":"home"}],"tabs":[{"id":"tab-1","workspace_id":"workspace-1","label":"Tab","number":1}],"panes":[{"pane":"pane-1","terminal":"pane:pane-1","tab_id":"tab-1","workspace_id":"workspace-1","agent":"claude","status":"working","title":"Title","cwd":"/workspace","session_id":"session-1","foreground":"zsh","agent_session":"old-session"}]}]}`,
+			raw:  `{"hosts":[{"kind":"herdr","stream":true,"control":true,"new_tab":true,"worktree":true,"abilities":{"rename":true,"close_pane":true,"split":true,"close_tab":true,"git":true,"run_here":true,"home_space":true},"workspaces":[{"id":"workspace-1","label":"Workspace","number":1,"cwd":"/workspace","branch":"main"},{"id":"workspace-2","label":"Persona ~/","number":2,"role":"home"}],"tabs":[{"id":"tab-1","workspace_id":"workspace-1","label":"Tab","number":1}],"panes":[{"pane":"pane-1","terminal":"pane:pane-1","tab_id":"tab-1","workspace_id":"workspace-1","agent":"claude","status":"working","title":"Title","cwd":"/workspace","session_id":"session-1","foreground":"zsh","agent_session":"old-session"}]}]}`,
 			want: PanesResponse{Hosts: []PaneHost{{
 				Kind:     PaneHostKindHerdr,
 				Stream:   true,
@@ -195,7 +195,7 @@ func TestPaneWireJSONRoundTrip(t *testing.T) {
 				Workspaces: []PaneSpace{{
 					ID: PaneWorkspaceID("workspace-1"), Label: "Workspace", Number: 1, Cwd: "/workspace", Branch: "main",
 				}, {
-					ID: PaneWorkspaceID("workspace-2"), Label: "~", Number: 2, Role: PaneSpaceRoleHome,
+					ID: PaneWorkspaceID("workspace-2"), Label: "Persona ~/", Number: 2, Role: PaneSpaceRoleHome,
 				}},
 				Tabs: []PaneTab{{
 					ID: PaneTabID("tab-1"), WorkspaceID: PaneWorkspaceID("workspace-1"), Label: "Tab", Number: 1,

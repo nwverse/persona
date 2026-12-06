@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -138,10 +137,7 @@ func (n *Node) listPanes(ctx context.Context) (proto.PanesResponse, error) {
 		}
 		ph := caps[h.Kind()]
 		ph.Kind, ph.Workspaces, ph.Tabs, ph.Panes = proto.PaneHostKind(h.Kind()), []proto.PaneSpace{}, []proto.PaneTab{}, []proto.PaneItem{}
-		home := "" // the home space (panes_home.go), on the host that keeps it
-		if keepsHomeSpace(h) {
-			home = homeSpaceAmong(h, slices.Collect(maps.Values(l.spaces)))
-		}
+		home := homeSpaceIn(h, l) // the home space (panes_home.go), on the host that keeps it
 		for _, s := range l.spaces {
 			space := proto.PaneSpace{ID: proto.PaneWorkspaceID(s.ID), Label: s.Label, Number: s.Number, Cwd: s.Cwd, Branch: s.Branch}
 			if s.ID == home {
@@ -387,9 +383,6 @@ func (n *Node) launchSpaceHolding(ctx context.Context, dir string) (kind, ws str
 		s, err := spaceHoldingDirectory(ctx, h, dir)
 		if err != nil || s.workspace == "" || s.cwd == home || s.cwd == string(filepath.Separator) {
 			continue
-		}
-		if space, ok := n.spaceOf(h.Kind(), s.workspace); ok && homeSpaceCandidate(h, space) {
-			continue // the home space's shells may have gone anywhere: it holds no folder (panes_home.go)
 		}
 		if len(s.cwd) > depth {
 			kind, ws, depth = h.Kind(), s.workspace, len(s.cwd)

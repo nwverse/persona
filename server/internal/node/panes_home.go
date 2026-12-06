@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
@@ -18,38 +19,39 @@ import (
 
 // The home space (docs/integrations/terminal.md "Home space", #24420): one workspace per computer for the user's own
 // shells, which the clients call My terminals. The node decides which workspace it is: on the computer's own classic
-// herdr server, the workspace labelled exactly "~" (the lowest id when several are). herdr-core, Orca and a named
-// herdr session never keep one: their workspace ids are qualified and a named session's labels carry its name in
-// front (sessionLabel). The node labels no other workspace it makes "~", not even one for a folder named "~"
-// (ordinarySpaceLabel), and the automatic placements (an Agent's start through workspaceFor, firstLaunchSpace,
-// launchSpaceHolding) and the workspace catalog (workspaces.list) leave the home space out. The node makes it on first
-// use, in the home folder and without focus, and never marks its panes persona_tab, so "Close finished terminals" never
-// takes them.
+// herdr server, the workspace labelled exactly homeSpaceLabel (the lowest id when several are). herdr never gives a
+// workspace that label itself: without a name given, it labels one after its folder, "~" for the home folder, so
+// herdr's "~" workspace is an ordinary one, often the user's first Agent workspace. herdr-core, Orca and a named herdr
+// session never keep one: their workspace ids are qualified and a named session's labels carry its name in front
+// (sessionLabel). Nothing the node does through Persona makes or unmakes it: a workspace it makes or renames with a
+// caller's label never gets homeSpaceLabel (ordinarySpaceLabel), and a rename of the home space itself is refused
+// (herdrHost.RenameSpace). Every reader that places an Agent or a folder, or lists workspaces for them, leaves it out
+// through homeSpaceCandidate: firstLaunchSpace, the folder that holds a directory (herdrHost.directorySpaces, which
+// launchSpaceHolding and a worktree's source read), the folder spaces sessions join (terminalWorkspaces) and the
+// workspace catalog (workspaces.list); an Agent's start (workspaceFor) matches a folder's name, which is never it. The
+// node makes it on first use, in the home folder and without focus, and never marks its panes persona_tab, so "Close
+// finished terminals" never takes them.
 
 func init() { nodeRPC(nodeproto.MethodPanesHome, (*Node).openHomeShell) }
 
 // homeSpaceLabel is the home space's herdr label: what herdr's own sidebar shows for it. Clients never show it; they
-// read the listing's role.
-const homeSpaceLabel = "~"
+// read the listing's role. Its "~/" can be neither a folder's name nor a git branch's, so herdr never labels a
+// workspace so on its own (it uses the folder's name, "~" for the home folder).
+const homeSpaceLabel = "Persona ~/"
 
-// ordinarySpaceLabel is label for a workspace the node makes on classic herdr for anything but the home space: label
-// as it is, unless it is exactly homeSpaceLabel (a folder named "~", a task titled "~"), which would make the new
-// workspace a home space candidate; then with the name of cwd's parent folder in front ("code/~", "/~" at the top), so
-// it stays an ordinary workspace and an Agent's next start in that folder finds it again (workspaceFor).
-func ordinarySpaceLabel(label, cwd string) string {
+// ordinarySpaceLabel is the label the node gives a workspace it makes or renames on classic herdr with a label it was
+// given (a task's title, a new space's name, a rename): label as it is, unless it is exactly homeSpaceLabel, which
+// would make that workspace a home space candidate; then without its last "/" ("Persona ~").
+func ordinarySpaceLabel(label string) string {
 	if label != homeSpaceLabel {
 		return label
 	}
-	sep := string(filepath.Separator)
-	parent := filepath.Base(filepath.Dir(filepath.Clean(cwd)))
-	if parent == sep || parent == "." {
-		parent = ""
-	}
-	return parent + sep + label
+	return strings.TrimSuffix(label, "/")
 }
 
 // homeSpaceCandidate says whether s, a workspace of host on, can be the home space: a workspace of the classic herdr
-// host's own server labelled exactly homeSpaceLabel.
+// host's own server labelled exactly homeSpaceLabel. It is the one test every workspace reader leaves the home space
+// out by (panes.go, folderspace.go, workspaces.go, hostherdr_layout.go).
 func homeSpaceCandidate(on any, s host.Space) bool {
 	if _, ok := on.(*herdrHost); !ok || s.Label != homeSpaceLabel {
 		return false
@@ -67,6 +69,14 @@ func homeSpaceAmong(on any, spaces []host.Space) string {
 		}
 	}
 	return home
+}
+
+// homeSpaceIn is the home space of l, host h's kept layout (homeSpaceAmong): "" on a host that keeps none.
+func homeSpaceIn(h host.Host, l layout) string {
+	if !keepsHomeSpace(h) {
+		return ""
+	}
+	return homeSpaceAmong(h, slices.Collect(maps.Values(l.spaces)))
 }
 
 // keepsHomeSpace says whether host h keeps the home space: the classic herdr host, with its own server to make it on.
@@ -133,6 +143,15 @@ func (n *Node) openHomeShell(ctx context.Context, p nodeproto.PanesHomeRequest) 
 
 // homeSpaceUnavailable: the computer's engine has no classic herdr host to keep the home space on.
 const homeSpaceUnavailable = "home_space_unavailable"
+
+// homeSpaceRename: a rename through Persona (space.rename, worktree.rename) asked for the home space, which keeps its
+// label so that it stays the home space (herdrHost.RenameSpace).
+const homeSpaceRename = "home_space_rename"
+
+// homeSpaceRenameRefused is the home_space_rename refusal, in ctx's language; the hub words it in the reader's.
+func homeSpaceRenameRefused(ctx context.Context) error {
+	return failure(homeSpaceRename, i18n.T(i18n.From(ctx), "rpc-errors."+homeSpaceRename), nil)
+}
 
 // homeFolder is the home folder the home space starts in, symbolic links followed (as a checked cwd is).
 func (n *Node) homeFolder() string {

@@ -25,7 +25,7 @@ func homeTestSpaces(cwd string, home bool) map[string]any {
 	agent := claudeAgent(sidA, proto.StatusWorking, "w1:p1", "w1:t1", "w1", cwd, "fix it")
 	panes := []any{agent}
 	if home {
-		spaces = append(spaces, map[string]any{"workspace_id": "w3", "label": "~", "number": 3})
+		spaces = append(spaces, map[string]any{"workspace_id": "w3", "label": homeSpaceLabel, "number": 3})
 		tabs = append(tabs, map[string]any{"tab_id": "w3:t1", "workspace_id": "w3", "label": "shell", "number": 1})
 		panes = append(panes, shellPane("w3:p1", "w3:t1", "w3", "", ""))
 	}
@@ -55,9 +55,9 @@ func homeTestHerdr(f *fakeHerdr, cwd string) (made func() int) {
 	}
 }
 
-// The first call makes the home space: one workspace in the home folder labelled "~", not focused, its first tab named
-// shell and answered; its panes get no persona_tab mark. The listing then marks that workspace home and says the
-// classic herdr host keeps it. The next call with reuse opens nothing; without reuse a new shell tab opens there.
+// The first call makes the home space: one workspace in the home folder labelled "Persona ~/", not focused, its first
+// tab named shell and answered; its panes get no persona_tab mark. The listing then marks that workspace home and says
+// the classic herdr host keeps it. The next call with reuse opens nothing; without reuse a new shell tab opens there.
 func TestHomeShellMakesTheSpaceOnFirstUse(t *testing.T) {
 	streamingHerdr()
 	n, f, home := herdrNode(t)
@@ -73,7 +73,7 @@ func TestHomeShellMakesTheSpaceOnFirstUse(t *testing.T) {
 		t.Errorf("result = %v", res)
 	}
 	assertTrace(t, f.trace("workspace.create", "tab.create", "tab.rename", "pane.report_metadata"), []string{
-		call("workspace.create", map[string]any{"cwd": realHome, "label": "~", "focus": false}),
+		call("workspace.create", map[string]any{"cwd": realHome, "label": homeSpaceLabel, "focus": false}),
 		call("tab.rename", map[string]any{"tab_id": "w3:t1", "label": "shell"}),
 	})
 	if _, err := n.terminalPane(context.Background(), "pane:w3:p1"); err != nil {
@@ -143,7 +143,7 @@ func TestHomeShellReusesTheNewestPlainShell(t *testing.T) {
 			panes = append(panes, shellPane("w5:p1", "w5:t1", "w5", home, ""),
 				shellPane("w5:p8", "w5:t3", "w5", home, ""), shellPane("w5:p7", "w5:t3", "w5", home, ""))
 		}
-		return snapshot([]any{map[string]any{"workspace_id": "w5", "label": "~", "number": 1},
+		return snapshot([]any{map[string]any{"workspace_id": "w5", "label": homeSpaceLabel, "number": 1},
 			map[string]any{"workspace_id": "w1", "label": "proj", "number": 2}}, tabs, []any{agent}, panes)
 	}
 	f.reply("session.snapshot", snap(true))
@@ -188,7 +188,7 @@ func TestHomeShellOpensANewTabInTheFolderAsked(t *testing.T) {
 		t.Fatalf("result = %v, %v", res, err)
 	}
 	assertTrace(t, f.trace("workspace.create", "tab.create"), []string{
-		call("workspace.create", map[string]any{"cwd": realHome, "label": "~", "focus": false}),
+		call("workspace.create", map[string]any{"cwd": realHome, "label": homeSpaceLabel, "focus": false}),
 		call("tab.create", map[string]any{"workspace_id": "w3", "cwd": realProj, "label": "shell-2", "focus": false}),
 	})
 
@@ -251,7 +251,7 @@ func TestHomeShellRefusals(t *testing.T) {
 	}
 
 	hn, hf, hc, home := hcNode(t)
-	hc.setTerminals(hcTerminal("t1", "", "", 0, "", home, "~", "shell", ""))
+	hc.setTerminals(hcTerminal("t1", "", "", 0, "", home, homeSpaceLabel, "shell", ""))
 	if _, err := request(t, hn, nodeproto.MethodPanesHome, map[string]any{"reuse": true}); !isCode(err, homeSpaceUnavailable) {
 		t.Fatalf("herdr-core: err %v, want %s", err, homeSpaceUnavailable)
 	}
@@ -291,91 +291,96 @@ func isCode(err error, code string) bool {
 	return errors.As(err, &re) && re.Code == code
 }
 
-// Only a workspace of the own classic herdr server labelled exactly "~" is the home space, the lowest id of several;
-// a named session's (its id qualified) and herdr-core's never are.
-func TestHomeSpaceIsTheOwnServersTildeWorkspace(t *testing.T) {
-	spaces := []host.Space{{ID: "@work:w1", Label: "~"}, {ID: "w7", Label: "~"}, {ID: "w4", Label: "~"},
-		{ID: "w2", Label: "~/"}, {ID: "w3", Label: "home"}, {ID: "w1", Label: " ~"}}
+// Only a workspace of the own classic herdr server labelled exactly "Persona ~/" is the home space, the lowest id of
+// several; herdr's own "~" (a workspace it opened in the home folder), a named session's (its id qualified) and
+// herdr-core's never are.
+func TestHomeSpaceIsTheOwnServersPersonaWorkspace(t *testing.T) {
+	spaces := []host.Space{{ID: "@work:w1", Label: homeSpaceLabel}, {ID: "w7", Label: homeSpaceLabel},
+		{ID: "w4", Label: homeSpaceLabel}, {ID: "w1", Label: "~"}, {ID: "w2", Label: "Persona ~"}, {ID: "w3", Label: "~/"}}
 	if got := homeSpaceAmong(&herdrHost{}, spaces); got != "w4" {
 		t.Errorf("home space = %q, want w4", got)
 	}
-	if homeSpaceCandidate(&herdrHost{}, host.Space{ID: "@work:w1", Label: "~"}) {
-		t.Error("a named session's workspace was taken for the home space")
+	for _, s := range []host.Space{{ID: "@work:w1", Label: homeSpaceLabel}, {ID: "w1", Label: "~"}} {
+		if homeSpaceCandidate(&herdrHost{}, s) {
+			t.Errorf("%+v was taken for the home space", s)
+		}
 	}
 	if got := homeSpaceAmong(&herdrCoreHost{}, spaces); got != "" {
 		t.Errorf("herdr-core home space = %q", got)
 	}
 }
 
-// An Agent's start never lands in the home space, not even from a folder named "~": workspaceFor never picks it, and the
-// workspace a start (newTab's createStartSpaceWithDir) or Open Terminal Here (newShellSpace) then makes for that folder
-// is labelled "<parent>/~", never "~" (ordinarySpaceLabel), so it never becomes a home space candidate: the listing's
-// role stays on the home space, and the next start in that folder finds the new workspace again. Open Terminal Here
-// with no workspace (firstLaunchSpace) never picks the home space either.
-func TestAutomaticPlacementLeavesTheHomeSpaceOut(t *testing.T) {
+// herdr labels a workspace it opens in the home folder without a name "~" itself, and that is often the user's first
+// workspace, full of Agents. It stays an ordinary workspace: the listing gives it no role, the workspace catalog keeps
+// its row, Open Terminal Here with no workspace and an Agent's start in a folder named "~" still use it, it still holds
+// the folders under it, and its sessions carry no space role. panes.home makes the home space beside it instead of
+// answering with its plain shell.
+func TestHerdrsOwnTildeWorkspaceStaysOrdinary(t *testing.T) {
 	streamingHerdr()
 	n, f, home := herdrNode(t)
 	ctx := context.Background()
-	proj := mkdir(t, filepath.Join(home, "proj"))
-	tilde := mkdir(t, filepath.Join(home, "~"))
-	realTilde, _ := filepath.EvalSymlinks(tilde)
-	made := filepath.Join(filepath.Base(filepath.Dir(realTilde)), "~") // what the folder's new workspace is called
-	created := func() []string {
-		var labels []string
-		for _, c := range f.calls() {
-			if c.Method == "workspace.create" {
-				labels = append(labels, str(c.Params["label"]))
-			}
+	realHome, _ := filepath.EvalSymlinks(home)
+	sub := mkdir(t, filepath.Join(home, "notes"))
+	tilde := mkdir(t, filepath.Join(home, "code", "~"))
+	tilde1 := map[string]any{"workspace_id": "w1", "label": "~", "number": 1, "cwd": realHome}
+	agent := claudeAgent(sidA, proto.StatusWorking, "w1:p1", "w1:t1", "w1", realHome, "fix it")
+	var mu sync.Mutex
+	made := false
+	f.handle("session.snapshot", func(map[string]any) any {
+		mu.Lock()
+		defer mu.Unlock()
+		spaces := []any{tilde1}
+		tabs := []any{map[string]any{"tab_id": "w1:t1", "workspace_id": "w1", "label": "1", "number": 1},
+			map[string]any{"tab_id": "w1:t2", "workspace_id": "w1", "label": "2", "number": 2}}
+		panes := []any{agent, shellPane("w1:p2", "w1:t2", "w1", realHome, "")}
+		if made {
+			spaces = append(spaces, map[string]any{"workspace_id": "w2", "label": homeSpaceLabel, "number": 2})
+			tabs = append(tabs, map[string]any{"tab_id": "w2:t1", "workspace_id": "w2", "label": "shell", "number": 1})
+			panes = append(panes, shellPane("w2:p1", "w2:t1", "w2", realHome, ""))
 		}
-		return labels
-	}
-	f.reply("workspace.list", map[string]any{"workspaces": []any{map[string]any{"workspace_id": "w1", "label": "~"},
-		map[string]any{"workspace_id": "w2", "label": "proj"}}})
-	launch := n.hosts.Get(host.Herdr).(host.Launcher)
-	for cwd, want := range map[string]string{tilde: "", proj: "w2"} {
-		if ws, err := n.workspaceFor(ctx, launch, cwd); err != nil || ws != want {
-			t.Errorf("workspaceFor(%s) = %q, %v; want %q", cwd, ws, err, want)
-		}
-	}
-	f.reset()
-	if _, err := createStartSpaceWithDir(ctx, launch, n.dir, tilde, filepath.Base(tilde)); err != nil {
-		t.Fatal(err)
-	}
-	if got := created(); !slices.Equal(got, []string{made}) {
-		t.Errorf("a start in the ~ folder made workspaces %q, want %q", got, made)
-	}
-
-	f.reply("session.snapshot", snapshot([]any{map[string]any{"workspace_id": "w1", "label": "~", "number": 1}}, nil, nil, nil))
-	if err := n.refreshHosts(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if ws := n.firstLaunchSpace(host.Herdr); ws != "" {
-		t.Errorf("firstLaunchSpace = %q with only the home space", ws)
-	}
-	f.reply("workspace.create", map[string]any{"workspace": map[string]any{"workspace_id": "w2"},
-		"tab": map[string]any{"tab_id": "w2:t1"}, "root_pane": map[string]any{"pane_id": "w2:p1"}})
-	f.reset()
-	if res, err := request(t, n, "panes.new", map[string]any{"kind": host.Herdr, "cwd": tilde}); err != nil || res["pane"] != "w2:p1" {
-		t.Fatalf("Open Terminal Here in the ~ folder = %v, %v", res, err)
-	}
-	if got := created(); !slices.Equal(got, []string{made}) {
-		t.Errorf("Open Terminal Here in the ~ folder made workspaces %q, want %q", got, made)
-	}
-
-	f.reply("session.snapshot", snapshot([]any{map[string]any{"workspace_id": "w1", "label": "~", "number": 1},
-		map[string]any{"workspace_id": "w2", "label": made, "number": 2, "cwd": realTilde}}, nil, nil, nil))
-	f.reply("workspace.list", map[string]any{"workspaces": []any{map[string]any{"workspace_id": "w1", "label": "~"},
-		map[string]any{"workspace_id": "w2", "label": made}}})
-	if err := n.refreshHosts(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if ws := n.firstLaunchSpace(host.Herdr); ws != "w2" {
-		t.Errorf("firstLaunchSpace = %q, want w2", ws)
-	}
-	if ws, err := n.workspaceFor(ctx, launch, tilde); err != nil || ws != "w2" {
-		t.Errorf("the next start in the ~ folder: workspaceFor = %q, %v; want its own w2", ws, err)
+		return snapshot(spaces, tabs, []any{agent}, panes)
+	})
+	f.handle("workspace.create", func(map[string]any) any {
+		mu.Lock()
+		defer mu.Unlock()
+		made = true
+		return map[string]any{"workspace": map[string]any{"workspace_id": "w2"}, "tab": map[string]any{"tab_id": "w2:t1"},
+			"root_pane": map[string]any{"pane_id": "w2:p1"}}
+	})
+	f.reply("workspace.list", map[string]any{"workspaces": []any{tilde1}})
+	rows := sessionsByID(listSessions(t, n))
+	if s, ok := rows[sidA]; !ok || s.SpaceID != "w1" || s.SpaceName != "~" || s.SpaceRole != proto.SessionSpaceOrdinary {
+		t.Errorf("the Agent in herdr's ~ workspace: space %q %q, role %q (listed %v)", s.SpaceID, s.SpaceName,
+			s.SpaceRole.PaneSpaceRole(), ok)
 	}
 	list, err := n.listPanes(ctx)
+	if err != nil || len(list.Hosts) != 1 || len(list.Hosts[0].Workspaces) != 1 || list.Hosts[0].Workspaces[0].Role != "" {
+		t.Fatalf("list: %+v, %v; want w1 with no role", list.Hosts, err)
+	}
+	catalog, err := n.listWorkspaces(ctx)
+	if err != nil || !slices.ContainsFunc(catalog.Workspaces, func(w proto.Workspace) bool { return w.ID == "w1" && w.Title == "~" }) {
+		t.Errorf("catalog = %+v, %v; want herdr's ~ workspace in it", catalog.Workspaces, err)
+	}
+	if ws := n.firstLaunchSpace(host.Herdr); ws != "w1" {
+		t.Errorf("firstLaunchSpace = %q, want w1", ws)
+	}
+	launch := n.hosts.Get(host.Herdr).(host.Launcher)
+	if ws, err := n.workspaceFor(ctx, launch, tilde); err != nil || ws != "w1" {
+		t.Errorf("workspaceFor(a folder named ~) = %q, %v; want w1", ws, err)
+	}
+	if s, err := spaceHoldingDirectory(ctx, n.hosts.Get(host.Herdr), sub); err != nil || s.workspace != "w1" {
+		t.Errorf("the space holding %s = %+v, %v; want w1", sub, s, err)
+	}
+
+	f.reset()
+	res, err := request(t, n, nodeproto.MethodPanesHome, map[string]any{"reuse": true})
+	if err != nil || res["pane"] != "w2:p1" || res["tab_id"] != "w2:t1" {
+		t.Fatalf("reuse = %v, %v; want the new home space's first shell, not herdr's ~ shell w1:p2", res, err)
+	}
+	assertTrace(t, f.trace("workspace.create", "tab.create"), []string{
+		call("workspace.create", map[string]any{"cwd": realHome, "label": homeSpaceLabel, "focus": false}),
+	})
+	list, err = n.listPanes(ctx)
 	if err != nil || len(list.Hosts) != 1 {
 		t.Fatalf("list: %+v, %v", list.Hosts, err)
 	}
@@ -383,14 +388,143 @@ func TestAutomaticPlacementLeavesTheHomeSpaceOut(t *testing.T) {
 	for _, s := range list.Hosts[0].Workspaces {
 		roles[s.ID] = s.Role
 	}
-	if roles["w1"] != proto.PaneSpaceRoleHome || roles["w2"] != "" {
-		t.Errorf("roles = %v, want w1 home and w2 ordinary", roles)
+	if !maps.Equal(roles, map[proto.PaneWorkspaceID]proto.PaneSpaceRole{"w1": "", "w2": proto.PaneSpaceRoleHome}) {
+		t.Errorf("roles = %v, want only w2 home", roles)
+	}
+}
+
+// The automatic placements leave the home space out: Open Terminal Here with no workspace (firstLaunchSpace) never picks
+// it, and a runtime's terminal (a Paseo session names a workspace with no terminal) never goes into it, even when its
+// shells sit in the folder and no other workspace holds it: a new workspace opens there. A workspace the node makes
+// with a label it was given (a task's title, a new space's name) never gets the home space's label.
+func TestAutomaticPlacementLeavesTheHomeSpaceOut(t *testing.T) {
+	streamingHerdr()
+	n, f, home := herdrNode(t)
+	ctx := context.Background()
+	proj := mkdir(t, filepath.Join(home, "proj"))
+	realProj, _ := filepath.EvalSymlinks(proj)
+	homeSpace := map[string]any{"workspace_id": "w1", "label": homeSpaceLabel, "number": 1, "cwd": realProj}
+	f.reply("session.snapshot", snapshot([]any{homeSpace},
+		[]any{map[string]any{"tab_id": "w1:t1", "workspace_id": "w1", "label": "shell", "number": 1}}, nil,
+		[]any{shellPane("w1:p1", "w1:t1", "w1", realProj, "")}))
+	f.reply("workspace.list", map[string]any{"workspaces": []any{homeSpace}})
+	if err := n.refreshHosts(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if ws := n.firstLaunchSpace(host.Herdr); ws != "" {
+		t.Errorf("firstLaunchSpace = %q with only the home space", ws)
+	}
+
+	paseoWorkspaceOn(n, "wks_1", proj)
+	f.reply("workspace.create", map[string]any{"workspace": map[string]any{"workspace_id": "w2"},
+		"tab": map[string]any{"tab_id": "w2:t1"}, "root_pane": map[string]any{"pane_id": "w2:p1"}})
+	f.reset()
+	if res, err := request(t, n, "panes.new", map[string]any{"workspace_id": "wks_1", "cwd": proj}); err != nil || res["pane"] != "w2:p1" {
+		t.Fatalf("a runtime's terminal in a folder only the home space holds = %v, %v", res, err)
+	}
+	assertTrace(t, f.trace("workspace.create", "tab.create"), []string{
+		call("workspace.create", map[string]any{"cwd": realProj, "label": "proj", "focus": false}),
+	})
+
+	f.reset()
+	launch := n.hosts.Get(host.Herdr).(host.Launcher)
+	if _, err := createStartSpaceWithDir(ctx, launch, n.dir, proj, homeSpaceLabel); err != nil {
+		t.Fatal(err)
+	}
+	var labels []string
+	for _, c := range f.calls() {
+		if c.Method == "workspace.create" {
+			labels = append(labels, str(c.Params["label"]))
+		}
+	}
+	if !slices.Equal(labels, []string{"Persona ~"}) {
+		t.Errorf("a workspace made with the home space's label is labelled %q, want \"Persona ~\"", labels)
+	}
+}
+
+// A rename through Persona neither makes nor unmakes the home space: renaming the home space itself is refused
+// home_space_rename (space.rename and worktree.rename alike) with nothing renamed; a rename to its label gives the
+// workspace "Persona ~" and answers that name; herdr's own "~" workspace renames as any other.
+func TestRenamingNeverMakesOrUnmakesTheHomeSpace(t *testing.T) {
+	streamingHerdr()
+	n, f, _ := herdrNode(t)
+	spaces := []any{map[string]any{"workspace_id": "w1", "label": "~", "number": 1},
+		map[string]any{"workspace_id": "w2", "label": "docs", "number": 2},
+		map[string]any{"workspace_id": "w3", "label": homeSpaceLabel, "number": 3}}
+	f.reply("workspace.list", map[string]any{"workspaces": spaces})
+	f.reply("session.snapshot", snapshot(spaces, nil, nil, nil))
+	for _, tc := range []struct{ method, name string }{{"space.rename", "mine"}, {"worktree.rename", "mine"},
+		{"space.rename", homeSpaceLabel}} {
+		f.reset()
+		params := map[string]any{"workspace_id": "w3", "name": tc.name}
+		if tc.method == "worktree.rename" {
+			params["kind"] = host.Herdr
+		}
+		if _, err := request(t, n, tc.method, params); !isCode(err, homeSpaceRename) {
+			t.Errorf("%s of the home space to %q: err %v, want %s", tc.method, tc.name, err, homeSpaceRename)
+		}
+		if got := f.trace("workspace.rename"); len(got) != 0 {
+			t.Errorf("%s renamed the home space: %v", tc.method, got)
+		}
+	}
+
+	f.reset()
+	res, err := request(t, n, "space.rename", map[string]any{"workspace_id": "w2", "name": homeSpaceLabel})
+	if err != nil || res["name"] != "Persona ~" {
+		t.Fatalf("rename to the home space's label = %v, %v; want the name Persona ~", res, err)
+	}
+	if _, err := request(t, n, "worktree.rename", map[string]any{"kind": host.Herdr, "workspace_id": "w2", "name": homeSpaceLabel}); err != nil {
+		t.Fatal(err)
+	}
+	if res, err := request(t, n, "space.rename", map[string]any{"workspace_id": "w1", "name": "proj"}); err != nil || res["name"] != "proj" {
+		t.Fatalf("rename of herdr's ~ workspace = %v, %v", res, err)
+	}
+	assertTrace(t, f.trace("workspace.rename"), []string{
+		call("workspace.rename", map[string]any{"workspace_id": "w2", "label": "Persona ~"}),
+		call("workspace.rename", map[string]any{"workspace_id": "w2", "label": "Persona ~"}),
+		call("workspace.rename", map[string]any{"workspace_id": "w1", "label": "proj"}),
+	})
+}
+
+// The folder spaces sessions join (#13533) never include the home space, whose shells may sit anywhere: an agy
+// conversation on its runtime in the home folder keeps the folder's own space while the home space's shells sit there,
+// and an Agent in a home space tab says so by its space role, as the listing marks the workspace.
+func TestFolderSpacesLeaveTheHomeSpaceOut(t *testing.T) {
+	n, f, home := herdrNode(t)
+	realHome, _ := filepath.EvalSymlinks(home)
+	conversation := "agy-" + agyOtherTestID
+	n.runtimes = newRuntimeRegistry()
+	rt := n.runtimes.add(nil)
+	rt.ready, rt.hello.Runtime = true, agyAgent
+	n.runtimes.setSessions(rt, normalizeRuntimeSessions(rt, []proto.Session{
+		{SessionID: conversation, Agent: agyAgent, Cwd: realHome, Status: proto.StatusIdle, Title: "on the runtime",
+			SpaceID: realHome, SpaceName: filepath.Base(realHome)},
+	}))
+	agent := claudeAgent(sidA, proto.StatusWorking, "w3:p2", "w3:t2", "w3", realHome, "in my terminals")
+	f.reply("session.snapshot", snapshot(
+		[]any{map[string]any{"workspace_id": "w3", "label": homeSpaceLabel, "number": 3, "cwd": realHome}},
+		[]any{map[string]any{"tab_id": "w3:t1", "workspace_id": "w3", "label": "shell", "number": 1},
+			map[string]any{"tab_id": "w3:t2", "workspace_id": "w3", "label": "shell-2", "number": 2}},
+		[]any{agent}, []any{shellPane("w3:p1", "w3:t1", "w3", realHome, ""), agent}))
+
+	rows := sessionsByID(listSessions(t, n))
+	s, ok := rows[conversation]
+	if !ok {
+		t.Fatalf("%s is not listed", conversation)
+	}
+	if s.SpaceID != projectSpace+realHome || s.SpaceName != filepath.Base(realHome) || s.SpaceRole != proto.SessionSpaceOrdinary {
+		t.Errorf("the runtime's conversation in the home folder: space %q %q, role %q; want its folder's own", s.SpaceID,
+			s.SpaceName, s.SpaceRole.PaneSpaceRole())
+	}
+	if a, ok := rows[sidA]; !ok || a.SpaceID != "w3" || a.SpaceRole != proto.SessionSpaceHome {
+		t.Errorf("the Agent in a home space tab: space %q, role %q (listed %v); want w3, home", a.SpaceID,
+			a.SpaceRole.PaneSpaceRole(), ok)
 	}
 }
 
 // The workspace catalog (workspaces.list: the Agents workspace tree, the board, the task and composer pickers) has no
-// row for the home space, nor for another "~" workspace of the own server that could take over from it; every other
-// workspace keeps its row.
+// row for the home space, nor for another "Persona ~/" workspace of the own server that could take over from it;
+// every other workspace keeps its row, herdr's own "~" included.
 func TestWorkspaceCatalogLeavesTheHomeSpaceOut(t *testing.T) {
 	streamingHerdr()
 	n, f, home := herdrNode(t)
@@ -398,7 +532,9 @@ func TestWorkspaceCatalogLeavesTheHomeSpaceOut(t *testing.T) {
 	snap := homeTestSpaces(cwd, true)
 	spaces := snap["snapshot"].(map[string]any)["workspaces"].([]any)
 	snap["snapshot"].(map[string]any)["workspaces"] = append(spaces,
-		map[string]any{"workspace_id": "w9", "label": "~", "number": 9}, map[string]any{"workspace_id": "w4", "label": "~/", "number": 4})
+		map[string]any{"workspace_id": "w9", "label": homeSpaceLabel, "number": 9},
+		map[string]any{"workspace_id": "w4", "label": "~", "number": 4},
+		map[string]any{"workspace_id": "w5", "label": "Persona ~", "number": 5})
 	f.reply("session.snapshot", snap)
 	got, err := n.listWorkspaces(context.Background())
 	if err != nil {
@@ -408,24 +544,37 @@ func TestWorkspaceCatalogLeavesTheHomeSpaceOut(t *testing.T) {
 	for _, w := range got.Workspaces {
 		titles[w.ID] = w.Title
 	}
-	if want := map[string]string{"w1": "proj", "w2": "docs", "w4": "~/"}; !maps.Equal(titles, want) {
+	if want := map[string]string{"w1": "proj", "w2": "docs", "w4": "~", "w5": "Persona ~"}; !maps.Equal(titles, want) {
 		t.Errorf("catalog = %v, want %v", titles, want)
 	}
 }
 
-// A label the node gives a new workspace is never the home space's: a folder named "~" (or a task titled "~") gets its
-// parent folder's name in front; every other label is kept as it is.
+// A label the node is given for a workspace is never the home space's: exactly "Persona ~/" loses its last "/"; every
+// other label is kept as it is.
 func TestOrdinarySpaceLabelIsNeverTheHomeSpaces(t *testing.T) {
-	for _, c := range []struct{ label, cwd, want string }{
-		{"proj", "/a/proj", "proj"},
-		{"~", "/a/code/~", "code/~"},
-		{"~", "/~", "/~"},
-		{"~", "", "/~"},
-		{" ~", "/a/ ~", " ~"},
-		{"", "/a", ""},
-	} {
-		if got := ordinarySpaceLabel(c.label, filepath.FromSlash(c.cwd)); got != filepath.FromSlash(c.want) {
-			t.Errorf("ordinarySpaceLabel(%q, %q) = %q, want %q", c.label, c.cwd, got, c.want)
+	for _, c := range [][2]string{{homeSpaceLabel, "Persona ~"}, {"~", "~"}, {"Persona ~", "Persona ~"}, {"proj", "proj"},
+		{" Persona ~/", " Persona ~/"}, {"", ""}} {
+		if got := ordinarySpaceLabel(c[0]); got != c[1] || homeSpaceCandidate(&herdrHost{}, host.Space{ID: "w1", Label: got}) {
+			t.Errorf("ordinarySpaceLabel(%q) = %q, want %q", c[0], got, c[1])
 		}
 	}
+}
+
+// A worktree asked for by folder alone (the Assistant's, a task's) never takes the home space as its source and parent,
+// even when a home shell sits in the repository and no other workspace holds it: herdr makes it from the folder.
+func TestWorktreeFromAFolderNeverOpensUnderTheHomeSpace(t *testing.T) {
+	w := worktreeNode(t)
+	homeSpace := map[string]any{"workspace_id": "w1", "label": homeSpaceLabel, "number": 1}
+	panes := []any{map[string]any{"workspace_id": "w1", "tab_id": "w1:t1", "pane_id": "w1:p1", "cwd": w.repo}}
+	w.f.reply("workspace.list", map[string]any{"workspaces": []any{homeSpace}})
+	w.f.reply("pane.list", map[string]any{"panes": panes})
+	w.f.reply("session.snapshot", snapshot([]any{homeSpace},
+		[]any{map[string]any{"tab_id": "w1:t1", "workspace_id": "w1", "label": "shell", "number": 1}}, nil, panes))
+	listSessions(t, w.n)
+	w.f.reset()
+	if _, err := request(t, w.n, "worktree.create", map[string]any{"cwd": w.repo, "branch": "from-folder",
+		"path": filepath.Join(w.home, "from-folder")}); err != nil {
+		t.Fatal(err)
+	}
+	createdFromCwd(t, w, w.repo)
 }
