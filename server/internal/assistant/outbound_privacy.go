@@ -10,6 +10,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -23,10 +24,9 @@ const (
 	privacyModel       = "model_only"
 )
 
-// outboundPrivacyTimeout bounds the outbound privacy model check. It reuses
-// infoTagTurnTimeout because this check fails closed on timeout; a var so tests
-// can compress the timeout without sleeping.
-var outboundPrivacyTimeout = infoTagTurnTimeout
+// outboundPrivacyTimeout bounds the synchronous send gate independently of asynchronous turn tagging.
+// A timeout requires owner confirmation; a var so tests can compress the budget without sleeping.
+var outboundPrivacyTimeout = 30 * time.Second
 
 // High-confidence privacy and credential signals (long 13-19 digit candidates are validated separately
 // by hasLongNumericPIISignal so plain Snowflake/platform/chat/task IDs do not false-positive).
@@ -390,7 +390,7 @@ func (s *Service) outboundPrivacyNeedsOwner(ctx context.Context, text string) (c
 	var out struct {
 		Categories []string `json:"categories"`
 	}
-	err = s.purposeModel(purposeInfoTag).JSON(modelCtx,
+	err = s.models().PurposeModel(models.PurposeInfoTag).JSON(modelCtx,
 		prompts.RenderInfoTag(prompts.InfoTag{Outbound: true}), text, &out)
 	if err != nil || modelCtx.Err() != nil || out.Categories == nil {
 		return true

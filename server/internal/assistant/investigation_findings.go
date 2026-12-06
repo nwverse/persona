@@ -368,11 +368,11 @@ func (s *Service) todoAgentLiveListedAt(ctx context.Context, a TodoAgent, hasOrp
 	if !reachable {
 		return true
 	}
-	connected := s.deviceConnectedAt(a.MachineID)
+	connected := s.models().DeviceConnectedAt(a.MachineID)
 	if !connected.IsZero() && now.Sub(connected) < orphanReconnectWait {
 		return true
 	}
-	if hasOrphan && !connected.IsZero() && (o.Since.IsZero() || connected.After(o.Since)) {
+	if hasOrphan && !connected.IsZero() && (o.observed.IsZero() || connected.After(o.observed)) {
 		return true
 	}
 	list, err := s.sessions(ctx, a.MachineID)
@@ -539,10 +539,7 @@ func (s *Service) findingFollowUpCovered(parent Todo, target Todo, next string) 
 		return completedFollowUpActionMet(parent, target, next)
 	}
 	// After this parent would leave the handoff stranded during a park.
-	if slices.Contains(target.After, parent.ID) && parent.DoneAt == nil {
-		return false
-	}
-	return true
+	return !slices.Contains(target.After, parent.ID) || parent.DoneAt != nil
 }
 
 func (s *Service) investigationActionCovered(ctx context.Context, parent Todo, f recordedFinding) bool {

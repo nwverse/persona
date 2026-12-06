@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/overviewdigest"
 	"github.com/nwverse/persona/server/internal/assistant/reconcile"
+	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -146,7 +147,8 @@ func (s *Service) hydrateTodoReadRows(ctx context.Context, list []listedTodo, br
 			list[i].Todo = s.withBriefFrom(list[i].Todo, links)
 		}
 		if a, ok := asks[list[i].ID]; ok {
-			list[i].Ask = &a
+			list[i].Ask = &a // with its card (#24104), worked out from the row as the list projects it
+			a.Card = projection.DecisionCard(projectionFacts(list[i], nil, loc), len(a.Questions) > 0)
 		}
 		if o, ok := s.orphanOf(list[i].ID); ok && list[i].DoneAt == nil {
 			list[i].Orphaned = &o
@@ -518,7 +520,7 @@ func (s *Service) OverviewDigestInput(ctx context.Context) (assistantwire.Overvi
 			PartOf:         strings.TrimSpace(t.PartOf),
 			After:          slices.Clone(t.After),
 			ConversationID: wireids.ConversationID(t.ConversationID),
-			Origin:         t.Origin,
+			Origin:         t.Origin, MergedInto: assistantwire.OverviewDigestID(t.MergedInto), ReopenedAt: overviewdigest.TimeValue(t.ReopenedAt),
 		}
 		if lr, ok := life[t.ID]; ok {
 			item.LifecycleState = assistantwire.OverviewLifecycleState(lr.State())
@@ -526,23 +528,17 @@ func (s *Service) OverviewDigestInput(ctx context.Context) (assistantwire.Overvi
 			item.ReviewAt = overviewdigest.TimeValue(lr.ReviewAt())
 		}
 		if t.Ask != nil {
-			if !t.Ask.AskedAt.IsZero() {
-				item.WaitingSince = t.Ask.AskedAt
-			}
-			item.AskWaiting = true
-			if why := strings.TrimSpace(t.Ask.WhyOwner); why != "" {
-				item.PushLevel = overviewdigest.PushLevelForWhyOwner(why)
-				item.Irreversible, item.Outward = overviewdigest.HintsFromWhyOwner(why)
-			}
+			overviewdigest.ApplyAskHydration(&item, t.ID, t.Ask.TodoDecisionAsk)
 		} else if strings.HasPrefix(t.ID, "todo_od_") && s.outsideBackingPending(t.ID) {
 			// An outside decision's backing to-do may not carry the hydrated ask in this read; the accept book
 			// is the durable pending truth.
 			item.AskWaiting = true
+			item.WaitingKind = assistantwire.OverviewDigestWaitDecision
 			item.Kind = assistantwire.OverviewDigestKindDecision
 		}
 		in.Items = append(in.Items, item)
 	}
-	for _, task := range s.tasksView(ctx, nil) {
+	for _, task := range s.schedule().TasksView(ctx, nil) {
 		in.Tasks = append(in.Tasks, assistantwire.OverviewDigestTask{
 			ID:                  assistantwire.OverviewDigestID(task.ID),
 			Title:               task.Title,

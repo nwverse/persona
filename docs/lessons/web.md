@@ -350,6 +350,18 @@ the first pages (`sessionSummaries`) is not a computer's count either while the 
 `MOCK_SESSIONS_LIST=1` and without it, with the default roster (several assistants) and `MOCK_MANAGERS=1`, and with
 `GET /api/v1/sessions` answering 500 in the browser.
 
+## A name the web gives a session row does not reach the paged list's groups (#24421)
+
+The web names a computer's home space My terminals from `space_role: "home"` on a session row (`lib/space-name.ts`),
+and every list built from rows followed it. The paged Agents list's By space is not built from rows: its groups are the
+hub's catalog, which the hub names from the first row's `space_name` and which carries no role, so on every current hub
+that group read the node's label (`Persona ~/`) while the tests, all on the complete list, passed. Wherever the web
+derives a name or a rule from a row's fields, check the paged path's groups too (`catalogGroups`, `countGroups`,
+`heldGroupForSession`) and test it with a hello that has `sessions_list`, `sessions_agents_only` and
+`sessions_catalog` (in the browser: the mock with `MOCK_SESSIONS_LIST=1 MOCK_SESSIONS_CATALOG=1 MOCK_MANAGERS=1` and
+its pins cleared, or the sidebar stays on the complete list). Where the catalog lacks the fact, learn it from the rows
+and listings the page reads (`noteHomeRows`, `noteHomeListing`) and say which group can still show the hub's name.
+
 ## A date field's change fires per typed segment; a list hidden under a narrow detail drops the focus (web audit, 2026-11-14)
 
 - `<input type="date">`, `time` and `datetime-local` fire `input` (React's `onChange`) whenever the typed segments make
@@ -1943,3 +1955,29 @@ Bind the ledger, pagination, recall and chat rules to the same assistant as the 
 can name another assistant while the sidebar still shows the current one. Key the dialog and scoped requests by
 the visit as well as the assistant. After a switch away and back, an earlier write can finish and otherwise cancel
 the new visit's reads for the same resource.
+
+## Measure a fading-in block by layout, not by its box on screen (#23000)
+
+The open pinned card (`views/chat/PinnedCard.tsx`) ends its height at the bottom of one of its blocks, so no row is cut in
+half. Measured with `getBoundingClientRect`, the blocks read about 5 px off while the sections' 280 ms fade-up transform
+ran, and the card stopped through the wrong row. Sum `offsetTop` up the `offsetParent` chain to the scroller (make it
+`relative`) instead: layout alone, which neither a transform nor the scroller's own scrolling moves. Colored words on
+the card's gray are another trap: the named `--hue-*` colors are for marks (3:1) and read at about 3:1 as text there, so
+the card mixes them 70% toward `--ink` (`pinnedInk`, 4.5:1 or more in every theme, a test holds it).
+
+Mandatory scroll snapping (`scroll-snap-type: y mandatory`) on the same card moved its first page by about 12 px as it
+opened: the browser re-snaps whenever layout changes, and the sections were still fading up, so it settled on a moved
+target and the card's lower edge then cut the next row. Turn snapping on only once a hand scrolls the card (wheel,
+touch, pointer, key), and leave its opening position alone. An open card that pushes the conversation down must also
+leave the conversation room for its newest turn: at phone width 60vh of card left 83 px of conversation, less than one
+turn, and its first line sat cut under the card. A fade at the conversation's top edge only dims what crosses it, and at
+a card's contrast a half bell icon still reads as cut: once the conversation rests, mask it out down to the bottom of
+the lowest box crossing the edge (its text's line boxes from `Range.getClientRects`, elements with a ground, a border
+or a picture), so the mask's hard edge falls in the gap under it; keep the fade only while it scrolls.
+
+## Keep the selected history version through a page change (#24098)
+
+A transcript page can drop both the version group and its anchor while a historical version is loading. Keep the
+selected group and the visible prefix at the time of the click. Commit the new snapshot when it arrives, and suppress
+live reply previews from the moment history opens. Version counts come from hub metadata even when the active
+message is outside the loaded page.

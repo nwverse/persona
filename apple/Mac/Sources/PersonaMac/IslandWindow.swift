@@ -65,7 +65,7 @@ final class IslandWindow {
             screen.view.onEmit = { [weak self] name, args in
                 guard name == "open", args.count >= 2, let mid = args[0].asString, let sid = args[1].asString else { return }
                 self?.controller.window.show()
-                self?.controller.open(path: "/s/\(mid)/\(sid)")
+                self?.controller.open(path: AppRoute.sessionPath(machineID: mid, sessionID: sid))
             }
             self.screen = screen
         }

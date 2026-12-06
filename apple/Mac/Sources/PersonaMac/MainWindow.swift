@@ -83,12 +83,13 @@ final class MainWindow: NSObject, NSWindowDelegate {
         sidebar?.set("current", .string(sidebarName))
         screen.view.onEmit = { [weak self] name, args in
             if name == "open", args.count >= 2, let mid = args[0].asString, let sid = args[1].asString {
-                self?.controller.open(path: "/s/\(mid)/\(sid)")
+                self?.controller.open(path: AppRoute.sessionPath(machineID: mid, sessionID: sid))
             }
         }
     }
 
     private func replace(with screen: HostedScreen) {
+        controller.unwatchSession() // the screen that watched a session is going; the new one watches its own
         current = screen
         embed(screen.view, in: detail.view)
         screen.appear()

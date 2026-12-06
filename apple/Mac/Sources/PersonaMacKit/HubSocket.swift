@@ -53,6 +53,12 @@ public final class HubSocket: NSObject, URLSessionWebSocketDelegate {
     private var task: URLSessionWebSocketTask?
     private var delay: TimeInterval = 1
     private var stopped = false
+    private var sessions = SessionWatch()
+    /// Whether the current connection has said anything yet: its first frame (the hub's hello) means it is open, and the
+    /// watched session is subscribed again then.
+    private var opened = false
+    /// Sends one text frame on the open connection; replaceable in tests.
+    var sendFrame: ((String) -> Void)?
 
     public init(client: HubClient, pin: HubPin?) {
         self.client = client
@@ -64,8 +70,37 @@ public final class HubSocket: NSObject, URLSessionWebSocketDelegate {
         connect()
     }
 
+    /// Watch one session's live items (nil: none), unsubscribing the one watched before. Sent at once while the
+    /// connection is open, else when it opens.
+    public func watch(machineID: String, sessionID: String) {
+        send(sessions.watch(SessionWatch.Key(machineID: machineID, sessionID: sessionID)))
+    }
+
+    public func unwatch() { send(sessions.watch(nil)) }
+
+    public var watched: SessionWatch.Key? { sessions.current }
+
+    private func send(_ frames: [String]) {
+        guard opened else { return } // the connection subscribes again when it opens
+        for frame in frames { (sendFrame ?? sendOnTask)(frame) }
+    }
+
+    private func sendOnTask(_ frame: String) {
+        task?.send(.string(frame)) { _ in }
+    }
+
+    /// The connection is open (its first frame arrived): subscribe the watched session again, since a new connection
+    /// has none.
+    func connectionOpened() {
+        guard !opened else { return }
+        opened = true
+        for frame in sessions.reconnected() { (sendFrame ?? sendOnTask)(frame) }
+    }
+
     public func stop() {
         stopped = true
+        opened = false
+        sessions.reset()
         task?.cancel(with: .goingAway, reason: nil)
         task = nil
         session?.invalidateAndCancel()
@@ -76,6 +111,7 @@ public final class HubSocket: NSObject, URLSessionWebSocketDelegate {
     private func connect() {
         guard !stopped, let url = client.socketURL(features: MacClientFeatures.requested) else { return }
         onLink?(.connecting)
+        opened = false
         let pinned = PinnedSessionDelegate(pin: pin)
         self.session?.invalidateAndCancel()
         let session = URLSession(configuration: .ephemeral, delegate: pinned, delegateQueue: .main)
@@ -93,6 +129,7 @@ public final class HubSocket: NSObject, URLSessionWebSocketDelegate {
                 switch result {
                 case let .success(message):
                     self.delay = 1
+                    self.connectionOpened()
                     self.onLink?(.live)
                     if case let .string(text) = message, let event = HubEvent.decode(text) { self.onEvent?(event) }
                     self.receive(on: task)
@@ -103,7 +140,11 @@ public final class HubSocket: NSObject, URLSessionWebSocketDelegate {
         }
     }
 
+    /// The connection dropped: the next one subscribes again when it opens.
+    func connectionLost() { opened = false }
+
     private func retry() {
+        connectionLost()
         guard !stopped else { return }
         let wait = delay
         delay = min(delay * 2, 30)

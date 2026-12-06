@@ -1771,8 +1771,8 @@ export interface SettingsCheckResult {
 export type HubRole = "center" | "member" | (string & {});
 export const HUB_ROLES = ["center", "member"] as const;
 
-export type HubCapability = "inbox_group" | "inbox_group_state" | "tool_images" | "tool_views" | (string & {});
-export const HUB_CAPABILITIES = ["inbox_group", "inbox_group_state", "tool_images", "tool_views"] as const;
+export type HubCapability = "inbox_group" | "inbox_group_state" | "tool_images" | "tool_views" | "release_entities" | (string & {});
+export const HUB_CAPABILITIES = ["inbox_group", "inbox_group_state", "tool_images", "tool_views", "release_entities"] as const;
 
 /**
  * What the hub sends first. The extension is under extension; hubs before the rename (#1844) send it as plugin, newer
@@ -2581,9 +2581,24 @@ export interface View {
   model?: DataModel;
   /** Preferred presentation mode for the card (UI version 14): inline (default), side_panel, or fullscreen. */
   display_mode?: ViewDisplayMode;
+  /**
+   * An assistant card's few numbers that say it at a glance (#23000), in the order drawn: a client that folds the
+   * card (a pinned card's bar) shows them beside its title, and keeps them on top as the open card's index. Absent
+   * for none. The card's root only: a detail page carries none, and extension views leave it out.
+   */
+  counts?: ViewCount[];
+  /**
+   * An assistant card still needs the owner's look (#23246): the hub sets it while the card shows something for the
+   * owner that no app of theirs has opened the card since, and clears it once one does (the card's action `opened`)
+   * or nothing is left for them on it, so every device shows the same. Clients only read it. Absent for false. The
+   * card's root only: a detail page carries none, and extension views leave it out.
+   */
+  needs_look?: boolean;
 }
 
 export interface Section {
+  /** Whether to show this section. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   /** Stable section identity in stream protocol 1 (UI version 7); optional for legacy snapshots. */
   key?: string;
   title?: string;
@@ -2649,6 +2664,8 @@ export const COMPONENT_SINCE: Record<string, number> = { text: 1, metric: 1, pro
  */
 export interface TextComponent {
   type: "text";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
   text: BindableString;
   style?: TextStyle;
@@ -2659,6 +2676,8 @@ export interface TextComponent {
  */
 export interface MetricComponent {
   type: "metric";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
   label: BindableString;
   value: BindableString;
@@ -2674,6 +2693,8 @@ export interface MetricComponent {
  */
 export interface ProgressComponent {
   type: "progress";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
   label: BindableString;
   ratio: BindableNumber;
@@ -2692,6 +2713,8 @@ export interface ProgressComponent {
  */
 export interface RowComponent {
   type: "row";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
   title: BindableString;
   subtitle?: BindableString;
@@ -2718,6 +2741,8 @@ export interface RowComponent {
  */
 export interface ButtonComponent {
   type: "button";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
   title: string;
   action: Action;
@@ -2729,6 +2754,8 @@ export interface ButtonComponent {
  */
 export interface LinkComponent {
   type: "link";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
   title: string;
   url: string;
@@ -2739,6 +2766,8 @@ export interface LinkComponent {
  */
 export interface FieldComponent {
   type: "field";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
   name: string;
   label: string;
@@ -2759,6 +2788,8 @@ export interface FieldComponent {
  */
 export interface DividerComponent {
   type: "divider";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
 }
 
@@ -2769,6 +2800,8 @@ export interface DividerComponent {
  */
 export interface ChartComponent {
   type: "chart";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
   kind: ChartKind;
   series: ChartSeries[];
@@ -2787,6 +2820,8 @@ export interface ChartComponent {
  */
 export interface StatGridComponent {
   type: "stat_grid";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
   stats: Stat[];
 }
@@ -2796,6 +2831,8 @@ export interface StatGridComponent {
  */
 export interface SegmentedComponent {
   type: "segmented";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
   name: string;
   choices: Choice[];
@@ -2810,6 +2847,8 @@ export interface SegmentedComponent {
  */
 export interface MarkdownComponent {
   type: "markdown";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
   text: string;
 }
@@ -2820,10 +2859,23 @@ export interface MarkdownComponent {
  */
 export interface TableComponent {
   type: "table";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
   columns: TableColumn[];
   rows: (string[])[];
   caption?: string;
+  /** Whether the person can sort rows by a column locally. */
+  sortable?: boolean;
+  /** Optional styles tied to the original row and column indexes. */
+  cell_styles?: TableCellStyle[];
+}
+
+export interface TableCellStyle {
+  row: number;
+  col: number;
+  tone?: Tone;
+  badge?: Badge;
 }
 
 /**
@@ -2831,6 +2883,8 @@ export interface TableComponent {
  */
 export interface EmptyComponent {
   type: "empty";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
   title: string;
   detail?: string;
@@ -2845,6 +2899,8 @@ export interface EmptyComponent {
  */
 export interface LoadingComponent {
   type: "loading";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
   title?: string;
 }
@@ -2855,6 +2911,8 @@ export interface LoadingComponent {
  */
 export interface HtmlComponent {
   type: "html";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
   html: string;
   height?: number;
@@ -2867,6 +2925,8 @@ export interface HtmlComponent {
  */
 export interface HeaderComponent {
   type: "header";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
   title: string;
   subtitle?: string;
@@ -2880,6 +2940,8 @@ export interface HeaderComponent {
  */
 export interface BreadcrumbComponent {
   type: "breadcrumb";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
   crumbs: Crumb[];
 }
@@ -2891,6 +2953,8 @@ export interface BreadcrumbComponent {
  */
 export interface FileTreeComponent {
   type: "file_tree";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
   entries: TreeEntry[];
   selected?: string;
@@ -2904,6 +2968,8 @@ export interface FileTreeComponent {
  */
 export interface CodeComponent {
   type: "code";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
   path?: string;
   language?: string;
@@ -2934,6 +3000,8 @@ export interface CodeComponent {
  */
 export interface DiffComponent {
   type: "diff";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
   path: string;
   old_path?: string;
@@ -2978,6 +3046,8 @@ export interface DiffComponent {
  */
 export interface CommentThreadComponent {
   type: "comment_thread";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
   title?: string;
   comments: Comment[];
@@ -2991,6 +3061,8 @@ export interface CommentThreadComponent {
  */
 export interface ComposerComponent {
   type: "composer";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
   name: string;
   placeholder?: string;
@@ -3005,6 +3077,8 @@ export interface ComposerComponent {
  */
 export interface ImageComponent {
   type: "image";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
   src: ImageSource;
   /** Read out, and shown when the picture does not load. */
@@ -3022,6 +3096,8 @@ export interface ImageComponent {
  */
 export interface GridComponent {
   type: "grid";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
   tiles: Tile[];
   max_columns?: number;
@@ -3033,6 +3109,8 @@ export interface GridComponent {
  */
 export interface CarouselComponent {
   type: "carousel";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
   title?: string;
   tiles: Tile[];
@@ -3050,10 +3128,14 @@ export interface CarouselComponent {
  */
 export interface GraphComponent {
   type: "graph";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   /** Keeps the person's pan, zoom and folding across redraws of the page. */
   key?: string;
   nodes: GraphNode[];
   edges?: GraphEdge[];
+  /** An ordered walkthrough that highlights nodes and edges already in the graph. */
+  steps?: GraphStep[];
   layout?: GraphLayout;
   direction?: GraphDirection;
   /** A node's id: drawn as selected, and the canvas opens centred on it. */
@@ -3111,6 +3193,20 @@ export interface GraphNodeLink {
 export interface GraphEdge {
   from: string;
   to: string;
+  label?: string;
+  tone?: Tone;
+}
+
+export interface GraphStepEdge {
+  from: string;
+  to: string;
+}
+
+export interface GraphStep {
+  title: string;
+  detail?: string;
+  nodes?: string[];
+  edges?: GraphStepEdge[];
 }
 
 /**
@@ -3138,6 +3234,8 @@ export const GRAPH_DIRECTIONS = ["right", "down"] as const;
  */
 export interface SceneComponent {
   type: "scene";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   /** Keeps the person's camera across redraws of the page. */
   key?: string;
   /** What the model shows, in a sentence: read out first, and shown when it cannot be drawn. */
@@ -3288,6 +3386,8 @@ export const SCENE_WARMTHS = ["warm", "cool"] as const;
  */
 export interface MapComponent {
   type: "map";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   /** Keeps camera state across redraws of the page. */
   key?: string;
   title?: string;
@@ -3653,6 +3753,34 @@ export interface AssistantView {
   updated_at: string;
   /** Fail-closed context sensitivity classification for Phase 3 HTML/MCP execution routing. */
   sensitivity?: ViewSensitivity;
+  /**
+   * Where the card is pinned in its conversation besides where it was shown; absent for none. A conversation has at
+   * most one pinned card.
+   */
+  pin?: AssistantViewPin;
+}
+
+/**
+ * Where a live card is pinned in its conversation (#23000): top, a bar under the conversation's header that opens to
+ * the card, in place of the card in the transcript. A client that does not draw the bar, or does not know the value,
+ * draws the card where it was shown.
+ */
+export type AssistantViewPin = "top";
+export const ASSISTANT_VIEW_PINS: readonly AssistantViewPin[] = ["top"];
+
+/** A AssistantViewPin this app does not know, kept as it came. */
+export interface UnknownAssistantViewPin {
+  unknown: string;
+}
+
+/** A raw AssistantViewPin: one this app knows, or UnknownAssistantViewPin with the raw value. */
+export function parseAssistantViewPin(raw: string): AssistantViewPin | UnknownAssistantViewPin {
+  const known = ASSISTANT_VIEW_PINS.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownAssistantViewPin = { unknown: raw };
+  return unknown;
 }
 
 export interface ViewAction {
@@ -3875,6 +4003,16 @@ export interface TableColumn {
 export interface EmptyButton {
   title: string;
   action: Action;
+}
+
+/**
+ * One of an assistant card's counts (#23000): how many there are of one thing the card lists, its short label and its
+ * named color. The hub's words and color: a client draws them as they come, never counting the card's rows itself.
+ */
+export interface ViewCount {
+  label: string;
+  count: number;
+  color?: Color;
 }
 
 export interface Badge {
@@ -4110,6 +4248,8 @@ export interface CellItem {
  */
 export interface CellStripComponent {
   type: "cell_strip";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
   title?: BindableString;
   caption?: BindableString;
@@ -4122,6 +4262,8 @@ export interface CellStripComponent {
  */
 export interface MatrixGridComponent {
   type: "matrix_grid";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
   title?: BindableString;
   columns: number;
@@ -4188,6 +4330,8 @@ export interface DiagramNode {
  */
 export interface DiagramComponent {
   type: "diagram";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
   alt: string;
   view_box: number[];
@@ -4236,6 +4380,8 @@ export interface FormulaTerm {
  */
 export interface FormulaComponent {
   type: "formula";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
   title?: BindableString;
   terms: FormulaTerm[];
@@ -4267,6 +4413,8 @@ export interface ControlBarOption {
  */
 export interface ControlBarComponent {
   type: "control_bar";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
   kind: ControlBarKind;
   label?: string;

@@ -29,6 +29,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/bus"
+	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -36,6 +37,7 @@ import (
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // Host is the manager's connection to the hub (a bus.Client): Call and Notify answer bus.ErrOffline while it is
@@ -116,6 +118,11 @@ type Options struct {
 	// ConfigFile is the manager's manager.json (internal/managerconf): its usage section (the account-pool gateways
 	// and their keys, usagegateways.go) is read and written there. "": none (tests).
 	ConfigFile string
+	// MachineAliases maps a legacy/logical machine id to the id that physically carries it. A hub migration can keep
+	// conversation rows whose machine_id is an old identity this manager's machine list no longer has; calls naming
+	// the old id resolve to the target machine instead of failing with no_device. Resolution only: session ownership
+	// and stored data are never rewritten.
+	MachineAliases map[string]string
 	// LauncherBalances reads the prepaid balances of the provider launchers the manager holds keys for (#11825,
 	// usagebalance.go). The assistant owns it, since it owns the launchers and their sealed keys. known false: the
 	// launcher list could not be read, so the last samples stay. nil: no balance source.
@@ -135,6 +142,12 @@ type Options struct {
 	// DoctorChecks returns manager-side self-check entries appended to a machine's node.doctor / node.doctor.fix
 	// report (for example, mismatches between selectable picker launchers and the execution catalog). nil: none.
 	DoctorChecks func(ctx context.Context, machine string, lang i18n.Lang, fix bool) []devicewire.DoctorCheck
+	// AssistantShareLoader overrides assistant conversation snapshot loading (tests).
+	// nil uses the built-in Postgres + live session loader.
+	AssistantShareLoader func(ctx context.Context, machine, session string) (AssistantConversationSnapshot, error)
+	// SyncAssistantHistory performs an on-demand catch-up sync of one physical
+	// assistant conversation segment into the Manager ledger before sharing reads.
+	SyncAssistantHistory func(ctx context.Context, machine, session string)
 }
 
 // Devices is every computer the manager carries.
@@ -267,13 +280,13 @@ func (d *Devices) Run(ctx context.Context) error {
 	// The machines' connections end only after their state is handed over: ctx ending first would show them offline.
 	mctx, stopMachines := context.WithCancel(context.WithoutCancel(ctx))
 	defer stopMachines()
-	d.mu.Lock()
-	d.ctx = mctx
-	d.mu.Unlock()
 	d.closeOpenNetTunnels(ctx)
 	d.loadWarm(ctx)
 	d.loadPathUIDs(ctx)
 	d.restoreRuntimeUsage(ctx, time.Now())
+	d.mu.Lock()
+	d.ctx = mctx
+	d.mu.Unlock()
 	go d.reportLoop(mctx)
 	go d.probeServices(mctx)
 	go d.measureLoop(mctx)
@@ -307,6 +320,7 @@ func (d *Devices) Run(ctx context.Context) error {
 	select {
 	case <-d.gotCh:
 		d.startMachines(mctx)
+		d.fleetRegroup()
 	case <-ctx.Done():
 	}
 	<-ctx.Done()
@@ -362,8 +376,8 @@ func (d *Devices) Configure(cfg devicewire.Config) {
 		if cfg.AutoUpdateNodes && (!old.AutoUpdateNodes || old.HubVersion != cfg.HubVersion) {
 			go d.updateNodes(ctx)
 		}
+		d.fleetRegroup()
 	}
-	d.fleetRegroup()
 	d.netRecheckConfig()
 	// Where the hub is, what it is called, whether the computer waits to be confirmed: Persona Link shows them.
 	if was := linkSays(old); was != linkSays(cfg) {
@@ -857,7 +871,7 @@ func (d *Devices) callNode(ctx context.Context, p devicewire.NodeCall) (json.Raw
 		}
 	}
 	if heldSettles(ctx, err) {
-		d.finishShareCall(ctx, p, receipt, out, err)
+		d.finishShareCall(ctx, p, params, receipt, out, err)
 	}
 	m.noteOpened(p.Method, params, err)
 	if err != nil {
@@ -1016,7 +1030,8 @@ func (d *Devices) summaryOf(m *Machine) Summary {
 		HomeReal: m.info.HomeReal, DataDir: m.info.DataDir, Executable: m.info.Executable,
 		Online:                m.online || m.warmLocked(time.Now()),
 		RepoAdapters:          m.online && m.info.Protocol > 0 && slices.Contains(m.info.Capabilities, nodeproto.RepoAdapters),
-		WebBundleReviewModels: m.online && m.info.Protocol > 0 && slices.Contains(m.info.Capabilities, nodeproto.WebBundleReviewModels)}
+		WebBundleReviewModels: m.online && m.info.Protocol > 0 && slices.Contains(m.info.Capabilities, nodeproto.WebBundleReviewModels),
+		TodoCreationID:        m.online && m.info.Protocol > 0 && slices.Contains(m.info.Capabilities, nodeproto.TodoCreationID)}
 	m.mu.Unlock()
 	s.Reachable = m.reachable()
 	return s
@@ -1124,6 +1139,7 @@ type Summary struct {
 	Online, Reachable     bool
 	RepoAdapters          bool // the online node advertised a local repository adapter
 	WebBundleReviewModels bool
+	TodoCreationID        bool
 }
 
 // Shown is how a machine's sessions are shown now, for a reader that takes them as the computer's word (the assistant's
@@ -1223,6 +1239,48 @@ func (d *Devices) CallNode(ctx context.Context, id, method string, params json.R
 	if languageErr != nil {
 		return nil, languageErr
 	}
+	var shareNC *devicewire.NodeCall
+	var sharePrep string
+	if devicewire.IsSessionStart(method) && d.NodeAnnounced(m.cfg.ID, nodeproto.TodoCreationID) {
+		nc := devicewire.NodeCall{
+			MachineID:           m.cfg.ID,
+			Method:              method,
+			Params:              params,
+			Caller:              &devicewire.Caller{Kind: devicewire.CallerKindSystem},
+			AllowTodoCreationID: true,
+		}
+		if del, ok := devicewire.ShareDelegationOf(ctx); ok &&
+			d.shareDB() != nil && d.opts.Hub != nil &&
+			d.NodeAnnounced(m.cfg.ID, devicewire.CreationCapability) {
+			if _, authOK := d.currentShareAuthority(m.cfg.ID); authOK && !paramsHaveResume(params) {
+				vctx, vcancel := context.WithTimeout(ctx, 5*time.Second)
+				res, verr := buswire.Call(vctx, d.opts.Hub, devicewire.ShareVerifyDelegationMethod, devicewire.ShareVerifyDelegationParams{
+					MachineID:  wireids.MachineID(m.cfg.ID),
+					Delegation: del,
+				})
+				vcancel()
+				if verr == nil && res.Verified &&
+					res.Caller.Kind == devicewire.CallerKindDevice &&
+					res.Caller.OwnerSubject != "" &&
+					res.Authority.Machine == m.cfg.ID &&
+					res.Mode.Valid() {
+					caller := res.Caller
+					authority := res.Authority
+					nc.Caller = &caller
+					nc.Authority = &authority
+					nc.ShareMode = res.Mode
+					nc.Submission = nil
+				}
+			}
+		}
+		var prepareErr error
+		params, _, sharePrep, prepareErr = d.prepareShareCall(ctx, nc, params)
+		if prepareErr != nil {
+			d.observeCreationCall(nc, nil, nil, sharePrep, prepareErr)
+			return nil, prepareErr
+		}
+		shareNC = &nc
+	}
 	actor := devicewire.ModeActorOf(ctx)
 	sid, from, to, record := m.modeSetFrom(devicewire.NodeCall{Method: method, Actor: actor}, params)
 	if method == "session.items" && isBackfillItemsParams(params) {
@@ -1239,6 +1297,9 @@ func (d *Devices) CallNode(ctx context.Context, id, method string, params json.R
 		out = nil
 		return m.call(ctx, method, callParams, &out)
 	})
+	if shareNC != nil {
+		d.observeCreationCall(*shareNC, params, out, sharePrep, err)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -1332,6 +1393,11 @@ func (d *Devices) PhysicalAliases(id string) []string {
 		}
 	}
 	d.fleet.mu.Unlock()
+	for from := range d.opts.MachineAliases {
+		if d.machineByID(from) == m {
+			out = append(out, from)
+		}
+	}
 	slices.Sort(out)
 	return slices.Compact(out)
 }

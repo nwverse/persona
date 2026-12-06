@@ -5,6 +5,11 @@ import hub
 import app
 import scroll
 
+// An id as one path segment, or as one query value: reserved characters escaped so it cannot split the path or the
+// query (docs/protocol/deep-links.md: an id holding "/" is one escaped segment). Other characters the host escapes.
+func seg(t) = replace(replace(replace(replace(replace(replace(str(t ?? ""), "%", "%25"), "/", "%2F"), "?", "%3F"), "#", "%23"), "\\", "%5C"), " ", "%20")
+func qv(t) = replace(replace(replace(seg(t), "&", "%26"), "=", "%3D"), "+", "%2B")
+
 state params = ["sid": ""]
 state chats = []
 state selected = ["machine_id": "", "session_id": "", "title": ""]
@@ -13,10 +18,13 @@ state draft = ""
 state error = ""
 state sending = false
 
-func itemText(item) = item.text ?? item.body ?? item.summary ?? ""
-func mine(item) = item.from == "user" || item.role == "user" || item.kind == "user"
+// The chat's transcript is the session's items (proto.Item), as the web's assistant chat reads it: the words of the
+// user and of the assistant are its text items; thoughts, tool calls and notices are not bubbles.
+func itemText(item) = item.text ?? ""
+func mine(item) = item.role == "user"
+func bubble(item) = item.kind == "text" && (item.role == "user" || item.role == "assistant") && trim(item.text ?? "") != ""
 
-func feedPath() = "/api/v1/assistant/conversations/\(selected.session_id)/feed?paginate=1"
+func itemsPath() = "/api/v1/sessions/\(seg(selected.machine_id))/\(seg(selected.session_id))/items?turns=2&limit=80&lazy_images=1&fold_work=1"
 
 on appear() {
     try {
@@ -26,17 +34,19 @@ on appear() {
         let pick = wanted != "" ? first(filter(chats, s => s.session_id == wanted)) : first(chats)
         if pick != nil { selected = pick }
         error = ""
-        emit("loadFeed")
+        emit("loadItems")
     } catch err {
         error = str(err)
     }
 }
 
-on loadFeed() {
+on loadItems() {
     if selected.session_id != "" {
+        // live items reach hubEvent only for the chat this connection watches; another chat replaces it
+        hub.watch(selected.machine_id, selected.session_id)
         try {
-            let r = await hub.get(feedPath())
-            items = r.items ?? []
+            let r = await hub.get(itemsPath())
+            items = filter(r.items ?? [], it => bubble(it))
             scroll.to("feed", "bottom")
         } catch err {
             error = str(err)
@@ -45,7 +55,7 @@ on loadFeed() {
 }
 
 on hubEvent(type, event) {
-    if type == "feed" || type == "assistant_feed" || type == "sessions" { emit("loadFeed") }
+    if type == "items" && event.machine_id == selected.machine_id && event.session_id == selected.session_id { emit("loadItems") }
 }
 
 exclusive on send() {
@@ -53,10 +63,10 @@ exclusive on send() {
     if text != "" && selected.session_id != "" {
         sending = true
         try {
-            let sent = await hub.post("/api/v1/sessions/\(selected.machine_id)/\(selected.session_id)/messages", ["text": text, "client_msg_id": hub.clientID()])
+            let sent = await hub.post("/api/v1/sessions/\(seg(selected.machine_id))/\(seg(selected.session_id))/messages", ["text": text, "client_msg_id": hub.clientID()])
             draft = ""
             error = ""
-            emit("loadFeed")
+            emit("loadItems")
         } catch err {
             error = str(err)
         }
@@ -76,7 +86,7 @@ HStack(spacing: 0) {
                 for c in chats key c.session_id {
                     Row(title: c.title ?? l10n("Persona.Untitled"), subtitle: c.state ?? "")
                         .background(c.session_id == selected.session_id ? .accent : .clear, opacity: 0.12)
-                        .onTap { selected = c; emit("loadFeed") }.id("chat-\(c.session_id)")
+                        .onTap { selected = c; emit("loadItems") }.id("chat-\(c.session_id)")
                 }
             }
         }.grow().id("chats")

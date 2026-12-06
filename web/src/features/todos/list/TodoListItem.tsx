@@ -2,7 +2,7 @@ import { memo, useContext, useId, useLayoutEffect, useState, type MouseEvent, ty
 import { formatDate, t } from "../../../i18n";
 import { useStore } from "../../../lib/store";
 import { reviewBadge } from "../../../lib/supervision";
-import { cancellationReason, seenCanFile } from "../../../lib/todo-details";
+import { cancellationReason, seenCanFile, supersededSummary } from "../../../lib/todo-details";
 import {
   isDeliveredUnseen,
   isPersonalSlimRow,
@@ -282,21 +282,18 @@ export const TodoListItem = memo(function TodoListItem({
             >
               {todo.title}
             </span>
-            {showDirectionBadge && view.directionLabel && (
-              <span
-                data-testid="todo-direction-tag"
-                className="max-w-28 shrink-0 truncate rounded-chip bg-field px-1.5 py-0.5 text-submeta text-ink-2"
-              >
-                {view.directionLabel}
-              </span>
-            )}
-            {showProjectBadge && view.projectLabel && (
-              <span
-                data-testid="todo-project-tag"
-                title={view.projectLabel}
-                className="max-w-24 shrink-0 truncate rounded-chip bg-field px-1.5 py-0.5 text-submeta text-ink-3"
-              >
-                {view.projectLabel}
+            {(showDirectionBadge || showProjectBadge) && (
+              <span className="flex min-w-0 max-w-[42%] shrink-0 items-center gap-1 overflow-hidden">
+                {showDirectionBadge && (
+                  <span data-testid="todo-direction-tag" title={view.directionLabel} className="max-w-28 truncate rounded-chip bg-field px-1.5 py-0.5 text-submeta text-ink-2">
+                    {view.directionLabel}
+                  </span>
+                )}
+                {showProjectBadge && (
+                  <span data-testid="todo-project-tag" title={view.projectLabel} className="max-w-24 truncate rounded-chip bg-field px-1.5 py-0.5 text-submeta text-ink-3">
+                    {view.projectLabel}
+                  </span>
+                )}
               </span>
             )}
           </span>
@@ -367,6 +364,9 @@ export const TodoListItem = memo(function TodoListItem({
       hideOverdueDue: showLine1Overdue,
       line1PrURL: hasLine1PR ? pr?.url : undefined,
       todosById,
+      superseded: view.superseded,
+      supersededById: view.supersededById,
+      supersededByTitle: view.supersededByTitle,
     });
     const rowRepoGate = shouldShowRowRepoGate(todo.repo_gate, {
       effectiveSection,
@@ -742,6 +742,15 @@ export const TodoListItem = memo(function TodoListItem({
       </span>
     ),
   ].filter(Boolean);
+  const supersededInfo = !failedOpen
+    ? supersededSummary(todo, {
+      superseded: view.superseded,
+      target: view.supersededById || view.supersededByTitle
+        ? { id: view.supersededById, title: view.supersededByTitle }
+        : undefined,
+      todosById,
+    })
+    : null;
   const line2 = parts.length > 0 || seenAction || review;
 
   return (
@@ -903,6 +912,11 @@ export const TodoListItem = memo(function TodoListItem({
 
         {/* Why its agent did not start, while it waits on the owner (DESIGN_SYSTEM 5.6: what failed, in red) */}
         {failedOpen && <div className="mt-0.5 truncate text-submeta text-red" data-testid="todo-start-failed">{t("todos.start_failed", { error: todo.start_error ?? "" })}</div>}
+
+        {/* Calm notice when a failed start is covered by another active or finished to-do (#21809) */}
+        {!failedOpen && supersededInfo && (
+          <div className="mt-0.5 truncate text-submeta text-ink-3" data-testid="todo-superseded">{supersededInfo.text}</div>
+        )}
 
         {/* Why it was cancelled, or why the legacy hub auto-closed it */}
         {isCancelled(todo) && cancellationReason(todo) && (

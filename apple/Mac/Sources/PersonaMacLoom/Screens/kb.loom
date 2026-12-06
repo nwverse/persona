@@ -4,6 +4,11 @@ meta height = 600
 import hub
 import app
 
+// An id as one path segment, or as one query value: reserved characters escaped so it cannot split the path or the
+// query (docs/protocol/deep-links.md: an id holding "/" is one escaped segment). Other characters the host escapes.
+func seg(t) = replace(replace(replace(replace(replace(replace(str(t ?? ""), "%", "%25"), "/", "%2F"), "?", "%3F"), "#", "%23"), "\\", "%5C"), " ", "%20")
+func qv(t) = replace(replace(replace(seg(t), "&", "%26"), "=", "%3D"), "+", "%2B")
+
 state params = ["kind": ""]
 state kinds = ["projects", "topics", "people", "docs", "meetings", "events"]
 state selected = 0
@@ -22,7 +27,7 @@ on appear() {
 
 on load() {
     try {
-        let r = await hub.get("/api/v1/kb/\(kinds[selected])")
+        let r = await hub.get("/api/v1/kb/\(seg(kinds[selected]))")
         items = r.items ?? []
         error = ""
     } catch err {
@@ -33,8 +38,9 @@ on load() {
 exclusive on search() {
     if trim(query) != "" {
         try {
-            let r = await hub.get("/api/v1/kb-search?q=\(trim(query))&messages=0")
-            results = r.results ?? r.items ?? []
+            // results=1: ranked entries ({results: [{entry, count, hits}]}), as the web's search reads them
+            let r = await hub.get("/api/v1/kb-search?q=\(hub.query(trim(query)))&results=1")
+            results = map(r.results ?? [], x => x.entry)
         } catch err {
             error = str(err)
         }
@@ -53,8 +59,8 @@ Page(title: l10n("Nav.Knowledge")) {
     ScrollView {
         List(spacing: 0) {
             for e, i in (count(results) > 0 ? results : items) key e.id ?? i {
-                Row(title: e.title ?? e.name ?? e.id ?? "", subtitle: e.summary ?? e.snippet ?? "")
-                    .onTap { app.openWeb("/kb/\(e.kind ?? kinds[selected])/\(e.id)") }.id("entry-\(i)")
+                Row(title: e.name ?? e.id ?? "", subtitle: e.one_line ?? "")
+                    .onTap { app.openWeb("/kb/\(seg(e.kind ?? kinds[selected]))/\(seg(e.id))") }.id("entry-\(i)")
             }
         }
     }.grow().id("list")

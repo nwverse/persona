@@ -53,6 +53,8 @@ function adaptiveJourney(stale = false) {
     sections: [{ items: [{ type: "diagram", alt: "Verification progress", view_box: [0, 0, 120, 40], nodes: [
       { kind: "rect", x: 4, y: 4, w: { $expr: ["get", "progress"] }, h: 12, fill_color: "blue" },
       { kind: "text", x: 4, y: 32, text: "Verified" },
+    ] }, { type: "control_bar", kind: "pills", label: "Progress", bind: "progress", options: [
+      { label: "32", value: 32 }, { label: "64", value: 64 },
     ] }] }],
   } as unknown as UIView;
   return journeyFixture({ adaptive_visual: { view, summary: "Verified conclusion", stale, updated_at: "2026-12-05T09:00:00Z", sensitivity: "sensitive" } });
@@ -66,6 +68,30 @@ describe("todo journey components", () => {
     expect(view.querySelectorAll("[data-stage]")).toHaveLength(6);
     await click(view.querySelector("[data-testid='todo-journey-action']"));
     expect(onFocus).toHaveBeenCalledWith("plan");
+  });
+
+  it("renders a recorded wait with its reason and wake, and focuses the existing wait chip", async () => {
+    const onFocus = vi.fn(() => true);
+    const journey = journeyFixture({
+      next_action: {
+        action: "review_wait", reason: "supervision_parked", target: "wait", age_seconds: 93_600,
+        wait: { reason: "Waiting for an upstream result", wake_at: "2026-12-06T14:00:00Z" },
+      },
+    });
+    const view = await render(<TodoJourneySummary journey={journey} onFocus={onFocus} />);
+    expect(view.querySelector("[data-action='review_wait']")).toBeTruthy();
+    expect(view.textContent).toContain("Review wait");
+    expect(view.querySelector("[data-testid='todo-journey-wait-detail']")?.textContent).toContain("Waiting for an upstream result");
+    expect(view.querySelector("[data-testid='todo-journey-wait-detail']")?.textContent).toContain("Wake");
+    await click(view.querySelector("[data-testid='todo-journey-action']"));
+    expect(onFocus).toHaveBeenCalledWith("wait");
+
+    const chip = document.createElement("button");
+    chip.dataset.testid = "todo-detail-focus-chip-wait";
+    chip.scrollIntoView = vi.fn();
+    document.body.append(chip);
+    expect(focusJourneyTarget("wait")).toBe(true);
+    expect(chip.scrollIntoView).toHaveBeenCalled();
   });
 
   it("scroll-focuses an existing decision control with the decisions fallback", () => {
@@ -90,6 +116,33 @@ describe("todo journey components", () => {
     expect(open).toHaveBeenCalledWith("m", "s");
     expect(view.querySelectorAll("[data-testid='todo-journey-event-link']")).toHaveLength(1);
     expect(view.querySelector("[data-event-code='bad'] a")).toBeNull();
+  });
+
+  it("distinguishes an empty full-role source read from role-omitted freshness", async () => {
+    const view = await render(<VisualCanvas journey={journeyFixture({ freshness_signals: [] })} personal={false} />);
+    expect(view.querySelector("[data-testid='todo-journey-freshness']")?.textContent).toContain("No source-backed progress recorded");
+    await act(async () => root!.render(<VisualCanvas journey={journeyFixture()} personal={false} />));
+    expect(view.querySelector("[data-testid='todo-journey-freshness']")).toBeNull();
+    expect(view.querySelector("[data-testid='todo-journey-timeline']")).toBeTruthy();
+  });
+
+  it("shows the latest material source fact beside a stale smart view without changing close or stale behavior", async () => {
+    const journey = adaptiveJourney(true);
+    journey.freshness_signals = [
+      { source_kind: "machine_online", source_ref: "mac-1", summary: "Machine recovered", observed_at: "2026-12-05T09:30:00Z", material_changed_at: "2026-12-05T09:30:00Z" },
+      { source_kind: "external_run", source_ref: "workflow/run-2", summary: "Verification finished", observed_at: "2026-12-05T10:03:00Z", material_changed_at: "2026-12-05T10:02:00Z" },
+    ];
+    const view = await render(<VisualCanvas journey={journey} personal={false} />);
+    const note = view.querySelector("[data-testid='todo-journey-freshness']")!;
+    expect(note.getAttribute("data-source-kind")).toBe("external_run");
+    expect(note.getAttribute("data-material-at")).toBe("2026-12-05T10:02:00Z");
+    expect(note.getAttribute("data-observed-at")).toBe("2026-12-05T10:03:00Z");
+    expect(note.textContent).toContain("Latest material change · External run");
+    expect(note.textContent).toContain("Verification finished");
+    expect(note.textContent).toContain("Observed");
+    expect(note.textContent).not.toContain("Machine recovered");
+    expect(view.querySelector("[data-testid='todo-adaptive-stale']")?.textContent).toBe("Stale");
+    expect(view.querySelector("[data-testid='todo-visual-canvas']")?.getAttribute("data-mode")).toBe("facts");
   });
 
   it("bounds, collapses and expands the factual canvas", async () => {
@@ -132,6 +185,9 @@ describe("todo journey components", () => {
     expect(view.querySelector("[data-testid='todo-visual-canvas-mode-relationships']")).toBeTruthy();
     await act(async () => { await vi.dynamicImportSettled(); });
     expect(view.querySelector("[data-v14-component='diagram'] svg")).not.toBeNull();
+    expect(view.querySelector("[data-v14-component='diagram'] rect")?.getAttribute("width")).toBe("32");
+    await click(Array.from(view.querySelectorAll("button")).find((button) => button.textContent === "64"));
+    expect(view.querySelector("[data-v14-component='diagram'] rect")?.getAttribute("width")).toBe("64");
     expect(view.textContent).toContain("AI generated");
     await click(view.querySelector("[data-testid='todo-adaptive-back-facts']"));
     expect(view.querySelector("[data-testid='todo-visual-canvas']")?.getAttribute("data-mode")).toBe("facts");
@@ -150,13 +206,17 @@ describe("todo journey components", () => {
 
   it("degrades text_only and trivial personal todos to summary and timeline, never an empty canvas", async () => {
     mocks.density = "text_only";
-    const view = await render(<VisualCanvas journey={adaptiveJourney()} personal><div data-testid="relationship-content" /></VisualCanvas>);
+    const journey = adaptiveJourney();
+    journey.freshness_signals = [{ source_kind: "machine_online", source_ref: "mac-1", summary: "Machine recovered",
+      observed_at: "2026-12-05T09:30:00Z", material_changed_at: "2026-12-05T09:30:00Z" }];
+    const view = await render(<VisualCanvas journey={journey} personal><div data-testid="relationship-content" /></VisualCanvas>);
     expect(view.querySelector("[data-testid='todo-visual-canvas']")?.getAttribute("data-mode")).toBe("facts");
     expect(view.querySelector("[data-testid='todo-visual-canvas-mode-adaptive']")).toBeNull();
     expect(view.querySelector("[data-testid='todo-visual-canvas-mode-relationships']")).toBeTruthy();
     expect(view.querySelector("[data-testid='todo-adaptive-visual']")).toBeNull();
     expect(view.querySelector("[data-testid='todo-adaptive-summary']")?.textContent).toBe("Verified conclusion");
     expect(view.querySelector("[data-testid='todo-journey-timeline']")).toBeTruthy();
+    expect(view.querySelector("[data-testid='todo-journey-freshness']")?.textContent).toContain("Machine recovered");
   });
 
   it("suppresses a created-only personal canvas even with relationship content, but keeps a work-goal canvas", async () => {

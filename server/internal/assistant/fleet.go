@@ -12,8 +12,11 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/cardburst"
 	"github.com/nwverse/persona/server/internal/assistant/fleetcount/fleetcountadapt"
+	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
 	"github.com/nwverse/persona/server/internal/assistant/mcpdedup"
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/spaceorder/spaceorderadapt"
+	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/lazyre"
@@ -135,8 +138,8 @@ type fleetBook struct {
 	// cards sent without the rest of the list. foldMeta / crossParents / crossChildren track only machines
 	// participating in cross-machine subagent hierarchies so unrelated machines stay on the local fast path.
 	foldMu        sync.Mutex
-	folds         map[string]sessionFold
-	foldMeta      map[string][]foldEntry
+	folds         map[string]fleetinventory.Fold
+	foldMeta      map[string][]fleetinventory.Entry
 	crossParents  map[string]map[string]bool // childMachine -> referenced parentMachines
 	crossChildren map[string]map[string]bool // parentMachine -> referencing childMachines
 
@@ -438,8 +441,9 @@ func agentState(sess proto.Session, seenAt time.Time) string {
 	case proto.StatusWorking:
 		return proto.StateWorking
 	case proto.StatusDone:
+		// Archived sessions are at least read: never surface an archived turn as unread.
 		// The transcript stops changing when the turn ends, so updated_at is when it finished.
-		if seenFinishedTurn(sess.UpdatedAt, seenAt) {
+		if sess.Archived || seenFinishedTurn(sess.UpdatedAt, seenAt) {
 			return proto.StateIdle
 		}
 		return proto.StateUnread
@@ -458,7 +462,7 @@ func seenFinishedTurn(updated, seen time.Time) bool {
 // A pending card can outlive its turn. Inspect the node's reply before the primary
 // needs-you state masks its turn error. A blocked tool may still carry earlier text.
 func (s *Service) pendingUnseenResult(sess *proto.Session, quiet map[string]quietMark) bool {
-	if sess.PendingInteractions == 0 || sess.Status != proto.StatusDone || sess.UpdatedAt.IsZero() ||
+	if sess.Archived || sess.PendingInteractions == 0 || sess.Status != proto.StatusDone || sess.UpdatedAt.IsZero() ||
 		seenFinishedTurn(sess.UpdatedAt, sess.SeenAt) || sess.Starting || sess.StartError != "" ||
 		sess.StartErrorCode != "" || sess.TurnErrorCode != "" || strings.TrimSpace(assistantwire.FinishedText(*sess)) == "" {
 		return false
@@ -467,7 +471,7 @@ func (s *Service) pendingUnseenResult(sess *proto.Session, quiet map[string]quie
 		return false
 	}
 	return assistantwire.NormalFinish(*sess) && backgroundState(proto.StateUnread, *sess) == proto.StateUnread &&
-		!(sess.Assistant && s.quietRuns.holds(*sess))
+		!(sess.Assistant && s.schedule().QuietRunHolds(*sess))
 }
 
 // backgroundState is an agent's state once its background work counts (#2228): a Claude whose turn ended while its
@@ -571,14 +575,14 @@ func turnErrorCode(text string) string {
 		// Explicit upstream account-pool exhaustion (#13372): ahead of model_route in case the message also names the model.
 		return proto.TurnErrorUpstreamUnavailable
 	}
-	switch classifyLauncherError(t) { // the launcher health checks' classes (launcher_health.go)
-	case errKindUsageLimit:
+	switch models.ClassifyLauncherError(t) { // the launcher health checks' classes (launcher_health.go)
+	case models.ErrKindUsageLimit:
 		return proto.TurnErrorRateLimited
-	case errKindUpstream:
+	case models.ErrKindUpstream:
 		return proto.TurnErrorUpstreamUnavailable
-	case errKindAuth:
+	case models.ErrKindAuth:
 		return proto.TurnErrorAuthFailed
-	case errKindModelRoute:
+	case models.ErrKindModelRoute:
 		return proto.TurnErrorModelRoute
 	}
 	if rateLimited.MatchString(t) {
@@ -711,19 +715,4 @@ func backgroundIsWork(sess proto.Session) bool {
 	})
 }
 
-func backgroundRunning(sess proto.Session) bool {
-	if len(sess.Background) > 0 {
-		return true
-	}
-	for _, a := range sess.Subagents {
-		if a.Running {
-			return true
-		}
-	}
-	for _, w := range sess.Workflows { // a running one is in Background too; not from every source
-		if w.Running {
-			return true
-		}
-	}
-	return false
-}
+func backgroundRunning(sess proto.Session) bool { return todoruntime.BackgroundRunning(sess) }

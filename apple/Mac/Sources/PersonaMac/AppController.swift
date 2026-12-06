@@ -37,9 +37,6 @@ final class AppController {
         "machines": "/machines", "kb": "/kb", "starred": "/starred", "routines": "/routines", "settings": "/settings",
     ]
 
-    /// Params a native screen cannot work without; a route missing one opens on the web instead.
-    static let required: [String: [String]] = ["session": ["mid", "sid"], "terminal": ["mid", "id"], "machine": ["mid"]]
-
     init() throws {
         profile = try PersonaProfile.bundled()
         LoomHostProfile.current = profile.hostProfile
@@ -67,15 +64,25 @@ final class AppController {
     // MARK: Hub
 
     private func connect() {
+        let watched = socket?.watched // a new socket watches the open screen's session too
         socket?.stop()
         guard let client, let account else { return }
         let socket = HubSocket(client: client, pin: account.pin)
         socket.onLink = { [weak self] state in self?.linkChanged(state) }
         socket.onEvent = { [weak self] event in self?.received(event) }
         self.socket = socket
+        if let watched { socket.watch(machineID: watched.machineID, sessionID: watched.sessionID) }
         socket.start()
         refreshSessions()
     }
+
+    /// The open screen's session, whose live items the socket subscribes to (`hub.watch`); one at a time.
+    func watchSession(machineID: String, sessionID: String) {
+        socket?.watch(machineID: machineID, sessionID: sessionID)
+    }
+
+    /// A screen is going away: stop watching its session.
+    func unwatchSession() { socket?.unwatch() }
 
     private func linkChanged(_ state: HubLink) {
         link = state
@@ -177,8 +184,7 @@ final class AppController {
         let parts = raw.split(separator: "?", maxSplits: 1).map(String.init)
         let route = AppRoute.parse(path: parts.first ?? "/", query: parts.count > 1 ? parts[1] : "")
         if account == nil { window.showSetup(); return }
-        let missing = (Self.required[route.name] ?? []).contains { (route.params[$0] ?? "").isEmpty }
-        if profile.screens.contains(route.name), !missing {
+        if route.opensNatively(screens: Set(profile.screens)) {
             window.show(route: route)
         } else {
             openWeb(path: raw)

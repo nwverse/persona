@@ -100,10 +100,7 @@ internal fun rememberChatPageRequests(key: SessionKey, chrome: ChatChromeBinding
     val taskTodosState = (tasks?.todos ?: remember { kotlinx.coroutines.flow.MutableStateFlow(emptyList<persona.core.contracts.Todo>()) })
         .collectAsStateWithLifecycle()
     val taskTodos by taskTodosState
-    val taskKeys = remember(taskTodos, key) {
-        taskTodos.filter { it.origin == key.sessionId && it.doneAt == null }
-            .flatMap { t -> t.activeAgents.map { GroupKeys.key(SessionKey(it.machineId, it.sessionId), GroupKeys.namespaceOf(key.machineId)) } }.toSet()
-    }
+    val taskKeys = remember(taskTodos, key) { persona.core.domain.tasks.conversationTaskKeys(taskTodos, key) }
     val taskAgentSessionsState = (tasks?.agentSessions ?: remember {
         kotlinx.coroutines.flow.MutableStateFlow(emptyMap<SessionKey, Session>())
     }).collectAsStateWithLifecycle()
@@ -364,6 +361,10 @@ internal fun rememberChatPageLines(key: SessionKey, renderStyle: ChatRenderStyle
             presentation.copy(background = persona.core.domain.tasks.AssistantLines.lines(presentation.background,
                 persona.core.domain.tasks.AssistantTaskCards.backgroundFeed(feed, inlineRecords)))
         } else persona.core.domain.tasks.AssistantConversation(projection.lines, emptyList())
+    }
+    DisposableEffect(key.sessionId, tasks) {
+        tasks?.retainConversation(key.sessionId)
+        onDispose { tasks?.releaseConversation(key.sessionId) }
     }
     LaunchedEffect(key, tasks) { tasks?.load(key.sessionId); tasks?.loadTodayIfMain(key.sessionId) }
     // Glass draws the subagents a subagent launched as task cards of their own among the steps, by when they started

@@ -552,7 +552,7 @@ func (s *Service) nodeInteraction(ctx context.Context, ix proto.Interaction) (pr
 	if ix.Kind != proto.IxPermission {
 		ix.GatedCommand = nil
 	}
-	ix.DecisionClass = ""
+	ix.DecisionClass, ix.ContextView = "", nil
 	ix.SenderOptions, ix.DefaultSender = nil, ""
 	if reservedCard(ix) {
 		return proto.Resolution{}, errReservedCard
@@ -2403,8 +2403,8 @@ func (s *Service) askHub(ctx context.Context, ix proto.Interaction) (proto.Resol
 	if reservedCard(ix) {
 		return proto.Resolution{}, errReservedCard
 	}
-	// SenderOptions and DefaultSender are populated exclusively by manager-internal toolMessageSend.
-	ix.SenderOptions, ix.DefaultSender = nil, ""
+	// Only the manager's own tools can attach sender options or question evidence.
+	ix.SenderOptions, ix.DefaultSender, ix.ContextView = nil, "", nil
 	if ix.ID == "" {
 		ix.ID = "ix_" + randomHex(6)
 	}
@@ -2744,7 +2744,7 @@ func (s *Service) keepAlways(ix proto.Interaction, r proto.Resolution) {
 // claimed again end (resumable ones wait for their hook through the next connection), its list shows it.
 func (s *Service) NodeDetached(machine string) {
 	s.invalidateDevicesList()
-	s.invalidateLauncherListCache(machine)
+	s.models().InvalidateLauncherListCache(machine)
 	s.noteNodeOffline(machine, time.Now())
 	if !s.fleetOn() {
 		return

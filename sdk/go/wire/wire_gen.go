@@ -1751,10 +1751,11 @@ const (
 	HubCapabilityInboxGroupState = "inbox_group_state"
 	HubCapabilityToolImages      = "tool_images"
 	HubCapabilityToolViews       = "tool_views"
+	HubCapabilityReleaseEntities = "release_entities"
 )
 
 // HubCapabilities are the values of HubCapability, in order.
-var HubCapabilities = []string{"inbox_group", "inbox_group_state", "tool_images", "tool_views"}
+var HubCapabilities = []string{"inbox_group", "inbox_group_state", "tool_images", "tool_views", "release_entities"}
 
 // InitializeParams: what the hub sends first. The extension is under extension; hubs before the rename (#1844) send
 // it as plugin, newer hubs send both.
@@ -2659,9 +2660,20 @@ type View struct {
 	Model *DataModel `json:"model,omitempty"`
 	// Preferred presentation mode for the card (UI version 14): inline (default), side_panel, or fullscreen.
 	DisplayMode string `json:"display_mode,omitempty"`
+	// An assistant card's few numbers that say it at a glance (#23000), in the order drawn: a client that folds the card
+	// (a pinned card's bar) shows them beside its title, and keeps them on top as the open card's index. Absent for
+	// none. The card's root only: a detail page carries none, and extension views leave it out.
+	Counts []ViewCount `json:"counts,omitempty"`
+	// An assistant card still needs the owner's look (#23246): the hub sets it while the card shows something for the
+	// owner that no app of theirs has opened the card since, and clears it once one does (the card's action `opened`) or
+	// nothing is left for them on it, so every device shows the same. Clients only read it. Absent for false. The card's
+	// root only: a detail page carries none, and extension views leave it out.
+	NeedsLook bool `json:"needs_look,omitempty"`
 }
 
 type Section struct {
+	// Whether to show this section. Defaults to true. A binding can read the local view model.
+	Visible *BindableBoolean `json:"visible,omitempty"`
 	// Stable section identity in stream protocol 1 (UI version 7); optional for legacy snapshots.
 	Key    string      `json:"key,omitempty"`
 	Title  string      `json:"title,omitempty"`
@@ -2682,24 +2694,26 @@ type Section struct {
 // Component: one component of a view, told apart by type. A type an app does not know is skipped and the rest drawn.
 // One struct for every variant: type says which fields mean something.
 type Component struct {
-	Type      string     `json:"type"`
-	Key       string     `json:"key,omitempty"`
-	Text      string     `json:"text,omitempty"`
-	Style     string     `json:"style,omitempty"`
-	Label     string     `json:"label,omitempty"`
-	Value     string     `json:"value,omitempty"`
-	Detail    string     `json:"detail,omitempty"`
-	Tone      string     `json:"tone,omitempty"`
-	Icon      string     `json:"icon,omitempty"`
-	IconColor string     `json:"icon_color,omitempty"`
-	Spark     *Spark     `json:"spark,omitempty"`
-	Ratio     *float64   `json:"ratio,omitempty"`
-	Title     string     `json:"title,omitempty"`
-	Subtitle  string     `json:"subtitle,omitempty"`
-	Badge     *Badge     `json:"badge,omitempty"`
-	Action    *Action    `json:"action,omitempty"`
-	Avatar    *Avatar    `json:"avatar,omitempty"`
-	Thumbnail *Thumbnail `json:"thumbnail,omitempty"`
+	Type string `json:"type"`
+	// Whether to show this item. Defaults to true. A binding can read the local view model.
+	Visible   *BindableBoolean `json:"visible,omitempty"`
+	Key       string           `json:"key,omitempty"`
+	Text      string           `json:"text,omitempty"`
+	Style     string           `json:"style,omitempty"`
+	Label     string           `json:"label,omitempty"`
+	Value     string           `json:"value,omitempty"`
+	Detail    string           `json:"detail,omitempty"`
+	Tone      string           `json:"tone,omitempty"`
+	Icon      string           `json:"icon,omitempty"`
+	IconColor string           `json:"icon_color,omitempty"`
+	Spark     *Spark           `json:"spark,omitempty"`
+	Ratio     *float64         `json:"ratio,omitempty"`
+	Title     string           `json:"title,omitempty"`
+	Subtitle  string           `json:"subtitle,omitempty"`
+	Badge     *Badge           `json:"badge,omitempty"`
+	Action    *Action          `json:"action,omitempty"`
+	Avatar    *Avatar          `json:"avatar,omitempty"`
+	Thumbnail *Thumbnail       `json:"thumbnail,omitempty"`
 	// A switch, a slider or a stepper; the row then has a key.
 	Control *RowControl `json:"control,omitempty"`
 	// Extra actions in the row's menu and under a swipe: shortcuts only, the same must be possible on the page the row
@@ -2721,26 +2735,30 @@ type Component struct {
 	// donut: the words in the hole (a total).
 	Center string `json:"center,omitempty"`
 	// candlestick: the color of a rising candle.
-	Rising    string        `json:"rising,omitempty"`
-	Stats     []Stat        `json:"stats,omitempty"`
-	Columns   []TableColumn `json:"columns,omitempty"`
-	Rows      [][]string    `json:"rows,omitempty"`
-	Caption   string        `json:"caption,omitempty"`
-	Button    *EmptyButton  `json:"button,omitempty"`
-	Html      string        `json:"html,omitempty"`
-	Height    int           `json:"height,omitempty"`
-	Badges    []Badge       `json:"badges,omitempty"`
-	Facts     []Fact        `json:"facts,omitempty"`
-	Crumbs    []Crumb       `json:"crumbs,omitempty"`
-	Entries   []TreeEntry   `json:"entries,omitempty"`
-	Selected  string        `json:"selected,omitempty"`
-	Expand    *Action       `json:"expand,omitempty"`
-	Path      string        `json:"path,omitempty"`
-	Language  string        `json:"language,omitempty"`
-	StartLine int           `json:"start_line,omitempty"`
-	Highlight *LineRange    `json:"highlight,omitempty"`
-	Truncated bool          `json:"truncated,omitempty"`
-	Load      *Action       `json:"load,omitempty"`
+	Rising  string        `json:"rising,omitempty"`
+	Stats   []Stat        `json:"stats,omitempty"`
+	Columns []TableColumn `json:"columns,omitempty"`
+	Rows    [][]string    `json:"rows,omitempty"`
+	Caption string        `json:"caption,omitempty"`
+	// Whether the person can sort rows by a column locally.
+	Sortable bool `json:"sortable,omitempty"`
+	// Optional styles tied to the original row and column indexes.
+	CellStyles []TableCellStyle `json:"cell_styles,omitempty"`
+	Button     *EmptyButton     `json:"button,omitempty"`
+	Html       string           `json:"html,omitempty"`
+	Height     int              `json:"height,omitempty"`
+	Badges     []Badge          `json:"badges,omitempty"`
+	Facts      []Fact           `json:"facts,omitempty"`
+	Crumbs     []Crumb          `json:"crumbs,omitempty"`
+	Entries    []TreeEntry      `json:"entries,omitempty"`
+	Selected   string           `json:"selected,omitempty"`
+	Expand     *Action          `json:"expand,omitempty"`
+	Path       string           `json:"path,omitempty"`
+	Language   string           `json:"language,omitempty"`
+	StartLine  int              `json:"start_line,omitempty"`
+	Highlight  *LineRange       `json:"highlight,omitempty"`
+	Truncated  bool             `json:"truncated,omitempty"`
+	Load       *Action          `json:"load,omitempty"`
 	// An https link to lines of this file on its site, {start} and {end} standing for the lines
 	// (…/blob/<sha>/a.go#L{start}-L{end}).
 	LineURL string `json:"line_url,omitempty"`
@@ -2792,8 +2810,10 @@ type Component struct {
 	Width      string      `json:"width,omitempty"`
 	Nodes      []GraphNode `json:"nodes,omitempty"`
 	Edges      []GraphEdge `json:"edges,omitempty"`
-	Layout     string      `json:"layout,omitempty"`
-	Direction  string      `json:"direction,omitempty"`
+	// An ordered walkthrough that highlights nodes and edges already in the graph.
+	Steps     []GraphStep `json:"steps,omitempty"`
+	Layout    string      `json:"layout,omitempty"`
+	Direction string      `json:"direction,omitempty"`
 	// Ids of nodes whose children start folded. Once the person folds or unfolds one, the app keeps their choice for
 	// this key.
 	Folded []string `json:"folded,omitempty"`
@@ -2969,6 +2989,13 @@ func (v Component) MarshalJSON() ([]byte, error) {
 // ComponentSince is the UI version that brought each type.
 var ComponentSince = map[string]int{"text": 1, "metric": 1, "progress": 1, "row": 1, "button": 1, "link": 1, "field": 1, "divider": 1, "chart": 2, "stat_grid": 2, "segmented": 2, "markdown": 3, "table": 3, "empty": 3, "loading": 3, "html": 4, "header": 4, "breadcrumb": 4, "file_tree": 4, "code": 4, "diff": 4, "comment_thread": 4, "composer": 4, "image": 6, "grid": 6, "carousel": 6, "graph": 10, "scene": 11, "map": 12, "cell_strip": 14, "matrix_grid": 14, "diagram": 14, "formula": 14, "control_bar": 14}
 
+type TableCellStyle struct {
+	Row   int    `json:"row"`
+	Col   int    `json:"col"`
+	Tone  string `json:"tone,omitempty"`
+	Badge *Badge `json:"badge,omitempty"`
+}
+
 // GraphNode: one node of a graph (UI version 10): a box with a title, a state line, a badge, an icon and a progress
 // bar, in tone's role color or color's named color (never both), with optional timing and inspector details.
 type GraphNode struct {
@@ -3005,8 +3032,22 @@ type GraphNodeLink struct {
 
 // GraphEdge: an edge from one node to another (UI version 10): from is the parent, to the child.
 type GraphEdge struct {
+	From  string `json:"from"`
+	To    string `json:"to"`
+	Label string `json:"label,omitempty"`
+	Tone  string `json:"tone,omitempty"`
+}
+
+type GraphStepEdge struct {
 	From string `json:"from"`
 	To   string `json:"to"`
+}
+
+type GraphStep struct {
+	Title  string          `json:"title"`
+	Detail string          `json:"detail,omitempty"`
+	Nodes  []string        `json:"nodes,omitempty"`
+	Edges  []GraphStepEdge `json:"edges,omitempty"`
 }
 
 // GraphLayout: tree (the default): every node has at most one parent, children under it, a parent centred over its
@@ -3496,6 +3537,31 @@ type AssistantView struct {
 	UpdatedAt    time.Time `json:"updated_at"`
 	// Fail-closed context sensitivity classification for Phase 3 HTML/MCP execution routing.
 	Sensitivity string `json:"sensitivity,omitempty"`
+	// Where the card is pinned in its conversation besides where it was shown; absent for none. A conversation has at
+	// most one pinned card.
+	Pin AssistantViewPin `json:"pin,omitempty"`
+}
+
+// AssistantViewPin: where a live card is pinned in its conversation (#23000): top, a bar under the conversation's
+// header that opens to the card, in place of the card in the transcript. A client that does not draw the bar, or does
+// not know the value, draws the card where it was shown.
+// A value this side does not know keeps its raw string and is not Valid.
+type AssistantViewPin string
+
+const (
+	AssistantViewPinTop AssistantViewPin = "top"
+)
+
+// AssistantViewPins are the values of AssistantViewPin, in order.
+var AssistantViewPins = []AssistantViewPin{AssistantViewPinTop}
+
+// Valid reports whether v is one of AssistantViewPins.
+func (v AssistantViewPin) Valid() bool {
+	switch v {
+	case AssistantViewPinTop:
+		return true
+	}
+	return false
 }
 
 type ViewAction struct {
@@ -3790,6 +3856,15 @@ type TableColumn struct {
 type EmptyButton struct {
 	Title  string `json:"title"`
 	Action Action `json:"action"`
+}
+
+// ViewCount: one of an assistant card's counts (#23000): how many there are of one thing the card lists, its short
+// label and its named color. The hub's words and color: a client draws them as they come, never counting the card's
+// rows itself.
+type ViewCount struct {
+	Label string `json:"label"`
+	Count int    `json:"count"`
+	Color string `json:"color,omitempty"`
 }
 
 type Badge struct {
@@ -5989,9 +6064,13 @@ type ConnectorInboxThing struct {
 	// An event's own state, kept and handed back by the hub as it is.
 	Meta          json.RawMessage         `json:"meta,omitempty"`
 	Parent        *ConnectorThingParent   `json:"parent,omitempty"`
-	OwnerPromise  *ConnectorOwnerPromise  `json:"owner_promise,omitempty"`
-	OwnerResponse *ConnectorOwnerResponse `json:"owner_response,omitempty"`
-	Channel       *ConnectorThingChannel  `json:"channel,omitempty"`
+	ReleaseEntity *ConnectorReleaseEntity `json:"release_entity,omitempty"`
+	// Previous threads of this same connector, explicitly migrated to this release entity without replaying delivery
+	// ledgers.
+	ReleaseLegacyThreads []string                `json:"release_legacy_threads,omitempty"`
+	OwnerPromise         *ConnectorOwnerPromise  `json:"owner_promise,omitempty"`
+	OwnerResponse        *ConnectorOwnerResponse `json:"owner_response,omitempty"`
+	Channel              *ConnectorThingChannel  `json:"channel,omitempty"`
 }
 
 // ConnectorChannelID: A connector's own id of one of its conversations: stable for it, compared only with ids of the
@@ -6146,6 +6225,22 @@ type ConnectorThingGroup struct {
 	New   []string `json:"new"`
 }
 
+// ConnectorReleaseID: the original provider release identifier, kept as a string: leading zeroes and values larger
+// than a JavaScript integer are preserved.
+type ConnectorReleaseID string
+
+// String returns the ID as it is on the wire.
+func (v ConnectorReleaseID) String() string { return string(v) }
+
+// ConnectorReleaseEntity: A verified release identity. All four nonempty strings participate in identity; scope is
+// the provider namespace, workspace or service. Omit when unverified or ambiguous. Older hosts ignore it.
+type ConnectorReleaseEntity struct {
+	Platform string             `json:"platform"`
+	Site     string             `json:"site"`
+	Scope    string             `json:"scope"`
+	ID       ConnectorReleaseID `json:"id"`
+}
+
 // ConnectorThingParent: what the thing grew out of: kind inbox (an item's id), todo (a todo's id), session (a coding
 // Agent's <machine>/<session>) or agent (a personal Agent's <source>:<sessionKey>).
 type ConnectorThingParent struct {
@@ -6294,9 +6389,14 @@ type ConnectorArchiveChat struct {
 	ID   string `json:"id"`
 	Name string `json:"name"`
 	// The selection's kind rules match dm, group, bot, official (an official or service account) and system (the
-	// service's own notices); a source may report other kinds (mail, issue, pr…), which match no kind rule.
-	Kind  string `json:"kind"`
-	Topic bool   `json:"topic,omitempty"`
+	// service's own notices). A chat source should report one of these five; an empty or unrecognized kind from a chat
+	// source is treated as group by the hub (fail closed). A non-chat source may report other kinds (mail, issue, pr,
+	// subscription…), which match no kind rule and keep the pre-selection full archive.
+	Kind string `json:"kind"`
+	// The other side is a bot, an app or an AI agent (a dm with a bot, or a group that is only bots), whatever kind
+	// says. The daily-batch counterpart of ConnectorHistoryChat.bot; a source that cannot tell leaves it out.
+	Bot   bool `json:"bot,omitempty"`
+	Topic bool `json:"topic,omitempty"`
 	// The owner muted it (a source's automatic muting of large groups included).
 	Muted bool `json:"muted,omitempty"`
 	// The owner folded it away (a chat box, folded groups).
@@ -11931,9 +12031,12 @@ var newDef = map[string]func() any{
 	"View":                           func() any { return new(View) },
 	"Section":                        func() any { return new(Section) },
 	"Component":                      func() any { return new(Component) },
+	"TableCellStyle":                 func() any { return new(TableCellStyle) },
 	"GraphNode":                      func() any { return new(GraphNode) },
 	"GraphNodeLink":                  func() any { return new(GraphNodeLink) },
 	"GraphEdge":                      func() any { return new(GraphEdge) },
+	"GraphStepEdge":                  func() any { return new(GraphStepEdge) },
+	"GraphStep":                      func() any { return new(GraphStep) },
 	"SceneCamera":                    func() any { return new(SceneCamera) },
 	"SceneShape":                     func() any { return new(SceneShape) },
 	"SceneLabel":                     func() any { return new(SceneLabel) },
@@ -11976,6 +12079,7 @@ var newDef = map[string]func() any{
 	"Thumbnail":                      func() any { return new(Thumbnail) },
 	"TableColumn":                    func() any { return new(TableColumn) },
 	"EmptyButton":                    func() any { return new(EmptyButton) },
+	"ViewCount":                      func() any { return new(ViewCount) },
 	"Badge":                          func() any { return new(Badge) },
 	"Choice":                         func() any { return new(Choice) },
 	"ChartSeries":                    func() any { return new(ChartSeries) },
@@ -12112,6 +12216,7 @@ var newDef = map[string]func() any{
 	"ConnectorTag":                   func() any { return new(ConnectorTag) },
 	"ConnectorThingExtra":            func() any { return new(ConnectorThingExtra) },
 	"ConnectorThingGroup":            func() any { return new(ConnectorThingGroup) },
+	"ConnectorReleaseEntity":         func() any { return new(ConnectorReleaseEntity) },
 	"ConnectorThingParent":           func() any { return new(ConnectorThingParent) },
 	"ConnectorInboxReply":            func() any { return new(ConnectorInboxReply) },
 	"ConnectorInboxMention":          func() any { return new(ConnectorInboxMention) },

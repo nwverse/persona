@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -163,17 +164,10 @@ func (a *InboxAgent) keepToldSince(told int) {
 	a.Pending = a.Pending[len(a.Pending)-min(max(a.told-told, 0), len(a.Pending)):]
 }
 
-// keepToldOthers removes exactly the queue positions one selective delivery carried. Deferred notes before a ready
-// informational note therefore stay queued without disturbing the existing append-and-trim told accounting.
-func (a *InboxAgent) keepToldOthers(delivered map[int]bool) {
-	base := a.told - len(a.Pending)
-	kept := a.Pending[:0]
-	for i, n := range a.Pending {
-		if !delivered[base+i+1] {
-			kept = append(kept, n)
-		}
-	}
-	a.Pending = kept
+// keepToldOthers removes delivered non-deferred notes in order while preserving all deferred notes,
+// concurrent duplicate arrivals, and queues whose length changed (e.g. deferred drops or head trims).
+func (a *InboxAgent) keepToldOthers(delivered []inboxNote) {
+	a.Pending = taskapp.KeepUndeliveredNotes(a.Pending, delivered, func(n inboxNote) bool { return n.Deferred })
 }
 
 // lost: conversation sid was found gone.
@@ -344,6 +338,11 @@ func (b *inboxBook) releaseInboxAgent(it *InboxItem, state, reason string, now t
 		}
 	}
 	if a := it.Agent; a != nil {
+		for _, n := range a.Pending {
+			if n.Name == prompts.NoteTaskEvent && n.TaskID != "" {
+				clearTaskEventKey(it, n.TaskID)
+			}
+		}
 		a.InterruptedByDisable = byDisable && active
 		a.Pending, a.Wake, a.Back, a.RetryAfter = nil, false, "", nil
 		a.DeferredAt, a.WakeSlot = nil, false
@@ -723,7 +722,7 @@ func (s *Service) startInboxAgentAuthorized(ctx context.Context, cfg InboxAgentC
 		// In particular, never reuse a prompt built under an older read profile after KB/device preparation.
 		return "", "", errInboxStartAuthorization
 	}
-	sess, err := s.Start(ctx, StartParams{Text: prompt, Purpose: purposeAgent, MachineID: machine, Untitled: true, Origin: OriginInbox,
+	sess, err := s.Start(ctx, StartParams{Text: prompt, Purpose: models.PurposeAgent, MachineID: machine, Untitled: true, Origin: OriginInbox,
 		OriginRef: it.ID})
 	if err != nil {
 		return "", "", err
@@ -738,7 +737,7 @@ func (s *Service) startInboxAgentAuthorized(ctx context.Context, cfg InboxAgentC
 // launcher missing, an incompatible launcher for origin:inbox, or a node that must be updated first. Anything else
 // (a timeout, a dropped RPC, an offline or waking machine, an unknown error) leaves the result unknown and is retried.
 func definiteStartError(err error) bool {
-	if errors.Is(err, errNoInboxMachine) || errors.Is(err, ErrNoDevice) || errors.Is(err, errInboxLauncherIncompatible) {
+	if errors.Is(err, errNoInboxMachine) || errors.Is(err, ErrNoDevice) || errors.Is(err, models.ErrInboxLauncherIncompatible) {
 		return true
 	}
 	var re *rpc.Error
@@ -753,7 +752,7 @@ func definiteStartError(err error) bool {
 }
 
 func isLauncherIncompatibleError(err error) bool {
-	if errors.Is(err, errInboxLauncherIncompatible) {
+	if errors.Is(err, models.ErrInboxLauncherIncompatible) {
 		return true
 	}
 	var re *rpc.Error
@@ -983,7 +982,7 @@ func messageCardOf(it *InboxItem) *MessageCard {
 		return nil
 	}
 	return &MessageCard{TodoID: it.Agent.TodoID, Source: it.Source, Account: it.AccountName, Chat: it.Title, Sender: it.Sender,
-		Text: clip(strings.TrimSpace(it.Preview), 400), Draft: it.Agent.Draft, MessageVersion: it.Last}
+		Text: clip(strings.TrimSpace(it.Preview), 400), Draft: it.Agent.Draft, MessageVersion: it.Last, Card: proto.ReplyDraftCard()}
 }
 
 // inboxSentAt finds completed replies Persona recorded as sent. The filing reason alone also covers replies made in the source.

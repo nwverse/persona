@@ -76,11 +76,25 @@ public final class HubClient {
     public func replaceToken(_ token: String) { self.token = token }
 
     /// Whether a screen may ask for this path.
+    /// A scheme (`://`) and dot segments are refused in the path itself, before `?`; a query value may hold a link
+    /// (a knowledge search for `https://…`). A backslash or a fragment is refused anywhere.
     public static func isAllowed(_ path: String) -> Bool {
-        guard path.hasPrefix("/api/v1/"), !path.contains("://"), !path.contains("\\"), !path.contains("#") else { return false }
+        guard path.hasPrefix("/api/v1/"), !path.contains("\\"), !path.contains("#") else { return false }
         let pathOnly = path.split(separator: "?", maxSplits: 1).first.map(String.init) ?? path
+        guard !pathOnly.contains("://") else { return false }
         let segments = pathOnly.split(separator: "/", omittingEmptySubsequences: false)
         return !segments.contains { $0 == "." || $0 == ".." || $0.lowercased().hasPrefix("%2e") }
+    }
+
+    /// A new id for one send's `client_msg_id` / `client_id` (`hub.clientID`). Every call is new: the hub and the
+    /// node take a repeated id as a retry of the same send for ten minutes and deliver it once.
+    public static func newClientID() -> String { UUID().uuidString.lowercased() }
+
+    /// Text percent-encoded as one query value (`hub.query`): only unreserved characters stay, so `&`, `=`, `+`, `#`
+    /// and spaces in what the user typed cannot change the request.
+    public static func queryValue(_ text: String) -> String {
+        let unreserved = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
+        return text.addingPercentEncoding(withAllowedCharacters: unreserved) ?? ""
     }
 
     public func url(for path: String) throws -> URL {

@@ -38,7 +38,7 @@ final class StatusMenu: NSObject {
         for (mid, sid, title, state) in waiting.sorted(by: { $0.3 == "needs_you" && $1.3 != "needs_you" }).prefix(8) {
             let row = NSMenuItem(title: title, action: #selector(openSession(_:)), keyEquivalent: "")
             row.target = self
-            row.representedObject = "/s/\(mid)/\(sid)"
+            row.representedObject = AppRoute.sessionPath(machineID: mid, sessionID: sid)
             row.image = NSImage(systemSymbolName: state == "needs_you" ? "exclamationmark.circle.fill" : "circle.dotted",
                                 accessibilityDescription: nil)
             menu.addItem(row)

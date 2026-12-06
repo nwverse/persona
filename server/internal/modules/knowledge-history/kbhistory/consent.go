@@ -154,33 +154,24 @@ func chatOf(p *Plan, id string) *planChat {
 	return nil
 }
 
-// isHistoryKind reports whether kind is one of the connector's listed history kinds.
-func isHistoryKind(kind string) bool {
-	for _, k := range connectorwire.HistoryKinds {
-		if k == kind {
-			return true
-		}
-	}
-	return false
-}
-
-// chatFacts are the selection's facts for a plan chat; a kind the source made up is judged as a group.
+// chatFacts are the selection's facts for a plan chat. Every chat the history driver lists or finds comes from a
+// connector's chat-history capability, so it is a chat-domain fact: an empty or source-made-up kind is normalized
+// to group by kb.ChatFacts.EffectiveKind — the same single rule daily ingestion uses for chat-domain sources
+// (G2). The plan's synthetic Unlisted kind goes through the same normalization.
 func chatFacts(connector string, c planChat) kb.ChatFacts {
-	kind := c.Kind
-	if !isHistoryKind(kind) {
-		kind = connectorwire.HistoryKindGroup
-	}
 	source := c.FiledAs
 	if source == "" {
 		source = connector
 	}
-	return kb.ChatFacts{Source: source, ID: c.ID, Kind: kind, Bot: c.Bot, Muted: c.Muted, Collapsed: c.Collapsed, Done: c.Done}
+	return kb.ChatFacts{Source: source, ID: c.ID, Kind: c.Kind, ChatDomain: true, Bot: c.Bot,
+		Muted: c.Muted, Collapsed: c.Collapsed, Done: c.Done}
 }
 
-// Need is what the import reads of a chat now: the selection's read plan, its days bounded by the source's history
-// back_days. Not Read: the chat is not read at all.
+// Need is what the import reads of a chat now: the source's history read plan (the source's independent
+// History[connector].Messages rules when configured, else the daily selection), its days bounded by the source's
+// history back_days. Not Read: the chat is not read at all.
 func Need(sel *kb.Selection, ret kb.Retention, connector string, c planChat) kb.ReadPlan {
-	rp := sel.ReadChat(ret, chatFacts(connector, c))
+	rp := sel.HistoryReadChat(ret, connector, chatFacts(connector, c))
 	if !rp.Read {
 		return kb.ReadPlan{}
 	}
@@ -263,11 +254,11 @@ func currentReads(rec Plan, sel *kb.Selection, ret kb.Retention) historyconsent.
 		need := Need(sel, ret, rec.Source, c)
 		items = append(items, historyconsent.NewChatRead(
 			historyconsentadapt.ChatID(c.ID),
-			historyconsentadapt.ReadOf(need.Read, need.Whole, need.Personal, need.Mine, need.Mentions, need.Context, need.Days),
+			historyconsentadapt.ReadOf(need.Read, need.Whole, need.Personal, need.Mine, need.Mentions, need.Context, need.MentionContext, need.Days),
 		))
 	}
 	u := unlistedNeed(sel, ret, rec.Source)
-	unlisted := historyconsentadapt.ReadOf(u.Read, u.Whole, u.Personal, u.Mine, u.Mentions, u.Context, u.Days)
+	unlisted := historyconsentadapt.ReadOf(u.Read, u.Whole, u.Personal, u.Mine, u.Mentions, u.Context, u.MentionContext, u.Days)
 	return historyconsent.NewCurrentReads(items, unlisted)
 }
 

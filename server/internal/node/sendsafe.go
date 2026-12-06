@@ -45,6 +45,16 @@ func (n *Node) dialogKeys(ctx context.Context, id, rev, option string) (keys, pr
 		return nil, nil, err
 	}
 	d := screen.ParseDialog(text)
+	if !sameDialog(d, rev) && d != nil && d.CommandCut {
+		// A card made from the whole prompt (cardScreen, #23323): its revision covers the command from its first row,
+		// which the bottom rows do not show, so it is checked against the whole prompt, read again now. A card made
+		// from the bottom rows (an older hub's) matched them above, as before.
+		if whole, ok := n.wholePrompt(ctx, pane); ok {
+			if w := screen.ParseDialog(whole); sameDialog(w, rev) {
+				d = w
+			}
+		}
+	}
 	if !sameDialog(d, rev) {
 		return nil, nil, n.promptChanged(id, pane, rev, d)
 	}
@@ -299,6 +309,15 @@ func (n *Node) checkPaneReady(ctx context.Context, pane, kind string, opts sendO
 	// own message a draft.
 	for wait := time.Now().Add(2 * time.Second); code == screen.InputDraft && n.typing.ours(pane, in.Text) && time.Now().Before(wait); {
 		time.Sleep(100 * time.Millisecond)
+		if shown, err = read(); err != nil {
+			return err
+		}
+		code, in = screen.CheckClaude(shown)
+	}
+	// The words of a message Claude took back, still in its box: emptied first, or they would be glued to this one
+	// (withdrawn.go). A draft edited at the computer is not those words, and is refused below as before.
+	if code == screen.InputDraft && colored && !partial && n.clearWithdrawnDraft(ctx, pane, shown) {
+		time.Sleep(150 * time.Millisecond)
 		if shown, err = read(); err != nil {
 			return err
 		}
