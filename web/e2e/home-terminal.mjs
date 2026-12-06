@@ -7,14 +7,17 @@
 //   node web/e2e/home-terminal.mjs http://127.0.0.1:<web port> --hub http://127.0.0.1:<hub port> --shots <dir>
 //
 // With MOCK_HOME_TERMINAL=1, at 1280 × 800 and 390 × 844 (touch), light and dark, default and large text: the sidebar's
-// Terminal row (the phone: the Agents page's Terminal button) opens a shell on the only computer that can keep one, with
-// the prompt in the home folder; what is typed reaches it; "+" opens a second tab and the strip lists both; a tab of the
-// strip opens it; /shell after a reload opens the last one again without asking the hub for a shell; the computer
-// switcher lists the others with why they cannot be picked; a computer that cannot open terminals and an offline one
-// say so instead of moving to another; nothing scrolls sideways. On the desktop also ⌥⌘` / Ctrl+Alt+` and ⌘K (the
-// Terminal place, and "Open terminal on <computer>" once something is typed), and the sidebar's opt-in shell listing
-// with its My terminals group. --mode old (MOCK_HOME_TERMINAL=old: a hub from before it): no Terminal row, and /shell
-// says to update the hub. --mode node_old (older nodes): /shell says to update Persona on the computer, with its page.
+// Terminal row (the phone: Terminal in Agents +, its header left as it was) opens a shell on the only computer that can
+// keep one, with the prompt in the home folder; what is typed reaches it; "+" opens a second tab and the strip lists
+// both; a tab of the strip opens it; /shell after a reload opens the last one again without asking the hub for a shell;
+// the computer switcher lists the others with why they cannot be picked; a computer that cannot open terminals and an
+// offline one say so instead of moving to another; nothing scrolls sideways. On the desktop also ⌥⌘` / Ctrl+Alt+` and
+// ⌘K (the Terminal place, and "Open terminal on <computer>" once something is typed, for no computer that cannot keep
+// terminals), and the sidebar's opt-in shell listing with its My terminals group. A phone on its side (844 × 390) has
+// the computer, the tabs and "+" in the header. A "+" that fails is said over the shell it was asked from, goes with
+// another tab, and its Retry asks for a new tab again; one that fails where a closed terminal was is said there too.
+// --mode old (MOCK_HOME_TERMINAL=old: a hub from before it): no Terminal row, and /shell says to update the hub.
+// --mode node_old (older nodes): /shell says to update Persona on the computer, with its page.
 // Prints one line per run and a verdict; exits 1 on a failure. A 300-second watchdog bounds the run.
 import assert from "node:assert/strict";
 import { mkdirSync, writeFileSync } from "node:fs";
@@ -42,6 +45,12 @@ const STUDIO = "Mac Studio"; // online, no terminal host
 const NAS = "NAS"; // offline
 const FIRST = "/shell/server/pane%3Aw9%3Ap1";
 const SECOND = "/shell/server/pane%3Aw9%3Ap2";
+const THIRD = "/shell/server/pane%3Aw9%3Ap3";
+const PANES = "**/api/v1/machines/server/panes";
+/** The hub fails every request for a shell (page.route): a "+" or Retry that does not reach the mock. */
+const failing = (route) => route.request().method() === "POST"
+  ? route.fulfill({ status: 500, contentType: "application/json", body: JSON.stringify({ error: "the computer did not answer" }) })
+  : route.fallback();
 
 const mock = async (path) => {
   const res = await fetch(`${hub}${path}`, { signal: AbortSignal.timeout(5000) });
@@ -54,8 +63,12 @@ const sideways = (page) => page.evaluate(() => document.documentElement.scrollWi
 const settled = (page) => page.evaluate(() => Promise.all(document.getAnimations()
   .filter((a) => Number.isFinite(a.effect?.getComputedTiming().endTime ?? Infinity))
   .map((a) => a.finished.catch(() => {}))));
+/** The app's own face (Inter) is in: a context's first page draws its words in a fallback face until the app adds it. */
+const fontsIn = (page) => page.waitForFunction(() => document.fonts.status === "loaded"
+  && [...document.fonts].some((f) => f.family.replace(/["']/g, "") === "Inter" && f.status === "loaded"), undefined, { timeout: 15000 });
 
 async function shot(page, name) {
+  await fontsIn(page);
   await settled(page);
   await page.screenshot({ path: join(shots, `${name}.png`) });
 }
@@ -66,9 +79,9 @@ async function prompt(page) {
     undefined, { timeout: 15000 });
 }
 
-async function context(browser, { width, theme, large, extra = {} }) {
-  const phone = width === 390;
-  const ctx = await browser.newContext({ viewport: { width, height: phone ? 844 : 800 }, isMobile: phone, hasTouch: phone,
+async function context(browser, { width, height, theme, large, extra = {} }) {
+  const phone = width === 390 || height === 390;
+  const ctx = await browser.newContext({ viewport: { width, height: height ?? (phone ? 844 : 800) }, isMobile: phone, hasTouch: phone,
     colorScheme: theme, reducedMotion: "reduce", serviceWorkers: "block" });
   await ctx.addInitScript(({ theme, large, extra }) => {
     if (sessionStorage.getItem("home-terminal-seeded")) return; // a reload keeps what the page wrote
@@ -126,7 +139,7 @@ try {
       const errors = [];
       page.on("pageerror", (e) => errors.push(e.message));
 
-      // ── open it: the sidebar's row on a desktop, the Agents page's button on a phone ──
+      // ── open it: the sidebar's row on a desktop, Terminal in Agents + on a phone ──
       if (desktop) {
         await page.goto(`${base}/`);
         const row = page.locator('a[href="/shell"]').first();
@@ -134,7 +147,18 @@ try {
         await row.click();
       } else {
         await page.goto(`${base}/agents`);
-        await page.getByRole("button", { name: "Terminal", exact: true }).click();
+        const add = page.locator("header").getByRole("button", { name: "New agent" });
+        await add.waitFor();
+        await fontsIn(page);
+        await settled(page);
+        // the header's switch keeps its words whole at the default text size (large text truncates it without this page too)
+        if (!large) {
+          const clipped = await page.locator("header [data-switch-label]").evaluateAll((els) => els.filter((e) => e.scrollWidth > e.clientWidth).map((e) => e.textContent));
+          assert.deepEqual(clipped, [], "the Assistant | Agents switch reads in full");
+        }
+        await shot(page, `${tag}-agents-header`);
+        await add.click();
+        await page.getByRole("menuitem", { name: "Terminal", exact: true }).click();
       }
       await page.waitForURL(`**${FIRST}`, { timeout: 15000 });
       await prompt(page);
@@ -216,6 +240,8 @@ try {
         await page.keyboard.type("terminal");
         await page.getByRole("option", { name: /^Terminal\b/ }).first().waitFor();
         await page.getByRole("option", { name: new RegExp(`Open terminal on ${SERVER}`) }).first().waitFor();
+        // a computer whose terminals it read and that cannot keep them is not offered (the switcher says why)
+        assert.equal(await page.getByRole("option", { name: new RegExp(`Open terminal on ${STUDIO}`) }).count(), 0, `no row for ${STUDIO}`);
         await shot(page, `${tag}-palette`);
         await page.getByRole("option", { name: new RegExp(`Open terminal on ${SERVER}`) }).first().click();
         await page.waitForURL(`**${FIRST}`);
@@ -229,6 +255,83 @@ try {
       assert.deepEqual(errors, []);
       results.push({ tag, requests: await homeRequests() });
       console.log(`PASS ${tag}`);
+      await ctx.close();
+    }
+
+    // ── a phone on its side: no bottom bar, the computer, the tabs and "+" in the header, and they work ──
+    {
+      await mock("/mock/reset");
+      const ctx = await context(browser, { width: 844, height: 390, theme: "light", large: false });
+      const page = await ctx.newPage();
+      await page.goto(`${base}/shell`);
+      await page.waitForURL(`**${FIRST}`, { timeout: 15000 });
+      await prompt(page);
+      const header = page.locator("[data-shell-header]");
+      assert.equal(await page.locator("[data-shell-bar]").count(), 0, "no bottom bar on a phone on its side");
+      await header.locator("button[aria-haspopup=menu]").waitFor();
+      await header.getByRole("navigation", { name: "My terminals" }).waitFor();
+      await header.getByRole("button", { name: "New terminal" }).click();
+      await page.waitForURL(`**${SECOND}`);
+      await prompt(page);
+      assert.equal(await header.getByRole("navigation", { name: "My terminals" }).getByRole("link").count(), 2);
+      await header.locator("button[aria-haspopup=menu]").click();
+      await page.getByRole("menuitemradio", { name: new RegExp(SERVER) }).waitFor();
+      await shot(page, "844x390-landscape-switcher");
+      await page.keyboard.press("Escape");
+      await page.waitForFunction(() => !history.state?.personaOverlay);
+      await shot(page, "844x390-landscape");
+      assert.ok(await sideways(page) <= 0, "nothing scrolls sideways");
+      results.push({ tag: "landscape-844x390" });
+      console.log("PASS landscape-844x390");
+      await ctx.close();
+    }
+
+    // ── a "+" that fails: said over its shell, gone with another tab, Retry asks for a new tab; and where a closed one was ──
+    {
+      await mock("/mock/reset");
+      const ctx = await context(browser, { width: 1280, theme: "light", large: false });
+      const page = await ctx.newPage();
+      await page.goto(`${base}/shell`);
+      await page.waitForURL(`**${FIRST}`, { timeout: 15000 });
+      await prompt(page);
+      const strip = page.getByRole("navigation", { name: "My terminals" });
+      const plus = page.locator("[data-shell-header]").getByRole("button", { name: "New terminal" });
+      await plus.click();
+      await page.waitForURL(`**${SECOND}`);
+      await prompt(page);
+      const notice = page.locator("[data-shell-page] > [role=alert]");
+      await page.route(PANES, failing);
+      await plus.click();
+      await notice.getByText(/Couldn't open a shell/).waitFor();
+      await shot(page, "1280-plus-failed");
+      await strip.getByRole("link").first().click();
+      await page.waitForURL(`**${FIRST}`);
+      await notice.waitFor({ state: "detached" });
+      await plus.click();
+      await notice.waitFor();
+      await page.unroute(PANES, failing);
+      await notice.getByRole("button", { name: "Retry" }).click();
+      await page.waitForURL(`**${THIRD}`);
+      await prompt(page);
+      assert.deepEqual((await homeRequests()).map((r) => r.reuse), [true, false, false], "Retry asked for a new tab again");
+      assert.equal(await strip.getByRole("link").count(), 3);
+      assert.equal(await notice.count(), 0);
+
+      // where a closed terminal was: the failure is said there, and its Retry opens a new one
+      await mock("/mock/reset");
+      await page.goto(`${base}/shell/server/pane%3Aw9%3Ap7`);
+      await page.getByText("This terminal was closed").waitFor({ timeout: 15000 });
+      await page.route(PANES, failing);
+      await page.locator("[data-shell-page] > div").getByRole("button", { name: "New terminal" }).click();
+      await page.getByText(`Couldn't open a shell on ${SERVER}`).waitFor();
+      await shot(page, "1280-closed-failed");
+      await page.unroute(PANES, failing);
+      await page.getByRole("button", { name: "Retry" }).click();
+      await page.waitForURL(`**${FIRST}`, { timeout: 15000 });
+      await prompt(page);
+      assert.deepEqual((await homeRequests()).map((r) => r.reuse), [false], "a new one, asked once it reached the hub");
+      results.push({ tag: "plus-failed" });
+      console.log("PASS plus-failed");
       await ctx.close();
     }
 
