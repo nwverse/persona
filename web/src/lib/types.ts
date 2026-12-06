@@ -976,6 +976,8 @@ export interface BranchPayload {
   replaced_item_id?: string;
   superseded_by_item_id?: string;
   version_index: number;
+  total?: number;
+  return_version_index?: number;
   kind: BranchKind;
   source?: BranchSource;
   read_only: boolean;
@@ -1207,8 +1209,11 @@ export interface Interaction {
   summary?: string;
   /** A finished independent session review's finding count, full report, and hidden reviewer (#1808). */
   review_count?: number;
+  blocking_count?: number;
   review_report?: string;
   reviewer_session_id?: string;
+  reviewer_launcher?: string;
+  reviewer_model?: string;
   screen?: string;
   secret?: boolean;
   dialog?: ScreenDialog;

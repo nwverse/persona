@@ -135,12 +135,12 @@ export struct PhoneAppearanceSettings {
     return Colors.iconAccent;
   }
   private startPageDetail(key: string): string {
-    if (!key || key === 'home' || key === 'persona') return tr('main_chat');
+    if (!key || key === 'persona') return tr('main_chat');
+    if (key === 'home' || key === 'overview') return tr('overview');
     if (key === 'todos' || key === 'todo') return tr('todos');
     if (key === 'health') return tr('phone_drawer_health');
     if (key === 'schedules') return tr('phone_drawer_schedules');
-    if (key === 'devices' || key === 'machines') return tr('phone_machines');
-    if (key === 'token_usage') return tr('token_usage_title');
+    if (key === 'resources' || key === 'devices' || key === 'machines' || key === 'token_usage') return tr('resources');
     if (key === 'recordings') return tr('knowledge_kind_meetings');
     return tr(key);
   }
