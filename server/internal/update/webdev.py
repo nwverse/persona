@@ -1523,9 +1523,20 @@ def archive_history(scope, excluded, target, progress):
                 root = name.split("/")[0]
                 prefix = root_paths[root]
                 if info.linkname.startswith("/"):
-                    if not info.linkname.startswith(prefix):
+                    # The root prefix comes from the resolved runtime (inventory() resolves
+                    # the request runtime), while an absolute link's text may still spell an
+                    # unresolved prefix whose parent path is a symlink (macOS /var -> /private/var,
+                    # or a TMPDIR reached through a link). Resolve the target before the
+                    # containment check: a link that stays inside the root after normalization
+                    # is accepted, while a real escape - including one reached through an
+                    # in-root alias - still raises.
+                    root_path = Path(prefix.rstrip("/"))
+                    target_path = Path(info.linkname).resolve(strict=False)
+                    try:
+                        target_relative = target_path.relative_to(root_path)
+                    except ValueError:
                         raise BackupValidationError("archive_link", f"{name!r}: absolute symlink target is outside its history root")
-                    relative = archive_path(info.linkname[len(prefix):], name)
+                    relative = archive_path(target_relative.as_posix(), name)
                     info.linkname = posixpath.relpath(f"{root}/{relative}", posixpath.dirname(name))
                 if scope.web_target is not None and path == scope.runtime / "web":
                     # The active bundle can be reached through a release alias
