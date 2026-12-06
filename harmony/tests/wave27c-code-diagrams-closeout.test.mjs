@@ -75,8 +75,11 @@ const {
   RENDER_CSP,
   RENDER_HTML_URL,
   MarkdownRenderMemoryCache,
+  extractMathAlphaFromWhiteMatte,
   extractMermaidSummary,
+  extractRgbaFromWhiteBlackMatte,
   formatMathFallback,
+  hasMatteForegroundPixels,
   isAllowedMarkdownRenderUrl,
   renderCacheKey,
   sha256Hex
@@ -178,7 +181,7 @@ test('2. MathMarkdown rewrite, Markdown.ts inline math parsing, and MarkdownRend
   assert.ok(markdownInlineText(para.inlines).includes('E = mc^2'));
   assert.equal(markdownCodeSelection(para.inlines, 0, markdownInlineText(para.inlines).length, true), undefined);
 
-  assert.equal(RENDER_CACHE_VERSION, '9');
+  assert.equal(RENDER_CACHE_VERSION, '11');
   assert.equal(RENDER_HTML_URL, 'resource://rawfile/render/render.html');
   assert.ok(RENDER_CSP.includes("default-src 'none'"));
   assert.ok(RENDER_CSP.includes("font-src data:"));
@@ -238,6 +241,36 @@ test('2. MathMarkdown rewrite, Markdown.ts inline math parsing, and MarkdownRend
   assert.ok(diagramSrc.includes('PinchGesture'));
   assert.ok(diagramSrc.includes('PanGesture'));
   assert.ok(readEts('pages/Index.ets').includes('MarkdownRenderHost()'));
+
+  // White-matte math alpha extraction (including BGRA & padded rowStride)
+  const whiteMathBgra = new Uint8Array([
+    255, 255, 255, 255, 0, 0, 0, 255, 99, 99, 99, 255,
+    128, 128, 128, 255, 255, 255, 255, 255, 88, 88, 88, 255
+  ]);
+  const mathOut = extractMathAlphaFromWhiteMatte(whiteMathBgra, 2, 2, 12, true);
+  assert.deepEqual(Array.from(mathOut), [
+    0, 0, 0, 0,
+    0, 0, 0, 255,
+    0, 0, 0, 127,
+    0, 0, 0, 0
+  ]);
+
+  // White/black difference matting for Mermaid (RGBA, padded stride, transparent bg, opaque red, 50% blue)
+  const wbWhite = new Uint8Array([
+    255, 255, 255, 255, 255, 0, 0, 255, 127, 127, 255, 255, 0, 0, 0, 0
+  ]);
+  const wbBlack = new Uint8Array([
+    0, 0, 0, 255, 255, 0, 0, 255, 0, 0, 128, 255, 0, 0, 0, 0
+  ]);
+  const mermaidOut = extractRgbaFromWhiteBlackMatte(wbWhite, wbBlack, 3, 1, 16, false);
+  assert.deepEqual(Array.from(mermaidOut), [
+    0, 0, 0, 0,
+    255, 0, 0, 255,
+    0, 0, 128, 128
+  ]);
+
+  assert.equal(hasMatteForegroundPixels(new Uint8Array([255, 255, 255, 255, 0, 0, 0, 255]), 1, 1, 8, false), false);
+  assert.equal(hasMatteForegroundPixels(new Uint8Array([255, 255, 255, 255, 0, 0, 0, 255, 240, 255, 255, 255, 255, 255, 255, 255]), 1, 2, 8, true), true);
 });
 
 test('3. Closeout parsing, Hub verification contradictions, report stripping, and closeout.markdown.v1 transport header', () => {

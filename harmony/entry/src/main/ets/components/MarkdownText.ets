@@ -8,6 +8,7 @@ import {
   SelectionContainerInstance,
   Theme
 } from '@kit.ArkUI';
+import { drawing } from '@kit.ArkGraphics2D';
 import { image } from '@kit.ImageKit';
 import { pasteboard } from '@kit.BasicServicesKit';
 import { tr } from '../design/Strings';
@@ -710,14 +711,12 @@ export struct MarkdownText {
     };
   }
 
-  private mathTintFilter(): ColorFilter {
+  private mathTintFilter(): DrawingColorFilter {
     const color = ColorMetrics.resourceColor(this.effectiveInk());
-    return new ColorFilter([
-      0, 0, 0, 0, color.red / 255,
-      0, 0, 0, 0, color.green / 255,
-      0, 0, 0, 0, color.blue / 255,
-      0, 0, 0, 1, 0
-    ]);
+    return drawing.ColorFilter.createBlendModeColorFilter(
+      { alpha: 255, red: color.red, green: color.green, blue: color.blue },
+      drawing.BlendMode.SRC_IN
+    );
   }
   private async loadOriginal(): Promise<void> {
     if (!this.clipped || this.original || this.pending) return;
@@ -1461,6 +1460,7 @@ export struct MarkdownText {
         ImageSpan(this.inlineMathSlot(node.text, this.inlineMathTargetVp(size))!.pixelMap)
           .width(String(this.inlineMathSlot(node.text, this.inlineMathTargetVp(size))!.widthVp) + 'vp')
           .height(String(this.inlineMathSlot(node.text, this.inlineMathTargetVp(size))!.heightVp) + 'vp')
+          .objectFit(ImageFit.Contain)
           .verticalAlign(ImageSpanAlignment.CENTER)
           .colorFilter(this.mathTintFilter())
           .margin({ left: 2, right: 2 })
@@ -1674,6 +1674,7 @@ export struct MarkdownText {
         ImageSpan(this.inlineMathSlot(node.text, this.inlineMathPoints())!.pixelMap)
           .width(String(this.inlineMathSlot(node.text, this.inlineMathPoints())!.widthVp) + 'vp')
           .height(String(this.inlineMathSlot(node.text, this.inlineMathPoints())!.heightVp) + 'vp')
+          .objectFit(ImageFit.Contain)
           .verticalAlign(ImageSpanAlignment.CENTER)
           .colorFilter(this.mathTintFilter())
           .margin({ left: 2, right: 2 })
