@@ -6,11 +6,14 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/navprefs"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 )
 
@@ -179,17 +182,9 @@ func TestNavigationSidebarPages(t *testing.T) {
 		t.Fatalf("a change of the start page kept the pages: %v", got)
 	}
 	hub.take()
-	long := `"` + strings.Repeat("长", 41) + `"`
+	// the shapes themselves are navprefs' (`TestPagesCheck`); here, that the route refuses one and tells no one
 	for _, bad := range []string{
-		`{"pages":{"order":[""],"shown":[],"hidden":[]}}`,
 		`{"pages":{"order":["Not A Key"],"shown":[],"hidden":[]}}`,
-		`{"pages":{"order":[],"shown":[],"hidden":[],"groups":[{"id":"work"},{"id":"work"}]}}`,
-		`{"pages":{"order":[],"shown":[],"hidden":[],"groups":[{"id":"u:x1"}]}}`,
-		`{"pages":{"order":[],"shown":[],"hidden":[],"groups":[{"id":"Work Bench","title":"x"}]}}`,
-		`{"pages":{"order":[],"shown":[],"hidden":[],"groups":[{"id":"u:x1","title":` + long + `}]}}`,
-		`{"pages":{"order":[],"shown":[],"hidden":[],"removed":["u:x1"]}}`,
-		`{"pages":{"order":[],"shown":[],"hidden":[],"assign":{"inbox":"Not An Id"}}}`,
-		`{"pages":{"order":[` + strings.Repeat(`"home",`, sidebarPagesMost) + `"home"],"shown":[],"hidden":[]}}`,
 		`{"pages":1}`,
 	} {
 		if code, _ := navigationCall(t, s, "PUT", bad, roleFull); code != http.StatusBadRequest {
@@ -198,6 +193,43 @@ func TestNavigationSidebarPages(t *testing.T) {
 	}
 	if sent := hub.take(); len(sent) != 0 {
 		t.Fatalf("refused arrangements told the apps %v", sent)
+	}
+}
+
+// The pages pinned to a phone's tab bar (#24479) through the route: left out until stored, kept beside the other fields
+// (an app that writes its pages cannot clear them), only the tabs told to the apps, `full` only (shape: `TestCheckTabs`).
+func TestNavigationTabs(t *testing.T) {
+	s, hub := navigationService(t, newSettingsBoardStore())
+	navigationCall(t, s, "PUT", `{"start":"inbox","pages":{"order":["kb"],"shown":[],"hidden":["kb"]}}`, roleFull)
+	if _, got := navigationCall(t, s, "GET", "", roleFull); got["tabs"] != nil || len(hub.take()) != 1 {
+		t.Fatalf("never pinned: %v, want no tabs", got)
+	}
+	if code, got := navigationCall(t, s, "PUT", `{"tabs":["inbox","p:example-today/today"]}`, roleFull); code != http.StatusOK ||
+		fmt.Sprint(got["tabs"]) != "[inbox p:example-today/today]" || got["start"] != "inbox" || got["pages"] == nil {
+		t.Fatalf("PUT tabs: %d %v", code, got)
+	}
+	sent := hub.take()
+	if len(sent) != 1 || fmt.Sprint(sent[0]["tabs"]) != "[inbox p:example-today/today]" || sent[0]["pages"] != nil || sent[0]["start"] != nil {
+		t.Fatalf("a change of the tabs told %v", sent)
+	}
+	navigationCall(t, s, "PUT", `{"pages":{"order":["inbox"],"shown":[],"hidden":[]}}`, roleFull)
+	if sent := hub.take(); len(sent) != 1 || sent[0]["tabs"] != nil {
+		t.Fatalf("a change of the pages told the tabs: %v", sent)
+	}
+	if code, _ := navigationCall(t, s, "PUT", `{"tabs":["inbox","inbox"]}`, roleFull); code != http.StatusBadRequest {
+		t.Fatalf("a refused shape: %d, want 400", code)
+	}
+	if code, _ := navigationCall(t, s, "PUT", `{"tabs":["inbox"]}`, roleAnswer); code != http.StatusForbidden {
+		t.Fatalf("an answer-only device pinned a page: %d, want 403", code)
+	}
+	if _, got := navigationCall(t, s, "GET", "", roleAnswer); fmt.Sprint(got["tabs"]) != "[inbox p:example-today/today]" {
+		t.Fatalf("the pages and the refusals changed the tabs: %v", got)
+	}
+	// the manager says it keeps them, so the hub lists navigation_tabs in hello.features and a phone without it keeps
+	// its pins on the device
+	params := NewBusHub(BusOptions{Hub: "http://127.0.0.1:18660", Token: "test-token"}).client.HelloParams().(map[string]any)
+	if !slices.Contains(params["capabilities"].([]string), assistantwire.CapabilityNavigationTabs) {
+		t.Fatal("manager.hello does not advertise navigation_tabs")
 	}
 }
 
@@ -257,7 +289,7 @@ func TestNavigationOverview(t *testing.T) {
 	navigationCall(t, s, "PUT", `{"overview":`+overview+`}`, roleFull)
 	hub.take()
 	var many []string
-	for i := 0; i <= overviewCardsMost; i++ {
+	for i := 0; i <= navprefs.OverviewMost; i++ {
 		many = append(many, fmt.Sprintf(`{"extension":"example-%d","id":"card"}`, i))
 	}
 	for _, bad := range []string{
@@ -266,13 +298,7 @@ func TestNavigationOverview(t *testing.T) {
 		`{"overview":[1]}`,
 		`{"overview":"example-quota/left"}`,
 		`{"overview":[{"extension":"","id":"left"}]}`,
-		`{"overview":[{"extension":"example-quota"}]}`,
 		`{"overview":[{"extension":"Example","id":"left"}]}`,
-		`{"overview":[{"extension":"example/quota","id":"left"}]}`,
-		`{"overview":[{"extension":"example-quota","id":"` + strings.Repeat("x", 33) + `"}]}`,
-		`{"overview":[{"extension":"example-quota","id":"left","span":"wide"}]}`,
-		`{"overview":[{"extension":"example-quota","id":"left","hidden":"yes"}]}`,
-		`{"overview":[{"extension":"example-quota","id":"left"},{"extension":"example-quota","id":"left","span":"full"}]}`,
 		`{"overview":[` + strings.Join(many, ",") + `]}`,
 	} {
 		if code, _ := navigationCall(t, s, "PUT", bad, roleFull); code != http.StatusBadRequest {
@@ -289,8 +315,8 @@ func TestNavigationOverview(t *testing.T) {
 		t.Fatalf("refused changes told the apps %v", sent)
 	}
 	// the most cards there may be is taken
-	if code, _ := navigationCall(t, s, "PUT", `{"overview":[`+strings.Join(many[:overviewCardsMost], ",")+`]}`, roleFull); code != http.StatusOK {
-		t.Fatalf("PUT %d cards: %d, want 200", overviewCardsMost, code)
+	if code, _ := navigationCall(t, s, "PUT", `{"overview":[`+strings.Join(many[:navprefs.OverviewMost], ",")+`]}`, roleFull); code != http.StatusOK {
+		t.Fatalf("PUT %d cards: %d, want 200", navprefs.OverviewMost, code)
 	}
 }
 
@@ -388,42 +414,13 @@ func TestNavigationOverviewSections(t *testing.T) {
 	// cards and sections count together toward the most there may be; a list of only cards that would go past it
 	// with the stored sections is taken as it is
 	var many []string
-	for i := 0; i < overviewCardsMost; i++ {
+	for i := 0; i < navprefs.OverviewMost; i++ {
 		many = append(many, fmt.Sprintf(`{"extension":"example-%d","id":"card"}`, i))
 	}
 	if code, _ := navigationCall(t, s, "PUT", `{"overview":[{"section":"in_progress"},`+strings.Join(many, ",")+`]}`, roleFull); code != http.StatusBadRequest {
-		t.Fatalf("PUT %d cards and a section: %d, want 400", overviewCardsMost, code)
+		t.Fatalf("PUT %d cards and a section: %d, want 400", navprefs.OverviewMost, code)
 	}
-	if code, got := navigationCall(t, s, "PUT", `{"overview":[`+strings.Join(many, ",")+`]}`, roleFull); code != http.StatusOK || len(got["overview"].([]any)) != overviewCardsMost {
-		t.Fatalf("PUT %d cards over stored sections: %d", overviewCardsMost, code)
-	}
-}
-
-// keepSections on its own: where the cards of a list that names no section go among the stored sections.
-func TestKeepSections(t *testing.T) {
-	card := func(id string) overviewPlace { return overviewPlace{Extension: "example", ID: id} }
-	section := func(id string) overviewPlace { return overviewPlace{Section: id} }
-	show := func(l []overviewPlace) string {
-		var out []string
-		for _, c := range l {
-			out = append(out, c.Section+c.ID)
-		}
-		return strings.Join(out, " ")
-	}
-	for _, c := range []struct {
-		stored, list []overviewPlace
-		want         string
-	}{
-		{nil, []overviewPlace{card("a")}, "a"},
-		{[]overviewPlace{card("a"), card("b")}, []overviewPlace{card("b"), card("a")}, "b a"},
-		{[]overviewPlace{section("s"), card("a"), section("t"), card("b")}, []overviewPlace{card("b"), card("a"), card("c")}, "s b t a c"},
-		{[]overviewPlace{section("s"), section("t")}, []overviewPlace{card("a")}, "s t a"},
-		{[]overviewPlace{card("a"), section("s"), card("b")}, []overviewPlace{card("c")}, "c s"},
-		{[]overviewPlace{section("s")}, nil, ""},
-		{[]overviewPlace{section("s"), card("a")}, []overviewPlace{section("t"), card("a")}, "t a"},
-	} {
-		if got := show(keepSections(c.stored, c.list)); got != c.want {
-			t.Errorf("keepSections(%s, %s) = %q, want %q", show(c.stored), show(c.list), got, c.want)
-		}
+	if code, got := navigationCall(t, s, "PUT", `{"overview":[`+strings.Join(many, ",")+`]}`, roleFull); code != http.StatusOK || len(got["overview"].([]any)) != navprefs.OverviewMost {
+		t.Fatalf("PUT %d cards over stored sections: %d", navprefs.OverviewMost, code)
 	}
 }
