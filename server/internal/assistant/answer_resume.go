@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -113,8 +114,9 @@ func ownerAnswerSendableAgents(ctx context.Context, live []proto.Session, last p
 // ownerAnswerResumeCandidate resolves the latest non-dismissed task link even after the active link was released or
 // omitted from the machine's list. It never chooses a subagent. The node's own resume guards remain authoritative.
 func (s *Service) ownerAnswerResumeCandidate(ctx context.Context, t Todo) (proto.Session, bool) {
-	for i := len(t.Agents) - 1; i >= 0; i-- {
-		a := t.Agents[i]
+	links := slices.Clone(t.Agents)
+	slices.SortFunc(links, func(a, b TodoAgent) int { return b.LinkedAt.Compare(a.LinkedAt) })
+	for _, a := range links {
 		if a.DismissedAt != nil {
 			continue
 		}
