@@ -9,8 +9,11 @@ import type {
   PushInterceptDestination,
   PushInterceptRecord
 } from './PushIntercepts';
+import type { InteractionAnsweredVia } from './SupervisionFleet';
 import { resolvePushInterceptDestination } from './PushIntercepts';
-import { extractRecordingIdFromRelatedKey } from './SupervisionFleet';
+import { extractRecordingIdFromRelatedKey, parseAnsweredVia } from './SupervisionFleet';
+import { extractPermissionCommand, resolvePermissionCardTitle } from './PermissionTitle';
+import { parseTimeMs } from './TimeRule';
 
 export type HeldPushRecord = PushInterceptRecord;
 
@@ -568,4 +571,786 @@ export function formatNotificationRelativeTime(timestampMs: number, nowMs: numbe
     ':' +
     String(d.getMinutes()).padStart(2, '0')
   );
+}
+
+// =============================================================================
+// Wave 37D Unified Inbox History Model (Notifications + Cards + Decisions + Runs)
+// =============================================================================
+
+export type UnifiedHistoryRecordKind = 'notify_user' | 'needs_user' | 'interaction' | 'routine_push';
+
+export type HistoryOutcomeKind =
+  | 'allowed'
+  | 'declined'
+  | 'resolved'
+  | 'expired'
+  | 'cancelled'
+  | 'dismissed'
+  | 'accepted'
+  | 'done'
+  | 'rework'
+  | 'ongoing';
+
+export interface HistoryAnswerPair {
+  readonly label: string;
+  readonly answer?: string;
+}
+
+export type HistoryPrimaryLink =
+  | { readonly kind: 'session'; readonly machineId: string; readonly sessionId: string; readonly label?: string }
+  | { readonly kind: 'todo'; readonly todoId: string; readonly label?: string }
+  | { readonly kind: 'task_run'; readonly taskId: string; readonly runId?: string; readonly label?: string }
+  | { readonly kind: 'url'; readonly url: string; readonly label?: string };
+
+export interface InteractionQuestionWire {
+  readonly id?: string;
+  readonly header?: string;
+  readonly question?: string;
+  readonly is_other?: boolean;
+}
+
+export interface InteractionHistoryRecord {
+  readonly id: string;
+  readonly machine_id: string;
+  readonly session_id: string;
+  readonly session_title?: string;
+  readonly todo_id?: string;
+  readonly kind: string;
+  readonly title?: string;
+  readonly summary?: string;
+  readonly tool_name?: string;
+  readonly tool_input?: Record<string, Object> | string;
+  readonly questions: readonly InteractionQuestionWire[];
+  readonly elicitation?: Record<string, Object>;
+  readonly created_at: string;
+  readonly status: string;
+  readonly resolution?: Record<string, Object>;
+  readonly resolved_at?: string;
+  readonly ended_by?: string;
+  readonly answered_via?: InteractionAnsweredVia;
+}
+
+export interface UnifiedHistoryItem {
+  readonly id: string;
+  readonly kind: UnifiedHistoryRecordKind;
+  readonly title: string;
+  readonly untitledFallbackKey: string;
+  readonly summary: string;
+  readonly at: string;
+  readonly timestampMs: number;
+  readonly held: boolean;
+  readonly heldReason: string;
+  readonly heldReasonKey: string;
+  readonly runStatus: string;
+  readonly deliveryBadge?: NotificationDeliveryBadge;
+  readonly fallbackBadge?: NotificationFallbackBadge;
+  readonly stateKind?: 'answered' | 'answered_by_assistant';
+  readonly outcomeKind?: HistoryOutcomeKind;
+  readonly outcomeInline?: string;
+  readonly answeredVia?: InteractionAnsweredVia;
+  readonly sourceLabel: string;
+  readonly sourceIsMainChat: boolean;
+  readonly machineId?: string;
+  readonly sessionId?: string;
+  readonly todoId?: string;
+  readonly taskId?: string;
+  readonly runId?: string;
+  readonly interactionKind?: string;
+  readonly answers?: readonly HistoryAnswerPair[];
+  readonly raw?: string;
+  readonly extraLines: readonly string[];
+  readonly recordingId?: string;
+  readonly link?: HistoryPrimaryLink;
+  readonly secondaryLink?: HistoryPrimaryLink;
+  readonly notificationId?: string;
+}
+
+export interface BuildUnifiedHistoryInput {
+  readonly entries: readonly AssistantNotificationEntry[];
+  readonly interactions?: readonly InteractionHistoryRecord[];
+  readonly todos?: readonly Record<string, Object>[];
+  readonly pendingIds?: ReadonlySet<string>;
+  readonly defaultMachineId?: string;
+  readonly mainSessionId?: string;
+  readonly mainMachineId?: string;
+  readonly sessionTitleById?: ReadonlyMap<string, string>;
+  readonly locale?: string;
+  readonly translate?: (key: string) => string;
+}
+
+export function interactionsHistoryPath(limit: number = 100): string {
+  const safeLimit = Number.isInteger(limit) && limit > 0 ? Math.min(limit, 200) : 100;
+  return '/api/v1/interactions/history?limit=' + String(safeLimit);
+}
+
+export function assistantRunsPath(limit: number = 60): string {
+  const safeLimit = Number.isInteger(limit) && limit > 0 ? Math.min(limit, 200) : 60;
+  return '/api/v1/assistant/runs?limit=' + String(safeLimit);
+}
+
+export function runsToFallbackNotifications(raw: Record<string, Object>): NotificationRecord[] {
+  const rows = Array.isArray(raw['runs']) ? (raw['runs'] as Object[]) : [];
+  const out: NotificationRecord[] = [];
+  for (let i = 0; i < rows.length; i += 1) {
+    const item = rows[i];
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const rec = item as Record<string, Object>;
+    const id = trimmed(str(rec, 'id')) || trimmed(str(rec, 'run_id'));
+    if (!id) continue;
+    const at = trimmed(str(rec, 'at')) || trimmed(str(rec, 'ended_at')) || trimmed(str(rec, 'started_at'));
+    if (!at) continue;
+    const runStatus = trimmed(str(rec, 'status')) || trimmed(str(rec, 'run_status')) || 'ok';
+    const taskTitle = trimmed(str(rec, 'task_title')) || trimmed(str(rec, 'title'));
+    const body = trimmed(str(rec, 'summary')) || trimmed(str(rec, 'body')) || trimmed(str(rec, 'error'));
+    out.push({
+      id: `run:${id}`,
+      kind: 'routine_push',
+      source: 'schedule',
+      title: taskTitle,
+      body: body || undefined,
+      at,
+      machine_id: str(rec, 'machine_id'),
+      session_id: str(rec, 'session_id'),
+      todo_id: str(rec, 'todo_id'),
+      task_id: str(rec, 'task_id'),
+      task_title: taskTitle || undefined,
+      run_id: id,
+      run_status: runStatus,
+      ack: { state: 'handled', at }
+    });
+  }
+  return out;
+}
+
+function asObjRecord(raw: Object | undefined | null): Record<string, Object> | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  return raw as Record<string, Object>;
+}
+
+function parseQuestionList(raw: Object | undefined | null): InteractionQuestionWire[] {
+  if (!Array.isArray(raw)) return [];
+  const out: InteractionQuestionWire[] = [];
+  for (let i = 0; i < raw.length; i += 1) {
+    const item = asObjRecord(raw[i] as Object);
+    if (!item) continue;
+    out.push({
+      id: str(item, 'id'),
+      header: str(item, 'header'),
+      question: str(item, 'question'),
+      is_other: boolOpt(item, 'is_other')
+    });
+  }
+  return out;
+}
+
+export function parseInteractionHistoryRecord(raw: Object | undefined | null): InteractionHistoryRecord | null {
+  const envelope = asObjRecord(raw);
+  if (!envelope) return null;
+  const ix = asObjRecord(envelope['interaction']) ?? envelope;
+  const id = trimmed(str(ix, 'id')) || trimmed(str(envelope, 'id'));
+  if (!id) return null;
+
+  const toolInputRaw = ix['tool_input'];
+  let toolInput: Record<string, Object> | string | undefined;
+  if (typeof toolInputRaw === 'string') {
+    toolInput = toolInputRaw;
+  } else {
+    toolInput = asObjRecord(toolInputRaw);
+  }
+
+  const rawVia = envelope['answered_via'] ?? ix['answered_via'];
+  const answeredVia = parseAnsweredVia(rawVia as Object | undefined);
+
+  return {
+    id,
+    machine_id: trimmed(str(ix, 'machine_id')) || trimmed(str(envelope, 'machine_id')),
+    session_id: trimmed(str(ix, 'session_id')) || trimmed(str(envelope, 'session_id')),
+    session_title: str(ix, 'session_title') ?? str(envelope, 'session_title'),
+    todo_id: str(ix, 'todo_id') ?? str(envelope, 'todo_id'),
+    kind: trimmed(str(ix, 'kind')) || 'question',
+    title: str(ix, 'title'),
+    summary: str(ix, 'summary'),
+    tool_name: str(ix, 'tool_name'),
+    tool_input: toolInput,
+    questions: parseQuestionList(ix['questions']),
+    elicitation: asObjRecord(ix['elicitation']),
+    created_at: trimmed(str(ix, 'created_at')) || trimmed(str(envelope, 'created_at')),
+    status: trimmed(str(envelope, 'status')) || trimmed(str(ix, 'status')) || 'resolved',
+    resolution: asObjRecord(envelope['resolution']) ?? asObjRecord(ix['resolution']),
+    resolved_at: trimmed(str(envelope, 'resolved_at')) || trimmed(str(ix, 'resolved_at')) || undefined,
+    ended_by: trimmed(str(envelope, 'ended_by')) || trimmed(str(ix, 'ended_by')) || undefined,
+    answered_via: answeredVia
+  };
+}
+
+export function parseInteractionHistoryResponse(raw: Record<string, Object>): InteractionHistoryRecord[] {
+  const list = Array.isArray(raw['interactions']) ? (raw['interactions'] as Object[]) : [];
+  const out: InteractionHistoryRecord[] = [];
+  for (let i = 0; i < list.length; i += 1) {
+    const parsed = parseInteractionHistoryRecord(list[i]);
+    if (parsed) out.push(parsed);
+  }
+  return out;
+}
+
+export function formatRawToolRequest(
+  toolName: string | undefined,
+  toolInput: Record<string, Object> | string | undefined
+): string {
+  const head = trimmed(toolName);
+  let body = '';
+  if (typeof toolInput === 'string') {
+    body = toolInput.trim();
+  } else if (toolInput) {
+    try {
+      body = JSON.stringify(toolInput, null, 2);
+    } catch {
+      body = '';
+    }
+  }
+  if (head && body) return `${head}\n${body}`;
+  return head || body;
+}
+
+function formatAnswerValue(val: Object | undefined): string {
+  if (val === undefined || val === null) return '';
+  if (typeof val === 'string') return oneLine(val);
+  if (typeof val === 'number' || typeof val === 'boolean') return String(val);
+  if (Array.isArray(val)) {
+    const parts: string[] = [];
+    for (let i = 0; i < val.length; i += 1) {
+      const s = formatAnswerValue(val[i] as Object);
+      if (s) parts.push(s);
+    }
+    return parts.join(', ');
+  }
+  return '';
+}
+
+function questionNames(questions: readonly InteractionQuestionWire[]): string {
+  const labels: string[] = [];
+  for (let i = 0; i < questions.length; i += 1) {
+    const label = oneLine(questions[i].header) || oneLine(questions[i].question);
+    if (label && labels.indexOf(label) < 0) labels.push(label);
+  }
+  return labels.join(' · ');
+}
+
+function extractAnswersFromResolution(
+  ix: InteractionHistoryRecord
+): HistoryAnswerPair[] {
+  const resolution = ix.resolution;
+  if (!resolution) return [];
+  const answersObj = asObjRecord(resolution['answers']);
+  const out: HistoryAnswerPair[] = [];
+
+  if (ix.questions.length > 0 && answersObj) {
+    for (let i = 0; i < ix.questions.length; i += 1) {
+      const q = ix.questions[i];
+      const label = oneLine(q.header) || oneLine(q.question) || `Q${i + 1}`;
+      const candidates = [trimmed(q.id), trimmed(q.question), trimmed(q.header), String(i)];
+      let answer = '';
+      for (let c = 0; c < candidates.length; c += 1) {
+        const key = candidates[c];
+        if (!key) continue;
+        const val = formatAnswerValue(answersObj[key]);
+        if (val) {
+          answer = val;
+          break;
+        }
+      }
+      out.push(answer ? { label, answer } : { label });
+    }
+    return out;
+  }
+
+  if (answersObj) {
+    const keys = Object.keys(answersObj);
+    for (let i = 0; i < keys.length; i += 1) {
+      const k = keys[i];
+      const val = formatAnswerValue(answersObj[k]);
+      if (val) out.push({ label: k, answer: val });
+    }
+    if (out.length > 0) return out;
+  }
+
+  const single =
+    oneLine(str(resolution, 'answer')) ||
+    oneLine(str(resolution, 'choice')) ||
+    oneLine(str(resolution, 'free_text'));
+  if (single && ix.questions.length === 1) {
+    const label = oneLine(ix.questions[0].header) || oneLine(ix.questions[0].question);
+    out.push({ label: label || 'Answer', answer: single });
+  } else if (single) {
+    out.push({ label: oneLine(ix.title) || 'Answer', answer: single });
+  }
+  return out;
+}
+
+function isSameMainChat(
+  sessionId: string,
+  machineId: string,
+  mainSessionId: string,
+  mainMachineId: string
+): boolean {
+  if (!sessionId || !mainSessionId || sessionId !== mainSessionId) return false;
+  if (!machineId || !mainMachineId) return true;
+  return machineId === mainMachineId;
+}
+
+function resolveSessionSource(
+  sessionId: string,
+  machineId: string,
+  explicitTitle: string | undefined,
+  sessionTitleById: ReadonlyMap<string, string> | undefined,
+  mainSessionId: string,
+  mainMachineId: string
+): { label: string; isMainChat: boolean } {
+  const cleanTitle = oneLine(explicitTitle) || (sessionId && sessionTitleById ? oneLine(sessionTitleById.get(sessionId)) : '');
+  const mainChat = isSameMainChat(sessionId, machineId, mainSessionId, mainMachineId);
+  return {
+    label: mainChat ? '' : cleanTitle,
+    isMainChat: mainChat
+  };
+}
+
+function extractInteractionIdFromRelatedKey(relatedKey: string | undefined): string {
+  const clean = trimmed(relatedKey);
+  if (!clean.startsWith('interaction:')) return '';
+  const rest = clean.slice('interaction:'.length);
+  const at = rest.indexOf('@');
+  const colon = rest.indexOf(':');
+  let cut = rest.length;
+  if (at >= 0) cut = Math.min(cut, at);
+  if (colon >= 0) cut = Math.min(cut, colon);
+  return trimmed(rest.slice(0, cut));
+}
+
+function interactionToHistoryItem(
+  ix: InteractionHistoryRecord,
+  defaultMachineId: string,
+  mainSessionId: string,
+  mainMachineId: string,
+  sessionTitleById: ReadonlyMap<string, string> | undefined,
+  locale: string,
+  translate?: (key: string) => string
+): UnifiedHistoryItem | null {
+  const status = ix.status.toLowerCase();
+  if (status === 'pending' || status === 'open') return null;
+
+  const at = ix.resolved_at || ix.created_at;
+  const timestampMs = parseTimeMs(at);
+  if (!Number.isFinite(timestampMs)) return null;
+
+  const machineId = ix.machine_id || defaultMachineId;
+  const resolution = ix.resolution;
+  const isPermission = ix.kind === 'permission';
+  const toolName = trimmed(ix.tool_name);
+  const hubSummary = oneLine(ix.summary) || oneLine(ix.title);
+  const cmd = extractPermissionCommand(ix.tool_input);
+
+  let title = '';
+  let untitledFallbackKey = 'history_untitled_interaction';
+  if (isPermission) {
+    title = resolvePermissionCardTitle(hubSummary, toolName, ix.tool_input, translate, locale);
+  } else {
+    const names = questionNames(ix.questions);
+    title = names || hubSummary;
+    if (!title) {
+      if (ix.kind === 'plan') untitledFallbackKey = 'history_untitled_plan';
+      else if (ix.kind === 'form') untitledFallbackKey = 'history_untitled_form';
+      else if (ix.kind === 'link') untitledFallbackKey = 'history_untitled_link';
+    }
+  }
+
+  let summary = '';
+  if (ix.questions.length > 1) {
+    summary = '';
+  } else if (isPermission) {
+    summary = cmd && cmd !== title ? cmd : (hubSummary && hubSummary !== title && hubSummary !== toolName ? hubSummary : '');
+  } else {
+    const qBody = ix.questions.length === 1 ? oneLine(ix.questions[0].question) : '';
+    if (qBody && qBody !== title) {
+      summary = qBody;
+    } else if (hubSummary && hubSummary !== title) {
+      summary = hubSummary;
+    } else if (ix.elicitation) {
+      summary = oneLine(str(ix.elicitation, 'message')) || oneLine(str(ix.elicitation, 'url'));
+    }
+  }
+
+  const answers = extractAnswersFromResolution(ix);
+  let outcomeKind: HistoryOutcomeKind | undefined;
+  let outcomeInline = '';
+  const answeredByAssistant =
+    (resolution && boolOpt(resolution, 'answered_by_assistant') === true) ||
+    ix.ended_by === 'assistant';
+
+  if (status === 'expired') {
+    outcomeKind = 'expired';
+  } else if (status === 'cancelled') {
+    outcomeKind = 'cancelled';
+  } else if (isPermission) {
+    const dec = trimmed(resolution ? str(resolution, 'decision') : '').toLowerCase();
+    if (dec === 'allow' || dec === 'allow_session' || dec === 'allowed') {
+      outcomeKind = 'allowed';
+    } else if (dec === 'deny' || dec === 'declined' || dec === 'reject') {
+      outcomeKind = 'declined';
+    } else {
+      outcomeKind = 'resolved';
+    }
+  } else {
+    const action = trimmed(resolution ? str(resolution, 'action') : '').toLowerCase();
+    if (action === 'decline') {
+      outcomeKind = 'declined';
+    } else if (action === 'cancel') {
+      outcomeKind = 'cancelled';
+    } else if (answers.length === 1 && answers[0].answer) {
+      outcomeInline = answers[0].answer;
+    } else if (answers.length === 0) {
+      outcomeKind = 'resolved';
+    }
+  }
+
+  const stateKind: 'answered' | 'answered_by_assistant' | undefined =
+    outcomeKind === 'expired' || outcomeKind === 'cancelled'
+      ? undefined
+      : answeredByAssistant
+        ? 'answered_by_assistant'
+        : 'answered';
+
+  const sourceInfo = resolveSessionSource(
+    ix.session_id,
+    machineId,
+    ix.session_title,
+    sessionTitleById,
+    mainSessionId,
+    mainMachineId
+  );
+
+  const link: HistoryPrimaryLink | undefined = ix.session_id && machineId
+    ? {
+        kind: 'session',
+        machineId,
+        sessionId: ix.session_id,
+        label: sourceInfo.label || undefined
+      }
+    : undefined;
+
+  const todoId = trimmed(ix.todo_id);
+  const secondaryLink: HistoryPrimaryLink | undefined = todoId
+    ? { kind: 'todo', todoId }
+    : undefined;
+
+  const raw = isPermission ? formatRawToolRequest(toolName, ix.tool_input) : '';
+
+  return {
+    id: `ix:${ix.id}`,
+    kind: 'interaction',
+    title,
+    untitledFallbackKey,
+    summary,
+    at,
+    timestampMs,
+    held: false,
+    heldReason: '',
+    heldReasonKey: '',
+    runStatus: '',
+    stateKind,
+    outcomeKind,
+    outcomeInline: outcomeInline || undefined,
+    answeredVia: ix.answered_via,
+    sourceLabel: sourceInfo.label,
+    sourceIsMainChat: sourceInfo.isMainChat,
+    machineId: machineId || undefined,
+    sessionId: ix.session_id || undefined,
+    todoId: todoId || undefined,
+    interactionKind: ix.kind,
+    answers: answers.length > 0 ? answers : undefined,
+    raw: raw || undefined,
+    extraLines: [],
+    link: link ?? secondaryLink,
+    secondaryLink: link ? secondaryLink : undefined
+  };
+}
+
+function decisionFromTodo(
+  rawTodo: Record<string, Object>,
+  defaultMachineId: string,
+  pendingIds: ReadonlySet<string>
+): UnifiedHistoryItem | null {
+  const id = trimmed(str(rawTodo, 'id'));
+  if (!id || pendingIds.has(id) || pendingIds.has(`decision:${id}`)) return null;
+
+  const supObj = asObjRecord(rawTodo['supervision']);
+  const askObj = asObjRecord(rawTodo['ask']);
+  const decisionReviewObj = asObjRecord(rawTodo['decision_review']);
+  const viewObj = asObjRecord(rawTodo['view']);
+
+  const doneAt = trimmed(str(rawTodo, 'done_at'));
+  const cancelledAt = trimmed(str(rawTodo, 'cancelled_at'));
+  const rawStatus = trimmed(str(rawTodo, 'status')).toLowerCase();
+  const isCancelled = Boolean(cancelledAt) || rawStatus === 'cancelled';
+  const dismissalId = trimmed(decisionReviewObj ? str(decisionReviewObj, 'dismissal_id') : '');
+  const reviewAt = trimmed(decisionReviewObj ? str(decisionReviewObj, 'review_at') : '');
+
+  const reviewState = trimmed(supObj ? str(supObj, 'state') : '').toLowerCase();
+  const askOutcome = trimmed(askObj ? str(askObj, 'outcome') : '').toLowerCase();
+  const askAt = trimmed(askObj ? str(askObj, 'asked_at') : '');
+  const forBriefing = askObj ? boolOpt(askObj, 'for_briefing') === true : false;
+  const viewSection = trimmed(viewObj ? str(viewObj, 'section') : '');
+  const viewReason = trimmed(viewObj ? str(viewObj, 'reason') : '');
+
+  const reviewsRaw = supObj && Array.isArray(supObj['reviews']) ? (supObj['reviews'] as Object[]) : [];
+  let hasNeedsUserReview = false;
+  let latestReview: Record<string, Object> | undefined;
+  for (let i = 0; i < reviewsRaw.length; i += 1) {
+    const rev = asObjRecord(reviewsRaw[i]);
+    if (!rev) continue;
+    latestReview = rev;
+    if (trimmed(str(rev, 'verdict')).toLowerCase() === 'needs_user') {
+      hasNeedsUserReview = true;
+    }
+  }
+
+  // Open waiting decisions stay in Needs You / Inbox, never in History.
+  if (!doneAt && !isCancelled && !dismissalId) {
+    const waitingNeed =
+      reviewState === 'needs_user' ||
+      ((askOutcome === 'decide' || askOutcome === 'cannot') && !forBriefing) ||
+      (viewSection === 'needs_you' && viewReason !== 'agent_asks');
+    if (waitingNeed) return null;
+  }
+
+  const hadDecisionPoint =
+    hasNeedsUserReview ||
+    Boolean(dismissalId) ||
+    (Boolean(askAt) && (askOutcome === 'decide' || askOutcome === 'cannot'));
+  const movedOn =
+    Boolean(doneAt) ||
+    isCancelled ||
+    Boolean(dismissalId) ||
+    (reviewState !== 'needs_user' && (reviewsRaw.length > 0 || Boolean(reviewAt)));
+
+  if (!hadDecisionPoint || !movedOn) return null;
+
+  const latestReviewAt = latestReview ? trimmed(str(latestReview, 'at')) : '';
+  const at =
+    latestReviewAt ||
+    doneAt ||
+    cancelledAt ||
+    reviewAt ||
+    trimmed(str(rawTodo, 'updated_at')) ||
+    trimmed(str(rawTodo, 'created_at'));
+  const timestampMs = parseTimeMs(at);
+  if (!Number.isFinite(timestampMs)) return null;
+
+  const latestVerdict = latestReview ? trimmed(str(latestReview, 'verdict')).toLowerCase() : '';
+  let outcomeKind: HistoryOutcomeKind = 'resolved';
+  if (isCancelled) outcomeKind = 'cancelled';
+  else if (dismissalId) outcomeKind = 'dismissed';
+  else if (doneAt) outcomeKind = 'done';
+  else if (reviewState === 'accepted' || latestVerdict === 'accept') outcomeKind = 'accepted';
+  else if (reviewState === 'rework' || latestVerdict === 'rework') outcomeKind = 'rework';
+  else if (reviewState === 'ongoing') outcomeKind = 'ongoing';
+
+  const title = oneLine(str(rawTodo, 'title')) || oneLine(str(rawTodo, 'text'));
+  if (!title) return null;
+
+  const summary =
+    oneLine(latestReview ? str(latestReview, 'note') : '') ||
+    oneLine(latestReview ? str(latestReview, 'reason') : '') ||
+    oneLine(askObj ? str(askObj, 'prompt') : '') ||
+    oneLine(supObj ? str(supObj, 'summary') : '');
+
+  const sourceLabel =
+    oneLine(str(rawTodo, 'effective_direction_name')) ||
+    oneLine(str(rawTodo, 'direction_name')) ||
+    oneLine(str(rawTodo, 'space'));
+
+  const originObj = asObjRecord(rawTodo['origin']);
+  const originSession = trimmed(originObj ? str(originObj, 'session_id') : '');
+  const originMachine = trimmed(originObj ? str(originObj, 'machine_id') : '') || defaultMachineId;
+
+  const primaryLink: HistoryPrimaryLink = { kind: 'todo', todoId: id };
+  const secondaryLink: HistoryPrimaryLink | undefined = originSession && originMachine
+    ? { kind: 'session', machineId: originMachine, sessionId: originSession }
+    : undefined;
+
+  return {
+    id: `decision:${id}`,
+    kind: 'needs_user',
+    title,
+    untitledFallbackKey: 'history_untitled_notification',
+    summary,
+    at,
+    timestampMs,
+    held: false,
+    heldReason: '',
+    heldReasonKey: '',
+    runStatus: '',
+    outcomeKind,
+    sourceLabel,
+    sourceIsMainChat: false,
+    machineId: originMachine || undefined,
+    sessionId: originSession || undefined,
+    todoId: id,
+    extraLines: [],
+    link: primaryLink,
+    secondaryLink
+  };
+}
+
+function destinationToHistoryLink(
+  dest: AssistantNotificationDestination | null
+): HistoryPrimaryLink | undefined {
+  if (!dest) return undefined;
+  if (dest.kind === 'session') {
+    return { kind: 'session', machineId: dest.machineId, sessionId: dest.sessionId };
+  }
+  if (dest.kind === 'todo') {
+    return { kind: 'todo', todoId: dest.todoId };
+  }
+  if (dest.kind === 'task_run') {
+    return { kind: 'task_run', taskId: dest.taskId, runId: dest.runId };
+  }
+  if (dest.kind === 'url') {
+    return { kind: 'url', url: dest.url };
+  }
+  return undefined;
+}
+
+function notificationEntryToHistoryItem(
+  entry: AssistantNotificationEntry,
+  mainSessionId: string,
+  mainMachineId: string,
+  sessionTitleById: ReadonlyMap<string, string> | undefined
+): UnifiedHistoryItem | null {
+  const rec = entry.record;
+  const rawKind = trimmed(rec?.kind).toLowerCase();
+
+  if (rawKind === 'needs_user' || rawKind === 'interaction') {
+    if (!entry.isHandled) return null;
+  }
+
+  let kind: UnifiedHistoryRecordKind = 'notify_user';
+  if (rawKind === 'routine_push') kind = 'routine_push';
+  else if (rawKind === 'needs_user') kind = 'needs_user';
+  else if (rawKind === 'interaction') kind = 'interaction';
+
+  const at = rec?.at || entry.intercept?.at || new Date(entry.timestampMs).toISOString();
+  const timestampMs = Number.isFinite(entry.timestampMs) ? entry.timestampMs : parseTimeMs(at);
+  if (!Number.isFinite(timestampMs)) return null;
+
+  const sessionId = trimmed(rec?.session_id) || trimmed(entry.intercept?.session_id);
+  const machineId = trimmed(rec?.machine_id) || trimmed(entry.intercept?.machine_id);
+  const sourceInfo = resolveSessionSource(
+    sessionId,
+    machineId,
+    trimmed(rec?.conversation_title) || entry.sourceLabel,
+    sessionTitleById,
+    mainSessionId,
+    mainMachineId
+  );
+
+  const link = destinationToHistoryLink(entry.destination);
+  const held = entry.heldReasonKey.length > 0;
+  const heldReason = trimmed(rec?.held_reason) || trimmed(entry.intercept?.reason);
+
+  return {
+    id: entry.id,
+    kind,
+    title: entry.title,
+    untitledFallbackKey: kind === 'routine_push' ? 'history_untitled_routine' : 'history_untitled_notification',
+    summary: entry.summary,
+    at,
+    timestampMs,
+    held,
+    heldReason,
+    heldReasonKey: entry.heldReasonKey,
+    runStatus: entry.runStatus,
+    deliveryBadge: entry.deliveryBadge,
+    fallbackBadge: entry.fallbackBadge,
+    outcomeKind: rawKind === 'needs_user' || rawKind === 'interaction' ? 'resolved' : undefined,
+    sourceLabel: sourceInfo.label || entry.sourceLabel,
+    sourceIsMainChat: sourceInfo.isMainChat,
+    machineId: machineId || undefined,
+    sessionId: sessionId || undefined,
+    todoId: trimmed(rec?.todo_id) || trimmed(entry.intercept?.todo_id) || undefined,
+    taskId: trimmed(rec?.task_id) || undefined,
+    runId: trimmed(rec?.run_id) || undefined,
+    extraLines: entry.extraLines,
+    recordingId: entry.recordingId,
+    link,
+    notificationId: rec?.id
+  };
+}
+
+export function sortUnifiedHistoryItems(items: readonly UnifiedHistoryItem[]): UnifiedHistoryItem[] {
+  return items.slice().sort((a: UnifiedHistoryItem, b: UnifiedHistoryItem) => {
+    if (a.timestampMs !== b.timestampMs) return b.timestampMs - a.timestampMs;
+    if (a.id === b.id) return 0;
+    return a.id > b.id ? -1 : 1;
+  });
+}
+
+/** Merge all 4 History sources into a single deduped, sorted list with open waiting items excluded. */
+export function buildUnifiedHistoryItems(input: BuildUnifiedHistoryInput): UnifiedHistoryItem[] {
+  const defaultMachineId = trimmed(input.defaultMachineId);
+  const mainSessionId = trimmed(input.mainSessionId);
+  const mainMachineId = trimmed(input.mainMachineId) || defaultMachineId;
+  const pendingIds = input.pendingIds ?? new Set<string>();
+  const locale = input.locale ?? 'en';
+
+  const out: UnifiedHistoryItem[] = [];
+  const seenIds = new Set<string>();
+  const seenIxIds = new Set<string>();
+  const seenDecisionTodoIds = new Set<string>();
+
+  const interactions = input.interactions ?? [];
+  for (let i = 0; i < interactions.length; i += 1) {
+    const ix = interactions[i];
+    if (!ix.id || pendingIds.has(ix.id) || pendingIds.has(`ix:${ix.id}`) || seenIxIds.has(ix.id)) continue;
+    const item = interactionToHistoryItem(
+      ix,
+      defaultMachineId,
+      mainSessionId,
+      mainMachineId,
+      input.sessionTitleById,
+      locale,
+      input.translate
+    );
+    if (!item || seenIds.has(item.id)) continue;
+    seenIxIds.add(ix.id);
+    seenIds.add(item.id);
+    out.push(item);
+  }
+
+  const todos = input.todos ?? [];
+  for (let i = 0; i < todos.length; i += 1) {
+    const item = decisionFromTodo(todos[i], defaultMachineId, pendingIds);
+    if (!item || seenIds.has(item.id)) continue;
+    if (item.todoId) seenDecisionTodoIds.add(item.todoId);
+    seenIds.add(item.id);
+    out.push(item);
+  }
+
+  for (let i = 0; i < input.entries.length; i += 1) {
+    const entry = input.entries[i];
+    const rec = entry.record;
+    if (pendingIds.has(entry.id) || (rec && pendingIds.has(rec.id))) continue;
+    if (rec && rec.todo_id && (pendingIds.has(rec.todo_id) || seenDecisionTodoIds.has(rec.todo_id))) {
+      const k = trimmed(rec.kind).toLowerCase();
+      if (k === 'needs_user') continue;
+    }
+    const relatedIx = extractInteractionIdFromRelatedKey(rec?.related_key ?? entry.intercept?.related_key);
+    if (relatedIx && seenIxIds.has(relatedIx)) continue;
+
+    const item = notificationEntryToHistoryItem(entry, mainSessionId, mainMachineId, input.sessionTitleById);
+    if (!item || seenIds.has(item.id)) continue;
+    seenIds.add(item.id);
+    out.push(item);
+  }
+
+  return sortUnifiedHistoryItems(out);
 }
