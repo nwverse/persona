@@ -72,8 +72,8 @@ func TestEscapesAndInvisibleCharactersAreRemoved(t *testing.T) {
 	}
 }
 
-// Masking runs over the whole text before the cut: a private key longer than the cap is masked whole, where cutting
-// first would have kept its body without the BEGIN line that marks it.
+// Masking runs over the whole read before the cuts: a private key longer than the cap, and above the newest 200 lines
+// asked for, is masked whole, where cutting first would have kept its body without the BEGIN line that marks it.
 func TestMaskingComesBeforeTheCut(t *testing.T) {
 	body := strings.Repeat("QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVphYmNkZWZnaGlqa2xtbm9wcXJzdHV2\n", 200) // ~13 KB
 	screen := "$ cat id_ed25519\n-----BEGIN OPENSSH PRIVATE KEY-----\n" + body +
@@ -90,6 +90,36 @@ func TestMaskingComesBeforeTheCut(t *testing.T) {
 	}
 	if !strings.HasPrefix(text, "$ cat id_ed25519") {
 		t.Fatalf("the masked text fits whole: %q", text)
+	}
+}
+
+// The node's read stops at the lines it is asked for, which can start inside a private key: the read reaches readAbove
+// lines higher, so masking sees the key's BEGIN line, and a key whose BEGIN line is above even those is masked from
+// the read's start through its END line. Either way none of its body comes back.
+func TestAKeyAboveTheLinesAskedForIsMasked(t *testing.T) {
+	for _, size := range []int{40, 300} {
+		body := strings.Repeat("QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVphYmNkZWZnaGlqa2xtbm9wcXJzdHV2\n", size)
+		screen := "$ cat id_rsa\n-----BEGIN OPENSSH PRIVATE KEY-----\n" + body +
+			"-----END OPENSSH PRIVATE KEY-----\n$ make\nerror: boom\n$ "
+		h := newHost(t, oneShell(), screen)
+		out, err := h.run(t, `{"machine":"mac","lines":30}`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, text := output(t, out); strings.Contains(out, "QUJDREVG") ||
+			!strings.HasSuffix(text, "[REDACTED PRIVATE KEY]\n$ make\nerror: boom\n$") {
+			t.Fatalf("%d lines of key: %q", size, text)
+		}
+	}
+	key := "-----BEGIN RSA PRIVATE KEY-----\nQUJD\n-----END RSA PRIVATE KEY-----"
+	for in, want := range map[string]string{
+		"no key here":              "no key here",
+		"$ cat k\n" + key + "\n$ ": "$ cat k\n" + key + "\n$ ", // whole: transcript.MaskSecrets' to mask
+		"QUJD\n-----END RSA PRIVATE KEY-----\n$ ls\n" + key: "[REDACTED PRIVATE KEY]\n$ ls\n" + key,
+	} {
+		if got := headlessKey(in); got != want {
+			t.Fatalf("headlessKey(%q) = %q, want %q", in, got, want)
+		}
 	}
 }
 

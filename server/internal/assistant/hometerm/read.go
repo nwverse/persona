@@ -22,6 +22,9 @@ const (
 	homeRole     = "home"
 	defaultLines = 60
 	mostLines    = 200
+	// readAbove is how many lines a read asks the node for above the ones it keeps, so masking (clean.go) sees a
+	// secret that starts above them: a private key's BEGIN line.
+	readAbove = 200
 	// mostBytes is about how much text one answer keeps: the newest whole lines that fit.
 	mostBytes = 8 << 10
 )
@@ -248,20 +251,21 @@ func lines(asked int) int {
 	return min(asked, mostLines)
 }
 
-// screen reads shell s on machine (named computer) and answers with its cleaned text (clean.go).
+// screen reads the newest n lines of shell s on machine (named computer) and answers with their cleaned text
+// (clean.go).
 func (r reader) screen(ctx context.Context, machine, computer string, s shell, n int) (string, error) {
 	var scr struct {
 		Text   string `json:"text"`
 		Status string `json:"status"`
 	}
-	params := map[string]any{"session_id": "pane:" + s.pane.Pane, "source": "recent", "lines": n}
+	params := map[string]any{"session_id": "pane:" + s.pane.Pane, "source": "recent", "lines": n + readAbove}
 	if err := r.host.Call(ctx, machine, "session.screen", params, &scr); err != nil {
 		return "", fmt.Errorf("could not read the shell on %s: %v", computer, err)
 	}
 	if scr.Text == "" && scr.Status == proto.StatusOffline { // the node no longer lists the pane
 		return "", fmt.Errorf("that shell on %s is not open any more: call again without tab to see the open ones", computer)
 	}
-	text, kept, cut := tail(transcript.MaskSecrets(plain(scr.Text)), mostBytes)
+	text, kept, cut := tail(newest(transcript.MaskSecrets(headlessKey(plain(scr.Text))), n), mostBytes)
 	return prompts.RenderHomeTerminalRead(prompts.HomeTerminalRead{Computer: computer, Tab: cmp.Or(s.tab.Label, s.pick()),
 		Program: s.pane.Foreground, Lines: kept, Cut: cut, Text: text}), nil
 }

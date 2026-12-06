@@ -17,7 +17,8 @@ import (
 )
 
 // fakeHost is one computer, "mac" ("Studio"), over platformtest's base: its node answers panes.list with list and
-// session.screen with screen; owners and sent are the host's two answers about the call. calls are the node calls made.
+// session.screen with the newest lines of screen it is asked for, as a node does; owners and sent are the host's two
+// answers about the call. calls are the node calls made.
 type fakeHost struct {
 	*platformtest.FakeBase
 	owners, sent bool
@@ -46,7 +47,9 @@ func newHost(t *testing.T, list paneList, screen string) *fakeHost {
 		case "panes.list":
 			return h.list, nil
 		case "session.screen":
-			return map[string]any{"text": h.screen, "status": h.status}, nil
+			rows := strings.Split(h.screen, "\n")
+			text := strings.Join(rows[max(0, len(rows)-p["lines"].(int)):], "\n")
+			return map[string]any{"text": text, "status": h.status}, nil
 		}
 		return nil, errors.New("unknown method " + method)
 	})
@@ -119,21 +122,18 @@ func TestTheModuleRegistersTheTool(t *testing.T) {
 	}
 }
 
-// A call that is not the owner's own, or a turn the owner did not send from a full device, reads nothing from any
-// computer: not even the list of its terminals. The host decides the turn from what the hub vouched for
-// (OwnerSentTurn), so every other author of a turn (another session's A2A message, a wake-up, a relay, a schedule,
-// the watch, an extension or a channel) comes here as a no.
+// A call the host says is not from one of the owner's own conversations, or not from a turn the owner sent from a
+// full device, reads nothing from any computer: not even the list of its terminals. Which turns those are is the
+// host's to say (OwnerSentTurn); package assistant's TestHomeTerminalReadListingAndGate checks its answer for the new
+// conversation's first message, a vouched send, another session's message and a wake-up.
 func TestRefusedCallsReadNothing(t *testing.T) {
 	for _, tc := range []struct {
 		name         string
 		owners, sent bool
 		want         error
 	}{
-		{"a guest or outward conversation", false, true, errNotOwners},
-		{"an A2A message from another session", true, false, errNotOwnerTurn},
-		{"a wake-up or a background notice", true, false, errNotOwnerTurn},
-		{"a message from the watch", true, false, errNotOwnerTurn},
-		{"a channel or extension send", true, false, errNotOwnerTurn},
+		{"not the owner's own conversation", false, true, errNotOwners},
+		{"a turn the owner did not send", true, false, errNotOwnerTurn},
 		{"neither", false, false, errNotOwners},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -264,7 +264,8 @@ func TestTabSelection(t *testing.T) {
 	}
 }
 
-// lines is 60 unless the call says, and at most 200; the node reads the pane's recent lines by its address.
+// lines is 60 unless the call says, and at most 200; the node reads the pane's recent lines by its address, readAbove
+// more than that for masking (clean.go).
 func TestLinesClamp(t *testing.T) {
 	h := newHost(t, oneShell(), "x")
 	for _, tc := range []struct {
@@ -277,7 +278,7 @@ func TestLinesClamp(t *testing.T) {
 		}
 		calls := h.callList()
 		last := calls[len(calls)-1]
-		if last.method != "session.screen" || last.machine != "mac" || last.params["lines"] != tc.want ||
+		if last.method != "session.screen" || last.machine != "mac" || last.params["lines"] != tc.want+readAbove ||
 			last.params["source"] != "recent" || last.params["session_id"] != "pane:p1" {
 			t.Fatalf("%s: %+v, want %d lines", tc.args, last, tc.want)
 		}

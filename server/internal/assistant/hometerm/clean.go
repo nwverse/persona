@@ -4,12 +4,42 @@ import (
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/nwverse/persona/server/internal/lazyre"
 )
 
-// The text's way out, in this order: plain (escape sequences, controls and invisible characters gone), then
-// transcript.MaskSecrets on the whole text, then tail (the newest whole lines that fit), then the quoted wrapper
-// (prompts.RenderHomeTerminalRead). Masking comes before the cut, so a cut cannot leave a secret's end without the
-// part that shows it is one (a private key's BEGIN line, a variable's name).
+// The text's way out, in this order: the node's read, readAbove lines more than the call keeps; plain (escape
+// sequences, controls and invisible characters gone); headlessKey and transcript.MaskSecrets on the whole read;
+// newest (the lines the call asked for); tail (the newest whole lines of those that fit); the quoted wrapper
+// (prompts.RenderHomeTerminalRead). Masking comes before both cuts, so neither leaves a secret's end without the part
+// that shows it is one (a private key's BEGIN line, a variable's name). Only the node's own cut comes first: a key
+// whose BEGIN line is above even the lines read is masked from the read's start through its END line (headlessKey).
+
+// keyBegin and keyEnd are a private key's first and last lines, as transcript.MaskSecrets finds them.
+var (
+	keyBegin = lazyre.New(`(?i)-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----`)
+	keyEnd   = lazyre.New(`(?i)-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----`)
+)
+
+// headlessKey is s with the private key it starts inside masked: when an END line comes before any BEGIN line, all
+// from the start through that END line. transcript.MaskSecrets masks a key from its BEGIN line, which a read that
+// starts inside the key has not got.
+func headlessKey(s string) string {
+	end := keyEnd.FindStringIndex(s)
+	if end == nil {
+		return s
+	}
+	if begin := keyBegin.FindStringIndex(s); begin != nil && begin[0] < end[0] {
+		return s
+	}
+	return "[REDACTED PRIVATE KEY]" + s[end[1]:]
+}
+
+// newest is the newest n lines of s, without blank lines at its start.
+func newest(s string, n int) string {
+	lines := strings.Split(s, "\n")
+	return strings.TrimLeft(strings.Join(lines[max(0, len(lines)-n):], "\n"), "\n")
+}
 
 // plain is a terminal's text with what a reader is not shown taken out: escape sequences (CSI, OSC, DCS and the other
 // strings, the two-byte escapes, their 8-bit forms), every other control character but tab and newline, Unicode
