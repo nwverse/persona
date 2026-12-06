@@ -566,10 +566,11 @@ on the first one, in the home folder. Only with the hub's `pane_home_space`.
   it is never drawn twice), the Agents list and every place that names an Agent's space, ⌘K's trail and the node menu.
   Clients know the space only by `role: "home"` in the listing and `space_role: "home"` on its sessions
   (`web/src/lib/space-name.ts`), never by a label: a workspace herdr itself calls `~` is an ordinary Agent workspace.
-  The one gap: the hub's catalog (the paged list's By space) names spaces by `space_name` and has no role, so the web
-  names that group from the rows and listings it has read (`noteHomeRows`, `noteHomeListing`); a group none of whose
-  sessions nor its computer's listing has been read yet shows `Persona ~/` until one is. No web menu offers a rename
-  there (the space menu, a chat's ⋯, the node menu, ⌘K).
+  The hub's catalog (the paged list's By space) marks the space `role: "home"` when its rows say so, and the web names
+  that group from it. A hub from before that role leaves it out; the web then names the group from the rows and
+  listings it has read (`noteHomeRows`, `noteHomeListing`), so a group none of whose sessions nor its computer's listing
+  has been read yet shows `Persona ~/` until one is. No web menu offers a rename there (the space menu, a chat's ⋯, the
+  node menu, ⌘K).
 - **A computer's page**: its Terminal button opens `/shell/<machine>` only once that computer's listing has a host with
   `abilities.home_space`; otherwise (and before it is read) it opens its shells as before.
 - **Version pairs**: old hub (no `pane_home_space`): no entry, and `/shell` says to update the hub. New hub, old node (no

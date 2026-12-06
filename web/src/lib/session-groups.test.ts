@@ -87,6 +87,11 @@ describe("groups from the hub's catalog", () => {
     expect(named.find((g) => g.key === listPair("mac", "w9"))?.filters).toEqual({ space: [listPair("mac", "w9")] });
     // not known yet: the hub's name, until the page reads which space it is
     expect(catalogGroups(catalog({ spaces }), "group").map((g) => g.name)).toContain("Persona ~/");
+    // a hub that marks the space's role names it at once, with nothing read
+    const marked = spaces.map((s) => (s.id === "w9" && s.machine_id === "mac" ? { ...s, role: "home" as const } : s));
+    expect(Object.fromEntries(catalogGroups(catalog({ spaces: marked }), "group").map((g) => [g.key, g.name]))).toEqual({
+      [listPair("mac", "w18")]: "~", [listPair("mac", "w9")]: t("lib-terminals.my_terminals"), [listPair("pc", "w9")]: "Release",
+    });
   });
 
   it("names the folder a path is in by its computer's own separator", () => {

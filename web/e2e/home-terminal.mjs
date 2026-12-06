@@ -26,7 +26,8 @@
 // --mode node_old (older nodes): /shell says to update Persona on the computer, with its page; the computer's page has
 // the Shells button.
 // --mode paged (MOCK_HOME_TERMINAL=1 with MOCK_SESSIONS_LIST=1 MOCK_SESSIONS_CATALOG=1 MOCK_MANAGERS=1: a current hub's
-// paged Agents list, whose By space is the hub's catalog, which names a space by its node's label and carries no role;
+// paged Agents list, whose By space is the hub's catalog, which names a space by its node's label and marks the home
+// space role "home";
 // the run clears the mock's pins, which would keep the sidebar on its complete list): at 1280 × 800 and 390 × 844, light
 // and dark, the sidebar By space with an Agent in the home space has one My terminals group and herdr's "~" a group of
 // its own, the node's label never drawn.
@@ -152,7 +153,8 @@ try {
   await mock("/mock/terminal_node?state=back&machine=server");
 
   if (mode === "paged") {
-    // ── the paged list's By space: the catalog's name for the home space is the node's label; the page says My terminals ──
+    // ── the paged list's By space: the catalog names the home space by the node's label, with role "home"; the page says
+    // My terminals ──
     for (const width of [1280, 390]) for (const theme of ["light", "dark"]) {
       const tag = `paged-${width}-${theme}-sidebar-by-space`;
       await mock("/mock/reset");
