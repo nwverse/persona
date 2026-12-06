@@ -1531,11 +1531,13 @@ func (s *Service) routeToTaskAs(ctx context.Context, conversation, todoID, text,
 	}
 	restricted := relay != "" || guard != nil
 	live, last := filterTaskRouteAgents(s.taskAgents(ctx, t), restricted)
+	live, last = ownerAnswerSendableAgents(ctx, live, last, relay, guard)
 	if len(live) == 0 && (restricted || last.SessionID == "") {
 		// A stopped Agent on one machine cannot establish whether a worker on another machine can take the decision.
 		reachedAgents, reached := s.taskAgentsReached(ctx, t)
 		var currentLast proto.Session
 		live, currentLast = filterTaskRouteAgents(reachedAgents, restricted)
+		live, currentLast = ownerAnswerSendableAgents(ctx, live, currentLast, relay, guard)
 		if !reached && (!restricted || len(live) == 0) {
 			return FeedItem{}, i18n.Err("assistant-tasks.route_offline")
 		}

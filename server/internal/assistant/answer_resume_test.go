@@ -128,6 +128,30 @@ func TestDecisionCardHTTPOptionResumesOriginalSession(t *testing.T) {
 	}
 }
 
+func TestOwnerAnswerCodexAppServerOfflineRowResumes(t *testing.T) {
+	s, f := newQuietService(t)
+	c := stoppedBoxAgent("codex-app-1")
+	c.Agent, c.SourceKind = "codex", "codex_app_server"
+	c.Capabilities = &proto.SessionCapabilities{Read: true, Send: true, StopCause: proto.StopRestart}
+	f.setSessions("box", c)
+	resumingNode(f)
+	todo := onBoxTask(t, s, c.SessionID, "conv1", false)
+	_, err := s.relayToTask(ownerAnswerRoute(t.Context(), time.Now()), todo.Origin, todo.ID,
+		"Apply the answer in the original Codex thread", "Apply", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var resumes []map[string]any
+	for _, start := range startCalls(f) {
+		if start["resume_session_id"] != nil {
+			resumes = append(resumes, start)
+		}
+	}
+	if len(resumes) != 1 || resumes[0]["resume_session_id"] != c.SessionID || len(sentToAgent(f)) != 0 {
+		t.Fatalf("Codex app-server offline row: resumes=%v sends=%v", resumes, sentToAgent(f))
+	}
+}
+
 func TestOwnerAnswerLiveAgentStillUsesDirectSend(t *testing.T) {
 	s, f := newQuietService(t)
 	c := boxAgent("live0001")

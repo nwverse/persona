@@ -88,6 +88,28 @@ func (s *Service) resumeForOwnerAnswer(ctx context.Context, t Todo, c proto.Sess
 	return answer.item, true, nil
 }
 
+// ownerAnswerSendableAgents keeps only rows that can actually take a direct send for an explicit owner answer.
+// Some runtime rows (notably codex_app_server) are offline yet do not satisfy stoppedAgent. They become resume
+// candidates instead of going to session.send and failing with agent_stopped. Automatic routes are untouched.
+func ownerAnswerSendableAgents(ctx context.Context, live []proto.Session, last proto.Session, relay string,
+	guard func(Todo) bool) ([]proto.Session, proto.Session) {
+	if _, ok := ownerAnswerContext(ctx); !ok || relay == "" && guard == nil {
+		return live, last
+	}
+	sendable := live[:0]
+	for _, c := range live {
+		if c.Status == proto.StatusOffline || c.Status == proto.StatusInterrupted ||
+			c.Capabilities != nil && !c.Capabilities.Send {
+			if last.SessionID == "" || c.UpdatedAt.After(last.UpdatedAt) {
+				last = c
+			}
+			continue
+		}
+		sendable = append(sendable, c)
+	}
+	return sendable, last
+}
+
 // ownerAnswerResumeCandidate resolves the latest non-dismissed task link even after the active link was released or
 // omitted from the machine's list. It never chooses a subagent. The node's own resume guards remain authoritative.
 func (s *Service) ownerAnswerResumeCandidate(ctx context.Context, t Todo) (proto.Session, bool) {
