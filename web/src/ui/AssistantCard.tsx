@@ -49,8 +49,10 @@ export function AssistantCard(props: { lang: string; code: string; fallback: Rea
   );
 }
 
-/** A live card of the feed (kind view): the newest version the hub sent, drawn in place. */
-export function LiveCard(props: { conversation: string; id: string; first?: AssistantView }) {
+/** A live card of the feed (kind view): the newest version the hub sent, drawn in place. `pinned`: open as its
+ *  conversation's pinned card (#23000, views/chat/PinnedCard.tsx), whose count row says the title and the status, so
+ *  the first page leaves them out, and drawn in the pinned card's look (views/extensions/pinned-look.ts). */
+export function LiveCard(props: { conversation: string; id: string; first?: AssistantView; pinned?: boolean }) {
   return (
     <Suspense fallback={null}>
       <LiveCardBody {...props} />
@@ -70,7 +72,7 @@ export function openTargetOf(target: string, manager?: string) {
       navigate({ name: "session", mid: to.mid, sid: to.sid });
       return;
     case "task":
-      openTask(to.id);
+      openTask(to.id, manager);
       return;
     case "kb":
       navigate({ name: "kb", kind: to.path[0], id: to.path.slice(1).join("/") || undefined });

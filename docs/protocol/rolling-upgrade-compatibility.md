@@ -196,11 +196,11 @@ permission rules never diverge. With the announcement present the file contains 
 allow list names only `mcp__persona__<AgentOwnTools>`; without it (old hub, absent feature list, capabilities not
 yet arrived) the file keeps the identical built-in handler under both `persona` and `jarvis` and the allow list
 names both spellings. Node startup (`writeClaudeConfig`) still writes the dual file before the hub handshake, which
-is the safe default for the first connection; the in-node doctor check and `node.doctor.fix` use the live snapshot
-(`DoctorOptions.MCPContracts`, wired in `Node.doctorOptions`), while the standalone `personad node doctor` without a
-connected snapshot keeps the dual registration. The file path and the OffLauncher path matching
-(`mcpConfigsHold` against `agentMCPConfig`) are unchanged, so launcher detection and automatic resumes behave exactly
-as before in both policies.
+is the safe default for the first connection. The in-node doctor check and `node.doctor.fix` use the live snapshot
+(`DoctorOptions.MCPContracts`, wired in `Node.doctorOptions`). Standalone `personad node doctor` accepts either
+generated form and `--fix` writes the dual form when the file is missing or matches neither. The file path and the
+OffLauncher path matching (`mcpConfigsHold` against `agentMCPConfig`) are unchanged, so launcher detection and
+automatic resumes behave exactly as before in both policies.
 
 Registration and historical recognition are separate: transcript readers, task completion and supervision folding
 continue accepting `mcp__persona__*` and `mcp__jarvis__*` forever. Extension namespaces and their permission rules are
@@ -501,6 +501,31 @@ changes in it, and polling needs no new route, capability or event.
 | New client, older manager | The older manager ignores `stream` and answers `{text}` as before; the client shows that as one translation of the whole reply (no blocks, so bilingual display shows it under the whole reply). |
 | Older client, new manager | Without `stream` the route answers `{text}` exactly as before. |
 | Any hub | Unchanged: the route was already forwarded to the manager, and each poll is an ordinary request. |
+
+### A live card pinned to the top of its conversation (#23000)
+
+`pin` is a new optional field of the live-card envelope (`AssistantView`, `schema/extension/view.schema.json`), a closed
+set with one value, `top`. It comes wherever the envelope does: the feed's `views` snapshot, a `view` feed item's
+`body.view` and the `assistant_view` event. The manager sets it only on the progress conversation's card, and a newer
+pinned card takes it from the one before in the same write (the old card's next version carries no pin).
+
+| Pair | What happens |
+| --- | --- |
+| New client, new manager | The client draws the pinned card under the conversation's top bar and leaves it out of the transcript. |
+| New client, older manager | No card carries `pin`; every card stays where it was shown. |
+| Older client, new manager | The older client ignores the field and draws the card in the transcript, where it was shown, as before. |
+| Any client that does not draw the bar | The card stays in the transcript: that is the fallback, not an error. A `pin` value a client does not know is no pin. |
+
+`counts` is a new optional field of the card itself (`View.counts`, a list of at most four `ViewCount`s: `label`,
+`count`, a named `color`), on the card's root only: what the pinned card shows folded, in the hub's words. It travels
+inside the stored card, so it needs no column, route or capability; `wire.StripAssistantFields` takes it out of an
+extension's View with the card's other fields.
+
+| Pair | What happens |
+| --- | --- |
+| New client, new manager | The pinned card shows the counts beside its title; the open card keeps them on top. |
+| New client, older manager | No card carries `counts`: the pinned card shows its title and status with no numbers. |
+| Older client, new manager | The older client ignores the field (unknown fields decode as absent) and draws the card as before. |
 
 ### A reply's language (#21695)
 

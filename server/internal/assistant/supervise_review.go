@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/askround"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -222,7 +223,7 @@ func readTaskReviewArgs(args json.RawMessage, modelLed bool, now time.Time) (tas
 	} else if strings.TrimSpace(a.Until) != "" || strings.TrimSpace(a.WaitingOn) != "" || a.Evidence != nil {
 		return taskReviewCall{}, fmt.Errorf("until, waiting_on and evidence apply to parked only")
 	}
-	deadline, err := parseDeadline(a.Deadline, now)
+	deadline, err := askround.ParseDeadline(a.Deadline, now)
 	switch {
 	case err != nil:
 		return taskReviewCall{}, err
@@ -1495,7 +1496,7 @@ func (s *Service) sendTaskInput(ctx context.Context, t Todo, text string, wait b
 		if _, ok := s.device(ctx, c.MachineID); !ok {
 			return "", errors.New("its machine is offline")
 		}
-		return s.resumeStoppedTaskAgent(ctx, t, c, text)
+		return s.resumeStoppedTaskAgent(ctx, t, c, text, "")
 	}
 	return s.sendTaskInputTo(ctx, t, c, text, wait, event, beforeSend)
 }
@@ -1577,7 +1578,7 @@ func (s *Service) sendTaskInputTo(ctx context.Context, t Todo, c proto.Session, 
 
 // resumeStoppedTaskAgent resumes only an explicit rework of a recorded herdr leader task. The ordinary guarded
 // resume path supplies context compaction, stop provenance, the task workspace, and the resume note on the card.
-func (s *Service) resumeStoppedTaskAgent(ctx context.Context, t Todo, c proto.Session, text string) (string, error) {
+func (s *Service) resumeStoppedTaskAgent(ctx context.Context, t Todo, c proto.Session, text, clientMsgID string) (string, error) {
 	am, ok := s.device(ctx, c.MachineID)
 	if !ok {
 		return "", errors.New("its machine is offline")
@@ -1586,7 +1587,14 @@ func (s *Service) resumeStoppedTaskAgent(ctx context.Context, t Todo, c proto.Se
 	if err := s.resumeAllowed(ctx, t.Origin, am, c, "rework of this task", nil, reviewer); err != nil {
 		return "", err
 	}
-	return s.resumeAndSend(ctx, t.Origin, am, c, map[string]any{"text": text}, "rework of this task", text, "", nil)
+	// Thread the deterministic idempotency key through session.start when the caller has one (the sentinel recovery
+	// passes its stable sentinel-recovery:<todo>:<episode>:<attempt> id, matching resumeStoppedPlaceholderTarget).
+	// A rework-triggered resume has no such key and keeps the historical params shape (#19627 ARK R9 P2).
+	params := map[string]any{"text": text}
+	if clientMsgID != "" {
+		params["client_msg_id"] = clientMsgID
+	}
+	return s.resumeAndSend(ctx, t.Origin, am, c, params, "rework of this task", text, "", nil)
 }
 
 // ownerWaitError refuses accepting task id while its latest stretch of work stopped on a decision only the owner can

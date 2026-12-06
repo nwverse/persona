@@ -34,7 +34,7 @@ then the folded ones, Done and Cancelled last. The same order decides which memb
 | Other open | open | Open, recently active, none of the above (an agent stopped and seen, a reminder of the user's own) |
 | Delivered · awaiting review | open | Worth a look: an unaccepted delivery, unseen turn, pending review or done / please-verify ask, or a closed concern whose completion is less than 24 hours old and unseen. An unaccepted `live` delivery stays here and open indefinitely, even after being seen; it never ages into Done or Shelved |
 | Check and close | open | A finished turn the owner has seen on a to-do nobody closed (rule 9a, #19378): drawn with the ordinary empty tick, so the owner ticks it when the work really is done; counted open |
-| Inactive (web; Shelved on native clients) | folded | No activity for 48 hours and nothing running (see "Shelving"); not an explicit parked verdict |
+| Inactive | folded | No activity for 48 hours and nothing running (see "Shelving"); not an explicit parked verdict |
 | Done | folded by default | Non-cancelled closed (apart from that fresh unseen closed concern), accepted or superseded work immediately. Nothing open enters it through Seen: a finished turn the owner has seen waits in Check and close (#19378), and unaccepted `live` work never enters it merely through age or Seen |
 | Cancelled | folded by default | Cancelled work, with its cancellation reason; never counted as Done |
 
@@ -50,7 +50,7 @@ The first rule that holds wins.
 | :--- | :--- | :--- | :--- |
 | 0 | `cancelled` | The API cancellation projection or a legacy cancelled supervision state | Cancelled, with its reason; this wins over closed, accepted and agent states |
 | 1 | `failed_start` | The task's agent never started (`start_error`) | Waiting for you; Done once 48 hours passed |
-| 1a | `superseded` | Rule 1, and its row (see "Related to-dos") has a to-do that really finished: closed without a start error (#3713) | Done immediately, behind that to-do in the row, never leading it |
+| 1a | `superseded` | Rule 1, and a related non-cancelled, non-failed-start to-do covers the work: either an active/open replacement matching on work identity (PR URL, issue number or normalized title, never `plan_id` alone so multi-task siblings stay independent) or a finished to-do in the closed row (#3713, #21809) | Done immediately, behind that to-do in the row, never leading it |
 | 2 | `agent_asks` | An agent waits on the owner (question, approval, plan) or was cut off by a model error | Waiting for you |
 | 3 | `owner_decides` | Open, and the review says `user_check` (personal verification) or `needs_user`, or its ask is a decision or "cannot be done" | Waiting for you |
 | 4 | `agent_running` | An agent is working or starting | Working |
@@ -285,7 +285,7 @@ ahead. The user's own to-dos without agents (reminders, errands), ones due later
 shelve themselves. The last case remains open under Delivered · awaiting review until it is accepted or explicitly closed.
 An open concern never shelves either: it waits for its report, however long.
 
-- Shelved to-dos are folded under **Inactive** on web (**Shelved** on native clients), not counted as open, and not changed on the hub: nothing is deleted, closed
+- Shelved to-dos are folded under **Inactive** (the web and iOS since #21668; Android until #23483), not counted as open, and not changed on the hub: nothing is deleted, closed
   or released. Any new activity (an agent working, a report, a review, an edit) takes it out again at once.
 - **Restore** on a shelved row counts as activity now: the to-do goes back to its section and shelves again only after
   another 48 hours without a move. The restore is kept in this browser (`localStorage`, `persona.todos.restored`);

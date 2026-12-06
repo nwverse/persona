@@ -117,7 +117,7 @@ nonisolated struct APIError: LocalizedError, Sendable {
         }
         let text = businessMessage ?? (code == "internal" && status >= 500 && !showsNodeReason
             ? String(localized: "The service couldn't complete this request. Try again later. (HTTP \(status))") : message)
-        guard status >= 500, let requestID else { return text }
+        guard status >= 500, let requestID = requestID?.trimmingCharacters(in: .whitespacesAndNewlines), !requestID.isEmpty else { return text }
         return String(localized: "\(text) (request \(requestID))")
     }
     var code: String? {
@@ -136,6 +136,7 @@ nonisolated struct APIError: LocalizedError, Sendable {
         case "kb_unavailable": String(localized: "The knowledge base isn't ready yet. Try again shortly.")
         case "kb_read_only": String(localized: "The knowledge base is read-only. Change the assistant's configuration before editing or syncing recordings.")
         case "assistant_offline": String(localized: "The assistant is offline or restarting. Try again shortly.")
+        case "node_reconnecting": String(localized: "The connection to this computer just dropped and is reconnecting, so this request wasn't sent. Wait a few seconds and try again.")
         case "node_unreachable":
             fields["delivered"] == "none"
                 ? String(localized: "This computer is offline: Persona Link isn't running, or the computer is asleep.")
@@ -1924,6 +1925,9 @@ nonisolated struct APIClient: Sendable {
         /// supervisor started are listed there too. The value in effect, one for all of the user's devices; nil from a
         /// hub without the setting, which hides the switch and keeps them out of Recent, as before.
         var recentTaskChats: Bool?
+        /// The user's own order of the Assistant's conversations (#12017, #23285; `ConversationOrder`): ids, the named ones
+        /// first in this order. nil (empty: the hub leaves it out) is activity time, as from a hub without it.
+        var conversationOrder: [String]?
         /// The role a meeting recording starts with (#2981, docs/assistant/meeting-minutes.md「Attendance fields」): `off`,
         /// `listener` or `participant`; nil from a hub without attending.
         var meetingAttendanceDefault: String?
@@ -1995,12 +1999,17 @@ nonisolated struct APIClient: Sendable {
         var agentsHighlights: Bool?
         /// Follow-up messages sent while the assistant is replying (#3278, #23266): false = queue (default), true = send immediately; nil from an older hub.
         var interjectBackground: Bool?
+        /// Visual card presentation density (`"auto"`, `"compact"`, or `"text_only"`).
+        var visualAnswersDensity: String?
+        /// Phase 1 borderless HTML container + semantic theme token injection Lab switch.
+        var intelligentUIV1: Bool?
         enum CodingKeys: String, CodingKey {
             case launcher, cwd, conversations, timezone, main, leaders, manager, dashboards
             case defaultPermissionMode = "default_permission_mode"
             case machineID = "machine_id", mainMachineID = "main_machine_id", notes = "notes_effective", mainTasksQuiet = "main_tasks_quiet"
             case foldRoutineRelayReplies = "fold_routine_relay_replies"
             case mainBackgroundFolded = "main_background_folded", recentTaskChats = "recent_task_chats"
+            case conversationOrder = "conversation_order"
             case meetingAttendanceDefault = "meeting_attendance_default", timezonePicked = "timezone_picked"
             case mainSupervisesOwnTasks = "main_supervises_own_tasks", backgroundSupervisor = "background_supervisor"
             case meetingTranscriptionDefault = "meeting_transcription_default", meetingGlossary = "meeting_glossary"
@@ -2018,6 +2027,8 @@ nonisolated struct APIClient: Sendable {
             case orchestrationPolicy = "orchestration_policy"
             case agentsHighlights = "agents_highlights"
             case interjectBackground = "interject_background"
+            case visualAnswersDensity = "visual_answers_density"
+            case intelligentUIV1 = "intelligent_ui_v1"
         }
 
         /// Whether conversation `id` is the built-in background supervisor (#5083): listed with the scheduled tasks'
@@ -2151,6 +2162,8 @@ nonisolated struct APIClient: Sendable {
         var mainBackgroundFolded: Bool?
         var foldRoutineRelayReplies: Bool?
         var recentTaskChats: Bool?
+        /// The whole conversation order (#23285): `[]` goes back to activity time; nil leaves it as it is.
+        var conversationOrder: [String]?
         var meetingAttendanceDefault: String?
         var mainSupervisesOwnTasks: Bool?
         /// Hub transcription's settings (phase 5); `[]` clears the glossary. `meeting_transcription_ready` is read-only.
@@ -2183,12 +2196,16 @@ nonisolated struct APIClient: Sendable {
         var expectedAgentsHighlights: Bool?
         /// Follow-up messages sent while the assistant is replying (#3278, #23266): false = queue (default), true = send immediately.
         var interjectBackground: Bool?
+        /// Visual card presentation density (`"auto"`, `"compact"`, or `"text_only"`).
+        var visualAnswersDensity: String?
+        /// Phase 1 borderless HTML container + semantic theme token injection Lab switch.
+        var intelligentUIV1: Bool?
         enum CodingKeys: String, CodingKey {
             case launcher, timezone, notes, dashboards
             case machineID = "machine_id", mainTasksQuiet = "main_tasks_quiet", meetingAttendanceDefault = "meeting_attendance_default"
             case foldRoutineRelayReplies = "fold_routine_relay_replies"
             case mainBackgroundFolded = "main_background_folded", mainSupervisesOwnTasks = "main_supervises_own_tasks"
-            case recentTaskChats = "recent_task_chats"
+            case recentTaskChats = "recent_task_chats", conversationOrder = "conversation_order"
             case meetingTranscriptionDefault = "meeting_transcription_default", meetingGlossary = "meeting_glossary"
             case meetingTranscriptionExtension = "meeting_transcription_extension"
             case defaultPermissionMode = "default_permission_mode"
@@ -2205,6 +2222,8 @@ nonisolated struct APIClient: Sendable {
             case agentsHighlights = "agents_highlights"
             case expectedAgentsHighlights = "expected_agents_highlights"
             case interjectBackground = "interject_background"
+            case visualAnswersDensity = "visual_answers_density"
+            case intelligentUIV1 = "intelligent_ui_v1"
         }
     }
     /// Server-ranked Agents Highlights projection (`GET /api/v1/agents/highlights`, #18803, #18885).
@@ -2771,6 +2790,18 @@ nonisolated struct APIClient: Sendable {
             var r = $0
             r.interaction.group = group
             r.interaction.manager = r.interaction.manager ?? manager
+            return r
+        }
+    }
+
+    /// The cards of every session and how they ended (GET /api/v1/interactions/history without a session), newest
+    /// first, for the Inbox's History (#23025); a row this app can't read is left out.
+    func interactionHistory(limit: Int) async throws -> [InteractionRecord] {
+        struct Body: Decodable { var interactions: [Lossy<InteractionRecord>]? }
+        let rows = try await get("/api/v1/interactions/history", query: ["limit": String(limit)], as: Body.self)
+        return (rows.interactions ?? []).compactMap(\.value).map {
+            var r = $0
+            r.interaction.group = group
             return r
         }
     }
