@@ -1,0 +1,244 @@
+//go:build !assistant_shard || assistant_task
+
+package assistant
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/proto"
+)
+
+func ownerAnswerRoute(ctx context.Context, askedAt time.Time) context.Context {
+	return withTaskDecisionSend(withOwnerDecisionAnswer(ctx), askedAt)
+}
+
+func TestOwnerAnswerResumesStoppedTaskAgent(t *testing.T) {
+	for _, released := range []bool{false, true} {
+		name := "linked"
+		if released {
+			name = "released"
+		}
+		t.Run(name, func(t *testing.T) {
+			s, f := newQuietService(t)
+			c := stoppedBoxAgent("stop0001")
+			f.setSessions("box", c)
+			resumingNode(f)
+			todo := onBoxTask(t, s, c.SessionID, "conv1", false, "keep the original task")
+			if released {
+				now := time.Now()
+				s.todos.mu.Lock()
+				todo = *s.todos.todos[todo.ID]
+				todo.Agents[0].ReleasedAt = &now
+				s.todos.todos[todo.ID] = &todo
+				delete(s.todos.activeBySession, [2]string{"box", c.SessionID})
+				s.todos.mu.Unlock()
+			}
+			ctx := ownerAnswerRoute(t.Context(), time.Now())
+			item, err := s.relayToTask(ctx, todo.Origin, todo.ID,
+				"The owner chose: continue with the existing implementation.", "Use the original context", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if item.ID == "" {
+				t.Fatal("the resumed answer returned no feed item")
+			}
+			starts := startCalls(f)
+			if len(starts) != 1 || starts[0]["resume_session_id"] != c.SessionID ||
+				starts[0]["resume_automatic"] != true || !strings.Contains(starts[0]["prompt"].(string), "existing implementation") {
+				t.Fatalf("resume starts = %v", starts)
+			}
+			if len(sentToAgent(f)) != 0 {
+				t.Fatalf("a resumed answer also went through session.send: %v", sentToAgent(f))
+			}
+			items, _, _ := s.feed(context.Background(), todo.Origin, time.Time{})
+			var body routedFeedBody
+			var foundAnswer, resumeNote bool
+			for _, it := range items {
+				if it.Kind != feedRouted || it.Ref != todo.ID {
+					continue
+				}
+				var candidate routedFeedBody
+				_ = json.Unmarshal(it.Body, &candidate)
+				if candidate.Relay == routedRelay {
+					body, foundAnswer = candidate, true
+				}
+				if strings.Contains(string(it.Body), "同一个会话") {
+					resumeNote = true
+				}
+			}
+			if !foundAnswer || body.Answer != "Use the original context" ||
+				body.Delivery != "resumed_same_session" || body.SessionID != c.SessionID {
+				t.Fatalf("answer body = %+v, found = %v", body, foundAnswer)
+			}
+			if !resumeNote {
+				t.Fatal("task history lacks the same-session resume note")
+			}
+			current := todoNow(s, todo.ID)
+			if current.DoneAt != nil || len(current.Agents) != 1 || current.Agents[0].ReleasedAt != nil {
+				t.Fatalf("resume did not keep the original task supervised: %+v", current.Agents)
+			}
+		})
+	}
+}
+
+func TestDecisionCardHTTPOptionResumesOriginalSession(t *testing.T) {
+	s, f, todo, _, _ := conclusionService(t, false)
+	waitsForReview(t, s, f, todo.ID, "两种走法")
+	reviewTask(t, s, todo.ID, rolloutDecision())
+	c := stoppedBoxAgent(todo.Agents[0].SessionID)
+	f.setSessions("box", c)
+	resumingNode(f)
+	rec := answerAsk(s, todo.ID, map[string]string{"option": "直接全量"})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("answer status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	var resumes []map[string]any
+	for _, start := range startCalls(f) {
+		if start["resume_session_id"] != nil {
+			resumes = append(resumes, start)
+		}
+	}
+	if len(resumes) != 1 || resumes[0]["resume_session_id"] != c.SessionID {
+		t.Fatalf("card answer did not resume %s: %v", c.SessionID, resumes)
+	}
+	items, _, _ := s.feed(context.Background(), todo.Origin, time.Time{})
+	var found bool
+	for _, it := range items {
+		if it.Kind != feedRouted || it.Ref != todo.ID {
+			continue
+		}
+		var raw map[string]any
+		_ = json.Unmarshal(it.Body, &raw)
+		if raw["relay"] == routedRelay {
+			found = true
+			if raw["delivery"] != "resumed_same_session" {
+				t.Fatalf("card answer receipt = %v", raw)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("the resumed structured answer is absent from task history")
+	}
+}
+
+func TestOwnerAnswerLiveAgentStillUsesDirectSend(t *testing.T) {
+	s, f := newQuietService(t)
+	c := boxAgent("live0001")
+	f.setSessions("box", c)
+	todo := onBoxTask(t, s, c.SessionID, "conv1", false)
+	ctx := ownerAnswerRoute(t.Context(), time.Now())
+	if _, err := s.relayToTask(ctx, todo.Origin, todo.ID, "Apply the chosen option", "Apply", nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(startCalls(f)) != 0 || len(sentToAgent(f)) != 1 {
+		t.Fatalf("live route started %v and sent %v", startCalls(f), sentToAgent(f))
+	}
+}
+
+func TestOwnerAnswerResumeFailureRecordsTakeoverOnly(t *testing.T) {
+	s, f := newQuietService(t)
+	c := stoppedWithCause("userstop1", proto.StopUser)
+	f.setSessions("box", c)
+	resumingNode(f)
+	todo := onBoxTask(t, s, c.SessionID, "conv1", false)
+	before := len(startCalls(f))
+	_, err := s.relayToTask(ownerAnswerRoute(t.Context(), time.Now()), todo.Origin, todo.ID,
+		"Apply the owner's answer", "Apply", nil)
+	if !noAgentCanTake(err) {
+		t.Fatalf("expected the existing supervisor fallback, got %v", err)
+	}
+	if len(startCalls(f)) != before {
+		t.Fatalf("an owner-only stop was started anyway: %v", startCalls(f))
+	}
+	items, _, _ := s.feed(context.Background(), todo.Origin, time.Time{})
+	var takeover string
+	for _, it := range items {
+		if it.Kind != feedRouted || it.Ref != todo.ID {
+			continue
+		}
+		var body struct {
+			Text     string `json:"text"`
+			Delivery string `json:"delivery"`
+		}
+		_ = json.Unmarshal(it.Body, &body)
+		if body.Delivery == "supervisor_takeover" {
+			takeover = body.Text
+		}
+	}
+	if !strings.Contains(takeover, "主管/新 Agent 接手流程") || !strings.Contains(takeover, "stop cause is user") {
+		t.Fatalf("takeover reason = %q", takeover)
+	}
+}
+
+func TestVerificationFeedbackStartsSuccessorAfterDefiniteResumeRefusal(t *testing.T) {
+	s, f := newQuietService(t)
+	c := stoppedBoxAgent("stop0001")
+	f.setSessions("box", c)
+	todo := onBoxTask(t, s, c.SessionID, "conv1", false)
+	f.answerNode(DeviceSessionStart, func(_ string, raw json.RawMessage) (any, error) {
+		var params map[string]any
+		_ = json.Unmarshal(raw, &params)
+		if params["resume_session_id"] != nil {
+			return nil, errors.New("launcher is unavailable")
+		}
+		return map[string]any{"session": proto.Session{SessionID: "successor1", Agent: "claude"}}, nil
+	})
+	_, err := s.routeToTaskAs(ownerAnswerRoute(t.Context(), time.Now()), todo.Origin, todo.ID,
+		"Please fix the remaining test failure", "", "", func(cur Todo) bool { return cur.ID == todo.ID })
+	if err != nil {
+		t.Fatalf("verification feedback did not use its successor fallback: %v", err)
+	}
+	starts := startCalls(f)
+	if len(starts) != 2 || starts[0]["resume_session_id"] != c.SessionID || starts[1]["resume_session_id"] != nil {
+		t.Fatalf("expected one failed resume followed by one successor, got %v", starts)
+	}
+}
+
+func TestDeadlineDefaultDoesNotResumeStoppedAgent(t *testing.T) {
+	s, f := newQuietService(t)
+	c := stoppedBoxAgent("stop0001")
+	f.setSessions("box", c)
+	todo := onBoxTask(t, s, c.SessionID, "conv1", false)
+	ctx := withTaskDecisionSend(t.Context(), time.Now())
+	_, err := s.relayToTask(ctx, todo.Origin, todo.ID, "Default option", "Default", nil)
+	if !noAgentCanTake(err) {
+		t.Fatalf("default route error = %v", err)
+	}
+	if len(startCalls(f)) != 0 {
+		t.Fatalf("an automatic deadline default resumed the Agent: %v", startCalls(f))
+	}
+}
+
+func TestUncertainOwnerAnswerResumeDoesNotFallBack(t *testing.T) {
+	s, f := newQuietService(t)
+	c := stoppedBoxAgent("stop0001")
+	f.setSessions("box", c)
+	todo := onBoxTask(t, s, c.SessionID, "conv1", false)
+	f.answerNode(DeviceSessionStart, func(string, json.RawMessage) (any, error) { return nil, nodeAfterWrite })
+	_, err := s.relayToTask(ownerAnswerRoute(t.Context(), time.Now()), todo.Origin, todo.ID,
+		"Apply the answer once", "Apply", nil)
+	if err == nil || !sendUnknown(err) {
+		t.Fatalf("expected an uncertain write error, got %v", err)
+	}
+	if len(startCalls(f)) != 1 || len(sentToAgent(f)) != 0 {
+		t.Fatalf("uncertain resume started %v, sent %v", startCalls(f), sentToAgent(f))
+	}
+}
+
+func TestAnswerResumeTakeOverClassification(t *testing.T) {
+	if answerResumeCanTakeOver(nil) || answerResumeCanTakeOver(nodeAfterWrite) ||
+		answerResumeCanTakeOver(db.ErrTodoCompleted) || answerResumeCanTakeOver(db.ErrTodoNotFound) ||
+		answerResumeCanTakeOver(errAcceptStore) || answerResumeCanTakeOver(errSendNotKept{}) {
+		t.Fatal("uncertain or task-state failure was eligible for a second recovery path")
+	}
+	if !answerResumeCanTakeOver(errors.New("launcher unavailable")) {
+		t.Fatal("a definite pre-write refusal should fall back to supervisor handling")
+	}
+}

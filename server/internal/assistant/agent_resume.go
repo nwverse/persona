@@ -441,8 +441,18 @@ func (s *Service) resumeAndSend(ctx context.Context, self string, am Device, c p
 				s.logf("task %s: clear timed_out on resume: %v", t.ID, err)
 			}
 		}
-		if _, err := s.appendFeed(sctx, self, feedRouted, t.ID, map[string]string{"text": told, "from": routedFromAssistant,
-			"machine_id": am.ID, "session_id": c.SessionID}); err != nil {
+		body := map[string]string{"text": told, "from": routedFromAssistant,
+			"machine_id": am.ID, "session_id": c.SessionID}
+		if owner, ok := ownerAnswerContext(ctx); ok {
+			body["relay"] = owner.relay
+			if short := clip(oneLine(owner.answer), answeredLineMax); short != "" {
+				body["answer"] = short
+			}
+			body["delivery"] = "resumed_same_session"
+			var feedErr error
+			owner.item, feedErr = s.appendFeed(sctx, self, feedRouted, t.ID, body)
+			owner.feedErr = feedErr
+		} else if _, err := s.appendFeed(sctx, self, feedRouted, t.ID, body); err != nil {
 			s.logf("task %s: routed feed: %v", t.ID, err)
 		}
 		s.noteResume(sctx, self, t.ID, am.ID, c.SessionID, note)

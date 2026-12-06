@@ -1,0 +1,185 @@
+package assistant
+
+import (
+	"context"
+	"errors"
+	"fmt"
+
+	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/proto"
+)
+
+// resumeForOwnerAnswer tries the task's stopped Agent before an explicit owner answer is handed to its supervisor.
+// The second result says the answer was written to the task feed after a successful resume. A returned error may be
+// uncertain; the router then stops rather than risking a second start or a successor.
+func (s *Service) resumeForOwnerAnswer(ctx context.Context, t Todo, c proto.Session, text string,
+	guard func(Todo) bool, answer *ownerDecisionAnswer) (FeedItem, bool, error) {
+	if guard != nil {
+		cur, ok := s.todoNow(t.ID)
+		if !ok {
+			return FeedItem{}, false, db.ErrTodoNotFound
+		}
+		if !guard(cur) {
+			return FeedItem{}, false, db.ErrTodoCompleted
+		}
+	}
+	am, ok := s.device(ctx, c.MachineID)
+	if !ok || !am.Reachable {
+		return FeedItem{}, false, agentUnavailable("assistant-tasks.route_offline")
+	}
+	if current, ok := s.openTodoOfAgent(am.ID, c.SessionID); ok && current.ID != t.ID {
+		return FeedItem{}, false, fmt.Errorf("%s is already active on another open task %s", agentLabel(c), current.ID)
+	}
+	if current, ok := s.todoNow(t.ID); ok {
+		for _, a := range current.Agents {
+			if a.active() && (a.MachineID != c.MachineID || a.SessionID != c.SessionID) {
+				return FeedItem{}, false, fmt.Errorf("another Agent is still active on task %s", t.ID)
+			}
+		}
+	}
+	// A stopped row usually retains its task link. A released link must be reactivated before resumeAllowed's
+	// open-task supervision check and restored if this start definitely did not happen. The router has already
+	// established that this answer is for t and that no linked Agent can receive it, so the explicit agent_send
+	// "latest released Agent" restriction does not apply here.
+	relinked := false
+	if _, open := s.openTodoOfAgent(am.ID, c.SessionID); !open {
+		if err := s.relinkAgentForOwnerAnswer(ctx, t, c); err != nil {
+			return FeedItem{}, false, err
+		}
+		relinked = true
+	}
+	why := s.answerResumeWhy(ctx)
+	if err := s.resumeAllowed(ctx, t.Origin, am, c, why, nil, resumeReview{}); err != nil {
+		if relinked {
+			s.rollbackResumeTodo(context.WithoutCancel(ctx), t.ID, am.ID, c.SessionID)
+		}
+		return FeedItem{}, false, err
+	}
+	if guard != nil {
+		cur, ok := s.todoNow(t.ID)
+		if !ok {
+			if relinked {
+				s.rollbackResumeTodo(context.WithoutCancel(ctx), t.ID, am.ID, c.SessionID)
+			}
+			return FeedItem{}, false, db.ErrTodoNotFound
+		}
+		if !guard(cur) {
+			if relinked {
+				s.rollbackResumeTodo(context.WithoutCancel(ctx), t.ID, am.ID, c.SessionID)
+			}
+			return FeedItem{}, false, db.ErrTodoCompleted
+		}
+	}
+	params := map[string]any{"session_id": c.SessionID, "text": text}
+	if askedAt, ok := taskDecisionSend(ctx); ok {
+		params["client_msg_id"] = decisionSendClientMsgID(t.ID, askedAt, c.SessionID, text)
+	}
+	_, err := s.resumeAndSend(ctx, t.Origin, am, c, params, why, text, "", nil)
+	if err != nil {
+		if relinked && !startResultUnknown(err) {
+			s.rollbackResumeTodo(context.WithoutCancel(ctx), t.ID, am.ID, c.SessionID)
+		}
+		return FeedItem{}, false, err
+	}
+	if answer.feedErr != nil {
+		return FeedItem{}, true, wordsSent{answer.feedErr}
+	}
+	return answer.item, true, nil
+}
+
+// ownerAnswerResumeCandidate resolves the latest non-dismissed task link even after the active link was released or
+// omitted from the machine's list. It never chooses a subagent. The node's own resume guards remain authoritative.
+func (s *Service) ownerAnswerResumeCandidate(ctx context.Context, t Todo) (proto.Session, bool) {
+	for i := len(t.Agents) - 1; i >= 0; i-- {
+		a := t.Agents[i]
+		if a.DismissedAt != nil {
+			continue
+		}
+		c, id, ok := s.resolveTaskSession(ctx, a.MachineID, a.SessionID)
+		if !ok || c.IsSubagent {
+			continue
+		}
+		c.MachineID, c.SessionID = a.MachineID, id
+		if c.Cwd == "" {
+			c.Cwd = a.Cwd
+		}
+		if c.Agent == "" {
+			c.Agent = a.Agent
+		}
+		return c, true
+	}
+	return proto.Session{}, false
+}
+
+// relinkAgentForOwnerAnswer reactivates the exact session selected by the router. It deliberately does not revive a
+// dismissed link: dismissal is an explicit removal. The normal task-state and ownership guards still apply.
+func (s *Service) relinkAgentForOwnerAnswer(ctx context.Context, t Todo, c proto.Session) error {
+	var link *TodoAgent
+	for i := range t.Agents {
+		a := &t.Agents[i]
+		if a.MachineID == c.MachineID && a.SessionID == c.SessionID && a.DismissedAt == nil {
+			link = a
+			break
+		}
+	}
+	if link == nil {
+		return agentUnavailable("assistant-tasks.route_no_agent")
+	}
+	if err := othersTask(c, t, t.Origin); err != nil {
+		return err
+	}
+	if t.DoneAt != nil {
+		return db.ErrTodoCompleted
+	}
+	for _, a := range t.Agents {
+		if a.active() && (a.MachineID != c.MachineID || a.SessionID != c.SessionID) {
+			return fmt.Errorf("another Agent is still active on this task; do not resume a second one")
+		}
+	}
+	agentName := c.Agent
+	if agentName == "" {
+		agentName = link.Agent
+	}
+	if err := s.linkTodoAgentWithSource(ctx, t.ID, c.MachineID, c.SessionID, link.Title, link.Cwd, agentName,
+		"", "answer_resume", "resume"); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (s *Service) answerResumeWhy(ctx context.Context) string {
+	return i18n.T(s.lang(ctx), "assistant-tasks.answer_resume_why")
+}
+
+// noteAnswerTakeover records why the owner's answer could not stay with the original session. The supervisor handoff
+// itself remains the existing decisionNotDelivered path; this line only explains the recovery choice in task history.
+func (s *Service) noteAnswerTakeover(ctx context.Context, conversation, todoID string, c proto.Session, cause error) {
+	lang := s.lang(ctx)
+	reason := clip(oneLine(i18n.Localize(cause, lang)), 240)
+	if reason == "" {
+		reason = "the original session could not be resumed"
+	}
+	_, _ = s.appendFeed(context.WithoutCancel(ctx), conversation, feedRouted, todoID, map[string]string{
+		"text":       i18n.T(lang, "assistant-tasks.answer_takeover_note", i18n.Args{"reason": reason}),
+		"from":       routedFromAssistant,
+		"delivery":   "supervisor_takeover",
+		"machine_id": c.MachineID, "session_id": c.SessionID,
+	})
+}
+
+// answerResumeCanTakeOver excludes state/store failures and uncertain writes from the supervisor fallback. A coded
+// node refusal is a definite "nothing started" for session.start and is exactly when a replacement may be considered.
+func answerResumeCanTakeOver(err error) bool {
+	if err == nil || sendUnknown(err) || startResultUnknown(err) {
+		return false
+	}
+	var notKept errSendNotKept
+	if errors.As(err, &notKept) {
+		return false
+	}
+	if errors.Is(err, db.ErrTodoCompleted) || errors.Is(err, db.ErrTodoNotFound) || errors.Is(err, errAcceptStore) {
+		return false
+	}
+	return true
+}
