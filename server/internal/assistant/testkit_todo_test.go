@@ -1181,7 +1181,7 @@ func newOutboxHub(t *testing.T) *outboxHub {
 				if err := json.Unmarshal(params, &n); err != nil {
 					return nil, &rpc.Error{Code: bus.CodeInvalidParams, Message: err.Error()}
 				}
-				h.take("push " + n.Notification.ID)
+				h.take(itemString(assistantwire.OutboxItem{Notification: &n.Notification}))
 				return h.notifyReply, nil
 			case assistantwire.MethodOutbox:
 				if h.legacy {
@@ -1215,8 +1215,11 @@ func newOutboxHub(t *testing.T) *outboxHub {
 }
 
 func itemString(it assistantwire.OutboxItem) string {
-	if it.Notification != nil {
-		return "push " + it.Notification.ID
+	if n := it.Notification; n != nil {
+		if n.Kind == assistantwire.NotifyReply {
+			return "reply " + n.ID
+		}
+		return "push " + n.ID
 	}
 	var m struct {
 		Type string `json:"type"`
@@ -3106,6 +3109,35 @@ func manyTodosOn(n int, o Options) *Service {
 	tb.mu.Unlock()
 	b.mu.Unlock()
 	return s
+}
+
+func mustCreateTodo(t testing.TB, ctx context.Context, s *Service, title, notes string) Todo {
+	t.Helper()
+	todo, err := s.createTodo(ctx, title, notes, "conv1", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return todo
+}
+
+func mustAddTodoBlocker(t testing.TB, ctx context.Context, s *Service, todoID, kind, targetRef, condition string) *db.TodoBlockerRow {
+	t.Helper()
+	row, err := s.AddTodoBlocker(ctx, todoID, kind, targetRef, condition)
+	if err != nil || row == nil {
+		t.Fatalf("add blocker for %s: row=%+v err=%v", todoID, row, err)
+	}
+	return row
+}
+
+type blockerUpsertTestStore interface {
+	UpsertTodoBlocker(context.Context, db.TodoBlockerRow) (*db.TodoBlockerRow, error)
+}
+
+func mustUpsertTodoBlocker(t testing.TB, ctx context.Context, st blockerUpsertTestStore, row db.TodoBlockerRow) {
+	t.Helper()
+	if _, err := st.UpsertTodoBlocker(ctx, row); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // todoTestDB is a clean database for the tests that need Postgres; they skip without one.
