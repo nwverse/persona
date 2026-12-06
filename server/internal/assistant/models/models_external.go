@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/devicelist"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -94,6 +95,14 @@ func externalInventoryCode(err error) string {
 // handshake must attest an enabled local registry before this source-only RPC is sent.
 func (c *Component) listExternalLaunchers(ctx context.Context, d assistantwire.Device, refresh bool) (LauncherListing, error) {
 	var res LauncherListing
+	if live, cached := devicelist.LiveContext(ctx); cached {
+		// The display snapshot can be older than the node's authenticated advertisement.
+		fresh, ok := c.host.Device(c.host.WithoutRequestDeviceMemo(live), d.ID)
+		if !ok {
+			return res, &rpc.Error{Code: "adapter_target_not_found", Message: "adapter_target_not_found"}
+		}
+		d = fresh
+	}
 	if !d.ExternalInventory {
 		return res, &rpc.Error{Code: "adapter_disabled", Message: "adapter_disabled"}
 	}

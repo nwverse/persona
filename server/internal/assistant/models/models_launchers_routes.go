@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/devicelist"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -22,12 +23,12 @@ import (
 
 func (c *Component) LauncherRoutes() {
 	c.host.Handle("GET /api/v1/launchers", func(w http.ResponseWriter, r *http.Request) {
-		ctx, cancel := context.WithTimeout(r.Context(), LauncherSyncTimeout+5*time.Second)
+		ctx, cancel := context.WithTimeout(devicelist.WithCachedDevices(r.Context()), LauncherSyncTimeout+5*time.Second)
 		defer cancel()
 		// A last-seen snapshot answers at once; a first-ever list still fills before it answers.
 		zshrc, cached := c.ZshrcLaunchersLastSeen(ctx)
 		if cached {
-			c.RefreshZshrcLaunchers(r.Context())
+			c.RefreshZshrcLaunchers(ctx)
 		} else {
 			zshrc = c.ZshrcLaunchers(ctx, true)
 		}
@@ -517,7 +518,7 @@ func (c *Component) MachineLauncherRoutes() {
 	c.host.Handle("GET /api/v1/machines/{mid}/launchers", func(w http.ResponseWriter, r *http.Request) {
 		ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 		defer cancel()
-		ctx = c.host.WithRequestDeviceMemo(ctx)
+		ctx = c.host.WithRequestDeviceMemo(devicelist.WithCachedDevices(ctx))
 		mid := r.PathValue("mid")
 		d, ok := c.host.Device(ctx, mid)
 		if !ok {
@@ -646,7 +647,7 @@ func (c *Component) MachineLauncherRoutes() {
 		apierr.WriteJSON(w, out)
 	})
 	c.host.Handle("GET /api/v1/machines/{mid}/launchers/{name}/models", func(w http.ResponseWriter, r *http.Request) {
-		ctx, cancel := context.WithTimeout(WithLauncherPurpose(r.Context(), r.URL.Query().Get("purpose")), 70*time.Second)
+		ctx, cancel := context.WithTimeout(WithLauncherPurpose(devicelist.WithCachedDevices(r.Context()), r.URL.Query().Get("purpose")), 70*time.Second)
 		defer cancel()
 		mid := r.PathValue("mid")
 		if _, ok := c.host.Device(ctx, mid); !ok {
@@ -703,6 +704,8 @@ func (c *Component) pickMachine(ctx context.Context, has []string, want string) 
 func (c *Component) providerModels(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 70*time.Second)
 	defer cancel()
+	// Share a live inventory within this request: pickMachine chooses which node receives the query.
+	ctx = c.host.WithRequestDeviceMemo(ctx)
 	name, ok := strings.CutPrefix(r.PathValue("id"), "launcher.")
 	if !ok || name == "" {
 		apierr.Write(w, http.StatusNotFound, i18n.Err("assistant-models_launchers.err_no_models"))
