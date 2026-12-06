@@ -86,6 +86,10 @@ public final class HubClient {
         return !segments.contains { $0 == "." || $0 == ".." || $0.lowercased().hasPrefix("%2e") }
     }
 
+    /// A new id for one send's `client_msg_id` / `client_id` (`hub.clientID`). Every call is new: the hub and the
+    /// node take a repeated id as a retry of the same send for ten minutes and deliver it once.
+    public static func newClientID() -> String { UUID().uuidString.lowercased() }
+
     /// Text percent-encoded as one query value (`hub.query`): only unreserved characters stay, so `&`, `=`, `+`, `#`
     /// and spaces in what the user typed cannot change the request.
     public static func queryValue(_ text: String) -> String {

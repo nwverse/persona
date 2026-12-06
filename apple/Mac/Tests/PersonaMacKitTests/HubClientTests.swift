@@ -36,6 +36,12 @@ final class HubClientTests: XCTestCase {
         XCTAssertFalse(HubClient.isAllowed("/api/v1/../x?q=https://example.com"))
     }
 
+    func testEveryClientIDIsNew() {
+        let ids = (0..<100).map { _ in HubClient.newClientID() }
+        XCTAssertFalse(ids.contains(""))
+        XCTAssertEqual(Set(ids).count, ids.count)
+    }
+
     func testQueryValuesAreEncoded() throws {
         XCTAssertEqual(HubClient.queryValue("https://example.com/a?b=1&c#d"), "https%3A%2F%2Fexample.com%2Fa%3Fb%3D1%26c%23d")
         XCTAssertEqual(HubClient.queryValue("a b+c"), "a%20b%2Bc")

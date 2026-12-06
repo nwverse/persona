@@ -9,7 +9,6 @@ import PersonaMacLoom
 @MainActor
 final class HostLibraries {
     weak var controller: AppController?
-    let clientID = UUID().uuidString
 
     init(controller: AppController) {
         self.controller = controller
@@ -23,8 +22,8 @@ final class HostLibraries {
                 self?.hub(method, args, call)
             }
         }
-        let id = clientID
-        libs.implement("hub.clientID") { _ in .string(id) }
+        // a new id on every call: the hub and node treat a repeated client_msg_id as a retry of the same send
+        libs.implement("hub.clientID") { _ in .string(HubClient.newClientID()) }
         libs.implement("hub.query") { args in .string(HubClient.queryValue(args.first?.asString ?? "")) }
         libs.implementAction("app.open") { [weak self] args, _ in
             if let path = args.first?.asString { self?.controller?.open(path: path) }
