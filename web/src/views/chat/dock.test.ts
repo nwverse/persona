@@ -4,12 +4,12 @@ import { AWAIT_MS, awaitingTurn, cardFold, cardLine, DOCK_MAX, INPUT_MAX, nextWa
 
 describe("visibleShare", () => {
   it("is a share of the visible height, capped when asked", () => {
-    expect(visibleShare(0.55)).toBe("calc(var(--kb-h) * 0.55)");
+    expect(visibleShare(0.68, 720)).toBe("min(720px, calc(var(--kb-h) * 0.68))");
     expect(visibleShare(0.35, 240)).toBe("min(240px, calc(var(--kb-h) * 0.35))");
   });
 
-  it("keeps the dock to about half, the text box to 240px or a third of what is visible", () => {
-    expect(DOCK_MAX).toBe("calc(var(--kb-h) * 0.55)");
+  it("keeps the decision dock within its viewport cap, the text box to 240px or a third of what is visible", () => {
+    expect(DOCK_MAX).toBe("min(720px, calc(var(--kb-h) * 0.68))");
     expect(INPUT_MAX).toBe("min(240px, calc(var(--kb-h) * 0.35))");
     expect(PLAN_MAX).toBe("calc(var(--kb-h) * 0.4)");
   });

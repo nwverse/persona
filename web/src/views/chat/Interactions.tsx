@@ -255,7 +255,7 @@ export function Card({ title, titleContent, kicker, onDismiss, skip, busy, child
 export function OptionLabel({ label }: { label: string }) {
   const shown = optionDisplay(label);
   return (
-    <span className="block text-[13px] text-ink">
+    <span className="block text-[14px] leading-snug text-ink">
       {shown.text}
       {shown.recommended && <RecommendedTag />}
     </span>
@@ -559,7 +559,7 @@ export function QuestionCard({ ix, canApprove, onAnswer }: { ix: Interaction; ca
             aria-label={t("chat-interactions.custom_answer")}
             // focused in a box that scrolls, it lands clear of the card's sticky answer row below and of a sticky title
             // above (the assistant's Pending tray), rather than under either
-            className="min-w-0 flex-1 scroll-my-14 bg-transparent text-[13px] text-ink outline-none placeholder:text-ink-3"
+            className="min-w-0 flex-1 scroll-my-14 bg-transparent text-[14px] leading-snug text-ink outline-none placeholder:text-ink-3"
           />
         </label>
       </div>
