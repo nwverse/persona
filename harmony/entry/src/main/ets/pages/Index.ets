@@ -687,7 +687,7 @@ struct Index {
           if (row.kind === 'session' && this.model.section !== 0) this.changeSection(0);
           this.openLinkedResource(row);
         },
-        onLink: (address: string) => this.openReader(address),
+        onLink: (address: string) => this.openReader(address), onScopedLink: (address: string, manager: string) => this.openReader(address, manager),
         onCreateAgent: (row: ResourceRow) => { this.activityVisible = false; this.prepareAgent(row); } })
     }
   }
@@ -6718,7 +6718,7 @@ struct Index {
         if (this.targetReady(name, param)) AssistantDetailPage({ onOpenTriage: () => { if (this.activeChild === this.childKey(name, param)) this.openSettings('triage', true); }, model: this.detailModel, active: this.activeChild === this.childKey(name, param), itemId: Wire.text(this.routeRow(param).data(), 'assistant_item_id'), kind: Wire.text(this.routeRow(param).data(), 'assistant_item_kind'), onOpenResource: (row: ResourceRow) => this.openFrom(name, param, row), onLink: (address: string) => this.openReader(address), onScopedLink: (address: string, manager: string) => this.openReader(address, manager) })
         else this.targetLoading(name, param)
       } else if (name === 'settings' && (this.settingsKind(param) === 'phone' || this.settingsKind(param) === 'voice')) {
-        if (!NavigationContext.from(name, param as string).scoped || this.targetReady(name, param)) DevicePage({ model: this.settingsModel(param), page: this.settingsKind(param), active: this.activeChild === this.childKey(name, param), onLeave: (owner: ClientModel) => this.restoreDeviceOwner(owner), onLink: (address: string) => this.openReader(address), onOpenVoiceSettings: (settingsPage: string, row: ResourceRow) => { if (this.activeChild === this.childKey(name, param)) this.openSettingsDetail(settingsPage, row); } })
+        if (!NavigationContext.from(name, param as string).scoped || this.targetReady(name, param)) DevicePage({ model: this.settingsModel(param), page: this.settingsKind(param), active: this.activeChild === this.childKey(name, param), onLeave: (owner: ClientModel) => this.restoreDeviceOwner(owner), onLink: (address: string) => this.openReader(address), onScopedLink: (address: string, manager: string) => this.openReader(address, manager), onOpenVoiceSettings: (settingsPage: string, row: ResourceRow) => { if (this.activeChild === this.childKey(name, param)) this.openSettingsDetail(settingsPage, row); } })
         else this.targetLoading(name, param)
       } else if (name === 'settings' && this.settingsKind(param) === 'phone_knowledge_selection') {
         PhoneKnowledgeSelection({model:this.settingsModel(param)})

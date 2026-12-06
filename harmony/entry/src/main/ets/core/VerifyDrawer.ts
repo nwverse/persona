@@ -4,8 +4,14 @@
  * summary sentences first, then deliverables, goal, and collapsed verification checks.
  */
 
-import type { CardDeliverableInput, CardDeliverableLink } from './CardLinks.ts';
-import { normalizeCardDeliverableLinks } from './CardLinks.ts';
+import type {
+  CardDeliverableInput,
+  CardDeliverableKind,
+  CardDeliverableKindValue,
+  CardDeliverableLink,
+  UnknownCardDeliverableKind
+} from './CardLinks.ts';
+import { isKnownCardDeliverableKind, normalizeCardDeliverableLinks } from './CardLinks.ts';
 
 export type VerifyDeliverableKind = 'link' | 'file' | 'image';
 
@@ -42,6 +48,22 @@ function asRecord(value: Object | undefined): Record<string, Object> | undefined
 
 function asText(value: Object | undefined): string {
   return typeof value === 'string' ? value.trim() : '';
+}
+
+function forwardableDeliverableKind(rawKind: Object | undefined): CardDeliverableKind | undefined {
+  if (typeof rawKind === 'string') {
+    const trimmed = rawKind.trim();
+    return isKnownCardDeliverableKind(trimmed) ? (trimmed as CardDeliverableKindValue) : undefined;
+  }
+  const obj = asRecord(rawKind);
+  if (obj) {
+    const unknownText = asText(obj['unknown']);
+    if (unknownText) {
+      const preserved: UnknownCardDeliverableKind = { unknown: unknownText };
+      return preserved;
+    }
+  }
+  return undefined;
 }
 
 function stripInlineMarkdown(input: string): string {
@@ -255,7 +277,7 @@ export function buildVerifyDrawerContent(
       structuredInputs.push({
         label,
         url: urlOrHref,
-        kind: asText(rec['kind'])
+        kind: forwardableDeliverableKind(rec['kind'])
       });
     }
   }

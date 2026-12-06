@@ -1037,7 +1037,7 @@ export struct CoreTasksView {
           .borderRadius(PhoneStyle.cardRadius)
         }
 
-        if (d.gates.length > 0 || d.links.length > 0 || d.criteriaCount > 0 || d.roundsCount > 0) {
+        if (d.gates.length > 0 || d.links.length > 0 || (d.deliverableLinks && d.deliverableLinks.length > 0) || d.criteriaCount > 0 || d.roundsCount > 0) {
           Column({ space: Tokens.spaceXs }) {
             if (d.criteriaCount > 0) {
               Text(tr('core_tasks_criteria_summary')

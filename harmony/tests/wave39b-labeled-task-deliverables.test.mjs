@@ -402,6 +402,30 @@ test('TodoDecisions, TodoDetail, CoreTasks, and VerifyDrawer integrate deliverab
   assert.equal(kernelDetail.decisions[0].links?.[0].label, 'Canary Dashboard');
   assert.equal(kernelDetail.deliverableLinks?.length, 2);
 
+  const kernelDetailOnlyDeliverables = parseCoreTaskDetailResponse({
+    task: {
+      id: 'kt-only-deliv',
+      manager: 'mac-mini',
+      title: 'Deliverables only task',
+      phase: 'done',
+      ask: {
+        links: [{ label: 'Ask Summary', url: 'https://example.com/ask-summary', kind: 'report' }]
+      }
+    },
+    links: [
+      { kind: 'diff', label: 'Unidentified Link', url: 'https://example.com/unidentified-diff' }
+    ]
+  });
+  assert.ok(kernelDetailOnlyDeliverables);
+  assert.equal(kernelDetailOnlyDeliverables.links.length, 0);
+  assert.equal(kernelDetailOnlyDeliverables.gates.length, 0);
+  assert.equal(kernelDetailOnlyDeliverables.criteriaCount, 0);
+  assert.equal(kernelDetailOnlyDeliverables.roundsCount, 0);
+  assert.deepEqual(
+    kernelDetailOnlyDeliverables.deliverableLinks?.map((x) => `${x.label}:${x.knownKind}`),
+    ['Ask Summary:report', 'Unidentified Link:diff']
+  );
+
   const drawer = buildVerifyDrawerContent(
     {
       id: 'todo-drawer',
@@ -415,13 +439,27 @@ test('TodoDecisions, TodoDetail, CoreTasks, and VerifyDrawer integrate deliverab
       title: 'Multi-repo review',
       deliverables: [
         { label: 'Preview Shot', path: '/tmp/shot.png', kind: 'image' },
-        { label: 'Repo B Report', url: 'https://example.com/b', kind: 'report' }
+        { label: 'Inline Web Link', url: 'https://example.com/web-link', kind: 'link' },
+        { label: 'Raw Screenshot', url: 'https://example.com/screen.png', kind: 'image' },
+        { label: 'Log File', url: 'https://example.com/build.log', kind: 'file' },
+        { label: 'Repo B Report', url: 'https://example.com/b', kind: 'report' },
+        { label: 'Future Wire', url: 'https://example.com/future', kind: { unknown: 'telemetry' } }
       ]
     }
   );
-  assert.equal(drawer.deliverables.length, 2);
-  assert.equal(drawer.deliverableLinks.length, 2);
-  assert.deepEqual(drawer.deliverableLinks.map((x) => x.label), ['Repo A', 'Repo B Report']);
+  assert.equal(drawer.deliverables.length, 6);
+  assert.equal(drawer.deliverableLinks.length, 6);
+  assert.deepEqual(
+    drawer.deliverableLinks.map((x) => [x.label, x.knownKind || '', x.unknownKind]),
+    [
+      ['Repo A', 'diff', ''],
+      ['Inline Web Link', '', ''],
+      ['Raw Screenshot', '', ''],
+      ['Log File', '', ''],
+      ['Repo B Report', 'report', ''],
+      ['Future Wire', '', 'telemetry']
+    ]
+  );
 });
 
 test('4-locale wave39_deliverables.json strings match in keys and have zero collisions', () => {
@@ -483,6 +521,8 @@ test('UI components wire CardLinksView and DelegateNotes across escalated permis
   assert.match(interactionFormSrc, /this\.permissionOutboundSection\(\)\s*DelegateNotes\(/);
   assert.match(interactionFormSrc, /else if \(this\.request\.kind==='plan'\)\s*\{\s*Column\(\{ space: 10 \}\)\s*\{\s*DelegateNotes\(/);
   assert.match(interactionFormSrc, /openDeliverableLink\(address:\s*string\)/);
+  assert.match(interactionFormSrc, /openUrl\(\): void \{[\s\S]*?this\.openDeliverableLink\(address\);/);
+  assert.match(interactionFormSrc, /MarkdownText\(\{ text: this\.taskPlanSource\(\), chatReply: true, onLink: \(address: string\) => this\.openDeliverableLink\(address\) \}\)/);
 
   const verifySheetSrc = readEts('components/VerifyDrawerSheet.ets');
   assert.match(verifySheetSrc, /sanitizeCardDeliverableUrl\(deliv\.target,\s*todoId\)/);
@@ -493,6 +533,7 @@ test('UI components wire CardLinksView and DelegateNotes across escalated permis
 
   const coreTasksSrc = readEts('components/CoreTasksView.ets');
   assert.match(coreTasksSrc, /\(dec\.links \|\| \[\]\)\.map/);
+  assert.match(coreTasksSrc, /d\.gates\.length > 0 \|\| d\.links\.length > 0 \|\| \(d\.deliverableLinks && d\.deliverableLinks\.length > 0\) \|\| d\.criteriaCount > 0 \|\| d\.roundsCount > 0/);
   assert.match(coreTasksSrc, /this\.openTaskLink\(address,\s*d\.task\.manager\)/);
 
   const todoDecisionsSrc = readEts('components/TodoDecisionsSection.ets');
@@ -501,10 +542,20 @@ test('UI components wire CardLinksView and DelegateNotes across escalated permis
   const todoWorkspaceSrc = readEts('models/TodoWorkspace.ets');
   assert.equal(/rawDeliverableLinks/.test(todoWorkspaceSrc), false);
 
+  const phoneBgActivitySrc = readEts('components/PhoneBackgroundActivity.ets');
+  assert.match(phoneBgActivitySrc, /@Event onScopedLink\?: \(address: string, manager: string\) => void;/);
+  assert.match(phoneBgActivitySrc, /TodoWorkspacePage\(\{[\s\S]*onScopedLink:/);
+
+  const devicePageSrc = readEts('components/DevicePage.ets');
+  assert.match(devicePageSrc, /@Event onScopedLink\?: \(address: string, manager: string\) => void;/);
+  assert.match(devicePageSrc, /InteractionDecisionForm\(\{[\s\S]*onScopedLink:/);
+
   const indexSrc = readEts('pages/Index.ets');
   assert.match(indexSrc, /assistantCardResource\(address,\s*this\.model\.profile\.id,\s*manager \|\|/);
   assert.match(indexSrc, /this\.model\.pendingXiaoYiRoute = JSON\.stringify\(xiaoYiRoute\)/);
   assert.match(indexSrc, /onScopedLink:\s*\(address:\s*string,\s*manager:\s*string\)\s*=>\s*this\.openReader\(address,\s*manager\)/);
+  assert.match(indexSrc, /PhoneBackgroundActivity\(\{[\s\S]*onScopedLink:\s*\(address:\s*string,\s*manager:\s*string\)\s*=>\s*this\.openReader\(address,\s*manager\)/);
+  assert.match(indexSrc, /DevicePage\(\{[\s\S]*onScopedLink:\s*\(address:\s*string,\s*manager:\s*string\)\s*=>\s*this\.openReader\(address,\s*manager\)/);
   assert.ok(indexSrc.split('\n').length < 7450, `Index.ets expected < 7450 lines, got ${indexSrc.split('\n').length}`);
 
   const convSrc = readEts('components/Conversation.ets');
