@@ -534,7 +534,7 @@ function PaletteWithFiles(props: PaletteWithRuntimeProps) {
   const machinePanes = useMemo<MachinePanes[]>(
     () =>
       machines.flatMap((m) =>
-        trees[m.id] ? [{ mid: m.id, machine: machineWithHub(m.id, machines as Machine[]), spaces: buildTerminalTree(trees[m.id], bySession[m.id] ?? []), sessionIds: new Set((bySession[m.id] ?? []).map((x) => x.session_id)) }] : [],
+        trees[m.id] ? [{ mid: m.id, machine: machineWithHub(m.id, machines as Machine[]), spaces: buildTerminalTree(trees[m.id], bySession[m.id] ?? []), sessionIds: new Set((bySession[m.id] ?? []).map((x) => x.session_id)), homeSpace: trees[m.id].hosts.some((h) => h.abilities?.home_space === true) }] : [],
       ),
     [machines, trees, bySession],
   );
@@ -805,7 +805,7 @@ function PaletteView({
     all.sort((a, b) => b.score - a.score || (agentSearch && a.kind === "session" && b.kind === "session" && !a.hit.assistant && !b.hit.assistant
       ? agentSearch.runtimeOrder(a.hit.s, b.hit.s) : byTime(b.at, a.at)));
     const mail = (operators ? [] : inboxHits(inboxItems.filter((it) => !isDone(it)), text)).map((h) => ({ kind: "inbox" as const, key: h.key, hit: h, score: h.score }));
-    const goRows = (operators ? [] : placeHits(homeOn && agentSearch ? [...places, ...agentSearch.terminalPlaces(machines, text)] : places, text)).map((h) => ({ kind: "place" as const, key: h.key, hit: h, score: h.score }));
+    const goRows = (operators ? [] : placeHits(homeOn && agentSearch ? [...places, ...agentSearch.terminalPlaces(machines, machinePanes, text)] : places, text)).map((h) => ({ kind: "place" as const, key: h.key, hit: h, score: h.score }));
     const savedRows: Row[] = !query && !saved.state.unsupported ? (saved.state.document?.searches ?? []).slice(0, 5).map((item) => ({ kind: "saved", key: `saved:${item.id}`, item })) : [];
     // Loaded runtime pages stay reachable; unrelated local groups retain their existing cap.
     let others = 0;
@@ -831,7 +831,7 @@ function PaletteView({
       ...(back ? [{ id: "app:previous-chat", title: t("palette.previous_chat"), detail: chatTitle(back.s, back.to.name === "persona", false, preferTab), section: SCOPE_LABEL.global, icon: "undo" as const, keywords: "back previous last recent 返回 上一个 最近", run: () => go(back.to) }] : []), // i18n-ignore: search words in both languages, as PLACE_WORDS
       { id: "app:new-agent", title: t("palette.new_agent"), section: SCOPE_LABEL.global, icon: "plus", keywords: "new agent", run: onNewAgent },
       { id: "app:new-conversation", title: t("palette.new_conversation"), section: SCOPE_LABEL.global, icon: "chat", keywords: "persona new", run: () => go({ name: "persona-new" }) },
-      ...(homeOn && agentSearch ? agentSearch.terminalCommands(machines, SCOPE_LABEL.global, go) : []),
+      ...(homeOn && agentSearch ? agentSearch.terminalCommands(machines, machinePanes, SCOPE_LABEL.global, go) : []),
     ];
     const ctxCmds = controlledContextCommands === undefined
       ? contextCommands({ route, pane })
@@ -841,7 +841,7 @@ function PaletteView({
     const all = [...ctxCmds, ...appCommands({ bindings, available, run, machines: machines.map((m) => ({ id: m.id, name: m.name })), shortcuts: SHORTCUTS, scopeLabels: SCOPE_LABEL, extra })];
     return filterCommands(all, text).map((cmd) => ({ kind: "command" as const, key: cmd.id, cmd }));
     // eslint-disable-next-line react-hooks/exhaustive-deps -- `route` is parsed anew each render; its path says it all
-  }, [open, mode, text, controlledCommands, controlledContextCommands, isCommandAvailable, onRunCommand, bindings, machines, homeOn, agentSearch, pane?.mid, pane?.sid, formatHref(route), onNewAgent, recentChats, sessions, assistant, preferTab, nodeCommandsToken, go, notify, resolveConversationRoute]);
+  }, [open, mode, text, controlledCommands, controlledContextCommands, isCommandAvailable, onRunCommand, bindings, machines, machinePanes, homeOn, agentSearch, pane?.mid, pane?.sid, formatHref(route), onNewAgent, recentChats, sessions, assistant, preferTab, nodeCommandsToken, go, notify, resolveConversationRoute]);
   const shown = useMemo(() => (mode === "command" ? commands : [...hits, ...files.rows]), [mode, commands, hits, files.rows]);
 
   // Saved shortcuts can arrive or move while the palette is open. Keep the highlighted identity rather than

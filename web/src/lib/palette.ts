@@ -189,6 +189,8 @@ export interface MachinePanes {
   spaces: readonly TermSpace[];
   /** Session ids of the machine: an agent pane that is one of them is found as a conversation, not twice. */
   sessionIds: ReadonlySet<string>;
+  /** A host there keeps the computer's home space (`abilities.home_space`): ⌘K offers the Terminal page on it. Unset: not said. */
+  homeSpace?: boolean;
 }
 
 export interface TerminalHit {
