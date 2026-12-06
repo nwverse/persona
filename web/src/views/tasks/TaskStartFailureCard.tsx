@@ -1,19 +1,18 @@
-// The task page's "Start failed" card (#24265), for everyone whose task did not start: why in plain words, by its code
+// The task page's failed-start notice (#24265), for everyone whose task did not start: why in plain words, by its code
 // first, as the to-do surfaces say it (lib/start-retry startFailureCodeLine, then lib/start-failure startFailurePlain),
 // what helps when a plain Retry cannot, "Use … instead" when the hub suggests another launcher of that computer
-// (#10365), Retry only where the hub says it can help, and the facts with the hub's own words under Details › Original
-// (docs/design/DESIGN_SYSTEM.md 3.10.1, "Failed-start remedies"). An older hub sends no start_failure: its card says
-// what the text says and keeps Retry, as before.
-import { useState } from "react";
+// (#10365), Retry only where the hub says it can help, and the facts with the hub's own words under Details › Original.
+// Drawn as the shared ErrorNotice: a neutral card with the red mark only, never a red fill or ring
+// (docs/design/DESIGN_SYSTEM.md "Error notices", 3.10.1, "Failed-start remedies"). An older hub sends no start_failure:
+// its notice says what the text says and keeps Retry, as before.
 import type { TaskStartFailure } from "../../features/tasks";
 import { t } from "../../i18n";
 import { startFailurePlain } from "../../lib/start-failure";
 import { retryLauncher, startFailureCodeLine, startFailureHelp } from "../../lib/start-retry";
 import { useStore } from "../../lib/store";
 import { Button } from "../../ui/atoms";
-import { Disclosure, DisclosureButton, DisclosurePanel } from "../../ui/Disclosure";
-import { ErrorDetailsText } from "../../ui/ErrorNotice";
-import { Icon } from "../../ui/icons";
+import { Disclosure } from "../../ui/Disclosure";
+import { ErrorDetailsText, ErrorNotice } from "../../ui/ErrorNotice";
 
 export function TaskStartFailureCard({
   startError,
@@ -36,11 +35,9 @@ export function TaskStartFailureCard({
   onRetry: (launcher?: string) => void;
 }) {
   const features = useStore((s) => s.features);
-  const [open, setOpen] = useState(false);
   const coded = failure?.code ? { error_code: failure.code, error_args: failure.args } : undefined;
-  const plain = startFailurePlain(startError);
-  const line = startFailureCodeLine(coded, failure?.machine) ?? plain ?? t("tasks-core.start_failed_unknown");
-  const help = startFailureHelp(coded);
+  const why = startFailureCodeLine(coded, failure?.machine) ?? startFailurePlain(startError);
+  const help = startFailureHelp(coded) ?? (why ? undefined : t("tasks-core.start_failed_unknown"));
   const instead = failure ? retryLauncher({ retry_with: retryWith }, features) : undefined;
   const canRetry = failure ? failure.retry : true;
   const facts = [
@@ -49,55 +46,48 @@ export function TaskStartFailureCard({
     failure?.args?.directory && { label: t("tasks-core.start_detail_folder"), value: failure.args.directory },
   ].filter((f): f is { label: string; value: string } => Boolean(f));
   // the hub's words are already the line (its own sentence, nothing coded): nothing more to unfold
-  const original = startError.trim() && startError.trim() !== line ? startError : undefined;
-  const hasDetails = facts.length > 0 || original !== undefined;
-  const actions = canWrite && (instead || canRetry);
-  return (
-    <section className="tasks-core-card flex flex-col gap-2" data-emphasis="danger" data-testid="task-start-error" data-start-code={failure?.code || undefined}>
-      <div className="flex items-center gap-2 text-meta font-semibold text-ink">
-        <Icon name="alertCircle" size={15} className="shrink-0 text-red" />
-        <span>{t("tasks-core.start_failed_title")}</span>
-      </div>
-      <p className="text-meta text-ink [overflow-wrap:anywhere]" data-testid="task-start-error-line">{line}</p>
-      {help && <p className="text-meta text-ink-2 [overflow-wrap:anywhere]" data-testid="task-start-error-help">{help}</p>}
-      {(actions || hasDetails) && (
-        <div className="flex flex-wrap items-center gap-2 pt-1">
-          {canWrite && instead && (
-            <Button tone="secondary" size="sm" icon="retry" busy={busy === "retry-launcher"} disabled={busy !== null && busy !== "retry-launcher"} onClick={() => onRetry(instead)} data-retry-launcher={instead}>
-              {t("assistant-task-actions.use_launcher_instead", { launcher: instead })}
-            </Button>
-          )}
-          {canWrite && canRetry && (
-            <Button tone="secondary" size="sm" icon="retry" busy={busy === "retry"} disabled={busy !== null && busy !== "retry"} onClick={() => onRetry()} testId="task-start-retry">
-              {t("tasks-core.retry_start")}
-            </Button>
-          )}
-          {hasDetails && (
-            <DisclosureButton kind={facts.length ? "details" : "raw"} open={open} onToggle={() => setOpen((o) => !o)} testId="task-start-error-details" />
-          )}
+  const original = startError.trim() && startError.trim() !== why ? startError : undefined;
+  const details = facts.length ? (
+    <div className="flex flex-col gap-1.5" data-testid="task-start-error-facts">
+      {facts.map((f) => (
+        <div key={f.label} className="flex min-w-0 items-center gap-2 text-label leading-5">
+          <span className="w-20 shrink-0 truncate text-ink-3">{f.label}</span>
+          <span className="min-w-0 truncate text-ink-2">{f.value}</span>
         </div>
+      ))}
+      {original && (
+        <Disclosure kind="raw" className="mt-0.5" testId="task-start-error-original">
+          <ErrorDetailsText text={original} />
+        </Disclosure>
       )}
-      {hasDetails && (
-        <DisclosurePanel open={open}>
-          {facts.length ? (
-            <div className="flex flex-col gap-1.5" data-testid="task-start-error-facts">
-              {facts.map((f) => (
-                <div key={f.label} className="flex min-w-0 items-center gap-2 text-label leading-5">
-                  <span className="w-20 shrink-0 truncate text-ink-3">{f.label}</span>
-                  <span className="min-w-0 truncate text-ink-2">{f.value}</span>
-                </div>
-              ))}
-              {original && (
-                <Disclosure kind="raw" className="mt-0.5" testId="task-start-error-original">
-                  <ErrorDetailsText text={original} />
-                </Disclosure>
-              )}
-            </div>
-          ) : (
-            original && <ErrorDetailsText text={original} />
-          )}
-        </DisclosurePanel>
-      )}
-    </section>
+    </div>
+  ) : original ? (
+    <ErrorDetailsText text={original} />
+  ) : undefined;
+  return (
+    <ErrorNotice
+      data-testid="task-start-error"
+      data-start-code={failure?.code || undefined}
+      message={<span data-testid="task-start-error-line">{why ? t("assistant-tasks.start_failed", { error: why }) : t("assistant-tasks.start_failed_short")}</span>}
+      description={help && <span data-testid="task-start-error-help">{help}</span>}
+      actions={
+        canWrite && (instead || canRetry) ? (
+          <>
+            {instead && (
+              <Button tone="secondary" size="sm" icon="retry" className="touch-hit" busy={busy === "retry-launcher"} disabled={busy !== null && busy !== "retry-launcher"} onClick={() => onRetry(instead)} data-retry-launcher={instead}>
+                {t("assistant-task-actions.use_launcher_instead", { launcher: instead })}
+              </Button>
+            )}
+            {canRetry && (
+              <Button tone="secondary" size="sm" icon="retry" className="touch-hit" busy={busy === "retry"} disabled={busy !== null && busy !== "retry"} onClick={() => onRetry()} testId="task-start-retry">
+                {t("tasks-core.retry_start")}
+              </Button>
+            )}
+          </>
+        ) : undefined
+      }
+      details={details}
+      detailsKind={facts.length ? "details" : "raw"}
+    />
   );
 }

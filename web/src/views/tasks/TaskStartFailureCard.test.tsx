@@ -40,6 +40,8 @@ function show(props: { startError: string; failure?: TaskStartFailure | null; re
 
 const text = (card: HTMLElement, id: string) => card.querySelector(`[data-testid="${id}"]`)?.textContent ?? null;
 const click = (el: Element | null) => act(() => (el as HTMLElement).click());
+// ErrorNotice's Details (or Original) fold: the first folding button, in its row of actions
+const fold = (card: HTMLElement) => card.querySelector<HTMLElement>("button[aria-expanded]");
 
 const DIRECTORY_SENTENCE = "The folder /code/app isn’t on box, so the agent didn’t start. Start it again in a folder that exists there, or on another computer.";
 const SIGN_IN_SCREEN = "this machine's Claude Code has not been set up yet: it is showing the sign-in screen, run claude once in a terminal there █████████ * ██▄█████▄██";
@@ -50,12 +52,15 @@ describe("TaskStartFailureCard", () => {
       startError: DIRECTORY_SENTENCE,
       failure: { code: "directory_missing", args: { directory: "/code/app", launcher: "work" }, machine: "box", retry: false },
     });
-    expect(text(card, "task-start-error-line")).toBe("The folder isn't on box");
+    // the shared error notice: a neutral card with the red mark only (DESIGN_SYSTEM "Error notices")
+    expect(card.hasAttribute("data-error-notice")).toBe(true);
+    expect(card.getAttribute("data-emphasis")).toBeNull();
+    expect(text(card, "task-start-error-line")).toBe("Didn't start: The folder isn't on box");
     expect(text(card, "task-start-error-help")).toBe("Ask Persona to start it in a folder that's on that computer, or on another computer.");
     expect(card.querySelector('[data-testid="task-start-retry"]')).toBeNull();
     // the raw words are not on the card until asked for
     expect(card.textContent).not.toContain("/code/app");
-    click(card.querySelector('[data-testid="task-start-error-details"]'));
+    click(fold(card));
     const facts = card.querySelector('[data-testid="task-start-error-facts"]')!;
     expect(facts.textContent).toContain("Computer");
     expect(facts.textContent).toContain("box");
@@ -74,7 +79,7 @@ describe("TaskStartFailureCard", () => {
       retryWith: ["claude", "work2"],
       onRetry,
     });
-    expect(text(card, "task-start-error-line")).toBe("Claude Code isn't signed in on box");
+    expect(text(card, "task-start-error-line")).toBe("Didn't start: Claude Code isn't signed in on box");
     expect(text(card, "task-start-error-help")).toBe("Sign in on that computer, or use another launcher.");
     expect(card.textContent).not.toContain("█");
     expect(card.querySelector('[data-testid="task-start-retry"]')).toBeNull();
@@ -87,7 +92,8 @@ describe("TaskStartFailureCard", () => {
   it("offers Retry where the hub says it can help, and only to someone who may write", () => {
     const onRetry = vi.fn();
     let card = show({ startError: "the disk is full", failure: { args: { launcher: "work" }, machine: "box", retry: true }, onRetry });
-    expect(text(card, "task-start-error-line")).toBe("What the computer said is under Details.");
+    expect(text(card, "task-start-error-line")).toBe("Didn't start.");
+    expect(text(card, "task-start-error-help")).toBe("What the computer said is under Details.");
     click(card.querySelector('[data-testid="task-start-retry"]'));
     expect(onRetry).toHaveBeenCalledWith();
     card = show({ startError: "the disk is full", failure: { machine: "box", retry: true }, canWrite: false });
@@ -97,21 +103,20 @@ describe("TaskStartFailureCard", () => {
   it("keeps a sentence the hub wrote for people as the line, with nothing more to unfold", () => {
     const sentence = "Still queued after 30 minutes of waiting, so the start is given up. Last reason: box is busy.";
     const card = show({ startError: sentence, failure: { retry: true } });
-    expect(text(card, "task-start-error-line")).toBe(sentence);
-    expect(card.querySelector('[data-testid="task-start-error-details"]')).toBeNull();
+    expect(text(card, "task-start-error-line")).toBe(`Didn't start: ${sentence}`);
+    expect(fold(card)).toBeNull();
   });
 
   it("names a fold holding only the original Original", () => {
     const card = show({ startError: "claude did not start within 3m0s: the tab's shell printed \"zsh: command not found\"", failure: { retry: true } });
-    const fold = card.querySelector('[data-testid="task-start-error-details"]');
-    expect(fold?.textContent).toBe("Original");
-    click(fold);
+    expect(fold(card)?.textContent).toBe("Original");
+    click(fold(card));
     expect(card.querySelector("pre")?.textContent).toContain("zsh: command not found");
   });
 
   it("keeps an older hub's card as it was: the text's plain cause, and Retry", () => {
     const card = show({ startError: "rpc: connection closed" });
-    expect(text(card, "task-start-error-line")).toBe("The connection to this computer dropped");
+    expect(text(card, "task-start-error-line")).toBe("Didn't start: The connection to this computer dropped");
     expect(card.querySelector('[data-testid="task-start-retry"]')).not.toBeNull();
   });
 });

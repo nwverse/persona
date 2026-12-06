@@ -1087,9 +1087,9 @@ describe("TaskDetailView independent (manager, id) cold read and 5 closed loops"
     expect(host.querySelector('[data-testid="task-ask-card"]')?.textContent).toContain("Approve the flat /tasks release scope?");
     // the plain cause first (#24265); the hub's words only under its Original fold, closed
     const startError = host.querySelector<HTMLElement>('[data-testid="task-start-error"]')!;
-    expect(startError.querySelector('[data-testid="task-start-error-line"]')?.textContent).toBe(t("assistant-tasks.start_cause_timed_out"));
+    expect(startError.querySelector('[data-testid="task-start-error-line"]')?.textContent).toBe(t("assistant-tasks.start_failed", { error: t("assistant-tasks.start_cause_timed_out") }));
     expect(startError.textContent).not.toContain("Agent launcher timed out");
-    act(() => startError.querySelector<HTMLElement>('[data-testid="task-start-error-details"]')!.click());
+    act(() => startError.querySelector<HTMLElement>("button[aria-expanded]")!.click());
     expect(startError.querySelector("pre")?.textContent).toBe("Agent launcher timed out");
     expect(host.querySelector('[data-testid="task-decisions-section"]')?.textContent).toContain("Target icon");
 
