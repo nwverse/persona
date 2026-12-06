@@ -1461,6 +1461,7 @@ func (s *Service) taskRoutes() {
 			s.writePlanStartErr(w, r, err)
 			return
 		}
+		s.recordSecondOpinionPlanOutcome(ctx, p, modapi.SecondOpinionActionApprovedAsIs)
 		out := map[string]any{"plan": s.planWithSpace(r.Context(), p)}
 		if p.State == planDismissed && p.Resolution == planResolutionCovered {
 			out["auto_covered"] = true
@@ -1488,6 +1489,7 @@ func (s *Service) taskRoutes() {
 			planErr(w, err)
 			return
 		}
+		s.recordSecondOpinionPlanOutcome(r.Context(), p, modapi.SecondOpinionActionRejected)
 		apierr.WriteJSON(w, map[string]any{"plan": s.planWithSpace(r.Context(), p)})
 	})
 	s.handleTodoAndTask("POST /api/v1/todos/{id}/retry", assistantwire.RouteTaskRetry, func(w http.ResponseWriter, r *http.Request) {
