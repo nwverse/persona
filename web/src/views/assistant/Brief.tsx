@@ -195,7 +195,7 @@ export function AcceptRow({ row, handled = false, manager, verification, stacked
   </>;
   if (verifyDrawerContent != null) return (
     <VerifyDrawerLayout actions={actions} footerStart={<>
-      <EvidenceLink verification link={row.evidence_link} todoId={row.id} />
+      <EvidenceLinks verification ask={{ link: row.evidence_link, links: row.links }} todoId={row.id} />
       {acceptance && !settled && <VerificationFollowUp todo={verification} disabled={blocked || state !== "idle"} textLink />}
     </>}>
       {verifyDrawerContent}
