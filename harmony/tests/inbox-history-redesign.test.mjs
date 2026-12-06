@@ -237,6 +237,11 @@ test('PermissionTitle: replays 100% of spec/fixtures/permission-title/cases.json
     permTitle.resolvePermissionCardTitle('', '', { command: 'make test\necho done' }, trMock, 'en'),
     'Allow the Agent to run make test'
   );
+  // extractPermissionCommand only inspects tool_input.command (never description/file_path/url)
+  assert.equal(permTitle.extractPermissionCommand({ description: 'ignore me', file_path: '/tmp/a', url: 'https://x' }), '');
+  assert.equal(permTitle.extractPermissionCommand({ command: 'npm run build' }), 'npm run build');
+  // Unlisted guessed tool names fall back to permission_run_fallback
+  assert.equal(permTitle.permissionTitleSpec('cron_set', '').key, 'permission_run_fallback');
 });
 
 test('Unified History Merge: merges notifications, answered cards, made decisions, routine runs, excludes waiting items, and resolves provenance', () => {
@@ -320,9 +325,62 @@ test('Unified History Merge: merges notifications, answered cards, made decision
           created_at: '2026-12-06T09:19:00Z'
         },
         status: 'resolved',
-        resolution: { decision: 'allow' },
+        resolution: { allow: true },
         resolved_at: '2026-12-06T09:20:00Z',
         answered_via: { kind: 'device', device_id: 'dev-1', device: 'Mac Studio' }
+      },
+      {
+        interaction: {
+          id: 'ix-perm-denied',
+          machine_id: 'mac-1',
+          session_id: 'sess-alpha',
+          kind: 'permission',
+          tool_name: 'Bash',
+          tool_input: { command: 'rm -rf /tmp/old' },
+          created_at: '2026-12-06T09:17:00Z'
+        },
+        status: 'resolved',
+        resolution: { allow: false },
+        resolved_at: '2026-12-06T09:18:00Z'
+      },
+      {
+        interaction: {
+          id: 'ix-assistant-reason',
+          machine_id: 'mac-1',
+          session_id: 'sess-alpha',
+          kind: 'permission',
+          tool_name: 'todo_create',
+          created_at: '2026-12-06T09:14:00Z'
+        },
+        status: 'resolved',
+        resolution: { allow: true, answered_by: 'assistant', reason: 'Covered by standing policy' },
+        resolved_at: '2026-12-06T09:15:00Z'
+      },
+      {
+        interaction: {
+          id: 'ix-dismissed-option',
+          machine_id: 'mac-1',
+          session_id: 'sess-alpha',
+          kind: 'question',
+          questions: [{ id: 'q-opt', header: 'Dialog', question: 'Confirm action?' }],
+          created_at: '2026-12-06T09:12:00Z'
+        },
+        status: 'resolved',
+        resolution: { dismiss: true, reason: 'Dismissed in chat' },
+        resolved_at: '2026-12-06T09:13:00Z'
+      },
+      {
+        interaction: {
+          id: 'ix-dialog-option',
+          machine_id: 'mac-1',
+          session_id: 'sess-alpha',
+          kind: 'question',
+          questions: [{ id: 'q-d', header: 'Action', question: 'How to proceed?' }],
+          created_at: '2026-12-06T09:10:30Z'
+        },
+        status: 'resolved',
+        resolution: { option: 'Merge now' },
+        resolved_at: '2026-12-06T09:11:00Z'
       },
       {
         interaction: {
@@ -338,7 +396,7 @@ test('Unified History Merge: merges notifications, answered cards, made decision
           created_at: '2026-12-06T07:00:00Z'
         },
         status: 'resolved',
-        resolution: { answers: { q1: 'Staging', q2: 'Yes' } },
+        resolution: { answers: { 'Which environment?': 'Staging', 'Ping Slack?': 'Yes' } },
         resolved_at: '2026-12-06T07:05:00Z',
         answered_via: { kind: 'channel', channel: 'lark' }
       },
@@ -361,11 +419,31 @@ test('Unified History Merge: merges notifications, answered cards, made decision
       id: 'todo-decided-1',
       title: 'Ship Wave 37D',
       effective_direction_name: 'Harmony',
+      done_at: '2026-12-06T06:40:00Z',
       supervision: {
         state: 'accepted',
-        reviews: [{ verdict: 'needs_user', at: '2026-12-06T06:00:00Z' }, { verdict: 'accept', at: '2026-12-06T06:30:00Z', note: 'Approved release' }]
+        reviews: [{ verdict: 'needs_user', at: '2026-12-06T06:00:00Z' }, { verdict: 'accepted', at: '2026-12-06T06:30:00Z', note: 'Approved release' }]
       },
-      origin: { machine_id: 'mac-1', session_id: 'sess-alpha' }
+      origin: 'sess-alpha'
+    },
+    {
+      id: 'todo-rework-1',
+      title: 'Tighten schema',
+      done_at: '2026-12-06T06:20:00Z',
+      supervision: {
+        state: 'rework',
+        reviews: [{ verdict: 'needs_user', at: '2026-12-06T05:00:00Z' }, { verdict: 'rework', at: '2026-12-06T06:10:00Z' }]
+      },
+      decision_review: { dismissal_id: 'd-old', review_at: '2026-12-06T05:00:00Z' }
+    },
+    {
+      id: 'todo-dismissed-1',
+      title: 'Skipped review',
+      supervision: {
+        state: 'needs_user',
+        reviews: [{ verdict: 'needs_user', at: '2026-12-06T04:00:00Z' }]
+      },
+      decision_review: { dismissal_id: 'd-curr', review_at: '2026-12-06T04:00:00Z' }
     },
     {
       id: 'todo-waiting-open',
@@ -389,7 +467,7 @@ test('Unified History Merge: merges notifications, answered cards, made decision
 
   const ids = items.map((i) => i.id);
   assert.ok(!ids.includes('ix:ix-still-waiting'), 'waiting interaction excluded');
-  assert.ok(!ids.includes('decision:todo-waiting-open'), 'waiting decision excluded');
+  assert.ok(!ids.includes('todo:todo-waiting-open'), 'waiting decision excluded');
   assert.ok(!ids.includes('notif-waiting-open'), 'open unhandled needs_user notification excluded');
   assert.ok(!ids.includes('notif-ix-dup'), 'duplicate interaction notification deduped');
 
@@ -397,11 +475,28 @@ test('Unified History Merge: merges notifications, answered cards, made decision
   assert.ok(permItem);
   assert.equal(permItem.title, 'Allow the Agent to run npm test');
   assert.equal(permItem.outcomeKind, 'allowed');
+  assert.equal(permItem.stateKind, 'answered');
   assert.equal(permItem.sourceIsMainChat, true);
   assert.equal(permItem.link?.kind, 'session');
   assert.equal(permItem.secondaryLink?.kind, 'todo');
   assert.match(permItem.raw, /^Bash\n\{[\s\S]*"command": "npm test"/);
   assert.equal(historyTab.formatAnsweredViaText(permItem.answeredVia, trMock), 'On Mac Studio');
+
+  const deniedItem = items.find((i) => i.id === 'ix:ix-perm-denied');
+  assert.equal(deniedItem.outcomeKind, 'declined');
+  assert.equal(historyTab.historyItemTone(deniedItem), 'neutral');
+
+  const assistantItem = items.find((i) => i.id === 'ix:ix-assistant-reason');
+  assert.equal(assistantItem.stateKind, 'answered_by_assistant');
+  assert.equal(assistantItem.outcomeInline, 'Covered by standing policy');
+  assert.equal(historyTab.historyItemTone(assistantItem), 'ok');
+
+  const dismissedIx = items.find((i) => i.id === 'ix:ix-dismissed-option');
+  assert.equal(dismissedIx.outcomeKind, 'dismissed');
+  assert.equal(dismissedIx.outcomeInline, 'Dismissed in chat');
+
+  const optionIx = items.find((i) => i.id === 'ix:ix-dialog-option');
+  assert.equal(optionIx.outcomeInline, 'Merge now');
 
   const multiItem = items.find((i) => i.id === 'ix:ix-multi-1');
   assert.ok(multiItem);
@@ -411,17 +506,22 @@ test('Unified History Merge: merges notifications, answered cards, made decision
   assert.equal(historyTab.formatOutcomeText(multiItem.outcomeKind, multiItem.outcomeInline, multiItem.answers, trMock), 'Env: Staging · Notify: Yes');
   assert.equal(historyTab.formatAnsweredViaText(multiItem.answeredVia, trMock), 'In Lark');
 
-  const decisionItem = items.find((i) => i.id === 'decision:todo-decided-1');
+  // canonical todo:<id> ID, string origin -> secondaryLink, verdict precedence accepted/rework before doneAt & dismissal
+  const decisionItem = items.find((i) => i.id === 'todo:todo-decided-1');
   assert.ok(decisionItem);
   assert.equal(decisionItem.kind, 'needs_user');
   assert.equal(decisionItem.outcomeKind, 'accepted');
   assert.equal(decisionItem.summary, 'Approved release');
   assert.equal(decisionItem.link?.kind, 'todo');
   assert.equal(decisionItem.secondaryLink?.kind, 'session');
+  assert.equal(decisionItem.secondaryLink?.sessionId, 'sess-alpha');
+
+  assert.equal(items.find((i) => i.id === 'todo:todo-rework-1')?.outcomeKind, 'rework');
+  assert.equal(items.find((i) => i.id === 'todo:todo-dismissed-1')?.outcomeKind, 'dismissed');
 
   // Kind filter + Search
-  assert.equal(historyTab.filterHistoryItems(items, 'decisions').length, 1);
-  assert.equal(historyTab.filterHistoryItems(items, 'cards').length, 2);
+  assert.equal(historyTab.filterHistoryItems(items, 'decisions').length, 3);
+  assert.equal(historyTab.filterHistoryItems(items, 'cards').length, 6);
   assert.equal(historyTab.filterHistoryItems(items, 'notifications').length, 1);
   assert.equal(historyTab.filterHistoryItems(items, 'scheduled').length, 3);
   assert.equal(historyTab.filterHistoryItems(items, 'all', 'Main Chat', trMock).some((i) => i.id === 'ix:ix-perm-1'), true);
@@ -514,7 +614,7 @@ test('AssistantNotificationsStore: fetches interactions/history, supports /runs 
                 {
                   interaction: { id: 'ix-s1', machine_id: 'mac-1', session_id: 'main-chat-1', kind: 'permission', tool_name: 'todo_create', created_at: '2026-12-06T09:05:00Z' },
                   status: 'resolved',
-                  resolution: { decision: 'allow' },
+                  resolution: { allow: true },
                   resolved_at: '2026-12-06T09:06:00Z',
                   answered_via: { kind: 'device', device_id: 'h1', device: 'Mate 70' }
                 }
@@ -524,7 +624,12 @@ test('AssistantNotificationsStore: fetches interactions/history, supports /runs 
           if (path.startsWith('/api/v1/assistant/runs?')) {
             return {
               runs: [
-                { id: 'run-legacy-1', task_id: 't-leg', task_title: 'Legacy Task', status: 'ok', ended_at: '2026-12-06T08:00:00Z', summary: 'Ran smoothly' }
+                { id: 'run-legacy-1', ref_id: 't-leg', title: 'Legacy Task', status: 'ok', at: '2026-12-06T08:00:00Z', session_id: 'sess-2' },
+                { id: 'run-legacy-quiet', title: 'Quiet', status: 'ok', quiet: true, session_id: 'sess-2' },
+                { id: 'run-legacy-cond', title: 'Skipped', status: 'ok', condition_skipped: true, session_id: 'sess-2' },
+                { id: 'run-legacy-ended', title: 'Ended', status: 'ok', ended: true, session_id: 'sess-2' },
+                { id: 'run-legacy-no-sess', title: 'No session ok', status: 'ok' },
+                { id: 'run-legacy-fail-no-sess', ref_id: 't-fail', title: 'Failed headless', status: 'failed', at: '2026-12-06T07:50:00Z', error: 'Boom' }
               ]
             };
           }
@@ -541,6 +646,7 @@ test('AssistantNotificationsStore: fetches interactions/history, supports /runs 
   assert.equal(store.historyItems.length, 2);
   assert.equal(store.historyItems[0].id, 'ix:ix-s1');
   assert.equal(store.historyItems[0].title, 'Add a to-do for you');
+  assert.equal(store.historyItems[0].outcomeKind, 'allowed');
   assert.equal(store.historyItems[0].sourceIsMainChat, true);
 
   store.setWaitingCardIds(new Set(['ix:ix-s1']));
@@ -548,14 +654,40 @@ test('AssistantNotificationsStore: fetches interactions/history, supports /runs 
   store.setWaitingCardIds(new Set());
   assert.equal(store.historyItems.some((i) => i.id === 'ix:ix-s1'), true);
 
-  // Older hub fallback (/assistant/notifications 404 -> /assistant/runs)
+  // Older hub fallback (/assistant/notifications 404 -> /assistant/runs skips quiet/condition_skipped/ended/headless-ok)
   useLegacyFallback = true;
   await store.load(mockModel);
   assert.equal(store.state, 'ready');
   assert.equal(store.fallbackMode, true);
   assert.equal(store.historyItems.some((i) => i.id === 'run:run-legacy-1'), true);
+  assert.equal(store.historyItems.some((i) => i.id === 'run:run-legacy-fail-no-sess'), true);
+  assert.equal(store.historyItems.some((i) => i.id === 'run:run-legacy-quiet'), false);
+  assert.equal(store.historyItems.some((i) => i.id === 'run:run-legacy-cond'), false);
+  assert.equal(store.historyItems.some((i) => i.id === 'run:run-legacy-ended'), false);
+  assert.equal(store.historyItems.some((i) => i.id === 'run:run-legacy-no-sess'), false);
 
   store.dispose();
+});
+
+test('Empty or invalid rec.at never crashes buildUnifiedHistoryItems or groupHistoryByDay with RangeError', () => {
+  const entries = notifCore.notificationsEntriesFromRecords([
+    { id: 'n-empty-at', kind: 'notify_user', title: 'Undated alert', at: '', ack: { state: 'unhandled' } },
+    { id: 'n-bad-at', kind: 'routine_push', task_title: 'Bad date run', run_status: 'ok', title: 'Bad date run', at: 'not-a-timestamp', ack: { state: 'handled' } },
+    { id: 'n-valid-at', kind: 'notify_user', title: 'Valid alert', at: '2026-12-06T09:00:00Z', ack: { state: 'unhandled' } }
+  ], 'mac-1');
+  const items = notifCore.buildUnifiedHistoryItems({
+    entries,
+    defaultMachineId: 'mac-1',
+    locale: 'en',
+    translate: trMock
+  });
+  assert.equal(items.length, 3);
+  const undated = items.find((i) => i.id === 'n-empty-at');
+  assert.equal(undated.at, '');
+  assert.equal(undated.timestampMs, Number.NEGATIVE_INFINITY);
+  const days = historyTab.groupHistoryByDay(items, Date.parse('2026-12-06T10:00:00Z'), 'UTC');
+  assert.equal(days.length, 1);
+  assert.equal(days[0].rows.length, 3);
 });
 
 test('4-locale inbox_history_redesign.json parity, zero collisions/kana, and AssistantNotificationsPage UI contracts', () => {
@@ -604,7 +736,14 @@ test('4-locale inbox_history_redesign.json parity, zero collisions/kana, and Ass
   assert.match(pageSrc, /formatWhenExact\(/);
   assert.match(pageSrc, /formatDayHeading\(/);
   assert.match(pageSrc, /notifications\.row\.stop_recording\./);
+  assert.match(pageSrc, /@Monitor\('env\.foreground', 'visible'\)/);
+  assert.match(pageSrc, /@Local private rawExpanded: boolean = true/);
+  assert.match(pageSrc, /dayGroupRenderKey/);
+  assert.match(pageSrc, /runAccessibleText/);
+  assert.match(pageSrc, /accessibilityLevel\('no'\)/);
   assert.doesNotMatch(pageSrc, /notif_filter_unhandled|notif_filter_handled|notif_mark_handled|notif_mark_unhandled|swipeAction/);
+  const inboxSrc = readEts('components/InboxWorkspacePage.ets');
+  assert.match(inboxSrc, /visible:\s*this\.visible\s*&&\s*this\.activeTab\s*===\s*'history'/);
   assert.doesNotMatch(pageSrc, /#[0-9A-Fa-f]{6,8}\b/);
   assert.doesNotMatch(pageSrc, /JSON\.stringify/);
 

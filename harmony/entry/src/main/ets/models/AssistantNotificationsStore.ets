@@ -70,6 +70,7 @@ export class AssistantNotificationsStore {
   private inFlightTask: Promise<void> | undefined = undefined;
   private pendingReload: boolean = false;
   private visible: boolean = false;
+  private foreground: boolean = true;
   private pollTimer: number = -1;
   private stopObservingEvents: (() => void) | undefined = undefined;
   private ackVersions: Map<string, number> = new Map();
@@ -175,15 +176,26 @@ export class AssistantNotificationsStore {
   }
 
   setVisible(visible: boolean): void {
+    const changed = this.visible !== visible;
     this.visible = visible;
     this.syncPollTimer();
-    if (visible && this.boundModel && (this.boundModel.connected || this.boundModel.demo) && !this.inFlight) {
+    if (changed && this.visible && this.foreground && this.boundModel && (this.boundModel.connected || this.boundModel.demo) && !this.inFlight) {
+      void this.load(this.boundModel);
+    }
+  }
+
+  setForeground(foreground: boolean): void {
+    const changed = this.foreground !== foreground;
+    this.foreground = foreground;
+    this.syncPollTimer();
+    if (changed && this.visible && this.foreground && this.boundModel && (this.boundModel.connected || this.boundModel.demo) && !this.inFlight) {
       void this.load(this.boundModel);
     }
   }
 
   dispose(): void {
     this.visible = false;
+    this.foreground = true;
     this.resetState(undefined);
   }
 
@@ -650,6 +662,7 @@ export class AssistantNotificationsStore {
 
   private syncPollTimer(): void {
     const active = this.visible &&
+      this.foreground &&
       this.lowDistractionEnabled &&
       !!this.boundModel &&
       (this.boundModel.connected || this.boundModel.demo) &&
@@ -660,7 +673,7 @@ export class AssistantNotificationsStore {
     }
     if (this.pollTimer !== -1) return;
     this.pollTimer = setInterval(() => {
-      if (this.boundModel && this.visible && this.lowDistractionEnabled &&
+      if (this.boundModel && this.visible && this.foreground && this.lowDistractionEnabled &&
         (this.boundModel.connected || this.boundModel.demo) && !this.inFlight) {
         void this.load(this.boundModel);
       }

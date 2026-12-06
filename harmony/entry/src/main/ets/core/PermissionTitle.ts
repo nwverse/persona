@@ -16,15 +16,8 @@ const TOOL_KEY_MAP = new Map<string, string>([
   ['message_send', 'permission_message_send'],
   ['conversation_send', 'permission_message_send'],
   ['schedule_followup', 'permission_reminder_set'],
-  ['reminder_set', 'permission_reminder_set'],
   ['schedule_routine', 'permission_routine_set'],
-  ['routine_set', 'permission_routine_set'],
-  ['cron_set', 'permission_routine_set'],
-  ['schedule_set', 'permission_routine_set'],
-  ['kb_update', 'permission_knowledge_write'],
-  ['knowledge_write', 'permission_knowledge_write'],
-  ['kb_write', 'permission_knowledge_write'],
-  ['calendar_event_add', 'permission_calendar_event_add']
+  ['kb_update', 'permission_knowledge_write']
 ]);
 
 const SPEC_TO_RESOURCE_KEY = new Map<string, string>([
@@ -96,16 +89,11 @@ function readInputString(input: Record<string, Object>, key: string): string {
   return raw.trim();
 }
 
-/** Extract the best single command/target line from a raw tool_input object or string. */
+/** Extract the raw `command` string from a tool_input object or raw string command. */
 export function extractPermissionCommand(toolInput?: Record<string, Object> | string | null): string {
   if (typeof toolInput === 'string') return toolInput.trim();
   if (!toolInput) return '';
-  const keys = ['command', 'cmd', 'description', 'file_path', 'path', 'url', 'target'];
-  for (let i = 0; i < keys.length; i += 1) {
-    const val = readInputString(toolInput, keys[i]);
-    if (val) return val;
-  }
-  return '';
+  return readInputString(toolInput, 'command');
 }
 
 /** Resolve the canonical i18n spec for a tool permission request matching spec/fixtures/permission-title. */

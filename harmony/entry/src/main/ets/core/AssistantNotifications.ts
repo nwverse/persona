@@ -399,7 +399,7 @@ export function notificationsEntriesFromRecords(
     const timestampMs = Number.isFinite(parsedMs) ? parsedMs : Number.NEGATIVE_INFINITY;
     const title = trimmed(rec.title) || trimmed(rec.task_title) || trimmed(rec.conversation_title) || '';
     const summary = trimmed(rec.body);
-    const sourceLabel = trimmed(rec.conversation_title) || trimmed(rec.task_title) || trimmed(rec.space);
+    const sourceLabel = trimmed(rec.task_title) || trimmed(rec.conversation_title) || trimmed(rec.space);
     out.push({
       id,
       record: rec,
@@ -696,27 +696,41 @@ export function runsToFallbackNotifications(raw: Record<string, Object>): Notifi
     if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
     const rec = item as Record<string, Object>;
     const id = trimmed(str(rec, 'id')) || trimmed(str(rec, 'run_id'));
-    if (!id) continue;
-    const at = trimmed(str(rec, 'at')) || trimmed(str(rec, 'ended_at')) || trimmed(str(rec, 'started_at'));
-    if (!at) continue;
-    const runStatus = trimmed(str(rec, 'status')) || trimmed(str(rec, 'run_status')) || 'ok';
-    const taskTitle = trimmed(str(rec, 'task_title')) || trimmed(str(rec, 'title'));
-    const body = trimmed(str(rec, 'summary')) || trimmed(str(rec, 'body')) || trimmed(str(rec, 'error'));
+    if (
+      !id ||
+      boolOpt(rec, 'owner_skipped') === true ||
+      boolOpt(rec, 'quiet') === true ||
+      boolOpt(rec, 'condition_skipped') === true ||
+      boolOpt(rec, 'ended') === true
+    ) {
+      continue;
+    }
+    const runStatus = trimmed(str(rec, 'status')) || trimmed(str(rec, 'run_status'));
+    const sessionId = trimmed(str(rec, 'session_id'));
+    if (!sessionId && runStatus !== 'failed') continue;
+    const at =
+      trimmed(str(rec, 'at')) ||
+      trimmed(str(rec, 'due')) ||
+      trimmed(str(rec, 'ended_at')) ||
+      trimmed(str(rec, 'started_at'));
+    const taskTitle = trimmed(str(rec, 'title')) || trimmed(str(rec, 'task_title'));
+    const body = trimmed(str(rec, 'error')) || trimmed(str(rec, 'summary')) || trimmed(str(rec, 'body'));
+    const taskId = trimmed(str(rec, 'ref_id')) || trimmed(str(rec, 'task_id'));
     out.push({
       id: `run:${id}`,
       kind: 'routine_push',
-      source: 'schedule',
+      source: 'schedule_run',
       title: taskTitle,
       body: body || undefined,
       at,
       machine_id: str(rec, 'machine_id'),
-      session_id: str(rec, 'session_id'),
+      session_id: sessionId || undefined,
       todo_id: str(rec, 'todo_id'),
-      task_id: str(rec, 'task_id'),
+      task_id: taskId || undefined,
       task_title: taskTitle || undefined,
       run_id: id,
       run_status: runStatus,
-      ack: { state: 'handled', at }
+      ack: { state: 'unhandled' }
     });
   }
   return out;
@@ -842,24 +856,40 @@ function extractAnswersFromResolution(
   const resolution = ix.resolution;
   if (!resolution) return [];
   const answersObj = asObjRecord(resolution['answers']);
+  const optionVal = oneLine(str(resolution, 'option'));
+  const reasonVal = oneLine(str(resolution, 'reason'));
   const out: HistoryAnswerPair[] = [];
 
   if (ix.questions.length > 0 && answersObj) {
+    const used = new Set<string>();
     for (let i = 0; i < ix.questions.length; i += 1) {
       const q = ix.questions[i];
-      const label = oneLine(q.header) || oneLine(q.question) || `Q${i + 1}`;
-      const candidates = [trimmed(q.id), trimmed(q.question), trimmed(q.header), String(i)];
+      const header = oneLine(q.header);
+      const qText = oneLine(q.question);
+      const label = header || qText || `Q${i + 1}`;
+      const candidates = [trimmed(q.question), trimmed(q.header), trimmed(q.id), String(i)];
       let answer = '';
       for (let c = 0; c < candidates.length; c += 1) {
         const key = candidates[c];
-        if (!key) continue;
+        if (!key || used.has(key)) continue;
         const val = formatAnswerValue(answersObj[key]);
         if (val) {
+          used.add(key);
           answer = val;
           break;
         }
       }
+      if (!answer && out.length === 0 && optionVal) {
+        answer = optionVal;
+      }
       out.push(answer ? { label, answer } : { label });
+    }
+    const extraKeys = Object.keys(answersObj);
+    for (let i = 0; i < extraKeys.length; i += 1) {
+      const k = extraKeys[i];
+      if (used.has(k)) continue;
+      const val = formatAnswerValue(answersObj[k]);
+      if (val) out.push({ label: k, answer: val });
     }
     return out;
   }
@@ -875,13 +905,15 @@ function extractAnswersFromResolution(
   }
 
   const single =
+    optionVal ||
+    reasonVal ||
     oneLine(str(resolution, 'answer')) ||
     oneLine(str(resolution, 'choice')) ||
     oneLine(str(resolution, 'free_text'));
   if (single && ix.questions.length === 1) {
     const label = oneLine(ix.questions[0].header) || oneLine(ix.questions[0].question);
     out.push({ label: label || 'Answer', answer: single });
-  } else if (single) {
+  } else if (single && ix.kind === 'question') {
     out.push({ label: oneLine(ix.title) || 'Answer', answer: single });
   }
   return out;
@@ -967,7 +999,23 @@ function interactionToHistoryItem(
   if (ix.questions.length > 1) {
     summary = '';
   } else if (isPermission) {
-    summary = cmd && cmd !== title ? cmd : (hubSummary && hubSummary !== title && hubSummary !== toolName ? hubSummary : '');
+    const inputObj = typeof ix.tool_input === 'object' && ix.tool_input && !Array.isArray(ix.tool_input)
+      ? ix.tool_input as Record<string, Object>
+      : undefined;
+    let detailSummary = cmd;
+    if (!detailSummary && inputObj) {
+      const summaryKeys = ['command', 'description', 'file_path', 'path', 'url', 'prompt'];
+      for (let i = 0; i < summaryKeys.length; i += 1) {
+        const v = oneLine(str(inputObj, summaryKeys[i]));
+        if (v) {
+          detailSummary = v;
+          break;
+        }
+      }
+    }
+    summary = detailSummary && detailSummary !== title
+      ? detailSummary
+      : (hubSummary && hubSummary !== title && hubSummary !== toolName ? hubSummary : '');
   } else {
     const qBody = ix.questions.length === 1 ? oneLine(ix.questions[0].question) : '';
     if (qBody && qBody !== title) {
@@ -982,38 +1030,38 @@ function interactionToHistoryItem(
   const answers = extractAnswersFromResolution(ix);
   let outcomeKind: HistoryOutcomeKind | undefined;
   let outcomeInline = '';
-  const answeredByAssistant =
-    (resolution && boolOpt(resolution, 'answered_by_assistant') === true) ||
-    ix.ended_by === 'assistant';
+  const answeredBy = trimmed(resolution ? str(resolution, 'answered_by') : '').toLowerCase();
+  const answeredByAssistant = answeredBy === 'assistant' || ix.ended_by === 'assistant';
+  const cancel = Boolean(resolution && boolOpt(resolution, 'cancel') === true);
+  const dismiss = Boolean(resolution && boolOpt(resolution, 'dismiss') === true);
+  const allowOpt = resolution ? boolOpt(resolution, 'allow') : undefined;
+  const optionVal = oneLine(resolution ? str(resolution, 'option') : '');
+  const reasonVal = oneLine(resolution ? str(resolution, 'reason') : '');
+  const hasAnswerPairs = answers.some((a: HistoryAnswerPair) => Boolean(a.answer));
 
   if (status === 'expired') {
     outcomeKind = 'expired';
-  } else if (status === 'cancelled') {
+  } else if (status === 'cancelled' || status === 'canceled' || cancel) {
     outcomeKind = 'cancelled';
-  } else if (isPermission) {
-    const dec = trimmed(resolution ? str(resolution, 'decision') : '').toLowerCase();
-    if (dec === 'allow' || dec === 'allow_session' || dec === 'allowed') {
-      outcomeKind = 'allowed';
-    } else if (dec === 'deny' || dec === 'declined' || dec === 'reject') {
-      outcomeKind = 'declined';
-    } else {
-      outcomeKind = 'resolved';
-    }
-  } else {
-    const action = trimmed(resolution ? str(resolution, 'action') : '').toLowerCase();
-    if (action === 'decline') {
-      outcomeKind = 'declined';
-    } else if (action === 'cancel') {
-      outcomeKind = 'cancelled';
+  } else if (dismiss) {
+    outcomeKind = 'dismissed';
+    if (reasonVal) outcomeInline = reasonVal;
+  } else if (optionVal || hasAnswerPairs || reasonVal) {
+    if (optionVal) {
+      outcomeInline = optionVal;
     } else if (answers.length === 1 && answers[0].answer) {
       outcomeInline = answers[0].answer;
-    } else if (answers.length === 0) {
-      outcomeKind = 'resolved';
+    } else if (!hasAnswerPairs && reasonVal) {
+      outcomeInline = reasonVal;
     }
+  } else if (typeof allowOpt === 'boolean' && !answeredBy) {
+    outcomeKind = allowOpt ? 'allowed' : 'declined';
+  } else {
+    outcomeKind = 'resolved';
   }
 
   const stateKind: 'answered' | 'answered_by_assistant' | undefined =
-    outcomeKind === 'expired' || outcomeKind === 'cancelled'
+    outcomeKind === 'expired' || outcomeKind === 'cancelled' || outcomeKind === 'dismissed'
       ? undefined
       : answeredByAssistant
         ? 'answered_by_assistant'
@@ -1077,10 +1125,11 @@ function interactionToHistoryItem(
 function decisionFromTodo(
   rawTodo: Record<string, Object>,
   defaultMachineId: string,
-  pendingIds: ReadonlySet<string>
+  pendingIds: ReadonlySet<string>,
+  sessionTitleById?: ReadonlyMap<string, string>
 ): UnifiedHistoryItem | null {
   const id = trimmed(str(rawTodo, 'id'));
-  if (!id || pendingIds.has(id) || pendingIds.has(`decision:${id}`)) return null;
+  if (!id || pendingIds.has(id) || pendingIds.has(`todo:${id}`) || pendingIds.has(`decision:${id}`)) return null;
 
   const supObj = asObjRecord(rawTodo['supervision']);
   const askObj = asObjRecord(rawTodo['ask']);
@@ -1103,6 +1152,7 @@ function decisionFromTodo(
 
   const reviewsRaw = supObj && Array.isArray(supObj['reviews']) ? (supObj['reviews'] as Object[]) : [];
   let hasNeedsUserReview = false;
+  let lastNeedsUserReview: Record<string, Object> | undefined;
   let latestReview: Record<string, Object> | undefined;
   for (let i = 0; i < reviewsRaw.length; i += 1) {
     const rev = asObjRecord(reviewsRaw[i]);
@@ -1110,11 +1160,15 @@ function decisionFromTodo(
     latestReview = rev;
     if (trimmed(str(rev, 'verdict')).toLowerCase() === 'needs_user') {
       hasNeedsUserReview = true;
+      lastNeedsUserReview = rev;
     }
   }
 
+  const latestReviewAt = latestReview ? trimmed(str(latestReview, 'at')) : '';
+  const isDismissed = Boolean(dismissalId) && (!latestReviewAt || reviewAt === latestReviewAt);
+
   // Open waiting decisions stay in Needs You / Inbox, never in History.
-  if (!doneAt && !isCancelled && !dismissalId) {
+  if (!doneAt && !isCancelled && !isDismissed) {
     const waitingNeed =
       reviewState === 'needs_user' ||
       ((askOutcome === 'decide' || askOutcome === 'cannot') && !forBriefing) ||
@@ -1129,12 +1183,11 @@ function decisionFromTodo(
   const movedOn =
     Boolean(doneAt) ||
     isCancelled ||
-    Boolean(dismissalId) ||
+    isDismissed ||
     (reviewState !== 'needs_user' && (reviewsRaw.length > 0 || Boolean(reviewAt)));
 
   if (!hadDecisionPoint || !movedOn) return null;
 
-  const latestReviewAt = latestReview ? trimmed(str(latestReview, 'at')) : '';
   const at =
     latestReviewAt ||
     doneAt ||
@@ -1148,37 +1201,57 @@ function decisionFromTodo(
   const latestVerdict = latestReview ? trimmed(str(latestReview, 'verdict')).toLowerCase() : '';
   let outcomeKind: HistoryOutcomeKind = 'resolved';
   if (isCancelled) outcomeKind = 'cancelled';
-  else if (dismissalId) outcomeKind = 'dismissed';
+  else if (latestVerdict === 'accepted' || reviewState === 'accepted') outcomeKind = 'accepted';
+  else if (latestVerdict === 'rework' || reviewState === 'rework') outcomeKind = 'rework';
   else if (doneAt) outcomeKind = 'done';
-  else if (reviewState === 'accepted' || latestVerdict === 'accept') outcomeKind = 'accepted';
-  else if (reviewState === 'rework' || latestVerdict === 'rework') outcomeKind = 'rework';
-  else if (reviewState === 'ongoing') outcomeKind = 'ongoing';
+  else if (isDismissed) outcomeKind = 'dismissed';
+  else if (reviewState === 'pending_review' || reviewState === 'user_check' || reviewState === 'parked' || reviewState === 'ongoing') {
+    outcomeKind = 'ongoing';
+  }
 
   const title = oneLine(str(rawTodo, 'title')) || oneLine(str(rawTodo, 'text'));
   if (!title) return null;
 
   const summary =
+    oneLine(lastNeedsUserReview ? str(lastNeedsUserReview, 'reason') : '') ||
+    oneLine(lastNeedsUserReview ? str(lastNeedsUserReview, 'note') : '') ||
     oneLine(latestReview ? str(latestReview, 'note') : '') ||
     oneLine(latestReview ? str(latestReview, 'reason') : '') ||
     oneLine(askObj ? str(askObj, 'prompt') : '') ||
     oneLine(supObj ? str(supObj, 'summary') : '');
 
+  const rawOrigin = rawTodo['origin'];
+  let originSession = '';
+  let originMachine = defaultMachineId;
+  if (typeof rawOrigin === 'string') {
+    originSession = trimmed(rawOrigin);
+  } else {
+    const originObj = asObjRecord(rawOrigin);
+    if (originObj) {
+      originSession = trimmed(str(originObj, 'session_id'));
+      originMachine = trimmed(str(originObj, 'machine_id')) || defaultMachineId;
+    }
+  }
+
+  const directionId =
+    trimmed(str(rawTodo, 'effective_direction_id')) ||
+    trimmed(str(rawTodo, 'direction_id')) ||
+    trimmed(supObj ? str(supObj, 'supervisor') : '') ||
+    originSession;
+  const resolvedDirectionName = directionId && sessionTitleById ? oneLine(sessionTitleById.get(directionId)) : '';
   const sourceLabel =
     oneLine(str(rawTodo, 'effective_direction_name')) ||
+    resolvedDirectionName ||
     oneLine(str(rawTodo, 'direction_name')) ||
     oneLine(str(rawTodo, 'space'));
 
-  const originObj = asObjRecord(rawTodo['origin']);
-  const originSession = trimmed(originObj ? str(originObj, 'session_id') : '');
-  const originMachine = trimmed(originObj ? str(originObj, 'machine_id') : '') || defaultMachineId;
-
   const primaryLink: HistoryPrimaryLink = { kind: 'todo', todoId: id };
-  const secondaryLink: HistoryPrimaryLink | undefined = originSession && originMachine
+  const secondaryLink: HistoryPrimaryLink | undefined = originSession
     ? { kind: 'session', machineId: originMachine, sessionId: originSession }
     : undefined;
 
   return {
-    id: `decision:${id}`,
+    id: `todo:${id}`,
     kind: 'needs_user',
     title,
     untitledFallbackKey: 'history_untitled_notification',
@@ -1238,16 +1311,18 @@ function notificationEntryToHistoryItem(
   else if (rawKind === 'needs_user') kind = 'needs_user';
   else if (rawKind === 'interaction') kind = 'interaction';
 
-  const at = rec?.at || entry.intercept?.at || new Date(entry.timestampMs).toISOString();
-  const timestampMs = Number.isFinite(entry.timestampMs) ? entry.timestampMs : parseTimeMs(at);
-  if (!Number.isFinite(timestampMs)) return null;
+  const rawAt = trimmed(rec?.at) || trimmed(entry.intercept?.at);
+  const parsedMs = Number.isFinite(entry.timestampMs) ? entry.timestampMs : parseTimeMs(rawAt);
+  const timestampMs = Number.isFinite(parsedMs) ? parsedMs : Number.NEGATIVE_INFINITY;
+  const at = rawAt || (Number.isFinite(parsedMs) ? new Date(parsedMs).toISOString() : '');
 
   const sessionId = trimmed(rec?.session_id) || trimmed(entry.intercept?.session_id);
   const machineId = trimmed(rec?.machine_id) || trimmed(entry.intercept?.machine_id);
+  const taskLabel = trimmed(rec?.task_title);
   const sourceInfo = resolveSessionSource(
     sessionId,
     machineId,
-    trimmed(rec?.conversation_title) || entry.sourceLabel,
+    trimmed(rec?.conversation_title) || taskLabel || entry.sourceLabel,
     sessionTitleById,
     mainSessionId,
     mainMachineId
@@ -1272,7 +1347,7 @@ function notificationEntryToHistoryItem(
     deliveryBadge: entry.deliveryBadge,
     fallbackBadge: entry.fallbackBadge,
     outcomeKind: rawKind === 'needs_user' || rawKind === 'interaction' ? 'resolved' : undefined,
-    sourceLabel: sourceInfo.label || entry.sourceLabel,
+    sourceLabel: taskLabel || sourceInfo.label || entry.sourceLabel,
     sourceIsMainChat: sourceInfo.isMainChat,
     machineId: machineId || undefined,
     sessionId: sessionId || undefined,
@@ -1328,7 +1403,7 @@ export function buildUnifiedHistoryItems(input: BuildUnifiedHistoryInput): Unifi
 
   const todos = input.todos ?? [];
   for (let i = 0; i < todos.length; i += 1) {
-    const item = decisionFromTodo(todos[i], defaultMachineId, pendingIds);
+    const item = decisionFromTodo(todos[i], defaultMachineId, pendingIds, input.sessionTitleById);
     if (!item || seenIds.has(item.id)) continue;
     if (item.todoId) seenDecisionTodoIds.add(item.todoId);
     seenIds.add(item.id);

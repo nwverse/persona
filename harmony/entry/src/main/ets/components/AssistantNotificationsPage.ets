@@ -52,6 +52,7 @@ const RELATIVE_TIME_TICK_MS = 15000;
 export struct AssistantNotificationsPage {
   @Require @Param model: ClientModel;
   @Param embedded: boolean = false;
+  @Param visible: boolean = true;
   @Param focusId: string = '';
   @Param focusSeq: number = 0;
   @Param externalRefreshSeq: number = 0;
@@ -77,7 +78,7 @@ export struct AssistantNotificationsPage {
   @Local private totalFilteredCount: number = 0;
   @Local private detailsOpen: boolean = false;
   @Local private selectedItem: UnifiedHistoryItem | null = null;
-  @Local private rawExpanded: boolean = false;
+  @Local private rawExpanded: boolean = true;
   @Local private copiedFeedback: boolean = false;
   @Local private tickerMs: number = Date.now();
   @Local private searchFocused: boolean = false;
@@ -85,16 +86,33 @@ export struct AssistantNotificationsPage {
   private appliedFocusToken: string = '';
   private tickerId: number = -1;
 
+  private isScreenActive(): boolean {
+    return this.visible && this.env.foreground;
+  }
+
+  private syncLifecycleState(): void {
+    const active = this.isScreenActive();
+    this.store.setForeground(this.env.foreground);
+    this.store.setVisible(this.visible);
+    if (active) {
+      this.tickerMs = Date.now();
+      this.startTicker();
+    } else {
+      this.stopTicker();
+    }
+  }
+
   aboutToAppear(): void {
     this.tickerMs = Date.now();
     this.store.configure(this.model);
     this.store.setWaitingCardIds(this.waitingSet());
-    this.store.setVisible(true);
     this.activeRecordings.configure(this.model);
-    this.activeRecordings.refresh(this.model).catch(() => undefined);
+    if (this.isScreenActive()) {
+      this.activeRecordings.refresh(this.model).catch(() => undefined);
+    }
     this.recomputeView();
     this.syncFocusLanding();
-    this.startTicker();
+    this.syncLifecycleState();
   }
 
   aboutToDisappear(): void {
@@ -104,9 +122,11 @@ export struct AssistantNotificationsPage {
   }
 
   private startTicker(): void {
-    if (this.tickerId !== -1) return;
+    if (this.tickerId !== -1 || !this.isScreenActive()) return;
     this.tickerId = setInterval(() => {
-      this.tickerMs = Date.now();
+      if (this.isScreenActive()) {
+        this.tickerMs = Date.now();
+      }
     }, RELATIVE_TIME_TICK_MS);
   }
 
@@ -115,6 +135,11 @@ export struct AssistantNotificationsPage {
       clearInterval(this.tickerId);
       this.tickerId = -1;
     }
+  }
+
+  @Monitor('env.foreground', 'visible')
+  onVisibilityChanged(): void {
+    this.syncLifecycleState();
   }
 
   private setSearchFocused(focused: boolean): void {
@@ -170,10 +195,13 @@ export struct AssistantNotificationsPage {
       out.add(id);
       if (id.startsWith('ix:')) {
         out.add(id.slice(3));
+      } else if (id.startsWith('todo:')) {
+        out.add(id.slice('todo:'.length));
       } else if (id.startsWith('decision:')) {
         out.add(id.slice('decision:'.length));
       } else {
         out.add('ix:' + id);
+        out.add('todo:' + id);
         out.add('decision:' + id);
       }
     }
@@ -196,6 +224,13 @@ export struct AssistantNotificationsPage {
     const filtered = filterHistoryItems(this.store.historyItems, this.kindFilter, this.searchQuery, tr);
     this.totalFilteredCount = filtered.length;
     this.historyDays = groupHistoryByDay(filtered, this.tickerMs);
+    if (this.detailsOpen && this.selectedItem) {
+      const targetId = this.selectedItem.id;
+      const fresh = this.store.historyItems.find((item: UnifiedHistoryItem) => item.id === targetId);
+      if (fresh) {
+        this.selectedItem = fresh;
+      }
+    }
   }
 
   private syncFocusLanding(): void {
@@ -338,9 +373,10 @@ export struct AssistantNotificationsPage {
     }
     const targetGroup = this.model.profile.id;
     const targetManager = this.model.profile.manager;
+    const targetMachine = link.machineId || this.model.mainMachineId || (this.model.machines[0]?.id ?? '');
     const pool = this.model.directorySessions.concat(this.model.sessions).concat(this.model.conversations);
     const existing = pool.find((r: ResourceRow) =>
-      r.machine === link.machineId &&
+      (!targetMachine || r.machine === targetMachine) &&
       (r.session || r.id) === link.sessionId &&
       (r.group === targetGroup || !r.group || (!!this.model.profile.hubId && r.group === this.model.profile.id)) &&
       (r.manager === targetManager || !r.manager)
@@ -356,12 +392,12 @@ export struct AssistantNotificationsPage {
       : (link.label || tr('agent_untitled'));
     const row = ResourceRow.from(
       Wire.payload(['id', 'session_id', 'machine_id', 'manager', 'title'],
-        [link.sessionId, link.sessionId, link.machineId, targetManager, fallbackTitle]),
+        [link.sessionId, link.sessionId, targetMachine, targetManager, fallbackTitle]),
       'session'
     );
     row.group = targetGroup;
     row.manager = targetManager;
-    row.machine = link.machineId;
+    row.machine = targetMachine;
     row.session = link.sessionId;
     this.detailsOpen = false;
     this.onClose();
@@ -434,7 +470,7 @@ export struct AssistantNotificationsPage {
   private openDetails(item: UnifiedHistoryItem): void {
     Haptics.selection();
     this.selectedItem = item;
-    this.rawExpanded = false;
+    this.rawExpanded = true;
     this.copiedFeedback = false;
     this.detailsOpen = true;
   }
@@ -442,7 +478,7 @@ export struct AssistantNotificationsPage {
   private onDetailsDisappear(): void {
     this.detailsOpen = false;
     this.selectedItem = null;
-    this.rawExpanded = false;
+    this.rawExpanded = true;
     this.copiedFeedback = false;
   }
 
@@ -486,6 +522,14 @@ export struct AssistantNotificationsPage {
     return parts.join(', ');
   }
 
+  private runAccessibleText(run: HistoryRoutineRunRow): string {
+    const title = run.taskTitle || tr('history_untitled_routine');
+    const countLabel = tr('history_run_all_done').replace('{count}', String(run.items.length));
+    const stateLabel = this.isRunExpanded(run.id) ? tr('control_expanded') : tr('control_collapsed');
+    const exact = formatWhenExact(run.at || run.timestampMs, this.activeLocale());
+    return [title, countLabel, stateLabel, exact].filter((s: string) => s.length > 0).join(', ');
+  }
+
   private rowRenderKey(item: UnifiedHistoryItem, isToday: boolean): string {
     const whenVal = isToday ? formatWhen(item.at || item.timestampMs, this.tickerMs, this.activeLocale()) : '';
     return [
@@ -499,7 +543,9 @@ export struct AssistantNotificationsPage {
       item.runStatus,
       this.focusedEntryId === item.id ? '1' : '0',
       this.isRecordingActiveForItem(item) ? '1' : '0',
-      item.recordingId && this.activeRecordings.isStopping(item.recordingId) ? '1' : '0'
+      item.recordingId && this.activeRecordings.isStopping(item.recordingId) ? '1' : '0',
+      String(this.env.fontScale),
+      this.env.isCompactSlab ? '1' : '0'
     ].join('\u001e');
   }
 
@@ -511,7 +557,12 @@ export struct AssistantNotificationsPage {
     const childKeys = expanded === '1'
       ? row.items.map((child: UnifiedHistoryItem) => this.rowRenderKey(child, isToday)).join('\u001f')
       : String(row.items.length);
-    return `r:${row.id}:${expanded}:${childKeys}:${isToday ? formatWhen(row.at || row.timestampMs, this.tickerMs, this.activeLocale()) : ''}`;
+    return `r:${row.id}:${expanded}:${childKeys}:${isToday ? formatWhen(row.at || row.timestampMs, this.tickerMs, this.activeLocale()) : ''}:${String(this.env.fontScale)}`;
+  }
+
+  private dayGroupRenderKey(group: HistoryDayGroup): string {
+    const rowKeys = group.rows.map((row: HistoryDisplayRow) => this.displayRowKey(row, group.isToday)).join('|');
+    return `${group.dayKey}:${group.isToday ? 't' : 'd'}:${this.kindFilter}:${this.searchQuery}:${rowKeys}`;
   }
 
   private stateBadgeLabel(item: UnifiedHistoryItem): string {
@@ -677,6 +728,7 @@ export struct AssistantNotificationsPage {
       SymbolGlyph(this.itemSymbol(item))
         .fontSize(String(Math.round(size * 0.48)) + 'vp')
         .fontColor([this.tileForeground(historyItemTone(item))])
+        .accessibilityLevel('no')
     }
     .width(size)
     .height(size)
@@ -690,31 +742,60 @@ export struct AssistantNotificationsPage {
         this.iconTile(item, indented ? 28 : 34)
 
         Column({ space: Tokens.spaceXxs }) {
-          Row({ space: Tokens.spaceS }) {
-            Text(this.resolvedTitle(item))
-              .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
-              .minFontScale(Tokens.typeMinScale('secondary'))
-              .maxFontScale(Tokens.typeMaxScale('secondary'))
-              .lineHeight(Tokens.typeLineHeightVp('secondary', this.env.fontScale, this.env.isCompactSlab))
-              .fontWeight(600)
-              .fontColor(Colors.ink)
-              .wordBreak(WordBreak.BREAK_WORD)
-              .maxLines(2)
-              .textOverflow({ overflow: TextOverflow.Ellipsis })
-              .layoutWeight(1)
+          if (this.env.fontScale >= 1.75) {
+            Column({ space: Tokens.spaceXxs }) {
+              Text(this.resolvedTitle(item))
+                .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('secondary'))
+                .maxFontScale(Tokens.typeMaxScale('secondary'))
+                .lineHeight(Tokens.typeLineHeightVp('secondary', this.env.fontScale, this.env.isCompactSlab))
+                .fontWeight(600)
+                .fontColor(Colors.ink)
+                .wordBreak(WordBreak.BREAK_WORD)
+                .width('100%')
 
-            if (isToday) {
-              Text(formatWhen(item.at || item.timestampMs, this.tickerMs, this.activeLocale()))
-                .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
-                .minFontScale(Tokens.typeMinScale('caption'))
-                .maxFontScale(Tokens.typeMaxScale('caption'))
-                .fontFeature(Tokens.tabularNumerals)
-                .fontColor(Colors.secondary)
-                .maxLines(1)
+              if (isToday && formatWhen(item.at || item.timestampMs, this.tickerMs, this.activeLocale())) {
+                Text(formatWhen(item.at || item.timestampMs, this.tickerMs, this.activeLocale()))
+                  .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                  .minFontScale(Tokens.typeMinScale('caption'))
+                  .maxFontScale(Tokens.typeMaxScale('caption'))
+                  .lineHeight(Tokens.typeLineHeightVp('caption', this.env.fontScale, this.env.isCompactSlab))
+                  .fontFeature(Tokens.tabularNumerals)
+                  .fontColor(Colors.secondary)
+                  .width('100%')
+              }
             }
+            .width('100%')
+            .alignItems(HorizontalAlign.Start)
+          } else {
+            Row({ space: Tokens.spaceS }) {
+              Text(this.resolvedTitle(item))
+                .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('secondary'))
+                .maxFontScale(Tokens.typeMaxScale('secondary'))
+                .lineHeight(Tokens.typeLineHeightVp('secondary', this.env.fontScale, this.env.isCompactSlab))
+                .fontWeight(600)
+                .fontColor(Colors.ink)
+                .wordBreak(WordBreak.BREAK_WORD)
+                .maxLines(2)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+                .layoutWeight(1)
+
+              if (isToday && formatWhen(item.at || item.timestampMs, this.tickerMs, this.activeLocale())) {
+                Text(formatWhen(item.at || item.timestampMs, this.tickerMs, this.activeLocale()))
+                  .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                  .minFontScale(Tokens.typeMinScale('caption'))
+                  .maxFontScale(Tokens.typeMaxScale('caption'))
+                  .lineHeight(Tokens.typeLineHeightVp('caption', this.env.fontScale, this.env.isCompactSlab))
+                  .fontFeature(Tokens.tabularNumerals)
+                  .fontColor(Colors.secondary)
+                  .maxLines(1)
+                  .flexShrink(0)
+              }
+            }
+            .width('100%')
+            .alignItems(VerticalAlign.Top)
           }
-          .width('100%')
-          .alignItems(VerticalAlign.Top)
 
           if (this.rowSecondaryLine(item)) {
             Text(this.rowSecondaryLine(item))
@@ -724,7 +805,7 @@ export struct AssistantNotificationsPage {
               .lineHeight(Tokens.typeLineHeightVp('caption', this.env.fontScale, this.env.isCompactSlab))
               .fontColor(Colors.secondary)
               .wordBreak(WordBreak.BREAK_WORD)
-              .maxLines(2)
+              .maxLines(this.env.fontScale >= 1.5 ? 4 : 2)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
               .width('100%')
           }
@@ -764,13 +845,19 @@ export struct AssistantNotificationsPage {
                   : tr('supervision_meeting_stop'),
                 { type: ButtonType.Capsule }
               )
-                .constraintSize({ minWidth: Tokens.controlBar, minHeight: 34 })
+                .constraintSize({ minWidth: Tokens.controlBar, minHeight: Tokens.controlBar })
                 .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
                 .fontSize(Tokens.typeSize('label', this.env.isCompactSlab))
                 .minFontScale(Tokens.typeMinScale('label'))
                 .maxFontScale(Tokens.typeMaxScale('label'))
                 .fontColor(Colors.danger)
                 .backgroundColor(Colors.dangerWash)
+                .responseRegion(ButtonStyles.touchRegion(Tokens.controlBar))
+                .accessibilityText(
+                  (item.recordingId && this.activeRecordings.isStopping(item.recordingId)
+                    ? tr('supervision_meeting_stopping')
+                    : tr('supervision_meeting_stop')) + ' · ' + this.resolvedTitle(item)
+                )
                 .enabled(!(item.recordingId && this.activeRecordings.isStopping(item.recordingId)))
                 .onClick(() => this.stopRecordingForItem(item))
                 .id('notifications.row.stop_recording.' + item.id)
@@ -817,6 +904,7 @@ export struct AssistantNotificationsPage {
           SymbolGlyph(Symbols.waiting)
             .fontSize('16vp')
             .fontColor([Colors.unread])
+            .accessibilityLevel('no')
         }
         .width(34)
         .height(34)
@@ -824,38 +912,71 @@ export struct AssistantNotificationsPage {
         .backgroundColor(Colors.unreadWash)
 
         Column({ space: Tokens.spaceXxs }) {
-          Row({ space: Tokens.spaceS }) {
-            Text(run.taskTitle || tr('history_untitled_routine'))
-              .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
-              .minFontScale(Tokens.typeMinScale('secondary'))
-              .maxFontScale(Tokens.typeMaxScale('secondary'))
-              .lineHeight(Tokens.typeLineHeightVp('secondary', this.env.fontScale, this.env.isCompactSlab))
-              .fontWeight(600)
-              .fontColor(Colors.ink)
-              .maxLines(1)
-              .textOverflow({ overflow: TextOverflow.Ellipsis })
-              .layoutWeight(1)
+          if (this.env.fontScale >= 1.75) {
+            Column({ space: Tokens.spaceXxs }) {
+              Text(run.taskTitle || tr('history_untitled_routine'))
+                .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('secondary'))
+                .maxFontScale(Tokens.typeMaxScale('secondary'))
+                .lineHeight(Tokens.typeLineHeightVp('secondary', this.env.fontScale, this.env.isCompactSlab))
+                .fontWeight(600)
+                .fontColor(Colors.ink)
+                .wordBreak(WordBreak.BREAK_WORD)
+                .width('100%')
 
-            if (isToday) {
-              Text(formatWhen(run.at || run.timestampMs, this.tickerMs, this.activeLocale()))
-                .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
-                .minFontScale(Tokens.typeMinScale('caption'))
-                .maxFontScale(Tokens.typeMaxScale('caption'))
-                .fontFeature(Tokens.tabularNumerals)
-                .fontColor(Colors.secondary)
-                .maxLines(1)
+              if (isToday && formatWhen(run.at || run.timestampMs, this.tickerMs, this.activeLocale())) {
+                Text(formatWhen(run.at || run.timestampMs, this.tickerMs, this.activeLocale()))
+                  .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                  .minFontScale(Tokens.typeMinScale('caption'))
+                  .maxFontScale(Tokens.typeMaxScale('caption'))
+                  .lineHeight(Tokens.typeLineHeightVp('caption', this.env.fontScale, this.env.isCompactSlab))
+                  .fontFeature(Tokens.tabularNumerals)
+                  .fontColor(Colors.secondary)
+                  .width('100%')
+              }
             }
+            .width('100%')
+            .alignItems(HorizontalAlign.Start)
+          } else {
+            Row({ space: Tokens.spaceS }) {
+              Text(run.taskTitle || tr('history_untitled_routine'))
+                .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('secondary'))
+                .maxFontScale(Tokens.typeMaxScale('secondary'))
+                .lineHeight(Tokens.typeLineHeightVp('secondary', this.env.fontScale, this.env.isCompactSlab))
+                .fontWeight(600)
+                .fontColor(Colors.ink)
+                .wordBreak(WordBreak.BREAK_WORD)
+                .maxLines(this.env.fontScale >= 1.5 ? 2 : 1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+                .layoutWeight(1)
+
+              if (isToday && formatWhen(run.at || run.timestampMs, this.tickerMs, this.activeLocale())) {
+                Text(formatWhen(run.at || run.timestampMs, this.tickerMs, this.activeLocale()))
+                  .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                  .minFontScale(Tokens.typeMinScale('caption'))
+                  .maxFontScale(Tokens.typeMaxScale('caption'))
+                  .lineHeight(Tokens.typeLineHeightVp('caption', this.env.fontScale, this.env.isCompactSlab))
+                  .fontFeature(Tokens.tabularNumerals)
+                  .fontColor(Colors.secondary)
+                  .maxLines(1)
+                  .flexShrink(0)
+              }
+            }
+            .width('100%')
+            .alignItems(VerticalAlign.Center)
           }
-          .width('100%')
-          .alignItems(VerticalAlign.Center)
 
           Text(tr('history_run_all_done').replace('{count}', String(run.items.length)))
             .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
             .minFontScale(Tokens.typeMinScale('caption'))
             .maxFontScale(Tokens.typeMaxScale('caption'))
+            .lineHeight(Tokens.typeLineHeightVp('caption', this.env.fontScale, this.env.isCompactSlab))
             .fontColor(Colors.secondary)
-            .maxLines(1)
+            .wordBreak(WordBreak.BREAK_WORD)
+            .maxLines(this.env.fontScale >= 1.5 ? 2 : 1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .width('100%')
         }
         .layoutWeight(1)
         .alignItems(HorizontalAlign.Start)
@@ -871,6 +992,7 @@ export struct AssistantNotificationsPage {
       .borderRadius(PhoneStyle.cardRadius)
       .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: this.cardRim(), radius: PhoneStyle.cardRadius })
       .alignItems(VerticalAlign.Center)
+      .accessibilityText(this.runAccessibleText(run))
       .onTouch((ev: TouchEvent) => {
         if (ev.type === TouchType.Down) this.pressedId = run.id;
         else if (ev.type === TouchType.Up || ev.type === TouchType.Cancel) this.pressedId = '';
@@ -892,27 +1014,54 @@ export struct AssistantNotificationsPage {
 
   @Builder detailsFactRow(label: string, value: string) {
     if (value) {
-      Row({ space: Tokens.spaceM }) {
-        Text(label)
-          .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
-          .minFontScale(Tokens.typeMinScale('caption'))
-          .maxFontScale(Tokens.typeMaxScale('caption'))
-          .fontColor(Colors.secondary)
-          .constraintSize({ minWidth: 96, maxWidth: 132 })
-        Text(value)
-          .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
-          .minFontScale(Tokens.typeMinScale('secondary'))
-          .maxFontScale(Tokens.typeMaxScale('secondary'))
-          .lineHeight(Tokens.typeLineHeightVp('secondary', this.env.fontScale, this.env.isCompactSlab))
-          .fontColor(Colors.ink)
-          .fontFeature(Tokens.tabularNumerals)
-          .wordBreak(WordBreak.BREAK_WORD)
-          .copyOption(CopyOptions.LocalDevice)
-          .layoutWeight(1)
+      if (this.env.fontScale >= 1.75) {
+        Column({ space: Tokens.spaceXxs }) {
+          Text(label)
+            .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('caption'))
+            .maxFontScale(Tokens.typeMaxScale('caption'))
+            .lineHeight(Tokens.typeLineHeightVp('caption', this.env.fontScale, this.env.isCompactSlab))
+            .fontColor(Colors.secondary)
+            .wordBreak(WordBreak.BREAK_WORD)
+            .width('100%')
+          Text(value)
+            .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
+            .lineHeight(Tokens.typeLineHeightVp('secondary', this.env.fontScale, this.env.isCompactSlab))
+            .fontColor(Colors.ink)
+            .fontFeature(Tokens.tabularNumerals)
+            .wordBreak(WordBreak.BREAK_WORD)
+            .copyOption(CopyOptions.LocalDevice)
+            .width('100%')
+        }
+        .width('100%')
+        .padding({ top: Tokens.spaceS, bottom: Tokens.spaceS })
+        .alignItems(HorizontalAlign.Start)
+      } else {
+        Row({ space: Tokens.spaceM }) {
+          Text(label)
+            .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('caption'))
+            .maxFontScale(Tokens.typeMaxScale('caption'))
+            .lineHeight(Tokens.typeLineHeightVp('caption', this.env.fontScale, this.env.isCompactSlab))
+            .fontColor(Colors.secondary)
+            .constraintSize({ minWidth: 88, maxWidth: 132 })
+          Text(value)
+            .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
+            .lineHeight(Tokens.typeLineHeightVp('secondary', this.env.fontScale, this.env.isCompactSlab))
+            .fontColor(Colors.ink)
+            .fontFeature(Tokens.tabularNumerals)
+            .wordBreak(WordBreak.BREAK_WORD)
+            .copyOption(CopyOptions.LocalDevice)
+            .layoutWeight(1)
+        }
+        .width('100%')
+        .padding({ top: Tokens.spaceS, bottom: Tokens.spaceS })
+        .alignItems(VerticalAlign.Top)
       }
-      .width('100%')
-      .padding({ top: Tokens.spaceS, bottom: Tokens.spaceS })
-      .alignItems(VerticalAlign.Top)
     }
   }
 
@@ -1018,11 +1167,13 @@ export struct AssistantNotificationsPage {
                       .fontSize('14vp')
                       .fontColor([Colors.unread])
                       .margin({ top: 3 })
+                      .accessibilityLevel('no')
                     Column({ space: Tokens.spaceXxs }) {
                       Text(pair.label)
                         .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
                         .minFontScale(Tokens.typeMinScale('caption'))
                         .maxFontScale(Tokens.typeMaxScale('caption'))
+                        .lineHeight(Tokens.typeLineHeightVp('caption', this.env.fontScale, this.env.isCompactSlab))
                         .fontColor(Colors.secondary)
                         .wordBreak(WordBreak.BREAK_WORD)
                       if (pair.answer) {
@@ -1030,6 +1181,7 @@ export struct AssistantNotificationsPage {
                           .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
                           .minFontScale(Tokens.typeMinScale('secondary'))
                           .maxFontScale(Tokens.typeMaxScale('secondary'))
+                          .lineHeight(Tokens.typeLineHeightVp('secondary', this.env.fontScale, this.env.isCompactSlab))
                           .fontWeight(FontWeight.Medium)
                           .fontColor(Colors.ink)
                           .wordBreak(WordBreak.BREAK_WORD)
@@ -1103,6 +1255,7 @@ export struct AssistantNotificationsPage {
                         .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
                         .minFontScale(Tokens.typeMinScale('secondary'))
                         .maxFontScale(Tokens.typeMaxScale('secondary'))
+                        .lineHeight(Tokens.typeLineHeightVp('secondary', this.env.fontScale, this.env.isCompactSlab))
                         .fontWeight(FontWeight.Medium)
                         .fontColor(Colors.ink)
                         .layoutWeight(1)
@@ -1118,6 +1271,10 @@ export struct AssistantNotificationsPage {
                   .buttonStyle(ButtonStyleMode.TEXTUAL)
                   .layoutWeight(1)
                   .constraintSize({ minHeight: Tokens.controlBar })
+                  .accessibilityText(
+                    tr('history_details_raw') + ' · ' +
+                    (this.rawExpanded ? tr('control_expanded') : tr('control_collapsed'))
+                  )
                   .onClick(() => {
                     Haptics.selection();
                     this.rawExpanded = !this.rawExpanded;
@@ -1129,13 +1286,18 @@ export struct AssistantNotificationsPage {
                       this.copiedFeedback ? tr('history_details_copied') : tr('history_details_copy'),
                       { type: ButtonType.Capsule }
                     )
-                      .constraintSize({ minWidth: Tokens.controlBar, minHeight: 34 })
+                      .constraintSize({ minWidth: Tokens.controlBar, minHeight: Tokens.controlBar })
                       .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
                       .fontSize(Tokens.typeSize('label', this.env.isCompactSlab))
                       .minFontScale(Tokens.typeMinScale('label'))
                       .maxFontScale(Tokens.typeMaxScale('label'))
                       .fontColor(this.copiedFeedback ? Colors.unread : Colors.link)
                       .backgroundColor(this.copiedFeedback ? Colors.unreadWash : Colors.control)
+                      .responseRegion(ButtonStyles.touchRegion(Tokens.controlBar))
+                      .accessibilityText(
+                        (this.copiedFeedback ? tr('history_details_copied') : tr('history_details_copy')) +
+                        ' · ' + tr('history_details_raw')
+                      )
                       .onClick(() => this.copyRawText(this.selectedItem?.raw ?? ''))
                       .id('notifications.details.copy')
                   }
@@ -1215,13 +1377,19 @@ export struct AssistantNotificationsPage {
                       : tr('supervision_meeting_stop'),
                     { type: ButtonType.Capsule }
                   )
-                    .constraintSize({ minHeight: Tokens.controlBar })
+                    .constraintSize({ minWidth: Tokens.controlBar, minHeight: Tokens.controlBar })
                     .padding({ left: Tokens.spaceL, right: Tokens.spaceL })
                     .fontSize(Tokens.typeSize('buttonSecondary', this.env.isCompactSlab))
                     .minFontScale(Tokens.typeMinScale('buttonSecondary'))
                     .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
                     .fontColor(Colors.danger)
                     .backgroundColor(Colors.dangerWash)
+                    .responseRegion(ButtonStyles.touchRegion(Tokens.controlBar))
+                    .accessibilityText(
+                      (this.selectedItem.recordingId && this.activeRecordings.isStopping(this.selectedItem.recordingId)
+                        ? tr('supervision_meeting_stopping')
+                        : tr('supervision_meeting_stop')) + ' · ' + this.resolvedTitle(this.selectedItem)
+                    )
                     .enabled(!(this.selectedItem.recordingId && this.activeRecordings.isStopping(this.selectedItem.recordingId)))
                     .onClick(() => {
                       if (this.selectedItem) this.stopRecordingForItem(this.selectedItem);
@@ -1271,6 +1439,7 @@ export struct AssistantNotificationsPage {
           )
             .fontSize('26vp')
             .fontColor([this.store.state === 'failed' ? Colors.danger : Colors.secondary])
+            .accessibilityLevel('no')
         }
         .width(56)
         .height(56)
@@ -1360,10 +1529,12 @@ export struct AssistantNotificationsPage {
             SymbolGlyph(Symbols.calendar)
               .fontSize('16vp')
               .fontColor([Colors.link])
+              .accessibilityLevel('no')
             Text(tr('weekly_review_title'))
               .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
               .minFontScale(Tokens.typeMinScale('secondary'))
               .maxFontScale(Tokens.typeMaxScale('secondary'))
+              .lineHeight(Tokens.typeLineHeightVp('secondary', this.env.fontScale, this.env.isCompactSlab))
               .fontWeight(FontWeight.Medium)
               .fontColor(Colors.ink)
               .layoutWeight(1)
@@ -1371,6 +1542,7 @@ export struct AssistantNotificationsPage {
             SymbolGlyph(Symbols.expand)
               .fontSize('14vp')
               .fontColor([Colors.secondary])
+              .accessibilityLevel('no')
           }
           .width('100%')
           .padding({ left: Tokens.spaceM, right: Tokens.spaceM, top: Tokens.spaceS, bottom: Tokens.spaceS })
@@ -1395,6 +1567,7 @@ export struct AssistantNotificationsPage {
           SymbolGlyph($r('sys.symbol.info_circle'))
             .fontSize('14vp')
             .fontColor([Colors.needs])
+            .accessibilityLevel('no')
           Text(tr('history_fallback_notice'))
             .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
             .minFontScale(Tokens.typeMinScale('caption'))
@@ -1464,7 +1637,7 @@ export struct AssistantNotificationsPage {
                   }
                 }, (row: HistoryDisplayRow) => this.displayRowKey(row, group.isToday))
               }
-            }, (group: HistoryDayGroup) => group.dayKey + ':' + String(group.rows.length) + ':' + (group.isToday ? 't' : 'd'))
+            }, (group: HistoryDayGroup) => this.dayGroupRenderKey(group))
           }
           .cachedCount(5)
           .width('100%')

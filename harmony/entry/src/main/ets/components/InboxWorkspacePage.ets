@@ -455,6 +455,7 @@ export struct InboxWorkspacePage {
       const todoId = Wire.text(data, 'todo_id');
       if (todoId) {
         ids.push(todoId);
+        ids.push('todo:' + todoId);
         ids.push('decision:' + todoId);
       }
     }
@@ -462,6 +463,7 @@ export struct InboxWorkspacePage {
       if (decision.id) {
         ids.push(decision.id);
         ids.push('ix:' + decision.id);
+        ids.push('todo:' + decision.id);
         ids.push('decision:' + decision.id);
       }
     }
@@ -1761,6 +1763,7 @@ export struct InboxWorkspacePage {
         AssistantNotificationsPage({
           model: this.model,
           embedded: true,
+          visible: this.visible && this.activeTab === 'history',
           focusId: this.historyFocusId,
           focusSeq: this.tabRequestSeq,
           externalRefreshSeq: this.refreshRevision,

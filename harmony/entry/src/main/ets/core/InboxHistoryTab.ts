@@ -391,28 +391,24 @@ export function historyItemTone(item: UnifiedHistoryItem): HistorySemanticTone {
   if (
     item.deliveryBadge?.tone === 'danger' ||
     item.fallbackBadge?.tone === 'danger' ||
-    item.runStatus === 'failed' ||
-    item.outcomeKind === 'declined' ||
-    item.outcomeKind === 'expired' ||
-    item.outcomeKind === 'rework'
+    (item.kind === 'routine_push' && item.runStatus === 'failed')
   ) {
     return 'failed';
+  }
+  if (item.kind === 'routine_push') {
+    return item.runStatus === 'ok' && !item.held ? 'ok' : 'neutral';
+  }
+  if (item.kind === 'notify_user') {
+    return item.held ? 'neutral' : 'notice';
   }
   if (
     item.outcomeKind === 'allowed' ||
     item.outcomeKind === 'accepted' ||
     item.outcomeKind === 'done' ||
     item.outcomeKind === 'resolved' ||
-    (item.kind === 'interaction' && item.stateKind === 'answered') ||
-    (item.kind === 'routine_push' && item.runStatus === 'ok' && !item.held)
+    (!item.outcomeKind && (item.stateKind === 'answered' || item.stateKind === 'answered_by_assistant'))
   ) {
     return 'ok';
-  }
-  if (
-    (item.kind === 'notify_user' && !item.held) ||
-    item.outcomeKind === 'ongoing'
-  ) {
-    return 'notice';
   }
   return 'neutral';
 }
@@ -448,7 +444,7 @@ export function mergeRoutineRuns(
       out.push({
         kind: 'run',
         id: 'run:' + first.id,
-        taskTitle: trimmed(first.title) || trimmed(first.sourceLabel),
+        taskTitle: trimmed(first.sourceLabel) || trimmed(first.title),
         items: streak.slice(),
         at: first.at,
         timestampMs: first.timestampMs,
@@ -514,9 +510,9 @@ export function groupHistoryByDay(
 
   for (let i = 0; i < rows.length; i += 1) {
     const row = rows[i];
-    const dayKey = localCalendarDayKey(row.timestampMs, timeZone) || 'unknown';
-    const rowAt = row.kind === 'run' ? row.at : row.item.at;
     const prev = groups.length > 0 ? groups[groups.length - 1] : null;
+    const dayKey = localCalendarDayKey(row.timestampMs, timeZone) || (prev ? prev.dayKey : (todayKey || 'unknown'));
+    const rowAt = row.kind === 'run' ? row.at : row.item.at;
     if (prev && prev.dayKey === dayKey) {
       (prev.rows as HistoryDisplayRow[]).push(row);
     } else {
@@ -543,6 +539,7 @@ export function resolveFocusedHistoryItemId(
     if (
       item.id === target ||
       item.id === `ix:${target}` ||
+      item.id === `todo:${target}` ||
       item.id === `decision:${target}` ||
       item.notificationId === target ||
       item.todoId === target ||
