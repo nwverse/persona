@@ -41,7 +41,7 @@ func TestInboxTriageWaitsOutAnExhaustedQuota(t *testing.T) {
 	t.Cleanup(srv.Close)
 
 	h := newInboxHub(t)
-	if err := h.inboxReady(ctx); err != nil {
+	if err := h.Service.inboxReady(ctx); err != nil {
 		t.Fatal(err)
 	}
 	waitNeedsYouIdle(t, h.Service)
@@ -49,17 +49,17 @@ func TestInboxTriageWaitsOutAnExhaustedQuota(t *testing.T) {
 	const items = 20
 	for i := range items {
 		id := fmt.Sprintf("lark:g%d:1", i)
-		h.inbox.items[id] = &InboxItem{ID: id, Kind: KindGroup, Last: "1", Context: "张三：周五灰度", UpdatedAt: time.Now()}
+		h.Service.inbox.items[id] = &InboxItem{ID: id, Kind: KindGroup, Last: "1", Context: "张三：周五灰度", UpdatedAt: time.Now()}
 	}
 	pass := func() {
-		h.triageInbox(ctx)
-		h.inbox.triaging.Lock() // the pass runs in the background: wait for it
-		h.inbox.triaging.Unlock()
+		h.Service.triageInbox(ctx)
+		h.Service.inbox.triaging.Lock() // the pass runs in the background: wait for it
+		h.Service.inbox.triaging.Unlock()
 	}
 	triaged := func() (n int) {
-		h.inbox.mu.Lock()
-		defer h.inbox.mu.Unlock()
-		for _, it := range h.inbox.items {
+		h.Service.inbox.mu.Lock()
+		defer h.Service.inbox.mu.Unlock()
+		for _, it := range h.Service.inbox.items {
 			if it.TriagedAt == it.Last && it.Summary == "周五灰度" {
 				n++
 			}
@@ -71,13 +71,13 @@ func TestInboxTriageWaitsOutAnExhaustedQuota(t *testing.T) {
 	if n := sent.Load(); n < 1 || n > triageConcurrency {
 		t.Fatalf("sent %d request(s) in the first pass", n)
 	}
-	h.inbox.mu.Lock()
-	for _, it := range h.inbox.items {
+	h.Service.inbox.mu.Lock()
+	for _, it := range h.Service.inbox.items {
 		if it.TriagedAt != "" || it.Tier != TierFYI || it.Reason != "按规则" {
 			t.Errorf("item %s: tier %q reason %q triaged %q", it.ID, it.Tier, it.Reason, it.TriagedAt)
 		}
 	}
-	h.inbox.mu.Unlock()
+	h.Service.inbox.mu.Unlock()
 	first := sent.Load()
 	pass()
 	if sent.Load() != first {
