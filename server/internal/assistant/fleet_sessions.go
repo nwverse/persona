@@ -13,8 +13,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/archiveread"
+	"github.com/nwverse/persona/server/internal/assistant/logicalrow"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/spaceorder/spaceorderadapt"
+	"github.com/nwverse/persona/server/internal/assistant/startfailure"
 	taskprojection "github.com/nwverse/persona/server/internal/assistant/task/projection"
 	"github.com/nwverse/persona/server/internal/assistant/views"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -711,15 +714,17 @@ func (s *Service) decorateInventory(machine string, list []proto.Session, comple
 				kept := slices.Clone(u) // the owner's messages that could not go in (undelivered.go, #10194)
 				list[i].Undelivered = &kept
 			}
+			clearStoppedAgentFromAssistant(&list[i])
 			s.applyAssistantRewindSwitch(context.Background(), &list[i])
 		} else if u := held[list[i].SessionID]; len(u) > 0 {
 			kept := u // an Agent's, fresh from HeldMessages; its own variable, so only a row with some is allocated
 			list[i].Undelivered = &kept
 		}
 		list[i].SeenAt = seen[list[i].SessionID]
+		logicalrow.ApplySeenFallback(&list[i])
 		localizeSession(lang, &list[i]) // the node's Chinese activity line… (fleet_text.go)
 		if list[i].StartErrorCode != "" {
-			list[i].StartError = startErrorText(lang, cmp.Or(m.Name, machine), list[i])
+			list[i].StartError = startfailure.Text(lang, cmp.Or(m.Name, machine), list[i])
 		}
 		list[i].State, list[i].BackgroundWorking = stateWithBackground(agentState(list[i], list[i].SeenAt), list[i])
 		list[i].State = logicalDeliveryState(list[i]) // never idle while its input has not gone in (logical_undelivered.go)
@@ -749,6 +754,7 @@ func (s *Service) decorateInventory(machine string, list []proto.Session, comple
 		}
 		s.decorateWork(machine, &list[i], asking, finishedSince)
 		decorateAwaits(&list[i], asks)
+		archiveread.Settle(&list[i])
 		if list[i].SessionID == mainSession && list[i].MachineID == mainMachine &&
 			(list[i].UnseenResult || mainConversationAttentionCandidate(list[i].Assistant, list[i].Status, list[i].State, list[i].Starting, list[i].PendingInteractions)) {
 			s.applyMainConversationAttention(&list[i], mainSession, mainMachine)
@@ -917,6 +923,30 @@ func (s *Service) supervisedSessionDigested(machine, session string) bool {
 		return false
 	}
 	return true
+}
+
+// clearStoppedAgentFromAssistant strips terminal stopped-agent read-only capabilities that an older node
+// mistakenly applied to a non-default manager's offline assistant conversation (when the node's
+// ownPersona.assistantProject did not recognize assistant-m-<hex> / health-m-<hex> directories).
+func clearStoppedAgentFromAssistant(row *proto.Session) {
+	if row == nil || !row.Assistant || row.LogicalPlaceholder || row.PaneID != "" || row.SourceKind != "" {
+		return
+	}
+	if row.Status != proto.StatusOffline && row.Status != proto.StatusInterrupted {
+		return
+	}
+	c := row.Capabilities
+	if c == nil || !c.Read || c.Send || !c.Terminal {
+		return
+	}
+	caps := *c
+	caps.Send = true
+	caps.Interrupt = true
+	caps.Approve = true
+	caps.Terminal = false
+	caps.StopCause = ""
+	row.Capabilities = &caps
+	row.ReadOnlyReason = ""
 }
 
 // applySupervisedQuietUnread keeps opt-in supervisor-digested task sessions out of Unread while preserving

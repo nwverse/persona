@@ -94,6 +94,7 @@ go server/internal/assistant/agentlistview core
 go server/internal/assistant/agentlistview/agentlistviewadapt core
 go server/internal/assistant/approvalexplain core
 go server/internal/assistant/agentview core
+go server/internal/assistant/aisearch core
 go server/internal/assistant/archiverecovery core
 go server/internal/assistant/asktimeout core
 go server/internal/assistant/askround core
@@ -132,7 +133,9 @@ go server/internal/assistant/inboxage core
 go server/internal/assistant/inboxoffer core
 go server/internal/assistant/inboxoffer/inboxofferadapt core
 go server/internal/assistant/inboxoffer/inboxoffertest core
+go server/internal/assistant/inboxreconcile core
 go server/internal/assistant/inboxview core
+go server/internal/assistant/infotagwait core
 go server/internal/assistant/inturn core
 go server/internal/assistant/kblark core
 go server/internal/assistant/kbsent core
@@ -188,6 +191,7 @@ go server/internal/assistant/spaceorder core
 go server/internal/assistant/spaceorder/spaceorderadapt core
 go server/internal/assistant/spaceprofile core
 go server/internal/assistant/spaceprofile/spaceprofileadapt core
+go server/internal/assistant/startfailure core
 go server/internal/assistant/supervisequeue core
 go server/internal/assistant/supervisionrole core
 go server/internal/assistant/supervisionrole/supervisionroleadapt core
@@ -303,6 +307,7 @@ go server/internal/jsonsubset core
 go server/internal/kb core
 go server/internal/kb/historyconsent core
 go server/internal/kb/historyconsent/historyconsentadapt core
+go server/internal/kbcli core
 go server/internal/kbwire core
 go server/internal/knowledgeuihost core
 go server/internal/larkhost core
