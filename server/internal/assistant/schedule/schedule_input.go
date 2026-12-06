@@ -106,8 +106,9 @@ func (c *Component) taskInputDestination(ctx context.Context, t Task) Task {
 
 type TaskInputTarget struct {
 	TaskExecution
-	Session, profile string `json:"-"`
-	strict           bool
+	Session string `json:"-"`
+	profile string
+	strict  bool
 }
 
 func (s *Component) taskInputExecution(ctx context.Context, t Task, record *models.ModelRecord) (TaskInputTarget, error) {

@@ -44,8 +44,10 @@ var errNotQuietRound = errors.New("schedule_run_quiet only ends a scheduled run'
 
 // quietRunCall is a scheduled run's call of schedule_run_quiet: its task, the round it was made in and its summary.
 type quietRunCall struct {
-	Task, label, Summary string `json:"-"`
-	round                time.Time
+	Task    string `json:"-"`
+	label   string
+	Summary string `json:"-"`
+	round   time.Time
 }
 
 // QuietRunBook holds the calls made in rounds under way, by conversation, and the conversations whose latest turn was
