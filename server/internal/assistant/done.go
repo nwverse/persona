@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/turnread"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -1211,7 +1212,7 @@ func taskDoneWithoutModel(replies []taskDoneReply, sideTurnBlocked, sentinelEnab
 		return c, true
 	}
 	for _, r := range replies {
-		if cutOff(r.Text) { // its turn was cut off by the model service: not finished, whatever came before (#1516)
+		if schedule.CutOff(r.Text) { // its turn was cut off by the model service: not finished, whatever came before (#1516)
 			c.Verdict, c.Reason, c.reasonKey = verdictNotDone, interruptedSummary, checkReasonInterrupted
 			return c, true
 		}

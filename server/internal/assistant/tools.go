@@ -18,7 +18,9 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/ownerwords/source"
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/assistant/views"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/db"
@@ -54,7 +56,7 @@ var toolNames = []string{"resource_status", "ask_user", "ask_user_withdraw", "no
 	"inbox_folders", "inbox_move", "inbox_post", "inbox_replay", "message_send", "kb_search", "kb_list", "kb_get", "kb_update", "persona_settings", "secret_run", "skill_import",
 	"model_profiles_list", "model_profile_get", "model_profile_switch", "model_profile_rollback", "model_profile_capture",
 	"model_profile_deactivate", "model_profile_clear", "model_probe", "launcher_import",
-	"repositories_list", "repository_get", "repository_add", "view_show", "view_update", "view_get", pageToolName,
+	"repositories_list", "repository_get", "repository_add", "view_show", "view_update", "view_get", views.PageToolName,
 	"conversations_list", "conversations_switch", "conversation_read", "conversation_rename", "conversation_archive", "conversation_unarchive",
 	"conversation_tags_set", source.ToolName,
 	"conversation_new", "conversation_send", "task_plan", "task_plan_withdraw", "task_review", "task_scope", "task_decided", "task_start_screen", "task_start_keys", "task_retry",
@@ -227,9 +229,9 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 	case ownerActionPrepareTool:
 		return s.toolOwnerActionPrepare(ctx, machine, self, args)
 	case "view_show", "view_update", "view_get":
-		return s.toolView(ctx, machine, self, name, args)
-	case pageToolName: // Dashboards (pages_tool.go)
-		return s.toolPage(ctx, machine, self, args)
+		return s.viewsComp().ToolView(ctx, machine, self, name, args)
+	case views.PageToolName: // Dashboards (views/pages_tool.go)
+		return s.viewsComp().ToolPage(ctx, machine, self, args)
 	case "task_plan":
 		return s.toolTaskPlanFrom(ctx, machine, self, args)
 	case "task_plan_withdraw":
@@ -451,15 +453,15 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 	case "conversation_send":
 		return s.toolConversationSend(ctx, self, args)
 	case "schedule_state_set":
-		return s.toolScheduleStateSet(ctx, machine, self, args)
-	case scheduleRunQuietTool:
-		return s.toolScheduleRunQuiet(ctx, machine, self, args)
+		return s.schedule().ToolScheduleStateSet(ctx, machine, self, args)
+	case schedule.ScheduleRunQuietTool:
+		return s.schedule().ToolScheduleRunQuiet(ctx, machine, self, args)
 	case "list_followups":
 		callerSpace, scope, err := s.resolveListScopeJSON(ctx, self, args)
 		if err != nil {
 			return "", err
 		}
-		return s.describeScheduleScope(ctx, callerSpace, scope), nil
+		return s.schedule().DescribeScheduleScope(ctx, callerSpace, scope), nil
 	case "schedule_routine", "schedule_followup":
 		// A conversation the policy limits may not change the schedule: new or changed tasks could alter its own
 		// class or open another run.
@@ -467,9 +469,9 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			return "", err
 		}
 		if name == "schedule_routine" {
-			return s.toolScheduleRoutine(ctx, machine, self, args)
+			return s.schedule().ToolScheduleRoutine(ctx, machine, self, args)
 		}
-		return s.toolScheduleFollowup(ctx, machine, self, args)
+		return s.schedule().ToolScheduleFollowup(ctx, machine, self, args)
 	case "delete_routine", "cancel_followup":
 		// A conversation the policy limits may not delete its own scheduled task either (dispatch_policy.go).
 		if err := s.dispatchScheduleGuard(ctx, machine, self); err != nil {
@@ -478,19 +480,19 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		var a struct{ ID string }
 		_ = json.Unmarshal(args, &a)
 		space, _ := s.knownSpace(ctx, self)
-		if err := s.scheduleTaskAccess(ctx, machine, self, space, a.ID, name, args); err != nil {
+		if err := s.schedule().ScheduleTaskAccess(ctx, machine, self, space, a.ID, name, args); err != nil {
 			return "", err
 		}
 		if task, ok := s.pageRoutineTask(ctx, a.ID); ok && task.PageID != "" {
-			if st, hasStore := s.pageStore(); hasStore {
-				if caller, err := s.pageCallerOf(ctx, machine, self, false); err != nil {
+			if st, hasStore := s.viewsComp().PageStore(); hasStore {
+				if caller, err := s.viewsComp().PageCallerOf(ctx, machine, self, false); err != nil {
 					return "", err
-				} else if _, err := s.writablePage(ctx, st, caller, task.PageID); err != nil {
+				} else if _, err := s.viewsComp().WritablePage(ctx, st, caller, task.PageID); err != nil {
 					return "", err
 				}
 			}
 		}
-		ok, err := s.deleteTaskFrom(ctx, a.ID, self) // this conversation may ask for it again (scheduleOwn)
+		ok, err := s.schedule().DeleteTaskFrom(ctx, a.ID, self) // this conversation may ask for it again (scheduleOwn)
 		if err != nil {
 			return "", err
 		}
