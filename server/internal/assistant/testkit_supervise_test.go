@@ -743,6 +743,12 @@ func reviewChangeOf() proto.GitReview {
 func reviewConfigured(f *fakeHub) {
 	f.mu.Lock()
 	f.hello.Agents.Review = assistantwire.ReviewConfig{Launcher: "claude-review", Model: "review-model"}
+	if f.hello.Models.Launchers == nil {
+		f.hello.Models.Launchers = map[string][]ConfiguredLauncher{}
+	}
+	if !slices.ContainsFunc(f.hello.Models.Launchers["box"], func(l ConfiguredLauncher) bool { return l.Name == "claude-review" }) {
+		f.hello.Models.Launchers["box"] = append(f.hello.Models.Launchers["box"], ConfiguredLauncher{Launcher: proto.Launcher{Name: "claude-review", Agent: "claude"}, AgentType: "claude"})
+	}
 	f.mu.Unlock()
 }
 
@@ -2152,25 +2158,6 @@ func mustSupervisionInstructions(t *testing.T, s *Service, ctx context.Context, 
 	return text
 }
 
-func captureServiceLogs(s *Service) func() []string {
-	var mu sync.Mutex
-	var lines []string
-	prev := s.logf
-	s.logf = func(format string, args ...any) {
-		mu.Lock()
-		lines = append(lines, fmt.Sprintf(format, args...))
-		mu.Unlock()
-		if prev != nil {
-			prev(format, args...)
-		}
-	}
-	return func() []string {
-		mu.Lock()
-		defer mu.Unlock()
-		return slices.Clone(lines)
-	}
-}
-
 func reviewAs(s *Service, self, todo string, fields map[string]any) (string, error) {
 	fields["todo_id"] = todo
 	raw, _ := json.Marshal(fields)
@@ -2217,4 +2204,9 @@ func wakeRound(s *Service, gs ...superviseSignal) {
 	b.last = time.Time{}
 	b.mu.Unlock()
 	s.sendDigest(context.Background())
+}
+
+func ownerAppHeaders(r *http.Request) {
+	r.Header.Set(RoleHeader, roleFull)
+	r.Header.Set(assistantwire.PersonHeader, "1")
 }

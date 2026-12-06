@@ -22,8 +22,25 @@ function extractSlotMarker(value: string): { clean: string; slotId: string } {
   const cleanBefore = before.endsWith(' ') ? before.slice(0, -1) : before;
   return { clean: cleanBefore + after, slotId: id };
 }
-export type MarkdownInlineKind = 'text' | 'bold' | 'italic' | 'code' | 'link' | 'file' | 'image' | 'math';
+export type MarkdownInlineKind = 'text' | 'bold' | 'italic' | 'strikethrough' | 'code' | 'link' | 'file' | 'image' | 'math';
 export type MarkdownBlockKind = 'paragraph' | 'heading' | 'code' | 'rule' | 'quote' | 'list' | 'list-item' | 'table' | 'raw';
+
+export interface MarkdownCoreHooks {
+  projectMarkdown?: (input: string) => string;
+}
+
+let markdownCoreHooks: MarkdownCoreHooks = {};
+
+/** Binds optional native Rust Markdown parser hook (`libpersona_core_ohos.so`). */
+export function bindMarkdownCoreHooks(hooks: MarkdownCoreHooks): void {
+  const next: MarkdownCoreHooks = {};
+  if (hooks.projectMarkdown) next.projectMarkdown = hooks.projectMarkdown;
+  markdownCoreHooks = next;
+}
+
+export function hasMarkdownCoreHooks(): boolean {
+  return markdownCoreHooks.projectMarkdown !== undefined;
+}
 
 // System body, the rounded MarkdownUI 17-point ScaledMetric, and the CJK fallback's measured advance.
 // CoreText switches from PingFang UI Text to its optically narrower Display face at 20 points.
@@ -70,7 +87,7 @@ export function markdownProseRuns(text: string): MarkdownProseRun[] {
 
 export function hasHanProse(nodes: MarkdownInline[]): boolean {
   return nodes.some((node: MarkdownInline) => node.kind === 'text' && /[\u3400-\u9fff]/.test(node.text) ||
-    (node.kind === 'bold' || node.kind === 'italic') && hasHanProse(node.children));
+    (node.kind === 'bold' || node.kind === 'italic' || node.kind === 'strikethrough') && hasHanProse(node.children));
 }
 
 export class MarkdownInline {
@@ -309,7 +326,8 @@ export function markdownProseText(text: string): string {
 
 /** Convert native UTF-16 offsets to source text, omitting only marks inserted by the renderer. */
 export function markdownCodeSelection(nodes: readonly MarkdownInline[], start: number, end: number, transcriptMarks: boolean = false,
-  workspaceRoot: string = '', hasMediaOwner: boolean = false): string | undefined {
+  workspaceRoot: string = '', hasMediaOwner: boolean = false,
+  shortFileLabels?: ReadonlyMap<string, string>, streaming: boolean = false): string | undefined {
   let cursor = 0, selected = '', decoration = false;
   function append(value: string): void {
     selected += value.slice(Math.max(0, start - cursor), Math.max(0, end - cursor));
@@ -339,7 +357,9 @@ export function markdownCodeSelection(nodes: readonly MarkdownInline[], start: n
       else if (node.kind === 'file') {
         const label = markdownInlineText(node.children);
         if (hasMediaOwner && chatImagePath(node.url, workspaceRoot)) { pad(); pad(); append(label); }
-        else if (chatFilePath(node.url, workspaceRoot)) append(label);
+        else if (chatFilePath(node.url, workspaceRoot)) {
+          append(shortFileLabels ? shortenedFileLinkLabel(node, shortFileLabels, workspaceRoot, streaming) : label);
+        }
         else code(node, label);
       } else {
         if (transcriptMarks && node.kind === 'link' && markdownLinkProvider(node.url)) pad();
@@ -573,7 +593,7 @@ function markCodeGaps(nodes: MarkdownInline[]): MarkdownInline[] {
   const leaves: MarkdownInline[] = [];
   const walk = (parts: MarkdownInline[]): void => {
     for (const node of parts) {
-      if (node.kind === 'bold' || node.kind === 'italic' || node.kind === 'link') walk(node.children);
+      if (node.kind === 'bold' || node.kind === 'italic' || node.kind === 'strikethrough' || node.kind === 'link') walk(node.children);
       else leaves.push(node);
     }
   };
@@ -589,8 +609,116 @@ function markCodeGaps(nodes: MarkdownInline[]): MarkdownInline[] {
   return nodes;
 }
 
+function hydrateInlineKind(raw: Object | undefined): MarkdownInlineKind {
+  const kind = typeof raw === 'string' ? raw : '';
+  if (kind === 'bold' || kind === 'italic' || kind === 'strikethrough' || kind === 'code' ||
+    kind === 'link' || kind === 'file' || kind === 'image' || kind === 'math') {
+    return kind;
+  }
+  return 'text';
+}
+
+function hydrateBlockKind(raw: Object | undefined): MarkdownBlockKind {
+  const kind = typeof raw === 'string' ? raw : '';
+  if (kind === 'heading' || kind === 'code' || kind === 'rule' || kind === 'quote' ||
+    kind === 'list' || kind === 'list-item' || kind === 'table' || kind === 'raw') {
+    return kind;
+  }
+  return 'paragraph';
+}
+
+function hydrateInlines(raw: Object | undefined): MarkdownInline[] {
+  if (!Array.isArray(raw)) return [];
+  const list = raw as Object[];
+  const out: MarkdownInline[] = [];
+  for (let i = 0; i < list.length; i++) {
+    const entry = list[i];
+    if (!entry || typeof entry !== 'object') continue;
+    const obj = entry as Record<string, Object>;
+    const node = new MarkdownInline(
+      hydrateInlineKind(obj['kind']),
+      typeof obj['text'] === 'string' ? obj['text'] as string : '',
+      typeof obj['url'] === 'string' ? obj['url'] as string : '',
+      hydrateInlines(obj['children']),
+      typeof obj['source'] === 'string' ? obj['source'] as string : ''
+    );
+    node.gapBefore = obj['gapBefore'] === true;
+    node.gapAfter = obj['gapAfter'] === true;
+    out.push(node);
+  }
+  return out;
+}
+
+function hydrateTableRow(entry: Object | undefined): MarkdownTableRow {
+  const row = new MarkdownTableRow();
+  if (!entry || typeof entry !== 'object') return row;
+  const obj = entry as Record<string, Object>;
+  row.header = obj['header'] === true;
+  if (Array.isArray(obj['cells'])) {
+    const rawCells = obj['cells'] as Object[];
+    for (let i = 0; i < rawCells.length; i++) {
+      row.cells.push(hydrateInlines(rawCells[i]));
+    }
+  }
+  if (Array.isArray(obj['cellSlotIds'])) {
+    const rawSlots = obj['cellSlotIds'] as Object[];
+    for (let i = 0; i < rawSlots.length; i++) {
+      row.cellSlotIds.push(typeof rawSlots[i] === 'string' ? rawSlots[i] as string : '');
+    }
+  }
+  return row;
+}
+
+function hydrateBlocks(raw: Object | undefined): MarkdownBlock[] {
+  if (!Array.isArray(raw)) return [];
+  const list = raw as Object[];
+  const out: MarkdownBlock[] = [];
+  for (let i = 0; i < list.length; i++) {
+    const entry = list[i];
+    if (!entry || typeof entry !== 'object') continue;
+    const obj = entry as Record<string, Object>;
+    const block = new MarkdownBlock(
+      hydrateBlockKind(obj['kind']),
+      typeof obj['source'] === 'string' ? obj['source'] as string : ''
+    );
+    if (typeof obj['slotId'] === 'string') block.slotId = obj['slotId'] as string;
+    if (typeof obj['text'] === 'string') block.text = obj['text'] as string;
+    if (typeof obj['language'] === 'string') block.language = obj['language'] as string;
+    if (typeof obj['marker'] === 'string') block.marker = obj['marker'] as string;
+    block.ordered = obj['ordered'] === true;
+    if (typeof obj['level'] === 'number') block.level = obj['level'] as number;
+    if (Array.isArray(obj['alignments'])) {
+      const rawAlign = obj['alignments'] as Object[];
+      for (let j = 0; j < rawAlign.length; j++) {
+        block.alignments.push(typeof rawAlign[j] === 'string' ? rawAlign[j] as string : 'start');
+      }
+    }
+    block.children = hydrateBlocks(obj['children']);
+    block.items = hydrateBlocks(obj['items']);
+    if (Array.isArray(obj['rows'])) {
+      const rawRows = obj['rows'] as Object[];
+      for (let j = 0; j < rawRows.length; j++) {
+        block.rows.push(hydrateTableRow(rawRows[j]));
+      }
+    }
+    block.inlines = hydrateInlines(obj['inlines']);
+    out.push(block);
+  }
+  return out;
+}
+
 /** A block's inline nodes, with the room inline code keeps beside CJK letters marked. */
 export function parseInlines(value: string): MarkdownInline[] {
+  if (!value) return [];
+  const hook = markdownCoreHooks.projectMarkdown;
+  if (hook) {
+    try {
+      const parsed = JSON.parse(hook(JSON.stringify({ text: value, inline_only: true }))) as Record<string, Object>;
+      if (parsed && typeof parsed === 'object') {
+        return hydrateInlines(parsed['inlines']);
+      }
+    } catch (_) {}
+  }
   return markCodeGaps(parseInlineMarkdown(value));
 }
 
@@ -860,6 +988,16 @@ function leadingSpaces(value: string): number {
 }
 
 export function parseMarkdown(source: string, extractSlots: boolean = false): MarkdownBlock[] {
+  if (!source) return [];
+  const hook = markdownCoreHooks.projectMarkdown;
+  if (hook) {
+    try {
+      const parsed = JSON.parse(hook(JSON.stringify({ text: source, extract_slots: extractSlots }))) as Record<string, Object>;
+      if (parsed && typeof parsed === 'object') {
+        return hydrateBlocks(parsed['blocks']);
+      }
+    } catch (_) {}
+  }
   return new MarkdownParser(source.replace(/\r\n?/g, '\n'), extractSlots).parse();
 }
 
@@ -937,4 +1075,141 @@ export function liftedMessageWords(source: string, plain: boolean): string {
     return markdownVisibleText([block]);
   }
   return parseMarkdown(source).map(words).filter((text: string) => text.length > 0).join('\n\n');
+}
+
+const FILE_LINE_SUFFIX_RE = /(?::[1-9]\d*(?::[1-9]\d*)?(?:-[1-9]\d*(?::[1-9]\d*)?)?|#L[1-9]\d*(?:-L?[1-9]\d*)?)$/;
+
+export interface SplitFilePathSuffix {
+  readonly path: string;
+  readonly suffix: string;
+}
+
+/** Separates a file path from a trailing `:line`, `:line:col`, `:line-line`, or `#L12-L20` fragment. */
+export function splitFilePathSuffix(raw: string): SplitFilePathSuffix {
+  const trimmed = (raw || '').trim();
+  const match = FILE_LINE_SUFFIX_RE.exec(trimmed);
+  if (!match) return { path: trimmed, suffix: '' };
+  return {
+    path: trimmed.slice(0, match.index),
+    suffix: match[0]
+  };
+}
+
+/**
+ * Minimal parent-folder disambiguation across distinct paths (`3b460126e5`, `PathLinks.tsx` `pathNames`).
+ * Keeps filename by default and walks upward across `/` or `\` directory boundaries only on collisions.
+ */
+export function shortenFilePathLabels(paths: readonly string[]): Map<string, string> {
+  const unique: string[] = [];
+  const seen = new Set<string>();
+  for (let i = 0; i < paths.length; i++) {
+    const p = paths[i];
+    if (!p || seen.has(p)) continue;
+    seen.add(p);
+    unique.push(p);
+  }
+  const normalizedPairs: [string, string][] = unique.map((p: string): [string, string] => [p, p.replace(/\\/g, '/')]);
+  const result = new Map<string, string>();
+  for (let i = 0; i < normalizedPairs.length; i++) {
+    const path = normalizedPairs[i][0];
+    const normalized = normalizedPairs[i][1];
+    let at = normalized.lastIndexOf('/') + 1;
+    while (at > 0) {
+      const candidateSuffix = normalized.slice(at);
+      const collides = normalizedPairs.some((pair: [string, string]): boolean => {
+        const other = pair[0];
+        const otherNorm = pair[1];
+        return other !== path && ('/' + otherNorm).endsWith('/' + candidateSuffix);
+      });
+      if (!collides) break;
+      at = at > 1 ? normalized.lastIndexOf('/', at - 2) + 1 : 0;
+    }
+    result.set(path, path.slice(at));
+  }
+  return result;
+}
+
+/**
+ * Returns true when a Markdown link's visible label is path-shaped for `destination` (autolinked path,
+ * path with `:line` / `#L` suffix, etc.), preserving authored prose labels verbatim.
+ */
+export function isPathShapedLinkLabel(label: string, destination: string): boolean {
+  const trimmedLabel = (label || '').trim();
+  const destPath = markdownFilePath((destination || '').trim());
+  if (!trimmedLabel || !destPath) return false;
+  const splitLabel = splitFilePathSuffix(trimmedLabel);
+  const labelPath = markdownFilePath(splitLabel.path);
+  if (!labelPath) return false;
+  const labelNorm = labelPath.replace(/\\/g, '/').replace(/^\.\//, '');
+  const destNorm = destPath.replace(/\\/g, '/').replace(/^\.\//, '');
+  if (labelNorm === destNorm) return true;
+  const labelBase = labelNorm.slice(labelNorm.lastIndexOf('/') + 1);
+  const destBase = destNorm.slice(destNorm.lastIndexOf('/') + 1);
+  if (!labelBase || labelBase !== destBase) return false;
+  return destNorm.endsWith('/' + labelNorm) || labelNorm.endsWith('/' + destNorm);
+}
+
+/** Collects resolved workspace paths of all verified inline file links across parsed blocks. */
+export function collectMessageShortFileLabels(
+  blocks: readonly MarkdownBlock[],
+  workspaceRoot: string,
+  streaming: boolean = false
+): Map<string, string> {
+  if (streaming || !workspaceRoot) return new Map<string, string>();
+  const resolvedPaths: string[] = [];
+
+  const scanInlines = (nodes: readonly MarkdownInline[]): void => {
+    for (let i = 0; i < nodes.length; i++) {
+      const node = nodes[i];
+      if (node.kind === 'file') {
+        const resolved = chatFilePath(node.url, workspaceRoot);
+        if (resolved && isPathShapedLinkLabel(markdownInlineText(node.children), node.url)) {
+          resolvedPaths.push(resolved);
+        }
+      } else if (node.children && node.children.length > 0) {
+        scanInlines(node.children);
+      }
+    }
+  };
+
+  const scanBlock = (block: MarkdownBlock): void => {
+    if (block.inlines && block.inlines.length > 0) scanInlines(block.inlines);
+    if (block.children && block.children.length > 0) {
+      for (let i = 0; i < block.children.length; i++) scanBlock(block.children[i]);
+    }
+    if (block.items && block.items.length > 0) {
+      for (let i = 0; i < block.items.length; i++) scanBlock(block.items[i]);
+    }
+    if (block.rows && block.rows.length > 0) {
+      for (let i = 0; i < block.rows.length; i++) {
+        const cells = block.rows[i].cells;
+        for (let c = 0; c < cells.length; c++) scanInlines(cells[c]);
+      }
+    }
+  };
+
+  for (let i = 0; i < blocks.length; i++) scanBlock(blocks[i]);
+  return shortenFilePathLabels(resolvedPaths);
+}
+
+/**
+ * Computes the display text for a verified inline `'file'` node (`3b460126e5`).
+ * Streaming replies, unverified destinations, and custom authored labels keep their original text.
+ */
+export function shortenedFileLinkLabel(
+  node: MarkdownInline,
+  shortMap: ReadonlyMap<string, string>,
+  workspaceRoot: string,
+  streaming: boolean = false
+): string {
+  const rawLabel = markdownInlineText(node.children);
+  if (streaming || !workspaceRoot) return rawLabel;
+  const resolved = chatFilePath(node.url, workspaceRoot);
+  if (!resolved) return rawLabel;
+  const trimmed = rawLabel.trim();
+  if (!isPathShapedLinkLabel(trimmed, node.url)) return rawLabel;
+  const shortened = shortMap.get(resolved);
+  if (!shortened) return rawLabel;
+  const suffix = splitFilePathSuffix(trimmed).suffix || splitFilePathSuffix(node.url).suffix;
+  return shortened + suffix;
 }

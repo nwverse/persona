@@ -108,6 +108,7 @@ type Settings struct {
 	// dispatched supervised task sessions (agent_start / task_plan) are treated as digested by their supervisor and
 	// stay out of Unread and finished-turn pushes unless escalated (needs_you) or replied to directly by the owner.
 	SupervisedTasksQuietUnread *bool `json:"supervised_tasks_quiet_unread,omitempty"`
+	PromptWorkerSlim           *bool `json:"prompt_worker_slim,omitempty"`
 	// ApprovalMirrorMain shows eligible non-main assistant permission cards in Main too. Nil is on;
 	// changing it applies to new cards, and every existing copy still resolves with its authoritative card.
 	ApprovalMirrorMain   *bool `json:"approval_mirror_main,omitempty"`
@@ -207,6 +208,8 @@ type Settings struct {
 	ConversationTagFilters []string `json:"conversation_tag_filters"`
 	// WorkGuide enables the on-demand work guide and tools. Nil defaults to on.
 	WorkGuide *bool `json:"work_guide,omitempty"`
+	// PromptRuntimeSlim selects runtime-specific Assistant instructions. An unset preference is off.
+	PromptRuntimeSlim *bool `json:"prompt_runtime_slim,omitempty"`
 	// TasksKernel opts this assistant into the Task Kernel experiment (#19908). The default is off.
 	TasksKernel labsPreference `json:"tasks_kernel,omitzero"`
 	// SettingsV2 opts this assistant into the Settings v2 experiment (#23334). The default is off.
@@ -1172,6 +1175,7 @@ type assistantView struct {
 	MainTasksQuiet             bool               `json:"main_tasks_quiet"` // in effect (the setting's own is left out while unset)
 	SupervisedTasksQuietUnread bool               `json:"supervised_tasks_quiet_unread"`
 	ApprovalPlainExplain       bool               `json:"approval_plain_explain"`
+	PromptWorkerSlim           bool               `json:"prompt_worker_slim"`
 	ApprovalMirrorMain         bool               `json:"approval_mirror_main"`
 	ApprovalMirrorTools        []string           `json:"approval_mirror_tools"`
 	IdleAutoCompact            bool               `json:"idle_auto_compact"`
@@ -1216,6 +1220,7 @@ type assistantView struct {
 	// RecentTaskChats is in effect, like DoneNeedsDelivery.
 	RecentTaskChats              bool     `json:"recent_task_chats"`
 	WorkGuide                    bool     `json:"work_guide"`
+	PromptRuntimeSlim            bool     `json:"prompt_runtime_slim"`
 	TasksKernel                  bool     `json:"tasks_kernel"`
 	SettingsV2                   bool     `json:"settings_v2"`
 	TodosV2                      bool     `json:"todos_v2"`
@@ -1335,6 +1340,7 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 	out := assistantView{MachineHandoffs: machineHandoffs && sp == "", WorkspaceNamingVersion: workspacenaming.Version, EffectiveWorkspaceRules: effectiveRules, SystemDefaults: new(workspacenaming.Defaults()), Settings: v, Manager: s.managerIdentity(), PermissionDefaults: s.permissionDefaults(), Conversations: []proto.Session{}, NotesEffective: s.notes(ctx), MainTasksQuiet: quietOn(v.MainTasksQuiet), SupervisedTasksQuietUnread: v.supervisedTasksQuietUnreadOn(),
 		TodoReadMetadata:     todoReadMetadataOf(v),
 		ApprovalPlainExplain: v.ApprovalPlainExplain != nil && *v.ApprovalPlainExplain,
+		PromptWorkerSlim:     settings.BoolOn(v.PromptWorkerSlim),
 		ApprovalMirrorMain:   quietOn(v.ApprovalMirrorMain),
 		ApprovalMirrorTools:  approvalMirrorToolNames(v),
 		StartRequestedTasks:  quietOn(v.StartRequestedTasks), RecordingDays: recordingAudioDaysOf(v), RecordingAudioDays: recordingAudioDaysOf(v),
@@ -1359,6 +1365,7 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		MainBackgroundFolded:            quietOn(v.MainBackgroundFolded),
 		FoldRoutineRelayReplies:         v.foldRoutineRelayReplies(),
 		WorkGuide:                       v.workGuideOn(),
+		PromptRuntimeSlim:               settings.BoolOn(v.PromptRuntimeSlim),
 		TasksKernel:                     v.tasksKernelOn(),
 		SettingsV2:                      v.SettingsV2.enabled(),
 		TodosV2:                         v.todosV2On(),
@@ -1409,9 +1416,6 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 	if d, ok := s.device(ctx, v.MachineID); ok {
 		out.Cwd = s.spaceCwd(ctx, d, sp)
 		list := s.viewMachineConversations(ctx, d)
-		if s.fleetOn() && len(list) > 0 {
-			out.Conversations = make([]proto.Session, 0, len(list))
-		}
 		if len(list) > 0 {
 			out.Conversations = make([]proto.Session, 0, len(list))
 		}
@@ -1457,7 +1461,6 @@ func (s *Service) viewMachineConversations(ctx context.Context, d Device) []prot
 }
 
 func (s *Service) appendExtraViewConversations(ctx context.Context, v Settings, withArchived bool, convs []proto.Session) []proto.Session {
-	var seen map[[2]string]bool
 	appendConv := func(machine string, c proto.Session) {
 		if !c.Assistant || c.IsDeleted() || !(withArchived || !c.Archived) {
 			return
@@ -1466,19 +1469,7 @@ func (s *Service) appendExtraViewConversations(ctx context.Context, v Settings, 
 		if !known || rowSpace != "" {
 			return
 		}
-		mid := cmp.Or(c.MachineID, machine)
-		if seen == nil {
-			seen = make(map[[2]string]bool, len(convs)+4)
-			for _, prev := range convs {
-				seen[[2]string{s.canonical(cmp.Or(prev.MachineID, v.MachineID)), prev.SessionID}] = true
-			}
-		}
-		key := [2]string{s.canonical(mid), c.SessionID}
-		if seen[key] {
-			return
-		}
-		seen[key] = true
-		c.MachineID = mid
+		c.MachineID = cmp.Or(c.MachineID, machine)
 		c.Space = rowSpace
 		convs = append(convs, c)
 	}
@@ -1498,7 +1489,7 @@ func (s *Service) appendExtraViewConversations(ctx context.Context, v Settings, 
 			}
 		}
 	}
-	return convs
+	return s.dedupeAssistantConversations(v, convs)
 }
 
 func (s *Service) profileRoutes() {
