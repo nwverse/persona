@@ -2991,7 +2991,7 @@ The web app can be installed on a phone's home screen / a computer's desktop and
   - `/api/` (data, WebSocket, images) and `/admin` never go through it, so data is always live.
   - It only registers in a secure context (https or localhost). Opened over plain http on the intranet it is an ordinary web page; iOS can still "Add to Home Screen", but without the offline shell. Chrome / Edge need https to install (public TLS: see `docs/operations/network.md`).
     It doesn't register in development (`npm run dev`), nor under a reverse proxy subpath (see "Subpath" above).
-  - New versions (#4331): the worker answers a navigation with the new shell, but a page that stays open never navigates, so it kept an old build for days. See "New versions" below.
+  - New versions (#4331): the worker answers a navigation with the new shell, but a page that stays open never navigates, so it kept an old build for days. The worker also answers a `persona.keep-shell` message by fetching the current shell and caching it with its first-screen assets. See "New versions" below.
 - **Settings › General › This browser › Install as app** (`lib/pwa.ts`): when the browser offers an install prompt (Chrome, Edge) it is an "Install" button;
   on iPhone / iPad it points to "Add to Home Screen" in Safari's share menu, Safari on Mac to **File › Add to Dock**, other browsers on http explain that https is needed, and the rest point to the browser menu. Already in a standalone window, it shows "Installed".
 
@@ -3088,6 +3088,8 @@ selector; where Persona's earlier rules differ, Cindy's wins, built from Persona
   change reaches a page left open. `rev` moves with every write to the transcript, so a move while the
   conversation works waits for the turn to end and is read once then; a move while it isn't working reads at once
   (`useRevisionReread`, #12776).
+  On a cold main-chat load, the pill waits for the first messages before reading launchers, the default and the model list.
+  Opening the panel reads them immediately.
 - **Quota and prices** (#5056): the opening also reads each launcher's existing `GET /launchers/{name}/quota?machine=<mid>`
   answer without `refresh=1`, so the hub's one-minute cache absorbs repeated openings and an unsupported gateway draws
   nothing. A launcher summary shows the tightest weekly window's remaining percentage and bar and the reset
@@ -4013,6 +4015,10 @@ How narrow screens (below `lg`) and touch screens work; wide desktop screens sta
   Dialogs and popovers that open only on a click (Add computer, the avatar upload, the model panel, the image viewer a picture opens: `views/chat/LazyImageViewer.tsx` for the chat, #8746) are their own chunks as well, outside both tiers (they load on their first open), behind `OverlayBoundary` (whose stale chunk, a page open across a deploy, says so in a toast with **Reload** rather than opening nothing): a dialog mounts on its first open and stays mounted for its exit, the popover only while it is shown (`lazyDialog` / `lazyOverlay` in `web/src/views/LazyOverlay.tsx`, #2798), and their namespaces are not in the startup catalog. A caller that knows before the click that one may be next starts its chunk with the dialog's `preload()`: the menus that offer Rename…, Rename space… and Delete… (the chat's ⋯ menu, an Agent row's, a space's) start those three dialogs' chunk (`web/src/views/chat/SessionMenuDialogs.tsx`) as they open, so the click draws the dialog at once (`preloadSessionDialogs`, #10382). The main conversation's readiness help (how to wake, install, sign in or add a computer, what Persona does, how to connect a model: `web/src/views/assistant/ReadinessHelp.tsx`) is one too, with only the card's own `assistant-readiness` keys in the startup catalog; its chunk starts as soon as something that opens it is on screen (a step's card, the chat-only note, a local example question, a refused start's card), not with a ready first screen (#10538).
   The worktree creation composer also loads only when opened; its small request listener stays in the shell. A loading dialog retains the phone menu's Back entry until the composer arrives, so a delayed history pop cannot dismiss it. Workspace action and recovery text used by the shell remains in the startup catalog.
   On an eligible main conversation load, `main.tsx` starts `GET /api/v1/assistant` alongside the catalog and React downloads before importing App. The newest `/items` page starts alongside it when a matching feed cache identifies the conversation, or after `/assistant` successfully identifies it (#24776, "Main conversation on browser reload" above).
+  Sidebar reads such as the complete Agent list and usage, older feed items, the model pill's catalog and default, setup
+  readiness (`/assistant/readiness`), and the main chat's runtime status (`/assistant?view=main-runtime`) wait for the
+  first messages. The gate releases them when the first items read finishes or there is no main chat, with a cap of four
+  seconds after the newest-page request and ten seconds from the first deferred read.
 - **Safe areas**: in the browser, the left and right safe areas are reserved too (landscape notch); the bottom is only reserved when installed as an App. The drawer and the full-screen side panels reserve them as well (#11511).
 - **Screenshots and end-to-end checks**: `scripts/test/web_mobile_{input,read,shell,pages}_e2e.py`, covering 390 / 360 / 844×390, dark and light. Touch uses real CDP events; the keyboard is simulated by shrinking the viewport height. Usage is at the top of each script. There is no real device, so iOS Safari's momentum scrolling, the system preview on long press, and the launch screen when installed as an App are not verified yet.
 
