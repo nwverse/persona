@@ -107,9 +107,9 @@ func (s *Component) otherBriefingInputsQuiet(ctx context.Context, t Task, at tim
 	return ctx.Err() == nil
 }
 
-// QuietBriefingFloorDue requires three distinct consecutive scheduled weekdays in the owner's time zone.
+// quietBriefingFloorDue requires three distinct consecutive scheduled weekdays in the owner's time zone.
 // A recorded miss or a gap on a scheduled weekday breaks the sequence. Weekend skips do not count.
-func QuietBriefingFloorDue(runs []ScheduleRun, t Task, due time.Time, loc *time.Location) bool {
+func quietBriefingFloorDue(runs []ScheduleRun, t Task, due time.Time, loc *time.Location) bool {
 	latest := map[string]ScheduleRun{}
 	var lastNonQuiet time.Time
 	for _, r := range runs {
@@ -143,7 +143,7 @@ func QuietBriefingFloorDue(runs []ScheduleRun, t Task, due time.Time, loc *time.
 	return false
 }
 
-func BriefingHasScheduledFollowup(tasks []Task, run ScheduleRun, loc *time.Location) bool {
+func briefingHasScheduledFollowup(tasks []Task, run ScheduleRun, loc *time.Location) bool {
 	days := 1
 	if run.RefID == "evening" {
 		days = 2 // the evening review also covers tomorrow's schedule
@@ -165,7 +165,7 @@ func (c *Component) recordQuietBriefingSkip(ctx context.Context, run ScheduleRun
 	}
 	i := sc.IndexLocked(run.RefID)
 	if ctx.Err() != nil || i < 0 || !sc.Tasks[i].stockBriefing() ||
-		QuietBriefingFloorDue(sc.Runs, sc.Tasks[i], run.Due, loc) || BriefingHasScheduledFollowup(sc.Tasks, run, loc) {
+		quietBriefingFloorDue(sc.Runs, sc.Tasks[i], run.Due, loc) || briefingHasScheduledFollowup(sc.Tasks, run, loc) {
 		sc.Mu.Unlock()
 		return false
 	}

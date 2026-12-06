@@ -179,21 +179,6 @@ func TestBriefingPreflightLetsSignalsAndUnknownsRun(t *testing.T) {
 	}
 }
 
-func TestBriefingPreflightIncludesLocalFollowups(t *testing.T) {
-	loc := time.UTC
-	at := time.Date(2026, 11, 5, 9, 0, 0, 0, loc)
-	morning := schedule.ScheduleRun{RefID: "morning", At: at}
-	evening := schedule.ScheduleRun{RefID: "evening", At: at.Add(12 * time.Hour)}
-	followups := []schedule.Task{{Repeat: schedule.RepeatOnce, Enabled: true, At: at.Add(2 * time.Hour)}}
-	if !schedule.BriefingHasScheduledFollowup(followups, morning, loc) {
-		t.Fatal("the morning brief missed a follow-up later today")
-	}
-	followups[0].At = at.AddDate(0, 0, 1)
-	if schedule.BriefingHasScheduledFollowup(followups, morning, loc) || !schedule.BriefingHasScheduledFollowup(followups, evening, loc) {
-		t.Fatal("tomorrow's follow-up belongs to the evening review")
-	}
-}
-
 func TestBriefingPreflightPreservesShellCheck(t *testing.T) {
 	needsBriefingModule(t)
 	for _, result := range []int{0, 1} {
@@ -207,27 +192,6 @@ func TestBriefingPreflightPreservesShellCheck(t *testing.T) {
 		if got.Quiet || result == 0 && (got.Status != schedule.RunOK || f.sent() != 1) ||
 			result == 1 && (!got.ConditionSkipped || got.Error != "Owner's condition" || f.sent() != 0) {
 			t.Fatalf("shell exit %d: %+v, sends=%d", result, got, f.sent())
-		}
-	}
-}
-
-func TestBriefingPreflightFloorRequiresConsecutiveWeekdays(t *testing.T) {
-	loc := time.UTC
-	thursday := time.Date(2026, 11, 5, 9, 0, 0, 0, loc)
-	task := schedule.Task{ID: "morning"}
-	quiet := func(day int) schedule.ScheduleRun {
-		return schedule.ScheduleRun{RefID: task.ID, Due: thursday.AddDate(0, 0, day), Quiet: true, Status: schedule.RunSkipped, ConditionSkipped: true}
-	}
-	tuesday := thursday.AddDate(0, 0, 5)
-	friday, saturday := quiet(1), quiet(2)
-	friday.Status, friday.Quiet = schedule.RunFailed, false
-	for _, runs := range [][]schedule.ScheduleRun{
-		{quiet(0), quiet(1), saturday},
-		{quiet(0), friday, quiet(4)},
-		{quiet(0), quiet(0), quiet(4)},
-	} {
-		if schedule.QuietBriefingFloorDue(runs, task, tuesday, loc) {
-			t.Fatalf("interrupted weekdays triggered a run: %+v", runs)
 		}
 	}
 }

@@ -83,7 +83,7 @@ func (c *Component) taskInputContext(ctx context.Context, raw map[string]json.Ra
 			}
 		}
 	}
-	if err := ReadTopicPolicy(raw, &t); err != nil {
+	if err := readTopicPolicy(raw, &t); err != nil {
 		return TaskInputTarget{}, err
 	}
 	_, hasCron := raw["cron"]
@@ -295,7 +295,7 @@ func (s *Component) taskInputRoutes() {
 			return
 		}
 		// A topic_policy that is not one is the request's fault, not the node's (apierr.Call would answer 502).
-		if err := ReadTopicPolicy(raw, &Task{}); err != nil {
+		if err := readTopicPolicy(raw, &Task{}); err != nil {
 			apierr.Write(w, 400, err)
 			return
 		}

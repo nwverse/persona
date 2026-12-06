@@ -60,12 +60,6 @@ func chatMsg(id, sender, name, text string, at time.Time) connector.ThreadMessag
 	return connector.ThreadMessage{ID: id, At: at, Sender: connector.ThreadPerson{ID: sender, Name: name}, Text: text}
 }
 
-func myMsg(id, text string, at time.Time) connector.ThreadMessage {
-	m := chatMsg(id, "u-me", "Me", text, at)
-	m.Mine = true
-	return m
-}
-
 func followupArgs(t *testing.T, args map[string]any) json.RawMessage {
 	t.Helper()
 	raw, err := json.Marshal(args)
@@ -136,49 +130,6 @@ func TestScheduleFollowupWakeOnIsChecked(t *testing.T) {
 	if w := task.WakeOn; task.Repeat != schedule.RepeatOnce || w.Source != "larkx" || w.Chat != "c1" || !w.Direct || w.Name != "Release group" ||
 		w.Since.IsZero() || time.Since(w.Since) > time.Minute {
 		t.Fatalf("a one-off waiting on the direct chat since now: %+v %+v", task, w)
-	}
-}
-
-// What counts as a reply: someone else's message (one of from, by id or name), after the user's own message just
-// before the wait was set, else after it was set; never one that woke an earlier wait, an event, or the user's own.
-func TestWakeOnReplies(t *testing.T) {
-	since := time.Date(2026, 12, 2, 8, 0, 0, 0, time.UTC)
-	w := &schedule.TaskWakeOn{Source: "larkx", Chat: "c1", From: []string{"u-sam", "alex kim"}, Since: since, Seen: []string{"seen"}}
-	ids := func(ms []connector.ThreadMessage) []string {
-		var out []string
-		for _, m := range ms {
-			out = append(out, m.ID)
-		}
-		return out
-	}
-	event := chatMsg("ev", "u-sam", "Sam", "", since.Add(time.Second))
-	event.Event = true
-	page := connector.ThreadPage{Messages: []connector.ThreadMessage{
-		chatMsg("asked", "u-sam", "Sam", "can you check?", since.Add(-5*time.Minute)), // before the user's send
-		myMsg("sent", "checking", since.Add(-30*time.Second)),                         // the send the wait is about
-		chatMsg("quick", "u-sam", "Sam", "thanks!", since.Add(-10*time.Second)),       // answered before the wait was set
-		chatMsg("other", "u-lee", "Lee", "me too", since.Add(5*time.Second)),          // not one of from
-		event,
-		chatMsg("seen", "u-sam", "Sam", "woke an earlier wait", since.Add(6*time.Second)),
-		chatMsg("alex", "u-alex", "Alex Kim", "on it", since.Add(7*time.Second)), // by name, any case
-		myMsg("again", "ok", since.Add(8*time.Second)),
-		chatMsg("later", "u-sam", "Sam", "done", since.Add(9*time.Second)),
-	}}
-	if got := ids(w.Replies(page)); !slices.Equal(got, []string{"quick", "alex", "later"}) {
-		t.Fatalf("replies = %v", got)
-	}
-	// The user's own message long before the wait is not the send it waits on: only what came after it was set.
-	page.Messages[1].At = since.Add(-time.Hour)
-	if got := ids(w.Replies(page)); !slices.Equal(got, []string{"alex", "later"}) {
-		t.Fatalf("without the send just before it, replies = %v", got)
-	}
-	// A direct chat with no from counts anyone but the user; a group with none counts nobody.
-	dm := &schedule.TaskWakeOn{Source: "larkx", Chat: "c1", Direct: true, Since: since}
-	if got := ids(dm.Replies(page)); !slices.Equal(got, []string{"other", "seen", "alex", "later"}) {
-		t.Fatalf("a direct chat's replies = %v", got)
-	}
-	if got := (&schedule.TaskWakeOn{Source: "larkx", Chat: "c1", Since: since}).Replies(page); len(got) != 0 {
-		t.Fatalf("a group without from: %v", ids(got))
 	}
 }
 
@@ -324,19 +275,6 @@ func TestAWokenRunWaitingAgainSkipsTheReplyThatWokeIt(t *testing.T) {
 	if _, err := h.schedule().ToolScheduleFollowup(t.Context(), "server", "run-3", followupArgs(t, map[string]any{"at": "1h", "title": "Sam's answer", "prompt": "p",
 		"wake_on": map[string]any{"source": "larkx", "chat": "c1", "from": []string{"u-sam"}}})); !errors.Is(err, schedule.ErrWakeOnRepeats) {
 		t.Fatalf("a repeating task does not wait for a reply: %v", err)
-	}
-}
-
-// Only a one-off waits: the app turning one into a repeat drops the wait.
-func TestARepeatDropsItsWait(t *testing.T) {
-	now := time.Now()
-	task := schedule.Task{Prompt: "p", Repeat: schedule.RepeatInterval, EveryMinutes: 30, Enabled: true, WakeOn: &schedule.TaskWakeOn{Source: "larkx", Chat: "c1", Direct: true, Since: now}}
-	if err := schedule.CheckTask(&task, now); err != nil || task.WakeOn != nil {
-		t.Fatalf("checkTask: %v %+v", err, task.WakeOn)
-	}
-	once := schedule.Task{Prompt: "p", Repeat: schedule.RepeatOnce, At: now.Add(time.Hour), Enabled: true, WakeOn: &schedule.TaskWakeOn{Source: "larkx", Chat: "c1", Direct: true, Since: now}}
-	if err := schedule.CheckTask(&once, now); err != nil || once.WakeOn == nil {
-		t.Fatalf("a one-off keeps it: %v %+v", err, once.WakeOn)
 	}
 }
 

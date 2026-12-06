@@ -502,7 +502,7 @@ func (b *failureNoticeBook) outcomeOvertakesPendingLocked(key string, o FailureN
 	if o.Status == RunOK {
 		return true
 	}
-	return o.Status == RunFailed && FailureFingerprint(o.Error) != seq.Fingerprint
+	return o.Status == RunFailed && failureFingerprint(o.Error) != seq.Fingerprint
 }
 
 func (b *failureNoticeBook) markSettledLocked(runID string, now time.Time) {
@@ -525,7 +525,7 @@ func (b *failureNoticeBook) applyOutcomeLocked(key string, o FailureNoticeOutcom
 
 func (b *failureNoticeBook) applyFailureLocked(key string, o FailureNoticeOutcome, now time.Time) bool {
 	seq := b.sequenceLocked(key)
-	fp := FailureFingerprint(o.Error)
+	fp := failureFingerprint(o.Error)
 	changedFingerprint := seq.Total > 0 && seq.Fingerprint != fp
 	previousCount := 0
 	if seq.Total == 0 || changedFingerprint {
@@ -761,9 +761,9 @@ var (
 	failureModelRE     = lazyre.New(`\b[a-z][a-z0-9._/:@-]*(?:-|\.)[a-z0-9._/:@-]*\d[a-z0-9._/:@-]*\b`)
 )
 
-// FailureFingerprint normalizes the volatile parts of an error so the same underlying failure has one identity. It
+// failureFingerprint normalizes the volatile parts of an error so the same underlying failure has one identity. It
 // never changes what the run history or the alert says.
-func FailureFingerprint(text string) string {
+func failureFingerprint(text string) string {
 	sum := sha256.Sum256([]byte(normalizeFailureText(text)))
 	return hex.EncodeToString(sum[:16])
 }

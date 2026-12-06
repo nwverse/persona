@@ -15,22 +15,6 @@ import (
 // The facts setting of a routine (schedule.go): on for the default routines of a new hub, turned on for a hub set up before
 // only where the routine still holds a default prompt.
 
-// A routine an owner edited keeps its facts off, even when it started from the old default: only a morning or evening routine
-// that still holds an earlier default prompt, byte for byte, gets the current one with its facts on.
-func TestUpgradeLeavesAnEditedRoutineWithoutFacts(t *testing.T) {
-	formerM := prompts.FormerMorningRoutines()
-	tasks := []schedule.Task{
-		{ID: "morning", Repeat: schedule.RepeatDaily, Prompt: formerM[len(formerM)-1] + "\n另外提醒我喝水。"},
-		{ID: "evening", Repeat: schedule.RepeatDaily, Prompt: "我自己写的晚报"},
-	}
-	if schedule.UpgradeDefaultRoutines(tasks) {
-		t.Fatal("an edited prompt was upgraded")
-	}
-	if tasks[0].Facts || tasks[1].Facts {
-		t.Fatalf("facts were turned on for an edited routine: %+v", tasks)
-	}
-}
-
 // A hub set up before, whose morning and evening routines still hold a default prompt, gets the current one and facts on, in
 // the stored list too; a routine that holds another task's text under another id is not touched.
 func TestUpgradeTurnsFactsOnForADefaultPrompt(t *testing.T) {

@@ -62,28 +62,3 @@ func TestMissedRunsAcrossTodayBriefAndSnapshot(t *testing.T) {
 		})
 	}
 }
-
-func TestMissedRunsTimeAndAppendOrder(t *testing.T) {
-	since := time.Date(2026, 11, 8, 18, 0, 0, 0, time.UTC)
-	for _, tc := range []struct {
-		name string
-		runs []schedule.ScheduleRun
-		want int
-	}{
-		{"at boundary", []schedule.ScheduleRun{{At: since, Status: schedule.RunFailed}}, 1},
-		{"before boundary", []schedule.ScheduleRun{{At: since.Add(-time.Second), Status: schedule.RunFailed}}, 0},
-		{"equal time later success", []schedule.ScheduleRun{{At: since, Status: schedule.RunFailed}, {At: since, Status: schedule.RunOK}}, 0},
-		{"equal time earlier success", []schedule.ScheduleRun{{At: since, Status: schedule.RunOK}, {At: since, Status: schedule.RunFailed}}, 1},
-		{"later start appended first", []schedule.ScheduleRun{{At: since.Add(time.Minute), Status: schedule.RunOK}, {At: since, Status: schedule.RunFailed}}, 0},
-		{"earlier start appended last", []schedule.ScheduleRun{{At: since.Add(time.Minute), Status: schedule.RunFailed}, {At: since, Status: schedule.RunOK}}, 1},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			sc := &schedule.Schedule{Runs: tc.runs}
-			sc.Mu.Lock()
-			defer sc.Mu.Unlock()
-			if got := sc.MissedRuns(since); len(got) != tc.want {
-				t.Fatalf("missedRuns = %v, want %d", got, tc.want)
-			}
-		})
-	}
-}

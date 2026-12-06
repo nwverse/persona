@@ -416,7 +416,7 @@ func (c *Component) recordRecoveredDispatchRun(ctx context.Context, r ScheduleRu
 	wasOK := false
 	if i < 0 {
 		sc.Runs = append(sc.Runs, r)
-		sc.Runs = TrimRuns(sc.Runs, sc.Tasks)
+		sc.Runs = trimRuns(sc.Runs, sc.Tasks)
 		i = len(sc.Runs) - 1
 	} else {
 		wasOK = sc.Runs[i].Status == RunOK

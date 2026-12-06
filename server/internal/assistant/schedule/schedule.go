@@ -319,8 +319,8 @@ const (
 func (t Task) InboxEvery() bool  { return t.Inbox == InboxEvery }
 func (t Task) inboxWorthy() bool { return t.Inbox == InboxWorthy }
 
-// CheckInbox says whether m is an inbox setting the app may save.
-func CheckInbox(m string) error {
+// checkInbox says whether m is an inbox setting the app may save.
+func checkInbox(m string) error {
 	switch m {
 	case InboxOff, InboxWorthy, InboxEvery:
 		return nil
@@ -328,8 +328,8 @@ func CheckInbox(m string) error {
 	return fmt.Errorf("放进收件箱 %q 不认识（\"\" 不放 / \"worthy\" 有值得看的才放 / \"every\" 每次都放）", m) // i18n-ignore: an error for the app's log
 }
 
-// InboxArg is a scheduling tool's inbox argument: "off" (or empty), "worthy" or "every".
-func InboxArg(a string) (string, error) {
+// inboxArg is a scheduling tool's inbox argument: "off" (or empty), "worthy" or "every".
+func inboxArg(a string) (string, error) {
 	switch a {
 	case "", "off":
 		return InboxOff, nil
@@ -339,8 +339,8 @@ func InboxArg(a string) (string, error) {
 	return "", fmt.Errorf("inbox %q: use \"off\" (nothing goes into the Inbox), \"worthy\" (a run puts a row there with inbox_post only when it finds something worth a look) or \"every\" (every run ends with a row)", a)
 }
 
-// InboxIn reads inbox off a request body: has says it was there. null or anything but a string is refused (400).
-func InboxIn(raw map[string]json.RawMessage) (mode string, has bool, err error) {
+// inboxIn reads inbox off a request body: has says it was there. null or anything but a string is refused (400).
+func inboxIn(raw map[string]json.RawMessage) (mode string, has bool, err error) {
 	v, ok := raw["inbox"]
 	if !ok {
 		return "", false, nil
@@ -354,7 +354,7 @@ func InboxIn(raw map[string]json.RawMessage) (mode string, has bool, err error) 
 	if mode == "off" {
 		mode = InboxOff
 	}
-	return mode, true, CheckInbox(mode)
+	return mode, true, checkInbox(mode)
 }
 
 // inboxModeText is how list_followups and the tools' answers say a task's inbox setting.
@@ -471,11 +471,11 @@ const MaxRuns = 200
 // high-frequency patrols cannot evict low-frequency recurring tasks or break streak alerts.
 const MinEnabledRecurringRuns = 10
 
-// TrimRuns caps runs to maxRuns while preserving up to minEnabledRecurringRuns newest entries per currently
+// trimRuns caps runs to maxRuns while preserving up to minEnabledRecurringRuns newest entries per currently
 // enabled repeating task. If many enabled repeating tasks exceed maxRuns together, slots are allocated
 // round-robin by per-task recency rank (newest first). The newest entry (runs[len(runs)-1]) is always kept
-// so callers that append a run can index it at len(runs)-1. Relative chronological order is preserved.
-func TrimRuns(runs []ScheduleRun, tasks []Task) []ScheduleRun {
+// so callers that append a run can index it at len(runs)-1. relative chronological order is preserved.
+func trimRuns(runs []ScheduleRun, tasks []Task) []ScheduleRun {
 	if len(runs) <= MaxRuns {
 		return runs
 	}
@@ -835,14 +835,14 @@ func (c *Component) SaveScheduleLocked(sc *Schedule, tasks []Task, addedRuns []S
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	DropEditedTaskGrants(sc.Tasks, tasks)
+	dropEditedTaskGrants(sc.Tasks, tasks)
 	if st := c.host.Store(); st != nil {
 		if cas, ok := st.(settingRevisionCAS); ok {
 			return c.saveTasksAndRunsCASLocked(ctx, sc, cas, tasks, addedRuns)
 		}
 	}
 	if len(addedRuns) > 0 {
-		runs := TrimRuns(append(slices.Clone(sc.Runs), addedRuns...), tasks)
+		runs := trimRuns(append(slices.Clone(sc.Runs), addedRuns...), tasks)
 		st, ok := c.host.Store().(scheduleSkipStore)
 		if !ok {
 			return ErrScheduleSave
@@ -882,9 +882,9 @@ func (sc *Schedule) IndexLocked(id string) int {
 
 var Hhmm = lazyre.New(`^([01]?\d|2[0-3]):([0-5]\d)$`)
 
-// Relative reads "30m" / "2h" / "1d". A negative day count, or one too large for a time.Duration (it wrapped around:
+// relative reads "30m" / "2h" / "1d". A negative day count, or one too large for a time.Duration (it wrapped around:
 // 213504d came out as 25 minutes), is not one.
-func Relative(s string) (time.Duration, bool) {
+func relative(s string) (time.Duration, bool) {
 	s = strings.TrimSpace(s)
 	if n, ok := strings.CutSuffix(s, "d"); ok {
 		if d, err := strconv.Atoi(n); err == nil {
@@ -912,7 +912,7 @@ func ParseWhen(s string, now time.Time, loc *time.Location) (time.Time, error) {
 	if t, err := time.ParseInLocation("2006-01-02 15:04", s, loc); err == nil {
 		return t, nil
 	}
-	if d, ok := Relative(s); ok {
+	if d, ok := relative(s); ok {
 		return now.Add(d), nil
 	}
 	return time.Time{}, fmt.Errorf("can't read time %q: use RFC 3339 (2026-10-27T09:50:00+08:00) or 30m / 2h / 1d", s)
@@ -1066,7 +1066,7 @@ func (c *Component) ToolScheduleFollowup(ctx context.Context, machine, sessionID
 	}
 	var inbox *string
 	if a.Inbox != nil {
-		m, err := InboxArg(*a.Inbox)
+		m, err := inboxArg(*a.Inbox)
 		if err != nil {
 			return "", err
 		}
@@ -1089,7 +1089,7 @@ func (c *Component) ToolScheduleFollowup(ctx context.Context, machine, sessionID
 	}
 	every := 0
 	if a.Every != "" {
-		d, ok := Relative(a.Every)
+		d, ok := relative(a.Every)
 		if !ok || d < minEvery*time.Minute || d > MaxEvery*time.Minute {
 			// The app's range (checkTask): a longer interval saved here could not be saved again there, not even switched off.
 			return "", fmt.Errorf("every %q: use a duration from %dm to %dd, like 30m or 2h", a.Every, minEvery, MaxEvery/(24*60))
@@ -1356,13 +1356,13 @@ func (c *Component) scheduleOwn(ctx context.Context, machine, sessionID, title, 
 				t.ID, t.Label(), RuleText(t, loc), next.In(loc).Format("01-02 15:04 Mon"), Until(next))
 		default:
 			// Only within the app's range (checkTask); a longer one stays a one-off, and so does one waiting for a reply.
-			if d, ok := Relative(atArg); effectiveEvery == 0 && cron.IsZero() && wakeOn == nil && ok && d >= minEvery*time.Minute && d <= MaxEvery*time.Minute {
+			if d, ok := relative(atArg); effectiveEvery == 0 && cron.IsZero() && wakeOn == nil && ok && d >= minEvery*time.Minute && d <= MaxEvery*time.Minute {
 				effectiveEvery = int(d.Minutes())
 			}
 			applyAt := at
 			if effectiveEvery > 0 && aAtEmpty(atArg) {
 				applyAt = applyNow.Add(time.Duration(effectiveEvery) * time.Minute)
-			} else if d, ok := Relative(atArg); ok && applyNow.After(applyAt) {
+			} else if d, ok := relative(atArg); ok && applyNow.After(applyAt) {
 				applyAt = applyNow.Add(d)
 			}
 			t.At, t.Enabled = applyAt.UTC(), true
@@ -1781,7 +1781,7 @@ func (s *Component) ToolScheduleRoutine(ctx context.Context, machine, self strin
 	}
 	var inbox *string
 	if a.Inbox != nil {
-		m, err := InboxArg(*a.Inbox)
+		m, err := inboxArg(*a.Inbox)
 		if err != nil {
 			return "", err
 		}
@@ -2348,7 +2348,7 @@ func CheckTask(t *Task, now time.Time) error {
 	if err := checkPush(t.Push); err != nil {
 		return err
 	}
-	if err := CheckInbox(t.Inbox); err != nil {
+	if err := checkInbox(t.Inbox); err != nil {
 		return err
 	}
 	if t.PageID != "" && (t.Push != PushAsked || t.Inbox != InboxOff || t.Report || t.Facts || t.TodoID != "" || t.SessionID != "") {
@@ -2725,7 +2725,7 @@ func (c *Component) recordRunResult(r ScheduleRun) (string, bool) {
 		return "", false
 	}
 	sc.Runs = append(sc.Runs, r)
-	sc.Runs = TrimRuns(sc.Runs, sc.Tasks)
+	sc.Runs = trimRuns(sc.Runs, sc.Tasks)
 	if i := sc.IndexLocked(r.RefID); i >= 0 && (r.Of.IsZero() || !sc.Tasks[i].LastRun.After(r.Of)) {
 		t := &sc.Tasks[i]
 		t.ended(r.Status, r.Error, r.Of)
@@ -2792,7 +2792,7 @@ func (c *Component) UpdateRunResultMissing(r ScheduleRun, status, errText string
 		}
 		r.Status, r.Error = status, errText
 		sc.Runs = append(sc.Runs, r)
-		sc.Runs = TrimRuns(sc.Runs, sc.Tasks)
+		sc.Runs = trimRuns(sc.Runs, sc.Tasks)
 		i = len(sc.Runs) - 1
 	}
 	wasOK := sc.Runs[i].Status == RunOK
@@ -4197,10 +4197,10 @@ func decodeTaskEdit(raw map[string]json.RawMessage, old Task) (Task, error) {
 	return in, err
 }
 
-// EditTask applies what the app changed (the hub's own fields and where runs go are kept; SessionID can only be
+// editTask applies what the app changed (the hub's own fields and where runs go are kept; SessionID can only be
 // cleared, to run in a new conversation each time). Push and Until are kept: the routes set them only when the
 // body has them. A missing Until unmarshals as zero and would wipe a stored end time; null clears it.
-func EditTask(old, in Task, now time.Time) Task {
+func editTask(old, in Task, now time.Time) Task {
 	t := old
 	t.Title, t.Repeat, t.Enabled = in.Title, in.Repeat, in.Enabled
 	// An old client may echo the approved prompt when saving metadata. Any
@@ -4270,7 +4270,7 @@ func (c *Component) ScheduleRoutes() {
 			apierr.Write(w, http.StatusBadRequest, err)
 			return
 		}
-		inbox, _, err := InboxIn(raw)
+		inbox, _, err := inboxIn(raw)
 		if err != nil {
 			apierr.Write(w, http.StatusBadRequest, err)
 			return
@@ -4312,7 +4312,7 @@ func (c *Component) ScheduleRoutes() {
 			apierr.Write(w, http.StatusBadRequest, errPageRoutinePageIDFixed)
 			return
 		}
-		t := EditTask(Task{ID: "task_" + randomHex(4), CreatedAt: now.UTC()}, in, now)
+		t := editTask(Task{ID: "task_" + randomHex(4), CreatedAt: now.UTC()}, in, now)
 		if _, rich := raw["structured_prompt"]; rich {
 			t.PromptSelections = true
 		}
@@ -4320,7 +4320,7 @@ func (c *Component) ScheduleRoutes() {
 			push = defaultNewTaskPush(t.Repeat)
 		}
 		t.SessionID, t.Push, t.Inbox, t.RunIf, t.Delivery = "", push, inbox, runIf, delivery
-		if err := EditTaskState(&t, in, raw, now); err != nil {
+		if err := editTaskState(&t, in, raw, now); err != nil {
 			writeTaskStateError(w, err)
 			return
 		}
@@ -4420,14 +4420,14 @@ func (c *Component) ScheduleRoutes() {
 		}
 		_, hasCron := raw["cron"]
 		keepLegacyCronRule(old, &in, hasCron)
-		t := EditTask(old, in, now)
+		t := editTask(old, in, now)
 		if _, rich := raw["structured_prompt"]; rich {
 			t.PromptSelections = true
 		}
 		if hasRunIf {
 			t.RunIf = runIf
 		}
-		if err := EditTaskState(&t, in, raw, now); err != nil {
+		if err := editTaskState(&t, in, raw, now); err != nil {
 			writeTaskStateError(w, err)
 			return
 		}
@@ -4443,7 +4443,7 @@ func (c *Component) ScheduleRoutes() {
 		if has { // an app that does not know the field leaves it out: the task keeps its push
 			t.Push = push
 		}
-		if mode, has, err := InboxIn(raw); err != nil {
+		if mode, has, err := inboxIn(raw); err != nil {
 			apierr.Write(w, http.StatusBadRequest, err)
 			return
 		} else if has { // and its inbox setting
@@ -4597,7 +4597,7 @@ func (c *Component) ScheduleRoutes() {
 				kept[prev.ID] = true
 			}
 			rt.Repeat, rt.Launcher, rt.Model, rt.PermissionMode, rt.Effort, rt.SessionID = RepeatDaily, prev.Launcher, prev.Model, prev.PermissionMode, prev.Effort, prev.SessionID
-			t := EditTask(prev, rt, now)
+			t := editTask(prev, rt, now)
 			if err := CheckTask(&t, now); err != nil {
 				sc.Mu.Unlock()
 				writeTaskCheckError(w, err)

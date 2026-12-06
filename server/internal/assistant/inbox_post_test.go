@@ -170,30 +170,6 @@ func TestInboxPostRefusals(t *testing.T) {
 	}
 }
 
-func TestInboxModeArgs(t *testing.T) {
-	for in, want := range map[string]string{"": schedule.InboxOff, "off": schedule.InboxOff, "worthy": schedule.InboxWorthy, "every": schedule.InboxEvery} {
-		if got, err := schedule.InboxArg(in); err != nil || got != want {
-			t.Errorf("inboxArg(%q) = %q, %v", in, got, err)
-		}
-	}
-	if _, err := schedule.InboxArg("always"); err == nil {
-		t.Error("an unknown setting is refused")
-	}
-	raw := map[string]json.RawMessage{"inbox": json.RawMessage(`"worthy"`)}
-	if m, has, err := schedule.InboxIn(raw); err != nil || !has || m != schedule.InboxWorthy {
-		t.Errorf("inboxIn: %q %v %v", m, has, err)
-	}
-	if _, has, err := schedule.InboxIn(map[string]json.RawMessage{}); has || err != nil {
-		t.Errorf("a body without it leaves it: %v %v", has, err)
-	}
-	if _, _, err := schedule.InboxIn(map[string]json.RawMessage{"inbox": json.RawMessage(`null`)}); err == nil {
-		t.Error("null is refused")
-	}
-	if err := schedule.CheckInbox("sometimes"); err == nil {
-		t.Error("checkInbox")
-	}
-}
-
 // A task's inbox setting through the app: POST and PUT take it; a PUT without it (an app that does not know the field)
 // and the old app's routines PUT keep it; a bad word is refused.
 func TestTaskInboxThroughTheApp(t *testing.T) {

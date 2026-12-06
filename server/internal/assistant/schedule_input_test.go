@@ -251,15 +251,6 @@ func TestTaskInputPreviewMatchesSavedCronDestination(t *testing.T) {
 	}
 }
 
-func TestTaskPromptKeepsSelectionsBeforeScheduleHeader(t *testing.T) {
-	block := `<persona-context kind="skill" ref="selected">Review</persona-context>`
-	got := schedule.TaskPrompt(schedule.Task{Title: "Review", PromptSelections: true, Prompt: block + "\n\nCheck files", Repeat: schedule.RepeatInterval, EveryMinutes: 30}, time.Now(), time.Now(), time.UTC, false, false, false)
-	refs, err := assistantskills.References(got)
-	if err != nil || len(refs) != 1 || refs[0] != "selected" || !strings.Contains(got, "Check files") {
-		t.Fatalf("lost selection: %s %v", got, err)
-	}
-}
-
 func TestTaskInputSaveReopenAndBothRunPaths(t *testing.T) {
 	f := newFakeHub().withMachine()
 	f.sessions["remote"] = nil
@@ -354,26 +345,6 @@ func TestTaskInputSaveReopenAndBothRunPaths(t *testing.T) {
 	after, err := s.models().ModelRecord(t.Context(), "task."+reply.Task.ID)
 	if err != nil || before != after || kept.Prompt != prompt || kept.Title != "Review" {
 		t.Fatal("failed save changed task")
-	}
-}
-
-func TestTaskInputDoesNotGrantUnattendedStarts(t *testing.T) {
-	for _, kind := range []string{"file", "skill"} {
-		t.Run(kind, func(t *testing.T) {
-			task := schedule.Task{PromptSelections: true, Prompt: `<persona-context kind="` + kind + `">Selection</persona-context> Read the notes`}
-			if task.GrantEligible() {
-				t.Fatal("mutable reference admitted a clean-round start grant")
-			}
-			plain := task
-			plain.PromptSelections = false
-			plain.StartGrant = &schedule.StartGrant{Basis: plain.GrantBasis(), Kinds: []string{"edit"}}
-			task.StartGrant = plain.StartGrant
-			updated := []schedule.Task{task}
-			schedule.DropEditedTaskGrants([]schedule.Task{plain}, updated)
-			if updated[0].StartGrant != nil {
-				t.Fatal("authorizing a reference retained its former literal prompt grant")
-			}
-		})
 	}
 }
 

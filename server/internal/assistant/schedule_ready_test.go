@@ -249,15 +249,6 @@ func TestRoutineWaitsOnlyForWhatItNeeds(t *testing.T) {
 	}
 }
 
-// The defaults a new hub starts with stay as they were: the weekday morning briefing at 09:00 on, the evening one off.
-func TestDefaultRoutinesUnchanged(t *testing.T) {
-	r := schedule.DefaultRoutines("zh-Hans")
-	if len(r) != 2 || r[0].ID != "morning" || !r[0].Enabled || r[0].Time != "09:00" || !slices.Equal(r[0].Weekdays, []int{1, 2, 3, 4, 5}) ||
-		r[1].ID != "evening" || r[1].Enabled {
-		t.Fatalf("defaults %+v", r)
-	}
-}
-
 // A one-off (a reminder, a follow-up the assistant set for itself) is turned off once due: skipped it would be lost.
 // It goes as before even while Claude Code is signed out, and its failure is pushed; no wait is marked.
 func TestOneOffIsNotHeldBack(t *testing.T) {

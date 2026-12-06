@@ -100,7 +100,7 @@ func (t Task) LiveGrant(basis ...string) *StartGrant {
 
 // Revoke grants on persisted task edits using only the task rows. The task editor checks model changes before
 // its atomic save. Authorization still checks the authoritative model and round at use.
-func DropEditedTaskGrants(previous, tasks []Task) {
+func dropEditedTaskGrants(previous, tasks []Task) {
 	bases := make(map[string]string)
 	for _, task := range previous {
 		if task.StartGrant != nil {

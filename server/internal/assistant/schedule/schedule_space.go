@@ -29,10 +29,10 @@ const (
 // errTaskSpaceForbidden: only the owner's full credentials put a task into a track or take it out of one.
 var errTaskSpaceForbidden = i18n.Err("assistant-schedule.space_owner_only")
 
-// ReadTopicPolicy applies topic_policy from a task body to t: the same choice as fresh_each_run, named as a track's
+// readTopicPolicy applies topic_policy from a task body to t: the same choice as fresh_each_run, named as a track's
 // rhythms name it (assistantwire.TrackRhythm.TopicPolicy). Absent keeps what fresh_each_run left; it wins over
 // fresh_each_run when a body has both.
-func ReadTopicPolicy(raw map[string]json.RawMessage, t *Task) error {
+func readTopicPolicy(raw map[string]json.RawMessage, t *Task) error {
 	v, ok := raw["topic_policy"]
 	if !ok {
 		return nil

@@ -152,7 +152,7 @@ func (c *Component) QuietScheduledInput(ctx context.Context, machine string, ses
 		return false
 	}
 	items, read := c.host.LastTurnItems(ctx, machine, sess.SessionID)
-	if !read || !QuietTurnItems(items) {
+	if !read || !quietTurnItems(items) {
 		return false // an old or unavailable node cannot prove this answer belongs to a quiet input
 	}
 	// A completion callback may run after another turn started: the items read must be of the session the caller
@@ -179,7 +179,7 @@ func (c *Component) askedTaskPostsInto(ctx context.Context, session string) bool
 	return false
 }
 
-// QuietTurnItems: a turn's items (the node's last turn, from the input that started it) say its answer is only the
+// quietTurnItems: a turn's items (the node's last turn, from the input that started it) say its answer is only the
 // asked scheduled run's. The turn's input is its last user text that is neither queued nor a wake, and the run has
 // answered after it (a patrol input written but not yet answered leaves the answer above it, the previous turn's).
 // Answered is text after the input, or tool calls after it followed by the turn's end (turn_duration): a patrol that
@@ -188,7 +188,7 @@ func (c *Component) askedTaskPostsInto(ctx context.Context, session string) bool
 //   - user input absorbed mid-turn (queued text or image without a scheduled source) makes the answer the user's too;
 //   - a wake by a background task this turn did not start (one the user started earlier, a loop, a peer) is
 //     the user's result, not the patrol's. A wake by a task the turn launched stays the patrol's.
-func QuietTurnItems(items []proto.Item) bool {
+func quietTurnItems(items []proto.Item) bool {
 	start := -1
 	for i := len(items) - 1; i >= 0; i-- {
 		if it := items[i]; it.Role == "user" && it.Kind == proto.KindText && !it.Queued && !it.Wake && strings.TrimSpace(it.Text) != "" {

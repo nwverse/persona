@@ -1438,8 +1438,9 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   the component's; the root reaches it through `s.schedule()` (`schedule_wire.go`, with its `Host`), which makes it
   on first use like `s.models()`. What the scheduler reads of the rest of the root stays there behind the `Host`: the
   linked to-do's own reads (`schedule_todo_evidence.go`), the direction to-dos, the readiness and the round overlap,
-  and a run's facts (`routine_contributions.go`, the briefing's). The root's tests seed and read the schedule's state
-  through its `hooks.go`.
+  and a run's facts (`routine_contributions.go`, the briefing's). The root's integration tests seed and read the
+  schedule's state through its `hooks.go`; its tests that need no root production code are internal tests of the
+  component.
 
 - **The ratchet**: `TestAssistantRootOnlyShrinks` (`server/internal/archguard/assistant_root_test.go`) counts the root
   package from its source, every file whatever its build constraints, against

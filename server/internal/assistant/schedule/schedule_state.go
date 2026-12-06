@@ -59,11 +59,11 @@ func ignoreTaskStateNote(raw map[string]json.RawMessage) {
 	}
 }
 
-func EditTaskState(task *Task, input Task, raw map[string]json.RawMessage, now time.Time) error {
+func editTaskState(task *Task, input Task, raw map[string]json.RawMessage, now time.Time) error {
 	if _, present := raw["fresh_each_run"]; present {
 		task.FreshEachRun = input.FreshEachRun
 	}
-	if err := ReadTopicPolicy(raw, task); err != nil {
+	if err := readTopicPolicy(raw, task); err != nil {
 		return err
 	}
 	value, present := raw["state_text"]
@@ -184,7 +184,7 @@ func (c *Component) ToolScheduleStateSet(ctx context.Context, machine, session s
 		return "", err
 	}
 	items, ok := c.taskStateItems(ctx, machine, session)
-	if !ok || !CurrentTaskStateRun(items, input.RunKey) {
+	if !ok || !currentTaskStateRun(items, input.RunKey) {
 		return "", fmt.Errorf("the run key must come from the current scheduled turn")
 	}
 	c.sched.Mu.Lock()
@@ -253,7 +253,7 @@ func (c *Component) taskStateItems(ctx context.Context, machine, sid string) (it
 	return res.Items, true
 }
 
-// CurrentTaskStateRun reports whether key belongs to the conversation's current scheduled run: the latest scheduled
+// currentTaskStateRun reports whether key belongs to the conversation's current scheduled run: the latest scheduled
 // run's prompt in items (latestRunPrompt: one the hub sent, queued into a busy turn or not) hands it out. What came
 // after that prompt goes on with the same run: a background task's notice that woke the agent, a supervision message,
 // another conversation's message, input queued into the turn (#8913). The next run's prompt ends it, so an earlier
@@ -264,7 +264,7 @@ func (c *Component) taskStateItems(ctx context.Context, machine, sid string) (it
 // It is not the latest turn's prompt (#8874): in a conversation a task reuses, the node's page reaches back into the
 // previous run, and a run whose turn ended while its background work ran is woken by that work's notices, or carried
 // on by a message that came meanwhile, after its own prompt.
-func CurrentTaskStateRun(items []proto.Item, key string) bool {
+func currentTaskStateRun(items []proto.Item, key string) bool {
 	i, current := latestRunPrompt(items)
 	return i >= 0 && current == key
 }
@@ -292,7 +292,7 @@ func (c *Component) finishTaskStateRun(ctx context.Context, t Task, run Schedule
 			}
 			sess = settled
 		}
-		if !CurrentTaskStateRun(items, t.StateRunKey) {
+		if !currentTaskStateRun(items, t.StateRunKey) {
 			return sess
 		}
 		if c.stillEnded(ctx, machine, run.SessionID, items) {
@@ -313,10 +313,10 @@ func (s *Component) shouldWaitTaskStateRun(ctx context.Context, machine, sid, ke
 		return false
 	}
 	staged := s.taskStateStaged(key)
-	if !staged && RunBackground(items, key) > 0 {
+	if !staged && runBackground(items, key) > 0 {
 		return true
 	}
-	if CurrentTaskStateRun(items, key) && !runPromptAnswered(items, key) {
+	if currentTaskStateRun(items, key) && !runPromptAnswered(items, key) {
 		return true
 	}
 	if c, ok := s.ownSession(ctx, machine, sid); ok && schedulewatch.SessionInProgress(c) {
@@ -373,7 +373,7 @@ func (s *Component) waitRunBackground(ctx context.Context, machine, sid, key str
 			continue
 		}
 		looked, hasLooked, lookedStaged = last, true, staged
-		if !CurrentTaskStateRun(items, key) {
+		if !currentTaskStateRun(items, key) {
 			return nil, proto.Session{}, false
 		}
 		if c.TurnError != "" || s.LastTurnAPIError(ctx, machine, sid) != "" {
@@ -382,7 +382,7 @@ func (s *Component) waitRunBackground(ctx context.Context, machine, sid, key str
 		if !runPromptAnswered(items, key) {
 			continue
 		}
-		if staged || RunBackground(items, key) == 0 {
+		if staged || runBackground(items, key) == 0 {
 			return items, c, true
 		}
 	}
@@ -394,7 +394,7 @@ func (c *Component) taskStateStaged(key string) bool {
 	return c.sched.StateDrafts[key].Session != ""
 }
 
-func RunBackground(items []proto.Item, key string) int {
+func runBackground(items []proto.Item, key string) int {
 	start, current := latestRunPrompt(items)
 	if start < 0 || current != key {
 		return 0

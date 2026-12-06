@@ -246,7 +246,7 @@ func (s *Component) scheduledRunReply(ctx context.Context, task Task, run Schedu
 	if !ok {
 		return ""
 	}
-	if reply, found := RunReply(items, task.StateRunKey); found || run.Conversation == "source" {
+	if reply, found := runReply(items, task.StateRunKey); found || run.Conversation == "source" {
 		return reply
 	}
 	_, last := splitLastTurn(items)
@@ -254,11 +254,11 @@ func (s *Component) scheduledRunReply(ctx context.Context, task Task, run Schedu
 	return reply
 }
 
-// RunReply is the reply in items to the prompt the hub sent for the run whose key is key (runKeyIn): the last reply
+// runReply is the reply in items to the prompt the hub sent for the run whose key is key (runKeyIn): the last reply
 // after that prompt, up to the next message that opened a turn of its own. found says whether that prompt is in items;
 // with it, reply is "" when nothing answered it, or when its turn was not its own: the prompt was queued into another
 // turn, or another message was queued into its turn, and a reply after that answers both.
-func RunReply(items []proto.Item, key string) (reply string, found bool) {
+func runReply(items []proto.Item, key string) (reply string, found bool) {
 	if key == "" {
 		return "", false
 	}
@@ -317,7 +317,7 @@ func (s *Component) FinishScheduledTodo(ctx context.Context, task Task, run Sche
 	if evicted {
 		// The watcher still owns the original identity even after unrelated runs evicted its row.
 		sc.Runs = append(sc.Runs, run)
-		sc.Runs = TrimRuns(sc.Runs, sc.Tasks)
+		sc.Runs = trimRuns(sc.Runs, sc.Tasks)
 		j = len(sc.Runs) - 1
 	}
 	cur := sc.Tasks[i]

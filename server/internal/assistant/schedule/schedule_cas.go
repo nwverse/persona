@@ -134,7 +134,7 @@ func mergeRunsDelta(base, target, fresh []ScheduleRun, tasks []Task) []ScheduleR
 			seen[tr.ID] = true
 		}
 	}
-	return TrimRuns(out, tasks)
+	return trimRuns(out, tasks)
 }
 
 func mergeFailureNoticeBookDelta(base, target, fresh failureNoticeBook) failureNoticeBook {
@@ -205,7 +205,7 @@ func (c *Component) saveTasksAndRunsCASLocked(ctx context.Context, sc *Schedule,
 			return ErrScheduleSave
 		}
 		baseRuns := sc.persistedRuns
-		targetRuns := TrimRuns(append(slices.Clone(sc.Runs), addedRuns...), curTasks)
+		targetRuns := trimRuns(append(slices.Clone(sc.Runs), addedRuns...), curTasks)
 		curRuns := cloneRuns(targetRuns)
 		for range c.host.MaxSettingCASAttempts() {
 			revs, saved, err := batch.CompareSettingsRevisions(ctx,

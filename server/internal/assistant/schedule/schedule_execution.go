@@ -551,7 +551,7 @@ func (c *Component) saveTaskConfiguredLocked(ctx context.Context, sc *Schedule, 
 	if record == nil {
 		return c.SaveLocked(sc, tasks)
 	}
-	DropEditedTaskGrants(sc.Tasks, tasks)
+	dropEditedTaskGrants(sc.Tasks, tasks)
 	if cas, ok := c.host.Store().(settingBatchRevisionCAS); ok {
 		baseTasks := sc.persistedTasks
 		targetTasks := cloneTasks(tasks)

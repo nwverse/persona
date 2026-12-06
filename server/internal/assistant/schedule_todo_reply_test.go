@@ -39,40 +39,6 @@ func twoRunsChat(codex, queued bool, first, second string) *runChat {
 	return chat
 }
 
-func TestRunReplyIsTheRunsOwn(t *testing.T) {
-	for format, codex := range chatFormats() {
-		t.Run(format, func(t *testing.T) {
-			items := twoRunsChat(codex, false, "key-first", "key-second").page(t)
-			if reply, found := schedule.RunReply(items, "key-first"); !found || reply != backfillReply {
-				t.Fatalf("first run: %q (found %v), want its own answer", reply, found)
-			}
-			if reply, found := schedule.RunReply(items, "key-second"); !found || reply != otherReply {
-				t.Fatalf("second run: %q (found %v), want its own answer", reply, found)
-			}
-			if reply, found := schedule.RunReply(items, "key-elsewhere"); found || reply != "" {
-				t.Fatalf("a run whose prompt is not on the page: %q (found %v)", reply, found)
-			}
-			if reply, found := schedule.RunReply(items, ""); found || reply != "" {
-				t.Fatalf("a run with no key: %q (found %v)", reply, found)
-			}
-			chat := twoRunsChat(codex, false, "key-first", "key-second")
-			chat.user("what changed since this morning?", false)
-			chat.reply("Nothing else changed.")
-			if reply, _ := schedule.RunReply(chat.page(t), "key-second"); reply != otherReply {
-				t.Fatalf("the owner's next message took over the run's reply: %q", reply)
-			}
-		})
-	}
-	t.Run("claude/queued into one turn", func(t *testing.T) {
-		items := twoRunsChat(false, true, "key-first", "key-second").page(t)
-		for _, key := range []string{"key-first", "key-second"} {
-			if reply, found := schedule.RunReply(items, key); !found || reply != "" {
-				t.Fatalf("%s: %q (found %v): a turn that answered both runs is neither's", key, reply, found)
-			}
-		}
-	})
-}
-
 // sourceRun runs finishScheduledTodo for task, whose run went into its source conversation (conv1 on server, which
 // pages chat) with the prompt that hands out key, and returns the run's assessment.
 func sourceRun(t *testing.T, s *Service, f *fakeHub, task schedule.Task, key string, chat *runChat) schedule.ScheduleTodoAssessment {

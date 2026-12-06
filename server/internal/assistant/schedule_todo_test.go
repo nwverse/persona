@@ -523,18 +523,6 @@ func TestScheduledTodoPromptAndUnlinkedExclusions(t *testing.T) {
 	}
 }
 
-func TestScheduledTodoCriterionDefinitionEditIsNotStateProgress(t *testing.T) {
-	before := schedule.ScheduleTodoSnapshot{Criteria: map[string]string{"original criterion": "pending"}}
-	after := schedule.ScheduleTodoSnapshot{Criteria: map[string]string{"replacement criterion": "pending"}}
-	if schedule.ScheduledTodoAdvanced(before, after) {
-		t.Fatal("rewording a criterion counted as a state change")
-	}
-	after.Criteria = map[string]string{"original criterion": "not_met"}
-	if !schedule.ScheduledTodoAdvanced(before, after) {
-		t.Fatal("an explicit criterion state transition was lost")
-	}
-}
-
 func TestScheduledTodoEditsKeepOrExplicitlyClearAssociation(t *testing.T) {
 	s, f, todo := scheduledTodoFixture(t)
 	attestScheduleOwnerTurn(t, s, f, "server", "conv1", "每天定时帮我新建或修改这个周期任务")
