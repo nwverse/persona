@@ -74,15 +74,11 @@ enum WhenText {
     /// for the long term says its date instead). A moment already past, or none, reads empty.
     nonisolated static func ahead(_ date: Date?, now: Date = .now) -> String {
         guard let date, date.isMeaningful, date > now else { return "" }
-        return aheadFormatter.localizedString(for: date, relativeTo: now)
+        // `RelativeDateTimeFormatter` is not Sendable, so a shared one cannot be read from here (off the main actor).
+        let formatter = RelativeDateTimeFormatter() // perf-ok: a quota line, drawn once in a while, never per row
+        formatter.unitsStyle = .short
+        return formatter.localizedString(for: date, relativeTo: now)
     }
-
-    /// Made once (performance P4); `RelativeDateTimeFormatter` follows the app's language itself.
-    private nonisolated static let aheadFormatter: RelativeDateTimeFormatter = {
-        let f = RelativeDateTimeFormatter() // perf-ok: one for the app, made once here
-        f.unitsStyle = .short
-        return f
-    }()
 
     /// One relative formatter per language and calendar, made once, so a row's `body` never builds one (performance P4).
     private static var formatters: [String: RelativeDateTimeFormatter] = [:]
