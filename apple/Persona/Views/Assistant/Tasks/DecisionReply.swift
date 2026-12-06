@@ -174,9 +174,14 @@ struct DecisionReplyField: View {
                         .padding(.vertical, Theme.Space.s)
                         .background(Theme.Fill.well, in: .rect(cornerRadius: Theme.Radius.control, style: .continuous))
                         .onKeyPress(.escape) {
-                            focused = false
-                            replies.close(key)
+                            escape()
                             return .handled
+                        }
+                        // A hardware keyboard's Escape also as a key command: the field's text view (and an input
+                        // method composing in it) can take the key before `onKeyPress` sees it.
+                        .background {
+                            Button(action: escape) { EmptyView() }.keyboardShortcut(.cancelAction)
+                                .opacity(0).allowsHitTesting(false).accessibilityHidden(true)
                         }
                         .accessibilityLabel(String(localized: "Answer \(todo.title) in your own words"))
                         .accessibilityIdentifier("decision.reply.field.\(todo.id)")
@@ -206,6 +211,12 @@ struct DecisionReplyField: View {
             .onAppear { if replies.takesFocus(key) { focused = true } }
             .onChange(of: focused) { _, now in if !now { replies.close(key) } }
         }
+    }
+
+    /// Escape: the field lets go of the focus, and goes away again when nothing was typed (#23364).
+    private func escape() {
+        focused = false
+        replies.close(key)
     }
 
     private var isUnsure: Bool {
