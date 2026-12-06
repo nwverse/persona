@@ -34,6 +34,8 @@ describe("DesktopSection", () => {
     expect(host.querySelector("a")).toBeNull();
     act(() => root.render(<DesktopSection mid="box" desktop={{ vnc: true, security_types: [18] }} online screenModule />));
     expect(host.textContent).toContain(t("machines-desktopsection.unsupported"));
+    act(() => root.render(<DesktopSection mid="box" desktop={{ vnc: true, security_types: [22, 2] }} online screenModule />));
+    expect(host.textContent).toContain(t("machines-desktopsection.unsupported"));
     expect(host.querySelector("a")).toBeNull();
   });
 

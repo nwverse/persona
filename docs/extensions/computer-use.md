@@ -1355,7 +1355,8 @@ pixel scrolling, clipboard extras or unlock).
   VNC Authentication (type 2, password only), after ARD and VeNCrypt, so a Mac signs in as before.
 - **Web.** The machine page follows the same rules (`web/src/lib/desktop.ts` `desktopEntry`, `DesktopSection.tsx`):
   **Desktop** with **Open desktop**, and the top bar's **View screen**, for VNC that answered with a sign-in noVNC
-  can do; the setup or unsupported line otherwise. `/screen/<mid>` asks the node again (`GET …/desktop`) and opens the
+  can do (the first type noVNC knows in the server's order; XVP counts as unsupported, since noVNC also wants a
+  target the form does not ask for); the setup or unsupported line otherwise. `/screen/<mid>` asks the node again (`GET …/desktop`) and opens the
   hub's port relay on the reported port (5900 only when none is reported) with the page's own token, drawn by noVNC
   with no displays menu or video channel. A server that asks for a password only (VNC Authentication) gets no
   account field; the account is guessed from `/home/<name>` when one is asked for.

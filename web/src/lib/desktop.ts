@@ -25,9 +25,22 @@ export function desktopVNCPort(d: Pick<MachineDesktop, "port"> | undefined): num
   return typeof p === "number" && Number.isInteger(p) && p >= 1 && p <= 65535 ? p : DEFAULT_VNC_PORT;
 }
 
-/** The RFB security types the web's viewer (noVNC 1.7, `_isSupportedSecurityType`) signs in with: None, VNC
- *  Authentication, RA2ne, Tight, VeNCrypt, XVP, Apple Remote Desktop, MS-Logon II. */
-export const WEB_SIGN_IN_TYPES: ReadonlySet<number> = new Set([1, 2, 6, 16, 19, 22, 30, 113]);
+/** The RFB security types noVNC 1.7 picks from (`_isSupportedSecurityType`): it takes the first of these in the
+ *  server's order. */
+const NOVNC_TYPES: ReadonlySet<number> = new Set([1, 2, 6, 16, 19, 22, 30, 113]);
+
+/** The RFB security types the web's viewer can complete a sign-in with: None, VNC Authentication, RA2ne, Tight,
+ *  VeNCrypt, Apple Remote Desktop, MS-Logon II. Not XVP (22): noVNC also wants a `target` for it, which the sign-in
+ *  form does not ask for, so it would ask again and again. */
+export const WEB_SIGN_IN_TYPES: ReadonlySet<number> = new Set([1, 2, 6, 16, 19, 30, 113]);
+
+/** Whether the viewer can sign in with what the server offers, in the server's order: noVNC takes the first type it
+ *  knows, so a server that lists XVP before VNC Authentication still lands on XVP. None read: the viewer explains it. */
+export function signInWorks(types: readonly number[] | undefined): boolean {
+  if (!types || types.length === 0) return true;
+  const picked = types.find((x) => NOVNC_TYPES.has(x));
+  return picked !== undefined && WEB_SIGN_IN_TYPES.has(picked);
+}
 
 /** What a machine's page offers of its Linux desktop: nothing, how to set a server up, why it can't sign in, or VNC. */
 export type DesktopEntry = "hidden" | "noServer" | "unsupported" | "vnc";
@@ -41,8 +54,7 @@ export function desktopEntry(m: { online: boolean; desktop?: MachineDesktop }, s
   const d = m.desktop;
   if (!screenModule || !m.online || !d) return "hidden";
   if (!d.vnc) return "noServer";
-  const types = d.security_types ?? [];
-  if (types.length > 0 && !types.some((x) => WEB_SIGN_IN_TYPES.has(x))) return "unsupported";
+  if (!signInWorks(d.security_types)) return "unsupported";
   return "vnc";
 }
 

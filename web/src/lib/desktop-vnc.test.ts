@@ -27,6 +27,12 @@ describe("Linux desktop VNC entry", () => {
     expect(desktopEntry({ online: true, desktop: { ...vnc, security_types: [18] } }, true)).toBe("unsupported");
     expect(desktopEntry({ online: true, desktop: { ...vnc, security_types: [18, 19] } }, true)).toBe("vnc");
     expect(desktopEntry({ online: true, desktop: { ...vnc, security_types: [1] } }, true)).toBe("vnc");
+    // XVP (22) wants a target the sign-in form does not ask for; noVNC takes the server's first type it knows.
+    expect(desktopEntry({ online: true, desktop: { ...vnc, security_types: [22] } }, true)).toBe("unsupported");
+    expect(desktopEntry({ online: true, desktop: { ...vnc, security_types: [22, 2] } }, true)).toBe("unsupported");
+    expect(desktopEntry({ online: true, desktop: { ...vnc, security_types: [18, 22, 2] } }, true)).toBe("unsupported");
+    expect(desktopEntry({ online: true, desktop: { ...vnc, security_types: [2, 22] } }, true)).toBe("vnc");
+    expect(desktopEntry({ online: true, desktop: { ...vnc, security_types: [18, 2, 22] } }, true)).toBe("vnc");
     expect(desktopEntry({ online: true, desktop: { vnc: true } }, true)).toBe("vnc");
   });
 

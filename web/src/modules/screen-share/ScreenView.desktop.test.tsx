@@ -134,6 +134,14 @@ describe("ScreenView on a Linux desktop", () => {
     expect(rfbs).toHaveLength(0);
     expect(host.textContent).toContain(t("screen-share-screenview.desktop_unsupported"));
 
+    // XVP ahead of VNC Authentication: noVNC would pick XVP, whose target this form never asks for.
+    act(() => root.unmount());
+    root = createRoot(host);
+    hub.desktop = { vnc: true, port: 5900, security_types: [22, 2] };
+    await open("box");
+    expect(rfbs).toHaveLength(0);
+    expect(host.textContent).toContain(t("screen-share-screenview.desktop_unsupported"));
+
     act(() => root.unmount());
     root = createRoot(host);
     hub.desktop = null;
