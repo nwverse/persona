@@ -69,6 +69,15 @@ func (s *Service) supervisionDigestPolicy(ctx context.Context) supervisionDigest
 	return supervisionDigestPolicyOf(s.settings(ctx))
 }
 
+// supervisionDigestSwitchOn is what the settings page shows: an explicit value, or the legacy manager batch when the
+// master was never written. The latter keeps an existing installation's UI honest without turning the new policy on.
+func supervisionDigestSwitchOn(v Settings) bool {
+	if v.SupervisionDigestEnabled != nil {
+		return *v.SupervisionDigestEnabled
+	}
+	return supervisionBatchMinutesOf(v) > 0
+}
+
 // supervisionBatchViewMinutes exposes the effective merge value while the unified policy is on, so a nil saved value
 // reads as its 10-minute default. Off/legacy keep the saved number, including zero.
 func supervisionBatchViewMinutes(v Settings, policy supervisionDigestPolicy) int {

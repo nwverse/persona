@@ -1405,7 +1405,7 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		PREventsRouteToAgent:           v.PREventsRouteToAgent != nil && *v.PREventsRouteToAgent,
 		MainSupervisesOwnTasks:         !s.backgroundOn(v),
 		SupervisionBatchMinutes:        supervisionBatchViewMinutes(v, policy),
-		SupervisionDigestEnabled:       v.SupervisionDigestEnabled != nil && *v.SupervisionDigestEnabled,
+		SupervisionDigestEnabled:       supervisionDigestSwitchOn(v),
 		SupervisionTodoIntervalMinutes: supervisionTodoIntervalMinutesOf(v),
 		SupervisionDedupWindowMinutes:  supervisionDedupWindowMinutesOf(v),
 		QuestionTimeoutMinutes:         questionTimeoutMinutesOf(v),
