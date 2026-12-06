@@ -6,6 +6,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/promisecheck"
 	"github.com/nwverse/persona/server/internal/assistant/turnread"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -40,19 +41,23 @@ func (s *Service) promiseCheckQueue(ctx context.Context, machine, sid, text stri
 	return err
 }
 
-var _ promisecheck.Host = (*promiseCheckHost)(nil)
+var _ promisecheck.Host = promiseCheckHost{}
 
-// promiseCheckHost adapts the root methods to the component's Host interface.
-type promiseCheckHost struct{ *Service }
+// promiseCheckHost adapts the root methods to the component's Host interface. It holds the Service in a field and as
+// its platform.Base instead of embedding *Service (#23973).
+type promiseCheckHost struct {
+	platform.Base
+	s *Service
+}
 
 func (h promiseCheckHost) Eligible(ctx context.Context, machine, session string) bool {
-	return h.Service.promiseCheckEligible(ctx, machine, session)
+	return h.s.promiseCheckEligible(ctx, machine, session)
 }
 func (h promiseCheckHost) LastTurn(ctx context.Context, machine, session string) (string, []proto.Item, error) {
-	_, reply, items, err := turnread.Last(ctx, h.Service, machine, session)
+	_, reply, items, err := turnread.Last(ctx, h.Base, machine, session)
 	return reply, items, err
 }
 func (h promiseCheckHost) SameTurn(now, last proto.Session) bool { return turnread.SameRow(now, last) }
 func (h promiseCheckHost) QueueReminder(ctx context.Context, machine, session, text string) error {
-	return h.Service.promiseCheckQueue(ctx, machine, session, text)
+	return h.s.promiseCheckQueue(ctx, machine, session, text)
 }
