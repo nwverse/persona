@@ -14,6 +14,24 @@ type TodoJourneyBlockerKind string
 type TodoJourneyPRState string
 type TodoJourneyLifecycleState string
 type TodoJourneyNodeStatus string
+type TodoJourneyWaitingKind string
+
+const (
+	TodoJourneyWaitingNone          TodoJourneyWaitingKind = ""
+	TodoJourneyWaitingOwnerDecision TodoJourneyWaitingKind = "owner_decision"
+	TodoJourneyWaitingOwnerAction   TodoJourneyWaitingKind = "owner_action"
+	TodoJourneyWaitingExternal      TodoJourneyWaitingKind = "external"
+)
+
+// Valid reports whether k matches the persisted waiting-kind contract enforced by db.ValidateTodoWaitingKind.
+func (k TodoJourneyWaitingKind) Valid() bool {
+	switch k {
+	case TodoJourneyWaitingNone, TodoJourneyWaitingOwnerDecision, TodoJourneyWaitingOwnerAction, TodoJourneyWaitingExternal:
+		return true
+	default:
+		return false
+	}
+}
 
 const (
 	TodoJourneyLifecycleActive           TodoJourneyLifecycleState = "active"
@@ -62,7 +80,7 @@ type TodoJourneyTodo struct {
 	StageDone         bool                      `json:"stage_done"`
 	Phase             TaskPhase                 `json:"phase,omitempty"`
 	WaitState         *TaskWaitState            `json:"wait_state,omitempty"`
-	WaitingKind       string                    `json:"waiting_kind,omitempty"`
+	WaitingKind       TodoJourneyWaitingKind    `json:"waiting_kind,omitempty"`
 	WaitingOn         string                    `json:"waiting_on,omitempty"`
 	Agents            []TodoJourneyAgent        `json:"agents"`
 	Supervision       *TodoJourneySupervision   `json:"supervision"`

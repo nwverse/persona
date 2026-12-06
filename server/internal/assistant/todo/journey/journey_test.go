@@ -304,6 +304,16 @@ func TestWaitingActionAndObservedRunPrecedence(t *testing.T) {
 		t.Fatalf("waiting projection = runs %+v action %+v", got.Progress.Runs, got.NextAction)
 	}
 
+	withoutStateInput := in
+	withoutStateInput.Todo.WaitState = nil
+	withoutStateInput.Todo.WaitingKind = assistantwire.TodoJourneyWaitingExternal
+	withoutStateInput.Todo.WaitingOn = "  Provider result  "
+	withoutState := Build(withoutStateInput)
+	if withoutState.NextAction.Action != assistantwire.TodoJourneyActionReviewWait || withoutState.NextAction.Wait == nil ||
+		withoutState.NextAction.Wait.Target != "Provider result" {
+		t.Fatalf("waiting_on fallback was lost: %+v", withoutState.NextAction)
+	}
+
 	in.Todo.Agents[0].ObservedActive = true
 	running := Build(in)
 	if running.Progress.Runs.Active != 1 || running.NextAction.Action != assistantwire.TodoJourneyActionMonitorRunning ||

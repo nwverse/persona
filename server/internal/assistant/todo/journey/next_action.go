@@ -107,18 +107,19 @@ func recordedWait(t Todo) (assistantwire.TodoJourneyWaitDetails, time.Time, assi
 		return details, firstTime(reviewTime(review), sv.UpdatedAt, t.UpdatedAt, t.CreatedAt), assistantwire.TodoJourneyReasonParked, true
 	}
 	if t.Phase == assistantwire.TaskPhaseWaiting {
-		details := assistantwire.TodoJourneyWaitDetails{}
+		details := assistantwire.TodoJourneyWaitDetails{Target: strings.TrimSpace(t.WaitingOn)}
 		if wait := t.WaitState; wait != nil {
 			details.Reason = strings.TrimSpace(wait.Reason)
-			details.Target = strings.TrimSpace(wait.Target.Summary)
-			if details.Target == "" {
-				details.Target = strings.TrimSpace(wait.Target.Ref)
+			if target := strings.TrimSpace(wait.Target.Summary); target != "" {
+				details.Target = target
+			} else if target := strings.TrimSpace(wait.Target.Ref); target != "" {
+				details.Target = target
 			}
 			details.WakeAt, details.Until = wait.Until, wait.Until
 		}
 		return details, firstTime(t.UpdatedAt, t.CreatedAt), assistantwire.TodoJourneyReasonWaiting, true
 	}
-	if strings.TrimSpace(t.WaitingKind) != "" || strings.TrimSpace(t.WaitingOn) != "" {
+	if strings.TrimSpace(string(t.WaitingKind)) != "" || strings.TrimSpace(t.WaitingOn) != "" {
 		return assistantwire.TodoJourneyWaitDetails{Target: strings.TrimSpace(t.WaitingOn)},
 			firstTime(t.UpdatedAt, t.CreatedAt), assistantwire.TodoJourneyReasonWaiting, true
 	}

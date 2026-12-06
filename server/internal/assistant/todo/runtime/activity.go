@@ -39,6 +39,11 @@ func SessionActive(session proto.Session) bool {
 		session.Children().Working > 0 || session.Work != nil && session.Work.Phase == proto.WorkWorking
 }
 
+// currentJourneyRun reports whether a link can represent current work rather than retained history.
+func currentJourneyRun(agent assistantwire.TodoJourneyAgent) bool {
+	return agent.ReleasedAt.IsZero() && agent.DismissedAt.IsZero() && strings.TrimSpace(string(agent.StartError)) == ""
+}
+
 // ObserveJourneyRuns adds current-session evidence to journey links. Missing, archived, idle and unreadable sessions
 // stay inactive; released, dismissed and failed links are history and do not trigger a session read.
 func ObserveJourneyRuns(ctx context.Context, in *assistantwire.TodoJourneyInput, read SessionReader) {
@@ -49,7 +54,7 @@ func ObserveJourneyRuns(ctx context.Context, in *assistantwire.TodoJourneyInput,
 	for i := range in.Todo.Agents {
 		agent := &in.Todo.Agents[i]
 		agent.ObservedActive = false
-		if read == nil || !agent.ReleasedAt.IsZero() || !agent.DismissedAt.IsZero() || strings.TrimSpace(string(agent.StartError)) != "" {
+		if read == nil || !currentJourneyRun(*agent) {
 			continue
 		}
 		machine, session := string(agent.MachineID), string(agent.SessionID)
@@ -75,6 +80,9 @@ func ObserveJourneyRuns(ctx context.Context, in *assistantwire.TodoJourneyInput,
 	}
 	for i := range in.Todo.Agents {
 		agent := &in.Todo.Agents[i]
+		if !currentJourneyRun(*agent) {
+			continue
+		}
 		agent.ObservedActive = active[[2]string{string(agent.MachineID), string(agent.SessionID)}]
 	}
 }

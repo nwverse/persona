@@ -36,7 +36,7 @@ func TestSessionActiveRequiresCurrentWork(t *testing.T) {
 
 func TestObserveJourneyRunsDoesNotReviveOldLinks(t *testing.T) {
 	linked := time.Date(2026, 11, 16, 8, 0, 0, 0, time.UTC)
-	released := linked.Add(time.Hour)
+	released, dismissed := linked.Add(time.Hour), linked.Add(2*time.Hour)
 	in := assistantwire.TodoJourneyInput{Todo: assistantwire.TodoJourneyTodo{
 		ID:          "todo_synthetic_wait",
 		Supervision: &assistantwire.TodoJourneySupervision{State: "parked", Parked: &assistantwire.TodoJourneyParked{Reason: "External result", Until: linked.Add(20 * 24 * time.Hour)}},
@@ -44,6 +44,9 @@ func TestObserveJourneyRunsDoesNotReviveOldLinks(t *testing.T) {
 			{MachineID: "machine-a", SessionID: "session-old", LinkedAt: linked},
 			{MachineID: "machine-a", SessionID: "session-live", LinkedAt: linked},
 			{MachineID: "machine-a", SessionID: "session-released", LinkedAt: linked, ReleasedAt: released},
+			{MachineID: "machine-a", SessionID: "session-live", LinkedAt: linked, ReleasedAt: released},
+			{MachineID: "machine-a", SessionID: "session-live", LinkedAt: linked, DismissedAt: dismissed},
+			{MachineID: "machine-a", SessionID: "session-live", LinkedAt: linked, StartError: "synthetic launch failure"},
 		},
 	}}
 	reader := func(_ context.Context, machine string, want map[string]bool) ([]proto.Session, error) {
@@ -56,8 +59,13 @@ func TestObserveJourneyRunsDoesNotReviveOldLinks(t *testing.T) {
 		}, nil
 	}
 	todoruntime.ObserveJourneyRuns(context.Background(), &in, reader)
-	if in.Todo.Agents[0].ObservedActive || !in.Todo.Agents[1].ObservedActive || in.Todo.Agents[2].ObservedActive {
-		t.Fatalf("observed activity = %+v", in.Todo.Agents)
+	if in.Todo.Agents[0].ObservedActive || !in.Todo.Agents[1].ObservedActive {
+		t.Fatalf("current observed activity = %+v", in.Todo.Agents)
+	}
+	for i := 2; i < len(in.Todo.Agents); i++ {
+		if in.Todo.Agents[i].ObservedActive {
+			t.Fatalf("historical link %d inherited current activity: %+v", i, in.Todo.Agents[i])
+		}
 	}
 
 	todoruntime.ObserveJourneyRuns(context.Background(), &in, func(context.Context, string, map[string]bool) ([]proto.Session, error) {
