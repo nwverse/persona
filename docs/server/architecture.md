@@ -1236,8 +1236,8 @@ func (Module) Name() seam.ModuleName { return seam.NewModuleName("saved") }
   archguard central list `assistant_tool_names`). A newer one is listed per conversation, in the nodes' discovery
   (`sessionMCPTools`) and the hub's `ToolsFor`, which keeps it out of the default list, and its calls from the nodes
   are let through beside the other per-conversation tools in `mcpCallWithOrigin` (all in `fleet_tools.go` but
-  `ToolsFor`, in `dispatch_guard.go`): home_terminal_read (`server/internal/assistant/hometerm`, #24424). The component holds its state in its registration's closure, so the
-  `Service` keeps no field for it.
+  `ToolsFor`, in `dispatch_guard.go`): home_terminal_read (`server/internal/assistant/hometerm`, #24424). The
+  component holds its state in its registration's closure, so the `Service` keeps no field for it.
 - **Settled turn.** `Kernel.TurnSettled(func(ctx, agentref.Ref))`: `turnEnded` parses the session once with
   `agentrefadapt.FromWire` and, inside its `!meeting` branch, runs the hooks after the settle delay
   (`server/internal/assistant/seam_slots.go`). Ids that name no session run no hook and are logged as they came: that
