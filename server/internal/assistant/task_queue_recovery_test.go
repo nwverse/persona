@@ -18,7 +18,7 @@ import (
 func TestAdmissionQueueRecoveryFlexibleReroutesOnRetry(t *testing.T) {
 	s, f, d := supervisedQueueHub(t)
 	stopSupervisionTimers(s)
-	swapSampleOS(d, "darwin", 16*gib, 13*gib, 58*gib/10, 6*gib)
+	swapSampleOS(d, "darwin", 36*gib, 30*gib, 12*gib, 16*gib)
 	healthyIdle(d)
 	addAdmissionDevice(f, d, "spare", "Spare", "/home/spare", "")
 
@@ -77,7 +77,7 @@ func TestAdmissionQueueTimeoutSkipsIncompatibleRecommendations(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			s, f, d := supervisedQueueHub(t)
 			stopSupervisionTimers(s)
-			swapSampleOS(d, "darwin", 16*gib, 13*gib, 58*gib/10, 6*gib)
+			swapSampleOS(d, "darwin", 36*gib, 30*gib, 12*gib, 16*gib)
 			healthyIdle(d)
 			d.machines["idle"].System.OS = "linux"
 			d.samples["idle"] = admissionSample(0.1, 16*gib, 6*gib, 1)
@@ -117,7 +117,7 @@ func TestAdmissionQueueTimeoutSkipsIncompatibleRecommendations(t *testing.T) {
 
 func TestAdmissionQueueRecoveryPinnedSignalsOnce(t *testing.T) {
 	memoryPressure := func(d *resourceDevs) { busyHealthy(d); d.samples["busy"].MemUsed = 15 * gib }
-	swapPressure := func(d *resourceDevs) { swapSampleOS(d, "darwin", 16*gib, 13*gib, 58*gib/10, 6*gib) }
+	swapPressure := func(d *resourceDevs) { swapSampleOS(d, "darwin", 36*gib, 30*gib, 12*gib, 16*gib) }
 	for _, tc := range []struct {
 		name, key, policy string
 		pressure          func(*resourceDevs)
