@@ -15,6 +15,7 @@ type EarlyContext = AssistantContext & {
 };
 let assistant: (EarlyContext & { answer: Promise<AssistantAnswer> }) | undefined;
 let items: (EarlyContext & { path: string; itemRoute: string; answer: Promise<ItemsPage> }) | undefined;
+let pendingItemReads: Set<string> | undefined;
 
 function readEarly<T>(path: string, { owner, token, lang }: EarlyContext, route: string, onOK?: (headers: Headers) => void): Promise<T> {
   return api<T>(path, {
@@ -41,8 +42,9 @@ function matches(early: EarlyContext, { owner, token, page, route }: AssistantCo
     && early.lang === lang && Date.now() - early.at <= MAX_AGE_MS;
 }
 
-function startItems(context: EarlyContext, mid: string, sid: string): void {
+function startItems(context: EarlyContext, mid: string, sid: string, readPaths?: ReadonlySet<string>): void {
   const path = sessionPath(mid, sid);
+  if (readPaths?.has(path)) return;
   const itemRoute = managerHeaderFor(path) ?? "";
   const at = Date.now();
   const answer = readEarly<ItemsPage>(`${path}/items?${PAGE}`, context, itemRoute);
@@ -72,13 +74,16 @@ export function startEarlyReads(): void {
   if (cached && (cached.manager ?? "") === context.page) {
     startItems(context, cached.machineID, cached.sessionID);
   } else {
+    const readPaths = pendingItemReads = new Set<string>();
     void answer.then(({ body }) => {
       if (!body.main || !isMainConversationAddress() || !matches(context, currentContext(credentialOwner()), preferredLanguage())) return;
       const manager = context.route || (defaultKnown() ? defaultManager() : "");
       if (manager && body.manager && body.manager !== manager) return;
       const mid = mainConversationMachine(body);
-      if (mid) startItems(context, mid, body.main);
-    }).catch(() => {});
+      if (mid) startItems(context, mid, body.main, readPaths);
+    }).catch(() => {}).finally(() => {
+      if (pendingItemReads === readPaths) pendingItemReads = undefined;
+    });
   }
 }
 
@@ -89,9 +94,19 @@ export function takeEarlyAssistant(context: AssistantContext): Promise<Assistant
   return early.answer;
 }
 
-export function takeEarlyItems(path: string, owner: string): Promise<ItemsPage> | undefined {
+/** The roster can open the chat and send its first items read while the assistant request is pending. */
+export function noteItemsRead(path: string): void {
+  pendingItemReads?.add(path);
+}
+
+export function takeEarlyItems(path: string, owner: string, { replacing = false } = {}): Promise<ItemsPage> | undefined {
   const early = items;
-  if (!early || early.path !== path) return undefined;
+  if (!early) return undefined;
+  if (Date.now() - early.at > MAX_AGE_MS) {
+    items = undefined;
+    return undefined;
+  }
+  if (early.path !== path || replacing) return undefined;
   items = undefined;
   if (!matches(early, currentContext(owner)) || early.itemRoute !== (managerHeaderFor(path) ?? "")) return undefined;
   return early.answer;

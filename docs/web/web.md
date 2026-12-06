@@ -1486,9 +1486,11 @@ earlier. A failure falls back to the ordinary read. Only the ordinary read handl
 
 The startup code also requests the main conversation's newest `/items` page. A feed cache for the selected manager supplies
 the conversation IDs so the two requests can start together. Without a matching cache, the items request starts after a
-successful `/assistant` response identifies the main conversation for the requested manager. The transcript can take the
-matching page once under the same age and context checks, with an ordinary read on failure. The live subscription catches
-up from the page's sequence cursor, and the transcript still checks for newer session revisions and update times.
+successful `/assistant` response identifies the main conversation for the requested manager. If the manager roster opens
+that chat first, its own items read is enough. Only a transcript's first read can take the matching startup page, under the
+same age and context checks, with an ordinary read on failure. The live subscription catches up from the page's sequence
+cursor. A successful startup page leaves the revision already known at mount pending for one `after_seq` check, since the
+request can predate that revision even when the item and session timestamps nearly match.
 
 On a cold connection with a token, the store starts its `/assistant` and `/todos` reads while the WebSocket connects.
 If the socket's first `hello` does not resume the stream, it revalidates each snapshot after its own startup read settles,

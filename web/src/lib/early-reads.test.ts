@@ -3,10 +3,10 @@ import { setImmediate } from "node:timers/promises";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { currentLanguage } from "../i18n";
 import { api, credentialOwner, getToken, handleUnauthorized, sessionPath, setToken } from "./api";
-import { PAGE, startEarlyReads, takeEarlyAssistant, takeEarlyItems } from "./early-reads";
+import { noteItemsRead, PAGE, startEarlyReads, takeEarlyAssistant, takeEarlyItems } from "./early-reads";
 import { reloadForSignIn } from "./edge-auth";
 import { feedCacheScope, writeFeedCache } from "./feed-cache";
-import { chooseManager, chosenManager, MANAGER_HEADER, managerHeaderFor, resetManagerChoice, setRosterDefault } from "./manager-choice";
+import { chooseManager, chosenManager, MANAGER_HEADER, managerHeaderFor, noteItemManager, resetManagerChoice, setRosterDefault } from "./manager-choice";
 
 vi.mock("./edge-auth", async (load) => ({
   ...await load<typeof import("./edge-auth")>(),
@@ -203,7 +203,7 @@ it("ignores a cached page from a different manager and uses the matching assista
   await expect(takeEarlyItems(mainPath, credentialOwner())).resolves.toEqual(page);
 });
 
-it("without a feed cache waits for the assistant before reading the main's items", async () => {
+it("without a feed cache waits for the assistant before reading the main's items even if another path has been read", async () => {
   fetcher.mockResolvedValueOnce(Response.json({
     ...body, machine_id: "new-chat-machine", conversations: [{ session_id: "main", machine_id: "main-machine" }],
   }));
@@ -212,9 +212,23 @@ it("without a feed cache waits for the assistant before reading the main's items
 
   expect(requestPaths()).toEqual(["/api/v1/assistant"]);
   expect(takeEarlyItems(mainPath, credentialOwner())).toBeUndefined();
+  noteItemsRead(cachedPath);
   await takeEarlyAssistant(context());
   expect(requestPaths()).toEqual(["/api/v1/assistant", itemsURL(mainPath)]);
   await expect(takeEarlyItems(mainPath, credentialOwner())).resolves.toEqual(page);
+});
+
+it.each(["address", "token"])("does not start items if the %s changes while the early assistant is pending", async (field) => {
+  let finishAssistant!: (response: Response) => void;
+  fetcher.mockImplementationOnce(() => new Promise((resolve) => { finishAssistant = resolve; }));
+  startEarlyReads();
+  const answer = takeEarlyAssistant(context());
+  if (field === "address") history.replaceState(null, "", "/persona/other-chat");
+  else setToken("different-token");
+
+  finishAssistant(Response.json({ ...body, main_machine_id: "main-machine" }));
+  await expect(answer).resolves.toMatchObject({ body });
+  expect(requestPaths()).toEqual(["/api/v1/assistant"]);
 });
 
 it.each([503, 201])("does not read items when the assistant answers with HTTP %i", async (status) => {
@@ -247,6 +261,37 @@ it.each(["owner", "manager", "language", "age"])("discards early items when the 
   expect(takeEarlyItems(cachedPath, credentialOwner())).toBeUndefined();
   expect(takeEarlyItems(cachedPath, credentialOwner())).toBeUndefined();
   await setImmediate();
+});
+
+it("discards early items when only the item's manager route changes", () => {
+  saveFeed();
+  noteItemManager(cachedPath, "original-manager");
+  startEarlyReads();
+  expect(new Headers(fetcher.mock.calls[1][1]?.headers).get(MANAGER_HEADER)).toBe("original-manager");
+  const assistantContext = context();
+  noteItemManager(cachedPath, "new-manager");
+  expect(context()).toEqual(assistantContext);
+  expect(takeEarlyItems(cachedPath, credentialOwner())).toBeUndefined();
+});
+
+it("leaves the early page unclaimed during a history replacement", async () => {
+  saveFeed();
+  fetcher.mockResolvedValueOnce(Response.json(body)).mockResolvedValueOnce(Response.json(page));
+  startEarlyReads();
+
+  expect(takeEarlyItems(cachedPath, credentialOwner(), { replacing: true })).toBeUndefined();
+  await expect(takeEarlyItems(cachedPath, credentialOwner())).resolves.toEqual(page);
+});
+
+it("clears expired items even when the requested path differs", () => {
+  saveFeed();
+  const clock = vi.spyOn(Date, "now").mockReturnValue(1_000);
+  startEarlyReads();
+
+  clock.mockReturnValue(16_001);
+  expect(takeEarlyItems(mainPath, credentialOwner())).toBeUndefined();
+  clock.mockReturnValue(1_000);
+  expect(takeEarlyItems(cachedPath, credentialOwner())).toBeUndefined();
 });
 
 it("leaves a JSON 401 from early items to the ordinary read", async () => {
