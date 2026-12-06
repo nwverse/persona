@@ -523,7 +523,7 @@ func TestHistoryReadsEvictsOldestAtCapacity(t *testing.T) {
 	}
 	// Refreshing an existing key at capacity must not evict anything.
 	r.remember("m", "second", now)
-	if !r.readable("m", "second", now) || r.readable("m", "third", now) || r.readable("m", "newest", now) {
+	if !r.readable("m", "second", now) || !r.readable("m", "third", now) || !r.readable("m", "newest", now) {
 		t.Error("refreshing an existing grant must keep the map stable")
 	}
 	// Expired grants are swept before the oldest-eviction path.
