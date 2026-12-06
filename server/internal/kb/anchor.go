@@ -15,27 +15,43 @@ const AnchorSpan = 50
 // each gap, including the gap before the newest window. Nothing is marked after the oldest window until Flush, and
 // a conversation without any anchor gets no line at all (no chat is made out of nothing).
 //
-// Keep, when set, picks messages kept on their own, without a window (one that only mentions the owner): one that
-// falls in a gap splits it, each part with its own omission line. Kept, when set, is told of each (it is in no
-// window: not near any anchor).
+// MentionAnchor, when set, is a second anchor class (messages that mention the owner) with MentionSpan context on
+// each side, independent of the owner's Anchor/Span class. The two classes' windows share the scan and merge; a
+// message kept inside a window is reported to NearMine or NearMention with the class of the window that kept it,
+// so the writer can hand the selection the matching NearMine/NearMention fact. When MentionAnchor is nil, mentions
+// are handled by Keep alone (the mentioned message with no window), as before.
 //
-// It holds at most Span messages, and its state (State) is plain data to keep between pages, so an import resumes
-// mid-window after a restart.
+// Keep, when set, picks messages kept on their own, without a window (one that only mentions the owner when no
+// mention context is configured): one that falls in a gap splits it, each part with its own omission line. Kept,
+// when set, is told of each (it is in no window: not near any anchor).
+//
+// It holds at most the largest configured span messages, and its state (State) is plain data to keep between pages,
+// so an import resumes mid-window after a restart.
 type AnchorFilter struct {
-	Anchor func(SourceMessage) bool
-	Keep   func(SourceMessage) bool
-	Kept   func(SourceMessage)
-	Span   int // 0: AnchorSpan; negative: none (an anchor is kept alone)
-	st     AnchorFilterState
+	Anchor        func(SourceMessage) bool
+	MentionAnchor func(SourceMessage) bool
+	Keep          func(SourceMessage) bool
+	Kept          func(SourceMessage)
+	// NearMine/NearMention, when set, are called for every message the filter keeps inside an anchor window of the
+	// corresponding class (the anchor itself and its context messages). A message inside both classes' windows is
+	// reported to both.
+	NearMine    func(SourceMessage)
+	NearMention func(SourceMessage)
+	Span        int // 0: AnchorSpan; negative: none (an anchor is kept alone)
+	MentionSpan int // the mention class's span; 0 with MentionAnchor set behaves as AnchorSpan (callers pass a positive span)
+	st          AnchorFilterState
 }
 
 // AnchorFilterState is an AnchorFilter between pages (HistoryState.Filter).
 type AnchorFilterState struct {
-	// Ring: the messages newer than the one read last that are not kept (yet), newest first, at most Span: they are
-	// kept if an anchor comes within Span.
+	// Ring: the messages newer than the one read last that are not kept (yet), newest first, at most the largest
+	// span: they are kept if an anchor comes within that span.
 	Ring []SourceMessage `json:"ring,omitempty"`
 	// Older: how many more messages are kept after the last anchor.
 	Older int `json:"older,omitempty"`
+	// OlderMention says the current Older window belongs to a mention anchor (false: the owner's own anchor; old
+	// state files predate the second class and default to the mine class).
+	OlderMention bool `json:"older_mention,omitempty"`
 	// Omitted and OmittedAt: the messages of the current gap left out so far, and the time of the oldest of them.
 	Omitted   int       `json:"omitted,omitempty"`
 	OmittedAt time.Time `json:"omitted_at,omitzero"`
@@ -70,11 +86,55 @@ func NewAnchorFilter(anchor func(SourceMessage) bool, span int, st *AnchorFilter
 	return f
 }
 
+// span is the owner-anchor class's context width on each side (negative Span: the anchor alone).
 func (f *AnchorFilter) span() int {
 	if f.Span < 0 {
 		return 0
 	}
 	return or(f.Span, AnchorSpan)
+}
+
+// mentionSpanWidth is the mention-anchor class's context width on each side.
+func (f *AnchorFilter) mentionSpanWidth() int {
+	if f.MentionSpan < 0 {
+		return 0
+	}
+	return or(f.MentionSpan, AnchorSpan)
+}
+
+// ringCap is how many buffered newer messages the ring may hold: the largest active window width, so a later anchor
+// of either class finds its full newer side.
+func (f *AnchorFilter) ringCap() int {
+	cap := f.span()
+	if f.MentionAnchor != nil {
+		cap = max(cap, f.mentionSpanWidth())
+	}
+	return cap
+}
+
+// anchorClass says whether m opens a window and which class it is (mine: the owner's own; mention: one that mentions
+// the owner). A message matching both is the owner's class (its own facts decide it directly anyway).
+func (f *AnchorFilter) anchorClass(m SourceMessage) (isAnchor, mine bool, width int) {
+	if f.Anchor != nil && f.Anchor(m) {
+		return true, true, f.span()
+	}
+	if f.MentionAnchor != nil && f.MentionAnchor(m) {
+		return true, false, f.mentionSpanWidth()
+	}
+	return false, false, 0
+}
+
+// near reports a window-kept message to the class's near callback, when one is set.
+func (f *AnchorFilter) near(m SourceMessage, mine bool) {
+	if mine {
+		if f.NearMine != nil {
+			f.NearMine(m)
+		}
+		return
+	}
+	if f.NearMention != nil {
+		f.NearMention(m)
+	}
 }
 
 // State is the filter's state to keep between pages (with the buffered messages' identity hints left out).
@@ -88,27 +148,44 @@ func (f *AnchorFilter) Push(page []SourceMessage) []SourceMessage {
 	for i := len(page) - 1; i >= 0; i-- {
 		m := page[i]
 		f.st.Read++
-		switch {
-		case f.Anchor != nil && f.Anchor(m):
+		if isAnchor, mine, width := f.anchorClass(m); isAnchor {
 			// A new window unless this one touches the last: nothing was left out since it (still within its older
 			// span, or every message since is in the ring).
 			if f.st.Windows == 0 || f.st.Omitted > 0 {
 				f.st.Windows++
 			}
 			out = f.closeGap(out, true)
-			out = append(out, f.st.Ring...)
+			// The ring holds the messages newer than this anchor, newest first, capped at the largest span. Only the
+			// closest width are this anchor's newer context; any earlier buffered messages are outside its window and
+			// go through drop (omitted, or kept on their own by Keep).
+			ring := f.st.Ring
+			if extra := len(ring) - width; extra > 0 {
+				for _, x := range ring[:extra] {
+					out = f.drop(out, x)
+				}
+				ring = ring[extra:]
+			}
+			for _, x := range ring {
+				f.near(x, mine)
+				out = append(out, x)
+			}
+			f.near(m, mine)
 			out = append(out, m)
 			f.st.Ring = nil
-			f.st.Older = f.span()
-		case f.st.Older > 0:
+			f.st.Older = width
+			f.st.OlderMention = !mine
+			continue
+		}
+		if f.st.Older > 0 {
+			f.near(m, f.st.OlderMention)
 			out = append(out, m)
 			f.st.Older--
-		default:
-			f.st.Ring = append(f.st.Ring, m)
-			if len(f.st.Ring) > f.span() {
-				out = f.drop(out, f.st.Ring[0])
-				f.st.Ring = slices.Delete(f.st.Ring, 0, 1)
-			}
+			continue
+		}
+		f.st.Ring = append(f.st.Ring, m)
+		if len(f.st.Ring) > f.ringCap() {
+			out = f.drop(out, f.st.Ring[0])
+			f.st.Ring = slices.Delete(f.st.Ring, 0, 1)
 		}
 	}
 	slices.Reverse(out)
