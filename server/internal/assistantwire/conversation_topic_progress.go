@@ -19,18 +19,18 @@ const (
 
 // ConversationTopicModelTopic is the organizer's additive model-output shape. It is a wire contract, not domain authority.
 type ConversationTopicModelTopic struct {
-	ID                   ConversationTopicID    `json:"id"`
-	Title                string                 `json:"title"`
-	Status               string                 `json:"status"`
-	Resolution           string                 `json:"resolution,omitempty"`
-	TodoID               wireids.TodoID         `json:"todo_id,omitempty"`
-	TargetConversationID wireids.ConversationID `json:"target_conversation_id,omitempty"`
-	SourceItemID         ConversationItemID     `json:"source_item_id,omitempty"`
-	Changed              string                 `json:"changed,omitempty"`
-	Why                  string                 `json:"why,omitempty"`
-	Next                 string                 `json:"next,omitempty"`
-	EvidenceItemIDs      []ConversationItemID   `json:"evidence_item_ids,omitempty"`
-	UserOverride         bool                   `json:"user_override"`
+	ID                   ConversationTopicID     `json:"id"`
+	Title                string                  `json:"title"`
+	Status               ConversationTopicStatus `json:"status"`
+	Resolution           string                  `json:"resolution,omitempty"`
+	TodoID               wireids.TodoID          `json:"todo_id,omitempty"`
+	TargetConversationID wireids.ConversationID  `json:"target_conversation_id,omitempty"`
+	SourceItemID         ConversationItemID      `json:"source_item_id,omitempty"`
+	Changed              string                  `json:"changed,omitempty"`
+	Why                  string                  `json:"why,omitempty"`
+	Next                 string                  `json:"next,omitempty"`
+	EvidenceItemIDs      []ConversationItemID    `json:"evidence_item_ids,omitempty"`
+	UserOverride         bool                    `json:"user_override"`
 }
 
 // ConversationTopicProgressBlocker is the bounded, active blocker fact carried by a topic briefing row.

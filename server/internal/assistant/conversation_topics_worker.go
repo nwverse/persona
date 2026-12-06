@@ -845,7 +845,7 @@ func newConversationTopicSourceIndex(current []db.AssistantConversationTopicRow,
 		idx.modelCurrent = append(idx.modelCurrent, conversationTopicModelTopic{
 			ID:                   assistantwire.ConversationTopicID(row.ID),
 			Title:                row.Title,
-			Status:               row.Status,
+			Status:               assistantwire.ConversationTopicStatus(row.Status),
 			Resolution:           row.Resolution,
 			TodoID:               wireids.TodoID(row.TodoID),
 			TargetConversationID: wireids.ConversationID(row.TargetConversationID),

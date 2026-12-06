@@ -337,7 +337,7 @@ func TestConversationTopicProgressRealPostgresUnchangedEchoStaysQuiet(t *testing
 	idx := testSourceIndex{history: map[string]bool{"item-1": true}, references: map[string]string{"c1": "item-1"},
 		current: map[string]db.AssistantConversationTopicRow{topic.ID: topic}}
 	proposed, code, err := Sanitize(context.Background(), "chat", idx, nil, idx.history, []assistantwire.ConversationTopicModelTopic{{
-		ID: assistantwire.ConversationTopicID(topic.ID), Title: topic.Title, Status: topic.Status, SourceItemID: "c1",
+		ID: assistantwire.ConversationTopicID(topic.ID), Title: topic.Title, Status: assistantwire.ConversationTopicStatus(topic.Status), SourceItemID: "c1",
 	}}, now, func(_ context.Context, target, _ string, _ []proto.Item) string { return target }, t.Logf)
 	if err != nil || code != "" || len(proposed) != 1 {
 		t.Fatalf("sanitize = %+v, %q, %v", proposed, code, err)

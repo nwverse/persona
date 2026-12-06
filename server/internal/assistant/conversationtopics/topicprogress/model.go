@@ -140,9 +140,9 @@ func Sanitize(ctx context.Context, conversation string, sourceIdx SourceIndex, h
 				continue
 			}
 		}
-		candidate.Status = strings.ToLower(strings.TrimSpace(candidate.Status))
+		candidate.Status = assistantwire.ConversationTopicStatus(strings.ToLower(strings.TrimSpace(string(candidate.Status))))
 		if candidate.Status == "" {
-			candidate.Status = "needs_action"
+			candidate.Status = assistantwire.ConversationTopicNeedsAction
 		}
 		candidate.TodoID = wireids.TodoID(strings.TrimSpace(string(candidate.TodoID)))
 		if utf8.RuneCountInString(string(candidate.TodoID)) > 512 {
@@ -153,7 +153,7 @@ func Sanitize(ctx context.Context, conversation string, sourceIdx SourceIndex, h
 			targetID = ""
 		}
 		row := db.AssistantConversationTopicRow{LogicalConversationID: conversation, ID: string(candidate.ID), Title: candidate.Title,
-			Status: candidate.Status, Resolution: candidate.Resolution, TodoID: string(candidate.TodoID), TargetConversationID: targetID,
+			Status: string(candidate.Status), Resolution: candidate.Resolution, TodoID: string(candidate.TodoID), TargetConversationID: targetID,
 			SourceItemID: string(candidate.SourceItemID), UpdatedAt: now}
 		if _, err := conversationtopicsadapt.Automatic(conversationtopicsadapt.Record{LogicalConversationID: row.LogicalConversationID,
 			ID: row.ID, Title: row.Title, Status: row.Status, Resolution: row.Resolution, TodoID: row.TodoID,
