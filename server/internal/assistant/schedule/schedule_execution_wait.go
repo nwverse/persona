@@ -38,13 +38,6 @@ func taskExecutionPolicyOf(h assistantwire.Hello) taskExecutionPolicy {
 	return policy
 }
 
-func NodeUpdateHandoffGraceOf(h assistantwire.Hello) time.Duration {
-	if seconds := h.Assistant.NodeUpdateHandoffGraceSeconds; seconds != nil && *seconds >= 0 && *seconds <= proto.MaxNodeUpdateHandoffGraceSeconds {
-		return time.Duration(*seconds) * time.Second
-	}
-	return time.Duration(proto.DefaultNodeUpdateHandoffGraceSeconds) * time.Second
-}
-
 // WaitTaskExecution runs once, a task execution's device call (TaskExecutionRequest), and again while the transport
 // refuses it before delivery for compatibility (a node restarting, or one too old for task execution), for as long as
 // the hub's Hello lets the run wait. The root's callDevice asks it only for such a call.

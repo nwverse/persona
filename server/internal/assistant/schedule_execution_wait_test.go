@@ -535,12 +535,12 @@ func TestNodeUpdateHandoffManagerConfig(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if got := schedule.NodeUpdateHandoffGraceOf(c.over(Hello{})); got != tc.want {
+			if got := nodeUpdateHandoffGraceOf(c.over(Hello{})); got != tc.want {
 				t.Fatalf("handoff grace = %s, want %s", got, tc.want)
 			}
 		})
 	}
-	if got := schedule.NodeUpdateHandoffGraceOf(Hello{}); got != time.Minute {
+	if got := nodeUpdateHandoffGraceOf(Hello{}); got != time.Minute {
 		t.Fatalf("default handoff grace = %s, want one minute", got)
 	}
 	for _, value := range []string{"-1", "86401", "1.5", `"45"`} {
