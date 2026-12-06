@@ -191,7 +191,8 @@
       "delayMs": 2
     },
     "app.openWeb": null,
-    "app.open": null
+    "app.open": null,
+    "hub.watch": null
   },
   "scenarios": {
     "loaded": {

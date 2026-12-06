@@ -66,15 +66,25 @@ final class AppController {
     // MARK: Hub
 
     private func connect() {
+        let watched = socket?.watched // a new socket watches the open screen's session too
         socket?.stop()
         guard let client, let account else { return }
         let socket = HubSocket(client: client, pin: account.pin)
         socket.onLink = { [weak self] state in self?.linkChanged(state) }
         socket.onEvent = { [weak self] event in self?.received(event) }
         self.socket = socket
+        if let watched { socket.watch(machineID: watched.machineID, sessionID: watched.sessionID) }
         socket.start()
         refreshSessions()
     }
+
+    /// The open screen's session, whose live items the socket subscribes to (`hub.watch`); one at a time.
+    func watchSession(machineID: String, sessionID: String) {
+        socket?.watch(machineID: machineID, sessionID: sessionID)
+    }
+
+    /// A screen is going away: stop watching its session.
+    func unwatchSession() { socket?.unwatch() }
 
     private func linkChanged(_ state: HubLink) {
         link = state

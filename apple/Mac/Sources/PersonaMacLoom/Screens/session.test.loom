@@ -45,3 +45,10 @@ test "permission cards that need input or a supervisor holds open the web page i
     expectCall("app.openWeb", args: ["/s/laptop/s-1"], count: 1)
     expectCall("hub.post", count: 0)
 }
+
+test "watches the open session's live items" {
+    set(params: ["mid": "laptop", "sid": "s-1"])
+    handle("appear")
+    advance(20)
+    expectCall("hub.watch", args: ["laptop", "s-1"], count: 1)
+}

@@ -27,6 +27,8 @@ func quickPermission(c) = c.kind == "permission" && c.delegating != true && coun
 func ownCard(c) = c.kind == "permission" && c.session_id == params.sid && c.machine_id == params.mid
 
 on appear() {
+    // live items reach hubEvent only for the session this connection watches; leaving the screen stops it
+    hub.watch(params.mid, params.sid)
     try {
         let r = await all(hub.get(base() + "/info"), hub.get(base() + "/items?strict=1&limit=80"), hub.get("/api/v1/interactions"))
         info = r[0]

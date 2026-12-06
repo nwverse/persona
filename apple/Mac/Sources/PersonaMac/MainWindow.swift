@@ -89,6 +89,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     }
 
     private func replace(with screen: HostedScreen) {
+        controller.unwatchSession() // the screen that watched a session is going; the new one watches its own
         current = screen
         embed(screen.view, in: detail.view)
         screen.appear()

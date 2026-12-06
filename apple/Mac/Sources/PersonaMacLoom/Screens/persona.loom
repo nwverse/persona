@@ -37,6 +37,8 @@ on appear() {
 
 on loadItems() {
     if selected.session_id != "" {
+        // live items reach hubEvent only for the chat this connection watches; another chat replaces it
+        hub.watch(selected.machine_id, selected.session_id)
         try {
             let r = await hub.get(itemsPath())
             items = filter(r.items ?? [], it => bubble(it))

@@ -28,3 +28,14 @@ test "send is off with an empty draft" {
     advance(50)
     expect(element("send").disabled)
 }
+
+test "watches the open chat, and the other chat when switching" {
+    handle("appear")
+    advance(50)
+    expectCall("hub.watch", args: ["hub", "main-1"], count: 1)
+    tap("chat-main-2")
+    advance(50)
+    expect(state("selected").session_id == "main-2")
+    expectCall("hub.watch", args: ["hub", "main-2"], count: 1)
+    expectCall("hub.get", args: ["/api/v1/sessions/hub/main-2/items?strict=1&limit=80"], count: 1)
+}
