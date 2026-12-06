@@ -1255,7 +1255,6 @@ func TestSignedOutDefaultLeavesThePickersUntilSignIn(t *testing.T) {
 	f.mu.Unlock()
 	pointDefaultAt(t, s, f, "claude")
 	shows := func(want string) {
-		t.Helper()
 		var body struct{ Default map[string]string }
 		if err := json.Unmarshal(getJSON(t, s, path), &body); err != nil || body.Default["provider"] != want ||
 			slices.Contains(launcherNamesAt(t, s, path), "claude") != (want == "claude") || (unavailableAt(t, s, path, "en")["claude"].Code == "") == (want == "aster") {
@@ -1268,8 +1267,9 @@ func TestSignedOutDefaultLeavesThePickersUntilSignIn(t *testing.T) {
 	s.models().HealthRound(ctx, true)
 	probes := checkedCount(f, "worker/claude")
 	shows("aster")
-	if params, err := s.AgentStartParams(ctx, AgentStartParams{MachineID: "worker", Params: map[string]any{"cwd": "/home/me", "launcher": ""}}); err != nil || params["launcher"] != "aster" {
-		t.Fatalf("New Agent kept the default: %v %v", params, err)
+	nctx, note := models.WithLauncherNote(ctx)
+	if params, err := s.AgentStartParams(nctx, AgentStartParams{MachineID: "worker", Params: map[string]any{"cwd": "/home/me", "launcher": ""}}); err != nil || params["launcher"] != "aster" || !strings.Contains(*note, "aster") {
+		t.Fatalf("New Agent kept the default: %v %q %v", params, *note, err)
 	}
 	if _, err := s.runTool(ctx, "server", "conv9", "agent_start", json.RawMessage(`{"machine":"worker","cwd":"/home/me","prompt":"hi"}`)); err != nil || startsOf(f)[0]["launcher"] != "aster" {
 		t.Fatalf("an agent's start: %v %v", startsOf(f), err)
