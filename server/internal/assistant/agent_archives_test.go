@@ -387,4 +387,13 @@ func TestArchivedSessionIsAtLeastRead(t *testing.T) {
 	if st, _ := ft.st.SeenTimes(context.Background()); st[[2]string{"mac", "conv-1"}].IsZero() {
 		t.Fatal("afterConversationArchived did not record seen_at")
 	}
+	// A downstream-archived node row (Archived=true, no Persona archive record) never keeps AwaitsReply or UnseenResult.
+	ft2 := newFleetTest(t)
+	ft2.d.setSessions("mac", []proto.Session{{
+		MachineID: "mac", SessionID: "downstream-arch", Agent: "codex",
+		Status: proto.StatusIdle, Archived: true, LastText: "Deploy now?", UpdatedAt: turnAt,
+	}})
+	if got := ft2.s.decorated("mac"); len(got) != 1 || !got[0].Archived || got[0].State != proto.StateIdle || got[0].AwaitsReply || got[0].UnseenResult {
+		t.Fatalf("downstream-archived row retained awaiting/unread state: %+v", got)
+	}
 }

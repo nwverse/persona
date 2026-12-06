@@ -70,13 +70,61 @@ func TestCodexSQLiteArchivedHidesSessionAndMarksLivePaneIdle(t *testing.T) {
 		t.Fatalf("SQLite archived=1 filter got %+v, want only %s", rows, appOld)
 	}
 
-	// Even when a live terminal pane still holds that thread with StatusDone, sessionList downgrades it to StatusIdle.
+	// Even when a live terminal pane still holds that thread with StatusDone and a closing question,
+	// sessionList settles it to StatusIdle with Archived=true and cleared Asks.
 	n.mu.Lock()
 	n.agents = map[string]host.Agent{
 		appArchived: {
 			PaneID:      "p-codex",
 			Agent:       "codex",
 			AgentStatus: proto.StatusDone,
+			LastText:    "Deploy now?",
+			Cwd:         project,
+		},
+	}
+	n.mu.Unlock()
+	for _, status := range []string{proto.StatusDone, proto.StatusIdle} {
+		n.mu.Lock()
+		ag := n.agents[appArchived]
+		ag.AgentStatus = status
+		n.agents[appArchived] = ag
+		n.mu.Unlock()
+		list := n.sessionList(context.Background(), false)
+		var found *proto.Session
+		for i := range list {
+			if list[i].SessionID == appArchived {
+				found = &list[i]
+				break
+			}
+		}
+		if found == nil {
+			t.Fatalf("status=%q: live pane for %s missing from sessionList", status, appArchived)
+		}
+		if found.Status != proto.StatusIdle || !found.Archived || found.Asks != "" || !found.AsksRead || found.CanFork {
+			t.Fatalf("status=%q: live pane for SQLite-archived Codex session got status=%q archived=%v asks=%q asksRead=%v canFork=%v, want idle/true/\"\"/true/false",
+				status, found.Status, found.Archived, found.Asks, found.AsksRead, found.CanFork)
+		}
+	}
+}
+
+func TestTraexSQLiteArchivedMarksLivePaneArchivedAndIdle(t *testing.T) {
+	noFakeCodexBus(t)
+	n, _, _ := herdrNode(t)
+	traexHome := n.traexHome()
+	project := t.TempDir()
+	now := time.Now().Truncate(time.Millisecond)
+
+	writeCodexApp(t, traexHome, project, codexAppSchema+
+		codexAppRow(appArchived, "", project, "Archived TRAE", now, 1))
+	codexAppThreads(traexHome)
+
+	n.mu.Lock()
+	n.agents = map[string]host.Agent{
+		appArchived: {
+			PaneID:      "p-traex",
+			Agent:       traexAgent,
+			AgentStatus: proto.StatusDone,
+			LastText:    "Ship it?",
 			Cwd:         project,
 		},
 	}
@@ -90,10 +138,11 @@ func TestCodexSQLiteArchivedHidesSessionAndMarksLivePaneIdle(t *testing.T) {
 		}
 	}
 	if found == nil {
-		t.Fatalf("live pane for %s missing from sessionList", appArchived)
+		t.Fatalf("live TRAE pane for %s missing from sessionList", appArchived)
 	}
-	if found.Status != proto.StatusIdle {
-		t.Fatalf("live pane for SQLite-archived Codex session has status %q, want %q", found.Status, proto.StatusIdle)
+	if found.Status != proto.StatusIdle || !found.Archived || found.Asks != "" || !found.AsksRead || found.CanFork {
+		t.Fatalf("live pane for SQLite-archived TRAE session got status=%q archived=%v asks=%q asksRead=%v canFork=%v, want idle/true/\"\"/true/false",
+			found.Status, found.Archived, found.Asks, found.AsksRead, found.CanFork)
 	}
 }
 
@@ -118,6 +167,7 @@ func TestCodexLivePaneArchivedInArchivedSessionsBecomesIdle(t *testing.T) {
 			PaneID:      "p-codex-arch",
 			Agent:       "codex",
 			AgentStatus: proto.StatusDone,
+			LastText:    "Continue?",
 			Cwd:         cwd,
 		},
 	}
@@ -133,8 +183,9 @@ func TestCodexLivePaneArchivedInArchivedSessionsBecomesIdle(t *testing.T) {
 	if found == nil {
 		t.Fatalf("live pane for %s missing from sessionList", remoteRaw)
 	}
-	if found.Status != proto.StatusIdle {
-		t.Fatalf("live pane for archived_sessions Codex thread has status %q, want %q", found.Status, proto.StatusIdle)
+	if found.Status != proto.StatusIdle || !found.Archived || found.Asks != "" || !found.AsksRead {
+		t.Fatalf("live pane for archived_sessions Codex thread got status=%q archived=%v asks=%q asksRead=%v, want idle/true/\"\"/true",
+			found.Status, found.Archived, found.Asks, found.AsksRead)
 	}
 }
 
@@ -151,13 +202,13 @@ func TestClaudeDesktopArchivedLiveProcessAndPaneStayIdle(t *testing.T) {
 		`{"type":"user","uuid":"u1","timestamp":"2026-12-05T00:00:00Z","cwd":"`+home+`","sessionId":"`+sidA+`","entrypoint":"claude-desktop","message":{"role":"user","content":"ship it?"}}`,
 		`{"type":"assistant","uuid":"a1","parentUuid":"u1","timestamp":"2026-12-05T00:00:04Z","cwd":"`+home+`","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":"`+endOfTurnTool+`","input":{"recap":"r","ask":"Deploy now?","blocked":true}}]}}`,
 		`{"type":"user","uuid":"r1","parentUuid":"a1","timestamp":"2026-12-05T00:00:05Z","cwd":"`+home+`","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"shown"}]}}`,
-		`{"type":"assistant","uuid":"a2","parentUuid":"r1","timestamp":"2026-12-05T00:00:06Z","cwd":"`+home+`","message":{"role":"assistant","content":[{"type":"text","text":"Ready."}]}}`,
+		`{"type":"assistant","uuid":"a2","parentUuid":"r1","timestamp":"2026-12-05T00:00:06Z","cwd":"`+home+`","message":{"role":"assistant","content":[{"type":"text","text":"Ready to deploy?"}]}}`,
 		strings.Repeat(" ", 4096))
 	// Mark archived=true in Claude Desktop index with an unseen turn edge.
 	writeDesktopEntry(t, third, "a", sidA, true, nil, desktopTimes(now-60_000, now-5_000))
 	forgetOfflineScan()
 
-	// 1. Live background claude-desktop process must remain StatusIdle (never StatusDone and never escalated to StatusBlocked).
+	// 1. Live background claude-desktop process must remain StatusIdle, marked Archived, with asks cleared.
 	proc := claudeProc{
 		SessionID:  sidA,
 		Cwd:        home,
@@ -166,34 +217,43 @@ func TestClaudeDesktopArchivedLiveProcessAndPaneStayIdle(t *testing.T) {
 		StartedAt:  now - 60_000,
 	}
 	outside := n.claudeSessions([]claudeProc{proc}, map[string]bool{}, map[string]bool{})
-	if len(outside) != 1 || outside[0].Status != proto.StatusIdle {
-		t.Fatalf("archived Claude Desktop live proc got %+v, want single StatusIdle row", outside)
+	if len(outside) != 1 || outside[0].Status != proto.StatusIdle || !outside[0].Archived || outside[0].Asks != "" || !outside[0].AsksRead {
+		t.Fatalf("archived Claude Desktop live proc got %+v, want single StatusIdle/Archived row with cleared asks", outside)
 	}
 
-	// 2. A live terminal pane carrying that desktop-surface session with StatusDone also settles to StatusIdle.
+	// 2. A live terminal pane carrying that desktop-surface session (StatusDone or StatusIdle) settles to StatusIdle + Archived + cleared asks.
 	n.mu.Lock()
 	n.agents = map[string]host.Agent{
 		sidA: {
 			PaneID:      "p-claude-desk",
 			Agent:       "claude",
 			AgentStatus: proto.StatusDone,
+			LastText:    "Ready to deploy?",
 			Cwd:         home,
 		},
 	}
 	n.mu.Unlock()
-	list := n.sessionList(context.Background(), false)
-	var found *proto.Session
-	for i := range list {
-		if list[i].SessionID == sidA {
-			found = &list[i]
-			break
+	for _, status := range []string{proto.StatusDone, proto.StatusIdle} {
+		n.mu.Lock()
+		ag := n.agents[sidA]
+		ag.AgentStatus = status
+		n.agents[sidA] = ag
+		n.mu.Unlock()
+		list := n.sessionList(context.Background(), false)
+		var found *proto.Session
+		for i := range list {
+			if list[i].SessionID == sidA {
+				found = &list[i]
+				break
+			}
 		}
-	}
-	if found == nil {
-		t.Fatalf("live pane for %s missing from sessionList", sidA)
-	}
-	if found.Status != proto.StatusIdle {
-		t.Fatalf("live pane for archived Claude Desktop session has status %q, want %q", found.Status, proto.StatusIdle)
+		if found == nil {
+			t.Fatalf("status=%q: live pane for %s missing from sessionList", status, sidA)
+		}
+		if found.Status != proto.StatusIdle || !found.Archived || found.Asks != "" || !found.AsksRead || found.CanFork {
+			t.Fatalf("status=%q: live pane for archived Claude Desktop session got status=%q archived=%v asks=%q asksRead=%v canFork=%v, want idle/true/\"\"/true/false",
+				status, found.Status, found.Archived, found.Asks, found.AsksRead, found.CanFork)
+		}
 	}
 }
 
@@ -201,17 +261,19 @@ func TestNormalizeRuntimeRowsArchivedDoneBecomesIdle(t *testing.T) {
 	h := &runtimeConn{
 		hello: runtimeHello{Runtime: "custom-rt", Agent: "custom-rt", Name: "Custom"},
 	}
+	longQuestion := strings.Repeat("details ", 40) + "Should I ship?"
 	rows := normalizeRuntimeRows(h, []proto.Session{
-		{SessionID: "rt-1", Title: "Archived done", Status: proto.StatusDone, Archived: true},
-		{SessionID: "rt-2", Title: "Active done", Status: proto.StatusDone, Archived: false},
+		{SessionID: "rt-1", Title: "Archived done", Status: proto.StatusDone, Archived: true, LastText: longQuestion},
+		{SessionID: "rt-2", Title: "Active done", Status: proto.StatusDone, Archived: false, LastText: longQuestion},
 	}, func(_, text string) string { return text })
 	if len(rows) != 2 {
 		t.Fatalf("len(rows) = %d, want 2", len(rows))
 	}
-	if rows[0].Status != proto.StatusIdle {
-		t.Fatalf("archived runtime row status = %q, want %q", rows[0].Status, proto.StatusIdle)
+	if rows[0].Status != proto.StatusIdle || !rows[0].Archived || rows[0].Asks != "" || !rows[0].AsksRead {
+		t.Fatalf("archived runtime row got status=%q archived=%v asks=%q asksRead=%v, want idle/true/\"\"/true",
+			rows[0].Status, rows[0].Archived, rows[0].Asks, rows[0].AsksRead)
 	}
-	if rows[1].Status != proto.StatusDone {
-		t.Fatalf("active runtime row status = %q, want %q", rows[1].Status, proto.StatusDone)
+	if rows[1].Status != proto.StatusDone || rows[1].Asks == "" {
+		t.Fatalf("active runtime row got status=%q asks=%q, want done with question", rows[1].Status, rows[1].Asks)
 	}
 }

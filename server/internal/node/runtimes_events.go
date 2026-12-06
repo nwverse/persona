@@ -349,6 +349,9 @@ func normalizeRuntimeRows(h *runtimeConn, list []proto.Session, preview func(id,
 		}
 		s.LastText = preview(s.SessionID, s.LastText)
 		runtimeLastText(&s)
+		if s.Archived {
+			s.Asks, s.AsksRead = "", true
+		}
 		s.Plan = runtimePlan(s.Plan)
 		runtimeWork(&s, agy, preview)
 		out = append(out, s)

@@ -489,11 +489,11 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 		if n.codexBlocked(id) {
 			markCodexConflict(&s)
 		}
-		if s.Status == proto.StatusDone {
+		if !s.Assistant && (s.Status == proto.StatusDone || s.Status == proto.StatusIdle) {
 			if a.Agent == "codex" && !isCodexWaitID(id) && (pass == nil || !pass.unavailable[id]) && n.codexSessionArchived(id, pass) {
-				s.Status = proto.StatusIdle
+				settleDownstreamArchived(&s)
 			} else if a.Agent == traexAgent && cachedCodexArchivedInDB(n.traexHome(), id) {
-				s.Status = proto.StatusIdle
+				settleDownstreamArchived(&s)
 			}
 		}
 		n.decorateIn(&s, pass)
@@ -697,10 +697,10 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 	}
 	for i := range out {
 		s := &out[i]
-		if s.Status == proto.StatusDone && (s.Agent == "" || s.Agent == "claude") &&
+		if !s.Assistant && (s.Status == proto.StatusDone || s.Status == proto.StatusIdle) && (s.Agent == "" || s.Agent == "claude") &&
 			(s.SourceKind == proto.SourceClaudeDesktop || s.AgentSurface == transcript.SurfaceDesktop) &&
 			n.offlineDesktopArchived(s.SessionID) {
-			s.Status = proto.StatusIdle
+			settleDownstreamArchived(s)
 		}
 	}
 	parents, origins := n.offlineDesktop()
@@ -721,6 +721,17 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 	}
 	sortNewestFirst(out)
 	return out
+}
+
+// settleDownstreamArchived marks a resting session archived in its downstream harness as archived and idle,
+// clearing any pending question markers so decorateAwaits / archiveread.Settle never leave it unread or awaiting reply (#23113).
+func settleDownstreamArchived(s *proto.Session) {
+	if s.Status == proto.StatusDone {
+		s.Status = proto.StatusIdle
+	}
+	s.Archived = true
+	s.Asks, s.AsksRead = "", true
+	s.CanFork = false
 }
 
 // sortNewestFirst sorts list by UpdatedAt, newest first, rows that tie in the order they came (a stable sort): it sorts

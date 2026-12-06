@@ -263,6 +263,9 @@ func (n *Node) claudeSessions(procs []claudeProc, seen map[string]bool, livePane
 		if endAsk != "" && s.AttentionReason == "" {
 			s.AttentionReason = endAsk // the owner answers it with a message, which reaches it through its inbox
 		}
+		if desktopArchived && !s.Assistant && (s.Status == proto.StatusDone || s.Status == proto.StatusIdle) {
+			settleDownstreamArchived(&s)
+		}
 		hasActiveCard := n.activeAsks.active(id) || n.ccPlugins.hasActivePermission(id)
 		hasPublishedAsk := s.Capabilities != nil && s.Capabilities.Send && s.PaneID == "" && n.cx.hasOutsideAsk(id)
 		if hasActiveCard || hasPublishedAsk {
