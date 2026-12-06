@@ -139,6 +139,22 @@ class HubPreferencesRepositoryTest {
         assertTrue(repository.preferences.value.read.manual)
     }
 
+    /** The ma-review finding on #7517: the full chat's scroll receipt is a look, so it must not read a chat in manual mode. */
+    @Test fun theChatScrollReceiptIsALookNotAMarkAsRead() = runTest {
+        val hub = ReadHub(ReadSettings(manual = true, canWrite = true))
+        val repository = HubPreferencesRepository(hub, backgroundScope)
+        repository.refresh()
+        val receipt = chatScrollSeen(repository) { null }
+        receipt(SessionKey("machine", "s1")) // the newest reply settled on screen
+        assertTrue(hub.sent.isEmpty()) // neither a manual mark nor a seen
+        assertNull(repository.preferences.value.seen["machine/s1"])
+        // switch off: the same receipt reads it as before, as an automatic seen (never manual)
+        hub.settings = ReadSettings(manual = false, canWrite = true)
+        receipt(SessionKey("machine", "s1"))
+        assertEquals(listOf("seen:s1"), hub.sent)
+        assertEquals("", repository.preferences.value.seen["machine/s1"])
+    }
+
     @Test fun aLookTheHubDidNotRecordIsNotKeptAsRead() = runTest {
         val hub = ReadHub(ReadSettings(manual = false, canWrite = true))
         val repository = HubPreferencesRepository(hub, backgroundScope)

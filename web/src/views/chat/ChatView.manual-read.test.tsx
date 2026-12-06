@@ -114,4 +114,22 @@ describe("Mark as read in the chat's header", () => {
     act(() => root.render(<ChatView mid="hub" sid="c1" inPage />));
     expect(button()).not.toBeNull();
   });
+
+  it("keeps the agent menu's Mark as seen working as the user's own mark, and offers it once (ma-review on #7517)", async () => {
+    const { t } = await import("../../i18n");
+    setManualReadLocal(true);
+    act(() => root.render(<ChatView mid="hub" sid="c1" inPage />));
+    const more = [...host.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.getAttribute("aria-label") === t("chat-chatview.more_actions"));
+    expect(more).toBeTruthy();
+    act(() => more!.click());
+    for (let i = 0; i < 300 && !document.querySelector('[role="menuitem"]'); i++) {
+      await act(async () => { await new Promise((r) => setTimeout(r, 5)); });
+    }
+    const items = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')];
+    const seen = items.filter((el) => el.textContent?.includes(t("agentmenus.mark_seen")));
+    expect(seen).toHaveLength(1);
+    expect(items.filter((el) => el.textContent?.includes(t("mark-read.action")))).toHaveLength(0);
+    act(() => seen[0].click());
+    expect(captured.read).toEqual(["hub/c1"]);
+  });
 });
