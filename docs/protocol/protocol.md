@@ -680,7 +680,7 @@ Once the server declares `client_ops`, clients may send `X-Persona-Op-Id: <UUID>
 
 | Operation kind | Path |
 | --- | --- |
-| `message` | `POST /api/v1/sessions/{mid}/{sid}/messages` or the full-device Agent-only `/agent-messages` route (`agent_terminal_send`) |
+| `message` | `POST /api/v1/sessions/{mid}/{sid}/messages`, the full-device Agent-only `/agent-messages` route (`agent_terminal_send`), or the paired-device `/annotation-messages` route |
 | `start` | `POST /api/v1/sessions` |
 | `assistant_start` | `POST /api/v1/assistant/conversations` (hub feature `assistant_start_ops`) |
 | `resolve` | `POST /api/v1/interactions/{id}/resolve` |
@@ -698,6 +698,8 @@ Once the server declares `client_ops`, clients may send `X-Persona-Op-Id: <UUID>
 Every session write either keeps a receipt or repeats harmlessly; `server/internal/hub/session_write_receipts_test.go` lists which and why, and a new session write route must be added to one of its lists.
 
 The UUID is case-insensitive. The hub builds a digest from the operation kind, path, normalized query parameters and JSON parameters, then claims the ID atomically. A repeated request reuses the receipt only for the same device, target and parameters; a conflict returns `409 {"code":"op_id_reused"}`. Message requests set `client_msg_id` to the operation UUID, overriding any value of that name in the body. Without the header or a route-specific body receipt ID, the old behavior stays, including old iOS's non-UUID `client_msg_id` and `sent_messages` dedup.
+
+For `/annotation-messages`, a paired full device and the UUID header are required. The body accepts `text`, optional `images`, and `client_msg_id` (set from the header). The hub admits only the exact machine and session in its current visible, writable view before entering the ordinary send path. This is a snapshot check, not a lock against changes on another process. A confirmed send returns `200 {"delivered":"yes","machine_id":"…","session_id":"…"}`; a queued or uncertain result is not confirmation. An older hub's 404 does not authorize retrying through `/messages` or selecting another destination.
 
 `GET /api/v1/ops/{id}` returns the record `{id,device_id,kind,target,digest,state,result,created_at,updated_at}`. `target` contains `path` / `query`. Once recorded, `result` is `{status,body,content_type?}`, where `body` is the base64 of the original HTTP response bytes. It returns 404 when the record doesn't exist or doesn't belong to the current device credential. The master token has no device ID, so its queries are not filtered by device ownership.
 
@@ -1789,12 +1791,13 @@ With `assistant.approval_mirror_main` in effect (default `true`), a non-private 
 Every card the core draws carries `card` (`PendingCard`, `schema/wire/card-actions.schema.json`; shared cases
 `spec/fixtures/card-actions`): `card_class`, what it asks of the owner (`answer` a question, a terminal's question, a
 form or a command's input; `approve` a plan, a tool or a terminal's command), and `actions`, its secondary actions in
-order, each `{key, disabled?}` (`skip` a question its runtime can take back, `hand_back` unless `no_hand_back`,
-`write_other` on a question). An independent review, a tool loop's check, a secret's run or hand-off, a command's input
-and a card its supervisor holds have their own answers only, so no actions; a kind the core draws no card for (a
-module's) has no `card`. The card's JSON works it out from its fields each time it is written, whoever sends it; it is
-never read back. It follows what the web client offers today; no client reads it yet, and one that does not know a
-value keeps its own rule. A to-do's decision (`ask.card`), a reply draft and a write-back carry the same shape ("Tasks
+order, each `{key, disabled?}` (`skip` a question its runtime can take back, a tool loop's check among them;
+`hand_back` unless `no_hand_back`, never on the assistant's own question `ask_user` or a tool loop's check, and on a
+command's input too; `write_other` on a question but a tool loop's check). An independent review, a secret's run or
+hand-off and a card its supervisor holds have their own answers only, so no actions; a kind the core draws no card for
+(a module's) has no `card`. The card's JSON works it out from its fields each time it is written, whoever sends it; it
+is never read back. Where the web and iPhone clients offered different actions, it says the behaviour decided for both
+(#24221; `spec/fixtures/card-actions`, `decided`); a client that does not know a value keeps its own rule. A to-do's decision (`ask.card`), a reply draft and a write-back carry the same shape ("Tasks
 and the chat feed").
 
 ### Approval clarification
