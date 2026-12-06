@@ -92,6 +92,8 @@ type MemoryStore struct {
 	persist     func([]byte) error
 	state       persistedSnapshot
 	lastFlushed []byte
+	// batching: inside Atomically, changes are kept in memory and saved once at its end.
+	batching bool
 }
 
 // NewMemoryStore constructs an empty in-memory Store.
@@ -151,6 +153,36 @@ func NewKVStore(load func() ([]byte, error), save func([]byte) error) (*MemorySt
 		}
 	}
 	return s, nil
+}
+
+// Atomically runs fn with the store's saves held back, then saves everything it changed as one snapshot. When fn
+// fails, or that save fails, the store goes back to its last saved snapshot, so none of fn's changes is kept.
+// The caller keeps other writers out while fn runs (the Engine holds its lock); Atomically does not nest.
+func (s *MemoryStore) Atomically(fn func() error) error {
+	s.mu.Lock()
+	if s.batching {
+		s.mu.Unlock()
+		return fmt.Errorf("%w: nested atomic change", ErrInvalidInput)
+	}
+	if s.persist == nil && s.filePath == "" {
+		// A store kept only in memory has no save to hold back: keep a copy to go back to instead.
+		if raw, err := json.Marshal(s.state); err == nil {
+			s.lastFlushed = raw
+		}
+	}
+	s.batching = true
+	s.mu.Unlock()
+	err := fn()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.batching = false
+	if err == nil {
+		err = s.flushLocked()
+	}
+	if err != nil {
+		s.restoreLocked()
+	}
+	return err
 }
 
 // SeqHighWater returns the highest numeric ID sequence watermark observed in this store.
@@ -356,6 +388,9 @@ func (s *MemoryStore) restoreLocked() {
 }
 
 func (s *MemoryStore) flushLocked() error {
+	if s.batching {
+		return nil
+	}
 	if s.persist != nil {
 		raw, err := json.Marshal(s.state)
 		if err != nil {

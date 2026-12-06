@@ -353,6 +353,9 @@ func (in collabMemberIn) check() error {
 	if strings.TrimSpace(string(in.ParticipantID)) == "" || strings.TrimSpace(in.DisplayName) == "" {
 		return errCollabValue
 	}
+	if collabwire.CheckMemberFields(in.request("")) != nil {
+		return errCollabValue
+	}
 	if in.ParticipantID == collabOwnerID || in.Kind == collabwire.ParticipantKindHuman || in.Role == collabwire.GroupMemberRoleOwner {
 		return errCollabValue // the owner is added by the hub, never by a request
 	}
@@ -402,7 +405,7 @@ func (h *Manager) createCollabGroup(w http.ResponseWriter, r *http.Request, eng 
 	if !decodeCollabBody(w, r, &in) {
 		return
 	}
-	if strings.TrimSpace(in.Name) == "" || len(in.Members) > 32 {
+	if collabwire.CheckGroupFields(in.Name, in.Topic) != nil || collabwire.CheckRunPolicy(in.Policy) != nil || len(in.Members) > 32 {
 		writeErr(w, http.StatusBadRequest, errCollabValue)
 		return
 	}
@@ -415,23 +418,19 @@ func (h *Manager) createCollabGroup(w http.ResponseWriter, r *http.Request, eng 
 		seen[m.ParticipantID] = true
 	}
 	ctx := r.Context()
-	g, err := eng.CreateGroup(ctx, collabwire.CreateGroupRequest{Name: in.Name, Topic: in.Topic,
-		Visibility: collabwire.GroupVisibilityPrivate, DefaultPolicy: in.Policy})
+	// The group, its owner and its members are saved as one change: a failed save leaves no half-made group.
+	members := make([]collabwire.AddMemberRequest, 0, len(in.Members)+1)
+	members = append(members, collabwire.AddMemberRequest{ParticipantID: collabOwnerID, DisplayName: h.collabOwnerName(),
+		Kind: collabwire.ParticipantKindHuman, Role: collabwire.GroupMemberRoleOwner,
+		Binding: collabwire.ParticipantBinding{EndpointKind: collabwire.BindingEndpointKindHumanDevice}})
+	for _, m := range in.Members {
+		members = append(members, m.request(""))
+	}
+	g, _, err := eng.CreateGroupWithMembers(ctx, collabwire.CreateGroupRequest{Name: in.Name, Topic: in.Topic,
+		Visibility: collabwire.GroupVisibilityPrivate, DefaultPolicy: in.Policy}, members)
 	if err != nil {
 		h.writeCollabErr(w, err)
 		return
-	}
-	if _, err := eng.AddMember(ctx, collabwire.AddMemberRequest{GroupID: g.ID, ParticipantID: collabOwnerID,
-		DisplayName: h.collabOwnerName(), Kind: collabwire.ParticipantKindHuman, Role: collabwire.GroupMemberRoleOwner,
-		Binding: collabwire.ParticipantBinding{EndpointKind: collabwire.BindingEndpointKindHumanDevice}}); err != nil {
-		h.writeCollabErr(w, err)
-		return
-	}
-	for _, m := range in.Members {
-		if _, err := eng.AddMember(ctx, m.request(g.ID)); err != nil {
-			h.writeCollabErr(w, err)
-			return
-		}
 	}
 	detail, err := collabDetail(ctx, eng, g.ID)
 	if err != nil {

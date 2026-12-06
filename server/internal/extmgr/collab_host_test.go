@@ -1,9 +1,13 @@
 package extmgr
 
 import (
+	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -158,5 +162,110 @@ func TestCollabSettingRejectsBadBodiesAndPartialAccess(t *testing.T) {
 		if code, _ := call(t, mux, http.MethodPost, "/api/v1/collab/groups", tok, `{"name":"g","members":[`+m+`]}`); code != http.StatusBadRequest {
 			t.Fatalf("create with %s: %d, want 400", m, code)
 		}
+	}
+}
+
+// collabFlakyStore fails PutSetting of key once armed, like a database that went away mid-request.
+type collabFlakyStore struct {
+	*memStore
+	mu   sync.Mutex
+	key  string
+	fail bool
+}
+
+func (s *collabFlakyStore) PutSetting(ctx context.Context, key string, v any) error {
+	s.mu.Lock()
+	fail := s.fail && key == s.key
+	s.mu.Unlock()
+	if fail {
+		return errors.New("database is away")
+	}
+	return s.memStore.PutSetting(ctx, key, v)
+}
+
+// Values outside schema/wire/collab.schema.json's bounds get a 400 and are never stored.
+func TestCollabRoutesRefuseValuesOutsideTheWireContract(t *testing.T) {
+	h := newTestManager(t)
+	h.store = newMemStore()
+	mux := h.routes()
+	tok := deviceToken("phone-collab-bounds", roleFull)
+	if code, _ := call(t, mux, http.MethodPut, "/api/v1/settings/collab", tok, `{"enabled":true}`); code != http.StatusOK {
+		t.Fatal("turning on")
+	}
+	long := func(n int) string { return strings.Repeat("名", n) }
+	member := func(edit string) string {
+		return `{"participant_id":"codex","display_name":"Codex","kind":"coding_agent","role":"member","binding":{"endpoint_kind":"coding_a2a","agent_ref":{"machine":"m","session":"s"}}` + edit + `}`
+	}
+	for name, body := range map[string]string{
+		"300-rune name":        `{"name":"` + long(300) + `","members":[` + member("") + `]}`,
+		"2001-rune topic":      `{"name":"g","topic":"` + long(2001) + `","members":[` + member("") + `]}`,
+		"max_rounds 33":        `{"name":"g","default_policy":{"mode":"linear","max_rounds":33},"members":[` + member("") + `]}`,
+		"negative handoffs":    `{"name":"g","default_policy":{"max_auto_handoffs":-1},"members":[` + member("") + `]}`,
+		"unknown mode":         `{"name":"g","default_policy":{"mode":"chaos"},"members":[` + member("") + `]}`,
+		"long participant id":  `{"name":"g","members":[{"participant_id":"` + long(129) + `","display_name":"X","kind":"persona_agent","role":"member","binding":{"endpoint_kind":"persona_conversation"}}]}`,
+		"long display name":    `{"name":"g","members":[{"participant_id":"x","display_name":"` + long(201) + `","kind":"persona_agent","role":"member","binding":{"endpoint_kind":"persona_conversation"}}]}`,
+		"long avatar":          `{"name":"g","members":[` + member(`,"avatar":"`+long(2001)+`"`) + `]}`,
+		"unknown capability":   `{"name":"g","members":[{"participant_id":"x","display_name":"X","kind":"persona_agent","role":"member","binding":{"endpoint_kind":"persona_conversation","capabilities":["telepathy"]}}]}`,
+		"agent_ref no session": `{"name":"g","members":[{"participant_id":"x","display_name":"X","kind":"coding_agent","role":"member","binding":{"endpoint_kind":"coding_a2a","agent_ref":{"machine":"m","session":""}}}]}`,
+	} {
+		if code, out := call(t, mux, http.MethodPost, "/api/v1/collab/groups", tok, body); code != http.StatusBadRequest {
+			t.Errorf("%s: %d %v, want 400", name, code, out)
+		}
+	}
+	if _, out := call(t, mux, http.MethodGet, "/api/v1/collab/groups", tok, ""); len(out["groups"].([]any)) != 0 {
+		t.Fatalf("refused requests stored groups: %v", out["groups"])
+	}
+	// The members route has the same checks.
+	_, created := call(t, mux, http.MethodPost, "/api/v1/collab/groups", tok, `{"name":"ok","members":[`+member("")+`]}`)
+	groupID := created["group"].(map[string]any)["id"].(string)
+	if code, _ := call(t, mux, http.MethodPost, "/api/v1/collab/groups/"+groupID+"/members", tok,
+		`{"participant_id":"y","display_name":"`+long(201)+`","kind":"persona_agent","role":"member","binding":{"endpoint_kind":"persona_conversation"}}`); code != http.StatusBadRequest {
+		t.Fatalf("long display name on add member: %d, want 400", code)
+	}
+}
+
+// When the save fails part-way through creating a group, nothing of it is kept: not in the manager, not in the
+// database, not after a restart; the request gets a 503 and the owner can simply try again.
+func TestCollabCreateGroupFailedSaveLeavesNothing(t *testing.T) {
+	h := newTestManager(t)
+	store := &collabFlakyStore{memStore: newMemStore(), key: collabStateKey}
+	h.store = store
+	mux := h.routes()
+	tok := deviceToken("phone-collab-atomic", roleFull)
+	if code, _ := call(t, mux, http.MethodPut, "/api/v1/settings/collab", tok, `{"enabled":true}`); code != http.StatusOK {
+		t.Fatal("turning on")
+	}
+	body := `{"name":"Release room","members":[{"participant_id":"codex","display_name":"Codex","kind":"coding_agent","role":"member","binding":{"endpoint_kind":"coding_a2a","agent_ref":{"machine":"m","session":"s"}}}]}`
+	if code, _ := call(t, mux, http.MethodGet, "/api/v1/collab/groups", tok, ""); code != http.StatusOK {
+		t.Fatal("starting the engine")
+	}
+	store.mu.Lock()
+	store.fail = true
+	store.mu.Unlock()
+	if code, out := call(t, mux, http.MethodPost, "/api/v1/collab/groups", tok, body); code != http.StatusServiceUnavailable {
+		t.Fatalf("create with a failing save: %d %v, want 503", code, out)
+	}
+	if _, out := call(t, mux, http.MethodGet, "/api/v1/collab/groups", tok, ""); len(out["groups"].([]any)) != 0 {
+		t.Fatalf("a failed create left a group: %v", out["groups"])
+	}
+	if _, out := call(t, mux, http.MethodGet, "/api/v1/messaging/collab/conversations", tok, ""); len(out["conversations"].([]any)) != 0 {
+		t.Fatalf("a failed create left a conversation: %v", out["conversations"])
+	}
+	store.mu.Lock()
+	store.fail = false
+	store.mu.Unlock()
+	code, created := call(t, mux, http.MethodPost, "/api/v1/collab/groups", tok, body)
+	if code != http.StatusCreated {
+		t.Fatalf("retry: %d %v", code, created)
+	}
+	if members, _ := created["members"].([]any); len(members) != 2 {
+		t.Fatalf("retry members = %v, want the owner and codex", created["members"])
+	}
+	// A new manager over the same database sees exactly the one whole group.
+	h2 := newTestManager(t)
+	h2.store = store
+	_, out := call(t, h2.routes(), http.MethodGet, "/api/v1/collab/groups", tok, "")
+	if groups := out["groups"].([]any); len(groups) != 1 {
+		t.Fatalf("after a restart: %v", groups)
 	}
 }
