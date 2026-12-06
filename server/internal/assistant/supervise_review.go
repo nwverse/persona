@@ -288,10 +288,28 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 			return "", errors.New("owner_cancel_decision_id requires cancelled and a note explaining the owner's choice")
 		}
 	}
+	var doneWhen []string
+	if t.Supervision != nil {
+		doneWhen = t.Supervision.DoneWhen
+	}
+	selectorsResolved, err := resolveReviewChecks(doneWhen, a.Checks)
+	if err != nil {
+		return "", err
+	}
+	criteriaCurrent := func(cur Todo) bool {
+		return !selectorsResolved || cur.Supervision != nil && slices.Equal(doneWhen, cur.Supervision.DoneWhen)
+	}
+	criteriaChanged := errors.New("done_when changed during verification; read the current task and review again")
 	if a.Verdict == reviewFindings {
-		return s.reviewInvestigationFindings(ctx, t, a.Findings, a.Checks, self, func(cur Todo) bool {
-			return s.canReviewLedger(ctx, self, cur, cur.Supervision)
+		stale := false
+		result, err := s.reviewInvestigationFindings(ctx, t, a.Findings, a.Checks, self, func(cur Todo) bool {
+			stale = !criteriaCurrent(cur)
+			return !stale && s.canReviewLedger(ctx, self, cur, cur.Supervision)
 		})
+		if stale {
+			return "", criteriaChanged
+		}
+		return result, err
 	}
 	if a.Findings != nil {
 		return "", errors.New("record findings_review with verdict findings before changing task state")
@@ -334,32 +352,37 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 		}
 	}
 
-	if t.Supervision != nil && slices.ContainsFunc(t.Supervision.Criteria, func(c db.TodoCriterion) bool { return c.ReturnPending }) {
-		if a.Verdict == reviewAccepted && !a.UserCheck {
-			return "", fmt.Errorf("owner-returned criteria require owner verification; use user_check")
-		}
-		for i, c := range a.Checks {
+	returned := t.Supervision != nil && slices.ContainsFunc(t.Supervision.Criteria, func(c db.TodoCriterion) bool { return c.ReturnPending })
+	if returned && a.Verdict == reviewAccepted && !a.UserCheck {
+		return "", fmt.Errorf("owner-returned criteria require owner verification; use user_check")
+	}
+	checks := make([]ReviewCheck, 0, len(a.Checks))
+	hasDeployArtifact := false
+	for i, c := range a.Checks {
+		retained := false
+		if returned {
 			for _, prior := range t.Supervision.Criteria {
 				if sameCriterion(prior.Criterion, c.Criterion) && !prior.ReturnPending {
-					a.Checks[i].Met = prior.State == "met" && !slices.ContainsFunc(prior.Artifacts, func(a assistantwire.CriterionArtifact) bool { return a.Stale })
-					a.Checks[i].Evidence = prior.Evidence
-					a.Checks[i].Artifacts = slices.Clone(prior.Artifacts)
+					c.Met = prior.State == "met" && !slices.ContainsFunc(prior.Artifacts, func(a assistantwire.CriterionArtifact) bool { return a.Stale })
+					c.Evidence = prior.Evidence
+					c.Artifacts = prior.Artifacts
+					retained = true
 					break
 				}
 			}
 		}
-	}
-	checks := make([]ReviewCheck, 0, len(a.Checks))
-	for i, c := range a.Checks {
 		var err error
 		c.Artifacts, err = cleanCriterionArtifacts(t, c.Artifacts)
 		if err != nil {
 			return "", err
 		}
-		a.Checks[i].Artifacts = c.Artifacts
+		a.Checks[i] = c
 		c.Criterion, c.Evidence = clip(oneLine(c.Criterion), 200), clip(strings.TrimSpace(c.Evidence), 600)
 		if c.Criterion != "" {
 			checks = append(checks, c)
+			hasDeployArtifact = hasDeployArtifact || !retained && slices.ContainsFunc(c.Artifacts, func(a assistantwire.CriterionArtifact) bool {
+				return a.Kind == assistantwire.CriterionArtifactKindDeploy
+			})
 		}
 	}
 	verdict, note := a.Verdict, clip(a.Note, 2000)
@@ -422,7 +445,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 				return "", err
 			}
 		}
-		if deliveryNote, delivery, err = s.acceptedDeliveryError(ctx, t, strings.TrimSpace(a.Link), a.Outcome); err != nil {
+		if deliveryNote, delivery, err = s.acceptedDeliveryError(ctx, t, strings.TrimSpace(a.Link), a.Outcome, hasDeployArtifact); err != nil {
 			return "", err
 		}
 	}
@@ -585,8 +608,12 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 		var followUpInvalid bool
 		var ownerResultChanged bool
 		var guard func(Todo) bool
-		if a.FollowUpTodoID != "" || verdict == reviewParked || verdict == reviewAccepted || verdict == reviewCancelled {
+		if selectorsResolved || a.FollowUpTodoID != "" || verdict == reviewParked || verdict == reviewAccepted || verdict == reviewCancelled {
 			guard = func(cur Todo) bool {
+				if !criteriaCurrent(cur) {
+					criteriaErr = criteriaChanged
+					return false
+				}
 				if a.FollowUpTodoID != "" {
 					// Read the linked to-do inside the manager's write boundary.
 					followUp, ok := s.todoNow(a.FollowUpTodoID)

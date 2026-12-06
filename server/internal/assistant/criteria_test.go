@@ -298,6 +298,60 @@ func TestAcceptedReviewUsesCurrentCriteriaAfterScopeChange(t *testing.T) {
 	}
 }
 
+func TestAcceptedReviewCriterionSelectors(t *testing.T) {
+	s, _, todo := newSupervisedService(t)
+	criteria := []string{"Check preview screen", "Check preview logs", "Record the deployed build", "Leave a note...", "Leave a note for the owner"}
+	s.superviseTodo(t.Context(), todo.ID, "conv1", criteria, 0)
+	check := func(criterion string, evidence string) ReviewCheck {
+		return ReviewCheck{Criterion: criterion, Met: true, Evidence: evidence}
+	}
+	indexed := check("", "indexed proof")
+	indexed.Index = new(2)
+	for _, tc := range []struct {
+		name, want string
+		checks     []ReviewCheck
+	}{
+		{name: "zero", checks: []ReviewCheck{{Index: new(0)}}, want: "index 0 is out of range"},
+		{name: "out of range", checks: []ReviewCheck{{Index: new(6)}}, want: "index 6 is out of range"},
+		{name: "ambiguous prefix", checks: []ReviewCheck{check("Check preview…", "proof")}, want: "prefix \"Check preview\" is ambiguous"},
+		{name: "unknown prefix", checks: []ReviewCheck{check("Restart…", "proof")}, want: "matches no current done_when"},
+		{name: "empty prefix", checks: []ReviewCheck{check("...", "proof")}, want: "prefix is empty"},
+		{name: "duplicate index", checks: []ReviewCheck{indexed, indexed}, want: "duplicate checks"},
+		{name: "index conflicts with exact text", checks: []ReviewCheck{check(criteria[1], "proof"), indexed}, want: "duplicate checks"},
+		{name: "prefix conflicts with index", checks: []ReviewCheck{indexed, check("Check preview lo...", "proof")}, want: "duplicate checks"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := acceptReview(s, todo.ID, map[string]any{"checks": tc.checks})
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("review error = %v, want %q", err, tc.want)
+			}
+			if got := todoNow(s, todo.ID); got.DoneAt != nil || len(got.Supervision.Reviews) != 0 {
+				t.Fatal("invalid selectors wrote a review or closed the task")
+			}
+		})
+	}
+	checks := []ReviewCheck{
+		indexed, check("Check preview sc…", "unicode prefix proof"), check("Record the deployed...", "ASCII prefix proof"),
+		check(criteria[3], "literal ellipsis proof"), check(criteria[4], "exact proof"),
+	}
+	if _, err := acceptReview(s, todo.ID, map[string]any{"checks": checks}); err != nil {
+		t.Fatal(err)
+	}
+	got := todoNow(s, todo.ID)
+	if got.DoneAt == nil {
+		t.Fatal("task stayed open after all criteria were met")
+	}
+	for i, want := range []string{"unicode prefix proof", "indexed proof", "ASCII prefix proof", "literal ellipsis proof", "exact proof"} {
+		if c := got.Supervision.Criteria[i]; c.Criterion != criteria[i] || c.State != "met" || c.Evidence != want {
+			t.Fatalf("criterion %d = %+v, want met with %q", i+1, c, want)
+		}
+	}
+	review := got.Supervision.Reviews[len(got.Supervision.Reviews)-1]
+	if review.Checks[0].Criterion != criteria[1] || review.Checks[0].Index != nil || review.Checks[1].Criterion != criteria[0] {
+		t.Fatalf("review did not store resolved criterion text: %+v", review.Checks)
+	}
+}
+
 func TestCriteriaReturnedScopeUsesNormalizedMatching(t *testing.T) {
 	for _, text := range []string{"  Check preview  ", "Check\tpreview", "Check   preview", "Check\npreview"} {
 		t.Run(text, func(t *testing.T) {

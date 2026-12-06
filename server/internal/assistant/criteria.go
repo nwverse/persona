@@ -11,6 +11,63 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 )
 
+// resolveReviewChecks replaces selectors with the stored text before checks are applied or persisted.
+// It reports whether a selector depended on the current list of criteria.
+func resolveReviewChecks(doneWhen []string, checks []ReviewCheck) (bool, error) {
+	resolved := map[string]bool{}
+	for i, check := range checks {
+		if check.Index != nil {
+			index := *check.Index
+			if index < 1 || index > len(doneWhen) {
+				return false, fmt.Errorf("check %d index %d is out of range for %d current done_when entries; nothing was written", i+1, index, len(doneWhen))
+			}
+			checks[i].Criterion, checks[i].Index = doneWhen[index-1], nil
+			resolved[oneLine(checks[i].Criterion)] = false
+			continue
+		}
+		criterion := oneLine(check.Criterion)
+		prefix, truncated := strings.CutSuffix(criterion, "…")
+		if !truncated {
+			prefix, truncated = strings.CutSuffix(criterion, "...")
+		}
+		if !truncated || slices.ContainsFunc(doneWhen, func(current string) bool {
+			return sameCriterion(clip(oneLine(check.Criterion), 200), current)
+		}) {
+			continue
+		}
+		prefix = strings.TrimSpace(prefix)
+		if prefix == "" {
+			return false, fmt.Errorf("check %d criterion prefix is empty; nothing was written", i+1)
+		}
+		match := -1
+		for j, current := range doneWhen {
+			if strings.HasPrefix(oneLine(current), prefix) {
+				if match != -1 {
+					return false, fmt.Errorf("check %d criterion prefix %q is ambiguous; use its done_when index; nothing was written", i+1, prefix)
+				}
+				match = j
+			}
+		}
+		if match == -1 {
+			return false, fmt.Errorf("check %d criterion prefix %q matches no current done_when entry; nothing was written", i+1, prefix)
+		}
+		checks[i].Criterion = doneWhen[match]
+		resolved[oneLine(checks[i].Criterion)] = false
+	}
+	if len(resolved) > 0 {
+		for _, check := range checks {
+			criterion := clip(oneLine(check.Criterion), 200)
+			if seen, ok := resolved[criterion]; ok {
+				if seen {
+					return false, fmt.Errorf("current done_when %q has duplicate checks; nothing was written", criterion)
+				}
+				resolved[criterion] = true
+			}
+		}
+	}
+	return len(resolved) > 0, nil
+}
+
 // applyChecks records only the criteria actually checked, without deriving any
 // task verdict from their count. Unmatched checks remain in the review history.
 func (v *Supervision) applyChecks(checks []ReviewCheck, at time.Time, by string) {

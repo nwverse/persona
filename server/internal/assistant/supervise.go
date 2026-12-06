@@ -242,6 +242,7 @@ type OwnerWait struct {
 type ReviewCheck struct {
 	Artifacts []assistantwire.CriterionArtifact `json:"artifacts,omitempty"`
 	Criterion string                            `json:"criterion"`
+	Index     *int                              `json:"index,omitempty"`
 	Met       bool                              `json:"met"`
 	Evidence  string                            `json:"evidence,omitempty"`
 }
