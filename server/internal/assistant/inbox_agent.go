@@ -345,6 +345,11 @@ func (b *inboxBook) releaseInboxAgent(it *InboxItem, state, reason string, now t
 		}
 	}
 	if a := it.Agent; a != nil {
+		for _, n := range a.Pending {
+			if n.Name == prompts.NoteTaskEvent && n.TaskID != "" {
+				clearTaskEventKey(it, n.TaskID)
+			}
+		}
 		a.InterruptedByDisable = byDisable && active
 		a.Pending, a.Wake, a.Back, a.RetryAfter = nil, false, "", nil
 		a.DeferredAt, a.WakeSlot = nil, false
@@ -984,7 +989,7 @@ func messageCardOf(it *InboxItem) *MessageCard {
 		return nil
 	}
 	return &MessageCard{TodoID: it.Agent.TodoID, Source: it.Source, Account: it.AccountName, Chat: it.Title, Sender: it.Sender,
-		Text: clip(strings.TrimSpace(it.Preview), 400), Draft: it.Agent.Draft, MessageVersion: it.Last}
+		Text: clip(strings.TrimSpace(it.Preview), 400), Draft: it.Agent.Draft, MessageVersion: it.Last, Card: proto.ReplyDraftCard()}
 }
 
 // inboxSentAt finds completed replies Persona recorded as sent. The filing reason alone also covers replies made in the source.

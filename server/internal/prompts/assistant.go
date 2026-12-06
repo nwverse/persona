@@ -51,6 +51,10 @@ type AssistantMachine struct {
 
 // AssistantClaudeMD is the assistant directory's CLAUDE.md (assistant/claude_md).
 type AssistantClaudeMD struct {
+	// PromptRuntimeSlim removes stale and repeated instructions. NonClaude selects the runtime-neutral form when slim.
+	PromptRuntimeSlim bool
+	NonClaude         bool
+
 	WorkGuide    bool
 	ModelLed     bool
 	Owner        string // "" is "user"
@@ -1070,13 +1074,6 @@ func RenderSuperviseReviewRework(r SuperviseReviewRework) string {
 // RenderTaskDoneWhen is what follows a supervised task's prompt: what done means, and that the agent shows it.
 func RenderTaskDoneWhen(criteria []string) string {
 	return render("assistant/task_done_when", struct{ Criteria []string }{criteria})
-}
-
-func RenderSlimTaskDoneWhen(criteria []string, language string) string {
-	return render("assistant/task_done_when_slim", struct {
-		Criteria []string
-		Language string
-	}{criteria, language})
 }
 
 // RenderTaskGoal is a task's done_when as one checkable condition, for the Claude Code or Codex /goal typed after the
