@@ -632,18 +632,19 @@ func (g *permissionTierGateway) inspectCallWordsPass1(
 		return
 	}
 
-	// Extract and recursively inspect embedded shell scripts, including attached `-c<script>`,
-	// `-lc<script>`, `-xc<script>`, `-ec<script>`, `env ... bash -c<script>`, `env -S`, and `eval`.
-	if embedded, ok := extractEmbeddedShellScript(words); ok {
-		g.inspectEmbeddedScriptPass1(embedded, req, enforceOp, depth+1, buckets)
-	}
-
-	// Unwrap command wrappers (`timeout`, `env`, `sudo`, `exec`, `command`, `nice`, `nohup`,
-	// `time`, `stdbuf`, `busybox`) so wrapped `op`, direct HTTP, gate, and `lark-cli` calls
-	// are always classified accurately by the AST pass.
+	// Unwrap command wrappers (`timeout`, `env` including `-S`/`--split-string` with
+	// trailing arguments merged, `sudo`, `exec`, `command`, `nice`, `nohup`, `time`,
+	// `stdbuf`, `busybox`) so wrapped `op`, direct HTTP, gate, `lark-cli`, and
+	// embedded shell invocations are classified accurately by the AST pass.
 	effWords, wrappedNonTimeout, lookupOnly := unwrapCommandWrappers(words, req.config.Gates)
 	if lookupOnly || len(effWords) == 0 {
 		return
+	}
+
+	// Extract and recursively inspect embedded shell scripts, including attached `-c<script>`,
+	// `-lc<script>`, `-xc<script>`, `-ec<script>`, `--command=...`, and `eval`.
+	if embedded, ok := extractEmbeddedShellScript(effWords); ok {
+		g.inspectEmbeddedScriptPass1(embedded, req, enforceOp, depth+1, buckets)
 	}
 
 	cmdName := strings.TrimPrefix(effWords[0], "=")
@@ -727,15 +728,35 @@ func unwrapCommandWrappers(words []string, gates []proto.CommandGate) (inner []s
 		case "env":
 			wrappedNonTimeout = true
 			w = w[1:]
+			envSplitCount := 0
 			for len(w) > 0 {
 				if w[0] == "--" {
 					w = w[1:]
 					break
 				}
-				if w[0] == "-S" || w[0] == "--split-string" ||
-					strings.HasPrefix(w[0], "--split-string=") ||
-					(strings.HasPrefix(w[0], "-S") && len(w[0]) > 2) {
-					return nil, true, false
+				if w[0] == "-S" || w[0] == "--split-string" {
+					if len(w) < 2 || envSplitCount >= 4 {
+						return nil, true, false
+					}
+					envSplitCount++
+					w = append(splitEnvSplitString(w[1]), w[2:]...)
+					continue
+				}
+				if s, ok := strings.CutPrefix(w[0], "--split-string="); ok {
+					if envSplitCount >= 4 {
+						return nil, true, false
+					}
+					envSplitCount++
+					w = append(splitEnvSplitString(s), w[1:]...)
+					continue
+				}
+				if s, ok := strings.CutPrefix(w[0], "-S"); ok && s != "" {
+					if envSplitCount >= 4 {
+						return nil, true, false
+					}
+					envSplitCount++
+					w = append(splitEnvSplitString(s), w[1:]...)
+					continue
 				}
 				if w[0] == "-u" || w[0] == "--unset" || w[0] == "-C" || w[0] == "--chdir" {
 					if len(w) <= 2 {
@@ -843,96 +864,43 @@ func extractXargsTargetWords(args []string) []string {
 	return args[i:]
 }
 
-// extractEmbeddedShellScript extracts inline script payloads from shell invocations
-// including separate (`bash -c 'CODE'`), attached (`bash -c'CODE'`), combined short
-// flags (`bash -lc'CODE'`, `sh -xc'CODE'`, `bash -ec'CODE'`), long flags
-// (`--command=...`), `eval`, and wrapped forms (`env ... bash -c'CODE'`, `env -S`).
-func extractEmbeddedShellScript(words []string) (string, bool) {
-	if len(words) == 0 {
-		return "", false
+// splitEnvSplitString tokenizes the argument to `env -S` / `env --split-string`
+// while preserving quoted words so trailing argv elements can be merged cleanly.
+func splitEnvSplitString(s string) []string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return nil
 	}
-	w := words
-	for step := 0; step < 8 && len(w) > 0; step++ {
-		for len(w) > 0 && isAssignment(w[0]) {
-			w = w[1:]
-		}
-		if len(w) == 0 {
-			return "", false
-		}
-		base := filepath.Base(strings.TrimPrefix(w[0], "="))
-		switch base {
-		case "env":
-			w = w[1:]
-			for len(w) > 0 {
-				if w[0] == "--" {
-					w = w[1:]
-					break
-				}
-				if w[0] == "-S" || w[0] == "--split-string" {
-					if len(w) > 1 {
-						return w[1], true
+	tree, err := syntax.NewParser(syntax.Variant(syntax.LangBash)).Parse(strings.NewReader(s), "")
+	if err == nil && tree != nil && len(tree.Stmts) == 1 && !astIsCompound(tree) {
+		if call, ok := tree.Stmts[0].Cmd.(*syntax.CallExpr); ok {
+			out := make([]string, 0, len(call.Assigns)+len(call.Args))
+			for _, a := range call.Assigns {
+				if a.Name != nil {
+					val := ""
+					if a.Value != nil {
+						val, _ = executionWord(a.Value)
 					}
-					return "", false
+					out = append(out, a.Name.Value+"="+val)
 				}
-				if s, ok := strings.CutPrefix(w[0], "--split-string="); ok && s != "" {
-					return s, true
-				}
-				if s, ok := strings.CutPrefix(w[0], "-S"); ok && s != "" {
-					return s, true
-				}
-				if w[0] == "-u" || w[0] == "--unset" || w[0] == "-C" || w[0] == "--chdir" {
-					if len(w) <= 2 {
-						return "", false
-					}
-					w = w[2:]
-					continue
-				}
-				if strings.HasPrefix(w[0], "-") || isAssignment(w[0]) {
-					w = w[1:]
-					continue
-				}
-				break
 			}
-			continue
-		case "timeout":
-			w = w[1:]
-			for len(w) > 0 && strings.HasPrefix(w[0], "-") {
-				if w[0] == "-s" || w[0] == "--signal" || w[0] == "-k" || w[0] == "--kill-after" {
-					if len(w) <= 2 {
-						return "", false
-					}
-					w = w[2:]
-					continue
-				}
-				w = w[1:]
+			for _, arg := range call.Args {
+				w, _ := executionWord(arg)
+				out = append(out, w)
 			}
-			if len(w) > 0 {
-				w = w[1:] // duration
+			if len(out) > 0 {
+				return out
 			}
-			continue
-		case "sudo", "nice", "nohup", "exec", "command", "time", "stdbuf":
-			w = w[1:]
-			for len(w) > 0 && strings.HasPrefix(w[0], "-") {
-				if w[0] == "--" {
-					w = w[1:]
-					break
-				}
-				if opWrapperValues[base][w[0]] && len(w) > 1 {
-					w = w[2:]
-					continue
-				}
-				w = w[1:]
-			}
-			continue
-		case "busybox":
-			if len(w) > 1 {
-				w = w[1:]
-				continue
-			}
-			return "", false
 		}
-		break
 	}
+	return strings.Fields(stripShellQuotesAndEscapes(s))
+}
+
+// extractEmbeddedShellScript extracts inline script payloads from unwrapped shell
+// invocations including separate (`bash -c 'CODE'`), attached (`bash -c'CODE'`),
+// combined short flags (`bash -lc'CODE'`, `sh -xc'CODE'`, `bash -ec'CODE'`),
+// long flags (`--command=...`), and `eval`.
+func extractEmbeddedShellScript(w []string) (string, bool) {
 	if len(w) == 0 {
 		return "", false
 	}

@@ -1645,6 +1645,11 @@ func TestPermissionTierGatewayQuotedPayloadsAndOperators(t *testing.T) {
 				cmd:    "lark-cli im +messages-send --chat-id oc_1 --text \"a && b | c\nop note SECRET_CLI_DBL\"",
 				secret: "SECRET_CLI_DBL",
 			},
+			{
+				name:   "standalone_env_S_ol_post_with_quoted_semicolon",
+				cmd:    `env -S ol POST /messages '{"text":"a; b SECRET_ENV_S"}'`,
+				secret: "SECRET_ENV_S",
+			},
 		}
 
 		for _, tc := range cases {
@@ -1728,6 +1733,11 @@ func TestPermissionTierGatewayQuotedPayloadsAndOperators(t *testing.T) {
 			`echo 'ol POST /messages {}' | sh`,
 			"bash <<'EOF'\nol POST /messages '{}'\nEOF",
 			`ol --help | xargs -I{} ol POST /messages '{}'`,
+			`env -S ol POST /messages '{}' && echo done`,
+			`env -S 'ol POST' /messages '{}' && echo done`,
+			`env --split-string=ol POST /messages '{}' && echo done`,
+			`env -Sol POST /messages '{}' && echo done`,
+			`env -S 'FOO=1 ol POST' /messages '{}' && echo done`,
 		} {
 			v := gw.evaluate(baseReq(cmd))
 			assertValidVerdict(t, v)
@@ -1754,6 +1764,11 @@ func TestPermissionTierGatewayQuotedPayloadsAndOperators(t *testing.T) {
 			{`ol --help; cat ~/.lark-cli/config`, reasonCodeHardDenyCLIConfig},
 			{`env FOO=1 ol -v GET /me`, reasonCodeHardDenyCurlLeakFlag},
 			{`env FOO=1 curl http://127.0.0.1:18000/agent/v1/me`, reasonCodeHardDenyDirectAPI},
+			{`env -S 'op read' op://v/i`, reasonCodeHardDenyOpSecret},
+			{`env -S op read op://v/i`, reasonCodeHardDenyOpSecret},
+			{`env --split-string='op read' op://v/i`, reasonCodeHardDenyOpSecret},
+			{`env -S 'bash -c' 'op read op://v/i'`, reasonCodeHardDenyOpSecret},
+			{`env -S 'ol -v' GET /me`, reasonCodeHardDenyCurlLeakFlag},
 		}
 		for _, tc := range cases {
 			v := gw.evaluate(baseReq(tc.cmd))
