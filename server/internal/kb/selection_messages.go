@@ -345,7 +345,7 @@ func (s *Selection) ReadChat(ret Retention, c ChatFacts) ReadPlan {
 		p.Context = s.MineContext(c.Source)
 	}
 	if p.Mentions {
-		p.MentionContext = s.MentionContext()
+		p.MentionContext = s.MentionContext(c.Source)
 	}
 	p.Read = p.Mine || p.Mentions
 	p.Personal = p.Read

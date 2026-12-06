@@ -263,12 +263,14 @@ func (s *Selection) MineContext(source string) int {
 	return *r.Context
 }
 
-// MentionContext is how many messages on each side of one that mentions the owner count with the mentions rule
-// (0 when the mentions rule is off, or when its context is nil or zero). Unlike MineContext, a nil context means
-// zero here: mentions historically kept only the anchor message itself, so omitting the field stays 100% compatible.
-func (s *Selection) MentionContext() int {
-	r, ok := s.Messages.Rules[RuleMentions]
-	if !ok || !r.On || r.Context == nil {
+// MentionContext is how many messages on each side of one that mentions the owner count with the mentions rule for
+// source (0 when the mentions rule is off for that source, or when its context is nil or zero). It resolves through
+// EffectiveMessageRule exactly like MineContext, so a mentions.context set in the daily Messages.Sources[source]
+// override or in a history view's own rules applies uniformly. Unlike MineContext, a nil context means zero here:
+// mentions historically kept only the anchor message itself, so omitting the field stays 100% compatible.
+func (s *Selection) MentionContext(source string) int {
+	r := s.EffectiveMessageRule(source, RuleMentions)
+	if !r.On || r.Context == nil {
 		return 0
 	}
 	return *r.Context

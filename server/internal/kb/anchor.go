@@ -47,11 +47,13 @@ type AnchorFilterState struct {
 	// Ring: the messages newer than the one read last that are not kept (yet), newest first, at most the largest
 	// span: they are kept if an anchor comes within that span.
 	Ring []SourceMessage `json:"ring,omitempty"`
-	// Older: how many more messages are kept after the last anchor.
+	// Older: how many more messages are kept on the older side of the last owner (mine-class) anchor. It is the
+	// original single counter and stays JSON-compatible with state files written before the second anchor class.
 	Older int `json:"older,omitempty"`
-	// OlderMention says the current Older window belongs to a mention anchor (false: the owner's own anchor; old
-	// state files predate the second class and default to the mine class).
-	OlderMention bool `json:"older_mention,omitempty"`
+	// OlderMention: how many more messages are kept on the older side of the last mention-class anchor. It is an
+	// independent counter so overlapping mine and mention windows never truncate each other; a message in both
+	// remaining ranges is reported to both near callbacks.
+	OlderMention int `json:"older_mention,omitempty"`
 	// Omitted and OmittedAt: the messages of the current gap left out so far, and the time of the oldest of them.
 	Omitted   int       `json:"omitted,omitempty"`
 	OmittedAt time.Time `json:"omitted_at,omitzero"`
@@ -112,18 +114,6 @@ func (f *AnchorFilter) ringCap() int {
 	return cap
 }
 
-// anchorClass says whether m opens a window and which class it is (mine: the owner's own; mention: one that mentions
-// the owner). A message matching both is the owner's class (its own facts decide it directly anyway).
-func (f *AnchorFilter) anchorClass(m SourceMessage) (isAnchor, mine bool, width int) {
-	if f.Anchor != nil && f.Anchor(m) {
-		return true, true, f.span()
-	}
-	if f.MentionAnchor != nil && f.MentionAnchor(m) {
-		return true, false, f.mentionSpanWidth()
-	}
-	return false, false, 0
-}
-
 // near reports a window-kept message to the class's near callback, when one is set.
 func (f *AnchorFilter) near(m SourceMessage, mine bool) {
 	if mine {
@@ -145,42 +135,73 @@ func (f *AnchorFilter) State() AnchorFilterState { return f.st.clean() }
 // closed, oldest first (WriteHistory takes them in any order, but within a minute this order is the one written).
 func (f *AnchorFilter) Push(page []SourceMessage) []SourceMessage {
 	var out []SourceMessage // newest first while it is built
+	mineWidth, mentionWidth := f.span(), f.mentionSpanWidth()
 	for i := len(page) - 1; i >= 0; i-- {
 		m := page[i]
 		f.st.Read++
-		if isAnchor, mine, width := f.anchorClass(m); isAnchor {
-			// A new window unless this one touches the last: nothing was left out since it (still within its older
+		isMineAnchor := f.Anchor != nil && f.Anchor(m)
+		isMentionAnchor := f.MentionAnchor != nil && f.MentionAnchor(m)
+		if isMineAnchor || isMentionAnchor {
+			// A new window unless this one touches the last: nothing was left out since it (still within an older
 			// span, or every message since is in the ring).
 			if f.st.Windows == 0 || f.st.Omitted > 0 {
 				f.st.Windows++
 			}
 			out = f.closeGap(out, true)
-			// The ring holds the messages newer than this anchor, newest first, capped at the largest span. Only the
-			// closest width are this anchor's newer context; any earlier buffered messages are outside its window and
-			// go through drop (omitted, or kept on their own by Keep).
+			// The ring holds the messages newer than this anchor, newest first, capped at the largest configured
+			// span. Only the closest context width of the class(es) hitting this anchor belongs to its window; any
+			// earlier buffered message is outside them and goes through drop (omitted, or kept on its own by Keep).
+			ringWidth := 0
+			if isMineAnchor {
+				ringWidth = max(ringWidth, mineWidth)
+			}
+			if isMentionAnchor {
+				ringWidth = max(ringWidth, mentionWidth)
+			}
 			ring := f.st.Ring
-			if extra := len(ring) - width; extra > 0 {
-				for _, x := range ring[:extra] {
+			if keep := min(len(ring), ringWidth); len(ring)-keep > 0 {
+				for _, x := range ring[:len(ring)-keep] {
 					out = f.drop(out, x)
 				}
-				ring = ring[extra:]
+				ring = ring[len(ring)-keep:]
 			}
-			for _, x := range ring {
-				f.near(x, mine)
+			// ring is the closest kept entries, newest-first; distance d from the anchor is 1 for the tail.
+			for idx, x := range ring {
+				dist := len(ring) - idx
+				if isMineAnchor && dist <= mineWidth {
+					f.near(x, true)
+				}
+				if isMentionAnchor && dist <= mentionWidth {
+					f.near(x, false)
+				}
 				out = append(out, x)
 			}
-			f.near(m, mine)
+			if isMineAnchor {
+				f.near(m, true)
+				// Extend the mine older-side count without touching the mention counter: overlapping windows of the
+				// two classes must never truncate each other.
+				f.st.Older = max(f.st.Older, mineWidth)
+			}
+			if isMentionAnchor {
+				f.near(m, false)
+				f.st.OlderMention = max(f.st.OlderMention, mentionWidth)
+			}
 			out = append(out, m)
 			f.st.Ring = nil
-			f.st.Older = width
-			f.st.OlderMention = !mine
 			continue
 		}
-		if f.st.Older > 0 {
-			// OlderMention says this window's anchor is the mention class; the near callback's bool is "mine class".
-			f.near(m, !f.st.OlderMention)
+		if f.st.Older > 0 || f.st.OlderMention > 0 {
+			// Each class consumes its own remaining older-side count; a message in both ranges is reported to both
+			// near callbacks and emitted once.
+			if f.st.Older > 0 {
+				f.near(m, true)
+				f.st.Older--
+			}
+			if f.st.OlderMention > 0 {
+				f.near(m, false)
+				f.st.OlderMention--
+			}
 			out = append(out, m)
-			f.st.Older--
 			continue
 		}
 		f.st.Ring = append(f.st.Ring, m)
@@ -215,6 +236,7 @@ func (f *AnchorFilter) Flush() []SourceMessage {
 	}
 	f.st.Ring = nil
 	f.st.Older = 0
+	f.st.OlderMention = 0
 	out = f.closeGap(out, f.st.Windows > 0 || f.st.Kept > 0)
 	slices.Reverse(out)
 	return out

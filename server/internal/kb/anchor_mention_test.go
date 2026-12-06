@@ -142,15 +142,81 @@ func TestAnchorFilterTwoClassesOwnSpans(t *testing.T) {
 	}
 }
 
-// A message matching both anchor predicates opens the owner (mine) class: its own sender fact decides it, and the
-// mine span applies.
-func TestAnchorFilterClassPrecedenceMine(t *testing.T) {
+// A message matching both anchor predicates opens both classes: it is emitted once and reported to both near
+// callbacks (the two counters are independent).
+func TestAnchorFilterDualAnchorTriggersBothClasses(t *testing.T) {
 	f := NewAnchorFilter(mine, 5, nil)
 	f.MentionAnchor = func(m SourceMessage) bool { return m.Mentioned }
-	m := SourceMessage{Mine: true, Mentioned: true}
-	isAnchor, mineClass, width := f.anchorClass(m)
-	if !isAnchor || !mineClass || width != 5 {
-		t.Fatalf("dual anchor classified as anchor=%v mine=%v width=%d, want mine class width 5", isAnchor, mineClass, width)
+	f.MentionSpan = 2
+	var mineN, mentionN int
+	f.NearMine = func(SourceMessage) { mineN++ }
+	f.NearMention = func(SourceMessage) { mentionN++ }
+	m := SourceMessage{ID: "7", Position: "7", Mine: true, Mentioned: true}
+	out := f.Push([]SourceMessage{m})
+	if len(out) != 1 || out[0].Position != "7" {
+		t.Fatalf("dual anchor emitted %d messages: %+v", len(out), out)
+	}
+	if mineN != 1 || mentionN != 1 {
+		t.Fatalf("dual anchor near callbacks mine=%d mention=%d, want 1/1", mineN, mentionN)
+	}
+}
+
+// Overlapping windows of the two classes must not truncate each other's older-side context. With mineSpan=10 and
+// mentionSpan=2, a mention anchor two positions older than a mine anchor leaves all ten mine older-side messages
+// kept, and the mention's two older-side messages (inside the mine remaining range) are tagged NearMine and
+// NearMention. The old single-counter design reset the mine count when the mention anchor hit and dropped the
+// six oldest mine-context messages.
+func TestAnchorFilterOverlappingWindowsDoNotTruncate(t *testing.T) {
+	const minePos, mentionPos = 100, 98
+	msgs := conversation(120, minePos) // msgs[100].Mine = true
+	msgs[mentionPos].Mentioned = true  // msgs[98] is a mention-only anchor, 2 positions older
+
+	var nearMine, nearMention = map[int]bool{}, map[int]bool{}
+	f := NewAnchorFilter(mine, 10, nil)
+	f.MentionAnchor = func(m SourceMessage) bool { return m.Mentioned }
+	f.MentionSpan = 2
+	f.NearMine = func(m SourceMessage) { nearMine[mustPos(m)] = true }
+	f.NearMention = func(m SourceMessage) { nearMention[mustPos(m)] = true }
+
+	var kept []int
+	for _, m := range f.Push(msgs) { // one page: the filter scans the oldest-first slice newest to oldest
+		if m.Type != TypeOmitted {
+			kept = append(kept, mustPos(m))
+		}
+	}
+	for _, m := range f.Flush() {
+		if m.Type != TypeOmitted {
+			kept = append(kept, mustPos(m))
+		}
+	}
+	slices.Sort(kept)
+	keptSet := map[int]bool{}
+	for _, p := range kept {
+		keptSet[p] = true
+	}
+	// All ten mine older-side context positions (minePos-10 .. minePos-1) plus the mine anchor are kept.
+	for p := minePos - 10; p <= minePos; p++ {
+		if !keptSet[p] {
+			t.Fatalf("mine window position %d was truncated/lost; kept=%v", p, kept)
+		}
+	}
+	// The mention anchor and its two older-side messages are kept.
+	for p := mentionPos - 2; p <= mentionPos; p++ {
+		if !keptSet[p] {
+			t.Fatalf("mention window position %d missing; kept=%v", p, kept)
+		}
+	}
+	// The overlap (the mention's older context at 97 and 96, inside the mine range) is reported to both classes.
+	for _, p := range []int{mentionPos - 1, mentionPos - 2} {
+		if !nearMine[p] || !nearMention[p] {
+			t.Fatalf("overlap position %d nearMine=%v nearMention=%v (want both)", p, nearMine[p], nearMention[p])
+		}
+	}
+	// The mine-only tail of its older window is still reported NearMine after the mention window drained.
+	for _, p := range []int{minePos - 10, minePos - 9} {
+		if !nearMine[p] {
+			t.Fatalf("mine tail position %d not reported NearMine: %v", p, nearMine)
+		}
 	}
 }
 
@@ -189,8 +255,8 @@ func TestAnchorFilterStateDefaultsToMineClass(t *testing.T) {
 	if err := json.Unmarshal(raw, &restored); err != nil {
 		t.Fatal(err)
 	}
-	if restored.OlderMention {
-		t.Fatal("missing older_mention must restore as false (mine class)")
+	if restored.OlderMention != 0 {
+		t.Fatal("missing older_mention must restore as zero (no mention window)")
 	}
 	f := NewAnchorFilter(mine, 5, &restored)
 	var got []int

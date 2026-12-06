@@ -163,27 +163,27 @@ func TestMentionContextBoundsAccepted(t *testing.T) {
 // mine context keeps the historical default of 50.
 func TestMentionContextSemantics(t *testing.T) {
 	s := Defaults()
-	if got := s.MentionContext(); got != 0 {
+	if got := s.MentionContext(""); got != 0 {
 		t.Fatalf("default mentions context = %d, want 0", got)
 	}
-	if got := s.MineContext(); got != defaultMineContext {
+	if got := s.MineContext(""); got != defaultMineContext {
 		t.Fatalf("default mine context = %d, want %d", got, defaultMineContext)
 	}
 	r := s.Messages.Rules[RuleMentions]
 	r.Context = intp(7)
 	s.Messages.Rules[RuleMentions] = r
-	if got := s.MentionContext(); got != 7 {
+	if got := s.MentionContext(""); got != 7 {
 		t.Fatalf("explicit mentions context = %d, want 7", got)
 	}
 	r.Context = intp(0)
 	s.Messages.Rules[RuleMentions] = r
-	if got := s.MentionContext(); got != 0 {
+	if got := s.MentionContext(""); got != 0 {
 		t.Fatalf("zero mentions context = %d, want 0", got)
 	}
 	r.On = false
 	s.Messages.Rules[RuleMentions] = r
 	r.Context = intp(7)
-	if got := s.MentionContext(); got != 0 {
+	if got := s.MentionContext(""); got != 0 {
 		t.Fatalf("mentions off context = %d, want 0", got)
 	}
 }
@@ -236,7 +236,7 @@ func TestHistoryViewInheritanceAndIsolation(t *testing.T) {
 		t.Fatalf("history spans = mine %d mention %d, want 3/9", pp.Context, pp.MentionContext)
 	}
 	view := personal.HistoryView("chat")
-	if got := view.MentionContext(); got != 9 {
+	if got := view.MentionContext(""); got != 9 {
 		t.Fatalf("view MentionContext = %d, want 9", got)
 	}
 }
