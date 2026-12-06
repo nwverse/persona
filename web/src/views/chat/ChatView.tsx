@@ -41,6 +41,7 @@ import { lazyPage } from "../../lib/lazy-page";
 import { acceptOutgoing, discardOutbox, forgetOutgoing, inSendOrder, keepFailed, keepOutgoing, noteWritten, outboxKey, placeFailed, registerOutboxRecheck, relayNotice, restoreOutbox, retryOutbox, SENT_GRACE_MS, settleOutbox, type DeliveryReply } from "../../lib/outbox";
 import { apiOp } from "../../lib/ops";
 import { beginMessageSend, markMessageQueued, observeMessageItems, resumeMessageHandoff, settleMessageEcho, useMessageFeedback } from "../../lib/message-send";
+import { claimRestore, noteOwnSend, withdrawnOwnSend } from "../../lib/own-sends";
 import { conversationKey, pickedLauncher, pickedModel, usePickedLauncher } from "../../lib/assistant-chat";
 import { splitSkillDraft } from "../../lib/skill-mentions";
 import { openAsk, unlinkAgentFromTodo, waitsForOwner } from "../../lib/todos";
@@ -752,7 +753,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const lastSeg = segs[segs.length - 1];
   const endedThrough = live.streamEndedThrough;
   const inputAfterPreview = endedThrough !== undefined && endedThrough > 0 &&
-    live.items.some((item) => item.seq > endedThrough && !item.queued && isUserInput(item));
+    live.items.some((item) => item.seq > endedThrough && !item.queued && !item.withdrawn && isUserInput(item));
   const streamEnded = live.streamEnded && !inputAfterPreview;
   const replyPreview = inputAfterPreview ? "" : live.streaming;
   const [awaitNow, setAwaitNow] = useState(() => Date.now());
@@ -1114,6 +1115,26 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     }, Math.max(0, Math.min(...deadlines) - Date.now()));
     return () => clearTimeout(timer);
   }, [mid, sid, pending, outbox, state]);
+
+  // A message of this tab's that Claude Code took back before answering it (#24231): the chat no longer draws it
+  // (lib/turns.ts), its send settled above by its client_msg_id, and its words, pictures and attachments go back into
+  // this composer, once, while it is still the newest message here. Only the tab that sent it does this
+  // (lib/own-sends.ts); not before the hub's first page, as a cached one may not have the messages after it.
+  useEffect(() => {
+    if (!live.firstRead || !session || !canCompose) return;
+    const chat = `${mid}/${sid}`;
+    const newest = (items: Item[]) => {
+      const back = withdrawnOwnSend(chat, items);
+      // a message sent from here after it, not in the transcript yet, is the newest one now
+      const later = back && [...pendingRef.current, ...(getState().outbox[outboxKey(mid, sid)] ?? [])].some((p) => p.id !== back.send.id && p.at > back.send.at);
+      return later ? undefined : back;
+    };
+    if (!newest(live.items)) return;
+    void import("./queue-restore").then((m) => {
+      const back = newest(itemsNow.current);
+      if (back && claimRestore(chat, back.send.id)) return m.restoreWithdrawn(draftKey, session, back);
+    }).catch(() => {}); // a module that did not load claimed nothing: the next look tries again
+  }, [live.items, live.firstRead, session, canCompose, mid, sid, draftKey]);
 
   // seen: on open, when the page comes back to the front, and whenever a turn ends while it is on screen (lib/store.ts
   // viewSession). Background activity is a read-only audit view, not another look at the main timeline.
@@ -1918,6 +1939,8 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
         const recent = deliveredPayloads.current;
         if (recent.size >= 20) recent.delete(recent.keys().next().value!);
         recent.set(id, { text: out.text, images: out.images.map((img) => ({ mime: img.mime, data: img.data })) });
+        // this tab sent it: if Claude Code takes it back before answering (#24231), it comes back to this composer
+        noteOwnSend(`${mid}/${sid}`, id, out);
       }
       const flight = beginMessageSend(mid, sid, id, out.text);
       const queueing = !backgroundEndedRef.current && queuesWhileWorking(row) && !out.sendNow && !out.edit && !meta?.afterRewind &&
@@ -3888,7 +3911,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
             )}
             <LiveClockContext.Provider value={countClock}>
             <LatestMessageTime.Provider value={latestTime}>
-            {!tr.loading && !tr.error && !starting && !embedded && !viewingHistory && !reCtl?.tailRow && displayItems.length === 0 && !tr.streaming && shownPending.length === 0 && outbox.length === 0 && (!assistant || feed.length === 0) && (
+            {!tr.loading && !tr.error && !starting && !embedded && !viewingHistory && !reCtl?.tailRow && !displayItems.some((it) => !it.withdrawn) && !tr.streaming && shownPending.length === 0 && outbox.length === 0 && (!assistant || feed.length === 0) && (
               <LazyChatEmptyState
                 assistant={assistant}
                 personaName={persona.name}
