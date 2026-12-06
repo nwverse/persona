@@ -11,7 +11,7 @@ import { joinInline, writeInlineDraft } from "../../lib/inline-mentions";
 import { readInlineBody } from "../../lib/inline-message";
 import type { Withdrawn } from "../../lib/own-sends";
 import type { Item, Session } from "../../lib/types";
-import { toast } from "../../ui/atoms";
+import { dropToastsSaying, toast } from "../../ui/atoms";
 import { t } from "../../i18n";
 
 /** A photo of a queued message, read back from the session's machine for the composer's tray; null when it can't be. */
@@ -75,6 +75,8 @@ export async function restoreWithdrawn(draftKey: string, session: Session, { sen
     if (photos.length) parts = { ...parts, photos };
     else images = await pictureItems(session, items);
   }
+  // It says "interrupted" too: it takes the place of the Interrupt button's toast rather than showing under it.
+  dropToastsSaying(t("chat-chatview.interrupted"));
   toast(t("chat-queuestrip.withdrawn_restored"));
   await restoreQueued(draftKey, session, parts, images);
 }
