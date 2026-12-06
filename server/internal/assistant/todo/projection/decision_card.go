@@ -8,7 +8,8 @@ import (
 
 // DecisionCard is the class and the secondary actions of the card of f's open ask (TodoDecisionAsk; #24104,
 // spec/fixtures/card-actions), as the web client offers them today. Every ask can be put aside for later or not
-// handled. A decision the owner answers on its row (at least two labelled options, and not an expired form, which
+// handled; Don't handle is disabled while no decision review waits on the owner (DecisionReview: the review the
+// dismiss route takes, which refuses it otherwise). A decision the owner answers on its row (at least two labelled options, and not an expired form, which
 // expired says) also offers Write another answer, and Ask in main chat while the decision is still theirs to make (the
 // to-do open, its review needing them, the round not set aside). A decision is something to answer; the class of any
 // other ask (a verification, a conclusion) is not decided here. No ask: no card.
@@ -17,7 +18,8 @@ func DecisionCard(f Facts, expired bool) *proto.PendingCard {
 	if a == nil {
 		return nil
 	}
-	c := &proto.PendingCard{Actions: []proto.PendingCardAction{{Key: proto.PendingCardActionKeyLater}, {Key: proto.PendingCardActionKeyDismiss}}}
+	c := &proto.PendingCard{Actions: []proto.PendingCardAction{{Key: proto.PendingCardActionKeyLater},
+		{Key: proto.PendingCardActionKeyDismiss, Disabled: f.DecisionReview == nil}}}
 	if a.Outcome != outcomeDecide {
 		return c
 	}

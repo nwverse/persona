@@ -29,6 +29,9 @@
               }
             ],
             "updated_at": "2026-12-01T10:00:00Z"
+          },
+          "decision_review": {
+            "review_at": "2026-12-01T10:00:00Z"
           }
         },
         "expired": false
@@ -52,7 +55,7 @@
       },
       "today": {
         "web": "Later and Don't handle under Put it aside, Ask in main chat under Answer another way (with the fixed answers of responses), Write another answer as a row",
-        "ios": "Later only in the Needs you tray and greyed with no decision review; Don't handle greyed with no decision review; no Ask in main chat or Write another answer; Complete directly always in the ⋯",
+        "ios": "Later and Don't handle only in the Needs you tray (Later greyed only with no review at all; Don't handle greyed with no decision_review); Other… opens the task; no Ask in main chat; Complete directly always in the ⋯",
         "differs": [
           "later",
           "dismiss",
@@ -113,7 +116,7 @@
       },
       "today": {
         "web": "Ask in main chat is left out (decisionDismissed)",
-        "ios": "Later only in the Needs you tray and greyed with no decision review; Don't handle greyed with no decision review; no Ask in main chat or Write another answer; Complete directly always in the ⋯",
+        "ios": "Later and Don't handle only in the Needs you tray (Later greyed only with no review at all; Don't handle greyed with no decision_review); Other… opens the task; no Ask in main chat; Complete directly always in the ⋯",
         "differs": [
           "later",
           "dismiss",
@@ -176,7 +179,7 @@
       },
       "today": {
         "web": "as task-decision",
-        "ios": "Later only in the Needs you tray and greyed with no decision review; Don't handle greyed with no decision review; no Ask in main chat or Write another answer; Complete directly always in the ⋯",
+        "ios": "Later and Don't handle only in the Needs you tray (Later greyed only with no review at all; Don't handle greyed with no decision_review); Other… opens the task; no Ask in main chat; Complete directly always in the ⋯",
         "differs": [
           "later",
           "dismiss",
@@ -224,7 +227,8 @@
             "key": "later"
           },
           {
-            "key": "dismiss"
+            "key": "dismiss",
+            "disabled": true
           },
           {
             "key": "write_other"
@@ -232,8 +236,8 @@
         ]
       },
       "today": {
-        "web": "Ask in main chat is left out (reviewState is not needs_user)",
-        "ios": "Later only in the Needs you tray and greyed with no decision review; Don't handle greyed with no decision review; no Ask in main chat or Write another answer; Complete directly always in the ⋯",
+        "web": "Ask in main chat is left out (reviewState is not needs_user); Don't handle drawn and usable; pressing it is refused (409 decision_review_changed: no decision review waits)",
+        "ios": "Later and Don't handle only in the Needs you tray (Later greyed only with no review at all; Don't handle greyed with no decision_review); Other… opens the task; no Ask in main chat; Complete directly always in the ⋯",
         "differs": [
           "later",
           "dismiss",
@@ -281,7 +285,8 @@
             "key": "later"
           },
           {
-            "key": "dismiss"
+            "key": "dismiss",
+            "disabled": true
           },
           {
             "key": "write_other"
@@ -289,8 +294,8 @@
         ]
       },
       "today": {
-        "web": "Ask in main chat is left out (done_at)",
-        "ios": "Later only in the Needs you tray and greyed with no decision review; Don't handle greyed with no decision review; no Ask in main chat or Write another answer; Complete directly always in the ⋯",
+        "web": "Ask in main chat is left out (done_at); Don't handle drawn and usable; pressing it is refused (409 decision_review_changed: no decision review waits)",
+        "ios": "Later and Don't handle only in the Needs you tray (Later greyed only with no review at all; Don't handle greyed with no decision_review); Other… opens the task; no Ask in main chat; Complete directly always in the ⋯",
         "differs": [
           "later",
           "dismiss",
@@ -326,6 +331,9 @@
               }
             ],
             "updated_at": "2026-12-01T10:00:00Z"
+          },
+          "decision_review": {
+            "review_at": "2026-12-01T10:00:00Z"
           }
         },
         "expired": false
@@ -352,7 +360,7 @@
     },
     {
       "name": "task-decision-expired-question",
-      "description": "An Agent's question that expired, answered on the to-do from its original form.",
+      "description": "An Agent's question that expired, answered on the to-do from its original form; no decision review waits on it.",
       "input": {
         "shape": "decision",
         "facts": {
@@ -368,16 +376,6 @@
                 "label": "Wait for review"
               }
             ]
-          },
-          "supervision": {
-            "state": "needs_user",
-            "reviews": [
-              {
-                "at": "2026-12-01T10:00:00Z",
-                "verdict": "needs_user"
-              }
-            ],
-            "updated_at": "2026-12-01T10:00:00Z"
           }
         },
         "expired": true
@@ -389,13 +387,17 @@
             "key": "later"
           },
           {
-            "key": "dismiss"
+            "key": "dismiss",
+            "disabled": true
           }
         ]
       },
       "today": {
-        "web": "the form with Later and Don't handle as buttons",
-        "ios": "not checked"
+        "web": "the form with Later and Don't handle as buttons; Don't handle drawn and usable; pressing it is refused (409 decision_review_changed: no decision review waits)",
+        "ios": "not checked",
+        "differs": [
+          "dismiss"
+        ]
       }
     },
     {
@@ -409,11 +411,11 @@
             "asked_at": "2026-12-01T10:00:00Z"
           },
           "supervision": {
-            "state": "needs_user",
+            "state": "user_check",
             "reviews": [
               {
                 "at": "2026-12-01T10:00:00Z",
-                "verdict": "needs_user"
+                "verdict": "user_check"
               }
             ],
             "updated_at": "2026-12-01T10:00:00Z"
@@ -427,15 +429,15 @@
             "key": "later"
           },
           {
-            "key": "dismiss"
+            "key": "dismiss",
+            "disabled": true
           }
         ]
       },
       "today": {
-        "web": "Later and Don't handle as buttons",
-        "ios": "Later and Don't handle as buttons on the accept row",
+        "web": "Later and Don't handle as buttons; Don't handle drawn and usable; pressing it is refused (409 decision_review_changed: no decision review waits)",
+        "ios": "Later and Don't handle as buttons on the accept row; Don't handle greyed (no decision_review)",
         "differs": [
-          "later",
           "dismiss"
         ]
       }
@@ -683,7 +685,7 @@
     },
     {
       "name": "tool-loop-check",
-      "description": "The manager's check on an Agent repeating one tool: its own options only.",
+      "description": "The manager's check on an Agent repeating one tool (it can take it back, nothing to hand back to): the web's tool loop card offers only its own options.",
       "input": {
         "shape": "interaction",
         "interaction": {
@@ -706,15 +708,19 @@
                 }
               ]
             }
-          ]
+          ],
+          "can_cancel": true
         }
       },
       "expected": {
         "card_class": "answer"
       },
       "today": {
-        "web": "its own options only",
-        "ios": "not checked"
+        "web": "its own options only (ToolLoopCard)",
+        "ios": "Skip; no hand back",
+        "differs": [
+          "skip"
+        ]
       }
     },
     {
@@ -825,7 +831,7 @@
     },
     {
       "name": "secret-run",
-      "description": "A run that needs a secret: its own Deny and Run only.",
+      "description": "A run that needs a secret: its own Deny and Run only; the manager raises it as its own card (no_hand_back).",
       "input": {
         "shape": "interaction",
         "interaction": {
@@ -834,7 +840,8 @@
           "session_id": "agent-1",
           "kind": "permission",
           "created_at": "2026-12-01T09:00:00Z",
-          "tool_name": "secret_run"
+          "tool_name": "secret_run",
+          "no_hand_back": true
         }
       },
       "expected": {
@@ -842,15 +849,12 @@
       },
       "today": {
         "web": "Deny, Run; no hand back",
-        "ios": "Deny, Run; Handle in Terminal on Computer in the ⋯ unless no_hand_back",
-        "differs": [
-          "hand_back"
-        ]
+        "ios": "Deny, Run; no hand back"
       }
     },
     {
       "name": "secret-handoff",
-      "description": "A secret handed to one Agent run: its own Deny and Hand over only.",
+      "description": "A secret handed to one Agent run: its own Deny and Hand over only; the manager raises it as its own card (no_hand_back).",
       "input": {
         "shape": "interaction",
         "interaction": {
@@ -859,7 +863,8 @@
           "session_id": "agent-1",
           "kind": "permission",
           "created_at": "2026-12-01T09:00:00Z",
-          "tool_name": "secret_handoff"
+          "tool_name": "secret_handoff",
+          "no_hand_back": true
         }
       },
       "expected": {
@@ -867,10 +872,7 @@
       },
       "today": {
         "web": "Deny, Hand over; no hand back",
-        "ios": "Deny, Hand over; Handle in Terminal on Computer in the ⋯ unless no_hand_back",
-        "differs": [
-          "hand_back"
-        ]
+        "ios": "Deny, Hand over; no hand back"
       }
     },
     {
@@ -893,7 +895,10 @@
       },
       "today": {
         "web": "read-only, no actions",
-        "ios": "not checked"
+        "ios": "a note in place of the form; Handle in Terminal on Computer stays in the ⋯ unless no_hand_back",
+        "differs": [
+          "hand_back"
+        ]
       }
     },
     {
