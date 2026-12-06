@@ -47,14 +47,21 @@ The profile folder is the one `loomc --profile` uses, so each screen's `*.test.l
 | 1 | Package, pairing, REST and socket, host profile, sidebar, Persona chat, Needs you, Agents, session | In this PR |
 | 2 | To-dos, inbox, computers, terminal snapshot, knowledge, starred, routines, settings | In this PR |
 | 3 | Menu bar, notifications, login item, deep links, island, shortcuts, Dock badge | In this PR |
-| 4 | Signed app bundle and CI on a macOS runner (`swift test`, `loomc test`, `loomc shot`) | Needs a macOS runner |
+| 4 | App bundle (`apple/Mac/scripts/make-app.sh`, ad hoc signed) in this PR; Developer ID signing and CI on a macOS runner (`swift test`, `loomc test`, `loomc shot`) | Bundle in this PR; CI needs a macOS runner |
 | 5 | More native screens in the order people use them (new chat, tool views, history, screen sharing) | Follow-ups |
 
 ## Building and testing
 
 - `swift build` and `swift test` in `apple/Mac` on macOS 15 or later with Xcode (Loom compiles a Metal shader, so the
-  Command Line Tools alone are not enough).
-- `loomc test --profile apple/Mac/Sources/PersonaMacLoom/Profile apple/Mac/Sources/PersonaMacLoom/Screens/<screen>.loom`
+  Command Line Tools alone are not enough). Xcode 26 and later download the Metal compiler separately:
+  `xcodebuild -downloadComponent MetalToolchain`.
+- `apple/Mac/scripts/make-app.sh` builds `PersonaMac.app` with `Loom_LoomUI.bundle` (the compiled `default.metallib`)
+  and `PersonaMac_PersonaMacLoom.bundle` (profile and screens) in `Contents/Resources`, and registers `persona://`.
+- `loomc` comes from the Loom checkout: `swift build --package-path apple/Mac/.build/checkouts/Loom --product loomc`.
+- `loomc check|test --profile apple/Mac/Sources/PersonaMacLoom/Profile apple/Mac/Sources/PersonaMacLoom/Screens`
+- `loomc shot <screen>.loom --profile apple/Mac/Sources/PersonaMacLoom/Profile --all <dir>` renders every mock
+  scenario in light and dark. `--profile` carries no strings, so the shots show localization keys unless the mock
+  file has a `strings` record.
 - `python3 scripts/test/test_mac_web_parity.py` runs anywhere.
 
 ## Risks

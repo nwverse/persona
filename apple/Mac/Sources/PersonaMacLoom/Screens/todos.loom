@@ -58,7 +58,7 @@ Page(title: l10n("Nav.Todos"), subtitle: l10n("Todos.Open", count(filter(todos, 
         }
     }
     HStack(spacing: 8) {
-        TextField(l10n("Todos.New"), text: $draft).onTap { emit("add") }.padding(h: 4).background(.surface).cornerRadius(8).grow().id("new")
+        TextField(l10n("Todos.New"), text: $draft).onTap { emit("add") }.padding(h: 4).background(.card).border(.separator, 1).cornerRadius(8).grow().id("new")
         Button(l10n("Action.Add")) { emit("add") }.disabled(trim(draft) == "").id("add")
     }.padding(h: 16, v: 10)
     if error != "" { ErrorBanner(text: l10n("Error.\(error)")).id("error") }

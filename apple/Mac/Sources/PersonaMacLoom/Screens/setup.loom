@@ -31,7 +31,7 @@ VStack(spacing: 14, alignment: .leading) {
     Text(l10n("Setup.Title")).font(.largeTitle).id("title")
     Text(l10n("Setup.Body")).color(.secondary).id("body")
     TextField(l10n("Setup.LinkPlaceholder"), text: $link).onTap { if canPair() { emit("pair") } }
-        .padding(h: 4).background(.surface).cornerRadius(8).accessibilityLabel(l10n("Setup.LinkPlaceholder")).id("link")
+        .padding(h: 4).background(.card).border(.separator, 1).cornerRadius(8).accessibilityLabel(l10n("Setup.LinkPlaceholder")).id("link")
     HStack(spacing: 10) {
         Button(status == "pairing" ? l10n("Setup.Pairing") : l10n("Setup.Pair")) { emit("pair") }.disabled(!canPair()).id("pair")
         if status == "pairing" { Text(l10n("Setup.Pairing")).font(.caption).color(.secondary).id("pairing") }

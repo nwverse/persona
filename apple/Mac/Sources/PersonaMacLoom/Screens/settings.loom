@@ -55,7 +55,7 @@ ZStack {
                     Row(title: l10n("Settings.Device"), trailing: settings.device ?? "").id("device")
                     HStack {
                         Spacer()
-                        Button(l10n("Settings.SignOut")) { confirmSignOut = true }.color(.red).id("sign-out")
+                        Button(l10n("Settings.SignOut")) { confirmSignOut = true }.background(.red).color(.white).id("sign-out")
                     }.padding(h: 14, v: 10)
                 }
                 SectionTitle(text: l10n("Settings.ThisMac"))
@@ -81,7 +81,7 @@ ZStack {
                 HStack(spacing: 8) {
                     Spacer()
                     Button(l10n("Common.Cancel")) { confirmSignOut = false }.id("cancel-sign-out")
-                    Button(l10n("Settings.SignOut")) { emit("signOut") }.color(.red).id("confirm-sign-out")
+                    Button(l10n("Settings.SignOut")) { emit("signOut") }.background(.red).color(.white).id("confirm-sign-out")
                 }
             }.padding(20).frame(width: 360).background(.card).cornerRadius(12)
         }.aboveNatives().id("sign-out-dialog")

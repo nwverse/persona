@@ -74,7 +74,7 @@ Page(title: l10n("Nav.NeedsYou"), subtitle: count(cards) > 0 ? l10n("Home.Waitin
                             } else if c.kind == "question" && firstQuestion(c) != nil {
                                 Text(firstQuestion(c).question ?? "").selectable()
                                 VStack(spacing: 6, alignment: .leading) {
-                                    for o, i in firstQuestion(c).options ?? [] key i {
+                                    for o, i in slice(firstQuestion(c).options ?? [], 0, 12) key i {
                                         Button(o.label ?? str(o)) { emit("choose", c.id, i, c.rev ?? "") }.disabled(busy == c.id).id("option-\(c.id)-\(i)")
                                     }
                                 }

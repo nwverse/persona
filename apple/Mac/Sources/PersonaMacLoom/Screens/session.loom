@@ -66,7 +66,7 @@ Page(title: info.title ?? params.sid, subtitle: "\(params.mid) · \(info.cwd ?? 
         }
     }
     if error != "" { ErrorBanner(text: l10n("Error.\(error)")).id("error") }
-    for c in cards key c.id {
+    for c in slice(cards, 0, 20) key c.id {
         HStack(spacing: 8) {
             Pill(text: l10n("Card.Permission"), tone: "orange")
             Text(c.summary ?? c.tool_name ?? "").lineLimit(2).grow()
