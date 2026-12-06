@@ -33,7 +33,7 @@ import { Button, Collapse, cx, EASE, IconButton, Kbd, Loading, Menu, SECRET_INPU
 import { Icon, type IconName } from "../../ui/icons";
 import { Markdown } from "../../ui/Markdown";
 import type { MenuItem } from "../../ui/menu-model";
-import { ANSWERED_LIST_MAX, cardFold, cardLine, nextWaiting, PLAN_MAX, showsAnswered } from "./dock";
+import { ANSWERED_LIST_MAX, cardFold, cardLine, nextWaiting, showsAnswered } from "./dock";
 import { useCardCut } from "./card-cut";
 import { FoldRow } from "./FoldRow";
 import { answeredShown, answeredTally, keptAnswers, latestAnswer, nextRun, runPosition, tallyDetail, answeredHideAt } from "./card-stack";
@@ -892,9 +892,9 @@ function PlanCard({ ix }: { ix: Interaction }) {
         )
       }
     >
-      <div className="overflow-y-auto rounded-[8px] bg-inset px-3 py-2.5 shadow-hairline" style={{ maxHeight: PLAN_MAX }} data-scroll-box>
-        <Markdown text={ix.plan ?? ""} small />
-      </div>
+      {/* its first lines in the card, the whole plan in Details beside the chat, never a box scrolling inside (#24195) */}
+      <CardText id={`${ix.id}:plan`} title={t("chat-interactions.plan_title")} text={ix.plan ?? ""} look="markdown" lines={6}
+        className="rounded-control bg-inset px-3 py-2.5 shadow-hairline" data-plan-text="" />
     </Card>
   );
 }

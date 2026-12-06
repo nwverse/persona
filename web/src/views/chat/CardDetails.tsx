@@ -66,7 +66,7 @@ const WORDS: Partial<Record<CardTextLook, string>> = {
 
 type DataAttributes = { [key: `data-${string}`]: string | boolean | undefined };
 
-/** A card's long text: `lines` whole lines of it (`tail`: its last lines, for what a terminal printed, whose end is
+/** A card's long text: `lines` whole lines of it (six for a plan or a report) (`tail`: its last lines, for what a terminal printed, whose end is
  *  what matters), the last fading, and Details for the whole when that cuts any of it (`details={false}`: the card's
  *  own Details hold the whole already). A plain text's empty lines are left out while folded. `outward`: words that will be
  *  sent for others to read, drawn so nothing that goes out is hidden (ui/Markdown.tsx `outward`). `render`: how its
@@ -90,7 +90,7 @@ export function CardText({
   text: string;
   look?: CardTextLook;
   outward?: boolean;
-  lines?: 2 | 3 | 4;
+  lines?: 2 | 3 | 4 | 6;
   tail?: boolean;
   details?: boolean;
   render?: (text: string) => ReactNode;
@@ -106,7 +106,7 @@ export function CardText({
   // empty lines left out are something the card does not show: the exact text is one press away then too
   const squeezed = visible !== shown;
   const cut = dropped || squeezed || clamp.cut;
-  const clampClass = lines === 2 ? "line-clamp-2" : lines === 4 ? "line-clamp-4" : "line-clamp-3";
+  const clampClass = lines === 2 ? "line-clamp-2" : lines === 4 ? "line-clamp-4" : lines === 6 ? "line-clamp-6" : "line-clamp-3";
   const words = (shown: string) => (look === "markdown" ? <Markdown text={shown} small compact outward={outward} /> : render ? render(shown) : shown);
   return (
     <div className={cx("flex min-w-0 flex-col", className)} data-card-text={id}>
