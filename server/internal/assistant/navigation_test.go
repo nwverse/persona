@@ -6,11 +6,13 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 )
 
@@ -198,6 +200,75 @@ func TestNavigationSidebarPages(t *testing.T) {
 	}
 	if sent := hub.take(); len(sent) != 0 {
 		t.Fatalf("refused arrangements told the apps %v", sent)
+	}
+}
+
+// The pages pinned to a phone's tab bar (#24479): left out until stored; kept beside the other fields, which a PUT of
+// only them leaves alone (an app that knows nothing of tabs, writing its pages, cannot clear them); the apps are told
+// only the tabs; an empty list is kept as every pin taken off; a list of another shape changes nothing and tells no one.
+func TestNavigationTabs(t *testing.T) {
+	s, hub := navigationService(t, newSettingsBoardStore())
+	navigationCall(t, s, "PUT", `{"start":"inbox","pages":{"order":["kb","inbox"],"shown":[],"hidden":["kb"]}}`, roleFull)
+	hub.take()
+	if _, got := navigationCall(t, s, "GET", "", roleFull); got["tabs"] != nil {
+		t.Fatalf("never pinned: %v, want no tabs", got)
+	}
+	code, got := navigationCall(t, s, "PUT", `{"tabs":["inbox","p:example-today/today"]}`, roleFull)
+	if code != http.StatusOK || fmt.Sprint(got["tabs"]) != "[inbox p:example-today/today]" || got["start"] != "inbox" || got["pages"] == nil {
+		t.Fatalf("PUT tabs: %d %v", code, got)
+	}
+	sent := hub.take()
+	if len(sent) != 1 || sent[0]["type"] != "navigation" || fmt.Sprint(sent[0]["tabs"]) != "[inbox p:example-today/today]" {
+		t.Fatalf("told %v", sent)
+	}
+	for _, other := range []string{"start", "pages", "overview"} {
+		if _, has := sent[0][other]; has {
+			t.Fatalf("a change of the tabs told %s again: %v", other, sent[0])
+		}
+	}
+	navigationCall(t, s, "PUT", `{"pages":{"order":["inbox","kb"],"shown":[],"hidden":[]}}`, roleFull)
+	if sent := hub.take(); len(sent) != 1 || sent[0]["tabs"] != nil {
+		t.Fatalf("a change of the pages told the tabs: %v", sent)
+	}
+	if _, got := navigationCall(t, s, "GET", "", roleAnswer); fmt.Sprint(got["tabs"]) != "[inbox p:example-today/today]" {
+		t.Fatalf("a change of the pages kept the tabs: %v", got)
+	}
+	if code, got := navigationCall(t, s, "PUT", `{"tabs":[]}`, roleFull); code != http.StatusOK || got["tabs"] == nil || len(got["tabs"].([]any)) != 0 {
+		t.Fatalf("every pin off: %d %v, want tabs []", code, got)
+	}
+	if _, got := navigationCall(t, s, "GET", "", roleFull); got["tabs"] == nil || len(got["tabs"].([]any)) != 0 {
+		t.Fatalf("every pin off is not kept as such: %v", got)
+	}
+	hub.take()
+	for _, bad := range []string{
+		`{"tabs":[""]}`,
+		`{"tabs":["Not A Key"]}`,
+		`{"tabs":["inbox","inbox"]}`,
+		`{"tabs":[` + strings.Repeat(`"home",`, navigationTabsMost) + `"inbox"]}`,
+		`{"tabs":1}`,
+	} {
+		if code, _ := navigationCall(t, s, "PUT", bad, roleFull); code != http.StatusBadRequest {
+			t.Fatalf("PUT %.80s: %d, want 400", bad, code)
+		}
+	}
+	if code, _ := navigationCall(t, s, "PUT", `{"tabs":["inbox"]}`, roleAnswer); code != http.StatusForbidden {
+		t.Fatalf("an answer-only device pinned a page: %d, want 403", code)
+	}
+	if sent := hub.take(); len(sent) != 0 {
+		t.Fatalf("refused tabs told the apps %v", sent)
+	}
+	if _, got := navigationCall(t, s, "GET", "", roleFull); got["tabs"] == nil || len(got["tabs"].([]any)) != 0 {
+		t.Fatalf("a refused PUT changed the tabs: %v", got)
+	}
+}
+
+// The default manager says it keeps the tabs (#24479), so the hub lists navigation_tabs in hello.features and a phone
+// knows to save its pins there.
+func TestNavigationTabsCapabilityInHello(t *testing.T) {
+	b := NewBusHub(BusOptions{Hub: "http://127.0.0.1:18660", Token: "test-token"})
+	params := b.client.HelloParams().(map[string]any)
+	if !slices.Contains(params["capabilities"].([]string), assistantwire.CapabilityNavigationTabs) {
+		t.Fatal("manager.hello does not advertise navigation_tabs")
 	}
 }
 

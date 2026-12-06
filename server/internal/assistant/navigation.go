@@ -33,6 +33,11 @@ type navigation struct {
 	// (web/src/lib/overview-cards.ts). An empty list is the default chosen (the sections in their order, then every card
 	// in the hub's order, half a row: the cards last, #11147), not "never chosen".
 	Overview *[]overviewPlace `json:"overview,omitempty"`
+	// Tabs are the pages pinned to a phone's tab bar (#24479), in order: page keys as for Start. One list for all the
+	// user's devices; each takes from the front the pages it has, up to its own room, and skips (keeps) the rest. An
+	// empty list is every pin taken off, not "never chosen". Top level, not in Pages: every app writes Pages whole and
+	// keeps only the fields it knows, so a field there would be dropped by the next reorder anywhere.
+	Tabs *[]string `json:"tabs,omitempty"`
 }
 
 // overviewPlace is one of Overview's cards (an extension's overview_card, docs/extensions/extensions.md "UI slots") as
@@ -46,6 +51,27 @@ type overviewPlace struct {
 	Section   string `json:"section,omitempty"`
 	Hidden    bool   `json:"hidden,omitempty"`
 	Span      string `json:"span,omitempty"`
+}
+
+// navigationTabsMost: pages pinned to a tab bar. A phone shows two; the rest wait for a device with room or the page.
+const navigationTabsMost = 8
+
+// checkTabs says what in tabs is not of the shape the apps write: page keys as for Start, each once.
+func checkTabs(tabs []string) error {
+	if len(tabs) > navigationTabsMost {
+		return fmt.Errorf("tabs: at most %d pages", navigationTabsMost)
+	}
+	seen := make(map[string]bool, len(tabs))
+	for _, k := range tabs {
+		if k == "" || !validStartPage(k) {
+			return fmt.Errorf("tabs: %q is not a page's key", k)
+		}
+		if seen[k] {
+			return fmt.Errorf("tabs: %s more than once", k)
+		}
+		seen[k] = true
+	}
+	return nil
 }
 
 // overviewCardsMost: cards and sections in the list, as many as the sidebar's pages.
@@ -211,8 +237,8 @@ func (s *Service) putNavigation(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body navigation
-	if err := decodeBody(w, r, &body, 64<<10); err != nil || (body.Start == nil && body.Pages == nil && body.Overview == nil) {
-		writeBodyErr(w, err, errors.New("start, pages or overview is required"))
+	if err := decodeBody(w, r, &body, 64<<10); err != nil || (body.Start == nil && body.Pages == nil && body.Overview == nil && body.Tabs == nil) {
+		writeBodyErr(w, err, errors.New("start, pages, overview or tabs is required"))
 		return
 	}
 	if body.Start != nil && !validStartPage(*body.Start) {
@@ -227,6 +253,12 @@ func (s *Service) putNavigation(w http.ResponseWriter, r *http.Request) {
 	}
 	if body.Overview != nil {
 		if err := checkOverview(*body.Overview); err != nil {
+			apierr.Write(w, http.StatusBadRequest, err)
+			return
+		}
+	}
+	if body.Tabs != nil {
+		if err := checkTabs(*body.Tabs); err != nil {
 			apierr.Write(w, http.StatusBadRequest, err)
 			return
 		}
@@ -260,6 +292,10 @@ func (s *Service) putNavigation(w http.ResponseWriter, r *http.Request) {
 		kept := keepSections(stored, *body.Overview)
 		n.Overview = &kept
 		ev["overview"] = kept
+	}
+	if body.Tabs != nil {
+		n.Tabs = body.Tabs
+		ev["tabs"] = *n.Tabs
 	}
 	if err := st.PutSetting(r.Context(), navigationKey, n); err != nil {
 		apierr.Write(w, http.StatusServiceUnavailable, err)
