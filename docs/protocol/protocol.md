@@ -482,7 +482,7 @@ This shows the structure; actual parameter values are each URL-encoded, and orde
 | `hub` | hub UUID |
 | `fp` | SHA-256(SubjectPublicKeyInfo DER), base64url without padding, 43 characters; not a hash of the whole certificate |
 | `tls` | TLS listen port, decimal |
-| `alt` | Full HTTPS URL, repeatable; at most two, excluding `lan`. When both literal address families are available, the first IPv6 and first IPv4 candidates, IPv6 first; otherwise the first two eligible candidates in candidate order |
+| `alt` | Full HTTPS URL, repeatable; at most two, excluding `lan`. When both literal address families are available, the first IPv6 and first IPv4 candidates, IPv6 first; otherwise the first two eligible candidates in candidate order. For computer pairing (`persona://link`) on a primary hub with mesh members and TLS enabled, an additional synthetic tunnel candidate `https://<hub_id>.persona.invalid:<tls_port>` is appended for member HTTP `CONNECT` tunneling ([mesh.md](../server/mesh.md) ("Link tunnel through a member")) |
 | `via` | Full public HTTPS URL of an online linked-hub member, repeatable; at most 2 per member (domain names first, then public IPv6, then public IPv4) and 4 total in ascending `hub_id` order. Omitted when standalone, when no online member advertises a public HTTPS endpoint, or for computer pairing (`persona://link`). `alt` keeps its meaning and two-entry cap. Older apps and Android (until per-member certificate pins such as `via_fp=` land) ignore `via` and keep their existing behavior |
 
 For an app pairing request made over loopback, a native HTTP-only Hub using its own bare hostname and listener port can use a
@@ -5139,6 +5139,39 @@ Now the node recognizes that line and tags each of its items with `client_msg_id
 - **Monotonic idempotent convergence by `client_msg_id`** (#22388): clients track outbound sends by `client_msg_id`, keep queued acceptance distinct from transcript echo, and apply out-of-order or repeated `sessions_delta`, `items`, `message_send_state`, and HTTP `session.send` responses idempotently so a late HTTP failure after `queued` admission never creates a failed bubble and a withdrawn or echoed send never resurrects.
 - **Atomic queue-to-turn handoff without blackout** (#22388): clearing an entry from `Session.queued` while a runtime prepares the next turn must not drop local continuity; clients promote the dequeued `client_msg_id` back to a pending bubble with `Processing` feedback until `items` echoes that id (`web/src/views/chat/queue-handoff.ts`), matching duplicate queued texts from the newest tail so FIFO dequeue frees the oldest head.
 
+### Withdrawn messages (#24231)
+
+Esc on a turn Claude Code has not answered yet (Persona's Interrupt sends the same key, so both behave alike) makes Claude
+Code take the turn back: measured on 2.1.337, its transcript keeps the message's user line with nothing after it (no
+reply, no `[Request interrupted by user]`, no `turn_duration`), and the words go back into Claude's input box (one line
+as typed, a short multi-line paste wrapped across the box's rows, a long one as `[Pasted text #N +K lines]`, where K is
+the paste's line breaks; the transcript wraps such a paste in `<pasted_content>`). The next message is written beside it
+(the same `parentUuid`), so the model never has it. Not withdrawn: a turn whose reply had started (partial reply and the
+"interrupted" notice), and a turn with a message queued behind it (Claude writes the interrupt line and the queued message
+becomes the next turn).
+
+- **The node judges it on the spot, on two facts at once** (`server/internal/node/withdrawn.go`): the transcript's newest
+  message of the user's has nothing but its own attachments after it, and the terminal shows Claude at rest (the host's
+  status, the title without the work spinner, no work line above the input box) with exactly those words back in its
+  input box. One of them alone, or words edited in the box, is no verdict: the message stays as sent. Codex and the other
+  runtimes keep their own behaviour. A message with a later one beside it and nothing under it is the same fact read from
+  the file alone (`transcript/withdrawn.go`), which also holds across node restarts.
+- **What the apps get**: every item of the message (its words, its pictures) carries `withdrawn: true`, and the
+  transcript's history token moves, so the apps read the chat again. The turn is over: the session is not working, and
+  nothing waits for a reply to it. The items stay in the transcript, for history and search.
+- **The hub** keeps the withdrawal in the send's record: `sent_messages.echo` gets the node's `withdrawn` time, and
+  the state stays `delivered` (the message went into the terminal; a retry of its id is never typed again, by any hub
+  version: docs/protocol/rolling-upgrade-compatibility.md "Withdrawn messages"). Audit and counts tell a withdrawn send
+  by `echo->>'withdrawn'`.
+- **The apps**: a withdrawn item is not drawn as a sent message, and does not start a turn (no "Thinking", no waiting
+  for a reply). The device that sent it (the `client_msg_id` is one of its own sends) puts its words, pictures and
+  attachments back into its composer, once, when it is still the newest message of the chat; other devices only stop
+  drawing it. A device that cannot tell it sent it puts nothing back: the words are still in the terminal's input box
+  (a message typed on the computer has no sending device), and two composers holding them could send them twice.
+- **Sending again**: before typing, the node empties Claude's input box when it still holds exactly the withdrawn words,
+  so they are not sent twice or glued to the new message. Words edited there are someone's draft: the send is refused
+  with `input_draft` as before.
+
 ### File preview
 
 The foundation shared by the file page and the various previews (spreadsheets, Office, media, diff), the same across all three clients (#1292):
@@ -6411,13 +6444,14 @@ Native Linux and macOS independent managers follow the confirmed build when `aut
 A machine's optional `deploy_source` records `hub_package` or `local_build` once the manager has verified
 the binary used for that deployment. See [Node packages](../operations/node-update.md#node-packages).
 
-The answer is `{name,role,managers:[{id,name,role,online}],owner,owner_notes,assistant:{machine_id,machines,standby?},done_delay_ms,persona_view?,html_views?,models?,notify?,locale?,mutes?,legacy_config?,secret_handoff_gate?,archived_apart?,approval_mirrors?}`:
+The answer is `{name,role,managers:[{id,name,role,online}],owner,owner_notes,assistant:{machine_id,machines,standby?},done_delay_ms,persona_view?,html_views?,models?,notify?,locale?,mutes?,legacy_config?,secret_handoff_gate?,archived_apart?,approval_mirrors?,context_view_push?}`:
 
 - `name`, `role`: the name and role the hub records for this identity (the hub's record wins; the role reported in hello doesn't count);
 - `legacy_config` (in the handshake's answer to a built-in manager whose hello's `deploy` is not `child`, not in `manager.updated`): the hub's `hub.json` sections the answer carried before `config.own`, raw (`assistant.owner` / `notes` / `machine` / `launcher`, `agents`, `kb`, `ai`, `hook_timeout_minutes`, `inbox.triage_ai` / `judge_ai` / `agent.machine`). The manager takes each over into its `manager.json` once, unless it has it already (`docs/assistant/managers.md` ("Configuration")).
 - `managers`: all managers the hub has tokens for; `online` is whether they're connected now;
 - `archived_apart: true`: the hub takes a machine's archived rows apart from its list (`fleet.archived`, "Computer events" below). An older hub never sends it, and a manager then tells them inside `fleet.sessions` as before;
 - `approval_mirrors: true`: the hub validates deterministic Assistant approval display copies, normalizes their actions and withdraws them with the authoritative card ("Approval display copies"). An older hub omits it, and the manager sends only authoritative cards;
+- `context_view_push: true` indicates that input notifications with visual evidence open the question for an answer. If absent, the manager uses a reply reminder pointing to the conversation.
 - The rest is what the hub knows that the manager needs (`assistantwire.Hello`): `machines` are the machines this manager owns (`docs/assistant/managers.md` ("Ownership")), `assistant.machine_id` the hub's default machine (its own machine; failing that, the first one) when this manager owns it, else this manager's first own machine (a local one first; empty with none); a machine the manager stored or its `manager.json` names that isn't among them isn't used; `models.launchers` are its own machines' configured launchers. A machine moved between managers sends both a new answer (`manager.updated`);
   `standby`: this hub is a member of a linked group (scheduled tasks run on the center); `done_delay_ms` is hub.json notify's completion push delay (how long a task's Agent must be stopped to count as stopped), and `notify` `{done_delay_ms?,long_turn_ms?,background_hold_ms?}` are hub.json notify's push timings;
   `persona_view` / `html_views` are always `true` from a current hub, for a manager from before #5509 that still reads them (the card switches it no longer has); a current manager reads neither; `models.launchers` are the launchers hub.json's `machines[].launchers` add for this manager's machines; `locale` is the user's language.
@@ -7814,7 +7848,8 @@ The web shows a prefs change at once and then PUTs it. When the PUT fails (other
 ## Navigation
 
 The page the apps open on (#9071), the sidebar's arrangement and Overview's (its extension cards, #9745, and its own sections, #10905): `GET /api/v1/navigation` / `PUT /api/v1/navigation`, answered by the default manager
-(`server/internal/assistant/navigation.go`, relayed by the hub like the other `assistantwire.Routes`) and kept in its
+(`server/internal/assistant/navigation_route.go`, the record's shape and checks in `server/internal/assistant/navprefs`,
+relayed by the hub like the other `assistantwire.Routes`) and kept in its
 settings table under the key `navigation`, `{"start":"<page>"}`. A hub has one owner, so this is the user's choice and
 every device of theirs follows it.
 
