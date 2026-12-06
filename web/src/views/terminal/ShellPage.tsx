@@ -6,7 +6,8 @@
 // The terminal is the single-pane surface alone (session/TerminalPanel.tsx PaneTerminal): no Full view and no switch to
 // it here, since herdr's own client shows every space and moves the computer's focus. A desktop has the computer, the
 // tabs and "+" in the header; a touch screen has them in a bar at the bottom, over the key bar, out of the way while
-// the keyboard is up (styles.css `data-shell-bar`).
+// the keyboard is up (styles.css `data-shell-bar`), and back in the header on a phone on its side (SHORT), where the
+// terminal needs every row.
 import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
 import { t } from "../../i18n";
 import { api, ApiError, enc, errorText } from "../../lib/api";
@@ -38,7 +39,7 @@ import { useStore } from "../../lib/store";
 import { usePanes, type Listing } from "../../lib/terminal-panes";
 import { buildTerminalTree, paneCwd, sameTerminal, type OpenTerminal, type TermSpace } from "../../lib/terminals";
 import type { Machine } from "../../lib/types";
-import { PHONE, useFinePointer, useMedia } from "../../lib/viewport";
+import { PHONE, SHORT, useFinePointer, useMedia } from "../../lib/viewport";
 import { Button, cx, IconButton, Loading, Menu, Spinner, type MenuItem } from "../../ui/atoms";
 import { Empty } from "../../ui/Empty";
 import { Icon } from "../../ui/icons";
@@ -99,7 +100,9 @@ export function ShellPage({ route, onToggleSidebar }: { route: ShellRoute; onTog
   const { listing, refresh, reload } = usePanes(targets, hub);
   const fine = useFinePointer();
   const phone = useMedia(PHONE);
-  const bottom = !fine || phone;
+  // a phone on its side has no row to spare under the terminal: the header, there anyway, holds them
+  const short = useMedia(SHORT);
+  const bottom = (!fine || phone) && !short;
 
   // ── this browser's recency (written when it changes, never on the first read) ──
   const [rec, setRec] = useState<HomeRecency>(() => readRecency());
@@ -475,7 +478,7 @@ function Strip({ mid, shells, shownId, pending, big }: { mid?: string; shells: H
     ref.current?.querySelector('[aria-current="page"]')?.scrollIntoView({ block: "nearest", inline: "nearest" });
   }, [shownId, shells.length]);
   return (
-    <nav ref={ref} aria-label={t("lib-terminals.my_terminals")} className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto [scrollbar-width:none]">
+    <nav ref={ref} aria-label={t("lib-terminals.my_terminals")} className="flex min-w-0 flex-1 items-center gap-1 self-stretch overflow-x-auto [scrollbar-width:none]">
       {mid && shells.map((s) => {
         const on = s.id === shownId;
         const to: Route = { name: "shell", mid, id: s.id };
@@ -487,7 +490,8 @@ function Strip({ mid, shells, shownId, pending, big }: { mid?: string; shells: H
             aria-current={on ? "page" : undefined}
             title={s.title || undefined}
             className={cx(
-              "flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-chip transition-colors duration-150",
+              // touch-hit: a 44 px reach for a finger where the tab is the header's size (a phone on its side)
+              "touch-hit flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-chip transition-colors duration-150",
               big ? "h-11 px-3 text-meta" : "h-7 px-2 text-label",
               on ? "bg-surface font-medium text-ink shadow-btn" : "text-ink-2 hover:bg-hover hover:text-ink",
             )}

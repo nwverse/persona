@@ -1,7 +1,7 @@
-// Where the Terminal page (`/shell`, docs/web/web.md "Terminal") is offered: the sidebar's Terminal row beside History, the
-// Agents page's header on a phone, ⌘K and its shortcut. Only a hub that opens home-space shells (hello feature
-// `pane_home_space`) gets the entries; Settings › Agents › "Show Terminal in the sidebar" hides the row and the header
-// button (on unless turned off; kept by this browser, like lib/sidebar-terminals.ts).
+// Where the Terminal page (`/shell`, docs/web/web.md "Terminal") is offered: the sidebar's Terminal row beside History,
+// Agents + (the phone has it in the Agents page's header, views/agents/AgentsAdd.tsx), ⌘K and its shortcut. Only a hub
+// that opens home-space shells (hello feature `pane_home_space`) gets the entries; Settings › Agents › "Show Terminal in
+// the sidebar" hides the row (on unless turned off; kept by this browser, like lib/sidebar-terminals.ts).
 import { useSyncExternalStore } from "react";
 import { useStore } from "./store";
 
@@ -48,7 +48,7 @@ export function useHomeShells(): boolean {
   return useStore((s) => s.features.includes(HOME_FEATURE));
 }
 
-/** The sidebar row and the phone's header button: the hub opens home-space shells and the switch is on. */
+/** The sidebar row: the hub opens home-space shells and the switch is on. */
 export function useShellEntry(): boolean {
   const setting = useShellEntrySetting();
   return useHomeShells() && setting;
