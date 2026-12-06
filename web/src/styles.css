@@ -110,6 +110,15 @@
 
 /* An open Assistant tray and the composer share at most half the visible viewport. */
 [data-chat-dock]:has(.assistant-action-tray) { max-height: var(--assistant-dock-open-max); }
+/* Leave room for the composer while reading an expanded decision. */
+[data-chat-dock]:has([data-assistant-tray="needs"]) { max-height: min(calc(var(--kb-h) * 0.9), 100%); }
+[data-assistant-tray="needs"] [data-decision-details] {
+  max-height: calc(var(--kb-h) * 0.13);
+  overflow-y: auto;
+}
+[data-assistant-tray="needs"] :is([data-decision-question], [data-decision-detail], [data-decision-background], [data-decision-source] > span, [data-decision-option], [data-decision-leads], [data-decision-write], [data-decision-reply] textarea) {
+  font-size: var(--chat-body);
+}
 /* a plan card's Start row, stuck to the tray's bottom edge, keeps a hairline over what scrolls under it */
 .assistant-action-tray [data-plan-actions] { box-shadow: 0 -1px 0 var(--line); }
 .task-count-meter { height: var(--task-count-meter-height); }

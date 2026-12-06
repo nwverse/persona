@@ -251,6 +251,9 @@ describe("a decision in the Needs you tray", () => {
     expect(details.textContent).toBe(t("ui-disclosure.details"));
     act(() => details.click());
     expect(row().querySelector("[data-decision-background]")!.textContent).toBe(decision.background);
+    const expandedDetails = row().querySelector("[data-decision-details]")!;
+    expect(expandedDetails.querySelector("[data-decision-background]")).not.toBeNull();
+    expect(expandedDetails.querySelector("[data-decision-option], [data-decision-write]")).toBeNull();
     act(() => details.click());
     const buttons = optionButtons();
     expect(buttons.map((b) => b.querySelector("[data-decision-option]")!.textContent)).toEqual(["10% first", "Everyone now", "Hold the release"]);
