@@ -34,13 +34,16 @@ export async function moveRecentConversation(
   bindings: BoundRow<ResourceRow>[],
   from: number,
   to: number
-): Promise<void> {
+): Promise<boolean> {
   const fromRow = bindings[from]?.value;
   const toRow = bindings[to]?.value;
-  if (!fromRow || !toRow || isBackgroundSupervisorChat(model, fromRow) || isBackgroundSupervisorChat(model, toRow)) return;
+  if (!fromRow || !toRow || isBackgroundSupervisorChat(model, fromRow) || isBackgroundSupervisorChat(model, toRow)) {
+    return false;
+  }
   Haptics.selection();
   const ok = await model.moveConversation(recentSessionIds(bindings), from, to);
   if (!ok) reportRecentOrderFailure(model);
+  return ok;
 }
 
 export async function stepRecentConversation(

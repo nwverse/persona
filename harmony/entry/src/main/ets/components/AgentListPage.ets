@@ -2628,7 +2628,7 @@ export struct AgentListPage {
         Row({ space: Tokens.spaceM }) {
           Stack({ alignContent: Alignment.Center }) {
             SymbolGlyph(Symbols.agents)
-              .fontSize('18vp')
+              .fontSize(Tokens.interfaceFontVp(18, this.environment.fontScale))
               .fontColor([Colors.ai])
           }
           .width(32)
@@ -2650,7 +2650,7 @@ export struct AgentListPage {
           PersonaStatusPill({ tone: 'neutral', label: String(this.personalAgentCount) })
 
           SymbolGlyph(Symbols.expand)
-            .fontSize('12vp')
+            .fontSize(Tokens.interfaceFontVp(12, this.environment.fontScale))
             .fontColor([Colors.tertiary])
         }
         .width('100%')

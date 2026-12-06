@@ -24,6 +24,7 @@ import {
   filterPersonalAgentSessions,
   findPersonalAgentAccountsUIPage,
   isPersonalAgentPinned,
+  isPersonalAgentPrefsUnsupportedStatus,
   parsePersonalAgentMessages,
   parsePersonalAgentPrefs,
   parsePersonalAgentSession,
@@ -33,9 +34,11 @@ import {
   personalAgentAccountState,
   personalAgentExtensionIdOf,
   personalAgentForwardLink,
+  personalAgentPrefsLocalKey,
   personalAgentProviderLabel,
   personalAgentSessionPath,
   personalAgentWebURL,
+  sortPersonalAgentSessionsByPin,
   togglePersonalAgentPin
 } from '../core/PersonalAgents';
 import { ExtensionPage } from './ExtensionPage';
@@ -45,6 +48,7 @@ import { PhoneChatForward } from '../models/PhoneChatForward';
 import { toastCenter } from '../models/ToastCenter';
 import { Wire } from '../models/Wire';
 import { Haptics } from '../platform/Haptics';
+import { HttpFailure } from '../platform/HubTransport';
 import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironment';
 
 @ComponentV2
@@ -75,6 +79,7 @@ export struct PersonalAgentsSheet {
   @Local private settingsExtensionOpen: boolean = false;
   @Local private accountPage: PersonalAgentExtensionUIPage | undefined = undefined;
   @Local private prefs: PersonalAgentPrefsState = parsePersonalAgentPrefs(undefined);
+  @Local private prefsHubBacked: boolean = true;
   @Local private pinSaving: boolean = false;
   @Local private removingFromList: boolean = false;
   private loadSerial: number = 0;
@@ -83,8 +88,29 @@ export struct PersonalAgentsSheet {
 
   @Computed get isCompact(): boolean { return this.env.isCompactSlab || Tokens.isCompactWidth(this.paneWidth); }
 
+  @Monitor('localForward.choosing')
+  syncLocalForwardPicker(): void {
+    if (!this.localForward.choosing && this.forwardPickerOpen) {
+      this.forwardPickerOpen = false;
+    }
+  }
+
   aboutToAppear(): void {
     this.loadAll().catch(() => undefined);
+  }
+
+  private async loadLocalPrefs(owner: ClientModel): Promise<PersonalAgentPrefsState> {
+    try {
+      const raw = await owner.loadView(personalAgentPrefsLocalKey(owner.profile.id));
+      if (raw) return parsePersonalAgentPrefs(JSON.parse(raw) as Object);
+    } catch (_) {}
+    return parsePersonalAgentPrefs(undefined);
+  }
+
+  private async saveLocalPrefs(owner: ClientModel, next: PersonalAgentPrefsState): Promise<void> {
+    try {
+      await owner.saveView(personalAgentPrefsLocalKey(owner.profile.id), JSON.stringify(next.raw));
+    } catch (_) {}
   }
 
   private async loadAll(): Promise<void> {
@@ -99,17 +125,36 @@ export struct PersonalAgentsSheet {
     }
     this.loading = true;
     this.loadError = '';
+    let prefsErrStatus = 0;
+    let prefsLoadedFromHub = false;
     try {
       const repo = owner.repo();
       const results = await Promise.all([
         repo.call('/api/v1/agents'),
         repo.call('/api/v1/agents/sessions'),
-        repo.call('/api/v1/agents/hidden').catch((): Record<string, Object> => ({}))
+        repo.call('/api/v1/agents/hidden').catch((): Record<string, Object> => ({})),
+        repo.call(PERSONAL_AGENT_PREFS_PATH).then((res: Record<string, Object>) => {
+          prefsLoadedFromHub = true;
+          return res;
+        }).catch((err: Error): Record<string, Object> => {
+          prefsErrStatus = err instanceof HttpFailure ? err.status : -1;
+          return {};
+        })
       ]);
       if (serial !== this.loadSerial || !owner.owns(generation, scope)) return;
       this.sources = parsePersonalAgentSources(results[0]);
       this.sessions = parsePersonalAgentSessionsPage(results[1]).sessions;
       this.hiddenSessions = parsePersonalAgentSessionsPage(results[2]).sessions;
+      if (prefsLoadedFromHub) {
+        this.prefsHubBacked = true;
+        this.prefs = parsePersonalAgentPrefs(results[3]);
+        await this.saveLocalPrefs(owner, this.prefs);
+      } else if (isPersonalAgentPrefsUnsupportedStatus(prefsErrStatus)) {
+        this.prefsHubBacked = false;
+        this.prefs = await this.loadLocalPrefs(owner);
+      } else {
+        this.prefs = await this.loadLocalPrefs(owner);
+      }
     } catch (_) {
       if (serial !== this.loadSerial || !owner.owns(generation, scope)) return;
       this.loadError = 'failed';
@@ -225,7 +270,7 @@ export struct PersonalAgentsSheet {
   }
 
   private filteredSessions(): PersonalAgentSession[] {
-    return filterPersonalAgentSessions(this.sessions, this.query);
+    return sortPersonalAgentSessionsByPin(filterPersonalAgentSessions(this.sessions, this.query), this.prefs);
   }
 
   private sessionTitle(s: PersonalAgentSession): string {
@@ -288,7 +333,12 @@ export struct PersonalAgentsSheet {
       time: forwardTimestamp(msg.createTimeMs),
       url: personalAgentForwardLink(session.id)
     }, msg.plainText, heading);
-    this.forwardController().startExternalForward(this.model, Wire.record(block as Object), msg.plainText);
+    if (this.forwardState) {
+      this.forwardState.startExternalForward(this.model, Wire.record(block as Object), msg.plainText);
+      this.onClose();
+      return;
+    }
+    this.localForward.startExternalForward(this.model, Wire.record(block as Object), msg.plainText);
     this.forwardPickerOpen = true;
   }
 
@@ -306,11 +356,26 @@ export struct PersonalAgentsSheet {
     try {
       const repo = owner.repo();
       const sourcesRes = await repo.call('/api/v1/agents').catch((): Record<string, Object> => ({}));
-      const prefsRes = await repo.call(PERSONAL_AGENT_PREFS_PATH).catch((): Record<string, Object> => ({}));
+      let hubPrefsOk = false;
+      let prefsStatus = 0;
+      const prefsRes = await repo.call(PERSONAL_AGENT_PREFS_PATH).then((res: Record<string, Object>) => {
+        hubPrefsOk = true;
+        return res;
+      }).catch((err: Error): Record<string, Object> => {
+        prefsStatus = err instanceof HttpFailure ? err.status : -1;
+        return {};
+      });
       if (serial !== this.settingsSerial || !owner.owns(generation, scope)) return;
       const parsedSources = parsePersonalAgentSources(sourcesRes);
       if (parsedSources.length > 0) this.sources = parsedSources;
-      this.prefs = parsePersonalAgentPrefs(prefsRes);
+      if (hubPrefsOk) {
+        this.prefsHubBacked = true;
+        this.prefs = parsePersonalAgentPrefs(prefsRes);
+        await this.saveLocalPrefs(owner, this.prefs);
+      } else if (isPersonalAgentPrefsUnsupportedStatus(prefsStatus)) {
+        this.prefsHubBacked = false;
+        this.prefs = await this.loadLocalPrefs(owner);
+      }
       const extId = personalAgentExtensionIdOf(session, this.sources);
       if (extId && session.accountId) {
         const uiPath = '/api/v1/' + (owner.features.includes('extensions') ? 'extensions' : 'plugins') + '/-/ui';
@@ -331,14 +396,26 @@ export struct PersonalAgentsSheet {
     const next = togglePersonalAgentPin(previous, session.id);
     this.prefs = next;
     this.pinSaving = true;
+    await this.saveLocalPrefs(owner, next);
+    if (!this.prefsHubBacked || owner.demo) {
+      this.pinSaving = false;
+      this.onChanged();
+      return;
+    }
     try {
       const saved = await owner.repo().call(PERSONAL_AGENT_PREFS_PATH, 'PUT', next.raw);
       if (!owner.owns(generation, scope)) return;
       this.prefs = parsePersonalAgentPrefs(saved);
+      await this.saveLocalPrefs(owner, this.prefs);
       this.onChanged();
-    } catch (_) {
-      if (owner.owns(generation, scope)) {
+    } catch (err) {
+      if (!owner.owns(generation, scope)) return;
+      if (err instanceof HttpFailure && isPersonalAgentPrefsUnsupportedStatus(err.status)) {
+        this.prefsHubBacked = false;
+        this.onChanged();
+      } else {
         this.prefs = previous;
+        await this.saveLocalPrefs(owner, previous);
         toastCenter.error(tr('failed'));
       }
     } finally {
@@ -371,6 +448,7 @@ export struct PersonalAgentsSheet {
       this.detailSerial++;
       this.activeSession = undefined;
       this.messages = [];
+      this.replyDraft = '';
       this.onChanged();
     } catch (_) {
       if (owner.owns(generation, scope)) {
@@ -528,7 +606,7 @@ export struct PersonalAgentsSheet {
                 Divider().strokeWidth(Tokens.divider).color(Colors.divider).margin({ left: Tokens.spaceL })
 
                 Row({ space: Tokens.spaceS }) {
-                  SymbolGlyph($r('sys.symbol.pin')).fontSize('16vp').fontColor([Colors.link])
+                  SymbolGlyph($r('sys.symbol.pin')).fontSize(Tokens.interfaceFontVp(16, this.env.fontScale)).fontColor([Colors.link])
                   Text(tr('personal_agent_settings_pin'))
                     .fontSize(Tokens.typeSize('secondary', this.isCompact))
                     .minFontScale(Tokens.typeMinScale('secondary'))
@@ -538,6 +616,7 @@ export struct PersonalAgentsSheet {
                   Toggle({ type: ToggleType.Switch, isOn: isPersonalAgentPinned(this.prefs, this.activeSession.id) })
                     .enabled(!this.pinSaving)
                     .selectedColor(Colors.action)
+                    .accessibilityText(tr('personal_agent_settings_pin'))
                     .onChange((value: boolean) => {
                       if (value !== isPersonalAgentPinned(this.prefs, this.activeSession!.id)) {
                         this.togglePin(this.activeSession!).catch(() => undefined);
@@ -583,11 +662,12 @@ export struct PersonalAgentsSheet {
                     }
                     .layoutWeight(1)
                     .alignItems(HorizontalAlign.Start)
-                    SymbolGlyph(Symbols.expand).fontSize('12vp').fontColor([Colors.tertiary])
+                    SymbolGlyph(Symbols.expand).fontSize(Tokens.interfaceFontVp(12, this.env.fontScale)).fontColor([Colors.tertiary])
                   }
                   .width('100%')
                   .constraintSize({ minHeight: Tokens.controlTouch })
                   .padding({ left: Tokens.spaceL, right: Tokens.spaceL, top: Tokens.spaceS, bottom: Tokens.spaceS })
+                  .accessibilityText(tr('personal_agent_settings_account_settings'))
                   .onClick(() => {
                     Haptics.tap();
                     this.settingsExtensionOpen = true;
@@ -701,6 +781,11 @@ export struct PersonalAgentsSheet {
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
             .layoutWeight(1)
+          if (!hidden && isPersonalAgentPinned(this.prefs, session.id)) {
+            SymbolGlyph($r('sys.symbol.pin'))
+              .fontSize(Tokens.interfaceFontVp(12, this.env.fontScale))
+              .fontColor([Colors.link])
+          }
           if (session.provider) {
             PersonaStatusPill({ tone: 'neutral', label: session.provider })
           }
@@ -763,6 +848,11 @@ export struct PersonalAgentsSheet {
     .width('100%')
     .padding({ left: Tokens.spaceL, right: Tokens.spaceM, top: Tokens.spaceM, bottom: Tokens.spaceM })
     .alignItems(VerticalAlign.Center)
+    .accessibilityText(
+      hidden
+        ? this.sessionTitle(session)
+        : this.sessionTitle(session) + (isPersonalAgentPinned(this.prefs, session.id) ? ' · ' + tr('personal_agent_settings_pin') : '')
+    )
     .onClick(() => {
       if (!hidden) {
         this.openSession(session).catch(() => undefined);
@@ -916,7 +1006,7 @@ export struct PersonalAgentsSheet {
             .onChange((v: string) => { this.replyDraft = v; })
             .onSubmit(() => { this.sendReply().catch(() => undefined); })
           Button({ type: ButtonType.Circle }) {
-            SymbolGlyph(Symbols.send).fontSize('18vp').fontColor([Colors.onAction])
+            SymbolGlyph(Symbols.send).fontSize(Tokens.interfaceFontVp(18, this.env.fontScale)).fontColor([Colors.onAction])
           }
           .width(Tokens.controlBar)
           .height(Tokens.controlBar)
@@ -989,7 +1079,7 @@ export struct PersonalAgentsSheet {
               .maxFontScale(Tokens.typeMaxScale('secondary'))
               .fontColor(Colors.secondary)
             Button(tr('retry'), { type: ButtonType.Capsule })
-              .constraintSize({ minHeight: Tokens.controlCompact })
+              .constraintSize({ minHeight: Tokens.controlBar })
               .fontSize(Tokens.typeSize('buttonSecondary', this.isCompact))
               .minFontScale(Tokens.typeMinScale('buttonSecondary'))
               .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
@@ -1021,7 +1111,7 @@ export struct PersonalAgentsSheet {
                       Divider().strokeWidth(Tokens.divider).color(Colors.divider).margin({ left: 64 })
                     }
                     this.sessionRow(session, false)
-                  }, (session: PersonalAgentSession) => session.id + ':' + String(session.unreadCount) + ':' + session.previewText)
+                  }, (session: PersonalAgentSession) => session.id + ':' + (isPersonalAgentPinned(this.prefs, session.id) ? 'p' : 'n') + ':' + String(session.unreadCount) + ':' + session.previewText)
                 }
                 .width('100%')
                 .backgroundColor(Colors.surface)
@@ -1044,7 +1134,7 @@ export struct PersonalAgentsSheet {
                         .fontColor(Colors.secondary)
                         .layoutWeight(1)
                       SymbolGlyph(this.showHidden ? Symbols.down : Symbols.expand)
-                        .fontSize('12vp')
+                        .fontSize(Tokens.interfaceFontVp(12, this.env.fontScale))
                         .fontColor([Colors.secondary])
                     }
                     .width('100%')
@@ -1089,7 +1179,15 @@ export struct PersonalAgentsSheet {
         }
       }
       Column().width(0).height(0)
-        .bindSheet($$this.settingsOpen, this.conversationSettingsSheet(), { showClose: false, dragBar: false, backgroundColor: Colors.sheetBackground })
+        .bindSheet($$this.settingsOpen, this.conversationSettingsSheet(), {
+          showClose: false,
+          dragBar: false,
+          backgroundColor: Colors.sheetBackground,
+          onDisappear: () => {
+            this.settingsOpen = false;
+            this.settingsExtensionOpen = false;
+          }
+        })
     }
     .width('100%')
     .height('100%')
@@ -1098,7 +1196,15 @@ export struct PersonalAgentsSheet {
       const w = Number(area.width);
       if (Number.isFinite(w) && w > 0 && Math.abs(w - this.paneWidth) > 0.5) this.paneWidth = w;
     })
-    .bindSheet($$this.forwardPickerOpen, this.forwardPickerSheet(), { showClose: false, dragBar: false, backgroundColor: Colors.sheetBackground })
+    .bindSheet($$this.forwardPickerOpen, this.forwardPickerSheet(), {
+      showClose: false,
+      dragBar: false,
+      backgroundColor: Colors.sheetBackground,
+      onDisappear: () => {
+        this.forwardPickerOpen = false;
+        if (this.localForward.isChoosing(this.model)) this.localForward.cancelPicker();
+      }
+    })
     .id('personal.agents.sheet')
   }
 }

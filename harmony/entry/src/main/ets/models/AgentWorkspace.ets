@@ -1543,7 +1543,11 @@ export class AgentWorkspace {
         try {
           const archived = await owner.archives.read(path => snapshot.repo.call(path), owner.profile.id || '', owner.profile.manager, machineId, current);
           if (!current()) return;
-          rows.push(...archived);
+          archived.forEach((row: ResourceRow) => {
+            if (shouldShowBotmuxSessionInAgents(row.data(), owner.showBotmux, owner.showBotmuxSupported, owner.demo)) {
+              rows.push(row);
+            }
+          });
         } catch (failure) { if (this.ownerActive(snapshot)) this.fail(failure as Error); }
       }
       if (!this.loadCurrent(client, revision) || request !== this.historyRequest || machine !== this.machineFilter) return;

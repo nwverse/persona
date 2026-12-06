@@ -226,7 +226,10 @@ const {
   personalAgentForwardLink,
   personalAgentAccountState,
   personalAgentProviderLabel,
-  findPersonalAgentAccountsUIPage
+  findPersonalAgentAccountsUIPage,
+  isPersonalAgentPrefsUnsupportedStatus,
+  personalAgentPrefsLocalKey,
+  sortPersonalAgentSessionsByPin
 } = await import('../entry/src/main/ets/core/PersonalAgents.ts');
 
 const {
@@ -337,11 +340,17 @@ test('1. TurnChanges pure helpers and ClientModel gating hide Changed files unti
   assert.equal(model.turnChangesShown, true);
   assert.equal(model.messages[0].turnChanges.files[0].path, 'a.ts');
 
-  // Failed write restores previous state and retries cleanly
+  // Cannot write when turnChangesCanWrite is false (including read-only or cached value before hub responds)
+  model.turnChangesCanWrite = false;
+  assert.equal(await model.setTurnChangesShown(false), false);
+  assert.equal(model.turnChangesShown, true);
+  model.turnChangesCanWrite = true;
+
+  // Failed write restores previous state, records trError-safe key, and retries cleanly
   failPut = true;
   assert.equal(await agentForm.setTurnChangesShown(model, false), false);
   assert.equal(model.turnChangesShown, true);
-  assert.ok(model.turnChangesError.length > 0);
+  assert.equal(model.turnChangesError, 'failed');
   failPut = false;
   assert.equal(await agentForm.retryTurnChanges(model), true);
   assert.equal(model.turnChangesShown, false);
@@ -355,6 +364,11 @@ test('1. TurnChanges pure helpers and ClientModel gating hide Changed files unti
   assert.equal(model.turnChangesShown, null);
   assert.equal(model.turnChangesCanWrite, false);
   assert.equal(await model.setTurnChangesShown(true), false);
+
+  const agentSettingsPageSrc = readFileSync(new URL('../entry/src/main/ets/components/PhoneAgentSettingsPage.ets', import.meta.url), 'utf8');
+  assert.match(agentSettingsPageSrc, /this\.model\.turnChangesConnected|this\.model\.turnChangesCanWrite/);
+  assert.doesNotMatch(agentSettingsPageSrc, /this\.model\.turnChangesCanWrite \|\| this\.model\.turnChangesShown !== null/);
+  assert.match(agentSettingsPageSrc, /trError\(this\.model\.turnChangesError\)/);
 });
 
 test('2. BotMux visibility (show_botmux) and transcript format live in Agents settings & filter AgentWorkspace', async () => {
@@ -492,6 +506,13 @@ test('3. Personal Agent chats parse extension/model, prefs pin, web URL, account
   prefs = togglePersonalAgentPin(prefs, session.id);
   assert.equal(isPersonalAgentPinned(prefs, session.id), true);
   assert.deepEqual(prefs.raw.assign, { a: 'sec-1' });
+  const unpinnedSession = parsePersonalAgentSession({ id: 'pac:unpinned', source: 'pac', sessionKey: 'unpinned', provider: 'muse', title: 'Newer', rankTimeMs: 1900000000000 });
+  const sorted = sortPersonalAgentSessionsByPin([unpinnedSession, session], prefs);
+  assert.deepEqual(sorted.map((s) => s.id), [session.id, 'pac:unpinned']);
+  assert.equal(isPersonalAgentPrefsUnsupportedStatus(404), true);
+  assert.equal(isPersonalAgentPrefsUnsupportedStatus(405), true);
+  assert.equal(isPersonalAgentPrefsUnsupportedStatus(500), false);
+  assert.equal(personalAgentPrefsLocalKey('hub-1'), 'personal-agents-prefs:hub-1');
   prefs = togglePersonalAgentPin(prefs, session.id);
   assert.equal(isPersonalAgentPinned(prefs, session.id), false);
 
@@ -547,6 +568,10 @@ test('3. Personal Agent chats parse extension/model, prefs pin, web URL, account
   assert.match(sheetSrc, /personal\.agents\.settings\.account/);
   assert.match(sheetSrc, /personal\.agents\.settings\.web/);
   assert.match(sheetSrc, /personal\.agents\.settings\.remove/);
+  assert.match(sheetSrc, /if \(this\.forwardState\)\s*\{\s*this\.forwardState\.startExternalForward/);
+  assert.match(sheetSrc, /@Monitor\('localForward\.choosing'\)/);
+  assert.match(sheetSrc, /isPersonalAgentPrefsUnsupportedStatus/);
+  assert.match(sheetSrc, /this\.replyDraft = ''/);
 });
 
 test('4. Hub conversation_order sorts Recent & All Chats, serializes moves/steps, handles legacy hubs, and resets with Undo', async () => {
@@ -631,14 +656,47 @@ test('4. Hub conversation_order sorts Recent & All Chats, serializes moves/steps
   assert.equal(model.error, CONVERSATION_ORDER_UNSUPPORTED);
   assert.deepEqual(model.conversationOrder, []);
 
+  // Optimistic update before PUT settles + stale refreshCurrent cannot overwrite newer save
+  let resolveSlowSessions;
+  let releasePut;
+  const staleModel = createClient();
+  const staleRepo = makeRepo(async (path, method) => {
+    const basePath = path.split('?')[0];
+    if (basePath === '/api/v1/sessions') {
+      return new Promise((res) => { resolveSlowSessions = res; });
+    }
+    if (basePath === '/api/v1/assistant') {
+      if (method === 'PUT') {
+        return new Promise((res) => { releasePut = res; });
+      }
+      return { main: 'main', machine_id: 'm1', manager: 'work', conversation_order: ['c1', 'c2'], conversations: [] };
+    }
+    return {};
+  });
+  attachRepo(staleModel, staleRepo);
+  staleModel.features = ['sessions_list'];
+  const refreshP = staleModel.refresh();
+  for (let i = 0; i < 4; i++) await Promise.resolve();
+  assert.deepEqual(staleModel.conversationOrder, ['c1', 'c2']);
+  const saveP = staleModel.saveConversationOrder(['c3', 'c1']);
+  assert.deepEqual(staleModel.conversationOrder, ['c3', 'c1'], 'optimistic order visible immediately before awaiting network');
+  resolveSlowSessions([]);
+  await refreshP;
+  assert.deepEqual(staleModel.conversationOrder, ['c3', 'c1'], 'slow refresh must not clobber newer pending order');
+  releasePut({ conversation_order: ['c3', 'c1'] });
+  assert.equal(await saveP, true);
+  assert.deepEqual(staleModel.conversationOrder, ['c3', 'c1']);
+
   const allChatsSrc = readFileSync(new URL('../entry/src/main/ets/components/PhoneAllChats.ets', import.meta.url), 'utf8');
   const indexSrc = readFileSync(new URL('../entry/src/main/ets/pages/Index.ets', import.meta.url), 'utf8');
   const menuSrc = readFileSync(new URL('../entry/src/main/ets/components/PhoneRecentChatMenu.ets', import.meta.url), 'utf8');
   assert.match(allChatsSrc, /\.onMove\(/);
   assert.match(allChatsSrc, /all_chats\.action\.move_up/);
   assert.match(allChatsSrc, /all_chats\.action\.reset_order/);
+  assert.match(allChatsSrc, /this\.rows\.length > 1 \|\| this\.model\.conversationOrder\.length > 0/);
   assert.match(menuSrc, /recent\.action\.move_up/);
   assert.match(indexSrc, /recentChatMenu/);
+  assert.match(indexSrc, /canReorderRecentChat\(this\.model, binding\.value, this\.conversationRowBindings\.length\)/);
   assert.match(indexSrc, /model\.conversationOrder/);
 });
 
@@ -690,6 +748,20 @@ test('5. Cold-launch sessions_list hydrates Assistant history immediately from /
   resolveSessions([]);
   await Promise.all([h1, h2]);
   assert.equal(sessionCallCount, 1, 'duplicate .hello frames coalesce onto one initial sessions_list hydration');
+
+  // Repeated .hello on the same (generation, scope) skips redundant full hydration
+  await model.hydrateSessionListAfterHello(g, s);
+  assert.equal(sessionCallCount, 1, 'completed initial hydration is not repeated for the same generation and scope');
+
+  // New generation hydrates again cleanly
+  resolveSessions = undefined;
+  const g2 = g + 1;
+  model.generation = g2;
+  const h3 = model.hydrateSessionListAfterHello(g2, s);
+  for (let i = 0; i < 6; i++) await Promise.resolve();
+  assert.equal(sessionCallCount, 2);
+  resolveSessions([]);
+  await h3;
 });
 
 test('6. Wave 38B 4-locale string catalogs stay in strict parity without duplicating base string.json keys', () => {

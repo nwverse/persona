@@ -344,6 +344,7 @@ struct Index {
   @Local sidebarTaskHistory: SidebarTaskHistory = new SidebarTaskHistory();
   @Local directionRowBindings: BoundRow<ResourceRow>[] = [];
   @Local conversationRowBindings: BoundRow<ResourceRow>[] = [];
+  @Local private recentOrderSnapRev: number = 0;
   private conversationBindingOwner: Object | undefined;
   private conversationBindingScope: string = '';
   @Local visibilityEpoch: number = 0;
@@ -4261,9 +4262,11 @@ struct Index {
         }
         if (this.recentExpanded || this.drawerSearch) ForEach(this.conversationRowBindings, (binding: BoundRow<ResourceRow>) => {
           this.drawerChat(binding,'spaces.recent.')
-        }, (binding: BoundRow<ResourceRow>) => binding.key)
+        }, (binding: BoundRow<ResourceRow>) => binding.key + ':' + (canReorderRecentChat(this.model, binding.value, this.conversationRowBindings.length) ? '1' : '0') + ':' + String(this.recentOrderSnapRev))
           .onMove(this.drawerSearch ? undefined : (from: number, to: number): void => {
-            moveRecentConversation(this.model, this.conversationRowBindings, from, to).catch(() => {});
+            moveRecentConversation(this.model, this.conversationRowBindings, from, to).then((ok: boolean) => {
+              if (!ok) { this.recentOrderSnapRev++; this.syncConversationRows(); }
+            }).catch(() => { this.recentOrderSnapRev++; this.syncConversationRows(); });
           })
         ListItem() {
           Row({ space: 16 }) {
@@ -4705,9 +4708,11 @@ struct Index {
             .onVisibleAreaChange([0, 1], (visible: boolean, ratio: number) => { this.rowVisibility.set(this.model.scope() + this.model.target(binding.value), visible ? ratio : 0); if (this.model.target() === this.model.target(binding.value)) this.visibilityEpoch++; })
             .onDisAppear(() => { this.rowVisibility.delete(this.model.scope() + this.model.target(binding.value)); this.visibilityEpoch++; }).onClick(() => this.openRow(binding.value))
         }
-      }, (binding: BoundRow<ResourceRow>) => binding.key)
+      }, (binding: BoundRow<ResourceRow>) => binding.key + ':' + (canReorderRecentChat(this.model, binding.value, this.conversationRowBindings.length) ? '1' : '0') + ':' + String(this.recentOrderSnapRev))
         .onMove((from: number, to: number): void => {
-          moveRecentConversation(this.model, this.conversationRowBindings, from, to).catch(() => {});
+          moveRecentConversation(this.model, this.conversationRowBindings, from, to).then((ok: boolean) => {
+            if (!ok) { this.recentOrderSnapRev++; this.syncConversationRows(); }
+          }).catch(() => { this.recentOrderSnapRev++; this.syncConversationRows(); });
         })
       }.backgroundColor(Color.Transparent)
       ListItem() {
@@ -6761,8 +6766,14 @@ struct Index {
         return true;
       })
   }
+  private forwardSourceModel(): ClientModel {
+    return this.chatForward.isChoosing(this.model) ? this.model : this.detailModel;
+  }
+  private isForwardChoosing(): boolean {
+    return this.chatForward.isChoosing(this.detailModel) || this.chatForward.isChoosing(this.model);
+  }
   private closeForwardNavigation(): boolean {
-    if (this.chatForward.isChoosing(this.detailModel)) { this.chatForward.cancelPicker(); return true; }
+    if (this.isForwardChoosing()) { this.chatForward.cancelPicker(); return true; }
     if (this.chatForward.isPicking(this.detailModel)) { this.chatForward.end(); return true; }
     return false;
   }
@@ -6771,7 +6782,7 @@ struct Index {
     if (visible && visible.before && !visible.now && this.sheetKind==='newagent') this.chatForward.clearNew();
   }
   @Builder forwardPickerContent() {
-    PhoneChatForwardPicker({source:this.detailModel,state:this.chatForward,onTarget:(row:ResourceRow):void => this.openPickedChat(row),
+    PhoneChatForwardPicker({source:this.forwardSourceModel(),state:this.chatForward,onTarget:(row:ResourceRow):void => this.openPickedChat(row),
       onNewAgent:():void => { if (this.chatForward.newFor(this.model)) void this.prepareAgent(undefined,undefined,true); }})
   }
   onBackPress(): boolean {
@@ -7366,11 +7377,11 @@ struct Index {
     Column().width(0).height(0).bindSheet($$this.activityVisible, this.backgroundActivitySheet(), {
       height: '97.4%', preferType: SheetType.BOTTOM, dragBar: false, showClose: false,
       onDisappear: () => { this.activityVisible = false; this.activityRow = undefined; } })
-    Column().width(0).height(0).bindSheet(this.chatForward.isChoosing(this.detailModel),this.forwardPickerContent(),{
+    Column().width(0).height(0).bindSheet(this.isForwardChoosing(),this.forwardPickerContent(),{
       height:forwardRestingDetent,detents:[forwardRestingDetent,SheetSize.LARGE],
       detentSelection:this.chatForward.expanded ? SheetSize.LARGE : forwardRestingDetent,
       preferType:SheetType.BOTTOM,dragBar:true,showClose:false,
-      onDisappear:():void => { if (this.chatForward.isChoosing(this.detailModel)) this.chatForward.cancelPicker(); }})
+      onDisappear:():void => { if (this.isForwardChoosing()) this.chatForward.cancelPicker(); }})
     Column().width(0).height(0).bindSheet(this.inChatScreenOpen && !this.wide() && !!this.inChatScreenRow && (this.shownName === 'session' || this.shownName === 'conversation'), this.inChatScreenPanelContent(true), {
       height: SheetSize.LARGE,
       preferType: SheetType.BOTTOM,

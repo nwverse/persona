@@ -3,7 +3,7 @@ import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironm
 import { Colors } from '../design/Colors';
 import { SelectStyles } from '../design/Controls';
 import { PhoneSectionTitle, PhoneStyle } from '../design/PhoneStyle';
-import { tr } from '../design/Strings';
+import { tr, trError } from '../design/Strings';
 import { ClientModel } from '../models/ClientModel';
 import { PhoneAgentSettings, AgentSettingTextDraft, agentSettingValue, cleanAgentFolder, FOLLOW_FIELDS } from '../models/PhoneAgentSettings';
 import { ResourceRow, Wire } from '../models/Wire';
@@ -275,8 +275,9 @@ export struct PhoneAgentSettingsPage {
             }.layoutWeight(1).alignItems(HorizontalAlign.Start)
             Toggle({type:ToggleType.Switch,isOn:this.model.turnChangesShown === true})
               .enabled(!this.model.turnChangesUnsupported && !this.model.turnChangesSaving && this.model.connected &&
-                (this.model.turnChangesCanWrite || this.model.turnChangesShown !== null))
+                this.model.turnChangesCanWrite)
               .selectedColor(Colors.action)
+              .accessibilityText(tr('agents_turn_changes_card'))
               .onChange((v:boolean) => {
                 if (this.model.turnChangesShown === null && !v) return;
                 if (v !== (this.model.turnChangesShown === true)) {
@@ -297,13 +298,15 @@ export struct PhoneAgentSettingsPage {
           }
           if (this.model.turnChangesError) {
             Row({space:8}) {
-              Text(this.model.turnChangesError)
+              Text(trError(this.model.turnChangesError))
                 .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
                 .minFontScale(Tokens.typeMinScale('caption'))
                 .maxFontScale(Tokens.typeMaxScale('caption'))
                 .fontColor(Colors.danger).layoutWeight(1)
               Button(tr('retry'), {type:ButtonType.Normal})
                 .buttonStyle(ButtonStyleMode.TEXTUAL)
+                .constraintSize({minHeight:Tokens.controlBar})
+                .padding({left:Tokens.spaceM,right:Tokens.spaceM})
                 .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
                 .minFontScale(Tokens.typeMinScale('caption'))
                 .maxFontScale(Tokens.typeMaxScale('caption'))
@@ -331,6 +334,7 @@ export struct PhoneAgentSettingsPage {
             Toggle({type:ToggleType.Switch,isOn:this.model.showBotmux})
               .enabled(!this.model.agentsDisplaySaving && this.model.connected)
               .selectedColor(Colors.action)
+              .accessibilityText(tr('agents_show_botmux'))
               .onChange((v:boolean) => {
                 if (v !== this.model.showBotmux) {
                   this.form.setShowBotmux(this.model, v).catch(() => undefined);
@@ -354,6 +358,7 @@ export struct PhoneAgentSettingsPage {
               }.layoutWeight(1).alignItems(HorizontalAlign.Start)
               Toggle({type:ToggleType.Switch,isOn:this.model.botmuxDisplayMode === 'all'})
                 .selectedColor(Colors.action)
+                .accessibilityText(tr('agents_show_raw_botmux'))
                 .onChange((v:boolean) => {
                   const next = v ? 'all' : 'decode';
                   if (next !== this.model.botmuxDisplayMode) {

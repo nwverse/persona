@@ -58,6 +58,7 @@ export struct PhoneAllChats {
   @Local private batchSelection: BatchSelectionState = createBatchSelectionState();
   @Local private batchBusy: boolean = false;
   @Local private reordering: boolean = false;
+  @Local private orderSnapRev: number = 0;
   @Local private shiftHeld: boolean = false;
   @Local private focusedRowIndex: number = -1;
   private timer: number = -1;
@@ -120,16 +121,27 @@ export struct PhoneAllChats {
     const id = row.session || row.id;
     Haptics.selection();
     const ok = await this.model.stepConversation(id, step, this.shownSessionIds());
-    if (!ok) this.reportOrderFailure();
+    if (!ok) {
+      this.orderSnapRev++;
+      this.reportOrderFailure();
+    }
   }
   private async handleDragMove(from: number, to: number): Promise<void> {
     if (this.batchSelection.active) return;
     const fromRow = this.rows[from]?.value;
     const toRow = this.rows[to]?.value;
-    if (!fromRow || !toRow || this.isBackgroundSupervisorRow(fromRow) || this.isBackgroundSupervisorRow(toRow)) return;
+    if (!fromRow || !toRow || this.isBackgroundSupervisorRow(fromRow) || this.isBackgroundSupervisorRow(toRow)) {
+      this.orderSnapRev++;
+      this.bindRows(this.model, this.scope);
+      return;
+    }
     Haptics.selection();
     const ok = await this.model.moveConversation(this.shownSessionIds(), from, to);
-    if (!ok) this.reportOrderFailure();
+    if (!ok) {
+      this.orderSnapRev++;
+      this.bindRows(this.model, this.scope);
+      this.reportOrderFailure();
+    }
   }
   private async resetOrderToActivityTime(): Promise<void> {
     Haptics.tap();
@@ -528,7 +540,7 @@ export struct PhoneAllChats {
         Row({ space: Tokens.spaceXs }) {
           Button({ type: ButtonType.Circle }) {
             SymbolGlyph(Symbols.up)
-              .fontSize('13vp')
+              .fontSize(Tokens.interfaceFontVp(13, this.env.fontScale))
               .fontColor([this.shownSessionIds().indexOf(binding.value.session || binding.value.id) > 0 ? Colors.ink : Colors.tertiary])
           }
           .width(30).height(30).padding(0).backgroundColor(Colors.control)
@@ -540,7 +552,7 @@ export struct PhoneAllChats {
 
           Button({ type: ButtonType.Circle }) {
             SymbolGlyph(Symbols.down)
-              .fontSize('13vp')
+              .fontSize(Tokens.interfaceFontVp(13, this.env.fontScale))
               .fontColor([this.shownSessionIds().indexOf(binding.value.session || binding.value.id) >= 0 &&
                 this.shownSessionIds().indexOf(binding.value.session || binding.value.id) < this.rows.length - 1 ? Colors.ink : Colors.tertiary])
           }
@@ -624,22 +636,25 @@ export struct PhoneAllChats {
         .id('all_chats.action.move')
       if (this.actions.canChangeChat(target)) MenuItem({content:tr('archive'),symbolStartIcon:new SymbolGlyphModifier($r('sys.symbol.archivebox'))})
         .onClick(() => { Haptics.selection(); this.actions.archive(target).catch(() => {}); }).id('all_chats.action.archive')
-      if (this.rows.length > 1 && this.actions.row(target) && !this.isBackgroundSupervisorRow(this.actions.row(target)!)) {
+      if ((this.rows.length > 1 || this.model.conversationOrder.length > 0) && this.actions.row(target) &&
+          !this.isBackgroundSupervisorRow(this.actions.row(target)!)) {
         MenuItemGroup() {
-          MenuItem({ content: tr('conversation_order_move_up'), symbolStartIcon: new SymbolGlyphModifier(Symbols.up) })
-            .enabled(this.shownSessionIds().indexOf(target.session) > 0)
-            .onClick(() => {
-              const row = this.actions.row(target);
-              if (row) this.stepRowOrder(row, -1).catch(() => {});
-            })
-            .id('all_chats.action.move_up')
-          MenuItem({ content: tr('conversation_order_move_down'), symbolStartIcon: new SymbolGlyphModifier(Symbols.down) })
-            .enabled(this.shownSessionIds().indexOf(target.session) >= 0 && this.shownSessionIds().indexOf(target.session) < this.rows.length - 1)
-            .onClick(() => {
-              const row = this.actions.row(target);
-              if (row) this.stepRowOrder(row, 1).catch(() => {});
-            })
-            .id('all_chats.action.move_down')
+          if (this.rows.length > 1) {
+            MenuItem({ content: tr('conversation_order_move_up'), symbolStartIcon: new SymbolGlyphModifier(Symbols.up) })
+              .enabled(this.shownSessionIds().indexOf(target.session) > 0)
+              .onClick(() => {
+                const row = this.actions.row(target);
+                if (row) this.stepRowOrder(row, -1).catch(() => {});
+              })
+              .id('all_chats.action.move_up')
+            MenuItem({ content: tr('conversation_order_move_down'), symbolStartIcon: new SymbolGlyphModifier(Symbols.down) })
+              .enabled(this.shownSessionIds().indexOf(target.session) >= 0 && this.shownSessionIds().indexOf(target.session) < this.rows.length - 1)
+              .onClick(() => {
+                const row = this.actions.row(target);
+                if (row) this.stepRowOrder(row, 1).catch(() => {});
+              })
+              .id('all_chats.action.move_down')
+          }
           if (this.model.conversationOrder.length > 0) {
             MenuItem({ content: tr('conversation_order_reset'), symbolStartIcon: new SymbolGlyphModifier($r('sys.symbol.clock')) })
               .onClick(() => { this.resetOrderToActivityTime().catch(() => {}); })
@@ -698,7 +713,7 @@ export struct PhoneAllChats {
         ListItem() { this.filters() }
         ForEach(this.rows,(binding:BoundRow<ResourceRow>) => {
           this.listItem(binding,new ChatActionTarget(this.model,binding.value))
-        },(binding:BoundRow<ResourceRow>) => binding.key + ':' + (this.batchSelection.active ? 's' : 'n') + ':' + (this.reordering ? 'r' : 'v') + ':' + (isBatchItemSelected(this.batchSelection, binding.key) ? '1' : '0') + ':' + (this.focusedChatKey() === binding.key ? 'f' : '0'))
+        },(binding:BoundRow<ResourceRow>) => binding.key + ':' + (this.batchSelection.active ? 's' : 'n') + ':' + (this.reordering ? 'r' : 'v') + ':' + (isBatchItemSelected(this.batchSelection, binding.key) ? '1' : '0') + ':' + (this.focusedChatKey() === binding.key ? 'f' : '0') + ':' + String(this.orderSnapRev))
           .onMove(this.batchSelection.active ? undefined : (from: number, to: number): void => {
             this.handleDragMove(from, to).catch(() => {});
           })

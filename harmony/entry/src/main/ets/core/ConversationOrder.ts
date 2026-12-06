@@ -209,8 +209,8 @@ export class ConversationOrderCoordinator {
 
     try {
       await run;
-      keep(savedOrder);
       if (this.revision === mine) this.pendingState = undefined;
+      keep(savedOrder);
       return { outcome: 'saved', order: savedOrder };
     } catch (error) {
       if (this.revision !== mine) {

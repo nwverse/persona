@@ -373,6 +373,29 @@ export function isPersonalAgentPinned(prefs: PersonalAgentPrefsState, id: string
   return prefs.pins.includes(id);
 }
 
+export function isPersonalAgentPrefsUnsupportedStatus(status: number): boolean {
+  return status === 404 || status === 405;
+}
+
+export function personalAgentPrefsLocalKey(hubId: string): string {
+  const id = (hubId || '').trim();
+  return id ? 'personal-agents-prefs:' + id : 'personal-agents-prefs';
+}
+
+export function sortPersonalAgentSessionsByPin(
+  sessions: readonly PersonalAgentSession[],
+  prefs: PersonalAgentPrefsState
+): PersonalAgentSession[] {
+  if (!prefs.pins.length || sessions.length <= 1) return sessions.slice();
+  const pinned: PersonalAgentSession[] = [];
+  const rest: PersonalAgentSession[] = [];
+  for (const session of sessions) {
+    if (isPersonalAgentPinned(prefs, session.id)) pinned.push(session);
+    else rest.push(session);
+  }
+  return pinned.concat(rest);
+}
+
 export function togglePersonalAgentPin(prefs: PersonalAgentPrefsState, id: string): PersonalAgentPrefsState {
   const nextPins = prefs.pins.includes(id)
     ? prefs.pins.filter((entry: string) => entry !== id)
