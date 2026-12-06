@@ -123,12 +123,16 @@ func TestWebBundleReviewerCatalogPrefersAssistantAndFallsBack(t *testing.T) {
 		{assistantwire.ModelBinding{Provider: "launcher.external"}, "launcher.api", ""},
 	} {
 		c := webbundlereview.NewCatalog(tc.preferred)
-		c.Offer(extwire.WebBundleReviewOption{WebBundleReviewerSelection: extwire.WebBundleReviewerSelection{Provider: "launcher.codex", Model: "codex-default"}, Label: "Codex"}, false,
+		c.Offer(extwire.WebBundleReviewOption{
+			WebBundleReviewerSelection: extwire.WebBundleReviewerSelection{Provider: "launcher.codex", Model: "codex-default"},
+			Label:                      "Codex", Agent: "codex", MachineID: machine,
+			Models: []extwire.WebBundleReviewModel{{ID: "codex-default"}, {ID: "chosen-model"}},
+		},
 			func(b extwire.WebBundleReviewerSelection) (wireids.MachineID, webbundlereview.Run, error) {
 				return webbundlereview.LocalReviewer(fleet, "fixture-manager", machine, "codex",
 					[]proto.ProviderModel{{ID: "codex-default", Efforts: []string{"high"}}}, b, "en")
 			})
-		c.Offer(extwire.WebBundleReviewOption{WebBundleReviewerSelection: extwire.WebBundleReviewerSelection{Provider: "launcher.api", Model: "api-default"}, Label: "API provider"}, true,
+		c.Offer(extwire.WebBundleReviewOption{WebBundleReviewerSelection: extwire.WebBundleReviewerSelection{Provider: "launcher.api", Model: "api-default"}, Label: "API provider", Direct: true},
 			func(b extwire.WebBundleReviewerSelection) (wireids.MachineID, webbundlereview.Run, error) {
 				return webbundlereview.APIReviewer(ctx, nil, "fixture-manager", b, "en", func(context.Context) (ai.Config, error) {
 					return ai.Config{BaseURL: "https://fixture.example", Model: b.Model, APIKey: "fixture-key", ReasoningEffort: b.Effort}, nil
@@ -138,6 +142,13 @@ func TestWebBundleReviewerCatalogPrefersAssistantAndFallsBack(t *testing.T) {
 		i := slices.IndexFunc(opts, func(o extwire.WebBundleReviewOption) bool { return o.Default })
 		if i < 0 || opts[i].Provider != tc.want || len(opts) != 2 || tc.want == "launcher.codex" && (opts[i].Model != "chosen-model" || opts[i].Effort != "ultra") {
 			t.Fatalf("catalog for %+v: %+v", tc.preferred, opts)
+		}
+		if local := opts[0]; local.Agent != "codex" || local.Direct || local.MachineID != machine || len(local.Models) != 2 ||
+			local.Models[0].Default != (local.Model == "codex-default") || local.Models[1].Default != (local.Model == "chosen-model") {
+			t.Fatalf("catalog lost the local metadata or its effective default: %+v", local)
+		}
+		if api := opts[1]; !api.Direct || api.MachineID != "" || len(api.Models) != 1 || api.Models[0].ID != "api-default" || !api.Models[0].Default {
+			t.Fatalf("catalog lost the direct metadata or its fallback model: %+v", api)
 		}
 		if mid, run, err := c.Select(nil); err != nil || run == nil || mid != tc.machine {
 			t.Fatalf("automatic reviewer: %q %v", mid, err)
@@ -190,7 +201,7 @@ func TestWebBundleReviewDispatchesExplicitLocalSelection(t *testing.T) {
 			catalog := webbundlereview.NewCatalog(assistantwire.ModelBinding{})
 			catalog.Offer(extwire.WebBundleReviewOption{WebBundleReviewerSelection: extwire.WebBundleReviewerSelection{
 				Provider: provider, Model: "fixture-default", Effort: tc.defaultEffort,
-			}}, false, func(b extwire.WebBundleReviewerSelection) (wireids.MachineID, webbundlereview.Run, error) {
+			}}, func(b extwire.WebBundleReviewerSelection) (wireids.MachineID, webbundlereview.Run, error) {
 				return webbundlereview.LocalReviewer(fleet, manager, computer, tc.agent, models, b, "en")
 			})
 			machine, run, err := catalog.Select(&extwire.WebBundleReviewerSelection{Provider: provider, Model: tc.model, Effort: tc.effort})
@@ -199,6 +210,13 @@ func TestWebBundleReviewDispatchesExplicitLocalSelection(t *testing.T) {
 			}
 			if result := run(t.Context(), job); result.Verdict != extwire.WebBundlePass {
 				t.Fatalf("review result: %+v", result)
+			}
+			if tc.agent == "agy" {
+				_, _, err := catalog.Select(&extwire.WebBundleReviewerSelection{Provider: provider, Model: "gemini-orchestrator"})
+				var rpcErr *rpc.Error
+				if !errors.As(err, &rpcErr) || rpcErr.Code != extwire.CodeWebBundleInvalidReviewer {
+					t.Fatalf("Orchestrator review accepted: %v", err)
+				}
 			}
 		})
 	}

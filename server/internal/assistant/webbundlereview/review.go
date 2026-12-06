@@ -59,7 +59,7 @@ func APIReviewer(ctx context.Context, fleet Fleet, manager string, selection ext
 	if err != nil || cfg.RunLauncher != "" || !cfg.Configured() {
 		return "", nil, unavailableReviewer()
 	}
-	if selection.Effort != "" && !supportedAPIEffort(cfg, selection.Effort) {
+	if selection.Effort != "" && !SupportsAPIEffort(cfg, selection.Effort) {
 		return "", nil, invalidReviewer()
 	}
 	if cfg.ViaMachine != "" {
@@ -90,8 +90,9 @@ func validAPIEffort(effort string) bool {
 	return effort == "" || effort == "off" || slices.Contains(proto.EffortWords, effort)
 }
 
-func supportedAPIEffort(cfg ai.Config, effort string) bool {
-	if cfg.ModelNoEffort || cfg.ReasoningEffort == "" {
+// SupportsAPIEffort checks an explicit review effort against the config resolved for that selection.
+func SupportsAPIEffort(cfg ai.Config, effort string) bool {
+	if !validAPIEffort(effort) || cfg.ModelNoEffort || cfg.ReasoningEffort == "" {
 		return false
 	}
 	// Older provider inventories list only positive efforts, with off
