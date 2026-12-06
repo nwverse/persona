@@ -136,11 +136,12 @@ function HtmlItem(p: {
   version: number;
   page: string;
   fallback: string;
+  cardTitle?: string;
   displayMode?: CardDisplayMode;
   intelligentUI?: boolean;
   lane2bEnabled?: boolean;
 }) {
-  return p.item.key ? <Suspense fallback={null}><HtmlCard {...p} /></Suspense> : <HtmlFallback text={p.fallback} title={p.item.title} />;
+  return p.item.key ? <Suspense fallback={null}><HtmlCard {...p} /></Suspense> : <HtmlFallback text={p.fallback} title={p.item.title || p.cardTitle} />;
 }
 
 // ── the card ──
@@ -423,11 +424,19 @@ export function CardBody({
   const replies = [...actions.values()].some((a) => a.reply);
   const hint = !keyed || !replies || answered || onLocalReply ? undefined : !registered ? "waiting" : !takesAnswers ? "unsupported" : undefined;
 
+  const displayedView = shown ?? view;
+  const singleHtmlCard = useMemo(() => {
+    if (!htmlRuns || !displayedView || stack.length > 0) return false;
+    if (density === "compact" && compactExpanded && !exportMode) return false;
+    const allItems = displayedView.sections.flatMap((s) => s.items);
+    return allItems.length === 1 && allItems[0]?.type === "html" && Boolean(allItems[0]?.key);
+  }, [htmlRuns, displayedView, stack.length, density, compactExpanded, exportMode]);
+
   // the pinned card draws its sections as a card without chrome does, in its own look (pinned-look.ts)
   const sectionsNode = (
     <PinnedCardLook.Provider value={!!pinned}>
     <ViewSections
-      view={shown ?? view}
+      view={displayedView}
       compact={pinned}
       unified={unified}
       values={values}
@@ -455,6 +464,7 @@ export function CardBody({
           version={version}
           page={page}
           fallback={fallbackText}
+          cardTitle={singleHtmlCard ? title : undefined}
           displayMode={initialMode}
           intelligentUI={intelligentUIOverride}
           lane2bEnabled={lane2bOverride}
@@ -465,7 +475,7 @@ export function CardBody({
   );
 
   const showModeButtons = intelligentUI && !exportMode && hasComplexVisual(raw) && !hasHtml(raw) && displayMode === "inline";
-  const showHeader = Boolean(title || stack.length > 0 || (density === "compact" && compactExpanded) || showModeButtons);
+  const showHeader = !singleHtmlCard && Boolean(title || stack.length > 0 || (density === "compact" && compactExpanded) || showModeButtons);
 
   // Whose card this is scopes what a graph's `key` keeps (lib/extension-owner.tsx): the conversation and the card's
   // key, so two cards' graphs never share one entry even when the same extension drew them.
