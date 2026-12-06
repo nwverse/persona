@@ -43,10 +43,6 @@
     {
       "name": "todo_conclusion_recommended",
       "value": "Recommended: {value}"
-    },
-    {
-      "name": "todo_decision_links_label",
-      "value": "References"
     }
   ]
 }

@@ -43,10 +43,6 @@
     {
       "name": "todo_conclusion_recommended",
       "value": "推奨：{value}"
-    },
-    {
-      "name": "todo_decision_links_label",
-      "value": "関連リンク"
     }
   ]
 }

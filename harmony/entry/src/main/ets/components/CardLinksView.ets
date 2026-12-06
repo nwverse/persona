@@ -126,7 +126,7 @@ export struct CardLinksView {
       .constraintSize({ maxWidth: '100%' })
     }
     .buttonStyle(ButtonStyleMode.TEXTUAL)
-    .constraintSize({ minHeight: Tokens.controlBar, maxWidth: '100%' })
+    .constraintSize({ minWidth: Tokens.controlBar, minHeight: Tokens.controlBar, maxWidth: '100%' })
     .padding({
       left: this.compact ? Tokens.spaceS : Tokens.spaceM,
       right: this.compact ? Tokens.spaceS : Tokens.spaceM,

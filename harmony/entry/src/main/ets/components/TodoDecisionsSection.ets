@@ -624,7 +624,7 @@ export struct TodoDecisionsSection {
                 if (idx < this.shown.length - 1) {
                   Divider().strokeWidth(Tokens.divider).color(Colors.divider)
                 }
-              }, (d: TodoDecision) => d.id + ':' + d.supersededBy + ':' + d.supersedesId + ':' + d.links.map((l: CardDeliverableLink) => l.url + '|' + l.label).join(','))
+              }, (d: TodoDecision) => d.id + ':' + d.supersededBy + ':' + d.supersedesId + ':' + d.links.map((l: CardDeliverableLink) => l.url + '|' + l.label + '|' + (l.knownKind || l.unknownKind)).join(','))
 
               if (this.hasMore) {
                 Button({ type: ButtonType.Normal }) {

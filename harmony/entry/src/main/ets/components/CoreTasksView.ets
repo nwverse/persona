@@ -64,6 +64,15 @@ export struct CoreTasksView {
   @Param visible: boolean = true;
   @Param createRevision: number = 0;
   @Event onLink: (address: string) => void = (_address: string) => {};
+  @Event onScopedLink?: (address: string, manager: string) => void;
+
+  private openTaskLink(address: string, manager: string): void {
+    if (this.onScopedLink) {
+      this.onScopedLink(address, manager);
+      return;
+    }
+    this.onLink(address);
+  }
 
   @Local private env: NativeEnvironment = nativeEnvironment;
   @Local private paneWidth: number = 360;
@@ -900,7 +909,7 @@ export struct CoreTasksView {
                 idPrefix: 'core_tasks.ask.link',
                 compact: true,
                 useSurfaceFill: true,
-                onLink: (address: string) => { this.onLink(address); }
+                onLink: (address: string) => { this.openTaskLink(address, d.task.manager); }
               })
             }
 
@@ -974,7 +983,7 @@ export struct CoreTasksView {
                 .fontSize(Tokens.typeSize('caption', this.isCompact))
                 .minFontScale(Tokens.typeMinScale('caption'))
                 .maxFontScale(Tokens.typeMaxScale('caption'))
-                .onClick(() => { this.onLink(d.task.external_run?.url || ''); })
+                .onClick(() => { this.openTaskLink(d.task.external_run?.url || '', d.task.manager); })
                 .id('core_tasks.detail.external_url')
             }
           }
@@ -1012,14 +1021,14 @@ export struct CoreTasksView {
                     todoId: dec.todo_id || d.task.id,
                     idPrefix: 'core_tasks.decision.link.' + dec.id,
                     compact: true,
-                    onLink: (address: string) => { this.onLink(address); }
+                    onLink: (address: string) => { this.openTaskLink(address, d.task.manager); }
                   })
                 }
               }
               .width('100%')
               .alignItems(HorizontalAlign.Start)
               .padding({ top: Tokens.spaceXs, bottom: Tokens.spaceXs })
-            }, (dec: TasksKernelDecisionItem) => dec.id + '|' + dec.choice)
+            }, (dec: TasksKernelDecisionItem) => dec.id + '|' + dec.choice + '|' + (dec.links || []).map((l: CardDeliverableLink) => l.url + '|' + l.label + '|' + (l.knownKind || l.unknownKind)).join(','))
           }
           .width('100%')
           .alignItems(HorizontalAlign.Start)
@@ -1061,7 +1070,7 @@ export struct CoreTasksView {
                 todoId: d.task.id,
                 idPrefix: 'core_tasks.detail.link',
                 compact: true,
-                onLink: (address: string) => { this.onLink(address); }
+                onLink: (address: string) => { this.openTaskLink(address, d.task.manager); }
               })
             }
           }

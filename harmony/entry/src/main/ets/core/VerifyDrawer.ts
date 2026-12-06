@@ -4,12 +4,8 @@
  * summary sentences first, then deliverables, goal, and collapsed verification checks.
  */
 
-import type { CardDeliverableLink } from './CardLinks.ts';
-import {
-  extractBriefRowDeliverables,
-  extractTodoDetailDeliverables,
-  normalizeCardDeliverableLinks
-} from './CardLinks.ts';
+import type { CardDeliverableInput, CardDeliverableLink } from './CardLinks.ts';
+import { normalizeCardDeliverableLinks } from './CardLinks.ts';
 
 export type VerifyDeliverableKind = 'link' | 'file' | 'image';
 
@@ -207,21 +203,87 @@ export function buildVerifyDrawerContent(
   const goal = cleanedGoal && cleanedGoal !== title ? cleanedGoal : '';
 
   const deliverables = parseDeliverables(todo);
-  const briefLinks = extractBriefRowDeliverables(row, asText(row?.['id']));
-  const todoLinks = extractTodoDetailDeliverables(todo);
-  const rawDeliverableLinks: Record<string, Object>[] = [];
+  const resolvedTodoId = asText(row?.['id']) || asText(todo?.['id']);
+  const structuredInputs: (CardDeliverableInput | Record<string, Object>)[] = [];
+  const legacyUrls: string[] = [];
+
+  if (row && Array.isArray(row['links'])) {
+    const rowLinks = row['links'] as Object[];
+    for (let i = 0; i < rowLinks.length; i++) {
+      const rec = asRecord(rowLinks[i]);
+      if (rec) structuredInputs.push(rec);
+    }
+  }
+
+  const todoAsk = todo ? asRecord(todo['ask']) : undefined;
+  if (todoAsk && Array.isArray(todoAsk['links'])) {
+    const askLinks = todoAsk['links'] as Object[];
+    for (let i = 0; i < askLinks.length; i++) {
+      const rec = asRecord(askLinks[i]);
+      if (rec) structuredInputs.push(rec);
+    }
+  }
+  if (todo && Array.isArray(todo['links'])) {
+    const rootLinks = todo['links'] as Object[];
+    for (let i = 0; i < rootLinks.length; i++) {
+      const rec = asRecord(rootLinks[i]);
+      if (rec) structuredInputs.push(rec);
+    }
+  }
+  const todoDelivery = todo ? asRecord(todo['delivery']) : undefined;
+  if (todoDelivery && Array.isArray(todoDelivery['links'])) {
+    const deliveryLinks = todoDelivery['links'] as Object[];
+    for (let i = 0; i < deliveryLinks.length; i++) {
+      const rec = asRecord(deliveryLinks[i]);
+      if (rec) structuredInputs.push(rec);
+    }
+  }
   if (todo && Array.isArray(todo['deliverables'])) {
     const rawArr = todo['deliverables'] as Object[];
     for (let i = 0; i < rawArr.length; i++) {
-      const rec = asRecord(rawArr[i]);
-      if (rec) rawDeliverableLinks.push(rec);
+      const entry = rawArr[i];
+      if (typeof entry === 'string') {
+        const trimmed = entry.trim();
+        if (trimmed) legacyUrls.push(trimmed);
+        continue;
+      }
+      const rec = asRecord(entry);
+      if (!rec) continue;
+      const urlOrHref = asText(rec['url']) || asText(rec['href']);
+      if (!urlOrHref) continue;
+      const label = asText(rec['label']) || asText(rec['title']) || asText(rec['name']);
+      structuredInputs.push({
+        label,
+        url: urlOrHref,
+        kind: asText(rec['kind'])
+      });
     }
   }
-  const deliverableLinks = normalizeCardDeliverableLinks(
-    briefLinks.concat(todoLinks).concat(extractTodoDetailDeliverables(undefined, undefined, rawDeliverableLinks)),
-    [],
-    asText(row?.['id']) || asText(todo?.['id'])
-  );
+
+  if (row) {
+    legacyUrls.push(asText(row['evidence_link']), asText(row['evidence_url']), asText(row['url']));
+  }
+  if (todoAsk) {
+    legacyUrls.push(
+      asText(todoAsk['evidence_link']),
+      asText(todoAsk['evidence_url']),
+      asText(todoAsk['link']),
+      asText(todoAsk['url'])
+    );
+  }
+  if (todo) {
+    legacyUrls.push(
+      asText(todo['evidence_link']),
+      asText(todo['evidence_url']),
+      asText(todo['pr_url']),
+      asText(todo['url'])
+    );
+  }
+  if (todoDelivery) {
+    legacyUrls.push(asText(todoDelivery['url']), asText(todoDelivery['link']));
+  }
+
+  const deliverableLinks = normalizeCardDeliverableLinks(structuredInputs, legacyUrls, resolvedTodoId);
   const checks = parseChecks(todo);
   let passedCheckCount = 0;
   for (let i = 0; i < checks.length; i++) {

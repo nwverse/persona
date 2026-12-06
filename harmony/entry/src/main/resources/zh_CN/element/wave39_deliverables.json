@@ -43,10 +43,6 @@
     {
       "name": "todo_conclusion_recommended",
       "value": "建议：{value}"
-    },
-    {
-      "name": "todo_decision_links_label",
-      "value": "相关链接"
     }
   ]
 }

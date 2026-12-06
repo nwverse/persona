@@ -68,19 +68,25 @@ test('CardLinks replays schema wire fixtures accurately', async () => {
   }
 });
 
-test('CardLinks security: allows https, http, persona and blocks unsafe schemes, credentials, traversal, and self-links', () => {
+test('CardLinks security: allows valid https, http, and routable persona URIs; blocks unsafe schemes, credentials, bad IPv6, unroutable persona URIs, and bare self-links', () => {
   const safeUrls = [
     'https://github.com/org/repo/pull/12',
     'http://127.0.0.1:18660/s/m1/child-1',
+    'https://[2001:db8::1]:8443/dashboard',
     'HTTPS://Example.COM/Dashboard?tab=latency#top',
+    'https://hub.example/todos/todo-42?tab=decisions',
+    'https://hub.example/todos/todo-42#deliverable',
     'persona://session/m1/sess-9',
     'persona://task/todo-42',
-    'persona://kb/notes/doc-1',
-    'persona://file/report.md',
-    'persona://open?dest=inbox_history&focus=h-1'
+    'persona://kb/docs/doc-1',
+    'persona://kb/meetings/meeting-7',
+    'persona://file/m1/%2Ftmp%2Freport.md',
+    'persona://open?dest=inbox_history&focus=h-1',
+    'persona://open?dest=todos',
+    'persona://open/notifications/n-1'
   ];
   for (const url of safeUrls) {
-    assert.ok(sanitizeCardDeliverableUrl(url, 'todo-99').length > 0, `expected safe URL: ${url}`);
+    assert.ok(sanitizeCardDeliverableUrl(url, 'todo-42').length > 0, `expected safe URL: ${url}`);
   }
 
   const unsafeUrls = [
@@ -95,6 +101,8 @@ test('CardLinks security: allows https, http, persona and blocks unsafe schemes,
     'https://user:secret@example.com/report',
     'https://admin@example.com/admin',
     'https:///missing-host/path',
+    'https://[foo]/bar',
+    'https://[evil.com]/bar',
     'https://evil.com\\@good.com/path',
     'https://example.com/report\nX-Test:1',
     'https://example.com/report\u0000null',
@@ -104,8 +112,17 @@ test('CardLinks security: allows https, http, persona and blocks unsafe schemes,
     '//protocol-relative.example.com',
     'persona://user:pass@session/m1/s1',
     'persona:///leading-slash',
-    'persona://kb/../secrets',
-    'persona://file/./../passwd',
+    'persona://unknown/target',
+    'persona://session/only-one',
+    'persona://session/m1/s1/extra',
+    'persona://task/todo-42?tab=1',
+    'persona://kb/notes/doc-1',
+    'persona://file/report.md',
+    'persona://file/m1/relative.md',
+    'persona://kb/docs/../secrets',
+    'persona://file/m1/%2Ftmp%2F..%2Fpasswd',
+    'persona://open?dest=unknown_dest',
+    'persona://open/unknown',
     'https://hub.example/todos/todo-42',
     'https://hub.example/todos/todo-42/'
   ];
@@ -268,8 +285,33 @@ test('Unknown kind is preserved as UnknownCardDeliverableKind and all known kind
     assert.ok(a11y.includes(tr(meta.badgeKey)) && a11y.includes('Item'));
   }
 
-  // Deterministic non-JSON.stringify key helper
   assert.equal(cardDeliverableItemKey(parsedWithUnknown[0], 0).includes('https://example.com/trace'), true);
+});
+
+test('VerifyDrawer single-pass normalization preserves explicit labels over legacy host fallbacks and strips href self-links', () => {
+  const drawerPrecedence = buildVerifyDrawerContent(
+    {
+      id: 'todo-drawer',
+      title: 'Multi-repo review',
+      link: '/todos/todo-drawer',
+      evidence_link: 'https://example.com/report'
+    },
+    {
+      id: 'todo-drawer',
+      title: 'Multi-repo review',
+      deliverables: [
+        { label: 'Preview Shot', path: '/tmp/shot.png', kind: 'image' },
+        { label: 'Repo A Report', href: 'https://example.com/report', kind: 'report' },
+        { label: 'Self Link', href: 'https://hub.example/todos/todo-drawer', kind: 'link' },
+        { label: 'Bad JS', href: 'javascript:alert(1)', kind: 'link' }
+      ]
+    }
+  );
+  assert.equal(drawerPrecedence.deliverables.length, 4);
+  assert.equal(drawerPrecedence.deliverableLinks.length, 1);
+  assert.equal(drawerPrecedence.deliverableLinks[0].label, 'Repo A Report');
+  assert.equal(drawerPrecedence.deliverableLinks[0].url, 'https://example.com/report');
+  assert.equal(drawerPrecedence.deliverableLinks[0].knownKind, 'report');
 });
 
 test('TodoDecisions, TodoDetail, CoreTasks, and VerifyDrawer integrate deliverable links with legacy & dedup parity', () => {
@@ -386,7 +428,8 @@ test('4-locale wave39_deliverables.json strings match in keys and have zero coll
   const locales = ['base', 'en_US', 'zh_CN', 'ja_JP'];
   const maps = locales.map((loc) => loadLocaleStrings(loc));
   const baseKeys = Array.from(maps[0].keys()).sort();
-  assert.ok(baseKeys.length >= 12);
+  assert.equal(baseKeys.length, 11);
+  assert.equal(maps[0].has('todo_decision_links_label'), false, 'unused key must be removed');
 
   for (let i = 0; i < locales.length; i++) {
     const keys = Array.from(maps[i].keys()).sort();
@@ -397,7 +440,6 @@ test('4-locale wave39_deliverables.json strings match in keys and have zero coll
     }
   }
 
-  // Ensure zero duplicate string names across all base/element/*.json
   const baseDir = new URL('base/element/', resRoot);
   const seen = new Map();
   for (const fname of readdirSync(baseDir)) {
@@ -410,9 +452,10 @@ test('4-locale wave39_deliverables.json strings match in keys and have zero coll
   }
 });
 
-test('UI components wire CardLinksView across surfaces with >= 44vp targets, Tokens/Colors, zero hex literals, and zero JSON.stringify ForEach keys', () => {
+test('UI components wire CardLinksView and DelegateNotes across escalated permission, plan, question, VerifyDrawer, todos, and cross-manager routing', () => {
   const cardLinksViewSrc = readEts('components/CardLinksView.ets');
-  assert.match(cardLinksViewSrc, /Tokens\.controlBar/);
+  assert.match(cardLinksViewSrc, /minWidth:\s*Tokens\.controlBar/);
+  assert.match(cardLinksViewSrc, /minHeight:\s*Tokens\.controlBar/);
   assert.match(cardLinksViewSrc, /Flex\(\{/);
   assert.match(cardLinksViewSrc, /wrap:\s*FlexWrap\.Wrap/);
   assert.match(cardLinksViewSrc, /alignContent:\s*FlexAlign\.Center/);
@@ -435,14 +478,42 @@ test('UI components wire CardLinksView across surfaces with >= 44vp targets, Tok
     assert.equal(/#[0-9a-fA-F]{3,8}\b/.test(src), false, `${rel} must not contain hex literals`);
   }
 
-  assert.match(readEts('components/InteractionDecisionForm.ets'), /DelegateNotes\(\{\s*request:\s*this\.request,\s*onLink:/);
+  const interactionFormSrc = readEts('components/InteractionDecisionForm.ets');
+  assert.match(interactionFormSrc, /else if \(this\.request\.kind === 'plan'\)\s*\{\s*DelegateNotes\(/);
+  assert.match(interactionFormSrc, /this\.permissionOutboundSection\(\)\s*DelegateNotes\(/);
+  assert.match(interactionFormSrc, /else if \(this\.request\.kind==='plan'\)\s*\{\s*Column\(\{ space: 10 \}\)\s*\{\s*DelegateNotes\(/);
+  assert.match(interactionFormSrc, /openDeliverableLink\(address:\s*string\)/);
+
+  const verifySheetSrc = readEts('components/VerifyDrawerSheet.ets');
+  assert.match(verifySheetSrc, /sanitizeCardDeliverableUrl\(deliv\.target,\s*todoId\)/);
+  assert.match(verifySheetSrc, /sanitizeCardDeliverableUrl\(deliv\.target,\s*Wire\.text\(this\.row,\s*'id'\)\)/);
+
+  const phoneDetailSrc = readEts('components/PhoneTodoDetailForm.ets');
+  assert.match(phoneDetailSrc, /this\.editor\.askVerdict \|\| this\.editor\.askSummary \|\| this\.editor\.askRecommend \? 'todo_conclusion_section_title'/);
+
+  const coreTasksSrc = readEts('components/CoreTasksView.ets');
+  assert.match(coreTasksSrc, /\(dec\.links \|\| \[\]\)\.map/);
+  assert.match(coreTasksSrc, /this\.openTaskLink\(address,\s*d\.task\.manager\)/);
+
+  const todoDecisionsSrc = readEts('components/TodoDecisionsSection.ets');
+  assert.match(todoDecisionsSrc, /l\.knownKind \|\| l\.unknownKind/);
+
+  const todoWorkspaceSrc = readEts('models/TodoWorkspace.ets');
+  assert.equal(/rawDeliverableLinks/.test(todoWorkspaceSrc), false);
+
+  const indexSrc = readEts('pages/Index.ets');
+  assert.match(indexSrc, /assistantCardResource\(address,\s*this\.model\.profile\.id,\s*manager \|\|/);
+  assert.match(indexSrc, /this\.model\.pendingXiaoYiRoute = JSON\.stringify\(xiaoYiRoute\)/);
+  assert.match(indexSrc, /onScopedLink:\s*\(address:\s*string,\s*manager:\s*string\)\s*=>\s*this\.openReader\(address,\s*manager\)/);
+
   assert.match(readEts('components/AssistantCards.ets'), /AssistantBriefCard\([^\n]*onLink:/);
+  assert.match(readEts('components/AssistantDetailPage.ets'), /onScopedLink/);
+  assert.match(readEts('components/AgentPendingCards.ets'), /onScopedLink/);
+  assert.match(readEts('components/InteractionHistoryPage.ets'), /onScopedLink/);
   assert.match(readEts('components/TodoWorkspacePage.ets'), /PhoneTodoDetailForm\([\s\S]*onLink:/);
   assert.match(readEts('components/TodoWorkspacePage.ets'), /TodoDecisionsSection\([\s\S]*onLink:/);
   assert.match(readEts('components/TodoCalendarDayCard.ets'), /PhoneTodoDetailForm\([\s\S]*onLink:/);
-  assert.match(readEts('pages/Index.ets'), /assistantCardResource\(/);
 
-  // Confirm no forbidden test/scratch artifact names leaked into core/CardLinks.ts
   const coreSrc = readEts('core/CardLinks.ts');
   assert.equal(/\b(interface|type)\s+(TodoCardLink|TodoCardLinkKind|UnknownTodoCardLinkKind)\b/.test(coreSrc), false,
     'CardLinks.ts must not redeclare generated CardLinksWire types');

@@ -394,7 +394,7 @@ export struct PhoneTodoDetailForm {
 
   @Builder conclusionSection() {
     Column({ space: Tokens.spaceXs }) {
-      Text(tr(this.editor.askVerdict || this.editor.askSummary ? 'todo_conclusion_section_title' : 'deliverable_links_section_title'))
+      Text(tr(this.editor.askVerdict || this.editor.askSummary || this.editor.askRecommend ? 'todo_conclusion_section_title' : 'deliverable_links_section_title'))
         .fontSize(Tokens.typeSize('sectionHeader', nativeEnvironment.isCompactSlab))
         .minFontScale(Tokens.typeMinScale('sectionHeader'))
         .maxFontScale(Tokens.typeMaxScale('sectionHeader'))

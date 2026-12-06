@@ -7,6 +7,8 @@
  * (`TodoCardLink`, `TodoCardLinkKind`, `UnknownTodoCardLinkKind`, `parseTodoCardLinkKind`).
  */
 
+import { parseXiaoYiUri } from './XiaoYiRoutes.ts';
+
 export type CardDeliverableKindValue = 'preview' | 'recording' | 'report' | 'dashboard' | 'diff';
 
 export const CARD_DELIVERABLE_KINDS: readonly CardDeliverableKindValue[] = [
@@ -107,10 +109,134 @@ export function unknownCardDeliverableKindText(kind: CardDeliverableKind | undef
   return typeof kind.unknown === 'string' ? kind.unknown : '';
 }
 
+const KNOWN_KB_COLLECTIONS: readonly string[] = [
+  'projects',
+  'chats',
+  'people',
+  'docs',
+  'meetings',
+  'events',
+  'recordings'
+];
+
+function safePersonaPart(value: string): boolean {
+  return !!value && value !== '.' && value !== '..' && !/[\\\u0000-\u001f\u007f]/.test(value);
+}
+
+function hasUnsafePersonaPath(value: string): boolean {
+  let current = value;
+  for (let depth = 0; depth < 3; depth++) {
+    if (/[\\\u0000-\u001f\u007f]/.test(current)) return true;
+    const parts = current.split('/');
+    for (let i = 0; i < parts.length; i++) {
+      if (parts[i] === '.' || parts[i] === '..') return true;
+    }
+    if (!/%[0-9a-fA-F]{2}/.test(current)) return false;
+    try {
+      current = decodeURIComponent(current);
+    } catch (_) {
+      return false;
+    }
+  }
+  if (/[\\\u0000-\u001f\u007f]/.test(current)) return true;
+  const tail = current.split('/');
+  for (let i = 0; i < tail.length; i++) {
+    if (tail[i] === '.' || tail[i] === '..') return true;
+  }
+  return false;
+}
+
+function hasEncodedSeparator(value: string): boolean {
+  let current = value;
+  for (let depth = 0; depth < 3; depth++) {
+    if (current.includes('/')) return true;
+    if (!/%[0-9a-fA-F]{2}/.test(current)) return false;
+    try {
+      current = decodeURIComponent(current);
+    } catch (_) {
+      return false;
+    }
+  }
+  return current.includes('/');
+}
+
+function sanitizePersonaDeliverableUrl(canonical: string): string {
+  if (/%(?![0-9a-fA-F]{2})/.test(canonical)) return '';
+  try {
+    if (/[\\\u0000-\u001f\u007f]/.test(decodeURIComponent(canonical))) return '';
+  } catch (_) {
+    return '';
+  }
+
+  const afterScheme = canonical.slice('persona://'.length);
+  if (!afterScheme || afterScheme.startsWith('/')) return '';
+
+  const authorityEnd = afterScheme.search(/[/?#]/);
+  const host = authorityEnd >= 0 ? afterScheme.slice(0, authorityEnd) : afterScheme;
+  if (!host || host.includes('@')) return '';
+
+  const hostLower = host.toLowerCase();
+  const normalized = 'persona://' + hostLower + afterScheme.slice(host.length);
+
+  if (hostLower === 'open') {
+    if (parseXiaoYiUri(normalized)) {
+      return normalized;
+    }
+    return '';
+  }
+
+  if (afterScheme.includes('?') || afterScheme.includes('#')) return '';
+  if (authorityEnd <= 0 || afterScheme[authorityEnd] !== '/') return '';
+
+  const encoded = afterScheme.slice(authorityEnd + 1);
+  if (!encoded || encoded.endsWith('/')) return '';
+
+  const segments = encoded.split('/');
+  const decoded: string[] = [];
+  for (let i = 0; i < segments.length; i++) {
+    try {
+      const part = decodeURIComponent(segments[i]);
+      if (!safePersonaPart(part) || hasUnsafePersonaPath(part)) return '';
+      decoded.push(part);
+    } catch (_) {
+      return '';
+    }
+  }
+
+  if (hostLower === 'session') {
+    if (decoded.length !== 2) return '';
+    for (let i = 0; i < decoded.length; i++) {
+      if (hasEncodedSeparator(decoded[i])) return '';
+    }
+    return normalized;
+  }
+
+  if (hostLower === 'task') {
+    if (decoded.length !== 1 || hasEncodedSeparator(decoded[0])) return '';
+    return normalized;
+  }
+
+  if (hostLower === 'kb') {
+    if (decoded.length < 2 || !KNOWN_KB_COLLECTIONS.includes(decoded[0])) return '';
+    for (let i = 0; i < decoded.length; i++) {
+      if (hasEncodedSeparator(decoded[i])) return '';
+    }
+    return normalized;
+  }
+
+  if (hostLower === 'file') {
+    if (decoded.length !== 2 || hasEncodedSeparator(decoded[0]) || !decoded[1].startsWith('/')) return '';
+    if (hasUnsafePersonaPath(decoded[1])) return '';
+    return normalized;
+  }
+
+  return '';
+}
+
 /**
  * Validates and normalizes safe deliverable URLs (`https://`, `http://`, `persona://`),
  * rejecting credentials, control characters, whitespace, backslashes, unsafe schemes,
- * malformed authorities, path traversal on `persona://`, and same-task `/todos/<todoId>` self-links.
+ * malformed authorities, unsupported or unsafe `persona://` targets, and bare `/todos/<todoId>` self-links.
  */
 export function sanitizeCardDeliverableUrl(raw: string, todoId: string = ''): string {
   if (typeof raw !== 'string') return '';
@@ -133,17 +259,7 @@ export function sanitizeCardDeliverableUrl(raw: string, todoId: string = ''): st
 
   const canonical = scheme + '://' + afterScheme;
   if (scheme === 'persona') {
-    const qIdx = afterScheme.search(/[?#]/);
-    const target = qIdx >= 0 ? afterScheme.slice(0, qIdx) : afterScheme;
-    if (!target || target.startsWith('/')) return '';
-    const firstSlash = target.indexOf('/');
-    const head = firstSlash >= 0 ? target.slice(0, firstSlash) : target;
-    if (!head || head.includes('@')) return '';
-    const segments = target.split('/');
-    for (let i = 0; i < segments.length; i++) {
-      if (segments[i] === '.' || segments[i] === '..') return '';
-    }
-    return canonical;
+    return sanitizePersonaDeliverableUrl(canonical);
   }
 
   const pathOrQueryStart = afterScheme.search(/[/?#]/);
@@ -155,9 +271,9 @@ export function sanitizeCardDeliverableUrl(raw: string, todoId: string = ''): st
 
   const rest = pathOrQueryStart >= 0 ? afterScheme.slice(pathOrQueryStart) : '';
   const cleanTodoId = todoId.trim();
-  if (cleanTodoId && rest.startsWith('/')) {
-    const pathEnd = rest.search(/[?#]/);
-    const pathname = (pathEnd >= 0 ? rest.slice(0, pathEnd) : rest).replace(/\/+$/, '');
+  const hasQueryOrHash = rest.includes('?') || rest.includes('#');
+  if (cleanTodoId && !hasQueryOrHash && rest.startsWith('/')) {
+    const pathname = rest.replace(/\/+$/, '');
     const selfRaw = '/todos/' + cleanTodoId;
     const selfEncoded = '/todos/' + encodeURIComponent(cleanTodoId);
     if (pathname === selfRaw || pathname === selfEncoded) {
@@ -173,6 +289,8 @@ function extractAuthorityHost(authority: string): string {
   if (authority.startsWith('[')) {
     const close = authority.indexOf(']');
     if (close <= 1) return '';
+    const inner = authority.slice(1, close);
+    if (!inner.includes(':') || !/^[0-9a-fA-F:.%]+$/.test(inner)) return '';
     const tail = authority.slice(close + 1);
     if (tail && !/^:\d+$/.test(tail)) return '';
     return authority.slice(0, close + 1).toLowerCase();
@@ -185,7 +303,7 @@ function extractAuthorityHost(authority: string): string {
     if (!/^\d+$/.test(port)) return '';
     host = authority.slice(0, colonIdx);
   }
-  if (!host || host.startsWith('.') || host.endsWith('.') || host.includes('..')) {
+  if (!host || host.startsWith('.') || host.endsWith('.') || host.includes('..') || !/^[a-zA-Z0-9.-]+$/.test(host)) {
     return '';
   }
   return host.toLowerCase();

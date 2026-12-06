@@ -113,6 +113,16 @@ export struct TodoWorkspacePage {
   @Event onOpen: (row: ResourceRow) => void = (_row: ResourceRow) => {};
   @Event onOpenResource: (row: ResourceRow) => void = (_row: ResourceRow) => {};
   @Event onLink: (address: string) => void = (_address: string) => {};
+  @Event onScopedLink?: (address: string, manager: string) => void;
+
+  private openDeliverableLink(address: string, explicitManager: string = ''): void {
+    const manager: string = explicitManager || this.workspace.selected.manager || this.model.profile.manager;
+    if (this.onScopedLink) {
+      this.onScopedLink(address, manager);
+      return;
+    }
+    this.onLink(address);
+  }
   @Event onCreateAgent: (todo: ResourceRow) => void = (_todo: ResourceRow) => {};
   @Event onBatchHandoffPrompt: (snippet: string, count: number) => void = () => {};
   @Event onTitle: (title: string) => void = (_title: string) => {};
@@ -3623,7 +3633,7 @@ export struct TodoWorkspacePage {
           PhoneTodoDetailForm({workspace:this.workspace, editor:this.detailEditor,locale:this.dateLocale(),now:this.clock,
             status:this.detailState(), statusLine:this.detailStatusLine(),statusMenu:():void=>this.todoMenu(this.workspace.selected),tone:Colors.link,
             onOpenSubtask:(child:TodoWorkspaceItem)=>{ this.onOpenResource(this.workspace.todoResource(child)); },
-            onLink:(address:string)=>{ this.onLink(address); }})
+            onLink:(address:string)=>{ this.openDeliverableLink(address); }})
           TodoStageBar({
             stage: this.workspace.selected.stage,
             stageKind: this.workspace.selected.stageKind,
@@ -3660,7 +3670,7 @@ export struct TodoWorkspacePage {
             todo: this.workspace.selected,
             editable: this.workspace.detailEditable() && !this.workspace.saving,
             onChanged: () => { this.workspace.refresh().catch(() => undefined); },
-            onLink: (address: string) => { this.onLink(address); }
+            onLink: (address: string) => { this.openDeliverableLink(address); }
           })
           if (this.workspace.selected.project) {
             Row() { ComposeListItemV2({ contentItemV2: new ContentItemV2({ primaryText: this.workspace.projectTitle(this.workspace.selected) }) }) }
@@ -3892,7 +3902,7 @@ export struct TodoWorkspacePage {
       },
       onLink: (address: string) => {
         this.dayCardOpen = false;
-        this.onLink(address);
+        this.openDeliverableLink(address);
       }
     })
   }
@@ -3913,7 +3923,8 @@ export struct TodoWorkspacePage {
             model: this.model,
             visible: this.visible,
             createRevision: this.coreTaskCreateRevision,
-            onLink: (address: string) => { this.onLink(address); }
+            onLink: (address: string) => { this.onLink(address); },
+            onScopedLink: (address: string, manager: string) => { this.openDeliverableLink(address, manager); }
           }).layoutWeight(1)
         } else if (this.list && this.workspace.viewMode === 'board') {
           Column({ space: 0 }) {

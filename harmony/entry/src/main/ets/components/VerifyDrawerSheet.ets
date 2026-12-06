@@ -35,6 +35,7 @@ export struct VerifyDrawerSheet {
   @Local private checksExpanded: boolean = false;
 
   private remainingFileDeliverables(content: VerifyDrawerContent): VerifyDrawerDeliverable[] {
+    const todoId = Wire.text(this.row, 'id');
     const shownUrls = new Set<string>();
     for (let i = 0; i < content.deliverableLinks.length; i++) {
       shownUrls.add(content.deliverableLinks[i].url.toLowerCase());
@@ -42,8 +43,9 @@ export struct VerifyDrawerSheet {
     const out: VerifyDrawerDeliverable[] = [];
     for (let i = 0; i < content.deliverables.length; i++) {
       const deliv = content.deliverables[i];
-      const safe = sanitizeCardDeliverableUrl(deliv.target);
+      const safe = sanitizeCardDeliverableUrl(deliv.target, todoId);
       if (safe && shownUrls.has(safe.toLowerCase())) continue;
+      if (deliv.kind === 'link' && !safe) continue;
       out.push(deliv);
     }
     return out;
@@ -180,7 +182,7 @@ export struct VerifyDrawerSheet {
                     .accessibilityGroup(true)
                     .accessibilityText(deliv.label)
                     .onClick(() => {
-                      const safe = sanitizeCardDeliverableUrl(deliv.target);
+                      const safe = sanitizeCardDeliverableUrl(deliv.target, Wire.text(this.row, 'id'));
                       if (safe) this.onLink(safe);
                     })
 
