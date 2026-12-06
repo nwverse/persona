@@ -98,7 +98,6 @@
   "ask_explain_first": "先解释一下",
   "ask_accept": "验收通过",
   "ask_ack": "知道了",
-  "start_failed_title": "启动失败",
   "retry_start": "重试启动",
   "retried": "已重新触发启动",
   "start_failed_unknown": "电脑返回的原话在「详情」里。",

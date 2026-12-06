@@ -99,7 +99,6 @@
   "ask_explain_first": "Explain first",
   "ask_accept": "Accept",
   "ask_ack": "Got it",
-  "start_failed_title": "Start failed",
   "retry_start": "Retry start",
   "retried": "Retry requested",
   "start_failed_unknown": "What the computer said is under Details.",

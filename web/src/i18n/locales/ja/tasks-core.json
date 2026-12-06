@@ -98,7 +98,6 @@
   "ask_explain_first": "まず説明して",
   "ask_accept": "承認",
   "ask_ack": "了解",
-  "start_failed_title": "開始に失敗しました",
   "retry_start": "開始を再試行",
   "retried": "再試行を依頼しました",
   "start_failed_unknown": "コンピューターからの原文は「詳細」にあります。",
