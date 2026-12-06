@@ -661,6 +661,20 @@ sends itself is named from its own `session.start` answer, whatever the hub's ve
 | Older node, new hub and manager | The older node still seeds the first message as the title; the manager names the session the same way and the automatic name stands over that title. |
 | New node, older hub or older manager | An older hub sends no `started`, and an older manager ignores it: an app's start keeps the folder name until **Auto Rename** or a rename. With an older manager, so does a start it sends. |
 
+### Pages pinned to a phone's tab bar (`tabs`, #24479)
+
+`tabs` is a new top-level field of the navigation record (`GET` / `PUT /api/v1/navigation`, protocol.md "Navigation"):
+the page keys pinned to a phone's tab bar, in order, one list for all the user's devices. The default manager names
+`navigation_tabs` in its `manager.hello` capabilities and the hub lists it in `hello.features`. No new route, column or
+setting key: it is stored in the existing `navigation` record.
+
+| Pair | What happens |
+| --- | --- |
+| New iPhone, new hub and manager | Pins are saved with `PUT {"tabs": […]}` on their own and every device of the user follows the `navigation` push. |
+| New iPhone, older manager (no `navigation_tabs`) | The iPhone keeps its pins on the device and says so where they are arranged. It never sends `tabs` then: an older manager answers a `PUT` of only `tabs` with 400 and drops `tabs` from a `PUT` with another field. Once the feature is there, the iPhone sends its pins once if the record has none. |
+| Older iPhone, web, Android or HarmonyOS client, new manager | They never read or send `tabs`. Their `PUT`s carry only the fields they change (`start`, `pages`, `overview`), so they cannot clear the pins. |
+| Any client, manager rolled back | The older manager reads the record without `tabs` and drops it at the next write; a newer iPhone falls back to its own copy, as with an older manager. |
+
 ## Start-defaults field convergence (#11719)
 
 The rule fields of `GET`/`PUT /api/v1/assistant/start-defaults` and of the nested `start_defaults` in `PUT /api/v1/assistant` converge on new names in #11719. This is extension-facing JSON, and the same structure is persisted in the Postgres settings, so dual-read must cover both live requests and already-stored policies.
@@ -763,6 +777,26 @@ going offline and a hub restart (D10 and D13 of `docs/plans/plan-derived-counts.
 | Older manager and new node | The older manager ignores `node.update.draining`, `node.info.update_draining`, and the extra fields on `node.restarting`, keeping its existing confirmation flow. Locally, the new node still protects its drain from premature watchdog rollback and arms a fresh post-`exec` deadline at handover. |
 | New node with older backup watchdog (disk drift) | Because the watchdog process is launched from the backup binary on disk, `BeginDrain` both marks `draining: true` in the marker and slides `deadline` forward while the draining resident is alive, so even an older backup binary that ignores `draining` never rolls back a live draining resident. Adopted external binaries (#15708) refresh only their adoption deadline and never create a backup or watchdog. |
 | Older client and new hub | `deploy_phase: "draining"` is an optional string alongside `deploying: true`; clients that do not know `"draining"` keep treating the machine as actively deploying until completion. |
+
+## Withdrawn messages (`withdrawn`, #24231)
+
+A message Claude Code took back before answering it (`docs/protocol/protocol.md` "Withdrawn messages") changes three
+things, all additive: an item field (`withdrawn`), a field in the node's echo record of the send (`withdrawn`, a time)
+and a history token suffix (`.w<hash>`). No state value, no table, no column, no migration: the send's row in
+`sent_messages` keeps `state = 'delivered'` (the message did go into the terminal; Claude took it back), and the
+withdrawal is in the row's `echo` record, which every hub already stores as JSON and hands back to a node that starts
+again (`session.echoes`). A new value of `state` was rejected: an older hub's send path takes any state it does not
+know for an unclaimed send (`hub/send.go`, `default:`) and would type a retry of the same `client_msg_id` into the
+terminal again after a rollback.
+
+| Pair | Behavior |
+| --- | --- |
+| New node, new hub, new clients | The node marks the items and the echo record; clients stop drawing the message, and the sending device gets the words back once. A retry of the id is answered as delivered and never typed again. |
+| New node, older hub | The older hub relays items as they are (the field is part of the item) and stores the echo record with its `withdrawn` field (`RecordEcho` stores the JSON whole). Its send path sees `delivered`: a retry is answered as delivered, never typed again. |
+| Older node (or rollback of the node), any hub | No item is marked; clients draw the message as sent and the session settles as before this change. An echo record from a newer node, handed back by the hub, decodes with the field ignored (Go's JSON decoding drops unknown fields). |
+| Rollback of the hub after withdrawn sends | Rows keep `state = 'delivered'`, which every hub version reads; the `echo` JSON with `withdrawn` is stored, read and handed back unchanged. Nothing to undo. Pinned by `db.TestWithdrawnEchoKeepsTheSendDelivered` (the row stays delivered with the withdrawal in its echo, Postgres) and `hub.TestSendRetryIsNotTypedTwice` (a delivered row is never typed again). |
+| New hub, older clients (web, iPhone, Android) | The item field and the token suffix are ignored by older clients: they draw the message as sent (the behaviour before this change), and a token they do not recognise makes them read the chat again, as for any token change. |
+| New clients, older node | Nothing is ever withdrawn; nothing changes. |
 
 ## Connector starting state (#18455)
 
