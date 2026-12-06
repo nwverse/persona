@@ -16,8 +16,15 @@
 // terminals), and the sidebar's opt-in shell listing with its My terminals group. A phone on its side (844 × 390) has
 // the computer, the tabs and "+" in the header. A "+" that fails is said over the shell it was asked from, goes with
 // another tab, and its Retry asks for a new tab again; one that fails where a closed terminal was is said there too.
+// A computer's page, at 1280 × 800 and 390 × 844, light and dark: its Terminal button opens the Terminal page on a
+// computer that keeps My terminals; on one that cannot (no terminal host here, an older node in node_old) it is the
+// Shells button as before, opening that computer's shells. The sidebar's shell listing at both sizes, light and dark,
+// with an Agent started in the home space: one My terminals group holding the Agent and the shell, herdr's own "~"
+// workspace an ordinary one of its own, the node's label for the home space never drawn, and the shell on screen lit
+// as the open row.
 // --mode old (MOCK_HOME_TERMINAL=old: a hub from before it): no Terminal row, and /shell says to update the hub.
-// --mode node_old (older nodes): /shell says to update Persona on the computer, with its page.
+// --mode node_old (older nodes): /shell says to update Persona on the computer, with its page; the computer's page has
+// the Shells button.
 // Prints one line per run and a verdict; exits 1 on a failure. A 300-second watchdog bounds the run.
 import assert from "node:assert/strict";
 import { mkdirSync, writeFileSync } from "node:fs";
@@ -47,6 +54,7 @@ const FIRST = "/shell/server/pane%3Aw9%3Ap1";
 const SECOND = "/shell/server/pane%3Aw9%3Ap2";
 const THIRD = "/shell/server/pane%3Aw9%3Ap3";
 const PANES = "**/api/v1/machines/server/panes";
+const LABEL = "Persona ~/"; // the node's label for the home space (scripts/mock/home_terminal_mock.py): never drawn
 /** The hub fails every request for a shell (page.route): a "+" or Retry that does not reach the mock. */
 const failing = (route) => route.request().method() === "POST"
   ? route.fulfill({ status: 500, contentType: "application/json", body: JSON.stringify({ error: "the computer did not answer" }) })
@@ -96,6 +104,39 @@ async function context(browser, { width, height, theme, large, extra = {} }) {
   return ctx;
 }
 
+/** A computer's page: its button for terminals, clicked, goes where it should; at 1280 × 800 and 390 × 844, light and dark. */
+async function machinePage(browser, { mid, name, target, label }) {
+  for (const width of [1280, 390]) for (const theme of ["light", "dark"]) {
+    const tag = `${mode}-${width}-${theme}-machine-${mid}`;
+    const ctx = await context(browser, { width, theme, large: false });
+    const page = await ctx.newPage();
+    const errors = [];
+    page.on("pageerror", (e) => errors.push(e.message));
+    const read = page.waitForResponse((r) => r.url().endsWith(`/api/v1/machines/${mid}/panes`), { timeout: 15000 });
+    await page.goto(`${base}/machines/${mid}`);
+    await page.locator("main").getByText(name, { exact: true }).filter({ visible: true }).first().waitFor({ timeout: 15000 });
+    // the computer's own buttons, beside New agent (its folders' rows have Shells buttons of their own)
+    const own = page.locator("main").getByRole("button", { name: "New agent", exact: true }).filter({ visible: true }).first().locator("xpath=..");
+    const button = own.getByRole("button", { name: label, exact: true });
+    await button.waitFor({ timeout: 15000 });
+    // the other one is never drawn beside it, once the computer's listing is read
+    await read;
+    await settled(page);
+    const other = label === "Terminal" ? "Shells" : "Terminal";
+    assert.equal(await own.getByRole("button", { name: other, exact: true }).count(), 0, `no ${other} button on ${name}'s page`);
+    assert.equal(await own.getByRole("button", { name: label, exact: true }).count(), 1, `one ${label} button on ${name}'s page`);
+    assert.ok(await sideways(page) <= 0, "nothing scrolls sideways");
+    await button.scrollIntoViewIfNeeded();
+    await shot(page, tag);
+    await button.click();
+    await page.waitForURL(target, { timeout: 15000 });
+    assert.deepEqual(errors, []);
+    results.push({ tag, url: page.url().slice(base.length) });
+    console.log(`PASS ${tag}`);
+    await ctx.close();
+  }
+}
+
 const results = [];
 const browser = await chromium.launch();
 try {
@@ -125,6 +166,11 @@ try {
       results.push({ tag });
       console.log(`PASS ${tag}`);
       await ctx.close();
+    }
+    // an older node keeps no My terminals: its page has the Shells button, opening its shells as before
+    if (mode === "node_old") {
+      await machinePage(browser, { mid: "server", name: SERVER, label: "Shells", target: (u) => u.pathname === "/terminal" && u.searchParams.get("view") === "terminals" });
+      assert.equal((await homeRequests()).length, 0, "an older node is never asked for a shell");
     }
   } else {
     const runs = [];
@@ -335,28 +381,66 @@ try {
       await ctx.close();
     }
 
-    // ── the sidebar's opt-in shell listing: My terminals is a group of its own, at the top ──
+    // ── a computer's page: the Terminal page where it keeps My terminals, its shells as before where it cannot ──
     await mock("/mock/reset");
-    const ctx = await context(browser, { width: 1280, theme: "light", large: false,
-      extra: { "sidebar.terminals": "1", "persona.agentGrouping": "machine" } });
-    const page = await ctx.newPage();
-    await page.goto(`${base}/shell`);
-    await page.waitForURL(`**${FIRST}`, { timeout: 15000 });
-    await prompt(page);
-    const group = page.locator("aside").getByText("My terminals", { exact: true }).first();
-    await group.waitFor({ timeout: 15000 });
-    assert.equal(await page.locator("aside").getByText("~", { exact: true }).count(), 0, "the space's own name is never drawn");
-    const row = page.locator(`aside a[href="${FIRST}"]`).first();
-    await row.waitFor();
-    // the sidebar keeps its active row (Terminal, at the bottom) in view; bring the group out from under the Agents header
-    await row.evaluate((e) => e.scrollIntoView({ block: "center" }));
-    await shot(page, "1280-light-sidebar-my-terminals");
-    // the old address of a shell of My terminals goes to the Terminal page, in place
-    await page.goto(`${base}/terminal/server/pane%3Aw9%3Ap1`);
-    await page.waitForURL(`**${FIRST}`, { timeout: 15000 });
-    results.push({ tag: "sidebar-my-terminals" });
-    console.log("PASS sidebar-my-terminals");
-    await ctx.close();
+    await machinePage(browser, { mid: "server", name: SERVER, label: "Terminal", target: (u) => u.pathname.startsWith("/shell/server") });
+    await machinePage(browser, { mid: "studio", name: STUDIO, label: "Shells", target: (u) => u.pathname === "/terminal" && u.searchParams.get("view") === "terminals" });
+
+    // ── the sidebar's opt-in shell listing: My terminals holds the shell and an Agent started there; "~" is ordinary ──
+    for (const width of [1280, 390]) for (const theme of ["light", "dark"]) {
+      const tag = `${width}-${theme}-sidebar-my-terminals`;
+      await mock("/mock/reset");
+      const ctx = await context(browser, { width, theme, large: false,
+        extra: { "sidebar.terminals": "1", "persona.agentGrouping": "machine" } });
+      const page = await ctx.newPage();
+      const errors = [];
+      page.on("pageerror", (e) => errors.push(e.message));
+      await page.goto(`${base}/shell`);
+      await page.waitForURL(`**${FIRST}`, { timeout: 15000 });
+      await prompt(page);
+      // an Agent started in a tab of the home space: the hub lists its session with space_role "home"
+      await mock("/mock/home_terminal?agent=server");
+      await page.reload();
+      await prompt(page);
+      if (width === 390) await page.getByRole("button", { name: "Sidebar", exact: true }).click();
+      const aside = page.locator("aside");
+      const row = aside.locator(`a[href="${FIRST}"]`).first();
+      await row.waitFor({ timeout: 15000 });
+      // both Agents are idle: the one in My terminals folds into its group's "1 more idle" (the group, holding a shell,
+      // never folds), the one in herdr's own "~" into Idle spaces, as any idle space does; open both
+      await aside.locator("button[aria-expanded]", { hasText: "1 more idle" }).first().click();
+      await aside.getByText("Tidy the dotfiles", { exact: true }).first().waitFor({ timeout: 15000 });
+      await aside.locator("button[aria-expanded]", { hasText: /^Idle spaces 1/ }).first().click();
+      await aside.getByText("Check the backup script", { exact: true }).first().waitFor();
+      // one My terminals group, holding the Agent and the shell; herdr's own "~" a group of its own; the label never drawn
+      assert.equal(await aside.getByText("My terminals", { exact: true }).count(), 1, "one My terminals group");
+      assert.equal(await aside.getByText("~", { exact: true }).count(), 1, "herdr's own \"~\" workspace, once");
+      assert.equal(await aside.getByText(LABEL).count(), 0, "the node's label for the home space is never drawn");
+      const together = await page.evaluate((first) => {
+        const aside = document.querySelector("aside");
+        const leaf = (text) => [...aside.querySelectorAll("span")].find((e) => e.children.length === 0 && e.textContent === text);
+        const heading = leaf("My terminals"), agent = leaf("Tidy the dotfiles"), tilde = leaf("~"), other = leaf("Check the backup script");
+        const shell = aside.querySelector(`a[href="${first}"]`);
+        let group = heading.parentElement;
+        while (group && !group.contains(shell)) group = group.parentElement;
+        return { agent: !!group?.contains(agent), tilde: !!group?.contains(tilde), other: !!group?.contains(other) };
+      }, FIRST);
+      assert.deepEqual(together, { agent: true, tilde: false, other: false }, "the Agent and the shell in one group, \"~\" apart");
+      // the shell on screen is the open row
+      assert.equal(await row.getAttribute("aria-current"), "page", "the shell on screen is lit as the open row");
+      // the sidebar keeps its active row in view; bring the group out from under the Agents header
+      await row.evaluate((e) => e.scrollIntoView({ block: "center" }));
+      await shot(page, tag);
+      if (width === 1280 && theme === "light") {
+        // the old address of a shell of My terminals goes to the Terminal page, in place
+        await page.goto(`${base}/terminal/server/pane%3Aw9%3Ap1`);
+        await page.waitForURL(`**${FIRST}`, { timeout: 15000 });
+      }
+      assert.deepEqual(errors, []);
+      results.push({ tag });
+      console.log(`PASS ${tag}`);
+      await ctx.close();
+    }
   }
 } finally {
   await browser.close();

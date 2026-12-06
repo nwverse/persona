@@ -1,13 +1,18 @@
 """Each computer's home space, the user's own shells (My terminals; docs/integrations/terminal.md §19, the web's Terminal
 page /shell): the hub says `pane_home_space`; GET /api/v1/machines/{mid}/panes lists the computer's home space (its
-workspace labelled "~", `role: "home"`, in the home folder) and says on its herdr host `abilities.home_space`; and
-POST /api/v1/machines/{mid}/panes {"home": true, "reuse": <bool>, "cwd"?, "kind"?} opens a shell there as the hub does:
-`reuse` gives the highest-numbered plain shell tab of the space (or a new one), without it always a new "shell" tab;
-the space is made on the first one, in the home folder. A home request with a workspace_id or new_space is refused
+workspace labelled "Persona ~/", `role: "home"`, in the home folder) and says on its herdr host `abilities.home_space`;
+and POST /api/v1/machines/{mid}/panes {"home": true, "reuse": <bool>, "cwd"?, "kind"?} opens a shell there as the hub
+does: `reuse` gives the highest-numbered plain shell tab of the space (or a new one), without it always a new "shell"
+tab; the space is made on the first one, in the home folder. A home request with a workspace_id or new_space is refused
 (400); an offline computer, or one with no terminal host (the mock's Studio), cannot open one.
 
+An Agent in one of the space's tabs is a session whose `space_role` is "home" (its `space_name` the node's label, which
+clients never draw). The server also has an ordinary workspace herdr itself labels "~" (one started in the home folder),
+holding an Agent: it stays an ordinary Agent workspace, never My terminals.
+
 Its shells under control show a prompt in the home folder ("me@host ~ $"), and what is typed is kept with the hub's
-own (GET /mock/terminal_input). GET /mock/home_terminal says each computer's home space and the requests that came.
+own (GET /mock/terminal_input). GET /mock/home_terminal says each computer's home space and the requests that came;
+GET /mock/home_terminal?agent=<machine> starts an Agent in a new tab of that computer's home space (made if missing).
 
 MOCK_HOME_TERMINAL=1 (with MOCK_TERMINAL_PANES=1, MOCK_TERMINAL_STREAM=1, MOCK_TERMINAL_CONTROL=1): no home space until
 the first shell; =seeded: every computer with a terminal host starts with one (tabs "shell" and "build", and an Agent's
@@ -27,8 +32,12 @@ HELP = ("MOCK_HOME_TERMINAL=1|seeded|old|node_old  each computer's home space, M
         "the web's /shell): made on the first shell (=1), there from the start (=seeded), a hub from before it (=old), "
         "older nodes (=node_old: 409 node_outdated)")
 SPACE = "w9"  # the home space's workspace id on every computer
+LABEL = "Persona ~/"  # the node's label for it: one herdr never gives a workspace by itself
+TILDE = {"id": "w18", "label": "~", "agent": "4e5f6a7b-0000-4000-8000-000000000018"}  # herdr's own "~" workspace (server)
+AGENT_IDS = "4e5f6a7b-0000-4000-8000-0000000009%02d"  # the sessions of Agents in a home space, by tab number
 ABILITIES = {"rename": True, "close_pane": True, "split": True, "close_tab": True, "git": True, "run_here": True}
-STATE = {"spaces": {}, "requests": []}  # machine id -> {"tabs": [...], "next": n}; every home request, as it came
+STATE = {"spaces": {}, "requests": [], "agents": []}  # machine id -> {"tabs": [...], "next": n}; every home request, as it
+# came; the (machine, session id) of each Agent started in a home space
 LOCK = threading.Lock()
 DRIVES = {}  # socket connection -> the home shell it drives: {"mid", "sid", "cols", "rows", "typed", "seq"}
 
@@ -37,14 +46,34 @@ def seed(hub=None):
     with LOCK:
         STATE["spaces"].clear()
         STATE["requests"].clear()
+        if hub is not None:  # the Agents a run started (?agent=) go with it; seeded ones come back below
+            ids = {sid for _, sid in STATE["agents"]}
+            hub.SESSIONS[:] = [s for s in hub.SESSIONS if s.get("session_id") not in ids]
+        STATE["agents"].clear()
         if MODE == "seeded" and hub is not None:
             for m in hub.MACHINES:
                 if hub.mock_panes(m["id"]).get("hosts"):
                     space = new_space()
                     add_tab(space, "shell")
                     add_tab(space, "build", title="npm run build")
-                    add_tab(space, "claude", agent="claude")
                     STATE["spaces"][m["id"]] = space
+                    start_agent(hub, m["id"], space)
+
+
+def start_agent(hub, mid, space, title="Tidy the dotfiles"):
+    """An Agent in a new tab of the home space, and its session as the hub lists it (`space_role: "home"`). Under LOCK."""
+    tab = add_tab(space, "claude", title=title, agent="claude")
+    tab["session_id"] = AGENT_IDS % tab["number"]
+    hub.SESSIONS.append(hub.sess(mid, tab["session_id"], title, hub._machine_home(mid), "idle", "idle", LABEL, int(SPACE[1:]),
+                                 tab["label"], tab["number"], 3, "Moved the shell aliases into one file.", space_role="home"))
+    STATE["agents"].append((mid, tab["session_id"]))
+    return tab
+
+
+def tilde_session(hub):
+    """The Agent in herdr's own "~" workspace on the server: an ordinary session (no space_role)."""
+    return hub.sess("server", TILDE["agent"], "Check the backup script", hub._machine_home("server"), "idle", "idle", "~",
+                    int(TILDE["id"][1:]), "1", 1, 20, "The nightly backup ran; nothing to fix.")
 
 
 def new_space():
@@ -66,9 +95,17 @@ def plain(tab):
 
 
 def listing(hub, mid, data):
-    """The computer's listing with its home space and the host that keeps it, as a node that knows them sends it."""
+    """The computer's listing with its home space and the host that keeps it, as a node that knows them sends it; the
+    server's herdr also has its own "~" workspace, an ordinary one, whatever the node's version."""
     hosts = data.get("hosts") or []
     herdr = next((h for h in hosts if h.get("kind") == "herdr"), None)
+    if herdr is not None and mid == "server":
+        wid, home = TILDE["id"], hub._machine_home(mid)
+        herdr.setdefault("workspaces", []).append({"id": wid, "label": "~", "number": len(herdr["workspaces"]) + 1, "cwd": home})
+        herdr.setdefault("tabs", []).append({"id": wid + ":t1", "workspace_id": wid, "label": "1", "number": 1})
+        herdr.setdefault("panes", []).append({"pane": wid + ":p1", "terminal": "pane:" + wid + ":p1", "tab_id": wid + ":t1", "workspace_id": wid,
+                                              "title": "Check the backup script", "cwd": home, "agent": "claude", "status": "idle",
+                                              "session_id": TILDE["agent"]})
     if herdr is None or MODE == "node_old":
         return data
     herdr["abilities"] = {**ABILITIES, **(herdr.get("abilities") or {}), "home_space": True}
@@ -78,12 +115,12 @@ def listing(hub, mid, data):
     if space is None:
         return data
     home = hub._machine_home(mid)
-    herdr.setdefault("workspaces", []).append({"id": SPACE, "label": "~", "number": len(herdr["workspaces"]) + 1, "cwd": home, "role": "home"})
+    herdr.setdefault("workspaces", []).append({"id": SPACE, "label": LABEL, "number": len(herdr["workspaces"]) + 1, "cwd": home, "role": "home"})
     for t in tabs:
         herdr.setdefault("tabs", []).append({"id": t["id"], "workspace_id": SPACE, "label": t["label"], "number": t["number"]})
         pane = {"pane": t["pane"], "terminal": "pane:" + t["pane"], "tab_id": t["id"], "workspace_id": SPACE, "title": t["title"], "cwd": home}
         if t.get("agent"):
-            pane.update(agent=t["agent"], status="idle")
+            pane.update(agent=t["agent"], status="idle", **({"session_id": t["session_id"]} if t.get("session_id") else {}))
         else:
             pane["foreground"] = "zsh" if t["title"] == "zsh" else t["title"].split()[0]
         herdr.setdefault("panes", []).append(pane)
@@ -197,6 +234,16 @@ def unsubscribe(d, ws, msg):
     return True
 
 
+def mock_state(hub, h, req):
+    """GET /mock/home_terminal: each home space and the requests; ?agent=<machine> first starts an Agent in that
+    computer's home space (made if missing), as "Run agent here" in one of its shells would."""
+    mid = (req.query.get("agent") or [""])[0]
+    if mid:
+        with LOCK:
+            start_agent(hub, mid, STATE["spaces"].setdefault(mid, new_space()))
+    return h.send_json(snapshot())
+
+
 def register(d):
     d.help(HELP)
     if not MODE:
@@ -205,10 +252,12 @@ def register(d):
         d.drop_feature("pane_home_space")
         return
     d.feature("pane_home_space")
+    if any(m["id"] == "server" for m in d.hub.MACHINES):
+        d.hub.SESSIONS.append(tilde_session(d.hub))
     seed(d.hub)
     d.route("GET", r"/api/v1/machines/(?P<mid>[^/]+)/panes", lambda h, req: get_panes(d, h, req))
     d.route("POST", r"/api/v1/machines/(?P<mid>[^/]+)/panes", lambda h, req: post_panes(d, h, req))
-    d.route("GET", "/mock/home_terminal", lambda h, req: h.send_json(snapshot()))
+    d.route("GET", "/mock/home_terminal", lambda h, req: mock_state(d.hub, h, req))
     d.ws("terminal_subscribe", lambda ws, msg: subscribe(d, ws, msg))
     d.ws("terminal_input", lambda ws, msg: typed(d, ws, msg))
     d.ws("terminal_unsubscribe", lambda ws, msg: unsubscribe(d, ws, msg))
@@ -218,4 +267,5 @@ def register(d):
 
 def snapshot():
     with LOCK:
-        return {"spaces": copy.deepcopy(STATE["spaces"]), "requests": list(STATE["requests"])}
+        return {"spaces": copy.deepcopy(STATE["spaces"]), "requests": list(STATE["requests"]),
+                "agents": [list(a) for a in STATE["agents"]]}

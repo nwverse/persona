@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """The home space mock (scripts/mock/home_terminal_mock.py, #24421): the listing marks each computer's home space and
 the host that keeps it, POST {home} makes the space on first use and reuses or adds a shell as the hub does, the requests
-it refuses, the older hub and the older nodes, the prompt in the home folder under control, and /mock/reset.
+it refuses, the older hub and the older nodes, an Agent in the home space (its session says `space_role: "home"`) beside
+herdr's own ordinary "~" workspace, the prompt in the home folder under control, and /mock/reset.
 
     python3 -B -m unittest scripts/mock/test_home_terminal_mock.py
 """
@@ -42,12 +43,20 @@ def herdr():
             "panes": [{"pane": "w1:p1", "terminal": "pane:w1:p1", "tab_id": "w1:t1", "workspace_id": "w1", "title": "zsh"}]}
 
 
+def sess(mid, sid, title, cwd, status, state, space, sidx, slot, slidx, minutes, last, **kw):
+    """mock_hub.py's sess, the fields the domain reads."""
+    return {"machine_id": mid, "session_id": sid, "title": title, "cwd": cwd, "space_id": "w%d" % sidx, "space_name": space,
+            "slot_id": "w%d:t%d" % (sidx, slidx), "pane_id": "w%d:p%d" % (sidx, slidx), **kw}
+
+
 def mount(mode, env=None):
     """The domain on a made-up hub: a server with herdr, a MacBook that is offline, a Studio with no terminal host."""
     machines = [{"id": "server", "online": True, "home": "/home/me"}, {"id": "macbook", "online": False, "home": "/Users/me"},
                 {"id": "studio", "online": True, "home": "/Users/me"}]
     namespace = {
         "MACHINES": machines,
+        "SESSIONS": [],
+        "sess": sess,
         "TERMINAL_INPUT": [],
         "mock_panes": lambda mid: {"hosts": []} if mid == "studio" else {"hosts": [herdr()]},
         "machine_online": lambda mid: any(m["id"] == mid and m["online"] for m in machines),
@@ -62,7 +71,7 @@ def mount(mode, env=None):
     def call(method, path, body=None):
         h = Handler(path)
         with patch.dict(os.environ, switches):
-            if not registry.http(h, method, path, json.dumps(body).encode() if body is not None else b""):
+            if not registry.http(h, method, path.split("?")[0], json.dumps(body).encode() if body is not None else b""):
                 return None
         return h.sent.pop()
 
@@ -94,7 +103,7 @@ class HomeTerminalMockTests(unittest.TestCase):
         self.assertEqual((status, first), (200, {"pane": "w9:p1", "terminal": "pane:w9:p1", "tab_id": "w9:t1"}))
         _, listing = call("GET", "/api/v1/machines/server/panes")
         _, space = home_of(listing)
-        self.assertEqual((space["label"], space["cwd"]), ("~", "/home/me"))
+        self.assertEqual((space["label"], space["cwd"]), ("Persona ~/", "/home/me"))  # a label herdr never gives itself
         # reuse: the same shell; a new one without it, and reuse then gives the highest-numbered
         self.assertEqual(call("POST", "/api/v1/machines/server/panes", {"home": True, "reuse": True})[1]["terminal"], "pane:w9:p1")
         self.assertEqual(call("POST", "/api/v1/machines/server/panes", {"home": True, "reuse": False})[1]["terminal"], "pane:w9:p2")
@@ -118,14 +127,51 @@ class HomeTerminalMockTests(unittest.TestCase):
         self.assertIsNone(call("POST", "/api/v1/machines/server/panes", {"kind": "herdr", "workspace_id": "w1"}))
 
     def test_seeded_lists_shells_and_an_agent(self):
-        _, _, call, _ = mount("seeded")
+        _, namespace, call, _ = mount("seeded")
         _, listing = call("GET", "/api/v1/machines/server/panes")
         host, space = home_of(listing)
         self.assertIsNotNone(space)
         panes = [p for p in host["panes"] if p["workspace_id"] == "w9"]
         self.assertEqual([p.get("agent", "") for p in panes], ["", "", "claude"])
+        # the Agent's session says it runs in the home space; its space_name is the node's label, never drawn
+        agent = next(s for s in namespace["SESSIONS"] if s["session_id"] == panes[2]["session_id"])
+        self.assertEqual((agent["machine_id"], agent["space_id"], agent["space_role"], agent["space_name"], agent["pane_id"]),
+                         ("server", "w9", "home", "Persona ~/", "w9:p3"))
         # reuse takes the highest-numbered plain shell, never the Agent's tab
         self.assertEqual(call("POST", "/api/v1/machines/server/panes", {"home": True, "reuse": True})[1]["terminal"], "pane:w9:p2")
+
+    def test_herdrs_own_tilde_workspace_is_an_ordinary_one(self):
+        for mode in ("1", "node_old"):
+            _, namespace, call, _ = mount(mode)
+            _, listing = call("GET", "/api/v1/machines/server/panes")
+            host = listing["hosts"][0]
+            tilde = next(w for w in host["workspaces"] if w["label"] == "~")
+            self.assertNotIn("role", tilde)
+            pane = next(p for p in host["panes"] if p["workspace_id"] == tilde["id"])
+            self.assertEqual(pane["agent"], "claude")
+            session = next(s for s in namespace["SESSIONS"] if s["session_id"] == pane["session_id"])
+            self.assertEqual((session["space_name"], session["space_id"], "space_role" in session), ("~", tilde["id"], False))
+            # only the server has it; a request for a shell never lands there
+            self.assertFalse(any(w["label"] == "~" for w in call("GET", "/api/v1/machines/macbook/panes")[1]["hosts"][0]["workspaces"]))
+
+    def test_an_agent_started_in_the_home_space(self):
+        registry, namespace, call, module = mount("1")
+        call("POST", "/api/v1/machines/server/panes", {"home": True, "reuse": True})
+        status, state = call("GET", "/mock/home_terminal?agent=server")
+        self.assertEqual((status, state["agents"]), (200, [["server", "4e5f6a7b-0000-4000-8000-000000000902"]]))
+        _, listing = call("GET", "/api/v1/machines/server/panes")
+        host, space = home_of(listing)
+        agent = next(p for p in host["panes"] if p["workspace_id"] == space["id"] and p.get("agent"))
+        self.assertEqual((agent["pane"], agent["session_id"]), ("w9:p2", "4e5f6a7b-0000-4000-8000-000000000902"))
+        session = next(s for s in namespace["SESSIONS"] if s["session_id"] == agent["session_id"])
+        self.assertEqual(session["space_role"], "home")
+        # "+" and reuse never give the Agent's tab
+        self.assertEqual(call("POST", "/api/v1/machines/server/panes", {"home": True, "reuse": True})[1]["terminal"], "pane:w9:p1")
+        self.assertEqual(call("POST", "/api/v1/machines/server/panes", {"home": True, "reuse": False})[1]["terminal"], "pane:w9:p3")
+        # a reset takes it away, the ordinary "~" workspace's Agent stays
+        registry.reset()
+        self.assertEqual(module.snapshot()["agents"], [])
+        self.assertEqual([s["space_name"] for s in namespace["SESSIONS"]], ["~"])
 
     def test_an_older_hub_and_older_nodes(self):
         registry, _, call, _ = mount("old")
@@ -162,11 +208,14 @@ class HomeTerminalMockTests(unittest.TestCase):
         registry, _, call, module = mount("1")
         call("POST", "/api/v1/machines/server/panes", {"home": True})
         registry.reset()
-        self.assertEqual(module.snapshot(), {"spaces": {}, "requests": []})
-        registry, _, call, module = mount("seeded")
+        self.assertEqual(module.snapshot(), {"spaces": {}, "requests": [], "agents": []})
+        registry, namespace, call, module = mount("seeded")
         call("POST", "/api/v1/machines/server/panes", {"home": True})
         registry.reset()
         self.assertEqual(len(module.snapshot()["spaces"]["server"]["tabs"]), 3)
+        # the seeded Agents come back once each, with herdr's own "~" workspace's
+        self.assertEqual(sorted((s["machine_id"], s.get("space_role", "")) for s in namespace["SESSIONS"]),
+                         [("macbook", "home"), ("server", ""), ("server", "home")])
 
 
 if __name__ == "__main__":

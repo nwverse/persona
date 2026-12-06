@@ -561,15 +561,23 @@ on the first one, in the home folder. Only with the hub's `pane_home_space`.
   (`agent`, `session_id`, `agent_session` all empty); an Agent started in one of its tabs stays an Agent elsewhere.
 - **Single pane**: the full interface would show every herdr space and move the computer's focus; the page offers no switch.
   Same stream, control rules and keys as every pane terminal (`pane:` address, full devices only).
-- **Its label**: the node's own name for the space (`~`) is never drawn; the web says **My terminals** in the sidebar's
-  shell listing (a group of its own at the top), ⌘K's trail and the node menu (which offers no rename there).
+- **Its label**: the node's own name for the space (`Persona ~/`) is never drawn; the web says **My terminals** in the
+  sidebar's shell listing (a group of its own at the top, or the Agents' group of the space once an Agent runs there, so
+  it is never drawn twice), the Agents list and every place that names an Agent's space, ⌘K's trail and the node menu.
+  Clients know the space only by `role: "home"` in the listing and `space_role: "home"` on its sessions
+  (`web/src/lib/space-name.ts`), never by a label: a workspace herdr itself calls `~` is an ordinary Agent workspace. No
+  web menu offers a rename there (the space menu, a chat's ⋯, the node menu, ⌘K).
+- **A computer's page**: its Terminal button opens `/shell/<machine>` only once that computer's listing has a host with
+  `abilities.home_space`; otherwise (and before it is read) it opens its shells as before.
 - **Version pairs**: old hub (no `pane_home_space`): no entry, and `/shell` says to update the hub. New hub, old node (no
   role, no ability; a request answers 409 `node_outdated`): the computer is listed with "Needs a Persona update" and the
   page says to update Persona there, never asking it for a shell. That is said only where a classic herdr opens tabs (the
   only host a node keeps the home space on); a computer whose only hosts are others (Orca, herdr-core, tmux…): "can't
   keep your terminals"; one with no host that opens tabs: "can't open terminals".
 - **Mock and acceptance**: `MOCK_HOME_TERMINAL=1|seeded|old|node_old` (`scripts/mock/home_terminal_mock.py`, its tests in
-  `scripts/mock/test_home_terminal_mock.py`); `node web/e2e/home-terminal.mjs <web URL> --hub <mock hub URL> --shots <dir>`.
+  `scripts/mock/test_home_terminal_mock.py`): the home space labelled `Persona ~/`, an ordinary `~` workspace on the server
+  holding an Agent, and (seeded, or `GET /mock/home_terminal?agent=<machine>`) an Agent in My terminals whose session says
+  `space_role: "home"`; `node web/e2e/home-terminal.mjs <web URL> --hub <mock hub URL> --shots <dir>`.
 
 ### Not implemented
 
