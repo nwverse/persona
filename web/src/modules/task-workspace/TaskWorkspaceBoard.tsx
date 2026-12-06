@@ -1840,7 +1840,7 @@ export function TaskWorkspaceBoard({
                         </div>
                         {!offline && (
                           // the error as it came (an HTTP status, the hub's words) is the second layer (3.10.1)
-                          <DisclosurePanel open={errorOriginalOpen} className="w-72 text-left">
+                          <DisclosurePanel open={errorOriginalOpen} className="w-56 text-left">
                             <ErrorDetailsText text={errorText(activeError)} />
                           </DisclosurePanel>
                         )}
