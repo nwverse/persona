@@ -164,9 +164,11 @@ todos.write          DELETE /api/v1/todos/{id}/spaces/{mid}/{space...}
 -                    GET /api/v1/admin/network
 -                    GET /api/v1/admin/overview
 -                    GET /api/v1/admin/owner-subjects
+-                    GET /api/v1/admin/owner-subjects/overview
 -                    GET /api/v1/admin/password-login
 -                    GET /api/v1/admin/peers
 -                    GET /api/v1/admin/routes
+-                    GET /api/v1/admin/sessions
 -                    GET /api/v1/admin/state
 -                    GET /api/v1/admin/usage-sources
 -                    GET /api/v1/agent-shares
@@ -533,6 +535,7 @@ agents.read          GET /api/v1/sessions/{mid}/{sid}/items/{iid}/full
 agents.read          GET /api/v1/sessions/{mid}/{sid}/items/{iid}/image
 agents.read          GET /api/v1/sessions/{mid}/{sid}/items/{iid}/visualization
 -                    GET /api/v1/sessions/{mid}/{sid}/mode-changes
+-                    GET /api/v1/sessions/{mid}/{sid}/ownership-claim
 -                    GET /api/v1/sessions/{mid}/{sid}/question-reads
 -                    GET /api/v1/sessions/{mid}/{sid}/review
 agents.read          GET /api/v1/sessions/{mid}/{sid}/screen
@@ -976,6 +979,7 @@ push.grading         POST /api/v1/push/grading/preview
 -                    POST /api/v1/saved-agent-searches
 agents.control       POST /api/v1/sessions
 -                    POST /api/v1/sessions/{mid}/{sid}/agent-messages
+-                    POST /api/v1/sessions/{mid}/{sid}/annotation-messages
 -                    POST /api/v1/sessions/{mid}/{sid}/archive
 agents.archive_idle  POST /api/v1/sessions/{mid}/{sid}/archive-idle
 -                    POST /api/v1/sessions/{mid}/{sid}/attach
@@ -989,6 +993,7 @@ agents.control       POST /api/v1/sessions/{mid}/{sid}/interrupt
 -                    POST /api/v1/sessions/{mid}/{sid}/keys
 agents.control       POST /api/v1/sessions/{mid}/{sid}/messages
 agents.permission_mode POST /api/v1/sessions/{mid}/{sid}/modes
+-                    POST /api/v1/sessions/{mid}/{sid}/ownership-claim
 -                    POST /api/v1/sessions/{mid}/{sid}/question-reads
 agents.control       POST /api/v1/sessions/{mid}/{sid}/queue
 agents.control       POST /api/v1/sessions/{mid}/{sid}/queue/send-now
@@ -1093,6 +1098,7 @@ todos.write          POST /api/v1/todos/{id}/workspace-naming/preview
 -                    PUT /api/v1/admin/machines/{id}
 -                    PUT /api/v1/admin/network/access
 -                    PUT /api/v1/admin/network/public
+-                    PUT /api/v1/admin/owner-subjects/{subject}
 -                    PUT /api/v1/admin/password-login
 -                    PUT /api/v1/admin/usage-sources
 -                    PUT /api/v1/admin/usage-sources/{id}
@@ -1105,6 +1111,7 @@ todos.write          POST /api/v1/todos/{id}/workspace-naming/preview
 spaces               PUT /api/v1/assistant/conversations/{id}/categories
 -                    PUT /api/v1/assistant/conversations/{id}/model
 -                    PUT /api/v1/assistant/conversations/{id}/tags
+-                    PUT /api/v1/assistant/directions/{id}/auto-review-policy
 -                    PUT /api/v1/assistant/directions/{id}/name
 -                    PUT /api/v1/assistant/directions/{id}/notes
 dispatch.guard       PUT /api/v1/assistant/dispatch-guard

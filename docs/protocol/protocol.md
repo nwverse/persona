@@ -680,7 +680,7 @@ Once the server declares `client_ops`, clients may send `X-Persona-Op-Id: <UUID>
 
 | Operation kind | Path |
 | --- | --- |
-| `message` | `POST /api/v1/sessions/{mid}/{sid}/messages` or the full-device Agent-only `/agent-messages` route (`agent_terminal_send`) |
+| `message` | `POST /api/v1/sessions/{mid}/{sid}/messages`, the full-device Agent-only `/agent-messages` route (`agent_terminal_send`), or the paired-device `/annotation-messages` route |
 | `start` | `POST /api/v1/sessions` |
 | `assistant_start` | `POST /api/v1/assistant/conversations` (hub feature `assistant_start_ops`) |
 | `resolve` | `POST /api/v1/interactions/{id}/resolve` |
@@ -698,6 +698,8 @@ Once the server declares `client_ops`, clients may send `X-Persona-Op-Id: <UUID>
 Every session write either keeps a receipt or repeats harmlessly; `server/internal/hub/session_write_receipts_test.go` lists which and why, and a new session write route must be added to one of its lists.
 
 The UUID is case-insensitive. The hub builds a digest from the operation kind, path, normalized query parameters and JSON parameters, then claims the ID atomically. A repeated request reuses the receipt only for the same device, target and parameters; a conflict returns `409 {"code":"op_id_reused"}`. Message requests set `client_msg_id` to the operation UUID, overriding any value of that name in the body. Without the header or a route-specific body receipt ID, the old behavior stays, including old iOS's non-UUID `client_msg_id` and `sent_messages` dedup.
+
+For `/annotation-messages`, a paired full device and the UUID header are required. The body accepts `text`, optional `images`, and `client_msg_id` (set from the header). The hub admits only the exact machine and session in its current visible, writable view before entering the ordinary send path. This is a snapshot check, not a lock against changes on another process. A confirmed send returns `200 {"delivered":"yes","machine_id":"…","session_id":"…"}`; a queued or uncertain result is not confirmation. An older hub's 404 does not authorize retrying through `/messages` or selecting another destination.
 
 `GET /api/v1/ops/{id}` returns the record `{id,device_id,kind,target,digest,state,result,created_at,updated_at}`. `target` contains `path` / `query`. Once recorded, `result` is `{status,body,content_type?}`, where `body` is the base64 of the original HTTP response bytes. It returns 404 when the record doesn't exist or doesn't belong to the current device credential. The master token has no device ID, so its queries are not filtered by device ownership.
 
@@ -1461,7 +1463,7 @@ Provider responses carry only the description and `has_key`, never secrets. Defa
                 "moved_from_foreground":true}], // shell: a foreground command Claude Code's timeout moved to the background, not one started there or backgrounded by hand; the node judges it stalled sooner (#16418). Omitted otherwise and by older nodes
  "background_ended":[{"id":"b85polnoj","kind":"shell|agent|monitor|workflow","description":"…","command":"…", // outcomes from the last day, oldest first. Claude Code retains up to 8 shell and Monitor outcomes. Antigravity retains up to 20 outcomes across all four kinds
                       "output_file":"/private/tmp/…/b85polnoj.output","started_at":"...","ended_at":"...",
-                      "status":"completed|failed|stopped|killed|ended","exit_code":0}], // exit_code only when the transcript states it; stopped work need not have one
+                      "status":"completed|failed|stopped|killed|ended","exit_code":0}], // exit_code only when the transcript states it; stopped work need not have one. "ended" with no exit_code is also a Claude Code background command or Monitor the node found gone with no notification (#24262, agent-states.md)
  // Full session info only (GET /api/v1/sessions/{id}, a paged list's complete rows, the `session` event); bounded / summary list rows, the whole `sessions` list and `sessions_delta` rows omit background_ended. Older nodes and hubs omit it: clients must not infer an outcome when a task only leaves background.
  // Claude Code subagents and workflows use their own history fields. Ended entries never count as running background work.
  // Claude Code workflows (multi-agent scripts the Workflow tool runs in the background, #2935, docs/protocol/agent-states.md "Background workflows"): the last day's, newest first.
@@ -1789,12 +1791,13 @@ With `assistant.approval_mirror_main` in effect (default `true`), a non-private 
 Every card the core draws carries `card` (`PendingCard`, `schema/wire/card-actions.schema.json`; shared cases
 `spec/fixtures/card-actions`): `card_class`, what it asks of the owner (`answer` a question, a terminal's question, a
 form or a command's input; `approve` a plan, a tool or a terminal's command), and `actions`, its secondary actions in
-order, each `{key, disabled?}` (`skip` a question its runtime can take back, `hand_back` unless `no_hand_back`,
-`write_other` on a question). An independent review, a tool loop's check, a secret's run or hand-off, a command's input
-and a card its supervisor holds have their own answers only, so no actions; a kind the core draws no card for (a
-module's) has no `card`. The card's JSON works it out from its fields each time it is written, whoever sends it; it is
-never read back. It follows what the web client offers today; no client reads it yet, and one that does not know a
-value keeps its own rule. A to-do's decision (`ask.card`), a reply draft and a write-back carry the same shape ("Tasks
+order, each `{key, disabled?}` (`skip` a question its runtime can take back, a tool loop's check among them;
+`hand_back` unless `no_hand_back`, never on the assistant's own question `ask_user` or a tool loop's check, and on a
+command's input too; `write_other` on a question but a tool loop's check). An independent review, a secret's run or
+hand-off and a card its supervisor holds have their own answers only, so no actions; a kind the core draws no card for
+(a module's) has no `card`. The card's JSON works it out from its fields each time it is written, whoever sends it; it
+is never read back. Where the web and iPhone clients offered different actions, it says the behaviour decided for both
+(#24221; `spec/fixtures/card-actions`, `decided`); a client that does not know a value keeps its own rule. A to-do's decision (`ask.card`), a reply draft and a write-back carry the same shape ("Tasks
 and the chat feed").
 
 ### Approval clarification
@@ -5795,6 +5798,17 @@ The manager ↔ node protocol (the `node.*`, `sessions.*`, `session.*`… RPC ov
   carries `{id, error}` after a committed upload fails the installed executable's resident reload check. The manager
   fails the deploy waiting on that transaction ID with the supplied error. Older managers ignore the event, while
   older nodes omit it and keep the existing confirmation flow. Local rollback and the protocol floor are unchanged.
+- **Moving to a resident node that started later (#24268).** A `node --stdio` that found no resident node listening
+  serves its connection itself and keeps looking (`server/internal/node/attach_watch.go`): every 5 s it dials the attach
+  socket and closes the dial before writing anything, which a resident node drops without replacing its connection.
+  Once one listens and ending the connection would cut nothing (no busy assistant, no Agent starting: the rule a node
+  update waits on), it sends `node.restarting` with `{}` and the `state.load {restart_barrier:true}` fence above, then
+  ends the connection with exit 0; the manager's next connection is relayed to the resident node. Work that began
+  before the fence's answer takes it back (`restart_barrier:false`) and the look goes on. While a resident node's
+  socket file is there (one ran on the computer; the uninstallers remove it) such a node announces
+  `resident_pending_v1`, so the manager tells a resident node not reached yet from none installed. A manager from
+  before #5277 ignores the event and reads the fence as an ordinary `state.load`: it sees the connection end and
+  reconnects as after any drop. A node from before this never looks again, as before.
 - **Node update draining (#16517).** Nodes announcing `node_update_drain_v1` separate graceful draining from post-`exec`
   confirmation. After `node.update.commit` succeeds and its reply is written, the resident sends `node.update.draining`
   with `{id, target}` and reports the same object in `node.info.update_draining` until handover; `node.restarting` then
@@ -7842,7 +7856,9 @@ every device of theirs follows it.
   own while there was no record (a hub or manager without the route, a new default manager) PUTs it when the answer has none.
 - `pages` is the sidebar's arrangement (#9071 groups, #13798 More), as the web keeps it (`web/src/lib/sidebar-pages.ts`):
   `{"order": [<page>], "shown": [<page>], "hidden": [<page>], "more"?: boolean, "groups"?: [{"id", "title"?}], "assign"?: {<page>: <group id>}, "removed"?: [<group id>]}`.
-  `order` is the user's order; `shown` / `hidden` the pages switched into the sidebar or put under More; `more` is a
+  `order` is the user's order, which keeps the pages not there now (a module or Labs page switched off, an extension
+  disabled) in their places so they come back there (#24252: the web and iOS write the new order of the pages there are
+  into the saved places of the pages there are; older web, Android and Harmony clients may drop them); `shown` / `hidden` the pages switched into the sidebar or put under More; `more` is a
   legacy field from older Web clients that could hide the More entry itself. Current Web accepts and ignores it, showing
   More whenever it holds a page; `groups` the groups in
   their order, where `""` is the built-in **Pages**, `u:<id>` a group the user made (a title is required) and any other id an
@@ -7895,6 +7911,7 @@ every device of theirs follows it.
 | `<persona-context kind="workspace" title="…" url="" machine="<machine id>" cwd="<folder>" branch="…">` | web and the iPhone/iPad shell composer (a workspace picked in the assistant's @ menu, #5594 / #2599) | shown like the other blocks. Before the assistant gets it, the manager replaces the block (same tag, `branch` dropped) with where to dispatch by default, knowledge-base projects and recent Agents in that folder (docs/assistant/assistant.md "Workspace mentions"); a block naming an unknown computer is passed on as written |
 | `<persona-context kind="context" title="…" url="persona://session/<machine id>/<session id>">` | web, iOS and Android (another session picked in the @ menu) | shown like the other blocks. Before an Agent (not an assistant conversation or a guest) gets it among the leading blocks, its node ends the block's body with the session's address and how to read it with `a2a_read` or message it with `a2a_send`, naming the node's executable for a harness without the Persona MCP tools (docs/integrations/a2a.md "Sessions quoted with @", #13831); a block that already ends with that note is passed on as written |
 | `<persona-context kind="skill" title="…" url="" ref="<opaque id>">source and description</persona-context>` | Web Assistant and Agents composer | an explicit selection, only recognized among leading context blocks; never inferred from `@name`, email, file paths or quoted/later prose. The current manager and node resolve `ref` against the target environment's catalog, never a client path or display name. Draft/queue/outbox/history keep this text. Old clients display it as an ordinary context; old messages need no new fields. Node-generated `kind="skill-instructions"` carries Claude's exact-file reading adapter and is hidden by Web transcript/queue readers, not restored as a user selection. |
+| `<persona-context kind="side-conversation">note</persona-context>` and the standalone `<persona-side-conversation />` | hub (`agent_send`, `agent_switch`, `agents_switch` to an Agent that holds another conversation's task: `server/internal/prompts/assistant/side_conversation.md`) | a separate request, never the owner answering that task; the hub reads either part as one (`IsSideConversation`). Not a quote: the web strips the marker wherever it is, draws the bubble with the message alone and a "Separate request" label in the bubble's label slot, whose card says what that means and shows the note as the Agent got it (#24254). A block with no `kind` stays an ordinary context |
 | `<persona-context kind="forward" title="…" url="persona://session/…?at=…" msg="…" role="…" author="…" chat="…" project="…" machine="…" time="…">` | iOS (Forward on a message, #3807; several at once, #3838), web (#3899), Android (#3901) | the user forwarded a message (or several, one block each) from another chat: a card at the top of the user's bubble that opens the original; see "Forwarded messages" below |
 | `<cross-session-message from-name="…">…</cross-session-message>` | Claude Code (cross-session messages) | a left-side "From name" card, body rendered as Markdown |
 
