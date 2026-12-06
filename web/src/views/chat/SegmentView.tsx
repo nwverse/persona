@@ -30,7 +30,7 @@ import { InjectedHint, LoopTick, MergedBubble, PeerMessage } from "./Messages";
 import { ModelChangeDivider } from "./ModelChangeDivider";
 import { EngineSwitchDivider } from "./EngineSwitchDivider";
 import { SourceMessage } from "./SourceMessage";
-import { SideRequestLabel } from "./SideRequestLabel";
+import { SideRequestFrame } from "./SideRequestLabel";
 import { ContextGroup } from "./ContextGroup";
 import type { InlineBubbleContent } from "./InlineUserBubble";
 import { ForwardBlock, ForwardCards } from "./ForwardCard";
@@ -307,6 +307,23 @@ function BubbleText({ text, quotes, forwards, blocks, fromCard, side, ts, mid, s
       {inline?.words ?? <PathTextOnDemand text={text} mid={mid} cwd={getSession(mid, sid)?.cwd} />}
     </div>
   );
+  // a side request (#24254) wraps it in its label over it and, on a phone, the card that label opens under it
+  const box = (
+    <div className="relative max-w-full">
+      <SendGutterMark state={gutterState} processing={gutterProcessing} />
+      {quotes || forwards.length ? (
+        <div className={`flex max-w-full flex-col gap-1.5 rounded-[12px] ${fill} px-4 py-2.5 text-ink ${dimmed ? "opacity-60" : ""}`} title={clock(ts)} data-hit-target>
+          {forwards.length > 1 ? <ForwardCards blocks={blocks} count={forwards.length} /> : forwards.map((c, i) => <ForwardBlock key={i} c={c} />)}
+          {quotes && <QuoteStack blocks={quotes} mid={mid} sid={sid} />}
+          {words}
+        </div>
+      ) : (
+        <div className={`max-w-full rounded-[12px] ${fill} px-4 py-2.5 text-ink ${dimmed ? "opacity-60" : ""}`} title={clock(ts)} data-hit-target>
+          {words}
+        </div>
+      )}
+    </div>
+  );
   return (
     <div className="flex max-w-full flex-col items-end gap-1" data-from-card={fromCard}>
       {fromCard && (
@@ -315,21 +332,7 @@ function BubbleText({ text, quotes, forwards, blocks, fromCard, side, ts, mid, s
           {t("ui-assistantcard.from_card")}
         </span>
       )}
-      {side && <SideRequestLabel note={side.note} />}
-      <div className="relative max-w-full">
-        <SendGutterMark state={gutterState} processing={gutterProcessing} />
-        {quotes || forwards.length ? (
-          <div className={`flex max-w-full flex-col gap-1.5 rounded-[12px] ${fill} px-4 py-2.5 text-ink ${dimmed ? "opacity-60" : ""}`} title={clock(ts)} data-hit-target>
-            {forwards.length > 1 ? <ForwardCards blocks={blocks} count={forwards.length} /> : forwards.map((c, i) => <ForwardBlock key={i} c={c} />)}
-            {quotes && <QuoteStack blocks={quotes} mid={mid} sid={sid} />}
-            {words}
-          </div>
-        ) : (
-          <div className={`max-w-full rounded-[12px] ${fill} px-4 py-2.5 text-ink ${dimmed ? "opacity-60" : ""}`} title={clock(ts)} data-hit-target>
-            {words}
-          </div>
-        )}
-      </div>
+      {side ? <SideRequestFrame note={side.note}>{box}</SideRequestFrame> : box}
       {long && <DisclosureButton kind="full" open={open} onToggle={() => setOpen((o) => !o)} />}
       {inline?.details}
     </div>

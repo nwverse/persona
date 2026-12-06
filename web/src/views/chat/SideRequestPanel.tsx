@@ -1,7 +1,8 @@
 // What a side request's label opens (SideRequestLabel, #24254), loaded the first time one is asked for: a sentence in
 // plain words, then the note the hub gave the Agent, as written ("" when the message carried only the marker: the
-// sentence alone). A card under the label, at its end (above it when there is no room), drawn over the page so the chat
-// never clips it; a press elsewhere, Escape or a scroll puts it away.
+// sentence alone). From 640 px up a card under the label, at its end (above it when there is no room), drawn over the
+// page so the chat never clips it; a press elsewhere, Escape or a scroll puts it away. On a phone the same words are in
+// the card the label folds open under the bubble (SideRequestFrame).
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { t } from "../../i18n";
@@ -50,6 +51,16 @@ export default function SideRequestPanel({ id, anchor, note, onClose }: { id: st
       style={{ left: place?.left ?? -9999, top: place?.top ?? -9999, width }}
       className="fixed z-50 rounded-card bg-surface p-3 text-meta leading-[1.6] text-ink shadow-overlay"
     >
+      <SideRequestNote note={note} />
+    </div>,
+    document.body,
+  );
+}
+
+/** The card's words, over the page or under the bubble. */
+export function SideRequestNote({ note }: { note: string }) {
+  return (
+    <>
       <p className="m-0">{t("chat-messages.side_explain")}</p>
       {note && (
         <>
@@ -60,7 +71,6 @@ export default function SideRequestPanel({ id, anchor, note, onClose }: { id: st
           <div className="mt-1 rounded-control bg-inset px-2.5 py-1.5 text-tree-row whitespace-pre-wrap text-ink-2 [overflow-wrap:anywhere]">{note}</div>
         </>
       )}
-    </div>,
-    document.body,
+    </>
   );
 }

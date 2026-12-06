@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 // A side-conversation message in an Agent chat (#24254): the bubble holds only the message, the label over it says it is a
 // separate request and opens a sentence in plain words, then the note the Agent got. The marker never shows; a context
-// block with no kind still folds above the bubble as before.
+// block with no kind still folds above the bubble as before. On a phone the label folds its card open under the bubble.
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -10,9 +10,11 @@ import { initI18n, t } from "../../i18n";
 
 await initI18n("zh-Hans");
 
+const phone = vi.hoisted(() => ({ on: false }));
 vi.hoisted(() => {
   const g = globalThis as Record<string, unknown>;
-  g.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+  // only the phone query (lib/viewport PHONE) can match, and only while `phone.on`
+  g.matchMedia = (q: string) => ({ get matches() { return q === "(max-width: 639px)" && phone.on; }, addEventListener() {}, removeEventListener() {} });
   g.ResizeObserver = class { observe() {} unobserve() {} disconnect() {} };
   g.IntersectionObserver = class { observe() {} unobserve() {} disconnect() {} takeRecords() { return []; } };
 });
@@ -61,6 +63,7 @@ beforeEach(() => {
   root = createRoot(host);
 });
 afterEach(() => {
+  phone.on = false;
   act(() => root.unmount());
   host.remove();
   vi.unstubAllGlobals();
@@ -101,6 +104,26 @@ describe("a side-conversation message (#24254)", () => {
     await show(`<persona-context>Source: another conversation.</persona-context>\n<persona-side-conversation />\n${WORDS}`);
     expect(host.textContent).not.toContain("persona-side-conversation");
     expect(bubble().querySelector("[data-context-group]")).not.toBeNull();
+  });
+
+  it("on a phone opens its card under the bubble, in the chat's flow, and folds it again", async () => {
+    phone.on = true;
+    await show(`<persona-context kind="side-conversation">\n${NOTE}\n</persona-context>\n<persona-side-conversation />\n${WORDS}`);
+    expect(label()!.getAttribute("aria-expanded")).toBe("false");
+    await act(async () => label()!.click());
+    await flush();
+    expect(label()!.getAttribute("aria-expanded")).toBe("true");
+    const card = bubble().querySelector<HTMLElement>("[data-side-request-card]");
+    expect(card?.textContent).toContain(t("chat-messages.side_explain"));
+    expect(card?.textContent).toContain(NOTE);
+    // under the bubble's words, never a card over the page
+    const words = [...bubble().querySelectorAll<HTMLElement>("[data-hit-target]")].find((el) => el.textContent?.includes(WORDS))!;
+    expect(words.compareDocumentPosition(card!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(panel()).toBeNull();
+    expect(document.getElementById(label()!.getAttribute("aria-controls")!)?.contains(card!)).toBe(true);
+    await act(async () => label()!.click());
+    await flush();
+    expect(label()!.getAttribute("aria-expanded")).toBe("false");
   });
 
   it("an ordinary message has no label", async () => {
