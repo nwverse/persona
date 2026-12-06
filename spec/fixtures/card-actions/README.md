@@ -51,9 +51,9 @@ What the hub declares differently from the web client's earlier rules:
 
 What the clients do with what the hub declares:
 
-- `later` and `dismiss` on a task decision are drawn only in the Needs you tray: not on the To-dos board, in the
-  decision queue or in the card slot above an Agent conversation's composer. `later` is always usable; it puts the card
-  aside on that device.
+- `later` and `dismiss` on a task decision are drawn only in the Needs you tray: not in a task's detail panel, a
+  conversation's tasks panel or the card slot above an Agent conversation's composer, where the web client drew them,
+  nor on the To-dos board. `later` is always usable; it puts the card aside on that device.
 - A decision with options offers no Complete directly; a decision without options keeps Finish now.
 - `write_other` on a task decision is written inline in the card; on the iPhone client Other… collapses by default and
   opens an input in the card instead of opening the task.
