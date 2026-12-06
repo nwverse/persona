@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_cards_views
+
 package assistant
 
 import (
@@ -6,52 +8,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-// Match the reported command's executable expansion without private paths or run IDs.
-const unattendedCommand = `timeout 30 journalctl --list-boots; timeout 30 journalctl --user -b -1; O=/opt/tools/orca; [ -x "$O" ] && timeout 30 "$O" automations runs --id example --json | grep status`
-
-// settleOriginsBackfill waits for what the session lists so far started: their SessionsChanged on the fleet's queue and
-// the conversation origins backfill that runs in the background from there. The backfill publishes when it ends, and
-// that publish drops any screen card whose session the list shows as not blocked (syncScreenInteractions). A card
-// raised before it ends, as on one busy CPU, was gone before it could be routed.
-func settleOriginsBackfill(t *testing.T, s *Service) {
-	t.Helper()
-	waitFleetOrder(t, s)
-	waitFor(t, "the conversation origins backfill", func() bool {
-		s.origins.mu.Lock()
-		defer s.origins.mu.Unlock()
-		return !s.origins.running
-	})
-}
-
-func unattendedPermissionEnv(t *testing.T, origin string) (*routeEnv, proto.Interaction) {
-	t.Helper()
-	e := newRouteEnv(t, nil, true)
-	convs := []proto.Session{
-		{SessionID: "conv1", MachineID: "server", Cwd: assistantHome, Assistant: true, Status: proto.StatusIdle},
-		{SessionID: "lead1", MachineID: "server", Cwd: assistantHome, Assistant: true, Status: proto.StatusIdle},
-		{SessionID: "scheduled-run", MachineID: "server", Cwd: assistantHome, Assistant: true, Status: proto.StatusWorking},
-	}
-	e.f.known["scheduled-run"] = true
-	e.sessions("server", convs...)
-	e.f.setSessions("server", convs...)
-	e.f.mu.Lock()
-	e.f.items = []proto.Item{{ID: "scheduled-input", Role: "user", Kind: proto.KindText, Text: "Inspect the daily report",
-		Source: &proto.MessageSource{Kind: proto.SourcePatrol}}}
-	e.f.mu.Unlock()
-	if origin != "" {
-		e.s.originSet(context.Background(), "server", "scheduled-run", origin, "task_example", "")
-	}
-	settleOriginsBackfill(t, e.s)
-	ix := askPermission("ix_unattended", "scheduled-run")
-	ix.MachineID, ix.SessionTitle = "server", "assistant"
-	ix.ToolInput, _ = json.Marshal(map[string]string{"command": unattendedCommand})
-	return e, ix
-}
 
 func TestUnattendedAssistantPermissionRoutesAndAnswers(t *testing.T) {
 	for _, origin := range []string{OriginTask, OriginInbox, OriginSpawned, OriginExtension, "schedule-book", "scheduled-side-chat", "persisted-origin", "supervised-task"} {
@@ -61,18 +22,18 @@ func TestUnattendedAssistantPermissionRoutesAndAnswers(t *testing.T) {
 			to := "conv1"
 			switch origin {
 			case "schedule-book":
-				sc := e.s.loadSchedule(ctx)
-				sc.mu.Lock()
-				sc.tasks = append(sc.tasks, Task{ID: "task_example", Title: "Daily report", Prompt: "inspect status", Repeat: repeatInterval,
+				sc := e.s.schedule().LoadSchedule(ctx)
+				sc.Mu.Lock()
+				sc.Tasks = append(sc.Tasks, schedule.Task{ID: "task_example", Title: "Daily report", Prompt: "inspect status", Repeat: schedule.RepeatInterval,
 					EveryMinutes: 30, Enabled: true, RunMachineID: "server", RunSessionID: ix.SessionID})
-				sc.mu.Unlock()
+				sc.Mu.Unlock()
 			case "scheduled-side-chat":
 				e.s.originSet(ctx, "server", ix.SessionID, OriginUser, "", "")
-				sc := e.s.loadSchedule(ctx)
-				sc.mu.Lock()
-				sc.tasks = append(sc.tasks, Task{ID: "task_example", Title: "Daily report", Prompt: "inspect status", Repeat: repeatInterval,
+				sc := e.s.schedule().LoadSchedule(ctx)
+				sc.Mu.Lock()
+				sc.Tasks = append(sc.Tasks, schedule.Task{ID: "task_example", Title: "Daily report", Prompt: "inspect status", Repeat: schedule.RepeatInterval,
 					EveryMinutes: 30, Enabled: true, MachineID: "server", SessionID: ix.SessionID})
-				sc.mu.Unlock()
+				sc.Mu.Unlock()
 			case "persisted-origin":
 				e.s.originSet(ctx, "server", ix.SessionID, OriginTask, "task_example", "")
 				e.s.origins.mu.Lock()
@@ -187,10 +148,10 @@ func TestScheduledConversationOwnerTurnKeepsImmediateApproval(t *testing.T) {
 		t.Run(map[bool]string{false: "later owner turn", true: "owner joins scheduled turn"}[queued], func(t *testing.T) {
 			e, ix := unattendedPermissionEnv(t, OriginTask)
 			// Keep the routine binding too: both historical markers must lose to current owner input.
-			sc := e.s.loadSchedule(context.Background())
-			sc.mu.Lock()
-			sc.tasks = append(sc.tasks, Task{ID: "task_example", RunMachineID: "server", RunSessionID: ix.SessionID})
-			sc.mu.Unlock()
+			sc := e.s.schedule().LoadSchedule(context.Background())
+			sc.Mu.Lock()
+			sc.Tasks = append(sc.Tasks, schedule.Task{ID: "task_example", RunMachineID: "server", RunSessionID: ix.SessionID})
+			sc.Mu.Unlock()
 			e.f.mu.Lock()
 			e.f.items = append(e.f.items, proto.Item{ID: "owner-input", ClientMsgID: "owner-message", Role: "user", Kind: proto.KindText,
 				Text: "Please investigate this with me", Queued: queued})

@@ -1,4 +1,5 @@
 import MarkdownUI
+import PersonaKit
 import SwiftUI
 import PersonaWire
 
@@ -7,20 +8,31 @@ import PersonaWire
 /// A row's look: what leads it (an icon, an avatar or a thumbnail), its title and subtitle, its value and badge, and a
 /// chevron when it can be used (a spinner while it runs); `trailing` at its very end (a control, UI version 6).
 /// At the accessibility text sizes the title wraps and the value and badge go under it, so neither is cut to a word
-/// beside the other (#5634); the default sizes keep them on one line.
+/// beside the other (#5634); the default sizes keep them on one line. In the hub's open pinned card (#23000,
+/// `assistantCardPinned`) a row is a size smaller and its badge leads its second line, in the badge's color before a
+/// " · ", or, without one, its title, as a tag.
 struct ExtensionComponentRowLabel<Trailing: View>: View {
     var row: ExtensionRowComponent
     var model: (any ExtensionViewControlling)?
     var chevron: Bool
     @ViewBuilder var trailing: Trailing
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.assistantCardPinned) private var pinned
 
     var body: some View {
         HStack(spacing: Theme.Space.m) {
             leading
-            VStack(alignment: .leading, spacing: Theme.Space.xxs) {
-                Text(row.title).font(Theme.Font.body).lineLimit(1).minimumScaleFactor(0.8)
-                if let s = row.subtitle, !s.isEmpty { Text(s).font(Theme.Font.label).foregroundStyle(.secondary).lineLimit(2) }
+            if pinned {
+                // First in line for the row's width, before the spacer.
+                pinnedLines.layoutPriority(1)
+            } else {
+                VStack(alignment: .leading, spacing: Theme.Space.xxs) {
+                    Text(row.title).font(Theme.Font.body).lineLimit(1).minimumScaleFactor(0.8)
+                    if let s = row.subtitle, !s.isEmpty { Text(s).font(Theme.Font.label).foregroundStyle(.secondary).lineLimit(2) }
+                }
+                // A row with an action is a button's label, and a button centers the lines of its text: a subtitle on
+                // two lines stays leading like every other row (#23000).
+                .multilineTextAlignment(.leading)
             }
             Spacer(minLength: Theme.Space.s)
             details(lines: 1)
@@ -39,12 +51,54 @@ struct ExtensionComponentRowLabel<Trailing: View>: View {
         .contentShape(.rect)
     }
 
-    /// The trend (UI version 6), the value and the badge: after the title's column.
+    /// A row's lines in an open pinned card: its title, and its subtitle in two lines at most; the badge before the
+    /// subtitle in its own color, or as a tag before the title when there is no subtitle.
+    private var pinnedLines: some View {
+        let subtitle = row.subtitle ?? ""
+        let badge = row.badge.flatMap { $0.text.isEmpty ? nil : $0 }
+        return VStack(alignment: .leading, spacing: Theme.Space.xxs) {
+            HStack(spacing: Theme.Space.sm) {
+                if let badge, subtitle.isEmpty {
+                    Text(badge.text)
+                        .font(Theme.Font.labelStrong)
+                        .foregroundStyle(Self.ink(badge))
+                        .padding(.horizontal, Theme.Space.sm)
+                        .padding(.vertical, Theme.Space.xxs)
+                        .background(Self.ink(badge).opacity(0.14), in: .rect(cornerRadius: Theme.Radius.badge))
+                }
+                // Every row's title the same size: a minimum scale shrank some short titles to 0.8 in this nested
+                // layout, row by row; one too long for the line ends in "…" instead.
+                Text(row.title).font(Theme.Font.secondary).lineLimit(1)
+            }
+            if !subtitle.isEmpty {
+                Group {
+                    if let badge {
+                        Text(badge.text).foregroundStyle(Self.ink(badge)).fontWeight(.semibold) + Text(verbatim: " · ") + Text(subtitle)
+                    } else {
+                        Text(subtitle)
+                    }
+                }
+                .font(Theme.Font.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(2)
+            }
+        }
+        .multilineTextAlignment(.leading)
+    }
+
+    /// A badge's words in the pinned card: its tone's text color, else its named color's (`pinnedInk`).
+    private static func ink(_ b: ExtensionBadge) -> Color {
+        if let t = b.tone, t != "neutral" { return t == "caution" ? Theme.cautionText : ExtensionUIStyle.tone(t) }
+        return pinnedInk(b.color)
+    }
+
+    /// The trend (UI version 6), the value and the badge: after the title's column (in the pinned card the badge is in
+    /// the lines, `pinnedLines`).
     @ViewBuilder private func details(lines: Int) -> some View {
         // UI version 6: its trend before its value.
         if let spark = row.spark { ExtensionSparkLine(spark: spark) }
         if let v = row.value, !v.isEmpty { ExtensionChangingText(v).font(Theme.Font.body.monospacedDigit()).foregroundStyle(.secondary).lineLimit(lines) }
-        if let b = row.badge {
+        if let b = row.badge, !pinned {
             // Drawn again with another tone, its colors change; with other words, they fade in (#37).
             Chip(text: b.text, look: ExtensionUIStyle.badge(b))
                 .contentTransition(.opacity)
@@ -180,7 +234,7 @@ struct ExtensionMarkdown: View {
     @Environment(\.extensionPicture) private var picture
 
     var body: some View {
-        Markdown(text)
+        Markdown(SingleTildeEscape.apply(text))
             // In a picture the share card's theme: its code blocks wrap (`ImageRenderer` draws no scroll views).
             .markdownTheme(picture ? .card : .persona)
             .markdownImageProvider(NoImages())
@@ -393,6 +447,10 @@ enum ExtensionOutcome {
             app.openExtensionTarget(target, group: o.openGroup)
             return
         }
+        if openCompose(o, app: app) {
+            link.wrappedValue = nil
+            return
+        }
         if let url = o.url, !app.openIfExtensionSettings(url, from: o.settingsOwner), !app.openIfAsk(url), !app.openIfSourcesGraph(url) {
             if let key = ExtensionConversationLink.session(url) {
                 app.extensionOpen = nil
@@ -402,6 +460,11 @@ enum ExtensionOutcome {
                 link.wrappedValue = LinkTarget(url: url)
             }
         }
+    }
+
+    @MainActor static func openCompose(_ outcome: ExtensionViewModel.Outcome, app: AppModel) -> Bool {
+        guard let url = outcome.url, case .page(let manager) = outcome.settingsOwner else { return false }
+        return app.openIfCompose(url, manager: manager, group: outcome.openGroup)
     }
 }
 
@@ -517,22 +580,131 @@ struct ExtensionSparkLine: View {
 
 /// An extension's `stat_grid`: a few numbers side by side (two or three a row on an iPhone, all of them in a row when
 /// there is room), each with what it is and a line under it in its tone.
+/// Inside a UI v14 reactive card, renders in the v3.5 Editorial Borderless Flat style with separated tabular digits +
+/// muted units, quiet semantic status dots, and generous column breathing room so iPhone portrait never truncates.
 struct ExtensionStatGrid: View {
     var stats: [ExtensionStat]
+    var componentKey: String? = nil
+    @Environment(\.extensionV14Runtime) private var v14Runtime
+    @Environment(\.extensionItemLocation) private var itemLocation
+    @Environment(\.assistantCardPinned) private var pinned
+
+    /// The hub's open pinned card keeps its own look (#23000).
+    private var isEditorialV14: Bool { v14Runtime != nil && !pinned }
 
     var body: some View {
         let shown = Array(stats.prefix(6))
-        ViewThatFits(in: .horizontal) {
-            row(shown, columns: shown.count)
-            grid(shown, columns: shown.count == 4 ? 2 : 3)
-            grid(shown, columns: 2)
+        if isEditorialV14 {
+            ViewThatFits(in: .horizontal) {
+                editorialRow(shown)
+                editorialGrid(shown, columns: 2)
+                editorialStack(shown)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        } else {
+            ViewThatFits(in: .horizontal) {
+                row(shown, columns: shown.count)
+                grid(shown, columns: shown.count == 4 ? 2 : 3)
+                grid(shown, columns: 2)
+            }
+            .padding(.vertical, Theme.Space.xs)
         }
-        .padding(.vertical, Theme.Space.xs)
+    }
+
+    private func editorialRow(_ items: [ExtensionStat]) -> some View {
+        HStack(alignment: .top, spacing: Theme.Space.flush) {
+            ForEach(Array(items.enumerated()), id: \.offset) { idx, s in
+                editorialCell(s, index: idx)
+                    .fixedSize(horizontal: true, vertical: false)
+                if idx < items.count - 1 {
+                    Spacer(minLength: Theme.Space.s)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func editorialGrid(_ items: [ExtensionStat], columns: Int) -> some View {
+        Grid(alignment: .topLeading, horizontalSpacing: EditorialV35.statColumnGap, verticalSpacing: EditorialV35.statRowGap) {
+            ForEach(Array(stride(from: 0, to: items.count, by: columns)), id: \.self) { start in
+                GridRow {
+                    ForEach(start..<min(start + columns, items.count), id: \.self) { i in
+                        editorialCell(items[i], index: i)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func editorialStack(_ items: [ExtensionStat]) -> some View {
+        VStack(alignment: .leading, spacing: EditorialV35.statRowGap) {
+            ForEach(Array(items.enumerated()), id: \.offset) { idx, s in
+                editorialCell(s, index: idx)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+    }
+
+    private func editorialCell(_ s: ExtensionStat, index: Int) -> some View {
+        let label = v14Runtime?.boundSubString(literal: s.label, componentKey: componentKey, location: itemLocation, subIndex: index, field: "label") ?? s.label
+        let value = v14Runtime?.boundSubString(literal: s.value, componentKey: componentKey, location: itemLocation, subIndex: index, field: "value") ?? s.value
+        let detail = v14Runtime?.boundSubOptionalString(literal: s.detail, componentKey: componentKey, location: itemLocation, subIndex: index, field: "detail") ?? s.detail
+        let tone = v14Runtime?.boundSubTone(literal: s.tone, componentKey: componentKey, location: itemLocation, subIndex: index, field: "tone") ?? s.tone
+        let parts = EditorialMetricParts.split(value)
+
+        return VStack(alignment: .leading, spacing: Theme.Space.xs) {
+            Text(label)
+                .font(EditorialV35.metricLabelFont)
+                .foregroundStyle(EditorialV35.ink3)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+            HStack(alignment: .firstTextBaseline, spacing: parts.tight ? Theme.Space.xxs : Theme.Space.xs) {
+                ExtensionChangingText(parts.primary)
+                    .font(EditorialV35.metricNumberFont)
+                    .foregroundStyle(EditorialV35.ink)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                if let unit = parts.unit, !unit.isEmpty {
+                    Text(unit)
+                        .font(parts.tight ? EditorialV35.metricUnitTightFont : EditorialV35.metricUnitFont)
+                        .foregroundStyle(EditorialV35.ink3)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+            }
+            if let spark = s.spark { ExtensionSparkLine(spark: spark) }
+            if let d = detail, !d.isEmpty {
+                HStack(spacing: Theme.Space.sm) {
+                    if let dotColor = Self.editorialDotColor(for: tone) {
+                        Circle()
+                            .fill(dotColor)
+                            .frame(width: EditorialV35.statusDot, height: EditorialV35.statusDot)
+                    }
+                    Text(d)
+                        .font(Theme.Font.label.monospacedDigit())
+                        .foregroundStyle(EditorialV35.ink2)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+            }
+        }
+        .accessibilityElement(children: .combine)
+    }
+
+    private static func editorialDotColor(for tone: String?) -> Color? {
+        switch tone {
+        case "positive": EditorialV35.botanicalSage
+        case "caution": EditorialV35.ochreSand
+        case "danger": EditorialV35.terracotta
+        default: nil
+        }
     }
 
     private func row(_ items: [ExtensionStat], columns: Int) -> some View {
         HStack(alignment: .top, spacing: Theme.Space.l) {
-            ForEach(Array(items.enumerated()), id: \.offset) { _, s in cell(s).fixedSize() }
+            ForEach(Array(items.enumerated()), id: \.offset) { idx, s in cell(s, index: idx).fixedSize() }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -542,20 +714,24 @@ struct ExtensionStatGrid: View {
             ForEach(Array(stride(from: 0, to: items.count, by: columns)), id: \.self) { start in
                 GridRow {
                     ForEach(start..<min(start + columns, items.count), id: \.self) { i in
-                        cell(items[i]).frame(maxWidth: .infinity, alignment: .leading)
+                        cell(items[i], index: i).frame(maxWidth: .infinity, alignment: .leading)
                     }
                 }
             }
         }
     }
 
-    private func cell(_ s: ExtensionStat) -> some View {
-        VStack(alignment: .leading, spacing: Theme.Space.xxs) {
-            Text(s.label).font(Theme.Font.label).foregroundStyle(.secondary).lineLimit(1)
-            ExtensionChangingText(s.value).font(Theme.Font.heading.monospacedDigit()).lineLimit(1).minimumScaleFactor(0.6)
+    private func cell(_ s: ExtensionStat, index: Int) -> some View {
+        let label = v14Runtime?.boundSubString(literal: s.label, componentKey: componentKey, location: itemLocation, subIndex: index, field: "label") ?? s.label
+        let value = v14Runtime?.boundSubString(literal: s.value, componentKey: componentKey, location: itemLocation, subIndex: index, field: "value") ?? s.value
+        let detail = v14Runtime?.boundSubOptionalString(literal: s.detail, componentKey: componentKey, location: itemLocation, subIndex: index, field: "detail") ?? s.detail
+        let tone = v14Runtime?.boundSubTone(literal: s.tone, componentKey: componentKey, location: itemLocation, subIndex: index, field: "tone") ?? s.tone
+        return VStack(alignment: .leading, spacing: Theme.Space.xxs) {
+            Text(label).font(Theme.Font.label).foregroundStyle(.secondary).lineLimit(1)
+            ExtensionChangingText(value).font(Theme.Font.heading.monospacedDigit()).lineLimit(1).minimumScaleFactor(0.6)
             if let spark = s.spark { ExtensionSparkLine(spark: spark) }
-            if let d = s.detail, !d.isEmpty {
-                Text(d).font(Theme.Font.label).foregroundStyle(ExtensionUIStyle.tone(s.tone)).lineLimit(1).minimumScaleFactor(0.8)
+            if let d = detail, !d.isEmpty {
+                Text(d).font(Theme.Font.label).foregroundStyle(ExtensionUIStyle.tone(tone)).lineLimit(1).minimumScaleFactor(0.8)
             }
         }
         .accessibilityElement(children: .combine)

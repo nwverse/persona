@@ -100,6 +100,24 @@ func (n *Node) agyChannelFor(ctx context.Context, launcher string) (*agyChannelS
 			envMap[k] = v
 		}
 	}
+	return buildAgyChannelSpec(l.Name, l.Rev, envMap), nil
+}
+
+// agyChannelForRuntime keeps shell account settings on the local companion selected for Assistant.
+func (n *Node) agyChannelForRuntime(ctx context.Context, h *runtimeConn, launcher string) (*agyChannelSpec, error) {
+	if env, ok := discoveredAgyWrapperEnv(launcher); ok {
+		if h == nil || h != n.runtimes.discoveredAgyAssistant() {
+			return nil, nil
+		}
+		if strings.TrimSpace(env["GOOGLE_GEMINI_BASE_URL"]) != "" && env["PERSONA_AGY_MODEL_PROVIDER"] == "" {
+			env["PERSONA_AGY_MODEL_PROVIDER"] = "gemini"
+		}
+		return buildAgyChannelSpec(launcher, "", env), nil
+	}
+	return n.agyChannelFor(ctx, launcher)
+}
+
+func buildAgyChannelSpec(id, rev string, envMap map[string]string) *agyChannelSpec {
 	hasKey := strings.TrimSpace(envMap["GEMINI_API_KEY"]) != ""
 	provider := strings.TrimSpace(envMap["PERSONA_AGY_MODEL_PROVIDER"])
 	if hasKey && provider == "" {
@@ -111,18 +129,18 @@ func (n *Node) agyChannelFor(ctx context.Context, launcher string) (*agyChannelS
 		authMode = "gemini-api-key"
 	}
 	if authMode == "oauth" && len(envMap) == 0 {
-		return nil, nil
+		return nil
 	}
-	rev := strings.TrimSpace(l.Rev)
+	rev = strings.TrimSpace(rev)
 	if rev == "" {
 		rev = agyChannelEnvHash(envMap)
 	}
 	return &agyChannelSpec{
-		ID:       l.Name,
+		ID:       id,
 		AuthMode: authMode,
 		Rev:      rev,
 		Env:      envMap,
-	}, nil
+	}
 }
 
 func agyChannelEnvHash(env map[string]string) string {
@@ -200,7 +218,7 @@ func (rh *RuntimeHost) setAgyBridge(on bool) {
 		select {
 		case c := <-b.adopted:
 			if armed, _, _ := runnerHandoverArmed(); armed {
-				c.supervise(rh.dialPath())
+				c.supervise(agyCompanionDataDir(rh), rh.dialPath())
 			} else {
 				b.mu.Unlock()
 				c.stop(agyCompanionDataDir(rh))
@@ -449,7 +467,7 @@ func (rh *RuntimeHost) superviseAgyCompanion(ctx context.Context, c *agyCompanio
 	rh.agy.instance, rh.agy.pid, rh.agy.bin, rh.agy.expected = instance, c.pid(), c.bin.path, ""
 	rh.agy.mu.Unlock()
 	defer rh.clearAgyCompanion(instance)
-	c.supervise(rh.dialPath())
+	c.supervise(dataDir, rh.dialPath())
 	proxySig := agyProxySignature(ctx)
 	bin := c.bin // the file the companion runs; a different one later restarts it once idle (agyChange)
 	rh.logger.Printf("agy runtime: running (pid %d, agy %s)", c.pid(), bin.path)
@@ -505,6 +523,7 @@ func (rh *RuntimeHost) superviseAgyCompanion(ctx context.Context, c *agyCompanio
 		select {
 		case err := <-exited:
 			liveCompanions.Delete(c.runner.conv)
+			retireRunnerRecord(dataDir, c.runner.conv) // it ended here: nothing left for a next node to take over
 			return false, err
 		case <-wake:
 		case <-probe.C:

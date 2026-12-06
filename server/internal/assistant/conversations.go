@@ -19,6 +19,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/keptwatch"
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/spaceprofile"
 	"github.com/nwverse/persona/server/internal/assistant/spaceprofile/spaceprofileadapt"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -389,6 +390,8 @@ type relayMsg struct {
 	// custodian was told it was not (keptwatch, #22428). An older version drops them: the message waits unwatched.
 	LookBy     time.Time `json:"look_by,omitzero"`
 	LookByTold bool      `json:"look_by_told,omitempty"`
+	// laterID is the row id in assistant_relay_later when dedicated persistence is active; unexported so JSON and sameRelayValue ignore it.
+	laterID int64
 }
 
 type relayHop struct {
@@ -402,6 +405,9 @@ type relayHop struct {
 
 // relayState is what is saved: the queued messages and how far each conversation's current work is from the user.
 type relayState struct {
+	// DeploymentFailures is admitted atomically with the wake relay; fingerprints expire after 24 hours.
+	DeploymentFailures map[string]time.Time `json:"deployment_failures,omitempty"`
+
 	CardWakes map[string]cardWake `json:"card_wakes,omitempty"`
 
 	Queue map[string][]relayMsg `json:"queue,omitempty"` // by receiver
@@ -506,17 +512,9 @@ type relayBook struct {
 	// before that are not counted. In memory like sent.
 	quoted     map[string]time.Time
 	roundsFrom map[string]time.Time
-	// ownerLaterInFlight tracks active owner sends carrying relayState.Later[sid] so deferred fanout wakes wait
-	// before deciding whether a wake is still needed (conversation_fanout.go, #14381). It never performs settlement
-	// (settlement is always durable via LaterSends[owner:<client_msg_id>]).
-	ownerLaterInFlight map[string]map[string]time.Time
-	// ownerLaterDegraded tracks (session, client_msg_id) owner sends that degraded without quiet relays during a
-	// relay state read outage so storage recovery before session.assistant_sent cannot drop an older reservation
-	// unread (relay_later.go, #12867).
-	ownerLaterDegraded map[[2]string]time.Time
-	// quietConsumed remembers recently settled external quiet notes by (conversation, idempotency_key) so retries
-	// arriving shortly after delivery deduplicate instead of re-queueing (relay_later.go). In memory, bounded.
-	quietConsumed map[[2]string]time.Time
+	// laterTrack holds bounded in-memory tracking for active owner carries, degraded read-outage sends, and recently
+	// consumed external quiet note keys (relay_later.go, keptwatch.CarryTrack).
+	laterTrack keptwatch.CarryTrack
 }
 
 // ownerTurn is one conversation's owner-turn gate (#6394).
@@ -603,7 +601,14 @@ func (s *Service) relayLocked(ctx context.Context) bool {
 			}
 		}
 	}
-	b.st, b.rev, b.persisted, b.loaded = rs, rev, cloneRelayState(rs), true
+	if !s.loadRelayLaterLocked(ctx, &rs, &rev) {
+		return false
+	}
+	persisted := cloneRelayState(rs)
+	if s.relayLaterStore() != nil {
+		persisted.Later, persisted.LaterSends = nil, nil
+	}
+	b.st, b.rev, b.persisted, b.loaded = rs, rev, persisted, true
 	if len(rs.Fanout) > 0 {
 		s.sendFanout.Merge(rs.Fanout, time.Now())
 	}
@@ -717,7 +722,9 @@ func (s *Service) writeRelayLocked(ctx context.Context) error {
 		}
 	}
 	now := time.Now()
-	s.pruneRelayLaterLocked(now)
+	if s.relayLaterStore() == nil {
+		s.pruneRelayLaterLocked(now)
+	}
 	for id, wake := range s.relays.st.CardWakes {
 		if now.Sub(wake.Msg.At) >= cardWakeKeep {
 			delete(s.relays.st.CardWakes, id)
@@ -1185,6 +1192,9 @@ func (s *Service) relayWaitingFor(id string) (bool, bool) {
 }
 
 func (msg relayMsg) source() *proto.MessageSource {
+	if msg.standalonePermission() {
+		return &proto.MessageSource{Kind: proto.SourceSupervision}
+	}
 	if msg.watchesCardWake() {
 		return &proto.MessageSource{Kind: proto.SourceNotice, Title: "Persona"}
 	}
@@ -1200,7 +1210,7 @@ func (msg relayMsg) source() *proto.MessageSource {
 		if msg.ApprovalResultMarker == "" && !strings.HasPrefix(msg.From, approvalResultFrom) && prompts.ParseInjected(msg.Text) == nil {
 			return &proto.MessageSource{Kind: proto.SourceNotice, Title: "Persona"}
 		}
-	case prFollowupTool, taskEndTool, relayRefusedTool, keptwatch.Tool, pushDeliveryFailedTool, spawnNoticeTool, chatReplyTool, cardAgentPermission:
+	case prFollowupTool, taskEndTool, relayRefusedTool, keptwatch.Tool, pushDeliveryFailedTool, spawnNoticeTool, chatReplyTool:
 		return &proto.MessageSource{Kind: proto.SourceNotice, Title: "Persona"}
 	case extensionEventTool:
 		return &proto.MessageSource{Kind: proto.SourceExtension, Title: msg.FromTitle}
@@ -1216,15 +1226,20 @@ func (msg relayMsg) source() *proto.MessageSource {
 // deliverRelay sends one message into an assistant conversation and notes the hop it is working on. A quiet task's
 // notice (quiet.go) is its own text, and the work it starts is not a hop of any chain.
 func (s *Service) deliverRelay(ctx context.Context, machine, to string, msg relayMsg) error {
+	_, err := s.deliverRelayHold(ctx, machine, to, msg)
+	return err
+}
+
+func (s *Service) deliverRelayHold(ctx context.Context, machine, to string, msg relayMsg) (time.Time, error) {
 	res, round, err := s.sendRelay(ctx, machine, to, msg)
 	if err != nil {
-		return err
+		return res.holdAt, err
 	}
 	if round {
 		s.superviseRoundAnswered(to, res)
 	}
 	s.relayDelivered(ctx, to, msg)
-	return nil
+	return res.holdAt, nil
 }
 
 // sendRelay performs the assistant.send RPC for a relayed message without marking supervision delivery complete.
@@ -1261,7 +1276,7 @@ func (s *Service) sendRelay(ctx context.Context, machine, to string, msg relayMs
 	if msg.Interject {
 		params["interject_background"] = true
 	}
-	pick, kept, err := s.readModelPick(ctx, machine, to)
+	pick, kept, err := s.models().ReadModelPick(ctx, machine, to)
 	if err != nil {
 		return superviseRoundReply{}, false, err // unknown is not permission to use a process that still has an older ordinary connection
 	}
@@ -1269,13 +1284,13 @@ func (s *Service) sendRelay(ctx context.Context, machine, to string, msg relayMs
 		return superviseRoundReply{}, false, i18n.Err("external-adapter.scope_required") // a kept choice on another machine is not a fallback on this one
 	}
 	if kept {
-		if err := s.relayOnPick(ctx, machine, to, params, pick); err != nil {
+		if err := s.models().RelayOnPick(ctx, machine, to, params, pick); err != nil {
 			return superviseRoundReply{}, false, err
 		}
 	} else if s.isBackground(ctx, to) {
 		s.backgroundModel(ctx, params) // its own model purpose, on every message as the main chat's is (supervise_background.go)
-	} else if s.conversationModelPurpose(ctx, machine, to) == purposeMain {
-		s.relayMainModel(ctx, machine, to, params)
+	} else if s.conversationModelPurpose(ctx, machine, to) == models.PurposeMain {
+		s.models().RelayMainModel(ctx, machine, to, params)
 	}
 	if msg.standalonePermission() {
 		cfg := s.settings(ctx)
@@ -1287,7 +1302,7 @@ func (s *Service) sendRelay(ctx context.Context, machine, to string, msg relayMs
 	}
 	s.availInput(machine, to, relayKind(msg), time.Now())
 	var res superviseRoundReply
-	if msg.Tool == superviseTool {
+	if msg.Tool == superviseTool || msg.standalonePermission() {
 		if hold {
 			// Register only after admission, but before dispatch: a fast MCP call may precede assistant.send's answer.
 			res.holdAt, err = s.holdPushesFor(ctx, to, supervisionHold{
@@ -1332,7 +1347,7 @@ func (s *Service) sendRelay(ctx context.Context, machine, to string, msg relayMs
 		if !relayInDoubt(err) {
 			rollbackFollowup()
 		}
-		if msg.Tool == superviseTool && !relayInDoubt(err) { // in doubt, drainRelays lets go once it knows it did not go in
+		if (msg.Tool == superviseTool || msg.standalonePermission()) && !relayInDoubt(err) { // in doubt, drainRelays lets go once it knows it did not go in
 			s.discardSupervisionHold(ctx, to)
 		}
 		handed(err)
@@ -1373,6 +1388,7 @@ func (s *Service) relayDelivered(ctx context.Context, to string, msg relayMsg) {
 			s.fleet.mu.Unlock()
 			s.workEvent(ix.MachineID, ix.SessionID, "ask_internal_delivered", map[string]any{"id": ix.ID, "to": to})
 		}
+		return
 	}
 	if msg.Tool == superviseTool {
 		s.backgroundRoundDelivered(ctx, to, msg, time.Now())
@@ -2428,12 +2444,12 @@ func (s *Service) toolConversationNew(ctx context.Context, self string, args jso
 	if err != nil {
 		return "", err
 	}
-	var preset ModelTier
-	var tierChoice tierPick
+	var preset models.ModelTier
+	var tierChoice models.TierPick
 	a.Tier = strings.TrimSpace(a.Tier)
 	if a.Tier != "" {
 		// Pick the tier's candidate for the computer where the conversation will start.
-		tierChoice, err = s.pickTierCandidate(ctx, a.Tier, tierFacts{Machine: cmp.Or(targetMachine, s.settings(ctx).MachineID)})
+		tierChoice, err = s.models().PickTierCandidate(ctx, a.Tier, models.TierFacts{Machine: cmp.Or(targetMachine, s.settings(ctx).MachineID)})
 		if err != nil {
 			return "", err
 		}
@@ -2496,13 +2512,13 @@ func (s *Service) toolConversationNew(ctx context.Context, self string, args jso
 	note := quoteNote(quote)
 	lang := s.lang(ctx)
 	if a.Tier != "" {
-		run := ModelTier{Launcher: c.Launcher, Model: c.Model, Effort: c.Effort}
-		note += " " + i18n.T(lang, "assistant-conversations.started_on", i18n.Args{"run": run.runs()})
-		row := modelRoutingOf(tierChoice, c.MachineID)
+		run := models.ModelTier{Launcher: c.Launcher, Model: c.Model, Effort: c.Effort}
+		note += " " + i18n.T(lang, "assistant-conversations.started_on", i18n.Args{"run": run.Runs()})
+		row := models.ModelRoutingOf(tierChoice, c.MachineID)
 		row.SessionID = c.SessionID
-		s.recordModelRouting(ctx, row)
-		pick := modelPick{MachineID: c.MachineID, Launcher: preset.Launcher, Model: preset.Model, Effort: preset.Effort, At: time.Now().UTC()}
-		if err := s.setModelPick(sctx, c.SessionID, &pick); err != nil {
+		s.models().RecordModelRouting(ctx, row)
+		pick := models.ModelPick{MachineID: c.MachineID, Launcher: preset.Launcher, Model: preset.Model, Effort: preset.Effort, At: time.Now().UTC()}
+		if err := s.models().SetModelPick(sctx, c.SessionID, &pick); err != nil {
 			note += " " + i18n.T(lang, "assistant-conversations.pick_save_failed", i18n.Args{"error": err.Error()})
 		}
 	}

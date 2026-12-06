@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/keptwatch"
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
@@ -22,13 +24,6 @@ import (
 // fanoutInFlightDelay is how long a due deferred wake waits for an in-flight delivery carrying Later to settle. Var so
 // tests can shorten it.
 var fanoutInFlightDelay = 2 * time.Second
-
-// fanoutWake is the durable payload of a delayedFanoutWake wait in assistant.delayed_waits (#14352).
-type fanoutWake struct {
-	Sender    string `json:"sender"`
-	Target    string `json:"target"`
-	MachineID string `json:"machine_id,omitempty"`
-}
 
 type fanoutTimer struct {
 	t       *time.Timer
@@ -55,7 +50,7 @@ type sendFanout struct {
 	keptwatch.Woken
 	mu      sync.Mutex
 	timers  map[string]*fanoutTimer
-	pending map[string]delayedWait
+	pending map[string]schedule.DelayedWait
 }
 
 func (f *sendFanout) clearTimer(id string, entry *fanoutTimer) {
@@ -89,10 +84,10 @@ func (f *sendFanout) stopAllTimers() {
 }
 
 // nextFanoutSlot is keptwatch.NextSlot over sender's deferred wakes among waits.
-func nextFanoutSlot(actual map[string]time.Time, waits []delayedWait, sender, excludeID string, beforeAt, now time.Time) time.Time {
+func nextFanoutSlot(actual map[string]time.Time, waits []schedule.DelayedWait, sender, excludeID string, beforeAt, now time.Time) time.Time {
 	var queued []keptwatch.Queued
 	for _, w := range waits {
-		if w.Kind == delayedFanoutWake && w.Fanout != nil && w.Fanout.Sender == sender {
+		if w.Kind == schedule.DelayedFanoutWake && w.Fanout != nil && w.Fanout.Sender == sender {
 			queued = append(queued, keptwatch.NewQueued(w.ID, w.Fanout.Target, w.At, w.Claim != ""))
 		}
 	}
@@ -121,18 +116,18 @@ func (s *Service) admitFanout(ctx context.Context, sender, target string, now ti
 func (s *Service) scheduleFanoutWake(ctx context.Context, sender, target, machine string, now time.Time) time.Time {
 	now = now.UTC()
 	if s.store() != nil {
-		w, err := s.persistFanoutWake(ctx, sender, target, machine, now)
+		w, err := s.schedule().PersistFanoutWake(ctx, sender, target, machine, now)
 		if err == nil {
 			s.armFanoutWake(w, true)
 			return w.At
 		}
 		s.logf("persist deferred fanout wake %s -> %s: %v", short(sender), short(target), err)
 		at := nextFanoutSlot(s.sendFanout.SenderWindow(sender, now), nil, sender, "", time.Time{}, now)
-		fallback := delayedWait{
+		fallback := schedule.DelayedWait{
 			ID:     "fanout_" + randomHex(12),
-			Kind:   delayedFanoutWake,
+			Kind:   schedule.DelayedFanoutWake,
 			At:     at.UTC(),
-			Fanout: &fanoutWake{Sender: sender, Target: target, MachineID: machine},
+			Fanout: schedule.FanoutWakeFor(sender, target, machine),
 		}
 		s.armFanoutWake(fallback, false)
 		return fallback.At
@@ -141,7 +136,7 @@ func (s *Service) scheduleFanoutWake(ctx context.Context, sender, target, machin
 	f := &s.sendFanout
 	f.mu.Lock()
 	if f.pending == nil {
-		f.pending = map[string]delayedWait{}
+		f.pending = map[string]schedule.DelayedWait{}
 	}
 	for _, existing := range f.pending {
 		if existing.Fanout != nil && existing.Fanout.Sender == sender && existing.Fanout.Target == target {
@@ -150,16 +145,16 @@ func (s *Service) scheduleFanoutWake(ctx context.Context, sender, target, machin
 			return existing.At
 		}
 	}
-	waits := make([]delayedWait, 0, len(f.pending))
+	waits := make([]schedule.DelayedWait, 0, len(f.pending))
 	for _, existing := range f.pending {
 		waits = append(waits, existing)
 	}
 	at := nextFanoutSlot(f.SenderWindow(sender, now), waits, sender, "", time.Time{}, now)
-	w := delayedWait{
+	w := schedule.DelayedWait{
 		ID:     "fanout_" + randomHex(12),
-		Kind:   delayedFanoutWake,
+		Kind:   schedule.DelayedFanoutWake,
 		At:     at.UTC(),
-		Fanout: &fanoutWake{Sender: sender, Target: target, MachineID: machine},
+		Fanout: schedule.FanoutWakeFor(sender, target, machine),
 	}
 	f.pending[w.ID] = w
 	f.mu.Unlock()
@@ -168,7 +163,7 @@ func (s *Service) scheduleFanoutWake(ctx context.Context, sender, target, machin
 }
 
 // armFanoutWake arms a local timer for w at w.At, stopping any earlier timer for the same wait ID.
-func (s *Service) armFanoutWake(w delayedWait, persisted bool) {
+func (s *Service) armFanoutWake(w schedule.DelayedWait, persisted bool) {
 	if w.Fanout == nil {
 		return
 	}
@@ -202,14 +197,14 @@ func (s *Service) armFanoutWake(w delayedWait, persisted bool) {
 
 // runFanoutWake fires at w.At: claims the durable wait, checks that a wake-intended kept message from sender still waits
 // for target, enforces the per-sender cap, promotes the message(s) to the back of target's relay queue, and drains it.
-func (s *Service) runFanoutWake(ctx context.Context, w delayedWait, persisted bool) {
+func (s *Service) runFanoutWake(ctx context.Context, w schedule.DelayedWait, persisted bool) {
 	if ctx.Err() != nil || w.Fanout == nil {
 		return
 	}
 	durable := persisted || s.store() != nil
 	if durable && !persisted {
 		pctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		saved, err := s.persistFanoutWakeExisting(pctx, w)
+		saved, err := s.schedule().PersistFanoutWakeExisting(pctx, w)
 		cancel()
 		if err != nil {
 			s.rearmFanoutWake(ctx, w, false, err)
@@ -224,7 +219,7 @@ func (s *Service) runFanoutWake(ctx context.Context, w delayedWait, persisted bo
 	token := ""
 	if durable {
 		token = randomHex(16)
-		claimed, ok, err := s.claimDelayedWait(ctx, w.ID, token, time.Now())
+		claimed, ok, err := s.schedule().ClaimDelayedWait(ctx, w.ID, token, time.Now())
 		if err != nil {
 			s.rearmFanoutWake(ctx, w, true, err)
 			return
@@ -249,7 +244,7 @@ func (s *Service) runFanoutWake(ctx context.Context, w delayedWait, persisted bo
 
 	complete := func() {
 		if durable {
-			if err := s.completeDelayedWait(context.Background(), w.ID, token); err != nil {
+			if err := s.schedule().CompleteDelayedWait(context.Background(), w.ID, token); err != nil {
 				s.logf("finish deferred fanout wake %s: %v", w.ID, err)
 			}
 			return
@@ -276,7 +271,7 @@ func (s *Service) runFanoutWake(ctx context.Context, w delayedWait, persisted bo
 		}
 		nextAt := minAt
 		if useQueue {
-			waits := make([]delayedWait, 0, len(f.pending))
+			waits := make([]schedule.DelayedWait, 0, len(f.pending))
 			for _, existing := range f.pending {
 				waits = append(waits, existing)
 			}
@@ -298,7 +293,7 @@ func (s *Service) runFanoutWake(ctx context.Context, w delayedWait, persisted bo
 			complete()
 			return
 		}
-		retryAt(delayedWaitRetryAt(), false)
+		retryAt(schedule.DelayedWaitRetryAt(), false)
 		return
 	}
 
@@ -337,9 +332,16 @@ func (s *Service) promoteFanoutWake(ctx context.Context, sender, target string, 
 	b.mu.Lock()
 	if !s.relayLocked(ctx) {
 		b.mu.Unlock()
-		return false, delayedWaitRetryAt(), false, true
+		return false, schedule.DelayedWaitRetryAt(), false, true
 	}
-	s.pruneRelayLaterLocked(now)
+	ls := s.relayLaterStore()
+	if ls != nil {
+		if expiredIDs, noted := s.pruneRelayLaterConvLocked(target, now); len(expiredIDs) > 0 {
+			s.deleteRelayLaterBestEffortLocked(ls, expiredIDs, nil, noted)
+		}
+	} else {
+		s.pruneRelayLaterLocked(now)
+	}
 	q := b.st.Later[target]
 	var matched []relayMsg
 	var rest []relayMsg
@@ -356,7 +358,7 @@ func (s *Service) promoteFanoutWake(ctx context.Context, sender, target string, 
 	}
 	// If another delivery into target is in flight right now, it may already have reserved Later[target]. Wait for it
 	// to settle before deciding whether a wake is still needed so we never double-wake.
-	if b.draining[target] || s.hasInFlightOwnerLaterLocked(target, now) {
+	if b.draining[target] || b.laterTrack.HasOwnerInFlight(target, now) {
 		b.mu.Unlock()
 		return false, now.Add(fanoutInFlightDelay), false, true
 	}
@@ -374,10 +376,11 @@ func (s *Service) promoteFanoutWake(ctx context.Context, sender, target string, 
 		s.sendFanout.Restore(sender, target, prevFanout, hadPrevFanout, now)
 		if strings.Contains(err.Error(), "already wait for the rate") {
 			b.mu.Unlock()
-			return false, delayedWaitRetryAt(), false, true
+			return false, schedule.DelayedWaitRetryAt(), false, true
 		}
 		// Permanent relay refusal (hop cap or round-trip cut): keep the messages in Later without retrying deferred
 		// wakes forever; the sender, promised the wake, is told, and the look-by still applies (keptwatch, #22428).
+		var updates []db.RelayLaterRow
 		for i := range q {
 			if q[i].DeferredWake && q[i].From == sender {
 				q[i].DeferredWake = false
@@ -385,9 +388,23 @@ func (s *Service) promoteFanoutWake(ctx context.Context, sender, target string, 
 					q[i].LookBy = now.Add(keptwatch.LookBy)
 				}
 				s.noteKeptLocked(keptwatch.WakeRefused, target, q[i], err.Error())
+				if ls != nil && q[i].laterID > 0 {
+					if row, encErr := encodeRelayLaterRow(target, q[i], ""); encErr == nil {
+						updates = append(updates, row)
+					}
+				}
 			}
 		}
 		b.st.Later[target] = q
+		if ls != nil && len(updates) > 0 {
+			wctx, cancel := s.relayLaterWriteCtx()
+			updErr := ls.UpdateRelayLaterItems(wctx, updates)
+			cancel()
+			if updErr != nil {
+				s.observeStoreWriteErr(updErr)
+				b.loaded = false
+			}
+		}
 		if saveErr := s.saveRelayLocked(); saveErr != nil {
 			b.loaded = false
 		}
@@ -422,14 +439,7 @@ func (s *Service) promoteFanoutWake(ctx context.Context, sender, target string, 
 
 	prevLater := b.st.Later[target]
 	prevQueue, hadQueue := b.st.Queue[target]
-	if len(rest) == 0 {
-		delete(b.st.Later, target)
-	} else {
-		b.st.Later[target] = rest
-	}
-	b.st.Queue[target] = append(slices.Clone(prevQueue), msg)
-	if err := s.saveRelayLocked(); err != nil {
-		// Roll back every in-memory mutation so a later retry sees the untouched state.
+	rollback := func() {
 		b.st.Later[target] = prevLater
 		if hadQueue {
 			b.st.Queue[target] = prevQueue
@@ -448,21 +458,62 @@ func (s *Service) promoteFanoutWake(ctx context.Context, sender, target string, 
 		}
 		s.sendFanout.Restore(sender, target, prevFanout, hadPrevFanout, now)
 		b.loaded = false
+	}
+	if ls != nil {
+		// Commit Queue[target] first so a crash before deleting Later[target] is at-least-once and never loses messages.
+		b.st.Queue[target] = append(slices.Clone(prevQueue), msg)
+		if err := s.saveRelayLocked(); err != nil {
+			rollback()
+			b.mu.Unlock()
+			return false, schedule.DelayedWaitRetryAt(), false, true
+		}
+		var delIDs []int64
+		for _, m := range matched {
+			if m.laterID > 0 {
+				delIDs = append(delIDs, m.laterID)
+			}
+		}
+		if len(rest) == 0 {
+			delete(b.st.Later, target)
+		} else {
+			b.st.Later[target] = rest
+		}
+		if len(delIDs) > 0 {
+			wctx, cancel := s.relayLaterWriteCtx()
+			delErr := ls.DeleteRelayLaterItems(wctx, delIDs, nil)
+			cancel()
+			if delErr != nil {
+				s.observeStoreWriteErr(delErr)
+				b.loaded = false
+			}
+		}
 		b.mu.Unlock()
-		return false, delayedWaitRetryAt(), false, true
+		return true, time.Time{}, false, false
+	}
+	if len(rest) == 0 {
+		delete(b.st.Later, target)
+	} else {
+		b.st.Later[target] = rest
+	}
+	b.st.Queue[target] = append(slices.Clone(prevQueue), msg)
+	if err := s.saveRelayLocked(); err != nil {
+		// Roll back every in-memory mutation so a later retry sees the untouched state.
+		rollback()
+		b.mu.Unlock()
+		return false, schedule.DelayedWaitRetryAt(), false, true
 	}
 	b.mu.Unlock()
 	return true, time.Time{}, false, false
 }
 
-func (s *Service) releaseFanoutWake(ctx context.Context, w delayedWait, token string, minAt time.Time, useQueue bool) {
+func (s *Service) releaseFanoutWake(ctx context.Context, w schedule.DelayedWait, token string, minAt time.Time, useQueue bool) {
 	if ctx.Err() != nil {
 		return
 	}
-	nextAt, released, err := s.releaseFanoutWakeWait(ctx, w, token, minAt, useQueue)
+	nextAt, released, err := s.schedule().ReleaseFanoutWakeWait(ctx, w, token, minAt, useQueue)
 	if err != nil {
 		s.logf("retain deferred fanout wake %s: %v", w.ID, err)
-		time.AfterFunc(delayedWaitRecoveryDelay, func() { s.releaseFanoutWake(s.runCtx(), w, token, minAt, useQueue) })
+		time.AfterFunc(schedule.DelayedWaitRecoveryDelay, func() { s.releaseFanoutWake(s.runCtx(), w, token, minAt, useQueue) })
 		return
 	}
 	if released {
@@ -471,17 +522,17 @@ func (s *Service) releaseFanoutWake(ctx context.Context, w delayedWait, token st
 	}
 }
 
-func (s *Service) rearmFanoutWake(ctx context.Context, w delayedWait, persisted bool, why error) {
+func (s *Service) rearmFanoutWake(ctx context.Context, w schedule.DelayedWait, persisted bool, why error) {
 	if ctx.Err() != nil {
 		return
 	}
 	s.logf("deferred fanout wake %s: %v", w.ID, why)
-	nextAt := delayedWaitRetryAt()
+	nextAt := schedule.DelayedWaitRetryAt()
 	if persisted || s.store() != nil {
-		rescheduled, err := s.rescheduleDelayedWait(ctx, w, nextAt, !persisted)
+		rescheduled, err := s.schedule().RescheduleDelayedWait(ctx, w, nextAt, !persisted)
 		if err != nil {
 			s.logf("rearm deferred fanout wake %s: %v", w.ID, err)
-			time.AfterFunc(delayedWaitRecoveryDelay, func() { s.rearmFanoutWake(s.runCtx(), w, persisted, why) })
+			time.AfterFunc(schedule.DelayedWaitRecoveryDelay, func() { s.rearmFanoutWake(s.runCtx(), w, persisted, why) })
 			return
 		}
 		if !rescheduled {
@@ -515,7 +566,7 @@ func (s *Service) cancelFanoutWakes(ctx context.Context, target string, senders 
 	}
 	if s.store() != nil {
 		for _, sender := range senders {
-			removed, err := s.cancelFanoutWakeWait(ctx, sender, target, func() bool {
+			removed, err := s.schedule().CancelFanoutWakeWait(ctx, sender, target, func() bool {
 				return s.hasDeferredWakeLater(ctx, target, sender)
 			})
 			if err != nil {

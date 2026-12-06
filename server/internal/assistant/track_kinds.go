@@ -8,6 +8,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/spaceprofile/spaceprofileadapt"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/identity"
@@ -218,7 +219,7 @@ func validRhythm(r assistantwire.TrackRhythm) error {
 	if r.Prompt == "" || len(r.Prompt) > 4000 {
 		return errors.New("prompt: empty or longer than 4000 bytes")
 	}
-	if _, err := parseCron(r.Cron); err != nil {
+	if _, err := schedule.ParseCron(r.Cron); err != nil {
 		return fmt.Errorf("cron: %w", err)
 	}
 	if r.TZ != "" {
@@ -271,7 +272,7 @@ func kindWarnings(c assistantwire.TrackKindConfig) []string {
 
 // The fields a track may set apart from its kind (config_override). Template and default categories are the track's
 // own columns, not part of its override.
-var trackOverridable = []string{"tag_focus", "rhythms", "attention", "usage", "capture_target", "sidebar", "supervisor", "workdir_root"}
+var trackOverridable = []string{"tag_focus", "rhythms", "attention", "usage", "capture_target", "sidebar", "supervisor", "workdir_root", "dispatch"}
 
 // applyTrackOverride is kind config c with what a track sets apart (override, a JSON object of trackOverridable
 // fields; the sidebar's icon only). The track's usage rules come on top of its kind's, so a track can only tighten.
@@ -318,6 +319,18 @@ func applyTrackOverride(c assistantwire.TrackKindConfig, override []byte) (assis
 			}
 		case "workdir_root":
 			err = strict(raw, &out.WorkDirRoot)
+		case "dispatch":
+			if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+				out.Dispatch = nil
+			} else {
+				var dp assistantwire.TrackDispatchDefaults
+				if out.Dispatch != nil {
+					dp = *out.Dispatch
+				}
+				if err = strict(raw, &dp); err == nil {
+					out.Dispatch = &dp
+				}
+			}
 		default:
 			return c, fmt.Errorf("config_override: a track cannot set %q (only %q)", name, trackOverridable)
 		}

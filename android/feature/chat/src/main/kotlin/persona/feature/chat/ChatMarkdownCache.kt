@@ -9,6 +9,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import persona.core.designsystem.MathMarkdown
+import persona.core.designsystem.PersonaGfmFlavourDescriptor
 
 /** What a reply's text parses as: its formulas as images (MathMarkdown) and its bare links as autolinks (ChatLinks). */
 internal fun chatMarkdown(text: String) = ChatLinks.markdown(MathMarkdown.rewrite(text))
@@ -34,8 +35,8 @@ internal fun chatMarkdown(text: String) = ChatLinks.markdown(MathMarkdown.rewrit
  * whole and kept under the same id.
  */
 internal class ChatMarkdownCache(
-    /** Parses Markdown whole: mikepenz's parseMarkdown, or one that counts in tests. */
-    private val parseWhole: (String) -> MarkdownResult = { parseMarkdown(it) },
+    /** Parses Markdown whole: mikepenz's parseMarkdown with Persona's GFM flavour, or one that counts in tests. */
+    private val parseWhole: (String) -> MarkdownResult = { parseMarkdown(it, flavour = PersonaGfmFlavourDescriptor()) },
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default),
 ) {
     /** [result] parsed from [text]; [whole]: by [parseWhole], not from a stream's tail. */
@@ -81,6 +82,28 @@ internal class ChatMarkdownCache(
      */
     suspend fun parse(id: String, text: String, streaming: Boolean? = null): MarkdownResult =
         parseRenderState(id, text, streaming).result
+
+    /**
+     * A reply's first parse, run here and now when [text] is short ([FIRST_PARSE_INLINE_MAX]) and [id] has none yet: a
+     * row that shows a new reply then draws its Markdown from its first frame, not its raw text (a "# Title" line, a
+     * "- " list) for the frame the background parse takes. Null otherwise: the row parses in the background.
+     */
+    fun firstRenderStateNow(id: String, text: String, streaming: Boolean? = null): ChatMarkdownRenderState? {
+        if (text.length > FIRST_PARSE_INLINE_MAX) return null
+        val parse = synchronized(this) {
+            if (id in entries) return null
+            when (streaming) {
+                true -> streams.start(id)
+                false -> {
+                    streams.end(id)
+                    preprocessors.remove(id)
+                }
+                null -> {}
+            }
+            Parse(id, text, whole = !streams.streaming(id))
+        }
+        return compute(parse)
+    }
 
     /** [text]'s parse and the renderer identity a streaming row can retain for its settled prefix. */
     suspend fun parseRenderState(id: String, text: String, streaming: Boolean? = null): ChatMarkdownRenderState {
@@ -134,6 +157,9 @@ internal class ChatMarkdownCache(
 
     companion object {
         const val OTHERS = 32
+
+        /** The longest text [firstRenderStateNow] parses on the caller's thread (well under a millisecond's parse). */
+        const val FIRST_PARSE_INLINE_MAX = 2_000
     }
 }
 

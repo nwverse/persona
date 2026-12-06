@@ -9,6 +9,9 @@ import (
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
+// OwnerWordsTriageEnabledKey is the module setting for sorting the owner's messages into tasks automatically.
+const OwnerWordsTriageEnabledKey = "assistant.owner_words_triage_enabled"
+
 // OwnerUtterancePort reads the queue of the owner's own words the core keeps (owner_utterances,
 // docs/assistant/owner-utterances.md), records how a triage sorted them, and runs the triage that sorts them into the
 // Task Workspace. The words stay in the manager's database: only built-in modules the host hands this port to read
@@ -21,14 +24,22 @@ type OwnerUtterancePort interface {
 	// keeps their correction: that is ErrOwnerUtteranceCorrected's error, and an unknown id ErrOwnerUtteranceMissing's.
 	SortOwnerUtterance(ctx context.Context, s OwnerUtteranceSort) error
 
-	// RunOwnerUtteranceTriage sorts the pending lines into the Task Workspace with the triage model until ctx ends: every
-	// 5 minutes, or as soon as 20 lines are pending. It is the triage's only loop, and the module that hands it its
-	// background job is what makes the triage available: with no such module loaded, nothing is sorted and the lines stay
-	// pending. A second run at the same time answers ErrOwnerUtteranceTriageRunning at once.
+	// RunOwnerUtteranceTriage runs the module's loop until ctx ends. When the owner has enabled triage and the Task
+	// Kernel is on, it sorts pending lines every 5 minutes or as soon as 20 are waiting. A second run at the same
+	// time answers ErrOwnerUtteranceTriageRunning at once.
 	RunOwnerUtteranceTriage(ctx context.Context) error
-	// TriageOwnerUtterances runs one round now (the progress conversation's call when the owner comes back), or answers
-	// ErrOwnerUtteranceTriageUnavailable while no loaded module runs the triage.
+	// TriageOwnerUtterances runs one round now for the progress conversation. With triage or the Task Kernel off,
+	// it leaves the lines pending and returns an empty report. Without the loop it answers ErrOwnerUtteranceTriageUnavailable.
 	TriageOwnerUtterances(ctx context.Context) (OwnerUtteranceTriageReport, error)
+	// TriageOwnerUtteranceWindow starts a window run (owner_words_window.go) in the background, while the loop runs,
+	// and answers it as it starts. ErrOwnerUtteranceTriageUnavailable without the loop or with the Task Kernel off,
+	// ErrOwnerUtteranceWindowRunning (with the run) while this manager's last one still runs, ErrOwnerUtteranceTriageBusy
+	// while a round holds the triage's lease, ErrOwnerUtteranceInvalid for a window that is not one. It does not need
+	// the automatic triage's opt-in: the owner asks for this one run.
+	TriageOwnerUtteranceWindow(ctx context.Context, w OwnerUtteranceWindow) (OwnerUtteranceWindowRun, error)
+	// LatestOwnerUtteranceWindow is this manager's latest window run since it started, with its rows when rows is
+	// true, and whether there is one.
+	LatestOwnerUtteranceWindow(ctx context.Context, rows bool) (OwnerUtteranceWindowRun, bool)
 	// CorrectOwnerUtterance records the owner's own sorting of a line and attaches it to the task it names (or takes it
 	// off any task for not a task); later triages read the latest corrections as examples and never overwrite one.
 	// ErrOwnerUtteranceMissing for an unknown id, ErrOwnerUtteranceInvalid for a correction the core refuses.
@@ -38,6 +49,8 @@ type OwnerUtterancePort interface {
 	// SeeOwnerWordsTask records that the owner has seen a task the triage opened: it is no longer new. A task the triage
 	// did not open, or one seen already, is left as it is.
 	SeeOwnerWordsTask(ctx context.Context, task assistantwire.TaskID) error
+	// OwnerWordsProgress is the progress conversation over this queue (owner_words_progress.go).
+	OwnerWordsProgress() OwnerWordsProgressPort
 }
 
 // What the port answers when it cannot do it (errors.Is tells them apart).

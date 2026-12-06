@@ -8,6 +8,9 @@ final class UsageWindowsStore {
     static let shared = UsageWindowsStore()
 
     private(set) var accounts: [UsageAccount] = []
+    /// Some load has ended since launch: until then no accounts means "not asked yet", not "none" (Resources' quota tile
+    /// and section say there are none only after that).
+    private(set) var answered = false
     /// When the last load ended (any answer or none), for `loadIfOld`.
     @ObservationIgnored private var loadedAt: Date?
 
@@ -19,6 +22,7 @@ final class UsageWindowsStore {
         if ProcessInfo.processInfo.arguments.contains("-showUsageCardsDemo") {
             accounts = Self.demoAccounts()
             loadedAt = .now
+            if !answered { answered = true }
             return
         }
         #endif
@@ -36,6 +40,7 @@ final class UsageWindowsStore {
         }
         if cancelled || Task.isCancelled { return }
         loadedAt = .now
+        if !answered { answered = true }
         // In the groups' order, as before; a group without an answer keeps what it had.
         let all = ids.flatMap { g in answers[g] ?? accounts.filter { !multi || $0.id.hasPrefix(g + "|") } }
         if all != accounts { accounts = all }
@@ -329,8 +334,8 @@ struct UsageAccountsList: View {
     }
 }
 
-/// Machines' Subscription Usage (docs/server/usage-windows.md「UI」): the accounts' 5h / 7d windows under the machines' cards. Not drawn while
-/// the hubs have none.
+/// Resources' Subscription Quotas section (docs/server/usage-windows.md「UI」, #21802, #23628): the accounts' 5h / 7d
+/// windows, under a heading that holds the account-type filter. Not drawn while the hubs have none.
 struct UsageWindowsCard: View {
     var store = UsageWindowsStore.shared
     var filter = UsageProviderFilter.shared
@@ -340,24 +345,28 @@ struct UsageWindowsCard: View {
         if !live.isEmpty {
             VStack(alignment: .leading, spacing: Theme.Space.s) {
                 HStack {
-                    Text("Subscription Usage").font(Theme.Font.sectionHeader).foregroundStyle(.secondary).lineLimit(1)
+                    Text(String(localized: "resources.quotas.title", defaultValue: "Subscription Quotas", comment: "Resources section & card title for subscription rate-limit windows"))
+                        .font(Theme.Font.sectionHeader).foregroundStyle(.secondary).lineLimit(1)
                         .accessibilityAddTraits(.isHeader)
                     Spacer(minLength: Theme.Space.s)
-                    Menu {
-                        ForEach(UsageWindows.providers(live), id: \.self) { p in
-                            Toggle(UsageWindows.providerTitle(p), isOn: Binding(get: { !filter.hidden.contains(p) }, set: { filter.setShown($0, provider: p) }))
-                        }
-                    } label: {
-                        ThemedIcon(filter.hidden.isEmpty ? Theme.Icon.filter : Theme.Icon.filterActive)
-                    }
-                    .accessibilityLabel(String(localized: "Account types shown"))
-                    .accessibilityIdentifier("machines.usage.filter")
+                    filterMenu(live)
                 }
                 .padding(.horizontal, Theme.Space.xs)
                 UsageAccountsList(accounts: store.accounts, hidden: filter.hidden)
             }
-            .padding(.top, Theme.Space.s)
             .accessibilityIdentifier("machines.usage")
         }
+    }
+
+    private func filterMenu(_ live: [UsageAccount]) -> some View {
+        Menu {
+            ForEach(UsageWindows.providers(live), id: \.self) { p in
+                Toggle(UsageWindows.providerTitle(p), isOn: Binding(get: { !filter.hidden.contains(p) }, set: { filter.setShown($0, provider: p) }))
+            }
+        } label: {
+            ThemedIcon(filter.hidden.isEmpty ? Theme.Icon.filter : Theme.Icon.filterActive)
+        }
+        .accessibilityLabel(String(localized: "Account types shown"))
+        .accessibilityIdentifier("machines.usage.filter")
     }
 }

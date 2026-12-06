@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_cards_views
+
 package assistant
 
 import (
@@ -7,26 +9,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
+	"github.com/nwverse/persona/server/internal/transcript"
 )
-
-func hasRelayFrom(s *Service, to, from, needle string) bool {
-	for _, m := range append(laterFor(s, to), queuedRelays(s, to)...) {
-		if m.From == from && (needle == "" || strings.Contains(m.Text, needle)) {
-			return true
-		}
-	}
-	s.fleet.mu.Lock()
-	defer s.fleet.mu.Unlock()
-	for _, p := range s.fleet.interactions {
-		if p.route != nil && !p.route.standaloneUntil.IsZero() && p.route.at() == to && (needle == "" || strings.Contains("interaction_id="+p.ix.ID, needle)) && s.inputCardSource(p.ix, false) == from {
-			return true
-		}
-	}
-	return false
-}
 
 // Source 1 (agent_permission): non-six-class tool permissions from an unsupervised agent go to the main
 // conversation instead of pushing to the owner, while six-class permissions (secret/form, outward/delete
@@ -691,18 +680,18 @@ func TestScheduleFailedGoesToSupervisorOrMainAndBriefFallbackStillPushes(t *test
 	ctx := context.Background()
 
 	// Unowned one-off follow-up fails -> main conversation (conv1), no owner push.
-	s.oneOffFailed(ctx,
-		Task{ID: "fu_main", Title: "Check batch", Repeat: repeatOnce},
-		ScheduleRun{ID: "run_1", Error: "machine offline"},
+	s.schedule().OneOffFailed(ctx,
+		schedule.Task{ID: "fu_main", Title: "Check batch", Repeat: schedule.RepeatOnce},
+		schedule.ScheduleRun{ID: "run_1", Error: "machine offline"},
 	)
 	if !hasRelayFrom(s, "conv1", cardScheduleFailed, "fu_main") {
 		t.Fatalf("unowned schedule_failed did not go to main conv1: %+v", laterFor(s, "conv1"))
 	}
 
 	// Leader-owned one-off follow-up fails -> leader (lead1), no owner push.
-	s.oneOffFailed(ctx,
-		Task{ID: "fu_lead", Title: "Leader patrol", Repeat: repeatOnce, SessionID: "lead1"},
-		ScheduleRun{ID: "run_2", Error: "upstream 503"},
+	s.schedule().OneOffFailed(ctx,
+		schedule.Task{ID: "fu_lead", Title: "Leader patrol", Repeat: schedule.RepeatOnce, SessionID: "lead1"},
+		schedule.ScheduleRun{ID: "run_2", Error: "upstream 503"},
 	)
 	if !hasRelayFrom(s, "lead1", cardScheduleFailed, "fu_lead") {
 		t.Fatalf("leader schedule_failed did not go to lead1: %+v", laterFor(s, "lead1"))
@@ -717,11 +706,11 @@ func TestScheduleFailedGoesToSupervisorOrMainAndBriefFallbackStillPushes(t *test
 	}
 
 	// Six-class briefing fallback (owner-subscribed briefing failed to start) still pushes.
-	briefTask := Task{ID: "brief_1", Title: "Morning briefing", Repeat: repeatDaily, Facts: true}
+	briefTask := schedule.Task{ID: "brief_1", Title: "Morning briefing", Repeat: schedule.RepeatDaily, Facts: true}
 	now := time.Now()
 	s.briefReportStart(ctx, briefTask, now)
 	s.briefNotStarted(ctx, briefTask,
-		ScheduleRun{ID: "run_3", RefID: briefTask.ID, Due: now, Error: "machine offline"},
+		schedule.ScheduleRun{ID: "run_3", RefID: briefTask.ID, Due: now, Error: "machine offline"},
 		false,
 	)
 	if !s.modules.Loaded("briefing") {
@@ -733,24 +722,6 @@ func TestScheduleFailedGoesToSupervisorOrMainAndBriefFallbackStillPushes(t *test
 	waitFor(t, "brief_fallback pushed to owner", func() bool {
 		return cardsToday(t, s)[cardBriefFallback].N == 1
 	})
-}
-
-func withTurn(t *testing.T, e *routeEnv, input proto.Item) {
-	t.Helper()
-	e.f.mu.Lock()
-	e.f.items = []proto.Item{input}
-	e.f.mu.Unlock()
-}
-
-func ownerTurnAsk(id, session, toolUse, question string) proto.Interaction {
-	ix := askQuestion(id, session)
-	ix.ToolName = "AskUserQuestion"
-	ix.ToolUseID = toolUse
-	ix.Questions = []proto.Question{{
-		Question: question, Header: "Ask",
-		Options: []proto.QuestionOption{{Label: "Yes"}, {Label: "No"}},
-	}}
-	return ix
 }
 
 func ownerQuestionScreenCard(id, session, question string) proto.Interaction {
@@ -911,4 +882,156 @@ func TestHubTurnQuestionStillRoutesToMain(t *testing.T) {
 		t.Fatal(err)
 	}
 	answerOf(t, done)
+}
+
+// A routed internal card review wake is delivered as a supervision turn (never a user-facing @Persona notice):
+// it carries message_source.kind=supervision and hold_pushes=true, installs a supervision hold so the reviewer
+// can close quietly with supervision_finish(visibility="silent") without triggering a phone push, and leaves
+// explicit ask_escalate pushes and routing authority unchanged.
+func TestInternalCardReviewWakeIsSupervisionSilentAndNeverPushes(t *testing.T) {
+	e := newRouteEnvWith(t, nil, true, func(convs []proto.Session) {
+		convs[0].Agent = "claude"
+	})
+	fastDone(e.fleetTest)
+	ctx := t.Context()
+	now := time.Now().UTC()
+
+	ix := proto.Interaction{
+		ID: "ix_review_silent", MachineID: "mac", SessionID: "standalone-agent",
+		Kind: proto.IxPermission, ToolName: "Bash", Summary: "git status",
+		CreatedAt: now, ExpiresAt: now.Add(time.Hour),
+	}
+	worker := proto.Session{SessionID: ix.SessionID, MachineID: ix.MachineID, Cwd: "/code/work", Status: proto.StatusBlocked}
+	e.sessions(ix.MachineID, worker)
+	e.f.setSessions(ix.MachineID, worker)
+	done := e.raise(ix)
+	sentText := e.noticeWith("conv1", "interaction_id="+ix.ID)
+	if !strings.Contains(sentText, `supervision_finish`) {
+		t.Fatalf("routed card wake missing silent-finish instruction:\n%s", sentText)
+	}
+
+	// Verify delivered RPC params: supervision message_source (not notice/Persona) and hold_pushes=true.
+	p := e.f.lastSend(t)
+	if p[holdPushesParam] != true {
+		t.Fatalf("hold_pushes = %v, want true", p[holdPushesParam])
+	}
+	src := prompts.ItemSource(proto.Item{Role: "user", Kind: proto.KindText, Text: sentText})
+	if src == nil || src.Kind != proto.SourceSupervision {
+		t.Fatalf("delivered message source = %+v, want supervision", src)
+	}
+	if in := prompts.ParseInjected(sentText); !prompts.IsRoutedCardInjected(in) || in.Level != "triage" {
+		t.Fatalf("ParseInjected = %+v, want triage internal card review", in)
+	}
+	if !e.s.supervising("conv1") {
+		t.Fatal("routed card wake did not install a supervision hold on conv1")
+	}
+
+	// Reviewer answers the card and closes quietly with supervision_finish(visibility="silent").
+	if _, err := runJSON(t, e.s, "conv1", "interaction_answer", map[string]any{
+		"machine": "mac", "session_id": ix.SessionID, "interaction_id": ix.ID,
+		"allow": true, "reason": "read-only git status",
+	}); err != nil {
+		t.Fatalf("interaction_answer failed: %v", err)
+	}
+	if got := answerOf(t, done); got.Allow == nil || !*got.Allow || got.AnsweredBy != proto.AnsweredByAssistant {
+		t.Fatalf("unexpected resolution: %+v", got)
+	}
+	receipt, err := runJSON(t, e.s, "conv1", "supervision_finish", map[string]any{
+		"visibility": "silent", "summary": "Allowed read-only git status.",
+	})
+	if err != nil || !strings.Contains(receipt, `"visibility":"silent"`) {
+		t.Fatalf("supervision_finish failed: %q, %v", receipt, err)
+	}
+
+	// Verify CompletedSilentSupervisionRound recognizes the completed internal review round.
+	roundItems := []proto.Item{
+		{ID: "u1", Seq: 1, Role: "user", Kind: proto.KindText, Text: sentText},
+		{ID: "t1", Seq: 2, Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "call_finish", ToolName: "mcp__persona__supervision_finish"},
+		{ID: "r1", Seq: 3, Role: "user", Kind: proto.KindToolResult, ToolUseID: "call_finish", Text: receipt},
+	}
+	if !transcript.CompletedSilentSupervisionRound(roundItems) {
+		t.Fatal("CompletedSilentSupervisionRound = false, want true for silent internal card review")
+	}
+
+	// Finishing the reviewer's turn normally must NOT trigger a NotifyDone phone push, even with reply text.
+	work := proto.Session{SessionID: "conv1", MachineID: "server", Cwd: assistantHome, Assistant: true, Agent: "claude", Status: proto.StatusWorking, UpdatedAt: time.Now()}
+	e.sessions("server", work)
+	e.f.setSessions("server", work)
+	finished := work
+	finished.Status, finished.LastText = proto.StatusDone, "Allowed the command."
+	e.sessions("server", finished)
+	e.f.setSessions("server", finished)
+	if pushes := e.fleetTest.pushesOf(assistantwire.NotifyDone, 1, 250*time.Millisecond); len(pushes) != 0 {
+		t.Fatalf("internal card review turn triggered NotifyDone push: %+v", pushes)
+	}
+	if n := e.pushesOf(ix.ID); n != 0 {
+		t.Fatalf("internal card review pushed card %d times, want 0", n)
+	}
+	_ = ctx
+}
+
+// Explicit ask_escalate from an internal card review turn still hands the card to the user and pushes it
+// according to escalation rules, while the internal review turn itself does not send a duplicate NotifyDone push.
+func TestInternalCardReviewExplicitEscalateStillPushesCard(t *testing.T) {
+	e := newRouteEnvWith(t, nil, true, func(convs []proto.Session) {
+		convs[0].Agent = "claude"
+	})
+	fastDone(e.fleetTest)
+	now := time.Now().UTC()
+
+	ix := proto.Interaction{
+		ID: "ix_review_escalate", MachineID: "mac", SessionID: "standalone-agent",
+		Kind: proto.IxPermission, ToolName: "Bash", Summary: "terraform apply",
+		CreatedAt: now, ExpiresAt: now.Add(time.Hour),
+	}
+	done := e.raise(ix)
+	e.noticeWith("conv1", "interaction_id="+ix.ID)
+	if e.pushesOf(ix.ID) != 0 {
+		t.Fatal("routed card pushed before explicit escalation")
+	}
+
+	// Non-reviewer cannot answer or escalate the card.
+	if _, err := runJSON(t, e.s, "lead1", "interaction_answer", map[string]any{
+		"machine": "mac", "session_id": ix.SessionID, "interaction_id": ix.ID,
+		"allow": true, "reason": "wrong reviewer",
+	}); err == nil {
+		t.Fatal("non-reviewer was allowed to answer routed card")
+	}
+
+	// Reviewer explicitly escalates to the user with why_owner="irreversible".
+	if _, err := runJSON(t, e.s, "conv1", "ask_escalate", map[string]any{
+		"interaction_id": ix.ID, "why_owner": "irreversible",
+		"reason": "Modifies production infrastructure.", "recommend": "Confirm target workspace first.",
+	}); err != nil {
+		t.Fatalf("ask_escalate failed: %v", err)
+	}
+	waitFor(t, "escalated card pushed to user", func() bool { return e.pushesOf(ix.ID) == 1 })
+	if shown := e.lastShown(ix.ID); shown.Delegating || shown.Delegate == nil {
+		t.Fatalf("escalated card not handed to owner: %+v", shown)
+	}
+
+	// Reviewer finishes the internal review turn silently; no NotifyDone push fires.
+	if _, err := runJSON(t, e.s, "conv1", "supervision_finish", map[string]any{
+		"visibility": "silent", "summary": "Escalated terraform apply to owner.",
+	}); err != nil {
+		t.Fatalf("supervision_finish after ask_escalate failed: %v", err)
+	}
+	work := proto.Session{SessionID: "conv1", MachineID: "server", Cwd: assistantHome, Assistant: true, Agent: "claude", Status: proto.StatusWorking, UpdatedAt: time.Now()}
+	e.sessions("server", work)
+	e.f.setSessions("server", work)
+	finished := work
+	finished.Status, finished.LastText = proto.StatusDone, "Escalated."
+	e.sessions("server", finished)
+	e.f.setSessions("server", finished)
+	if pushes := e.fleetTest.pushesOf(assistantwire.NotifyDone, 1, 250*time.Millisecond); len(pushes) != 0 {
+		t.Fatalf("escalated card review turn triggered NotifyDone push: %+v", pushes)
+	}
+
+	allow := true
+	if err := e.s.resolve(ix.ID, proto.Resolution{Allow: &allow}); err != nil {
+		t.Fatal(err)
+	}
+	if got := answerOf(t, done); !got.UserAllowed() {
+		t.Fatalf("owner could not answer escalated card: %+v", got)
+	}
 }

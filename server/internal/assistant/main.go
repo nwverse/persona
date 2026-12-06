@@ -24,8 +24,11 @@ import (
 	"github.com/nwverse/persona/sdk/go/wire"
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistant/dbpools"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
+	"github.com/nwverse/persona/server/internal/assistant/views"
 	"github.com/nwverse/persona/server/internal/assistant/webbundlereview"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
@@ -42,6 +45,7 @@ import (
 	"github.com/nwverse/persona/server/internal/moduleswitch"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/update"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // Main is `personad assistant`: the assistant as its own process, on the hub's bus. The hub starts one beside itself
@@ -299,6 +303,10 @@ func run(ctx context.Context, build update.Build, o runOptions) error {
 	version := build.Version
 	hub, token, deploy, home := o.Hub, o.Token, o.Deploy, o.Dir
 	logf := o.Logf
+	poolLimits, err := dbpools.LoadManagerLimits()
+	if err != nil {
+		return err
+	}
 	if o.SecretKey == "" {
 		o.SecretKey = filepath.Join(home, managerconf.SecretKey)
 	}
@@ -338,7 +346,7 @@ func run(ctx context.Context, build update.Build, o runOptions) error {
 			share.Release()
 		}()
 	}
-	database, err := db.Open(ctx, o.DatabaseURL, db.ManagerSet, managerPools(logf)...)
+	database, err := db.Open(ctx, o.DatabaseURL, db.ManagerSet, poolLimits.Options(logf)...)
 	if err != nil {
 		return fmt.Errorf("database: %w", err)
 	}
@@ -348,7 +356,7 @@ func run(ctx context.Context, build update.Build, o runOptions) error {
 		}
 		database.Close()
 	}()
-	checkPoolCapacity(ctx, database, logf)
+	poolLimits.CheckCapacity(ctx, database, logf)
 	// Acquire the single-writer manager lease with a strictly monotonic epoch before starting background loops or
 	// state writers; fence every manager setting write against this epoch and release it after in-flight work drains.
 	writerLease, err := acquireManagerWriterLease(ctx, database, writerLeaseHolderID(o.ID), defaultWriterLeaseTTL, defaultWriterLeaseRetry, logf)
@@ -364,14 +372,14 @@ func run(ctx context.Context, build update.Build, o runOptions) error {
 	// before the database closes.
 	keyDone := make(chan struct{})
 	if o.RotateSecretKey && !o.OnHubDatabase {
-		pending, err := rotateSecretKey(ctx, database, home, o.SecretKey, logf)
+		pending, err := models.RotateSecretKey(ctx, database, home, o.SecretKey, logf)
 		if err != nil {
 			return err
 		}
 		if pending {
 			go func() {
 				defer close(keyDone)
-				keepDroppingOldKey(ctx, database, home, o.SecretKey, logf)
+				models.KeepDroppingOldKey(ctx, database, home, o.SecretKey, logf)
 			}()
 		} else {
 			close(keyDone)
@@ -431,20 +439,20 @@ func run(ctx context.Context, build update.Build, o runOptions) error {
 			if svc == nil {
 				return nil
 			}
-			return svc.machineDoctorChecks(ctx, machine, lang, fix)
+			return svc.models().MachineDoctorChecks(ctx, machine, lang, fix)
 		},
 		// A node's new connection gets its own settings and the launchers added in Persona, with their keys
 		// (models_launchers_push.go). Not one waiting to be confirmed: it gets them when it is (trustChanged,
 		// machine_trust.go).
 		NodeCalls: func(ctx context.Context, machine string) []devicewire.NodeCall {
-			return svc.nodeConnectCalls(ctx, machine)
+			return svc.models().NodeConnectCalls(ctx, machine)
 		},
 		DialRelay: func(ctx context.Context, query string) (*websocket.Conn, error) {
 			return bus.DialAt(ctx, hub, token, httpClient, devicewire.RelayPath, query)
 		},
 		Connected: func() bool { return bh.Client().Peer() != nil },
 		// The official DeepSeek launchers' prepaid balances (#11825): the manager holds their sealed keys.
-		LauncherBalances: func(ctx context.Context) ([]proto.UsageAccount, bool) { return svc.LauncherBalances(ctx) },
+		LauncherBalances: func(ctx context.Context) ([]proto.UsageAccount, bool) { return svc.models().LauncherBalances(ctx) },
 		// Usage sources of type extension (#12402): the extensions are made below; ext is read when a source is due.
 		UsageExtension: func(ctx context.Context, id, launcher string) (json.RawMessage, error) {
 			if ext == nil {
@@ -466,10 +474,15 @@ func run(ctx context.Context, build update.Build, o runOptions) error {
 	assistantStore := repositorystore.New(database)
 	modulesOff := ReadModuleSwitch(ctx, assistantStore, logf)
 	// The assistant's pages (Dashboards, #15017) are the built-in manager's: the hub relays the extensions' routes to
-	// the default manager, and no other has pages (pages_ui.go).
+	// the default manager, and no other has pages (views/pages_ui.go).
 	var pages extmgr.Pages
 	if o.ID == assistantwire.AssistantID {
-		pages = pagesHook{svc: func() *Service { return svc }}
+		pages = views.PagesHook(func() *views.Component {
+			if svc == nil {
+				return nil
+			}
+			return svc.viewsComp()
+		})
 	}
 	// The extensions, connectors and bots (internal/extmgr): the data directory here, its own sections in manager.json
 	// (as moveConfig read and checked them) and its own secret.key.
@@ -481,8 +494,14 @@ func run(ctx context.Context, build update.Build, o runOptions) error {
 			return bh.Answer(ctx, method, params)
 		},
 		AssistantEvent: func(event string, params json.RawMessage) { bh.TellLocal(event, params) },
-		WebBundleReviewer: func(ctx context.Context) (string, func(context.Context, extwire.WebBundleReviewRun) extwire.WebBundleReviewResult, error) {
-			return webbundlereview.Select(ctx, devs, svc.id, svc.mainMachine(ctx), svc.resolveModel, svc.requestCtxLang(ctx))
+		WebBundleReviewOptions: func(ctx context.Context) []extwire.WebBundleReviewOption {
+			if !svc.hello(ctx).WebBundleReviewSelection {
+				return nil
+			}
+			return svc.models().WebBundleReviewCatalog(ctx, devs).Options()
+		},
+		WebBundleReviewer: func(ctx context.Context, selection *extwire.WebBundleReviewerSelection) (wireids.MachineID, webbundlereview.Run, error) {
+			return svc.models().WebBundleReviewCatalog(ctx, devs).Select(selection)
 		},
 		// A meeting's audio socket (assistantwire.SocketRoutes): svc is made below, before the extensions run.
 		AssistantSocket: func(w http.ResponseWriter, r *http.Request) { svc.ServeSocket(w, r) },
@@ -503,7 +522,7 @@ func run(ctx context.Context, build update.Build, o runOptions) error {
 		},
 		AssistantTools: func() []proto.Tool { return svc.toolsNow() },
 		// The model providers' keys that are references, for their provider extensions' details (launcher_secrets.go).
-		LauncherReferences: func(ctx context.Context) []extmgr.LauncherReference { return svc.launcherReferences(ctx) },
+		LauncherReferences: func(ctx context.Context) []extmgr.LauncherReference { return svc.models().LauncherReferences(ctx) },
 		AssistantMachine:   func() string { return svc.mainMachine(context.Background()) },
 		// A browser fill's readiness and hand-off card (secret_fill.go).
 		SecretFillReady: func(ctx context.Context, machine string) error { return svc.SecretFillReady(ctx, machine) },

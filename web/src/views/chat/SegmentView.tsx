@@ -23,7 +23,7 @@ import { splitQuotes } from "../../lib/drafts";
 import { cx, EASE } from "../../ui/atoms";
 import { ChannelMark, OriginMark } from "../../ui/ChannelMark";
 import { openerFrom, type ExternalOrigin } from "../../lib/conversation-origins";
-import { Markdown } from "../../ui/Markdown";
+import { MarkdownOnDemand } from "../../ui/MarkdownOnDemand";
 import { CardConversation, CardItem } from "../../ui/AssistantCard";
 import { cardReply } from "../../lib/assistant-blocks";
 import { InjectedHint, LoopTick, MergedBubble, PeerMessage } from "./Messages";
@@ -44,12 +44,14 @@ import { contextXML } from "../../lib/context-xml";
 import type { ContextRef } from "../../lib/links";
 import { useIsLatestMessage } from "./latest-message-time";
 import { QuoteStack } from "./Quote";
-import { PathText } from "../../ui/PathLinks";
+import { PathTextOnDemand } from "../../ui/PathTextOnDemand";
 import { MessagePictures } from "./Steps";
 import { useFoldScroll } from "./fold-scroll";
 import { useChatContext } from "./chat-context";
 import { useFreshWords } from "./fresh-words";
 import { Icon } from "../../ui/icons";
+import { DisclosureButton } from "../../ui/Disclosure";
+import { DisclosureBody, DisclosureHeader } from "../../ui/DisclosureSection";
 import { WorkGroup, WorkNodes, type WorkProps } from "./WorkGroup";
 import { turnChanges, turnChangesHeight } from "../../lib/turn-changes";
 import { useTurnChangesShown } from "../../lib/turn-changes-shown";
@@ -300,7 +302,7 @@ function BubbleText({ text, quotes, forwards, blocks, fromCard, ts, mid, sid, ow
       data-folded={folded || undefined}
       data-bubble-text
     >
-      {inline?.words ?? <PathText text={text} mid={mid} cwd={getSession(mid, sid)?.cwd} />}
+      {inline?.words ?? <PathTextOnDemand text={text} mid={mid} cwd={getSession(mid, sid)?.cwd} />}
     </div>
   );
   return (
@@ -325,11 +327,7 @@ function BubbleText({ text, quotes, forwards, blocks, fromCard, ts, mid, sid, ow
           </div>
         )}
       </div>
-      {long && (
-        <button type="button" onClick={() => setOpen((o) => !o)} aria-expanded={open} className="rounded-[6px] px-1.5 py-0.5 text-[12px] font-medium whitespace-nowrap text-ink-3 transition-colors hover:bg-hover-2 hover:text-ink-2">
-          {open ? t("chat-segmentview.collapse") : t("chat-segmentview.expand")}
-        </button>
-      )}
+      {long && <DisclosureButton kind="full" open={open} onToggle={() => setOpen((o) => !o)} />}
       {inline?.details}
     </div>
   );
@@ -407,7 +405,7 @@ export const Answer = memo(function Answer({ item, streaming, mid, sid, fade, st
       <div className={ANSWER} data-answer={live ? "streaming" : true} data-source-fingerprint={item?.source_fingerprint} data-items={item?.id}>
         {/* the cards in it are this item's blocks (ui/AssistantCard.tsx): `<item id>/<n>` */}
         <CardItem.Provider value={item?.id ? { id: item.id, text } : null}>
-          <Markdown text={text} mid={mid} cwd={cwd} replyItem={item?.id} streaming={live || undefined} fade={fade || undefined} lineBreaks />
+          <MarkdownOnDemand text={text} mid={mid} cwd={cwd} replyItem={item?.id} streaming={live || undefined} fade={fade || undefined} lineBreaks />
         </CardItem.Provider>
       </div>
       {full.more}
@@ -667,7 +665,8 @@ export const SegmentView = memo(function SegmentView({
           : isLoopTick(seg.user) ? <LoopTick msg={seg.user} />
           : <UserBubble msg={seg.user} mid={mid} sid={sid} />))}
       {/* the reply below came from another model than the one before it (cindy: after the message that started it) */}
-      {seg.modelChange && <ModelChangeDivider from={seg.modelChange.from} to={seg.modelChange.to} />}
+      {/* a Persona conversation's upstream refusal says why on this line, its notice drawing nothing (#23233) */}
+      {seg.modelChange && <ModelChangeDivider from={seg.modelChange.from} to={seg.modelChange.to} refusal={lineStyle === "assistant" ? seg.modelChange.refusal : undefined} />}
       {live && <Fragment key="before-words">{beforeWords}</Fragment>}
       <WorkNodes nodes={nodes.slice(0, cut)} p={p} live={live} fade liveAnswerTarget={moveAnswer && narrationInWork ? workAnswer : undefined} />
       {liveRow}
@@ -690,20 +689,14 @@ export const SegmentView = memo(function SegmentView({
       {mounted ? (
         internalReview ? (
           <div data-internal-card-review={internalReview.source} className="rounded-control border border-line bg-inset/60 px-3 py-2">
-            <button
-              type="button"
-              aria-expanded={reviewOpen}
-              onClick={() => setReviewOpen((v) => !v)}
-              className="flex w-full items-center gap-2 text-left text-label text-ink-2 transition-colors hover:text-ink"
-            >
+            <DisclosureHeader open={reviewOpen} onToggle={() => setReviewOpen((v) => !v)} chevron="end" chevronSize={11} chevronClassName="text-ink-3"
+              className="flex w-full min-w-0 items-center gap-2 text-label text-ink-2 transition-colors hover:text-ink">
               <Icon name="eye" size={13} stroke={2} className="shrink-0 text-ink-3" />
               <span className="min-w-0 flex-1 truncate">
                 {t(live ? "chat-delegate.review_turn_live" : "chat-delegate.review_turn_done", { source: internalReview.source })}
               </span>
-              <span className="shrink-0 text-submeta text-ink-3">{t(reviewOpen ? "chat-segmentview.collapse" : "chat-segmentview.expand")}</span>
-              <Icon name="chevron" size={11} className={cx("shrink-0 text-ink-3 transition-transform duration-150", reviewOpen && "rotate-180")} />
-            </button>
-            {reviewOpen && <div className="mt-2.5 flex flex-col gap-3.5 border-t border-line pt-2.5">{segmentBody}</div>}
+            </DisclosureHeader>
+            <DisclosureBody open={reviewOpen} lazy className="mt-2.5 flex flex-col gap-3.5 border-t border-line pt-2.5">{segmentBody}</DisclosureBody>
           </div>
         ) : (
           segmentBody

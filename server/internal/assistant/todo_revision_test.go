@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
@@ -48,7 +49,7 @@ func TestTodosListKeepsItsSettingsSnapshotDuringAToggle(t *testing.T) {
 					// The PUT has committed while the list has collected its rows, before it projects
 					// them and before the PUT publishes the revision invalidation.
 					_, err := s.updateSettings(context.Background(), func(v *Settings) error {
-						v.TodosV2 = boolPtr(!on)
+						v.TodosV2 = models.BoolPtr(!on)
 						return nil
 					})
 					if err != nil {
@@ -234,7 +235,7 @@ func TestTodosRevisionChangesWithDirectionNamesWithoutRows(t *testing.T) {
 	}
 	tag := readTodosRevision(s, "").Header().Get("ETag")
 	writes := s.trevision.writes.Load()
-	st.setFailPut(errors.New("test write failure"))
+	st.FailPuts(errors.New("test write failure"))
 	put := doTodoHTTP(s, http.MethodPut, "/api/v1/assistant/directions/"+lead+"/name", `{"name":"Unsaved name"}`)
 	if put.Code != http.StatusServiceUnavailable {
 		t.Fatalf("failed rename: %d %s", put.Code, put.Body.String())

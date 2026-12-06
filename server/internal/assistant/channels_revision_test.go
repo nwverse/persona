@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_channels_ext
+
 package assistant
 
 import (
@@ -101,7 +103,7 @@ func TestChannelRevisionStableAcrossLocaleAndStorageOrder(t *testing.T) {
 		}
 	}
 	st := &memStore{}
-	st.setRawSetting(channelsKey, []byte(`{"examplechat":{"target":{"kind":"main","title":"Old title"},"features":{"asks":false,"pushes":true}}}`))
+	st.SetRaw(channelsKey, []byte(`{"examplechat":{"target":{"kind":"main","title":"Old title"},"features":{"asks":false,"pushes":true}}}`))
 	s := newServiceOn(t, f, st)
 	var english channel.Detail
 	get(s, "/api/v1/channels/examplechat", "en", &english)
@@ -110,7 +112,7 @@ func TestChannelRevisionStableAcrossLocaleAndStorageOrder(t *testing.T) {
 	}
 
 	// Reload the same saved routing with the features in a different order and different display data.
-	st.setRawSetting(channelsKey, []byte(`{"examplechat":{"features":{"pushes":true,"asks":false},"target":{"title":"New title","kind":"main"},"recent":[{"machine_id":"machine","session_id":"conversation"}]}}`))
+	st.SetRaw(channelsKey, []byte(`{"examplechat":{"features":{"pushes":true,"asks":false},"target":{"title":"New title","kind":"main"},"recent":[{"machine_id":"machine","session_id":"conversation"}]}}`))
 	reloaded := newServiceOn(t, f, st)
 	var japanese channel.Detail
 	get(reloaded, "/api/v1/channels/examplechat", "ja", &japanese)
@@ -153,7 +155,7 @@ func TestChannelExpectedRevisionValidationAndLegacySave(t *testing.T) {
 			fmt.Sprintf(`{"expected_revision":%s,"enabled":true,"thread_idle_hours":12}`, tc.input))
 		assertChannelUpdateStatus(t, rec, tc.status, tc.code)
 	}
-	if _, exists := st.rawSetting(channelsKey); exists {
+	if _, exists := st.Raw(channelsKey); exists {
 		t.Fatal("a rejected revision wrote preferences")
 	}
 	if after := getChannelDetail(t, s, "examplechat"); after.Revision != before.Revision {
@@ -380,23 +382,4 @@ func TestChannelRevisionSeparatesSavedAndEffectiveRouting(t *testing.T) {
 	if current.TargetOverride == nil || current.TargetOverride.Mode != saved.TargetOverride.Mode {
 		t.Fatalf("GET effective route = %+v, PUT effective route = %+v", current.TargetOverride, saved.TargetOverride)
 	}
-}
-
-func assertChannelUpdateStatus(t *testing.T, rec *httptest.ResponseRecorder, status int, code string) {
-	t.Helper()
-	var out struct {
-		Code string `json:"code"`
-	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &out); rec.Code != status || err != nil || out.Code != code {
-		t.Fatalf("PUT = %d %s (decode: %v), want %d %s", rec.Code, rec.Body, err, status, code)
-	}
-}
-
-func channelUpdateDetail(t *testing.T, rec *httptest.ResponseRecorder) channel.Detail {
-	t.Helper()
-	var out channel.Detail
-	if err := json.Unmarshal(rec.Body.Bytes(), &out); rec.Code != http.StatusOK || err != nil || out.Revision == "" {
-		t.Fatalf("PUT = %d %s (decode: %v), want a detail with revision", rec.Code, rec.Body, err)
-	}
-	return out
 }

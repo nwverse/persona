@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_channels_ext
+
 package assistant
 
 import (
@@ -11,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -18,8 +21,6 @@ import (
 // The workbench (feishu_workbench*.go, feishu_companions.go, #1961): off, the bot is what it was; on, /home pins one
 // home card and keeps it the only one, every card gets a way back to it, /start asks for a permission mode, and a
 // polling notifications companion takes the notices. All ids are placeholders.
-
-var workbenchOnFeatures = FeishuFeatures{Main: true, Agents: true, Pushes: true, Reports: true, Workbench: true}
 
 // workbenchEnv is the board's env with the workbench's transport calls recorded.
 type workbenchEnv struct {
@@ -500,7 +501,7 @@ func TestWorkbenchScheduledTaskNoticeKeepsItsKind(t *testing.T) {
 	e.f.setSessions("box", session)
 	e.f.setItems(proto.Item{ID: "q1", Role: "user", Kind: proto.KindText, Text: "Check status"},
 		proto.Item{ID: "a1", Role: "assistant", Kind: proto.KindText, Text: "Everything is up to date"})
-	setTasks(e.s, Task{ID: "task1", Title: "Status report", RunMachineID: "box", RunSessionID: session.SessionID})
+	setTasks(e.s, schedule.Task{ID: "task1", Title: "Status report", RunMachineID: "box", RunSessionID: session.SessionID})
 	before, _, _, _ := e.counts()
 	e.s.feishuMirror(t.Context(), "box", session.SessionID)
 	if after, _, _, _ := e.counts(); after != before {

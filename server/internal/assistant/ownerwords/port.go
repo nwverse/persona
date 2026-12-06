@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/ownerwords/progress"
 	"github.com/nwverse/persona/server/internal/assistant/ownerwords/triage"
 	"github.com/nwverse/persona/server/internal/assistant/ownerwords/utterance/utteranceadapt"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -14,11 +15,12 @@ import (
 	"github.com/nwverse/persona/server/internal/modapi"
 )
 
-// port serves the queue and its triage to built-in modules (modapi.OwnerUtterancePort). Without a triage (Words.Port)
-// the triage is unavailable.
+// port serves the queue, its triage and the progress conversation to built-in modules (modapi.OwnerUtterancePort).
+// Without a triage (Words.Port) the triage and the progress are unavailable.
 type port struct {
-	w Words
-	t *triage.Triage
+	w  Words
+	t  *triage.Triage
+	pr *progress.Progress
 }
 
 var _ modapi.OwnerUtterancePort = port{}
@@ -29,10 +31,20 @@ var errNoStore = errors.New("no database on this hub")
 // Port is the queue as the module contract hands it to built-in modules, without the triage; never to an extension.
 func (w Words) Port() modapi.OwnerUtterancePort { return port{w: w} }
 
-// NewPort is the queue of host's manager with its triage (package triage), as the module contract hands it to built-in
-// modules; never to an extension. Make one for each manager: its triage runs while a module runs its loop.
-func NewPort(host triage.Host) modapi.OwnerUtterancePort {
-	return port{w: New(host), t: triage.New(host)}
+// NewPort is the queue of host's manager with its triage (package triage) and its progress conversation (package
+// progress), as the module contract hands it to built-in modules; never to an extension. Make one for each manager:
+// its triage and its progress run while a module runs their loops.
+func NewPort(host progress.Host) modapi.OwnerUtterancePort {
+	t := triage.New(host)
+	return port{w: New(host), t: t, pr: progress.New(host, t)}
+}
+
+// OwnerWordsProgress is the progress conversation; without one (Words.Port) every call answers it is unavailable.
+func (p port) OwnerWordsProgress() modapi.OwnerWordsProgressPort {
+	if p.pr == nil {
+		return modapi.NoOwnerWordsProgress{}
+	}
+	return p.pr
 }
 
 // RunOwnerUtteranceTriage runs the triage's loop until ctx ends (triage.Triage.Run).
@@ -49,6 +61,22 @@ func (p port) TriageOwnerUtterances(ctx context.Context) (modapi.OwnerUtteranceT
 		return modapi.OwnerUtteranceTriageReport{}, modapi.ErrOwnerUtteranceTriageUnavailable
 	}
 	return p.t.Now(ctx)
+}
+
+// TriageOwnerUtteranceWindow starts a window run (triage.Triage.Window).
+func (p port) TriageOwnerUtteranceWindow(ctx context.Context, w modapi.OwnerUtteranceWindow) (modapi.OwnerUtteranceWindowRun, error) {
+	if p.t == nil {
+		return modapi.OwnerUtteranceWindowRun{}, modapi.ErrOwnerUtteranceTriageUnavailable
+	}
+	return p.t.Window(ctx, w)
+}
+
+// LatestOwnerUtteranceWindow is the latest window run (triage.Triage.LatestWindow).
+func (p port) LatestOwnerUtteranceWindow(_ context.Context, rows bool) (modapi.OwnerUtteranceWindowRun, bool) {
+	if p.t == nil {
+		return modapi.OwnerUtteranceWindowRun{}, false
+	}
+	return p.t.LatestWindow(rows)
 }
 
 // CorrectOwnerUtterance records the owner's correction, at the manager's time, and attaches the line to the task it

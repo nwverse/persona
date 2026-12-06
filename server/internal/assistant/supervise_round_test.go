@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -40,29 +41,6 @@ func newRoundService(t *testing.T) (*Service, *fakeHub, Todo, Store) {
 	f.made = 100
 	f.mu.Unlock()
 	return s, f, todo, st
-}
-
-// wakeRound has explicitly addressed legacy signals gs go out now, as the digest's timer would. New task signals still
-// default to main (#5732); these fixtures name the already configured background conversation to exercise old notices.
-func wakeRound(s *Service, gs ...superviseSignal) {
-	b := &s.supervise
-	legacy := s.settings(context.Background()).BackgroundSupervisor
-	b.mu.Lock()
-	b.init()
-	for _, g := range gs {
-		if g.At.IsZero() {
-			g.At = time.Now().Add(-time.Minute)
-		}
-		if g.To == "" {
-			g.To = legacy
-		}
-		b.pending[g.id()] = g
-		// These fixtures bypass signal, so establish the durable outbox entry that sendDigest requires before delivery.
-		s.updateSupervisePending(func(pending map[string]superviseSignal) { pending[g.id()] = g })
-	}
-	b.last = time.Time{}
-	b.mu.Unlock()
-	s.sendDigest(context.Background())
 }
 
 // roundAnswers has the fake node answer each round's assistant.send with answer.
@@ -555,8 +533,8 @@ func TestBackgroundOutgrownKeepsExistingModelPick(t *testing.T) {
 	ctx := context.Background()
 	bg := withBackgroundBG1(t, s, f)
 	machine := s.settings(ctx).BackgroundSupervisorMachineID
-	pick := modelPick{MachineID: machine, Launcher: "claude", Model: "example-model", At: time.Now().UTC()}
-	if err := s.setModelPick(ctx, bg, &pick); err != nil {
+	pick := models.ModelPick{MachineID: machine, Launcher: "claude", Model: "example-model", At: time.Now().UTC()}
+	if err := s.models().SetModelPick(ctx, bg, &pick); err != nil {
 		t.Fatal(err)
 	}
 	roundAnswers(f, map[string]any{"context": "fresh", "transcript_bytes": backgroundTranscriptLimit + 1})
@@ -565,7 +543,7 @@ func TestBackgroundOutgrownKeepsExistingModelPick(t *testing.T) {
 	listRound(f, bg, proto.StatusIdle, false)
 	wakeRound(s, superviseSignal{Todo: todo.ID, Kind: sigIdle, Key: "k2"})
 	waitFor(t, "the legacy work in main", func() bool { return len(f.noticesTo("conv1")) > 0 })
-	got, ok := s.modelPickOf(ctx, machine, bg)
+	got, ok := s.models().ModelPickOf(ctx, machine, bg)
 	if !ok || got.Launcher != pick.Launcher || got.Model != pick.Model {
 		t.Fatalf("the existing conversation's pick: %+v %v, want %+v", got, ok, pick)
 	}
