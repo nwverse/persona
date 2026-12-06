@@ -15,6 +15,9 @@ import (
 // the number of blocked filesystem workers across connections.
 var codexHomeScanSlots = make(chan struct{}, 16)
 
+// Stuck title reads cannot consume the slots used to verify home availability.
+var codexTitleWarmSlots = make(chan struct{}, cap(codexHomeScanSlots))
+
 const (
 	codexHomeScanWait = 100 * time.Millisecond
 	codexHomeListWait = 300 * time.Millisecond
@@ -142,10 +145,37 @@ func (n *Node) codexHomeStatusWithFailure(home string, deadline time.Time) (ok, 
 		}
 		n.registerRollouts(home, run)
 		n.registerCodexAppThreads(home, nil)
-		// Warm session_index.jsonl inside the bounded worker so a stalled title read cannot stall session lists.
-		threadTitle(home, "")
 		return time.Second, true, false
+	}, func() <-chan struct{} {
+		return rolloutCacheFor(home).titles.warm(home)
 	})
+}
+
+// warm starts at most one title read per home without queueing behind a title reader.
+// Only the first attempt supplies a completion channel for the initial title lookup.
+func (c *threadTitleCache) warm(home string) <-chan struct{} {
+	if !c.mu.TryLock() {
+		return nil
+	}
+	select {
+	case codexTitleWarmSlots <- struct{}{}:
+	default:
+		c.mu.Unlock()
+		return nil
+	}
+	var first chan struct{}
+	if c.published.Load() == nil {
+		first = make(chan struct{})
+	}
+	go func() {
+		c.reloadLocked(home)
+		c.mu.Unlock()
+		<-codexTitleWarmSlots
+		if first != nil {
+			close(first)
+		}
+	}()
+	return first
 }
 
 // codexHomeReadable reports whether home completed bounded indexing and exists on disk.
@@ -158,7 +188,7 @@ func (n *Node) codexHomeReadable(home string, deadline time.Time) bool {
 
 // A list can use a previously verified home while its rollout refresh is within the grace period.
 // A confirmed absent home is a completed check (ok=true, absent=true). A live pane can still use its app-server.
-// App DB reads, title reads and other index work still go through the bounded worker.
+// App DB reads and other index work still go through the bounded home worker.
 func (n *Node) codexListHomeStatus(home string, deadline time.Time, pass *codexListPass) (ok, absent bool, failure codexHomeFailure) {
 	if pass == nil || n == nil || n.codices == nil {
 		return n.codexHomeStatusWithFailure(home, deadline)
@@ -389,11 +419,11 @@ func (i *codexHomeIndex) available(home string, deadline time.Time, scan func() 
 	ok, _, _ := i.scan(home, deadline, func(*codexHomeRun, int) (time.Duration, bool, bool) {
 		freshFor, ok := scan()
 		return freshFor, ok, false
-	})
+	}, nil)
 	return ok
 }
 
-func (i *codexHomeIndex) scan(home string, deadline time.Time, fn func(*codexHomeRun, int) (time.Duration, bool, bool)) (ok, absent bool, failure codexHomeFailure) {
+func (i *codexHomeIndex) scan(home string, deadline time.Time, fn func(*codexHomeRun, int) (time.Duration, bool, bool), warmTitles func() <-chan struct{}) (ok, absent bool, failure codexHomeFailure) {
 	i.mu.Lock()
 	if i.homes == nil {
 		i.homes = make(map[string]*codexHomeScan)
@@ -418,6 +448,7 @@ func (i *codexHomeIndex) scan(home string, deadline time.Time, fn func(*codexHom
 		i.mu.Unlock()
 		return ok, absent, codexCompletedHomeFailure(ok)
 	}
+	var firstTitles <-chan struct{}
 	if s.run == nil {
 		select {
 		case codexHomeScanSlots <- struct{}{}:
@@ -431,6 +462,9 @@ func (i *codexHomeIndex) scan(home string, deadline time.Time, fn func(*codexHom
 		go func() {
 			defer func() { <-codexHomeScanSlots }()
 			freshFor, ok, absent := fn(run, prevMisses)
+			if ok && !absent && warmTitles != nil {
+				firstTitles = warmTitles()
+			}
 			run.ok = ok
 			run.absent = absent
 			i.mu.Lock()
@@ -459,6 +493,11 @@ func (i *codexHomeIndex) scan(home string, deadline time.Time, fn func(*codexHom
 	i.mu.Unlock()
 	if !waitCodexScanWithin(run.done, run.started, deadline, scanWait) {
 		return false, false, codexHomeFailure{reason: codexHomeWaitFailure(run, deadline, scanWait), scan: run}
+	}
+	// The caller that started a cold scan can see its initial title within the same
+	// budget. This wait never changes the verified home result.
+	if firstTitles != nil {
+		waitCodexScanWithin(firstTitles, run.started, deadline, scanWait)
 	}
 	return run.ok, run.absent, codexCompletedHomeFailure(run.ok)
 }
