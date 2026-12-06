@@ -1,10 +1,10 @@
+import { clearInstanceHighlights, setInstanceHighlights, supportsCustomHighlight } from "../../../lib/comment-highlights";
 import { offsetIn, rangeInText, textOf } from "../../../lib/comment-marks";
 import type { MarkdownAnchor } from "../../../lib/comments";
 import { scrollBehavior } from "../../../ui/stream/motion";
 
 const BLOCK = "p,h1,h2,h3,h4,h5,h6,li,td,th,blockquote,pre";
 const CONTEXT = 32;
-const FLASH = "persona-comment-flash";
 
 function elementAt(node: Node): Element | null {
   return node instanceof Element ? node : node.parentElement;
@@ -83,12 +83,11 @@ export function revealMarkdownRange(scroller: HTMLElement, range: Range): () => 
   } else {
     start?.scrollIntoView?.({ block: "center", behavior: scrollBehavior() });
   }
-  const highlights = globalThis.CSS?.highlights;
-  const flash = highlights && typeof Highlight !== "undefined" ? new Highlight(range) : undefined;
-  if (flash) highlights?.set(FLASH, flash);
+  const owner = Symbol();
+  if (supportsCustomHighlight()) setInstanceHighlights(owner, [], [range]);
   const clear = () => {
     if (chunk) chunk.style.contentVisibility = visibility ?? "";
-    if (flash && highlights?.get(FLASH) === flash) highlights.delete(FLASH);
+    clearInstanceHighlights(owner);
   };
   const timer = window.setTimeout(clear, 2500);
   return () => { cancelAnimationFrame(frame); window.clearTimeout(timer); clear(); };
