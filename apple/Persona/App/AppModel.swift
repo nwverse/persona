@@ -969,6 +969,16 @@ final class AppModel {
     init(stateFolder: URL? = nil, personas store: PersonaStore? = nil,
          readHubRegistry: @escaping () -> HubStore.Loaded = { HubStore.read() }, hubSelectionDefaults: UserDefaults = .standard) {
         self.stateFolder = stateFolder
+        // The composer's saved state (drafts, quotes, comments) defaults to the app's own folder, read before this
+        // ran. A model with a folder of its own (tests, #24231) reads and writes only that one, so two models never
+        // meet in the app's file: a draft one test leaves behind is not another's starting composer.
+        if stateFolder != nil {
+            let saved = (Self.savedDrafts(in: stateFolder), Self.savedContexts(in: stateFolder), Self.savedComments(in: stateFolder))
+            drafts = saved.0
+            composerContexts = saved.1
+            composerComments = saved.2
+            draftMarks = Self.marks(saved.0, saved.1, saved.2)
+        }
         navigationCounts = NavigationCounts(folder: stateFolder)
         self.readHubRegistry = readHubRegistry
         self.hubSelectionDefaults = hubSelectionDefaults
