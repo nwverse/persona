@@ -908,6 +908,13 @@ final class AppModel {
     /// while the socket is on a fallback (HubLinks.watchCenter).
     @ObservationIgnored var centerWatch: [String: Task<Void, Never>] = [:]
     @ObservationIgnored let outboxWriter = Debouncer(.milliseconds(300))
+    /// This device's own recent sends, and the withdrawn ones already handled (#24231, WithdrawnMessages.swift).
+    @ObservationIgnored var ownSends = OwnSends()
+    @ObservationIgnored let ownSendsWriter = Debouncer(.milliseconds(300))
+    /// The saved record's read at launch (`restoreOwnSends`): a withdrawal waits for it.
+    @ObservationIgnored var ownSendsLoad: Task<Void, Never>?
+    /// Withdrawals are handled one after another, each after the one before (`messagesWithdrawn`).
+    @ObservationIgnored var withdrawals: Task<Void, Never>?
     /// By group and machine.
     @ObservationIgnored private(set) var launcherCache: [MachineRef: [Launcher]] = [:]
     /// What each machine's launcher pickers run with none picked (`LauncherDefault`), loaded with `launcherCache`.
@@ -2692,12 +2699,14 @@ final class AppModel {
         AgentSync.stopDiskPull(key)
         let c = ChatStore(key: key, cacheFolder: stateFolder)
         c.onArrived = { [weak self] in self?.saveOutbox() }
-        c.onArrivedIDs = { [weak self] ids in
-            for id in ids { self?.agentSwitch.noteSendEchoed(key, id: id) }
+        c.onArrivedMessages = { [weak self] messages in
+            for message in messages { self?.agentSwitch.noteSendEchoed(key, id: message.id) }
+            self?.recordOwnSends(messages)
         }
         c.onEchoClientMsgIDs = { [weak self] ids in
             self?.agentSwitch.noteTranscriptClientMessageIDs(key, ids: ids)
         }
+        c.onWithdrawn = { [weak self] ids in self?.messagesWithdrawn(key, ids: ids) }
         if let current = session(key), current.assistant == true {
             c.updateQueuePhotoMarks(queued: current.queued, own: current.ownQueuedCount)
         }
@@ -6395,6 +6404,7 @@ final class AppModel {
     func restoreSaved() {
         restoreSnapshot()
         restoreOutbox()
+        restoreOwnSends()
     }
 
     private func restoreSnapshot() {
