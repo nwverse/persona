@@ -147,22 +147,27 @@ func overviewInvalidations(h *overviewHost, ui string) int {
 
 func waitOverview(t *testing.T, what string, condition func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(8 * time.Second)
-	for time.Now().Before(deadline) {
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	timer := time.NewTimer(8 * time.Second)
+	defer timer.Stop()
+	for {
 		if condition() {
 			return
 		}
-		time.Sleep(10 * time.Millisecond)
+		select {
+		case <-t.Context().Done():
+			t.Fatalf("waiting for %s: %v", what, t.Context().Err())
+		case <-timer.C:
+			t.Fatalf("waiting for %s", what)
+		case <-ticker.C:
+		}
 	}
-	t.Fatalf("waiting for %s", what)
 }
 
-func drainOverview(t *testing.T, f *overviewFixture, gid string) {
+func awaitOverview(t *testing.T, f *overviewFixture, gid string, want int) {
 	t.Helper()
-	waitOverview(t, "Overview invalidation drain", func() bool {
-		waiting, _ := f.c.PageEventWaiting(gid)
-		return !waiting
-	})
+	waitOverview(t, "Overview invalidation", func() bool { return overviewInvalidations(f.h, gid) >= want })
 }
 
 func TestStoredViewOverviewOwnerProjectionAndFallback(t *testing.T) {
@@ -284,21 +289,14 @@ func TestStoredViewOverviewInvalidation(t *testing.T) {
 	gid := OverviewCardID(p.ID)
 	overviewPage(t, f.c, p.ID, wire.UIRequest{Action: "persona.overview", Values: map[string]string{"overview": "true"},
 		Context: &wire.UIContext{UIVersion: 10, Platform: "web"}})
-	drainOverview(t, f, gid)
+	awaitOverview(t, f, gid, 1)
 	assertTold := func(name string, operation func() error) {
 		t.Helper()
 		before := overviewInvalidations(f.h, gid)
 		if err := operation(); err != nil {
 			t.Fatalf("%s: %v", name, err)
 		}
-		waiting, _ := f.c.PageEventWaiting(gid)
-		if !waiting && overviewInvalidations(f.h, gid) <= before {
-			t.Fatalf("%s did not invalidate the enabled stored-root card", name)
-		}
-		drainOverview(t, f, gid)
-		if overviewInvalidations(f.h, gid) <= before {
-			t.Fatalf("%s Overview invalidation was not emitted", name)
-		}
+		waitOverview(t, name+" Overview invalidation", func() bool { return overviewInvalidations(f.h, gid) > before })
 	}
 	caller := PageCaller{machine: "server", session: "main-1", main: true}
 
@@ -345,12 +343,12 @@ func TestOverviewVersionAndConversationRemoval(t *testing.T) {
 	gid := OverviewCardID(p.ID)
 	overviewPage(t, f.c, p.ID, wire.UIRequest{Action: "persona.overview", Values: map[string]string{"overview": "true"},
 		Context: &wire.UIContext{UIVersion: 10, Platform: "web"}})
-	drainOverview(t, f, gid)
+	awaitOverview(t, f, gid, 1)
 	if _, err := f.c.pageUpdate(ctx, f.st, caller, pageToolInput{ID: p.ID,
 		View: json.RawMessage(strings.Replace(overviewRunView, "12 days", "18 days", 1))}); err != nil {
 		t.Fatal(err)
 	}
-	drainOverview(t, f, gid)
+	awaitOverview(t, f, gid, 2)
 	state := PageState{V: 2, Form: "version", Rev: 1}.Encode()
 	preview := overviewPage(t, f.c, p.ID, wire.UIRequest{State: state, Context: &wire.UIContext{UIVersion: 10, Platform: "web"}}).View
 	if overviewItem(preview, "persona.restore_version").Action == nil {
@@ -369,7 +367,7 @@ func TestOverviewVersionAndConversationRemoval(t *testing.T) {
 	conversationGID := OverviewCardID(conversation.ID)
 	overviewPage(t, f.c, conversation.ID, wire.UIRequest{Action: "persona.overview", Values: map[string]string{"overview": "true"},
 		Context: &wire.UIContext{UIVersion: 10, Platform: "web"}})
-	drainOverview(t, f, conversationGID)
+	awaitOverview(t, f, conversationGID, 1)
 	removed, err := f.db.RemoveConversationAssistantPages(ctx, "server", "conv-1", time.Now())
 	if err != nil || len(removed) != 1 || removed[0].ID != conversation.ID || !removed[0].OnOverview {
 		t.Fatalf("conversation removal: %+v %v", removed, err)
@@ -660,7 +658,7 @@ func TestDeleteConversationPagesAfterEmptySnapshot(t *testing.T) {
 	gid := OverviewCardID(p.ID)
 	overviewPage(t, f.c, p.ID, wire.UIRequest{Action: "persona.overview", Values: map[string]string{"overview": "true"},
 		Context: &wire.UIContext{UIVersion: 10, Platform: "web"}})
-	drainOverview(t, f, gid)
+	awaitOverview(t, f, gid, 1)
 	removed, err := f.c.DeleteConversationPages(ctx, f.db, "server", "conv-1", json.RawMessage(`{"machine_id":"server","session_id":"conv-1"}`))
 	if err != nil || len(removed) != 1 || removed[0] != p.ID {
 		t.Fatalf("deletion must return the keep after the empty snapshot: %v %v", removed, err)
