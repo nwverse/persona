@@ -242,11 +242,11 @@ func (g *codexGoalGuards) update(id string, f func(*codexGoalGuard)) {
 }
 
 // guardCodexGoal looks at a listed Codex session with a goal, in the background, when its rollout has grown.
-func (n *Node) guardCodexGoal(id, pane string, goal *proto.GoalInfo) {
+func (n *Node) guardCodexGoal(id, pane string, goal *proto.GoalInfo, pass *codexListPass) {
 	if goal == nil || id == "" || pane == "" || goal.Status != proto.GoalActive && goal.Status != proto.GoalPaused {
 		return
 	}
-	path := n.codexPath(id)
+	path := n.codexPathIn(id, pass)
 	if path == "" || strings.HasSuffix(path, ".zst") {
 		return
 	}
@@ -315,7 +315,11 @@ func (n *Node) stepCodexGoalGuard(ctx context.Context, id, pane, path, goalStatu
 		return
 	}
 	cmd := "/goal " + action
-	if err := n.typeCodexGoalCommand(ctx, id, pane, cmd); err != nil {
+	status := proto.GoalPaused
+	if action == goalGuardResume {
+		status = proto.GoalActive
+	}
+	if err := n.typeCodexGoalCommand(ctx, id, pane, path, cmd, status); err != nil {
 		n.logf("session %s: goal not %sd (%s): %v", id, action, reason, err)
 		return
 	}
@@ -335,7 +339,7 @@ func (n *Node) stepCodexGoalGuard(ctx context.Context, id, pane, path, goalStatu
 // typeCodexGoalCommand types a /goal command into the Codex in pane the way a start's goal goes in: under the
 // session's typing lock (skipped, not waited for, when a send holds it), never onto a draft or into an open approval,
 // and confirmed submitted.
-func (n *Node) typeCodexGoalCommand(ctx context.Context, id, pane, cmd string) error {
+func (n *Node) typeCodexGoalCommand(ctx context.Context, id, pane, path, cmd, status string) error {
 	if host.ParsePane(pane).Kind == host.Botmux {
 		return errGoalGuardScreen
 	}
@@ -347,11 +351,26 @@ func (n *Node) typeCodexGoalCommand(ctx context.Context, id, pane, cmd string) e
 	if err := n.checkPane(ctx, pane, "codex", ""); err != nil {
 		return err
 	}
+	before, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	typedAt := time.Now()
 	if err := n.prompt(ctx, pane, cmd); err != nil {
 		return err
 	}
-	if err := n.codexSubmitted(ctx, pane); err != nil {
-		return err
+	wait, cancel := context.WithTimeout(ctx, codexConfirm)
+	defer cancel()
+	tick := time.NewTicker(codexStep)
+	defer tick.Stop()
+	for !codexRolloutGoalUpdate(path, typedAt, before.Size(), status) {
+		select {
+		case <-wait.Done():
+			if !codexRolloutGoalUpdate(path, typedAt, before.Size(), status) {
+				return uncertain(wait.Err())
+			}
+		case <-tick.C:
+		}
 	}
 	n.typing.typed(pane, cmd)
 	return nil

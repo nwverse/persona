@@ -155,12 +155,18 @@ func TestCodexGoalGuardPausesAndResumes(t *testing.T) {
 	ctx := context.Background()
 
 	appendGoalTurn(t, n, "g1", "goal", goalReport("blocked", "", "the PR's CI"))
+	f.after(func(c herdrCall) {
+		if c.Method == "agent.prompt" && str(c.Params["text"]) == "/goal pause" {
+			f.setScreen("w1:p2", cxBox("/goal pause"))
+		}
+	})
 	n.stepCodexGoalGuard(ctx, startThread, "w1:p2", path, proto.GoalActive)
 	n.stepCodexGoalGuard(ctx, startThread, "w1:p2", path, proto.GoalActive) // the same turn: nothing more
 	if got := goalCommands(); len(got) != 1 || !strings.Contains(got[0], `"/goal pause"`) {
 		t.Fatalf("typed %v", got)
 	}
 
+	f.setScreen("w1:p2", cxEmpty)
 	appendGoalTurn(t, n, "u1", "user", goalReport("not_done", "page 40 of 200", ""))
 	n.stepCodexGoalGuard(ctx, startThread, "w1:p2", path, proto.GoalPaused)
 	if got := goalCommands(); len(got) != 2 || !strings.Contains(got[1], `"/goal resume"`) {

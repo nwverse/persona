@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 	"sync"
@@ -313,11 +314,18 @@ func codexRolloutUserMessage(path, text string, since time.Time) bool {
 // since (a second of clock tolerance, as the native goal check's). It reads the file directly, so a confirmation the
 // background scan has not reached yet still counts.
 func codexRolloutGoalSet(path string, since time.Time) bool {
+	return codexRolloutGoalUpdate(path, since, 0, "")
+}
+
+func codexRolloutGoalUpdate(path string, since time.Time, offset int64, status string) bool {
 	f, err := os.Open(path)
 	if err != nil {
 		return false
 	}
 	defer f.Close()
+	if _, err := f.Seek(offset, io.SeekStart); err != nil {
+		return false
+	}
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 64<<10), 8<<20)
 	for sc.Scan() {
@@ -330,14 +338,15 @@ func codexRolloutGoalSet(path string, since time.Time) bool {
 			Payload struct {
 				Type string `json:"type"`
 				Goal *struct {
-					UpdatedAt int64 `json:"updatedAt"`
+					UpdatedAt int64  `json:"updatedAt"`
+					Status    string `json:"status"`
 				} `json:"goal"`
 			} `json:"payload"`
 		}
 		if json.Unmarshal(line, &l) != nil || l.Type != "event_msg" || l.Payload.Type != "thread_goal_updated" || l.Payload.Goal == nil {
 			continue
 		}
-		if l.Payload.Goal.UpdatedAt >= since.Add(-time.Second).Unix() {
+		if l.Payload.Goal.UpdatedAt >= since.Add(-time.Second).Unix() && (status == "" || l.Payload.Goal.Status == status) {
 			return true
 		}
 	}
