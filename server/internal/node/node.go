@@ -228,11 +228,12 @@ type Node struct {
 	agyRevisions    *lru[string, agyRevision]
 	agyMetas        *lru[string, agyMetaEntry]
 	agyParentSubs   *lru[string, agyParentSubagentInfo]
-	agyReports      map[string]agyHookReport  // pane -> what its agy hook last said (agyhooks.go)
-	agyBound        map[string]agyPaneBinding // herdr pane -> last accepted non-subagent agy conversation (agypane.go)
-	agyCleared      map[string]string         // pane -> previous conversation to ignore after a fresh start
-	agyRoots        agyRootsState             // agy data directories besides the default (agyroots.go)
-	agyTitles       *agyTitleBook             // agy's own conversation titles, as last read (agytitle.go)
+	agyReports      map[string]agyHookReport     // pane -> what its agy hook last said (agyhooks.go)
+	agyBound        map[string]agyPaneBinding    // herdr pane -> last accepted non-subagent agy conversation (agypane.go)
+	agyCleared      map[string]map[string]bool   // pane -> previous conversations excluded after session.clear
+	hostAgyRaw      map[string]map[string]string // host kind -> pane -> pre-enrichment host-reported agy conversation
+	agyRoots        agyRootsState                // agy data directories besides the default (agyroots.go)
+	agyTitles       *agyTitleBook                // agy's own conversation titles, as last read (agytitle.go)
 	// pumping: the shared watch pump runs (session_watch.go watchPump); it stops when watches is empty.
 	pumping bool
 	// waiting: watches of sessions with no transcript yet (watchFor), so session.unwatch finds them (#5389).
@@ -497,12 +498,13 @@ type Node struct {
 	larkCfgAt    time.Time
 	larkCfgTryAt time.Time // the last attempt to refresh it, kept even when that failed
 	// Explicit invalidation and transport replacement discard old allow rules. A pull commits only at the generation it started at.
-	larkCfgGen           uint64
-	larkCfgInvalid       bool
-	larkCfgTransport     uint64
-	larkCfgTransportLive bool
-	larkCfgTransportSeen bool
-	larkAllowed          map[string]bool
+	larkCfgGen                uint64
+	larkCfgInvalid            bool
+	larkCfgTransport          uint64
+	larkCfgTransportLive      bool
+	larkCfgTransportSeen      bool
+	larkAllowed               map[string]bool
+	relaxCompoundReadOnlyGate atomic.Bool // opt-in PermissionTierGateway Legacy Adapter (default false, permission_tier_gateway.go)
 	// secrets is a test's own hand-offs; nil: the process's, shared by every connection (secretenv.go handoffs).
 	secrets *secretStage
 	// gp is the proxy that adds the gates' credentials, made at its first use (gateproxy.go, #1317).

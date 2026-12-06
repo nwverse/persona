@@ -151,6 +151,22 @@ conversation's id) last. The app neither groups to-dos by supervisor nor works o
   secretary group; `AppModel.directionTitle`, the lead row's title when the hub gave no name) and its counts; its to-dos are the page's own rows (`todoRow`, swipe and checkbox included) in the
   tree's order (`DirectionTodoSections`; on the Mac its own rows, selection included); a search narrows them; Done stays
   folded at the end as by status. A stored Pinned shows Status from a hub without the tree (`TodosGrouping.resolved`).
+- **To-dos by due date** (#19376, iOS and iPad, `apple/Persona/Views/Todos/TodoDueSections.swift`): Group By ›
+  Due Date (`TodosGrouping.due`, the calendar-with-clock mark `Theme.Icon.dueDate`), offered only while the list's
+  read carried the board's `due` (`TodosPage.due`, `TodoStore.due`; not kept across launches, as the buckets move at
+  midnight); a stored Due Date grouping shows Status from an older hub, or before the list is read. The list draws the hub's
+  buckets as sections in the hub's order, **Overdue** (title and number in `Theme.danger`, the red of a row's overdue
+  due date), **Today** and **Later**, each with the hub's `total_count` and its to-dos in the hub's order as the page's
+  own rows (`todoRow`); the app never buckets or reorders them, so the sort does not apply here. The scope, a search
+  and the filter hide rows as they do in the status sections, and a bucket then counts the rows it shows; a bucket with
+  no rows is not drawn, nor one this build does not know. Done and Cancelled stay folded at the end, as under Pinned.
+  Shelved is not drawn: the hub counts those to-dos as open, so they are in a bucket; Someday ones are in none, and this
+  grouping does not list them (the status grouping has no Someday fold to keep). While the list shows, it is read again
+  a second after `due.next_boundary` (`todoDueBoundaryRead`, a `tabActiveTask` keyed by the boundary, so it ends with
+  the page and the scene; a boundary days away is waited for in steps of six hours, a past one is read at once and up
+  to three times a minute apart), so a to-do moves from Today to Overdue, or from Later to Today at midnight, without a
+  pull to refresh. Tests: `TodoDueGroupsTests` (decoding, the join, the grouping offered, the store, the boundary) and
+  `TodoDueGroupsUITests` (mock hub `MOCK_TODO_BOARD=1`).
 - **Agents page**: Group By › By Pinned (`DevGrouping.direction`, not the default; offered and kept only while the hub has
   the tree, else a stored choice shows By To-do, or By Project without to-dos). A section per direction (fold id
   `direction:<id>` in `dev.folded`, open by default) headed by its name and counts; in it each to-do's row (its icon,
@@ -341,6 +357,15 @@ Chat page:
   - **Sent**: the block is a card at the top of the bubble, as a quote's, with the arrow, "Forwarded from Claude · chat",
     the computer and time, and four lines; a tap opens the original chat at the message (`AppModel.openLinked`), or the
     whole text when this app does not have that chat. Nothing is written to the original chat.
+  - **Personal Agent conversations** (#23197, `Views/Agents/PersonalAgentConversation.swift`): a message's long press
+    has Copy, Forward and Share (no Select Messages, no share card). The forward's author is the service ("Claude Duet") or
+    "Me", its chat the conversation's title, its time the message's; its `url` is `persona://agents/<id>`, which names
+    no Agent session, so a tap on the sent card opens the whole text. The page's top right opens Conversation Settings:
+    Pin (the list prefs the Agents page and the Messages shelf share), the service, account and model, Account
+    Settings (the source extension's `accounts` page for the conversation's account, when `GET /api/v1/agents` names
+    the extension and it has that page: assistant control, default model, Inbox), Open in Browser (the web's
+    `/a/<id>`) and Remove from List. Mark unread, mute and a per-conversation model are not offered until the sources
+    can do them.
   - **Several at once** (#3838, #9468, `MessagePick.swift`): the long-press bar's last row, Select Messages (under a
     hairline, `MessageActionBar.selects`: a sent message the chat can pick; as Telegram's menu ends in Select), or Forward
     To's Select Messages…, under Share as Image, starts selecting in the chat with the pressed message picked. Each
@@ -3359,6 +3384,7 @@ The file viewer opens http(s) links within its own presentation layer: on iPhone
 | Jupyter notebooks | .ipynb (nbformat 4, #1296) shows cells after reading the whole file (`NotebookFileView`): Markdown cells use the chat's Markdown style; code cells use the notebook's language and show "In [n]", followed by outputs: stdout / stderr (stderr orange), result text, images, errors (name, message and traceback with color codes stripped). HTML results (pandas tables) render in the same isolated WKWebView as HTML previews (scripts and network disabled, height follows content, `HTMLSnippetView`), with "Show text version" below and automatic text fallback on load failure. Outputs longer than 60 lines are initially folded. The menu offers "View source"; unreadable notebooks (nbformat 3, invalid JSON) show as text with an explanation |
 | Tables | CSV, TSV, xlsx use a native table (`TableFileView`, #1294), see "Tables" below; the menu offers "View source" for CSV and "Open with Quick Look" for xlsx |
 | Office, iWork, RTF | docx, doc, xlsx, xls, pptx, ppt, pages, numbers, key, rtf use system QuickLook (#1293): downloaded through `…/file/download` to this preview's temporary file, then embedded in the page (iOS `QLPreviewController`, Mac `QLPreviewView`), without another presentation layer. The menu can "Share" the file (open in another App, save to Files). Closing the preview clears the temporary file. `.key` sent as text (PEM private key) still displays as code; iWork documents saved as folders (packages) are still listed as directories |
+| Archives | When the hub announces `file_archive` (#23801, `Views/Chat/ArchivePreview.swift`, `ArchiveFileView.swift`), `.zip`, `.tar`, `.tar.gz`/`.tgz`, `.tar.bz2`/`.tbz2`/`.tbz`, `.tar.xz`/`.txz`, `.tar.zst`/`.tzst`, `.7z`, `.rar`, and single-file `.gz`/`.bz2`/`.xz`/`.zst` open as a collapsible directory tree listed on the computer (`GET …/file/archive`), showing name, size, modified time, and encrypted / link / size-limit badges (built off the main actor; filter offered past 15 entries; Expand / Collapse All in ⋯). Tapping a file opens that entry on its own (`GET …/file/archive/entry`) in the viewer's existing previewers, while keeping Back to the tree (expanded state and position preserved), single-entry Download / Share (toolbar and long-press menu), and whole-archive Download / Share. Office and iWork ZIP documents keep their own viewers. Older hubs without `file_archive` and older nodes returning `409 node_outdated` fall back to download-only; refusals (encrypted, damaged, unsupported, too large or too many entries, changed) are shown in plain language in en / zh-Hans / ja |
 
 **Thumbnails on the Files page** (#1293): for images, PDFs, videos and the documents above, when a row appears it requests a thumbnail from the computer holding the file (`GET …/file/thumb`, hub feature `file_thumb`, `docs/protocol/protocol.md` ("File preview")), sized to the row's tile × screen scale, at most three concurrently (`FileThumbnails`). Results are stored in memory and the cache directory by (hub group, machine, path, size, modification time): a changed file changes the key and is requested again. Every copy on disk is also checked once per launch with its ETag (`If-None-Match`, 304 keeps it), so a node that draws differently (#1303, JPEG orientation) replaces old pictures of unchanged files. If the machine cannot render it (`no_thumbnail`: Office on Linux, missing tools), or an old hub lacks the feature, the icon stays and no further request is made in this launch. Code and text get no thumbnails. A dark-page document thumbnail is not used; the icon is shown instead (in Mac dark mode, Quick Look gives RTF and text a dark background, making a black square in the list). Items with only a path (file cards in chats; `FileThumbnailIcon` passes size 0 and no time) are stored by path alongside the node's ETag and checked the same way: 304 reuses the old image, while a file regenerated at the same path gets a new one. The card's tile can be enlarged with `width` / `height`, and the image fits proportionally.
 
