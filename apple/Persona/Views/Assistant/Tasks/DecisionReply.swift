@@ -177,12 +177,6 @@ struct DecisionReplyField: View {
                             escape()
                             return .handled
                         }
-                        // A hardware keyboard's Escape also as a key command: the field's text view (and an input
-                        // method composing in it) can take the key before `onKeyPress` sees it.
-                        .background {
-                            Button(action: escape) { Color.clear.frame(width: 1, height: 1) }
-                                .buttonStyle(.plain).keyboardShortcut(.cancelAction).accessibilityHidden(true)
-                        }
                         .accessibilityLabel(String(localized: "Answer \(todo.title) in your own words"))
                         .accessibilityIdentifier("decision.reply.field.\(todo.id)")
                     Button {
@@ -207,6 +201,12 @@ struct DecisionReplyField: View {
                         .fixedSize(horizontal: false, vertical: true)
                         .accessibilityIdentifier("decision.reply.error.\(todo.id)")
                 }
+            }
+            // A hardware keyboard's Escape also as a key command: the field's text view (and an input method composing in
+            // it) can take the key before `onKeyPress` sees it. Outside the field, so it is no second element of its.
+            .background {
+                Button(action: escape) { Color.clear.frame(width: 1, height: 1) }
+                    .buttonStyle(.plain).keyboardShortcut(.cancelAction).accessibilityHidden(true)
             }
             .onAppear { if replies.takesFocus(key) { focused = true } }
             .onChange(of: focused) { _, now in if !now { replies.close(key) } }
