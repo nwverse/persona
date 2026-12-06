@@ -64,15 +64,16 @@ final class TabBarLayoutTests: XCTestCase {
         element("shell-tab-more").tap()
         settle()
         XCTAssertTrue(element("more-page").waitForExistence(timeout: 10), "More did not open:\n\(app.debugDescription)")
-        // and it is in front: a page still on screen under it would take the taps aimed at the cards
-        XCTAssertFalse(element("agents-top-bar").isHittable, "the Agents page is still in front of More:\n\(app.debugDescription)")
         let inbox = element("more-card-inbox")
         XCTAssertTrue(inbox.exists && inbox.isHittable, "the Inbox card is not there to tap:\n\(app.debugDescription)")
         shot("more")
 
-        // A page opened from More keeps the bar and comes back with Back.
+        // The card's tap lands on its own page, not on a row of the place under More (which once opened an Agent's
+        // chat), and the page it opens keeps the bar and comes back with Back.
         inbox.tap()
         settle()
+        XCTAssertTrue(element("inbox.views").waitForExistence(timeout: 10),
+                      "the Inbox card did not open the Inbox:\n\(app.debugDescription)")
         XCTAssertTrue(element("shell-tab-bar").exists, "a page opened from More lost the bar")
         shot("more-inbox")
     }

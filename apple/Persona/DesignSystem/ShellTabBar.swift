@@ -30,10 +30,10 @@ struct ShellTabBar: View {
         .frame(height: Theme.Shell.tabBarHeight)
         .frame(maxWidth: .infinity)
         .background(alignment: .top) {
-            // The page fades in under the bar, so a row scrolled behind it never meets the symbols (no bar of its own);
-            // it reaches past the home indicator, whose room the bar stands above.
+            // The page fades in under the bar, so a row scrolled behind it never meets the symbols (it has no bar of
+            // its own). It keeps to the bar's own room: ignoring the bottom safe area here took the row down into the
+            // home indicator, where the symbols were cut off.
             LinearGradient(colors: [Color.clear, Theme.pageBackground], startPoint: .top, endPoint: .center)
-                .ignoresSafeArea(edges: .bottom)
                 .allowsHitTesting(false)
         }
         .dynamicTypeSize(Theme.Shell.switchTypeSize)
