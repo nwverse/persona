@@ -94,6 +94,8 @@ struct DecisionReplyTests {
         #expect(!DecisionReplies.unconfirmed(APIError(status: 400, message: "")))
     }
 
+    /// What Escape and a lost focus do (the field calls `close` for both; the UI test of Escape needs a hardware
+    /// keyboard): an empty field goes away, anything typed or sent keeps it.
     @Test func anEmptyFieldGoesAwayAndAnythingTypedStays() {
         let model = replies(Sent()) { true }
         model.open("k")
@@ -106,5 +108,15 @@ struct DecisionReplyTests {
         model.setDraft("", for: "k")
         model.close("k")
         #expect(!model.shows("k"))
+    }
+
+    @Test func aFieldWithAnOutcomeStaysWhenItLosesTheFocus() async {
+        let model = replies(Sent()) { throw APIError(status: 400, message: "too long") }
+        model.open("k")
+        model.setDraft("Wait", for: "k")
+        await model.submit(key: "k", todo: "t1", round: "r1", target: .ask("a1"))
+        model.setDraft("", for: "k")
+        model.close("k")
+        #expect(model.shows("k"), "why it did not go stays in view")
     }
 }

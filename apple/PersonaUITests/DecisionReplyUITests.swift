@@ -84,8 +84,14 @@ final class DecisionReplyUITests: XCTestCase {
     }
 
     /// A hardware keyboard's Escape (the web's, #23364): an empty field goes away again, Other… comes back; with words
-    /// typed it only lets go of the focus, and the words stay.
-    @MainActor func testEscapePutsAnEmptyFieldAwayAndKeepsTypedWords() {
+    /// typed it only lets go of the focus, and the words stay. Only with a hardware keyboard (PERSONA_HARDWARE_KEYBOARD=1,
+    /// an iPad with one, or a simulator with Connect Hardware Keyboard on): while the software keyboard is up the
+    /// simulator delivers no Escape to the app (the field stayed focused, #24485). `DecisionReplyTests` holds what
+    /// Escape and a lost focus do to the field either way.
+    @MainActor func testEscapePutsAnEmptyFieldAwayAndKeepsTypedWords() throws {
+        guard ProcessInfo.processInfo.environment["PERSONA_HARDWARE_KEYBOARD"] == "1" else {
+            throw XCTSkip("the simulator's software keyboard does not deliver Escape to the app; set PERSONA_HARDWARE_KEYBOARD=1 with a hardware keyboard connected")
+        }
         let tray = launch()
         let other = tray.buttons["decision.other.\(Self.todo)"].firstMatch
         XCTAssertTrue(other.waitForExistence(timeout: 15), app.debugDescription)
