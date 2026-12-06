@@ -8,7 +8,8 @@ import { applyLook } from "./ui/look";
 import { logCaughtError } from "./lib/caught-error";
 import { bufferEarlyErrors, discardEarlyErrors } from "./lib/error-hook";
 import { recoverStartup } from "./lib/startup-recovery";
-import { deferMainRestCatalog } from "./lib/first-screen-gate";
+import { deferMainRestCatalog, isMainConversationAddress } from "./lib/first-screen-gate";
+import { startEarlyReads } from "./lib/early-reads";
 
 // A provider import link (#5420) may hold a key: out of the address bar before the page waits for anything, the
 // language's strings or App (lib/import-link.ts). Any other fragment stays, so a sign-in link's `#token=` still signs in.
@@ -16,6 +17,8 @@ takeImportLinkOnStart();
 
 // Theme color and text size (docs/web/web.md "Theme color and text size") before anything draws.
 applyLook();
+
+if (isMainConversationAddress()) startEarlyReads();
 
 const mount = document.getElementById("root")!;
 try {
