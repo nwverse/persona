@@ -783,6 +783,13 @@ function MenuPanel({
   // button opens above it and comes up from its bottom edge, one with no room on the right grows from its right edge
   // (set with its place, before it is first painted)
   const [from, setFrom] = useState({ origin: "top left", dy: "-2px" });
+  // Closed, it goes back toward what opened it (#23823): its callers drop it at once, so a copy plays the exit
+  useLayoutEffect(() => {
+    const panel = ref.current;
+    return () => {
+      if (panel) leaveAsCopy(panel);
+    };
+  }, []);
 
   useLayoutEffect(() => {
     const reposition = () => {
@@ -1136,6 +1143,42 @@ export function useExit(open: boolean, ms: number, play: () => (Animation | unde
     return afterAll(play(), ms, () => setLeaving(false));
   }, [leaving]);
   return { mounted: open || leaving, leaving };
+}
+
+/** A menu panel's exit (#23823): its entrance played back, toward the edge it grew from (pop-in's `--pop-dy`), as the
+ *  all-chats panel leaves (views/assistant/AllChatsPopover.tsx). */
+export const MENU_OUT_MS = 140;
+
+/** Plays a closed menu panel's exit on a copy of it. Menus are dropped by their callers the moment they close (about
+ *  130 places), so the panel itself cannot stay while it leaves. The copy is taken while the panel is still on the page
+ *  (its layout effect's cleanup) and put in its place only once React has removed the panel, a microtask later, before
+ *  the next paint: a panel still on the page (React's development double run of effects) leaves no copy, and neither
+ *  does one whose layer went with it. The copy is inert, hidden from assistive tech and takes no pointer; it keeps no
+ *  ids, roles or menu markers (`data-menu…`), so nothing that looks for a menu finds it; it keeps the panel's scroll and
+ *  is removed when its animation ends. Where exits do not play (`exitsPlay`) the panel goes at once, as before. */
+function leaveAsCopy(panel: HTMLElement) {
+  if (!exitsPlay() || !panel.isConnected) return;
+  const parent = panel.parentNode;
+  const next = panel.nextSibling;
+  const scroll = panel.scrollTop;
+  const dy = panel.style.getPropertyValue("--pop-dy") || "-2px";
+  const copy = panel.cloneNode(true) as HTMLElement;
+  for (const el of [copy, ...copy.querySelectorAll<HTMLElement>("*")]) {
+    for (const { name } of [...el.attributes]) if (name === "id" || name === "role" || name.startsWith("data-menu")) el.removeAttribute(name);
+  }
+  copy.setAttribute("data-menu-leaving", "");
+  copy.setAttribute("aria-hidden", "true");
+  copy.inert = true;
+  copy.style.pointerEvents = "none";
+  copy.style.animation = "none";
+  queueMicrotask(() => {
+    if (panel.isConnected || !parent?.isConnected || !exitsPlay()) return;
+    parent.insertBefore(copy, next?.parentNode === parent ? next : null);
+    copy.scrollTop = scroll;
+    const out = copy.animate([{ opacity: 1, transform: "none" }, { opacity: 0, transform: `translateY(${dy}) scale(0.96)` }],
+      { duration: MENU_OUT_MS, easing: "cubic-bezier(0.4, 0, 1, 1)", fill: "forwards" });
+    afterAll([out], MENU_OUT_MS, () => copy.remove());
+  });
 }
 
 // ── modal dialog ────────────────────────────────────────
