@@ -47,6 +47,16 @@ final class TabBarLayoutTests: XCTestCase {
         launch(["-tab", "assistant"])
         let bar = element("shell-tab-bar")
         XCTAssertTrue(bar.waitForExistence(timeout: 20), "no tab bar:\n\(app.debugDescription)")
+        // The bar stands clear of the home indicator and above the composer: moving it off one of them onto the other
+        // is what each earlier try did, so both are held here.
+        let screen = app.frame
+        XCTAssertLessThanOrEqual(bar.frame.maxY, screen.maxY - 20,
+                                 "the bar runs into the home indicator: bar \(bar.frame), screen \(screen)")
+        let input = app.textViews.firstMatch
+        if input.exists {
+            XCTAssertGreaterThanOrEqual(bar.frame.minY, input.frame.maxY - 1,
+                                        "the bar covers the composer: bar \(bar.frame), composer \(input.frame)")
+        }
         XCTAssertFalse(app.buttons["shell-agents"].firstMatch.exists, "the Assistant | Agents switch is still there")
         for id in ["shell-tab-agents", "shell-tab-assistant", "shell-tab-more"] {
             XCTAssertTrue(element(id).exists, "\(id) is not on the bar:\n\(app.debugDescription)")

@@ -34,6 +34,8 @@ struct ShellView: View {
         @Bindable var model = model
         AssistantDrawerLayout(drawer: shell.drawer, enabled: shell.atRoot,
                               backdrop: Theme.Shell.drawer, pager: shell.pager, sidebar: { sidebar }, page: pages)
+            // on the window, whose foot is the screen's: the bar keeps its own clearance above the home indicator
+            .overlay(alignment: .bottom) { footBar }
             .environment(\.shell, shell)
             .environment(\.shellRailEdge, railEdge)
             .readsVerticalBarEdge($railEdge)
@@ -107,10 +109,11 @@ struct ShellView: View {
             // as it was. An overlay, not another page of the strip: the Agents list is UIKit's, and inside the stack
             // it drew over a later sibling, so the cards took its rows' taps.
             .overlay { if shell.moreShown { MoreTab().transition(.opacity) } }
+            // The page gives the bar its room by standing that much shorter, so the composer and the lists sit above
+            // it. Not a safe-area inset: the page's own box reaches past the screen, so the room it added was off the
+            // screen's foot and the composer went with it (measured: the bar's foot fell 52 pt under an 874 pt screen).
+            .padding(.bottom, barShows ? Theme.Shell.tabBarHeight : 0)
             .overlay(alignment: .top) { if !shell.moreShown { ShellMovingBar(pager: shell.pager) } }
-            // The bar takes its own room at the foot, so the composer and the lists stand above it instead of
-            // running under it (an overlay put the places over the composer's own row).
-            .safeAreaInset(edge: .bottom, spacing: Theme.Space.flush) { footBar }
             #if DEBUG
             .overlay(alignment: .bottomTrailing) { ShellPagerProbe(shell: shell) }
             #endif
@@ -122,10 +125,12 @@ struct ShellView: View {
     /// The places along the foot in the Tab Bar layout (#24480): on each tab's own root only, and away while the
     /// keyboard is up, so the composer keeps its room. A page pushed over a tab (an Agent's chat, an Inbox item) has
     /// its own way back and no bar.
+    /// The bar is on screen: in this layout, on a place's own root — More keeps it through its own stack, whose pages
+    /// are lists with a Back — and never while the keyboard is up, so the composer keeps its room.
+    private var barShows: Bool { shell.tabBar && (shell.moreShown || shell.atRoot) && !KeyboardState.shared.isUp }
+
     @ViewBuilder private var footBar: some View {
-        // More keeps the bar through its own stack (its pages are lists with a Back); the strip's places show it at
-        // their own root only, so an Agent's chat pushed over one takes it away.
-        if shell.tabBar, shell.moreShown || shell.atRoot, !KeyboardState.shared.isUp {
+        if barShows {
             ShellTabBar(items: tabBarItems, chosen: tabBarChosen, moreWaits: InboxStore.shared.unreadCount > 0) { item in
                 switch item {
                 case .agents: shell.leaveMore(); shell.select(1)
