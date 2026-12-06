@@ -489,6 +489,15 @@ export function moveShortcut(list: string[], at: number, by: number): string[] {
   return out;
 }
 
+/** How far past its button's right edge (`buttonRight`, px from the window's left) the saved commands' list moves when it
+ *  opens under a header's button: none while its `width` fits left of it, else as far as keeps it `edge` px inside the
+ *  window (`screenW` wide), as a narrow window or a phone without the key bar has it. */
+export function headerShift(buttonRight: number, width: number, screenW: number, edge = 12): number {
+  const left = buttonRight - width;
+  if (left >= edge) return 0;
+  return Math.max(0, Math.min(edge - left, screenW - edge - buttonRight));
+}
+
 // ── history (iOS TerminalFeed.loadOlder) ────────────────
 
 /** Lines per page of history, as iOS. */

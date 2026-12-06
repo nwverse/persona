@@ -14,6 +14,7 @@ import {
   decodeShortcuts,
   encodeKey,
   fontLoadQuery,
+  headerShift,
   historyAnchor,
   historyEnd,
   POLL_FAST_FOR_MS,
@@ -327,6 +328,16 @@ describe("saved commands", () => {
     expect(moveShortcut(["a", "b", "c"], 1, -1)).toEqual(["b", "a", "c"]);
     expect(moveShortcut(["a", "b", "c"], 1, 1)).toEqual(["a", "c", "b"]);
     expect(moveShortcut(["a", "b"], 0, -1)).toEqual(["a", "b"]);
+  });
+
+  it("keeps the list under a header's button inside a narrow window", () => {
+    // wide: right under the button, its right edges lined up
+    expect(headerShift(1234, 340, 1280)).toBe(0);
+    // 360 px: the button's right edge 46 px from the window's (header padding, the ⋯), the list 336 wide
+    expect(headerShift(314, 336, 360)).toBe(34);
+    expect(314 + 34 - 336).toBe(12); // its left edge 12 px in
+    // never past the window's right edge, even with no room either way
+    expect(headerShift(340, 400, 360)).toBe(8);
   });
 });
 

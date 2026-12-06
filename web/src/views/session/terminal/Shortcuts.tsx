@@ -2,8 +2,8 @@
 // (or under the Terminal page's header button) a click types one into the terminal, its ↵ runs it (with return); the
 // editor adds, orders and removes them. A list nobody edited is the surface's defaults: Claude Code's commands beside an
 // Agent, a shell's on the Terminal page (lib/terminal.ts SHELL_SHORTCUTS); an edited one is the same list everywhere.
-import { useEffect, useRef, useState, useSyncExternalStore } from "react";
-import { DEFAULT_SHORTCUTS, decodeShortcuts, moveShortcut } from "../../../lib/terminal";
+import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import { DEFAULT_SHORTCUTS, decodeShortcuts, headerShift, moveShortcut } from "../../../lib/terminal";
 import { Button, cx, Dialog, EASE, IconButton } from "../../../ui/atoms";
 import { Icon } from "../../../ui/icons";
 import { t } from "../../../i18n";
@@ -71,6 +71,19 @@ export function ShortcutsPopover({
       removeEventListener("keydown", key);
     };
   }, [onClose]);
+  // under a header's button: moved right as far as keeps it inside a narrow window (its button is not at the edge)
+  const [shift, setShift] = useState(0);
+  useLayoutEffect(() => {
+    if (placement !== "header") return;
+    const fit = () => {
+      const el = ref.current;
+      const button = el?.offsetParent?.getBoundingClientRect(); // the button's own box, not the list's (it pops in scaled)
+      if (el && button) setShift(headerShift(button.right, el.offsetWidth, innerWidth));
+    };
+    fit();
+    addEventListener("resize", fit);
+    return () => removeEventListener("resize", fit);
+  }, [placement]);
 
   return (
     <div
@@ -81,12 +94,13 @@ export function ShortcutsPopover({
         "absolute z-20 overflow-hidden rounded-card bg-surface shadow-overlay",
         placement === "header" ? "top-full right-0 mt-1.5 w-[min(340px,calc(100vw-24px))]" : "bottom-full left-1.5 mb-1.5 w-[min(340px,calc(100%-12px))]",
       )}
-      style={{ animation: `pop-in 160ms ${EASE} both`, transformOrigin: placement === "header" ? "top right" : "bottom left" }}
+      style={{ animation: `pop-in 160ms ${EASE} both`, transformOrigin: placement === "header" ? "top right" : "bottom left", ...(shift > 0 && { right: -shift }) }}
       onMouseDown={(e) => e.preventDefault()} // the terminal keeps the focus
     >
-      <div className="flex items-center gap-2 px-3 pt-2.5 pb-1.5">
+      {/* a finger's 44 px for Edit too, as the rows: on a phone the one way to the editor */}
+      <div className="flex items-center gap-2 px-3 pt-2.5 pb-1.5 pointer-coarse:py-0 pointer-coarse:pr-1.5">
         <span className="min-w-0 flex-1 truncate text-[11.5px] font-medium text-ink-3">{t("session-terminal-shortcuts.popover_header")}</span>
-        <button type="button" onClick={onEdit} className="h-6 shrink-0 whitespace-nowrap rounded-chip px-2 text-[12px] font-medium text-accent-ink hover:bg-hover">
+        <button type="button" onClick={onEdit} className="h-6 shrink-0 whitespace-nowrap rounded-chip px-2 text-[12px] font-medium text-accent-ink hover:bg-hover pointer-coarse:min-h-11 pointer-coarse:min-w-11 pointer-coarse:px-3">
           {t("session-terminal-shortcuts.edit")}
         </button>
       </div>
