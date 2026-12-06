@@ -99,7 +99,8 @@ type managerInfo struct {
 	// its stored items could not be read).
 	InboxNeedsYou *int `json:"inbox_needs_you,omitempty"`
 	// Main and MainMachineID identify the main conversation and its routing machine from the manager's latest
-	// manager.snapshot. These are cold-start hints. GET /api/v1/assistant is authoritative.
+	// manager.snapshot, which the hub keeps across reconnects by that manager until its next snapshot.
+	// These are cold-start hints. GET /api/v1/assistant is authoritative.
 	Main          string `json:"main,omitempty"`
 	MainMachineID string `json:"main_machine_id,omitempty"`
 	// CountsView: it is online and its manager.hello named the counts view (assistantwire.CapabilityCountsView), so

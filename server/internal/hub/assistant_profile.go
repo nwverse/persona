@@ -160,7 +160,7 @@ func (h *Hub) assistantProfileOf(id string) assistantwire.Profile {
 }
 
 // rosterMainConversation reads the startup hint from this manager's own snapshot state.
-// A restored profile alone has no snapshot in the current hub process.
+// It requires a profile reported in the current hub process.
 func (h *Hub) rosterMainConversation(id string) (string, string) {
 	a := &h.assistant
 	if id != assistantwire.AssistantID {
@@ -174,7 +174,7 @@ func (h *Hub) rosterMainConversation(id string) (string, string) {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
 	p := a.profile
-	if !a.got || p == nil || p.Main == "" {
+	if !a.profileReported || p == nil || p.Main == "" {
 		return "", ""
 	}
 	machineID := p.MainMachineID

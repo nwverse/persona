@@ -6362,11 +6362,13 @@ The channel itself is authentication, handshake, a roster, dispatch by method na
 
 Editing the roster, creating codes and deleting require a full-permission device (read-only devices get 403).
 
-The roster can include two cold-start hints for an online manager once this hub process has received its snapshot:
+The roster can include two cold-start hints for an online manager once this hub process has received a non-null
+profile in one of that manager's snapshots:
 
 - `main` is the main conversation's session ID.
-- `main_machine_id` is its routing machine ID. The hub uses the profile's `main_machine_id`, the main conversation's
-  `machine_id`, then the profile's `machine_id`, in that order.
+- `main_machine_id` is its resolved routing machine ID. The hub uses the profile's `main_machine_id`, the main
+  conversation's `machine_id`, then the profile's `machine_id`, in that order. `GET /api/v1/assistant` exposes the raw
+  `main_machine_id`, which can be empty.
 
 Both fields are omitted when either value is unknown, while the manager is offline, or during installation.
 `GET /api/v1/assistant` is authoritative for the selected manager.

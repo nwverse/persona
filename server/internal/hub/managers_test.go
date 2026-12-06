@@ -843,9 +843,19 @@ func TestManagersRosterMainConversation(t *testing.T) {
 		requireNoMain(t, row)
 	})
 
+	t.Run("restored_profile_with_null_profile_snapshot", func(t *testing.T) {
+		requireNoError(t, assistant.call(assistantwire.MethodSnapshot, assistantwire.Snapshot{
+			Epoch: "assistant", Seq: 1, Profile: nil,
+		}, nil))
+		requireEqual(t, h.assistantProfile().Main, saved.Main, "restored main")
+		row := readManager(t, builtin)
+		requireEqual(t, row["online"], any(true), "online")
+		requireNoMain(t, row)
+	})
+
 	profile := assistantwire.Profile{Main: "live-main", MainMachineID: "main-machine", MachineID: "default-machine"}
 	requireNoError(t, assistant.call(assistantwire.MethodSnapshot, assistantwire.Snapshot{
-		Epoch: "assistant", Seq: 1, Profile: &profile,
+		Epoch: "assistant", Seq: 2, Profile: &profile,
 		Sessions: []assistantwire.SessionView{{SessionID: profile.Main, MachineID: "session-machine"}},
 	}, nil))
 	t.Run("online_snapshot", func(t *testing.T) {
@@ -887,7 +897,7 @@ func TestManagersRosterMainConversation(t *testing.T) {
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				p := assistantwire.Profile{Main: tc.main, MachineID: tc.defaultMachine}
-				snap := assistantwire.Snapshot{Epoch: "assistant", Seq: uint64(i + 2), Profile: &p}
+				snap := assistantwire.Snapshot{Epoch: "assistant", Seq: uint64(i + 3), Profile: &p}
 				if tc.sessionMachine != "" {
 					snap.Sessions = []assistantwire.SessionView{{SessionID: tc.main, MachineID: tc.sessionMachine}}
 				}
