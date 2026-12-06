@@ -454,7 +454,12 @@ func (c *Component) WebBundleReviewCatalog(ctx context.Context, fleet webbundler
 		case directAllowed && direct:
 			catalog.Offer(option, true, func(b extwire.WebBundleReviewerSelection) (wireids.MachineID, webbundlereview.Run, error) {
 				return webbundlereview.APIReviewer(ctx, fleet, c.host.AssistantID(), b, lang, func(ctx context.Context) (ai.Config, error) {
-					return c.ApiConfig(ctx, assistantwire.ModelBinding{Provider: b.Provider, Model: b.Model, Effort: b.Effort})
+					cfg, err := c.ApiConfig(ctx, assistantwire.ModelBinding{Provider: b.Provider, Model: b.Model, Effort: b.Effort})
+					if b.Model != "" && b.Model != p.Model && b.Effort == "" {
+						// ApiConfig inherits the connection's effort. A model-only review pick uses the model's own default.
+						cfg.ReasoningEffort = ""
+					}
+					return cfg, err
 				}, c.AiClient)
 			})
 		case trusted && p.Kind == "launcher":
