@@ -508,6 +508,10 @@ on-demand model panel, not the everyday Assistant home (#6887).
   reply into view and flashes the passage in the displayed language when it can be found, or highlights the whole
   reply with the existing message jump outline. A selection at the edge of a Markdown reply still belongs to that
   reply, and a selection while it streams follows the same reply once it is saved in history.
+  A sent comment on rendered Markdown in Files (#24044) opens the preview at the exact passage and briefly highlights
+  it. After an edit, the position alone proves nothing: only a unique text-and-context match may scroll or highlight.
+  When the passage cannot be located, say so in the viewer and keep the original excerpt in the comment. Older comments
+  without an anchor still open the file. The jump uses the existing comment highlight and scrolls directly under Reduce Motion.
 - Files (iOS `FileAttachmentsBar`, #8361): + › Files never types into the draft. Each file is a card in a row above the
   field that scrolls sideways like the photos' strip, 6 pt apart: `box56` tall and `box160` wide (a new size: a name of
   about 14 characters whole, and the next card showing) on `Fill.well` with the card radius,
@@ -2115,6 +2119,12 @@ One fold on every web page. It serves everyone reading a card, a notice, a list 
 - New words go in the `ui-disclosure` catalog (en, zh-Hans, ja). It is on the first screen, because `ErrorNotice` is.
 - Guards: `web/src/ui/Disclosure.guard.test.ts` refuses a `<details>`; `web/src/ui/Disclosure.words.guard.test.ts` refuses a new catalog word of a hand-written fold ("Expand", "Collapse", "Show more", "View details" …), and its list of places still to move only shrinks (#23466).
 - **iPhone** (#23900; the owner chose it on 2026-12-06): the same four kinds and words, `DisclosureKind` (`.full`, `.all(n, unit:)` counting rows, lines or files, `.details`, `.raw`) in `apple/Persona/DesignSystem/Disclosure.swift`. `DisclosureLabel` is the chevron and its kind's words in the caption's strong weight, the accent unless the place says otherwise; `DisclosureButton` is that label as a button, and `FoldToggle` the same as the row under folded words in the chat and in cards; a header that names its section keeps its own row with `DisclosureChevron` at its end. The chevron points right while folded and turns down open. The relayed message's fold and its context rows use it first (a relayed message's context row stays on the leading side, folded or open); the app's other folds move to it screen by screen.
+
+For the Web Labs trial **Clearer task reviews** (#24097), the review tray states who handles the review and keeps the current
+check count on each row. A quiet button opens the task's conversation. The latest report at the top of that conversation works
+like the iOS folded report: a short text preview stays in view until the reader asks for more. The section title stays visible
+beside **Show full report** / **Show less**, which reuse the quiet button and shared chevron. The full report opens in its
+bounded scroll area below the control. On narrow panes the header and row actions wrap independently of their text.
 
 ### Web skill mentions (#5357)
 
