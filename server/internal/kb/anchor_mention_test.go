@@ -194,16 +194,29 @@ func TestAnchorFilterOverlappingWindowsDoNotTruncate(t *testing.T) {
 	for _, p := range kept {
 		keptSet[p] = true
 	}
-	// All ten mine older-side context positions (minePos-10 .. minePos-1) plus the mine anchor are kept.
+	// All ten mine older-side context positions (minePos-10 .. minePos-1) plus the mine anchor are kept and every
+	// one of them is NearMine-tagged: the geometric mineSpan=10 window is exactly [minePos-10, minePos]. The
+	// interleaved mention anchor at mentionPos (98) is inside it and must carry NearMine via the anchor-branch
+	// consumption step.
 	for p := minePos - 10; p <= minePos; p++ {
 		if !keptSet[p] {
 			t.Fatalf("mine window position %d was truncated/lost; kept=%v", p, kept)
 		}
+		if !nearMine[p] {
+			t.Fatalf("mine window position %d must be NearMine-tagged; nearMine=%v", p, nearMine)
+		}
 	}
-	// The mention anchor and its two older-side messages are kept.
+	// The far edge must not spill one position past the span: minePos-11 (89) is neither tagged nor kept.
+	if nearMine[minePos-11] {
+		t.Fatalf("position %d leaks one past the mine span (NearMine)", minePos-11)
+	}
+	if keptSet[minePos-11] {
+		t.Fatalf("position %d must not be kept outside the mine window; kept=%v", minePos-11, kept)
+	}
+	// The mention anchor and its two older-side messages are kept and NearMention-tagged.
 	for p := mentionPos - 2; p <= mentionPos; p++ {
-		if !keptSet[p] {
-			t.Fatalf("mention window position %d missing; kept=%v", p, kept)
+		if !keptSet[p] || !nearMention[p] {
+			t.Fatalf("mention window position %d kept=%v nearMention=%v", p, keptSet[p], nearMention[p])
 		}
 	}
 	// The overlap (the mention's older context at 97 and 96, inside the mine range) is reported to both classes.

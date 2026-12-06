@@ -142,6 +142,23 @@ func (f *AnchorFilter) Push(page []SourceMessage) []SourceMessage {
 		isMineAnchor := f.Anchor != nil && f.Anchor(m)
 		isMentionAnchor := f.MentionAnchor != nil && f.MentionAnchor(m)
 		if isMineAnchor || isMentionAnchor {
+			// The current anchor message is itself the next older-side message of any still-active prior window:
+			// consume one counter step for it first. If it opens that same class, the self-tag below fires the near
+			// callback (so do not tag it here); otherwise it belongs to the prior class's window and gets that
+			// class's near tag. Without this tick an interleaved anchor would skip a count and the counter would
+			// spill one message past the span at the far edge.
+			if f.st.Older > 0 {
+				if !isMineAnchor {
+					f.near(m, true)
+				}
+				f.st.Older--
+			}
+			if f.st.OlderMention > 0 {
+				if !isMentionAnchor {
+					f.near(m, false)
+				}
+				f.st.OlderMention--
+			}
 			// A new window unless this one touches the last: nothing was left out since it (still within an older
 			// span, or every message since is in the ring).
 			if f.st.Windows == 0 || f.st.Omitted > 0 {
