@@ -233,8 +233,6 @@ type Host interface {
 	TrainingChat(ctx context.Context, day string) (assistantwire.SessionRef, bool)
 	// TransientTriageOn is Service.transientTriageOn (1 uses).
 	TransientTriageOn(ctx context.Context) bool
-	// TurnPoll is Service.turnPoll (4 uses).
-	TurnPoll() time.Duration
 	// UserOpened is Service.userOpened (1 uses).
 	UserOpened(ctx context.Context, id string) bool
 	// ValidateScheduleTodo is Service.validateScheduleTodo (2 uses).
@@ -354,6 +352,8 @@ type Component struct {
 	// failureNoticeNow is the clock failure-notice settlement and backoff read (schedule_failure_notices.go; nil:
 	// time.Now, tests set it).
 	failureNoticeNow func() time.Time
+	// turnPoll is how often a run's watcher reads its turn (0: TurnPollInterval; tests shorten it).
+	turnPoll time.Duration
 }
 
 // New is the schedule component on h, its books empty as the Service's were.

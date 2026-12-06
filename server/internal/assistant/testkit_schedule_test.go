@@ -1284,7 +1284,7 @@ func assessTodoBaseline(t *testing.T, s *Service, id string) {
 // then as end makes it. It returns once the run is recorded failed.
 func limitRun(t *testing.T, n *fakeHub, h *Service, end func(*proto.Session)) {
 	t.Helper()
-	h.turnPoll = 200 * time.Millisecond
+	h.schedule().SetTurnPoll(200 * time.Millisecond)
 	n.items = []proto.Item{{Role: "assistant", Kind: "text", Text: limitText}}
 	setTasks(h, schedule.Task{ID: "p", Title: "值守", Prompt: "go", Repeat: schedule.RepeatInterval, EveryMinutes: 30, At: time.Now().Add(-time.Minute), Enabled: true,
 		MachineID: "server", CreatedBy: "assistant"})
@@ -1294,7 +1294,7 @@ func limitRun(t *testing.T, n *fakeHub, h *Service, end func(*proto.Session)) {
 		t.Fatal(err)
 	}
 	go func() {
-		time.Sleep(3 * h.turnPoll / 2) // sleep-ok: ends the session after one and a half turn polls; moved unchanged from schedule_usage_limit_test.go (#22704)
+		time.Sleep(3 * h.schedule().TurnPoll() / 2) // sleep-ok: ends the session after one and a half turn polls; moved unchanged from schedule_usage_limit_test.go (#22704)
 		n.mu.Lock()
 		for i := range n.sessions["server"] {
 			c := &n.sessions["server"][i]

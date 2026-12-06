@@ -26,7 +26,8 @@ func TestScheduledRunImmediateErrorPredatesWatcherBaseline(t *testing.T) {
 				s := New(Options{Hub: f, Logf: testLogf(t)})
 				runCtx, cancel := context.WithCancel(context.Background())
 				s.running.Store(&runCtx)
-				s.turnPoll, s.runRetry = time.Second, time.Minute
+				s.schedule().SetTurnPoll(time.Second)
+				s.runRetry = time.Minute
 				task := schedule.Task{ID: "immediate", Title: "Immediate check", Prompt: "Check now", Repeat: schedule.RepeatOnce,
 					At: time.Now(), Enabled: true, MachineID: "server"}
 				f.items = []proto.Item{{ID: "old", Role: "assistant", Kind: proto.KindText, Text: "Previous answer"}}
@@ -47,7 +48,7 @@ func TestScheduledRunImmediateErrorPredatesWatcherBaseline(t *testing.T) {
 				if _, err := s.schedule().RunTask(task, time.Now(), time.Now(), false, false); err != nil {
 					t.Fatal(err)
 				}
-				<-time.After(3 * s.turnPoll)
+				<-time.After(3 * s.schedule().TurnPoll())
 				synctest.Wait()
 				sc := s.schedule().LoadSchedule(context.Background())
 				sc.Mu.Lock()
@@ -69,7 +70,8 @@ func TestScheduledRunWatchTimeoutRecordsFailureWithoutReplay(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := readyHub()
 		s := New(Options{Hub: f, Logf: testLogf(t)})
-		s.turnPoll, s.runRetry = time.Second, time.Second
+		s.schedule().SetTurnPoll(time.Second)
+		s.runRetry = time.Second
 		task := schedule.Task{ID: "timeout", Title: "Long check", Prompt: "Check", Repeat: schedule.RepeatInterval,
 			EveryMinutes: 60, At: time.Now(), Enabled: true, MachineID: "server"}
 		setTasks(s, task)

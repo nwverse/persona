@@ -942,7 +942,7 @@ func scheduledTodoFixture(t *testing.T) (*Service, *fakeHub, Todo) {
 	t.Helper()
 	s, f := newQuietService(t)
 	setTasks(s)
-	s.turnPoll = time.Millisecond
+	s.schedule().SetTurnPoll(time.Millisecond)
 	s.superviseTimes.gather = time.Hour
 	s.todoAskAfter = time.Nanosecond // the escalation's mechanics, not its floor (TestScheduledTodoAskWaitsForTheFloor)
 	todo := Todo{ID: "todo-backfill", Title: "Backfill", Origin: "conv1",

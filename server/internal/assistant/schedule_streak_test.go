@@ -319,7 +319,7 @@ func TestAFailureInAMutedConversationIsStillPushed(t *testing.T) {
 	n := newFakeHub().withMachine()
 	h := newStorelessService(t, n)
 	h.runRetry = 50 * time.Millisecond
-	h.turnPoll = 200 * time.Millisecond
+	h.schedule().SetTurnPoll(200 * time.Millisecond)
 	h.fleet.mutes = &Pins{Spaces: []string{}, Sessions: []string{"server/s1"}}
 	n.items = []proto.Item{{Role: "assistant", Kind: "text", Text: "API Error: 503 upstream attempt budget is exhausted"}}
 	setTasks(h, schedule.Task{ID: "p", Title: "值守", Prompt: "go", Repeat: schedule.RepeatInterval, EveryMinutes: 30, At: time.Now().Add(-time.Minute),
@@ -336,7 +336,7 @@ func TestAFailureInAMutedConversationIsStillPushed(t *testing.T) {
 	}
 	// The turn ends after the first poll saw it working (started after the run went, so the watcher's polls line up).
 	go func() {
-		time.Sleep(3 * h.turnPoll / 2)
+		time.Sleep(3 * h.schedule().TurnPoll() / 2)
 		n.mu.Lock()
 		for i := range n.sessions["server"] {
 			n.sessions["server"][i].Status, n.sessions["server"][i].State = proto.StatusOffline, proto.StateIdle

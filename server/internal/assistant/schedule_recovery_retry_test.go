@@ -102,7 +102,7 @@ func TestScheduledProviderFailureRetriesAtAdvertisedRecoveryTime(t *testing.T) {
 				st := withDelayedWaitCAS(&memStore{})
 				f := newFakeHub().withMachine()
 				s := New(Options{Hub: f, Store: func() Store { return st }, Logf: testLogf(t)})
-				s.turnPoll = time.Second
+				s.schedule().SetTurnPoll(time.Second)
 				now := time.Now().UTC()
 
 				task := schedule.Task{ID: "p", Title: "Example check", Prompt: "Check the example", Repeat: schedule.RepeatInterval,
@@ -134,7 +134,7 @@ func TestScheduledProviderFailureRetriesAtAdvertisedRecoveryTime(t *testing.T) {
 				}()
 				synctest.Wait()
 				// Let waitTurnEnd observe the working turn before it ends with the terminal error.
-				<-time.After(2 * s.turnPoll)
+				<-time.After(2 * s.schedule().TurnPoll())
 				synctest.Wait()
 
 				turnAt := time.Now().UTC()
@@ -147,7 +147,7 @@ func TestScheduledProviderFailureRetriesAtAdvertisedRecoveryTime(t *testing.T) {
 					tc.setupSess(&sess, turnAt, wantRecovery)
 				}
 				f.setSessions("server", sess)
-				<-time.After(3 * s.turnPoll)
+				<-time.After(3 * s.schedule().TurnPoll())
 				synctest.Wait()
 
 				// Confirm the delayed wait was persisted for the recovery window (+ safety margin), not 3 minutes.
@@ -196,7 +196,7 @@ func TestScheduledProviderFailureRetriesAtAdvertisedRecoveryTime(t *testing.T) {
 				sess.Status, sess.State = proto.StatusDone, proto.StateIdle
 				sess.UpdatedAt = time.Now().UTC()
 				f.setSessions("server", sess)
-				<-time.After(3 * s.turnPoll)
+				<-time.After(3 * s.schedule().TurnPoll())
 				synctest.Wait()
 				if got := f.sent(); got != 1 {
 					t.Fatalf("failed retry triggered another send: total sent=%d, want 1", got)
@@ -226,7 +226,7 @@ func testScheduledProviderRecoveryRetrySurvivesRestart(t *testing.T, st Store) {
 	n := newFakeHub().withMachine()
 	first := newServiceOn(t, n, st)
 	first.runRetry = time.Hour
-	first.turnPoll = 50 * time.Millisecond
+	first.schedule().SetTurnPoll(50 * time.Millisecond)
 
 	recovery := time.Now().UTC().Add(45 * time.Minute).Truncate(time.Minute)
 	errText := "API Error: 503 · no account available; an account becomes available again at " +
@@ -282,7 +282,7 @@ func testScheduledProviderRecoveryRetrySurvivesRestart(t *testing.T, st Store) {
 
 	go first.schedule().WatchScheduledRun(run, task, Device{ID: "server", Name: "Example computer"})
 	go func() {
-		<-time.After(2 * first.turnPoll)
+		<-time.After(2 * first.schedule().TurnPoll())
 		n.setItems(proto.Item{ID: "e1", Role: "assistant", Kind: proto.KindText, Text: errText})
 		n.setSessions("server", proto.Session{SessionID: "s1", MachineID: "server", Status: proto.StatusDone, State: proto.StateIdle,
 			Assistant: true, Cwd: "/home/me/.persona/assistant", LastText: errText, TurnError: errText,
@@ -319,7 +319,7 @@ func testScheduledProviderRecoveryRetrySurvivesRestart(t *testing.T, st Store) {
 	t.Cleanup(stop)
 	second := newServiceOn(t, n, st)
 	second.runRetry = time.Hour
-	second.turnPoll = 20 * time.Millisecond
+	second.schedule().SetTurnPoll(20 * time.Millisecond)
 	go second.Run(runCtx)
 
 	select {
@@ -367,7 +367,7 @@ func TestScheduledProviderRecoveryPendingTransientWakeNeverReplays(t *testing.T)
 		st := withDelayedWaitCAS(&memStore{})
 		f := newFakeHub().withMachine()
 		s := New(Options{Hub: f, Store: func() Store { return st }, Logf: testLogf(t)})
-		s.turnPoll = time.Second
+		s.schedule().SetTurnPoll(time.Second)
 		now := time.Now().UTC()
 		errText := "API Error: 503 Service Unavailable (Retry-After: 1800)"
 
@@ -410,7 +410,7 @@ func TestScheduledProviderRecoveryPendingTransientWakeNeverReplays(t *testing.T)
 			Assistant: true, LastText: "Recovered answer", UpdatedAt: time.Now().UTC()})
 		select {
 		case <-done:
-		case <-time.After(10 * s.turnPoll):
+		case <-time.After(10 * s.schedule().TurnPoll()):
 			t.Fatal("watcher did not exit after transient recovery succeeded")
 		}
 		synctest.Wait()
@@ -498,7 +498,7 @@ func TestScheduledProviderFailureFallbackOnMissingMalformedOrPastMetadata(t *tes
 				st := withDelayedWaitCAS(&memStore{})
 				f := newFakeHub().withMachine()
 				s := New(Options{Hub: f, Store: func() Store { return st }, Logf: testLogf(t)})
-				s.turnPoll = time.Second
+				s.schedule().SetTurnPoll(time.Second)
 				now := time.Now().UTC()
 				errText := tc.errText(now)
 
@@ -522,7 +522,7 @@ func TestScheduledProviderFailureFallbackOnMissingMalformedOrPastMetadata(t *tes
 					close(done)
 				}()
 				synctest.Wait()
-				<-time.After(2 * s.turnPoll)
+				<-time.After(2 * s.schedule().TurnPoll())
 				synctest.Wait()
 
 				sess.Status, sess.State = proto.StatusDone, proto.StateIdle
@@ -532,7 +532,7 @@ func TestScheduledProviderFailureFallbackOnMissingMalformedOrPastMetadata(t *tes
 					tc.setupSess(&sess, sess.UpdatedAt)
 				}
 				f.setSessions("server", sess)
-				<-time.After(3 * s.turnPoll)
+				<-time.After(3 * s.schedule().TurnPoll())
 				synctest.Wait()
 
 				// No durable recovery-time wait should have been created.
@@ -565,7 +565,7 @@ func TestScheduledProviderFailureFallbackOnMissingMalformedOrPastMetadata(t *tes
 				sess.LastText, sess.TurnError, sess.TurnErrorKind, sess.TurnErrorResetsAt = "Done", "", "", nil
 				sess.UpdatedAt = time.Now().UTC()
 				f.setSessions("server", sess)
-				<-time.After(3 * s.turnPoll)
+				<-time.After(3 * s.schedule().TurnPoll())
 				synctest.Wait()
 			})
 		})
@@ -580,7 +580,7 @@ func TestScheduledProviderRecoveryRetainsTaskRevalidationOnMissingSession(t *tes
 		st := withDelayedWaitCAS(&memStore{})
 		f := newFakeHub().withMachine()
 		s := New(Options{Hub: f, Store: func() Store { return st }, Logf: testLogf(t)})
-		s.turnPoll = time.Second
+		s.schedule().SetTurnPoll(time.Second)
 		now := time.Now().UTC().Truncate(time.Minute)
 		recovery := now.Add(30 * time.Minute)
 		errText := "API Error: 503 available again at " + recovery.Format("2006-01-02 15:04") + " UTC"
@@ -630,12 +630,12 @@ func TestScheduledProviderRecoveryRetainsTaskRevalidationOnMissingSession(t *tes
 			close(done)
 		}()
 		synctest.Wait()
-		<-time.After(2 * s.turnPoll)
+		<-time.After(2 * s.schedule().TurnPoll())
 		synctest.Wait()
 
 		f.setSessions("server", proto.Session{SessionID: "s1", MachineID: "server", Status: proto.StatusDone, State: proto.StateIdle,
 			Assistant: true, LastText: errText, TurnError: errText, UpdatedAt: now})
-		<-time.After(3 * s.turnPoll)
+		<-time.After(3 * s.schedule().TurnPoll())
 		synctest.Wait()
 
 		// Confirm durable wait was created even though session lookup was hidden.

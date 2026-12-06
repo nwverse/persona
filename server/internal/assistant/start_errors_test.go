@@ -134,7 +134,7 @@ func TestTaskTurnEndingNotLoggedInFails(t *testing.T) {
 	n := newFakeHub().withMachine()
 	h := newStorelessService(t, n)
 	h.runRetry = time.Hour // the retry is another test's
-	h.turnPoll = 200 * time.Millisecond
+	h.schedule().SetTurnPoll(200 * time.Millisecond)
 	n.items = []proto.Item{{Role: "assistant", Kind: "text", Text: "Not logged in · Please run /login"}}
 	setTasks(h, schedule.Task{ID: "p", Title: "早报", Prompt: "go", Repeat: schedule.RepeatInterval, EveryMinutes: 30, At: time.Now().Add(-time.Minute), Enabled: true, MachineID: "server", CreatedBy: "assistant"})
 	n.setSessions("server", proto.Session{SessionID: "s1", Status: proto.StatusWorking, State: proto.StateWorking, Assistant: true,
@@ -144,7 +144,7 @@ func TestTaskTurnEndingNotLoggedInFails(t *testing.T) {
 	}
 	// The turn ends after the first poll saw it working (started after the run went, so the watcher's polls line up).
 	go func() {
-		time.Sleep(3 * h.turnPoll / 2)
+		time.Sleep(3 * h.schedule().TurnPoll() / 2)
 		n.mu.Lock()
 		for i := range n.sessions["server"] {
 			n.sessions["server"][i].Status, n.sessions["server"][i].State = proto.StatusOffline, proto.StateIdle

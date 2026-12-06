@@ -242,7 +242,7 @@ func TestSessionBusyLeavesOutOnlyManagerCards(t *testing.T) {
 // (its state draft closed, schedule_run_quiet refused). The conversation's own question still ends the watch at once.
 func TestTurnWatchGoesOnPastManagerCards(t *testing.T) {
 	r := newManagerCardRun(t)
-	r.s.turnPoll = 10 * time.Millisecond
+	r.s.schedule().SetTurnPoll(10 * time.Millisecond)
 	sid := r.stopped.SessionID
 	r.openManagerCard(t, sessionReviewTool)
 	working := r.stopped

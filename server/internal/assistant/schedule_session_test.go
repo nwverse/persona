@@ -418,7 +418,7 @@ func TestTaskTurnEndingInAnErrorFailsAndRetriesOnce(t *testing.T) {
 				n.items = []proto.Item{{Role: "assistant", Kind: "text", Text: "API Error: 503 upstream attempt budget is exhausted"}}
 			}
 			h.runRetry = 50 * time.Millisecond
-			h.turnPoll = 200 * time.Millisecond
+			h.schedule().SetTurnPoll(200 * time.Millisecond)
 			setTasks(h, schedule.Task{ID: "p", Title: "值守", Prompt: "go", Repeat: schedule.RepeatInterval, EveryMinutes: 30, At: time.Now().Add(-time.Minute), Enabled: true, MachineID: "server", CreatedBy: "assistant"})
 
 			// The turn runs, then ends: the watcher sees working and then idle.
@@ -429,7 +429,7 @@ func TestTaskTurnEndingInAnErrorFailsAndRetriesOnce(t *testing.T) {
 			}
 			// The turn ends after the first poll saw it working (started after the run went, so the watcher's polls line up).
 			go func() {
-				time.Sleep(3 * h.turnPoll / 2)
+				time.Sleep(3 * h.schedule().TurnPoll() / 2)
 				n.mu.Lock()
 				for i := range n.sessions["server"] {
 					n.sessions["server"][i].Status, n.sessions["server"][i].State = proto.StatusOffline, proto.StateIdle
@@ -496,7 +496,7 @@ func testTaskSilentTurnFailsAndRetriesOnce(t *testing.T, prompt string, selected
 	n := newFakeHub().withMachine()
 	h := newStorelessService(t, n)
 	h.runRetry = 50 * time.Millisecond
-	h.turnPoll = 200 * time.Millisecond
+	h.schedule().SetTurnPoll(200 * time.Millisecond)
 	setTasks(h)
 	requestBody := map[string]any{"title": "早报", "repeat": "interval", "every_minutes": 30, "enabled": true}
 	if selected {
@@ -535,7 +535,7 @@ func testTaskSilentTurnFailsAndRetriesOnce(t *testing.T, prompt string, selected
 		proto.Item{ID: "a1", Role: "assistant", Kind: proto.KindText})
 	// The turn ends after the first poll saw it working (started after the run went, so the watcher's polls line up).
 	go func() {
-		time.Sleep(3 * h.turnPoll / 2)
+		time.Sleep(3 * h.schedule().TurnPoll() / 2)
 		n.mu.Lock()
 		for i := range n.sessions["server"] {
 			n.sessions["server"][i].Status, n.sessions["server"][i].State = proto.StatusOffline, proto.StateIdle
@@ -629,7 +629,7 @@ func TestTaskPromptOnlyTurnIsNotJudgedSilent(t *testing.T) {
 	n := newFakeHub().withMachine()
 	h := newStorelessService(t, n)
 	h.runRetry = 50 * time.Millisecond
-	h.turnPoll = 200 * time.Millisecond
+	h.schedule().SetTurnPoll(200 * time.Millisecond)
 	setTasks(h, schedule.Task{ID: "p", Title: "早报", Prompt: "给我今天的早报", Repeat: schedule.RepeatInterval, EveryMinutes: 30, At: time.Now().Add(-time.Minute), Enabled: true, MachineID: "server", CreatedBy: "assistant"})
 	n.setSessions("server", proto.Session{SessionID: "s1", Status: proto.StatusIdle, State: proto.StateIdle, Assistant: true,
 		Cwd: "/home/me/.persona/assistant"})
@@ -637,10 +637,10 @@ func TestTaskPromptOnlyTurnIsNotJudgedSilent(t *testing.T) {
 		t.Fatal(err)
 	}
 	go func() {
-		time.Sleep(h.turnPoll / 2) // before the first poll
+		time.Sleep(h.schedule().TurnPoll() / 2) // before the first poll
 		n.setItems(proto.Item{ID: "u1", Role: "user", Kind: proto.KindText, Text: "⏰ 早报（定时任务）\n\n给我今天的早报"})
 	}()
-	time.Sleep(6 * h.turnPoll) // the watcher has seen the changed item and read the turn
+	time.Sleep(6 * h.schedule().TurnPoll()) // the watcher has seen the changed item and read the turn
 	sc := h.schedule().LoadSchedule(context.Background())
 	sc.Mu.Lock()
 	failed := slices.ContainsFunc(sc.Runs, func(r schedule.ScheduleRun) bool { return r.RefID == "p" && r.Status == schedule.RunFailed })
@@ -663,7 +663,7 @@ func TestTaskFlapMidTurnIsNotJudgedSilent(t *testing.T) {
 	n := newFakeHub().withMachine()
 	h := newStorelessService(t, n)
 	h.runRetry = 50 * time.Millisecond
-	h.turnPoll = 200 * time.Millisecond
+	h.schedule().SetTurnPoll(200 * time.Millisecond)
 	// No items yet when the run is sent: the watcher's "before" is the empty conversation, so the prompt landing
 	// changes the last item, which is what made the old order end the wait on the first idle poll.
 	setTasks(h, schedule.Task{ID: "p", Title: "早报", Prompt: "给我今天的早报", Repeat: schedule.RepeatInterval, EveryMinutes: 30, At: time.Now().Add(-time.Minute), Enabled: true, MachineID: "server", CreatedBy: "assistant"})
@@ -675,14 +675,14 @@ func TestTaskFlapMidTurnIsNotJudgedSilent(t *testing.T) {
 		t.Fatal(err)
 	}
 	go func() {
-		time.Sleep(3 * h.turnPoll / 2) // after the first poll saw it working: the prompt and thinking land, and it flaps idle
+		time.Sleep(3 * h.schedule().TurnPoll() / 2) // after the first poll saw it working: the prompt and thinking land, and it flaps idle
 		n.setItems(proto.Item{ID: "u1", Role: "user", Kind: proto.KindText, Text: "⏰ 早报（定时任务）\n\n给我今天的早报"},
 			proto.Item{ID: "t1", Role: "assistant", Kind: proto.KindThinking, Text: "先看日历"})
 		n.setSessions("server", idle)
-		time.Sleep(h.turnPoll) // one poll reads it idle
+		time.Sleep(h.schedule().TurnPoll()) // one poll reads it idle
 		n.setSessions("server", working)
 	}()
-	time.Sleep(10 * h.turnPoll)
+	time.Sleep(10 * h.schedule().TurnPoll())
 	sc := h.schedule().LoadSchedule(context.Background())
 	sc.Mu.Lock()
 	failed := slices.ContainsFunc(sc.Runs, func(r schedule.ScheduleRun) bool { return r.RefID == "p" && r.Status == schedule.RunFailed })
@@ -726,7 +726,7 @@ func TestTaskSwitchedOffOrDeletedAfterFailureIsNotRetried(t *testing.T) {
 			n := newFakeHub().withMachine()
 			h := newStorelessService(t, n)
 			h.runRetry = 50 * time.Millisecond
-			h.turnPoll = 200 * time.Millisecond
+			h.schedule().SetTurnPoll(200 * time.Millisecond)
 			n.items = []proto.Item{{Role: "assistant", Kind: "text", Text: "API Error: 503 upstream attempt budget is exhausted"}}
 			setTasks(h, schedule.Task{ID: "p", Title: "值守", Prompt: "go", Repeat: schedule.RepeatInterval, EveryMinutes: 30, At: time.Now().Add(-time.Minute), Enabled: true, MachineID: "server", CreatedBy: "assistant"})
 			n.setSessions("server", proto.Session{SessionID: "s1", Status: proto.StatusWorking, State: proto.StateWorking, Assistant: true,
@@ -736,7 +736,7 @@ func TestTaskSwitchedOffOrDeletedAfterFailureIsNotRetried(t *testing.T) {
 			}
 			tc.undo(t, h) // while the turn still runs: before the watcher can retry
 			// The turn ends: the watcher sees working, then idle.
-			time.Sleep(3 * h.turnPoll / 2)
+			time.Sleep(3 * h.schedule().TurnPoll() / 2)
 			n.mu.Lock()
 			for i := range n.sessions["server"] {
 				n.sessions["server"][i].Status, n.sessions["server"][i].State = proto.StatusOffline, proto.StateIdle
@@ -776,7 +776,7 @@ func TestTaskFailingBeforeTheWatcherSeesItWorking(t *testing.T) {
 	n := newFakeHub().withMachine()
 	h := newStorelessService(t, n)
 	h.runRetry = 50 * time.Millisecond
-	h.turnPoll = 200 * time.Millisecond
+	h.schedule().SetTurnPoll(200 * time.Millisecond)
 	setTasks(h, schedule.Task{ID: "p", Title: "值守", Prompt: "go", Repeat: schedule.RepeatInterval, EveryMinutes: 30, At: time.Now().Add(-time.Minute), Enabled: true, MachineID: "server", CreatedBy: "assistant"})
 	n.items = []proto.Item{{ID: "before", Role: "assistant", Kind: "text", Text: "old"}}
 	n.setSessions("server", proto.Session{SessionID: "s1", Status: proto.StatusOffline, State: proto.StateIdle, Assistant: true,

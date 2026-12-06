@@ -296,7 +296,8 @@ func TestScheduleRunQuietWatcherRecordsTheRun(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				f := newFakeHub().withMachine()
 				s := New(Options{Hub: f, Logf: testLogf(t)})
-				s.turnPoll, s.runRetry = time.Second, time.Minute
+				s.schedule().SetTurnPoll(time.Second)
+				s.runRetry = time.Minute
 				x := newQuietFixture(t, s, f, nil)
 				if c.quiet {
 					if err := x.callQuiet(t, "CI on main passed"); err != nil {
@@ -313,7 +314,7 @@ func TestScheduleRunQuietWatcherRecordsTheRun(t *testing.T) {
 					close(ended)
 				}()
 				synctest.Wait()
-				<-time.After(2 * s.turnPoll)
+				<-time.After(2 * s.schedule().TurnPoll())
 				synctest.Wait()
 				items := []proto.Item{quietReply("CI on main passed.")}
 				if c.quiet {
@@ -327,7 +328,7 @@ func TestScheduleRunQuietWatcherRecordsTheRun(t *testing.T) {
 				x.end(done, items...)
 				select {
 				case <-ended:
-				case <-time.After(10 * s.turnPoll):
+				case <-time.After(10 * s.schedule().TurnPoll()):
 					t.Fatal("the watcher did not end")
 				}
 				got := runByID(t, s, run.ID)

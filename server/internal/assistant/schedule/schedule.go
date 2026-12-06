@@ -3822,8 +3822,8 @@ func silentRun(items []proto.Item, t Task, ran bool) bool {
 	return scheduledrun.SilentRun(items, t.promptRunID, body, ran)
 }
 
-// TurnPollInterval is how often waitTurnEnd reads the turn (Service.turnPoll shortens it in tests, for the same
-// reason as runRetryDelay).
+// TurnPollInterval is how often waitTurnEnd reads the turn (turnPoll shortens it in tests, for the same reason as
+// RunRetryDelay).
 const TurnPollInterval = 2 * time.Second
 
 // WaitTurnEnd waits until the sent turn is over; ended is false when ctx ended, ran says the turn was seen working.
@@ -3865,8 +3865,8 @@ func (h scheduledRunTurnHost) TransientRetryPending(ctx context.Context, machine
 
 func (c *Component) WaitTurnEndTracked(ctx context.Context, machine, sid string, onReady func(), rebuilt bool, baselines ...scheduledrun.Baseline) (ended, ran bool) {
 	poll := TurnPollInterval
-	if c.host.TurnPoll() > 0 {
-		poll = c.host.TurnPoll()
+	if c.turnPoll > 0 {
+		poll = c.turnPoll
 	}
 	var baseline scheduledrun.Baseline
 	if len(baselines) > 0 {

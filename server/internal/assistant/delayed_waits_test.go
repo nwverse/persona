@@ -58,7 +58,7 @@ func TestRestoredScheduledRetryKeepsDeadline(t *testing.T) {
 		t.Fatal(err)
 	}
 	second := newServiceOn(t, n, st)
-	second.turnPoll = 10 * time.Millisecond
+	second.schedule().SetTurnPoll(10 * time.Millisecond)
 	sent := make(chan map[string]any, 2)
 	n.mu.Lock()
 	n.onAssistantSend = func(_ *fakeHub, p map[string]any) { sent <- p }
@@ -184,7 +184,8 @@ func TestClaimedScheduledRetryRecoversUnknownWithoutResend(t *testing.T) {
 func TestDispatchedScheduledRetrySurvivesRestartUntilWatchCompletes(t *testing.T) {
 	st := withDelayedWaitCAS(&memStore{})
 	first, n, w := newDelayedRetryFixture(t, st)
-	first.turnPoll, first.runRetry = 10*time.Millisecond, time.Hour
+	first.schedule().SetTurnPoll(10 * time.Millisecond)
+	first.runRetry = time.Hour
 	ctx1, cancel1 := context.WithCancel(context.Background())
 	t.Cleanup(cancel1)
 	first.running.Store(&ctx1)
@@ -210,7 +211,8 @@ func TestDispatchedScheduledRetrySurvivesRestartUntilWatchCompletes(t *testing.T
 	n.setSessions("server", proto.Session{MachineID: "server", SessionID: "s1", Assistant: true, Cwd: "/assistant",
 		Status: proto.StatusDone, State: proto.StateIdle, LastText: errText, TurnError: errText, UpdatedAt: time.Now()})
 	second := newServiceOn(t, n, st)
-	second.turnPoll, second.runRetry = 10*time.Millisecond, time.Hour
+	second.schedule().SetTurnPoll(10 * time.Millisecond)
+	second.runRetry = time.Hour
 	if !second.schedule().RestoreDelayedWaits(context.Background()) {
 		t.Fatal("replacement manager could not restore the retry watcher")
 	}
@@ -259,7 +261,8 @@ func TestRecordedScheduledRetryBeforeWatchSurvivesRestart(t *testing.T) {
 		Status: proto.StatusDone, State: proto.StateIdle, LastText: errText, TurnError: errText, UpdatedAt: startedAt})
 
 	second := newServiceOn(t, n, st)
-	second.turnPoll, second.runRetry = 10*time.Millisecond, time.Hour
+	second.schedule().SetTurnPoll(10 * time.Millisecond)
+	second.runRetry = time.Hour
 	if !second.schedule().RestoreDelayedWaits(context.Background()) {
 		t.Fatal("replacement manager could not recover the recorded retry")
 	}
@@ -470,7 +473,7 @@ func TestScheduledRetryStopAfterClaimReleasesWithoutSending(t *testing.T) {
 						Status: proto.StatusDone, State: proto.StateIdle, LastText: "Done", UpdatedAt: time.Now()}}
 				}
 				second := newServiceOn(t, n, st)
-				second.turnPoll = 10 * time.Millisecond
+				second.schedule().SetTurnPoll(10 * time.Millisecond)
 				second.schedule().RestoreDelayedWaits(context.Background())
 				waitFor(t, "the successor to execute the released retry once", func() bool {
 					doc, err := second.schedule().ReadDelayedWaits(context.Background())

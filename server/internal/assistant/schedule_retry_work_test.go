@@ -55,7 +55,7 @@ func TestRestoredScheduledRetryRearmsOnWorkReadError(t *testing.T) {
 			st := &scheduledRetryWorkStore{delayedWaitTestStore: &delayedWaitTestStore{Store: &memStore{}}, workStore: &workMemStore{}}
 			_, node, w := newDelayedRetryFixture(t, st)
 			next := newServiceOn(t, node, st)
-			next.turnPoll = 10 * time.Millisecond
+			next.schedule().SetTurnPoll(10 * time.Millisecond)
 			if phase == "after claim" {
 				// The first validation sees a working turn. It ends before cancellation is revalidated under the claim.
 				var firstRead atomic.Bool

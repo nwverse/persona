@@ -365,8 +365,6 @@ func (h scheduleHost) TrainingChat(ctx context.Context, day string) (SessionRef,
 
 func (h scheduleHost) TransientTriageOn(ctx context.Context) bool { return h.transientTriageOn(ctx) }
 
-func (h scheduleHost) TurnPoll() time.Duration { return h.turnPoll }
-
 func (h scheduleHost) UserOpened(ctx context.Context, id string) bool { return h.userOpened(ctx, id) }
 
 func (h scheduleHost) ValidateScheduleTodo(ctx context.Context, self string, id *string) error {

@@ -24,3 +24,10 @@ func (c *Component) SetRetryNow(now func() time.Time) { c.retryNow = now }
 // SetFailureNoticeNow has failure-notice settlement and backoff read now instead of time.Now
 // (schedule_failure_notices.go).
 func (c *Component) SetFailureNoticeNow(now func() time.Time) { c.failureNoticeNow = now }
+
+// SetTurnPoll has a run's watcher read its turn every d instead of every TurnPollInterval (waitTurnEndTracked,
+// waitRunBackground).
+func (c *Component) SetTurnPoll(d time.Duration) { c.turnPoll = d }
+
+// TurnPoll is the poll SetTurnPoll set (0: TurnPollInterval), which the tests' waits are multiples of.
+func (c *Component) TurnPoll() time.Duration { return c.turnPoll }

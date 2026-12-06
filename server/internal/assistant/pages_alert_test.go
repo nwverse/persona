@@ -177,7 +177,7 @@ func TestWatchAlertTextDeepLinkAndInvalidations(t *testing.T) {
 // and never enter the card ledger.
 func TestWatchNothingElsePushes(t *testing.T) {
 	s, hub, database := pagesTestService(t)
-	s.turnPoll = 10 * time.Millisecond
+	s.schedule().SetTurnPoll(10 * time.Millisecond)
 	ctx := context.Background()
 	beforeLedger := cardsToday(t, s)[cardPageAlert].N
 	now := time.Now().UTC()

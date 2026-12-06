@@ -377,7 +377,8 @@ func briefRetryRun(t *testing.T, succeedRetry bool) (*Service, *fakeHub, *briefF
 	capture := briefFallbackCapture(f)
 	s := newServiceOn(t, f, &memStore{})
 	initBriefFallbackState(s)
-	s.runRetry, s.turnPoll = 100*time.Millisecond, 20*time.Millisecond
+	s.runRetry = 100 * time.Millisecond
+	s.schedule().SetTurnPoll(20 * time.Millisecond)
 	setTasks(s, schedule.Task{ID: "morning", Title: "Morning briefing", Prompt: "Give me the briefing", Repeat: schedule.RepeatInterval,
 		EveryMinutes: 30, At: time.Now().Add(-time.Minute), Enabled: true, MachineID: "server", CreatedBy: "assistant", Facts: true})
 	f.setItems(proto.Item{ID: "u1", Role: "user", Kind: proto.KindText, Text: "⏰ Morning briefing"},

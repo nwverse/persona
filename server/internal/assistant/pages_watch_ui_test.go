@@ -295,7 +295,7 @@ func TestWatchManualRefreshLifecycleRateLimitAndTiming(t *testing.T) {
 		logs = append(logs, fmt.Sprintf(format, args...))
 		logMu.Unlock()
 	})
-	s.turnPoll = 10 * time.Millisecond
+	s.schedule().SetTurnPoll(10 * time.Millisecond)
 	ctx := context.Background()
 	now := time.Now().UTC()
 

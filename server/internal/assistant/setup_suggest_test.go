@@ -676,7 +676,8 @@ func TestScheduledRunEndTellsTheSetupBlock(t *testing.T) {
 			f := newFakeHub().withMachine()
 			st := ruleStore{&memStore{}}
 			s := New(Options{Hub: f, Logf: testLogf(t), Store: func() Store { return st }})
-			s.turnPoll, s.runRetry = time.Second, time.Hour
+			s.schedule().SetTurnPoll(time.Second)
+			s.runRetry = time.Hour
 			task := schedule.Task{ID: "morning", Title: "Morning", Prompt: "Brief me", Repeat: schedule.RepeatDaily, Time: "08:00", Enabled: true,
 				MachineID: "server", Facts: true}
 			setTasks(s, task)
@@ -692,7 +693,7 @@ func TestScheduledRunEndTellsTheSetupBlock(t *testing.T) {
 				close(done)
 			}()
 			synctest.Wait()
-			<-time.After(2 * s.turnPoll)
+			<-time.After(2 * s.schedule().TurnPoll())
 			ended := proto.Session{SessionID: "s1", Status: proto.StatusDone, State: proto.StateIdle, Assistant: true, UpdatedAt: time.Now()}
 			f.items = append(f.items, proto.Item{ID: "answer", Role: "assistant", Kind: proto.KindText, Text: "Good morning"})
 			if failed {
@@ -701,7 +702,7 @@ func TestScheduledRunEndTellsTheSetupBlock(t *testing.T) {
 			f.setSessions("server", ended)
 			select {
 			case <-done:
-			case <-time.After(20 * s.turnPoll):
+			case <-time.After(20 * s.schedule().TurnPoll()):
 				t.Fatal("the watch did not end")
 			}
 			synctest.Wait()

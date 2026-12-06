@@ -159,7 +159,7 @@ func TestTaskStateFiveFreshRunsCarryOnlyNewFindings(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		node := newFakeHub().withMachine()
 		s := New(Options{Hub: node, Logf: testLogf(t)})
-		s.turnPoll = time.Second
+		s.schedule().SetTurnPoll(time.Second)
 		s.runRetry = time.Minute
 		setTasks(s, schedule.Task{
 			ID: "patrol", Title: "Patrol", Prompt: "Report only new issues", Repeat: schedule.RepeatInterval,
@@ -188,7 +188,7 @@ func TestTaskStateFiveFreshRunsCarryOnlyNewFindings(t *testing.T) {
 			node.setItems(user)
 			node.setSessions("server", proto.Session{SessionID: session.SessionID, Status: proto.StatusWorking, State: proto.StateWorking})
 			synctest.Wait()
-			<-time.After(2 * s.turnPoll)
+			<-time.After(2 * s.schedule().TurnPoll())
 			synctest.Wait()
 			note := fmt.Sprintf("last reported #%d", issue)
 			args, _ := json.Marshal(map[string]string{"run_key": key, "text": note})
@@ -201,7 +201,7 @@ func TestTaskStateFiveFreshRunsCarryOnlyNewFindings(t *testing.T) {
 			}
 			node.setItems(user, proto.Item{ID: "report", Role: "assistant", Kind: proto.KindText, Text: fmt.Sprintf("New issue #%d", issue)})
 			node.setSessions("server", proto.Session{SessionID: session.SessionID, Status: proto.StatusDone, State: proto.StateIdle})
-			<-time.After(3 * s.turnPoll)
+			<-time.After(3 * s.schedule().TurnPoll())
 			synctest.Wait()
 			task, _ := taskByID(s, "patrol")
 			if task.StateNote == nil || task.StateNote.Text != note || task.StateNote.Revision != uint64(issue-100) {
@@ -291,7 +291,7 @@ func TestTaskStateRunGoesOnAfterItsBackgroundWork(t *testing.T) {
 		node := newFakeHub().withMachine()
 		node.pageTurns = true
 		s := New(Options{Hub: node, Logf: testLogf(t)})
-		s.turnPoll = time.Second
+		s.schedule().SetTurnPoll(time.Second)
 		s.runRetry = time.Minute
 		setTasks(s, schedule.Task{ID: "patrol", Title: "Patrol", Prompt: "Report only new issues", Repeat: schedule.RepeatInterval, EveryMinutes: 120, Enabled: true})
 		earlier := schedule.Task{ID: "patrol", Repeat: schedule.RepeatInterval}
@@ -325,14 +325,14 @@ func TestTaskStateRunGoesOnAfterItsBackgroundWork(t *testing.T) {
 		node.setItems(items...)
 		node.setSessions("server", working)
 		synctest.Wait()
-		<-time.After(2 * s.turnPoll)
+		<-time.After(2 * s.schedule().TurnPoll())
 		synctest.Wait()
 
 		// The turn ends; the subagent runs on.
 		items = append(items, proto.Item{ID: "wait", Role: "assistant", Kind: proto.KindText, Text: "Waiting for the subagent."})
 		node.setItems(items...)
 		node.setSessions("server", idle)
-		<-time.After(20 * s.turnPoll)
+		<-time.After(20 * s.schedule().TurnPoll())
 		synctest.Wait()
 		s.schedule().SchedState().Mu.Lock()
 		_, open := s.schedule().SchedState().StateDrafts[key]
@@ -349,7 +349,7 @@ func TestTaskStateRunGoesOnAfterItsBackgroundWork(t *testing.T) {
 			proto.Item{ID: "thanks", Role: "assistant", Kind: proto.KindText, Text: "Noted."},
 		)
 		node.setItems(items...)
-		<-time.After(6 * s.turnPoll) // idle again in between: the subagent has not reported back, the run goes on
+		<-time.After(6 * s.schedule().TurnPoll()) // idle again in between: the subagent has not reported back, the run goes on
 		synctest.Wait()
 		items = append(items, proto.Item{ID: "notice", Role: "system", Kind: proto.KindNotice, Wake: true, Text: "subagent finished",
 			Task: &proto.TaskNote{Kind: "agent", Status: "completed", TaskID: "a1", ToolUseID: "toolu_a1"}})
@@ -373,7 +373,7 @@ func TestTaskStateRunGoesOnAfterItsBackgroundWork(t *testing.T) {
 		items = append(items, proto.Item{ID: "report", Role: "assistant", Kind: proto.KindText, Text: "New issue #101"})
 		node.setItems(items...)
 		node.setSessions("server", idle)
-		<-time.After(4 * s.turnPoll)
+		<-time.After(4 * s.schedule().TurnPoll())
 		synctest.Wait()
 		task, _ := taskByID(s, "patrol")
 		if task.StateNote == nil || task.StateNote.Text != "last reported #101" {
@@ -391,7 +391,7 @@ func TestTaskStateStagedBeforeTheStopIsSavedAtTheStop(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		node := newFakeHub().withMachine()
 		s := New(Options{Hub: node, Logf: testLogf(t)})
-		s.turnPoll = time.Second
+		s.schedule().SetTurnPoll(time.Second)
 		s.runRetry = time.Minute
 		setTasks(s, schedule.Task{ID: "patrol", Title: "Patrol", Prompt: "Report only new issues", Repeat: schedule.RepeatInterval, EveryMinutes: 120, Enabled: true})
 		session, err := runNow(t, s, "patrol")
@@ -409,7 +409,7 @@ func TestTaskStateStagedBeforeTheStopIsSavedAtTheStop(t *testing.T) {
 		node.setItems(items...)
 		node.setSessions("server", proto.Session{SessionID: session.SessionID, Assistant: true, Status: proto.StatusWorking, State: proto.StateWorking})
 		synctest.Wait()
-		<-time.After(2 * s.turnPoll)
+		<-time.After(2 * s.schedule().TurnPoll())
 		synctest.Wait()
 		args, _ := json.Marshal(map[string]string{"run_key": key, "text": "cursor 7"})
 		if _, err := s.runTool(t.Context(), "server", session.SessionID, "schedule_state_set", args); err != nil {
@@ -417,7 +417,7 @@ func TestTaskStateStagedBeforeTheStopIsSavedAtTheStop(t *testing.T) {
 		}
 		node.setItems(append(items, proto.Item{ID: "done", Role: "assistant", Kind: proto.KindText, Text: "Done; the command runs on."})...)
 		node.setSessions("server", proto.Session{SessionID: session.SessionID, Assistant: true, Status: proto.StatusDone, State: proto.StateUnread})
-		<-time.After(4 * s.turnPoll)
+		<-time.After(4 * s.schedule().TurnPoll())
 		synctest.Wait()
 		if task, _ := taskByID(s, "patrol"); task.StateNote == nil || task.StateNote.Text != "cursor 7" {
 			t.Fatalf("a run that staged before its stop was not saved at the stop: %+v", task.StateNote)
@@ -433,7 +433,8 @@ func TestScheduledWatchStaysOpenDuringMidTurnItems(t *testing.T) {
 			prep(node)
 		}
 		s := New(Options{Hub: node, Logf: testLogf(t)})
-		s.turnPoll, s.runRetry = time.Second, time.Minute
+		s.schedule().SetTurnPoll(time.Second)
+		s.runRetry = time.Minute
 		setSettings(t, s, func(v *Settings) { v.Main, v.MachineID = "main-1", "server" })
 		setTasks(s, task)
 		sess, err := runNow(t, s, task.ID)
@@ -455,11 +456,11 @@ func TestScheduledWatchStaysOpenDuringMidTurnItems(t *testing.T) {
 			})
 			node.setItems(pItem, proto.Item{ID: "sys-1", Role: "system", Kind: "system", Text: "session ready"})
 			synctest.Wait()
-			<-time.After(3 * s.turnPoll)
+			<-time.After(3 * s.schedule().TurnPoll())
 			node.setItems(pItem, proto.Item{ID: "th-1", Role: "assistant", Kind: proto.KindThinking, Text: "checking"})
-			<-time.After(3 * s.turnPoll)
+			<-time.After(3 * s.schedule().TurnPoll())
 			node.setItems(pItem, proto.Item{ID: "tu-1", Role: "assistant", Kind: proto.KindToolUse, ToolName: "Bash", ToolUseID: "c1"})
-			<-time.After(4 * s.turnPoll)
+			<-time.After(4 * s.schedule().TurnPoll())
 			synctest.Wait()
 			if _, err := s.runTool(t.Context(), "server", sess.SessionID, "schedule_state_set", mergedRunArgs(key, "cursor-v2")); err != nil {
 				t.Fatalf("schedule_state_set rejected while turn was running tools: %v", err)
@@ -469,7 +470,7 @@ func TestScheduledWatchStaysOpenDuringMidTurnItems(t *testing.T) {
 				proto.Item{ID: "tr-1", Role: "user", Kind: proto.KindToolResult, ToolUseID: "c1", Text: "ok"},
 				proto.Item{ID: "a-final", Role: "assistant", Kind: proto.KindText, Text: "Summary ready."},
 			)
-			<-time.After(4 * s.turnPoll)
+			<-time.After(4 * s.schedule().TurnPoll())
 			synctest.Wait()
 			if got, _ := taskByID(s, task.ID); got.StateNote == nil || got.StateNote.Text != "cursor-v2" || got.StateNote.Revision != 1 {
 				t.Fatalf("state note not committed after stale-status turn finished: %+v", got.StateNote)
@@ -485,12 +486,12 @@ func TestScheduledWatchStaysOpenDuringMidTurnItems(t *testing.T) {
 			})
 			node.setItems(pItem, proto.Item{ID: "narr-1", Role: "assistant", Kind: proto.KindText, Text: "Checking now."})
 			synctest.Wait()
-			<-time.After(s.turnPoll)
+			<-time.After(s.schedule().TurnPoll())
 			node.setItems(pItem,
 				proto.Item{ID: "narr-1", Role: "assistant", Kind: proto.KindText, Text: "Checking now."},
 				proto.Item{ID: "tu-2", Role: "assistant", Kind: proto.KindToolUse, ToolName: "Bash", ToolUseID: "c2"},
 			)
-			<-time.After(3 * s.turnPoll)
+			<-time.After(3 * s.schedule().TurnPoll())
 			synctest.Wait()
 			if _, err := s.runTool(t.Context(), "server", sess.SessionID, "schedule_state_set", mergedRunArgs(key, "digest-2")); err != nil {
 				t.Fatalf("schedule_state_set rejected after narration+tool_use: %v", err)
@@ -501,7 +502,7 @@ func TestScheduledWatchStaysOpenDuringMidTurnItems(t *testing.T) {
 				proto.Item{ID: "tr-2", Role: "user", Kind: proto.KindToolResult, ToolUseID: "c2", Text: "done"},
 				proto.Item{ID: "final", Role: "assistant", Kind: proto.KindText, Text: "Digest sent."},
 			)
-			<-time.After(4 * s.turnPoll)
+			<-time.After(4 * s.schedule().TurnPoll())
 			synctest.Wait()
 			if got, _ := taskByID(s, task.ID); got.StateNote == nil || got.StateNote.Text != "digest-2" {
 				t.Fatalf("state note not committed: %+v", got.StateNote)
@@ -517,15 +518,15 @@ func TestScheduledWatchStaysOpenDuringMidTurnItems(t *testing.T) {
 			node.setItems(pItem, pendingTool)
 			node.setSessions("server", proto.Session{SessionID: sess.SessionID, MachineID: "server", Assistant: true, Status: proto.StatusWorking, State: proto.StateWorking})
 			synctest.Wait()
-			<-time.After(2 * s.turnPoll)
+			<-time.After(2 * s.schedule().TurnPoll())
 			node.setSessions("server", proto.Session{SessionID: sess.SessionID, MachineID: "server", Assistant: true, Status: proto.StatusDone, State: proto.StateIdle})
-			<-time.After(5 * s.turnPoll)
+			<-time.After(5 * s.schedule().TurnPoll())
 			synctest.Wait()
 			if _, err := s.runTool(t.Context(), "server", sess.SessionID, "schedule_state_set", mergedRunArgs(key, "after-flap")); err != nil {
 				t.Fatalf("schedule_state_set rejected during mid-tool status flap: %v", err)
 			}
 			node.setItems(pItem, pendingTool, proto.Item{ID: "tr-3", Role: "user", Kind: proto.KindToolResult, ToolUseID: "c3", Text: "ok"}, proto.Item{ID: "a-done", Role: "assistant", Kind: proto.KindText, Text: "All done."})
-			<-time.After(4 * s.turnPoll)
+			<-time.After(4 * s.schedule().TurnPoll())
 			synctest.Wait()
 			if got, _ := taskByID(s, task.ID); got.StateNote == nil || got.StateNote.Text != "after-flap" {
 				t.Fatalf("state note not committed after flap recovery: %+v", got.StateNote)
@@ -570,21 +571,21 @@ func TestScheduledWatchStaysOpenDuringMidTurnItems(t *testing.T) {
 			setPage(batch, false)
 			s.hub.(*fakeHub).setSessions("server", working)
 			synctest.Wait()
-			<-time.After(2 * s.turnPoll)
+			<-time.After(2 * s.schedule().TurnPoll())
 			s.hub.(*fakeHub).setSessions("server", done)
-			<-time.After(5 * s.turnPoll)
+			<-time.After(5 * s.schedule().TurnPoll())
 			// 2. Mid-turn auto-compaction (CompactionRunning then boundary+summary with Done status for 5 polls).
 			compacting := done
 			compacting.Compaction = &proto.Compaction{State: proto.CompactionRunning}
 			s.hub.(*fakeHub).setSessions("server", compacting)
-			<-time.After(4 * s.turnPoll)
+			<-time.After(4 * s.schedule().TurnPoll())
 			compacted := append(slices.Clone(batch),
 				proto.Item{ID: "cb-1", Role: "system", Kind: proto.KindNotice, Text: transcript.CompactedNotice, Compact: &proto.Compact{Trigger: "auto"}},
 				proto.Item{ID: "cs-1", Role: "system", Kind: proto.KindNotice, Text: transcript.CompactSummaryNotice},
 			)
 			setPage(compacted, false)
 			s.hub.(*fakeHub).setSessions("server", done)
-			<-time.After(5 * s.turnPoll)
+			<-time.After(5 * s.schedule().TurnPoll())
 			synctest.Wait()
 			if _, err := s.runTool(t.Context(), "server", sess.SessionID, "schedule_state_set", mergedRunArgs(key, "cursor-post-compact")); err != nil {
 				t.Fatalf("schedule_state_set rejected after tool_result/compaction: %v", err)
@@ -599,7 +600,7 @@ func TestScheduledWatchStaysOpenDuringMidTurnItems(t *testing.T) {
 				proto.Item{ID: "a-final", Role: "assistant", Kind: proto.KindText, Text: "Nothing new."},
 			)
 			setPage(withQuiet, true)
-			<-time.After(8 * s.turnPoll)
+			<-time.After(8 * s.schedule().TurnPoll())
 			synctest.Wait()
 			if got, _ := taskByID(s, task.ID); got.StateNote == nil || got.StateNote.Text != "cursor-post-compact" {
 				t.Fatalf("staged state not committed across turn_duration race: %+v", got.StateNote)
@@ -828,7 +829,8 @@ func TestReusedChatEveryRunSavesItsOwnState(t *testing.T) {
 				node := newFakeHub().withMachine()
 				node.page = chat.page
 				s := New(Options{Hub: node, Logf: testLogf(t)})
-				s.turnPoll, s.runRetry = time.Second, time.Minute
+				s.schedule().SetTurnPoll(time.Second)
+				s.runRetry = time.Minute
 				endWatchers(t)
 				setTasks(s, schedule.Task{ID: "patrol", Title: "Patrol", Prompt: "Report only new issues", Repeat: schedule.RepeatInterval,
 					EveryMinutes: 30, Enabled: true})
@@ -847,7 +849,7 @@ func TestReusedChatEveryRunSavesItsOwnState(t *testing.T) {
 					chat.user(prompt)
 					node.setSessions("server", proto.Session{SessionID: session.SessionID, Status: proto.StatusWorking, State: proto.StateWorking})
 					synctest.Wait()
-					<-time.After(2 * s.turnPoll)
+					<-time.After(2 * s.schedule().TurnPoll())
 					synctest.Wait()
 					chat.toolCall("a tool result in the turn")
 					note := fmt.Sprintf("cursor %d", run)
@@ -862,7 +864,7 @@ func TestReusedChatEveryRunSavesItsOwnState(t *testing.T) {
 					keys = append(keys, key)
 					chat.assistant(fmt.Sprintf("New issue %d", run))
 					node.setSessions("server", proto.Session{SessionID: session.SessionID, Status: proto.StatusDone, State: proto.StateIdle})
-					<-time.After(3 * s.turnPoll)
+					<-time.After(3 * s.schedule().TurnPoll())
 					synctest.Wait()
 					task, _ := taskByID(s, "patrol")
 					if task.StateNote == nil || task.StateNote.Text != note || task.StateNote.Revision != uint64(run) {
@@ -943,7 +945,8 @@ func TestWatcherSavesStateOnlyWhenTheRunsPromptIsTheLatestScheduledOne(t *testin
 					node := newFakeHub().withMachine()
 					node.page = chat.page
 					s := New(Options{Hub: node, Logf: testLogf(t)})
-					s.turnPoll, s.runRetry = time.Second, time.Minute
+					s.schedule().SetTurnPoll(time.Second)
+					s.runRetry = time.Minute
 					endWatchers(t)
 					task := schedule.Task{ID: "patrol", Title: "Patrol", Prompt: "Report only new issues", Repeat: schedule.RepeatInterval, EveryMinutes: 30,
 						Enabled: true, MachineID: "server", LastSessionID: "s1"}
@@ -964,9 +967,9 @@ func TestWatcherSavesStateOnlyWhenTheRunsPromptIsTheLatestScheduledOne(t *testin
 					}()
 					// The conversation was working (so the turn is the watched one), then idle.
 					node.setSessions("server", proto.Session{SessionID: "s1", Status: proto.StatusWorking, State: proto.StateWorking, Assistant: true})
-					<-time.After(2 * s.turnPoll)
+					<-time.After(2 * s.schedule().TurnPoll())
 					node.setSessions("server", proto.Session{SessionID: "s1", Status: proto.StatusDone, State: proto.StateIdle, Assistant: true})
-					<-time.After(5 * s.turnPoll)
+					<-time.After(5 * s.schedule().TurnPoll())
 					synctest.Wait()
 					select {
 					case <-done:

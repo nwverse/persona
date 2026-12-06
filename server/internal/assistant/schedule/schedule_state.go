@@ -340,8 +340,8 @@ func runPromptAnswered(items []proto.Item, key string) bool {
 
 func (s *Component) waitRunBackground(ctx context.Context, machine, sid, key string) (items []proto.Item, sess proto.Session, ok bool) {
 	poll := TurnPollInterval
-	if s.host.TurnPoll() > 0 {
-		poll = s.host.TurnPoll()
+	if s.turnPoll > 0 {
+		poll = s.turnPoll
 	}
 	quiet, looked, hasLooked, lookedStaged := 0, "", false, false
 	for {

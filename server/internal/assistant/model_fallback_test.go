@@ -130,7 +130,8 @@ func TestRefusalFallbackScheduledRunNeverRetries(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := newFakeHub().withMachine()
 		s := New(Options{Hub: f, Logf: testLogf(t)})
-		s.turnPoll, s.runRetry = time.Second, time.Minute
+		s.schedule().SetTurnPoll(time.Second)
+		s.runRetry = time.Minute
 		task := schedule.Task{ID: "p", Title: "Example check", Prompt: "Check the example", Repeat: schedule.RepeatInterval, EveryMinutes: 30,
 			At: time.Now(), Enabled: true, MachineID: "server"}
 		setTasks(s, task)
@@ -144,14 +145,14 @@ func TestRefusalFallbackScheduledRunNeverRetries(t *testing.T) {
 			close(done)
 		}()
 		synctest.Wait()
-		<-time.After(2 * s.turnPoll)
+		<-time.After(2 * s.schedule().TurnPoll())
 		synctest.Wait()
 		c := apiErrorTurn("s1", fallbackRouteError)
 		c.Assistant, c.ModelFallback = true, refusalFallback()
 		f.setSessions("server", c)
 		select {
 		case <-done:
-		case <-time.After(10 * s.turnPoll):
+		case <-time.After(10 * s.schedule().TurnPoll()):
 			t.Fatal("the failed run waited to retry instead of ending")
 		}
 		synctest.Wait()

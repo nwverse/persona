@@ -116,7 +116,7 @@ func testOneOffDispatchAfterRestart(t *testing.T, st Store, rearmDue bool) {
 		t.Fatalf("persisted tasks = %+v, want disabled one-off marked started at %v", persisted, now)
 	}
 	second := newServiceOn(t, n, st)
-	second.turnPoll = 20 * time.Millisecond
+	second.schedule().SetTurnPoll(20 * time.Millisecond)
 	if rearmDue {
 		persisted[0].Enabled = true
 		if err := st.PutSetting(context.Background(), schedule.TasksKey, persisted); err != nil {
@@ -488,7 +488,7 @@ func TestRunDueDispatchedRunRebuildsWatcherAfterRestart(t *testing.T) {
 			ctx1, cancel1 := context.WithCancel(context.Background())
 			first := newServiceOn(t, n, st)
 			first.running.Store(&ctx1)
-			first.turnPoll = 20 * time.Millisecond
+			first.schedule().SetTurnPoll(20 * time.Millisecond)
 			first.runRetry = time.Hour
 
 			now := time.Now().UTC()
@@ -521,7 +521,7 @@ func TestRunDueDispatchedRunRebuildsWatcherAfterRestart(t *testing.T) {
 			ctx2, cancel2 := context.WithCancel(context.Background())
 			t.Cleanup(cancel2)
 			second := newServiceOn(t, n, st)
-			second.turnPoll = 20 * time.Millisecond
+			second.schedule().SetTurnPoll(20 * time.Millisecond)
 			second.runRetry = time.Hour
 			go second.Run(ctx2)
 
@@ -571,7 +571,7 @@ func TestRunDueClaimedDispatchAlreadyRecordedRebuildsWatcher(t *testing.T) {
 	ctx2, cancel2 := context.WithCancel(context.Background())
 	t.Cleanup(cancel2)
 	second := newServiceOn(t, n, st)
-	second.turnPoll = 20 * time.Millisecond
+	second.schedule().SetTurnPoll(20 * time.Millisecond)
 	second.runRetry = time.Hour
 	go second.Run(ctx2)
 
@@ -637,7 +637,7 @@ func TestRunDueSurvivesRestartAndPreservesStateDraft(t *testing.T) {
 		Assistant: true, Cwd: "/home/me/.persona/assistant",
 	})
 	first := newServiceOn(t, n, st)
-	first.turnPoll = 20 * time.Millisecond
+	first.schedule().SetTurnPoll(20 * time.Millisecond)
 	first.runRetry = time.Hour
 	ctx1, cancel1 := context.WithCancel(context.Background())
 	t.Cleanup(cancel1)
@@ -676,7 +676,7 @@ func TestRunDueSurvivesRestartAndPreservesStateDraft(t *testing.T) {
 	ctx2, cancel2 := context.WithCancel(context.Background())
 	t.Cleanup(cancel2)
 	second := newServiceOn(t, n, st)
-	second.turnPoll = 20 * time.Millisecond
+	second.schedule().SetTurnPoll(20 * time.Millisecond)
 	second.runRetry = time.Hour
 	go second.Run(ctx2)
 
@@ -721,7 +721,7 @@ func TestRunDueRestartSkipsStateDraftWhenRevisionAdvanced(t *testing.T) {
 		Assistant: true, Cwd: "/home/me/.persona/assistant",
 	})
 	first := newServiceOn(t, n, st)
-	first.turnPoll = 20 * time.Millisecond
+	first.schedule().SetTurnPoll(20 * time.Millisecond)
 	first.runRetry = time.Hour
 	ctx1, cancel1 := context.WithCancel(context.Background())
 	t.Cleanup(cancel1)
@@ -764,7 +764,7 @@ func TestRunDueRestartSkipsStateDraftWhenRevisionAdvanced(t *testing.T) {
 	ctx2, cancel2 := context.WithCancel(context.Background())
 	t.Cleanup(cancel2)
 	second := newServiceOn(t, n, st)
-	second.turnPoll = 20 * time.Millisecond
+	second.schedule().SetTurnPoll(20 * time.Millisecond)
 	second.runRetry = time.Hour
 	go second.Run(ctx2)
 

@@ -50,7 +50,8 @@ func TestScheduledMergedTurnPureRun(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				node := newFakeHub().withMachine()
 				s := New(Options{Hub: node, Logf: testLogf(t)})
-				s.turnPoll, s.runRetry = time.Second, time.Minute
+				s.schedule().SetTurnPoll(time.Second)
+				s.runRetry = time.Minute
 				setSettings(t, s, func(v *Settings) { v.Main, v.MachineID = "main-1", "server" })
 				if tc.sourceSID != "" {
 					node.known[tc.sourceSID] = true
@@ -86,14 +87,14 @@ func TestScheduledMergedTurnPureRun(t *testing.T) {
 					Status: proto.StatusDone, Starting: true, Rev: 1, UpdatedAt: time.Now(),
 				})
 				synctest.Wait()
-				<-time.After(3 * s.turnPoll)
+				<-time.After(3 * s.schedule().TurnPoll())
 				synctest.Wait()
 
 				node.setSessions("server", proto.Session{
 					SessionID: sess.SessionID, MachineID: "server", Assistant: true,
 					Status: proto.StatusWorking, State: proto.StateWorking, Rev: 2, UpdatedAt: time.Now(),
 				})
-				<-time.After(2 * s.turnPoll)
+				<-time.After(2 * s.schedule().TurnPoll())
 				synctest.Wait()
 
 				if _, err := s.runTool(t.Context(), "server", sess.SessionID, "schedule_state_set", mergedRunArgs(key, "batch #2")); err != nil {
@@ -109,7 +110,7 @@ func TestScheduledMergedTurnPureRun(t *testing.T) {
 				}
 				node.setItems(promptItem, quietUse("q1", schedule.ScheduleRunQuietTool), quietResult("q1", false), quietReply("All clean."))
 				node.setSessions("server", doneSess)
-				<-time.After(4 * s.turnPoll)
+				<-time.After(4 * s.schedule().TurnPoll())
 				synctest.Wait()
 
 				got, _ := taskByID(s, task.ID)
@@ -182,7 +183,8 @@ func TestScheduledMergedTurnWithAutomatedMessages(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				node := newFakeHub().withMachine()
 				s := New(Options{Hub: node, Logf: testLogf(t)})
-				s.turnPoll, s.runRetry = time.Second, time.Minute
+				s.schedule().SetTurnPoll(time.Second)
+				s.runRetry = time.Minute
 				setSettings(t, s, func(v *Settings) { v.Main, v.MachineID = "main-1", "server" })
 				task := schedule.Task{
 					ID: "patrol", Title: "Daily review", Prompt: "Review items; report only changes.",
@@ -211,7 +213,7 @@ func TestScheduledMergedTurnWithAutomatedMessages(t *testing.T) {
 					Status: proto.StatusWorking, State: proto.StateWorking, Rev: 2, UpdatedAt: now,
 				})
 				synctest.Wait()
-				<-time.After(2 * s.turnPoll)
+				<-time.After(2 * s.schedule().TurnPoll())
 				synctest.Wait()
 
 				if _, err := s.runTool(t.Context(), "server", sess.SessionID, "schedule_state_set", mergedRunArgs(key, "day-2")); err != nil {
@@ -232,7 +234,7 @@ func TestScheduledMergedTurnWithAutomatedMessages(t *testing.T) {
 				}
 				node.setItems(endItems...)
 				node.setSessions("server", doneSess)
-				<-time.After(4 * s.turnPoll)
+				<-time.After(4 * s.schedule().TurnPoll())
 				synctest.Wait()
 
 				got, _ := taskByID(s, task.ID)
@@ -327,7 +329,8 @@ func TestScheduledMergedTurnFinishedAndExpiredRefused(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			node := newFakeHub().withMachine()
 			s := New(Options{Hub: node, Logf: testLogf(t)})
-			s.turnPoll, s.runRetry = time.Second, time.Minute
+			s.schedule().SetTurnPoll(time.Second)
+			s.runRetry = time.Minute
 			setSettings(t, s, func(v *Settings) { v.Main, v.MachineID = "main-1", "server" })
 			task := schedule.Task{ID: "patrol", Title: "Patrol", Prompt: "Check", Repeat: schedule.RepeatInterval, EveryMinutes: 30, Enabled: true, FreshEachRun: true}
 			setTasks(s, task)
@@ -342,10 +345,10 @@ func TestScheduledMergedTurnFinishedAndExpiredRefused(t *testing.T) {
 			node.setItems(pItem)
 			node.setSessions("server", proto.Session{SessionID: sess.SessionID, MachineID: "server", Assistant: true, Status: proto.StatusWorking, State: proto.StateWorking, Rev: 1, UpdatedAt: now})
 			synctest.Wait()
-			<-time.After(2 * s.turnPoll)
+			<-time.After(2 * s.schedule().TurnPoll())
 			node.setItems(pItem, quietReply("Done."))
 			node.setSessions("server", proto.Session{SessionID: sess.SessionID, MachineID: "server", Assistant: true, Status: proto.StatusDone, State: proto.StateIdle, LastText: "Done.", Rev: 2, UpdatedAt: now.Add(time.Second)})
-			<-time.After(4 * s.turnPoll)
+			<-time.After(4 * s.schedule().TurnPoll())
 			synctest.Wait()
 
 			if _, err := s.runTool(t.Context(), "server", sess.SessionID, "schedule_state_set", mergedRunArgs(key, "late")); err == nil || !strings.Contains(err.Error(), "no longer accepting state") {
@@ -361,7 +364,8 @@ func TestScheduledMergedTurnFinishedAndExpiredRefused(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			node := newFakeHub().withMachine()
 			s := New(Options{Hub: node, Logf: testLogf(t)})
-			s.turnPoll, s.runRetry = time.Second, time.Minute
+			s.schedule().SetTurnPoll(time.Second)
+			s.runRetry = time.Minute
 			setSettings(t, s, func(v *Settings) { v.Main, v.MachineID = "main-1", "server" })
 			task := schedule.Task{ID: "patrol", Title: "Patrol", Prompt: "Check", Repeat: schedule.RepeatInterval, EveryMinutes: 60, Enabled: true, FreshEachRun: true}
 			setTasks(s, task)
@@ -424,7 +428,8 @@ func TestScheduledMergedTurnBackgroundAndSettleKeepsQuietAndState(t *testing.T) 
 	synctest.Test(t, func(t *testing.T) {
 		node := newFakeHub().withMachine()
 		s := New(Options{Hub: node, Logf: testLogf(t)})
-		s.turnPoll, s.runRetry = time.Second, time.Minute
+		s.schedule().SetTurnPoll(time.Second)
+		s.runRetry = time.Minute
 		setSettings(t, s, func(v *Settings) { v.Main, v.MachineID = "main-1", "server" })
 		task := schedule.Task{
 			ID: "patrol", Title: "Patrol", Prompt: "Check status; report only on failures.",
@@ -447,13 +452,13 @@ func TestScheduledMergedTurnBackgroundAndSettleKeepsQuietAndState(t *testing.T) 
 		node.setItems(items...)
 		node.setSessions("server", proto.Session{SessionID: sess.SessionID, MachineID: "server", Assistant: true, Status: proto.StatusWorking, State: proto.StateWorking, Rev: 1, UpdatedAt: now})
 		synctest.Wait()
-		<-time.After(2 * s.turnPoll)
+		<-time.After(2 * s.schedule().TurnPoll())
 
 		// First turn pauses while background agent runs.
 		items = append(items, proto.Item{ID: "a1", Role: "assistant", Kind: proto.KindText, Text: "Waiting on subagent."})
 		node.setItems(items...)
 		node.setSessions("server", proto.Session{SessionID: sess.SessionID, MachineID: "server", Assistant: true, Status: proto.StatusDone, State: proto.StateIdle, Rev: 2, UpdatedAt: now.Add(time.Second)})
-		<-time.After(5 * s.turnPoll)
+		<-time.After(5 * s.schedule().TurnPoll())
 		synctest.Wait()
 
 		// A conversation_send relay and the background notice arrive, waking the conversation to finish.
@@ -481,7 +486,7 @@ func TestScheduledMergedTurnBackgroundAndSettleKeepsQuietAndState(t *testing.T) 
 		items = append(items, quietUse("q1", schedule.ScheduleRunQuietTool), quietResult("q1", false), quietReply("All clean."))
 		node.setItems(items...)
 		node.setSessions("server", finalSess)
-		<-time.After(5 * s.turnPoll)
+		<-time.After(5 * s.schedule().TurnPoll())
 		synctest.Wait()
 
 		got, _ := taskByID(s, task.ID)
@@ -506,7 +511,8 @@ func TestScheduledMergedTurnRetryKeepsLiveRound(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				node := newFakeHub().withMachine()
 				s := New(Options{Hub: node, Logf: testLogf(t)})
-				s.turnPoll, s.runRetry = time.Second, 5*time.Second
+				s.schedule().SetTurnPoll(time.Second)
+				s.runRetry = 5 * time.Second
 				wait := 10 * s.runRetry
 				if tc.limit {
 					s.runRetry, wait = time.Hour, 20*time.Second
@@ -528,7 +534,7 @@ func TestScheduledMergedTurnRetryKeepsLiveRound(t *testing.T) {
 				node.setItems(prompt)
 				node.setSessions("server", working)
 				synctest.Wait()
-				<-time.After(2 * s.turnPoll)
+				<-time.After(2 * s.schedule().TurnPoll())
 				synctest.Wait()
 
 				failed := working
@@ -574,7 +580,7 @@ func TestScheduledMergedTurnRetryKeepsLiveRound(t *testing.T) {
 					Status: proto.StatusDone, State: proto.StateIdle, LastText: "All clean.", Rev: 4, UpdatedAt: time.Now().Add(time.Second)}
 				node.setItems(retryPrompt, quietUse("retry-quiet", schedule.ScheduleRunQuietTool), quietResult("retry-quiet", false), quietReply("All clean."))
 				node.setSessions("server", done)
-				<-time.After(4 * s.turnPoll)
+				<-time.After(4 * s.schedule().TurnPoll())
 				synctest.Wait()
 
 				if _, quiet := s.schedule().QuietRunTurn(context.Background(), "server", done); !quiet {
