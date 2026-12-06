@@ -13,7 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/lazyre"
 )
 
-// Web Overview cards for Dashboards (#13020, #24378; docs/assistant/dashboards.md "Overview cards"):
+// Web Overview cards for Dashboards (#13020, #24378; docs/assistant/dashboards.md):
 // a kept page with on_overview has an overview_card place id `g_` + the page id's 16 hex digits, opening the page
 // (`pg_<hex>`). Places are listed only when the client passes `?pages_overview=1` on GET /api/v1/extensions/-/ui.
 // POST /api/v1/extensions/-pages/-/ui/g_<hex> draws a watch page's title and `persona.watch` section alone (capping a
