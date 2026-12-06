@@ -597,15 +597,17 @@ on the first one, in the home folder. Only with the hub's `pane_home_space`.
   page says to update Persona there, never asking it for a shell. That is said only where a classic herdr opens tabs (the
   only host a node keeps the home space on); a computer whose only hosts are others (Orca, herdr-core, tmux…): "can't
   keep your terminals"; one with no host that opens tabs: "can't open terminals".
-- **Tabs: rename and close (#24422)**: each tab of the strip has a menu (right click or its ⋯ with a mouse, a long
-  press with a finger, a tap on the tab already open; the open tab's also in the header's ⋯) with **Rename tab…** and
+- **Tabs: rename and close (#24422)**: each tab of the strip has a menu (right click or its ⋯ with a mouse, a long press
+  with a finger, a tap on the tab already open; the open tab's also in the header's ⋯) with **Rename tab…** and
   **Close tab**, the node menu's `POST /api/v1/machines/{mid}/tabs/rename {tab_id, label, kind}` and
   `POST /api/v1/machines/{mid}/tabs/close {tab_id, kind}`, offered only where the host says `abilities.rename` /
-  `abilities.close_tab` and the computer is online. A new name shows at once and goes back, with the hub's words, if it is
-  refused. A tab closes at once when every pane in it is a plain shell at its prompt (`foreground` zsh, bash, fish or sh);
-  with anything else in front, an Agent, or a pane that does not say, the page asks first and names the program. Closing
-  the tab on screen shows the next one (to the right, else the last to the left) or **This terminal was closed**; the page
-  never asks the hub for a new shell by itself. Rules: `web/src/lib/home-tabs.ts`; the strip: `web/src/views/terminal/ShellTabs.tsx`.
+  `abilities.close_tab` and the computer is online. A new name is made one line and kept to 80 characters as the node
+  keeps it (`maxLabel`), shows at once and goes back, with the hub's words, if it is refused. A tab closes at once when
+  every pane in it is a plain shell at its prompt (`foreground` zsh, bash, fish or sh); with anything else in front, an
+  Agent, or a pane that does not say, the page asks first and names the program (an Agent by its product name). Closing
+  the tab on screen shows the next one (to the right, else the last to the left) or **This terminal was closed**; the
+  page never asks the hub for a new shell by itself. Rules: `web/src/lib/home-tabs.ts`; the strip:
+  `web/src/views/terminal/ShellTabs.tsx`.
 - **Saved commands (#24422)**: the web's browser-local list (`persona.terminal.shortcuts`); on this page a list nobody
   edited shows a shell's commands (`ls -la`, `cd ~`, `git status`, `git pull`, `df -h`), an edited one as it is. The key
   bar has it where the key bar shows, a header button where it does not; a pick types the command without Return, ↵ or

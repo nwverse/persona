@@ -19,6 +19,7 @@
 //   question; the open tab closes from the header's ⋯ and the page moves to the next tab without asking the hub for a
 //   shell; the "build" tab, where npm runs, asks first (Cancel keeps it), and once closed the page says the terminal was
 //   closed, again without asking the hub for one.
+// Then a 360 × 740 window with a mouse (no key bar: the header's button): the list stays inside the window.
 // Nothing scrolls sideways and no page error. Prints one line per run; exits 1 on a failure. A 480-second watchdog.
 import assert from "node:assert/strict";
 import { mkdirSync, writeFileSync } from "node:fs";
@@ -150,6 +151,12 @@ try {
       await popover.waitFor();
       const rows = await popover.locator("button[title]:not([aria-label])").evaluateAll((els) => els.map((e) => e.textContent));
       assert.deepEqual(rows, SHELL_DEFAULTS, "a list nobody edited is a shell's");
+      await popover.getByText("Shortcuts · Pick to type, ↵ to run").waitFor(); // words for any pointer
+      if (touch) {
+        // a finger's 44 px: the rows and Edit, the phone's one way to the editor
+        const heights = await popover.locator("button").evaluateAll((els) => els.filter((e) => !e.getAttribute("aria-label")).map((e) => e.offsetHeight)); // its own size, not the pop-in's scale
+        assert.ok(heights.length === SHELL_DEFAULTS.length + 1 && heights.every((h) => h >= 44), `touch heights ${JSON.stringify(heights)}`);
+      }
       await shot(page, `${tag}-saved-commands`);
       await press(popover.getByRole("button", { name: "git status", exact: true }));
       await prompt(page, "git status");
@@ -262,6 +269,45 @@ try {
     }
     results.push({ tag });
     console.log(`PASS ${tag}`);
+    await ctx.close();
+  }
+
+  // ── a narrow window with a mouse: the header's list stays inside it ──
+  const narrow = "360-light-mouse";
+  if (!only || narrow.startsWith(only)) {
+    await mock("/mock/reset");
+    const ctx = await browser.newContext({ viewport: { width: 360, height: 740 }, colorScheme: "light", reducedMotion: "reduce", serviceWorkers: "block" });
+    await ctx.addInitScript(() => {
+      localStorage.setItem("persona.token", "mock");
+      localStorage.setItem("persona.language", "en");
+      localStorage.setItem("persona.theme", "light");
+    });
+    const page = await ctx.newPage();
+    const errors = [];
+    page.on("pageerror", (e) => errors.push(e.message));
+    try {
+      await page.goto(`${base}${pathOf(1)}`);
+      await prompt(page);
+      const commands = page.locator("[data-shell-header]").getByRole("button", { name: "Shortcuts" });
+      await page.waitForFunction(() => {
+        const b = document.querySelector('[data-shell-header] button[aria-label="Shortcuts"]');
+        return b && !b.disabled;
+      }, null, { timeout: 15000 });
+      await commands.click();
+      const popover = page.getByRole("dialog", { name: "Shortcuts" });
+      await popover.waitFor();
+      await settled(page);
+      const box = await popover.boundingBox();
+      assert.ok(box.x >= 11.5 && box.x + box.width <= 360 - 11.5, `inside the window: ${JSON.stringify(box)}`);
+      await shot(page, `${narrow}-saved-commands`);
+      assert.ok(await sideways(page) <= 0, "nothing scrolls sideways");
+      assert.deepEqual(errors, []);
+    } catch (e) {
+      await page.screenshot({ path: join(shots, `${narrow}-FAILED.png`) }).catch(() => {});
+      throw e;
+    }
+    results.push({ tag: narrow });
+    console.log(`PASS ${narrow}`);
     await ctx.close();
   }
 } finally {

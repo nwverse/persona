@@ -1991,4 +1991,7 @@ the key bar stopped being the way to saved commands, and a tap on the open tab n
 run tested the desktop. A touch run uses `locator.tap()` for every press, and a long press goes through CDP
 (`Input.dispatchTouchEvent` `touchStart`, wait for the menu, `touchEnd`), since Playwright has no touch hold
 (`web/e2e/shell-tabs.mjs`). A failed hub request whose code is `internal` is shown with the hub's generic words, not the
-node's, so an e2e check on a refusal matches the action's prefix ("Couldn't rename"), not the node's text.
+node's, so an e2e check on a refusal matches the action's prefix ("Couldn't rename"), not the node's text. A touch
+target checked right after its popover opens is measured by layout (`offsetHeight`), as a fading-in block is (#23000): its
+box on screen (`getBoundingClientRect`) still has the `pop-in` animation's 0.96 scale, which Playwright's
+`reducedMotion: "reduce"` does not stop for an inline animation, so a 44 px row read 42.24 px.
