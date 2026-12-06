@@ -83,7 +83,9 @@ final class DecisionReplyUITests: XCTestCase {
         shot("reply-sent")
     }
 
-    @MainActor func testAnEmptyFieldGoesAwayAndTypedWordsStay() {
+    /// A hardware keyboard's Escape (the web's, #23364): an empty field goes away again, Other… comes back; with words
+    /// typed it only lets go of the focus, and the words stay.
+    @MainActor func testEscapePutsAnEmptyFieldAwayAndKeepsTypedWords() {
         let tray = launch()
         let other = tray.buttons["decision.other.\(Self.todo)"].firstMatch
         XCTAssertTrue(other.waitForExistence(timeout: 15), app.debugDescription)
@@ -92,16 +94,16 @@ final class DecisionReplyUITests: XCTestCase {
         let field = app.descendants(matching: .any)["decision.reply.field.\(Self.todo)"].firstMatch
         XCTAssertTrue(field.waitForExistence(timeout: 5), app.debugDescription)
         XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
-        // Away from the field: the tray's own title takes the tap.
-        tray.staticTexts["要你处理"].firstMatch.tap()
-        XCTAssertTrue(field.waitForNonExistence(timeout: 5), "an empty field stayed after it lost the focus")
+        field.typeKey(XCUIKeyboardKey.escape.rawValue, modifierFlags: [])
+        XCTAssertTrue(field.waitForNonExistence(timeout: 5), "Escape left the empty field open")
         XCTAssertTrue(other.waitForExistence(timeout: 5), "Other… did not come back")
         other.tap()
         XCTAssertTrue(field.waitForExistence(timeout: 5))
         field.typeText("等 review")
-        tray.staticTexts["要你处理"].firstMatch.tap()
+        field.typeKey(XCUIKeyboardKey.escape.rawValue, modifierFlags: [])
         settle()
-        XCTAssertTrue(field.exists, "typed words went away with the focus")
+        XCTAssertTrue(field.exists, "Escape put away typed words")
         XCTAssertEqual(field.value as? String, "等 review")
+        XCTAssertFalse(other.exists, "Other… is back beside a field with words in it")
     }
 }
