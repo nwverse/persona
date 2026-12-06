@@ -30,6 +30,29 @@ import {
   sanitizeOutboundMentions,
   shouldInvalidateInboxSenders
 } from '../core/OutboundSenders';
+import type { FeedPathOptions, PagedFeedSnapshot, TailPageLane, TailReadState } from '../core/FeedTailProtocol';
+import {
+  advanceTailReadState,
+  buildConversationFeedPath,
+  buildNextFeedSyncPath,
+  createInitialTailReadState,
+  DEFAULT_FEED_TAIL_LIMIT,
+  MAIN_FEED_TAIL_LIMIT,
+  parsePagedFeedSnapshot,
+  resolveFeedItemPlan,
+  shouldPrunePendingPlans,
+  supportsFeedTail
+} from '../core/FeedTailProtocol';
+
+export type { FeedPathOptions, PagedFeedSnapshot, TailPageLane, TailReadState };
+export {
+  advanceTailReadState,
+  buildNextFeedSyncPath,
+  createInitialTailReadState,
+  DEFAULT_FEED_TAIL_LIMIT,
+  MAIN_FEED_TAIL_LIMIT,
+  shouldPrunePendingPlans
+};
 
 const ASSISTANT_FEED_FULL_FEATURE: string = 'feed_full';
 
@@ -60,12 +83,33 @@ export interface FeedAcceptVerificationsReply {
 
 function segment(value: string): string { return encodeURIComponent(value); }
 
-export function conversationFeedPath(conversation: string, manager: string, cursor: string = '', since: string = ''): string {
-  let path = '/api/v1/assistant/conversations/' + segment(conversation) + '/feed?paginate=1';
-  if (manager) path += '&manager=' + segment(manager);
-  if (cursor) path += '&cursor=' + segment(cursor);
-  else if (since) path += '&since=' + segment(since);
-  return path;
+export function conversationFeedPath(
+  conversation: string,
+  manager: string,
+  cursor: string = '',
+  since: string = '',
+  options?: FeedPathOptions
+): string {
+  return buildConversationFeedPath(conversation, manager, cursor, since, options);
+}
+
+export function supportsFeedTailForManager(managerInfo: Record<string, Object> | undefined): boolean {
+  return supportsFeedTail(managerInfo);
+}
+
+export function parsePagedFeedResponse(
+  response: Record<string, Object> | undefined,
+  conversation: string = ''
+): PagedFeedSnapshot {
+  return parsePagedFeedSnapshot(response, conversation);
+}
+
+export function resolveFeedPlan(
+  item: Record<string, Object>,
+  planIndex: Record<string, Record<string, Object>>,
+  conversation: string = ''
+): Record<string, Object> | undefined {
+  return resolveFeedItemPlan(item, planIndex, conversation);
 }
 
 function textField(value: Object | undefined, key: string, fallback: string = ''): string {

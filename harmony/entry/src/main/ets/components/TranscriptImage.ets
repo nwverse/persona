@@ -24,6 +24,8 @@ export struct TranscriptImage {
   @Param thumbnailEdge: number = 384;
   @Param maximumThumbnailWidth: number = 0;
   @Param maximumThumbnailHeight: number = 0;
+  @Param sourceMachine: string = '';
+  @Param imageVersion: string = '';
   private thumbnailVisible: boolean = false;
   @Event onPreview: (request: ConversationPhotoRequest) => void = () => {};
   @Event onEdit: (image: LoadedMessageImage) => void = (_image: LoadedMessageImage): void => {};
@@ -177,7 +179,15 @@ export struct TranscriptImage {
         } catch (_) { /* Refresh a stale cache file when online. */ }
       }
       if (!valid()) return;
-      const response = await loadMessageImage(model, this.itemId, this.remotePath, this.maximumThumbnailWidth > 0, this.thumbnailEdge);
+      const response = await loadMessageImage(
+        model,
+        this.itemId,
+        this.remotePath,
+        this.maximumThumbnailWidth > 0,
+        this.thumbnailEdge,
+        this.sourceMachine,
+        this.imageVersion
+      );
       if (!valid() || !await this.drawThumbnail(response.data, valid) || !valid()) return;
       if (response.original !== false) this.loaded = { source:this.sourceEntry(), target, scope, generation, hub, data:response.data, mime:response.mime };
       if (cache) {
