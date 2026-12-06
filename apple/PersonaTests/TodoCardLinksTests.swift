@@ -13,7 +13,7 @@ import UIKit
     @Test func handwrittenAskKeepsLabelsKindsAndLegacyOnRoundTripAndBriefRow() throws {
         let ask = try JSON.decoder.decode(TodoAsk.self, from: Data(payload.utf8))
         #expect(ask.links?.map(\.label) == ["Review", "Preview"])
-        #expect(ask.links?.first?.kind == "pr")
+        #expect(ask.links?.first?.kind == .unknown("pr"))
         #expect(ask.link == "https://example.com/old")
         #expect(try JSON.decoder.decode(TodoAsk.self, from: JSON.encoder.encode(ask)) == ask)
         let todo = try JSON.decoder.decode(TodoItem.self, from: Data(#"{"id":"todo_example","title":"Review"}"#.utf8))
@@ -50,7 +50,7 @@ import UIKit
     }
 
     @Test func everySafeLabelHasItsOwnDestinationAndUnsafeLinksNeverRender() {
-        let links = [TodoCardLink(label: "Review", url: "https://example.com/pull/12", kind: "pr"),
+        let links = [TodoCardLink(label: "Review", url: "https://example.com/pull/12", kind: .report),
                      TodoCardLink(label: "Preview", url: "https://example.com/preview"),
                      TodoCardLink(label: "Unsafe", url: "javascript:alert(1)"),
                      TodoCardLink(label: "Credentials", url: "https://user:secret@example.com/"),

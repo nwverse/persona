@@ -3,12 +3,58 @@
 
 import Foundation
 
+/// TodoCardLinkKind: a closed set of values.
+/// A value this app does not know decodes to .unknown with the raw value, and encodes back as it came.
+public nonisolated enum TodoCardLinkKind: Codable, Hashable, Sendable {
+    case preview
+    case recording
+    case report
+    case dashboard
+    case diff
+    /// A value this app does not know, kept as it came.
+    case unknown(String)
+
+    public static let all: [TodoCardLinkKind] = [.preview, .recording, .report, .dashboard, .diff]
+
+    public init(rawValue: String) {
+        switch rawValue {
+        case "preview": self = .preview
+        case "recording": self = .recording
+        case "report": self = .report
+        case "dashboard": self = .dashboard
+        case "diff": self = .diff
+        default: self = .unknown(rawValue)
+        }
+    }
+
+    public var rawValue: String {
+        switch self {
+        case .preview: "preview"
+        case .recording: "recording"
+        case .report: "report"
+        case .dashboard: "dashboard"
+        case .diff: "diff"
+        case .unknown(let raw): raw
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        self.init(rawValue: raw)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        try c.encode(rawValue)
+    }
+}
+
 public nonisolated struct TodoCardLink: Codable, Hashable, Sendable {
     public var label: String
     public var url: String
-    public var kind: String?
+    public var kind: TodoCardLinkKind?
 
-    public init(label: String = "", url: String = "", kind: String? = nil) {
+    public init(label: String = "", url: String = "", kind: TodoCardLinkKind? = nil) {
         self.label = label
         self.url = url
         self.kind = kind
@@ -24,6 +70,6 @@ public nonisolated struct TodoCardLink: Codable, Hashable, Sendable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.label = (try? c.decodeIfPresent(String.self, forKey: .label)) ?? ""
         self.url = (try? c.decodeIfPresent(String.self, forKey: .url)) ?? ""
-        self.kind = try? c.decodeIfPresent(String.self, forKey: .kind)
+        self.kind = try? c.decodeIfPresent(TodoCardLinkKind.self, forKey: .kind)
     }
 }

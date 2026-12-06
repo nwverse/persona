@@ -3,10 +3,34 @@
 
 package proto
 
+// TodoCardLinkKind is a closed set of values.
+// A value this side does not know keeps its raw string and is not Valid.
+type TodoCardLinkKind string
+
+const (
+	TodoCardLinkKindPreview   TodoCardLinkKind = "preview"
+	TodoCardLinkKindRecording TodoCardLinkKind = "recording"
+	TodoCardLinkKindReport    TodoCardLinkKind = "report"
+	TodoCardLinkKindDashboard TodoCardLinkKind = "dashboard"
+	TodoCardLinkKindDiff      TodoCardLinkKind = "diff"
+)
+
+// TodoCardLinkKinds are the values of TodoCardLinkKind, in order.
+var TodoCardLinkKinds = []TodoCardLinkKind{TodoCardLinkKindPreview, TodoCardLinkKindRecording, TodoCardLinkKindReport, TodoCardLinkKindDashboard, TodoCardLinkKindDiff}
+
+// Valid reports whether v is one of TodoCardLinkKinds.
+func (v TodoCardLinkKind) Valid() bool {
+	switch v {
+	case TodoCardLinkKindPreview, TodoCardLinkKindRecording, TodoCardLinkKindReport, TodoCardLinkKindDashboard, TodoCardLinkKindDiff:
+		return true
+	}
+	return false
+}
+
 type TodoCardLink struct {
-	Label string `json:"label"`
-	URL   string `json:"url"`
-	Kind  string `json:"kind,omitempty"`
+	Label string           `json:"label"`
+	URL   string           `json:"url"`
+	Kind  TodoCardLinkKind `json:"kind,omitempty"`
 }
 
 // cardLinksDefs makes a value of each definition, for tests that read examples by definition name.

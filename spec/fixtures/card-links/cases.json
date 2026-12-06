@@ -17,7 +17,7 @@
         "value": {
           "label": "Deployment",
           "url": "https://example.com/deployments/12",
-          "kind": "deployment"
+          "kind": "report"
         }
       }
     }
