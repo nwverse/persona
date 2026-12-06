@@ -970,6 +970,39 @@ describe("the model pill on a cold main conversation", () => {
     expect(panel.props!.state.current).toEqual(mainSetup);
   });
 
+  it.each<[string, boolean]>([
+    ["refreshes the launcher catalog after an in-flight panel read settles", false],
+    ["skips the trailing launcher read after the pill unmounts", true],
+  ])("%s", async (_name, unmount) => {
+    const [launchersURL] = catalogURLs();
+    const launcherCatalogReads = () => calls.filter((c) => c.url === launchersURL);
+    let finish!: (response: Response) => void;
+    const pending = new Promise<Response>((resolve) => { finish = resolve; });
+    const original = fetch;
+    vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input) === launchersURL && launcherCatalogReads().length === 0) {
+        calls.push({ method: "GET", url: launchersURL });
+        return pending;
+      }
+      return original(input, init);
+    });
+
+    const session = chat();
+    await draw(session);
+    await open();
+    expect(launcherCatalogReads()).toHaveLength(1);
+    await draw({ ...session, rev: 7 });
+    expect(gate.isMainFirstScreenPending()).toBe(true);
+
+    await release();
+    expect(launcherCatalogReads()).toHaveLength(1);
+    if (unmount) act(() => root.render(null));
+    await act(async () => finish(json({ launchers: [{ name: "claude", source: "builtin" }], default: defaultSetup })));
+
+    expect(launcherCatalogReads()).toHaveLength(unmount ? 1 : 2);
+    if (!unmount) expect(panel.props!.providers.map((p) => p.id)).toContain("relay");
+  });
+
   it("reads only for the latest execution machine when it changes twice before the gate opens", async () => {
     const session = chat();
     await draw(session);
