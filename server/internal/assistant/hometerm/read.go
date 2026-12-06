@@ -158,7 +158,8 @@ func (r reader) computer(ctx context.Context, machine string) (assistantwire.Dev
 	case 0:
 		return assistantwire.Device{}, fmt.Errorf("no computer %q (machines_list has them)", machine)
 	default:
-		return assistantwire.Device{}, fmt.Errorf("several computers are named %q: pass its id (machines_list has them)", machine)
+		return assistantwire.Device{}, fmt.Errorf("several computers are named %q: pass its id (machines_list has them)",
+			machine)
 	}
 }
 

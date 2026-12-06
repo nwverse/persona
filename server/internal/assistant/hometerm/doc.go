@@ -9,9 +9,10 @@
 // cut to keep about 8 KB, and goes back as quoted data with a notice that it is terminal output, not the owner's words
 // (prompts.RenderHomeTerminalRead).
 //
-// tool.go is the gate and the kernel module; read.go finds the shell and reads it; clean.go is the text's way out. The
-// assistant registers the module and lists the tool in package assistant (service.go, dispatch_guard.go ToolsFor) and
-// answers its Host in owner_agent_words.go (docs/assistant/assistant.md "Reading the owner's terminal").
+// tool.go is the gate and the kernel module; read.go finds the shell and reads it; clean.go is the text's way out.
+// Package assistant registers the module (service.go), lists the tool per conversation (fleet_tools.go
+// homeTerminalTools, in the nodes' discovery and the hub's ToolsFor) and answers its Host in owner_agent_words.go
+// (docs/assistant/assistant.md "Reading the owner's terminal").
 //
 //persona:layer application
 package hometerm
