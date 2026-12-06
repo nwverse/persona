@@ -185,6 +185,7 @@ test('2. MathMarkdown rewrite, Markdown.ts inline math parsing, and MarkdownRend
 
   assert.equal(isAllowedMarkdownRenderUrl('resource://rawfile/render/render.html'), true);
   assert.equal(isAllowedMarkdownRenderUrl('resource://rawfile/render/katex.min.js'), true);
+  assert.equal(isAllowedMarkdownRenderUrl('resource://rawfile/render/mermaid.min.js'), true);
   assert.equal(isAllowedMarkdownRenderUrl('data:font/woff2;base64,AAA'), true);
   assert.equal(isAllowedMarkdownRenderUrl('about:blank'), true);
   assert.equal(isAllowedMarkdownRenderUrl('resource://rawfile/render/../secret'), false);
@@ -215,6 +216,11 @@ test('2. MathMarkdown rewrite, Markdown.ts inline math parsing, and MarkdownRend
   for (const asset of ['KaTeX-LICENSE.txt', 'katex.min.css', 'katex.min.js', 'mermaid-LICENSE.txt', 'mermaid.min.js', 'render.html', 'render.js']) {
     assert.ok(existsSync(new URL('../entry/src/main/resources/rawfile/render/' + asset, import.meta.url)), `missing rawfile asset: ${asset}`);
   }
+  const renderHtml = readFileSync(new URL('../entry/src/main/resources/rawfile/render/render.html', import.meta.url), 'utf8');
+  const renderJs = readFileSync(new URL('../entry/src/main/resources/rawfile/render/render.js', import.meta.url), 'utf8');
+  assert.equal(/<script[^>]*mermaid/i.test(renderHtml), false, 'mermaid.min.js must not load eagerly in render.html');
+  assert.ok(renderJs.includes('script.src = "mermaid.min.js"'));
+  assert.match(renderJs, /renderMermaid\s*=\s*async\s*[^{]*\{\s*await loadMermaid\(\);/);
   assert.ok(readFileSync(new URL('../../THIRD_PARTY_NOTICES.md', import.meta.url), 'utf8').includes('harmony/entry/src/main/resources/rawfile/render'));
 
   const hostSrc = readEts('components/MarkdownRenderHost.ets');
