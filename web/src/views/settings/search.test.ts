@@ -130,6 +130,7 @@ describe("the settings search's index", () => {
     const finds = (q: string, tab: string, anchor: string) => expect(searchSettings(q).groups, q).toContainEqual(expect.objectContaining({ tab, anchor }));
     finds(t("settings.main_chat_return_position"), "general", "main-chat-return-position");
     finds(t("settings.main_chat_return_restore"), "general", "main-chat-return-position");
+    finds(t("settings.show_raw_botmux"), "agents", "botmux-transcript-format");
     finds(t("lib-agent-settings.setting_effortLevel"), "agents", "settings-claude");
     finds(t("lib-agent-settings.setting_model_reasoning_effort"), "agents", "settings-codex");
     finds(t("settings-modelconfiguration.effort"), "models", "settings-model-config");
@@ -279,6 +280,12 @@ describe("the settings search's index", () => {
       anchor: "configuration-assistant-agents-highlights-agents_highlights",
       group: `${t("settings-labs.area_agents")} › ${title}`,
     }));
+  });
+
+  it.each(languages)("finds each task review trial at its own Labs card in $lang", ({ t, searchSettings }) => {
+    for (const [key, anchor] of [["verify_drawer_title", "verify-drawer-lab"], ["review_report_title", "review-report-lab"]]) {
+      expect(searchSettings(t(`settings-labs.${key}`)).groups).toContainEqual(expect.objectContaining({ tab: "labs", anchor }));
+    }
   });
 
   it.each(languages)("finds the Task Kernel switch in Labs in $lang", ({ t, searchSettings }) => {

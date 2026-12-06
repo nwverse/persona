@@ -11,6 +11,8 @@ import (
 	"github.com/nwverse/persona/server/internal/prompts"
 )
 
+const PromptWorkerSlimKey = "assistant.prompt_worker_slim"
+
 // ManagerEntry gives a manager setting its catalog description. The owner binds the key to the supported actions.
 func ManagerEntry(key string, actions []string) assistantwire.Setting {
 	entry, ok := managerCatalog()[key]
@@ -69,6 +71,11 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 		"assistant.approval_plain_explain": {
 			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_approval_plain_explain"),
 			About: "Off by default. When on, the Sorting model receives the tool name and arguments of hard-to-summarize Web approvals to explain their effects.",
+			Value: "true or false",
+		},
+		PromptWorkerSlimKey: {
+			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_prompt_worker_slim"),
+			About: "Off by default. When on, newly started task workers receive shorter instructions tailored to their assignment.",
 			Value: "true or false",
 		},
 		"assistant.start_requested_tasks": {
@@ -462,6 +469,11 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 			About: "off (the default) sends eligible routine reminders through ordinary delivery. on asks the Sorting model " +
 				"whether each eligible reminder should wake the supervisor or wait for the morning and evening briefings. " +
 				"Applies to new decisions as soon as the owner approves the change",
+			Value: "true or false",
+		},
+		"assistant.prompt_context_dedup": {
+			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_prompt_context_dedup"),
+			About: "off by default. On groups follow-up signals for the same task and skips repeating About Me notes when recovering after compaction",
 			Value: "true or false",
 		},
 		"assistant.auto_supervision_messages": {

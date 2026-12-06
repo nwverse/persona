@@ -1,7 +1,6 @@
 import { pendingPlanCounts } from "../lib/pending-plan-counts";
 import { loadFeed, useFeed } from "../lib/feed";
-import { chooseAgentRowStyle, chooseAgentSort, useAgentRowStyle, type AgentRowStyle, shareGrouping, useAgentSort, useAgentsDisplay, useAgentsDisplayEditable, useBotmuxHidden, useBotmuxShown, useHideAgentIntroducedUnread, useHubGrouping, type AgentSort, type AgentsDisplay } from "../lib/agents-display";
-import { useBotmuxMode } from "../lib/botmux-mode";
+import { chooseAgentRowStyle, chooseAgentSort, useAgentRowStyle, type AgentRowStyle, shareGrouping, useAgentSort, useAgentsDisplay, useBotmuxHidden, useHideAgentIntroducedUnread, useHubGrouping, type AgentSort, type AgentsDisplay } from "../lib/agents-display";
 import { activityOrder, priorityOrder, priorityTrees, useActivityDates, useActivityRanks } from "../lib/agent-sort";
 import { useSpaceOrder } from "../lib/space-order";
 import { arrangePageList, SidebarPageList } from "./SidebarPageList";
@@ -98,7 +97,7 @@ import { heldSidesOf, useHeldVersion } from "../lib/use-child-sessions";
 import { NoComputers, useAddComputer } from "./machines/AddComputerEntry";
 import { BADGE_CLASS, DOT_CLASS, type GoFn, GroupCount, HISTORY_ICON, holdsRow, morePagesLabel, morePagesMenu, type NavPage, type NodeMenuFn, pageIconStyle, pageLabel, type RegFn, rowKey, type RowMenuFn, Section, SidebarGroup, useActiveKey, useGo, useGroupFoldItem, useNavPages } from "./SidebarParts";
 import { NavPageIcon } from "./extensions/NavPageIcon";
-import { InGroupFill, InSidebarRoot, NavRow, PersonalAgents, PersonaRow, SessionRow, SidebarFooterLink, SubHeading, unreadShown, unreadShown as conversationUnread } from "./SidebarRows";
+import { InGroupFill, InSidebarRoot, NavRow, PersonalAgents, PersonaRow, SessionRow, SidebarFooterLink, SubHeading, UnreadTally, unreadShown, unreadShown as conversationUnread } from "./SidebarRows";
 import { SnapshotMenu, SnapshotNote } from "./SidebarSnapshot";
 import { GROUP_FILL, groupFill } from "./SidebarTree";
 import { GroupBranch, LooseSection, MachineSection, OtherConversationsSection, RepoMachineSection, SessionTally, ShellSpaceSection, type SpaceMenuFn, type WorkspaceTreeActions, SpaceSection, TodoTreeView } from "./SidebarTree";
@@ -151,7 +150,6 @@ const LinkTodoDialog = memo(lazyDialog(() => import("./LinkTodoDialog").then((m)
 const MoveToDirectionDialog = memo(lazyDialog(() => import("./MoveToDirectionDialog").then((m) => m.MoveToDirectionDialog)));
 // All Persona chats as a panel beside the sidebar, from its own chunk on the first open
 const AllChatsPopover = lazyDialog(() => import("./assistant/AllChatsPopover").then((m) => m.AllChatsPopover));
-const BotmuxModeChip = lazy(() => import("./BotmuxModeChip"));
 const PinnedQuickChip = lazy(() => import("./agents/PinnedQuickChip"));
 /** The pinned Agents a press away, on the Agents title row from the first pin on (its menu: agents/PinnedQuickChip.tsx,
  *  loaded off the first screen). */
@@ -403,12 +401,6 @@ const PENDING_GROUPING_ITEM = {
   label: t("work-entry.pending"),
   short: t("work-entry.pending"),
 };
-
-/** A folded Persona chats or Recent heading's count of the chats it hides that are Unread (#13425): the Agents list's
- *  folded tally (StateTally), so the mark and its number read as they do there, spoken as chats. Nothing at 0. */
-function UnreadTally({ n }: { n: number }) {
-  return n > 0 ? <StateTally chats counts={{ needs_you: 0, working: 0, bg_waiting: 0, unread: n }} /> : null;
-}
 
 export function Sidebar({ route, onSearch, onNewAgent, onNavigate, workspaceActions, active = true, hideCollapse = false }: { route: Route; onSearch: () => void; onNewAgent: () => void; onNavigate?: () => void; workspaceActions?: WorkspaceTreeActions; active?: boolean; hideCollapse?: boolean }) {
   const bindings = useBindings();
@@ -730,7 +722,7 @@ export function Sidebar({ route, onSearch, onNewAgent, onNavigate, workspaceActi
                     folded={recentFolded}
                     onToggle={toggleRecent}
                     help={t("sidebar.recent_chats_help")}
-                    tally={recentFolded && <><UnreadTally n={unreadRecent} />{allChatsCount}</>}
+                    tally={recentFolded && <UnreadTally n={unreadRecent} />}
                   />
                   <Collapse open={!recentFolded} sidebarFold>
                     <div className="sidebar-indent" inert={recentFolded || undefined} {...arrangeRecent}>
@@ -2320,16 +2312,11 @@ const MachineTabs = memo(function MachineTabs({ machines, all, selection, onChoo
  *  out); the pinned Agents are a button on the title row (PinnedAgentsButton), not a filter. */
 const FilterBar = memo(function FilterBar({ selection, counts, pending, onChoose }: { selection: AgentFilter; counts: FilterCounts; pending?: boolean; onChoose: (f: AgentFilter) => void }) {
   const keys = shownFilters(selection, counts);
-  const format = useBotmuxMode();
-  const shown = useBotmuxShown();
-  const editable = useAgentsDisplayEditable();
-  const botmuxMode = shown !== true ? "hide" : format;
-  const showBotmuxChip = counts.feishu > 0 || shown === false;
-  if (keys.length < 2 && !showBotmuxChip) return null;
+  if (keys.length < 2) return null;
   return (
     // one line that scrolls sideways, as the phone's chips do, never a second row under the title
     <div className="scrollbar-none mt-1.5 flex gap-0.5 overflow-x-auto px-1" style={CHIPS_FADE}>
-      {keys.length > 1 && <SegmentedTrack role="radiogroup" label={t("sidebar.quick_filters")} className="inline-flex shrink-0 items-center gap-0.5 rounded-full p-0.5" thumbClassName="rounded-full">
+      <SegmentedTrack role="radiogroup" label={t("sidebar.quick_filters")} className="inline-flex shrink-0 items-center gap-0.5 rounded-full p-0.5" thumbClassName="rounded-full">
       {keys.map((k) => {
         const f = AGENT_FILTERS.find((x) => x.key === k)!;
         const on = k === selection;
@@ -2353,8 +2340,7 @@ const FilterBar = memo(function FilterBar({ selection, counts, pending, onChoose
           </button>
         );
       })}
-      </SegmentedTrack>}
-      {showBotmuxChip && <Suspense fallback={null}><BotmuxModeChip mode={botmuxMode} disabled={!editable} /></Suspense>}
+      </SegmentedTrack>
       <span aria-hidden className="w-4 shrink-0" />
     </div>
   );

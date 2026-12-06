@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/feedwindow"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/modapi"
@@ -1450,7 +1451,7 @@ func (s *Service) taskRoutes() {
 		}
 		ctx := ownerStart(r.Context())
 		if in.ScheduleGrant {
-			ctx = scheduleGranting(ctx)
+			ctx = schedule.ScheduleGranting(ctx)
 		}
 		p, err := s.startPlanWithOptions(ctx, r.PathValue("id"), in.Tasks, in.Remember, planStartOptionsFromInput(in.SkipIndices, in.AllowOverlapIndices))
 		if err != nil {
@@ -1631,17 +1632,17 @@ func (s *Service) taskRoutes() {
 			if window.at != nil {
 				ctx = db.WithAssistantViewSnapshotWindow(ctx, *window.at, window.before)
 			}
-			views, err := s.conversationViews(ctx, r.PathValue("id"))
+			views, err := s.viewsComp().ConversationViews(ctx, r.PathValue("id"))
 			if err != nil {
 				apierr.Write(w, http.StatusServiceUnavailable, err)
 				return
 			}
-			actions, err := s.conversationViewActions(ctx, r.PathValue("id"))
+			actions, err := s.viewsComp().ConversationViewActions(ctx, r.PathValue("id"))
 			if err != nil {
 				apierr.Write(w, http.StatusServiceUnavailable, err)
 				return
 			}
-			blocks, err := s.conversationViewBlockKeys(ctx, r.PathValue("id"))
+			blocks, err := s.viewsComp().ConversationViewBlockKeys(ctx, r.PathValue("id"))
 			if err != nil {
 				apierr.Write(w, http.StatusServiceUnavailable, err)
 				return

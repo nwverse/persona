@@ -801,6 +801,8 @@ func RenderAskLater(a AskLater) string { return render("assistant/ask_later", a)
 type Supervise struct {
 	Level   string
 	Entries []SuperviseEntry
+	// PromptContextDedup groups signals that share a to-do in the same rendered wakeup.
+	PromptContextDedup bool
 	// Leader: it goes to a leader conversation, for a manual Agent explicitly assigned to it (#5732); Escalated: an
 	// entry is a leader's needs_user, told the main conversation.
 	Leader, Escalated bool
@@ -858,6 +860,8 @@ type SuperviseEntry struct {
 	Session         string              // its agent's session id (short)
 	AgentID         string              // full id for durable deduplication; not rendered
 	Last            string              // what its agent said last
+	LastAt          time.Time           // when the session supplying Last or Closeout was last updated
+	LastFromTurn    bool                // Last or Closeout came from the full turn answer rather than the session preview
 	Closeout        *SuperviseCloseout  // the closeout its agent ended the turn with (#3612), nil when it wrote none
 	Link            string              // the task's page ("" when the hub has no public_url)
 	// Origin conversation that dispatched the task, preserved across hand-overs (#13657).
@@ -1008,7 +1012,12 @@ type SuperviseAsk struct {
 	Reminded bool
 }
 
-func RenderSupervise(s Supervise) string { return render("assistant/supervise", s) }
+func RenderSupervise(s Supervise) string {
+	return render("assistant/supervise", struct {
+		Supervise
+		Tasks [][]SuperviseEntry
+	}{s, superviseTasks(s.Entries, s.PromptContextDedup)})
+}
 
 type DraftPR struct {
 	Language, URL, Head string
@@ -1061,6 +1070,13 @@ func RenderSuperviseReviewRework(r SuperviseReviewRework) string {
 // RenderTaskDoneWhen is what follows a supervised task's prompt: what done means, and that the agent shows it.
 func RenderTaskDoneWhen(criteria []string) string {
 	return render("assistant/task_done_when", struct{ Criteria []string }{criteria})
+}
+
+func RenderSlimTaskDoneWhen(criteria []string, language string) string {
+	return render("assistant/task_done_when_slim", struct {
+		Criteria []string
+		Language string
+	}{criteria, language})
 }
 
 // RenderTaskGoal is a task's done_when as one checkable condition, for the Claude Code or Codex /goal typed after the

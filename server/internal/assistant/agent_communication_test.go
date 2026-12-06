@@ -36,7 +36,7 @@ func communicationFixture(t *testing.T) (*inboxHub, *outboundMemoryStore, *stubS
 
 func communicationSend(t *testing.T, h *inboxHub, target, key string) (string, error) {
 	t.Helper()
-	result := h.mcpCall(t.Context(), "server", "s1", "agent_communication", standingJSON(t, map[string]any{"action": "send", "authorization_id": "sa_agent", "target": target, "text": "Example task update.", "idempotency_key": key}), false)
+	result := h.Service.mcpCall(t.Context(), "server", "s1", "agent_communication", standingJSON(t, map[string]any{"action": "send", "authorization_id": "sa_agent", "target": target, "text": "Example task update.", "idempotency_key": key}), false)
 	var text string
 	for _, c := range result.Content {
 		text += c.Text
@@ -55,8 +55,8 @@ func TestAgentCommunicationOwnerDMWithoutPerMessageApprovalAndAudit(t *testing.T
 			t.Fatalf("out=%s err=%v", out, err)
 		}
 	}
-	if len(c.sentList()) != 2 || len(st.audit) != 2 || len(h.pendingInteractions()) != 0 {
-		t.Fatalf("sent=%d audit=%d cards=%d", len(c.sentList()), len(st.audit), len(h.pendingInteractions()))
+	if len(c.sentList()) != 2 || len(st.audit) != 2 || len(h.Service.pendingInteractions()) != 0 {
+		t.Fatalf("sent=%d audit=%d cards=%d", len(c.sentList()), len(st.audit), len(h.Service.pendingInteractions()))
 	}
 	for _, row := range st.audit {
 		var through, origin, target map[string]string
@@ -92,9 +92,9 @@ func TestAgentCommunicationRejectsRevoked(t *testing.T) {
 	if _, err := communicationSend(t, h, "oc_example_dm", "before-revoke"); err != nil {
 		t.Fatal(err)
 	}
-	h.standingMu.Lock()
-	err := h.saveStandingAuthorizations(t.Context(), 1, StandingAuthorizations{Revision: 2, Authorizations: []StandingAuthorization{}})
-	h.standingMu.Unlock()
+	h.Service.standingMu.Lock()
+	err := h.Service.saveStandingAuthorizations(t.Context(), 1, StandingAuthorizations{Revision: 2, Authorizations: []StandingAuthorization{}})
+	h.Service.standingMu.Unlock()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -112,14 +112,14 @@ func TestAgentCommunicationDefaultOffAndCallerIsolation(t *testing.T) {
 	if _, err := st.TakeSetting(t.Context(), agentCommunicationKey, new(bool)); err != nil {
 		t.Fatal(err)
 	}
-	if enabled, err := h.agentCommunicationEnabled(t.Context()); err != nil || enabled {
+	if enabled, err := h.Service.agentCommunicationEnabled(t.Context()); err != nil || enabled {
 		t.Fatalf("default=%v err=%v", enabled, err)
 	}
 	if _, err := communicationSend(t, h, "oc_example_dm", "disabled"); err == nil || !strings.Contains(err.Error(), "disabled") {
 		t.Fatalf("err=%v", err)
 	}
 	_ = st.PutSetting(t.Context(), agentCommunicationKey, true)
-	_, err := h.toolAgentCommunication(t.Context(), "server", "other", standingJSON(t, map[string]any{"action": "send", "authorization_id": "sa_agent", "target": "oc_example_dm", "text": "Example update.", "idempotency_key": "other"}))
+	_, err := h.Service.toolAgentCommunication(t.Context(), "server", "other", standingJSON(t, map[string]any{"action": "send", "authorization_id": "sa_agent", "target": "oc_example_dm", "text": "Example update.", "idempotency_key": "other"}))
 	if err == nil || !strings.Contains(err.Error(), "another Agent") || len(c.sentList()) != 0 {
 		t.Fatalf("err=%v sent=%d", err, len(c.sentList()))
 	}
@@ -187,44 +187,44 @@ func TestAgentCommunicationSwitchRequiresOwnerAndPersistsBoolean(t *testing.T) {
 func TestAgentCommunicationTaskCompletionAndEveryoneDeny(t *testing.T) {
 	t.Run("task", func(t *testing.T) {
 		h, st, c, g := communicationFixture(t)
-		h.todos.loaded = true
+		h.Service.todos.loaded = true
 		done := time.Now()
-		h.todos.mu.Lock()
-		if h.todos.todos == nil {
-			h.todos.todos = map[string]*Todo{}
+		h.Service.todos.mu.Lock()
+		if h.Service.todos.todos == nil {
+			h.Service.todos.todos = map[string]*Todo{}
 		}
-		if h.todos.activeBySession == nil {
-			h.todos.activeBySession = map[[2]string]string{}
+		if h.Service.todos.activeBySession == nil {
+			h.Service.todos.activeBySession = map[[2]string]string{}
 		}
-		h.todos.todos["todo_example"] = &Todo{ID: "todo_example"}
-		h.todos.activeBySession[[2]string{"server", "s1"}] = "todo_example"
-		h.todos.mu.Unlock()
+		h.Service.todos.todos["todo_example"] = &Todo{ID: "todo_example"}
+		h.Service.todos.activeBySession[[2]string{"server", "s1"}] = "todo_example"
+		h.Service.todos.mu.Unlock()
 		g.Messages.Delegation.TodoID = "todo_example"
 		_ = st.PutSetting(t.Context(), standingAuthorizationsKey, StandingAuthorizations{Revision: 2, Authorizations: []StandingAuthorization{g}})
 		if _, err := communicationSend(t, h, "oc_example_dm", "task-active"); err != nil || len(c.sentList()) != 1 {
 			t.Fatalf("active task: err=%v sent=%d", err, len(c.sentList()))
 		}
-		h.todos.mu.Lock()
-		h.todos.todos["todo_example"].DoneAt = &done
-		h.todos.mu.Unlock()
+		h.Service.todos.mu.Lock()
+		h.Service.todos.todos["todo_example"].DoneAt = &done
+		h.Service.todos.mu.Unlock()
 		if _, err := communicationSend(t, h, "oc_example_dm", "task-ended"); err == nil || !strings.Contains(err.Error(), "ended") || len(c.sentList()) != 1 {
 			t.Fatalf("err=%v sent=%d", err, len(c.sentList()))
 		}
 	})
 	t.Run("detached", func(t *testing.T) {
 		h, st, c, g := communicationFixture(t)
-		h.todos.loaded = true
-		h.todos.mu.Lock()
-		if h.todos.todos == nil {
-			h.todos.todos = map[string]*Todo{}
+		h.Service.todos.loaded = true
+		h.Service.todos.mu.Lock()
+		if h.Service.todos.todos == nil {
+			h.Service.todos.todos = map[string]*Todo{}
 		}
-		if h.todos.activeBySession == nil {
-			h.todos.activeBySession = map[[2]string]string{}
+		if h.Service.todos.activeBySession == nil {
+			h.Service.todos.activeBySession = map[[2]string]string{}
 		}
-		h.todos.todos["todo_example"] = &Todo{ID: "todo_example"}
-		h.todos.todos["todo_other"] = &Todo{ID: "todo_other"}
-		h.todos.activeBySession[[2]string{"server", "s1"}] = "todo_other"
-		h.todos.mu.Unlock()
+		h.Service.todos.todos["todo_example"] = &Todo{ID: "todo_example"}
+		h.Service.todos.todos["todo_other"] = &Todo{ID: "todo_other"}
+		h.Service.todos.activeBySession[[2]string{"server", "s1"}] = "todo_other"
+		h.Service.todos.mu.Unlock()
 		g.Messages.Delegation.TodoID = "todo_example"
 		_ = st.PutSetting(t.Context(), standingAuthorizationsKey, StandingAuthorizations{Revision: 2, Authorizations: []StandingAuthorization{g}})
 		if _, err := communicationSend(t, h, "oc_example_dm", "task-detached"); err == nil || !strings.Contains(err.Error(), "no longer attached") || len(c.sentList()) != 0 {
@@ -233,7 +233,7 @@ func TestAgentCommunicationTaskCompletionAndEveryoneDeny(t *testing.T) {
 	})
 	t.Run("everyone", func(t *testing.T) {
 		h, _, c, _ := communicationFixture(t)
-		_, err := h.toolAgentCommunication(t.Context(), "server", "s1", standingJSON(t, map[string]any{"action": "send", "authorization_id": "sa_agent", "target": "oc_example_dm", "text": "@Everyone Example update.", "mentions": []map[string]string{{"user_id": "all", "name": "Everyone"}}, "idempotency_key": "everyone"}))
+		_, err := h.Service.toolAgentCommunication(t.Context(), "server", "s1", standingJSON(t, map[string]any{"action": "send", "authorization_id": "sa_agent", "target": "oc_example_dm", "text": "@Everyone Example update.", "mentions": []map[string]string{{"user_id": "all", "name": "Everyone"}}, "idempotency_key": "everyone"}))
 		if err == nil || len(c.sentList()) != 0 {
 			t.Fatalf("err=%v sent=%d", err, len(c.sentList()))
 		}
@@ -257,7 +257,7 @@ func TestAgentCommunicationReadOnlyNewMessagesAndRechecksRevocation(t *testing.T
 					{ID: "new", Text: "New reply", At: g.GrantedAt.Add(time.Second), ReplyTo: &connectorwire.ThreadQuote{ID: "old", From: "owner", Text: "Old text"}},
 				}}, nil
 			})
-			out, err := h.toolAgentCommunication(t.Context(), "server", "s1", standingJSON(t, map[string]any{"action": "read", "authorization_id": "sa_agent", "target": "oc_example_dm"}))
+			out, err := h.Service.toolAgentCommunication(t.Context(), "server", "s1", standingJSON(t, map[string]any{"action": "read", "authorization_id": "sa_agent", "target": "oc_example_dm"}))
 			if revoke {
 				if err == nil || !strings.Contains(err.Error(), "revoked") {
 					t.Fatalf("out=%s err=%v", out, err)
@@ -287,7 +287,7 @@ func TestAgentCommunicationFinalCheckAfterPrepare(t *testing.T) {
 func TestAgentCommunicationCannotIssueItsOwnGrant(t *testing.T) {
 	h, _, _, _ := communicationFixture(t)
 	for _, key := range []string{standingAuthorizationsKey, agentCommunicationKey} {
-		if err := h.checkPersonaSettingLocation(t.Context(), ToolCall{MachineID: "server", SessionID: "s1"}, personaSettingsInput{Key: key, Action: "set"}); err == nil {
+		if err := h.Service.checkPersonaSettingLocation(t.Context(), ToolCall{MachineID: "server", SessionID: "s1"}, personaSettingsInput{Key: key, Action: "set"}); err == nil {
 			t.Fatalf("Agent may set %s", key)
 		}
 	}
@@ -323,7 +323,7 @@ func TestAgentCommunicationRechecksAfterAudit(t *testing.T) {
 					return st.PutSetting(t.Context(), agentCommunicationKey, false)
 				}
 			}}
-			h.setStore(func() Store { return boundary })
+			h.Service.setStore(func() Store { return boundary })
 			_, err := communicationSend(t, h, "oc_example_dm", "audit-boundary-"+change)
 			if err == nil || !strings.Contains(err.Error(), change) || len(c.sentList()) != 0 {
 				t.Fatalf("authorization %s after audit: err=%v sent=%d", change, err, len(c.sentList()))
@@ -346,7 +346,7 @@ func TestAgentCommunicationReadRechecksPrivacyAfterFetch(t *testing.T) {
 		h.f.sessions["server"] = []proto.Session{{MachineID: "server", SessionID: "s1", Assistant: true, Space: SpaceHealth}}
 		return connectorwire.ThreadPage{Chat: connectorwire.ThreadChat{ID: "oc_example_dm", Kind: "dm"}, Messages: []connectorwire.ThreadMessage{{ID: "new", Text: "New reply", At: g.GrantedAt.Add(time.Second)}}}, nil
 	})
-	out, err := h.toolAgentCommunication(t.Context(), "server", "s1", standingJSON(t, map[string]any{"action": "read", "authorization_id": "sa_agent", "target": "oc_example_dm"}))
+	out, err := h.Service.toolAgentCommunication(t.Context(), "server", "s1", standingJSON(t, map[string]any{"action": "read", "authorization_id": "sa_agent", "target": "oc_example_dm"}))
 	if err == nil || !strings.Contains(err.Error(), "cannot read communication grant messages") || out != "" {
 		t.Fatalf("out=%s err=%v", out, err)
 	}
@@ -365,7 +365,7 @@ func TestAgentCommunicationReadRechecksAfterVisibility(t *testing.T) {
 		err := st.PutSetting(t.Context(), standingAuthorizationsKey, StandingAuthorizations{Revision: 2, Authorizations: []StandingAuthorization{g}})
 		return assistantwire.InboxConfig{}, err
 	})
-	out, err := h.toolAgentCommunication(t.Context(), "server", "s1", standingJSON(t, map[string]any{"action": "read", "authorization_id": "sa_agent", "target": "oc_example_dm"}))
+	out, err := h.Service.toolAgentCommunication(t.Context(), "server", "s1", standingJSON(t, map[string]any{"action": "read", "authorization_id": "sa_agent", "target": "oc_example_dm"}))
 	if err == nil || !strings.Contains(err.Error(), "expired") || out != "" {
 		t.Fatalf("out=%s err=%v", out, err)
 	}

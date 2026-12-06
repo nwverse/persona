@@ -182,7 +182,9 @@ func (s *Service) toolAgentCommunication(ctx context.Context, machine, session s
 	}
 	if in.Action == "read" {
 		// Newest page only, no cursor/history or arbitrary connector action is exposed.
-		page, err := s.readWakeChat(ctx, &taskWakeOn{Source: g.Messages.Channel, Chat: in.Target})
+		var page connectorwire.ThreadPage
+		err := s.AppCall(ctx, assistantwire.AppInbox, assistantwire.InboxThreadPage,
+			assistantwire.InboxThreadPageParams{Source: g.Messages.Channel, Thread: in.Target}, &page)
 		if err != nil {
 			return "", err
 		}
