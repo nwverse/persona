@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/hometerm"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -220,6 +221,9 @@ func (s *Service) ToolsFor(ctx context.Context, machine, session string) []proto
 	tools := append(s.Tools(ctx), s.healthTools(ctx, machine, session)...)
 	tools = append(tools, s.externalSourceTools(ctx, machine, session)...)
 	tools = append(tools, s.externalWatchTools(ctx, machine, session)...)
+	if s.userOpened(ctx, session) && !s.isGuest(ctx, machine, session) { // the owner's own; each call checks its turn too
+		tools = append(tools, localizedMCPTools(toolsNamed([]string{hometerm.ToolName}), s.toolLanguage(ctx))...)
+	}
 	return visibility.Filter(append(s.guardTools(ctx, machine, session, tools), s.spaceTools(ctx, machine, session)...), compat.MCPToolIdentity)
 }
 
