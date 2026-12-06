@@ -1527,14 +1527,17 @@ def archive_history(scope, excluded, target, progress):
                     # the request runtime), while an absolute link's text may still spell an
                     # unresolved prefix whose parent path is a symlink (macOS /var -> /private/var,
                     # or a TMPDIR reached through a link). Resolve the target before the
-                    # containment check: a link that stays inside the root after normalization
-                    # is accepted, while a real escape - including one reached through an
-                    # in-root alias - still raises.
+                    # containment check so a link that stays inside the root after normalization
+                    # is accepted through such a prefix. The archive keeps its canonical-spelling
+                    # invariant: a traversal cancelled by ".." in the link text is rejected even
+                    # when normalization would land inside the root (see symlink_target).
+                    if ".." in PurePosixPath(info.linkname).parts:
+                        raise BackupValidationError("archive_link", f"{name!r}: absolute symlink target uses a non-canonical '..' spelling")
                     root_path = Path(prefix.rstrip("/"))
-                    target_path = Path(info.linkname).resolve(strict=False)
                     try:
+                        target_path = Path(info.linkname).resolve(strict=False)
                         target_relative = target_path.relative_to(root_path)
-                    except ValueError:
+                    except (ValueError, OSError, RuntimeError):
                         raise BackupValidationError("archive_link", f"{name!r}: absolute symlink target is outside its history root")
                     relative = archive_path(target_relative.as_posix(), name)
                     info.linkname = posixpath.relpath(f"{root}/{relative}", posixpath.dirname(name))

@@ -451,6 +451,14 @@ pathlib.Path({str(resumed)!r}).touch()
             webdev.snapshot(request)
         self.assertIn("outside its history root", str(caught.exception))
 
+        # A cancelled ".." spelling is rejected on canonical-spelling grounds even though
+        # resolving it would land inside the root.
+        dotdot_link = runtime / "data" / "dotdot-link"
+        dotdot_link.symlink_to(str(runtime) + "/data/../data/history.txt")
+        with self.assertRaises(webdev.BackupValidationError) as caught_dotdot:
+            webdev.snapshot(request)
+        self.assertIn("non-canonical", str(caught_dotdot.exception))
+
     def test_runtime_allowlist_prunes_excluded_and_undeclared_subtrees(self):
         request = self.history_fixture()
         runtime = Path(request["runtime"])
