@@ -1978,7 +1978,7 @@ func (s *Service) drainRelays(machine string, list []proto.Session) {
 				s.restoreDigest(replay, time.Time{}, time.Time{})
 			}
 			if taken && !stale && err == nil {
-				s.availQueueDelivered(machine, id, msg, time.Now())
+				s.availQueueDelivered(machine, id, relayKind(msg), msg.QueuedAt, msg.Depth, time.Now())
 			}
 			if taken {
 				s.publish(context.Background()) // it no longer shows waiting

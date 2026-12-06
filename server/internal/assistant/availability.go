@@ -187,36 +187,6 @@ func (s *Service) availStartedBy(machine, session, source string, now time.Time)
 	b.inputs[k] = availInput{source: source, until: now.Add(availInputFor)}
 }
 
-// relayKind is what a queued message counts as: its message source, else a notice.
-func relayKind(msg relayMsg) string {
-	if src := msg.source(); src != nil {
-		return src.Kind
-	}
-	return roundNotice
-}
-
-// queuedAs is msg taking queued message old's place: it has waited since old was queued.
-func (msg relayMsg) queuedAs(old relayMsg) relayMsg {
-	msg.QueuedAt, msg.Depth = old.QueuedAt, old.Depth
-	return msg
-}
-
-// availOpenTasks is how many tasks are open now; -1 when the to-dos are not loaded.
-func (s *Service) availOpenTasks() int {
-	s.todos.mu.RLock()
-	defer s.todos.mu.RUnlock()
-	if !s.todos.loaded {
-		return -1
-	}
-	n := 0
-	for _, t := range s.todos.todos {
-		if t != nil && t.DoneAt == nil && !t.Cancelled() {
-			n++
-		}
-	}
-	return n
-}
-
 // availOwnerSpoke: the owner's message for machine's assistant conversation was accepted. The earliest one without a
 // reply is what the reply wait is measured from.
 func (s *Service) availOwnerSpoke(r SessionRef, now time.Time) {
@@ -561,13 +531,14 @@ func (s *Service) availSweep(machine string, list []proto.Session, now time.Time
 	}
 }
 
-// availQueueDelivered: queued message msg went into machine's conversation to.
-func (s *Service) availQueueDelivered(machine, to string, msg relayMsg, now time.Time) {
-	if msg.QueuedAt.IsZero() {
+// availQueueDelivered: a queued message of kind (relayKind) went into machine's conversation to. queuedAt is when it
+// was first queued and depth how long the queue was with it then.
+func (s *Service) availQueueDelivered(machine, to, kind string, queuedAt time.Time, depth int, now time.Time) {
+	if queuedAt.IsZero() {
 		return // queued by a manager from before the metric
 	}
-	s.workEvent(machine, to, queueWaitEvent, map[string]any{"kind": relayKind(msg), "wait": now.Sub(msg.QueuedAt).Seconds(),
-		"depth": msg.Depth, "main": s.isMain(context.Background(), to)})
+	s.workEvent(machine, to, queueWaitEvent, map[string]any{"kind": kind, "wait": now.Sub(queuedAt).Seconds(),
+		"depth": depth, "main": s.isMain(context.Background(), to)})
 }
 
 // availAskEnded: a card ended (InteractionResolved). One whose answer failed is still open and not counted.
@@ -682,7 +653,8 @@ const (
 	askWhoExpired    = "expired"   // ended because nobody answered it in time
 )
 
-// taskAsk is one answered task card of the acceptance book (availabilityAsks), for summarizeAvailability.
+// taskAsk is one answered task card of the acceptance book (availAsks, availability_wire.go), for
+// summarizeAvailability.
 type taskAsk struct {
 	kind, who string
 	after     float64
@@ -875,77 +847,6 @@ func summarizeAvailability(hours int, since time.Time, events []db.WorkEvent, lo
 	return out
 }
 
-// availabilityAsks are the task cards (a supervised task's decision or conclusion, a deployed task's "Please verify")
-// asked since since and answered, as the acceptance book still has them: by the owner, the task's supervisor, or by
-// default at a reversible decision's deadline. A card whose task was closed or asked again is no longer in the book.
-func (s *Service) availabilityAsks(ctx context.Context, since time.Time) []taskAsk {
-	b := &s.accept
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if !s.loadAcceptLocked(ctx) {
-		return nil
-	}
-	var out []taskAsk
-	for _, a := range b.asks {
-		if a == nil || a.AskedAt.Before(since) || a.AcceptedAt.IsZero() {
-			continue
-		}
-		t := taskAsk{kind: "verify", who: askByOwner, after: max(a.AcceptedAt.Sub(a.AskedAt).Seconds(), 0)}
-		switch {
-		case decideAsk(a):
-			t.kind = "decision"
-		case a.Conclusion:
-			t.kind = "conclusion"
-		}
-		switch {
-		case a.ByDefault:
-			t.who = askWhoDefault
-		case a.BySupervisor, a.ByAssistant:
-			t.who = askWhoSupervisor
-		case a.Superseded:
-			// Its supervisor moved on or took it back (supersedeDecision): ended without the owner's answer, never theirs.
-			t.who = askWhoDismissed
-		}
-		out = append(out, t)
-	}
-	return out
-}
-
-// availabilityQueued are the conversations with system messages waiting now.
-func (s *Service) availabilityQueued(ctx context.Context, now time.Time) []queuedNow {
-	b := &s.relays
-	b.mu.Lock()
-	if !s.relayLocked(ctx) {
-		b.mu.Unlock()
-		return nil
-	}
-	var out []queuedNow
-	for id, q := range b.st.Queue {
-		if len(q) == 0 {
-			continue
-		}
-		oldest := now
-		for _, msg := range q {
-			at := msg.QueuedAt
-			if at.IsZero() {
-				at = msg.At
-			}
-			if !at.IsZero() && at.Before(oldest) {
-				oldest = at
-			}
-		}
-		out = append(out, queuedNow{Conversation: id, Depth: len(q), OldestSeconds: now.Sub(oldest).Seconds()})
-	}
-	b.mu.Unlock()
-	for i := range out {
-		out[i].Main = s.isMain(ctx, out[i].Conversation)
-	}
-	slices.SortFunc(out, func(a, b queuedNow) int {
-		return cmp.Or(cmp.Compare(b.OldestSeconds, a.OldestSeconds), cmp.Compare(a.Conversation, b.Conversation))
-	})
-	return out
-}
-
 func (s *Service) availabilityRoutes() {
 	// ?hours=168 (the default: a week; at most 30 days, as long as the events are kept).
 	s.handle("GET /api/v1/assistant/availability", func(w http.ResponseWriter, r *http.Request) {
@@ -969,7 +870,7 @@ func (s *Service) availabilityRoutes() {
 			apierr.Write(w, http.StatusServiceUnavailable, err)
 			return
 		}
-		apierr.WriteJSON(w, summarizeAvailability(hours, since, events, s.location(r.Context()), s.availabilityAsks(r.Context(), since),
+		apierr.WriteJSON(w, summarizeAvailability(hours, since, events, s.location(r.Context()), s.availAsks(r.Context(), since),
 			s.availabilityQueued(r.Context(), now)))
 	})
 }
