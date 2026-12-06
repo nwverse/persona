@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/nwverse/persona/server/internal/proto"
 	"net/http"
 	"slices"
 	"strings"
@@ -22,7 +23,7 @@ import (
 type fakeHost struct {
 	*platformtest.FakeBase
 	owners, sent bool
-	list         paneList
+	list         any // a paneList, or the node's own proto.PanesResponse
 	screen       string
 	status       string
 	mu           sync.Mutex
@@ -34,7 +35,7 @@ type nodeCall struct {
 	params          map[string]any
 }
 
-func newHost(t *testing.T, list paneList, screen string) *fakeHost {
+func newHost(t *testing.T, list any, screen string) *fakeHost {
 	h := &fakeHost{FakeBase: platformtest.NewBase(t), owners: true, sent: true, list: list, screen: screen, status: "idle"}
 	h.SetDevices(assistantwire.Device{ID: "mac", Name: "Studio", Online: true, Reachable: true},
 		assistantwire.Device{ID: "air", Name: "Air", Online: false, Reachable: false})
@@ -92,7 +93,7 @@ func (ports) Report(*http.Request, defect.Defect)     {}
 // homeHost is a classic herdr host with a project space "w1" and the home space "home" (labelled "Persona ~/", marked
 // by the node), whose tabs are 1 "shell", 2 "build" and 3 "shell", with panes.
 func homeHost(panes ...paneItem) paneHost {
-	return paneHost{Workspaces: []paneSpace{{ID: "w1", Label: "web"}, {ID: "home", Label: "Persona ~/", Role: homeRole}},
+	return paneHost{Workspaces: []paneSpace{{ID: "w1", Label: "web"}, {ID: "home", Label: "Persona ~/", Role: proto.PaneSpaceRoleHome}},
 		Tabs:  []paneTab{homeTab("t1", "shell", 1), homeTab("t2", "build", 2), homeTab("t3", "shell", 3)},
 		Panes: panes}
 }
@@ -184,6 +185,24 @@ func TestOnlyTheMarkedHomeSpaceIsRead(t *testing.T) {
 	}
 	if got := h.screenReads(); len(got) != 0 {
 		t.Fatalf("a space matched by its label was read: %v", got)
+	}
+}
+
+// The node's own panes.list answer (proto.PanesResponse, as the node encodes it) is read as it is: the space it marks
+// proto.PaneSpaceRoleHome is the home space, and herdr's own "~" beside it is not, so a change of the contract's tag or
+// value fails here.
+func TestTheNodesOwnListingIsRead(t *testing.T) {
+	list := proto.PanesResponse{Hosts: []proto.PaneHost{{Kind: proto.PaneHostKind("herdr"),
+		Workspaces: []proto.PaneSpace{{ID: "w1", Label: "~"}, {ID: "w2", Label: "Persona ~/", Role: proto.PaneSpaceRoleHome}},
+		Tabs:       []proto.PaneTab{{ID: "w1:t1", WorkspaceID: "w1", Label: "1", Number: 1}, {ID: "w2:t1", WorkspaceID: "w2", Label: "shell", Number: 1}},
+		Panes: []proto.PaneItem{{Pane: "w1:p1", TabID: "w1:t1", WorkspaceID: "w1", Foreground: "zsh"},
+			{Pane: "w2:p1", TabID: "w2:t1", WorkspaceID: "w2", Foreground: "zsh"}}}}}
+	h := newHost(t, list, "ok")
+	if out, err := h.run(t, `{"machine":"Studio"}`); err != nil || !strings.Contains(out, `"ok"`) {
+		t.Fatalf("answer = %q, %v", out, err)
+	}
+	if got := h.screenReads(); !slices.Equal(got, []string{"pane:w2:p1"}) {
+		t.Fatalf("read %v, want only the marked home space's shell", got)
 	}
 }
 

@@ -18,8 +18,6 @@ import (
 )
 
 const (
-	// homeRole is the role panes.list gives a computer's home space (proto.PaneSpace's role on a node that has it).
-	homeRole     = "home"
 	defaultLines = 60
 	mostLines    = 200
 	// readAbove is how many lines a read asks the node for above the ones it keeps, so masking (clean.go) sees a
@@ -51,9 +49,9 @@ type paneHost struct {
 }
 
 type paneSpace struct {
-	ID    string `json:"id"`
-	Label string `json:"label"`
-	Role  string `json:"role"`
+	ID    string              `json:"id"`
+	Label string              `json:"label"`
+	Role  proto.PaneSpaceRole `json:"role"` // proto.PaneSpaceRoleHome on the space a node marks as the home space
 }
 
 type paneTab struct {
@@ -172,7 +170,7 @@ func (r reader) computer(ctx context.Context, machine string) (assistantwire.Dev
 // it. Ids are a host's own, so the shells are looked up in the host that marks the space.
 func homeShells(list paneList) ([]shell, bool) {
 	for _, h := range list.Hosts {
-		i := slices.IndexFunc(h.Workspaces, func(w paneSpace) bool { return w.Role == homeRole })
+		i := slices.IndexFunc(h.Workspaces, func(w paneSpace) bool { return w.Role == proto.PaneSpaceRoleHome })
 		if i < 0 {
 			continue
 		}
