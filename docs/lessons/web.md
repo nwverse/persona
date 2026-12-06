@@ -350,6 +350,18 @@ the first pages (`sessionSummaries`) is not a computer's count either while the 
 `MOCK_SESSIONS_LIST=1` and without it, with the default roster (several assistants) and `MOCK_MANAGERS=1`, and with
 `GET /api/v1/sessions` answering 500 in the browser.
 
+## A name the web gives a session row does not reach the paged list's groups (#24421)
+
+The web names a computer's home space My terminals from `space_role: "home"` on a session row (`lib/space-name.ts`),
+and every list built from rows followed it. The paged Agents list's By space is not built from rows: its groups are the
+hub's catalog, which the hub names from the first row's `space_name` and which carries no role, so on every current hub
+that group read the node's label (`Persona ~/`) while the tests, all on the complete list, passed. Wherever the web
+derives a name or a rule from a row's fields, check the paged path's groups too (`catalogGroups`, `countGroups`,
+`heldGroupForSession`) and test it with a hello that has `sessions_list`, `sessions_agents_only` and
+`sessions_catalog` (in the browser: the mock with `MOCK_SESSIONS_LIST=1 MOCK_SESSIONS_CATALOG=1 MOCK_MANAGERS=1` and
+its pins cleared, or the sidebar stays on the complete list). Where the catalog lacks the fact, learn it from the rows
+and listings the page reads (`noteHomeRows`, `noteHomeListing`) and say which group can still show the hub's name.
+
 ## A date field's change fires per typed segment; a list hidden under a narrow detail drops the focus (web audit, 2026-11-14)
 
 - `<input type="date">`, `time` and `datetime-local` fire `input` (React's `onChange`) whenever the typed segments make
@@ -1969,3 +1981,17 @@ A transcript page can drop both the version group and its anchor while a histori
 selected group and the visible prefix at the time of the click. Commit the new snapshot when it arrives, and suppress
 live reply previews from the moment history opens. Version counts come from hub metadata even when the active
 message is outside the loaded page.
+
+## A Playwright click on a touch page turns it into a mouse page (#24422)
+
+`locator.click()` in a context with `hasTouch` still sends mouse pointer events (`pointerType: "mouse"`). The page takes
+the first one as a mouse plugged in (`lib/viewport.ts` `useFinePointer`, its one-time mouse promotion) and switches to
+its fine-pointer layout halfway through the test: on the Terminal page the bar under the terminal moved into the header,
+the key bar stopped being the way to saved commands, and a tap on the open tab no longer opened its menu, so the phone
+run tested the desktop. A touch run uses `locator.tap()` for every press, and a long press goes through CDP
+(`Input.dispatchTouchEvent` `touchStart`, wait for the menu, `touchEnd`), since Playwright has no touch hold
+(`web/e2e/shell-tabs.mjs`). A failed hub request whose code is `internal` is shown with the hub's generic words, not the
+node's, so an e2e check on a refusal matches the action's prefix ("Couldn't rename"), not the node's text. A touch
+target checked right after its popover opens is measured by layout (`offsetHeight`), as a fading-in block is (#23000): its
+box on screen (`getBoundingClientRect`) still has the `pop-in` animation's 0.96 scale, which Playwright's
+`reducedMotion: "reduce"` does not stop for an inline animation, so a 44 px row read 42.24 px.
