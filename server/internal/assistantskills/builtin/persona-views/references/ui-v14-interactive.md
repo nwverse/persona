@@ -1,9 +1,39 @@
-# UI v14 interactive views
+# Interactive views in UI v14 and v15
 
 Use `model` on the View, `$expr` in bindable fields, and `control_bar` or `Action.set` for local changes with
 no hub round trip. A `View.model` JSON object can contain up to 32 KB (32,768 UTF-8 bytes), 128 keys total across
 all objects, and arrays of up to 256 elements. Containers can nest to depth four, counting the root as one.
 Keys are 1–128 characters. Use finite numbers, strings up to 2,000 characters, booleans, and null at the leaves.
+
+## Tabs, steppers, and filters
+
+In UI v15, `visible` on a section or component is a boolean literal or a binding that returns a boolean.
+Omit it to show the item by default. Use `control_bar` with `kind: "pills"` to set a model value, and read that
+value with `get` in `visible` bindings. Choose a default that shows useful content immediately. Use an enum-like
+string for tabs, a step number for a walkthrough, or a group plus an "All" option for a filter. Keep the control
+visible and give the conditional content stable keys. On supporting clients, visibility changes without a request.
+Older clients may display every panel, so label panels and summarize the full answer in prose and `fallback`.
+
+```persona-view
+{
+  "title": "Morning and afternoon garden care",
+  "fallback": "Water the herbs in the morning and check the seedlings in the afternoon.",
+  "model": {"period": "morning"},
+  "sections": [
+    {"items": [{"type": "control_bar", "key": "period", "label": "Time of day", "kind": "pills", "bind": "period",
+      "options": [{"label": "Morning", "value": "morning"}, {"label": "Afternoon", "value": "afternoon"}]}]},
+    {"key": "morning", "title": "Morning", "visible": {"$expr": ["eq", {"$expr": ["get", "period"]}, "morning"]},
+     "items": [{"type": "markdown", "text": "Water the herbs while the soil is cool."}]},
+    {"key": "afternoon", "items": [{"type": "markdown", "key": "seedlings",
+     "visible": {"$expr": ["eq", {"$expr": ["get", "period"]}, "afternoon"]},
+     "text": "**Afternoon** — Check the seedlings for dry soil."}]}
+  ]
+}
+```
+
+For a stepper, use the same layout with pill values `1`, `2`, and so on. For a filter, show an item when its
+group matches the selection or when the selection is `"all"` using `or` and `eq`. An ordinary static comparison
+belongs in a Markdown table in the reply.
 
 ## Bindings
 
@@ -62,7 +92,7 @@ and color for the same part, choose one.
 
 For example, the user asks to explore processing 240 records with 4 workers that each handle 12 records per
 second. Start at those values. The initial completion estimate is 5 seconds. The worker and rate controls update
-the estimate locally, and the final button returns the explored settings to the conversation.
+the estimate locally. An optional button sends the explored values to the conversation for an explanation.
 
 ```persona-view
 {
@@ -97,8 +127,8 @@ the estimate locally, and the final button returns the explored settings to the 
         ]}, 1]}, "detail": "seconds"}
       ]},
       {"type": "button", "title": "Reset settings", "action": {"id": "reset", "set": {"workers": 4, "rate": 12}}},
-      {"type": "button", "title": "Use these settings", "action": {
-        "id": "use-settings", "reply": "Use these processing settings.",
+      {"type": "button", "title": "Explain this estimate", "action": {
+        "id": "explain-estimate", "reply": "Explain this processing-time estimate.",
         "values": {
           "workers": {"$expr": ["fmt", "{0}", {"$expr": ["get", "workers"]}]},
           "rate": {"$expr": ["fmt", "{0}", {"$expr": ["get", "rate"]}]}

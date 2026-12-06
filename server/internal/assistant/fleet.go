@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/cardburst"
 	"github.com/nwverse/persona/server/internal/assistant/fleetcount/fleetcountadapt"
+	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
 	"github.com/nwverse/persona/server/internal/assistant/mcpdedup"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/spaceorder/spaceorderadapt"
@@ -137,8 +138,8 @@ type fleetBook struct {
 	// cards sent without the rest of the list. foldMeta / crossParents / crossChildren track only machines
 	// participating in cross-machine subagent hierarchies so unrelated machines stay on the local fast path.
 	foldMu        sync.Mutex
-	folds         map[string]sessionFold
-	foldMeta      map[string][]foldEntry
+	folds         map[string]fleetinventory.Fold
+	foldMeta      map[string][]fleetinventory.Entry
 	crossParents  map[string]map[string]bool // childMachine -> referenced parentMachines
 	crossChildren map[string]map[string]bool // parentMachine -> referencing childMachines
 
@@ -440,8 +441,9 @@ func agentState(sess proto.Session, seenAt time.Time) string {
 	case proto.StatusWorking:
 		return proto.StateWorking
 	case proto.StatusDone:
+		// Archived sessions are at least read: never surface an archived turn as unread.
 		// The transcript stops changing when the turn ends, so updated_at is when it finished.
-		if seenFinishedTurn(sess.UpdatedAt, seenAt) {
+		if sess.Archived || seenFinishedTurn(sess.UpdatedAt, seenAt) {
 			return proto.StateIdle
 		}
 		return proto.StateUnread
@@ -460,7 +462,7 @@ func seenFinishedTurn(updated, seen time.Time) bool {
 // A pending card can outlive its turn. Inspect the node's reply before the primary
 // needs-you state masks its turn error. A blocked tool may still carry earlier text.
 func (s *Service) pendingUnseenResult(sess *proto.Session, quiet map[string]quietMark) bool {
-	if sess.PendingInteractions == 0 || sess.Status != proto.StatusDone || sess.UpdatedAt.IsZero() ||
+	if sess.Archived || sess.PendingInteractions == 0 || sess.Status != proto.StatusDone || sess.UpdatedAt.IsZero() ||
 		seenFinishedTurn(sess.UpdatedAt, sess.SeenAt) || sess.Starting || sess.StartError != "" ||
 		sess.StartErrorCode != "" || sess.TurnErrorCode != "" || strings.TrimSpace(assistantwire.FinishedText(*sess)) == "" {
 		return false

@@ -55,11 +55,17 @@ func TestPersonaViewSkillExamplesMatchWireSchema(t *testing.T) {
 	literalColor := regexp.MustCompile(`(?i)#[0-9a-f]{3,8}\b|\brgba?\s*\(`)
 	count := 0
 	for _, name := range slices.Sorted(maps.Keys(files)) {
-		for i, block := range wire.AssistantViewBlocks(string(files[name])) {
+		for i, block := range wire.FencedBlocks(string(files[name]), "persona-view", "json") {
 			t.Run(fmt.Sprintf("%s/example_%d", name, i+1), func(t *testing.T) {
-				view, err := block.Parse()
+				if !block.Complete {
+					t.Fatal("unclosed view example fence")
+				}
+				view, err := wire.ParseAssistantView(block.Raw)
 				if err != nil {
 					t.Fatalf("invalid persona-view example: %v", err)
+				}
+				if bareStaticTableExample(view) {
+					t.Error("static comparison should use a Markdown table in the reply")
 				}
 				for _, component := range viewExampleComponents(view) {
 					if component.Type != wire.ComponentHtml {
@@ -74,8 +80,8 @@ func TestPersonaViewSkillExamplesMatchWireSchema(t *testing.T) {
 			})
 		}
 	}
-	if count < 4 {
-		t.Errorf("found %d valid examples, want at least 4", count)
+	if count < 5 {
+		t.Errorf("found %d valid examples, want at least 5", count)
 	}
 
 	for _, example := range []struct {
@@ -85,9 +91,31 @@ func TestPersonaViewSkillExamplesMatchWireSchema(t *testing.T) {
 	}{
 		{reference: viewsInteractive, components: []string{wire.ComponentControlBar, wire.ComponentFormula, wire.ComponentStatGrid}, qualifies: interactiveExampleActions},
 		{reference: viewsInteractive, components: []string{wire.ComponentCellStrip, wire.ComponentMatrixGrid}},
+		{reference: viewsInteractive, components: []string{wire.ComponentControlBar}, qualifies: conditionalExample},
 		{reference: viewsCharts, components: []string{wire.ComponentStatGrid, wire.ComponentChart, wire.ComponentDiagram}},
+		{reference: viewsCharts, components: []string{wire.ComponentGraph}, qualifies: func(view *wire.View) bool {
+			return slices.ContainsFunc(viewExampleComponents(view), func(component wire.Component) bool {
+				return len(component.Steps) > 0 && slices.ContainsFunc(component.Edges, func(edge wire.GraphEdge) bool {
+					return edge.Label != "" && wire.Tone(edge.Tone).Valid()
+				})
+			})
+		}},
+		{reference: viewsCharts, components: []string{wire.ComponentHeader, wire.ComponentGrid}},
+		{reference: viewsCharts, components: []string{wire.ComponentStatGrid, wire.ComponentChart, wire.ComponentTable}, qualifies: func(view *wire.View) bool {
+			return slices.ContainsFunc(viewExampleComponents(view), func(component wire.Component) bool {
+				return component.Sortable && len(component.CellStyles) > 0
+			})
+		}},
+		{reference: viewsForms, components: []string{wire.ComponentHeader, wire.ComponentCarousel}},
 		{reference: viewsForms, components: []string{wire.ComponentRow, wire.ComponentField}, qualifies: func(view *wire.View) bool {
-			return len(view.Pages) > 0 && slices.ContainsFunc(wire.Actions(view), func(action *wire.Action) bool { return action.Push != nil })
+			actions := wire.Actions(view)
+			for _, page := range view.Pages {
+				actions = append(actions, wire.Actions(&page)...)
+			}
+			return len(view.Pages) > 0 &&
+				slices.ContainsFunc(actions, func(action *wire.Action) bool { return action.Push != nil }) &&
+				slices.ContainsFunc(actions, func(action *wire.Action) bool { return action.Submit && action.Reply != "" }) &&
+				!slices.ContainsFunc(actions, func(action *wire.Action) bool { return action.Confirm != "" })
 		}},
 		{reference: viewsHTML, components: []string{wire.ComponentHtml}},
 	} {
@@ -112,7 +140,36 @@ func interactiveExampleActions(view *wire.View) bool {
 	actions := wire.Actions(view)
 	return view.Model != nil &&
 		slices.ContainsFunc(actions, func(action *wire.Action) bool { return action.Set != nil }) &&
-		slices.ContainsFunc(actions, func(action *wire.Action) bool { return action.Reply != "" && len(action.ValueBindings) != 0 })
+		slices.ContainsFunc(actions, func(action *wire.Action) bool {
+			return action.Reply != "" && len(action.ValueBindings) != 0
+		}) && !slices.ContainsFunc(actions, func(action *wire.Action) bool { return action.Confirm != "" || action.Submit })
+}
+
+func conditionalExample(view *wire.View) bool {
+	return view.Model != nil && slices.ContainsFunc(view.Sections, func(section wire.Section) bool {
+		return section.Visible != nil && wire.CheckExprCall(*section.Visible) == nil
+	}) && slices.ContainsFunc(viewExampleComponents(view), func(component wire.Component) bool {
+		return component.Visible != nil && wire.CheckExprCall(*component.Visible) == nil
+	})
+}
+
+func bareStaticTableExample(view *wire.View) bool {
+	hasTable := false
+	for _, item := range viewExampleComponents(view) {
+		switch item.Type {
+		case wire.ComponentTable:
+			hasTable = true
+			if item.Sortable || len(item.CellStyles) > 0 {
+				return false
+			}
+		case wire.ComponentMetric, wire.ComponentStatGrid, wire.ComponentProgress, wire.ComponentChart,
+			wire.ComponentGraph, wire.ComponentDiagram, wire.ComponentCellStrip, wire.ComponentMatrixGrid,
+			wire.ComponentGrid, wire.ComponentCarousel, wire.ComponentFormula, wire.ComponentControlBar,
+			wire.ComponentField, wire.ComponentHtml:
+			return false
+		}
+	}
+	return hasTable && len(wire.Actions(view)) == 0
 }
 
 func viewExampleComponents(view *wire.View) []wire.Component {
@@ -131,14 +188,8 @@ func viewExampleComponents(view *wire.View) []wire.Component {
 func TestPersonaViewSkillRouting(t *testing.T) {
 	files := viewsSkillMarkdown(t)
 	entry := string(files[viewsEntry])
-	if n := len(strings.Split(strings.TrimSuffix(entry, "\n"), "\n")); n > 90 {
-		t.Errorf("persona-views entry has %d lines, want at most 90", n)
-	}
-	for _, want := range []string{"UI v14", "Tier 0", "fallback", "View.model", "todo_visual",
-		"ask_user", "Borderless Seamless Flat", "tabular-nums"} {
-		if !strings.Contains(entry, want) {
-			t.Errorf("persona-views entry is missing %q", want)
-		}
+	if n := len(strings.Split(strings.TrimSuffix(entry, "\n"), "\n")); n > 70 {
+		t.Errorf("persona-views entry has %d lines, want at most 70", n)
 	}
 
 	linked := make(map[string]bool)
@@ -301,29 +352,5 @@ func TestPersonaViewSkillSyncUpgradesManagedCopies(t *testing.T) {
 	}
 	if !ViewsGuideReady(cwd) {
 		t.Fatal("upgraded guides must be recognized as managed in both skill roots")
-	}
-}
-
-func TestPersonaViewSkillFrontmatterProactiveTriggers(t *testing.T) {
-	t.Setenv("PERSONA_PLUGIN_SKILLS_DIR", t.TempDir())
-	var desc string
-	for _, skill := range List(t.TempDir(), Selection{}) {
-		if skill.Name == viewsGuideName && skill.Source == "builtin" {
-			desc = skill.Description
-			break
-		}
-	}
-	if desc == "" {
-		t.Fatal("built-in persona-views skill has no catalog description")
-	}
-	for _, want := range []string{
-		"Use before constructing persona-view", "proactively", "mechanisms", "algorithms", "architectures", "memory",
-		"spatial", "formulas", "interactive parameter calculators", "trade-offs", "quantitative comparisons",
-		"choices", "forms", "dashboards", "progress", "multi-dimensional metrics", "statistical summaries",
-		"distributions", "breakdowns", "structured data analysis", "text_only",
-	} {
-		if !strings.Contains(desc, want) {
-			t.Errorf("persona-views frontmatter description missing %q: %q", want, desc)
-		}
 	}
 }

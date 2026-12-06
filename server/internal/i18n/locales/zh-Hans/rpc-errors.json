@@ -1,4 +1,5 @@
 {
+  "agy_companion_launcher_unsupported": "Antigravity 无法通过 Persona 使用此启动器。请选择兼容的启动器，或在终端中使用当前启动器。",
   "task_instructions_resume": "这个启动器无法在仅恢复会话时保留任务约定。请发送一条继续消息，或选回原来的启动器。本次没有启动或发送任何内容。",
   "skill_unavailable": "所选技能已不可用或执行环境已变化，请移除后重新选择。消息未发送。",
   "readonly_unsupported": "此启动方式无法应用只读模式。请选择支持只读且没有冲突权限参数的终端启动器。",
@@ -196,6 +197,8 @@
   "codex_launch_preferences_shell": "Orca 的 Codex 启动参数要 shell 才能运行，这次什么也没开始。请换一个在 Persona 里配置好的启动器。",
   "codex_launch_preferences_quoting": "Orca 的 Codex 启动参数里有没闭合的引号，这次什么也没开始。请在 Orca 里改好后再试。",
   "terminal_open_failed": "创建终端标签页失败：{detail}",
+  "home_space_unavailable": "这台电脑的终端引擎不支持“我的终端”，没有打开终端。可以改在某个工作区里打开。",
+  "home_space_rename": "“我的终端”不能重命名。",
   "tab_close_failed": "关闭标签页失败：{detail}",
   "pane_close_failed": "关闭窗格失败：{detail}",
   "pane_split_failed": "新建窗格失败：{detail}",

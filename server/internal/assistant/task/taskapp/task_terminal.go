@@ -16,7 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/domainkit/instant"
 )
 
-// TerminalEvent carries a task's terminal transition snapshot to Inbox re-evaluation.
+// TerminalEvent carries a task's terminal or non-terminal progress transition snapshot to Inbox re-evaluation.
 // Fields remain unexported so application packages do not declare exported data records.
 type TerminalEvent struct {
 	taskID          string
@@ -25,6 +25,10 @@ type TerminalEvent struct {
 	legacyInboxItem string
 	eventAt         time.Time
 	eventKind       inboxfollow.TaskEventKind
+	personal        bool
+	progress        bool
+	progressKind    inboxfollow.TaskProgressKind
+	transitionKey   string
 }
 
 // NewTerminalEvent constructs a TerminalEvent from a task's terminal state.
@@ -39,6 +43,34 @@ func NewTerminalEvent(taskID, title, summary, legacyInboxItem string, eventAt ti
 		legacyInboxItem: strings.TrimSpace(legacyInboxItem),
 		eventAt:         eventAt.UTC(),
 		eventKind:       inboxfollowadapt.TaskEventKindOf(cancelled, startError),
+	}
+}
+
+// NewProgressEvent constructs a non-terminal task progress event (blocked or needs_owner)
+// serialized through TerminalQueue with lower coalescing priority than terminal events.
+func NewProgressEvent(taskID, title, summary, legacyInboxItem, transitionKey string, eventAt time.Time, kind inboxfollow.TaskProgressKind) TerminalEvent {
+	if eventAt.IsZero() {
+		eventAt = time.Now().UTC()
+	}
+	return TerminalEvent{
+		taskID:          strings.TrimSpace(taskID),
+		title:           title,
+		summary:         summary,
+		legacyInboxItem: strings.TrimSpace(legacyInboxItem),
+		eventAt:         eventAt.UTC(),
+		progress:        true,
+		progressKind:    kind,
+		transitionKey:   strings.TrimSpace(transitionKey),
+	}
+}
+
+// IsTaskProgressToken reports whether token names a non-terminal progress signal ("blocked" or "needs_owner").
+func IsTaskProgressToken(token string) bool {
+	switch strings.ToLower(strings.TrimSpace(token)) {
+	case "blocked", "needs_owner":
+		return true
+	default:
+		return false
 	}
 }
 
@@ -71,8 +103,26 @@ func NewTodoTerminalEvent(
 	return NewTerminalEvent(taskID, title, summary, legacyInboxItem, at, cancelled, startError)
 }
 
-// Valid reports whether e identifies a non-empty task.
-func (e TerminalEvent) Valid() bool { return e.taskID != "" }
+// Valid reports whether e identifies a valid terminal or progress event.
+func (e TerminalEvent) Valid() bool {
+	if e.taskID == "" {
+		return false
+	}
+	if e.progress {
+		var zero inboxfollow.TaskProgressKind
+		return e.progressKind != zero
+	}
+	return true
+}
+
+// IsProgress reports whether e is a non-terminal progress event rather than a terminal transition.
+func (e TerminalEvent) IsProgress() bool { return e.progress }
+
+// ProgressKind returns the closed core TaskProgressKind for a progress event.
+func (e TerminalEvent) ProgressKind() inboxfollow.TaskProgressKind { return e.progressKind }
+
+// TransitionKey returns the edge-debounced transition fingerprint for a progress event.
+func (e TerminalEvent) TransitionKey() string { return e.transitionKey }
 
 // TaskID returns the transitioned task's identifier.
 func (e TerminalEvent) TaskID() string { return e.taskID }
@@ -87,14 +137,57 @@ func (e TerminalEvent) EventAt() time.Time { return e.eventAt }
 func (e TerminalEvent) EventKind() inboxfollow.TaskEventKind { return e.eventKind }
 
 // IsDone reports whether the task transitioned to normal completion (not cancelled or failed_start).
-func (e TerminalEvent) IsDone() bool { return e.eventKind.IsDone() }
+func (e TerminalEvent) IsDone() bool { return !e.progress && e.eventKind.IsDone() }
 
-// Sanitized returns prompt-safe metadata, chain copy key/detail, and idempotency dedup key.
+// WithPersonal returns a copy of e marked as originating from an ItemTypePersonal todo.
+func (e TerminalEvent) WithPersonal(personal bool) TerminalEvent {
+	e.personal = personal
+	return e
+}
+
+// IsPersonal reports whether e originated from an ItemTypePersonal todo.
+func (e TerminalEvent) IsPersonal() bool { return e.personal }
+
+// ForItemType marks e with personal-task semantics and clears e to the zero (invalid)
+// TerminalEvent when the task is not eligible for Inbox terminal reconciliation.
+func (e TerminalEvent) ForItemType(itemType string, doneAt *time.Time, cancelled bool, startError string, isConcern, isAsk bool) TerminalEvent {
+	if !TerminalReconcileEligible(itemType, doneAt, cancelled, startError, isConcern, isAsk) {
+		return TerminalEvent{}
+	}
+	e.personal = itemType == db.ItemTypePersonal
+	return e
+}
+
+// TerminalReconcileEligible reports whether a task's terminal state may trigger Inbox reconciliation.
+// Concerns and ask-todos are always excluded; ItemTypePersonal todos only qualify on normal completion
+// (never cancelled or failed_start) and only reconcile explicitly bound Inbox items.
+func TerminalReconcileEligible(itemType string, doneAt *time.Time, cancelled bool, startError string, isConcern, isAsk bool) bool {
+	if doneAt == nil || isConcern || isAsk {
+		return false
+	}
+	if itemType == db.ItemTypePersonal {
+		return !cancelled && strings.TrimSpace(startError) == ""
+	}
+	return true
+}
+
+// Sanitized returns prompt-safe metadata, chain copy key/detail, and idempotency dedup key for terminal events.
 func (e TerminalEvent) Sanitized() inboxfollowadapt.Record {
 	return inboxfollowadapt.SanitizeTaskTerminal(
 		wire.TaskID(e.taskID),
 		e.eventKind,
 		instant.At(e.eventAt),
+		e.title,
+		e.summary,
+	)
+}
+
+// SanitizedProgress returns prompt-safe metadata, chain copy key/detail, and idempotency dedup key for progress events.
+func (e TerminalEvent) SanitizedProgress() inboxfollowadapt.Record {
+	return inboxfollowadapt.SanitizeTaskProgress(
+		wire.TaskID(e.taskID),
+		e.progressKind,
+		e.transitionKey,
 		e.title,
 		e.summary,
 	)
@@ -134,6 +227,12 @@ func (q *TerminalQueue) Enqueue(ev TerminalEvent, run func(TerminalEvent)) {
 	coalesced := false
 	for i := range q.queue {
 		if q.queue[i].taskID == ev.taskID {
+			// Terminal events strictly outrank non-terminal progress events for the same task:
+			// a stale progress signal must never overwrite an already-queued terminal transition.
+			if !q.queue[i].progress && ev.progress {
+				coalesced = true
+				break
+			}
 			q.queue[i] = ev
 			coalesced = true
 			break
@@ -141,7 +240,22 @@ func (q *TerminalQueue) Enqueue(ev TerminalEvent, run func(TerminalEvent)) {
 	}
 	if !coalesced {
 		if len(q.queue) >= maxTerminalQueueDepth {
-			copy(q.queue, q.queue[1:])
+			dropIdx := -1
+			for i := range q.queue {
+				if q.queue[i].progress {
+					dropIdx = i
+					break
+				}
+			}
+			if dropIdx < 0 && ev.progress {
+				// Queue is saturated with higher-priority terminal events; drop incoming progress signal.
+				q.mu.Unlock()
+				return
+			}
+			if dropIdx < 0 {
+				dropIdx = 0
+			}
+			copy(q.queue[dropIdx:], q.queue[dropIdx+1:])
 			q.queue[len(q.queue)-1] = ev
 		} else {
 			q.queue = append(q.queue, ev)
@@ -309,10 +423,14 @@ func ReconcileTaskTerminal(
 	legacyBacklinks map[string][]string,
 	apply func(ev TerminalEvent, sanitized inboxfollowadapt.Record, candidateIDs []string, otherOpen map[string]bool),
 ) {
-	if !ev.Valid() || apply == nil {
+	if !ev.Valid() || ev.IsProgress() || apply == nil || (ev.IsPersonal() && !ev.IsDone()) {
 		return
 	}
-	ids, err := CollectConfirmedTerminalTargets(ctx, store, ev.TaskID(), ev.LegacyInboxItem(), extraItemIDs)
+	legacyBacklink := ev.LegacyInboxItem()
+	if ev.IsPersonal() {
+		legacyBacklink = ""
+	}
+	ids, err := CollectConfirmedTerminalTargets(ctx, store, ev.TaskID(), legacyBacklink, extraItemIDs)
 	if err != nil {
 		if logf != nil {
 			logf("inbox: resolve confirmed items for terminal task %s: %v", ev.TaskID(), err)
@@ -332,6 +450,32 @@ func ReconcileTaskTerminal(
 	apply(ev, ev.Sanitized(), ids, otherOpen)
 }
 
+// ReconcileTaskProgress resolves confirmed Inbox targets for one open task progress event
+// (strictly excluding suggested and rejected links) and passes sanitized metadata to apply.
+func ReconcileTaskProgress(
+	ctx context.Context,
+	store platform.Store,
+	logf func(string, ...any),
+	ev TerminalEvent,
+	extraItemIDs []string,
+	apply func(ev TerminalEvent, sanitized inboxfollowadapt.Record, candidateIDs []string),
+) {
+	if !ev.Valid() || !ev.IsProgress() || apply == nil {
+		return
+	}
+	ids, err := CollectConfirmedTerminalTargets(ctx, store, ev.TaskID(), ev.LegacyInboxItem(), extraItemIDs)
+	if err != nil {
+		if logf != nil {
+			logf("inbox: resolve confirmed items for task progress %s: %v", ev.TaskID(), err)
+		}
+		return
+	}
+	if len(ids) == 0 {
+		return
+	}
+	apply(ev, ev.SanitizedProgress(), ids)
+}
+
 // ReconcileAllTerminalTasks resolves confirmed links from openIDs and extraPairs pointing to tasks in
 // terminalEvents and settles each terminal task in deterministic task-ID order.
 func ReconcileAllTerminalTasks(
@@ -348,7 +492,13 @@ func ReconcileAllTerminalTasks(
 	if len(terminalEvents) == 0 || (len(openIDs) == 0 && len(extraPairs) == 0) {
 		return
 	}
-	byTask, err := ConfirmedTasksByInboxItems(ctx, reader, openIDs, func(id string) bool { _, ok := terminalEvents[id]; return ok })
+	byTask, err := confirmedTasksByInboxItems(ctx, reader, openIDs,
+		func(id string) bool {
+			ev, ok := terminalEvents[id]
+			return ok && (!ev.IsPersonal() || ev.IsDone())
+		},
+		func(id string) bool { return !terminalEvents[id].IsPersonal() },
+	)
 	if err != nil {
 		if logf != nil {
 			logf("inbox: read confirmed links for terminal tasks: %v", err)
@@ -359,12 +509,15 @@ func ReconcileAllTerminalTasks(
 		byTask = map[string][]string{}
 	}
 	for _, pair := range extraPairs {
-		if _, ok := terminalEvents[pair[0]]; ok {
+		if ev, ok := terminalEvents[pair[0]]; ok && (!ev.IsPersonal() || ev.IsDone()) {
 			MergeTaskCandidateMap(ctx, store, byTask, pair[0], pair[1])
 		}
 	}
 	for _, taskID := range slices.Sorted(maps.Keys(byTask)) {
 		ev := terminalEvents[taskID]
+		if ev.IsPersonal() && !ev.IsDone() {
+			continue
+		}
 		ids := byTask[taskID]
 		slices.Sort(ids)
 		unresFn, backlinks := unresolved(taskID)
