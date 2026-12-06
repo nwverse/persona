@@ -22,10 +22,25 @@
 # preparation instead); mergeJSONObject and settingBatchRevisionCAS, which only the schedule used, move into
 # schedule/schedule_cas.go and leave the root; TestReferenceOnlySilentRunMatchesItsOwnTurn moves into the component,
 # and silentRun and Task.promptRunID, which only it used from the root, are unexported again.
+# Then, after the second review: nodeUpdateHandoffGraceOf, which only main.go and the root's test of the setting
+# call, goes back to the root (ownconfig.go; on a replay, take it out of schedule_execution_wait.go in the preparation
+# instead); turnPoll is the component's state (above); todo_source_answer.go calls schedulewatch.TaskEnded and
+# StartsBackground, and the schedule's one-line wrappers of them go; the four root test files the move left with one
+# test each (schedule_space_test.go, schedule_push_toolonly_test.go, schedule_missed_test.go, schedule_retry_test.go)
+# are folded into schedule_input_test.go, schedule_push_race_test.go, today_test.go and
+# schedule_recovery_retry_test.go.
 #
-# What the issue's first list (48 files) has that stays in the root, and why: each is a cluster of its own the
+# What of the issue's first list (48 source files) stays in the root, and why. 26 of the list moved here (-set's 27th
+# file, schedule_cas.go, is the part of state_cas.go the preparation split off), and schedule_view_memo.go went with
+# the models (#23574). The 21 that stay are the root's side of the schedule's boundary, or a cluster of its own the
 # schedule reads or is read by, and moving it would widen the Host (assistant_extract report on the preparation's
-# head: the 27 files ask the root for 123 methods and 5 fields; all 44 together, 188 and 16).
+# head: the 27 files ask the root for 123 methods and 5 fields; with the 17 files of the last five groups below, 44
+# files, 188 and 16).
+# - schedule_todo_evidence.go, schedule_direction_todos.go, schedule_ready.go, schedule_round_overlap.go: the root's
+#   side of the boundary the preparation drew, which the schedule asks through its Host: the linked to-do's own reads
+#   and its owner decision (validateScheduleTodo, scheduledTodoSnapshot, raiseScheduledTodo), a direction task's
+#   unassigned to-dos, a task's target, readiness and gate, and the note a round's overlap leaves; each reads the
+#   root's to-dos, fleet or sessions.
 # - availability.go, availability_supervision.go: the owner's wait and supervision-cost metrics over the work events;
 #   they name nothing of the schedule and the schedule nothing of them (+10 methods, +3 fields).
 # - health.go, health_deep.go, health_layer.go, health_tell.go, workouts.go: the health space, the pool telemetry
@@ -41,12 +56,15 @@
 #   exported record (LaterBook), today.go 12 and 1.
 # - north_star.go, north_star_cli.go, north_star_weekly.go: the read-only north-star readout over the interactions,
 #   the work events and the scheduled runs, with personad's north-star command (+10 methods, +1 field, 10 records).
-# They are for later moves of their own.
+# The last five groups are for later moves of their own.
 #
 # Replaying on a newer main: redo the preparation commits there and run this map (do not rebase the move commit), then
 # check that `git diff -M --name-status <merge base>..HEAD` still shows every moved file as a rename (R), moving fewer
 # lines in a preparation commit where one falls under 50%, and run `python3 scripts/test/name_freezes.py moves` for the
-# domain baseline, as the models move did.
+# domain baseline, as the models move did. schedule_todo.go has no margin: it is R050 (with -M51% git sees D and A),
+# and it is a rename that carries ScheduleTodoSnapshot and ScheduleTodoProgress. Its similarity falls with every base
+# line it loses, and the helpers the preparation moved into it from schedule_todo_evidence.go hold it up (without
+# them it is D and A even at 50%), so leave them there; edit nothing else in it, and check it first.
 
 # The root's small helpers the schedule uses, copied into schedule/shared.go (each names the root file it copies).
 ident randomHex randomHex

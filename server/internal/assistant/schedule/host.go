@@ -117,7 +117,8 @@ type Host interface {
 	KeepTrainingChat(ctx context.Context, day string, ref assistantwire.SessionRef, replace bool)
 	// KeepWorkoutReceipt is Service.keepWorkoutReceipt (2 uses).
 	KeepWorkoutReceipt(ctx context.Context, t Task) error
-	// Knowledge is Service.knowledge (2 uses).
+	// Knowledge is the knowledge component itself, Service.knowledge (2 uses): a task's knowledge-base hint names its
+	// Dir, and the evening briefing's preflight checks that Get answers.
 	Knowledge() *knowledge.Component
 	// KnownMain is Service.knownMain (4 uses).
 	KnownMain(ctx context.Context) (string, bool)
@@ -133,7 +134,9 @@ type Host interface {
 	ManagerOriginDecision(ctx context.Context, machine string, session string, startOrigin string, newConversation bool) (string, bool)
 	// MissingAssistantMachine is Service.missingAssistantMachine (1 uses).
 	MissingAssistantMachine(ctx context.Context) error
-	// Models is Service.models (60 uses).
+	// Models is the models component itself, Service.models (60 uses of 30 of its methods): a task's model record,
+	// launchers and tiers, and the models' lock (LockModels, UnlockModels) the schedule holds around a task's model
+	// edit, as it did before the move. With Knowledge, it is the one place a component reaches a sibling component.
 	Models() *models.Component
 	// Muted is Service.muted (2 uses).
 	Muted(machineID string, sessionID string) bool
