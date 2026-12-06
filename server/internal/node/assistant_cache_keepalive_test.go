@@ -160,19 +160,17 @@ func TestAssistantCacheProxyScopeAndLauncherPrecedence(t *testing.T) {
 				t.Fatalf("refresh emitted UI output or interactions: deltas %q, interactions %d -> %d", newDeltas, interactions, afterInteractions)
 			}
 			if want == 1 {
-				if runnerHostingEnabled() {
-					// Idle reaping releases the CLI, but its Runner still owns the snapshot.
-					p.stop()
-					select {
-					case <-p.exited:
-					case <-time.After(10 * time.Second):
-						t.Fatal("hosted CLI did not release")
-					}
-					select {
-					case <-p.runner.done:
-						t.Fatal("idle release discarded the warm cache")
-					default:
-					}
+				// Idle reaping releases the CLI, but its Runner still owns the snapshot.
+				p.stop()
+				select {
+				case <-p.exited:
+				case <-time.After(10 * time.Second):
+					t.Fatal("hosted CLI did not release")
+				}
+				select {
+				case <-p.runner.done:
+					t.Fatal("idle release discarded the warm cache")
+				default:
 				}
 				f.fh.mu.Lock()
 				f.fh.model = map[string]any{"launcher": launcher, "model": e.Model, "model_fingerprint": e.Fingerprint, "is_main": e.IsMain, "cache_keepalive": policy}
@@ -182,23 +180,21 @@ func TestAssistantCacheProxyScopeAndLauncherPrecedence(t *testing.T) {
 				if marked.Load() != 2 {
 					t.Fatal("authorized reaper did not refresh")
 				}
-				if runnerHostingEnabled() {
-					old := p.runner
-					next, err := f.n.spawnClaude(p.id, p.cwd, launcher, true, false, e)
-					if err != nil {
-						t.Fatal(err)
-					}
-					if next.runner == old {
-						t.Fatal("resume reused the released CLI")
-					}
-					select {
-					case <-old.done:
-					default:
-						t.Fatal("old cache runner was not retired before resume")
-					}
-					cliWait(t, "cached conversation resumes", func() bool { return strings.Contains(f.file("cli-argv"), "--resume "+p.id) })
-					p = next
+				old := p.runner
+				next, err := f.n.spawnClaude(p.id, p.cwd, launcher, true, false, e)
+				if err != nil {
+					t.Fatal(err)
 				}
+				if next.runner == old {
+					t.Fatal("resume reused the released CLI")
+				}
+				select {
+				case <-old.done:
+				default:
+					t.Fatal("old cache runner was not retired before resume")
+				}
+				cliWait(t, "cached conversation resumes", func() bool { return strings.Contains(f.file("cli-argv"), "--resume "+p.id) })
+				p = next
 
 				f.fh.mu.Lock()
 				delete(f.fh.model, "cache_keepalive")

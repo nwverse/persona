@@ -76,7 +76,17 @@ func withHub(t *testing.T, n *Node) *hubEnd {
 func testNode(t testing.TB) (*Node, string) {
 	t.Helper()
 	home := t.TempDir()
-	n := &Node{home: home, paths: map[string]string{}, files: map[string]*transcript.File{}, procs: map[string]*assistantProc{},
+	// A real Node always has an absolute private data directory at <home>/.persona (identity.DataDir). The
+	// unconditional runner/session-host path launches the runner subprocess with --data-dir, and noderunner.Command
+	// rejects an empty data dir (the runner would exit before the bootstrap handshake, surfacing as "runner
+	// bootstrap: ... sock.boot: use of closed network connection"). Use the fixture home's .persona so tests that
+	// derive the expected data layout from t.TempDir()/home keep matching; long socket paths are handled by the
+	// noderunner deterministic short-socket mirror.
+	dir := filepath.Join(home, ".persona")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	n := &Node{home: home, dir: dir, paths: map[string]string{}, files: map[string]*transcript.File{}, procs: map[string]*assistantProc{},
 		agents: map[string]host.Agent{}, watches: map[string]*watch{}, state: &stateFile{Sessions: map[string]sessionState{}},
 		// The scripted shell is ready as soon as the fake creates it. Tests of shell readiness opt back into
 		// observation with watchShell (shellsettle_test.go).
