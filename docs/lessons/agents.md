@@ -1,5 +1,17 @@
 # Lessons: Claude Code, Codex, and herdr
 
+## Claude Code's verbose setting turns `-p --output-format json` into an array (#24079)
+
+With `verbose` on, in the user's `settings.json` or in the global `~/.claude.json`, `claude -p --output-format json`
+prints one line holding a JSON array of every event (`system/init`, `assistant`, `rate_limit_event`, …, `result`)
+instead of the single result object (seen with Claude Code 2.1.332 and 2.1.336; text output does not change). A parser
+that reads that line as one object fails on a working claude: the launcher check showed the tail of a successful
+result as its error and kept the launcher failing (#24079), and the PR watch scripts stop the same way (#24374).
+`--setting-sources ""` keeps `settings.json`'s `verbose` out but not `~/.claude.json`'s; a `--settings` value of
+`"verbose":false` overrides both. Pass it with every `--output-format json` run, and still accept the array form and
+take its last `"type":"result"` element (`claudeResult`), since a launcher alias or a configured command can add
+`--verbose` itself. `stream-json` callers already pass `--verbose` and read line by line, so they are unaffected.
+
 ## A cache the session list sweeps must hold the whole sweep (Antigravity metadata, 2026-12-04)
 
 Every list rebuild, once a second, looks up the transcript metadata (`agyTranscriptMeta`) of every Antigravity row:
@@ -836,6 +848,18 @@ Measured with `claude plugin … --json` in throwaway `CLAUDE_CONFIG_DIR`s while
   desktop app still has a CLI to install with.
 - Its Code sessions use `~/.claude` (the node already starts desktop sessions without `CLAUDE_CONFIG_DIR`, `node/claudedesktop_new.go`), and a
   user-scope plugin installed from the CLI loads there; inside the app `/plugin` is not available, only **+ › Plugins**.
+
+## A plugin installed while a session is open asks that session to turn it on (2026-12-06, 2.1.337)
+
+- Claude Code asks "Turn on the plugin …? It was installed while this session was open." in every open session of the
+  config directory a plugin was first installed in after the session started. Only a person can answer it, so an Agent
+  waits there. An update of a plugin the session already loaded does not ask, and an install that lands before the
+  session's first turn is joined silently. No user-scope setting turns the question off.
+- Once the node kept the plugin in every Claude launcher's config directory too (#22142), its next hourly check
+  installed the plugin for the first time in directories with sessions open, and each of them showed the question; the
+  owner saw Agents held by it. The node now installs into a directory only at a check when no Claude Code process runs
+  with it (#24458,
+  `docs/operations/link.md` "Claude Code plugin").
 
 ## A plugin update reaches only sessions that start again; the inbox can lose a message silently (2026-11-22)
 

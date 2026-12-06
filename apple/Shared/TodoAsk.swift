@@ -47,6 +47,9 @@ nonisolated struct TodoAsk: Codable, Hashable, Sendable {
     var askedAt: String
     /// What is to be decided, in one sentence.
     var question: String?
+    /// Short headline and body detail carried by structured decision asks (included in Second Opinion content_hash).
+    var headline: String?
+    var detail: String?
     /// Why only the owner can decide: irreversible, visible_to_others, priority, acceptance or only_owner_knows.
     var whyOwner: String?
     /// 2 to 4, the recommended one first.
@@ -68,9 +71,12 @@ nonisolated struct TodoAsk: Codable, Hashable, Sendable {
     /// A standing rule the hub suggests on this decision (#4929, #5802): the owner gave this go-ahead for this
     /// directory three times. A hub from before sends none.
     var suggestion: TodoDecisionRuleSuggestion?
+    /// The card's class and its secondary actions as the hub declares them (#24198, `CardActions`); absent from a hub
+    /// before it, and from one in a shape this build cannot read.
+    var card: PendingCard?
 
     enum CodingKeys: String, CodingKey {
-        case outcome, verdict, recommend, question, options, background, deadline, responses, response, suggestion, link, links
+        case outcome, verdict, recommend, question, headline, detail, options, background, deadline, responses, response, suggestion, link, links, card
         case askedAt = "asked_at", whyOwner = "why_owner", costOfWaiting = "cost_of_waiting", defaultAction = "default"
         case forBriefing = "for_briefing"
     }
@@ -79,7 +85,7 @@ nonisolated struct TodoAsk: Codable, Hashable, Sendable {
          question: String? = nil, whyOwner: String? = nil, options: [Option]? = nil, costOfWaiting: String? = nil,
          background: String? = nil, deadline: String? = nil, defaultAction: String? = nil, responses: [String]? = nil,
          response: String? = nil, forBriefing: Bool? = nil, suggestion: TodoDecisionRuleSuggestion? = nil,
-         link: String? = nil, links: [TodoCardLink]? = nil) {
+         link: String? = nil, links: [TodoCardLink]? = nil, card: PendingCard? = nil, headline: String? = nil, detail: String? = nil) {
         self.link = link
         self.links = links
         self.outcome = outcome
@@ -87,6 +93,8 @@ nonisolated struct TodoAsk: Codable, Hashable, Sendable {
         self.recommend = recommend
         self.askedAt = askedAt
         self.question = question
+        self.headline = headline
+        self.detail = detail
         self.whyOwner = whyOwner
         self.options = options
         self.costOfWaiting = costOfWaiting
@@ -97,6 +105,7 @@ nonisolated struct TodoAsk: Codable, Hashable, Sendable {
         self.response = response
         self.forBriefing = forBriefing
         self.suggestion = suggestion
+        self.card = card
     }
 
     init(from decoder: Decoder) throws {
@@ -109,6 +118,8 @@ nonisolated struct TodoAsk: Codable, Hashable, Sendable {
         recommend = try c.decodeIfPresent(String.self, forKey: .recommend)
         askedAt = try c.decode(String.self, forKey: .askedAt)
         question = try? c.decodeIfPresent(String.self, forKey: .question)
+        headline = try? c.decodeIfPresent(String.self, forKey: .headline)
+        detail = try? c.decodeIfPresent(String.self, forKey: .detail)
         whyOwner = try? c.decodeIfPresent(String.self, forKey: .whyOwner)
         options = try? c.decodeIfPresent([Option].self, forKey: .options)
         costOfWaiting = try? c.decodeIfPresent(String.self, forKey: .costOfWaiting)
@@ -119,10 +130,27 @@ nonisolated struct TodoAsk: Codable, Hashable, Sendable {
         response = try? c.decodeIfPresent(String.self, forKey: .response)
         forBriefing = (try? c.decodeIfPresent(Bool.self, forKey: .forBriefing)) ?? nil
         suggestion = (try? c.decodeIfPresent(TodoDecisionRuleSuggestion.self, forKey: .suggestion)) ?? nil
+        card = (try? c.decodeIfPresent(PendingCard.self, forKey: .card)) ?? nil
     }
 
     /// Held for the next briefing and not pushed.
     var isForBriefing: Bool { forBriefing == true }
+
+    /// Canonical decision input matching Go `secondopinionadapt.DecisionContentHash`.
+    func secondOpinionHashInput(todoID: String, title: String) -> SecondOpinionHash.DecisionInput {
+        SecondOpinionHash.DecisionInput(
+            todoID: todoID,
+            askedAt: askedAt,
+            title: title,
+            question: question,
+            headline: headline,
+            detail: detail,
+            recommend: recommend,
+            whyOwner: whyOwner,
+            costOfWaiting: costOfWaiting,
+            options: (options ?? []).map { SecondOpinionHash.DecisionOptionInput(label: $0.label, leadsTo: $0.leadsTo ?? "") }
+        )
+    }
 
     func row(for todo: TodoItem) -> BriefBody.Row {
         let waited = JSON.parseDate(askedAt).map { Int(max(0, Date.now.timeIntervalSince($0))) } ?? 0

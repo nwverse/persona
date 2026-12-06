@@ -4,6 +4,9 @@ import startup from "./startup-namespaces.json";
 import modelIdMessages from "./locales/en/lib-model-id.json";
 import emptyResponseMessages from "./locales/en/chat-empty-response.json";
 import hubSettingsMessages from "./locales/en/settings-hubsettings.json";
+import overviewMorningEn from "./locales/en/overview-morning.json";
+import overviewMorningJa from "./locales/ja/overview-morning.json";
+import overviewMorningZh from "./locales/zh-Hans/overview-morning.json";
 import notifyMessages from "./locales/en/notify.json";
 import assistantViewMessages from "./locales/en/lib-assistant-view.json";
 import assistantCardMessages from "./locales/en/ui-assistantcard.json";
@@ -47,6 +50,9 @@ import inboxLineZh from "./locales/zh-Hans/inbox-inboxline.json";
 import inboxTaskLinkEn from "./locales/en/inbox-task-link.json";
 import inboxTaskLinkJa from "./locales/ja/inbox-task-link.json";
 import inboxTaskLinkZh from "./locales/zh-Hans/inbox-task-link.json";
+import secondOpinionEn from "./locales/en/assistant-second-opinion.json";
+import secondOpinionJa from "./locales/ja/assistant-second-opinion.json";
+import secondOpinionZh from "./locales/zh-Hans/assistant-second-opinion.json";
 
 describe("startupMatcher", () => {
   const inStartup = startupMatcher(["common", "settings.avatar", "todos.stage_"]);
@@ -83,6 +89,18 @@ describe("startupMatcher", () => {
   it("keeps empty-response copy out of the first-screen catalogs", () => {
     const configured = startupMatcher(startup);
     for (const key of Object.keys(emptyResponseMessages)) expect(configured(`chat-empty-response.${key}`), key).toBe(false);
+  });
+
+  it("keeps the Hub error details out of the startup catalogs in all three languages", () => {
+    const configured = startupMatcher(startup);
+    for (const catalog of [overviewMorningEn, overviewMorningJa, overviewMorningZh]) {
+      expect(catalog.hub_error_title).toMatch(/\S/);
+      for (const [key, value] of Object.entries(catalog)) {
+        if (!key.startsWith("hub_error_")) continue;
+        expect(configured(`overview-morning.${key}`), key).toBe(false);
+        expect(value, key).toMatch(/\S/);
+      }
+    }
   });
 
   it("keeps the Inbox's task and personal to-do copy in the lazy catalog for all three languages", () => {
@@ -338,6 +356,17 @@ describe("startupMatcher", () => {
     expect(startup.filter((entry) => entry === "settings-labs" || entry.startsWith("settings-labs."))).toEqual([]);
     for (const key of Object.keys(settingsLabsMessages)) {
       expect(configured(`settings-labs.${key}`), key).toBe(false);
+    }
+  });
+
+  it("keeps assistant-second-opinion copy off the first screen in all three languages", () => {
+    const configured = startupMatcher(startup);
+    expect(startup.filter((entry) => entry === "assistant-second-opinion" || entry.startsWith("assistant-second-opinion."))).toEqual([]);
+    for (const key of Object.keys(secondOpinionEn)) {
+      expect(configured(`assistant-second-opinion.${key}`), key).toBe(false);
+      for (const catalog of [secondOpinionEn, secondOpinionJa, secondOpinionZh]) {
+        expect(catalog[key as keyof typeof secondOpinionEn], key).toMatch(/\S/);
+      }
     }
   });
 });

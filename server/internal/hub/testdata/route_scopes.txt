@@ -192,6 +192,7 @@ agents.read          GET /api/v1/agents/triage
 -                    GET /api/v1/app/android/apk
 -                    GET /api/v1/app/android/latest
 assistant.ask        GET /api/v1/assistant
+-                    GET /api/v1/assistant/ai-search/models
 -                    GET /api/v1/assistant/attention
 -                    GET /api/v1/assistant/availability
 -                    GET /api/v1/assistant/calls
@@ -348,6 +349,7 @@ machines.read        GET /api/v1/execution/topology
 -                    GET /api/v1/fleet
 -                    GET /api/v1/health
 -                    GET /api/v1/health/deep
+-                    GET /api/v1/hub/errors/summary
 -                    GET /api/v1/hub/recovery
 -                    GET /api/v1/hub/update
 -                    GET /api/v1/hub/update/backup-scope
@@ -361,6 +363,7 @@ inbox.read           GET /api/v1/inbox
 inbox.read           GET /api/v1/inbox/done
 inbox.read           GET /api/v1/inbox/done/days
 inbox.read           GET /api/v1/inbox/folders
+inbox.read           GET /api/v1/inbox/groups
 inbox.read           GET /api/v1/inbox/mutes
 inbox.read           GET /api/v1/inbox/policies
 -                    GET /api/v1/inbox/scopes
@@ -484,6 +487,8 @@ machines.read        GET /api/v1/machines/{mid}/stat
 -                    GET /api/v1/modules/personal-todos/items
 -                    GET /api/v1/modules/personal-todos/items/{id}
 -                    GET /api/v1/modules/personal-todos/items/{id}/handoff
+-                    GET /api/v1/modules/second-opinion/policy
+-                    GET /api/v1/modules/second-opinion/status
 -                    GET /api/v1/modules/task-workspace/attention-prefs
 -                    GET /api/v1/modules/task-workspace/board
 -                    GET /api/v1/modules/task-workspace/capabilities
@@ -668,6 +673,7 @@ agents.control       POST /api/v1/agents/sessions/{id}/messages
 agents.control       POST /api/v1/agents/sessions/{id}/read
 -                    POST /api/v1/agents/sessions/{id}/unhide
 -                    POST /api/v1/assistant/agents/{mid}/{sid}/supervisor
+-                    POST /api/v1/assistant/ai-search
 -                    POST /api/v1/assistant/approvals/{id}/explanation
 -                    POST /api/v1/assistant/calls/{id}/state
 -                    POST /api/v1/assistant/captures
@@ -945,6 +951,7 @@ agents.control       POST /api/v1/interactions/{id}/resolve
 -                    POST /api/v1/modules/personal-todos/items
 -                    POST /api/v1/modules/personal-todos/items/{id}/delegate
 -                    POST /api/v1/modules/personal-todos/items/{id}/handoff
+-                    POST /api/v1/modules/second-opinion/review
 -                    POST /api/v1/modules/task-workspace/decisions/batch
 -                    POST /api/v1/modules/task-workspace/directions
 -                    POST /api/v1/modules/task-workspace/directions/{id}/end
@@ -1203,6 +1210,7 @@ kb.write             PUT /api/v1/kb/{kind}/{id}
 -                    PUT /api/v1/model-profiles/{id}
 -                    PUT /api/v1/modules/personal-todos/items/{id}/restored
 -                    PUT /api/v1/modules/personal-todos/items/{id}/someday
+-                    PUT /api/v1/modules/second-opinion/policy
 -                    PUT /api/v1/modules/task-workspace/attention-prefs
 -                    PUT /api/v1/modules/task-workspace/directions/{id}/name
 -                    PUT /api/v1/modules/task-workspace/directions/{id}/notes

@@ -162,10 +162,12 @@ hub):
     (source type, completeness, message count, sanitized preview, and expiry
     countdown), and requires choosing an owner plus confirming in a dedicated
     confirmation dialog before calling `POST /api/v1/admin/sessions/{mid}/{sid}/owner`
-    with an automatically populated audit `reason`. Conflict responses (`409`
+    with an automatically populated audit `reason`. Failure responses (`409`
     for `inspection_changed`, `source_incomplete`, `source_unsupported`,
-    `source_limit`, `ownership_conflict`, and `authority_unavailable`) are
-    surfaced without relaxing preview or immutability checks.
+    `source_limit`, `source_changed`, `node_outdated`, `mesh_machine_unsupported`,
+    `manager_unsupported`, `ownership_conflict`, and `authority_unavailable`;
+    `503` for `machine_offline` and disconnected `authority_unavailable`) are
+    surfaced in plain language without relaxing preview or immutability checks.
 
 Members refuse local enrollment and attribution. App management travels through
 the existing member-to-center boundary; only the center produces trusted caller
@@ -186,7 +188,11 @@ manager calls are system calls and borrow no human owner.
 Sharing-authority handover follows the hub's trusted roster: its staged entries
 and machines recorded as kept by their manager. Removing a kept machine from
 hub.json does not remove its authority. The keeper/owner filter and live routing
-generation validation still apply; reported-only machines receive no authority.
+generation validation still apply; reported-only machines and mesh-member-carried
+(derived) machines receive no sharing authority on the primary hub. Calling
+sharing routes for a mesh-member-carried machine fails closed with
+`409 mesh_machine_unsupported` (rather than pretending the computer is offline
+or unavailable) without leaking session existence to unauthorized callers.
 This does not change the separate handover of actual machine configuration.
 
 The manager persists a creation intent and sends opaque creation/incarnation IDs
@@ -238,17 +244,78 @@ Supported complete sources:
 - Codex append-only `event_msg`/`item_completed` rollout records with explicit
   task-start/task-complete boundaries. Duplicate `response_item` model context
   is never published.
+- Antigravity CLI (`agy-<uuid>` and live panes resolved to a conversation UUID)
+  and Antigravity Desktop (`desktop-agy-<uuid>`) untruncated JSONL logs
+  (`agy-jsonl.v1`) at `<root>/brain/<uuid>/.system_generated/logs/transcript_full.jsonl`:
+  - Root resolution stays isolated by session kind so both can coexist on one
+    computer: `agy` CLI uses `$ANTIGRAVITY_CLI_CONFIG_DIR` or
+    `~/.gemini/antigravity-cli` (plus multi-account roots discovered from live
+    `agy` processes); Antigravity Desktop uses `$ANTIGRAVITY_APP_DATA_DIR`,
+    `~/.gemini/antigravity`, or `~/.gemini/antigravity-ide`. Files are opened
+    confined inside `brain/<uuid>` and must be regular files (no symlinks).
+  - Completeness: `transcript_full.jsonl` retains full, untruncated steps across
+    `CHECKPOINT` compaction. The clipped `transcript.jsonl` export (and any row
+    carrying `truncated_fields`) is refused as `source_incomplete`; the mutable
+    `conversations/<uuid>.db` database clears early steps in place on compaction
+    and is never read. Very long tool outputs spilled to external
+    `.system_generated/steps/<n>/output.txt` side files are outside the
+    prefix-hashed JSONL and are omitted as `component_incomplete` (never read
+    from side files or exposed as clipped notices, even with `show_tools` on).
+  - Turn boundaries and tamper detection: a `PLANNER_RESPONSE` with
+    `status:"DONE"`, non-empty content, and empty `tool_calls` closes an
+    assistant turn. Parallel `GENERIC` results pair by
+    `step_index - planner_step_index - 1` (out-of-order late arrivals are
+    accepted only within the active, unclosed tool batch; gaps from canceled
+    steps are never guessed; background wakes after a final answer open a
+    separate assistant turn rather than merging into the prior turn). `thinking`,
+    media, `CHECKPOINT`, and `SYSTEM_MESSAGE` rows are structurally excluded.
+    Because the host binaries can rewrite or prune the log in place or append
+    rewind branches with earlier `step_index` values, every refresh verifies
+    source identity, size, prefix/partial hashes, and active branch digest;
+    rewrites or prunes fail closed as `source_changed` and post-frontier rewinds
+    fail closed as `branch_changed`, pausing `include_future` while preserving
+    sealed history.
+  - Provenance: native `USER_INPUT` (`source:"USER_EXPLICIT"`) cannot
+    distinguish direct local typing from external RPC (`SendUserCascadeMessage`),
+    peer/A2A delivery, assistant prompts, or `/compact`, so it is omitted as
+    `unknown_provenance` (the same rule as Codex `UserMessage`). Human messages
+    come exclusively from verified, delivered `share_submission_receipts`. As a
+    result, for conversations typed directly in `agy` CLI or Antigravity Desktop
+    outside Persona, a share includes the assistant's completed turns (and tool
+    execution when `show_tools` is enabled) but not the locally typed prompts.
+    Both `share-catalog` and `share-preview` show the exact messages and
+    omission counts before link creation so there are no silent gaps.
 
 Runtime Item-only streams without a complete native source/checkpoint are denied
 as `source_unsupported`; this includes runtimes whose current bridge exports only
 bounded display items. Codex `history_mutation` formats are denied until their
-adapter can prove branch continuity. An unknown user/peer origin is omitted, not
+adapter can prove branch continuity. Any unrecognized non-complete projection
+reason from a node is also normalized to `source_unsupported`.
+
+**Assistant conversations are not shareable through Agent session sharing.**
+Until a dedicated assistant-conversation sharing pipeline exists, sessions
+identified as assistant conversations (`proto.Session.Assistant == true`,
+including main, direction/space, meeting, and ordinary assistant conversations)
+fail closed with `source_unsupported` across every Agent-sharing entry point on
+the hub and manager (`share-catalog`, `share-preview` create/read,
+`POST /api/v1/agent-shares`, `GET /api/v1/agent-shares/{share_id}`,
+`PATCH /api/v1/agent-shares/{share_id}` including `include_future` refresh,
+`ownership-claim`, admin `ownership-inspection`, and admin attribution), without
+revealing more than the existing authorization and not-found rules allow; public
+reads continue to return the uniform 404. As defense in depth, the node's
+`session.share_projection` RPC also refuses identifiable assistant conversations
+with `source_unsupported`.
+
+An unknown user/peer origin is omitted, not
 promoted from `role=user`. Native explicit human provenance and sanitized,
 successfully delivered app-submission receipts are eligible. A receipt is not
 proof of model consumption or an assistant-parent association. An asynchronous
 initial-prompt registration alone leaves its submission delivery unknown; it is
 omitted unless authoritative native provenance resolves it. No echo/timestamp
-heuristic authorizes an ambiguous source row.
+heuristic authorizes an ambiguous source row. Sessions whose selectable content
+ends up empty after omissions are refused as `source_incomplete`, and empty
+selections are rejected (`400 invalid_selection`) rather than creating an empty
+share link.
 
 Attribution seals a complete bounded source, binds administrator/source/
 incarnation/assignment, and reopens and verifies the exact checkpoint before an
@@ -319,9 +386,30 @@ routes also require that the named manager currently owns the machine.
 | `DELETE /api/v1/agent-shares/{share_id}` | `{expected_revision}` → `{share_id,revision,status:"revoked"}` |
 
 A denied catalog contains only `{can_share:false,reason,can_include_future:false,
-messages:[]}`, no content or handles. Capability reasons include `ownership_unbound`,
-`not_owner`, `owner_enrollment_required`, `source_unsupported`, `source_incomplete`,
-`source_limit`, `authority_unavailable` and `manager_unsupported`.
+messages:[]}`, no content or handles. Capability reasons and sharing failure
+codes distinguish why sharing is blocked so clients can show plain-language
+guidance without collapsing every failure into "unavailable":
+
+| Code | Typical HTTP status | Meaning |
+| --- | --- | --- |
+| `source_unsupported` | 409 (or denied catalog `reason`) | This kind of conversation cannot be shared, regardless of runtime or cause (unsupported source/bridge, assistant conversation, or unrecognized non-complete projection reason). |
+| `source_incomplete` | 409 (or denied catalog `reason`) | Source history is incomplete, malformed, or lacks a complete checkpoint; presented in the same "can't be shared" class as `source_unsupported`. |
+| `source_limit` | 409 (or denied catalog `reason`) | Source exceeds the sharing size or message budget. |
+| `source_changed` | 409 | Source history changed while preparing inspection or projection. |
+| `node_outdated` | 409 (or denied catalog `reason`) | Persona on the target computer is too old to implement `session.share_projection` (missing `share_projection.v1`, legacy protocol, or RPC unknown-method error). |
+| `machine_offline` | 503 (or denied catalog `reason`) | The target computer is offline, disconnected, restarting, or timed out while projecting the session. |
+| `mesh_machine_unsupported` | 409 (or denied catalog `reason`) | The target computer connects through a mesh member hub (derived machine), where sharing authority is not issued yet. |
+| `manager_unsupported` | 409 (or denied catalog `reason`) | The connected manager lacks `agent_sharing.v1` or is too old for the node's sharing projection. |
+| `authority_unavailable` | 409 / 503 (or denied catalog `reason`) | Sharing authority is stale/missing for a non-derived machine, or the responsible manager/store is unreachable. |
+| `ownership_unbound`, `not_owner`, `owner_enrollment_required` | 403 / 409 (or denied catalog `reason`) | Ownership or device-enrollment preconditions are not met. |
+
+Reachability is checked before node capability so an offline computer reports
+`machine_offline` rather than `node_outdated` or `source_unsupported`, and
+missing `share_projection.v1` on a live computer reports `node_outdated`.
+Clients must map structural codes only and never surface arbitrary upstream
+error text. Public anonymous reads (`GET /api/public/agent-shares/{token}`)
+continue to collapse non-rate-limit, non-`share_changed` failures to the
+uniform 404.
 
 Create preview:
 
