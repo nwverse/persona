@@ -245,6 +245,17 @@ class BuildTests(unittest.TestCase):
         cls.wire = ROOT / ASSISTANT / f"{PROBE}_wire.go"
         cls.stub = ROOT / ASSISTANT / (PROBE + "wire")
         kept = {rel: (ROOT / rel).read_bytes() for rel in EDITED}
+        # A run killed outright (SIGKILL, a pulled plug) runs no cleanup, and what it leaves behind does not just fail
+        # this suite: the untracked <PROBE>_wire.go names a Service field that went back, so the assistant's root
+        # package stops compiling for everyone in the clone. Heal that here rather than only reporting it. A tracked
+        # file still carrying the probe's lines cannot be healed, because `kept` would bake them in as the baseline,
+        # so say exactly what to undo instead.
+        baked = [rel for rel, data in kept.items() if PROBE.encode() in data]
+        if baked:
+            raise AssertionError(
+                f"{', '.join(baked)} still carry {PROBE}'s lines from a run that was killed. Restore them with "
+                f"`git checkout -- {' '.join(baked)}`, then run this again; it deletes what else was left behind.")
+        cls.clean(kept)
         cls.addClassCleanup(cls.clean, kept)
         done = scaffold(PROBE, "--doc", "proves the component scaffold writes code that builds", "--hooks", root=ROOT)
         # The lists go back before anything else reads them; what it wrote is untracked, so only this suite sees it.
