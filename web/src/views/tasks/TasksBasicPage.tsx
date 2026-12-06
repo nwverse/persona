@@ -36,13 +36,15 @@ import {
   subscribeTaskCache,
   taskCompositeKey,
   taskListApiFilter,
+  taskStatusLabel,
   taskPhaseTone,
   taskWaitKey,
   type TaskListFilter,
   type TaskSummary,
 } from "../../features/tasks";
 import { TaskDetailView } from "./TaskDetailView";
-import { useTasksSplitWidth } from "./tasks-split-layout";
+import { TasksRailToggle } from "./TasksRailToggle";
+import { useTasksRailCollapsed, useTasksSplitWidth } from "./tasks-split-layout";
 import { TasksViewSwitcher, type TasksViewMode } from "./TasksViewSwitcher";
 import "./tasks-core.css";
 
@@ -73,12 +75,6 @@ function writeTasksViewPref(mode: TasksViewMode): void {
   } catch {
     // ignore storage failures in private browsing
   }
-}
-
-function phaseLabel(phase: string): string {
-  const parsed = parseCoreTaskPhase(phase);
-  if (typeof parsed === "string") return t(`tasks-core.phase_${parsed}`);
-  return t("tasks-core.phase_unknown");
 }
 
 function waitSummary(task: TaskSummary): string {
@@ -175,9 +171,11 @@ export function TasksBasicPage({ selectedId, manager: routeManager, onToggleSide
   const workspaceActive = hasWorkspaceSlot && viewMode === "workspace" && !kernelUnavailable;
   const { fillers: activeWorkspaceFillers } = useTasksSlot("tasks.page", workspaceActive);
   const workspaceMounted = workspaceActive && activeWorkspaceFillers.length > 0;
+  const rail = useTasksRailCollapsed({ narrow });
+  const isRailCollapsed = rail.collapsed;
   const splitPane = useTasksSplitWidth({
     containerRef: bodyRef,
-    observeKey: !narrow && !workspaceMounted,
+    observeKey: !narrow && !workspaceMounted && !isRailCollapsed,
   });
 
   const chooseViewMode = useCallback((next: TasksViewMode) => {
@@ -470,7 +468,7 @@ export function TasksBasicPage({ selectedId, manager: routeManager, onToggleSide
   const selectedKey = selectedId ? taskCompositeKey(detailManager, selectedId) : undefined;
   const showListPane = !narrow || !selectedId;
   const showDetailPane = !narrow || Boolean(selectedId);
-  const showBasicSplitter = !narrow && showListPane && showDetailPane;
+  const showBasicSplitter = !narrow && showListPane && showDetailPane && !isRailCollapsed;
 
   const emptyState = () => {
     if (query.trim()) {
@@ -526,12 +524,24 @@ export function TasksBasicPage({ selectedId, manager: routeManager, onToggleSide
 
   const detailPlaceholderElement = (
     <div
-      className="tasks-core-detail-pane tasks-core-placeholder-enter items-center justify-center p-8 text-center"
+      className="tasks-core-detail-pane @container"
       data-testid="tasks-detail-placeholder"
+      data-rail-collapsed={isRailCollapsed ? "true" : "false"}
     >
-      <Icon name="target" size={28} className="mb-3 text-ink-3" />
-      <p className="text-sm font-medium text-ink">{t("tasks-core.empty_select_title")}</p>
-      <p className="mt-1 max-w-xs text-tree-row text-ink-3">{t("tasks-core.empty_select_body")}</p>
+      {!narrow && (
+        <header className="tasks-core-placeholder-bar" data-testid="tasks-placeholder-bar">
+          <TasksRailToggle
+            collapsed={isRailCollapsed}
+            onToggle={rail.toggle}
+            testId="tasks-toggle-rail"
+          />
+        </header>
+      )}
+      <div className="tasks-core-placeholder-enter flex flex-1 flex-col items-center justify-center p-8 text-center">
+        <Icon name="target" size={28} className="mb-3 text-ink-3" />
+        <p className="text-sm font-medium text-ink">{t("tasks-core.empty_select_title")}</p>
+        <p className="mt-1 max-w-xs text-tree-row text-ink-3">{t("tasks-core.empty_select_body")}</p>
+      </div>
     </div>
   );
 
@@ -544,6 +554,8 @@ export function TasksBasicPage({ selectedId, manager: routeManager, onToggleSide
       onMutated={refreshList}
       onDeleted={() => navigate({ name: "tasks" }, true)}
       onToggleSidebar={onToggleSidebar}
+      railCollapsed={isRailCollapsed}
+      onToggleRail={!narrow ? rail.toggle : undefined}
     />
   ) : (
     detailPlaceholderElement
@@ -555,7 +567,11 @@ export function TasksBasicPage({ selectedId, manager: routeManager, onToggleSide
         id={listPaneId}
         className="tasks-core-list-pane"
         data-split-pane={!narrow ? "true" : "false"}
+        data-collapsed={isRailCollapsed ? "true" : "false"}
+        data-rail-animating={rail.animating ? "true" : "false"}
         style={!narrow ? ({ "--tasks-split-w": `${splitPane.width}px` } as CSSProperties) : undefined}
+        aria-hidden={isRailCollapsed || undefined}
+        inert={isRailCollapsed || undefined}
         aria-label={t("tasks-core.title")}
       >
         <header className="tasks-core-header">
@@ -731,7 +747,7 @@ export function TasksBasicPage({ selectedId, manager: routeManager, onToggleSide
                         const isNeedsYou = parsedPhase === "needs_you";
                         const isTerminal = isTerminalTaskPhase(task.phase);
                         const statusTone = isTerminal ? "muted" : taskPhaseTone(task.phase);
-                        const statusText = phaseLabel(task.phase);
+                        const statusText = taskStatusLabel(task);
                         const rawWaitText = waitSummary(task);
                         const waitText = rawWaitText && rawWaitText !== statusText ? rawWaitText : "";
                         const cachedDetail = getCachedTaskDetail(task.manager, task.id);

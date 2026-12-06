@@ -14,7 +14,7 @@ import { STATE_LABEL, stateName } from "../../lib/state-labels";
 import type { AgentState } from "../../lib/types";
 import type { FilterCounts } from "../../lib/agent-filter";
 import { cx, Menu, sidebarFoldMotion, useMenu, useNow, type MenuItem } from "../../ui/atoms";
-import { ListError } from "../../ui/ListError";
+import { ListError, ListLoading } from "../../ui/ListError";
 import { Icon } from "../../ui/icons";
 import { SegmentedTrack } from "../../ui/Segmented";
 import { StatusMark } from "../../ui/StatusMark";
@@ -191,13 +191,14 @@ export function PagedSessionList<T>({ root, path, identity, compare, removeIdent
   const countsPath = rootsMode ? `${queryPath}roots=1&${crossMachineMode ? "cross_machine_hierarchy=1&" : ""}` : queryPath;
   const rowOrder = grouping?.rowOrder;
   const presentation = useMemo(() => rowOrder ? { ...rowOrder, parentOf } : undefined, [rowOrder, parentOf]);
-  const list = useMemo(() => filtered ? new SessionList<T>(path, identity, compare, undefined, removeIdentity, { summary: summaryMode, roots: rootsMode, crossMachineHierarchy: crossMachineMode, pageCounts: () => root.usesPageCounts(), presentation }) : root,
-    [filtered, path, identity, compare, removeIdentity, summaryMode, rootsMode, crossMachineMode, root, filters, presentation]);
-  // The root is shared with the hub's counts and invalidation. Apply the same retention as a filtered list instead of
-  // letting an activity-only transport prefix displace a flat list's shown rows (#11801).
-  // The sidebar's list also lets go of it when the activity order is chosen (Settings › Agents), which has none.
+  const presentationRef = useRef(presentation);
+  presentationRef.current = presentation;
+  const list = useMemo(() => filtered ? new SessionList<T>(path, identity, compare, undefined, removeIdentity, { summary: summaryMode, roots: rootsMode, crossMachineHierarchy: crossMachineMode, pageCounts: () => root.usesPageCounts(), presentation: presentationRef.current }) : root,
+    [filtered, path, identity, compare, removeIdentity, summaryMode, rootsMode, crossMachineMode, root, filters]);
+  // The root is shared with the hub's counts and invalidation. Apply presentation updates in place on whichever list is
+  // active (root or filtered) so comparator refreshes re-sort in memory without refetching (#11801).
   const sidebarList = Boolean(grouping);
-  useLayoutEffect(() => { if (presentation || sidebarList) root.setPresentation(presentation); }, [root, presentation, sidebarList]);
+  useLayoutEffect(() => { if (presentation || sidebarList) list.setPresentation(presentation); }, [list, presentation, sidebarList]);
   const page = useSyncExternalStore(list.subscribe, list.getSnapshot, list.getSnapshot);
   const rootPage = useSyncExternalStore(root.subscribe, root.getSnapshot, root.getSnapshot);
   const scopeQuery = useMemo(() => {
@@ -548,7 +549,7 @@ export function PagedSessionList<T>({ root, path, identity, compare, removeIdent
   const openPlace = useMemo(() => openRow && placeOf ? placeOf(openRow) : undefined, [openRow, placeOf]);
   const shownTotal = sections ? grouped.total : visiblePageTotal;
   const states = personal ? ["unread", "idle"] : ["needs_you", "working", "unread", "idle", "offline", "unknown"];
-  const loadingLine = <p role="status" className="px-2 py-2 text-xs text-ink-3">{t("sidebar.loading")}</p>;
+  const loadingLine = <ListLoading />;
   const searchField = <SearchField value={query} onChange={setQuery} placeholder={t("paged-agents.search")} />;
   const stateChips = (
     <div role="radiogroup" aria-label={t("sidebar.quick_filters")} className="flex flex-wrap gap-0.5">

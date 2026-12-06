@@ -28,6 +28,7 @@ import { Colors } from '../design/Colors';
 import { PhoneStyle } from '../design/PhoneStyle';
 import { Motion } from '../design/Motion';
 import { MotionTokens } from '../core/MotionTokens';
+import { projectCarryoverTask } from '../core/PinnedProgressModel';
 import {
   AcceptVerificationItem,
   acceptAllItems,
@@ -94,6 +95,7 @@ export struct AssistantCards {
   @Event onOpenInbox: (row: ResourceRow) => void = (_row: ResourceRow) => {};
   @Event onOpenCard: (itemId: string, kind: string) => void = (_itemId: string, _kind: string) => {};
   @Event onLink: (address: string) => void = (_address: string) => {};
+  @Event onScopedLink?: (address: string, manager: string) => void;
 
   @Local environment: NativeEnvironment = nativeEnvironment;
   @Local editorInset: number = 0;
@@ -1255,7 +1257,12 @@ export struct AssistantCards {
         heightLimit:this.dockCardLimit,admission:this.decisionAdmission(request),
         onDockFold:() => this.decisionPager?.fold(this.decisionIds), onLater:() => this.decisionPager?.fold(this.decisionIds),
         onViewTask:() => { if (row) this.openQuestionSource(row,scope); },
-        onLink:(address:string) => { if (this.decisionVisible(request,scope)) this.onLink(address); }})
+        onLink:(address:string) => { if (this.decisionVisible(request,scope)) this.onLink(address); },
+        onScopedLink:(address:string, manager:string) => {
+          if (!this.decisionVisible(request,scope)) return;
+          if (this.onScopedLink) this.onScopedLink(address, manager || row?.card?.manager || this.feed.owner);
+          else this.onLink(address);
+        }})
     }.width('100%').id('chat.tasks.question.'+request.id)
       .onAreaChange((_before:Area,area:Area):void => {
         const h=Number(area.height)+(this.decisionIds.length>1 ? this.pagerHeight+4 : 0);
@@ -1795,11 +1802,120 @@ export struct AssistantCards {
       .backgroundColor($r('sys.color.comp_background_tertiary'))
   }
 
+  private carryoverTodos(): readonly Record<string, Object>[] {
+    return this.feed.directoryTodos.length > 0 ? this.feed.directoryTodos : this.feed.todos;
+  }
+
+  @Builder taskCarryover(item: Record<string, Object>) {
+    Button({ type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL }) {
+      Row({ space: Tokens.spaceS }) {
+        Stack({ alignContent: Alignment.Center }) {
+          SymbolGlyph($r('sys.symbol.arrowshape_turn_up_right'))
+            .fontSize('14vp')
+            .fontColor([Colors.secondary])
+            .accessibilityLevel('no')
+        }
+        .width(28)
+        .height(28)
+        .backgroundColor(Colors.control)
+        .borderRadius(Tokens.radiusControl)
+
+        Column({ space: 2 }) {
+          Text(projectCarryoverTask(item, this.carryoverTodos()).title || tr('carryover_handover_title'))
+            .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
+            .fontWeight(FontWeight.Medium)
+            .fontColor(Colors.ink)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+          Row({ space: Tokens.spaceXs }) {
+            Text(tr('carryover_handover_title'))
+              .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('caption'))
+              .maxFontScale(Tokens.typeMaxScale('caption'))
+              .fontColor(Colors.tertiary)
+              .maxLines(1)
+            Text('·')
+              .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('caption'))
+              .maxFontScale(Tokens.typeMaxScale('caption'))
+              .fontColor(Colors.tertiary)
+            Text(tr(
+              projectCarryoverTask(item, this.carryoverTodos()).status === 'done'
+                ? 'carryover_handover_status_done'
+                : projectCarryoverTask(item, this.carryoverTodos()).status === 'failed'
+                  ? 'carryover_handover_status_failed'
+                  : projectCarryoverTask(item, this.carryoverTodos()).status === 'needs_you'
+                    ? 'carryover_handover_status_waiting'
+                    : projectCarryoverTask(item, this.carryoverTodos()).status === 'working'
+                      ? 'carryover_handover_status_running'
+                      : 'carryover_handover_status_starting'
+            ))
+              .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('caption'))
+              .maxFontScale(Tokens.typeMaxScale('caption'))
+              .fontColor(
+                projectCarryoverTask(item, this.carryoverTodos()).status === 'failed'
+                  ? Colors.danger
+                  : projectCarryoverTask(item, this.carryoverTodos()).status === 'needs_you'
+                    ? Colors.needs
+                    : Colors.secondary
+              )
+              .maxLines(1)
+          }
+        }
+        .layoutWeight(1)
+        .alignItems(HorizontalAlign.Start)
+
+        SymbolGlyph($r('sys.symbol.arrow_up_right'))
+          .fontSize('13vp')
+          .fontColor([Colors.secondary])
+          .accessibilityLevel('no')
+      }
+      .width('100%')
+      .padding(Tokens.inset)
+      .alignItems(VerticalAlign.Center)
+    }
+    .width('100%')
+    .padding(0)
+    .backgroundColor(Colors.surface)
+    .borderRadius(Tokens.radiusCard)
+    .border({
+      width: PhoneStyle.surfaceEdgeWidth(0.5),
+      color: PhoneStyle.cardBorder(this.environment.dark),
+      radius: Tokens.radiusCard
+    })
+    .constraintSize({ minHeight: Tokens.touch })
+    .enabled(!!projectCarryoverTask(item, this.carryoverTodos()).todoId)
+    .accessibilityText(
+      (projectCarryoverTask(item, this.carryoverTodos()).title || tr('carryover_handover_title')) + ' · ' + tr('carryover_handover_title')
+    )
+    .onClick(() => {
+      const summary = projectCarryoverTask(item, this.carryoverTodos());
+      if (summary.machineId && summary.sessionId) {
+        const listed = this.model.sessions.find((row: ResourceRow) =>
+          row.machine === summary.machineId && (row.session || row.id) === summary.sessionId
+        );
+        if (listed) {
+          this.onOpenSession(listed);
+          return;
+        }
+      }
+      if (summary.todoId) {
+        const todoRow = this.feed.openTodo(summary.todoId);
+        if (todoRow) this.onOpenTodo(todoRow);
+      }
+    })
+    .id('assistant.carryover.task.' + Wire.text(item, 'id'))
+  }
+
   @Builder activity(item: Record<string, Object>) {
     if (Wire.text(item, 'kind') === 'view') AssistantViewCard({ model: this.model, feed: this.feed, item: item, cardKey: this.cardKey(item), active: this.active, onLink: (address: string) => this.onLink(address), onOpenResource: (address: string) => this.openCardResource(address) })
+    else if (Wire.text(item, 'kind') === 'task') this.taskCarryover(item)
     else if (Wire.text(item, 'kind') === 'plan') { if (this.detailOnly) this.planCard(item); else this.planSummary(item) }
     else if (Wire.text(item, 'kind') === 'receipt') { if (this.detailOnly) this.receipt(item); else this.receiptSummary(item) }
-    else if (Wire.text(item,'kind')==='brief') AssistantBriefCard({model:this.model,feed:this.feed,item:item,active:this.active,onOpenTriage:() => this.onOpenTriage(),onOpen:(row:ResourceRow) => this.onOpenResource(row)})
+    else if (Wire.text(item,'kind')==='brief') AssistantBriefCard({model:this.model,feed:this.feed,item:item,active:this.active,onOpenTriage:() => this.onOpenTriage(),onOpen:(row:ResourceRow) => this.onOpenResource(row),onLink:(address:string) => { if (address.startsWith('persona://') && assistantCardResource(address, this.model.profile.id, this.feed.owner, this.model.sessions.concat(this.model.conversations))) this.openCardResource(address); else if (this.onScopedLink) this.onScopedLink(address, this.feed.owner); else this.onLink(address); }})
     else if (Wire.text(item, 'kind') === 'answered') this.answered(item)
     else if (Wire.text(item, 'kind') === 'review') this.review(item)
     else if (Wire.text(item, 'kind') === 'routed') this.routed(item)

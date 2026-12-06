@@ -14,11 +14,11 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/ai"
+	"github.com/nwverse/persona/server/internal/assistant/callerror"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
-	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // Inbox events (#1680, docs/assistant/inbox.md "Event grouping"). A connector that declares group hands a conversation's new messages
@@ -53,11 +53,7 @@ var (
 	groupRetryWait   = time.Second      // before an append is tried again (doubling)
 )
 
-// InboxGroup is an event's place: the connector that writes it and the conversation (thread) it is in.
-type InboxGroup struct {
-	Connector string `json:"connector"`
-	Thread    string `json:"thread"`
-}
+type InboxGroup = assistantwire.InboxGroup
 
 // inboxGrouping is the batches being related: one conversation at a time (two batches of one conversation would
 // write the same event's meta over each other), a batch handed again meanwhile is left alone.
@@ -201,16 +197,7 @@ func (s *Service) relateBatch(ctx context.Context, c assistantwire.InboxSource, 
 var errNoFallback = errors.New("no group.fallback")
 
 // unsupported says whether a connector answered that it has no such method.
-func unsupported(err error) bool {
-	var re *rpc.Error
-	if errors.As(err, &re) {
-		switch re.Code {
-		case "unknown_method", "unsupported", "no_capability":
-			return true
-		}
-	}
-	return false
-}
+func unsupported(err error) bool { return callerror.Unsupported(err) }
 
 // noteGroupWhy logs when a connector's batches start going by rules (or why changes), and when the model is back.
 func (s *Service) noteGroupWhy(id, why string) {
@@ -340,7 +327,7 @@ func (s *Service) askGroup(ctx context.Context, c assistantwire.InboxSource, t c
 		in.Kind = s.inbox.kindWords(c.ID, t.Kind)
 	}
 	budget := groupOutputBudget(len(t.Group.New), len(events))
-	model := s.purposeModelFor(purposeTriage, "inbox_group")
+	model := s.models().PurposeModelFor(purposeTriage, "inbox_group")
 	retried := false
 	for {
 		in.Left = groupCalls - len(in.Calls)

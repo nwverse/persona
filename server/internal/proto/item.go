@@ -465,6 +465,11 @@ type ModelRefusal struct {
 	RecoveryExhausted bool       `json:"recovery_exhausted,omitempty"`
 	RecoveryReturning bool       `json:"recovery_returning,omitempty"`
 	RecoveryTried     string     `json:"recovery_tried,omitempty"`
+	// FallbackAnswered: a real reply from FallbackModel followed this refusal record in the transcript (#24015), so the
+	// runtime got past the refusal instead of leaving the refused request pending. The transcript reader sets it; a
+	// newer refusal record replaces the whole value with an unanswered one. Absent from older nodes, which reads as
+	// unanswered: the hub keeps such a session blocked.
+	FallbackAnswered bool `json:"fallback_answered,omitempty"`
 }
 
 // ModelRestore is a pending "back to the configured model" (node session.restore_model, #2528): State
@@ -605,7 +610,7 @@ type Injected struct {
 	// Level classifies supervision: info updates only, triage folds the turn, user is visible.
 	Level   string `json:"level,omitempty"`
 	Kind    string `json:"kind"`              // InjectedTaskNotice | InjectedFollowup | InjectedSystem | InjectedExtensionEvent
-	State   string `json:"state,omitempty"`   // task_notice: done|needs|interrupted|failed; followup: once|daily|interval|wake; system: lost_tasks|supervise|inbox|ask_answered|ask_expired|ask_closed; extension_event: info|warning|critical
+	State   string `json:"state,omitempty"`   // task_notice: done|needs|interrupted|failed; followup: once|daily|interval|wake; system: lost_tasks|supervise|inbox|ask_answered|ask_expired|ask_closed|ask_todo_answered|ask_todo_defaulted|ask_todo_dropped; extension_event: info|warning|critical
 	Title   string `json:"title,omitempty"`   // the task's, the scheduled task's, the inbox item's, the extension event's, what a woken agent waits for, or a question's answers
 	Machine string `json:"machine,omitempty"` // task_notice: where its agent runs (a name)
 	TodoID  string `json:"todo_id,omitempty"` // task_notice: the task, when the hub can tell

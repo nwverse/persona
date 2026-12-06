@@ -420,11 +420,7 @@ func (s *Service) prepareChannelTurn(ctx context.Context, binding threadBindingR
 		return nil, nil
 	}
 	text := prompts.RenderChannelMessage(in)
-	var ext map[string]string
-	if v.Kind == channel.KindMention {
-		ext = map[string]string{"chat": m.Chat, "thread": m.Topic, "public": "1"}
-	}
-	run := channel.Run{ID: id + "_" + m.ID, Channel: id, ReplyTo: m.ID, MachineID: rt.machine, TargetKind: channel.TargetConversation, Label: rt.label, Ext: ext,
+	run := channel.Run{ID: id + "_" + m.ID, Channel: id, ReplyTo: m.ID, MachineID: rt.machine, TargetKind: channel.TargetConversation, Label: rt.label, Ext: m.PluginRunExt(v),
 		Started: time.Now().UTC(), Probe: channel.Probe(in.Text, append(slices.Clone(in.Files), in.Forward, in.Quote)...)}
 	if rt.isNew {
 		return &preparedChannelTurn{Run: run, Start: &channelFirstTurn{Text: text, Images: images, Main: rt.main, Public: v.Kind == channel.KindMention}}, nil
@@ -1087,7 +1083,7 @@ func (s *Service) isMainOn(ctx context.Context, machine, session string) bool {
 
 // taskOfConversation is the name of the scheduled task whose own conversation this is, or "".
 func (s *Service) taskOfConversation(ctx context.Context, machine, session string) string {
-	for _, t := range s.taskViews(ctx) {
+	for _, t := range s.schedule().TaskViews(ctx) {
 		if t.RunSessionID == session && t.RunMachineID == machine {
 			return t.Label
 		}

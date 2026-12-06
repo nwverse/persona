@@ -73,6 +73,7 @@ import { scrollBehavior } from "../../ui/stream/motion";
 import { segmentChanges, shiftAbove, type SizeChange } from "./offscreen";
 import type { GlideOptions } from "./glide";
 import { AGENT_COMMANDS, Composer, type Outgoing } from "./Composer";
+import { CollapsibleComposer } from "./CollapsibleComposer";
 import { agentCommands, canClearTerminalSession, openPickerCommand } from "../../lib/composer-commands";
 import { IMAGE_LIMIT_CODE } from "../../lib/api-errors";
 import { COMPACT_FEATURE, compactBody, compactPath } from "../../lib/compaction";
@@ -183,6 +184,7 @@ import { t } from "../../i18n";
 import { lazyDialog, lazyOverlay } from "../LazyOverlay";
 import { AssistantUpdateSlot } from "./AssistantUpdateSlot";
 import { ConversationTopicsSlot } from "./ConversationTopicsSlot";
+import { PinnedCardSlot } from "./PinnedCardSlot";
 import { askChoice } from "../../lib/node-ask";
 import type { RewindEditIntent, RewindEditSnapshot } from "./RewindEditController";
 
@@ -1004,7 +1006,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     [dispatchReIntent],
   );
   const mountRewindEdit = Boolean(
-    reMounted || reIntent || (tr.tailBranches && tr.tailBranches.length > 0) ||
+    reMounted || reIntent || composerLockedByHistory || (tr.tailBranches && tr.tailBranches.length > 0) ||
     outbox.some((e) => e.afterRewind) ||
     earlier.liveItems.some((it) => it.branch_group && it.branch_group.total > 1),
   );
@@ -1289,13 +1291,18 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     readingAnchor.current = null;
     dropChatPlace();
   }, [sessionKey, live.history, live.clearFloorSeq, opensAtMessage, cancelNavigation, clearKeptPlace]);
+  const [feedNavigation, setFeedNavigation] = useState<string>();
+  const prioritizeFeedHistory = useCallback(() => {
+    if (isMain) setFeedNavigation(sessionKey);
+  }, [isMain, sessionKey]);
   const beginNavigation = useCallback(() => {
+    prioritizeFeedHistory();
     dismissReturnPlace();
     kept.current.place = undefined;
     cancelNavigation();
     const run = navigation.current;
     return () => navigation.current === run;
-  }, [cancelNavigation, dismissReturnPlace]);
+  }, [cancelNavigation, dismissReturnPlace, prioritizeFeedHistory]);
   // Keep the requested destination through StrictMode's effect replay, including a forwarded original.
   // Keep cancelNavigation scoped to session changes so clearing `?at=` never aborts an active landing or jump.
   useLayoutEffect(() => () => cancelNavigation({ keepPlace: true }), [mid, sid, cancelNavigation]);
@@ -2183,9 +2190,9 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const feedHistory = live.clearFloorSeq !== undefined ? live.history : undefined;
   useEffect(() => {
     if (!assistant) return;
-    void loadFeed(sid);
+    void loadFeed(sid, { main: isMain });
     if (sid === mainConversation) void loadToday(sid);
-  }, [assistant, sid, mainConversation, feedHistory]);
+  }, [assistant, sid, isMain, mainConversation, feedHistory]);
   // Its urgent calls (docs/assistant/urgent-call.md), each a row at its time among the feed: read by a module of their own.
   const [calls, setCalls] = useState<FeedItem[]>(NO_FEED);
   useEffect(() => {
@@ -2379,8 +2386,9 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   // The timeline split and the assistant display use the same history boundary: one feed walk per items change.
   const oldestLoadedTime = useMemo(() => loadedFrom(displayItems), [displayItems]);
   const historyFrom = tr.hasMore ? oldestLoadedTime : undefined;
-  // Scrolling, search and jump windows all project into these items. The layout effect below anchors added feed rows.
-  useEarlierFeed(assistant && live.firstRead && !live.beforeClear ? sid : undefined, oldestLoadedTime);
+  // Background coverage waits during startup. A reader scrolling back or navigating needs the cards immediately.
+  const openingFeed = isMain && !away && feedNavigation !== sessionKey;
+  useEarlierFeed(assistant && live.firstRead && !live.beforeClear ? sid : undefined, oldestLoadedTime, openingFeed);
   // While an Assistant transcript is still loading its first page, tr.items is empty and historyFrom is undefined:
   // hold unanchored timelineFeed cards until items arrive or the first read settles so they do not push the centered <Loading /> out of view.
   const holdUnanchoredFeed = Boolean(assistant && tr.loading && !tr.firstRead && !displayItems.length);
@@ -3045,6 +3053,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   // "Load earlier and keep searching" (lib/chat-search.ts loadEarlierForSearch): the history's own pages, one after another, the
   // view kept still as each lands above it
   const loadForSearch = useCallback(async (onPage: (n: number) => void, stopped: () => boolean): Promise<LoadOutcome> => {
+    prioritizeFeedHistory();
     const outcome = await loadEarlierForSearch({
       get: () => trNow.current,
       load: () => loadWithScrollAnchor(trNow.current.loadEarlier),
@@ -3054,7 +3063,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     });
     const key = SEARCH_NOTICE[outcome];
     return key ? t(key) : null;
-  }, [loadWithScrollAnchor]);
+  }, [loadWithScrollAnchor, prioritizeFeedHistory]);
   useEffect(() => {
     if (!findSource || sourceTarget !== undefined || !tr.firstRead || tr.loading || tr.loadingEarlier) return;
     const found = findSource(tr.items);
@@ -3366,10 +3375,12 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   }, [mid, sid]);
   // ✓ Done only for a turn that finished: one waiting on you, stopped or cut off by an error keeps its last words
   const done = !detached && turnDone(state, session, lastLine, tr.items);
-  // While the run's status bar shows, what moves the reader (the plan's pill, Jump to bottom) sits on its row, at its
-  // start: one row instead of a row of pills and a pill over the chat (the owner, 2026-12-02). Without the bar they stay
-  // as they were, so the dock never grows a row as the reader scrolls. The pills keep one wrapper either way, so a
-  // flyout pinned open on the plan's pill stays; a phone on its side keeps its own one-line layout.
+  // While the run's status bar shows, the plan's pill sits on its row, at its start: one row instead of a row of pills
+  // over the bar (the owner, 2026-12-02). Jump to bottom does not join it: it comes and goes as the reader scrolls, and
+  // on the row it moved the bar and cut its width each time (#24239); it floats over the chat's bottom, as without the
+  // bar. Without the bar the plan's pill stays as it was, so the dock never grows a row as the reader scrolls. The pills
+  // keep one wrapper either way, so a flyout pinned open on the plan's pill stays; a phone on its side keeps its own
+  // one-line layout.
   const [barShown, setBarShown] = useState(false);
   const inBarRow = barShown && !short;
   // centred on the row where there is room for them between two equal halves (from `sm` up, as the bar's Interrupt);
@@ -3406,15 +3417,16 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     ) : null),
     [session, hasQueue, showAmbientWait, draftKey, canCompose, short, assistant, persona.name, queueCandidates, optimisticQueue, queuedAccepted, queuedRemoving, queuedRemoved, cancelQueued, queuedWaitTasks, canStopForeground, interrupt, stopping, embedded, openBackgroundTask],
   );
-  // with the plan's pill showing, "Jump to bottom" goes beside it (over the chat, they hid each other); the pill keeps
-  // one wrapper either way, so a flyout pinned open on it stays when the reader scrolls
-  const jumpInDock = Boolean(planPill) || inBarRow;
+  // with the plan's pill showing and no status bar, "Jump to bottom" goes beside it (over the chat, they hid each other);
+  // beside the bar it floats, so the bar keeps its place and width (#24239). The plan's pill keeps one wrapper either
+  // way, so a flyout pinned open on it stays when the reader scrolls
+  const jumpInDock = Boolean(planPill) && !inBarRow;
   const jumpText = away || detached ? jumpLabel(newSince) : "";
   const inlineJump = useMemo(() => jumpText && <JumpPill label={jumpText} onClick={toEnd} inline />, [jumpText, toEnd]);
-  const pills = planPill || (inBarRow && inlineJump) ? (
+  const pills = planPill ? (
     <div className={cx("flex shrink-0 items-center gap-2", !inBarRow && "flex-1 justify-center")} data-plan-pills>
       {planPill}
-      {inlineJump}
+      {jumpInDock && inlineJump}
     </div>
   ) : null;
   // the header and the composer are memoized (a transcript push changes neither): what they get stays the same object
@@ -3533,8 +3545,9 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const decisionAsk = decisionTodo && openAsk(decisionTodo);
   const swapRow = bothWait && (
     <FoldRow
-      // the same words the stack's own folded row uses, so one row shape says one thing
-      label={t("chat-interactions.pending", { count: 1 })}
+      // the same words the stack's own folded row uses, so one row shape says one thing; it counts what it stands for:
+      // the decision while the Agent's cards lead, the cards behind it once the decision does
+      label={t("chat-interactions.pending", { count: decisionOpen ? Math.max(1, stacked.length) : 1 })}
       detail={decisionOpen
         ? [...stacked].map(cardLine).join(" · ")
         : `${t("assistant-tasks.review_needs_user")} · ${decisionAsk?.headline || decisionAsk?.question || decisionAsk?.verdict || ""}`}
@@ -3757,6 +3770,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       {isMain && !embedded && <MainRuntimeSlot sid={sid} />}
       {isMain && !embedded && <MainRotationNotice sid={sid} manager={session?.manager ?? assistantManager} />}
       {isAssistant && !embedded && <AssistantUpdateSlot mid={mid} manager={session?.manager ?? assistantManager} />}
+      {isAssistant && !embedded && !notFound && <PinnedCardSlot conversation={sid} />}
       {isAssistant && !embedded && !notFound && (
         <ConversationTopicsSlot
           key={`${mid}/${sid}`}
@@ -4059,7 +4073,8 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
             <AssistantActionBar key={sid} conversation={sid} ownAsks={actionBarAsks} turnAsks={turnSplit.turn} taskDecisions={taskDecisions}
               focusDecision={commandReveal?.pending ? `${commandReveal.id}\0c${commandReveal.seq}` : routeCardKey}
               inCall={takeover} turnItems={turnSplit.turn.length ? tr.items : undefined} openDecisionSource={openDecisionSource} sourceOpen={decisionDrill !== null}
-              decisionScroll={decisionScroll} jump={jumpByDecision ? inlineJump : undefined} />
+              decisionScroll={decisionScroll} jump={jumpByDecision ? inlineJump : undefined}
+              replying={foregroundWorking || (streaming && !backgroundEnded)} />
             {!takeover && <RouteChip conversation={sid} />}
             {/* items handed to this conversation that are still open: "Wrap up" asks it for the final write-back (#5932) */}
             {!takeover && isMain && <Suspense fallback={null}><LazyWrapUpChips conversation={sid} /></Suspense>}
@@ -4192,41 +4207,52 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
             <span className="min-w-0 flex-1 break-words">{sourceSubtitle(session) || session.read_only_reason || t("chat-chatview.view_only")}</span>
           </div>
         ) : !readOnlyTakeover && !stoppedTakeover && (
-        <Composer
+        <CollapsibleComposer
           draftKey={draftKey}
-          commentImagesRef={commentImagesRef}
           placeholder={offlineLine ? offlineLine : waitsFirst ? t("chat-chatview.codex_first_placeholder") : refusedNoRow ? t(gone ? "chat-chatview.session_gone_placeholder" : "chat-chatview.connecting_placeholder") : viewOnlyRow(session) ? t("chat-chatview.view_only") : computerAway && awayLine ? awayLine : !compacting && heldBackground.length > 0 && (isAssistantMode || queuesWhileWorking(session)) ? t("chat-chatview.queue_placeholder_background") : cardWaits && state !== "offline" ? t("chat-chatview.card_waits_placeholder") : compacting || (state === "working" && !backgroundEnded) || state === "needs_you" ? t("chat-chatview.queue_placeholder") : assistant ? askPlaceholder ?? (tr.items.length > 0 ? t("chat-chatview.reply_placeholder", { name: persona.name }) : t("chat-chatview.ask_placeholder", { name: persona.name })) : state === "offline" ? t("chat-chatview.resume_placeholder") : t("chat-chatview.agent_placeholder")}
-          machineId={mid}
-          agent={session?.agent}
-          uploadDest={session?.space === "health" ? "health" : undefined}
-          working={foregroundWorking}
-          needsYou={state === "needs_you"}
-          onSend={send}
-          onSendNow={session && (session.capabilities?.queue_send_now ?? (assistant || (((session.agent === "claude" || session.agent === "agy" || session.agent === "codex")) && session.source_kind !== "runtime"))) ? sendQueueNow : undefined}
-          disabled={composerDisabled}
-          onEditLastMessage={onEditLastMessage}
+          isEmptyWelcome={tr.items.length === 0 && !tr.loading && !launching}
+          needsImmediateInput={Boolean(waitsFirst || editingLast)}
           loadingDraft={editingLast}
-          // Persona's conversations too, the main one included (#1467): the node stops their turn like an agent's
-          onStop={canStopForeground ? interrupt : undefined}
-          // the status bar above already offers Interrupt (Esc) while it shows: the box keeps its own stop only where
-          // the bar has none (Persona's conversations, a narrow screen)
-          stopInBar={Boolean(running && canStopForeground && runningWorking)}
-          stopping={stopping}
-          commands={commands}
-          suggestion={session?.suggestion}
-          suggestionRisky={session?.suggestion_risky}
-          suggestionHidden={cardWaits}
-          mention={mention}
-          autoFocus
-          carryDraft={Boolean(assistant)}
-          onFocusChange={setTyping}
-          blocked={composerBlocked}
-          leading={leading}
-          trailing={trailing}
-          planMode={planMode}
-          action={composerAction.action}
-          top={short ? undefined : queue}
-        />
+          disabled={composerDisabled}
+        >
+          {({ autoFocus }) => (
+            <Composer
+              draftKey={draftKey}
+              commentImagesRef={commentImagesRef}
+              placeholder={offlineLine ? offlineLine : waitsFirst ? t("chat-chatview.codex_first_placeholder") : refusedNoRow ? t(gone ? "chat-chatview.session_gone_placeholder" : "chat-chatview.connecting_placeholder") : viewOnlyRow(session) ? t("chat-chatview.view_only") : computerAway && awayLine ? awayLine : !compacting && heldBackground.length > 0 && (isAssistantMode || queuesWhileWorking(session)) ? t("chat-chatview.queue_placeholder_background") : cardWaits && state !== "offline" ? t("chat-chatview.card_waits_placeholder") : compacting || (state === "working" && !backgroundEnded) || state === "needs_you" ? t("chat-chatview.queue_placeholder") : assistant ? askPlaceholder ?? (tr.items.length > 0 ? t("chat-chatview.reply_placeholder", { name: persona.name }) : t("chat-chatview.ask_placeholder", { name: persona.name })) : state === "offline" ? t("chat-chatview.resume_placeholder") : t("chat-chatview.agent_placeholder")}
+              machineId={mid}
+              agent={session?.agent}
+              uploadDest={session?.space === "health" ? "health" : undefined}
+              working={foregroundWorking}
+              needsYou={state === "needs_you"}
+              onSend={send}
+              onSendNow={session && (session.capabilities?.queue_send_now ?? (assistant || (((session.agent === "claude" || session.agent === "agy" || session.agent === "codex")) && session.source_kind !== "runtime"))) ? sendQueueNow : undefined}
+              disabled={composerDisabled}
+              onEditLastMessage={onEditLastMessage}
+              loadingDraft={editingLast}
+              // Persona's conversations too, the main one included (#1467): the node stops their turn like an agent's
+              onStop={canStopForeground ? interrupt : undefined}
+              // the status bar above already offers Interrupt (Esc) while it shows: the box keeps its own stop only where
+              // the bar has none (Persona's conversations, a narrow screen)
+              stopInBar={Boolean(running && canStopForeground && runningWorking)}
+              stopping={stopping}
+              commands={commands}
+              suggestion={session?.suggestion}
+              suggestionRisky={session?.suggestion_risky}
+              suggestionHidden={cardWaits}
+              mention={mention}
+              autoFocus={autoFocus}
+              carryDraft={Boolean(assistant)}
+              onFocusChange={setTyping}
+              blocked={composerBlocked}
+              leading={leading}
+              trailing={trailing}
+              planMode={planMode}
+              action={composerAction.action}
+              top={short ? undefined : queue}
+            />
+          )}
+        </CollapsibleComposer>
         )}
         {!stoppedLine && !readOnlyTakeover && session && (
           <Suspense fallback={null}>
@@ -4786,7 +4812,8 @@ export const Header = memo(function Header({
       ? moreHiddenOnWide ? "hidden sm:block lg:hidden" : "hidden sm:block"
       : null;
   const menuAlign = assistantTitleMenu && !(topCenter && mediaMatches(NARROW)) ? "left" : "right";
-  const switchedMachine = Boolean(assistant && session && isSwitchedMachine(session) && machineName);
+  const assistantMachine = useStore((s) => (assistant ? s.assistant?.machine_id : undefined));
+  const switchedMachine = Boolean(assistant && session && isSwitchedMachine(session, assistantMachine) && machineName);
   const switchedMachineOffline = useStore((s) => Boolean(switchedMachine && session && s.machines.find((m) => m.id === executionMachineId(session))?.online === false));
   const titleClass = "min-w-0 text-[14px] font-medium text-ink";
   const sideLabel = sides ? [t("chat-chatview.side_sessions_count", { count: sides.count }), sides.needs ? t("chat-chatview.side_sessions_needs_you") : ""].filter(Boolean).join(" · ") : "";

@@ -164,9 +164,11 @@ todos.write          DELETE /api/v1/todos/{id}/spaces/{mid}/{space...}
 -                    GET /api/v1/admin/network
 -                    GET /api/v1/admin/overview
 -                    GET /api/v1/admin/owner-subjects
+-                    GET /api/v1/admin/owner-subjects/overview
 -                    GET /api/v1/admin/password-login
 -                    GET /api/v1/admin/peers
 -                    GET /api/v1/admin/routes
+-                    GET /api/v1/admin/sessions
 -                    GET /api/v1/admin/state
 -                    GET /api/v1/admin/usage-sources
 -                    GET /api/v1/agent-shares
@@ -190,6 +192,7 @@ agents.read          GET /api/v1/agents/triage
 -                    GET /api/v1/app/android/apk
 -                    GET /api/v1/app/android/latest
 assistant.ask        GET /api/v1/assistant
+-                    GET /api/v1/assistant/ai-search/models
 -                    GET /api/v1/assistant/attention
 -                    GET /api/v1/assistant/availability
 -                    GET /api/v1/assistant/calls
@@ -346,6 +349,7 @@ machines.read        GET /api/v1/execution/topology
 -                    GET /api/v1/fleet
 -                    GET /api/v1/health
 -                    GET /api/v1/health/deep
+-                    GET /api/v1/hub/errors/summary
 -                    GET /api/v1/hub/recovery
 -                    GET /api/v1/hub/update
 -                    GET /api/v1/hub/update/backup-scope
@@ -419,6 +423,8 @@ machines.read        GET /api/v1/machines/{id}/usage
 -                    GET /api/v1/machines/{mid}/doctor
 -                    GET /api/v1/machines/{mid}/file
 -                    GET /api/v1/machines/{mid}/file-transfer/settings
+-                    GET /api/v1/machines/{mid}/file/archive
+-                    GET /api/v1/machines/{mid}/file/archive/entry
 -                    GET /api/v1/machines/{mid}/file/convert
 -                    GET /api/v1/machines/{mid}/file/download
 -                    GET /api/v1/machines/{mid}/file/thumb
@@ -480,6 +486,8 @@ machines.read        GET /api/v1/machines/{mid}/stat
 -                    GET /api/v1/modules/personal-todos/items
 -                    GET /api/v1/modules/personal-todos/items/{id}
 -                    GET /api/v1/modules/personal-todos/items/{id}/handoff
+-                    GET /api/v1/modules/second-opinion/policy
+-                    GET /api/v1/modules/second-opinion/status
 -                    GET /api/v1/modules/task-workspace/attention-prefs
 -                    GET /api/v1/modules/task-workspace/board
 -                    GET /api/v1/modules/task-workspace/capabilities
@@ -500,6 +508,7 @@ machines.read        GET /api/v1/machines/{mid}/stat
 -                    GET /api/v1/mutes
 -                    GET /api/v1/navigation
 -                    GET /api/v1/ops/{id}
+-                    GET /api/v1/overview/attention-metrics
 -                    GET /api/v1/personas
 -                    GET /api/v1/personas/{id}/{file...}
 -                    GET /api/v1/phone/write-queue
@@ -530,6 +539,7 @@ agents.read          GET /api/v1/sessions/{mid}/{sid}/items/{iid}/full
 agents.read          GET /api/v1/sessions/{mid}/{sid}/items/{iid}/image
 agents.read          GET /api/v1/sessions/{mid}/{sid}/items/{iid}/visualization
 -                    GET /api/v1/sessions/{mid}/{sid}/mode-changes
+-                    GET /api/v1/sessions/{mid}/{sid}/ownership-claim
 -                    GET /api/v1/sessions/{mid}/{sid}/question-reads
 -                    GET /api/v1/sessions/{mid}/{sid}/review
 agents.read          GET /api/v1/sessions/{mid}/{sid}/screen
@@ -662,6 +672,7 @@ agents.control       POST /api/v1/agents/sessions/{id}/messages
 agents.control       POST /api/v1/agents/sessions/{id}/read
 -                    POST /api/v1/agents/sessions/{id}/unhide
 -                    POST /api/v1/assistant/agents/{mid}/{sid}/supervisor
+-                    POST /api/v1/assistant/ai-search
 -                    POST /api/v1/assistant/approvals/{id}/explanation
 -                    POST /api/v1/assistant/calls/{id}/state
 -                    POST /api/v1/assistant/captures
@@ -786,6 +797,7 @@ agents.control       POST /api/v1/execution/pools/resolve
 -                    POST /api/v1/extensions/-/operations/{op}/retry
 -                    POST /api/v1/extensions/-/preview
 market.refresh_own   POST /api/v1/extensions/-/self/market/refresh
+-                    POST /api/v1/extensions/-/speech-setup/calls
 -                    POST /api/v1/extensions/-/speech-setup/meetings
 -                    POST /api/v1/extensions/{id}/-/assistant-data/apply
 -                    POST /api/v1/extensions/{id}/-/attach
@@ -938,6 +950,7 @@ agents.control       POST /api/v1/interactions/{id}/resolve
 -                    POST /api/v1/modules/personal-todos/items
 -                    POST /api/v1/modules/personal-todos/items/{id}/delegate
 -                    POST /api/v1/modules/personal-todos/items/{id}/handoff
+-                    POST /api/v1/modules/second-opinion/review
 -                    POST /api/v1/modules/task-workspace/decisions/batch
 -                    POST /api/v1/modules/task-workspace/directions
 -                    POST /api/v1/modules/task-workspace/directions/{id}/end
@@ -972,6 +985,7 @@ push.grading         POST /api/v1/push/grading/preview
 -                    POST /api/v1/saved-agent-searches
 agents.control       POST /api/v1/sessions
 -                    POST /api/v1/sessions/{mid}/{sid}/agent-messages
+-                    POST /api/v1/sessions/{mid}/{sid}/annotation-messages
 -                    POST /api/v1/sessions/{mid}/{sid}/archive
 agents.archive_idle  POST /api/v1/sessions/{mid}/{sid}/archive-idle
 -                    POST /api/v1/sessions/{mid}/{sid}/attach
@@ -985,6 +999,7 @@ agents.control       POST /api/v1/sessions/{mid}/{sid}/interrupt
 -                    POST /api/v1/sessions/{mid}/{sid}/keys
 agents.control       POST /api/v1/sessions/{mid}/{sid}/messages
 agents.permission_mode POST /api/v1/sessions/{mid}/{sid}/modes
+-                    POST /api/v1/sessions/{mid}/{sid}/ownership-claim
 -                    POST /api/v1/sessions/{mid}/{sid}/question-reads
 agents.control       POST /api/v1/sessions/{mid}/{sid}/queue
 agents.control       POST /api/v1/sessions/{mid}/{sid}/queue/send-now
@@ -1089,6 +1104,7 @@ todos.write          POST /api/v1/todos/{id}/workspace-naming/preview
 -                    PUT /api/v1/admin/machines/{id}
 -                    PUT /api/v1/admin/network/access
 -                    PUT /api/v1/admin/network/public
+-                    PUT /api/v1/admin/owner-subjects/{subject}
 -                    PUT /api/v1/admin/password-login
 -                    PUT /api/v1/admin/usage-sources
 -                    PUT /api/v1/admin/usage-sources/{id}
@@ -1101,6 +1117,7 @@ todos.write          POST /api/v1/todos/{id}/workspace-naming/preview
 spaces               PUT /api/v1/assistant/conversations/{id}/categories
 -                    PUT /api/v1/assistant/conversations/{id}/model
 -                    PUT /api/v1/assistant/conversations/{id}/tags
+-                    PUT /api/v1/assistant/directions/{id}/auto-review-policy
 -                    PUT /api/v1/assistant/directions/{id}/name
 -                    PUT /api/v1/assistant/directions/{id}/notes
 dispatch.guard       PUT /api/v1/assistant/dispatch-guard
@@ -1192,6 +1209,7 @@ kb.write             PUT /api/v1/kb/{kind}/{id}
 -                    PUT /api/v1/model-profiles/{id}
 -                    PUT /api/v1/modules/personal-todos/items/{id}/restored
 -                    PUT /api/v1/modules/personal-todos/items/{id}/someday
+-                    PUT /api/v1/modules/second-opinion/policy
 -                    PUT /api/v1/modules/task-workspace/attention-prefs
 -                    PUT /api/v1/modules/task-workspace/directions/{id}/name
 -                    PUT /api/v1/modules/task-workspace/directions/{id}/notes
@@ -1233,6 +1251,7 @@ todos.write          PUT /api/v1/todos/{id}/repositories/{repo_id}/links
 -                    PUT /api/v1/todos/{id}/someday
 todos.write          PUT /api/v1/todos/{id}/spaces/{mid}/{space...}
 -                    PUT /api/v1/todos/{id}/thread
+-                    PUT /api/v1/todos/{id}/visual
 todos.write          PUT /api/v1/todos/{id}/workspace-rules
 -                    PUT /api/v1/weekly-review/settings
 -                    PUT /api/v1/workspace-board/settings

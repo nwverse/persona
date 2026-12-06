@@ -107,7 +107,7 @@ import{assistantSearchPaths}from"./compat.js";import{nativeMethodMissing,nativeP
 
 _childEnv(){const parent=this.launchCwd,env={...process.env};for(const k of this.unsetEnv)delete env[k];Object.assign(env,this.env,{PATH:launchPath(this.env.PATH??`${assistantSearchPaths(process.env.HOME||"/root").join(delimiter)}${delimiter}${process.env.PATH||""}`,parent)});env.ANTIGRAVITY_CLI_CONFIG_DIR&&!isAbsolute(env.ANTIGRAVITY_CLI_CONFIG_DIR)&&(env.ANTIGRAVITY_CLI_CONFIG_DIR=parent+sep+env.ANTIGRAVITY_CLI_CONFIG_DIR);return Object.assign(env,fileSignInEnv(env))}
 // `agy usage --json` with this worker's env and proxy, from a private dir; its process group dies with it.
-async usageCli({timeoutMs=15e3,signal}={}){this.proxy&&await this.proxy.check();const args=["usage","--json"],env=this._childEnv(),launch=this.proxy?this.proxy.command(this.bin,args,env):{bin:this.bin,args,env},dir=mkdtempSync(join(tmpdir(),"persona-usage-agy-")),group=process.platform!=="win32";try{return await new Promise((resolve,reject)=>{let child,reason,settled=!1;const out=[[],[]],size=[0,0],killGroup=()=>{try{group?process.kill(-child.pid,"SIGKILL"):child.kill("SIGKILL")}catch{}},stop=why=>{reason??=why,killGroup()},onAbort=()=>stop(abortError(signal)),settle=code=>{settled||(settled=!0,clearTimeout(timer),signal?.removeEventListener("abort",onAbort),reason?reject(reason):resolve({code,stdout:Buffer.concat(out[0]).toString("utf8"),stderr:Buffer.concat(out[1]).toString("utf8")}))},timer=setTimeout(()=>stop(new Error(`agy usage --json timed out after ${timeoutMs}ms`)),timeoutMs);try{child=spawn(launch.bin,launch.args,{cwd:dir,env:launch.env,stdio:["ignore","pipe","pipe"],detached:group})}catch(error){reason=error,settle(null);return}[child.stdout,child.stderr].forEach((stream,i)=>stream.on("data",chunk=>{size[i]<1<<20&&(out[i].push(chunk),size[i]+=chunk.length)})),child.once("exit",()=>{group&&child.pid&&killGroup()}),child.once("error",error=>{reason??=error,child.pid||settle(null)}),child.once("close",settle),signal?.aborted?onAbort():signal?.addEventListener("abort",onAbort,{once:!0})})}finally{rmSync(dir,{recursive:!0,force:!0})}}
+async usageCli({timeoutMs=15e3,signal}={}){this.proxy&&await this.proxy.check();const args=["usage","--json"],env=this._childEnv(),launch=this.proxy?this.proxy.command(this.bin,args,env):{bin:this.bin,args,env},dir=mkdtempSync(join(tmpdir(),"persona-usage-agy-")),group=process.platform!=="win32";try{return await new Promise((resolve,reject)=>{let child,reason,settled=!1;const out=[[],[]],size=[0,0],killGroup=()=>{try{group?process.kill(-child.pid,"SIGKILL"):child.kill("SIGKILL")}catch{}},stop=why=>{reason??=why,killGroup()},onAbort=()=>stop(abortError(signal)),settle=code=>{settled||(settled=!0,clearTimeout(timer),signal?.removeEventListener("abort",onAbort),reason?reject(reason):resolve({code,stdout:Buffer.concat(out[0]).toString("utf8"),stderr:Buffer.concat(out[1]).toString("utf8")}))},timer=setTimeout(()=>stop(new Error(`agy usage --json timed out after ${timeoutMs}ms`)),timeoutMs);try{child=spawn(launch.bin,launch.args,{cwd:dir,env:launch.env,stdio:["ignore","pipe","pipe"],detached:group,windowsHide:!0})}catch(error){reason=error,settle(null);return}[child.stdout,child.stderr].forEach((stream,i)=>stream.on("data",chunk=>{size[i]<1<<20&&(out[i].push(chunk),size[i]+=chunk.length)})),child.once("exit",()=>{group&&child.pid&&killGroup()}),child.once("error",error=>{reason??=error,child.pid||settle(null)}),child.once("close",settle),signal?.aborted?onAbort():signal?.addEventListener("abort",onAbort,{once:!0})})}finally{rmSync(dir,{recursive:!0,force:!0})}}
 async _start(startupSignal) {
   if (startupSignal?.aborted) throw abortError(startupSignal);
   // A failed or aborted start can clear this.proc before the old process exits.
@@ -131,7 +131,7 @@ async _start(startupSignal) {
     const launch = this.proxy ? this.proxy.command(this.bin, args, childEnv) : { bin: this.bin, args, env: childEnv };
     paths.workspace = reserveAssistantCwd(launchDirectory, this.assistantCwd);
     child = spawn(launch.bin, launch.args, {
-      cwd: paths.workspace?.path ?? launchDirectory, stdio: ["pipe", "pipe", "pipe"], env: launch.env,
+      cwd: paths.workspace?.path ?? launchDirectory, stdio: ["pipe", "pipe", "pipe"], env: launch.env, windowsHide: true,
     });
   } catch (error) {
     this._removeLaunchPaths(paths);
@@ -316,17 +316,18 @@ async _recoverMcpPreload({ sessionId, cwd, mcpServers, extraDirs, originMethod, 
 }
 async newSession({ cwd, mcpServers = [], additionalDirectories = [] }, { timeoutMs = 3e4, signal, onLateSession } = {}) {
   if (signal?.aborted) throw abortError(signal);
-  if ((this.inbox || this.guest) && Array.isArray(mcpServers) && mcpServers.length > 0) {
+  const servers = Array.isArray(mcpServers) ? mcpServers : [];
+  if ((this.inbox || this.guest) && servers.length > 0) {
     throw new RpcError(
       this.guest ? "Guest session/new cannot inject MCP servers before attestation" : "Inbox session/new cannot inject MCP servers before attestation",
       this.guest ? "guest_policy_error" : "inbox_policy_error",
     );
   }
-  const hasMcp = Array.isArray(mcpServers) && mcpServers.length > 0;
+  const hasMcp = servers.length > 0;
   const childBefore = hasMcp ? this.proc : null;
   const logOffset = hasMcp ? (childBefore ? this._nativeLogOffset(childBefore) : 0) : -1;
   const extraDirs = (Array.isArray(additionalDirectories) ? additionalDirectories.filter(Boolean) : []).map(dir => sessionPath(dir, this.launchCwd));
-  const params = { cwd: sessionPath(cwd, this.launchCwd), mcpServers, ...(extraDirs.length > 0 ? { additionalDirectories: extraDirs } : {}) };
+  const params = { cwd: sessionPath(cwd, this.launchCwd), mcpServers: servers, ...(extraDirs.length > 0 ? { additionalDirectories: extraDirs } : {}) };
   let aborted = false, rolledBack = false;
   const rollbackLate = id => {
     if (!rolledBack && id) {
@@ -335,7 +336,7 @@ async newSession({ cwd, mcpServers = [], additionalDirectories = [] }, { timeout
       onLateSession?.(id);
     }
   };
-  const mcpKey = JSON.stringify(mcpServers);
+  const mcpKey = JSON.stringify(servers);
   const extraDirsKey = JSON.stringify(extraDirs);
   const tracked = this.call("session/new", params, timeoutMs, { signal, keepPendingOnAbort: true, late: res => rollbackLate(res?.sessionId) }).then(res => {
     if (res?.sessionId) {
@@ -374,7 +375,7 @@ async newSession({ cwd, mcpServers = [], additionalDirectories = [] }, { timeout
         const recovery = await this._recoverMcpPreload({
           sessionId: res.sessionId,
           cwd,
-          mcpServers,
+          mcpServers: servers,
           extraDirs,
           originMethod: "session/new",
           initialRes: res,
@@ -422,14 +423,15 @@ async ensureSessionLoaded(sessionId, cwd, mcpServers = [], additionalDirectories
   await this.ensureStarted(0, opts);
   if (signal?.aborted) throw abortError(signal);
   (this.inbox || this.guest) && this._assertInboxAttested();
+  const servers = Array.isArray(mcpServers) ? mcpServers : [];
   const extraDirs = (Array.isArray(additionalDirectories) ? additionalDirectories.filter(Boolean) : []).map(dir => sessionPath(dir, this.launchCwd));
   const extraDirsKey = JSON.stringify(extraDirs);
-  const mcpKey = JSON.stringify(mcpServers);
+  const mcpKey = JSON.stringify(servers);
   const loaded = this.loadedSessions.get(sessionId);
-  if (loaded && (mcpServers.length > 0 || loaded.mcpKey) && (mcpServers.length === 0 || loaded.mcpKey === mcpKey) && loaded.extraDirsKey === extraDirsKey) return;
+  if (loaded && (servers.length > 0 || loaded.mcpKey) && (servers.length === 0 || loaded.mcpKey === mcpKey) && loaded.extraDirsKey === extraDirsKey) return;
   const sessionCwd = sessionPath(cwd, this.launchCwd);
-  const params = { sessionId, cwd: sessionCwd && existsSync(sessionCwd) ? sessionCwd : process.env.HOME || "/tmp", mcpServers, ...(extraDirs.length > 0 ? { additionalDirectories: extraDirs } : {}) };
-  const hasMcp = Array.isArray(mcpServers) && mcpServers.length > 0;
+  const params = { sessionId, cwd: sessionCwd && existsSync(sessionCwd) ? sessionCwd : process.env.HOME || "/tmp", mcpServers: servers, ...(extraDirs.length > 0 ? { additionalDirectories: extraDirs } : {}) };
+  const hasMcp = servers.length > 0;
   const childBefore = hasMcp ? this.proc : null;
   const logOffset = hasMcp ? this._nativeLogOffset(childBefore) : -1;
   let res = await this.call("session/resume", params, 3e4, opts);
@@ -442,7 +444,7 @@ async ensureSessionLoaded(sessionId, cwd, mcpServers = [], additionalDirectories
       const recovery = await this._recoverMcpPreload({
         sessionId,
         cwd,
-        mcpServers,
+        mcpServers: servers,
         extraDirs,
         originMethod: "session/resume",
         initialRes: res,

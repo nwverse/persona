@@ -9,8 +9,9 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/startfailure"
 	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/taskworkspace"
@@ -41,18 +42,6 @@ func (s *Service) autoRetryBackoff() []time.Duration {
 	return startAutoRetryBackoff
 }
 
-// transientStartWords are failures that read as passing: timeouts, dropped or refused connections, a busy node or
-// upstream, and upstream HTTP answers that mean "not now" (404 included: a gateway that has not picked up its route yet).
-var transientStartWords = lazyre.New(`(?i)deadline exceeded|timed? ?out|i/o timeout|connection (?:reset|refused|closed|aborted)|` +
-	`broken pipe|unexpected eof|\beof\b|temporar(?:y|ily) (?:unavailable|failure)|try again|\bbusy\b|overloaded|` +
-	`too many (?:requests|concurrent|starts|sessions)|concurrency limit|rate[- ]limit|no route to host|network is unreachable|` +
-	`bad gateway|service unavailable|gateway time-?out|\b(?:http|status|upstream|code)\W{0,3}(?:404|429|5\d\d)\b|\b(?:502|503|504)\b`)
-
-// permanentStartWords are failures that say something definite about the request: retrying them changes nothing.
-var permanentStartWords = lazyre.New(`(?i)does not exist|no such file|not a directory|permission denied|not permitted|` +
-	`\binvalid\b|unknown (?:launcher|permission|effort|agent)|unsupported|not installed|unauthori[sz]ed|forbidden|` +
-	`authenticat|api key|usage limit|quota`)
-
 // autoRetryableStart: err is a failed start the hub retries by itself (see above). The waits and gates a start can
 // stop on (blockers, admission, a busy workspace, a gateway's quota) are not failures and never come here retried.
 func autoRetryableStart(err error) bool {
@@ -79,7 +68,7 @@ func autoRetryableStart(err error) bool {
 			return false // bare operation_unknown or a node-stalled start cannot heal by blind auto-retry
 		}
 	}
-	if startRefused(err) || startStalled(err) || launcherSpecificFailure(err) {
+	if models.StartRefused(err) || models.StartStalled(err) || launcherSpecificFailure(err) {
 		return false
 	}
 	var re *rpc.Error
@@ -90,14 +79,10 @@ func autoRetryableStart(err error) bool {
 	if errors.As(err, &m) && !errors.Is(err, errMachineOffline) {
 		return false // the hub's own refusal, in words
 	}
-	if transientStartErr(err) || startWaitEnded(err) || errors.Is(err, errMachineOffline) || errors.Is(err, apierr.ErrOffline) {
+	if transientStartErr(err) || models.StartWaitEnded(err) || errors.Is(err, errMachineOffline) || errors.Is(err, apierr.ErrOffline) {
 		return true
 	}
-	text := err.Error()
-	if permanentStartWords.MatchString(text) {
-		return false
-	}
-	return transientStartWords.MatchString(text)
+	return startfailure.ReadsPassing(err.Error()) // words that read as passing, saying nothing definite
 }
 
 func workspaceProblemStalledReason(reason string) bool {
@@ -198,8 +183,8 @@ func (s *Service) findLateWorkspaceSessions(ctx context.Context, m Device, t Pla
 		return nil
 	}
 	dirKey := s.taskDirKey(ctx, m.ID)
-	launcher := s.startLauncher(ctx, t.Launcher)
-	wantAgent := s.launcherAgent(ctx, m.ID, launcher)
+	launcher := s.models().StartLauncher(ctx, t.Launcher)
+	wantAgent := s.models().LauncherAgent(ctx, m.ID, launcher)
 	dedicated := t.hasDedicatedTaskWorkspace()
 	var matches []proto.Session
 	for _, c := range list {

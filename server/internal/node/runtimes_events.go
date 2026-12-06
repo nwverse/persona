@@ -12,6 +12,7 @@ import (
 	"path"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -77,8 +78,27 @@ func (n *Node) runtimeEvent(h *runtimeConn, event string, params json.RawMessage
 		n.runtimeUsageWindows(h, params, time.Now())
 	case proto.EventModeSet:
 		var e proto.ModeSetEvent
-		if json.Unmarshal(params, &e) == nil && n.runtimes.owns(h, e.SessionID) && n.peer != nil {
-			_ = n.peer.Notify(proto.EventModeSet, params)
+		if json.Unmarshal(params, &e) == nil && n.runtimes.owns(h, e.SessionID) {
+			if pending, ok := h.takePendingPlanMode(e.SessionID); ok {
+				if !n.applyAgyPlanApprovedMode(h, e.SessionID, pending, e.To) {
+					return
+				}
+				if n.peer != nil && pending.actor != nil && e.From != e.To {
+					_ = n.peer.Notify(proto.EventModeSet, proto.ModeSetEvent{
+						SessionID: e.SessionID,
+						From:      e.From,
+						To:        e.To,
+						Actor:     pending.actor,
+					})
+				}
+				return
+			}
+			if h.agent() == agyAgent {
+				return
+			}
+			if n.peer != nil {
+				_ = n.peer.Notify(proto.EventModeSet, params)
+			}
 		}
 	case "session.items":
 		var p struct {
@@ -309,6 +329,9 @@ func normalizeRuntimeRows(h *runtimeConn, list []proto.Session, preview func(id,
 		default:
 			s.Status = proto.StatusUnknown
 		}
+		if s.Archived && s.Status == proto.StatusDone {
+			s.Status = proto.StatusIdle
+		}
 		if s.Title == "" && s.Cwd != "" {
 			s.Title = filepath.Base(s.Cwd)
 		}
@@ -326,6 +349,9 @@ func normalizeRuntimeRows(h *runtimeConn, list []proto.Session, preview func(id,
 		}
 		s.LastText = preview(s.SessionID, s.LastText)
 		runtimeLastText(&s)
+		if s.Archived {
+			s.Asks, s.AsksRead = "", true
+		}
 		s.Plan = runtimePlan(s.Plan)
 		runtimeWork(&s, agy, preview)
 		out = append(out, s)
@@ -390,8 +416,17 @@ func (n *Node) runtimeAsk(ctx context.Context, h *runtimeConn, params json.RawMe
 	default:
 		return nil, fmt.Errorf("unsupported interaction kind %q", ix.Kind)
 	}
+	// ST3b (#23568 §4.4): a runtime permission card for a folded meta-call
+	// (persona_tool_call / persona_call) must present the real inner tool and
+	// arguments. The card title/risk class and the AlwaysKeys computed below all
+	// read ix, so canonicalize once here; the shared pure mapping also backs the
+	// CC hook, tool-view correlation and Codex live-tool reader.
+	canonicalizeFoldInteraction(&ix)
 	if !n.runtimes.owns(h, ix.SessionID) {
 		return nil, fmt.Errorf("session %s is not listed by this runtime", ix.SessionID)
+	}
+	if err := n.awaitStateLoaded(ctx); err != nil {
+		return proto.Resolution{Dismiss: true}, nil
 	}
 	assistantSid := ix.SessionID
 	s, hasRow := h.row(ix.SessionID)
@@ -448,23 +483,39 @@ func (n *Node) runtimeAsk(ctx context.Context, h *runtimeConn, params json.RawMe
 			return proto.Resolution{Dismiss: true}, nil
 		}
 		if ix.Kind == proto.IxPermission {
-			inboxBaseCwd := execCwd
+			inboxRawCwd := ix.Cwd
+			var inboxBases []string
 			badRawCwd := false
-			if rawCwd != "" {
-				var resolvedCwds []string
-				resolvedCwds, badRawCwd = n.resolveInboxBaseDir(rawCwd, sessionCwd)
-				if !badRawCwd && len(resolvedCwds) > 0 {
-					inboxBaseCwd = resolvedCwds[0]
+			if inboxRawCwd != "" {
+				inboxBases, badRawCwd = n.resolveInboxBaseDir(inboxRawCwd, sessionCwd)
+			}
+			if len(inboxBases) == 0 && execCwd != "" {
+				inboxBases = []string{execCwd}
+			}
+			if len(inboxBases) == 0 {
+				inboxBases = []string{""}
+			}
+			if !badRawCwd {
+				for _, base := range inboxBases {
+					if n.inboxRuntimePermissionMemoryDenied(ix.ToolName, ix.ToolInput, base, sessionCwd) {
+						return proto.Resolution{
+							Allow:   proto.Bool(false),
+							Reason:  "inbox_memory_deny",
+							Message: inboxMemoryWriteRefusal,
+						}, nil
+					}
 				}
 			}
-			if !badRawCwd && n.inboxRuntimePermissionMemoryDenied(ix.ToolName, ix.ToolInput, inboxBaseCwd, sessionCwd) {
-				return proto.Resolution{
-					Allow:   proto.Bool(false),
-					Reason:  "inbox_memory_deny",
-					Message: inboxMemoryWriteRefusal,
-				}, nil
+			secretDenied := badRawCwd || (inboxRawCwd != "" && n.inboxSecretPathDeniedWithMode(inboxRawCwd, sessionCwd, false))
+			if !secretDenied {
+				for _, base := range inboxBases {
+					if n.inboxRuntimePermissionSecretDenied(ix.ToolName, ix.ToolInput, base) {
+						secretDenied = true
+						break
+					}
+				}
 			}
-			if badRawCwd || (rawCwd != "" && n.inboxSecretPathDeniedWithMode(rawCwd, sessionCwd, false)) || n.inboxRuntimePermissionSecretDenied(ix.ToolName, ix.ToolInput, inboxBaseCwd) {
+			if secretDenied {
 				return proto.Resolution{
 					Allow:   proto.Bool(false),
 					Reason:  "inbox_secret_deny",
@@ -560,6 +611,12 @@ func (n *Node) runtimeAsk(ctx context.Context, h *runtimeConn, params json.RawMe
 	if ix.ContinueApprovalID != "" {
 		return proto.Resolution{Dismiss: true}, nil
 	}
+	if ix.Kind == proto.IxPlan {
+		if planGuest, _, _, _, _ := n.guestSessionInfo(ix.SessionID, cmp.Or(sessionCwd, ix.Cwd)); planGuest {
+			h.clearPendingPlanMode(ix.SessionID)
+			return proto.Resolution{Dismiss: true}, nil
+		}
+	}
 	res, ok, err := n.ask(ctx, ix)
 	if errors.Is(err, errNodeGone) {
 		return nil, &rpc.Error{Message: "node going away", Code: "node_gone"}
@@ -568,9 +625,100 @@ func (n *Node) runtimeAsk(ctx context.Context, h *runtimeConn, params json.RawMe
 		return nil, err
 	}
 	if !ok {
+		if ix.Kind == proto.IxPlan {
+			h.clearPendingPlanMode(ix.SessionID)
+		}
 		return proto.Resolution{Dismiss: true}, nil
 	}
+	if ix.Kind == proto.IxPlan && h.agent() == agyAgent && !h.isDaemon() && !strings.Contains(ix.SessionID, subagentSep) {
+		if isGuest, _, _, _, _ := n.guestSessionInfo(ix.SessionID, cmp.Or(sessionCwd, ix.Cwd)); isGuest {
+			h.clearPendingPlanMode(ix.SessionID)
+			return proto.Resolution{Dismiss: true}, nil
+		}
+		approved := ctx.Err() == nil && !res.Dismiss && ((res.Approve != nil && *res.Approve) || (res.Allow != nil && *res.Allow))
+		if approved && n.agyPlanModeAllowed(ix.SessionID, res.Mode) {
+			h.notePendingPlanMode(ix.SessionID, res.Mode, res.ModeActor)
+		} else {
+			h.clearPendingPlanMode(ix.SessionID)
+			if res.Mode != "" && !n.agyPlanModeAllowed(ix.SessionID, res.Mode) {
+				res.Mode = ""
+			}
+		}
+	}
+	isGuestCard, _, _, _, _ := n.guestSessionInfo(ix.SessionID, cmp.Or(sessionCwd, ix.Cwd))
+	if !isGuestCard && assistantSid != "" && assistantSid != ix.SessionID {
+		isGuestCard, _, _, _, _ = n.guestSessionInfo(assistantSid, cmp.Or(sessionCwd, ix.Cwd))
+	}
+	if isGuestCard {
+		res.Always = false
+		res.Mode = ""
+	}
 	return res, nil
+}
+
+// agyPlanModeAllowed reports whether mode is a valid non-plan target mode for an Antigravity ExitPlanMode approval,
+// respecting Guest lock-down and Inbox mode restrictions (and nil-state lightweight nodes).
+func (n *Node) agyPlanModeAllowed(id, mode string) bool {
+	if id == "" || mode == "" || mode == proto.ModePlan || !slices.Contains(permissionModes, mode) {
+		return false
+	}
+	if isGuest, _, _, _, _ := n.guestSessionInfo(id, ""); isGuest {
+		return false
+	}
+	if n.state != nil {
+		if n.assistantOrigin(id) == originInbox && (mode == "auto" || mode == proto.ModePlan) {
+			return false
+		}
+	}
+	return true
+}
+
+// applyAgyPlanApprovedMode persists the settled permission mode reported by the Antigravity companion after
+// applySessionOptions succeeds on an approved ExitPlanMode card. Only the exact requested mode—or an auto->bypassPermissions
+// fallback for non-Inbox, non-Guest sessions—is accepted so a runtime cannot escalate beyond what the user approved.
+func (n *Node) applyAgyPlanApprovedMode(h *runtimeConn, id string, pending pendingPlanMode, applied string) bool {
+	if h == nil || h.agent() != agyAgent || h.isDaemon() || id == "" || strings.Contains(id, subagentSep) {
+		return false
+	}
+	if !n.agyPlanModeAllowed(id, applied) {
+		return false
+	}
+	degraded := false
+	switch {
+	case applied == pending.requested:
+	case pending.requested == "auto" && applied == proto.ModeBypass:
+		if isGuest, _, _, _, _ := n.guestSessionInfo(id, ""); isGuest {
+			return false
+		}
+		if n.state != nil && n.assistantOrigin(id) == originInbox {
+			return false
+		}
+		degraded = true
+	default:
+		return false
+	}
+	if n.state != nil && n.isAssistantSession(id) {
+		n.noteModes(id, applied, "")
+		n.persistModes(id, applied, "", true)
+		n.setAutoDegraded(id, degraded)
+		n.notifySessionsSoon()
+		return true
+	}
+	n.setAutoDegraded(id, degraded)
+	if n.state != nil {
+		n.state.update(id, func(st *sessionState) bool {
+			if st.AppMode == applied && st.AutoDegraded == degraded {
+				return false
+			}
+			st.AppMode = applied
+			st.AutoDegraded = degraded
+			return true
+		})
+	}
+	if n.state != nil {
+		n.publishSessionsSoon()
+	}
+	return true
 }
 
 var truncatedCommandNoteRe = lazyre.New(`\n…（已截断，共 [0-9]+ 字节）$`)
@@ -613,7 +761,8 @@ func (n *Node) runtimeAssistantCommandGate(ctx context.Context, ix proto.Interac
 	if err != nil {
 		return nil, true, err
 	}
-	nonGuest := n.guestOf(session) == nil
+	isGuest, _, _, _, _ := n.guestSessionInfo(session, sessionCwd)
+	nonGuest := !isGuest
 	switch out.decision {
 	case "allow":
 		if ix.ContinueApprovalID != "" && out.approvalID != string(ix.ContinueApprovalID) {
@@ -673,11 +822,24 @@ func (n *Node) runtimeAlwaysKeys(h *runtimeConn, rt string, ix *proto.Interactio
 	keepAlways := h.hello.Caps.KeepAlways
 	remoteCap := h.hello.Caps.RemoteAgent
 	h.mu.Unlock()
-	if !keepAlways || ix.Kind != proto.IxPermission {
+	if ix.Kind != proto.IxPermission {
 		return nil
 	}
-	// Remote-agent runtimes and sessions with latched RemoteAgent confirm-writes posture never get hub AlwaysKeys,
-	// even if caps.keep_always and always_label are present.
+	// Remote-agent runtimes, guest sessions, and sessions with latched RemoteAgent confirm-writes posture never get
+	// hub AlwaysKeys, even if caps.keep_always and always_label are present.
+	if isGuest, _, _, _, _ := n.guestSessionInfo(assistantSid, ix.Cwd); isGuest {
+		ix.AlwaysLabel = ""
+		return nil
+	}
+	if ix.SessionID != assistantSid {
+		if isGuest, _, _, _, _ := n.guestSessionInfo(ix.SessionID, ix.Cwd); isGuest {
+			ix.AlwaysLabel = ""
+			return nil
+		}
+	}
+	if !keepAlways {
+		return nil
+	}
 	if remoteCap || h.remoteAgent() || n.isRemoteSession(assistantSid) || (ix.SessionID != assistantSid && n.isRemoteSession(ix.SessionID)) {
 		if isAsstSession {
 			ix.AlwaysLabel = ""

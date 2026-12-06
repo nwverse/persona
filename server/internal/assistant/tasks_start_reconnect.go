@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -41,6 +42,14 @@ func (s *Service) supportsStartIdempotency(m Device) bool {
 		return d.NodeAnnounced(m.ID, nodeproto.StartIdempotency)
 	}
 	return m.StartIdempotency
+}
+
+func (s *Service) supportsTodoCreationID(m Device) bool {
+	physical := s.physicalDevices()
+	if d, ok := physical.(nodeAnnouncer); ok && physical.Has(m.ID) {
+		return d.NodeAnnounced(m.ID, nodeproto.TodoCreationID)
+	}
+	return m.TodoCreationID
 }
 
 func (t PlanTask) canWaitForReconnect() bool {
@@ -109,7 +118,7 @@ func (s *Service) reconnectStartError(ctx context.Context, t PlanTask, err error
 		}
 	}
 	return t.startAttempt != nil && (errors.Is(err, context.DeadlineExceeded) ||
-		refusedWith(err, devicewire.CodeDeadline) || startWaitEnded(err) && !errors.Is(err, context.Canceled)) &&
+		refusedWith(err, devicewire.CodeDeadline) || models.StartWaitEnded(err) && !errors.Is(err, context.Canceled)) &&
 		!s.machineUp(context.WithoutCancel(ctx), t.startAttempt.Machine)
 }
 

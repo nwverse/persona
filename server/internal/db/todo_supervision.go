@@ -181,6 +181,17 @@ func (d *DB) PutTodoSupervision(ctx context.Context, r TodoSupervisionRow) error
 				answer = edit.record.AskID // the supervisor's ledger can explicitly supersede the observed wait
 			}
 		}
+		if answer != "" && edit.record.AskID == "" {
+			live, checkErr := liveDecisionAsk(ctx, tx, d.settingsTable(), edit.row, edit.record.Lifecycle, answer, true)
+			if checkErr != nil {
+				return checkErr
+			}
+			if live {
+				// Execution moved on with a handoff while this owner decision stayed open. The ledger change below
+				// answers that exact decision; don't require the transient execution axis still to carry its ask.
+				answer = ""
+			}
+		}
 		if err := edit.write(ctx, tx, change, answer, TodoStateProjection{Todo: edit.row.Legacy, Supervision: &r}); err != nil {
 			return err
 		}
@@ -203,6 +214,15 @@ func (d *DB) CheckTodoAsk(ctx context.Context, id, ask string) error {
 		return err
 	}
 	_, err = edit.observed.Transition(TodoStateRecord{}, ask)
+	if errors.Is(err, ErrTodoStateConflict) && edit.record.AskID == "" {
+		live, checkErr := liveDecisionAsk(ctx, d.pool, d.settingsTable(), edit.row, edit.record.Lifecycle, ask, false)
+		if checkErr != nil {
+			return checkErr
+		}
+		if live {
+			return nil
+		}
+	}
 	return err
 }
 
@@ -351,6 +371,11 @@ func reviewDoneTodo(ctx context.Context, tx pgx.Tx, id, reason string, accepted 
 		return nil, false, err
 	}
 	if expected.OwnerPassAt != nil {
+		// Acceptance belongs to the round that asked for it. Closing and reopening
+		// starts another round even when the old ask remains in settings.
+		if cur.ReopenedAt != nil && cur.ReopenedAt.After(*expected.OwnerPassAt) {
+			return nil, false, ErrTodoStateConflict
+		}
 		var raw json.RawMessage
 		if err := tx.QueryRow(ctx, `SELECT value->$1::text FROM settings
 			WHERE key = 'assistant.acceptance' FOR UPDATE`, id).Scan(&raw); err != nil {

@@ -30,7 +30,7 @@ func (n *Node) rewindAssistant(ctx context.Context, id string, o rewindOpts) (ma
 	if n.state != nil {
 		st, _ = n.state.get(id)
 	}
-	if n.guestOf(id) != nil || st.Guest != nil || st.GuestKind != "" || n.roomState(st) {
+	if isGuest, _, _, _, _ := n.guestSessionInfo(id, ""); isGuest {
 		return nil, rewindError(rewindUnsupported, "Guest conversations cannot be rewound.")
 	}
 	if n.assistantOrigin(id) == originInbox || st.Origin == originInbox {
@@ -106,13 +106,17 @@ func (n *Node) rewindRuntimeAssistant(ctx context.Context, id string, o rewindOp
 	if env := n.assistantEnvForRuntime(h, cwd, id); env != nil {
 		params["env"] = env
 	}
-	if h.agent() == agyAgent {
-		if ch, err := n.agyChannelForRuntime(ctx, h, st.Launcher); err == nil && ch != nil {
+	cctx, cancel := context.WithTimeout(ctx, rewindTotalLimit)
+	defer cancel()
+	if h.agent() == agyAgent && st.Launcher != "" {
+		ch, err := n.agyChannelForRuntime(cctx, h, st.Launcher)
+		if err != nil {
+			return nil, err
+		}
+		if ch != nil {
 			params["channel"] = ch
 		}
 	}
-	cctx, cancel := context.WithTimeout(ctx, rewindTotalLimit)
-	defer cancel()
 	var res map[string]any
 	finishAgy := n.runtimes.agyWorkBegin(h, "session.rewind", id)
 	err := h.peer.Call(cctx, "session.rewind", params, &res)
@@ -364,7 +368,7 @@ func (n *Node) applyPersistedRewind(id string, f *transcript.File) {
 // claudeAssistantRewindSupported reports whether a Claude assistant session row can advertise capabilities.rewind=true.
 // Non-blocking: uses live process version, cached claudeV, or cached quickMeta version (never shells out during listing).
 func (n *Node) claudeAssistantRewindSupported(id string, st sessionState, pass *codexListPass) bool {
-	if n.guestOf(id) != nil || st.Guest != nil || st.GuestKind != "" || n.roomState(st) || st.SegmentRetired {
+	if isGuest, _, _, _, _ := n.guestSessionInfoFast(id, st.Cwd); isGuest || st.Guest != nil || st.GuestKind != "" || n.roomState(st) || st.SegmentRetired {
 		return false
 	}
 	version := ""

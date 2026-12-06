@@ -108,12 +108,13 @@ type Hub struct {
 	// (outbox_relay.go).
 	handedOver seenItems
 
-	mutesMu   sync.Mutex
-	mutesSend sync.Mutex // one send of the mutes to the managers at a time (fleet_link.go)
-	mutes     *Pins      // muted spaces / agents (no pushes); loaded from settings on first use
-	pinsMu    sync.Mutex
-	pinsSend  sync.Mutex // one send of the pins to the managers at a time (fleet_link.go)
-	pins      *Pins      // pinned spaces / agents; loaded from settings on first use
+	mutesMu     sync.Mutex
+	mutesSend   sync.Mutex // one send of the mutes to the managers at a time (fleet_link.go)
+	mutes       *Pins      // muted spaces / agents (no pushes); loaded from settings on first use
+	pinsMu      sync.Mutex
+	pinsSend    sync.Mutex // one send of the pins to the managers at a time (fleet_link.go)
+	pins        *Pins      // pinned spaces / agents; loaded from settings on first use
+	deletedSend sync.Mutex // one send of the hub's deleted-session notes to the managers at a time (fleet_link.go)
 
 	todoOwnersMu sync.RWMutex
 	todoOwners   map[string]string // todo id -> manager id
@@ -197,14 +198,15 @@ type Hub struct {
 
 	deletedConversationContent map[[2]string]bool // Manager/conversation transport tombstones; guarded by mu.
 
-	secret       secretState   // secretkey.go
-	devtok       devTokens     // device token lookups (devicetokens.go)
-	readonlyMu   sync.Mutex    // serializes active-cap checks on read-only session issuance (readonly_sessions.go)
-	viewLinks    viewLinkStore // short-lived read-only view link tokens (view_links.go)
-	shareIngress shareIngress  // anonymous admission limits; no sharing business state
-	public       publicState   // TLS identity, listener and advertised addresses (public.go)
-	sends        sendLog       // messages being / just sent, by client_msg_id (send.go)
-	fresh        freshStarts   // agents started for a todo without a prompt, until their first message (assistant_todos.go)
+	secret          secretState        // secretkey.go
+	devtok          devTokens          // device token lookups (devicetokens.go)
+	readonlyMu      sync.Mutex         // serializes active-cap checks on read-only session issuance (readonly_sessions.go)
+	viewLinks       viewLinkStore      // short-lived read-only view link tokens (view_links.go)
+	shareIngress    shareIngress       // anonymous admission limits; no sharing business state
+	shareTurnProofs turnStartProofBook // short-lived one-time start proofs for delegated sharing claims
+	public          publicState        // TLS identity, listener and advertised addresses (public.go)
+	sends           sendLog            // messages being / just sent, by client_msg_id (send.go)
+	fresh           freshStarts        // agents started for a todo without a prompt, until their first message (assistant_todos.go)
 	// ext is what the hub keeps of the extensions, connectors and bots, the manager's (extensions_link.go).
 	ext   extLink
 	admin adminState // the admin UI (admin.go, docs/operations/admin.md)

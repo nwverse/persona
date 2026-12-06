@@ -13,7 +13,9 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/cardburst"
 	"github.com/nwverse/persona/server/internal/assistant/fleetcount/fleetcountadapt"
 	"github.com/nwverse/persona/server/internal/assistant/mcpdedup"
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/spaceorder/spaceorderadapt"
+	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/lazyre"
@@ -162,6 +164,10 @@ type fleetBook struct {
 	pins   *assistantwire.Pins
 	// pins are the hub's, as fleet.pins handed them over last (nil: not yet).
 
+	deletedMu  sync.RWMutex
+	hubDeleted map[string]map[string]time.Time
+	// hubDeleted are the hub's sessions.deleted notes by machine → conversation id → deleted_at (#21216).
+
 	askMu sync.Mutex
 	asked map[string]*askedOne // the assistant's own questions and cards on the phone (by interaction id)
 	// preparedEnded: when each prepared approval's card last left the pending map (under mu). A snapshot taken before
@@ -169,8 +175,8 @@ type fleetBook struct {
 	// (reconcilePhoneAsks, #21671).
 	preparedEnded map[string]time.Time
 
-	// reanswered: the "Change answer" messages sent to agents, by interaction and answers (fleet_delegate.go): each goes once.
-	reanswered map[string]bool
+	// reanswered: "Change answer" deliveries reserved or sent, by interaction and answers (fleet_delegate.go): each goes once.
+	reanswered reanswerReservations
 
 	undelivered heldActs // answers the manager's own Action did not take yet
 
@@ -434,8 +440,9 @@ func agentState(sess proto.Session, seenAt time.Time) string {
 	case proto.StatusWorking:
 		return proto.StateWorking
 	case proto.StatusDone:
+		// Archived sessions are at least read: never surface an archived turn as unread.
 		// The transcript stops changing when the turn ends, so updated_at is when it finished.
-		if seenFinishedTurn(sess.UpdatedAt, seenAt) {
+		if sess.Archived || seenFinishedTurn(sess.UpdatedAt, seenAt) {
 			return proto.StateIdle
 		}
 		return proto.StateUnread
@@ -454,7 +461,7 @@ func seenFinishedTurn(updated, seen time.Time) bool {
 // A pending card can outlive its turn. Inspect the node's reply before the primary
 // needs-you state masks its turn error. A blocked tool may still carry earlier text.
 func (s *Service) pendingUnseenResult(sess *proto.Session, quiet map[string]quietMark) bool {
-	if sess.PendingInteractions == 0 || sess.Status != proto.StatusDone || sess.UpdatedAt.IsZero() ||
+	if sess.Archived || sess.PendingInteractions == 0 || sess.Status != proto.StatusDone || sess.UpdatedAt.IsZero() ||
 		seenFinishedTurn(sess.UpdatedAt, sess.SeenAt) || sess.Starting || sess.StartError != "" ||
 		sess.StartErrorCode != "" || sess.TurnErrorCode != "" || strings.TrimSpace(assistantwire.FinishedText(*sess)) == "" {
 		return false
@@ -463,7 +470,7 @@ func (s *Service) pendingUnseenResult(sess *proto.Session, quiet map[string]quie
 		return false
 	}
 	return assistantwire.NormalFinish(*sess) && backgroundState(proto.StateUnread, *sess) == proto.StateUnread &&
-		!(sess.Assistant && s.quietRuns.holds(*sess))
+		!(sess.Assistant && s.schedule().QuietRunHolds(*sess))
 }
 
 // backgroundState is an agent's state once its background work counts (#2228): a Claude whose turn ended while its
@@ -567,14 +574,14 @@ func turnErrorCode(text string) string {
 		// Explicit upstream account-pool exhaustion (#13372): ahead of model_route in case the message also names the model.
 		return proto.TurnErrorUpstreamUnavailable
 	}
-	switch classifyLauncherError(t) { // the launcher health checks' classes (launcher_health.go)
-	case errKindUsageLimit:
+	switch models.ClassifyLauncherError(t) { // the launcher health checks' classes (launcher_health.go)
+	case models.ErrKindUsageLimit:
 		return proto.TurnErrorRateLimited
-	case errKindUpstream:
+	case models.ErrKindUpstream:
 		return proto.TurnErrorUpstreamUnavailable
-	case errKindAuth:
+	case models.ErrKindAuth:
 		return proto.TurnErrorAuthFailed
-	case errKindModelRoute:
+	case models.ErrKindModelRoute:
 		return proto.TurnErrorModelRoute
 	}
 	if rateLimited.MatchString(t) {
@@ -707,19 +714,4 @@ func backgroundIsWork(sess proto.Session) bool {
 	})
 }
 
-func backgroundRunning(sess proto.Session) bool {
-	if len(sess.Background) > 0 {
-		return true
-	}
-	for _, a := range sess.Subagents {
-		if a.Running {
-			return true
-		}
-	}
-	for _, w := range sess.Workflows { // a running one is in Background too; not from every source
-		if w.Running {
-			return true
-		}
-	}
-	return false
-}
+func backgroundRunning(sess proto.Session) bool { return todoruntime.BackgroundRunning(sess) }

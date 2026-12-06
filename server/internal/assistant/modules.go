@@ -23,6 +23,7 @@ import (
 	"github.com/nwverse/persona/server/internal/moduleswitch"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/toolfold"
 	"github.com/nwverse/persona/server/internal/update"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
@@ -332,7 +333,7 @@ func (s *Service) loadModules(mods []modapi.Module, off []string) {
 // reservedCoreToolNames are names a module may not take, whether a conditional core tool is enabled now or later.
 func reservedCoreToolNames() map[string]bool {
 	out := map[string]bool{}
-	for _, name := range slices.Concat(agentKnowledgeToolNames, taskKernelToolNames) {
+	for _, name := range slices.Concat(agentKnowledgeToolNames, toolfold.TaskKernelToolNames) {
 		out[name] = true
 	}
 	for _, name := range append(slices.Clone(toolNames), ownerActionPrepareTool, "todo_split", "todo_merge", "todo_external_run", "health_intake", "health_strength", "urgent_call", knowledgeSearchTool, knowledgeReadTool, spaceStateTool, externalSourcesReadTool, externalSourcesWriteTool,
@@ -435,21 +436,32 @@ func (s *Service) moduleFeatures() []string {
 	return out
 }
 
-// moduleTools are the loaded modules' MCP definitions. Off modules contribute none.
-func (s *Service) moduleTools() []proto.Tool {
+// moduleTools are the loaded modules' MCP definitions. Off modules and unavailable tools contribute none.
+func (s *Service) moduleTools(ctx context.Context) []proto.Tool {
 	var out []proto.Tool
 	for _, tool := range s.modules.MCPTools() {
+		if tool.Available != nil && !tool.Available(ctx) {
+			continue
+		}
 		out = append(out, proto.Tool{Name: tool.Name, Description: tool.Description, InputSchema: json.RawMessage(tool.InputSchema)})
 	}
 	return out
 }
 
-// runModuleTool dispatches a loaded module's tool; ok is false for an off or unknown tool. The caller's bare machine
+func (s *Service) moduleToolIfAvailable(ctx context.Context, name string) (proto.Tool, bool) {
+	tool, ok := s.modules.MCPTool(name)
+	if !ok || (tool.Available != nil && !tool.Available(ctx)) {
+		return proto.Tool{}, false
+	}
+	return proto.Tool{Name: tool.Name, Description: tool.Description, InputSchema: json.RawMessage(tool.InputSchema)}, true
+}
+
+// runModuleTool dispatches a loaded module's tool; ok is false for an off, unavailable, or unknown tool. The caller's bare machine
 // and session strings become the contract's ID types here, once, and the module's result becomes the text every
 // tool returns.
 func (s *Service) runModuleTool(ctx context.Context, machine, self, name string, args json.RawMessage) (out string, err error, ok bool) {
 	tool, ok := s.modules.MCPTool(name)
-	if !ok {
+	if !ok || (tool.Available != nil && !tool.Available(ctx)) {
 		return "", nil, false
 	}
 	res, err := tool.Run(ctx, modapi.ToolCall{Machine: wireids.MachineID(machine), Session: wireids.SessionID(self), Args: modapi.ToolArgs(args)})
@@ -556,7 +568,7 @@ func (s *Service) moduleSettingSet(key, cardKey, applied string) func(ctx contex
 			},
 			proposalDigest: settingProposalDigest(key, "set", string(beforeRaw), string(afterRaw)),
 			cardText: func(l i18n.Lang) string {
-				return i18n.T(l, "assistant-settings_tool."+cardKey, i18n.Args{"before": m.Describe(before), "after": m.Describe(after)})
+				return settings.ModuleChangeText(l, cardKey, m, before, after)
 			}, apply: func(ctx context.Context) (string, error) {
 				if _, err := s.updateSettings(ctx, func(v *Settings) error { return moduleStore(v, key, next) }); err != nil {
 					return "", err
