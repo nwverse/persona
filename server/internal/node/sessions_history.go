@@ -80,7 +80,7 @@ func (n *Node) sessionsHistory(ctx context.Context, raw json.RawMessage) (sessio
 		return (ownedOnly && !n.startedByPersona(s)) || n.listBlocked(s.SessionID, s.Cwd)
 	}
 	if p.Assistant {
-		return n.assistantSessionsHistory(ctx, q, after, ownedOnly, exclude)
+		return n.assistantSessionsHistory(ctx, q, after, ownedOnly, exclude), nil
 	}
 	ans := sessionhistory.Answer{Rows: []sessionhistory.Row{}, Complete: true}
 	var parts []sessionhistory.Part[sessionhistory.Row]

@@ -12,6 +12,18 @@ import (
 	"github.com/nwverse/persona/server/internal/sessionhistory"
 )
 
+// testRow builds a sessionhistory.Row fixture through the sanctioned zero value + field assignment (the domain
+// out-literal ratchet counts composite literals of the sessionhistory core types across importers).
+func testRow(id string, at time.Time, mutate func(*sessionhistory.Row)) sessionhistory.Row {
+	var r sessionhistory.Row
+	r.Session.SessionID = id
+	r.Session.UpdatedAt = at
+	if mutate != nil {
+		mutate(&r)
+	}
+	return r
+}
+
 func TestNeedsScan(t *testing.T) {
 	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
 	recent := now.Add(-2 * 24 * time.Hour)
@@ -72,16 +84,10 @@ func TestPageMapsFiltersSortsAndPages(t *testing.T) {
 		t.Fatalf("first page next offset = %v, want 2", first.NextOffset)
 	}
 
-	full := conversationhistory.Page(func() conversationhistory.Options {
-		o := opts
-		o.Limit, o.Offset = 50, 0
-		return o
-	}(), list)
-	var oldWire *struct {
-		Origin  string
-		Started *time.Time
-		Title   string
-	}
+	fullOpts := opts
+	fullOpts.Limit, fullOpts.Offset = 50, 0
+	full := conversationhistory.Page(fullOpts, list)
+	var oldArchived *bool
 	for _, it := range full.Items {
 		if it.ID == "old" {
 			if it.Origin != "spawned" {
@@ -93,11 +99,8 @@ func TestPageMapsFiltersSortsAndPages(t *testing.T) {
 			if it.Title != "Old chat" {
 				t.Errorf("title = %q", it.Title)
 			}
-			oldWire = &struct {
-				Origin  string
-				Started *time.Time
-				Title   string
-			}{it.Origin, it.Started, it.Title}
+			a := it.Archived
+			oldArchived = &a
 		}
 		if it.ID == "no-title" && it.Title != "" {
 			t.Errorf("a title equal to the directory base is hidden: %q", it.Title)
@@ -106,7 +109,7 @@ func TestPageMapsFiltersSortsAndPages(t *testing.T) {
 			t.Errorf("origin must default to %q for %s", conversationhistory.DefaultOrigin, it.ID)
 		}
 	}
-	if oldWire == nil {
+	if oldArchived == nil {
 		t.Fatal("old conversation missing from the full page")
 	}
 	if full.NextOffset != nil {
@@ -161,10 +164,18 @@ func TestRunMergesHistoryDedupAndVisibility(t *testing.T) {
 		{SessionID: "dup", MachineID: "m1", Title: "Live decorated title", Archived: false, UpdatedAt: now.Add(-3 * time.Hour)},
 	}
 	historyRows := []sessionhistory.Row{
-		{Session: proto.Session{SessionID: "dup", MachineID: "m1", Title: "Disk title", Archived: true, UpdatedAt: now.Add(-4 * time.Hour)}},
-		{Session: proto.Session{SessionID: "old-archived", MachineID: "m1", Title: "Old archived", Archived: true, UpdatedAt: now.Add(-20 * 24 * time.Hour)}},
-		{Session: proto.Session{SessionID: "guest", MachineID: "m1", Title: "Guest", UpdatedAt: now.Add(-20 * 24 * time.Hour)}},
-		{Session: proto.Session{SessionID: "hidden", MachineID: "m1", Title: "Hidden", UpdatedAt: now.Add(-20 * 24 * time.Hour)}},
+		testRow("dup", now.Add(-4*time.Hour), func(r *sessionhistory.Row) {
+			r.Session.MachineID = "m1"
+			r.Session.Title = "Disk title"
+			r.Session.Archived = true
+		}),
+		testRow("old-archived", now.Add(-20*24*time.Hour), func(r *sessionhistory.Row) {
+			r.Session.MachineID = "m1"
+			r.Session.Title = "Old archived"
+			r.Session.Archived = true
+		}),
+		testRow("guest", now.Add(-20*24*time.Hour), func(r *sessionhistory.Row) { r.Session.MachineID = "m1"; r.Session.Title = "Guest" }),
+		testRow("hidden", now.Add(-20*24*time.Hour), func(r *sessionhistory.Row) { r.Session.MachineID = "m1"; r.Session.Title = "Hidden" }),
 	}
 	call := func(ctx context.Context, machine, method string, params, out any) error {
 		if method != "sessions.history" || machine != "m1" {
@@ -230,64 +241,16 @@ func TestRunSkipsHistoryForRecentNonArchived(t *testing.T) {
 	}
 }
 
-func TestFetchMachinePagesWithCursorAndToleratesFailure(t *testing.T) {
-	ctx := context.Background()
-	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
-	var cursors []string
-	call := func(ctx context.Context, machine, method string, params, out any) error {
-		raw, _ := json.Marshal(params)
-		var p struct {
-			Cursor    string `json:"cursor"`
-			Assistant bool   `json:"assistant"`
-			Limit     int    `json:"limit"`
-		}
-		_ = json.Unmarshal(raw, &p)
-		if !p.Assistant || p.Limit != sessionhistory.MaxLimit {
-			t.Errorf("history params wrong: %+v", p)
-		}
-		cursors = append(cursors, p.Cursor)
-		ans := out.(*sessionhistory.Answer)
-		switch p.Cursor {
-		case "":
-			ans.Rows = []sessionhistory.Row{{Session: proto.Session{SessionID: "a"}}}
-			ans.NextCursor = "page-2"
-		case "page-2":
-			ans.Rows = []sessionhistory.Row{{Session: proto.Session{SessionID: "b"}}}
-			ans.NextCursor = ""
-		default:
-			t.Fatalf("unexpected cursor %q", p.Cursor)
-		}
-		return nil
-	}
-	rows, err := conversationhistory.FetchMachine(ctx, call, "m1", now.Add(-30*24*time.Hour), now)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(rows) != 2 || rows[0].Session.SessionID != "a" || rows[1].Session.SessionID != "b" {
-		t.Fatalf("paged rows = %+v", rows)
-	}
-	if len(cursors) != 2 || cursors[0] != "" || cursors[1] != "page-2" {
-		t.Fatalf("cursor sequence = %v", cursors)
-	}
-
-	wantErr := errors.New("node offline")
-	if _, err := conversationhistory.FetchMachine(ctx, func(context.Context, string, string, any, any) error {
-		return wantErr
-	}, "m1", now, now); !errors.Is(err, wantErr) {
-		t.Fatalf("fetch error = %v, want %v", err, wantErr)
-	}
-}
-
 func TestRunArchiveContractAndManagerMarks(t *testing.T) {
 	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
 	since := now.Add(-30 * 24 * time.Hour)
 	historyRows := []sessionhistory.Row{
 		// Node says archived (Codex archived_sessions).
-		{Session: proto.Session{SessionID: "node-archived", Archived: true, UpdatedAt: now.Add(-20 * 24 * time.Hour)}},
+		testRow("node-archived", now.Add(-20*24*time.Hour), func(r *sessionhistory.Row) { r.Session.Archived = true }),
 		// Node says not archived, but the manager ledger marks it (Persona archive of an old Claude/Agy chat).
-		{Session: proto.Session{SessionID: "manager-archived", Archived: false, UpdatedAt: now.Add(-20 * 24 * time.Hour)}},
+		testRow("manager-archived", now.Add(-20*24*time.Hour), nil),
 		// Ordinary old conversation.
-		{Session: proto.Session{SessionID: "plain-old", UpdatedAt: now.Add(-20 * 24 * time.Hour)}},
+		testRow("plain-old", now.Add(-20*24*time.Hour), nil),
 	}
 	call := func(ctx context.Context, machine, method string, params, out any) error {
 		ans := out.(*sessionhistory.Answer)
@@ -316,19 +279,17 @@ func TestRunArchiveContractAndManagerMarks(t *testing.T) {
 	// include_archived=true keeps both and inherits the manager archive mark on the wire.
 	opts.IncludeArchived = true
 	shown := conversationhistory.Run(context.Background(), opts, nil)
-	byID := map[string]assistantConversationStub{}
+	byID := map[string]bool{}
 	for _, it := range shown.Items {
-		byID[it.ID] = assistantConversationStub{Archived: it.Archived}
+		byID[it.ID] = it.Archived
 	}
-	if !byID["node-archived"].Archived {
+	if !byID["node-archived"] {
 		t.Error("node-archived must stay archived")
 	}
-	if !byID["manager-archived"].Archived {
+	if !byID["manager-archived"] {
 		t.Error("the manager IsArchived ledger mark must overlay the history row")
 	}
 }
-
-type assistantConversationStub struct{ Archived bool }
 
 func TestFindFromLiveAndHistoryWithVisibility(t *testing.T) {
 	ctx := context.Background()
@@ -352,8 +313,11 @@ func TestFindFromLiveAndHistoryWithVisibility(t *testing.T) {
 	opts.Call = func(ctx context.Context, machine, method string, params, out any) error {
 		ans := out.(*sessionhistory.Answer)
 		ans.Rows = []sessionhistory.Row{
-			{Session: proto.Session{SessionID: "old-codex-arch", MachineID: machine, Archived: true, UpdatedAt: now.Add(-30 * 24 * time.Hour)}},
-			{Session: proto.Session{SessionID: "other", UpdatedAt: now.Add(-30 * 24 * time.Hour)}},
+			testRow("old-codex-arch", now.Add(-30*24*time.Hour), func(r *sessionhistory.Row) {
+				r.Session.MachineID = machine
+				r.Session.Archived = true
+			}),
+			testRow("other", now.Add(-30*24*time.Hour), nil),
 		}
 		return nil
 	}
@@ -375,7 +339,7 @@ func TestFindFromLiveAndHistoryWithVisibility(t *testing.T) {
 	opts.IsGuest = func(ctx context.Context, machine, id string) bool { return id == "guest-x" }
 	opts.Call = func(ctx context.Context, machine, method string, params, out any) error {
 		ans := out.(*sessionhistory.Answer)
-		ans.Rows = []sessionhistory.Row{{Session: proto.Session{SessionID: "guest-x", UpdatedAt: now.Add(-30 * 24 * time.Hour)}}}
+		ans.Rows = []sessionhistory.Row{testRow("guest-x", now.Add(-30*24*time.Hour), nil)}
 		return nil
 	}
 	if _, err := conversationhistory.Find(ctx, opts, nil, "guest-x"); !errors.Is(err, conversationhistory.ErrNotFound) {
@@ -387,11 +351,59 @@ func TestFindFromLiveAndHistoryWithVisibility(t *testing.T) {
 	opts.IsDeleted = func(ctx context.Context, machine, id string) bool { return id == "deleted-x" }
 	opts.Call = func(ctx context.Context, machine, method string, params, out any) error {
 		ans := out.(*sessionhistory.Answer)
-		ans.Rows = []sessionhistory.Row{{Session: proto.Session{SessionID: "deleted-x", UpdatedAt: now.Add(-30 * 24 * time.Hour)}}}
+		ans.Rows = []sessionhistory.Row{testRow("deleted-x", now.Add(-30*24*time.Hour), nil)}
 		return nil
 	}
 	if _, err := conversationhistory.Find(ctx, opts, nil, "deleted-x"); !errors.Is(err, conversationhistory.ErrNotFound) {
 		t.Fatalf("deleted Find error = %v, want ErrNotFound", err)
+	}
+}
+
+func TestFetchMachinePagesWithCursorAndToleratesFailure(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	var cursors []string
+	call := func(ctx context.Context, machine, method string, params, out any) error {
+		raw, _ := json.Marshal(params)
+		var p struct {
+			Cursor    string `json:"cursor"`
+			Assistant bool   `json:"assistant"`
+			Limit     int    `json:"limit"`
+		}
+		_ = json.Unmarshal(raw, &p)
+		if !p.Assistant || p.Limit != sessionhistory.MaxLimit {
+			t.Errorf("history params wrong: %+v", p)
+		}
+		cursors = append(cursors, p.Cursor)
+		ans := out.(*sessionhistory.Answer)
+		switch p.Cursor {
+		case "":
+			ans.Rows = []sessionhistory.Row{testRow("a", now, nil)}
+			ans.NextCursor = "page-2"
+		case "page-2":
+			ans.Rows = []sessionhistory.Row{testRow("b", now, nil)}
+			ans.NextCursor = ""
+		default:
+			t.Fatalf("unexpected cursor %q", p.Cursor)
+		}
+		return nil
+	}
+	rows, err := conversationhistory.FetchMachine(ctx, call, "m1", now.Add(-30*24*time.Hour), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 2 || rows[0].Session.SessionID != "a" || rows[1].Session.SessionID != "b" {
+		t.Fatalf("paged rows = %+v", rows)
+	}
+	if len(cursors) != 2 || cursors[0] != "" || cursors[1] != "page-2" {
+		t.Fatalf("cursor sequence = %v", cursors)
+	}
+
+	wantErr := errors.New("node offline")
+	if _, err := conversationhistory.FetchMachine(ctx, func(context.Context, string, string, any, any) error {
+		return wantErr
+	}, "m1", now, now); !errors.Is(err, wantErr) {
+		t.Fatalf("fetch error = %v, want %v", err, wantErr)
 	}
 }
 

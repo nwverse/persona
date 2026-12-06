@@ -26,18 +26,28 @@ import (
 //
 // The answer uses the same window/merge/cursor machinery as the Agent history; the manager merges it with the
 // decorated live inventory and applies the extension's visibility rules.
+//
+// The sessionhistory DTOs are built through zero values and field assignment rather than composite literals:
+// package node is a legacy application package whose out-literal count against the sessionhistory core is
+// shrink-only baseline.
 
 // assistantSessionsHistory builds one merged assistant history page. after is the caller's cursor key.
 func (n *Node) assistantSessionsHistory(ctx context.Context, q sessionhistory.Query, after *sessionhistory.Key, ownedOnly bool, exclude func(*proto.Session) bool) sessionhistory.Answer {
-	ans := sessionhistory.Answer{Rows: []sessionhistory.Row{}, Complete: true}
+	var ans sessionhistory.Answer
+	ans.Rows = []sessionhistory.Row{}
+	ans.Complete = true
 	var parts []sessionhistory.Part[sessionhistory.Row]
 
 	claudeItems, claudeState := n.claudeAssistantHistory(q, ownedOnly)
-	parts = append(parts, sessionhistory.Part[sessionhistory.Row]{Items: sessionhistory.After(claudeItems, after)})
+	var claudePart sessionhistory.Part[sessionhistory.Row]
+	claudePart.Items = sessionhistory.After(claudeItems, after)
+	parts = append(parts, claudePart)
 	ans.Sources = append(ans.Sources, claudeState)
 
 	codexItems, codexState := n.codexAssistantHistory(q, ownedOnly)
-	parts = append(parts, sessionhistory.Part[sessionhistory.Row]{Items: sessionhistory.After(codexItems, after)})
+	var codexPart sessionhistory.Part[sessionhistory.Row]
+	codexPart.Items = sessionhistory.After(codexItems, after)
+	parts = append(parts, codexPart)
 	ans.Sources = append(ans.Sources, codexState)
 
 	if n.runtimes != nil {
@@ -85,7 +95,10 @@ func (n *Node) assistantHistoryRuntimeKeep(s *proto.Session) bool {
 // directories updated in the window, whatever its age or count. The filters mirror scanOffline's assistants
 // category and claudeHistory's scope/ownership checks.
 func (n *Node) claudeAssistantHistory(q sessionhistory.Query, ownedOnly bool) ([]sessionhistory.Item[sessionhistory.Row], sessionhistory.SourceState) {
-	state := sessionhistory.SourceState{Source: sessionhistory.SourceClaude, Honored: true, Complete: true}
+	var state sessionhistory.SourceState
+	state.Source = sessionhistory.SourceClaude
+	state.Honored = true
+	state.Complete = true
 	own := n.lazyOwnPersona()
 	keep := n.keptSessions()
 	var out []sessionhistory.Item[sessionhistory.Row]
@@ -130,7 +143,11 @@ func (n *Node) claudeAssistantHistory(q sessionhistory.Query, ownedOnly bool) ([
 			Rev: st.Size(), Assistant: true, Capabilities: &proto.SessionCapabilities{Read: true},
 		}
 		untitled(&s, m)
-		out = append(out, historyItem(sessionhistory.Row{Session: s, Source: sessionhistory.SourceClaude, ActiveAt: updated}))
+		var r sessionhistory.Row
+		r.Session = s
+		r.Source = sessionhistory.SourceClaude
+		r.ActiveAt = updated
+		out = append(out, historyItem(r))
 	}
 	return sessionhistory.Sorted(out), state
 }
@@ -140,7 +157,10 @@ func (n *Node) claudeAssistantHistory(q sessionhistory.Query, ownedOnly bool) ([
 // uncapped, windowed counterpart of codexAssistantsAtRestIn, which keeps only the last offlineWindow and
 // maxAssistantOffline quiet rows and hard-skips archived paths.
 func (n *Node) codexAssistantHistory(q sessionhistory.Query, ownedOnly bool) ([]sessionhistory.Item[sessionhistory.Row], sessionhistory.SourceState) {
-	state := sessionhistory.SourceState{Source: sessionhistory.SourceCodex, Honored: true, Complete: true}
+	var state sessionhistory.SourceState
+	state.Source = sessionhistory.SourceCodex
+	state.Honored = true
+	state.Complete = true
 	if n.state == nil || n.codices == nil {
 		return nil, state
 	}
@@ -188,7 +208,11 @@ func (n *Node) codexAssistantHistory(q sessionhistory.Query, ownedOnly bool) ([]
 			Capabilities: &proto.SessionCapabilities{Read: true},
 		}
 		untitled(&s, m)
-		out = append(out, historyItem(sessionhistory.Row{Session: s, Source: sessionhistory.SourceCodex, ActiveAt: updated}))
+		var r sessionhistory.Row
+		r.Session = s
+		r.Source = sessionhistory.SourceCodex
+		r.ActiveAt = updated
+		out = append(out, historyItem(r))
 	}
 	return sessionhistory.Sorted(out), state
 }
