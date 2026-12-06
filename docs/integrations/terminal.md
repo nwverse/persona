@@ -561,12 +561,15 @@ on the first one, in the home folder. Only with the hub's `pane_home_space`.
   (`agent`, `session_id`, `agent_session` all empty); an Agent started in one of its tabs stays an Agent elsewhere.
 - **Single pane**: the full interface would show every herdr space and move the computer's focus; the page offers no switch.
   Same stream, control rules and keys as every pane terminal (`pane:` address, full devices only).
-- **Its label**: the node's own name for the space (`Persona ~/`) is never drawn; the web says **My terminals** in the
+- **Its label**: the web says **My terminals** for the space, not the node's own name for it (`Persona ~/`), in the
   sidebar's shell listing (a group of its own at the top, or the Agents' group of the space once an Agent runs there, so
   it is never drawn twice), the Agents list and every place that names an Agent's space, ⌘K's trail and the node menu.
   Clients know the space only by `role: "home"` in the listing and `space_role: "home"` on its sessions
-  (`web/src/lib/space-name.ts`), never by a label: a workspace herdr itself calls `~` is an ordinary Agent workspace. No
-  web menu offers a rename there (the space menu, a chat's ⋯, the node menu, ⌘K).
+  (`web/src/lib/space-name.ts`), never by a label: a workspace herdr itself calls `~` is an ordinary Agent workspace.
+  The one gap: the hub's catalog (the paged list's By space) names spaces by `space_name` and has no role, so the web
+  names that group from the rows and listings it has read (`noteHomeRows`, `noteHomeListing`); a group none of whose
+  sessions nor its computer's listing has been read yet shows `Persona ~/` until one is. No web menu offers a rename
+  there (the space menu, a chat's ⋯, the node menu, ⌘K).
 - **A computer's page**: its Terminal button opens `/shell/<machine>` only once that computer's listing has a host with
   `abilities.home_space`; otherwise (and before it is read) it opens its shells as before.
 - **Version pairs**: old hub (no `pane_home_space`): no entry, and `/shell` says to update the hub. New hub, old node (no
@@ -577,7 +580,8 @@ on the first one, in the home folder. Only with the hub's `pane_home_space`.
 - **Mock and acceptance**: `MOCK_HOME_TERMINAL=1|seeded|old|node_old` (`scripts/mock/home_terminal_mock.py`, its tests in
   `scripts/mock/test_home_terminal_mock.py`): the home space labelled `Persona ~/`, an ordinary `~` workspace on the server
   holding an Agent, and (seeded, or `GET /mock/home_terminal?agent=<machine>`) an Agent in My terminals whose session says
-  `space_role: "home"`; `node web/e2e/home-terminal.mjs <web URL> --hub <mock hub URL> --shots <dir>`.
+  `space_role: "home"`; `node web/e2e/home-terminal.mjs <web URL> --hub <mock hub URL> --shots <dir>` (`--mode paged`
+  with `MOCK_SESSIONS_LIST=1 MOCK_SESSIONS_CATALOG=1 MOCK_MANAGERS=1`: the paged list's By space).
 
 ### Not implemented
 

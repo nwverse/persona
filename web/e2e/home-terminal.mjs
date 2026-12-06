@@ -25,6 +25,11 @@
 // --mode old (MOCK_HOME_TERMINAL=old: a hub from before it): no Terminal row, and /shell says to update the hub.
 // --mode node_old (older nodes): /shell says to update Persona on the computer, with its page; the computer's page has
 // the Shells button.
+// --mode paged (MOCK_HOME_TERMINAL=1 with MOCK_SESSIONS_LIST=1 MOCK_SESSIONS_CATALOG=1 MOCK_MANAGERS=1: a current hub's
+// paged Agents list, whose By space is the hub's catalog, which names a space by its node's label and carries no role;
+// the run clears the mock's pins, which would keep the sidebar on its complete list): at 1280 × 800 and 390 × 844, light
+// and dark, the sidebar By space with an Agent in the home space has one My terminals group and herdr's "~" a group of
+// its own, the node's label never drawn.
 // Prints one line per run and a verdict; exits 1 on a failure. A 300-second watchdog bounds the run.
 import assert from "node:assert/strict";
 import { mkdirSync, writeFileSync } from "node:fs";
@@ -41,7 +46,7 @@ const hub = (flag("--hub") ?? "").replace(/\/$/, "");
 const shots = flag("--shots");
 const mode = flag("--mode") ?? "1";
 if (!/^http:\/\/(?:127\.0\.0\.1|localhost):\d+$/.test(base) || !/^http:\/\/(?:127\.0\.0\.1|localhost):\d+$/.test(hub) || !shots) {
-  console.error("usage: node web/e2e/home-terminal.mjs <loopback web URL> --hub <loopback mock hub URL> --shots <dir> [--mode 1|old|node_old]");
+  console.error("usage: node web/e2e/home-terminal.mjs <loopback web URL> --hub <loopback mock hub URL> --shots <dir> [--mode 1|old|node_old|paged]");
   process.exit(2);
 }
 mkdirSync(shots, { recursive: true });
@@ -65,6 +70,9 @@ const mock = async (path) => {
   return res.json();
 };
 const homeRequests = async () => (await mock("/mock/home_terminal")).requests ?? [];
+/** The mock pins a space by default, which keeps the sidebar on its complete list (web/e2e/agents-paged-groupings.mjs). */
+const unpin = () => fetch(`${hub}/api/v1/pins`, { method: "PUT", headers: { Authorization: "Bearer mock", "Content-Type": "application/json" },
+  body: JSON.stringify({ spaces: [], sessions: [] }), signal: AbortSignal.timeout(5000) });
 const terminalText = (page) => page.evaluate(() => [...document.querySelectorAll("[data-shell-page] .xterm-rows")].map((e) => e.textContent).join("\n"));
 const sideways = (page) => page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
 // the animations that end (a menu opening, a fade); a spinner or a caret's blink runs on
@@ -143,7 +151,42 @@ try {
   await mock("/mock/reset");
   await mock("/mock/terminal_node?state=back&machine=server");
 
-  if (mode === "old" || mode === "node_old") {
+  if (mode === "paged") {
+    // ── the paged list's By space: the catalog's name for the home space is the node's label; the page says My terminals ──
+    for (const width of [1280, 390]) for (const theme of ["light", "dark"]) {
+      const tag = `paged-${width}-${theme}-sidebar-by-space`;
+      await mock("/mock/reset");
+      await unpin();
+      const ctx = await context(browser, { width, theme, large: false, extra: { "persona.agentGrouping": "space" } });
+      const page = await ctx.newPage();
+      const errors = [];
+      page.on("pageerror", (e) => errors.push(e.message));
+      // the catalog's mock adds a Windows PC that can keep terminals too: the address names the computer
+      await page.goto(`${base}/shell/server`);
+      await page.waitForURL(`**${FIRST}`, { timeout: 15000 });
+      await prompt(page);
+      await mock("/mock/home_terminal?agent=server");
+      await page.reload();
+      await prompt(page);
+      if (width === 390) await page.getByRole("button", { name: "Sidebar", exact: true }).click();
+      const aside = page.locator("aside");
+      // the paged list's sections (the hub's catalog), not the complete list
+      await aside.locator('[data-session-groups="group"]').first().waitFor({ state: "attached", timeout: 15000 });
+      const heading = aside.getByText("My terminals", { exact: true });
+      await heading.first().waitFor({ timeout: 15000 });
+      await aside.getByText("~", { exact: true }).first().waitFor({ timeout: 15000 });
+      assert.equal(await heading.count(), 1, "one My terminals group");
+      assert.equal(await aside.getByText("~", { exact: true }).count(), 1, "herdr's own \"~\" workspace, once");
+      assert.equal(await aside.getByText(LABEL).count(), 0, "the node's label for the home space is never drawn");
+      assert.ok(await sideways(page) <= 0, "nothing scrolls sideways");
+      await heading.first().evaluate((e) => e.scrollIntoView({ block: "center" }));
+      await shot(page, tag);
+      assert.deepEqual(errors, []);
+      results.push({ tag });
+      console.log(`PASS ${tag}`);
+      await ctx.close();
+    }
+  } else if (mode === "old" || mode === "node_old") {
     for (const width of [1280, 390]) {
       const tag = `${mode}-${width}`;
       const ctx = await context(browser, { width, theme: "light", large: false });

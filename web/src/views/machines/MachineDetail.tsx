@@ -72,6 +72,7 @@ import { openMachineTerminal } from "../../lib/machine-terminal";
 import { useHomeShells } from "../../lib/shell-entry";
 import { machineShellTarget } from "../../lib/home-terminal";
 import type { PanesResponse } from "../../lib/terminals";
+import { noteHomeListing } from "../../lib/space-name";
 import { sessionWorkspace } from "../../lib/agent-repos";
 import { useWorkspaceCatalog, type HostWorkspace } from "../../lib/workspace-catalog";
 import { boardAgentPreset } from "../../lib/workspace-agent-preset";
@@ -268,7 +269,7 @@ export function MachineDetail({ mid, subview = "work", mode, onToggleSidebar }: 
   useEffect(() => {
     if (!panesOn || !homeShells || !online) return;
     const ctrl = new AbortController();
-    api<PanesResponse>(`/machines/${enc(mid)}/panes`, { signal: ctrl.signal }).then((data) => setListed({ mid, data }), () => {});
+    api<PanesResponse>(`/machines/${enc(mid)}/panes`, { signal: ctrl.signal }).then((data) => { noteHomeListing(mid, data); setListed({ mid, data }); }, () => {});
     return () => ctrl.abort();
   }, [mid, panesOn, homeShells, online]);
   const shellTarget = machineShellTarget(homeShells, listed?.mid === mid ? listed.data : undefined);

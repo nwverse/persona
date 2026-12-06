@@ -57,7 +57,7 @@ import { STATE_LABEL } from "../lib/state-labels";
 import { plainMarkdown } from "../lib/plain-markdown";
 import { NARROW, PHONE, useMedia } from "../lib/viewport";
 import type { AssistantSearchAnswer, AssistantSearchHit } from "../lib/assistant-search";
-import { spaceLabel } from "../lib/space-name";
+import { noteHomeListing, spaceLabel } from "../lib/space-name";
 
 interface Hit {
   key: string;
@@ -526,6 +526,7 @@ function PaletteWithFiles(props: PaletteWithRuntimeProps) {
       req.then(
         (res) => {
           if (ctrl.signal.aborted || panesSeqRef.current !== token || !currentScope()) return;
+          noteHomeListing(mid, res);
           setTreesState((prev) => ({ scope, token, data: prev.token === token ? { ...prev.data, [mid]: res } : { [mid]: res } }));
         },
         () => {}, // a computer that cannot be read just has no panes here

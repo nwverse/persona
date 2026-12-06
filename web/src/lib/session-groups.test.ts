@@ -72,6 +72,23 @@ describe("groups from the hub's catalog", () => {
     });
   });
 
+  it("names a computer's home space My terminals, never by the node's label the hub names it by (terminal.md §19)", () => {
+    const spaces = [
+      { machine_id: "mac", id: "w9", name: "Persona ~/", path: "/Users/me", total: 2 },
+      { machine_id: "mac", id: "w18", name: "~", path: "/Users/me", total: 1 }, // herdr's own: an ordinary space
+      { machine_id: "pc", id: "w9", name: "Release", total: 1 }, // the same id on another computer is another space
+    ];
+    const home = (machine: string, id: string) => machine === "mac" && id === "w9";
+    const named = catalogGroups(catalog({ spaces }), "group", home);
+    expect(Object.fromEntries(named.map((g) => [g.key, g.name]))).toEqual({
+      [listPair("mac", "w18")]: "~", [listPair("mac", "w9")]: t("lib-terminals.my_terminals"), [listPair("pc", "w9")]: "Release",
+    });
+    // the group is the same one, only named: its sessions, folds and filters do not move
+    expect(named.find((g) => g.key === listPair("mac", "w9"))?.filters).toEqual({ space: [listPair("mac", "w9")] });
+    // not known yet: the hub's name, until the page reads which space it is
+    expect(catalogGroups(catalog({ spaces }), "group").map((g) => g.name)).toContain("Persona ~/");
+  });
+
   it("names the folder a path is in by its computer's own separator", () => {
     expect(parentFolder("/Users/me/Desktop/app")).toBe("/Users/me/Desktop");
     expect(parentFolder("/Users/me/Desktop/app/")).toBe("/Users/me/Desktop");

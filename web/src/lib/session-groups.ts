@@ -114,8 +114,10 @@ function qualifySpaces(groups: SessionGroup[]): SessionGroup[] {
   });
 }
 
-/** The projects or spaces of a hub's catalog, each with how many of its sessions need the user, as the hub counted. */
-export function catalogGroups(catalog: SessionCatalog, dimension: "project" | "group"): SessionGroup[] {
+/** The projects or spaces of a hub's catalog, each with how many of its sessions need the user, as the hub counted.
+ *  `home`: whether a computer's space is its home space (lib/space-name.ts knownHomeSpace), named My terminals and not
+ *  by the hub's name for it, its node's label (docs/integrations/terminal.md §19). */
+export function catalogGroups(catalog: SessionCatalog, dimension: "project" | "group", home?: (machine: string, id: string) => boolean): SessionGroup[] {
   if (dimension === "project") {
     return catalog.projects.filter((p) => p.total > 0).map((p): SessionGroup => {
       const members = p.places.map((x) => listPair(x.machine_id, x.path));
@@ -132,7 +134,7 @@ export function catalogGroups(catalog: SessionCatalog, dimension: "project" | "g
   return qualifySpaces(catalog.spaces.filter((s) => s.total > 0).map((s): SessionGroup => {
     const pair = listPair(s.machine_id, s.id);
     return {
-      key: pair, name: s.id ? s.name || s.id : t("paged-agents.no_space"), count: s.total, needs: s.needs_you ?? 0, rest: !s.id || undefined,
+      key: pair, name: !s.id ? t("paged-agents.no_space") : home?.(s.machine_id, s.id) ? t("lib-terminals.my_terminals") : s.name || s.id, count: s.total, needs: s.needs_you ?? 0, rest: !s.id || undefined,
       spaceId: s.id || undefined, members: [pair], filters: { space: [pair] }, places: [{ machine: s.machine_id, path: s.id ? s.path ?? "" : "", count: s.total }],
     };
   })).sort(byGroupPlace);

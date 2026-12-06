@@ -8,8 +8,10 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { t } from "../i18n";
 import { seedAgentsDisplay } from "../lib/agents-display";
+import { loadPages } from "../lib/lazy-page";
 import { resetAgentListFilters } from "../lib/agent-list-filters";
 import { setSidebarTerminals } from "../lib/sidebar-terminals";
+import { resetHomeSpaces } from "../lib/space-name";
 import { connect, reset } from "../lib/store";
 import type { PanesResponse } from "../lib/terminals";
 import type { Machine, Session } from "../lib/types";
@@ -102,6 +104,7 @@ beforeEach(() => {
   sessionStorage.clear();
   setSidebarTerminals(true);
   reset();
+  resetHomeSpaces();
   seedAgentsDisplay({ show_botmux: true, configured: true, show_filter: false });
   resetAgentListFilters();
   FakeSocket.all = [];
@@ -216,5 +219,71 @@ describe("My terminals in the Agents sidebar", () => {
     const mine = await menuOf(t("lib-terminals.my_terminals"));
     expect(mine.length).toBeGreaterThan(0);
     expect(mine.some((x) => x.includes(rename.replace(/…$/, "")))).toBe(false);
+  });
+});
+
+// A current hub's sidebar draws the paged list (sessions_list + sessions_agents_only), whose By space is the hub's catalog:
+// it names a space by its first session's space_name and carries no role, so the page names the home space's group from
+// the rows it reads (`space_role: "home"`, lib/space-name.ts noteHomeRows).
+describe("My terminals in the paged Agents list", () => {
+  const PAGED = ["sessions_list", "sessions_lookup", "sessions_agents_only", "sessions_page_counts", "sessions_catalog", "terminal_panes", "pane_home_space"];
+
+  async function mountPaged(grouping: "machine" | "space", rows: Session[]) {
+    await loadPages(); // the list by group is a chunk of its own
+    vi.stubGlobal("fetch", vi.fn((input: string) => {
+      const url = new URL(input, "http://hub.example.com");
+      if (url.pathname.endsWith("/sessions")) {
+        // a section's read names its space as a machine and id pair (lib/session-list.ts listPair)
+        const space = url.searchParams.get("space");
+        const listed = space ? rows.filter((r) => JSON.stringify([r.machine_id, r.space_id]) === space) : rows;
+        if (url.searchParams.has("catalog")) {
+          // as the hub names a space: its first row's space_name, the node's label for the home space
+          const spaces = [...new Set(rows.map((r) => r.space_id!))].map((id) => {
+            const first = rows.find((r) => r.space_id === id)!;
+            return { machine_id: first.machine_id, id, name: first.space_name ?? id, path: first.cwd, total: rows.filter((r) => r.space_id === id).length };
+          });
+          return json({ revision: "r1", total: rows.length, projects: [], spaces });
+        }
+        const counts = {
+          total: listed.length, revision: "r1", project: {}, machine: { mac: rows.length },
+          state: { idle: rows.filter((r) => r.state === "idle").length, working: rows.filter((r) => r.state === "working").length },
+          group: Object.fromEntries(rows.map((r) => [r.space_id!, rows.filter((x) => x.space_id === r.space_id).length])),
+        };
+        if (url.searchParams.has("counts") && !url.searchParams.has("since")) return json(counts);
+        return json({ sessions: listed, remove: [], added: [], has_more: false, revision: "r1", total: listed.length, counts });
+      }
+      if (url.pathname.endsWith("/machines")) return json({ machines: [mac] });
+      if (url.pathname.endsWith("/pins")) return json({ sessions: [], spaces: [] });
+      if (url.pathname.endsWith("/todos")) return json({ todos: [] });
+      return json({});
+    }));
+    localStorage.setItem("persona.agentGrouping", grouping);
+    act(() => {
+      connect();
+      const sock = FakeSocket.all[FakeSocket.all.length - 1]!;
+      sock.open();
+      sock.push({ type: "hello", server_version: "v1", features: PAGED });
+      sock.push({ type: "machines", machines: [mac] });
+    });
+    await flush();
+    act(() => root.render(<Sidebar route={{ name: "home" }} onSearch={() => {}} onNewAgent={() => {}} />));
+    await flush();
+  }
+
+  it("by space: the home space's group is My terminals, herdr's \"~\" an ordinary group, and the node's label is never drawn", async () => {
+    await mountPaged("space", [inHome, inTilde]);
+    const agents = host.querySelector<HTMLElement>("[data-sidebar-agents]")!;
+    expect(agents.querySelector("[data-session-groups]")).not.toBeNull(); // the paged list's sections, not the complete list
+    expect(headings(t("lib-terminals.my_terminals"))).toHaveLength(1);
+    expect(headings("~")).toHaveLength(1);
+    expect(agentRow(inHome)).toBeTruthy();
+    expect(host.textContent).not.toContain(LABEL);
+  });
+
+  it("by machine: an Agent in My terminals is listed without the node's label", async () => {
+    await mountPaged("machine", [inHome, inTilde]);
+    expect(host.querySelector("[data-session-groups]")).not.toBeNull();
+    expect(agentRow(inHome)).toBeTruthy();
+    expect(host.textContent).not.toContain(LABEL);
   });
 });
