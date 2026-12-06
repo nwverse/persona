@@ -1,3 +1,7 @@
+// Package filetransfer resolves the physical machines and node-to-node transfer calls behind a
+// file transfer, and runs the bounded folder pack/unpack transfer over the slow link.
+//
+//persona:layer library
 package filetransfer
 
 import (
