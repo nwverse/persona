@@ -343,7 +343,16 @@ class ConnectionRuntime @Inject constructor(application: Application) : HubConne
         }
         val previousScope = saved.groupOfHub(credentials.hubId)?.hubs
             ?.firstOrNull { it.hubId == credentials.hubId }?.pairing?.scope
-        val previous = previousScope?.let { dataStore.credentials(it) }
+        val previous = previousScope?.let { scope ->
+            try {
+                dataStore.credentials(scope)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                // Previous routes are optional when re-pairing to recover an unreadable credential.
+                null
+            }
+        }
         val overrides = previousScope?.let { dataStore.endpoints(it) } ?: EndpointOverrides()
         val addresses = (pairingEndpoints(credentials) + previous?.let(::pairingEndpoints).orEmpty())
             .distinctBy { endpointKey(it.url) }.map { it.url }
