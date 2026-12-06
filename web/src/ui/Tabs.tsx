@@ -3,7 +3,7 @@
 // Arrow keys, Home and End move along the row and show that tab's panel at once; a disabled tab is skipped. Each tab
 // names its panel and each panel its tab (`idBase` + TabPanel), so a screen reader hears "tab 2 of 4" and where it
 // leads. The row scrolls sideways when it does not fit, the chosen tab kept in view; `end` holds the page's controls
-// for the shown panel on the same row (they wrap above the tabs when the row is too narrow).
+// for the shown panel at the row's end, or under the tabs when the row is too narrow (so the tabs never move).
 // Picking a value (a view, a filter, a mode) is not a tab bar: that is Segmented (role radiogroup). A route is a link
 // with aria-current. No page hand-writes role="tablist" (src/ui/Tabs.guard.test.ts).
 import { useLayoutEffect, useRef, type HTMLAttributes, type KeyboardEvent, type ReactNode } from "react";
@@ -49,11 +49,14 @@ export function nextEnabled(i: number, key: string, disabled: readonly boolean[]
 
 // The look in one place (the owner's choice between an underline and the filled pill is still open, #24539).
 const LOOK = {
-  row: "flex w-full min-w-0 flex-wrap-reverse items-end justify-between gap-x-4 border-b border-line",
-  list: "-mb-px flex min-w-0 flex-[1_1_16rem] items-end gap-4 overflow-x-auto scrollbar-none",
+  row: "flex w-full min-w-0 flex-wrap items-center justify-between gap-x-4 gap-y-2",
+  // the hairline under the tabs, beneath the row that scrolls, so the chosen tab's bar sits on it
+  track: "relative min-w-0 flex-[1_1_16rem]",
+  line: "pointer-events-none absolute inset-x-0 bottom-0 h-px bg-line",
+  list: "relative flex items-end gap-4 overflow-x-auto scrollbar-none",
   tab: "group/tab relative inline-flex h-9 shrink-0 items-center gap-1.5 px-0.5 text-meta font-medium whitespace-nowrap text-ink-3 transition-colors motion-reduce:transition-none enabled:hover:text-ink-2 disabled:opacity-50 aria-selected:text-ink focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent pointer-coarse:h-11",
   bar: "pointer-events-none absolute inset-x-0 bottom-0 h-0.5 rounded-full bg-ink opacity-0 group-aria-selected/tab:opacity-100",
-  end: "flex shrink-0 items-center gap-2 py-1",
+  end: "ml-auto flex shrink-0 items-center gap-2",
 };
 
 export function Tabs<T extends string>({ items, value, onChange, label, idBase, end, className, ...rest }: {
@@ -92,33 +95,36 @@ export function Tabs<T extends string>({ items, value, onChange, label, idBase, 
   };
 
   const tabs = (
-    <div ref={list} role="tablist" aria-label={label} aria-orientation="horizontal" className={LOOK.list}>
-      {items.map((it, i) => {
-        const on = it.id === value;
-        return (
-          <button
-            key={it.id}
-            type="button"
-            role="tab"
-            id={idBase ? tabElementId(idBase, it.id) : undefined}
-            aria-controls={idBase ? tabPanelElementId(idBase, it.id) : undefined}
-            aria-selected={on}
-            tabIndex={it.id === stop ? 0 : -1}
-            disabled={it.disabled}
-            data-tab={it.id}
-            data-testid={it.testId}
-            onClick={() => { if (!on) onChange(it.id); }}
-            onKeyDown={(e) => onKey(e, i)}
-            className={LOOK.tab}
-          >
-            {it.icon && <Icon name={it.icon} size={14} className="shrink-0" />}
-            <span>{it.label}</span>
-            {it.count !== undefined && <CountBadge count={it.count} tone={it.countTone ?? "neutral"} label={it.countLabel} />}
-            {it.trailing}
-            <span aria-hidden className={LOOK.bar} />
-          </button>
-        );
-      })}
+    <div className={LOOK.track}>
+      <span aria-hidden className={LOOK.line} />
+      <div ref={list} role="tablist" aria-label={label} aria-orientation="horizontal" className={LOOK.list}>
+        {items.map((it, i) => {
+          const on = it.id === value;
+          return (
+            <button
+              key={it.id}
+              type="button"
+              role="tab"
+              id={idBase ? tabElementId(idBase, it.id) : undefined}
+              aria-controls={idBase ? tabPanelElementId(idBase, it.id) : undefined}
+              aria-selected={on}
+              tabIndex={it.id === stop ? 0 : -1}
+              disabled={it.disabled}
+              data-tab={it.id}
+              data-testid={it.testId}
+              onClick={() => { if (!on) onChange(it.id); }}
+              onKeyDown={(e) => onKey(e, i)}
+              className={LOOK.tab}
+            >
+              {it.icon && <Icon name={it.icon} size={14} className="shrink-0" />}
+              <span>{it.label}</span>
+              {it.count !== undefined && <CountBadge count={it.count} tone={it.countTone ?? "neutral"} label={it.countLabel} />}
+              {it.trailing}
+              <span aria-hidden className={LOOK.bar} />
+            </button>
+          );
+        })}
+      </div>
     </div>
   );
   return (
