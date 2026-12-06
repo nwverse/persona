@@ -519,19 +519,21 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			Machine   string `json:"machine"`
 			SessionID string `json:"session_id"`
 			Turns     int    `json:"turns"`
+			transcriptReadOptions
 		}
 		_ = json.Unmarshal(args, &a)
-		return s.toolAgentReadFor(ctx, machine, self, a.Machine, a.SessionID, a.Turns)
+		return s.toolAgentReadFor(ctx, machine, self, a.Machine, a.SessionID, a.Turns, a.transcriptReadOptions)
 	case "agent_send":
 		wait, waitErr := agentWaitDuration(args)
 		if waitErr != nil {
 			return "", waitErr
 		}
 		var a struct {
-			Machine   string `json:"machine"`
-			SessionID string `json:"session_id"`
-			Text      string `json:"text"`
-			InboxItem string `json:"inbox_item"`
+			Machine   string          `json:"machine"`
+			SessionID string          `json:"session_id"`
+			Text      string          `json:"text"`
+			Message   json.RawMessage `json:"message"`
+			InboxItem string          `json:"inbox_item"`
 			// DismissNotice: close a notice that Enter only closes (no options) before sending; any other dialog
 			// still refuses the send.
 			DismissNotice bool `json:"dismiss_notice"`
@@ -552,6 +554,13 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		}
 		if err := json.Unmarshal(args, &a); err != nil {
 			return "", fmt.Errorf("arguments: %w", err)
+		}
+		if strings.TrimSpace(a.Text) == "" && len(a.Message) != 0 {
+			var message string
+			if err := json.Unmarshal(a.Message, &message); err != nil {
+				return "", fmt.Errorf("arguments: message: %w", err)
+			}
+			a.Text = message
 		}
 		a.Task = givenTask(a.RawTask)
 		var review resumeReview
@@ -2444,10 +2453,10 @@ func (s *Service) describeAgentsFor(ctx context.Context, callerMachine, self, st
 }
 
 func (s *Service) toolAgentRead(ctx context.Context, machine, id string, turns int, _ string) (string, error) {
-	return s.toolAgentReadFor(ctx, "", "", machine, id, turns)
+	return s.toolAgentReadFor(ctx, "", "", machine, id, turns, transcriptReadOptions{})
 }
 
-func (s *Service) toolAgentReadFor(ctx context.Context, callerMachine, self, machine, id string, turns int) (string, error) {
+func (s *Service) toolAgentReadFor(ctx context.Context, callerMachine, self, machine, id string, turns int, opts transcriptReadOptions) (string, error) {
 	m, c, err := s.findAgentFor(ctx, callerMachine, self, machine, id, custody.ActionRead())
 	if err != nil {
 		return "", err
@@ -2479,7 +2488,7 @@ func (s *Service) toolAgentReadFor(ctx context.Context, callerMachine, self, mac
 			head += " · archived_at=" + c.ArchiveChangedAt.UTC().Format(time.RFC3339)
 		}
 	}
-	return transcriptText(head, sessionLink(s.webBase(ctx), m.ID, c.SessionID, false), res.Items), nil
+	return readTranscriptText(ctx, head, sessionLink(s.webBase(ctx), m.ID, c.SessionID, false), res.Items, opts), nil
 }
 
 // formatArchiveSourceText renders a concise, machine- and model-readable provenance summary for archived sessions.

@@ -1442,7 +1442,6 @@ func (s *Service) afterReviewClose(ctx context.Context, before Todo, row db.Todo
 		s.onTodoWorkspaceReleased(ctx, before, accepted)
 		if accepted && row.DoneAt != nil {
 			s.evaluateTodoAfterDependents(ctx, id)
-			s.evaluateParentCloseoutForChild(ctx, id)
 		}
 		if s.supervisedTaskRecoveryEnabled(ctx) {
 			if recErr := s.ResetSupervisedTaskRecovery(ctx, id); recErr != nil {
@@ -1453,6 +1452,9 @@ func (s *Service) afterReviewClose(ctx context.Context, before Todo, row db.Todo
 			// A side conversation's task the main conversation supervised: the planning conversation hears it ended (#4669).
 			go s.taskEndedNotice(context.WithoutCancel(ctx), t, accepted, reason)
 		}
+	}
+	if row.DoneAt != nil && (before.DoneAt == nil || before.failedStart()) {
+		s.evaluateParentCloseoutForChild(ctx, id)
 	}
 }
 

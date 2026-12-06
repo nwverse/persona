@@ -413,6 +413,8 @@ user input, not just that a wrapper process exists.
   Fake-launcher tests must isolate rc paths such as `ZDOTDIR`, not just `HOME`: an inherited rc directory can otherwise load the user's real startup file and change the fake executable or flags.
   A native launcher must prefer the user's supported login shell even when another shell's rc file exists; test with both rc files present, not just one.
 
+- A Codex `config.toml` can contain only model and tool settings (#24582). Parse user and project configs before choosing the task instruction channel. Check the top level and profiles for instruction overrides, and keep the first-message fallback when a config cannot be inspected.
+
 ## A saved task name can disappear without another model failure (#7337)
 
 Automatic naming had already succeeded for several instruction-titled sessions, but a terminal spinner's
@@ -857,9 +859,20 @@ Measured with `claude plugin … --json` in throwaway `CLAUDE_CONFIG_DIR`s while
   session's first turn is joined silently. No user-scope setting turns the question off.
 - Once the node kept the plugin in every Claude launcher's config directory too (#22142), its next hourly check
   installed the plugin for the first time in directories with sessions open, and each of them showed the question; the
-  owner saw Agents held by it. The node now installs into a directory only at a check when no Claude Code process runs
-  with it (#24458,
-  `docs/operations/link.md` "Claude Code plugin").
+  owner saw Agents held by it. The node holds a first install back while a Claude Code process runs with the directory
+  (#24458) and answers the question itself, with "Turn it on", in the terminals it drives (#24553,
+  `docs/operations/link.md` "Claude Code plugin"). A directory that always has a session open would otherwise never get
+  the plugin, and `persona-link plugin install` asks every open session there whatever the keeper waits for.
+- Answering a question Claude Code marks as one only a person may answer is worth it for Persona's own plugin and
+  nothing else, so each condition is checked against the screen and the CLI, never inferred: the question's words and
+  its plugin id (a question about several plugins, or one that updates another along with it, is a different question
+  and is left alone), the pane being one the node lists in an engine whose screens it reads, and
+  `claude plugin list --json` plus `claude plugin marketplace list --json` showing that plugin on at the bundled
+  version from the node's own folder, whose files are compared with the bundle. The screen is read again right before
+  the key goes, so a dialog that changed in between is not answered.
+- The free-text field trap: the question picker's parser reads the choice above "Chat about this" as
+  AskUserQuestion's free-text field with typed text in it (`screen.typedOption`), so "Turn it on" arrives as
+  `Kind: type_something, Text: "Turn it on"` rather than as its label. Matching on the label alone never fired.
 
 ## A plugin update reaches only sessions that start again; the inbox can lose a message silently (2026-11-22)
 
@@ -1196,6 +1209,30 @@ Quota can recover before the reported reset. Skipping every on-demand probe unti
 - Observe Codex against a local fake gateway with a temporary `CODEX_HOME`: the requests it makes (path, query,
   `Authorization`), what `model/list` returns and whether `codex exec` warns about fallback metadata. Never point the
   experiment at a real gateway with the user's key. See `docs/integrations/codex.md` ("Gateway model catalog").
+
+## Esc before any reply takes the turn back (2026-12-06, #24231, Claude Code 2.1.337)
+
+- Esc (or Persona's Interrupt, the same key) before Claude has written any reply, thinking included, makes Claude Code
+  take the turn back: the user line stays in the transcript with only its attachments under it (no assistant line, no
+  `[Request interrupted by user]`, no `turn_duration`), the words go back into the input box, and herdr reports idle
+  with a `✳` title within about 2 s. The next message hangs beside the withdrawn one (the same `parentUuid`; `null` at
+  the root when the first message was the one withdrawn, and for every message after it). The node judges it from the
+  transcript and the terminal together (`node/withdrawn.go`); time passing is never a verdict.
+- Not withdrawn: Esc after the reply started (partial reply plus the interrupt line), and Esc with a message queued
+  behind the turn (Claude writes the interrupt line and runs the queued message as the next turn).
+- What the box gets back: one line as typed, a short multi-line paste wrapped across rows, a long paste as
+  `[Pasted text #N]` (no line breaks) or `[Pasted text #N +K lines]` ("lines" also for one). Exactly the pastes shown
+  as placeholders are wrapped in `<pasted_content id="…">` in the transcript, so the line says what the box must show.
+- `ctrl+u` empties only the box row the cursor is on: a wrapped draft keeps its other rows, and a message typed after
+  them is glued to them and sent as one line (seen live). Empty a taller box with `ctrl+c`, and only while Claude is at
+  rest: while it works, `ctrl+c` stops the turn.
+- Claude Code 2.1.337 has an `Interrupt` hook (`source`, `reason`, `via`); it does not say whether the words went back.
+- Never add a value to `sent_messages.state` for a send that went in: the hub's send path takes a state it does not
+  know for an unclaimed send (`default:` → `deliverOnce`), so after a rollback an older hub types a retry of that
+  `client_msg_id` into the terminal again. The withdrawal lives in the row's `echo` JSON; the state stays `delivered`.
+- A transcript reader whose items can change after they were sent (a withdrawn mark, an abandoned branch) moves the
+  history token, and the tests that compare the pushed stream with the file model the client starting over at that
+  point (`transcript/fixtures_test.go`, `continuity_corpus_test.go`).
 
 ## Interrupt (Esc) doesn't trigger Stop; pid files include procStart (2026-11-04)
 

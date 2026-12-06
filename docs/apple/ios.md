@@ -786,7 +786,10 @@ Chat page:
 - Terminal needs you (AskUserQuestion/permissions not caught by hooks, `ScreenForm`): parse screen dialog (`ScreenParser.dialog`: ☐ heading, │ quoted question,
   numbered choices and indented descriptions, "Type something.", "Chat about this"), render like question card titled Terminal has a question; choice sends number,
   Other answer… first number for Type something then text+Enter (`Resolution.preKeys`), Chat instead sends Chat about this number; raw terminal,
-  keys/input under View terminal; unparseable dialog shows terminal directly. DEBUG `-showSampleScreen YES`.
+  keys/input under View terminal; unparseable dialog shows terminal directly: its end, where the prompt is, at most six rows tall however its lines wrap,
+  the top row fading when more lies above, with Show All N Lines opening the whole screen in the full-text sheet (`CardTerminal`, #24269; it was a
+  box scrolling both ways inside the card, every line cut at its right edge). DEBUG `-showSampleScreen YES`,
+  `-showSampleRawScreen YES` (no dialog read).
   A command's permission prompt (the hub's `dialog.command`, #5266) reads as a tool approval instead: "Claude Wants to Run a Command", the agent's words,
   the command (`ScreenCommandAskBody`, eight lines until Show All N Lines opens it whole, fewer when the card is short, two in Beautiful UI; `CardCode`, #6605), the warning in plain words (Show Original: Claude Code's own), the countdown running
   (`ScreenCountdown`), Deny / Allow for its No / Yes (`ScreenParser.Dialog.allowDeny`). Mock: `MOCK_SCREEN_DANGER=before|after`.
@@ -1260,6 +1263,19 @@ finished for the current hub, these entries use that result immediately and refr
 shortcut tapped before the phone can read its saved pairing waits for that pairing to become available; the request does
 not follow a different hub. If the selected hub was disconnected, the app remembers the replacement it selected for the
 next launch. The underlying items and APIs remain available to other features and tools.
+
+## Arranging the sidebar's pages (#23392, #24252)
+
+Settings › Appearance › Sidebar › Sidebar Pages (`Features/NavigationSchedules/SidebarPagesSettingsView.swift`) edits the
+hub's `pages` arrangement that the web shares (`docs/protocol/protocol.md` "Navigation"): drag to reorder, each page
+Default / Shown / Hidden, Save to send it to every device, Discard to drop the draft. **Reset to Default** forgets the
+whole arrangement, as the web's Reset does; it is a draft like the other edits and shows only while something is
+arranged. A reorder keeps the place of a page this app does not list (a web-only page, a module or extension that is
+off), so it comes back there (`NavigationArrangement.applying(.reorder)`).
+
+The sidebar opens the editor too: each synced page is its own row of the sidebar's list, and its long press offers
+**Edit Pages…** (`AssistantSidebar.swift`). `SidebarPagesEditUITests` checks it against the mock hub, and Reset
+reaching the hub.
 
 ## Home-screen quick actions (#3199)
 
