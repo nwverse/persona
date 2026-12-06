@@ -40,7 +40,8 @@
 | [main-accept-all-verifications](#main-accept-all-verifications) | `P2` | `feature` | `shipped` | `shipped` | `gap` | `gap` | `shipped` |
 | [assistant-watches](#assistant-watches) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `gap` | `shipped` |
 | [file-archive-preview](#file-archive-preview) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `gap` | `shipped` |
-| [home-terminal-space](#home-terminal-space) | `P2` | `feature` | `gap` | `shipped` | `gap` | `gap` | `gap` |
+| [home-terminal-space](#home-terminal-space) | `P2` | `feature` | `shipped` | `shipped` | `gap` | `gap` | `gap` |
+| [withdrawn-messages](#withdrawn-messages) | `P1` | `sync-fix` | `shipped` | `shipped` | `shipped` | `gap` | `gap` |
 
 ## Item profiles
 
@@ -278,7 +279,7 @@
 2. **Impact**: Sidebar customizations made on Web or Android do not sync bidirectionally with iOS or Harmony, and iOS only honors three hidden page flags instead of the full arrangement.
 3. **Rollout**: Additive `/api/v1/navigation` endpoint and `navigation` WebSocket broadcast; older hubs returning 404/405 fall back cleanly to local defaults.
 4. **Client status**:
-   - **Server** (`shipped`): `navigation.go` validates, stores, and broadcasts cross-device `/api/v1/navigation` sidebar preferences.
+   - **Server** (`shipped`): `navigation_route.go` stores and broadcasts cross-device `/api/v1/navigation` sidebar preferences that `navprefs` validates.
    - **Web** (`shipped`): `sidebar-api.ts` reads, edits, and live-syncs full sidebar page order and visibility through `/api/v1/navigation`.
    - **iOS** (`shipped`): `PersonaNavigationSchedules`, `SidebarNavigationController.swift`, `SidebarPagesSettingsView.swift`, `AssistantSidebar.swift`, `HubPageVisibility.swift`, and `LiveConnection.swift` implement bidirectional `GET`/`PUT /api/v1/navigation` sync, drag-to-reorder and shown/hidden/default visibility editing, live `navigation` WebSocket updates, and old-hub 404/405 fallback while keeping Settings fixed and Assistant/Agents primary.
    - **Android** (`shipped`): `SidebarNavigationRepository.kt` and `SidebarPagesSettingsPage.kt` implement bidirectional `/api/v1/navigation` sync and live updates.
@@ -286,7 +287,7 @@
 5. **Exit bar**: iOS and Harmony support full bidirectional `GET`/`PUT /api/v1/navigation` sync with live WebSocket updates, matching Web and Android canonical page keys.
 6. **Evidence**:
    - Issues: [#18026](https://github.com/nwverse/persona/issues/18026), [#23392](https://github.com/nwverse/persona/issues/23392)
-   - Paths: `server/internal/assistant/navigation.go`, `web/src/lib/sidebar-api.ts`, `apple/Packages/PersonaNavigationSchedules/Sources/PersonaNavigationSchedules/NavigationStore.swift`, `apple/Packages/PersonaNavigationSchedules/Sources/PersonaNavigationSchedules/NavigationClient.swift`, `apple/Persona/App/HubPageVisibility.swift`, `apple/Persona/Features/NavigationSchedules/SidebarNavigationController.swift`, `apple/Persona/Features/NavigationSchedules/SidebarPagesSettingsView.swift`, `apple/PersonaTests/SidebarNavigationSyncTests.swift`, `android/core/data/src/main/kotlin/persona/core/data/SidebarNavigationRepository.kt`, `android/feature/settings/src/main/kotlin/persona/feature/settings/SidebarPagesSettingsPage.kt`, `harmony/entry/src/main/ets/core/SidebarNavigation.ts`, `harmony/entry/src/main/ets/components/NavigationOrderSheet.ets`, `harmony/entry/src/main/ets/models/ClientModel.ets`
+   - Paths: `server/internal/assistant/navigation_route.go`, `server/internal/assistant/navprefs/navprefs.go`, `web/src/lib/sidebar-api.ts`, `apple/Packages/PersonaNavigationSchedules/Sources/PersonaNavigationSchedules/NavigationStore.swift`, `apple/Packages/PersonaNavigationSchedules/Sources/PersonaNavigationSchedules/NavigationClient.swift`, `apple/Persona/App/HubPageVisibility.swift`, `apple/Persona/Features/NavigationSchedules/SidebarNavigationController.swift`, `apple/Persona/Features/NavigationSchedules/SidebarPagesSettingsView.swift`, `apple/PersonaTests/SidebarNavigationSyncTests.swift`, `android/core/data/src/main/kotlin/persona/core/data/SidebarNavigationRepository.kt`, `android/feature/settings/src/main/kotlin/persona/feature/settings/SidebarPagesSettingsPage.kt`, `harmony/entry/src/main/ets/core/SidebarNavigation.ts`, `harmony/entry/src/main/ets/components/NavigationOrderSheet.ets`, `harmony/entry/src/main/ets/models/ClientModel.ets`
 
 ### inbox-folders
 
@@ -483,7 +484,7 @@
 2. **Impact**: People who want a shell on their own computer from a phone or another device have to pick a workspace of an Agent's repository first; the home space gives them their own shells, kept apart from Agents.
 3. **Rollout**: Additive hub feature `pane_home_space` and node capability; a hub or node without it keeps today's terminals, and clients offer no entry or say what to update.
 4. **Client status**:
-   - **Server** (`gap`): The node's `panes.home`, the listing's role and ability, and the hub's `home` request land in
+   - **Server** (`shipped`): The node's `panes.home` (the home space labelled `Persona ~/`), the listing's role and ability, sessions' `space_role`, the catalog's space role, and the hub's `home` request (#24420).
    - **Web** (`shipped`): `/shell` (`ShellPage.tsx`, `home-terminal.ts`): the sidebar row, Mod+Alt+`, ⌘K places and commands, the computer switcher, the My terminals strip, a phone bottom bar, and the sidebar shell listing's My terminals group (#24421).
    - **iOS** (`gap`): No Terminal page or My terminals yet; the native follow-up is
    - **Android** (`gap`): No Terminal page or My terminals yet; the native follow-up is
@@ -492,3 +493,24 @@
 6. **Evidence**:
    - Issues: [#24419](https://github.com/nwverse/persona/issues/24419), [#24420](https://github.com/nwverse/persona/issues/24420), [#24421](https://github.com/nwverse/persona/issues/24421), [#24425](https://github.com/nwverse/persona/issues/24425)
    - Paths: `web/src/lib/home-terminal.ts`, `web/src/views/terminal/ShellPage.tsx`, `web/e2e/home-terminal.mjs`, `scripts/mock/home_terminal_mock.py`, `docs/integrations/terminal.md`, `docs/web/web.md`
+
+### withdrawn-messages
+
+**Title:** Messages Claude Code took back before answering them · **Priority:** `P1` · **Kind:** `sync-fix`
+
+1. **Client changes** (`sync-fix`):
+   - Decode `withdrawn` on transcript items and never draw a withdrawn message as a sent message or let it start a turn or an awaiting-reply state.
+   - Settle the send's pending bubble and feedback by its `client_msg_id`, and put the words, pictures and attachments back into the composer of the device that sent it, once, while it is the newest message of the owner's.
+   - Do not recall a withdrawn prompt with edit-last-message.
+2. **Impact**: A message interrupted before Claude Code answered stays as a sent bubble with "Thinking", and its words are only in the terminal's input box; sending again could glue them to the new message.
+3. **Rollout**: Additive item field from the node; older clients keep drawing the message as sent, as before. No setting.
+4. **Client status**:
+   - **Server** (`shipped`): The node judges a withdrawn turn from the transcript and the terminal together, marks the items `withdrawn`, closes the turn, keeps the send as `withdrawn`, and empties Claude's input box before the next send when it still holds exactly those words.
+   - **Web** (`shipped`): `lib/turns.ts` leaves withdrawn items out of the chat; `lib/own-sends.ts` and `views/chat/queue-restore.ts` put a tab's own withdrawn message back into its composer.
+   - **iOS** (`shipped`): `ChatStore.buildRows` leaves withdrawn items out; `WithdrawnMessages.swift` puts the device's own withdrawn message back into its composer.
+   - **Android** (`gap`): Draws a withdrawn message as an ordinary sent message (#24370).
+   - **Harmony** (`gap`): Draws a withdrawn message as an ordinary sent message.
+5. **Exit bar**: On every client, a message Claude Code took back is not drawn as sent, the sending device gets the words back once, and no client shows the turn as working.
+6. **Evidence**:
+   - Issues: [#24231](https://github.com/nwverse/persona/issues/24231), [#24370](https://github.com/nwverse/persona/issues/24370)
+   - Paths: `server/internal/node/withdrawn.go`, `server/internal/transcript/withdrawn.go`, `web/src/lib/own-sends.ts`, `apple/Persona/App/WithdrawnMessages.swift`

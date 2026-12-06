@@ -783,6 +783,10 @@ and the stuck rule must not count a piece that never started, or every planned p
 
 ## Size a tool's text in tokens, not characters (#7316)
 
+For `agent_read` and `conversation_read` (#24564), a host can cut tool text at about 10 KB. Set the byte budget on
+the complete rendered result, including the header and omission notice, and keep the newest text. Clipping each
+reply from the front can discard its final conclusion or PR link before the result budget is applied.
+
 Claude Code refuses an MCP tool's output past 25,000 tokens (`MAX_MCP_OUTPUT_TOKENS`, which Persona does not set) and
 saves it to a file instead, so a result over it costs the call and the reads that recover it: on one install, 54 `kb_get`
 failures in 30 days, all on projects, then about 70 Bash / Read / sub-agent calls. Characters are a poor measure. With
@@ -1329,6 +1333,12 @@ Companion placement needs the node's launcher advertisement for the selected nam
 advertise Assistant support through a separate channel and still start its Agent session in a terminal. Check the
 node's list before layering managed launchers or machine overrides onto it, since a shell wrapper can shadow a
 managed name. For a managed Antigravity launcher, the node needs the companion's base launcher.
+
+## Tool discovery has to fit the runtime's reply limit (#24563)
+
+Antigravity's legacy MCP proxy answers an empty `persona_call` itself. The MCP server's folded search already bounds its
+index, so testing that path alone misses the legacy proxy's reply limit. Check the proxy with a large catalog and
+keep deferred schemas discoverable through a narrower lookup.
 
 ## A CLI that ends normally may have answered with its own error (#18444)
 
