@@ -72,7 +72,7 @@ func (s *Service) agentsHighlightsAt(ctx context.Context, nowTime time.Time, now
 
 	for _, m := range s.fleetMachines() {
 		mark := s.archiveMark()
-		shown, _ := s.decoratedApart(m.ID, mark)
+		shown, _, _ := s.decoratedApart(m.ID, mark)
 		roundForks := s.hiddenBackgroundRoundForks(ctx, m.ID, shown)
 
 		visible := make([]proto.Session, 0, len(shown))

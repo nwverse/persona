@@ -3,9 +3,10 @@ package assistant
 import (
 	"context"
 	"encoding/json"
-	"github.com/nwverse/persona/server/internal/devicewire"
+	"errors"
 	"path/filepath"
 
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -98,14 +99,32 @@ func (s *Service) listedAssistant(machine, session string) bool {
 	return listed && (row.Assistant || ok && m.isAssistant(row))
 }
 
-// nodeSessions are a machine's sessions as its node listed them: a copy of the whole list, the caller's own. A caller
-// that keeps a few rows, or only asks whether one is there, reads them with nodeSessionsWhere instead.
-func (s *Service) nodeSessions(machine string) []proto.Session {
+var errUnknownSessionList = errors.New("machine session list unavailable")
+
+// nodeSessions copies a machine's whole list, reusing buf's array when supplied. The result is
+// known when the read succeeded, including when it confirmed the machine is absent.
+func (s *Service) nodeSessions(machine string, buf []proto.Session, useLastGood bool) ([]proto.Session, bool) {
 	if s.devs == nil {
-		return nil
+		return buf[:0], true
 	}
-	list, _ := s.devs.Sessions(machine)
-	return list
+	if d, ok := s.devs.(*logicalDevices); ok {
+		list, found, err := d.readSessions(machine, useLastGood)
+		if err != nil {
+			return buf[:0], false
+		}
+		if buf != nil {
+			list = append(buf[:0], list...)
+		}
+		return list, found || !d.Devices.Has(machine)
+	}
+	var list []proto.Session
+	var found bool
+	if buf == nil {
+		list, found = s.devs.Sessions(machine)
+	} else {
+		list, found = s.devs.AppendSessions(buf[:0], machine)
+	}
+	return list, found || !s.devs.Has(machine)
 }
 
 // nodeSessionsWhere are those of a machine's sessions keep accepts, copied out without the rest (Devices.SessionsWhere:

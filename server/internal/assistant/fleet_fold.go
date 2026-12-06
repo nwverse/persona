@@ -626,7 +626,7 @@ func (s *Service) foldSeedMachine(machine string) []foldEntry {
 	if !s.fleetOn() {
 		return nil
 	}
-	raw := s.nodeSessions(machine)
+	raw, _ := s.nodeSessions(machine, nil, false)
 	if len(raw) == 0 {
 		return nil
 	}
