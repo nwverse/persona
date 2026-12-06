@@ -176,7 +176,7 @@ func TestGoneCommandsUnmatchedShell(t *testing.T) {
 	started := time.Now().Add(-10 * time.Minute)
 	b1, b2 := shellTask("b1", started, out), shellTask("b2", started, out)
 	for name, rig := range map[string]func() *goneRig{
-		"a pipe": func() *goneRig { return newGoneRig(map[int]string{200: taskDir + "b1.output", 201: ""}) },
+		"a pipe (a Monitor's, an older Claude Code's)": func() *goneRig { return newGoneRig(map[int]string{200: taskDir + "b1.output", 201: ""}) },
 		"a file of its own": func() *goneRig {
 			return newGoneRig(map[int]string{200: taskDir + "b1.output", 201: "/home/me/w/build.log"})
 		},
@@ -198,6 +198,9 @@ func TestGoneCommandsUnmatchedShell(t *testing.T) {
 			r.missingFor("b3", time.Hour)
 			s := r.settle(proto.StatusIdle, b1, b2, b3)
 			wantIDs(t, "running", s.Background, "b1", "b2", "b3")
+			if _, pipe := r.shells[201]; pipe && !r.hidden[201] && r.reads != 2 {
+				t.Fatalf("a shell read is not read again: %d reads", r.reads)
+			}
 		})
 	}
 }
@@ -253,7 +256,7 @@ func TestGoneCommandsNeedOneClaude(t *testing.T) {
 	for name, claudes := range map[string][]claudeProc{
 		"none":       nil,
 		"another's":  {{pid: 100, SessionID: "s2"}},
-		"two claude": {{pid: 100, SessionID: "s1"}, {pid: 101, SessionID: "s1"}},
+		"two claude": {{pid: 101, SessionID: "s1"}, {pid: 100, SessionID: "s1"}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			r := newGoneRig(nil)
@@ -303,7 +306,7 @@ func TestTaskOutputName(t *testing.T) {
 
 func TestParseLsofNames(t *testing.T) {
 	got := parseLsofNames([]byte("p35054\nf1\nn/private/tmp/claude-501/x/tasks/bzf4gh6z4.output\np35586\nf1\nn->0x1f62fedecc846570\np9\nf1\nnpipe\n"))
-	if len(got) != 1 || got[35054] != "/private/tmp/claude-501/x/tasks/bzf4gh6z4.output" {
+	if len(got) != 3 || got[35054] != "/private/tmp/claude-501/x/tasks/bzf4gh6z4.output" || got[35586] != "" || got[9] != "" {
 		t.Fatalf("%v", got)
 	}
 }
