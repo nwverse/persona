@@ -189,7 +189,20 @@ func (m *Machine) legacyNodeUpdate(ctx context.Context, bin string, record *node
 }
 
 func (m *Machine) waitNodeIdle(ctx context.Context, handoffDeadline time.Time) error {
+	return m.waitNodeIdleWhile(ctx, handoffDeadline, nil)
+}
+
+// waitNodeIdleWhile is waitNodeIdle with goesOn, when not nil, asked before every look: errIdleWaitOver ends the wait
+// as if the node were idle, another error ends it with that error (deploy_ssh_auto.go).
+func (m *Machine) waitNodeIdleWhile(ctx context.Context, handoffDeadline time.Time, goesOn func() error) error {
 	for {
+		if goesOn != nil {
+			if err := goesOn(); errors.Is(err, errIdleWaitOver) {
+				return nil
+			} else if err != nil {
+				return err
+			}
+		}
 		handoff := !handoffDeadline.IsZero() && !time.Now().Before(handoffDeadline)
 		params := map[string]any{}
 		m.mu.Lock()

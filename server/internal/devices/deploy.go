@@ -228,7 +228,7 @@ func (m *Machine) beginDeployLocked(phase string) *deployRun {
 }
 
 func (m *Machine) endDeployLocked(err error) {
-	m.deploying, m.deployPhase = false, ""
+	m.deploying, m.deployPhase, m.deployAutoWait = false, "", false
 	if m.deployRun != nil {
 		m.deployRun.err = err
 		close(m.deployRun.done)
@@ -260,8 +260,12 @@ func (m *Machine) startDeployOf(auto bool) (*deployRun, error) {
 	}
 	m.mu.Lock()
 	if m.deploying {
+		if !auto {
+			m.takeOverAutoUpdateLocked()
+		}
 		run := m.deployRun
 		m.mu.Unlock()
+		m.d.changed()
 		return run, nil
 	}
 	blocked := m.canDeployLocked()
@@ -299,6 +303,9 @@ func (m *Machine) startDeployOf(auto bool) (*deployRun, error) {
 	}
 	m.mu.Lock()
 	if m.deploying {
+		if !auto {
+			m.takeOverAutoUpdateLocked()
+		}
 		run := m.deployRun
 		m.mu.Unlock()
 		return run, nil
@@ -307,12 +314,34 @@ func (m *Machine) startDeployOf(auto bool) (*deployRun, error) {
 	if m.info.Instance.Valid() {
 		prevInstance = m.info.Instance.ID
 	}
-	run := m.beginDeployLocked("transferring")
+	// An automatic update waits until a restart of the node would cut nothing (deploy_ssh_auto.go).
+	phase := "transferring"
+	if auto {
+		phase = "waiting_idle"
+	}
+	run := m.beginDeployLocked(phase)
+	m.deployAutoWait = auto
 	m.mu.Unlock()
 	m.d.changed()
 	target := pkg.Version
 	go func() {
 		ctx := m.d.deployContext()
+		if auto {
+			if err := m.waitIdleBeforeTransfer(ctx, target); err != nil {
+				m.mu.Lock()
+				m.endDeployLocked(err)
+				m.mu.Unlock()
+				m.d.logf("[%s] update to %s: %v", m.cfg.ID, target, err) // deferred: no outcome kept, the next connection tries again
+				m.d.changed()
+				return
+			}
+			m.mu.Lock()
+			if m.deployPhase == "waiting_idle" {
+				m.deployPhase = "transferring"
+			}
+			m.mu.Unlock()
+			m.d.changed()
+		}
 		bin, err := m.fetchDeployment(ctx, pkg) // a release's: downloaded and checked first (still "transferring")
 		if err == nil {
 			err = m.d.CheckDevelopmentTarget(ctx, pkg.development)
@@ -354,21 +383,26 @@ const deployExitWrapper = 5
 // which may run a hub or a manager too, put there since the node said what it runs). The file says which it is in
 // node-update-check; a build that does not say is personad.
 func deployScript(bin string, personaNode bool) string {
-	target := remoteShellPath(bin)
 	keep := ""
 	if personaNode {
 		keep = `if [ -e "$b" ] && ! "$b" node-update-check 2>/dev/null | grep -q '"program":"persona-node"'; then rm -f "$b.new"; ` +
 			`echo "$b is personad, which may run a hub or a manager too: not replacing it with persona-node" >&2; exit 3; fi; `
 	}
-	legacy := shellQuote(compat.DaemonBinary)
-	return posixCommand("set -e; b=" + target + `; mkdir -p -- "$(dirname -- "$b")"; d=$(cd -P -- "$(dirname -- "$b")" && pwd); b="$d/${b##*/}"; ` +
-		`if [ -L "$b" ]; then case "${b##*/}:$(readlink "$b")" in ` + legacy + `:personad|` + legacy + `:"$d/personad") b="$d/personad";; *) exit ` +
-		strconv.Itoa(deployExitWrapper) + `;; esac; fi; gzip -dc > "$b.new"; chmod 755 "$b.new"; ` + keep +
+	return posixCommand("set -e; " + resolveDeployTarget(bin) + `gzip -dc > "$b.new"; chmod 755 "$b.new"; ` + keep +
 		`if ! "$b.new" version >/dev/null; then rm -f "$b.new"; echo "$b failed its staged version check: keeping the current binary and node" >&2; exit 4; fi; ` +
 		`if [ -f "$b" ] && [ "$(head -c 2 "$b")" = '#!' ]; then rm -f "$b.new"; ` +
 		`echo "$b is a script, not personad: not replacing it (update the personad it runs instead)" >&2; exit ` + strconv.Itoa(deployExitWrapper) + `; fi; ` +
 		`if [ -f "$b" ]; then ln -f "$b" "$b.prev" 2>/dev/null || cp -p "$b" "$b.prev"; fi; ` +
 		`mv "$b.new" "$b"; ` + reloadLegacyResident)
+}
+
+// resolveDeployTarget is the start of a script that sets b to the file a deploy of bin writes: its directory made and
+// resolved, and an old daemon name that links to personad taken as personad; any other link exits deployExitWrapper.
+func resolveDeployTarget(bin string) string {
+	legacy := shellQuote(compat.DaemonBinary)
+	return "b=" + remoteShellPath(bin) + `; mkdir -p -- "$(dirname -- "$b")"; d=$(cd -P -- "$(dirname -- "$b")" && pwd); b="$d/${b##*/}"; ` +
+		`if [ -L "$b" ]; then case "${b##*/}:$(readlink "$b")" in ` + legacy + `:personad|` + legacy + `:"$d/personad") b="$d/personad";; *) exit ` +
+		strconv.Itoa(deployExitWrapper) + `;; esac; fi; `
 }
 
 // Capable nodes use update RPC directly. Older installations check their
@@ -493,7 +527,12 @@ func (m *Machine) deploy(ctx context.Context, bin, target string) error {
 	if err := sshInstall(ctx, host, remote, bin, isPersonaNodeBuild(bin) && !update.IsDeviceFile(remote)); err != nil {
 		return err
 	}
-	return m.waitDeployedFrom(ctx, target, base)
+	m.waitIdleBeforeRestart(ctx) // an automatic update's second look (deploy_ssh_auto.go)
+	err = m.waitDeployedFrom(ctx, target, base)
+	if err != nil && m.rollBackMissedReturn(ctx, host, remote, target) {
+		return rolledBackErr(err)
+	}
+	return err
 }
 
 // deployHost is the ssh host a deploy reaches m by: its ssh_host, else its id.
@@ -677,7 +716,8 @@ func (d *Devices) updateNodes(ctx context.Context) {
 		}
 		for i := 0; i < 500; i++ { // cap fleet serialization per machine so one slow update does not block the rest
 			m.mu.Lock()
-			busy := m.deploying
+			// A machine waiting for idle (deploy_ssh_auto.go) can wait long: the others go meanwhile.
+			busy := m.deploying && !(m.deployAutoWait && m.deployPhase == "waiting_idle")
 			m.mu.Unlock()
 			if !busy {
 				break

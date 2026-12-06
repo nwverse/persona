@@ -139,6 +139,7 @@ type Machine struct {
 	deploySource         string
 	deployVersion        string
 	deployRun            *deployRun
+	deployAutoWait       bool // an automatic update over ssh or tailcat waits for idle; a Redeploy clears it (deploy_ssh_auto.go)
 	deployWatch          *nodeDeployWatch
 	switching            switchingQueue // bounded session.send queue during switching handover window (deploy_rpc.go)
 	updateHandoff        bool           // grace expired while waiting for idle: no new headless turns until the update settles
