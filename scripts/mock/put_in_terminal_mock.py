@@ -2,16 +2,16 @@
 
 MOCK_PUT_IN_TERMINAL=1 (with MOCK_HOME_TERMINAL=1 and its MOCK_TERMINAL_* switches, for My terminals): Persona's
 conversation ends with a question and a reply that has four code blocks: a one-line bash command, a console block whose
-lines carry the `$ ` prompt, a zsh loop of several lines and a Python one (no terminal for it). An Agents chat on the
-server ("Run the docs site", in ~/persona) has the same reply, so Put in terminal opens a new tab of My terminals in that
-folder. /mock/say?preset=put_in_terminal&stream=1&upto=N streams a reply with one bash block and leaves it open (its
+commands carry the `$ ` prompt with a line of output under them, a zsh loop of several lines and a Python one (no
+terminal for it). An Agents chat on the server ("Run the docs site", in ~/persona) has the same reply, so Put in terminal
+opens a new tab of My terminals in that folder. /mock/say?preset=put_in_terminal&stream=1&upto=N streams a reply with one bash block and leaves it open (its
 blocks offer nothing until it is written); without `upto` it finishes. Made-up content.
 """
 import os
 
 MODE = os.environ.get("MOCK_PUT_IN_TERMINAL", "")
 HELP = ("MOCK_PUT_IN_TERMINAL=1  Persona's conversation and an Agents chat on the server (in ~/persona) end with a reply "
-        "with bash, console (with prompts), multi-line zsh and Python blocks; /mock/say?preset=put_in_terminal streams one "
+        "with bash, console (prompts and output), multi-line zsh and Python blocks; /mock/say?preset=put_in_terminal streams one "
         "(Put in terminal, #24423)")
 
 QUESTION = "How do I run the docs site on my computer?"
@@ -28,6 +28,8 @@ Then start it from the docs folder:
 ```console
 $ cd docs
 $ npm run dev
+
+  Local: http://localhost:5173/
 ```
 
 If old logs fill the folder, this packs each one first:

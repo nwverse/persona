@@ -58,7 +58,9 @@ class PutInTerminalMockTest(unittest.TestCase):
     def test_the_reply_has_each_kind_of_block(self):
         blocks = dict(fences(m.REPLY))
         self.assertEqual(list(blocks), ["bash", "console", "zsh", "python"])
-        self.assertTrue(all(line.startswith("$ ") for line in blocks["console"].splitlines()))
+        lines = [line for line in blocks["console"].splitlines() if line.strip()]
+        self.assertEqual([line for line in lines if line.startswith("$ ")], ["$ cd docs", "$ npm run dev"])
+        self.assertTrue(any(not line.startswith("$ ") for line in lines))  # output, which is not typed
         self.assertGreater(len(blocks["zsh"].splitlines()), 1)
         self.assertEqual([lang for lang, _ in fences(m.STREAMED)], ["bash"])
 

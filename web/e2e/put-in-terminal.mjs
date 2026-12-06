@@ -14,7 +14,7 @@
 // arrives there as one bracketed paste with no CR after it: nothing ran, and a toast says where it went and to press
 // Enter (on a phone: tap ⏎). Persona's own chat then puts its bash command in that same shell without asking the hub for
 // another, with no CR at all. Settings › General › Agent preferences has the switch, and with it off no block offers it. Once (1280, light):
-// the console block arrives without its prompts; a reply still being written offers nothing until it is written; a device
+// the console block arrives without its prompts or its output; a reply still being written offers nothing until it is written; a device
 // without full access (a watch's token) is never offered it. Nothing scrolls sideways.
 // --mode old (MOCK_HOME_TERMINAL=old: a hub from before My terminals): no block offers it.
 // Prints one line per run and a verdict; exits 1 on a failure. A 300-second watchdog bounds the run.
@@ -214,14 +214,14 @@ try {
       assert.deepEqual(after.ran, [], "nothing ran");
 
       if (first) {
-        // ── the console block: its prompts are not typed ──
+        // ── the console block: its prompts and its output are not typed ──
         await chat(page, PERSONA, { offered: true });
         const before = (await typedInto("pane:w9:p1", mark)).length;
         await press(page, phone, block(page, "$ cd docs").getByRole("button", { name: PUT }));
         await page.waitForURL(`**${SHELL}`, { timeout: 15000 });
         await toast.first().waitFor({ timeout: 15000 });
         await onScreen(page, "npm run dev");
-        assert.equal((await typedInto("pane:w9:p1", mark)).slice(before), "\x1b[200~cd docs\rnpm run dev\x1b[201~", "without the prompts");
+        assert.equal((await typedInto("pane:w9:p1", mark)).slice(before), "\x1b[200~cd docs\rnpm run dev\x1b[201~", "without the prompts or the output");
         assert.deepEqual((await mock("/mock/home_terminal")).ran, [], "nothing ran");
 
         // ── a reply still being written offers nothing until it is written ──

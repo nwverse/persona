@@ -29,32 +29,39 @@ export const PUT_LIMIT = 16 * 1024;
 
 /** Blocks that show a session (prompts, and the output under them) rather than bare commands. */
 const SESSION_LANGUAGES = new Set(["console", "shell-session", "shellsession"]);
-/** A command's prompt at the start of its line ("$ ", "% ", "# "; alone on a line too). */
-const PROMPT = /^[$%#](?: |$)/;
+/** A user's prompt at the start of a line ("$ ", "% "; alone on a line too). */
+const USER_PROMPT = /^[$%](?: |$)/;
+/** Root's prompt ("# "), which is also how a comment starts. */
+const ROOT_PROMPT = /^#(?: |$)/;
 /** A command going on over the next line ("> " under a prompted line). */
 const CONTINUATION = /^>(?: |$)/;
 
+/** The lines that carry `prompt`, and the "> " lines right under them, without it; and whether any other line has text. */
+function prompted(lines: readonly string[], prompt: RegExp): { commands: string[]; other: boolean } {
+  const commands: string[] = [];
+  let other = false;
+  let open = false; // the line above is a command, which a "> " line continues
+  for (const line of lines) {
+    const command: boolean = (open && CONTINUATION.test(line)) || (prompt.test(line) && line.slice(2).trim() !== "");
+    if (command) commands.push(line.slice(2));
+    else if (line.trim()) other = true;
+    open = command;
+  }
+  return { commands, other };
+}
+
 /**
- * A console block's commands without their prompts, when every command line in it has one: each non-blank line starts
- * with "$ ", "% " or "# ", or with "> " right under such a line (its continuation). A block where any line has none is
- * left as written: that line may be output, or a command written without its prompt (or "# " a comment), and nothing
- * is guessed.
+ * A console block's commands without their prompts, as a session shows them. With a user's prompt ("$ ", "% ") on any
+ * line, the prompted lines and their "> " continuations are the commands, and every other line goes: the output under a
+ * command, a blank line, or a "# " comment (never a root prompt beside a user's). Root's "# " is taken for a prompt only
+ * when every line with text has it (or continues one): a "# " line beside bare lines may as well be a comment over a
+ * command written without a prompt, so that block is left as written, as is one with no prompt at all.
  */
 export function withoutPrompts(text: string): string {
-  const out: string[] = [];
-  let open = false; // the line above is a command, which a "> " line continues
-  for (const line of text.split("\n")) {
-    if (!line.trim()) {
-      out.push(line);
-      open = false;
-    } else if (PROMPT.test(line) || (open && CONTINUATION.test(line))) {
-      out.push(line.slice(2));
-      open = true;
-    } else {
-      return text;
-    }
-  }
-  return out.join("\n");
+  const lines = text.split("\n");
+  if (lines.some((l) => USER_PROMPT.test(l))) return prompted(lines, USER_PROMPT).commands.join("\n");
+  const root = prompted(lines, ROOT_PROMPT);
+  return root.commands.length && !root.other ? root.commands.join("\n") : text;
 }
 
 export type Prepared = { text: string; lines: number } | { refused: "empty" | "too_long" };
@@ -66,15 +73,20 @@ const trimLines = (s: string) => s.replace(/^(?:[ \t]*\n)+/, "").replace(/\s+$/,
  * The text a shell code block puts in a terminal. Line ends become LF; ESC and every other C0 control but tab and newline
  * go (with DEL and the C1 controls), so nothing in it reaches the terminal as a key or an escape sequence (or ends a
  * bracketed paste early); the blank lines around it and the newline that ends it go, so nothing pressed Enter; a
- * console block loses its prompts (withoutPrompts). Refused when nothing is left, or past PUT_LIMIT.
+ * console block keeps only its commands, without their prompts (withoutPrompts); a command of one line has its tabs as
+ * spaces. Refused when nothing is left, or past PUT_LIMIT.
  */
 export function terminalText(raw: string, lang: string): Prepared {
   // eslint-disable-next-line no-control-regex -- the controls are what goes
   let text = trimLines(raw.replace(/\r\n?/g, "\n").replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g, ""));
   if (SESSION_LANGUAGES.has(lang.toLowerCase())) text = trimLines(withoutPrompts(text));
   if (!text) return { refused: "empty" };
+  const lines = text.split("\n").length;
+  // one line is typed as keys, not as a bracketed paste (lib/terminal.ts pasteBytes), and a tab there is the shell's
+  // completion, which could change the command before it is seen: it goes in as a space
+  if (lines === 1) text = text.replace(/\t/g, " ");
   if (new TextEncoder().encode(text).length > PUT_LIMIT) return { refused: "too_long" };
-  return { text, lines: text.split("\n").length };
+  return { text, lines };
 }
 
 // ── shells ───────────────────────────────────────────────

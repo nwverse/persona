@@ -1,6 +1,6 @@
 // Put in terminal's rules (lib/put-in-terminal.ts, docs/web/web.md "Put in terminal"): which code blocks offer it, the
-// text that goes in (controls out, never a newline at its end, prompts only when every command line has one, 16 KB), which
-// shell takes it, and when the Terminal page types it.
+// text that goes in (controls out, never a newline at its end, a console block's commands without prompts or output,
+// 16 KB), which shell takes it, and when the Terminal page types it.
 import { describe, expect, it } from "vitest";
 import { isShellLanguage } from "../ui/code-terminal";
 import type { HomeRecency } from "./home-terminal";
@@ -53,28 +53,45 @@ describe("terminalText", () => {
   });
 
   it("drops ESC and every other control but tab and newline", () => {
-    const raw = "echo \u001b[31mred\u001b[0m\u0007\u0000\tdone\u007f\u009b2J\u0008\n";
-    expect(terminalText(raw, "bash")).toEqual({ text: "echo [31mred[0m\tdone2J", lines: 1 });
+    const raw = "echo \u001b[31mred\u001b[0m\u0007\u0000\tdone\u007f\u009b2J\u0008\nls";
+    expect(terminalText(raw, "zsh")).toEqual({ text: "echo [31mred[0m\tdone2J\nls", lines: 2 });
     // a block cannot end a bracketed paste early
     const out = terminalText("ls\u001b[201~\nrm -rf x", "zsh");
     expect("text" in out && out.text.includes("\u001b")).toBe(false);
   });
 
-  it("strips a console block's prompts when every command line has one", () => {
+  it("keeps a one-line command's tabs as spaces: a tab typed there is the shell's completion", () => {
+    expect(terminalText("for f in a b;\tdo echo $f; done\n", "bash")).toEqual({ text: "for f in a b; do echo $f; done", lines: 1 });
+    // several lines go as one bracketed paste, where a tab is text
+    expect(terminalText("cat <<-EOF\n\thi\n\tEOF", "zsh")).toEqual({ text: "cat <<-EOF\n\thi\n\tEOF", lines: 3 });
+  });
+
+  it("keeps a console block's commands without their prompts", () => {
     expect(terminalText("$ npm install\n$ npm test\n", "console")).toEqual({ text: "npm install\nnpm test", lines: 2 });
     expect(terminalText("% brew update\n", "shell-session")).toEqual({ text: "brew update", lines: 1 });
-    expect(terminalText("# apt update\n", "shellsession")).toEqual({ text: "apt update", lines: 1 });
+    expect(terminalText("# apt update\n# apt install -y curl\n", "shellsession")).toEqual({ text: "apt update\napt install -y curl", lines: 2 });
     // a continuation under its prompt
     expect(terminalText("$ for f in *; do\n>   echo $f\n> done\n", "console")).toEqual({ text: "for f in *; do\n  echo $f\ndone", lines: 3 });
     // blank lines between commands
-    expect(terminalText("$ cd app\n\n$ make\n", "console")).toEqual({ text: "cd app\n\nmake", lines: 3 });
+    expect(terminalText("$ cd app\n\n$ make\n", "console")).toEqual({ text: "cd app\nmake", lines: 2 });
   });
 
-  it("leaves a console block as written when a line has no prompt (output, or a command written without one)", () => {
-    expect(terminalText("$ node --version\nv20.1.0\n", "console")).toEqual({ text: "$ node --version\nv20.1.0", lines: 2 });
+  it("drops a session's output: only the prompted lines are commands", () => {
+    expect(terminalText("$ node --version\nv20.1.0\n", "console")).toEqual({ text: "node --version", lines: 1 });
+    expect(terminalText("$ cd docs\n$ npm run dev\n\n> docs@1.0.0 dev\n> vite\n\n  Local: http://localhost:5173/\n", "console"))
+      .toEqual({ text: "cd docs\nnpm run dev", lines: 2 });
+    // "> " with no command above it is output, not a continuation
+    expect(withoutPrompts("> quoted\n$ ls")).toBe("ls");
+  });
+
+  it("takes a \"# \" line beside \"$ \" prompts for a comment, never for a command", () => {
+    expect(terminalText("$ ls\n# clean up old builds\n$ rm -rf build\n", "console")).toEqual({ text: "ls\nrm -rf build", lines: 2 });
+    expect(terminalText("# install deps\n$ npm install\n", "console")).toEqual({ text: "npm install", lines: 1 });
+  });
+
+  it("leaves a block as written when its \"# \" lines may be comments over bare commands, or it has no prompt", () => {
     expect(terminalText("# install\nnpm install\n", "console")).toEqual({ text: "# install\nnpm install", lines: 2 });
-    // "> " with no command above it is not a continuation
-    expect(withoutPrompts("> quoted\n$ ls")).toBe("> quoted\n$ ls");
+    expect(terminalText("npm install\nnpm test\n", "console")).toEqual({ text: "npm install\nnpm test", lines: 2 });
   });
 
   it("strips prompts only in console blocks: a bash block's $ is the command's", () => {
