@@ -1,4 +1,6 @@
 {
+  "detail_notes": "メモ",
+  "detail_instructions": "作業の指示",
   "deliverables_title": "成果物",
   "reopened": "ToDoを再開しました",
   "completed": "ToDoを完了しました",
@@ -96,6 +98,9 @@
   "chose": "選択：",
   "reason": "理由：",
   "superseded": "変更済み",
+  "covered_by_todo": "「{title}」で対応済み",
+  "covered_by_other": "別のタスクで対応済み",
+  "open_covering_todo": "タスクを開く",
   "supersedes": "「{choice}」を変更",
   "supersede": "変更",
   "more": "その他",

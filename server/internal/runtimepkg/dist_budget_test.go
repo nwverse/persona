@@ -236,7 +236,14 @@ func TestDistBudget(t *testing.T) {
 	// The 2026-12-05/06 Antigravity merge wave (through main 0e39288dc4) makes the generated package set measure
 	// 419,161 B with the releasecheck tag, reproduced locally and in cli-web-release run 47623937617 (v0.10.1);
 	// raise the budget to the measured size rather than weakening the gate (#24179).
-	const budget = 419_161
+	// Hydrating OpenCode 2.4+ assistant message parts from `session_part` (opencode/lib/map.js, opencode.js,
+	// companion.js; #24280) adds 1,177 B (419,161 B -> 420,338 B).
+	// Replacing stale globalThis.__personaOpencode.host across plugin module hot-reloads (opencode/index.js; #24300)
+	// adds 65 B (420,338 B -> 420,403 B).
+	// Excluding downstream-archived Antigravity Desktop trajectories via bounded GetConversation checks
+	// (antigravity/lib/desktop.js) and filtering archived OpenCode rows in pinned/createdSessions fallbacks
+	// (opencode/lib/opencode.js; #23113) adds 855 B (420,403 B -> 421,258 B).
+	const budget = 421_258
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {

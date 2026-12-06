@@ -135,6 +135,144 @@ export interface LinkPair {
   command: string;
 }
 
+export type DeviceSharingIneligibleReason =
+  | "answer_only_credential"
+  | "link_credential"
+  | "peer_credential"
+  | "extension_credential"
+  | "pair_credential"
+  | "master_credential"
+  | "restricted_credential"
+  | "other_authority"
+  | "revoked"
+  | string;
+
+export interface DeviceSharingOwner {
+  owner_subject: string | null;
+  binding_revision: number;
+  revoked: boolean;
+  enrollable: boolean;
+  ineligible_reason?: DeviceSharingIneligibleReason;
+}
+
+export interface OwnerSubject {
+  owner_subject: string;
+  label: string;
+  revision: number;
+}
+
+export interface DeviceOwnerBinding {
+  credential_id: string;
+  owner_subject: string | null;
+  binding_revision: number;
+  revoked: boolean;
+}
+
+export interface AdminOwnerDevice {
+  credential_id: string;
+  name: string;
+  kind: string;
+  role: string;
+  status: "active" | "revoked" | string;
+  binding_revision: number;
+  last_seen?: string;
+  revoked_at?: string;
+}
+
+export interface AdminOwnerSession {
+  machine_id: string;
+  machine_name: string;
+  session_id: string;
+  title: string;
+  updated_at?: string;
+  owner_revision: number;
+  attributed_at?: string;
+}
+
+export interface AdminOwnerShare {
+  share_id: string;
+  machine_id: string;
+  machine_name: string;
+  session_id: string;
+  session_title: string;
+  status: "active" | "revoked" | "expired" | string;
+  publication_status: "frozen" | "live" | "paused" | string;
+  selection_count: number;
+  include_future: boolean;
+  show_tools: boolean;
+  created_at: string;
+  expires_at: string;
+}
+
+export interface AdminOwnerSubjectDetail {
+  owner_subject: string;
+  label: string;
+  revision: number;
+  devices: AdminOwnerDevice[];
+  sessions: AdminOwnerSession[];
+  shares: AdminOwnerShare[];
+}
+
+export interface AdminOwnerOverviewResponse {
+  subjects: AdminOwnerSubjectDetail[];
+  inventory_partial?: boolean;
+}
+
+export interface AdminSessionMachine {
+  id: string;
+  name: string;
+  online: boolean;
+}
+
+export interface AdminSessionRow {
+  machine_id: string;
+  machine_name: string;
+  session_id: string;
+  title: string;
+  agent?: string;
+  agent_label?: string;
+  status?: string;
+  cwd?: string;
+  updated_at?: string;
+  owner_subject: string | null;
+  owner_label?: string;
+  owner_revision: number;
+  attributed_at?: string;
+}
+
+export interface AdminSessionsResponse {
+  machine?: AdminSessionMachine;
+  sessions: AdminSessionRow[];
+  total: number;
+  inventory_partial?: boolean;
+}
+
+export interface OwnershipInspectionMessage {
+  message_id: string;
+  role: "user" | "assistant" | string;
+  text: string;
+}
+
+export interface OwnershipInspection {
+  verification_id: string;
+  verification_version: string;
+  incarnation: string;
+  owner_subject: string | null;
+  owner_revision: number;
+  source_kind: string;
+  complete: boolean;
+  message_count: number;
+  preview: OwnershipInspectionMessage[];
+  expires_at: string;
+}
+
+export interface SessionAttributionResult {
+  owner_subject: string;
+  owner_revision: number;
+  incarnation: string;
+  audit_id: string;
+}
+
 export interface Device {
   id: string;
   name: string;
@@ -144,6 +282,7 @@ export interface Device {
   last_seen?: string;
   revoked_at?: string;
   machine_id?: string;
+  sharing_owner?: DeviceSharingOwner;
 }
 
 export interface PhonePair {
