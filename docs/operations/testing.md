@@ -361,20 +361,29 @@ repair worker may not edit baselines (`docs/operations/main-verification.md`), s
   itself and holds the domain counts more strictly: every count, one the merge base's baseline lacks included, may not
   rise above its count at the merge base, and a name or allowance its lists add over the merge base's, or a count line
   raised or added so that it gives more room than there, fails unless it followed code that moved
-  (`scripts/test/name_freezes.py moves`; `docs/server/architecture.md` "The rules and their checks").
+  (`scripts/test/name_freezes.py moves`; `docs/server/architecture.md` "The rules and their checks"). A record a move
+  exports, a struct type with an unexported name or no exported field that moved into another of those packages, moves
+  with its code, less the records the move unexported; a new record does not.
   check-fast's diff mode sets it to its merge base for the repo-wide guards, while the hosted server lane, a shallow
-  clone without it, holds them to the baseline only.
+  clone without it, holds them to the baseline only. At merge time `changed_ratchets.py` holds the domain baseline to
+  the same carry, counted on the merge by `merge-pr.sh`'s own copy of archguard (`TestDomainCarry`), when the change
+  moved .go files between packages and raises or adds one of their record lines: those lines may rise together by what
+  the moves carried and no more, the records the merge's code counts there may not pass the base's count and that
+  carry, and they take no allowance the base's lines do not give them. Every other line still never rises.
 - **With no base, only the baseline holds**, so a full-tree run on `main` checks only `count > baseline`. There is no fallback to
   the clone's `origin/main`: it is only as fresh as the last fetch, and main verification pins `HEAD` by SHA without moving it
   (`docs/operations/main-verification.md`), so right after a merge it usually names the parent and would hold the merged files to
   the parent's counts, a limit `merge-pr.sh` does not apply. A hosted run on `main` gets `origin/main` of its own fresh clone, so
   its merge base is `HEAD`. The never-raise checks on the baseline files themselves keep their defaults (the clone's default
   branch for the sleep ratchet, `origin/main` for the prompt-language ratchet). The other ratchets inside `go test`, vitest and the
-  Android scripts know no base and check only the baseline, as does `changed_ratchets.py` at merge time.
+  Android scripts know no base and check only the baseline, as does `changed_ratchets.py` at merge time but for the
+  records of packages a change moved .go files between (above).
 - **Merge time does not hold a file to its merge-base count.** `scripts/hooks/merge-pr.sh` (through `changed_ratchets.py`, which
   covers the sleep and web font ratchets) refuses a merge that raises a count above its baseline, but one that raises a count back
   into the room a fall left merges. check-fast's diff mode refuses that for the sleep ratchet; for the web font and prompt-language
-  ratchets only a hosted run on the branch or a run with `--base` does. A merge-time refusal is a separate change.
+  ratchets only a hosted run on the branch or a run with `--base` does. A merge-time refusal is a separate change. The one
+  exception is the domain record count of packages a change moved .go files between, held at merge time to the base's count and
+  the carry when their lines rise (above).
 - **Lowering is tidying anyone can run.** `python3 scripts/ci/lower_baselines.py` runs each ratchet's own update (all of the table
   but the Inbox book readers, a Go literal lowered by hand) and keeps the result only if it lowered: no raised number, no new entry, no new file (a removed entry or file is a count gone to zero). A ratchet whose
   update fails, or would raise or add (a count above its baseline, the web font's moved file, a prompt-size move between pieces), is
@@ -1459,7 +1468,7 @@ only if the file keeps growing by more than about 150 lines a week without new s
 New-user onboarding states ([onboarding.md](../assistant/onboarding.md) 4.4–4.6, section 5) share these fixtures across web Playwright, Android and iOS / Mac screenshots. Start with `MOCK_READINESS=<scenario>`:
 adds `assistant_readiness`, `machines_add`, `machine_trust`, `builtin_presets`, `launcher_auto_name` to `features`; `GET /api/v1/assistant/readiness[?probe=1]`, `POST …/readiness/dismiss`,
 `POST /api/v1/assistant/warm` (with `readiness`) return hub-shaped data/text (read `server/internal/i18n/locales`, using `Accept-Language`, Chinese if absent).
-`POST /api/v1/assistant/conversations` rejects with scenario codes; `GET /api/v1/launchers/presets` lists built-in providers (directly from `server/internal/assistant/presets_builtin.json`), then mock plugin presets.
+`POST /api/v1/assistant/conversations` rejects with scenario codes; `GET /api/v1/launchers/presets` lists built-in providers (directly from `server/internal/assistant/models/presets_builtin.json`), then mock plugin presets.
 Add/confirm computer (`MOCK_ADD_COMPUTER`) is enabled too; readiness follows machines: in `zero`, add, wait for connection, confirm, then `computer` becomes `ok`.
 
 | Scenario | Computer | Readiness | Start chat |
@@ -1952,7 +1961,7 @@ Inspect simulator logs for missing `DemoHub` APIs:
 Dedicated loopback mock: `python3 scripts/mock/assistant_views_hub.py --port 0 --port-file /tmp/view-hub.port`, system-assigned port; read/pass
 `TEST_RUNNER_PERSONA_MOCK_HUB=http://127.0.0.1:<port> xcodebuild test … -only-testing:PersonaUITests/AssistantLiveViewTests`.
 Fixtures `schema/extension/examples/assistant/progress.json`, `progress-updated.json`: initial version 1, `POST /mock/views/update` pushes 2,
-`POST /mock/views/stale` pushes 1 without changing latest snapshot. Actual App checks progress updates in place, one feed row, stale cannot overwrite; light/dark with inspected shots.
+`POST /mock/views/stale` pushes 1 without changing latest snapshot, `POST /mock/views/pin` pushes 2 pinned to the top, with a leading status line and counts, `POST /mock/views/pin-long` the same with its steps listed five times, longer than the open card's share of the page, and `POST /mock/views/pin-new` a newer card that takes the pin (`AssistantPinnedCardTests`, #23000). Actual App checks progress updates in place, one feed row, stale cannot overwrite; light/dark with inspected shots.
 
 `AssistantViewsStoreTests` checks hub-group/chat isolation, monotonic versions, create/snapshot reorder, invalid ownership, reconnect, stale requests after switch, old hub without views.
 `AssistantViewActionStateTests` checks revision ordering of `view_actions`/`assistant_view_action`, preserving selected content/answered state, old formats/other-event action fields, reconnect send recovery.
