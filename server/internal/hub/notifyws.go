@@ -64,6 +64,9 @@ func (h *Hub) notifyDoneUnder(owner, kind, machineID, machine, sessionID, title,
 		p := withInterruption(donePayloadIn(l, machineID, machine, sessionID, title, text), summaryInterruption(policy))
 		if recordingID != "" {
 			p["recording_id"] = recordingID
+			if aps, ok := p["aps"].(map[string]any); ok && strings.HasPrefix(policy.relatedKey, assistantwire.MeetingReminderKeyPrefix) {
+				aps["category"] = assistantwire.MeetingReminderCategory // a meeting reminder: the iPhone offers End on it (#22604)
+			}
 		}
 		if policy.link != "" {
 			p["link"] = policy.link // the page it opens (#19126); an app that does not know it opens what it did
@@ -241,10 +244,10 @@ func (h *Hub) notifyWSFrom(manager, kind string, build localized, wants func(Not
 		now, loc = h.push.now(), h.userLocation()
 	}
 	hushAll := rule == quietHushAll || h.push.attentionHushes() // the stricter of quiet mode and quiet hours
-	wantsOn := func(device string) (ok, quiet bool) {
+	wantsOn := func(device, credential string) (ok, quiet bool) {
 		prefs := defaultPrefs()
 		if h.push != nil {
-			prefs = h.push.prefs(device)
+			prefs = h.push.notifyPrefs(device, credential)
 		}
 		if prefs.mutes(manager) || wants != nil && !wants(prefs) {
 			return false, false
@@ -277,7 +280,7 @@ func (h *Hub) notifyWSFrom(manager, kind string, build localized, wants func(Not
 			continue
 		}
 		reach.reachable++
-		ok, quiet := wantsOn(c.device)
+		ok, quiet := wantsOn(cmp.Or(c.pushDevice, c.helloDevice()), c.device)
 		if !ok {
 			continue
 		}
@@ -295,7 +298,7 @@ func (h *Hub) notifyWSFrom(manager, kind string, build localized, wants func(Not
 		if live[device] && (event.deliveryID == "" || !replaySockets[device]) {
 			continue
 		}
-		ok, quiet := wantsOn(device)
+		ok, quiet := wantsOn("", device)
 		if !ok {
 			continue
 		}
@@ -323,7 +326,7 @@ func (h *Hub) notifyWSFrom(manager, kind string, build localized, wants func(Not
 			continue
 		}
 		reach.reachable++
-		ok, quiet := wantsOn(s.Device)
+		ok, quiet := wantsOn(s.Device, s.Credential)
 		if !ok {
 			continue
 		}
