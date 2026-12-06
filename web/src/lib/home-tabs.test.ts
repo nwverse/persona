@@ -49,7 +49,7 @@ describe("what closing a tab stops", () => {
     // a tab split in two: one pane busy is enough
     expect(closeStops(listing([pane(1, 1), pane(2, 1, { foreground: "/usr/bin/htop" })]), "w9:t1")).toEqual({ program: "htop" });
     // an Agent in the tab, and a pane that does not say what runs there: asked too
-    expect(closeStops(listing([pane(1, 1), pane(2, 1, { agent: "claude", foreground: "node" })]), "w9:t1")).toEqual({ program: "claude" });
+    expect(closeStops(listing([pane(1, 1), pane(2, 1, { agent: "claude", foreground: "node" })]), "w9:t1")).toEqual({ agent: "claude" });
     expect(closeStops(listing([pane(1, 1, { foreground: undefined })]), "w9:t1")).toEqual({ program: "" });
     // only the home space's panes count (w1's vim is another space's, under a tab id that looks alike)
     expect(closeStops(listing([pane(1, 1)]), "w9:t1")).toBeNull();
@@ -95,12 +95,18 @@ describe("the strip with the edits under way", () => {
 });
 
 describe("the name a rename sends", () => {
-  it("trims it, sends nothing for an empty or unchanged one, and keeps it within the hub's limit", () => {
+  it("makes it one line as the computer keeps it, sends nothing for an empty or unchanged one, and keeps it within the computer's limit", () => {
     expect(nextTabName("  logs ", "shell")).toBe("logs");
+    // the computer keeps runs of whitespace as one space: the name shown at once is the one the next listing says
+    expect(nextTabName("my   logs", "shell")).toBe("my logs");
+    expect(nextTabName("my\tlogs\n", "shell")).toBe("my logs");
+    expect(nextTabName("my  logs", "my logs")).toBeNull();
     expect(nextTabName("", "shell")).toBeNull();
     expect(nextTabName("   ", "shell")).toBeNull();
     expect(nextTabName(null, "shell")).toBeNull();
     expect(nextTabName("shell ", "shell")).toBeNull();
     expect([...nextTabName("日".repeat(100), "shell")!].length).toBe(TAB_NAME_MAX);
+    // cut at the limit where a space falls: no space left at its end
+    expect(nextTabName(`${"a".repeat(79)} b`, "shell")).toBe("a".repeat(79));
   });
 });

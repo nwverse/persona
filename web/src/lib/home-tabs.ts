@@ -19,15 +19,18 @@ export function programName(foreground: string | undefined): string {
 /** Whether the program in front is a plain shell at its prompt (unknown is not: it may be anything). */
 export const isShellProgram = (foreground: string | undefined) => SHELL_PROGRAMS.includes(programName(foreground).toLowerCase());
 
+/** What closing a tab stops: an Agent (`agent`, its kind as the node reports it, which the page names as the app does)
+ *  or a program in front (`program`, "" when a pane does not say what runs there). */
+export type TabStops = { agent: string } | { program: string };
+
 /** What closing tab `tabId` of the home space would stop. null: nothing, every pane in it is a shell at its prompt (or
- *  the tab is not listed), so it closes at once. Else `program`: the first that is not a shell, an Agent's kind or the
- *  program in front ("" when a pane does not say what runs there), and the page asks first. */
-export function closeStops(resp: PanesResponse | undefined, tabId: string): { program: string } | null {
+ *  the tab is not listed), so it closes at once. Else the first pane's that is not a shell, and the page asks first. */
+export function closeStops(resp: PanesResponse | undefined, tabId: string): TabStops | null {
   const found = homeSpace(resp);
   if (!found) return null;
   for (const p of found.host.panes ?? []) {
     if (p.workspace_id !== found.space.id || p.tab_id !== tabId) continue;
-    if (p.agent) return { program: p.agent };
+    if (p.agent) return { agent: p.agent };
     if (!isShellProgram(p.foreground)) return { program: programName(p.foreground) };
   }
   return null;
@@ -79,13 +82,16 @@ export function stripShells(shells: readonly HomeShell[], mid: string, edits: Ta
   return out;
 }
 
-/** A name for a tab as the hub takes it: trimmed, 1–80 characters (`tabs/rename`). null: none to send (empty, or the
- *  name it has). */
+/** One line: runs of spaces, tabs and newlines made one space, and none at either end. */
+const oneLine = (s: string) => s.split(/\s+/).filter(Boolean).join(" ");
+
+/** A name for a tab as the computer keeps it (`tabs/rename`): one line, its runs of whitespace one space, 1–80
+ *  characters. Shown at once, it is the name the next listing says. null: none to send (empty, or the name it has). */
 export function nextTabName(typed: string | null | undefined, current: string): string | null {
-  const name = (typed ?? "").trim();
-  if (!name || name === current.trim()) return null;
-  return [...name].slice(0, TAB_NAME_MAX).join("");
+  const name = oneLine(typed ?? "");
+  if (!name || name === oneLine(current)) return null;
+  return [...name].slice(0, TAB_NAME_MAX).join("").trimEnd();
 }
 
-/** The longest tab name the hub takes (server/internal/hub/panes.go `tabs/rename`, herdr's own limit). */
+/** The longest tab name the computer takes (server/internal/node/panes_actions.go `maxLabel`; the hub passes it on). */
 export const TAB_NAME_MAX = 80;

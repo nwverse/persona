@@ -8,6 +8,7 @@
 // lib/home-tabs.ts.
 import { useCallback, useEffect, useMemo, useRef, useState, type Dispatch, type MouseEvent, type PointerEvent, type SetStateAction } from "react";
 import { t } from "../../i18n";
+import { agentName } from "../../lib/agent-kind";
 import { errorText } from "../../lib/api";
 import { listsTerminal, terminalKey, type HomeListing, type HomeShell } from "../../lib/home-terminal";
 import { closeStops, NO_EDITS, nextAfterClose, nextTabName, stripShells, tabKey, tabTerminals, type StripShell, type TabEdits } from "../../lib/home-tabs";
@@ -64,9 +65,9 @@ export function useTabActions(input: TabActionsInput): TabActions {
   const deps = useMemo(() => given ?? defaultNodeDeps(() => {}), [given]);
   const strip = useMemo(() => (mid ? stripShells(shells, mid, edits, closed) : []), [shells, mid, edits, closed]);
 
-  // what a callback reads when the hub answers, not when it was asked
-  const now = useRef({ strip, shownId, onShownClosed, onClosed });
-  now.current = { strip, shownId, onShownClosed, onClosed };
+  // what a callback reads when the hub answers, not when it was asked (the page may be on another computer by then)
+  const now = useRef({ mid, strip, shownId, onShownClosed, onClosed });
+  now.current = { mid, strip, shownId, onShownClosed, onClosed };
 
   // a closed tab's terminals, once a read no longer lists them, are gone as any other (and stop being hidden here: a
   // terminal listed again under the same address later is a new one)
@@ -137,9 +138,11 @@ export function useTabActions(input: TabActionsInput): TabActions {
       const data = listing[mid]?.data;
       const stops = closeStops(data, s.tabId);
       if (stops) {
+        // an Agent by the name the app gives it ("Claude Code"), another program by its own ("npm")
+        const program = "agent" in stops ? agentName(stops.agent) : stops.program;
         const ok = await askConfirm({
           title: t("terminal-shellpage.close_title", { name: s.label || t("sidebar.nav_shell") }),
-          message: stops.program ? t("terminal-shellpage.close_running", { program: stops.program }) : t("terminal-shellpage.close_running_unknown"),
+          message: program ? t("terminal-shellpage.close_running", { program }) : t("terminal-shellpage.close_running_unknown"),
           confirmLabel: t("lib-node-actions.close_tab"),
           destructive: true,
         });
@@ -151,8 +154,9 @@ export function useTabActions(input: TabActionsInput): TabActions {
       try {
         await item.onSelect();
         const at = now.current;
-        // the tab on screen: the next one, picked from the strip as it is now (no other tab on its way out)
-        if (at.shownId && ids.includes(at.shownId)) at.onShownClosed(nextAfterClose(at.strip.filter((x) => x.tabId === s.tabId || !x.closing), s.tabId));
+        // the tab on screen, still on this computer (terminal ids are numbered per computer: another's may read the
+        // same): the next one, picked from the strip as it is now (no other tab on its way out)
+        if (at.mid === mid && at.shownId && ids.includes(at.shownId)) at.onShownClosed(nextAfterClose(at.strip.filter((x) => x.tabId === s.tabId || !x.closing), s.tabId));
         setClosed((c) => {
           const next = new Set(c);
           for (const id of ids) next.add(terminalKey(mid, id));

@@ -39,9 +39,9 @@ function listingOf(panes: PaneDTO[], labels: Record<number, string> = {}, abilit
     hosts: [{
       kind: "herdr", stream: true, control: true, new_tab: true, abilities,
       workspaces: [{ id: "w9", label: "Persona ~/", role: "home", cwd: "/home/me" }],
-      tabs: panes.map((p) => {
-        const n = Number(p.tab_id.split(":t")[1]);
-        return { id: p.tab_id, workspace_id: "w9", label: labels[n] ?? "shell", number: n };
+      tabs: [...new Set(panes.map((p) => p.tab_id))].map((id) => {
+        const n = Number(id.split(":t")[1]);
+        return { id, workspace_id: "w9", label: labels[n] ?? "shell", number: n };
       }),
       panes,
     }],
@@ -49,6 +49,7 @@ function listingOf(panes: PaneDTO[], labels: Record<number, string> = {}, abilit
 }
 
 const env = {
+  mid: "a",
   data: listingOf([]),
   online: true,
   shown: undefined as string | undefined,
@@ -62,13 +63,13 @@ const env = {
 
 function Harness() {
   const [closed, setClosed] = useState<ReadonlySet<string>>(() => new Set());
-  const listing: Record<string, HomeListing> = { a: { data: env.data } };
+  const listing: Record<string, HomeListing> = { [env.mid]: { data: env.data } };
   const space = buildTerminalTree(env.data, []).find((sp) => sp.home);
   const tabs = useTabActions({
-    mid: "a", online: env.online, listing, space, shells: homeShells(env.data), shownId: env.shown, reload: env.reload,
+    mid: env.mid, online: env.online, listing, space, shells: homeShells(env.data), shownId: env.shown, reload: env.reload,
     onShownClosed: env.onShownClosed, onClosed: env.onClosed, closed, setClosed, onGone: env.onGone, deps: env.deps,
   });
-  return <Strip mid="a" shells={tabs.shells} shownId={env.shown} pending={false} big={!env.fine} fine={env.fine} items={tabs.items} />;
+  return <Strip mid={env.mid} shells={tabs.shells} shownId={env.shown} pending={false} big={!env.fine} fine={env.fine} items={tabs.items} />;
 }
 
 let host: HTMLDivElement, root: Root;
@@ -100,6 +101,7 @@ async function answerName(name: string | null) {
 
 beforeEach(async () => {
   await initI18n("en");
+  env.mid = "a";
   env.data = listingOf([pane(1), pane(2, { title: "npm run build", foreground: "npm" }), pane(3)], { 2: "build" });
   env.online = true;
   env.shown = "pane:w9:p1";
@@ -275,6 +277,16 @@ describe("Close tab", () => {
     expect(env.deps.post).toHaveBeenCalledWith("a", "tabs/close", { tab_id: "w9:t2", kind: "herdr" });
   });
 
+  it("names an Agent in the tab as the app does", async () => {
+    // a tab split in two: a shell, and Claude Code beside it
+    env.data = listingOf([pane(1), pane(2, { tab_id: "w9:t1", agent: "claude", foreground: "node" })]);
+    fake.confirm.mockResolvedValueOnce(false);
+    await draw();
+    await rightClick(tab("w9:t1"));
+    await choose(t("lib-node-actions.close_tab"));
+    expect(fake.confirm).toHaveBeenCalledWith(expect.objectContaining({ message: t("terminal-shellpage.close_running", { program: "Claude Code" }) }));
+  });
+
   it("moves from the tab on screen to the next one, and to none after the last, asking the hub for no shell", async () => {
     env.shown = "pane:w9:p2";
     await draw();
@@ -288,6 +300,20 @@ describe("Close tab", () => {
     await choose(t("lib-node-actions.close_tab"));
     expect(env.onShownClosed).toHaveBeenLastCalledWith(undefined);
     expect(vi.mocked(env.deps.post).mock.calls.map((c) => c[1])).toEqual(["tabs/close", "tabs/close"]); // never "panes"
+  });
+
+  it("leaves the page where it is when it moved to another computer before the hub answered", async () => {
+    let answer!: () => void;
+    env.deps.post = vi.fn(() => new Promise<unknown>((done) => { answer = () => done({}); }));
+    await draw();
+    await rightClick(tab("w9:t1"));
+    await choose(t("lib-node-actions.close_tab"));
+    // on computer b, whose shell on screen has the same address as a's closing one
+    env.mid = "b";
+    await draw();
+    await act(async () => answer());
+    expect(env.onShownClosed).not.toHaveBeenCalled();
+    expect(env.onClosed).toHaveBeenCalledWith("a", ["pane:w9:p1"]);
   });
 
   it("keeps the tab with the hub's words when the close fails", async () => {
