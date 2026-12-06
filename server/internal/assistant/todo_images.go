@@ -191,27 +191,13 @@ func (s *Service) decisionImageContent(ctx context.Context, todoID, imageID stri
 		}
 		readCtx, cancel := context.WithTimeout(ctx, visualEvidencePerImageTimeout)
 		shot := ask.VisualEvidence.Screenshots[index]
-		_, data, _, err := s.readDecisionScreenshot(readCtx, task, shot)
+		_, data, _, err := s.readVisualScreenshotBytes(readCtx, task, shot)
 		cancel()
 		if mime, _, valid := botcard.DetectImageMIME(data); err == nil && valid {
 			return db.TodoImage{Mime: mime, Data: data}, nil
 		}
 	}
 	return db.TodoImage{}, db.ErrTodoImageNotFound
-}
-
-func (s *Service) readDecisionScreenshot(ctx context.Context, task Todo, shot visualScreenshot) (string, []byte, string, error) {
-	root := s.decisionScratchRoot
-	machine := s.settings(ctx).MachineID
-	if root != "" && machine != "" && shot.MachineID != "" && s.sameMachine(shot.MachineID, machine) &&
-		pathStrictlyUnderAny(shot.Path, []string{root}) {
-		clean, err := validateVisualImagePathSyntax(shot.Path)
-		if err != nil {
-			return "", nil, "invalid_path", err
-		}
-		return readContainedLocalImage(root, clean)
-	}
-	return s.readVisualScreenshotBytes(ctx, task, shot)
 }
 
 func (s *Service) todoImageContent(ctx context.Context, todoID, imageID string) (db.TodoImage, error) {

@@ -151,6 +151,17 @@ func inspectVisualDecisionCard(t *testing.T, raw string) (
 }
 
 func TestDecisionScratchScreenshotHTTP(t *testing.T) {
+	for _, alias := range []bool{false, true} {
+		name := "real-path"
+		if alias {
+			name = "symlink-path"
+		}
+		t.Run(name, func(t *testing.T) { testDecisionScratchScreenshotHTTP(t, alias) })
+	}
+}
+
+func testDecisionScratchScreenshotHTTP(t *testing.T, alias bool) {
+	t.Helper()
 	s, f, todo, _, _ := conclusionService(t, true)
 	s.decisionScratchRoot = t.TempDir()
 	file := filepath.Join(s.decisionScratchRoot, "review.png")
@@ -161,6 +172,24 @@ func TestDecisionScratchScreenshotHTTP(t *testing.T) {
 	if err := os.WriteFile(file, png, 0o600); err != nil {
 		t.Fatal(err)
 	}
+	if alias {
+		link := filepath.Join(t.TempDir(), "scratch-alias")
+		if err := os.Symlink(s.decisionScratchRoot, link); err != nil {
+			t.Fatal(err)
+		}
+		file = filepath.Join(link, filepath.Base(file))
+	}
+	const key = "img_v3_scratch_review"
+	f.answerApp(AppFeishu, FeishuUploadImage, func(raw json.RawMessage) (any, error) {
+		var upload struct{ Data []byte }
+		if err := json.Unmarshal(raw, &upload); err != nil {
+			return nil, err
+		}
+		if string(upload.Data) != string(png) {
+			return nil, errors.New("upload did not receive the original PNG")
+		}
+		return map[string]string{"image_key": key}, nil
+	})
 	machine := s.settings(context.Background()).MachineID
 	if machine == "" {
 		t.Fatal("fixture requires a host machine")
@@ -173,7 +202,11 @@ func TestDecisionScratchScreenshotHTTP(t *testing.T) {
 		"visual_evidence": map[string]any{"screenshots": []map[string]any{{"label": "Review", "path": file, "machine_id": machine}}},
 	})
 	evidence := listedAsk(t, s, todo.ID)["visual_evidence"].(map[string]any)
-	imageURL, _ := evidence["screenshots"].([]any)[0].(map[string]any)["image_url"].(string)
+	shot := evidence["screenshots"].([]any)[0].(map[string]any)
+	if shot["img_key"] != key {
+		t.Errorf("task_review did not prepare the scratch screenshot: img_key = %v", shot["img_key"])
+	}
+	imageURL, _ := shot["image_url"].(string)
 	if imageURL == "" {
 		t.Fatal("decision has no image URL")
 	}

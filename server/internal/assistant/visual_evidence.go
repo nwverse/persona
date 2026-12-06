@@ -614,6 +614,13 @@ func (s *Service) readVisualScreenshotBytes(ctx context.Context, t Todo, ss visu
 	if root != "" && (reqMachine == "" || (hubMachine != "" && s.sameMachine(reqMachine, hubMachine))) {
 		return readContainedLocalImage(root, cleanPath)
 	}
+	if s.decisionScratchRoot != "" && filepath.IsAbs(cleanPath) && s.sameMachine(reqMachine, hubMachine) {
+		realRoot, rootErr := filepath.EvalSymlinks(s.decisionScratchRoot)
+		realPath, pathErr := filepath.EvalSymlinks(cleanPath)
+		if rootErr == nil && pathErr == nil && pathStrictlyUnderAny(realPath, []string{realRoot}) {
+			return readContainedLocalImage(realRoot, realPath)
+		}
+	}
 	// Never read uncontained arbitrary paths from the assistant host's filesystem or personal home
 	// directories. Remote agent artifacts require an absolute canonical path strictly inside a
 	// task-bound agent's working directory (TodoAgent.Cwd) and are fetched via node file.chunk RPC

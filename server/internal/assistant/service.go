@@ -444,7 +444,7 @@ type Service struct {
 	// ownerVerifiesAll: every deployed task asks the owner to verify, not only the big ones (ownerVerifies; tests).
 	ownerVerifiesAll    bool
 	visualEvidenceRoot  string        // optional contained artifact root for local visual evidence reads (visual_evidence.go)
-	decisionScratchRoot string        // host scratch artifacts served only by the private decision image route
+	decisionScratchRoot string        // contained host scratch artifacts used for decision screenshots
 	later               laterBook     // later.go: questions that can wait for a briefing
 	reporters           reporterBook  // reporters.go
 	tasks               tasksState    // tasks.go
