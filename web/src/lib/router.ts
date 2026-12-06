@@ -62,6 +62,9 @@ export type Route =
   // session's id, or "pane:<pane>" for a plain shell); `view` is the list beside it, `?view=sessions|terminals`
   // (lib/terminal-list.ts): without it the one this browser chose last
   | { name: "terminal"; mid?: string; id?: string; view?: "sessions" | "terminals" }
+  // the Terminal page (docs/web/web.md "Terminal"): a computer's home space, the user's own shells; `mid` the computer,
+  // `id` the shell shown ("pane:<pane>"). Without them, the computer and the shell this browser used last.
+  | { name: "shell"; mid?: string; id?: string }
   | { name: "settings" }
   | { name: "agents"; id?: string }
   // the phone's "Agents" page (#1996): the sidebar's Agents block on a page of its own, next to the assistant
@@ -70,6 +73,8 @@ export type Route =
   | { name: "agent-archives" }
   // the runs of one New agent start side by side (#8916, lib/compare-runs.ts)
   | { name: "compare"; id: string }
+  // multi-session split stage (/split): monitor and control up to 6 live sessions side by side
+  | { name: "split" }
   // view=calendar: the to-dos' calendar (#2029), its mode and the day it shows ("YYYY-MM-DD"); view=board: the read-only
   // progress board (#12713). Either view keeps the open to-do beside it.
   | { name: "todos"; id?: string; direction?: string; manager?: string; view?: "list" | "calendar" | "board"; mode?: "day" | "week" | "month" | "year"; date?: string }
@@ -188,9 +193,11 @@ export function parse(path: string, search = "", hash = ""): Route {
     const shown = list === "sessions" || list === "terminals" ? { view: list as "sessions" | "terminals" } : {};
     return p[1] && p[2] ? { name: "terminal", mid: p[1], id: p[2], ...shown } : { name: "terminal", ...shown };
   }
+  if (p[0] === "shell") return p[1] ? { name: "shell", mid: p[1], ...(p[2] && { id: p[2] }) } : { name: "shell" };
   if (p[0] === "a") return { name: "agents", id: p[1] };
   if (p[0] === "agents") return p[1] === "archived" ? { name: "agent-archives" } : { name: "agent-list" };
   if (p[0] === "compare" && p[1] && !p[2]) return { name: "compare", id: p[1] };
+  if (p[0] === "split" && !p[1]) return { name: "split" };
   if (p[0] === "settings") return { name: "settings" };
   if (p[0] === "subscriptions") return { name: "subscriptions" };
   // /plugin/<id>/<ui>: the same page under its name before #1845 (bookmarks)
@@ -305,6 +312,8 @@ export function routePath(r: Route): string {
       const path = r.mid && r.id ? `/terminal/${encodeURIComponent(r.mid)}/${encodeURIComponent(r.id)}` : "/terminal";
       return r.view ? `${path}?view=${r.view}` : path;
     }
+    case "shell":
+      return ["/shell", r.mid, r.mid && r.id].filter(Boolean).map((x, i) => (i ? encodeURIComponent(x as string) : x)).join("/");
     case "workspace-board":
       return "/workspace-board";
     case "settings":
@@ -317,6 +326,8 @@ export function routePath(r: Route): string {
       return "/agents/archived";
     case "compare":
       return `/compare/${encodeURIComponent(r.id)}`;
+    case "split":
+      return "/split";
     case "tasks": {
       const query = r.manager ? `?manager=${encodeURIComponent(r.manager)}` : "";
       return r.id ? `/tasks/${encodeURIComponent(r.id)}${query}` : `/tasks${query}`;

@@ -50,6 +50,17 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 			About: "what Persona knows about the user (" + i18n.T(i18n.Default, "assistant-settings_tool.label_notes_path") + "), Markdown appended to the assistant's instructions; new conversations read it",
 			Value: "a string (Markdown; the whole text)",
 		},
+		"assistant.prompt_runtime_slim": {
+			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_prompt_runtime_slim"),
+			About: "off by default; enable shorter Assistant instructions tailored to the active runtime. Applies when the conversation loads its instructions again",
+			Value: "true or false",
+		},
+		"assistant.conversation_topics_context": {
+			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_conversation_topics_context"),
+			About: "off by default; when on, each turn's context and compaction recovery list the conversation's open topics. " +
+				"The topics bar and topic organization work either way. Applies from the next turn",
+			Value: "true or false",
+		},
 		"assistant.main_tasks_quiet": {
 			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_main_tasks_quiet"),
 			About: "on (the default): tasks the main conversation opens (task_plan, agent_start) send no pushes, stay off the Live Activity and " +
@@ -670,8 +681,9 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 // directionPromptSettingPrefix exposes the existing direction notes through persona_settings. "prompt" is the
 // assistant-facing name; the stored value and its delivery remain direction_notes.go's single source of truth.
 const (
-	directionPromptSettingPrefix = "direction."
-	directionPromptSettingSuffix = ".prompt"
+	directionPromptSettingPrefix           = "direction."
+	directionPromptSettingSuffix           = ".prompt"
+	directionAutoReviewPolicySettingSuffix = ".auto_review_policy"
 )
 
 // DirectionPromptKey names a direction note in the catalog.
@@ -685,5 +697,19 @@ func DirectionPromptID(key string) (string, bool) {
 		return "", false
 	}
 	id := strings.TrimSuffix(strings.TrimPrefix(key, directionPromptSettingPrefix), directionPromptSettingSuffix)
+	return id, id != ""
+}
+
+// DirectionAutoReviewPolicyKey names a direction's automatic code-review policy in the catalog.
+func DirectionAutoReviewPolicyKey(id string) string {
+	return directionPromptSettingPrefix + id + directionAutoReviewPolicySettingSuffix
+}
+
+// DirectionAutoReviewPolicyID recognizes keys owned by direction automatic code-review policies.
+func DirectionAutoReviewPolicyID(key string) (string, bool) {
+	if !strings.HasPrefix(key, directionPromptSettingPrefix) || !strings.HasSuffix(key, directionAutoReviewPolicySettingSuffix) {
+		return "", false
+	}
+	id := strings.TrimSuffix(strings.TrimPrefix(key, directionPromptSettingPrefix), directionAutoReviewPolicySettingSuffix)
 	return id, id != ""
 }

@@ -215,6 +215,13 @@
   catalog and check `TestGoldenMCPTools` before trusting the footprint. Measure changed tool and shared-prompt sources
   too, so stale goldens cannot hide growth. Fitting the total budget does not register a new per-tool baseline key;
   keep that remaining gate explicit when baseline edits are not authorized.
+  When task-review changes combine, regenerate assistant and restricted leader goldens in all three languages
+  on the combined tree, retaining both schemas and shared follow-up templates; passing either PR alone does not
+  establish their combined fixed-prefix or outbound budget (#22595).
+
+- Include the node build in the assistant prepare cache (#24286). An independent node upgrade can change embedded
+  skills while the hub's rendered instructions stay byte-for-byte the same. Reuse the refresh sweep's inventory
+  read across directories and exercise the nested files in both managed skill copies.
 
 - Bind manual send approvals as tightly as standing grants (#9762). After the card
   resolves, serialize the sender recheck and transport with identity changes.
@@ -776,6 +783,10 @@ and the stuck rule must not count a piece that never started, or every planned p
 
 ## Size a tool's text in tokens, not characters (#7316)
 
+For `agent_read` and `conversation_read` (#24564), a host can cut tool text at about 10 KB. Set the byte budget on
+the complete rendered result, including the header and omission notice, and keep the newest text. Clipping each
+reply from the front can discard its final conclusion or PR link before the result budget is applied.
+
 Claude Code refuses an MCP tool's output past 25,000 tokens (`MAX_MCP_OUTPUT_TOKENS`, which Persona does not set) and
 saves it to a file instead, so a result over it costs the call and the reads that recover it: on one install, 54 `kb_get`
 failures in 30 days, all on projects, then about 70 Bash / Read / sub-agent calls. Characters are a poor measure. With
@@ -1318,6 +1329,17 @@ that starts an Agent readies its start with the same steps as the others (`agent
 `server/internal/assistant/start_host.go`), refuses what it can before anything is recorded, and keeps a definite
 refusal's reason; only an outcome that is really unknown says it is unknown.
 
+Companion placement needs the node's launcher advertisement for the selected name (#24373). A shell wrapper can
+advertise Assistant support through a separate channel and still start its Agent session in a terminal. Check the
+node's list before layering managed launchers or machine overrides onto it, since a shell wrapper can shadow a
+managed name. For a managed Antigravity launcher, the node needs the companion's base launcher.
+
+## Tool discovery has to fit the runtime's reply limit (#24563)
+
+Antigravity's legacy MCP proxy answers an empty `persona_call` itself. The MCP server's folded search already bounds its
+index, so testing that path alone misses the legacy proxy's reply limit. Check the proxy with a large catalog and
+keep deferred schemas discoverable through a narrower lookup.
+
 ## A CLI that ends normally may have answered with its own error (#18444)
 
 Reply translation on an Antigravity launcher failed with a generic 502 while the connection test said the launcher
@@ -1408,3 +1430,43 @@ Pre-upgrade active parks lack a comparable snapshot and retain their old budget 
   authorizations and delegation can answer it, keep owner-only scope in the binding the reviewer cannot change, and put
   the direction, task, computer, exact command and wait on the card's first screen. `userApproval` scans the card's
   text, so a task's own words ("waiting for a reply") must not decide a command's scope.
+
+## Primary deliverable links must survive every card projection (#22595)
+
+A task review's primary URL is separate from folded visual evidence. Extending only the conclusion renderer loses
+links in personal-verification asks, recovery from the durable review, delegated interactions, or the briefing
+projection. Reuse the visual-evidence link value and validation, then retain the list at each existing boundary.
+Keep the legacy primary URL for older clients; test accepted conclusions, accepted personal checks, owner decisions
+and both task-bound and taskless escalation. A renderer test alone cannot prove the tool input reached those cards.
+
+## A lagging summary can hold a failed-start wake after the owner finishes (#24157)
+
+Antigravity can report an unknown session status while its summary catches up with the transcript. A gate that saw
+the owner's turn working otherwise waits for an explicit stop or its safety deadline. A failed-start digest can use
+the companion's non-steering send once that turn was seen working and its status becomes unknown. The companion
+starts an idle session or queues the input behind its active turn. New owner input and ordinary relays still use
+the owner-turn gate. Once a turn is known idle, failed-start recovery can proceed during the owner's presence window.
+
+## A pending state is not a changed state
+
+A turn's end marked the conversation's information categories as not known until the settle timer tagged the turn a
+minute later, and every send in that minute carried `categories_unknown`. The node takes unknown as stricter than
+what its live process runs with, so a process with only a background Agent running refused the owner's follow-up as a
+category change, and the hub kept it on the generic busy backoff while the conversation showed no turn at work; an
+idle process was stopped and started cold instead. Settle a pending answer when someone needs it (a bounded, shared
+run, `server/internal/assistant/infotagwait`) rather than broadcasting "unknown" for the whole wait, and keep unknown
+for the cases that really are (a failed or late tagging). When a refusal stops a traced send, log why on the side
+that refused: the trace alone only showed the last phase it reached.
+
+## "Who sent this turn" is not "what words does this turn carry" (#24424)
+
+home_terminal_read's gate first reused the schedule component's `VerifiedOwnerTurnTexts` and kept only its `ok`. That
+`ok` also meant "the turn has words", which a recurring task's consent needs and a provenance gate does not, so an
+owner turn of a screenshot alone, sent from the phone, was refused with a message telling the owner to send it from
+the phone. When a second caller needs only part of a check's answer, split the answer, not the walk: one shared walk
+(`verifiedOwnerTurn` in `server/internal/assistant/schedule/schedule_consent.go`) with a predicate for each question
+(`VerifiedOwnerTurn`, `VerifiedOwnerTurnTexts`), and a test that runs both on the same turns so they cannot drift.
+The fix's docs then said every turn of a screenshot alone counts, and review found that a new conversation's first
+message with a picture is still refused: the node gives that line no client message id, and Start records only its
+words, so nothing vouches for a picture on it. Before writing what a provenance gate accepts, trace each kind of
+message to the record that vouches for it (here `humanSends.has` refuses an empty id) and test the ones it refuses.

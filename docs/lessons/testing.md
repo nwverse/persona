@@ -194,7 +194,7 @@ Pitfalls, odd behavior, and the tradeoffs made at the time (originally in `CLAUD
 
 - A snapshot observer must not own a prepared approval's lifecycle (#13303). `askOnPhone` replays connection snapshots and withdraws observers when they disappear. If it reattaches an unanswered prepared card through `awaitPrepared`, cancelling that observer takes the shared caller-cancellation path and removes the original card while its tool call is still waiting. Keep every active prepared card out of snapshot waiters, before clarification as well as after it; its original caller and prepared timer own cancellation, expiry and final delivery. A regression that only observes the flaky `pending = 0` outcome is not enough: assert that no observer is created, then clarify and resolve the original card exactly once.
 
-- Shortening a shared input window for one event must not expire another event's admission (#10480). `TestAvailabilityReplyWaitWithoutQueue` set `availInputFor` to 1 ms before starting its supervision round; an `inOrder` delay then expired the supervision input, recorded the round as `other`, and timed out the fixture. Scope the shortened window to the owner message and restore it immediately. Do not lengthen the assertion deadline or change production round attribution for a race the fixture created.
+- Shortening a shared input window for one event must not expire another event's admission (#10480). `TestAvailabilityReplyWaitWithoutQueue` set `availInputFor` (now `availability.AvailInputFor`) to 1 ms before starting its supervision round; an `inOrder` delay then expired the supervision input, recorded the round as `other`, and timed out the fixture. Scope the shortened window to the owner message and restore it immediately. Do not lengthen the assertion deadline or change production round attribution for a race the fixture created.
 
 - Waiting for an asynchronous event needs a threshold, not an exact global count (#10456). `TestReadinessAuthStatusRetry` waited for exactly two auth-status requests, but prefetch and the second readiness read could legitimately start a third first, so the check missed `==2` forever and timed out. Require the second request (`>=2`) and keep the old-node one-request control exact. Do not increase the deadline for a valid extra request.
 
@@ -1570,3 +1570,10 @@ string literal is not cheap because `JSON.parse` is fast: the 0.8 MB `client-res
 fetch from the Vitest process and compile before parsing, so the tests' catalogs are read from a file (#23152). To find
 such costs, time each step of the setup inside a worker and compare base, change, change, base on the same machine; the
 summary's `setup` / `environment` / `import` sums show where the time went.
+
+## A fake on PATH can skip the test that builds its fixture (2026-12-06, #24544)
+
+`fakeSSH` in `server/internal/devices` puts a directory holding only a fake `ssh` on `PATH`. A test that called it
+before `hubNodeBinary`, which builds a node with the go tool, skipped with "no go tool" on every machine, so its
+expectation went stale unnoticed (its node had since become a resident one, updated over the update protocol, not
+ssh). Build fixtures before replacing `PATH`, and read `-v` output for `SKIP` before counting a new test as run.

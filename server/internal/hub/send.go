@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -149,6 +150,21 @@ func (h *Hub) sendMessage(w http.ResponseWriter, r *http.Request, m *Machine) {
 		return
 	}
 	sid := r.PathValue("sid")
+	strict := annotationSend(r)
+	if strict {
+		text, _ := p["text"].(string)
+		if strings.TrimSpace(text) == "" {
+			writeErr(w, http.StatusBadRequest, errors.New("text is required"))
+			return
+		}
+		// This route takes content only, not client-directed send controls.
+		for key := range p {
+			if key != "text" && key != "images" && key != "client_msg_id" {
+				writeErr(w, http.StatusBadRequest, errors.New("unsupported annotation message field"))
+				return
+			}
+		}
+	}
 	// The pictures this message carries, never those before it in the conversation (#12973).
 	if images, _ := p["images"].([]any); len(images) > 0 {
 		if row, _ := m.session(sid); apierr.ImagesOverLimit(w, proto.HubImageLimits.For(row.Agent), len(images)) {
@@ -232,7 +248,15 @@ func (h *Hub) sendMessage(w http.ResponseWriter, r *http.Request, m *Machine) {
 	}
 	// Join before manager preparation, not just terminal delivery. A duplicate must
 	// neither prepare another turn nor reset an already executing turn's state.
-	f, first := h.sends.join(id)
+	// The annotation entry already single-flights through its target-bound client
+	// operation. Never borrow a plain send's result as proof of annotation delivery.
+	var f *sendFlight
+	first := true
+	if strict {
+		f = &sendFlight{done: make(chan struct{})}
+	} else {
+		f, first = h.sends.join(id)
+	}
 	if !first {
 		select {
 		case <-f.done:
@@ -255,7 +279,7 @@ func (h *Hub) sendMessage(w http.ResponseWriter, r *http.Request, m *Machine) {
 	f.status, f.body = rec.status, rec.body.Bytes()
 	state := h.messageSendState(m.cfg.ID, sid, id, f.status, f.body)
 	close(f.done)
-	if state == proto.MessageSendFailed {
+	if !strict && state == proto.MessageSendFailed {
 		h.sends.forget(id, f) // preparation or delivery typed nothing: retry remains safe
 	}
 	for key, values := range rec.header {
@@ -294,6 +318,9 @@ var reservedSendFields = []string{
 	"owner_subject",
 	"owner_approval_handled",
 	"launcher_note",
+	"todo_creation_id",
+	"share_mode",
+	"share_delegation",
 }
 
 // stripReservedSendFields removes internal hub/manager/share metadata fields case-insensitively so
@@ -312,6 +339,11 @@ func stripReservedSendFields(p map[string]any) {
 func (h *Hub) sendMessageOnce(w http.ResponseWriter, r *http.Request, m *Machine, p map[string]any) {
 	sid := r.PathValue("sid")
 	terminal := terminalAgentSend(r.Context())
+	strict := annotationSend(r)
+	if strict && !h.annotationTarget(m, sid) {
+		refuseAnnotationTarget(w)
+		return
+	}
 	var s proto.Session
 	var known bool
 	if terminal {
@@ -411,16 +443,49 @@ func (h *Hub) sendMessageOnce(w http.ResponseWriter, r *http.Request, m *Machine
 	assistantConv := false
 	var asSent map[string]any // the app's message as it came, kept when it cannot go in (keepUndelivered)
 	note := ""                // the main chat runs on another launcher than configured (#4659): told in a delivered send's answer
+	shareTurnDelivered := false
 	if !terminal && (h.isMainOn(m.cfg.ID, sid) || known && (s.Assistant || m.isAssistant(s))) {
 		assistantConv = true
 		// One of the assistant's conversations: it says what the message runs on (and, the first one to a new main
 		// conversation started empty, what the old one left before it).
 		asked, _ := p["model"].(string)
 		asSent = keepableMessage(p)
+		sendCtx := r.Context()
+		if !h.isMember() && !strict && !answerOnly(r) && !indirect && personSent(sendCtx) && !legacyAppOwner(sendCtx) && clientMsgID != "" {
+			if caller := devicewire.CallerOf(sendCtx); caller.Kind == devicewire.CallerKindDevice &&
+				caller.OwnerSubject != "" && caller.CredentialID != "" && caller.BindingRevision >= 1 && caller.AdmissionID != "" {
+				if delStore := h.shareDelegationStore(); delStore != nil {
+					shareTurnTok := rand.Text() + rand.Text()
+					if putErr := delStore.PutShareDelegationTurn(sendCtx, shareTurnTok, db.ShareDelegationTurn{
+						ManagerID:           h.sessionOwner(m.cfg.ID, sid),
+						ConversationMachine: m.cfg.ID,
+						ConversationSession: sid,
+						ClientMsgID:         clientMsgID,
+						Issuer:              caller.Issuer,
+						CredentialID:        string(caller.CredentialID),
+						OwnerSubject:        caller.OwnerSubject,
+						BindingRevision:     caller.BindingRevision,
+						AdmissionID:         string(caller.AdmissionID),
+						MaxClaims:           shareDelegationMaxClaims,
+						ExpiresAt:           time.Now().UTC().Add(shareDelegationTurnTTL),
+					}); putErr == nil {
+						tokToRevoke := shareTurnTok
+						defer func() {
+							if !shareTurnDelivered {
+								revCtx, revCancel := context.WithTimeout(context.Background(), 5*time.Second)
+								defer revCancel()
+								_ = delStore.RevokeShareDelegationTurn(revCtx, tokToRevoke)
+							}
+						}()
+						sendCtx = withShareTurnToken(sendCtx, shareTurnTok)
+					}
+				}
+			}
+		}
 		var err error
-		if note, err = h.assistantSend(r.Context(), m, sid, p); err != nil {
+		if note, err = h.assistantSend(sendCtx, m, sid, p); err != nil {
 			// Older owner messages to it are kept undelivered: this one is kept behind them, never sent first.
-			if id, _ := asSent["client_msg_id"].(string); id != "" && rpcCodeOf(err) == assistantwire.CodeUndeliveredAhead {
+			if id, _ := asSent["client_msg_id"].(string); !strict && id != "" && rpcCodeOf(err) == assistantwire.CodeUndeliveredAhead {
 				if status, body, ok := h.keepUndelivered(r.Context(), m, sid, asSent, assistantwire.CodeUndeliveredAhead, ""); ok {
 					h.recordAcceptedProjectReviewInput(r.Context(), r, m.cfg.ID, sid, id, nil, indirect)
 					writeRaw(w, status, body)
@@ -443,6 +508,10 @@ func (h *Hub) sendMessageOnce(w http.ResponseWriter, r *http.Request, m *Machine
 		}
 	} else if l, _ := p["launcher"].(string); l == "" && known && resumesWithoutLauncher(s) {
 		h.applyResumeLauncher(r.Context(), m, sid, p) // the manager's (agents_link.go)
+	}
+	if strict && (p["session_id"] != sid || p["client_msg_id"] != clientMsgID || !h.annotationTarget(m, sid)) {
+		refuseAnnotationTarget(w)
+		return
 	}
 	// The send carries on when the phone stops waiting (backgrounded, network gone): it may be typing already, and
 	// its outcome is what the retry gets. Resuming an offline session can take a while (shell + claude startup).
@@ -476,7 +545,7 @@ func (h *Hub) sendMessageOnce(w http.ResponseWriter, r *http.Request, m *Machine
 		// for the Agent (NodeCall.Ordered: the manager refuses it, nothing typed, while they wait). From a client that
 		// draws a held message it may be held itself while the computer is away, answered held instead of offline
 		// (deliverOnce); one that does not would take 202 "later" for sent.
-		holds := h.requestWants(r, featureAgentMessageHold)
+		holds := !strict && h.requestWants(r, featureAgentMessageHold)
 		if terminal {
 			holds = requestDeclares(r, featureAgentMessageHold)
 		}
@@ -518,7 +587,11 @@ func (h *Hub) sendMessageOnce(w http.ResponseWriter, r *http.Request, m *Machine
 	if h.store != nil {
 		var err error
 		if state, err = h.store.ClaimSend(ctx, id, m.cfg.ID, sid); err != nil {
-			if external {
+			if external || strict {
+				if strict {
+					writeErrCode(w, http.StatusServiceUnavailable, "receipt_unavailable", errors.New("The delivery receipt store is not available"))
+					return
+				}
 				f.status, f.body = callErrBytes(l, &rpc.Error{Code: "codex_send_guard", Message: i18n.T(l, "hub-send.guard_no_record"), Data: json.RawMessage(`{"delivered":"none"}`)})
 				writeRaw(w, f.status, f.body)
 				return
@@ -528,7 +601,13 @@ func (h *Hub) sendMessageOnce(w http.ResponseWriter, r *http.Request, m *Machine
 	}
 	switch state {
 	case sendDelivered:
-		f.status, f.body = http.StatusOK, withLauncherNote(http.StatusOK, []byte("{}\n"), note)
+		if strict {
+			// This record is keyed by message ID alone. Only withClientOp can replay a
+			// positive receipt bound to the same pairing, payload and exact target.
+			f.status, f.body = callErrBytes(l, unknownDelivery(l, "hub-send.lost_before"))
+		} else {
+			f.status, f.body = http.StatusOK, withLauncherNote(http.StatusOK, []byte("{}\n"), note)
+		}
 	case sendSending, sendUnknown: // an earlier hub or connection was sending it and never learned the outcome
 		f.status, f.body = callErrBytes(l, unknownDelivery(l, "hub-send.lost_before"))
 	case sendLater: // its manager keeps it and sends it by itself
@@ -536,6 +615,14 @@ func (h *Hub) sendMessageOnce(w http.ResponseWriter, r *http.Request, m *Machine
 	default:
 		var outcome string
 		f.status, f.body, outcome = h.deliverOnce(ctx, m, p)
+		if strict && f.status == http.StatusOK {
+			if outcome == sendDelivered && annotationSendConfirmed(f.body, m.cfg.ID, sid) {
+				f.body, _ = json.Marshal(map[string]string{"delivered": "yes", "machine_id": m.cfg.ID, "session_id": sid})
+			} else {
+				outcome = sendUnknown // a deferred or ambiguous result cannot clear the browser draft
+				f.status, f.body = callErrBytes(l, unknownDelivery(l, "hub-send.lost_during"))
+			}
+		}
 		f.body = withLauncherNote(f.status, f.body, note)
 		if assistantConv {
 			h.conversationSent(m.cfg.ID, sid, id, f.status, f.body, outcome)
@@ -545,7 +632,7 @@ func (h *Hub) sendMessageOnce(w http.ResponseWriter, r *http.Request, m *Machine
 		// the message (nothing typed): it waits for the work or compaction to end instead of answering the owner
 		// "try again later" (assistantwire.CodeConversationBusy, assistantwire.CodeConversationCompacting).
 		busy := f.status == http.StatusConflict && (keepCode == assistantwire.CodeConversationBusy || keepCode == assistantwire.CodeConversationCompacting)
-		if assistantConv && (outcome == sendUnknown || f.status >= http.StatusInternalServerError || busy) && asSent != nil {
+		if !strict && assistantConv && (outcome == sendUnknown || f.status >= http.StatusInternalServerError || busy) && asSent != nil {
 			// Nothing was typed, or the connection ended before the outcome was known: the manager keeps the message,
 			// sends it again in the first case and only looks for it in the second (the owner decides when it is not
 			// found), and the app is told it is kept (#10194, #10503, #10669).
@@ -555,6 +642,9 @@ func (h *Hub) sendMessageOnce(w http.ResponseWriter, r *http.Request, m *Machine
 			if status, body, ok := h.keepUndelivered(context.WithoutCancel(ctx), m, sid, asSent, keepCode, apierr.Reason(f.body)); ok {
 				f.status, f.body, outcome = status, body, sendLater
 			}
+		}
+		if f.status == http.StatusOK && outcome == sendDelivered {
+			shareTurnDelivered = true
 		}
 		if h.store != nil {
 			commit := context.WithoutCancel(ctx)

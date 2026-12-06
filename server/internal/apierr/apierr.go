@@ -762,7 +762,9 @@ var rpcFailureKeys = map[string]string{
 	proto.CodeAgyPoolFull:         "rpc-errors.agy_pool_full",
 	proto.CodeAgyUpgrading:        "rpc-errors.agy_upgrading",
 	proto.CodeAgyColdStartTimeout: "rpc-errors.agy_cold_start_timeout",
-	proto.CodeAgyIncompatible:     "rpc-errors.agy_incompatible",
+	// Post-dispatch registration timeout (#24107); the _reason template appends the bridge's deterministic last_error.
+	proto.CodeAgyStartTimeout: "rpc-errors.agy_start_timeout",
+	proto.CodeAgyIncompatible: "rpc-errors.agy_incompatible",
 	// Exclusive task workspace concurrency refusals (#21106)
 	proto.CodeWorkspaceStartInFlight: "rpc-errors.workspace_start_in_flight",
 	proto.CodeWorkspaceSessionActive: "rpc-errors.workspace_session_active",
@@ -897,6 +899,8 @@ var rpcFailureKeys = map[string]string{
 	// the terminal browser's actions and a start's new tab (node/panes.go, panes_actions.go, retire.go newTab): the
 	// engine's own words, data detail, in the summary
 	"terminal_open_failed":    "rpc-errors.terminal_open_failed",
+	"home_space_unavailable":  "rpc-errors.home_space_unavailable", // panes.home on an engine without one (node/panes_home.go)
+	"home_space_rename":       "rpc-errors.home_space_rename",      // a rename of the home space (node/hostherdr_launch.go)
 	"tab_close_failed":        "rpc-errors.tab_close_failed",
 	"pane_close_failed":       "rpc-errors.pane_close_failed",
 	"pane_split_failed":       "rpc-errors.pane_split_failed",
@@ -932,6 +936,7 @@ var reasonKeys = map[string]map[string]string{
 	"unsupported":              {"engine_unsupported": "rpc-errors.engine_unsupported"},
 	proto.CodeModesUnsupported: {"session_modes_unavailable": "rpc-errors.session_modes_unavailable"},
 	proto.CodeLauncherIncompatible: {
+		"agy_companion_launcher_unsupported":  "rpc-errors.agy_companion_launcher_unsupported",
 		"inbox_launcher_unsupported":          "rpc-errors.inbox_launcher_unsupported",
 		"runtime_launcher_switch_unsupported": "rpc-errors.runtime_launcher_switch_unsupported",
 		"traex_inbox_only":                    "rpc-errors.traex_inbox_only",
@@ -1263,6 +1268,9 @@ var wordedWithoutAction = map[string]bool{
 	proto.CodeCodexNotLoggedIn:        true,
 	proto.CodeCodexInvalidConfigModel: true,
 	proto.CodeClaudeNotLoggedIn:       true,
+	// Post-dispatch agy registration timeout (#24107): the hub words the accurate sentence (with last_error when the
+	// bridge has a reason); the recovery is the task's retry / launcher switch, not a structured HTTP action.
+	proto.CodeAgyStartTimeout: true,
 }
 
 // hubWords is whether the hub writes code's words itself (codeActions, wordedWithoutAction) instead of passing on
@@ -1360,6 +1368,18 @@ func Sentence(l i18n.Lang, code string, data map[string]any) string {
 		proto.CodeAgyPoolFull, proto.CodeAgyUpgrading, proto.CodeAgyColdStartTimeout, proto.CodeAgyIncompatible,
 		proto.CodeWorkspaceStartInFlight, proto.CodeWorkspaceSessionActive: // refusal needs no request parameters
 		return i18n.T(l, rpcFailureKeys[code])
+	}
+	if code == proto.CodeAgyStartTimeout {
+		// A post-dispatch timeout (#24107): the sentence states that a tab was opened and the command typed, so it must
+		// not reuse agy_companion_offline's "nothing was started". When the agy bridge recorded a deterministic reason
+		// (e.g. the embedded runtime package is missing), the reason-bearing template renders that data instead of the
+		// node diagnostic being dropped by re-wording.
+		reason, _ := data["last_error"].(string)
+		key := rpcFailureKeys[code]
+		if reason != "" && i18n.Has(key+"_reason") {
+			return i18n.T(l, key+"_reason", i18n.Args{"last_error": reason})
+		}
+		return i18n.T(l, key)
 	}
 	if code == proto.CodeCodexInvalidConfigModel {
 		model, _ := data["model"].(string)

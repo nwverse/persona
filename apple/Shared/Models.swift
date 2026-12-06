@@ -3208,6 +3208,12 @@ nonisolated struct Item: Codable, Identifiable, Hashable, Sendable {
     /// its images, a queued copy, or the notice it became (`/compact`). Nil from older hubs, or when the node could not
     /// tie it to one.
     var clientMsgID: String?
+    /// Claude Code took this message back before answering it (Esc, or the app's Interrupt, before any reply): the model
+    /// never had it and its words went back into Claude's input box. Set by the node on every item of the message (its
+    /// words, its pictures); nil from older hubs and on anything else, which reads as not withdrawn (`isWithdrawn`). Kept
+    /// in the store, never drawn as a sent message and never the start of a turn (docs/protocol/protocol.md "Withdrawn
+    /// messages", #24231).
+    var withdrawn: Bool? = nil
     /// kind == .notice: the context was compacted here (the hub's `compact`, or recognized by the app,
     /// `ChatStore.compactions`). Drawn as a divider across the chat (`CompactDivider`).
     var compact: Compaction?
@@ -3252,6 +3258,7 @@ nonisolated struct Item: Codable, Identifiable, Hashable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case id, seq, ts, role, kind, text, image, queued, from, wake, fold, task, compact, injected, source, outcome, usage, model, botmux
+        case withdrawn
         case modelRefusal = "model_refusal", narration, codexHeartbeatQuiet = "codex_heartbeat_quiet"
         case sourceFingerprint = "source_fingerprint", textLang = "text_lang"
         case toolUseID = "tool_use_id", toolName = "tool_name", toolInput = "tool_input", isError = "is_error", fullSize = "full_size",
@@ -3259,6 +3266,9 @@ nonisolated struct Item: Codable, Identifiable, Hashable, Sendable {
         case toolViews = "tool_views"
         case beforeCompact = "before_compact", retiredSegment = "retired_segment", branchGroup = "branch_group", branchRef = "branch_ref"
     }
+
+    /// Claude Code took the message back unanswered (`withdrawn`); absent reads as false.
+    var isWithdrawn: Bool { withdrawn == true }
 
     /// The text without the line the hub adds where it cut it (the app offers the whole text itself).
     var cutText: String {
@@ -3452,6 +3462,9 @@ nonisolated struct Interaction: Codable, Identifiable, Hashable, Sendable {
     var defaultSender: String? = nil
     /// Editable outbound message body offered on editable permission cards.
     var editableText: String? = nil
+    /// The card's class and its secondary actions as the hub declares them (#24198, `CardActions`); absent from a hub
+    /// before it, and from one in a shape this build cannot read: the app's own rules then.
+    var card: PendingCard? = nil
     /// True when the card offers explicit outbound sender identities to pick from.
     var hasSenderOptions: Bool { !(senderOptions ?? []).isEmpty }
     /// True when the card carries an editable outbound message body.
@@ -3567,6 +3580,17 @@ nonisolated struct Interaction: Codable, Identifiable, Hashable, Sendable {
     var ownerApprovalPhrases: [String]?
     /// True when the card has no interactive computer terminal or UI to hand back to; absent/false keeps hand-back.
     var noHandBack: Bool?
+    /// An explicit independent session review (`persona_session_review`) keeps its Markdown report and provenance
+    /// beside the question-card fallback. Additive: older hubs omit them.
+    var reviewReport: String? = nil
+    var reviewCount: Int? = nil
+    var reviewBlockingCount: Int? = nil
+    var reviewerSessionID: String? = nil
+    var reviewerLauncher: String? = nil
+    var reviewerModel: String? = nil
+    var reviewKind: ReviewKind? = nil
+    var reviewContentHash: String? = nil
+    var isSessionReview: Bool { kind == .question && toolName == CrossModelReviewWire.sessionReviewToolName }
     var ownerApprovalPhrase: String? {
         guard kind == .permission, ownerProposal == true, let approvalBatchID, !approvalBatchID.isEmpty,
               !machineID.isEmpty, !sessionID.isEmpty,
@@ -3623,7 +3647,10 @@ nonisolated struct Interaction: Codable, Identifiable, Hashable, Sendable {
              foldedSideText = "folded_side", approvalBatchID = "approval_batch_id", approvalItemID = "approval_item_id",
              ownerProposal = "owner_proposal", noExpiry = "no_expiry", ownerApprovalPhrases = "owner_approval_phrases",
              noHandBack = "no_hand_back", senderOptions = "sender_options", defaultSender = "default_sender",
-             editableText = "editable_text"
+             editableText = "editable_text", card,
+             reviewReport = "review_report", reviewCount = "review_count", reviewBlockingCount = "blocking_count",
+             reviewerSessionID = "reviewer_session_id", reviewerLauncher = "reviewer_launcher",
+             reviewerModel = "reviewer_model", reviewKind = "review_kind", reviewContentHash = "review_content_hash"
     }
 }
 
@@ -3691,6 +3718,20 @@ nonisolated extension Interaction {
         senderOptions = try c.decodeIfPresent([SenderOption].self, forKey: .senderOptions)
         defaultSender = try c.decodeIfPresent(String.self, forKey: .defaultSender)
         editableText = try c.decodeIfPresent(String.self, forKey: .editableText)
+        // One in a shape this build does not know never takes the card with it.
+        card = (try? c.decodeIfPresent(PendingCard.self, forKey: .card)) ?? nil
+        reviewReport = try c.decodeIfPresent(String.self, forKey: .reviewReport)
+        reviewCount = try? c.decodeIfPresent(Int.self, forKey: .reviewCount)
+        reviewBlockingCount = try? c.decodeIfPresent(Int.self, forKey: .reviewBlockingCount)
+        reviewerSessionID = try c.decodeIfPresent(String.self, forKey: .reviewerSessionID)
+        reviewerLauncher = try c.decodeIfPresent(String.self, forKey: .reviewerLauncher)
+        reviewerModel = try c.decodeIfPresent(String.self, forKey: .reviewerModel)
+        if let rawKind = try? c.decodeIfPresent(String.self, forKey: .reviewKind), !rawKind.isEmpty {
+            reviewKind = ReviewKind(rawValue: rawKind)
+        } else {
+            reviewKind = nil
+        }
+        reviewContentHash = try c.decodeIfPresent(String.self, forKey: .reviewContentHash)
     }
 
     // Explicit rather than synthesized so created_at uses the occurrence box's exact RFC3339 text.
@@ -3752,6 +3793,15 @@ nonisolated extension Interaction {
         try c.encodeIfPresent(senderOptions, forKey: .senderOptions)
         try c.encodeIfPresent(defaultSender, forKey: .defaultSender)
         try c.encodeIfPresent(editableText, forKey: .editableText)
+        try c.encodeIfPresent(card, forKey: .card)
+        try c.encodeIfPresent(reviewReport, forKey: .reviewReport)
+        try c.encodeIfPresent(reviewCount, forKey: .reviewCount)
+        try c.encodeIfPresent(reviewBlockingCount, forKey: .reviewBlockingCount)
+        try c.encodeIfPresent(reviewerSessionID, forKey: .reviewerSessionID)
+        try c.encodeIfPresent(reviewerLauncher, forKey: .reviewerLauncher)
+        try c.encodeIfPresent(reviewerModel, forKey: .reviewerModel)
+        try c.encodeIfPresent(reviewKind, forKey: .reviewKind)
+        try c.encodeIfPresent(reviewContentHash, forKey: .reviewContentHash)
     }
 }
 
@@ -3785,6 +3835,7 @@ nonisolated struct SenderOption: Codable, Hashable, Sendable, Identifiable {
 /// The context the assistant filled in when it left a question to the user (`Interaction.delegate`, the hub's
 /// proto.Delegate). Every field may be missing; an odd one never drops the card.
 nonisolated struct Delegate: Codable, Hashable, Sendable {
+    var links: [TodoCardLink]?
     var what: String?
     var whyNow: String?
     /// For a card with options, an option's exact label (several questions: their answers joined by `；`).
@@ -3794,12 +3845,13 @@ nonisolated struct Delegate: Codable, Hashable, Sendable {
     var deadline: Date?
 
     enum CodingKeys: String, CodingKey {
-        case what, recommend, cost, reason, deadline
+        case what, recommend, cost, reason, deadline, links
         case whyNow = "why_now"
     }
 
     init(what: String? = nil, whyNow: String? = nil, recommend: String? = nil, cost: String? = nil, reason: String? = nil,
-         deadline: Date? = nil) {
+         deadline: Date? = nil, links: [TodoCardLink]? = nil) {
+        self.links = links
         self.what = what
         self.whyNow = whyNow
         self.recommend = recommend
@@ -3810,6 +3862,7 @@ nonisolated struct Delegate: Codable, Hashable, Sendable {
 
     init(from decoder: Decoder) throws {
         let c = try? decoder.container(keyedBy: CodingKeys.self)
+        links = (try? c?.decodeIfPresent([TodoCardLink].self, forKey: .links)).flatMap { $0 }
         what = (try? c?.decodeIfPresent(String.self, forKey: .what)).flatMap { $0 }
         whyNow = (try? c?.decodeIfPresent(String.self, forKey: .whyNow)).flatMap { $0 }
         recommend = (try? c?.decodeIfPresent(String.self, forKey: .recommend)).flatMap { $0 }

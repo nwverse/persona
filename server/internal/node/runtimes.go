@@ -84,8 +84,10 @@ type runtimeHello struct {
 		Hash string `json:"hash"`
 	} `json:"package,omitempty"`
 	Caps struct {
-		Start        bool `json:"start"`
-		Send         bool `json:"send"`
+		Start bool `json:"start"`
+		Send  bool `json:"send"`
+		// Steer: session.send accepts steer: true to steer a running turn mid-turn instead of queueing.
+		Steer        bool `json:"steer"`
 		Interrupt    bool `json:"interrupt"`
 		Rename       bool `json:"rename"`
 		Close        bool `json:"close"`
@@ -181,10 +183,11 @@ type runtimeConn struct {
 	watched        map[string]bool // sessions this connection was asked to watch, including an attempt still pending
 	// watchTokens identifies the current attempt for each watched session. The counter is per connection and is never
 	// reset while it can have an RPC outstanding, so a late error cannot clear a newer attempt or a later hub watch.
-	watchTokens    map[string]uint64
-	nextWatchToken uint64
-	assistantPIDs  map[string]int
-	attestedPIDs   map[string]attestedWorker
+	watchTokens      map[string]uint64
+	nextWatchToken   uint64
+	assistantPIDs    map[string]int
+	assistantProcIDs map[string]osproc.ProcIdentity
+	attestedPIDs     map[string]attestedWorker
 	// onWatchFailed is nil in production and used by concurrency tests to observe completion after locks are released.
 	onWatchFailed func()
 	// drivenTold: sessions this connection was told the hub started through another runtime (runtime.driven).
@@ -232,6 +235,7 @@ type runtimeConn struct {
 	// a system that does not tell). A runtime running the assistant vouches for its descendants' MCP servers
 	// (mcpAssistantOf). hostPIDs optionally records verified sibling desktop host PIDs (runtime.host_pids).
 	pid      int
+	procID   osproc.ProcIdentity
 	hostPIDs []int
 	// superseded is true once a newer runtime.hello of the same runtime replaced this connection as stale (guarded by
 	// runtimeRegistry.mu).

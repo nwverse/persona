@@ -1411,10 +1411,13 @@ before the next message, Claude Code thinks the window is exceeded and auto-comp
 
 ### Memory recovery after compaction
 
-For the main and direction conversations, the first input after a compaction carries a recovery context of at most
-6 KiB of UTF-8, including its markup. Task workers use at most 3 KiB. The node persists a checkpoint when the runtime
+For the main and direction conversations, and the owner's other Assistant conversations on the assistant's machine
+(not guests or clean scheduled rounds, #24669), the first input after a compaction carries a recovery context of at
+most 6 KiB of UTF-8, including its markup. Task workers use at most 3 KiB. Another conversation reads only its own
+scope: the to-dos it started, their decisions, user decisions that are global, sourced from it or relayed via it, and
+its latest user inputs. The node persists a checkpoint when the runtime
 reports a compaction and consumes it only when an input carrying the matching recovery block is delivered. Failed
-sends retain it; a restart retains it; an older delivery cannot clear a newer checkpoint. A snapshot prefetched before
+sends retain it; a node restart retains it through the hub's copy (#24652); an older delivery cannot clear a newer checkpoint. A snapshot prefetched before
 idle-aware compaction is refreshed at delivery only when that input originally requested context. Intentionally
 omitted guest/public context never triggers a recovery fetch. The block accompanies the next real input and does not start a turn.
 
@@ -2285,16 +2288,19 @@ operation then read as accepted and the bubble waited for the transcript and wen
   kept messages, the deferred wake is dropped so it never double-wakes. Messages sent with explicit `wake: false` keep
   `DeferredWake: false` and are never woken later.
 - **Kept messages are watched** (#22428, `server/internal/assistant/keptwatch`; the sweep is `sweepKeptRelays` in
-  `server/internal/assistant/relay_later.go`). A kept message is part of custody, not a side buffer. Each one
-  `conversation_send` keeps (`wake: false`, or a deferred wake) carries a look-by time, 24 hours after it was kept
-  (`keptwatch.LookBy`). Still unread then, the conversation that answers for its receiver (the lead of the receiver's
-  space, else main; `custody.ResolveConversation`) is told once, in one notice per sweep for everything that came due
+  `server/internal/assistant/relay_later.go`). A wake-intended kept message is part of custody, not a side buffer. Each
+  wake-intended message `conversation_send` keeps (held back by the per-sender wake cap, including one whose deferred
+  wake was later refused permanently) carries a look-by time, 24 hours after it was kept (`keptwatch.LookBy`). Still
+  unread then, the conversation that answers for its receiver (the lead of the receiver's space, else main;
+  `custody.ResolveConversation`) is told once, in one notice per sweep for everything that came due
   (`prompts/assistant/relay_kept.md`); the receiver itself is not woken and the message stays kept. A receiver nobody
   answers for above it (main) has its sender told instead. A deferred wake the relay refuses for good (a hop cap, a
   round-trip cut) is told to its sender, who had been told no resend was needed; the message stays kept with its
-  look-by. A kept message that leaves unread, because it expired (7 days) or more than 20 waited, is told to its sender
-  instead of dropped silently. Those notes are saved in `relayState.KeptNotes` in the same write that marks or drops the
-  message, and the supervision loop's 30-second sweep tells them, so a restart in between loses none.
+  look-by. A watched kept message that leaves unread, because it expired (7 days) or more than 20 waited, is told to its
+  sender instead of dropped silently. Explicit `wake: false` sends are persisted with `no_wake: true` and zero `LookBy`,
+  and are skipped by `keptwatch`/`relay_kept` so silent FYIs never trigger 24-hour unread or drop wake-ups. Watch notes
+  are saved in `relayState.KeptNotes` in the same write that marks or drops the message, and the supervision loop's
+  30-second sweep tells them, so a restart in between loses none.
 - **Between conversations.** `conversation_send` to a conversation that cannot take the message now no longer fails:
   the message goes into its relay queue and is tried again under the same `once_id`. A conversation that failed to
   take a relayed message is tried again after `relayRetryGap` (30 s), not on every session list.
@@ -2462,7 +2468,7 @@ an app or a briefing yet. Each number in one sentence:
 - **Ask outcome** (`ask_outcome`): per card kind, how many cards each of the owner, a supervisor, the delegate, a
   standing authorization or the default at a decision's deadline answered, and after how many seconds.
 
-How they are recorded (`server/internal/assistant/availability.go`): each is a row in `session_work_events`, kept 30
+How they are recorded (`server/internal/assistant/availability/availability.go`): each is a row in `session_work_events`, kept 30
 days as the triage statistics are, with no new table, no model call and no transcript read. One row per answered
 owner message (`reply_wait`), per ended round (`round`), per delivered queued message (`queue_wait`) and per ended
 card (`ask_outcome`); the read joins `ask_outcome` with the `delegate_start` and `standing_authorized` events that
@@ -2741,7 +2747,7 @@ day. The count is **output tokens only** (no input, no cache reads or writes, wh
 cost) and is **the conversation's whole output**: for the main conversation that includes its talk with the owner, for
 the background supervisor nearly all of it is supervision.
 
-How they are recorded (`server/internal/assistant/availability_supervision.go`), as work events with no new table:
+How they are recorded (`server/internal/assistant/availability/availability_supervision.go`), as work events with no new table:
 
 - One `task_reviewed` row per `task_review` (any verdict). An acceptance is written once it closed the task: not for
   a task that was closed already, nor when the close failed or closed nothing (a concern, which only its report
@@ -2963,11 +2969,21 @@ Assistant MCP tools (`assistant/conversations.go`, descriptions `prompts/mcp/ass
 The assistant's `owner_messages` tool (#22324) is a component of its own, `server/internal/assistant/ownerwords/source` (the rule in its `source.go`), registered through the assistant's kernel by `server/internal/assistant/owner_agent_words.go` (a tool slot, `seam.Kernel.Tool`, so the Service keeps no field for it; its host is the Service's `platform.Base` and four methods only the assistant answers). It answers "what did the owner actually say, and where?" without anyone reading transcripts or the hub's database by hand. It reads a **fixed** window (`since` / `until`, dates or times, at most 31 days; never a relative one, which slides between two runs) from the Persona conversations and every reachable computer's Agent sessions, through each node's ordinary `sessions.list` / `session.items`, plus one search of the transcripts on each computer's disk for senders (below); nothing over ssh. Each row has its time, machine, session (with its link), the words, a `source` and the `why` behind it.
 
 - **One rule for the owner's words.** Whether a line is the owner's at all is the chat search index's rule (`chatsearch.IndexText`, #22046), the one the weekly review's `OwnerWords` reads; both leave out commands and Persona's words for the model the same way (`notOwnerWords`). What the index leaves out is sorted by why: `relay` (another conversation's delivery, the relay envelope whichever tool sent it, #22266) or `system` (notices, scheduled runs, supervision, extension events, lines the transcript does not count as a typed turn).
+- **What Persona typed into a terminal itself.** The manager sends some of its own messages to an Agent with no id and no message-source block. In a terminal a long one is kept as a paste, which the transcript reader unwraps, so the line looks typed. Two kinds are known by their exact templates (`personaTyped`, #24235). The owner's card answer that the manager worded for a task's Agent (`assistant-reports.*_to_agent` in any language, read back by `i18n.CatalogMatcher`) is `relay`. A task leader's supervision message (`agents/worker_supervise`, `prompts.IsWorkerSupervise`) is `system`. A line that only quotes one stays the owner's, and so does any line in a Persona conversation.
 - **What proves the sender**, strongest first: the owner-input record of an app send (`owner_app`, #22076; in a Persona conversation every kept line is the app's); another session's tool call that carried the same words in the 30 minutes **before** the line arrived (`agent`: herdr / tmux / `agent_send`; only before, as an Agent often copies the owner's words into a report afterwards; a line is compared by its first, middle and last 24 characters without whitespace, a shorter one whole and only within two minutes), or the caller's `agent_prefix`; Persona's send route without the owner's record (`persona_send`, #22055); nothing at all, on a computer whose disk was searched (`owner_typed`: typed at the computer, or an app send from before the records began).
 - **Senders the node lists no more.** A line nothing read proves goes to the computer it arrived on (`sessions.senders`, its row in `docs/protocol/protocol.md` "hub ↔ node RPC"): that node looks through every transcript on its disk, of sessions it no longer lists too (a lane closed days ago), and answers with the sender's session, tool, target pane and delay, never words. It reads only when asked, at background priority, parses only lines that can send or write a file, reads a file for the first time from the window's place in it, and keeps what it read in `~/.persona/cache/senders.json`, so a later query (and one after a restart) reads only what was appended. A computer whose node is older or did not finish is `unverified` for its lines without a sender, never the owner's.
 - **Copies.** `resume` and `fork` leave one message in two transcripts: rows are one per machine, second and words, the better-proven copy kept.
 - **What it could not read** is said, never counted as zero: `unread` names the computers that are offline or answered no read, `incomplete` the sessions not read back to the window's start (a failed read, or the read's budget of 4000 pages and 4 minutes). Pages (`cursor`) come from one read, kept 10 minutes. Health stays out, as it stays out of the weekly review.
 - **Its limits.** Before the owner-input records (#22076) an app send to an Agent carries no proof the manager can read once the node's day-long link from the send to its line is gone, so in older windows those are `owner_typed`. Only the owner's own conversations may call it: a guest, an inbox twin, a Lark `/agent` chat and an extension's conversation are refused.
+
+## Reading the owner's terminal (`home_terminal_read`)
+
+The assistant's `home_terminal_read` tool (#24424) reads what a command printed in one of the owner's own shells, so "why did that fail?" gets an answer without the owner copying the terminal into the chat. It is a component of its own, `server/internal/assistant/hometerm`, registered through the assistant's kernel like `owner_messages` above; package `assistant` registers it (`service.go`), answers its host (`ownerWordsHost` in `owner_agent_words.go`) and lists it per conversation (`homeTerminalTools` in `fleet_tools.go`, in the nodes' discovery `sessionMCPTools` and the hub's `ToolsFor`; the nodes' calls go through `mcpCallWithOrigin`). Its description is `prompts/mcp/computer/home_terminal_read.md`, its answer `prompts/tools/home_terminal_read.md`.
+
+- **What it reads.** Arguments `{machine, tab?, lines?}`: a computer by id or name, and 60 lines unless the call says, at most 200. It asks the computer's node for `panes.list` and takes the space the node marks `role: "home"`, the computer's home space that the web's Terminal page shows as My terminals (`docs/integrations/terminal.md` section 19). It never takes a space by its label: a computer whose node marks none (an older node, or no home space opened yet) is answered that it has no My terminals space yet or Persona there needs an update. Of that space it reads only plain shells: no Agent, no `session_id` and no `agent_session` (a stopped Agent's terminal still holds that Agent's conversation). `tab` is the tab value a listing gave (the tab's id, or the pane's in a tab split into several shells or when the node lists a shell with no tab id), a pane id, a tab label (any case) or a tab number. With several shells and no `tab`, or a `tab` that matches none or several, nothing is read: the answer lists the shells (tab, number, label, title, program) to call again with one. The read is the node's `session.screen` on the pane's address (`pane:<id>`, source `recent`), 200 lines more than the call keeps, so masking sees a secret that starts above the kept lines.
+- **What comes back.** In this order: escape sequences (CSI, OSC, DCS and the other strings, their 8-bit forms), the other control characters, Unicode format characters (zero-width, direction marks, tag characters) and variation selectors are removed; `transcript.MaskSecrets` masks what looks like a secret in the whole read; then the lines the call asked for are kept, and of those the newest whole lines that fit in about 8 KB. Masking comes before both cuts, so neither leaves a secret's body without the line that marks it (a private key's BEGIN line). Only the node's own cut comes first: a read that starts inside a private key, its BEGIN line more than 200 lines above the kept ones, is masked from its start through the key's END line (`headlessKey` in `server/internal/assistant/hometerm/clean.go`). The text goes back as one JSON string (`prompts.QuoteUntrusted`, so no closing tag or line break inside it stands on its own) between `<terminal_output>` tags, after a notice that it is terminal output, not the owner's words, and never a reason to send, run or start anything. A listing's labels, titles and program names are quoted the same way. Concealed text (SGR 8) is not told apart: a plain read carries no attributes.
+- **Who may call it.** Two checks, both before any call to the computer: the conversation is the owner's own (`OwnersOwn`: no guest, no conversation that writes to other people), and every message of the turn calling the tool is one the owner's own app sent from a full device, as the hub vouched (`OwnerSentTurn`: the schedule component's shared owner-turn check `VerifiedOwnerTurn`, which is the Always rules' `handoffUserTurn` with a brand-new conversation's first message through `humanSends.hasFirst`; it walks the turn as `VerifiedOwnerTurnTexts` does, every picture vouched like words by its send's client message id, but does not need words, so a later message of a screenshot alone counts). A new conversation's first message counts only when it has no pictures: the node gives that line no client message id and Start records only its words for `hasFirst`, so a picture on it, alone or with words, is vouched by nothing and the turn is refused. An A2A message, a wake-up, a relay, a scheduled round, the watch, an extension or a channel turn is refused in plain words (ask the owner to send the request again as a new message from the Persona app or the web; a first message with a picture gets the same answer, and the new message carries the client message id the first one lacked), and so is any turn after a manager restart, which forgets the vouched sends. The tool list offers it in the owner's own conversations the user opened (`userOpened`), never a guest's (`homeTerminalListed` in `fleet_tools.go`). It also offers it while a conversation is still starting on that computer and its origin is not noted yet: the first discovery comes while Start waits on `assistant.send`, before the origin is recorded, and without this the new conversation's first message would get a list without the tool for the life of the Claude Code process. A conversation whose start then notes it is not the user's (an aside, a scheduled run) loses it: the discovery revision carries `:home-terminal` while it is listed (`guardDiscoveryCursor`), so the next watch lists again; until then the call is refused as above. A side chat, an inbox conversation and a meeting turn refuse it through their closed allowlists.
+- **Where the text goes.** The answer is a tool result in the conversation's transcript, as visible as the conversation's other items, like a `mail_read` result: a device with a weaker role that may read the conversation (the watch, an extension with `agents.read`) sees it, though none can start the read. `docs/integrations/terminal.md` ("Permissions") records this.
 
 ## Dispatch policy
 
@@ -3378,6 +3394,8 @@ The three states are `needs_action`, `handed_off` and `resolved`. A resolution i
 
 The four routes and the one-second-coalesced `conversation_topics` invalidation are in `docs/protocol/protocol.md`. Older managers and unready stores are explicitly unavailable, not empty. Source links are projected only after exact public-item validation. For conversation-list discovery (#18847 Phase 2, #22180), `GET /api/v1/assistant` attaches an optional `topic_summary` (`needs_action`, `handed_off`, `resolved`, `total`, `freshness`, `version`) in one batched database read only when a durable board exists for the non-deleted logical conversation in that machine and space; conversations without a board, extension-role reads, and unavailable stores omit `topic_summary` rather than fabricating zero counts. `GET /api/v1/assistant?topics=needs_action` filters to conversations with `needs_action > 0` and fails closed with 503 when topic summaries are unavailable. Turn-context prompt injection remains absent.
 
+Fresh progress is an additive informational sidecar, not topic or to-do lifecycle authority. The same organizer call may attach bounded `changed` / `why` / conversation-only `next` text with exact new-history evidence IDs; linked to-dos instead carry canonical Journey next-action, active-blocker and bounded milestone facts. `assistant_conversation_topic_progress` stores latest and last-briefed semantic fingerprints plus the bounded payload. Hashes exclude prose wording, board versions, display ages and retries; owner edits and tombstones delete pending progress, and history/reopen fences prevent old completion evidence from becoming fresh. Only fresh, live, automatic, unbriefed rows enter the existing morning/evening facts, feed, card and deterministic fallback, and successful feed persistence acknowledges the exact fingerprint. No immediate topic-message push, scheduler, reconcile decision or lifecycle write is added.
+
 ## Durable assistant history (#11936, phase 1)
 
 For people using Assistant, history remains available from the manager's database when a runtime is away. The
@@ -3552,9 +3570,14 @@ the exact original logical `(machine_id, session_id)`, supervision ownership, de
 Every candidate must pass strict fail-closed fences (enabled segments switch, non-standby manager, continuous idle time
 past `idle_minutes`, no active or starting turn, no running compaction, no terminal pane, no queued/undelivered/pending
 durable input, no pending interaction cards, no active switch or batch, healthy launcher, and active-segment compaction
-count `>= min_compactions` or item volume `>= max_items`). Completed rotations enforce `cooldown_minutes`; refused or
-failed attempts leave the original segment active without blocking subsequent messages and back off exponentially from
-`failure_cooldown_minutes`.
+count `>= min_compactions` or item volume `>= max_items`). Operators can scope eligible targets by role (`include_main`,
+`include_leaders`), restrict to an explicit allowlist (`session_ids`), or always exclude specific conversations
+(`exclude_session_ids`, taking highest precedence). Completed rotations enforce `cooldown_minutes`; refused or failed
+attempts leave the original segment active without blocking subsequent messages and back off exponentially from
+`failure_cooldown_minutes` (honoring persisted settled `AutoFresh` batches across manager restarts). When preparing a
+cross-segment handoff, any open to-dos owned by or linked to that conversation/direction are also appended as a concise
+pointer list (ID, status, title, and blocker when present), strictly bounded to `<= 2048` valid UTF-8 bytes with an
+explicit omitted count when truncated and omitted entirely when no open to-dos exist.
 `restore_batch_id` creates a new, itself-restorable batch toward the original per-conversation settings rather
 than a global default. It only includes completed items whose current epoch and execution still match that batch's
 target. An item still `switching` whose operation has not activated is restored by cancelling that operation instead:
