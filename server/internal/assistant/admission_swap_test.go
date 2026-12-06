@@ -306,7 +306,6 @@ func TestAdmissionSwapDarwinSetting(t *testing.T) {
 		})
 	}
 }
-
 func TestAdmissionDarwinLoadAndMemoryDefaults(t *testing.T) {
 	ctx := context.Background()
 	s, _, d := admissionHub(t)

@@ -11,11 +11,14 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/exttools"
+	"github.com/nwverse/persona/server/internal/assistant/hometerm"
+	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -129,6 +132,26 @@ func (s *Service) sessionMCPTools(ctx context.Context, machine, session string, 
 	return tools
 }
 
+// homeTerminalTools lists home_terminal_read (hometerm) where homeTerminalListed says; each call also checks that the
+// owner sent its turn from a full device.
+func (s *Service) homeTerminalTools(ctx context.Context, machine, session string) []proto.Tool {
+	if !s.homeTerminalListed(ctx, machine, session) {
+		return nil
+	}
+	return localizedMCPTools(toolsNamed([]string{hometerm.ToolName}), s.toolLanguage(ctx))
+}
+
+// homeTerminalListed: never a guest's conversation; one the user opened, or one still starting on machine whose origin
+// is not noted yet (its first discovery comes while Start waits on assistant.send, startConversationOn), so the
+// first message's list has it. The discovery cursor follows this (guardDiscoveryCursor).
+func (s *Service) homeTerminalListed(ctx context.Context, machine, session string) bool {
+	if session == "" || s.isGuest(ctx, machine, session) {
+		return false
+	}
+	_, starting, several := s.startingSpace(machine, "")
+	return s.userOpened(ctx, session) || (starting || several) && !s.originNoted(ctx, machine, session)
+}
+
 // Discovery with a cursor must distinguish a denied/empty list from a failed
 // state read. Otherwise the failed list is cached until an unrelated link changes.
 func (s *Service) sessionMCPToolsChecked(ctx context.Context, machine, session string, assistant, guestHint bool) ([]proto.Tool, error) {
@@ -193,6 +216,8 @@ func (s *Service) sessionMCPToolsVisible(ctx context.Context, machine, session s
 			tools = append(tools, s.healthTools(ctx, machine, session)...)
 			tools = append(tools, s.externalSourceTools(ctx, machine, session)...)
 			tools = append(tools, s.externalWatchTools(ctx, machine, session)...)
+			tools = append(tools, s.homeTerminalTools(ctx, machine, session)...)
+			tools = append(tools, s.inboxReconcileTools(ctx, machine, session)...)
 			tools = exttools.FilterMainSpace(s.guardTools(ctx, machine, session, tools), s.ext, s.agentCallerSpace(ctx, machine, session))
 			tools = append(tools, s.spaceTools(ctx, machine, session)...) // space_state_update (track_space_md.go)
 		}
@@ -200,7 +225,12 @@ func (s *Service) sessionMCPToolsVisible(ctx context.Context, machine, session s
 			if s.agentKnowledgeAllowed(ctx, machine, session) {
 				tools = append(tools, toolsNamed(agentKnowledgeToolNames)...)
 			}
-			tools = append(tools, s.leaderTools(ctx, machine, session)...)
+			if lt := s.leaderTools(ctx, machine, session); len(lt) > 0 {
+				tools = append(tools, lt...)
+				if t, ok := s.moduleToolIfAvailable(ctx, modapi.SecondOpinionToolName); ok {
+					tools = append(tools, t)
+				}
+			}
 			tools = append(tools, s.spawnTools(ctx, machine, session)...)
 		}
 		cfg := s.a2aConfig(ctx)
@@ -377,13 +407,22 @@ func (s *Service) mcpCallWithOrigin(ctx context.Context, machine, session, name 
 	if !assistant && name == "task_review" {
 		return s.leaderTaskReview(ctx, machine, session, args)
 	}
+	if !assistant && name == modapi.SecondOpinionToolName {
+		if _, _, ok := s.leaderTask(ctx, machine, session); ok {
+			if out, err, ran := s.runModuleTool(ctx, machine, session, name, args); ran {
+				if err != nil {
+					return proto.TextResult(err.Error(), true)
+				}
+				return proto.TextResult(out, false)
+			}
+		}
+		return proto.TextResult("unknown tool "+name, true)
+	}
 	if !assistant && isDispatchTool(name) {
 		return s.dispatchTool(ctx, machine, session, name, args)
 	}
-	if assistant && (name == spaceStateTool || slices.Contains(healthToolNames, name)) { // listed per conversation, so not in Tools: its handler checks
-		return s.Tool(ctx, ToolCall{Name: name, Arguments: args, MachineID: machine, SessionID: session})
-	}
-	if assistant && s.isOwnTool(ctx, name) {
+	// Per-conversation tools (not in Tools; handlers enforce eligibility) and the assistant's own tools.
+	if assistant && (name == spaceStateTool || name == inboxreconcile.ToolName || name == hometerm.ToolName || slices.Contains(healthToolNames, name) || s.isOwnTool(ctx, name)) {
 		return s.Tool(ctx, ToolCall{Name: name, Arguments: args, MachineID: machine, SessionID: session})
 	}
 	switch {
@@ -444,11 +483,16 @@ func (s *Service) mcpCallWithOrigin(ctx context.Context, machine, session, name 
 			phoneNotifyDecision = decision
 			stripped := false
 			if a != nil {
-				for _, key := range []string{"push_level", "owner_quote", "related_key"} {
+				for _, key := range []string{"push_level", "owner_quote", "related_key", "hush"} {
 					if _, has := a[key]; has {
 						delete(a, key)
 						stripped = true
 					}
+				}
+				if phoneNotifyDecision.Hush {
+					// Hush is server-owned: the model can neither force nor cancel it.
+					a["hush"] = true
+					stripped = true
 				}
 				if redacted || stripped {
 					args, _ = json.Marshal(a)

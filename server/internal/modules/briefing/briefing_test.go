@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -47,7 +48,7 @@ func TestSettingValueAndCheck(t *testing.T) {
 	if err != nil || string(stored) != `{"stalled_minutes":25,"silent_minutes":150,"orphan_minutes":12,"card_minutes":4,"max_rows":7}` {
 		t.Fatalf("stored %s, %v", stored, err)
 	}
-	if got := describe(value(stored)); got != "stalled=25m, silent=150m, orphan=12m, cards=4m, max_rows=7" {
+	if got := describe(echoPrompts{})(value(stored), "zh-Hans"); got != "zh-Hans:assistant-settings_tool.briefing_waits_line{cards=4,orphan=12,rows=7,silent=150,stalled=25}" {
 		t.Fatalf("describe %q", got)
 	}
 }
@@ -184,6 +185,7 @@ func (h *fakeHost) Delivery() modapi.DeliveryPort                              {
 func (h *fakeHost) DayRecap() modapi.DayRecapPort                              { return h.dayRecap }
 func (h *fakeHost) WeeklyReview() modapi.WeeklyReviewPort                      { return nil }
 func (h *fakeHost) OwnerUtterances() modapi.OwnerUtterancePort                 { return nil }
+func (h *fakeHost) SecondOpinion() modapi.SecondOpinionPort                    { return nil }
 func (h *fakeHost) Prompts() modapi.PromptPort                                 { return h.prompts }
 
 type fakeTasks struct {
@@ -202,6 +204,10 @@ type fakeTasks struct {
 	setupTold    int
 	digestMarked bool
 	digest       []modapi.BriefTask
+	overview     assistantwire.OverviewDigest
+	overviewErr  error
+	charts       bool
+	topicRows    []assistantwire.ConversationTopicProgress
 }
 
 func (f *fakeTasks) BotLang(context.Context) string          { return f.lang }
@@ -212,6 +218,10 @@ func (f *fakeTasks) FeishuPushesOn(context.Context) bool     { return f.feishuPu
 func (f *fakeTasks) BoardRows(context.Context, string, string, time.Time) []modapi.BriefBoardRow {
 	return f.board
 }
+func (f *fakeTasks) OverviewDigest(context.Context, string, int) (assistantwire.OverviewDigest, error) {
+	return f.overview, f.overviewErr
+}
+func (f *fakeTasks) FeishuCardChartsEnabled(context.Context) bool { return f.charts }
 func (f *fakeTasks) AskCopy(id, _ string) (modapi.BriefAsk, bool) {
 	a, ok := f.asks[id]
 	return a, ok
@@ -246,6 +256,9 @@ func (f *fakeTasks) SetupTold(setup *modapi.BriefSetup, _ time.Time) {
 	if setup != nil {
 		f.setupTold++
 	}
+}
+func (f *fakeTasks) TopicProgress(context.Context, string) []assistantwire.ConversationTopicProgress {
+	return append([]assistantwire.ConversationTopicProgress(nil), f.topicRows...)
 }
 
 type fakeTodos struct {
@@ -428,14 +441,18 @@ func (f *fakeDayRecap) TodaysRecordings(context.Context, time.Time, *time.Locati
 	return f.recs
 }
 
-type fakePrompts struct{ modapi.PromptPort }
+type fakePrompts struct {
+	modapi.PromptPort
+	lastBrief modapi.BriefFacts
+}
 
-func (fakePrompts) RenderBriefFacts(b modapi.BriefFacts) string {
+func (f *fakePrompts) RenderBriefFacts(b modapi.BriefFacts) string {
+	f.lastBrief = b
 	return fmt.Sprintf("facts:waiting=%d,done=%d,failed=%d,accept=%d,later=%d",
 		b.WaitingTotal, b.DoneTotal, b.FailedTotal, b.AcceptTotal, b.LaterTotal)
 }
-func (fakePrompts) RenderNorthStarFacts(lines []string) string { return strings.Join(lines, "\n") }
-func (fakePrompts) BriefDayRunes(d *modapi.BriefDay) int {
+func (*fakePrompts) RenderNorthStarFacts(lines []string) string { return strings.Join(lines, "\n") }
+func (*fakePrompts) BriefDayRunes(d *modapi.BriefDay) int {
 	n := 0
 	for _, p := range d.Parts {
 		n += len([]rune(p.Summary))
@@ -448,22 +465,25 @@ func (fakePrompts) BriefDayRunes(d *modapi.BriefDay) int {
 	}
 	return n
 }
-func (fakePrompts) BoardRowMarkdown(_ string, n int, r modapi.BriefBoardRow) string {
+func (*fakePrompts) BoardRowMarkdown(_ string, n int, r modapi.BriefBoardRow) string {
 	return fmt.Sprintf("**%d** %s", n, r.Summary)
 }
-func (fakePrompts) OpenStageBar(_, stage string) string { return stage }
-func (fakePrompts) BoardRowPlain(_ string, n int, r modapi.BriefBoardRow) string {
+func (*fakePrompts) OpenStageBar(_, stage string) string { return stage }
+func (*fakePrompts) BoardRowPlain(_ string, n int, r modapi.BriefBoardRow) string {
 	return fmt.Sprintf("%d. %s", n, r.Summary)
 }
-func (fakePrompts) Translate(_ string, key string, args map[string]any) string {
+func (*fakePrompts) Translate(_ string, key string, args map[string]any) string {
 	if args != nil {
 		if n, ok := args["n"]; ok {
 			return fmt.Sprintf("%s=%v", key, n)
 		}
+		if text, ok := args["text"]; ok {
+			return fmt.Sprintf("%s:%v", key, text)
+		}
 	}
 	return key
 }
-func (fakePrompts) StripContext(s string) string { return s }
+func (*fakePrompts) StripContext(s string) string { return s }
 
 // Register wires the runner; Start/Sent/Claim/Push/Reached/Grace and Body wire JSON work purely over modapi ports.
 func TestRunnerLifecycleAndWireJSON(t *testing.T) {
@@ -741,4 +761,19 @@ type laterFunc func(context.Context, string) (bool, error)
 func (fn laterFunc) Handle(ctx context.Context, id string) (bool, error) { return fn(ctx, id) }
 func (laterFunc) Rows(context.Context, string, string, time.Time, int) ([]modapi.BriefBoardRow, int) {
 	return nil, 0
+}
+
+// echoPrompts echoes what a setting's line asks the host's catalog for: the language, the key and the arguments in
+// key order (the words themselves: assistant/settings's TestModuleSettingCardLinesInTheOwnersLanguage).
+type echoPrompts struct{ modapi.PromptPort }
+
+func (echoPrompts) Translate(lang, key string, args map[string]any) string {
+	var parts []string
+	for _, k := range slices.Sorted(maps.Keys(args)) {
+		parts = append(parts, k+"="+fmt.Sprint(args[k]))
+	}
+	if len(parts) == 0 {
+		return lang + ":" + key
+	}
+	return lang + ":" + key + "{" + strings.Join(parts, ",") + "}"
 }

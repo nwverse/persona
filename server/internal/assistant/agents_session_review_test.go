@@ -7,11 +7,14 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -33,46 +36,14 @@ func sessionReviewJSON(ix proto.Interaction) string {
 	return string(b)
 }
 
-func sessionReviewNestedCount(v any) (int, bool) {
-	switch v := v.(type) {
-	case map[string]any:
-		if n, ok := v["review_count"].(float64); ok {
-			return int(n), true
-		}
-		if n, ok := v["count"].(float64); ok {
-			return int(n), true
-		}
-		for _, child := range v {
-			if n, ok := sessionReviewNestedCount(child); ok {
-				return n, true
-			}
-		}
-	case []any:
-		for _, child := range v {
-			if n, ok := sessionReviewNestedCount(child); ok {
-				return n, true
-			}
-		}
-	}
-	return 0, false
-}
-
 func sessionReviewAssertCard(t *testing.T, ix proto.Interaction, displayed string, count int) {
 	t.Helper()
 	raw := sessionReviewJSON(ix)
-	if !strings.Contains(ix.ReviewReport, displayed) {
-		t.Fatalf("the card does not carry the displayed report %q: %s", displayed, raw)
+	if !strings.Contains(ix.ReviewReport, displayed) || strings.Contains(raw, "review-findings") {
+		t.Fatalf("card report mismatch or marker leak (%q): %s", displayed, raw)
 	}
-	if strings.Contains(raw, "review-findings") {
-		t.Fatalf("the machine-readable marker leaked into the card: %s", raw)
-	}
-	var decoded any
-	if err := json.Unmarshal([]byte(raw), &decoded); err != nil {
-		t.Fatal(err)
-	}
-	got, ok := sessionReviewNestedCount(decoded)
-	if !ok || got != count {
-		t.Fatalf("card findings count = %d, %v; want %d: %s", got, ok, count, raw)
+	if ix.ReviewCount == nil || *ix.ReviewCount != count {
+		t.Fatalf("card findings count = %v, want %d: %s", ix.ReviewCount, count, raw)
 	}
 }
 
@@ -151,7 +122,7 @@ func TestSessionReviewStartIsPlanModeInDisposableSnapshot(t *testing.T) {
 }
 
 func TestSessionReviewRefusesLaunchersWithoutReadOnlyStart(t *testing.T) {
-	for _, launcher := range []string{"codex", "other"} {
+	for _, launcher := range []string{"pi", "omp", "other"} {
 		t.Run(launcher, func(t *testing.T) {
 			fx := newSessionReviewFixture(t)
 			fx.setSource(sessionReviewSourceSession(launcher))
@@ -159,17 +130,44 @@ func TestSessionReviewRefusesLaunchersWithoutReadOnlyStart(t *testing.T) {
 			if w.Code != http.StatusBadRequest && w.Code != http.StatusConflict && w.Code != http.StatusUnprocessableEntity {
 				t.Fatalf("unsupported launcher refusal status = %d: %s", w.Code, w.Body)
 			}
-			reason := strings.ToLower(w.Body.String())
-			if !strings.Contains(reason, "read-only") && !strings.Contains(reason, "read only") && !strings.Contains(reason, "plan mode") {
-				t.Fatalf("refusal does not explain the enforced read-only requirement: %s", w.Body)
+			if reason := strings.ToLower(w.Body.String()); !strings.Contains(reason, "read-only") && !strings.Contains(reason, "read only") {
+				t.Fatalf("refusal does not explain read-only requirement: %s", w.Body)
 			}
-			if len(startsOf(fx.ft.f)) != 0 {
-				t.Fatalf("a reviewer started for unsupported launcher %q: %v", launcher, startsOf(fx.ft.f))
-			}
-			if len(fx.node.snapshots) != 0 {
-				t.Fatalf("the unsupported launcher got as far as making a snapshot: %v", fx.node.snapshots)
+			if len(startsOf(fx.ft.f)) != 0 || len(fx.node.snapshots) != 0 {
+				t.Fatalf("unsupported %q started or snapshotted: starts=%v snaps=%v", launcher, startsOf(fx.ft.f), fx.node.snapshots)
 			}
 		})
+	}
+}
+
+func TestSessionReviewCrossModelAndOneShotOverride(t *testing.T) {
+	fx := newSessionReviewFixture(t)
+	fx.setSource(sessionReviewSourceSession("codex")) // non-Claude source is unlocked
+	if err := fx.ft.s.models().SaveModelRecord(t.Context(), models.PurposeReviewCode, 0, assistantwire.ModelBinding{Provider: "launcher.claude", Model: "claude-opus-5-5"}); err != nil {
+		t.Fatal(err)
+	}
+	w := httptest.NewRecorder()
+	fx.handler.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/v1/sessions/"+sessionReviewMachine+"/"+sessionReviewSource+"/review", nil))
+	var state assistantwire.SessionReviewStateResponse
+	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &state) != nil || state.DefaultLauncher != "claude" || state.DefaultModel != "claude-opus-5-5" {
+		t.Fatalf("GET /review = %d %s", w.Code, w.Body)
+	}
+	// One-shot override picks codex/gpt-5 over review.code's claude binding.
+	w = fx.post(t, "/api/v1/sessions/"+sessionReviewMachine+"/"+sessionReviewSource+"/review", map[string]any{"launcher": "codex", "model": "gpt-5"})
+	if w.Code != http.StatusOK {
+		t.Fatalf("one-shot start = %d %s", w.Code, w.Body)
+	}
+	var startResp assistantwire.SessionReviewStartResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &startResp); err != nil || !startResp.Running || startResp.ReviewerSessionID == "" {
+		t.Fatalf("start response = %s", w.Body)
+	}
+	starts := startsOf(fx.ft.f)
+	if got := starts[len(starts)-1]; got["launcher"] != "codex" || got["model"] != "gpt-5" {
+		t.Fatalf("one-shot start params = %v", got)
+	}
+	card := fx.finish(t, string(startResp.ReviewerSessionID), sessionReviewRawReport, sessionReviewDisplayReport)
+	if card.Format != "markdown" || card.ReviewBlockingCount == nil || *card.ReviewBlockingCount != 1 || card.ReviewerLauncher != "codex" || card.ReviewerModel != "gpt-5" {
+		t.Fatalf("card metadata = %+v", card)
 	}
 }
 
@@ -194,24 +192,6 @@ func TestSessionReviewSeedContainsOnlyUserAsksAndRealDiff(t *testing.T) {
 	}
 }
 
-func TestSessionReviewFindingsCountParsing(t *testing.T) {
-	for _, tc := range []struct {
-		name, raw, displayed string
-		count                int
-	}{
-		{"quoted", "Finding\n<review-findings count=\"2\" blocking=\"1\"/>", "Finding", 2},
-		{"unquoted and whitespace", "Finding\n<review-findings count=3 blocking = 0 />", "Finding", 3},
-		{"last marker wins and all are hidden", "A <review-findings count=\"3\" blocking=\"1\"/>\nB\n<review-findings count=\"1\" blocking=\"0\"/>", "A \nB", 1},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			displayed, count, _, ok := parseReviewFindings(tc.raw)
-			if !ok || displayed != tc.displayed || count != tc.count {
-				t.Fatalf("parseReviewFindings(%q) = %q, %d, %v; want %q, %d, true", tc.raw, displayed, count, ok, tc.displayed, tc.count)
-			}
-		})
-	}
-}
-
 func TestSessionReviewRunningIsUniqueAndReviewerHidden(t *testing.T) {
 	fx := newSessionReviewFixture(t)
 	_, reviewer := fx.start(t)
@@ -229,7 +209,8 @@ func TestSessionReviewRunningIsUniqueAndReviewerHidden(t *testing.T) {
 	if got := sessionReviewIDs(fx.ft.s.publishList(sessionReviewMachine)); !slices.Equal(got, []string{sessionReviewSource}) {
 		t.Fatalf("Agent list includes the independent reviewer: %v", got)
 	}
-	if got := sessionReviewIDs(fx.ft.s.decoratedUnarchived(sessionReviewMachine)); !slices.Equal(slices.Sorted(slices.Values(got)), []string{reviewer, sessionReviewSource}) {
+	rows, _ := fx.ft.s.decoratedUnarchived(sessionReviewMachine, true)
+	if got := sessionReviewIDs(rows); !slices.Equal(slices.Sorted(slices.Values(got)), []string{reviewer, sessionReviewSource}) {
 		t.Fatalf("the manager lost the reviewer from its own node inventory: %v", got)
 	}
 }

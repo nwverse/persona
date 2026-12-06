@@ -37,7 +37,10 @@ import (
 //   - It starts threads and sends messages with `t3 thread start` and `t3 thread send`, the command line T3 Code
 //     documents for scripts on the host. These run with the machine owner's authority, as T3 Code's own clients do, so
 //     a thread in any mode takes them. A session issued with `t3 auth session issue` carries T3 Code's narrowest mode
-//     ceiling (approval-required), which would refuse sends to threads in the default full-access mode.
+//     ceiling (approval-required), which would refuse sends to threads in the default full-access mode. A mid-turn
+//     interjection (`steer: true` on a busy thread, text only) instead calls MCP `t3_thread_send` with `mode: "steer"`
+//     through actOnThread (signing in a temporary full-access session above approval-required and revoking it after),
+//     falling back to `t3 thread send` only on explicit pre-dispatch refusals.
 //   - A start with no first message opens a session that waits for one: that message starts the thread, which goes on
 //     under the same session id (t3codebridge_waiting.go).
 //   - A new thread runs with the provider and model the bridge picks from the start's launcher and model and what T3
@@ -48,14 +51,15 @@ import (
 //   - A message with pictures goes through T3 Code's MCP attachment tools instead, sent with a full-access session the
 //     bridge signs in for that message and revokes after (t3codebridge_pictures.go).
 //
-//   - It reads what a live thread waits on, so a thread that asks shows as Needs you, and raises its questions as cards
-//     where T3 Code takes the bridge's answer (t3codebridge_questions.go).
+//   - It reads what a live thread waits on, so a thread that asks shows as Needs you, and raises its questions as cards.
+//     A card's answer, and a stop, in a thread above the ceiling of the bridge's session go with a full-access session
+//     signed in for that answer or stop and revoked after (t3codebridge_questions.go).
 //   - A thread on a Claude provider runs Claude Code through its SDK, so its conversation is a Claude transcript on this
 //     machine: its row names that transcript, read from the server's state database beside its state, so the thread is
 //     listed once and a message to the transcript goes to the thread (t3codebridge_transcripts.go).
 //
-// What T3 Code does not let the bridge do stays in T3 Code: approvals (its MCP tools cannot answer one), answers in a
-// thread above the bridge's mode ceiling, rewinds, worktree management and changing a running thread's mode or effort.
+// What T3 Code does not let the bridge do stays in T3 Code: approvals (its MCP tools cannot answer one), rewinds,
+// worktree management and changing a running thread's mode or effort.
 
 // t3codeRuntimeID is the runtime id the T3 Code bridge registers with (and its sessions' space kind and host).
 const t3codeRuntimeID = proto.EngineT3Code
@@ -392,6 +396,10 @@ type t3codeBridge struct {
 	efforts  map[string]*t3codeEffort      // T3 thread id -> the thinking effort Persona started it with (t3codebridge_modes.go)
 	pushed   string                        // last marshalled sessions list
 
+	// fullAccessDownUntil: a full-access sign-in for an answer failed, and until then the questions of threads above
+	// the bridge's ceiling get no card (t3codebridge_questions.go). Guarded by mu.
+	fullAccessDownUntil time.Time
+
 	firstMu sync.Mutex // one first message to a waiting session at a time (t3codebridge_waiting.go)
 }
 
@@ -463,7 +471,7 @@ func (b *t3codeBridge) run(ctx context.Context, version string) error {
 		"agent":    "codex",
 		"version":  version,
 		"instance": newUUID(),
-		"caps":     map[string]any{"send": true, "interrupt": true, "start": true, "close": true},
+		"caps":     map[string]any{"send": true, "steer": true, "interrupt": true, "start": true, "close": true},
 	}
 	if err := b.peer.Call(ctx, "runtime.hello", hello, nil); err != nil {
 		return fmt.Errorf("hello: %w", err)

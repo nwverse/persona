@@ -7,8 +7,10 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/codereview"
 	"github.com/nwverse/persona/server/internal/assistant/custody"
 	taskprojection "github.com/nwverse/persona/server/internal/assistant/task/projection"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
@@ -398,13 +400,27 @@ func (g superviseSignal) custodyClass() custody.Class {
 func (g superviseSignal) immediate() bool { return g.custodyClass().AtOnce() }
 
 type superviseBook struct {
-	routingMu   sync.RWMutex // moves and card creation exclude routing/delivery; ordinary deliveries may run concurrently
-	mu          sync.Mutex
-	writeMu     sync.Mutex        // one ledger write at a time (updateSupervision)
-	roundEpochs map[string]uint64 // by todo, protected by writeMu; distinguishes a new round from a scope's state reset
-	digestMu    sync.Mutex        // one whole digest, including todo and durable-pending restoration; teardown drains it
-	dedupMu     sync.Mutex        // serializes digest reservations and delivery
-	dedup       map[string]superviseFingerprint
+	routingMu  sync.RWMutex // moves and card creation exclude routing/delivery; ordinary deliveries may run concurrently
+	mu         sync.Mutex
+	writeMu    sync.Mutex // one ledger write at a time (updateSupervision)
+	sentinelMu sync.Mutex // serializes read-modify-write of the #18675 sentinel recovery budget document
+	// sentinelMem is the process-memory fallback for the sentinel budget when the Service has no Store
+	// (storeless build). The published map is treated as immutable after publication: loadSentinelRecovery
+	// copies it under the atomic pointer and mutateSentinelDoc builds a new map and publishes it via save, so a
+	// lock-free sweep read cannot race an off-loop nudge worker's settlement write under `go test -race`
+	// (#19627 ARK R10 P2, inline 4813936924). sentinelMu still serializes the load-mutate-save RMW.
+	sentinelMem atomic.Pointer[sentinelRecoveryDoc]
+	// sentinelInflight tracks tasks whose bounded nudge delivery (a stopped-agent resume can take minutes plus
+	// compaction) is running on a worker goroutine, so a later 30 s sweep does not dispatch a duplicate attempt while
+	// the first delivery is still out (#19627 ARK R6 P2). Guarded by sentinelInflightMu; sentinelWg drains the
+	// workers (tests wait on it at cleanup).
+	sentinelInflightMu sync.Mutex
+	sentinelInflight   map[string]struct{}
+	sentinelWg         sync.WaitGroup
+	roundEpochs        map[string]uint64 // by todo, protected by writeMu; distinguishes a new round from a scope's state reset
+	digestMu           sync.Mutex        // one whole digest, including todo and durable-pending restoration; teardown drains it
+	dedupMu            sync.Mutex        // serializes digest reservations and delivery
+	dedup              map[string]superviseFingerprint
 	// failedBatchMu serializes the durable leader-failure cooldown document. failedBatches is its memory-only
 	// fallback when this manager has no store; failedBatchesLoaded says whether deferred members were restored.
 	failedBatchMu       sync.Mutex
@@ -437,7 +453,8 @@ type superviseBook struct {
 	noMainSince, noMainLogged               time.Time
 	holds                                   map[string]supervisionHold
 	holdsLoaded, holdsDirty                 bool
-	pendingHolds                            map[string]supervisionHold
+	activeHolds                             map[string]map[time.Time]supervisionHold
+	pendingHolds                            map[string]map[string]pendingSupervisionHold
 	stallsHandled                           map[string]handledStall
 	stallsHandledLoaded, stallsHandledDirty bool
 	sideLinks                               map[string][]string // side conversation → task/conversation links to attach to its user-level supervision push
@@ -1165,6 +1182,80 @@ func preserveIdleHandoff(cur, next superviseSignal) superviseSignal {
 // messages a couple of minutes apart. An Agent that goes on working past it has its report told on its own.
 var reportStopHold = 2 * time.Minute
 
+// activeAutoReviewDeadlines returns effective deadlines for todos with an actively running auto-review.
+// Callers MUST invoke this before locking s.supervise.mu (lock order: todos.mu -> supervise.mu).
+func (s *Service) activeAutoReviewDeadlines(now time.Time, fallbackTimeout time.Duration) map[string]time.Time {
+	s.todos.mu.RLock()
+	defer s.todos.mu.RUnlock()
+	var out map[string]time.Time
+	for id, t := range s.todos.todos {
+		if t == nil || t.DoneAt != nil || t.Supervision == nil || t.Supervision.AutoReview == nil {
+			continue
+		}
+		a := t.Supervision.AutoReview
+		if !codereview.IsActivelyRunning(a.State, a.StartedAt, a.DeadlineAt, now, fallbackTimeout) {
+			continue
+		}
+		until := a.DeadlineAt
+		if until.IsZero() {
+			until = a.StartedAt.Add(fallbackTimeout)
+		}
+		if out == nil {
+			out = map[string]time.Time{}
+		}
+		out[id] = until
+	}
+	return out
+}
+
+func (s *Service) holdDoneReportForAutoReview(todoID string, until time.Time) {
+	if todoID == "" || until.IsZero() {
+		return
+	}
+	b := &s.supervise
+	b.mu.Lock()
+	var updated []string
+	for id, g := range b.pending {
+		if g.Todo == todoID && g.Kind == sigReport && g.Report == upReportDone && g.NotBefore.Before(until) {
+			g.NotBefore = until
+			b.pending[id] = g
+			updated = append(updated, id)
+		}
+	}
+	if len(updated) > 0 {
+		s.updateSupervisePending(func(pending map[string]superviseSignal) {
+			for _, id := range updated {
+				if cur, ok := pending[id]; ok && cur.NotBefore.Before(until) {
+					cur.NotBefore = until
+					pending[id] = cur
+				}
+			}
+		})
+	}
+	b.mu.Unlock()
+}
+
+func (s *Service) dropDoneReportForAutoReview(todoID string) {
+	if todoID == "" {
+		return
+	}
+	b := &s.supervise
+	b.mu.Lock()
+	for id, g := range b.pending {
+		if g.Todo == todoID && g.Kind == sigReport && g.Report == upReportDone {
+			delete(b.pending, id)
+		}
+	}
+	s.updateSupervisePending(func(pending map[string]superviseSignal) {
+		for id, cur := range pending {
+			if cur.Todo == todoID && cur.Kind == sigReport && cur.Report == upReportDone {
+				delete(pending, id)
+			}
+		}
+	})
+	b.mu.Unlock()
+}
+
 // releaseReportsLocked: g ends its task's turn, so the reports of that task held for it (reportStopHold) are due now
 // and go out with it. It returns their ids for the durable outbox; s.supervise.mu is held.
 func (s *Service) releaseReportsLocked(g superviseSignal) []string {
@@ -1407,6 +1498,9 @@ func watchSignals(t Todo, agents []proto.Session, now time.Time, groups ...super
 	if v == nil || t.DoneAt != nil {
 		return nil
 	}
+	if v.AutoReview != nil && v.AutoReview.State == autoRunning {
+		return nil
+	}
 	switch v.state(t) {
 	case reviewClosing, reviewUserCheck:
 		return nil
@@ -1558,6 +1652,7 @@ func (s *Service) superviseWatch(ctx context.Context, now time.Time) {
 	s.checkInboxReplyApprovals(ctx, now)
 	s.autoReviewTick(ctx, now)
 	s.sessionReviewTick(ctx, now)
+	s.pruneCodeReviewBudgets(ctx)
 	s.recheckOutageHolds(ctx, now)
 	s.askTick(now)                 // cards held past their time go up a rung (ask_route.go)
 	s.handOverUnreviewed(ctx, now) // a review a side conversation left waiting goes to the main one's follow-up (side_handover.go)
@@ -1583,10 +1678,11 @@ func (s *Service) superviseWatch(ctx context.Context, now time.Time) {
 	if err := s.replayTodoOutbox(ctx); err != nil {
 		s.logf("to-do Outbox: replay: %v", err)
 	}
-	lists := machineSessions{} // each machine listed once for all the supervised tasks (#3029)
-	history := s.planHistoryOnce()
-	var remediedPlans []string
-	s.backfillBriefs(ctx, tasks) // tasks from before briefs get one from what they still have (task_brief.go)
+	lists := machineSessions{}                 // each machine listed once for all the supervised tasks (#3029)
+	history := s.planHistoryOnce()             // and the plans read once, when a task's start needs them (start_remedy.go)
+	sentinelDoc := s.loadSentinelRecovery(ctx) // #18675: the sentinel budget is one shared settings row; read once per sweep
+	var remediedPlans []string                 // plan ids remedied this sweep, so the stuck watch sees post-remedy history
+	s.backfillBriefs(ctx, tasks)               // tasks from before briefs get one from what they still have (task_brief.go)
 	groups := allStoppedTaskGroups(tasks)
 	cfg := s.settings(ctx)
 	todosV2 := cfg.todosV2On()
@@ -1716,7 +1812,8 @@ func (s *Service) superviseWatch(ctx context.Context, now time.Time) {
 		}
 		s.briefClock(ctx, t, now) // past its brief's clock with no end (task_brief_scope.go)
 		s.signalNativeLoopNoop(ctx, t)
-		s.watchTurn(ctx, t, agents) // a turn that ended with no working heard, or was left half handled (task_turns.go)
+		s.watchTurn(ctx, t, agents)                                         // a turn that ended with no working heard, or was left half handled (task_turns.go)
+		s.maybeSentinelRecoveryDoc(ctx, t, agents, lists, now, sentinelDoc) // #18675 bounded resume for the sentinel
 	}
 	s.stuckWatch(ctx, now, &stuckWatchReads{lists: lists, history: s.planHistoryAfterRemedies(ctx, history, remediedPlans)})
 	if s.expireSupervisionHolds(ctx, now) {
@@ -1724,6 +1821,7 @@ func (s *Service) superviseWatch(ctx context.Context, now time.Time) {
 	}
 	if s.todosLoaded() {
 		s.pruneHandledStalls(ctx, openIDs)
+		s.pruneSentinelRecovery(ctx, openIDs) // #19627 r4: drop episodes of finished/deleted tasks
 	}
 	s.queueTodoBlockerSweep(ctx, now)
 }

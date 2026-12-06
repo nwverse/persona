@@ -216,7 +216,7 @@ strings, and a time is absolute RFC 3339. The keys are stable identifiers: never
 | Key | Reason | Args |
 | --- | --- | --- |
 | `failed_start` | `failed_start` | `error`: the to-do's `start_error`, the hub's text (see "Judgement calls") |
-| `agent_asks` | `agent_asks` | `run`: the asking run's title; `text`: what it asks (as its ask's `text`), absent when nothing says |
+| `agent_asks` | `agent_asks` | `run`: the asking run's title; `text`: what it asks (as its ask's `text`), absent when nothing says. A waiting generic external run (#16160): `run` is its `source`, `text` its `summary`, else its status |
 | `interrupted` | `interrupted` | `run` |
 | `stopped_unfinished` | `stopped_unfinished` | `run`, optional `text` |
 | `decision` | `owner_decides` or `can_wait`, for a decision | `text`: the question (a `needs_user` review's when no ask is listed); `recommend`, absent when none is recommended |
@@ -228,7 +228,7 @@ strings, and a time is absolute RFC 3339. The keys are stable identifiers: never
 | `starting` | `starting` | `run` |
 | `background` | `background` | `run` |
 | `parked` | `parked`, `someone_else` | `reason`: the park's reason; `until`: the park's end |
-| `finished` | `finished_unseen`, `finished_recent` | `run`: the run whose turn finished; absent when a review not done yet or the ask says it finished |
+| `finished` | `finished_unseen`, `finished_recent`; `rest`, for a failed or cancelled generic external run (#16160) | `run`: the run whose turn finished (an external run's `source`); absent when a review not done yet or the ask says it finished; `reason`: a failed or cancelled external run's `summary`, absent when none |
 | `accepted` | `finished_unseen`, `finished_recent`, for accepted work | none |
 | `deployed` | `finished_unseen`, `finished_recent`, for deployed work | none |
 | `pr_open` | `pr_open` | none: a row never names a PR |
@@ -355,7 +355,10 @@ Where the proposal and today's code leave a choice open, these cases make it; ch
   Inactive mark, which it gets 48 hours after its return if nothing moves.
 - **A cancellation is read off the ledger**, as the web reads it: the list sends a cancelled to-do's `done_by` as
   `review`, and its supervision's `state` says `cancelled` (`canceled_seen`). An owner's close of a task once cancelled
-  and reopened is the owner's (`done_by` empty).
+  and reopened is the owner's (`done_by` empty). A failed start its supervisor cancelled before #5322 keeps its
+  `start_error` with `done_by` empty in the store; the list sends it as #5322 leaves one (`done_by` `review`, a
+  `cancelled_at`, no `start_error`), and the projection reads the stored shape as cancelled too when the ledger's last
+  review is that cancellation, at or after the failure (`CancelledFailedStart`, #24264).
 - **A start that fails on a to-do already closed** keeps the close as its `done_at` (FailTodo leaves a set one), so it
   reads as a failed start, open, its 48 hours counted from the close; today's hub reads it the same way.
 - **A due day ends at midnight in `loc`**, and a task due ahead gets no Inactive mark (`due_day_in_loc`, where the day

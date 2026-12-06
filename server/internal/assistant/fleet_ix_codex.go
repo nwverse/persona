@@ -41,8 +41,9 @@ func (s *Service) syncCodexInteractions(machine string, params json.RawMessage) 
 	listed := map[string]proto.Interaction{}
 	lang := s.commandInputLang(p.Interactions)
 	for _, ix := range p.Interactions {
-		// Display-copy, approval-batch, decision-class and outbound-sender fields are manager-owned at every node-controlled ingress.
+		// Display copies, approval batches, decision classes, sender options and question evidence are manager-owned.
 		ix.MirrorOf, ix.MirrorMain = "", false
+		ix.TodoID = ""
 		ix.AnswerState = proto.AnswerDelivery{}
 		ix.Delegating, ix.Delegate, ix.PushLevel = false, nil, ""
 		ix.ApprovalBatchID, ix.ApprovalItemID = "", ""
@@ -53,7 +54,7 @@ func (s *Service) syncCodexInteractions(machine string, params json.RawMessage) 
 		if ix.Kind != proto.IxPermission {
 			ix.GatedCommand = nil
 		}
-		ix.DecisionClass = ""
+		ix.DecisionClass, ix.ContextView = "", nil
 		ix.SenderOptions, ix.DefaultSender = nil, ""
 		// A command-input card comes only from this list, in its own shape (fleet_ix_command.go).
 		input := proto.IsCommandInputCard(ix)
@@ -79,7 +80,7 @@ func (s *Service) syncCodexInteractions(machine string, params json.RawMessage) 
 		} else if _, ok := s.mainApprovalMirror(context.Background(), ix); ok {
 			ix.MirrorMain = true
 		}
-		listed[ix.ID] = ix
+		listed[ix.ID] = s.bindInteractionTodo(context.Background(), ix)
 	}
 	s.fleet.mu.Lock()
 	m := s.ixMapLocked()

@@ -550,7 +550,7 @@ func (s *Service) askLadder(ctx context.Context, ix proto.Interaction) (ladder [
 	homeFor := func(id string) string {
 		m := s.directionMachine(ctx, cfg, id)
 		if s.devs != nil {
-			m = s.devs.Canonical(m) // as the session lists the apps see are (busyLocked reads stateSince)
+			m = s.devs.Canonical(m) // as the session lists the apps see are (busyLocked reads published marks)
 		}
 		return m
 	}
@@ -967,7 +967,8 @@ func (s *Service) askTick(now time.Time) {
 	}
 }
 
-// needsYouLocked: the conversation holding the card needs the user itself, so it cannot handle an owner-only card.
+// needsYouLocked: the published state says the conversation holding the card needs the user itself, so it cannot
+// handle an owner-only card.
 // s.fleet.mu is held.
 func (r *askRoute) needsYouLocked(s *Service) bool {
 	to := r.at()
@@ -975,8 +976,8 @@ func (r *askRoute) needsYouLocked(s *Service) bool {
 	if to == "" || machine == "" {
 		return false
 	}
-	mk, ok := s.fleet.stateSince[[2]string{machine, to}]
-	return ok && mk.state == proto.StateNeedsYou
+	mk, ok := s.fleet.stateMarks.Get(machine, to)
+	return ok && mk.State() == proto.StateNeedsYou
 }
 
 // busyLocked: the conversation the card waits with is on a turn now, as the state the apps show it says: it is working
@@ -987,8 +988,8 @@ func (r *askRoute) busyLocked(s *Service) bool {
 	if to == "" || machine == "" {
 		return false
 	}
-	mk, ok := s.fleet.stateSince[[2]string{machine, to}]
-	return ok && mk.state == proto.StateWorking
+	mk, ok := s.fleet.stateMarks.Get(machine, to)
+	return ok && mk.State() == proto.StateWorking
 }
 
 // ringAsks tells the user of task todo's cards ids, still pending and not told yet, as one: the apps get each card
@@ -1145,6 +1146,7 @@ type askEscalateArgs struct {
 	RawTodoID             string
 	TodoID, InteractionID string
 	Reason, Recommend     string
+	Links                 []visualLink
 	WhyOwner              string
 	P0                    bool
 }
@@ -1153,12 +1155,14 @@ type askEscalateArgs struct {
 // why_owner and a reason. The notify judgment evaluation reads the model's calls with it too.
 func parseAskEscalateArgs(args json.RawMessage) (askEscalateArgs, error) {
 	var a struct {
-		TodoID        string `json:"todo_id"`
-		InteractionID string `json:"interaction_id"`
-		Reason        string `json:"reason"`
-		Recommend     string `json:"recommend"`
-		WhyOwner      string `json:"why_owner"`
-		P0            bool   `json:"p0"`
+		Link          string       `json:"link"`
+		Links         []visualLink `json:"links"`
+		TodoID        string       `json:"todo_id"`
+		InteractionID string       `json:"interaction_id"`
+		Reason        string       `json:"reason"`
+		Recommend     string       `json:"recommend"`
+		WhyOwner      string       `json:"why_owner"`
+		P0            bool         `json:"p0"`
 	}
 	if err := json.Unmarshal(args, &a); err != nil {
 		return askEscalateArgs{}, fmt.Errorf("arguments: %w", err)
@@ -1176,7 +1180,7 @@ func parseAskEscalateArgs(args json.RawMessage) (askEscalateArgs, error) {
 	if reason == "" {
 		return askEscalateArgs{}, errors.New("reason is required: in a sentence, what the user is to decide")
 	}
-	return askEscalateArgs{RawTodoID: a.TodoID, TodoID: todoID, InteractionID: interactionID, Reason: reason, Recommend: recommend, WhyOwner: a.WhyOwner, P0: a.P0}, nil
+	return askEscalateArgs{RawTodoID: a.TodoID, TodoID: todoID, InteractionID: interactionID, Reason: reason, Recommend: recommend, Links: normalizedCardLinks(a.Link, a.Links), WhyOwner: a.WhyOwner, P0: a.P0}, nil
 }
 
 // toolAskEscalate hands the user a task's waiting cards or one taskless card held by the caller.
@@ -1187,7 +1191,7 @@ func (s *Service) toolAskEscalate(ctx context.Context, self string, args json.Ra
 	}
 	todoID, interactionID, reason, recommend := p.TodoID, p.InteractionID, p.Reason, p.Recommend
 	a := p
-	d := proto.Delegate{Reason: reason, Recommend: recommend}
+	d := proto.Delegate{Reason: reason, Recommend: recommend, Links: p.Links}
 	esc := escalation{level: escalateLevel(a.WhyOwner, a.P0), whyOwner: a.WhyOwner}
 	esc.held = esc.level != assistantwire.LevelP0 && s.quietModeOn(ctx)
 	if interactionID != "" {
@@ -1230,6 +1234,12 @@ func (s *Service) toolAskEscalate(ctx context.Context, self string, args json.Ra
 	}
 	for _, ix := range rung {
 		s.recordAskEscalation(ix, self, t.ID, recommend, esc)
+	}
+	if err := s.promoteSupervision(self); err != nil {
+		s.logf("ask_escalate: promote supervision hold for %s failed: %v; releasing hold fail-open", short(self), err)
+		if relErr := s.releasePushes(ctx, self); relErr != nil {
+			s.logf("ask_escalate: fail-open release hold for %s also failed: %v", short(self), relErr)
+		}
 	}
 	if !main {
 		// The main conversation knows the user was asked, and what this leader recommends: it does not ask again.
@@ -1289,6 +1299,12 @@ func (s *Service) escalateStandaloneAsk(ctx context.Context, self, id string, d 
 	s.retireRoutedCardWakes(ctx, self, id, route)
 	s.tellRungAsks([]proto.Interaction{ix}, true, nil, esc)
 	s.recordAskEscalation(ix, self, "", d.Recommend, esc)
+	if err := s.promoteSupervision(self); err != nil {
+		s.logf("ask_escalate: promote supervision hold for %s failed: %v; releasing hold fail-open", short(self), err)
+		if relErr := s.releasePushes(ctx, self); relErr != nil {
+			s.logf("ask_escalate: fail-open release hold for %s also failed: %v", short(self), relErr)
+		}
+	}
 	if esc.held {
 		return "The card is in the user's Needs you list and briefing without a push, with your reason and recommendation.", nil
 	}

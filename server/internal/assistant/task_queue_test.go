@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/startfailure"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -484,7 +486,7 @@ func TestAdmissionQueueTimesOutAfterLookbackDowntime(t *testing.T) {
 		return todoNow(s, p.Tasks[0].TodoID).StartError != ""
 	})
 	wantError := i18n.T(s.lang(context.Background()), "assistant-tasks.admission_queue_timeout", i18n.Args{
-		"limit": admissionQueueMaxWait.Round(time.Minute).String(), "reason": p.Tasks[0].Queue.Reason})
+		"limit": startfailure.WaitWords(s.lang(context.Background()), admissionQueueMaxWait), "reason": p.Tasks[0].Queue.Reason})
 	todo := todoNow(s, p.Tasks[0].TodoID)
 	if todo.DoneAt == nil || todo.StartError != wantError {
 		t.Fatalf("the durable queue must end with its ordinary timeout: %+v, want %q", todo, wantError)
@@ -966,17 +968,17 @@ func TestAdmissionQueueTierGroupRespectsResolvedLauncher(t *testing.T) {
 	busyHealthy(d)
 
 	// Active profile maps tier "capped" to launcher "work", while default launcher "claude" is NOT in any group.
-	if err := st.PutSetting(ctx, modelProfilesKey, modelProfiles{
+	if err := st.PutSetting(ctx, models.ModelProfilesKey, models.ModelProfiles{
 		Revision: 1,
-		Profiles: []ModelProfile{{
+		Profiles: []models.ModelProfile{{
 			ID:    "perf",
 			Name:  "Performance",
-			Tiers: map[string]ModelTier{"capped": {Launcher: "work"}},
+			Tiers: map[string]models.ModelTier{"capped": {Launcher: "work"}},
 		}},
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.PutSetting(ctx, modelProfileStateKey, modelProfileState{Active: "perf"}); err != nil {
+	if err := st.PutSetting(ctx, models.ModelProfileStateKey, models.ModelProfileState{Active: "perf"}); err != nil {
 		t.Fatal(err)
 	}
 	one := testPool
@@ -1376,7 +1378,7 @@ func TestAdmissionQueueRecoversStaleClaimAfterRestart(t *testing.T) {
 						NextAt:   now.Add(-time.Second),
 						Claimed:  true,
 						Gateway: &taskGatewayWait{
-							Pool:     GatewayQuotaPool{Source: "gw1", Provider: "claude"},
+							Pool:     models.GatewayQuotaPool{Source: "gw1", Provider: "claude"},
 							Launcher: "work",
 							Since:    now.Add(-time.Minute),
 							Deadline: now.Add(time.Hour),

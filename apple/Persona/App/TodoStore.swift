@@ -43,6 +43,9 @@ final class TodoStore {
     private(set) var views: [String: TodoSummary] = [:]
     /// The list's counts as the hub sent them; nil from a hub without them. Pages read `countsSource`.
     private(set) var counts: TodoCounts?
+    /// The board's due buckets as the last read had them (#19376, the list's By Due Date): nil from a hub that sends
+    /// none, and until the first read. Not kept across launches: the buckets move at midnight.
+    private(set) var due: TodoBoardDue?
     /// The places (`GET /api/v1/todos/places`), read with the list while V1 is on and the hub lists `todo_places`.
     private(set) var places: TodoPlaces?
     /// When the hub last answered a read of the list (kept with the views): the list says it while the hub is out of reach.
@@ -402,6 +405,7 @@ final class TodoStore {
         flushCache() // the previous hub's rows must not survive a switch or sign-out
         views = [:]
         counts = nil
+        due = nil
         places = nil
         placesListed = false
         placesRefused = nil
@@ -566,6 +570,7 @@ final class TodoStore {
             readAt = at
             apply(list, recounting: false)
             applyView(page.views, page.counts)
+            if page.due != due { due = page.due }
             // When it was read is kept with the views, at least once a minute when nothing else changed: a relaunch while
             // offline says the time the hub last answered, not the last time a view changed.
             if readAtKept.map({ at.timeIntervalSince($0) >= 60 }) ?? true { persistView() }
@@ -584,6 +589,7 @@ final class TodoStore {
             // Older hub without todos: hide entrance without error
             isSupported = false
             spacesSupported = false
+            if due != nil { due = nil }
             error = nil
             viewsRead = true
         } catch {
@@ -1116,6 +1122,31 @@ final class TodoStore {
             } catch where TodoAskRefusal.routeMissing(error) {}
         }
         try await api.acceptTodo(id, askedAt: round, response: response)
+    }
+
+    /// Where to-do `todo`'s decision asked at `round` takes an answer in the owner's own words (#24485): the decision
+    /// its view lists, else its routed conversation, else (while the hub lists `todo_asks`) the round's own ask; nil:
+    /// none, and Other… opens the to-do as before.
+    func replyTarget(todo: TodoItem, round: String) -> DecisionReplies.Target? {
+        DecisionReplies.target(viewAsk: askID(todo: todo.id, round: round), origin: todo.origin, round: round,
+                               asks: v1.features().asks)
+    }
+
+    /// A decision answered in the owner's own words (#24485): through the asks route with `text`, or the routed
+    /// conversation with its round, either with `opID`. True when it reached the Agent; false: recorded, and the
+    /// to-do's supervisor passes it on (`delivered: none`).
+    func answerInWords(todo id: String, round: String, _ target: DecisionReplies.Target, text: String, opID: UUID,
+                       api injected: APIClient? = nil) async throws -> Bool {
+        guard let api = (injected ?? AppModel.shared.api)?.manager(managers.naming(byID[id]?.manager)) else {
+            throw APIError(status: 0, message: String(localized: "Not connected to a hub [Todo Store 04f822]"))
+        }
+        switch target {
+        case .ask(let ask):
+            return try await api.answerAsk(todo: id, ask: ask, TodoAskAnswer(text: text), opID: opID).delivered != "none"
+        case .conversation(let conversation):
+            _ = try await api.route(conversation: conversation, todoID: id, text: text, askedAt: round, opID: opID)
+            return true
+        }
     }
 
     /// `item` in its row's place, a new one first; a read already in flight cannot put the old one back.

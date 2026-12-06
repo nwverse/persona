@@ -5,7 +5,9 @@ import (
 	"slices"
 	"time"
 
+	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/dialogwire"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // Interaction kinds.
@@ -59,14 +61,14 @@ const DismissedCleared = "cleared"
 func (ix Interaction) AskedWithoutWaiting() bool { return ix.ToolName == "ask_user" && ix.Resumable }
 
 // OneTapQuestion is the question ix asks when one tap may answer it without opening the app (a notification's
-// options, a to-do's row): a question card with exactly one question, options to choose from and no fields to fill in,
+// options, a to-do's row): a question card with exactly one question, options to choose from and no fields or visual evidence,
 // not raised in a Just me turn (whose push says nothing of what it asks), and whose asker did not say going ahead
 // cannot be undone (cannotUndo: an answer that cannot be taken back needs a look first). A space conversation's card
 // is never answered so either; only the hub and the manager can tell one (identity.InSpace on its cwd), and each
 // checks it beside this. False otherwise.
 func (ix Interaction) OneTapQuestion() (Question, bool) {
 	if ix.Kind != IxQuestion || ix.ToolName == "persona_session_review" || len(ix.Questions) != 1 || len(ix.Fields) > 0 || len(ix.Questions[0].Options) == 0 ||
-		ix.Private || ix.cannotUndo() {
+		len(ix.ContextView) > 0 || ix.Private || ix.cannotUndo() {
 		return Question{}, false
 	}
 	return ix.Questions[0], true
@@ -101,6 +103,15 @@ const (
 	CodexAnswerGone   = "codex_answer_gone"
 	AnswerQueued      = "queued"
 	AnswerUnconfirmed = "unconfirmed"
+)
+
+// ReviewKind distinguishes independent code review cards from plan and decision second-opinion cards.
+type ReviewKind string
+
+const (
+	ReviewKindCode     ReviewKind = "code"
+	ReviewKindPlan     ReviewKind = "plan"
+	ReviewKindDecision ReviewKind = "decision"
 )
 
 // GatedCommandRisk is the node's static assessment for display on a permission card.
@@ -143,15 +154,18 @@ type Interaction struct {
 	MirrorOf string `json:"mirror_of,omitempty"`
 	// MirrorMain is manager-owned intent on the authoritative card: it has a main-conversation display copy.
 	// It lets reconnects preserve that copy after the preference changes. Nodes cannot declare either mirror field.
-	MirrorMain   bool      `json:"mirror_main,omitempty"`
-	MachineID    string    `json:"machine_id"`
-	SessionID    string    `json:"session_id"`
-	SessionTitle string    `json:"session_title,omitempty"`
-	TaskTitle    string    `json:"task_title,omitempty"` // the task its agent works for (docs/assistant/unified-entry.md), set when sent to clients
-	Cwd          string    `json:"cwd,omitempty"`
-	Kind         string    `json:"kind"`
-	CreatedAt    time.Time `json:"created_at"`
-	ExpiresAt    time.Time `json:"expires_at"`
+	MirrorMain   bool   `json:"mirror_main,omitempty"`
+	MachineID    string `json:"machine_id"`
+	SessionID    string `json:"session_id"`
+	SessionTitle string `json:"session_title,omitempty"`
+	TaskTitle    string `json:"task_title,omitempty"` // the task its agent works for (docs/assistant/unified-entry.md), set when sent to clients
+	// TodoID is the manager-owned binding of this interaction's creation to a todo. It never follows a later
+	// session reassignment; empty on legacy interactions, whose answers cannot be attributed to a todo.
+	TodoID    wireids.TodoID `json:"todo_id,omitempty"`
+	Cwd       string         `json:"cwd,omitempty"`
+	Kind      string         `json:"kind"`
+	CreatedAt time.Time      `json:"created_at"`
+	ExpiresAt time.Time      `json:"expires_at"`
 	// SeenAt is when the user first viewed an owner-only timed card in an app; nil while unseen.
 	SeenAt *time.Time `json:"seen_at,omitempty"`
 	// SeenTTLSeconds is the countdown length (in seconds) that starts once SeenAt is recorded.
@@ -160,12 +174,20 @@ type Interaction struct {
 	ToolUseID      string     `json:"tool_use_id,omitempty"`
 	Questions      []Question `json:"questions,omitempty"`
 	Plan           string     `json:"plan,omitempty"`
+	// ContextView is optional read-only UI v14 evidence validated and attached by the manager's ask_user tool.
+	// Older clients ignore it and still decode the ordinary question and its options.
+	ContextView wire.ContextViewJSON `json:"context_view,omitempty"`
 	// An explicit independent session review (tool persona_session_review) keeps the report beside its ordinary
 	// question-card fallback. Older clients ignore these additive fields and retain every other card's decoding.
-	ReviewReport      string          `json:"review_report,omitempty"`
-	ReviewCount       *int            `json:"review_count,omitempty"`
-	ReviewerSessionID string          `json:"reviewer_session_id,omitempty"`
-	ToolInput         json.RawMessage `json:"tool_input,omitempty"`
+	ReviewReport        string          `json:"review_report,omitempty"`
+	ReviewCount         *int            `json:"review_count,omitempty"`
+	ReviewBlockingCount *int            `json:"blocking_count,omitempty"`
+	ReviewerSessionID   string          `json:"reviewer_session_id,omitempty"`
+	ReviewerLauncher    string          `json:"reviewer_launcher,omitempty"`
+	ReviewerModel       string          `json:"reviewer_model,omitempty"`
+	ReviewKind          ReviewKind      `json:"review_kind,omitempty"`
+	ReviewContentHash   string          `json:"review_content_hash,omitempty"`
+	ToolInput           json.RawMessage `json:"tool_input,omitempty"`
 	// GatedCommand is set by the node gate from the submitted command. Runtime-supplied values are discarded.
 	GatedCommand *GatedCommandSummary `json:"gated_command,omitempty"`
 	// PlanThen is the permission mode recorded at a plan-mode start to use after approval; empty on legacy cards.
@@ -312,12 +334,13 @@ type Interaction struct {
 // Delegate is the assistant's context on a question it left to the user (Interaction.Delegate): it is a red line or
 // about the goal itself, or the assistant could not tell.
 type Delegate struct {
-	What      string     `json:"what,omitempty"`      // what this is about, in a line
-	WhyNow    string     `json:"why_now,omitempty"`   // why the agent asks now
-	Recommend string     `json:"recommend,omitempty"` // the answer it recommends (an option's label when there is one)
-	Cost      string     `json:"cost,omitempty"`      // what not taking the recommendation costs
-	Reason    string     `json:"reason,omitempty"`    // why it is the user's to answer
-	Deadline  *time.Time `json:"deadline,omitempty"`  // by when: 24 hours, or the card's expiry when that is sooner
+	Links     []TodoCardLink `json:"links,omitempty"`
+	What      string         `json:"what,omitempty"`      // what this is about, in a line
+	WhyNow    string         `json:"why_now,omitempty"`   // why the agent asks now
+	Recommend string         `json:"recommend,omitempty"` // the answer it recommends (an option's label when there is one)
+	Cost      string         `json:"cost,omitempty"`      // what not taking the recommendation costs
+	Reason    string         `json:"reason,omitempty"`    // why it is the user's to answer
+	Deadline  *time.Time     `json:"deadline,omitempty"`  // by when: 24 hours, or the card's expiry when that is sooner
 }
 
 // Field is one input of a card (Interaction.Fields).

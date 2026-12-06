@@ -36,6 +36,8 @@ func (r *reading) canonicalPlace() placement {
 	externalDone := external && f.ExternalRun.Status == assistantwire.TodoExternalRunStatusDone
 	externalSeen := externalDone && r.seenSince(f.ExternalRun.UpdatedAt)
 	switch {
+	case external && externalRunWaits(f):
+		section = "needs_you"
 	case external && externalRunActive(f):
 		section = "working"
 	case externalDone:
@@ -65,13 +67,17 @@ func (r *reading) canonicalPlace() placement {
 			}
 		}
 	}
-	if state.ExecutionState == "start_failed" && f.Superseded && section != "cancelled" {
+	if state.ExecutionState == "start_failed" && (f.Superseded || f.cancelledStart()) && section != "cancelled" {
 		at := r.completionTime()
 		p.Phase = assistantwire.TodoPhaseDone
 		p.Section = assistantwire.TodoListSectionDone
 		p.boardSection = "done"
 		p.Reason = assistantwire.TodoReasonSuperseded
 		p.Line = line(assistantwire.TodoLineKeySuperseded, "todo_id", f.SupersededBy, "todo_title", f.SupersededByTitle)
+		if f.cancelledStart() { // its supervisor's cancellation wins over a covering to-do, as in outcome (#24264)
+			p.boardSection, p.Reason = "cancelled", assistantwire.TodoReasonCanceled
+			p.Line = line(assistantwire.TodoLineKeyCanceled, "reason", cancelNote(f))
+		}
 		p.Since = utc(at)
 		p.Seen = r.seenSince(at)
 		p.Asks = nil
@@ -96,7 +102,11 @@ func (r *reading) canonicalPlace() placement {
 		}
 		p.Since, p.wake = p.wait.Since, p.wait.WakeAt
 	case "needs_you", "can_wait":
-		r.canonicalAttention(&p)
+		if external && externalRunWaits(f) {
+			r.externalRunAsk(&p)
+		} else {
+			r.canonicalAttention(&p)
+		}
 	case "working":
 		r.canonicalWork(&p)
 	case "pending_review":

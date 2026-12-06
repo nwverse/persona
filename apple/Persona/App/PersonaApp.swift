@@ -246,6 +246,8 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         }
         // `-openOwnerCall YES`: calls Persona (#9290) once the hub is there, as the main conversation's Call does (on the
         // Simulator through `SimulatedCallSystem`); `-openOwnerCallSeconds <n>` hangs up n seconds after it connected.
+        // On a hub without a voice service that offers one (#23926), the hub's steps open (`-openSpeechSetup system-key`:
+        // at the key field).
         if d.bool(forKey: "openOwnerCall") {
             let seconds = d.integer(forKey: "openOwnerCallSeconds")
             Task { @MainActor in
@@ -350,6 +352,10 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         case "messages", "feishu": AppModel.shared.selectedTab = MessagesPreference.shared.shows ? .messages : .assistant
         default: break
         }
+        #if os(iOS)
+        // `-openMeetingsPage YES`: the Meetings page in front (with `-openSpeechSetup YES|key`, the hub's speech setup over it).
+        if d.bool(forKey: "openMeetingsPage") { MeetingRecorder.openRecordings() }
+        #endif
         // "machine/session", or "group|machine/session" for another group.
         if let open = d.string(forKey: "openSession") {
             // `-openFromDoneNotice YES`: as a tap on its "Done" notification (lands on the latest answer).

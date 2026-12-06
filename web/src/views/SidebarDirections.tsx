@@ -9,7 +9,6 @@ import { availableConversation } from "../lib/conversation-deleted";
 import { isAside } from "../lib/conversation-origins";
 import { useDirectionSessionsOn } from "../lib/direction-sessions-gate";
 import { useDirectionTree, type Direction, type DirectionTree, type ExternalDirection } from "../lib/direction-tree";
-import { directionTaskNode } from "../lib/direction-agent-tree";
 import { sidebarMainTasks, subscribeSidebarMainTasks } from "../lib/labs";
 import { sameManager } from "../lib/manager-choice";
 import { useAgentSessions } from "../lib/sessions";
@@ -19,10 +18,9 @@ import { Collapse, cx, sidebarFoldMotion } from "../ui/atoms";
 import { Icon } from "../ui/icons";
 import type { GoFn, RegFn } from "./SidebarParts";
 import { SubHeading } from "./SidebarRows";
-import { TreeTodoRows } from "./SidebarTree";
 
 // Loaded lazily when a direction row expands while `direction_sessions` is active, keeping the cold first screen lean.
-const SidebarDirectionFiled = lazy(() => import("./SidebarDirectionFiled").then((m) => ({ default: m.SidebarDirectionFiled })));
+const SidebarDirectionContents = lazy(() => import("./SidebarDirectionContents"));
 
 export type SidebarDirectionEntry = {
   id: string;
@@ -229,14 +227,8 @@ const DirectionTasksView = memo(function DirectionTasksView({ id, name, row, nod
   // which owns the open row (highlight, scroll to it): these register under their own keys and are never the open one
   const [folded, toggle] = useFolded(`direction:${id}`, true);
   const sessionsEnabled = useDirectionSessionsOn(features);
-  const canFile = !node.secretary && sessionsEnabled;
-  const todos = useMemo(() => {
-    const sessions = new Map(agentSessions.map((s) => [`${s.machine_id}/${s.session_id}`, s]));
-    const placed = new Set<string>();
-    return (node.tasks ?? []).map((td) => directionTaskNode(td, sessions, placed, { keyPrefix: "direction:task:", folded: true, standIns: true }));
-  }, [agentSessions, node]);
-  const tasks = todos.length;
-  const hasDisclosure = tasks > 0 || canFile;
+  const showDetailLink = sessionsEnabled && !node.secretary;
+  const hasDisclosure = Boolean(node.tasks?.length || (showDetailLink && node.sessions?.length));
   // leading inside the row's highlight container, matching TreeBranch's chevron grammar (size 9, stroke 2.4) with a
   // 20×20 rounded-chip inner hit target and a 44px touch-hit box on coarse pointers. The label says the
   // action in words (#6214): a bare glyph alone read as a dead "fork" icon.
@@ -251,7 +243,7 @@ const DirectionTasksView = memo(function DirectionTasksView({ id, name, row, nod
     <span aria-hidden className={cx(chevron, "invisible")} />
   );
   return (
-    <div data-direction={id}>
+    <div data-direction={id} className="sidebar-direction">
       {typeof row === "function" ? row(disclosure) : (
         <div className="flex items-center">
           {disclosure}
@@ -261,23 +253,9 @@ const DirectionTasksView = memo(function DirectionTasksView({ id, name, row, nod
       {hasDisclosure && (
         <Collapse open={!folded} sidebarFold>
           <div className="flex flex-col gap-px sidebar-indent" inert={folded || undefined}>
-            {todos.map((td) => (
-              <TreeTodoRows key={td.key} td={td} keyPrefix={`d:${id}:`} reg={reg} hover={hover} activeKey="" go={go} onNavigate={onNavigate} />
-            ))}
-            {canFile && !folded && (
-              <Suspense fallback={null}>
-                <SidebarDirectionFiled
-                  directionId={id}
-                  directionName={name}
-                  hasTasks={tasks > 0}
-                  sessions={node.sessions ?? []}
-                  agentSessions={agentSessions}
-                  reg={reg}
-                  hover={hover}
-                  go={go}
-                />
-              </Suspense>
-            )}
+            <Suspense fallback={null}>
+              <SidebarDirectionContents node={node} agentSessions={agentSessions} showDetailLink={showDetailLink && !folded} reg={reg} hover={hover} go={go} onNavigate={onNavigate} />
+            </Suspense>
           </div>
         </Collapse>
       )}

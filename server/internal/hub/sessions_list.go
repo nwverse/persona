@@ -568,8 +568,9 @@ func planNeedsListCut(p *proto.PlanInfo) bool {
 
 // legacyListCut bounds a whole-list answer's row in place (http.go writeSessionLists): the legacy keys only, none of
 // the summary's additions (pane_source, the counts scalars), but bounded like one — the long texts cut and the task
-// arrays (subagents, background, workflows, queued, ports) left out, what the chat routes serve. s's pointer fields
-// stay untouched: only scalars and slices change, and writeSessionLists encodes through a scratch copy.
+// arrays (subagents, background, workflows, queued, ports) left out, what the chat routes serve. Pointed-to structs
+// stay untouched: pointer fields are shallow-copied on write before mutating, and writeSessionLists encodes through a
+// scratch copy.
 func legacyListCut(s *proto.Session) {
 	s.Title = rowText(s.Title, proto.TitleMax)
 	s.LastText = rowText(s.LastText, 180)
@@ -579,16 +580,37 @@ func legacyListCut(s *proto.Session) {
 	s.TurnError = rowText(s.TurnError, 180)
 	s.Suggestion = rowText(s.Suggestion, 180)
 	if s.Work != nil {
-		s.Work.Line = rowText(s.Work.Line, 180)
-		s.Work.Wait = rowText(s.Work.Wait, 180)
-		s.Work.Then = rowText(s.Work.Then, 180)
-		if s.Work.Closeout != nil {
-			s.Work.Closeout.Waiting = rowText(s.Work.Closeout.Waiting, 180)
-			s.Work.Closeout.Missing = rowText(s.Work.Closeout.Missing, 180)
+		line := rowText(s.Work.Line, 180)
+		wait := rowText(s.Work.Wait, 180)
+		then := rowText(s.Work.Then, 180)
+		var closeout *proto.Closeout
+		if c := s.Work.Closeout; c != nil {
+			waiting := rowText(c.Waiting, 180)
+			missing := rowText(c.Missing, 180)
+			if waiting != c.Waiting || missing != c.Missing {
+				cc := *c
+				cc.Waiting = waiting
+				cc.Missing = missing
+				closeout = &cc
+			}
+		}
+		if line != s.Work.Line || wait != s.Work.Wait || then != s.Work.Then || closeout != nil {
+			cp := *s.Work
+			cp.Line = line
+			cp.Wait = wait
+			cp.Then = then
+			if closeout != nil {
+				cp.Closeout = closeout
+			}
+			s.Work = &cp
 		}
 	}
 	if s.Todo != nil {
-		s.Todo.Title = rowText(s.Todo.Title, 256)
+		if title := rowText(s.Todo.Title, 256); title != s.Todo.Title {
+			cp := *s.Todo
+			cp.Title = title
+			s.Todo = &cp
+		}
 	}
 	if planNeedsListCut(s.Plan) {
 		cp := *s.Plan
@@ -597,12 +619,23 @@ func legacyListCut(s *proto.Session) {
 		s.Plan = &cp
 	}
 	if s.Goal != nil {
-		s.Goal.Objective = rowText(s.Goal.Objective, 180)
-		s.Goal.Reason = rowText(s.Goal.Reason, 180)
+		obj := rowText(s.Goal.Objective, 180)
+		reason := rowText(s.Goal.Reason, 180)
+		if obj != s.Goal.Objective || reason != s.Goal.Reason {
+			cp := *s.Goal
+			cp.Objective = obj
+			cp.Reason = reason
+			s.Goal = &cp
+		}
 	}
 	if s.Loop != nil {
-		s.Loop.Prompt = ""
-		s.Loop.Reason = rowText(s.Loop.Reason, 120)
+		reason := rowText(s.Loop.Reason, 120)
+		if s.Loop.Prompt != "" || reason != s.Loop.Reason {
+			cp := *s.Loop
+			cp.Prompt = ""
+			cp.Reason = reason
+			s.Loop = &cp
+		}
 	}
 	s.Queued = nil
 	s.Background = nil
@@ -676,7 +709,7 @@ func runtimeSummary(s proto.Session) runtimeRowSummary {
 		SourceKind: s.SourceKind, SourceThreadID: s.SourceThreadID, SourceInstanceID: s.SourceInstanceID,
 		ParentThreadID: s.ParentThreadID, ParentSessionID: s.ParentSessionID, RootSessionID: s.RootSessionID, IsSubagent: s.IsSubagent,
 		Capabilities: s.Capabilities, Attached: s.Attached, CanFork: s.CanFork, BypassPending: s.BypassPending, AutoDegraded: s.AutoDegraded,
-		SpaceKind: s.SpaceKind, SpaceID: s.SpaceID, SpaceName: s.SpaceName, SpaceIndex: s.SpaceIndex,
+		SpaceKind: s.SpaceKind, SpaceID: s.SpaceID, SpaceName: s.SpaceName, SpaceIndex: s.SpaceIndex, SpaceRole: s.SpaceRole,
 		ParentSpaceID: s.ParentSpaceID, SlotID: s.SlotID, SlotName: s.SlotName, SlotIndex: s.SlotIndex, PaneIndex: s.PaneIndex,
 		WorkspaceID: s.WorkspaceID, TabID: s.TabID, PaneID: s.PaneID,
 		Assistant: s.Assistant, Archived: s.Archived, ArchiveChangedAt: s.ArchiveChangedAt, Space: s.Space, ModelPick: s.ModelPick,

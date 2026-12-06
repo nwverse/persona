@@ -104,8 +104,28 @@ func TestMCPNamespacesShareOnlyTheBuiltinHandler(t *testing.T) {
 	env := map[string]string{"PERSONA_SESSION_ID": "same", "JARVIS_SESSION_ID": "stale", "PERSONA_GUEST": "", "JARVIS_GUEST": "1"}
 	shared := map[string]any{"command": "fixture", "env": env}
 	servers := AddMCPAliases(map[string]any{"persona": shared, "extension": map[string]any{"command": "other"}})
-	if len(servers) != 3 || !reflect.DeepEqual(servers["jarvis"], servers["persona"]) {
+	if len(servers) != 3 {
 		t.Fatal(servers)
+	}
+	persona := servers["persona"].(map[string]any)
+	alias := servers[MCPServer].(map[string]any)
+	// ST3c: the legacy alias is the same built-in handler but runs fold-only with
+	// PERSONA_MCP_ALIAS=1; the canonical entry is never marked.
+	personaEnv := persona["env"].(map[string]string)
+	aliasEnv := alias["env"].(map[string]string)
+	if personaEnv[FoldAliasEnv] != "" {
+		t.Fatalf("canonical persona entry must not carry %s: %v", FoldAliasEnv, personaEnv)
+	}
+	if aliasEnv[FoldAliasEnv] != "1" {
+		t.Fatalf("legacy alias must carry %s=1: %v", FoldAliasEnv, aliasEnv)
+	}
+	if persona["command"] != alias["command"] {
+		t.Fatalf("alias must be the identical handler command: %v vs %v", persona["command"], alias["command"])
+	}
+	// The env maps are independent copies: marking the alias must not mutate persona.
+	aliasEnv["PERSONA_MCP_TEST_MUTATION"] = "x"
+	if _, leaked := personaEnv["PERSONA_MCP_TEST_MUTATION"]; leaked {
+		t.Fatal("alias env map is shared with the canonical entry")
 	}
 	mirrored := shared["env"].(map[string]string)
 	if mirrored["JARVIS_SESSION_ID"] != "same" || mirrored["JARVIS_GUEST"] != "" {
@@ -135,8 +155,22 @@ func TestMCPRegistrationPolicy(t *testing.T) {
 			if len(servers) != wantCount || !reflect.DeepEqual(servers["persona"], builtin) || !reflect.DeepEqual(servers["extension"], extension) {
 				t.Fatalf("unexpected MCP servers: %v", servers)
 			}
-			if alias, ok := servers[MCPServer]; ok != legacy || legacy && !reflect.DeepEqual(alias, builtin) {
-				t.Fatalf("legacy handler = %v (%v), want enabled=%v", alias, ok, legacy)
+			if alias, ok := servers[MCPServer]; ok != legacy {
+				t.Fatalf("legacy handler presence = %v, want %v", ok, legacy)
+			} else if legacy {
+				// ST3c: the alias is the same handler with the fold-only marker in its env.
+				aliasCfg := alias.(map[string]any)
+				aliasEnv := aliasCfg["env"].(map[string]string)
+				if aliasEnv[FoldAliasEnv] != "1" {
+					t.Fatalf("legacy alias env must carry %s=1: %v", FoldAliasEnv, aliasEnv)
+				}
+				personaEnv := builtin["env"].(map[string]string)
+				if personaEnv[FoldAliasEnv] != "" {
+					t.Fatalf("canonical persona env must not carry %s", FoldAliasEnv)
+				}
+				if aliasCfg["command"] != builtin["command"] {
+					t.Fatalf("alias handler changed: %v vs %v", aliasCfg, builtin)
+				}
 			}
 			mirrored := builtin["env"].(map[string]string)
 			if mirrored["JARVIS_SESSION_ID"] != "same" || mirrored["JARVIS_GUEST"] != "" || env["JARVIS_SESSION_ID"] != "stale" {
@@ -294,4 +328,15 @@ func TestCompatHeaderCaseProjectionBoundsAndMCPHardening(t *testing.T) {
 			t.Fatalf("CodexMCPAliases duplicated alias on second pass: %v vs %v", once, twice)
 		}
 	})
+}
+
+func TestAdminCookieNames(t *testing.T) {
+	tlsNames := AdminCookieNames(true)
+	if len(tlsNames) != 3 || tlsNames[0] != "__Host-persona_admin" || tlsNames[1] != "persona_admin_tls" || tlsNames[2] == tlsNames[1] || !strings.HasSuffix(tlsNames[2], "_admin_tls") {
+		t.Fatalf("unexpected TLS admin cookie names: %v", tlsNames)
+	}
+	plainNames := AdminCookieNames(false)
+	if len(plainNames) != 2 || plainNames[0] != "persona_admin" || plainNames[1] == plainNames[0] || !strings.HasSuffix(plainNames[1], "_admin") {
+		t.Fatalf("unexpected plain HTTP admin cookie names: %v", plainNames)
+	}
 }

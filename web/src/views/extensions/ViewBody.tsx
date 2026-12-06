@@ -11,8 +11,9 @@ import { onDemand } from "../../lib/on-demand";
 import { lazyPage } from "../../lib/lazy-page";
 import { openLink } from "../../lib/links";
 import { useLinkManager } from "../../lib/manager-choice";
-import { blocks, initials, isHttps, numberProblem, percent, tableRows, toneOf } from "../../lib/extension-ui-presentation";
+import { blocks, initials, isHttps, numberProblem, percent, toneOf } from "../../lib/extension-ui-presentation";
 import type { UIAction, UIItem, UIMore, UISection, UITone, UIView } from "../../lib/extension-ui";
+import { evalBindableBoolean } from "../../lib/view-expr";
 import { presenceStyle, usePresence, type Present } from "../../ui/motion";
 import { Rolling } from "../../ui/Rolling";
 import { scrollBehavior } from "../../ui/stream/motion";
@@ -25,6 +26,8 @@ import { ROW_ICON } from "./icon-map";
 import { SegmentedTrack } from "../../ui/Segmented";
 import { colorOf, hue, hueTint } from "../../lib/extension-ui-v6";
 import { Badge, Carousel, DateInput, glyphOf, Grid, ImageItem, MultiChoice, MultilineInput, SliderLine, Sparkline, TrailingControl, useImage, useRowMenu, type V6Handlers } from "./ViewBody6";
+import { PINNED_BREAK, pinnedBadgeInk, usePinnedCardLook } from "./pinned-look";
+import { ViewTable } from "./ViewTable";
 
 const ViewBody14Item = lazyPage<{
   item: UIItem;
@@ -118,19 +121,27 @@ export interface ViewHandlers extends V6Handlers {
   onModelChange?: (key: string, value: string | number | boolean) => void;
   /** Export / Share as Image mode: renders live state cleanly while disabling interactive controls. */
   exportMode?: boolean;
+  /** Evidence omits interactive canvas and table controls. */
+  readOnly?: boolean;
 }
 
-/** Where a section's title is drawn: the section, the kind of place it is in, and whether it heads several cards. */
-export type SectionHeadAt = { section: UISection; card?: boolean; compact?: boolean; embedded?: boolean; bare?: boolean; runs: number };
+/** Where a section's title is drawn: the section, the kind of place it is in, and whether it heads several cards.
+ *  `pinned`: in the conversation's pinned card (pinned-look.ts). */
+export type SectionHeadAt = { section: UISection; card?: boolean; compact?: boolean; embedded?: boolean; bare?: boolean; runs: number; pinned?: boolean };
 
 export { INERT } from "./view-sections-lazy";
 
+export function sectionVisible(section: UISection, model?: UIView["model"]) {
+  return evalBindableBoolean(section.visible, model ?? {}, true);
+}
+
 /** A view's sections. `embedded`: inside another page (lighter); `compact`: a card (no chrome, small charts); `unified`: single outer UI v14 card with 1px hairlines. */
 export function ViewSections({ view, embedded, compact, unified, ...handlers }: ViewHandlers & { view: UIView; embedded?: boolean; compact?: boolean; unified?: boolean }) {
+  handlers.model ??= view.model;
   if (!handlers.head && (view.layout === "columns" || view.sections.some((s) => s.icon || s.link || s.columns)))
     return <Suspense fallback={<Loading />}><Sections8 view={view} embedded={embedded} compact={compact} {...handlers} /></Suspense>;
   if (view.layout === "split" && !compact && !embedded) return <SplitSections view={view} {...handlers} />;
-  const body = view.sections.map((s, i) => (
+  const body = view.sections.map((s, i) => sectionVisible(s, handlers.model) && (
     <Section key={s.key ?? i} section={s} embedded={embedded} compact={compact} unified={unified} {...handlers} />
   ));
   return unified ? <div className="p-v14-sections">{body}</div> : <>{body}</>;
@@ -143,9 +154,11 @@ function revealDiff(path: string) {
 }
 
 /** The side pane's title on a narrow screen: its first section's, with how many files its tree has. */
-function sideLabel(sections: UISection[]): string {
+function sideLabel(sections: UISection[], model: UIView["model"]): string {
   const title = sections.find((s) => s.title)?.title || t("extensions-viewbody.side_pane");
-  const files = sections.flatMap((s) => s.items).filter((it) => it.type === "file_tree").reduce((n, it) => n + (it.entries ?? []).filter((e) => e.kind !== "dir").length, 0);
+  const files = sections.flatMap((s) => s.items)
+    .filter((it) => it.type === "file_tree" && evalBindableBoolean(it.visible, model ?? {}, true))
+    .reduce((n, it) => n + (it.entries ?? []).filter((e) => e.kind !== "dir").length, 0);
   return files ? `${title} · ${files}` : title;
 }
 
@@ -154,10 +167,12 @@ function sideLabel(sections: UISection[]): string {
  * beside it; narrow, the side pane folds into a bar on top that opens in place (and closes once a file is picked).
  */
 function SplitSections({ view, ...handlers }: ViewHandlers & { view: UIView }) {
-  const side = view.sections.filter((s) => s.pane === "side");
-  const main = view.sections.filter((s) => s.pane !== "side");
+  const sections = view.sections.map((section, index) => ({ section, index }))
+    .filter(({ section }) => sectionVisible(section, handlers.model));
+  const side = sections.filter(({ section }) => section.pane === "side");
+  const main = sections.filter(({ section }) => section.pane !== "side");
   const [open, setOpen] = useNativeState(handlers.local, "side-open", false);
-  const label = sideLabel(side);
+  const label = sideLabel(side.map(({ section }) => section), handlers.model);
   const picked = () => setOpen(false);
   return (
     <div className="flex flex-col gap-4 lg:grid lg:grid-cols-[minmax(240px,300px)_minmax(0,1fr)] lg:items-start lg:gap-5">
@@ -174,15 +189,15 @@ function SplitSections({ view, ...handlers }: ViewHandlers & { view: UIView }) {
             <Icon name="chevronRight" size={12} stroke={2.2} className={cx("shrink-0 text-ink-3 transition-transform duration-150", open && "rotate-90")} />
           </button>
           <div className={cx(open ? "mt-2 block overflow-hidden rounded-card bg-surface shadow-card" : "hidden", "lg:mt-0 lg:block lg:rounded-none lg:bg-transparent lg:shadow-none")}>
-            {side.map((s, i) => (
-              <Section key={s.key ?? `side${i}`} section={s} bare onPicked={picked} {...handlers} />
+            {side.map(({ section, index }) => (
+              <Section key={section.key ?? index} section={section} bare onPicked={picked} {...handlers} />
             ))}
           </div>
         </aside>
       )}
       <div className="flex min-w-0 flex-col gap-6">
-        {main.map((s, i) => (
-          <Section key={s.key ?? `main${i}`} section={s} {...handlers} />
+        {main.map(({ section, index }) => (
+          <Section key={section.key ?? index} section={section} {...handlers} />
         ))}
       </div>
     </div>
@@ -207,10 +222,17 @@ interface SectionProps extends ViewHandlers {
 const STANDALONE = new Set(["code", "diff", "comment_thread", "grid", "carousel", "html"]);
 
 export function Section({ section, embedded, compact, unified, bare, card, onPicked, ...rest }: SectionProps) {
+  const pinned = usePinnedCardLook();
   // Section-level callbacks (including MoreLine) use the section's key under the explicit stream adapter.
   if (section.key && rest.nodeHandlers) rest = { ...rest, ...rest.nodeHandlers(section.key), nodeHandlers: rest.nodeHandlers };
-  const items = section.items ?? [];
+  const allItems = section.items ?? [];
+  const sourceIndexes = allItems.some((it) => it.visible !== undefined)
+    ? new Map(allItems.map((it, index) => [it, index]))
+    : undefined;
+  const model = rest.model ?? {};
+  const items = sourceIndexes ? allItems.filter((it) => evalBindableBoolean(it.visible, model, true)) : allItems;
   const more = section.more && rest.onMore ? section.more : undefined;
+  if (sourceIndexes && !items.length && !section.title && !section.footer && !section.link && !section.icon && !more) return null;
   // runs of ordinary items share the section's card; a code, a diff or a thread is a card of its own
   const runs: { standalone: boolean; items: UIItem[] }[] = [];
   for (const it of items) {
@@ -220,7 +242,7 @@ export function Section({ section, embedded, compact, unified, bare, card, onPic
     else runs.push({ standalone, items: [it] });
   }
   if (!runs.length) runs.push({ standalone: false, items: [] });
-  const head = rest.head?.({ section, card, compact, embedded, bare, runs: runs.length }, rest);
+  const head = rest.head?.({ section, card, compact, embedded, bare, runs: runs.length, pinned }, rest);
   return (
     <section style={{ animation: `fade-up 280ms ${EASE} both` }} className={cx(runs.length > 1 && "flex flex-col gap-3", bare && "py-0.5")}>
       {head ?? (section.title && (
@@ -236,11 +258,11 @@ export function Section({ section, embedded, compact, unified, bare, card, onPic
       ))}
       {runs.map((run, ri) =>
         run.standalone ? (
-          <div key={run.items[0].key ?? `s${ri}`}>
+          <div key={run.items[0].key ?? `s${sourceIndexes?.get(run.items[0]) ?? ri}`}>
             <Item item={run.items[0]} compact={compact} unified={unified} onPicked={onPicked} {...rest} />
           </div>
         ) : (
-          <Run key={run.items[0]?.key ?? `r${ri}`} items={run.items} embedded={embedded} compact={compact} unified={unified} bare={bare || card || unified} cols={section.columns} onPicked={onPicked} more={ri === runs.length - 1 ? more : undefined} {...rest} />
+          <Run key={sourceIndexes ? `conditional${ri}` : run.items[0]?.key ?? `r${ri}`} items={run.items} sourceIndexes={sourceIndexes} embedded={embedded} compact={compact} unified={unified} bare={bare || card || unified} cols={section.columns} onPicked={onPicked} more={ri === runs.length - 1 ? more : undefined} {...rest} />
         ),
       )}
       {more && runs[runs.length - 1].standalone && <MoreLine more={more} busy={rest.busy} onMore={rest.onMore!} onObserveMore={rest.onObserveMore} preserveObserver={!!rest.nodeHandlers} divided={false} />}
@@ -253,8 +275,11 @@ export function Section({ section, embedded, compact, unified, bare, card, onPic
 // across the whole width; side by side, rows have no hairlines between them
 const COLS: Record<number, string> = { 2: "grid @min-[36rem]:grid-cols-2", 3: "grid @min-[36rem]:grid-cols-2 @min-[54rem]:grid-cols-3" };
 
-function Run({ items, embedded, compact, unified, bare, onPicked, more, cols, ...rest }: Omit<SectionProps, "section"> & { items: UIItem[]; more?: UIMore; cols?: number }) {
+function Run({ items, sourceIndexes, embedded, compact, unified, bare, onPicked, more, cols, ...rest }: Omit<SectionProps, "section"> & { items: UIItem[]; sourceIndexes?: ReadonlyMap<UIItem, number>; more?: UIMore; cols?: number }) {
   const bs = blocks(items);
+  // in the pinned card: no hairlines between rows, and a mark under each block where its open height may end
+  const pinned = usePinnedCardLook();
+  const mark = pinned ? { [PINNED_BREAK]: "" } : {};
   // the first row of the run: a row after it begins the list's next entry even when the one before has more lines under
   // its row (a progress, a text: an account and its quota), so the hairline goes above it too
   const firstRow = bs.findIndex((b) => b.kind === "item" && b.item.type === "row");
@@ -265,14 +290,15 @@ function Run({ items, embedded, compact, unified, bare, onPicked, more, cols, ..
     const nextEntry = b.kind === "item" && b.item.type === "row" && firstRow >= 0 && i > firstRow && prev !== "divider";
     const afterRow = b.kind === "item" && (nextEntry || (b.item.type === "chart" && prev === "chart"));
     // an item's key keeps it (and the list's place) when the extension draws the view again
-    const key = (b.kind === "item" ? b.item.key : b.items[0]?.key) ?? `#${i}`;
+    const first = b.kind === "item" ? b.item : b.items[0];
+    const key = first?.key ?? `#${sourceIndexes?.get(first) ?? i}`;
     // UI version 8: with rows side by side, anything else takes the whole width
     const span = cols ? (b.kind === "item" && b.item.type === "row" ? "@min-[36rem]:border-t-0" : "col-span-full") : undefined;
     if (b.kind === "metrics" && !rest.renderItem) return { key, draw: (style) => <Metrics key={key} items={b.items} style={style} className={span} /> };
     if (b.kind === "metrics") return { key, draw: (style) => <div key={key} className={span} style={style}>{b.items.map((item) => <Item key={item.key} item={item} unified={unified} {...rest} />)}</div> };
     if (b.kind === "buttons")
       return { key, draw: (style) => (
-        <div key={key} className={cx(unified ? "p-v14-action-row" : "flex flex-wrap items-center gap-2 px-4 py-2.5", span)} style={style}>
+        <div key={key} {...mark} className={cx(pinned ? "flex flex-col gap-2 px-4 py-2" : unified ? "p-v14-action-row" : "flex flex-wrap items-center gap-2 px-4 py-2.5", span)} style={style}>
           {b.items.map((it, j) => (
             <ItemButton key={it.key ?? j} item={it} unified={unified} busy={rest.busy} onPress={rest.onPress} nodeHandlers={rest.nodeHandlers} canPress={rest.canPress} chosen={rest.chosen} />
           ))}
@@ -284,16 +310,20 @@ function Run({ items, embedded, compact, unified, bare, onPicked, more, cols, ..
     return { key, draw: (style) => (
       <div
         key={key}
+        {...mark}
         data-v14-item-wrap={unifiedSplit ? "" : undefined}
         data-v14-control-stack={isControlStack ? "" : undefined}
-        className={cx(divided && !unified && "border-t border-line", span)}
+        className={cx(divided && !unified && !pinned && "border-t border-line", span)}
         style={style}
       >
         <Item item={b.item} compact={compact} unified={unified} onPicked={onPicked} {...rest} />
       </div>
     ) };
   });
-  const drawn = usePresence(list).map(({ entry, phase }) => entry.draw(presenceStyle(phase)));
+  // Conditional content disappears immediately, including its keyboard and accessibility targets.
+  const drawn = usePresence(list).map(({ entry, phase }) =>
+    sourceIndexes && phase === "out" ? null : entry.draw(presenceStyle(phase)),
+  );
   return (
       <div className={cx("overflow-hidden", compact || bare ? "" : embedded ? "rounded-control bg-inset shadow-hairline" : "rounded-card bg-surface shadow-card", !!cols && "@container")}>
         {cols ? <div className={COLS[cols]}>{drawn}</div> : drawn}
@@ -370,10 +400,31 @@ function ItemButton(props: { item: UIItem; unified?: boolean; busy: string; onPr
 }
 
 function NativeItemButton({ item, unified, busy, onPress, canPress, chosen }: { item: UIItem; unified?: boolean; busy: string; onPress: SectionProps["onPress"]; canPress?: ViewHandlers["canPress"]; chosen?: string }) {
+  const pinned = usePinnedCardLook();
   if (!item.action) return null;
   const destructive = item.role === "destructive";
   const picked = !!chosen && chosen === item.action.id;
   const disabled = (!!busy && busy !== item.action.id) || (canPress ? !canPress(item.action) : false);
+  if (pinned)
+    // in the pinned card: a tinted capsule the card's width, the accent's words on its wash over the surface, lighter
+    // than the card's gray in light and darker in dark, so they hold 4.5:1 (pinned-look.ts)
+    return (
+      <button
+        type="button"
+        disabled={disabled || busy === item.action.id}
+        aria-busy={busy === item.action.id || undefined}
+        onClick={() => onPress(item.action!, destructive)}
+        title={item.title}
+        className={cx(
+          "flex h-10 w-full min-w-0 items-center justify-center gap-1.5 rounded-full px-4 text-meta font-semibold transition-[background-color,color,transform,opacity,filter] duration-150 enabled:hover:brightness-105 enabled:active:scale-[0.96] disabled:opacity-45",
+          destructive ? "text-red" : "text-accent-ink",
+        )}
+        style={{ background: `color-mix(in srgb, ${destructive ? "var(--red)" : "var(--accent)"} 14%, var(--surface))` }}
+      >
+        {busy === item.action.id ? <Spinner /> : picked ? <Icon name="check" size={14} stroke={2.1} /> : null}
+        <span className="truncate">{item.title}</span>
+      </button>
+    );
   if (unified) {
     return (
       <button
@@ -414,7 +465,7 @@ function Item(props: Omit<SectionProps, "section" | "embedded" | "onMore" | "bar
   return <div data-native-key={props.item.key}>{custom === undefined ? <NativeItem {...handlers} /> : custom}</div>;
 }
 
-function NativeItem({ item: it, compact, unified, values, setValue, busy, onPress, onChoose, canPress, chosen, locked, onAct, onPicked, draft, local, nativeFetch, nativeAvailable, renderHtml, model, onModelChange, exportMode, ...v6 }: Omit<SectionProps, "section" | "embedded" | "onMore" | "bare"> & { item: UIItem }) {
+function NativeItem({ item: it, compact, unified, values, setValue, busy, onPress, onChoose, canPress, chosen, locked, onAct, onPicked, draft, local, nativeFetch, nativeAvailable, renderHtml, model, onModelChange, exportMode, readOnly, ...v6 }: Omit<SectionProps, "section" | "embedded" | "onMore" | "bare"> & { item: UIItem }) {
   const manager = useLinkManager();
   const pressable = (a: UIAction) => (canPress ? canPress(a) : true);
   const tiles = { glyphs: ROW_ICON, busy, onPress, canPress, ...v6 };
@@ -454,7 +505,7 @@ function NativeItem({ item: it, compact, unified, values, setValue, busy, onPres
     case "markdown":
       return <ViewMarkdown text={it.text ?? ""} compact={compact} />;
     case "table":
-      return <Table item={it} compact={compact} />;
+      return <ViewTable item={it} compact={compact} readOnly={readOnly || exportMode} />;
     case "empty":
       return <Empty item={it} compact={compact} busy={busy} onPress={onPress} />;
     case "loading":
@@ -474,7 +525,7 @@ function NativeItem({ item: it, compact, unified, values, setValue, busy, onPres
       return (
         <div className={compact ? "" : "graph-shell"}>
           <Suspense fallback={<div className={compact ? "px-4 py-3" : "graph-canvas w-full"} aria-hidden>{compact && <div className="graph-preview" />}</div>}>
-            <Canvas item={it} compact={compact} busy={busy} onPress={onPress} canPress={canPress} />
+            <Canvas item={it} compact={compact} busy={busy} onPress={onPress} canPress={canPress} readOnly={readOnly} />
           </Suspense>
         </div>
       );
@@ -572,7 +623,7 @@ function NativeItem({ item: it, compact, unified, values, setValue, busy, onPres
     case "control_bar":
       return (
         <Suspense fallback={null}>
-          <ViewBody14Item item={it} model={model} onModelChange={onModelChange} exportMode={exportMode} />
+          <ViewBody14Item item={it} model={model} onModelChange={readOnly ? undefined : onModelChange} exportMode={readOnly || exportMode} />
         </Suspense>
       );
     default:
@@ -825,21 +876,26 @@ function RowLead({ item, onImageFailed }: { item: UIItem; onImageFailed?: () => 
  */
 function Row({ item: it, busy, onPress, pressable, chosen, h }: { item: UIItem; busy: string; onPress: ViewHandlers["onPress"]; pressable: (a: UIAction) => boolean; chosen?: string; h: V6Handlers }) {
   const menu = useRowMenu(it.actions, ROW_ICON, onPress, !busy);
+  const pinned = usePinnedCardLook();
   const c = it.control;
   const slider = c?.kind === "slider";
   const body = (
     <>
       <RowLead item={it} onImageFailed={h.onImageFailed} />
+      {pinned ? (
+        <PinnedRowLines item={it} />
+      ) : (
       <div className="min-w-0 flex-1">
         <div className="truncate text-[13px] text-ink">{it.title}</div>
         {/* read, not cut at one line: two lines at most, as iOS draws it (#13605); the row's button never wraps */}
         {it.subtitle && <div className="mt-0.5 line-clamp-2 text-submeta break-words whitespace-normal text-ink-3">{it.subtitle}</div>}
       </div>
+      )}
       {it.spark && <Sparkline spark={it.spark} />}
       {it.value && !slider && <span className="min-w-0 max-w-[45%] truncate text-[12.5px] text-ink-2 tabular-nums"><Rolling value={it.value} /></span>}
       {/* a slider's row says the value it is at, as the thumb moves */}
       {slider && <span className="shrink-0 truncate text-[12.5px] text-ink-2 tabular-nums">{sliderText(c, h)}</span>}
-      {it.badge?.text && <Badge badge={it.badge} />}
+      {it.badge?.text && !pinned && <Badge badge={it.badge} />}
       {it.action && (busy === it.action.id ? <Spinner /> : <Icon name={chosen === it.action.id ? "check" : "chevronRight"} size={12} stroke={2} className={cx("shrink-0", chosen === it.action.id ? "text-accent" : "text-ink-3")} />)}
     </>
   );
@@ -849,12 +905,12 @@ function Row({ item: it, busy, onPress, pressable, chosen, h }: { item: UIItem; 
       disabled={!!busy || !pressable(it.action)}
       aria-pressed={chosen ? chosen === it.action.id : undefined}
       onClick={() => onPress(it.action!)}
-      className={cx("flex min-w-0 flex-1 w-full items-center gap-3 py-2.5 pl-4 text-left whitespace-nowrap transition-colors enabled:hover:bg-hover", chosen === it.action.id && "bg-accent-tint", c && !slider ? "pr-2" : menu.button ? "pr-1" : "pr-4")}
+      className={cx("flex min-w-0 flex-1 w-full items-center gap-3", pinned ? "py-1.5" : "py-2.5", "pl-4 text-left whitespace-nowrap transition-colors enabled:hover:bg-hover", chosen === it.action.id && "bg-accent-tint", c && !slider ? "pr-2" : menu.button ? "pr-1" : "pr-4")}
     >
       {body}
     </button>
   ) : (
-    <div className={cx("flex min-w-0 flex-1 items-center gap-3 py-2.5 pl-4 whitespace-nowrap", c && !slider ? "pr-2" : menu.button ? "pr-1" : "pr-4")}>{body}</div>
+    <div className={cx("flex min-w-0 flex-1 items-center gap-3", pinned ? "py-1.5" : "py-2.5", "pl-4 whitespace-nowrap", c && !slider ? "pr-2" : menu.button ? "pr-1" : "pr-4")}>{body}</div>
   );
   if (!c && !menu.button) return line;
   return (
@@ -870,6 +926,31 @@ function Row({ item: it, busy, onPress, pressable, chosen, h }: { item: UIItem; 
       </div>
       {slider && <SliderLine control={c} label={it.title || c.name} h={h} />}
       {menu.menu}
+    </div>
+  );
+}
+
+/**
+ * A row's lines in the pinned card (pinned-look.ts): its title in the card's size, its subtitle in two lines at most,
+ * and its badge leading the subtitle as words in its color before " · ", or, without a subtitle, the title as a tag on
+ * a 14% wash of its color (the iPhone's `pinnedLines`).
+ */
+function PinnedRowLines({ item: it }: { item: UIItem }) {
+  const badge = it.badge?.text ? it.badge : undefined;
+  const ink = badge ? pinnedBadgeInk(badge) : undefined;
+  const wash = badge && (colorOf(badge.color) && toneOf(badge.tone) === "neutral" ? hueTint(badge.color) : `color-mix(in srgb, ${ink} 14%, transparent)`);
+  return (
+    <div className="min-w-0 flex-1">
+      <div className="flex min-w-0 items-center gap-1.5">
+        {badge && !it.subtitle && <span className="shrink-0 rounded-chip px-1.5 text-label font-semibold" style={{ color: ink, background: wash }}>{badge.text}</span>}
+        <span className="min-w-0 truncate text-meta text-ink">{it.title}</span>
+      </div>
+      {it.subtitle && (
+        <div className="mt-0.5 line-clamp-2 text-label leading-snug break-words whitespace-normal text-ink-2">
+          {badge && <><span className="font-semibold" style={{ color: ink }}>{badge.text}</span>{" · "}</>}
+          {it.subtitle}
+        </div>
+      )}
     </div>
   );
 }
@@ -893,42 +974,6 @@ export function ViewMarkdown({ text, compact }: { text: string; compact?: boolea
   return (
     <div className={cx("prose-j prose-sm px-4 py-2.5 select-text", compact && "prose-compact")}>
       {Render ? <Render text={body} /> : <div className="whitespace-pre-wrap break-words">{body}</div>}
-    </div>
-  );
-}
-
-/** table: columns with their titles, a row a line; wider than the page scrolls sideways instead of squeezing. */
-function Table({ item, compact }: { item: UIItem; compact?: boolean }) {
-  const columns = (item.columns ?? []).slice(0, 8);
-  const rows = tableRows({ ...item, columns });
-  const align = (i: number) => (columns[i]?.align === "end" ? "text-right" : "text-left");
-  return (
-    <div className={cx("px-4", compact ? "py-2" : "py-2.5")}>
-      <div className="overflow-x-auto">
-        <table className="w-full border-collapse text-[12.5px]">
-          {item.caption && <caption className="pb-1.5 text-left text-[11.5px] text-ink-3">{item.caption}</caption>}
-          <thead>
-            <tr>
-              {columns.map((c, i) => (
-                <th key={i} scope="col" className={cx("border-b border-line px-2 py-1.5 font-medium whitespace-nowrap text-ink-3 first:pl-0 last:pr-0", align(i))}>
-                  {c.title}
-                </th>
-              ))}
-            </tr>
-          </thead>
-          <tbody>
-            {rows.map((r, j) => (
-              <tr key={j} className="border-b border-line last:border-b-0">
-                {r.map((cell, i) => (
-                  <td key={i} className={cx("px-2 py-1.5 whitespace-nowrap text-ink tabular-nums select-text first:pl-0 last:pr-0", align(i))}>
-                    {cell}
-                  </td>
-                ))}
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
     </div>
   );
 }

@@ -1,5 +1,17 @@
 # Lessons: extension settings lifecycle
 
+- Record the previous sealed page when producing Web bundle review lineage (#24161). A privileged first install
+  adds all its actions, and an upgrade that only adds files has no previous file digests. Test both cases through
+  the installed package's review snapshot.
+
+- A model-only Web bundle review pick must clear inherited effort through the API call (#24146). The catalog clears
+  the previous model's selection, but the connection resolver can restore its configured effort. Assert the model
+  and effort in the outgoing provider request. A provider catalog can also report a level its review protocol cannot encode.
+
+- Set up fake computers before connector startup, since the first connection check reads the computer map. For
+  extension restart tests that need an official market, persist a signed fixture catalog through the market API.
+  An in-memory market entry disappears on restart and can trigger a background fetch during test cleanup.
+
 - Extension UI discovery and the hub's kept answers must use the same normalized platform (#22675). The desktop
   shell uses Web even when its render body says `desktop`. Keep that old render context for undeclared pages.
   Separate the platform-specific lists from the unfiltered list and use the same fallback resolution on a direct open.
@@ -127,3 +139,15 @@
   cards of the same tool with no owner involved, so a non-owner's `always` is taken as a one-time allow. And every principal
   that can hold the scope (an extension's token and a scoped device credential both hold `agents.control`) goes through the
   same rule; key it on "not the owner", not on one role.
+
+## Machine sections that apply to a subset of computers
+
+An extension can declare its place once and return `unsupported` for computers outside its configuration. The Web
+machine section hides the whole entry when it receives this response. The section is keyed by computer ID as well
+as extension and manager so switching computers starts a new render, including after an unsupported response.
+
+## Guacamole certificate pins
+
+The FreeRDP library in Guacamole 1.6.0 compares the SHA-256 fingerprint against colon-separated hex bytes.
+Normalize the pin when reading the operator configuration. A successful WebSocket handshake precedes RDP
+certificate validation. Verify that a wrong pin fails and that the correct pin delivers a desktop frame.

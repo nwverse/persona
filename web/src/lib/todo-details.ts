@@ -5,6 +5,7 @@ import { contextBody } from "./context-body";
 import { findTodoForSpace, isCancelled, type SessionLookup, type Todo, type TodoAgent, type TodoSpace } from "./todos";
 import { reviewState } from "./supervision";
 import type { Session } from "./types";
+import { spaceLabel } from "./space-name";
 
 /** Whether Got it can file a finished turn. An open concern moves to Other open after Seen and bypasses only the
  *  ordinary live-delivery restriction; review and supervision still block filing. Seen is never acceptance (#5732). */
@@ -15,6 +16,41 @@ export function seenCanFile(todo: Todo): boolean {
 /** Why the to-do was cancelled; older hubs carry it in done_reason. */
 export function cancellationReason(todo: Todo): string {
   return isCancelled(todo) ? (todo.cancelled_reason || todo.done_reason || "") : "";
+}
+
+export interface SupersededInfo {
+  todoId?: string;
+  todoTitle?: string;
+  text: string;
+}
+
+/**
+ * Calm status text and optional covering target for a failed start superseded by another to-do (#21809).
+ * Reads `view.line` (`key === "superseded"`, `args.todo_id` / `args.todo_title`) first, falling back to
+ * `todosById` when only `todo_id` was sent, or to a locally matched replacement on older hubs.
+ * Returns null when the to-do is not superseded.
+ */
+export function supersededSummary(
+  todo: Pick<Todo, "id" | "start_error" | "view">,
+  options: {
+    superseded?: boolean;
+    target?: { id?: string; title?: string };
+    todosById?: ReadonlyMap<string, Pick<Todo, "id" | "title">>;
+  } = {},
+): SupersededInfo | null {
+  const line = todo.view?.line?.key === "superseded" ? todo.view.line : undefined;
+  const isSuperseded = Boolean(line || todo.view?.reason === "superseded" || options.superseded || options.target);
+  if (!isSuperseded) return null;
+  const todoId = line?.args?.todo_id?.trim() || options.target?.id?.trim() || undefined;
+  const todoTitle =
+    line?.args?.todo_title?.trim() ||
+    (todoId ? options.todosById?.get(todoId)?.title?.trim() : undefined) ||
+    options.target?.title?.trim() ||
+    undefined;
+  const text = todoTitle
+    ? t("todos.covered_by_todo", { title: todoTitle })
+    : t("todos.covered_by_other");
+  return { todoId, todoTitle, text };
 }
 
 /**
@@ -72,7 +108,7 @@ export function formatAgentSource(
     }
     if (!spaceName && lookup) {
       const s = lookup(agent.machine_id, agent.session_id);
-      if (s?.space_name) spaceName = s.space_name;
+      if (s?.space_name) spaceName = spaceLabel(s) ?? s.space_name;
     }
     return spaceName ? t("lib-todos.with_project_named", { name: spaceName }) : t("lib-todos.with_project");
   }

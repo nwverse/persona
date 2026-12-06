@@ -12,6 +12,33 @@ Two kinds of check live here:
 
 The sections below are the scripts' own notes.
 
+## Before and after, in one command (#23922)
+
+A reviewer asks what a change looks like, not only that it passes. `capture/` builds both sides of a change and shoots
+the same moments on each:
+
+```sh
+MOCK_NOTIFICATIONS=1 web/e2e/capture/before-after.sh <before worktree> <after worktree> web/e2e/<script>.mjs <out directory>
+```
+
+It builds each worktree's web (`--skip-build` as a fifth argument reuses the last builds), starts the mock hub and a
+preview of each build on free ports it owns, runs the script against each side, and prints both builds' first-screen
+weight next to the shots. The script is called as `node <script> <origin> <out directory> before|after`, so one script
+draws both sides and the names say which is which. `MOCK_*` and `PERSONA_*` switches pass through to the mock hub.
+
+`capture/browser.mjs` is what a script imports: `shoot()` takes one screenshot in its own browser with three tries,
+`open()` gives a page already signed in to the mock hub in a theme and a language, `crop()` cuts to one element, and
+`outDir()` makes the directory. Two habits of a Mac with no display session live in there, so nobody rediscovers them:
+a context over about 1200×1000 device pixels takes the browser down (shots are at `deviceScaleFactor: 1`), and the
+second context of a run dies, which is why each shot gets its own browser. `PERSONA_SHOTS_CHROMIUM` overrides the
+executable; without it Playwright's own is used, and when that build is not downloaded (playwright-core moved on
+without `npx playwright install`) the newest Chromium in the same cache is, with a line saying which.
+
+Builds go under `TMPDIR` (`PERSONA_SHOTS_WORK` moves them) and the shots where you say. Neither belongs in the
+repository: review evidence goes in the pull request (`CLAUDE.md`, "Screenshots go in the PR, never in the repository").
+
+`inbox-history-keys.mjs` is the first script written this way, and its section below says what it shows.
+
 ## Paseo workspace pins
 
 ```sh
@@ -709,3 +736,52 @@ phone widths, light and dark, and standard and large text. Save the output outsi
 ```sh
 node web/e2e/extension-web-bundle.mjs http://127.0.0.1:5173 /tmp/persona-web-bundle chromium
 ```
+
+## The Inbox History list under the keyboard (#23907)
+
+```sh
+MOCK_NOTIFICATIONS=1 MOCK_ANSWERED_VIA=1 web/e2e/capture/before-after.sh <before worktree> <after worktree> web/e2e/inbox-history-keys.mjs <out directory>
+```
+
+Three moments on each side, from the first row with the hands on the keyboard: ↓ ↓ (the row that takes focus), Enter
+(the record's details), Esc (the details closed and the focus back on the row). Before the change the arrows move
+nothing and Esc leaves the panel open, which is what the pair of each shot shows.
+
+## The Terminal page and My terminals (#24421)
+
+```sh
+MOCK_TERMINAL_STREAM=1 MOCK_TERMINAL_CONTROL=1 MOCK_TERMINAL_PANES=1 MOCK_HOME_TERMINAL=1 PORT=<hub port> python3 scripts/mock/mock_hub.py &
+(cd web && PERSONA_HUB_URL=http://127.0.0.1:<hub port> npx vite --port <web port> --strictPort &)
+node web/e2e/home-terminal.mjs http://127.0.0.1:<web port> --hub http://127.0.0.1:<hub port> --shots <out directory>
+```
+
+At 1280 × 800 and 390 × 844 (touch), light and dark, default and large text: the sidebar's Terminal row (the phone:
+Terminal in Agents +, with the Agents header's switch read in full) opens a shell in the home space with one
+`{home: true, reuse: true}` request, typing reaches it, **+** opens a second tab, the strip lists both, `/shell` after a
+reload opens the last one without asking again, the switcher says why the others cannot be picked, a computer without a
+terminal app and an offline one are said, never swapped; on the desktop also the shortcut, ⌘K (no row for a computer
+that cannot keep terminals) and the sidebar's My terminals group. At 844 × 390 (a phone on its side) the switcher, the
+strip and **+** are in the header. A failed **+** is said over its shell, goes with another tab, and its Retry asks for
+a new tab again; a failure where a closed terminal was is said there. With the mock restarted on
+`MOCK_HOME_TERMINAL=old` or `=node_old`, `--mode old` / `--mode node_old` check what an older hub or older nodes show.
+
+## Tabs and saved commands on the Terminal page (#24422)
+
+```sh
+MOCK_TERMINAL_STREAM=1 MOCK_TERMINAL_CONTROL=1 MOCK_TERMINAL_PANES=1 MOCK_HOME_TERMINAL=seeded PORT=<hub port> python3 scripts/mock/mock_hub.py &
+(cd web && PERSONA_HUB_URL=http://127.0.0.1:<hub port> npx vite --port <web port> --strictPort &)
+node web/e2e/shell-tabs.mjs http://127.0.0.1:<web port> --hub http://127.0.0.1:<hub port> --shots <out directory> [--only <run prefix>]
+```
+
+At 1280 × 800 and 390 × 844 (touch), light and dark, default and large text (`--only 390-dark` picks runs by name).
+Saved commands: the header's ⚡ (the key bar's on the phone) lists a shell's defaults under words for any pointer (on the
+phone its rows and **Edit** 44 px tall), a pick fills the prompt and the mock's `GET /mock/terminal_input` shows no
+Return reached the terminal with it; the user's Return (Enter, the key bar's Return) then runs it. Rename: the open tab's menu (a right click; on the phone a tap on the open tab), the rename
+dialog, the strip says the new name at once and after a reload, one `tabs/rename` reached the hub; a name the hub
+refuses (from the header's ⋯) goes back with its words. Close: **+** opens a tab, another tab closes at once from its ⋯
+(on the phone a long press), the open one from the header's ⋯ moves the page to the next tab, a tab with `npm` in front
+asks first (Cancel keeps it), and closing the last leaves **This terminal was closed** without asking the hub for a
+shell. Then a 360 × 740 window with a mouse (`360-light-mouse`: no key bar, the header's ⚡): its list stays 12 px
+inside the window. Screenshots: `<run>-saved-commands`, `-command-filled`, `-tab-menu`, `-rename-dialog`, `-renamed`,
+`-rename-refused`, `-other-tab-menu`, `-close-confirm`, `-all-closed`, `360-light-mouse-saved-commands`; a failing run
+leaves `<run>-FAILED.png`.

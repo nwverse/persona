@@ -15,7 +15,10 @@ import (
 	"github.com/nwverse/persona/server/internal/agentprompt"
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/privacy"
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/sharedelegation"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/deeplink"
 	"github.com/nwverse/persona/server/internal/devicewire"
@@ -208,8 +211,8 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		if err := s.normalizePlacementConstraints(ctx, t); err != nil {
 			return "", fmt.Errorf("task %d: %w", i+1, err)
 		}
-		if t.Host = strings.TrimSpace(t.Host); checkStartHostName(t.Host) != nil {
-			return "", fmt.Errorf("task %d: %w", i+1, checkStartHostName(t.Host))
+		if t.Host = strings.TrimSpace(t.Host); models.CheckStartHostName(t.Host) != nil {
+			return "", fmt.Errorf("task %d: %w", i+1, models.CheckStartHostName(t.Host))
 		}
 		if t.OwnerStep = strings.TrimSpace(t.OwnerStep); !validOwnerStep(t.OwnerStep) {
 			return "", fmt.Errorf("task %d: owner_step must be empty, %q, %q or %q", i+1, ownerStepMoney, ownerStepOutward, ownerStepIrreversible)
@@ -327,10 +330,10 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 				ReadonlyWork: t.Readonly, Todo: t.TodoID,
 			}
 			if _, df := kitoutcome.Unpack(launchadapt.DraftFromTaskPlan(draftIn)); df != nil {
-				return "", fmt.Errorf("task %d: %w", i+1, formatLaunchFailure(df, s.lang(ctx)))
+				return "", fmt.Errorf("task %d: %w", i+1, models.FormatLaunchFailure(df, s.lang(ctx)))
 			}
 			if t.Tier != "" {
-				if _, err := s.pickTierCandidate(ctx, t.Tier, tierFacts{Launcher: t.Launcher, Model: t.Model, taskDispatch: true}); err != nil {
+				if _, err := s.models().PickTierCandidate(ctx, t.Tier, models.TierFacts{Launcher: t.Launcher, Model: t.Model, TaskDispatch: true}); err != nil {
 					return "", fmt.Errorf("task %d: %w", i+1, err)
 				}
 			}
@@ -367,8 +370,8 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		if err != nil {
 			return "", fmt.Errorf("task %d: %w", i+1, err)
 		}
-		if pick != nil && pick.quotaNote != "" {
-			quotaPreviews[i] = pick.quotaNote
+		if pick != nil && pick.QuotaNote != "" {
+			quotaPreviews[i] = pick.QuotaNote
 		}
 		preview.Launcher = cmp.Or(resolved.LegacyLauncher, resolved.Runtime)
 		if s.previewHealthPlacement(ctx, &preview) {
@@ -396,7 +399,7 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		} else {
 			t.Resolved = preview.Resolved
 		}
-		if notice := formatLaunchNotices(resolved, s.lang(ctx)); notice != "" {
+		if notice := models.FormatLaunchNotices(resolved, s.lang(ctx)); notice != "" {
 			t.Launcher, t.Model, t.Effort = cmp.Or(resolved.LegacyLauncher, resolved.Runtime), resolved.EffectiveModel(), resolved.Effort
 			t.noteWhy(notice)
 		}
@@ -407,7 +410,7 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 			if prevTodo, ok := s.todoNow(t.Continues); ok {
 				targetAgent := ""
 				if fitOK {
-					targetAgent = fit.agent
+					targetAgent = fit.Agent
 				}
 				sw := s.continuationSwitchKind(ctx, prevTodo, t.Machine, resolvedLauncher, targetAgent)
 				providerSwitch := sw.any()
@@ -421,7 +424,7 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 						inherit := asked == ""
 						if t.Readonly {
 							inherit = srcPerm == "plan" ||
-								requestedPermission == "" && srcPerm == "bypassPermissions" && fitOK && fit.allowAll()
+								requestedPermission == "" && srcPerm == "bypassPermissions" && fitOK && fit.AllowAll()
 						}
 						if inherit {
 							t.Permission = srcPerm
@@ -455,27 +458,27 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 			if !t.preservePermission {
 				switch {
 				case t.Readonly:
-					if fit.allowAll() {
+					if fit.AllowAll() {
 						t.Permission = "bypassPermissions"
 					}
-				case configuredMode != "" && fit.supportsPermissionMode(configuredMode):
+				case configuredMode != "" && fit.SupportsPermissionMode(configuredMode):
 					if t.Permission == "" {
 						t.Permission = configuredMode
 					}
-				case fit.allowAllOver(t.Permission) && s.planCallerCapabilityCeiling(ctx, machine, sessionID) >= planCapFull:
+				case fit.AllowAllOver(t.Permission) && s.planCallerCapabilityCeiling(ctx, machine, sessionID) >= planCapFull:
 					t.Permission = "bypassPermissions"
 				}
 			}
 			// Check the caller's choices before saving a plan for a launcher with limited start options.
-			if takesModes = startTakesModes(fit.agent); !takesModes {
-				if err := startModesRefused(cmp.Or(t.Launcher, resolvedLauncher), fit.agent, asked, own.effort); err != nil {
+			if takesModes = models.StartTakesModes(fit.Agent); !takesModes {
+				if err := models.StartModesRefused(cmp.Or(t.Launcher, resolvedLauncher), fit.Agent, asked, own.Effort); err != nil {
 					return "", fmt.Errorf("task %d: %w", i+1, err)
 				}
 				if asked != "" { // a work agent's, not refused: the card shows none, as none will run
 					t.Permission = ""
 				}
 			}
-			if !startTakesEffort(fit.agent) {
+			if !models.StartTakesEffort(fit.Agent) {
 				t.Effort = ""
 			}
 		}
@@ -522,7 +525,7 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 	// A round the hub started for a scheduled task (schedule_grant.go, #8045): its plan names the schedule, so the card
 	// can offer to let it start these by itself, and that schedule's grant may start them now. Never for a plan whose
 	// words are confirmed before they leave (policy below), which always waits for Start.
-	if scope == nil && slices.ContainsFunc(a.Tasks, func(t PlanTask) bool { return t.UserRequested }) && s.inScheduledTurn(ctx, machine, sessionID) {
+	if scope == nil && slices.ContainsFunc(a.Tasks, func(t PlanTask) bool { return t.UserRequested }) && s.schedule().InScheduledTurn(ctx, machine, sessionID) {
 		// A round the hub started has no message of the owner's: "the user asked for this" is only the model's word.
 		for i := range a.Tasks {
 			a.Tasks[i].UserRequested = false
@@ -577,12 +580,12 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 			a.Tasks[i].ConfirmOutbound = &confirmOutbound
 		}
 	}
-	var round Task
+	var round schedule.Task
 	var inRound bool
 	if scope == nil && !policy.ConfirmOutbound {
-		if round, inRound = s.scheduledRoundOf(ctx, machine, sessionID); inRound && round.grantEligible() && s.claudeConversation(ctx, machine, sessionID) {
+		if round, inRound = s.schedule().ScheduledRoundOf(ctx, machine, sessionID); inRound && round.GrantEligible() && s.schedule().ClaudeConversation(ctx, machine, sessionID) {
 			for i := range a.Tasks { // the card offers to let this schedule start these by itself
-				a.Tasks[i].Schedule, a.Tasks[i].ScheduleTitle, a.Tasks[i].ScheduleBasis = round.ID, round.labelIn(s.lang(ctx)), round.runGrantBasis
+				a.Tasks[i].Schedule, a.Tasks[i].ScheduleTitle, a.Tasks[i].ScheduleBasis = round.ID, round.LabelIn(s.lang(ctx)), round.RunGrantBasis
 			}
 		}
 	}
@@ -681,7 +684,16 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		b.WriteString(taskPlanRoutingNotes(started.Tasks) + quotaPreviewNotes(s.lang(ctx), started.Tasks, quotaPreviews))
 		return b.String(), nil
 	}
+	var shareTurn *sharedelegation.VerifiedTurn
+	if scope == nil && !inRound {
+		if turn, ok := s.verifiedShareTurn(ctx, machine, sessionID); ok {
+			shareTurn = &turn
+		}
+	}
 	if !automatic {
+		if shareTurn != nil {
+			s.recordTaskPlanShareOrigin(ctx, p.ID, shareTurn.Issuer(), shareTurn.OwnerSubject())
+		}
 		showPlan(ctx, p)
 		s.broadcastEvent(ctx, assistantwire.TaskPlanEvent[*TaskPlan]{Type: assistantwire.TaskPlanChanged, Plan: s.planWithSpace(ctx, s.planWithSuggestion(ctx, p, s.lang(ctx)))})
 		s.scheduleOpenPlanSuspectedRefresh(p.Conversation)
@@ -734,7 +746,12 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		}
 		return b.String(), nil
 	}
-	started, err := s.startPlanWithRelease(ctx, p.ID, nil, false, &automaticPlanRelease{replacement: replacement})
+	var startOpts planStartOptions
+	if shareTurn != nil {
+		req := shareTurn.Request()
+		startOpts.shareDelegation = &req
+	}
+	started, err := s.startPlanWithReleaseOptions(ctx, p.ID, nil, false, &automaticPlanRelease{replacement: replacement}, startOpts)
 	if replacement == nil {
 		if err == nil {
 			showPlan(ctx, started)
@@ -968,7 +985,7 @@ func applyPlanEdit(t *PlanTask, e PlanTask) {
 		t.Ultracode = e.Ultracode
 	}
 	if e.AgyMode != nil {
-		t.AgyMode = copyString(e.AgyMode)
+		t.AgyMode = models.CopyString(e.AgyMode)
 	}
 }
 
@@ -1201,4 +1218,36 @@ func (s *Service) planCapabilityCovers(ctx context.Context, machine, sessionID s
 		}
 	}
 	return true
+}
+
+func quotaPreviewNotes(lang i18n.Lang, tasks []PlanTask, notes []string) string {
+	var out strings.Builder
+	for i, task := range tasks {
+		if i >= len(notes) || notes[i] == "" || task.Error != "" || task.Dispatch != nil {
+			continue
+		}
+		out.WriteString("\n" + task.Title + ": " + i18n.T(lang, "assistant-tasks.quota_preview", i18n.Args{"route": notes[i]}))
+	}
+	return out.String()
+}
+
+// taskPlanRoutingNotes carries the recorded skip reasons into a synchronous task_plan receipt.
+func taskPlanRoutingNotes(tasks []PlanTask) string {
+	var b strings.Builder
+	for _, task := range tasks {
+		if task.Dispatch == nil {
+			continue
+		}
+		if note := task.Dispatch.QuotaNote; note != "" {
+			b.WriteString("\n" + task.Title + ": " + note)
+		}
+		// Plans read back from storage decode argument arrays as []any.
+		raw, _ := json.Marshal(task.Dispatch.Args["passed_over_reasons"])
+		var reasons []string
+		_ = json.Unmarshal(raw, &reasons)
+		for _, reason := range reasons {
+			b.WriteString("\n" + task.Title + ": " + reason)
+		}
+	}
+	return b.String()
 }

@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -211,6 +212,10 @@ type Service struct {
 		todo string
 		code int
 	}
+	overview      assistantwire.OverviewDigest
+	overviewErr   error
+	charts        bool
+	secondOpinion modapi.SecondOpinionPort
 }
 
 func newTestService(t testing.TB, f Hub) *Service {
@@ -773,6 +778,24 @@ func (s *Service) DecisionGroupsCards(ctx context.Context) ([]*botcard.Card, []s
 
 func (s *Service) BoardCard(context.Context, time.Time) (*botcard.Card, string, string) {
 	return botcard.NewCard("Board", botcard.Blue, "Board"), "board", "board"
+}
+
+func (s *Service) OverviewDigest(context.Context, string, int) (assistantwire.OverviewDigest, error) {
+	return s.overview, s.overviewErr
+}
+
+func (s *Service) FeishuCardChartsEnabled(context.Context) bool { return s.charts }
+
+func (s *Service) SecondOpinion() modapi.SecondOpinionPort {
+	s.tmu.Lock()
+	defer s.tmu.Unlock()
+	return s.secondOpinion
+}
+
+func (s *Service) setSecondOpinion(p modapi.SecondOpinionPort) {
+	s.tmu.Lock()
+	s.secondOpinion = p
+	s.tmu.Unlock()
 }
 
 func (s *Service) FleetReady() bool { return true }
