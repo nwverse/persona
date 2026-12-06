@@ -22,6 +22,7 @@ import { agentBrand, agentBrandColor } from '../design/AgentBrand';
 import { IconActions } from '../design/IconActions';
 import { util } from '@kit.ArkTS';
 import { ClientModel } from '../models/ClientModel';
+import { PhoneChatForward } from '../models/PhoneChatForward';
 import { AgentDecisionCard, AgentDecisionQueue } from '../models/AgentDecisionQueue';
 import { AgentWorkspace, AgentWorkspaceGroup, agentGroupingLabels, NEEDS_GROUP } from '../models/AgentWorkspace';
 import { ProjectAgent, ProjectCatalog, ProjectWorktree } from '../models/ProjectCatalog';
@@ -258,6 +259,8 @@ export struct AgentListPage {
   @Event onOpenTerminals: () => void = () => {};
   @Event onDropPayloadOnAgent: (row: ResourceRow, payload: CrossPaneDropPayload) => void = () => {};
   @Event onVisible: (row: ResourceRow, ratio: number) => void = () => {};
+  @Param forwardState?: PhoneChatForward = undefined;
+  @Event onForwardNewAgent: () => void = () => {};
   @Param workspace: AgentWorkspace = new AgentWorkspace();
   @Param projectCatalog: ProjectCatalog = new ProjectCatalog();
   @Param taskGrouping: AgentTaskGrouping = new AgentTaskGrouping();
@@ -413,7 +416,7 @@ export struct AgentListPage {
     return JSON.stringify([machines.map((row: ResourceRow) => [row.group, row.manager, row.id, row.title, row.state]),
       unavailableSessionSources(this.model.directoryOwners())]);
   }
-  @Monitor('model.directorySessions', 'model.directoryReady', 'model.sessionsReady', 'model.sessions', 'machineRosterKey')
+  @Monitor('model.directorySessions', 'model.directoryReady', 'model.sessionsReady', 'model.sessions', 'machineRosterKey', 'model.showBotmux', 'model.showBotmuxSupported')
   catalogChanged(): void {
     if (!this.active) return;
     if (this.listMoving) { this.directoryPending = true; return; }
@@ -2674,6 +2677,11 @@ export struct AgentListPage {
   @Builder personalAgentsSheetBuilder() {
     PersonalAgentsSheet({
       model: this.model,
+      forwardState: this.forwardState,
+      onForwardNewAgent: () => {
+        this.personalAgentsSheetOpen = false;
+        this.onForwardNewAgent();
+      },
       onClose: () => { this.personalAgentsSheetOpen = false; },
       onChanged: () => { this.refreshPersonalAgents().catch(() => undefined); }
     })

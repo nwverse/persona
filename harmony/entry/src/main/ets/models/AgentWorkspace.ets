@@ -37,6 +37,7 @@ import {
   parseOccupiedTerminalClose,
   parseOccupiedTerminalOffer
 } from '../core/OccupiedTerminalClose';
+import { shouldShowBotmuxSessionInAgents } from '../core/BotmuxSettings';
 
 const AGENT_GROUPINGS: string[] = ['repo','space','todo','state','machine','app','recent','direction'];
 export const agentGroupingLabels: Record<string,string> = {
@@ -1574,7 +1575,9 @@ export class AgentWorkspace {
     return (this.projectRows || (client.directoryReady ? client.directorySessions : client.sessions)).filter((row: ResourceRow) => {
       if (row.kind !== 'session' || !this.includesHub(row.group)) return false;
       const data = row.data();
-      return !Wire.bool(data, 'archived') && !Wire.bool(data, 'assistant');
+      const owner = client.directoryOwnerFor(row) || client;
+      return !Wire.bool(data, 'archived') && !Wire.bool(data, 'assistant') &&
+        shouldShowBotmuxSessionInAgents(data, owner.showBotmux, owner.showBotmuxSupported, owner.demo);
     });
   }
 
