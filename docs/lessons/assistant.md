@@ -215,6 +215,9 @@
   catalog and check `TestGoldenMCPTools` before trusting the footprint. Measure changed tool and shared-prompt sources
   too, so stale goldens cannot hide growth. Fitting the total budget does not register a new per-tool baseline key;
   keep that remaining gate explicit when baseline edits are not authorized.
+  When task-review changes combine, regenerate assistant and restricted leader goldens in all three languages
+  on the combined tree, retaining both schemas and shared follow-up templates; passing either PR alone does not
+  establish their combined fixed-prefix or outbound budget (#22595).
 
 - Bind manual send approvals as tightly as standing grants (#9762). After the card
   resolves, serialize the sender recheck and transport with identity changes.
@@ -1422,6 +1425,14 @@ Pre-upgrade active parks lack a comparable snapshot and retain their old budget 
 
 - Package-level promise patterns use `lazyre.New`, including later additions: eager `regexp.MustCompile` also runs
   in short-lived hook commands. Run the lazyre package guard alongside promise semantics when adding a pattern.
+
+## Primary deliverable links must survive every card projection (#22595)
+
+A task review's primary URL is separate from folded visual evidence. Extending only the conclusion renderer loses
+links in personal-verification asks, recovery from the durable review, delegated interactions, or the briefing
+projection. Reuse the visual-evidence link value and validation, then retain the list at each existing boundary.
+Keep the legacy primary URL for older clients; test accepted conclusions, accepted personal checks, owner decisions
+and both task-bound and taskless escalation. A renderer test alone cannot prove the tool input reached those cards.
 
 ## A lagging summary can hold a failed-start wake after the owner finishes (#24157)
 
