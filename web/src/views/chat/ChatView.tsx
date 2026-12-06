@@ -68,9 +68,13 @@ import { Button, copyText, cx, Dialog, IconButton, Loading, Menu, toast, useMenu
 import { BackgroundStallHint } from "../../ui/BackgroundStallHint";
 import { Icon } from "../../ui/icons";
 import { warmMarkdown } from "../../ui/MarkdownOnDemand";
+import { CodeTerminal } from "../../ui/code-terminal";
+import { HOME_FEATURE } from "../../lib/shell-entry";
 const ArchivedNotice = lazy(() => import("../../ui/ArchivedNotice"));
 const TakeoverAction = lazy(() => import("./TakeoverAction"));
 const ClosedTaskNotice = lazy(() => import("./ClosedTaskNotice"));
+// Put in terminal on a reply's shell code blocks (ui/code-terminal.ts): its own chunk, loaded once one is drawn
+const PutInTerminal = lazy(() => import("./PutInTerminal").then((m) => ({ default: m.PutInTerminal })));
 import { scrollBehavior } from "../../ui/stream/motion";
 import { segmentChanges, shiftAbove, type SizeChange } from "./offscreen";
 import type { GlideOptions } from "./glide";
@@ -961,6 +965,13 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   // "Rewind to here" and in-place bubble editing (#2436, #18238, #22457): capability-driven across Agent and Assistant chats.
   // Live block code changes on every turn without re-rendering every message's actions; localized lazily off the first screen.
   const isAssistantChat = Boolean(assistant || session?.assistant);
+  // the replies' shell code blocks offer Put in terminal on a hub that opens My terminals, never to a read-only link;
+  // the button checks the rest (docs/web/web.md "Put in terminal")
+  const homeTerminals = useStore((s) => s.features.includes(HOME_FEATURE)) && !readOnlySession;
+  const codeTerminal = useMemo(
+    () => (homeTerminals ? { assistant: isAssistantChat, mid, sid, Action: PutInTerminal } : null),
+    [homeTerminals, isAssistantChat, mid, sid],
+  );
   const canRewind = Boolean(
     canCompose &&
     !archivedHere &&
@@ -3988,6 +3999,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
             <ChatContext.Provider value={ctx}>
               <HandoffGroupStateContext.Provider value={handoffGroupState}>
               <CardConversation.Provider value={assistant ? sid : ""}>
+              <CodeTerminal.Provider value={codeTerminal}>
               {earlier.host && <Suspense fallback={null}><EarlierStretches {...earlier.host} offscreen={offscreen} /></Suspense>}
               {assistant
                 ? groupedAssistantLines.flatMap((d) => [
@@ -4052,6 +4064,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
                   liveLabel={!viewingHistory && ("live" in row.line && row.line.live && liveLabel) || undefined}
                 />
               )])}
+              </CodeTerminal.Provider>
               </CardConversation.Provider>
               </HandoffGroupStateContext.Provider>
             </ChatContext.Provider>
@@ -4771,7 +4784,7 @@ export const Header = memo(function Header({
           disabled: directionClear.busy, onSelect: () => void directionClear.clear() }] : []),
         ...(sessionClear ? [{ key: "clear", label: t("assistant-assistantchat.clear"), icon: "retry" as const,
           disabled: sessionClear.busy, onSelect: () => void sessionClear.clear() }] : []),
-        ...(!assistant && !main ? [{ key: "share", label: t("chat-chatview.share"), icon: "link" as const, onSelect: () => setSharingOpen(true) }] : []),
+        { key: "share", label: t("chat-chatview.share"), icon: "link" as const, onSelect: () => setSharingOpen(true) },
         ...(linkedTodo
           ? [
               {
@@ -5069,7 +5082,7 @@ export const Header = memo(function Header({
       {session && <SideChatDialog open={dialog === "side"} onClose={() => setDialog(null)} session={session} />}
       <LinkTodoDialog open={linkTodoOpen} session={session} onClose={() => setLinkTodoOpen(false)} />
       <MoveToDirectionDialog open={moveDirectionOpen} session={session} onClose={() => setMoveDirectionOpen(false)} />
-      {session && sharingOpen && !assistant && !main && <SharingDialog key={`${session.machine_id}/${session.session_id}/${session.manager ?? ""}`} session={session} onClose={() => setSharingOpen(false)} />}
+      {session && sharingOpen && <SharingDialog key={`${session.machine_id}/${session.session_id}/${session.manager ?? ""}`} session={session} targetKind={assistant || main ? "assistant" : "agent"} onClose={() => setSharingOpen(false)} />}
       {assistantDialogs}
     </header>
     </>
