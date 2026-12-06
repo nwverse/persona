@@ -37,6 +37,7 @@ export function shellKeeper(fetchShell: () => Promise<Response>, keep: (r: Respo
   };
 }
 
+/** Handles a keep-shell message, holding the worker open and replying if a port was supplied. */
 export function onKeepShellMessage(
   e: { data: unknown; ports: readonly MessagePort[]; waitUntil(p: Promise<unknown>): void },
   run: () => Promise<boolean>,

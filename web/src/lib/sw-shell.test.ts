@@ -337,6 +337,30 @@ describe("service worker keep-shell messages", () => {
     expect(fetchAsset).not.toHaveBeenCalled();
   });
 
+  it("fetches the shell again on the next message after a failed fetch", async () => {
+    const fetchShell = vi.fn(async () => html(shellWithDynamicChunks("new")))
+      .mockRejectedValueOnce(new TypeError("Failed to fetch"));
+    const { run } = shellCacheFixture(fetchShell);
+    const first = keepMessage(run);
+    await first.settle();
+    expect(first.postMessage).toHaveBeenCalledExactlyOnceWith({ ok: false });
+
+    const second = keepMessage(run);
+    await second.settle();
+    expect(fetchShell).toHaveBeenCalledTimes(2);
+    expect(second.postMessage).toHaveBeenCalledExactlyOnceWith({ ok: true });
+  });
+
+  it("completes the work without a reply port", async () => {
+    const run = vi.fn(async () => true);
+    const waitUntil = vi.fn<(p: Promise<unknown>) => void>();
+    onKeepShellMessage({ data: { type: "persona.keep-shell" }, ports: [], waitUntil }, run);
+
+    expect(run).toHaveBeenCalledTimes(1);
+    expect(waitUntil).toHaveBeenCalledTimes(1);
+    await expect(waitUntil.mock.calls[0][0]).resolves.toBeUndefined();
+  });
+
   it("shares one fetch across concurrent messages and fetches again after settling", async () => {
     const fetchShell = vi.fn(async () => html(shellWithDynamicChunks("new")));
     const { run } = shellCacheFixture(fetchShell);
@@ -363,5 +387,15 @@ describe("service worker keep-shell messages", () => {
     expect(message.waits).toHaveLength(0);
     expect(fetchShell).not.toHaveBeenCalled();
     expect(message.postMessage).not.toHaveBeenCalled();
+  });
+
+  it("ignores messages with null or string data", () => {
+    const run = vi.fn(async () => true);
+    for (const data of [null, "persona.keep-shell"]) {
+      const message = keepMessage(run, data);
+      expect(message.waits).toHaveLength(0);
+      expect(message.postMessage).not.toHaveBeenCalled();
+    }
+    expect(run).not.toHaveBeenCalled();
   });
 });
