@@ -18,7 +18,8 @@ starts an Agent in a new tab of that computer's home space (made if missing).
 Its tabs are renamed and closed as the node menu asks (POST /api/v1/machines/{mid}/tabs/rename {tab_id, label} and
 tabs/close {tab_id}, #24422), the listing following, and both are recorded with the hub's own (GET /mock/node_actions). A
 rename to one of the words mock_hub.py refuses is refused the same way ("offline": 503 node_unreachable; "unsupported",
-"closed": 502 with the node's words); an empty name or one over 80 characters: 400. A tab of another space is the hub's
+"closed": 502 with the node's words); a name is kept as one line, its runs of whitespace one space, and an empty one or
+one over 80 characters is refused (400), as the node does. A tab of another space is the hub's
 own. A seeded "build" tab runs `npm` in front (its `foreground`), the others a zsh at its prompt.
 
 MOCK_HOME_TERMINAL=1 (with MOCK_TERMINAL_PANES=1, MOCK_TERMINAL_STREAM=1, MOCK_TERMINAL_CONTROL=1): no home space until
@@ -172,7 +173,7 @@ def post_panes(d, h, req):
     return h.send_json({"pane": tab["pane"], "terminal": "pane:" + tab["pane"], "tab_id": tab["id"]})
 
 
-TAB_NAME_MAX = 80  # the hub's limit for a tab's name (server/internal/hub/panes.go)
+TAB_NAME_MAX = 80  # the node's limit for a tab's name (server/internal/node/panes_actions.go maxLabel)
 
 
 def tab_action(d, h, req, verb):
@@ -197,7 +198,8 @@ def tab_action(d, h, req, verb):
         return h.send_json({"error": "machine %s is offline" % mid, "code": "node_unreachable", "retryable": True, "delivered": "none"}, 503)
     if verb == "rename":
         label = body.get("label")
-        if not isinstance(label, str) or not label.strip() or len(label) > TAB_NAME_MAX:
+        label = " ".join(label.split()) if isinstance(label, str) else None  # one line, as the node keeps it
+        if not label or len(label) > TAB_NAME_MAX:
             return h.send_json({"error": "label must be 1-%d characters" % TAB_NAME_MAX, "code": "bad_request"}, 400)
         # the words mock_hub.py's node_action refuses, refused the same way (#6996)
         if label == "offline":

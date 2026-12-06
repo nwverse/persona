@@ -231,11 +231,16 @@ class HomeTerminalMockTests(unittest.TestCase):
         self.assertEqual([t["label"] for t in host["tabs"] if t["workspace_id"] == "w9"], ["logs", "build", "claude"])
         self.assertEqual(namespace["NODE_ACTIONS"][-1], {"machine": "server", "route": "tabs/rename", "tab_id": "w9:t1", "label": "logs"})
         # refused as the hub relays a refusal, and the name stays
-        for label, code in (("offline", 503), ("unsupported", 502), ("closed", 502), ("", 400), ("x" * 81, 400)):
+        for label, code in (("offline", 503), ("unsupported", 502), ("closed", 502), ("", 400), (" \t ", 400), ("x" * 81, 400)):
             self.assertEqual(call("POST", "/api/v1/machines/server/tabs/rename", {"tab_id": "w9:t1", "label": label})[0], code, label)
         _, listing = call("GET", "/api/v1/machines/server/panes")
         host, _ = home_of(listing)
         self.assertEqual(next(t["label"] for t in host["tabs"] if t["id"] == "w9:t1"), "logs")
+        # kept as one line, as the node keeps it
+        self.assertEqual(call("POST", "/api/v1/machines/server/tabs/rename", {"tab_id": "w9:t2", "label": "  my \t logs\n"})[0], 200)
+        _, listing = call("GET", "/api/v1/machines/server/panes")
+        host, _ = home_of(listing)
+        self.assertEqual(next(t["label"] for t in host["tabs"] if t["id"] == "w9:t2"), "my logs")
         # an offline computer's home tab: refused; another space's tab: the hub's own
         self.assertEqual(call("POST", "/api/v1/machines/macbook/tabs/rename", {"tab_id": "w9:t1", "label": "x"})[0], 503)
         self.assertIsNone(call("POST", "/api/v1/machines/server/tabs/rename", {"tab_id": "w1:t1", "label": "x"}))
