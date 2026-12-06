@@ -1168,12 +1168,14 @@ extension ChatLines {
         }
     }
 
-    /// When a line the user sent was sent; nil for every other line.
+    /// When a line the user sent was sent, or when a folded round began (its input: a folded round has no top-level
+    /// input, and without its time the older feed cards around it went below it, #24154); nil for every other line.
     private static func inputTime(_ line: ChatLine) -> Date? {
         switch line.content {
         case .row(.user(let i)): i.ts
         case .row(.image(let i)) where i.role == "user": i.ts
         case .userImages(_, let items): items.first?.ts
+        case .supervision(_, let trace, _, _): trace.flatMap(Self.lineItems).compactMap(\.ts).min()
         default: nil
         }
     }

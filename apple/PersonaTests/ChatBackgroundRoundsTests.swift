@@ -299,6 +299,30 @@ import PersonaWire
         #expect(folded(build([relayed(1), item(2)])) == nil)
     }
 
+    /// A folded round sits at its own time among the hub's cards: a card from before the round above it, one from after
+    /// it below. Without the round's time the older cards went below the folded line, and the newest round showed above
+    /// the cards before it (#24154).
+    @Test func aFoldedRoundSitsAtItsTimeAmongFeedCards() throws {
+        let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+        var first = item(1, role: "user", text: "Synthetic user message")
+        first.ts = t0
+        var answer = item(2)
+        answer.ts = t0.addingTimeInterval(10)
+        var digest = supervisionDigest(3)
+        digest.ts = t0.addingTimeInterval(600)
+        var reply = item(4)
+        reply.ts = t0.addingTimeInterval(610)
+        let earlier = FeedItem(id: "earlier-task", conversation: "c1", at: t0.addingTimeInterval(300), kind: .task, ref: "t1", body: nil)
+        let later = FeedItem(id: "later-task", conversation: "c1", at: t0.addingTimeInterval(900), kind: .task, ref: "t2", body: nil)
+        let merged = ChatLines.mergeFeed(build([first, answer, digest, reply]), [earlier, later])
+        let ids = merged.map(\.id)
+        let fold = try #require(folded(merged)).line.id
+        let card = try #require(ids.firstIndex(of: "feed-earlier-task"))
+        let round = try #require(ids.firstIndex(of: fold))
+        let next = try #require(ids.firstIndex(of: "feed-later-task"))
+        #expect(card < round && round < next, "\(ids)")
+    }
+
     // MARK: Needs You
 
     private func task(_ id: String) -> ActionTrayContent.Row { .entry(.task(id: id, status: .needsYou, agents: 1)) }
