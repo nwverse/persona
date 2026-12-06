@@ -78,11 +78,18 @@ export function listsTerminal(resp: PanesResponse | undefined, id: string): bool
   return Boolean(resp?.hosts.some((h) => h.panes?.some((p) => p.terminal === id || p.session_id === id)));
 }
 
-/** Why a computer cannot keep My terminals, as its listing says: nothing there opens a terminal, or one does but no host
- *  keeps a home space (an older Persona on it, or no engine that can). null: it can. */
-export function homeUnavailable(resp: PanesResponse | undefined): "no_engine" | "outdated" | null {
+/** Why a computer cannot keep My terminals (homeUnavailable). */
+export type HomeUnavailable = "no_engine" | "other_engine" | "outdated";
+
+/** Why a computer cannot keep My terminals, as its listing says; null: it can. Only the node's own classic herdr keeps a
+ *  home space, so with no host saying `home_space`: "outdated" when such a herdr opens tabs there (an older Persona, which
+ *  an update makes able; read by the host's kind as lib/host-abilities.ts reads an older node), "other_engine" when only
+ *  other terminal apps open tabs (an update does not help), "no_engine" when nothing there opens one. */
+export function homeUnavailable(resp: PanesResponse | undefined): HomeUnavailable | null {
   if (homeHost(resp)) return null;
-  return resp?.hosts.some((h) => h.new_tab) ? "outdated" : "no_engine";
+  const opens = resp?.hosts.filter((h) => h.new_tab) ?? [];
+  if (opens.some((h) => (h.kind || "herdr") === "herdr")) return "outdated";
+  return opens.length ? "other_engine" : "no_engine";
 }
 
 // ── what this browser used last ──────────────────────────
@@ -193,7 +200,7 @@ export type Resolution =
   | { kind: "offline"; mid: string }
   | { kind: "loading"; mid: string }
   | { kind: "error"; mid: string; error: string }
-  | { kind: "unsupported"; mid: string; why: "no_engine" | "outdated" }
+  | { kind: "unsupported"; mid: string; why: HomeUnavailable }
   /** Show this shell; `replace`: the address becomes /shell/<mid>/<id> (in place). */
   | { kind: "show"; mid: string; id: string; replace: boolean }
   /** Ask the hub for the last shell, or a new one (`POST {home: true, reuse: true}`). */

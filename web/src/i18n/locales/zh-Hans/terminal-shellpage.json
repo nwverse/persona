@@ -17,6 +17,8 @@
   "open_computer": "打开 {computer}",
   "no_engine_title": "{computer} 无法打开终端",
   "no_engine_detail": "这台电脑上没有 Persona 可用的终端程序。它的页面会说明需要设置什么。",
+  "other_engine_title": "{computer} 无法保留你的终端",
+  "other_engine_detail": "这台电脑上的终端程序不能保留你的终端。它的页面会说明需要设置什么。",
   "forbidden": "终端只能在拥有完全访问权限的设备上打开",
   "hub_outdated_title": "更新 hub 后即可使用终端",
   "hub_outdated_detail": "当前连接的 hub 还不能打开你的终端。",
@@ -32,6 +34,7 @@
   "reason_offline": "离线",
   "reason_outdated": "需要更新 Persona",
   "reason_no_engine": "无法打开终端",
+  "reason_other_engine": "无法保留终端",
   "reason_reading": "正在检查…",
   "reason_read_failed": "无法检查"
 }

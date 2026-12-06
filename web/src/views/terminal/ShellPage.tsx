@@ -78,6 +78,7 @@ function whyNot(m: Machine, l: Listing | undefined): string | undefined {
   if (!l?.data) return l?.error ? t("terminal-shellpage.reason_read_failed") : t("terminal-shellpage.reason_reading");
   const why = homeUnavailable(l.data);
   if (why === "outdated") return t("terminal-shellpage.reason_outdated");
+  if (why === "other_engine") return t("terminal-shellpage.reason_other_engine");
   if (why === "no_engine") return t("terminal-shellpage.reason_no_engine");
   return undefined;
 }
@@ -402,6 +403,8 @@ function State({ r, waited, out, computer, name, machines, listing, onRetryOpen,
     case "unsupported":
       return r.why === "outdated" ? (
         <Empty icon="machine" title={t("terminal-shellpage.outdated_title", { computer })} detail={t("terminal-shellpage.outdated_detail")} action={toComputer(r.mid)} />
+      ) : r.why === "other_engine" ? (
+        <Empty icon="machine" title={t("terminal-shellpage.other_engine_title", { computer })} detail={t("terminal-shellpage.other_engine_detail")} action={toComputer(r.mid)} />
       ) : (
         <Empty icon="machine" title={t("terminal-shellpage.no_engine_title", { computer })} detail={t("terminal-shellpage.no_engine_detail")} action={toComputer(r.mid)} />
       );

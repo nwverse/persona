@@ -17,6 +17,8 @@
   "open_computer": "{computer} を開く",
   "no_engine_title": "{computer} ではターミナルを開けません",
   "no_engine_detail": "Persona が使えるターミナルアプリがありません。コンピューターのページで設定内容を確認できます。",
+  "other_engine_title": "{computer} ではターミナルを保持できません",
+  "other_engine_detail": "このコンピューターのターミナルアプリではターミナルを保持できません。コンピューターのページで設定内容を確認できます。",
   "forbidden": "ターミナルはフルアクセスのデバイスでのみ開けます",
   "hub_outdated_title": "ターミナルを使うには hub を更新してください",
   "hub_outdated_detail": "接続中の hub はまだターミナルを開けません。",
@@ -32,6 +34,7 @@
   "reason_offline": "オフライン",
   "reason_outdated": "Persona の更新が必要です",
   "reason_no_engine": "ターミナルを開けません",
+  "reason_other_engine": "ターミナルを保持できません",
   "reason_reading": "確認中…",
   "reason_read_failed": "確認できませんでした"
 }

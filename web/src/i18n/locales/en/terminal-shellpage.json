@@ -17,6 +17,8 @@
   "open_computer": "Open {computer}",
   "no_engine_title": "{computer} can't open terminals",
   "no_engine_detail": "It has no terminal app Persona can use. Its page shows what to set up.",
+  "other_engine_title": "{computer} can't keep your terminals",
+  "other_engine_detail": "The terminal apps on it can't keep your terminals. Its page shows what to set up.",
   "forbidden": "Terminals open only on a device with full access",
   "hub_outdated_title": "Update the hub to use Terminal",
   "hub_outdated_detail": "The hub this page is connected to can't open your terminals yet.",
@@ -32,6 +34,7 @@
   "reason_offline": "Offline",
   "reason_outdated": "Needs a Persona update",
   "reason_no_engine": "Can't open terminals",
+  "reason_other_engine": "Can't keep terminals",
   "reason_reading": "Checking…",
   "reason_read_failed": "Couldn't check"
 }

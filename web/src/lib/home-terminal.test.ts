@@ -60,6 +60,11 @@ function listing(o: { home?: boolean; ability?: boolean; shells?: boolean } = {}
   return { hosts: [host] };
 }
 
+/** A computer whose only terminal app opening tabs is `kind` (Orca, herdr-core, tmux…): no home space there, ever. */
+function otherEngine(kind: string): PanesResponse {
+  return { hosts: [{ kind, stream: true, control: true, new_tab: true, abilities: { rename: true }, workspaces: [], tabs: [], panes: [] }] };
+}
+
 const empty: HomeRecency = { order: [], pane: {} };
 const on = (id: string) => ({ id, online: true });
 const off = (id: string) => ({ id, online: false });
@@ -101,6 +106,16 @@ describe("the home space in a listing", () => {
     expect(homeUnavailable(listing({ ability: false }))).toBe("outdated");
     expect(homeUnavailable({ hosts: [] })).toBe("no_engine");
     expect(homeUnavailable(undefined)).toBe("no_engine");
+  });
+
+  it("asks for a Persona update only where one helps: the node's classic herdr keeps the home space, no other app", () => {
+    for (const kind of ["orca", "herdr-core", "tmux", "tern"]) expect(homeUnavailable(otherEngine(kind))).toBe("other_engine");
+    // an older node's herdr beside another app: the update helps; an older node that leaves out the kind means herdr
+    const old = listing({ home: false, ability: false });
+    expect(homeUnavailable({ hosts: [...otherEngine("orca").hosts, ...old.hosts] })).toBe("outdated");
+    expect(homeUnavailable({ hosts: old.hosts.map((h) => ({ ...h, kind: "" })) })).toBe("outdated");
+    // a herdr that opens no tabs is no terminal app for this page
+    expect(homeUnavailable({ hosts: old.hosts.map((h) => ({ ...h, new_tab: false })) })).toBe("no_engine");
   });
 
   it("never names the space by the node's own label, and never renames it (the node knows it by that name)", () => {
@@ -203,6 +218,13 @@ describe("what /shell opens", () => {
       mid: "a",
       why: "outdated",
     });
+    // a computer with Orca alone is not the one an update makes able: none can
+    expect(resolveHome(input({ computers: [on("a"), on("b")], listings: { a: { data: otherEngine("orca") }, b: none } }))).toEqual({ kind: "none_capable" });
+    expect(resolveHome(input({ computers: [on("a"), on("b")], listings: { a: { data: otherEngine("orca") }, b: old } }))).toEqual({
+      kind: "unsupported",
+      mid: "b",
+      why: "outdated",
+    });
   });
 
   it("returns to the computer used last, and says when it is offline instead of moving", () => {
@@ -251,6 +273,7 @@ describe("what /shell opens", () => {
       why: "outdated",
     });
     expect(resolveHome(input({ mid: "a", listings: { a: { data: { hosts: [] } } } }))).toEqual({ kind: "unsupported", mid: "a", why: "no_engine" });
+    expect(resolveHome(input({ mid: "a", listings: { a: { data: otherEngine("orca") } } }))).toEqual({ kind: "unsupported", mid: "a", why: "other_engine" });
   });
 
   it("names the failures of opening a shell", () => {
