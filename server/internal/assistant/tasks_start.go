@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/startfailure"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	kitoutcome "github.com/nwverse/persona/server/internal/domainkit/outcome"
@@ -513,6 +514,7 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 		s.signalPlannedWriteConflicts(ctx, p)
 	}
 	s.broadcastEvent(ctx, assistantwire.TaskPlanEvent[*TaskPlan]{Type: assistantwire.TaskPlanChanged, Plan: s.planWithSpace(ctx, p)})
+	s.issuePlanShareGrants(ctx, p, ownerStarts(ctx) && automatic == nil)
 	// Pre-claim workspaces that have a later queued sibling in this same plan so deterministic FIFO order holds
 	// before goroutines reach admitTaskWorkspace.
 	for i := range p.Tasks {
@@ -562,6 +564,10 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 				s.releaseTakenTodo(held)
 				queuedRecheck = append(queuedRecheck, workspaceTarget{machine: task.Queue.Workspace.Machine, path: task.Queue.Workspace.Path})
 				continue
+			}
+			if opts.shareDelegation != nil && task.Queue == nil && task.Continues == "" && task.ReuseTodo == "" {
+				req := *opts.shareDelegation
+				task.shareDelegation = &req
 			}
 			s.startPlanTaskAsync(p.ID, p.Conversation, i, task, false, func() {
 				held := task.ReuseTodo
@@ -1556,6 +1562,9 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 	var lost startLinkLost
 	var quota *gatewayQuotaWaitError
 	var wsWait *workspaceBusyQueueError
+	if err != nil && !errors.As(err, &quota) && !errors.As(err, &wsWait) && !errors.As(err, &blocked) {
+		s.humanSent.planGrants.Drop(t.planID, t.planIndex, t.TodoID)
+	}
 	if !t.reconnectReplay && !t.startWithoutReplay() && errors.As(err, &lost) && lost.back {
 		// The link took the start's answer and the machine, back, does not show the agent: start it once more, with
 		// a whole start's time of its own (the first may have spent its own on the dead link). Not counted against
@@ -1798,11 +1807,15 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 	// on it failed too, and the task stayed "starting" with no agent for ever (#4510). The bookkeeping gets its own time.
 	ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), taskFailTimeout)
 	defer cancel()
+	code, args := models.CodedStartRefusal(err)
+	if code == "" {
+		code, args = startfailure.FromWords(err.Error()) // a missing directory, Claude Code's sign-in screen (#24265)
+	}
 	limit := 200
-	if code, _ := models.CodedStartRefusal(err); code != "" {
+	if code != "" {
 		limit = proto.CodedStartErrorMax // the hub's sentence, whose remedy comes last (#1642): kept whole
 	}
-	reason := clip(oneLine(s.startFailureText(ctx, t.Machine, err)), limit)
+	reason := clip(oneLine(s.startFailureText(ctx, t.Machine, s.models().StartLauncher(ctx, t.Launcher), err)), limit)
 	if t.Queue != nil && !t.reconnectReplay {
 		// A queued start got past the gate and failed otherwise: its wait is over, and its card reads what happened
 		// next rather than "waiting" until the queue's bounds run out (#8092).
@@ -1810,7 +1823,6 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 	}
 	// The new tab's shell waits on a question, or the agent's screen stopped, and the computer keeps the tab: a
 	// supervised task's start is remedied first, not failed yet (start_remedy.go, #2570).
-	code, args := models.CodedStartRefusal(err)
 	// The launcher this start ran, when the refusal does not name it: a tier, a start-defaults policy or the agent.new
 	// binding may have chosen it, which the plan does not keep, and a retry on another launcher starts from it
 	// (ranLauncher, #10365).
