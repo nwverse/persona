@@ -70,15 +70,16 @@
 # Replaying on a newer main: redo the preparation commits there and run this map (do not rebase the move commit), then
 # check that `git diff -M --name-status <merge base>..HEAD` still shows every moved file as a rename (R), moving fewer
 # lines in a preparation commit where one falls under 50%, and run `python3 scripts/test/name_freezes.py moves` for the
-# domain baseline, as the models move did. Check the three thinnest renames first; each holds records that count as
-# new once git no longer sees the file moved. schedule_dispatch.go has the least margin: R052, a rename up to -M52.4%
-# (ScheduledRunDispatch, ScheduledRunWatch). schedule_todo.go and delayed_waits.go come next: R052, renames up to
-# -M52.8% (ScheduleTodoAssessment, ScheduleTodoSnapshot, ScheduleTodoProgress; DelayedWait, DelayedWaitDoc).
-# schedule_dispatch.go and delayed_waits.go were R054 in the first round, before #23950 rewrote both on main.
-# schedule_todo.go was R050 (50.1%) before its eleven calls of the Host's log, language, zone and store read by the
-# Service's names again through the component's logf, lang, location and store (host.go). Its similarity falls with
-# every base line it loses, and the helpers the preparation moved into it from schedule_todo_evidence.go hold it up
-# (without them it is D and A even at 50%), so leave them there and edit nothing else in it.
+# domain baseline, as the models move did. Check the thinnest renames first; each holds records that count as new
+# once git no longer sees the file moved. schedule_todo.go has the least margin: R052, a rename up to -M52.8%
+# (ScheduleTodoAssessment, ScheduleTodoSnapshot, ScheduleTodoProgress). It was R050 (50.1%) before its eleven calls of
+# the Host's log, language, zone and store read by the Service's names again through the component's logf, lang,
+# location and store (host.go). Its similarity falls with every base line it loses, and the helpers the preparation
+# moved into it from schedule_todo_evidence.go hold it up (without them it is D and A even at 50%), so leave them
+# there and edit nothing else in it. #23950 rewrote schedule_dispatch.go and delayed_waits.go on main, which took them
+# from R054 in the first round to R052 (renames up to -M52.4% and -M52.8%; ScheduledRunDispatch, ScheduledRunWatch,
+# DelayedWait, DelayedWaitDoc). They keep their receiver's name s, as schedule_limit_retry.go and schedule_todo.go do,
+# and call the same four forwarders, which makes them R073 (up to -M73.3%) and R057 (up to -M57.7%).
 
 # The root's small helpers the schedule uses, copied into schedule/shared.go (each names the root file it copies).
 ident randomHex randomHex

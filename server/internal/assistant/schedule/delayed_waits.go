@@ -76,14 +76,14 @@ type DelayedWaitCAS = scheduledrun.CASStore
 
 // UpdateDelayedWaits serializes local writers and uses the setting revision to fence other managers. repositorystore
 // exposes the database's CompareSetting; the PutSetting fallback keeps small test stores compatible.
-func (c *Component) UpdateDelayedWaits(ctx context.Context, change func(*DelayedWaitDoc) (bool, error)) error {
-	return scheduledrun.UpdateCAS(ctx, c.host.Store(), &c.delayedMu, DelayedWaitsKey,
+func (s *Component) UpdateDelayedWaits(ctx context.Context, change func(*DelayedWaitDoc) (bool, error)) error {
+	return scheduledrun.UpdateCAS(ctx, s.store(), &s.delayedMu, DelayedWaitsKey,
 		func() *DelayedWaitDoc { return &DelayedWaitDoc{} }, change)
 }
 
-func (c *Component) ReadDelayedWaits(ctx context.Context) (DelayedWaitDoc, error) {
+func (s *Component) ReadDelayedWaits(ctx context.Context) (DelayedWaitDoc, error) {
 	var doc DelayedWaitDoc
-	st := c.host.Store()
+	st := s.store()
 	if st == nil {
 		return doc, errDelayedWaitStore
 	}
@@ -91,8 +91,8 @@ func (c *Component) ReadDelayedWaits(ctx context.Context) (DelayedWaitDoc, error
 	return doc, err
 }
 
-func (c *Component) PersistScheduledRetry(ctx context.Context, w DelayedWait) error {
-	return c.UpdateDelayedWaits(ctx, func(doc *DelayedWaitDoc) (bool, error) {
+func (s *Component) PersistScheduledRetry(ctx context.Context, w DelayedWait) error {
+	return s.UpdateDelayedWaits(ctx, func(doc *DelayedWaitDoc) (bool, error) {
 		for _, existing := range doc.Waits {
 			if existing.ID == w.ID {
 				return false, nil
@@ -105,8 +105,8 @@ func (c *Component) PersistScheduledRetry(ctx context.Context, w DelayedWait) er
 
 // RescheduleDelayedWait persists a backoff before its local timer is armed. The expected deadline and pending state
 // fence newer claims; a missing row is recreated only while the initial persist is still unacknowledged.
-func (c *Component) RescheduleDelayedWait(ctx context.Context, w DelayedWait, nextAt time.Time, allowInsert bool) (rescheduled bool, err error) {
-	err = c.UpdateDelayedWaits(ctx, func(doc *DelayedWaitDoc) (bool, error) {
+func (s *Component) RescheduleDelayedWait(ctx context.Context, w DelayedWait, nextAt time.Time, allowInsert bool) (rescheduled bool, err error) {
+	err = s.UpdateDelayedWaits(ctx, func(doc *DelayedWaitDoc) (bool, error) {
 		rescheduled = false
 		for i := range doc.Waits {
 			existing := &doc.Waits[i]
@@ -134,8 +134,8 @@ func (c *Component) RescheduleDelayedWait(ctx context.Context, w DelayedWait, ne
 // PersistReceiptRecheck keeps one earliest pending look per agent and binding. A new task/reopen generation replaces
 // its older pending look and marks the local timer to replace its map entry too. A claimed look is separate: its handler
 // may schedule the next look without the old completion deleting it. arm is false only for a duplicate of a running look.
-func (c *Component) PersistReceiptRecheck(ctx context.Context, w DelayedWait) (selected DelayedWait, arm bool, err error) {
-	err = c.UpdateDelayedWaits(ctx, func(doc *DelayedWaitDoc) (bool, error) {
+func (s *Component) PersistReceiptRecheck(ctx context.Context, w DelayedWait) (selected DelayedWait, arm bool, err error) {
+	err = s.UpdateDelayedWaits(ctx, func(doc *DelayedWaitDoc) (bool, error) {
 		selected, arm = DelayedWait{}, false
 		earliest := -1
 		for i, existing := range doc.Waits {
@@ -180,8 +180,8 @@ func sameReceiptBinding(a, b DelayedWait) bool {
 		a.Receipt.LinkedAt.Equal(b.Receipt.LinkedAt) && sameOptionalTime(a.Receipt.ReopenedAt, b.Receipt.ReopenedAt)
 }
 
-func (c *Component) ClaimDelayedWait(ctx context.Context, id, token string, now time.Time) (claimed DelayedWait, ok bool, err error) {
-	err = c.UpdateDelayedWaits(ctx, func(doc *DelayedWaitDoc) (bool, error) {
+func (s *Component) ClaimDelayedWait(ctx context.Context, id, token string, now time.Time) (claimed DelayedWait, ok bool, err error) {
+	err = s.UpdateDelayedWaits(ctx, func(doc *DelayedWaitDoc) (bool, error) {
 		claimed, ok = DelayedWait{}, false
 		for i := range doc.Waits {
 			w := &doc.Waits[i]
@@ -202,8 +202,8 @@ func (c *Component) ClaimDelayedWait(ctx context.Context, id, token string, now 
 }
 
 // CompleteDelayedWait cannot remove a newer claim or a claim recovery has marked unknown.
-func (c *Component) CompleteDelayedWait(ctx context.Context, id, token string) error {
-	return c.UpdateDelayedWaits(ctx, func(doc *DelayedWaitDoc) (bool, error) {
+func (s *Component) CompleteDelayedWait(ctx context.Context, id, token string) error {
+	return s.UpdateDelayedWaits(ctx, func(doc *DelayedWaitDoc) (bool, error) {
 		for i, w := range doc.Waits {
 			if w.ID == id && w.Claim == token && !w.Unknown {
 				doc.Waits = append(doc.Waits[:i], doc.Waits[i+1:]...)
@@ -216,8 +216,8 @@ func (c *Component) CompleteDelayedWait(ctx context.Context, id, token string) e
 
 // releaseDelayedWait returns a pre-dispatch claim to pending. It is never used after dispatch starts: an ambiguous
 // send outcome stays claimed for conservative recovery.
-func (c *Component) releaseDelayedWait(ctx context.Context, id, token string, nextAt time.Time) (released bool, err error) {
-	err = c.UpdateDelayedWaits(ctx, func(doc *DelayedWaitDoc) (bool, error) {
+func (s *Component) releaseDelayedWait(ctx context.Context, id, token string, nextAt time.Time) (released bool, err error) {
+	err = s.UpdateDelayedWaits(ctx, func(doc *DelayedWaitDoc) (bool, error) {
 		released = false
 		for i := range doc.Waits {
 			w := &doc.Waits[i]
@@ -233,8 +233,8 @@ func (c *Component) releaseDelayedWait(ctx context.Context, id, token string, ne
 }
 
 // markScheduledRetryUnknown fences an old worker before recovery records and reports its uncertain outcome.
-func (c *Component) markScheduledRetryUnknown(ctx context.Context, id, token string) (found bool, err error) {
-	err = c.UpdateDelayedWaits(ctx, func(doc *DelayedWaitDoc) (bool, error) {
+func (s *Component) markScheduledRetryUnknown(ctx context.Context, id, token string) (found bool, err error) {
+	err = s.UpdateDelayedWaits(ctx, func(doc *DelayedWaitDoc) (bool, error) {
 		found = false
 		for i := range doc.Waits {
 			w := &doc.Waits[i]
@@ -252,8 +252,8 @@ func (c *Component) markScheduledRetryUnknown(ctx context.Context, id, token str
 	return found, err
 }
 
-func (c *Component) finishUnknownScheduledRetry(ctx context.Context, id, token string) error {
-	return c.UpdateDelayedWaits(ctx, func(doc *DelayedWaitDoc) (bool, error) {
+func (s *Component) finishUnknownScheduledRetry(ctx context.Context, id, token string) error {
+	return s.UpdateDelayedWaits(ctx, func(doc *DelayedWaitDoc) (bool, error) {
 		for i, w := range doc.Waits {
 			if w.Kind == DelayedScheduledRetry && w.ID == id && w.Claim == token && w.Unknown {
 				doc.Waits = append(doc.Waits[:i], doc.Waits[i+1:]...)
@@ -264,11 +264,11 @@ func (c *Component) finishUnknownScheduledRetry(ctx context.Context, id, token s
 	})
 }
 
-func (c *Component) PersistScheduledDispatches(ctx context.Context, waits []DelayedWait) error {
+func (s *Component) PersistScheduledDispatches(ctx context.Context, waits []DelayedWait) error {
 	if len(waits) == 0 {
 		return nil
 	}
-	return c.UpdateDelayedWaits(ctx, func(doc *DelayedWaitDoc) (bool, error) {
+	return s.UpdateDelayedWaits(ctx, func(doc *DelayedWaitDoc) (bool, error) {
 		changed := false
 		for _, w := range waits {
 			exists := false
@@ -289,7 +289,7 @@ func (c *Component) PersistScheduledDispatches(ctx context.Context, waits []Dela
 
 // cancelUnclaimedScheduledDispatches removes only freshly inserted, unclaimed pending dispatches when saving
 // assistant.tasks fails before the runDue admission commits.
-func (c *Component) cancelUnclaimedScheduledDispatches(ctx context.Context, waits []DelayedWait) error {
+func (s *Component) cancelUnclaimedScheduledDispatches(ctx context.Context, waits []DelayedWait) error {
 	if len(waits) == 0 {
 		return nil
 	}
@@ -297,7 +297,7 @@ func (c *Component) cancelUnclaimedScheduledDispatches(ctx context.Context, wait
 	for _, w := range waits {
 		ids[w.ID] = true
 	}
-	return c.UpdateDelayedWaits(ctx, func(doc *DelayedWaitDoc) (bool, error) {
+	return s.UpdateDelayedWaits(ctx, func(doc *DelayedWaitDoc) (bool, error) {
 		kept := doc.Waits[:0]
 		changed := false
 		for _, w := range doc.Waits {
@@ -316,8 +316,8 @@ func (c *Component) cancelUnclaimedScheduledDispatches(ctx context.Context, wait
 }
 
 // markScheduledDispatchUnknown fences an old worker before recovery records and reports an uncertain dispatch.
-func (c *Component) markScheduledDispatchUnknown(ctx context.Context, id, token string) (found bool, err error) {
-	err = c.UpdateDelayedWaits(ctx, func(doc *DelayedWaitDoc) (bool, error) {
+func (s *Component) markScheduledDispatchUnknown(ctx context.Context, id, token string) (found bool, err error) {
+	err = s.UpdateDelayedWaits(ctx, func(doc *DelayedWaitDoc) (bool, error) {
 		found = false
 		for i := range doc.Waits {
 			w := &doc.Waits[i]
@@ -335,8 +335,8 @@ func (c *Component) markScheduledDispatchUnknown(ctx context.Context, id, token 
 	return found, err
 }
 
-func (c *Component) finishUnknownScheduledDispatch(ctx context.Context, id, token string) error {
-	return c.UpdateDelayedWaits(ctx, func(doc *DelayedWaitDoc) (bool, error) {
+func (s *Component) finishUnknownScheduledDispatch(ctx context.Context, id, token string) error {
+	return s.UpdateDelayedWaits(ctx, func(doc *DelayedWaitDoc) (bool, error) {
 		for i, w := range doc.Waits {
 			if w.Kind == DelayedScheduledDispatch && w.ID == id && w.Claim == token && w.Unknown {
 				doc.Waits = append(doc.Waits[:i], doc.Waits[i+1:]...)
@@ -349,8 +349,8 @@ func (c *Component) finishUnknownScheduledDispatch(ctx context.Context, id, toke
 
 // MarkScheduledRetryDispatching persists the retry occurrence before runTask can send it. If the process stops after
 // recordRun but before the watching transition, recovery can find this exact retry in assistant.runs without resending.
-func (c *Component) MarkScheduledRetryDispatching(ctx context.Context, id, token string, d *ScheduledRunDispatch) (marked bool, err error) {
-	err = c.UpdateDelayedWaits(ctx, func(doc *DelayedWaitDoc) (bool, error) {
+func (s *Component) MarkScheduledRetryDispatching(ctx context.Context, id, token string, d *ScheduledRunDispatch) (marked bool, err error) {
+	err = s.UpdateDelayedWaits(ctx, func(doc *DelayedWaitDoc) (bool, error) {
 		marked = false
 		for i := range doc.Waits {
 			w := &doc.Waits[i]
@@ -368,8 +368,8 @@ func (c *Component) MarkScheduledRetryDispatching(ctx context.Context, id, token
 
 // markScheduledDispatchWatching records the delivered run identity on a claimed dispatch or retry wait so a restart
 // rebuilds its watcher instead of treating the claim as delivery_unknown or sending again.
-func (c *Component) markScheduledDispatchWatching(ctx context.Context, id, token string, run ScheduleRun, machineName, promptRunID string, quietOK bool, stateRunKey string, stateRevision uint64) error {
-	return c.UpdateDelayedWaits(ctx, func(doc *DelayedWaitDoc) (bool, error) {
+func (s *Component) markScheduledDispatchWatching(ctx context.Context, id, token string, run ScheduleRun, machineName, promptRunID string, quietOK bool, stateRunKey string, stateRevision uint64) error {
+	return s.UpdateDelayedWaits(ctx, func(doc *DelayedWaitDoc) (bool, error) {
 		for i := range doc.Waits {
 			w := &doc.Waits[i]
 			if (w.Kind == DelayedScheduledDispatch || w.Kind == DelayedScheduledRetry) && w.ID == id && w.Claim == token && !w.Unknown && w.Dispatch != nil {
@@ -383,8 +383,8 @@ func (c *Component) markScheduledDispatchWatching(ctx context.Context, id, token
 
 // upgradeClaimedScheduledDispatchToWatching transitions a claimed dispatch whose run was already recorded as active
 // before a crash into watching state so recovery rebuilds its watcher.
-func (c *Component) upgradeClaimedScheduledDispatchToWatching(ctx context.Context, id, token string, run ScheduleRun, machineName string) (updated DelayedWait, ok bool, err error) {
-	err = c.UpdateDelayedWaits(ctx, func(doc *DelayedWaitDoc) (bool, error) {
+func (s *Component) upgradeClaimedScheduledDispatchToWatching(ctx context.Context, id, token string, run ScheduleRun, machineName string) (updated DelayedWait, ok bool, err error) {
+	err = s.UpdateDelayedWaits(ctx, func(doc *DelayedWaitDoc) (bool, error) {
 		updated, ok = DelayedWait{}, false
 		for i := range doc.Waits {
 			w := &doc.Waits[i]
@@ -399,8 +399,8 @@ func (c *Component) upgradeClaimedScheduledDispatchToWatching(ctx context.Contex
 	return updated, ok, err
 }
 
-func (c *Component) completeScheduledDispatchWatch(ctx context.Context, id, token, runID string) error {
-	return c.UpdateDelayedWaits(ctx, func(doc *DelayedWaitDoc) (bool, error) {
+func (s *Component) completeScheduledDispatchWatch(ctx context.Context, id, token, runID string) error {
+	return s.UpdateDelayedWaits(ctx, func(doc *DelayedWaitDoc) (bool, error) {
 		for i, w := range doc.Waits {
 			if (w.Kind != DelayedScheduledDispatch && w.Kind != DelayedScheduledRetry) || w.ID != id || w.Unknown {
 				continue
@@ -415,8 +415,8 @@ func (c *Component) completeScheduledDispatchWatch(ctx context.Context, id, toke
 	})
 }
 
-func (c *Component) requeueClaimedReceiptRechecks(ctx context.Context) error {
-	return c.UpdateDelayedWaits(ctx, func(doc *DelayedWaitDoc) (bool, error) {
+func (s *Component) requeueClaimedReceiptRechecks(ctx context.Context) error {
+	return s.UpdateDelayedWaits(ctx, func(doc *DelayedWaitDoc) (bool, error) {
 		changed := false
 		for i := range doc.Waits {
 			if (doc.Waits[i].Kind == DelayedReceiptRecheck || doc.Waits[i].Kind == DelayedFanoutWake) && doc.Waits[i].Claim != "" {
@@ -430,8 +430,8 @@ func (c *Component) requeueClaimedReceiptRechecks(ctx context.Context) error {
 
 // PersistFanoutWake keeps one unclaimed deferred wake per (sender, target), scheduling a new one at the back of
 // sender's wake queue so broadcasts stay spread out over time (#14352).
-func (c *Component) PersistFanoutWake(ctx context.Context, sender, target, machine string, now time.Time) (selected DelayedWait, err error) {
-	err = c.UpdateDelayedWaits(ctx, func(doc *DelayedWaitDoc) (bool, error) {
+func (s *Component) PersistFanoutWake(ctx context.Context, sender, target, machine string, now time.Time) (selected DelayedWait, err error) {
+	err = s.UpdateDelayedWaits(ctx, func(doc *DelayedWaitDoc) (bool, error) {
 		selected = DelayedWait{}
 		for _, existing := range doc.Waits {
 			if existing.Kind == DelayedFanoutWake && existing.Claim == "" && !existing.Unknown &&
@@ -440,7 +440,7 @@ func (c *Component) PersistFanoutWake(ctx context.Context, sender, target, machi
 				return false, nil
 			}
 		}
-		at := c.host.NextFanoutSlot(c.host.FanoutSenderWindow(sender, now), doc.Waits, sender, "", time.Time{}, now)
+		at := s.host.NextFanoutSlot(s.host.FanoutSenderWindow(sender, now), doc.Waits, sender, "", time.Time{}, now)
 		selected = DelayedWait{
 			ID:     "fanout_" + randomHex(12),
 			Kind:   DelayedFanoutWake,
@@ -455,11 +455,11 @@ func (c *Component) PersistFanoutWake(ctx context.Context, sender, target, machi
 
 // PersistFanoutWakeExisting persists a fallback deferred wake whose initial save failed transiently, deduplicating
 // against any unclaimed wait already persisted for the same (sender, target).
-func (c *Component) PersistFanoutWakeExisting(ctx context.Context, w DelayedWait) (selected DelayedWait, err error) {
+func (s *Component) PersistFanoutWakeExisting(ctx context.Context, w DelayedWait) (selected DelayedWait, err error) {
 	if w.Fanout == nil {
 		return w, nil
 	}
-	err = c.UpdateDelayedWaits(ctx, func(doc *DelayedWaitDoc) (bool, error) {
+	err = s.UpdateDelayedWaits(ctx, func(doc *DelayedWaitDoc) (bool, error) {
 		selected = DelayedWait{}
 		for _, existing := range doc.Waits {
 			if existing.ID == w.ID || (existing.Kind == DelayedFanoutWake && existing.Claim == "" && !existing.Unknown &&
@@ -476,8 +476,8 @@ func (c *Component) PersistFanoutWakeExisting(ctx context.Context, w DelayedWait
 }
 
 // ReleaseFanoutWakeWait returns a claimed deferred wake to pending at minAt or the next back-of-queue slot for sender.
-func (c *Component) ReleaseFanoutWakeWait(ctx context.Context, w DelayedWait, token string, minAt time.Time, useQueue bool) (nextAt time.Time, released bool, err error) {
-	err = c.UpdateDelayedWaits(ctx, func(doc *DelayedWaitDoc) (bool, error) {
+func (s *Component) ReleaseFanoutWakeWait(ctx context.Context, w DelayedWait, token string, minAt time.Time, useQueue bool) (nextAt time.Time, released bool, err error) {
+	err = s.UpdateDelayedWaits(ctx, func(doc *DelayedWaitDoc) (bool, error) {
 		nextAt, released = time.Time{}, false
 		for i := range doc.Waits {
 			cur := &doc.Waits[i]
@@ -485,7 +485,7 @@ func (c *Component) ReleaseFanoutWakeWait(ctx context.Context, w DelayedWait, to
 				targetAt := minAt.UTC()
 				if useQueue && cur.Fanout != nil {
 					now := time.Now().UTC()
-					slot := c.host.NextFanoutSlot(c.host.FanoutSenderWindow(cur.Fanout.Sender, now), doc.Waits, cur.Fanout.Sender, cur.ID, cur.At, now)
+					slot := s.host.NextFanoutSlot(s.host.FanoutSenderWindow(cur.Fanout.Sender, now), doc.Waits, cur.Fanout.Sender, cur.ID, cur.At, now)
 					if slot.After(targetAt) {
 						targetAt = slot
 					}
@@ -502,8 +502,8 @@ func (c *Component) ReleaseFanoutWakeWait(ctx context.Context, w DelayedWait, to
 
 // CancelFanoutWakeWait removes unclaimed deferred wakes for (sender, target) once stillNeeded reports that no unread
 // DeferredWake message from sender remains for target. Evaluated under delayedMu so a concurrent new send is never lost.
-func (c *Component) CancelFanoutWakeWait(ctx context.Context, sender, target string, stillNeeded func() bool) (removed []string, err error) {
-	err = c.UpdateDelayedWaits(ctx, func(doc *DelayedWaitDoc) (bool, error) {
+func (s *Component) CancelFanoutWakeWait(ctx context.Context, sender, target string, stillNeeded func() bool) (removed []string, err error) {
+	err = s.UpdateDelayedWaits(ctx, func(doc *DelayedWaitDoc) (bool, error) {
 		removed = nil
 		if stillNeeded != nil && stillNeeded() {
 			return false, nil
@@ -527,9 +527,9 @@ func (c *Component) CancelFanoutWakeWait(ctx context.Context, sender, target str
 }
 
 // ReleaseReceiptRecheck retains uncertainty, but drops the old look when its handler already scheduled a successor.
-func (c *Component) ReleaseReceiptRecheck(ctx context.Context, w DelayedWait, token string, nextAt time.Time) (bool, error) {
+func (s *Component) ReleaseReceiptRecheck(ctx context.Context, w DelayedWait, token string, nextAt time.Time) (bool, error) {
 	released := false
-	err := c.UpdateDelayedWaits(ctx, func(doc *DelayedWaitDoc) (bool, error) {
+	err := s.UpdateDelayedWaits(ctx, func(doc *DelayedWaitDoc) (bool, error) {
 		released = false
 		index := -1
 		for i, other := range doc.Waits {
@@ -553,35 +553,35 @@ func (c *Component) ReleaseReceiptRecheck(ctx context.Context, w DelayedWait, to
 
 // RestoreDelayedWaits re-arms exact deadlines. Receipt claims are replayable through the durable turn ledger;
 // scheduled claims are not, so their recovery reports an unknown outcome instead of sending again.
-func (c *Component) RestoreDelayedWaits(ctx context.Context) bool {
-	c.delayedRecoveryMu.Lock()
-	defer c.delayedRecoveryMu.Unlock()
-	if !c.host.StoreInstalled() {
-		c.delayedRestoredDone.Store(true)
+func (s *Component) RestoreDelayedWaits(ctx context.Context) bool {
+	s.delayedRecoveryMu.Lock()
+	defer s.delayedRecoveryMu.Unlock()
+	if !s.host.StoreInstalled() {
+		s.delayedRestoredDone.Store(true)
 		return true
 	}
-	if c.host.Store() == nil {
+	if s.store() == nil {
 		return false
 	}
-	if !c.delayedReceiptsRecovered {
-		if err := c.requeueClaimedReceiptRechecks(ctx); err != nil {
-			c.host.Logf("restore receipt rechecks: %v", err)
+	if !s.delayedReceiptsRecovered {
+		if err := s.requeueClaimedReceiptRechecks(ctx); err != nil {
+			s.logf("restore receipt rechecks: %v", err)
 			return false
 		}
-		c.delayedReceiptsRecovered = true
+		s.delayedReceiptsRecovered = true
 	}
-	doc, err := c.ReadDelayedWaits(ctx)
+	doc, err := s.ReadDelayedWaits(ctx)
 	if err != nil {
-		c.host.Logf("restore delayed waits: %v", err)
+		s.logf("restore delayed waits: %v", err)
 		return false
 	}
-	if c.delayedRestored == nil {
-		c.delayedRestored = map[string]bool{}
+	if s.delayedRestored == nil {
+		s.delayedRestored = map[string]bool{}
 	}
 	restored := true
 	for _, w := range doc.Waits {
 		w := w
-		if c.delayedRestored[w.ID] {
+		if s.delayedRestored[w.ID] {
 			continue
 		}
 		switch w.Kind {
@@ -590,74 +590,74 @@ func (c *Component) RestoreDelayedWaits(ctx context.Context) bool {
 				continue
 			}
 			if w.Dispatch != nil && w.Dispatch.RunID != "" {
-				if !c.recoverScheduledDispatchWatch(ctx, w) {
+				if !s.recoverScheduledDispatchWatch(ctx, w) {
 					restored = false
 					continue
 				}
-				c.delayedRestored[w.ID] = true
+				s.delayedRestored[w.ID] = true
 				continue
 			}
 			if w.Claim != "" {
-				if !c.recoverClaimedScheduledRetry(ctx, w) {
+				if !s.recoverClaimedScheduledRetry(ctx, w) {
 					restored = false
 					continue
 				}
-				c.delayedRestored[w.ID] = true
+				s.delayedRestored[w.ID] = true
 				continue
 			}
-			c.delayedRestored[w.ID] = true
-			go c.RunScheduledLimitRetry(ctx, w, true)
+			s.delayedRestored[w.ID] = true
+			go s.RunScheduledLimitRetry(ctx, w, true)
 		case DelayedScheduledDispatch:
 			if w.Dispatch == nil {
 				continue
 			}
 			if w.Dispatch.RunID != "" {
-				if !c.recoverScheduledDispatchWatch(ctx, w) {
+				if !s.recoverScheduledDispatchWatch(ctx, w) {
 					restored = false
 					continue
 				}
-				c.delayedRestored[w.ID] = true
+				s.delayedRestored[w.ID] = true
 				continue
 			}
 			if w.Claim != "" {
-				if !c.recoverClaimedScheduledDispatch(ctx, w) {
+				if !s.recoverClaimedScheduledDispatch(ctx, w) {
 					restored = false
 					continue
 				}
-				c.delayedRestored[w.ID] = true
+				s.delayedRestored[w.ID] = true
 				continue
 			}
-			if !c.restoreUnclaimedScheduledDispatch(ctx, w) {
+			if !s.restoreUnclaimedScheduledDispatch(ctx, w) {
 				restored = false
 				continue
 			}
-			c.delayedRestored[w.ID] = true
+			s.delayedRestored[w.ID] = true
 		case DelayedReceiptRecheck:
 			if w.Receipt != nil && w.Claim == "" {
-				c.delayedRestored[w.ID] = true
-				c.host.ArmReceiptRecheck(w, true)
+				s.delayedRestored[w.ID] = true
+				s.host.ArmReceiptRecheck(w, true)
 			}
 		case DelayedFanoutWake:
 			if w.Fanout != nil && w.Claim == "" {
-				c.host.EnsureFanoutLoaded(ctx)
-				c.delayedRestored[w.ID] = true
-				c.host.ArmFanoutWake(w, true)
+				s.host.EnsureFanoutLoaded(ctx)
+				s.delayedRestored[w.ID] = true
+				s.host.ArmFanoutWake(w, true)
 			}
 		}
 	}
 	if restored {
-		c.delayedRestored = nil
-		c.delayedRestoredDone.Store(true)
+		s.delayedRestored = nil
+		s.delayedRestoredDone.Store(true)
 	}
 	return restored
 }
 
 // DelayedWaitsRecoveryLoop does not strand every persisted wait when the database is briefly unavailable at startup.
-func (c *Component) DelayedWaitsRecoveryLoop(ctx context.Context) {
+func (s *Component) DelayedWaitsRecoveryLoop(ctx context.Context) {
 	for {
-		if c.RestoreDelayedWaits(ctx) {
+		if s.RestoreDelayedWaits(ctx) {
 			select {
-			case c.sched.wakeup() <- struct{}{}:
+			case s.sched.wakeup() <- struct{}{}:
 			default:
 			}
 			return
