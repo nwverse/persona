@@ -3,6 +3,7 @@ package persona.spacepro
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.graphics.luminance
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -20,14 +21,21 @@ import persona.core.contracts.AgentState
 import persona.core.contracts.HubScope
 import persona.core.contracts.Interaction
 import persona.core.contracts.Item
+import persona.core.contracts.ItemsResponse
 import persona.core.contracts.Machine
+import persona.core.contracts.Resolution
 import persona.core.contracts.Session
 import persona.core.contracts.SessionKey
+import persona.core.contracts.api.ChatTransport
 import persona.core.contracts.api.ConnectionState
+import persona.core.contracts.api.ItemsQuery
 import persona.core.contracts.api.MessageRequest
 import persona.core.contracts.api.MessageTransport
 import persona.core.contracts.api.MessageTransportResult
+import persona.core.contracts.api.ResolveOutcome
 import persona.core.contracts.api.TerminalSize
+import persona.core.domain.answer.AnswerAction
+import persona.core.domain.answer.AnswerDraft
 import persona.spacepro.hooks.AppFunctionDispatcher
 import persona.spacepro.hooks.PicoOsHooks
 import persona.spacepro.pairing.PairingInputParser
@@ -46,6 +54,7 @@ import persona.spacepro.state.RemoteScreenCredentials
 import persona.spacepro.state.RemoteScreenTarget
 import persona.spacepro.state.SpatialAppController
 import persona.spacepro.state.SpatialAppearance
+import persona.spacepro.state.SpatialApprovalReceipt
 import persona.spacepro.state.SpatialUiState
 import persona.spacepro.state.SubwindowMode
 import persona.spacepro.state.TerminalPanelRole
@@ -812,6 +821,61 @@ class SpaceProPropertyAndInvariantTest {
         }
         assertEquals(HubDictationFrame.Interim(""), HubDictationProtocol.parseServerFrame("""{"type":"interim"}"""))
         assertEquals(HubDictationFrame.Done, HubDictationProtocol.parseServerFrame("""{"type":"done"}"""))
+    }
+
+    // -------------------------------------------------------------------------
+    // 16. Out-of-order approval resolves never clobber newer or dismissed receipts
+    // -------------------------------------------------------------------------
+    @Test
+    fun outOfOrderInteractionResolveNeverClobbersNewerOrDismissedApprovalReceipt() = runTest {
+        val firstGate = CompletableDeferred<ResolveOutcome>()
+        val thirdGate = CompletableDeferred<ResolveOutcome>()
+        var callCount = 0
+        val chatTransport = object : ChatTransport {
+            override suspend fun machines(): List<Machine> = emptyList()
+            override suspend fun sessions(): List<Session> = emptyList()
+            override suspend fun interactions(): List<Interaction> = emptyList()
+            override suspend fun items(session: SessionKey, query: ItemsQuery): ItemsResponse = ItemsResponse()
+            override suspend fun fullItem(session: SessionKey, itemId: String): Item = Item(itemId, 1)
+            override suspend fun image(session: SessionKey, itemId: String): ByteArray = ByteArray(0)
+            override suspend fun resolve(id: String, resolution: Resolution) = Unit
+            override suspend fun resolveOccurrence(interaction: Interaction, resolution: Resolution, handoffCard: Boolean): ResolveOutcome {
+                return when (++callCount) {
+                    1 -> firstGate.await()
+                    2 -> ResolveOutcome()
+                    else -> thirdGate.await()
+                }
+            }
+        }
+        val msgTransport = object : MessageTransport {
+            override val readyToSend: StateFlow<Boolean> = MutableStateFlow(true)
+            override val supportsClientOps: Boolean = false
+            override suspend fun send(request: MessageRequest): MessageTransportResult = MessageTransportResult.Accepted
+        }
+        val controller = SpatialAppController(scope = backgroundScope)
+        controller.installLiveTransportsForTest(HubScope("hub-1", "gen-1"), msgTransport, null, chatTransport = chatTransport)
+        val card = Interaction(id = "ix-order-1", machineId = "m1", sessionId = "s1", kind = "permission", toolName = "shell")
+
+        // 1. Start Deny (seq=1, held), then Allow (seq=2, completes first).
+        controller.resolveInteraction(card, AnswerAction.Deny, AnswerDraft(message = "Skip"))
+        runCurrent()
+        controller.resolveInteraction(card, AnswerAction.Allow, AnswerDraft())
+        runCurrent()
+        assertEquals(SpatialApprovalReceipt.Kind.Allowed, controller.state.value.approvalReceipt?.kind)
+
+        // 2. Late completion of seq=1 must NOT clobber seq=2's Allowed receipt.
+        val _ = firstGate.complete(ResolveOutcome())
+        runCurrent()
+        assertEquals(SpatialApprovalReceipt.Kind.Allowed, controller.state.value.approvalReceipt?.kind)
+
+        // 3. Start seq=3, then dismiss receipt before it finishes; seq=3 must NOT resurrect a dismissed receipt.
+        controller.resolveInteraction(card, AnswerAction.Deny, AnswerDraft(message = "Late"))
+        runCurrent()
+        controller.dismissApprovalReceipt()
+        assertNull(controller.state.value.approvalReceipt)
+        val _ = thirdGate.complete(ResolveOutcome())
+        runCurrent()
+        assertNull(controller.state.value.approvalReceipt)
     }
 
     private fun sampleItem(seq: Int, text: String, id: String): Item =

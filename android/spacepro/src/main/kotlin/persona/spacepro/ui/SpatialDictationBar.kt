@@ -137,7 +137,10 @@ fun SpatialDictationMicButton(
             var holdResolved = false
 
             try {
-                val quickEnd = withTimeoutOrNull(SpatialDictationHold.HOLD_MILLIS) {
+                // Uses AwaitPointerEventScope.withTimeoutOrNull (Compose member required under
+                // @RestrictsSuspension; kotlinx.coroutines.withTimeoutOrNull is neither needed nor valid here,
+                // matching android/feature/chat/src/main/kotlin/persona/feature/chat/DictationMic.kt).
+                val quickEnd = this@awaitEachGesture.withTimeoutOrNull(SpatialDictationHold.HOLD_MILLIS) {
                     trackMicPointer(down, tracker) {}
                 }
                 if (quickEnd != null) {

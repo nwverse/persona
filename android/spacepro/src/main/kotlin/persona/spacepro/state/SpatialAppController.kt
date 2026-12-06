@@ -186,6 +186,9 @@ class SpatialAppController(
     private val pairing = PairingJobs(hubStorageLock)
     // Monotonic hub-lifecycle generation guarded by hubStorageLock (lock order: hubStorageLock -> terminalGridsLock).
     private var lifecycleGen: Long = 0L
+    // Monotonic approval-receipt sequence guarded by hubStorageLock so out-of-order resolves never clobber newer receipts.
+    private var nextResolveReceiptSeq: Long = 0L
+    private var appliedResolveReceiptSeq: Long = 0L
     private val terminalGrids = mutableMapOf<SessionKey, ScrollbackGrid>()
     private val subscribedSessions = mutableSetOf<SessionKey>()
     private val activeTerminalSessions = mutableSetOf<SessionKey>()
@@ -473,12 +476,25 @@ class SpatialAppController(
 
     /** Dismisses the strip on screen: the banner when there is one (a camera notice behind it stays), else the camera notice or approval receipt. */
     fun dismissBannerNotice() {
-        _state.update(SpatialUiState::withShownNoticeDismissed)
+        synchronized(hubStorageLock) {
+            var clearedReceipt = false
+            _state.update { current ->
+                val next = current.withShownNoticeDismissed()
+                if (current.approvalReceipt != null && next.approvalReceipt == null) {
+                    clearedReceipt = true
+                }
+                next
+            }
+            if (clearedReceipt) appliedResolveReceiptSeq = ++nextResolveReceiptSeq
+        }
     }
 
     /** Dismisses only the approval receipt strip (used by detached windows that do not show the cockpit photo strip). */
     fun dismissApprovalReceipt() {
-        _state.update { it.copy(approvalReceipt = null) }
+        synchronized(hubStorageLock) {
+            appliedResolveReceiptSeq = ++nextResolveReceiptSeq
+            _state.update { it.copy(approvalReceipt = null) }
+        }
     }
 
     /**
@@ -1990,7 +2006,14 @@ class SpatialAppController(
         action: AnswerAction,
         draft: AnswerDraft = AnswerDraft(),
     ) {
+        val hasReviewedNonBlankPlan = !interaction.plan.isNullOrBlank() && interaction.id in _state.value.reviewedPlanIds
+        val context = AnswerContext(
+            fullPlanRead = interaction.kind != "plan" || hasReviewedNonBlankPlan,
+        )
+        val built = AnswerBuilder.build(interaction, action, draft, context)
+        val resolution = built.resolution ?: return
         val hubGen: Long
+        val receiptSeq: Long
         val transport: ChatTransport
         val hubScope: HubScope
         val activeScope: CoroutineScope
@@ -1999,13 +2022,8 @@ class SpatialAppController(
             hubScope = activeHubScope ?: return
             activeScope = hubCoroutineScope ?: scope
             hubGen = lifecycleGen
+            receiptSeq = ++nextResolveReceiptSeq
         }
-        val hasReviewedNonBlankPlan = !interaction.plan.isNullOrBlank() && interaction.id in _state.value.reviewedPlanIds
-        val context = AnswerContext(
-            fullPlanRead = interaction.kind != "plan" || hasReviewedNonBlankPlan,
-        )
-        val built = AnswerBuilder.build(interaction, action, draft, context)
-        val resolution = built.resolution ?: return
         activeScope.launch {
             runCatching {
                 transport.resolveOccurrence(interaction, resolution)
@@ -2014,7 +2032,8 @@ class SpatialAppController(
                 val receipt = buildApprovalReceipt(interaction, resolution, outcome)
                 if (receipt != null) {
                     synchronized(hubStorageLock) {
-                        if (lifecycleGen == hubGen && activeHubScope === hubScope) {
+                        if (lifecycleGen == hubGen && activeHubScope === hubScope && receiptSeq >= appliedResolveReceiptSeq) {
+                            appliedResolveReceiptSeq = receiptSeq
                             _state.update { it.copy(bannerNotice = null, approvalReceipt = receipt) }
                         }
                     }
@@ -2032,10 +2051,12 @@ class SpatialAppController(
                 if (err is CancellationException) throw err
                 synchronized(hubStorageLock) {
                     if (lifecycleGen != hubGen || activeHubScope !== hubScope) return@onFailure
+                    val clearReceipt = receiptSeq >= appliedResolveReceiptSeq
+                    if (clearReceipt) appliedResolveReceiptSeq = receiptSeq
                     _state.update {
                         it.copy(
                             bannerNotice = formatUserFacingError(err, it.selectedLanguageTag),
-                            approvalReceipt = null,
+                            approvalReceipt = if (clearReceipt) null else it.approvalReceipt,
                         )
                     }
                 }
@@ -3360,6 +3381,7 @@ class SpatialAppController(
         itemsAutoRetryJobs.values.forEach { it.cancel() }
         itemsAutoRetryJobs.clear()
         itemsAutoRetryAttempts.clear()
+        appliedResolveReceiptSeq = ++nextResolveReceiptSeq
         _state.update { it.copy(approvalReceipt = null) }
         synchronized(terminalGridsLock) {
             terminalGrids.clear()
