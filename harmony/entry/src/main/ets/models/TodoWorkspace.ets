@@ -328,6 +328,10 @@ export class TodoWorkspaceItem {
   }
 
   isDone(): boolean { return !!this.doneAt; }
+  rawDeliverableLinks(): Object[] { return Wire.rows(this.ask, 'links'); }
+  askVerdict(): string { return Wire.text(this.ask, 'verdict').trim(); }
+  askSummary(): string { return Wire.text(this.ask, 'summary').trim(); }
+  askRecommend(): string { return Wire.text(this.ask, 'recommend').trim(); }
   hasActiveStepView(): boolean {
     if (this.isDone()) return false;
     if (this.childSummaryWorking > 0) return true;

@@ -232,6 +232,7 @@ import { TerminalsSheet } from '../components/TerminalsSheet';
 import { agentWorktreeBranch, agentWorktreeNameHint, worktreeErrorKey } from '../core/AgentWorktree';
 import { sessionDisplayTitle } from '../core/SessionNaming';
 import { formatSharedDraftText, parseXiaoYiUri } from '../core/XiaoYiRoutes';
+import { assistantCardResource } from '../models/AssistantCardLinks';
 import { MarkdownRenderHost } from '../components/MarkdownRenderHost';
 
 type ChatMenuGroup = 'workspace' | 'controls' | 'chat';
@@ -2519,6 +2520,12 @@ struct Index {
     if (xiaoYiRoute?.dest === 'inbox') {
       this.openSpace('inbox');
       return;
+    }
+    const cardRow = assistantCardResource(address, this.model.profile.id,
+      this.model.selected.manager || this.model.profile.manager, this.model.sessions.concat(this.model.conversations));
+    if (cardRow) {
+      if (!cardRow.title) cardRow.title = tr(cardRow.kind === 'todo' ? 'todos' : cardRow.kind === 'knowledge' ? 'knowledge' : cardRow.kind === 'conversation' ? 'main_chat' : 'agents');
+      void this.openLinkedResource(cardRow); return;
     }
     const safe = readerLink(address);
     if (safe) { this.readerAddress = safe; this.readerTitle = readerHost(safe); this.readerShown = true; }

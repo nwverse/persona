@@ -24,7 +24,7 @@ items:
         note: Draft models and shared link actions cover task asks, stored briefings, decision queues and escalated cards; focused contract, projection, Compose action and chat compilation tests pass on the merged tree, with no device or deployed acceptance.
       harmony:
         status: gap
-        note: Generated link contract only; existing single-link rendering remains compatible but does not display all structured links.
+        note: CardLinks model, localized 4-locale kind badges, and CardLinksView cover task asks, stored briefings, Verify drawer deliverables, escalated/delegated prompts, and to-do conclusion/decision rows; host unit tests and Debug/Release HAP builds pass with no device or deployed acceptance.
     exit_bar: Task-review and escalated cards retain every labeled destination, pass compatibility and remove-implementation regression checks, and receive native plus deployed visual acceptance.
     evidence:
       issues: [22595]

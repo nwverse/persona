@@ -4,6 +4,13 @@
  * summary sentences first, then deliverables, goal, and collapsed verification checks.
  */
 
+import type { CardDeliverableLink } from './CardLinks.ts';
+import {
+  extractBriefRowDeliverables,
+  extractTodoDetailDeliverables,
+  normalizeCardDeliverableLinks
+} from './CardLinks.ts';
+
 export type VerifyDeliverableKind = 'link' | 'file' | 'image';
 
 export interface VerifyDrawerDeliverable {
@@ -26,6 +33,7 @@ export interface VerifyDrawerContent {
   readonly detailNote: string;
   readonly goal: string;
   readonly deliverables: VerifyDrawerDeliverable[];
+  readonly deliverableLinks: CardDeliverableLink[];
   readonly checks: VerifyDrawerCheckItem[];
   readonly passedCheckCount: number;
   readonly totalCheckCount: number;
@@ -199,6 +207,21 @@ export function buildVerifyDrawerContent(
   const goal = cleanedGoal && cleanedGoal !== title ? cleanedGoal : '';
 
   const deliverables = parseDeliverables(todo);
+  const briefLinks = extractBriefRowDeliverables(row, asText(row?.['id']));
+  const todoLinks = extractTodoDetailDeliverables(todo);
+  const rawDeliverableLinks: Record<string, Object>[] = [];
+  if (todo && Array.isArray(todo['deliverables'])) {
+    const rawArr = todo['deliverables'] as Object[];
+    for (let i = 0; i < rawArr.length; i++) {
+      const rec = asRecord(rawArr[i]);
+      if (rec) rawDeliverableLinks.push(rec);
+    }
+  }
+  const deliverableLinks = normalizeCardDeliverableLinks(
+    briefLinks.concat(todoLinks).concat(extractTodoDetailDeliverables(undefined, undefined, rawDeliverableLinks)),
+    [],
+    asText(row?.['id']) || asText(todo?.['id'])
+  );
   const checks = parseChecks(todo);
   let passedCheckCount = 0;
   for (let i = 0; i < checks.length; i++) {
@@ -213,6 +236,7 @@ export function buildVerifyDrawerContent(
     detailNote,
     goal,
     deliverables,
+    deliverableLinks,
     checks,
     passedCheckCount,
     totalCheckCount: checks.length

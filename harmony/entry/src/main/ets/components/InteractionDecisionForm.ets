@@ -1147,7 +1147,7 @@ export struct InteractionDecisionForm {
 
   @Builder beautifulQuestionStepper(drawsSurface: boolean) {
     Column({ space: Tokens.spaceS }) {
-      DelegateNotes({ request: this.request })
+      DelegateNotes({ request: this.request, onLink: (address: string) => this.onLink(address) })
       BeautifulApprovalCard({
         questions: this.beautifulStepperQuestions(),
         answers: this.beautifulStepperAnswers(),
@@ -1232,7 +1232,7 @@ export struct InteractionDecisionForm {
       if (this.usesBeautifulQuestionStepper()) {
         this.beautifulQuestionStepper(!this.agentCard && !this.docked && this.heightLimit === 0)
       } else {
-        DelegateNotes({ request: this.request })
+        DelegateNotes({ request: this.request, onLink: (address: string) => this.onLink(address) })
         ForEach(this.request.fields, (field: DecisionField) => this.questionField(field), (field: DecisionField) => field.key)
       }
     } else if (this.request.kind === 'plan') {
@@ -2276,7 +2276,7 @@ export struct InteractionDecisionForm {
         this.beautifulQuestionStepper(false)
       } else {
         Column({ space: 10 }) {
-          DelegateNotes({ request: this.request })
+          DelegateNotes({ request: this.request, onLink: (address: string) => this.onLink(address) })
           if (this.reviewingQuestions) Column({space:8}) {
             ForEach(this.request.fields,(field:DecisionField) => {
               Text(field.title)

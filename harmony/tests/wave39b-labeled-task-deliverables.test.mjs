@@ -1,0 +1,450 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { stripTypeScriptTypes } from 'node:module';
+import { resolve } from 'node:path';
+
+import {
+  CARD_DELIVERABLE_KINDS,
+  cardDeliverableBadgeText,
+  cardDeliverableItemKey,
+  cardDeliverableKindMetadata,
+  extractBriefRowDeliverables,
+  extractDecisionRecordDeliverables,
+  extractDelegateDeliverables,
+  extractTaskAskDeliverables,
+  extractTodoDetailDeliverables,
+  formatCardDeliverableAccessibility,
+  normalizeCardDeliverableLinks,
+  parseCardDeliverableKind,
+  sanitizeCardDeliverableUrl
+} from '../entry/src/main/ets/core/CardLinks.ts';
+import { parseTodoDecisionsResponse } from '../entry/src/main/ets/core/TodoDecisions.ts';
+import { parseCoreTaskDetailResponse } from '../entry/src/main/ets/core/TasksKernel.ts';
+import { buildVerifyDrawerContent } from '../entry/src/main/ets/core/VerifyDrawer.ts';
+
+const testDir = new URL('.', import.meta.url);
+const etsRoot = new URL('../entry/src/main/ets/', testDir);
+const resRoot = new URL('../entry/src/main/resources/', testDir);
+const repoRoot = new URL('../../', testDir);
+
+function readEts(relPath) {
+  return readFileSync(new URL(relPath, etsRoot), 'utf8');
+}
+
+function loadLocaleStrings(locale) {
+  const raw = readFileSync(new URL(`${locale}/element/wave39_deliverables.json`, resRoot), 'utf8');
+  const parsed = JSON.parse(raw);
+  const map = new Map();
+  for (const item of parsed.string || []) {
+    map.set(item.name, item.value);
+  }
+  return map;
+}
+
+test('CardLinks replays schema wire fixtures accurately', async () => {
+  const fixtureRaw = readFileSync(new URL('spec/fixtures/card-links/cases.json', repoRoot), 'utf8');
+  const fixture = JSON.parse(fixtureRaw);
+  assert.ok(Array.isArray(fixture.cases) && fixture.cases.length >= 2);
+
+  const wireSrc = readFileSync(new URL('models/CardLinksWire.ets', etsRoot), 'utf8');
+  const strippedWire = stripTypeScriptTypes(wireSrc);
+  const wireUrl = `data:text/javascript;base64,${Buffer.from(strippedWire).toString('base64')}`;
+  const wireMod = await import(wireUrl);
+  assert.deepEqual([...wireMod.TODO_CARD_LINK_KINDS], [...CARD_DELIVERABLE_KINDS]);
+  assert.deepEqual(wireMod.parseTodoCardLinkKind('future_trace'), { unknown: 'future_trace' });
+
+  for (const entry of fixture.cases) {
+    const sample = entry.expected?.value;
+    assert.ok(sample && typeof sample === 'object', `fixture ${entry.name} should define expected.value`);
+    const parsed = normalizeCardDeliverableLinks([sample], []);
+    assert.equal(parsed.length, 1, `fixture ${entry.name} should preserve safe link`);
+    assert.equal(parsed[0].label, sample.label);
+    assert.equal(parsed[0].url, sample.url);
+    if (sample.kind) {
+      assert.equal(parsed[0].knownKind, sample.kind);
+      assert.equal(wireMod.parseTodoCardLinkKind(sample.kind), sample.kind);
+    }
+  }
+});
+
+test('CardLinks security: allows https, http, persona and blocks unsafe schemes, credentials, traversal, and self-links', () => {
+  const safeUrls = [
+    'https://github.com/org/repo/pull/12',
+    'http://127.0.0.1:18660/s/m1/child-1',
+    'HTTPS://Example.COM/Dashboard?tab=latency#top',
+    'persona://session/m1/sess-9',
+    'persona://task/todo-42',
+    'persona://kb/notes/doc-1',
+    'persona://file/report.md',
+    'persona://open?dest=inbox_history&focus=h-1'
+  ];
+  for (const url of safeUrls) {
+    assert.ok(sanitizeCardDeliverableUrl(url, 'todo-99').length > 0, `expected safe URL: ${url}`);
+  }
+
+  const unsafeUrls = [
+    '',
+    '   ',
+    'javascript:alert(1)',
+    'JAVASCRIPT:alert(document.cookie)',
+    'data:text/html,<script>alert(1)</script>',
+    'file:///etc/passwd',
+    'vbscript:msgbox(1)',
+    'ftp://example.com/archive.zip',
+    'https://user:secret@example.com/report',
+    'https://admin@example.com/admin',
+    'https:///missing-host/path',
+    'https://evil.com\\@good.com/path',
+    'https://example.com/report\nX-Test:1',
+    'https://example.com/report\u0000null',
+    'https://example.com/has space',
+    'https:/single-slash.example.com',
+    '/todos/todo-42',
+    '//protocol-relative.example.com',
+    'persona://user:pass@session/m1/s1',
+    'persona:///leading-slash',
+    'persona://kb/../secrets',
+    'persona://file/./../passwd',
+    'https://hub.example/todos/todo-42',
+    'https://hub.example/todos/todo-42/'
+  ];
+  for (const bad of unsafeUrls) {
+    assert.equal(sanitizeCardDeliverableUrl(bad, 'todo-42'), '', `expected rejected URL: ${bad}`);
+  }
+});
+
+test('CardLinks legacy fallback, multi-link deduplication, and preserving labeled items', () => {
+  // Structured + matching legacy deduplicates without dropping the labeled item
+  const askWithDuplicateLegacy = extractTaskAskDeliverables({
+    verdict: 'Ready',
+    link: 'https://example.com/search',
+    links: [
+      { label: 'Search change', url: 'https://example.com/search', kind: 'diff' },
+      { label: 'Preview build', url: 'https://example.com/preview', kind: 'preview' }
+    ]
+  }, 'todo-1');
+  assert.equal(askWithDuplicateLegacy.length, 2);
+  assert.equal(askWithDuplicateLegacy[0].label, 'Search change');
+  assert.equal(askWithDuplicateLegacy[0].knownKind, 'diff');
+  assert.equal(askWithDuplicateLegacy[1].label, 'Preview build');
+  assert.equal(askWithDuplicateLegacy[1].knownKind, 'preview');
+
+  // Replays Go TestCardLinksReuseVisualPolicy
+  const reused = normalizeCardDeliverableLinks(
+    [
+      { label: ' Labeled ', url: 'https://example.com/new' },
+      { label: 'Duplicate', url: 'https://example.com/new' },
+      { label: 'Bad', url: 'javascript:alert(1)' }
+    ],
+    ['https://example.com/old']
+  );
+  assert.equal(reused.length, 2);
+  assert.equal(reused[0].label, 'Labeled');
+  assert.equal(reused[0].url, 'https://example.com/new');
+  assert.equal(reused[1].label, 'example.com');
+  assert.equal(reused[1].url, 'https://example.com/old');
+
+  // Unlabeled entry followed by labeled entry with same normalized URL upgrades label/kind instead of losing label
+  const upgraded = normalizeCardDeliverableLinks([
+    { label: '', url: 'HTTPS://Example.COM/patch' },
+    { label: 'API Patch', url: 'https://example.com/patch', kind: 'diff' }
+  ]);
+  assert.equal(upgraded.length, 1);
+  assert.equal(upgraded[0].label, 'API Patch');
+  assert.equal(upgraded[0].knownKind, 'diff');
+
+  // Legacy-only ask retains host fallback
+  const legacyOnly = extractTaskAskDeliverables({ link: 'https://github.com/org/repo/pull/12' }, 't1');
+  assert.equal(legacyOnly.length, 1);
+  assert.equal(legacyOnly[0].label, 'github.com');
+  assert.equal(legacyOnly[0].url, 'https://github.com/org/repo/pull/12');
+
+  // Empty inputs remain empty
+  assert.deepEqual(normalizeCardDeliverableLinks([], []), []);
+});
+
+test('Stored brief extraction uses evidence_link / links and ignores todo destination row.link', () => {
+  // Replays Apple TodoCardLinksTests.storedBriefLegacyDeliverableUsesEvidenceLinkNotTheTodoDestination
+  const briefLegacy = extractBriefRowDeliverables({
+    id: 'todo-1',
+    title: 'Ship API change',
+    link: '/todos/todo-1',
+    evidence_link: 'https://example.com/diff'
+  });
+  assert.equal(briefLegacy.length, 1);
+  assert.equal(briefLegacy[0].url, 'https://example.com/diff');
+  assert.equal(briefLegacy[0].label, 'example.com');
+
+  const briefAbsoluteTodoDest = extractBriefRowDeliverables({
+    id: 'todo-1',
+    title: 'Ship API change',
+    link: 'https://hub.example/todos/other'
+  });
+  assert.equal(briefAbsoluteTodoDest.length, 0);
+
+  const briefMultiple = extractBriefRowDeliverables({
+    id: 'todo-2',
+    link: '/todos/todo-2',
+    evidence_link: 'https://example.com/client',
+    links: [
+      { label: 'Server Diff', url: 'https://example.com/server', kind: 'diff' },
+      { label: 'Client Patch', url: 'https://example.com/client', kind: 'preview' },
+      { label: 'Session', url: 'persona://session/m1/s1', kind: 'recording' }
+    ]
+  });
+  assert.equal(briefMultiple.length, 3);
+  assert.deepEqual(briefMultiple.map((x) => x.label), ['Server Diff', 'Client Patch', 'Session']);
+  assert.deepEqual(briefMultiple.map((x) => x.knownKind), ['diff', 'preview', 'recording']);
+});
+
+test('Delegated and escalated interaction extraction handles nested delegate and top-level links cleanly', () => {
+  const nested = extractDelegateDeliverables({
+    id: 'ix-1',
+    todo_id: 'todo-9',
+    kind: 'question',
+    delegate: {
+      reason: 'Owner must approve multi-repo changes',
+      links: [
+        { label: 'Search Report', url: 'https://example.com/report', kind: 'report' },
+        { label: 'Metrics', url: 'https://example.com/dash', kind: 'dashboard' },
+        { label: 'Unsafe', url: 'javascript:evil()' }
+      ],
+      url: 'https://example.com/report'
+    }
+  });
+  assert.equal(nested.length, 2);
+  assert.equal(nested[0].label, 'Search Report');
+  assert.equal(nested[0].knownKind, 'report');
+  assert.equal(nested[1].label, 'Metrics');
+  assert.equal(nested[1].knownKind, 'dashboard');
+
+  const topLevel = extractDelegateDeliverables({
+    links: [{ label: 'Direct Preview', url: 'https://preview.example/1', kind: 'preview' }],
+    link: 'https://legacy.example/fallback'
+  });
+  assert.equal(topLevel.length, 2);
+  assert.equal(topLevel[0].label, 'Direct Preview');
+  assert.equal(topLevel[1].label, 'legacy.example');
+});
+
+test('Unknown kind is preserved as UnknownCardDeliverableKind and all known kinds map to badges & symbols', () => {
+  assert.deepEqual([...CARD_DELIVERABLE_KINDS], ['preview', 'recording', 'report', 'dashboard', 'diff']);
+
+  const enStrings = loadLocaleStrings('en_US');
+  const tr = (key) => enStrings.get(key) ?? key;
+
+  const unknownKind = parseCardDeliverableKind('timeline_trace');
+  assert.deepEqual(unknownKind, { unknown: 'timeline_trace' });
+  assert.deepEqual(parseCardDeliverableKind({ unknown: '3d_scene' }), { unknown: '3d_scene' });
+  assert.equal(parseCardDeliverableKind('   '), undefined);
+
+  const parsedWithUnknown = normalizeCardDeliverableLinks([
+    { label: 'Trace', url: 'https://example.com/trace', kind: 'timeline_trace' },
+    { label: 'Clip', url: 'https://example.com/clip', kind: 'recording' }
+  ]);
+  assert.equal(parsedWithUnknown.length, 2);
+  assert.deepEqual(parsedWithUnknown[0].kind, { unknown: 'timeline_trace' });
+  assert.equal(parsedWithUnknown[0].unknownKind, 'timeline_trace');
+  assert.equal(parsedWithUnknown[0].knownKind, undefined);
+  assert.equal(cardDeliverableBadgeText(parsedWithUnknown[0], tr), 'timeline_trace');
+  assert.equal(cardDeliverableKindMetadata(parsedWithUnknown[0]).symbolName, 'link');
+  assert.equal(formatCardDeliverableAccessibility(parsedWithUnknown[0], tr), 'timeline_trace: Trace, opens destination');
+
+  const expectedSymbols = {
+    preview: 'eye',
+    recording: 'waveform',
+    report: 'doc_plaintext',
+    dashboard: 'square_grid_2x2',
+    diff: 'arrow_left_arrow_right'
+  };
+  for (const kind of CARD_DELIVERABLE_KINDS) {
+    const [item] = normalizeCardDeliverableLinks([{ label: 'Item', url: `https://example.com/${kind}`, kind }]);
+    const meta = cardDeliverableKindMetadata(item);
+    assert.equal(meta.isKnown, true);
+    assert.equal(meta.symbolName, expectedSymbols[kind]);
+    assert.ok(enStrings.has(meta.badgeKey), `missing localization key ${meta.badgeKey}`);
+    const a11y = formatCardDeliverableAccessibility(item, tr);
+    assert.ok(a11y.includes(tr(meta.badgeKey)) && a11y.includes('Item'));
+  }
+
+  // Deterministic non-JSON.stringify key helper
+  assert.equal(cardDeliverableItemKey(parsedWithUnknown[0], 0).includes('https://example.com/trace'), true);
+});
+
+test('TodoDecisions, TodoDetail, CoreTasks, and VerifyDrawer integrate deliverable links with legacy & dedup parity', () => {
+  const decisions = parseTodoDecisionsResponse({
+    decisions: [
+      {
+        id: 'dec-1',
+        todo_id: 'todo-1',
+        question: 'Which API schema?',
+        choice: 'v2 JSON',
+        reason: 'Matches mobile clients',
+        source: 'manual',
+        created_at: '2026-12-06T08:00:00Z',
+        links: [
+          { label: 'Schema Diff', url: 'https://example.com/schema-diff', kind: 'diff' },
+          { label: 'Bad', url: 'file:///etc/shadow' }
+        ],
+        url: 'https://example.com/schema-diff'
+      },
+      {
+        id: 'dec-2',
+        todo_id: 'todo-1',
+        question: 'Fallback check?',
+        choice: 'Yes',
+        source: 'assistant',
+        created_at: '2026-12-06T09:00:00Z',
+        evidence_url: 'https://legacy.example/evidence'
+      }
+    ]
+  });
+  assert.equal(decisions.length, 2);
+  assert.equal(decisions[0].links.length, 1);
+  assert.equal(decisions[0].links[0].label, 'Schema Diff');
+  assert.equal(decisions[0].links[0].knownKind, 'diff');
+  assert.equal(decisions[1].links.length, 1);
+  assert.equal(decisions[1].links[0].label, 'legacy.example');
+
+  const detailLinks = extractTodoDetailDeliverables({
+    id: 'todo-1',
+    pr_url: 'https://example.com/pr/1',
+    ask: {
+      verdict: 'Ready',
+      link: 'https://example.com/pr/1',
+      links: [
+        { label: 'Primary PR', url: 'https://example.com/pr/1', kind: 'diff' },
+        { label: 'Deploy Preview', url: 'https://example.com/preview', kind: 'preview' }
+      ]
+    },
+    delivery: {
+      url: 'https://example.com/pr/1',
+      links: [{ label: 'Live Telemetry', url: 'https://example.com/metrics', kind: 'dashboard' }]
+    }
+  });
+  assert.equal(detailLinks.length, 3);
+  assert.deepEqual(detailLinks.map((d) => d.label), ['Primary PR', 'Deploy Preview', 'Live Telemetry']);
+
+  const kernelDetail = parseCoreTaskDetailResponse({
+    task: {
+      id: 'kt-1',
+      manager: 'mgr-1',
+      title: 'Multi-repo task',
+      phase: 'needs_you',
+      ask: {
+        verdict: 'Review deliverables',
+        links: [{ label: 'Core Patch', url: 'https://example.com/core', kind: 'diff' }],
+        link: 'https://example.com/core'
+      }
+    },
+    decisions: [
+      {
+        id: 'kd-1',
+        todo_id: 'kt-1',
+        question: 'Deploy target?',
+        choice: 'canary',
+        source: 'owner',
+        created_at: '2026-12-06T10:00:00Z',
+        links: [{ label: 'Canary Dashboard', url: 'https://example.com/canary', kind: 'dashboard' }]
+      }
+    ],
+    links: [
+      { id: 'kl-1', kind: 'report', role: 'delivery', label: 'QA Report', url: 'https://example.com/qa', delivery_state: 'ready' }
+    ]
+  });
+  assert.ok(kernelDetail);
+  assert.equal(kernelDetail.task.ask?.links?.length, 1);
+  assert.equal(kernelDetail.task.ask?.links?.[0].label, 'Core Patch');
+  assert.equal(kernelDetail.decisions[0].links?.length, 1);
+  assert.equal(kernelDetail.decisions[0].links?.[0].label, 'Canary Dashboard');
+  assert.equal(kernelDetail.deliverableLinks?.length, 2);
+
+  const drawer = buildVerifyDrawerContent(
+    {
+      id: 'todo-drawer',
+      title: 'Multi-repo review',
+      link: '/todos/todo-drawer',
+      evidence_link: 'https://example.com/a',
+      links: [{ label: 'Repo A', url: 'https://example.com/a', kind: 'diff' }]
+    },
+    {
+      id: 'todo-drawer',
+      title: 'Multi-repo review',
+      deliverables: [
+        { label: 'Preview Shot', path: '/tmp/shot.png', kind: 'image' },
+        { label: 'Repo B Report', url: 'https://example.com/b', kind: 'report' }
+      ]
+    }
+  );
+  assert.equal(drawer.deliverables.length, 2);
+  assert.equal(drawer.deliverableLinks.length, 2);
+  assert.deepEqual(drawer.deliverableLinks.map((x) => x.label), ['Repo A', 'Repo B Report']);
+});
+
+test('4-locale wave39_deliverables.json strings match in keys and have zero collisions', () => {
+  const locales = ['base', 'en_US', 'zh_CN', 'ja_JP'];
+  const maps = locales.map((loc) => loadLocaleStrings(loc));
+  const baseKeys = Array.from(maps[0].keys()).sort();
+  assert.ok(baseKeys.length >= 12);
+
+  for (let i = 0; i < locales.length; i++) {
+    const keys = Array.from(maps[i].keys()).sort();
+    assert.deepEqual(keys, baseKeys, `${locales[i]} wave39_deliverables.json key mismatch`);
+    for (const key of keys) {
+      const val = maps[i].get(key);
+      assert.equal(typeof val === 'string' && val.trim().length > 0, true, `${locales[i]}.${key} must be non-empty`);
+    }
+  }
+
+  // Ensure zero duplicate string names across all base/element/*.json
+  const baseDir = new URL('base/element/', resRoot);
+  const seen = new Map();
+  for (const fname of readdirSync(baseDir)) {
+    if (!fname.endsWith('.json') || fname === 'color.json') continue;
+    const obj = JSON.parse(readFileSync(new URL(fname, baseDir), 'utf8'));
+    for (const item of obj.string || []) {
+      assert.equal(seen.has(item.name), false, `Duplicate base string ${item.name} in ${fname} and ${seen.get(item.name)}`);
+      seen.set(item.name, fname);
+    }
+  }
+});
+
+test('UI components wire CardLinksView across surfaces with >= 44vp targets, Tokens/Colors, zero hex literals, and zero JSON.stringify ForEach keys', () => {
+  const cardLinksViewSrc = readEts('components/CardLinksView.ets');
+  assert.match(cardLinksViewSrc, /Tokens\.controlBar/);
+  assert.match(cardLinksViewSrc, /Flex\(\{/);
+  assert.match(cardLinksViewSrc, /wrap:\s*FlexWrap\.Wrap/);
+  assert.match(cardLinksViewSrc, /alignContent:\s*FlexAlign\.Center/);
+  assert.match(cardLinksViewSrc, /\.accessibilityText\(/);
+  assert.match(cardLinksViewSrc, /\bColors\./);
+  assert.equal(/#[0-9a-fA-F]{3,8}\b/.test(cardLinksViewSrc), false, 'CardLinksView.ets must not contain hex literals');
+  assert.equal(/JSON\.stringify/.test(cardLinksViewSrc), false, 'CardLinksView.ets must not use JSON.stringify');
+
+  const wiredFiles = [
+    'components/AssistantBriefCard.ets',
+    'components/VerifyDrawerSheet.ets',
+    'components/DelegateViews.ets',
+    'components/PhoneTodoDetailForm.ets',
+    'components/TodoDecisionsSection.ets',
+    'components/CoreTasksView.ets'
+  ];
+  for (const rel of wiredFiles) {
+    const src = readEts(rel);
+    assert.match(src, /CardLinksView\(/, `${rel} must render CardLinksView`);
+    assert.equal(/#[0-9a-fA-F]{3,8}\b/.test(src), false, `${rel} must not contain hex literals`);
+  }
+
+  assert.match(readEts('components/InteractionDecisionForm.ets'), /DelegateNotes\(\{\s*request:\s*this\.request,\s*onLink:/);
+  assert.match(readEts('components/AssistantCards.ets'), /AssistantBriefCard\([^\n]*onLink:/);
+  assert.match(readEts('components/TodoWorkspacePage.ets'), /PhoneTodoDetailForm\([\s\S]*onLink:/);
+  assert.match(readEts('components/TodoWorkspacePage.ets'), /TodoDecisionsSection\([\s\S]*onLink:/);
+  assert.match(readEts('components/TodoCalendarDayCard.ets'), /PhoneTodoDetailForm\([\s\S]*onLink:/);
+  assert.match(readEts('pages/Index.ets'), /assistantCardResource\(/);
+
+  // Confirm no forbidden test/scratch artifact names leaked into core/CardLinks.ts
+  const coreSrc = readEts('core/CardLinks.ts');
+  assert.equal(/\b(interface|type)\s+(TodoCardLink|TodoCardLinkKind|UnknownTodoCardLinkKind)\b/.test(coreSrc), false,
+    'CardLinks.ts must not redeclare generated CardLinksWire types');
+  assert.equal(existsSync(resolve(etsRoot.pathname, 'components/CardLinksView.ets')), true);
+});

@@ -57,7 +57,7 @@
    - **Web** (`gap`): Draft renderer and local full-app mobile/desktop light/dark screenshots with synthetic data; no live acceptance yet.
    - **iOS** (`gap`): Draft handwritten models and shared link rows; code and unit tests only, not run on macOS; runtime evidence is an accepted delivery gap.
    - **Android** (`gap`): Draft models and shared link actions cover task asks, stored briefings, decision queues and escalated cards; focused contract, projection, Compose action and chat compilation tests pass on the merged tree, with no device or deployed acceptance.
-   - **Harmony** (`gap`): Generated link contract only; existing single-link rendering remains compatible but does not display all structured links.
+   - **Harmony** (`gap`): CardLinks model, localized 4-locale kind badges, and CardLinksView cover task asks, stored briefings, Verify drawer deliverables, escalated/delegated prompts, and to-do conclusion/decision rows; host unit tests and Debug/Release HAP builds pass with no device or deployed acceptance.
 5. **Exit bar**: Task-review and escalated cards retain every labeled destination, pass compatibility and remove-implementation regression checks, and receive native plus deployed visual acceptance.
 6. **Evidence**:
    - Issues: [#22595](https://github.com/nwverse/persona/issues/22595)
