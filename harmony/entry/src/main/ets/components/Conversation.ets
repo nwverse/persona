@@ -116,9 +116,11 @@ import { ConversationAsideProvenanceBanner } from './ConversationAsideProvenance
 import { ConversationFallbackSlot } from './ConversationFallbackSlot';
 import {
   collectMissingReplyCatalogIds,
+  computeMessageExchangeUsages,
   executeInlinePasteAction,
   extractUnifiedDropRecords,
-  fetchCatalogPricesForIds
+  fetchCatalogPricesForIds,
+  resolveEffectiveReplyUsage
 } from '../models/ConversationWave38Support';
 import { Tokens } from '../design/Tokens';
 import { CraftDualShadowUnderlay, CraftSpecularTopRim, PhoneStyle } from '../design/PhoneStyle';
@@ -183,7 +185,9 @@ import {
 import type { ComposerFieldHoldCallbacks } from './ComposerTalkCapsule';
 import {
   DiagnosticLineLike,
+  ExchangeReplyUsageLookup,
   ModelListPrice,
+  ReplyTokenUsage,
   SessionContextDiagnostic,
   collectReplyModelCatalogIds,
   extractSessionContextDiagnostic,
@@ -508,6 +512,7 @@ export struct Conversation {
   @Local private replyCostPricesRevision: number = 0;
   private replyCostPrices: Map<string, ModelListPrice | null> = new Map();
   private replyCostFetching: Set<string> = new Set();
+  private replyUsageLookup: ExchangeReplyUsageLookup | null = null;
   @Local private clipboardOffer: NativeClipboardOfferWatcher = clipboardOfferWatcher;
   @Local private botmuxMode: BotmuxDisplayMode = 'decode';
   @Local private turnReviewOpen: boolean = false;
@@ -2919,6 +2924,8 @@ export struct Conversation {
     if ((!plan || this.readingPlan !== 'plan:' + this.model.target()) && this.readingPlan) this.setPlanReading(this.readingPlan, false);
     const visible = lines.filter((line: ConversationLine) => (line.message?.id !== this.dismissedNextStep || !!line.message?.nextStep?.selected) && !onlyPlanUpdates(line.message?.work));
     this.markLatest(visible);
+    const rawUsageItems = view.viewing_history ? view.visible_items : this.model.transcriptItems();
+    this.replyUsageLookup = computeMessageExchangeUsages(rawUsageItems);
     const display = this.insertModelChangeDividers(this.virtualWorkLines(this.processLines(visible, plan)));
     this.prefetchReplyCatalogPrices(displayMessages);
     const place = this.readingPlace(), placed = place ? this.lines.findIndex(line => line.readingId === place.id) : -1;
@@ -2967,7 +2974,7 @@ export struct Conversation {
       isUserNoticeOrImages: line.message?.role === 'user' && !line.message.text && (line.message.imagePaths.length > 0 || !!line.message.imageId),
       replyModel: line.message?.role === 'assistant' ? line.message.replyModel : '',
       replySeq: line.message?.role === 'assistant' ? line.message.replySeq : 0,
-      refusalFallback: this.extractRefusalFallbackMeta(line)
+      refusalFallback: this.model.selected.kind === 'conversation' ? this.extractRefusalFallbackMeta(line) : undefined
     }));
     const marks = markModelChanges(candidates);
     if (!marks.length) return lines;
@@ -3988,9 +3995,13 @@ export struct Conversation {
     return selectPinnedTopView(this.feed.views, this.feed.conversationId, this.feed.viewBlocks);
   }
 
+  private effectiveReplyUsage(message: ChatMessage): ReplyTokenUsage | null {
+    return resolveEffectiveReplyUsage(message, this.replyUsageLookup);
+  }
+
   private prefetchReplyCatalogPrices(messages: readonly ChatMessage[]): void {
     if (!this.active || !this.model.connected || this.model.demo) return;
-    const missing = collectMissingReplyCatalogIds(messages, this.replyCostPrices, this.replyCostFetching);
+    const missing = collectMissingReplyCatalogIds(messages, this.replyCostPrices, this.replyCostFetching, this.replyUsageLookup);
     if (missing.length > 0) void this.fetchCatalogPrices(missing);
   }
 
@@ -4009,16 +4020,18 @@ export struct Conversation {
   private replyUsagePillLabel(message: ChatMessage): string {
     const _rev = this.replyCostPricesRevision;
     void _rev;
-    if (!message.replyUsage) return '';
-    return replyUsageFooterLabel(message.replyUsage, this.model.selected.kind === 'conversation', tr, this.replyCostPrices, message.replyModel);
+    const usage = this.effectiveReplyUsage(message);
+    if (!usage) return '';
+    return replyUsageFooterLabel(usage, this.model.selected.kind === 'conversation', tr, this.replyCostPrices, message.replyModel);
   }
 
   private openReplyCost(message: ChatMessage): void {
-    if (!message.replyUsage) return;
+    const usage = this.effectiveReplyUsage(message);
+    if (!usage) return;
     Haptics.tap();
     this.replyCostTarget = message;
     this.replyCostSheetOpen = true;
-    const ids = collectReplyModelCatalogIds(message.replyUsage, message.replyModel);
+    const ids = collectReplyModelCatalogIds(usage, message.replyModel);
     if (ids.length > 0 && this.model.connected && !this.model.demo) void this.fetchCatalogPrices(ids);
   }
 
@@ -4769,7 +4782,7 @@ export struct Conversation {
       }
       if (entry.item.message!.role === 'user' && entry.item.message!.at > 0) this.messageTime(entry.item.message!)
       if (!hidesBotmuxSentinel(entry.item.message!.text, entry.item.message!.role, this.botmuxMode) &&
-        (this.isTranslationCandidate(entry.item.message!) || (entry.item.message!.role === 'assistant' && entry.item.message!.replyUsage !== null))) {
+        (this.isTranslationCandidate(entry.item.message!) || (entry.item.message!.role === 'assistant' && this.effectiveReplyUsage(entry.item.message!) !== null))) {
         this.assistantFooterBar(entry.item.message!, this.translationEntry(entry.item.message!))
       }
       if (entry.item.message!.role === 'assistant' && entry.item.message!.text.trim() && !this.isStreamingMessage(entry.item.message!) && this.model.sideParentRow()) {
@@ -4911,7 +4924,7 @@ export struct Conversation {
           .onClick(() => this.readAloudTranslation(message))
           .id('chat.translate.read.' + message.id)
         }
-        if (message.replyUsage !== null) {
+        if (this.effectiveReplyUsage(message) !== null) {
           Button({ type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL }) {
             Text(this.replyUsagePillLabel(message))
               .fontSize(Tokens.typeSize('label', this.environment.isCompactSlab))
@@ -6841,9 +6854,9 @@ export struct Conversation {
   @Builder importantTurnsSheetContent() { ImportantTurnsSheet({ turns: this.highlightTurns, pending: this.highlightsStore.pending, jumpingTurnId: this.highlightsStore.jumpingTurnId, onSelectTurn: (turn: HighlightTurnItem) => this.jumpToImportantTurn(turn), onRequestPreview: (turn: HighlightTurnItem) => { if (this.model.timelineHighlights === true && turn.loadPreview && turn.seq > 0) this.highlightsStore.requestPreviewFor(this.model, () => this.active, () => this.mounted, turn.id, turn.seq); }, onClose: () => { this.importantTurnsOpen = false; } }) }
 
   @Builder replyCostSheetBuilder() {
-    if (this.replyCostTarget?.replyUsage) {
+    if (this.replyCostTarget && this.effectiveReplyUsage(this.replyCostTarget!)) {
       ReplyCostSheet({
-        usage: this.replyCostTarget!.replyUsage!,
+        usage: this.effectiveReplyUsage(this.replyCostTarget!)!,
         isPersonaReply: this.model.selected.kind === 'conversation',
         fallbackModel: this.replyCostTarget!.replyModel,
         durationMs: this.replyCostTarget!.turnMilliseconds ?? 0,

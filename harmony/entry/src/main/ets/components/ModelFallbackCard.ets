@@ -21,6 +21,7 @@ import { Disclosure } from './Disclosure';
 export struct ModelFallbackCard {
   @Require @Param fallback: FallbackView;
   @Param busy: boolean = false;
+  @Param working: boolean = false;
   @Param errorMessage: string = '';
   @Param canSwitchBack: boolean = true;
   @Event onSwitchBack: () => void = () => {};
@@ -40,9 +41,14 @@ export struct ModelFallbackCard {
     if (this.fallback.recoveryReset) {
       parts.push(tr('model_fallback_reset') + ': ' + this.fallback.recoveryReset);
     }
-    const words = this.fallback.error || this.fallback.refusalText || this.fallback.explanation;
-    if (words) {
-      parts.push(tr('model_fallback_error_words') + ': ' + words);
+    if (this.fallback.explanation) {
+      parts.push(this.fallback.explanation);
+    }
+    if (this.fallback.refusalText && this.fallback.refusalText !== this.fallback.explanation) {
+      parts.push(this.fallback.refusalText);
+    }
+    if (this.fallback.error) {
+      parts.push(tr('model_fallback_error_words') + ': ' + this.fallback.error);
     }
     return parts.join('\n');
   }
@@ -168,7 +174,7 @@ export struct ModelFallbackCard {
           .id('chat.fallback.error')
       }
 
-      if (!this.fallback.pending && this.canSwitchBack && (this.fallback.originalLabel || this.fallback.original)) {
+      if (!this.fallback.pending && !this.fallback.returning && this.canSwitchBack && (this.fallback.originalLabel || this.fallback.original)) {
         Row({ space: Tokens.spaceS }) {
           Button(
             tr('model_fallback_switch_back')
@@ -183,7 +189,7 @@ export struct ModelFallbackCard {
             .backgroundColor(Colors.control)
             .constraintSize({ minHeight: Tokens.touch })
             .padding({ left: Tokens.inset, right: Tokens.inset })
-            .enabled(!this.busy)
+            .enabled(!this.busy && !this.working)
             .onClick(() => {
               Haptics.tap();
               this.onSwitchBack();

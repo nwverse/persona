@@ -1,7 +1,9 @@
 import {
   PinnedProgressView,
   PinnedViewCount,
-  selectPinnedTopView
+  selectPinnedTopView,
+  shouldResetPinnedExpanded,
+  withoutLeadingStatusView
 } from '../core/PinnedProgressModel';
 import { Colors } from '../design/Colors';
 import { Motion } from '../design/Motion';
@@ -42,7 +44,7 @@ export struct PinnedProgressCard {
   @Event onLink: (address: string) => void = (_address: string): void => {};
   @Event onOpenResource: (row: ResourceRow) => void = (_row: ResourceRow): void => {};
   @Local private expanded: boolean = false;
-  @Local private lastPinnedIdentity: string = '';
+  @Local private lastPinnedId: string = '';
   @Local private env: NativeEnvironment = nativeEnvironment;
 
   private pinnedView(): PinnedProgressView | null {
@@ -51,17 +53,17 @@ export struct PinnedProgressCard {
 
   @Monitor('feed.views', 'feed.viewBlocks', 'feed.conversationId') viewsChanged(): void {
     const current = this.pinnedView();
-    const nextIdentity = current ? current.id + ':' + String(current.version) : '';
-    if (nextIdentity !== this.lastPinnedIdentity) {
-      this.lastPinnedIdentity = nextIdentity;
-      // Newer pinned cards arrive folded (`PinnedCard.swift`).
+    const nextId = current ? current.id : '';
+    if (shouldResetPinnedExpanded(this.lastPinnedId, nextId)) {
+      this.lastPinnedId = nextId;
+      // Only reset expansion when a new card arrives; live version ticks preserve `expanded` (`PinnedCard.swift:181`).
       this.expanded = false;
     }
   }
 
   aboutToAppear(): void {
     const current = this.pinnedView();
-    this.lastPinnedIdentity = current ? current.id + ':' + String(current.version) : '';
+    this.lastPinnedId = current ? current.id : '';
   }
 
   private toggleExpanded(pinned: PinnedProgressView): void {
@@ -101,7 +103,7 @@ export struct PinnedProgressCard {
         'view',
         pinned.conversation || this.feed.conversationId,
         pinned.id,
-        Wire.payload(['view'], [pinned.view])
+        Wire.payload(['view'], [withoutLeadingStatusView(pinned.view)])
       ]
     );
   }
@@ -214,6 +216,7 @@ export struct PinnedProgressCard {
                 cardKey: this.pinnedView()!.id,
                 active: this.active && this.expanded,
                 showTitle: false,
+                stripLeadingStatus: true,
                 onLink: (address: string): void => this.onLink(address),
                 onOpenResource: (address: string): void => this.openAddress(address)
               })

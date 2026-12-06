@@ -3,6 +3,7 @@ import type { FallbackView } from '../core/ModelFallback';
 import { Tokens } from '../design/Tokens';
 import type { ClientModel } from '../models/ClientModel';
 import { switchBackFromFallbackAction } from '../models/ConversationWave38Support';
+import { Wire } from '../models/Wire';
 import { ModelFallbackCard } from './ModelFallbackCard';
 
 @ComponentV2
@@ -22,18 +23,31 @@ export struct ConversationFallbackSlot {
     this.errorMessage = '';
   }
 
+  private resolvedData(): Record<string, Object> | undefined {
+    const selected = this.model.selected;
+    if (!selected) return undefined;
+    if (selected.kind === 'session') return this.sessionData || selected.data();
+    if (selected.kind === 'conversation') return selected.data();
+    return undefined;
+  }
+
   private activeFallback(): FallbackView | null {
-    if (this.model.selected.kind !== 'session' || this.viewingHistory) return null;
-    const data = this.sessionData || this.model.selected.data();
-    const view = parseModelFallbackView(data);
+    const selected = this.model.selected;
+    if (!selected || (selected.kind !== 'session' && selected.kind !== 'conversation') || this.viewingHistory) return null;
+    const view = parseModelFallbackView(this.resolvedData());
     if (!view || view.revisionKey === this.dismissedRevision) return null;
     return view;
+  }
+
+  private isWorking(): boolean {
+    const data = this.resolvedData();
+    return Wire.text(data || {}, 'state') === 'working' || this.model.turnWorking();
   }
 
   private async handleSwitchBack(): Promise<void> {
     const owner = this.model;
     const row = owner.selected;
-    if (!row || row.kind !== 'session' || !row.machine || !(row.session || row.id) || this.busy) return;
+    if (!row || (row.kind !== 'session' && row.kind !== 'conversation') || !row.machine || !(row.session || row.id) || this.busy) return;
     const generation = owner.connectionGeneration();
     const scope = owner.scope();
     const target = owner.target();
@@ -59,6 +73,7 @@ export struct ConversationFallbackSlot {
         ModelFallbackCard({
           fallback: this.activeFallback()!,
           busy: this.busy,
+          working: this.isWorking(),
           errorMessage: this.errorMessage,
           canSwitchBack: this.model.connected && !this.model.demo,
           onSwitchBack: (): void => { void this.handleSwitchBack(); },

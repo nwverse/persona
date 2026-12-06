@@ -21,6 +21,7 @@
     { "name": "carryover_handover_status_running", "value": "运行中" },
     { "name": "carryover_handover_status_waiting", "value": "需要处理" },
     { "name": "carryover_handover_status_done", "value": "已完成" },
+    { "name": "carryover_handover_status_failed", "value": "失败" },
     { "name": "carryover_handover_status_starting", "value": "正在启动" },
     { "name": "reply_cost_title", "value": "请求详情" },
     { "name": "reply_cost_estimated", "value": "按目录价格估算" },

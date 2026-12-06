@@ -1413,7 +1413,7 @@ export struct MarkdownText {
       onCreateMenu: (items: TextMenuItem[]): TextMenuItem[] => items,
       onMenuItemClick: (item: TextMenuItem, range: TextRange): boolean => {
         if (!this.transcript || !item.id.equals(TextMenuItemId.COPY) || range.start === undefined || range.end === undefined) return false;
-        const text = markdownCodeSelection(nodes,range.start,range.end,this.transcript,this.workspaceRoot,this.hasMediaOwner);
+        const text = markdownCodeSelection(nodes,range.start,range.end,this.transcript,this.workspaceRoot,this.hasMediaOwner,this.shortFileLabels,this.streaming);
         if (text === undefined) return false;
         pasteboard.getSystemPasteboard().setData(pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN,text)).catch(() => {});
         return true;

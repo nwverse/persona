@@ -309,7 +309,8 @@ export function markdownProseText(text: string): string {
 
 /** Convert native UTF-16 offsets to source text, omitting only marks inserted by the renderer. */
 export function markdownCodeSelection(nodes: readonly MarkdownInline[], start: number, end: number, transcriptMarks: boolean = false,
-  workspaceRoot: string = '', hasMediaOwner: boolean = false): string | undefined {
+  workspaceRoot: string = '', hasMediaOwner: boolean = false,
+  shortFileLabels?: ReadonlyMap<string, string>, streaming: boolean = false): string | undefined {
   let cursor = 0, selected = '', decoration = false;
   function append(value: string): void {
     selected += value.slice(Math.max(0, start - cursor), Math.max(0, end - cursor));
@@ -339,7 +340,9 @@ export function markdownCodeSelection(nodes: readonly MarkdownInline[], start: n
       else if (node.kind === 'file') {
         const label = markdownInlineText(node.children);
         if (hasMediaOwner && chatImagePath(node.url, workspaceRoot)) { pad(); pad(); append(label); }
-        else if (chatFilePath(node.url, workspaceRoot)) append(label);
+        else if (chatFilePath(node.url, workspaceRoot)) {
+          append(shortFileLabels ? shortenedFileLinkLabel(node, shortFileLabels, workspaceRoot, streaming) : label);
+        }
         else code(node, label);
       } else {
         if (transcriptMarks && node.kind === 'link' && markdownLinkProvider(node.url)) pad();
@@ -989,10 +992,6 @@ export function shortenFilePathLabels(paths: readonly string[]): Map<string, str
     result.set(path, path.slice(at));
   }
   return result;
-}
-
-export function isOptionValuePrefix(beforeText: string): boolean {
-  return /(?:^|\s)-{1,2}[a-zA-Z][\w-]*(?:=|\s+)["'`]?$/.test(beforeText || '');
 }
 
 /**

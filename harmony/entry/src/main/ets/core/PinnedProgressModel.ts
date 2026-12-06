@@ -83,10 +83,18 @@ const TASK_SECTION_ORDER: Record<string, number> = {
   completed: 5
 };
 
-function inferSectionBucket(section: Record<string, Object>): number {
+interface RankedSectionEntry {
+  rec: Record<string, Object>;
+  rank: number;
+  idx: number;
+}
+
+function inferSectionBucket(section: Record<string, Object>, index: number = -1): number {
+  const explicitKey = asStr(section, 'key').toLowerCase();
+  if (index === 0 && explicitKey === 'status') return -1;
   const candidates = [
     asStr(section, 'id').toLowerCase(),
-    asStr(section, 'key').toLowerCase(),
+    explicitKey,
     asStr(section, 'state').toLowerCase(),
     asStr(section, 'status').toLowerCase(),
     asStr(section, 'kind').toLowerCase()
@@ -107,15 +115,59 @@ function inferSectionBucket(section: Record<string, Object>): number {
 }
 
 /**
- * Reorders task-progress view sections into canonical order (`needs_you` -> `waiting` ->
- * `in_progress` -> other active -> `done`) while preserving relative order within each bucket.
+ * Extracts header status text from a leading section keyed `'status'` (`PinnedCard.swift:16-22`).
+ * Reads only declared text items inside `sections[0]` when `key === 'status'`.
+ */
+export function extractLeadingStatusText(sections: readonly Object[] | undefined): string {
+  if (!Array.isArray(sections) || sections.length === 0) return '';
+  const first = asRec(sections[0]);
+  if (asStr(first, 'key') !== 'status') return '';
+  const items = first['items'];
+  if (!Array.isArray(items)) return '';
+  for (let i = 0; i < items.length; i++) {
+    const item = asRec(items[i] as Object);
+    const itemType = asStr(item, 'type');
+    if (itemType && itemType !== 'text') continue;
+    const text = asStr(item, 'text');
+    if (text) return text;
+  }
+  return '';
+}
+
+/** Removes only a leading section keyed `'status'` (`withoutLeadingStatus` parity with iOS/Web). */
+export function withoutLeadingStatusSections(sections: readonly Object[] | undefined): Object[] {
+  if (!Array.isArray(sections) || sections.length === 0) return [];
+  const first = asRec(sections[0]);
+  return asStr(first, 'key') === 'status' ? (sections.slice(1) as Object[]) : (sections.slice() as Object[]);
+}
+
+/** Returns a shallow clone of `view` without a leading `'status'` section when rendered in an open pinned body. */
+export function withoutLeadingStatusView(view: Record<string, Object>): Record<string, Object> {
+  const rawSections = view['sections'];
+  if (!Array.isArray(rawSections) || rawSections.length === 0) return view;
+  const first = asRec(rawSections[0] as Object);
+  if (asStr(first, 'key') !== 'status') return view;
+  const copy: Record<string, Object> = {};
+  for (const key of Object.keys(view)) copy[key] = view[key];
+  copy['sections'] = rawSections.slice(1) as Object;
+  return copy;
+}
+
+/** Returns true only when the active pinned card's `id` changed (version ticks keep open disclosure state). */
+export function shouldResetPinnedExpanded(previousCardId: string, nextCardId: string): boolean {
+  return previousCardId !== nextCardId;
+}
+
+/**
+ * Reorders task-progress view sections into canonical order (`status` header -> `needs_you` ->
+ * `waiting` -> `in_progress` -> other active -> `done`) while preserving relative order within each bucket.
  */
 export function orderTaskViewSections(sections: readonly Object[] | undefined): Record<string, Object>[] {
   if (!Array.isArray(sections)) return [];
-  const wrapped = sections
-    .map((raw: Object, idx: number) => ({
+  const wrapped: RankedSectionEntry[] = sections
+    .map((raw: Object, idx: number): RankedSectionEntry => ({
       rec: asRec(raw),
-      rank: inferSectionBucket(asRec(raw)),
+      rank: inferSectionBucket(asRec(raw), idx),
       idx
     }));
   wrapped.sort((a, b) => (a.rank !== b.rank ? a.rank - b.rank : a.idx - b.idx));
@@ -200,11 +252,13 @@ export function selectPinnedTopView(
     if (best && best.version > version) continue;
     const bodyView = Object.keys(asRec(rec['view'])).length > 0 ? asRec(rec['view']) : rec;
     const title = asStr(bodyView, 'title') || asStr(rec, 'title');
-    const status = asStr(rec, 'status') || asStr(bodyView, 'status') || asStr(bodyView, 'subtitle');
+    const rawSections = Array.isArray(bodyView['sections']) ? (bodyView['sections'] as Object[]) : undefined;
+    const status = extractLeadingStatusText(rawSections) ||
+      asStr(rec, 'status') ||
+      asStr(bodyView, 'status') ||
+      asStr(bodyView, 'subtitle');
     const counts = parsePinnedViewCounts(rec['counts'] ?? bodyView['counts']);
-    const sections = orderTaskViewSections(
-      Array.isArray(bodyView['sections']) ? (bodyView['sections'] as Object[]) : undefined
-    );
+    const sections = orderTaskViewSections(rawSections);
     best = {
       id: asStr(rec, 'id', key),
       conversation: conv,

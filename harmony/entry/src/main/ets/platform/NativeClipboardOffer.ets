@@ -192,6 +192,9 @@ export class NativeClipboardOfferWatcher {
     const wasAway = this.away;
     this.away = false;
     await this.persistSeen(nowCount);
+    if (this.inlineComposerFocused) {
+      void this.refreshInlineMetadata();
+    }
 
     if (!this.enabled || !wasAway || previousSeen === undefined || previousSeen === nowCount) {
       if (!this.enabled || (this.activeOffer && this.activeOffer.changeCount !== nowCount)) {

@@ -548,3 +548,642 @@ test('8. 4-locale wave38a_chat_polish.json parity, zero collisions, zero hex lit
     }
   }
 });
+
+let wave38HookReady = false;
+async function loadWave38EtsModule(entryRelPath, mocks = {}, globals = {}) {
+  const { registerHooks, stripTypeScriptTypes } = await import('node:module');
+  const { default: fsMod } = await import('node:fs');
+  const { default: pathMod } = await import('node:path');
+  const { pathToFileURL, fileURLToPath } = await import('node:url');
+
+  const g = globalThis;
+  g.__wave38KitOverrides = Object.assign(g.__wave38KitOverrides || {}, mocks);
+  if (!g.__wave38KitMocks) {
+    g.__wave38KitMocks = {
+      '@kit.AbilityKit': {},
+      '@kit.LocalizationKit': {
+        resourceManager: {}
+      },
+      '@kit.SensorServiceKit': {
+        vibrator: { startVibration() {}, stopVibration() {} }
+      },
+      '@kit.ArkData': {
+        preferences: {
+          getPreferences(...args) {
+            const target = g.__wave38KitOverrides?.['@kit.ArkData']?.preferences;
+            return target
+              ? target.getPreferences(...args)
+              : Promise.resolve({ getSync: (_k, d) => d, putSync() {}, async flush() {} });
+          }
+        },
+        unifiedDataChannel: {},
+        uniformTypeDescriptor: {}
+      },
+      '@kit.BasicServicesKit': {
+        pasteboard: {
+          Pattern: { URL: 0, HTTP_URL: 1, EMAIL_ADDRESS: 2, NUMBER: 3, FLIGHT_NUMBER: 4 },
+          MIMETYPE_PIXELMAP: 'app/pixelmap',
+          getSystemPasteboard(...args) {
+            const target = g.__wave38KitOverrides?.['@kit.BasicServicesKit']?.pasteboard;
+            return target ? target.getSystemPasteboard(...args) : null;
+          }
+        }
+      }
+    };
+  }
+  if (typeof globals.canIUse === 'function' || typeof g.canIUse !== 'function') {
+    g.canIUse = typeof globals.canIUse === 'function' ? globals.canIUse : () => true;
+  }
+
+  if (!wave38HookReady) {
+    wave38HookReady = true;
+    registerHooks({
+      resolve(specifier, context, next) {
+        if (context.parentURL?.endsWith('.ets') || context.parentURL?.endsWith('.ts')) {
+          if (specifier.startsWith('@kit.')) {
+            return { url: 'wave38-kit:///' + encodeURIComponent(specifier), shortCircuit: true };
+          }
+          if (specifier.startsWith('.')) {
+            const parentPath = fileURLToPath(context.parentURL);
+            const raw = pathMod.resolve(pathMod.dirname(parentPath), specifier);
+            for (const cand of [raw, raw + '.ets', raw + '.ts', raw + '/index.ets', raw + '/index.ts']) {
+              if (fsMod.existsSync(cand) && fsMod.statSync(cand).isFile()) {
+                return { url: pathToFileURL(cand).href, shortCircuit: true };
+              }
+            }
+          }
+        }
+        return next(specifier, context);
+      },
+      load(url, context, next) {
+        if (url.startsWith('wave38-kit:///')) {
+          const pkg = decodeURIComponent(url.slice('wave38-kit:///'.length));
+          const mod = globalThis.__wave38KitMocks?.[pkg] || {};
+          const keys = Object.keys(mod);
+          const exportsCode = keys
+            .map((k) => `export const ${k} = globalThis.__wave38KitMocks[${JSON.stringify(pkg)}][${JSON.stringify(k)}];`)
+            .join('\n');
+          return {
+            format: 'module',
+            source: exportsCode + '\nexport default globalThis.__wave38KitMocks[' + JSON.stringify(pkg) + '] || {};\n',
+            shortCircuit: true
+          };
+        }
+        if (url.endsWith('.ets')) {
+          const source = fsMod.readFileSync(new URL(url), 'utf8')
+            .replace(/@ObservedV2\b\s*/g, '')
+            .replace(/@Trace\b\s*/g, '')
+            .replace(/@Param\b\s*/g, '')
+            .replace(/@Local\b\s*/g, '')
+            .replace(/@Once\b\s*/g, '')
+            .replace(/@Event\b\s*/g, '')
+            .replace(/@Require\b\s*/g, '')
+            .replace(/@Computed\b\s*/g, '')
+            .replace(/@Monitor\([^)]*\)\s*/g, '');
+          return { format: 'module', source: stripTypeScriptTypes(source, { mode: 'transform' }), shortCircuit: true };
+        }
+        return next(url, context);
+      }
+    });
+  }
+
+  const testDir = pathMod.dirname(fileURLToPath(import.meta.url));
+  const targetAbs = pathMod.resolve(testDir, '../entry/src/main/ets', entryRelPath);
+  return await import(pathToFileURL(targetAbs).href);
+}
+
+function makeMockFeedHarness(options = {}) {
+  const manager = options.manager || 'mgr-1';
+  const conversationId = options.conversationId || 'conv/with slash';
+  const calls = [];
+  const state = { epoch: 1, blocked: new Set() };
+  const repository = {
+    owner: manager,
+    calls,
+    async call(path, method = 'GET', body = undefined, op = '', admit = undefined) {
+      calls.push({ path, method, body, op, admit });
+      return options.handler ? options.handler({ path, method, body, op, admit }) : {};
+    }
+  };
+  const { ResourceRow } = options.wireMod;
+  const row = new ResourceRow(conversationId, options.title || 'Main', 'conversation');
+  row.manager = manager;
+  const model = {
+    profile: { manager },
+    sessions: options.sessions || [],
+    machines: [],
+    scope() { return 'hub:' + manager; },
+    connectionGeneration() { return state.epoch; },
+    owns(generation, scope) { return generation === state.epoch && scope === this.scope(); },
+    target() { return JSON.stringify([this.scope(), row.kind, row.machine, row.id]); },
+    repo() { return repository; },
+    canApprove() { return true; },
+    operationBlocked(path) { return state.blocked.has(path); },
+    machineName(id) { return id; },
+    observeEvents() { return () => {}; }
+  };
+  return { model, row, repository, calls, state };
+}
+
+test('9. Bug 1-3: markPinnedCardOpened route + client_msg_id, version tick retention, status section extraction & stripLeadingStatus', async () => {
+  const wireMod = await loadWave38EtsModule('models/Wire.ets');
+  const feedMod = await loadWave38EtsModule('models/AssistantFeed.ets');
+  const { AssistantFeedModel } = feedMod;
+
+  // Bug 1: markPinnedCardOpened hits /views/<key>/actions?manager=<owner> with action='opened' & client_msg_id
+  const pinnedView = {
+    id: 'progress/1',
+    key: 'progress/1',
+    conversation: 'conv/with slash',
+    version: 1,
+    pin: 'top',
+    needs_look: true,
+    title: 'While you were away',
+    sections: [
+      { key: 'status', items: [{ type: 'text', text: 'Updated 18:45' }] },
+      { id: 'done', title: 'Done', items: [{ id: 'd1' }] },
+      { id: 'needs_you', title: 'Your call', items: [{ id: 'n1' }] }
+    ]
+  };
+  const h = makeMockFeedHarness({
+    wireMod,
+    handler: ({ path }) => {
+      if (path.includes('/feed?')) {
+        return {
+          items: [],
+          plans: {},
+          task_cards: [],
+          views: { 'progress/1': pinnedView },
+          view_actions: {},
+          view_blocks: [],
+          next_cursor: ''
+        };
+      }
+      if (path.includes('/actions')) return { ok: true };
+      return {};
+    }
+  });
+  const feed = new AssistantFeedModel();
+  await feed.open(h.model, h.row);
+
+  // Bug 3 (AssistantFeedModel.mergeViews): leading status stays at index 0 ahead of needs_you and done
+  const mergedTop = feed.views['progress/1'];
+  assert.ok(mergedTop);
+  assert.deepEqual(
+    mergedTop.sections.map((s) => s.key || s.id),
+    ['status', 'needs_you', 'done']
+  );
+
+  await feed.markPinnedCardOpened('progress/1');
+  const actionCall = h.repository.calls.find((c) => c.path.includes('/actions'));
+  assert.ok(actionCall, 'markPinnedCardOpened must post view action');
+  assert.equal(actionCall.method, 'POST');
+  assert.equal(
+    actionCall.path,
+    '/api/v1/assistant/conversations/conv%2Fwith%20slash/views/progress%2F1/actions?manager=mgr-1'
+  );
+  assert.equal(actionCall.body.action, 'opened');
+  assert.equal(typeof actionCall.body.client_msg_id, 'string');
+  assert.ok(actionCall.body.client_msg_id.length >= 8 && actionCall.body.client_msg_id.length <= 128);
+  assert.equal(feed.views['progress/1'].needs_look, false);
+
+  // Bug 2: PinnedProgressCard retains expanded across version bumps on the same card ID
+  assert.equal(pinnedModel.shouldResetPinnedExpanded('pin-1', 'pin-1'), false);
+  assert.equal(pinnedModel.shouldResetPinnedExpanded('', 'pin-1'), true);
+  assert.equal(pinnedModel.shouldResetPinnedExpanded('pin-1', 'pin-2'), true);
+  const pinnedCardSrc = readEts('components/PinnedProgressCard.ets');
+  assert.match(pinnedCardSrc, /lastPinnedId/);
+  assert.doesNotMatch(pinnedCardSrc, /current\.id\s*\+\s*':'\s*\+\s*String\(current\.version\)/);
+  assert.match(pinnedCardSrc, /withoutLeadingStatusView\(pinned\.view\)/);
+  assert.match(pinnedCardSrc, /stripLeadingStatus:\s*true/);
+
+  // Bug 3: selectPinnedTopView extracts sections[0] key==='status' text before flat fallbacks,
+  // orderTaskViewSections keeps leading status at index 0, and withoutLeadingStatus strips ONLY leading status.
+  const orderedWithLeadingStatus = pinnedModel.orderTaskViewSections([
+    { key: 'status', items: [{ type: 'text', text: 'Updated 18:45' }] },
+    { id: 'done', title: 'Done', items: [{ id: 'd1' }] },
+    { id: 'in_progress', title: 'In progress', items: [{ id: 'w1' }] },
+    { id: 'needs_you', title: 'Your call', items: [{ id: 'n1' }] }
+  ]);
+  assert.deepEqual(
+    orderedWithLeadingStatus.map((s) => s.key || s.id),
+    ['status', 'needs_you', 'in_progress', 'done']
+  );
+
+  const selectedWithLeadingStatus = pinnedModel.selectPinnedTopView({
+    'view-s': {
+      id: 'view-s',
+      conversation: 'conv-main',
+      version: 2,
+      pin: 'top',
+      needs_look: false,
+      title: 'While you were away',
+      status: 'Stale flat subtitle',
+      sections: [
+        { key: 'status', items: [{ type: 'text', text: 'Updated 18:45 from leading section' }] },
+        { id: 'needs_you', items: [{ id: 'n1' }] },
+        { key: 'status', id: 'non-leading', items: [{ type: 'text', text: 'Kept later section' }] }
+      ]
+    }
+  }, 'conv-main');
+  assert.ok(selectedWithLeadingStatus);
+  assert.equal(selectedWithLeadingStatus.status, 'Updated 18:45 from leading section');
+
+  const strippedView = pinnedModel.withoutLeadingStatusView(selectedWithLeadingStatus.view);
+  assert.equal(strippedView.sections.length, 2);
+  assert.equal(strippedView.sections[0].id, 'needs_you');
+  assert.equal(strippedView.sections[1].id, 'non-leading');
+
+  const viewCardSrc = readEts('components/AssistantViewCard.ets');
+  const extViewSrc = readEts('components/ExtensionView.ets');
+  assert.match(viewCardSrc, /@Param\s+stripLeadingStatus:\s*boolean\s*=\s*false/);
+  assert.match(extViewSrc, /@Param\s+stripLeadingStatus:\s*boolean\s*=\s*false/);
+  assert.match(extViewSrc, /this\.stripLeadingStatus/);
+});
+
+test('10. Bug 4: ModelFallbackCard Persona+session scope, Agent session RefusalNotice isolation, and EngineSwitch mid-exchange fix', () => {
+  // ConversationFallbackSlot enables both session & Persona conversation and passes working state
+  const fallbackSlotSrc = readEts('components/ConversationFallbackSlot.ets');
+  assert.match(fallbackSlotSrc, /if \(selected\.kind === 'session'\)/);
+  assert.match(fallbackSlotSrc, /if \(selected\.kind === 'conversation'\)/);
+  assert.match(fallbackSlotSrc, /selected\.kind !== 'session' && selected\.kind !== 'conversation'/);
+  assert.match(fallbackSlotSrc, /working:\s*this\.isWorking\(\)/);
+
+  // Conversation only folds model_refusal* onto ModelChangeDivider in Persona conversations
+  const convSrc = readEts('components/Conversation.ets');
+  assert.match(convSrc, /this\.model\.selected\.kind === 'conversation'\s*\?\s*this\.extractRefusalFallbackMeta\(line\)\s*:\s*undefined/);
+
+  // EngineSwitch Case A: notice arriving inside unanswered exchange [u1(Opus), u2, notice(Opus->Sonnet), a2(Sonnet)]
+  // folds refusal cleanly onto u2 without creating a spurious divider at notice (before: true)
+  const inExchange = engineSwitch.markModelChanges([
+    { id: 'u1', role: 'user', startsExchange: false, inFoldedRound: false, isSupervisionOrRecap: false, isUserNoticeOrImages: false, replyModel: '', replySeq: 0 },
+    { id: 'a1', role: 'assistant', startsExchange: false, inFoldedRound: false, isSupervisionOrRecap: false, isUserNoticeOrImages: false, replyModel: 'claude-opus-4-5', replySeq: 1 },
+    { id: 'u2', role: 'user', startsExchange: false, inFoldedRound: false, isSupervisionOrRecap: false, isUserNoticeOrImages: false, replyModel: '', replySeq: 2 },
+    {
+      id: 'n-mid',
+      role: 'system',
+      startsExchange: false,
+      inFoldedRound: false,
+      isSupervisionOrRecap: false,
+      isUserNoticeOrImages: false,
+      replyModel: '',
+      replySeq: 3,
+      refusalFallback: {
+        originalModel: 'claude-opus-4-5',
+        fallbackModel: 'claude-sonnet-4-5',
+        category: 'rate_limited',
+        subtype: 'model_refusal_fallback'
+      }
+    },
+    { id: 'a2', role: 'assistant', startsExchange: false, inFoldedRound: false, isSupervisionOrRecap: false, isUserNoticeOrImages: false, replyModel: 'claude-sonnet-4-5', replySeq: 4 }
+  ]);
+  assert.equal(inExchange.length, 1);
+  assert.equal(inExchange[0].id, 'mc-u2');
+  assert.equal(inExchange[0].lineIndex, 2);
+  assert.equal(inExchange[0].before, false);
+  assert.equal(inExchange[0].hasRefusal, true);
+  assert.equal(inExchange[0].mergedNoticeLineId, 'n-mid');
+
+  // EngineSwitch Case B: notice between completed turn & next user turn [u1(Opus), a1(Opus), notice, u2, a2(Sonnet)]
+  // renders once before notice and suppresses duplicate on u2
+  const betweenTurns = engineSwitch.markModelChanges([
+    { id: 'u1', role: 'user', startsExchange: false, inFoldedRound: false, isSupervisionOrRecap: false, isUserNoticeOrImages: false, replyModel: '', replySeq: 0 },
+    { id: 'a1', role: 'assistant', startsExchange: false, inFoldedRound: false, isSupervisionOrRecap: false, isUserNoticeOrImages: false, replyModel: 'claude-opus-4-5', replySeq: 1 },
+    {
+      id: 'n-between',
+      role: 'system',
+      startsExchange: false,
+      inFoldedRound: false,
+      isSupervisionOrRecap: false,
+      isUserNoticeOrImages: false,
+      replyModel: '',
+      replySeq: 2,
+      refusalFallback: {
+        originalModel: 'claude-opus-4-5',
+        fallbackModel: 'claude-sonnet-4-5',
+        category: 'quota_exhausted',
+        subtype: 'model_refusal_fallback'
+      }
+    },
+    { id: 'u2', role: 'user', startsExchange: false, inFoldedRound: false, isSupervisionOrRecap: false, isUserNoticeOrImages: false, replyModel: '', replySeq: 3 },
+    { id: 'a2', role: 'assistant', startsExchange: false, inFoldedRound: false, isSupervisionOrRecap: false, isUserNoticeOrImages: false, replyModel: 'claude-sonnet-4-5', replySeq: 4 }
+  ]);
+  assert.equal(betweenTurns.length, 1);
+  assert.equal(betweenTurns[0].id, 'mc-n-between');
+  assert.equal(betweenTurns[0].lineIndex, 2);
+  assert.equal(betweenTurns[0].before, true);
+  assert.equal(betweenTurns[0].hasRefusal, true);
+  assert.equal(betweenTurns[0].mergedNoticeLineId, 'n-between');
+
+  // EngineSwitch Case C: Bedrock & Vertex model normalization preserves equivalence
+  assert.equal(
+    engineSwitch.bareModel('us.anthropic.claude-sonnet-4-5-20250929-v1:0[1m]'),
+    'claude-sonnet-4-5[1m]'
+  );
+  assert.equal(engineSwitch.bareModel('claude-opus-4-5@20250514'), 'claude-opus-4-5');
+
+  // ModelFallbackCard joins all non-empty details & gates Switch back on returning/working
+  const cardSrc = readEts('components/ModelFallbackCard.ets');
+  assert.match(cardSrc, /@Param\s+working:\s*boolean\s*=\s*false/);
+  assert.match(cardSrc, /parts\.join\('\\n'\)/);
+  assert.match(cardSrc, /if\s*\([^)]*!this\.fallback\.returning/);
+  assert.match(cardSrc, /\.enabled\(!this\.busy && !this\.working\)/);
+});
+
+test('11. Bug 5: Exchange-level ReplyUsage aggregation, firstRound array check, and [1m] / Bedrock ID normalization', async () => {
+  const wave38Support = await loadWave38EtsModule('models/ConversationWave38Support.ets');
+
+  // Aggregate across thinking + non-Agent tool + deduplicated subagent report + partial narration + final answer
+  const items = [
+    { id: 'u-1', seq: 1, role: 'user', kind: 'text', text: 'Investigate' },
+    {
+      id: 't-1',
+      seq: 2,
+      role: 'assistant',
+      kind: 'thinking',
+      text: 'Checking...',
+      usage: { model: 'us.anthropic.claude-sonnet-4-5-20250929-v1:0[1m]', in: 1000, out: 100, cache_read: 50000, cache_write: 0 }
+    },
+    {
+      id: 'tool-read',
+      seq: 3,
+      role: 'assistant',
+      kind: 'tool_use',
+      tool_use_id: 'call-read',
+      name: 'Read',
+      usage: { model: 'claude-sonnet-4-5[1m]', in: 500, out: 200, cache_read: 0, cache_write: 0 }
+    },
+    {
+      id: 'sub-launch',
+      seq: 4,
+      role: 'assistant',
+      kind: 'tool_use',
+      tool_use_id: 'call-agent',
+      name: 'Agent',
+      usage: { report: true, id: 'sub-1', model: 'claude-haiku-4-5@20251001', in: 200, out: 50, cache_read: 0, cache_write: 0 }
+    },
+    {
+      id: 'sub-result',
+      seq: 5,
+      role: 'user',
+      kind: 'tool_result',
+      tool_use_id: 'call-agent',
+      usage: { report: true, id: 'sub-1', model: 'claude-haiku-4-5@20251001', in: 400, out: 80, cache_read: 1000, cache_write: 0 }
+    },
+    {
+      id: 'narr-1',
+      seq: 6,
+      role: 'assistant',
+      kind: 'text',
+      text: 'Almost done...',
+      usage: { model: 'claude-sonnet-4-5[1m]', in: 100, out: 40, cache_read: 0, cache_write: 0 }
+    },
+    {
+      id: 'a-final',
+      seq: 7,
+      role: 'assistant',
+      kind: 'text',
+      text: 'Root cause fixed.',
+      usage: { model: 'claude-sonnet-4-5[1m]', in: 300, out: 150, cache_read: 0, cache_write: 0 }
+    },
+    { id: 'dur-1', seq: 8, role: 'system', kind: 'turn_duration', turn_duration: { duration_ms: 2100 } },
+    { id: 'u-2', seq: 9, role: 'user', kind: 'text', text: 'Next question' },
+    {
+      id: 'a-2',
+      seq: 10,
+      role: 'assistant',
+      kind: 'text',
+      text: 'Done.',
+      usage: { model: 'claude-sonnet-4-5', in: 60000, out: 100, cache_read: 5000, cache_write: 0 }
+    }
+  ];
+
+  const lookup = wave38Support.computeMessageExchangeUsages(items);
+  assert.equal(lookup.byAnswerId.has('narr-1'), false, 'partial narration pill must be suppressed');
+  const firstAgg = lookup.byAnswerId.get('a-final');
+  assert.ok(firstAgg, 'final exchange answer must hold aggregated usage');
+  assert.equal(firstAgg.input, 2300); // 1000 + 500 + 400 (max sub-1) + 100 + 300
+  assert.equal(firstAgg.output, 570); // 100 + 200 + 80 + 40 + 150
+  assert.equal(firstAgg.cacheRead, 51000);
+  assert.equal(firstAgg.firstRound, true);
+  assert.equal(firstAgg.lowCache, false);
+  assert.equal(firstAgg.durationMs, 2100);
+  assert.equal(firstAgg.models.length, 2);
+
+  // resolveEffectiveReplyUsage clears stale item usage on non-answer narration while preserving aggregated answer usage
+  assert.equal(
+    wave38Support.resolveEffectiveReplyUsage(
+      { id: 'narr-1', itemId: 'narr-1', role: 'assistant', replyUsage: { input: 100, output: 40 } },
+      lookup
+    ),
+    null
+  );
+  assert.equal(
+    wave38Support.resolveEffectiveReplyUsage(
+      { id: 'a-final', itemId: 'a-final', role: 'assistant', replyUsage: { input: 300, output: 150 } },
+      lookup
+    )?.input,
+    2300
+  );
+  assert.equal(
+    wave38Support.resolveEffectiveReplyUsage(
+      { id: 'legacy-msg', role: 'assistant', replyUsage: { input: 42, output: 10 } },
+      lookup
+    )?.input,
+    42
+  );
+
+  // Round 2 has non-first uncached prompt > 50k -> lowCache: true
+  const secondAgg = lookup.byAnswerId.get('a-2');
+  assert.ok(secondAgg);
+  assert.equal(secondAgg.firstRound, false);
+  assert.equal(secondAgg.lowCache, true);
+
+  // Array-form rawUsage respects entry.first === true
+  const arrayFirst = diagnostics.parseReplyTokenUsage([
+    { model: 'claude-sonnet-4-5', in: 60000, out: 100, cache_read: 5000, cache_write: 0, first: true }
+  ]);
+  assert.ok(arrayFirst);
+  assert.equal(arrayFirst.firstRound, true);
+  assert.equal(arrayFirst.lowCache, false);
+
+  const arrayNonFirst = diagnostics.parseReplyTokenUsage([
+    { model: 'claude-sonnet-4-5', in: 60000, out: 100, cache_read: 5000, cache_write: 0 }
+  ]);
+  assert.ok(arrayNonFirst);
+  assert.equal(arrayNonFirst.firstRound, false);
+  assert.equal(arrayNonFirst.lowCache, true);
+
+  // [1m] & Bedrock/Vertex ID normalization + display preservation + base-catalog fallback
+  assert.equal(
+    diagnostics.bareDiagnosticModelId('us.anthropic.claude-sonnet-4-5-20250929-v1:0[1m]'),
+    'claude-sonnet-4-5[1m]'
+  );
+  assert.equal(
+    diagnostics.bareDiagnosticModelId('eu.anthropic.claude-opus-4-5-20251101@20251101'),
+    'claude-opus-4-5'
+  );
+  assert.equal(diagnostics.replyCostModelDisplayName('claude-sonnet-4-5[1m]'), 'Sonnet 4.5 (1M)');
+
+  const catalog = diagnostics.parseCatalogPricesResponse({
+    models: [
+      { id: 'claude-sonnet-4-5', price: { input: 3, output: 15, cache_read: 0.3, cache_write: 3.75 } },
+      { id: 'claude-haiku-4-5', price: { input: 1, output: 5, cache_read: 0.1, cache_write: 1.25 } }
+    ]
+  });
+  const multiVm = diagnostics.buildReplyCostViewModel(firstAgg, { isPersonaReply: true, catalogPrices: catalog });
+  assert.ok(multiVm.totalCostLabel && multiVm.totalCostLabel.startsWith('$'));
+  assert.equal(multiVm.modelCosts.length, 2);
+  assert.ok(multiVm.modelCosts.some((m) => m.displayName === 'Sonnet 4.5 (1M)'));
+  assert.ok(multiVm.modelCosts.some((m) => m.displayName === 'Haiku 4.5'));
+});
+
+test('12. Bug 6: Carryover failed status, openTodo supervised cross-origin, onForeground inline paste refresh, markdownCodeSelection UTF-16 offset', async () => {
+  // Carryover 'failed' localization across all 4 locales & mapping in AssistantCards.ets
+  for (const locale of ['base', 'en_US', 'zh_CN', 'ja_JP']) {
+    const table = Object.fromEntries(readResource(locale, 'wave38a_chat_polish.json').string.map((e) => [e.name, e.value]));
+    assert.ok(table.carryover_handover_status_failed && table.carryover_handover_status_failed.length > 0, `${locale} failed status`);
+  }
+  const cardsSrc = readEts('components/AssistantCards.ets');
+  assert.match(cardsSrc, /status === 'failed'[\s\S]{0,80}'carryover_handover_status_failed'/);
+  assert.match(cardsSrc, /status === 'failed'[\s\S]{0,40}Colors\.danger/);
+
+  // AssistantFeedModel.openTodo allows supervised cross-origin todos while rejecting non-supervised foreign ones
+  const wireMod = await loadWave38EtsModule('models/Wire.ets');
+  const feedMod = await loadWave38EtsModule('models/AssistantFeed.ets');
+  const { AssistantFeedModel } = feedMod;
+  const h = makeMockFeedHarness({
+    wireMod,
+    handler: ({ path }) => {
+      if (path.includes('/feed?')) {
+        return { items: [], plans: {}, task_cards: [], views: {}, view_actions: {}, view_blocks: [], next_cursor: '' };
+      }
+      if (path.includes('/todos?')) {
+        return {
+          todos: [
+            {
+              id: 'todo-sup',
+              manager: 'mgr-1',
+              origin: 'conv-other',
+              supervised: true,
+              title: 'Cross-origin supervised',
+              agents: [{ machine_id: 'mac-1', session_id: 'sess-1' }]
+            },
+            {
+              id: 'todo-foreign',
+              manager: 'mgr-1',
+              origin: 'conv-other',
+              supervised: false,
+              title: 'Foreign private',
+              agents: [{ machine_id: 'mac-1', session_id: 'sess-2' }]
+            }
+          ]
+        };
+      }
+      return {};
+    }
+  });
+  const feed = new AssistantFeedModel();
+  await feed.open(h.model, h.row);
+  assert.ok(feed.openTodo('todo-sup'), 'supervised cross-origin todo should open');
+  assert.equal(feed.openTodo('todo-foreign'), undefined, 'unsupervised foreign todo must still be blocked');
+
+  // NativeClipboardOffer.onForeground refreshes inline metadata when inlineComposerFocused === true
+  let pasteCount = 5;
+  let pasteHasImage = false;
+  const clipboardMod = await loadWave38EtsModule('platform/NativeClipboardOffer.ets', {
+    '@kit.AbilityKit': {},
+    '@kit.ArkData': {
+      preferences: {
+        async getPreferences() {
+          return {
+            getSync(_k, d) { return d; },
+            putSync() {},
+            async flush() {}
+          };
+        }
+      }
+    },
+    '@kit.BasicServicesKit': {
+      pasteboard: {
+        Pattern: { URL: 0, HTTP_URL: 1, EMAIL_ADDRESS: 2, NUMBER: 3, FLIGHT_NUMBER: 4 },
+        MIMETYPE_PIXELMAP: 'app/pixelmap',
+        getSystemPasteboard() {
+          return {
+            getChangeCount() { return pasteCount; },
+            hasDataSync() { return true; },
+            getMimeTypes() { return pasteHasImage ? ['app/pixelmap'] : ['text/plain']; },
+            async detectPatterns() { return []; },
+            async getData() {
+              return {
+                getPrimaryMimeType() { return pasteHasImage ? 'app/pixelmap' : 'text/plain'; },
+                getPrimaryText() { return 'hello'; }
+              };
+            }
+          };
+        }
+      }
+    }
+  });
+  const clip = new clipboardMod.NativeClipboardOfferWatcher();
+  clip.setInlineComposerFocus(true);
+  await clip.refreshInlineMetadata();
+  assert.equal(clip.inlineChangeCount, 5);
+  assert.equal(clip.inlineKind, 'text');
+
+  pasteCount = 6;
+  pasteHasImage = true;
+  await clip.onForeground({ machines: [], connected: true, demo: false, profile: { manager: 'mgr-1' } });
+  assert.equal(clip.inlineChangeCount, 6);
+  assert.equal(clip.inlineKind, 'image');
+
+  // markdownCodeSelection appends exact rendered shortened label so copy/quote UTF-16 offsets stay aligned
+  const selMd = 'Look at [src/auth/login.ts:42](src/auth/login.ts:42) and [src/pages/login.ts](src/pages/login.ts) 与`x` next.';
+  const selBlocks = markdownCore.parseMarkdown(selMd);
+  const shortLabels = markdownCore.collectMessageShortFileLabels(selBlocks, '/repo', false);
+  const renderedStripped = 'Look at auth/login.ts:42 and pages/login.ts 与x next.';
+  // +1 UTF-16 slot for the CJK gapBefore padding spacer between '与' and inline code 'x'
+  const selectionText = markdownCore.markdownCodeSelection(
+    selBlocks[0].inlines,
+    0,
+    renderedStripped.length + 1,
+    false,
+    '/repo',
+    false,
+    shortLabels,
+    false
+  );
+  assert.equal(selectionText, renderedStripped);
+  const nextStart = renderedStripped.indexOf('next.') + 1;
+  assert.equal(
+    markdownCore.markdownCodeSelection(
+      selBlocks[0].inlines,
+      nextStart,
+      renderedStripped.length + 1,
+      false,
+      '/repo',
+      false,
+      shortLabels,
+      false
+    ),
+    undefined
+  );
+  assert.equal(
+    markdownCore.markdownCodeSelection(
+      selBlocks[0].inlines,
+      renderedStripped.indexOf('auth/login.ts:42'),
+      renderedStripped.indexOf('x') + 2,
+      false,
+      '/repo',
+      false,
+      shortLabels,
+      false
+    ),
+    'auth/login.ts:42 and pages/login.ts 与x'
+  );
+  assert.equal(markdownCore.isOptionValuePrefix, undefined, 'unused export isOptionValuePrefix should be removed');
+
+  // Confirm Conversation.ets remains cleanly under the 7050-line budget
+  const convSrc = readEts('components/Conversation.ets');
+  assert.ok(convSrc.split('\n').length < 7050, `Conversation.ets line count ${convSrc.split('\n').length} >= 7050`);
+});

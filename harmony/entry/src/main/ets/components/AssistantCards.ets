@@ -1796,6 +1796,10 @@ export struct AssistantCards {
       .backgroundColor($r('sys.color.comp_background_tertiary'))
   }
 
+  private carryoverTodos(): readonly Record<string, Object>[] {
+    return this.feed.directoryTodos.length > 0 ? this.feed.directoryTodos : this.feed.todos;
+  }
+
   @Builder taskCarryover(item: Record<string, Object>) {
     Button({ type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL }) {
       Row({ space: Tokens.spaceS }) {
@@ -1811,7 +1815,7 @@ export struct AssistantCards {
         .borderRadius(Tokens.radiusControl)
 
         Column({ space: 2 }) {
-          Text(projectCarryoverTask(item, this.feed.todos).title || tr('carryover_handover_title'))
+          Text(projectCarryoverTask(item, this.carryoverTodos()).title || tr('carryover_handover_title'))
             .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
             .minFontScale(Tokens.typeMinScale('secondary'))
             .maxFontScale(Tokens.typeMaxScale('secondary'))
@@ -1832,18 +1836,26 @@ export struct AssistantCards {
               .maxFontScale(Tokens.typeMaxScale('caption'))
               .fontColor(Colors.tertiary)
             Text(tr(
-              projectCarryoverTask(item, this.feed.todos).status === 'done'
+              projectCarryoverTask(item, this.carryoverTodos()).status === 'done'
                 ? 'carryover_handover_status_done'
-                : projectCarryoverTask(item, this.feed.todos).status === 'needs_you'
-                  ? 'carryover_handover_status_waiting'
-                  : projectCarryoverTask(item, this.feed.todos).status === 'working'
-                    ? 'carryover_handover_status_running'
-                    : 'carryover_handover_status_starting'
+                : projectCarryoverTask(item, this.carryoverTodos()).status === 'failed'
+                  ? 'carryover_handover_status_failed'
+                  : projectCarryoverTask(item, this.carryoverTodos()).status === 'needs_you'
+                    ? 'carryover_handover_status_waiting'
+                    : projectCarryoverTask(item, this.carryoverTodos()).status === 'working'
+                      ? 'carryover_handover_status_running'
+                      : 'carryover_handover_status_starting'
             ))
               .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
               .minFontScale(Tokens.typeMinScale('caption'))
               .maxFontScale(Tokens.typeMaxScale('caption'))
-              .fontColor(projectCarryoverTask(item, this.feed.todos).status === 'needs_you' ? Colors.needs : Colors.secondary)
+              .fontColor(
+                projectCarryoverTask(item, this.carryoverTodos()).status === 'failed'
+                  ? Colors.danger
+                  : projectCarryoverTask(item, this.carryoverTodos()).status === 'needs_you'
+                    ? Colors.needs
+                    : Colors.secondary
+              )
               .maxLines(1)
           }
         }
@@ -1869,12 +1881,12 @@ export struct AssistantCards {
       radius: Tokens.radiusCard
     })
     .constraintSize({ minHeight: Tokens.touch })
-    .enabled(!!projectCarryoverTask(item, this.feed.todos).todoId)
+    .enabled(!!projectCarryoverTask(item, this.carryoverTodos()).todoId)
     .accessibilityText(
-      (projectCarryoverTask(item, this.feed.todos).title || tr('carryover_handover_title')) + ' · ' + tr('carryover_handover_title')
+      (projectCarryoverTask(item, this.carryoverTodos()).title || tr('carryover_handover_title')) + ' · ' + tr('carryover_handover_title')
     )
     .onClick(() => {
-      const summary = projectCarryoverTask(item, this.feed.todos);
+      const summary = projectCarryoverTask(item, this.carryoverTodos());
       if (summary.machineId && summary.sessionId) {
         const listed = this.model.sessions.find((row: ResourceRow) =>
           row.machine === summary.machineId && (row.session || row.id) === summary.sessionId

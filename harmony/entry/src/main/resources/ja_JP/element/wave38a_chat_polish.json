@@ -21,6 +21,7 @@
     { "name": "carryover_handover_status_running", "value": "実行中" },
     { "name": "carryover_handover_status_waiting", "value": "対応が必要" },
     { "name": "carryover_handover_status_done", "value": "完了" },
+    { "name": "carryover_handover_status_failed", "value": "失敗" },
     { "name": "carryover_handover_status_starting", "value": "起動中" },
     { "name": "reply_cost_title", "value": "リクエスト詳細" },
     { "name": "reply_cost_estimated", "value": "定価ベースの概算" },

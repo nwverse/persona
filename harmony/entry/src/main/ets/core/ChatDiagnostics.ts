@@ -6,6 +6,7 @@
  * - Previous / Next user turn jump index
  */
 
+import type { TranscriptItem } from './Domain.ts';
 import { TokenFormat } from './TokenFormat.ts';
 
 export type ContextDiagnosticTier = 'ok' | 'warn' | 'danger';
@@ -109,22 +110,26 @@ const LOW_CACHE_MIN_INPUT = 50_000;
 const LOW_CACHE_MAX_HIT = 0.2;
 
 export function bareDiagnosticModelId(raw: string): string {
-  const id = (raw || '').trim();
-  const slash = id.lastIndexOf('/');
-  const withoutProvider = slash >= 0 ? id.slice(slash + 1) : id;
-  return withoutProvider.replace(/-\d{8}$/, '').replace(/\[1m\]$/i, '');
+  const trimmed = (raw || '').trim();
+  const slash = trimmed.lastIndexOf('/');
+  let s = slash >= 0 ? trimmed.slice(slash + 1) : trimmed;
+  s = s.replace(/^(?:[a-z]+\.)?anthropic\./i, '');
+  s = s.replace(/@[^@]*$/, '');
+  s = s.replace(/-v\d+:\d+(?=(?:\[[^\]]*\])?$)/i, '');
+  s = s.replace(/-\d{8}(?=(?:\[[^\]]*\])?$)/, '');
+  return s || trimmed;
 }
 
 export function replyCostModelDisplayName(raw: string): string {
   const id = (raw || '').trim();
   if (!id || id === '<synthetic>') return '';
   const base = bareDiagnosticModelId(id);
-  const claude = /^claude-([a-z]+)-(\d+)(?:-(\d+))?/i.exec(base);
+  const claude = /^claude-([a-z]+)((?:-\d{1,2})*)(?:\[1m\])?$/i.exec(base);
   if (claude) {
     const family = claude[1].charAt(0).toUpperCase() + claude[1].slice(1).toLowerCase();
-    const version = claude[3] ? claude[2] + '.' + claude[3] : claude[2];
-    const suffix = /\[1m\]$/i.test(id) ? ' (1M)' : '';
-    return family + ' ' + version + suffix;
+    const version = claude[2].split('-').filter((p: string) => !!p).join('.');
+    const suffix = /\[1m\]$/i.test(base) ? ' (1M)' : '';
+    return [family, version].filter((p: string) => !!p).join(' ') + suffix;
   }
   if (/^gpt-/i.test(base)) {
     return 'GPT-' + base.slice(4);
@@ -324,7 +329,10 @@ export function parseReplyTokenUsage(rawUsage: Object | null | undefined): Reply
   if (Array.isArray(rawUsage)) {
     for (const entry of rawUsage as Object[]) {
       const obj = asObj(entry);
-      if (obj) list.push(obj);
+      if (obj) {
+        if (obj['first'] === true) firstRound = true;
+        list.push(obj);
+      }
     }
   } else {
     const obj = asObj(rawUsage);
@@ -341,7 +349,10 @@ export function parseReplyTokenUsage(rawUsage: Object | null | undefined): Reply
       if (nestedEntries) {
         for (const entry of nestedEntries) {
           const itemObj = asObj(entry);
-          if (itemObj) list.push(itemObj);
+          if (itemObj) {
+            if (itemObj['first'] === true) firstRound = true;
+            list.push(itemObj);
+          }
         }
       } else {
         list.push(obj);
@@ -544,17 +555,29 @@ export function buildReplyCostViewModel(
   const prices = options.catalogPrices;
   const rawModelCosts: { model: string; cost: number }[] = [];
   let costComplete = usage.models.length > 0;
+  const lookupPrice = (id: string): ModelListPrice | null | undefined => {
+    if (!prices || !id) return undefined;
+    if (prices.has(id)) return prices.get(id);
+    if (/\[1m\]$/i.test(id)) {
+      const baseId = id.slice(0, -4);
+      if (prices.has(baseId)) return prices.get(baseId);
+    }
+    return undefined;
+  };
   for (let i = 0; i < usage.models.length; i++) {
     const m = usage.models[i];
     const effectiveModelId = bareDiagnosticModelId(m.model || options.fallbackModel || '');
     const explicit = m.costUsd;
-    const fromCatalog = prices && effectiveModelId ? computeModelCostUsd(m, prices.get(effectiveModelId)) : null;
+    const fromCatalog = effectiveModelId ? computeModelCostUsd(m, lookupPrice(effectiveModelId)) : null;
     const resolvedCost = explicit !== null ? explicit : fromCatalog;
     if (resolvedCost === null) {
       costComplete = false;
     } else if (resolvedCost > 0) {
       const key = effectiveModelId || m.model;
-      const existing = rawModelCosts.find((item) => item.model === key);
+      let existing: { model: string; cost: number } | undefined = undefined;
+      for (let j = 0; j < rawModelCosts.length; j++) {
+        if (rawModelCosts[j].model === key) { existing = rawModelCosts[j]; break; }
+      }
       if (existing) existing.cost += resolvedCost;
       else rawModelCosts.push({ model: key, cost: resolvedCost });
     }
@@ -700,4 +723,386 @@ export function findAdjacentUserTurnIndex(
     if (userIndices[i] > currentFirstVisible) return userIndices[i];
   }
   return userIndices[userIndices.length - 1];
+}
+
+export interface ExchangeReplyUsageLookup {
+  readonly byAnswerId: ReadonlyMap<string, ReplyTokenUsage>;
+  readonly rawItemIds: ReadonlySet<string>;
+}
+
+interface OrderedTranscriptEntry {
+  item: TranscriptItem;
+  offset: number;
+}
+
+interface ExchangeSegmentAcc {
+  entry: string;
+  userIDs: string[];
+  items: TranscriptItem[];
+  ownEntries: Record<string, Object>[];
+  reportEntries: Record<string, Object>[];
+  answerID: string;
+  durationMs: number;
+  first: boolean;
+}
+
+interface ExchangeReportAcc {
+  id: string;
+  model: string;
+  fast: boolean;
+  input: number;
+  output: number;
+  cacheRead: number;
+  cacheWrite: number;
+  cacheWrite1h: number;
+  costUsd: number | null;
+  k: number;
+  launched: boolean;
+}
+
+function itemBlockPart(id: string): number {
+  const hash = id.lastIndexOf('#');
+  if (hash < 0) return 0;
+  const parsed = Number(id.slice(hash + 1));
+  return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : 0;
+}
+
+function orderTranscriptForUsage(items: readonly TranscriptItem[]): TranscriptItem[] {
+  const entries: OrderedTranscriptEntry[] = items.map((item: TranscriptItem, offset: number): OrderedTranscriptEntry => ({
+    item,
+    offset
+  }));
+  entries.sort((a: OrderedTranscriptEntry, b: OrderedTranscriptEntry): number => {
+    const seqA = typeof a.item.seq === 'number' ? a.item.seq : 0;
+    const seqB = typeof b.item.seq === 'number' ? b.item.seq : 0;
+    if (seqA !== seqB) return seqA - seqB;
+    const partA = itemBlockPart(a.item.id || '');
+    const partB = itemBlockPart(b.item.id || '');
+    if (partA !== partB) return partA - partB;
+    return a.offset - b.offset;
+  });
+  return entries.map((e: OrderedTranscriptEntry): TranscriptItem => e.item);
+}
+
+function itemToolCallId(item: TranscriptItem): string {
+  const raw = item.tool_use_id ?? item.toolUseId;
+  return typeof raw === 'string' ? raw : '';
+}
+
+function extractUsageRows(raw: Object | undefined): Record<string, Object>[] {
+  if (!raw) return [];
+  if (Array.isArray(raw)) {
+    const rows: Record<string, Object>[] = [];
+    for (let i = 0; i < raw.length; i++) {
+      const rec = asObj(raw[i] as Object);
+      if (rec) rows.push(rec);
+    }
+    return rows;
+  }
+  const single = asObj(raw);
+  return single ? [single] : [];
+}
+
+function itemUsageEntries(item: TranscriptItem, wantReports: boolean): Record<string, Object>[] {
+  const foldObj = asObj(item.fold as Object | undefined);
+  const directRows = extractUsageRows((item as Object as Record<string, Object>)['usage']);
+  const foldRows = foldObj ? extractUsageRows(foldObj['usage']) : [];
+  const allRows = directRows.concat(foldRows);
+  const out: Record<string, Object>[] = [];
+  for (let i = 0; i < allRows.length; i++) {
+    const row = allRows[i];
+    if ((row['report'] === true) === wantReports) out.push(row);
+  }
+  return out;
+}
+
+function isViewFeedbackOnlyItem(item: TranscriptItem): boolean {
+  if (item.role !== 'user' || item.kind !== 'text' || typeof item.text !== 'string') return false;
+  if (!item.text.includes('<persona-view-errors')) return false;
+  const stripped = item.text.replace(/<persona-view-errors\b[^>]*>[\s\S]*?<\/persona-view-errors>\s*/g, '');
+  return stripped.trim().length === 0;
+}
+
+function isTurnInterruptItem(item: TranscriptItem): boolean {
+  const rec = item as Object as Record<string, Object>;
+  return item.kind === 'notice' && !rec['task'] && typeof item.text === 'string' && item.text.includes('中断');
+}
+
+function isWakeItem(item: TranscriptItem): boolean {
+  if (item.wake !== true) return false;
+  if (item.kind === 'notice') return true;
+  if (item.kind === 'tool_result') {
+    const taskObj = asObj((item as Object as Record<string, Object>)['task']);
+    return asStr(taskObj?.['kind']) === 'agent';
+  }
+  return false;
+}
+
+function isUserUsageMessage(item: TranscriptItem): boolean {
+  if (item.role !== 'user') return false;
+  if (item.kind === 'text') return true;
+  return item.kind === 'image' && !itemToolCallId(item);
+}
+
+function launchedTaskIdFromText(text: string | undefined): string {
+  if (typeof text !== 'string' || !text) return '';
+  const m = /(?:running in background with ID:?|agentId:|Monitor started \(task:?|moved to the background \(ID:?)\s*([A-Za-z0-9_-]+)/.exec(text);
+  return m ? m[1] : '';
+}
+
+function collectTaskCallOwners(items: readonly TranscriptItem[]): Map<string, string> {
+  const byTask = new Map<string, string>();
+  for (let i = 0; i < items.length; i++) {
+    const it = items[i];
+    const rec = it as Object as Record<string, Object>;
+    const taskObj = asObj(rec['task']);
+    const call = itemToolCallId(it) || asStr(taskObj?.['tool_use_id']);
+    if (!call) continue;
+    const taskId = asStr(taskObj?.['task_id']) || (it.kind === 'tool_result' ? launchedTaskIdFromText(it.text) : '');
+    if (taskId) byTask.set(taskId, call);
+  }
+  const calls = new Map<string, string>();
+  for (let i = 0; i < items.length; i++) {
+    const it = items[i];
+    const rec = it as Object as Record<string, Object>;
+    const taskObj = asObj(rec['task']);
+    if (!taskObj || !it.id) continue;
+    const mapped = byTask.get(asStr(taskObj['task_id'])) || '';
+    const call = itemToolCallId(it) || asStr(taskObj['tool_use_id']) || mapped;
+    if (call) calls.set(it.id, call);
+  }
+  return calls;
+}
+
+function collectAttachedAgentNoticeIds(items: readonly TranscriptItem[], calls: ReadonlyMap<string, string>): Set<string> {
+  const launches = new Set<string>();
+  for (let i = 0; i < items.length; i++) {
+    const it = items[i];
+    const rec = it as Object as Record<string, Object>;
+    const toolName = asStr(rec['tool_name']);
+    if (it.kind === 'tool_use' && (toolName === 'Agent' || toolName === 'Task')) {
+      const callId = itemToolCallId(it);
+      if (callId) launches.add(callId);
+    }
+  }
+  const attached = new Set<string>();
+  for (let i = 0; i < items.length; i++) {
+    const it = items[i];
+    const rec = it as Object as Record<string, Object>;
+    const taskObj = asObj(rec['task']);
+    if (it.kind === 'notice' && asStr(taskObj?.['kind']) === 'agent' && it.id) {
+      const call = calls.get(it.id);
+      if (call && launches.has(call)) attached.add(it.id);
+    }
+  }
+  return attached;
+}
+
+/**
+ * Aggregates full-exchange token usage across work steps, thinking, `fold.usage`, narration,
+ * subagent `report: true` updates (deduplicated by `id`), and `first: true` round marking
+ * (`TurnUsage.swift:357-524`, `item.go:431`), keyed by each exchange's final `answerID`.
+ */
+export function aggregateExchangeReplyUsages(items: readonly TranscriptItem[]): ExchangeReplyUsageLookup {
+  const rawItemIds = new Set<string>();
+  for (let i = 0; i < items.length; i++) {
+    if (items[i].id) rawItemIds.add(items[i].id);
+  }
+  if (items.length === 0) {
+    return { byAnswerId: new Map<string, ReplyTokenUsage>(), rawItemIds };
+  }
+
+  const ordered = orderTranscriptForUsage(items);
+  const calls = collectTaskCallOwners(ordered);
+  const attached = collectAttachedAgentNoticeIds(ordered, calls);
+  const segs: ExchangeSegmentAcc[] = [];
+
+  for (let i = 0; i < ordered.length; i++) {
+    const it = ordered[i];
+    if ((it.id && attached.has(it.id)) || isViewFeedbackOnlyItem(it)) continue;
+    if (isUserUsageMessage(it)) {
+      const hash = (it.id || '').indexOf('#');
+      const entry = hash >= 0 ? it.id.slice(0, hash) : (it.id || '');
+      const open = segs.length > 0 ? segs[segs.length - 1] : undefined;
+      if (open && open.entry === entry && open.items.length === 0) {
+        if (it.id) open.userIDs.push(it.id);
+      } else {
+        segs.push({
+          entry,
+          userIDs: it.id ? [it.id] : [],
+          items: [],
+          ownEntries: [],
+          reportEntries: [],
+          answerID: '',
+          durationMs: 0,
+          first: false
+        });
+      }
+      continue;
+    }
+    if (segs.length === 0 || isWakeItem(it)) {
+      segs.push({
+        entry: '',
+        userIDs: [],
+        items: [],
+        ownEntries: [],
+        reportEntries: [],
+        answerID: '',
+        durationMs: 0,
+        first: false
+      });
+    }
+    const currentSeg = segs[segs.length - 1];
+    currentSeg.items.push(it);
+    const own = itemUsageEntries(it, false);
+    for (let uIdx = 0; uIdx < own.length; uIdx++) {
+      currentSeg.ownEntries.push(own[uIdx]);
+    }
+    if (it.kind === 'turn_duration') {
+      const td = asObj((it as Object as Record<string, Object>)['turn_duration']);
+      const dMs = td ? asNonNegInt(td['duration_ms']) : 0;
+      if (dMs > 0) currentSeg.durationMs = dMs;
+    }
+    if (it.role === 'assistant' && it.kind === 'text' && typeof it.text === 'string' && it.text.trim().length > 0 && it.id) {
+      currentSeg.answerID = it.id;
+    }
+  }
+
+  // Place deduplicated `report: true` entries onto their launching exchange segment (`placeReports`).
+  let hasAnyReports = false;
+  for (let i = 0; i < ordered.length; i++) {
+    if (itemUsageEntries(ordered[i], true).length > 0) { hasAnyReports = true; break; }
+  }
+  if (hasAnyReports && segs.length > 0) {
+    const at = new Map<string, number>();
+    const ownKey = (id: string, k: number): void => {
+      if (id && !at.has(id)) at.set(id, k);
+    };
+    const lastResult = new Map<string, string>();
+    for (let i = 0; i < ordered.length; i++) {
+      const it = ordered[i];
+      if (it.kind === 'tool_result' && it.id) {
+        const call = itemToolCallId(it);
+        if (call) lastResult.set(call, it.id);
+      }
+    }
+    for (let k = 0; k < segs.length; k++) {
+      const seg = segs[k];
+      for (let u = 0; u < seg.userIDs.length; u++) ownKey(seg.userIDs[u], k);
+      const leadingWakeId = seg.userIDs.length === 0 && seg.items.length > 0 && isWakeItem(seg.items[0]) ? seg.items[0].id : '';
+      for (let m = 0; m < seg.items.length; m++) {
+        const it = seg.items[m];
+        if (isTurnInterruptItem(it) || it.kind === 'turn_duration' || it.kind === 'tool_result') continue;
+        if (leadingWakeId && it.id === leadingWakeId) continue;
+        if (it.kind === 'text' && (!it.text || it.text.trim().length === 0)) continue;
+        if (it.id) ownKey(it.id, k);
+        if (it.kind === 'tool_use') {
+          const call = itemToolCallId(it);
+          if (call) {
+            ownKey('call:' + call, k);
+            const resultId = lastResult.get(call);
+            if (resultId) ownKey(resultId, k);
+          }
+        }
+      }
+      if (seg.answerID) ownKey(seg.answerID, k);
+    }
+
+    const reports = new Map<string, ExchangeReportAcc>();
+    const reportOrder: string[] = [];
+    let here = 0;
+    for (let i = 0; i < ordered.length; i++) {
+      const it = ordered[i];
+      if (it.id) {
+        const owned = at.get(it.id);
+        if (owned !== undefined) here = owned;
+      }
+      const list = itemUsageEntries(it, true);
+      if (list.length === 0) continue;
+      let launch: number | undefined = undefined;
+      const rec = it as Object as Record<string, Object>;
+      const taskObj = asObj(rec['task']);
+      const callCandidates = [itemToolCallId(it), asStr(taskObj?.['tool_use_id']), it.id ? (calls.get(it.id) || '') : ''];
+      for (let c = 0; c < callCandidates.length; c++) {
+        const call = callCandidates[c];
+        if (!call) continue;
+        const targetK = at.get('call:' + call);
+        if (targetK !== undefined) { launch = targetK; break; }
+      }
+      for (let r = 0; r < list.length; r++) {
+        const u = list[r];
+        const repId = asStr(u['id']);
+        if (!repId) continue;
+        const repModel = asStr(u['model']);
+        const repFast = u['fast'] === true;
+        const bucketKey = repId + '\n' + repModel + '\n' + (repFast ? '1' : '0');
+        let acc = reports.get(bucketKey);
+        if (!acc) {
+          acc = {
+            id: repId,
+            model: repModel,
+            fast: repFast,
+            input: 0,
+            output: 0,
+            cacheRead: 0,
+            cacheWrite: 0,
+            cacheWrite1h: 0,
+            costUsd: null,
+            k: here,
+            launched: false
+          };
+          reports.set(bucketKey, acc);
+          reportOrder.push(bucketKey);
+        }
+        acc.input = Math.max(acc.input, asNonNegInt(u['in'] ?? u['input']));
+        acc.output = Math.max(acc.output, asNonNegInt(u['out'] ?? u['output']));
+        acc.cacheRead = Math.max(acc.cacheRead, asNonNegInt(u['cache_read'] ?? u['cacheRead']));
+        acc.cacheWrite = Math.max(acc.cacheWrite, asNonNegInt(u['cache_write'] ?? u['cacheWrite']));
+        acc.cacheWrite1h = Math.max(acc.cacheWrite1h, asNonNegInt(u['cache_write_1h'] ?? u['cacheWrite1h']));
+        const rCost = asNonNegFloat(u['cost_usd'] ?? u['estimated_cost'] ?? u['cost']);
+        if (rCost !== null) acc.costUsd = acc.costUsd === null ? rCost : Math.max(acc.costUsd, rCost);
+        if (launch !== undefined && (!acc.launched || launch < acc.k)) {
+          acc.k = launch;
+          acc.launched = true;
+        }
+      }
+    }
+
+    for (let r = 0; r < reportOrder.length; r++) {
+      const acc = reports.get(reportOrder[r]);
+      if (!acc || acc.k < 0 || acc.k >= segs.length) continue;
+      const entryObj: Record<string, Object> = {};
+      if (acc.model) entryObj['model'] = acc.model as Object;
+      entryObj['in'] = acc.input as Object;
+      entryObj['out'] = acc.output as Object;
+      entryObj['cache_read'] = acc.cacheRead as Object;
+      entryObj['cache_write'] = acc.cacheWrite as Object;
+      entryObj['cache_write_1h'] = acc.cacheWrite1h as Object;
+      if (acc.fast) entryObj['fast'] = true as Object;
+      if (acc.costUsd !== null) entryObj['cost_usd'] = acc.costUsd as Object;
+      segs[acc.k].reportEntries.push(entryObj);
+    }
+  }
+
+  for (let i = 0; i < segs.length; i++) {
+    if (segs[i].ownEntries.length > 0 || segs[i].reportEntries.length > 0) {
+      segs[i].first = true;
+      break;
+    }
+  }
+
+  const byAnswerId = new Map<string, ReplyTokenUsage>();
+  for (let i = 0; i < segs.length; i++) {
+    const seg = segs[i];
+    if (!seg.answerID) continue;
+    const combined = seg.ownEntries.concat(seg.reportEntries);
+    if (combined.length === 0) continue;
+    const envelope: Record<string, Object> = {};
+    envelope['entries'] = combined as Object;
+    if (seg.first) envelope['first'] = true as Object;
+    if (seg.durationMs > 0) envelope['duration_ms'] = seg.durationMs as Object;
+    const parsed = parseReplyTokenUsage(envelope as Object);
+    if (parsed) byAnswerId.set(seg.answerID, parsed);
+  }
+  return { byAnswerId, rawItemIds };
 }

@@ -21,6 +21,7 @@
     { "name": "carryover_handover_status_running", "value": "Running" },
     { "name": "carryover_handover_status_waiting", "value": "Needs attention" },
     { "name": "carryover_handover_status_done", "value": "Done" },
+    { "name": "carryover_handover_status_failed", "value": "Failed" },
     { "name": "carryover_handover_status_starting", "value": "Starting" },
     { "name": "reply_cost_title", "value": "Request details" },
     { "name": "reply_cost_estimated", "value": "Estimated at list prices" },

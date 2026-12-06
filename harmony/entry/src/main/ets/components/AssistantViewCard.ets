@@ -21,6 +21,7 @@ export struct AssistantViewCard {
   @Require @Param cardKey: string;
   @Param active: boolean = false;
   @Param showTitle: boolean = true;
+  @Param stripLeadingStatus: boolean = false;
   @Event onLink: (address: string) => void = (_address: string): void => {};
   @Event onOpenResource: (address: string) => void = (_address: string): void => {};
   @Local presentation: AssistantViewModel | undefined = undefined;
@@ -267,7 +268,8 @@ export struct AssistantViewCard {
         }.width('100%').alignItems(HorizontalAlign.Start)
       } else {
         ExtensionView({ model: this.presentation, compact: true, active: this.effectiveActive(), showTitle: false,
-          unified: true, onLink: (address: string) => this.onLink(address) })
+          unified: true, stripLeadingStatus: this.stripLeadingStatus && this.presentation.pageStack.length === 0,
+          onLink: (address: string) => this.onLink(address) })
         if (!this.hasContent(this.presentation.view) && this.presentation.fallbackText) {
           Text(this.presentation.fallbackText)
             .fontSize(Tokens.typeSize('bodyReading', this.env.isCompactSlab))

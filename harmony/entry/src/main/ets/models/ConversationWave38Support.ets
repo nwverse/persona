@@ -4,10 +4,16 @@ import { Wire } from './Wire';
 import type { ClientModel } from './ClientModel';
 import type { ChatAttachments } from './ChatAttachments';
 import {
+  aggregateExchangeReplyUsages,
   collectReplyModelCatalogIds,
-  ModelListPrice,
   parseCatalogPricesResponse
 } from '../core/ChatDiagnostics';
+import type {
+  ExchangeReplyUsageLookup,
+  ModelListPrice,
+  ReplyTokenUsage
+} from '../core/ChatDiagnostics';
+import type { TranscriptItem } from '../core/Domain';
 import type { ChatMessage } from './Wire';
 import type { InlinePasteOffer } from '../core/ComposerPastePrompt';
 import { mergeDroppedTextIntoDraft } from '../core/DragDropPayload';
@@ -53,16 +59,34 @@ export function extractUnifiedDropRecords(data: unifiedDataChannel.UnifiedData |
   return extracted;
 }
 
+export function computeMessageExchangeUsages(rawItems: readonly TranscriptItem[]): ExchangeReplyUsageLookup {
+  return aggregateExchangeReplyUsages(rawItems);
+}
+
+export function resolveEffectiveReplyUsage(
+  message: ChatMessage,
+  lookup: ExchangeReplyUsageLookup | null
+): ReplyTokenUsage | null {
+  if (!message || message.role !== 'assistant') return null;
+  const itemKey = message.itemId || message.id;
+  if (lookup && itemKey && lookup.rawItemIds.has(itemKey)) {
+    return lookup.byAnswerId.get(itemKey) ?? null;
+  }
+  return message.replyUsage;
+}
+
 export function collectMissingReplyCatalogIds(
   messages: readonly ChatMessage[],
   cachedPrices: Map<string, ModelListPrice | null>,
-  inFlightIds: Set<string>
+  inFlightIds: Set<string>,
+  lookup: ExchangeReplyUsageLookup | null = null
 ): string[] {
   const missing: string[] = [];
   for (let i = 0; i < messages.length; i++) {
     const msg = messages[i];
-    if (!msg.replyUsage) continue;
-    const ids = collectReplyModelCatalogIds(msg.replyUsage, msg.replyModel);
+    const usage = resolveEffectiveReplyUsage(msg, lookup);
+    if (!usage) continue;
+    const ids = collectReplyModelCatalogIds(usage, msg.replyModel);
     for (let j = 0; j < ids.length; j++) {
       const id = ids[j];
       if (!cachedPrices.has(id) && !inFlightIds.has(id) && !missing.includes(id)) {
