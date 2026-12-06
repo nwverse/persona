@@ -81,7 +81,9 @@ func testNode(t testing.TB) (*Node, string) {
 	// would exit before the bootstrap handshake, surfacing as "runner bootstrap: ... sock.boot: use of closed
 	// network connection"). Use a short absolute temp root so AF_UNIX socket paths stay within the platform limit
 	// even for long conversation ids; tests that need a specific directory override n.dir afterwards.
-	dir, err := os.MkdirTemp("/tmp", "persona-node-test-")
+	// Use the OS temp root (short on Linux/macOS; MkdirTemp adds a private random suffix) rather than a hard-coded
+	// /tmp so the helper is cross-platform.
+	dir, err := os.MkdirTemp("", "persona-node-test-")
 	if err != nil {
 		t.Fatal(err)
 	}

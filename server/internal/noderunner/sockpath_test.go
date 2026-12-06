@@ -32,6 +32,9 @@ func TestRunnerRootKeepsConventionalLayout(t *testing.T) {
 // limit (100 bytes) with a 105-byte bootstrap path must still move to the mirror, and the mirrored bootstrap path
 // must fit the safe limit.
 func TestRunnerRootFallsBackWhenBootSocketExceedsSafeLen(t *testing.T) {
+	// Pin a short XDG runtime root so the preference path and the length assertion are stable regardless of the
+	// test process's HOME or the gate environment.
+	t.Setenv("XDG_RUNTIME_DIR", "/run/user/1000")
 	conv := "c" // single-char id keeps the length arithmetic exact
 	// For conv "c": <dataDir>/run/runners/c.sock has len(dataDir)+19; set it to exactly 100 -> dataDir is 81 chars.
 	dataDir := strings.Repeat("d", 81)
@@ -44,6 +47,9 @@ func TestRunnerRootFallsBackWhenBootSocketExceedsSafeLen(t *testing.T) {
 	root := runnerRoot(dataDir, conv)
 	if root == conventionalRoot(dataDir) {
 		t.Fatal("expected the short mirror root when the .sock.boot path exceeds the safe limit")
+	}
+	if !strings.HasPrefix(root, "/run/user/1000/") {
+		t.Fatalf("mirror root %q should prefer the pinned XDG_RUNTIME_DIR", root)
 	}
 	socket, _, err := paths(dataDir, conv)
 	if err != nil {
