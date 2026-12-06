@@ -7,7 +7,6 @@ import { getCachedTaskDetail, type TaskSummary } from "../../features/tasks";
 import { t } from "../../i18n";
 import { parseTodoBoardSectionKey, type TodoBoardProjection } from "../../lib/todo-board-wire";
 import { Button, cx, IconButton, PageLoading } from "../../ui/atoms";
-import { CountBadge } from "../../ui/CountBadge";
 import { Empty } from "../../ui/Empty";
 import { ErrorNotice } from "../../ui/ErrorNotice";
 import { Icon } from "../../ui/icons";
