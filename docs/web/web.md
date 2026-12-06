@@ -2247,6 +2247,8 @@ CLAUDE.md requires links to open inside the App; on the web the browser itself i
 - **An assistant Inbox row's Timeline**: its received entry goes to the conversation and has no separate ⌄ (its text is the body above, #9930). ⌘ / Ctrl / middle-click on any link leaves it to the browser to open a new tab.
 - **Selecting text**: after selecting in the reader, "Add as context" and "AI edit" float up. The first adds a context capsule above the active input box (sent as `<persona-context>` with the next message);
   the second sends immediately once you fill in the request (`<persona-context kind="edit">` + the request, body format same as iOS). The active input box is the one most recently mounted or focused that can send; when the page has none, it goes to the Persona main chat.
+  A selected Feishu passage carries its document identity and the reader's revision when available. If the gateway does not provide a revision, the browser can identify the snapshot by its SHA-256, not by a Feishu version number.
+  `block_id` is included only when both ends of the selection are in the same valid block. Across blocks, or in a Markdown export without block IDs, it is omitted. This is private context; it never posts a Feishu comment.
   Code is in `src/lib/links.ts`, `src/views/link/`, `src/views/chat/Composer.tsx` (capsule and assembly).
 
 ### Linked hubs (several hubs)
@@ -2474,6 +2476,13 @@ expand to its open tasks and their Agents, like a pinned direction. Turning it o
 **New To verify drawer** (#24095) is a browser-local experiment outside the seen-tracking catalog, off by default.
 Turning it on immediately gives the main chat's To verify drawer more room, puts the selected task's summary and
 deliverables first, and keeps the review actions in reach. Turning it off restores the original drawer.
+
+**Clearer task reviews** (#24097, `web/src/lib/labs-review-report.ts`) is off by default and applies only in the current
+browser. Once saved, it explains who handles reviews, shows the existing check count in the Assistant tray and opens task
+conversations with a short preview of the latest report. The tray describes a current reply only for tasks assigned to
+that conversation. Other rows use the task's review state. Turning the trial off restores the previous tray and full
+report behavior immediately. Use feedback on the clarity of the tray and access to full reports to decide whether to
+make the trial the default or remove it.
 
 See [PRINCIPLES.md](../design/PRINCIPLES.md#reversible-rollout-for-existing-ui-interaction-changes) for which existing UI interaction changes require a reversible switch and which are exempt. Labs is the single source of truth for the **3-stage Labs lifecycle**:
 
