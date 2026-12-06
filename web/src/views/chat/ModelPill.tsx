@@ -23,6 +23,7 @@ import { launcherTitle } from "../../lib/provider-names";
 import { executionMachineId } from "../../lib/mesh";
 import { ASSISTANT_MODEL_PICK_FEATURE, ASSISTANT_START_SERVICE_TIER_FEATURE, assistantModelHost, assistantPickKey, assistantPillView, assistantSetup, canonicalLauncher, findAssistantLauncher, type AssistantChat } from "../../lib/assistant-models";
 import { isExecutionProviderId } from "../../lib/execution-id";
+import { isMainFirstScreenPending, whenFirstMessages } from "../../lib/first-screen-gate";
 import {
   agentCatalogScope, assistantCatalogScope, assistantLaunchers, machineLauncherList, modelList, pendingView, pillView, readAgentLauncherNames, readAssistantLaunchers, readForPanel, readModels, readMainDefault, mainDefault, readSuperviseDefault, sessionModelHost, useRevisionReread, sessionSwitches, superviseDefault, useModelLists, currentModelRow, type PillSetup,
 } from "../../lib/session-models";
@@ -342,14 +343,17 @@ export const AssistantModelPill = memo(function AssistantModelPill({ session, ma
   // Read the defaults and launchers once the request can name the effective manager.
   useEffect(() => {
     if (!mid || !scope) return;
-    void readAssistantLaunchers(mid);
-    if (isMain) void readMainDefault(mid);
-    if (supervisor) void readSuperviseDefault(mid);
+    return whenFirstMessages(() => {
+      void readAssistantLaunchers(mid);
+      if (isMain) void readMainDefault(mid);
+      if (supervisor) void readSuperviseDefault(mid);
+    });
   }, [mid, scope, supervisor, isMain]);
   // A long-open page must still show the effective Main chat model after a hub-side change (#6542): a push that moves
   // this conversation's revision re-reads the picker, so the pill can't keep an old model the hub no longer resolves.
   // Once per turn: the revision moves with every write while the turn streams (useRevisionReread).
   useRevisionReread(session, Boolean(mid && scope), () => {
+    if (isMainFirstScreenPending()) return;
     const read = readAssistantLaunchers(mid, { again: true });
     if (isMain) void readMainDefault(mid, { again: true });
     if (supervisor) void readSuperviseDefault(mid, { again: true });
@@ -387,7 +391,10 @@ export const AssistantModelPill = memo(function AssistantModelPill({ session, ma
     if (!startSpeedTier(currentModelRow(list.models, setup.model), speedId(tier))) pickServiceTier(undefined);
   }, [key, mid, session, catalogLauncher, realCatalogLauncher, modelHost, setup.model, tier, startServiceTier, version]);
   useEffect(() => {
-    if (mid && scope && realCatalogLauncher) void readModels(mid, catalogLauncher, { purpose: "assistant", first: true, host: modelHost });
+    if (!mid || !scope || !realCatalogLauncher) return;
+    return whenFirstMessages(() => {
+      void readModels(mid, catalogLauncher, { purpose: "assistant", first: true, host: modelHost });
+    });
   }, [mid, scope, catalogLauncher, realCatalogLauncher, modelHost]);
   const [anchor, setAnchor] = useState<HTMLElement | null>(null);
   const button = useRef<HTMLButtonElement>(null);

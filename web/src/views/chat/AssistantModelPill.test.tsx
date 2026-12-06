@@ -901,3 +901,67 @@ it("never fetches /launchers/execution:... models or quota when a session holds 
   await flush();
   expect(calls.some((c) => c.url.includes("/launchers/execution"))).toBe(false);
 });
+
+describe("the model pill on a cold main conversation", () => {
+  let gate: typeof import("../../lib/first-screen-gate");
+  let ColdPill: typeof AssistantModelPill;
+  const launcherReads = () => calls.filter((c) => c.url.includes(`/machines/${mid()}/launchers`)).map((c) => c.url);
+  const release = () => act(async () => gate.openFirstScreenGate());
+  const draw = (session = chat()) => act(async () => root.render(<ColdPill session={session} />));
+
+  beforeEach(async () => {
+    vi.resetModules();
+    await import("../../i18n/test-setup");
+    gate = await import("../../lib/first-screen-gate");
+    const store = await import("../../lib/store");
+    const managers = await import("../../lib/manager-choice");
+    ({ AssistantModelPill: ColdPill } = await import("./ModelPill"));
+    Object.assign(store.getState(), { assistant: getState().assistant, features: getState().features });
+    managers.setRosterDefault(BUILTIN_MANAGER);
+    gate.openFirstScreenGateForRoute({ name: "persona" });
+  });
+
+  afterEach(async () => {
+    act(() => root.render(null));
+    await release();
+  });
+
+  it("waits for the first messages before reading the launchers, default and model list", async () => {
+    await draw();
+    expect(launcherReads()).toEqual([]);
+
+    await release();
+    expect(launcherReads()).toEqual(expect.arrayContaining([
+      expect.stringMatching(/\/launchers\?purpose=assistant$/),
+      expect.stringContaining("/launchers?purpose=assistant.main"),
+      expect.stringContaining("/launchers/claude/models"),
+    ]));
+  });
+
+  it("keeps waiting when a revision first arrives on the session row", async () => {
+    const session = chat();
+    await draw(session);
+    expect(launcherReads()).toEqual([]);
+    await draw({ ...session, rev: 7 });
+    expect(launcherReads()).toEqual([]);
+  });
+
+  it("reads the launchers immediately when the user opens the panel", async () => {
+    await draw();
+    expect(launcherReads()).toEqual([]);
+
+    await act(() => pill().click());
+    expect(gate.isMainFirstScreenPending()).toBe(true);
+    expect(launcherReads()).toContainEqual(expect.stringMatching(/\/launchers\?purpose=assistant$/));
+    await act(async () => vi.dynamicImportSettled());
+  });
+
+  it("cancels pending reads when the pill unmounts", async () => {
+    await draw();
+    expect(launcherReads()).toEqual([]);
+
+    act(() => root.render(null));
+    await release();
+    expect(launcherReads()).toEqual([]);
+  });
+});

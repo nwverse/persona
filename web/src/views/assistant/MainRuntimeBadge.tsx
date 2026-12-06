@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { api } from "../../lib/api";
+import { whenFirstMessages } from "../../lib/first-screen-gate";
 import { ownerHeaders, useChosenManager, useShownManager } from "../../lib/manager-choice";
 import { mainRuntimeSummary, type MainExecution } from "../../lib/main-runtime";
 import { useStore } from "../../lib/store";
@@ -33,9 +34,10 @@ function useMainExecution(main: string | undefined, machine: string | undefined)
       }
     };
     const visible = () => { if (document.visibilityState === "visible") void load(); };
-    void load();
+    const cancel = whenFirstMessages(() => { void load(); });
     document.addEventListener("visibilitychange", visible);
     return () => {
+      cancel();
       controller.abort();
       if (timer) clearTimeout(timer);
       document.removeEventListener("visibilitychange", visible);

@@ -1,6 +1,8 @@
 // @vitest-environment jsdom
 // What the main conversation still needs (docs/assistant/onboarding.md 4.4, 5.1, 5.2): which step the card shows, what the send
 // button says, a refused start's card, a turn's model error that the user must fix.
+import { createElement, act } from "react";
+import { createRoot } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { getState } from "./store";
 import { ApiError, setToken } from "./api";
@@ -490,4 +492,35 @@ describe("asking again", () => {
     expect(currentReadiness()).toBeNull();
     expect(readinessPending()).toBe(true);
   });
+});
+
+it.each(["persona", "settings"] as const)("reads readiness at the right time on the %s route", async (route) => {
+  vi.resetModules();
+  const gate = await import("./first-screen-gate");
+  const { getState } = await import("./store");
+  const { useReadiness, resetReadiness } = await import("./readiness");
+  Object.assign(getState(), { features: ["assistant_readiness"] });
+  gate.openFirstScreenGateForRoute({ name: route });
+
+  const fetcher = vi.fn(async () => Response.json(ready("full", [step("computer", "ok")])));
+  vi.stubGlobal("fetch", fetcher);
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const root = createRoot(document.createElement("div"));
+  function Probe() {
+    useReadiness();
+    return null;
+  }
+  try {
+    act(() => root.render(createElement(Probe)));
+    expect(fetcher).toHaveBeenCalledTimes(route === "persona" ? 0 : 1);
+
+    await act(async () => gate.openFirstScreenGate());
+    expect(fetcher.mock.calls).toHaveLength(1);
+    expect(fetcher).toHaveBeenCalledWith(expect.stringMatching(/\/assistant\/readiness$/), expect.anything());
+  } finally {
+    act(() => root.unmount());
+    gate.openFirstScreenGate();
+    resetReadiness();
+    vi.unstubAllGlobals();
+  }
 });
