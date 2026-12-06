@@ -5,6 +5,8 @@
   "opening_tab": "正在打开…",
   "still_opening": "仍在打开…",
   "still_opening_detail": "{computer} 的响应比平时慢。",
+  "still_checking": "仍在检查你的电脑…",
+  "still_checking_detail": "有的电脑响应比平时慢。",
   "retry": "重试",
   "open_failed": "无法在 {computer} 上打开 Shell",
   "read_failed": "无法读取 {computer} 上的终端",

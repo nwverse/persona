@@ -5,6 +5,8 @@
   "opening_tab": "開いています…",
   "still_opening": "まだ開いています…",
   "still_opening_detail": "{computer} の応答にいつもより時間がかかっています。",
+  "still_checking": "まだコンピューターを確認しています…",
+  "still_checking_detail": "応答にいつもより時間がかかっているコンピューターがあります。",
   "retry": "再試行",
   "open_failed": "{computer} でシェルを開けませんでした",
   "read_failed": "{computer} のターミナルを読み取れませんでした",

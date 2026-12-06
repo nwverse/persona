@@ -23,6 +23,8 @@ import {
   pruneOpenings,
   readRecency,
   resolveHome,
+  retryReuse,
+  settledListing,
   terminalKey,
   writeRecency,
   type HomeOpening,
@@ -35,7 +37,7 @@ import { onNodeChanged, setKnownTree } from "../../lib/node-palette";
 import { openPanel } from "../../lib/panel";
 import { href, navigate, type Route } from "../../lib/router";
 import { useHomeShells } from "../../lib/shell-entry";
-import { useStore } from "../../lib/store";
+import { refresh as refreshStore, useStore } from "../../lib/store";
 import { usePanes, type Listing } from "../../lib/terminal-panes";
 import { buildTerminalTree, paneCwd, sameTerminal, type OpenTerminal, type TermSpace } from "../../lib/terminals";
 import type { Machine } from "../../lib/types";
@@ -140,21 +142,26 @@ export function ShellPage({ route, onToggleSidebar }: { route: ShellRoute; onTog
   useEffect(() => () => void (onComputer.current = undefined), []);
 
   const attempts = useRef(0);
-  const latest = useRef(new Map<string, number>());
+  // per computer, the requests whose answer the page still takes: the last one asked, and a slow one its Retry asked
+  // again (the first of them to answer is used, so a "+" and its Retry never show two new tabs)
+  const live = useRef(new Map<string, Set<number>>());
   const open = useCallback(
-    async (on: string, reuse: boolean, at?: string) => {
+    async (on: string, reuse: boolean, at?: string, again?: number) => {
       const attempt = ++attempts.current;
-      latest.current.set(on, attempt);
+      const taken = again !== undefined && live.current.get(on)?.has(again) ? live.current.get(on)! : new Set<number>();
+      taken.add(attempt);
+      live.current.set(on, taken);
       const asked: HomeOpening = { attempt, reuse, ...(at !== undefined && { at }) };
       setOpening((o) => ({ ...o, [on]: asked }));
       try {
         const res = await api<{ terminal: string }>(`/machines/${enc(on)}/panes`, { method: "POST", json: { home: true, reuse } });
         await reload([on]); // the strip lists it, and the page does not take it for gone
-        if (latest.current.get(on) !== attempt) return;
+        if (live.current.get(on) !== taken || !taken.has(attempt)) return;
+        taken.clear(); // answered: the other one's answer, when it comes, is not used
         setOpening((o) => ({ ...o, [on]: { ...asked, opened: res.terminal } }));
         if (onComputer.current === on) navigate({ name: "shell", mid: on, id: res.terminal }, true);
       } catch (e) {
-        if (latest.current.get(on) !== attempt) return;
+        if (live.current.get(on) !== taken || !taken.delete(attempt) || taken.size) return; // the other one may still answer
         const kind = openFailure(e instanceof ApiError ? e.status : undefined, e instanceof ApiError ? e.code : undefined);
         setOpening((o) => ({ ...o, [on]: { ...asked, error: { kind, text: errorText(e) } } }));
       }
@@ -227,15 +234,24 @@ export function ShellPage({ route, onToggleSidebar }: { route: ShellRoute; onTog
   const computer = mid ? name(mid) : "";
   const canAdd = Boolean(mid && r && (r.kind === "show" || r.kind === "create" || r.kind === "closed") && !pendingOpen);
   const add = () => mid && canAdd && void open(mid, false, shownId);
-  // Retry asks what failed or is slow again: the last shell, or a new tab after "+"
-  const retryOpen = () => mid && void open(mid, out?.reuse ?? true, shownId);
+  // Retry asks what failed again (the last shell, or a new tab after "+"); a slow one is asked again for the last shell,
+  // whichever answers first is shown (retryReuse)
+  const retryOpen = () => mid && void open(mid, out ? retryReuse(out) : true, shownId, out && !out.error && !out.opened ? out.attempt : undefined);
+  // while no computer is chosen yet: read again every online one whose terminals are not read yet (and the hub's lists,
+  // before they came)
+  const recheck = () => {
+    if (!r) void refreshStore().catch(() => {});
+    const unread = targets.filter((m) => m.online && !settledListing(listing[m.id])).map((m) => m.id);
+    if (unread.length) void reload(unread);
+  };
   const pick = (id: string) => id !== mid && navigate({ name: "shell", mid: id });
   const current = shells.find((s) => s.id === shown?.id);
 
   const switcher = (big: boolean) => (
     <ComputerSwitch machines={targets} current={mid} listing={listing} rec={rec} name={name} onPick={pick} big={big} />
   );
-  const strip = (big: boolean) => <Strip mid={mid} shells={shells} shownId={shown?.id} pending={pendingOpen || (!shown && waitKey !== null)} big={big} />;
+  // "Opening…" in the strip only on a chosen computer (none is while the computers are read)
+  const strip = (big: boolean) => <Strip mid={mid} shells={shells} shownId={shown?.id} pending={pendingOpen || (!shown && mid !== undefined && waitKey !== null)} big={big} />;
   const plus = (big: boolean) => (
     <IconButton icon="plus" label={t("terminal-shellpage.new")} onClick={add} disabled={!canAdd} size={big ? 44 : 28} iconSize={big ? 18 : 15} />
   );
@@ -255,11 +271,11 @@ export function ShellPage({ route, onToggleSidebar }: { route: ShellRoute; onTog
       <Icon name={out.error ? "warning" : "info"} size={13} className="shrink-0 text-ink-3" />
       <span className="min-w-0 flex-1 basis-48 break-words">{out.error ? openError(out.error, computer) : t("terminal-shellpage.still_opening")}</span>
       {out.error?.kind === "outdated" ? (
-        <Button size="sm" tone="secondary" icon="machine" onClick={() => navigate({ name: "machine", mid: mid! })}>
+        <Button size="sm" tone="secondary" icon="machine" className="pointer-coarse:min-h-11" onClick={() => navigate({ name: "machine", mid: mid! })}>
           {t("terminal-shellpage.open_computer", { computer })}
         </Button>
       ) : out.error?.kind !== "forbidden" && (
-        <Button size="sm" tone="secondary" icon="retry" onClick={retryOpen}>
+        <Button size="sm" tone="secondary" icon="retry" className="pointer-coarse:min-h-11" onClick={retryOpen}>
           {t("terminal-shellpage.retry")}
         </Button>
       )}
@@ -310,7 +326,7 @@ export function ShellPage({ route, onToggleSidebar }: { route: ShellRoute; onTog
           <div className="absolute inset-0 flex flex-col">
             <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
               <State r={r} waited={waited} out={out} computer={computer} name={name} machines={targets} listing={listing}
-                onRetryOpen={retryOpen} onReload={() => mid && void reload([mid])} onNew={add} onPick={pick} />
+                onRetryOpen={retryOpen} onReload={() => mid && void reload([mid])} onRecheck={recheck} onNew={add} onPick={pick} />
             </div>
             {bar && <div data-toast-clear className="shrink-0">{bar}</div>}
           </div>
@@ -328,7 +344,7 @@ function openError(e: NonNullable<HomeOpening["error"]>, computer: string): stri
 }
 
 /** What the page says where no shell is on screen yet (super rule 5: each wait and each failure says what it is). */
-function State({ r, waited, out, computer, name, machines, listing, onRetryOpen, onReload, onNew, onPick }: {
+function State({ r, waited, out, computer, name, machines, listing, onRetryOpen, onReload, onRecheck, onNew, onPick }: {
   r: Resolution | null;
   waited: 0 | 1 | 2;
   out: HomeOpening | undefined;
@@ -338,16 +354,20 @@ function State({ r, waited, out, computer, name, machines, listing, onRetryOpen,
   listing: Record<string, Listing>;
   onRetryOpen: () => void;
   onReload: () => void;
+  /** Read again the computers not read yet (no computer chosen). */
+  onRecheck: () => void;
   onNew: () => void;
   onPick: (mid: string) => void;
 }) {
   const adding = useAddComputer();
-  const toMachines = <Button onClick={() => navigate({ name: "machines" })}>{t("sidebar.nav_machines")}</Button>;
+  // a finger's reach on a touch screen, as the pick buttons and the bottom bar have
+  const reach = "pointer-coarse:min-h-11";
+  const toMachines = <Button className={reach} onClick={() => navigate({ name: "machines" })}>{t("sidebar.nav_machines")}</Button>;
   const toComputer = (mid: string) => (
-    <Button icon="machine" onClick={() => navigate({ name: "machine", mid })}>{t("terminal-shellpage.open_computer", { computer })}</Button>
+    <Button icon="machine" className={reach} onClick={() => navigate({ name: "machine", mid })}>{t("terminal-shellpage.open_computer", { computer })}</Button>
   );
   const retry = (onClick: () => void) => (
-    <Button icon="retry" onClick={onClick}>{t("terminal-shellpage.retry")}</Button>
+    <Button icon="retry" className={reach} onClick={onClick}>{t("terminal-shellpage.retry")}</Button>
   );
   // a request of the page's that failed, said with what to do: update Persona there, nothing (403), or Retry it
   const failed = (mid: string) =>
@@ -358,14 +378,20 @@ function State({ r, waited, out, computer, name, machines, listing, onRetryOpen,
     ) : out?.error ? (
       <Empty icon="warning" title={t("terminal-shellpage.open_failed", { computer })} detail={out.error.text} action={retry(onRetryOpen)} />
     ) : null;
-  const waiting = (label: string, onRetry: () => void) =>
+  // a wait, said after SAY_MS and with Retry after SLOW_MS: a shell being opened, or (no computer chosen yet, `checking`)
+  // the computers being read
+  const waiting = (label: string, onRetry: () => void, checking = false) =>
     waited === 2 ? (
-      <Empty icon="terminal" title={t("terminal-shellpage.still_opening")} detail={computer ? t("terminal-shellpage.still_opening_detail", { computer }) : undefined} action={retry(onRetry)} />
+      checking ? (
+        <Empty icon="machine" title={t("terminal-shellpage.still_checking")} detail={r ? t("terminal-shellpage.still_checking_detail") : undefined} action={retry(onRetry)} />
+      ) : (
+        <Empty icon="terminal" title={t("terminal-shellpage.still_opening")} detail={computer ? t("terminal-shellpage.still_opening_detail", { computer }) : undefined} action={retry(onRetry)} />
+      )
     ) : waited === 1 ? (
       <div className="flex flex-1 items-center justify-center p-6"><Loading label={label} /></div>
     ) : null;
 
-  if (!r) return waiting(t("common.loading"), onReload);
+  if (!r) return waiting(t("common.loading"), onRecheck, true);
   switch (r.kind) {
     case "hub_outdated":
       return <Empty icon="terminal" title={t("terminal-shellpage.hub_outdated_title")} detail={t("terminal-shellpage.hub_outdated_detail")} />;
@@ -390,7 +416,7 @@ function State({ r, waited, out, computer, name, machines, listing, onRetryOpen,
           action={
             <div className="flex flex-wrap justify-center gap-2">
               {capable.map((m) => (
-                <Button key={m.id} icon="machine" onClick={() => onPick(m.id)} className="pointer-coarse:min-h-11">
+                <Button key={m.id} icon="machine" onClick={() => onPick(m.id)} className={reach}>
                   {name(m.id)}
                 </Button>
               ))}
@@ -400,7 +426,7 @@ function State({ r, waited, out, computer, name, machines, listing, onRetryOpen,
       );
     }
     case "reading":
-      return waiting(t("common.loading"), onReload);
+      return waiting(t("terminal-shellpage.reason_reading"), onRecheck, true);
     case "unknown":
       return <Empty icon="machine" title={t("terminal-shellpage.unknown_title")} detail={t("terminal-shellpage.unknown_detail")} action={toMachines} />;
     case "offline":
@@ -421,7 +447,7 @@ function State({ r, waited, out, computer, name, machines, listing, onRetryOpen,
       // a new one that failed is said here too, with Retry asking for a new one again
       return failed(r.mid) ?? (
         <Empty icon="terminal" title={t("terminal-shellpage.closed_title")} detail={t("terminal-shellpage.closed_detail", { computer })}
-          action={<Button tone="primary" icon="plus" busy={Boolean(out && !out.error && !out.opened)} onClick={onNew}>{t("terminal-shellpage.new")}</Button>} />
+          action={<Button tone="primary" icon="plus" className={reach} busy={Boolean(out && !out.error && !out.opened)} onClick={onNew}>{t("terminal-shellpage.new")}</Button>} />
       );
     case "create":
     case "show":

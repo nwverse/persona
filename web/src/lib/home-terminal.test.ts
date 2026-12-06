@@ -8,6 +8,7 @@ import {
   inHomeSpace,
   isPlainShell,
   listsTerminal,
+  machineShellTarget,
   noteShown,
   openFailure,
   parseRecency,
@@ -15,6 +16,8 @@ import {
   readRecency,
   recencyKey,
   resolveHome,
+  retryReuse,
+  settledListing,
   terminalKey,
   writeRecency,
   MAX_RECENT_COMPUTERS,
@@ -25,8 +28,9 @@ import {
 import { buildTerminalTree, type PaneHostDTO, type PanesResponse } from "./terminals";
 import { termSpaceNode } from "./node-menu-model";
 
-/** A computer's listing whose herdr keeps a home space ("~", role home) holding a shell tab, an agent tab, a second shell
- *  tab and a stopped Agent's terminal, beside an ordinary workspace. */
+/** A computer's listing whose herdr keeps a home space (role home, labelled "Persona ~/" by the node) holding a shell tab,
+ *  an agent tab, a second shell tab and a stopped Agent's terminal, beside an ordinary workspace and one herdr itself
+ *  labels "~" (started in the home folder), which is an ordinary one too. */
 function listing(o: { home?: boolean; ability?: boolean; shells?: boolean } = {}): PanesResponse {
   const { home = true, ability = true, shells = true } = o;
   const host: PaneHostDTO = {
@@ -35,9 +39,14 @@ function listing(o: { home?: boolean; ability?: boolean; shells?: boolean } = {}
     control: true,
     new_tab: true,
     ...(ability && { abilities: { home_space: true } }),
-    workspaces: [{ id: "w1", label: "persona", number: 1 }, ...(home ? [{ id: "w9", label: "~", number: 2, role: "home" }] : [])],
+    workspaces: [
+      { id: "w1", label: "~", number: 1 },
+      { id: "w2", label: "persona", number: 2 },
+      ...(home ? [{ id: "w9", label: "Persona ~/", number: 3, role: "home" }] : []),
+    ],
     tabs: [
       { id: "w1:t1", workspace_id: "w1", label: "shell", number: 1 },
+      { id: "w2:t1", workspace_id: "w2", label: "shell", number: 1 },
       ...(home && shells
         ? [
             { id: "w9:t3", workspace_id: "w9", label: "logs", number: 3 },
@@ -49,6 +58,7 @@ function listing(o: { home?: boolean; ability?: boolean; shells?: boolean } = {}
     ],
     panes: [
       { pane: "w1:p1", terminal: "pane:w1:p1", tab_id: "w1:t1", workspace_id: "w1", title: "zsh" },
+      { pane: "w2:p1", terminal: "pane:w2:p1", tab_id: "w2:t1", workspace_id: "w2", title: "zsh" },
       ...(home && shells
         ? [
             { pane: "w9:p5", terminal: "pane:w9:p5", tab_id: "w9:t3", workspace_id: "w9", title: "tail", foreground: "tail" },
@@ -121,12 +131,27 @@ describe("the home space in a listing", () => {
   });
 
   it("never names the space by the node's own label, and never renames it (the node knows it by that name)", () => {
-    const [other, home] = buildTerminalTree({ hosts: [{ ...listing().hosts[0]!, abilities: { home_space: true, rename: true } }] }, []);
+    const [tilde, other, home] = buildTerminalTree({ hosts: [{ ...listing().hosts[0]!, abilities: { home_space: true, rename: true } }] }, []);
     expect(home.home).toBe(true);
     expect(home.label).toBe("我的终端");
-    expect(home.label).not.toBe("~");
     expect(termSpaceNode("a", home, true).abilities?.rename).toBe(false);
     expect(termSpaceNode("a", other, true).abilities?.rename).toBe(true);
+    // herdr's own "~" (a workspace started in the home folder) is known by no role: an ordinary space, renamed as any
+    expect([tilde.label, tilde.home, termSpaceNode("a", tilde, true).abilities?.rename]).toEqual(["~", undefined, true]);
+    expect(homeShells(listing()).map((s) => s.id)).not.toContain("pane:w1:p1");
+    expect(inHomeSpace(listing(), "pane:w1:p1")).toBe(false);
+  });
+
+  it("sends a computer's page to the Terminal page only where that computer keeps My terminals", () => {
+    expect(machineShellTarget(true, listing())).toBe("shell");
+    expect(machineShellTarget(true, listing({ home: false }))).toBe("shell"); // the space comes with the first shell
+    // before its listing is read, on an older node, with only other terminal apps, or none: its shells, as before
+    expect(machineShellTarget(true, undefined)).toBe("shells");
+    expect(machineShellTarget(true, listing({ ability: false }))).toBe("shells");
+    expect(machineShellTarget(true, otherEngine("orca"))).toBe("shells");
+    expect(machineShellTarget(true, { hosts: [] })).toBe("shells");
+    // an older hub opens no home-space shells, whatever the node says
+    expect(machineShellTarget(false, listing())).toBe("shells");
   });
 });
 
@@ -296,6 +321,20 @@ describe("what /shell opens", () => {
     expect(pruneOpenings(many, "a", "pane:w9:p5")).toBe(many);
     expect(pruneOpenings(many, "b", undefined)).toBe(many);
     expect(pruneOpenings(many, "b", "pane:w9:p5")).toEqual({ a: out });
+  });
+
+  it("retries a failed request as it was, and a slow one for the last shell, so a slow \"+\" leaves one new tab", () => {
+    expect(retryReuse({ reuse: false, error: { kind: "other", text: "x" } })).toBe(false);
+    expect(retryReuse({ reuse: true, error: { kind: "other", text: "x" } })).toBe(true);
+    expect(retryReuse({ reuse: false })).toBe(true);
+    expect(retryReuse({ reuse: true })).toBe(true);
+  });
+
+  it("knows which computers' listings are still out", () => {
+    expect(settledListing(undefined)).toBe(false);
+    expect(settledListing({})).toBe(false);
+    expect(settledListing({ error: "offline" })).toBe(true);
+    expect(settledListing({ data: listing() })).toBe(true);
   });
 
   it("names the failures of opening a shell", () => {

@@ -5,6 +5,8 @@
   "opening_tab": "Opening…",
   "still_opening": "Still opening…",
   "still_opening_detail": "{computer} is taking longer than usual to answer.",
+  "still_checking": "Still checking your computers…",
+  "still_checking_detail": "Some of them are taking longer than usual to answer.",
   "retry": "Retry",
   "open_failed": "Couldn't open a shell on {computer}",
   "read_failed": "Couldn't read the terminals on {computer}",

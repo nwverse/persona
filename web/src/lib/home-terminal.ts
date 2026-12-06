@@ -92,6 +92,13 @@ export function homeUnavailable(resp: PanesResponse | undefined): HomeUnavailabl
   return opens.length ? "other_engine" : "no_engine";
 }
 
+/** Where a computer's page sends its terminal button: the Terminal page (`/shell/<mid>`) once the hub opens My terminals
+ *  (`hub`) and that computer's listing says a host there keeps them; else its shells as before (an older hub or node,
+ *  only other terminal apps, or a listing not read yet), so the button never leads to a page that cannot open one. */
+export function machineShellTarget(hub: boolean, resp: PanesResponse | undefined): "shell" | "shells" {
+  return hub && homeHost(resp) ? "shell" : "shells";
+}
+
 // ── what this browser used last ──────────────────────────
 
 /** The computers this browser opened a shell on, the last first, and the shell it showed last on each. Only ids are kept,
@@ -210,7 +217,8 @@ export type Resolution =
 
 export const terminalKey = (mid: string, id: string) => `${mid}\n${id}`;
 
-const settled = (l: HomeListing | undefined) => Boolean(l && (l.data || l.error));
+/** A computer's listing has answered (with its terminals, or with why it could not be read). */
+export const settledListing = (l: HomeListing | undefined) => Boolean(l && (l.data || l.error));
 
 /**
  * What `/shell[/<mid>[/<id>]]` shows. The address's computer, else the one this browser used last (when it is offline
@@ -229,7 +237,7 @@ export function resolveHome(i: ResolveInput): Resolution {
     if (!i.computers.length) return { kind: "no_computers" };
     const online = i.computers.filter((c) => c.online);
     if (!online.length) return { kind: "none_online" };
-    if (online.some((c) => !settled(i.listings[c.id]))) return { kind: "reading" };
+    if (online.some((c) => !settledListing(i.listings[c.id]))) return { kind: "reading" };
     const capable = online.filter((c) => homeHost(i.listings[c.id]?.data));
     if (capable.length > 1) return { kind: "pick" };
     // none can yet: the only one that opens terminals but runs an older Persona is named, so its update is one step away
@@ -282,6 +290,12 @@ export function pruneOpenings(o: Readonly<Record<string, HomeOpening>>, mid: str
     delete out[m];
   }
   return out ?? o;
+}
+
+/** What Retry asks: a failed request the same again (the last shell, or a new tab after "+"); one still out after a long
+ *  wait, the last shell (`reuse: true`), so a "+" whose own answer still comes cannot leave two new tabs. */
+export function retryReuse(o: Pick<HomeOpening, "error" | "reuse">): boolean {
+  return o.error ? o.reuse : true;
 }
 
 /** A failed `POST …/panes {home}` in the page's terms: an older node (409 node_outdated), a device that may not open
