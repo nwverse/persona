@@ -111,6 +111,12 @@ func Prepare(ctx context.Context, binary, dir, logs, conv string, resources runn
 	close(acceptDone)
 	<-watchDone
 	if err != nil {
+		select {
+		case <-done:
+			// The runner ended before it connected: say how, not only that the listener was closed under Accept.
+			return nil, fmt.Errorf("runner bootstrap: the runner exited before connecting (%s): %w", cmd.ProcessState, err)
+		default:
+		}
 		abort()
 		return nil, fmt.Errorf("runner bootstrap: %w", err)
 	}

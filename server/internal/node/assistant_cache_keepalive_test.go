@@ -1005,10 +1005,16 @@ func TestAssistantCacheWarmTripRecyclesClaude(t *testing.T) {
 				}
 				_, _ = io.Copy(io.Discard, resp.Body)
 				_ = resp.Body.Close()
-				if resp.StatusCode != http.StatusBadGateway || first.cacheProxy.Tripped() != (i == 1) {
-					t.Fatalf("failure %d: status %d, tripped %t", i+1, resp.StatusCode, first.cacheProxy.Tripped())
+				if resp.StatusCode != http.StatusBadGateway {
+					t.Fatalf("failure %d: status %d", i+1, resp.StatusCode)
+				}
+				if i == 0 && first.cacheProxy.Tripped() {
+					t.Fatal("one failure tripped the cache proxy")
 				}
 			}
+			// The proxy runs in the conversation's runner, which reports the trip to the node as an event of its own:
+			// the node knows it once that event is read, not when the CLI's request is answered.
+			cliWait(t, "the node learns the second failure tripped the proxy", first.cacheProxy.Tripped)
 			switch stage {
 			case "result":
 				f.n.readAssistant(first, strings.NewReader("{\"type\":\"result\",\"is_error\":true,\"result\":\"502 upstream request failed\"}\n"))
