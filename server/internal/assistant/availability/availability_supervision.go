@@ -132,15 +132,15 @@ func (s *Component) RoundRan(machine, session string, detail map[string]any) map
 	return detail
 }
 
-// SupervisionStats is the availability read's supervision.
-type SupervisionStats struct {
+// supervisionStats is the availability read's supervision.
+type supervisionStats struct {
 	// ByModel: per model and effort the reviewing conversation ran on, most acceptances first.
-	ByModel []SupervisorModel `json:"by_model"`
+	ByModel []supervisorModel `json:"by_model"`
 	// Days: per day (the owner's time zone) and conversation that reviewed a task in the window; newest day first.
-	Days []SupervisorDay `json:"days"`
+	Days []supervisorDay `json:"days"`
 }
 
-type SupervisorModel struct {
+type supervisorModel struct {
 	// Model and Effort: what the reviewer ran on when it accepted; "" when not known (the launcher's own default).
 	Model  string `json:"model"`
 	Effort string `json:"effort"`
@@ -158,7 +158,7 @@ type SupervisorModel struct {
 	ReworkRoundsPerTask float64 `json:"rework_rounds_per_task"`
 }
 
-type SupervisorDay struct {
+type supervisorDay struct {
 	Day          string `json:"day"`
 	Conversation string `json:"conversation"`
 	// Role: main, background, leader or conversation (a side conversation reviewing what it handed out). A task
@@ -175,27 +175,27 @@ type SupervisorDay struct {
 	OutputTokens int `json:"output_tokens"`
 }
 
-// SummarizeSupervision reads SupervisionStats out of events (oldest first; those before since only give a
+// SummarizeSupervision reads supervisionStats out of events (oldest first; those before since only give a
 // conversation's output count to take the window's first difference from, and are otherwise not counted). now is the
 // time of the read: an acceptance is settled SupervisionReopenWithin before it.
-func SummarizeSupervision(since, now time.Time, events []db.WorkEvent, loc *time.Location) SupervisionStats {
-	out := SupervisionStats{ByModel: []SupervisorModel{}, Days: []SupervisorDay{}}
+func SummarizeSupervision(since, now time.Time, events []db.WorkEvent, loc *time.Location) supervisionStats {
+	out := supervisionStats{ByModel: []supervisorModel{}, Days: []supervisorDay{}}
 	type accepted struct {
 		at       time.Time
 		key      [2]string // model, effort
 		settled  bool
 		reopened bool
 	}
-	models := map[[2]string]*SupervisorModel{}
+	models := map[[2]string]*supervisorModel{}
 	byTodo := map[string][]*accepted{}
-	days := map[[2]string]*SupervisorDay{} // day, conversation
+	days := map[[2]string]*supervisorDay{} // day, conversation
 	roles := map[string]string{}           // the conversations that reviewed in the window → their role at the last review
 	lastOut := map[[2]string]float64{}     // machine, session → the output count at its last round
-	day := func(e db.WorkEvent, conversation string) *SupervisorDay {
+	day := func(e db.WorkEvent, conversation string) *supervisorDay {
 		k := [2]string{e.At.In(loc).Format(time.DateOnly), conversation}
 		d := days[k]
 		if d == nil {
-			d = &SupervisorDay{Day: k[0], Conversation: conversation}
+			d = &supervisorDay{Day: k[0], Conversation: conversation}
 			days[k] = d
 		}
 		return d
@@ -255,7 +255,7 @@ func SummarizeSupervision(since, now time.Time, events []db.WorkEvent, loc *time
 			k := [2]string{str("model"), str("effort")}
 			m := models[k]
 			if m == nil {
-				m = &SupervisorModel{Model: k[0], Effort: k[1]}
+				m = &supervisorModel{Model: k[0], Effort: k[1]}
 				models[k] = m
 			}
 			m.Accepted++
@@ -281,7 +281,7 @@ func SummarizeSupervision(since, now time.Time, events []db.WorkEvent, loc *time
 		m.ReworkRoundsPerTask = float64(m.ReworkRounds) / float64(m.Accepted)
 		out.ByModel = append(out.ByModel, *m)
 	}
-	slices.SortFunc(out.ByModel, func(a, b SupervisorModel) int {
+	slices.SortFunc(out.ByModel, func(a, b supervisorModel) int {
 		return cmp.Or(cmp.Compare(b.Accepted, a.Accepted), cmp.Compare(a.Model, b.Model), cmp.Compare(a.Effort, b.Effort))
 	})
 	for _, d := range days {
@@ -293,7 +293,7 @@ func SummarizeSupervision(since, now time.Time, events []db.WorkEvent, loc *time
 	for i := range out.Days { // a day it only ran rounds on has the role of its reviews
 		out.Days[i].Role = roles[out.Days[i].Conversation]
 	}
-	slices.SortFunc(out.Days, func(a, b SupervisorDay) int {
+	slices.SortFunc(out.Days, func(a, b supervisorDay) int {
 		return cmp.Or(cmp.Compare(b.Day, a.Day), cmp.Compare(a.Conversation, b.Conversation))
 	})
 	return out

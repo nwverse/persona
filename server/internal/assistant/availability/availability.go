@@ -61,7 +61,7 @@ const (
 // What the conversation was doing when the owner's message came.
 const (
 	WaitIdle       = "idle"
-	WaitOwnerRound = "owner_round"
+	waitOwnerRound = "owner_round"
 	WaitBackground = "background_round"
 	// waitUnknownRound: working on a round the manager did not see start (it restarted meanwhile).
 	waitUnknownRound = "unknown_round"
@@ -211,7 +211,7 @@ func (s *Component) AvailOwnerSpoke(r assistantwire.SessionRef, now time.Time) {
 		state := WaitIdle
 		switch {
 		case onRound && source == RoundOwner:
-			state = WaitOwnerRound
+			state = waitOwnerRound
 		case onRound:
 			state = WaitBackground
 		case working:
@@ -556,7 +556,7 @@ type AvailabilityStats struct {
 	// Supervision: per model and effort the reviewer ran on, the tasks it accepted, those reopened within a day and
 	// their rework rounds; per day and supervisor conversation, the tasks accepted next to the output
 	// tokens it generated (availability_supervision.go, #5086).
-	Supervision SupervisionStats `json:"supervision"`
+	Supervision supervisionStats `json:"supervision"`
 }
 
 type replyWaits struct {
