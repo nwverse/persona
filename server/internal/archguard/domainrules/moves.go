@@ -488,8 +488,16 @@ type GroupCarry struct {
 // line's count and one for each allowance summed over the group, may give room for their total in b's baseline plus
 // Rise and no more (roomRises), and its count may not pass Held (movedRises). now is the measure of the tree the moves
 // left, pkgs its packages (the group's at least) and lists its lists, whose allowances for types in the tree add to
-// Held as Base.held takes them.
+// Held as Base.held takes them. Lists with problems, b's or lists, are an error: TestDomainLayers fails them on their
+// own (Judge), and what they hold could count twice (an allowance repeated would be two in Held).
 func (b *Base) Carries(now Measure, pkgs []*Pkg, lists Lists) ([]GroupCarry, error) {
+	var problems []string
+	for _, p := range b.Lists.Problems {
+		problems = append(problems, "the merge base's "+p)
+	}
+	if problems = append(problems, lists.Problems...); len(problems) > 0 {
+		return nil, listProblems(problems)
+	}
 	g := newGroups(b.Moves)
 	carried, err := b.exports(now, pkgs, g)
 	if err != nil {
@@ -529,6 +537,13 @@ func (b *Base) Carries(now Measure, pkgs []*Pkg, lists Lists) ([]GroupCarry, err
 	}
 	sortSlice(out, func(a, b GroupCarry) bool { return a.Packages[0] < b.Packages[0] })
 	return out, nil
+}
+
+// listProblems is Carries' error for lists with problems.
+type listProblems []string
+
+func (p listProblems) Error() string {
+	return "the lists fail TestDomainLayers as they read, so nothing is carried: " + strings.Join(p, "; ")
 }
 
 // carriesName says whether the merge base's list has name, or a name in the same group (as key puts it).

@@ -1126,6 +1126,11 @@ func TestDomainMovedExports(t *testing.T) {
 	group := []string{"internal/iphonectl", "internal/iphonectl/part"}
 	exported := []string{"B", "Cee", "E"}
 	const zed = "internal/iphonectl app-exported-record Zed #7\n"
+	const zedPart = "internal/iphonectl/part app-exported-record Zed #7\n"
+	zedBase := baseOf(t, old, undeclared, edges, "internal/iphonectl app-exported-record 2\n"+zed+coreLines, moves...)
+	const zedLines = "internal/iphonectl/part app-exported-record 5\n" + zedPart + coreLines
+	zedMoved := merged(moved, map[string]string{"internal/iphonectl/part/z.go": "package part\n\n// Zed is an open PR's.\n" +
+		"type Zed struct{ Name string }\n"})
 	unexportedA := tree("package part\n\ntype a struct{ Name string }\n\ntype w struct{ n int }\n", exportedB, nil)
 	for _, c := range []struct {
 		name  string
@@ -1148,10 +1153,15 @@ func TestDomainMovedExports(t *testing.T) {
 		{"a move that exports nothing", aMoved, base(aMoves...), baseline, 2,
 			domainrules.GroupCarry{Packages: group, Count: 2, Held: 2}},
 		// An allowance whose type is in neither tree gives the lines room, and the count none.
-		{"a waiting allowance", moved, baseOf(t, old, undeclared, edges, "internal/iphonectl app-exported-record 2\n"+
-			zed+coreLines, moves...), "internal/iphonectl/part app-exported-record 5\n" +
-			strings.Replace(zed, "internal/iphonectl ", "internal/iphonectl/part ", 1) + coreLines, 3,
+		{"a waiting allowance", moved, zedBase, zedLines, 3,
 			domainrules.GroupCarry{Packages: group, Rise: 3, Exported: exported, Count: 5, Held: 5}},
+		// One whose type the merge adds (an open PR's, landing) lets the count take it: Zed is new, and allowed.
+		{"a waiting allowance whose type the merge adds", zedMoved, zedBase, zedLines, 3, domainrules.GroupCarry{
+			Packages: group, Rise: 3, Exported: exported, Count: 6, Held: 6, New: []string{"Zed"}}},
+		// So does one the merge base keeps for a package of the group other than its first, before that package exists.
+		{"a waiting allowance of another package of the group", zedMoved, baseOf(t, old, undeclared, edges,
+			"internal/iphonectl app-exported-record 2\n"+zedPart+coreLines, moves...), zedLines, 3, domainrules.GroupCarry{
+			Packages: group, Rise: 3, Exported: exported, Count: 6, Held: 6, New: []string{"Zed"}}},
 	} {
 		got := carries(c.files, c.base, c.lines)
 		if len(got) != 1 || !slices.Equal(got[0].Packages, c.want.Packages) || got[0].Rise != c.want.Rise ||
@@ -1183,6 +1193,25 @@ func TestDomainMovedExports(t *testing.T) {
 		t.Errorf("two groups: %+v", got)
 	}
 
+	// Lists that fail as they read carry nothing: an allowance repeated would be two in Held, one record's room twice.
+	zedPkgs, err := domainrules.LoadFiles(serverModule, merged(plantedKit(t), zedMoved))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, zedFindings, zedCounts := domainCase(t, zedMoved, nil)
+	zedNow := domainrules.Measured(zedFindings, zedCounts)
+	twice := strings.Replace(zedLines, zedPart, zedPart+zedPart, 1)
+	if _, err := zedBase.Carries(zedNow, zedPkgs, domainrules.ParseLists("", undeclared, edges, twice)); err == nil ||
+		!strings.Contains(err.Error(), "line 3 repeats internal/iphonectl/part app-exported-record Zed (line 2)") ||
+		!failingWith(judge(t, zedMoved, undeclared, edges, twice, zedBase), "repeats") {
+		t.Errorf("a repeated allowance: %v", err)
+	}
+	twiceBase := baseOf(t, old, undeclared, edges, "internal/iphonectl app-exported-record 2\n"+zed+zed+coreLines, moves...)
+	if _, err := twiceBase.Carries(zedNow, zedPkgs, domainrules.ParseLists("", undeclared, edges, zedLines)); err == nil ||
+		!strings.Contains(err.Error(), "the merge base's domain_layers/baseline.txt: line 3 repeats") {
+		t.Errorf("a repeated allowance at the merge base: %v", err)
+	}
+
 	// TestDomainCarry's files: the group's packages at the merge base and now, each with its baseline, and the renames
 	// in; carry.txt out.
 	dir := t.TempDir()
@@ -1208,12 +1237,43 @@ func TestDomainMovedExports(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "renames"), []byte(renames), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := writeDomainCarry(dir, domainrules.Lists{}); err != nil {
-		t.Fatal(err)
+	written := func(lists domainrules.Lists) string {
+		t.Helper()
+		if err := writeDomainCarry(dir, lists); err != nil {
+			t.Fatal(err)
+		}
+		got, err := os.ReadFile(filepath.Join(dir, "carry.txt"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(got)
 	}
-	if got, err := os.ReadFile(filepath.Join(dir, "carry.txt")); err != nil ||
-		string(got) != "2\tinternal/iphonectl internal/iphonectl/part\tB Cee E\tB\t\t6\t5\tD\n" {
-		t.Errorf("carry.txt: %q, %v", got, err)
+	const packages = `{"packages":["internal/iphonectl","internal/iphonectl/part"],`
+	if got := written(domainrules.Lists{}); got != packages+`"rise":2,"exported":["B","Cee","E"],"paid":["B"],`+
+		`"unexported":[],"count":6,"held":5,"new":["D"]}`+"\n" {
+		t.Errorf("carry.txt: %q", got)
+	}
+	// The trusted lists' contracts count no records: the root as a contract counted none at the merge base, so the
+	// move exported A and R too.
+	if got := written(domainrules.Lists{Contracts: []string{"internal/iphonectl"}}); got != packages+`"rise":4,`+
+		`"exported":["A","B","Cee","E","R"],"paid":["B"],"unexported":[],"count":6,"held":5,"new":["D"]}`+"\n" {
+		t.Errorf("carry.txt, the root a contract: %q", got)
+	}
+	// A merged baseline that repeats a line fails the run, so the gate stops (exit 2) rather than count it twice.
+	write("merged", movedD, carriedLines+"internal/tokenuse out-literal 1\n")
+	if err := writeDomainCarry(dir, domainrules.Lists{}); err == nil || !strings.Contains(err.Error(), "repeats") {
+		t.Errorf("a merged baseline that repeats a line: %v", err)
+	}
+}
+
+// git's renames as TestDomainLayers and scripts/ci/changed_ratchets.py read them: -z output, a path outside ASCII as
+// it is, only renames under server/.
+func TestDomainRenames(t *testing.T) {
+	out := "M\x00server/a.go\x00R100\x00server/internal/x/\u00e9.go\x00server/internal/y/\u00e9.go\x00R087\x00web/a.ts\x00" +
+		"server/b.go\x00C100\x00server/c.go\x00server/d.go\x00A\x00server/e.go\x00R100\x00server/f g.go\x00server/h/f g.go\x00"
+	want := [][2]string{{"internal/x/\u00e9.go", "internal/y/\u00e9.go"}, {"f g.go", "h/f g.go"}}
+	if got := domainRenames(out); !slices.Equal(got, want) {
+		t.Errorf("domainRenames: %q, want %q", got, want)
 	}
 }
 

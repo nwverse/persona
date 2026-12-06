@@ -2,6 +2,7 @@ package archguard
 
 import (
 	"bytes"
+	"encoding/json"
 	"flag"
 	"os"
 	"os/exec"
@@ -193,19 +194,32 @@ func domainMergeBase(t *testing.T) string {
 // staged or not; a file not yet added is no rename), as package moves.
 func domainMoves(t *testing.T, mergeBase string) []domainrules.Move {
 	t.Helper()
+	return domainrules.Moves(domainRenames(domainGit(t, "diff", "--name-status", "--find-renames", "-l0", "-z", mergeBase,
+		"--", ".")))
+}
+
+// domainRenames is the renames under server/ in git diff --name-status -z output, [old, new] under server/: with -z
+// git writes every path as it is, where it would quote one with a byte outside ASCII, so the moves read here are the
+// ones scripts/ci/changed_ratchets.py reads.
+func domainRenames(out string) [][2]string {
 	var renames [][2]string
-	for _, line := range strings.Split(domainGit(t, "diff", "--name-status", "--find-renames", "-l0", mergeBase, "--", "."), "\n") {
-		f := strings.Split(line, "\t")
-		if len(f) != 3 || !strings.HasPrefix(f[0], "R") {
+	fields := strings.Split(out, "\x00")
+	for at := 0; at < len(fields) && fields[at] != ""; {
+		status := fields[at]
+		if status[0] != 'R' && status[0] != 'C' {
+			at += 2
 			continue
 		}
-		from, ok1 := strings.CutPrefix(f[1], "server/")
-		to, ok2 := strings.CutPrefix(f[2], "server/")
-		if ok1 && ok2 {
-			renames = append(renames, [2]string{from, to})
+		if at+2 < len(fields) && status[0] == 'R' {
+			from, ok1 := strings.CutPrefix(fields[at+1], "server/")
+			to, ok2 := strings.CutPrefix(fields[at+2], "server/")
+			if ok1 && ok2 {
+				renames = append(renames, [2]string{from, to})
+			}
 		}
+		at += 3
 	}
-	return domainrules.Moves(renames)
+	return renames
 }
 
 // domainBase is what TestDomainLayers holds the tree to at mergeBase besides the lists: its counts, read from the tree
@@ -401,10 +415,12 @@ func TestDomainLayerNames(t *testing.T) {
 // TestDomainCarry reads base/ and merged/ under it, each a tree of the server's files as Load reads them (the .go files
 // of the packages a change moved files between, at the base and as the merge leaves them) with its
 // internal/archguard/testdata/domain_layers/baseline.txt, and renames (git's renames since the merge base,
-// "<old>\t<new>" per line, paths under server/). It writes carry.txt, a line per group of packages the moves connect
-// (domainrules.GroupCarry): "<rise>\t<packages>\t<exported>\t<paid>\t<unexported>\t<count>\t<held>\t<new>", each
-// list space-separated. The group's app-exported-record lines may rise by rise over the base's, and its count in the
-// merged tree may not pass held, as TestDomainLayers holds them. It checks nothing; without the flag it is skipped.
+// "<old>\t<new>" per line, paths under server/). It writes carry.txt, a JSON object per line for each group of
+// packages the moves connect (domainrules.GroupCarry): {"packages": [...], "rise": n, "exported": [...], "paid":
+// [...], "unexported": [...], "count": n, "held": n, "new": [...]}, every list present. The group's
+// app-exported-record lines may rise by rise over the base's, and its count in the merged tree may not pass held, as
+// TestDomainLayers holds them. It checks nothing, and fails when a tree's baseline has problems (Judge fails those on
+// their own); without the flag it is skipped.
 var domainCarry = flag.String("domain-carry", "",
 	"write what the moves described in this directory carry in the record counts (scripts/ci/changed_ratchets.py)")
 
@@ -470,11 +486,23 @@ func writeDomainCarry(dir string, lists domainrules.Lists) error {
 	if err != nil {
 		return err
 	}
-	var out strings.Builder
+	list := func(l []string) []string { return append([]string{}, l...) } // [] where nil would be null
+	var out bytes.Buffer
 	for _, c := range carries {
-		out.WriteString(strings.Join([]string{strconv.Itoa(c.Rise), strings.Join(c.Packages, " "),
-			strings.Join(c.Exported, " "), strings.Join(c.Paid, " "), strings.Join(c.Unexported, " "),
-			strconv.Itoa(c.Count), strconv.Itoa(c.Held), strings.Join(c.New, " ")}, "\t") + "\n")
+		line, err := json.Marshal(struct {
+			Packages   []string `json:"packages"`
+			Rise       int      `json:"rise"`
+			Exported   []string `json:"exported"`
+			Paid       []string `json:"paid"`
+			Unexported []string `json:"unexported"`
+			Count      int      `json:"count"`
+			Held       int      `json:"held"`
+			New        []string `json:"new"`
+		}{list(c.Packages), c.Rise, list(c.Exported), list(c.Paid), list(c.Unexported), c.Count, c.Held, list(c.New)})
+		if err != nil {
+			return err
+		}
+		out.Write(append(line, '\n'))
 	}
-	return os.WriteFile(filepath.Join(dir, "carry.txt"), []byte(out.String()), 0o644)
+	return os.WriteFile(filepath.Join(dir, "carry.txt"), out.Bytes(), 0o644)
 }
