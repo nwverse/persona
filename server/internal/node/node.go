@@ -336,19 +336,21 @@ type Node struct {
 	// (stop_provenance.go).
 	uncertainResumes resumeStarts
 	// freshForks: branches nothing has started yet, which a message may start (stopped.go); a stopped agent may not.
-	freshForks map[string]bool
-	starts     startLog       // sessions starting in the background (starting.go)
-	ups        uploads        // files arriving from the phone (upload.go)
-	fileOps    fileOperations // copy / zip progress polled by the phone and web (fileoperation.go)
-	sysOnce    sync.Once      // system: read once (metrics.go)
-	sys        proto.System
-	health     machineHealth // disks and limits near exhaustion, read with the samples (machine_health.go)
+	freshForks     map[string]bool
+	starts         startLog           // sessions starting in the background (starting.go)
+	ups            uploads            // files arriving from the phone (upload.go)
+	fileOps        fileOperations     // copy / zip progress polled by the phone and web (fileoperation.go)
+	archiveStreams archiveStreamCache // bounded in-memory cursors for file.archive_entry (file_archive.go)
+	sysOnce        sync.Once          // system: read once (metrics.go)
+	sys            proto.System
+	health         machineHealth // disks and limits near exhaustion, read with the samples (machine_health.go)
 
 	// Streaming uploads and test hooks for machine file browser (machine_files_write.go).
 	mfUps                        machineFileUploads
 	machineFileUploadMaxBytes    int64  // test override (0 = proto.MachineFileUploadMaxBytes)
 	machineFileWriteBeforeVerify func() // test hook invoked before pre-rename re-verification
 	machineFilePreviewAfterRead  func() // test hook invoked after preview read before post-read stat verification
+	copyBeforeTreeHook           func() // test hook invoked in copyOne before copyTree
 
 	// droppedResume: herdr servers (ServerID) found too old to keep a resume command, each warned about once
 	// (herdrresume.go warnDroppedResume).

@@ -31,6 +31,7 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/taskworkspace"
+	"github.com/nwverse/persona/server/internal/toolfold"
 )
 
 // Tools only the assistant (the "Chat" tab's headless Claude) gets: asking on the phone (headless claude has no
@@ -78,7 +79,7 @@ func (s *Service) Tools(ctx context.Context) []proto.Tool {
 		tools = append(tools, toolsNamed([]string{"todo_split", "todo_merge", "todo_external_run"})...)
 	}
 	if s.tasksKernelEnabled(ctx) {
-		tools = append(tools, toolsNamed(taskKernelToolNames)...)
+		tools = append(tools, toolsNamed(toolfold.TaskKernelToolNames)...)
 	}
 	if s.urgentOn(ctx) {
 		tools = append(tools, toolsNamed([]string{"urgent_call"})...)
@@ -1226,6 +1227,17 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			params["prompt"] = withAttachments(params["prompt"].(string), handed)
 			note += handed.said()
 		}
+		// Last look on the machine it will really start on (a health detour may have changed am): re-check and hold
+		// its admission slot across the session.start call before creating a to-do or feed card, so a pre-admission
+		// refusal never leaves a failed-start card behind (#21809).
+		final, _ := params["launcher"].(string)
+		release, err := s.admitAgentStartInPool(sctx, am.ID, s.startLauncher(ctx, final), a.Pool)
+		if err != nil {
+			decision.markFailed(am.ID, err.Error())
+			s.savePlacement(ctx, decision)
+			return "", fmt.Errorf("%w; no agent was started", err)
+		}
+		defer release()
 		// Remember the sessions already there, so an unanswered start can adopt only the session it created:
 		// UpdatedAt is last sign of life, so a cwd match alone could be another agent already busy there. The
 		// list failing is non-fatal: it just means an unknown result cannot be turned into an adoption. It gets
@@ -1239,8 +1251,17 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		if !tracked {
 			return "", fmt.Errorf("the task could not be recorded; no agent was started")
 		}
-		startRun, err := s.queueTodoRun(sctx, task.ID, false, nil)
+		var startRun *db.TodoRun
+		failBeforeStart := func(reason string) {
+			// The card already exists: every definite no-start exit must close it as a failed start, not leave an
+			// open task with no Agent and no explanation (#5732). Unknown start results are handled below instead.
+			if ferr := s.failAgentStartTodo(ctx, task.ID, clip(oneLine(reason), 200), startRun); ferr != nil {
+				s.logf("task %s: pre-start failure: %v", task.ID, ferr)
+			}
+		}
+		startRun, err = s.queueTodoRun(sctx, task.ID, false, nil)
 		if err != nil {
+			failBeforeStart(err.Error())
 			return "", fmt.Errorf("the task could not be queued; no agent was started: %w", err)
 		}
 		decision.TaskID = task.ID
@@ -1252,13 +1273,6 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		// The to-do is there before the start, so the Agent's model requests name it from their first one: the headers are
 		// fixed when the Agent starts, and linking it to the to-do afterwards does not reach them.
 		params["model_source"] = planModelSource(PlanTask{TodoID: task.ID})
-		failBeforeStart := func(reason string) {
-			// The card already exists: every definite no-start exit must close it as a failed start, not leave an
-			// open task with no Agent and no explanation (#5732). Unknown start results are handled below instead.
-			if ferr := s.failAgentStartTodo(ctx, task.ID, clip(oneLine(reason), 200), startRun); ferr != nil {
-				s.logf("task %s: pre-start failure: %v", task.ID, ferr)
-			}
-		}
 		if startRun != nil {
 			if _, err := s.updateTaskRuntime(sctx, task.ID, func(_ Todo, st *todoStage) (bool, error) {
 				st.CreationRun = startRun
@@ -1277,17 +1291,6 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			expectID = newStartSessionID()
 			params["session_id"] = expectID
 		}
-		// Last look on the machine it will really start on (a health detour may have changed am): re-check and hold
-		// its admission slot across the session.start call.
-		final, _ := params["launcher"].(string)
-		release, err := s.admitAgentStartInPool(sctx, am.ID, s.startLauncher(ctx, final), a.Pool)
-		if err != nil {
-			decision.markFailed(am.ID, err.Error())
-			s.savePlacement(ctx, decision)
-			failBeforeStart(err.Error())
-			return "", fmt.Errorf("%w; no agent was started", err)
-		}
-		defer release()
 		s.setPlanThen(ctx, am.ID, params)
 		var values *handoffValues
 		if hand != nil {
@@ -1374,7 +1377,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		return finish(fmt.Sprintf("Started on %s in %s: session %s, a task of this conversation (its card is in the conversation; "+
 			"%s).%s", am.Name, a.Cwd, res.Session.SessionID, told, note) + warning), nil
 	}
-	if slices.Contains(taskKernelToolNames, name) && s.tasksKernelEnabled(ctx) {
+	if slices.Contains(toolfold.TaskKernelToolNames, name) && s.tasksKernelEnabled(ctx) {
 		return s.toolKernelTask(ctx, machine, self, name, args)
 	}
 	if s.kernel != nil { // the components' tools (kernel/seam): owner_messages (owner_agent_words.go)
