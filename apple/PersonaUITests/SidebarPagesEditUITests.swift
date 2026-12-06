@@ -38,6 +38,15 @@ final class SidebarPagesEditUITests: XCTestCase {
         }
     }
 
+    /// The system's notification permission alert, which a launch can bring up over the app.
+    private func dismissNotificationAlert() {
+        let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
+        for label in ["不允许", "Don’t Allow", "Don't Allow"] where springboard.alerts.buttons[label].waitForExistence(timeout: 2) {
+            springboard.alerts.buttons[label].tap()
+            break
+        }
+    }
+
     private func labeled(_ query: XCUIElementQuery, _ labels: [String]) -> XCUIElement {
         query.matching(NSPredicate(format: "label IN %@", labels)).firstMatch
     }
@@ -54,11 +63,7 @@ final class SidebarPagesEditUITests: XCTestCase {
         app.launchArguments = ["-pairURL", pair, "-tab", "assistant", "-app.tab", "assistant", "-app.navigation", "separate",
                                "-openChatsFresh", "YES", "-dev.openChat", "", "-ui.scheme", "system"]
         app.launchPinned()
-        let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
-        for label in ["不允许", "Don’t Allow", "Don't Allow"] where springboard.alerts.buttons[label].waitForExistence(timeout: 2) {
-            springboard.alerts.buttons[label].tap()
-            break
-        }
+        dismissNotificationAlert()
         let button = app.buttons["assistant-sidebar-button"].firstMatch
         XCTAssertTrue(button.waitForExistence(timeout: 30), "no sidebar button:\n\(app.debugDescription)")
         sleep(2) // the navigation read lands after the first screen
@@ -86,6 +91,30 @@ final class SidebarPagesEditUITests: XCTestCase {
         // the editor's Inbox row
         XCTAssertTrue(app.descendants(matching: .any)["sidebar-page-row-inbox"].firstMatch.waitForExistence(timeout: 15),
                       "the editor did not open:\n\(app.debugDescription)")
+    }
+
+    /// Screens only, for before / after pairs (PERSONA_SHOTS): the drawer, a page row held, and Sidebar Pages opened
+    /// directly, with an arrangement made elsewhere. Asserts nothing about Edit Pages… or Reset, so it also runs
+    /// against a build from before them.
+    @MainActor func testShots() throws {
+        guard env["PERSONA_SHOTS"] != nil else { throw XCTSkip("screens only (PERSONA_SHOTS)") }
+        let (app, hub) = try openDrawer()
+        let inbox = app.buttons["sidebar-inbox"].firstMatch
+        XCTAssertTrue(inbox.waitForExistence(timeout: 10), "no Inbox row:\n\(app.debugDescription)")
+        inbox.press(forDuration: 1.2)
+        sleep(2)
+        shot(app, "row-held")
+        app.terminate()
+
+        let editor = XCUIApplication()
+        let pair = "persona://pair?url=" + hub.addingPercentEncoding(withAllowedCharacters: .alphanumerics)! + "&token=mock"
+        editor.launchArguments = ["-pairURL", pair, "-tab", "settings", "-openAppearance", "sidebarPages", "-ui.scheme", "system"]
+        editor.launchPinned()
+        dismissNotificationAlert()
+        XCTAssertTrue(editor.descendants(matching: .any)["sidebar-page-row-inbox"].firstMatch.waitForExistence(timeout: 30),
+                      "Sidebar Pages did not open:\n\(editor.debugDescription)")
+        sleep(2)
+        shot(editor, "editor")
     }
 
     @MainActor func testEditPagesFromAPageRowAndResetToDefault() throws {
