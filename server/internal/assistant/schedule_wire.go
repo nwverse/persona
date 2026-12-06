@@ -484,7 +484,7 @@ func (s *Service) waitKey(machine, session string, c proto.Session) string {
 			ids = append(ids, id)
 		}
 	}
-	mk, marked := s.fleet.stateSince[[2]string{machine, session}]
+	mk, marked := s.fleet.stateMarks.Get(machine, session)
 	s.fleet.mu.Unlock()
 	if len(ids) > 0 {
 		slices.Sort(ids)
@@ -492,12 +492,12 @@ func (s *Service) waitKey(machine, session string, c proto.Session) string {
 	}
 	// A local read can see a new wait before it is published. Its provisional time (or a mark for a different
 	// state) would name a second wait once publication gives this one its time. A hub read already has a wire time.
-	if local && (!marked || mk.state != c.State) {
+	if local && (!marked || mk.State() != c.State) {
 		return ""
 	}
 	at := c.StateSince
-	if marked && !mk.at.IsZero() {
-		at = mk.at
+	if marked && !mk.At().IsZero() {
+		at = mk.At()
 	}
 	return session + "|" + c.State + "@" + at.UTC().Format(time.RFC3339Nano)
 }
