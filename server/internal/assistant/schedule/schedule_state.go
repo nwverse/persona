@@ -402,10 +402,6 @@ func runBackground(items []proto.Item, key string) int {
 	return schedulewatch.RunBackground(items, start)
 }
 
-func StartsBackground(result string) bool { return schedulewatch.StartsBackground(result) }
-
-func TaskEnded(status string) bool { return schedulewatch.TaskEnded(status) }
-
 func (c *Component) FinishTaskState(ctx context.Context, task Task, run ScheduleRun) {
 	draft := c.takeTaskStateDraft(task.StateRunKey)
 	if draft.Session != run.SessionID || draft.Machine != run.MachineID || draft.Session == "" {
