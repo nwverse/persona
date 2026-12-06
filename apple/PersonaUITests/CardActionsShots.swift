@@ -6,7 +6,7 @@ import XCTest
 /// change, so it finds every control by an identifier both builds have and shoots what is there.
 ///
 ///   MOCK_AGENTS=1 MOCK_TASKS=1 MOCK_TASK_DECISION=1 MOCK_DECISIONS=1 MOCK_TODO_ASKS=1 MOCK_HANDOFF_CARD=1
-///   MOCK_QUESTION_CANCEL=1 MOCK_COMMAND_INPUT=1 MOCK_CARD_ACTIONS=1 PORT=… python3 scripts/mock/mock_hub.py
+///   MOCK_QUESTION_CANCEL=1 MOCK_COMMAND_INPUT=1 MOCK_AGENT_REVIEW=1 MOCK_CARD_ACTIONS=1 PORT=… python3 scripts/mock/mock_hub.py
 ///   TEST_RUNNER_PERSONA_CARD_SHOTS_HUB=http://127.0.0.1:… TEST_RUNNER_PERSONA_SHOTS=<dir>
 ///   TEST_RUNNER_PERSONA_SHOTS_APPEARANCE=light|dark xcodebuild test-without-building … -only-testing:PersonaUITests/CardActionsShots
 ///
@@ -113,6 +113,23 @@ final class CardActionsShots: XCTestCase {
         settle()
         shot("writeback")
         menuShot(app.buttons["handoffCard.more"].firstMatch, "writeback-menu")
+    }
+
+    /// An independent session review's report past its first lines (MOCK_AGENT_REVIEW): its fold, closed and open.
+    @MainActor func testSessionReviewFold() {
+        _ = try? Data(contentsOf: URL(string: hub + "/mock/agent-review?reset=1")!)
+        launch(["-app.tab", "chats", "-dev.openChat", "macbook/a1f3c2d4-0000-4000-8000-000000000006", "-tab", "dev",
+                "-openAgentsFresh", "YES"])
+        _ = try? Data(contentsOf: URL(string: hub + "/mock/agent-review?state=card")!)
+        let report = app.descendants(matching: .any)["session-review-card.report"].firstMatch
+        XCTAssertTrue(report.waitForExistence(timeout: 30), app.debugDescription)
+        settle(2)
+        shot("session-review")
+        let toggle = app.buttons["session-review-card.toggle"].firstMatch
+        guard toggle.exists, toggle.isHittable else { return }
+        toggle.tap()
+        settle()
+        shot("session-review-open")
     }
 
     /// A command waiting for typed input (MOCK_COMMAND_INPUT): handed back from the ⋯ before, under the body after.
