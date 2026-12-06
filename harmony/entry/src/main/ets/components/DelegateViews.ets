@@ -163,7 +163,18 @@ export struct DelegatedCard {
   @Event onChangeAnswer: () => void = () => {};
   @Event onDismiss: () => void = () => {};
   @Event onLink: (address: string) => void = (_address: string) => {};
+  @Event onScopedLink?: (address: string, manager: string) => void;
   @Local private env: NativeEnvironment = nativeEnvironment;
+
+  private openCardDeliverable(address: string): void {
+    const raw = this.answer.rawInteraction;
+    const manager = Wire.text(Wire.object(raw, 'interaction'), 'manager') || Wire.text(raw, 'manager');
+    if (this.onScopedLink) {
+      this.onScopedLink(address, manager);
+      return;
+    }
+    this.onLink(address);
+  }
 
   @Computed get deliverableLinks(): CardDeliverableLink[] {
     return extractDelegateDeliverables(this.answer.rawInteraction);
@@ -271,7 +282,7 @@ export struct DelegatedCard {
           idPrefix: 'interaction.delegated.link.' + this.answer.interactionId,
           compact: true,
           useSurfaceFill: true,
-          onLink: (address: string) => this.onLink(address)
+          onLink: (address: string) => this.openCardDeliverable(address)
         })
       }
     }

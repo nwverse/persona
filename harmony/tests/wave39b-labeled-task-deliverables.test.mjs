@@ -505,6 +505,19 @@ test('UI components wire CardLinksView and DelegateNotes across escalated permis
   assert.match(indexSrc, /assistantCardResource\(address,\s*this\.model\.profile\.id,\s*manager \|\|/);
   assert.match(indexSrc, /this\.model\.pendingXiaoYiRoute = JSON\.stringify\(xiaoYiRoute\)/);
   assert.match(indexSrc, /onScopedLink:\s*\(address:\s*string,\s*manager:\s*string\)\s*=>\s*this\.openReader\(address,\s*manager\)/);
+  assert.ok(indexSrc.split('\n').length < 7450, `Index.ets expected < 7450 lines, got ${indexSrc.split('\n').length}`);
+
+  const convSrc = readEts('components/Conversation.ets');
+  assert.ok(convSrc.split('\n').length < 7050, `Conversation.ets expected < 7050 lines, got ${convSrc.split('\n').length}`);
+  assert.match(convSrc, /DelegatedCard\(\{[\s\S]*onLink:\s*\(address:\s*string\)\s*=>\s*this\.onLink\(address\),\s*onScopedLink:\s*\(address:\s*string,\s*manager:\s*string\)\s*=>\s*this\.forwardScopedLink\(address,\s*manager\)/);
+  assert.match(convSrc, /AgentPendingCards\([\s\S]*onScopedLink:\s*\(address:\s*string,\s*manager:\s*string\)\s*=>\s*this\.forwardScopedLink\(address,\s*manager\)/);
+  assert.match(convSrc, /SideSessionPage\([\s\S]*onLink:\s*\(address:\s*string\)\s*=>\s*this\.onLink\(address\),\s*onScopedLink:\s*\(address:\s*string,\s*manager:\s*string\)\s*=>\s*this\.forwardScopedLink\(address,\s*manager\)/);
+
+  const sideSessionsSrc = readEts('components/SideSessionsViews.ets');
+  assert.match(sideSessionsSrc, /AgentPendingCards\([\s\S]*onLink:\s*\(address:\s*string\)\s*=>\s*this\.onLink\(address\)[\s\S]*onScopedLink:/);
+
+  const delegateViewsSrc = readEts('components/DelegateViews.ets');
+  assert.match(delegateViewsSrc, /DelegatedCard[\s\S]*openCardDeliverable\(address:\s*string\)/);
 
   assert.match(readEts('components/AssistantCards.ets'), /AssistantBriefCard\([^\n]*onLink:/);
   assert.match(readEts('components/AssistantDetailPage.ets'), /onScopedLink/);
