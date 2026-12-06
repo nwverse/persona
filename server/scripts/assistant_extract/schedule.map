@@ -15,22 +15,55 @@
 # routine_contributions.go stays in the root: a run's facts are the briefing's, and the schedule asks for them through
 # its Host. The root's test files stay where they are (-tests only rewrites their references); the component's own
 # tests were moved by hand afterwards.
+# Then, by hand after the review: callDevice, the root's one device-call path, goes back to the root (schedule_wire.go)
+# and the component keeps only a task execution's compatibility wait (WaitTaskExecution, TaskExecutionRequest), so
+# its Host has no device-call methods (on a replay, keep callDevice out of schedule_execution_wait.go in the
+# preparation instead); mergeJSONObject and settingBatchRevisionCAS, which only the schedule used, move into
+# schedule/schedule_cas.go and leave the root; TestReferenceOnlySilentRunMatchesItsOwnTurn moves into the component,
+# and silentRun and Task.promptRunID, which only it used from the root, are unexported again.
+#
+# What the issue's first list (48 files) has that stays in the root, and why: each is a cluster of its own the
+# schedule reads or is read by, and moving it would widen the Host (assistant_extract report on the preparation's
+# head: the 27 files ask the root for 123 methods and 5 fields; all 44 together, 188 and 16).
+# - availability.go, availability_supervision.go: the owner's wait and supervision-cost metrics over the work events;
+#   they name nothing of the schedule and the schedule nothing of them (+10 methods, +3 fields).
+# - health.go, health_deep.go, health_layer.go, health_tell.go, workouts.go: the health space, the pool telemetry
+#   report, the Health module's host, the health tells and the phone's workout reports; the schedule asks six of their
+#   methods through its Host (redactedNotice, spaceCwd, keepTrainingChat, trainingChat, keepWorkoutReceipt,
+#   workoutPromptNow). The health files would add 26 methods and 3 fields, and 80 more root files would name the
+#   component: health.go also has the spaces' rules the whole root uses (runSpace, spaceOf, confirmOutbound).
+# - late_answer.go: an expired card's late answer (the cards' and to-dos'), no schedule code.
+# - briefing.go, briefing_aged_decisions.go, briefing_waits.go, routine_contributions.go, later.go, today.go: what a
+#   routine with facts says (the facts runner, the directions' waits, aged decisions, the questions that can wait, the
+#   Today card), read from the root's to-dos, tasks, interactions and acceptance book; the schedule asks seven of their
+#   methods through its Host. The briefing's four files would add 25 methods and 3 fields, later.go 5 and 1 and a new
+#   exported record (LaterBook), today.go 12 and 1.
+# - north_star.go, north_star_cli.go, north_star_weekly.go: the read-only north-star readout over the interactions,
+#   the work events and the scheduled runs, with personad's north-star command (+10 methods, +1 field, 10 records).
+# They are for later moves of their own.
+#
+# Replaying on a newer main: redo the preparation commits there and run this map (do not rebase the move commit), then
+# check that `git diff -M --name-status <merge base>..HEAD` still shows every moved file as a rename (R), moving fewer
+# lines in a preparation commit where one falls under 50%, and run `python3 scripts/test/name_freezes.py moves` for the
+# domain baseline, as the models move did.
 
 # The root's small helpers the schedule uses, copied into schedule/shared.go (each names the root file it copies).
 ident randomHex randomHex
 ident writeBodyErr writeBodyErr
 ident cloneViaJSON cloneViaJSON
-ident mergeJSONObject mergeJSONObject
 ident mergeMapDelta mergeMapDelta
 ident settingJSONEqual settingJSONEqual
 ident settingRevisionCAS settingRevisionCAS
-ident settingBatchRevisionCAS settingBatchRevisionCAS
 ident splitLastTurn splitLastTurn
 ident silentTurn silentTurn
 ident turnExchange turnExchange
 ident sameOptionalTime sameOptionalTime
 ident nodeOutdated nodeOutdated
 ident lastRunes lastRunes
+
+# The root's helpers only the schedule uses: they move into schedule/schedule_cas.go, and the root keeps no copy.
+ident mergeJSONObject mergeJSONObject
+ident settingBatchRevisionCAS settingBatchRevisionCAS
 
 # A helper a lower package has.
 ident dayStart feedwindow.DayStart github.com/nwverse/persona/server/internal/assistant/feedwindow
