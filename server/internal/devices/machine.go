@@ -139,11 +139,13 @@ type Machine struct {
 	deploySource         string
 	deployVersion        string
 	deployRun            *deployRun
-	deployAutoWait       bool // an automatic update over ssh or tailcat waits for idle; a Redeploy clears it (deploy_ssh_auto.go)
-	deployIdleHeld       bool // that wait found the node busy: the fleet update goes on to the others (deploy_ssh_auto.go)
+	deployIdleHeld       bool // an automatic update found the node busy and waits: the fleet update goes on to the others
 	deployWatch          *nodeDeployWatch
 	switching            switchingQueue // bounded session.send queue during switching handover window (deploy_rpc.go)
 	updateHandoff        bool           // grace expired while waiting for idle: no new headless turns until the update settles
+	// deployIdleSkip: set while an automatic update of a node that cannot hand over waits for its machine to be idle
+	// (deploy.go waitAutoDeployIdle); a manual Redeploy closes it, and the run goes on at once.
+	deployIdleSkip chan struct{}
 	// via is how the connection runs (local | ssh | tailcat | link | service | hub), path how tailcat's packets go.
 	via, path                  string
 	directFailed, switchedBack time.Time

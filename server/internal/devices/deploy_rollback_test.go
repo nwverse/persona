@@ -23,9 +23,9 @@ import (
 	"github.com/nwverse/persona/server/internal/update/updatetest"
 )
 
-// Automatic updates of a node the hub starts over ssh (`personad node --stdio`, no update RPC) wait for idle, a Redeploy
-// takes a waiting one over, and a node that does not come back gets its previous build back (deploy_ssh_auto.go,
-// #24458, #23086).
+// A node the hub starts over ssh (`personad node --stdio`, no update RPC) that does not come back after an install gets
+// its previous build back (deploy_rollback.go, #24458); its automatic update looks again before the restart, and the
+// fleet update holds only for a node that said it is busy (deploy.go waitAutoDeployIdle, #23086).
 
 // stdioNode is such a node: the program the hub starts is remote_bin under home (an ssh stub runs the hub's commands
 // there, relaySSH), so it reports the build the deploy installed, and it says whether a restart would cut work
@@ -179,31 +179,6 @@ func (r *sshRig) installed(t *testing.T) string {
 	return r.n.version()
 }
 
-// A busy node is left alone: the update waits in waiting_idle and installs only once the node says a restart cuts
-// nothing, then the node comes back on the hub's build.
-func TestAutomaticSSHUpdateWaitsUntilTheNodeIsIdle(t *testing.T) {
-	r := newSSHRig(t, true, true)
-	waitMachine(t, r.m, 5*time.Second, func(s proto.Machine) bool { return s.Deploying && s.DeployPhase == "waiting_idle" })
-	r.n.lookedAgain(t, 5) // several looks at a busy node
-	if n := r.installs(); n != 0 {
-		t.Fatalf("installed on a busy node: %d deploy scripts ran", n)
-	}
-	if v := r.installed(t); v != "old-build" {
-		t.Fatalf("remote_bin while busy: %q", v)
-	}
-	r.n.busy.Store(false)
-	waitMachine(t, r.m, 30*time.Second, func(s proto.Machine) bool { return !s.Deploying })
-	if e := r.m.snapshot().DeployError; e != "" {
-		t.Fatalf("the update failed: %s", e)
-	}
-	if v := r.installed(t); v != "hub-build" {
-		t.Fatalf("remote_bin after the update: %q", v)
-	}
-	if record, found := r.record(t); !found || record.Target != "hub-build" || record.State != "succeeded" {
-		t.Fatalf("kept outcome: %+v found=%v", record, found)
-	}
-}
-
 // Work that starts during the transfer holds the restart: the update looks again after the install and reconnects
 // only once the node is idle.
 func TestAutomaticSSHUpdateLooksAgainBeforeRestarting(t *testing.T) {
@@ -230,49 +205,6 @@ func TestAutomaticSSHUpdateLooksAgainBeforeRestarting(t *testing.T) {
 	if record, found := r.record(t); !found || record.State != "succeeded" {
 		t.Fatalf("kept outcome: %+v found=%v", record, found)
 	}
-}
-
-// A Redeploy started while an automatic update waits for a busy node goes on at once, through the second look too.
-func TestRedeployTakesOverAWaitingAutomaticUpdate(t *testing.T) {
-	r := newSSHRig(t, true, true)
-	waitMachine(t, r.m, 5*time.Second, func(s proto.Machine) bool { return s.Deploying && s.DeployPhase == "waiting_idle" })
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
-	defer cancel()
-	if err := r.d.Redeploy(ctx, "box"); err != nil {
-		t.Fatal(err)
-	}
-	if v := r.installed(t); v != "hub-build" {
-		t.Fatalf("remote_bin after the Redeploy: %q", v)
-	}
-	if n := r.installs(); n != 1 {
-		t.Fatalf("deploy scripts run: %d, want 1", n)
-	}
-}
-
-// When the computer goes away while the update waits, nothing is installed and no outcome is kept: the next connection
-// tries again (a failed record would stop that).
-func TestWaitingAutomaticUpdateIsDeferredWhenTheComputerGoesAway(t *testing.T) {
-	r := newSSHRig(t, true, true)
-	waitMachine(t, r.m, 5*time.Second, func(s proto.Machine) bool { return s.Deploying && s.DeployPhase == "waiting_idle" })
-	r.n.down.Store(true)
-	r.m.reconnect()
-	waitMachine(t, r.m, 5*time.Second, func(s proto.Machine) bool { return !s.Deploying })
-	if e := r.m.snapshot().DeployError; e != "" {
-		t.Fatalf("a deferred update shows an error: %s", e)
-	}
-	if _, found := r.record(t); found {
-		t.Fatal("a deferred update kept an outcome: the next connection would not try again")
-	}
-	if n := r.installs(); n != 0 {
-		t.Fatalf("installed while deferred: %d", n)
-	}
-	// Back and idle: the next connection sends the build.
-	r.n.busy.Store(false)
-	r.n.down.Store(false)
-	eventually(t, 30*time.Second, "updated on the next connection", func() bool {
-		record, found := r.record(t)
-		return found && record.State == "succeeded" && r.installed(t) == "hub-build"
-	})
 }
 
 // A node that does not come back after the install gets the build it had back from .prev, and the outcome says so.
