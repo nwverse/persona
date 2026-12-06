@@ -22,6 +22,7 @@ import (
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/chatsearch"
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/conversationlog"
@@ -336,7 +337,7 @@ func (d *fleetDevs) UsageGatewayAccounts() proto.GatewayAccounts {
 }
 
 func (d *fleetDevs) UsageGatewaySourceForURL(baseURL string) (string, bool) {
-	want := normalGatewayEndpoint(baseURL)
+	want := models.NormalGatewayEndpoint(baseURL)
 	if want == "" {
 		return "", false
 	}
@@ -344,7 +345,7 @@ func (d *fleetDevs) UsageGatewaySourceForURL(baseURL string) (string, bool) {
 	defer d.mu.Unlock()
 	matched := ""
 	for src, raw := range d.gatewayURLs {
-		if normalGatewayEndpoint(raw) != want {
+		if models.NormalGatewayEndpoint(raw) != want {
 			continue
 		}
 		if matched != "" && matched != src {
@@ -1214,7 +1215,7 @@ func memA2AFixture(t *testing.T) (*Service, *a2aTestHub, *memA2AStore, a2aCaller
 	f.sessions[peer.Machine] = []proto.Session{{SessionID: peer.Session, Status: proto.StatusIdle, Agent: "pi",
 		SourceKind: "runtime", Capabilities: &proto.SessionCapabilities{Send: true, Read: true}}}
 	s := New(Options{Hub: h, Store: func() Store { return st }, Logf: testLogf(t)})
-	s.discoveredAllowAll = true
+	s.models().AllowAllDiscovered(true)
 	return s, h, st, a2aSessionCaller(from), peer
 }
 
@@ -1573,7 +1574,7 @@ func onBoxTask(t *testing.T, s *Service, sid, origin string, closed bool, doneWh
 
 // speedTier11141 adds speed through JSON, as the settings and MCP callers do. Keeping the construction on the wire
 // shape lets the acceptance test compile on a hub whose ModelTier does not have the field yet.
-func speedTier11141(t *testing.T, tier ModelTier, speed string) ModelTier {
+func speedTier11141(t *testing.T, tier models.ModelTier, speed string) models.ModelTier {
 	t.Helper()
 	raw, err := json.Marshal(tier)
 	if err != nil {
@@ -2578,11 +2579,11 @@ func failAgain(t *testing.T, s *Service, f *fakeHub, i int, errText string) {
 }
 
 func setGatewayHealth(s *Service, machine, launcher string) {
-	s.health.mu.Lock()
-	defer s.health.mu.Unlock()
-	s.healthLoadLocked(context.Background())
-	s.health.recs[healthKey(machine, launcher)] = &LauncherHealth{Machine: machine, Launcher: launcher,
-		State: healthFailing, Kind: errKindTimeout, CheckedAt: time.Now()}
+	s.models().HealthState().Mu.Lock()
+	defer s.models().HealthState().Mu.Unlock()
+	s.models().HealthLoadLocked(context.Background())
+	s.models().HealthState().Recs[models.HealthKey(machine, launcher)] = &models.LauncherHealth{Machine: machine, Launcher: launcher,
+		State: models.HealthFailing, Kind: models.ErrKindTimeout, CheckedAt: time.Now()}
 }
 
 const limitText = "You've hit your session limit · resets 4:20pm (UTC)"
@@ -4850,7 +4851,7 @@ func spaceA2AFixture(t *testing.T) (s *Service, h *a2aTestHub, st *spaceA2AStore
 	f.sessions["box"] = []proto.Session{{SessionID: peer.Session, Status: proto.StatusIdle, Agent: "pi",
 		SourceKind: "runtime", Capabilities: &proto.SessionCapabilities{Send: true, Read: true}}}
 	s = New(Options{Hub: h, Store: func() Store { return st }, Logf: testLogf(t)})
-	s.discoveredAllowAll = true
+	s.models().AllowAllDiscovered(true)
 	installTestTrackKinds(s)
 	setSettings(t, s, func(v *Settings) { v.MachineID = "mac" })
 	return s, h, st, space, other, main, peer
@@ -5114,4 +5115,15 @@ func checkReviewAdapterCalls(t *testing.T, calls []repositoryAdapterRPC, want ..
 	if !slices.Equal(got, want) {
 		t.Fatalf("adapter calls = %v, want %v", got, want)
 	}
+}
+
+// createdCard is ix as the manager registers it when its agent asks (waitRegisteredInteraction, the Codex sync):
+// stamped, and bound to the to-do its agent works on at that moment (#23886). Its answer counts for that to-do only,
+// whatever the agent works on by the time the owner answers; a card never bound (one an older manager made) counts
+// for none.
+func createdCard(s *Service, ix proto.Interaction) proto.Interaction {
+	if ix.CreatedAt.IsZero() {
+		ix.CreatedAt = time.Now().UTC()
+	}
+	return s.bindInteractionTodo(context.Background(), ix)
 }
