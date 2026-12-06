@@ -240,7 +240,8 @@ export function terminalHits(machines: readonly MachinePanes[], query: string): 
             agent: p.agent,
             surface: p.surface,
             state: p.state,
-            to: { name: "terminal", mid: m.mid, id: p.id },
+            // a shell of My terminals opens on the Terminal page (/shell)
+            to: sp.home ? { name: "shell", mid: m.mid, id: p.id } : { name: "terminal", mid: m.mid, id: p.id },
             score: s,
           });
         }

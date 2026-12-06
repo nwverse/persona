@@ -77,7 +77,7 @@ function canWorktreeIn(mid: string, host: string | undefined, workspace: string 
 export function nodesFor(ctx: PaletteContext): Where[] {
   const state = getState();
   const machine = (mid: string) => state.machines.find((m) => m.id === mid);
-  if (ctx.route.name === "terminal" && ctx.route.mid && ctx.route.id) {
+  if ((ctx.route.name === "terminal" || ctx.route.name === "shell") && ctx.route.mid && ctx.route.id) {
     const mid = ctx.route.mid;
     const found = findPane(trees.get(mid) ?? [], ctx.route.id);
     const online = machine(mid)?.online !== false;

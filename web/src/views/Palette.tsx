@@ -26,6 +26,7 @@ import { noteArchived } from "../lib/agent-archives";
 import { conversationPage } from "../lib/conversation-page";
 import { conversationTitle } from "./assistant/conversations";
 import { href, navigate, type Route } from "../lib/router";
+import { HOME_FEATURE } from "../lib/shell-entry";
 import { composing } from "../lib/send-history";
 import { useAgentSessions } from "../lib/sessions";
 import { PALETTE_RECENT_CHATS, shownChats, useRecentChats } from "../lib/recent-chats";
@@ -594,8 +595,9 @@ function PaletteView({
 }: PaletteViewProps) {
   const {
     route, listShown, q, hasControlledQuery, setQ, sessions, assistant, machines, pins, interactions,
-    completeList, panesOn, searchOn, inboxItems, pages, recentChats, bindings, preferTab, owner, epoch, revision, isDeleted,
+    completeList, panesOn, searchOn, inboxItems, pages, recentChats, bindings, preferTab, owner, epoch, revision, isDeleted, features,
   } = sources;
+  const homeOn = features.includes(HOME_FEATURE);
   const account = JSON.stringify([owner, epoch]);
   const priorAccount = useRef(account);
   const { mode, text } = parseQuery(q);
@@ -685,11 +687,12 @@ function PaletteView({
       ...pages.map((p) => ({ key: p.k, title: p.label, icon: p.icon, ...(p.navIconUrl ? { navIconUrl: p.navIconUrl } : {}), to: p.to })),
       // the Inbox's History tab, which was the Notifications page (#22964): "Notifications" still finds it
       ...(pages.some((p) => p.k === "inbox") ? [{ key: "inbox-history", title: t("palette.place_inbox_history"), icon: "bell" as const, to: { name: "inbox", view: "history" } as Route }] : []),
-      // the Sessions and Terminal page's Terminals list (#4754): every plain terminal, to open one and type
-      ...(panesOn ? [{ key: "terminals", title: t("palette.place_terminals"), icon: "terminal" as const, to: { name: "terminal", view: "terminals" } as Route }] : []),
+      // the Terminal page (/shell) where the hub opens My terminals; else the Terminals list (#4754), to open one and type
+      ...(homeOn ? [{ key: "shell", title: t("sidebar.nav_shell"), icon: "terminal" as const, to: { name: "shell" } as Route }]
+        : panesOn ? [{ key: "terminals", title: t("palette.place_terminals"), icon: "terminal" as const, to: { name: "terminal", view: "terminals" } as Route }] : []),
     ].map((p) => ({ ...p, words: agentSearch?.placeWords(p.key) ?? "" })),
     // eslint-disable-next-line react-hooks/exhaustive-deps -- `pages` is new each render; pagesKey says what it holds
-    [hasAssistant, pagesKey, panesOn, agentSearch],
+    [hasAssistant, pagesKey, panesOn, homeOn, agentSearch],
   );
   const rows = useRef<(HTMLButtonElement | null)[]>([]);
   const list = useRef<HTMLDivElement>(null);
@@ -802,13 +805,13 @@ function PaletteView({
     all.sort((a, b) => b.score - a.score || (agentSearch && a.kind === "session" && b.kind === "session" && !a.hit.assistant && !b.hit.assistant
       ? agentSearch.runtimeOrder(a.hit.s, b.hit.s) : byTime(b.at, a.at)));
     const mail = (operators ? [] : inboxHits(inboxItems.filter((it) => !isDone(it)), text)).map((h) => ({ kind: "inbox" as const, key: h.key, hit: h, score: h.score }));
-    const goRows = (operators ? [] : placeHits(places, text)).map((h) => ({ kind: "place" as const, key: h.key, hit: h, score: h.score }));
+    const goRows = (operators ? [] : placeHits(homeOn && agentSearch ? [...places, ...agentSearch.terminalPlaces(machines, text)] : places, text)).map((h) => ({ kind: "place" as const, key: h.key, hit: h, score: h.score }));
     const savedRows: Row[] = !query && !saved.state.unsupported ? (saved.state.document?.searches ?? []).slice(0, 5).map((item) => ({ kind: "saved", key: `saved:${item.id}`, item })) : [];
     // Loaded runtime pages stay reachable; unrelated local groups retain their existing cap.
     let others = 0;
     const window = all.filter((row) => remoteKeys.has(row.key) || others++ < 40);
     return [...recentRows, ...savedRows, ...orderGroups<Row & { score: number }>([window, mail, goRows]).flat()];
-  }, [mode, text, operators, agentSearch, sessions, assistant, machines, pins, interactions, machinePanes, inboxItems, places, recentChats, answer, saved.state.document, saved.state.unsupported, runtimeSearch.hits, runtimeSearch.loaded, runtimeSearch.supported, runtimeSearch.loading, runtimeSearch.loadingMore, runtimeSearch.hasMore, runtimeSearch.error, runtimeSearch.moreError, runtimeSearch.mergeHits, revision, preferTab, isDeleted, conversationRouteFor]);
+  }, [mode, text, operators, agentSearch, homeOn, sessions, assistant, machines, pins, interactions, machinePanes, inboxItems, places, recentChats, answer, saved.state.document, saved.state.unsupported, runtimeSearch.hits, runtimeSearch.loaded, runtimeSearch.supported, runtimeSearch.loading, runtimeSearch.loadingMore, runtimeSearch.hasMore, runtimeSearch.error, runtimeSearch.moreError, runtimeSearch.mergeHits, revision, preferTab, isDeleted, conversationRouteFor]);
 
   // command mode: what other modules offer for here, then the registered commands with their shortcuts
   const commands = useMemo((): Row[] => {
@@ -820,13 +823,15 @@ function PaletteView({
       const ok = onRunCommand ? onRunCommand(id, digit) !== false : runShortcut(id, { digit });
       if (!ok) notify(t("palette.command_unavailable"));
     };
-    const available = isCommandAvailable ?? defaultAvailable;
+    const can = isCommandAvailable ?? defaultAvailable;
+    const available = (id: string) => (id !== "open-terminal" || homeOn) && can(id);
     // Go back to the previous conversation (#2191): the newest opened here other than the one on the page that still exists
     const back = previousChat(recentChats, sessions, assistant?.conversations ?? [], resolveConversationRoute);
     const extra: PaletteCommand[] = [
       ...(back ? [{ id: "app:previous-chat", title: t("palette.previous_chat"), detail: chatTitle(back.s, back.to.name === "persona", false, preferTab), section: SCOPE_LABEL.global, icon: "undo" as const, keywords: "back previous last recent 返回 上一个 最近", run: () => go(back.to) }] : []), // i18n-ignore: search words in both languages, as PLACE_WORDS
       { id: "app:new-agent", title: t("palette.new_agent"), section: SCOPE_LABEL.global, icon: "plus", keywords: "new agent", run: onNewAgent },
       { id: "app:new-conversation", title: t("palette.new_conversation"), section: SCOPE_LABEL.global, icon: "chat", keywords: "persona new", run: () => go({ name: "persona-new" }) },
+      ...(homeOn && agentSearch ? agentSearch.terminalCommands(machines, SCOPE_LABEL.global, go) : []),
     ];
     const ctxCmds = controlledContextCommands === undefined
       ? contextCommands({ route, pane })
@@ -836,7 +841,7 @@ function PaletteView({
     const all = [...ctxCmds, ...appCommands({ bindings, available, run, machines: machines.map((m) => ({ id: m.id, name: m.name })), shortcuts: SHORTCUTS, scopeLabels: SCOPE_LABEL, extra })];
     return filterCommands(all, text).map((cmd) => ({ kind: "command" as const, key: cmd.id, cmd }));
     // eslint-disable-next-line react-hooks/exhaustive-deps -- `route` is parsed anew each render; its path says it all
-  }, [open, mode, text, controlledCommands, controlledContextCommands, isCommandAvailable, onRunCommand, bindings, machines, pane?.mid, pane?.sid, formatHref(route), onNewAgent, recentChats, sessions, assistant, preferTab, nodeCommandsToken, go, notify, resolveConversationRoute]);
+  }, [open, mode, text, controlledCommands, controlledContextCommands, isCommandAvailable, onRunCommand, bindings, machines, homeOn, agentSearch, pane?.mid, pane?.sid, formatHref(route), onNewAgent, recentChats, sessions, assistant, preferTab, nodeCommandsToken, go, notify, resolveConversationRoute]);
   const shown = useMemo(() => (mode === "command" ? commands : [...hits, ...files.rows]), [mode, commands, hits, files.rows]);
 
   // Saved shortcuts can arrive or move while the palette is open. Keep the highlighted identity rather than
