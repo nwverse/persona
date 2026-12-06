@@ -29,6 +29,9 @@ export interface ProviderModel extends ReportedMeta {
   context_window?: number;
   efforts?: string[];
   default_effort?: string;
+  /** proto.ProviderModel.Manual: the row was typed by hand in the wizard rather than reported by a discovery.
+   *  Persisted with the model list so reconciliation keeps it across save/reopen (#22753). */
+  manual?: boolean;
 }
 
 /** What a gateway reported of a model that the form does not show (#8778): its output limit, every thinking level in
@@ -107,7 +110,7 @@ export interface FormModel {
   checked: boolean;
   meta: ReportedMeta;
   /** Added by hand through the typed-ID row rather than from a gateway discovery; reconciliation keeps it (#22753).
-   *  Form-only: modelsOf sends the catalog fields and never this flag. */
+   *  Serialized as ProviderModel.manual and restored by formFromView, so the protection survives save/reopen. */
   manual?: boolean;
 }
 
@@ -206,7 +209,11 @@ export function newForm(): ProviderForm {
 const numText = (n?: number) => (n ? String(n) : "");
 
 export function formModel(m: ProviderModel, checked = true): FormModel {
-  return { id: m.id, name: m.name ?? "", context_window: numText(m.context_window), efforts: [...(m.efforts ?? [])], default_effort: m.default_effort ?? "", checked, meta: metaOf(m) };
+  return {
+    id: m.id, name: m.name ?? "", context_window: numText(m.context_window), efforts: [...(m.efforts ?? [])], default_effort: m.default_effort ?? "", checked, meta: metaOf(m),
+    // Only a persisted hand-typed marker is carried; discovered rows and older records stay without the key.
+    ...(m.manual === true ? { manual: true } : {}),
+  };
 }
 
 
@@ -531,6 +538,8 @@ function modelsOf(f: ProviderForm): ProviderModel[] {
       if (int(m.context_window)) out.context_window = int(m.context_window);
       if (m.efforts.length) out.efforts = [...m.efforts];
       if (m.default_effort) out.default_effort = m.default_effort;
+      // The provenance marker rides the model list to the hub and back (proto.ProviderModel.Manual).
+      if (m.manual === true) out.manual = true;
       return { ...out, ...metaOf(m.meta), no_effort: !!m.meta.no_effort };
     });
 }

@@ -928,8 +928,10 @@ describe("ProviderWizard with many models", () => {
     expect((put.body!.models as { id: string }[]).map((m) => m.id)).toEqual(["m1", "gw-model-05"]);
   });
 
-  it("prunes saved catalog rows a fresh discovery no longer reports while keeping the bound default (#22753)", async () => {
-    const existing: ProviderView = { ...saved, model: "m1", models: [{ id: "m1" }, { id: "stale-old" }] };
+  it("prunes saved catalog rows a fresh discovery no longer reports while keeping the bound default and a persisted hand-typed row (#22753)", async () => {
+    // `hand-typed` carries the persisted manual provenance (the wire field the wizard restores on open);
+    // it is absent from the new report and is not a binding slot, so only the marker keeps it.
+    const existing: ProviderView = { ...saved, model: "m1", models: [{ id: "m1" }, { id: "stale-old" }, { id: "hand-typed", manual: true }] };
     discovered = [{ id: "m1" }, { id: "new-live" }];
     act(() => root.render(<><ProviderWizard existing={existing} onClose={() => {}} onSaved={() => {}} /><Toasts /></>));
     await flush();
@@ -937,7 +939,7 @@ describe("ProviderWizard with many models", () => {
     await flush();
     act(() => button("下一步")!.click());
     await flush();
-    expect(rows()).toEqual(["m1", "new-live"]);
+    expect(rows()).toEqual(["m1", "hand-typed", "new-live"]);
   });
 
   it("keeps saved rows when discovery answers with a partial list and an error (#22753)", async () => {

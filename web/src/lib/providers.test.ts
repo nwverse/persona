@@ -452,6 +452,39 @@ describe("probes", () => {
   });
 });
 
+describe("manual model provenance across save and reopen (#22753)", () => {
+  // Review repro: a hand-typed id the gateway does not enumerate is protected inside the first form
+  // session, but the marker must survive Save -> reopen -> another complete discovery.
+  it("sends the marker in the save body and restores it from the saved view", () => {
+    const hand = { ...formModel({ id: "typed-id-not-listed" }), manual: true };
+    const form = ready({ models: [hand, formModel({ id: "live-one" })], model: "live-one" });
+
+    const sent = providerBody(form, null).models as { id: string; manual?: boolean }[];
+    expect(sent.find((m) => m.id === "typed-id-not-listed")?.manual).toBe(true);
+    expect(sent.find((m) => m.id === "live-one")?.manual).toBeUndefined();
+
+    // The hub persists proto.ProviderModel and returns the same entries in the launcher view.
+    const view = { name: "gw", models: sent } as ProviderView;
+    const reopened = formFromView(view);
+    expect(reopened.models.find((m) => m.id === "typed-id-not-listed")?.manual).toBe(true);
+
+    // A later complete discovery that no longer reports the hand-typed id keeps it.
+    const reconciled = mergeDiscovered(reopened.models, [{ id: "live-one" }], false, { prune: true });
+    expect(reconciled.map((m) => m.id)).toEqual(["typed-id-not-listed", "live-one"]);
+  });
+
+  it("keeps the marker through the PUT change comparison so an unchanged provider does not resend models", () => {
+    const view: ProviderView = {
+      name: "gw",
+      model: "m1",
+      models: [{ id: "m1" }, { id: "hand-x", manual: true }],
+    };
+    const reopened = formFromView(view);
+    expect(reopened.models.find((m) => m.id === "hand-x")?.manual).toBe(true);
+    expect(providerBody(reopened, view)).not.toHaveProperty("models");
+  });
+});
+
 describe("import preview", () => {
   const variant = (alias: string, model: string, extra: Partial<ImportedProvider> = {}): ImportedProvider =>
     ({ name: alias, model, models: [{ id: model }], aliases: [alias], sources: [{ alias, file: "~/.zshrc", hide: "ok" }], ...extra });
