@@ -4,10 +4,44 @@ import { ApiError, credentialOwner, enc, errorText } from "../../lib/api";
 import { MANAGER_HEADER } from "../../lib/manager-choice";
 import { apiOp } from "../../lib/ops";
 import { hubHas, putTodo, refreshTodos, useStore } from "../../lib/store";
-import { checklist } from "../../lib/supervision";
+import { checklist, type ChecklistEntry } from "../../lib/supervision";
 import type { Todo } from "../../lib/todos";
 import { Button, Dialog, toast } from "../../ui/atoms";
 import { todoWithDetail, useTodoDetail } from "../../features/todos/todo-reads";
+
+/** One revision-bound Pass in the criterion row. Return stays a single footer action with a scope dialog. */
+export function CriterionPassButton({ todo, entry, disabled = false }: { todo: Todo; entry: ChecklistEntry; disabled?: boolean }) {
+  const [busy, setBusy] = useState(false);
+  const admitted = useRef(false);
+  const supported = useStore((s) => hubHas(s.features, "todo_criterion_review"));
+  if (!supported || !entry.review?.actions.includes("pass") || entry.mark === "met" && entry.by?.trim() === "user") return null;
+  async function submit() {
+    if (!entry.review || admitted.current || busy || disabled) return;
+    admitted.current = true;
+    setBusy(true);
+    const owner = credentialOwner();
+    try {
+      const result = await apiOp<{ todo: Todo; delivery: "none" | "sent" | "failed" }>(`/todos/${enc(todo.id)}/criteria/review`, {
+        method: "POST", headers: todo.manager ? { [MANAGER_HEADER]: todo.manager } : undefined,
+        body: JSON.stringify({ criterion: entry.criterion, revision: entry.review.revision, action: "pass" }),
+      });
+      if (credentialOwner() !== owner) return;
+      putTodo({ ...result.todo, manager: todo.manager });
+      toast(t("criterion-review.acceptance_passed"), "ok");
+    } catch (error) {
+      if (credentialOwner() !== owner) return;
+      const conflict = error instanceof ApiError && error.status === 409;
+      if (conflict) void refreshTodos();
+      toast(conflict ? t("criterion-review.acceptance_changed") : t("criterion-review.acceptance_failed", { error: errorText(error) }), "error");
+    } finally {
+      admitted.current = false;
+      setBusy(false);
+    }
+  }
+  return <Button size="sm" tone="secondary" className="touch-hit font-normal!" aria-label={t("criterion-review.acceptance_pass_item")} busy={busy} disabled={disabled || busy} onClick={() => void submit()}>
+    {t("criterion-review.acceptance_pass_item")}
+  </Button>;
+}
 
 /** The card's single return action; choose the scope here instead of adding controls to each criterion. */
 export function CriterionReviewActions({ todo, disabled, admission, onBusyChange }: {

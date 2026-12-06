@@ -178,6 +178,9 @@ func (s *Service) InboxCollected(ctx context.Context, r assistantwire.InboxRound
 		// Recovery must not wake or maintain any unrelated Inbox item.
 		return nil
 	}
+	// Provider details already fetched for these Inbox moves can refresh task-bound criterion evidence without a
+	// model turn, an Agent delivery or another GitHub request. Do this only for newly collected events, not replay.
+	s.observeCriterionInboxEvents(ctx, slices.DeleteFunc(changed, func(it *InboxItem) bool { return failed[it.ID] }))
 	s.ageOutInboxNoise(ctx, now)
 	s.handoffLarkMentions(ctx)
 	if st := s.inboxDB(); st != nil {

@@ -12,6 +12,14 @@ import (
 
 const criterionObservationsKey = "assistant.criterion_observations"
 
+// sameCriterionObservationFacts ignores read timestamps and display-only fields. An unchanged provider answer
+// must not write the observation book or push a task update; its next event is still allowed to trigger a read.
+func sameCriterionObservationFacts(a, b assistantwire.CriterionArtifact) bool {
+	return a.Kind == b.Kind && triageNormalizePRURL(a.URL) == triageNormalizePRURL(b.URL) &&
+		a.HeadOid == b.HeadOid && a.CurrentHeadOid == b.CurrentHeadOid && a.Build == b.Build &&
+		a.CurrentBuild == b.CurrentBuild && a.ObservedState == b.ObservedState && a.VersionChangedAt == b.VersionChangedAt
+}
+
 // Observations have their own durable cache: refreshing provider facts must not count as Agent progress.
 type criterionObservationBook struct {
 	mu     sync.Mutex
@@ -83,7 +91,7 @@ func (s *Service) recordCriterionObservation(ctx context.Context, id string, obs
 		if old.Kind == assistantwire.CriterionArtifactKindPr && old.ObservedState != "merged" && observation.ObservedState != "merged" && old.CurrentHeadOid != "" && observation.CurrentHeadOid != "" && old.CurrentHeadOid != observation.CurrentHeadOid {
 			observation.VersionChangedAt = observation.ObservedAt
 		}
-		if old == observation {
+		if sameCriterionObservationFacts(old, observation) {
 			b.mu.Unlock()
 			return nil
 		}
@@ -126,4 +134,22 @@ func (s *Service) recordCriterionObservation(ctx context.Context, id string, obs
 	s.todos.mu.Unlock()
 	s.todosChanged(ctx)
 	return nil
+}
+
+// touchCriterionObservationMemory keeps the served "observed at" honest for a repeated unchanged event without a
+// database write, task revision, supervision signal or app-wide todo invalidation. A restart restores the last
+// persisted substantive observation and may therefore show it as old again.
+func (s *Service) touchCriterionObservationMemory(id string, observation assistantwire.CriterionArtifact) {
+	s.todos.mu.Lock()
+	defer s.todos.mu.Unlock()
+	task := s.todos.todos[id]
+	if task == nil {
+		return
+	}
+	for i, old := range task.criterionObservations {
+		if old.Kind == observation.Kind && triageNormalizePRURL(old.URL) == triageNormalizePRURL(observation.URL) {
+			task.criterionObservations[i].ObservedAt = observation.ObservedAt
+			return
+		}
+	}
 }

@@ -52,6 +52,10 @@ func artifactViews(t Todo, artifacts []assistantwire.CriterionArtifact, proofAt 
 				continue
 			}
 			observedAt, _ := time.Parse(time.RFC3339Nano, observation.ObservedAt)
+			// An Inbox event older than this criterion's own recheck is history, not a new version change.
+			if proofAt != nil && observedAt.Before(*proofAt) {
+				continue
+			}
 			prior, _ := time.Parse(time.RFC3339Nano, a.ObservedAt)
 			if observedAt.Before(prior) {
 				continue

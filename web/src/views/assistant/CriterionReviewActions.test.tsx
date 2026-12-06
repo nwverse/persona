@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Todo } from "../../lib/todos";
 import { CriterionReviewActions } from "./CriterionReviewActions";
 import { CriterionSummary } from "./CriterionSummary";
+import { ReviewChecklist } from "./ReviewChecklist";
 import { TaskDecision } from "./TaskDecision";
 import TaskDeliverables from "./TaskDeliverables";
 import { ApiError } from "../../lib/api";
@@ -95,6 +96,19 @@ describe("card return scope", () => {
   vi.stubGlobal("fetch", vi.fn(async (path: string) => Response.json(path.endsWith("/todos/demo") ? { todo: details } : {})));
   await act(async () => root.render(<TaskDeliverables todo={row} />));
   expect(host.querySelector(`[data-task-deliverables] a[href="${url}"]`)).not.toBeNull();
+ });
+ it("passes one criterion from the full verification drawer with its own revision", async () => {
+  await act(async () => root.render(<ReviewChecklist todo={todo} verificationDetails />));
+  const disclosure = document.querySelector<HTMLButtonElement>('button[aria-expanded="false"][aria-controls]');
+  expect(disclosure).toBeTruthy();
+  await act(async () => disclosure!.click());
+  const pass = [...document.querySelectorAll("button")].find((b) => b.getAttribute("aria-label") === "通过此条" && b.closest("li")?.textContent?.includes("Screenshot attached"));
+  expect(pass).toBeTruthy();
+  await act(async () => pass!.click());
+  expect(mocks.send).toHaveBeenCalledTimes(1);
+  expect(mocks.send.mock.calls[0][0]).toBe("/todos/demo/criteria/review");
+  expect(JSON.parse(mocks.send.mock.calls[0][1].body)).toEqual({ criterion: "Screenshot attached", revision: "image-1", action: "pass" });
+  expect(mocks.put).toHaveBeenCalledWith({ ...todo, manager: undefined });
  });
  it("returns only the selected criterion using its captured revision", async () => {
   await act(async () => root.render(<CriterionReviewActions todo={todo} />));

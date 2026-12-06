@@ -34,11 +34,9 @@
   "goal_return_title": "Return this task",
   "goal_return_message": "Please rework this task based on my feedback: {reason}",
   "acceptance_observation_old": "No recent successful provider read.",
-  "acceptance_refresh": "Retry status",
   "acceptance_deploy_unpinned": "No checked change version was recorded; add evidence.",
   "acceptance_deploy_included": "The checked change is still deployed.",
   "acceptance_deploy_removed": "The checked change is no longer deployed.",
   "acceptance_deploy_unverified": "Could not verify whether the checked change is still deployed.",
-  "acceptance_return_select": "Criterion to rework",
-  "acceptance_refresh_now": "Refresh evidence"
+  "acceptance_return_select": "Criterion to rework"
 }

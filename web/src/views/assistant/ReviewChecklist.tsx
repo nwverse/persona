@@ -13,6 +13,7 @@ import type { Todo, SessionLookup } from "../../lib/todos";
 import { cx } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 import { DisclosureSection } from "../../ui/DisclosureSection";
+import { CriterionPassButton } from "./CriterionReviewActions";
 import { AcceptanceEvidence } from "./AcceptanceEvidence";
 import { ReviewBadge } from "./Supervision";
 import { TaskWaitInfo } from "./TaskWaitInfo";
@@ -85,7 +86,7 @@ export function ReviewChecklist({
     mainConversationId: assistantMatchesTodo ? assistant?.main : undefined,
     lookup,
   };
-  const criterionRows = list.map((c) => <CriterionRow key={`${todo.manager ?? ""}/${todo.id}/${c.criterion}`} todo={todo} entry={c} authorCtx={authorCtx} />);
+  const criterionRows = list.map((c) => <CriterionRow key={`${todo.manager ?? ""}/${todo.id}/${c.criterion}`} todo={todo} entry={c} authorCtx={authorCtx} verificationDetails={verificationDetails} />);
   if (verificationDetails) return list.length > 0 && (
     <DisclosureSection data-verify-drawer-checks bodyId={detailsId} lazy chevron="end"
       className="min-w-0 rounded-control border border-line text-meta"
@@ -130,7 +131,7 @@ export function ReviewChecklist({
 }
 
 /** Only an owner's current pass folds by default; unresolved or expired proof stays visible. */
-function CriterionRow({ todo, entry: c, authorCtx }: { todo: Todo; entry: ChecklistEntry; authorCtx: EvidenceAuthorContext }) {
+function CriterionRow({ todo, entry: c, authorCtx, verificationDetails = false }: { todo: Todo; entry: ChecklistEntry; authorCtx: EvidenceAuthorContext; verificationDetails?: boolean }) {
   const [expanded, setExpanded] = useState(false);
   const bodyId = useId();
   const passed = c.mark === "met" && c.by?.trim() === "user";
@@ -139,7 +140,7 @@ function CriterionRow({ todo, entry: c, authorCtx }: { todo: Todo; entry: Checkl
   const author = evidenceAuthorLabel(c.by, authorCtx);
   const role = c.by?.trim().startsWith("agent:") ? t("criterion-review.acceptance_agent") : c.by?.trim().startsWith("supervisor:") ? t("criterion-review.acceptance_supervisor") : undefined;
   return (
-    <li className="py-3 text-meta first:pt-2 last:pb-1">
+    <li className={cx("py-3 text-meta first:pt-2 last:pb-1", verificationDetails && "col-span-full")}>
       <div className="flex items-baseline gap-2">
         <span aria-label={m.label()} className={cx("inline-flex shrink-0 items-center gap-1 text-meta", m.className)}>{c.mark === "unchecked" && <Icon name="minus" size={13} stroke={2.4} />}{t(`criterion-review.acceptance_${c.mark}`)}</span>
         {passed ? <button type="button" aria-expanded={open} aria-controls={bodyId} onClick={() => setExpanded(!expanded)} className="touch-hit flex min-w-0 items-center gap-1 text-left text-ink pointer-coarse:min-h-11">
@@ -160,6 +161,7 @@ function CriterionRow({ todo, entry: c, authorCtx }: { todo: Todo; entry: Checkl
           </>}
           {c.at && <><span aria-hidden>·</span><time dateTime={c.at} title={c.at}>{formatDate(c.at, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })}</time></>}
         </span>}
+        {verificationDetails && <span className="ml-auto"><CriterionPassButton todo={todo} entry={c} /></span>}
       </div>
     </li>
   );
