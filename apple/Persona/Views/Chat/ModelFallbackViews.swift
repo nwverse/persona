@@ -185,7 +185,7 @@ struct RefusalNotice: View {
                                identifier: "refusal-notice")
         } else {
             HStack(spacing: Theme.Space.m) {
-                rule
+                ModelChangeDivider.rule
                 HStack(spacing: Theme.Space.sm) {
                     ThemedIcon(Theme.Icon.error).scaledFrame(width: Theme.Size.iconXS, height: Theme.Size.iconXS)
                     Text(ModelFallbackText.refusedLine).lineLimit(1)
@@ -193,20 +193,13 @@ struct RefusalNotice: View {
                 .font(Theme.Font.label)
                 .foregroundStyle(Theme.cautionText)
                 .fixedSize()
-                rule
+                ModelChangeDivider.rule
             }
             .padding(.vertical, Theme.Space.s)
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(ModelFallbackText.refusedLine)
             .accessibilityIdentifier("refusal-notice")
         }
-    }
-
-    private var rule: some View {
-        let beautiful = AppStyle.current.usesBeautifulUI
-        return Rectangle().fill(beautiful ? Theme.cardStroke : Color(uiColor: .separator))
-            .frame(height: beautiful ? Theme.Size.line : Theme.Size.hairline)
-            .frame(minWidth: Theme.Space.l, maxWidth: .infinity)
     }
 }
 

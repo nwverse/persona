@@ -157,7 +157,8 @@ struct ModelChangeDivider: View {
 
     private var models: String { names.from.isEmpty ? names.to : names.from + " → " + names.to }
 
-    private var rule: some View {
+    /// One of the hairlines either side; the quiet refused line (`RefusalNotice`) draws the same.
+    static var rule: some View {
         let beautiful = AppStyle.current.usesBeautifulUI
         return Rectangle().fill(beautiful ? Theme.cardStroke : Color(uiColor: .separator))
             .frame(height: beautiful ? Theme.Size.line : Theme.Size.hairline)
@@ -202,9 +203,9 @@ struct ModelChangeDivider: View {
         ViewThatFits(in: .horizontal) {
             MeasuredOnce {
                 HStack(spacing: Theme.Space.m) {
-                    rule
+                    Self.rule
                     chip(wrapped: false)
-                    rule
+                    Self.rule
                 }
             }
             MeasuredOnce { chip(wrapped: true) }
