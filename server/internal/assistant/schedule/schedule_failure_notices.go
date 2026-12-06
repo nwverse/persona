@@ -1,4 +1,4 @@
-package assistant
+package schedule
 
 import (
 	"cmp"
@@ -10,8 +10,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
 // Consecutive scheduled-run failures are told once per error, not once per run (#17289).
@@ -41,9 +43,9 @@ import (
 // readiness skips are not failures and do not end a sequence.
 
 const (
-	failureNoticeSweepInterval = 10 * time.Second
-	failureNoticeMaxAttempts   = 8
-	failureNoticeMaxDelay      = 5 * time.Minute
+	FailureNoticeSweepInterval = 10 * time.Second
+	FailureNoticeMaxAttempts   = 8
+	FailureNoticeMaxDelay      = 5 * time.Minute
 	failureNoticeMaxSequences  = 512
 	failureNoticeMaxOutcomes   = 64
 	failureNoticeSettledKeep   = 24 * time.Hour
@@ -66,7 +68,7 @@ type failureNoticeBook struct {
 	Sequences map[string]*failureNoticeSequence `json:"sequences,omitempty"`
 	// Outcomes are runs whose final outcome has not been applied yet, in run-start order. A watcher registers one
 	// before it waits; an immediate pre-dispatch failure may add a ready one directly.
-	Outcomes map[string][]failureNoticeOutcome `json:"outcomes,omitempty"`
+	Outcomes map[string][]FailureNoticeOutcome `json:"outcomes,omitempty"`
 	// Settled remembers run IDs already applied or abandoned, so a late duplicate cannot double-count a run.
 	Settled map[string]time.Time `json:"settled,omitempty"`
 }
@@ -87,7 +89,7 @@ type failureNoticeOrigin struct {
 	SessionID string
 }
 
-type failureNoticeOutcome struct {
+type FailureNoticeOutcome struct {
 	Run             ScheduleRun `json:"run"`
 	Of              time.Time   `json:"of,omitempty"` // run-start order; empty: Run.At, else RegisteredAt
 	RegisteredAt    time.Time   `json:"registered_at,omitempty"`
@@ -123,18 +125,18 @@ func (b *failureNoticeBook) init() {
 		b.Sequences = map[string]*failureNoticeSequence{}
 	}
 	if b.Outcomes == nil {
-		b.Outcomes = map[string][]failureNoticeOutcome{}
+		b.Outcomes = map[string][]FailureNoticeOutcome{}
 	}
 	if b.Settled == nil {
 		b.Settled = map[string]time.Time{}
 	}
 }
 
-// failureNoticeKey is a to-do's identity when the routine has one, so a to-do that moves between routines keeps one
+// FailureNoticeKey is a to-do's identity when the routine has one, so a to-do that moves between routines keeps one
 // sequence; otherwise the routine's own identity. The key is a JSON object key in the saved book: a NUL separator
 // marshals to \u0000, which PostgreSQL jsonb refuses (22P05), so nothing would ever be saved. The two prefixes
 // differ, so ":" keeps them apart whatever the ID holds.
-func failureNoticeKey(t Task) string {
+func FailureNoticeKey(t Task) string {
 	if id := strings.TrimSpace(t.TodoID); id != "" {
 		return "todo:" + id
 	}
@@ -144,41 +146,41 @@ func failureNoticeKey(t Task) string {
 // failureNoticeTracked: only ordinary repeating runs join this book. One-offs, manual runs, page routines and
 // Facts/Report briefings keep their existing notices; an unknown delivery keeps its baseline streak alert.
 func failureNoticeTracked(t Task, run ScheduleRun) bool {
-	return t.Repeat != repeatOnce && !run.Manual && !t.Facts && !t.Report && t.PageID == "" && !run.DeliveryUnknown
+	return t.Repeat != RepeatOnce && !run.Manual && !t.Facts && !t.Report && t.PageID == "" && !run.DeliveryUnknown
 }
 
 func failureNoticeOriginFor(t Task, run ScheduleRun) failureNoticeOrigin {
-	if run.noticeOriginSet {
-		return run.noticeOrigin
+	if run.NoticeOriginSet {
+		return run.NoticeOrigin
 	}
 	return failureNoticeOrigin{MachineID: t.MachineID, SessionID: t.SessionID}
 }
 
-// registerFailureNoticeRun records that a watched run exists, before its watcher can settle. It is idempotent.
-func (s *Service) registerFailureNoticeRun(t Task, run ScheduleRun) {
+// RegisterFailureNoticeRun records that a watched run exists, before its watcher can settle. It is idempotent.
+func (c *Component) RegisterFailureNoticeRun(t Task, run ScheduleRun) {
 	if !failureNoticeTracked(t, run) || run.ID == "" {
 		return
 	}
-	s.sched.failureNoticeMu.Lock()
-	defer s.sched.failureNoticeMu.Unlock()
-	sc, err := s.lockedSchedule(context.Background())
+	c.sched.failureNoticeMu.Lock()
+	defer c.sched.failureNoticeMu.Unlock()
+	sc, err := c.LockedSchedule(context.Background())
 	if err != nil {
 		return
 	}
-	defer sc.mu.Unlock()
-	now := s.failureNoticeNowTime().UTC()
-	b := &sc.failureNotices
+	defer sc.Mu.Unlock()
+	now := c.failureNoticeNowTime().UTC()
+	b := &sc.FailureNotices
 	b.init()
 	changed := b.pruneLocked(now)
-	key := failureNoticeKey(t)
+	key := FailureNoticeKey(t)
 	origin := failureNoticeOriginFor(t, run)
 	outcomes := b.Outcomes[key]
-	if !slices.ContainsFunc(outcomes, func(o failureNoticeOutcome) bool { return o.Run.ID == run.ID }) {
-		of := run.of
+	if !slices.ContainsFunc(outcomes, func(o FailureNoticeOutcome) bool { return o.Run.ID == run.ID }) {
+		of := run.Of
 		if of.IsZero() {
 			of = run.At
 		}
-		outcomes = append(outcomes, failureNoticeOutcome{
+		outcomes = append(outcomes, FailureNoticeOutcome{
 			Run: run, Of: of, RegisteredAt: now, Space: t.Space,
 			OriginMachineID: origin.MachineID, OriginSessionID: origin.SessionID,
 		})
@@ -187,47 +189,47 @@ func (s *Service) registerFailureNoticeRun(t Task, run ScheduleRun) {
 		changed = true
 	}
 	if changed {
-		s.saveFailureNoticesLocked(sc)
+		c.saveFailureNoticesLocked(sc)
 	}
 }
 
-// settleFailureNoticeFailure applies a confirmed failed run and, when it is this sequence's first uncovered failure or
+// SettleFailureNoticeFailure applies a confirmed failed run and, when it is this sequence's first uncovered failure or
 // a changed error, queues the notice. covered means an existing streak notice already told this failure.
-func (s *Service) settleFailureNoticeFailure(ctx context.Context, t Task, run ScheduleRun, errText string, covered bool) {
-	s.settleFailureNoticeOutcome(ctx, t, run, runFailed, errText, covered)
+func (c *Component) SettleFailureNoticeFailure(ctx context.Context, t Task, run ScheduleRun, errText string, covered bool) {
+	c.settleFailureNoticeOutcome(ctx, t, run, RunFailed, errText, covered)
 }
 
-// settleFailureNoticeSuccess applies a genuinely completed success, owing one recovery after an alerted sequence.
-func (s *Service) settleFailureNoticeSuccess(ctx context.Context, t Task, run ScheduleRun) {
-	s.settleFailureNoticeOutcome(ctx, t, run, runOK, "", false)
+// SettleFailureNoticeSuccess applies a genuinely completed success, owing one recovery after an alerted sequence.
+func (c *Component) SettleFailureNoticeSuccess(ctx context.Context, t Task, run ScheduleRun) {
+	c.settleFailureNoticeOutcome(ctx, t, run, RunOK, "", false)
 }
 
 // abandonFailureNoticeRun drops a watcher's pending outcome without counting it as success.
-func (s *Service) abandonFailureNoticeRun(t Task, run ScheduleRun) {
-	s.settleFailureNoticeOutcome(context.Background(), t, run, failureNoticeAbandoned, "", false)
+func (c *Component) abandonFailureNoticeRun(t Task, run ScheduleRun) {
+	c.settleFailureNoticeOutcome(context.Background(), t, run, failureNoticeAbandoned, "", false)
 }
 
-// settleFailureNoticeNeutral drops a run that neither completed nor failed (NeedsYou, an unavailable session).
-func (s *Service) settleFailureNoticeNeutral(t Task, run ScheduleRun) {
-	s.settleFailureNoticeOutcome(context.Background(), t, run, failureNoticeNeutral, "", false)
+// SettleFailureNoticeNeutral drops a run that neither completed nor failed (NeedsYou, an unavailable session).
+func (c *Component) SettleFailureNoticeNeutral(t Task, run ScheduleRun) {
+	c.settleFailureNoticeOutcome(context.Background(), t, run, failureNoticeNeutral, "", false)
 }
 
-func (s *Service) settleFailureNoticeOutcome(ctx context.Context, t Task, run ScheduleRun, status, errText string, covered bool) {
+func (c *Component) settleFailureNoticeOutcome(ctx context.Context, t Task, run ScheduleRun, status, errText string, covered bool) {
 	if run.ID == "" {
 		run.ID = "run_" + randomHex(8)
 	}
-	s.sched.failureNoticeMu.Lock()
-	defer s.sched.failureNoticeMu.Unlock()
-	sc, err := s.lockedSchedule(ctx)
+	c.sched.failureNoticeMu.Lock()
+	defer c.sched.failureNoticeMu.Unlock()
+	sc, err := c.LockedSchedule(ctx)
 	if err != nil {
 		return
 	}
-	defer sc.mu.Unlock()
-	now := s.failureNoticeNowTime().UTC()
-	b := &sc.failureNotices
+	defer sc.Mu.Unlock()
+	now := c.failureNoticeNowTime().UTC()
+	b := &sc.FailureNotices
 	b.init()
 	changed := b.pruneLocked(now)
-	key := failureNoticeKey(t)
+	key := FailureNoticeKey(t)
 	origin := failureNoticeOriginFor(t, run)
 	alreadySettled := false
 	if _, ok := b.Settled[run.ID]; ok {
@@ -235,13 +237,13 @@ func (s *Service) settleFailureNoticeOutcome(ctx context.Context, t Task, run Sc
 	}
 	if !alreadySettled {
 		outcomes := b.Outcomes[key]
-		i := slices.IndexFunc(outcomes, func(o failureNoticeOutcome) bool { return o.Run.ID == run.ID })
+		i := slices.IndexFunc(outcomes, func(o FailureNoticeOutcome) bool { return o.Run.ID == run.ID })
 		if i < 0 {
-			of := run.of
+			of := run.Of
 			if of.IsZero() {
 				of = run.At
 			}
-			outcomes = append(outcomes, failureNoticeOutcome{
+			outcomes = append(outcomes, FailureNoticeOutcome{
 				Run: run, Of: of, RegisteredAt: now, Space: t.Space,
 				OriginMachineID: origin.MachineID, OriginSessionID: origin.SessionID,
 			})
@@ -269,22 +271,22 @@ func (s *Service) settleFailureNoticeOutcome(ctx context.Context, t Task, run Sc
 		changed = b.processReadyLocked(key, now) || changed
 	}
 	if changed {
-		s.saveFailureNoticesLocked(sc)
+		c.saveFailureNoticesLocked(sc)
 	}
-	s.deliverDueFailureNoticeLocked(ctx, sc, now)
+	c.deliverDueFailureNoticeLocked(ctx, sc, now)
 }
 
-// sweepFailureNotices applies persisted ready outcomes (a crash may have left some) and retries at most one due
+// SweepFailureNotices applies persisted ready outcomes (a crash may have left some) and retries at most one due
 // notification. now is the caller's clock, so tests do not sleep.
-func (s *Service) sweepFailureNotices(ctx context.Context, now time.Time) bool {
-	s.sched.failureNoticeMu.Lock()
-	defer s.sched.failureNoticeMu.Unlock()
-	sc, err := s.lockedSchedule(ctx)
+func (c *Component) SweepFailureNotices(ctx context.Context, now time.Time) bool {
+	c.sched.failureNoticeMu.Lock()
+	defer c.sched.failureNoticeMu.Unlock()
+	sc, err := c.LockedSchedule(ctx)
 	if err != nil {
 		return false
 	}
-	defer sc.mu.Unlock()
-	b := &sc.failureNotices
+	defer sc.Mu.Unlock()
+	b := &sc.FailureNotices
 	b.init()
 	now = now.UTC()
 	changed := b.pruneLocked(now)
@@ -292,30 +294,30 @@ func (s *Service) sweepFailureNotices(ctx context.Context, now time.Time) bool {
 		changed = b.processReadyLocked(key, now) || changed
 	}
 	if changed {
-		s.saveFailureNoticesLocked(sc)
+		c.saveFailureNoticesLocked(sc)
 	}
-	return s.deliverDueFailureNoticeLocked(ctx, sc, now)
+	return c.deliverDueFailureNoticeLocked(ctx, sc, now)
 }
 
 // deliverDueFailureNoticeLocked attempts one due notification. sc.mu is held on entry and on return. The caller holds
 // failureNoticeMu, so settlements and attempts are serialized and an outcome cannot race a delivery.
-func (s *Service) deliverDueFailureNoticeLocked(ctx context.Context, sc *schedule, now time.Time) bool {
-	b := &sc.failureNotices
+func (c *Component) deliverDueFailureNoticeLocked(ctx context.Context, sc *Schedule, now time.Time) bool {
+	b := &sc.FailureNotices
 	key, pending, ok := b.dueLocked(now)
 	if !ok {
 		return false
 	}
-	sc.mu.Unlock()
-	delivered := s.deliverFailureNotice(ctx, pending)
-	sc.mu.Lock()
-	changed := b.finishDeliveryLocked(key, pending.ID, delivered, s.failureNoticeNowTime().UTC())
+	sc.Mu.Unlock()
+	delivered := c.deliverFailureNotice(ctx, pending)
+	sc.Mu.Lock()
+	changed := b.finishDeliveryLocked(key, pending.ID, delivered, c.failureNoticeNowTime().UTC())
 	if changed {
-		s.saveFailureNoticesLocked(sc)
+		c.saveFailureNoticesLocked(sc)
 	}
 	return true
 }
 
-func (s *Service) deliverFailureNotice(ctx context.Context, p failureNoticePending) bool {
+func (c *Component) deliverFailureNotice(ctx context.Context, p failureNoticePending) bool {
 	dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
 	t := Task{
@@ -323,29 +325,29 @@ func (s *Service) deliverFailureNotice(ctx context.Context, p failureNoticePendi
 		MachineID: cmp.Or(p.OriginMachineID, p.Run.MachineID),
 		SessionID: cmp.Or(p.OriginSessionID, p.Run.SessionID), Space: p.Space,
 	}
-	var m *Device
+	var m *assistantwire.Device
 	if p.Run.MachineID != "" {
-		if d, ok := s.device(dctx, p.Run.MachineID); ok {
+		if d, ok := c.host.Device(dctx, p.Run.MachineID); ok {
 			m = &d
 		}
 	}
-	title, body, src := s.failureNoticeText(dctx, p)
-	covered, err := s.deliverScheduleFailure(dctx, t, p.Run, m, title, body, src)
+	title, body, src := c.failureNoticeText(dctx, p)
+	covered, err := c.DeliverScheduleFailure(dctx, t, p.Run, m, title, body, src)
 	if err != nil {
-		s.logf("task %s run %s: failure notice not delivered: %v", p.Run.RefID, p.Run.ID, err)
+		c.host.Logf("task %s run %s: failure notice not delivered: %v", p.Run.RefID, p.Run.ID, err)
 	}
 	return covered && err == nil
 }
 
-func (s *Service) failureNoticeText(ctx context.Context, p failureNoticePending) (title, body, src string) {
-	l := s.lang(ctx)
+func (c *Component) failureNoticeText(ctx context.Context, p failureNoticePending) (title, body, src string) {
+	l := c.host.Lang(ctx)
 	name := strings.TrimSpace(p.Run.Title)
 	if name == "" {
 		name = p.Run.RefID
 	}
 	if p.Kind == failureNoticeRecovery {
 		return i18n.T(l, "assistant-schedule.run_recovered", i18n.Args{"name": name}),
-			i18n.T(l, "assistant-schedule.run_recovered_body", i18n.Args{"count": p.Count}), cardScheduleRecovered
+			i18n.T(l, "assistant-schedule.run_recovered_body", i18n.Args{"count": p.Count}), c.host.CardScheduleRecovered()
 	}
 	raw := strings.TrimSpace(p.Raw)
 	if raw == "" {
@@ -355,32 +357,32 @@ func (s *Service) failureNoticeText(ctx context.Context, p failureNoticePending)
 		raw = i18n.T(l, "assistant-schedule.run_failed_changed",
 			i18n.Args{"previous": p.PrevCount, "total": p.Total}) + "\n" + raw
 	}
-	return i18n.T(l, "assistant-schedule.run_failed", i18n.Args{"name": name}), raw, cardScheduleFailed
+	return i18n.T(l, "assistant-schedule.run_failed", i18n.Args{"name": name}), raw, c.host.CardScheduleFailed()
 }
 
-// failureNoticeLoop retries owed notices even when no later run happens.
-func (s *Service) failureNoticeLoop(ctx context.Context) {
-	t := time.NewTicker(failureNoticeSweepInterval)
+// FailureNoticeLoop retries owed notices even when no later run happens.
+func (c *Component) FailureNoticeLoop(ctx context.Context) {
+	t := time.NewTicker(FailureNoticeSweepInterval)
 	defer t.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			s.sweepFailureNotices(ctx, s.failureNoticeNowTime())
+			c.SweepFailureNotices(ctx, c.failureNoticeNowTime())
 		}
 	}
 }
 
-func (s *Service) failureNoticeNowTime() time.Time {
-	if s.failureNoticeNow != nil {
-		return s.failureNoticeNow()
+func (c *Component) failureNoticeNowTime() time.Time {
+	if c.failureNoticeNow != nil {
+		return c.failureNoticeNow()
 	}
 	return time.Now()
 }
 
-func (s *Service) saveFailureNoticesLocked(sc *schedule) {
-	st := s.store()
+func (c *Component) saveFailureNoticesLocked(sc *Schedule) {
+	st := c.host.Store()
 	if st == nil {
 		return
 	}
@@ -388,51 +390,51 @@ func (s *Service) saveFailureNoticesLocked(sc *schedule) {
 	defer cancel()
 	if cas, ok := st.(settingRevisionCAS); ok {
 		base := sc.persistedNotices
-		target := cloneFailureNoticeBook(sc.failureNotices)
+		target := cloneFailureNoticeBook(sc.FailureNotices)
 		cur := target
-		for range maxSettingCASAttempts {
-			newRev, saved, err := cas.CompareSettingRevision(ctx, failureNoticesKey, sc.noticesRev, cur)
+		for range c.host.MaxSettingCASAttempts() {
+			newRev, saved, err := cas.CompareSettingRevision(ctx, FailureNoticesKey, sc.noticesRev, cur)
 			if err != nil {
-				s.observeStoreWriteErr(err)
-				s.logf("save schedule failure notices: %v", err)
+				c.host.ObserveStoreWriteErr(err)
+				c.host.Logf("save schedule failure notices: %v", err)
 				return
 			}
 			if saved {
 				sc.noticesRev = newRev
-				sc.failureNotices = cur
+				sc.FailureNotices = cur
 				sc.persistedNotices = cloneFailureNoticeBook(cur)
 				return
 			}
 			var fresh failureNoticeBook
-			freshRev, _, err := cas.SettingWithRevision(ctx, failureNoticesKey, &fresh)
+			freshRev, _, err := cas.SettingWithRevision(ctx, FailureNoticesKey, &fresh)
 			if err != nil {
-				s.logf("reload schedule failure notices after conflict: %v", err)
+				c.host.Logf("reload schedule failure notices after conflict: %v", err)
 				return
 			}
 			cur = mergeFailureNoticeBookDelta(base, target, fresh)
 			sc.noticesRev = freshRev
 		}
-		s.logf("save schedule failure notices: %v", errScheduleCASConflict)
+		c.host.Logf("save schedule failure notices: %v", ErrScheduleCASConflict)
 		return
 	}
-	if err := st.PutSetting(ctx, failureNoticesKey, sc.failureNotices); err != nil {
-		s.observeStoreWriteErr(err)
+	if err := st.PutSetting(ctx, FailureNoticesKey, sc.FailureNotices); err != nil {
+		c.host.ObserveStoreWriteErr(err)
 		// Keep the in-memory state and try again on the next change or sweep: a later duplicate is better than silence.
-		s.logf("save schedule failure notices: %v", err)
+		c.host.Logf("save schedule failure notices: %v", err)
 		return
 	}
-	sc.persistedNotices = cloneFailureNoticeBook(sc.failureNotices)
+	sc.persistedNotices = cloneFailureNoticeBook(sc.FailureNotices)
 }
 
 func (b *failureNoticeBook) sortOutcomesLocked(key string) {
 	outcomes := b.Outcomes[key]
-	slices.SortStableFunc(outcomes, func(a, c failureNoticeOutcome) int {
+	slices.SortStableFunc(outcomes, func(a, c FailureNoticeOutcome) int {
 		return cmp.Compare(failureNoticeOutcomeAt(a).UnixNano(), failureNoticeOutcomeAt(c).UnixNano())
 	})
 	b.Outcomes[key] = outcomes
 }
 
-func failureNoticeOutcomeAt(o failureNoticeOutcome) time.Time {
+func failureNoticeOutcomeAt(o FailureNoticeOutcome) time.Time {
 	if !o.Of.IsZero() {
 		return o.Of
 	}
@@ -447,7 +449,7 @@ func failureNoticeOutcomeAt(o failureNoticeOutcome) time.Time {
 
 // failureNoticeOutcomeAgeAt is when the watcher's 30-minute bound started, which is not the run-start order: a run
 // may start late (a catch-up, a long queue) with an Of far in the past.
-func failureNoticeOutcomeAgeAt(o failureNoticeOutcome) time.Time {
+func failureNoticeOutcomeAgeAt(o FailureNoticeOutcome) time.Time {
 	if !o.RegisteredAt.IsZero() {
 		return o.RegisteredAt
 	}
@@ -462,7 +464,7 @@ func (b *failureNoticeBook) processReadyLocked(key string, now time.Time) bool {
 	for len(outcomes) > 0 {
 		o := outcomes[0]
 		if !o.Ready {
-			if now.Sub(failureNoticeOutcomeAgeAt(o)) <= runWatchTimeout {
+			if now.Sub(failureNoticeOutcomeAgeAt(o)) <= RunWatchTimeout {
 				break
 			}
 			// Its watcher is gone. It is neither a success nor a failure; later runs may settle.
@@ -492,15 +494,15 @@ func (b *failureNoticeBook) processReadyLocked(key string, now time.Time) bool {
 // outcomeOvertakesPendingLocked holds a changed error or a success behind a failure alert that is queued but not
 // delivered. Delivering first keeps the order the user sees: the first error, then the change or the recovery. A
 // same-fingerprint failure only grows the pending alert's count and can pass.
-func (b *failureNoticeBook) outcomeOvertakesPendingLocked(key string, o failureNoticeOutcome) bool {
+func (b *failureNoticeBook) outcomeOvertakesPendingLocked(key string, o FailureNoticeOutcome) bool {
 	seq := b.Sequences[key]
 	if seq == nil || failureNoticePendingOf(seq.Pending, failureNoticeFailure) == nil {
 		return false
 	}
-	if o.Status == runOK {
+	if o.Status == RunOK {
 		return true
 	}
-	return o.Status == runFailed && failureFingerprint(o.Error) != seq.Fingerprint
+	return o.Status == RunFailed && FailureFingerprint(o.Error) != seq.Fingerprint
 }
 
 func (b *failureNoticeBook) markSettledLocked(runID string, now time.Time) {
@@ -510,20 +512,20 @@ func (b *failureNoticeBook) markSettledLocked(runID string, now time.Time) {
 	b.Settled[runID] = now
 }
 
-func (b *failureNoticeBook) applyOutcomeLocked(key string, o failureNoticeOutcome, now time.Time) bool {
+func (b *failureNoticeBook) applyOutcomeLocked(key string, o FailureNoticeOutcome, now time.Time) bool {
 	switch o.Status {
-	case runFailed:
+	case RunFailed:
 		return b.applyFailureLocked(key, o, now)
-	case runOK:
+	case RunOK:
 		return b.applySuccessLocked(key, o, now)
 	default:
 		return false
 	}
 }
 
-func (b *failureNoticeBook) applyFailureLocked(key string, o failureNoticeOutcome, now time.Time) bool {
+func (b *failureNoticeBook) applyFailureLocked(key string, o FailureNoticeOutcome, now time.Time) bool {
 	seq := b.sequenceLocked(key)
-	fp := failureFingerprint(o.Error)
+	fp := FailureFingerprint(o.Error)
 	changedFingerprint := seq.Total > 0 && seq.Fingerprint != fp
 	previousCount := 0
 	if seq.Total == 0 || changedFingerprint {
@@ -537,7 +539,7 @@ func (b *failureNoticeBook) applyFailureLocked(key string, o failureNoticeOutcom
 	seq.Count++
 	seq.Total++
 	seq.UpdatedAt = now
-	raw := clip(oneLine(o.Error), 300)
+	raw := textfmt.Clip(textfmt.OneLine(o.Error), 300)
 	if o.Covered {
 		// The existing streak notice told the user, with this run's reason.
 		seq.Alerted = true
@@ -568,7 +570,7 @@ func (b *failureNoticeBook) applyFailureLocked(key string, o failureNoticeOutcom
 	return true
 }
 
-func (b *failureNoticeBook) applySuccessLocked(key string, o failureNoticeOutcome, now time.Time) bool {
+func (b *failureNoticeBook) applySuccessLocked(key string, o FailureNoticeOutcome, now time.Time) bool {
 	seq := b.Sequences[key]
 	if seq == nil || seq.Total == 0 {
 		return false
@@ -657,7 +659,7 @@ func (b *failureNoticeBook) finishDeliveryLocked(key, id string, delivered bool,
 	}
 	p := &seq.Pending[i]
 	p.Attempts++
-	if p.Attempts >= failureNoticeMaxAttempts {
+	if p.Attempts >= FailureNoticeMaxAttempts {
 		seq.Pending = slices.Delete(seq.Pending, i, i+1)
 	} else {
 		p.NextAt = now.Add(failureNoticeBackoff(p.Attempts))
@@ -667,11 +669,11 @@ func (b *failureNoticeBook) finishDeliveryLocked(key, id string, delivered bool,
 }
 
 func failureNoticeBackoff(attempts int) time.Duration {
-	d := failureNoticeSweepInterval
+	d := FailureNoticeSweepInterval
 	for i := 1; i < attempts; i++ {
 		d *= 2
-		if d >= failureNoticeMaxDelay {
-			return failureNoticeMaxDelay
+		if d >= FailureNoticeMaxDelay {
+			return FailureNoticeMaxDelay
 		}
 	}
 	return d
@@ -684,7 +686,7 @@ func (b *failureNoticeBook) pruneLocked(now time.Time) bool {
 	for key, outcomes := range b.Outcomes {
 		kept := outcomes[:0]
 		for _, o := range outcomes {
-			if !o.Ready && now.Sub(failureNoticeOutcomeAgeAt(o)) > runWatchTimeout {
+			if !o.Ready && now.Sub(failureNoticeOutcomeAgeAt(o)) > RunWatchTimeout {
 				b.markSettledLocked(o.Run.ID, now)
 				changed = true
 				continue
@@ -759,9 +761,9 @@ var (
 	failureModelRE     = lazyre.New(`\b[a-z][a-z0-9._/:@-]*(?:-|\.)[a-z0-9._/:@-]*\d[a-z0-9._/:@-]*\b`)
 )
 
-// failureFingerprint normalizes the volatile parts of an error so the same underlying failure has one identity. It
+// FailureFingerprint normalizes the volatile parts of an error so the same underlying failure has one identity. It
 // never changes what the run history or the alert says.
-func failureFingerprint(text string) string {
+func FailureFingerprint(text string) string {
 	sum := sha256.Sum256([]byte(normalizeFailureText(text)))
 	return hex.EncodeToString(sum[:16])
 }

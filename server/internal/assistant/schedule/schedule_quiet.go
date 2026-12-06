@@ -1,4 +1,4 @@
-package assistant
+package schedule
 
 import (
 	"context"
@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
 // ---- a scheduled run that has nothing to report (docs/assistant/assistant.md "Nothing to report (#20495)") ----
@@ -32,10 +33,10 @@ import (
 // asks for), and not also call notify_user, ask_user or inbox_post. The main conversation, a briefing and a dashboard
 // routine are never quiet. Anything Persona cannot read or verify is told as ever.
 
-const scheduleRunQuietTool = "schedule_run_quiet"
+const ScheduleRunQuietTool = "schedule_run_quiet"
 
-// quietSummaryMax is the longest summary a quiet run keeps in its history.
-const quietSummaryMax = 300
+// QuietSummaryMax is the longest summary a quiet run keeps in its history.
+const QuietSummaryMax = 300
 
 // errNotQuietRound: the tool was called outside a scheduled run's own round.
 var errNotQuietRound = errors.New("schedule_run_quiet only ends a scheduled run's own turn, and this turn is not one " +
@@ -43,30 +44,30 @@ var errNotQuietRound = errors.New("schedule_run_quiet only ends a scheduled run'
 
 // quietRunCall is a scheduled run's call of schedule_run_quiet: its task, the round it was made in and its summary.
 type quietRunCall struct {
-	task, label, summary string
+	Task, label, Summary string `json:"-"`
 	round                time.Time
 }
 
-// quietRunBook holds the calls made in rounds under way, by conversation, and the conversations whose latest turn was
+// QuietRunBook holds the calls made in rounds under way, by conversation, and the conversations whose latest turn was
 // a quiet run's, at that turn (the root's rowAt, as a test of a later row), by conversation. Assistant conversation ids are unique, so the conversation
 // alone keys them (as quietTaskConversation). mu is a leaf: nothing else is locked, and no I/O done, while it is held.
 // The calls are in memory only (a manager restart loses the turn's round too, and the turn is told as ever); the
 // marks are rebuilt from the run history when the schedule loads (restoreQuietRuns).
-type quietRunBook struct {
+type QuietRunBook struct {
 	mu    sync.Mutex
 	calls map[string]quietRunCall
 	marks map[string]func(proto.Session) bool
 }
 
 // noteCall records call in session, dropping calls older than a round lasts.
-func (b *quietRunBook) noteCall(session string, call quietRunCall, now time.Time) {
+func (b *QuietRunBook) noteCall(session string, call quietRunCall, now time.Time) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.calls == nil {
 		b.calls = map[string]quietRunCall{}
 	}
 	for k, c := range b.calls {
-		if now.Sub(c.round) > roundTTL {
+		if now.Sub(c.round) > RoundTTL {
 			delete(b.calls, k)
 		}
 	}
@@ -74,7 +75,7 @@ func (b *quietRunBook) noteCall(session string, call quietRunCall, now time.Time
 }
 
 // call is the latest call noted in session.
-func (b *quietRunBook) call(session string) (quietRunCall, bool) {
+func (b *QuietRunBook) call(session string) (quietRunCall, bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	c, ok := b.calls[session]
@@ -82,7 +83,7 @@ func (b *quietRunBook) call(session string) (quietRunCall, bool) {
 }
 
 // mark notes that session's latest turn, at row (a test that a later row is still at it), was a quiet run's.
-func (b *quietRunBook) mark(session string, row func(proto.Session) bool) {
+func (b *QuietRunBook) mark(session string, row func(proto.Session) bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.marks == nil {
@@ -91,9 +92,9 @@ func (b *quietRunBook) mark(session string, row func(proto.Session) bool) {
 	b.marks[session] = row
 }
 
-// restore rebuilds the marks from the run history (oldest first): the latest run of each conversation decides, so a
+// Restore rebuilds the marks from the run history (oldest first): the latest run of each conversation decides, so a
 // run that was not quiet ends the mark of one that was. rowAt is the row a run's revision and time name (quietRowAt).
-func (b *quietRunBook) restore(runs []ScheduleRun, rowAt func(rev int64, seen time.Time) func(proto.Session) bool) {
+func (b *QuietRunBook) Restore(runs []ScheduleRun, rowAt func(rev int64, seen time.Time) func(proto.Session) bool) {
 	marks := map[string]func(proto.Session) bool{}
 	for _, r := range runs {
 		if r.SessionID == "" {
@@ -110,44 +111,47 @@ func (b *quietRunBook) restore(runs []ScheduleRun, rowAt func(rev int64, seen ti
 	b.marks = marks
 }
 
-// holds: row's conversation is still at the quiet run's turn it was marked at.
-func (b *quietRunBook) holds(row proto.Session) bool {
+// Holds: row's conversation is still at the quiet run's turn it was marked at.
+func (b *QuietRunBook) Holds(row proto.Session) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	m, ok := b.marks[row.SessionID]
 	return ok && m(row)
 }
 
+// QuietRunHolds: row's conversation is still at the quiet run's turn it was marked at (the fleet's decoration).
+func (c *Component) QuietRunHolds(row proto.Session) bool { return c.quietRuns.Holds(row) }
+
 // any: some conversation is marked (the decoration's fast path).
-func (b *quietRunBook) any() bool {
+func (b *QuietRunBook) any() bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return len(b.marks) > 0
 }
 
-// toolScheduleRunQuiet is schedule_run_quiet: the scheduled run whose turn this is ends with nothing to report.
-func (s *Service) toolScheduleRunQuiet(ctx context.Context, machine, self string, args json.RawMessage) (string, error) {
+// ToolScheduleRunQuiet is schedule_run_quiet: the scheduled run whose turn this is ends with nothing to report.
+func (c *Component) ToolScheduleRunQuiet(ctx context.Context, machine, self string, args json.RawMessage) (string, error) {
 	var a struct {
 		Summary string `json:"summary"`
 	}
 	if err := json.Unmarshal(args, &a); err != nil {
 		return "", err
 	}
-	a.Summary = oneLine(strings.TrimSpace(a.Summary))
-	if a.Summary == "" || utf8.RuneCountInString(a.Summary) > quietSummaryMax {
+	a.Summary = textfmt.OneLine(strings.TrimSpace(a.Summary))
+	if a.Summary == "" || utf8.RuneCountInString(a.Summary) > QuietSummaryMax {
 		return "", errors.New("summary: one line saying what this run checked and found, 1-300 characters")
 	}
-	t, r, ok := s.scheduledQuietRoundOf(ctx, machine, self)
+	t, r, ok := c.scheduledQuietRoundOf(ctx, machine, self)
 	if !ok {
 		return "", errNotQuietRound
 	}
 	if !t.mayEndQuiet() {
 		return "", errors.New("a briefing or a dashboard routine always reports: answer as usual")
 	}
-	if s.mayBeMain(ctx, self) {
+	if c.MayBeMain(ctx, self) {
 		return "", errors.New("a run in the main conversation is never quiet: answer briefly instead")
 	}
-	s.quietRuns.noteCall(self, quietRunCall{task: t.ID, label: t.label(), summary: a.Summary, round: r.at}, time.Now())
+	c.quietRuns.noteCall(self, quietRunCall{Task: t.ID, label: t.Label(), Summary: a.Summary, round: r.at}, time.Now())
 	out, err := json.Marshal(map[string]any{"quiet": true, "summary": a.Summary})
 	return string(out), err
 }
@@ -155,20 +159,20 @@ func (s *Service) toolScheduleRunQuiet(ctx context.Context, machine, self string
 // scheduledQuietRoundOf checks whether session on machine is currently in a live scheduled round that may end quietly.
 // Unlike scheduledRoundOf (which stays strict for StartGrant), automated non-user messages merged into the turn do not
 // strip the run of its quiet identity, while human user input, images, non-run turns and expired rounds are still refused.
-func (s *Service) scheduledQuietRoundOf(ctx context.Context, machine, session string) (Task, schedRound, bool) {
-	r, ok := s.liveRound(machine, session, time.Now())
+func (c *Component) scheduledQuietRoundOf(ctx context.Context, machine, session string) (Task, schedRound, bool) {
+	r, ok := c.LiveRound(machine, session, time.Now())
 	if !ok {
 		return Task{}, schedRound{}, false
 	}
-	t, ok := s.scheduledTask(ctx, r.task)
+	t, ok := c.ScheduledTask(ctx, r.Task)
 	if !ok {
 		return Task{}, schedRound{}, false
 	}
-	items, read := s.taskStateItems(ctx, machine, session)
+	items, read := c.taskStateItems(ctx, machine, session)
 	if !read {
 		return Task{}, schedRound{}, false
 	}
-	if _, _, ok := quietRoundSlice(items, r.at, t.label()); !ok {
+	if _, _, ok := quietRoundSlice(items, r.at, t.Label()); !ok {
 		return Task{}, schedRound{}, false
 	}
 	return t, r, true
@@ -241,26 +245,26 @@ func quietRoundSlice(items []proto.Item, at time.Time, label string) ([]proto.It
 // routine never pushes anyway.
 func (t Task) mayEndQuiet() bool { return !t.Facts && !t.Report && t.PageID == "" }
 
-// quietRunTurn: sess's turn that just ended is a scheduled run's that called schedule_run_quiet and ended normally
+// QuietRunTurn: sess's turn that just ended is a scheduled run's that called schedule_run_quiet and ended normally
 // with nothing for the user (see the top of this file); the call it made. Only conversations a call was noted in are
 // read, and a session that changed during the read is not judged.
-func (s *Service) quietRunTurn(ctx context.Context, machine string, sess proto.Session) (quietRunCall, bool) {
-	call, ok := s.quietRuns.call(sess.SessionID)
+func (c *Component) QuietRunTurn(ctx context.Context, machine string, sess proto.Session) (quietRunCall, bool) {
+	call, ok := c.quietRuns.call(sess.SessionID)
 	if !ok || !sess.Assistant || !quietRunSession(sess) {
 		return quietRunCall{}, false
 	}
-	main, known := s.knownMain(ctx)
+	main, known := c.host.KnownMain(ctx)
 	if !known || !assistantwire.QuietTaskFinish(sess, main) {
 		return quietRunCall{}, false
 	}
-	items, read := s.taskStateItems(ctx, machine, sess.SessionID)
+	items, read := c.taskStateItems(ctx, machine, sess.SessionID)
 	if !read {
 		return quietRunCall{}, false
 	}
 	if !quietRunItems(items, call) {
 		return quietRunCall{}, false
 	}
-	current, ok := s.session(ctx, machine, sess.SessionID)
+	current, ok := c.host.Session(ctx, machine, sess.SessionID)
 	if !ok || current.Status != sess.Status || current.Rev != sess.Rev || !current.UpdatedAt.Equal(sess.UpdatedAt) {
 		return quietRunCall{}, false
 	}
@@ -296,7 +300,7 @@ func quietRunItems(items []proto.Item, call quietRunCall) bool {
 			switch {
 			case slices.Contains(quietRunReports, name):
 				return false // the run told the user something, or asked: not quiet, even when the call failed
-			case idx > promptIdx && name == scheduleRunQuietTool && !it.IsError:
+			case idx > promptIdx && name == ScheduleRunQuietTool && !it.IsError:
 				quietIdx = idx
 			}
 		}
@@ -330,38 +334,38 @@ func personaTool(name string) string {
 	return compat.Tool(rest[i+2:])
 }
 
-// recordQuietRun marks run, whose turn ended as sess, as quiet with call's summary in the history, and keeps sess's
+// RecordQuietRun marks run, whose turn ended as sess, as quiet with call's summary in the history, and keeps sess's
 // conversation from reading unread at that turn.
-func (s *Service) recordQuietRun(run ScheduleRun, call quietRunCall, machine string, sess proto.Session) {
-	sc, err := s.lockedSchedule(context.Background())
+func (c *Component) RecordQuietRun(run ScheduleRun, call quietRunCall, machine string, sess proto.Session) {
+	sc, err := c.LockedSchedule(context.Background())
 	if err != nil {
 		return
 	}
-	i := slices.IndexFunc(sc.runs, func(x ScheduleRun) bool { return x.ID == run.ID })
-	if i < 0 || sc.runs[i].Status != runOK {
-		sc.mu.Unlock()
+	i := slices.IndexFunc(sc.Runs, func(x ScheduleRun) bool { return x.ID == run.ID })
+	if i < 0 || sc.Runs[i].Status != RunOK {
+		sc.Mu.Unlock()
 		return
 	}
-	sc.runs[i].Quiet, sc.runs[i].Summary = true, call.summary
-	sc.runs[i].QuietRev, sc.runs[i].QuietAt = sess.Rev, sess.UpdatedAt.UTC()
-	if s.store() != nil {
+	sc.Runs[i].Quiet, sc.Runs[i].Summary = true, call.Summary
+	sc.Runs[i].QuietRev, sc.Runs[i].QuietAt = sess.Rev, sess.UpdatedAt.UTC()
+	if c.host.Store() != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		if err := s.saveRunsLocked(ctx, sc); err != nil {
-			s.logf("save schedule runs: %v", err)
+		if err := c.saveRunsLocked(ctx, sc); err != nil {
+			c.host.Logf("save schedule runs: %v", err)
 		}
 		cancel()
 	}
-	s.quietRuns.mark(sess.SessionID, s.quietRow(sess))
-	sc.mu.Unlock()
-	s.logf("task %s run %s: nothing to report: %s", run.RefID, run.ID, call.summary)
-	s.broadcastSchedule()
-	s.publishSessions(machine) // the row reads the mark (applyQuietRunUnread)
+	c.quietRuns.mark(sess.SessionID, c.host.QuietRow(sess))
+	sc.Mu.Unlock()
+	c.host.Logf("task %s run %s: nothing to report: %s", run.RefID, run.ID, call.Summary)
+	c.BroadcastSchedule()
+	c.host.PublishSessions(machine) // the row reads the mark (applyQuietRunUnread)
 }
 
-// applyQuietRunUnread keeps a conversation whose latest turn was a quiet run's out of Unread, while it is still at
+// ApplyQuietRunUnread keeps a conversation whose latest turn was a quiet run's out of Unread, while it is still at
 // that turn. Needs you, a waiting card, a question or an error are left as they are.
-func (s *Service) applyQuietRunUnread(list []proto.Session) {
-	if len(list) == 0 || !s.quietRuns.any() {
+func (c *Component) ApplyQuietRunUnread(list []proto.Session) {
+	if len(list) == 0 || !c.quietRuns.any() {
 		return
 	}
 	for i := range list {
@@ -369,7 +373,7 @@ func (s *Service) applyQuietRunUnread(list []proto.Session) {
 		if !row.Assistant || row.State != proto.StateUnread || !quietRunSession(*row) {
 			continue
 		}
-		if s.quietRuns.holds(*row) {
+		if c.quietRuns.Holds(*row) {
 			row.State = proto.StateIdle
 		}
 	}

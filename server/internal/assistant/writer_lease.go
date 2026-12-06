@@ -239,7 +239,7 @@ func (s *Service) drainInflight(timeout time.Duration) bool {
 	done := make(chan struct{})
 	go func() {
 		var wg sync.WaitGroup
-		wg.Go(s.sched.inflight.Wait)
+		wg.Go(s.schedule().WaitInflight)
 		wg.Go(s.relays.inflight.Wait)
 		wg.Go(s.supervise.sentinelWg.Wait) // off-loop sentinel resume/nudge deliveries (#19627 ARK R6 P2)
 		wg.Go(s.stopSuperviseTimers)
@@ -255,7 +255,7 @@ func (s *Service) drainInflight(timeout time.Duration) bool {
 		return true
 	case <-timer.C:
 		s.logf("shutdown: timed out after %s waiting for in-flight work (%d scheduled task(s), %d relay handler(s) still running)",
-			timeout, s.sched.inflightCount.Load(), s.relays.inflightCount.Load())
+			timeout, s.schedule().InflightCount(), s.relays.inflightCount.Load())
 		return false
 	}
 }

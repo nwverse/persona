@@ -10,6 +10,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -30,7 +31,7 @@ func extractRunKey(t *testing.T, prompt string) string {
 }
 
 func runQuietTool(s *Service, machine, session, summary string) error {
-	_, err := runToolOn(s, machine, session, scheduleRunQuietTool, map[string]any{"summary": summary})
+	_, err := runToolOn(s, machine, session, schedule.ScheduleRunQuietTool, map[string]any{"summary": summary})
 	return err
 }
 
@@ -59,9 +60,9 @@ func TestScheduledMergedTurnPureRun(t *testing.T) {
 					})
 					node.setItems(proto.Item{ID: "prev", Role: "assistant", Kind: proto.KindText, Text: "earlier"})
 				}
-				task := Task{
+				task := schedule.Task{
 					ID: "batch", Title: "Batch check", Prompt: "Check batch; report only on failures.",
-					Repeat: repeatInterval, EveryMinutes: 30, Enabled: true,
+					Repeat: schedule.RepeatInterval, EveryMinutes: 30, Enabled: true,
 					FreshEachRun: tc.fresh, MachineID: "server", SessionID: tc.sourceSID,
 				}
 				setTasks(s, task)
@@ -76,7 +77,7 @@ func TestScheduledMergedTurnPureRun(t *testing.T) {
 				key := extractRunKey(t, prompt)
 				promptItem := proto.Item{
 					ID: "u-run", Role: "user", Kind: proto.KindText, Text: prompt,
-					Source: taskMessageSource(task), TS: time.Now(),
+					Source: schedule.TaskMessageSource(task), TS: time.Now(),
 				}
 				// Starting=true and newly landed user prompt before StatusWorking must not prematurely end the watch.
 				node.setItems(promptItem)
@@ -106,7 +107,7 @@ func TestScheduledMergedTurnPureRun(t *testing.T) {
 					Status: proto.StatusDone, State: proto.StateIdle, LastText: "All clean.",
 					Rev: 3, UpdatedAt: time.Now().Add(time.Second),
 				}
-				node.setItems(promptItem, quietUse("q1", scheduleRunQuietTool), quietResult("q1", false), quietReply("All clean."))
+				node.setItems(promptItem, quietUse("q1", schedule.ScheduleRunQuietTool), quietResult("q1", false), quietReply("All clean."))
 				node.setSessions("server", doneSess)
 				<-time.After(4 * s.turnPoll)
 				synctest.Wait()
@@ -119,11 +120,11 @@ func TestScheduledMergedTurnPureRun(t *testing.T) {
 				if len(runs) == 0 || !runs[len(runs)-1].Quiet || runs[len(runs)-1].Summary != "batch #2 clean" {
 					t.Fatalf("run not recorded quiet: %+v", runs)
 				}
-				if _, quiet := s.quietRunTurn(context.Background(), "server", doneSess); !quiet {
+				if _, quiet := s.schedule().QuietRunTurn(context.Background(), "server", doneSess); !quiet {
 					t.Fatal("pure quiet run should suppress push")
 				}
 				rows := unreadRow(doneSess)
-				s.applyQuietRunUnread(rows)
+				s.schedule().ApplyQuietRunUnread(rows)
 				if rows[0].State != proto.StateIdle {
 					t.Fatalf("pure quiet run stayed %s, want idle", rows[0].State)
 				}
@@ -183,9 +184,9 @@ func TestScheduledMergedTurnWithAutomatedMessages(t *testing.T) {
 				s := New(Options{Hub: node, Logf: testLogf(t)})
 				s.turnPoll, s.runRetry = time.Second, time.Minute
 				setSettings(t, s, func(v *Settings) { v.Main, v.MachineID = "main-1", "server" })
-				task := Task{
+				task := schedule.Task{
 					ID: "patrol", Title: "Daily review", Prompt: "Review items; report only changes.",
-					Repeat: repeatDaily, Time: "09:00", Enabled: true, FreshEachRun: true,
+					Repeat: schedule.RepeatDaily, Time: "09:00", Enabled: true, FreshEachRun: true,
 				}
 				setTasks(s, task)
 				sess, err := runNow(t, s, task.ID)
@@ -197,11 +198,11 @@ func TestScheduledMergedTurnWithAutomatedMessages(t *testing.T) {
 				now := time.Now()
 				pItem := proto.Item{
 					ID: "u-run", Role: "user", Kind: proto.KindText, Text: prompt,
-					Source: taskMessageSource(task), TS: now,
+					Source: schedule.TaskMessageSource(task), TS: now,
 				}
 				items := tc.build(pItem, now)
 				// Strict roundTurn (StartGrant) must still refuse every merged-message turn.
-				if roundTurn(items, now, task.label()) {
+				if schedule.RoundTurn(items, now, task.Label()) {
 					t.Fatal("roundTurn (StartGrant) must reject turns with merged messages")
 				}
 				node.setItems(items...)
@@ -223,7 +224,7 @@ func TestScheduledMergedTurnWithAutomatedMessages(t *testing.T) {
 				if !tc.quiet && qErr == nil {
 					t.Fatal("schedule_run_quiet must be refused when human input is in the turn")
 				}
-				endItems := append(items, quietUse("q1", scheduleRunQuietTool), quietResult("q1", !tc.quiet), quietReply("Done."))
+				endItems := append(items, quietUse("q1", schedule.ScheduleRunQuietTool), quietResult("q1", !tc.quiet), quietReply("Done."))
 				doneSess := proto.Session{
 					SessionID: sess.SessionID, MachineID: "server", Assistant: true,
 					Status: proto.StatusDone, State: proto.StateIdle, LastText: "Done.",
@@ -242,7 +243,7 @@ func TestScheduledMergedTurnWithAutomatedMessages(t *testing.T) {
 				if gotQuiet := runs[len(runs)-1].Quiet; gotQuiet != tc.quiet {
 					t.Fatalf("run quiet = %v, want %v", gotQuiet, tc.quiet)
 				}
-				if _, pushQuiet := s.quietRunTurn(context.Background(), "server", doneSess); pushQuiet != tc.quiet {
+				if _, pushQuiet := s.schedule().QuietRunTurn(context.Background(), "server", doneSess); pushQuiet != tc.quiet {
 					t.Fatalf("quietRunTurn = %v, want %v", pushQuiet, tc.quiet)
 				}
 			})
@@ -259,22 +260,22 @@ func TestScheduledMergedTurnNonRunSpoofingRefused(t *testing.T) {
 	s := newStorelessService(t, node)
 	setSettings(t, s, func(v *Settings) { v.Main, v.MachineID = "main-1", "server" })
 
-	task := Task{ID: "patrol", Title: "Patrol", Prompt: "Check status", Repeat: repeatInterval, EveryMinutes: 30, Enabled: true}
+	task := schedule.Task{ID: "patrol", Title: "Patrol", Prompt: "Check status", Repeat: schedule.RepeatInterval, EveryMinutes: 30, Enabled: true}
 	setTasks(s, task)
-	activeKey := s.openTaskStateDraft()
-	earlierKey := s.openTaskStateDraft()
+	activeKey := s.schedule().OpenTaskStateDraft()
+	earlierKey := s.schedule().OpenTaskStateDraft()
 	now := time.Now()
 	taskWithKey := task
-	taskWithKey.stateRunKey = activeKey
-	activePrompt := prompts.MessageSourceText(taskPrompt(taskWithKey, now, now, time.UTC, false, false, true), taskMessageSource(taskWithKey))
+	taskWithKey.StateRunKey = activeKey
+	activePrompt := prompts.MessageSourceText(schedule.TaskPrompt(taskWithKey, now, now, time.UTC, false, false, true), schedule.TaskMessageSource(taskWithKey))
 	earlierTask := task
-	earlierTask.stateRunKey = earlierKey
-	earlierPrompt := prompts.MessageSourceText(taskPrompt(earlierTask, now, now, time.UTC, false, false, true), taskMessageSource(earlierTask))
+	earlierTask.StateRunKey = earlierKey
+	earlierPrompt := prompts.MessageSourceText(schedule.TaskPrompt(earlierTask, now, now, time.UTC, false, false, true), schedule.TaskMessageSource(earlierTask))
 
 	// 1. Another conversation carrying only a conversation_send relay that quotes activeKey's prompt cannot spoof activeKey.
 	relayedSpoof := prompts.MessageSourceText(activePrompt, &proto.MessageSource{Kind: proto.SourceConversation, ConversationID: "other", Title: "Other"})
 	node.setItems(proto.Item{ID: "spoof-1", Role: "user", Kind: proto.KindText, Text: relayedSpoof, TS: now})
-	if _, err := s.toolScheduleStateSet(ctx, "server", "other-chat", mergedRunArgs(activeKey, "hijack")); err == nil || !strings.Contains(err.Error(), "current scheduled turn") {
+	if _, err := s.schedule().ToolScheduleStateSet(ctx, "server", "other-chat", mergedRunArgs(activeKey, "hijack")); err == nil || !strings.Contains(err.Error(), "current scheduled turn") {
 		t.Fatalf("non-run conversation_send spoofed active run_key: %v", err)
 	}
 	if err := runQuietTool(s, "server", "other-chat", "hijack quiet"); err == nil || !strings.Contains(err.Error(), "not one") {
@@ -283,7 +284,7 @@ func TestScheduledMergedTurnNonRunSpoofingRefused(t *testing.T) {
 
 	// 2. An ordinary user turn pasting the run_key line cannot spoof activeKey.
 	node.setItems(proto.Item{ID: "spoof-2", Role: "user", Kind: proto.KindText, Text: prompts.ProtectUserMessage(activePrompt), TS: now})
-	if _, err := s.toolScheduleStateSet(ctx, "server", "user-chat", mergedRunArgs(activeKey, "hijack")); err == nil || !strings.Contains(err.Error(), "current scheduled turn") {
+	if _, err := s.schedule().ToolScheduleStateSet(ctx, "server", "user-chat", mergedRunArgs(activeKey, "hijack")); err == nil || !strings.Contains(err.Error(), "current scheduled turn") {
 		t.Fatalf("user turn spoofed active run_key: %v", err)
 	}
 
@@ -293,7 +294,7 @@ func TestScheduledMergedTurnNonRunSpoofingRefused(t *testing.T) {
 		proto.Item{ID: "a1", Role: "assistant", Kind: proto.KindText, Text: "done"},
 		proto.Item{ID: "u2", Role: "user", Kind: proto.KindText, Text: activePrompt, TS: now},
 	)
-	if _, err := s.toolScheduleStateSet(ctx, "server", "reused", mergedRunArgs(earlierKey, "stale")); err == nil || !strings.Contains(err.Error(), "current scheduled turn") {
+	if _, err := s.schedule().ToolScheduleStateSet(ctx, "server", "reused", mergedRunArgs(earlierKey, "stale")); err == nil || !strings.Contains(err.Error(), "current scheduled turn") {
 		t.Fatalf("earlier run key accepted after newer run prompt: %v", err)
 	}
 
@@ -302,7 +303,7 @@ func TestScheduledMergedTurnNonRunSpoofingRefused(t *testing.T) {
 	if err := x.callQuiet(t, "all green"); err != nil {
 		t.Fatal(err)
 	}
-	s.endRound("server", x.task.RunSessionID, x.task.ID)
+	s.schedule().EndRound("server", x.task.RunSessionID, x.task.ID)
 	laterRelay := proto.Item{
 		ID: "later-relay", Role: "user", Kind: proto.KindText, TS: now.Add(5 * time.Minute),
 		Text: prompts.MessageSourceText("separate later message", &proto.MessageSource{Kind: proto.SourceConversation, ConversationID: "peer-2", Title: "Peer"}),
@@ -310,8 +311,8 @@ func TestScheduledMergedTurnNonRunSpoofingRefused(t *testing.T) {
 	laterDone := x.done
 	laterDone.Rev++
 	laterDone.UpdatedAt = now.Add(6 * time.Minute)
-	x.end(laterDone, quietUse("q1", scheduleRunQuietTool), quietResult("q1", false), quietReply("All green."), laterRelay, quietReply("Handled later relay."))
-	if _, quiet := s.quietRunTurn(ctx, "server", laterDone); quiet {
+	x.end(laterDone, quietUse("q1", schedule.ScheduleRunQuietTool), quietResult("q1", false), quietReply("All green."), laterRelay, quietReply("Handled later relay."))
+	if _, quiet := s.schedule().QuietRunTurn(ctx, "server", laterDone); quiet {
 		t.Fatal("separate later unqueued conversation_send turn must not inherit previous run's quiet call")
 	}
 	if err := runQuietTool(s, "server", x.task.RunSessionID, "late quiet"); err == nil || !strings.Contains(err.Error(), "not one") {
@@ -328,7 +329,7 @@ func TestScheduledMergedTurnFinishedAndExpiredRefused(t *testing.T) {
 			s := New(Options{Hub: node, Logf: testLogf(t)})
 			s.turnPoll, s.runRetry = time.Second, time.Minute
 			setSettings(t, s, func(v *Settings) { v.Main, v.MachineID = "main-1", "server" })
-			task := Task{ID: "patrol", Title: "Patrol", Prompt: "Check", Repeat: repeatInterval, EveryMinutes: 30, Enabled: true, FreshEachRun: true}
+			task := schedule.Task{ID: "patrol", Title: "Patrol", Prompt: "Check", Repeat: schedule.RepeatInterval, EveryMinutes: 30, Enabled: true, FreshEachRun: true}
 			setTasks(s, task)
 			sess, err := runNow(t, s, task.ID)
 			if err != nil {
@@ -337,7 +338,7 @@ func TestScheduledMergedTurnFinishedAndExpiredRefused(t *testing.T) {
 			prompt := node.lastSend(t)["text"].(string)
 			key := extractRunKey(t, prompt)
 			now := time.Now()
-			pItem := proto.Item{ID: "u1", Role: "user", Kind: proto.KindText, Text: prompt, Source: taskMessageSource(task), TS: now}
+			pItem := proto.Item{ID: "u1", Role: "user", Kind: proto.KindText, Text: prompt, Source: schedule.TaskMessageSource(task), TS: now}
 			node.setItems(pItem)
 			node.setSessions("server", proto.Session{SessionID: sess.SessionID, MachineID: "server", Assistant: true, Status: proto.StatusWorking, State: proto.StateWorking, Rev: 1, UpdatedAt: now})
 			synctest.Wait()
@@ -362,7 +363,7 @@ func TestScheduledMergedTurnFinishedAndExpiredRefused(t *testing.T) {
 			s := New(Options{Hub: node, Logf: testLogf(t)})
 			s.turnPoll, s.runRetry = time.Second, time.Minute
 			setSettings(t, s, func(v *Settings) { v.Main, v.MachineID = "main-1", "server" })
-			task := Task{ID: "patrol", Title: "Patrol", Prompt: "Check", Repeat: repeatInterval, EveryMinutes: 60, Enabled: true, FreshEachRun: true}
+			task := schedule.Task{ID: "patrol", Title: "Patrol", Prompt: "Check", Repeat: schedule.RepeatInterval, EveryMinutes: 60, Enabled: true, FreshEachRun: true}
 			setTasks(s, task)
 			sess, err := runNow(t, s, task.ID)
 			if err != nil {
@@ -371,11 +372,11 @@ func TestScheduledMergedTurnFinishedAndExpiredRefused(t *testing.T) {
 			prompt := node.lastSend(t)["text"].(string)
 			key := extractRunKey(t, prompt)
 			now := time.Now()
-			pItem := proto.Item{ID: "u1", Role: "user", Kind: proto.KindText, Text: prompt, Source: taskMessageSource(task), TS: now}
+			pItem := proto.Item{ID: "u1", Role: "user", Kind: proto.KindText, Text: prompt, Source: schedule.TaskMessageSource(task), TS: now}
 			node.setItems(pItem)
 			node.setSessions("server", proto.Session{SessionID: sess.SessionID, MachineID: "server", Assistant: true, Status: proto.StatusWorking, State: proto.StateWorking, Rev: 1, UpdatedAt: now})
 			synctest.Wait()
-			<-time.After(runWatchTimeout + time.Minute)
+			<-time.After(schedule.RunWatchTimeout + time.Minute)
 			synctest.Wait()
 
 			if _, err := s.runTool(t.Context(), "server", sess.SessionID, "schedule_state_set", mergedRunArgs(key, "expired")); err == nil || !strings.Contains(err.Error(), "no longer accepting state") {
@@ -395,20 +396,20 @@ func TestScheduledMergedTurnFinishedAndExpiredRefused(t *testing.T) {
 			node := newFakeHub().withMachine()
 			s := New(Options{Hub: node, Logf: testLogf(t)})
 			setSettings(t, s, func(v *Settings) { v.Main, v.MachineID = "main-1", "server" })
-			task := Task{ID: "patrol", Title: "Patrol", Prompt: "Check", Repeat: repeatInterval, EveryMinutes: 30, Enabled: true}
+			task := schedule.Task{ID: "patrol", Title: "Patrol", Prompt: "Check", Repeat: schedule.RepeatInterval, EveryMinutes: 30, Enabled: true}
 			setTasks(s, task)
-			key := s.openTaskStateDraft()
-			task.stateRunKey = key
+			key := s.schedule().OpenTaskStateDraft()
+			task.StateRunKey = key
 			now := time.Now()
-			s.noteRound("server", "s1", task.ID, "", now)
-			prompt := prompts.MessageSourceText(taskPrompt(task, now, now, time.UTC, false, false, true), taskMessageSource(task))
-			node.setItems(proto.Item{ID: "u1", Role: "user", Kind: proto.KindText, Text: prompt, Source: taskMessageSource(task), TS: now})
+			s.schedule().NoteRound("server", "s1", task.ID, "", now)
+			prompt := prompts.MessageSourceText(schedule.TaskPrompt(task, now, now, time.UTC, false, false, true), schedule.TaskMessageSource(task))
+			node.setItems(proto.Item{ID: "u1", Role: "user", Kind: proto.KindText, Text: prompt, Source: schedule.TaskMessageSource(task), TS: now})
 
-			<-time.After(runWatchTimeout + time.Second)
-			if _, err := s.toolScheduleStateSet(t.Context(), "server", "s1", mergedRunArgs(key, "expired")); err == nil || !strings.Contains(err.Error(), "no longer accepting state") {
+			<-time.After(schedule.RunWatchTimeout + time.Second)
+			if _, err := s.schedule().ToolScheduleStateSet(t.Context(), "server", "s1", mergedRunArgs(key, "expired")); err == nil || !strings.Contains(err.Error(), "no longer accepting state") {
 				t.Fatalf("expired draft accepted state: %v", err)
 			}
-			<-time.After(roundTTL)
+			<-time.After(schedule.RoundTTL)
 			if err := runQuietTool(s, "server", "s1", "expired round"); err == nil || !strings.Contains(err.Error(), "not one") {
 				t.Fatalf("expired round accepted quiet: %v", err)
 			}
@@ -425,9 +426,9 @@ func TestScheduledMergedTurnBackgroundAndSettleKeepsQuietAndState(t *testing.T) 
 		s := New(Options{Hub: node, Logf: testLogf(t)})
 		s.turnPoll, s.runRetry = time.Second, time.Minute
 		setSettings(t, s, func(v *Settings) { v.Main, v.MachineID = "main-1", "server" })
-		task := Task{
+		task := schedule.Task{
 			ID: "patrol", Title: "Patrol", Prompt: "Check status; report only on failures.",
-			Repeat: repeatInterval, EveryMinutes: 30, Enabled: true, FreshEachRun: true,
+			Repeat: schedule.RepeatInterval, EveryMinutes: 30, Enabled: true, FreshEachRun: true,
 		}
 		setTasks(s, task)
 		sess, err := runNow(t, s, task.ID)
@@ -437,7 +438,7 @@ func TestScheduledMergedTurnBackgroundAndSettleKeepsQuietAndState(t *testing.T) 
 		prompt := node.lastSend(t)["text"].(string)
 		key := extractRunKey(t, prompt)
 		now := time.Now()
-		pItem := proto.Item{ID: "u1", Role: "user", Kind: proto.KindText, Text: prompt, Source: taskMessageSource(task), TS: now}
+		pItem := proto.Item{ID: "u1", Role: "user", Kind: proto.KindText, Text: prompt, Source: schedule.TaskMessageSource(task), TS: now}
 		bgLaunch := proto.Item{
 			ID: "bg1", Role: "user", Kind: proto.KindToolResult, ToolUseID: "toolu_bg1",
 			Text: "Async agent launched successfully.\nagentId: a1",
@@ -477,7 +478,7 @@ func TestScheduledMergedTurnBackgroundAndSettleKeepsQuietAndState(t *testing.T) 
 			Status: proto.StatusDone, State: proto.StateIdle, LastText: "All clean.",
 			Rev: 4, UpdatedAt: now.Add(4 * time.Second),
 		}
-		items = append(items, quietUse("q1", scheduleRunQuietTool), quietResult("q1", false), quietReply("All clean."))
+		items = append(items, quietUse("q1", schedule.ScheduleRunQuietTool), quietResult("q1", false), quietReply("All clean."))
 		node.setItems(items...)
 		node.setSessions("server", finalSess)
 		<-time.After(5 * s.turnPoll)
@@ -509,11 +510,11 @@ func TestScheduledMergedTurnRetryKeepsLiveRound(t *testing.T) {
 				wait := 10 * s.runRetry
 				if tc.limit {
 					s.runRetry, wait = time.Hour, 20*time.Second
-					s.sched.limitWait = func(time.Time, time.Time) time.Duration { return 5 * time.Second }
+					s.schedule().SchedState().LimitWait = func(time.Time, time.Time) time.Duration { return 5 * time.Second }
 				}
 				setSettings(t, s, func(v *Settings) { v.Main, v.MachineID = "main-1", "server" })
-				task := Task{ID: "retry", Title: "Retry check", Prompt: "Check; report only failures.",
-					Repeat: repeatInterval, EveryMinutes: 30, Enabled: true}
+				task := schedule.Task{ID: "retry", Title: "Retry check", Prompt: "Check; report only failures.",
+					Repeat: schedule.RepeatInterval, EveryMinutes: 30, Enabled: true}
 				setTasks(s, task)
 				sess, err := runNow(t, s, task.ID)
 				if err != nil {
@@ -521,7 +522,7 @@ func TestScheduledMergedTurnRetryKeepsLiveRound(t *testing.T) {
 				}
 				now := time.Now()
 				prompt := proto.Item{ID: "u-first", Role: "user", Kind: proto.KindText,
-					Text: node.lastSend(t)["text"].(string), Source: taskMessageSource(task), TS: now}
+					Text: node.lastSend(t)["text"].(string), Source: schedule.TaskMessageSource(task), TS: now}
 				working := proto.Session{SessionID: sess.SessionID, MachineID: "server", Assistant: true,
 					Status: proto.StatusWorking, State: proto.StateWorking, Rev: 1, UpdatedAt: now}
 				node.setItems(prompt)
@@ -543,7 +544,7 @@ func TestScheduledMergedTurnRetryKeepsLiveRound(t *testing.T) {
 				node.mu.Lock()
 				node.onAssistantSend = func(f *fakeHub, p map[string]any) {
 					retryPrompt := proto.Item{ID: "u-retry", Role: "user", Kind: proto.KindText,
-						Text: p["text"].(string), Source: taskMessageSource(task), TS: time.Now()}
+						Text: p["text"].(string), Source: schedule.TaskMessageSource(task), TS: time.Now()}
 					f.items = []proto.Item{retryPrompt}
 					f.sessions["server"] = []proto.Session{{SessionID: sess.SessionID, MachineID: "server", Assistant: true,
 						Status: proto.StatusWorking, State: proto.StateWorking, Rev: 3, UpdatedAt: time.Now()}}
@@ -561,22 +562,22 @@ func TestScheduledMergedTurnRetryKeepsLiveRound(t *testing.T) {
 				if got := node.sent(); got != 2 {
 					t.Fatalf("scheduled sends = %d, want the initial run and its retry", got)
 				}
-				round, ok := s.liveRound("server", sess.SessionID, time.Now())
-				if !ok || round.task != task.ID {
+				round, ok := s.schedule().LiveRound("server", sess.SessionID, time.Now())
+				if !ok || round.Task != task.ID {
 					t.Fatalf("retry live round = %+v, %v; want task %s", round, ok, task.ID)
 				}
-				node.setItems(retryPrompt, quietUse("retry-quiet", scheduleRunQuietTool))
+				node.setItems(retryPrompt, quietUse("retry-quiet", schedule.ScheduleRunQuietTool))
 				if err := runQuietTool(s, "server", sess.SessionID, "retry clean"); err != nil {
 					t.Fatalf("clean retry could not call schedule_run_quiet: %v", err)
 				}
 				done := proto.Session{SessionID: sess.SessionID, MachineID: "server", Assistant: true,
 					Status: proto.StatusDone, State: proto.StateIdle, LastText: "All clean.", Rev: 4, UpdatedAt: time.Now().Add(time.Second)}
-				node.setItems(retryPrompt, quietUse("retry-quiet", scheduleRunQuietTool), quietResult("retry-quiet", false), quietReply("All clean."))
+				node.setItems(retryPrompt, quietUse("retry-quiet", schedule.ScheduleRunQuietTool), quietResult("retry-quiet", false), quietReply("All clean."))
 				node.setSessions("server", done)
 				<-time.After(4 * s.turnPoll)
 				synctest.Wait()
 
-				if _, quiet := s.quietRunTurn(context.Background(), "server", done); !quiet {
+				if _, quiet := s.schedule().QuietRunTurn(context.Background(), "server", done); !quiet {
 					t.Fatal("clean retry turn was not quiet")
 				}
 				_, runs := scheduleState(s)

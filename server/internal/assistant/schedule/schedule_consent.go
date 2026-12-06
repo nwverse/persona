@@ -1,4 +1,4 @@
-package assistant
+package schedule
 
 import (
 	"bytes"
@@ -9,10 +9,12 @@ import (
 	"unicode/utf8"
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
 const (
@@ -34,7 +36,7 @@ type recurringConsentRequest struct {
 	TargetTitle   string
 	Candidate     Task
 	Previous      *Task
-	NewRunIf      *routineCheck
+	NewRunIf      *RoutineCheck
 }
 
 var (
@@ -57,10 +59,10 @@ var (
 		`毎日|毎週|毎月|毎年|毎時|毎朝|毎晩|毎夜|定期的|定期(?:実行|タスク|確認|チェック|通知|報告|更新|巡回)|ルーティン|繰り返し|平日.{0,6}(?:時|\d{1,2}:\d{2})|\d+\s*(?:分|時間|日|週)(?:ごと|おき)`, // i18n-ignore: matches owner's Japanese recurring request
 	}, `|`))
 
-	// ownerRecurringEditActionRe matches explicit modification or re-enable
+	// OwnerRecurringEditActionRe matches explicit modification or re-enable
 	// verbs in the current turn. Creation-only phrasing ("每天帮我发早报") does
 	// not match so a create request cannot silently authorize editing another task.
-	ownerRecurringEditActionRe = lazyre.New(`(?i)` + strings.Join([]string{
+	OwnerRecurringEditActionRe = lazyre.New(`(?i)` + strings.Join([]string{
 		`改(?:成|为|到|一下|下|掉|写|动|改)?|修改|调整|调(?:到|成|为|早|晚)|换(?:成|到|为)|更新|变更|重设|重新(?:设置|配置|开启|打开|启用)|设(?:成|为)|开启|打开|启用|恢复|重开|重启|加上|加入|添加|增加|补充|删掉|去掉|移除|清除|取消|切换|推迟|提前|延长|缩短|每次都?推|只在.{0,8}推`, // i18n-ignore: matches owner's Chinese edit verb
 		`\b(?:change|changes|changing|update|updates|updating|edit|edits|editing|modify|modifies|modifying|adjust|adjusts|adjusting|switch|switches|switching|move|moves|moving|shift|reschedule|reschedules|rescheduling|reconfigure|configure|enable|re-enable|reenable|resume|resumes|resuming|restart|turn\s+on|add|include|append|remove|clear|drop|extend|shorten|make\s+it|keep\s+it)\b`,
 		`\bset\b.*\bto\b`,
@@ -86,43 +88,43 @@ var commonRoutineNouns = []string{
 // recurringCallUnattended reports whether the calling conversation is in an
 // unattended or non-owner execution context where direct cardless recurring
 // task creation/modification is never permitted.
-func (s *Service) recurringCallUnattended(ctx context.Context, machine, session string) bool {
+func (c *Component) recurringCallUnattended(ctx context.Context, machine, session string) bool {
 	if machine == "" || session == "" {
 		return true
 	}
-	if s.roundUnderWay(machine, session) || s.cleanRoundSession(session) {
+	if c.roundUnderWay(machine, session) || c.CleanRoundSession(session) {
 		return true
 	}
-	if _, waking := s.activeExternalWatchWake(machine, session, time.Now()); waking {
+	if _, waking := c.host.ActiveExternalWatchWake(machine, session, time.Now()); waking {
 		return true
 	}
-	if s.handedOver(session) {
+	if c.host.HandedOver(session) {
 		return true
 	}
-	if s.isInboxAgent(session) || s.isInboxModelCall(ctx, machine, session, "") {
+	if c.host.IsInboxAgent(session) || c.host.IsInboxModelCall(ctx, machine, session, "") {
 		return true
 	}
-	if s.isPageRoutineSession(ctx, session) {
+	if c.host.IsPageRoutineSession(ctx, session) {
 		return true
 	}
-	if s.isGuest(ctx, machine, session) {
+	if c.host.IsGuest(ctx, machine, session) {
 		return true
 	}
 	return false
 }
 
-// verifiedOwnerTurnTexts reads the latest turn of (machine, session) and
+// VerifiedOwnerTurnTexts reads the latest turn of (machine, session) and
 // returns the hub-vouched owner message texts only when:
 //  1. the conversation is user-opened (OriginUser, originByStart, no extension);
 //  2. no unattended activity (scheduled round, handover, inbox, page routine,
 //     guest) is active before OR after the transcript RPC;
 //  3. every non-tool-result user item in the current turn is a hub-vouched owner
 //     message with no scheduled/supervision/relay/injected/task/wake provenance.
-func (s *Service) verifiedOwnerTurnTexts(ctx context.Context, machine, session string) ([]string, bool) {
-	if s.recurringCallUnattended(ctx, machine, session) {
+func (c *Component) VerifiedOwnerTurnTexts(ctx context.Context, machine, session string) ([]string, bool) {
+	if c.recurringCallUnattended(ctx, machine, session) {
 		return nil, false
 	}
-	if !s.userOpened(ctx, session) {
+	if !c.host.UserOpened(ctx, session) {
 		return nil, false
 	}
 	var res struct {
@@ -130,10 +132,10 @@ func (s *Service) verifiedOwnerTurnTexts(ctx context.Context, machine, session s
 	}
 	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	if err := s.call(cctx, machine, DeviceSessionItems, map[string]any{"session_id": session, "turns": 1, "lazy_images": true}, &res); err != nil {
+	if err := c.host.Call(cctx, machine, assistantwire.DeviceSessionItems, map[string]any{"session_id": session, "turns": 1, "lazy_images": true}, &res); err != nil {
 		return nil, false
 	}
-	if len(res.Items) == 0 || len(res.Items) >= handoffTurnMost {
+	if len(res.Items) == 0 || len(res.Items) >= c.host.HandoffTurnMost() {
 		return nil, false
 	}
 	if scheduledTurn(res.Items) {
@@ -150,9 +152,9 @@ func (s *Service) verifiedOwnerTurnTexts(ctx context.Context, machine, session s
 		if it.Source != nil || it.Injected != nil || it.From != "" || it.Task != nil || it.Wake || prompts.ItemSource(it) != nil {
 			return nil, false
 		}
-		line := handoffLine(it.ID)
+		line := c.host.HandoffLine(it.ID)
 		if it.Kind == proto.KindImage {
-			if !s.humanSentHas(session, it.ClientMsgID, "", true, line) {
+			if !c.host.HumanSentHas(session, it.ClientMsgID, "", true, line) {
 				return nil, false
 			}
 			continue
@@ -161,19 +163,19 @@ func (s *Service) verifiedOwnerTurnTexts(ctx context.Context, machine, session s
 			return nil, false
 		}
 		if it.ClientMsgID != "" {
-			if !s.humanSentHas(session, it.ClientMsgID, it.Text, false, line) {
+			if !c.host.HumanSentHas(session, it.ClientMsgID, it.Text, false, line) {
 				return nil, false
 			}
-		} else if idx != 0 || !s.humanSentFirst(session, it.Text, line) {
+		} else if idx != 0 || !c.host.HumanSentFirst(session, it.Text, line) {
 			return nil, false
 		}
-		if cleaned := strings.TrimSpace(withoutContext(it.Text)); cleaned != "" {
+		if cleaned := strings.TrimSpace(c.host.WithoutContext(it.Text)); cleaned != "" {
 			texts = append(texts, cleaned)
 		}
 	}
 	// Recheck live unattended activity after the RPC in case a scheduled round
 	// or handover began while the transcript still showed an earlier owner turn.
-	if s.recurringCallUnattended(ctx, machine, session) {
+	if c.recurringCallUnattended(ctx, machine, session) {
 		return nil, false
 	}
 	return texts, len(texts) > 0
@@ -183,11 +185,11 @@ func (s *Service) verifiedOwnerTurnTexts(ctx context.Context, machine, session s
 // call is directly authorized by an explicit owner message in this turn.
 // The model's user_requested flag is necessary (to distinguish model-inferred
 // proposals) but never sufficient on its own.
-func (s *Service) ownerExplicitlyRequestedRecurring(ctx context.Context, req recurringConsentRequest) bool {
+func (c *Component) ownerExplicitlyRequestedRecurring(ctx context.Context, req recurringConsentRequest) bool {
 	if !req.UserRequested {
 		return false
 	}
-	texts, ok := s.verifiedOwnerTurnTexts(ctx, req.MachineID, req.SessionID)
+	texts, ok := c.VerifiedOwnerTurnTexts(ctx, req.MachineID, req.SessionID)
 	if !ok {
 		return false
 	}
@@ -216,7 +218,7 @@ func ownerTextRequestsRecurringCreate(text, cronExpr string) bool {
 }
 
 func ownerTextRequestsRecurringEdit(text, targetID, targetTitle, cronExpr string) bool {
-	if !ownerRecurringEditActionRe.MatchString(text) {
+	if !OwnerRecurringEditActionRe.MatchString(text) {
 		return false
 	}
 	if ownerTextRequestsRecurringCreate(text, cronExpr) || ownerRecurringEditTargetRe.MatchString(text) {
@@ -261,7 +263,7 @@ type taskDefinitionSnapshot struct {
 	Push               string        `json:"push,omitempty"`
 	Inbox              string        `json:"inbox,omitempty"`
 	Until              time.Time     `json:"until,omitzero"`
-	RunIf              *routineCheck `json:"run_if,omitempty"`
+	RunIf              *RoutineCheck `json:"run_if,omitempty"`
 	FreshEachRun       bool          `json:"fresh_each_run,omitempty"`
 	TodoID             string        `json:"todo_id,omitempty"`
 	PageID             string        `json:"page_id,omitempty"`
@@ -277,12 +279,12 @@ type taskDefinitionSnapshot struct {
 	Effort             string        `json:"effort,omitempty"`
 	Space              string        `json:"space,omitempty"`
 	Facts              bool          `json:"facts,omitempty"`
-	WakeOn             *taskWakeOn   `json:"wake_on,omitempty"`
+	WakeOn             *TaskWakeOn   `json:"wake_on,omitempty"`
 }
 
 func canonicalTaskDefinition(t Task) []byte {
 	at := t.At
-	if t.Repeat != repeatOnce {
+	if t.Repeat != RepeatOnce {
 		// Repeating tasks recompute At on runs and rearm; ignore next-run drift
 		// so only real schedule/definition changes mark a task changed or stale.
 		at = time.Time{}
@@ -327,7 +329,7 @@ func sameTaskDefinition(a, b Task) bool {
 }
 
 func scheduleConsentPushLabel(l i18n.Lang, t Task) string {
-	if t.pushesOnlyAsked() {
+	if t.PushesOnlyAsked() {
 		return i18n.T(l, "assistant-schedule.consent_push_asked")
 	}
 	return i18n.T(l, "assistant-schedule.consent_push_every")
@@ -341,17 +343,17 @@ func scheduleConsentSummary(l i18n.Lang, loc *time.Location, req recurringConsen
 	case recurringConsentPromote:
 		key = "assistant-schedule.consent_promote"
 	}
-	title := req.Candidate.labelIn(l)
-	schedule := ruleText(req.Candidate, loc)
+	title := req.Candidate.LabelIn(l)
+	schedule := RuleText(req.Candidate, loc)
 	pushLabel := scheduleConsentPushLabel(l, req.Candidate)
 	lines := []string{
 		i18n.T(l, key, i18n.Args{"title": title, "schedule": schedule, "push": pushLabel}),
 	}
-	if promptSummary := clip(oneLine(req.Candidate.Prompt), 160); promptSummary != "" {
+	if promptSummary := textfmt.Clip(textfmt.OneLine(req.Candidate.Prompt), 160); promptSummary != "" {
 		lines = append(lines, i18n.T(l, "assistant-schedule.consent_prompt", i18n.Args{"prompt": promptSummary}))
 	}
 	if req.NewRunIf != nil && strings.TrimSpace(req.NewRunIf.Command) != "" {
-		lines = append(lines, i18n.T(l, "assistant-schedule.consent_run_if", i18n.Args{"command": clip(oneLine(req.NewRunIf.Command), 160)}))
+		lines = append(lines, i18n.T(l, "assistant-schedule.consent_run_if", i18n.Args{"command": textfmt.Clip(textfmt.OneLine(req.NewRunIf.Command), 160)}))
 	}
 	return strings.Join(lines, "\n")
 }
@@ -367,13 +369,13 @@ func scheduleConsentToolInput(loc *time.Location, req recurringConsentRequest) j
 		Tier     string        `json:"tier,omitempty"`
 		Until    string        `json:"until,omitempty"`
 		Prompt   string        `json:"prompt,omitempty"`
-		RunIf    *routineCheck `json:"run_if,omitempty"`
+		RunIf    *RoutineCheck `json:"run_if,omitempty"`
 	}
 	summarize := func(t Task) taskSummary {
 		s := taskSummary{
 			ID:       t.ID,
-			Title:    t.label(),
-			Schedule: ruleText(t, loc),
+			Title:    t.Label(),
+			Schedule: RuleText(t, loc),
 			Enabled:  t.Enabled,
 			Push:     t.Push,
 			Inbox:    t.Inbox,
@@ -406,11 +408,11 @@ func scheduleConsentToolInput(loc *time.Location, req recurringConsentRequest) j
 // cross-turn recurring task change through waitPreparedCard so the owner sees
 // a phone confirmation card (75s initial wait, 24h retained card). Nothing is
 // written unless the owner explicitly approves.
-func (s *Service) confirmRecurringTask(ctx context.Context, req recurringConsentRequest, apply func(context.Context, proto.Resolution) (string, error)) (string, error) {
-	l := s.lang(ctx)
-	loc := s.location(ctx)
+func (c *Component) confirmRecurringTask(ctx context.Context, req recurringConsentRequest, apply func(context.Context, proto.Resolution) (string, error)) (string, error) {
+	l := c.host.Lang(ctx)
+	loc := c.host.Location(ctx)
 	now := time.Now().UTC()
-	replacement := req.MachineID + "\x00" + req.SessionID + "\x00schedule\x00new\x00" + req.Candidate.label() + "\x00" + ruleText(req.Candidate, loc)
+	replacement := req.MachineID + "\x00" + req.SessionID + "\x00schedule\x00new\x00" + req.Candidate.Label() + "\x00" + RuleText(req.Candidate, loc)
 	if req.TargetID != "" {
 		replacement = req.MachineID + "\x00" + req.SessionID + "\x00schedule\x00" + req.TargetID
 	}
@@ -425,7 +427,7 @@ func (s *Service) confirmRecurringTask(ctx context.Context, req recurringConsent
 		SessionTitle:  "Persona",
 		DecisionClass: proto.DecisionDirection,
 		CreatedAt:     now,
-		ExpiresAt:     now.Add(settingCardWait),
+		ExpiresAt:     now.Add(c.host.SettingCardWait()),
 	}
 	op := approvalops.Operation{
 		Replacement: replacement,
@@ -433,6 +435,6 @@ func (s *Service) confirmRecurringTask(ctx context.Context, req recurringConsent
 		Unanswered:  prompts.RenderSettingUnanswered(),
 		Apply:       apply,
 	}
-	outcome, err := s.waitPreparedCard(ctx, ix, op)
+	outcome, err := c.host.WaitPreparedCard(ctx, ix, op)
 	return outcome.Text, err
 }

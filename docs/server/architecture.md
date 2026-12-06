@@ -1430,6 +1430,16 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   through its `hooks.go`; the 19 tests that need no root code (the page events' budget, the page preview, the watch
   fixture's draws, the view replies' checks, the importance judge's payload, answers and evaluation, offline and live
   under the `eval` tag, the feed snapshot's memo) are the component's own, on a `platformtest.FakeBase`.
+- **The schedule component** is `assistant/schedule` (#23799): the scheduler, its tasks, routines, follow-ups and
+  runs, the delayed waits that outlive a restart, a task's execution, delivery, grant and consent, quiet runs, streaks
+  and failure notices, the `run_if` checks, the wake-ons and the linked to-do's assessment, 27 files moved with the
+  same codemod (`server/scripts/assistant_extract/schedule.map` has the replay command). Its state (the schedule, the
+  delayed waits' recovery, the routine checks' cards, the wake-ons, the quiet runs, and the two clocks tests set) is
+  the component's; the root reaches it through `s.schedule()` (`schedule_wire.go`, with its `Host`), which makes it
+  on first use like `s.models()`. What the scheduler reads of the rest of the root stays there behind the `Host`: the
+  linked to-do's own reads (`schedule_todo_evidence.go`), the direction to-dos, the readiness and the round overlap,
+  and a run's facts (`routine_contributions.go`, the briefing's). The root's tests seed and read the schedule's state
+  through its `hooks.go`.
 
 - **The ratchet**: `TestAssistantRootOnlyShrinks` (`server/internal/archguard/assistant_root_test.go`) counts the root
   package from its source, every file whatever its build constraints, against

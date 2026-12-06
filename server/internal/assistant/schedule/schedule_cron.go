@@ -1,4 +1,4 @@
-package assistant
+package schedule
 
 import (
 	"strings"
@@ -12,27 +12,27 @@ import (
 // server/internal/cronrule, shared with the extension host so Scheduled tasks and extension jobs apply exactly the
 // same rule. This file keeps the assistant's wording and reply shaping on top of it.
 
-// cronRuns is how many upcoming runs a view, a preview and a tool's reply list.
-const cronRuns = 5
+// CronRuns is how many upcoming runs a view, a preview and a tool's reply list.
+const CronRuns = 5
 
-// parseCron reads a cron expression with the assistant's minimum gap (minEvery); the errors say what is wrong in the
+// ParseCron reads a cron expression with the assistant's minimum gap (minEvery); the errors say what is wrong in the
 // user's words (English for the tools).
-func parseCron(expr string) (cronrule.Rule, error) {
+func ParseCron(expr string) (cronrule.Rule, error) {
 	return cronrule.Parse(expr, minEvery)
 }
 
 // cronNext is the next run of a stored expression after `after`; zero when it does not parse (checkTask refuses those).
 func cronNext(expr string, after time.Time, loc *time.Location) time.Time {
-	r, err := parseCron(expr)
+	r, err := ParseCron(expr)
 	if err != nil {
 		return time.Time{}
 	}
 	return r.Next(after, loc)
 }
 
-// cronText is a stored expression in words in l; "" when it does not parse or has none.
-func cronText(expr string, l i18n.Lang) string {
-	r, err := parseCron(expr)
+// CronText is a stored expression in words in l; "" when it does not parse or has none.
+func CronText(expr string, l i18n.Lang) string {
+	r, err := ParseCron(expr)
 	if err != nil {
 		return ""
 	}
@@ -60,5 +60,5 @@ func cronReply(r cronrule.Rule, loc *time.Location, now time.Time) string {
 	if text := r.Text(i18n.En); text != "" {
 		s += " (" + text + ")"
 	}
-	return s + " in " + zoneName(loc, now) + "; next runs " + runsText(r.NextRuns(now, loc, cronRuns), loc)
+	return s + " in " + zoneName(loc, now) + "; next runs " + runsText(r.NextRuns(now, loc, CronRuns), loc)
 }

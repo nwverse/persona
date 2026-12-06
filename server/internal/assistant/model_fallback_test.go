@@ -9,6 +9,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -130,16 +131,16 @@ func TestRefusalFallbackScheduledRunNeverRetries(t *testing.T) {
 		f := newFakeHub().withMachine()
 		s := New(Options{Hub: f, Logf: testLogf(t)})
 		s.turnPoll, s.runRetry = time.Second, time.Minute
-		task := Task{ID: "p", Title: "Example check", Prompt: "Check the example", Repeat: repeatInterval, EveryMinutes: 30,
+		task := schedule.Task{ID: "p", Title: "Example check", Prompt: "Check the example", Repeat: schedule.RepeatInterval, EveryMinutes: 30,
 			At: time.Now(), Enabled: true, MachineID: "server"}
 		setTasks(s, task)
 		f.items = []proto.Item{{ID: "failure", Role: "assistant", Kind: proto.KindText, Text: fallbackRouteError}}
 		f.setSessions("server", proto.Session{SessionID: "s1", Status: proto.StatusWorking, State: proto.StateWorking})
-		run := ScheduleRun{RefID: task.ID, Status: runOK, SessionID: "s1"}
-		run.ID = s.recordRun(run)
+		run := schedule.ScheduleRun{RefID: task.ID, Status: schedule.RunOK, SessionID: "s1"}
+		run.ID = s.schedule().RecordRun(run)
 		done := make(chan struct{})
 		go func() {
-			s.watchScheduledRun(run, task, Device{ID: "server", Name: "Example computer"})
+			s.schedule().WatchScheduledRun(run, task, Device{ID: "server", Name: "Example computer"})
 			close(done)
 		}()
 		synctest.Wait()
@@ -157,11 +158,11 @@ func TestRefusalFallbackScheduledRunNeverRetries(t *testing.T) {
 		if f.sent() != 0 || retried(s) {
 			t.Fatal("scheduled fallback failure was retried")
 		}
-		sc := s.loadSchedule(context.Background())
-		sc.mu.Lock()
-		defer sc.mu.Unlock()
-		if len(sc.runs) != 1 || sc.runs[0].Status != runFailed || sc.runs[0].Error != fallbackRouteError {
-			t.Fatalf("failure not retained: %+v", sc.runs)
+		sc := s.schedule().LoadSchedule(context.Background())
+		sc.Mu.Lock()
+		defer sc.Mu.Unlock()
+		if len(sc.Runs) != 1 || sc.Runs[0].Status != schedule.RunFailed || sc.Runs[0].Error != fallbackRouteError {
+			t.Fatalf("failure not retained: %+v", sc.Runs)
 		}
 	})
 }

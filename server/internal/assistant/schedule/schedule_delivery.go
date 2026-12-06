@@ -1,4 +1,4 @@
-package assistant
+package schedule
 
 import (
 	"bytes"
@@ -76,36 +76,36 @@ func deliveryIn(raw map[string]json.RawMessage) (d *TaskDelivery, has bool, err 
 	return deliveryRaw(v)
 }
 
-func isFeishuThreadDelivery(d *TaskDelivery) bool {
+func IsFeishuThreadDelivery(d *TaskDelivery) bool {
 	return d != nil && d.Channel == channel.Feishu && d.ChatID != "" && d.ThreadID != ""
 }
 
-// taskDeliveryForConversation looks up the scheduled task that owns or just ran in machine/session,
+// TaskDeliveryForConversation looks up the scheduled task that owns or just ran in machine/session,
 // returning its display label and optional thread delivery anchor.
 // Tasks without a delivery anchor still match only their own RunSessionID/RunMachineID (matching taskOfConversation).
-func (s *Service) taskDeliveryForConversation(ctx context.Context, machine, session string) (string, *TaskDelivery) {
+func (c *Component) TaskDeliveryForConversation(ctx context.Context, machine, session string) (string, *TaskDelivery) {
 	if session == "" {
 		return "", nil
 	}
-	sc, err := s.lockedSchedule(ctx)
+	sc, err := c.LockedSchedule(ctx)
 	if err != nil {
 		return "", nil
 	}
-	defer sc.mu.Unlock()
-	for _, t := range sc.tasks {
+	defer sc.Mu.Unlock()
+	for _, t := range sc.Tasks {
 		if t.RunSessionID == session && t.RunMachineID == machine {
-			return t.label(), cloneTaskDelivery(t.Delivery)
+			return t.Label(), cloneTaskDelivery(t.Delivery)
 		}
 	}
-	for _, t := range sc.tasks {
-		if !isFeishuThreadDelivery(t.Delivery) {
+	for _, t := range sc.Tasks {
+		if !IsFeishuThreadDelivery(t.Delivery) {
 			continue
 		}
 		if t.SessionID == session && (t.MachineID == "" || t.MachineID == machine) {
-			return t.label(), cloneTaskDelivery(t.Delivery)
+			return t.Label(), cloneTaskDelivery(t.Delivery)
 		}
 		if t.LastSessionID == session {
-			return t.label(), cloneTaskDelivery(t.Delivery)
+			return t.Label(), cloneTaskDelivery(t.Delivery)
 		}
 	}
 	return "", nil

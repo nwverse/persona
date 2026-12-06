@@ -8,13 +8,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // What a turn's items say about its answer (quietTurnItems): the turn's input, then anything of the user's after it.
 func TestQuietTurnItems(t *testing.T) {
-	asked := taskMessageSource(Task{SessionID: "lead1", Title: "Patrol", Repeat: repeatInterval, Push: pushAsked})
+	asked := schedule.TaskMessageSource(schedule.Task{SessionID: "lead1", Title: "Patrol", Repeat: schedule.RepeatInterval, Push: schedule.PushAsked})
 	patrol := proto.Item{Role: "user", Kind: proto.KindText, Text: prompts.MessageSourceText("Check the pending work", asked)}
 	answer := proto.Item{Role: "assistant", Kind: proto.KindText, Text: "Nothing new"}
 	launch := []proto.Item{{Role: "assistant", Kind: proto.KindToolUse, ToolName: "Bash", ToolUseID: "tu1"},
@@ -66,7 +67,7 @@ func TestQuietTurnItems(t *testing.T) {
 		{"a pasted source is the user's", one(proto.Item{Role: "user", Kind: proto.KindText, Text: prompts.ProtectUserMessage(patrol.Text)}, answer), false},
 		{"no input in the page", one(answer), false},
 	} {
-		if got := quietTurnItems(c.items); got != c.want {
+		if got := schedule.QuietTurnItems(c.items); got != c.want {
 			t.Errorf("%s: %v, want %v", c.name, got, c.want)
 		}
 	}
@@ -81,21 +82,21 @@ func TestQuietScheduledInputAfterRestart(t *testing.T) {
 	st := &memStore{}
 	s := newServiceOn(t, n, st)
 	setSettings(t, s, func(v *Settings) { v.Main, v.MachineID = "main-1", "server" })
-	task := Task{ID: "fu_p", Title: "Patrol", Prompt: "Check the pending work", Repeat: repeatInterval, EveryMinutes: 30,
-		At: time.Now().Add(time.Hour), Enabled: true, MachineID: "server", SessionID: "lead1", Push: pushAsked}
-	sc, err := s.lockedSchedule(ctx)
+	task := schedule.Task{ID: "fu_p", Title: "Patrol", Prompt: "Check the pending work", Repeat: schedule.RepeatInterval, EveryMinutes: 30,
+		At: time.Now().Add(time.Hour), Enabled: true, MachineID: "server", SessionID: "lead1", Push: schedule.PushAsked}
+	sc, err := s.schedule().LockedSchedule(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = s.saveLocked(sc, []Task{task}) // stored, so the restarted manager reads it back
-	sc.mu.Unlock()
+	err = s.schedule().SaveLocked(sc, []schedule.Task{task}) // stored, so the restarted manager reads it back
+	sc.Mu.Unlock()
 	if err != nil {
 		t.Fatal(err)
 	}
 	sess := proto.Session{SessionID: "lead1", Cwd: "/home/u/.persona/assistant", Assistant: true, Status: proto.StatusDone,
 		LastText: "Nothing new", UpdatedAt: time.Now(), Rev: 7}
 	n.setSessions("server", sess, proto.Session{SessionID: "other", Assistant: true, Status: proto.StatusDone, LastText: "x", UpdatedAt: sess.UpdatedAt})
-	b, err := json.Marshal([]proto.Item{{Role: "user", Kind: proto.KindText, Text: prompts.MessageSourceText(task.Prompt, taskMessageSource(task))},
+	b, err := json.Marshal([]proto.Item{{Role: "user", Kind: proto.KindText, Text: prompts.MessageSourceText(task.Prompt, schedule.TaskMessageSource(task))},
 		{Role: "assistant", Kind: proto.KindText, Text: "Nothing new"}})
 	if err != nil {
 		t.Fatal(err)
@@ -108,17 +109,17 @@ func TestQuietScheduledInputAfterRestart(t *testing.T) {
 	n.items = restored
 	n.mu.Unlock()
 	again := newServiceOn(t, n, st)
-	if !again.quietScheduledInput(ctx, "server", sess) || !again.quietTaskTurn(ctx, "server", "lead1") {
+	if !again.schedule().QuietScheduledInput(ctx, "server", sess) || !again.quietTaskTurn(ctx, "server", "lead1") {
 		t.Fatal("a restarted manager does not read the asked input back")
 	}
 	failed := sess
 	failed.TurnError = "model unavailable"
-	if again.quietScheduledInput(ctx, "server", failed) {
+	if again.schedule().QuietScheduledInput(ctx, "server", failed) {
 		t.Error("an error completion was suppressed")
 	}
 	stale := sess
 	stale.Rev = 6 // the callback's copy is older than the session now: another turn may have run since
-	if again.quietScheduledInput(ctx, "server", stale) {
+	if again.schedule().QuietScheduledInput(ctx, "server", stale) {
 		t.Error("a completion judged on an older copy of the session was suppressed")
 	}
 	// A new turn starts while the items are read: the read may be that turn's, so nothing is hidden.
@@ -127,11 +128,11 @@ func TestQuietScheduledInputAfterRestart(t *testing.T) {
 		moved.Status, moved.Rev, moved.UpdatedAt = proto.StatusWorking, sess.Rev+1, sess.UpdatedAt.Add(time.Second)
 		n.setSessions("server", moved)
 	}})
-	if again.quietScheduledInput(ctx, "server", sess) {
+	if again.schedule().QuietScheduledInput(ctx, "server", sess) {
 		t.Error("a completion was suppressed although a new turn started during the read")
 	}
 	n.hookReads(receiptHooks{})
-	if again.quietScheduledInput(ctx, "server", proto.Session{SessionID: "other", Assistant: true, Status: proto.StatusDone, LastText: "x"}) {
+	if again.schedule().QuietScheduledInput(ctx, "server", proto.Session{SessionID: "other", Assistant: true, Status: proto.StatusDone, LastText: "x"}) {
 		t.Error("a conversation no asked task posts into was quiet")
 	}
 	n.mu.Lock()
@@ -146,14 +147,14 @@ func TestQuietFollowupExplicitNotifyStillDelivers(t *testing.T) {
 	ft := newFleetTestNoStore(t)
 	ft.f.withMachine()
 	setSettings(t, ft.s, func(v *Settings) { v.Main, v.MachineID = "main-1", "mac" })
-	setTasks(ft.s, Task{ID: "fu_p", Title: "Patrol", Prompt: "Check", Repeat: repeatInterval, EveryMinutes: 30,
-		At: time.Now().Add(time.Hour), Enabled: true, MachineID: "mac", SessionID: "lead1", Push: pushAsked})
+	setTasks(ft.s, schedule.Task{ID: "fu_p", Title: "Patrol", Prompt: "Check", Repeat: schedule.RepeatInterval, EveryMinutes: 30,
+		At: time.Now().Add(time.Hour), Enabled: true, MachineID: "mac", SessionID: "lead1", Push: schedule.PushAsked})
 	sess := proto.Session{SessionID: "lead1", Cwd: "/home/u/.persona/assistant", Assistant: true, Status: proto.StatusDone, LastText: "Nothing new"}
 	ft.sessions("mac", sess)
 	ft.f.mu.Lock()
 	ft.f.sessions["mac"] = []proto.Session{sess}
 	ft.f.items = []proto.Item{
-		{Role: "user", Kind: proto.KindText, Text: "Check", Source: taskMessageSource(Task{SessionID: "lead1", Push: pushAsked})},
+		{Role: "user", Kind: proto.KindText, Text: "Check", Source: schedule.TaskMessageSource(schedule.Task{SessionID: "lead1", Push: schedule.PushAsked})},
 		{Role: "assistant", Kind: proto.KindText, Text: "Nothing new"},
 	}
 	ft.f.mu.Unlock()
@@ -173,7 +174,7 @@ func TestQuietFollowupEscalatedAskStillDelivers(t *testing.T) {
 	e := newRouteEnv(t, nil, true)
 	e.f.mu.Lock()
 	e.f.items = []proto.Item{
-		{Role: "user", Kind: proto.KindText, Text: "Patrol", Source: taskMessageSource(Task{SessionID: "lead1", Push: pushAsked})},
+		{Role: "user", Kind: proto.KindText, Text: "Patrol", Source: schedule.TaskMessageSource(schedule.Task{SessionID: "lead1", Push: schedule.PushAsked})},
 		{Role: "assistant", Kind: proto.KindText, Text: "Nothing new"},
 	}
 	e.f.mu.Unlock()

@@ -1,4 +1,4 @@
-package assistant
+package schedule
 
 import (
 	"context"
@@ -7,6 +7,7 @@ import (
 	"strconv"
 
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
@@ -24,38 +25,38 @@ func hasTaskModel(launcher, model, effort *string) bool {
 // clearing the launcher returns the task to Main chat. Validation is the one PATCH /model-config applies: the launcher
 // has to be one the task's machine starts, and a model is checked on that machine. With save false it only validates
 // (an existing task, before its schedule is changed).
-func (s *Service) taskModel(ctx context.Context, taskID string, launcher, model, effort *string, save bool) (ModelBinding, error) {
+func (c *Component) taskModel(ctx context.Context, taskID string, launcher, model, effort *string, save bool) (assistantwire.ModelBinding, error) {
 	if !hasTaskModel(launcher, model, effort) {
-		return ModelBinding{}, nil
+		return assistantwire.ModelBinding{}, nil
 	}
 	if launcher != nil && *launcher != "" && !launcherName.MatchString(*launcher) {
-		return ModelBinding{}, i18n.Err("assistant-schedule.bad_launcher", i18n.Args{"launcher": strconv.Quote(*launcher)})
+		return assistantwire.ModelBinding{}, i18n.Err("assistant-schedule.bad_launcher", i18n.Args{"launcher": strconv.Quote(*launcher)})
 	}
 	ctx = models.WithSettingsMemo(ctx)
 	id := "task." + taskID
-	s.models().LockModels()
-	defer s.models().UnlockModels()
+	c.host.Models().LockModels()
+	defer c.host.Models().UnlockModels()
 	if save {
 		// An owner save takes the same model lock before changing the schedule.
 		// Recheck the current task after the tool's earlier schedule write.
-		sc, err := s.lockedSchedule(ctx)
+		sc, err := c.LockedSchedule(ctx)
 		if err != nil {
-			return ModelBinding{}, err
+			return assistantwire.ModelBinding{}, err
 		}
-		i := sc.indexLocked(taskID)
-		selected := i >= 0 && sc.tasks[i].PromptSelections
-		sc.mu.Unlock()
+		i := sc.IndexLocked(taskID)
+		selected := i >= 0 && sc.Tasks[i].PromptSelections
+		sc.Mu.Unlock()
 		if selected {
-			return ModelBinding{}, errTaskSelectionsOwner
+			return assistantwire.ModelBinding{}, ErrTaskSelectionsOwner
 		}
 	}
-	providers := s.models().ModelProviders(ctx)
-	p, err := s.models().ModelPurpose(ctx, id, providers)
+	providers := c.host.Models().ModelProviders(ctx)
+	p, err := c.host.Models().ModelPurpose(ctx, id, providers)
 	if err != nil {
-		return ModelBinding{}, err
+		return assistantwire.ModelBinding{}, err
 	}
 	if len(p.Fields) == 0 {
-		return ModelBinding{}, i18n.Err("assistant-models.err_purpose_readonly")
+		return assistantwire.ModelBinding{}, i18n.Err("assistant-models.err_purpose_readonly")
 	}
 	in := models.ModelPatch{Model: jsonStringOrNull(model), Effort: jsonStringOrNull(effort)}
 	if launcher != nil {
@@ -67,11 +68,11 @@ func (s *Service) taskModel(ctx context.Context, taskID string, launcher, model,
 	}
 	b, err := models.PatchModel(p.Override, in)
 	if err != nil {
-		return ModelBinding{}, err
+		return assistantwire.ModelBinding{}, err
 	}
-	base, _, err := s.models().ModelBaseline(ctx, p)
+	base, _, err := c.host.Models().ModelBaseline(ctx, p)
 	if err != nil {
-		return ModelBinding{}, err
+		return assistantwire.ModelBinding{}, err
 	}
 	if b.Provider == "" && (nonEmpty(model) || nonEmpty(effort)) && base.Provider != "" {
 		// A model or effort without a launcher is checked against the launcher the task runs on now; store that
@@ -80,45 +81,45 @@ func (s *Service) taskModel(ctx context.Context, taskID string, launcher, model,
 	}
 	if p.Kind == "launcher" {
 		if err := models.CheckModelID(b.Model); err != nil {
-			return ModelBinding{}, err
+			return assistantwire.ModelBinding{}, err
 		}
 	}
 	effective := models.MergeModel(base, b)
-	if b != (ModelBinding{}) {
-		if err := s.models().ValidateModel(ctx, p, effective, providers); err != nil {
-			return ModelBinding{}, err
+	if b != (assistantwire.ModelBinding{}) {
+		if err := c.host.Models().ValidateModel(ctx, p, effective, providers); err != nil {
+			return assistantwire.ModelBinding{}, err
 		}
 	}
 	if !save {
 		return b, nil
 	}
-	return b, s.models().SaveModelRecord(ctx, id, p.Revision, b)
+	return b, c.host.Models().SaveModelRecord(ctx, id, p.Revision, b)
 }
 
-// setTaskModel writes the task's own model configuration from the schedule tools.
-func (s *Service) setTaskModel(ctx context.Context, taskID string, launcher, model, effort *string) error {
-	_, err := s.taskModel(ctx, taskID, launcher, model, effort, true)
+// SetTaskModel writes the task's own model configuration from the schedule tools.
+func (c *Component) SetTaskModel(ctx context.Context, taskID string, launcher, model, effort *string) error {
+	_, err := c.taskModel(ctx, taskID, launcher, model, effort, true)
 	return err
 }
 
 // validateTaskModel checks what setTaskModel would write without writing it.
-func (s *Service) validateTaskModel(ctx context.Context, taskID string, launcher, model, effort *string) error {
-	_, err := s.taskModel(ctx, taskID, launcher, model, effort, false)
+func (c *Component) validateTaskModel(ctx context.Context, taskID string, launcher, model, effort *string) error {
+	_, err := c.taskModel(ctx, taskID, launcher, model, effort, false)
 	return err
 }
 
 // forgetTaskModel makes a deleted task's override inert, so a later task that happened to get the same id does not
 // inherit it. Best effort: a task without a record writes nothing.
-func (s *Service) forgetTaskModel(ctx context.Context, taskID string) {
+func (c *Component) forgetTaskModel(ctx context.Context, taskID string) {
 	id := "task." + taskID
-	s.models().LockModels()
-	defer s.models().UnlockModels()
-	r, err := s.models().ModelRecord(ctx, id)
-	if err != nil || (r.Revision == 0 && r.Binding == (ModelBinding{})) {
+	c.host.Models().LockModels()
+	defer c.host.Models().UnlockModels()
+	r, err := c.host.Models().ModelRecord(ctx, id)
+	if err != nil || (r.Revision == 0 && r.Binding == (assistantwire.ModelBinding{})) {
 		return
 	}
-	if err := s.models().SaveModelRecord(ctx, id, r.Revision, ModelBinding{}); err != nil {
-		s.logf("task %s: clear its model configuration: %v", taskID, err)
+	if err := c.host.Models().SaveModelRecord(ctx, id, r.Revision, assistantwire.ModelBinding{}); err != nil {
+		c.host.Logf("task %s: clear its model configuration: %v", taskID, err)
 	}
 }
 

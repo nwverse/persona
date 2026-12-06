@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -24,13 +25,13 @@ import (
 // can tell a repeat, and when it was read, so the next check can tell a new call by its time.
 
 // scheduleCalls are the tool calls in items (an Agent's latest turn), in order.
-func scheduleCalls(items []proto.Item) []scheduleToolCall {
-	var out []scheduleToolCall
+func scheduleCalls(items []proto.Item) []schedule.ScheduleToolCall {
+	var out []schedule.ScheduleToolCall
 	for _, it := range items {
 		if it.Role != "assistant" || it.Kind != proto.KindToolUse || it.ToolName == "" {
 			continue
 		}
-		out = append(out, newScheduleToolCall(it.TS, scheduleCallKey(it.ToolName, it.ToolInput),
+		out = append(out, schedule.NewScheduleToolCall(it.TS, scheduleCallKey(it.ToolName, it.ToolInput),
 			activityCall(transcript.Activity(it.ToolName, it.ToolInput)) == callWait))
 	}
 	return out
@@ -81,9 +82,9 @@ func evidenceHash(v any) string {
 	return fmt.Sprintf("%x", sha256.Sum256(b))
 }
 
-func (s *Service) scheduledTodoSnapshot(ctx context.Context, task Task, run ScheduleRun) (scheduleTodoSnapshot, bool) {
+func (s *Service) scheduledTodoSnapshot(ctx context.Context, task schedule.Task, run schedule.ScheduleRun) (schedule.ScheduleTodoSnapshot, bool) {
 	// Read before the turns are: a call made while they are read is in them, or comes after this time.
-	out := scheduleTodoSnapshot{Answers: map[string]string{}, Criteria: map[string]string{}, At: time.Now().UTC()}
+	out := schedule.ScheduleTodoSnapshot{Answers: map[string]string{}, Criteria: map[string]string{}, At: time.Now().UTC()}
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		out.Unknown, out.GlobalUnknown = true, true
 		return out, true
@@ -135,15 +136,15 @@ func (s *Service) scheduledTodoSnapshot(ctx context.Context, task Task, run Sche
 			continue
 		}
 		_, answer := turnExchange(items)
-		if answer != "" && !apiErrorText(answer) {
+		if answer != "" && !schedule.ApiErrorText(answer) {
 			// Hash the pair, not a NUL-delimited string that JSONB cannot store.
 			out.Answers[key] = evidenceHash(answer)
 		}
 		if calls := scheduleCalls(items); len(calls) > 0 {
-			if out.seen == nil {
-				out.seen, out.Calls = map[string][]scheduleToolCall{}, map[string][]string{}
+			if out.Seen == nil {
+				out.Seen, out.Calls = map[string][]schedule.ScheduleToolCall{}, map[string][]string{}
 			}
-			out.seen[key], out.Calls[key] = calls, scheduleCallKeys(calls)
+			out.Seen[key], out.Calls[key] = calls, schedule.ScheduleCallKeys(calls)
 		}
 	}
 	return out, true
@@ -152,11 +153,11 @@ func (s *Service) scheduledTodoSnapshot(ctx context.Context, task Task, run Sche
 // raiseScheduledTodo raises task's linked to-do after run's no-progress result: its supervisor hears the check's
 // signal once, and a second no-progress run that waited long enough asks the owner to decide (task_review). It is
 // task's progress with what it marked (signaled, escalated); false when the to-do is no longer open.
-func (s *Service) raiseScheduledTodo(ctx context.Context, task Task, run ScheduleRun, result ScheduleTodoAssessment) (scheduleTodoProgress, bool) {
+func (s *Service) raiseScheduledTodo(ctx context.Context, task schedule.Task, run schedule.ScheduleRun, result schedule.ScheduleTodoAssessment) (schedule.ScheduleTodoProgress, bool) {
 	t, ok := s.todoNow(task.TodoID)
 	t = s.withBrief(t)
 	if !ok || !scheduledTodoOpen(t) {
-		return scheduleTodoProgress{}, false
+		return schedule.ScheduleTodoProgress{}, false
 	}
 	progress := *task.TodoProgress
 	if result.NoProgress >= 2 && progress.EscalationRun == "" {
@@ -164,7 +165,7 @@ func (s *Service) raiseScheduledTodo(ctx context.Context, task Task, run Schedul
 	}
 	lang := s.lang(ctx)
 	detail := i18n.T(lang, "assistant-schedule.todo_stalled", i18n.Args{
-		"name": task.labelIn(lang), "count": result.NoProgress, "reason": result.Reason,
+		"name": task.LabelIn(lang), "count": result.NoProgress, "reason": result.Reason,
 	})
 	// How long nothing new came: from the streak's baseline to this run's own read of the evidence. A run sent while
 	// the one before it was still being read (each in a new chat) starts before that baseline was read.
@@ -227,7 +228,7 @@ func (s *Service) raiseScheduledTodo(ctx context.Context, task Task, run Schedul
 
 // signalScheduledTodoSaveFailed tells task's linked to-do's supervision that run's progress could not be saved
 // (detail says why).
-func (s *Service) signalScheduledTodoSaveFailed(task Task, run ScheduleRun, detail string) {
+func (s *Service) signalScheduledTodoSaveFailed(task schedule.Task, run schedule.ScheduleRun, detail string) {
 	// A failed write must reach supervision; a committed assessment keeps its evidence and count. It is the hub's
 	// check that failed, about the task's Agent, not the conversation the run went to (#11587).
 	g := superviseSignal{Todo: task.TodoID, Kind: sigCheck, Report: checkErrorReport,

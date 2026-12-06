@@ -1,4 +1,4 @@
-package assistant
+package schedule
 
 import (
 	"context"
@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
@@ -20,25 +21,25 @@ import (
 // Should a record still be there (Model settings writes it directly), the tier decides. The task's own permission mode
 // still wins over the tier's, as it does over Main chat's.
 
-// taskTierBinding is what tier runs on now when a task's own conversation starts on machine: the picked candidate's
+// TaskTierBinding is what tier runs on now when a task's own conversation starts on machine: the picked candidate's
 // launcher, model, effort and permission mode. Unknown tiers fail with the profile's tier list (err_tier_not_found).
-func (s *Service) taskTierBinding(ctx context.Context, tier, machine string) (ModelBinding, error) {
-	return s.resolveTaskTier(ctx, tier, machine, false)
+func (c *Component) TaskTierBinding(ctx context.Context, tier, machine string) (assistantwire.ModelBinding, error) {
+	return c.ResolveTaskTier(ctx, tier, machine, false)
 }
 
-func (s *Service) resolveTaskTier(ctx context.Context, tier, machine string, requireCatalog bool) (ModelBinding, error) {
+func (s *Component) ResolveTaskTier(ctx context.Context, tier, machine string, requireCatalog bool) (assistantwire.ModelBinding, error) {
 	ctx = models.WithSettingsMemo(models.WithLauncherPurpose(ctx, "assistant"))
-	pick, err := s.models().PickTierCandidate(ctx, tier, models.TierFacts{Machine: machine, ScheduledChat: true, RequireTaskCatalog: requireCatalog})
+	pick, err := s.host.Models().PickTierCandidate(ctx, tier, models.TierFacts{Machine: machine, ScheduledChat: true, RequireTaskCatalog: requireCatalog})
 	if err != nil {
-		return ModelBinding{}, err
+		return assistantwire.ModelBinding{}, err
 	}
 	c := pick.Tier.First()
-	return ModelBinding{Provider: models.LauncherProvider(c.Launcher), Model: c.Model, Effort: c.Effort, PermissionMode: c.PermissionMode}, nil
+	return assistantwire.ModelBinding{Provider: models.LauncherProvider(c.Launcher), Model: c.Model, Effort: c.Effort, PermissionMode: c.PermissionMode}, nil
 }
 
 // Use the direct task launcher's machine check before ranking. Otherwise the picker can
 // prefer a healthy terminal launcher to an assistant-compatible fallback in the same tier.
-func (s *Service) taskTierCandidates(ctx context.Context, tier, machine string, candidates []models.TierCandidate, requireCatalog bool) ([]models.TierCandidate, error) {
+func (s *Component) TaskTierCandidates(ctx context.Context, tier, machine string, candidates []models.TierCandidate, requireCatalog bool) ([]models.TierCandidate, error) {
 	names := make([]string, 0, len(candidates))
 	for _, c := range candidates {
 		names = append(names, c.Launcher)
@@ -54,7 +55,7 @@ func (s *Service) taskTierCandidates(ctx context.Context, tier, machine string, 
 		if models.ExternalProvider(models.LauncherProvider(c.Launcher)) {
 			continue
 		}
-		if !known || slices.ContainsFunc(fits, func(l ConfiguredLauncher) bool { return l.Name == c.Launcher }) {
+		if !known || slices.ContainsFunc(fits, func(l assistantwire.ConfiguredLauncher) bool { return l.Name == c.Launcher }) {
 			eligible = append(eligible, c)
 		}
 	}
@@ -64,13 +65,13 @@ func (s *Service) taskTierCandidates(ctx context.Context, tier, machine string, 
 	return eligible, nil
 }
 
-// taskBinding is what t's own conversation runs on: its tier's pick when it names one, else its model record over
+// TaskBinding is what t's own conversation runs on: its tier's pick when it names one, else its model record over
 // Main chat's.
-func (s *Service) taskBinding(ctx context.Context, t Task, machine string) (ModelBinding, error) {
+func (c *Component) TaskBinding(ctx context.Context, t Task, machine string) (assistantwire.ModelBinding, error) {
 	if t.Tier != "" {
-		return s.taskTierBinding(ctx, t.Tier, machine)
+		return c.TaskTierBinding(ctx, t.Tier, machine)
 	}
-	return s.models().ResolveModel(ctx, "task."+t.ID)
+	return c.host.Models().ResolveModel(ctx, "task."+t.ID)
 }
 
 // scheduleToolTier returns the requested replacement. Omitting all fields preserves the existing tier.
@@ -91,18 +92,18 @@ func scheduleToolTier(tier, launcher, model, effort *string) (*string, error) {
 
 // saveToolTier validates and commits a tier and the cleared model record together. The caller
 // has released the schedule lock; the commit rechecks the task and binding against this snapshot.
-func (s *Service) saveToolTier(ctx context.Context, before *Task, task Task) error {
+func (c *Component) saveToolTier(ctx context.Context, before *Task, task Task) error {
 	raw := map[string]json.RawMessage{"tier": jsonStringOrNull(&task.Tier)}
 	var old Task
 	if before != nil {
 		old = *before
 	}
 	task.Tier = old.Tier
-	edit, err := s.prepareTaskExecutionEdit(ctx, old, &task, raw)
+	edit, err := c.prepareTaskExecutionEdit(ctx, old, &task, raw)
 	if err != nil {
 		return err
 	}
-	return s.commitTaskExecutionEdit(ctx, before, task, edit)
+	return c.commitTaskExecutionEdit(ctx, before, task, edit)
 }
 
 // patchTaskTier applies a task body's tier to t and says whether it changed: "tier" sets it ("" clears it) and may

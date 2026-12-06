@@ -1,4 +1,4 @@
-package assistant
+package schedule
 
 import (
 	"context"
@@ -9,6 +9,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/identity"
 )
 
 // A scheduled task's track (#13501, docs/assistant/health.md "Tracks and kinds"). A task set up from a conversation
@@ -28,10 +29,10 @@ const (
 // errTaskSpaceForbidden: only the owner's full credentials put a task into a track or take it out of one.
 var errTaskSpaceForbidden = i18n.Err("assistant-schedule.space_owner_only")
 
-// readTopicPolicy applies topic_policy from a task body to t: the same choice as fresh_each_run, named as a track's
+// ReadTopicPolicy applies topic_policy from a task body to t: the same choice as fresh_each_run, named as a track's
 // rhythms name it (assistantwire.TrackRhythm.TopicPolicy). Absent keeps what fresh_each_run left; it wins over
 // fresh_each_run when a body has both.
-func readTopicPolicy(raw map[string]json.RawMessage, t *Task) error {
+func ReadTopicPolicy(raw map[string]json.RawMessage, t *Task) error {
 	v, ok := raw["topic_policy"]
 	if !ok {
 		return nil
@@ -51,20 +52,20 @@ func readTopicPolicy(raw map[string]json.RawMessage, t *Task) error {
 	return nil
 }
 
-// taskSpaceAllowed: space is one a task may run in: the assistant's own (""), the health space, or a track with a
+// TaskSpaceAllowed: space is one a task may run in: the assistant's own (""), the health space, or a track with a
 // directory of its own here (spaceTrack); an archived track or one without a directory is not.
-func (s *Service) taskSpaceAllowed(ctx context.Context, space string) bool {
-	if space == "" || space == SpaceHealth {
+func (c *Component) TaskSpaceAllowed(ctx context.Context, space string) bool {
+	if space == "" || space == identity.SpaceHealth {
 		return true
 	}
-	return s.spaceTracked(ctx, space)
+	return c.host.SpaceTracked(ctx, space)
 }
 
 // applyTaskSpace applies space from a task body to t. Absent keeps the task's track, so an app that does not know
 // the field never moves a task, and echoing it unchanged is no change. Moving a task to another track needs full
 // credentials (errTaskSpaceForbidden) and a track it may run in; it leaves the conversation it came from and its own
 // conversation behind, both of the track it was in.
-func (s *Service) applyTaskSpace(r *http.Request, t *Task, raw map[string]json.RawMessage) error {
+func (c *Component) applyTaskSpace(r *http.Request, t *Task, raw map[string]json.RawMessage) error {
 	v, ok := raw["space"]
 	if !ok {
 		return nil
@@ -77,10 +78,10 @@ func (s *Service) applyTaskSpace(r *http.Request, t *Task, raw map[string]json.R
 	if space == t.Space {
 		return nil
 	}
-	if !fullRole(r) {
+	if !c.host.FullRole(r) {
 		return errTaskSpaceForbidden
 	}
-	if !s.taskSpaceAllowed(r.Context(), space) {
+	if !c.TaskSpaceAllowed(r.Context(), space) {
 		return i18n.Err("assistant-schedule.unknown_space")
 	}
 	t.Space = space

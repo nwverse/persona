@@ -16,6 +16,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -23,8 +24,8 @@ import (
 
 func TestTaskStateNoteEdit(t *testing.T) {
 	now := time.Now().UTC()
-	task := Task{Repeat: repeatDaily}
-	if err := editTaskState(&task, Task{FreshEachRun: true}, map[string]json.RawMessage{
+	task := schedule.Task{Repeat: schedule.RepeatDaily}
+	if err := schedule.EditTaskState(&task, schedule.Task{FreshEachRun: true}, map[string]json.RawMessage{
 		"fresh_each_run": json.RawMessage("true"),
 		"state_text":     json.RawMessage(`"last issue #12"`),
 	}, now); err != nil {
@@ -33,11 +34,11 @@ func TestTaskStateNoteEdit(t *testing.T) {
 	if !task.FreshEachRun || task.StateNote.Text != "last issue #12" || task.StateNote.Revision != 1 || !task.StateNote.UpdatedAt.Equal(now) {
 		t.Fatalf("unexpected task state: %+v", task.StateNote)
 	}
-	if err := editTaskState(&task, Task{}, nil, now); err != nil || !task.FreshEachRun || task.StateNote.Revision != 1 {
+	if err := schedule.EditTaskState(&task, schedule.Task{}, nil, now); err != nil || !task.FreshEachRun || task.StateNote.Revision != 1 {
 		t.Fatal("an older client cleared a continuity setting")
 	}
 	oversize, _ := json.Marshal(strings.Repeat("界", 1366))
-	if err := editTaskState(&task, Task{}, map[string]json.RawMessage{"state_text": oversize}, now); err == nil || !strings.Contains(err.Error(), "4096") {
+	if err := schedule.EditTaskState(&task, schedule.Task{}, map[string]json.RawMessage{"state_text": oversize}, now); err == nil || !strings.Contains(err.Error(), "4096") {
 		t.Fatalf("oversize note: %v", err)
 	}
 	if task.StateNote.Revision != 1 {
@@ -48,30 +49,30 @@ func TestTaskStateNoteEdit(t *testing.T) {
 func TestTaskStateDraftCommitChecksSessionAndRevision(t *testing.T) {
 	ctx := context.Background()
 	s := newStorelessService(t, newFakeHub())
-	task := Task{ID: "test", Repeat: repeatInterval, LastSessionID: "scheduled"}
+	task := schedule.Task{ID: "test", Repeat: schedule.RepeatInterval, LastSessionID: "scheduled"}
 	setTasks(s, task)
 
 	stage := func(machine, session, text string) {
-		task.stateRunKey = s.openTaskStateDraft()
-		s.sched.mu.Lock()
-		s.sched.stateDrafts[task.stateRunKey] = taskStateDraft{machine: machine, session: session, text: text}
-		s.sched.mu.Unlock()
+		task.StateRunKey = s.schedule().OpenTaskStateDraft()
+		s.schedule().SchedState().Mu.Lock()
+		s.schedule().SchedState().StateDrafts[task.StateRunKey] = schedule.TaskStateDraft{Machine: machine, Session: session, Text: text}
+		s.schedule().SchedState().Mu.Unlock()
 	}
-	run := ScheduleRun{MachineID: "machine", SessionID: "scheduled"}
+	run := schedule.ScheduleRun{MachineID: "machine", SessionID: "scheduled"}
 	stage("machine", "another", "wrong session")
-	s.finishTaskState(ctx, task, run)
+	s.schedule().FinishTaskState(ctx, task, run)
 	current, _ := taskByID(s, task.ID)
 	if current.StateNote != nil {
 		t.Fatal("another conversation changed the task state")
 	}
 	stage("machine", "scheduled", "last issue #12")
-	s.finishTaskState(ctx, task, run)
+	s.schedule().FinishTaskState(ctx, task, run)
 	current, _ = taskByID(s, task.ID)
 	if current.StateNote == nil || current.StateNote.Text != "last issue #12" || current.StateNote.Revision != 1 {
 		t.Fatalf("missing state: %+v", current.StateNote)
 	}
 	stage("machine", "scheduled", "stale update")
-	s.finishTaskState(ctx, task, run)
+	s.schedule().FinishTaskState(ctx, task, run)
 	current, _ = taskByID(s, task.ID)
 	if current.StateNote.Text != "last issue #12" || current.StateNote.Revision != 1 {
 		t.Fatalf("stale run overwrote state: %+v", current.StateNote)
@@ -81,10 +82,10 @@ func TestTaskStateDraftCommitChecksSessionAndRevision(t *testing.T) {
 func TestTaskStateFreshRunStartsNewConversationWithSavedNote(t *testing.T) {
 	node := newFakeHub().withMachine()
 	s := New(Options{Hub: node, Logf: testLogf(t)})
-	setTasks(s, Task{
-		ID: "patrol", Title: "Patrol", Prompt: "Check for changes", Repeat: repeatInterval,
+	setTasks(s, schedule.Task{
+		ID: "patrol", Title: "Patrol", Prompt: "Check for changes", Repeat: schedule.RepeatInterval,
 		EveryMinutes: 30, Enabled: true, FreshEachRun: true,
-		StateNote: &TaskStateNote{Text: "last issue #12", Revision: 1},
+		StateNote: &schedule.TaskStateNote{Text: "last issue #12", Revision: 1},
 	})
 	first, err := runNow(t, s, "patrol")
 	if err != nil {
@@ -109,8 +110,8 @@ func TestTaskStateSurvivesRestartAndSkippedRun(t *testing.T) {
 	if response := scheduleRequest(s, "PUT", "tasks/daily", body); response.Code != 200 {
 		t.Fatalf("saving note: %d %s", response.Code, response.Body)
 	}
-	s.recordRun(ScheduleRun{RefID: "daily", Status: runSkipped})
-	s.recordRun(ScheduleRun{RefID: "daily", Status: runFailed, SessionID: "failed"})
+	s.schedule().RecordRun(schedule.ScheduleRun{RefID: "daily", Status: schedule.RunSkipped})
+	s.schedule().RecordRun(schedule.ScheduleRun{RefID: "daily", Status: schedule.RunFailed, SessionID: "failed"})
 	assertScheduleStored(t, s, store)
 	restarted := newServiceOn(t, newFakeHub(), store)
 	task, ok := taskByID(restarted, "daily")
@@ -122,28 +123,28 @@ func TestTaskStateSurvivesRestartAndSkippedRun(t *testing.T) {
 func TestTaskStateDiscardsDraftWhenRunCannotBeRegistered(t *testing.T) {
 	ctx := t.Context()
 	store := &flakyScheduleStore{data: map[string][]byte{}}
-	task := Task{ID: "daily", Repeat: repeatDaily, StateNote: &TaskStateNote{Text: "previous cursor", Revision: 1}}
-	if err := store.PutSetting(ctx, tasksKey, []Task{task}); err != nil {
+	task := schedule.Task{ID: "daily", Repeat: schedule.RepeatDaily, StateNote: &schedule.TaskStateNote{Text: "previous cursor", Revision: 1}}
+	if err := store.PutSetting(ctx, schedule.TasksKey, []schedule.Task{task}); err != nil {
 		t.Fatal(err)
 	}
 	node := newFakeHub().withMachine()
 	s := newServiceOn(t, node, store)
-	task.stateRunKey = s.openTaskStateDraft()
+	task.StateRunKey = s.schedule().OpenTaskStateDraft()
 	// The state instructions belong to the dispatched scheduled prompt (as the hub sends it, its source in front), not a
 	// separate injected notice.
 	now := time.Now().UTC()
-	sent := prompts.MessageSourceText(taskPrompt(task, now, now, time.UTC, false, false, false), taskMessageSource(task))
+	sent := prompts.MessageSourceText(schedule.TaskPrompt(task, now, now, time.UTC, false, false, false), schedule.TaskMessageSource(task))
 	node.setItems(proto.Item{Role: "user", Kind: proto.KindText, Text: sent})
-	args, _ := json.Marshal(map[string]string{"run_key": task.stateRunKey, "text": "new cursor"})
-	result, err := s.toolScheduleStateSet(ctx, "server", "scheduled", args)
+	args, _ := json.Marshal(map[string]string{"run_key": task.StateRunKey, "text": "new cursor"})
+	result, err := s.schedule().ToolScheduleStateSet(ctx, "server", "scheduled", args)
 	if err != nil || !strings.Contains(result, "not yet saved") {
 		t.Fatalf("staging an already dispatched turn: %q, %v", result, err)
 	}
 	// Fail registration after the dispatched turn has staged its state.
 	store.failReads(true)
-	s.startScheduledRun(ScheduleRun{RefID: task.ID, MachineID: "server", SessionID: "scheduled"}, task, &Device{ID: "server"})
+	s.schedule().StartScheduledRun(schedule.ScheduleRun{RefID: task.ID, MachineID: "server", SessionID: "scheduled"}, task, &Device{ID: "server"})
 	store.failReads(false)
-	if _, err := s.toolScheduleStateSet(ctx, "server", "scheduled", args); err == nil || !strings.Contains(err.Error(), "no longer accepting state") {
+	if _, err := s.schedule().ToolScheduleStateSet(ctx, "server", "scheduled", args); err == nil || !strings.Contains(err.Error(), "no longer accepting state") {
 		t.Fatalf("the unregistered run still accepts state: %v", err)
 	}
 	tasks, runs := scheduleState(s)
@@ -157,17 +158,17 @@ func TestTaskStateDiscardsDraftWhenPreviousRunIsBusy(t *testing.T) {
 	node := readyHub()
 	node.setSessions("server", proto.Session{SessionID: "busy", Status: proto.StatusWorking, State: proto.StateWorking})
 	s := newStorelessService(t, node)
-	task := Task{ID: "patrol", Repeat: repeatInterval, EveryMinutes: 30, Enabled: true, FreshEachRun: true,
+	task := schedule.Task{ID: "patrol", Repeat: schedule.RepeatInterval, EveryMinutes: 30, Enabled: true, FreshEachRun: true,
 		RunMachineID: "server", RunSessionID: "busy", RunLauncher: "claude"}
 	sc := setTasks(s, task)
 	now := time.Now()
 	for _, manual := range []bool{false, true} {
-		if _, err := s.runTask(task, now, now, manual, false); !errors.Is(err, errTaskBusy) {
+		if _, err := s.schedule().RunTask(task, now, now, manual, false); !errors.Is(err, schedule.ErrTaskBusy) {
 			t.Fatalf("manual=%v: run did not skip the busy chat: %v", manual, err)
 		}
-		sc.mu.Lock()
-		drafts := len(sc.stateDrafts)
-		sc.mu.Unlock()
+		sc.Mu.Lock()
+		drafts := len(sc.StateDrafts)
+		sc.Mu.Unlock()
 		if drafts != 0 {
 			t.Fatalf("manual=%v: skipped run left %d state draft(s)", manual, drafts)
 		}
@@ -184,8 +185,8 @@ func TestTaskStateFiveFreshRunsCarryOnlyNewFindings(t *testing.T) {
 		s := New(Options{Hub: node, Logf: testLogf(t)})
 		s.turnPoll = time.Second
 		s.runRetry = time.Minute
-		setTasks(s, Task{
-			ID: "patrol", Title: "Patrol", Prompt: "Report only new issues", Repeat: repeatInterval,
+		setTasks(s, schedule.Task{
+			ID: "patrol", Title: "Patrol", Prompt: "Report only new issues", Repeat: schedule.RepeatInterval,
 			EveryMinutes: 30, Enabled: true, FreshEachRun: true,
 		})
 		seenSessions := map[string]bool{}
@@ -219,7 +220,7 @@ func TestTaskStateFiveFreshRunsCarryOnlyNewFindings(t *testing.T) {
 				t.Fatal(err)
 			}
 			staged, _ := taskByID(s, "patrol")
-			if staged.StateNote.revision() != uint64(issue-101) {
+			if staged.StateNote.Rev() != uint64(issue-101) {
 				t.Fatal("a working turn committed its draft")
 			}
 			node.setItems(user, proto.Item{ID: "report", Role: "assistant", Kind: proto.KindText, Text: fmt.Sprintf("New issue #%d", issue)})
@@ -238,14 +239,14 @@ func TestTaskStateRecurringFollowupLeavesMainChat(t *testing.T) {
 	node := readyHub()
 	node.settings = &Settings{Main: "main", Timezone: "UTC"}
 	s := newStorelessService(t, node)
-	before := len(s.tasksView(t.Context(), nil))
+	before := len(s.schedule().TasksView(t.Context(), nil))
 	attestScheduleOwner(t, s, "server", "main")
-	if _, err := s.toolScheduleFollowup(t.Context(), "server", "main", json.RawMessage(
+	if _, err := s.schedule().ToolScheduleFollowup(t.Context(), "server", "main", json.RawMessage(
 		`{"title":"Public issue patrol","prompt":"Report only changes","every":"30m","user_requested":true}`,
 	)); err != nil {
 		t.Fatal(err)
 	}
-	tasks := s.tasksView(t.Context(), nil)
+	tasks := s.schedule().TasksView(t.Context(), nil)
 	if len(tasks) != before+1 {
 		t.Fatalf("expected one new task, got %d", len(tasks)-before)
 	}
@@ -279,26 +280,26 @@ func TestTaskStateSetInResumedSessionReadsCurrentTurnKey(t *testing.T) {
 	ctx := context.Background()
 	node := newFakeHub().withMachine()
 	s := newStorelessService(t, node)
-	task := Task{ID: "patrol", Repeat: repeatInterval, EveryMinutes: 30}
-	task.stateRunKey = s.openTaskStateDraft()
+	task := schedule.Task{ID: "patrol", Repeat: schedule.RepeatInterval, EveryMinutes: 30}
+	task.StateRunKey = s.schedule().OpenTaskStateDraft()
 	previous := task
-	previous.stateRunKey = s.openTaskStateDraft() // the previous run's draft is still open: only the prompt check can refuse it
-	prompt := func(task Task) proto.Item {
-		return proto.Item{Role: "user", Kind: proto.KindText, Text: hubRunPrompt(task.stateRunKey, "")}
+	previous.StateRunKey = s.schedule().OpenTaskStateDraft() // the previous run's draft is still open: only the prompt check can refuse it
+	prompt := func(task schedule.Task) proto.Item {
+		return proto.Item{Role: "user", Kind: proto.KindText, Text: hubRunPrompt(task.StateRunKey, "")}
 	}
 	node.pageTurns = true // the page starts at the last prompt the node counts, which a scheduled one is not
 	node.setItems(prompt(previous), proto.Item{Role: "assistant", Kind: proto.KindText, Text: "done"}, prompt(task))
 
-	stale, _ := json.Marshal(map[string]string{"run_key": previous.stateRunKey, "text": "stale"})
-	if _, err := s.toolScheduleStateSet(ctx, "server", "scheduled", stale); err == nil || !strings.Contains(err.Error(), "current scheduled turn") {
+	stale, _ := json.Marshal(map[string]string{"run_key": previous.StateRunKey, "text": "stale"})
+	if _, err := s.schedule().ToolScheduleStateSet(ctx, "server", "scheduled", stale); err == nil || !strings.Contains(err.Error(), "current scheduled turn") {
 		t.Fatalf("the previous turn's key was accepted: %v", err)
 	}
-	current, _ := json.Marshal(map[string]string{"run_key": task.stateRunKey, "text": "new cursor"})
-	if result, err := s.toolScheduleStateSet(ctx, "server", "scheduled", current); err != nil || !strings.Contains(result, "not yet saved") {
+	current, _ := json.Marshal(map[string]string{"run_key": task.StateRunKey, "text": "new cursor"})
+	if result, err := s.schedule().ToolScheduleStateSet(ctx, "server", "scheduled", current); err != nil || !strings.Contains(result, "not yet saved") {
 		t.Fatalf("the current turn's key was refused: %q, %v", result, err)
 	}
 	other, _ := json.Marshal(map[string]string{"run_key": "0123456789abcdef0123456789abcdef", "text": "x"})
-	if _, err := s.toolScheduleStateSet(ctx, "server", "scheduled", other); err == nil {
+	if _, err := s.schedule().ToolScheduleStateSet(ctx, "server", "scheduled", other); err == nil {
 		t.Fatal("a key from no turn was accepted")
 	}
 }
@@ -320,7 +321,7 @@ func TestCurrentTaskStateRun(t *testing.T) {
 	reply := proto.Item{Role: "assistant", Kind: proto.KindText, Text: "ok"}
 	typed := []proto.Item{run("old"), reply, run("aaa"), reply, user(typedRunKey("old"))}
 	both := user(runLineOf(hubRunPrompt("old", "")) + "\n" + runLineOf(hubRunPrompt("aaa", "")))
-	legacy := user("⏰ Patrol（定时任务，每 30 分钟）" + taskStatePrompt(Task{Repeat: repeatInterval, stateRunKey: "aaa"}))
+	legacy := user("⏰ Patrol（定时任务，每 30 分钟）" + schedule.TaskStatePrompt(schedule.Task{Repeat: schedule.RepeatInterval, StateRunKey: "aaa"}))
 	for name, tc := range map[string]struct {
 		items []proto.Item
 		key   string
@@ -353,7 +354,7 @@ func TestCurrentTaskStateRun(t *testing.T) {
 		"a run's line alone":                 {[]proto.Item{user(runLineOf(hubRunPrompt("aaa", "")))}, "aaa", false},
 		"an older run's template, no source": {[]proto.Item{legacy}, "aaa", true},
 	} {
-		if got := currentTaskStateRun(tc.items, tc.key); got != tc.want {
+		if got := schedule.CurrentTaskStateRun(tc.items, tc.key); got != tc.want {
 			t.Errorf("%s: got %v, want %v", name, got, tc.want)
 		}
 	}
@@ -372,10 +373,10 @@ func TestTaskStateRunGoesOnAfterItsBackgroundWork(t *testing.T) {
 		s := New(Options{Hub: node, Logf: testLogf(t)})
 		s.turnPoll = time.Second
 		s.runRetry = time.Minute
-		setTasks(s, Task{ID: "patrol", Title: "Patrol", Prompt: "Report only new issues", Repeat: repeatInterval, EveryMinutes: 120, Enabled: true})
-		earlier := Task{ID: "patrol", Repeat: repeatInterval}
-		earlier.stateRunKey = s.openTaskStateDraft()
-		elsewhere := s.openTaskStateDraft() // a run in another conversation: its prompt is not here
+		setTasks(s, schedule.Task{ID: "patrol", Title: "Patrol", Prompt: "Report only new issues", Repeat: schedule.RepeatInterval, EveryMinutes: 120, Enabled: true})
+		earlier := schedule.Task{ID: "patrol", Repeat: schedule.RepeatInterval}
+		earlier.StateRunKey = s.schedule().OpenTaskStateDraft()
+		elsewhere := s.schedule().OpenTaskStateDraft() // a run in another conversation: its prompt is not here
 		session, err := runNow(t, s, "patrol")
 		if err != nil {
 			t.Fatal(err)
@@ -394,7 +395,7 @@ func TestTaskStateRunGoesOnAfterItsBackgroundWork(t *testing.T) {
 		idle := proto.Session{SessionID: sid, Assistant: true, Status: proto.StatusDone, State: proto.StateUnread}
 		working := proto.Session{SessionID: sid, Assistant: true, Status: proto.StatusWorking, State: proto.StateWorking}
 		items := []proto.Item{
-			{ID: "earlier", Role: "user", Kind: proto.KindText, Text: hubRunPrompt(earlier.stateRunKey, "")},
+			{ID: "earlier", Role: "user", Kind: proto.KindText, Text: hubRunPrompt(earlier.StateRunKey, "")},
 			{ID: "earlier-report", Role: "assistant", Kind: proto.KindText, Text: "New issue #100"},
 			{ID: "run", Role: "user", Kind: proto.KindText, Text: prompt},
 			{ID: "launch", Role: "assistant", Kind: proto.KindToolUse, ToolName: "Agent", ToolUseID: "toolu_a1"},
@@ -413,9 +414,9 @@ func TestTaskStateRunGoesOnAfterItsBackgroundWork(t *testing.T) {
 		node.setSessions("server", idle)
 		<-time.After(20 * s.turnPoll)
 		synctest.Wait()
-		s.sched.mu.Lock()
-		_, open := s.sched.stateDrafts[key]
-		s.sched.mu.Unlock()
+		s.schedule().SchedState().Mu.Lock()
+		_, open := s.schedule().SchedState().StateDrafts[key]
+		s.schedule().SchedState().Mu.Unlock()
 		if !open {
 			t.Fatal("the run was over while its background work still ran")
 		}
@@ -436,7 +437,7 @@ func TestTaskStateRunGoesOnAfterItsBackgroundWork(t *testing.T) {
 		node.setSessions("server", working)
 		synctest.Wait()
 
-		if _, err := stage(earlier.stateRunKey, "stale"); err == nil || !strings.Contains(err.Error(), "current scheduled turn") {
+		if _, err := stage(earlier.StateRunKey, "stale"); err == nil || !strings.Contains(err.Error(), "current scheduled turn") {
 			t.Fatalf("an earlier run's key was accepted: %v", err)
 		}
 		if _, err := stage(elsewhere, "elsewhere"); err == nil || !strings.Contains(err.Error(), "current scheduled turn") {
@@ -472,7 +473,7 @@ func TestTaskStateStagedBeforeTheStopIsSavedAtTheStop(t *testing.T) {
 		s := New(Options{Hub: node, Logf: testLogf(t)})
 		s.turnPoll = time.Second
 		s.runRetry = time.Minute
-		setTasks(s, Task{ID: "patrol", Title: "Patrol", Prompt: "Report only new issues", Repeat: repeatInterval, EveryMinutes: 120, Enabled: true})
+		setTasks(s, schedule.Task{ID: "patrol", Title: "Patrol", Prompt: "Report only new issues", Repeat: schedule.RepeatInterval, EveryMinutes: 120, Enabled: true})
 		session, err := runNow(t, s, "patrol")
 		if err != nil {
 			t.Fatal(err)
@@ -519,14 +520,14 @@ func TestRunBackgroundKeyIsolation(t *testing.T) {
 		"after the run's key typed": {[]proto.Item{prompt("k"), agent, user(typedRunKey("k")), shell}, 2},
 		"after another key typed":   {[]proto.Item{prompt("k"), agent, user(typedRunKey("old"))}, 1},
 	} {
-		if got := runBackground(tc.items, "k"); got != tc.want {
+		if got := schedule.RunBackground(tc.items, "k"); got != tc.want {
 			t.Errorf("%s: got %d, want %d", name, got, tc.want)
 		}
 	}
 }
 
 func TestScheduledWatchStaysOpenDuringMidTurnItems(t *testing.T) {
-	startWatch := func(t *testing.T, task Task, prep func(*fakeHub)) (*Service, *fakeHub, proto.Session, string, proto.Item) {
+	startWatch := func(t *testing.T, task schedule.Task, prep func(*fakeHub)) (*Service, *fakeHub, proto.Session, string, proto.Item) {
 		t.Helper()
 		node := newFakeHub().withMachine()
 		if prep != nil {
@@ -541,13 +542,13 @@ func TestScheduledWatchStaysOpenDuringMidTurnItems(t *testing.T) {
 			t.Fatal(err)
 		}
 		prompt := node.lastSend(t)["text"].(string)
-		pItem := proto.Item{ID: "u-run", Role: "user", Kind: proto.KindText, Text: prompt, Source: taskMessageSource(task), TS: time.Now()}
+		pItem := proto.Item{ID: "u-run", Role: "user", Kind: proto.KindText, Text: prompt, Source: schedule.TaskMessageSource(task), TS: time.Now()}
 		return s, node, sess, extractRunKey(t, prompt), pItem
 	}
 
 	t.Run("mid-turn tool_use thinking and system items with stale done status", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			task := Task{ID: "evening", Title: "Evening review", Prompt: "Collect updates.", Repeat: repeatDaily, Time: "20:00", Enabled: true, MachineID: "server", SessionID: "reused"}
+			task := schedule.Task{ID: "evening", Title: "Evening review", Prompt: "Collect updates.", Repeat: schedule.RepeatDaily, Time: "20:00", Enabled: true, MachineID: "server", SessionID: "reused"}
 			s, node, sess, key, pItem := startWatch(t, task, func(node *fakeHub) {
 				node.known["reused"] = true
 				node.setSessions("server", proto.Session{SessionID: "reused", MachineID: "server", Assistant: true, Status: proto.StatusDone, State: proto.StateIdle, Cwd: "/tmp/work"})
@@ -579,7 +580,7 @@ func TestScheduledWatchStaysOpenDuringMidTurnItems(t *testing.T) {
 
 	t.Run("mid-turn narration text before tool_use does not end watch on first poll", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			task := Task{ID: "digest", Title: "Digest", Prompt: "Build digest.", Repeat: repeatInterval, EveryMinutes: 60, Enabled: true}
+			task := schedule.Task{ID: "digest", Title: "Digest", Prompt: "Build digest.", Repeat: schedule.RepeatInterval, EveryMinutes: 60, Enabled: true}
 			s, node, sess, key, pItem := startWatch(t, task, func(node *fakeHub) {
 				node.setSessions("server", proto.Session{SessionID: "s1", MachineID: "server", Assistant: true, Status: proto.StatusIdle, State: proto.StateIdle, Cwd: "/tmp/work"})
 			})
@@ -611,7 +612,7 @@ func TestScheduledWatchStaysOpenDuringMidTurnItems(t *testing.T) {
 
 	t.Run("working status flap back to done while tool_use is unanswered keeps draft open", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			task := Task{ID: "flap", Title: "Flap check", Prompt: "Run tool.", Repeat: repeatInterval, EveryMinutes: 60, Enabled: true}
+			task := schedule.Task{ID: "flap", Title: "Flap check", Prompt: "Run tool.", Repeat: schedule.RepeatInterval, EveryMinutes: 60, Enabled: true}
 			s, node, sess, key, pItem := startWatch(t, task, nil)
 			pendingTool := proto.Item{ID: "tu-3", Role: "assistant", Kind: proto.KindToolUse, ToolName: "Bash", ToolUseID: "c3"}
 			node.setItems(pItem, pendingTool)
@@ -644,15 +645,15 @@ func TestScheduledWatchStaysOpenDuringMidTurnItems(t *testing.T) {
 				injectTurnDuration = armRace
 				pageMu.Unlock()
 			}
-			task := Task{ID: "patrol", Title: "Patrol", Prompt: "Check status.", Repeat: repeatInterval, EveryMinutes: 60, Enabled: true}
+			task := schedule.Task{ID: "patrol", Title: "Patrol", Prompt: "Check status.", Repeat: schedule.RepeatInterval, EveryMinutes: 60, Enabled: true}
 			s, _, sess, key, pItem := startWatch(t, task, func(node *fakeHub) {
 				node.page = func(turns int) []proto.Item {
 					pageMu.Lock()
 					defer pageMu.Unlock()
 					out := slices.Clone(pageItems)
-					if injectTurnDuration && turns == taskStateTurns {
+					if injectTurnDuration && turns == schedule.TaskStateTurns {
 						injectTurnDuration = false
-						pageItems = append(pageItems, proto.Item{ID: "td-1", Role: "system", Kind: turnDurationKind})
+						pageItems = append(pageItems, proto.Item{ID: "td-1", Role: "system", Kind: schedule.TurnDurationKind})
 					}
 					return out
 				}
@@ -714,13 +715,13 @@ func TestScheduledWatchStaysOpenDuringMidTurnItems(t *testing.T) {
 // hubRunPrompt is a recurring task's run prompt as the hub sends it (runTask): the task_run template with the run's key
 // and the task's saved state, under the message source the hub writes in front of it (Service.call).
 func hubRunPrompt(key, state string) string {
-	task := Task{ID: "patrol", Title: "Patrol", Prompt: "Report only new issues", Repeat: repeatInterval, EveryMinutes: 30}
+	task := schedule.Task{ID: "patrol", Title: "Patrol", Prompt: "Report only new issues", Repeat: schedule.RepeatInterval, EveryMinutes: 30}
 	if state != "" {
-		task.StateNote = &TaskStateNote{Text: state, Revision: 1}
+		task.StateNote = &schedule.TaskStateNote{Text: state, Revision: 1}
 	}
-	task.stateRunKey = key
+	task.StateRunKey = key
 	at := time.Date(2026, 11, 16, 8, 0, 0, 0, time.UTC)
-	return prompts.MessageSourceText(taskPrompt(task, at, at, time.UTC, false, false, true), taskMessageSource(task))
+	return prompts.MessageSourceText(schedule.TaskPrompt(task, at, at, time.UTC, false, false, true), schedule.TaskMessageSource(task))
 }
 
 // runLineOf is the line of a run's prompt that hands out its key, as someone copying it would take it.
@@ -806,7 +807,7 @@ func (c *runChat) page(t *testing.T) []proto.Item {
 	if _, err := f.Refresh(); err != nil {
 		t.Fatal(err)
 	}
-	items, _, _ := f.PageTurns(0, taskStateTurns, 2000)
+	items, _, _ := f.PageTurns(0, schedule.TaskStateTurns, 2000)
 	return items
 }
 
@@ -850,7 +851,7 @@ func TestScheduleStateSetTakesTheKeyOnlyFromARunsPrompt(t *testing.T) {
 			t.Run(format+"/"+sc.name, func(t *testing.T) {
 				node := newFakeHub().withMachine()
 				s := newStorelessService(t, node)
-				earlier, own := s.openTaskStateDraft(), s.openTaskStateDraft() // both drafts open: only the page can refuse
+				earlier, own := s.schedule().OpenTaskStateDraft(), s.schedule().OpenTaskStateDraft() // both drafts open: only the page can refuse
 				state := ""
 				if sc.state != nil {
 					state = sc.state(earlier)
@@ -871,7 +872,7 @@ func TestScheduleStateSetTakesTheKeyOnlyFromARunsPrompt(t *testing.T) {
 				node.setItems(chat.page(t)...)
 				stage := func(key string) (string, error) {
 					args, _ := json.Marshal(map[string]string{"run_key": key, "text": "cursor 8"})
-					return s.toolScheduleStateSet(t.Context(), "server", "scheduled", args)
+					return s.schedule().ToolScheduleStateSet(t.Context(), "server", "scheduled", args)
 				}
 				if result, err := stage(own); err != nil || !strings.Contains(result, "not yet saved") {
 					t.Fatalf("the run's own key was refused: %q, %v", result, err)
@@ -886,15 +887,15 @@ func TestScheduleStateSetTakesTheKeyOnlyFromARunsPrompt(t *testing.T) {
 
 // scheduledPromptText is a run's prompt as the node sees it: the header prompts.ParseInjected takes for Persona's own, then the
 // task's text with its run key.
-func scheduledPromptText(task Task) string {
-	return "⏰ patrol（定时任务，每 30 分钟）\n\nReport only new issues" + taskStatePrompt(task)
+func scheduledPromptText(task schedule.Task) string {
+	return "⏰ patrol（定时任务，每 30 分钟）\n\nReport only new issues" + schedule.TaskStatePrompt(task)
 }
 
 // endWatchers lets the run watchers a failed test left behind time out, so the bubble ends and the failure is reported
 // instead of "deadlock: main bubble goroutine has exited".
 func endWatchers(t *testing.T) {
 	t.Cleanup(func() {
-		<-time.After(runWatchTimeout + time.Hour)
+		<-time.After(schedule.RunWatchTimeout + time.Hour)
 		synctest.Wait()
 	})
 }
@@ -930,7 +931,7 @@ func TestReusedChatEveryRunSavesItsOwnState(t *testing.T) {
 				s := New(Options{Hub: node, Logf: testLogf(t)})
 				s.turnPoll, s.runRetry = time.Second, time.Minute
 				endWatchers(t)
-				setTasks(s, Task{ID: "patrol", Title: "Patrol", Prompt: "Report only new issues", Repeat: repeatInterval,
+				setTasks(s, schedule.Task{ID: "patrol", Title: "Patrol", Prompt: "Report only new issues", Repeat: schedule.RepeatInterval,
 					EveryMinutes: 30, Enabled: true})
 				var keys []string
 				for run := 1; run <= 4; run++ {
@@ -988,49 +989,49 @@ func TestWatcherSavesStateOnlyWhenTheRunsPromptIsTheLatestScheduledOne(t *testin
 	}
 	for _, sc := range []scenario{
 		{"own prompt, the turn's tools and reply", func(c *transcriptChat, own, other string) {
-			c.user(scheduled(Task{stateRunKey: own}))
+			c.user(scheduled(schedule.Task{StateRunKey: own}))
 			c.toolCall("tool output")
 			c.assistant("done")
 		}, true},
 		{"fresh chat, the run's prompt and reply", func(c *transcriptChat, own, other string) {
-			c.user(scheduled(Task{stateRunKey: own}))
+			c.user(scheduled(schedule.Task{StateRunKey: own}))
 			c.assistant("done")
 		}, true},
 		{"a queued message in the run's turn", func(c *transcriptChat, own, other string) {
-			c.user(scheduled(Task{stateRunKey: other}))
+			c.user(scheduled(schedule.Task{StateRunKey: other}))
 			c.assistant("done")
-			c.user(scheduled(Task{stateRunKey: own}))
+			c.user(scheduled(schedule.Task{StateRunKey: own}))
 			c.queued("one more thing while you work")
 			c.assistant("done again")
 		}, true},
 		{"another run's prompt is the latest scheduled prompt", func(c *transcriptChat, own, other string) {
-			c.user(scheduled(Task{stateRunKey: own}))
+			c.user(scheduled(schedule.Task{StateRunKey: own}))
 			c.assistant("done")
-			c.user(scheduled(Task{stateRunKey: other}))
+			c.user(scheduled(schedule.Task{StateRunKey: other}))
 			c.assistant("done again")
 		}, false},
 		{"the user wrote after the run, before the next scheduled prompt", func(c *transcriptChat, own, other string) {
-			c.user(scheduled(Task{stateRunKey: own}))
+			c.user(scheduled(schedule.Task{StateRunKey: own}))
 			c.assistant("done")
 			c.user("and another thing")
 			c.assistant("sure")
 		}, true}, // #8913: the run goes on in a later turn until the next scheduled prompt
 		{"the next scheduled prompt came after the user's message", func(c *transcriptChat, own, other string) {
-			c.user(scheduled(Task{stateRunKey: own}))
+			c.user(scheduled(schedule.Task{StateRunKey: own}))
 			c.assistant("done")
 			c.user("and another thing")
 			c.assistant("sure")
-			c.user(scheduled(Task{stateRunKey: other}))
+			c.user(scheduled(schedule.Task{StateRunKey: other}))
 			c.assistant("done again")
 		}, false},
 		{"a tool result carrying the key is not the run's prompt", func(c *transcriptChat, own, other string) {
-			c.user(scheduled(Task{stateRunKey: other}))
-			c.toolCall(scheduled(Task{stateRunKey: own}))
+			c.user(scheduled(schedule.Task{StateRunKey: other}))
+			c.toolCall(scheduled(schedule.Task{StateRunKey: own}))
 			c.assistant("done")
 		}, false},
 		{"the assistant echoing the key is not the run's prompt", func(c *transcriptChat, own, other string) {
-			c.user(scheduled(Task{stateRunKey: other}))
-			c.assistant(scheduled(Task{stateRunKey: own}))
+			c.user(scheduled(schedule.Task{StateRunKey: other}))
+			c.assistant(scheduled(schedule.Task{StateRunKey: own}))
 		}, false},
 	} {
 		for format, codex := range chatFormats() {
@@ -1045,21 +1046,21 @@ func TestWatcherSavesStateOnlyWhenTheRunsPromptIsTheLatestScheduledOne(t *testin
 					s := New(Options{Hub: node, Logf: testLogf(t)})
 					s.turnPoll, s.runRetry = time.Second, time.Minute
 					endWatchers(t)
-					task := Task{ID: "patrol", Title: "Patrol", Prompt: "Report only new issues", Repeat: repeatInterval, EveryMinutes: 30,
+					task := schedule.Task{ID: "patrol", Title: "Patrol", Prompt: "Report only new issues", Repeat: schedule.RepeatInterval, EveryMinutes: 30,
 						Enabled: true, MachineID: "server", LastSessionID: "s1"}
 					setTasks(s, task)
-					task.stateRunKey = s.openTaskStateDraft()
-					other := s.openTaskStateDraft() // another run's key
-					s.sched.mu.Lock()
-					s.sched.stateDrafts[task.stateRunKey] = taskStateDraft{machine: "server", session: "s1", text: "staged cursor"}
-					s.sched.mu.Unlock()
-					sc.build(chat, task.stateRunKey, other)
+					task.StateRunKey = s.schedule().OpenTaskStateDraft()
+					other := s.schedule().OpenTaskStateDraft() // another run's key
+					s.schedule().SchedState().Mu.Lock()
+					s.schedule().SchedState().StateDrafts[task.StateRunKey] = schedule.TaskStateDraft{Machine: "server", Session: "s1", Text: "staged cursor"}
+					s.schedule().SchedState().Mu.Unlock()
+					sc.build(chat, task.StateRunKey, other)
 					node.setSessions("server", proto.Session{SessionID: "s1", Status: proto.StatusDone, State: proto.StateIdle, Assistant: true})
-					run := ScheduleRun{RefID: task.ID, Status: runOK, SessionID: "s1", MachineID: "server"}
-					run.ID = s.recordRun(run)
+					run := schedule.ScheduleRun{RefID: task.ID, Status: schedule.RunOK, SessionID: "s1", MachineID: "server"}
+					run.ID = s.schedule().RecordRun(run)
 					done := make(chan struct{})
 					go func() {
-						s.watchScheduledRun(run, task, Device{ID: "server", Name: "Example computer"})
+						s.schedule().WatchScheduledRun(run, task, Device{ID: "server", Name: "Example computer"})
 						close(done)
 					}()
 					// The conversation was working (so the turn is the watched one), then idle.
@@ -1096,61 +1097,61 @@ func TestScheduleStateSetOnTheRealPage(t *testing.T) {
 		next   bool // the other key is the current run's (a later scheduled prompt): accepted, and the run's own is not
 	}{
 		{"fresh chat, the first run", false, func(c *transcriptChat, own, other string) {
-			c.user(scheduled(Task{stateRunKey: own}))
+			c.user(scheduled(schedule.Task{StateRunKey: own}))
 		}, true, false},
 		{"a queued message in the run's turn", true, func(c *transcriptChat, own, other string) {
-			c.user(scheduled(Task{stateRunKey: own}))
+			c.user(scheduled(schedule.Task{StateRunKey: own}))
 			c.assistant("working")
 			c.queued("one more thing while you work")
 		}, true, false},
 		{"a queued message after an earlier run", true, func(c *transcriptChat, own, other string) {
-			c.user(scheduled(Task{stateRunKey: other}))
+			c.user(scheduled(schedule.Task{StateRunKey: other}))
 			c.assistant("done")
-			c.user(scheduled(Task{stateRunKey: own}))
+			c.user(scheduled(schedule.Task{StateRunKey: own}))
 			c.queued("one more thing while you work")
 		}, true, false},
 		{"tool results in the run's turn", true, func(c *transcriptChat, own, other string) {
-			c.user(scheduled(Task{stateRunKey: other}))
+			c.user(scheduled(schedule.Task{StateRunKey: other}))
 			c.assistant("done")
-			c.user(scheduled(Task{stateRunKey: own}))
+			c.user(scheduled(schedule.Task{StateRunKey: own}))
 			c.toolCall("output")
 			c.toolCall("more output")
 		}, true, false},
 		{"a manual message between the runs", false, func(c *transcriptChat, own, other string) {
-			c.user(scheduled(Task{stateRunKey: other}))
+			c.user(scheduled(schedule.Task{StateRunKey: other}))
 			c.assistant("done")
 			c.user("how is it going?")
 			c.assistant("fine")
-			c.user(scheduled(Task{stateRunKey: own}))
+			c.user(scheduled(schedule.Task{StateRunKey: own}))
 		}, true, false},
 		{"the user wrote in the run's turn", false, func(c *transcriptChat, own, other string) {
-			c.user(scheduled(Task{stateRunKey: own}))
+			c.user(scheduled(schedule.Task{StateRunKey: own}))
 			c.assistant("working")
 			c.user("stop, do this instead")
 		}, true, false},
 		{"the user wrote in a later turn, before the next scheduled prompt", false, func(c *transcriptChat, own, other string) {
-			c.user(scheduled(Task{stateRunKey: other}))
+			c.user(scheduled(schedule.Task{StateRunKey: other}))
 			c.assistant("done")
-			c.user(scheduled(Task{stateRunKey: own}))
+			c.user(scheduled(schedule.Task{StateRunKey: own}))
 			c.assistant("done")
 			c.user("and another thing")
 			c.assistant("sure")
 			c.user("one more")
 		}, true, false},
 		{"the next scheduled prompt came after the user's message", false, func(c *transcriptChat, own, other string) {
-			c.user(scheduled(Task{stateRunKey: own}))
+			c.user(scheduled(schedule.Task{StateRunKey: own}))
 			c.assistant("done")
 			c.user("and another thing")
 			c.assistant("sure")
-			c.user(scheduled(Task{stateRunKey: other}))
+			c.user(scheduled(schedule.Task{StateRunKey: other}))
 		}, false, true},
 		{"the key only in a tool result", true, func(c *transcriptChat, own, other string) {
 			c.user("what was the key?")
-			c.toolCall(scheduled(Task{stateRunKey: own}))
+			c.toolCall(scheduled(schedule.Task{StateRunKey: own}))
 		}, false, false},
 		{"the key only in the assistant's words", false, func(c *transcriptChat, own, other string) {
 			c.user("what was the key?")
-			c.assistant(scheduled(Task{stateRunKey: own}))
+			c.assistant(scheduled(schedule.Task{StateRunKey: own}))
 		}, false, false},
 	} {
 		for format, codex := range chatFormats() {
@@ -1162,18 +1163,18 @@ func TestScheduleStateSetOnTheRealPage(t *testing.T) {
 				node := newFakeHub().withMachine()
 				node.page = chat.page
 				s := newStorelessService(t, node)
-				task := Task{ID: "patrol", Repeat: repeatInterval, EveryMinutes: 30}
-				task.stateRunKey = s.openTaskStateDraft()
-				other := s.openTaskStateDraft() // another run's key, its draft still open: only the page can refuse it
-				sc.build(chat, task.stateRunKey, other)
-				_, err := s.toolScheduleStateSet(t.Context(), "server", "scheduled", stateSetArgs(task.stateRunKey, "cursor"))
+				task := schedule.Task{ID: "patrol", Repeat: schedule.RepeatInterval, EveryMinutes: 30}
+				task.StateRunKey = s.schedule().OpenTaskStateDraft()
+				other := s.schedule().OpenTaskStateDraft() // another run's key, its draft still open: only the page can refuse it
+				sc.build(chat, task.StateRunKey, other)
+				_, err := s.schedule().ToolScheduleStateSet(t.Context(), "server", "scheduled", stateSetArgs(task.StateRunKey, "cursor"))
 				if sc.own != (err == nil) {
 					t.Fatalf("the run's own key: accepted = %v, want %v (%v)", err == nil, sc.own, err)
 				}
-				if _, err := s.toolScheduleStateSet(t.Context(), "server", "scheduled", stateSetArgs(task.stateRunKey[:8], "prefix")); err == nil || !strings.Contains(err.Error(), "current scheduled turn") {
+				if _, err := s.schedule().ToolScheduleStateSet(t.Context(), "server", "scheduled", stateSetArgs(task.StateRunKey[:8], "prefix")); err == nil || !strings.Contains(err.Error(), "current scheduled turn") {
 					t.Fatalf("a prefix of the run's key was not refused as no run's: %v", err)
 				}
-				_, err = s.toolScheduleStateSet(t.Context(), "server", "scheduled", stateSetArgs(other, "other"))
+				_, err = s.schedule().ToolScheduleStateSet(t.Context(), "server", "scheduled", stateSetArgs(other, "other"))
 				if sc.next != (err == nil) {
 					t.Fatalf("the other run's key: accepted = %v, want %v (%v)", err == nil, sc.next, err)
 				}
@@ -1228,15 +1229,15 @@ func TestScheduleStateSetWindowBoundaryDocumentsTheKnownGap(t *testing.T) {
 				node := newFakeHub().withMachine()
 				node.page = chat.page
 				s := newStorelessService(t, node)
-				task := Task{ID: "patrol", Repeat: repeatInterval, EveryMinutes: 30}
-				task.stateRunKey = s.openTaskStateDraft()
+				task := schedule.Task{ID: "patrol", Repeat: schedule.RepeatInterval, EveryMinutes: 30}
+				task.StateRunKey = s.schedule().OpenTaskStateDraft()
 				chat.user(scheduledPromptText(task))
 				chat.assistant("done")
 				for i := 1; i <= after; i++ {
 					chat.user(fmt.Sprintf("message %d", i))
 					chat.assistant("reply")
 				}
-				_, err := s.toolScheduleStateSet(t.Context(), "server", "scheduled", stateSetArgs(task.stateRunKey, "cursor"))
+				_, err := s.schedule().ToolScheduleStateSet(t.Context(), "server", "scheduled", stateSetArgs(task.StateRunKey, "cursor"))
 				if accepted := err == nil; accepted != (after < 4) {
 					t.Fatalf("the run's own key with %d user messages after its prompt: accepted = %v, want %v (%v); the window changed, update this test", after, accepted, after < 4, err)
 				}

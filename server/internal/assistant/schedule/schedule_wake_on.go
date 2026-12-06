@@ -1,4 +1,4 @@
-package assistant
+package schedule
 
 import (
 	"bytes"
@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/cliwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/prompts"
+	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
 // A follow-up that waits for a reply (schedule_followup's wake_on, docs/assistant/assistant.md "Waiting for a reply").
@@ -57,14 +58,14 @@ const (
 var wakeOnSources = []string{"larkx", cliwire.ConnectorID}
 
 var (
-	errWakeOnRepeats = errors.New("wake_on is for a one-off follow-up (at), not for every / cron: for a standing watch on a chat, " +
+	ErrWakeOnRepeats = errors.New("wake_on is for a one-off follow-up (at), not for every / cron: for a standing watch on a chat, " +
 		"create a watch rule (watch_source) or bind it as an external source (external_sources_write)")
-	errWakeOnUnsupported = errors.New("this hub's extension manager cannot read chats yet, so wake_on is not available: " +
+	ErrWakeOnUnsupported = errors.New("this hub's extension manager cannot read chats yet, so wake_on is not available: " +
 		"schedule the follow-up without it")
 )
 
-// taskWakeOn is what a one-off waits for besides its time (Task.WakeOn). Its fields are stored with the task.
-type taskWakeOn struct {
+// TaskWakeOn is what a one-off waits for besides its time (Task.WakeOn). Its fields are stored with the task.
+type TaskWakeOn struct {
 	Source string   `json:"source"`           // the connector, one of wakeOnSources
 	Chat   string   `json:"chat"`             // the chat's id as the connector names it
 	Thread string   `json:"thread,omitempty"` // larkcli: only this topic of the chat
@@ -76,19 +77,19 @@ type taskWakeOn struct {
 	// Seen are the messages that woke an earlier wait of the same task, never counted again.
 	Seen []string `json:"seen,omitempty"`
 	// Woke is what made the follow-up run early; set once, together with moving the task's time to then.
-	Woke *taskWakeReplies `json:"woke,omitempty"`
+	Woke *TaskWakeReplies `json:"woke,omitempty"`
 }
 
-// taskWakeReplies are the messages that woke a follow-up: when Persona saw them, their ids, and their text as the run
+// TaskWakeReplies are the messages that woke a follow-up: when Persona saw them, their ids, and their text as the run
 // is told it, one a line.
-type taskWakeReplies struct {
+type TaskWakeReplies struct {
 	At   time.Time `json:"at"`
 	IDs  []string  `json:"ids"`
 	Text string    `json:"text"`
 }
 
 // wakeOnArg reads schedule_followup's wake_on: nil when it is left out or null.
-func wakeOnArg(raw json.RawMessage) (*taskWakeOn, error) {
+func wakeOnArg(raw json.RawMessage) (*TaskWakeOn, error) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
 		return nil, nil
@@ -102,7 +103,7 @@ func wakeOnArg(raw json.RawMessage) (*taskWakeOn, error) {
 	if err := json.Unmarshal(trimmed, &a); err != nil {
 		return nil, errors.New("wake_on must be an object: {source, chat, thread?, from?}")
 	}
-	w := &taskWakeOn{Source: strings.TrimSpace(a.Source), Chat: strings.TrimSpace(a.Chat), Thread: strings.TrimSpace(a.Thread)}
+	w := &TaskWakeOn{Source: strings.TrimSpace(a.Source), Chat: strings.TrimSpace(a.Chat), Thread: strings.TrimSpace(a.Thread)}
 	switch {
 	case !slices.Contains(wakeOnSources, w.Source):
 		return nil, fmt.Errorf("wake_on source %q: use %s", a.Source, strings.Join(wakeOnSources, " or "))
@@ -129,15 +130,15 @@ func wakeOnArg(raw json.RawMessage) (*taskWakeOn, error) {
 
 // prepareWakeOn reads w's chat once as it is set: the chat must be readable now, a group must name whose replies count,
 // and w keeps the chat's name. Since is now.
-func (s *Service) prepareWakeOn(ctx context.Context, w *taskWakeOn, now time.Time) error {
-	page, err := s.readWakeChat(ctx, w)
+func (c *Component) prepareWakeOn(ctx context.Context, w *TaskWakeOn, now time.Time) error {
+	page, err := c.readWakeChat(ctx, w)
 	switch {
-	case unsupported(err):
-		return errWakeOnUnsupported
+	case c.host.Unsupported(err):
+		return ErrWakeOnUnsupported
 	case err != nil:
 		return fmt.Errorf("wake_on: chat %s can't be read on %s now (%v); schedule without wake_on, or try again", w.Chat, w.Source, err)
 	}
-	w.Direct, w.Name = page.Chat.Kind == "dm", clip(oneLine(page.Chat.Name), 60)
+	w.Direct, w.Name = page.Chat.Kind == "dm", textfmt.Clip(textfmt.OneLine(page.Chat.Name), 60)
 	if !w.Direct && len(w.From) == 0 {
 		return fmt.Errorf("wake_on: %s is not a direct chat, so from is required: whose reply you wait for (user id or display name)", w.label())
 	}
@@ -147,7 +148,7 @@ func (s *Service) prepareWakeOn(ctx context.Context, w *taskWakeOn, now time.Tim
 
 // after is w set again by a run of the same task (scheduleOwn): the messages that woke prev's wait in the same chat
 // stay seen. nil (the call left wake_on out) stops waiting.
-func (w *taskWakeOn) after(prev *taskWakeOn) *taskWakeOn {
+func (w *TaskWakeOn) after(prev *TaskWakeOn) *TaskWakeOn {
 	if w == nil {
 		return nil
 	}
@@ -165,7 +166,7 @@ func (w *taskWakeOn) after(prev *taskWakeOn) *taskWakeOn {
 }
 
 // thread is the chat as w's connector keys its threads.
-func (w *taskWakeOn) thread() string {
+func (w *TaskWakeOn) thread() string {
 	if w.Source != cliwire.ConnectorID {
 		return w.Chat
 	}
@@ -177,9 +178,9 @@ func (w *taskWakeOn) thread() string {
 }
 
 // key identifies w's chat across sources, for reading it once a sweep.
-func (w *taskWakeOn) key() string { return w.Source + "\x00" + w.thread() }
+func (w *TaskWakeOn) key() string { return w.Source + "\x00" + w.thread() }
 
-func (w *taskWakeOn) label() string {
+func (w *TaskWakeOn) label() string {
 	if w.Name != "" {
 		return w.Name
 	}
@@ -187,12 +188,12 @@ func (w *taskWakeOn) label() string {
 }
 
 // sameWait: o is still the wait w was read for (the task was not set again or woken meanwhile).
-func (w *taskWakeOn) sameWait(o *taskWakeOn) bool {
+func (w *TaskWakeOn) sameWait(o *TaskWakeOn) bool {
 	return o != nil && w.Woke == nil && o.Woke == nil && w.key() == o.key() && w.Since.Equal(o.Since)
 }
 
 // counts: p's messages answer w.
-func (w *taskWakeOn) counts(p connector.ThreadPerson) bool {
+func (w *TaskWakeOn) counts(p connector.ThreadPerson) bool {
 	if len(w.From) == 0 {
 		return w.Direct
 	}
@@ -201,9 +202,9 @@ func (w *taskWakeOn) counts(p connector.ThreadPerson) bool {
 	})
 }
 
-// replies are the messages of page (oldest first) that answer w: written by someone else (one of From), after the
+// Replies are the messages of page (oldest first) that answer w: written by someone else (one of From), after the
 // user's own message at most wakeOnOwnLookback before Since when the page has one, else from Since on, and not seen.
-func (w *taskWakeOn) replies(page connector.ThreadPage) []connector.ThreadMessage {
+func (w *TaskWakeOn) Replies(page connector.ThreadPage) []connector.ThreadMessage {
 	after := -1
 	for i, m := range page.Messages {
 		if m.Mine && !m.At.After(w.Since) && w.Since.Sub(m.At) <= wakeOnOwnLookback {
@@ -226,15 +227,15 @@ func (w *taskWakeOn) replies(page connector.ThreadPage) []connector.ThreadMessag
 
 // waitsForReply: t is a one-off still to come that may yet be woken by a reply.
 func (t Task) waitsForReply(now time.Time) bool {
-	return t.Enabled && t.Repeat == repeatOnce && t.WakeOn != nil && t.WakeOn.Woke == nil && t.At.After(now)
+	return t.Enabled && t.Repeat == RepeatOnce && t.WakeOn != nil && t.WakeOn.Woke == nil && t.At.After(now)
 }
 
 // readWakeChat is the newest page of w's chat, through the extension manager.
-func (s *Service) readWakeChat(ctx context.Context, w *taskWakeOn) (connector.ThreadPage, error) {
+func (c *Component) readWakeChat(ctx context.Context, w *TaskWakeOn) (connector.ThreadPage, error) {
 	ctx, cancel := context.WithTimeout(ctx, wakeOnReadWait)
 	defer cancel()
 	var page connector.ThreadPage
-	err := s.appCall(ctx, AppInbox, assistantwire.InboxThreadPage,
+	err := c.host.AppCall(ctx, assistantwire.AppInbox, assistantwire.InboxThreadPage,
 		assistantwire.InboxThreadPageParams{Source: w.Source, Thread: w.thread()}, &page)
 	return page, err
 }
@@ -243,7 +244,7 @@ func (s *Service) readWakeChat(ctx context.Context, w *taskWakeOn) (connector.Th
 func wakeContext(replies []connector.ThreadMessage, loc *time.Location) string {
 	lines := make([]string, 0, len(replies))
 	for _, m := range replies {
-		text := clip(oneLine(m.Text), wakeOnLineMax)
+		text := textfmt.Clip(textfmt.OneLine(m.Text), wakeOnLineMax)
 		if text == "" {
 			text = "[attachment]"
 		}
@@ -256,19 +257,19 @@ func wakeContext(replies []connector.ThreadMessage, loc *time.Location) string {
 	return lastRunes(strings.Join(lines, "\n"), wakeOnContextMax)
 }
 
-// taskWakeText is the block a run of t starts its own text with when t waited for a reply ("" otherwise): what woke
+// TaskWakeText is the block a run of t starts its own text with when t waited for a reply ("" otherwise): what woke
 // it, or at its time whatever answers in the chat by now.
-func (s *Service) taskWakeText(ctx context.Context, t Task) string {
+func (c *Component) TaskWakeText(ctx context.Context, t Task) string {
 	w := t.WakeOn
-	if w == nil || t.Repeat != repeatOnce {
+	if w == nil || t.Repeat != RepeatOnce {
 		return ""
 	}
-	d := prompts.TaskWake{Language: answerLanguage(s.hello(ctx).Locale), Chat: w.label(), Group: !w.Direct, From: w.From}
+	d := prompts.TaskWake{Language: c.host.AnswerLanguage(c.host.Hello(ctx).Locale), Chat: w.label(), Group: !w.Direct, From: w.From}
 	if w.Woke != nil {
 		d.Context, d.Early = w.Woke.Text, true
-	} else if page, err := s.readWakeChat(ctx, w); err == nil {
-		if replies := w.replies(page); len(replies) > 0 {
-			d.Context = wakeContext(replies, s.location(ctx))
+	} else if page, err := c.readWakeChat(ctx, w); err == nil {
+		if replies := w.Replies(page); len(replies) > 0 {
+			d.Context = wakeContext(replies, c.host.Location(ctx))
 		}
 	}
 	return prompts.RenderTaskWake(d)
@@ -295,7 +296,7 @@ type wakeOnBook struct {
 	failed  map[string]string // by wait key: the last read error logged
 }
 
-func (b *wakeOnBook) kicks() chan struct{} {
+func (b *wakeOnBook) Kicks() chan struct{} {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.kickCh == nil {
@@ -307,7 +308,7 @@ func (b *wakeOnBook) kicks() chan struct{} {
 // kick asks for a sweep soon.
 func (b *wakeOnBook) kick() {
 	select {
-	case b.kicks() <- struct{}{}:
+	case b.Kicks() <- struct{}{}:
 	default:
 	}
 }
@@ -344,9 +345,9 @@ func (b *wakeOnBook) noteFailed(key string, err error) bool {
 	return news && err != nil
 }
 
-// noteWakeOnThings kicks a sweep when an Inbox round of src brought something new in a chat a follow-up waits on.
-func (s *Service) noteWakeOnThings(src assistantwire.InboxSource) {
-	b := &s.wakeOns
+// NoteWakeOnThings kicks a sweep when an Inbox round of src brought something new in a chat a follow-up waits on.
+func (c *Component) NoteWakeOnThings(src assistantwire.InboxSource) {
+	b := &c.wakeOns
 	b.mu.Lock()
 	kicked := false
 	for key, last := range b.watched {
@@ -366,11 +367,11 @@ func (s *Service) noteWakeOnThings(src assistantwire.InboxSource) {
 	}
 }
 
-// wakeOnLoop reads the waiting follow-ups' chats every wakeOnSweep, and when kicked.
-func (s *Service) wakeOnLoop(ctx context.Context) {
-	kicks := s.wakeOns.kicks()
+// WakeOnLoop reads the waiting follow-ups' chats every wakeOnSweep, and when kicked.
+func (c *Component) WakeOnLoop(ctx context.Context) {
+	kicks := c.wakeOns.Kicks()
 	for {
-		s.checkWakeOns(ctx, time.Now())
+		c.CheckWakeOns(ctx, time.Now())
 		t := time.NewTimer(wakeOnSweep)
 		select {
 		case <-ctx.Done():
@@ -383,35 +384,35 @@ func (s *Service) wakeOnLoop(ctx context.Context) {
 	}
 }
 
-// checkWakeOns reads the chat of each follow-up waiting for a reply, once per chat, and wakes those answered. A mesh
+// CheckWakeOns reads the chat of each follow-up waiting for a reply, once per chat, and wakes those answered. A mesh
 // member's tasks wait while the center runs the group's (scheduleLoop).
-func (s *Service) checkWakeOns(ctx context.Context, now time.Time) {
-	if s.hello(ctx).Assistant.Standby {
-		s.wakeOns.watch(nil)
+func (c *Component) CheckWakeOns(ctx context.Context, now time.Time) {
+	if c.host.Hello(ctx).Assistant.Standby {
+		c.wakeOns.watch(nil)
 		return
 	}
-	sc, err := s.lockedSchedule(ctx)
+	sc, err := c.LockedSchedule(ctx)
 	if err != nil {
 		return
 	}
 	var waits []Task
 	keys := map[string]bool{}
-	for _, t := range sc.tasks {
+	for _, t := range sc.Tasks {
 		if t.waitsForReply(now) {
 			waits = append(waits, t)
 			keys[t.WakeOn.key()] = true
 		}
 	}
-	sc.mu.Unlock()
-	s.wakeOns.watch(keys)
+	sc.Mu.Unlock()
+	c.wakeOns.watch(keys)
 	pages := map[string]*connector.ThreadPage{}
 	for _, t := range waits {
 		key := t.WakeOn.key()
 		page, read := pages[key]
 		if !read {
-			p, err := s.readWakeChat(ctx, t.WakeOn)
-			if s.wakeOns.noteFailed(key, err) {
-				s.logf("follow-ups waiting for a reply: reading %s on %s: %v", t.WakeOn.Chat, t.WakeOn.Source, err)
+			p, err := c.readWakeChat(ctx, t.WakeOn)
+			if c.wakeOns.noteFailed(key, err) {
+				c.host.Logf("follow-ups waiting for a reply: reading %s on %s: %v", t.WakeOn.Chat, t.WakeOn.Source, err)
 			}
 			if err == nil {
 				page = &p
@@ -421,40 +422,40 @@ func (s *Service) checkWakeOns(ctx context.Context, now time.Time) {
 		if page == nil {
 			continue
 		}
-		if replies := t.WakeOn.replies(*page); len(replies) > 0 {
-			s.wakeEarly(ctx, t.ID, t.WakeOn, replies, now)
+		if replies := t.WakeOn.Replies(*page); len(replies) > 0 {
+			c.wakeEarly(ctx, t.ID, t.WakeOn, replies, now)
 		}
 	}
 }
 
 // wakeEarly runs follow-up id now for replies to the wait it was read for: its time moves to now and what woke it is
 // kept, saved before the scheduler sees it. Nothing changes when the task was set again, ran or went meanwhile.
-func (s *Service) wakeEarly(ctx context.Context, id string, read *taskWakeOn, replies []connector.ThreadMessage, now time.Time) bool {
-	loc := s.location(ctx)
-	sc, err := s.lockedSchedule(ctx)
+func (c *Component) wakeEarly(ctx context.Context, id string, read *TaskWakeOn, replies []connector.ThreadMessage, now time.Time) bool {
+	loc := c.host.Location(ctx)
+	sc, err := c.LockedSchedule(ctx)
 	if err != nil {
 		return false
 	}
-	i := sc.indexLocked(id)
-	if i < 0 || !sc.tasks[i].waitsForReply(now) || !sc.tasks[i].WakeOn.sameWait(read) {
-		sc.mu.Unlock()
+	i := sc.IndexLocked(id)
+	if i < 0 || !sc.Tasks[i].waitsForReply(now) || !sc.Tasks[i].WakeOn.sameWait(read) {
+		sc.Mu.Unlock()
 		return false
 	}
-	tasks := slices.Clone(sc.tasks)
+	tasks := slices.Clone(sc.Tasks)
 	w := *tasks[i].WakeOn
 	ids := make([]string, 0, len(replies))
 	for _, m := range replies {
 		ids = append(ids, m.ID)
 	}
-	w.Woke = &taskWakeReplies{At: now.UTC(), IDs: ids, Text: wakeContext(replies, loc)}
+	w.Woke = &TaskWakeReplies{At: now.UTC(), IDs: ids, Text: wakeContext(replies, loc)}
 	tasks[i].WakeOn, tasks[i].At = &w, now.UTC()
-	err = s.saveLocked(sc, tasks)
-	sc.mu.Unlock()
+	err = c.SaveLocked(sc, tasks)
+	sc.Mu.Unlock()
 	if err != nil {
-		s.logf("follow-up %s: a reply came in %s but the schedule could not be saved: %v; it runs at its time", id, w.Chat, err)
+		c.host.Logf("follow-up %s: a reply came in %s but the schedule could not be saved: %v; it runs at its time", id, w.Chat, err)
 		return false
 	}
-	s.logf("follow-up %s: %d repl(ies) in %s on %s, running it now", id, len(replies), w.Chat, w.Source)
-	s.broadcastSchedule()
+	c.host.Logf("follow-up %s: %d repl(ies) in %s on %s, running it now", id, len(replies), w.Chat, w.Source)
+	c.BroadcastSchedule()
 	return true
 }

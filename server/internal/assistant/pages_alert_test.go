@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/wire"
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/views"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -213,8 +214,8 @@ func TestWatchNothingElsePushes(t *testing.T) {
 	s.viewsComp().PageReadingWritten(ctx, updated)
 
 	// 4. Refresh + failed check.
-	saveTestRoutine(t, s, Task{
-		ID: "rt_nopush", Title: "Check rent", Prompt: "Check", Repeat: repeatDaily, Time: "20:00",
+	saveTestRoutine(t, s, schedule.Task{
+		ID: "rt_nopush", Title: "Check rent", Prompt: "Check", Repeat: schedule.RepeatDaily, Time: "20:00",
 		Enabled: true, Push: "asked", CreatedBy: "assistant", CreatedAt: now.Add(-time.Hour),
 		RunMachineID: "server", RunSessionID: "rt-nopush-1", RunLauncher: "claude",
 	})

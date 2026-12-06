@@ -1,4 +1,4 @@
-package assistant
+package schedule
 
 import (
 	"bytes"
@@ -13,28 +13,28 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-type routineCheck struct {
+type RoutineCheck struct {
 	proto.RoutineCheckParams
 	OnError string `json:"on_error,omitempty"`
 }
 
-func canonicalRoutineCheck(check *routineCheck) ([]byte, error) {
+func canonicalRoutineCheck(check *RoutineCheck) ([]byte, error) {
 	// Marshaling the complete struct includes every execution-affecting field.
 	// A nil check stays "null" and can never compare equal to a non-nil one.
 	return json.Marshal(check)
 }
 
-func sameRoutineCheck(a, b *routineCheck) bool {
+func sameRoutineCheck(a, b *RoutineCheck) bool {
 	aKey, aErr := canonicalRoutineCheck(a)
 	bKey, bErr := canonicalRoutineCheck(b)
 	return aErr == nil && bErr == nil && bytes.Equal(aKey, bKey)
 }
 
-func parseRoutineCheck(raw json.RawMessage) (*routineCheck, error) {
+func ParseRoutineCheck(raw json.RawMessage) (*RoutineCheck, error) {
 	if len(raw) == 0 || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
 		return nil, nil
 	}
-	check := &routineCheck{RoutineCheckParams: proto.RoutineCheckParams{Timeout: proto.RoutineCheckDefaultTimeout}}
+	check := &RoutineCheck{RoutineCheckParams: proto.RoutineCheckParams{Timeout: proto.RoutineCheckDefaultTimeout}}
 	if err := json.Unmarshal(raw, check); err != nil {
 		return nil, err
 	}
@@ -53,43 +53,43 @@ func parseRoutineCheck(raw json.RawMessage) (*routineCheck, error) {
 	}
 }
 
-func (s *Service) approveRoutineCheck(ctx context.Context, machine, self string, check *routineCheck) (bool, error) {
+func (c *Component) ApproveRoutineCheck(ctx context.Context, machine, self string, check *RoutineCheck) (bool, error) {
 	input, err := canonicalRoutineCheck(check)
 	if err != nil {
 		return false, err
 	}
-	return s.routineChecks.Wait(ctx, machine, self, string(input), settingCardWait, func(ctx context.Context) (bool, error) {
+	return c.routineChecks.Wait(ctx, machine, self, string(input), c.host.SettingCardWait(), func(ctx context.Context) (bool, error) {
 		now := time.Now().UTC()
-		reply, err := s.ask(ctx, proto.Interaction{
+		reply, err := c.host.Ask(ctx, proto.Interaction{
 			ID: "ix_" + randomHex(6), MachineID: machine, SessionID: self, Kind: proto.IxPermission,
 			ToolName: "schedule_routine", ToolInput: input, SessionTitle: "Persona",
 			DecisionClass: proto.DecisionDirection,
-			Summary:       i18n.T(s.lang(ctx), "assistant-schedule.run_if_approval"),
-			CreatedAt:     now, ExpiresAt: now.Add(settingCardWait),
+			Summary:       i18n.T(c.host.Lang(ctx), "assistant-schedule.run_if_approval"),
+			CreatedAt:     now, ExpiresAt: now.Add(c.host.SettingCardWait()),
 		})
 		return reply.UserAllowed(), err
 	})
 }
 
 // checkRoutine returns the log entry and whether the scheduled run should be skipped.
-func (s *Service) checkRoutine(ctx context.Context, t Task) (string, bool) {
+func (c *Component) checkRoutine(ctx context.Context, t Task) (string, bool) {
 	machine := t.ExecutionMachineID
 	if machine == "" {
 		machine = t.RunMachineID
 	}
 	if machine == "" {
-		machine = s.settingsMachineID(ctx)
+		machine = c.host.SettingsMachineID(ctx)
 		if t.SessionID != "" {
 			machine = t.MachineID
 		}
 	}
-	l := s.lang(ctx)
+	l := c.host.Lang(ctx)
 	cctx, cancel := context.WithTimeout(ctx, time.Duration(t.RunIf.Timeout+3)*time.Second)
 	defer cancel()
 	result := proto.RoutineCheckResult{ExitCode: -1}
-	call := s.call
-	if s.nodeLayer() {
-		call = s.nodeCall
+	call := c.host.Call
+	if c.host.NodeLayer() {
+		call = c.host.NodeCall
 	}
 	err := call(cctx, machine, proto.MethodRoutineCheck, t.RunIf.RoutineCheckParams, &result)
 	if err == nil {

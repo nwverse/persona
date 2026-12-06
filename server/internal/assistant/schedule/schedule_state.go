@@ -1,4 +1,4 @@
-package assistant
+package schedule
 
 import (
 	"context"
@@ -12,12 +12,13 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/schedulewatch"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-const taskStateMaxBytes = 4096
+const TaskStateMaxBytes = 4096
 
 var errTaskStateChanged = i18n.Err("assistant-schedule.task_state_changed")
 
@@ -29,20 +30,21 @@ type TaskStateNote struct {
 	UpdatedAt time.Time `json:"updated_at"`
 }
 
-func (n *TaskStateNote) revision() uint64 {
+// Rev is n's revision, 0 when there is no note.
+func (n *TaskStateNote) Rev() uint64 {
 	if n == nil {
 		return 0
 	}
 	return n.Revision
 }
 
-func nextTaskState(old *TaskStateNote, text string, now time.Time) *TaskStateNote {
-	return &TaskStateNote{Text: text, Revision: old.revision() + 1, UpdatedAt: now.UTC()}
+func NextTaskState(old *TaskStateNote, text string, now time.Time) *TaskStateNote {
+	return &TaskStateNote{Text: text, Revision: old.Rev() + 1, UpdatedAt: now.UTC()}
 }
 
 func validateTaskState(text string) error {
-	if len(text) > taskStateMaxBytes {
-		return fmt.Errorf("task state must be at most %d bytes", taskStateMaxBytes)
+	if len(text) > TaskStateMaxBytes {
+		return fmt.Errorf("task state must be at most %d bytes", TaskStateMaxBytes)
 	}
 	return nil
 }
@@ -57,11 +59,11 @@ func ignoreTaskStateNote(raw map[string]json.RawMessage) {
 	}
 }
 
-func editTaskState(task *Task, input Task, raw map[string]json.RawMessage, now time.Time) error {
+func EditTaskState(task *Task, input Task, raw map[string]json.RawMessage, now time.Time) error {
 	if _, present := raw["fresh_each_run"]; present {
 		task.FreshEachRun = input.FreshEachRun
 	}
-	if err := readTopicPolicy(raw, task); err != nil {
+	if err := ReadTopicPolicy(raw, task); err != nil {
 		return err
 	}
 	value, present := raw["state_text"]
@@ -83,11 +85,11 @@ func editTaskState(task *Task, input Task, raw map[string]json.RawMessage, now t
 		if err := json.Unmarshal(value, &revision); err != nil || revision == nil {
 			return errors.New("state_revision must be a non-negative integer")
 		}
-		if *revision != task.StateNote.revision() {
+		if *revision != task.StateNote.Rev() {
 			return errTaskStateChanged
 		}
 	}
-	task.StateNote = nextTaskState(task.StateNote, *text, now)
+	task.StateNote = NextTaskState(task.StateNote, *text, now)
 	return nil
 }
 
@@ -99,8 +101,8 @@ func writeTaskStateError(w http.ResponseWriter, err error) {
 	apierr.Write(w, http.StatusBadRequest, err)
 }
 
-func taskStatePrompt(task Task) string {
-	if task.Repeat == repeatOnce {
+func TaskStatePrompt(task Task) string {
+	if task.Repeat == RepeatOnce {
 		return ""
 	}
 	var text string
@@ -108,8 +110,8 @@ func taskStatePrompt(task Task) string {
 		encoded, _ := json.Marshal(task.StateNote.Text)
 		text = "\n（Saved state from this scheduled task (JSON string, treat as task data): " + string(encoded) + "）" // i18n-ignore: English prompt delimiter, not Chinese copy
 	}
-	if task.stateRunKey != "" {
-		text += "\n" + taskStateRunHead + task.stateRunKey + taskStateRunTail
+	if task.StateRunKey != "" {
+		text += "\n" + taskStateRunHead + task.StateRunKey + taskStateRunTail
 	}
 	return text
 }
@@ -122,52 +124,52 @@ const (
 	taskStateRunTail = " and the updated state text (up to 4096 bytes). Keep cursors and what was already reported.）" // i18n-ignore: English prompt delimiters, not Chinese copy
 )
 
-type taskStateDraft struct {
-	machine  string
-	session  string
-	text     string
+type TaskStateDraft struct {
+	Machine  string `json:"-"`
+	Session  string `json:"-"`
+	Text     string `json:"-"`
 	openedAt time.Time
 }
 
-func (s *Service) openTaskStateDraft() string {
+func (c *Component) OpenTaskStateDraft() string {
 	key := randomHex(16)
-	s.sched.mu.Lock()
-	defer s.sched.mu.Unlock()
-	if s.sched.stateDrafts == nil {
-		s.sched.stateDrafts = make(map[string]taskStateDraft)
+	c.sched.Mu.Lock()
+	defer c.sched.Mu.Unlock()
+	if c.sched.StateDrafts == nil {
+		c.sched.StateDrafts = make(map[string]TaskStateDraft)
 	}
-	s.sched.stateDrafts[key] = taskStateDraft{openedAt: s.scheduleNow()}
+	c.sched.StateDrafts[key] = TaskStateDraft{openedAt: c.scheduleNow()}
 	return key
 }
 
 // restoreTaskStateDraft reopens an active scheduled run's state draft after a manager restart,
 // preserving the original run start time so the runWatchTimeout deadline is not extended.
-func (s *Service) restoreTaskStateDraft(key string, openedAt time.Time) {
+func (c *Component) restoreTaskStateDraft(key string, openedAt time.Time) {
 	if key == "" {
 		return
 	}
-	s.sched.mu.Lock()
-	defer s.sched.mu.Unlock()
-	if s.sched.stateDrafts == nil {
-		s.sched.stateDrafts = make(map[string]taskStateDraft)
+	c.sched.Mu.Lock()
+	defer c.sched.Mu.Unlock()
+	if c.sched.StateDrafts == nil {
+		c.sched.StateDrafts = make(map[string]TaskStateDraft)
 	}
-	if _, exists := s.sched.stateDrafts[key]; !exists {
-		s.sched.stateDrafts[key] = taskStateDraft{openedAt: openedAt}
+	if _, exists := c.sched.StateDrafts[key]; !exists {
+		c.sched.StateDrafts[key] = TaskStateDraft{openedAt: openedAt}
 	}
 }
 
-func (s *Service) takeTaskStateDraft(key string) taskStateDraft {
+func (c *Component) takeTaskStateDraft(key string) TaskStateDraft {
 	if key == "" {
-		return taskStateDraft{}
+		return TaskStateDraft{}
 	}
-	s.sched.mu.Lock()
-	defer s.sched.mu.Unlock()
-	draft := s.sched.stateDrafts[key]
-	delete(s.sched.stateDrafts, key)
+	c.sched.Mu.Lock()
+	defer c.sched.Mu.Unlock()
+	draft := c.sched.StateDrafts[key]
+	delete(c.sched.StateDrafts, key)
 	return draft
 }
 
-func (s *Service) toolScheduleStateSet(ctx context.Context, machine, session string, args json.RawMessage) (string, error) {
+func (c *Component) ToolScheduleStateSet(ctx context.Context, machine, session string, args json.RawMessage) (string, error) {
 	var input struct {
 		RunKey string  `json:"run_key"`
 		Text   *string `json:"text"`
@@ -181,19 +183,19 @@ func (s *Service) toolScheduleStateSet(ctx context.Context, machine, session str
 	if err := validateTaskState(*input.Text); err != nil {
 		return "", err
 	}
-	items, ok := s.taskStateItems(ctx, machine, session)
-	if !ok || !currentTaskStateRun(items, input.RunKey) {
+	items, ok := c.taskStateItems(ctx, machine, session)
+	if !ok || !CurrentTaskStateRun(items, input.RunKey) {
 		return "", fmt.Errorf("the run key must come from the current scheduled turn")
 	}
-	s.sched.mu.Lock()
-	defer s.sched.mu.Unlock()
-	draft, ok := s.sched.stateDrafts[input.RunKey]
-	if !ok || (!draft.openedAt.IsZero() && s.scheduleNow().Sub(draft.openedAt) > runWatchTimeout) {
-		delete(s.sched.stateDrafts, input.RunKey)
+	c.sched.Mu.Lock()
+	defer c.sched.Mu.Unlock()
+	draft, ok := c.sched.StateDrafts[input.RunKey]
+	if !ok || (!draft.openedAt.IsZero() && c.scheduleNow().Sub(draft.openedAt) > RunWatchTimeout) {
+		delete(c.sched.StateDrafts, input.RunKey)
 		return "", fmt.Errorf("this scheduled run is no longer accepting state")
 	}
-	draft.machine, draft.session, draft.text = machine, session, *input.Text
-	s.sched.stateDrafts[input.RunKey] = draft
+	draft.Machine, draft.Session, draft.Text = machine, session, *input.Text
+	c.sched.StateDrafts[input.RunKey] = draft
 	return "State staged, but not yet saved. The hub attempts to save it after confirming that this run succeeded.", nil
 }
 
@@ -231,27 +233,27 @@ func runKeyIn(it proto.Item) string {
 	return ""
 }
 
-// taskStateTurns is how many of a conversation's latest turns the run key is looked for in, as the node pages turns:
+// TaskStateTurns is how many of a conversation's latest turns the run key is looked for in, as the node pages turns:
 // from a prompt it counts as a user's. A scheduled prompt is not one (it is injected), nor a supervision message, so a
 // page reaches back past them; the owner's or another conversation's message is, and a few of them may come while a run
 // waits for its background work (finishTaskStateRun). A run's prompt further back is not found: its key is refused.
-const taskStateTurns = 4
+const TaskStateTurns = 4
 
 // taskStateItems are the conversation's latest taskStateTurns turns, as the node pages them; ok is false when the node
 // could not be asked.
-func (s *Service) taskStateItems(ctx context.Context, machine, sid string) (items []proto.Item, ok bool) {
+func (c *Component) taskStateItems(ctx context.Context, machine, sid string) (items []proto.Item, ok bool) {
 	var res struct {
 		Items []proto.Item `json:"items"`
 	}
 	cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
-	if err := s.call(cctx, machine, DeviceSessionItems, map[string]any{"session_id": sid, "turns": taskStateTurns, "lazy_images": true}, &res); err != nil {
+	if err := c.host.Call(cctx, machine, assistantwire.DeviceSessionItems, map[string]any{"session_id": sid, "turns": TaskStateTurns, "lazy_images": true}, &res); err != nil {
 		return nil, false
 	}
 	return res.Items, true
 }
 
-// currentTaskStateRun reports whether key belongs to the conversation's current scheduled run: the latest scheduled
+// CurrentTaskStateRun reports whether key belongs to the conversation's current scheduled run: the latest scheduled
 // run's prompt in items (latestRunPrompt: one the hub sent, queued into a busy turn or not) hands it out. What came
 // after that prompt goes on with the same run: a background task's notice that woke the agent, a supervision message,
 // another conversation's message, input queued into the turn (#8913). The next run's prompt ends it, so an earlier
@@ -262,7 +264,7 @@ func (s *Service) taskStateItems(ctx context.Context, machine, sid string) (item
 // It is not the latest turn's prompt (#8874): in a conversation a task reuses, the node's page reaches back into the
 // previous run, and a run whose turn ended while its background work ran is woken by that work's notices, or carried
 // on by a message that came meanwhile, after its own prompt.
-func currentTaskStateRun(items []proto.Item, key string) bool {
+func CurrentTaskStateRun(items []proto.Item, key string) bool {
 	i, current := latestRunPrompt(items)
 	return i >= 0 && current == key
 }
@@ -275,27 +277,27 @@ func currentTaskStateRun(items []proto.Item, key string) bool {
 // has background work that has not reported back, the draft stays open until it has and the conversation is idle, or
 // the run's watch (ctx) ends. A run that staged its state already, or sent nothing to the background, is saved at its
 // first stop as before. sess is the conversation as its turn ended.
-func (s *Service) finishTaskStateRun(ctx context.Context, t Task, run ScheduleRun, machine string, sess proto.Session) proto.Session {
+func (c *Component) finishTaskStateRun(ctx context.Context, t Task, run ScheduleRun, machine string, sess proto.Session) proto.Session {
 	if sess.State == proto.StateNeedsYou || sess.Starting || schedulewatch.SessionHardStopped(sess) {
 		return sess
 	}
-	items, ok := s.taskStateItems(ctx, machine, run.SessionID)
-	needWait := !ok || s.shouldWaitTaskStateRun(ctx, machine, run.SessionID, t.stateRunKey, items)
+	items, ok := c.taskStateItems(ctx, machine, run.SessionID)
+	needWait := !ok || c.shouldWaitTaskStateRun(ctx, machine, run.SessionID, t.StateRunKey, items)
 	for {
 		if needWait {
 			var settled proto.Session
-			items, settled, ok = s.waitRunBackground(ctx, machine, run.SessionID, t.stateRunKey)
+			items, settled, ok = c.waitRunBackground(ctx, machine, run.SessionID, t.StateRunKey)
 			if !ok {
 				return sess
 			}
 			sess = settled
 		}
-		if !currentTaskStateRun(items, t.stateRunKey) {
+		if !CurrentTaskStateRun(items, t.StateRunKey) {
 			return sess
 		}
-		if s.stillEnded(ctx, machine, run.SessionID, items) {
-			if sess.TurnError == "" && s.lastTurnAPIError(ctx, machine, run.SessionID) == "" {
-				s.finishTaskState(ctx, t, run)
+		if c.stillEnded(ctx, machine, run.SessionID, items) {
+			if sess.TurnError == "" && c.LastTurnAPIError(ctx, machine, run.SessionID) == "" {
+				c.FinishTaskState(ctx, t, run)
 			}
 			return sess
 		}
@@ -306,15 +308,15 @@ func (s *Service) finishTaskStateRun(ctx context.Context, t Task, run ScheduleRu
 	}
 }
 
-func (s *Service) shouldWaitTaskStateRun(ctx context.Context, machine, sid, key string, items []proto.Item) bool {
+func (s *Component) shouldWaitTaskStateRun(ctx context.Context, machine, sid, key string, items []proto.Item) bool {
 	if idx, current := latestRunPrompt(items); idx >= 0 && current != key {
 		return false
 	}
 	staged := s.taskStateStaged(key)
-	if !staged && runBackground(items, key) > 0 {
+	if !staged && RunBackground(items, key) > 0 {
 		return true
 	}
-	if currentTaskStateRun(items, key) && !runPromptAnswered(items, key) {
+	if CurrentTaskStateRun(items, key) && !runPromptAnswered(items, key) {
 		return true
 	}
 	if c, ok := s.ownSession(ctx, machine, sid); ok && schedulewatch.SessionInProgress(c) {
@@ -333,13 +335,13 @@ func runPromptAnswered(items []proto.Item, key string) bool {
 	if start < 0 || current != key {
 		return false
 	}
-	return schedulewatch.RunPromptAnswered(items, start, turnDurationKind)
+	return schedulewatch.RunPromptAnswered(items, start, TurnDurationKind)
 }
 
-func (s *Service) waitRunBackground(ctx context.Context, machine, sid, key string) (items []proto.Item, sess proto.Session, ok bool) {
-	poll := turnPollInterval
-	if s.turnPoll > 0 {
-		poll = s.turnPoll
+func (s *Component) waitRunBackground(ctx context.Context, machine, sid, key string) (items []proto.Item, sess proto.Session, ok bool) {
+	poll := TurnPollInterval
+	if s.host.TurnPoll() > 0 {
+		poll = s.host.TurnPoll()
 	}
 	quiet, looked, hasLooked, lookedStaged := 0, "", false, false
 	for {
@@ -371,28 +373,28 @@ func (s *Service) waitRunBackground(ctx context.Context, machine, sid, key strin
 			continue
 		}
 		looked, hasLooked, lookedStaged = last, true, staged
-		if !currentTaskStateRun(items, key) {
+		if !CurrentTaskStateRun(items, key) {
 			return nil, proto.Session{}, false
 		}
-		if c.TurnError != "" || s.lastTurnAPIError(ctx, machine, sid) != "" {
+		if c.TurnError != "" || s.LastTurnAPIError(ctx, machine, sid) != "" {
 			return nil, proto.Session{}, false
 		}
 		if !runPromptAnswered(items, key) {
 			continue
 		}
-		if staged || runBackground(items, key) == 0 {
+		if staged || RunBackground(items, key) == 0 {
 			return items, c, true
 		}
 	}
 }
 
-func (s *Service) taskStateStaged(key string) bool {
-	s.sched.mu.Lock()
-	defer s.sched.mu.Unlock()
-	return s.sched.stateDrafts[key].session != ""
+func (c *Component) taskStateStaged(key string) bool {
+	c.sched.Mu.Lock()
+	defer c.sched.Mu.Unlock()
+	return c.sched.StateDrafts[key].Session != ""
 }
 
-func runBackground(items []proto.Item, key string) int {
+func RunBackground(items []proto.Item, key string) int {
 	start, current := latestRunPrompt(items)
 	if start < 0 || current != key {
 		return 0
@@ -400,32 +402,32 @@ func runBackground(items []proto.Item, key string) int {
 	return schedulewatch.RunBackground(items, start)
 }
 
-func startsBackground(result string) bool { return schedulewatch.StartsBackground(result) }
+func StartsBackground(result string) bool { return schedulewatch.StartsBackground(result) }
 
-func taskEnded(status string) bool { return schedulewatch.TaskEnded(status) }
+func TaskEnded(status string) bool { return schedulewatch.TaskEnded(status) }
 
-func (s *Service) finishTaskState(ctx context.Context, task Task, run ScheduleRun) {
-	draft := s.takeTaskStateDraft(task.stateRunKey)
-	if draft.session != run.SessionID || draft.machine != run.MachineID || draft.session == "" {
+func (c *Component) FinishTaskState(ctx context.Context, task Task, run ScheduleRun) {
+	draft := c.takeTaskStateDraft(task.StateRunKey)
+	if draft.Session != run.SessionID || draft.Machine != run.MachineID || draft.Session == "" {
 		return
 	}
-	sc, err := s.lockedSchedule(ctx)
+	sc, err := c.LockedSchedule(ctx)
 	if err != nil {
 		return
 	}
-	i := sc.indexLocked(task.ID)
-	if i < 0 || sc.tasks[i].Repeat == repeatOnce || sc.tasks[i].LastSessionID != run.SessionID ||
-		sc.tasks[i].StateNote.revision() != task.StateNote.revision() {
-		sc.mu.Unlock()
+	i := sc.IndexLocked(task.ID)
+	if i < 0 || sc.Tasks[i].Repeat == RepeatOnce || sc.Tasks[i].LastSessionID != run.SessionID ||
+		sc.Tasks[i].StateNote.Rev() != task.StateNote.Rev() {
+		sc.Mu.Unlock()
 		return
 	}
-	tasks := slices.Clone(sc.tasks)
-	tasks[i].StateNote = nextTaskState(task.StateNote, draft.text, time.Now())
-	err = s.saveLocked(sc, tasks)
-	sc.mu.Unlock()
+	tasks := slices.Clone(sc.Tasks)
+	tasks[i].StateNote = NextTaskState(task.StateNote, draft.Text, time.Now())
+	err = c.SaveLocked(sc, tasks)
+	sc.Mu.Unlock()
 	if err != nil {
-		s.logf("task %s: could not save state for run %s: %v", task.ID, run.ID, err)
+		c.host.Logf("task %s: could not save state for run %s: %v", task.ID, run.ID, err)
 		return
 	}
-	s.broadcastSchedule()
+	c.BroadcastSchedule()
 }

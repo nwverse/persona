@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -21,7 +22,7 @@ import (
 type patrolEnv struct {
 	t    *testing.T
 	ft   *fleetTest
-	task Task
+	task schedule.Task
 	sess proto.Session
 }
 
@@ -32,8 +33,8 @@ func newPatrolEnv(t *testing.T) *patrolEnv {
 	ft.f.withMachine()
 	ft.f.fakeModel(t)
 	setSettings(t, ft.s, func(v *Settings) { v.Main, v.MachineID = "main-1", "mac" })
-	task := Task{ID: "fu_patrol", Title: "Patrol", Prompt: "Check the pending work", Repeat: repeatInterval,
-		EveryMinutes: 30, At: time.Now().Add(time.Hour), Enabled: true, MachineID: "mac", SessionID: "lead1", Push: pushAsked}
+	task := schedule.Task{ID: "fu_patrol", Title: "Patrol", Prompt: "Check the pending work", Repeat: schedule.RepeatInterval,
+		EveryMinutes: 30, At: time.Now().Add(time.Hour), Enabled: true, MachineID: "mac", SessionID: "lead1", Push: schedule.PushAsked}
 	setTasks(ft.s, task)
 	sess := proto.Session{SessionID: "lead1", Title: "Project", Cwd: "/home/u/.persona/assistant", Assistant: true,
 		Status: proto.StatusDone, LastText: "Previous answer", UpdatedAt: time.Now(), Rev: 1}
@@ -46,7 +47,7 @@ func newPatrolEnv(t *testing.T) *patrolEnv {
 // run sends the patrol into lead1 as the scheduler does.
 func (e *patrolEnv) run() {
 	e.t.Helper()
-	if _, err := e.ft.s.runTask(e.task, time.Now(), time.Now(), true, false); err != nil {
+	if _, err := e.ft.s.schedule().RunTask(e.task, time.Now(), time.Now(), true, false); err != nil {
 		e.t.Fatal(err)
 	}
 	if p := e.ft.f.lastSend(e.t); p["session_id"] != "lead1" {
@@ -55,7 +56,7 @@ func (e *patrolEnv) run() {
 }
 
 func (e *patrolEnv) patrolInput() proto.Item {
-	return proto.Item{Role: "user", Kind: proto.KindText, Text: prompts.MessageSourceText(e.task.Prompt, taskMessageSource(e.task))}
+	return proto.Item{Role: "user", Kind: proto.KindText, Text: prompts.MessageSourceText(e.task.Prompt, schedule.TaskMessageSource(e.task))}
 }
 
 // working shows lead1 on a turn.

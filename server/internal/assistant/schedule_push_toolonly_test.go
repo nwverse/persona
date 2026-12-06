@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -21,7 +22,7 @@ func turnDurationItem() proto.Item {
 // An asked patrol that ends with tool calls and no text (#3934): once the transcript has its turn's end, that end is
 // the patrol's own. A turn with no output at all, or whose end is not written yet, is still pushed.
 func TestQuietTurnItemsToolOnlyPatrol(t *testing.T) {
-	asked := taskMessageSource(Task{SessionID: "lead1", Title: "Patrol", Repeat: repeatInterval, Push: pushAsked})
+	asked := schedule.TaskMessageSource(schedule.Task{SessionID: "lead1", Title: "Patrol", Repeat: schedule.RepeatInterval, Push: schedule.PushAsked})
 	patrol := proto.Item{Role: "user", Kind: proto.KindText, Text: prompts.MessageSourceText("Check the pending work", asked)}
 	check := []proto.Item{{Role: "assistant", Kind: proto.KindToolUse, ToolName: "Bash", ToolUseID: "tu1"},
 		{Role: "user", Kind: proto.KindToolResult, ToolUseID: "tu1", Text: "0 open MRs"}}
@@ -49,7 +50,7 @@ func TestQuietTurnItemsToolOnlyPatrol(t *testing.T) {
 		{"tool calls only, turn ended, user text absorbed", cat(one(patrol), check,
 			one(proto.Item{Role: "user", Kind: proto.KindText, Text: "MR 12 合了吗？", Queued: true}, turnDurationItem())), false},
 	} {
-		if got := quietTurnItems(c.items); got != c.want {
+		if got := schedule.QuietTurnItems(c.items); got != c.want {
 			t.Errorf("%s: %v, want %v", c.name, got, c.want)
 		}
 	}

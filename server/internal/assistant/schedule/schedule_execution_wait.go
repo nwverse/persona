@@ -1,4 +1,4 @@
-package assistant
+package schedule
 
 import (
 	"context"
@@ -27,7 +27,7 @@ type taskExecutionPolicy struct {
 	legacyFallback bool
 }
 
-func taskExecutionPolicyOf(h Hello) taskExecutionPolicy {
+func taskExecutionPolicyOf(h assistantwire.Hello) taskExecutionPolicy {
 	policy := taskExecutionPolicy{wait: defaultTaskExecutionWaitSeconds * time.Second, legacyFallback: true}
 	if seconds := h.Assistant.TaskExecutionWaitSeconds; seconds != nil && *seconds >= 0 && *seconds <= maxTaskExecutionWaitSeconds {
 		policy.wait = time.Duration(*seconds) * time.Second
@@ -38,39 +38,39 @@ func taskExecutionPolicyOf(h Hello) taskExecutionPolicy {
 	return policy
 }
 
-func nodeUpdateHandoffGraceOf(h Hello) time.Duration {
+func NodeUpdateHandoffGraceOf(h assistantwire.Hello) time.Duration {
 	if seconds := h.Assistant.NodeUpdateHandoffGraceSeconds; seconds != nil && *seconds >= 0 && *seconds <= proto.MaxNodeUpdateHandoffGraceSeconds {
 		return time.Duration(*seconds) * time.Second
 	}
 	return time.Duration(proto.DefaultNodeUpdateHandoffGraceSeconds) * time.Second
 }
 
-// callDevice retries only the transport's explicit pre-delivery compatibility refusals. Everything before this point
+// CallDevice retries only the transport's explicit pre-delivery compatibility refusals. Everything before this point
 // (model preparation, origin decisions and conversation bookkeeping) happens once, with the same request bytes.
-func (s *Service) callDevice(ctx context.Context, call DeviceCall) (json.RawMessage, error) {
+func (c *Component) CallDevice(ctx context.Context, call assistantwire.DeviceCall) (json.RawMessage, error) {
 	once := func() (res json.RawMessage, err error) {
 		var finish func(json.RawMessage, error)
 		if devicewire.IsSessionStart(call.Method) {
-			finish = s.beginPlacementBind(ctx, call.Device, call.Params)
+			finish = c.host.BeginPlacementBind(ctx, call.Device, call.Params)
 			defer func() { finish(res, err) }()
 		}
 		var ok bool
-		res, ok, err = s.logicalCall(ctx, call.Device, call.Method, call.Params)
+		res, ok, err = c.host.LogicalCall(ctx, call.Device, call.Method, call.Params)
 		if !ok {
-			if err = s.checkRoutedWake(ctx, call.Method); err != nil {
+			if err = c.host.CheckRoutedWake(ctx, call.Method); err != nil {
 				return nil, err
 			}
-			res, ok, err = s.localFleetDeviceCall(ctx, call)
+			res, ok, err = c.host.LocalFleetDeviceCall(ctx, call)
 		}
 		if !ok {
-			res, err = s.hubDeviceCall(ctx, call)
+			res, err = c.host.HubDeviceCall(ctx, call)
 		}
 		return res, err
 	}
 	if !devicewire.TaskExecutionWaitEnabled(ctx) || !taskExecutionRequest(call) {
 		return once()
 	}
-	policy := taskExecutionPolicyOf(s.hello(ctx))
+	policy := taskExecutionPolicyOf(c.host.Hello(ctx))
 	deadline := time.Now().Add(policy.wait)
 	for {
 		res, err := once()
@@ -91,18 +91,18 @@ func (s *Service) callDevice(ctx context.Context, call DeviceCall) (json.RawMess
 	}
 }
 
-func taskExecutionRequest(call DeviceCall) bool {
+func taskExecutionRequest(call assistantwire.DeviceCall) bool {
 	if call.Method == assistantwire.DeviceAssistantDirectory {
 		return true
 	}
-	if call.Method != DeviceAssistantSend {
+	if call.Method != assistantwire.DeviceAssistantSend {
 		return false
 	}
 	var fields map[string]json.RawMessage
 	return json.Unmarshal(call.Params, &fields) == nil && string(fields["task_execution"]) == "true"
 }
 
-func taskExecutionCompatibilityRefusal(call DeviceCall, err error) bool {
+func taskExecutionCompatibilityRefusal(call assistantwire.DeviceCall, err error) bool {
 	if !taskExecutionRequest(call) {
 		return false
 	}

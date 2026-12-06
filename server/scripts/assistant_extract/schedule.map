@@ -1,0 +1,80 @@
+# The schedule component's mappings (internal/assistant/schedule, #23799): the scheduler, its tasks, runs and
+# delayed waits, the task's execution, delivery, grant, consent, quiet runs, streaks and failure notices, and the
+# linked to-do's assessment. Replay it from server/ on the commit before the move, after the four preparation commits
+# (keep Service.Run in a file of its own, out of the scheduler's file; the schedule's settings compare-and-swap in its
+# own file; put the schedule's boundary on one side before it moves; a dashboard routine's checks beside checkTask):
+#   go run ./scripts/assistant_extract -tests -export-members \
+#     -set schedule.go,schedule_briefing_preflight.go,schedule_cas.go,schedule_check.go,schedule_consent.go,schedule_cron.go,schedule_delivery.go,schedule_dispatch.go,schedule_execution.go,schedule_execution_dispatch.go,schedule_execution_model.go,schedule_execution_wait.go,schedule_failure_notices.go,schedule_grant.go,schedule_input.go,schedule_limit_retry.go,schedule_model.go,schedule_push.go,schedule_quiet.go,schedule_skip_next.go,schedule_space.go,schedule_state.go,schedule_streak.go,schedule_tier.go,schedule_todo.go,schedule_wake_on.go,delayed_waits.go \
+#     -state sched,quietRuns,delayedMu,delayedReceiptsRecovered,delayedRecoveryMu,delayedRestored,delayedRestoredDone,routineChecks,wakeOns,retryNow,failureNoticeNow \
+#     -field zzschedule -to internal/assistant/schedule \
+#     -map scripts/assistant_extract/platform.map,scripts/assistant_extract/schedule.map rewrite
+# Then the hand edits, which the move's commit lists: s.zzschedule.X becomes s.schedule().X (schedule_wire.go makes
+# the component on first use), the Host methods for the c.host ident lines below, schedule/shared.go,
+# schedule/hooks.go (the state the root's tests seed, and the two clocks they set), schedule_limit_retry.go and
+# schedule_todo.go keeping their receiver's name s (so git still sees the files moved), and the tests' fixes.
+# routine_contributions.go stays in the root: a run's facts are the briefing's, and the schedule asks for them through
+# its Host. The root's test files stay where they are (-tests only rewrites their references); the component's own
+# tests were moved by hand afterwards.
+
+# The root's small helpers the schedule uses, copied into schedule/shared.go (each names the root file it copies).
+ident randomHex randomHex
+ident writeBodyErr writeBodyErr
+ident cloneViaJSON cloneViaJSON
+ident mergeJSONObject mergeJSONObject
+ident mergeMapDelta mergeMapDelta
+ident settingJSONEqual settingJSONEqual
+ident settingRevisionCAS settingRevisionCAS
+ident settingBatchRevisionCAS settingBatchRevisionCAS
+ident splitLastTurn splitLastTurn
+ident silentTurn silentTurn
+ident turnExchange turnExchange
+ident sameOptionalTime sameOptionalTime
+ident nodeOutdated nodeOutdated
+ident lastRunes lastRunes
+
+# A helper a lower package has.
+ident dayStart feedwindow.DayStart github.com/nwverse/persona/server/internal/assistant/feedwindow
+
+# The root's turn, fleet, start, usage-limit, fanout and request-role rules the schedule asks through its Host.
+ident agentState c.host.AgentState
+ident fullRole c.host.FullRole
+ident answerLanguage c.host.AnswerLanguage
+ident decorateLimit c.host.DecorateLimit
+ident handoffLine c.host.HandoffLine
+ident limitContinueAt c.host.LimitContinueAt
+ident listScopeIncludes c.host.ListScopeIncludes
+ident logicalDeliveryState c.host.LogicalDeliveryState
+ident newGuestSessionID c.host.NewGuestSessionID
+ident nextFanoutSlot c.host.NextFanoutSlot
+ident nodeDelivered c.host.NodeDelivered
+ident pageWriteError c.host.PageWriteError
+ident profileRefused c.host.ProfileRefused
+ident providerRecoveryAt c.host.ProviderRecoveryAt
+ident runHold c.host.RunHold
+ident sameTurn c.host.SameTurn
+ident sendUnknown c.host.SendUnknown
+ident sessionTurnErrorCode c.host.SessionTurnErrorCode
+ident signedOut c.host.SignedOut
+ident silentTurnErrorIn c.host.SilentTurnErrorIn
+ident skillReferenceError c.host.SkillReferenceError
+ident stateWithBackground c.host.StateWithBackground
+ident turnErrorCode c.host.TurnErrorCode
+ident turnErrorTransient c.host.TurnErrorTransient
+ident unsupported c.host.Unsupported
+ident usageLimitReset c.host.UsageLimitReset
+ident withTaskViewMemo c.host.WithTaskViewMemo
+ident withoutContext c.host.WithoutContext
+
+# The root's constants the schedule shares with the rest of the assistant: one owner each, reached through the Host.
+ident maxSettingCASAttempts c.host.MaxSettingCASAttempts()
+ident meetingProfile c.host.MeetingProfile()
+ident settingCardWait c.host.SettingCardWait()
+ident titleTask c.host.TitleTask()
+ident handoffTurnMost c.host.HandoffTurnMost()
+ident errNotReady c.host.ErrNotReady()
+ident cardBriefFallback c.host.CardBriefFallback()
+ident cardScheduleFailed c.host.CardScheduleFailed()
+ident cardScheduleLimitRetry c.host.CardScheduleLimitRetry()
+ident cardScheduleRecovered c.host.CardScheduleRecovered()
+ident cardScheduleSkipped c.host.CardScheduleSkipped()
+ident cardScheduleStreak c.host.CardScheduleStreak()

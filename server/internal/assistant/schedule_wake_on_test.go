@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -96,24 +97,24 @@ func TestScheduleFollowupWakeOnIsChecked(t *testing.T) {
 		"not an object":  {map[string]any{"at": "2h", "prompt": "p", "wake_on": "c1"}, "must be an object"},
 		"group, no from": {map[string]any{"at": "2h", "prompt": "p", "wake_on": map[string]any{"source": "larkx", "chat": "c1"}}, "from is required"},
 	} {
-		if _, err := h.toolScheduleFollowup(t.Context(), "server", "src", followupArgs(t, tc.args)); err == nil || !strings.Contains(err.Error(), tc.want) {
+		if _, err := h.schedule().ToolScheduleFollowup(t.Context(), "server", "src", followupArgs(t, tc.args)); err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("%s: %v, want an error saying %q", name, err, tc.want)
 		}
 	}
 	chat.mu.Lock()
 	chat.err = errors.New("not signed in")
 	chat.mu.Unlock()
-	if _, err := h.toolScheduleFollowup(t.Context(), "server", "src", followupArgs(t, map[string]any{"at": "2h", "prompt": "p", "wake_on": wake})); err == nil ||
+	if _, err := h.schedule().ToolScheduleFollowup(t.Context(), "server", "src", followupArgs(t, map[string]any{"at": "2h", "prompt": "p", "wake_on": wake})); err == nil ||
 		!strings.Contains(err.Error(), "can't be read") {
 		t.Errorf("a chat that can't be read now: %v", err)
 	}
 	chat.mu.Lock()
 	chat.err = &rpc.Error{Code: "unknown_method", Message: "unknown method"}
 	chat.mu.Unlock()
-	if _, err := h.toolScheduleFollowup(t.Context(), "server", "src", followupArgs(t, map[string]any{"at": "2h", "prompt": "p", "wake_on": wake})); !errors.Is(err, errWakeOnUnsupported) {
+	if _, err := h.schedule().ToolScheduleFollowup(t.Context(), "server", "src", followupArgs(t, map[string]any{"at": "2h", "prompt": "p", "wake_on": wake})); !errors.Is(err, schedule.ErrWakeOnUnsupported) {
 		t.Errorf("an extension manager that can't read chats: %v", err)
 	}
-	if n := len(h.tasksView(t.Context(), nil)); n != 2 { // the default morning and evening routines
+	if n := len(h.schedule().TasksView(t.Context(), nil)); n != 2 { // the default morning and evening routines
 		t.Fatalf("nothing was scheduled: %d tasks", n)
 	}
 
@@ -121,18 +122,18 @@ func TestScheduleFollowupWakeOnIsChecked(t *testing.T) {
 	chat.err = nil
 	chat.mu.Unlock()
 	chat.set("dm")
-	out, err := h.toolScheduleFollowup(t.Context(), "server", "src", followupArgs(t, map[string]any{"at": "2h", "prompt": "see what Sam said",
+	out, err := h.schedule().ToolScheduleFollowup(t.Context(), "server", "src", followupArgs(t, map[string]any{"at": "2h", "prompt": "see what Sam said",
 		"wake_on": map[string]any{"source": "larkx", "chat": " c1 "}}))
 	if err != nil || !strings.Contains(out, "runs earlier as soon as anyone but the user writes in Release group") {
 		t.Fatalf("a direct chat needs no from: %q, %v", out, err)
 	}
-	var task Task
-	for _, v := range h.tasksView(t.Context(), nil) {
+	var task schedule.Task
+	for _, v := range h.schedule().TasksView(t.Context(), nil) {
 		if v.WakeOn != nil {
 			task = v
 		}
 	}
-	if w := task.WakeOn; task.Repeat != repeatOnce || w.Source != "larkx" || w.Chat != "c1" || !w.Direct || w.Name != "Release group" ||
+	if w := task.WakeOn; task.Repeat != schedule.RepeatOnce || w.Source != "larkx" || w.Chat != "c1" || !w.Direct || w.Name != "Release group" ||
 		w.Since.IsZero() || time.Since(w.Since) > time.Minute {
 		t.Fatalf("a one-off waiting on the direct chat since now: %+v %+v", task, w)
 	}
@@ -142,7 +143,7 @@ func TestScheduleFollowupWakeOnIsChecked(t *testing.T) {
 // before the wait was set, else after it was set; never one that woke an earlier wait, an event, or the user's own.
 func TestWakeOnReplies(t *testing.T) {
 	since := time.Date(2026, 12, 2, 8, 0, 0, 0, time.UTC)
-	w := &taskWakeOn{Source: "larkx", Chat: "c1", From: []string{"u-sam", "alex kim"}, Since: since, Seen: []string{"seen"}}
+	w := &schedule.TaskWakeOn{Source: "larkx", Chat: "c1", From: []string{"u-sam", "alex kim"}, Since: since, Seen: []string{"seen"}}
 	ids := func(ms []connector.ThreadMessage) []string {
 		var out []string
 		for _, m := range ms {
@@ -163,20 +164,20 @@ func TestWakeOnReplies(t *testing.T) {
 		myMsg("again", "ok", since.Add(8*time.Second)),
 		chatMsg("later", "u-sam", "Sam", "done", since.Add(9*time.Second)),
 	}}
-	if got := ids(w.replies(page)); !slices.Equal(got, []string{"quick", "alex", "later"}) {
+	if got := ids(w.Replies(page)); !slices.Equal(got, []string{"quick", "alex", "later"}) {
 		t.Fatalf("replies = %v", got)
 	}
 	// The user's own message long before the wait is not the send it waits on: only what came after it was set.
 	page.Messages[1].At = since.Add(-time.Hour)
-	if got := ids(w.replies(page)); !slices.Equal(got, []string{"alex", "later"}) {
+	if got := ids(w.Replies(page)); !slices.Equal(got, []string{"alex", "later"}) {
 		t.Fatalf("without the send just before it, replies = %v", got)
 	}
 	// A direct chat with no from counts anyone but the user; a group with none counts nobody.
-	dm := &taskWakeOn{Source: "larkx", Chat: "c1", Direct: true, Since: since}
-	if got := ids(dm.replies(page)); !slices.Equal(got, []string{"other", "seen", "alex", "later"}) {
+	dm := &schedule.TaskWakeOn{Source: "larkx", Chat: "c1", Direct: true, Since: since}
+	if got := ids(dm.Replies(page)); !slices.Equal(got, []string{"other", "seen", "alex", "later"}) {
 		t.Fatalf("a direct chat's replies = %v", got)
 	}
-	if got := (&taskWakeOn{Source: "larkx", Chat: "c1", Since: since}).replies(page); len(got) != 0 {
+	if got := (&schedule.TaskWakeOn{Source: "larkx", Chat: "c1", Since: since}).Replies(page); len(got) != 0 {
 		t.Fatalf("a group without from: %v", ids(got))
 	}
 }
@@ -193,17 +194,17 @@ func TestAFollowupWaitingForAReplyRunsWhenItComes(t *testing.T) {
 	chat.answer(f)
 	start := time.Now()
 	chat.set("group", chatMsg("m0", "u-sam", "Sam", "can you check the build?", start.Add(-time.Hour)))
-	out, err := h.toolScheduleFollowup(t.Context(), "server", "src", followupArgs(t, map[string]any{"at": "3h", "title": "Sam's answer",
+	out, err := h.schedule().ToolScheduleFollowup(t.Context(), "server", "src", followupArgs(t, map[string]any{"at": "3h", "title": "Sam's answer",
 		"prompt": "If Sam confirmed, ship it; else ask again.", "new_conversation": true,
 		"wake_on": map[string]any{"source": "larkx", "chat": "c1", "from": []string{"Sam"}}}))
 	if err != nil || !strings.Contains(out, "runs earlier as soon as Sam writes in Release group") {
 		t.Fatalf("schedule: %q, %v", out, err)
 	}
-	id := h.tasksView(t.Context(), func(t Task) bool { return t.WakeOn != nil })[0].ID
-	at := func() Task { task, _ := taskByID(h, id); return task }().At
+	id := h.schedule().TasksView(t.Context(), func(t schedule.Task) bool { return t.WakeOn != nil })[0].ID
+	at := func() schedule.Task { task, _ := taskByID(h, id); return task }().At
 
 	// Nothing new: it keeps waiting.
-	h.checkWakeOns(t.Context(), time.Now())
+	h.schedule().CheckWakeOns(t.Context(), time.Now())
 	if task, _ := taskByID(h, id); !task.At.Equal(at) || task.WakeOn.Woke != nil {
 		t.Fatalf("no reply, no change: %+v", task)
 	}
@@ -211,27 +212,27 @@ func TestAFollowupWaitingForAReplyRunsWhenItComes(t *testing.T) {
 	replied := time.Now().Add(time.Second)
 	chat.add(chatMsg("m1", "u-sam", "Sam", "build is green", replied), chatMsg("m2", "u-lee", "Lee", "lunch?", replied.Add(2*time.Second)))
 	woke := time.Now()
-	h.checkWakeOns(t.Context(), woke)
+	h.schedule().CheckWakeOns(t.Context(), woke)
 	task, _ := taskByID(h, id)
 	if w := task.WakeOn.Woke; !task.At.Equal(woke.UTC()) || !task.Enabled || w == nil || !slices.Equal(w.IDs, []string{"m1"}) ||
 		!strings.Contains(w.Text, "Sam: build is green") || strings.Contains(w.Text, "lunch") {
 		t.Fatalf("woken now by Sam's reply alone: %+v %+v", task, task.WakeOn)
 	}
-	h.checkWakeOns(t.Context(), woke.Add(time.Second))
+	h.schedule().CheckWakeOns(t.Context(), woke.Add(time.Second))
 	if again, _ := taskByID(h, id); !again.At.Equal(task.At) {
 		t.Fatalf("the same reply does not wake it twice: %+v", again)
 	}
 
 	// A restart before the scheduler got to it: the wake is in the database, and is neither lost nor repeated.
 	h = newServiceOn(t, f, st)
-	h.checkWakeOns(t.Context(), woke.Add(2*time.Second))
+	h.schedule().CheckWakeOns(t.Context(), woke.Add(2*time.Second))
 	task, _ = taskByID(h, id)
 	if task.WakeOn == nil || task.WakeOn.Woke == nil || !task.At.Equal(woke.UTC()) {
 		t.Fatalf("after a restart: %+v", task)
 	}
-	h.runDue(t.Context(), woke.Add(3*time.Second))
-	h.sched.inflight.Wait()
-	if task, _ = taskByID(h, id); task.Enabled || !task.done() {
+	h.schedule().RunDue(t.Context(), woke.Add(3*time.Second))
+	h.schedule().SchedState().Inflight.Wait()
+	if task, _ = taskByID(h, id); task.Enabled || !task.Done() {
 		t.Fatalf("it ran once and is done: %+v", task)
 	}
 	text, _ := f.lastSend(t)["text"].(string)
@@ -239,9 +240,9 @@ func TestAFollowupWaitingForAReplyRunsWhenItComes(t *testing.T) {
 		t.Fatalf("the run is told who replied what: %q", text)
 	}
 	sends := f.sent()
-	h.checkWakeOns(t.Context(), woke.Add(4*time.Second))
-	h.runDue(t.Context(), woke.Add(5*time.Second))
-	h.sched.inflight.Wait()
+	h.schedule().CheckWakeOns(t.Context(), woke.Add(4*time.Second))
+	h.schedule().RunDue(t.Context(), woke.Add(5*time.Second))
+	h.schedule().SchedState().Inflight.Wait()
 	if f.sent() != sends {
 		t.Fatal("a follow-up that ran does not run again")
 	}
@@ -255,14 +256,14 @@ func TestAFollowupWaitingForAReplyRunsAtItsTimeWithoutOne(t *testing.T) {
 	chat := &wakeChat{}
 	chat.answer(f)
 	chat.set("dm")
-	if _, err := h.toolScheduleFollowup(t.Context(), "server", "src", followupArgs(t, map[string]any{"at": "30m", "prompt": "Check on Sam.",
+	if _, err := h.schedule().ToolScheduleFollowup(t.Context(), "server", "src", followupArgs(t, map[string]any{"at": "30m", "prompt": "Check on Sam.",
 		"new_conversation": true, "wake_on": map[string]any{"source": "larkx", "chat": "c1"}})); err != nil {
 		t.Fatal(err)
 	}
-	task := h.tasksView(t.Context(), func(t Task) bool { return t.WakeOn != nil })[0]
-	h.checkWakeOns(t.Context(), time.Now())
-	h.runDue(t.Context(), task.At.Add(time.Second))
-	h.sched.inflight.Wait()
+	task := h.schedule().TasksView(t.Context(), func(t schedule.Task) bool { return t.WakeOn != nil })[0]
+	h.schedule().CheckWakeOns(t.Context(), time.Now())
+	h.schedule().RunDue(t.Context(), task.At.Add(time.Second))
+	h.schedule().SchedState().Inflight.Wait()
 	if done, _ := taskByID(h, task.ID); done.Enabled || done.WakeOn.Woke != nil {
 		t.Fatalf("it ran at its time, not woken: %+v", done)
 	}
@@ -273,7 +274,7 @@ func TestAFollowupWaitingForAReplyRunsAtItsTimeWithoutOne(t *testing.T) {
 	// A reply that came in between the last read and the time is in the message, as one that came by then.
 	chat.add(chatMsg("m1", "u-sam", "Sam", "sorry, just saw this", time.Now().Add(time.Second)))
 	task.Enabled, task.WakeOn.Woke = true, nil
-	if text := h.taskWakeText(t.Context(), task); !strings.Contains(text, "sorry, just saw this") || strings.Contains(text, "不等原定时间") {
+	if text := h.schedule().TaskWakeText(t.Context(), task); !strings.Contains(text, "sorry, just saw this") || strings.Contains(text, "不等原定时间") {
 		t.Fatalf("a reply by its time: %q", text)
 	}
 }
@@ -290,38 +291,38 @@ func TestAWokenRunWaitingAgainSkipsTheReplyThatWokeIt(t *testing.T) {
 	ahead := time.Now().Add(time.Hour) // a source clock ahead of the hub's
 	chat.set("group", chatMsg("m1", "u-sam", "Sam", "not yet", ahead))
 	since := time.Now().Add(-time.Minute)
-	setTasks(h, Task{ID: "fu_1", Title: "Sam's answer", Prompt: "p", Repeat: repeatOnce, At: time.Now().Add(-time.Second), MachineID: "server",
-		LastRun: time.Now(), WakeOn: &taskWakeOn{Source: "larkx", Chat: "c1", From: []string{"u-sam"}, Since: since,
-			Woke: &taskWakeReplies{At: time.Now(), IDs: []string{"m1"}, Text: "Sam: not yet"}}})
-	h.recordRun(ScheduleRun{Kind: "followup", RefID: "fu_1", Status: runOK, MachineID: "server", SessionID: "run-1"})
+	setTasks(h, schedule.Task{ID: "fu_1", Title: "Sam's answer", Prompt: "p", Repeat: schedule.RepeatOnce, At: time.Now().Add(-time.Second), MachineID: "server",
+		LastRun: time.Now(), WakeOn: &schedule.TaskWakeOn{Source: "larkx", Chat: "c1", From: []string{"u-sam"}, Since: since,
+			Woke: &schedule.TaskWakeReplies{At: time.Now(), IDs: []string{"m1"}, Text: "Sam: not yet"}}})
+	h.schedule().RecordRun(schedule.ScheduleRun{Kind: "followup", RefID: "fu_1", Status: schedule.RunOK, MachineID: "server", SessionID: "run-1"})
 
-	out, err := h.toolScheduleFollowup(t.Context(), "server", "run-1", followupArgs(t, map[string]any{"at": "1h", "title": "Sam's answer", "prompt": "p",
+	out, err := h.schedule().ToolScheduleFollowup(t.Context(), "server", "run-1", followupArgs(t, map[string]any{"at": "1h", "title": "Sam's answer", "prompt": "p",
 		"wake_on": map[string]any{"source": "larkx", "chat": "c1", "from": []string{"u-sam"}}}))
 	if err != nil || !strings.HasPrefix(out, "Rescheduled fu_1") {
 		t.Fatalf("waits again: %q, %v", out, err)
 	}
 	task, _ := taskByID(h, "fu_1")
-	if task.Repeat != repeatOnce || !task.Enabled || task.WakeOn == nil || task.WakeOn.Woke != nil || !slices.Equal(task.WakeOn.Seen, []string{"m1"}) ||
+	if task.Repeat != schedule.RepeatOnce || !task.Enabled || task.WakeOn == nil || task.WakeOn.Woke != nil || !slices.Equal(task.WakeOn.Seen, []string{"m1"}) ||
 		!task.WakeOn.Since.After(since) {
 		t.Fatalf("a one-off waiting afresh, the reply that woke it seen: %+v %+v", task, task.WakeOn)
 	}
-	h.checkWakeOns(t.Context(), time.Now())
+	h.schedule().CheckWakeOns(t.Context(), time.Now())
 	if again, _ := taskByID(h, "fu_1"); again.WakeOn.Woke != nil {
 		t.Fatalf("the reply that woke the run before does not wake it again: %+v", again.WakeOn)
 	}
 
-	h.recordRun(ScheduleRun{Kind: "followup", RefID: "fu_1", Status: runOK, MachineID: "server", SessionID: "run-2"})
+	h.schedule().RecordRun(schedule.ScheduleRun{Kind: "followup", RefID: "fu_1", Status: schedule.RunOK, MachineID: "server", SessionID: "run-2"})
 	if _, err := withConsentApproved(t, h, func() (string, error) {
-		return h.toolScheduleFollowup(t.Context(), "server", "run-2", followupArgs(t, map[string]any{"at": "1h", "title": "Sam's answer", "prompt": "p"}))
+		return h.schedule().ToolScheduleFollowup(t.Context(), "server", "run-2", followupArgs(t, map[string]any{"at": "1h", "title": "Sam's answer", "prompt": "p"}))
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if task, _ := taskByID(h, "fu_1"); task.WakeOn != nil || task.Repeat != repeatInterval {
+	if task, _ := taskByID(h, "fu_1"); task.WakeOn != nil || task.Repeat != schedule.RepeatInterval {
 		t.Fatalf("without wake_on it no longer waits (and becomes a repeat, as before): %+v", task)
 	}
-	h.recordRun(ScheduleRun{Kind: "routine", RefID: "fu_1", Status: runOK, MachineID: "server", SessionID: "run-3"})
-	if _, err := h.toolScheduleFollowup(t.Context(), "server", "run-3", followupArgs(t, map[string]any{"at": "1h", "title": "Sam's answer", "prompt": "p",
-		"wake_on": map[string]any{"source": "larkx", "chat": "c1", "from": []string{"u-sam"}}})); !errors.Is(err, errWakeOnRepeats) {
+	h.schedule().RecordRun(schedule.ScheduleRun{Kind: "routine", RefID: "fu_1", Status: schedule.RunOK, MachineID: "server", SessionID: "run-3"})
+	if _, err := h.schedule().ToolScheduleFollowup(t.Context(), "server", "run-3", followupArgs(t, map[string]any{"at": "1h", "title": "Sam's answer", "prompt": "p",
+		"wake_on": map[string]any{"source": "larkx", "chat": "c1", "from": []string{"u-sam"}}})); !errors.Is(err, schedule.ErrWakeOnRepeats) {
 		t.Fatalf("a repeating task does not wait for a reply: %v", err)
 	}
 }
@@ -329,12 +330,12 @@ func TestAWokenRunWaitingAgainSkipsTheReplyThatWokeIt(t *testing.T) {
 // Only a one-off waits: the app turning one into a repeat drops the wait.
 func TestARepeatDropsItsWait(t *testing.T) {
 	now := time.Now()
-	task := Task{Prompt: "p", Repeat: repeatInterval, EveryMinutes: 30, Enabled: true, WakeOn: &taskWakeOn{Source: "larkx", Chat: "c1", Direct: true, Since: now}}
-	if err := checkTask(&task, now); err != nil || task.WakeOn != nil {
+	task := schedule.Task{Prompt: "p", Repeat: schedule.RepeatInterval, EveryMinutes: 30, Enabled: true, WakeOn: &schedule.TaskWakeOn{Source: "larkx", Chat: "c1", Direct: true, Since: now}}
+	if err := schedule.CheckTask(&task, now); err != nil || task.WakeOn != nil {
 		t.Fatalf("checkTask: %v %+v", err, task.WakeOn)
 	}
-	once := Task{Prompt: "p", Repeat: repeatOnce, At: now.Add(time.Hour), Enabled: true, WakeOn: &taskWakeOn{Source: "larkx", Chat: "c1", Direct: true, Since: now}}
-	if err := checkTask(&once, now); err != nil || once.WakeOn == nil {
+	once := schedule.Task{Prompt: "p", Repeat: schedule.RepeatOnce, At: now.Add(time.Hour), Enabled: true, WakeOn: &schedule.TaskWakeOn{Source: "larkx", Chat: "c1", Direct: true, Since: now}}
+	if err := schedule.CheckTask(&once, now); err != nil || once.WakeOn == nil {
 		t.Fatalf("a one-off keeps it: %v %+v", err, once.WakeOn)
 	}
 }
@@ -346,10 +347,10 @@ func TestAnInboxRoundInAWaitedChatReadsItAndLeavesTheItem(t *testing.T) {
 	chat := &wakeChat{}
 	chat.answer(h.f)
 	chat.set("dm")
-	setTasks(h.Service, Task{ID: "fu_1", Prompt: "p", Repeat: repeatOnce, At: time.Now().Add(time.Hour), Enabled: true,
-		WakeOn: &taskWakeOn{Source: "larkx", Chat: "c1", Direct: true, Since: time.Now()}})
-	h.checkWakeOns(t.Context(), time.Now()) // the chat is watched
-	kicks := h.wakeOns.kicks()
+	setTasks(h.Service, schedule.Task{ID: "fu_1", Prompt: "p", Repeat: schedule.RepeatOnce, At: time.Now().Add(time.Hour), Enabled: true,
+		WakeOn: &schedule.TaskWakeOn{Source: "larkx", Chat: "c1", Direct: true, Since: time.Now()}})
+	h.schedule().CheckWakeOns(t.Context(), time.Now()) // the chat is watched
+	kicks := h.schedule().WakeOnState().Kicks()
 	select {
 	case <-kicks:
 	default:
@@ -405,7 +406,7 @@ func TestTaskWakeGolden(t *testing.T) {
 		golden(t, "task_wake.none"+lang.suffix, prompts.RenderTaskWake(prompts.TaskWake{Language: lang.language, Chat: "Sam"}))
 	}
 	due := time.Date(2026, 12, 2, 15, 30, 0, 0, time.UTC)
-	task := Task{Title: "Sam's answer", Prompt: "If Sam confirmed, ship it; else ask again.", Repeat: repeatOnce, At: due}
-	task.wakeText = prompts.RenderTaskWake(prompts.TaskWake{Chat: "Sam", Context: "15:04 Sam: build is green", Early: true})
-	golden(t, "task_prompt.wake_on", taskPrompt(task, due, due, time.UTC, false, false, false))
+	task := schedule.Task{Title: "Sam's answer", Prompt: "If Sam confirmed, ship it; else ask again.", Repeat: schedule.RepeatOnce, At: due}
+	task.WakeText = prompts.RenderTaskWake(prompts.TaskWake{Chat: "Sam", Context: "15:04 Sam: build is green", Early: true})
+	golden(t, "task_prompt.wake_on", schedule.TaskPrompt(task, due, due, time.UTC, false, false, false))
 }

@@ -1,10 +1,11 @@
-package assistant
+package schedule
 
 import (
 	"context"
 	"slices"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/feedwindow"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -14,8 +15,8 @@ import (
 const quietBriefingWorkdays = 3
 
 func (t Task) stockBriefing() bool {
-	if !t.Facts || t.Report || t.Repeat != repeatDaily || t.RunIf != nil || t.PageID != "" || t.TodoID != "" ||
-		t.Space != "" || t.SessionID != "" || t.Delivery != nil || t.PromptSelections || t.Inbox == inboxEvery ||
+	if !t.Facts || t.Report || t.Repeat != RepeatDaily || t.RunIf != nil || t.PageID != "" || t.TodoID != "" ||
+		t.Space != "" || t.SessionID != "" || t.Delivery != nil || t.PromptSelections || t.Inbox == InboxEvery ||
 		t.StateNote != nil && t.StateNote.Text != "" {
 		return false
 	}
@@ -29,8 +30,8 @@ func (t Task) stockBriefing() bool {
 	}
 }
 
-func (r ScheduleRun) quietBriefingSkip() bool {
-	return r.Status == runSkipped && r.Quiet && r.ConditionSkipped
+func (r ScheduleRun) QuietBriefingSkip() bool {
+	return r.Status == RunSkipped && r.Quiet && r.ConditionSkipped
 }
 
 func quietBriefingReason(lang i18n.Lang) string {
@@ -39,20 +40,20 @@ func quietBriefingReason(lang i18n.Lang) string {
 
 // quietBriefingPreflight lets the briefing module gather its facts once. The callback checks the inputs outside
 // the fixed facts and permits a skip only when the existing schedule store has saved its history row.
-func (s *Service) quietBriefingPreflight(ctx context.Context, t Task, run ScheduleRun, loc *time.Location) func() bool {
+func (c *Component) quietBriefingPreflight(ctx context.Context, t Task, run ScheduleRun, loc *time.Location) func() bool {
 	if run.Manual || run.Retried || run.Due.IsZero() || !t.stockBriefing() {
 		return nil
 	}
 	return func() bool {
-		return s.otherBriefingInputsQuiet(ctx, t, run.At) && s.recordQuietBriefingSkip(ctx, run, loc)
+		return c.otherBriefingInputsQuiet(ctx, t, run.At) && c.recordQuietBriefingSkip(ctx, run, loc)
 	}
 }
 
-func (s *Service) otherBriefingInputsQuiet(ctx context.Context, t Task, at time.Time) bool {
-	if !s.acceptLoaded() || !s.todosLoaded() || !s.inboxBookLoaded() {
+func (s *Component) otherBriefingInputsQuiet(ctx context.Context, t Task, at time.Time) bool {
+	if !s.host.AcceptLoaded() || !s.host.TodosLoaded() || !s.host.InboxBookLoaded() {
 		return false
 	}
-	if s.inboxHasBriefingUpdates(at.Add(-24 * time.Hour)) {
+	if s.host.InboxHasBriefingUpdates(at.Add(-24 * time.Hour)) {
 		return false
 	}
 	// The stock prompts can query calendars, messages and mail beyond the fixed snapshot. The connector snapshot
@@ -62,34 +63,34 @@ func (s *Service) otherBriefingInputsQuiet(ctx context.Context, t Task, at time.
 		Connectors []string `json:"connectors"`
 		LarkCLI    bool     `json:"lark_cli"`
 	}
-	if err := s.appCall(ctx, AppConnectors, ConnectorsSignedIn, struct{}{}, &connectors); err != nil ||
+	if err := s.host.AppCall(ctx, assistantwire.AppConnectors, assistantwire.ConnectorsSignedIn, struct{}{}, &connectors); err != nil ||
 		connectors.Connectors == nil || len(connectors.Connectors) != 0 || connectors.LarkCLI {
 		return false
 	}
 	var phone struct {
 		Tools []proto.Tool `json:"tools"`
 	}
-	if err := s.appCall(ctx, assistantwire.AppPhone, assistantwire.PhoneTools, struct{}{}, &phone); err != nil || phone.Tools == nil ||
+	if err := s.host.AppCall(ctx, assistantwire.AppPhone, assistantwire.PhoneTools, struct{}{}, &phone); err != nil || phone.Tools == nil ||
 		slices.ContainsFunc(phone.Tools, func(tool proto.Tool) bool { return tool.Name == "phone_calendar_events" }) {
 		return false
 	}
-	if alerts, err := s.readSourceSyncFacts(ctx, at, s.botLang(ctx), true); err != nil || len(alerts) != 0 {
+	if alerts, err := s.host.ReadSourceSyncFacts(ctx, at, s.host.BotLang(ctx), true); err != nil || len(alerts) != 0 {
 		return false
 	}
-	if t.ID == "evening" && s.kbReady(ctx) {
-		if _, err := s.knowledge.Get(ctx); err != nil {
+	if t.ID == "evening" && s.host.KbReady(ctx) {
+		if _, err := s.host.Knowledge().Get(ctx); err != nil {
 			return false
 		}
 	}
-	if t.RunSessionID != "" && s.sessionBusy(ctx, t.RunMachineID, t.RunSessionID) {
+	if t.RunSessionID != "" && s.SessionBusy(ctx, t.RunMachineID, t.RunSessionID) {
 		return false
 	}
-	devices := s.devices(ctx)
+	devices := s.host.Devices(ctx)
 	if len(devices) == 0 {
 		return false
 	}
 	for _, d := range devices {
-		list, muted, err := s.sessionsMuted(ctx, d.ID)
+		list, muted, err := s.host.SessionsMuted(ctx, d.ID)
 		if err != nil {
 			return false
 		}
@@ -98,7 +99,7 @@ func (s *Service) otherBriefingInputsQuiet(ctx context.Context, t Task, at time.
 				continue
 			}
 			c.State = c.FoldedState()
-			if !s.agentOutside(c, at) {
+			if !s.host.AgentOutside(c, at) {
 				return false
 			}
 		}
@@ -106,16 +107,16 @@ func (s *Service) otherBriefingInputsQuiet(ctx context.Context, t Task, at time.
 	return ctx.Err() == nil
 }
 
-// quietBriefingFloorDue requires three distinct consecutive scheduled weekdays in the owner's time zone.
+// QuietBriefingFloorDue requires three distinct consecutive scheduled weekdays in the owner's time zone.
 // A recorded miss or a gap on a scheduled weekday breaks the sequence. Weekend skips do not count.
-func quietBriefingFloorDue(runs []ScheduleRun, t Task, due time.Time, loc *time.Location) bool {
+func QuietBriefingFloorDue(runs []ScheduleRun, t Task, due time.Time, loc *time.Location) bool {
 	latest := map[string]ScheduleRun{}
 	var lastNonQuiet time.Time
 	for _, r := range runs {
 		if r.RefID != t.ID || r.Manual || r.Retried || r.Due.IsZero() || !r.Due.Before(due) {
 			continue
 		}
-		if !r.quietBriefingSkip() && r.Due.After(lastNonQuiet) {
+		if !r.QuietBriefingSkip() && r.Due.After(lastNonQuiet) {
 			lastNonQuiet = r.Due
 		}
 		date := r.Due.In(loc).Format(time.DateOnly)
@@ -131,7 +132,7 @@ func quietBriefingFloorDue(runs []ScheduleRun, t Task, due time.Time, loc *time.
 			continue
 		}
 		r := latest[day.Format(time.DateOnly)]
-		if !r.quietBriefingSkip() || !r.Due.After(lastNonQuiet) {
+		if !r.QuietBriefingSkip() || !r.Due.After(lastNonQuiet) {
 			return false
 		}
 		count++
@@ -142,42 +143,42 @@ func quietBriefingFloorDue(runs []ScheduleRun, t Task, due time.Time, loc *time.
 	return false
 }
 
-func briefingHasScheduledFollowup(tasks []Task, run ScheduleRun, loc *time.Location) bool {
+func BriefingHasScheduledFollowup(tasks []Task, run ScheduleRun, loc *time.Location) bool {
 	days := 1
 	if run.RefID == "evening" {
 		days = 2 // the evening review also covers tomorrow's schedule
 	}
-	end := dayStart(run.At.In(loc).AddDate(0, 0, days))
+	end := feedwindow.DayStart(run.At.In(loc).AddDate(0, 0, days))
 	return slices.ContainsFunc(tasks, func(t Task) bool {
-		return t.Enabled && t.Repeat == repeatOnce && !t.At.IsZero() && t.At.Before(end)
+		return t.Enabled && t.Repeat == RepeatOnce && !t.At.IsZero() && t.At.Before(end)
 	})
 }
 
-func (s *Service) recordQuietBriefingSkip(ctx context.Context, run ScheduleRun, loc *time.Location) bool {
+func (c *Component) recordQuietBriefingSkip(ctx context.Context, run ScheduleRun, loc *time.Location) bool {
 	run.ID = "run_" + randomHex(4)
-	run.Status, run.Error = runSkipped, quietBriefingReason(s.lang(ctx))
+	run.Status, run.Error = RunSkipped, quietBriefingReason(c.host.Lang(ctx))
 	// The existing condition-skip bit keeps this out of missed runs and failure streaks, including on downgrade.
 	run.Quiet, run.ConditionSkipped = true, true
-	sc, err := s.lockedSchedule(ctx)
+	sc, err := c.LockedSchedule(ctx)
 	if err != nil {
 		return false
 	}
-	i := sc.indexLocked(run.RefID)
-	if ctx.Err() != nil || i < 0 || !sc.tasks[i].stockBriefing() ||
-		quietBriefingFloorDue(sc.runs, sc.tasks[i], run.Due, loc) || briefingHasScheduledFollowup(sc.tasks, run, loc) {
-		sc.mu.Unlock()
+	i := sc.IndexLocked(run.RefID)
+	if ctx.Err() != nil || i < 0 || !sc.Tasks[i].stockBriefing() ||
+		QuietBriefingFloorDue(sc.Runs, sc.Tasks[i], run.Due, loc) || BriefingHasScheduledFollowup(sc.Tasks, run, loc) {
+		sc.Mu.Unlock()
 		return false
 	}
-	tasks := slices.Clone(sc.tasks)
-	if !tasks[i].LastRun.After(run.of) {
-		tasks[i].ended(run.Status, run.Error, run.of)
+	tasks := slices.Clone(sc.Tasks)
+	if !tasks[i].LastRun.After(run.Of) {
+		tasks[i].ended(run.Status, run.Error, run.Of)
 	}
-	err = s.saveScheduleLocked(sc, tasks, []ScheduleRun{run})
-	sc.mu.Unlock()
+	err = c.SaveScheduleLocked(sc, tasks, []ScheduleRun{run})
+	sc.Mu.Unlock()
 	if err != nil {
 		return false
 	}
-	s.snapshotOld()
-	s.broadcastSchedule()
+	c.host.SnapshotOld()
+	c.BroadcastSchedule()
 	return true
 }

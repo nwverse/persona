@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -135,7 +136,7 @@ func TestTaskTurnEndingNotLoggedInFails(t *testing.T) {
 	h.runRetry = time.Hour // the retry is another test's
 	h.turnPoll = 200 * time.Millisecond
 	n.items = []proto.Item{{Role: "assistant", Kind: "text", Text: "Not logged in · Please run /login"}}
-	setTasks(h, Task{ID: "p", Title: "早报", Prompt: "go", Repeat: repeatInterval, EveryMinutes: 30, At: time.Now().Add(-time.Minute), Enabled: true, MachineID: "server", CreatedBy: "assistant"})
+	setTasks(h, schedule.Task{ID: "p", Title: "早报", Prompt: "go", Repeat: schedule.RepeatInterval, EveryMinutes: 30, At: time.Now().Add(-time.Minute), Enabled: true, MachineID: "server", CreatedBy: "assistant"})
 	n.setSessions("server", proto.Session{SessionID: "s1", Status: proto.StatusWorking, State: proto.StateWorking, Assistant: true,
 		Cwd: "/home/me/.persona/assistant"})
 	if _, err := runNow(t, h, "p"); err != nil {
@@ -152,12 +153,12 @@ func TestTaskTurnEndingNotLoggedInFails(t *testing.T) {
 	}()
 	deadline := time.Now().Add(15 * time.Second)
 	for time.Now().Before(deadline) {
-		sc := h.loadSchedule(context.Background())
-		sc.mu.Lock()
-		failed := slices.ContainsFunc(sc.runs, func(r ScheduleRun) bool {
-			return r.RefID == "p" && r.Status == runFailed && strings.Contains(r.Error, "Not logged in")
+		sc := h.schedule().LoadSchedule(context.Background())
+		sc.Mu.Lock()
+		failed := slices.ContainsFunc(sc.Runs, func(r schedule.ScheduleRun) bool {
+			return r.RefID == "p" && r.Status == schedule.RunFailed && strings.Contains(r.Error, "Not logged in")
 		})
-		sc.mu.Unlock()
+		sc.Mu.Unlock()
 		if failed {
 			if p := n.pushedBy(deadline); len(p) == 0 || p[0].Title != "定时任务失败：早报" {
 				t.Fatalf("the failure is pushed: %+v", p)

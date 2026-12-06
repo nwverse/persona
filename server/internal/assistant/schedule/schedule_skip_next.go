@@ -1,4 +1,4 @@
-package assistant
+package schedule
 
 import (
 	"context"
@@ -27,7 +27,7 @@ func (t *Task) clearSkip() {
 }
 
 func (t Task) skippableOccurrence(at, now time.Time) bool {
-	repeating := t.calendar() || t.Repeat == repeatInterval && t.EveryMinutes >= minEvery && t.EveryMinutes <= maxEvery
+	repeating := t.Calendar() || t.Repeat == RepeatInterval && t.EveryMinutes >= minEvery && t.EveryMinutes <= MaxEvery
 	return t.Enabled && repeating && at.After(now) && (t.Until.IsZero() || at.Before(t.Until))
 }
 
@@ -39,15 +39,15 @@ func (t *Task) keepSkipFrom(old Task) {
 		return
 	}
 	switch t.Repeat {
-	case repeatDaily:
+	case RepeatDaily:
 		if old.Time != t.Time || !slices.Equal(old.Weekdays, t.Weekdays) {
 			return
 		}
-	case repeatCron:
+	case RepeatCron:
 		if old.Cron != t.Cron {
 			return
 		}
-	case repeatInterval:
+	case RepeatInterval:
 		if old.EveryMinutes != t.EveryMinutes || !old.At.Equal(t.At) {
 			return
 		}
@@ -62,49 +62,49 @@ func (t Task) skipMatches(loc *time.Location) bool {
 	if at.IsZero() || t.SkipNextToken == "" || !t.Enabled || (!t.Until.IsZero() && !at.Before(t.Until)) {
 		return false
 	}
-	if t.Repeat == repeatInterval {
-		return t.EveryMinutes >= minEvery && t.EveryMinutes <= maxEvery && at.Equal(t.At)
+	if t.Repeat == RepeatInterval {
+		return t.EveryMinutes >= minEvery && t.EveryMinutes <= MaxEvery && at.Equal(t.At)
 	}
 	// Time of day belongs to the zone in which the owner marked the occurrence. A subsequent
 	// clock or daylight saving transition within that zone does not change the saved UTC instant.
-	return t.calendar() && t.SkipNextZone == loc.String() && !t.ArmedAt.After(at)
+	return t.Calendar() && t.SkipNextZone == loc.String() && !t.ArmedAt.After(at)
 }
 
-// consumeOwnerSkip advances only through the marked slot. The ordinary scheduler
+// ConsumeOwnerSkip advances only through the marked slot. The ordinary scheduler
 // still picks the next slot, including a later occurrence already due after downtime.
-func (t *Task) consumeOwnerSkip(l i18n.Lang) ScheduleRun {
+func (t *Task) ConsumeOwnerSkip(l i18n.Lang) ScheduleRun {
 	at := t.SkipNextAt.UTC()
 	t.clearSkip()
-	if t.Repeat == repeatInterval {
+	if t.Repeat == RepeatInterval {
 		t.At = at.Add(time.Duration(t.EveryMinutes) * time.Minute)
 	}
 	reason := i18n.T(l, "assistant-schedule.skip_next_owner")
 	if t.LastRun.Before(at) {
-		t.started(at)
-		t.ended(runSkipped, reason, at)
+		t.Started(at)
+		t.ended(RunSkipped, reason, at)
 	}
 	return ScheduleRun{
-		ID: "run_" + randomHex(4), Kind: t.kind(), RefID: t.ID, Title: t.label(),
-		Due: at, At: at, Status: runSkipped, Error: reason, OwnerSkipped: true,
+		ID: "run_" + randomHex(4), Kind: t.Kind(), RefID: t.ID, Title: t.Label(),
+		Due: at, At: at, Status: RunSkipped, Error: reason, OwnerSkipped: true,
 	}
 }
 
-func (s *Service) changeNextSkip(ctx context.Context, id string, at time.Time, token string, cancel bool) (bool, error) {
-	if _, ok := s.store().(scheduleSkipStore); !ok {
-		return false, errScheduleSave
+func (c *Component) ChangeNextSkip(ctx context.Context, id string, at time.Time, token string, cancel bool) (bool, error) {
+	if _, ok := c.host.Store().(scheduleSkipStore); !ok {
+		return false, ErrScheduleSave
 	}
-	loc := s.location(ctx)
-	sc, err := s.lockedSchedule(ctx)
+	loc := c.host.Location(ctx)
+	sc, err := c.LockedSchedule(ctx)
 	if err != nil {
 		return false, err
 	}
-	defer sc.mu.Unlock()
-	i := sc.indexLocked(id)
+	defer sc.Mu.Unlock()
+	i := sc.IndexLocked(id)
 	if i < 0 {
 		return false, errSkipNextGone
 	}
 	now := time.Now()
-	t := sc.tasks[i]
+	t := sc.Tasks[i]
 	pending := t.skipMatches(loc)
 	if cancel {
 		if !pending || !t.SkipNextAt.Equal(at) || t.SkipNextToken != token || !at.After(now) {
@@ -118,17 +118,17 @@ func (s *Service) changeNextSkip(ctx context.Context, id string, at time.Time, t
 			}
 			return false, errSkipNextChanged
 		}
-		if !t.skippableOccurrence(at, now) || !t.next(now, loc).Equal(at) {
+		if !t.skippableOccurrence(at, now) || !t.Next(now, loc).Equal(at) {
 			return false, errSkipNextChanged
 		}
 		t.SkipNextAt, t.SkipNextToken, t.SkipNextZone = at.UTC(), randomHex(16), ""
-		if t.calendar() {
+		if t.Calendar() {
 			t.SkipNextZone = loc.String()
 		}
 	}
-	tasks := slices.Clone(sc.tasks)
+	tasks := slices.Clone(sc.Tasks)
 	tasks[i] = t
-	if err := s.saveLocked(sc, tasks); err != nil {
+	if err := c.SaveLocked(sc, tasks); err != nil {
 		return false, err
 	}
 	return true, nil
@@ -162,8 +162,8 @@ func readSkipOccurrence(w http.ResponseWriter, r *http.Request) (time.Time, erro
 	}
 }
 
-func (s *Service) skipNextRoute(w http.ResponseWriter, r *http.Request) {
-	if !fullRole(r) {
+func (c *Component) skipNextRoute(w http.ResponseWriter, r *http.Request) {
+	if !c.host.FullRole(r) {
 		apierr.Write(w, http.StatusForbidden, i18n.Err("assistant-schedule.skip_next_forbidden"))
 		return
 	}
@@ -179,7 +179,7 @@ func (s *Service) skipNextRoute(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := r.PathValue("id")
-	changed, err := s.changeNextSkip(r.Context(), id, at, token, r.Method == http.MethodDelete)
+	changed, err := c.ChangeNextSkip(r.Context(), id, at, token, r.Method == http.MethodDelete)
 	if err != nil {
 		switch {
 		case errors.Is(err, errSkipNextGone):
@@ -192,9 +192,9 @@ func (s *Service) skipNextRoute(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if changed {
-		s.broadcastSchedule()
+		c.BroadcastSchedule()
 	}
-	task, found := s.taskView(i18n.With(r.Context(), s.requestLang(r)), id)
+	task, found := c.TaskView(i18n.With(r.Context(), c.host.RequestLang(r)), id)
 	if !found {
 		apierr.Write(w, http.StatusNotFound, errSkipNextGone)
 		return

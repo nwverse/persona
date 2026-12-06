@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/prompts"
 )
 
@@ -18,11 +19,11 @@ import (
 // that still holds an earlier default prompt, byte for byte, gets the current one with its facts on.
 func TestUpgradeLeavesAnEditedRoutineWithoutFacts(t *testing.T) {
 	formerM := prompts.FormerMorningRoutines()
-	tasks := []Task{
-		{ID: "morning", Repeat: repeatDaily, Prompt: formerM[len(formerM)-1] + "\n另外提醒我喝水。"},
-		{ID: "evening", Repeat: repeatDaily, Prompt: "我自己写的晚报"},
+	tasks := []schedule.Task{
+		{ID: "morning", Repeat: schedule.RepeatDaily, Prompt: formerM[len(formerM)-1] + "\n另外提醒我喝水。"},
+		{ID: "evening", Repeat: schedule.RepeatDaily, Prompt: "我自己写的晚报"},
 	}
-	if upgradeDefaultRoutines(tasks) {
+	if schedule.UpgradeDefaultRoutines(tasks) {
 		t.Fatal("an edited prompt was upgraded")
 	}
 	if tasks[0].Facts || tasks[1].Facts {
@@ -34,12 +35,12 @@ func TestUpgradeLeavesAnEditedRoutineWithoutFacts(t *testing.T) {
 // the stored list too; a routine that holds another task's text under another id is not touched.
 func TestUpgradeTurnsFactsOnForADefaultPrompt(t *testing.T) {
 	formerM, formerE := prompts.FormerMorningRoutines(), prompts.FormerEveningRoutines()
-	tasks := []Task{
-		{ID: "morning", Repeat: repeatDaily, Prompt: formerM[0]},
-		{ID: "evening", Repeat: repeatDaily, Prompt: formerE[len(formerE)-1]},
-		{ID: "rt_mine", Repeat: repeatDaily, Prompt: formerM[1]},
+	tasks := []schedule.Task{
+		{ID: "morning", Repeat: schedule.RepeatDaily, Prompt: formerM[0]},
+		{ID: "evening", Repeat: schedule.RepeatDaily, Prompt: formerE[len(formerE)-1]},
+		{ID: "rt_mine", Repeat: schedule.RepeatDaily, Prompt: formerM[1]},
 	}
-	if !upgradeDefaultRoutines(tasks) {
+	if !schedule.UpgradeDefaultRoutines(tasks) {
 		t.Fatal("nothing upgraded")
 	}
 	if !tasks[0].Facts || !tasks[1].Facts || tasks[2].Facts {
@@ -50,7 +51,7 @@ func TestUpgradeTurnsFactsOnForADefaultPrompt(t *testing.T) {
 	}
 
 	store := &flakyScheduleStore{data: map[string][]byte{}}
-	if err := store.PutSetting(context.Background(), tasksKey, []Task{{ID: "morning", Title: "早报", Repeat: repeatDaily, Time: "09:00",
+	if err := store.PutSetting(context.Background(), schedule.TasksKey, []schedule.Task{{ID: "morning", Title: "早报", Repeat: schedule.RepeatDaily, Time: "09:00",
 		Enabled: true, Prompt: formerM[len(formerM)-1]}}); err != nil {
 		t.Fatal(err)
 	}
@@ -58,8 +59,8 @@ func TestUpgradeTurnsFactsOnForADefaultPrompt(t *testing.T) {
 	if got, _ := taskByID(h, "morning"); !got.Facts {
 		t.Fatalf("loaded: facts off on a default routine: %+v", got)
 	}
-	var saved []Task
-	if _, err := store.Setting(context.Background(), tasksKey, &saved); err != nil || len(saved) != 1 || !saved[0].Facts {
+	var saved []schedule.Task
+	if _, err := store.Setting(context.Background(), schedule.TasksKey, &saved); err != nil || len(saved) != 1 || !saved[0].Facts {
 		t.Fatalf("saved: %+v %v", saved, err)
 	}
 }
@@ -77,7 +78,7 @@ func TestNewHubRoutinesHaveFactsOn(t *testing.T) {
 // An app that does not know the setting leaves it out of a change and the task keeps it; one that sends it sets it.
 func TestEditingATaskKeepsOrSetsItsFacts(t *testing.T) {
 	h := newStorelessService(t, newFakeHub().withMachine())
-	setTasks(h, Task{ID: "morning", Title: "早报", Prompt: "p", Repeat: repeatDaily, Time: "09:00", Enabled: true, Facts: true})
+	setTasks(h, schedule.Task{ID: "morning", Title: "早报", Prompt: "p", Repeat: schedule.RepeatDaily, Time: "09:00", Enabled: true, Facts: true})
 	put := func(body string) {
 		t.Helper()
 		rec := httptest.NewRecorder()

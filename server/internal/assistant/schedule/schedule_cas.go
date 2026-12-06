@@ -1,4 +1,4 @@
-package assistant
+package schedule
 
 import (
 	"context"
@@ -12,7 +12,7 @@ import (
 // tasks, the run history and the failure notices are saved by row revision, and a conflict re-reads the row and
 // replays only what this writer changed.
 
-var errScheduleCASConflict = errors.New("schedule update kept conflicting")
+var ErrScheduleCASConflict = errors.New("schedule update kept conflicting")
 
 func cloneTasks(in []Task) []Task {
 	if in == nil {
@@ -134,7 +134,7 @@ func mergeRunsDelta(base, target, fresh []ScheduleRun, tasks []Task) []ScheduleR
 			seen[tr.ID] = true
 		}
 	}
-	return trimRuns(out, tasks)
+	return TrimRuns(out, tasks)
 }
 
 func mergeFailureNoticeBookDelta(base, target, fresh failureNoticeBook) failureNoticeBook {
@@ -149,123 +149,123 @@ func mergeFailureNoticeBookDelta(base, target, fresh failureNoticeBook) failureN
 
 // saveRunsLocked persists sc.runs using row-revision CAS with conflict re-read and replay when supported.
 // Caller must hold sc.mu.
-func (s *Service) saveRunsLocked(ctx context.Context, sc *schedule) error {
-	st := s.store()
+func (c *Component) saveRunsLocked(ctx context.Context, sc *Schedule) error {
+	st := c.host.Store()
 	if st == nil {
 		return nil
 	}
 	cas, ok := st.(settingRevisionCAS)
 	if !ok {
-		err := st.PutSetting(ctx, runsKey, sc.runs)
-		s.observeStoreWriteErr(err)
+		err := st.PutSetting(ctx, RunsKey, sc.Runs)
+		c.host.ObserveStoreWriteErr(err)
 		return err
 	}
 	base := sc.persistedRuns
-	target := cloneRuns(sc.runs)
+	target := cloneRuns(sc.Runs)
 	cur := target
-	for range maxSettingCASAttempts {
-		newRev, saved, err := cas.CompareSettingRevision(ctx, runsKey, sc.runsRev, cur)
+	for range c.host.MaxSettingCASAttempts() {
+		newRev, saved, err := cas.CompareSettingRevision(ctx, RunsKey, sc.runsRev, cur)
 		if err != nil {
-			s.observeStoreWriteErr(err)
+			c.host.ObserveStoreWriteErr(err)
 			return err
 		}
 		if saved {
 			sc.runsRev = newRev
-			sc.runs = cur
+			sc.Runs = cur
 			sc.persistedRuns = cloneRuns(cur)
 			return nil
 		}
 		var fresh []ScheduleRun
-		freshRev, _, err := cas.SettingWithRevision(ctx, runsKey, &fresh)
+		freshRev, _, err := cas.SettingWithRevision(ctx, RunsKey, &fresh)
 		if err != nil {
 			return err
 		}
-		cur = mergeRunsDelta(base, target, fresh, sc.tasks)
+		cur = mergeRunsDelta(base, target, fresh, sc.Tasks)
 		sc.runsRev = freshRev
 	}
-	return errScheduleCASConflict
+	return ErrScheduleCASConflict
 }
 
 func wrapScheduleSaveErr(err error) error {
 	if errors.Is(err, db.ErrWriterLeaseLost) {
-		return errors.Join(errScheduleSave, err)
+		return errors.Join(ErrScheduleSave, err)
 	}
-	return errScheduleSave
+	return ErrScheduleSave
 }
 
 // saveTasksAndRunsCASLocked persists tasks (and optionally addedRuns atomically) via row-revision CAS,
 // re-reading and replaying the diff on revision conflict. Caller must hold sc.mu.
-func (s *Service) saveTasksAndRunsCASLocked(ctx context.Context, sc *schedule, cas settingRevisionCAS, tasks []Task, addedRuns []ScheduleRun) error {
+func (c *Component) saveTasksAndRunsCASLocked(ctx context.Context, sc *Schedule, cas settingRevisionCAS, tasks []Task, addedRuns []ScheduleRun) error {
 	baseTasks := sc.persistedTasks
 	targetTasks := cloneTasks(tasks)
 	curTasks := targetTasks
 	if len(addedRuns) > 0 {
 		batch, ok := cas.(settingBatchRevisionCAS)
 		if !ok {
-			return errScheduleSave
+			return ErrScheduleSave
 		}
 		baseRuns := sc.persistedRuns
-		targetRuns := trimRuns(append(slices.Clone(sc.runs), addedRuns...), curTasks)
+		targetRuns := TrimRuns(append(slices.Clone(sc.Runs), addedRuns...), curTasks)
 		curRuns := cloneRuns(targetRuns)
-		for range maxSettingCASAttempts {
+		for range c.host.MaxSettingCASAttempts() {
 			revs, saved, err := batch.CompareSettingsRevisions(ctx,
-				map[string]int64{tasksKey: sc.tasksRev, runsKey: sc.runsRev},
-				map[string]any{tasksKey: curTasks, runsKey: curRuns})
+				map[string]int64{TasksKey: sc.tasksRev, RunsKey: sc.runsRev},
+				map[string]any{TasksKey: curTasks, RunsKey: curRuns})
 			if err != nil {
-				s.observeStoreWriteErr(err)
-				s.logf("save tasks and intentional skips: %v", err)
+				c.host.ObserveStoreWriteErr(err)
+				c.host.Logf("save tasks and intentional skips: %v", err)
 				return wrapScheduleSaveErr(err)
 			}
 			if saved {
-				sc.tasksRev = revs[tasksKey]
-				sc.runsRev = revs[runsKey]
-				sc.tasks = curTasks
+				sc.tasksRev = revs[TasksKey]
+				sc.runsRev = revs[RunsKey]
+				sc.Tasks = curTasks
 				sc.persistedTasks = cloneTasks(curTasks)
-				sc.runs = curRuns
+				sc.Runs = curRuns
 				sc.persistedRuns = cloneRuns(curRuns)
 				return nil
 			}
 			var freshTasks []Task
-			freshTasksRev, _, err := cas.SettingWithRevision(ctx, tasksKey, &freshTasks)
+			freshTasksRev, _, err := cas.SettingWithRevision(ctx, TasksKey, &freshTasks)
 			if err != nil {
-				s.logf("reload tasks after conflict: %v", err)
-				return errScheduleSave
+				c.host.Logf("reload tasks after conflict: %v", err)
+				return ErrScheduleSave
 			}
 			var freshRuns []ScheduleRun
-			freshRunsRev, _, err := cas.SettingWithRevision(ctx, runsKey, &freshRuns)
+			freshRunsRev, _, err := cas.SettingWithRevision(ctx, RunsKey, &freshRuns)
 			if err != nil {
-				s.logf("reload schedule runs after conflict: %v", err)
-				return errScheduleSave
+				c.host.Logf("reload schedule runs after conflict: %v", err)
+				return ErrScheduleSave
 			}
 			curTasks = mergeTasksDelta(baseTasks, targetTasks, freshTasks)
 			curRuns = mergeRunsDelta(baseRuns, targetRuns, freshRuns, curTasks)
 			sc.tasksRev = freshTasksRev
 			sc.runsRev = freshRunsRev
 		}
-		return errScheduleSave
+		return ErrScheduleSave
 	}
 
-	for range maxSettingCASAttempts {
-		newRev, saved, err := cas.CompareSettingRevision(ctx, tasksKey, sc.tasksRev, curTasks)
+	for range c.host.MaxSettingCASAttempts() {
+		newRev, saved, err := cas.CompareSettingRevision(ctx, TasksKey, sc.tasksRev, curTasks)
 		if err != nil {
-			s.observeStoreWriteErr(err)
-			s.logf("save tasks: %v", err)
+			c.host.ObserveStoreWriteErr(err)
+			c.host.Logf("save tasks: %v", err)
 			return wrapScheduleSaveErr(err)
 		}
 		if saved {
 			sc.tasksRev = newRev
-			sc.tasks = curTasks
+			sc.Tasks = curTasks
 			sc.persistedTasks = cloneTasks(curTasks)
 			return nil
 		}
 		var freshTasks []Task
-		freshRev, _, err := cas.SettingWithRevision(ctx, tasksKey, &freshTasks)
+		freshRev, _, err := cas.SettingWithRevision(ctx, TasksKey, &freshTasks)
 		if err != nil {
-			s.logf("reload tasks after conflict: %v", err)
-			return errScheduleSave
+			c.host.Logf("reload tasks after conflict: %v", err)
+			return ErrScheduleSave
 		}
 		curTasks = mergeTasksDelta(baseTasks, targetTasks, freshTasks)
 		sc.tasksRev = freshRev
 	}
-	return errScheduleSave
+	return ErrScheduleSave
 }

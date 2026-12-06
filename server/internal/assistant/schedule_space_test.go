@@ -5,6 +5,8 @@ package assistant
 import (
 	"encoding/json"
 	"testing"
+
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
 )
 
 // An input-context preview with a topic_policy that is not one is refused as a bad request (400), not as the node's
@@ -38,8 +40,8 @@ func TestReadTopicPolicy(t *testing.T) {
 		if err := json.Unmarshal([]byte(c.body), &raw); err != nil {
 			t.Fatal(err)
 		}
-		task := Task{Repeat: repeatDaily, FreshEachRun: c.start}
-		err := readTopicPolicy(raw, &task)
+		task := schedule.Task{Repeat: schedule.RepeatDaily, FreshEachRun: c.start}
+		err := schedule.ReadTopicPolicy(raw, &task)
 		if (err != nil) != c.bad || task.FreshEachRun != c.out {
 			t.Errorf("%s: fresh %v, err %v", c.body, task.FreshEachRun, err)
 		}

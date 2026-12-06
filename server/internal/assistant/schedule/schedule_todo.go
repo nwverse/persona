@@ -1,4 +1,4 @@
-package assistant
+package schedule
 
 import (
 	"cmp"
@@ -11,6 +11,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
 // ScheduleTodoAssessment describes observable evidence, not acceptance of the work.
@@ -22,7 +23,7 @@ type ScheduleTodoAssessment struct {
 	Reason     string `json:"reason,omitempty"`
 }
 
-type scheduleTodoSnapshot struct {
+type ScheduleTodoSnapshot struct {
 	Answers       map[string]string `json:"answers,omitempty"`
 	Criteria      map[string]string `json:"criteria,omitempty"`
 	Report        string            `json:"report,omitempty"`
@@ -33,10 +34,10 @@ type scheduleTodoSnapshot struct {
 	// next check tells new work from waits and repeats by them (scheduledTodoWork).
 	Calls map[string][]string           `json:"calls,omitempty"`
 	At    time.Time                     `json:"at,omitzero"`
-	seen  map[string][]scheduleToolCall // the latest turns' calls as read, for comparing; not kept
+	Seen  map[string][]ScheduleToolCall `json:"-"` // the latest turns' calls as read, for comparing; not kept
 }
 
-func (v scheduleTodoSnapshot) validate() error {
+func (v ScheduleTodoSnapshot) validate() error {
 	// Check decoded strings: literal backslash-u0000 text is valid JSONB.
 	for _, entries := range []map[string]string{v.Answers, v.Criteria} {
 		for key, value := range entries {
@@ -57,10 +58,10 @@ func (v scheduleTodoSnapshot) validate() error {
 }
 
 // Kept with the schedule, not just the capped, shared run history.
-type scheduleTodoProgress struct {
+type ScheduleTodoProgress struct {
 	Run        string                 `json:"run"`
 	At         time.Time              `json:"at"`
-	Snapshot   scheduleTodoSnapshot   `json:"snapshot"`
+	Snapshot   ScheduleTodoSnapshot   `json:"snapshot"`
 	Assessment ScheduleTodoAssessment `json:"assessment"`
 	NoProgress int                    `json:"no_progress"`
 	// Since: when the evidence the streak's first no-progress run compared with was read; Calls: the tool calls its
@@ -78,7 +79,7 @@ func bindScheduleTodo(t *Task, id *string) error {
 		return nil
 	}
 	value := strings.TrimSpace(*id)
-	if value != "" && t.Repeat == repeatOnce {
+	if value != "" && t.Repeat == RepeatOnce {
 		return errors.New("todo_id progress tracking requires a recurring schedule")
 	}
 	if t.TodoID != value {
@@ -87,7 +88,7 @@ func bindScheduleTodo(t *Task, id *string) error {
 	return nil
 }
 
-func scheduledTodoAdvanced(before, after scheduleTodoSnapshot) bool {
+func ScheduledTodoAdvanced(before, after ScheduleTodoSnapshot) bool {
 	globalUnknown := before.GlobalUnknown || (before.Unknown && len(before.Unreadable) == 0)
 	for agent, answer := range after.Answers {
 		old, known := before.Answers[agent]
@@ -103,7 +104,7 @@ func scheduledTodoAdvanced(before, after scheduleTodoSnapshot) bool {
 	return after.Report != "" && after.Report != before.Report && (before.Report != "" || !globalUnknown)
 }
 
-func retainTodoEvidence(before, after scheduleTodoSnapshot) scheduleTodoSnapshot {
+func RetainTodoEvidence(before, after ScheduleTodoSnapshot) ScheduleTodoSnapshot {
 	out := after
 	// A failed read must not replace a previously readable baseline with an unknown one.
 	out.Unknown = before.Unknown && after.Unknown
@@ -132,20 +133,20 @@ func retainTodoEvidence(before, after scheduleTodoSnapshot) scheduleTodoSnapshot
 // only a repeat when its time says it came before the last check.
 const scheduleCallsKept = 64
 
-// scheduleToolCall is one tool call of an Agent's latest turn as a check reads it.
-type scheduleToolCall struct {
+// ScheduleToolCall is one tool call of an Agent's latest turn as a check reads it.
+type ScheduleToolCall struct {
 	at   time.Time
 	key  string // its name and input, hashed: the same command again has the same key
 	wait bool   // it waits, polls or checks CI (activityCall)
 }
 
-// newScheduleToolCall is a call made at at, named key (scheduleCallKey); wait: it waits, polls or checks CI.
-func newScheduleToolCall(at time.Time, key string, wait bool) scheduleToolCall {
-	return scheduleToolCall{at: at, key: key, wait: wait}
+// NewScheduleToolCall is a call made at at, named key (scheduleCallKey); wait: it waits, polls or checks CI.
+func NewScheduleToolCall(at time.Time, key string, wait bool) ScheduleToolCall {
+	return ScheduleToolCall{at: at, key: key, wait: wait}
 }
 
-// scheduleCallKeys are the distinct keys of calls, the latest last, at most scheduleCallsKept; nil for none.
-func scheduleCallKeys(calls []scheduleToolCall) []string {
+// ScheduleCallKeys are the distinct keys of calls, the latest last, at most scheduleCallsKept; nil for none.
+func ScheduleCallKeys(calls []ScheduleToolCall) []string {
 	var out []string
 	seen := map[string]bool{}
 	for i := len(calls) - 1; i >= 0 && len(out) < scheduleCallsKept; i-- {
@@ -168,12 +169,12 @@ type scheduleWork struct {
 // scheduledTodoWork is the tool work in after (its Agents' latest turns as read) since the baseline before was read at
 // since. A call without a time, or from before since, belongs to the baseline: it is no new call, and a call like it
 // later is a repeat. Without since nothing can be told apart, and nothing counts.
-func scheduledTodoWork(before, after scheduleTodoSnapshot, since time.Time) scheduleWork {
+func scheduledTodoWork(before, after ScheduleTodoSnapshot, since time.Time) scheduleWork {
 	var w scheduleWork
 	if since.IsZero() {
 		return w
 	}
-	for agent, calls := range after.seen {
+	for agent, calls := range after.Seen {
 		old := map[string]bool{}
 		for _, k := range before.Calls[agent] {
 			old[k] = true
@@ -198,7 +199,7 @@ func scheduledTodoWork(before, after scheduleTodoSnapshot, since time.Time) sche
 
 // scheduleSince is when the evidence of baseline was read: its own time, or (written before snapshots kept one) the
 // time of the run that left it.
-func scheduleSince(baseline scheduleTodoSnapshot, run time.Time) time.Time {
+func scheduleSince(baseline ScheduleTodoSnapshot, run time.Time) time.Time {
 	if !baseline.At.IsZero() {
 		return baseline.At
 	}
@@ -211,10 +212,10 @@ func scheduleWorkingReason(l i18n.Lang, loc *time.Location, since, now time.Time
 		"since": scheduleClock(loc, since, now), "at": scheduleClock(loc, w.latest, now)})
 }
 
-// scheduleEvidence is a no-progress assessment's reason: since when nothing new was seen, and whether its Agents made
+// ScheduleEvidence is a no-progress assessment's reason: since when nothing new was seen, and whether its Agents made
 // no tool calls at all or only calls that waited or repeated. The owner's decision and the supervisor's signal
 // say the same, so neither quotes a run's summary (often "the work goes on fine") as the reason there is no progress.
-func scheduleEvidence(l i18n.Lang, loc *time.Location, since, now time.Time, calls int) string {
+func ScheduleEvidence(l i18n.Lang, loc *time.Location, since, now time.Time, calls int) string {
 	args := i18n.Args{"since": scheduleClock(loc, since, now)}
 	if calls == 0 {
 		return i18n.T(l, "assistant-schedule.todo_evidence_quiet", args)
@@ -240,12 +241,12 @@ func scheduleClock(loc *time.Location, t, now time.Time) string {
 // watchers see the conversation settle after the second answer, so that conversation's latest turn put one run's
 // reply on the other's to-do (#11553). Only a run in a conversation of its own, where nothing else goes and a run is
 // skipped rather than stacked on the last one, still falls back to the latest turn when its prompt is not on the page.
-func (s *Service) scheduledRunReply(ctx context.Context, task Task, run ScheduleRun) string {
+func (s *Component) scheduledRunReply(ctx context.Context, task Task, run ScheduleRun) string {
 	items, ok := s.taskStateItems(ctx, run.MachineID, run.SessionID)
 	if !ok {
 		return ""
 	}
-	if reply, found := runReply(items, task.stateRunKey); found || run.Conversation == "source" {
+	if reply, found := RunReply(items, task.StateRunKey); found || run.Conversation == "source" {
 		return reply
 	}
 	_, last := splitLastTurn(items)
@@ -253,11 +254,11 @@ func (s *Service) scheduledRunReply(ctx context.Context, task Task, run Schedule
 	return reply
 }
 
-// runReply is the reply in items to the prompt the hub sent for the run whose key is key (runKeyIn): the last reply
+// RunReply is the reply in items to the prompt the hub sent for the run whose key is key (runKeyIn): the last reply
 // after that prompt, up to the next message that opened a turn of its own. found says whether that prompt is in items;
 // with it, reply is "" when nothing answered it, or when its turn was not its own: the prompt was queued into another
 // turn, or another message was queued into its turn, and a reply after that answers both.
-func runReply(items []proto.Item, key string) (reply string, found bool) {
+func RunReply(items []proto.Item, key string) (reply string, found bool) {
 	if key == "" {
 		return "", false
 	}
@@ -288,57 +289,57 @@ func runReply(items []proto.Item, key string) (reply string, found bool) {
 	return reply, true
 }
 
-func (s *Service) finishScheduledTodo(ctx context.Context, task Task, run ScheduleRun) {
-	if task.TodoID == "" || task.Repeat == repeatOnce || run.ID == "" {
+func (s *Component) FinishScheduledTodo(ctx context.Context, task Task, run ScheduleRun) {
+	if task.TodoID == "" || task.Repeat == RepeatOnce || run.ID == "" {
 		return
 	}
-	var after scheduleTodoSnapshot
+	var after ScheduleTodoSnapshot
 	var active bool
-	if run.Status != runFailed {
-		after, active = s.scheduledTodoSnapshot(ctx, task, run)
+	if run.Status != RunFailed {
+		after, active = s.host.ScheduledTodoSnapshot(ctx, task, run)
 	}
 	reason := run.Error
 	if reason == "" {
 		reason = s.scheduledRunReply(ctx, task, run)
 	}
-	reason = clip(oneLine(strings.ReplaceAll(reason, "\x00", "")), 500)
-	sc, err := s.lockedSchedule(ctx)
+	reason = textfmt.Clip(textfmt.OneLine(strings.ReplaceAll(reason, "\x00", "")), 500)
+	sc, err := s.LockedSchedule(ctx)
 	if err != nil {
 		return
 	}
-	i := sc.indexLocked(task.ID)
-	j := slices.IndexFunc(sc.runs, func(r ScheduleRun) bool { return r.ID == run.ID })
-	if i < 0 || sc.tasks[i].TodoID != task.TodoID || sc.tasks[i].Repeat == repeatOnce {
-		sc.mu.Unlock()
+	i := sc.IndexLocked(task.ID)
+	j := slices.IndexFunc(sc.Runs, func(r ScheduleRun) bool { return r.ID == run.ID })
+	if i < 0 || sc.Tasks[i].TodoID != task.TodoID || sc.Tasks[i].Repeat == RepeatOnce {
+		sc.Mu.Unlock()
 		return
 	}
 	evicted := j < 0
 	if evicted {
 		// The watcher still owns the original identity even after unrelated runs evicted its row.
-		sc.runs = append(sc.runs, run)
-		sc.runs = trimRuns(sc.runs, sc.tasks)
-		j = len(sc.runs) - 1
+		sc.Runs = append(sc.Runs, run)
+		sc.Runs = TrimRuns(sc.Runs, sc.Tasks)
+		j = len(sc.Runs) - 1
 	}
-	cur := sc.tasks[i]
-	failed := run.Status == runFailed || sc.runs[j].Status == runFailed
+	cur := sc.Tasks[i]
+	failed := run.Status == RunFailed || sc.Runs[j].Status == RunFailed
 	if failed {
-		sc.runs[j].Status = runFailed
-		sc.runs[j].TodoProgress = &ScheduleTodoAssessment{TodoID: task.TodoID, State: "not_run", Reason: reason}
+		sc.Runs[j].Status = RunFailed
+		sc.Runs[j].TodoProgress = &ScheduleTodoAssessment{TodoID: task.TodoID, State: "not_run", Reason: reason}
 	} else if old := cur.TodoProgress; old != nil && old.Run == run.ID && old.Assessment.State != "" {
 		// Recover a history write that failed after the schedule's assessment was durable.
 		result := old.Assessment
-		sc.runs[j].TodoProgress = &result
+		sc.Runs[j].TodoProgress = &result
 	}
-	if sc.runs[j].TodoProgress == nil || sc.runs[j].TodoProgress.State == "pending" || sc.runs[j].TodoProgress.State == "error" {
+	if sc.Runs[j].TodoProgress == nil || sc.Runs[j].TodoProgress.State == "pending" || sc.Runs[j].TodoProgress.State == "error" {
 		result := ScheduleTodoAssessment{TodoID: task.TodoID, State: "no_progress", Reason: reason}
-		progress := scheduleTodoProgress{Run: run.ID, At: run.At, Snapshot: after}
-		before := task.todoBefore
+		progress := ScheduleTodoProgress{Run: run.ID, At: run.At, Snapshot: after}
+		before := task.TodoBefore
 		// The first run since the link only sets the baseline: compared with what was there just before it was sent,
 		// it would judge only its own few seconds, and an Agent at work rarely writes in those (#11587).
 		first := cur.TodoProgress == nil
 		var since time.Time // when the baseline's evidence was read: tool calls after it are new
 		if old := cur.TodoProgress; old != nil {
-			oldIndex := slices.IndexFunc(sc.runs, func(r ScheduleRun) bool { return r.ID == old.Run })
+			oldIndex := slices.IndexFunc(sc.Runs, func(r ScheduleRun) bool { return r.ID == old.Run })
 			if old.At.After(run.At) || old.Run != run.ID && old.At.Equal(run.At) &&
 				(evicted || oldIndex < 0 || j < oldIndex) {
 				result.State = "superseded"
@@ -368,7 +369,7 @@ func (s *Service) finishScheduledTodo(ctx context.Context, task Task, run Schedu
 				before = &baseline
 			}
 		}
-		lang, loc := s.lang(ctx), s.location(ctx)
+		lang, loc := s.host.Lang(ctx), s.host.Location(ctx)
 		var work scheduleWork
 		if !first && before != nil {
 			work = scheduledTodoWork(*before, after, since)
@@ -387,14 +388,14 @@ func (s *Service) finishScheduledTodo(ctx context.Context, task Task, run Schedu
 			restart()
 		case before == nil:
 			result.State = "unknown"
-		case scheduledTodoAdvanced(*before, after):
+		case ScheduledTodoAdvanced(*before, after):
 			result.State = "progress"
 			restart()
 		case work.work > 0:
 			// Tool calls that are neither waits nor repeats: the Agent works, though it has not written yet.
 			result.State, result.Reason = "working", scheduleWorkingReason(lang, loc, since, run.At, work)
 			restart()
-		case before.Unknown || after.Unknown || task.todoBefore != nil && task.todoBefore.Unknown:
+		case before.Unknown || after.Unknown || task.TodoBefore != nil && task.TodoBefore.Unknown:
 			result.State = "unknown"
 		default:
 			if progress.NoProgress == 0 || progress.Since.IsZero() {
@@ -406,92 +407,92 @@ func (s *Service) finishScheduledTodo(ctx context.Context, task Task, run Schedu
 			progress.NoProgress++
 			progress.Calls += work.calls
 			// What was seen, not the run's own summary, which often says the work goes on fine.
-			result.Reason = scheduleEvidence(lang, loc, progress.Since, run.At, progress.Calls)
+			result.Reason = ScheduleEvidence(lang, loc, progress.Since, run.At, progress.Calls)
 		}
 		if result.State == "no_progress" && progress.NoProgress >= 2 && progress.EscalationRun == "" {
 			progress.EscalationRun = run.ID
 		}
 		if before != nil {
-			progress.Snapshot = retainTodoEvidence(*before, after)
+			progress.Snapshot = RetainTodoEvidence(*before, after)
 		}
 		result.NoProgress = progress.NoProgress
 		if result.Reason == "" {
-			result.Reason = i18n.T(s.lang(ctx), "assistant-schedule.todo_no_evidence")
+			result.Reason = i18n.T(s.host.Lang(ctx), "assistant-schedule.todo_no_evidence")
 		}
 		if result.State == "unknown" {
-			result.Reason = i18n.T(s.lang(ctx), "assistant-schedule.todo_unknown", i18n.Args{"reason": result.Reason})
+			result.Reason = i18n.T(s.host.Lang(ctx), "assistant-schedule.todo_unknown", i18n.Args{"reason": result.Reason})
 		}
 		progress.Assessment = result
-		tasks := slices.Clone(sc.tasks)
+		tasks := slices.Clone(sc.Tasks)
 		if result.State != "superseded" {
 			tasks[i].TodoProgress = &progress
 		}
 		if err = progress.Snapshot.validate(); err == nil {
-			err = s.saveLocked(sc, tasks)
+			err = s.SaveLocked(sc, tasks)
 		}
 		if err != nil {
-			sc.mu.Unlock()
+			sc.Mu.Unlock()
 			s.scheduledTodoSaveFailed(ctx, task, run, err, nil)
 			return
 		}
-		sc.runs[j].TodoProgress = &result
+		sc.Runs[j].TodoProgress = &result
 	}
-	result := *sc.runs[j].TodoProgress
-	if s.store() != nil {
+	result := *sc.Runs[j].TodoProgress
+	if s.host.Store() != nil {
 		err = s.saveRunsLocked(ctx, sc)
 	}
-	cur = sc.tasks[i]
-	sc.mu.Unlock()
+	cur = sc.Tasks[i]
+	sc.Mu.Unlock()
 	if err != nil {
 		s.scheduledTodoSaveFailed(ctx, task, run, err, &result)
 		// The task's assessment is durable even if its history write failed.
 	}
-	s.broadcastSchedule()
+	s.BroadcastSchedule()
 	if result.State != "no_progress" || !cur.Enabled || cur.TodoProgress == nil || cur.TodoProgress.Run != run.ID {
 		return
 	}
-	s.escalateScheduledTodo(ctx, cur, run, result)
+	s.EscalateScheduledTodo(ctx, cur, run, result)
 }
 
-func (s *Service) scheduledTodoSaveFailed(ctx context.Context, task Task, run ScheduleRun, cause error, committed *ScheduleTodoAssessment) {
-	s.logf("task %s run %s: save to-do progress: %v", task.ID, run.ID, cause)
-	detail := i18n.T(s.lang(ctx), "assistant-schedule.todo_save_failed", i18n.Args{
-		"name": task.labelIn(s.lang(ctx)), "error": strings.ReplaceAll(cause.Error(), "\x00", ""),
+func (s *Component) scheduledTodoSaveFailed(ctx context.Context, task Task, run ScheduleRun, cause error, committed *ScheduleTodoAssessment) {
+	s.host.Logf("task %s run %s: save to-do progress: %v", task.ID, run.ID, cause)
+	detail := i18n.T(s.host.Lang(ctx), "assistant-schedule.todo_save_failed", i18n.Args{
+		"name": task.LabelIn(s.host.Lang(ctx)), "error": strings.ReplaceAll(cause.Error(), "\x00", ""),
 	})
-	if sc, err := s.lockedSchedule(ctx); err == nil {
-		if j := slices.IndexFunc(sc.runs, func(r ScheduleRun) bool { return r.ID == run.ID }); j >= 0 {
+	if sc, err := s.LockedSchedule(ctx); err == nil {
+		if j := slices.IndexFunc(sc.Runs, func(r ScheduleRun) bool { return r.ID == run.ID }); j >= 0 {
 			result := ScheduleTodoAssessment{TodoID: task.TodoID, State: "error", Reason: detail}
 			if committed != nil {
 				result = *committed
 			}
-			sc.runs[j].TodoProgress = &result
-			if s.store() != nil {
+			sc.Runs[j].TodoProgress = &result
+			if s.host.Store() != nil {
 				if err := s.saveRunsLocked(ctx, sc); err != nil {
-					s.logf("task %s run %s: save progress error: %v", task.ID, run.ID, err)
+					s.host.Logf("task %s run %s: save progress error: %v", task.ID, run.ID, err)
 				}
 			}
 		}
-		sc.mu.Unlock()
+		sc.Mu.Unlock()
 	}
-	s.broadcastSchedule()
-	s.signalScheduledTodoSaveFailed(task, run, detail)
+	s.BroadcastSchedule()
+	s.host.SignalScheduledTodoSaveFailed(task, run, detail)
 }
 
-func (s *Service) escalateScheduledTodo(ctx context.Context, task Task, run ScheduleRun, result ScheduleTodoAssessment) {
-	progress, ok := s.raiseScheduledTodo(ctx, task, run, result)
+func (s *Component) EscalateScheduledTodo(ctx context.Context, task Task, run ScheduleRun, result ScheduleTodoAssessment) {
+	progress, ok := s.host.RaiseScheduledTodo(ctx, task, run, result)
 	if !ok {
 		return
 	}
-	sc, err := s.lockedSchedule(ctx)
+	sc, err := s.LockedSchedule(ctx)
 	if err != nil {
 		return
 	}
-	defer sc.mu.Unlock()
-	if i := sc.indexLocked(task.ID); i >= 0 && sc.tasks[i].TodoProgress != nil && sc.tasks[i].TodoProgress.Run == run.ID {
-		tasks := slices.Clone(sc.tasks)
+	defer sc.Mu.Unlock()
+	if i := sc.IndexLocked(task.ID); i >= 0 && sc.Tasks[i].TodoProgress != nil && sc.Tasks[i].TodoProgress.Run == run.ID {
+		tasks := slices.Clone(sc.Tasks)
 		tasks[i].TodoProgress = &progress
-		if err := s.saveLocked(sc, tasks); err != nil {
-			s.logf("task %s: save no-progress escalation: %v", task.ID, err)
+		if err := s.SaveLocked(sc, tasks); err != nil {
+			s.host.Logf("task %s: save no-progress escalation: %v", task.ID, err)
 		}
 	}
 }

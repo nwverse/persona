@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/wire"
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -254,18 +255,18 @@ func inboxPostText(text string) (body, summary string) {
 // last_text is a line cut at 200 characters, kept only when the reply cannot be read). A run that failed or answered
 // nothing puts nothing there (the failure is told as ever).
 func (s *Service) inboxPostEvery(ctx context.Context, machine, session string) {
-	sc, err := s.lockedSchedule(ctx)
+	sc, err := s.schedule().LockedSchedule(ctx)
 	if err != nil {
 		return
 	}
-	var task *Task
-	for i := range sc.tasks {
-		if t := sc.tasks[i]; t.inboxEvery() && (t.RunSessionID == session || t.SessionID == session) {
+	var task *schedule.Task
+	for i := range sc.Tasks {
+		if t := sc.Tasks[i]; t.InboxEvery() && (t.RunSessionID == session || t.SessionID == session) {
 			task = &t
 			break
 		}
 	}
-	sc.mu.Unlock()
+	sc.Mu.Unlock()
 	if task == nil || !s.inboxPostOn(ctx) {
 		return
 	}
@@ -278,7 +279,7 @@ func (s *Service) inboxPostEvery(ctx context.Context, machine, session string) {
 		text = wire.AssistantCardText(answer) // a view block as the words it falls back to, as last_text has it
 	}
 	reason := i18n.T(s.inbox.userLang(), "assistant-inbox_post.every_reason")
-	if _, err := s.postToInbox(ctx, machine, session, inboxPostArgs{Title: task.labelIn(s.inbox.userLang()),
+	if _, err := s.postToInbox(ctx, machine, session, inboxPostArgs{Title: task.LabelIn(s.inbox.userLang()),
 		Summary: text, Tier: TierFYI, Reason: reason}, time.Now()); err != nil {
 		s.logf("task %s: Inbox row: %v", task.ID, err)
 	}
