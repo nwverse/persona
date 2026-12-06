@@ -114,28 +114,28 @@ func DefaultSafetyWindow(kind TargetKind) instant.Span {
 	return instant.ParseMinutes(followCounterpartyMinutes)
 }
 
-// TaskID identifies a task referenced by a follow subscription or terminal event.
-// The zero TaskID is empty and invalid; ParseTaskID produces only non-empty bounded identifiers.
-type TaskID struct{ taskID string }
+// TaskRef identifies a task referenced by a follow subscription or terminal event.
+// The zero TaskRef is empty and invalid; ParseTaskRef produces only non-empty bounded identifiers.
+type TaskRef struct{ taskRef string }
 
-// ParseTaskID validates and constructs a TaskID.
-func ParseTaskID(raw string) (out outcome.Of[TaskID, Fail]) {
+// ParseTaskRef validates and constructs a TaskRef.
+func ParseTaskRef(raw string) (out outcome.Of[TaskRef, Fail]) {
 	s := strings.TrimSpace(raw)
 	if s == "" || len(s) > identifierMaxBytes || strings.ContainsFunc(s, isUnsafeIdentifierRune) {
 		return out.Err(invalidValue("inboxfollow.task.invalid", "task"))
 	}
-	return out.Ok(TaskID{taskID: s})
+	return out.Ok(TaskRef{taskRef: s})
 }
 
 // Wire returns the raw task identifier for adapters.
-func (t TaskID) Wire() string { return t.taskID }
+func (t TaskRef) Wire() string { return t.taskRef }
 
 // Equal reports whether t and other name the same task.
-func (t TaskID) Equal(other TaskID) bool {
-	if t.taskID == "" || other.taskID == "" {
-		defect.Raise("inboxfollow.TaskID.Equal", "the zero TaskID")
+func (t TaskRef) Equal(other TaskRef) bool {
+	if t.taskRef == "" || other.taskRef == "" {
+		defect.Raise("inboxfollow.TaskRef.Equal", "the zero TaskRef")
 	}
-	return t.taskID == other.taskID
+	return t.taskRef == other.taskRef
 }
 
 // ExternalRef identifies an external entity reference awaited by an external-entity follow.
@@ -208,7 +208,9 @@ func TaskEventKindDone() TaskEventKind { return TaskEventKind{taskEventKind: tas
 func TaskEventKindCancelled() TaskEventKind { return TaskEventKind{taskEventKind: taskEventCancelled} }
 
 // TaskEventKindFailedStart marks a task whose execution failed to start.
-func TaskEventKindFailedStart() TaskEventKind { return TaskEventKind{taskEventKind: taskEventFailedStart} }
+func TaskEventKindFailedStart() TaskEventKind {
+	return TaskEventKind{taskEventKind: taskEventFailedStart}
+}
 
 // ParseTaskEventKind decodes a terminal event kind token.
 func ParseTaskEventKind(raw string) (out outcome.Of[TaskEventKind, Fail]) {
@@ -286,10 +288,10 @@ func ParseEventStamp(raw string) EventStamp {
 // The zero DedupKey is empty and represents no previously recorded terminal event.
 type DedupKey struct{ dedupKey string }
 
-// NewTaskEventDedupKey builds a collision-free idempotency key for (taskID, kind, stamp).
-func NewTaskEventDedupKey(taskID TaskID, kind TaskEventKind, stamp EventStamp) DedupKey {
-	if taskID.taskID == "" {
-		defect.Raise("inboxfollow.NewTaskEventDedupKey", "the zero TaskID")
+// NewTaskEventDedupKey builds a collision-free idempotency key for (taskRef, kind, stamp).
+func NewTaskEventDedupKey(taskRef TaskRef, kind TaskEventKind, stamp EventStamp) DedupKey {
+	if taskRef.taskRef == "" {
+		defect.Raise("inboxfollow.NewTaskEventDedupKey", "the zero TaskRef")
 	}
 	kindToken := ""
 	switch kind.taskEventKind {
@@ -307,7 +309,7 @@ func NewTaskEventDedupKey(taskID TaskID, kind TaskEventKind, stamp EventStamp) D
 		token = "0"
 	}
 	return DedupKey{
-		dedupKey: "task:" + strconv.Itoa(len(taskID.taskID)) + ":" + taskID.taskID + ":" + kindToken + ":" + token,
+		dedupKey: "task:" + strconv.Itoa(len(taskRef.taskRef)) + ":" + taskRef.taskRef + ":" + kindToken + ":" + token,
 	}
 }
 
@@ -331,15 +333,15 @@ func (d DedupKey) Equal(other DedupKey) bool {
 // The zero Target is invalid and every method raises a defect on it.
 type Target struct {
 	kind        TargetKind
-	taskID      opt.Option[TaskID]
+	taskRef     opt.Option[TaskRef]
 	externalRef opt.Option[ExternalRef]
 }
 
 // NewTarget validates target kind and references, inferring task or external_entity when kind is omitted.
-func NewTarget(kind opt.Option[TargetKind], taskID opt.Option[TaskID], externalRef opt.Option[ExternalRef]) (out outcome.Of[Target, Fail]) {
-	hasTask := opt.Fold(taskID, func(id TaskID) bool {
-		if id.taskID == "" {
-			defect.Raise("inboxfollow.NewTarget", "the zero TaskID")
+func NewTarget(kind opt.Option[TargetKind], taskRef opt.Option[TaskRef], externalRef opt.Option[ExternalRef]) (out outcome.Of[Target, Fail]) {
+	hasTask := opt.Fold(taskRef, func(id TaskRef) bool {
+		if id.taskRef == "" {
+			defect.Raise("inboxfollow.NewTarget", "the zero TaskRef")
 		}
 		return true
 	}, func() bool { return false })
@@ -388,12 +390,12 @@ func NewTarget(kind opt.Option[TargetKind], taskID opt.Option[TaskID], externalR
 	default:
 		defect.Raise("inboxfollow.NewTarget", "the zero TargetKind")
 	}
-	return out.Ok(Target{kind: resolved, taskID: taskID, externalRef: externalRef})
+	return out.Ok(Target{kind: resolved, taskRef: taskRef, externalRef: externalRef})
 }
 
 // TargetVisitor receives a Target's kind and optional reference.
 type TargetVisitor interface {
-	VisitTarget(kind TargetKind, taskID opt.Option[TaskID], externalRef opt.Option[ExternalRef])
+	VisitTarget(kind TargetKind, taskRef opt.Option[TaskRef], externalRef opt.Option[ExternalRef])
 }
 
 // Accept visits t's kind and reference.
@@ -401,7 +403,7 @@ func (t Target) Accept(v TargetVisitor) {
 	if t.kind.targetKind == 0 {
 		defect.Raise("inboxfollow.Target.Accept", "the zero Target")
 	}
-	v.VisitTarget(t.kind, t.taskID, t.externalRef)
+	v.VisitTarget(t.kind, t.taskRef, t.externalRef)
 }
 
 // IsTask reports whether t subscribes to a confirmed task.
@@ -428,18 +430,18 @@ func (t Target) IsExternalEntity() bool {
 	return t.kind.IsExternalEntity()
 }
 
-// MatchesTask reports whether t explicitly subscribes to taskID.
-func (t Target) MatchesTask(taskID TaskID) bool {
+// MatchesTask reports whether t explicitly subscribes to taskRef.
+func (t Target) MatchesTask(taskRef TaskRef) bool {
 	if t.kind.targetKind == 0 {
 		defect.Raise("inboxfollow.Target.MatchesTask", "the zero Target")
 	}
-	if taskID.taskID == "" {
-		defect.Raise("inboxfollow.Target.MatchesTask", "the zero TaskID")
+	if taskRef.taskRef == "" {
+		defect.Raise("inboxfollow.Target.MatchesTask", "the zero TaskRef")
 	}
 	if !t.kind.IsTask() {
 		return false
 	}
-	return opt.Fold(t.taskID, func(id TaskID) bool { return id.Equal(taskID) }, func() bool { return false })
+	return opt.Fold(t.taskRef, func(id TaskRef) bool { return id.Equal(taskRef) }, func() bool { return false })
 }
 
 // ClampCheckAt resolves and clamps a follow-up check time to [now+30m, now+14d],
