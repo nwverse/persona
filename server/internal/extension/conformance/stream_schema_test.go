@@ -21,9 +21,8 @@ func TestStreamContractsDoNotActivateRuntime(t *testing.T) {
 	}
 	// inbox_group_state is intentionally active: the manager accepts grouped read/replied state and fallback
 	// assignments to handled events. tool_images is too (#8484), and tool_views carries out-of-band views from
-	// connector tool answers (#14730). release_entities enables verified cross-source release correlation.
-	// Other runtime capabilities remain contract-only.
-	if !reflect.DeepEqual(extension.HubCapabilities(), []string{extension.HubInboxGroup, extension.HubInboxGroupState, extension.HubToolImages, extension.HubToolViews, extension.HubReleaseEntities}) {
+	// connector tool answers (#14730). Other runtime capabilities remain contract-only.
+	if !reflect.DeepEqual(extension.HubCapabilities(), []string{extension.HubInboxGroup, extension.HubInboxGroupState, extension.HubToolImages, extension.HubToolViews}) {
 		t.Fatalf("hub capabilities changed without an intentional runtime rollout: %v", extension.HubCapabilities())
 	}
 	for _, dir := range []string{"", "invalid"} {

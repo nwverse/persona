@@ -434,7 +434,7 @@ func (c *Connector) knownReplyMessageChat(replyTo string) (chatID string, exclud
 		matched     bool
 	)
 	for thread, thing := range c.inboxThings {
-		if releaseMessageID(strings.TrimSpace(thing.Last)) != releaseMessageID(replyTo) {
+		if strings.TrimSpace(thing.Last) != replyTo {
 			continue
 		}
 		cid, valid := chatIDFromThread(thread)
@@ -505,7 +505,7 @@ func (c *Connector) knownReplyMessage(replyTo string) (chatID, preview string, o
 	c.inboxMu.Lock()
 	defer c.inboxMu.Unlock()
 	for thread, thing := range c.inboxThings {
-		if releaseMessageID(strings.TrimSpace(thing.Last)) != releaseMessageID(replyTo) {
+		if strings.TrimSpace(thing.Last) != replyTo {
 			continue
 		}
 		if cid, valid := chatIDFromThread(thread); valid && cid != "" {

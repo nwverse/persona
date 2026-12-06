@@ -150,8 +150,6 @@ type HubInfo struct {
 // Hub capabilities (HubInfo.Capabilities).
 const (
 	HubInboxGroup = "inbox_group"
-	// HubReleaseEntities accepts verified release references and explicit same-source legacy threads.
-	HubReleaseEntities = "release_entities"
 	// HubInboxGroupState: the hub also takes a grouped conversation's read and replied state for its events (a thing
 	// with an empty batch and the event's id), and a fallback plan's messages for events already handled
 	// (docs/assistant/inbox.md "Following up"). It is listed in HubCapabilities.
@@ -166,7 +164,7 @@ const (
 
 // HubCapabilities are this hub's.
 func HubCapabilities() []string {
-	return []string{HubInboxGroup, HubInboxGroupState, HubToolImages, HubToolViews, HubReleaseEntities}
+	return []string{HubInboxGroup, HubInboxGroupState, HubToolImages, HubToolViews}
 }
 
 // ExtensionInfo is the plugin as the hub installed it.
