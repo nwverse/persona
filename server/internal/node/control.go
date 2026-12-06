@@ -834,8 +834,9 @@ func (n *Node) workspaceFor(ctx context.Context, launch host.Launcher, cwd strin
 			map[string]any{"detail": detail, "engine": kind, "reason": reason})
 	}
 	base := filepath.Base(cwd)
+	made := ordinarySpaceLabel(base, cwd) // what classic herdr labels a workspace made for cwd: base, unless that is "~"
 	for _, w := range wss {
-		if w.Label == base && !homeSpaceCandidate(launch, w) { // never the home space (panes_home.go), whatever the folder
+		if (w.Label == base || w.Label == made) && !homeSpaceCandidate(launch, w) { // never the home space (panes_home.go)
 			return w.ID, nil
 		}
 	}

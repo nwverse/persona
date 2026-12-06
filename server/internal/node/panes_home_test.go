@@ -3,8 +3,10 @@ package node
 import (
 	"context"
 	"errors"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"testing"
 
@@ -305,35 +307,125 @@ func TestHomeSpaceIsTheOwnServersTildeWorkspace(t *testing.T) {
 	}
 }
 
-// An Agent's start never lands in the home space, not even from a folder named "~" (workspaceFor reuses the workspace
-// named after the folder), and Open Terminal Here with no workspace (firstLaunchSpace) never picks it either.
+// An Agent's start never lands in the home space, not even from a folder named "~": workspaceFor never picks it, and the
+// workspace a start (newTab's createStartSpaceWithDir) or Open Terminal Here (newShellSpace) then makes for that folder
+// is labelled "<parent>/~", never "~" (ordinarySpaceLabel), so it never becomes a home space candidate: the listing's
+// role stays on the home space, and the next start in that folder finds the new workspace again. Open Terminal Here
+// with no workspace (firstLaunchSpace) never picks the home space either.
 func TestAutomaticPlacementLeavesTheHomeSpaceOut(t *testing.T) {
 	streamingHerdr()
 	n, f, home := herdrNode(t)
+	ctx := context.Background()
 	proj := mkdir(t, filepath.Join(home, "proj"))
 	tilde := mkdir(t, filepath.Join(home, "~"))
+	realTilde, _ := filepath.EvalSymlinks(tilde)
+	made := filepath.Join(filepath.Base(filepath.Dir(realTilde)), "~") // what the folder's new workspace is called
+	created := func() []string {
+		var labels []string
+		for _, c := range f.calls() {
+			if c.Method == "workspace.create" {
+				labels = append(labels, str(c.Params["label"]))
+			}
+		}
+		return labels
+	}
 	f.reply("workspace.list", map[string]any{"workspaces": []any{map[string]any{"workspace_id": "w1", "label": "~"},
 		map[string]any{"workspace_id": "w2", "label": "proj"}}})
 	launch := n.hosts.Get(host.Herdr).(host.Launcher)
 	for cwd, want := range map[string]string{tilde: "", proj: "w2"} {
-		if ws, err := n.workspaceFor(context.Background(), launch, cwd); err != nil || ws != want {
+		if ws, err := n.workspaceFor(ctx, launch, cwd); err != nil || ws != want {
 			t.Errorf("workspaceFor(%s) = %q, %v; want %q", cwd, ws, err, want)
 		}
 	}
+	f.reset()
+	if _, err := createStartSpaceWithDir(ctx, launch, n.dir, tilde, filepath.Base(tilde)); err != nil {
+		t.Fatal(err)
+	}
+	if got := created(); !slices.Equal(got, []string{made}) {
+		t.Errorf("a start in the ~ folder made workspaces %q, want %q", got, made)
+	}
 
 	f.reply("session.snapshot", snapshot([]any{map[string]any{"workspace_id": "w1", "label": "~", "number": 1}}, nil, nil, nil))
-	if err := n.refreshHosts(context.Background()); err != nil {
+	if err := n.refreshHosts(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if ws := n.firstLaunchSpace(host.Herdr); ws != "" {
 		t.Errorf("firstLaunchSpace = %q with only the home space", ws)
 	}
+	f.reply("workspace.create", map[string]any{"workspace": map[string]any{"workspace_id": "w2"},
+		"tab": map[string]any{"tab_id": "w2:t1"}, "root_pane": map[string]any{"pane_id": "w2:p1"}})
+	f.reset()
+	if res, err := request(t, n, "panes.new", map[string]any{"kind": host.Herdr, "cwd": tilde}); err != nil || res["pane"] != "w2:p1" {
+		t.Fatalf("Open Terminal Here in the ~ folder = %v, %v", res, err)
+	}
+	if got := created(); !slices.Equal(got, []string{made}) {
+		t.Errorf("Open Terminal Here in the ~ folder made workspaces %q, want %q", got, made)
+	}
+
 	f.reply("session.snapshot", snapshot([]any{map[string]any{"workspace_id": "w1", "label": "~", "number": 1},
-		map[string]any{"workspace_id": "w2", "label": "docs", "number": 2}}, nil, nil, nil))
-	if err := n.refreshHosts(context.Background()); err != nil {
+		map[string]any{"workspace_id": "w2", "label": made, "number": 2, "cwd": realTilde}}, nil, nil, nil))
+	f.reply("workspace.list", map[string]any{"workspaces": []any{map[string]any{"workspace_id": "w1", "label": "~"},
+		map[string]any{"workspace_id": "w2", "label": made}}})
+	if err := n.refreshHosts(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if ws := n.firstLaunchSpace(host.Herdr); ws != "w2" {
 		t.Errorf("firstLaunchSpace = %q, want w2", ws)
+	}
+	if ws, err := n.workspaceFor(ctx, launch, tilde); err != nil || ws != "w2" {
+		t.Errorf("the next start in the ~ folder: workspaceFor = %q, %v; want its own w2", ws, err)
+	}
+	list, err := n.listPanes(ctx)
+	if err != nil || len(list.Hosts) != 1 {
+		t.Fatalf("list: %+v, %v", list.Hosts, err)
+	}
+	roles := map[proto.PaneWorkspaceID]proto.PaneSpaceRole{}
+	for _, s := range list.Hosts[0].Workspaces {
+		roles[s.ID] = s.Role
+	}
+	if roles["w1"] != proto.PaneSpaceRoleHome || roles["w2"] != "" {
+		t.Errorf("roles = %v, want w1 home and w2 ordinary", roles)
+	}
+}
+
+// The workspace catalog (workspaces.list: the Agents workspace tree, the board, the task and composer pickers) has no
+// row for the home space, nor for another "~" workspace of the own server that could take over from it; every other
+// workspace keeps its row.
+func TestWorkspaceCatalogLeavesTheHomeSpaceOut(t *testing.T) {
+	streamingHerdr()
+	n, f, home := herdrNode(t)
+	cwd := mkdir(t, filepath.Join(home, "proj"))
+	snap := homeTestSpaces(cwd, true)
+	spaces := snap["snapshot"].(map[string]any)["workspaces"].([]any)
+	snap["snapshot"].(map[string]any)["workspaces"] = append(spaces,
+		map[string]any{"workspace_id": "w9", "label": "~", "number": 9}, map[string]any{"workspace_id": "w4", "label": "~/", "number": 4})
+	f.reply("session.snapshot", snap)
+	got, err := n.listWorkspaces(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	titles := map[string]string{}
+	for _, w := range got.Workspaces {
+		titles[w.ID] = w.Title
+	}
+	if want := map[string]string{"w1": "proj", "w2": "docs", "w4": "~/"}; !maps.Equal(titles, want) {
+		t.Errorf("catalog = %v, want %v", titles, want)
+	}
+}
+
+// A label the node gives a new workspace is never the home space's: a folder named "~" (or a task titled "~") gets its
+// parent folder's name in front; every other label is kept as it is.
+func TestOrdinarySpaceLabelIsNeverTheHomeSpaces(t *testing.T) {
+	for _, c := range []struct{ label, cwd, want string }{
+		{"proj", "/a/proj", "proj"},
+		{"~", "/a/code/~", "code/~"},
+		{"~", "/~", "/~"},
+		{"~", "", "/~"},
+		{" ~", "/a/ ~", " ~"},
+		{"", "/a", ""},
+	} {
+		if got := ordinarySpaceLabel(c.label, filepath.FromSlash(c.cwd)); got != filepath.FromSlash(c.want) {
+			t.Errorf("ordinarySpaceLabel(%q, %q) = %q, want %q", c.label, c.cwd, got, c.want)
+		}
 	}
 }

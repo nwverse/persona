@@ -18,9 +18,16 @@ func (h *herdrHost) CreateSlot(ctx context.Context, space, cwd, label string) (*
 	return h.CreateSlotEnv(ctx, space, cwd, label, nil)
 }
 
-// CreateSpaceEnv is CreateSpace whose first pane's shell starts with env added (host.EnvLauncher).
+// CreateSpaceEnv is CreateSpace whose first pane's shell starts with env added (host.EnvLauncher). The label is never
+// the home space's (ordinarySpaceLabel): only createHomeSpace makes that one.
 func (h *herdrHost) CreateSpaceEnv(ctx context.Context, cwd, label string, env []string) (*host.Created, error) {
-	c, err := h.c.WorkspaceCreate(ctx, cwd, label, env...)
+	c, err := h.c.WorkspaceCreate(ctx, cwd, ordinarySpaceLabel(label, cwd), env...)
+	return fromHerdrCreated("", c), err
+}
+
+// createHomeSpace makes the home space on the own server: the one workspace labelled homeSpaceLabel (panes_home.go).
+func (h *herdrHost) createHomeSpace(ctx context.Context, cwd string) (*host.Created, error) {
+	c, err := h.c.WorkspaceCreate(ctx, cwd, homeSpaceLabel)
 	return fromHerdrCreated("", c), err
 }
 

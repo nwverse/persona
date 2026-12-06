@@ -20,16 +20,33 @@ import (
 // shells, which the clients call My terminals. The node decides which workspace it is: on the computer's own classic
 // herdr server, the workspace labelled exactly "~" (the lowest id when several are). herdr-core, Orca and a named
 // herdr session never keep one: their workspace ids are qualified and a named session's labels carry its name in
-// front (sessionLabel). A folder's name is never "~" in practice, so an Agent's start, which reuses the workspace named
-// after its folder (workspaceFor), does not land there; it and the other automatic placements still leave it out.
-// The node makes it on first use, in the home folder and without focus, and never marks its panes persona_tab, so
-// "Close finished terminals" never takes them.
+// front (sessionLabel). The node labels no other workspace it makes "~", not even one for a folder named "~"
+// (ordinarySpaceLabel), and the automatic placements (an Agent's start through workspaceFor, firstLaunchSpace,
+// launchSpaceHolding) and the workspace catalog (workspaces.list) leave the home space out. The node makes it on first
+// use, in the home folder and without focus, and never marks its panes persona_tab, so "Close finished terminals" never
+// takes them.
 
 func init() { nodeRPC(nodeproto.MethodPanesHome, (*Node).openHomeShell) }
 
 // homeSpaceLabel is the home space's herdr label: what herdr's own sidebar shows for it. Clients never show it; they
 // read the listing's role.
 const homeSpaceLabel = "~"
+
+// ordinarySpaceLabel is label for a workspace the node makes on classic herdr for anything but the home space: label
+// as it is, unless it is exactly homeSpaceLabel (a folder named "~", a task titled "~"), which would make the new
+// workspace a home space candidate; then with the name of cwd's parent folder in front ("code/~", "/~" at the top), so
+// it stays an ordinary workspace and an Agent's next start in that folder finds it again (workspaceFor).
+func ordinarySpaceLabel(label, cwd string) string {
+	if label != homeSpaceLabel {
+		return label
+	}
+	sep := string(filepath.Separator)
+	parent := filepath.Base(filepath.Dir(filepath.Clean(cwd)))
+	if parent == sep || parent == "." {
+		parent = ""
+	}
+	return parent + sep + label
+}
 
 // homeSpaceCandidate says whether s, a workspace of host on, can be the home space: a workspace of the classic herdr
 // host's own server labelled exactly homeSpaceLabel.
@@ -84,7 +101,7 @@ func (n *Node) openHomeShell(ctx context.Context, p nodeproto.PanesHomeRequest) 
 	ws := homeSpaceAmong(h, snap.Spaces)
 	taken := map[string]bool{}
 	if ws == "" {
-		created, err := h.CreateSpace(ctx, home, homeSpaceLabel)
+		created, err := h.createHomeSpace(ctx, home)
 		if err != nil {
 			return proto.NewShellResult{}, hostFailure(ctx, "terminal_open_failed", err)
 		}

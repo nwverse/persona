@@ -133,6 +133,12 @@ func (n *Node) listWorkspaces(ctx context.Context) (proto.WorkspacesResponse, er
 			if s.ID == "" || seen[s.ID] {
 				continue
 			}
+			if homeSpaceCandidate(h, s) {
+				// The home space (or a "~" workspace that would take over from it) keeps the user's own shells, not a
+				// folder an Agent works in: no row, so the Agents workspace tree, the board and the task pickers neither
+				// show its "~" nor offer it, as the automatic placements leave it out (panes_home.go).
+				continue
+			}
 			seen[s.ID] = true
 			if s.Pinned {
 				untimed[len(out.Workspaces)] = true
