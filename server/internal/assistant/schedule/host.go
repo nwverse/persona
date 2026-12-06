@@ -275,7 +275,7 @@ type Host interface {
 	NextFanoutSlot(actual map[string]time.Time, waits []DelayedWait, sender, excludeID string, beforeAt, now time.Time) time.Time
 	// NodeDelivered is what err says the node did with a send (tools.go).
 	NodeDelivered(err error) string
-	// PageWriteError is a page store's error as the page tool words it (pages_tool.go).
+	// PageWriteError is a page store's error as the page tool words it (views/pages_tool.go).
 	PageWriteError(err error) error
 	// ProfileRefused is the node refused a profile only Claude Code takes (start_profile.go).
 	ProfileRefused(err error) bool

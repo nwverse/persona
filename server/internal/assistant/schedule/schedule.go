@@ -1713,7 +1713,8 @@ func (c *Component) DescribeScheduleScope(ctx context.Context, callerSpace strin
 	return b.String()
 }
 
-// RoutinePages is what schedule_routine does with a dashboard routine's page (the root's page store, pages_ui.go).
+// RoutinePages is what schedule_routine does with a dashboard routine's page (the views' page store,
+// views/pages_ui.go).
 type RoutinePages interface {
 	AssistantPage(context.Context, string) (*db.AssistantPageRow, error)
 	BindAssistantPageRoutine(context.Context, string, string, time.Time) (*db.AssistantPageRow, bool, error)
