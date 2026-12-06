@@ -200,6 +200,10 @@ func (c *Component) ZshrcLaunchersLastSeen(ctx context.Context, preloaded ...ass
 	cached := seen != nil
 	devices := preloaded
 	if len(devices) == 0 {
+		if seen == nil {
+			// Restoring offline labels needs the hub's latest connection state.
+			ctx, _ = devicelist.LiveContext(ctx)
+		}
 		devices = c.host.Devices(ctx)
 	}
 	if seen == nil {

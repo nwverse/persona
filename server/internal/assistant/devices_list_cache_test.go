@@ -15,7 +15,6 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
-	"github.com/nwverse/persona/server/internal/assistant/devicelist"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/conversationlog"
@@ -46,8 +45,7 @@ func newDevicesCacheService(t *testing.T) (*Service, *devicesCacheHub) {
 	t.Helper()
 	h := &devicesCacheHub{fakeHub: newFakeHub()}
 	s := New(Options{Hub: h, Logf: testLogf(t)})
-	now := time.Now()
-	s.devicesList = devicelist.New[devicesListReply](func() time.Time { return now })
+	freezeDeviceListCache(s)
 	return s, h
 }
 
@@ -323,7 +321,7 @@ func TestDevicesListCacheReadRoutes(t *testing.T) {
 	}{
 		{"launchers", "/api/v1/launchers", `"sync":`, false},
 		{"machine-launchers", "/api/v1/machines/server/launchers", `"launchers":`, false},
-		{"readiness", "/api/v1/assistant/readiness", `"name":"host-a"`, false},
+		{"readiness", "/api/v1/assistant/readiness", `"name":"host-b"`, true},
 		{"models", "/api/v1/machines/server/launchers/claude/models", "example-model", false},
 		{"readiness-probe", "/api/v1/assistant/readiness?probe=1", `"name":"host-b"`, true},
 		{"models-refresh", "/api/v1/machines/server/launchers/claude/models?refresh=1", "example-model", true},
