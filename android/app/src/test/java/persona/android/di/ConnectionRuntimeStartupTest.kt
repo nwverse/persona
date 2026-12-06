@@ -7,6 +7,7 @@ import android.security.keystore.KeyGenParameterSpec
 import androidx.arch.core.executor.ArchTaskExecutor
 import androidx.arch.core.executor.TaskExecutor
 import androidx.test.core.app.ApplicationProvider
+import androidx.work.testing.WorkManagerTestInitHelper
 import java.io.InputStream
 import java.io.OutputStream
 import java.security.Key
@@ -31,6 +32,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
@@ -62,6 +64,7 @@ import persona.android.data.PairingStore
 import persona.core.contracts.Hello
 import persona.core.contracts.HubScope
 import persona.core.contracts.ServerEvent
+import persona.core.contracts.api.EndpointOverrides
 import persona.core.data.HubCredentials
 import persona.core.data.HubDataStore
 import persona.core.data.StoredGroup
@@ -72,6 +75,7 @@ import persona.core.hub.HeartbeatPolicy
 import persona.core.hub.HubNetwork
 import persona.core.hub.HubNetworkTransport
 import persona.core.hub.OkHttpHubConnection
+import persona.core.hub.endpointKey
 import kotlin.concurrent.thread
 
 /** Startup restores pairings off the caller and starts each restored connection on the network Android already knows (#4055). */
@@ -167,6 +171,50 @@ class ConnectionRuntimeStartupTest {
             group.createTransport(HubScope("test-hub", "generation"), credentials(), members = emptyList())
             assertEquals(HubNetwork("offline", available = false), network(group.connection))
         } finally { group.close() }
+    }
+
+    @Test fun sameHubRePairKeepsLinkRoutesAndManualChoicesAfterRestart() = runBlocking<Unit> {
+        WorkManagerTestInitHelper.initializeTestWorkManager(app)
+        shadowOf(app.getSystemService(ConnectivityManager::class.java)).setActiveNetworkInfo(null)
+        val primary = "https://hub.example.com/persona"
+        val lan = "http://studio.local:18660/"
+        val manual = "https://manual.example.com:443"
+        val newAlternate = "https://alternate.example.com/"
+        val runtime = ConnectionRuntime(app)
+        val original = credentials(primary).copy(candidateAddresses = listOf(primary, lan))
+        val choices = EndpointOverrides(manual = listOf(manual), disabled = setOf(endpointKey(lan)), order = listOf(manual))
+        try {
+            runtime.pair(original)
+            val data = checkNotNull(runtime.scopedData.value)
+            assertEquals(listOf(primary, lan), data.credentials.candidateAddresses)
+            data.endpoints.update { choices }
+
+            runtime.pair(original.copy(hubAddress = newAlternate,
+                candidateAddresses = listOf(newAlternate, "$primary/", "https://MANUAL.example.com/"),
+                deviceToken = "replacement-token"))
+        } finally {
+            runtime.groups.value.forEach { it.close() }
+            runtime.dataStore.close()
+        }
+
+        val restored = ConnectionRuntime(app)
+        try {
+            restored.start()
+            withTimeout(5_000) { restored.settled() }
+            val data = checkNotNull(restored.scopedData.value)
+            assertEquals("replacement-token", data.credentials.deviceToken)
+            val expectedKeys = listOf(newAlternate, primary, manual, lan).map(::endpointKey)
+            assertEquals(expectedKeys, data.credentials.candidateAddresses.map(::endpointKey))
+            assertEquals(choices, data.endpoints.value.value)
+            val connection = restored.connectionFor(data)
+            withTimeout(5_000) { connection.overrides.first { it == choices } }
+            assertEquals(listOf(manual, newAlternate, primary, lan).map(::endpointKey),
+                connection.candidates().map { endpointKey(it.url) })
+        } finally {
+            restored.groups.value.forEach { it.close() }
+            restored.dataStore.close()
+            WorkManagerTestInitHelper.closeWorkDatabase()
+        }
     }
 
     @Test fun transportDoesNotDialBeforeActivate() = runBlocking {
