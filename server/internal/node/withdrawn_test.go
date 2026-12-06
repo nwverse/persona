@@ -202,12 +202,7 @@ func TestWithdrawnTurnIsOverForTheStatus(t *testing.T) {
 	if got := n.claudeStatus(withdrawID, a, time.Now()); got != proto.StatusWorking {
 		t.Fatalf("before the look: %q", got)
 	}
-	for end := time.Now().Add(5 * time.Second); time.Now().Before(end) && !n.isWithdrawn(t, "u2"); {
-		time.Sleep(20 * time.Millisecond)
-	}
-	if !n.isWithdrawn(t, "u2") {
-		t.Fatal("the status did not start the look, or it found nothing")
-	}
+	eventually(t, "the status starts the look and it decides", func() bool { return n.isWithdrawn(t, "u2") })
 	if got := n.claudeStatus(withdrawID, a, time.Now()); got != proto.StatusIdle {
 		t.Fatalf("after the verdict: %q, want the host's idle", got)
 	}
@@ -280,9 +275,12 @@ func TestWithdrawnOnlyForClaude(t *testing.T) {
 	if got := n.claudeStatus(withdrawID, a, time.Now()); got != a.AgentStatus {
 		t.Fatalf("codex status %q", got)
 	}
-	time.Sleep(100 * time.Millisecond)
-	if f := n.files[withdrawID]; f != nil && f.IsWithdrawn("u2") || n.withdraws.covers(withdrawID, at) {
-		t.Fatal("a Codex session judged")
+	// claudeStatus returned before it could start a look (no goroutine to wait for): none was ever noted.
+	n.withdraws.mu.Lock()
+	looked := len(n.withdraws.looked)
+	n.withdraws.mu.Unlock()
+	if looked != 0 || n.withdraws.covers(withdrawID, at) {
+		t.Fatal("a Codex session was looked at")
 	}
 	if got := sim.pressed(); got != "" {
 		t.Fatalf("pressed %q", got)
