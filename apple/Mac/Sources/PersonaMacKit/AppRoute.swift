@@ -89,6 +89,11 @@ public struct AppRoute: Equatable, Hashable, Sendable {
         return text.addingPercentEncoding(withAllowedCharacters: unreserved) ?? text
     }
 
+    /// The web path of one session, each id one escaped segment.
+    public static func sessionPath(machineID: String, sessionID: String) -> String {
+        "/s/\(segment(machineID))/\(segment(sessionID))"
+    }
+
     /// The params each native screen reads (a screen's `params` state); a route that carries any other one (an item, a
     /// sub-page, a view, another manager, a message to land on) is a page only the web draws.
     static let nativeParams: [String: Set<String>] = [
@@ -124,7 +129,7 @@ public struct AppRoute: Equatable, Hashable, Sendable {
             return parse(path: parts[0], query: parts.count > 1 ? parts[1] : "")
         }
         if let machine = value("machine"), let session = value("session") {
-            return AppRoute(name: "session", params: ["mid": machine, "sid": session], path: "/s/\(segment(machine))/\(segment(session))")
+            return AppRoute(name: "session", params: ["mid": machine, "sid": session], path: sessionPath(machineID: machine, sessionID: session))
         }
         // parse splits on "/" and then decodes each segment, so an escaped slash stays inside its id (a%2Fb)
         return parse(path: comps.percentEncodedPath, query: comps.percentEncodedQuery ?? "")

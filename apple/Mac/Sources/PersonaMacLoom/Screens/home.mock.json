@@ -123,6 +123,41 @@
             "tool_name": "Bash",
             "summary": "rm -rf build",
             "delegating": true
+          },
+          {
+            "id": "dpl1",
+            "kind": "plan",
+            "machine_id": "laptop",
+            "session_id": "s-10",
+            "session_title": "Supervised task",
+            "created_at": "2026-12-06T09:04:00Z",
+            "tool_name": "ExitPlanMode",
+            "plan": "1. Do it",
+            "delegating": true
+          },
+          {
+            "id": "dq1",
+            "kind": "question",
+            "machine_id": "laptop",
+            "session_id": "s-11",
+            "session_title": "Ask the owner",
+            "created_at": "2026-12-06T09:05:00Z",
+            "tool_name": "AskUserQuestion",
+            "delegating": true,
+            "questions": [
+              {
+                "question": "Ship today?",
+                "multi_select": false,
+                "options": [
+                  {
+                    "label": "Yes"
+                  },
+                  {
+                    "label": "No"
+                  }
+                ]
+              }
+            ]
           }
         ]
       },

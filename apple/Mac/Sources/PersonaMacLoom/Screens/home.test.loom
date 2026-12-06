@@ -30,7 +30,7 @@ test "a plan is answered in its session, not with one tap" {
     expect(!element("approve-pl1").exists && !element("option-pl1-0").exists)
 }
 
-test "permission cards that need input or a supervisor holds get no one-tap Allow / Deny" {
+test "permission cards that need input get no one-tap Allow / Deny" {
     handle("appear")
     advance(20)
     expect(element("open-f1").exists && !element("allow-f1").exists && !element("deny-f1").exists)
@@ -38,10 +38,18 @@ test "permission cards that need input or a supervisor holds get no one-tap Allo
     expect(element("open-sr1").exists && !element("allow-sr1").exists && !element("deny-sr1").exists)
     expect(element("open-sh1").exists && !element("allow-sh1").exists && !element("deny-sh1").exists)
     expect(element("open-ci1").exists && !element("allow-ci1").exists && !element("deny-ci1").exists)
-    expect(element("open-dg1").exists && !element("allow-dg1").exists && !element("deny-dg1").exists)
     expect(element("allow-p1").exists)
     tap("allow-p1")
     advance(20)
     expectCall("hub.post", count: 1)
     expectCall("hub.post", args: ["/api/v1/interactions/p1/resolve", ["allow": true]], count: 1)
+}
+
+test "cards a supervisor holds are left out of the list and its count; a delegating question stays" {
+    handle("appear")
+    advance(20)
+    expect(!element("card-dg1").exists && !element("card-dpl1").exists)
+    expect(count(where(state("cards"), "id", "dg1")) == 0 && count(where(state("cards"), "id", "dpl1")) == 0)
+    expect(element("card-dq1").exists && element("option-dq1-0").exists)
+    expect(count(state("cards")) == 9)
 }

@@ -88,6 +88,8 @@ final class RouteTests: XCTestCase {
         XCTAssertEqual(route.path, "/s/m%201/a%2Fb")
         XCTAssertEqual(AppRoute.parse(path: route.path).params, ["mid": "m 1", "sid": "a/b"])
         XCTAssertEqual(AppRoute.segment("a/b c?d#e"), "a%2Fb%20c%3Fd%23e")
+        XCTAssertEqual(AppRoute.sessionPath(machineID: "m 1", sessionID: "a/b"), "/s/m%201/a%2Fb")
+        XCTAssertEqual(AppRoute.parse(path: AppRoute.sessionPath(machineID: "m 1", sessionID: "a/b")).params, ["mid": "m 1", "sid": "a/b"])
     }
 }
 

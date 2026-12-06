@@ -16,3 +16,10 @@ test "search encodes the query and reads the ranked results' entries" {
     expectCall("hub.get", args: ["/api/v1/kb-search?q=https%3A%2F%2Fexample.com&results=1"], count: 1)
     expect(count(state("results")) == 1 && state("results")[0].name == "Alex")
 }
+
+test "an entry id holding a slash opens as one escaped segment" {
+    handle("appear")
+    advance(20)
+    tap("entry-1")
+    expectCall("app.openWeb", args: ["/kb/docs/notes%2F2026%20q4"], count: 1)
+}

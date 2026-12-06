@@ -39,7 +39,8 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
               let object = try? JSONSerialization.jsonObject(with: json) as? [String: Any] else { return }
         let cards = (object["interactions"] as? [[String: Any]]) ?? [(object["interaction"] as? [String: Any]) ?? object]
         for card in cards {
-            guard let id = card["id"] as? String, card["mirror_of"] == nil, !seen.contains(id) else { continue }
+            // like the web, no notification for a mirror or a card a task's supervisor holds (supervisor-held.ts)
+            guard let id = card["id"] as? String, card["mirror_of"] == nil, !CardAnswers.supervisorHeld(card), !seen.contains(id) else { continue }
             seen.insert(id)
             let content = UNMutableNotificationContent()
             let title = (card["session_title"] as? String) ?? (card["task_title"] as? String) ?? "Persona"
@@ -47,7 +48,7 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
             content.body = (card["tool_name"] as? String) ?? (card["kind"] as? String) ?? ""
             content.categoryIdentifier = CardAnswers.quickPermission(card) ? Self.permissionCategory : Self.cardCategory
             var info: [String: String] = ["id": id]
-            if let mid = card["machine_id"] as? String, let sid = card["session_id"] as? String { info["path"] = "/s/\(mid)/\(sid)" }
+            if let mid = card["machine_id"] as? String, let sid = card["session_id"] as? String { info["path"] = AppRoute.sessionPath(machineID: mid, sessionID: sid) }
             content.userInfo = info
             UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: id, content: content, trigger: nil))
         }
@@ -63,9 +64,8 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
             defer { completionHandler() }
             switch action {
             case "allow", "deny":
-                guard let id, let client = self.controller.client,
-                      let encoded = id.addingPercentEncoding(withAllowedCharacters: .alphanumerics) else { return }
-                _ = try? await client.post("/api/v1/interactions/\(encoded)/resolve", json: ["allow": action == "allow"])
+                guard let id, let client = self.controller.client else { return }
+                _ = try? await client.post("/api/v1/interactions/\(AppRoute.segment(id))/resolve", json: ["allow": action == "allow"])
             default:
                 self.controller.window.show()
                 if let path { self.controller.open(path: path) }

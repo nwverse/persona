@@ -26,4 +26,13 @@ final class CardAnswersTests: XCTestCase {
             XCTAssertFalse(CardAnswers.quickPermission(card), name)
         }
     }
+
+    func testSupervisorHeldMatchesTheWeb() {
+        XCTAssertTrue(CardAnswers.supervisorHeld(with(["delegating": true])))
+        XCTAssertTrue(CardAnswers.supervisorHeld(["id": "pl1", "kind": "plan", "delegating": true]))
+        XCTAssertTrue(CardAnswers.supervisorHeld(["id": "sc1", "kind": "screen", "delegating": true]))
+        XCTAssertFalse(CardAnswers.supervisorHeld(["id": "q1", "kind": "question", "delegating": true]), "a delegating question is the assistant's own look")
+        XCTAssertFalse(CardAnswers.supervisorHeld(plain))
+        XCTAssertFalse(CardAnswers.supervisorHeld(with(["delegating": false])))
+    }
 }

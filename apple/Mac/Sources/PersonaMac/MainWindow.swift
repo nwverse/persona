@@ -83,7 +83,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
         sidebar?.set("current", .string(sidebarName))
         screen.view.onEmit = { [weak self] name, args in
             if name == "open", args.count >= 2, let mid = args[0].asString, let sid = args[1].asString {
-                self?.controller.open(path: "/s/\(mid)/\(sid)")
+                self?.controller.open(path: AppRoute.sessionPath(machineID: mid, sessionID: sid))
             }
         }
     }

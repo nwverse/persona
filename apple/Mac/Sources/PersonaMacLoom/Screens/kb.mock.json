@@ -14,6 +14,14 @@
                 "one_line": "Two open questions",
                 "relevance": 3,
                 "updated": "2026-12-05T10:00:00Z"
+              },
+              {
+                "kind": "docs",
+                "id": "notes/2026 q4",
+                "name": "Q4 notes",
+                "one_line": "Planning",
+                "relevance": 1,
+                "updated": "2026-12-03T10:00:00Z"
               }
             ],
             "tags": [

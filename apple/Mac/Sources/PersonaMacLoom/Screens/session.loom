@@ -5,6 +5,11 @@ import hub
 import app
 import scroll
 
+// An id as one path segment, or as one query value: reserved characters escaped so it cannot split the path or the
+// query (docs/protocol/deep-links.md: an id holding "/" is one escaped segment). Other characters the host escapes.
+func seg(t) = replace(replace(replace(replace(replace(replace(str(t ?? ""), "%", "%25"), "/", "%2F"), "?", "%3F"), "#", "%23"), "\\", "%5C"), " ", "%20")
+func qv(t) = replace(replace(replace(seg(t), "&", "%26"), "=", "%3D"), "+", "%2B")
+
 state params = ["mid": "", "sid": ""]
 state info = ["cwd": ""]
 state title = ""
@@ -14,7 +19,7 @@ state draft = ""
 state error = ""
 state sending = false
 
-func base() = "/api/v1/sessions/\(params.mid)/\(params.sid)"
+func base() = "/api/v1/sessions/\(seg(params.mid))/\(seg(params.sid))"
 // The transcript's words (proto.Item text items); thoughts, tool calls and notices are not bubbles.
 func itemText(it) = it.text ?? ""
 func mine(it) = it.role == "user"
@@ -32,7 +37,7 @@ on appear() {
     hub.watch(params.mid, params.sid)
     try {
         let r = await all(hub.get(base() + "/info"), hub.get(base() + "/items?turns=2&limit=80&lazy_images=1&fold_work=1"), hub.get("/api/v1/interactions"),
-                          hub.get("/api/v1/sessions?machine_id=\(hub.query(params.mid))"))
+                          hub.get("/api/v1/sessions?machine_id=\(qv(params.mid))"))
         info = r[0]
         // /info carries no title for a live session (the hub adds one only to an archived one's): the list has it
         let row = first(filter(r[3].sessions ?? [], s => s.session_id == params.sid && s.machine_id == params.mid))
@@ -53,7 +58,7 @@ on hubEvent(type, event) {
 
 exclusive on resolve(id, allow) {
     try {
-        let r = await hub.post("/api/v1/interactions/\(id)/resolve", ["allow": allow])
+        let r = await hub.post("/api/v1/interactions/\(seg(id))/resolve", ["allow": allow])
         cards = filter(cards, c => c.id != id)
     } catch err {
         error = str(err)
@@ -78,8 +83,8 @@ exclusive on send() {
 Page(title: title != "" ? title : params.sid, subtitle: "\(params.mid) · \(info.cwd ?? "")") {
     slot actions {
         HStack(spacing: 8) {
-            Button(l10n("Session.Terminal")) { app.open("/terminal/\(params.mid)/\(params.sid)") }.id("terminal")
-            Button(l10n("Action.OpenInBrowser")) { app.openWeb("/s/\(params.mid)/\(params.sid)") }.id("web")
+            Button(l10n("Session.Terminal")) { app.open("/terminal/\(seg(params.mid))/\(seg(params.sid))") }.id("terminal")
+            Button(l10n("Action.OpenInBrowser")) { app.openWeb("/s/\(seg(params.mid))/\(seg(params.sid))") }.id("web")
         }
     }
     if error != "" { ErrorBanner(text: l10n("Error.\(error)")).id("error") }
@@ -91,7 +96,7 @@ Page(title: title != "" ? title : params.sid, subtitle: "\(params.mid) · \(info
                 Button(l10n("Card.Allow")) { emit("resolve", c.id, true) }.id("allow-\(c.id)")
                 Button(l10n("Card.Deny")) { emit("resolve", c.id, false) }.id("deny-\(c.id)")
             } else {
-                Button(l10n("Action.OpenInBrowser")) { app.openWeb("/s/\(params.mid)/\(params.sid)") }.id("answer-\(c.id)")
+                Button(l10n("Action.OpenInBrowser")) { app.openWeb("/s/\(seg(params.mid))/\(seg(params.sid))") }.id("answer-\(c.id)")
             }
         }.padding(h: 16, v: 8).background(.orange, opacity: 0.08).id("card-\(c.id)")
     }

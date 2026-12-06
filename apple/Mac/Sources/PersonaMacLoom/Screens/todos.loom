@@ -4,6 +4,11 @@ meta height = 600
 import hub
 import app
 
+// An id as one path segment, or as one query value: reserved characters escaped so it cannot split the path or the
+// query (docs/protocol/deep-links.md: an id holding "/" is one escaped segment). Other characters the host escapes.
+func seg(t) = replace(replace(replace(replace(replace(replace(str(t ?? ""), "%", "%25"), "/", "%2F"), "?", "%3F"), "#", "%23"), "\\", "%5C"), " ", "%20")
+func qv(t) = replace(replace(replace(seg(t), "&", "%26"), "=", "%3D"), "+", "%2B")
+
 state todos = []
 state showDone = false
 state draft = ""
@@ -43,7 +48,7 @@ exclusive on add() {
 
 exclusive on complete(id) {
     try {
-        let r = await hub.patch("/api/v1/todos/\(id)", ["done": true])
+        let r = await hub.patch("/api/v1/todos/\(seg(id))", ["done": true])
         emit("appear")
     } catch err {
         error = str(err)
@@ -73,7 +78,7 @@ Page(title: l10n("Nav.Todos"), subtitle: l10n("Todos.Open", count(filter(todos, 
                         slot leading {
                             Button(open(t) ? "○" : "●") { emit("complete", t.id) }.disabled(!open(t)).accessibilityLabel(l10n("Todos.Complete")).id("done-\(t.id)")
                         }
-                    }.onTap { app.openWeb("/todos/\(t.id)") }.id("todo-\(t.id)")
+                    }.onTap { app.openWeb("/todos/\(seg(t.id))") }.id("todo-\(t.id)")
                 }
             }
         }.grow().id("list")

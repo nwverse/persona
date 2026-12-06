@@ -69,3 +69,14 @@ test "the header shows the session's title from the sessions list, since /info h
     expect(state("title") == "Fix the build")
     expect(state("info").title == nil)
 }
+
+test "ids are escaped as one path segment and one query value" {
+    set(params: ["mid": "m 1", "sid": "a/b"])
+    handle("appear")
+    advance(20)
+    expectCall("hub.get", args: ["/api/v1/sessions/m%201/a%2Fb/info"], count: 1)
+    expectCall("hub.get", args: ["/api/v1/sessions/m%201/a%2Fb/items?turns=2&limit=80&lazy_images=1&fold_work=1"], count: 1)
+    expectCall("hub.get", args: ["/api/v1/sessions?machine_id=m%201"], count: 1)
+    tap("web")
+    expectCall("app.openWeb", args: ["/s/m%201/a%2Fb"], count: 1)
+}
