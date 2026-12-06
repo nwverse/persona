@@ -85,12 +85,11 @@ func (h ownerWordsHost) OwnersOwn(ctx context.Context) bool {
 	return c.conversation != "" && !isOutwardReader(ctx) && err == nil && !guest
 }
 
-// OwnerSentTurn (hometerm): every message of the calling turn is one the owner's app sent from a full device, as the
-// hub vouched: the shared owner-turn check (handoffUserTurn's rule, a new conversation's first message through hasFirst).
+// OwnerSentTurn (hometerm): every message of the calling turn, a picture alone too, is one the owner's app sent from a
+// full device, as the hub vouched: the shared owner-turn check (handoffUserTurn's rule, a first message via hasFirst).
 func (h ownerWordsHost) OwnerSentTurn(ctx context.Context) bool {
 	c, _ := ctx.Value(toolCallerKey{}).(toolCaller)
-	_, ok := h.s.schedule().VerifiedOwnerTurnTexts(ctx, c.machine, c.conversation)
-	return ok
+	return h.s.schedule().VerifiedOwnerTurn(ctx, c.machine, c.conversation)
 }
 
 // The progress conversation's host (ownerwords/progress): the main chat, a run's conversation and its card there.

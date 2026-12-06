@@ -20,8 +20,9 @@ type Host interface {
 	// that writes to other people, never the hub's own run.
 	OwnersOwn(ctx context.Context) bool
 	// OwnerSentTurn says whether every message of the turn calling the tool in ctx is one the owner's own app sent
-	// from a full device, as the hub vouched (a new conversation's first message too): never an Agent's or another
-	// session's message, a wake, a relay, a schedule, a watch, an extension or a channel. What it cannot tell is no.
+	// from a full device, as the hub vouched (a new conversation's first message too, and a turn of pictures with no
+	// words): never an Agent's or another session's message, a wake, a relay, a schedule, a watch, an extension or a
+	// channel. What it cannot tell is no.
 	OwnerSentTurn(ctx context.Context) bool
 }
 
