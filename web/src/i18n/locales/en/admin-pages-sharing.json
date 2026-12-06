@@ -99,5 +99,10 @@
   "confirm_summary": "Source: {source} · {count} messages",
   "confirm_warning": "Session ownership is permanent and cannot be reassigned later. This confirmation will be recorded in the administrator audit log.",
   "confirm_submit": "Confirm attribution",
-  "claimed_toast": "Attributed \"{title}\" to \"{owner}\""
+  "claimed_toast": "Attributed \"{title}\" to \"{owner}\"",
+  "owner_status_pending_candidate": "Pending confirmation: {owner}",
+  "owner_status_pending_unknown": "Pending owner confirmation",
+  "session_candidate_recorded_at": "Candidate recorded {time}",
+  "inspect_candidate_notice_title": "Pending confirmation by {owner}",
+  "inspect_candidate_notice_body": "This delegated session is already eligible for {owner} to confirm from their enrolled device in the Share dialog. As an administrator, you can still inspect the preview and attribute it directly here."
 }

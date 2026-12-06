@@ -3,7 +3,7 @@ import { BASE } from "../lib/base";
 import { credentialOwner, getToken } from "../lib/api";
 import { currentLanguage } from "../i18n";
 import { uuid } from "../lib/format";
-import type { Acknowledgement, Catalog, CreatePolicy, MessagePage, Preview, ShareMetadata, UpdatePolicy } from "./types";
+import type { Acknowledgement, Catalog, CreatePolicy, MessagePage, OwnershipClaimPreview, OwnershipClaimResult, Preview, ShareMetadata, UpdatePolicy } from "./types";
 
 export class ShareError extends Error {
   constructor(readonly code: string, readonly status = 0) { super(code); }
@@ -57,6 +57,16 @@ export class SharesClient {
     const q = new URLSearchParams({ limit: "100" });
     if (snapshot) q.set("snapshot_id", snapshot); if (cursor) q.set("cursor", cursor);
     return this.request<Catalog>(`${this.sessionPath}/share-catalog?${q}`);
+  }
+  claimPreview(verificationID?: string, cursor?: string) {
+    const q = new URLSearchParams({ limit: "100" });
+    if (verificationID) q.set("verification_id", verificationID); if (cursor) q.set("cursor", cursor);
+    return this.request<OwnershipClaimPreview>(`${this.sessionPath}/ownership-claim?${q}`);
+  }
+  claimConfirm(verificationID: string, verificationVersion: string) {
+    return this.request<OwnershipClaimResult>(`${this.sessionPath}/ownership-claim`, "POST", {
+      verification_id: verificationID, verification_version: verificationVersion, confirmed: true,
+    });
   }
   preview(policy: CreatePolicy | UpdatePolicy, share?: string) {
     const { remove_message_ids: _remove, ...update } = policy as UpdatePolicy;
