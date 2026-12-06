@@ -177,7 +177,8 @@ func (f *AnchorFilter) Push(page []SourceMessage) []SourceMessage {
 			continue
 		}
 		if f.st.Older > 0 {
-			f.near(m, f.st.OlderMention)
+			// OlderMention says this window's anchor is the mention class; the near callback's bool is "mine class".
+			f.near(m, !f.st.OlderMention)
 			out = append(out, m)
 			f.st.Older--
 			continue

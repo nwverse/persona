@@ -124,7 +124,9 @@ func TestHistorySelectionMessagesValidationBounds(t *testing.T) {
 		{
 			name: "back_days zero is invalid",
 			mutate: func(s *Selection) {
-				s.History["chat"].BackDays = intp(0)
+				h := s.History["chat"]
+				h.BackDays = intp(0)
+				s.History["chat"] = h
 			},
 			want: "back_days 0",
 		},

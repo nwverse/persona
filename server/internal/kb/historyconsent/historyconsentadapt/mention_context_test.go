@@ -12,6 +12,12 @@ import (
 	"github.com/nwverse/persona/server/internal/kb/historyconsent/historyconsentadapt"
 )
 
+// planCapture records the decided plan from a Decided's visitor.
+type planCapture struct{ plan historyconsent.Plan }
+
+func (c *planCapture) VisitDecidedPlan(p historyconsent.Plan) { c.plan = p }
+func (c *planCapture) VisitEvent(historyconsent.Event)        {}
+
 // oldMentionPlanJSON is a plan record written before mention context existed: the approved group read has mine
 // context 50 and mentions on but no mention_context field (restores as zero).
 const oldMentionPlanJSON = `{
@@ -71,7 +77,9 @@ func TestMentionContextRecordRoundTrip(t *testing.T) {
 	if fail != nil {
 		t.Fatalf("approve: %v", fail)
 	}
-	rec := historyconsentadapt.StorePlan(decided)
+	capture := &planCapture{}
+	decided.Accept(capture)
+	rec := historyconsentadapt.StorePlan(capture.plan)
 	raw, err := json.Marshal(rec)
 	if err != nil {
 		t.Fatal(err)
