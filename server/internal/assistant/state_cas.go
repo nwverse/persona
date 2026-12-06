@@ -61,46 +61,6 @@ func normalizeRelayStateMaps(rs *relayState) {
 	}
 }
 
-// mergeJSONObject applies only the JSON fields changed from base to target onto fresh.
-// Unchanged fields keep fresh's values so two concurrent writers modifying different fields preserve both.
-func mergeJSONObject[T any](base, target, fresh T) T {
-	var baseMap, targetMap, freshMap map[string]json.RawMessage
-	if err := json.Unmarshal(marshalCanonicalJSON(base), &baseMap); err != nil {
-		return target
-	}
-	if err := json.Unmarshal(marshalCanonicalJSON(target), &targetMap); err != nil {
-		return target
-	}
-	if err := json.Unmarshal(marshalCanonicalJSON(fresh), &freshMap); err != nil {
-		return target
-	}
-	if freshMap == nil {
-		freshMap = map[string]json.RawMessage{}
-	}
-	for k, bv := range baseMap {
-		tv, ok := targetMap[k]
-		if !ok {
-			delete(freshMap, k)
-		} else if !bytes.Equal(bv, tv) {
-			freshMap[k] = tv
-		}
-	}
-	for k, tv := range targetMap {
-		if _, existed := baseMap[k]; !existed {
-			freshMap[k] = tv
-		}
-	}
-	mergedRaw, err := json.Marshal(freshMap)
-	if err != nil {
-		return target
-	}
-	var out T
-	if err := json.Unmarshal(mergedRaw, &out); err != nil {
-		return target
-	}
-	return out
-}
-
 func mergeMapDelta[V any](base, target, fresh map[string]V) map[string]V {
 	if len(base) == 0 && len(target) == 0 && len(fresh) == 0 {
 		return nil

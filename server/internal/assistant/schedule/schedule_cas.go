@@ -1,18 +1,67 @@
 package schedule
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"slices"
 
 	"github.com/nwverse/persona/server/internal/db"
 )
 
-// The schedule's half of the settings compare-and-swap (state_cas.go has the helpers it shares with the relay): the
-// tasks, the run history and the failure notices are saved by row revision, and a conflict re-reads the row and
-// replays only what this writer changed.
+// The schedule's half of the settings compare-and-swap (shared.go copies the helpers it shares with the relay's half,
+// which the root's state_cas.go keeps; mergeJSONObject and settingBatchRevisionCAS, which only the schedule uses, are
+// here): the tasks, the run history and the failure notices are saved by row revision, and a conflict re-reads the
+// row and replays only what this writer changed.
 
 var ErrScheduleCASConflict = errors.New("schedule update kept conflicting")
+
+// settingBatchRevisionCAS extends settingRevisionCAS with atomic multi-key revision-checked writes.
+type settingBatchRevisionCAS interface {
+	settingRevisionCAS
+	CompareSettingsRevisions(ctx context.Context, expected map[string]int64, values map[string]any) (map[string]int64, bool, error)
+}
+
+// mergeJSONObject applies only the JSON fields changed from base to target onto fresh.
+// Unchanged fields keep fresh's values so two concurrent writers modifying different fields preserve both.
+func mergeJSONObject[T any](base, target, fresh T) T {
+	var baseMap, targetMap, freshMap map[string]json.RawMessage
+	if err := json.Unmarshal(marshalCanonicalJSON(base), &baseMap); err != nil {
+		return target
+	}
+	if err := json.Unmarshal(marshalCanonicalJSON(target), &targetMap); err != nil {
+		return target
+	}
+	if err := json.Unmarshal(marshalCanonicalJSON(fresh), &freshMap); err != nil {
+		return target
+	}
+	if freshMap == nil {
+		freshMap = map[string]json.RawMessage{}
+	}
+	for k, bv := range baseMap {
+		tv, ok := targetMap[k]
+		if !ok {
+			delete(freshMap, k)
+		} else if !bytes.Equal(bv, tv) {
+			freshMap[k] = tv
+		}
+	}
+	for k, tv := range targetMap {
+		if _, existed := baseMap[k]; !existed {
+			freshMap[k] = tv
+		}
+	}
+	mergedRaw, err := json.Marshal(freshMap)
+	if err != nil {
+		return target
+	}
+	var out T
+	if err := json.Unmarshal(mergedRaw, &out); err != nil {
+		return target
+	}
+	return out
+}
 
 func cloneTasks(in []Task) []Task {
 	if in == nil {

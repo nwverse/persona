@@ -35,12 +35,6 @@ type settingRevisionCAS interface {
 	CompareSettingRevision(ctx context.Context, key string, expectedRev int64, value any) (int64, bool, error)
 }
 
-// settingBatchRevisionCAS extends settingRevisionCAS with atomic multi-key revision-checked writes.
-type settingBatchRevisionCAS interface {
-	settingRevisionCAS
-	CompareSettingsRevisions(ctx context.Context, expected map[string]int64, values map[string]any) (map[string]int64, bool, error)
-}
-
 func writerLeaseHolderID(managerID string) string {
 	if managerID == "" {
 		managerID = "assistant"

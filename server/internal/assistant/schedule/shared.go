@@ -69,47 +69,6 @@ func cloneViaJSON[T any](v T) T {
 	return out
 }
 
-// mergeJSONObject applies only the JSON fields changed from base to target onto fresh.
-// Unchanged fields keep fresh's values so two concurrent writers modifying different fields preserve both.
-// The root's state_cas.go.
-func mergeJSONObject[T any](base, target, fresh T) T {
-	var baseMap, targetMap, freshMap map[string]json.RawMessage
-	if err := json.Unmarshal(marshalCanonicalJSON(base), &baseMap); err != nil {
-		return target
-	}
-	if err := json.Unmarshal(marshalCanonicalJSON(target), &targetMap); err != nil {
-		return target
-	}
-	if err := json.Unmarshal(marshalCanonicalJSON(fresh), &freshMap); err != nil {
-		return target
-	}
-	if freshMap == nil {
-		freshMap = map[string]json.RawMessage{}
-	}
-	for k, bv := range baseMap {
-		tv, ok := targetMap[k]
-		if !ok {
-			delete(freshMap, k)
-		} else if !bytes.Equal(bv, tv) {
-			freshMap[k] = tv
-		}
-	}
-	for k, tv := range targetMap {
-		if _, existed := baseMap[k]; !existed {
-			freshMap[k] = tv
-		}
-	}
-	mergedRaw, err := json.Marshal(freshMap)
-	if err != nil {
-		return target
-	}
-	var out T
-	if err := json.Unmarshal(mergedRaw, &out); err != nil {
-		return target
-	}
-	return out
-}
-
 // mergeMapDelta applies the keys changed from base to target onto fresh: a key target dropped goes, one it added or
 // changed takes target's value. The root's state_cas.go.
 func mergeMapDelta[V any](base, target, fresh map[string]V) map[string]V {
@@ -139,13 +98,6 @@ func mergeMapDelta[V any](base, target, fresh map[string]V) map[string]V {
 type settingRevisionCAS interface {
 	SettingWithRevision(ctx context.Context, key string, out any) (int64, bool, error)
 	CompareSettingRevision(ctx context.Context, key string, expectedRev int64, value any) (int64, bool, error)
-}
-
-// settingBatchRevisionCAS extends settingRevisionCAS with atomic multi-key revision-checked writes.
-// The root's writer_lease.go.
-type settingBatchRevisionCAS interface {
-	settingRevisionCAS
-	CompareSettingsRevisions(ctx context.Context, expected map[string]int64, values map[string]any) (map[string]int64, bool, error)
 }
 
 // splitLastTurn splits items at the last turn's prompt (the last user message not queued, as the node counts turns):
