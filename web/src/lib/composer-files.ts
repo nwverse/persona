@@ -143,7 +143,7 @@ export function trimFailedFileJobs(maxJobs = MAX_FAILED_JOBS, maxBytes = MAX_FAI
   const evicted: string[] = [];
   for (;;) {
     const retained = [...jobs.entries()]
-      .filter(([, job]) => job.blob && lists.get(job.key)?.some((file) => file.state === "failed"))
+      .filter(([id, job]) => job.blob && lists.get(job.key)?.some((file) => file.id === id && file.state === "failed"))
       .map(([id, job]) => ({ id, job }));
     const bytes = retained.reduce((sum, { job }) => sum + (job.blob?.size ?? 0), 0);
     if (retained.length <= maxJobs && bytes <= maxBytes) break;

@@ -144,6 +144,29 @@ describe("composer files", () => {
     expect(getComposerFiles(key)).toHaveLength(1);
     expect(getComposerFiles(key)[0].state).toBe("failed");
   });
+
+  it("counts only the failed job itself, not waiting uploads in the same draft", async () => {
+    addFiles(key, "m", ["a.pdf", "b.pdf", "c.pdf", "d.pdf", "e.pdf"].map((name) => file(name)));
+    await settle();
+    const failedId = getComposerFiles(key).find((f) => f.name === "a.pdf")!.id;
+    const waiting = () => getComposerFiles(key).find((f) => f.name === "e.pdf")!;
+    expect(waiting().state).toBe("waiting");
+
+    uploads[0].reject(new ApiError(500, "failed", {}));
+    await settle();
+    expect(waiting().state).toBe("waiting");
+    expect(trimFailedFileJobs(0, Number.POSITIVE_INFINITY)).toEqual([failedId]);
+    expect(getComposerFiles(key).find((f) => f.id === failedId)).toMatchObject({ state: "failed", needsFile: true });
+    expect(waiting()).toMatchObject({ state: "waiting" });
+    expect(waiting().needsFile).toBeUndefined();
+
+    for (const upload of uploads.slice(1, 4)) upload.resolve({ path: `/u/${upload.name}`, name: upload.name, size: 7 });
+    await settle();
+    expect(uploads[4].name).toBe("e.pdf");
+    uploads[4].resolve({ path: "/u/e.pdf", name: "e.pdf", size: 7 });
+    await settle();
+    expect(waiting().state).toBe("ready");
+  });
 });
 
 // Deleted conversations cannot regain file tiles from an in-flight upload or a refused send.
