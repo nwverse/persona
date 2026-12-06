@@ -1692,6 +1692,16 @@ sidebar and chat header keep the CLI title in the hover text, and search can
 show it on the secondary line. The existing Rename dialog uses one **Name**
 field for these sessions.
 
+### 3.7.1.1 Segmented choices (web, #24539)
+
+A row that picks one value (a view such as Workspace / List, a filter such as one computer or all, a mode such as
+Preview / Tail, a route on a map, the assistant whose settings show) is a radio group, never a tab list: `Segmented`
+(`web/src/views/assistant/parts.tsx`), or, where a segment holds more than words (a status mark, a count, an avatar),
+the page's own buttons on `SegmentedTrack` with `role="radio"` and `aria-checked`. One keyboard stop: the chosen
+segment has `tabIndex` 0, and `onSegmentKey` (`web/src/ui/Segmented.tsx`) makes Arrow keys, Home and End choose the
+segment they reach and move the focus to it. A kind that is a page of its own (the knowledge base's Projects, Topics,
+Chats…) is a link marked `aria-current="page"`, not a choice.
+
 ### 3.7.2 Tick boxes (iOS)
 
 - `.toggleStyle(.tickBox)` (`TickBoxToggleStyle` in `apple/Persona/DesignSystem/Components.swift`): a box, ticked (`Theme.Icon.checkedBox`, positive) or not (`Theme.Icon.uncheckedBox`, secondary), beside a short label. Tapping the box or the label flips it, and VoiceOver reads it as the toggle it is.
@@ -2071,7 +2081,7 @@ machine path.
 | Row or button busy | `RowProgress`, `trailingProgress`, small `ProgressView` |
 | Load failure on a settings page | `LoadProblem` (`apple/Persona/DesignSystem/SettingsForm.swift:73`), no Retry |
 | Saved desktop hub cannot be reached at launch | The existing OS-default local setup window keeps the saved address and per-hub session, explains the failure in plain language, and offers **Retry** plus **Local settings**; the failed first-run form is not shown as if the profile were new (`docs/desktop/desktop.md`, "Two independent installations") |
-| List read failure (web) | `ListError` (`web/src/ui/ListError.tsx`): a red `role="alert"` line saying in plain words what could not be read, with **Retry** under it, in place of the rows; the error as it came (an HTTP status, the hub's English) is its `original`, folded beside Retry under **Original** (3.10.1), never in the red line (#24360, #24539). The paged session lists, the sidebar's Agents list (its complete list, Highlights, By repository, and By to-do's unread to-dos), Settings › Integrations, the workspace board's Activity and the Tasks workspace draw it, so a failed read never leaves a list blank or on "Loading…" |
+| List read failure (web) | `ListError` (`web/src/ui/ListError.tsx`): a red `role="alert"` line saying in plain words what could not be read, with **Retry** under it, in place of the rows; the error as it came (an HTTP status, the hub's English) is its `original`, folded beside Retry under **Original** (3.10.1), never in the red line (#24360, #24539). A reason the page itself words for the reader (Settings › Integrations: "This assistant is temporarily unavailable.") is plain words and stays in the red line, with nothing folded. The paged session lists, the sidebar's Agents list (its complete list, Highlights, By repository, and By to-do's unread to-dos), Settings › Integrations, the workspace board's Activity and the Tasks workspace draw it, so a failed read never leaves a list blank or on "Loading…" |
 | Persistent notice | `NoticeBanner` |
 | A short server-driven process (web) | `Steps` (`web/src/ui/Steps.tsx`): one line per step, the current one with a spinner and `aria-current="step"`, done ones ticked green, a stop crossed red, the rest numbered and quiet. The step comes from what the hub pushes, never a local timer. Used by the alert sheet's Redeploy and by **Switch to Persona Link** on the machine detail and the admin Machines row (#10662: confirmation dialog, "Starting…" at once, then the steps, then the result in plain words; nothing shown for an older hub) |
 | Moving work in the background (web, #18021) | The Machines alert sheet confirms the computers and selected Agents. One main-chat disclosure shows progress counts and opens to the outcome and next action for each Agent. The row keeps its place and whether it is open as results arrive. |
