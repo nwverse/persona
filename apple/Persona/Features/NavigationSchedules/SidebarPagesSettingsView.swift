@@ -4,7 +4,7 @@ import SwiftUI
 
 /// Settings › Appearance › Sidebar › Sidebar Pages: cross-device bidirectional `/api/v1/navigation` order and visibility editor.
 /// Assistant and Agents remain primary destinations and Settings stays fixed outside this list as a recovery entry.
-/// Also opened from the sidebar: a page row's long-press menu and the Pages heading's ⋯ (Edit Pages…, #24252).
+/// Also opened from the sidebar: a page row's long-press menu, Edit Pages… (#24252).
 struct SidebarPagesSettingsView: View {
     @Environment(AppModel.self) private var model
     var controller: SidebarNavigationController = .shared

@@ -969,7 +969,7 @@ struct AssistantSidebar: View {
         let archived = shownArchived
         return Group {
             foldHeading(String(localized: "Pages [Sidebar Layout]"), folded: $placesFolded, id: "sidebar-fold-places") {
-                pagesHeadingMenu
+                EmptyView()
             } tally: { placesTally }
             .onGeometryChange(for: CGFloat.self) { $0.frame(in: .named(UnifiedSidebar.columnSpace)).minX } action: { x in
                 // Only where the rows are: as the column slides away its space moves and this read -376 for a moment,
@@ -992,25 +992,6 @@ struct AssistantSidebar: View {
         .listRowInsets(EdgeInsets(top: 0, leading: Theme.Space.s, bottom: 0, trailing: Theme.Space.s))
         .listRowSeparator(.hidden)
         .listRowBackground(Color.clear)
-    }
-
-    /// The Pages heading's ⋯ (#24252): Edit Pages…, the editor of the arrangement these pages follow. Only where the
-    /// pages follow it (the shell's places).
-    @ViewBuilder private var pagesHeadingMenu: some View {
-        #if canImport(PersonaNavigationSchedules)
-        if openInbox != nil, onMachines != nil {
-            let text = String(localized: "Pages [Sidebar Layout]")
-            SwiftUI.Menu { editPagesButton } label: {
-                ThemedIcon(Theme.Icon.more).font(Theme.Font.captionStrong).foregroundStyle(.tertiary)
-                    .scaledFrame(width: Theme.Size.tapTarget, height: Theme.Size.wellXS)
-                    .contentShape(.rect)
-            }
-            .tint(Color.secondary) // a gray ⋯, not the accent
-            .labelOnlyMenu()
-            .accessibilityLabel(String(localized: "More actions for \(text) [Assistant Sidebar f357af]"))
-            .accessibilityIdentifier("sidebar-pages-menu")
-        }
-        #endif
     }
 
     /// What a folded Pages heading still says: Inbox's and To-dos' counts (the web's tally).

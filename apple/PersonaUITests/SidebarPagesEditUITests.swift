@@ -78,21 +78,6 @@ final class SidebarPagesEditUITests: XCTestCase {
         labeled(app.buttons, ["Edit Pages…", "编辑页面…", "ページを編集…"])
     }
 
-    /// The Pages heading's ⋯, where the layout draws the heading: Edit Pages… opens the editor.
-    @MainActor func testPagesHeadingMenuOpensTheEditor() throws {
-        let (app, _) = try openDrawer()
-        let more = app.buttons["sidebar-pages-menu"].firstMatch
-        guard more.waitForExistence(timeout: 3) else { throw XCTSkip("this layout draws no Pages heading") }
-        more.tap()
-        XCTAssertTrue(editPages(app).waitForExistence(timeout: 5), "no Edit Pages… under the Pages heading's ⋯:\n\(app.debugDescription)")
-        sleep(1)
-        shot(app, "pages-heading-menu")
-        editPages(app).tap()
-        // the editor's Inbox row
-        XCTAssertTrue(app.descendants(matching: .any)["sidebar-page-row-inbox"].firstMatch.waitForExistence(timeout: 15),
-                      "the editor did not open:\n\(app.debugDescription)")
-    }
-
     /// Screens only, for before / after pairs (PERSONA_SHOTS): the drawer, a page row held, and Sidebar Pages opened
     /// directly, with an arrangement made elsewhere. Asserts nothing about Edit Pages… or Reset, so it also runs
     /// against a build from before them.

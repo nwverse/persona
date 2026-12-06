@@ -1271,8 +1271,8 @@ arranged. A reorder keeps the place of a page this app does not list (a web-only
 off), so it comes back there (`NavigationArrangement.applying(.reorder)`).
 
 The sidebar opens the editor too: each synced page is its own row of the sidebar's list, and its long press offers
-**Edit Pages…**; where the layout draws the Pages heading, its ⋯ offers the same (`AssistantSidebar.swift`).
-`SidebarPagesEditUITests` checks both against the mock hub, and Reset reaching it.
+**Edit Pages…** (`AssistantSidebar.swift`). `SidebarPagesEditUITests` checks it against the mock hub, and Reset
+reaching the hub.
 
 ## Home-screen quick actions (#3199)
 
