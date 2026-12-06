@@ -106,14 +106,14 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		apierr.Write(w, http.StatusBadRequest, i18n.Err("assistant-schedule.bad_permission_mode", i18n.Args{"mode": strconv.Quote(in.DefaultPermissionMode)}))
 		return
 	}
-	if (in.Permission != nil || in.WorkGuide != nil || in.TodosV2 != nil || in.RestartAutoResume != nil ||
+	if (in.Permission != nil || in.WorkGuide != nil || in.PromptRuntimeSlim != nil || in.TodosV2 != nil || in.RestartAutoResume != nil ||
 		in.TasksKernel.isSet() || in.SettingsV2.isSet() ||
 		in.TodosV2AutoSeen != "" || in.TodosV2PendingReviewSLAHours != nil ||
 		in.TodosV2CanWaitSLAHours != nil || in.TodosV2FoldChildren != nil ||
 		in.TodosV2QuietHoursPatch != nil || in.TodosV2DigestWindowMinutes != nil ||
 		in.IntegrationsV2 != nil || in.AgentsHighlights != nil || in.TimelineHighlights != nil || in.MemoryExtensionStandingBytes != nil ||
 		settings.VisualAnswersTouched(in.VisualAnswersDensityRaw, in.IntelligentUIV1, in.VisualAnswersLane2B) ||
-		in.MemoryDreaming != nil || in.ApprovalPlainExplain != nil) && !s.explicitSettingsTarget(w, r) {
+		in.MemoryDreaming != nil || in.ApprovalPlainExplain != nil || in.PromptWorkerSlim != nil) && !s.explicitSettingsTarget(w, r) {
 		return
 	}
 	if err := settings.ValidateVisualAnswers(in.VisualAnswersDensityRaw, in.ExpectedVisualAnswersDensity, &in.VisualAnswersDensity); err != nil {
@@ -470,6 +470,9 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		if in.ApprovalPlainExplain != nil {
 			v.ApprovalPlainExplain = in.ApprovalPlainExplain
 		}
+		if in.PromptWorkerSlim != nil {
+			v.PromptWorkerSlim = in.PromptWorkerSlim
+		}
 		if in.ApprovalMirrorMain != nil {
 			v.ApprovalMirrorMain = in.ApprovalMirrorMain
 		}
@@ -584,6 +587,9 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		if in.WorkGuide != nil {
 			guideChanged = v.workGuideOn() != *in.WorkGuide
 			v.WorkGuide = in.WorkGuide
+		}
+		if in.PromptRuntimeSlim != nil {
+			v.PromptRuntimeSlim = in.PromptRuntimeSlim
 		}
 		if in.TasksKernel.isSet() {
 			v.TasksKernel = in.TasksKernel
