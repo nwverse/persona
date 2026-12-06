@@ -538,6 +538,13 @@ blocker labels looked up by ID. Rank belongs to a list section, so a single deta
   present. A wait may also identify a target to-do or the persisted blocker edge.
 - `board.pending_decisions` contains current answerable batch decisions. Each candidate's `ask_id` and
   `asked_at` can be sent as `expected_ask_id` and `expected_asked_at`.
+- `board.due` (#19376) splits the open to-dos into `overdue`, `due_today` and `later` in the owner's time zone, with
+  the moment the next to-do changes bucket (`next_boundary`). Undated to-dos are in `later`, after the dated ones.
+  `duegroups.Board` reads each due the way the list's projection does (`projection.DueMoments`), and
+  `projection.NextReadBoundary` includes the start of a due day so the cached list expires when a bucket changes.
+  Buckets, order and merge rules: [Due buckets on the to-do board](../protocol/protocol.md#due-buckets-on-the-to-do-board-19376).
+  The web and the iPhone draw them as the list's **By due date** grouping, offered only while the board carries `due`
+  (the web in [web.md](../web/web.md), the iPhone and iPad in [ios.md](../apple/ios.md#pinned-directions-4352)).
 - The complete list and assistant settings expose `settings_revision` for the effective to-do settings and
   `todo_contract` for backend capabilities. The layout setting is independent of capability advertisement.
   A merged list advertises the common capabilities and includes settings revisions by manager.
@@ -547,8 +554,8 @@ blocker labels looked up by ID. Rank belongs to a list section, so a single deta
 
 The board and its row projections, decisions, cursors and write deltas come from
 [`schema/wire/todo-board.schema.json`](../../schema/wire/todo-board.schema.json). The hub combines the managers'
-typed groups and counts in manager order. It retains unknown enum strings on the wire. Omitted project groups or
-pending decisions on a contributing board mean the merged read cannot supply that field. Go and Web share
+typed groups and counts in manager order. It retains unknown enum strings on the wire. Omitted project groups,
+pending decisions or due buckets on a contributing board mean the merged read cannot supply that field. Go and Web share
 [response fixtures](../../spec/fixtures/todo-board/README.md) for the board and closed history.
 
 ## Whole-project linking and automatic linking
@@ -3035,6 +3042,11 @@ When a coding Agent cannot continue a to-do on its current provider or launcher 
 - **Idempotency and concurrency**: `(todo_id, operation_id)` is unique and combined with the per-to-do single-flight start claim so retrying the same operation or racing two requests cannot start two active workers or inject context twice.
 - **Safety refusal, approval, permission, and quiescence guards**:
   - A provider safety refusal stays a recorded blocker and never triggers a provider switch (`agent_switch`, `agents_switch`, `task_plan.continues`, or `POST /api/v1/todos/{id}/handoff`) or replays the refused action.
+    A refusal the runtime already got past is not a current blocker (#24015). That holds when Claude Code's
+    `model_refusal_fallback` names a fallback model, a real reply from that model followed the record (the transcript
+    reader sets `model_fallback.fallback_answered`), and the session has settled since: not working or starting, no
+    turn error, last words not a refusal. The record stays visible. A refusal with no fallback model, an unanswered or
+    newer refusal record, and rows from nodes that predate the field stay blockers, whoever asks.
   - Unresolved owner approvals or pending interactions stay visible and are never dismissed, granted, or replayed.
   - A provider/launcher switch never raises permissions above the predecessor's permission mode. For a read-only continuation, a `plan` predecessor stays in `plan` (including in `prompt` mode, even when the caller names an explicit `permission` that read-only normalization replaces); with no explicit `permission`, a `bypassPermissions` predecessor keeps that mode on an allow-all target (Claude/agy), while Codex keeps its read-only `plan` (or `default` in prompt mode). The main conversation or an authorized direction supervisor may choose another provider, launcher or owned machine under its existing dispatch authority after the continuation guards pass. `user_requested` records provenance, not extra permission. Implicit health detours, request prerequisites and private-boundary confirmations still hold the plan; ordinary conversations retain their existing start-authorization rules. Only a declared `money`, `outward` or `irreversible` owner step produces its corresponding typed plan notification. Other blocked plans stay visible in the conversation without a category-zero owner push (#17336).
   - If the predecessor execution cannot safely relinquish the workspace (offline machine or refused stop), the handoff defers without releasing links or starting a replacement.

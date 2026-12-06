@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/askround"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -222,7 +223,7 @@ func readTaskReviewArgs(args json.RawMessage, modelLed bool, now time.Time) (tas
 	} else if strings.TrimSpace(a.Until) != "" || strings.TrimSpace(a.WaitingOn) != "" || a.Evidence != nil {
 		return taskReviewCall{}, fmt.Errorf("until, waiting_on and evidence apply to parked only")
 	}
-	deadline, err := parseDeadline(a.Deadline, now)
+	deadline, err := askround.ParseDeadline(a.Deadline, now)
 	switch {
 	case err != nil:
 		return taskReviewCall{}, err
@@ -360,8 +361,9 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 	closesTask := verdict == reviewCancelled || verdict == reviewAccepted && !a.UserCheck
 	var exempt taskCloseExempt
 	if closesTask {
-		// A cancellation by the supervising conversation is not held by an open page alone (taskCloseExempt.viewers).
-		exempt.viewers = verdict == reviewCancelled && !background
+		// A passive page can stay open indefinitely. The supervising conversation can close the task while
+		// the page stays open. Unfinished work and recent owner messages still hold the close.
+		exempt.viewers = (verdict == reviewCancelled || verdict == reviewAccepted) && !background
 		if activityErr := s.taskCloseActivityErrorExcept(ctx, t, time.Now(), exempt); activityErr != nil {
 			if verdict == reviewCancelled && !background {
 				exempt.untouched = s.untouchedDispatch(ctx, t)

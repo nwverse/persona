@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistant/supervisionrole"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -50,6 +51,28 @@ func (s *Service) assistantRel() string {
 // settingsFresh is how long the settings read from the database are used before they are read again (the assistant
 // writes them itself; another hub sharing the database might too).
 const settingsFresh = 5 * time.Second
+
+// modelSettings are the settings in effect as the models read them (settingsView).
+func (s *Service) modelSettings(ctx context.Context) models.SettingsView {
+	v := s.settings(ctx)
+	return models.NewSettingsView(v.MachineID, v.Main, v.mainRouteMachine(), v.Launcher, v.DefaultPermissionMode, v.LimitFallbacks)
+}
+
+// savedLauncher is the main chat's launcher as saved ("": none); false while the settings cannot be read.
+func (s *Service) savedLauncher(ctx context.Context) (string, bool) {
+	v, ok := s.savedSettings(ctx)
+	return v.Launcher, ok
+}
+
+// savedEffectiveLauncher is the main chat's launcher the saved settings put in effect; false while they cannot be
+// read.
+func (s *Service) savedEffectiveLauncher(ctx context.Context) (string, bool) {
+	v, ok := s.savedSettings(ctx)
+	if !ok {
+		return "", false
+	}
+	return s.effective(ctx, v).Launcher, true
+}
 
 // Settings are the assistant's settings, as saved.
 type Settings struct {
@@ -160,8 +183,8 @@ type Settings struct {
 	MinutesDays *int `json:"minutes_days,omitempty"`
 	// KBTopics: the knowledge base organizes knowledge points by topic (#3783, kb/topics.go). nil is on (the default).
 	KBTopics *bool `json:"kb_topics,omitempty"`
-	// Dashboards: conversations may draft pages the owner keeps in the sidebar (#15017, pages_ui.go). nil is off (the
-	// default); only the owner changes it (a device with full access).
+	// Dashboards: conversations may draft pages the owner keeps in the sidebar (#15017, views/pages_ui.go). nil is off
+	// (the default); only the owner changes it (a device with full access).
 	Dashboards *bool `json:"dashboards,omitempty"`
 	// MainBackgroundFolded: the apps fold the main conversation's background rounds (another conversation's message,
 	// a scheduled task or follow-up) into one line that opens on request (#4314). nil is on (the default).
@@ -386,6 +409,8 @@ type Settings struct {
 	AutoSupervisionMode string `json:"auto_supervision_mode,omitempty"`
 	// SupervisionTriage is opt-in: eligible routine signals use the Sorting model before waking a supervisor.
 	SupervisionTriage *bool `json:"supervision_triage,omitempty"`
+	// PromptContextDedup enables grouped supervision entries and omits the About Me notes from compaction recovery.
+	PromptContextDedup *bool `json:"prompt_context_dedup,omitempty"`
 	// SupervisionBatchMinutes independently batches routine supervision per final recipient, anchored at its first
 	// routine signal. Nil or 0 preserves the legacy shared gather and spacing. Immediate signals bypass the batch.
 	SupervisionBatchMinutes *int `json:"supervision_batch_minutes,omitempty"`
@@ -580,6 +605,10 @@ func (s *Service) memoryExtensionStandingBytes(ctx context.Context) int {
 func (v Settings) workGuideOn() bool   { return v.WorkGuide == nil || *v.WorkGuide }
 func (v Settings) todosV2On() bool     { return v.TodosV2 == nil || *v.TodosV2 }
 func (v Settings) tasksKernelOn() bool { return v.TasksKernel.enabled() }
+
+func (v Settings) promptContextDedupOn() bool {
+	return v.PromptContextDedup != nil && *v.PromptContextDedup
+}
 
 // SettingsV2Enabled reports the assistant's effective Labs preference.
 func (s *Service) SettingsV2Enabled(ctx context.Context) bool {
@@ -980,7 +1009,7 @@ func (s *Service) kbTopicsNow() bool {
 
 // launcherNow is the launcher new conversations start with: Model configuration › Main chat's, else the assistant's own.
 func (s *Service) launcherNow(ctx context.Context) string {
-	if rec, err := s.modelRecord(ctx, "assistant"); err == nil && rec.Binding.Provider != "" {
+	if rec, err := s.models().ModelRecord(ctx, "assistant"); err == nil && rec.Binding.Provider != "" {
 		return strings.TrimPrefix(rec.Binding.Provider, "launcher.")
 	}
 	return s.settings(ctx).Launcher
@@ -989,7 +1018,7 @@ func (s *Service) launcherNow(ctx context.Context) string {
 // mainLauncherNow resolves the main-only binding without changing new-chat defaults.
 // An unreadable main override must not become permission to probe another launcher.
 func (s *Service) mainLauncherNow(ctx context.Context) string {
-	binding, err := s.resolveModel(ctx, purposeMain)
+	binding, err := s.models().ResolveModel(ctx, models.PurposeMain)
 	if err != nil {
 		return ""
 	}
@@ -1266,6 +1295,7 @@ type assistantView struct {
 	// AutoSupervisionMode is in effect: all, outcomes or off.
 	AutoSupervisionMode string `json:"auto_supervision_mode"`
 	SupervisionTriage   bool   `json:"supervision_triage"`
+	PromptContextDedup  bool   `json:"prompt_context_dedup"`
 }
 
 // view is GET /api/v1/assistant; withArchived lists archived conversations too (flagged `archived`). It lists the
@@ -1374,6 +1404,7 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		AutoSupervisionMessages:      autoSupervisionOf(v),
 		AutoSupervisionMode:          supervisionModeOf(v),
 		SupervisionTriage:            v.supervisionTriageOn(),
+		PromptContextDedup:           v.promptContextDedupOn(),
 		NextSuggestions:              v.NextSuggestions != nil && *v.NextSuggestions}
 	if d, ok := s.device(ctx, v.MachineID); ok {
 		out.Cwd = s.spaceCwd(ctx, d, sp)
@@ -1519,7 +1550,7 @@ func (s *Service) profileRoutes() {
 	})
 	s.handle("PUT /api/v1/assistant", s.putSettings)
 	s.handle(assistantwire.RoutePatchAssistantSettings, s.putSettings)
-	settings.CopyRoutes(s.handle, settingsHost{s})
+	settings.CopyRoutes(s.handle, settingsHost{s, s})
 	s.approvalExplanationRoute()
 	// warm: the app opened the chat tab; get a process ready so the first message skips claude's startup, and say what
 	// the main conversation still needs.
@@ -1590,12 +1621,12 @@ func (s *Service) warm(launcher string) {
 	defer cancel()
 	cfg := s.settings(ctx)
 	machine := cfg.MachineID
-	pick, picked := modelPick{}, false
+	pick, picked := models.ModelPick{}, false
 	switch {
 	case launcher != "":
 	case cfg.Main != "":
 		// Kept under the main conversation's machine, where its next message runs: that one is warmed then.
-		if pick, picked = s.modelPickOf(ctx, cfg.mainRouteMachine(), cfg.Main); picked {
+		if pick, picked = s.models().ModelPickOf(ctx, cfg.mainRouteMachine(), cfg.Main); picked {
 			machine = cfg.mainRouteMachine()
 		}
 	default: // after /clear: the next main conversation starts on the assistant's machine with the carried pick
@@ -1618,9 +1649,9 @@ func (s *Service) warm(launcher string) {
 	}
 	params := map[string]any{"cwd": cwd, "launcher": launcher, "is_main": true}
 	if picked {
-		err = s.applyPickFor(ctx, purposeMain, params, pick)
+		err = s.models().ApplyPickFor(ctx, models.PurposeMain, params, pick)
 	} else {
-		err = s.applyModel(ctx, purposeMain, params)
+		err = s.models().ApplyModel(ctx, models.PurposeMain, params)
 	}
 	if err != nil {
 		s.logf("warm model: %v", err)
@@ -1628,7 +1659,7 @@ func (s *Service) warm(launcher string) {
 	}
 	// The spare is adopted only by a new conversation in the same profile (node/assistant_spare.go), and a new one is
 	// started in the main chat's, on a carried pick too (startMain, startOn).
-	profiled := s.withNewConversationProfile(ctx, machine, params)
+	profiled := s.models().WithNewConversationProfile(ctx, machine, params)
 	ctx = context.WithValue(ctx, supervisionStartup{}, supervisionrole.RoleMain())
 	err = s.call(ctx, machine, DeviceAssistantWarm, params, nil)
 	if profiled && (nodeOutdated(err) || profileRefused(err)) { // as startOn: an old node, or another agent than Claude Code
@@ -1657,4 +1688,20 @@ func (s *Service) memory(ctx context.Context, op map[string]any, out any) error 
 	}
 	op["cwd"] = cwd
 	return s.call(ctx, d.ID, DeviceAssistantMemory, op, out)
+}
+
+// assistantDefaultLauncher returns the main chat's effective default launcher without mutating s.prefs' cache.
+func (s *Service) assistantDefaultLauncher(ctx context.Context) string {
+	var v Settings
+	s.prefs.mu.Lock()
+	if s.prefs.cached != nil && (s.store() == nil || time.Since(s.prefs.at) < settingsFresh) {
+		v = *s.prefs.cached
+		s.prefs.mu.Unlock()
+		return s.effective(ctx, v).Launcher
+	}
+	s.prefs.mu.Unlock()
+	if st := s.store(); st != nil {
+		_, _ = st.Setting(ctx, settingsKey, &v)
+	}
+	return s.effective(ctx, v).Launcher
 }
