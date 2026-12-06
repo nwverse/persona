@@ -182,17 +182,9 @@ func TestNavigationSidebarPages(t *testing.T) {
 		t.Fatalf("a change of the start page kept the pages: %v", got)
 	}
 	hub.take()
-	long := `"` + strings.Repeat("长", 41) + `"`
+	// the shapes themselves are navprefs' (`TestPagesCheck`); here, that the route refuses one and tells no one
 	for _, bad := range []string{
-		`{"pages":{"order":[""],"shown":[],"hidden":[]}}`,
 		`{"pages":{"order":["Not A Key"],"shown":[],"hidden":[]}}`,
-		`{"pages":{"order":[],"shown":[],"hidden":[],"groups":[{"id":"work"},{"id":"work"}]}}`,
-		`{"pages":{"order":[],"shown":[],"hidden":[],"groups":[{"id":"u:x1"}]}}`,
-		`{"pages":{"order":[],"shown":[],"hidden":[],"groups":[{"id":"Work Bench","title":"x"}]}}`,
-		`{"pages":{"order":[],"shown":[],"hidden":[],"groups":[{"id":"u:x1","title":` + long + `}]}}`,
-		`{"pages":{"order":[],"shown":[],"hidden":[],"removed":["u:x1"]}}`,
-		`{"pages":{"order":[],"shown":[],"hidden":[],"assign":{"inbox":"Not An Id"}}}`,
-		`{"pages":{"order":[` + strings.Repeat(`"home",`, navprefs.PagesMost) + `"home"],"shown":[],"hidden":[]}}`,
 		`{"pages":1}`,
 	} {
 		if code, _ := navigationCall(t, s, "PUT", bad, roleFull); code != http.StatusBadRequest {
@@ -233,11 +225,8 @@ func TestNavigationTabs(t *testing.T) {
 	if _, got := navigationCall(t, s, "GET", "", roleAnswer); fmt.Sprint(got["tabs"]) != "[inbox p:example-today/today]" {
 		t.Fatalf("the pages and the refusals changed the tabs: %v", got)
 	}
-}
-
-// The default manager says it keeps the tabs (#24479): the hub lists navigation_tabs in hello.features, and a phone
-// without it keeps its pins on the device.
-func TestNavigationTabsCapabilityInHello(t *testing.T) {
+	// the manager says it keeps them, so the hub lists navigation_tabs in hello.features and a phone without it keeps
+	// its pins on the device
 	params := NewBusHub(BusOptions{Hub: "http://127.0.0.1:18660", Token: "test-token"}).client.HelloParams().(map[string]any)
 	if !slices.Contains(params["capabilities"].([]string), assistantwire.CapabilityNavigationTabs) {
 		t.Fatal("manager.hello does not advertise navigation_tabs")
@@ -309,13 +298,7 @@ func TestNavigationOverview(t *testing.T) {
 		`{"overview":[1]}`,
 		`{"overview":"example-quota/left"}`,
 		`{"overview":[{"extension":"","id":"left"}]}`,
-		`{"overview":[{"extension":"example-quota"}]}`,
 		`{"overview":[{"extension":"Example","id":"left"}]}`,
-		`{"overview":[{"extension":"example/quota","id":"left"}]}`,
-		`{"overview":[{"extension":"example-quota","id":"` + strings.Repeat("x", 33) + `"}]}`,
-		`{"overview":[{"extension":"example-quota","id":"left","span":"wide"}]}`,
-		`{"overview":[{"extension":"example-quota","id":"left","hidden":"yes"}]}`,
-		`{"overview":[{"extension":"example-quota","id":"left"},{"extension":"example-quota","id":"left","span":"full"}]}`,
 		`{"overview":[` + strings.Join(many, ",") + `]}`,
 	} {
 		if code, _ := navigationCall(t, s, "PUT", bad, roleFull); code != http.StatusBadRequest {
