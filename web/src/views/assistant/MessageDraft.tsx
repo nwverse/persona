@@ -1,13 +1,15 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { ApiError } from "../../lib/api";
-import { cardDismissed, cardFiled, cardSent, dismissMessage, draftHeaders, draftPlaceholder, field, later, sendMessage, undoDismissMessage, useFeed, type FeedItem } from "../../lib/feed";
+import { cardDismissed, cardFiled, cardSent, draftHeaders, field, later, useFeed, type FeedItem } from "../../lib/feed";
+import { dismissMessage, draftPlaceholder, sendMessage, undoDismissMessage } from "../../lib/feed-actions";
 import { loadRoutedItem, useInbox } from "../../lib/inbox";
 import { MANAGER_HEADER, sameManager } from "../../lib/manager-choice";
 import { useStore } from "../../lib/store";
 import { statusWord, type WaitReason } from "../../lib/todo-wait-reason";
-import { clock, uuid } from "../../lib/format";
+import { uuid } from "../../lib/format";
 import { Button, cx, IconButton, Menu, toast, useMenu } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
+import { When } from "../../ui/When";
 import { t } from "../../i18n";
 import type { ComponentType } from "react";
 import type { Todo, TodoStatus } from "../../lib/todos";
@@ -152,7 +154,7 @@ export default function MessageDraft({ item, tasks }: { item: FeedItem; tasks: D
         <span id={headingId} className={cx("flex items-center gap-1 text-[12px] font-semibold", sent ? "text-green" : filed || dismissed ? "text-ink-2" : "text-accent")}>
           <Icon name={sent ? "check" : filed || dismissed ? "archive" : "pencil"} size={12} />
           {sent ? t("assistant-task-actions.replied_as_you") : dismissed ? t("assistant-task-actions.dismiss_draft") : filed ? t("assistant-task-actions.filed_title") : t("assistant-task-actions.draft_from_progress")}
-          {sent && <span className="ml-auto font-normal text-ink-3">{clock(sent.at)}</span>}
+          {sent && <When at={sent.at} className="ml-auto font-normal text-ink-3" />}
         </span>
         {!resolved ? (
           // Named by the visible heading above it; the global focus ring covers only buttons and links, so it draws its own.

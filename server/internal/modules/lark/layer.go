@@ -89,6 +89,9 @@ type Host interface {
 	// BoardCard is the waiting list as a card (the core's board_rows.go), drawn as of now; said is the card without its
 	// "updated at" note. FleetReady: the pending cards are read (before it a board would say nothing is waiting).
 	BoardCard(ctx context.Context, now time.Time) (card *botcard.Card, fallback, said string)
+	// OverviewDigest is the server-owned read-only projection consumed by overviewcard.
+	OverviewDigest(ctx context.Context, axis string, limit int) (assistantwire.OverviewDigest, error)
+	FeishuCardChartsEnabled(ctx context.Context) bool
 	FleetReady() bool
 	// InboxDone files an item (dismissed: muted along with it); InboxMute mutes what is tagged tag = value in source.
 	InboxDone(ctx context.Context, id string, dismissed bool) error
@@ -120,6 +123,8 @@ type Host interface {
 	AnswerLanguage(locale string) string
 	// ReminderTodo is the to-do a reply to its reminder carries (nil: gone, unreadable or kept private).
 	ReminderTodo(ctx context.Context, todoID string) *prompts.BotTodo
+	// ReportTodoRecipientInvalid records a permanent recipient failure attributed to this bound todo; it never closes it.
+	ReportTodoRecipientInvalid(ctx context.Context, todoID string, code int)
 
 	// What the owner's message may be besides a message to its target (message.go): "don't report back" for a
 	// to-do taken in the chat, an answer to a conclusion's question or a "Please verify" card, the exact approval of

@@ -40,7 +40,12 @@ final class AppModel {
     var hubSignOut: HubSignOutScope?
     /// One per group, in the registry's order; the demo's alone in Demo Mode.
     private(set) var links: [HubLink] = [] {
-        didSet { syncHerdrTabNameGroups() }
+        didSet {
+            #if os(iOS)
+            for gone in oldValue where !links.contains(where: { $0 === gone }) { gone.updateQuestionReadPairings([]) }
+            #endif
+            syncHerdrTabNameGroups()
+        }
     }
     /// Hub groups whose `use_herdr_tab_name` setting is enabled (#13899). Only mutates when the set changes,
     /// so ordinary session pushes and heartbeats never redraw views that read it.
@@ -491,6 +496,7 @@ final class AppModel {
     /// Where the snapshot and the outbox are kept (`StateCache`): the app's Caches/state (nil), or a folder of a test's
     /// own, so that its model starts from what the test wrote, not from what the simulator's app saved (#1637).
     let stateFolder: URL?
+    let navigationCounts: NavigationCounts
     #if DEBUG
     /// Unit tests: the client every group's requests go to (`FakeHub.client`) instead of the paired hubs'.
     @ObservationIgnored var apiForTests: APIClient?
@@ -729,11 +735,19 @@ final class AppModel {
                     UserDefaults.standard.set(false, forKey: AgentHighlightsTab.storedSelectionKey)
                 }
             }
+            let nextDensity = VisualAnswersDensity.parse(assistantConfig?.visualAnswersDensity)
+            if visualAnswersDensity != nextDensity { visualAnswersDensity = nextDensity }
+            let nextIntelligentUI = assistantConfig?.intelligentUIV1 == true
+            if intelligentUIV1Enabled != nextIntelligentUI { intelligentUIV1Enabled = nextIntelligentUI }
             saveSnapshot()
         }
     }
     /// Narrow switch read by `AgentsList` so unrelated `assistantConfig` refreshes do not redraw the Agents list (P5).
     private(set) var agentsHighlightsEnabled = false
+    /// Narrow visual card density read by assistant cards (`auto` | `compact` | `text_only`, P5).
+    private(set) var visualAnswersDensity: VisualAnswersDensity = .auto
+    /// Narrow Phase 1 seamless HTML container Lab flag (`intelligent_ui_v1`, P5).
+    private(set) var intelligentUIV1Enabled = false
     /// Bumped when `assistant_settings` arrives for the shown assistant so open settings pages (such as Labs) reload.
     private(set) var assistantSettingsRevision = 0
     /// Moves on each `assistant_watches` push from the hub-level group's hub (#21594), naming the assistant whose watches
@@ -947,6 +961,7 @@ final class AppModel {
     init(stateFolder: URL? = nil, personas store: PersonaStore? = nil,
          readHubRegistry: @escaping () -> HubStore.Loaded = { HubStore.read() }, hubSelectionDefaults: UserDefaults = .standard) {
         self.stateFolder = stateFolder
+        navigationCounts = NavigationCounts(folder: stateFolder)
         self.readHubRegistry = readHubRegistry
         self.hubSelectionDefaults = hubSelectionDefaults
         personas = store ?? PersonaStore()
@@ -1141,23 +1156,32 @@ final class AppModel {
         var out: [HubLink] = []
         for g in wanted {
             guard let primary = registry.primary(g) else { continue }
+            let link: HubLink
             if let had = links.first(where: { $0.group == g && !$0.isDemo }) {
                 had.fallback = primary.config
-                out.append(had)
+                link = had
             } else {
-                out.append(makeLink(g, primary.config))
+                link = makeLink(g, primary.config)
             }
+            #if os(iOS)
+            link.updateQuestionReadPairings(registry.members(g))
+            #endif
+            out.append(link)
         }
         for gone in links where !out.contains(where: { $0 === gone }) { gone.live.disconnect() }
         links = out
         for link in links where !link.isDemo { link.live.route = routePicker(link.group) }
         arrangeAddresses()
         if link(hubGroup) == nil, let first = links.first { rememberHubGroup(first.group) }
+        syncCountsPairings()
         applyPersonaPalette()
         relabelMachines()
         syncExtensionSurfaces()
         #if os(iOS)
         pageVisibility.follow(hub?.group, link: hub.map(ObjectIdentifier.init))
+        #if canImport(PersonaNavigationSchedules)
+        syncNavigationBinding()
+        #endif
         #endif
     }
 
@@ -1185,7 +1209,20 @@ final class AppModel {
         }
         agentsDisplay.onChange = { [weak self] in self?.syncHerdrTabNameGroups() }
         let link = HubLink(group: group, config: config, pins: pins, agentsDisplay: agentsDisplay)
-        link.live.onEvent = { [weak self] ev in self?.handle(ev.stamped(group), group: group) }
+        link.live.onEvent = { [weak self, weak link] ev in
+            guard let self, let link, self.link(group) === link else { return }
+            self.handle(ev.stamped(group), group: group)
+        }
+        #if os(iOS)
+        link.live.usesCountsView = true
+        if config.isDemo {
+            navigationCounts.forgetDemo()
+        } else {
+            link.live.prepareConnection = { [weak self] config in
+                await self?.prepareNavigationCounts(config, group: group)
+            }
+        }
+        #endif
         link.live.prepareEvent = { Self.prepare($0) }
         link.live.onConnected = { [weak self] in self?.didConnect(group) }
         link.live.onChange = { [weak self] in
@@ -1754,6 +1791,7 @@ final class AppModel {
         for g in Set(registry.groups).union(PushCrypto.allKeys().map(\.group)) { PushCrypto.removeKey(group: g) }
         links = []
         registry = HubRegistry()
+        syncCountsPairings()
         #if os(iOS)
         refreshStarred(reset: true)
         refreshAssistantNotifications(reset: true)
@@ -2366,6 +2404,14 @@ final class AppModel {
         }
     }
 
+    /// The hub's answer to a conversation-order write (#23285, `ConversationArrange`), kept in the held settings of the
+    /// hub and assistant it was written to only.
+    func keepConversationOrder(_ order: [String], from api: APIClient) {
+        guard showsPage(of: api), assistantConfig != nil else { return }
+        let kept = order.isEmpty ? nil : order
+        if assistantConfig?.conversationOrder != kept { assistantConfig?.conversationOrder = kept }
+    }
+
     /// The places changed on the hub (`assistant_pages`, the Dashboards switch): read them again. A change that comes while
     /// a read is under way makes one more read after it, so a burst costs two reads and the last answer is the newest.
     func extensionPlacesChanged() {
@@ -2453,8 +2499,18 @@ final class AppModel {
     /// A child whose parent row is already in hand opens that parent, with the child's card revealed. Anything else
     /// opens immediately. A child whose row is not loaded yet is looked up in the background (`refreshSessionDetail`),
     /// and moves to the parent only when that parent row exists.
+    /// Serial owner for running terminal Agent engine switches (`PersonaAgentSwitch`, #23393).
+    @ObservationIgnored let agentSwitch = AgentSwitchStore()
+
     func open(_ key: SessionKey, latestAnswer: Bool = false, reveal: String? = nil, revealKey: SessionKey? = nil) {
         provisionalChat = nil
+        // Links to parked earlier `engine_history` legs route to the active session that owns them (#23393).
+        if reveal == nil, revealKey == nil, !openingExactStar(key),
+           let active = activeEngineHistoryHome(key), active != key {
+            moveDraft(from: key, to: active)
+            open(active, latestAnswer: latestAnswer)
+            return
+        }
         // A side session lives in its parent's chat (#7944): its parent opens with the side shown over it, not with a
         // child's card revealed (`openChat` turns it into the parent and `sideLanding`).
         if reveal == nil, revealKey == nil, !openingExactStar(key), sideFold.home[key] == nil,
@@ -2504,8 +2560,12 @@ final class AppModel {
         }
         provisionalChat = nil
         var target = key
-        if sideFold.home[key] == nil, let home = localChildHome(key), home.key != key, let childKey = home.childKey {
-            moveDraft(from: key, to: home.key)
+        if let active = activeEngineHistoryHome(key), active != key {
+            moveDraft(from: key, to: active)
+            target = active
+        }
+        if sideFold.home[target] == nil, let home = localChildHome(target), home.key != target, let childKey = home.childKey {
+            moveDraft(from: target, to: home.key)
             target = home.key
             revealToken += 1
             revealChild = ChildReveal(key: childKey, token: revealToken)
@@ -2624,6 +2684,12 @@ final class AppModel {
         AgentSync.stopDiskPull(key)
         let c = ChatStore(key: key, cacheFolder: stateFolder)
         c.onArrived = { [weak self] in self?.saveOutbox() }
+        c.onArrivedIDs = { [weak self] ids in
+            for id in ids { self?.agentSwitch.noteSendEchoed(key, id: id) }
+        }
+        c.onEchoClientMsgIDs = { [weak self] ids in
+            self?.agentSwitch.noteTranscriptClientMessageIDs(key, ids: ids)
+        }
         if let current = session(key), current.assistant == true {
             c.updateQueuePhotoMarks(queued: current.queued, own: current.ownQueuedCount)
         }
@@ -2748,6 +2814,11 @@ final class AppModel {
     }
 
     private func loadSessionDetail(_ key: SessionKey, api: APIClient, listHint: String?) async {
+        #if canImport(PersonaAgentSwitch)
+        let switchEpoch = agentSwitch.currentEpoch(for: key)
+        #else
+        let switchEpoch: UInt64 = 0
+        #endif
         do {
             // Not in the list: there is no detail to add. This runs on its own whenever a chat opens, so a session the
             // list does not have (hidden from it, or gone) is not a chat error. A transcript that cannot be read is
@@ -2779,7 +2850,8 @@ final class AppModel {
             }
             // In its place: the same row again must leave the list equal, or every reader of the sessions redraws
             // for nothing (#4683). A child whose parent is gone is a row of its own.
-            applySessions([key.machineRef: Self.replacing(full, in: sessionsByMachine[key.machineRef] ?? [])])
+            applySessions([key.machineRef: Self.replacing(full, in: sessionsByMachine[key.machineRef] ?? [])], observeAgentSwitch: false)
+            observeAgentSwitchDetail(full, for: key, expectedEpoch: switchEpoch)
             await refreshOpenChildren(key, hint: listHint)
         } catch {
             detailAt[key] = nil
@@ -4018,7 +4090,7 @@ final class AppModel {
     /// update once for the lot, and only when a list really changed; the notifications, the watch and the chats kept
     /// current in the background (`AgentSync`) follow them. The one place the lists land (msg-render's SessionStore
     /// replaces its inside, docs/apple/ios-state.md).
-    func applySessions(_ byMachine: [MachineRef: [Session]], complete: Bool = true) {
+    func applySessions(_ byMachine: [MachineRef: [Session]], complete: Bool = true, observeAgentSwitch: Bool = true) {
         if complete { reconcileHeldRetries(byMachine) }
         let marksBefore = seenOutbox.marks.count
         let byMachine = seenOutbox.land(byMachine, at: Date(), dropMissing: complete)
@@ -4063,6 +4135,14 @@ final class AppModel {
             AgentSync.shared.sessions(new)
         }
         if effortSettled { flushOutbox() }
+        #if canImport(PersonaAgentSwitch)
+        if observeAgentSwitch, !olds.isEmpty {
+            let grouped = Dictionary(grouping: olds.flatMap(\.new), by: \.group)
+            for (group, rows) in grouped {
+                agentSwitch.observeCompleteRows(rows, group: group, hubFeatures: features(group), onFollow: handleAgentSwitchFollow)
+            }
+        }
+        #endif
         readSettingsForNewTaskConversations(olds)
         // A link may have opened a child before this list held its parent. Once the parent row is here, that page is
         // the parent's. An ordinary open is not a child, so a list update does not move it.
@@ -4070,6 +4150,12 @@ final class AppModel {
     }
 
     private func redirectFoldedOpenChat() {
+        // A parked earlier `engine_history` leg opens its active session once the list arrives (#23393).
+        if let shown = openChat, let active = activeEngineHistoryHome(shown), active != shown {
+            moveDraft(from: shown, to: active)
+            open(active)
+            return
+        }
         // A side session asked for before its parent was listed: its parent's chat, with the side shown (#7944).
         if let shown = openChat, sideFold.home[shown] != nil {
             openChat = shown
@@ -4201,12 +4287,17 @@ final class AppModel {
         case .hello(let hello):
             #if os(iOS)
             if isHub { refreshPageVisibility() }
+            #if canImport(PersonaNavigationSchedules)
+            if isHub { syncNavigationBinding(refresh: true) }
+            #endif
             #endif
             let previousSurfaceCapabilities = extensionSurfaceCapabilities
             link(group)?.received(hello)
+            countsHello(hello, group: group)
             if let link = link(group), !link.isDemo { Task { await link.agentsDisplay.refresh() } }
             // The hub may turn modules off, or on again (#13849, docs/apple/ios.md "Modules"); kept per hub.
             ModuleState.shared.heard(Set(hello.features), from: group, isHub: isHub)
+            agentSwitch.updateHubFeatures(group, features: Set(hello.features))
             if isHub { RecordingModule.tellSurfaces() } // the watch, the widgets and the control follow the recording module too (#15214)
             #if os(iOS)
             if isHub { Task { await HealthIntakeSync.shared.refresh(model: self) } }
@@ -4278,6 +4369,10 @@ final class AppModel {
             }
             // Marks the last socket may have swallowed, or an HTTP request that failed, go again over this one.
             for key in seenOutbox.unanswered(group: group, at: Date()) { deliverSeen(key) }
+        case .counts(let message):
+            if let link = link(group), let key = countsKey(for: link), navigationCounts.receive(message, from: key) {
+                countBadges()
+            }
         case .terminal(let key, let event):
             terminalHandlers[key]?(event)
         case .fsChanged(let machineID, let cwd, let dirs, let git):
@@ -4395,6 +4490,12 @@ final class AppModel {
             // The kept Dashboards pages changed (#15017): the drawer's and the sidebar's places are read again. Only the
             // default manager of the hub shown has them (`ExtensionSlots.shared` names none).
             if isHub { extensionPlacesChanged() }
+        case .navigation(let data):
+            #if os(iOS) && canImport(PersonaNavigationSchedules)
+            if isHub { receiveNavigationEvent(data, group: group) }
+            #else
+            _ = data
+            #endif
         case .healthStrength:
             if isHub { healthIntakeRevision += 1 }
             ExtensionUIRegistry.shared.invalidate(extension: HealthIntakeUI.id, ui: nil, group: group)
@@ -4413,6 +4514,8 @@ final class AppModel {
             AssistantViewsStore.shared.receiveBlocks([key], conversation: conversation, group: group)
         case .assistantViewAction(let conversation, let action):
             AssistantViewsStore.shared.receive(action, conversation: conversation, group: group)
+        case .assistantSurfaceStream(let envelope, let rawFrame):
+            AssistantViewsStore.shared.receiveSurface(envelope, rawFrame: rawFrame, group: group)
         case .taskPlan(let plan):
             if isHub { TasksStore.shared.received(plan) }
         case .fleet(let state):
@@ -4598,6 +4701,7 @@ final class AppModel {
     private static func perfName(_ ev: ServerEvent) -> String {
         switch ev {
         case .hello: "hello"
+        case .counts: CountsViewMessage.messageType
         case .machines: "machines"
         case .sessions: "sessions"
         case .sessionsDelta: "sessions_delta"
@@ -4633,10 +4737,12 @@ final class AppModel {
         case .healthItems: "health_items"
         case .healthIntake: "health_intake"
         case .assistantPages: "assistant_pages"
+        case .navigation: "navigation"
         case .assistantFeed: "assistant_feed"
         case .assistantView: "assistant_view"
         case .assistantViewAction: "assistant_view_action"
         case .assistantViewBlock: "assistant_view_block"
+        case .assistantSurfaceStream: "assistant_surface_stream"
         case .taskPlan: "task_plan"
         case .fleet: "fleet"
         case .hubUpdate: "hub_update"
@@ -4994,8 +5100,8 @@ final class AppModel {
     /// photo that can't be had, or doesn't fit beside the ones already in the box, leaves its path in the words (a video
     /// its tag). A pathless Persona photo stays in the composer even past the picker's cap, and an unreadable preview
     /// keeps its original payload: nothing is silently lost. Returns the text fallbacks and unreadable preview counts.
-    private func restoreQueued(_ key: SessionKey, _ draft: QueuedDraft, sent: [ImagePayload],
-                               preservePayloads: Bool) async -> (left: Int, unpreviewable: Int) {
+    func restoreQueued(_ key: SessionKey, _ draft: QueuedDraft, sent: [ImagePayload],
+                       preservePayloads: Bool) async -> (left: Int, unpreviewable: Int) {
         let held = composerAttachments(key)
         // Each photo with its path on the machine (the outbox's in the order they went, as the paths are).
         var photos: [(path: String?, photo: (UIImage, ImagePayload))] = []
@@ -5101,7 +5207,8 @@ final class AppModel {
     /// the send was accepted, so a composer clears only then (a refusal must leave everything typed or restored in place).
     @discardableResult
     /// via: how the app wrote it when the user did not type it (`APIClient.MessageVia`).
-    func sendNow(_ key: SessionKey, text: String, images: [ImagePayload] = [], via: APIClient.MessageVia? = nil) -> Bool {
+    func sendNow(_ key: SessionKey, text: String, images: [ImagePayload] = [], via: APIClient.MessageVia? = nil,
+                 isOwnerComposer: Bool = false) -> Bool {
         guard allowSend(key, forMessage: true) else { return false }
         // Take-back can retain pathless hub photos past the picker's cap; the person removes some before sending.
         let limits = imageLimits(key)
@@ -5119,6 +5226,9 @@ final class AppModel {
                 $0.requiredEffort != nil && ($0.state == .waiting || $0.state == .sending)
             })?.requiredEffort
         if msg.requiredEffort != nil { msg.state = .waiting }
+        #if canImport(PersonaAgentSwitch)
+        _ = applySwitchPlan(to: &msg, key: key, isOwnerComposer: isOwnerComposer)
+        #endif
         store.pending.append(msg)
         saveOutbox()
         Haptics.tap()
@@ -5161,9 +5271,22 @@ final class AppModel {
                 // Saved before it goes: an app killed meanwhile sends it again under the id it went with.
                 store.pending[i].id = UUID()
                 store.pending[i].refused = nil
+                #if canImport(PersonaAgentSwitch)
+                rebindSwitchIntentForRotatedID(&store.pending[i])
+                #endif
             }
-            if refused || retryingEffort { saveOutbox() }
-            deliver(key, store.pending[i], clearDraft: clearDraft)
+            let retryingSwitch = !refused && store.pending[i].switchDispatched != true && (store.pending[i].switchIntent != nil || store.pending[i].waitsForSwitch == true)
+            if retryingSwitch {
+                store.pending[i].switchIntent = nil
+                store.pending[i].waitsForSwitch = nil
+                store.pending[i].failure = nil
+                store.pending[i].stalledSince = nil
+                #if canImport(PersonaAgentSwitch)
+                _ = applySwitchPlan(to: &store.pending[i], key: key, isOwnerComposer: store.pending[i].via == nil)
+                #endif
+            }
+            if refused || retryingEffort || retryingSwitch { saveOutbox() }
+            if store.pending[i].state == .waiting { flushOutbox() } else { deliver(key, store.pending[i], clearDraft: clearDraft) }
             return
         }
         chat(key).pending[i].state = .sending
@@ -5177,6 +5300,7 @@ final class AppModel {
             guard let j = chat(key).pending.firstIndex(where: { $0.id == msg.id }) else { return }
             if state == "done" {
                 chat(key).pending[j].mayHaveArrived = nil
+                agentSwitch.noteSendEchoed(key, id: msg.id)
                 settleSend(key, msg.id, .sent)
                 return
             }
@@ -5185,8 +5309,12 @@ final class AppModel {
                 deliver(key, chat(key).pending[j], clearDraft: clearDraft)
                 return
             }
+            agentSwitch.clearUncertainSending(key, id: msg.id)
             chat(key).pending[j].id = UUID()
             chat(key).pending[j].mayHaveArrived = nil
+            #if canImport(PersonaAgentSwitch)
+            rebindSwitchIntentForRotatedID(&chat(key).pending[j])
+            #endif
             saveOutbox()
             deliver(key, chat(key).pending[j], clearDraft: clearDraft)
         }
@@ -6166,7 +6294,7 @@ final class AppModel {
     }
 
     /// Agents (not the assistant) waiting on the user, not muted: the Agents tab's badge, the shell's Agents.
-    var agentsWaiting: Int { badges.agents }
+    var agentsWaiting: Int? { badges.agents }
 
     /// The shell's Settings sheet is up. Here and not in the shell's state: picking a style in it rebuilds the whole tree
     /// (`look`), and the rebuilt shell puts the sheet back on the same page (`settingsPath`).
@@ -6392,6 +6520,9 @@ final class AppModel {
         refreshStarred(reset: true)
         refreshAssistantNotifications(reset: true)
         refreshPageVisibility()
+        #if canImport(PersonaNavigationSchedules)
+        syncNavigationBinding(refresh: true)
+        #endif
         #endif
         followScope()
         // The avatar is the new hub's from now, before its list is read below: a card tapped meanwhile goes to it.
@@ -6497,58 +6628,17 @@ final class AppModel {
 
     // MARK: Badges
 
-    /// The tab badges' numbers, counted here when what they count changes and published only when a number does
-    /// (docs/apple/ios-state.md「Step 3」): the tabs read two numbers, not every pending question and its session.
+    /// The tab badges are published only when their numbers or availability change.
     private(set) var badges = TabBadges()
     @ObservationIgnored private var watchingMutes = false
 
-    /// The tabs count the current assistant's cards (docs/assistant/managers.md "Pages"); what waits at each assistant
-    /// is counted beside them for the switcher (`assistantWaiting`).
+    /// Refreshes the shell's badges and the old-hub switcher's fallback.
     func countBadges() {
-        var b = TabBadges()
-        let scope = assistantScope
-        func place(_ key: SessionKey) -> TabBadges.Place {
-            TabBadges.place(key, session: sessionIndex[key], quiet: isQuiet(key), mutes: pinsStore(key.group)?.mutes)
-        }
-        // A directory-hidden session's cards count nowhere, as the pages leave them out (`directoryVisibleInteractions`).
-        let session = cardSessionResolver()
-        // A card its task's supervisor holds is the supervisor's until it passes it up (`Interaction.supervisorHeld`).
-        for ix in interactions.values where !ix.isDisplayMirror && session(ix.sessionKey)?.hiddenByDirectory != true && !ix.supervisorHeld {
-            guard scope.has(ix.manager ?? session(ix.sessionKey)?.manager, group: ix.group) else { continue }
-            // A quiet task's agent asking is the main conversation's to tell (#1731): its count goes there, not on Agents.
-            switch place(ix.sessionKey) {
-            case .assistant, .quiet: b.assistant += 1
-            case .agents, .muted: break
-            }
-        }
-        // Agents counts what its Needs You section lists: one per session that waits for the user, not one per card.
-        // A kept row of a session the paging list has since left out (hidden) is not one waiting: read through the same
-        // projection as its cards.
-        let waitingNow = waitingRows(scoped(allSessions), reading: session)
-        b.agents = AgentsNeedsYou.badge(AgentsNeedsYou.rows(cards: scopedInteractions, waiting: AgentsNeedsYou.waiting(waitingNow)),
-                                        session: { self.sessionIndex[$0] }, place: place)
+        let b = resolvedTabBadges()
         if b != badges { badges = b }
-        let waiting = waitingAgents()
+        let waiting = legacyWaitingAgents()
         if waiting != assistantWaiting { assistantWaiting = waiting }
         if !watchingMutes { watchingMutes = true; watchMutes() }
-    }
-
-    /// The agents waiting at each assistant of the hub-level group's hub; none with one assistant. The sessions in
-    /// Needs You are the ones read for it where the hub's lists are bounded (`needsYou`), else the app's own.
-    private func waitingAgents() -> [String: Int] {
-        guard let group = hub?.group, let roster = managerRosters[group], roster.isMulti else { return [:] }
-        let rows = needsYou.flatMap { $0.group == group ? $0.rows : nil } ?? allSessions
-        // The cards and their sessions as the pages and the tab badges read them (`directoryVisibleInteractions`).
-        let resolve = cardSessionResolver()
-        return AssistantBadges.waiting(roster: roster, group: group, sessions: waitingRows(rows, reading: resolve),
-                                       interactions: directoryVisibleInteractions(reading: resolve),
-                                       known: resolve) { key, session in
-            if session?.hiddenByDirectory == true || resolve(key)?.hiddenByDirectory == true { return false }
-            switch TabBadges.place(key, session: session, quiet: session?.quiet == true || isQuiet(key), mutes: pinsStore(key.group)?.mutes) {
-            case .assistant, .agents: return true
-            case .quiet, .muted: return false
-            }
-        }
     }
 
     // MARK: The current assistant's scope
@@ -6576,7 +6666,7 @@ final class AppModel {
     /// manager filter) has every assistant's sessions already, kept current: nothing is read for it. Nor by a roster
     /// the last launch kept, before the hub answers its own (`rostersKept`).
     func followNeedsYou() {
-        guard let group = hub?.group, managerRosters[group]?.isMulti == true, !rostersKept.contains(group),
+        guard let group = hub?.group, usesLegacySwitcherCounts(in: group), managerRosters[group]?.isMulti == true, !rostersKept.contains(group),
               features(group).contains("sessions_list"), sessionLists.lists[group]?.paged == true else {
             if needsYou != nil {
                 needsYou = nil
@@ -6600,8 +6690,9 @@ final class AppModel {
 
     /// One read of the hub-level hub's sessions in Needs You; a failed one keeps the last.
     func readNeedsYou() async {
-        guard let group = hub?.group, let api = api(group), let rows = try? await api.sessionsNeedingYou() else { return }
-        guard group == hub?.group else { return }
+        guard let group = hub?.group, usesLegacySwitcherCounts(in: group),
+              let api = api(group), let rows = try? await api.sessionsNeedingYou() else { return }
+        guard group == hub?.group, usesLegacySwitcherCounts(in: group) else { return }
         needsYou = (group, rows)
         countBadges()
     }
@@ -7167,8 +7258,8 @@ struct ChildReveal: Equatable {
 /// Questions and approvals waiting, as the tab bar counts them: the Persona tab's (its conversations') and the Agents
 /// tab's (the agents', muted ones left out).
 nonisolated struct TabBadges: Equatable, Sendable {
-    var assistant = 0
-    var agents = 0
+    var assistant: Int?
+    var agents: Int?
 
     /// Whose the agent `key` is, for what counts it: one of Persona's own conversations, a quiet task's agent (#1731:
     /// the main conversation tells about it), a muted one (it or its space, `Pins.mutes`, the hub's rule), or one of

@@ -514,19 +514,15 @@ func sendCalls(f *fakeHub, id string) int {
 
 // copyOf is what m holds now, as a database left behind by a manager that stopped.
 func (m *memStore) copyOf() *memStore {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	c := &memStore{vals: map[string][]byte{}}
-	for k, v := range m.vals {
-		c.vals[k] = slices.Clone(v)
+	c := &memStore{}
+	for k, v := range m.RawPrefix("") {
+		c.SetRaw(k, slices.Clone(v))
 	}
 	return c
 }
 
 func failPuts(st *memStore, err error) {
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	st.failPut = err
+	st.FailPuts(err)
 }
 
 // stillLooking checks kept message id is waiting to be looked for again, later, never to be sent by itself.
@@ -798,7 +794,7 @@ func TestUndeliveredFailureBeforeTheSendIsNoDoubt(t *testing.T) {
 	s.deletedConversations.mu.Lock()
 	s.deletedConversations.loaded, s.deletedConversations.rows = false, nil
 	s.deletedConversations.mu.Unlock()
-	st.failKey(deletedConversationsKey, context.DeadlineExceeded)
+	st.FailKey(deletedConversationsKey, context.DeadlineExceeded)
 	s.undeliveredPass(context.Background(), time.Now().Add(time.Hour))
 	if n := sendCalls(f, "msg-1"); n != 0 {
 		t.Fatalf("session.send was reached %d times", n)
@@ -806,7 +802,7 @@ func TestUndeliveredFailureBeforeTheSendIsNoDoubt(t *testing.T) {
 	if q := undeliveredOf(t, s, "conv1"); len(q) != 1 || q[0].State != proto.UndeliveredWaiting || q[0].inDoubt() || !q[0].TriedAt.IsZero() {
 		t.Fatalf("a failure before the send was taken as a try in doubt: %+v", q)
 	}
-	st.failKey(deletedConversationsKey, nil)
+	st.FailKey(deletedConversationsKey, nil)
 	s.undeliveredPass(context.Background(), time.Now().Add(time.Hour))
 	if n := sendCalls(f, "msg-1"); n != 1 {
 		t.Fatalf("sent %d times, want once", n)
@@ -823,7 +819,7 @@ func failBeforeSend(s *Service, st *memStore, err error) {
 	s.deletedConversations.mu.Lock()
 	s.deletedConversations.loaded, s.deletedConversations.rows = false, nil
 	s.deletedConversations.mu.Unlock()
-	st.failKey(deletedConversationsKey, err)
+	st.FailKey(deletedConversationsKey, err)
 }
 
 // failedAfterDoubt leaves kept message id failed after a try in doubt that began at started, for the owner's Retry.

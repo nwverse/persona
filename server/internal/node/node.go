@@ -336,19 +336,21 @@ type Node struct {
 	// (stop_provenance.go).
 	uncertainResumes resumeStarts
 	// freshForks: branches nothing has started yet, which a message may start (stopped.go); a stopped agent may not.
-	freshForks map[string]bool
-	starts     startLog       // sessions starting in the background (starting.go)
-	ups        uploads        // files arriving from the phone (upload.go)
-	fileOps    fileOperations // copy / zip progress polled by the phone and web (fileoperation.go)
-	sysOnce    sync.Once      // system: read once (metrics.go)
-	sys        proto.System
-	health     machineHealth // disks and limits near exhaustion, read with the samples (machine_health.go)
+	freshForks     map[string]bool
+	starts         startLog           // sessions starting in the background (starting.go)
+	ups            uploads            // files arriving from the phone (upload.go)
+	fileOps        fileOperations     // copy / zip progress polled by the phone and web (fileoperation.go)
+	archiveStreams archiveStreamCache // bounded in-memory cursors for file.archive_entry (file_archive.go)
+	sysOnce        sync.Once          // system: read once (metrics.go)
+	sys            proto.System
+	health         machineHealth // disks and limits near exhaustion, read with the samples (machine_health.go)
 
 	// Streaming uploads and test hooks for machine file browser (machine_files_write.go).
 	mfUps                        machineFileUploads
 	machineFileUploadMaxBytes    int64  // test override (0 = proto.MachineFileUploadMaxBytes)
 	machineFileWriteBeforeVerify func() // test hook invoked before pre-rename re-verification
 	machineFilePreviewAfterRead  func() // test hook invoked after preview read before post-read stat verification
+	copyBeforeTreeHook           func() // test hook invoked in copyOne before copyTree
 
 	// droppedResume: herdr servers (ServerID) found too old to keep a resume command, each warned about once
 	// (herdrresume.go warnDroppedResume).
@@ -997,7 +999,12 @@ func (n *Node) recoverAssistantSend(ctx context.Context, id, text string) error 
 }
 
 // writeClaudeConfig writes the files the sessions Persona starts load (hooks, MCP, skills; generatedFiles).
-func (n *Node) writeClaudeConfig() error { return writeGeneratedConfig(n.dir, n.bin) }
+// The shared mcp.json follows the connection's current hub-capability snapshot: until the authenticated hub's
+// features arrive (and for an old hub that does not announce persona_contracts_v1) it keeps the dual legacy
+// registration, exactly as agentAllowedToolsWith reads the same snapshot for the Agent --allowedTools list.
+func (n *Node) writeClaudeConfig() error {
+	return writeGeneratedConfig(n.dir, n.bin, !n.hubSupportsPersonaContracts())
+}
 
 // hubSupportsPersonaContracts snapshots the hub capability for one process start.
 // Until the authenticated hub's configuration arrives, keep the legacy MCP alias.
@@ -1017,6 +1024,9 @@ func (n *Node) handle(ctx context.Context, method string, params json.RawMessage
 		if !rpc.AfterReply(ctx, done) {
 			defer done()
 		}
+	}
+	if method == "session.image" {
+		return n.handleSessionImage(ctx, params)
 	}
 	result, resultErr = n.handleMethod(ctx, method, params)
 	if resultErr == nil {
@@ -1876,6 +1886,13 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		if c.HubFeatures != nil || c.MachineID != "" {
 			n.hubPersonaContracts.Store(c.HubFeatures != nil && slices.Contains(*c.HubFeatures, nodeproto.PersonaContracts))
 			n.hubMCPWait.Store(c.HubFeatures != nil && slices.Contains(*c.HubFeatures, nodeproto.MCPWait))
+			// Node startup wrote the dual legacy mcp.json before the handshake. Once the capability snapshot is
+			// known, narrow (or restore) just that shared file so a herdr resume or the Paseo bridge that reads it
+			// before the next startOnce sees the same namespace policy as the --allowedTools lists. A write
+			// failure is logged and never blocks applying the configuration.
+			if err := n.writeAgentMCPConfig(); err != nil {
+				n.logf("write agent mcp config after hub features: %v", err)
+			}
 		}
 		if c.ManagerFeatures != nil || c.MachineID != "" {
 			n.managerOwnerLines.Store(c.ManagerFeatures != nil && slices.Contains(*c.ManagerFeatures, assistantwire.ManagerFeatureOwnerLines))

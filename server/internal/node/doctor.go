@@ -25,11 +25,10 @@ import (
 )
 
 // `personad node doctor` looks at what a node on this machine needs for the sessions Persona starts to reach the
-// phone: the sockets hooks and MCP dial, the files claude loads (compared with what this binary would write now, the
-// same bytes the node writes at startup) and the programs those files run. --fix writes Persona's
-// own generated files again (writeGeneratedConfig, the startup path) and, on a Mac and outside the node, the resident
-// node's LaunchAgent's ProcessType (launchagent.go), disables legacy standalone Antigravity agents, and installs,
-// updates or enables Persona's Claude plugin.
+// phone: the sockets hooks and MCP dial, the files claude loads (compared with what this binary would generate)
+// and the programs those files run. --fix repairs Persona's own generated files and, on a Mac and outside the
+// node, the resident node's LaunchAgent's ProcessType (launchagent.go), disables legacy standalone Antigravity
+// agents, and installs, updates or enables Persona's Claude plugin.
 // The path-access check (preflight.go) reads what a claude start reads, in a child it kills when a read
 // hangs. Background: a redeploy once deleted node.sock and every hook and MCP call fell back to the terminal without a
 // word (docs/lessons/server.md).
@@ -111,6 +110,9 @@ type DoctorOptions struct {
 	CodexHooksFix func(context.Context) (bool, error)
 	// ClaudePlugin returns the check, whether to include it, and whether --fix repaired it; nil omits it.
 	ClaudePlugin func(context.Context, i18n.Lang, bool) (DoctorCheck, bool, bool)
+	// MCPContracts is the in-node doctor's snapshot of whether the hub announced persona_contracts_v1.
+	// Standalone doctor leaves it nil, accepting either generated mcp.json and using dual registration for repairs.
+	MCPContracts *bool
 	// Fix repairs the Claude plugin and stale or missing generated files, and (outside the node) disables legacy
 	// Antigravity agents and writes ProcessType=Interactive into the LaunchAgent and loads it again.
 	Fix bool
@@ -317,7 +319,7 @@ func RunDoctor(ctx context.Context, opts DoctorOptions) DoctorReport {
 		}
 	}
 	if len(stale) > 0 {
-		if err := writeGeneratedConfig(opts.Dir, opts.Bin); err != nil {
+		if err := fixGenerated(opts); err != nil {
 			failed = append(failed, DoctorCheck{Name: "fix", Status: DoctorFail,
 				Detail: i18n.T(opts.Lang, "node-doctor.fix_regenerate_failed", i18n.Args{"error": err.Error()}),
 				Hint:   i18n.T(opts.Lang, "node-doctor.fix_regenerate_hint", i18n.Args{"dir": opts.Dir}), Items: []string{}})

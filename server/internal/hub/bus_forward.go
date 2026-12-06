@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -283,6 +284,21 @@ func decodeBusReplyGzip(res *assistantwire.HTTPResponse) error {
 	return nil
 }
 
+// relayQuery removes every query-authenticated credential while leaving each nonsecret parameter's original bytes,
+// ordering, duplicates and encoding untouched. In particular, malformed nonsecret parameters are not silently lost.
+func relayQuery(raw string) string {
+	parts := strings.Split(raw, "&")
+	kept := parts[:0]
+	for _, part := range parts {
+		key, _, _ := strings.Cut(part, "=")
+		if decoded, err := url.QueryUnescape(key); err == nil && decoded == "token" {
+			continue
+		}
+		kept = append(kept, part)
+	}
+	return strings.Join(kept, "&")
+}
+
 func (h *Hub) relayHTTP(w http.ResponseWriter, r *http.Request, id string, send, admin bool) {
 	large := r.Body != nil && r.Body != http.NoBody && r.ContentLength >= bodyStreamMin && r.ContentLength <= relayLimit(r) && r.Method != http.MethodDelete
 	caller, direct := h.httpCaller(r.Context(), id, large)
@@ -310,9 +326,12 @@ func (h *Hub) relayHTTP(w http.ResponseWriter, r *http.Request, id string, send,
 		writeBodyErr(w, err, err)
 		return
 	}
-	req := assistantwire.HTTPRequest{Method: r.Method, Path: r.URL.EscapedPath(), Query: r.URL.RawQuery, Header: make(map[string][]string, len(r.Header)+2), Body: body}
+	req := assistantwire.HTTPRequest{Method: r.Method, Path: r.URL.EscapedPath(), Query: relayQuery(r.URL.RawQuery), Header: make(map[string][]string, len(r.Header)+2), Body: body}
+	readReply := readsBusReply(w, r)
 	// Check actual size too: an upload without a declared length may still go through http.request_streamed.
-	req.AcceptBodyGzip = !admin && !large && len(body) < bodyStreamMin && gzipWanted(r) && !readsBusReply(w, r)
+	// Body readers always get identity bytes, independently of the app's encoding negotiation.
+	req.AcceptBodyGzip = !admin && !large && len(body) < bodyStreamMin && encodable(r) &&
+		(readReply || acceptsGzip(r.Header.Values("Accept-Encoding")))
 	for k, v := range r.Header {
 		name := http.CanonicalHeaderKey(k)
 		if hopHeaders[name] {
@@ -372,7 +391,7 @@ func (h *Hub) relayHTTP(w http.ResponseWriter, r *http.Request, id string, send,
 	if direct {
 		err, bodyErr = h.relayUpload(ctx, caller, id, req, &res, w, r)
 	} else {
-		err = h.callBufferedHTTP(ctx, id, req, legacy, &res)
+		err = h.callBufferedHTTP(ctx, id, r.Pattern, req, legacy, &res)
 	}
 	if changes {
 		h.inboxAnswers.changed(id)
@@ -411,8 +430,11 @@ func (h *Hub) relayHTTP(w http.ResponseWriter, r *http.Request, id string, send,
 		writeErr(w, http.StatusBadGateway, fmt.Errorf("the manager answered HTTP status %d", res.Status))
 		return
 	}
-	if !acceptsGzip(r.Header.Values("Accept-Encoding")) {
+	if readReply || !acceptsGzip(r.Header.Values("Accept-Encoding")) {
 		if err := decodeBusReplyGzip(&res); err != nil {
+			if capture, ok := w.(*bufferedWriter); ok {
+				capture.busDecodeFailed = true
+			}
 			writeErr(w, http.StatusBadGateway, fmt.Errorf("decode manager gzip response: %w", err))
 			return
 		}

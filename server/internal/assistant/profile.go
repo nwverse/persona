@@ -22,6 +22,7 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/kb"
+	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/workspacenaming"
 )
@@ -128,6 +129,11 @@ type Settings struct {
 	// escalating to needs_user (and the model_led rework ROI reminder threshold).
 	// Nil / <= 0 defaults to maxReworkRounds (2). Always bounded by [1, maxTotalReworkRounds].
 	MaxReworkRounds *int `json:"max_rework_rounds,omitempty"`
+	// SentinelRecovery enables bounded automatic resume nudges (default on) when a supervised task's turn ends on the
+	// runtime "No response requested." sentinel (#18675). An explicit false restores the historical sigUnjudged stop.
+	SentinelRecovery *bool `json:"sentinel_recovery,omitempty"`
+	// SentinelRecoveryMaxNudges caps the automatic resume nudges per recovery episode (default 2, clamped to [1,3]).
+	SentinelRecoveryMaxNudges *int `json:"sentinel_recovery_max_nudges,omitempty"`
 	// AutopullIdleDirections is opt-in (nil/false by default): only when
 	// orchestration_policy == "model_led" and this flag is true, Persona periodically
 	// scans active directions with open capacity and quietly wakes idle direction
@@ -214,7 +220,10 @@ type Settings struct {
 	// AgentsHighlights enables the experimental Agents Highlights tab (#18803). nil is off (the default).
 	AgentsHighlights *bool `json:"agents_highlights,omitempty"`
 	// TimelineHighlights enables experimental important-turn markers on the chat timeline (#18813). nil is off (the default).
-	TimelineHighlights *bool `json:"timeline_highlights,omitempty"`
+	TimelineHighlights   *bool  `json:"timeline_highlights,omitempty"`
+	VisualAnswersDensity string `json:"visual_answers_density,omitempty"`
+	IntelligentUIV1      *bool  `json:"intelligent_ui_v1,omitempty"`
+	VisualAnswersLane2B  *bool  `json:"visual_answers_lane2b,omitempty"`
 	// MemoryExtensionStandingBytes is how many bytes of the memory extension's standing (always-in-context) entries a
 	// standing channel carries when the extension states no budget, and the most it may state above 8192
 	// (memoryExtensionBatch.standingBudget, docs/assistant/health.md "Budgets"): 4096 (4 KB, the default when nil),
@@ -326,17 +335,14 @@ type Settings struct {
 	// MachineFallbackMinutes is how many minutes a computer must stay offline before automatic failover moves
 	// conversations or falls back default routines to MachineFallbacks (#15119). nil or 0 uses the 10-minute default.
 	MachineFallbackMinutes *int `json:"machine_fallback_minutes,omitempty"`
-	// BriefingWaits tunes only the deterministic wait rows in morning/evening facts: the briefing module's setting
-	// (internal/modules/briefing, Waits), kept here as stored, also while the module is off. Nil uses the module's
-	// defaults (the supervision thresholds); changes go through persona_settings' ordinary owner approval (modules.go),
-	// except the administrator's exact reversible-setting switch for this key.
+	// BriefingWaits tunes the briefing's deterministic wait rows. Nil uses the supervision thresholds. Changes use
+	// persona_settings' owner approval or the allowlisted reversible-setting approval in modules.go.
 	BriefingWaits moduleValue `json:"briefing_waits,omitempty"`
-	// WeeklyReview is the weekly-review module's setting (internal/modules/weekly-review, #19125): when the review is
-	// prepared on its own and which sources it reads. Kept here as stored, also while the module is off; nil uses the
-	// module's defaults.
+	// WeeklyReview sets when the module prepares a review and which sources it reads (#19125).
 	WeeklyReview moduleValue `json:"weekly_review,omitempty"`
-	// ProgressAway is the Task Workspace's away threshold for the progress conversation (modapi.OwnerWordsProgressAwayKey).
-	ProgressAway moduleValue `json:"progress_away_hours,omitempty"`
+	// Task Workspace stores its progress threshold and its default-off opt-in to automatic triage here.
+	ProgressAway            moduleValue `json:"progress_away_hours,omitempty"`
+	OwnerWordsTriageEnabled moduleValue `json:"owner_words_triage_enabled,omitempty"`
 	// InterjectBackground: a message the user sends while a Claude conversation is still answering moves what runs in
 	// the foreground (Bash commands, subagents) to the background, so the message is taken up at once instead of after
 	// them (Claude Code 2.1.139 or later, node/assistant_interject.go). nil is off (the default). A round the
@@ -357,6 +363,10 @@ type Settings struct {
 	// LoadAllTools: every Persona tool of an assistant conversation is loaded up front, as before #7317. nil is off
 	// (the default): only the frequently used ones are, the rest wait behind ToolSearch (tool_loading.go).
 	LoadAllTools *bool `json:"load_all_tools,omitempty"`
+	// ToolFolding is the ST1 MCP tool-folding switch (#23568); nil/false is off (default, legacy marks byte-identical).
+	ToolFolding *bool `json:"tool_folding,omitempty"`
+	// ToolFoldingSensitive selects S2 treatment at ST4: "exclude" (default) or "fold"; ST1 stores/validates only.
+	ToolFoldingSensitive string `json:"tool_folding_sensitive,omitempty"`
 	// NextSuggestions: chats that have no suggestion of their own (Persona's conversations, Codex and the other
 	// runtimes) get the next message suggested by the suggest.next model after a turn (#4644, suggest_next.go). nil is
 	// off (the default).
@@ -1101,8 +1111,6 @@ func (s *Service) settingsChanged(ctx context.Context) {
 	s.publish(ctx)
 }
 
-// ---- GET / PUT /api/v1/assistant, the warm-up, the memory ----
-
 // assistantCwd is this manager's assistant directory on d, or "" while d has not reported its home.
 func (s *Service) assistantCwd(d Device) string {
 	return stateDirOn(d.Home, d.DataDir, identity.AssistantDirName(s.id))
@@ -1191,6 +1199,9 @@ type assistantView struct {
 	IntegrationsV2               bool     `json:"integrations_v2"`
 	AgentsHighlights             bool     `json:"agents_highlights"`
 	TimelineHighlights           bool     `json:"timeline_highlights"`
+	VisualAnswersDensity         string   `json:"visual_answers_density"`
+	IntelligentUIV1              bool     `json:"intelligent_ui_v1"`
+	VisualAnswersLane2B          bool     `json:"visual_answers_lane2b"`
 	LabsSeen                     []string `json:"labs_seen"`
 	// MemoryExtensionStandingBytes is in effect: 4096, 8192 or 16384.
 	MemoryExtensionStandingBytes int `json:"memory_extension_standing_bytes"`
@@ -1270,6 +1281,9 @@ func (s *Service) viewWithSettings(ctx context.Context, v Settings, withArchived
 }
 
 func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, withArchived, includeTopicSummaries bool, space ...string) (assistantView, bool, error) {
+	if setting, ok := s.modules.Setting(modapi.OwnerWordsTriageEnabledKey); ok {
+		v.OwnerWordsTriageEnabled = moduleValue(setting.Value(json.RawMessage(v.OwnerWordsTriageEnabled)))
+	}
 	v.Leaders = s.listedDirectionLeaders(ctx, v.Leaders)
 	sp := ""
 	if len(space) > 0 {
@@ -1327,6 +1341,9 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		IntegrationsV2:                  integrationsV2CompatibilityValue,
 		AgentsHighlights:                v.agentsHighlightsOn(),
 		TimelineHighlights:              v.timelineHighlightsOn(),
+		VisualAnswersDensity:            settings.VisualAnswersDensityMode(v.VisualAnswersDensity),
+		IntelligentUIV1:                 settings.BoolOn(v.IntelligentUIV1),
+		VisualAnswersLane2B:             settings.BoolOn(v.VisualAnswersLane2B),
 		MemoryExtensionStandingBytes:    v.memoryExtensionStandingBytes(),
 		LabsSeen:                        append([]string{}, v.LabsSeen...),
 		RecentTaskChats:                 v.RecentTaskChats != nil && *v.RecentTaskChats,
@@ -1498,9 +1515,10 @@ func (s *Service) profileRoutes() {
 			out.StartDefaults = nil // read with its own scope (GET /api/v1/assistant/start-defaults), not assistant.ask
 			out.Conversations = s.extensionViewConversations(r.Context(), out.Conversations)
 		}
-		apierr.WriteJSON(w, out)
+		settings.WriteProfile(w, r, out, isExt)
 	})
 	s.handle("PUT /api/v1/assistant", s.putSettings)
+	s.handle(assistantwire.RoutePatchAssistantSettings, s.putSettings)
 	settings.CopyRoutes(s.handle, settingsHost{s})
 	s.approvalExplanationRoute()
 	// warm: the app opened the chat tab; get a process ready so the first message skips claude's startup, and say what

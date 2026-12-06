@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
@@ -24,6 +25,21 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
+
+type rosterReadErrorStore struct{ *memManagerStore }
+
+func (s *rosterReadErrorStore) BusIdentities(ctx context.Context) ([]db.BusIdentity, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return nil, fmt.Errorf("roster read: %w", context.Canceled)
+}
+
+func TestManagersClientCanceledRequestIs499(t *testing.T) {
+	h := newTestHub(t)
+	h.bus.idents = &rosterReadErrorStore{newMemManagerStore()}
+	testGETReadCancellation(t, h, "/api/v1/managers", http.StatusServiceUnavailable, `code=internal detail="roster read: context canceled"`)
+}
 
 // managersHub is newBusHub with no install codes and no default picked.
 func managersHub(t *testing.T) (*Hub, *httptest.Server, *db.DB) {
@@ -136,12 +152,13 @@ func TestManagersRosterAndInstall(t *testing.T) {
 	}
 
 	r := dialRawBus(t, srv, joined.Token)
-	if err := r.call("manager.hello", map[string]any{"id": id, "host": "box", "os": "linux", "arch": "amd64", "deploy": "service", "version": "v1"}, nil); err != nil {
+	if err := r.call("manager.hello", map[string]any{"id": id, "host": "box", "os": "linux", "arch": "amd64", "deploy": "service", "version": "v1",
+		"capabilities": []string{assistantwire.CapabilityFeedTail}}, nil); err != nil {
 		t.Fatal(err)
 	}
 	managersDo(t, h, srv, "GET", "/api/v1/managers", nil, &list)
 	m, _ := list.find(id)
-	if !m.Online || m.Installing != nil || m.Host != "box" || m.Deploy != "service" || m.Default || m.Builtin {
+	if !m.Online || !m.FeedTail || m.Installing != nil || m.Host != "box" || m.Deploy != "service" || m.Default || m.Builtin {
 		t.Fatalf("connected: %+v", m)
 	}
 
@@ -154,7 +171,7 @@ func TestManagersRosterAndInstall(t *testing.T) {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	if m.Online || m.LastSeen == nil || m.Host != "box" {
+	if m.Online || m.FeedTail || m.LastSeen == nil || m.Host != "box" {
 		t.Fatalf("offline: %+v", m)
 	}
 }

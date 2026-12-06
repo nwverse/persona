@@ -111,6 +111,15 @@ func TestRouteScopes(t *testing.T) {
 			t.Fatalf("an extension token must not authorize input settlement or replay: %s has scope %s", pattern, scope)
 		}
 	})
+	t.Run("attention_metrics_requires_full_credentials", func(t *testing.T) {
+		pattern := assistantwire.RouteAttentionMetrics
+		if !slices.Contains(patterns, pattern) {
+			t.Fatalf("missing attention-metrics route: %s", pattern)
+		}
+		if scope := extwire.RouteScopes[pattern]; scope != "" {
+			t.Fatalf("attention metrics must require full credentials: %s has scope %s", pattern, scope)
+		}
+	})
 	for p := range extwire.RouteScopes {
 		if !slices.Contains(patterns, p) {
 			t.Errorf("RouteScopes names %q, which neither the hub nor the manager registers", p)
@@ -151,6 +160,17 @@ func TestRouteScopes(t *testing.T) {
 	if string(want) != b.String() {
 		t.Fatalf("the hub's routes changed: decide whether an extension's token opens the new ones (extwire.RouteScopes), " +
 			"then PERSONA_UPDATE_ROUTE_SCOPES=1 go test ./internal/hub -run TestRouteScopes and check the diff of testdata/route_scopes.txt")
+	}
+}
+
+func TestReconcileDecisionsRequireFullCredentials(t *testing.T) {
+	for _, pattern := range []string{assistantwire.RouteTodoReconcileConfirm, assistantwire.RouteTodoReconcileDismiss} {
+		if !slices.Contains(routePatterns(t), pattern) {
+			t.Errorf("missing reconcile decision route %s", pattern)
+		}
+		if scope := extwire.RouteScopes[pattern]; scope != "" {
+			t.Errorf("reconcile decision %s grants extension scope %q", pattern, scope)
+		}
 	}
 }
 

@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_schedule
+
 package assistant
 
 import (
@@ -80,19 +82,6 @@ func attachBriefFallback(s *Service, session, label string, fallbackOnly bool) {
 	s.briefSetSessionRun(session, &briefRun{Facts: briefFallbackFacts(), Label: label, FallbackOnly: fallbackOnly})
 }
 
-func initBriefFallbackState(s *Service) {
-	s.fleet.mu.Lock()
-	s.fleet.interactions = map[string]*pending{}
-	s.fleet.mu.Unlock()
-	s.todos.mu.Lock()
-	s.todos.loaded, s.todos.todos, s.todos.activeBySession = true, map[string]*Todo{}, map[[2]string]string{}
-	s.todos.mu.Unlock()
-	s.accept.mu.Lock()
-	s.accept.loaded, s.accept.asks = true, map[string]*acceptAsk{}
-	s.accept.mu.Unlock()
-	s.fleetUp.Store(true)
-}
-
 // One routine at one scheduled due has one receipt, independent of the run id and of the bounded display history. A
 // restarted hub reads the same receipt. Missing facts and a failed receipt write consume nothing, so a later attempt can send.
 func TestBriefFallbackDeduplicatesOccurrenceAcrossRetryAndRestart(t *testing.T) {
@@ -166,16 +155,12 @@ func TestBriefFallbackDeduplicatesOccurrenceAcrossRetryAndRestart(t *testing.T) 
 	storeFailure.RefID, storeFailure.SessionID = "store-failure", "s-store-failure"
 	storeTask := Task{ID: storeFailure.RefID, Title: "Store failure", Facts: true}
 	attachBriefFallback(restarted, storeFailure.SessionID, storeTask.Title, false)
-	st.mu.Lock()
-	st.failPut = errors.New("database unavailable")
-	st.mu.Unlock()
+	st.FailPuts(errors.New("database unavailable"))
 	restarted.briefFallback(ctx, storeFailure, storeTask, machine)
 	if got := len(f.pushed()); got != 4 {
 		t.Fatalf("an unremembered fallback went out: %d notifications", got)
 	}
-	st.mu.Lock()
-	st.failPut = nil
-	st.mu.Unlock()
+	st.FailPuts(nil)
 	restarted.briefFallback(ctx, storeFailure, storeTask, machine)
 	waitFor(t, "the retry after the receipt write recovered", func() bool { return len(f.pushed()) == 5 })
 

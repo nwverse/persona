@@ -7,6 +7,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/prompts"
 )
 
@@ -306,6 +307,11 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 			About: "after how many hours away Persona sums up, when you come back, what became of your messages and tasks (Task Workspace)",
 			Value: "hours: 0 (off) or 0.5–24; null restores the default, 2",
 		},
+		modapi.OwnerWordsTriageEnabledKey: {
+			Title: i18n.T(i18n.En, "assistant-settings_tool.owner_words_triage_title"),
+			About: i18n.T(i18n.En, "assistant-settings_tool.owner_words_triage_about"),
+			Value: i18n.T(i18n.En, "assistant-settings_tool.owner_words_triage_value"),
+		},
 		"assistant.interject_background": {
 			Title: "Follow-up messages while replying",
 			About: "false (the default, Queue): a message the user sends while the assistant is still replying waits in queue on runtimes " +
@@ -339,6 +345,26 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 				"new tool list and new ones start with it (a conversation on a computer whose Persona is older than tool refresh " +
 				"keeps its tools until its process restarts)",
 			Value: "true or false",
+		},
+		"assistant.tool_folding": {
+			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_tool_folding"),
+			About: "off (the default): the manager marks tools with the established core/leader loading rule and the tool reply is " +
+				"unchanged. on (ST1, staged rollout): the manager decides per conversation scene with the shared toolfold policy " +
+				"(a small fixed core set per scene; coding Agents are marked too) and marks the reply with folding; the protocol " +
+				"meta-tools (persona_tools_search / persona_tool_call) and the personad mcp advertisement ship in the following " +
+				"stage. assistant.load_all_tools=true still forces every tool direct. Applies at once: running conversations are " +
+				"sent their new tool list",
+			Value: "true or false",
+		},
+		"assistant.tool_folding_sensitive": {
+			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_tool_folding_sensitive"),
+			About: "exclude (the default): high-sensitivity S2 tools (privileged execution, credential stores, network operations, " +
+				"desktop/device control, endpoint probing; an exact reviewed table, never name heuristics) are excluded by default " +
+				"from unrelated scenes' tool lists, search and calls once the ST4 visibility wiring lands; Main and Leader fold " +
+				"them but keep them discoverable, and an explicit allowlist can reopen a tool. fold: S2 tools are only folded behind " +
+				"the discovery meta-tools. Orthogonal to assistant.tool_folding so it can be rolled back independently. ST1 stores " +
+				"and validates the value only",
+			Value: "exclude or fold (default exclude)",
 		},
 		"assistant.agent_tasks": {
 			Title: "Every Agent Persona starts is a supervised task",

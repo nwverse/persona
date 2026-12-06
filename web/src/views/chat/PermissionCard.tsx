@@ -11,6 +11,7 @@ import { ownerApprovalAttempt, replyOwnerApproval } from "../../lib/owner-approv
 import { cardToolName } from "../../lib/turns";
 import type { Interaction } from "../../lib/types";
 import { Button, cx, Kbd, toast } from "../../ui/atoms";
+import { DisclosureButton } from "../../ui/Disclosure";
 import { Icon } from "../../ui/icons";
 import { Markdown } from "../../ui/Markdown";
 import { isCommandInput, permissionDetail, permissionReason, summaryExtra } from "../../lib/tool-detail";
@@ -174,7 +175,7 @@ function ToolPermissionCard({ ix, sourceLabel, sourceHref, onOpenSource }: { ix:
               disabled={anyBusy || question.value.sending}
               aria-expanded={questionOpen}
               onClick={() => questionOpen ? closeQuestion() : question.change({ ...question.value, open: true })}
-              className="-ml-2 rounded-[9px] px-2 text-ink-3 enabled:hover:text-ink"
+              className="-ml-2 rounded-control px-2 text-ink-3 enabled:hover:text-ink"
             >
               {t("chat-interactions.have_question")}
             </Button>
@@ -185,7 +186,7 @@ function ToolPermissionCard({ ix, sourceLabel, sourceHref, onOpenSource }: { ix:
               busy={busy === "deny"}
               disabled={anyBusy}
               onClick={() => void go(editable.deny(), "deny")}
-              className={cx("rounded-[9px]", !editable.hasDenyNote && "bg-transparent text-ink-2 enabled:hover:bg-danger-wash enabled:hover:text-red")}
+              className={cx("rounded-control", !editable.hasDenyNote && "bg-transparent text-ink-2 enabled:hover:bg-danger-wash enabled:hover:text-red")}
             >
               {t("chat-interactions.deny")}
             </Button>
@@ -193,16 +194,16 @@ function ToolPermissionCard({ ix, sourceLabel, sourceHref, onOpenSource }: { ix:
               confirm={t("approval-impact.confirm")} busy={anyBusy} trigger={<span className="flex flex-wrap items-center justify-end gap-2">
               {/* Only where an Always is kept (offersAlways): never on the manager's own cards or sender-option cards. */}
               {!review.impact && !sender.hasOptions && offersAlways(ix) && !editable.changed && (
-                <Button tone="secondary" busy={busy === "always"} disabled={anyBusy || !canAllow} onClick={allowAlways} className="rounded-[9px]">
+                <Button tone="secondary" busy={busy === "always"} disabled={anyBusy || !canAllow} onClick={allowAlways} className="rounded-control">
                   {t("chat-interactions.always_allow")}
                 </Button>
               )}
               {replyPhrase && (
-                <Button tone="secondary" busy={replyBusy} disabled={anyBusy || !canReply} onClick={() => approve(true)} className="rounded-[9px]">
+                <Button tone="secondary" busy={replyBusy} disabled={anyBusy || !canReply} onClick={() => approve(true)} className="rounded-control">
                   {t("chat-interactions.owner_reply", { phrase: replyPhrase })}
                 </Button>
               )}
-              <Button tone={editable.hasDenyNote ? "secondary" : "primary"} busy={busy === "allow"} disabled={anyBusy || !canAllow} onClick={() => approve()} className="rounded-[9px]">
+              <Button tone={editable.hasDenyNote ? "secondary" : "primary"} busy={busy === "allow"} disabled={anyBusy || !canAllow} onClick={() => approve()} className="rounded-control">
                 {t("chat-interactions.allow")}
                 {keys.focused && !questionOpen && !editable.composing && canAllow && <Kbd>Enter</Kbd>}
               </Button>
@@ -313,11 +314,7 @@ function ApprovalDetails({ ix, complex }: { ix: Interaction; complex: boolean })
       <div ref={disclosure} className="min-w-0 scroll-mb-12 rounded-control bg-inset shadow-hairline">
         <div className="flex flex-wrap items-center justify-between gap-x-2 px-3 text-label">
           {gated && <span data-gated-risk={gated.risk} className="text-ink-2">{gatedCommandRiskLabel(gated.risk)}</span>}
-          <button type="button" aria-controls={detailsID} aria-expanded={open} onClick={() => setOpen(value => !value)}
-            className="touch-hit flex items-center gap-1 rounded-control text-label text-ink-3 hover:text-ink">
-            <Icon name="chevron" size={12} className={cx(open && "rotate-180")} />
-            {t(open ? "approval-action.hide_details" : "approval-action.show_details")}
-          </button>
+          <DisclosureButton open={open} onToggle={() => setOpen((value) => !value)} controls={detailsID} className="-mx-2" />
         </div>
         <div id={detailsID} hidden={!open} className="max-h-48 overflow-auto px-3 pb-2"
           style={complex ? { blockSize: "12rem" } : undefined} data-approval-details>
@@ -398,16 +395,7 @@ function ToolPermissionDetails({ ix }: { ix: Interaction }) {
             </div>
           </div>
           {settingsChange.truncated && <p className="text-submeta text-ink-3">{t("chat-interactions.diff_truncated")}</p>}
-          <button
-            type="button"
-            data-settings-full-toggle
-            aria-expanded={showFull}
-            onClick={() => setShowFull((v) => !v)}
-            className="touch-hit flex items-center gap-1 self-start text-xs whitespace-nowrap text-ink-3 transition-colors hover:text-ink"
-          >
-            <Icon name="chevron" size={11} stroke={2.4} style={{ transform: showFull ? "none" : "rotate(-90deg)", transition: "transform 150ms" }} />
-            {t(showFull ? "chat-interactions.hide_full_change" : "chat-interactions.show_full_change")}
-          </button>
+          <DisclosureButton kind="full" open={showFull} onToggle={() => setShowFull((v) => !v)} className="-ml-2 self-start" data-settings-full-toggle="" />
           {showFull && (
             <div className="flex flex-col gap-2" data-settings-full-change>
               <div>

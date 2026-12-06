@@ -4,7 +4,7 @@
 // can load it and a test can check it against src/i18n/index.ts: the languages it has catalogs for (LANGS) and how it
 // picks one (preferredLanguage) must stay the same as the client's.
 import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { readFile, writeFile } from "node:fs/promises";
+import { readFile, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
@@ -50,6 +50,14 @@ export function standalonePages(dir = fileURLToPath(new URL("./modules/", import
       if (!existsSync(join(dir, e.name, "standalone.tsx"))) throw new Error(`startup-preload: module "${e.name}" names standalonePages but has no standalone.tsx`);
       return [...list.matchAll(/["']([a-z][a-z0-9-]*)["']/g)].map((m) => ({ base: m[1]!, module: e.name }));
     });
+}
+
+/** Keep the hub's <base> verbatim and run the classic script before any stylesheet can block it. */
+export function preloadAfterBase(html: string, script: string): string {
+  const base = /<base(?=[\s/>])(?:[^"'<>]|"[^"]*"|'[^']*')*>/i.exec(html);
+  if (!base) throw new Error("startup-preload: index.html is missing a <base> tag");
+  const end = base.index + base[0].length;
+  return `${html.slice(0, end)}\n    <script>${script}</script>${html.slice(end)}`;
 }
 
 /** The script: it adds a modulepreload (or style preload) link for the preferred language's catalog and the page's files. */
@@ -145,6 +153,19 @@ export async function brotliCopies(dir: string, files: string[]): Promise<{ file
     out.after += br.length;
   }));
   return out;
+}
+
+// The largest early catalog is about 12.8 KB br. 14.7 KB leaves about 15% room for first-screen copy and
+// translation growth while keeping most of the catalog off the main conversation's critical path.
+export const EARLY_CATALOG_BUDGET = 14_700;
+
+/** The actual transfer size of each early catalog, using the Brotli copy when the build wrote one. */
+export function earlyCatalogBytes(dir: string, catalogs: [string, string][]): Promise<[string, number][]> {
+  return Promise.all(catalogs.map(async ([lang, file]) => {
+    const path = join(dir, file);
+    const compressed = `${path}.br`;
+    return [lang, (await stat(existsSync(compressed) ? compressed : path)).size];
+  }));
 }
 
 /**
