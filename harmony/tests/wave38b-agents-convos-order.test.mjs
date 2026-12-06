@@ -439,18 +439,40 @@ test('2. BotMux visibility (show_botmux) and transcript format live in Agents se
   ws.update(model);
   assert.deepEqual(ws.sourceRows.map((r) => r.id), ['cli-1']);
 
+  // AgentWorkspace.loadHistory() also filters archived BotMux sessions when showBotmux is false
+  const archBotmux = { ...botmuxRaw, session_id: 'bmx-arch', archived: true };
+  const archCli = { ...cliRaw, session_id: 'cli-arch', archived: true };
+  model.features = ['agent_session_archives'];
+  model.archives = {
+    async read(call) {
+      await call('/api/v1/sessions/archived');
+      return [ResourceRow.from(archBotmux, 'session'), ResourceRow.from(archCli, 'session')];
+    }
+  };
+  await ws.setHistory(true);
+  assert.deepEqual(ws.historyRows.map((r) => r.id), ['cli-arch']);
+  assert.deepEqual(ws.sourceRows.map((r) => r.id), ['cli-arch']);
+
+  assert.equal(await model.setShowBotmux(true), true);
+  await ws.setHistory(true);
+  assert.deepEqual(ws.historyRows.map((r) => r.id).sort(), ['bmx-arch', 'cli-arch']);
+
   // Transcript format is saved on device independently of showBotmux
   await model.setBotmuxDisplayMode('all');
   assert.equal(model.botmuxDisplayMode, 'all');
   assert.equal(await model.local.get('agent-botmux-mode'), 'all');
 
-  // Verify settings UI houses BotMux visibility + conditional raw toggle cleanly
+  // Verify settings UI houses BotMux visibility + conditional raw toggle cleanly and Conversation.ets binds reactively to model.botmuxDisplayMode without BotmuxModeBar
   const settingsPageSrc = readFileSync(new URL('../entry/src/main/ets/components/PhoneAgentSettingsPage.ets', import.meta.url), 'utf8');
   assert.match(settingsPageSrc, /settings\.agent\.option\.show_botmux/);
   assert.match(settingsPageSrc, /if \(this\.model\.showBotmux\)[\s\S]*settings\.agent\.option\.botmux_mode/);
   assert.match(settingsPageSrc, /settings\.agent\.option\.turn_changes/);
   const listPageSrc = readFileSync(new URL('../entry/src/main/ets/components/AgentListPage.ets', import.meta.url), 'utf8');
   assert.doesNotMatch(listPageSrc, /botmux_mode/);
+  const convSrc = readFileSync(new URL('../entry/src/main/ets/components/Conversation.ets', import.meta.url), 'utf8');
+  assert.match(convSrc, /this\.model\.botmuxDisplayMode\s*===\s*'decode'/);
+  assert.match(convSrc, /hidesBotmuxSentinel\([^)]*this\.model\.botmuxDisplayMode/);
+  assert.doesNotMatch(convSrc, /BotmuxModeBar|private botmuxMode|this\.botmuxMode\b/);
 });
 
 test('3. Personal Agent chats parse extension/model, prefs pin, web URL, account UI state, and external forward', async () => {
