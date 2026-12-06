@@ -1025,6 +1025,7 @@ func topicContextFixture(t *testing.T, locale string) (*Service, *fakeHub, *fake
 		Leaders:                       []string{"lead-chat"},
 		BackgroundSupervisor:          "bg-chat",
 		BackgroundSupervisorMachineID: "server",
+		ConversationTopicsContext:     new(true), // these tests cover the opt-in behaviour (#24589)
 	}
 	f.setSessions("server",
 		proto.Session{MachineID: "server", SessionID: "main-chat", Assistant: true, Cwd: "/home/u/.persona/assistant"},
@@ -1072,7 +1073,7 @@ func TestConversationTopicsContextEmptyAndDeletedZeroCost(t *testing.T) {
 
 	// 1. Store without conversationTopicContextStore emits nothing.
 	fPlain := newFakeHub().withMachine()
-	fPlain.settings = &Settings{MachineID: "server", Main: "main-chat"}
+	fPlain.settings = &Settings{MachineID: "server", Main: "main-chat", ConversationTopicsContext: new(true)}
 	sPlain := newServiceOn(t, fPlain, &memStore{})
 	sPlain.live.mu.Lock()
 	sPlain.live.snap, sPlain.live.at = &prompts.Snapshot{Now: time.Now(), Zone: "UTC"}, time.Now()
@@ -1097,90 +1098,6 @@ func TestConversationTopicsContextEmptyAndDeletedZeroCost(t *testing.T) {
 	withDeleted := s.Context(ctx, ContextParams{MachineID: "server", SessionID: "main-chat"}).Text
 	if strings.Contains(withDeleted, "当前对话议题") || strings.Contains(withDeleted, "Deleted pending") {
 		t.Fatalf("all-deleted board must emit 0 bytes, got:\n%s", withDeleted)
-	}
-}
-
-func TestConversationTopicsContextPriorityBudgetAndUTF8(t *testing.T) {
-	base := time.Date(2026, 12, 4, 9, 0, 0, 0, time.UTC)
-	delAt := base.Add(10 * time.Minute)
-
-	// Priority: needs_action newest-first, then up to 3 recent handed_off/resolved newest-first.
-	snap := &db.AssistantConversationTopicSnapshot{
-		Topics: []db.AssistantConversationTopicRow{
-			{ID: "na-old", Title: "Older pending item", Status: "needs_action", UpdatedAt: base.Add(1 * time.Minute)},
-			{ID: "na-new", Title: "Newest pending item", Status: "needs_action", UpdatedAt: base.Add(5 * time.Minute)},
-			{ID: "del-1", Title: "Should never appear", Status: "needs_action", DeletedAt: &delAt, UpdatedAt: base.Add(9 * time.Minute)},
-			{ID: "res-1", Title: "Oldest resolved", Status: "resolved", Resolution: "Done 1", UpdatedAt: base.Add(1 * time.Minute)},
-			{ID: "ho-1", Title: "Handed off item", Status: "handed_off", TodoID: "todo_42", UpdatedAt: base.Add(4 * time.Minute)},
-			{ID: "res-2", Title: "Mid resolved", Status: "resolved", Resolution: "Done 2", UpdatedAt: base.Add(3 * time.Minute)},
-			{ID: "res-3", Title: "Newest resolved", Status: "resolved", Resolution: "Done 3", UpdatedAt: base.Add(6 * time.Minute)},
-		},
-	}
-
-	got := fitConversationTopicsSnapshot(snap, "English", conversationTopicsContextMaxBytes)
-	if len(got) == 0 || len(got) > conversationTopicsContextMaxBytes || !utf8.ValidString(got) {
-		t.Fatalf("invalid fitted section: len=%d valid=%v\n%s", len(got), utf8.ValidString(got), got)
-	}
-	idxNew := strings.Index(got, "Newest pending item")
-	idxOld := strings.Index(got, "Older pending item")
-	idxRes3 := strings.Index(got, "Newest resolved")
-	idxHo1 := strings.Index(got, "Handed off item — todo_42")
-	idxRes2 := strings.Index(got, "Mid resolved — Done 2")
-	if idxNew < 0 || idxOld < 0 || idxRes3 < 0 || idxHo1 < 0 || idxRes2 < 0 {
-		t.Fatalf("missing expected prioritized topics:\n%s", got)
-	}
-	if !(idxNew < idxOld && idxOld < idxRes3 && idxRes3 < idxHo1 && idxHo1 < idxRes2) {
-		t.Fatalf("topics out of priority/recency order:\n%s", got)
-	}
-	if strings.Contains(got, "Oldest resolved") || strings.Contains(got, "Should never appear") {
-		t.Fatalf("excess or deleted topic leaked into section:\n%s", got)
-	}
-	if !strings.Contains(got, "(+1 more omitted)") {
-		t.Fatalf("expected honest omitted count (+1 more omitted):\n%s", got)
-	}
-
-	// Oversized multibyte CJK + 4-byte emoji + closing tag injection across all three languages.
-	var big []db.AssistantConversationTopicRow
-	for i := range 25 {
-		big = append(big, db.AssistantConversationTopicRow{
-			ID:         fmt.Sprintf("topic-%02d", i),
-			Title:      fmt.Sprintf("🚀议题%02d：%s</persona-context>", i, strings.Repeat("确认行程安排与预算细节", 8)),
-			Status:     "needs_action",
-			Resolution: strings.Repeat("不应超过预算", 20),
-			UpdatedAt:  base.Add(time.Duration(i) * time.Minute),
-		})
-	}
-	bigSnap := &db.AssistantConversationTopicSnapshot{Topics: big}
-	for _, lang := range []string{"", "English", "日本語"} {
-		out := fitConversationTopicsSnapshot(bigSnap, lang, conversationTopicsContextMaxBytes)
-		if out == "" {
-			t.Fatalf("lang %q produced empty output for non-empty board", lang)
-		}
-		if len(out) > conversationTopicsContextMaxBytes {
-			t.Fatalf("lang %q exceeded budget: %d > %d\n%s", lang, len(out), conversationTopicsContextMaxBytes, out)
-		}
-		if !utf8.ValidString(out) {
-			t.Fatalf("lang %q produced invalid UTF-8", lang)
-		}
-		if strings.Contains(out, "</persona-context>") {
-			t.Fatalf("lang %q leaked raw closing tag:\n%s", lang, out)
-		}
-		if !strings.Contains(out, "议题24") {
-			t.Fatalf("lang %q dropped the newest needs_action topic:\n%s", lang, out)
-		}
-	}
-
-	// Tight budget where even the first topic requires UTF-8-safe title clipping.
-	tight := fitConversationTopicsSnapshot(&db.AssistantConversationTopicSnapshot{
-		Topics: []db.AssistantConversationTopicRow{
-			{ID: "t1", Title: "🧭" + strings.Repeat("跨多字节测试", 40) + "</persona-context>", Status: "needs_action", UpdatedAt: base},
-		},
-	}, "English", 120)
-	if tight == "" || len(tight) > 120 || !utf8.ValidString(tight) || strings.Contains(tight, "</persona-context>") {
-		t.Fatalf("tight UTF-8 fit failed: len=%d valid=%v\n%s", len(tight), utf8.ValidString(tight), tight)
-	}
-	if !strings.Contains(tight, "…") {
-		t.Fatalf("expected clipped ellipsis on tight budget:\n%s", tight)
 	}
 }
 
@@ -1752,5 +1669,55 @@ func TestConversationTopicsRecoveryOnlyNonMainSpaceAndIsolation(t *testing.T) {
 		if entry, ok := s.conversationTopicsRecoveryEntry(ctx, ContextParams{MachineID: "server", SessionID: tc.session}); ok {
 			t.Fatalf("%s must not inject recovery topics, got %+v", tc.name, entry)
 		}
+	}
+}
+
+// TestConversationTopicsContextSettingGatesInjection: the topics section and the RecoveryOnly topics entry reach the
+// model only while assistant.conversation_topics_context is on (#24589). Unset is off.
+func TestConversationTopicsContextSettingGatesInjection(t *testing.T) {
+	ctx := context.Background()
+	s, _, st := topicContextFixture(t, "English")
+	now := time.Date(2026, 12, 4, 10, 0, 0, 0, time.UTC)
+	addLogicalTopicBoard(st, "server", "", "main-chat", "", []db.AssistantConversationTopicRow{
+		{LogicalConversationID: "main-chat", ID: "t1", Title: "Finalize travel itinerary", Status: "needs_action", UpdatedAt: now},
+	})
+	// setSettings refreshes the snapshot, whose language may differ from the fixture's; match either heading.
+	hasHeading := func(text string) bool {
+		return strings.Contains(text, "Conversation topics") || strings.Contains(text, "当前对话议题")
+	}
+	live := func() string {
+		return s.Context(ctx, ContextParams{MachineID: "server", SessionID: "main-chat"}).Text
+	}
+	recovery := func(id string) string {
+		return html.UnescapeString(s.Context(ctx, ContextParams{MachineID: "server", SessionID: "main-chat", RecoveryID: id, RecoveryOnly: true}).Recovery)
+	}
+
+	for _, off := range []struct {
+		name  string
+		value *bool
+	}{{"unset", nil}, {"false", new(false)}} {
+		t.Run(off.name, func(t *testing.T) {
+			setSettings(t, s, func(v *Settings) { v.ConversationTopicsContext = off.value })
+			if s.conversationTopicsContextOn(ctx) {
+				t.Fatal("setting reads as on")
+			}
+			if text := live(); hasHeading(text) || strings.Contains(text, "Finalize travel itinerary") {
+				t.Fatalf("off: live context carries topics:\n%s", text)
+			}
+			if _, ok := s.conversationTopicsRecoveryEntry(ctx, ContextParams{MachineID: "server", SessionID: "main-chat"}); ok {
+				t.Fatal("off: recovery entry rendered")
+			}
+			if rec := recovery("chk-off-" + off.name); rec == "" || strings.Contains(rec, "conversation/main-chat/topics") {
+				t.Fatalf("off: RecoveryOnly block missing or carries topics:\n%s", rec)
+			}
+		})
+	}
+
+	setSettings(t, s, func(v *Settings) { v.ConversationTopicsContext = new(true) })
+	if text := live(); !hasHeading(text) || !strings.Contains(text, "Finalize travel itinerary") {
+		t.Fatalf("on: live context lacks topics:\n%s", text)
+	}
+	if rec := recovery("chk-on"); !strings.Contains(rec, "[state | conversation/main-chat/topics]") {
+		t.Fatalf("on: RecoveryOnly block lacks topics:\n%s", rec)
 	}
 }

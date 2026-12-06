@@ -899,6 +899,8 @@ var rpcFailureKeys = map[string]string{
 	// the terminal browser's actions and a start's new tab (node/panes.go, panes_actions.go, retire.go newTab): the
 	// engine's own words, data detail, in the summary
 	"terminal_open_failed":    "rpc-errors.terminal_open_failed",
+	"home_space_unavailable":  "rpc-errors.home_space_unavailable", // panes.home on an engine without one (node/panes_home.go)
+	"home_space_rename":       "rpc-errors.home_space_rename",      // a rename of the home space (node/hostherdr_launch.go)
 	"tab_close_failed":        "rpc-errors.tab_close_failed",
 	"pane_close_failed":       "rpc-errors.pane_close_failed",
 	"pane_split_failed":       "rpc-errors.pane_split_failed",
@@ -934,6 +936,7 @@ var reasonKeys = map[string]map[string]string{
 	"unsupported":              {"engine_unsupported": "rpc-errors.engine_unsupported"},
 	proto.CodeModesUnsupported: {"session_modes_unavailable": "rpc-errors.session_modes_unavailable"},
 	proto.CodeLauncherIncompatible: {
+		"agy_companion_launcher_unsupported":  "rpc-errors.agy_companion_launcher_unsupported",
 		"inbox_launcher_unsupported":          "rpc-errors.inbox_launcher_unsupported",
 		"runtime_launcher_switch_unsupported": "rpc-errors.runtime_launcher_switch_unsupported",
 		"traex_inbox_only":                    "rpc-errors.traex_inbox_only",

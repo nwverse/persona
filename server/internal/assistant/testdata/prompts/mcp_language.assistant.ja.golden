@@ -15,7 +15,7 @@
   },
   {
     "name": "ask_user",
-    "description": "Ask multiple-choice questions with explicit decision rights. Use decision_scope=internal for execution choices or recommendations: a designated supervisor is woken and answers as the assistant. Owner decisions require why_owner or owner_action. For a personal unlock, use owner_action=personal_unlock and let the owner act in their own app; never request a password or private key. Owners can also type an answer. Default wait=true holds this turn; a user message withdraws a waiting question, and a queued message can release the turn after two minutes. With wait=false, return at once, end the turn without guessing, and receive one later receipt with the answer, cancellation or expiry, including after restart. Questions wait up to two hours, or until deadline. An unanswered internal question authorizes nothing. Owner deadline defaults require reversible=true and recommend on every question; outward, spending, personal and irreversible actions never take a default.\n\nタイトル、理由、完了条件、メッセージなど、新たに生成するユーザー向けの引数は、ユーザーが別の言語を求める場合や元の表現が必要な項目を除き、日本語で書いてください。引用した原文、識別子、ツール名と引数名、列挙値、コマンドの接頭辞はそのまま保持してください。言語によって承認要件や権限の範囲が変わることはありません。",
+    "description": "Ask multiple-choice questions with explicit decision rights. Use decision_scope=internal for execution choices or advice. The designated supervisor wakes and answers for Assistant. Owner decisions need why_owner or owner_action. For a personal unlock, use owner_action=personal_unlock. The owner acts in their app. Never ask for passwords or private keys. Owners may type answers. With wait=true (default), a new user message withdraws the question. Queued input can release the turn after two minutes. With wait=false, return and end the turn without guessing. One receipt reports answer, cancellation, or expiry even after restart. Wait up to two hours, or until deadline. Unanswered internal questions grant no authority. Owner deadline defaults require reversible=true and a recommend per question. Outward, spending, personal, and irreversible actions never take defaults.\n\nタイトル、理由、完了条件、メッセージなど、新たに生成するユーザー向けの引数は、ユーザーが別の言語を求める場合や元の表現が必要な項目を除き、日本語で書いてください。引用した原文、識別子、ツール名と引数名、列挙値、コマンドの接頭辞はそのまま保持してください。言語によって承認要件や権限の範囲が変わることはありません。",
     "input_schema": {
       "type": "object",
       "required": [
@@ -28,7 +28,7 @@
             "internal",
             "owner"
           ],
-          "description": "Internal execution questions go to a supervisor. Owner questions require why_owner or owner_action. Omitting all decision-right metadata is rejected."
+          "description": "Internal questions go to a supervisor. Supply decision rights on every call."
         },
         "why_owner": {
           "type": "string",
@@ -39,7 +39,7 @@
             "visible_to_others",
             "irreversible"
           ],
-          "description": "Why this decision requires the owner; omit for internal execution questions"
+          "description": "Owner-only reason. Omit for internal questions."
         },
         "owner_action": {
           "type": "string",
@@ -50,19 +50,33 @@
             "experience_check",
             "spending"
           ],
-          "description": "An action only the owner can perform; never include credentials"
+          "description": "Owner-only action. Omit for internal questions. No credentials."
         },
         "wait": {
           "type": "boolean",
-          "description": "default true: hold this turn until the user answers. false: put the card up and return at once; the answer arrives later as a new message in this conversation"
+          "description": "True holds the turn. False returns immediately and delivers the receipt in this conversation."
         },
         "deadline": {
           "type": "string",
-          "description": "optional: until when the questions wait, a duration (\"30m\", \"4h\") or an RFC 3339 time, 1 minute to 30 days ahead; needs reversible and a recommend on every question"
+          "description": "Duration (30m, 4h) or RFC 3339, 1 minute to 30 days ahead. Requires reversible and a recommend per question."
         },
         "reversible": {
           "type": "boolean",
-          "description": "with deadline: whether going ahead with the recommended options can be undone later. false for deleting, sending anything to other people, spending money or changing production: those are never taken by default"
+          "description": "Can the deadline default be undone? False for deletion, external sends, spending, or production changes."
+        },
+        "context_view": {
+          "type": "object",
+          "description": "Read-only UI v14 View (32 KiB max) for tables, metrics, charts, diagrams or formulas. Requires a plain-text fallback. Keep the question answerable on its own. No html, pages, inputs, model or actions.",
+          "required": [
+            "fallback"
+          ],
+          "properties": {
+            "fallback": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 2000
+            }
+          }
         },
         "questions": {
           "type": "array",
@@ -87,7 +101,7 @@
               },
               "recommend": {
                 "type": "string",
-                "description": "the label of the option you recommend; required with deadline"
+                "description": "Recommended option label. Required with deadline."
               },
               "options": {
                 "type": "array",
@@ -643,7 +657,7 @@
   },
   {
     "name": "agent_read",
-    "description": "Read the recent conversation of one agent (from agents_list): the user's messages, what the agent said, tool calls in short form. `turns` = how many recent exchanges (default 2, max 10). Use it to answer the user's follow-ups about work an agent or task already did (its conclusion, a PR link, why it stopped) instead of asking the agent with agent_send, which makes it take another turn while the user waits (and a stopped agent takes no messages: it is read-only).\n\nタイトル、理由、完了条件、メッセージなど、新たに生成するユーザー向けの引数は、ユーザーが別の言語を求める場合や元の表現が必要な項目を除き、日本語で書いてください。引用した原文、識別子、ツール名と引数名、列挙値、コマンドの接頭辞はそのまま保持してください。言語によって承認要件や権限の範囲が変わることはありません。",
+    "description": "Read an agent's recent conversation (from agents_list). Tool calls are counted by default. Use this to retrieve conclusions or links from work already done. `turns` defaults to 2, max 10. The result keeps the newest text.\n\nタイトル、理由、完了条件、メッセージなど、新たに生成するユーザー向けの引数は、ユーザーが別の言語を求める場合や元の表現が必要な項目を除き、日本語で書いてください。引用した原文、識別子、ツール名と引数名、列挙値、コマンドの接頭辞はそのまま保持してください。言語によって承認要件や権限の範囲が変わることはありません。",
     "input_schema": {
       "type": "object",
       "required": [
@@ -660,6 +674,16 @@
         },
         "turns": {
           "type": "integer"
+        },
+        "include_tools": {
+          "type": "boolean",
+          "default": false,
+          "description": "Show individual tool calls and errors."
+        },
+        "max_bytes": {
+          "type": "integer",
+          "default": 9000,
+          "description": "Positive values are clamped to 256–40000 UTF-8 bytes."
         }
       }
     },
@@ -2709,7 +2733,7 @@
   },
   {
     "name": "conversation_read",
-    "description": "Read the recent part of another Persona conversation (an id from conversations_list): the user's messages, what was answered, tool calls in short form, cut like agent_read. `turns` = how many recent exchanges (default 2, max 10).\n\nタイトル、理由、完了条件、メッセージなど、新たに生成するユーザー向けの引数は、ユーザーが別の言語を求める場合や元の表現が必要な項目を除き、日本語で書いてください。引用した原文、識別子、ツール名と引数名、列挙値、コマンドの接頭辞はそのまま保持してください。言語によって承認要件や権限の範囲が変わることはありません。",
+    "description": "Read recent messages. `id` from conversations_list (8-char prefix OK). `turns` defaults to 2, max 10.\n\nタイトル、理由、完了条件、メッセージなど、新たに生成するユーザー向けの引数は、ユーザーが別の言語を求める場合や元の表現が必要な項目を除き、日本語で書いてください。引用した原文、識別子、ツール名と引数名、列挙値、コマンドの接頭辞はそのまま保持してください。言語によって承認要件や権限の範囲が変わることはありません。",
     "input_schema": {
       "type": "object",
       "required": [
@@ -2717,11 +2741,20 @@
       ],
       "properties": {
         "id": {
-          "type": "string",
-          "description": "full id or its first 8 characters"
+          "type": "string"
         },
         "turns": {
           "type": "integer"
+        },
+        "include_tools": {
+          "type": "boolean",
+          "default": false,
+          "description": "Show tool-call lines."
+        },
+        "max_bytes": {
+          "type": "integer",
+          "default": 9000,
+          "description": "UTF-8 bytes, max 40000."
         }
       }
     },
@@ -3432,7 +3465,7 @@
   },
   {
     "name": "task_review",
-    "description": "Review done_when; user_check: Pass. Confirm findings. Uncovered: needs_user/deferred_scope+follow_up_todo_id. Queryable waits: read-only evidence.watch; else short timer. Non-main: accept/cancel.\n\nタイトル、理由、完了条件、メッセージなど、新たに生成するユーザー向けの引数は、ユーザーが別の言語を求める場合や元の表現が必要な項目を除き、日本語で書いてください。引用した原文、識別子、ツール名と引数名、列挙値、コマンドの接頭辞はそのまま保持してください。言語によって承認要件や権限の範囲が変わることはありません。",
+    "description": "Review done_when; user_check: Pass. Confirm findings. Uncovered: needs_user/deferred_scope+follow_up_todo_id. Queryable waits: evidence.watch; chat replies: evidence.wake_on; else short timer. Non-main: accept/cancel.\n\nタイトル、理由、完了条件、メッセージなど、新たに生成するユーザー向けの引数は、ユーザーが別の言語を求める場合や元の表現が必要な項目を除き、日本語で書いてください。引用した原文、識別子、ツール名と引数名、列挙値、コマンドの接頭辞はそのまま保持してください。言語によって承認要件や権限の範囲が変わることはありません。",
     "input_schema": {
       "type": "object",
       "required": [
@@ -3478,7 +3511,7 @@
         },
         "findings_review": {
           "type": "object",
-          "description": "read or confirm findings",
+          "description": "findings",
           "required": [
             "version"
           ],
@@ -3509,7 +3542,7 @@
                   },
                   "needs_user_todo_id": {
                     "type": "string",
-                    "description": "needs_user child"
+                    "description": "needs_user"
                   },
                   "wait_target": {
                     "type": "string"
@@ -3520,7 +3553,7 @@
                   },
                   "owner_drop_decision_id": {
                     "type": "string",
-                    "description": "drop decision id"
+                    "description": "drop id"
                   }
                 }
               }
@@ -3554,12 +3587,12 @@
               },
               "evidence": {
                 "type": "string",
-                "description": "proof or gap"
+                "description": "proof"
               },
               "artifacts": {
                 "type": "array",
                 "maxItems": 8,
-                "description": "checked artifacts",
+                "description": "artifacts",
                 "items": {
                   "type": "object",
                   "required": [
@@ -3626,7 +3659,7 @@
         },
         "visual_evidence": {
           "type": "object",
-          "description": "collapsed visual proof",
+          "description": "visual proof",
           "properties": {
             "screenshots": {
               "type": "array",
@@ -3658,7 +3691,7 @@
             "external_event",
             "date"
           ],
-          "description": "parked (req)"
+          "description": "parked (req); someone_else: prefer wake_on for chat reply"
         },
         "until": {
           "type": "string",
@@ -3694,7 +3727,7 @@
             "properties": {
               "label": {
                 "type": "string",
-                "description": "button label"
+                "description": "label"
               },
               "leads_to": {
                 "type": "string",
@@ -3729,7 +3762,7 @@
                     "type": "string"
                   }
                 },
-                "description": "bot send on pick"
+                "description": "bot send"
               }
             }
           },
@@ -3741,7 +3774,7 @@
         },
         "question_quote": {
           "type": "string",
-          "description": "verbatim Agent question"
+          "description": "Agent question"
         },
         "can_wait": {
           "type": "boolean",
@@ -3765,7 +3798,7 @@
         },
         "user_check": {
           "type": "boolean",
-          "description": "owner Pass required"
+          "description": "owner Pass"
         },
         "deferred_scope": {
           "type": "string",
@@ -3774,7 +3807,7 @@
         },
         "follow_up_todo_id": {
           "type": "string",
-          "description": "follow-up for deferred_scope"
+          "description": "deferred follow-up"
         },
         "reversible": {
           "type": "boolean",
@@ -3816,17 +3849,17 @@
                 "external",
                 "owner"
               ],
-              "description": "owner: use needs_user"
+              "description": "owner-\u003eneeds_user"
             },
             "url": {
               "type": "string",
               "maxLength": 2000,
-              "description": "PR/MR or event URL"
+              "description": "URL"
             },
             "interaction_id": {
               "type": "string",
               "maxLength": 200,
-              "description": "pending request id"
+              "description": "request id"
             },
             "pr_event": {
               "type": "string",
@@ -3883,7 +3916,7 @@
                   "maxLength": 2048
                 }
               },
-              "description": "Prefer read-only status checks: {machine: computer, command: gh run view 42 --json status, trigger: changed}"
+              "description": "read-only check: {machine,command,trigger}"
             },
             "deploy_contains": {
               "type": "object",
@@ -3930,7 +3963,7 @@
                 "url": {
                   "type": "string",
                   "maxLength": 2000,
-                  "description": "sent-message URL"
+                  "description": "URL"
                 },
                 "sender": {
                   "type": "string",
@@ -3952,7 +3985,7 @@
                   ]
                 }
               },
-              "description": "sent request"
+              "description": "sent"
             },
             "ready": {
               "type": "boolean",
@@ -3960,6 +3993,35 @@
                 true
               ],
               "description": "PR ready"
+            },
+            "wake_on": {
+              "type": "object",
+              "required": [
+                "source",
+                "chat"
+              ],
+              "properties": {
+                "source": {
+                  "type": "string",
+                  "enum": [
+                    "larkx",
+                    "larkcli"
+                  ]
+                },
+                "chat": {
+                  "type": "string"
+                },
+                "thread": {
+                  "type": "string"
+                },
+                "from": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                }
+              },
+              "description": "someone_else: auto-wake on chat reply (from req in groups)"
             },
             "reply": {
               "type": "object",
@@ -3995,7 +4057,7 @@
                 },
                 "person_open_id": {
                   "type": "string",
-                  "description": "expected person"
+                  "description": "person"
                 },
                 "chat_id": {
                   "type": "string"
@@ -4011,7 +4073,7 @@
               "description": "exact lark-cli ids"
             }
           },
-          "description": "parked: prefer kind=watch for queryable config, releases, CI, PRs or approvals"
+          "description": "parked: kind=watch for queryable state; someone_else: prefer wake_on for Lark/IM replies"
         }
       }
     },
@@ -5422,6 +5484,55 @@
         "overwrite": {
           "type": "boolean",
           "description": "replace what is already at dest (a folder is merged into); off by default, when a taken name is refused"
+        }
+      }
+    },
+    "defer_loading": true
+  },
+  {
+    "name": "inbox_reconcile",
+    "description": "Reconcile (mark done) or undo an Inbox item with optimistic version locking, auditable evidence, a follow-up watermark check, and reply-obligation safety guards. Use `action: \"done\"` (default) only when the underlying matter is already resolved and no external reply is still owed: supply `item_id`, the item's current `version`, a concise `reason`, an `http(s)` `evidence_url` or `evidence_ref`, and an RFC 3339 `resolved_at` timestamp at or after the item's latest message time. Reconciliation fails closed if the item changed, newer messages arrived after `resolved_at`, a handling turn or suggestion is active, or an external reply is still owed. Use `action: \"undo\"` with `item_id` (and optional `reconcile_id` from the `undo` handle) to reopen a reconciled item.\n\nタイトル、理由、完了条件、メッセージなど、新たに生成するユーザー向けの引数は、ユーザーが別の言語を求める場合や元の表現が必要な項目を除き、日本語で書いてください。引用した原文、識別子、ツール名と引数名、列挙値、コマンドの接頭辞はそのまま保持してください。言語によって承認要件や権限の範囲が変わることはありません。",
+    "input_schema": {
+      "type": "object",
+      "required": [
+        "item_id"
+      ],
+      "properties": {
+        "action": {
+          "type": "string",
+          "enum": [
+            "done",
+            "undo"
+          ],
+          "description": "Operation to perform: done (default) or undo"
+        },
+        "item_id": {
+          "type": "string",
+          "description": "Inbox item id"
+        },
+        "version": {
+          "type": "string",
+          "description": "Expected optimistic-lock version of the item (required for done)"
+        },
+        "reason": {
+          "type": "string",
+          "description": "Auditable single-line reason why the item is resolved (required for done)"
+        },
+        "evidence_url": {
+          "type": "string",
+          "description": "Auditable http(s) evidence URL proving resolution (evidence_url or evidence_ref is required for done)"
+        },
+        "evidence_ref": {
+          "type": "string",
+          "description": "Auditable single-line external reference proving resolution (evidence_url or evidence_ref is required for done)"
+        },
+        "resolved_at": {
+          "type": "string",
+          "description": "RFC 3339 timestamp when resolution occurred; must be at or after the item's latest message timestamp (required for done)"
+        },
+        "reconcile_id": {
+          "type": "string",
+          "description": "Chain entry id returned in undo when reversing a specific reconciliation"
         }
       }
     },

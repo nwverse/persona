@@ -1411,10 +1411,13 @@ before the next message, Claude Code thinks the window is exceeded and auto-comp
 
 ### Memory recovery after compaction
 
-For the main and direction conversations, the first input after a compaction carries a recovery context of at most
-6 KiB of UTF-8, including its markup. Task workers use at most 3 KiB. The node persists a checkpoint when the runtime
+For the main and direction conversations, and the owner's other Assistant conversations on the assistant's machine
+(not guests or clean scheduled rounds, #24669), the first input after a compaction carries a recovery context of at
+most 6 KiB of UTF-8, including its markup. Task workers use at most 3 KiB. Another conversation reads only its own
+scope: the to-dos it started, their decisions, user decisions that are global, sourced from it or relayed via it, and
+its latest user inputs. The node persists a checkpoint when the runtime
 reports a compaction and consumes it only when an input carrying the matching recovery block is delivered. Failed
-sends retain it; a restart retains it; an older delivery cannot clear a newer checkpoint. A snapshot prefetched before
+sends retain it; a node restart retains it through the hub's copy (#24652); an older delivery cannot clear a newer checkpoint. A snapshot prefetched before
 idle-aware compaction is refreshed at delivery only when that input originally requested context. Intentionally
 omitted guest/public context never triggers a recovery fetch. The block accompanies the next real input and does not start a turn.
 
@@ -2285,16 +2288,19 @@ operation then read as accepted and the bubble waited for the transcript and wen
   kept messages, the deferred wake is dropped so it never double-wakes. Messages sent with explicit `wake: false` keep
   `DeferredWake: false` and are never woken later.
 - **Kept messages are watched** (#22428, `server/internal/assistant/keptwatch`; the sweep is `sweepKeptRelays` in
-  `server/internal/assistant/relay_later.go`). A kept message is part of custody, not a side buffer. Each one
-  `conversation_send` keeps (`wake: false`, or a deferred wake) carries a look-by time, 24 hours after it was kept
-  (`keptwatch.LookBy`). Still unread then, the conversation that answers for its receiver (the lead of the receiver's
-  space, else main; `custody.ResolveConversation`) is told once, in one notice per sweep for everything that came due
+  `server/internal/assistant/relay_later.go`). A wake-intended kept message is part of custody, not a side buffer. Each
+  wake-intended message `conversation_send` keeps (held back by the per-sender wake cap, including one whose deferred
+  wake was later refused permanently) carries a look-by time, 24 hours after it was kept (`keptwatch.LookBy`). Still
+  unread then, the conversation that answers for its receiver (the lead of the receiver's space, else main;
+  `custody.ResolveConversation`) is told once, in one notice per sweep for everything that came due
   (`prompts/assistant/relay_kept.md`); the receiver itself is not woken and the message stays kept. A receiver nobody
   answers for above it (main) has its sender told instead. A deferred wake the relay refuses for good (a hop cap, a
   round-trip cut) is told to its sender, who had been told no resend was needed; the message stays kept with its
-  look-by. A kept message that leaves unread, because it expired (7 days) or more than 20 waited, is told to its sender
-  instead of dropped silently. Those notes are saved in `relayState.KeptNotes` in the same write that marks or drops the
-  message, and the supervision loop's 30-second sweep tells them, so a restart in between loses none.
+  look-by. A watched kept message that leaves unread, because it expired (7 days) or more than 20 waited, is told to its
+  sender instead of dropped silently. Explicit `wake: false` sends are persisted with `no_wake: true` and zero `LookBy`,
+  and are skipped by `keptwatch`/`relay_kept` so silent FYIs never trigger 24-hour unread or drop wake-ups. Watch notes
+  are saved in `relayState.KeptNotes` in the same write that marks or drops the message, and the supervision loop's
+  30-second sweep tells them, so a restart in between loses none.
 - **Between conversations.** `conversation_send` to a conversation that cannot take the message now no longer fails:
   the message goes into its relay queue and is tried again under the same `once_id`. A conversation that failed to
   take a relayed message is tried again after `relayRetryGap` (30 s), not on every session list.
@@ -3555,9 +3561,14 @@ the exact original logical `(machine_id, session_id)`, supervision ownership, de
 Every candidate must pass strict fail-closed fences (enabled segments switch, non-standby manager, continuous idle time
 past `idle_minutes`, no active or starting turn, no running compaction, no terminal pane, no queued/undelivered/pending
 durable input, no pending interaction cards, no active switch or batch, healthy launcher, and active-segment compaction
-count `>= min_compactions` or item volume `>= max_items`). Completed rotations enforce `cooldown_minutes`; refused or
-failed attempts leave the original segment active without blocking subsequent messages and back off exponentially from
-`failure_cooldown_minutes`.
+count `>= min_compactions` or item volume `>= max_items`). Operators can scope eligible targets by role (`include_main`,
+`include_leaders`), restrict to an explicit allowlist (`session_ids`), or always exclude specific conversations
+(`exclude_session_ids`, taking highest precedence). Completed rotations enforce `cooldown_minutes`; refused or failed
+attempts leave the original segment active without blocking subsequent messages and back off exponentially from
+`failure_cooldown_minutes` (honoring persisted settled `AutoFresh` batches across manager restarts). When preparing a
+cross-segment handoff, any open to-dos owned by or linked to that conversation/direction are also appended as a concise
+pointer list (ID, status, title, and blocker when present), strictly bounded to `<= 2048` valid UTF-8 bytes with an
+explicit omitted count when truncated and omitted entirely when no open to-dos exist.
 `restore_batch_id` creates a new, itself-restorable batch toward the original per-conversation settings rather
 than a global default. It only includes completed items whose current epoch and execution still match that batch's
 target. An item still `switching` whose operation has not activated is restored by cancelling that operation instead:

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"runtime"
@@ -30,7 +31,9 @@ type fakeModel struct {
 	mu      sync.Mutex
 	answer  func(in prompts.OwnerWordsTriageInput) string
 	failing bool
-	shown   []shown
+	// failNext: the next failNext calls fail as failing does.
+	failNext int
+	shown    []shown
 }
 
 // shown is one call: its system prompt, and the batch as the model read it (raw: the user message as sent).
@@ -65,7 +68,10 @@ func newModel(t *testing.T, answer func(prompts.OwnerWordsTriageInput) string) (
 		}
 		m.mu.Lock()
 		m.shown = append(m.shown, shown{system: req.System, raw: req.Messages[0].Content, in: in})
-		failing := m.failing
+		failing := m.failing || m.failNext > 0
+		if m.failNext > 0 {
+			m.failNext--
+		}
 		m.mu.Unlock()
 		if failing {
 			http.Error(w, `{"error":{"message":"overloaded"}}`, http.StatusInternalServerError)
@@ -83,6 +89,17 @@ func (m *fakeModel) calls() []shown {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return append([]shown(nil), m.shown...)
+}
+
+// taskShown is the id the batch shows the model for its open task titled title ("" for none): a short one of the
+// batch's own, not the task's (#24292).
+func taskShown(in prompts.OwnerWordsTriageInput, title string) string {
+	for _, t := range in.Tasks {
+		if t.Title == title {
+			return t.ID
+		}
+	}
+	return ""
 }
 
 // rows is an answer of the given rows: {"lines":[…]}.
@@ -153,7 +170,7 @@ const (
 func TestARoundSortsEachLineIntoTheWorkspace(t *testing.T) {
 	w := newWorld(t, func(in prompts.OwnerWordsTriageInput) string {
 		return rows(
-			`{"id":"`+in.Lines[0].ID+`","outcome":"attach","task":"todo_login","reason":"The login fix again."}`,
+			`{"id":"`+in.Lines[0].ID+`","outcome":"attach","task":"`+taskShown(in, "Fix the login page")+`","reason":"The login fix again."}`,
 			`{"id":"`+in.Lines[1].ID+`","outcome":"new","title":"Write the release notes","project":"web","lane":"`+in.Lines[1].Lane+`","reason":"New work."}`,
 			`{"id":"`+in.Lines[2].ID+`","outcome":"attach","task":"new:`+in.Lines[1].ID+`","reason":"More of the notes."}`,
 			`{"id":"`+in.Lines[3].ID+`","outcome":"not_task","reason":"Thanks only."}`)
@@ -252,6 +269,50 @@ func TestAFailedCallLeavesTheLinesPending(t *testing.T) {
 	}
 	if r := w.row(id); r.TriageState != db.UtteranceStatePending {
 		t.Errorf("the line is %s, want pending", r.TriageState)
+	}
+}
+
+// A call that fails as the same call may not (a dropped stream, an upstream's 5xx) is made again, three times at most
+// (#24292): one such failure no longer leaves a round's lines, or a window run, unsorted.
+func TestACallThatMaySucceedIsTriedAgain(t *testing.T) {
+	w := newWorld(t, func(in prompts.OwnerWordsTriageInput) string {
+		return rows(`{"id":"` + in.Lines[0].ID + `","outcome":"not_task","reason":"Thanks."}`)
+	})
+	w.run(t)
+	w.model.mu.Lock()
+	w.model.failNext = 2
+	w.model.mu.Unlock()
+	id := w.put(time.Minute, "s", "Thanks.", chat)
+	if report, err := w.t.Now(t.Context()); err != nil || report.NotTask != 1 {
+		t.Fatalf("report %+v, err %v: want the line sorted on the third call", report, err)
+	}
+	if n := len(w.model.calls()); n != 3 {
+		t.Errorf("%d calls, want 3", n)
+	}
+	w.model.mu.Lock()
+	w.model.failNext = 5
+	w.model.mu.Unlock()
+	other := w.put(30*time.Second, "s", "Thanks again.", chat)
+	if _, err := w.t.Now(t.Context()); err == nil {
+		t.Fatal("a call that kept failing sorted the line")
+	}
+	if n := len(w.model.calls()); n != 6 {
+		t.Errorf("%d calls after a call that kept failing, want 6 (three more)", n)
+	}
+	if r := w.row(other); r.TriageState != db.UtteranceStatePending || w.row(id).TriageState != db.UtteranceStateSorted {
+		t.Errorf("states %s and %s", w.row(id).TriageState, r.TriageState)
+	}
+	for _, c := range []struct {
+		err  error
+		want bool
+	}{
+		{fmt.Errorf("ai: read stream: %w", io.ErrUnexpectedEOF), true},
+		{fmt.Errorf("ai: %w", context.DeadlineExceeded), false},
+		{errors.New("ai: the reply does not decode"), false},
+	} {
+		if got := triage.Retryable(c.err); got != c.want {
+			t.Errorf("Retryable(%v) = %v, want %v", c.err, got, c.want)
+		}
 	}
 }
 
@@ -410,7 +471,7 @@ func TestTheModelReadsTheBatchAsData(t *testing.T) {
 	w := newWorld(t, func(in prompts.OwnerWordsTriageInput) string {
 		var out []string
 		for _, l := range in.Lines {
-			out = append(out, `{"id":"`+l.ID+`","outcome":"attach","task":"todo_login","reason":"Same matter."}`)
+			out = append(out, `{"id":"`+l.ID+`","outcome":"attach","task":"`+taskShown(in, "Fix the login page")+`","reason":"Same matter."}`)
 		}
 		return rows(out...)
 	})
@@ -428,8 +489,13 @@ func TestTheModelReadsTheBatchAsData(t *testing.T) {
 	}
 	later := w.put(2*time.Minute, "agent-1", "Does it work now?", input)
 	chatLine := w.put(time.Minute, "chat-1", "And the signup page?", chat)
+	// Its reply as the index keeps it: the assistant's items before the owner's next message (its answer last), then
+	// that message (#24292). The answer is shown whole up to 800 characters, the owner's next message up to 300.
+	answer := "Signup works: " + strings.Repeat("checked ", 70)
+	next := "Then " + strings.Repeat("more ", 80)
 	w.st.Turns = map[string][2][]db.SearchItemRow{w.row(chatLine).ItemID: {
-		{{Role: "assistant", Body: "The login page is fixed."}}, {{Role: "assistant", Body: "I will check signup."}}}}
+		{{Role: "assistant", Body: "The login page is fixed."}},
+		{{Role: "assistant", Body: "I will check signup."}, {Role: "assistant", Body: answer}, {Role: "user", Body: next}}}}
 	if _, err := w.t.Now(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -448,14 +514,15 @@ func TestTheModelReadsTheBatchAsData(t *testing.T) {
 	if agentLine.Lane == "" || len(in.Lanes) != 1 || in.Lanes[0].ID != agentLine.Lane || in.Lanes[0].Directory != "/work/agent-1" {
 		t.Errorf("the Agent's line and lanes: %+v %+v", agentLine, in.Lanes)
 	}
-	if agentLine.SessionHint == nil || agentLine.SessionHint.Task != "todo_login" || agentLine.SessionHint.Lines != 1 {
+	if agentLine.SessionHint == nil || agentLine.SessionHint.Task != taskShown(in, "Fix the login page") || agentLine.SessionHint.Lines != 1 {
 		t.Errorf("the hint = %+v, want todo_login after one line", agentLine.SessionHint)
 	}
 	if convLine.Lane != "" || len(convLine.Before) != 1 || convLine.Before[0].Text != "The login page is fixed." ||
-		len(convLine.After) != 1 || convLine.After[0].Text != "I will check signup." {
+		len(convLine.After) != 3 || convLine.After[0].Text != "I will check signup." || convLine.After[1].Text != strings.TrimSpace(answer) ||
+		convLine.After[2].Role != "user" || len([]rune(convLine.After[2].Text)) > 301 {
 		t.Errorf("the conversation's line = %+v", convLine)
 	}
-	if len(in.Tasks) != 1 || in.Tasks[0].Project != "web" || len(in.Tasks[0].Latest) != 1 ||
+	if len(in.Tasks) != 1 || in.Tasks[0].ID != "t1" || in.Tasks[0].Project != "web" || len(in.Tasks[0].Latest) != 1 ||
 		in.Tasks[0].Latest[0] != "Look at the login redirect." || in.Tasks[0].Sessions[0].Directory != "/work/web" {
 		t.Errorf("tasks = %+v", in.Tasks)
 	}

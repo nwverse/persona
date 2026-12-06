@@ -344,7 +344,7 @@ describe("Assistant Needs you / In progress trays", () => {
     act(() => entry("running").click());
     expect(host.querySelectorAll("[data-task-slot]")).toHaveLength(1);
     expect(host.querySelector("[data-parked-task-row]")).toBeNull();
-    const all = [...host.querySelectorAll<HTMLButtonElement>("button")].find((button) => button.textContent === t("assistant-tasks.all"))!;
+    const all = host.querySelector<HTMLButtonElement>('[data-testid="tray-all-tasks"]')!;
     await act(async () => all.click());
     const board = document.querySelector('[data-testid="task-board"]');
     expect(board).not.toBeNull();
@@ -582,10 +582,13 @@ describe("Assistant Needs you / In progress trays", () => {
       });
       // the failed start's row comes with the tray's first one (TaskDecision's chunk), not with the first screen
       await act(async () => { entry("needs").click(); await import("./TaskDecision"); });
+      // a failed start folds like every other Needs you row (#24596): its actions are in the opened row
+      await act(async () => host.querySelector<HTMLButtonElement>('[data-needs-row="task:launcher-todo"]')!.click());
       const row = host.querySelector<HTMLElement>("[data-failed-task=launcher-todo]")!;
       expect(row.textContent).toContain(t("lib-start-retry.start_code_launcher_terminal", { launcher: "work" }));
+      // the opened row says the title once (its folded header has it), so its buttons are the actions alone
       const buttons = [...row.querySelectorAll("button")].map((b) => b.textContent);
-      expect(buttons.slice(1)).toEqual([t("assistant-task-actions.use_launcher_instead", { launcher: "claude" }), t("assistant-tasks.retry"), t("assistant-tasks.remove")]);
+      expect(buttons).toEqual([t("assistant-task-actions.use_launcher_instead", { launcher: "claude" }), t("assistant-tasks.retry"), t("assistant-tasks.remove")]);
       await act(async () => row.querySelector<HTMLButtonElement>("[data-retry-launcher=claude]")!.click());
       expect(writes).toContain("/api/v1/todos/launcher-todo/retry");
     } finally {
@@ -1206,7 +1209,8 @@ describe("Assistant Needs you / In progress trays", () => {
     act(() => entry("running").click());
     expect(trayRow("Reviewed task")).toBeUndefined();
     act(() => entry("review").click());
-    expect(host.querySelector("section h2")!.textContent).toBe(label.review);
+    // the title, then the entry's count once more (#24551)
+    expect(host.querySelector("section h2")!.textContent).toBe(`${label.review} · 1`);
     const row = trayRow("Reviewed task")!;
     expect(row.dataset.countsOpen).toBe("true");
     expect(row.querySelector("[data-task-status]")!.textContent).toBe(t("assistant-tasks.review_supervisor"));
@@ -1499,9 +1503,12 @@ describe("Assistant Needs you / In progress trays", () => {
     expect(entries().map((button) => button.getAttribute("aria-expanded"))).toEqual(["false", "false"]);
     act(() => entry("running").click());
     expect(entry("running").getAttribute("aria-expanded")).toBe("true");
-    expect(entry("running").classList).toContain("bg-ink");
+    // selected as the site's segmented control's segment is, keeping its own working mark (#24551)
+    expect([...entry("running").classList]).toEqual(expect.arrayContaining(["bg-surface", "text-ink", "shadow-btn"]));
+    expect(entry("running").classList).not.toContain("bg-ink");
+    expect(entry("running").querySelector(".status-mark")?.getAttribute("data-state")).toBe("working");
     expect(document.getElementById(entry("running").getAttribute("aria-controls")!)?.tagName).toBe("SECTION");
-    expect(entry("needs").classList).not.toContain("bg-ink");
+    expect(entry("needs").classList).not.toContain("shadow-btn");
     act(() => entry("running").click());
     expect(entry("running").getAttribute("aria-expanded")).toBe("false");
     expect(host.querySelector("section")).toBeNull();
@@ -1677,7 +1684,10 @@ describe("Assistant Needs you / In progress trays", () => {
     expect(row()?.textContent).not.toContain(" · ");
     act(() => putTodo({ ...stoppedTodo, check: { verdict: "unsure", reason: "Can't tell", at } }));
     expect(row()?.textContent).not.toContain(t("assistant-tasks.progress_stopped"));
-    expect(row()?.textContent).toContain("The checks are queued");
+    // the Agent's own words are the opened row's original, never the folded line's (#24551)
+    expect(row()?.textContent).not.toContain("The checks are queued");
+    act(() => (row() as HTMLButtonElement).click());
+    expect(host.querySelector("[data-row-steps='open-checked'] [data-row-original]")?.textContent).toContain("The checks are queued");
     // working again: the agent's words, not the old check
     act(() => putTodo(stoppedTodo));
     await act(async () => upsertSession({ machine_id: "demo", session_id: "idle-worker", title: "Idle", cwd: "/demo", state: "working", status: "working", updated_at: at, last_text: "Rerunning the checks" }));
@@ -1752,6 +1762,8 @@ describe("Assistant Needs you / In progress trays", () => {
       const group = host.querySelector('[data-needs-supervisor="another-chat"]')!;
       expect(group).not.toBeNull();
       expect(group.getAttribute("aria-label")).toBe(t("assistant-tasks.needs_group_another"));
+      // a task that only waits folds too (#24596): Mark done is in the opened row
+      await act(async () => group.querySelector<HTMLButtonElement>('[data-needs-row="task:held-elsewhere"]')!.click());
       // WaitingTaskRow is a lazy chunk: its supervisor group can commit before its action buttons do.
       await vi.waitFor(async () => {
         await act(async () => {});
@@ -2148,7 +2160,7 @@ describe("Task rows opened by another conversation (#18618)", () => {
     moreTodos = [{ id: "outside-task", origin: "dir-release", title: "Publish the other direction's update", created_at: at, updated_at: at }];
     await act(async () => { await refresh(); await refreshTodos(); });
     await act(async () => entry("running").click());
-    const all = [...host.querySelectorAll<HTMLButtonElement>(".assistant-action-tray button")].find((b) => b.textContent === t("assistant-tasks.all"))!;
+    const all = host.querySelector<HTMLButtonElement>('.assistant-action-tray [data-testid="tray-all-tasks"]')!;
     await act(async () => all.click());
     expect(document.querySelector('[data-testid="task-board"]')?.textContent).toContain(moreTodos[0].title);
   });

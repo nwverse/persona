@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/launch"
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/sharedelegation"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/db"
@@ -316,6 +317,8 @@ func appendDeferredPromptSection(prompt, section string) string {
 // and answers the machine's id and the session's: the machine it reached is the one the agent is linked to (looking it
 // up again after the start could find another, or none). A failed start counts against the launcher there.
 func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (mid, sid string, err error) {
+	shareDel := t.shareDelegation
+	t.shareDelegation = nil
 	if t.startAttempt != nil || t.reconnectReplay {
 		policy := t.MachinePolicy
 		t.MachinePolicy = machineFixed
@@ -508,6 +511,9 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	}
 	// If placement rerouted to a different computer, re-resolve on m.ID and verify explicit choices did not drift.
 	if m.ID != string(resolved.Machine) {
+		if t.Host == "" && resolved.Host == "companion" {
+			delete(params, "host") // the new computer must advertise support for this launcher independently
+		}
 		fit, err = s.fitTaskLauncher(ctx, t, m, own, params)
 		if err != nil {
 			return "", "", err
@@ -678,18 +684,23 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	if t.TodoID != "" {
 		entry = s.taskEntry(ctx, m.ID, fit)
 	}
+	entry.Readonly = t.Readonly
+	criteria := t.DoneWhen
+	if t.Role != roleLeader {
+		criteria = workerPromptCriteria(t)
+	}
 	if slim {
 		if len(t.DoneWhen) > 0 {
-			prompt += "\n\n" + prompts.RenderSlimTaskDoneWhen(workerPromptCriteria(t), language)
+			prompt += "\n\n" + prompts.RenderSlimTaskDoneWhen(criteria, language)
 		}
 		entry.Language = language
 		rules = append(rules, prompts.RenderSlimTaskHandoff(prompts.SlimTaskHandoff{
-			TaskHandoff: entry, HasTodo: t.TodoID != "", Readonly: t.Readonly, UnderLeader: t.Parent != "",
+			TaskHandoff: entry, HasTodo: t.TodoID != "", UnderLeader: t.Parent != "",
 			Continues: t.Continues, Investigation: investigation, PlanFirst: t.planFirst,
 		}))
 	} else {
 		if len(t.DoneWhen) > 0 { // what the supervisor will check (supervise.go)
-			prompt += "\n\n" + prompts.RenderTaskDoneWhen(t.DoneWhen)
+			prompt += "\n\n" + prompts.RenderTaskDoneWhen(criteria)
 		}
 		if t.TodoID != "" {
 			rules = append(rules, prompts.RenderTaskHandoff(entry))
@@ -885,6 +896,9 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		}
 		params["op_id"] = t.StartOpID
 	}
+	if t.TodoID != "" && s.supportsTodoCreationID(m) {
+		params["todo_creation_id"] = t.TodoID
+	}
 	if t.TodoID != "" && t.hasDedicatedTaskWorkspace() {
 		params["exclusive_workspace"] = true
 	}
@@ -939,6 +953,9 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 			}
 		}
 		bindCtx := context.WithValue(ctx, placementBindKey{}, p)
+		if req, ok := sharedelegation.ConsumeTaskDelegation(&shareDel, &s.humanSent.planGrants, t.planID, t.planIndex, t.TodoID, retry, t.reconnectReplay, s.supportsTodoCreationID(m)); ok {
+			bindCtx = devicewire.WithShareDelegation(bindCtx, req)
+		}
 		if !t.usesPreparedWorkspace() {
 			if t.launchAttempted != nil {
 				t.launchAttempted.Store(true)

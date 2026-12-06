@@ -329,6 +329,44 @@ The browser check opens Overview, permission/plan cards, green/orange/AI workflo
   End-to-end check of making an avatar from an image (#2404: the Upload card last in the picker and as big as a look, Delete on the uploaded look on keyboard focus and hover, always on a touch screen, a made-up picture cropped by drag, slider and wheel, a hub refusal shown as it is, the upload's body (a square PNG of at most 1024 px, the trimmed name, `choose`), the new look chosen, Delete asking first and bringing the default back, no Upload card without `look_uploads`; 1280 / 390 × light / dark): start the mock hub with `MOCK_LOOK_UPLOADS=demo` and `npx vite` against it,
   run `python3 scripts/test/web_avatar_upload_e2e.py <web URL> [--shots <dir>] [--lang en|zh-Hans|ja]` (Playwright for Python and the installed Chrome).
 
+## Type-check and build memory
+
+`npm run typecheck`, `npm run build` and `npm run build:development` run each `tsc` and `vite` step through
+`web/scripts/heap.mjs`, which raises Node's old-space heap cap to 8192 MB unless `NODE_OPTIONS` already sets a cap; then
+that one wins, so a machine with less memory or a job that needs more sets its own. The release workflows pass the same
+8192 MB (#24594). It is a launcher rather than `export NODE_OPTIONS=…` in `package.json` because npm runs scripts
+through cmd.exe on Windows, where the desktop release builds the bundle.
+
+Why: `tsc -b` checks all of `src/`, tests included, as one program, and that program has outgrown Node's default cap of
+about 4 GB (4,144 MB under Node 22 and 4,288 MB under Node 24 on the Linux test machine; GitHub-hosted runners die at
+the same ceiling). On 2026-12-06 the release builds failed in `tsc -b` with exit 134, "JavaScript heap out of memory"
+(#24594), and on 2026-12-07 so did the repository checks on the test machine (#24661).
+
+The growth is the code's, not one type's. Measured on 2026-12-07 on Linux with Node 24.23 and TypeScript 5.9.3: a clean
+`tsc -b --extendedDiagnostics` (no `node_modules/.cache/tsc`) under a 16 GB cap, so the peak is not cut off. Peak RSS is
+`process.resourceUsage().maxRSS` from a `--require` preload, heap at exit is tsc's own "Memory used" (run with
+`--expose-gc`), types is tsc's count, and TS source is the bytes of `.ts` and `.tsx` files under `src/` and
+`public-share/`, tests included.
+
+| `main` on | Peak RSS | Heap at exit | Types | TS source |
+| --- | --- | --- | --- | --- |
+| 2026-11-06 | 1,318 MB | 964 MB | 318,345 | 8.0 MiB |
+| 2026-11-16 | 2,532 MB | 2,029 MB | 703,896 | 20.4 MiB |
+| 2026-11-26 | 3,523 MB | 2,948 MB | 1,025,695 | 31.2 MiB |
+| 2026-12-07 | 4,652 MB | 4,181 MB | 1,472,531 | 47.3 MiB |
+
+Seventeen samples two days apart rose steadily, about 105 MB a day, with no step out of line with the code added, and
+peak RSS per MiB of source fell from about 165 MB to 98 MB. `--generateTrace` read by `@typescript/analyze-trace` found
+no hot spot (the costliest file, `src/views/chat/ChatView.tsx`, took 1.7 s of a 91 s check) and no duplicate packages:
+no runaway union, recursive type or JSON imported as a literal type, only a bigger program.
+
+`vite build` needs about as much: on 2026-12-07 its main bundle peaked at 4,326 MB RSS beside 4,488 MB for `tsc -b` in
+the same checkout, so every `tsc` and `vite` step of the builds runs through the launcher.
+
+At about 105 MB a day the heap at exit reaches 8192 MB around mid-January 2027. Before raising the cap again (hosted runners have
+14 to 16 GB), measure the same way, and consider checking the tests in a `tsc` process of their own: they are half of the
+source.
+
 ## Subpaths (#2563)
 
 The hub often does not get its own port but sits under a subpath of an existing site: a reverse proxy strips the prefix from `https://<domain>/<prefix>/` and forwards to the hub's plaintext port,
@@ -2865,6 +2903,11 @@ still shows a ticked checkbox (`Todos.view-draw.test.tsx` pins the default proje
 
 The page reports its own errors to `POST /api/v1/error-reports` (`lib/error-reports.ts`, wired up in `lib/error-reports-start.ts`; format and rules in [protocol.md](../protocol/protocol.md) "Error reports"). No UI, no strings.
 
+On Overview, the Hub's error count opens a redacted summary (#24390) when the count is positive. The shared dialog
+appears as a bottom sheet on phones. Its details chunk and the read of `GET /api/v1/hub/errors/summary` start when
+the count is pressed. Older Hubs can still show the count while the dialog explains that details are unavailable.
+See [hub-update.md](../operations/hub-update.md) "Running since and errors" for the window and group limits.
+
 - **Captured**: `window` `error` events (not a cross-origin "Script error." with no error), `unhandledrejection` (not an `AbortError`), and what the two boundaries catch: `PageBoundary` reports a render crash as `fatal` and a chunk that still would not load after its one reload as `warning`; the first chunk failure, which only reloads (a redeployed hub), is not reported. `OverlayBoundary` reports a failed chunk as `warning`, anything else `fatal`. Both draw and close exactly as before. A boundary's report carries where it caught the error: the component stack (React's `ErrorInfo.componentStack`, `componentFrames` in `lib/error-reports.ts`) as an outer exception of type `ComponentStack` (value `caught by <boundary>`), one frame per component, innermost last, with file and position where React gives them and the name alone where it does not; the error itself stays the innermost (last) exception, which the hub fingerprints by. Each of these reports is `source: "web"`, `kind: "exception"`, a fresh UUID, `os` / `os_version` from the user agent (coarse), no `release` / `build` (the bundle has no version of its own) and no `device_model`; the stack becomes frames (V8 and Firefox / Safari formats), innermost last, `file` the script URL's path only, `in_app` for same-origin `/assets/` (`/src/` in dev).
 - **A frozen page** (#1721, `lib/freeze-watch.ts`): once the hub is online and a hello's `features` has `error_reports`, a `PerformanceObserver` watches `long-animation-frame`, or `longtask` where the browser has no long-animation-frame. Where it has neither, nothing is sent. The observer asks for entries already buffered, so a block from after the document became interactive, earlier in that same page load, is included; before that hello, and after a hello that drops the feature, nothing is queued (a hello without the feature, or an `{"enabled": false}` answer, also drops a warning already kept). An entry that starts before DOMContentLoaded is the first load, not a freeze. Time a script spent paused (a debugger breakpoint, a modal or a synchronous request) does not count toward the 5 seconds, and neither does a jump of the wall clock that the monotonic clock did not see (the machine slept). A long animation frame counts its blocking time, not the whole frame, so a frame that only waited (a backgrounded window, a throttled scheduler) is not a freeze. An entry lasting 5 seconds of real work or more is one report for that page load and the observer stops. The report's time is when the block started. If that warning is still queued when the feature turns off, it does not use up the page's one report. The report is `kind: "anr"`, `level: "warning"`, message `Main thread blocked for <milliseconds>ms`, the breadcrumbs already kept, and `tags.mechanism` of the entry type. Script attribution is frames, innermost last, at most 8, the longest script last (that is the one the hub fingerprints by): a long animation frame's script URL and function name, or a long task's container URL, each cut to its path (`file` and `module`, `in_app` like a stack frame; the hub fingerprints an in-app frame by `module` and the function name, not by the file alone). No host, query, fragment, element id or name, and no `data:`, `blob:` or `javascript:` URL. A hidden tab sends nothing. An entry that overlaps the page being hidden or frozen is dropped (`visibilitychange`, and the page's `freeze` / `resume`), so a background tab and a gap from the machine sleeping are not an ANR. It then takes the same queue, scrubbing and retry as the other reports; the feature turning off drops it.
 - **No user content**: an error's name, message and stack, or a freeze's script path, with URLs cut to their path and queries, fragments and e-mail addresses taken out (the hub scrubs again). The last 30 breadcrumbs: the route's name on navigation (never ids or query), and each failed hub request as `METHOD /path/:id status` (`0` / `network` when it did not get there; path segments that aren't the API's own words become `:id`; the reports' own requests are left out).
@@ -4055,7 +4098,13 @@ The defaults add nothing to the page (no attribute, no stylesheet), so the defau
   The accent must be ≥ 3:1 against every page background and the text color ≥ 4.5:1; if not, it is pushed toward black (light) or white (dark) until it is, using the same function as extension themes (`meetContrast`). Coral orange in light mode ends up a touch darker because of this.
   System blue and Lark blue use iOS's light bubbles. The others are white text on colored bubbles on iOS, but the web bubbles have dark text, so they use a light tint derived from the accent instead.
   Match avatar: whenever `Persona.tsx` gets the avatar list or the avatar changes, it records the current avatar's main color in `persona.accent.persona`, and on page open the recorded value is used directly without waiting for the hub. An avatar with no colors is the same as Default.
-  Extension theme tokens (`ExtensionThemePicker`, now labeled "Extension theme") are written as inline style on `<html>`, which has higher priority, so they still layer over the theme color. In that case the theme color no longer sets your own bubble (`--user-bubble`); the whole accent group belongs to the extension theme, just as an extension theme is its own theme color on iOS. When an extension theme is selected, a hint under the theme color says so.
+  A legacy color-only extension theme writes its palette on `<html>` and takes precedence over Theme color. The
+  hint below Theme color names the active palette.
+- **Extension theme** (`persona.extension-theme`): With Settings v2 on, use **Settings › Appearance** to choose
+  a theme for message content or a legacy color-only palette. **Default** clears the choice. Web loads a content
+  theme and its styles on demand. Message content follows its own light and dark text and surface pairs, while
+  official cards, identity, and recovery retain Persona's appearance. See
+  [Static theme Design Tokens](../extensions/extensions.md#static-theme-design-tokens) for validation and recovery.
 - **Text size** (`persona.text-size`): Small / Standard / Large, with ratios from the Mac App's 12 / 13 / 14 pt (12/13, 1, 14/13). Web font sizes are px values in Tailwind classes (`text-[12.5px]`) spread across hundreds of files,
   so at build time a PostCSS plugin (`src/lib/text-scale.ts`, attached via `css.postcss` in `vite.config.ts`) rewrites every `font-size` (px, rem, token) and every fixed-length `line-height` (px, and the `calc(var(--spacing) * N)` that Tailwind's `leading-4` / `leading-5` compile to) into `calc(value * var(--text-scale, 1))`.
   `--text-scale` only has a value on `html[data-text-size]` (`styles.css`), which `index.html` sets before the first screen. em, %, and unitless line heights follow the parent element and are left alone.
