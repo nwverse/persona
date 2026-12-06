@@ -17,6 +17,11 @@ import (
 
 const agentCommunicationKey = "assistant.agent_communication"
 
+// agentCommunicationLegacyTarget is deliberately not a valid oc_ chat id. Builds that predate delegation reject it
+// instead of reading the otherwise empty legacy target as permission for every chat in the channel. Recipients live
+// only in Delegation; this value is never used as a destination.
+const agentCommunicationLegacyTarget = "agent_communication"
+
 // agentCommunicationScope is immutable once the owner confirms its standing grant.
 // An optional task narrows the exact session binding; it never authorizes another session.
 type agentCommunicationScope struct {
@@ -33,7 +38,8 @@ type agentCommunicationScope struct {
 func checkAgentCommunicationAuthorization(g StandingAuthorization) error {
 	m := g.Messages
 	d := m.Delegation
-	if !validOutboundChannel(m.Channel) || !validMessageIdentity(m.Identity) || m.Scenario != "assistant_message" || m.Target != "" ||
+	if !validOutboundChannel(m.Channel) || !validMessageIdentity(m.Identity) || m.Scenario != "assistant_message" ||
+		(m.Target != "" && m.Target != agentCommunicationLegacyTarget) ||
 		g.MachineID != "" || g.Directory != "" || len(g.Actions) != 1 || g.Actions[0] != "send" || len(g.Conditions) != 0 || !g.Reversible {
 		return errors.New("communication grants allow only reversible messaging with an explicit channel and identity")
 	}

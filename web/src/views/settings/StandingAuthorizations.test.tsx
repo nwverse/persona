@@ -135,7 +135,7 @@ it("words a known source in the page's language, whatever language it was writte
 const delegation = { machine_id: "machine-example", session_id: "session-example", todo_id: "todo-example",
   recipients: ["recipient-one", "recipient-two"], topic: "Coordinate the release", expires_at: "2027-01-02T03:04:00Z",
   allow_groups: false, allow_everyone: false };
-const delegatedGrant = { ...grant, messages: { channel: "larkcli", target: "", scenario: "assistant_message", identity: "user", delegation } };
+const delegatedGrant = { ...grant, messages: { channel: "larkcli", target: "agent_communication", scenario: "assistant_message", identity: "user", delegation } };
 
 it("shows delegation scope and includes it in the existing revocation confirmation", async () => {
   await loaded([delegatedGrant]);

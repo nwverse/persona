@@ -3663,7 +3663,9 @@ Who this serves: owners delegating an ongoing conversation to one coding Agent. 
 A standing message grant may carry `messages.delegation`: exact `machine_id` and `session_id`, optional
 `todo_id`, nonempty exact `recipients`, a one-sentence `topic`, `expires_at` within the next 24 hours,
 `allow_groups` and `allow_everyone` (both false by default). The message scope supplies `channel`,
-`identity` (`user` or `bot`), `scenario: assistant_message` and an empty legacy `target`. The outer grant
+`identity` (`user` or `bot`), `scenario: assistant_message` and the reserved legacy `target: agent_communication`.
+That non-`oc_` value is rejected by older builds, which would otherwise interpret an empty target as every chat in
+the channel; it is not a destination. Recipients come only from `delegation.recipients`. The outer grant
 allows only reversible `send`, with no computer/directory actions or unverified conditions. Existing grant IDs
 cannot be edited; changed scope receives a new ID and requires another owner approval.
 
