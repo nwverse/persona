@@ -18,8 +18,10 @@ import (
 
 	"github.com/nwverse/persona/server/internal/agentprompt"
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/answerlang"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	assistantsettings "github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/assistant/sharedelegation"
 	"github.com/nwverse/persona/server/internal/assistant/supervisionrole"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -1371,6 +1373,10 @@ func (s *Service) launchAppConversation(ctx context.Context, app appConversation
 	if err != nil {
 		return appConversationStarted{}, err
 	}
+	if !app.Guest && own && app.Via == "" && app.HumanStart && !app.ReplyInput &&
+		(p.Origin == "" || p.Origin == OriginUser) && strings.TrimSpace(ownerText) != "" {
+		s.bindConversationShareTurn(ctx, sess.MachineID, sess.SessionID)
+	}
 	if !app.Guest && p.Space == "" && own && app.Via == "" && app.HumanStart && (strings.TrimSpace(ownerText) != "" || len(p.Images) > 0) {
 		ref := SessionRef{MachineID: sess.MachineID, SessionID: sess.SessionID}
 		bound, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
@@ -1651,6 +1657,9 @@ func (s *Service) messageParams(ctx context.Context, p SendParams, owner bool) (
 	case err == nil && p.Human: // a paired device can also vouch for handoffUserTurn
 		s.clearExternalWatchWake(p.SessionID)
 		s.humanSent.note(p.SessionID, id, sent)
+		if !p.ReplyInput && p.ShareTurnToken != "" && p.Caller != nil && p.Caller.OwnerSubject != "" {
+			s.humanSent.noteShareTurn(p.SessionID, id, sharedelegation.NewTurnToken(p.ShareTurnToken, p.Caller.Issuer, p.Caller.OwnerSubject))
+		}
 		if said {
 			s.rememberReplyInput(ctx, p.MachineID, p.SessionID, id, received)
 		}
@@ -1663,9 +1672,11 @@ func (s *Service) messageParams(ctx context.Context, p SendParams, owner bool) (
 	if err == nil && approvalTarget != "" && owner && p.Human && !p.ReplyInput && own && !marked {
 		handled, approvalErr := s.resolveAppOwnerReply(ctx, p.MachineID, p.SessionID, id, approvalTarget, text, approvalCreatedAt)
 		if approvalErr != nil {
+			s.humanSent.share.Clear(p.SessionID, id)
 			return nil, badRequest(approvalErr, s.appLang(ctx, p.Lang))
 		}
 		if handled {
+			s.humanSent.share.Clear(p.SessionID, id)
 			return map[string]any{ownerApprovalHandledParam: approvalTarget}, nil
 		}
 	}
@@ -1780,7 +1791,7 @@ func (s *Service) sendParamsOwn(ctx context.Context, p SendParams) (map[string]a
 			return params, own, nil
 		}
 	}
-	s.putConversationCategories(ctx, p.SessionID, params)
+	s.putConversationCategories(ctx, p.MachineID, p.SessionID, params)
 	// sendModel has successful early returns for native and external picks. Attach mode provenance at their common
 	// exit too; on an error the params are not sent. Inbox keeps its dedicated policy, and guests returned above.
 	inputMode, _ := params["permission_mode"].(string)
@@ -2147,13 +2158,7 @@ func (s *Service) Rename(ctx context.Context, p RenameParams) (json.RawMessage, 
 // answerLanguage is what the CLAUDE.md asks the assistant to answer in, and the language the inbox's summaries and
 // the conversations' titles are written in: the user's language by its own name, "" for zh-Hans (the prompts then
 // say "use Chinese", as they did before i18n).
-func answerLanguage(locale string) string {
-	l := i18n.Lang(locale)
-	if !i18n.Valid(l) || l == i18n.ZhHans {
-		return ""
-	}
-	return l.Name()
-}
+func answerLanguage(locale string) string { return answerlang.Of(locale) }
 
 func (s *Service) externalSpaceAllowed(ctx context.Context, space string) bool {
 	e, ok := s.spaceTrack(ctx, space)

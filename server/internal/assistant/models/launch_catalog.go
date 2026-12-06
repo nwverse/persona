@@ -345,6 +345,16 @@ func companionRuns(list []proto.LauncherEnvelope, name string, managed bool) boo
 	})
 }
 
+// runtimeRuns: a runtime on the node owns its agy launcher name (the list names that runtime as the source, as for
+// Antigravity ACP; node runtimes_registry.go), so the launcher starts there and not in a pane, and the runtime holds
+// plan itself, as it does for a managed launcher. A shell or PATH entry with the same name still shadows it
+// (shellLauncherShadows).
+func runtimeRuns(list []proto.LauncherEnvelope, name string) bool {
+	return slices.ContainsFunc(list, func(l proto.LauncherEnvelope) bool {
+		return l.Name == name && l.Agent == "agy" && RuntimeSource(l.Source)
+	})
+}
+
 func shellLauncherShadows(list []proto.LauncherEnvelope, name string) bool {
 	return slices.ContainsFunc(list, func(l proto.LauncherEnvelope) bool {
 		return l.Name == name && (IsTerminalLauncherSource(l.Source, l.Agent) || compat.Source(l.Source) == "shell")
@@ -494,6 +504,21 @@ func (c *Component) ResolveLaunch(ctx context.Context, req LaunchResolveReq) (as
 		}
 		swapNotes = append(swapNotes, assistantwire.LaunchSwapNoteInput{Kind: assistantwire.LaunchSwapNoteDesktop, Machine: targetName, From: defDesktop, Model: strings.TrimSpace(draftIn.Model), Lang: string(lang)})
 	}
+	if defL := cmp.Or(spaceDefs.Launcher, modelDefs.Launcher); personStart(ctx) && selLauncher == "" && draftIn.Runtime == "" && draftIn.Channel == "" &&
+		defL != "" && hasTargetDev && !hostRuntime && len(swapNotes) == 0 {
+		// New Agent kept the default, which a sign-in check found signed out here: the start runs what the form showed
+		// instead (SignedInStandIn, #24277), and says so. A start no person makes is left as before: the resolver runs
+		// it on a ready channel of the same runtime, unsaid.
+		here := list
+		if r, ok := c.LauncherHealth(ctx, targetMachine, defL); ok && r.SignedOut(time.Now()) && here == nil {
+			here, _ = c.LaunchersHere(ctx, targetMachine) // not read for a plain claude default: only once it is signed out
+		}
+		if to := c.SignedInStandIn(ctx, targetMachine, defL, here); to != "" {
+			spaceDefs, modelDefs = assistantwire.LaunchDefaultsInput{}, assistantwire.LaunchDefaultsInput{Launcher: to}
+			swapNotes = append(swapNotes, assistantwire.LaunchSwapNoteInput{Kind: assistantwire.LaunchSwapNoteStandIn, From: defL, To: to,
+				Text: i18n.T(lang, "assistant-tasks.launcher_signed_out_default", i18n.Args{"launcher": defL, "machine": targetName, "to": to})})
+		}
+	}
 	if hostRuntime && liveKnown && strings.TrimSpace(draftIn.Channel) == "" {
 		if asked := cmp.Or(selLauncher, spaceDefs.Launcher, modelDefs.Launcher); asked == "" {
 			if i := slices.IndexFunc(list, func(l proto.Launcher) bool { return compat.Source(l.Source) == effHost }); i >= 0 {
@@ -594,7 +619,7 @@ func (c *Component) ResolveLaunch(ctx context.Context, req LaunchResolveReq) (as
 		exp := cmp.Or(strings.TrimSpace(draftIn.Launcher), presetLauncher, spaceDefs.Launcher, modelDefs.Launcher, strings.TrimSpace(draftIn.Runtime))
 		managed := c.managedAgy(ctx, targetMachine, exp)
 		caller.PromptReadonly = companionRuns(nodeLaunchers, exp, managed) ||
-			(req.AllowManagedAgyReadonly && managed && !shellLauncherShadows(nodeLaunchers, exp))
+			(req.AllowManagedAgyReadonly && (managed || runtimeRuns(nodeLaunchers, exp)) && !shellLauncherShadows(nodeLaunchers, exp))
 	}
 
 	snap := d.factsSnapshot()
