@@ -581,6 +581,7 @@ export function useContexts(key: string): ContextRef[] {
       return () => ctxListeners.delete(l);
     },
     () => getContexts(key),
+    () => getContexts(key),
   );
 }
 

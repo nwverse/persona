@@ -40,16 +40,27 @@ describe("agentCommands", () => {
   });
 });
 
-describe("session_clear feature flag (#22891)", () => {
+describe("terminal session clear", () => {
   const withClear = [SESSION_CLEAR_FEATURE];
-  const wordsWith = (s?: Session, features?: readonly string[]) => agentCommands(ALL, s, features).map((c) => c.text.trim());
+  const ready = { online: true, session_clear: true };
+  const wordsWith = (s?: Session, features?: readonly string[], target: { online: boolean; session_clear?: boolean } = ready) =>
+    agentCommands(ALL, s, features, target).map((c) => c.text.trim());
 
   it("offers /clear to idle Claude, Codex, and Antigravity terminal Agents when session_clear is advertised", () => {
     for (const agent of [undefined, "claude", "codex", "agy"] as const) {
       const s = session({ agent });
-      expect(canClearTerminalSession(s, withClear)).toBe(true);
+      expect(canClearTerminalSession(s, withClear, ready)).toBe(true);
       expect(wordsWith(s, withClear)).toContain("/clear");
     }
+  });
+
+  it("does not offer structured or legacy /clear on an old or offline computer when the hub supports it", () => {
+    const s = session({ agent: "claude" });
+    for (const target of [{ online: true, session_clear: false }, { ...ready, online: false }]) {
+      expect(canClearTerminalSession(s, withClear, target)).toBe(false);
+      expect(wordsWith(s, withClear, target)).not.toContain("/clear");
+    }
+    expect(canClearTerminalSession(s, withClear)).toBe(false);
   });
 
   it("hides /clear when working, needs_you, or offline across Claude, Codex, and Antigravity", () => {
@@ -60,10 +71,15 @@ describe("session_clear feature flag (#22891)", () => {
         { state: "offline", status: "offline" },
       ] as Partial<Session>[]) {
         const s = session({ agent, ...over });
-        expect(canClearTerminalSession(s, withClear)).toBe(false);
+        expect(canClearTerminalSession(s, withClear, ready)).toBe(false);
         expect(wordsWith(s, withClear)).not.toContain("/clear");
       }
     }
+  });
+
+  it("keeps structured clear on an older hub that supports the endpoint but does not publish node support", () => {
+    const s = session({ agent: "codex" });
+    expect(wordsWith(s, withClear, { online: true })).toContain("/clear");
   });
 
   it("keeps legacy /clear fallback to idle pane Claude only when session_clear is absent", () => {
@@ -85,7 +101,7 @@ describe("session_clear feature flag (#22891)", () => {
       session({ agent: "traex" }),
     ];
     for (const s of ineligible) {
-      expect(canClearTerminalSession(s, withClear)).toBe(false);
+      expect(canClearTerminalSession(s, withClear, ready)).toBe(false);
       expect(wordsWith(s, withClear)).not.toContain("/clear");
     }
   });

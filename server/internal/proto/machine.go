@@ -42,6 +42,8 @@ type Machine struct {
 	NodeIncompatible string `json:"node_incompatible,omitempty"`
 	// SessionImagePreview is available through this hub on nodes that announced it.
 	SessionImagePreview bool `json:"session_image_preview,omitempty"`
+	// SessionClear is available while the connected node has announced session_clear. Nil from older peers.
+	SessionClear *bool `json:"session_clear,omitempty"`
 	// Deploying: the hub is installing its own node build there (POST …/deploy); DeployError: why the last one failed.
 	Deploying   bool   `json:"deploying,omitempty"`
 	DeployError string `json:"deploy_error,omitempty"`
