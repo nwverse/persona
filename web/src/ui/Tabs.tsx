@@ -49,7 +49,7 @@ export function nextEnabled(i: number, key: string, disabled: readonly boolean[]
 
 // The look in one place (the owner's choice between an underline and the filled pill is still open, #24539).
 const LOOK = {
-  row: "flex flex-wrap-reverse items-end justify-between gap-x-4 border-b border-line",
+  row: "flex w-full min-w-0 flex-wrap-reverse items-end justify-between gap-x-4 border-b border-line",
   list: "-mb-px flex min-w-0 flex-[1_1_16rem] items-end gap-4 overflow-x-auto scrollbar-none",
   tab: "group/tab relative inline-flex h-9 shrink-0 items-center gap-1.5 px-0.5 text-meta font-medium whitespace-nowrap text-ink-3 transition-colors motion-reduce:transition-none enabled:hover:text-ink-2 disabled:opacity-50 aria-selected:text-ink focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent pointer-coarse:h-11",
   bar: "pointer-events-none absolute inset-x-0 bottom-0 h-0.5 rounded-full bg-ink opacity-0 group-aria-selected/tab:opacity-100",
