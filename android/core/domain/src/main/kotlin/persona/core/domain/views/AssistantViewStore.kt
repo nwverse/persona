@@ -77,7 +77,9 @@ class AssistantViewStore(
         mounted.remove(conversation)
         val all = LinkedHashMap(_state.value)
         val current = all[conversation] ?: return
-        all[conversation] = bounded(conversation, current)
+        val next = bounded(conversation, current)
+        for (surfaceId in current.surfaces.keys - next.surfaces.keys) reducers.remove(conversation to surfaceId)
+        all[conversation] = next
         evictOldConversations(all)
         _state.value = all
     }
