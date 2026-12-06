@@ -21,8 +21,10 @@ build, a disposable Postgres, a temporary HOME, clean `env -i` personad calls bo
             (lease_until = now()); the check's last_run reaches ok at attempt 2 with the SAME run id
   no dup    the sample's runs.jsonl (data_dir from `personad extension show reminders`) has every (job, run,
             attempt) exactly once, the stretch lines are exactly runs #1-#3, and no two runs of one job overlap
-  mute      with always_send true the stretch category is switched off; the forced stretch run's runs.jsonl line
-            records sent:false and reason "muted" (the hub enforces the category mute); the switch is put back on
+  mute      with always_send true the stretch category is switched off, then stretch is scheduled 35 s ahead on the
+            database clock so the 30 s tick arms scheduleWait's real timer; the stretch run's runs.jsonl line
+            records sent:false and reason "muted" (the hub enforces the category mute); once the host records
+            last_run ok, the switch is put back on
   measure   the last stretch run's details carry start_delay_ms and duration_ms and its runs.jsonl line carries
             notify_ms (the alert handoff); start delay must be under 5000 ms and notify handoff under 1000 ms; all
             three numbers are written to --evidence as JSON
@@ -141,6 +143,13 @@ class ScheduleE2E:
                          f"{(r.stdout + r.stderr).strip()[-800:]}")
         return r.stdout.strip() if scalar else None
 
+    def _has_schedules_table(self, database):
+        try:
+            return self.psql("select to_regclass('public.extension_schedules') is not null",
+                             database, scalar=True) == "t"
+        except Failed:
+            return False
+
     def manager_database(self):
         """The built-in manager's own database (the split topology is the default on a fresh hub): the name in
         managers/assistant/manager.json, verified by the extension_schedules table, with a scan of every database
@@ -159,12 +168,12 @@ class ScheduleE2E:
                     pass
         candidates.append("persona_manager")
         for name in dict.fromkeys(candidates):
-            if self.psql("select to_regclass('public.extension_schedules') is not null", name, scalar=True) == "t":
+            if self._has_schedules_table(name):
                 self._mgr_db = name
                 return name
         databases = self.psql("select datname from pg_database where not datistemplate", DB, scalar=True).split()
         for name in databases:
-            if self.psql("select to_regclass('public.extension_schedules') is not null", name, scalar=True) == "t":
+            if self._has_schedules_table(name):
                 self._mgr_db = name
                 return name
         raise Failed("no database in the throwaway Postgres holds extension_schedules")
@@ -175,6 +184,11 @@ class ScheduleE2E:
     def force_due(self, contribution):
         """Move one job's next due to the database clock now: the only time movement in the check."""
         self.sql(f"UPDATE extension_schedules SET next_due = now() "
+                 f"WHERE extension='{ID}' AND contribution='{contribution}'")
+
+    def schedule_due_in(self, contribution, seconds):
+        """Move one job's next due to now() + seconds on the database clock."""
+        self.sql(f"UPDATE extension_schedules SET next_due = now() + interval '{int(seconds)} seconds' "
                  f"WHERE extension='{ID}' AND contribution='{contribution}'")
 
     def rows_count(self):
@@ -227,7 +241,7 @@ class ScheduleE2E:
         def probe():
             try:
                 body = self.detail()
-            except Failed:
+            except (Failed, OSError):
                 return False
             row = self.schedule_row(body, contribution)
             last = (row or {}).get("last_run")
@@ -247,11 +261,16 @@ class ScheduleE2E:
         row = self.schedule_row(self.detail(), contribution)
         return row["last_run"]
 
-    def put_config(self, updates):
-        detail = self.detail()
+    @staticmethod
+    def extension_config(detail):
         config = detail.get("config") or {}
         if isinstance(config, str):
             config = json.loads(config)
+        return config
+
+    def put_config(self, updates):
+        detail = self.detail()
+        config = self.extension_config(detail)
         config.update(updates)
         status, out = self.call("PUT", CONFIG_PATH,
                                  {"config": config, "expected_revision": detail.get("revision", "")})
@@ -283,25 +302,32 @@ class ScheduleE2E:
         r = smoke.run(cmd, timeout, cwd=self.work, stdin=subprocess.DEVNULL)
         return r.returncode, (r.stdout + r.stderr).strip()
 
-    def crash_hub(self, proc):
-        """SIGKILL the hub's process group (edge + slot + manager + extension programs) and reap survivors."""
-        os.killpg(proc.pid, signal.SIGKILL)
-        try:
-            proc.wait(15)
-        except subprocess.TimeoutExpired:
-            pass
-        deadline = time.monotonic() + 15
+    def reap_work_processes(self, timeout=15):
+        """SIGKILL any surviving sandbox processes (hub slot, manager, extension programs) scoped to self.work."""
+        deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             r = smoke.run(["pgrep", "-f", str(self.work)], 10)
-            pids = [p for p in r.stdout.split() if p.isdigit() and int(p) != os.getpid()]
+            pids = [int(p) for p in r.stdout.split() if p.isdigit() and int(p) != os.getpid()]
             if not pids:
                 return
             for pid in pids:
                 try:
-                    os.kill(int(pid), signal.SIGKILL)
+                    os.kill(pid, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
             time.sleep(0.5)
+
+    def crash_hub(self, proc):
+        """SIGKILL the hub's process group (edge + slot + manager + extension programs) and reap survivors."""
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        try:
+            proc.wait(15)
+        except subprocess.TimeoutExpired:
+            pass
+        self.reap_work_processes(timeout=15)
 
     def start_hub(self):
         self.hub = cs.start_hub(self.bindir, self.home, self.work, self.log)
@@ -381,6 +407,9 @@ class ScheduleE2E:
               "the check job must be durable")
         check(self.schedule_row(self.detail(), JOB_CHECK)["rule"]["kind"] == "cron",
               "the check job must be a cron rule")
+        # Push check's next_due out of the test window so a CI run crossing 09:00 UTC Mon-Fri cannot fire a
+        # natural check run before durable_check() explicitly forces it.
+        self.schedule_due_in(JOB_CHECK, 24 * 3600)
         self.note(f"armed: stretch every 60 min ({self.evidence['rule_text'].get('en')!r} / "
                   f"{self.evidence['rule_text'].get('ja')!r}); check durable cron")
 
@@ -493,31 +522,49 @@ class ScheduleE2E:
         return records
 
     def verify_mute_and_measure(self, records):
-        # The category switch is turned off and its propagation to the hub's report is settled BEFORE the forced run,
-        # so the hub's mute decision is deterministic. The always_send config write is then issued right after the
-        # SQL force: its registry change kicks the scheduler's wake channel (the loop otherwise sleeps up to the 30 s
-        # tick), so the measured start delay covers claim and program wake-up rather than the tick wait. It is also
-        # what makes the sample attempt the alert while its SDK-side active map says the category is off.
+        # Follow the spec write order: set always_send first, then switch the stretch alert category off and confirm
+        # the updated config and muted category are settled before scheduling the muted run. Both writes complete
+        # applyRuntime and sendReport synchronously before returning HTTP 200.
+        self.put_config({"always_send": True})
         self.put_category(False)
         cat = self.wait_category(False, 30)
         check(cat is not None and cat.get("can_disable") is True, f"category switch view: {cat}")
-        time.sleep(2)  # let the manager's extensions.report reach the hub's category resolution
+
+        def mute_settled():
+            try:
+                d = self.detail()
+            except (Failed, OSError):
+                return False
+            cfg = self.extension_config(d)
+            row = self.schedule_row(d, JOB_STRETCH)
+            return (cfg.get("always_send") is True
+                    and row is not None and row.get("state") == "on"
+                    and d.get("status") not in ("disabled", "needs_setup", "incompatible", "error"))
+
+        self.wait("reminders config and muted category settled", 30, mute_settled)
 
         before = len(records)
-        self.force_due(JOB_STRETCH)
-        self.put_config({"always_send": True})
+        # Schedule stretch 35 s ahead (just past the 30 s scheduleTick): the next tick sees next_due within one tick,
+        # arms scheduleWait's real timer, and dispatches naturally at next_due with an honest start_delay_ms and zero
+        # applyRuntime/tick race (also leaving >30 s for the loopback extensions.report delivery).
+        self.schedule_due_in(JOB_STRETCH, 35)
 
         def muted_line():
             lines = self.read_records(self.run_log)
             return next((r for r in lines[before:] if r.get("reason") == "muted"), None)
 
-        self.wait("the muted stretch run line (reason=muted)", 60, lambda: muted_line() is not None)
+        self.wait("the muted stretch run line (reason=muted)", 90, lambda: muted_line() is not None)
         muted = muted_line()
         check(muted.get("sent") is False, f"muted line sent is not false: {muted}")
         notify_ms = muted.get("notify_ms")
         check(isinstance(notify_ms, int), f"the muted line has no integer notify_ms: {muted}")
         self.evidence["run_ids"]["muted"] = muted.get("run")
         self.note(f"muted stretch run {muted.get('run')}: sent=false reason=muted notify_ms={notify_ms}")
+
+        # Wait for FinishExtensionScheduleRun to commit status=ok BEFORE toggling the category back on, so
+        # put_category(True)'s applyRuntime cannot race the post-call runtimeAt/Finish check.
+        self.wait_last_run(JOB_STRETCH, status="ok", run=muted.get("run"), seconds=30,
+                           what=f"muted stretch run {muted.get('run')} recorded ok")
 
         # Switch the category back on as the spec's last mute step.
         self.put_category(True)
@@ -526,15 +573,16 @@ class ScheduleE2E:
         # The three latency numbers for the SAME last stretch occurrence: host details (start/run) and the sample's
         # handoff timing (notify).
         stretch = self.schedule_row(self.detail(), JOB_STRETCH)
-        last = stretch.get("last_run") or {}
-        check(last.get("run") == muted.get("run"),
-              f"the details' last stretch run {last.get('run')} is not the muted run {muted.get('run')}")
+        last = (stretch or {}).get("last_run") or {}
+        check(last.get("run") == muted.get("run") and last.get("status") == "ok",
+              f"the details' last stretch run {last} does not match finished muted run {muted.get('run')}")
         start_delay = last.get("start_delay_ms")
         duration = last.get("duration_ms")
         check(isinstance(start_delay, int), f"last run has no integer start_delay_ms: {last}")
         check(isinstance(duration, int), f"last run has no integer duration_ms: {last}")
-        check(start_delay < 5000, f"start delay {start_delay} ms is not under 5000 ms after the forced due")
-        check(notify_ms < 1000, f"alert handoff {notify_ms} ms is not under 1000 ms")
+        check(0 <= start_delay < 5000, f"start delay {start_delay} ms is not in [0, 5000) ms after the scheduled due")
+        check(duration >= 0, f"duration {duration} ms is negative")
+        check(0 <= notify_ms < 1000, f"alert handoff {notify_ms} ms is not in [0, 1000) ms")
         self.evidence["latency_ms"] = {
             "start_delay_ms": start_delay,
             "duration_ms": duration,
@@ -568,6 +616,10 @@ class ScheduleE2E:
                 self.hub.wait(10)
             except (ProcessLookupError, subprocess.TimeoutExpired):
                 pass
+        try:
+            self.reap_work_processes(timeout=15)
+        except TimedOut:
+            pass
         subprocess.run([DOCKER, "rm", "-fv", self.container], capture_output=True, timeout=60)
         if self.args.keep:
             print(f"kept {self.work}", flush=True)
@@ -586,10 +638,7 @@ class ScheduleE2E:
             records = self.verify_no_duplicates(run1, run2, run3)
             self.verify_mute_and_measure(records)
             self.verify_uninstall()
-            try:
-                smoke.stop_hub(self.hub, self.bindir)
-            except (Failed, TimedOut) as e:
-                print(f"note: clean hub shutdown reported: {e}", flush=True)
+            smoke.stop_hub(self.hub, self.bindir)
             self.hub = None
             self.write_evidence("PASS")
             lat = self.evidence["latency_ms"]
