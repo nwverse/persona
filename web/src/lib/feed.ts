@@ -22,6 +22,7 @@ import { canonicalMcpToolName, stripToolResultTimestampHeaders, type ChatLine } 
 import type { Item } from "./types";
 import { upsertTaskCards, type TaskCardMetadata } from "./task-cards";
 import { timeNs } from "./times";
+import { MountReferences } from "./mount-references";
 
 export type TaskWorkspace = "new" | "none" | { existing: string } | { new: { branch?: string } };
 export interface TaskWorkspaceResolved { machine: string; path: string; branch?: string; workspace_id?: string; created?: boolean }
@@ -487,6 +488,13 @@ const MAX_FEED_CHARS = 4_000_000;
 const MAX_PLANS = 1_000;
 const MAX_REVISIONS = 8_000;
 const feedChars = new Map<string, number>();
+const feedMounts = new MountReferences();
+
+export function retainFeedConversation(conversation: string): () => void {
+  if (!conversation) return () => {};
+  feedMounts.retain(conversation);
+  return () => feedMounts.release(conversation);
+}
 
 export function feedItemChars(item: FeedItem): number {
   return 64 + (item.ref?.length ?? 0) + JSON.stringify(item.body ?? null).length;
@@ -504,9 +512,28 @@ export function capFeedItems(items: FeedItem[], maxItems = MAX_FEED_ITEMS, maxCh
 }
 
 export function capPlans(plans: Record<string, TaskPlan>, max = MAX_PLANS): Record<string, TaskPlan> {
-  const ids = Object.keys(plans);
-  if (ids.length <= max) return plans;
-  return Object.fromEntries(ids.slice(ids.length - max).map((id) => [id, plans[id]]));
+  const entries = Object.entries(plans);
+  if (entries.length <= max) return plans;
+  // An open plan may still be waiting for the user to start it. Unknown states are protected too; only plans already
+  // started or dismissed are safe to evict, and the map may exceed max when there are not enough of those.
+  const evictable = entries.filter(([, plan]) => plan.state === "started" || plan.state === "dismissed");
+  const protectedCount = entries.length - evictable.length;
+  const keepEnded = Math.max(0, max - protectedCount);
+  const endedIds = new Set(evictable.slice(-keepEnded).map(([id]) => id));
+  const kept = entries.filter(([id, plan]) =>
+    plan.state === "open" || (plan.state !== "started" && plan.state !== "dismissed") || endedIds.has(id));
+  if (kept.length === entries.length) return plans;
+  return Object.fromEntries(kept);
+}
+
+/** Insert/update in LRU order: replacing an existing plan moves it to the newest end. */
+export function mergePlans(current: Record<string, TaskPlan>, updates: Record<string, TaskPlan>, max = MAX_PLANS): Record<string, TaskPlan> {
+  const next = { ...current };
+  for (const [id, plan] of Object.entries(updates)) {
+    delete next[id];
+    next[id] = plan;
+  }
+  return capPlans(next, max);
 }
 
 export function rememberRevision(map: Map<string, number>, key: string, revision: number, max = MAX_REVISIONS) {
@@ -532,7 +559,7 @@ export function setFeedActionBusy(key: string, held: boolean | undefined) {
 
 export function recordPlanDecision(plan: TaskPlan, manager: string | undefined) {
   rememberRevision(planRevisions, plan.id, ++feedRevision);
-  set({ plans: capPlans({ ...st.plans, [plan.id]: { ...plan, manager } }) });
+  set({ plans: mergePlans(st.plans, { [plan.id]: { ...plan, manager } }) });
 }
 
 export function useFeed<T>(select: (s: FeedState) => T): T {
@@ -601,8 +628,9 @@ function received(items: FeedItem[], plans?: Record<string, TaskPlan>, beforeCle
       const live = plan && currentPlans[plan.id];
       // A standalone feed update can recover a decision without the separate task_plan event.
       if (plan && (plan.state === "started" || plan.state === "dismissed") && (!live || (!history && live.state === "open"))) {
-        if (currentPlans === st.plans) currentPlans = { ...st.plans };
-        currentPlans[plan.id] = { ...plan, manager: live?.manager ?? draftOwners.get(it) ?? defaultManager() };
+        currentPlans = mergePlans(currentPlans, {
+          [plan.id]: { ...plan, manager: live?.manager ?? draftOwners.get(it) ?? defaultManager() },
+        });
       }
     }
     if (it.kind === "message") {
@@ -626,9 +654,11 @@ function received(items: FeedItem[], plans?: Record<string, TaskPlan>, beforeCle
       if (old) chars -= feedItemChars(old);
       chars += feedItemChars(item);
     }
-    if (merged.length > MAX_FEED_ITEMS || chars > MAX_FEED_CHARS) {
+    const overBudget = merged.length > MAX_FEED_ITEMS || chars > MAX_FEED_CHARS;
+    if (!feedMounts.has(c) && !loading.has(c) && overBudget) {
       const kept = capFeedItems(merged);
       feeds[c] = kept;
+      if (kept.length < merged.length) feedReads.delete(c); // the next mount starts a fresh history read
       chars = kept.reduce((sum, item) => sum + feedItemChars(item), 0);
     } else {
       feeds[c] = merged;
@@ -637,11 +667,12 @@ function received(items: FeedItem[], plans?: Record<string, TaskPlan>, beforeCle
   }
   if (plans) {
     // HTTP pages also recover decisions from the index, including when plans=ref omits the embedded plan.
-    if (currentPlans === st.plans) currentPlans = { ...st.plans };
+    const updates: Record<string, TaskPlan> = {};
     for (const [id, plan] of Object.entries(plans)) {
       const live = currentPlans[id];
-      if (plan.state !== "open" || !live || live.state === "open") currentPlans[id] = plan;
+      if (plan.state !== "open" || !live || live.state === "open") updates[id] = plan;
     }
+    currentPlans = mergePlans(currentPlans, updates);
   }
   set({ ...(beforeClear ? { beforeClearFeeds: feeds } : { feeds }), plans: capPlans(currentPlans) });
   if (items.some((i) => i.kind === "task" || i.kind === "receipt")) todosPushed();

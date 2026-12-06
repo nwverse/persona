@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { capFeedItems, capPlans, feedItemChars, rememberRevision, type FeedItem, type TaskPlan } from "./feed";
+import { capFeedItems, capPlans, feedItemChars, mergePlans, rememberRevision, type FeedItem, type TaskPlan } from "./feed";
 
 const item = (id: string, text = id): FeedItem => ({ id, conversation: "c1", at: "2026-12-06T10:00:00Z", kind: "notice", body: { text } });
 const plan = (id: string): TaskPlan => ({ id, conversation: "c1", tasks: [], state: "open" });
@@ -16,12 +16,29 @@ describe("feed memory bounds", () => {
     expect(kept.map((it) => it.id)).toEqual(["new"]);
   });
 
-  it("bounds plan snapshots and revision maps", () => {
-    expect(Object.keys(capPlans({ a: plan("a"), b: plan("b"), c: plan("c") }, 2))).toEqual(["b", "c"]);
+  it("never evicts open plans and treats only started or dismissed plans as expendable", () => {
+    const plans: Record<string, TaskPlan> = {
+      a: plan("a"),
+      b: { ...plan("b"), state: "dismissed" },
+      c: { ...plan("c"), state: "started" },
+    };
+    expect(Object.keys(capPlans(plans, 2))).toEqual(["a", "c"]);
+    const open = { a: plan("a"), b: plan("b") };
+    expect(capPlans(open, 1)).toBe(open);
+  });
+
+  it("moves an updated plan to the newest end before evicting", () => {
+    let plans = mergePlans({}, { a: { ...plan("a"), state: "dismissed" }, b: { ...plan("b"), state: "dismissed" } });
+    plans = mergePlans(plans, { a: { ...plan("a"), state: "dismissed" } });
+    plans = mergePlans(plans, { c: { ...plan("c"), state: "dismissed" } }, 2);
+    expect(Object.keys(plans)).toEqual(["a", "c"]);
+  });
+
+  it("bounds revision maps in least-recently-used order", () => {
     const revisions = new Map<string, number>();
     rememberRevision(revisions, "a", 1, 2);
     rememberRevision(revisions, "b", 2, 2);
-    rememberRevision(revisions, "a", 3, 2); // touch a: b is now the eldest
+    rememberRevision(revisions, "a", 3, 2);
     rememberRevision(revisions, "c", 4, 2);
     expect([...revisions.keys()]).toEqual(["a", "c"]);
   });

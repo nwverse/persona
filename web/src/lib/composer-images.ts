@@ -6,6 +6,7 @@ import { conversationDeletionScope, conversationKeyDeleted, onConversationDelete
 import type { DraftImage } from "./drafts";
 import { uuid } from "./format";
 import type { EditedImage } from "./image-edit";
+import { MountReferences } from "./mount-references";
 
 export interface Attachment extends DraftImage {
   id: string;
@@ -33,7 +34,7 @@ interface ImageMemoryLimits {
 }
 let memoryLimits: ImageMemoryLimits = { maxDrafts: 30, maxBytes: 64 * 1024 * 1024 };
 const drafts = new Map<string, ImageDraft>();
-const mounted = new Set<string>();
+const mounted = new MountReferences();
 const listeners = new Set<() => void>();
 const sending = new Set<{ key: string; images: Attachment[] }>();
 const scope = () => `${credentialOwner()}/${conversationDeletionScope()}`;
@@ -123,8 +124,8 @@ export function useComposerImages(key: string | null): Attachment[] {
   const images = useSyncExternalStore(subscribe, () => key === null ? EMPTY : getComposerImages(key), () => EMPTY);
   useEffect(() => {
     if (key === null) return;
-    mounted.add(key);
-    return () => { mounted.delete(key); };
+    mounted.retain(key);
+    return () => { mounted.release(key); };
   }, [key]);
   useEffect(() => { if (key !== null) void hydrateComposerImages(key); }, [key]);
   return images;

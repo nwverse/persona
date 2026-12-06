@@ -138,7 +138,9 @@ describe("composer files", () => {
     expect(getComposerFiles(firstKey)[0].state).toBe("failed");
     expect(getComposerFiles(key)[0].state).toBe("failed");
     expect(trimFailedFileJobs(1, Number.POSITIVE_INFINITY)).toEqual([oldId]);
-    expect(getComposerFiles(firstKey)).toEqual([]);
+    expect(getComposerFiles(firstKey)).toHaveLength(1);
+    expect(getComposerFiles(firstKey)[0]).toMatchObject({ id: oldId, state: "failed", needsFile: true });
+    expect(retryFile(firstKey, oldId)).toBe(false);
     expect(getComposerFiles(key)).toHaveLength(1);
     expect(getComposerFiles(key)[0].state).toBe("failed");
   });
