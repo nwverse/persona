@@ -35,7 +35,10 @@ internal class ChatMarkdownPreprocessor(
         previous = text
         if (!safe) {
             val reused = if (append) previousFallback else null
-            if (reused != null && suffix != null && !canChangeWholeTextRewrite(suffix)) {
+            // A newline finalizes the preceding lines. Ending after a URL/entity/space is not enough: appending to the
+            // same line can extend a token or reclassify a whole-line display formula, changing the earlier rewrite.
+            val lineBoundary = append && previousText?.endsWith('\n') == true
+            if (reused != null && lineBoundary && suffix != null && !canChangeWholeTextRewrite(suffix)) {
                 previousFallback = reused + suffix
                 onScan(text, text.length)
                 return previousFallback!!
