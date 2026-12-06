@@ -5158,7 +5158,10 @@ becomes the next turn).
 - **What the apps get**: every item of the message (its words, its pictures) carries `withdrawn: true`, and the
   transcript's history token moves, so the apps read the chat again. The turn is over: the session is not working, and
   nothing waits for a reply to it. The items stay in the transcript, for history and search.
-- **The hub** keeps the send's record (`sent_messages`) with state `withdrawn`: not a delivered message.
+- **The hub** keeps the withdrawal in the send's record: `sent_messages.echo` gets the node's `withdrawn` time, and
+  the state stays `delivered` (the message went into the terminal; a retry of its id is never typed again, by any hub
+  version: docs/protocol/rolling-upgrade-compatibility.md "Withdrawn messages"). Audit and counts tell a withdrawn send
+  by `echo->>'withdrawn'`.
 - **The apps**: a withdrawn item is not drawn as a sent message, and does not start a turn (no "Thinking", no waiting
   for a reply). The device that sent it (the `client_msg_id` is one of its own sends) puts its words, pictures and
   attachments back into its composer, once, when it is still the newest message of the chat; other devices only stop

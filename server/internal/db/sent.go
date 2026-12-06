@@ -16,10 +16,6 @@ const (
 	SendStateDelivered = "delivered"
 	SendStateUnknown   = "unknown"
 	SendStateLater     = "later"
-	// SendStateWithdrawn: Claude Code took the message's turn back before answering it, and the words went back to
-	// the device that sent it (#24231, docs/protocol/protocol.md "Withdrawn messages"). Not a delivered message; a
-	// retry of its id is not typed again. RecordEcho sets it from the node's session.echo.
-	SendStateWithdrawn = "withdrawn"
 )
 
 // ClaimSend records a message about to be sent. A client_msg_id seen before returns that send's state instead
@@ -62,9 +58,7 @@ func (d *DB) SettleSend(ctx context.Context, id, state string) error {
 
 // RecordEcho keeps the node's record of where a sent message landed (node/echo.go). A record of a found line is not
 // replaced by one that still expects it (two notices can arrive out of order). A2A receipts can create their own
-// records because the Manager sends them outside the app ledger. A record that says the message was withdrawn (its
-// "withdrawn" time, #24231) settles the send as SendStateWithdrawn in the same write; one that no longer says so (the
-// node took a wrong verdict back) puts a withdrawn send back to delivered.
+// records because the Manager sends them outside the app ledger.
 func (d *DB) RecordEcho(ctx context.Context, id, machine string, echo json.RawMessage) error {
 	if strings.HasPrefix(id, proto.A2ADeliveryPrefix) {
 		var receipt struct {
@@ -82,12 +76,9 @@ func (d *DB) RecordEcho(ctx context.Context, id, machine string, echo json.RawMe
 			return err
 		}
 	}
-	_, err := d.pool.Exec(ctx, `UPDATE sent_messages SET echo = $3,
-		state = CASE WHEN coalesce($3::jsonb->>'withdrawn', '') <> '' THEN $4
-			WHEN state = $4 THEN $5 ELSE state END
+	_, err := d.pool.Exec(ctx, `UPDATE sent_messages SET echo = $3
 		WHERE client_msg_id = $1 AND machine_id = $2
-		AND (echo IS NULL OR echo->>'line' IS NULL OR echo->>'line' = '' OR coalesce($3::jsonb->>'line', '') <> '')`,
-		id, machine, echo, SendStateWithdrawn, SendStateDelivered)
+		AND (echo IS NULL OR echo->>'line' IS NULL OR echo->>'line' = '' OR coalesce($3::jsonb->>'line', '') <> '')`, id, machine, echo)
 	return err
 }
 

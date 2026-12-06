@@ -1202,6 +1202,9 @@ Quota can recover before the reported reset. Skipping every on-demand probe unti
   them is glued to them and sent as one line (seen live). Empty a taller box with `ctrl+c`, and only while Claude is at
   rest: while it works, `ctrl+c` stops the turn.
 - Claude Code 2.1.337 has an `Interrupt` hook (`source`, `reason`, `via`); it does not say whether the words went back.
+- Never add a value to `sent_messages.state` for a send that went in: the hub's send path takes a state it does not
+  know for an unclaimed send (`default:` → `deliverOnce`), so after a rollback an older hub types a retry of that
+  `client_msg_id` into the terminal again. The withdrawal lives in the row's `echo` JSON; the state stays `delivered`.
 - A transcript reader whose items can change after they were sent (a withdrawn mark, an abandoned branch) moves the
   history token, and the tests that compare the pushed stream with the file model the client starting over at that
   point (`transcript/fixtures_test.go`, `continuity_corpus_test.go`).

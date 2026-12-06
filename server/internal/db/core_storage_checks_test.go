@@ -51,7 +51,7 @@ func TestSentMessageStorageChecks(t *testing.T) {
 				t.Fatalf("old row after NOT VALID migrations: %v, %v", kept, err)
 			}
 
-			for _, state := range []string{SendStateSending, SendStateDelivered, SendStateUnknown, SendStateLater, SendStateWithdrawn} {
+			for _, state := range []string{SendStateSending, SendStateDelivered, SendStateUnknown, SendStateLater} {
 				if _, err := d.pool.Exec(ctx, insert, state, state, nil); err != nil {
 					t.Fatalf("insert %q with no echo: %v", state, err)
 				}
@@ -59,38 +59,10 @@ func TestSentMessageStorageChecks(t *testing.T) {
 			if err := d.RecordEcho(ctx, SendStateSending, "machine", json.RawMessage(`{"line":"user-line"}`)); err != nil {
 				t.Fatal(err)
 			}
-			// A record that says the message was withdrawn (#24231) settles the send as withdrawn; one that no longer
-			// says so (a verdict taken back) puts it back to delivered.
-			stateOf := func(id string) string {
-				t.Helper()
-				state, err := d.SendState(ctx, id)
-				if err != nil {
-					t.Fatal(err)
-				}
-				return state
-			}
-			if err := d.RecordEcho(ctx, SendStateDelivered, "machine", json.RawMessage(`{"line":"user-line","withdrawn":"2026-12-06T10:00:00Z"}`)); err != nil {
-				t.Fatal(err)
-			}
-			if got := stateOf(SendStateDelivered); got != SendStateWithdrawn {
-				t.Fatalf("after a withdrawn echo: %q", got)
-			}
-			if err := d.RecordEcho(ctx, SendStateDelivered, "another machine", json.RawMessage(`{"line":"user-line"}`)); err != nil {
-				t.Fatal(err)
-			}
-			if got := stateOf(SendStateDelivered); got != SendStateWithdrawn {
-				t.Fatalf("another machine's echo changed it: %q", got)
-			}
-			if err := d.RecordEcho(ctx, SendStateDelivered, "machine", json.RawMessage(`{"line":"user-line"}`)); err != nil {
-				t.Fatal(err)
-			}
-			if got := stateOf(SendStateDelivered); got != SendStateDelivered {
-				t.Fatalf("after the verdict was taken back: %q", got)
-			}
 			_, err = d.pool.Exec(ctx, insert, "bad-state", "", nil)
-			requireStorageCheckViolation(t, err, "sent_messages_send_state_check")
+			requireStorageCheckViolation(t, err, "sent_messages_state_check")
 			err = d.SettleSend(ctx, SendStateSending, "invalid")
-			requireStorageCheckViolation(t, err, "sent_messages_send_state_check")
+			requireStorageCheckViolation(t, err, "sent_messages_state_check")
 			_, err = d.pool.Exec(ctx, insert, "bad-echo", SendStateSending, json.RawMessage(`null`))
 			requireStorageCheckViolation(t, err, "sent_messages_echo_shape")
 			err = d.RecordEcho(ctx, SendStateDelivered, "machine", json.RawMessage(`[]`))

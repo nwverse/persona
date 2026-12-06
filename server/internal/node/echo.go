@@ -54,8 +54,9 @@ type echoRecord struct {
 	// the messages it queued during a turn as one line: echoSpans); none when the whole line is its.
 	Parts []string `json:"parts,omitempty"`
 	// Withdrawn: when the node saw that Claude Code took this message back before answering it (withdrawn.go, #24231).
-	// The hub keeps the send as withdrawn (db.SendStateWithdrawn) and hands the record back to a node that started
-	// again, which marks the message again without another look.
+	// The hub keeps it in the send's record (sent_messages.echo; the send's state stays delivered, which every hub
+	// version reads: docs/protocol/rolling-upgrade-compatibility.md) and hands it back to a node that started again,
+	// which marks the message again without another look.
 	Withdrawn time.Time `json:"withdrawn,omitzero"`
 	// scanned: lines through this seq were looked at for it and did not fit (a line stays as it was parsed).
 	scanned int
