@@ -84,7 +84,8 @@ final class AgentsTodoGroupsUITests: XCTestCase {
             return
         }
         XCTAssertTrue(manual.label.contains("已折叠") || manual.label.contains("Collapsed"), "folded by default: \(manual.label)")
-        XCTAssertTrue(manual.label.contains("终端") || manual.label.contains("terminal"), "says what it holds: \(manual.label)")
+        // What it holds, in the words #19337 gave it: the Agents you opened yourself on your computer.
+        XCTAssertTrue(manual.label.contains("电脑上开的") || manual.label.contains("on your computer"), "says what it holds: \(manual.label)")
         XCTAssertFalse(manual.label.localizedCaseInsensitiveContains("herdr"), "no engine name: \(manual.label)")
         // listed while empty, folded below the to-dos too
         let unassigned = reveal(Self.unassigned)
@@ -97,7 +98,7 @@ final class AgentsTodoGroupsUITests: XCTestCase {
         manual.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: 94, dy: manual.frame.height / 2)).tap()
         let words = app.staticTexts.matching(identifier: "infoTip.text").firstMatch
         XCTAssertTrue(words.waitForExistence(timeout: 10), "the ⓘ's popover")
-        XCTAssertTrue(words.label.contains("终端") || words.label.contains("terminal"))
+        XCTAssertTrue(words.label.contains("电脑上开的") || words.label.contains("on your computer"), "the ⓘ's words: \(words.label)")
         save("todo-groups-info")
     }
 
