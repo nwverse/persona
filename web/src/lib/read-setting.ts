@@ -104,7 +104,11 @@ onHubEvent("read_settings", (e) => {
   rev++;
   set({ ...state, manual: e.manual });
 });
-onDefaultManager(() => void refreshReadSetting());
+// The default manager became known or moved: read again what this page already knew or shows. Loading this module alone
+// (a settings page bundling ReadGroup) reads nothing: the store reads the switch on each hello.
+onDefaultManager(() => {
+  if (state.known || listeners.size) void refreshReadSetting();
+});
 // the store's own copy can change only through set; this keeps a test's direct change in view
 onManualReadChange((on) => {
   if (on !== state.manual) {

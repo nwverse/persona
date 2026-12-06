@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 @testable import Persona
+import PersonaWire
 
 /// Manual mark as read (#7356): each paired hub's switch reaches the app (its event, its GET answer, the value kept for
 /// the next launch) and gates only that hub's sessions; reads, writes and pushes cannot undo a newer value; and the seen

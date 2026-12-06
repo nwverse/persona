@@ -7,6 +7,8 @@ import (
 	"errors"
 	"io"
 	"net/http"
+
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 const readSettingsKey = "sessions.read_settings"
@@ -48,7 +50,7 @@ func (h *Hub) getReadSettings(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusServiceUnavailable, err)
 		return
 	}
-	writeJSON(w, map[string]any{"manual": manual, "can_write": principalOf(r.Context()).Role == roleFull})
+	writeJSON(w, proto.ReadSettingsResponse{Manual: manual, CanWrite: principalOf(r.Context()).Role == roleFull})
 }
 
 func (h *Hub) putReadSettings(w http.ResponseWriter, r *http.Request) {
@@ -71,8 +73,8 @@ func (h *Hub) putReadSettings(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusServiceUnavailable, err)
 		return
 	}
-	h.broadcast(map[string]any{"type": "read_settings", "manual": *body.Manual})
-	writeJSON(w, map[string]any{"manual": *body.Manual, "can_write": true})
+	h.broadcast(proto.NewReadSettingsEvent(*body.Manual))
+	writeJSON(w, proto.ReadSettingsResponse{Manual: *body.Manual, CanWrite: true})
 }
 
 func (h *Hub) postSeen(w http.ResponseWriter, r *http.Request, _ *Machine) {
@@ -92,7 +94,7 @@ func (h *Hub) postSeen(w http.ResponseWriter, r *http.Request, _ *Machine) {
 		return
 	}
 	if !h.allowSeen(r.Context(), body.Manual) {
-		writeJSON(w, map[string]any{"ok": true, "recorded": false})
+		writeJSON(w, proto.SeenResponse{OK: true, Recorded: false})
 		return
 	}
 	r.Body = io.NopCloser(bytes.NewReader(raw))

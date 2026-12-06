@@ -1,4 +1,5 @@
 import Foundation
+import PersonaWire
 
 /// Manual mark as read (#7356, docs/protocol/agent-states.md "Seen"): the hub's switch, the same on every device
 /// (GET/PUT /api/v1/read-settings and the `read_settings` event). Off, the default, opening a conversation or an Agent
