@@ -216,35 +216,37 @@ export function DecisionRow({ todo, ask, rowKey, admission, onBusyChange, onAnsw
       <p ref={questionClamp.ref} data-decision-question className={`text-card-title leading-snug font-semibold select-text whitespace-pre-wrap [overflow-wrap:anywhere]${expanded ? "" : " line-clamp-2"}`}>
         {question}
       </p>
-      {expanded && detail && (
-        <p data-decision-detail className="text-label leading-snug whitespace-pre-wrap text-ink-2 [overflow-wrap:anywhere]">
-          {detail}
-        </p>
-      )}
-      {expanded && source.length > 0 && (
-        <div data-decision-source className="flex min-w-0 flex-col gap-0.5">
-          <span className="text-submeta font-medium text-ink-3">{t("assistant-decisionrow.source_head")}</span>
-          {source.map((line, i) => (
-            <span key={i} className="text-label leading-snug text-ink-2 [overflow-wrap:anywhere]">{line}</span>
-          ))}
-        </div>
-      )}
-      {/* an older manager sends no fields, only the line it glued together */}
-      {expanded && source.length === 0 && ask.background && (
-        <p data-decision-background className="text-label leading-snug whitespace-pre-wrap text-ink-2 [overflow-wrap:anywhere]">
-          {ask.background}
-        </p>
-      )}
-      {/* what an option would post to a group, and where: the very thing the "visible to others" chip warns about */}
-      {expanded && followUp && (
-        <div data-decision-follow-up className="flex min-w-0 flex-col gap-0.5 rounded-control bg-inset px-2.5 py-2 shadow-hairline">
-          <span className="flex items-center gap-1.5 text-submeta font-medium text-ink-3">
-            <Icon name="send" size={11} className="shrink-0" />
-            {t("assistant-decisionrow.follow_up_head")}
-          </span>
-          <span className="text-label leading-snug whitespace-pre-wrap text-ink-2 [overflow-wrap:anywhere]">{followUp}</span>
-        </div>
-      )}
+      {expanded && <div data-decision-details className="flex min-w-0 flex-col gap-1.5">
+        {detail && (
+          <p data-decision-detail className="text-label leading-snug whitespace-pre-wrap text-ink-2 [overflow-wrap:anywhere]">
+            {detail}
+          </p>
+        )}
+        {source.length > 0 && (
+          <div data-decision-source className="flex min-w-0 flex-col gap-0.5">
+            <span className="text-submeta font-medium text-ink-3">{t("assistant-decisionrow.source_head")}</span>
+            {source.map((line, i) => (
+              <span key={i} className="text-label leading-snug text-ink-2 [overflow-wrap:anywhere]">{line}</span>
+            ))}
+          </div>
+        )}
+        {/* an older manager sends no fields, only the line it glued together */}
+        {source.length === 0 && ask.background && (
+          <p data-decision-background className="text-label leading-snug whitespace-pre-wrap text-ink-2 [overflow-wrap:anywhere]">
+            {ask.background}
+          </p>
+        )}
+        {/* what an option would post to a group, and where: the very thing the "visible to others" chip warns about */}
+        {followUp && (
+          <div data-decision-follow-up className="flex min-w-0 flex-col gap-0.5 rounded-control bg-inset px-2.5 py-2 shadow-hairline">
+            <span className="flex items-center gap-1.5 text-submeta font-medium text-ink-3">
+              <Icon name="send" size={11} className="shrink-0" />
+              {t("assistant-decisionrow.follow_up_head")}
+            </span>
+            <span className="text-label leading-snug whitespace-pre-wrap text-ink-2 [overflow-wrap:anywhere]">{followUp}</span>
+          </div>
+        )}
+      </div>}
       {(ask.link || mark || canExpand) && (
         <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
           <EvidenceLink link={ask.link} todoId={todo.id} chip={dock ? "field" : "surface"} />

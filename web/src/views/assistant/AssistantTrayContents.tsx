@@ -444,7 +444,7 @@ export function AssistantTrayContents({ tray, id, label, openBoard, close,
   };
   return (
     // The header stays visible while the list and its sticky actions scroll below it.
-    <section ref={panel} id={id} aria-label={label} className={cx("assistant-action-tray flex min-h-0 flex-col overflow-hidden rounded-card bg-surface shadow-card", tray === "running" && "@container/running-tray")}>
+    <section ref={panel} id={id} aria-label={label} data-assistant-tray={tray} className={cx("assistant-action-tray flex min-h-0 flex-col overflow-hidden rounded-card bg-surface shadow-card", tray === "running" && "@container/running-tray")}>
       <div className={cx("flex shrink-0 items-center gap-2 bg-surface px-3 py-2 text-sm", tray === "running" && "@max-sm/running-tray:flex-wrap @max-sm/running-tray:gap-y-1")}>
         <h2 ref={heading} tabIndex={-1} className={cx("min-w-0 flex-1 truncate font-semibold", tray === "running" && "@max-sm/running-tray:basis-full")}>{label}</h2>
         {tray === "running" && <RunningModeToggle mode={runningMode} onChange={changeRunningMode} />}
