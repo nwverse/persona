@@ -483,7 +483,7 @@ they keep the rule above, worked out on the rows they hold.
 | `slot_id` / `slot_name` / `slot_index` | tab id / label / number | Role, window, channel |
 | `pane_index` (optional, #2320) | The pane's positional index within the tab (from 0, top-left is 0) | Which position within the slot |
 | `parent_space_id` (optional, #2073) | Not set | Which space this space sits under (same machine, same `space_kind`): an Orca child workspace sets the parent workspace's `worktreeId` (`worktree.ps`'s `parentWorktreeId`) |
-| `space_role` (optional, #24420) | `home` when the workspace is the computer's home space (My terminals), the one `panes.list` marks `role: "home"` ([terminal.md](../integrations/terminal.md) "Home space"); left out for every other workspace, herdr's own `~` included | Not set |
+| `space_role` (optional, #24420) | `home` when the workspace is the computer's home space (My terminals), the one `panes.list` marks `role: "home"` ([terminal.md](../integrations/terminal.md) "Home space"); left out for every other workspace, herdr's own `~` included. A sub-Agent listed in its root's space has the root's role | Not set |
 
 DSH (`docs/integrations/dsh.md`): `space_kind` is `dsh`, the space is the session's directory (`space_id` = directory, `space_name` = directory name; the folder's space, "One folder, one space" below), no slots;
 state comes from the plugin: running → working, a permission / question waiting → blocked, otherwise done (the hub splits it into Unread / Seen by whether it's been seen, as usual).

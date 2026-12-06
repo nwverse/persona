@@ -522,6 +522,51 @@ func TestFolderSpacesLeaveTheHomeSpaceOut(t *testing.T) {
 	}
 }
 
+// A sub-Agent is listed in its root's space, and its space role comes with it: a Persona-started child (in a workspace
+// of its own) of an Agent in a home space tab is in the home space, role and all; a child that sits in a home space tab
+// under an Agent elsewhere is in its root's ordinary space, with no role.
+func TestSubagentsTakeTheirRootsSpaceRole(t *testing.T) {
+	n, f, home := herdrNode(t)
+	realHome, _ := filepath.EvalSymlinks(home)
+	cwd := t.TempDir()
+	rootInHome := claudeAgent(sidA, proto.StatusWorking, "w3:p2", "w3:t2", "w3", realHome, "in my terminals")
+	childElsewhere := claudeAgent(sidB, proto.StatusWorking, "w1:p1", "w1:t1", "w1", cwd, "child of the home one")
+	rootElsewhere := claudeAgent(sidC, proto.StatusWorking, "w2:p1", "w2:t1", "w2", cwd, "in docs")
+	childInHome := claudeAgent(sidD, proto.StatusWorking, "w3:p3", "w3:t3", "w3", realHome, "child in my terminals")
+	agents := []any{rootInHome, childElsewhere, rootElsewhere, childInHome}
+	f.reply("session.snapshot", snapshot(
+		[]any{map[string]any{"workspace_id": "w1", "label": "proj", "number": 1, "cwd": cwd},
+			map[string]any{"workspace_id": "w2", "label": "docs", "number": 2},
+			map[string]any{"workspace_id": "w3", "label": homeSpaceLabel, "number": 3, "cwd": realHome}},
+		[]any{map[string]any{"tab_id": "w1:t1", "workspace_id": "w1", "label": "child", "number": 1},
+			map[string]any{"tab_id": "w2:t1", "workspace_id": "w2", "label": "docs", "number": 1},
+			map[string]any{"tab_id": "w3:t2", "workspace_id": "w3", "label": "shell-2", "number": 2},
+			map[string]any{"tab_id": "w3:t3", "workspace_id": "w3", "label": "shell-3", "number": 3}},
+		agents, agents))
+	n.recordStartSubagent(&proto.Session{SessionID: sidB, Cwd: cwd}, sidA, "", "test")
+	n.recordStartSubagent(&proto.Session{SessionID: sidD, Cwd: realHome}, sidC, "", "test")
+
+	rows := sessionsByID(listSessions(t, n))
+	for _, c := range []struct {
+		sid, space, name string
+		role             proto.SessionSpaceRole
+	}{
+		{sidA, "w3", homeSpaceLabel, proto.SessionSpaceHome},
+		{sidB, "w3", homeSpaceLabel, proto.SessionSpaceHome},
+		{sidC, "w2", "docs", proto.SessionSpaceOrdinary},
+		{sidD, "w2", "docs", proto.SessionSpaceOrdinary},
+	} {
+		s, ok := rows[c.sid]
+		if !ok || s.SpaceID != c.space || s.SpaceName != c.name || s.SpaceRole != c.role {
+			t.Errorf("%s: space %q %q, role %q (listed %v); want %q %q, role %q", c.sid, s.SpaceID, s.SpaceName,
+				s.SpaceRole.PaneSpaceRole(), ok, c.space, c.name, c.role.PaneSpaceRole())
+		}
+	}
+	if s := rows[sidB]; !s.IsSubagent || s.RootSessionID != sidA {
+		t.Errorf("%s is no sub-Agent of %s: %v %q", sidB, sidA, s.IsSubagent, s.RootSessionID)
+	}
+}
+
 // The workspace catalog (workspaces.list: the Agents workspace tree, the board, the task and composer pickers) has no
 // row for the home space, nor for another "Persona ~/" workspace of the own server that could take over from it;
 // every other workspace keeps its row, herdr's own "~" included.

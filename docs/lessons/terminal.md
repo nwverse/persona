@@ -175,4 +175,5 @@ folder names), keep it off every workspace the node makes or renames with a call
 rename call (`ordinarySpaceLabel`), refuse renaming the special one, and leave it out through one test
 (`homeSpaceCandidate`) in every reader that places Agents or folders: the catalog, the launch spaces, the space holding a
 directory and the folder spaces sessions join. Send the role to clients on the wire (`role`, `space_role`) so they never
-match the label.
+match the label, and copy it wherever a session's space is copied from another's (a sub-Agent takes its root's space in
+`resolveCodexHierarchy`): a row with the home space's id and name but no role shows the raw label and offers a rename.
