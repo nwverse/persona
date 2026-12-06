@@ -23,6 +23,7 @@ type fakeHost struct {
 	reply    string
 	items    []proto.Item
 	queued   []string
+	queuedCh chan struct{}
 	queueErr error
 	lastErr  error
 }
@@ -45,6 +46,9 @@ func (h *fakeHost) QueueReminder(_ context.Context, _, _, text string) error {
 		return h.queueErr
 	}
 	h.queued = append(h.queued, text)
+	if h.queuedCh != nil {
+		h.queuedCh <- struct{}{}
+	}
 	return nil
 }
 func (h *fakeHost) count() int {
@@ -188,14 +192,15 @@ func (*kernelPorts) Report(*http.Request, defect.Defect)     {}
 
 func TestPromiseCheckRegistersSettledHook(t *testing.T) {
 	m, _, host := testModule(t, "我会跟进报告。", nil, true)
+	host.queuedCh = make(chan struct{}, 1)
 	reg := seam.NewRegistry(&kernelPorts{}, &kernelPorts{}, &kernelPorts{}, &kernelPorts{})
 	reg.Register(m)
 	reg.Seal()
 	ref := domaintest.Ok(t, agentref.ParseRef("box", "main"))
 	reg.TurnSettled(context.Background(), ref)
-	deadline := time.Now().Add(5 * time.Second)
-	for host.count() == 0 && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
+	select {
+	case <-host.queuedCh:
+	case <-time.After(5 * time.Second):
 	}
 	if got := host.count(); got != 1 {
 		t.Fatalf("settled hook queued %d reminders; registration missing", got)
