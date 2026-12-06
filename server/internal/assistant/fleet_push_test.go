@@ -665,14 +665,14 @@ func TestNotifyInteractionAtDerivesAndPreservesLevel(t *testing.T) {
 		}
 	}
 
-	// Preserve the runtime owner's P0 and keep evidence-bearing pushes open-only on legacy hubs.
+	// The transport chooses a compatible alert without changing the original question or its level.
 	ownerTurn := proto.Interaction{ID: "ix_owner_turn", MachineID: "mac", SessionID: "s1", Kind: proto.IxQuestion, ToolName: "work_card",
 		ContextView: json.RawMessage(`{"fallback":"One region","sections":[{"items":[{"type":"text","text":"One region"}]}]}`), Questions: []proto.Question{{Question: "Roll out now?", Options: []proto.QuestionOption{{Label: "Wait"}}}}}
 	ft.s.cardAsks.Store(ownerTurn.ID, cardOwnerTurnQuestion)
 	t.Cleanup(func() { ft.s.cardAsks.Delete(ownerTurn.ID) })
 	ft.s.notifyInteractionAt(ownerTurn, "Mac", false, "", "", "")
-	if got := waitInputPush(t, ft, len(cases)); got.Level != assistantwire.LevelP0 || got.Interaction == nil || len(got.Interaction.Questions) != 1 || len(got.Interaction.Questions[0].Options) != 0 || len(ownerTurn.Questions[0].Options) != 1 {
-		t.Fatalf("owner-turn push = %+v, want P0, the question without options, and the original card intact", got)
+	if got := waitInputPush(t, ft, len(cases)); got.Level != assistantwire.LevelP0 || got.Interaction == nil || len(got.Interaction.ContextView) == 0 || len(got.Interaction.Questions) != 1 || len(got.Interaction.Questions[0].Options) != 1 {
+		t.Fatalf("owner-turn push = %+v, want P0 and the original question with its evidence and options", got)
 	}
 }
 

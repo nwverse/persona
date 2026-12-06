@@ -96,6 +96,35 @@ func TestParseContextViewAcceptsOnlyPersistableJSON(t *testing.T) {
 	}
 }
 
+func TestParseContextViewAcceptsOnlyPersistableNumbers(t *testing.T) {
+	for _, tc := range []struct{ number, errorPart string }{
+		{"1e-300", ""},
+		{"-1E-16383", ""},
+		{"1.0e-16382", ""},
+		{"0.0e-16382", ""},
+		{"0e+1073741823", ""},
+		{"1e-16384", "numeric scale"},
+		{"1.0e-16383", "numeric scale"},
+		{"0e-16384", "numeric scale"},
+		{"0e1073741824", "numeric exponent"},
+		{"0e9999999999999999999", "numeric exponent"},
+	} {
+		t.Run(tc.number, func(t *testing.T) {
+			const prefix = `{"fallback":"Sample range.","sections":[{"items":[{"type":"chart","kind":"bar","series":[{"points":[{"label":"Sample","value":`
+			const suffix = `}]}]}]}]}`
+			raw := json.RawMessage(prefix + tc.number + suffix)
+			_, canonical, err := ParseContextView(raw)
+			if tc.errorPart == "" {
+				if err != nil || !bytes.Equal(canonical, raw) {
+					t.Fatalf("expected original number in canonical JSON, got (%q, %v)", canonical, err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), tc.errorPart) {
+				t.Fatalf("want error containing %q, got %v", tc.errorPart, err)
+			}
+		})
+	}
+}
+
 func TestParseContextViewRefusesInteractiveFeatures(t *testing.T) {
 	const empty = `{"fallback":"Summary","sections":[]`
 	item := func(component string) string {

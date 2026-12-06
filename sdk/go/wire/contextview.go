@@ -130,6 +130,9 @@ func checkContextViewValue(decoder *json.Decoder, root bool) error {
 	if err != nil {
 		return err
 	}
+	if number, ok := token.(json.Number); ok {
+		return checkContextViewNumber(number)
+	}
 	switch token {
 	case json.Delim('{'):
 		seen := map[string]bool{}
@@ -168,6 +171,27 @@ func checkContextViewValue(decoder *json.Decoder, root bool) error {
 	}
 	_, err = decoder.Token()
 	return err
+}
+
+// JSONB stores the literal decimal scale, including trailing fractional zeros and any exponent shift. Go's
+// float64 schema validation may round very small numbers to zero even when their scale cannot be stored.
+func checkContextViewNumber(number json.Number) error {
+	mantissa := number.String()
+	var exponent int64
+	if i := strings.IndexAny(mantissa, "eE"); i >= 0 {
+		var err error
+		exponent, err = strconv.ParseInt(mantissa[i+1:], 10, 32)
+		if err != nil || exponent >= 1<<30 {
+			return errors.New("view: numeric exponent out of supported range")
+		}
+		mantissa = mantissa[:i]
+	}
+	_, fraction, _ := strings.Cut(mantissa, ".")
+	const numericScaleMost = 16383
+	if int64(len(fraction))-exponent > numericScaleMost {
+		return fmt.Errorf("view: numeric scale exceeds %d decimal places", numericScaleMost)
+	}
+	return nil
 }
 
 func foldContextViewKey(r rune) rune {

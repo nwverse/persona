@@ -574,12 +574,12 @@ column or capability.
 
 ### `ask_user` visual evidence
 
-`context_view` is an additive, optional JSON object on the manager's `ask_user` input and on the `Interaction` it creates. A new manager accepts a complete, read-only UI v14 View of up to 32 KiB with a required plain-text fallback of up to 2,000 characters. That byte limit applies to tool input. Persistence and transport may reformat the JSON. Questions, their options, and their answers retain their existing wire format. The field adds no route, database column, or feature flag.
+`context_view` is an additive, optional JSON object on the manager's `ask_user` input and on the `Interaction` it creates. A new manager accepts a complete, read-only UI v14 View of up to 32 KiB with a required plain-text fallback of up to 2,000 characters. That byte limit applies to tool input. Persistence and transport may reformat the JSON. Questions, their options, and their answers retain their existing wire format. The field adds no route or database column.
 
 | Pair | What happens |
 | --- | --- |
 | Older client, new manager | The client ignores `context_view` and shows the ordinary question and options. The question should carry the facts needed to answer. The new server disables one-tap answers, and fallback text is available in Lark question cards and expired to-do notes. |
-| Older hub, new manager | The manager omits answer options from the notification copy so the older hub opens the ordinary question for answering. The stored interaction keeps its options. |
+| Older hub, new manager | The hub omits `context_view_push` from the manager handshake. The manager uses a reply reminder with no one-tap decision options, including on retry after reconnect. A tap opens the conversation, where the ordinary question keeps its options. |
 | New client, older manager or stored legacy question | The field is absent, so the ordinary question and existing answer flow apply. Models should use the parameter only when the current tool catalog lists it. |
 | Any node or runtime, new manager | The manager discards a node-supplied attachment. A new node also strips it from runtime-originated interactions. |
 

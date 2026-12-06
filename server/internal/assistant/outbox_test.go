@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
@@ -71,8 +72,7 @@ func live(kind string) Broadcast {
 	return Broadcast{Message: raw}
 }
 
-// What the manager makes while the hub is away is kept and reaches the hub once it is back, in the order made; then
-// it goes live again.
+// Queued messages reach the reconnected hub in order before live delivery resumes.
 func TestTheOutboxKeepsWhatTheHubMissed(t *testing.T) {
 	h := newOutboxHub(t)
 	out := &memOutbox{}
@@ -136,23 +136,22 @@ func TestNotifyRequestReturnsHubResult(t *testing.T) {
 	}
 }
 
-// A hub from before manager.outbox gets the items one by one, as notify.request and ws.broadcast.
 func TestTheOutboxToAnOlderHub(t *testing.T) {
 	h := newOutboxHub(t)
 	h.legacy = true
 	out := &memOutbox{}
 	b := startOutboxManager(t, h, out)
-	ctx := context.Background()
-	if res, err := b.NotifyRequest(ctx, push("ntf_1")); err != nil || !res.Queued {
+	request := NotifyRequest{Notification: Notification{ID: "ntf_1", Kind: assistantwire.NotifyInput,
+		Interaction: &proto.Interaction{ID: "ix_question", ContextView: json.RawMessage(`{"fallback":"One region"}`)}}}
+	if res, err := b.NotifyRequest(t.Context(), request); err != nil || !res.Queued {
 		t.Fatalf("notify.request offline = %+v, %v, want queued", res, err)
 	}
-	b.Broadcast(ctx, live("assistant_feed"))
+	b.Broadcast(t.Context(), live("assistant_feed"))
 	h.up.Store(true)
-	h.waitFor(t, []string{"push ntf_1", "broadcast assistant_feed"})
+	h.waitFor(t, []string{"reply ntf_1", "broadcast assistant_feed"})
 	waitFor(t, "the legacy hub to drain the outbox", func() bool { return out.len() == 0 })
 }
 
-// Items too old to be news are not handed over; ones whose answer was lost are sent again (the hub takes each once).
 func TestTheOutboxDropsStaleItemsAndRetries(t *testing.T) {
 	retry := outboxRetry
 	outboxRetry = 50 * time.Millisecond

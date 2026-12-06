@@ -61,6 +61,84 @@ func TestNotifyRequestSaysWhereThePushWent(t *testing.T) {
 	}
 }
 
+func TestNotifyContextViewQuestionHasNoOneTapOptionsAcrossHubVersions(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		current bool
+	}{
+		{"current hub", true},
+		{"older hub", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, phone := gradingHub(t)
+			ix := pushAskCard("Pilot", "Full rollout")
+			ix.ToolName = "ask_user"
+			ix.SessionTitle = "Release planning"
+			ix.ContextView = json.RawMessage(`{"fallback":"The pilot fits the maintenance window.","sections":[{"items":[{"type":"text","text":"The full rollout takes two hours."}]}]}`)
+			pending := ix
+			hello := assistantwire.Hello{Locale: "en"}
+			wantKind := assistantwire.NotifyReply
+			if tc.current {
+				var err error
+				hello, err = (assistantLink{h: h}).Hello(context.Background())
+				if err != nil || !hello.ContextViewPush {
+					t.Fatalf("current hub did not advertise context view push support: %v", err)
+				}
+				wantKind = assistantwire.NotifyInput
+			} else {
+				// The older hub decodes the pending card without its context view.
+				pending.ContextView = nil
+				if _, ok := askQuestion(pending); !ok {
+					t.Fatal("the older hub's pending card must be eligible for one-tap options")
+				}
+			}
+			ringPending(h, pending)
+
+			n := (assistantwire.Notification{
+				ID: "ntf_context_question", Kind: assistantwire.NotifyInput, Interaction: &ix,
+				DeviceID: ix.MachineID, SessionID: ix.SessionID, Level: assistantwire.LevelP0,
+			}).ForContextViewHub(hello)
+			if n.Kind != wantKind {
+				t.Fatalf("notification kind = %q, want %q", n.Kind, wantKind)
+			}
+			if tc.current {
+				// Only the hub's authoritative pending copy has the view and the options.
+				n.Interaction = &proto.Interaction{ID: ix.ID}
+			} else if n.Interaction != nil {
+				t.Fatalf("older hub reminder includes an interaction: %+v", n)
+			}
+			out, err := h.deliverPushFrom(assistantwire.AssistantID, n)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.current {
+				if out == nil || out.devices != 1 {
+					t.Fatalf("input push outcome = %+v, want one device", out)
+				}
+			} else if out != nil {
+				t.Fatalf("allowed reminder outcome = %+v, want nil", out)
+			}
+			var payload map[string]any
+			if err := json.Unmarshal(phone.calls(t, 1)[0].Body, &payload); err != nil {
+				t.Fatal(err)
+			}
+			if _, ok := payload["ask"]; ok {
+				t.Fatalf("push exposes one-tap options: %+v", payload)
+			}
+			if payload["machine_id"] != ix.MachineID || payload["session_id"] != ix.SessionID {
+				t.Fatalf("push lost its conversation: %+v", payload)
+			}
+			if tc.current {
+				if payload["interaction_id"] != ix.ID {
+					t.Fatalf("input push lost its question: %+v", payload)
+				}
+			} else if _, ok := payload["interaction_id"]; ok {
+				t.Fatalf("older hub reminder references a specific interaction: %+v", payload)
+			}
+		})
+	}
+}
+
 func must[T any](v T, err error) T {
 	if err != nil {
 		panic(err)

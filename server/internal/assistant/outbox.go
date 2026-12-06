@@ -178,6 +178,7 @@ func (b *BusHub) sendPush(ctx context.Context, p NotifyRequest) (NotifyResult, e
 	if raw != nil && b.queued() && b.keep(ctx, id, outboxPush, raw) {
 		return NotifyResult{OK: true, Queued: true}, nil
 	}
+	p.Notification = p.Notification.ForContextViewHub(b.helloNow())
 	res, err := buswire.Call(ctx, b.client, assistantwire.NotifyMethod, p)
 	err = busError(err)
 	if err != nil && !answered(err) && raw != nil && b.keep(ctx, id, outboxPush, raw) {
@@ -311,6 +312,7 @@ func (b *BusHub) handOver(ctx context.Context) error {
 						continue
 					}
 				}
+				n = n.ForContextViewHub(b.helloNow())
 				w.Notification = &n
 			default:
 				if discard, err := b.deletedBroadcast(ctx, it.Body); err != nil {

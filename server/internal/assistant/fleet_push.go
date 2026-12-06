@@ -683,12 +683,6 @@ func (s *Service) notifyInteractionWithEscalation(ix proto.Interaction, machine 
 			}
 		}
 	}
-	if len(ix.ContextView) > 0 && len(ix.Questions) == 1 {
-		// Keep the notification open-only on older hubs that use options to decide one-tap eligibility.
-		question := ix.Questions[0]
-		question.Options = nil
-		ix.Questions = []proto.Question{question}
-	}
 	n := Notification{Kind: assistantwire.NotifyInput, DeviceID: ix.MachineID, Subtitle: machine, SessionID: ix.SessionID,
 		Interaction: &ix, Level: level, RelatedKey: key}
 	if !covered || s.devs == nil {

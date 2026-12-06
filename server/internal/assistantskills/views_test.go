@@ -119,7 +119,9 @@ func interactiveExampleActions(view *wire.View) bool {
 	actions := wire.Actions(view)
 	return view.Model != nil &&
 		slices.ContainsFunc(actions, func(action *wire.Action) bool { return action.Set != nil }) &&
-		slices.ContainsFunc(actions, func(action *wire.Action) bool { return action.Reply != "" && len(action.ValueBindings) != 0 })
+		slices.ContainsFunc(actions, func(action *wire.Action) bool {
+			return action.Reply == "Explain this processing-time estimate." && len(action.ValueBindings) != 0
+		}) && !slices.ContainsFunc(actions, func(action *wire.Action) bool { return action.Confirm != "" || action.Submit })
 }
 
 func viewExampleComponents(view *wire.View) []wire.Component {
