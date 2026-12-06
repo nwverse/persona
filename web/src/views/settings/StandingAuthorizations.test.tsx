@@ -144,8 +144,11 @@ it("shows delegation scope and includes it in the existing revocation confirmati
     expect(text()).toContain(value);
   }
   expect(host.querySelector(`time[datetime="${delegation.expires_at}"]`)).not.toBeNull();
+  expect(host.querySelector("h3")?.textContent).toContain(delegation.topic);
+  expect(host.querySelector("h3")?.textContent).not.toContain("agent_communication");
   await click("Revoke…");
   expect(document.querySelector('[role="dialog"]')?.textContent).toContain(delegation.topic);
+  expect(document.querySelector('[role="dialog"]')?.querySelector("p.font-mono")?.textContent).not.toContain("agent_communication");
   await click("Revoke authorization");
   expect(writes()).toHaveLength(1);
   await answer(writes()[0], { ok: true, revision: 2 });

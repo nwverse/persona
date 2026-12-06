@@ -35,6 +35,8 @@ const actionKeys: Record<string, string> = {
   spend: "settings-standing.action_spend",
 };
 const actionLabel = (action: string) => Object.hasOwn(actionKeys, action) ? t(actionKeys[action]) : action;
+const messageScopeLabel = (messages: NonNullable<StandingAuthorization["messages"]>) =>
+  messages.delegation?.topic || messages.target || t("settings-outbound.all_chats");
 const conditionLabel = (condition: string) => condition === "ci_green" ? t("settings-standing.condition_ci_green")
   : condition === "no_conflicts" ? t("settings-standing.condition_no_conflicts") : condition;
 
@@ -126,7 +128,7 @@ export function StandingAuthorizations({ manager, context }: { manager: string; 
         : grants.length === 0 ? <SettingsHint>{t(context ? "settings-standing.delegation_empty" : "settings-standing.empty")}</SettingsHint>
         : grants.map(grant => <article key={grant.id} aria-label={grant.messages?.delegation?.topic || grant.messages?.target || grant.directory} className="space-y-3 p-4">
           <div className="flex flex-wrap items-start justify-between gap-3">
-            <h3 className="min-w-0 flex-1 break-words font-mono text-sm text-ink [overflow-wrap:anywhere]">{grant.messages ? `${grant.messages.channel} / ${grant.messages.target || grant.messages.delegation?.topic || t("settings-outbound.all_chats")}` : grant.directory}</h3>
+            <h3 className="min-w-0 flex-1 break-words font-mono text-sm text-ink [overflow-wrap:anywhere]">{grant.messages ? `${grant.messages.channel} / ${messageScopeLabel(grant.messages)}` : grant.directory}</h3>
             <Button className="min-h-11" disabled={!!revocation} onClick={() => setRevocation({ grant, status: "confirm" })}>{t("settings-standing.revoke")}</Button>
           </div>
           <dl className="grid min-w-0 grid-cols-1 gap-3 text-sm text-ink sm:grid-cols-2">
@@ -156,7 +158,7 @@ export function StandingAuthorizations({ manager, context }: { manager: string; 
       {revocation && <div className="space-y-3 break-words text-sm text-ink [overflow-wrap:anywhere]">
         <p>{t("settings-standing.confirm_effect")}</p>
         <p className="font-mono">{revocation.grant.messages
-          ? `${revocation.grant.messages.channel} / ${revocation.grant.messages.target || revocation.grant.messages.delegation?.topic || t("settings-outbound.all_chats")}${revocation.grant.messages.scenario ? ` / ${t(`settings-outbound.${revocation.grant.messages.scenario}`)}` : ""} / ${t(`settings-outbound.${revocation.grant.messages.identity}`)}`
+          ? `${revocation.grant.messages.channel} / ${messageScopeLabel(revocation.grant.messages)}${revocation.grant.messages.scenario ? ` / ${t(`settings-outbound.${revocation.grant.messages.scenario}`)}` : ""} / ${t(`settings-outbound.${revocation.grant.messages.identity}`)}`
           : `${revocation.grant.machine_id} · ${revocation.grant.directory}`}</p>
         {revocation.grant.messages?.delegation && <dl className="space-y-3"><DelegationDetails scope={revocation.grant.messages.delegation} /></dl>}
         <p>{formatList(revocation.grant.actions.map(actionLabel))}</p>
