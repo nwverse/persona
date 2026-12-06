@@ -135,6 +135,9 @@ func (s *Service) NodeEvent(machine, event string, raw json.RawMessage) bool {
 	if sid == "" {
 		return s.nodeEvent(machine, event, raw)
 	}
+	if parent, agent, isSub := splitLogicalSubagent(sid); isSub {
+		return s.logicalSubagentEvent(st, machine, event, raw, parent, agent, p)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	c, err := s.physicalLogicalConversation(ctx, st, machine, sid)
@@ -245,6 +248,7 @@ func (s *Service) logicalRebind(ctx context.Context, c *db.LogicalConversation) 
 	if s.followed(c.MachineID, c.SessionID) {
 		_ = s.physicalDevices().Follow(ctx, a.MachineID, a.SessionID, true)
 	}
+	s.logicalSubagentRebind(ctx, c, a)
 	bridge := map[string]any{"session_id": c.SessionID, "items": []proto.Item{}, "history": c.History, "from_seq": a.Offset, "to_seq": a.Offset}
 	if c.ClearFloorSeq != nil {
 		bridge["clear_floor_seq"] = c.ClearFloorSeq

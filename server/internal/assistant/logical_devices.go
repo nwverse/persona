@@ -70,13 +70,15 @@ type logicalSourceKey struct{}
 type logicalHistoryOnlyKey struct{}
 
 type logicalDeviceState struct {
-	mu         sync.Mutex
-	at         time.Time
-	rows       []db.LogicalConversation
-	index      map[[2]string]*db.LogicalConversation
-	running    map[[2]string]bool
-	sweepAfter [2]string
-	watches    map[[2]string]json.RawMessage
+	mu              sync.Mutex
+	at              time.Time
+	rows            []db.LogicalConversation
+	index           map[[2]string]*db.LogicalConversation
+	running         map[[2]string]bool
+	sweepAfter      [2]string
+	watches         map[[2]string]json.RawMessage
+	subagentWatches map[[2]string]logicalSubagentWatch
+	subagentFollows map[[2]string]logicalSubagentWatch
 }
 
 // Reads may use a short-lived projection index. Authority and execution never do:
@@ -180,7 +182,11 @@ func (s *Service) nodeSessionNoDB(machine, session string) (proto.Session, bool)
 			if machine != c.MachineID || session != c.SessionID {
 				return proto.Session{}, false
 			}
-			return ld.logicalRow(c, false)
+			row, ok := ld.logicalRow(c, false)
+			if ok {
+				row.Subagents = projectLogicalSubagents(ld.Devices, c, row.Subagents)
+			}
+			return row, ok
 		}
 	}
 	return ld.Devices.Session(machine, session)
@@ -502,7 +508,11 @@ func (d *logicalDevices) Session(machine, session string) (proto.Session, bool) 
 		if machine != c.MachineID || session != c.SessionID {
 			return proto.Session{}, false
 		}
-		return d.logicalRow(c, true)
+		row, ok := d.logicalRow(c, true)
+		if ok {
+			row.Subagents = projectLogicalSubagents(d.Devices, c, row.Subagents)
+		}
+		return row, ok
 	}
 	return d.Devices.Session(machine, session)
 }
@@ -551,6 +561,12 @@ func (d *logicalDevices) SessionsWhere(machine string, keep func(*proto.Session)
 func (d *logicalDevices) Watched(machine, session string) bool {
 	d.s.logical.mu.Lock()
 	_, ok := d.s.logical.watches[[2]string{machine, session}]
+	if !ok {
+		_, ok = d.s.logical.subagentWatches[[2]string{machine, session}]
+	}
+	if !ok {
+		_, ok = d.s.logical.subagentFollows[[2]string{machine, session}]
+	}
 	d.s.logical.mu.Unlock()
 	return ok || d.Devices.Watched(machine, session)
 }
@@ -581,6 +597,9 @@ func (d *logicalDevices) Follow(ctx context.Context, machine, session string, on
 	st, ok := d.s.store().(logicalConversationStore)
 	if !ok {
 		return d.Devices.Follow(ctx, machine, session, on)
+	}
+	if parent, agent, isSub := splitLogicalSubagent(session); isSub {
+		return d.s.logicalSubagentFollow(ctx, st, d.Devices, machine, parent, agent, on)
 	}
 	c, err := d.s.physicalLogicalConversation(ctx, st, machine, session)
 	if err != nil {

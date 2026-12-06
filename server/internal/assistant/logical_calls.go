@@ -221,6 +221,9 @@ func (s *Service) logicalCall(ctx context.Context, machine, method string, raw j
 	if id == "" {
 		return nil, false, nil
 	}
+	if parent, agent, isSub := splitLogicalSubagent(id); isSub {
+		return s.logicalSubagentCall(ctx, st, machine, method, parent, agent, p)
+	}
 	c, err := s.physicalLogicalConversation(ctx, st, machine, id)
 	if err != nil {
 		return nil, true, err
