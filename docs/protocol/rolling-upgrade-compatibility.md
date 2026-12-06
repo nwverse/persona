@@ -306,6 +306,21 @@ field, so it cannot authorize replacement until it is updated. Ordinary inspecti
 | Node rolled back after a workspace operation was saved | A retry keeps the saved operation and computer. If the peer cannot read the selected source, the operation can continue after the node is updated. The manager does not replay the start through the engine. |
 | Older client and new manager | Optional `system_defaults` and `branch_sources` can be ignored. The naming-plan digest and fields for existing remote plans are unchanged. |
 
+### Why an idle task is idle (#24266)
+
+Core Task summaries (`GET /api/v1/tasks`, and the detail's task, which embeds the summary) add an optional
+`idle: {reason, since?}` on an idle task: `not_started`, `queued`, `start_failed`, `finished`, `stopped` or
+`computer_offline` (`schema/wire/task-core.schema.json`, `CoreTaskIdle`). The to-dos' `orphaned.since` now comes from
+stored facts (the gone Agents' last recorded activity, a queue's start) and is left out when none says; before, it was
+when the manager first saw the orphan, reset by a restart.
+
+| Pair | Behavior |
+| --- | --- |
+| New manager, new client | The Tasks list, detail and workspace rail name the reason ("Nobody is working on this", "Didn't start", "Queued", "Follow-up", "Computer offline"); a task nobody has started keeps the plain idle label. |
+| New manager, older client | `idle` is an unknown optional key and is ignored: the client shows the phase alone (idle, "Open"), as before. A reason this build does not know decodes to its unknown and shows the phase alone. `orphaned.since` is optional on every client (web ignores it; iOS and Android decode it as optional). |
+| Older manager, new client | No `idle` arrives: the phase alone, as before. |
+| Manager restart | `idle.since` and `orphaned.since` are read from stored facts, so a restart does not move them; what nothing stored says stays absent. |
+
 ### Assistant conversations on the CLI only (#9799)
 
 Every assistant conversation on Claude Code (the main chat, side chats, scheduled tasks, guests and meeting rooms) runs
@@ -544,6 +559,18 @@ changes in it, and polling needs no new route, capability or event.
 | New client, older manager | The older manager ignores `stream` and answers `{text}` as before; the client shows that as one translation of the whole reply (no blocks, so bilingual display shows it under the whole reply). |
 | Older client, new manager | Without `stream` the route answers `{text}` exactly as before. |
 | Any hub | Unchanged: the route was already forwarded to the manager, and each poll is an ordinary request. |
+
+### A pending card's class and actions (`card`, #24104)
+
+`card` (`PendingCard`: `card_class` and the ordered `actions`) is a new optional field on an Agent's card (written by
+the card's own JSON, so a newer hub adds it to a card an older node sent), on a to-do's `ask`, and in the reply-draft and
+write-back feed bodies; a write-back's suggestion also gains the action `later` in `suggestion.actions`. No route,
+column or capability.
+
+| Pair | What happens |
+| --- | --- |
+| Any client, new hub and managers | No client reads `card` yet: each draws its secondary actions by its own rules, as before. The web client reads `suggestion.actions` only for `edit`, and the iPhone client does not read it, so `later` there changes nothing. |
+| A client that reads `card`, older hub or manager | No `card`, or a card made before it (a stored reply draft): the client keeps its own rules. A `card_class` or action key it does not know is treated as absent. |
 
 ### A live card pinned to the top of its conversation (#23000)
 

@@ -8,6 +8,11 @@ import notifyMessages from "./locales/en/notify.json";
 import assistantViewMessages from "./locales/en/lib-assistant-view.json";
 import assistantCardMessages from "./locales/en/ui-assistantcard.json";
 import extensionThemePickerMessages from "./locales/en/ui-extensionthemepicker.json";
+import extensionThemePickerJa from "./locales/ja/ui-extensionthemepicker.json";
+import extensionThemePickerZh from "./locales/zh-Hans/ui-extensionthemepicker.json";
+import chatSearchEn from "./locales/en/chat-chatsearch.json";
+import chatSearchJa from "./locales/ja/chat-chatsearch.json";
+import chatSearchZh from "./locales/zh-Hans/chat-chatsearch.json";
 import engineMessages from "./locales/en/lib-engines.json";
 import workflowMessages from "./locales/en/lib-workflows.json";
 import attachedPhotoMessages from "./locales/en/chat-attachedphotos.json";
@@ -33,6 +38,9 @@ import settingsLabsMessages from "./locales/en/settings-labs.json";
 import inboxDetailEn from "./locales/en/inbox-inboxdetail.json";
 import inboxDetailJa from "./locales/ja/inbox-inboxdetail.json";
 import inboxDetailZh from "./locales/zh-Hans/inbox-inboxdetail.json";
+import inboxEventEn from "./locales/en/inbox-inboxevent.json";
+import inboxEventJa from "./locales/ja/inbox-inboxevent.json";
+import inboxEventZh from "./locales/zh-Hans/inbox-inboxevent.json";
 import inboxLineEn from "./locales/en/inbox-inboxline.json";
 import inboxLineJa from "./locales/ja/inbox-inboxline.json";
 import inboxLineZh from "./locales/zh-Hans/inbox-inboxline.json";
@@ -87,6 +95,12 @@ describe("startupMatcher", () => {
       expect(configured(`inbox-inboxdetail.${key}`), key).toBe(false);
       for (const catalog of [inboxDetailEn, inboxDetailJa, inboxDetailZh]) expect(catalog[key], key).toMatch(/\S/);
     }
+    for (const key of [
+      "waiting_task", "waiting_external", "waiting_fallback_check",
+    ] as const) {
+      expect(configured(`inbox-inboxevent.${key}`), key).toBe(false);
+      for (const catalog of [inboxEventEn, inboxEventJa, inboxEventZh]) expect(catalog[key], key).toMatch(/\S/);
+    }
     for (const key of ["kind_task", "kind_personal_todo"] as const) {
       expect(configured(`inbox-inboxline.${key}`), key).toBe(false);
       for (const catalog of [inboxLineEn, inboxLineJa, inboxLineZh]) expect(catalog[key], key).toMatch(/\S/);
@@ -100,6 +114,7 @@ describe("startupMatcher", () => {
     for (const key of [
       "action_short", "menu_link_existing", "menu_create_task", "route_agent_if_live", "route_supervisor_first",
       "rebind_title", "rebind_from_notice", "rebind_current", "submit_rebind", "rebound_toast", "rebind_failed", "no_other_active_tasks",
+      "mail_thread_grouping_hint",
     ] as const) {
       for (const catalog of [inboxTaskLinkEn, inboxTaskLinkJa, inboxTaskLinkZh]) expect(catalog[key], key).toMatch(/\S/);
     }
@@ -291,6 +306,16 @@ describe("startupMatcher", () => {
     expect(startup).not.toContain("ui-extensionthemepicker");
     for (const key of Object.keys(extensionThemePickerMessages)) {
       expect(configured(`ui-extensionthemepicker.${key}`), key).toBe(false);
+    }
+    expect(configured("chat-chatsearch.category_text")).toBe(false);
+    expect(configured("ui-look.accent")).toBe(false);
+    for (const copy of [
+      [extensionThemePickerMessages, chatSearchEn, toneLabelsEn],
+      [extensionThemePickerJa, chatSearchJa, toneLabelsJa],
+      [extensionThemePickerZh, chatSearchZh, toneLabelsZh],
+    ] as const) {
+      const [picker, search, look] = copy;
+      for (const label of [picker.label, picker.default, search.category_text, look.accent]) expect(label).toMatch(/\S/);
     }
 
     for (const key of ["actions", "archive", "archived", "unarchived", "undo"]) {
