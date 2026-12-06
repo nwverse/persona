@@ -1117,18 +1117,28 @@ func superviseGatherAt(g superviseSignal, gather time.Duration) time.Time {
 // digestWait is how long until the pending signals are due (false: none): most wait p.gather after they came, and
 // p.every after the last message (last; zero: none yet), except an immediate one (custodyClass: Return or Decision).
 func digestWait(now, last time.Time, pending []superviseSignal, p superviseTimings) (time.Duration, bool) {
+	return digestWaitWithUrgency(now, last, pending, p, false)
+}
+
+// digestWaitWithUrgency keeps the saved urgency verdicts out of the legacy scheduler. The enabled digest passes true;
+// switching it off therefore restores the exact custody-class timing even when a verdict is still in memory.
+func digestWaitWithUrgency(now, last time.Time, pending []superviseSignal, p superviseTimings, digestEnabled bool) (time.Duration, bool) {
 	var due time.Time
 	for _, g := range pending {
 		at := superviseGatherAt(g, p.gather)
 		if g.NotBefore.After(at) {
 			at = g.NotBefore
 		}
-		if !last.IsZero() && !g.digestAtOnce() {
+		atOnce := g.immediate()
+		if digestEnabled {
+			atOnce = g.digestAtOnce()
+		}
+		if !last.IsZero() && !atOnce {
 			if next := last.Add(p.every); next.After(at) {
 				at = next
 			}
 		}
-		if !g.digestAtOnce() && g.batchUntil.After(at) {
+		if !atOnce && g.batchUntil.After(at) {
 			at = g.batchUntil // held for its recipient's routine cooldown (gateDigestBatches)
 		}
 		if due.IsZero() || at.Before(due) {
@@ -1442,7 +1452,7 @@ func (s *Service) scheduleDigestLocked(now time.Time) {
 	if policy.Enabled {
 		wait, ok = digestWaitForPolicy(now, list, s.superviseTimings())
 	} else {
-		wait, ok = digestWaitWithBatch(now, b.last, list, s.superviseTimings(), batch)
+		wait, ok = digestWaitWithBatchEnabled(now, b.last, list, s.superviseTimings(), batch, policy.Enabled)
 	}
 	if !ok {
 		return

@@ -69,13 +69,10 @@ func (s *Service) supervisionDigestPolicy(ctx context.Context) supervisionDigest
 	return supervisionDigestPolicyOf(s.settings(ctx))
 }
 
-// supervisionDigestSwitchOn is what the settings page shows: an explicit value, or the legacy manager batch when the
-// master was never written. The latter keeps an existing installation's UI honest without turning the new policy on.
+// supervisionDigestSwitchOn reports the new unified policy, not the legacy manager-pinned batch. An unset master keeps
+// that older batch behavior without making the new switch appear on; turning the new policy on is always explicit.
 func supervisionDigestSwitchOn(v Settings) bool {
-	if v.SupervisionDigestEnabled != nil {
-		return *v.SupervisionDigestEnabled
-	}
-	return supervisionBatchMinutesOf(v) > 0
+	return v.SupervisionDigestEnabled != nil && *v.SupervisionDigestEnabled
 }
 
 // supervisionBatchViewMinutes exposes the effective merge value while the unified policy is on, so a nil saved value
@@ -136,7 +133,7 @@ func supervisionTodoIntervalMinutesOf(v Settings) int {
 // an urgent to-do could still wait behind a previous routine message even though the gate would release it later.
 func (s *Service) markDigestPriority(list []superviseSignal) []superviseSignal {
 	for i, g := range list {
-		if g.Todo == "" || g.immediate() || g.digestUrgency != "" {
+		if g.Todo == "" || g.immediate() || g.digestUrgency == supervisionUrgencyImmediate {
 			continue
 		}
 		if t, ok := s.todoNow(g.Todo); ok && supervisionDigestHighPriority(t) {
@@ -164,7 +161,7 @@ func (s *Service) refreshPendingDigestPriority() {
 		if g.digestUrgency != supervisionUrgencyImmediate {
 			continue
 		}
-		if cur, ok := b.pending[g.id()]; ok && cur.digestUrgency == "" {
+		if cur, ok := b.pending[g.id()]; ok && cur.digestUrgency != supervisionUrgencyImmediate {
 			cur.digestUrgency = supervisionUrgencyImmediate
 			b.pending[g.id()] = cur
 		}

@@ -125,7 +125,7 @@ func (s *Service) sendDigestLocked(ctx context.Context) {
 	if digestPolicy.Enabled {
 		waitForSchedule, scheduled = digestWaitForPolicy(now, list, s.superviseTimings())
 	} else {
-		waitForSchedule, scheduled = digestWaitWithBatch(now, b.last, list, s.superviseTimings(), batch)
+		waitForSchedule, scheduled = digestWaitWithBatchEnabled(now, b.last, list, s.superviseTimings(), batch, digestPolicy.Enabled)
 	}
 	if !scheduled || waitForSchedule > time.Second {
 		if scheduled {
@@ -135,7 +135,7 @@ func (s *Service) sendDigestLocked(ctx context.Context) {
 		return
 	}
 	list = slices.DeleteFunc(list, func(g superviseSignal) bool {
-		return signalNotBeforePending(g, now) || gating && supervisionBatchDeferred(g, now)
+		return signalNotBeforePending(g, now) || gating && supervisionBatchDeferred(g, now, digestPolicy.Enabled)
 	})
 	if len(list) == 0 {
 		s.scheduleDigestLocked(now)
@@ -222,7 +222,7 @@ func (s *Service) sendDigestLocked(ctx context.Context) {
 				continue
 			}
 		}
-		if waits[id] || signalNotBeforePending(g, now) || gating && supervisionBatchDeferred(g, now) {
+		if waits[id] || signalNotBeforePending(g, now) || gating && supervisionBatchDeferred(g, now, digestPolicy.Enabled) {
 			held[id] = g
 			continue
 		}
