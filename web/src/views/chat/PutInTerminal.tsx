@@ -47,11 +47,9 @@ export function PutInTerminal({ chat, text, lang, notice }: CodeTerminalProps) {
   useSyncExternalStore(subscribeReads, readsVersion);
   const scoped = useScopedMachines();
   const all = useStore((s) => s.machines);
-  // the assistant's computers, and an Agent's own (another assistant's, too)
-  const computers = useMemo(
-    () => (chat.assistant || scoped.some((m) => m.id === chat.mid) ? scoped : [...scoped, ...all.filter((m) => m.id === chat.mid)]),
-    [chat.assistant, chat.mid, scoped, all],
-  );
+  // the computers a press can use: the assistant's, or only the Agent's own (another assistant's, too), since an Agent's
+  // command goes there and nowhere else; only they decide whether the button shows (principle 2)
+  const computers = useMemo(() => (chat.assistant ? scoped : all.filter((m) => m.id === chat.mid)), [chat.assistant, chat.mid, scoped, all]);
   const onlineKey = computers.filter((m) => m.online).map((m) => m.id).join("\n");
   const full = knownFullDevice(owner, manager);
   useEffect(() => {
@@ -73,7 +71,8 @@ export function PutInTerminal({ chat, text, lang, notice }: CodeTerminalProps) {
     return () => void (alive.current = false);
   }, []);
 
-  if (!offered) return null;
+  // a press whose fresh read found the computer can no longer keeps the button until what it says is closed
+  if (!offered && !busy && !say) return null;
   const name = (mid: string) => machineWithHub(mid, all);
 
   /** A new tab of My terminals on `mid` (in `cwd`), then the command goes there; a failure is said with Retry and Copy. */
@@ -112,9 +111,7 @@ export function PutInTerminal({ chat, text, lang, notice }: CodeTerminalProps) {
     if ("refused" in put) return setSay({ kind: put.refused });
     const ids = onlineKey ? onlineKey.split("\n") : [];
     setBusy(true);
-    // an Agent's chat needs only its computer's listing; Persona's weighs every computer
-    const need = chat.assistant ? ids : ids.filter((mid) => mid === chat.mid);
-    await Promise.race([readListings(need, FRESH_MS), new Promise((done) => setTimeout(done, PRESS_WAIT_MS))]);
+    await Promise.race([readListings(ids, FRESH_MS), new Promise((done) => setTimeout(done, PRESS_WAIT_MS))]);
     if (!alive.current) return;
     setBusy(false);
     const listings = Object.fromEntries(ids.map((mid) => [mid, listingOf(mid)]));

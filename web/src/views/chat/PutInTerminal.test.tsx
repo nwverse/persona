@@ -1,8 +1,9 @@
 // @vitest-environment jsdom
 // Put in terminal's button (views/chat/PutInTerminal.tsx, docs/web/web.md "Put in terminal"): shown only on a full device,
-// with a computer online that keeps My terminals and the Settings switch on; in an Agent's chat it opens a new tab in the
-// Agent's folder, in the assistant's the shell used last, and either way hands the command to the Terminal page
-// (never with a newline at its end); what went wrong is said under the bar with Retry and Copy.
+// with a computer online that keeps My terminals (in an Agent's chat, the Agent's own) and the Settings switch on; in an
+// Agent's chat it opens a new tab in the Agent's folder, in the assistant's the shell used last, and either way hands the
+// command to the Terminal page (never with a newline at its end); what went wrong is said under the bar with Retry and
+// Copy.
 import { act, StrictMode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -186,22 +187,60 @@ describe("pressed", () => {
     expect(notice.textContent).toBe("");
   });
 
-  it("offers Copy when the Agent's computer cannot keep My terminals: an update there helps, or it cannot", async () => {
+  it("in an Agent's chat, only the Agent's computer decides: none is shown when it cannot, whatever the others can", async () => {
+    const asked: string[] = [];
+    const { api } = await import("../../lib/api");
+    vi.mocked(api).mockClear();
     env.panes = { a: home([], false), b: home([]) };
+    env.machines = [{ id: "a", name: "Server", online: true }, { id: "b", name: "Laptop", online: true }] as Machine[];
     await draw(agentChat);
-    await press();
+    expect(button()).toBeNull();
+    for (const [path] of vi.mocked(api).mock.calls) if (String(path).endsWith("/panes")) asked.push(String(path));
+    expect(asked).toEqual(["/machines/a/panes"]); // the other computers are not read
+
+    // offline: none either
+    act(() => root.unmount());
+    root = createRoot(host);
+    act(() => resetPutInTerminalReads());
+    env.panes = { a: home([]), b: home([]) };
+    env.machines = [{ id: "a", name: "Server", online: false }, { id: "b", name: "Laptop", online: true }] as Machine[];
+    await draw(agentChat);
+    expect(button()).toBeNull();
+  });
+
+  it("offers Copy when a press finds the Agent's computer can no longer keep My terminals: an update there helps, or it cannot", async () => {
+    const now = Date.now();
+    await draw(agentChat);
+    expect(button()).not.toBeNull();
+    // Persona there was replaced by an older one since the block was drawn; the press reads it again
+    env.panes = { a: home([], false), b: home([]) };
+    const later = vi.spyOn(Date, "now").mockReturnValue(now + 10_000);
+    try {
+      await press();
+    } finally {
+      later.mockRestore();
+    }
     expect(env.posts).toEqual([]);
     expect(env.routes).toEqual([]);
     expect(notice.textContent).toContain(t("chat-putinterminal.unable_outdated", { computer: "Server" }));
     expect([...notice.querySelectorAll("button")].map((b) => b.textContent)).toContain(t("ui-markdown.copy"));
+    // closed: the button goes with it, since nothing here can work now
+    await act(async () => [...notice.querySelectorAll("button")].find((b) => b.getAttribute("aria-label") === t("common.close"))!.click());
+    expect(button()).toBeNull();
 
-    // only another terminal app there: an update would not help (a block drawn afresh reads afresh)
+    // only another terminal app there: an update would not help
     act(() => root.unmount());
     root = createRoot(host);
     act(() => resetPutInTerminalReads());
-    env.panes = { a: { hosts: [{ kind: "orca", stream: true, control: true, new_tab: true, workspaces: [], tabs: [], panes: [] }] }, b: home([]) };
+    env.panes = { a: home([]), b: home([]) };
     await draw(agentChat);
-    await press();
+    env.panes = { a: { hosts: [{ kind: "orca", stream: true, control: true, new_tab: true, workspaces: [], tabs: [], panes: [] }] }, b: home([]) };
+    const later2 = vi.spyOn(Date, "now").mockReturnValue(now + 20_000);
+    try {
+      await press();
+    } finally {
+      later2.mockRestore();
+    }
     expect(notice.textContent).toContain(t("chat-putinterminal.unable", { computer: "Server" }));
   });
 
