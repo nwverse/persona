@@ -705,12 +705,22 @@ Code that moves takes its lines along. A change that moves a package's files wit
 `python3 scripts/test/name_freezes.py moves`: from git's renames of `.go` files under `server/` since its merge base
 with `origin/main`, it puts the packages a frozen one's files went to in `undeclared.txt` in its place, renames the
 moved imports in `legacy_edges.txt`, and sets the counts of the packages files moved between to their counts now,
-provided their total has not risen; a waiting allowance of a package that is gone goes to the package most of its
-files went to. With a base, the packages files moved between are held together: their total no higher than at the
-merge base, their lines' room no more than it was, and a name the merge base's lists lack passes only as one a move
-carried. A move that also adds a record
-therefore still fails. The failures of a moved package whose lines were not carried name the command, and a legacy
-core that moves is renamed in `legacyCores` in the same change.
+provided their total has not risen beyond what the move carried (below); a waiting allowance of a package that is
+gone goes to the package most of its files went to. With a base, the packages files moved between are held
+together: their total no higher than at the merge base, their lines' room no more than it was, and a name the merge
+base's lists lack passes only as one a move carried. A record a move exports is carried too, since code that leaves a
+package must export what the package still uses (#23574): a struct type one of those packages declared with an
+unexported name or no exported field that another declares now as a record, named alike (`Foo` for `foo`, its fields
+renamed or not) or, in a file git renamed, with the same fields, while no copy stays (the type under its name, a
+function's with its fields, or one the moved file keeps under another name). The records a move unexports the same way
+take as many off, so the total rises by the move's net exports only and gives no room for a new record: any other
+record fails, named as new, unless the change removes as many (a removal makes room, as it always did). The merge
+gate holds the group to the same carry (#23961): `scripts/ci/changed_ratchets.py`, run by `scripts/hooks/merge-pr.sh`
+from its own clone, has that clone's archguard (`TestDomainCarry`, the same `domainrules` code) count the moved
+packages' files at the base and as the merge leaves them; their record lines may rise by what the moves carried, their
+count may not pass the base's and that, and they take no new allowance, so a change cannot relax the check with its
+own code. The failures of a moved package whose lines were not carried name the command, and a legacy core that moves
+is renamed in `legacyCores` in the same change.
 
 The day the rules landed, the open PRs' additions to the record and named-primitive counts became allowances,
 `<key> <rule> <Type> #PR ...`, each naming the type a PR adds. An allowance adds one to its count's limit only while
@@ -1385,6 +1395,17 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   `TestComponentTestEntriesOnlyShrink` and `TestComponentTestEntriesAreNotCalledInProduction` hold them the same way:
   the knowledge base's `Request`, `Event`, `RPCRequest` and `End` (#22702), which go once the root's tests ask the
   kernel (`Registry.Answer`, `Event`, `Stopped`) or move into the component.
+- **The models component** is `assistant/models` (#23574): the model configuration and profiles, the launchers and
+  their health, fit and repair, the execution channels and declarations, key rotation and the launch catalog, moved
+  with the same codemod (`server/scripts/assistant_extract/models.map` has the replay command). Its state (the model
+  configuration, the launcher and purpose health books, the model picks, the execution channels) is the component's;
+  the root reaches it through `s.models()` (`models_wire.go`, with its `Host`), which makes it for a `Service` a test
+  builds as a literal too. It still registers its routes itself through `Host.Handle`, as they were before the move.
+  The root's integration tests of these clusters stay in the root while they build a `Service`; the hooks they seed and
+  read its state through, and the two rediscovery waits the root's `TestMain` shortens, are its `hooks.go`. The 147
+  tests of those clusters that need no root production code are internal tests of the component, so a change to it
+  runs them without compiling the root package; the key rotation's take their own database (`dbtest`) in the
+  component's own `TestMain`.
 
 - **The ratchet**: `TestAssistantRootOnlyShrinks` (`server/internal/archguard/assistant_root_test.go`) counts the root
   package from its source, every file whatever its build constraints, against

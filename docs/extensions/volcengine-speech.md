@@ -83,6 +83,34 @@ owner turns everything on in one place and the switch can never disagree with Re
 - `meeting.transcription_choice` (`assistantwire.MeetingTranscriptionChoose`) is the manager's call to the assistant in its process,
   not on the extensions' allowlist.
 
+## Recommending it
+
+Where meetings are started without a speech service (#23457), the web and the iPhone recommend this extension with three short
+steps and one button. The hub decides it (`server/internal/extmgr/speech_setup.go`, full credentials only; the wire shape is
+`schema/wire/speech-setup.schema.json`, fixtures in `spec/fixtures/speech-setup`):
+
+- `GET /api/v1/extensions/-/speech-setup` answers `SpeechSetup`. `meetings.ready` is the assistant's `meeting_transcription_ready`,
+  read over `meeting.transcription_choice` (its `ready`). `calls.ready`: a voice extension runs with an upstream.
+- `meetings.offer`, only while not ready. With no key saved: the steps (turn the speech service on in the console, copy the API key,
+  paste it), the first two with the console page they happen on, a button that asks for the key (`asks_key`, `key_title`), and a
+  `note` saying where the audio goes. With a key saved and meetings on another service: no steps and a button that asks for nothing.
+  Nothing once meetings use this extension with a key (then it is set up but failing, and the meeting's own words say why), and
+  nothing in a build without it.
+- The button posts `POST /api/v1/extensions/-/speech-setup/meetings` `{key?}`, which turns the extension on when it is off, waits for
+  the program to run (at most 30 s), saves the key with the same check as Settings (a refused key is not saved: `check_failed` with
+  what to do), and turns on **Use for Meeting Transcription** ("One switch"), then answers `SpeechSetup` again (after waiting at most
+  5 s for the assistant to find the hub ready). Saving the key from the meeting's steps means using it for meetings, so the steps
+  and the note say so instead of a second confirmation; the switch in the extension's settings turns it off again.
+- `calls.offer`, only while no voice extension can take a call and the built-in voice extension is in this build: the same steps
+  (the third says calls work right away) and key while this extension has no new-console key; a button that asks for nothing while
+  it has one and either it or the voice extension is off; nothing once both are on with it. Its button posts
+  `POST /api/v1/extensions/-/speech-setup/calls` `{key?}`: this extension on, the key saved with its check, then the built-in voice
+  extension on, which takes the key as its upstream ("Relation to #1229"); it waits at most 5 s for the voice extension to run. With
+  the old console's App ID set it refuses (409 `old_console`, saying to clear App ID first): that token is not a realtime key. The
+  note says what is said in a call goes to Volcengine; switching this extension off ends that.
+- The words come in the request's language (`hub-volc_extension.setup_*`). The console links open Volcengine's pages directly, so the
+  steps do not depend on its menu names.
+
 ## Connection test
 
 - **Saving a key or the settings** runs `settings.check` on the settings about to be saved: one recognition session given 0.6 s of
@@ -198,10 +226,12 @@ The iPhone's use of it (a meeting answer said in this voice before the voice ext
 
 ## Relation to #1229
 
-#1229 is Volcengine's full-duplex realtime dialogue (Seeduplex) as an upstream of the voice extension: calls and meeting calls. This
-extension does one-way speech only and never touches the voice extension. The new console's one key covers recognition, synthesis and
-Seeduplex: when #1229 is built, the voice extension's Volcengine dialect should take the key saved here, handed over by the manager as
-a quota gateway's key reaches the voice extension today, so the owner enters it once.
+#1229 is Volcengine's full-duplex realtime dialogue (Seeduplex) as an upstream of the voice extension: calls and meeting calls.
+The new console's one key covers recognition, synthesis and Seeduplex, so the voice extension takes the key saved here: while this
+extension is on with a new-console key, the manager hands it to the built-in voice extension as the `volc` upstream
+(`PERSONA_VOICE_VOLC_CONFIG`, [voice.md](../assistant/voice.md) "5.11 Volcengine upstream"), and a call connects with nothing else set
+up. An old console's App ID gives no upstream (its Access Token is not a realtime key). Saving another key, switching this extension
+off or on, or setting an App ID restarts the voice extension with what it now has. This extension itself still does one-way speech only.
 
 ## Privacy
 
@@ -231,5 +261,9 @@ a quota gateway's key reaches the voice extension today, so the owner enters it 
   and handed over, the transcription's `/info`, speech through the apps' forward, the page's title in the request's language, the switch
   and the assistant's choice.
 - `server/internal/assistant` `TestMeetingTranscriptionChoice`.
+- `server/internal/extmgr` `TestSpeechSetupMeetingsOffer`, `TestSpeechSetupCallsOffer`, `TestSpeechSetupWithoutAssistantAndForExtensions`: the offer as the
+  extension and the choice change, in the request's language; the button's route (no key, a refused key, a key, turning it on
+  for meetings); both routes refused to extension tokens; `server/internal/extwire`
+  `TestSpeechSetupRoundTrip`: the fixtures.
 - Nothing here calls the real service. A real check (latency, errors, which contribution transcribed) is done on a device once the owner
   has saved a key.

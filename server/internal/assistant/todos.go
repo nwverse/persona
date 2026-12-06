@@ -281,6 +281,7 @@ type todoBook struct {
 	todos               map[string]*Todo
 	childrenByTodo      todoMembership
 	closedByRelation    todoMembership
+	byWorkIdentity      todoMembership
 	deletedRequestGates map[string]bool
 	activeBySession     map[[2]string]string        // (machine_id, session_id) -> the open todo it works for
 	refusedResumes      map[resumeAttempt]time.Time // pending manual-resume decisions, scoped to this binding
@@ -525,7 +526,7 @@ func (s *Service) loadTodosLocked(ctx context.Context) error {
 		}
 	}
 	b.todos = tmap
-	b.childrenByTodo, b.closedByRelation = nil, nil
+	b.childrenByTodo, b.closedByRelation, b.byWorkIdentity = nil, nil, nil
 	for _, todo := range tmap {
 		b.indexTodoLocked(todo, true)
 	}
@@ -2359,6 +2360,16 @@ func (s *Service) linkTodoAgent(ctx context.Context, todoID, mid, sid, title, cw
 // linkTodoAgentOfDoneTask links the agent of a task that started while the user finished it, to that done todo: the
 // task keeps the agent (and shows it) instead of the start reading as failed, and the close loop (tasks_close.go)
 // retires it. Unlike linkTodoAgent, a finished todo is not refused.
+// newLinkedTodo files a quiet to-do with no conversation, title and notes, and links agent session sid on machine to
+// it (a launcher repair's): its id, "" when it could not be filed.
+func (s *Service) newLinkedTodo(ctx context.Context, title, notes, machine, sid, cwd, agent string) (string, error) {
+	todo, err := s.newTodo(ctx, title, notes, "", "", true)
+	if err == nil {
+		err = s.linkTodoAgent(ctx, todo.ID, machine, sid, title, cwd, agent)
+	}
+	return todo.ID, err
+}
+
 func (s *Service) linkTodoAgentOfDoneTask(ctx context.Context, todoID, mid, sid, title, cwd, agent string, runs ...*db.TodoRun) error {
 	return s.linkTodoAgentWithSourceAllowingDone(ctx, todoID, mid, sid, title, cwd, agent, "", "manual", "", true, runs...)
 }

@@ -126,6 +126,7 @@ func (r *reading) legacyOwn() placement {
 	}
 	for _, row := range []func() (placement, bool){
 		r.runAsks,           // row 2
+		r.externalRunAsks,   // row 2, for a bound external run that waits on the owner
 		r.ownerDecides,      // row 3
 		r.stoppedUnfinished, // row 2's unattended-stop fallback; explicit owner asks keep their own reason
 		r.canWait,           // row 4
@@ -237,7 +238,7 @@ func (r *reading) outcome() (assistantwire.TodoReason, *assistantwire.TodoLine) 
 		f.DoneBy == doneByReview && f.Supervision != nil && f.Supervision.State == reviewCancelled
 	switch {
 	case f.StartError != "": // only a superseded failed start is closed with its error
-		return assistantwire.TodoReasonSuperseded, line(assistantwire.TodoLineKeySuperseded)
+		return assistantwire.TodoReasonSuperseded, line(assistantwire.TodoLineKeySuperseded, "todo_id", f.SupersededBy, "todo_title", f.SupersededByTitle)
 	case cancelled:
 		return assistantwire.TodoReasonCanceled, line(assistantwire.TodoLineKeyCanceled, "reason", cancelNote(f))
 	case f.DoneBy == doneByReported:
@@ -595,6 +596,29 @@ func (r *reading) canWait() (placement, bool) {
 	return placement{}, false
 }
 
+// externalRunAsks: the bound external run waits on the owner (#16160 status waiting), after the to-do's own runs'
+// asks. Needs you · agent_asks with the runner's summary as its line; the card itself is answered in the runner.
+// Like canonicalPlace, it reads the binding only while local execution is idle: a local run that works, starts or
+// runs in the background keeps the to-do in Working (row 5). The to-do's own open decision stays on the row, as on
+// every other Needs-you row (withOwnAsk).
+func (r *reading) externalRunAsks() (placement, bool) {
+	if !externalRunWaits(r.f) || r.localRunActive() {
+		return placement{}, false
+	}
+	p := r.at(assistantwire.TodoPhaseNeedsYou, assistantwire.TodoListSectionNeedsYou, assistantwire.TodoReasonAgentAsks)
+	r.externalRunAsk(&p)
+	r.withOwnAsk(&p)
+	return p, true
+}
+
+// localRunActive: one of the to-do's own runs works, starts or runs in the background now (the legacy reading of a
+// local execution axis that is not idle).
+func (r *reading) localRunActive() bool {
+	return slices.ContainsFunc(r.runs, func(rn run) bool {
+		return rn.kind == runRunning || rn.kind == runPersona || rn.kind == runStarting || rn.kind == runBackground
+	})
+}
+
 // ---- row 5: someone works on it ----
 
 // working: Persona or an Agent works on it now, else a run starts, else one works in the background or the hub
@@ -863,7 +887,7 @@ func (r *reading) rest() placement {
 
 func (r *reading) markInactive(p *placement) {
 	f := r.f
-	failed := f.Canonical == nil && f.StartError != ""
+	failed := f.Canonical == nil && f.StartError != "" || f.Canonical != nil && f.Canonical.ExecutionState == "start_failed"
 	linked := slices.ContainsFunc(f.Agents, func(a Agent) bool { return a.DismissedAt == nil })
 	if f.Unreached || !failed && (f.Kind == kindConcern || !linked && f.Origin == "") {
 		return
