@@ -1419,3 +1419,11 @@ links in personal-verification asks, recovery from the durable review, delegated
 projection. Reuse the visual-evidence link value and validation, then retain the list at each existing boundary.
 Keep the legacy primary URL for older clients; test accepted conclusions, accepted personal checks, owner decisions
 and both task-bound and taskless escalation. A renderer test alone cannot prove the tool input reached those cards.
+
+## A lagging summary can hold a failed-start wake after the owner finishes (#24157)
+
+Antigravity can report an unknown session status while its summary catches up with the transcript. A gate that saw
+the owner's turn working otherwise waits for an explicit stop or its safety deadline. A failed-start digest can use
+the companion's non-steering send once that turn was seen working and its status becomes unknown. The companion
+starts an idle session or queues the input behind its active turn. New owner input and ordinary relays still use
+the owner-turn gate. Once a turn is known idle, failed-start recovery can proceed during the owner's presence window.

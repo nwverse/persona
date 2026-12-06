@@ -111,6 +111,15 @@ describe("the settings search's index", () => {
     }
   });
 
+  it.each(languages)("finds the browser extension download and setup under Devices in $lang", ({ lang, t, searchSettings }) => {
+    const download = { en: "download", "zh-Hans": "下载", ja: "ダウンロード" };
+    for (const query of [t("settings-browser-extension.title"), download[lang as keyof typeof download], "chrome"]) {
+      expect(searchSettings(query).groups, query).toContainEqual(expect.objectContaining({
+        tab: "devices", anchor: "browser-extension", group: t("settings-browser-extension.title"),
+      }));
+    }
+  });
+
   it("reads the pages' row labels (the scan finds what it should)", () => {
     expect(labels).toEqual(expect.arrayContaining([
       "settings-assistantsettings.timezone", "settings-triagesettings.auto_continue", "settings-notifications.quiet",
@@ -294,6 +303,15 @@ describe("the settings search's index", () => {
       tab: "labs",
       anchor: "configuration-assistant-tasks-kernel-tasks_kernel",
       group: `${t("settings-labs.work_area")} › ${title}`,
+    }));
+  });
+
+  it.each(languages)("finds both the to-do detail and verification drawer trials in $lang", ({ t, searchSettings }) => {
+    expect(searchSettings(t("settings-labs.todo_detail_title")).groups).toContainEqual(expect.objectContaining({
+      tab: "labs", anchor: "todo-detail-layout-lab",
+    }));
+    expect(searchSettings(t("settings-labs.verify_drawer_title")).groups).toContainEqual(expect.objectContaining({
+      tab: "labs", anchor: "verify-drawer-lab",
     }));
   });
 
