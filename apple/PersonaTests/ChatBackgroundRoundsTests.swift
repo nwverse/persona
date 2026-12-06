@@ -271,6 +271,34 @@ import PersonaWire
         #expect(build([input, narration(2)], open: [fold.line.id]).contains { if case .supervisionInput = $0.content { true } else { false } })
     }
 
+    // MARK: A finished reply (#10440) and the main conversation's supervision (#22931, #24154)
+
+    private func supervisionDigest(_ seq: Int = 1) -> Item {
+        var input = item(seq, role: "user", text: "Synthetic supervision digest")
+        input.injected = Injected(kind: "system", state: "supervise", line: "Synthetic supervision", level: "triage")
+        return input
+    }
+
+    /// The main conversation's supervision round ends with a reply and no finish receipt: it stays folded, its digest
+    /// unshown, since only an explicit promotion shows such a round there, as on the web (#22931).
+    @Test func mainSupervisionRoundWithAReplyButNoReceiptStaysFolded() throws {
+        let items = [supervisionDigest(), item(2)]
+        let fold = try #require(folded(build(items)))
+        #expect(fold.source == nil)
+        #expect(!build(items).contains { if case .supervisionInput = $0.content { true } else { false } })
+    }
+
+    /// Outside the main conversation the same round's final reply shows it (#10440).
+    @Test func aLeaderConversationShowsASupervisionRoundsFinalReply() {
+        #expect(folded(build([supervisionDigest(), item(2)], main: false)) == nil)
+    }
+
+    /// A background round with a source ends with a reply and no receipt: the reply shows, in the main conversation
+    /// too (#10440).
+    @Test func aSourcedBackgroundRoundsFinalReplyShowsInTheMainConversation() {
+        #expect(folded(build([relayed(1), item(2)])) == nil)
+    }
+
     // MARK: Needs You
 
     private func task(_ id: String) -> ActionTrayContent.Row { .entry(.task(id: id, status: .needsYou, agents: 1)) }
