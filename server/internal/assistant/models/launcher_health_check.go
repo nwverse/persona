@@ -802,6 +802,15 @@ func (c *Component) SignedInStandIn(ctx context.Context, machine, name string, l
 	return ""
 }
 
+// SignedInSince reports whether launcher on machine is known to work after since: its latest record is a pass recorded
+// at or after since (a round's or a Test's check; for a signed-out native channel the rounds check it whether launcher
+// health is on or not, #24277). It tells a task whose start was refused as signed out (claude_not_logged_in,
+// codex_not_logged_in) at since that starting it again can help now (#24265). No record, or an older one: false.
+func (c *Component) SignedInSince(ctx context.Context, machine, launcher string, since time.Time) bool {
+	r, ok := c.LauncherHealth(ctx, machine, launcher)
+	return ok && r.State == HealthOK && !r.CheckedAt.Before(since)
+}
+
 // SignedInDefaultHere is New Agent's default on machine m when def, the default the configuration runs with no pick,
 // is a launcher a sign-in check found signed out there: SignedInStandIn of shown (the picker's launchers), with its own
 // model and effort, as the start runs it. def as it is otherwise.
