@@ -3,7 +3,7 @@
 Use `model` on the View, `$expr` in bindable fields, and `control_bar` or `Action.set` for local changes with
 no hub round trip. A `View.model` JSON object can contain up to 32 KB (32,768 UTF-8 bytes), 128 keys total across
 all objects, and arrays of up to 256 elements. Containers can nest to depth four, counting the root as one.
-Use finite numbers, strings up to 2,000 characters, booleans, and null at the leaves.
+Keys are 1–128 characters. Use finite numbers, strings up to 2,000 characters, booleans, and null at the leaves.
 
 ## Bindings
 
@@ -53,10 +53,10 @@ and color for the same part, choose one.
 
 | Component or action | Contract |
 | --- | --- |
-| `control_bar` | Set `bind` to the model key. `kind: "pills"` takes 2–8 `options` with a `label` and scalar `value` (string, number, or boolean). `kind: "slider"` takes numeric `min`, `max`, positive `step`, and optional `unit`. Provide a starting value among the options or within the slider range. |
-| `Action.set` | Map 1–16 model keys to scalars or expressions. It is exclusive of `reply`, `open`, `push`, and `pop` and cannot use `confirm` or `submit`. Local changes leave the card's persistent reply available. |
+| `control_bar` | Set `bind` to a model key of 1–64 characters. `kind: "pills"` takes 2–8 `options` with a 1–40 character `label` and a scalar `value` (string, number, or boolean). `kind: "slider"` takes finite numbers with `min` less than `max`. An optional `step` must be positive and finite. `unit` is optional and allows up to 16 characters. Provide a starting value among the options or within the slider range. |
+| `Action.set` | Map 1–16 model keys (1–64 characters each) to scalars or expressions. It is exclusive of `reply`, `open`, `push`, and `pop` and cannot use `confirm` or `submit`. Local changes leave the card's persistent reply available. |
 | `Action.reply` | Use `values` for at most eight string values or bindings returning strings. Use `fmt` or `fixed` to return numbers as strings. |
-| `formula` | Give 1–32 `terms` with `kind` of `symbol`, `op`, `value`, `fraction`, or `group`. Use `text` for the leaf terms and optional `sub` or `sup`. Fractions use `num` and `den`; groups use `children` (up to 16 terms per nested array and depth eight). |
+| `formula` | Give 1–32 `terms` with `kind` of `symbol`, `op`, `value`, `fraction`, or `group`. Leaf terms require `text` and can use `sub` or `sup`. Fractions require non-empty `num` and `den`, and groups require non-empty `children`. Use up to 16 terms per nested array and depth eight. |
 | `cell_strip` | Give 1–64 cells to show a byte sequence, lanes, or a proportional split. Each cell needs a `label` and can carry `id`, `value`, `width_ratio`, `active`, and a semantic color. |
 | `matrix_grid` | Give 1–16 `columns` and 1–256 cells in row-major order. Optional `row_labels` and `col_labels` each allow 16 entries. Use the same cell shape as a strip. |
 

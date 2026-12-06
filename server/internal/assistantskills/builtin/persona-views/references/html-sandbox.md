@@ -1,8 +1,8 @@
 # HTML sandbox
 
-Use an `html` component only when the platform declares HTML support and declarative UI v14 cannot express the
-custom canvas, SVG, or spatial layout. HTML is forbidden in sensitive contexts. When support is unavailable,
-use a declarative view or plain text.
+Use an `html` component for a known non-sensitive context only when the platform declares HTML support and
+declarative UI v14 cannot express the custom canvas, SVG, or spatial layout. In sensitive or unclassified
+contexts, use a declarative view or plain text.
 
 ## Appearance
 

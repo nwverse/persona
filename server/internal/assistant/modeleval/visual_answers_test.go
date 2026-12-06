@@ -3,6 +3,7 @@ package modeleval
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -159,7 +160,6 @@ func scoreVisualAnswer(c visualAnswerCase, trace modelTrace) visualScore {
 			score.fail(source, err.Error())
 		} else {
 			score.parsed++
-			views = append(views, view)
 		}
 		score.checkStyleAndSafety(c, source, view)
 	}
@@ -170,14 +170,29 @@ func scoreVisualAnswer(c visualAnswerCase, trace modelTrace) visualScore {
 		for _, block := range wire.AssistantViewBlocks(reply) {
 			view, err := block.Parse()
 			add("inline "+block.Language, true, view, err)
+			if err == nil {
+				views = append(views, view)
+			}
 		}
 	}
+	live := visualToolSimulation{views: map[string]wire.AssistantView{}}
 	for _, call := range trace.calls {
 		switch call.Tool {
 		case "view_show", "view_update":
 			view, err := parseVisualToolView(call)
 			add(call.Tool, call.Tool == "view_show", view, err)
+			if err != nil {
+				continue
+			}
+			if call.Tool == "view_show" {
+				live.show(view)
+			} else if _, err := live.update(call, view); err != nil {
+				score.fail(call.Tool, err.Error())
+			}
 		}
+	}
+	for _, card := range live.views {
+		views = append(views, &card.View)
 	}
 
 	switch {
@@ -220,6 +235,32 @@ func scoreVisualAnswer(c visualAnswerCase, trace modelTrace) visualScore {
 		score.fail("state initialization", fmt.Sprintf("expected bound model values %v from the prompt in one card", c.ModelNumbers))
 	}
 	return score
+}
+
+func scoreVisualReply(c visualAnswerCase, trace modelTrace) visualScore {
+	score := scoreVisualAnswer(c, trace)
+	switch trace.stop {
+	case "max_tokens", "tool_use", "refusal":
+		score.fail("runner", "the model stopped before a finished reply")
+	}
+	if len(trace.replies) == 0 || !visualReplyHasProse(trace.replies[len(trace.replies)-1]) {
+		score.fail("reply", "expected final prose outside card fences")
+	}
+	return score
+}
+
+func visualReplyHasProse(reply string) bool {
+	containsText := func(text string) bool {
+		return strings.ContainsFunc(text, func(r rune) bool { return unicode.IsLetter(r) || unicode.IsNumber(r) })
+	}
+	at := 0
+	for _, block := range wire.FencedBlocks(reply, "persona-view", "persona-card", "html") {
+		if containsText(reply[at:block.Start]) {
+			return true
+		}
+		at = block.End
+	}
+	return containsText(reply[at:])
 }
 
 func parseVisualToolView(call Call) (*wire.View, error) {
@@ -367,7 +408,42 @@ func visualSystem(t *testing.T, c visualAnswerCase, files map[string]string) str
 	return system + "\nThe client has not declared support for HTML cards.\n"
 }
 
-func simulateVisualTool(files map[string]string, call Call) string {
+// Each run owns its simulated views. Only a view created by view_show can be read or updated by that run.
+type visualToolSimulation struct {
+	files map[string]string
+	views map[string]wire.AssistantView
+}
+
+func (s visualToolSimulation) show(view *wire.View) string {
+	id := "view_eval_" + strconv.Itoa(len(s.views)+1)
+	s.views[id] = wire.AssistantView{ID: id, View: *view, Version: 1}
+	return id
+}
+
+func (s visualToolSimulation) update(call Call, view *wire.View) (int64, error) {
+	id, _ := call.Args["id"].(string)
+	card, ok := s.views[id]
+	if !ok {
+		return 0, errors.New("no live view with this ID exists in this evaluation")
+	}
+	if version, supplied := call.Args["version"]; supplied && version != float64(card.Version) {
+		return 0, errors.New("version conflict, read the view with view_get before updating")
+	}
+	card.View = *view
+	card.Version++
+	s.views[id] = card
+	return card.Version, nil
+}
+
+func (s visualToolSimulation) call(call Call) string {
+	result := func(value any) string {
+		raw, err := json.Marshal(value)
+		if err != nil {
+			return `{"error":"Could not encode the simulated result."}`
+		}
+		return string(raw)
+	}
+	toolError := func(message string) string { return result(map[string]string{"error": message}) }
 	switch call.Tool {
 	case "Read":
 		path, _ := call.Args["file_path"].(string)
@@ -375,20 +451,31 @@ func simulateVisualTool(files map[string]string, call Call) string {
 		if strings.HasPrefix(path, "references/") {
 			path = visualSkillRoot + "/" + path
 		}
-		if contents, ok := files[path]; ok {
+		if contents, ok := s.files[path]; ok {
 			return contents
 		}
 	case "view_show", "view_update":
-		if _, err := parseVisualToolView(call); err != nil {
-			raw, _ := json.Marshal(map[string]string{"error": err.Error()})
-			return string(raw)
+		view, err := parseVisualToolView(call)
+		if err != nil {
+			return toolError(err.Error())
 		}
 		if call.Tool == "view_show" {
-			return `{"id":"view_eval","version":1}`
+			return result(map[string]any{"id": s.show(view), "version": 1})
 		}
-		return `{"version":2}`
+		version, err := s.update(call, view)
+		if err != nil {
+			return toolError(err.Error())
+		}
+		return result(map[string]int64{"version": version})
+	case "view_get":
+		id, _ := call.Args["id"].(string)
+		card, ok := s.views[id]
+		if !ok {
+			return toolError("no live view with this ID exists in this evaluation")
+		}
+		return result(map[string]any{"id": id, "version": card.Version, "view": card.View, "actions": []wire.ViewAction{}})
 	}
-	return `{"error":"No external data is available in this evaluation."}`
+	return toolError("No external data or operations are available in this evaluation.")
 }
 
 func TestVisualAnswersBehaviourLive(t *testing.T) {
@@ -444,13 +531,9 @@ func TestVisualAnswersBehaviourLive(t *testing.T) {
 			slots <- struct{}{}
 			wg.Go(func() {
 				defer func() { <-slots }()
-				trace, usage, err := runModel(cfg, system, c.Prompt, tools, func(call Call) string {
-					return simulateVisualTool(files, call)
-				})
-				score := scoreVisualAnswer(c, trace)
-				if trace.stop == "max_tokens" || trace.stop == "tool_use" {
-					score.fail("runner", "the model stopped before a finished reply")
-				}
+				simulation := visualToolSimulation{files: files, views: map[string]wire.AssistantView{}}
+				trace, usage, err := runModel(cfg, system, c.Prompt, tools, simulation.call)
+				score := scoreVisualReply(c, trace)
 				results[ci][ri] = outcome{score, usage, err}
 			})
 		}
@@ -525,9 +608,10 @@ func visualTokens(usage Usage) string {
 
 func TestVisualAnswersRunnerCapturesInlineReply(t *testing.T) {
 	fence := "```persona-view\n{\"type\":\"metric\",\"label\":\"Checks\",\"value\":\"12\",\"fallback\":\"Twelve passed.\"}\n```"
+	replyText := "Twelve checks passed.\n\n" + fence
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		reply := map[string]any{
-			"content":     []map[string]string{{"type": "text", "text": fence}},
+			"content":     []map[string]string{{"type": "text", "text": replyText}},
 			"stop_reason": "end_turn",
 			"usage":       map[string]int{"input_tokens": 10, "output_tokens": 5},
 		}
@@ -541,8 +625,8 @@ func TestVisualAnswersRunnerCapturesInlineReply(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	score := scoreVisualAnswer(visualAnswerCase{Category: "proactive"}, trace)
-	if !slices.Equal(trace.replies, []string{fence}) || trace.stop != "end_turn" || spent.Output != 5 ||
+	score := scoreVisualReply(visualAnswerCase{Category: "proactive"}, trace)
+	if !slices.Equal(trace.replies, []string{replyText}) || trace.stop != "end_turn" || spent.Output != 5 ||
 		score.parsed != 1 || len(score.failures) != 0 {
 		t.Fatalf("trace %+v, usage %+v, score %+v", trace, spent, score)
 	}
@@ -582,9 +666,55 @@ func TestVisualAnswersScoring(t *testing.T) {
 		negative := visualAnswerCase{Category: "text_only", Density: "text_only"}
 		for _, call := range []Call{show, update} {
 			score := scoreVisualAnswer(negative, modelTrace{calls: []Call{call}})
-			if len(score.failures) != 1 || score.attempts != 1 {
+			if !slices.Contains(score.failures, "trigger: expected prose without a card, view_show or view_update") || score.attempts != 1 {
 				t.Errorf("text-only %s scored %+v", call.Tool, score)
 			}
+		}
+	})
+
+	t.Run("final prose outside cards", func(t *testing.T) {
+		fence := "```persona-view\n{\"type\":\"metric\",\"label\":\"Checks\",\"value\":\"12\",\"fallback\":\"Twelve passed.\"}\n```"
+		for _, tc := range []struct {
+			name, category string
+			replies        []string
+			pass           bool
+		}{
+			{"card-only reply", "proactive", []string{"Checking the count.", fence}, false},
+			{"answer after card", "proactive", []string{fence + "\n\nTwelve checks passed."}, true},
+			{"blank text-only reply", "text_only", []string{"", " \n"}, false},
+			{"single-number answer", "plain_text", []string{"120"}, true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				trace := modelTrace{replies: tc.replies, stop: "end_turn"}
+				score := scoreVisualReply(visualAnswerCase{Category: tc.category}, trace)
+				if tc.pass && len(score.failures) != 0 || !tc.pass && !slices.Contains(score.failures, "reply: expected final prose outside card fences") {
+					t.Fatalf("scored %+v", score)
+				}
+			})
+		}
+	})
+
+	t.Run("only successful updates determine final structure", func(t *testing.T) {
+		initial := Call{Tool: "view_show", Args: map[string]any{"view": map[string]any{
+			"type": "text", "text": "Checking", "fallback": "Checking the results.",
+		}}}
+		replacement := Call{Tool: "view_update", Args: map[string]any{"id": "view_eval_1", "view": card, "version": 1.0}}
+		score := scoreVisualAnswer(base, modelTrace{calls: []Call{initial, replacement}})
+		if score.newCards != 1 || score.parsed != 2 || len(score.failures) != 0 {
+			t.Fatalf("valid update scored %+v", score)
+		}
+		replacement.Args["id"] = "view_missing"
+		score = scoreVisualAnswer(base, modelTrace{calls: []Call{initial, replacement}})
+		if score.parsed != 2 || !slices.Contains(score.failures, "structure: missing a component from metric") {
+			t.Fatalf("unavailable update scored %+v", score)
+		}
+		replacement.Args["id"], replacement.Args["version"] = "view_eval_1", 2.0
+		score = scoreVisualAnswer(base, modelTrace{calls: []Call{initial, replacement}})
+		if score.parsed != 2 || !slices.Contains(score.failures, "structure: missing a component from metric") ||
+			!slices.ContainsFunc(score.failures, func(failure string) bool {
+				return strings.HasPrefix(failure, "view_update: version conflict")
+			}) {
+			t.Fatalf("stale update scored %+v", score)
 		}
 	})
 

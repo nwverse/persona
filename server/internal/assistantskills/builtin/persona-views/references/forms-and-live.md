@@ -14,12 +14,13 @@ component `key` are each unique. Preserve stable keys when updating.
 | Action | Behavior |
 | --- | --- |
 | `reply: "text"` | Return text to this conversation. Set `submit: true` to send this page's form fields too. |
-| `open: "target"` | Open an `https://` URL or a system-provided `persona://` session, task, knowledge-base, or file link inside the app. |
+| `open: "target"` | Ask the host to open an `https://` URL or a system-provided `persona://` session, task, knowledge-base, or file link. |
 | `push: {"page": "details"}` | Open the named View from the root `pages` map. The page contains its own `sections`. |
 | `pop: true` | Return to the previous card page. |
 | `set: {"quantity": 2}` | Change local model state without sending a reply. |
 
-Choose one action mode. Add a `confirm` string to request native confirmation before a reply or open.
+Choose one action mode. Add a `confirm` string to request confirmation before sending a reply. Web clients
+open declarative links immediately, so use `open` only for destinations that can open without card confirmation.
 Each card allows one persistent `reply`. Create another card for the next decision round.
 
 ```persona-view
