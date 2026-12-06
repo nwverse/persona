@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -215,6 +216,7 @@ func (s *Service) sessionMCPToolsVisible(ctx context.Context, machine, session s
 			tools = append(tools, s.externalSourceTools(ctx, machine, session)...)
 			tools = append(tools, s.externalWatchTools(ctx, machine, session)...)
 			tools = append(tools, s.homeTerminalTools(ctx, machine, session)...)
+			tools = append(tools, s.inboxReconcileTools(ctx, machine, session)...)
 			tools = exttools.FilterMainSpace(s.guardTools(ctx, machine, session, tools), s.ext, s.agentCallerSpace(ctx, machine, session))
 			tools = append(tools, s.spaceTools(ctx, machine, session)...) // space_state_update (track_space_md.go)
 		}
@@ -222,7 +224,12 @@ func (s *Service) sessionMCPToolsVisible(ctx context.Context, machine, session s
 			if s.agentKnowledgeAllowed(ctx, machine, session) {
 				tools = append(tools, toolsNamed(agentKnowledgeToolNames)...)
 			}
-			tools = append(tools, s.leaderTools(ctx, machine, session)...)
+			if lt := s.leaderTools(ctx, machine, session); len(lt) > 0 {
+				tools = append(tools, lt...)
+				if t, ok := s.moduleToolIfAvailable(ctx, modapi.SecondOpinionToolName); ok {
+					tools = append(tools, t)
+				}
+			}
 			tools = append(tools, s.spawnTools(ctx, machine, session)...)
 		}
 		cfg := s.a2aConfig(ctx)
@@ -398,6 +405,17 @@ func (s *Service) mcpCallWithOrigin(ctx context.Context, machine, session, name 
 	}
 	if !assistant && name == "task_review" {
 		return s.leaderTaskReview(ctx, machine, session, args)
+	}
+	if !assistant && name == modapi.SecondOpinionToolName {
+		if _, _, ok := s.leaderTask(ctx, machine, session); ok {
+			if out, err, ran := s.runModuleTool(ctx, machine, session, name, args); ran {
+				if err != nil {
+					return proto.TextResult(err.Error(), true)
+				}
+				return proto.TextResult(out, false)
+			}
+		}
+		return proto.TextResult("unknown tool "+name, true)
 	}
 	if !assistant && isDispatchTool(name) {
 		return s.dispatchTool(ctx, machine, session, name, args)
