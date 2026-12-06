@@ -89,6 +89,7 @@ type persistedSnapshot struct {
 type MemoryStore struct {
 	mu          sync.RWMutex
 	filePath    string
+	persist     func([]byte) error
 	state       persistedSnapshot
 	lastFlushed []byte
 }
@@ -116,6 +117,32 @@ func NewFileStore(path string) (*MemoryStore, error) {
 	if len(raw) > 0 {
 		if err := json.Unmarshal(raw, &s.state); err != nil {
 			return nil, fmt.Errorf("collab: decode store snapshot %s: %w", path, err)
+		}
+		ensureSnapshotMaps(&s.state)
+		s.state.SeqHighWater = scanSnapshotMaxSeq(s.state)
+		if encoded, err := json.Marshal(s.state); err == nil {
+			s.lastFlushed = encoded
+		}
+	}
+	return s, nil
+}
+
+// NewKVStore constructs a Store whose whole snapshot is kept as one value in an external key-value store (the
+// manager's settings table): load reads the last saved snapshot (nil or empty when there is none) and save writes a
+// new one. Every mutation saves before it returns; a failed save rolls the in-memory state back to the last snapshot
+// that was saved, exactly as the file-backed store does (#20562), so a reader never sees state that is not durable.
+func NewKVStore(load func() ([]byte, error), save func([]byte) error) (*MemoryStore, error) {
+	if load == nil || save == nil {
+		return nil, fmt.Errorf("%w: kv store needs load and save", ErrInvalidInput)
+	}
+	s := &MemoryStore{persist: save, state: emptySnapshot()}
+	raw, err := load()
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) > 0 {
+		if err := json.Unmarshal(raw, &s.state); err != nil {
+			return nil, fmt.Errorf("collab: decode kv store snapshot: %w", err)
 		}
 		ensureSnapshotMaps(&s.state)
 		s.state.SeqHighWater = scanSnapshotMaxSeq(s.state)
@@ -329,6 +356,19 @@ func (s *MemoryStore) restoreLocked() {
 }
 
 func (s *MemoryStore) flushLocked() error {
+	if s.persist != nil {
+		raw, err := json.Marshal(s.state)
+		if err != nil {
+			s.restoreLocked()
+			return err
+		}
+		if err := s.persist(raw); err != nil {
+			s.restoreLocked()
+			return err
+		}
+		s.lastFlushed = raw
+		return nil
+	}
 	if s.filePath == "" {
 		return nil
 	}

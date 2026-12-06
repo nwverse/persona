@@ -443,6 +443,16 @@ func (e *Engine) ListMembers(ctx context.Context, groupID collabwire.GroupID) ([
 	return e.store.ListMembers(ctx, groupID)
 }
 
+// ListRuns lists a group's runs, oldest first.
+func (e *Engine) ListRuns(ctx context.Context, groupID collabwire.GroupID) ([]collabwire.GroupRun, error) {
+	if _, ok, err := e.store.GetGroup(ctx, groupID); err != nil {
+		return nil, err
+	} else if !ok {
+		return nil, fmt.Errorf("%w: group %s", ErrNotFound, groupID)
+	}
+	return e.store.ListRunsByGroup(ctx, groupID)
+}
+
 // GetRun retrieves a GroupRun by ID.
 func (e *Engine) GetRun(ctx context.Context, runID collabwire.GroupRunID) (collabwire.GroupRun, error) {
 	r, ok, err := e.store.GetRun(ctx, runID)
