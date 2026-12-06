@@ -1220,6 +1220,8 @@ func (f *fakeHub) eventTypes() string {
 	return strings.Join(f.events, " ")
 }
 
+var overrideDB, overrideRepos = platformtest.OverrideDB, platformtest.OverrideRepos // store fakes' replacements (#24085)
+
 // memStore is platformtest.MemStore (settings kept as JSON, like Postgres does; no plans or feed, as a hub without a
 // database keeps those in memory, as Service does with no store) with the tables only the root package's tests need:
 // outside directions and channel admissions (testkit_channels_ext_test.go), written with the settings they come with.
@@ -1482,7 +1484,7 @@ func newServiceOnOpts(t testing.TB, f *fakeHub, st Store, opts Options) *Service
 // withSettings saves f.settings as s's own (none: s keeps what it has), and gives the hub's hello the fake model.
 func withSettings(t testing.TB, f *fakeHub, s *Service) *Service {
 	t.Helper()
-	t.Cleanup(s.stopReceiptRechecks)
+	t.Cleanup(func() { s.stopReceiptRechecks(); s.waitInboxTaskTerminal() })
 	s.handoffs = newFailingHandoffStore(nil, nil, nil)
 	installTestTrackKinds(s)
 	f.fakeModel(t)
