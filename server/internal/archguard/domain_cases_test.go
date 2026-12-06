@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -1098,6 +1099,121 @@ func TestDomainMovedExports(t *testing.T) {
 		"they exported, 1 of them allowed already:", "(count 6 > 5 together: 3 at the merge base and 2 the moves carried, 3 "+
 		"records they exported, 1 of them allowed already)", "6 now together") {
 		t.Errorf("an allowance kept beside the carried count, and a new record: %q", v.Failures)
+	}
+
+	// What the merge gate reads (Base.Carries, through TestDomainCarry): each group the moves connect, the rise
+	// TestDomainLayers lets its record lines take over the merge base's, and its count and the most it may count.
+	// Lines that take the rise pass, one more gives more room than the merge base's and fails; a new record adds
+	// nothing to the rise and takes the count past what it may be, as it fails TestDomainLayers; what the moves
+	// unexported takes one off; and an exported record the merge base allows already is not carried again.
+	carries := func(files map[string]string, b *domainrules.Base, lines string) []domainrules.GroupCarry {
+		t.Helper()
+		_, findings, counts := domainCase(t, files, nil)
+		pkgs, err := domainrules.LoadFiles(serverModule, merged(plantedKit(t), files))
+		if err != nil {
+			t.Fatal(err)
+		}
+		lists := domainrules.ParseLists("", undeclared, edges, lines)
+		got, err := b.Carries(domainrules.Measured(findings, counts), pkgs, lists)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	failingWith := func(v domainrules.Verdict, text string) bool {
+		return slices.ContainsFunc(v.Failures, func(f string) bool { return strings.Contains(f, text) })
+	}
+	group := []string{"internal/iphonectl", "internal/iphonectl/part"}
+	exported := []string{"B", "Cee", "E"}
+	const zed = "internal/iphonectl app-exported-record Zed #7\n"
+	unexportedA := tree("package part\n\ntype a struct{ Name string }\n\ntype w struct{ n int }\n", exportedB, nil)
+	for _, c := range []struct {
+		name  string
+		files map[string]string
+		base  *domainrules.Base
+		lines string // the lists now
+		then  int    // the merge base's record lines in the group: count lines and one for each allowance
+		want  domainrules.GroupCarry
+	}{
+		{"a move that exports", moved, base(moves...), carriedLines, 2,
+			domainrules.GroupCarry{Packages: group, Rise: 3, Exported: exported, Count: 5, Held: 5}},
+		{"a move and a new record", movedD, base(moves...), carriedLines, 2,
+			domainrules.GroupCarry{Packages: group, Rise: 3, Exported: exported, Count: 6, Held: 5, New: []string{"D"}}},
+		{"a move that unexports one", unexportedA, base(moves...), unexportedLines, 2, domainrules.GroupCarry{
+			Packages: group, Rise: 2, Exported: exported, Unexported: []string{"A"}, Count: 4, Held: 4}},
+		{"an allowance for an exported record", moved, allowBase, carriedLines, 3,
+			domainrules.GroupCarry{Packages: group, Rise: 2, Exported: exported, Paid: []string{"B"}, Count: 5, Held: 5}},
+		{"an allowance for an exported record, kept", movedD, allowBase, keptAllowance, 3, domainrules.GroupCarry{
+			Packages: group, Rise: 2, Exported: exported, Paid: []string{"B"}, Count: 6, Held: 5, New: []string{"D"}}},
+		{"a move that exports nothing", aMoved, base(aMoves...), baseline, 2,
+			domainrules.GroupCarry{Packages: group, Count: 2, Held: 2}},
+		// An allowance whose type is in neither tree gives the lines room, and the count none.
+		{"a waiting allowance", moved, baseOf(t, old, undeclared, edges, "internal/iphonectl app-exported-record 2\n"+
+			zed+coreLines, moves...), "internal/iphonectl/part app-exported-record 5\n" +
+			strings.Replace(zed, "internal/iphonectl ", "internal/iphonectl/part ", 1) + coreLines, 3,
+			domainrules.GroupCarry{Packages: group, Rise: 3, Exported: exported, Count: 5, Held: 5}},
+	} {
+		got := carries(c.files, c.base, c.lines)
+		if len(got) != 1 || !slices.Equal(got[0].Packages, c.want.Packages) || got[0].Rise != c.want.Rise ||
+			!slices.Equal(got[0].Exported, c.want.Exported) || !slices.Equal(got[0].Paid, c.want.Paid) ||
+			!slices.Equal(got[0].Unexported, c.want.Unexported) || got[0].Count != c.want.Count ||
+			got[0].Held != c.want.Held || !slices.Equal(got[0].New, c.want.New) {
+			t.Errorf("%s: carries %+v, want %+v", c.name, got, c.want)
+			continue
+		}
+		v := judge(t, c.files, undeclared, edges, c.lines, c.base)
+		if failingWith(v, "now together, above") != (c.want.Count > c.want.Held) {
+			t.Errorf("%s: TestDomainLayers on the count: %q", c.name, v.Failures)
+		}
+		for n, fails := range map[int]bool{c.then + c.want.Rise: false, c.then + c.want.Rise + 1: true} {
+			lines := "internal/iphonectl/part app-exported-record " + strconv.Itoa(n) + "\n" + coreLines
+			if v := judge(t, c.files, undeclared, edges, lines, c.base); failingWith(v, "gives room for") != fails {
+				t.Errorf("%s: lines that give room for %d: %q", c.name, n, v.Failures)
+			}
+		}
+	}
+	// Two moves that connect no packages are two groups, each with its own rise, count and allowances.
+	userMoves := append(domainrules.Moves([][2]string{{"internal/user/user.go", "internal/user/sub/user.go"}}), moves...)
+	userMoved := merged(movedD, map[string]string{"internal/user/sub/user.go": legacy["internal/user/user.go"]})
+	delete(userMoved, "internal/user/user.go")
+	userBase := baseOf(t, old, undeclared, edges, "internal/iphonectl app-exported-record 2\n"+allowB+coreLines, userMoves...)
+	if got := carries(userMoved, userBase, keptAllowance); len(got) != 2 || got[0].Rise != 2 || got[0].Held != 5 ||
+		!slices.Equal(got[1].Packages, []string{"internal/user", "internal/user/sub"}) || got[1].Rise != 0 ||
+		got[1].Count != 0 || got[1].Held != 0 {
+		t.Errorf("two groups: %+v", got)
+	}
+
+	// TestDomainCarry's files: the group's packages at the merge base and now, each with its baseline, and the renames
+	// in; carry.txt out.
+	dir := t.TempDir()
+	write := func(side string, files map[string]string, lines string) {
+		files = merged(files, map[string]string{"internal/archguard/testdata/domain_layers/baseline.txt": lines})
+		for rel, text := range files {
+			if !strings.HasPrefix(rel, "internal/iphonectl/") && !strings.HasPrefix(rel, "internal/archguard/") {
+				continue
+			}
+			path := filepath.Join(dir, side, filepath.FromSlash(rel))
+			if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, []byte(text), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	write("base", old, "internal/iphonectl app-exported-record 2\n"+allowB+coreLines)
+	write("merged", movedD, carriedLines)
+	renames := "internal/iphonectl/a.go\tinternal/iphonectl/part/a.go\n" +
+		"internal/iphonectl/b.go\tinternal/iphonectl/part/b.go\n"
+	if err := os.WriteFile(filepath.Join(dir, "renames"), []byte(renames), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeDomainCarry(dir, domainrules.Lists{}); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(filepath.Join(dir, "carry.txt")); err != nil ||
+		string(got) != "2\tinternal/iphonectl internal/iphonectl/part\tB Cee E\tB\t\t6\t5\tD\n" {
+		t.Errorf("carry.txt: %q, %v", got, err)
 	}
 }
 

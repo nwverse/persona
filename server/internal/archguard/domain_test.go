@@ -395,3 +395,86 @@ func TestDomainLayerNames(t *testing.T) {
 		write("self.counts", lines)
 	}
 }
+
+// domainCarry is for scripts/ci/changed_ratchets.py, which holds a merge's domain baseline with this trusted copy of
+// the rules, never the change's own (scripts/hooks/merge-pr.sh runs it from its clone). Given a directory,
+// TestDomainCarry reads base/ and merged/ under it, each a tree of the server's files as Load reads them (the .go files
+// of the packages a change moved files between, at the base and as the merge leaves them) with its
+// internal/archguard/testdata/domain_layers/baseline.txt, and renames (git's renames since the merge base,
+// "<old>\t<new>" per line, paths under server/). It writes carry.txt, a line per group of packages the moves connect
+// (domainrules.GroupCarry): "<rise>\t<packages>\t<exported>\t<paid>\t<unexported>\t<count>\t<held>\t<new>", each
+// list space-separated. The group's app-exported-record lines may rise by rise over the base's, and its count in the
+// merged tree may not pass held, as TestDomainLayers holds them. It checks nothing; without the flag it is skipped.
+var domainCarry = flag.String("domain-carry", "",
+	"write what the moves described in this directory carry in the record counts (scripts/ci/changed_ratchets.py)")
+
+func TestDomainCarry(t *testing.T) {
+	if *domainCarry == "" {
+		t.Skip("only with -domain-carry (scripts/ci/changed_ratchets.py)")
+	}
+	listDir, err := filepath.Abs("testdata")
+	if err != nil {
+		t.Fatal(err)
+	}
+	lists, err := domainrules.ReadLists(listDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeDomainCarry(*domainCarry, lists); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// writeDomainCarry is TestDomainCarry on dir; lists are the trusted lists, whose contracts decide which packages
+// count records. A tree is measured by its counts alone: the record names and counts the carry reads come from them.
+func writeDomainCarry(dir string, lists domainrules.Lists) error {
+	text, err := os.ReadFile(filepath.Join(dir, "renames"))
+	if err != nil {
+		return err
+	}
+	var renames [][2]string
+	for _, line := range strings.Split(string(text), "\n") {
+		if from, to, ok := strings.Cut(line, "\t"); ok {
+			renames = append(renames, [2]string{from, to})
+		}
+	}
+	moves := domainrules.Moves(renames)
+	read := func(side string) ([]*domainrules.Pkg, domainrules.Measure, domainrules.Lists, error) {
+		root := filepath.Join(dir, side)
+		baseline, err := os.ReadFile(filepath.Join(root, "internal", "archguard", domainListPaths[2]))
+		if err != nil {
+			return nil, domainrules.Measure{}, domainrules.Lists{}, err
+		}
+		pkgs, err := domainrules.Load(root, serverModule)
+		if err != nil {
+			return nil, domainrules.Measure{}, domainrules.Lists{}, err
+		}
+		idx := domainrules.NewIndex(serverModule, pkgs, lists.Contracts).WithBareIDs(lists.BareIDs)
+		counts, err := domainrules.Ratchets(pkgs, idx)
+		return pkgs, domainrules.Measured(nil, counts), domainrules.ParseLists("", "", "", string(baseline)), err
+	}
+	thenPkgs, then, thenLists, err := read("base")
+	if err != nil {
+		return err
+	}
+	nowPkgs, now, nowLists, err := read("merged")
+	if err != nil {
+		return err
+	}
+	structs, err := domainrules.MovedStructs(thenPkgs, moves)
+	if err != nil {
+		return err
+	}
+	base := &domainrules.Base{Measure: then, Lists: thenLists, Moves: moves, Structs: structs}
+	carries, err := base.Carries(now, nowPkgs, nowLists)
+	if err != nil {
+		return err
+	}
+	var out strings.Builder
+	for _, c := range carries {
+		out.WriteString(strings.Join([]string{strconv.Itoa(c.Rise), strings.Join(c.Packages, " "),
+			strings.Join(c.Exported, " "), strings.Join(c.Paid, " "), strings.Join(c.Unexported, " "),
+			strconv.Itoa(c.Count), strconv.Itoa(c.Held), strings.Join(c.New, " ")}, "\t") + "\n")
+	}
+	return os.WriteFile(filepath.Join(dir, "carry.txt"), []byte(out.String()), 0o644)
+}
