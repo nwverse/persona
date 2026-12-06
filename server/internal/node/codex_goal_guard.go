@@ -10,9 +10,11 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // Guarding a Codex goal's own continuation (docs/integrations/agent-goal.md "Stopping continuations while an Agent
@@ -39,6 +41,8 @@ var codexGoalPauseMinVersion = [3]int{0, 172, 0}
 
 // codexGoalTurnTail bounds how much of a rollout's end is read for its last turns.
 const codexGoalTurnTail = 4 << 20
+
+const codexGoalWaitRefresh = 5 * time.Second
 
 const (
 	goalGuardNone   = ""
@@ -191,15 +195,18 @@ type codexGoalGuards struct {
 }
 
 type codexGoalGuard struct {
-	size        int64
-	mtime       time.Time
-	running     bool
-	actedTurn   string // the finished turn the last step was typed for: one step per turn
-	pausedAfter string // the turn after which the guard paused the goal; "" when it did not
+	size          int64
+	mtime         time.Time
+	running       bool
+	checkedAt     time.Time
+	actedTurn     string // the finished turn the last step was typed for: one step per turn
+	actedAction   string
+	pausedAfter   string // the turn after which the guard paused the goal; "" when it did not
+	pausedForWait bool
 }
 
 // begin claims a look at session id's rollout: false when it has not changed since the last look or a look is running.
-func (g *codexGoalGuards) begin(id string, st os.FileInfo) bool {
+func (g *codexGoalGuards) begin(id string, st os.FileInfo, goalStatus string, canQuery bool) bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if g.sessions == nil {
@@ -210,10 +217,13 @@ func (g *codexGoalGuards) begin(id string, st os.FileInfo) bool {
 		s = &codexGoalGuard{}
 		g.sessions[id] = s
 	}
-	if s.running || s.size == st.Size() && s.mtime.Equal(st.ModTime()) {
+	now := time.Now()
+	refresh := canQuery && (goalStatus == proto.GoalActive || s.pausedForWait) && now.Sub(s.checkedAt) >= codexGoalWaitRefresh
+	if s.running || !refresh && s.size == st.Size() && s.mtime.Equal(st.ModTime()) {
 		return false
 	}
 	s.running, s.size, s.mtime = true, st.Size(), st.ModTime()
+	s.checkedAt = now
 	return true
 }
 
@@ -241,7 +251,7 @@ func (n *Node) guardCodexGoal(id, pane string, goal *proto.GoalInfo) {
 		return
 	}
 	st, err := os.Stat(path)
-	if err != nil || !n.goalGuard.begin(id, st) {
+	if err != nil || !n.goalGuard.begin(id, st, goal.Status, n.managerGoalWait.Load()) {
 		return
 	}
 	parent := n.firstPromptParent
@@ -258,27 +268,47 @@ func (n *Node) guardCodexGoal(id, pane string, goal *proto.GoalInfo) {
 
 // stepCodexGoalGuard reads the rollout's last turns and types /goal pause or /goal resume when codexGoalVerdict asks.
 func (n *Node) stepCodexGoalGuard(ctx context.Context, id, pane, path, goalStatus string) {
+	var wait assistantwire.GoalWaitReply
+	knownWait := false
+	if n.peer != nil && n.managerGoalWait.Load() {
+		queryCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		knownWait = n.peer.Call(queryCtx, assistantwire.NodeGoalWait, assistantwire.GoalWaitQuery{
+			SessionID: wireids.SessionID(id),
+		}, &wait) == nil
+		cancel()
+	}
 	turns := readCodexGoalTurns(path)
 	if len(turns) == 0 {
 		return
 	}
 	last := turns[len(turns)-1].id
-	var acted, pausedAfter string
+	var actedTurn, actedAction, pausedAfter string
+	var pausedForWait bool
 	n.goalGuard.update(id, func(s *codexGoalGuard) {
 		if goalStatus == proto.GoalActive && s.pausedAfter != "" && s.pausedAfter != last {
 			s.pausedAfter = "" // resumed by someone else, or the pause never took: judge it afresh
+			s.pausedForWait = false
 		}
-		acted, pausedAfter = s.actedTurn, s.pausedAfter
+		actedTurn, actedAction, pausedAfter, pausedForWait = s.actedTurn, s.actedAction, s.pausedAfter, s.pausedForWait
 	})
-	if acted == last {
-		return
-	}
 	action, reason := codexGoalVerdict(turns, goalStatus, pausedAfter != "", codexGoalSameTurnLimit)
-	if action == goalGuardNone {
+	switch {
+	case knownWait && wait.Waiting:
+		if goalStatus != proto.GoalActive {
+			return
+		}
+		action, reason = goalGuardPause, "the task has a scheduled wait"
+	case goalStatus == proto.GoalPaused && pausedForWait:
+		if !knownWait {
+			return // A failed lookup is not evidence that a structured wait cleared.
+		}
+		action, reason = goalGuardResume, "the task wait cleared"
+	}
+	if action == goalGuardNone || actedTurn == last && actedAction == action {
 		return
 	}
 	if v := codexRolloutVersion(path); !versionAtLeast(v, codexGoalPauseMinVersion) {
-		n.goalGuard.update(id, func(s *codexGoalGuard) { s.actedTurn = last })
+		n.goalGuard.update(id, func(s *codexGoalGuard) { s.actedTurn, s.actedAction = last, action })
 		n.logf("session %s: goal not %sd (%s): Codex %q has no /goal %s (0.172 or later has)", id, action, reason, v, action)
 		return
 	}
@@ -288,11 +318,13 @@ func (n *Node) stepCodexGoalGuard(ctx context.Context, id, pane, path, goalStatu
 		return
 	}
 	n.goalGuard.update(id, func(s *codexGoalGuard) {
-		s.actedTurn = last
+		s.actedTurn, s.actedAction = last, action
 		if action == goalGuardPause {
 			s.pausedAfter = last
+			s.pausedForWait = knownWait && wait.Waiting
 		} else {
 			s.pausedAfter = ""
+			s.pausedForWait = false
 		}
 	})
 	n.logf("session %s: goal %sd: %s", id, action, reason)

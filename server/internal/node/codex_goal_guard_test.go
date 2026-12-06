@@ -3,10 +3,13 @@ package node
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -166,6 +169,55 @@ func TestCodexGoalGuardPausesAndResumes(t *testing.T) {
 }
 
 // An older Codex has no /goal pause: nothing is typed.
+func TestCodexGoalGuardStructuredWait(t *testing.T) {
+	withStartRolloutVersion(t, "0.172.0")
+	n, f, _, _ := codexStartHerdr(t, 100*time.Millisecond)
+	f.setScreen("w1:p2", cxEmpty)
+	codexGoalAnswers(t, n, f, true, nil)
+	startCodexWithGoal(t, n, "the report is written")
+	appendGoalTurn(t, n, "g1", "goal", "I checked the latest result.")
+	var waiting, unavailable atomic.Bool
+	waiting.Store(true)
+	peer, closePeer := fakeRuntimePeer(t, func(method string, params json.RawMessage) (any, error) {
+		var query assistantwire.GoalWaitQuery
+		if method != assistantwire.NodeGoalWait || json.Unmarshal(params, &query) != nil || query.SessionID.String() != startThread {
+			return nil, errors.New("unexpected goal wait query")
+		}
+		if unavailable.Load() {
+			return nil, errors.New("manager unavailable")
+		}
+		return assistantwire.GoalWaitReply{Waiting: waiting.Load()}, nil
+	})
+	t.Cleanup(closePeer)
+	n.peer = peer
+	n.managerGoalWait.Store(true)
+	step := func(status string) {
+		n.stepCodexGoalGuard(t.Context(), startThread, "w1:p2", n.codexPath(startThread), status)
+	}
+	count := func(command string) int {
+		return strings.Count(strings.Join(f.trace("agent.prompt"), "\n"), command)
+	}
+	step(proto.GoalActive)
+	step(proto.GoalActive)
+	if got := count("/goal pause"); got != 1 {
+		t.Fatalf("structured wait typed pause %d times, want 1", got)
+	}
+	appendGoalTurn(t, n, "u1", "user", goalReport("not_done", "one check remaining", ""))
+	step(proto.GoalPaused)
+	unavailable.Store(true)
+	step(proto.GoalPaused)
+	if got := count("/goal resume"); got != 0 {
+		t.Fatalf("goal resumed %d times before wait cleared", got)
+	}
+	unavailable.Store(false)
+	waiting.Store(false)
+	step(proto.GoalPaused)
+	step(proto.GoalPaused)
+	if got := count("/goal resume"); got != 1 {
+		t.Fatalf("cleared wait typed resume %d times, want 1", got)
+	}
+}
+
 func TestCodexGoalGuardLeavesOlderCodexAlone(t *testing.T) {
 	withStartRolloutVersion(t, "0.169.0")
 	n, f, _, _ := codexStartHerdr(t, 100*time.Millisecond)

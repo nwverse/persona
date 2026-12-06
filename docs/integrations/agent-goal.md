@@ -164,16 +164,16 @@ agent message) and decides from the turn's Persona work report:
 - **Pause** (`/goal pause`) when the last finished turn, whatever started it, reports `Status: blocked` or names what it
   waits on in a `Waiting:` line (`none`, `n/a` and an empty line wait on nothing), or when the last three turns were all
   Codex's own continuations reporting `not_done` with the same Missing and Waiting lines (numbers ignored).
+  A structured task wait recorded by the manager also pauses the goal, even when the turn has no work report.
 - **Resume** (`/goal resume`) a goal the guard itself paused once a turn that was not a continuation, such as the wake
   the Agent waited for (the hub's `wait_state` wake, supervision or a message), ends `not_done` and waits on nothing.
-  Continuations then go on as before.
-- **Nothing** otherwise. A turn without a Persona work report never pauses anything, so a goal typed by hand in one's
-  own Codex is left alone; a goal paused by the user or blocked or completed by Codex is never resumed by the guard;
-  a `done` report is left to Codex's own completion audit.
+  When a structured wait caused the pause, the manager must confirm that the wait has cleared before the guard resumes.
+- **Nothing** otherwise. Goals paused by the user or blocked or completed by Codex stay under Codex's control.
 
 The command is typed the way a start's goal is: under the session's typing lock (skipped, not waited for, while a
-send holds it), never onto a draft or into an open approval, and confirmed submitted. One step is typed per finished
-turn; a step that could not be typed is tried again when the rollout grows. Only a Codex whose rollout names 0.172 or
+send holds it), never onto a draft or into an open approval, and confirmed submitted. A manager advertising structured
+wait support is also queried on unchanged rollouts, at most once every five seconds during listing, for active goals
+or goals paused because of a structured wait. Older managers continue to use the work report path. Only a Codex whose rollout names 0.172 or
 later gets the commands (its usage line is `/goal [<objective>|clear|edit|pause|resume]`); an older one is left alone
 and the decision is logged.
 
