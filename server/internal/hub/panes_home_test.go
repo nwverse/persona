@@ -3,6 +3,8 @@ package hub
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -131,6 +133,22 @@ func TestNewShellHomeIsGatedAndPassesOnlyReuseAndCwd(t *testing.T) {
 	}
 	if got := tn.await(t, 4); len(got) != 4 {
 		t.Fatalf("the node heard of a refused request: %q", got)
+	}
+
+	// A node the hub has no word from yet (just after the hub restarts) counts as able, so the request reaches it: an
+	// older node's unknown method is still 409 node_outdated, in the hub's words, not a failure in the node's.
+	m.mu.Lock()
+	m.info.Version, m.info.Protocol, m.info.Capabilities = "", 0, nil
+	m.mu.Unlock()
+	tn.mu.Lock()
+	tn.answers[nodeproto.MethodPanesHome] = errors.New("unknown method " + nodeproto.MethodPanesHome)
+	tn.mu.Unlock()
+	code, out := postShell(h, m, `{"home":true,"reuse":true}`)
+	if code != http.StatusConflict || out["code"] != proto.CodeNodeOutdated || strings.Contains(fmt.Sprint(out["error"]), "unknown method") {
+		t.Errorf("an older node's unknown method: %d %v, want 409 %s", code, out, proto.CodeNodeOutdated)
+	}
+	if got := tn.await(t, 5); len(got) != 5 || got[4] != nodeproto.MethodPanesHome {
+		t.Fatalf("node log %q", got)
 	}
 }
 

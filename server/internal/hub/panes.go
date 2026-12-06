@@ -70,11 +70,14 @@ func (h *Hub) newShell(w http.ResponseWriter, r *http.Request, m *Machine) {
 		return
 	}
 	method, params := nodeproto.MethodPanesHome, any(nodeproto.PanesHomeRequest{Reuse: body.Reuse, Cwd: body.Cwd})
+	// A node the hub has not heard from yet counts as having the capability (hasCapability): an older one's "unknown
+	// method" is still the 409.
+	outdated, args := "hub-fileedit.outdated_feature", i18n.Args{"name": m.cfg.Name}
 	if !body.Home {
 		body.Reuse = false // panes.home's alone: panes.new gets the body it always did
-		method, params = "panes.new", body
+		method, params, outdated, args = "panes.new", body, "", nil
 	}
-	out, ok := h.callNode(w, r, m, method, params, 30*time.Second, "", nil)
+	out, ok := h.callNode(w, r, m, method, params, 30*time.Second, outdated, args)
 	if !ok {
 		return
 	}
