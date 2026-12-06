@@ -367,4 +367,83 @@ describe("the page of a to-do whose agent never started (audit item 13)", () => 
       testId: "todo-superseded",
     });
   });
+
+  // #24349 review: the hub marks a failed start superseded, but the to-do that covers it sits outside the loaded
+  // window (an older closed one not paged in yet). Only the hub's mark says it is history then, so every projection that
+  // reads the superseded set must include it: the status sections, the Progress board and the "more waiting" line.
+  it("files a hub-marked superseded failed start under Done when its covering to-do is outside the window, and never counts it as waiting", async () => {
+    const outOfWindowCover: Todo = {
+      id: "older-closed-cover",
+      title: "Older finished cover",
+      origin: "conv",
+      created_at: iso(9 * 3_600_000),
+      updated_at: iso(5 * 3_600_000),
+      done_at: iso(5 * 3_600_000),
+      agents: [],
+    } as Todo;
+    const hubMarked: Todo = {
+      ...failed("hub-marked", "Ship the migration guide"),
+      view: {
+        phase: "done",
+        section: "done",
+        reason: "superseded",
+        rank: 8,
+        line: { key: "superseded", args: { todo_id: outOfWindowCover.id, todo_title: outOfWindowCover.title } },
+      },
+    } as Todo;
+    const openLater: Todo = {
+      id: "open-later",
+      title: "Plan the offsite",
+      origin: "conv",
+      created_at: iso(1_800_000),
+      updated_at: iso(1_800_000),
+      due_date: "2999-01-01",
+      done_at: null,
+      agents: [],
+    } as Todo;
+    // the covering to-do is deliberately not in the window: only the hub's mark covers the failed start
+    seed({ features: [], todos: [hubMarked, openLater], todosLoaded: true, sessions: {}, interactions: [], answered: {}, machines: [] });
+    localStorage.setItem("persona.todos.viewDraw", "0");
+    try {
+      await act(async () => root.render(<TodosView />));
+      await flush();
+
+      // Needs you does not hold it (with nothing else waiting, that section may not render at all), and Done does,
+      // with the calm covering copy named from the hub's mark
+      expect(section("waiting")?.querySelector("[data-id=hub-marked]") ?? null).toBeNull();
+      const done = section("done")!;
+      const toggle = done.querySelector<HTMLButtonElement>("button");
+      if (toggle && !row("hub-marked")) {
+        await act(async () => toggle.click());
+        await flush();
+      }
+      const covered = row("hub-marked")!;
+      expect(done.contains(covered)).toBe(true);
+      expect(covered.querySelector("[data-testid=todo-start-failed]")).toBeNull();
+      expect(covered.querySelector("[data-testid=todo-superseded]")?.textContent).toBe(
+        t("todos.covered_by_todo", { title: outOfWindowCover.title }),
+      );
+
+      // A filter that leaves it out says nothing extra waits: the "more waiting" line stays away. The filter is read
+      // when the page mounts, so remount with it set.
+      await act(async () => root.unmount());
+      root = createRoot(host);
+      localStorage.setItem("persona.todos.filter", "week");
+      await act(async () => root.render(<TodosView />));
+      await flush();
+      expect(row("hub-marked")).toBeNull();
+      expect(host.querySelector("[data-testid=todos-hidden-waiting]")).toBeNull();
+
+      // The Progress board lists open work only: it is not one of them
+      localStorage.removeItem("persona.todos.filter");
+      await act(async () => root.render(<TodosView view="board" />));
+      await flush();
+      const boardView = host.querySelector<HTMLElement>("[data-testid=todos-board]")!;
+      expect(boardView).toBeTruthy();
+      expect(boardView.querySelector("[data-todo=hub-marked]")).toBeNull();
+    } finally {
+      localStorage.removeItem("persona.todos.viewDraw");
+      localStorage.removeItem("persona.todos.filter");
+    }
+  });
 });
