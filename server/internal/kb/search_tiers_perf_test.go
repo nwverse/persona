@@ -8,7 +8,7 @@ import (
 	"time"
 )
 
-// Synthetic performance corpus for the P-1 path: a few hundred generic English files with a shared distinctive
+// Synthetic performance corpus for the tiered search path: a few hundred generic English files with a shared distinctive
 // term, mixing derived project/topic pages and original chat day records. Used by the benchmarks and the P95
 // budget test; all data is invented.
 
@@ -48,9 +48,9 @@ func tierP95(d []time.Duration) time.Duration {
 	return s[idx]
 }
 
-// TestSearchTieredP95Budget compares the new tiered path against the pre-P-1 SearchRanked baseline on the same
+// TestSearchTieredP95Budget compares the new tiered path against the historical SearchRanked baseline on the same
 // warm corpus and requires the new P95 to stay within 1.2x. The measured line is printed (not only t.Log) so the
-// gate log carries the G0-3 performance evidence.
+// gate log carries the performance evidence.
 func TestSearchTieredP95Budget(t *testing.T) {
 	e := buildTierPerfEngine(t)
 	const limit = 40

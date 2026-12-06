@@ -10,7 +10,7 @@ import (
 	"time"
 )
 
-// Tier-quota interleaved search (P-1, master plan §7.1 WP-0.2).
+// Tier-quota interleaved search for the kb_search tool.
 //
 // The knowledge base holds two source layers:
 //

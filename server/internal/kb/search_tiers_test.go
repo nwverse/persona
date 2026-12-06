@@ -9,7 +9,7 @@ import (
 	"time"
 )
 
-// G0-3 synthetic, fully generic English fixtures for the P-1 tier-quota search. Every name, word and line is
+// Synthetic, fully generic English fixtures for the tier-quota search tests. Every name, word and line is
 // invented; no real person, account or vendor term appears.
 
 func tierTestEngine(t testing.TB) (*Engine, string) {
@@ -110,7 +110,7 @@ func buildInversionCorpus(t *testing.T) (*Engine, string) {
 	return e, dir
 }
 
-// TestSearchTieredInversionRegression is the G0-3 hanging-regression fixture: for every one of the >= 10 queries
+// TestSearchTieredInversionRegression is the hanging-regression fixture: for every one of the >= 10 queries
 // the first five hits are original records and every original ranks at or above every same-word derived page.
 func TestSearchTieredInversionRegression(t *testing.T) {
 	e, _ := buildInversionCorpus(t)
@@ -315,7 +315,7 @@ var fallbackSampleQueries = [][]string{
 	{"badger", "camel"}, {"donkey", "elk"}, {"falcon", "gazelle"}, {"hedgehog", "iguana"},
 }
 
-// TestSearchTieredFallbackSampleSet replays the G0-3 sample set: every covered multi-word query degrades to OR
+// TestSearchTieredFallbackSampleSet is the fallback sample set: every covered multi-word query degrades to OR
 // with a marker, and the post-fallback zero-hit rate stays at or below 10% (one deliberately absent query in 22).
 func TestSearchTieredFallbackSampleSet(t *testing.T) {
 	e, dir := tierTestEngine(t)
@@ -353,9 +353,9 @@ func TestSearchTieredFallbackSampleSet(t *testing.T) {
 	zero++ // the deliberately all-absent query
 
 	rate := float64(zero) / float64(total)
-	t.Logf("G0-3 fallback sample set: %d queries, %d zero after relaxation, zero-hit rate=%.1f%%", total, zero, rate*100)
+	t.Logf("fallback sample set: %d queries, %d zero after relaxation, zero-hit rate=%.1f%%", total, zero, rate*100)
 	if rate > 0.10 {
-		t.Fatalf("post-fallback zero-hit rate %.1f%% exceeds the 10%% G0-3 bound", rate*100)
+		t.Fatalf("post-fallback zero-hit rate %.1f%% exceeds the 10%% bound", rate*100)
 	}
 
 	// Single-word queries never take the multi-word relaxation path.
