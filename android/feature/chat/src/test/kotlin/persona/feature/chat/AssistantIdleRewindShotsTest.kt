@@ -9,14 +9,20 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.captureToImage
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isDialog
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.longClick
+import androidx.compose.ui.test.onAllNodesWithTag
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTouchInput
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import java.io.File
@@ -80,7 +86,14 @@ class AssistantIdleRewindShotsTest {
         fun openMenu(assistantScene: Boolean) {
             rule.runOnIdle { showAssistant = assistantScene }
             val chat = if (assistantScene) assistant else agent
-            rule.onNodeWithText(chat.message, useUnmergedTree = true).performTouchInput { longClick() }
+            rule.waitUntil(10_000) {
+                val messagesReady = rule.onAllNodesWithTag("chat-message-list", useUnmergedTree = true)
+                    .fetchSemanticsNodes().any { (it.config.getOrNull(SemanticsProperties.CollectionInfo)?.rowCount ?: 0) > 0 }
+                messagesReady && rule.onAllNodes(isDialog()).fetchSemanticsNodes().isEmpty()
+            }
+            // The earlier message can be outside the reverse-layout list's viewport at the largest reading size.
+            rule.onNodeWithTag("chat-message-list", useUnmergedTree = true).performScrollToNode(hasText(chat.message))
+            rule.onNodeWithText(chat.message, useUnmergedTree = true).assertIsDisplayed().performTouchInput { longClick() }
         }
 
         val output = File(System.getenv("PERSONA_REWIND_SHOTS") ?: System.getProperty("persona.shots") ?: "build/rewind-shots")
