@@ -565,10 +565,11 @@ export function SpaceSection({ sp, machineName, shells, online = true, reg, hove
   );
 }
 
-/** A workspace group in "By project" that currently holds active shell tabs and no Agent sessions. */
+/** A workspace group in "By project" that currently holds active shell tabs and no Agent sessions; also a computer's
+ *  My terminals (its home space, `sp.home`), at the top of the list (its fold kept by the computer, not the label). */
 export function ShellSpaceSection({ mid, online, sp, machineName, reg, hover, activeKey, go, onNodeMenu }: { mid: string; online: boolean; sp: TermSpace; machineName?: string; reg: RegFn; hover: (k: string | null) => void; activeKey: string; go: GoFn; onNodeMenu?: NodeMenuFn }) {
   const count = shellCountOf([sp]);
-  const [folded, toggle] = useFolded(`space:${mid}/${sp.label}`, false, { holds: holdsShell([sp], mid, activeKey) });
+  const [folded, toggle] = useFolded(sp.home ? `home:${mid}` : `space:${mid}/${sp.label}`, false, { holds: holdsShell([sp], mid, activeKey) });
   return (
     <Section
       folded={folded}
@@ -1121,7 +1122,8 @@ function ShellPaneRows({ mid, online, spaces, reg, hover, activeKey, go, onNodeM
                 reg={reg}
                 hover={hover}
                 active={activeKey === k}
-                to={{ name: "terminal", mid, id: p.id }}
+                // a shell of My terminals opens on the Terminal page (/shell), the others in the standalone terminal
+                to={sp.home ? { name: "shell", mid, id: p.id } : { name: "terminal", mid, id: p.id }}
                 go={go}
                 label={tab.panes.length > 1 ? `${tab.label} · ${p.title}` : p.title}
                 title={p.detail ? `${p.title}\n${p.detail}` : p.title}

@@ -69,6 +69,7 @@ import { IPhoneSection } from "./IPhoneSection";
 import { EngineSection } from "./EngineSection";
 import { openNewAgent } from "../../lib/new-agent";
 import { openMachineTerminal } from "../../lib/machine-terminal";
+import { useHomeShells } from "../../lib/shell-entry";
 import { sessionWorkspace } from "../../lib/agent-repos";
 import { useWorkspaceCatalog, type HostWorkspace } from "../../lib/workspace-catalog";
 import { boardAgentPreset } from "../../lib/workspace-agent-preset";
@@ -259,6 +260,7 @@ export function MachineDetail({ mid, subview = "work", mode, onToggleSidebar }: 
   const ownHub = !m?.hub_id || !selfHub || m.hub_id === selfHub; // one of this hub's own computers
   const connFailure = m && !expectedDisconnect && !goneWith ? classifyConnection(m) : null;
   const panesOn = useStore(s => s.features.includes("terminal_panes"));
+  const homeShells = useHomeShells();
   const catalog = useWorkspaceCatalog(Boolean(work && m && ownHub));
   const inventory = useMemo(() => ownHub ? catalog.workspaces.filter(w => w.machine_id === mid && w.source !== "session-directory") : [], [catalog.workspaces, mid, ownHub]);
   const groups = useMemo(() => {
@@ -349,7 +351,10 @@ export function MachineDetail({ mid, subview = "work", mode, onToggleSidebar }: 
           </div>
           {online && <div className="flex flex-wrap items-center gap-2">
             <Button tone="primary" className="[@media(pointer:coarse)]:min-h-11" icon="plus" onClick={() => openNewAgent({ machineId: mid })}>{t("space-page.new_agent")}</Button>
-            {panesOn && <Button className="[@media(pointer:coarse)]:min-h-11" icon="terminal" onClick={() => openMachineTerminal({ mid })}>{t("sidebar.nav_terminal")}</Button>}
+            {/* the Terminal page on this computer where the hub opens My terminals (lib/shell-entry.ts), else its shells */}
+            {panesOn && (homeShells
+              ? <Button className="[@media(pointer:coarse)]:min-h-11" icon="terminal" onClick={() => navigate({ name: "shell", mid })}>{t("sidebar.nav_shell")}</Button>
+              : <Button className="[@media(pointer:coarse)]:min-h-11" icon="terminal" onClick={() => openMachineTerminal({ mid })}>{t("sidebar.nav_terminal")}</Button>)}
           </div>}
           {!online && !expectedDisconnect && !goneWith && (
             <Button tone="secondary" icon="retry" busy={reconnecting} onClick={() => void reconnect()}>

@@ -70,6 +70,7 @@ import { SPACE_CLOSE_FEATURE } from "../lib/close-space-request";
 import type { MenuNode } from "../lib/node-actions";
 import type { MenuAt } from "../ui/menu-model";
 import { useSidebarTerminals } from "../lib/sidebar-terminals";
+import { useShellEntry } from "../lib/shell-entry";
 import { usePanes } from "../lib/terminal-panes";
 import { buildTerminalTree, filterTerminalTree, shellsOnly, type TermSpace } from "../lib/terminals";
 import type { LinkTargetSpace } from "./LinkTodoDialog";
@@ -430,6 +431,7 @@ export function Sidebar({ route, onSearch, onNewAgent, onNavigate, workspaceActi
   const narrow = useMedia(NARROW);
   const activeKey = useActiveKey(route);
   const workBrowserReady = useStore((s) => s.features.includes("sessions_dimensions"));
+  const shellEntry = useShellEntry();
   // Persona chats are the main conversation (its row above) and the leaders, "常驻" (#4331): making a chat one and ending
   // it is the menu's 设为常驻 / 取消常驻, on the hub for every device. Each says what it has open, Working and Waiting on
   // you, and an open sidebar follows the hub's `directions` (lib/store.ts). Then "最近", the newest of the user's other
@@ -750,6 +752,8 @@ export function Sidebar({ route, onSearch, onNewAgent, onNavigate, workspaceActi
         {active && (showPending ? <PendingAgents route={route} reg={reg} hover={hover} go={go} onNewAgent={onNewAgent} onNavigate={onNavigate} onShowAgents={workBrowserReady && codeProjectsLabs && !agentsPageInDrawer ? showAgentBrowser : undefined} onCodeProjects={codeProjectsLabs && chats && !agentsPageInDrawer ? () => { setChatList(false); setCodeProjectsView(true); setAgentBrowser(true); } : undefined} />
           : !agentsPageInDrawer && <div className="mt-4 border-t border-line pt-2"><AgentsBlock reg={reg} hover={hover} activeKey={activeKey} go={go} onNewAgent={onNewAgent} onNavigate={onNavigate} workspaceActions={workspaceActions} foldable catalogNow={agentBrowser} showPendingChoice={workBrowserReady && codeProjectsLabs} onShowPending={showPendingBrowser} conversations={chats ? (codeProjects ? ungroupedChats : NO_CONVERSATIONS) : undefined} renderConversation={recentRow} arrangeConversationDown={arrangeDown} preloadConversationArrange={preloadHoldArrange} /></div>)}
         {!workBrowserReady && <NavRow k="terminal" reg={reg} hover={hover} active={activeKey === "terminal"} to={{ name: "terminal" }} go={go} label={t("work-entry.title")} icon={HISTORY_ICON} />}
+        {/* Terminal (/shell) beside History: in the Pending section when that is drawn, else here (lib/shell-entry.ts) */}
+        {shellEntry && (!workBrowserReady || (active && !showPending && !agentsPageInDrawer)) && <NavRow k="shell" reg={reg} hover={hover} active={activeKey === "shell"} to={{ name: "shell" }} go={go} label={t("sidebar.nav_shell")} icon="terminal" />}
         </div>
       </div>
       </div>
@@ -790,6 +794,7 @@ function PendingAgents({ route, reg, hover, go, onNewAgent, onNavigate, onShowAg
   const answered = useStore((s) => s.answered);
   const machines = useScopedMachines();
   const rows = useMemo(() => sidebarPending(sessions, interactions, answered), [sessions, interactions, answered]);
+  const shellEntry = useShellEntry();
   const [folded, toggle] = useFolded("work-pending", false, { all: false });
   return (
     <Section top title={t("work-entry.pending")} folded={folded} onToggle={toggle} right={<>{onCodeProjects && <SectionAdd icon="folder" label={t("lib-agent-groups.by_code_projects")} onClick={onCodeProjects} />}{onShowAgents && <SectionAdd icon="agent" label={t("work-entry.all")} onClick={onShowAgents} />}<AgentsAdd onNewAgent={onNewAgent} onNavigate={onNavigate} /></>}>
@@ -805,6 +810,7 @@ function PendingAgents({ route, reg, hover, go, onNewAgent, onNavigate, onShowAg
           badge={row.cards.length > 1 ? row.cards.length : undefined} badgeTone="attention" badgeLabel={row.cards.length > 1 ? t("sidebar.pending_requests_badge_title", { count: row.cards.length }) : undefined} />;
       })}
       <NavRow k="work:all" reg={reg} hover={hover} active={false} to={{ name: "terminal" }} go={go} label={t("work-entry.all")} icon={HISTORY_ICON} />
+      {shellEntry && <NavRow k="shell" reg={reg} hover={hover} active={route.name === "shell"} to={{ name: "shell" }} go={go} label={t("sidebar.nav_shell")} icon="terminal" />}
     </Section>
   );
 }
@@ -1816,7 +1822,7 @@ function LegacyAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate, 
   // list). The quick filters describe Agents only.
   const wantsShells = sidebarTerminals && !chatList && filter === "all" && (shownGrouping === "machine" || shownGrouping === "space");
   const { listing: panes, refresh: refreshPanes } = usePanes(machines, wantsShells);
-  const visibleShellTrees = useMemo(() => {
+  const listedShellTrees = useMemo(() => {
     if (!wantsShells) return undefined;
     const machineFilter = dimFilters.machines.length > 0 ? new Set(dimFilters.machines) : null;
     const query = dimFilters.query.trim();
@@ -1829,6 +1835,16 @@ function LegacyAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate, 
     }
     return Object.keys(out).length ? out : undefined;
   }, [wantsShells, machines, panes, dimFilters.machines, dimFilters.query]);
+  // Each computer's home space (My terminals, docs/integrations/terminal.md §19) is a group of its own at the top, never
+  // mixed into the Agents' spaces or a machine's workspaces.
+  const { visibleShellTrees, homeShellTrees } = useMemo(() => {
+    const rest: Record<string, TermSpace[]> = {};
+    const home: { mid: string; sp: TermSpace }[] = [];
+    for (const [mid, spaces] of Object.entries(listedShellTrees ?? {}))
+      for (const sp of spaces) if (sp.home) home.push({ mid, sp });
+      else (rest[mid] ??= []).push(sp);
+    return { visibleShellTrees: Object.keys(rest).length ? rest : undefined, homeShellTrees: home };
+  }, [listedShellTrees]);
   const { needs, unread, working, bg_waiting, feishu, terminal, agent_introduced_unread: legacyAgentIntroducedUnread = 0 } = useMemo(() => filterCounts(live, mutes, effectiveHideAgentIntroduced), [live, mutes, effectiveHideAgentIntroduced]);
   // A session can change its text or timestamp without changing any filter's count.
   const filterTotals = useMemo(() => ({ needs, unread, working, bg_waiting, feishu, terminal }), [needs, unread, working, bg_waiting, feishu, terminal]);
@@ -2077,12 +2093,27 @@ function LegacyAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate, 
       {todosFailed && <TodosUnread />}
       {codeProjects && todosError !== null && <TodosUnread />}
 
-      {!listNote && filtered && shown.length === 0 && pinnedAgents.length === 0 && !visibleShellTrees && (
+      {!listNote && filtered && shown.length === 0 && pinnedAgents.length === 0 && !listedShellTrees && (
         <div className="mt-2 flex items-center gap-2 px-2 py-1.5 text-[12px] text-ink-3">
           <span className="min-w-0 flex-1 truncate">{filter !== "all" ? t("sidebar.filter_empty", { filter: AGENT_FILTERS.find((f) => f.key === filter)!.label }) : t("sidebar.no_match")}</span>
           <button type="button" onClick={() => { choose("all"); setDimFilters(DEFAULT_DIMENSION_FILTERS); }} className="touch-hit relative z-10 shrink-0 whitespace-nowrap rounded-control px-1.5 py-0.5 text-[12px] font-medium text-accent-ink hover:bg-hover">{t("sidebar.show_all")}</button>
         </div>
       )}
+
+      {!listNote && !loadingPreview && homeShellTrees.map(({ mid, sp }) => (
+        <ShellSpaceSection
+          key={`home:${mid}`}
+          mid={mid}
+          online={machines.find((m) => m.id === mid)?.online !== false}
+          sp={sp}
+          machineName={machines.length > 1 ? machineWithHub(mid, machines) : undefined}
+          reg={reg}
+          hover={hover}
+          activeKey={activeKey}
+          go={go}
+          onNodeMenu={onNodeMenu}
+        />
+      ))}
 
       {pinnedAgents.length > 0 && !chatRowsPending && (
         <Section title={<span className="flex items-center gap-1"><Icon name="pin" size={10} stroke={2.2} />{t("sidebar.pinned_section")}</span>} folded={pinnedFolded} onToggle={togglePinned} right={<SessionTally sessions={pinnedAgents} folded={pinnedFolded} />}>
