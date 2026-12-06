@@ -160,7 +160,7 @@ func TestAnchorFilterMentionSpanIsNotWidenedByMineRing(t *testing.T) {
 	const n = 200
 	msgs := conversation(n, 100) // one mine anchor, span 5
 	msgs[40].Mentioned = true    // isolated mention anchor, span 1: window [39,41]
-	want := append(expectedTwoClassWindows(msgs, 5, 1))
+	want := expectedTwoClassWindows(msgs, 5, 1)
 	got, _, nearMention := runTwoClassAnchor(t, msgs, 5, 1, 7, false)
 	if !slices.Equal(got, want) {
 		t.Fatalf("kept %v, want %v", got, want)
