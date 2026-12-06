@@ -142,6 +142,9 @@ type Machine struct {
 	deployWatch          *nodeDeployWatch
 	switching            switchingQueue // bounded session.send queue during switching handover window (deploy_rpc.go)
 	updateHandoff        bool           // grace expired while waiting for idle: no new headless turns until the update settles
+	// deployIdleSkip: set while an automatic update of a node that cannot hand over waits for its machine to be idle
+	// (deploy.go waitAutoDeployIdle); a manual Redeploy closes it, and the run goes on at once.
+	deployIdleSkip chan struct{}
 	// via is how the connection runs (local | ssh | tailcat | link | service | hub), path how tailcat's packets go.
 	via, path                  string
 	directFailed, switchedBack time.Time
@@ -876,6 +879,9 @@ func (m *Machine) callOnce(ctx context.Context, method string, params any, out a
 		return fmt.Errorf("%s: %w", m.name(), errOffline)
 	default:
 	}
+	if method == devicewire.ProjectionMethod && !slices.Contains(info.Capabilities, devicewire.ProjectionCapability) {
+		return &rpc.Error{Code: proto.CodeNodeOutdated, Message: i18n.T(i18n.From(ctx), "sharing.node_outdated")}
+	}
 	if method == "node.configure" {
 		params = m.withClaudeDirs(ctx, params)
 	}
@@ -981,6 +987,19 @@ var firstWait = 20 * time.Second
 
 // firstTried: the first try to connect ended, one way or the other.
 func (m *Machine) firstTried() { m.firstOnce.Do(func() { close(m.first) }) }
+
+// firstDone reports whether the machine has finished its first connection try (or has no initial wait channel).
+func (m *Machine) firstDone() bool {
+	if m.first == nil {
+		return true
+	}
+	select {
+	case <-m.first:
+		return true
+	default:
+		return false
+	}
+}
 
 // waitFirst waits, for a call made before the machine's first try to connect ended, until it did (true: there is a
 // connection now), at most firstWait.
