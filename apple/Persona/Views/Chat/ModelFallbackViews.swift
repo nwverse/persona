@@ -260,11 +260,11 @@ struct ModelFallbackCard: View {
         VStack(alignment: .leading, spacing: Theme.Space.s) {
             HStack(alignment: .firstTextBaseline, spacing: Theme.Space.s) {
                 ThemedIcon(card.returning ? Theme.Icon.done : Theme.Icon.error)
-                    .font(Theme.Font.labelStrong)
+                    .font(Theme.Font.secondaryStrong)
                     .foregroundStyle(card.returning ? Theme.positive : Theme.caution)
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: Theme.Space.xs) {
-                    Text(card.title).font(Theme.Font.labelStrong).foregroundStyle(Color.primary)
+                    Text(card.title).font(Theme.Font.secondaryStrong).foregroundStyle(Color.primary)
                         .fixedSize(horizontal: false, vertical: true)
                     if let reason = card.reason {
                         Text(reason).font(Theme.Font.secondary).foregroundStyle(.secondary)
@@ -283,7 +283,7 @@ struct ModelFallbackCard: View {
                 } label: {
                     ThemedIcon(Theme.Icon.close).font(Theme.Font.label).foregroundStyle(.secondary)
                 }
-                .buttonStyle(.borderless)
+                .buttonStyle(.plain)
                 .tapTargetOutset()
                 .accessibilityLabel(Text("Dismiss"))
                 .accessibilityIdentifier("model-fallback-dismiss")
@@ -298,7 +298,8 @@ struct ModelFallbackCard: View {
         .accessibilityIdentifier("model-fallback-card")
     }
 
-    /// Switch Back and New Main Chat when there are any, then Details; one under another when they don't fit.
+    /// Switch Back and New Main Chat when there are any (one under another when they don't fit), and Details at the
+    /// trailing end, as `ReadinessCard` lays out its buttons and Details.
     private func buttons(_ card: ModelFallbackText.Card) -> some View {
         let restore = card.offersRestore
         let newMain = session.assistant == true && model.canStartNewMain(key)
@@ -324,26 +325,28 @@ struct ModelFallbackCard: View {
                 }
                 .fixedSize(horizontal: false, vertical: true)
             }
+            Spacer(minLength: 0)
             DisclosureButton(kind: .details, open: open, identifier: "model-fallback-details") {
                 withAnimation(Theme.Motion.state) { open.toggle() }
             }
             .fixedSize()
-            Spacer(minLength: 0)
         }
     }
 
     /// The plain facts, then the record under its own Original fold with Copy.
     private func details(_ card: ModelFallbackText.Card) -> some View {
         VStack(alignment: .leading, spacing: Theme.Space.s) {
-            ForEach(card.facts, id: \.label) { fact in
-                HStack(alignment: .firstTextBaseline, spacing: Theme.Space.m) {
-                    Text(fact.label).font(Theme.Font.caption).foregroundStyle(.secondary)
-                        .scaledFrame(width: Theme.Size.box64, alignment: .leading)
-                    Text(fact.value).font(Theme.Font.label).foregroundStyle(Color.primary)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+            // Labels in a column as wide as the widest one, each on one line; the values wrap beside them.
+            Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: Theme.Space.m, verticalSpacing: Theme.Space.xs) {
+                ForEach(card.facts, id: \.label) { fact in
+                    GridRow {
+                        Text(fact.label).font(Theme.Font.caption).foregroundStyle(.secondary).fixedSize()
+                        Text(fact.value).font(Theme.Font.label).foregroundStyle(Color.primary)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .accessibilityElement(children: .combine)
                 }
-                .accessibilityElement(children: .combine)
             }
             if !card.original.isEmpty {
                 DisclosureButton(kind: .raw, open: rawOpen, identifier: "model-fallback-original") {

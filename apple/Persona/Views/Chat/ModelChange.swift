@@ -177,7 +177,7 @@ struct ModelChangeDivider: View {
                 Text(verbatim: models).lineLimit(1).fixedSize()
             }
             if let reason {
-                Text(verbatim: "·")
+                Text(verbatim: "·").fixedSize()
                 ThemedIcon(Theme.Icon.error)
                     .scaledFrame(width: Theme.Size.iconXS, height: Theme.Size.iconXS)
                     .foregroundStyle(Theme.caution)
