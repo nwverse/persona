@@ -189,4 +189,12 @@ func (s *Service) noteDigestRoutineTodos(to string, signals []superviseSignal, n
 			b.todoTold[key] = now
 		}
 	}
+	if len(b.todoTold) > 512 {
+		cutoff := now.Add(-24 * time.Hour)
+		for key, at := range b.todoTold {
+			if at.Before(cutoff) {
+				delete(b.todoTold, key)
+			}
+		}
+	}
 }
