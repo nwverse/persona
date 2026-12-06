@@ -13,6 +13,7 @@ import (
 	"image/png"
 	"net/http"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -399,6 +400,15 @@ func TestVisualEvidenceDecisionCardEndToEndAllLocales(t *testing.T) {
 				t.Fatalf("listedAsk missing visual_evidence: %+v", listed)
 			}
 			veRaw, _ := json.Marshal(veObj)
+			shots := veObj["screenshots"].([]any)
+			imageURL, _ := shots[2].(map[string]any)["image_url"].(string)
+			if imageURL == "" {
+				t.Fatal("path-backed remote screenshot lacks its private image URL")
+			}
+			img, err := s.decisionImageContent(context.Background(), todo.ID, path.Base(imageURL))
+			if err != nil || img.Mime != "image/png" || string(img.Data) != string(pngBytes) {
+				t.Fatalf("path-backed remote screenshot did not return the original PNG: %v", err)
+			}
 			for _, forbidden := range []string{"dashboard-after.png", "latency-chart.png", "machine_id", "upload_error"} {
 				if strings.Contains(string(veRaw), forbidden) {
 					t.Errorf("todoAsk.visual_evidence leaked %q: %s", forbidden, string(veRaw))

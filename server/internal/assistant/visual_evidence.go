@@ -92,6 +92,8 @@ type todoVisualEvidence struct {
 
 // todoVisualScreenshot is one sanitized screenshot entry exposed to Web/App clients.
 type todoVisualScreenshot struct {
+	ImageURL   string `json:"image_url,omitempty"`
+	FileIndex  int    `json:"-"`
 	Label      string `json:"label,omitempty"`
 	Caption    string `json:"caption,omitempty"`
 	ImgKey     string `json:"img_key,omitempty"`
@@ -170,7 +172,10 @@ func (ve *visualEvidence) ToTodoView() *todoVisualEvidence {
 		if u, ok := botcard.NormalizeVisualURL(strings.TrimSpace(ss.PreviewURL)); ok {
 			item.PreviewURL = u
 		}
-		if item.Label != "" || item.Caption != "" || item.ImgKey != "" || item.PreviewURL != "" {
+		if ss.Path != "" {
+			item.FileIndex = i + 1
+		}
+		if item.FileIndex > 0 || item.Label != "" || item.Caption != "" || item.ImgKey != "" || item.PreviewURL != "" {
 			out.Screenshots = append(out.Screenshots, item)
 		}
 	}
