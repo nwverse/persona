@@ -130,7 +130,8 @@ func (c *Component) VerifiedOwnerTurnTexts(ctx context.Context, machine, session
 }
 
 // VerifiedOwnerTurn says whether verifiedOwnerTurn vouches for the latest turn
-// of (machine, session), with words or without (pictures alone): the same walk
+// of (machine, session), with words or without (a later message's pictures
+// alone; never a new conversation's first message with a picture): the same walk
 // as VerifiedOwnerTurnTexts, for a caller that asks who sent the turn, not what
 // it says (home_terminal_read's OwnerSentTurn).
 func (c *Component) VerifiedOwnerTurn(ctx context.Context, machine, session string) bool {
@@ -148,7 +149,10 @@ func (c *Component) VerifiedOwnerTurn(ctx context.Context, machine, session stri
 //     wake provenance.
 //
 // A vouched turn may have no words (a picture alone, a context block alone):
-// texts is then empty and ok true.
+// texts is then empty and ok true. A new conversation's first message is the
+// exception: the node gives its line no client_msg_id, so only its words are
+// vouched (HumanSentFirst, Start's record of them) and a picture on that line,
+// with words or alone, is vouched by nothing: the turn is refused.
 func (c *Component) verifiedOwnerTurn(ctx context.Context, machine, session string) ([]string, bool) {
 	if c.recurringCallUnattended(ctx, machine, session) {
 		return nil, false

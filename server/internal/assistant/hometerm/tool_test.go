@@ -148,8 +148,12 @@ func TestRefusedCallsReadNothing(t *testing.T) {
 			}
 		})
 	}
-	if !strings.Contains(errNotOwnerTurn.Error(), "phone or browser") {
-		t.Fatalf("the refusal says what to do: %q", errNotOwnerTurn)
+	// A new message from the app is what the hub vouches for, also after a first message with a picture was refused.
+	for _, says := range []string{"phone or browser", "first message counts only when it has no pictures",
+		"again as a new message"} {
+		if !strings.Contains(errNotOwnerTurn.Error(), says) {
+			t.Fatalf("the refusal says what to do (%q): %q", says, errNotOwnerTurn)
+		}
 	}
 }
 

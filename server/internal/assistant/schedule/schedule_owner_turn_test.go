@@ -98,7 +98,8 @@ func turnOf(items ...proto.Item) func() *Component {
 }
 
 // A turn the owner sent with pictures alone is the owner's turn (home_terminal_read reads for it) though it has no
-// words a recurring task's consent could read; words, a first message and a context block alone are vouched as before.
+// words a recurring task's consent could read; words, a first message of words alone and a context block alone are
+// vouched as before (a first message with a picture is not: TestVerifiedOwnerTurnRefusals).
 func TestVerifiedOwnerTurnWithoutWords(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
@@ -110,7 +111,7 @@ func TestVerifiedOwnerTurnWithoutWords(t *testing.T) {
 			ownerItem("u1#1", proto.KindImage, "c-pic")}, nil},
 		{"words and a picture", []proto.Item{ownerItem("u1#0", proto.KindText, "c-words"),
 			ownerItem("u1#1", proto.KindImage, "c-pic")}, []string{ownerTurnWords}},
-		{"a new conversation's first message", []proto.Item{ownerItem("u1", proto.KindText, "")},
+		{"a new conversation's first message of words alone", []proto.Item{ownerItem("u1", proto.KindText, "")},
 			[]string{ownerTurnWords}},
 		{"a context block alone", []proto.Item{{ID: "u1", Role: "user", Kind: proto.KindText,
 			ClientMsgID: "c-context", Text: "<persona-context>\nThe owner's day so far.\n</persona-context>"}}, nil},
@@ -122,7 +123,9 @@ func TestVerifiedOwnerTurnWithoutWords(t *testing.T) {
 // A picture does not carry a turn past the checks words must pass: a picture no send vouches for, any item another
 // session, an Agent, a wake, the hub or a schedule put in the turn, and a call while the conversation is not the
 // owner's attended one (a round, a watch's wake, a handover, the inbox, a page routine, a guest, or one the user did
-// not open, also when it begins while the turn is read) are refused by both entry points.
+// not open, also when it begins while the turn is read) are refused by both entry points. So is a new conversation's
+// first message with a picture, alone or with words in either order (Claude Code's line puts pictures first): the
+// node gives that line no client_msg_id and the hub vouches only its words, so nothing vouches for the picture.
 func TestVerifiedOwnerTurnRefusals(t *testing.T) {
 	pic := func() proto.Item { return ownerItem("u1", proto.KindImage, "c-pic") }
 	with := func(edit func(*proto.Item)) []proto.Item {
@@ -149,6 +152,11 @@ func TestVerifiedOwnerTurnRefusals(t *testing.T) {
 		{"a queued first message", with(func(it *proto.Item) { it.Queued = true })},
 		{"a scheduled round's prompt", []proto.Item{{ID: "u1", Role: "user", Kind: proto.KindText,
 			Text: hubRunPrompt("k1", "")}, pic()}},
+		{"a new conversation's first message of a picture alone", []proto.Item{ownerItem("u1", proto.KindImage, "")}},
+		{"a new conversation's first message of a picture and words", []proto.Item{
+			ownerItem("u1#0", proto.KindImage, ""), ownerItem("u1#1", proto.KindText, "")}},
+		{"a new conversation's first message of words and a picture", []proto.Item{
+			ownerItem("u1#0", proto.KindText, ""), ownerItem("u1#1", proto.KindImage, "")}},
 	} {
 		t.Run(tc.name, func(t *testing.T) { checkOwnerTurn(t, turnOf(tc.items...), false, nil) })
 	}

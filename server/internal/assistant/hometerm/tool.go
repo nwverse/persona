@@ -20,20 +20,21 @@ type Host interface {
 	// that writes to other people, never the hub's own run.
 	OwnersOwn(ctx context.Context) bool
 	// OwnerSentTurn says whether every message of the turn calling the tool in ctx is one the owner's own app sent
-	// from a full device, as the hub vouched (a new conversation's first message too, and a turn of pictures with no
-	// words): never an Agent's or another session's message, a wake, a relay, a schedule, a watch, an extension or a
-	// channel. What it cannot tell is no.
+	// from a full device, as the hub vouched (a later message of pictures with no words too, and a new conversation's
+	// first message when it has no pictures: the hub vouches only that message's words): never an Agent's or another
+	// session's message, a wake, a relay, a schedule, a watch, an extension or a channel. What it cannot tell is no.
 	OwnerSentTurn(ctx context.Context) bool
 }
 
 // errNotOwners refuses a call that does not come from one of the owner's own conversations.
 var errNotOwners = errors.New(ToolName + " is only available in the owner's own conversations")
 
-// errNotOwnerTurn refuses a turn the owner did not send from a full device. The model passes it on, so it says what
-// to do in plain words.
+// errNotOwnerTurn refuses a turn the owner did not send from a full device, or could not be shown to have sent (a new
+// conversation's first message with a picture). The model passes it on, so it says what to do in plain words: a new
+// message carries the id the hub vouches for, so asking again works in each case.
 var errNotOwnerTurn = errors.New(ToolName + " reads the owner's terminal only when the owner asks for it in this " +
-	"turn from their phone or browser. Nothing was read: ask the owner to send the request from the Persona app " +
-	"or the web.")
+	"turn from their phone or browser, and a new conversation's first message counts only when it has no pictures. " +
+	"Nothing was read: ask the owner to send the request again as a new message from the Persona app or the web.")
 
 // answer answers a call of the tool: refused unless the conversation is the owner's own and the owner sent this turn
 // from a full device, so a refused call reads nothing from any computer.
