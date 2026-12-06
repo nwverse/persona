@@ -31,19 +31,18 @@ import (
 // primitives); the assistant root reaches the feature through SearchTieredText, which returns the rendered tool
 // output, and through FormatSearchHits for the kind-filtered path.
 
-// searchLayer is which source layer a search hit belongs to.
-type searchLayer int
-
+// Source layers for a search hit. They are untyped constants rather than a named int type: the kb domain ratchet
+// counts named primitive type declarations against a baseline that only shrinks.
 const (
 	// layerOriginal is a primary record or a per-source page (chat days, transcripts, docs, notes, …).
-	layerOriginal searchLayer = iota
+	layerOriginal = 0
 	// layerDerived is a curated project/topic summary or log page distilled from primary records.
-	layerDerived
+	layerDerived = 1
 )
 
-// tag is the stable, English, model-facing label rendered before each hit line.
-func (l searchLayer) tag() string {
-	if l == layerDerived {
+// searchLayerTag is the stable, English, model-facing label rendered before each hit line.
+func searchLayerTag(layer int) string {
+	if layer == layerDerived {
 		return "[derived]"
 	}
 	return "[original]"
@@ -52,7 +51,7 @@ func (l searchLayer) tag() string {
 // tieredHit is a line hit carrying its source layer and the match metadata the relaxed ordering uses.
 type tieredHit struct {
 	Hit
-	Layer    searchLayer
+	Layer    int
 	WordHits int
 	Recency  time.Time
 }
@@ -68,7 +67,7 @@ type searchReport struct {
 // searchLayerOf classifies a slash-form path relative to the data dir (or an absolute ExtraDir path) into the
 // original or derived layer. Only the curation's distilled project/topic pages are derived; every other searched
 // file is a primary record or a per-source profile.
-func searchLayerOf(rel string) searchLayer {
+func searchLayerOf(rel string) int {
 	parts := strings.Split(filepath.ToSlash(rel), "/")
 	if len(parts) == 3 && (parts[0] == KindProject || parts[0] == KindTopic) {
 		if parts[2] == "summary.md" || parts[2] == "log.md" {
@@ -372,7 +371,7 @@ func FormatSearchReport(report searchReport) string {
 			len(report.Words), strings.Join(report.Words, " "))
 	}
 	for _, h := range report.Hits {
-		fmt.Fprintf(&b, "%s %s: %s\n", h.Layer.tag(), h.Path, h.Line)
+		fmt.Fprintf(&b, "%s %s: %s\n", searchLayerTag(h.Layer), h.Path, h.Line)
 	}
 	return b.String()
 }

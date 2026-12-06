@@ -55,7 +55,7 @@ func tierLayerCounts(hits []tieredHit) (original, derived int) {
 func TestSearchLayerOfClassification(t *testing.T) {
 	cases := []struct {
 		rel  string
-		want searchLayer
+		want int
 	}{
 		{"topics/topic-alpha/summary.md", layerDerived},
 		{"projects/proj-beta/summary.md", layerDerived},
@@ -77,8 +77,8 @@ func TestSearchLayerOfClassification(t *testing.T) {
 			t.Errorf("searchLayerOf(%q) = %d, want %d", tc.rel, got, tc.want)
 		}
 	}
-	if layerOriginal.tag() != "[original]" || layerDerived.tag() != "[derived]" {
-		t.Fatalf("layer tags changed: %q %q", layerOriginal.tag(), layerDerived.tag())
+	if searchLayerTag(layerOriginal) != "[original]" || searchLayerTag(layerDerived) != "[derived]" {
+		t.Fatalf("layer tags changed: %q %q", searchLayerTag(layerOriginal), searchLayerTag(layerDerived))
 	}
 }
 
@@ -121,7 +121,7 @@ func TestSearchTieredInversionRegression(t *testing.T) {
 		}
 		for i := 0; i < 5; i++ {
 			if rep.Hits[i].Layer != layerOriginal {
-				t.Fatalf("query %q: top-5 hit[%d] is %s (%s), want an original record", w, i, rep.Hits[i].Layer.tag(), rep.Hits[i].Path)
+				t.Fatalf("query %q: top-5 hit[%d] is %s (%s), want an original record", w, i, searchLayerTag(rep.Hits[i].Layer), rep.Hits[i].Path)
 			}
 		}
 		lastOriginal, firstDerived := -1, len(rep.Hits)
@@ -282,7 +282,7 @@ func TestSearchTieredSmallLimitKeepsAnOriginal(t *testing.T) {
 			t.Fatalf("limit %d: counts original=%d derived=%d; want at least one original and derived <= %d", limit, o, d, limit/2)
 		}
 		if rep.Hits[0].Layer != layerOriginal {
-			t.Fatalf("limit %d: first hit is %s, want an original record", limit, rep.Hits[0].Layer.tag())
+			t.Fatalf("limit %d: first hit is %s, want an original record", limit, searchLayerTag(rep.Hits[0].Layer))
 		}
 	}
 }
