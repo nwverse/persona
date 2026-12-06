@@ -717,10 +717,10 @@ take as many off, so the total rises by the move's net exports only and gives no
 record fails, named as new, unless the change removes as many (a removal makes room, as it always did). The merge
 gate holds the group to the same carry (#23961): `scripts/ci/changed_ratchets.py`, run by `scripts/hooks/merge-pr.sh`
 from its own clone, has that clone's archguard (`TestDomainCarry`, the same `domainrules` code) count the moved
-packages' files at the base and as the merge leaves them; their record lines may rise by what the moves carried, and
-their count may not pass the base's and that, so a change cannot relax the check with its own code. The failures of a
-moved package whose lines were not carried name the command, and a legacy core that moves is renamed in
-`legacyCores` in the same change.
+packages' files at the base and as the merge leaves them; their record lines may rise by what the moves carried, their
+count may not pass the base's and that, and they take no new allowance, so a change cannot relax the check with its
+own code. The failures of a moved package whose lines were not carried name the command, and a legacy core that moves
+is renamed in `legacyCores` in the same change.
 
 The day the rules landed, the open PRs' additions to the record and named-primitive counts became allowances,
 `<key> <rule> <Type> #PR ...`, each naming the type a PR adds. An allowance adds one to its count's limit only while

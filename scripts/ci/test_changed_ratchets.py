@@ -5,6 +5,7 @@ commits on main after the branch. It then checks change merged onto main.
 """
 import contextlib
 import io
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -498,8 +499,9 @@ TREE_BASELINE = "internal/archguard/testdata/domain_layers/baseline.txt"  # wher
 
 
 def carry(rise, exported="", paid="", unexported="", count=0, held=0, new="", packages=GROUP):
-    """A line of TestDomainCarry's carry.txt."""
-    return "\t".join([str(rise), packages, exported, paid, unexported, str(count), str(held), new]) + "\n"
+    """A line of TestDomainCarry's carry.txt: a JSON object, its lists given space-separated here."""
+    return json.dumps({"packages": packages.split(), "rise": rise, "exported": exported.split(), "paid": paid.split(),
+                       "unexported": unexported.split(), "count": count, "held": held, "new": new.split()}) + "\n"
 
 
 def domain(**lines):
@@ -707,6 +709,68 @@ class DomainCarryTests(RepositoryCase):
             self.check()
         self.assertIn("server/internal/root/b.go conflicts with the base", str(raised.exception))
 
+    def test_a_new_allowance_in_a_moved_group_fails_even_within_the_carry(self):
+        self.move()
+        allowed = "internal/root app-exported-record Allowed #1\n"
+        self.write(DOMAIN, domain(**{"internal/root": 4, "internal/root/part": 3}).replace(allowed, "") +
+                   allowed.replace("internal/root ", "internal/root/part "))
+        self.commit("the move carries the root's allowance to the component")
+        self.carry = carry(2, "A B")
+        self.assertEqual(self.check()[0], [])
+        for line, had, has in (("internal/root/part app-exported-record Sneaky #99999\n", "0 for Sneaky", "1"),
+                               (allowed.replace("internal/root ", "internal/root/part "), "1 for Allowed", "2")):
+            self.write(DOMAIN, domain(**{"internal/root": 4, "internal/root/part": 2}) + line)
+            self.commit("a new allowance, the group's total within the carry")
+            failures, _ = self.check()
+            self.assertEqual(failures[1:], [
+                DOMAIN + ": adds the allowance " + " ".join(line.split()[:3]) + ": the base's baseline has " + had +
+                " in internal/root, internal/root/part and the merge " + has + "; allowances were the open PRs' the day "
+                "the baseline landed and none is added since, a move only carries one between the packages it moved "
+                "files between"])
+
+    def test_a_whole_package_moved_its_lines_gone(self):
+        (self.repo / "server/internal/part").mkdir(parents=True)
+        for name in ("a.go", "b.go"):
+            self.git("mv", "server/internal/root/" + name, "server/internal/part/" + name)
+        for count, fails in ((6, False), (7, True)):
+            self.write(DOMAIN, domain(**{"internal/root": 0, "internal/part": count}).replace(
+                "internal/root app-exported-record Allowed", "internal/part app-exported-record Allowed"))
+            self.commit("the root moved whole, its lines with it")
+            self.carry = carry(1, "A", packages="internal/part internal/root")
+            failures, _ = self.check()
+            self.assertEqual(bool(failures), fails)
+        self.assertIn("internal/part, internal/root app-exported-record: 6 -> 8 together (internal/part 0 -> 8, "
+                      "internal/root 6 -> 0), above the base's 6 and the 1 records the moves exported", failures[1])
+
+    def test_a_group_go_did_not_report_is_still_held_flat(self):
+        self.move()
+        self.write(DOMAIN, domain(**{"internal/root": 4, "internal/root/part": 3}))
+        self.commit("the move, its lines carried")
+        self.carry = ""
+        failures, _ = self.check()
+        self.assertEqual(failures[1:], [DOMAIN + ": adds internal/root/part app-exported-record = 3"])
+
+    def test_go_answers_only_for_the_packages_the_change_moved_files_between(self):
+        self.move()
+        self.write(DOMAIN, domain(**{"internal/root": 4, "internal/root/part": 3, "internal/other": 4}))
+        self.commit("the move, and another package's line raised")
+        for answer in (carry(9, packages=GROUP + " internal/other"),
+                       carry(1, packages="internal/root") + carry(1, packages="internal/root internal/root/part")):
+            self.carry = answer
+            with self.assertRaises(changed_ratchets.CheckError) as raised:
+                self.check()
+            self.assertIn("no package the change moved .go files between or one in two groups", str(raised.exception))
+
+    def test_a_directory_named_with_a_space_names_one_package(self):
+        self.move("server/internal/root/qq internal/other/a.go")
+        self.write(DOMAIN, domain(**{"internal/root": 6, "internal/other": 4}))
+        self.commit("a move into a directory whose name holds another package's; the root's line and that one raised")
+        self.carry = json.dumps(dict(json.loads(carry(9, "A B C D E F G H I")),  # as TestDomainCarry writes it
+                                     packages=["internal/root", "internal/root/qq internal/other"])) + "\n"
+        failures, _ = self.check()
+        self.assertEqual(self.trees["renames"], "internal/root/a.go\tinternal/root/qq internal/other/a.go\n")
+        self.assertEqual(failures[1:], [DOMAIN + ": internal/other app-exported-record: 3 -> 4"])
+
     def test_a_failed_go_run_is_an_error_never_a_pass(self):
         self.move()
         self.write(DOMAIN, domain(**{"internal/root": 4, "internal/root/part": 3}))
@@ -716,9 +780,15 @@ class DomainCarryTests(RepositoryCase):
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
             code = changed_ratchets.main(["--root", str(self.repo), "--base", "main", "--head", "change"])
         self.assertEqual((code, err.getvalue()), (2, "changed ratchets: TestDomainCarry failed\n"))
-        self.carry = "2\t" + GROUP + "\tA B\t\t\n"  # a line that is not a carry: three fields short
-        with self.assertRaises(changed_ratchets.CheckError):
-            self.check()
+        good = json.loads(carry(2, "A B"))
+        for wrong in ("2\t" + GROUP + "\tA B\t\t\t0\t0\t", json.dumps(dict(good, rise="2")),
+                      json.dumps(dict(good, held=True)), json.dumps(dict(good, rise=-1)), json.dumps(dict(good, new=None)),
+                      json.dumps(dict(good, packages=[])), json.dumps(dict(good, exported=[1])),
+                      json.dumps({key: good[key] for key in good if key != "count"}), json.dumps([good])):
+            self.carry = wrong + "\n"
+            with self.assertRaises(changed_ratchets.CheckError) as raised:
+                self.check()
+            self.assertIn("does not read as a carry", str(raised.exception))
 
     def read(self, path):
         return (self.repo / path).read_text()

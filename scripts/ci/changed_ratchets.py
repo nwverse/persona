@@ -30,11 +30,13 @@ The domain rules' baseline is read that way too, its lines one metric, except fo
 base), held as archguard's TestDomainLayers holds them (#23961): together, a count line's count and one for each
 allowance, they may rise by the records the moves exported less those they unexported, and no more; and the records
 the merge's code counts in those packages may not pass the base's count and that carry, so a record no move exported
-fails even where the base's lines had room left. A group's fall gives room to new lines as any fall does. This
-clone's archguard counts it all, never the change's own code: the moved packages' .go files at the base and as the
+fails even where the base's lines had room left. Their allowances are the base's, or ones a move carried to another
+package of the group: none is new, and none is there twice. A group's fall gives room to new lines as any fall does.
+This clone's archguard counts it all, never the change's own code: the moved packages' .go files at the base and as the
 merge leaves them go to a temporary directory, and `go test -run '^TestDomainCarry$' ./internal/archguard/ -args
 -domain-carry <dir>` runs in this clone's server/ (seconds once Go's build cache holds archguard's tests). Go runs only
-when such a record line rises or appears; without Go, or when the run fails, the check cannot run (exit 2).
+when such a record line rises or appears; without Go, or when the run fails (a baseline that TestDomainLayers would
+fail as it reads, a repeated line say, fails it), the check cannot run (exit 2).
 
 scripts/hooks/merge-pr.sh runs it before merging, with its trusted copy of this script and of the ratchets:
 
@@ -572,18 +574,26 @@ def record_package(key):
 
 
 class Carry:
-    """One line of TestDomainCarry's carry.txt (domainrules.GroupCarry): a group of packages the moves connect, how
-    far its record lines may rise together, the records the moves exported, those of them the base's allowances allow
-    already and those they unexported; and the records the group counts in the merge's code, the most it may count
-    there, and the records new since the base that no move exported."""
+    """One line of TestDomainCarry's carry.txt, a JSON object (domainrules.GroupCarry): a group of packages the moves
+    connect, how far its record lines may rise together, the records the moves exported, those of them the base's
+    allowances allow already and those they unexported; and the records the group counts in the merge's code, the most
+    it may count there, and the records new since the base that no move exported."""
+
+    LISTS = ("packages", "exported", "paid", "unexported", "new")
+    NUMBERS = ("rise", "count", "held")
 
     def __init__(self, line):
-        fields = line.split("\t")
-        if len(fields) != 8 or not all(fields[at].isdigit() for at in (0, 5, 6)) or not fields[1].split():
+        try:
+            fields = json.loads(line)
+        except ValueError:
+            fields = None
+        if (not isinstance(fields, dict) or sorted(fields) != sorted(self.LISTS + self.NUMBERS) or not fields["packages"]
+                or not all(isinstance(fields[key], list) and all(isinstance(item, str) for item in fields[key])
+                           for key in self.LISTS)
+                or not all(type(fields[key]) is int and fields[key] >= 0 for key in self.NUMBERS)):
             raise CheckError("changed ratchets: TestDomainCarry wrote a line that does not read as a carry: " + line)
-        self.rise, self.count, self.held = int(fields[0]), int(fields[5]), int(fields[6])
-        self.packages, self.exported, self.paid, self.unexported = (field.split() for field in fields[1:5])
-        self.new = fields[7].split()
+        self.rise, self.count, self.held = (fields[key] for key in self.NUMBERS)
+        self.packages, self.exported, self.paid, self.unexported, self.new = (fields[key] for key in self.LISTS)
 
     def carried(self):
         """What the moves carried, worded as TestDomainLayers words it (carry.carried)."""
@@ -595,6 +605,34 @@ class Carry:
         if self.unexported:
             text += ", less {0} they unexported".format(len(self.unexported))
         return text
+
+
+def read_carries(text, dirs):
+    """The groups carry.txt holds (Carry), each of packages in dirs, the package directories the change moved files
+    between, and no package in two: a package the rules did not get from those moves would join the group's total
+    without its code being counted, so any other answer is an error."""
+    groups, seen = [], set()
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        group = Carry(line)
+        strays = [package for package in group.packages if package not in dirs or package in seen]
+        if strays:
+            raise CheckError("changed ratchets: TestDomainCarry reported {0}, no package the change moved .go files "
+                             "between or one in two groups: {1}".format(", ".join(strays), line))
+        seen.update(group.packages)
+        groups.append(group)
+    return groups
+
+
+def allowance_types(counts, keys):
+    """{type: how many of keys (domain baseline keys) are allowances for it in counts}."""
+    types = {}
+    for key in keys:
+        fields = key.split(" ")
+        if len(fields) == 3 and key in counts:
+            types[fields[2]] = types.get(fields[2], 0) + 1
+    return types
 
 
 def write_carry_trees(change, work, dirs, moves, merged_baseline):
@@ -665,23 +703,24 @@ def domain_raises(change, before, after, moved, merged_baseline):
     together, as TestDomainLayers holds them, by this clone's archguard on the merge (TestDomainCarry): their total, a
     count line's count and one for each allowance, may rise by what the moves carried and no more, and the records the
     merge's code counts in them may not pass what the base's code counted and the moves carried, so a record no move
-    exported fails even where the base's lines had room left. A group's fall gives room to new lines elsewhere, as any
-    fall does; what the moves carried does not. Go runs only when the change moved files between packages and the
-    merge raises or adds a record line of theirs: lines that only fall are held as any others."""
+    exported fails even where the base's lines had room left; and the group takes no allowance for a type more often
+    than the base's lines give it one (Base.allowsType). A group's fall gives room to new lines elsewhere, as any fall
+    does; what the moves carried does not. Go runs only when the change moved files between packages and the merge
+    raises or adds a record line of theirs: lines that only fall are held as any others."""
     moves = domain_moves(change)
     dirs = {go_dir(path) for old, new in moves if go_dir(old) != go_dir(new) for path in (old, new)}
     if not any(record_package(key) in dirs and after[key] > before.get(key, 0) for key in after):
         return raised_entries(DOMAIN_LAYERS, before, after, moved), []
     with tempfile.TemporaryDirectory(prefix="changed-ratchets-carry-") as work:
         write_carry_trees(change, work, dirs, moves, merged_baseline)
-        groups = [Carry(line) for line in run_domain_carry(os.path.join(change.repo.root, "server"), work).splitlines()
-                  if line.strip()]
+        groups = read_carries(run_domain_carry(os.path.join(change.repo.root, "server"), work), dirs)
     before, after = dict(before), dict(after)
     found, notes, given = [], [], 0
     for group in groups:
         keys = sorted(key for key in set(before) | set(after) if record_package(key) in group.packages)
         counts = [key for key in keys if len(key.split(" ")) == 2]  # a count's key holds its allowances too
         was, now = (sum(side.get(key, 0) for key in counts) for side in (before, after))
+        failed = len(found)
         if now > was + group.rise:
             found.append("{0}: {1} {2}: {3} -> {4} together ({5}), above the base's {3} and the {6}: a record no move "
                          "exported is new, so fix it instead of recording it ({7})".format(
@@ -696,7 +735,18 @@ def domain_raises(change, before, after, moved, merged_baseline):
                              DOMAIN_LAYERS, ", ".join(group.packages), DOMAIN_RECORDS, group.count, group.held,
                              group.carried(), "; new since the base, and no move exported them: " + ", ".join(group.new)
                              if group.new else "", NAMES_HINT))
-        elif now > was and now <= was + group.rise:
+        # An allowance is an open PR's from the day the baseline landed (Base.allowsType): a move carries one to another
+        # package of the group, and the group gets no new one, nor one twice.
+        had, has = allowance_types(before, keys), allowance_types(after, keys)
+        for key in keys:
+            kind = key.split(" ")[2:]
+            if kind and key in after and key not in before and has[kind[0]] > had.get(kind[0], 0):
+                found.append("{0}: adds the allowance {1}: the base's baseline has {2} for {3} in {4} and the merge "
+                             "{5}; allowances were the open PRs' the day the baseline landed and none is added since, "
+                             "a move only carries one between the packages it moved files between".format(
+                                 DOMAIN_LAYERS, key, had.get(kind[0], 0), kind[0], ", ".join(group.packages),
+                                 has[kind[0]]))
+        if len(found) == failed and now > was:
             notes.append("{0}: {1} {2}: {3} -> {4} together, within the base's {3} and the {5} "
                          "(TestDomainCarry)".format(DOMAIN_LAYERS, ", ".join(group.packages), DOMAIN_RECORDS, was, now,
                                                     group.carried()))
