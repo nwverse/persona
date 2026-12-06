@@ -944,9 +944,11 @@ func TestFoldInitializeInstructions(t *testing.T) {
 // TestFoldingMainFixtureByteReduction replays a Main-session catalog through the real handle tools/list path with a
 // fake node. The built-in definitions are the exact shipped prompts (English render, the same byte convention as
 // toolfold.TestSceneCoreByteBudgets and the #23568 static measurement); the app-declared phone catalog (announced by
-// the iPhone app at runtime, not present as server prompt files) is loaded from testdata/main_phone_tools.json.
-// Folding=false advertises every definition (today's behavior); folding=true advertises the pinned SceneMain core
-// plus the two meta-tools. The assertion is the design ST2 acceptance line: at least 90% fewer compact JSON bytes.
+// the iPhone app at runtime, not present as server prompt files) is loaded from testdata/main_phone_tools.json with
+// representative full-depth schemas and model-facing descriptions at the scale of the real app catalog (design §5
+// measures ~1.1+ KiB per phone tool). Folding=false advertises every definition (today's behavior); folding=true
+// advertises the pinned SceneMain core plus the two meta-tools. The assertion is the design ST2 acceptance line:
+// at least 90% fewer compact JSON bytes.
 func TestFoldingMainFixtureByteReduction(t *testing.T) {
 	t.Setenv("PERSONA_ASSISTANT", "1")
 
