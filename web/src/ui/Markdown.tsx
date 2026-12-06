@@ -14,6 +14,7 @@ import { t } from "../i18n";
 import { Icon } from "./icons";
 import { lazyPage } from "../lib/lazy-page";
 import { ExternalImage } from "./ExternalImage";
+import { outwardPlace } from "./outward-place";
 import { ReplyPicturesContext } from "./reply-pictures-context";
 import { LocalImageRun, ReplyImagesRun, useReplyImages } from "./reply-images-lazy";
 import { AssistantCard, CARD_LANGUAGES } from "./AssistantCard";
@@ -459,17 +460,6 @@ export const markdownComponents: Components = {
     </td>
   ),
 };
-/** Where an outward link or picture really goes, in a few words: an address's host, any other kind as written. */
-export function outwardPlace(href: string | undefined): string {
-  if (!href) return "";
-  try {
-    const url = new URL(href);
-    return url.protocol === "http:" || url.protocol === "https:" ? url.host : href;
-  } catch {
-    return href;
-  }
-}
-
 /** A link in outward words (`outward`): its words, then where it really goes, so link text cannot hide its address
  *  (the whole of it on hover). A bare address already shows itself. */
 function OutwardLink({ href, children }: { href?: string; children?: React.ReactNode }) {
@@ -483,20 +473,13 @@ function OutwardLink({ href, children }: { href?: string; children?: React.React
   );
 }
 
-/** A picture in outward words: never loaded (loading it tells its host who looked), a link to it instead. */
-function OutwardImage({ src, alt }: React.ComponentProps<"img"> & { node?: unknown }) {
-  const where = typeof src === "string" ? src : undefined;
-  return (
-    <a href={where ? linkHref(where) : undefined} title={where} target="_blank" rel="noreferrer noopener" data-outward-image>
-      {t("ui-markdown.outward_image", { host: outwardPlace(where) })}{alt ? ` · ${alt}` : ""}
-    </a>
-  );
-}
+// A picture in outward words is never loaded: a link naming its host, in its own chunk with its words (OutwardImage.tsx).
+const OutwardImage = lazyPage(() => import("./OutwardImage").then((m) => m.OutwardImage));
 
 /** What `outward` puts over the components: links that show where they go, pictures that are not loaded. */
 const OUTWARD_COMPONENTS: Components = {
   a: ({ href, children }) => <OutwardLink href={href}>{children}</OutwardLink>,
-  img: (props) => <OutwardImage {...props} />,
+  img: ({ src, alt }) => <Suspense fallback={null}><OutwardImage src={src} alt={alt} /></Suspense>,
 };
 
 // A run of a reply's pictures (#9475), drawn by its own chunk; Components' type lists HTML's elements only.

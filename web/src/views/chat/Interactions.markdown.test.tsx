@@ -91,9 +91,12 @@ describe("script permission summaries", () => {
     expectChatMarkdown();
   });
 
-  it.each(plainFormats)("keeps the literal preformatted summary when format is $name", ({ value }) => {
+  it.each(plainFormats)("keeps the literal summary when format is $name", ({ value }) => {
     show(permission(value));
-    expect(host.querySelector<HTMLPreElement>("[data-card] pre")?.textContent).toBe(source);
+    // its literal words, line breaks kept, folded in the card rather than in a box of its own (#24195)
+    const literal = host.querySelector<HTMLElement>("[data-card] [data-approval-context], [data-card] [data-approval-lead]");
+    expect(literal?.textContent).toBe(source);
+    expect(literal?.className).toContain("whitespace-pre-wrap");
     expectNoMarkdown();
   });
 });
