@@ -5768,6 +5768,17 @@ The manager ↔ node protocol (the `node.*`, `sessions.*`, `session.*`… RPC ov
   carries `{id, error}` after a committed upload fails the installed executable's resident reload check. The manager
   fails the deploy waiting on that transaction ID with the supplied error. Older managers ignore the event, while
   older nodes omit it and keep the existing confirmation flow. Local rollback and the protocol floor are unchanged.
+- **Moving to a resident node that started later (#24268).** A `node --stdio` that found no resident node listening
+  serves its connection itself and keeps looking (`server/internal/node/attach_watch.go`): every 5 s it dials the attach
+  socket and closes the dial before writing anything, which a resident node drops without replacing its connection.
+  Once one listens and ending the connection would cut nothing (no busy assistant, no Agent starting: the rule a node
+  update waits on), it sends `node.restarting` with `{}` and the `state.load {restart_barrier:true}` fence above, then
+  ends the connection with exit 0; the manager's next connection is relayed to the resident node. Work that began
+  before the fence's answer takes it back (`restart_barrier:false`) and the look goes on. While a resident node's
+  socket file is there (one ran on the computer; the uninstallers remove it) such a node announces
+  `resident_pending_v1`, so the manager tells a resident node not reached yet from none installed. A manager from
+  before #5277 ignores the event and reads the fence as an ordinary `state.load`: it sees the connection end and
+  reconnects as after any drop. A node from before this never looks again, as before.
 - **Node update draining (#16517).** Nodes announcing `node_update_drain_v1` separate graceful draining from post-`exec`
   confirmation. After `node.update.commit` succeeds and its reply is written, the resident sends `node.update.draining`
   with `{id, target}` and reports the same object in `node.info.update_draining` until handover; `node.restarting` then
@@ -7815,7 +7826,9 @@ every device of theirs follows it.
   own while there was no record (a hub or manager without the route, a new default manager) PUTs it when the answer has none.
 - `pages` is the sidebar's arrangement (#9071 groups, #13798 More), as the web keeps it (`web/src/lib/sidebar-pages.ts`):
   `{"order": [<page>], "shown": [<page>], "hidden": [<page>], "more"?: boolean, "groups"?: [{"id", "title"?}], "assign"?: {<page>: <group id>}, "removed"?: [<group id>]}`.
-  `order` is the user's order; `shown` / `hidden` the pages switched into the sidebar or put under More; `more` is a
+  `order` is the user's order, which keeps the pages not there now (a module or Labs page switched off, an extension
+  disabled) in their places so they come back there (#24252: the web and iOS write the new order of the pages there are
+  into the saved places of the pages there are; older web, Android and Harmony clients may drop them); `shown` / `hidden` the pages switched into the sidebar or put under More; `more` is a
   legacy field from older Web clients that could hide the More entry itself. Current Web accepts and ignores it, showing
   More whenever it holds a page; `groups` the groups in
   their order, where `""` is the built-in **Pages**, `u:<id>` a group the user made (a title is required) and any other id an
@@ -7868,6 +7881,7 @@ every device of theirs follows it.
 | `<persona-context kind="workspace" title="…" url="" machine="<machine id>" cwd="<folder>" branch="…">` | web and the iPhone/iPad shell composer (a workspace picked in the assistant's @ menu, #5594 / #2599) | shown like the other blocks. Before the assistant gets it, the manager replaces the block (same tag, `branch` dropped) with where to dispatch by default, knowledge-base projects and recent Agents in that folder (docs/assistant/assistant.md "Workspace mentions"); a block naming an unknown computer is passed on as written |
 | `<persona-context kind="context" title="…" url="persona://session/<machine id>/<session id>">` | web, iOS and Android (another session picked in the @ menu) | shown like the other blocks. Before an Agent (not an assistant conversation or a guest) gets it among the leading blocks, its node ends the block's body with the session's address and how to read it with `a2a_read` or message it with `a2a_send`, naming the node's executable for a harness without the Persona MCP tools (docs/integrations/a2a.md "Sessions quoted with @", #13831); a block that already ends with that note is passed on as written |
 | `<persona-context kind="skill" title="…" url="" ref="<opaque id>">source and description</persona-context>` | Web Assistant and Agents composer | an explicit selection, only recognized among leading context blocks; never inferred from `@name`, email, file paths or quoted/later prose. The current manager and node resolve `ref` against the target environment's catalog, never a client path or display name. Draft/queue/outbox/history keep this text. Old clients display it as an ordinary context; old messages need no new fields. Node-generated `kind="skill-instructions"` carries Claude's exact-file reading adapter and is hidden by Web transcript/queue readers, not restored as a user selection. |
+| `<persona-context kind="side-conversation">note</persona-context>` and the standalone `<persona-side-conversation />` | hub (`agent_send`, `agent_switch`, `agents_switch` to an Agent that holds another conversation's task: `server/internal/prompts/assistant/side_conversation.md`) | a separate request, never the owner answering that task; the hub reads either part as one (`IsSideConversation`). Not a quote: the web strips the marker wherever it is, draws the bubble with the message alone and a "Separate request" label in the bubble's label slot, whose card says what that means and shows the note as the Agent got it (#24254). A block with no `kind` stays an ordinary context |
 | `<persona-context kind="forward" title="…" url="persona://session/…?at=…" msg="…" role="…" author="…" chat="…" project="…" machine="…" time="…">` | iOS (Forward on a message, #3807; several at once, #3838), web (#3899), Android (#3901) | the user forwarded a message (or several, one block each) from another chat: a card at the top of the user's bubble that opens the original; see "Forwarded messages" below |
 | `<cross-session-message from-name="…">…</cross-session-message>` | Claude Code (cross-session messages) | a left-side "From name" card, body rendered as Markdown |
 
