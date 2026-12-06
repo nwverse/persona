@@ -32,7 +32,7 @@ let host: HTMLDivElement;
 let root: Root;
 let answerRoster: (roster: ManagerList) => void;
 let answerAssistant: (response: Response) => void;
-const render = () => act(() => root.render(<PersonaAssistant onToggleSidebar={() => {}} />));
+const render = (sid?: string) => act(() => root.render(<PersonaAssistant sid={sid} onToggleSidebar={() => {}} />));
 const chat = () => host.querySelector("[data-chat]");
 
 async function deliverRoster(online = true) {
@@ -88,6 +88,14 @@ it("mounts the hinted main as soon as the roster arrives on a cold start", async
     answerAssistant(Response.json({ machine_id: "hinted-node", main: "hinted-chat", conversations: [] }));
     await reading;
   });
+});
+
+it("keeps a conversation link loading when only the main hint is available", async () => {
+  render("other-chat");
+  await deliverRoster();
+
+  expect(chat()).toBeNull();
+  expect(host.querySelector('[role="status"]')).not.toBeNull();
 });
 
 it("remounts the chat when the assistant response names a different main", async () => {
