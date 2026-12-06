@@ -606,9 +606,9 @@ func (s *Service) addHeldRows(machine string, list []proto.Session, held map[str
 	return list
 }
 
-type inventoryOption uint8
+type inventoryOption struct{ publish bool }
 
-const markPublishedStates inventoryOption = 1 // used only by publishListAtArchiveMark
+var markPublishedStates = inventoryOption{publish: true} // used only by publishListAtArchiveMark
 
 // decorateInventory owns list. Both full and partial reads reuse the publisher's marks.
 func (s *Service) decorateInventory(machine string, list []proto.Session, complete bool, opts ...inventoryOption) []proto.Session {

@@ -428,6 +428,7 @@ func (s *Service) fleetStart(ctx context.Context) {
 func agentState(sess proto.Session, seenAt time.Time) string {
 	return fleetstate.AgentState(sess, seenAt)
 }
+
 func seenFinishedTurn(updated, seen time.Time) bool {
 	return fleetstate.SeenFinishedTurn(updated, seen)
 }
