@@ -30,6 +30,14 @@ var (
 	toolDisplayName = textfmt.ToolDisplayName
 )
 
+// cmpOr is s, or fallback when s is blank.
+func cmpOr(s, fallback string) string {
+	if strings.TrimSpace(s) == "" {
+		return fallback
+	}
+	return s
+}
+
 // transcriptText is a conversation's recent items for a model to read (agent_read, conversation_read): the
 // messages, tool calls in one line each, failed results, cut to at most the last 40 000 bytes at a rune boundary.
 // link is the conversation's web page ("" for none): each message then carries its own link

@@ -466,7 +466,7 @@ func (s *Service) confirmOutboundTo(ctx context.Context, machine, self, targetMa
 	source := cardSecretForm
 	// Approval belongs to this exact proposal, track and decision authority, including cache hits.
 	key := outboundKey(self, tool, text, summary, space, source, string(input))
-	allowed, outcome, err = s.outbound.confirm(ctx, key, func() (bool, string, error) {
+	allowed, outcome, err = s.outbound.Confirm(ctx, key, func() (bool, string, error) {
 		l := s.lang(ctx)
 		now := time.Now().UTC()
 		ix := proto.Interaction{ID: "ix_" + randomHex(6), MachineID: home, SessionID: self, Kind: proto.IxPermission, ToolName: tool,
