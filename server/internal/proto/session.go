@@ -504,13 +504,6 @@ type Session struct {
 	// tools its last_text stays put for minutes, and a task card showing it looked stuck. Empty once it writes text.
 	Activity   string     `json:"activity,omitempty"`
 	ActivityAt *time.Time `json:"activity_at,omitempty"`
-	// ActivitySummary is Activity in the owner's language without the Agent's own words, and ActivityOriginal those
-	// words as the line quotes them (#24549, transcript.ActivityParts): a fixed line or a step on something named is its
-	// summary alone ("Running tests", "Reading tasks.go"); a step quoting the Agent (a command's description or the
-	// command, a subtask's description, a web search, a search pattern) says what kind of step it is ("Running a
-	// command") and keeps the words apart. Set by the manager; no summary for a line it does not know.
-	ActivitySummary  string `json:"activity_summary,omitempty"`
-	ActivityOriginal string `json:"activity_original,omitempty"`
 	// Rev changes whenever the transcript does (its size): the app pulls new items for every session whose rev
 	// differs from what it has, without opening it. Changes travel as the light `revs` event.
 	Rev                 int64 `json:"rev,omitempty"`

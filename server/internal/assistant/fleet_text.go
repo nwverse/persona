@@ -81,7 +81,7 @@ func runtimeFailureText(l i18n.Lang, s string) string {
 // latest tool calls do. The node's slices are shared: changed ones are copied.
 func localizeSession(l i18n.Lang, s *proto.Session) {
 	summary, original := transcript.ActivityParts(s.Activity) // the owner's words apart from the Agent's (#24549)
-	s.ActivitySummary, s.ActivityOriginal = activityText(l, summary), original
+	s.SetActivityParts(activityText(l, summary), original)
 	if l == i18n.ZhHans || !i18n.Valid(l) {
 		return
 	}
