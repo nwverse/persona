@@ -35,8 +35,9 @@ package of the group: none is new, and none is there twice. A group's fall gives
 This clone's archguard counts it all, never the change's own code: the moved packages' .go files at the base and as the
 merge leaves them go to a temporary directory, and `go test -run '^TestDomainCarry$' ./internal/archguard/ -args
 -domain-carry <dir>` runs in this clone's server/ (seconds once Go's build cache holds archguard's tests). Go runs only
-when such a record line rises or appears; without Go, or when the run fails (a baseline that TestDomainLayers would
-fail as it reads, a repeated line say, fails it), the check cannot run (exit 2).
+when such a record line rises or appears; without Go, when the run fails (a baseline that TestDomainLayers would fail
+as it reads, a repeated line say, fails it), or when a .go file of those packages has a tab or newline in its name,
+the check cannot run (exit 2).
 
 scripts/hooks/merge-pr.sh runs it before merging, with its trusted copy of this script and of the ratchets:
 
@@ -544,14 +545,18 @@ NAMES_HINT = ("python3 scripts/test/name_freezes.py moves prints what the moves 
               "CI_BASE_SHA names the new records")
 
 
-def server_go(path):
+def rules_go(path):
     """Whether path is a .go file under server/ that the domain rules read (domainrules' Load and Moves): none in a
-    testdata, vendor or hidden directory and no hidden file; nor one with a tab or newline, which renames cannot
-    hold."""
+    testdata, vendor or hidden directory and no hidden file."""
     parts = path.split("/")
-    if parts[0] != "server" or len(parts) < 2 or not path.endswith(".go") or "\t" in path or "\n" in path:
+    if parts[0] != "server" or len(parts) < 2 or not path.endswith(".go"):
         return False
     return not any(p in SKIPPED_DIRS or p[:1] in "._" for p in parts[1:-1]) and parts[-1][:1] not in "._"
+
+
+def odd_name(path):
+    """Whether path holds a tab or newline, which TestDomainCarry's renames cannot hold."""
+    return "\t" in path or "\n" in path
 
 
 def go_dir(path):
@@ -563,7 +568,7 @@ def domain_moves(change):
     """[(old, new)]: the .go files under server/ the change itself moved (git's renames since the merge base), as
     TestDomainLayers reads them."""
     return sorted((old, new) for new, old in change.repo.renames(change.ancestor, change.head, under="server").items()
-                  if server_go(old) and server_go(new))
+                  if rules_go(old) and rules_go(new) and not odd_name(old) and not odd_name(new))
 
 
 def record_package(key):
@@ -587,7 +592,8 @@ class Carry:
             fields = json.loads(line)
         except ValueError:
             fields = None
-        if (not isinstance(fields, dict) or sorted(fields) != sorted(self.LISTS + self.NUMBERS) or not fields["packages"]
+        if (not isinstance(fields, dict) or sorted(fields) != sorted(self.LISTS + self.NUMBERS)
+                or not fields["packages"]
                 or not all(isinstance(fields[key], list) and all(isinstance(item, str) for item in fields[key])
                            for key in self.LISTS)
                 or not all(type(fields[key]) is int and fields[key] >= 0 for key in self.NUMBERS)):
@@ -640,10 +646,15 @@ def write_carry_trees(change, work, dirs, moves, merged_baseline):
     under server/) at the base and as the merge leaves them, under their paths in server/, each with its domain
     baseline (the merge's is merged_baseline); and renames, the moves. A file the change moved and the base changed
     since is merged at its new path, as git's merge follows the rename; any other file the two sides change in
-    conflicting ways stops the check."""
+    conflicting ways stops the check, and so does a file there whose name holds a tab or newline: the moves that name
+    it cannot be written, and left out, its records would not be counted."""
     listed = change.repo.files_in(change.base, sorted("server/" + d if d else "server" for d in dirs))
-    base_files = [path for path in listed if server_go(path) and go_dir(path) in dirs]
-    touched = sorted(path for path in change.touched if server_go(path) and go_dir(path) in dirs)
+    base_files = [path for path in listed if rules_go(path) and go_dir(path) in dirs]
+    touched = sorted(path for path in change.touched if rules_go(path) and go_dir(path) in dirs)
+    odd = sorted(path for path in set(base_files) | set(touched) if odd_name(path))
+    if odd:
+        raise CheckError("changed ratchets: a tab or newline in the name of {0}: the records the moves carried cannot "
+                         "be counted on the merge, so rename it".format(", ".join(repr(path) for path in odd)))
     merged = change.as_merged(touched)
     for old, new in moves:
         if merged.get(old) is CONFLICT and new in merged:
@@ -764,7 +775,7 @@ def baseline_raises(change):
         return [], []
     base_texts = change.repo.blobs(change.base, paths)
     merged = change.as_merged(paths)
-    moved = None
+    moved, raised = None, False
     failures, notes = [], []
     for path in paths:
         if path not in base_texts or merged[path] is None:
@@ -791,9 +802,10 @@ def baseline_raises(change):
             found, carried = domain_raises(change, before, after, moved, merged[path])
             failures.extend(found)
             notes.extend(carried)
+            raised = raised or bool(found)  # each follows a line the merge raises or adds, the code count too
             continue
         failures.extend(raised_entries(path, before, after, moved))
-    if any(": adds " in line or " -> " in line for line in failures):
+    if raised or any(": adds " in line or " -> " in line for line in failures):
         failures.insert(0, "changed ratchets: the merge raises a baseline; baselines only go down, so fix the new "
                            "findings instead of recording them (docs/operations/testing.md, \"Count ratchets\"):")
     return failures, notes

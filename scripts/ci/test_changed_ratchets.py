@@ -595,12 +595,28 @@ class DomainCarryTests(RepositoryCase):
         self.commit("the lines within the carry, one record more in the code")
         self.carry = carry(3, "A B C", count=5, held=4, new="Probe")
         failures, notes = self.check()
+        self.assertIn("the merge raises a baseline", failures.pop(0))
         self.assertEqual((failures, notes), ([
             DOMAIN + ": internal/root, internal/root/part app-exported-record: the merge's code counts 5 records "
             "together, more than the 4 TestDomainLayers holds it to, the base's code's and the 3 records the moves "
             "exported; new since the base, and no move exported them: Probe: a record no move exported is new, so fix "
             "the code that adds it (python3 scripts/test/name_freezes.py moves prints what the moves carried, and "
             "TestDomainLayers with CI_BASE_SHA names the new records)"], []))
+
+    def test_two_groups_each_take_their_own_carry(self):
+        self.move()
+        (self.repo / "server/internal/existing/sub").mkdir(parents=True)
+        self.git("mv", "server/internal/existing/e.go", "server/internal/existing/sub/e.go")
+        self.write(DOMAIN, domain(**{"internal/root": 4, "internal/root/part": 4, "internal/existing": 1}))
+        self.commit("two moves: the root's group one past its carry, the other group one down")
+        self.carry = carry(2, "A B", count=4, held=4) + carry(0, packages="internal/existing internal/existing/sub")
+        failures, notes = self.check()
+        self.assertEqual((failures[1:], notes), ([
+            DOMAIN + ": internal/root, internal/root/part app-exported-record: 6 -> 9 together (internal/root 6 -> 5, "
+            "internal/root/part 0 -> 4), above the base's 6 and the 2 records the moves exported: a record no move "
+            "exported is new, so fix it instead of recording it (" + changed_ratchets.NAMES_HINT + ")"], []))
+        self.assertEqual(self.trees["renames"], "internal/existing/e.go\tinternal/existing/sub/e.go\n"
+                         "internal/root/a.go\tinternal/root/part/a.go\n")
 
     def test_a_package_outside_the_group_still_may_not_rise(self):
         self.move()
@@ -771,6 +787,27 @@ class DomainCarryTests(RepositoryCase):
         self.assertEqual(self.trees["renames"], "internal/root/a.go\tinternal/root/qq internal/other/a.go\n")
         self.assertEqual(failures[1:], [DOMAIN + ": internal/other app-exported-record: 3 -> 4"])
 
+    def test_a_tab_or_newline_in_a_moved_packages_file_name_stops_the_check(self):
+        self.carry = carry(9, "A B C D E F G H I", count=9, held=9)
+        self.move()
+        self.write(DOMAIN, domain(**{"internal/root": 4, "internal/root/part": 4}))
+        self.commit("the move, its lines carried and one more")
+        for path in ("server/internal/root/part/probe\ttab.go", "server/internal/root/probe\nline.go"):
+            self.write(path, "package part\n\n// Probe is new.\ntype Probe struct{ Name string }\n")
+            self.commit("a new record in a file named with a tab or newline")
+            with self.assertRaises(changed_ratchets.CheckError) as raised:
+                self.check()
+            self.assertIn("a tab or newline in the name of " + repr(path), str(raised.exception))
+            self.git("rm", "-q", path)
+            self.commit("gone again")
+            self.assertEqual(self.check()[0], [])
+        self.on_main(lambda: self.write("server/internal/root/part\tb.go", "package root\n"))
+        self.git("merge", "-q", "main")
+        with self.assertRaises(changed_ratchets.CheckError) as raised:
+            self.check()
+        self.assertIn("a tab or newline in the name of 'server/internal/root/part\\tb.go'", str(raised.exception))
+        self.assertEqual(len(self.calls), 2)  # only the checks with no such name ran Go
+
     def test_a_failed_go_run_is_an_error_never_a_pass(self):
         self.move()
         self.write(DOMAIN, domain(**{"internal/root": 4, "internal/root/part": 3}))
@@ -784,7 +821,8 @@ class DomainCarryTests(RepositoryCase):
         for wrong in ("2\t" + GROUP + "\tA B\t\t\t0\t0\t", json.dumps(dict(good, rise="2")),
                       json.dumps(dict(good, held=True)), json.dumps(dict(good, rise=-1)), json.dumps(dict(good, new=None)),
                       json.dumps(dict(good, packages=[])), json.dumps(dict(good, exported=[1])),
-                      json.dumps({key: good[key] for key in good if key != "count"}), json.dumps([good])):
+                      json.dumps({key: good[key] for key in good if key != "count"}), json.dumps(dict(good, extra=1)),
+                      json.dumps([good])):
             self.carry = wrong + "\n"
             with self.assertRaises(changed_ratchets.CheckError) as raised:
                 self.check()
@@ -820,6 +858,12 @@ class DomainCarryRunnerTests(unittest.TestCase):
             with self.assertRaises(changed_ratchets.CheckError) as raised:
                 self.run_with(script)
             self.assertIn(error, str(raised.exception))
+
+    def test_a_run_over_the_timeout_is_an_error(self):
+        with mock.patch.object(changed_ratchets, "GO_TIMEOUT", 1):
+            with self.assertRaises(changed_ratchets.CheckError) as raised:
+                self.run_with("exec /bin/sleep 5\n")
+        self.assertEqual(str(raised.exception), "changed ratchets: TestDomainCarry ran over 1 s")
 
     def test_its_carry_is_read_from_the_work_directory(self):
         text = self.run_with("printf '1\\tinternal/x internal/y\\t\\t\\t\\n' > \"$8/carry.txt\"\n")
