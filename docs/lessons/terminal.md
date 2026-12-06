@@ -161,3 +161,16 @@ confirmed close that rechecks the fingerprint (`node/close_occupant.go`). Treat 
 by its own process's `sessions/<pid>.json`, never by the engine's report alone: herdr keeps the last reported session.
 Every pane close stays in a function listed in `terminal_guard_test.go`'s `paneClosers`; a helper that decides
 (refuse, quit first, already gone) and leaves the close to the listed caller needs no new entry.
+
+## A workspace picked by its label needs that label kept off every other one, and every list to know it (#24420)
+
+The home space (My terminals) is the classic herdr workspace labelled exactly `~`. The first version only left it out of
+the automatic placements (`workspaceFor`, `firstLaunchSpace`), and review found two gaps. The node itself could still
+make a `~` workspace: a start or Open Terminal Here in a folder named `~` labels the new workspace after the folder, and
+that workspace then became a home space candidate, taking over My terminals when its id sorted lower. And the workspace
+catalog (`workspaces.list`), which the Agents workspace tree, the board and the task pickers read, still listed the home
+space as a workspace titled `~` that no client could tell apart, since clients may not match labels. When a label picks
+out a special workspace, keep that label off every workspace the node makes at the one place the host creates them
+(`ordinarySpaceLabel` in `herdrHost.CreateSpaceEnv`, with a path of its own for the special one), and go through every
+reader of the host's workspaces (`Spaces`, `Snapshot`, the kept layouts) for the lists and placements that must mark or
+leave out that workspace.

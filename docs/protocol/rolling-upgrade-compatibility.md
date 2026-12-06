@@ -659,8 +659,8 @@ sends itself is named from its own `session.start` answer, whatever the hub's ve
 | --- | --- |
 | New client, new hub, new node | The client offers the home terminal on a computer whose listing says `home_space`; `{home: true, reuse}` opens or reuses a shell in the workspace marked `role: "home"`. |
 | New client, new hub, older node | The listing has no `role` and no `home_space`, so the client does not offer it there; a request that asks anyway is answered 409 `node_outdated` by the hub (the node never hears it). A node from before the handshake counts as lacking the capability (devices `nodeHas`, hub `hasCapability`). |
-| New client, older hub | No `pane_home_space` feature: the client does not ask. An older hub drops `home` and answers 400 `workspace_id is required`, so nothing opens elsewhere. A newer node's `role` and `home_space` still pass through the older hub's raw listing and mean nothing without the feature. |
-| Older client, new hub or node | The fields are optional and additive: an older client draws the home space as one more workspace (labelled `~`) and never sends `home`. |
+| New client, older hub | No `pane_home_space` feature: the client must not ask, and gates every home request on the feature. An older hub ignores `home`: without `cwd` it answers 400 `workspace_id is required`, but with `cwd` it opens an ordinary shell (`panes.new`) in the first workspace, or a new one for the folder, not in the home space. A newer node's `role` and `home_space` still pass through the older hub's raw listing and mean nothing without the feature. |
+| Older client, new hub or node | The fields are optional and additive: an older client's terminal browser draws the home space as one more workspace (labelled `~`) and never sends `home`. A newer node leaves the home space out of its workspace catalog (`workspaces.list`), so no client's workspace tree, board or task picker lists it; an older node lists any `~` workspace there as before. |
 | Any manager | Unchanged: the route and the listing are the hub's relays, and the capability rides in `node.info` as every other one. |
 
 ## Start-defaults field convergence (#11719)
