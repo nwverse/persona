@@ -91,6 +91,7 @@ const labsSettings = await import('../entry/src/main/ets/core/LabsSettings.ts');
 const settingsCopy = await import('../entry/src/main/ets/core/SettingsCopy.ts');
 const verifyDrawerMod = await import('../entry/src/main/ets/core/VerifyDrawer.ts');
 const wireMod = await import('../entry/src/main/ets/models/Wire.ets');
+const galleryMod = await import('../entry/src/main/ets/core/MessageImageGallery.ts');
 
 test('FeedTailProtocol & AssistantFeed build mutually-exclusive feed_tail + plans=ref paths and preserve legacy paginate=1', () => {
   assert.equal(
@@ -868,4 +869,106 @@ test('VerifyDrawer formatting, live subscription, offline Lab toggle error safet
 
   const appearanceSource = readFileSync(new URL('../entry/src/main/ets/components/PhoneAppearanceSettings.ets', testDir), 'utf8');
   assert.match(appearanceSource, /accessibilityGroup\(true\)[\s\S]*?accessibilityText\(tr\('settings_copy_to_others'\)/);
+});
+
+test('Step 2: Conversation & MessagePictureBlock plumb sourceMachine, imageVersion, and width bounds for ?preview=N; ClientModel LAN alt handling', async () => {
+  // Transcript item metadata helpers extract logical source_machine and image.version.
+  assert.equal(
+    galleryMod.transcriptItemSourceMachine({ id: 'img-1', source_machine: 'worker-mac-2' }),
+    'worker-mac-2'
+  );
+  assert.equal(
+    galleryMod.transcriptItemImageVersion({ id: 'img-1', image: { version: 'vhash-123' } }),
+    'vhash-123'
+  );
+  assert.equal(
+    galleryMod.transcriptItemImageVersion({ id: 'fold-1', version: 'vhash-fold' }),
+    'vhash-fold'
+  );
+
+  // Grouped user image entries carry per-item sourceMachine and imageVersion through messageAttachmentImages.
+  const imgMsg0 = new wireMod.ChatMessage('msg#0', 'user', '');
+  imgMsg0.ownerTarget = 'conv:main';
+  imgMsg0.itemId = 'msg#0';
+  imgMsg0.imageId = 'img-0';
+  imgMsg0.sourceMachine = 'worker-mac-2';
+  imgMsg0.imageVersion = 'v-zero';
+  imgMsg0.imageMeta['img-0'] = { sourceMachine: 'worker-mac-2', imageVersion: 'v-zero' };
+
+  const imgMsg1 = new wireMod.ChatMessage('msg#1', 'user', '');
+  imgMsg1.ownerTarget = 'conv:main';
+  imgMsg1.itemId = 'msg#1';
+  imgMsg1.imageId = 'img-1';
+  imgMsg1.sourceMachine = 'worker-mac-3';
+  imgMsg1.imageVersion = 'v-one';
+  imgMsg1.imageMeta['img-1'] = { sourceMachine: 'worker-mac-3', imageVersion: 'v-one' };
+
+  const anchorMsg = new wireMod.ChatMessage('msg#2', 'user', 'Check both photos');
+  anchorMsg.ownerTarget = 'conv:main';
+  anchorMsg.itemId = 'msg#2';
+
+  const grouped = galleryMod.groupUserImages([imgMsg0, imgMsg1, anchorMsg]);
+  assert.equal(grouped.length, 1);
+  const attachments = galleryMod.messageAttachmentImages(grouped[0], 'conv:main');
+  assert.equal(attachments.length, 2);
+  assert.equal(attachments[0].itemId, 'img-0');
+  assert.equal(attachments[0].sourceMachine, 'worker-mac-2');
+  assert.equal(attachments[0].imageVersion, 'v-zero');
+  assert.equal(attachments[1].itemId, 'img-1');
+  assert.equal(attachments[1].sourceMachine, 'worker-mac-3');
+  assert.equal(attachments[1].imageVersion, 'v-one');
+
+  // Verify loadMessageImage uses ?preview=384&v=<version> when the logical sourceMachine supports session_image_preview.
+  const requestedRoutes = [];
+  const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 13, 10, 26, 10, 0, 0, 0, 0]).buffer;
+  const mockModel = {
+    connected: true,
+    profile: { id: 'hub-1' },
+    selected: { kind: 'session', id: 'sess-1', session: 'sess-1', machine: 'primary-mac', state: 'online', path: '/repo' },
+    directoryMachines: [
+      wireMod.ResourceRow.from({ id: 'primary-mac', online: true }, 'machine'),
+      wireMod.ResourceRow.from({ id: 'worker-mac-2', online: true, session_image_preview: true }, 'machine')
+    ],
+    machines: [],
+    repo() { return this._repo; },
+    _repo: {
+      transport: {
+        async requestBytes(route) {
+          requestedRoutes.push(route);
+          return { data: pngBytes, contentType: 'image/png' };
+        }
+      }
+    },
+    connectionGeneration() { return 1; },
+    scope() { return 'hub-1:'; },
+    target() { return 'conv:main'; },
+    owns() { return true; }
+  };
+  const loadedPreview = await messageImage.loadMessageImage(
+    mockModel,
+    attachments[0].itemId,
+    '',
+    true,
+    384,
+    attachments[0].sourceMachine,
+    attachments[0].imageVersion
+  );
+  assert.equal(loadedPreview.original, false);
+  assert.equal(
+    requestedRoutes[0],
+    '/api/v1/sessions/primary-mac/sess-1/items/img-0/image?preview=384&v=v-zero'
+  );
+
+  // Verify Conversation.ets, MessagePictureBlock.ets, and ClientModel.ets wire Step 2 consistently.
+  const convSource = readFileSync(new URL('../entry/src/main/ets/components/Conversation.ets', testDir), 'utf8');
+  assert.match(convSource, /workImages[\s\S]*?maximumThumbnailWidth:[\s\S]*?maximumThumbnailHeight:[\s\S]*?sourceMachine:\s*transcriptItemSourceMachine\(item\)[\s\S]*?imageVersion:\s*transcriptItemImageVersion\(item\)/);
+  assert.match(convSource, /MessagePictureBlock\(\{[\s\S]*?messageAttachmentImages/);
+
+  const blockSource = readFileSync(new URL('../entry/src/main/ets/components/MessagePictureBlock.ets', testDir), 'utf8');
+  assert.match(blockSource, /TranscriptImage\(\{[\s\S]*?maximumThumbnailWidth:[\s\S]*?sourceMachine:\s*source\.sourceMachine \|\| ''[\s\S]*?imageVersion:\s*source\.imageVersion \|\| ''/);
+
+  const clientSource = readFileSync(new URL('../entry/src/main/ets/models/ClientModel.ets', testDir), 'utf8');
+  assert.match(clientSource, /activePin = candidateTlsPin\(profile\.pin, false, chosen\)/);
+  assert.match(clientSource, /isAllowedAltAddress\(value\)/);
+  assert.match(clientSource, /normalizeAltCandidateUrl\(raw\)/);
 });
