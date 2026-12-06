@@ -407,6 +407,49 @@ describe("probes", () => {
     const many = mergeDiscovered([], Array.from({ length: 9 }, (_, i) => ({ id: `m${i}` })));
     expect(many.every((m) => !m.checked)).toBe(true);
   });
+  it("prunes catalog rows the gateway no longer reports on re-discovery (#22753)", () => {
+    // A saved gateway carried many discovered models; a fresh /v1/models returns only the live subset.
+    const old = [
+      { ...formModel({ id: "live", context_window: 200000 }), checked: true },
+      { ...formModel({ id: "stale-a" }), checked: true },
+      { ...formModel({ id: "stale-b" }), checked: true },
+    ];
+    const merged = mergeDiscovered(old, [
+      { id: "live", context_window: 200000 },
+      { id: "new" },
+    ]);
+    expect(merged.map((m) => m.id)).toEqual(["live", "new"]);
+    // The surviving row keeps its edited context and checked state; the new row starts unchecked.
+    expect(merged[0]).toMatchObject({ id: "live", context_window: "200000", checked: true });
+    expect(merged[1]).toMatchObject({ id: "new", checked: false });
+  });
+  it("keeps hand-typed rows and active bindings when reconciling discovery (#22753)", () => {
+    const typed = { ...formModel({ id: "typed-by-hand" }), manual: true };
+    const bound = formModel({ id: "bound-default" });
+    const stale = formModel({ id: "stale" });
+    const merged = mergeDiscovered([typed, bound, stale], [{ id: "live" }], false, {
+      keepIds: ["bound-default"],
+    });
+    expect(merged.map((m) => m.id).sort()).toEqual(["bound-default", "live", "typed-by-hand"]);
+  });
+  it("does not prune the catalog when a discovery returns no models (#22753)", () => {
+    const old = [formModel({ id: "a" }), formModel({ id: "b" })];
+    const merged = mergeDiscovered(old, []);
+    expect(merged.map((m) => m.id)).toEqual(["a", "b"]);
+  });
+  it("keeps every row when a partial/failed discovery asks not to prune (#22753)", () => {
+    // The server can answer 200 with the models accumulated before a pagination failure plus an error.
+    const old = [
+      { ...formModel({ id: "live", context_window: 200000 }), checked: true },
+      { ...formModel({ id: "stale-or-unread-page" }), checked: true },
+    ];
+    const partial = [{ id: "live", context_window: 200000 }, { id: "new-partial" }];
+    const merged = mergeDiscovered(old, partial, false, { prune: false });
+    expect(merged.map((m) => m.id)).toEqual(["live", "stale-or-unread-page", "new-partial"]);
+    // The reported row still refreshes its metadata and the partial new row is added.
+    expect(merged[0]).toMatchObject({ id: "live", context_window: "200000" });
+    expect(merged[2]).toMatchObject({ id: "new-partial", checked: false });
+  });
 });
 
 describe("import preview", () => {

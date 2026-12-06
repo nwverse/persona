@@ -106,6 +106,9 @@ export interface FormModel {
   default_effort: string;
   checked: boolean;
   meta: ReportedMeta;
+  /** Added by hand through the typed-ID row rather than from a gateway discovery; reconciliation keeps it (#22753).
+   *  Form-only: modelsOf sends the catalog fields and never this flag. */
+  manual?: boolean;
 }
 
 export interface ProviderForm {
@@ -268,9 +271,27 @@ export function formFromView(v: ProviderView): ProviderForm {
 /** Up to this many discovered models come checked when there were none yet; a longer list is picked by hand. */
 export const AUTO_CHECK = 8;
 
+/** Options for reconciling a re-discovery with the rows already in the form. */
+export interface MergeDiscoveredOptions {
+  /** Model ids the provider is bound to (default and purpose slots): kept even when the gateway no longer reports them. */
+  keepIds?: string[];
+  /** Reconcile/prune rows absent from the report (default true). Pass false for a partial or failed discovery that
+   *  returns the models accumulated before an error, so the unreported rows are not silently dropped (#22753). */
+  prune?: boolean;
+}
+
 /** Discovered models merged in: new ones added unchecked (all checked when nothing was there and the list is short),
- *  what was typed kept; what the gateway reports now replaces what a row had of it, nothing included. */
-export function mergeDiscovered(models: FormModel[], found: ProviderModel[], chat = false): FormModel[] {
+ *  what was typed kept; what the gateway reports now replaces what a row had of it. On a complete, non-empty
+ *  re-discovery the catalog is reconciled: rows of the discovered catalog that the gateway no longer reports are
+ *  pruned (#22753), while hand-typed rows (`manual`) and the active bindings in `keepIds` survive. An empty report,
+ *  or a partial report flagged with `prune: false`, keeps every row: a failed or partial discovery must not wipe the
+ *  last known catalog. */
+export function mergeDiscovered(
+  models: FormModel[],
+  found: ProviderModel[],
+  chat = false,
+  opts: MergeDiscoveredOptions = {},
+): FormModel[] {
   const out = [...models];
   const first = models.length === 0 && found.length <= AUTO_CHECK;
   for (const m of found) {
@@ -285,7 +306,10 @@ export function mergeDiscovered(models: FormModel[], found: ProviderModel[], cha
       out[i] = { ...out[i], meta: metaOf(m) };
     }
   }
-  return out;
+  if (found.length === 0 || opts.prune === false) return out;
+  const reported = new Set(found.map((m) => m.id));
+  const keep = new Set(opts.keepIds ?? []);
+  return out.filter((m) => reported.has(m.id) || m.manual === true || keep.has(m.id));
 }
 
 /** A model typed by hand, filled in from the hub's catalog (POST /api/v1/launchers/catalog, #4975): only what is still
