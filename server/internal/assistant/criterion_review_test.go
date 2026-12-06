@@ -284,6 +284,35 @@ func TestCriterionMergedProofRemainsSatisfied(t *testing.T) {
 	}
 }
 
+func TestCriterionReturnFreezeRejectsExpiredUnreturnedEvidence(t *testing.T) {
+	s, _, task := newSupervisedService(t)
+	task = seedCriterionEvidence(t, s, task)
+	_, _, err := s.updateSupervision(context.Background(), task.ID, func(v *Supervision) bool {
+		v.Criteria[1].ReturnPending = true
+		return true
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.observeCriterionPR(context.Background(), task.ID, TodoPRStatus{URL: task.Supervision.Criteria[0].Artifacts[0].URL, HeadOID: "changed-head", State: "open", CheckedAt: time.Now().UTC()})
+	before := todoNow(s, task.ID)
+	if before.Supervision.Criteria[0].Artifacts[0].Stale || criterionView(before, before.Supervision.Criteria[0]).State != "pending" {
+		t.Fatal("fixture must have only read-time expiry")
+	}
+	raw, _ := json.Marshal(map[string]any{"todo_id": task.ID, "verdict": reviewAccepted, "user_check": true, "note": "Verify returned criterion", "checks": completeReviewChecks(before)})
+	_, err = s.toolTaskReview(context.Background(), "conv1", raw)
+	if err == nil {
+		t.Fatal("accepted expired non-returned evidence during scoped rework")
+	}
+	if !strings.Contains(err.Error(), "accepted:") {
+		t.Fatalf("unexpected refusal: %v", err)
+	}
+	after := todoNow(s, task.ID)
+	if len(after.Supervision.Reviews) != len(before.Supervision.Reviews) || after.Supervision.State != before.Supervision.State {
+		t.Fatal("refused review changed task state")
+	}
+}
+
 func TestCriterionReturnDeadWorkerInUserCheckExitsNeedsYouAndWakesSupervisor(t *testing.T) {
 	ctx := context.Background()
 	s, f, task := acceptedForUserCheck(t)

@@ -39,5 +39,6 @@
   "acceptance_deploy_included": "The checked change is still deployed.",
   "acceptance_deploy_removed": "The checked change is no longer deployed.",
   "acceptance_deploy_unverified": "Could not verify whether the checked change is still deployed.",
-  "acceptance_return_select": "Criterion to rework"
+  "acceptance_return_select": "Criterion to rework",
+  "acceptance_refresh_now": "Refresh evidence"
 }

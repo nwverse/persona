@@ -39,5 +39,6 @@
   "acceptance_deploy_included": "已确认核对时的改动仍在服。",
   "acceptance_deploy_removed": "已确认核对时的改动不再在服。",
   "acceptance_deploy_unverified": "暂无法核实核对时的改动是否仍在服。",
-  "acceptance_return_select": "选择返工条目"
+  "acceptance_return_select": "选择返工条目",
+  "acceptance_refresh_now": "刷新证据"
 }

@@ -39,5 +39,6 @@
   "acceptance_deploy_included": "確認時の変更は稼働中です。",
   "acceptance_deploy_removed": "確認時の変更は稼働していません。",
   "acceptance_deploy_unverified": "確認時の変更が稼働中か確認できません。",
-  "acceptance_return_select": "手直しする項目"
+  "acceptance_return_select": "手直しする項目",
+  "acceptance_refresh_now": "証拠を更新"
 }
