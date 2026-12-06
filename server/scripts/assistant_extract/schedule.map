@@ -38,6 +38,12 @@
 # method whose c is a session), and the Host's ActiveExternalWatchWake gives the watch of the root's wake mark
 # (externalWatchWakeMark stays the root's); the later commits were cherry-picked, and scheduleHost got the field form
 # in a commit of its own. The codemod now writes that form itself, so a replay with it needs no such commit.
+# Then, rebased onto the views move (#24050), whose files the schedule had reached as the root's: the views' files stay
+# as main has them and neither component imports the other. The root's page wrappers the schedule's Host calls
+# (routinePages, routinePage, pageStatusChanged, pageContentChanged, RedrawPageOffer, PageWriteError) call
+# s.viewsComp(), and the root's answers to the views' Host about routines (pageRoutineTimes, busyTaskRun,
+# routineConversation, RunTaskNow, WaitTurnEndTracked, LastTurnAPIError) call s.schedule(). On a replay, run the codemod
+# on a base that has the views component and make those edits by hand; the root's app-named-primitive line falls by one.
 #
 # What of the issue's first list (48 source files) stays in the root, and why. 26 of the list moved here (-set's 27th
 # file, schedule_cas.go, is the part of state_cas.go the preparation split off), and schedule_view_memo.go went with
