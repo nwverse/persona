@@ -130,6 +130,15 @@ func (s *Service) sessionMCPTools(ctx context.Context, machine, session string, 
 	return tools
 }
 
+// homeTerminalTools lists home_terminal_read (hometerm) to the owner's own conversations the user opened, never a
+// guest's; each call also checks that the owner sent its turn from a full device.
+func (s *Service) homeTerminalTools(ctx context.Context, machine, session string) []proto.Tool {
+	if !s.userOpened(ctx, session) || s.isGuest(ctx, machine, session) {
+		return nil
+	}
+	return localizedMCPTools(toolsNamed([]string{hometerm.ToolName}), s.toolLanguage(ctx))
+}
+
 // Discovery with a cursor must distinguish a denied/empty list from a failed
 // state read. Otherwise the failed list is cached until an unrelated link changes.
 func (s *Service) sessionMCPToolsChecked(ctx context.Context, machine, session string, assistant, guestHint bool) ([]proto.Tool, error) {
@@ -194,6 +203,7 @@ func (s *Service) sessionMCPToolsVisible(ctx context.Context, machine, session s
 			tools = append(tools, s.healthTools(ctx, machine, session)...)
 			tools = append(tools, s.externalSourceTools(ctx, machine, session)...)
 			tools = append(tools, s.externalWatchTools(ctx, machine, session)...)
+			tools = append(tools, s.homeTerminalTools(ctx, machine, session)...)
 			tools = exttools.FilterMainSpace(s.guardTools(ctx, machine, session, tools), s.ext, s.agentCallerSpace(ctx, machine, session))
 			tools = append(tools, s.spaceTools(ctx, machine, session)...) // space_state_update (track_space_md.go)
 		}

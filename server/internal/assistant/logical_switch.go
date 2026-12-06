@@ -1594,10 +1594,6 @@ func sanitizeLogicalHandoffText(s string) string {
 	return segmentrotate.SanitizeText(s)
 }
 
-func boundLogicalHandoffSummary(h mainHandoff) mainHandoff {
-	return boundLogicalHandoff(h)
-}
-
 func boundLogicalHandoff(h mainHandoff) mainHandoff {
 	turns := make([]prompts.HandoffTurn, 0, len(h.Recent))
 	for _, t := range h.Recent {

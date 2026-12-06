@@ -676,7 +676,7 @@ func New(o Options) *Service {
 	reg.Register(externalWatchRoutes{service: s})
 	reg.Register(integrationRoutes{s: s})
 	reg.Register(source.NewModule(ownerWordsHost{s, s}))   // owner_messages (ownerwords/source; its host: owner_agent_words.go)
-	reg.Register(hometerm.NewModule(ownerWordsHost{s, s})) // home_terminal_read (#24424; listed in ToolsFor)
+	reg.Register(hometerm.NewModule(ownerWordsHost{s, s})) // home_terminal_read (#24424; listed: homeTerminalTools)
 	reg.Register(turnchanges.NewModule(s))                 // the Changed files card's switch (#23287)
 	s.resourceRoutes()
 	s.repositoryRoutes()
