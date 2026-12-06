@@ -1180,6 +1180,7 @@ Each row has:
 
 The per-job switch is the existing contribution switch in the list above this section, not a control inside the read-only rows: `PUT /api/v1/extensions/{id}/-/contributions/schedules/{id}` with `{"enabled": false}`. Switching a job off (or disabling the extension) is what makes its row `off` and pauses it; switching it back on re-arms from the current instant with no catch-up, as described in "When a job is on". The clients show each row's title on the first line and the rule words, the server-worded `next_text` (the "Next" phrase in the owner's zone and language) and "Last: <status words>" on the second; the next part is omitted when the row has no next run and the last part when there is no last run. A client talking to an older manager that sends `next_run` without `next_text` may format that UTC instant itself, but must label the zone it uses.
 
+**Time zone consistency.** A cron rule's wall fields and its `rule_text` words are read in the owner's time zone — the assistant settings timezone (the phone-reported or owner-picked IANA zone) the scheduler plans with — while `next_run` is an absolute RFC 3339 UTC instant. The server therefore words the next run itself as `next_text` (above): the same owner zone and request language as `rule_text`, with a short GMT offset label, and every client shows `next_text` verbatim. Clients must not derive the owner zone from the app store's current assistant or from a manager-scoped `/assistant` read: the extension detail can be opened for one assistant (for example a `work` detail via `ext:<id>@work`) while the sidebar's current profile is another (`home`), and a deferred, rejected, mismatched or timezone-less read must never leave another assistant's zone labelled as the opened extension owner's. A client talking to an older manager that sends `next_run` without `next_text` has no authoritative owner zone; it formats that UTC instant in the **device/browser zone** (the same zone the viewer's clock uses) and appends the instant's explicit GMT offset label (`GMT+8`, `GMT-5`, `GMT+5:30`), so the zone the fallback used is named and the value is never presented as the owner's zone. The web Automatic runs section implements exactly this (`web/src/views/settings/IntegrationDetail.tsx`, `Extensions.schedules.test.tsx`): `next_text` wins verbatim; the fallback is the device-zone `Next: <time> <GMT offset>` segment with no owner-zone note and no timezone read. Interval rules are zone-independent gaps and need no conversion.
 
 **Writing the program.** The SDK dispatches `schedule.run` by the job's contribution id. Register one runner per declared job in `ext.Program.Schedules` (Go) or `program.schedules` (TypeScript):
 
@@ -1283,6 +1284,8 @@ The fencing has a few deliberate semantics worth stating as product behavior rat
 3. A program that ignores cancellation may keep working past its call deadline, but the host never issues a second `schedule.run` for the occurrence inside the original lease window: claims refuse a live lease, the call deadline ends before `lease_until`, and a timeout-uncertain durable retry is held to the original `lease_until` (see "Durable jobs"). A handler that runs beyond the full three-minute lease is outside the scheduler's fence and is covered by the lease expiry and the next claim's interrupted record.
 4. If the store is unreachable for the two-second detached finish budget at shutdown, the crash rule applies: the lease ends within at most the three-minute lease and the next claim records the dead attempt `interrupted`.
 5. A registry change after the pre-call gate but before the `schedule.run` call starts still lets that one call go out (the gate check and the call issue are not one transaction); when the off-generation moved, the result is recorded `interrupted` with no retry and the occurrence is discarded, so the next arm starts from now. A change before the gate skips the call entirely. The post-call generation recheck and the Finish are atomic with the pause/re-arm operation lock (fence 5), so a change landing in the finish window cannot leave a stale durable retry across an off→on boundary.
+
+**End-to-end check (#13402).** `python3 scripts/ci/schedule-sample.py` (wired into `scripts/ci/server.sh` as the 'Scheduled job sample' step) runs the `sdk/examples/reminders` sample on a core-only hub in a temporary home with a disposable Postgres, moving time only through SQL on the database clock. It proves on a real process tree that the hourly `stretch` job fires exactly once per forced occurrence and keeps one run per occurrence across a blue-green `persona-hub hub switch` and a SIGKILL process-group restart (distinct run ids; every `(job, run, attempt)` once and no overlapping intervals in the sample's `runs.jsonl`); that the durable weekday `check` job interrupted mid-run is retried at attempt 2 with the same run id after its lease is expired; that switching the `stretch` notification category off makes the hub answer `{"sent": false, "reason": "muted"}`; and that uninstall deletes the `extension_schedules` rows. It measures the three latency numbers apart — `start_delay_ms` and `duration_ms` from the last stretch run's details and `notify_ms` from its `runs.jsonl` line (the alert handoff, principle 7) — checks the isolated-environment bounds (start delay under 5 s after the forced due with the program warm, handoff under 1 s) and writes all three to `--evidence <file>`; it prints one PASS / FAIL / TIMEOUT line and supports `--keep`.
 
 ### Inbox scopes
 
@@ -2040,6 +2043,66 @@ After the first upgrade, **Roll back** restores the built-in provider supplied b
 The host reads the saved installation record after a restart to find that predecessor. On a hub
 that has never had the built-in provider, installing the package follows the ordinary installation
 flow. The existing marketplace rename rules apply to packages with a declared former ID.
+
+#### The official Messages (`imessage`) package
+
+The built-in Messages connector (`imessage`, which reads one picked Mac's Messages database
+read-only) can move to the official `imessage` package (#16271) through this same path, as
+Volcengine and voice do. The host opens the cutover only for a package with the exact hand-off
+shape (`builtinHandoffShape` in `server/internal/extmgr/builtin_market_upgrade.go`):
+
+- the hub connector runtime is a non-deno program that speaks the extension protocol (an RPC
+  runtime, not the historical HTTP-runtime rule used by volc and voice);
+- the computer (node) reader is a darwin-only program with builds for `darwin-amd64` and
+  `darwin-arm64`, no node HTTP and no node secrets or network; its `node.machines` field names the
+  `machines` configuration property, and the manifest's configuration declares no property beyond
+  `machines` (the single picked Mac, `format: machine`, `x-os: ["darwin"]`, `maxItems: 1`);
+- it contributes `connectors/imessage` with the same id and capabilities the built-in has
+  (`status`, `tools`, `events`, `inbox`, `archive`, `machines`, `catalog`, kinds `dm` and
+  `group`), asks for the `machines.read` hub scope (used for the Mac's display name in status
+  text) and declares the node permission rows for files and macOS privacy;
+- because the approved provider's connector is admitted like the built-in (its Inbox items enter
+  through the host's own Inbox path instead of extension triage), the machines-only manifest is
+  exempt from the conventional `triage_rules` install gate that ordinary inbox extensions must
+  satisfy.
+
+The preview shows the added consent as one set: a program running on the picked computers, file
+access, macOS privacy and the `machines.read` scope. Confirming the upgrade keeps the same
+`imessage` id and installation slot: the picked Mac (`machines` config), the enabled switch,
+disabled contributions, `installed_at`, the storage key, the Hand-to-Persona choice
+(`imessage.ai`), the one-time manager.json migration marker, the archive fence and cursor, the
+Inbox items and the knowledge-base chats and people all carry over. The manager swaps the module
+Remote and the package `proc.Conn` atomically, so at every instant there is exactly one Messages
+connector; the module flag `module.imessage` is then decided by the approved provider (the
+`imessage` entry of `modapi.ExtensionModules` lists `connectors/imessage`), and switching the
+provider off, switching its connector off, or switching the `modules` row's `imessage` off turns
+the flag and the connector off; the modules-row switch also holds the installed package row
+dormant on any build, with its settings and data untouched. Roll back restores the compiled-in
+Messages extension with the same Mac and settings on a build that includes the module; on a build
+without it (`persona_without_imessage` or `persona_core_only`) the dormant built-in row is adopted
+by the official package installed from the catalog, and a local upload or a non-official market
+package of the same id is refused with the identity error.
+
+The Mac side hands off only on nodes that announce `builtin_handoffs: ["imessage"]` in
+`node.info` (additive and omitempty; the node's fixed table contains only `imessage`; cua, ego
+and iphone are never handed off). On such a node the running official package reader answers
+`plugin.node.call {id: imessage}` and the legacy direct `connector.*` names; an older node omits
+the field, so the manager never starts the package's node program there and the machine row shows
+the existing "update personad" state while the node's built-in reader keeps answering. The
+manager-to-node reader contract stays the connector-protocol names the built-in always used: the
+host's own Messages view and status bridge call `connector.list`, `connector.chats` and
+`connector.older` with no `keep` (every conversation), while the package hub program's content
+reads are scoped to `keep: "contacts"` and are answered `not_handed` by the host unless Hand to
+Persona is on and Inbox visibility does not block `imessage`; `connector.list` needs no keep mode
+and every other call is `permission_denied`.
+
+The upgrade is deliberately not offered whenever the built-in's effective reader Mac still comes from manager.json's
+`imessage.machine` (`imessageStaysBuiltin`, derived from the same resolution as `imessageMachine`): that is when the
+built-in row has no picked Mac, or when the row is switched off even though a Mac is saved (the row's own Mac is used
+only while the row is enabled). The package carries only the extension's `machines` configuration and inherits the
+row's enabled switch, so it has no manager.json fallback and a hand-off in that state would drop the Messages reader.
+Once the row is enabled with a picked Mac (the one-time migration, or the owner picking it), the catalog offers the
+package and the manager.json fallback no longer applies to the installed row.
 
 ### Command-line programs (tools)
 
@@ -5312,6 +5375,7 @@ Views, components, actions, responses, placements and context all use schema-gen
   #1895: with `auto_upgrade_paused: "market_removed"` the switch and **Check for updates** are greyed out and the group says that adding the marketplace again with the same address brings upgrades back; a marketplace's delete confirmation says how many installed extensions stop upgrading (`upgradingFrom` in `lib/extension-market.ts`, from `ExtensionView.market`; without it, only that they stop).
   #1828: while the master switch is off, the switch is greyed out too, keeping the extension's saved value (`globalAuto` in `ExtensionSettingsPage.tsx`).
   #1681 adds `inbox_item` (`inbox/InboxExtensionBody.tsx`: Inbox detail body; list from `lib/extension-slots.ts` cache), see "UI slots" under "Settings" in `docs/web/web.md`.
+  #13402 adds **Automatic runs** to the extension detail right after the Contributions list (`web/src/views/settings/IntegrationDetail.tsx`, covered by `Extensions.schedules.test.tsx`): one expanded row per `schedules[]` view of `GET /api/v1/extensions/{id}/-/` (generated `web/src/lib/extension-schedules-wire.ts`) showing the translated job title and the server's own words — `rule_text`, then the server-worded `next_text` (the `Next: … GMT±offset` phrase in the owning assistant's zone and the request language, shown verbatim; the client does no owner-time-zone derivation, so a cross-assistant `@<manager>` detail and any failed/missing timezone read cannot mislabel the zone) and `Last: <status_text>`; an older hub that sends `next_run` without `next_text` gets the UTC instant formatted in the device/browser zone with an explicit GMT offset label. `off` rows add the plain `Off` word and `held` rows the waiting sentence, and the client computes no state or words. The section is omitted when the details answer has no `schedules` field (an older hub or manager), and stopping a job stays the existing `schedules/<id>` contribution switch in the Contributions list above. The same issue adds the hub-wide **Extension alerts** section to Settings › Notifications on web (see `docs/web/web.md` "Notification settings").
 - Android (#1206) has the same features, entered through **Extensions** on the Settings home; code and screenshots in [android.md](../android/android.md) ("Extensions (Settings › Extensions)"). Extension-rendered UI (extension pages, launcher sections) and the marketplace (#1329) are covered by "Extension-rendered UI and the extension marketplace" in that section. Auto-upgrade, per-machine switches and detail-page uninstall (**Keep data** checked by default) are in "Auto-upgrade, per-machine switches and uninstall" (#3049).
 
 ## Admin UI: Extensions
