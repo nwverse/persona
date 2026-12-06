@@ -51,6 +51,15 @@ export interface StretchSlice {
   beforeMs: number | undefined;
 }
 
+export interface RefusalFallbackMeta {
+  readonly originalModel: string;
+  readonly fallbackModel: string;
+  readonly category?: string;
+  readonly subtype?: string;
+  readonly explanation?: string;
+  readonly text?: string;
+}
+
 export interface ModelChangePoint {
   lineIndex: number;
   before: boolean;
@@ -59,6 +68,10 @@ export interface ModelChangePoint {
   to: string;
   fromLabel: string;
   toLabel: string;
+  hasRefusal?: boolean;
+  refusalCategory?: string;
+  mergedNoticeLineId?: string;
+  standaloneRefusalOnly?: boolean;
 }
 
 export interface ModelChangeCandidateLine {
@@ -70,6 +83,7 @@ export interface ModelChangeCandidateLine {
   isUserNoticeOrImages: boolean;
   replyModel: string;
   replySeq: number;
+  refusalFallback?: RefusalFallbackMeta;
 }
 
 export interface SessionHistoryLookupRow {
@@ -332,13 +346,16 @@ function modelEquals(aId: string, bId: string): boolean {
   return replyModelName(aId) === replyModelName(bId);
 }
 
-/** Identifies exchange boundaries where consecutive assistant replies use different canonical models (`ModelChangeDivider`). */
+/** Identifies exchange boundaries where consecutive assistant replies use different canonical models (`ModelChangeDivider`),
+ *  merging matching `model_refusal` / `model_refusal_fallback` notices onto the exchange divider or emitting a standalone
+ *  quiet divider when no matching exchange boundary preceded it (`f7844dd2e8`). */
 export function markModelChanges(lines: readonly ModelChangeCandidateLine[]): ModelChangePoint[] {
   let previousId = '';
   const marks: ModelChangePoint[] = [];
   let start = 0;
   let boundary = -1;
   let before = false;
+  let lastMarkIdx = -1;
 
   const finish = (end: number): void => {
     if (end <= start) {
@@ -371,11 +388,55 @@ export function markModelChanges(lines: readonly ModelChangeCandidateLine[]): Mo
       fromLabel: replyModelName(prev),
       toLabel: replyModelName(latestModel)
     });
+    lastMarkIdx = marks.length - 1;
   };
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
     if (line.inFoldedRound) continue;
+    if (line.refusalFallback) {
+      finish(i);
+      const ref = line.refusalFallback;
+      const fallbackTarget = normalizeReplyModel(ref.fallbackModel);
+      const originalTarget = normalizeReplyModel(ref.originalModel) || previousId;
+      if (fallbackTarget && lastMarkIdx >= 0 && modelEquals(marks[lastMarkIdx].to, fallbackTarget)) {
+        marks[lastMarkIdx].hasRefusal = true;
+        if (ref.category) marks[lastMarkIdx].refusalCategory = ref.category;
+        marks[lastMarkIdx].mergedNoticeLineId = line.id;
+      } else if (fallbackTarget) {
+        const fromId = originalTarget || previousId || fallbackTarget;
+        marks.push({
+          lineIndex: i,
+          before: true,
+          id: 'mc-' + line.id,
+          from: fromId,
+          to: fallbackTarget,
+          fromLabel: replyModelName(fromId),
+          toLabel: replyModelName(fallbackTarget),
+          hasRefusal: true,
+          refusalCategory: ref.category,
+          mergedNoticeLineId: line.id
+        });
+        lastMarkIdx = marks.length - 1;
+        previousId = fallbackTarget;
+      } else {
+        marks.push({
+          lineIndex: i,
+          before: true,
+          id: 'mc-' + line.id,
+          from: '',
+          to: '',
+          fromLabel: '',
+          toLabel: '',
+          hasRefusal: true,
+          refusalCategory: ref.category,
+          mergedNoticeLineId: line.id,
+          standaloneRefusalOnly: true
+        });
+      }
+      start = i + 1;
+      continue;
+    }
     const opening = line.role === 'user';
     if (opening || line.startsExchange) {
       finish(i);
