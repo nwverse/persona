@@ -271,6 +271,7 @@ func (h *Manager) collabRoutes(api *http.ServeMux) {
 	api.HandleFunc("POST /api/v1/collab/groups/{id}/runs/{run}/pause", h.collabAPI(h.collabRunControl("pause")))
 	api.HandleFunc("POST /api/v1/collab/groups/{id}/runs/{run}/stop", h.collabAPI(h.collabRunControl("stop")))
 	api.HandleFunc("POST /api/v1/collab/groups/{id}/messages/{msg}/relay", h.collabAPI(h.postCollabRelay))
+	api.HandleFunc("POST /api/v1/collab/groups/{id}/roundtable", h.collabAPI(h.startCollabRoundtable))
 }
 
 func (h *Manager) collabSettingsHTTP(w http.ResponseWriter, r *http.Request) {
@@ -615,4 +616,28 @@ func (h *Manager) postCollabRelay(w http.ResponseWriter, r *http.Request, eng *c
 		return
 	}
 	writeJSON(w, map[string]any{"sent": res})
+}
+
+// startCollabRoundtable opens a chaired roundtable on a topic: the chair (the member seated as chair) runs it, every
+// other answering member speaks once per round in order, one turn at a time.
+func (h *Manager) startCollabRoundtable(w http.ResponseWriter, r *http.Request, eng *collab.Engine) {
+	var in struct {
+		Topic  string   `json:"topic"`
+		Agenda []string `json:"agenda"`
+	}
+	if !decodeCollabBody(w, r, &in) {
+		return
+	}
+	if strings.TrimSpace(in.Topic) == "" || len(in.Agenda) > 20 {
+		writeErr(w, http.StatusBadRequest, errCollabValue)
+		return
+	}
+	run, err := eng.StartRoundtable(r.Context(), collabwire.StartRoundtableRequest{GroupID: collabwire.GroupID(r.PathValue("id")),
+		Topic: strings.TrimSpace(in.Topic), Agenda: in.Agenda, AutoConfirm: true, InitiatedByID: collabOwnerID,
+		Policy: collabwire.RunPolicy{Mode: collabwire.RunPolicyModeRoundtable}})
+	if err != nil {
+		h.writeCollabErr(w, err)
+		return
+	}
+	writeJSON(w, map[string]any{"run": run})
 }
