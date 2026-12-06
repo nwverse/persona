@@ -1,6 +1,6 @@
 //go:build !assistant_shard || assistant_conversation
 
-package assistant
+package naming
 
 import "testing"
 
@@ -31,8 +31,8 @@ func TestTitleLineIsThinkingPositive(t *testing.T) {
 		"首先分析问题，再给出答案",
 	}
 	for _, in := range cases {
-		if !titleLineIsThinking(in) {
-			t.Errorf("titleLineIsThinking(%q) = false, want true", in)
+		if !TitleLineIsThinking(in) {
+			t.Errorf("TitleLineIsThinking(%q) = false, want true", in)
 		}
 	}
 }
@@ -96,8 +96,8 @@ func TestTitleLineIsThinkingNegative(t *testing.T) {
 		"   ",
 	}
 	for _, in := range cases {
-		if titleLineIsThinking(in) {
-			t.Errorf("titleLineIsThinking(%q) = true, want false", in)
+		if TitleLineIsThinking(in) {
+			t.Errorf("TitleLineIsThinking(%q) = true, want false", in)
 		}
 	}
 }
@@ -110,8 +110,8 @@ func TestStripTitleThinking(t *testing.T) {
 		{"<think>unclosed reasoning we need answer", ""},
 		{"Good title<think>then reasoning to the end", "Good title"},
 	} {
-		if got := stripTitleThinking(c.in); got != c.want {
-			t.Errorf("stripTitleThinking(%q) = %q, want %q", c.in, got, c.want)
+		if got := StripTitleThinking(c.in); got != c.want {
+			t.Errorf("StripTitleThinking(%q) = %q, want %q", c.in, got, c.want)
 		}
 	}
 }
@@ -130,9 +130,9 @@ func TestTitleReplyIsThinkingLeak(t *testing.T) {
 		{"empty", "", false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			cleaned := stripTitleThinking(c.in)
-			if got := titleReplyIsThinkingLeak(cleaned); got != c.want {
-				t.Errorf("titleReplyIsThinkingLeak(strip(%q)) = %v, want %v", c.in, got, c.want)
+			cleaned := StripTitleThinking(c.in)
+			if got := TitleReplyIsThinkingLeak(cleaned); got != c.want {
+				t.Errorf("TitleReplyIsThinkingLeak(strip(%q)) = %v, want %v", c.in, got, c.want)
 			}
 		})
 	}
@@ -145,8 +145,8 @@ func TestFirstTitleLine(t *testing.T) {
 		{"\n\n  real first\nnext", "real first"},
 		{"\n  \n", ""},
 	} {
-		if got := firstTitleLine(c.in); got != c.want {
-			t.Errorf("firstTitleLine(%q) = %q, want %q", c.in, got, c.want)
+		if got := FirstTitleLine(c.in); got != c.want {
+			t.Errorf("FirstTitleLine(%q) = %q, want %q", c.in, got, c.want)
 		}
 	}
 }

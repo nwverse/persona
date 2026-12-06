@@ -61,6 +61,9 @@ func (s *Service) standingAuthorizations(ctx context.Context) (StandingAuthoriza
 	if list.Authorizations == nil {
 		list.Authorizations = []StandingAuthorization{}
 	}
+	// Interpret the intermediate shape safely in this build while matching the normalized value used by CAS
+	// comparisons. The migration rewrites durable JSON so older builds reject the grant instead of widening it.
+	normalizeDelegationTargets(&list)
 	return list, nil
 }
 
@@ -137,15 +140,28 @@ func checkStandingGrant(grant StandingAuthorization) error {
 }
 
 // prepareStandingChange never changes an existing grant in place. A changed scope gets a new identity and approval.
+func normalizeDelegationTargets(list *StandingAuthorizations) {
+	for i := range list.Authorizations {
+		m := list.Authorizations[i].Messages
+		if m != nil && m.Delegation != nil && m.Target == "" {
+			messages := *m
+			messages.Target = agentCommunicationLegacyTarget
+			list.Authorizations[i].Messages = &messages
+		}
+	}
+}
+
 func prepareStandingChange(before StandingAuthorizations, in StandingAuthorizations, now time.Time) (StandingAuthorizations, error) {
 	if in.Revision != before.Revision {
 		return StandingAuthorizations{}, errStandingConflict
 	}
+	normalizeDelegationTargets(&before)
 	if len(in.Authorizations) > 64 {
 		return StandingAuthorizations{}, errors.New("at most 64 standing authorizations are allowed")
 	}
 	out := StandingAuthorizations{Revision: before.Revision + 1, Authorizations: []StandingAuthorization{}}
 	seen := map[string]bool{}
+	normalizeDelegationTargets(&in)
 	for _, grant := range in.Authorizations {
 		if err := checkStandingGrant(grant); err != nil {
 			return StandingAuthorizations{}, err
@@ -154,6 +170,12 @@ func prepareStandingChange(before StandingAuthorizations, in StandingAuthorizati
 			grant.Conditions = []string{}
 		}
 		if grant.ID == "" {
+			if grant.Messages != nil && grant.Messages.Delegation != nil {
+				deadline := grant.Messages.Delegation.ExpiresAt
+				if !deadline.After(now) || deadline.After(now.Add(24*time.Hour)) {
+					return StandingAuthorizations{}, errors.New("communication deadline must be in the next 24 hours")
+				}
+			}
 			grant.ID, grant.GrantedAt = "sa_"+randomHex(12), now.UTC()
 		} else {
 			i := slices.IndexFunc(before.Authorizations, func(old StandingAuthorization) bool { return old.ID == grant.ID })
