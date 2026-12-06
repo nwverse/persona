@@ -7,7 +7,7 @@
 import { clickNotification, type ClickClients } from "./lib/sw-click";
 import { pushedNotification } from "./lib/sw-push";
 import { ASSET_CACHE, ASSET_LIMIT, assetsIn, SHELL_CACHE, SHELL_TIMEOUT_MS, strategy } from "./lib/sw-routes";
-import { dropShellIfMissingAsset, isCacheableAsset, isShell, keepCompleteShell, shellResponse, trimAssetCache, verifiedCachedShell } from "./lib/sw-shell";
+import { dropShellIfMissingAsset, isCacheableAsset, isShell, keepCompleteShell, onKeepShellMessage, shellKeeper, shellResponse, trimAssetCache, verifiedCachedShell } from "./lib/sw-shell";
 
 // The tsconfig has the DOM's types, not the worker's: the few this file uses.
 interface ExtendableEvent extends Event {
@@ -33,14 +33,18 @@ const worker = self as unknown as {
   addEventListener(type: "install" | "activate", f: (e: ExtendableEvent) => void): void;
   addEventListener(type: "notificationclick", f: (e: NotificationEvent) => void): void;
   addEventListener(type: "fetch", f: (e: FetchEvent) => void): void;
+  addEventListener(type: "message", f: (e: MessageEvent<unknown> & ExtendableEvent) => void): void;
   addEventListener(type: "push", f: (e: PushEvent) => void): void;
 };
 
 // Keeps a fresh shell only after all startup assets it references are cached in ASSET_CACHE.
 async function keepShell(res: Response) {
   const [shells, assets] = await Promise.all([caches.open(SHELL_CACHE), caches.open(ASSET_CACHE)]);
-  await keepCompleteShell(res, shells, assets, (u) => fetch(u), ASSET_LIMIT, assetsIn);
+  return keepCompleteShell(res, shells, assets, (u) => fetch(u), ASSET_LIMIT, assetsIn);
 }
+
+const keepNow = shellKeeper(() => fetch("/", { cache: "no-cache" }), keepShell);
+worker.addEventListener("message", (e) => onKeepShellMessage(e, keepNow));
 
 // Oldest first: Cache.keys() is in insertion order; never evict assets required by the kept shell.
 async function trim(cache: Cache) {
