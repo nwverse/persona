@@ -2043,6 +2043,66 @@ The host reads the saved installation record after a restart to find that predec
 that has never had the built-in provider, installing the package follows the ordinary installation
 flow. The existing marketplace rename rules apply to packages with a declared former ID.
 
+#### The official Messages (`imessage`) package
+
+The built-in Messages connector (`imessage`, which reads one picked Mac's Messages database
+read-only) can move to the official `imessage` package (#16271) through this same path, as
+Volcengine and voice do. The host opens the cutover only for a package with the exact hand-off
+shape (`builtinHandoffShape` in `server/internal/extmgr/builtin_market_upgrade.go`):
+
+- the hub connector runtime is a non-deno program that speaks the extension protocol (an RPC
+  runtime, not the historical HTTP-runtime rule used by volc and voice);
+- the computer (node) reader is a darwin-only program with builds for `darwin-amd64` and
+  `darwin-arm64`, no node HTTP and no node secrets or network; its `node.machines` field names the
+  `machines` configuration property, and the manifest's configuration declares no property beyond
+  `machines` (the single picked Mac, `format: machine`, `x-os: ["darwin"]`, `maxItems: 1`);
+- it contributes `connectors/imessage` with the same id and capabilities the built-in has
+  (`status`, `tools`, `events`, `inbox`, `archive`, `machines`, `catalog`, kinds `dm` and
+  `group`), asks for the `machines.read` hub scope (used for the Mac's display name in status
+  text) and declares the node permission rows for files and macOS privacy;
+- because the approved provider's connector is admitted like the built-in (its Inbox items enter
+  through the host's own Inbox path instead of extension triage), the machines-only manifest is
+  exempt from the conventional `triage_rules` install gate that ordinary inbox extensions must
+  satisfy.
+
+The preview shows the added consent as one set: a program running on the picked computers, file
+access, macOS privacy and the `machines.read` scope. Confirming the upgrade keeps the same
+`imessage` id and installation slot: the picked Mac (`machines` config), the enabled switch,
+disabled contributions, `installed_at`, the storage key, the Hand-to-Persona choice
+(`imessage.ai`), the one-time manager.json migration marker, the archive fence and cursor, the
+Inbox items and the knowledge-base chats and people all carry over. The manager swaps the module
+Remote and the package `proc.Conn` atomically, so at every instant there is exactly one Messages
+connector; the module flag `module.imessage` is then decided by the approved provider (the
+`imessage` entry of `modapi.ExtensionModules` lists `connectors/imessage`), and switching the
+provider off, switching its connector off, or switching the `modules` row's `imessage` off turns
+the flag and the connector off; the modules-row switch also holds the installed package row
+dormant on any build, with its settings and data untouched. Roll back restores the compiled-in
+Messages extension with the same Mac and settings on a build that includes the module; on a build
+without it (`persona_without_imessage` or `persona_core_only`) the dormant built-in row is adopted
+by the official package installed from the catalog, and a local upload or a non-official market
+package of the same id is refused with the identity error.
+
+The Mac side hands off only on nodes that announce `builtin_handoffs: ["imessage"]` in
+`node.info` (additive and omitempty; the node's fixed table contains only `imessage`; cua, ego
+and iphone are never handed off). On such a node the running official package reader answers
+`plugin.node.call {id: imessage}` and the legacy direct `connector.*` names; an older node omits
+the field, so the manager never starts the package's node program there and the machine row shows
+the existing "update personad" state while the node's built-in reader keeps answering. The
+manager-to-node reader contract stays the connector-protocol names the built-in always used: the
+host's own Messages view and status bridge call `connector.list`, `connector.chats` and
+`connector.older` with no `keep` (every conversation), while the package hub program's content
+reads are scoped to `keep: "contacts"` and are answered `not_handed` by the host unless Hand to
+Persona is on and Inbox visibility does not block `imessage`; `connector.list` needs no keep mode
+and every other call is `permission_denied`.
+
+The upgrade is deliberately not offered whenever the built-in's effective reader Mac still comes from manager.json's
+`imessage.machine` (`imessageStaysBuiltin`, derived from the same resolution as `imessageMachine`): that is when the
+built-in row has no picked Mac, or when the row is switched off even though a Mac is saved (the row's own Mac is used
+only while the row is enabled). The package carries only the extension's `machines` configuration and inherits the
+row's enabled switch, so it has no manager.json fallback and a hand-off in that state would drop the Messages reader.
+Once the row is enabled with a picked Mac (the one-time migration, or the owner picking it), the catalog offers the
+package and the manager.json fallback no longer applies to the installed row.
+
 ### Command-line programs (tools)
 
 When an extension works through some command-line tool (for example, wrapping the CLI of a company's internal service), it lists it in the manifest's `tools`, and the hub installs it at install time, so computers that never had that CLI can use it right away (#4507).
@@ -4752,7 +4812,7 @@ Used to connect directly to a personal Agent service (e.g. one with real-time pu
 | Method | Parameters | Returns |
 | --- | --- | --- |
 | `status` | — | `{enabled?, setup?, providers?, accounts?}`: omitted `enabled` means `true`; `setup` is `no_accounts` etc. (see protocol.md); omitted `providers` uses the manifest's |
-| `sessions` | — | `{sessions: [{sessionKey, accountId?, provider, title, kind?, parentSessionKey?, canSend, unreadCount, rankTimeMs, avatarUrl?, previewText?, previewIsMine?, onTopRankTimeMs?}]}` |
+| `sessions` | — | `{sessions: [{sessionKey, accountId?, provider, title, kind?, parentSessionKey?, canSend, unreadCount, rankTimeMs, avatarUrl?, previewText?, previewIsMine?, onTopRankTimeMs?, model?}]}`; `model` is the model the conversation last used, shown in its settings |
 | `messages` | `session_key`, `cursor?`, `limit` | `{session?, messages: [{externalId, sessionKey, role, blocks, createTimeMs, position}], hasMore, nextCursor?}` |
 | `send` | `session_key`, `client_id` (UUID), `text` | Any JSON (passed unchanged to the app); deduplicate by `client_id`: the hub retries failures with the same id. `text` is what the user or a full-access caller sent, as it is: it may carry control characters (Unicode `Cc`), so a source that types it into a terminal makes them inert itself, as the node does for its agents (`inertControls`, `server/internal/node/hosts.go`) |
 | `delete_message` | `session_key`, `client_id` | `{}` |
@@ -4814,7 +4874,7 @@ Until #19435, `agent.needs_you`, `agent.finished` and `inbox.changed` reached ev
 - **Who is told**: an extension that is enabled, has that contribution on, has its program running, subscribed to the topic **and** was granted `todos.read` (or the legacy full access). Subscribing without the scope is told nothing; `todos.write` alone, or another scope, is not enough. (The user agrees to a manifest's permissions as a whole at install; the grant is what is checked, not the declaration.) Declaring `todos.read` lets the extension read the to-dos and their decisions (`GET /api/v1/todos`, `GET /api/v1/todos/{id}/decisions`) anyway, which is why these events carry the titles and decision text.
 - **`todo.changed {id, title, thread?, responsible?, done?, supervisor?, kind?, what}`**: sent when a to-do is created (`what: "created"`), deleted (`"deleted"`; `title`, `thread` and `responsible` are the last it had), or its title, whether it is done (including a task that failed to start), its supervisor (the conversation that supervises it: the main conversation or a leader; left out when none does; it changes when the task is moved to another leader, #3484), its responsible party (`{kind, name, machine_id?, session_id?}`, #12712; left out when unset), or its bound thread (bound, rebound, retitled, unbound) changed (`"updated"`). Changes to one to-do (or several) within about a second are told once, as each to-do is at the end of that second; a to-do that is back as it was is not told. Notes, agents, spaces, stage, delivery and decisions changing do not send it. `thread` is `{channel, chat_id, thread_id, title}`, as in `PUT /api/v1/todos/{id}/thread`, and left out when the to-do has none; `done` is `true` while the to-do is done (closed, or its task failed to start) and left out otherwise. `kind` is `concern` for one of the owner's concerns (#3561, `docs/assistant/todos.md` "Concerns"): it is done only once the main conversation reported its outcome to the owner, which also comes as a `todo.decision` with `source: "reported"`; left out for a to-do or a task, and it never changes. To know more, read the to-do again. Nothing is told of a to-do the extension is not shown ("Never shown to extensions"), nor when one stops being shown: the list read next leaves it out.
 - **`todo.decision {id, title, thread?, decision}`**: sent once for every decision written on a to-do the extension is shown ("Never shown to extensions"), at once (not merged). `decision` is `{id, question, choice, reason?, source, supersedes_id?}`; `source` is `manual`, `card`, `outcome`, `agent`, `thread` or `reported` (a concern's outcome as told to the owner, which closes it). A decision that comes from the to-do's own chat thread (`thread`) **is** sent: the extension may forward it elsewhere. One that posts decisions into the thread should skip `source: "thread"` itself, or it echoes the user's reply back (the built-in bot posts do the same). Marking an old decision superseded does not send anything.
-- **`external_run` in `todo.changed`** (#16160): the generic workflow-run binding, `{source, run_id, status, summary?, url?, updated_at}`, as it is after the change; left out when none is linked. `running` and `waiting` mean active work; a first terminal value wakes supervision (review for `done`, follow-up for `failed` or `cancelled`), and moving into `waiting` wakes it once per stretch to check the confirmation the run waits on. The link routes and this field require `todos_v2`; the field is additive and older extension decoders ignore it.
+- **`external_run` in `todo.changed`** (#16160): the generic workflow-run binding, `{source, run_id, status, summary?, url?, updated_at}`, as it is after the change; left out when none is linked. `running` and `waiting` mean active work, and `waiting` says the outside Agent waits on the owner's confirmation: the to-do's view (open, local execution idle) files it under Needs you with reason `agent_asks` and the one-line `summary` as its line's `text` (the status when there is none). For `failed` and `cancelled` put why in `summary` (for example a usage limit, an expired sign-in or an offline computer); the view's `finished` line carries it as `reason`. A first terminal value wakes supervision (review for `done`, follow-up for `failed` or `cancelled`), and moving into `waiting` wakes it once per stretch to check the confirmation the run waits on. The link routes and this field require `todos_v2`; the field is additive and older extension decoders ignore it.
 - **No order between the two events**: `todo.decision` and `todo.changed` are separate events, and the extension's handlers may run at once, so a decision can be heard before the `todo.changed` that came earlier (and the reverse). Use each event's own fields, and read the to-do when the order matters.
 - They go through a queue of their own (512; the knowledge base's is another), in which a `todo.changed` for a to-do that has one waiting is merged into it (a backlog is at most one a to-do: a to-do created and deleted before the extension was told is none, one created and then changed stays `created`, with the latest state). Past the limit the oldest is dropped and the log says so. Like `kb.changed` they are not stored for redelivery, and a restarted extension reads the to-dos again first.
 
