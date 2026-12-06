@@ -565,8 +565,9 @@ on the first one, in the home folder. Only with the hub's `pane_home_space`.
   shell listing (a group of its own at the top), ⌘K's trail and the node menu (which offers no rename there).
 - **Version pairs**: old hub (no `pane_home_space`): no entry, and `/shell` says to update the hub. New hub, old node (no
   role, no ability; a request answers 409 `node_outdated`): the computer is listed with "Needs a Persona update" and the
-  page says to update Persona there, never asking it for a shell. A computer with no host that opens tabs: "can't open
-  terminals".
+  page says to update Persona there, never asking it for a shell. That is said only where a classic herdr opens tabs (the
+  only host a node keeps the home space on); a computer whose only hosts are others (Orca, herdr-core, tmux…): "can't
+  keep your terminals"; one with no host that opens tabs: "can't open terminals".
 - **Mock and acceptance**: `MOCK_HOME_TERMINAL=1|seeded|old|node_old` (`scripts/mock/home_terminal_mock.py`, its tests in
   `scripts/mock/test_home_terminal_mock.py`); `node web/e2e/home-terminal.mjs <web URL> --hub <mock hub URL> --shots <dir>`.
 
