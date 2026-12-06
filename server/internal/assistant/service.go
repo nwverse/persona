@@ -18,12 +18,15 @@ import (
 
 	"golang.org/x/sync/singleflight"
 
+	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/aisearch"
 	"github.com/nwverse/persona/server/internal/assistant/asktimeout"
 	"github.com/nwverse/persona/server/internal/assistant/autopull"
 	"github.com/nwverse/persona/server/internal/assistant/commandgate"
 	"github.com/nwverse/persona/server/internal/assistant/exttools"
 	"github.com/nwverse/persona/server/internal/assistant/handoffstats"
+	"github.com/nwverse/persona/server/internal/assistant/infotagwait"
 	"github.com/nwverse/persona/server/internal/assistant/inturn"
 	"github.com/nwverse/persona/server/internal/assistant/keptwatch"
 	"github.com/nwverse/persona/server/internal/assistant/kernel"
@@ -32,6 +35,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/ownerwords/source"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	"github.com/nwverse/persona/server/internal/assistant/requestrole"
 	"github.com/nwverse/persona/server/internal/assistant/saved"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/todo/statestore"
@@ -388,7 +392,7 @@ type Service struct {
 	trackReg             trackRegistry          // track_registry.go
 	spaceRecs            spaceRecordingBook     // space_recordings.go
 	infoTags             infoTagCache           // info_tag.go
-	infoTagWaiting       infoTagPending         // info_use.go
+	infoTagWaiting       infotagwait.Book       // info_use.go
 	captures             captureWork            // capture_sort.go: wakes the loop that sorts quick captures
 	healthTells          captureWork            // health_tell.go: wakes ordered Health delivery
 	trainingChatMu       sync.Mutex
@@ -676,6 +680,7 @@ func New(o Options) *Service {
 	reg.Register(integrationRoutes{s: s})
 	reg.Register(source.NewModule(ownerWordsHost{s, s})) // owner_messages (ownerwords/source; its host: owner_agent_words.go)
 	reg.Register(turnchanges.NewModule(s))               // the Changed files card's switch (#23287)
+	registerAiSearch(reg, s)
 	s.resourceRoutes()
 	s.repositoryRoutes()
 	s.repoMirrorRoutes()
@@ -757,11 +762,9 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.mux.ServeHTTP(w, s.extensionReaderRequest(r))
 }
 
-// fullRole: the request came from a device that may do everything (RoleHeader; none: a test's own request).
-func fullRole(r *http.Request) bool {
-	role := r.Header.Get(RoleHeader)
-	return role == "" || role == roleFull
-}
+// fullRole: the request came from a device that may do everything (RoleHeader; none: a test's own request). The
+// components read it the same way, so the rule itself is requestrole.Full (#24453).
+func fullRole(r *http.Request) bool { return requestrole.Full(r) }
 
 // todoWriter says whether r may change todos: a full device, or an extension token. The hub relays an extension's
 // request only to the routes its granted scopes open (extwire.RouteScopes: todos.write), so reaching a todo write
@@ -879,7 +882,7 @@ func (s *Service) call(ctx context.Context, device, method string, params, out a
 				p["model_source"] = s.conversationModelSource(ctx, device, id)
 			}
 			if method == DeviceAssistantSend || method == assistantwire.DeviceAssistantAnswerAgain {
-				s.putConversationCategories(ctx, id, p)
+				s.putConversationCategories(ctx, device, id, p)
 			}
 		} else if method == DeviceAssistantWarm {
 			p["model_source"] = modelhttp.Source{Role: "main"}
@@ -1055,6 +1058,12 @@ func (s *Service) call(ctx context.Context, device, method string, params, out a
 		return beforeNodeWrite(method, err)
 	}
 	p := DeviceCall{Device: device, Method: nodeMethod(method, params), Params: raw}
+	if devicewire.IsSessionStart(p.Method) {
+		if del, ok := devicewire.ShareDelegationOf(ctx); ok {
+			d := del
+			p.ShareDelegation = &d
+		}
+	}
 	if a, ok := ctx.Value(channelStartKey{}).(channelStartAttempt); ok && method == DeviceAssistantSend {
 		if device != a.machine {
 			return beforeNodeWrite(method, errors.New("the channel start's computer changed"))
@@ -1665,4 +1674,54 @@ func randomHex(n int) string {
 	b := make([]byte, n)
 	_, _ = rand.Read(b)
 	return hex.EncodeToString(b)
+}
+
+func registerAiSearch(reg *seam.Registry, s *Service) {
+	reg.Register(aisearch.NewModule(s,
+		aisearch.WithLaunchers(func(ctx context.Context, emit func(id, label, provider, model string, cfg ai.Config)) {
+			mc := s.models()
+			for _, l := range mc.StoredLaunchers(ctx) {
+				if l.Kind != "api" && !models.MessagesAPI(l.API) {
+					continue
+				}
+				for _, pm := range aisearch.LauncherModels(l.Models, l.Model) {
+					if cfg, err := mc.ApiConfig(ctx, assistantwire.ModelBinding{Provider: models.LauncherProvider(l.Name), Model: pm.ID}); err == nil {
+						id, lbl, prov := aisearch.FormatLauncherOption(l.Name, l.DisplayName, pm.ID, pm.Name)
+						emit(id, lbl, prov, pm.ID, cfg)
+					}
+				}
+			}
+			for _, lp := range aisearch.LegacyModelProviders() {
+				if c, err := mc.ApiConfig(ctx, assistantwire.ModelBinding{Provider: lp}); err == nil && c.BaseURL != "" && c.Model != "" {
+					emit(lp+"/"+c.Model, c.Model, "hub", c.Model, c)
+				}
+			}
+		}),
+		aisearch.WithSessionCatalog(func(ctx context.Context, emit func(hostID, hostName string, sess proto.Session, assistant bool)) {
+			for _, dev := range s.devices(ctx) {
+				rows, _ := s.sessions(ctx, dev.ID)
+				for _, row := range rows {
+					emit(dev.ID, dev.Name, row, false)
+				}
+			}
+			chats, _ := s.searchConversations(ctx)
+			for _, c := range chats {
+				emit(c.MachineID, "", c, true)
+			}
+		}),
+		aisearch.WithWriteFence(func(ctx context.Context, run func(isDeleted func(machine, id string) (bool, error))) {
+			s.conversationWrites.RLock()
+			defer s.conversationWrites.RUnlock()
+			run(func(m, id string) (bool, error) { _, del, err := s.deletedConversation(ctx, m, id); return del, err })
+		}),
+		aisearch.WithRemoteChat(func(ctx context.Context, cfg ai.Config, req ai.Request) (ai.Reply, error) {
+			if cfg.RunLauncher != "" {
+				return s.models().AiClient(cfg).Chat(ctx, req)
+			}
+			if cfg.ViaMachine != "" {
+				return aisearch.SafeChatWithTransport(ctx, cfg, req, models.ViaNode{S: s.models(), Machine: cfg.ViaMachine})
+			}
+			return aisearch.SafeDirectChat(ctx, cfg, req)
+		}),
+	))
 }

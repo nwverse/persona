@@ -6,6 +6,7 @@ import (
 	"errors"
 	"html"
 	"strings"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/outboundscan"
@@ -21,10 +22,9 @@ const (
 	privacyModel       = "model_only"
 )
 
-// outboundPrivacyTimeout bounds the outbound privacy model check. It reuses
-// infoTagTurnTimeout because this check fails closed on timeout; a var so tests
-// can compress the timeout without sleeping.
-var outboundPrivacyTimeout = infoTagTurnTimeout
+// outboundPrivacyTimeout bounds the synchronous send gate independently of asynchronous turn tagging.
+// A timeout requires owner confirmation; a var so tests can compress the budget without sleeping.
+var outboundPrivacyTimeout = 30 * time.Second
 
 func hasOutboundPrivacySignal(text string) bool { return outboundscan.HasSignal(text) }
 

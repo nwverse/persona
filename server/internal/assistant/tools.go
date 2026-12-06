@@ -14,6 +14,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/agentprompt"
+	"github.com/nwverse/persona/server/internal/assistant/callerror"
 	"github.com/nwverse/persona/server/internal/assistant/custody"
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
 	"github.com/nwverse/persona/server/internal/assistant/models"
@@ -87,7 +88,7 @@ func (s *Service) Tools(ctx context.Context) []proto.Tool {
 	if s.urgentOn(ctx) {
 		tools = append(tools, toolsNamed([]string{"urgent_call"})...)
 	}
-	tools = append(tools, s.moduleTools()...)
+	tools = append(tools, s.moduleTools(ctx)...)
 	return localizedMCPTools(append(tools, s.knowledgeFolderTools(ctx)...), s.toolLanguage(ctx))
 }
 
@@ -1303,7 +1304,16 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			return "", fmt.Errorf("the task could not be queued; no agent was started: %w", err)
 		}
 		decision.TaskID = task.ID
-		params["creation_id"], params["incarnation"] = task.ID, "start_"+randomHex(8)
+		if s.supportsTodoCreationID(am) {
+			params["todo_creation_id"] = task.ID
+			if resume, _ := params["resume_session_id"].(string); resume == "" {
+				if turn, ok := s.verifiedShareTurn(sctx, machine, self); ok {
+					sctx = devicewire.WithShareDelegation(sctx, turn.Request())
+				}
+			}
+		} else {
+			params["creation_id"], params["incarnation"] = task.ID, "start_"+randomHex(8)
+		}
 		params["op_id"] = "op_" + randomHex(12)
 		if hand == nil && s.supportsStartIdempotency(am) {
 			params["idempotency_key"] = proto.NewStartIdempotencyKey(time.Now())
@@ -1560,17 +1570,7 @@ func nodeMayHaveTaken(err error) bool {
 	return d == "unknown" || d == "yes"
 }
 
-func nodeDelivered(err error) string {
-	var re *rpc.Error
-	if !errors.As(err, &re) || len(re.Data) == 0 {
-		return ""
-	}
-	var d struct {
-		Delivered string `json:"delivered"`
-	}
-	_ = json.Unmarshal(re.Data, &d)
-	return d.Delivered
-}
+func nodeDelivered(err error) string { return callerror.Delivered(err) }
 
 // liveSendWait bounds a send to an agent that runs when the send may reopen its accepted task (agent_send), and the
 // owner's message on a task's card: its node types it in at once. A var so tests shorten it.
