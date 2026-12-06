@@ -60,8 +60,8 @@ class LaunchDiagnosticsTests(unittest.TestCase):
         self.collect()
         command, = self.calls
         self.assertEqual(command[:7], ["/usr/bin/log", "show", "--style", "ndjson", "--info", "--debug", "--start"])
-        self.assertEqual(command[7], "2026-01-01 12:00:00+00:00")
-        self.assertEqual(command[command.index("--end") + 1], "2026-01-01 12:15:00+00:00")
+        self.assertEqual(command[7], "2026-01-01 12:00:00+0000")
+        self.assertEqual(command[command.index("--end") + 1], "2026-01-01 12:15:00+0000")
         predicate = command[command.index("--predicate") + 1]
         self.assertIn(f'(eventMessage CONTAINS[c] "{UDID}" OR ', predicate)
         self.assertIn(f'eventMessage CONTAINS "{launch.BUNDLE}" OR ', predicate)
@@ -250,8 +250,8 @@ class LaunchDiagnosticsTests(unittest.TestCase):
         self.assertGreater(path.stat().st_size, launch.MAX_BYTES)
         self.assertLess(path.stat().st_size, launch.RAW_LOG_BYTES)
         command = ["/usr/bin/log", "show", "--style", "ndjson", "--info", "--debug",
-                   "--start", START.strftime("%Y-%m-%d %H:%M:%S") + "+00:00",
-                   "--end", (START + timedelta(minutes=15)).strftime("%Y-%m-%d %H:%M:%S") + "+00:00",
+                   "--start", START.strftime("%Y-%m-%d %H:%M:%S%z"),
+                   "--end", (START + timedelta(minutes=15)).strftime("%Y-%m-%d %H:%M:%S%z"),
                    "--predicate", UDID + " " + launch.BUNDLE]
         input_value = mock.Mock()
         input_value.stdout = os.popen("cat " + str(path), "r")
@@ -585,7 +585,9 @@ class LiveLaunchTests(unittest.TestCase):
 
     def test_pid_association_retains_an_event_emitted_before_the_pid_query(self):
         ready = Path(self.tmp.name) / "ready"
-        self.start(f"send({self.entry('launch request for pid=41')!r})\n"
+        banner = 'Filtering the log data using "' + launch.live_command()[-1][1:-1] + '"'
+        self.start(f"print({banner!r}, flush=True)\nprint('', flush=True)\n"
+                   f"send({self.entry('launch request for pid=41')!r})\n"
                    f"send({dict(self.entry('structured launch failure'), targetPid=41)!r})\n"
                    f"send({self.entry('request for pid=41 environment credential=redacted')!r})\n"
                    f"send({self.entry('ordinary count 41')!r})\n"

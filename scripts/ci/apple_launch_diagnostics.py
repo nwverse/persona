@@ -193,15 +193,23 @@ def ndjson(raw):
     return entry
 
 
+def log_timestamp(stamp):
+    # Apple emits a colonless UTC offset, including on hosts with Python 3.9.
+    if not isinstance(stamp, str):
+        raise StreamParseError("invalid log timestamp")
+    fmt = "%Y-%m-%d %H:%M:%S" + (".%f" if "." in stamp else "") + "%z"
+    return datetime.strptime(stamp.replace("T", " "), fmt)
+
+
 def relevant(entry, udid, bundle, start, end, pids=()):
     """Launchd may omit the UDID, so require a process allowlist and one owned anchor."""
     try:
         message = entry["eventMessage"]
         process = Path(entry["processImagePath"]).name
-        stamp = datetime.fromisoformat(entry["timestamp"])
+        stamp = log_timestamp(entry["timestamp"])
     except (KeyError, TypeError, ValueError):
         return None
-    if stamp.utcoffset() is None or not start <= stamp <= end or SECRET.search(message):
+    if not start <= stamp <= end or SECRET.search(message):
         return None
     if process in RUNTIME_PROCESSES:
         if not re.search(r"mount|cryptex|duplicate|disappear|23A8464|iOS[ _]26\.0", message, re.I):
@@ -258,6 +266,7 @@ class LiveLog:
         self.lock = threading.RLock()
         self.status = "collection incomplete"
         self.raw_bytes = 0
+        self.at_stream_start = True
         self.pending = []
         self.kept = []
         self.partial = bytearray()
@@ -330,6 +339,14 @@ class LiveLog:
                 except ValueError:
                     break
                 entry, self.partial = self.partial[:newline], self.partial[newline + 1:]
+                if not entry.strip():
+                    continue
+                if self.at_stream_start:
+                    self.at_stream_start = False
+                    predicate = self.command[self.command.index("--predicate") + 1]
+                    if entry in (f'Filtering the log data using "{predicate}"'.encode(),
+                                 f'Filtering the log data using "{predicate[1:-1]}"'.encode()):
+                        continue
                 self.retain(ndjson(entry))
             if len(self.partial) > MAX_BYTES:
                 raise OutputLimitError("single live launch event exceeded byte limit")
@@ -619,8 +636,8 @@ def collect(output, destination, reader=bounded_output, now=None, stream_reader=
                      f') AND (eventMessage CONTAINS[c] "{udid}" OR eventMessage CONTAINS "{bundle}"' +
                      ' OR process == "simdiskimaged" OR process == "cryptexd")')
         command = ["/usr/bin/log", "show", "--style", "ndjson", "--info", "--debug",
-                   "--start", start.strftime("%Y-%m-%d %H:%M:%S") + "+00:00",
-                   "--end", end.strftime("%Y-%m-%d %H:%M:%S") + "+00:00", "--predicate", predicate]
+                   "--start", start.strftime("%Y-%m-%d %H:%M:%S%z"),
+                   "--end", end.strftime("%Y-%m-%d %H:%M:%S%z"), "--predicate", predicate]
         category = "log-command"
         if reader is bounded_output and stream_reader is stream_output:
             kept = stream_reader(command, start, end, udid, bundle)

@@ -37,6 +37,7 @@ sys.path.insert(0, str(ROOT / "scripts/ci"))
 import apple_runtime
 import apple_result
 import apple_diagnostics
+import apple_launch_diagnostics
 
 
 class AppleOfflineUnitSchemeTests(unittest.TestCase):
@@ -1016,6 +1017,60 @@ class AppleFloorResultsTests(unittest.TestCase):
 
 
 class AppleFailureDiagnosticsTests(unittest.TestCase):
+    def setUp(self):
+        collector = patch.object(apple_diagnostics.apple_simulator_log_summary, 'collect')
+        self.log_summary = collector.start()
+        self.addCleanup(collector.stop)
+
+    def test_all_scope_uploads_each_validated_probe_context_without_launch_events(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output, destination = Path(directory) / 'output', Path(directory) / 'artifact'
+            output.mkdir()
+            phone = '11111111-1111-4111-8111-111111111111'
+            tablet = '22222222-2222-4222-8222-222222222222'
+            for prefix, device_log, udid in (('simulator', 'simulator.log', phone),
+                                             ('regular', 'regular-simulator.log', tablet)):
+                (output / device_log).write_text(udid)
+                apple_launch_diagnostics.record(output / (prefix + '-readiness-context.json'),
+                                                udid, apple_launch_diagnostics.BUNDLE)
+            runner = lambda command, **kwargs: subprocess.CompletedProcess(command, 0, '', '')
+            with patch.object(apple_launch_diagnostics, 'collect'):
+                apple_diagnostics.collect(output, destination, runner)
+                self.assertEqual([(call.args, call.kwargs) for call in self.log_summary.call_args_list], [
+                    ((output, destination / 'live-readiness'), {'regular': False, 'postmortem': True}),
+                    ((output, destination / 'live-regular-readiness'), {'regular': True, 'postmortem': True}),
+                ])
+                archive = destination / 'readiness-context'
+                for prefix, expected in (('simulator', phone), ('regular', tablet)):
+                    context = json.loads((archive / (prefix + '-readiness-context.json')).read_text())
+                    self.assertEqual(set(context), {'udid', 'bundle_id', 'started_at'})
+                    self.assertEqual(context['udid'], expected)
+                (output / 'regular-simulator.log').write_text(phone)
+                bad = output / 'simulator-readiness-context.json'
+                bad.write_text(json.dumps({**json.loads(bad.read_text()), 'secret': 'do-not-export'}))
+                apple_diagnostics.collect(output, destination, runner)
+                for path in archive.iterdir():
+                    data = json.loads(path.read_text())
+                    self.assertEqual(set(data), {'unavailable'})
+                    self.assertNotIn('do-not-export', str(data))
+
+    def test_in_place_postmortem_rejects_a_linked_observer_directory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            destination = output / 'diagnostics'
+            destination.mkdir()
+            outside = output / 'other'
+            outside.mkdir()
+            (destination / 'live-readiness').symlink_to(outside, target_is_directory=True)
+            udid = '11111111-1111-4111-8111-111111111111'
+            (output / 'simulator.log').write_text(udid)
+            apple_launch_diagnostics.record(output / apple_launch_diagnostics.CONTEXT,
+                                            udid, apple_launch_diagnostics.BUNDLE)
+            with self.assertRaisesRegex(ValueError, 'artifact directory'):
+                apple_diagnostics.collect(output, destination)
+            self.log_summary.assert_not_called()
+            self.assertEqual(list(outside.iterdir()), [])
+
     def test_only_diagnostics_leave_output_and_result_symlinks_are_not_followed(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -1055,7 +1110,7 @@ class AppleFailureDiagnosticsTests(unittest.TestCase):
                 'ios-unit.xcresult', 'simctl-list.json', 'simctl-list.stderr.txt', 'simctl-list.status.txt',
                 'live-readiness', 'live-regular-readiness', 'live-regular-visual',
                 'disk-space.txt', 'disk-space.stderr.txt', 'disk-space.status.txt',
-                'simulator-launch.status.txt',
+                'simulator-launch.status.txt', 'readiness-context',
             })
             self.assertEqual((destination / 'ios-unit.xcresult/summary.json').read_text(), 'test results')
             self.assertEqual((destination / 'native-ssh-trace.log').read_text(), 'diagnostic fixture')
@@ -1105,7 +1160,9 @@ class AppleFailureDiagnosticsTests(unittest.TestCase):
                 observer = output / 'diagnostics' / name
                 observer.mkdir(parents=True)
                 (observer / 'observer.status.txt').write_text(name)
-            (output / 'regular-readiness-context.json').write_text('{"scope":"regular"}')
+            udid = 'AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE'
+            (output / 'regular-simulator.log').write_text(udid)
+            apple_launch_diagnostics.record(output / 'regular-readiness-context.json', udid, apple_launch_diagnostics.BUNDLE)
             (output / 'simulator-readiness-context.json').write_text('phone scope')
             (output / 'simulator.log').write_text('phone-device')
             apple_diagnostics.collect(output, destination, lambda command, **kwargs: subprocess.CompletedProcess(command, 0, '', ''), scope='regular')
@@ -1116,7 +1173,7 @@ class AppleFailureDiagnosticsTests(unittest.TestCase):
                 'disk-space.txt', 'disk-space.stderr.txt', 'disk-space.status.txt',
             })
             self.assertEqual((destination / 'live-regular-readiness/observer.status.txt').read_text(), 'live-regular-readiness')
-            self.assertEqual(json.loads((destination / 'regular-readiness-context.json').read_text()), {'scope': 'regular'})
+            self.assertEqual(json.loads((destination / 'regular-readiness-context.json').read_text())['udid'], udid)
 
     def test_regular_diagnostic_scope_is_deterministic_before_context_publication(self):
         with tempfile.TemporaryDirectory() as directory:
