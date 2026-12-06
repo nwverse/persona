@@ -93,11 +93,6 @@ func findingDropOptions() []DecisionOption {
 	}
 }
 
-func ownerAppHeaders(r *http.Request) {
-	r.Header.Set(RoleHeader, roleFull)
-	r.Header.Set(assistantwire.PersonHeader, "1")
-}
-
 func postAcceptFindingDrop(s *Service, todo Todo, a *acceptAsk, option string, owner bool) *httptest.ResponseRecorder {
 	body, _ := json.Marshal(map[string]string{
 		"asked_at": a.AskedAt.UTC().Format(timeKeyLayout),
