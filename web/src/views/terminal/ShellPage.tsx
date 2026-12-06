@@ -19,10 +19,12 @@ import {
   listsTerminal,
   noteShown,
   openFailure,
+  pruneOpenings,
   readRecency,
   resolveHome,
   terminalKey,
   writeRecency,
+  type HomeOpening,
   type HomeRecency,
   type HomeShell,
   type Resolution,
@@ -45,13 +47,6 @@ import { PaneTerminal } from "../session/TerminalPanel";
 import { useKeptTerminals } from "./kept-terminals";
 
 type ShellRoute = Extract<Route, { name: "shell" }>;
-
-/** A `POST …/panes {home}` of this page's: out, failed (the page's words for why), or answered with the shell to show. */
-interface Opening {
-  attempt: number;
-  error?: { kind: "outdated" | "forbidden" | "other"; text: string };
-  opened?: string;
-}
 
 /** Nothing is said for this long (the answer usually comes first); then "Opening…"; after SLOW_MS, Retry. */
 const SAY_MS = 250;
@@ -126,7 +121,7 @@ export function ShellPage({ route, onToggleSidebar }: { route: ShellRoute; onTog
     return out;
   }, [checked, listing]);
 
-  const [opening, setOpening] = useState<Record<string, Opening>>({});
+  const [opening, setOpening] = useState<Readonly<Record<string, HomeOpening>>>({});
 
   const computers = useMemo(() => targets.map((m) => ({ id: m.id, online: m.online })), [targets]);
   const r: Resolution | null = loaded
@@ -144,20 +139,21 @@ export function ShellPage({ route, onToggleSidebar }: { route: ShellRoute; onTog
   const attempts = useRef(0);
   const latest = useRef(new Map<string, number>());
   const open = useCallback(
-    async (on: string, reuse: boolean) => {
+    async (on: string, reuse: boolean, at?: string) => {
       const attempt = ++attempts.current;
       latest.current.set(on, attempt);
-      setOpening((o) => ({ ...o, [on]: { attempt } }));
+      const asked: HomeOpening = { attempt, reuse, ...(at !== undefined && { at }) };
+      setOpening((o) => ({ ...o, [on]: asked }));
       try {
         const res = await api<{ terminal: string }>(`/machines/${enc(on)}/panes`, { method: "POST", json: { home: true, reuse } });
         await reload([on]); // the strip lists it, and the page does not take it for gone
         if (latest.current.get(on) !== attempt) return;
-        setOpening((o) => ({ ...o, [on]: { attempt, opened: res.terminal } }));
+        setOpening((o) => ({ ...o, [on]: { ...asked, opened: res.terminal } }));
         if (onComputer.current === on) navigate({ name: "shell", mid: on, id: res.terminal }, true);
       } catch (e) {
         if (latest.current.get(on) !== attempt) return;
         const kind = openFailure(e instanceof ApiError ? e.status : undefined, e instanceof ApiError ? e.code : undefined);
-        setOpening((o) => ({ ...o, [on]: { attempt, error: { kind, text: errorText(e) } } }));
+        setOpening((o) => ({ ...o, [on]: { ...asked, error: { kind, text: errorText(e) } } }));
       }
     },
     [reload],
@@ -168,12 +164,6 @@ export function ShellPage({ route, onToggleSidebar }: { route: ShellRoute; onTog
     if (r.kind === "show") {
       if (r.replace) navigate({ name: "shell", mid: r.mid, id: r.id }, true);
       else setRec((cur) => noteShown(cur, r.mid, r.id));
-      // the shell asked for is on screen: what opened it is done
-      setOpening((o) => {
-        if (!o[r.mid]?.opened) return o;
-        const { [r.mid]: _done, ...rest } = o;
-        return rest;
-      });
     } else if (r.kind === "create") {
       const o = opening[r.mid];
       if (o?.opened) navigate({ name: "shell", mid: r.mid, id: o.opened }, true);
@@ -181,6 +171,12 @@ export function ShellPage({ route, onToggleSidebar }: { route: ShellRoute; onTog
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps -- the resolution's key and the requests out decide
   }, [rKey, opening, open]);
+  // an answer is done once its shell is on screen; a failure is said only where it happened (another shell or computer
+  // on screen: it goes, and its Retry with it)
+  const shownId = shown?.id;
+  useEffect(() => {
+    setOpening((o) => pruneOpenings(o, mid, shownId));
+  }, [mid, shownId, opening]);
 
   // the shell on screen is not listed: read again, and only a read after that decides it is gone
   const missing = Boolean(shown && listing[shown.mid]?.data && !listsTerminal(listing[shown.mid]?.data, shown.id));
@@ -227,8 +223,9 @@ export function ShellPage({ route, onToggleSidebar }: { route: ShellRoute; onTog
   const name = (id: string) => machineWithHub(id, all);
   const computer = mid ? name(mid) : "";
   const canAdd = Boolean(mid && r && (r.kind === "show" || r.kind === "create" || r.kind === "closed") && !pendingOpen);
-  const add = () => mid && canAdd && void open(mid, false);
-  const retryOpen = () => mid && void open(mid, true);
+  const add = () => mid && canAdd && void open(mid, false, shownId);
+  // Retry asks what failed or is slow again: the last shell, or a new tab after "+"
+  const retryOpen = () => mid && void open(mid, out?.reuse ?? true, shownId);
   const pick = (id: string) => id !== mid && navigate({ name: "shell", mid: id });
   const current = shells.find((s) => s.id === shown?.id);
 
@@ -249,8 +246,8 @@ export function ShellPage({ route, onToggleSidebar }: { route: ShellRoute; onTog
     </div>
   ) : null;
 
-  // an answer that failed while a shell is on screen ("+"), or one taking long: said over the terminal, with Retry
-  const notice = shown && out && (out.error || (pendingOpen && waited === 2)) ? (
+  // an answer that failed on the shell on screen ("+"), or one taking long: said over the terminal, with Retry
+  const notice = shown && out && ((out.error && out.at === shown.id) || (pendingOpen && waited === 2)) ? (
     <div role={out.error ? "alert" : "status"} className="flex shrink-0 flex-wrap items-center gap-x-2 gap-y-1 border-b border-line bg-inset px-3 py-1.5 text-xs text-ink-2">
       <Icon name={out.error ? "warning" : "info"} size={13} className="shrink-0 text-ink-3" />
       <span className="min-w-0 flex-1 basis-48 break-words">{out.error ? openError(out.error, computer) : t("terminal-shellpage.still_opening")}</span>
@@ -321,7 +318,7 @@ export function ShellPage({ route, onToggleSidebar }: { route: ShellRoute; onTog
 }
 
 /** A failed open in plain words: an older Persona on the computer, a device that may not open terminals, or the hub's. */
-function openError(e: NonNullable<Opening["error"]>, computer: string): string {
+function openError(e: NonNullable<HomeOpening["error"]>, computer: string): string {
   if (e.kind === "outdated") return t("terminal-shellpage.outdated_title", { computer });
   if (e.kind === "forbidden") return t("terminal-shellpage.forbidden");
   return t("terminal-terminalpage.new_failed", { error: e.text });
@@ -331,7 +328,7 @@ function openError(e: NonNullable<Opening["error"]>, computer: string): string {
 function State({ r, waited, out, computer, name, machines, listing, onRetryOpen, onReload, onNew, onPick }: {
   r: Resolution | null;
   waited: 0 | 1 | 2;
-  out: Opening | undefined;
+  out: HomeOpening | undefined;
   computer: string;
   name: (id: string) => string;
   machines: Machine[];
@@ -349,6 +346,15 @@ function State({ r, waited, out, computer, name, machines, listing, onRetryOpen,
   const retry = (onClick: () => void) => (
     <Button icon="retry" onClick={onClick}>{t("terminal-shellpage.retry")}</Button>
   );
+  // a request of the page's that failed, said with what to do: update Persona there, nothing (403), or Retry it
+  const failed = (mid: string) =>
+    out?.error?.kind === "outdated" ? (
+      <Empty icon="machine" title={t("terminal-shellpage.outdated_title", { computer })} detail={t("terminal-shellpage.outdated_detail")} action={toComputer(mid)} />
+    ) : out?.error?.kind === "forbidden" ? (
+      <Empty icon="lock" title={t("terminal-shellpage.forbidden")} />
+    ) : out?.error ? (
+      <Empty icon="warning" title={t("terminal-shellpage.open_failed", { computer })} detail={out.error.text} action={retry(onRetryOpen)} />
+    ) : null;
   const waiting = (label: string, onRetry: () => void) =>
     waited === 2 ? (
       <Empty icon="terminal" title={t("terminal-shellpage.still_opening")} detail={computer ? t("terminal-shellpage.still_opening_detail", { computer }) : undefined} action={retry(onRetry)} />
@@ -409,17 +415,14 @@ function State({ r, waited, out, computer, name, machines, listing, onRetryOpen,
         <Empty icon="machine" title={t("terminal-shellpage.no_engine_title", { computer })} detail={t("terminal-shellpage.no_engine_detail")} action={toComputer(r.mid)} />
       );
     case "closed":
-      return (
+      // a new one that failed is said here too, with Retry asking for a new one again
+      return failed(r.mid) ?? (
         <Empty icon="terminal" title={t("terminal-shellpage.closed_title")} detail={t("terminal-shellpage.closed_detail", { computer })}
           action={<Button tone="primary" icon="plus" busy={Boolean(out && !out.error && !out.opened)} onClick={onNew}>{t("terminal-shellpage.new")}</Button>} />
       );
     case "create":
     case "show":
-      if (out?.error?.kind === "outdated")
-        return <Empty icon="machine" title={t("terminal-shellpage.outdated_title", { computer })} detail={t("terminal-shellpage.outdated_detail")} action={toComputer(r.mid)} />;
-      if (out?.error?.kind === "forbidden") return <Empty icon="lock" title={t("terminal-shellpage.forbidden")} />;
-      if (out?.error) return <Empty icon="warning" title={t("terminal-shellpage.open_failed", { computer })} detail={out.error.text} action={retry(onRetryOpen)} />;
-      return waiting(t("terminal-shellpage.opening", { computer }), onRetryOpen);
+      return failed(r.mid) ?? waiting(t("terminal-shellpage.opening", { computer }), onRetryOpen);
   }
 }
 

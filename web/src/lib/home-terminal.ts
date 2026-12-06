@@ -253,6 +253,37 @@ export function resolveHome(i: ResolveInput): Resolution {
   return { kind: "create", mid };
 }
 
+// ── the page's requests for a shell ──────────────────────
+
+/** A `POST …/panes {home}` of the page's: out, failed (the page's words for why), or answered with the shell to show. */
+export interface HomeOpening {
+  attempt: number;
+  /** What it asked: the last shell or a new one (`reuse: true`), or a new tab ("+", `reuse: false`); Retry asks the same. */
+  reuse: boolean;
+  /** The shell on screen when it was asked ("+"), none from a state; a failure is said there only. */
+  at?: string;
+  error?: { kind: "outdated" | "forbidden" | "other"; text: string };
+  opened?: string;
+}
+
+/**
+ * The requests still worth keeping while the page is on `mid` with the shell `shown` on screen (none: a state instead).
+ * One still out stays: its answer still comes. On `mid` with a shell shown, an answered one is done, and a failure goes
+ * once a shell other than the one it was asked from is shown. Another computer's failure goes once the page is on a
+ * computer (coming back asks again); its answer stays for that return. The same object when nothing goes.
+ */
+export function pruneOpenings(o: Readonly<Record<string, HomeOpening>>, mid: string | undefined, shown: string | undefined): Readonly<Record<string, HomeOpening>> {
+  let out: Record<string, HomeOpening> | undefined;
+  for (const [m, x] of Object.entries(o)) {
+    if (!x.error && !x.opened) continue;
+    const done = m === mid ? shown !== undefined && (x.opened !== undefined || x.at !== shown) : mid !== undefined && x.error !== undefined;
+    if (!done) continue;
+    out ??= { ...o };
+    delete out[m];
+  }
+  return out ?? o;
+}
+
 /** A failed `POST …/panes {home}` in the page's terms: an older node (409 node_outdated), a device that may not open
  *  terminals (403), or anything else (said with the hub's words). */
 export function openFailure(status: number | undefined, code: string | undefined): "outdated" | "forbidden" | "other" {

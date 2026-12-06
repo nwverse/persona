@@ -11,12 +11,14 @@ import {
   noteShown,
   openFailure,
   parseRecency,
+  pruneOpenings,
   readRecency,
   recencyKey,
   resolveHome,
   terminalKey,
   writeRecency,
   MAX_RECENT_COMPUTERS,
+  type HomeOpening,
   type HomeRecency,
   type ResolveInput,
 } from "./home-terminal";
@@ -274,6 +276,26 @@ describe("what /shell opens", () => {
     });
     expect(resolveHome(input({ mid: "a", listings: { a: { data: { hosts: [] } } } }))).toEqual({ kind: "unsupported", mid: "a", why: "no_engine" });
     expect(resolveHome(input({ mid: "a", listings: { a: { data: otherEngine("orca") } } }))).toEqual({ kind: "unsupported", mid: "a", why: "other_engine" });
+  });
+
+  it("keeps a failed \"+\" where it happened, and an answer until its shell is on screen", () => {
+    const failed: HomeOpening = { attempt: 2, reuse: false, at: "pane:w9:p1", error: { kind: "other", text: "boom" } };
+    const out: HomeOpening = { attempt: 3, reuse: false, at: "pane:w9:p1" };
+    const opened: HomeOpening = { attempt: 4, reuse: true, opened: "pane:w9:p5" };
+    // said over the shell it was asked from, and kept while a state stands where a shell was (Retry asks the same again)
+    const o = { a: failed };
+    expect(pruneOpenings(o, "a", "pane:w9:p1")).toBe(o);
+    expect(pruneOpenings(o, "a", undefined)).toBe(o);
+    // another tab of the strip, or another computer: it goes
+    expect(pruneOpenings(o, "a", "pane:w9:p5")).toEqual({});
+    expect(pruneOpenings(o, "b", "pane:w1:p1")).toEqual({});
+    expect(pruneOpenings(o, undefined, undefined)).toBe(o);
+    // one still out stays wherever the page is; an answer goes once a shell of its computer is on screen, and waits for
+    // the page's return when it came for another computer
+    const many = { a: out, b: opened };
+    expect(pruneOpenings(many, "a", "pane:w9:p5")).toBe(many);
+    expect(pruneOpenings(many, "b", undefined)).toBe(many);
+    expect(pruneOpenings(many, "b", "pane:w9:p5")).toEqual({ a: out });
   });
 
   it("names the failures of opening a shell", () => {
