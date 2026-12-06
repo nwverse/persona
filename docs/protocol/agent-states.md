@@ -229,6 +229,10 @@ Decisions (when herdr says `done` / `idle` / `unknown`; `blocked` and `working` 
 
 **Interrupting (Esc) doesn't fire `Stop`**, so `prompts > completed` never balances. The turn ends in this order:
 
+0. Claude Code took the turn back (Esc before any reply, #24231): the transcript's newest message has nothing but its
+   attachments under it, and the terminal shows Claude at rest with exactly those words back in its input box. The
+   node judges this on the spot from both (`node/withdrawn.go`, docs/protocol/protocol.md "Withdrawn messages"); the
+   turn is over at once, with or without hooks, and the message's items are marked withdrawn.
 1. The end of the transcript has an end marker written **after** this prompt (`[Request interrupted by user]` or `turn_duration`): ended.
 2. The title has no spinner glyph, the transcript has been quiet for 8 seconds since the prompt or the last write, and the title shows Claude's waiting mark ✳: ended (✳ is Claude's own "waiting for input" mark, strong enough evidence).
 3. Same but the title isn't recognizable (old version, user-changed title): ends only after 90 seconds of quiet (`2 × claudeFresh`), because long tool calls can go a long time without writing the transcript.
@@ -483,6 +487,7 @@ they keep the rule above, worked out on the rows they hold.
 | `slot_id` / `slot_name` / `slot_index` | tab id / label / number | Role, window, channel |
 | `pane_index` (optional, #2320) | The pane's positional index within the tab (from 0, top-left is 0) | Which position within the slot |
 | `parent_space_id` (optional, #2073) | Not set | Which space this space sits under (same machine, same `space_kind`): an Orca child workspace sets the parent workspace's `worktreeId` (`worktree.ps`'s `parentWorktreeId`) |
+| `space_role` (optional, #24420) | `home` when the workspace is the computer's home space (My terminals), the one `panes.list` marks `role: "home"` ([terminal.md](../integrations/terminal.md) "Home space"); left out for every other workspace, herdr's own `~` included. A sub-Agent listed in its root's space has the root's role | Not set |
 
 DSH (`docs/integrations/dsh.md`): `space_kind` is `dsh`, the space is the session's directory (`space_id` = directory, `space_name` = directory name; the folder's space, "One folder, one space" below), no slots;
 state comes from the plugin: running → working, a permission / question waiting → blocked, otherwise done (the hub splits it into Unread / Seen by whether it's been seen, as usual).
@@ -523,7 +528,8 @@ desktop apps' projects (`codex-project:<root>`) and the space a runtime that kee
 (agy, DSH, opencode outside herdr: `space_id` is the directory). Once the list is built, the node
 (`server/internal/node/folderspace.go`) puts every session in such a space in the folder's space on its computer:
 
-- **The terminal workspace rooted in the folder** (a herdr workspace, a Herdr App space, an Orca worktree): its
+- **The terminal workspace rooted in the folder** (a herdr workspace, a Herdr App space, an Orca worktree, never the
+  computer's home space, whose shells may sit anywhere): its
   `space_id`, `space_name`, `space_index` and `parent_space_id`, as the host's own sessions there have them. A host's own
   workspace goes before a directory group (`dir:<folder>`, herdr-core's terminals outside the app's spaces, botmux's
   topics). Of several, the one named after the folder (the one New Agent reuses for it), the default engine's first;

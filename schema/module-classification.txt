@@ -115,6 +115,7 @@ go server/internal/assistant/chatsearch core
 go server/internal/assistant/closedtasks core
 go server/internal/assistant/codereview core
 go server/internal/assistant/commandgate core
+go server/internal/assistant/conversationhistory core
 go server/internal/assistant/conversationtopics core
 go server/internal/assistant/conversationtopics/conversationtopicsadapt core
 go server/internal/assistant/custody core
@@ -131,10 +132,12 @@ go server/internal/assistant/filetransfer core
 go server/internal/assistant/fleetcount core
 go server/internal/assistant/fleetcount/fleetcountadapt core
 go server/internal/assistant/fleetcount/fleetcounttest core
+go server/internal/assistant/fleetinventory core
 go server/internal/assistant/fleetview core
 go server/internal/assistant/foldadapt core
 go server/internal/assistant/handoffstats core
 go server/internal/assistant/histguard core
+go server/internal/assistant/hometerm core
 go server/internal/assistant/inboxage core
 go server/internal/assistant/inboxfollow core
 go server/internal/assistant/inboxfollow/inboxfollowadapt core
@@ -164,6 +167,7 @@ go server/internal/assistant/mcpdedup core
 go server/internal/assistant/memrecall core
 go server/internal/assistant/modeleval core
 go server/internal/assistant/models core
+go server/internal/assistant/navprefs core
 go server/internal/assistant/overviewdigest core
 go server/internal/assistant/ownercard core
 go server/internal/assistant/ownerwords core
@@ -232,6 +236,7 @@ go server/internal/assistant/todo/timeline core
 go server/internal/assistant/todo/visual core
 go server/internal/assistant/todocategory core
 go server/internal/assistant/todohandoff core
+go server/internal/assistant/topicsnapshot core
 go server/internal/assistant/turnchanges core
 go server/internal/assistant/usagelimit core
 go server/internal/assistant/views core
@@ -239,6 +244,7 @@ go server/internal/assistant/visualanswers core
 go server/internal/assistant/webbundlereview core
 go server/internal/assistant/writerlease core
 go server/internal/assistantskills core
+go server/internal/assistantshare core
 go server/internal/assistantwire core
 go server/internal/botcard core
 go server/internal/botcard/overviewcard core

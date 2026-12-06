@@ -112,9 +112,13 @@ session, access scope, JSON write checks and `X-Persona-CSRF` protection.
 | Administrative request | JSON fields / result |
 | --- | --- |
 | `GET /api/v1/admin/owner-subjects` | `{subjects:[{owner_subject,label,revision}]}` |
-| `GET /api/v1/admin/owner-subjects/overview` | `{subjects:[{owner_subject,label,revision,devices,sessions,shares}],inventory_partial?}`; batch overview across Hub DB and connected sharing-capable managers; share entries carry status/expiry metadata only, never tokens or token hashes |
+| `GET /api/v1/admin/owner-subjects/overview` | `{subjects:[{owner_subject,label,revision,devices,sessions,shares}],managers:[{id,name,online,sharing_capable,owner_subject,owner_label?,binding_revision,bound_at?}],inventory_partial?}`; batch overview across Hub DB and connected sharing-capable managers; share entries carry `target_kind`, `revision`, status and expiry metadata only, never bodies, tokens or token hashes |
 | `POST /api/v1/admin/owner-subjects` | `{label,reason}` → 201 `{owner_subject,revision,label}` |
 | `PUT /api/v1/admin/owner-subjects/{subject}` | `{label,expected_revision,reason}` → `{owner_subject,label,revision}`; advances revision and records an append-only `subject_renamed` audit entry |
+| `GET /api/v1/admin/managers/{id}/owner` | `{manager_id,owner_subject:null or UUID,binding_revision,bound_at?}` (see [assistant-sharing.md](assistant-sharing.md)) |
+| `PUT /api/v1/admin/managers/{id}/owner` | `{owner_subject,expected_revision,reason}` → audited manager-owner binding |
+| `DELETE /api/v1/admin/managers/{id}/owner` | `{expected_revision,reason}` → audited manager unbind |
+| `DELETE /api/v1/admin/shares/{share_id}` | `{manager_id?,expected_revision,reason}` (non-empty `reason` required) → `{share_id,revision,status:"revoked",target_kind,owner_subject,manager_id,audit_id,notified_credentials}`; revokes any active Agent or assistant share, records `share_revocation_audit`, and notifies the link owner without exposing shared bodies or link secrets |
 | `GET /api/v1/admin/devices/{credential_id}/owner` | `{credential_id,owner_subject:null or UUID,binding_revision,revoked}` |
 | `PUT /api/v1/admin/devices/{credential_id}/owner` | `{owner_subject,expected_revision,reason}` → binding |
 | `DELETE /api/v1/admin/devices/{credential_id}/owner` | `{expected_revision,reason}` → retired binding; credential revoked atomically |
@@ -152,10 +156,15 @@ hub):
   sharing enrollment status, enrolls eligible full-access credentials, and
   withdraws enrollment (revoking the credential).
 - **Hub Admin › `Sharing`** (`web/src/admin/pages/Sharing.tsx`):
-  - **Sharing owners**: lists every owner subject with its bound devices (active
-    and revoked), attributed sessions (computer and title), and tokenless
-    sharing links (status and expiry only), and provides create and audited
-    rename dialogs.
+  - **Sharing owners**: lists registered assistants with one-time owner binding
+    controls (bind, change owner, unbind), lists every owner subject with its
+    bound devices (active and revoked), attributed sessions (computer and
+    title), and tokenless sharing links for both Agent sessions and assistant
+    conversations (status, kind, and expiry only), provides create and audited
+    rename dialogs, and allows administrators to revoke any active link after
+    entering a mandatory reason (audited and delivered to the link owner without
+    exposing link bodies or secrets; administrators cannot create, preview, or
+    extend shares).
   - **Claim sessions**: lets administrators browse and search sessions by
     computer without hand-typing IDs, displays each session's title, recent
     activity, and current owner status, requires loading `ownership-inspection`
@@ -194,6 +203,22 @@ sharing routes for a mesh-member-carried machine fails closed with
 `409 mesh_machine_unsupported` (rather than pretending the computer is offline
 or unavailable) without leaking session existence to unauthorized callers.
 This does not change the separate handover of actual machine configuration.
+
+A computer that reaches the primary hub only through a mesh member ("entry hub")
+can instead pair directly with the primary hub over an opaque HTTP `CONNECT`
+raw-TLS link tunnel ([mesh.md](mesh.md) ("Link tunnel through a member"),
+[link.md](../operations/link.md) ("Outbound proxy")). In that mode the computer
+is a standard direct known computer on the primary hub: the primary hub issues
+and verifies its `role=link` credential in real time, terminates the inner
+pinned TLS session itself, issues `ShareAuthority`, and stores all session
+ownership and claim records centrally. The entry hub accepts `CONNECT` only for
+the primary hub's synthetic tunnel target, relays opaque TLS ciphertext over the
+existing primary-dialed mesh link without opening an inbound port on the primary
+hub, and cannot read or tamper with credentials or shared session content (a
+substituted certificate fails `persona-link`'s `fp` pin check with
+`pin_mismatch`). Deleting the computer on the primary hub immediately revokes
+its link credential and retires its `ShareAuthority`, causing old public share
+links to return 404.
 
 The manager persists a creation intent and sends opaque creation/incarnation IDs
 only to nodes advertising `creation_receipt.v1`. Terminal, asynchronous, runtime
@@ -292,12 +317,13 @@ bounded display items. Codex `history_mutation` formats are denied until their
 adapter can prove branch continuity. Any unrecognized non-complete projection
 reason from a node is also normalized to `source_unsupported`.
 
-**Assistant conversations are not shareable through Agent session sharing.**
-Until a dedicated assistant-conversation sharing pipeline exists, sessions
-identified as assistant conversations (`proto.Session.Assistant == true`,
-including main, direction/space, meeting, and ordinary assistant conversations)
-fail closed with `source_unsupported` across every Agent-sharing entry point on
-the hub and manager (`share-catalog`, `share-preview` create/read,
+**Assistant conversations remain refused on Agent-session sharing routes.**
+Dedicated assistant-conversation sharing is served on its own routes and
+documented in [assistant-sharing.md](assistant-sharing.md). Sessions identified
+as assistant conversations (`proto.Session.Assistant == true`, including main,
+direction/space, meeting, and ordinary assistant conversations) still fail
+closed with `source_unsupported` across every Agent-sharing entry point on the
+hub and manager (`share-catalog`, `share-preview` create/read,
 `POST /api/v1/agent-shares`, `GET /api/v1/agent-shares/{share_id}`,
 `PATCH /api/v1/agent-shares/{share_id}` including `include_future` refresh,
 `ownership-claim`, admin `ownership-inspection`, and admin attribution), without
@@ -398,7 +424,7 @@ guidance without collapsing every failure into "unavailable":
 | `source_changed` | 409 | Source history changed while preparing inspection or projection. |
 | `node_outdated` | 409 (or denied catalog `reason`) | Persona on the target computer is too old to implement `session.share_projection` (missing `share_projection.v1`, legacy protocol, or RPC unknown-method error). |
 | `machine_offline` | 503 (or denied catalog `reason`) | The target computer is offline, disconnected, restarting, or timed out while projecting the session. |
-| `mesh_machine_unsupported` | 409 (or denied catalog `reason`) | The target computer connects through a mesh member hub (derived machine), where sharing authority is not issued yet. |
+| `mesh_machine_unsupported` | 409 (or denied catalog `reason`) | The target computer is carried by a mesh member hub (derived machine), where sharing authority is not issued; re-pair it directly with the primary hub over the member link tunnel to enable sharing. |
 | `manager_unsupported` | 409 (or denied catalog `reason`) | The connected manager lacks `agent_sharing.v1` or is too old for the node's sharing projection. |
 | `authority_unavailable` | 409 / 503 (or denied catalog `reason`) | Sharing authority is stale/missing for a non-derived machine, or the responsible manager/store is unreachable. |
 | `ownership_unbound`, `not_owner`, `owner_enrollment_required` | 403 / 409 (or denied catalog `reason`) | Ownership or device-enrollment preconditions are not met. |
