@@ -630,17 +630,21 @@ uses: `pane_home_space`, `abilities.home_space`, `POST /api/v1/machines/{mid}/pa
 pane terminal's control; the hub and the node have nothing of their own for it.
 
 - **Who sees it**: a full device (`GET /api/v1/auth/tokens` answers it; the pane routes are full devices' only), a hub with
-  `pane_home_space`, a computer online with `abilities.home_space`, and the browser's switch on (Settings › General ›
-  Agent preferences; Settings › Agents in the new settings). Never
-  while the reply is still being written; only on a shell's fences.
-- **Where it goes**: an Agent's chat opens a new tab in the Agent's folder (`cwd`, which the node takes with `pane_cwd`; an
-  older node answers 409 `node_outdated`, said as "update Persona on <computer>"); Persona's chat uses the shell this
+  `pane_home_space`, a computer online with `abilities.home_space` (in an Agent's chat, the Agent's own: its command goes
+  nowhere else), and the browser's switch on (Settings › General › Agent preferences; Settings › Agents in the new
+  settings). Never while the reply is still being written; only on a shell's fences.
+- **Where it goes**: an Agent's chat opens a new tab in the Agent's folder (`cwd`, which the node takes with `pane_cwd`; a
+  node that became older since the listing was read answers 409 `node_outdated`, said as "update Persona on <computer>"); Persona's chat uses the shell this
   browser used last (`persona.terminal.home`) while a shell is in front of it, else a new tab there, else the only
   computer that can; with several and none used it says to open Terminal once.
 - **Never runs**: what is typed has no control characters but tab and new line, no new line at its end, and never a CR after
   it; several lines go as one bracketed paste (`ESC[200~ … ESC[201~`, `pasteBytes`) and only into zsh or fish, whose line
-  editors take it as one edit. The Terminal page types it only once it controls the shell and the listing's `foreground`
-  is a shell (not an Agent, not another program); otherwise, and after 15 s, it copies it and says why.
+  editors take it as one edit; one line is typed as keys, with its tabs as spaces (a tab there is completion). A console
+  block keeps only its prompted commands (output and comments go). The Terminal page types it only once it controls the
+  shell and the listing's `foreground` is a shell (not an Agent, not another program), or, for one line in a tab this
+  press just opened, when the host cannot say what is in front; otherwise it copies it and says why, at once when the
+  page will not show that shell (closed meanwhile, its computer offline or out of reach), and 15 s after the press
+  wherever the user is by then.
 - **Mock and acceptance**: `MOCK_PUT_IN_TERMINAL=1` beside `MOCK_HOME_TERMINAL=1` (`scripts/mock/put_in_terminal_mock.py`;
   the home shells there take `cwd`, draw their folder in the prompt, take a bracketed paste as one edit and list under `ran`
   in `GET /mock/home_terminal` each line a CR outside one ran); `node web/e2e/put-in-terminal.mjs <web URL> --hub <mock hub

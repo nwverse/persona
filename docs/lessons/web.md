@@ -855,6 +855,16 @@ The supervision feed's `body.evidence` is a separate array, not part of `body.te
   effect (`alive.current = true; return () => { alive.current = false }`), and render the component under `<StrictMode>`
   in at least one test that awaits something before it acts.
 
+## A hand-over to another page keeps its own deadline (#24423)
+
+- Put in terminal leaves a command in memory for the Terminal page and navigates there. Its first fallback ("copy it
+  after 15 s") ran in the receiving page and started only once that page showed the command's terminal; a page that
+  never got there (the shell closed on another device, so the page showed another; the computer offline; the user
+  leaving) dropped the command after a minute without a word. The sender now starts the deadline when it hands over
+  (`lib/pending-paste.ts`), so it fires wherever the user is, and the receiver gives up at once when what it shows for
+  the address is final and is not that terminal (`missedBecause`). Test the hand-over with the receiver never mounted and
+  with the address's target gone.
+
 ## Hover ownership is not an idle-fade timer (#2168)
 
 - The navigation rail may linger after activity, but a hover card must leave in its mouse-leave handler. Connect rail/card hit zones with the card wrapper's padding rather than a grace timeout; clicking or selecting card text must not bubble into the rail's pointer-capture gesture. Keep captured drags and keyboard selections distinct from pointer-owned previews.
