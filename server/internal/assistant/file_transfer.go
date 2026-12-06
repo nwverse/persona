@@ -29,7 +29,7 @@ const fileTransferWait = 90 * time.Minute
 
 // fileTransferTools is the tool while it is on and the manager has the computers' connections, none otherwise.
 func (s *Service) fileTransferTools(ctx context.Context) []proto.Tool {
-	if s.devs == nil || !s.hello(ctx).Agents.FileTransfer.On() {
+	if s.physicalDevices() == nil || !s.hello(ctx).Agents.FileTransfer.On() {
 		return nil
 	}
 	return toolsNamed([]string{fileTransferTool})
@@ -54,11 +54,65 @@ func (s *Service) fileTransferToolCall(ctx context.Context, machine, session str
 	return proto.TextResult(text, false)
 }
 
+// fileTransferCallerMachine returns the physical computer running this turn. A logical conversation keeps its public
+// root machine even after moving to another computer or after the root machine is removed, whereas file_transfer moves
+// bytes between the running node and another physical computer.
+func (s *Service) fileTransferCallerMachine(ctx context.Context, machine, session string, assistant bool) string {
+	if caller, ok := ctx.Value(logicalAuthenticatedKey{}).(logicalAuthenticated); ok &&
+		caller.Machine == machine && caller.Session == session && caller.current() && caller.PhysicalMachine != "" {
+		return caller.PhysicalMachine
+	}
+	if assistant && machine != "" && session != "" {
+		if exec := s.logicalExecutionMachine(ctx, machine, session); exec != "" {
+			return exec
+		}
+	}
+	return machine
+}
+
+// fileTransferTarget resolves query (an id, name, or ssh alias) to a physical computer known to phys, ignoring
+// projected logical roots that share a display name or outlive a removed physical machine.
+func (s *Service) fileTransferTarget(ctx context.Context, phys Devices, query string) (id, name string, ok bool) {
+	raw := s.devices(ctx)
+	physical := make([]Device, 0, len(raw))
+	for _, m := range raw {
+		if phys.Has(m.ID) {
+			physical = append(physical, m)
+		}
+	}
+	if other, ok := machineNamed(physical, query); ok {
+		otherID := phys.Canonical(other.ID)
+		return otherID, cmp.Or(other.Name, fileTransferMachineName(phys, otherID)), true
+	}
+	if phys.Has(query) {
+		otherID := phys.Canonical(query)
+		return otherID, fileTransferMachineName(phys, otherID), true
+	}
+	for _, d := range phys.List() {
+		if d.ID == query || strings.EqualFold(d.Name, query) {
+			otherID := phys.Canonical(d.ID)
+			return otherID, cmp.Or(d.Name, otherID), true
+		}
+	}
+	return "", "", false
+}
+
+// fileTransferMachineName is a physical computer's display name, falling back to its id.
+func fileTransferMachineName(phys Devices, id string) string {
+	if phys != nil && id != "" {
+		if d, ok := phys.Summary(id); ok && d.Name != "" {
+			return d.Name
+		}
+	}
+	return id
+}
+
 func (s *Service) fileTransfer(ctx context.Context, machine, session string, args json.RawMessage, assistant bool) (string, error) {
 	if !s.hello(ctx).Agents.FileTransfer.On() {
 		return "", errors.New("moving files between computers is switched off (agents.file_transfer.enabled in manager.json); nothing was copied")
 	}
-	if s.devs == nil {
+	phys := s.physicalDevices()
+	if phys == nil {
 		return "", errors.New("this Persona cannot reach the computers' connections, so files cannot be moved between them; nothing was copied")
 	}
 	var a struct {
@@ -74,17 +128,17 @@ func (s *Service) fileTransfer(ctx context.Context, machine, session string, arg
 		}
 	}
 	a.Direction, a.Machine, a.Path, a.Dest = strings.TrimSpace(a.Direction), strings.TrimSpace(a.Machine), strings.TrimSpace(a.Path), strings.TrimSpace(a.Dest)
-	here := s.canonical(machine)
+	here := phys.Canonical(s.fileTransferCallerMachine(ctx, machine, session, assistant))
 	switch a.Direction {
 	case "list":
-		return s.fileTransferList(ctx, here), nil
+		return s.fileTransferList(ctx, phys, here), nil
 	case "send", "fetch":
 	default:
 		return "", errors.New(`direction must be "send", "fetch" or "list"; nothing was copied`)
 	}
 	switch {
 	case a.Machine == "":
-		return "", fmt.Errorf("machine is required (the other computer; %s); nothing was copied", s.fileTransferNames(ctx, here))
+		return "", fmt.Errorf("machine is required (the other computer; %s); nothing was copied", s.fileTransferNames(ctx, phys, here))
 	case a.Path == "":
 		return "", errors.New("path is required: the file or folder to copy; nothing was copied")
 	case !fileTransferPath(a.Path):
@@ -92,12 +146,10 @@ func (s *Service) fileTransfer(ctx context.Context, machine, session string, arg
 	case a.Dest != "" && !fileTransferPath(a.Dest):
 		return "", fmt.Errorf("dest %q must be absolute or start with ~/ (the home of the receiving computer); nothing was copied", a.Dest)
 	}
-	other, ok := s.machineByName(ctx, a.Machine)
+	otherID, name, ok := s.fileTransferTarget(ctx, phys, a.Machine)
 	if !ok {
-		return "", fmt.Errorf("there is no computer %q (%s); nothing was copied", a.Machine, s.fileTransferNames(ctx, here))
+		return "", fmt.Errorf("there is no computer %q (%s); nothing was copied", a.Machine, s.fileTransferNames(ctx, phys, here))
 	}
-	otherID := s.canonical(other.ID)
-	name := cmp.Or(other.Name, otherID)
 	switch {
 	case otherID == here || s.sameMachine(otherID, here):
 		return "", errors.New("that is the computer you run on: copy files there with your own tools (cp, mv); nothing was copied")
@@ -111,16 +163,16 @@ func (s *Service) fileTransfer(ctx context.Context, machine, session string, arg
 	}
 	cctx, cancel := context.WithTimeout(ctx, fileTransferWait)
 	defer cancel()
-	res, err := s.devs.AgentTransfer(cctx, t)
+	res, err := phys.AgentTransfer(cctx, t)
 	if err != nil {
 		return "", fmt.Errorf("%w; nothing was copied", err)
 	}
-	return s.fileTransferDone(t, res), nil
+	return fileTransferDone(phys, t, res), nil
 }
 
 // fileTransferDone words a done transfer for the model.
-func (s *Service) fileTransferDone(t devices.AgentTransfer, res devices.AgentTransferResult) string {
-	from, to := s.machineName(t.From), s.machineName(t.To)
+func fileTransferDone(phys Devices, t devices.AgentTransfer, res devices.AgentTransferResult) string {
+	from, to := fileTransferMachineName(phys, t.From), fileTransferMachineName(phys, t.To)
 	var b strings.Builder
 	if res.Kind == proto.FilePackDir {
 		fmt.Fprintf(&b, "Copied the folder %s (%d files, %s) from %s:%s to %s:%s.", res.Name, res.Files, byteSize(res.Bytes),
@@ -158,12 +210,12 @@ type fileTransferComputer struct {
 	ID, Name, Home, State string
 }
 
-// fileTransferComputers are the computers file_transfer can reach from here: the user's confirmed computers other than
-// here, online or not.
-func (s *Service) fileTransferComputers(ctx context.Context, here string) []fileTransferComputer {
+// fileTransferComputers are the computers file_transfer can reach from here: the user's confirmed physical computers
+// other than here, online or not.
+func (s *Service) fileTransferComputers(ctx context.Context, phys Devices, here string) []fileTransferComputer {
 	var out []fileTransferComputer
-	for _, d := range s.devs.List() {
-		id := s.canonical(d.ID)
+	for _, d := range phys.List() {
+		id := phys.Canonical(d.ID)
 		if id == here || s.sameMachine(id, here) || s.machineTrust(ctx, id) != nil {
 			continue
 		}
@@ -178,13 +230,13 @@ func (s *Service) fileTransferComputers(ctx context.Context, here string) []file
 }
 
 // fileTransferList answers direction list.
-func (s *Service) fileTransferList(ctx context.Context, here string) string {
-	list := s.fileTransferComputers(ctx, here)
+func (s *Service) fileTransferList(ctx context.Context, phys Devices, here string) string {
+	list := s.fileTransferComputers(ctx, phys, here)
 	if len(list) == 0 {
 		return "There is no other computer of the user's to copy files to or from (computers not yet confirmed are left out)."
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "You are on %s. The other computers (id, name, state, home):", s.machineName(here))
+	fmt.Fprintf(&b, "You are on %s. The other computers (id, name, state, home):", fileTransferMachineName(phys, here))
 	for _, c := range list {
 		fmt.Fprintf(&b, "\n- %s, %s, %s, %s", c.ID, c.Name, c.State, cmp.Or(c.Home, "home unknown"))
 	}
@@ -193,8 +245,8 @@ func (s *Service) fileTransferList(ctx context.Context, here string) string {
 }
 
 // fileTransferNames lists the computers for an error: "computers: a (online), b (offline)".
-func (s *Service) fileTransferNames(ctx context.Context, here string) string {
-	list := s.fileTransferComputers(ctx, here)
+func (s *Service) fileTransferNames(ctx context.Context, phys Devices, here string) string {
+	list := s.fileTransferComputers(ctx, phys, here)
 	if len(list) == 0 {
 		return "there is no other computer to use"
 	}
