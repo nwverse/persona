@@ -26,7 +26,7 @@ import {
   type TodoBoardProjection,
   type TodoBoardSectionKey,
 } from "../../lib/todo-board-wire";
-import { Button, cx, IconButton, Menu, Spinner, toast, useMenu } from "../../ui/atoms";
+import { Button, IconButton, Menu, Spinner, toast, useMenu } from "../../ui/atoms";
 import { CountBadge } from "../../ui/CountBadge";
 import { DisclosureButton } from "../../ui/Disclosure";
 import { Icon } from "../../ui/icons";
@@ -138,15 +138,6 @@ function bucketLabel(key: string): string {
     default:
       return t("task-workspace.bucket_unknown");
   }
-}
-
-function phaseTextToneClass(key: string): string {
-  const parsed = parseTodoBoardSectionKey(key);
-  if (parsed === "needs_you") return "font-medium text-attention";
-  if (parsed === "in_progress") return "text-green";
-  if (parsed === "pending_review") return "text-ai";
-  if (parsed === "waiting" || parsed === "can_wait") return "text-orange";
-  return "text-ink-3";
 }
 
 interface BuildColumnsInput {
@@ -1220,7 +1211,7 @@ export function TaskWorkspaceDirectionKanban({
                             )}
 
                             <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 pl-3.5 text-submeta text-ink-3">
-                              <span className={cx("whitespace-nowrap", phaseTextToneClass(card.bucket))}>
+                              <span className="whitespace-nowrap">
                                 {phaseName}
                               </span>
 
