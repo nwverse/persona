@@ -204,13 +204,14 @@ func TestContextViewText(t *testing.T) {
 			]
 		}]
 	}`)
-	if _, _, err := ParseContextView(raw); err != nil {
+	_, contextView, err := ParseContextView(raw)
+	if err != nil {
 		t.Fatalf("fixture is invalid: %v", err)
 	}
-	if got := ContextViewFallback(raw); got != "Batch B was faster." {
+	if got := ContextViewFallback(contextView); got != "Batch B was faster." {
 		t.Fatalf("fallback = %q", got)
 	}
-	text := ContextViewPolicyText(raw)
+	text := ContextViewPolicyText(contextView)
 	wantPrefix := "Pilot results\nBatch B was faster.\n"
 	if !strings.HasPrefix(text, wantPrefix) {
 		t.Errorf("policy text = %q, want prefix %q", text, wantPrefix)
@@ -220,7 +221,7 @@ func TestContextViewText(t *testing.T) {
 			t.Errorf("policy text omits %q: %q", want, text)
 		}
 	}
-	for _, raw := range []json.RawMessage{nil, json.RawMessage(`null`), json.RawMessage(`{}`), json.RawMessage(`false`), json.RawMessage(`{"fallback":"Summary"`), json.RawMessage(`{"fallback":17} trailing`), json.RawMessage(strings.Repeat(" ", ContextViewMost+1))} {
+	for _, raw := range []ContextViewJSON{nil, ContextViewJSON(`null`), ContextViewJSON(`{}`), ContextViewJSON(`false`), ContextViewJSON(`{"fallback":"Summary"`), ContextViewJSON(`{"fallback":17} trailing`), ContextViewJSON(strings.Repeat(" ", ContextViewMost+1))} {
 		if fallback, text := ContextViewFallback(raw), ContextViewPolicyText(raw); fallback != "" || text != "" {
 			t.Errorf("fallback = %q, policy text = %q; want empty", fallback, text)
 		}

@@ -45,7 +45,7 @@ func TestExitUse(t *testing.T) {
 	f.mu.Lock()
 	f.infoTag = `{"categories":["legal_id"]}`
 	f.mu.Unlock()
-	ix := proto.Interaction{SessionID: "qa-main", ContextView: json.RawMessage(`{"title":"Identity comparison","fallback":"Sample identity data","sections":[{"items":[{"type":"text","text":"qa: a placeholder passport number"}]}]}`)}
+	ix := proto.Interaction{SessionID: "qa-main", ContextView: []byte(`{"title":"Identity comparison","fallback":"Sample identity data","sections":[{"items":[{"type":"text","text":"qa: a placeholder passport number"}]}]}`)}
 	if !s.ixSensitive(ctx, ix) || len(f.infoTagAsked) != 2 || !strings.Contains(f.infoTagAsked[1].User, "qa: a placeholder passport number") {
 		t.Fatalf("visual evidence was not tagged as sensitive: %+v", f.infoTagAsked)
 	}

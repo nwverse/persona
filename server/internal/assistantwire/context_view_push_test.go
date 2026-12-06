@@ -1,10 +1,10 @@
 package assistantwire
 
 import (
-	"encoding/json"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -13,7 +13,7 @@ func TestContextViewInputPushFallsBackOnlyOnOlderHubs(t *testing.T) {
 	now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
 	card := proto.Interaction{ID: "ix_question", Kind: proto.IxQuestion, Private: true,
 		CreatedAt: now.Add(-time.Minute), ExpiresAt: now.Add(time.Minute),
-		ContextView: json.RawMessage(`{"fallback":"The region has one canary host."}`)}
+		ContextView: wire.ContextViewJSON(`{"fallback":"The region has one canary host."}`)}
 	n := Notification{ID: "notice", Kind: NotifyInput, DeviceID: "computer", SessionID: "chat", Level: LevelP0,
 		GateClass: PushGateDecision, Interaction: &card, LinkCovered: true}
 	legacy, send := n.ForContextViewHub(Hello{Locale: "en"}, now, func(id string) (proto.Interaction, bool) { return card, id == card.ID })
@@ -33,7 +33,7 @@ func TestContextViewInputPushFallsBackOnlyOnOlderHubs(t *testing.T) {
 
 func TestLegacyContextViewReminderRequiresLiveOccurrence(t *testing.T) {
 	now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
-	card := proto.Interaction{ID: "ix_question", CreatedAt: now.Add(-time.Hour), ContextView: json.RawMessage(`{"fallback":"One region"}`)}
+	card := proto.Interaction{ID: "ix_question", CreatedAt: now.Add(-time.Hour), ContextView: wire.ContextViewJSON(`{"fallback":"One region"}`)}
 	n := Notification{Kind: NotifyInput, Interaction: &card}
 	expired, replaced := card, card
 	expired.ExpiresAt = now

@@ -5,6 +5,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/dialogwire"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
@@ -175,7 +176,7 @@ type Interaction struct {
 	Plan           string     `json:"plan,omitempty"`
 	// ContextView is optional read-only UI v14 evidence validated and attached by the manager's ask_user tool.
 	// Older clients ignore it and still decode the ordinary question and its options.
-	ContextView json.RawMessage `json:"context_view,omitempty"`
+	ContextView wire.ContextViewJSON `json:"context_view,omitempty"`
 	// An explicit independent session review (tool persona_session_review) keeps the report beside its ordinary
 	// question-card fallback. Older clients ignore these additive fields and retain every other card's decoding.
 	ReviewReport        string          `json:"review_report,omitempty"`

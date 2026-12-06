@@ -18,8 +18,19 @@ const ContextViewMost = 32 << 10
 
 var errContextViewActions = errors.New("actions: put choices and inputs in the question, outside context_view")
 
+// ContextViewJSON is a manager-validated, read-only UI v14 View attached as evidence to an Assistant question.
+type ContextViewJSON json.RawMessage
+
+// MarshalJSON writes the JSON as it is (null when empty).
+func (v ContextViewJSON) MarshalJSON() ([]byte, error) { return json.RawMessage(v).MarshalJSON() }
+
+// UnmarshalJSON keeps a copy of the JSON as it is.
+func (v *ContextViewJSON) UnmarshalJSON(data []byte) error {
+	return (*json.RawMessage)(v).UnmarshalJSON(data)
+}
+
 // ParseContextView validates a read-only UI v14 View and returns its trimmed JSON for delivery and persistence.
-func ParseContextView(raw json.RawMessage) (*View, json.RawMessage, error) {
+func ParseContextView(raw []byte) (*View, ContextViewJSON, error) {
 	if len(raw) > ContextViewMost {
 		return nil, nil, fmt.Errorf("view: at most %d bytes", ContextViewMost)
 	}
@@ -206,7 +217,7 @@ func foldContextViewKey(r rune) rune {
 
 // ContextViewFallback returns the bounded text fallback, or an empty string if it is missing or unreadable. The input
 // may come from storage, whose JSON encoding can use more bytes than the originally validated view.
-func ContextViewFallback(raw json.RawMessage) string {
+func ContextViewFallback(raw ContextViewJSON) string {
 	if len(raw) == 0 || checkAssistantJSONDepth(raw) != nil {
 		return ""
 	}
@@ -221,7 +232,7 @@ func ContextViewFallback(raw json.RawMessage) string {
 // ContextViewPolicyText extracts decoded text and data for sensitivity checks, including evidence inside nested
 // rows, chart series, diagrams, and formulas. The stored representation may exceed the admission byte limit.
 // Malformed JSON contributes no text.
-func ContextViewPolicyText(raw json.RawMessage) string {
+func ContextViewPolicyText(raw ContextViewJSON) string {
 	if !json.Valid(raw) || checkAssistantJSONDepth(raw) != nil {
 		return ""
 	}

@@ -667,7 +667,7 @@ func TestNotifyInteractionAtDerivesAndPreservesLevel(t *testing.T) {
 
 	// The transport chooses a compatible alert without changing the original question or its level.
 	ownerTurn := proto.Interaction{ID: "ix_owner_turn", MachineID: "mac", SessionID: "s1", Kind: proto.IxQuestion, ToolName: "work_card",
-		ContextView: json.RawMessage(`{"fallback":"One region","sections":[{"items":[{"type":"text","text":"One region"}]}]}`), Questions: []proto.Question{{Question: "Roll out now?", Options: []proto.QuestionOption{{Label: "Wait"}}}}}
+		ContextView: []byte(`{"fallback":"One region","sections":[{"items":[{"type":"text","text":"One region"}]}]}`), Questions: []proto.Question{{Question: "Roll out now?", Options: []proto.QuestionOption{{Label: "Wait"}}}}}
 	ft.s.cardAsks.Store(ownerTurn.ID, cardOwnerTurnQuestion)
 	t.Cleanup(func() { ft.s.cardAsks.Delete(ownerTurn.ID) })
 	ft.s.notifyInteractionAt(ownerTurn, "Mac", false, "", "", "")

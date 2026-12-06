@@ -1164,7 +1164,7 @@ func TestMarkInteractionResumableKeepsTheCardAcrossARestart(t *testing.T) {
 		ix := proto.Interaction{ID: id, MachineID: "server", SessionID: "s", Kind: proto.IxQuestion,
 			ToolName: "ask_user", CreatedAt: at, ExpiresAt: at.Add(time.Hour)}
 		if id == "ixheld" {
-			ix.ContextView = json.RawMessage(`{"fallback":"The pilot covers one region.","sections":[{"items":[{"type":"text","text":"One region"}]}]}`)
+			ix.ContextView = wire.ContextViewJSON(`{"fallback":"The pilot covers one region.","sections":[{"items":[{"type":"text","text":"One region"}]}]}`)
 		}
 		if err := d.InsertInteraction(ctx, ix); err != nil {
 			t.Fatal(err)

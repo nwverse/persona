@@ -2664,11 +2664,11 @@ type askUserCall struct {
 		MultiSelect bool                   `json:"multiSelect"`
 		Options     []proto.QuestionOption `json:"options"`
 	} `json:"questions"`
-	Wait          *bool           `json:"wait"` // Unset waits for an answer.
-	DecisionScope string          `json:"decision_scope"`
-	WhyOwner      string          `json:"why_owner"`
-	OwnerAction   string          `json:"owner_action"`
-	ContextView   json.RawMessage `json:"context_view,omitempty"`
+	Wait          *bool                `json:"wait"` // Unset waits for an answer.
+	DecisionScope string               `json:"decision_scope"`
+	WhyOwner      string               `json:"why_owner"`
+	OwnerAction   string               `json:"owner_action"`
+	ContextView   wire.ContextViewJSON `json:"context_view,omitempty"`
 }
 
 // parseAskUserArgs validates question tool calls for the manager and notify judgment evaluation.

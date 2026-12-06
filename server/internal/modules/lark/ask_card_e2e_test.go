@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/dialogwire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -19,7 +20,7 @@ func TestQuestionCardShowsBoundedContextViewFallbackBeforeOptions(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	ix := proto.Interaction{Kind: proto.IxQuestion, ContextView: view,
+	ix := proto.Interaction{Kind: proto.IxQuestion, ContextView: wire.ContextViewJSON(view),
 		Questions: []proto.Question{{Question: "Proceed?", Options: []proto.QuestionOption{{Label: "Wait"}}}}}
 	for _, multiSelect := range []bool{false, true} {
 		ix.Questions[0].MultiSelect = multiSelect

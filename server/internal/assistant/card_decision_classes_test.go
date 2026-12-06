@@ -405,7 +405,7 @@ func TestNodeInteractionStripsSpoofedDecisionClass(t *testing.T) {
 	ix := proto.Interaction{
 		ID: "ix_spoofed_node", MachineID: "mac", SessionID: "standalone-agent",
 		Kind: proto.IxPermission, ToolName: "Bash", Summary: "git status",
-		DecisionClass: proto.DecisionIrreversible, ContextView: json.RawMessage(`{"fallback":"Untrusted evidence"}`),
+		DecisionClass: proto.DecisionIrreversible, ContextView: []byte(`{"fallback":"Untrusted evidence"}`),
 		CreatedAt: now, ExpiresAt: now.Add(time.Hour),
 	}
 	done := make(chan proto.Resolution, 1)
@@ -916,7 +916,7 @@ func TestNodeAndCodexPermissionDecisionClassAndAntiSpoofing(t *testing.T) {
 		}
 		spoofedQ := proto.Interaction{
 			ID: "cx_spoof_q", SessionID: "standalone-codex-q",
-			Kind: proto.IxQuestion, OutwardWrite: true, DecisionClass: proto.DecisionOutward, ContextView: json.RawMessage(`{"fallback":"Untrusted evidence"}`),
+			Kind: proto.IxQuestion, OutwardWrite: true, DecisionClass: proto.DecisionOutward, ContextView: []byte(`{"fallback":"Untrusted evidence"}`),
 			Questions: []proto.Question{{Question: "Which branch?", Options: []proto.QuestionOption{{Label: "main"}, {Label: "dev"}}}},
 			CreatedAt: now, ExpiresAt: now.Add(time.Hour),
 		}

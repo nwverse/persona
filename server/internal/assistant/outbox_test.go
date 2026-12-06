@@ -134,7 +134,7 @@ func TestTheOutboxToAnOlderHub(t *testing.T) {
 	b := startOutboxManager(t, h, out)
 	waitForCondition(t, 5*time.Second, "the manager to start", func() bool { return b.service() != nil })
 	s := b.service()
-	ix := proto.Interaction{ID: "ix_question", CreatedAt: time.Now(), ContextView: json.RawMessage(`{"fallback":"One region"}`)}
+	ix := proto.Interaction{ID: "ix_question", CreatedAt: time.Now(), ContextView: []byte(`{"fallback":"One region"}`)}
 	s.fleet.mu.Lock()
 	s.ixMapLocked()[ix.ID] = &pending{ix: ix}
 	s.fleet.mu.Unlock()

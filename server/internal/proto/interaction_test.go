@@ -1,8 +1,9 @@
 package proto
 
 import (
-	"encoding/json"
 	"testing"
+
+	"github.com/nwverse/persona/sdk/go/wire"
 )
 
 func TestOneTapQuestionRequiresOpeningVisualEvidence(t *testing.T) {
@@ -11,7 +12,7 @@ func TestOneTapQuestionRequiresOpeningVisualEvidence(t *testing.T) {
 	if _, ok := ix.OneTapQuestion(); !ok {
 		t.Fatal("ordinary single question is not eligible for one-tap answering")
 	}
-	ix.ContextView = json.RawMessage(`{"fallback":"Canary covers one region.","sections":[{"items":[{"type":"text","text":"One region"}]}]}`)
+	ix.ContextView = wire.ContextViewJSON(`{"fallback":"Canary covers one region.","sections":[{"items":[{"type":"text","text":"One region"}]}]}`)
 	if _, ok := ix.OneTapQuestion(); ok {
 		t.Fatal("question with evidence is eligible for one-tap answering")
 	}

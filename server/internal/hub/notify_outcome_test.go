@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -74,7 +75,7 @@ func TestNotifyContextViewQuestionHasNoOneTapOptionsAcrossHubVersions(t *testing
 			ix := pushAskCard("Pilot", "Full rollout")
 			ix.ToolName = "ask_user"
 			ix.SessionTitle = "Release planning"
-			ix.ContextView = json.RawMessage(`{"fallback":"The pilot fits the maintenance window.","sections":[{"items":[{"type":"text","text":"The full rollout takes two hours."}]}]}`)
+			ix.ContextView = wire.ContextViewJSON(`{"fallback":"The pilot fits the maintenance window.","sections":[{"items":[{"type":"text","text":"The full rollout takes two hours."}]}]}`)
 			pending := ix
 			hello := assistantwire.Hello{Locale: "en"}
 			wantKind := assistantwire.NotifyReply
