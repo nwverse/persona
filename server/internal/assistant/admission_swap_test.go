@@ -160,8 +160,7 @@ func swapMemoryRefusal(s *Service, used, memTotal, available int64, maxSwap floa
 
 func TestAdmissionSwapDarwinAllowed(t *testing.T) {
 	for _, c := range []struct {
-		name                                   string
-		osName                                 string
+		name, osName                           string
 		memTotal, memUsed, swapUsed, swapTotal int64
 	}{
 		{"36 GiB Mac normal dynamic swapfile", "darwin", 36 * gib, 295 * gib / 10, 6 * gib, 7 * gib},
@@ -185,11 +184,8 @@ func TestAdmissionSwapDarwinAllowed(t *testing.T) {
 			}
 			swapSampleOS(d, c.osName, c.memTotal, c.memUsed, c.swapUsed, c.swapTotal)
 			task := admissionPlanTask("busy", machineFixed)
-			if _, err := s.admitTaskStart(context.Background(), task); err != nil {
-				t.Fatalf("healthy macOS start refused: %v", err)
-			}
-			if task.Machine != "busy" {
-				t.Fatalf("an admitted task moved to %q", task.Machine)
+			if _, err := s.admitTaskStart(context.Background(), task); err != nil || task.Machine != "busy" {
+				t.Fatalf("admit err=%v machine=%q", err, task.Machine)
 			}
 		})
 	}
@@ -212,28 +208,23 @@ func TestAdmissionSwapDarwinDenied(t *testing.T) {
 			if c.memTotal-c.memUsed < 4*gib {
 				pinAdmission(t, s, `{"min_memory_bytes":2147483648}`)
 			}
+			osName := "darwin"
 			if c.useMachineOSFallback {
-				swapSampleOS(d, "", c.memTotal, c.memUsed, c.swapUsed, c.swapTotal)
+				osName = ""
+			}
+			swapSampleOS(d, osName, c.memTotal, c.memUsed, c.swapUsed, c.swapTotal)
+			if c.useMachineOSFallback {
 				d.machines["busy"].OS = "darwin"
-			} else {
-				swapSampleOS(d, "darwin", c.memTotal, c.memUsed, c.swapUsed, c.swapTotal)
 			}
 			ctx := context.Background()
-
 			task := admissionPlanTask("busy", machineFixed)
 			_, err := s.admitTaskStart(ctx, task)
-			if err == nil {
-				t.Fatalf("heavily swapping macOS node was admitted")
-			}
 			want := swapMemoryRefusal(s, c.swapUsed, c.memTotal, c.memTotal-c.memUsed, admissionMaxSwapPercent)
-			if !strings.Contains(err.Error(), want) {
-				t.Fatalf("want macOS swap refusal %q, got %q", want, err.Error())
+			if err == nil || !strings.Contains(err.Error(), want) {
+				t.Fatalf("err = %v, want %q", err, want)
 			}
-			if task.Machine != "busy" {
-				t.Fatalf("a fixed task must not move: %+v", task)
-			}
-			if starts := taskStartMachines(f); len(starts) != 0 {
-				t.Fatalf("a refused start reached a node: %v", starts)
+			if task.Machine != "busy" || len(taskStartMachines(f)) != 0 {
+				t.Fatalf("task=%+v starts=%v", task, taskStartMachines(f))
 			}
 			if got, ok := s.recommendMachine(ctx, "", nil); !ok || got.ID != "idle" {
 				t.Fatalf("recommendation = %+v %v, want idle", got, ok)
@@ -242,26 +233,18 @@ func TestAdmissionSwapDarwinDenied(t *testing.T) {
 	}
 }
 
-// On Linux (fixed swap partition/file), swap_used / swap_total semantics from #16757 remain unchanged: the same
-// 6.0 / 7.0 GiB (85.7%) reading on a 36 GiB Linux machine IS refused because 7.0 GiB is a real configured limit.
 func TestAdmissionSwapLinuxFixedUnchanged(t *testing.T) {
 	s, f, d := admissionHub(t)
 	healthyIdle(d)
 	swapSampleOS(d, "linux", 36*gib, 295*gib/10, 6*gib, 7*gib)
 	ctx := context.Background()
-
-	task := admissionPlanTask("busy", machineFixed)
-	_, err := s.admitTaskStart(ctx, task)
-	if err == nil {
-		t.Fatal("Linux node with 85% fixed swap used and <25% RAM free was admitted")
-	}
-	if want := swapRefusal(s, 85, 6*gib, 7*gib, 65*gib/10); !strings.Contains(err.Error(), want) {
-		t.Fatalf("want fixed-swap refusal %q, got %q", want, err.Error())
+	_, err := s.admitTaskStart(ctx, admissionPlanTask("busy", machineFixed))
+	if want := swapRefusal(s, 85, 6*gib, 7*gib, 65*gib/10); err == nil || !strings.Contains(err.Error(), want) {
+		t.Fatalf("err = %v, want %q", err, want)
 	}
 	if starts := taskStartMachines(f); len(starts) != 0 {
 		t.Fatalf("a refused start reached a node: %v", starts)
 	}
-	// Below 80% on Linux (5.5 / 7.0 GiB = 78.5%) is allowed.
 	swapSampleOS(d, "linux", 36*gib, 295*gib/10, 55*gib/10, 7*gib)
 	if _, err := s.admitTaskStart(ctx, admissionPlanTask("busy", machineFixed)); err != nil {
 		t.Fatalf("Linux node below 80%% fixed swap was refused: %v", err)
@@ -297,15 +280,13 @@ func TestAdmissionSwapDarwinSetting(t *testing.T) {
 			}
 			swapSampleOS(d, "darwin", c.memTotal, c.memTotal-free, c.swapUsed, c.swapUsed+gib)
 			_, err := s.admitTaskStart(context.Background(), admissionPlanTask("busy", machineFixed))
-			if c.refused != (err != nil) {
-				t.Fatalf("refused=%v, want %v (err %v)", err != nil, c.refused, err)
-			}
-			if err != nil && !strings.Contains(err.Error(), swapMemoryRefusal(s, c.swapUsed, c.memTotal, free, c.maxSwap)) {
-				t.Fatalf("want macOS swap refusal, got %v", err)
+			if c.refused != (err != nil) || (err != nil && !strings.Contains(err.Error(), swapMemoryRefusal(s, c.swapUsed, c.memTotal, free, c.maxSwap))) {
+				t.Fatalf("refused=%v want=%v err=%v", err != nil, c.refused, err)
 			}
 		})
 	}
 }
+
 func TestAdmissionDarwinLoadAndMemoryDefaults(t *testing.T) {
 	ctx := context.Background()
 	s, _, d := admissionHub(t)
@@ -320,8 +301,7 @@ func TestAdmissionDarwinLoadAndMemoryDefaults(t *testing.T) {
 	setOS("busy", "darwin")
 	d.samples["busy"] = admissionSample(80.0, 16*gib, 12*gib, 1)
 	check("")
-	d.machines["busy"] = admissionMachine(8)
-	d.machines["busy"].OS = "darwin"
+	d.machines["busy"], d.machines["busy"].OS = admissionMachine(8), "darwin"
 	check("")
 	for _, osName := range []string{"linux", ""} {
 		setOS("busy", osName)
