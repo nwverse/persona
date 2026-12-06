@@ -42,11 +42,11 @@ final class SidebarPagesEditUITests: XCTestCase {
         query.matching(NSPredicate(format: "label IN %@", labels)).firstMatch
     }
 
-    @MainActor func testEditPagesFromTheSidebarAndResetToDefault() throws {
+    /// Pairs with the mock hub holding an arrangement made elsewhere (Knowledge first) and opens the drawer.
+    @MainActor private func openDrawer() throws -> (XCUIApplication, String) {
         guard UIDevice.current.userInterfaceIdiom == .phone else { throw XCTSkip("iPhone: the sidebar is a drawer over the page") }
         guard let hub = env["PERSONA_MOCK_HUB"] else { throw XCTSkip("needs scripts/mock/mock_hub.py (PERSONA_MOCK_HUB)") }
         continueAfterFailure = false
-        // an arrangement made elsewhere: Knowledge first
         try call("PUT", hub, body: ["pages": ["order": ["kb", "inbox", "todos", "routines"], "shown": [], "hidden": []]])
 
         let app = XCUIApplication()
@@ -64,12 +64,38 @@ final class SidebarPagesEditUITests: XCTestCase {
         sleep(2) // the navigation read lands after the first screen
         button.tapCenter()
         XCTAssertTrue(app.buttons["assistant-drawer-close"].firstMatch.waitForExistence(timeout: 10), "the sidebar did not open")
+        sleep(1)
+        shot(app, "drawer")
+        return (app, hub)
+    }
+
+    private func editPages(_ app: XCUIApplication) -> XCUIElement {
+        labeled(app.buttons, ["Edit Pages…", "编辑页面…", "ページを編集…"])
+    }
+
+    /// The Pages heading's ⋯, where the layout draws the heading: Edit Pages… opens the editor.
+    @MainActor func testPagesHeadingMenuOpensTheEditor() throws {
+        let (app, _) = try openDrawer()
+        let more = app.buttons["sidebar-pages-menu"].firstMatch
+        guard more.waitForExistence(timeout: 3) else { throw XCTSkip("this layout draws no Pages heading") }
+        more.tap()
+        XCTAssertTrue(editPages(app).waitForExistence(timeout: 5), "no Edit Pages… under the Pages heading's ⋯:\n\(app.debugDescription)")
+        sleep(1)
+        shot(app, "pages-heading-menu")
+        editPages(app).tap()
+        // the editor's Inbox row
+        XCTAssertTrue(app.descendants(matching: .any)["sidebar-page-row-inbox"].firstMatch.waitForExistence(timeout: 15),
+                      "the editor did not open:\n\(app.debugDescription)")
+    }
+
+    @MainActor func testEditPagesFromAPageRowAndResetToDefault() throws {
+        let (app, hub) = try openDrawer()
 
         // a page row's long press: Edit Pages…
         let inbox = app.buttons["sidebar-inbox"].firstMatch
         XCTAssertTrue(inbox.waitForExistence(timeout: 10), "no Inbox row:\n\(app.debugDescription)")
         inbox.press(forDuration: 1.2)
-        let edit = labeled(app.buttons, ["Edit Pages…", "编辑页面…", "ページを編集…"])
+        let edit = editPages(app)
         XCTAssertTrue(edit.waitForExistence(timeout: 5), "no Edit Pages… in the row's menu:\n\(app.debugDescription)")
         sleep(1)
         shot(app, "edit-pages-menu")
