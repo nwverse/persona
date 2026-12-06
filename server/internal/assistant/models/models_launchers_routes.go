@@ -520,7 +520,11 @@ func (c *Component) MachineLauncherRoutes() {
 	c.host.Handle("GET /api/v1/machines/{mid}/launchers", func(w http.ResponseWriter, r *http.Request) {
 		ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 		defer cancel()
-		ctx = c.host.WithRequestDeviceMemo(devicelist.WithCachedDevices(ctx))
+		refresh := queryRefresh(r)
+		if !refresh {
+			ctx = devicelist.WithCachedDevices(ctx)
+		}
+		ctx = c.host.WithRequestDeviceMemo(ctx)
 		mid := r.PathValue("mid")
 		d, ok := c.host.Device(ctx, mid)
 		if !ok {
@@ -531,7 +535,6 @@ func (c *Component) MachineLauncherRoutes() {
 		// engine that runs only its own launchers (Paseo), its providers alone (#8140). The main chat's menu lists the
 		// computer's own launchers: the assistant runs them on its command line, whatever the engine.
 		purpose := r.URL.Query().Get("purpose")
-		refresh := queryRefresh(r)
 		host := ""
 		if purpose == "" || purpose == "agent.new" {
 			host = AgentStartHost(d, r.URL.Query().Get("host"))

@@ -2,7 +2,10 @@ package models
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"slices"
 	"testing"
 	"time"
@@ -10,62 +13,103 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/devicelist"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
-type externalInventoryMemoKey struct{}
+type launcherInventoryMemoKey struct{}
 
-type externalInventoryHost struct {
+type launcherInventoryReply struct {
+	Devices []assistantwire.Device `json:"devices"`
+}
+
+type launcherInventoryHost struct {
 	Host
 	device assistantwire.Device
-	cache  *devicelist.Cache[assistantwire.Device]
+	cache  *devicelist.Cache[launcherInventoryReply]
 	reads  int
 	calls  []bool
+	mux    *http.ServeMux
 }
 
-func newExternalInventoryHost() *externalInventoryHost {
-	return &externalInventoryHost{
+func newLauncherInventoryHost() *launcherInventoryHost {
+	now := time.Now()
+	return &launcherInventoryHost{
 		device: assistantwire.Device{ID: "server", Online: true, ExternalInventory: true},
-		cache:  devicelist.New[assistantwire.Device](time.Now),
+		cache:  devicelist.New[launcherInventoryReply](func() time.Time { return now }),
+		mux:    http.NewServeMux(),
 	}
 }
 
-func (h *externalInventoryHost) WithRequestDeviceMemo(ctx context.Context) context.Context {
-	return context.WithValue(ctx, externalInventoryMemoKey{}, new(devicelist.Memo[assistantwire.Device]))
+func (h *launcherInventoryHost) WithRequestDeviceMemo(ctx context.Context) context.Context {
+	return context.WithValue(ctx, launcherInventoryMemoKey{}, new(devicelist.Memo[launcherInventoryReply]))
 }
 
-func (h *externalInventoryHost) InRequestDeviceMemo(ctx context.Context) bool {
-	return ctx.Value(externalInventoryMemoKey{}) != nil
+func (h *launcherInventoryHost) WithoutRequestDeviceMemo(ctx context.Context) context.Context {
+	return context.WithValue(ctx, launcherInventoryMemoKey{}, nil)
 }
 
-func (h *externalInventoryHost) Store() platform.Store { return nil }
+func (h *launcherInventoryHost) InRequestDeviceMemo(ctx context.Context) bool {
+	return ctx.Value(launcherInventoryMemoKey{}) != nil
+}
 
-func (h *externalInventoryHost) Device(ctx context.Context, id string) (assistantwire.Device, bool) {
-	fetch := func(context.Context) (assistantwire.Device, error) {
+func (h *launcherInventoryHost) Store() platform.Store                 { return nil }
+func (h *launcherInventoryHost) DeviceLayer() DeviceLayer              { return nil }
+func (h *launcherInventoryHost) Canonical(machine string) string       { return machine }
+func (h *launcherInventoryHost) Lang(context.Context) i18n.Lang        { return i18n.En }
+func (h *launcherInventoryHost) RequestLang(*http.Request) i18n.Lang   { return i18n.En }
+func (h *launcherInventoryHost) Settings(context.Context) SettingsView { return SettingsView{} }
+func (h *launcherInventoryHost) Hello(context.Context) assistantwire.Hello {
+	return assistantwire.Hello{}
+}
+
+func (h *launcherInventoryHost) Handle(pattern string, fn http.HandlerFunc) {
+	h.mux.HandleFunc(pattern, fn)
+}
+
+func (h *launcherInventoryHost) Device(ctx context.Context, id string) (assistantwire.Device, bool) {
+	for _, d := range h.Devices(ctx) {
+		if d.ID == id {
+			return d, true
+		}
+	}
+	return assistantwire.Device{}, false
+}
+
+func (h *launcherInventoryHost) Devices(ctx context.Context) []assistantwire.Device {
+	fetch := func(ctx context.Context) (launcherInventoryReply, error) {
+		var reply launcherInventoryReply
+		err := h.Call(ctx, assistantwire.DeviceAll, assistantwire.DeviceDevicesList, nil, &reply)
+		return reply, err
+	}
+	if memo, ok := ctx.Value(launcherInventoryMemoKey{}).(*devicelist.Memo[launcherInventoryReply]); ok {
+		reply, _ := memo.Read(ctx, h.cache, fetch)
+		return reply.Devices
+	}
+	reply, _ := h.cache.Read(ctx, fetch)
+	return reply.Devices
+}
+
+func (h *launcherInventoryHost) Call(_ context.Context, device string, method string, params, out any) error {
+	if device == assistantwire.DeviceAll && method == assistantwire.DeviceDevicesList {
 		h.reads++
-		return h.device, nil
+		out.(*launcherInventoryReply).Devices = []assistantwire.Device{h.device}
+		return nil
 	}
-	var d assistantwire.Device
-	if memo, ok := ctx.Value(externalInventoryMemoKey{}).(*devicelist.Memo[assistantwire.Device]); ok {
-		d, _ = memo.Read(ctx, h.cache, fetch)
-	} else {
-		d, _ = h.cache.Read(ctx, fetch)
-	}
-	return d, d.ID == id
-}
-
-func (h *externalInventoryHost) Devices(ctx context.Context) []assistantwire.Device {
-	d, _ := h.Device(ctx, "server")
-	return []assistantwire.Device{d}
-}
-
-func (h *externalInventoryHost) Call(_ context.Context, _ string, method string, params, out any) error {
 	p, ok := params.(map[string]any)
-	if !ok || method != assistantwire.DeviceLaunchersList || p["source"] != proto.ExternalLauncherSource {
-		return errors.New("expected external launchers.list")
+	if !ok || device != h.device.ID || method != assistantwire.DeviceLaunchersList {
+		return errors.New("expected launchers.list for the test machine")
 	}
 	refresh := p["refresh"] == true
+	if !h.device.ExternalInventory && p["source"] == nil {
+		h.calls = append(h.calls, refresh)
+		*out.(*json.RawMessage) = json.RawMessage(`{"launchers":[]}`)
+		return nil
+	}
+	if p["source"] != proto.ExternalLauncherSource {
+		return errors.New("expected external launchers.list")
+	}
 	h.calls = append(h.calls, refresh)
 	list := out.(*LauncherListing)
 	list.Source = proto.ExternalLauncherSource
@@ -79,8 +123,33 @@ func (h *externalInventoryHost) Call(_ context.Context, _ string, method string,
 	return nil
 }
 
+func TestMachineLaunchersRefreshReadsLiveInventory(t *testing.T) {
+	h := newLauncherInventoryHost()
+	h.device.Online, h.device.ExternalInventory = false, false
+	New(h).MachineLauncherRoutes()
+
+	const path = "/api/v1/machines/server/launchers?purpose=assistant"
+	check := func(path string, wantStatus, wantReads int) {
+		t.Helper()
+		before := h.reads
+		w := httptest.NewRecorder()
+		h.mux.ServeHTTP(w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, path, nil))
+		if reads := h.reads - before; w.Code != wantStatus || reads != wantReads {
+			t.Fatalf("GET %s = %d %s after %d devices.list calls; want status %d and %d calls",
+				path, w.Code, w.Body, reads, wantStatus, wantReads)
+		}
+	}
+	check(path, http.StatusServiceUnavailable, 1)
+	h.device.Online = true
+	check(path, http.StatusServiceUnavailable, 0)
+	check(path+"&refresh=1", http.StatusOK, 1)
+	if !slices.Equal(h.calls, []bool{true}) {
+		t.Fatalf("launchers.list refresh flags = %v; want one refresh scan", h.calls)
+	}
+}
+
 func TestExternalDirectorySyncReadsInventoryOnce(t *testing.T) {
-	h := newExternalInventoryHost()
+	h := newLauncherInventoryHost()
 	c := New(h)
 	ctx := devicelist.WithCachedDevices(t.Context())
 	first := h.WithRequestDeviceMemo(ctx)
@@ -104,7 +173,7 @@ func TestExternalDirectorySyncReadsInventoryOnce(t *testing.T) {
 }
 
 func TestExternalTargetColdRetryReusesLiveInventory(t *testing.T) {
-	h := newExternalInventoryHost()
+	h := newLauncherInventoryHost()
 	c := New(h)
 	ctx := devicelist.WithCachedDevices(t.Context())
 	// Simulate an enabled adapter that has become reachable since the display cache was filled.
