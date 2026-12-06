@@ -73,7 +73,7 @@ Page(title: l10n("Nav.Todos"), subtitle: l10n("Todos.Open", count(filter(todos, 
                         slot leading {
                             Button(open(t) ? "○" : "●") { emit("complete", t.id) }.disabled(!open(t)).accessibilityLabel(l10n("Todos.Complete")).id("done-\(t.id)")
                         }
-                    }.onTap { app.open("/todos/\(t.id)") }.id("todo-\(t.id)")
+                    }.onTap { app.openWeb("/todos/\(t.id)") }.id("todo-\(t.id)")
                 }
             }
         }.grow().id("list")

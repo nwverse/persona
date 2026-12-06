@@ -11,7 +11,7 @@ func pending() = filter(items, i => i.done_at == nil && i.done != true)
 
 on appear() {
     try {
-        let r = await hub.get("/api/v1/inbox")
+        let r = await hub.get("/api/v1/inbox?sources=all") // connector entries (GitHub…) come only with sources=all
         items = r.items ?? []
         error = ""
     } catch err {

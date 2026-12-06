@@ -33,6 +33,11 @@ final class RouteTests: XCTestCase {
         XCTAssertEqual(AppRoute.deepLink(URL(string: "persona://open/todos")!)?.name, "todos")
         XCTAssertEqual(AppRoute.deepLink(URL(string: "persona://open?machine=m&session=s")!)?.params, ["mid": "m", "sid": "s"])
         XCTAssertNil(AppRoute.deepLink(URL(string: "https://example.com/todos")!))
+        // an id written as one escaped segment stays one id (docs/protocol/deep-links.md)
+        let kb = AppRoute.deepLink(URL(string: "persona://open/kb/projects/a%2Fb")!)
+        XCTAssertEqual(kb?.name, "kb")
+        XCTAssertEqual(kb?.params, ["kind": "projects", "id": "a/b"])
+        XCTAssertEqual(AppRoute.deepLink(URL(string: "persona://open/s/m%201/s%2F2")!)?.params, ["mid": "m 1", "sid": "s/2"])
     }
 
     func testShortcutsDoNotClash() {

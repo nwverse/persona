@@ -81,6 +81,19 @@ final class HubClientTests: XCTestCase {
         let account = HubAccount(url: URL(string: "https://hub.example.com:18663")!, token: "t", deviceName: "Mac")
         XCTAssertEqual(account.webURL(route: "/todos?view=calendar")?.absoluteString, "https://hub.example.com:18663/todos?view=calendar")
     }
+
+    func testWebURLKeepsTheHubsSubPath() {
+        func web(_ base: String, _ route: String) -> String? {
+            HubAccount(url: URL(string: base)!, token: "t", deviceName: "Mac").webURL(route: route)?.absoluteString
+        }
+        XCTAssertEqual(web("https://host.example.com", "/todos/t1"), "https://host.example.com/todos/t1")
+        XCTAssertEqual(web("https://host.example.com/", "/todos/t1"), "https://host.example.com/todos/t1")
+        XCTAssertEqual(web("https://host.example.com/persona", "/todos/t1"), "https://host.example.com/persona/todos/t1")
+        XCTAssertEqual(web("https://host.example.com/persona/", "/todos/t1"), "https://host.example.com/persona/todos/t1")
+        XCTAssertEqual(web("https://host.example.com/persona/", "/inbox?view=history"), "https://host.example.com/persona/inbox?view=history")
+        XCTAssertEqual(web("https://host.example.com/persona", "kb/projects/a%2Fb?x=1%262"), "https://host.example.com/persona/kb/projects/a%2Fb?x=1%262")
+        XCTAssertEqual(web("https://host.example.com/persona", "/"), "https://host.example.com/persona/")
+    }
 }
 
 final class PairingTests: XCTestCase {

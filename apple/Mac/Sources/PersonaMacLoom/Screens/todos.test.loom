@@ -23,3 +23,11 @@ test "completing a to-do patches done" {
     advance(20)
     expectCall("hub.patch", args: ["/api/v1/todos/t1", ["done": true]], count: 1)
 }
+
+test "tapping a to-do opens its page on the web" {
+    handle("appear")
+    advance(20)
+    tap("todo-t1")
+    expectCall("app.openWeb", args: ["/todos/t1"], count: 1)
+    expectCall("app.open", count: 0)
+}

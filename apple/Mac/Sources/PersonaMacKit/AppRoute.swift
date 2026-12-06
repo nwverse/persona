@@ -82,6 +82,7 @@ public struct AppRoute: Equatable, Hashable, Sendable {
         if let machine = value("machine"), let session = value("session") {
             return AppRoute(name: "session", params: ["mid": machine, "sid": session], path: "/s/\(machine)/\(session)")
         }
-        return parse(path: comps.percentEncodedPath.removingPercentEncoding ?? comps.path, query: comps.percentEncodedQuery ?? "")
+        // parse splits on "/" and then decodes each segment, so an escaped slash stays inside its id (a%2Fb)
+        return parse(path: comps.percentEncodedPath, query: comps.percentEncodedQuery ?? "")
     }
 }

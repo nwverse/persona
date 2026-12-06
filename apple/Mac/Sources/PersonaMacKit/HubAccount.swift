@@ -21,15 +21,20 @@ public struct HubAccount: Codable, Equatable, Sendable {
         self.deviceName = deviceName
     }
 
-    /// The web client's address for the same route, for features the Mac app hands to the browser.
+    /// The web client's address for the same route, for features the Mac app hands to the browser. A hub served under
+    /// a sub-path (`https://host/<prefix>`, behind a reverse proxy) keeps its prefix; the route's own escapes and query
+    /// stay as written.
     public func webURL(route: String) -> URL? {
-        var comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
+        guard var comps = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return nil }
         let full = route.hasPrefix("/") ? route : "/" + route
-        let parts = full.split(separator: "?", maxSplits: 1).map(String.init)
-        comps?.path = parts[0]
-        comps?.percentEncodedQuery = parts.count > 1 ? URLComponents(string: "?" + parts[1])?.percentEncodedQuery : nil
-        comps?.fragment = nil
-        return comps?.url
+        let parts = full.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
+        var prefix = comps.percentEncodedPath
+        while prefix.hasSuffix("/") { prefix.removeLast() }
+        guard let path = URLComponents(string: parts[0])?.percentEncodedPath else { return nil }
+        comps.percentEncodedPath = prefix + path
+        comps.percentEncodedQuery = parts.count > 1 ? URLComponents(string: "?" + parts[1])?.percentEncodedQuery : nil
+        comps.fragment = nil
+        return comps.url
     }
 }
 
