@@ -648,6 +648,21 @@ sends itself is named from its own `session.start` answer, whatever the hub's ve
 | Older node, new hub and manager | The older node still seeds the first message as the title; the manager names the session the same way and the automatic name stands over that title. |
 | New node, older hub or older manager | An older hub sends no `started`, and an older manager ignores it: an app's start keeps the folder name until **Auto Rename** or a rename. With an older manager, so does a start it sends. |
 
+### A computer's home terminal space (`pane_home_space`, #24420)
+
+`panes.home` is a new node method (`func init(){ nodeRPC(...) }`, so an older node answers it as an unknown method), and
+`pane_home_space` is both a node capability and a hub feature. `POST /api/v1/machines/{mid}/panes` gains the optional
+`home` and `reuse`; the listing gains the optional `workspaces[].role` and `abilities.home_space`
+(docs/integrations/terminal.md "Home space").
+
+| Pair | What happens |
+| --- | --- |
+| New client, new hub, new node | The client offers the home terminal on a computer whose listing says `home_space`; `{home: true, reuse}` opens or reuses a shell in the workspace marked `role: "home"`. |
+| New client, new hub, older node | The listing has no `role` and no `home_space`, so the client does not offer it there; a request that asks anyway is answered 409 `node_outdated` by the hub (the node never hears it). A node from before the handshake counts as lacking the capability (devices `nodeHas`, hub `hasCapability`). |
+| New client, older hub | No `pane_home_space` feature: the client does not ask. An older hub drops `home` and answers 400 `workspace_id is required`, so nothing opens elsewhere. A newer node's `role` and `home_space` still pass through the older hub's raw listing and mean nothing without the feature. |
+| Older client, new hub or node | The fields are optional and additive: an older client draws the home space as one more workspace (labelled `~`) and never sends `home`. |
+| Any manager | Unchanged: the route and the listing are the hub's relays, and the capability rides in `node.info` as every other one. |
+
 ## Start-defaults field convergence (#11719)
 
 The rule fields of `GET`/`PUT /api/v1/assistant/start-defaults` and of the nested `start_defaults` in `PUT /api/v1/assistant` converge on new names in #11719. This is extension-facing JSON, and the same structure is persisted in the Postgres settings, so dual-read must cover both live requests and already-stored policies.
