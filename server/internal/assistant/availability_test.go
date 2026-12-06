@@ -15,9 +15,9 @@ import (
 
 // availWaitTimes is the timestamps of the wait for conv on mac.
 func availWaitTimes(s *Service) (at, ended time.Time) {
-	s.avail.mu.Lock()
-	defer s.avail.mu.Unlock()
-	w := s.avail.waits[[2]string{"mac", "conv"}]
+	s.availWaits.mu.Lock()
+	defer s.availWaits.mu.Unlock()
+	w := s.availWaits.waits[[2]string{"mac", "conv"}]
 	return w.at, w.ended
 }
 
@@ -124,7 +124,7 @@ func TestAvailabilityReplyWaitFallbacks(t *testing.T) {
 	if len(waits) != 2 || waits[1]["unanswered"] != true || waits[1]["wait"] != 0.0 {
 		t.Fatalf("reply waits %v", waits)
 	}
-	if n := s.avail.waiting.Load(); n != 0 {
+	if n := s.availWaits.waiting.Load(); n != 0 {
 		t.Fatalf("%d waits left", n)
 	}
 
@@ -137,8 +137,8 @@ func TestAvailabilityReplyWaitFallbacks(t *testing.T) {
 	at, _ = availWaitTimes(s)
 	availAfter(t, at.Add(availInputFor))
 	ft.sessions("mac", conv)
-	if got := availEvents(s, replyWaitEvent); len(got) != 2 || s.avail.waiting.Load() != 0 {
-		t.Fatalf("an undelivered message counted as a wait: %v, %d waiting", got, s.avail.waiting.Load())
+	if got := availEvents(s, replyWaitEvent); len(got) != 2 || s.availWaits.waiting.Load() != 0 {
+		t.Fatalf("an undelivered message counted as a wait: %v, %d waiting", got, s.availWaits.waiting.Load())
 	}
 }
 
@@ -257,9 +257,9 @@ func TestAvailabilityReplyWaitWithoutQueue(t *testing.T) {
 	list(proto.StatusWorking, "Both done.")
 	list(proto.StatusDone, "Both done.")
 	waitUntil(t, func() bool {
-		s.avail.mu.Lock()
-		defer s.avail.mu.Unlock()
-		return !s.avail.waits[[2]string{"mac", "conv"}].ended.IsZero()
+		s.availWaits.mu.Lock()
+		defer s.availWaits.mu.Unlock()
+		return !s.availWaits.waits[[2]string{"mac", "conv"}].ended.IsZero()
 	})
 	_, ended := availWaitTimes(s)
 	availAfter(t, ended.Add(availQueuedGrace))
@@ -288,19 +288,19 @@ func TestAvailabilityReplayAndGone(t *testing.T) {
 	}
 	s.UserSpoke(t.Context(), ref) // the replay, after a silent reconnect
 	send("m1")
-	if n := s.avail.waiting.Load(); n != 0 {
+	if n := s.availWaits.waiting.Load(); n != 0 {
 		t.Fatalf("a replay opened a wait (%d)", n)
 	}
 	send("m1")
 	s.UserSpoke(t.Context(), ref)
-	if n := s.avail.waiting.Load(); n != 0 {
+	if n := s.availWaits.waiting.Load(); n != 0 {
 		t.Fatalf("a replay whose send came first opened a wait (%d)", n)
 	}
 	// A message the hub could not send is taken back; one that failed after an earlier message opened the wait is not.
 	s.UserSpoke(t.Context(), ref)
 	s.ConversationSent(t.Context(), ConversationSent{MachineID: "mac", SessionID: "conv", Outcome: assistantwire.ConversationFailed})
 	s.waitWorkEvents()
-	if n := s.avail.waiting.Load(); n != 0 {
+	if n := s.availWaits.waiting.Load(); n != 0 {
 		t.Fatalf("a failed send opened a wait (%d)", n)
 	}
 	superviseRound(t, ft, list, "Hi.") // the replay's input is not the next round's
@@ -311,7 +311,7 @@ func TestAvailabilityReplayAndGone(t *testing.T) {
 	superviseRound(t, ft, list, "Hi.")
 	s.UserSpoke(t.Context(), ref)
 	send("m2")
-	if n := s.avail.waiting.Load(); n != 1 {
+	if n := s.availWaits.waiting.Load(); n != 1 {
 		t.Fatalf("%d waits", n)
 	}
 	old := replyWaitMax
@@ -321,8 +321,8 @@ func TestAvailabilityReplayAndGone(t *testing.T) {
 	availAfter(t, at.Add(replyWaitMax))
 	ft.sessions("mac")
 	waits := availEvents(s, replyWaitEvent)
-	if len(waits) != 2 || waits[1]["unanswered"] != true || s.avail.waiting.Load() != 0 {
-		t.Fatalf("reply waits %v, %d waiting", waits, s.avail.waiting.Load())
+	if len(waits) != 2 || waits[1]["unanswered"] != true || s.availWaits.waiting.Load() != 0 {
+		t.Fatalf("reply waits %v, %d waiting", waits, s.availWaits.waiting.Load())
 	}
 }
 

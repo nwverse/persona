@@ -367,7 +367,8 @@ type Service struct {
 	undelivered      undeliveredBook        // undelivered.go: the owner's messages that could not go in
 	quotes           quoteBook              // relay_quote.go: the owner's messages relays carried, verified
 	handovers        handoverBook           // relay_handover.go: the owner's words handed to and from a direction's lead
-	avail            availBook              // availability.go
+	avail            availBook              // availability_wire.go: the rounds the manager saw
+	availWaits       availWaitBook          // availability.go
 	quiet            quietBook              // quiet.go
 	supervise        superviseBook          // supervise_signals.go
 	progress         progressBook           // supervise_progress.go

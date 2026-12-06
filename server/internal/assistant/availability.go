@@ -102,11 +102,6 @@ type availInput struct {
 	until  time.Time
 }
 
-type availRound struct {
-	source  string
-	started time.Time
-}
-
 type availWait struct {
 	at    time.Time
 	state string
@@ -122,13 +117,12 @@ type availWait struct {
 	fresh bool
 }
 
-// availBook is what the metrics need between two events, in memory: a restart loses the rounds and waits under way.
-type availBook struct {
+// availWaitBook is what the metrics need between two events, in memory: a restart loses the waits under way. The
+// rounds are the root's book beside it (availability_wire.go).
+type availWaitBook struct {
 	mu     sync.Mutex
 	known  map[[2]string]bool       // the conversations an input was noted for: assistant conversations
 	inputs map[[2]string]availInput // the input a conversation's next round starts with
-	rounds map[[2]string]availRound // the rounds under way
-	ended  map[[2]string]availRound // each conversation's latest round that ended (availLastRound)
 	waits  map[[2]string]availWait  // the owner's earliest message still without a reply
 	// sent: the client_msg_id of the owner's messages of the last availSentKeep; replayed: the conversations a
 	// replay was seen for whose session.user_spoke has not come yet.
@@ -138,16 +132,16 @@ type availBook struct {
 	waiting atomic.Int32
 }
 
-func (b *availBook) init() {
+func (b *availWaitBook) init() {
 	if b.known == nil {
 		b.known, b.inputs = map[[2]string]bool{}, map[[2]string]availInput{}
-		b.rounds, b.waits = map[[2]string]availRound{}, map[[2]string]availWait{}
+		b.waits = map[[2]string]availWait{}
 		b.sent, b.replayed = map[string]time.Time{}, map[[2]string]time.Time{}
 	}
 }
 
 // dropWait forgets k's wait; with b.mu held.
-func (b *availBook) dropWait(k [2]string) {
+func (b *availWaitBook) dropWait(k [2]string) {
 	delete(b.waits, k)
 	b.waiting.Store(int32(len(b.waits)))
 }
@@ -157,7 +151,7 @@ func (s *Service) availInput(machine, session, source string, now time.Time) {
 	if machine == "" || session == "" || source == "" || source == proto.SourceMeeting {
 		return // a meeting's batch is a side exchange, not a round (meeting_turns.go)
 	}
-	b := &s.avail
+	b := &s.availWaits
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.init()
@@ -173,15 +167,13 @@ func (s *Service) availStartedBy(machine, session, source string, now time.Time)
 	if machine == "" || session == "" || source == "" {
 		return
 	}
-	b := &s.avail
+	b := &s.availWaits
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.init()
 	k := [2]string{machine, session}
 	b.known[k] = true
-	if r, open := b.rounds[k]; open && r.source == roundOther {
-		r.source = source
-		b.rounds[k] = r
+	if s.availRoundRenamed(machine, session, roundOther, source) {
 		return
 	}
 	b.inputs[k] = availInput{source: source, until: now.Add(availInputFor)}
@@ -197,7 +189,7 @@ func (s *Service) availOwnerSpoke(r SessionRef, now time.Time) {
 	c, listed := s.nodeSession(r.MachineID, r.SessionID)
 	working := listed && c.Status == proto.StatusWorking
 	tasks := s.availOpenTasks()
-	b := &s.avail
+	b := &s.availWaits
 	b.mu.Lock()
 	b.init()
 	if at, ok := b.replayed[k]; ok {
@@ -213,11 +205,11 @@ func (s *Service) availOwnerSpoke(r SessionRef, now time.Time) {
 	} else {
 		// A round still in the book of a conversation its node lists as stopped never ended (interrupted, its
 		// process gone): the conversation is idle.
-		round, onRound := b.rounds[k]
+		source, _, onRound := s.availRoundOpen(r.MachineID, r.SessionID)
 		onRound = onRound && (!listed || working)
 		state := waitIdle
 		switch {
-		case onRound && round.source == roundOwner:
+		case onRound && source == roundOwner:
 			state = waitOwnerRound
 		case onRound:
 			state = waitBackground
@@ -239,7 +231,7 @@ func (s *Service) availOwnerSent(machine, session, id string, now time.Time) {
 		return
 	}
 	k := [2]string{machine, session}
-	b := &s.avail
+	b := &s.availWaits
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.init()
@@ -269,14 +261,14 @@ func (s *Service) availOwnerSent(machine, session, id string, now time.Time) {
 // wait an earlier message opened stays.
 func (s *Service) availOwnerFailed(machine, session string) {
 	k := [2]string{machine, session}
-	b := &s.avail
+	b := &s.availWaits
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.takeBack(k)
 }
 
 // takeBack undoes the owner's latest message to k when it opened the wait; with b.mu held.
-func (b *availBook) takeBack(k [2]string) {
+func (b *availWaitBook) takeBack(k [2]string) {
 	if w, ok := b.waits[k]; !ok || !w.fresh {
 		return
 	}
@@ -289,7 +281,7 @@ func (b *availBook) takeBack(k [2]string) {
 // availConversation: k (machine, session) is one of the assistant's conversations, as far as is known without
 // asking its node.
 func (s *Service) availConversation(k [2]string) bool {
-	b := &s.avail
+	b := &s.availWaits
 	b.mu.Lock()
 	known := b.known[k]
 	b.mu.Unlock()
@@ -311,13 +303,13 @@ func (s *Service) availTurnStarted(machine, session string, newTurn bool, now ti
 	if !s.availConversation(k) {
 		return
 	}
-	b := &s.avail
+	b := &s.availWaits
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.init()
 	in, noted := b.inputs[k]
 	noted = noted && now.Before(in.until)
-	if _, open := b.rounds[k]; open && !newTurn && !noted {
+	if _, _, open := s.availRoundOpen(machine, session); open && !newTurn && !noted {
 		// The same round seen again (a reconnect). With an input waiting to start a round it is a new one: the round
 		// in the book stopped unseen (its node went away with it), and is dropped rather than carried on.
 		return
@@ -327,52 +319,38 @@ func (s *Service) availTurnStarted(machine, session string, newTurn bool, now ti
 		source = in.source
 	}
 	delete(b.inputs, k)
-	b.rounds[k] = availRound{source: source, started: now}
+	s.availRoundStarts(machine, session, source, now)
 }
 
-// closeRound takes k's round out of the book as it ends at now; with b.mu held. An input noted while it ran starts
-// the next round when that follows at once, however long ago it was noted.
-func (b *availBook) closeRound(k [2]string, now time.Time) (availRound, bool) {
-	round, ok := b.rounds[k]
+// closeRound ends k's round at now (availRoundEnds): who started it and when, false when none was under way. With
+// b.mu held. An input noted while it ran starts the next round when that follows at once, however long ago it was
+// noted.
+func (s *Service) closeRound(b *availWaitBook, k [2]string, now time.Time) (source string, started time.Time, ok bool) {
+	source, started, ok = s.availRoundEnds(k[0], k[1])
 	if !ok {
-		return round, false
+		return source, started, false
 	}
-	delete(b.rounds, k)
-	if b.ended == nil {
-		b.ended = map[[2]string]availRound{}
-	}
-	b.ended[k] = round
-	if in, ok := b.inputs[k]; ok {
+	if in, open := b.inputs[k]; open {
 		in.until = now.Add(availQueuedGrace)
 		b.inputs[k] = in
 	}
-	return round, true
-}
-
-// availLastRound is machine's assistant conversation session's latest round that ended, as this manager saw it start
-// (its source: who started it); false when none ended since the manager started.
-func (s *Service) availLastRound(machine, session string) (availRound, bool) {
-	b := &s.avail
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	round, ok := b.ended[[2]string{machine, session}]
-	return round, ok
+	return source, started, true
 }
 
 // availTurnEnded: machine's session finished a turn: its round is recorded, and an owner message the round started
 // after is answered by now, whether or not the list showed its text.
 func (s *Service) availTurnEnded(ctx context.Context, machine, session string, now time.Time) {
 	k := [2]string{machine, session}
-	b := &s.avail
+	b := &s.availWaits
 	b.mu.Lock()
 	b.init()
-	round, ok := b.closeRound(k, now)
+	source, started, ok := s.closeRound(b, k, now)
 	if !ok {
 		b.mu.Unlock()
 		return
 	}
 	wait, waits := b.waits[k]
-	answered := waits && !round.started.Before(wait.at)
+	answered := waits && !started.Before(wait.at)
 	switch {
 	case answered:
 		b.dropWait(k)
@@ -383,7 +361,7 @@ func (s *Service) availTurnEnded(ctx context.Context, machine, session string, n
 	b.mu.Unlock()
 	main := s.isMain(ctx, session)
 	s.workEvent(machine, session, roundEvent, s.roundRan(machine, session,
-		map[string]any{"source": round.source, "seconds": now.Sub(round.started).Seconds(), "main": main}))
+		map[string]any{"source": source, "seconds": now.Sub(started).Seconds(), "main": main}))
 	if answered {
 		s.replyWaited(machine, session, wait, now.Sub(wait.at), main, map[string]any{"by": "turn_end"})
 	}
@@ -393,16 +371,16 @@ func (s *Service) availTurnEnded(ctx context.Context, machine, session string, n
 // the round is over all the same, and its time was spent.
 func (s *Service) availStopped(machine, session string, now time.Time) {
 	k := [2]string{machine, session}
-	b := &s.avail
+	b := &s.availWaits
 	b.mu.Lock()
 	b.init()
-	round, ok := b.closeRound(k, now)
+	source, started, ok := s.closeRound(b, k, now)
 	b.mu.Unlock()
 	if !ok {
 		return
 	}
-	s.workEvent(machine, session, roundEvent, s.roundRan(machine, session, map[string]any{"source": round.source,
-		"seconds": now.Sub(round.started).Seconds(), "main": s.isMain(context.Background(), session), "stopped": true}))
+	s.workEvent(machine, session, roundEvent, s.roundRan(machine, session, map[string]any{"source": source,
+		"seconds": now.Sub(started).Seconds(), "main": s.isMain(context.Background(), session), "stopped": true}))
 }
 
 // replyWaited records wait as over after waited.
@@ -455,7 +433,7 @@ func (w *availWait) look(status string, began, changed bool, queued int, now tim
 // availSeen looks at machine's session as its node lists it now (was: as it listed it before): the first change of
 // its last text after the owner's message is the reply (availWait.look).
 func (s *Service) availSeen(machine string, sess *proto.Session, was turnPrev, now time.Time) {
-	b := &s.avail
+	b := &s.availWaits
 	if b.waiting.Load() == 0 {
 		return
 	}
@@ -499,7 +477,7 @@ func (s *Service) availWaitOver(machine, session string, wait availWait, what in
 // availSweep ends the waits no list will: those of machine's conversations its node no longer lists (list is its
 // whole list), and those of a machine that sent no list for longer than replyWaitMax.
 func (s *Service) availSweep(machine string, list []proto.Session, now time.Time) {
-	b := &s.avail
+	b := &s.availWaits
 	if b.waiting.Load() == 0 {
 		return
 	}

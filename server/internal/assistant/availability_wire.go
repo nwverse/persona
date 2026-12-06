@@ -4,12 +4,100 @@ import (
 	"cmp"
 	"context"
 	"slices"
+	"sync"
 	"time"
 )
 
 // The availability metrics' side of the root package (#24055, availability.go): what the metrics read of the rest of
 // the assistant — the acceptance book's answered cards, the open to-dos and the conversations with system messages
 // waiting — as methods whose words the metrics can name on their own, each a read of a book the root keeps.
+
+// availRound is one round of an assistant conversation: who started it (the round* constants and the message
+// sources) and when it started.
+type availRound struct {
+	source  string
+	started time.Time
+}
+
+// availBook is the rounds the manager saw, in memory: a restart loses the round under way. The metrics' own book
+// (availWaitBook, availability.go) stands beside it and reaches it through the four methods below, which take its
+// lock on their own; a caller of theirs holds no lock of this book.
+type availBook struct {
+	mu     sync.Mutex
+	rounds map[[2]string]availRound // the rounds under way
+	ended  map[[2]string]availRound // each conversation's latest round that ended (availLastRound)
+}
+
+// init makes the maps on first use; with b.mu held.
+func (b *availBook) init() {
+	if b.rounds == nil {
+		b.rounds, b.ended = map[[2]string]availRound{}, map[[2]string]availRound{}
+	}
+}
+
+// availRoundOpen is the round under way in machine's conversation session: who started it and when; false when none
+// is.
+func (s *Service) availRoundOpen(machine, session string) (source string, started time.Time, open bool) {
+	b := &s.avail
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	round, open := b.rounds[[2]string{machine, session}]
+	return round.source, round.started, open
+}
+
+// availRoundStarts notes a round from source starting in machine's conversation session at at, in place of any round
+// still in the book for it.
+func (s *Service) availRoundStarts(machine, session, source string, at time.Time) {
+	b := &s.avail
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.init()
+	b.rounds[[2]string{machine, session}] = availRound{source: source, started: at}
+}
+
+// availRoundRenamed makes the open round of machine's conversation session to's when it is from's (a round seen
+// starting before its source was known); false when none is open or it has another source.
+func (s *Service) availRoundRenamed(machine, session, from, to string) bool {
+	b := &s.avail
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.init()
+	k := [2]string{machine, session}
+	round, open := b.rounds[k]
+	if !open || round.source != from {
+		return false
+	}
+	round.source = to
+	b.rounds[k] = round
+	return true
+}
+
+// availRoundEnds takes the round of machine's conversation session out of the book as it ends and keeps it as the
+// conversation's latest (availLastRound): who started it and when; false when none was under way.
+func (s *Service) availRoundEnds(machine, session string) (source string, started time.Time, ok bool) {
+	b := &s.avail
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	k := [2]string{machine, session}
+	round, ok := b.rounds[k]
+	if !ok {
+		return source, started, false
+	}
+	b.init()
+	delete(b.rounds, k)
+	b.ended[k] = round
+	return round.source, round.started, true
+}
+
+// availLastRound is machine's assistant conversation session's latest round that ended, as this manager saw it start
+// (its source: who started it); false when none ended since the manager started.
+func (s *Service) availLastRound(machine, session string) (availRound, bool) {
+	b := &s.avail
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	round, ok := b.ended[[2]string{machine, session}]
+	return round, ok
+}
 
 // acceptedAsk is one answered task card as the root reads it out: the availability read takes its own taskAsk, which
 // goes with the metrics (#24055).
