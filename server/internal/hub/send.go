@@ -40,6 +40,9 @@ const (
 	// sendLater: nothing was typed, and the conversation's manager keeps the message and sends it again by itself
 	// (#10194, keepUndelivered): a retry of the id is answered as kept, never sent from here.
 	sendLater = db.SendStateLater
+	// sendWithdrawn: it went in, and Claude Code took its turn back before answering it (#24231): the words went
+	// back to the device that sent it. A retry of the id is answered as the send was, never typed again.
+	sendWithdrawn = db.SendStateWithdrawn
 )
 
 type sendLog struct {
@@ -527,7 +530,7 @@ func (h *Hub) sendMessageOnce(w http.ResponseWriter, r *http.Request, m *Machine
 		}
 	}
 	switch state {
-	case sendDelivered:
+	case sendDelivered, sendWithdrawn:
 		f.status, f.body = http.StatusOK, withLauncherNote(http.StatusOK, []byte("{}\n"), note)
 	case sendSending, sendUnknown: // an earlier hub or connection was sending it and never learned the outcome
 		f.status, f.body = callErrBytes(l, unknownDelivery(l, "hub-send.lost_before"))
