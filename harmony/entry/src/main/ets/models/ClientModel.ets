@@ -96,7 +96,7 @@ import { ConversationPlanReplay } from '../core/ConversationPlan';
 import type { ConversationPlan } from '../core/ConversationPlan';
 import { isAgentInput, recordedDuration } from '../core/AgentEvents';
 import { scopeKey, sessionCapabilities, projectToolTurn, TranscriptReducer, projectTranscriptRows, transcriptRecord, displayQuestionReply } from '../core/Domain';
-import type { SessionCapabilityInput, EffectiveSessionCapabilities, TranscriptItem, TranscriptSnapshot, JsonObject, ToolTurnProjection, WorkInspectionStep } from '../core/Domain';
+import type { TranscriptProjectionMemory, TranscriptDisplayRow, SessionCapabilityInput, EffectiveSessionCapabilities, TranscriptItem, TranscriptSnapshot, JsonObject, ToolTurnProjection, WorkInspectionStep } from '../core/Domain';
 import { extractPublishedModules, isRecordingModuleAllowed, parseStoredHubModules, serializeStoredHubModules } from '../core/XiaoYiActions';
 import { LARK_MODULE_FEATURE, MAIL_MODULE_FEATURE, hasRegisteredPushRoute, isHubModuleAllowed, parseHiddenHubPages } from '../core/HubModules';
 import { buildNextSuggestionsPayload, parseAssistantNextSuggestions, resolveAuthoritativeNextSuggestions } from '../core/NextSuggestions';
@@ -1198,6 +1198,9 @@ export class ClientModel {
   private transcriptKey: string = '';
   private revisionItems: TranscriptItem[] = [];
   private publishedSource?: readonly TranscriptItem[];
+  private messageProjectionScope: string = '';
+  private exchangeProjection?: TranscriptProjectionMemory;
+  private projectedMessages?: WeakMap<TranscriptDisplayRow, ChatMessage>;
   private publishedRunning: boolean = false;
   private revisionItemsVersion: number = 0;
   get transcriptVersion(): number { return this.revisionItemsVersion; }
@@ -4424,15 +4427,35 @@ export class ClientModel {
     const session = this.sessionRow().data();
     const cwd = Wire.text(session, 'cwd') || this.selected?.path || '';
     const delegated = Wire.text(session, 'source_kind') === 'subagent_transcript' || (this.selected?.session || this.selected?.id || '').includes('@');
-    const messages = projectTranscriptRows(items, !historical && (running || !!this.transcript?.liveActive), historical ? undefined : this.transcript?.liveTools, Wire.text(session, 'agent'),
+    const agent = Wire.text(session, 'agent');
+    const scope = JSON.stringify([target, this.revisionHistory, agent, cwd, delegated, this.language]);
+    if (!historical && this.messageProjectionScope !== scope) {
+      this.messageProjectionScope = scope;
+      this.exchangeProjection = { exchanges: new Map() };
+      this.projectedMessages = new WeakMap<TranscriptDisplayRow, ChatMessage>();
+    }
+    const mapped = historical ? undefined : this.projectedMessages;
+    const messages = projectTranscriptRows(items, !historical && (running || !!this.transcript?.liveActive), historical ? undefined : this.transcript?.liveTools, agent,
       (action: string): string => tr('next_step_' + action),
-      (): number => !historical && this.connected ? this.transcript?.turnStartedBefore(items[0]?.seq ?? 0) ?? 0 : 0).map((row): ChatMessage => {
+      (): number => !historical && this.connected ? this.transcript?.turnStartedBefore(items[0]?.seq ?? 0) ?? 0 : 0,
+      historical ? undefined : this.exchangeProjection).map((row, index, rows): ChatMessage => {
+      // Image grouping mutates the anchor, and expanding clipped inputs can supply
+      // attachments without a wire item change. Rebuild those rows even in old turns.
+      let reusable = row.kind !== 'image';
+      if (row.kind === 'input') {
+        const before = rows[index - 1]?.kind, after = rows[index + 1]?.kind;
+        reusable = !row.item.full_size && !row.item.question_replies_cut &&
+          before !== 'image' && before !== 'input' && after !== 'image' && after !== 'input';
+      }
+      const cached = reusable ? mapped?.get(row) : undefined;
+      if (cached) return cached;
       if (row.kind === 'work') {
         const summary = new ChatMessage(row.id, 'work');
         summary.historical = historical;
         summary.work = row.work; summary.turnChanges = turnChangesFromWork(row.work, cwd); summary.ownerTarget = target;
         summary.at = row.work.userMessages.length ? this.itemTime(row.work.userMessages[0]) : 0;
         summary.running = row.work.running; summary.toolCount = row.work.toolCount; summary.thoughtCount = row.work.thoughtCount;
+        mapped?.set(row, summary);
         return summary;
       }
       const item = row.item;
@@ -4522,6 +4545,7 @@ export class ClientModel {
         message.unread = item['unread'] === true;
         message.replyUsage = parseReplyTokenUsage(item['usage'] as Object);
       }
+      if (reusable) mapped?.set(row, message);
       return message;
     });
     const combined: ChatMessage[] = [];
@@ -4574,6 +4598,9 @@ export class ClientModel {
   }
   private closeTranscript(): Promise<void> {
     this.expandedAttachments.clear();
+    this.messageProjectionScope = '';
+    this.exchangeProjection = undefined;
+    this.projectedMessages = undefined;
     this.transcriptHistoryReady = false;
     this.resetTranscriptLoadState();
     const closing = this.transcript ? Promise.resolve(this.transcript.close()).catch(() => {}) : Promise.resolve();
