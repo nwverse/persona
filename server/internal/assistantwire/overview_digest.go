@@ -108,6 +108,9 @@ type OverviewPriorityItem struct {
 	WaitingSeconds int64 `json:"waiting_seconds,omitempty"`
 	// WaitKind says whether WaitingSeconds belongs to a decision or accepted-work verification.
 	WaitKind OverviewDigestWaitKind `json:"wait_kind,omitempty"`
+	// ObservedAt is when the underlying owner decision or verification was asked. It dates the values in Title;
+	// it does not claim they were refreshed at GeneratedAt. Older managers omit it, and older clients ignore it.
+	ObservedAt time.Time `json:"observed_at,omitzero"`
 	// BoardBucket is the server board projection section key (needs_you, in_progress, ...).
 	BoardBucket string `json:"board_bucket,omitempty"`
 	// LifecycleState is the persisted lifecycle observation state.
@@ -221,6 +224,10 @@ type OverviewDigestItem struct {
 	Project     string
 
 	CreatedAt time.Time
+	// MergedInto is the existing explicit topology edge, never an inferred prose/title relationship. ReopenedAt
+	// keeps an owner's later reopen fail-open as a separate current matter.
+	MergedInto OverviewDigestID
+	ReopenedAt time.Time
 
 	// WaitingSince is when the owner decision/verification started waiting (TodoDecisionAsk.AskedAt); the zero value
 	// falls back to CreatedAt for waiting cards.

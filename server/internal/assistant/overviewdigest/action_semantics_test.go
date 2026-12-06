@@ -46,6 +46,9 @@ func TestAcceptanceHydrationStaysDistinctFromOwnerDecision(t *testing.T) {
 	if gotDecision.WaitKind != assistantwire.OverviewDigestWaitDecision || !slices.Equal(codes(gotDecision), []string{overviewdigest.CodeOwnerDecisionWaitingAge}) {
 		t.Fatalf("decision priority = %+v", gotDecision)
 	}
+	if !gotAcceptance.ObservedAt.Equal(askedAt) || !gotDecision.ObservedAt.Equal(askedAt) {
+		t.Fatalf("observation clocks = acceptance %s decision %s, want %s", gotAcceptance.ObservedAt, gotDecision.ObservedAt, askedAt)
+	}
 	// The new signal changes semantics only: both 26-hour waits retain the pre-existing 100 + 26 deterministic score.
 	if gotAcceptance.Score != 126 || gotDecision.Score != gotAcceptance.Score || gotAcceptance.WaitingSeconds != gotDecision.WaitingSeconds {
 		t.Fatalf("deterministic scoring changed: acceptance=%+v decision=%+v", gotAcceptance, gotDecision)
