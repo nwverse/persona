@@ -133,6 +133,9 @@ type superviseSignal struct {
 	// Handoff is an idle-shaped report that an owner's decision or review rework did not reach the agent.
 	// It is not a turn-end stop, so a native wakeup must not defer it.
 	Handoff bool
+	// P0 is an explicitly supplied top-priority marker from a structured source. It is never inferred from prose.
+	// A P0 notice takes the immediate Decision path and releases its recipient's whole held digest.
+	P0 bool `json:"p0,omitempty"`
 	// PendingPredecessors: keys of earlier stretches of this id replaced before their delivery or queue acknowledgment.
 	// An ACK removes exactly its own Key; a still-present predecessor's dedup reservation is not delivery proof.
 	PendingPredecessors []string
@@ -377,6 +380,9 @@ func (g superviseSignal) todoV2Wake() bool {
 // custodyClass is g's custody class (#22427; docs/assistant/unified-entry.md "Custody classes"): Return hands the work,
 // or what became of it, back, Decision asks for one, and every other signal is a Notice, told on the routine spacing.
 func (g superviseSignal) custodyClass() custody.Class {
+	if g.P0 {
+		return custody.ClassDecision()
+	}
 	switch g.Kind {
 	case sigReview, sigIdle, sigAllStopped, sigTimedOut, sigInterrupted, sigFailed, sigStarted, sigOrphaned, sigRecovered,
 		sigAgentSendReplies, sigHandoffResult, sigPRMerged, sigParentCloseout, sigPREvent:

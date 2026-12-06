@@ -53,6 +53,7 @@ func TestSupervisionDigestProtectedSignalsNeverWait(t *testing.T) {
 		"blocked report":        {Kind: sigReport, Report: upReportBlocked},
 		"start failure":         {Kind: sigFailed},
 		"P0 decision":           {Kind: sigStuckEscalated},
+		"explicit P0 notice":    {Kind: sigNoProgress, P0: true},
 	}
 	for name, g := range cases {
 		if !g.immediate() {
@@ -160,12 +161,13 @@ func TestSupervisionDigestSameTodoHoldDoesNotBlockOthers(t *testing.T) {
 }
 
 func TestSupervisionDigestModelFailureReleasesBeforeMergeWindow(t *testing.T) {
-	s := withKnowledge(&Service{})
+	s, _ := newQuietServiceOn(t, &memStore{})
+	stopSupervisionTimers(s)
 	s.supervise.init()
 	s.digestUrgencyModel = &cannedJSON{err: errors.New("model timeout")}
 	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
 	groups := map[string][]superviseSignal{"lead": {
-		{Todo: "task", Kind: sigOrphaned, Key: "orphan", At: now, Detail: "unreadable state"},
+		{Todo: "task", Kind: sigReviewNudge, Key: "nudge", At: now, Detail: "needs a look"},
 	}}
 	order := s.gateDigestBatchesForPolicy(context.Background(), []string{"lead"}, groups, now,
 		supervisionDigestPolicy{Enabled: true, Batch: time.Hour, TodoInterval: 10 * time.Minute}, 0)
