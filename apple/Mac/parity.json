@@ -67,7 +67,7 @@
     "persona": {
       "status": "hybrid",
       "screen": "persona",
-      "note": "Assistant chats, feed and composer are native; attachments, voice and cards in the feed open on the web."
+      "note": "Assistant chats, their transcript (the session's text items) and composer are native; attachments, voice, tool views and the hub feed open on the web."
     },
     "persona-new": {
       "status": "web",

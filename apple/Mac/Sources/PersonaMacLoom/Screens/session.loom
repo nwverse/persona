@@ -14,15 +14,19 @@ state error = ""
 state sending = false
 
 func base() = "/api/v1/sessions/\(params.mid)/\(params.sid)"
-func itemText(it) = it.text ?? it.summary ?? it.content ?? ""
-func mine(it) = it.role == "user" || it.type == "user"
+// The transcript's words (proto.Item text items); thoughts, tool calls and notices are not bubbles.
+func itemText(it) = it.text ?? ""
+func mine(it) = it.role == "user"
+func bubble(it) = it.kind == "text" && (it.role == "user" || it.role == "assistant") && trim(it.text ?? "") != ""
+// This screen answers permission cards only (parity.json); questions, plans and forms are answered on the web page.
+func ownCard(c) = c.kind == "permission" && c.session_id == params.sid && c.machine_id == params.mid
 
 on appear() {
     try {
         let r = await all(hub.get(base() + "/info"), hub.get(base() + "/items?strict=1&limit=80"), hub.get("/api/v1/interactions"))
         info = r[0]
-        items = r[1].items ?? []
-        cards = filter(r[2].interactions ?? [], c => c.session_id == params.sid && c.machine_id == params.mid)
+        items = filter(r[1].items ?? [], it => bubble(it))
+        cards = filter(r[2].interactions ?? [], c => ownCard(c))
         error = ""
         scroll.to("items", "bottom")
     } catch err {
@@ -31,7 +35,8 @@ on appear() {
 }
 
 on hubEvent(type, event) {
-    if (type == "session_items" || type == "session" || type == "interaction" || type == "interaction_resolved") { emit("appear") }
+    let ours = event.machine_id == params.mid && event.session_id == params.sid
+    if (type == "items" && ours) || type == "interaction" || type == "interaction_resolved" { emit("appear") }
 }
 
 exclusive on resolve(id, allow) {

@@ -7,6 +7,9 @@ final class RouteTests: XCTestCase {
             ("/", "persona", [:]),
             ("/s/laptop/s-1", "session", ["mid": "laptop", "sid": "s-1"]),
             ("/persona/new", "persona-new", [:]),
+            ("/persona/c-1", "persona", ["sid": "c-1"]),
+            ("/j/c-1", "persona", ["sid": "c-1"]),
+            ("/j/new", "persona-new", [:]),
             ("/overview", "home", [:]),
             ("/agents", "agent-list", [:]),
             ("/agents/archived", "agent-archives", [:]),
@@ -22,6 +25,8 @@ final class RouteTests: XCTestCase {
             XCTAssertEqual(route.params, params, path)
         }
         XCTAssertEqual(AppRoute.parse(path: "/tasks", query: "id=x").params, ["id": "x"])
+        // the web reads `persona` and the legacy `j` as the assistant (compatibility.ts assistantPath), never `c`
+        XCTAssertNotEqual(AppRoute.parse(path: "/c/c-1").name, "persona")
     }
 
     func testDeepLinks() {

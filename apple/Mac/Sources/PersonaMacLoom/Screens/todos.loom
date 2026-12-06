@@ -9,7 +9,8 @@ state showDone = false
 state draft = ""
 state error = ""
 
-func open(t) = t.status != "done" && t.status != "completed" && t.done != true
+// A to-do is done when it has done_at (assistant.Todo); the wire has no status or done field.
+func open(t) = t.done_at == nil || t.done_at == ""
 func shown() = filter(todos, t => showDone || open(t))
 func due(t) = t.due_date ?? t.due_at ?? ""
 

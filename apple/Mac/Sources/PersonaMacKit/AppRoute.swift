@@ -27,7 +27,7 @@ public struct AppRoute: Equatable, Hashable, Sendable {
         switch head {
         case "s" where p.count >= 3: return route("session", ["mid": p[1], "sid": p[2]])
         case "t" where p.count >= 4: return route("tab", ["mid": p[1], "space": p[2], "slot": p[3]])
-        case "persona", "c":
+        case "persona", "j": // "j" is the legacy assistant path (web/src/lib/compatibility.ts `assistantPath`)
             if p.count == 2, p[1] == "new" { return route("persona-new") }
             return p.count >= 2 ? route("persona", ["sid": p[1]]) : route("persona")
         case "overview": return route("home")

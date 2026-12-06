@@ -1,5 +1,17 @@
-test "lists the entries of the first kind" {
+test "lists the entries of the first kind with their one-line summary" {
     handle("appear")
     advance(20)
     expect(element("entry-0").exists)
+    expect(state("items")[0].one_line == "Two open questions")
+    expect(element("entry-0").text.contains("Two open questions"))
+}
+
+test "search reads the ranked results' entries" {
+    handle("appear")
+    advance(20)
+    set(query: "alex")
+    handle("search")
+    advance(20)
+    expectCall("hub.get", args: ["/api/v1/kb-search?q=alex&results=1"], count: 1)
+    expect(count(state("results")) == 1 && state("results")[0].name == "Alex")
 }

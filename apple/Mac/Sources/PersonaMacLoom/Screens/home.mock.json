@@ -4,9 +4,10 @@
   "libraries": {
     "hub.clientID": "c-1",
     "hub.get": {"value": {"interactions": [
-      {"id": "p1", "kind": "permission", "machine_id": "laptop", "session_id": "s-1", "session_title": "Fix the build", "tool_name": "Bash", "summary": "npm test"},
-      {"id": "q1", "kind": "question", "machine_id": "laptop", "session_id": "s-2", "session_title": "Pick a library", "rev": "r1",
-       "questions": [{"question": "Which library?", "options": [{"label": "pgx"}, {"label": "sqlc"}]}]}
+      {"id": "p1", "kind": "permission", "machine_id": "laptop", "session_id": "s-1", "session_title": "Fix the build", "created_at": "2026-12-06T09:00:00Z", "tool_name": "Bash", "summary": "npm test"},
+      {"id": "q1", "kind": "question", "machine_id": "laptop", "session_id": "s-2", "session_title": "Pick a library", "created_at": "2026-12-06T09:01:00Z", "tool_name": "AskUserQuestion",
+       "questions": [{"question": "Which library?", "header": "Library", "multi_select": false, "options": [{"label": "pgx"}, {"label": "sqlc"}]}]},
+      {"id": "pl1", "kind": "plan", "machine_id": "laptop", "session_id": "s-3", "session_title": "Refactor storage", "created_at": "2026-12-06T09:02:00Z", "tool_name": "ExitPlanMode", "plan": "1. Split the store\n2. Add tests"}
     ]}, "delayMs": 5},
     "hub.post": {"value": {"ok": true}, "delayMs": 5}
   },

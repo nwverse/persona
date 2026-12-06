@@ -1,9 +1,16 @@
-test "opens the first Persona chat and its feed" {
+test "opens the first Persona chat and its transcript" {
     handle("appear")
     advance(50)
     expect(state("selected").session_id == "main-1")
+    expectCall("hub.get", args: ["/api/v1/sessions/hub/main-1/items?strict=1&limit=80"], count: 1)
+    expect(element("item-i1").exists && element("item-i5").exists)
+}
+
+test "only the words of the user and the assistant are bubbles" {
+    handle("appear")
+    advance(50)
     expect(count(state("items")) == 2)
-    expect(element("item-f1").exists)
+    expect(!element("item-i2").exists && !element("item-i3").exists && !element("item-i4").exists)
 }
 
 test "send posts to the chat and clears the draft" {

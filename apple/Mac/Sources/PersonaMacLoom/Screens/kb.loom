@@ -33,8 +33,9 @@ on load() {
 exclusive on search() {
     if trim(query) != "" {
         try {
-            let r = await hub.get("/api/v1/kb-search?q=\(trim(query))&messages=0")
-            results = r.results ?? r.items ?? []
+            // results=1: ranked entries ({results: [{entry, count, hits}]}), as the web's search reads them
+            let r = await hub.get("/api/v1/kb-search?q=\(trim(query))&results=1")
+            results = map(r.results ?? [], x => x.entry)
         } catch err {
             error = str(err)
         }
@@ -53,7 +54,7 @@ Page(title: l10n("Nav.Knowledge")) {
     ScrollView {
         List(spacing: 0) {
             for e, i in (count(results) > 0 ? results : items) key e.id ?? i {
-                Row(title: e.title ?? e.name ?? e.id ?? "", subtitle: e.summary ?? e.snippet ?? "")
+                Row(title: e.name ?? e.id ?? "", subtitle: e.one_line ?? "")
                     .onTap { app.openWeb("/kb/\(e.kind ?? kinds[selected])/\(e.id)") }.id("entry-\(i)")
             }
         }

@@ -2,7 +2,15 @@
   "width": 760,
   "height": 600,
   "libraries": {
-    "hub.get": {"value": {"items": [{"id": "p1", "title": "Website relaunch", "summary": "Two open questions"}]}, "delayMs": 2},
+    "hub.get": {"sequence": [
+      {"value": {"items": [
+        {"kind": "projects", "id": "website-relaunch", "name": "Website relaunch", "one_line": "Two open questions", "relevance": 3, "updated": "2026-12-05T10:00:00Z"}
+      ], "tags": ["web"]}, "delayMs": 2},
+      {"value": {"results": [
+        {"entry": {"kind": "people", "id": "alex", "name": "Alex", "one_line": "Designer on the relaunch", "relevance": 2, "updated": "2026-12-04T10:00:00Z"}, "count": 2,
+         "hits": [{"path": "people/alex.md", "line": "Designer on the relaunch"}]}
+      ]}, "delayMs": 2}
+    ]},
     "app.openWeb": null
   },
   "scenarios": {
