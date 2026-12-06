@@ -5,7 +5,7 @@ import PersonaWire
 /// `spec/fixtures/time-rule`): within today "Just now", whole minutes, then whole hours; before today the date, with
 /// the year when it is not this year. Days split by the calendar in the device's time zone, never by 24 hours, so a
 /// day's records all read alike. The exact time is for the long-press and the VoiceOver label (`exact`). Times ahead (a
-/// deadline, a next run) and durations are not covered.
+/// deadline, a next run) say how long is left (`ahead`); durations are not covered.
 enum WhenText {
     /// How a moment reads, before it is put into words: what `spec/fixtures/time-rule` pins.
     enum Form: Equatable, Sendable {
@@ -68,6 +68,21 @@ enum WhenText {
         date.formatted(Date.FormatStyle(date: .abbreviated, time: .shortened, locale: locale ?? .interface,
                                         calendar: calendar, timeZone: calendar.timeZone))
     }
+
+    /// How long until a moment ahead ("in 2 hr."), for a time that asks the owner to act or to wait: a decision's
+    /// deadline, how long a question is kept, when an allowance resets (the owner chose this on 2026-12-06; a span kept
+    /// for the long term says its date instead). A moment already past, or none, reads empty.
+    nonisolated static func ahead(_ date: Date?, now: Date = .now) -> String {
+        guard let date, date.isMeaningful, date > now else { return "" }
+        return aheadFormatter.localizedString(for: date, relativeTo: now)
+    }
+
+    /// Made once (performance P4); `RelativeDateTimeFormatter` follows the app's language itself.
+    private nonisolated static let aheadFormatter: RelativeDateTimeFormatter = {
+        let f = RelativeDateTimeFormatter() // perf-ok: one for the app, made once here
+        f.unitsStyle = .short
+        return f
+    }()
 
     /// One relative formatter per language and calendar, made once, so a row's `body` never builds one (performance P4).
     private static var formatters: [String: RelativeDateTimeFormatter] = [:]
