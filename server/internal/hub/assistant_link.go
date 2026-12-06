@@ -119,6 +119,10 @@ func (h *Hub) assistantRoutesRelayed(api *http.ServeMux) {
 			api.HandleFunc(pattern, h.startConversationOnce())
 			continue
 		}
+		if pattern == "POST /api/v1/task-plans/{id}/start" {
+			api.HandleFunc(pattern, h.startPlanRelayed())
+			continue
+		}
 		by := h.byRequest
 		switch {
 		case pattern == directionSessionFilingRoute:
@@ -196,6 +200,12 @@ func (h *Hub) startConversationOnce() http.HandlerFunc {
 		r = withManager(withHumanStart(r), id) // a person's own app: its first message is theirs (secret_handoff.go)
 		if legacyAppOwner(r.Context()) {
 			r = r.WithContext(assistantwire.WithReplyInput(r.Context()))
+		} else if !h.isMember() && personSent(r.Context()) {
+			if caller, tokenHash, ok := h.admitOwnerDevice(r); ok {
+				proof := h.mintTurnStartProof(id, tokenHash, caller)
+				defer h.deleteTurnStartProof(proof)
+				r = withShareTurnStartProof(r, proof)
+			}
 		}
 		if h.busConnOf(id) == nil {
 			writeErrCode(w, http.StatusServiceUnavailable, assistantwire.CodeAssistantOffline, errAssistantOffline)
@@ -205,6 +215,25 @@ func (h *Hub) startConversationOnce() http.HandlerFunc {
 			return
 		}
 		receipt(w, r)
+	}
+}
+
+func (h *Hub) startPlanRelayed() http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		id, ok := h.owner(w, r, h.byRequest)
+		if !ok {
+			return
+		}
+		if !h.isMember() && personSent(r.Context()) && !legacyAppOwner(r.Context()) {
+			if planID := strings.TrimSpace(r.PathValue("id")); planID != "" {
+				if caller, tokenHash, ok := h.admitOwnerDevice(r); ok {
+					proof := h.mintPlanStartProof(id, planID, tokenHash, caller)
+					defer h.deletePlanStartProof(proof)
+					r = withSharePlanStartProof(r, proof)
+				}
+			}
+		}
+		h.forwardHTTP(w, r, id)
 	}
 }
 
@@ -227,7 +256,7 @@ func (l assistantLink) helloBase() assistantwire.Hello {
 	// SecretHandoffGate: this hub checks who approves a hand-off card (secret_handoff.go). ArchivedApart: it takes a
 	// machine's archived rows apart from its list (fleet.archived, fleet_link.go).
 	out := assistantwire.Hello{Locale: string(h.userLang()), SecretHandoffGate: true, ArchivedApart: true, ApprovalMirrors: true,
-		WebBundleReviewSelection: true}
+		WebBundleReviewSelection: true, ContextViewPush: true}
 	if m, ok := h.mutesEvent(); ok { // the hub's mutes, before the manager pushes anything (fleet_link.go)
 		out.Mutes = m.Mutes
 	}
@@ -300,7 +329,8 @@ func (l assistantLink) deviceCallFrom(ctx context.Context, from string, p assist
 					StartIdempotency:  info.Protocol > 0 && slices.Contains(info.Capabilities, nodeproto.StartIdempotency),
 					ScratchWorkspace:  info.Protocol > 0 && slices.Contains(info.Capabilities, nodeproto.ScratchWorkspace),
 					ExternalInventory: info.Protocol > 0 && slices.Contains(info.Capabilities, nodeproto.ExternalLauncherInventory),
-					RepoAdapters:      online && info.Protocol > 0 && slices.Contains(info.Capabilities, nodeproto.RepoAdapters)})
+					RepoAdapters:      online && info.Protocol > 0 && slices.Contains(info.Capabilities, nodeproto.RepoAdapters),
+					TodoCreationID:    info.Protocol > 0 && slices.Contains(info.Capabilities, nodeproto.TodoCreationID)})
 			}
 			d := &h.devices
 			d.mu.Lock()
@@ -400,6 +430,21 @@ func (l assistantLink) deviceCallFrom(ctx context.Context, from string, p assist
 			return nil, err
 		}
 		defer release()
+	}
+	if devicewire.IsSessionStart(p.Method) {
+		m.mu.Lock()
+		todoCap := m.info.Protocol > 0 && slices.Contains(m.info.Capabilities, nodeproto.TodoCreationID)
+		m.mu.Unlock()
+		if !todoCap {
+			ctx = withLegacyTodoStart(ctx)
+		} else {
+			ctx = withAllowTodoCreationID(ctx)
+			if p.ShareDelegation != nil && !rawParamsHaveResume(p.Params) {
+				if res := h.verifyShareDelegation(ctx, from, m.cfg.ID, *p.ShareDelegation); res.Verified {
+					ctx = withVerifiedDelegatedShare(ctx, res)
+				}
+			}
+		}
 	}
 	var out json.RawMessage
 	if err := m.call(ctx, p.Method, p.Params, &out); err != nil {

@@ -1,5 +1,17 @@
 # Lessons: Claude Code, Codex, and herdr
 
+## Claude Code's verbose setting turns `-p --output-format json` into an array (#24079)
+
+With `verbose` on, in the user's `settings.json` or in the global `~/.claude.json`, `claude -p --output-format json`
+prints one line holding a JSON array of every event (`system/init`, `assistant`, `rate_limit_event`, …, `result`)
+instead of the single result object (seen with Claude Code 2.1.332 and 2.1.336; text output does not change). A parser
+that reads that line as one object fails on a working claude: the launcher check showed the tail of a successful
+result as its error and kept the launcher failing (#24079), and the PR watch scripts stop the same way (#24374).
+`--setting-sources ""` keeps `settings.json`'s `verbose` out but not `~/.claude.json`'s; a `--settings` value of
+`"verbose":false` overrides both. Pass it with every `--output-format json` run, and still accept the array form and
+take its last `"type":"result"` element (`claudeResult`), since a launcher alias or a configured command can add
+`--verbose` itself. `stream-json` callers already pass `--verbose` and read line by line, so they are unaffected.
+
 ## A cache the session list sweeps must hold the whole sweep (Antigravity metadata, 2026-12-04)
 
 Every list rebuild, once a second, looks up the transcript metadata (`agyTranscriptMeta`) of every Antigravity row:
@@ -836,6 +848,29 @@ Measured with `claude plugin … --json` in throwaway `CLAUDE_CONFIG_DIR`s while
   desktop app still has a CLI to install with.
 - Its Code sessions use `~/.claude` (the node already starts desktop sessions without `CLAUDE_CONFIG_DIR`, `node/claudedesktop_new.go`), and a
   user-scope plugin installed from the CLI loads there; inside the app `/plugin` is not available, only **+ › Plugins**.
+
+## A plugin installed while a session is open asks that session to turn it on (2026-12-06, 2.1.337)
+
+- Claude Code asks "Turn on the plugin …? It was installed while this session was open." in every open session of the
+  config directory a plugin was first installed in after the session started. Only a person can answer it, so an Agent
+  waits there. An update of a plugin the session already loaded does not ask, and an install that lands before the
+  session's first turn is joined silently. No user-scope setting turns the question off.
+- Once the node kept the plugin in every Claude launcher's config directory too (#22142), its next hourly check
+  installed the plugin for the first time in directories with sessions open, and each of them showed the question; the
+  owner saw Agents held by it. The node holds a first install back while a Claude Code process runs with the directory
+  (#24458) and answers the question itself, with "Turn it on", in the terminals it drives (#24553,
+  `docs/operations/link.md` "Claude Code plugin"). A directory that always has a session open would otherwise never get
+  the plugin, and `persona-link plugin install` asks every open session there whatever the keeper waits for.
+- Answering a question Claude Code marks as one only a person may answer is worth it for Persona's own plugin and
+  nothing else, so each condition is checked against the screen and the CLI, never inferred: the question's words and
+  its plugin id (a question about several plugins, or one that updates another along with it, is a different question
+  and is left alone), the pane being one the node lists in an engine whose screens it reads, and
+  `claude plugin list --json` plus `claude plugin marketplace list --json` showing that plugin on at the bundled
+  version from the node's own folder, whose files are compared with the bundle. The screen is read again right before
+  the key goes, so a dialog that changed in between is not answered.
+- The free-text field trap: the question picker's parser reads the choice above "Chat about this" as
+  AskUserQuestion's free-text field with typed text in it (`screen.typedOption`), so "Turn it on" arrives as
+  `Kind: type_something, Text: "Turn it on"` rather than as its label. Matching on the label alone never fired.
 
 ## A plugin update reaches only sessions that start again; the inbox can lose a message silently (2026-11-22)
 
@@ -2430,3 +2465,11 @@ Mac). When such a start fails, return a coded refusal with the reason: an uncode
   the user's first message (#23005). End such a copy on the reply. Don't hide the line in the transcript reader: the
   same placeholder text is a signal for a supervised turn that ended with only a placeholder (#18675) and for a
   channel asking again.
+
+## Which background command a Claude Code shell runs (#24262)
+
+A background command's shell under `claude` carries no task id on its command line (`zsh -c source …/shell-snapshots/snapshot-… && eval '<command>' < /dev/null && pwd -P >| /tmp/claude-…-cwd`). Its stdout and stderr are the task's own output file, `…/tasks/<task id>.output`, the path the tool result names. That holds for a command started with `run_in_background` and for one the timeout moved there (Claude Code 2.1.337 also runs foreground commands that way). Reading fd 1 is how the node tells the shells apart: `/proc/<pid>/fd/1` on Linux, one `lsof -a -p <pids> -d 1 -Fpn` (about 0.1 s) on macOS, cached per shell. Commands are not matched by their text, which repeats (`sleep 300` twice) and comes quoted differently by each `ps`.
+
+- A Monitor's shell has a pipe on both fd 1 and fd 2: Claude Code reads both streams itself. Nothing on it names its task, so while one runs, no background command in that session is judged by its shell (the node cannot rule out that the pipe shell is one).
+- Grouping hid dead commands: the earlier rule only fired when no shell of the session was left, so one command that died before a restart stayed "running" among those started after it, and the bar timed it from its start.
+- A command started before the session's `claude` process can never be reported: a new process (`claude --resume`, a restart) does not take over the old one's background work. The process start comes from the same `ps` look (`etime`), not from `sessions/<pid>.json`. With two live `claude` claiming one session, nothing says which ran what.

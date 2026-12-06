@@ -78,9 +78,6 @@ export interface PagedSessionListProps<T> {
    *  complete list does, with no value pill or search field of its own. A search lists its matches flat. `label` names
    *  the dimension. */
   grouping?: PagedGrouping<T>;
-  /** The words a failed read of the list's rows or groups is said in, given its reason (the reason alone by default): the
-   *  sidebar's says it could not read the Agents list, as its complete list does. */
-  failureText?: (reason: string) => string;
   /** The hub's counts of this list's scope as the page shows them, given rows read in that scope: the sidebar's leaves
    *  out of Unread an agent seen on this page that those rows, and so the counts read with them, still have Unread
    *  (lib/seen-outbox.ts heldCounts). The chips' numbers and By state's sections follow it. */
@@ -129,8 +126,6 @@ const browseBy = (stored: string | null, personal: boolean): GroupDimension | ""
 /** A counts query in a stable key order, so the same scope reached through different filters compares equal. */
 const countsQuery = (filters: ListFilters) => filterQuery(filters);
 
-const sameText = (reason: string) => reason;
-
 export function scrollParent(el: HTMLElement | null): HTMLElement | null {
   for (let p = el?.parentElement; p; p = p.parentElement) {
     if (/auto|scroll/.test(getComputedStyle(p).overflowY)) return p;
@@ -138,7 +133,7 @@ export function scrollParent(el: HTMLElement | null): HTMLElement | null {
   return null;
 }
 
-export function PagedSessionList<T>({ root, path, identity, compare, removeIdentity, event, renderRow, personal = false, label, accountMark, providerOptions = [], machineOrder, catalog = false, justFinished = false, placeOf, activeAt, needsYou, isOpen, parentOf, excludeIdentities, grouping, failureText = sameText, holdCounts }: PagedSessionListProps<T>) {
+export function PagedSessionList<T>({ root, path, identity, compare, removeIdentity, event, renderRow, personal = false, label, accountMark, providerOptions = [], machineOrder, catalog = false, justFinished = false, placeOf, activeAt, needsYou, isOpen, parentOf, excludeIdentities, grouping, holdCounts }: PagedSessionListProps<T>) {
   const [query, setQuery] = useState("");
   const [typed, setTyped] = useState("");
   // the sidebar's groupings take ⌘K's words (#6589); every other list its own field's, once typing pauses
@@ -191,13 +186,14 @@ export function PagedSessionList<T>({ root, path, identity, compare, removeIdent
   const countsPath = rootsMode ? `${queryPath}roots=1&${crossMachineMode ? "cross_machine_hierarchy=1&" : ""}` : queryPath;
   const rowOrder = grouping?.rowOrder;
   const presentation = useMemo(() => rowOrder ? { ...rowOrder, parentOf } : undefined, [rowOrder, parentOf]);
-  const list = useMemo(() => filtered ? new SessionList<T>(path, identity, compare, undefined, removeIdentity, { summary: summaryMode, roots: rootsMode, crossMachineHierarchy: crossMachineMode, pageCounts: () => root.usesPageCounts(), presentation }) : root,
-    [filtered, path, identity, compare, removeIdentity, summaryMode, rootsMode, crossMachineMode, root, filters, presentation]);
-  // The root is shared with the hub's counts and invalidation. Apply the same retention as a filtered list instead of
-  // letting an activity-only transport prefix displace a flat list's shown rows (#11801).
-  // The sidebar's list also lets go of it when the activity order is chosen (Settings › Agents), which has none.
+  const presentationRef = useRef(presentation);
+  presentationRef.current = presentation;
+  const list = useMemo(() => filtered ? new SessionList<T>(path, identity, compare, undefined, removeIdentity, { summary: summaryMode, roots: rootsMode, crossMachineHierarchy: crossMachineMode, pageCounts: () => root.usesPageCounts(), presentation: presentationRef.current }) : root,
+    [filtered, path, identity, compare, removeIdentity, summaryMode, rootsMode, crossMachineMode, root, filters]);
+  // The root is shared with the hub's counts and invalidation. Apply presentation updates in place on whichever list is
+  // active (root or filtered) so comparator refreshes re-sort in memory without refetching (#11801).
   const sidebarList = Boolean(grouping);
-  useLayoutEffect(() => { if (presentation || sidebarList) root.setPresentation(presentation); }, [root, presentation, sidebarList]);
+  useLayoutEffect(() => { if (presentation || sidebarList) list.setPresentation(presentation); }, [list, presentation, sidebarList]);
   const page = useSyncExternalStore(list.subscribe, list.getSnapshot, list.getSnapshot);
   const rootPage = useSyncExternalStore(root.subscribe, root.getSnapshot, root.getSnapshot);
   const scopeQuery = useMemo(() => {
@@ -616,7 +612,7 @@ export function PagedSessionList<T>({ root, path, identity, compare, removeIdent
             renderRow={renderRow} groupName={groupName} groupLead={groupLead} groupTip={groupTip} machineName={machineName} open={openPlace} foldScope={grouping?.foldScope} heldSeen={heldSeen} placeOf={placeOf} justFinished={justFinished} chipless={chipless} byComputer={byComputer} machineOrder={machineOrder} />
         </Suspense>}
         {!displayGroups && !grouped.error && loadingLine}
-        {grouped.error && <ListError text={failureText(grouped.error)} onRetry={grouped.retry} />}
+        {grouped.error && <ListError text={t("sidebar.agents_read_failed")} original={grouped.error} onRetry={grouped.retry} />}
         {displayGroups && !displayGroups.length && !grouped.error && <p className="px-2 py-2 text-xs text-ink-3">{t("sidebar.no_match")}</p>}
       </>}
       {!sections && <><div ref={container} data-virtual-sessions className="relative" style={{ height: totalSize }}>
@@ -632,7 +628,7 @@ export function PagedSessionList<T>({ root, path, identity, compare, removeIdent
       </div>
       {/* a background refresh moves nothing: only a first read or a page someone asked for says Loading (#9215) */}
       {page.loading && (!page.loaded || page.loadingMore) && loadingLine}
-      {page.error && <ListError text={failureText(page.error)} onRetry={() => void list.retry().catch(() => {})} />}
+      {page.error && <ListError text={t("sidebar.agents_read_failed")} original={page.error} onRetry={() => void list.retry().catch(() => {})} />}
       {page.loaded && !page.loading && !page.error && !pageRows.length && <p className="px-2 py-2 text-xs text-ink-3">{t("sidebar.no_match")}</p>}
       {hasMore && !page.loadingMore && !page.error && <ShowMoreRow label={t("paged-agents.more")} onClick={() => void list.more().catch(() => {})} />}
       </>}

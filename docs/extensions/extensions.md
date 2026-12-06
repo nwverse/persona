@@ -986,6 +986,13 @@ The schema is `schema/extension/assistant.schema.json`; the Go SDK has them as `
   known to have started at or after it is left out (`started` is set when the manager knows when it began). `origin` says who opened it
   (`user`, `channel`, `inbox`, `task`, `spawned`, `lark_agent`, `extension`; what the hub cannot tell is `user`), `title` is empty while
   it has none, `main` marks the main conversation.
+- **History window**: the live inventory keeps only the recent assistant conversations (the node's 7-day window and at most
+  100 quiet ones per runtime, plus kept sessions). When `since` is older than that window or `include_archived` is set, the
+  manager additionally enumerates the node's full assistant history — Claude and Codex assistant transcripts on disk
+  (Codex `archived_sessions` included and marked `archived`) and the assistant-classified rows of every history-capable
+  runtime (Antigravity CLI/Desktop, dsh-files, pi, …; no runtime whitelist) — and merges them with the live rows by
+  machine and id, with the decorated live row winning. The same `since`/`until`/`limit`/`offset` contract applies; a
+  machine whose history cannot be read is skipped for that call and the live list still answers.
 - **Only words**: `assistant.messages` gives the user's messages (`role: user`) and the assistant's replies (`role: assistant`) in time
   order. Tool calls and results, thinking, notices and images are left out; so are the messages Persona typed into the conversation for
   the model (task notices, scheduled runs, wake-ups, follow-ups: `prompts.ParseInjected`), messages from other sessions and messages that
@@ -2062,9 +2069,11 @@ shape (`builtinHandoffShape` in `server/internal/extmgr/builtin_market_upgrade.g
   `group`), asks for the `machines.read` hub scope (used for the Mac's display name in status
   text) and declares the node permission rows for files and macOS privacy;
 - because the approved provider's connector is admitted like the built-in (its Inbox items enter
-  through the host's own Inbox path instead of extension triage), the machines-only manifest is
-  exempt from the conventional `triage_rules` install gate that ordinary inbox extensions must
-  satisfy.
+  through the host's own Inbox path instead of extension triage), the verified official-market
+  machines-only manifest is exempt from the conventional `triage_rules` install gate and from
+  requiring an `inbox.triage` model (`needs_triage_model` on install, upgrade or enable, and
+  `triage_model_in_use` when changing `inbox.triage`) that ordinary inbox extensions without
+  `fallback` must satisfy.
 
 The preview shows the added consent as one set: a program running on the picked computers, file
 access, macOS privacy and the `machines.read` scope. Confirming the upgrade keeps the same
@@ -5105,6 +5114,22 @@ With the owning assistant's `settings_v2` enabled, `GET /api/v1/extensions/-/the
 `{themes: [{extension, extension_name, id, name, tokens}]}` for enabled contributions. It returns an empty list
 when the preference is off or unavailable. The legacy Theme Color route lists entries without `tokens`.
 
+In Web **Settings › Appearance › Extension theme**, **Messages** lists these themes and **Theme color** lists legacy
+color-only themes when both are available. One choice is active at a time. **Default** restores the built-in
+appearance. Once the owning assistant confirms Settings v2 is enabled, Web reads the token catalog when Appearance
+opens or a saved token theme needs to be restored. It validates the full declaration, including both schemes and
+all supplied text colors, before applying it.
+
+The theme styles ordinary reply prose and message bubbles. In mixed content, only the prose and bubble words
+receive theme styles. Approval and permission cards, identity chrome, and recovery controls use built-in styles.
+The content and bubble palettes use their declared text and surface together when switching between light and
+dark. Without a supplied bubble palette, the bubble uses built-in colors.
+
+Disabling or uninstalling the theme, an empty result, or a 404 restores the built-in appearance and clears the
+missing selection. A temporary network error keeps the last valid theme for the same assistant. Turning off
+Settings v2 or opening `/?safe_ui=1` restores built-in styling and keeps the saved choice. The choice
+is checked against the catalog before applying it again.
+
 ### Apple management and declarative contributions (#1861)
 
 - Details prioritize individual `contributions` switches. `can_disable: false` is not actionable; `via: connector` says "Follows connector". Older hubs without these fields still show the original `contributes` summary, without guessing switches. `depends` shows current dependency state; `extension_pack` lists bundle members.
@@ -6141,9 +6166,9 @@ App-configured upstreams need no hub restart: changing settings/keys restarts th
 
 - **Packaging & limits**: every file under `dir` must be a regular file inside the package (no symlinks, no hidden path segments, `index.html` required, at most 512 files, 8 MiB per file, and 16 MiB total per web shell). `personad extension pack` bundles every declared `web_shells[].dir`, and `personad extension` previews and installs check these bounds before accepting a package.
 - **Discovery & multi-manager consistency**: enabled contributions are merged across managers in default-first order by `GET /api/v1/extensions/-/web-shells` (also in `extwire.KeptRoutes`), deduplicated by `<extension>/<shell-id>` so every listed entry matches the manager that serves it. `extensions.report` carries only lightweight descriptors and content digests (`WebShellRef`); the hub fetches one shell's static files on demand via `HubWebShellBundle` (`web_shell.bundle`) and caches them in memory by digest, keeping reports well below `bus.MaxMessage`.
-- **Opt-in same-origin activation**: installing a `web_shells` extension never activates it automatically, and cross-site GET `?shell=...` links cannot activate a custom shell. The user opts in explicitly per browser from **Settings › Advanced › Appearance** (same-origin `persona_web_shell` cookie, `SameSite=Lax`, clearing built-in Service Worker caches before reload). Native mobile clients ignore `web_shells`.
+- **Opt-in same-origin activation**: installing a `web_shells` extension never activates it automatically, and cross-site GET `?shell=...` links cannot activate a custom shell. The user opts in explicitly per browser from **Settings › Advanced › Appearance**, clearing built-in Service Worker caches before reload. Over HTTPS the browser stores `__Host-persona_web_shell` (`Secure`, `Path=/`, `SameSite=Lax`, no `Domain`) and the hub ignores unprefixed `persona_web_shell`, preventing a sibling subdomain under the same registrable domain from switching the App to another installed shell via a parent-domain cookie ([architecture.md](../server/architecture.md) ("Browser cookie isolation")). Over plain HTTP (LAN / localhost) it uses `persona_web_shell`. Whenever a request carries more than one cookie with the active shell cookie name, the hub fails closed to the built-in Web UI. Native mobile clients ignore `web_shells`.
 - **Same-origin API & Service Worker isolation**: when selected, the hub serves the extension's bundle on the hub origin with `X-Persona-Web-Shell`, `Vary: Cookie`, private cache headers, and `<base>` rewriting for reverse-proxy subpaths; `/pake/*` falls back to built-in OPAQUE assets when unbundled. Custom Web Shells cannot register a Hub-origin Service Worker (`Service-Worker: script` returns `404`), and the built-in Service Worker drops its caches and unregisters itself on `X-Persona-Web-Shell` responses.
-- **Guaranteed fallback**: navigating to `?shell=builtin` on any Web UI path (for example `/?shell=builtin`) bypasses the Service Worker, clears the shell cookie server-side, sends `Clear-Site-Data: "cache"` (preserving `localStorage` login tokens), and redirects to a strictly same-origin path back to the built-in Web UI. Disabling or uninstalling the active shell extension automatically falls back to the built-in Web UI.
+- **Guaranteed fallback**: navigating to `?shell=builtin` on any Web UI path (for example `/?shell=builtin`) bypasses the Service Worker, clears both `__Host-persona_web_shell` (`Path=/`) and legacy `persona_web_shell` cookies server-side, sends `Clear-Site-Data: "cache"` (preserving `localStorage` login tokens), and redirects to a strictly same-origin path back to the built-in Web UI. Disabling or uninstalling the active shell extension automatically falls back to the built-in Web UI.
 - **Safe UI recovery.** Open `/?safe_ui=1` to reach the built-in interface when a shell, theme or extension slot prevents normal use. It uses the same shell and cache reset while keeping `safe_ui=1` on the URL. The page skips extension themes and slots, and keeps the saved theme choice for the next normal visit. Theme validation and painting code loads for a saved theme or when the theme picker opens.
 - **Permission consent**: `web_shells` IDs are part of `extension.Digest` and `MorePermissions`, and `ExplainWith` discloses that the extension renders an opt-in Web/Desktop UI on the hub origin. A reference 4-layer workspace template lives in `sdk/templates/web-shell/`.
 
