@@ -205,6 +205,15 @@ type codexGoalGuard struct {
 	pausedForWait bool
 }
 
+// codexGoalPause identifies the exact rollout update confirmed for a guard pause.
+// A zero record explicitly clears ownership across state.put and state.load.
+type codexGoalPause struct {
+	Turn       string `json:"turn,omitempty"`
+	Offset     int64  `json:"offset,omitempty"`
+	Digest     string `json:"digest,omitempty"`
+	Structured bool   `json:"structured,omitempty"`
+}
+
 // begin claims a look at session id's rollout: false when it has not changed since the last look or a look is running.
 func (g *codexGoalGuards) begin(id string, st os.FileInfo, goalStatus string, canQuery bool) bool {
 	g.mu.Lock()
@@ -268,6 +277,9 @@ func (n *Node) guardCodexGoal(id, pane string, goal *proto.GoalInfo, pass *codex
 
 // stepCodexGoalGuard reads the rollout's last turns and types /goal pause or /goal resume when codexGoalVerdict asks.
 func (n *Node) stepCodexGoalGuard(ctx context.Context, id, pane, path, goalStatus string) {
+	if err := n.state.loaded(ctx); err != nil {
+		return
+	}
 	var wait assistantwire.GoalWaitReply
 	knownWait := false
 	if n.peer != nil && n.managerGoalWait.Load() {
@@ -282,12 +294,24 @@ func (n *Node) stepCodexGoalGuard(ctx context.Context, id, pane, path, goalStatu
 		return
 	}
 	last := turns[len(turns)-1].id
+	state, _ := n.state.get(id)
+	pause := state.CodexGoalPause
+	if pause != nil && pause.Digest != "" {
+		update, err := latestCodexGoalUpdate(path, pause.Offset)
+		if err != nil {
+			return
+		}
+		if update.digest != pause.Digest {
+			n.saveCodexGoalPause(id, codexGoalPause{})
+			pause = nil
+		}
+	}
 	var actedTurn, actedAction, pausedAfter string
 	var pausedForWait bool
 	n.goalGuard.update(id, func(s *codexGoalGuard) {
-		if goalStatus == proto.GoalActive && s.pausedAfter != "" && s.pausedAfter != last {
-			s.pausedAfter = "" // resumed by someone else, or the pause never took: judge it afresh
-			s.pausedForWait = false
+		s.pausedAfter, s.pausedForWait = "", false
+		if pause != nil && pause.Digest != "" {
+			s.pausedAfter, s.pausedForWait = pause.Turn, pause.Structured
 		}
 		actedTurn, actedAction, pausedAfter, pausedForWait = s.actedTurn, s.actedAction, s.pausedAfter, s.pausedForWait
 	})
@@ -319,9 +343,16 @@ func (n *Node) stepCodexGoalGuard(ctx context.Context, id, pane, path, goalStatu
 	if action == goalGuardResume {
 		status = proto.GoalActive
 	}
-	if err := n.typeCodexGoalCommand(ctx, id, pane, path, cmd, status); err != nil {
+	update, err := n.typeCodexGoalCommand(ctx, id, pane, path, cmd, status)
+	if err != nil {
 		n.logf("session %s: goal not %sd (%s): %v", id, action, reason, err)
 		return
+	}
+	if action == goalGuardPause {
+		update.Turn, update.Structured = last, knownWait && wait.Waiting
+		n.saveCodexGoalPause(id, update)
+	} else {
+		n.saveCodexGoalPause(id, codexGoalPause{})
 	}
 	n.goalGuard.update(id, func(s *codexGoalGuard) {
 		s.actedTurn, s.actedAction = last, action
@@ -336,44 +367,59 @@ func (n *Node) stepCodexGoalGuard(ctx context.Context, id, pane, path, goalStatu
 	n.logf("session %s: goal %sd: %s", id, action, reason)
 }
 
+func (n *Node) saveCodexGoalPause(id string, next codexGoalPause) {
+	change := func(st *sessionState) bool {
+		st.CodexGoalPause = &next
+		return true
+	}
+	if next.Digest != "" {
+		n.state.updateOrCreate(id, sessionState{Launcher: "codex"}, change)
+	} else {
+		n.state.update(id, change)
+	}
+}
+
 // typeCodexGoalCommand types a /goal command into the Codex in pane the way a start's goal goes in: under the
 // session's typing lock (skipped, not waited for, when a send holds it), never onto a draft or into an open approval,
 // and confirmed submitted.
-func (n *Node) typeCodexGoalCommand(ctx context.Context, id, pane, path, cmd, status string) error {
+func (n *Node) typeCodexGoalCommand(ctx context.Context, id, pane, path, cmd, status string) (codexGoalPause, error) {
 	if host.ParsePane(pane).Kind == host.Botmux {
-		return errGoalGuardScreen
+		return codexGoalPause{}, errGoalGuardScreen
 	}
 	unlock, ok := n.typing.tryLock(id)
 	if !ok {
-		return errGoalGuardBusy
+		return codexGoalPause{}, errGoalGuardBusy
 	}
 	defer unlock()
 	if err := n.checkPane(ctx, pane, "codex", ""); err != nil {
-		return err
+		return codexGoalPause{}, err
 	}
 	before, err := os.Stat(path)
 	if err != nil {
-		return err
+		return codexGoalPause{}, err
 	}
 	typedAt := time.Now()
 	if err := n.prompt(ctx, pane, cmd); err != nil {
-		return err
+		return codexGoalPause{}, err
 	}
 	wait, cancel := context.WithTimeout(ctx, codexConfirm)
 	defer cancel()
 	tick := time.NewTicker(codexStep)
 	defer tick.Stop()
-	for !codexRolloutGoalUpdate(path, typedAt, before.Size(), status) {
+	for {
+		update, err := latestCodexGoalUpdate(path, before.Size())
+		if err == nil && update.status == status && update.updatedAt >= typedAt.Add(-time.Second).Unix() {
+			n.typing.typed(pane, cmd)
+			return codexGoalPause{Offset: before.Size(), Digest: update.digest}, nil
+		}
+		if wait.Err() != nil {
+			return codexGoalPause{}, uncertain(wait.Err())
+		}
 		select {
 		case <-wait.Done():
-			if !codexRolloutGoalUpdate(path, typedAt, before.Size(), status) {
-				return uncertain(wait.Err())
-			}
 		case <-tick.C:
 		}
 	}
-	n.typing.typed(pane, cmd)
-	return nil
 }
 
 var (

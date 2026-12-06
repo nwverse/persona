@@ -36,7 +36,8 @@ type stateFile struct {
 }
 
 type sessionState struct {
-	ModelSource modelhttp.Source `json:"model_source,omitzero"`
+	CodexGoalPause *codexGoalPause  `json:"codex_goal_pause,omitempty"`
+	ModelSource    modelhttp.Source `json:"model_source,omitzero"`
 
 	SegmentRetired bool `json:"segment_retired,omitempty"`
 	// RetiredAtEpoch and MinSegmentEpoch are the segment's optional monotonic fence (#18578): the logical epoch its
@@ -247,6 +248,9 @@ func (s *stateFile) merge(m map[string]sessionState) {
 			s.Sessions[id] = v
 		} else {
 			cur.keepLaunchMetadata(v)
+			if cur.CodexGoalPause == nil {
+				cur.CodexGoalPause = v.CodexGoalPause
+			}
 			cur.SegmentOperation = cmp.Or(cur.SegmentOperation, v.SegmentOperation)
 			if len(v.SegmentInputs) > 0 {
 				cur.SegmentInputs = mergeSegmentInputs(v.SegmentInputs, cur.SegmentInputs)
@@ -709,6 +713,7 @@ func (s *stateFile) put(id string, v sessionState) bool {
 		// idle clock, the latest compaction result, or the compaction latches.
 		v.IdleCompaction, v.Compaction = old.IdleCompaction, old.Compaction
 		v.AutomaticCompacts = old.AutomaticCompacts
+		v.CodexGoalPause = old.CodexGoalPause
 		v.AgyIdleUncompactable = old.AgyIdleUncompactable
 		v.AgyIdleCompacted = old.AgyIdleCompacted
 		if old.IsSubagent && !v.IsSubagent {

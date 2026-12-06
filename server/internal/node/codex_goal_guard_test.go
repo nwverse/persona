@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -22,6 +23,63 @@ func goalTurnLines(id, trigger, message string) []byte {
 	done, _ := json.Marshal(map[string]any{"timestamp": time.Now().UTC().Format(time.RFC3339Nano), "type": "event_msg",
 		"payload": map[string]any{"type": "task_complete", "turn_id": id, "last_agent_message": message}})
 	return append(append(start, '\n'), append(done, '\n')...)
+}
+
+func TestCodexGoalGuardRestart(t *testing.T) {
+	for _, manual := range []bool{false, true} {
+		name := "guard pause resumes"
+		if manual {
+			name = "manual pause remains"
+		}
+		t.Run(name, func(t *testing.T) {
+			withStartRolloutVersion(t, "0.172.0")
+			n, f, _, _ := codexStartHerdr(t, 100*time.Millisecond)
+			f.setScreen("w1:p2", cxEmpty)
+			codexGoalAnswers(t, n, f, true, nil)
+			startCodexWithGoal(t, n, "the report is written")
+			persisted := recordPuts(n.state)
+			appendGoalTurn(t, n, "g1", "goal", goalReport("blocked", "", "CI"))
+			path := n.codexPath(startThread)
+			n.stepCodexGoalGuard(t.Context(), startThread, "w1:p2", path, proto.GoalActive)
+			writes := persisted.of(startThread)
+			if len(writes) != 1 {
+				t.Fatalf("pause made %d durable state writes, want 1", len(writes))
+			}
+			// Round-trip the state through the manager's wire shape before rebuilding node memory.
+			wireJSON, err := json.Marshal(writes[0])
+			if err != nil {
+				t.Fatal(err)
+			}
+			var stored db.NodeSession
+			if err := json.Unmarshal(wireJSON, &stored); err != nil {
+				t.Fatal(err)
+			}
+			wireJSON, err = json.Marshal(stored)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var restored sessionState
+			if err := json.Unmarshal(wireJSON, &restored); err != nil {
+				t.Fatal(err)
+			}
+			if manual {
+				appendCodexRollout(t, n, codexGoalEvent("the report is written"))
+				appendCodexRollout(t, n, codexGoalEventWithStatus("the report is written", proto.GoalPaused))
+			}
+			n.state = newState()
+			n.state.merge(map[string]sessionState{startThread: restored})
+			n.goalGuard = codexGoalGuards{}
+			appendGoalTurn(t, n, "u1", "user", goalReport("not_done", "one check left", ""))
+			n.stepCodexGoalGuard(t.Context(), startThread, "w1:p2", path, proto.GoalPaused)
+			want := 1
+			if manual {
+				want = 0
+			}
+			if got := strings.Count(strings.Join(f.trace("agent.prompt"), "\n"), "/goal resume"); got != want {
+				t.Fatalf("after restart, typed %d resumes, want %d", got, want)
+			}
+		})
+	}
 }
 
 func goalReport(status, missing, waiting string) string {
