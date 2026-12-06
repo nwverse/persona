@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/secondopinionadapt"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/githubwire"
@@ -52,6 +53,7 @@ func (s *Service) todoAcceptRoute() {
 			apierr.Write(w, http.StatusBadRequest, errors.New("asked_at is required"))
 			return
 		}
+		preHash, preRec := s.secondOpinionDecisionSnapshot(ctx, r.PathValue("id"))
 		var result acceptResult
 		var err error
 		switch {
@@ -97,6 +99,13 @@ func (s *Service) todoAcceptRoute() {
 			writeTypedNothing(w, http.StatusUnprocessableEntity, "todo_accept_delivery_changed", i18n.Err("assistant-reports.accept_delivery_changed"))
 			return
 		}
+		if errors.Is(err, errAskStale) {
+			// The round the card names is over or no longer the current one. Answer like the asks route: 409
+			// ask_stale with the row as it is now, so the client reconciles the card instead of offering a retry
+			// that can never succeed.
+			s.writeAskStale(w, r, r.PathValue("id"), err)
+			return
+		}
 		if errors.Is(err, db.ErrTodoStateConflict) {
 			s.logf("task %s: acceptance round guard: %v", r.PathValue("id"), err)
 			writeTypedNothing(w, http.StatusUnprocessableEntity, "todo_accept_round_changed", i18n.Err("assistant-reports.accept_round_changed"))
@@ -137,9 +146,16 @@ func (s *Service) todoAcceptRoute() {
 			return
 		}
 		if !result.taken {
+			if a, ok := s.askCopy(r.PathValue("id")); ok && decideAsk(&a) {
+				// A decision ended between askRound and the claim (another device, a supervisor review, withdrawal).
+				// Name the same stale conflict as the asks route and carry the current row.
+				s.writeAskStale(w, r, r.PathValue("id"), errAskStale)
+				return
+			}
 			apierr.Write(w, http.StatusConflict, i18n.Err("assistant-feishu_cards.already_handled"))
 			return
 		}
+		s.recordSecondOpinionDecisionOutcome(ctx, r.PathValue("id"), secondopinionadapt.ClassifyDecisionAcceptAction(in.Option, in.Response, preRec, in.Answers != nil), preHash)
 		reply := acceptRouteReply{OK: true}
 		if result.undelivered != nil {
 			reply.Delivered, reply.Reason = "none", decisionNotDeliveredReason(result.undelivered, s.models().RequestCtxLang(r.Context()))

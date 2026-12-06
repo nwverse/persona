@@ -18,8 +18,10 @@ import (
 
 	"github.com/nwverse/persona/server/internal/agentprompt"
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/answerlang"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	assistantsettings "github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/assistant/sharedelegation"
 	"github.com/nwverse/persona/server/internal/assistant/supervisionrole"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -154,11 +156,13 @@ func (s *Service) prepareSpace(ctx context.Context, machine, space string) (stri
 	return cwd, err
 }
 
-// prepareSpaceIf is prepareSpace; onlyChanged skips the node when it would get what this hub last gave it there, the
-// same CLAUDE.md and plugin skills (refreshInstructions), and it answers whether it was written. An answer that brings
-// a skill's files always goes: plugins.assistant hands them out once, so skipping would leave the old files on the
-// machine until the CLAUDE.md changed.
+// prepareSpaceIf reports whether it prepared the node. onlyChanged skips an unchanged preparation on the same node
+// build. A new build may embed different built-in skills. Plugin skill files always go through because
+// plugins.assistant hands them out once.
 func (s *Service) prepareSpaceIf(ctx context.Context, machine, space string, onlyChanged bool) (string, bool, error) {
+	if memo, _ := ctx.Value(requestDeviceMemoKey{}).(*requestDeviceMemo); memo == nil {
+		ctx = withRequestDeviceMemo(ctx)
+	}
 	// Read settings and publish both instruction files in the same per-directory order.
 	dir, tmpl := s.assistantRel(), trackTemplateAssistant
 	var track trackEntry
@@ -249,7 +253,8 @@ func (s *Service) prepareSpaceIf(ctx context.Context, machine, space string, onl
 			prepCats = []string{}
 		}
 	}
-	given := preparedState{md: md, skills: digests, workGuide: onDemand != "", workGuideFeatures: workGuideFeatures,
+	node, _ := s.device(ctx, machine)
+	given := preparedState{md: md, skills: digests, nodeVersion: node.Version, workGuide: onDemand != "", workGuideFeatures: workGuideFeatures,
 		viewsGuide: viewsGuide != "", settingsV2: settings.SettingsV2.enabled(), deny: string(denyKey),
 		trackKind: kind, categories: strings.Join(prepCats, ","), categoriesKnown: floorKnown}
 	// A track's instructions end with its SPACE.md, which the node reads (and the user edits there): the node is asked
@@ -330,15 +335,16 @@ func (s *Service) prepareSpaceIf(ctx context.Context, machine, space string, onl
 }
 
 // preparedState is what prepareSpaceIf gave a node for a directory: the CLAUDE.md, the plugin skills (skillDigests),
-// built-in guide selection, the denied track directories (trackDenyDirs, as JSON), and the track's kind and categories.
+// built-in guide selection, denied track directories (trackDenyDirs, as JSON), and the track's kind and categories.
+// The node build identifies when those same instructions may need a fresh built-in skill sync.
 type preparedState struct {
-	md, skills, deny       string
-	workGuide              bool
-	workGuideFeatures      nodeproto.WorkGuideFeatures
-	viewsGuide, settingsV2 bool
-	trackKind              string
-	categories             string
-	categoriesKnown        bool
+	md, skills, deny, nodeVersion string
+	workGuide                     bool
+	workGuideFeatures             nodeproto.WorkGuideFeatures
+	viewsGuide, settingsV2        bool
+	trackKind                     string
+	categories                    string
+	categoriesKnown               bool
 	// spaceMD is the digest of the SPACE.md a track's instructions ended with, as the node read it.
 	spaceMD string
 }
@@ -370,12 +376,8 @@ func skillDigests(raw json.RawMessage) (digests string, files bool) {
 // instructionsEvery is how often refreshInstructions looks at the CLAUDE.md the assistant's machine should have.
 const instructionsEvery = time.Minute
 
-// instructionsLoop keeps the CLAUDE.md of the assistant and of the health space on the assistant's machine the ones
-// this hub renders: right after it starts (a new version with new prompts) and whenever what they say changes (notes,
-// machines, plugins). They used to be written only when a conversation started, so the main conversation, which goes
-// on for days, kept the prompts of the hub that started it (#3235: #3068's ring cards never reached it). The node
-// resumes a conversation in a fresh process on its next idle message once its directory's CLAUDE.md changed
-// (node assistantProc.instructionsStale): the next message reads the new one.
+// instructionsLoop refreshes instructions at startup and while conversations stay open (#3235).
+// The node reloads changed instructions on the next idle message (assistantProc.instructionsStale).
 func (s *Service) instructionsLoop(ctx context.Context) {
 	t := time.NewTicker(instructionsEvery)
 	defer t.Stop()
@@ -391,8 +393,7 @@ func (s *Service) instructionsLoop(ctx context.Context) {
 }
 
 // refreshInstructions writes the assistant's and the health space's CLAUDE.md on the assistant's machine when they
-// differ from the ones this hub last wrote there (none yet after a start: both are written), and their plugin skills
-// when those changed (prepareSpaceIf).
+// differ from the ones this hub last wrote there, or when the node build or plugin skills change.
 func (s *Service) refreshInstructions(ctx context.Context) {
 	if s.hello(ctx).Assistant.Standby {
 		return // a mesh member: the center's assistant is the one in use (docs/mesh.md)
@@ -401,6 +402,7 @@ func (s *Service) refreshInstructions(ctx context.Context) {
 	if machine == "" {
 		return
 	}
+	ctx = withRequestDeviceMemo(ctx)
 	d, ok := s.device(ctx, machine)
 	if !ok || !d.Online || d.Home == "" {
 		return
@@ -1371,6 +1373,10 @@ func (s *Service) launchAppConversation(ctx context.Context, app appConversation
 	if err != nil {
 		return appConversationStarted{}, err
 	}
+	if !app.Guest && own && app.Via == "" && app.HumanStart && !app.ReplyInput &&
+		(p.Origin == "" || p.Origin == OriginUser) && strings.TrimSpace(ownerText) != "" {
+		s.bindConversationShareTurn(ctx, sess.MachineID, sess.SessionID)
+	}
 	if !app.Guest && p.Space == "" && own && app.Via == "" && app.HumanStart && (strings.TrimSpace(ownerText) != "" || len(p.Images) > 0) {
 		ref := SessionRef{MachineID: sess.MachineID, SessionID: sess.SessionID}
 		bound, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
@@ -1651,6 +1657,9 @@ func (s *Service) messageParams(ctx context.Context, p SendParams, owner bool) (
 	case err == nil && p.Human: // a paired device can also vouch for handoffUserTurn
 		s.clearExternalWatchWake(p.SessionID)
 		s.humanSent.note(p.SessionID, id, sent)
+		if !p.ReplyInput && p.ShareTurnToken != "" && p.Caller != nil && p.Caller.OwnerSubject != "" {
+			s.humanSent.noteShareTurn(p.SessionID, id, sharedelegation.NewTurnToken(p.ShareTurnToken, p.Caller.Issuer, p.Caller.OwnerSubject))
+		}
 		if said {
 			s.rememberReplyInput(ctx, p.MachineID, p.SessionID, id, received)
 		}
@@ -1663,9 +1672,11 @@ func (s *Service) messageParams(ctx context.Context, p SendParams, owner bool) (
 	if err == nil && approvalTarget != "" && owner && p.Human && !p.ReplyInput && own && !marked {
 		handled, approvalErr := s.resolveAppOwnerReply(ctx, p.MachineID, p.SessionID, id, approvalTarget, text, approvalCreatedAt)
 		if approvalErr != nil {
+			s.humanSent.share.Clear(p.SessionID, id)
 			return nil, badRequest(approvalErr, s.appLang(ctx, p.Lang))
 		}
 		if handled {
+			s.humanSent.share.Clear(p.SessionID, id)
 			return map[string]any{ownerApprovalHandledParam: approvalTarget}, nil
 		}
 	}
@@ -1780,7 +1791,7 @@ func (s *Service) sendParamsOwn(ctx context.Context, p SendParams) (map[string]a
 			return params, own, nil
 		}
 	}
-	s.putConversationCategories(ctx, p.SessionID, params)
+	s.putConversationCategories(ctx, p.MachineID, p.SessionID, params)
 	// sendModel has successful early returns for native and external picks. Attach mode provenance at their common
 	// exit too; on an error the params are not sent. Inbox keeps its dedicated policy, and guests returned above.
 	inputMode, _ := params["permission_mode"].(string)
@@ -2147,13 +2158,7 @@ func (s *Service) Rename(ctx context.Context, p RenameParams) (json.RawMessage, 
 // answerLanguage is what the CLAUDE.md asks the assistant to answer in, and the language the inbox's summaries and
 // the conversations' titles are written in: the user's language by its own name, "" for zh-Hans (the prompts then
 // say "use Chinese", as they did before i18n).
-func answerLanguage(locale string) string {
-	l := i18n.Lang(locale)
-	if !i18n.Valid(l) || l == i18n.ZhHans {
-		return ""
-	}
-	return l.Name()
-}
+func answerLanguage(locale string) string { return answerlang.Of(locale) }
 
 func (s *Service) externalSpaceAllowed(ctx context.Context, space string) bool {
 	e, ok := s.spaceTrack(ctx, space)

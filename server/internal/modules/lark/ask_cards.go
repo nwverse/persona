@@ -256,7 +256,18 @@ func interactionCardBody(l i18n.Lang, ix proto.Interaction, v assistantwire.AskV
 	return safeCard(l, botcard.NewCard(where, botcard.Grey, "").Subtitle(secondary).Buttons(open), open)
 }
 
-// sessionReviewCard renders an independent code-review card as pure Markdown + 2 action buttons (no Form, table, or
+func sessionReviewKindPrefix(l i18n.Lang, kind proto.ReviewKind) string {
+	switch kind {
+	case proto.ReviewKindPlan:
+		return i18n.T(l, "assistant-feishu_cards.review_kind_plan")
+	case proto.ReviewKindDecision:
+		return i18n.T(l, "assistant-feishu_cards.review_kind_decision")
+	default:
+		return ""
+	}
+}
+
+// sessionReviewCard renders an independent review card as pure Markdown + 2 action buttons (no Form, table, or
 // collapsible nesting), reusing the existing single-question button callback protocol.
 func sessionReviewCard(l i18n.Lang, ix proto.Interaction, v assistantwire.AskView, open botcard.Button, val func(map[string]any) map[string]any) *botcard.Card {
 	summary := strings.TrimSpace(ix.Summary)
@@ -265,6 +276,9 @@ func sessionReviewCard(l i18n.Lang, ix proto.Interaction, v assistantwire.AskVie
 	}
 	if summary == "" {
 		summary = i18n.T(l, "assistant-feishu_cards.tag_question")
+	}
+	if prefix := sessionReviewKindPrefix(l, ix.ReviewKind); prefix != "" && !strings.HasPrefix(summary, prefix) {
+		summary = prefix + " · " + summary
 	}
 	c := ixCard(l, v, "assistant-feishu_cards.tag_question", summary)
 	var q proto.Question

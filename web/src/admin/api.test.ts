@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { addUsageSource, createOwnerSubject, editUsageSource, enrollDeviceOwner, getDeviceOwner, getOwnerSubjects, getUsageSources, removeUsageSource, saveUsageSettings, testUsageSource, addLinkMachine, addServiceMachine, adminApi, AdminError, errorText, handleLoginRequired, getExtensions, getMarkets, installExtension, linkPair, previewExtension, repairConnector, resetExtensionRoot, setCenter, setCsrf, setTransport, uninstallExtension, uploadExtension, withdrawDeviceOwner } from "./api";
+import { initI18n } from "../i18n";
+import { adminCatalog } from "./catalog";
+import { addUsageSource, attributeSessionOwner, createOwnerSubject, editUsageSource, enrollDeviceOwner, getAdminSessions, getDeviceOwner, getOwnerSubjects, getOwnerSubjectsOverview, getUsageSources, inspectSessionOwnership, removeUsageSource, renameOwnerSubject, saveUsageSettings, testUsageSource, addLinkMachine, addServiceMachine, adminApi, AdminError, errorText, handleLoginRequired, getExtensions, getMarkets, installExtension, linkPair, previewExtension, repairConnector, resetExtensionRoot, setCenter, setCsrf, setTransport, uninstallExtension, uploadExtension, withdrawDeviceOwner } from "./api";
 
 type Call = { url: string; init: RequestInit };
 
@@ -221,6 +223,77 @@ describe("trusted sharing ownership (docs/server/agent-sharing.md「Trusted owne
     expect(JSON.parse(String(calls[4].init.body))).toEqual({ expected_revision: 1, reason: "Withdrawn" });
     for (const c of [calls[1], calls[3], calls[4]]) {
       expect((c.init.headers as Record<string, string>)["X-Persona-CSRF"]).toBe("tok");
+    }
+  });
+
+  it("loads owner overview, renames owners, lists machine sessions, inspects and attributes with CSRF on writes", async () => {
+    setCsrf("tok");
+    const calls = stub(200, { subjects: [], sessions: [], total: 0 });
+    await getOwnerSubjectsOverview();
+    await renameOwnerSubject("sub/1", "Alice", 1, "Renamed");
+    await getAdminSessions("box/1", "legacy");
+    await inspectSessionOwnership("box/1", "sess/1");
+    await attributeSessionOwner("box/1", "sess/1", {
+      verification_id: "ver-1",
+      verification_version: "v-1",
+      owner_subject: "sub/1",
+      expected_owner_revision: 0,
+      confirmed: true,
+      reason: "Claimed",
+    });
+    expect(calls.map((c) => `${c.init.method} ${c.url.replace("/api/v1/admin", "")}`)).toEqual([
+      "GET /owner-subjects/overview",
+      "PUT /owner-subjects/sub%2F1",
+      "GET /sessions?machine_id=box%2F1&q=legacy",
+      "GET /sessions/box%2F1/sess%2F1/ownership-inspection",
+      "POST /sessions/box%2F1/sess%2F1/owner",
+    ]);
+    expect(JSON.parse(String(calls[1].init.body))).toEqual({ label: "Alice", expected_revision: 1, reason: "Renamed" });
+    expect(JSON.parse(String(calls[4].init.body))).toEqual({
+      verification_id: "ver-1",
+      verification_version: "v-1",
+      owner_subject: "sub/1",
+      expected_owner_revision: 0,
+      confirmed: true,
+      reason: "Claimed",
+    });
+    for (const c of [calls[1], calls[4]]) {
+      expect((c.init.headers as Record<string, string>)["X-Persona-CSRF"]).toBe("tok");
+    }
+  });
+
+  it.each([
+    {
+      lang: "zh-Hans",
+      unsupported: "这类会话不支持分享",
+      outdated: "这台电脑上的 Persona 需要更新",
+      offline: "电脑当前不可用",
+      mesh: "通过其他 hub 连接的电脑暂不支持分享",
+    },
+    {
+      lang: "en",
+      unsupported: "This kind of conversation can't be shared",
+      outdated: "Persona on this computer needs an update",
+      offline: "This computer is currently unavailable",
+      mesh: "connected through another hub",
+    },
+    {
+      lang: "ja",
+      unsupported: "この種類の会話は共有できません",
+      outdated: "このコンピューターの Persona の更新が必要です",
+      offline: "コンピューターは現在利用できません",
+      mesh: "別のハブ経由で接続されたコンピューター",
+    },
+  ])("maps sharing error codes to plain language in $lang", async ({ lang, unsupported, outdated, offline, mesh }) => {
+    await initI18n(lang, adminCatalog);
+    try {
+      expect(errorText(new AdminError(409, "raw", { code: "source_unsupported" }))).toContain(unsupported);
+      expect(errorText(new AdminError(409, "raw", { code: "source_incomplete" }))).toContain(unsupported);
+      expect(errorText(new AdminError(409, "raw", { code: "node_outdated" }))).toContain(outdated);
+      expect(errorText(new AdminError(503, "raw", { code: "machine_offline" }))).toContain(offline);
+      expect(errorText(new AdminError(409, "raw", { code: "mesh_machine_unsupported" }))).toContain(mesh);
+    } finally {
+      await initI18n("zh-Hans", adminCatalog);
     }
   });
 });
