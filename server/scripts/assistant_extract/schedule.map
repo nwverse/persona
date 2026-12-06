@@ -20,22 +20,31 @@
 # and the component keeps only a task execution's compatibility wait (WaitTaskExecution, TaskExecutionRequest), so
 # its Host has no device-call methods (on a replay, keep callDevice out of schedule_execution_wait.go in the
 # preparation instead); mergeJSONObject and settingBatchRevisionCAS, which only the schedule used, move into
-# schedule/schedule_cas.go and leave the root; TestReferenceOnlySilentRunMatchesItsOwnTurn moves into the component,
-# and silentRun and Task.promptRunID, which only it used from the root, are unexported again.
+# schedule/schedule_cas.go and leave the root. (silentRun and Task.promptRunID stay unexported: #23950 moved the root's
+# silent-run tests into scheduledrun, so nothing outside the component names them.)
 # Then, after the second review: nodeUpdateHandoffGraceOf, which only main.go and the root's test of the setting
 # call, goes back to the root (ownconfig.go; on a replay, take it out of schedule_execution_wait.go in the preparation
 # instead); turnPoll is the component's state (above); todo_source_answer.go calls schedulewatch.TaskEnded and
-# StartsBackground, and the schedule's one-line wrappers of them go; the four root test files the move left with one
-# test each (schedule_space_test.go, schedule_push_toolonly_test.go, schedule_missed_test.go, schedule_retry_test.go)
-# are folded into schedule_input_test.go, schedule_push_race_test.go, today_test.go and
-# schedule_recovery_retry_test.go.
+# StartsBackground, and the schedule's one-line wrappers of them go; three root test files the move left with one
+# test each (schedule_space_test.go, schedule_push_toolonly_test.go, schedule_missed_test.go) are folded into
+# schedule_input_test.go, schedule_push_race_test.go and today_test.go. schedule_retry_test.go stays: its test has a
+# fixed sleep over the file's sleep baseline since #23950, which sleep_ratchet.py reports on main.
+# Then, on the replay onto the base whose adapters hold the Service in a field (#23973): the preparation commits were
+# rebased; the move was replayed by running the codemod as it was at the move (it wrote the adapter as
+# struct{ *Service }) on the new preparation head and merging the move's hand edits onto its output three-way (the
+# hand edits being the move commit minus that codemod's output on the old preparation head), with these hand edits for
+# #23950's scheduled-run settlement, which moved with the files that hold it: scheduledRunTurnHost, the turn
+# watcher's adapter, asks h.s.host for TurnErrorTransient (the codemod wrote c.host, the component's receiver, in a
+# method whose c is a session), and the Host's ActiveExternalWatchWake gives the watch of the root's wake mark
+# (externalWatchWakeMark stays the root's); the later commits were cherry-picked, and scheduleHost got the field form
+# in a commit of its own. The codemod now writes that form itself, so a replay with it needs no such commit.
 #
 # What of the issue's first list (48 source files) stays in the root, and why. 26 of the list moved here (-set's 27th
 # file, schedule_cas.go, is the part of state_cas.go the preparation split off), and schedule_view_memo.go went with
 # the models (#23574). The 21 that stay are the root's side of the schedule's boundary, or a cluster of its own the
-# schedule reads or is read by, and moving it would widen the Host (assistant_extract report on the preparation's
-# head: the 27 files ask the root for 123 methods and 5 fields; with the 17 files of the last five groups below, 44
-# files, 188 and 16).
+# schedule reads or is read by, and moving it would widen the Host (assistant_extract report, with the -state above,
+# on this round's preparation head: the 27 files ask the root for 123 methods and 3 fields; with the 17 files of the
+# last five groups below, 44 files, 188 and 20; the groups' own numbers are the first round's).
 # - schedule_todo_evidence.go, schedule_direction_todos.go, schedule_ready.go, schedule_round_overlap.go: the root's
 #   side of the boundary the preparation drew, which the schedule asks through its Host: the linked to-do's own reads
 #   and its owner decision (validateScheduleTodo, scheduledTodoSnapshot, raiseScheduledTodo), a direction task's
@@ -61,10 +70,13 @@
 # Replaying on a newer main: redo the preparation commits there and run this map (do not rebase the move commit), then
 # check that `git diff -M --name-status <merge base>..HEAD` still shows every moved file as a rename (R), moving fewer
 # lines in a preparation commit where one falls under 50%, and run `python3 scripts/test/name_freezes.py moves` for the
-# domain baseline, as the models move did. schedule_todo.go has no margin: it is R050 (with -M51% git sees D and A),
-# and it is a rename that carries ScheduleTodoSnapshot and ScheduleTodoProgress. Its similarity falls with every base
-# line it loses, and the helpers the preparation moved into it from schedule_todo_evidence.go hold it up (without
-# them it is D and A even at 50%), so leave them there; edit nothing else in it, and check it first.
+# domain baseline, as the models move did. schedule_todo.go has the least margin, and it is a rename that carries
+# ScheduleTodoAssessment, ScheduleTodoSnapshot and ScheduleTodoProgress: R052 (git sees it moved up to -M52.8%), and
+# R050 (50.1%) before its eleven calls of the Host's log, language, zone and store read by the Service's names again
+# through the component's logf, lang, location and store (host.go). Its similarity falls with every base line it
+# loses, and the helpers the preparation moved into it from schedule_todo_evidence.go hold it up (without them it is
+# D and A even at 50%), so leave them there; edit nothing else in it, and check it first. delayed_waits.go (52.8%)
+# and schedule_dispatch.go (52.4%) come next.
 
 # The root's small helpers the schedule uses, copied into schedule/shared.go (each names the root file it copies).
 ident randomHex randomHex
