@@ -3,7 +3,6 @@ package assistant
 import (
 	"context"
 	"encoding/json"
-	"net/http"
 	"slices"
 	"strings"
 	"time"
@@ -36,7 +35,9 @@ func (s *Service) schedule() *schedule.Component {
 	if c := s.scheduleComponent.Load(); c != nil {
 		return c
 	}
-	s.scheduleComponent.CompareAndSwap(nil, schedule.New(scheduleHost{s, s}))
+	c := schedule.New(scheduleHost{s, s, s, s, s})
+	c.SetParkWake(s.listParkWakeOns, s.applyParkWakeOn)
+	s.scheduleComponent.CompareAndSwap(nil, c)
 	return s.scheduleComponent.Load()
 }
 
@@ -44,6 +45,9 @@ func (s *Service) schedule() *schedule.Component {
 // why).
 type scheduleHost struct {
 	platform.Base
+	platform.Routes
+	platform.SessionLookup
+	platform.Request
 	s *Service
 }
 
@@ -106,10 +110,6 @@ func (h scheduleHost) CrossSpaceDenied(ctx context.Context, callerSpace string, 
 	return h.s.crossSpaceDenied(ctx, callerSpace, targetSpace)
 }
 
-func (h scheduleHost) DecoratedSession(machine string, sid string) (proto.Session, bool) {
-	return h.s.decoratedSession(machine, sid)
-}
-
 func (h scheduleHost) DefaultPermissionMode(ctx context.Context) string {
 	return h.s.defaultPermissionMode(ctx)
 }
@@ -135,8 +135,6 @@ func (h scheduleHost) FanoutSenderWindow(sender string, now time.Time) map[strin
 func (h scheduleHost) GateRun(ctx context.Context, t schedule.Task) error { return h.s.gateRun(ctx, t) }
 
 func (h scheduleHost) HandedOver(id string) bool { return h.s.handedOver(id) }
-
-func (h scheduleHost) Handle(pattern string, fn http.HandlerFunc) { h.s.handle(pattern, fn) }
 
 func (h scheduleHost) HumanSentFirst(session string, text string, line string) bool {
 	return h.s.humanSentFirst(session, text, line)
@@ -224,10 +222,6 @@ func (h scheduleHost) NodeCall(ctx context.Context, machine string, method strin
 
 func (h scheduleHost) NodeLayer() bool { return h.s.nodeLayer() }
 
-func (h scheduleHost) NodeSession(machine string, id string) (proto.Session, bool) {
-	return h.s.nodeSession(machine, id)
-}
-
 func (h scheduleHost) NoteAsked(session string) { h.s.noteAsked(session) }
 
 func (h scheduleHost) NoteReportTurn(session string) { h.s.noteReportTurn(session) }
@@ -294,8 +288,6 @@ func (h scheduleHost) RedrawPageOffer(ctx context.Context, p *db.AssistantPageRo
 	h.s.viewsComp().RedrawPageOffer(ctx, p, v)
 }
 
-func (h scheduleHost) RequestLang(r *http.Request) i18n.Lang { return h.s.requestLang(r) }
-
 func (h scheduleHost) RetargetFormerMainTask(ctx context.Context, t *schedule.Task, run *schedule.ScheduleRun) {
 	h.s.retargetFormerMainTask(ctx, t, run)
 }
@@ -333,6 +325,7 @@ func (h scheduleHost) SessionsMuted(ctx context.Context, machine string) ([]prot
 func (h scheduleHost) SettingsMachineID(ctx context.Context) string {
 	return h.s.settingsMachineID(ctx)
 }
+func (h scheduleHost) SettingsMain(ctx context.Context) string { return h.s.settings(ctx).Main }
 
 func (h scheduleHost) SignalScheduledTodoSaveFailed(task schedule.Task, run schedule.ScheduleRun, detail string) {
 	h.s.signalScheduledTodoSaveFailed(task, run, detail)
@@ -412,9 +405,7 @@ func (h scheduleHost) WriteRoutineContributionNotice(run schedule.ScheduleRun, t
 func (scheduleHost) AgentState(sess proto.Session, seenAt time.Time) string {
 	return agentState(sess, seenAt)
 }
-func (scheduleHost) AnswerLanguage(locale string) string { return answerLanguage(locale) }
-func (scheduleHost) DecorateLimit(sess *proto.Session)   { decorateLimit(sess) }
-func (scheduleHost) HandoffLine(id string) string        { return handoffLine(id) }
+func (scheduleHost) DecorateLimit(sess *proto.Session) { decorateLimit(sess) }
 func (scheduleHost) LimitContinueAt(reset, now time.Time) time.Time {
 	return limitContinueAt(reset, now)
 }
@@ -426,9 +417,7 @@ func (scheduleHost) NewGuestSessionID() string                     { return newG
 func (scheduleHost) NextFanoutSlot(actual map[string]time.Time, waits []schedule.DelayedWait, sender, excludeID string, beforeAt, now time.Time) time.Time {
 	return nextFanoutSlot(actual, waits, sender, excludeID, beforeAt, now)
 }
-func (scheduleHost) NodeDelivered(err error) string { return nodeDelivered(err) }
 func (scheduleHost) PageWriteError(err error) error { return views.PageWriteError(err) }
-func (scheduleHost) ProfileRefused(err error) bool  { return profileRefused(err) }
 func (scheduleHost) ProviderRecoveryAt(raw, decorated proto.Session, text string, anchor, now time.Time) (time.Time, bool) {
 	return providerRecoveryAt(raw, decorated, text, anchor, now)
 }
@@ -439,35 +428,17 @@ func (scheduleHost) SameTurn(c proto.Session, turnAt time.Time) bool { return sa
 func (scheduleHost) SendUnknown(err error) bool                      { return sendUnknown(err) }
 func (scheduleHost) SessionTurnErrorCode(c proto.Session) string     { return sessionTurnErrorCode(c) }
 func (scheduleHost) SignedOut(c proto.Session) bool                  { return signedOut(c) }
-func (scheduleHost) SilentTurnErrorIn(l i18n.Lang) string            { return silentTurnErrorIn(l) }
-func (scheduleHost) SkillReferenceError() error                      { return skillReferenceError() }
 func (scheduleHost) StateWithBackground(host string, sess proto.Session) (string, bool) {
 	return stateWithBackground(host, sess)
 }
 func (scheduleHost) TurnErrorCode(text string) string        { return turnErrorCode(text) }
 func (scheduleHost) TurnErrorTransient(c proto.Session) bool { return turnErrorTransient(c) }
-func (scheduleHost) Unsupported(err error) bool              { return unsupported(err) }
-func (scheduleHost) UsageLimitReset(sess proto.Session) (time.Time, bool) {
-	return usageLimitReset(sess)
-}
 func (scheduleHost) WithTaskViewMemo(ctx context.Context) context.Context {
 	return withTaskViewMemo(ctx)
 }
-func (scheduleHost) FullRole(r *http.Request) bool { return fullRole(r) }
-
-func (scheduleHost) WithoutContext(text string) string { return withoutContext(text) }
-func (scheduleHost) MaxSettingCASAttempts() int        { return maxSettingCASAttempts }
-func (scheduleHost) MeetingProfile() string            { return meetingProfile }
-func (scheduleHost) SettingCardWait() time.Duration    { return settingCardWait }
-func (scheduleHost) TitleTask() string                 { return titleTask }
-func (scheduleHost) HandoffTurnMost() int              { return handoffTurnMost }
-func (scheduleHost) ErrNotReady() error                { return errNotReady }
-func (scheduleHost) CardBriefFallback() string         { return cardBriefFallback }
-func (scheduleHost) CardScheduleFailed() string        { return cardScheduleFailed }
-func (scheduleHost) CardScheduleLimitRetry() string    { return cardScheduleLimitRetry }
-func (scheduleHost) CardScheduleRecovered() string     { return cardScheduleRecovered }
-func (scheduleHost) CardScheduleSkipped() string       { return cardScheduleSkipped }
-func (scheduleHost) CardScheduleStreak() string        { return cardScheduleStreak }
+func (scheduleHost) SettingCardWait() time.Duration { return settingCardWait }
+func (scheduleHost) TitleTask() string              { return titleTask }
+func (scheduleHost) ErrNotReady() error             { return errNotReady }
 
 // managerCardsOf is how many cards the fleet holds for machine's session id; only is false when one of them is not a
 // managerOwnedQuestion.
