@@ -1132,6 +1132,11 @@ func TestDomainMovedExports(t *testing.T) {
 	zedMoved := merged(moved, map[string]string{"internal/iphonectl/part/z.go": "package part\n\n// Zed is an open PR's.\n" +
 		"type Zed struct{ Name string }\n"})
 	unexportedA := tree("package part\n\ntype a struct{ Name string }\n\ntype w struct{ n int }\n", exportedB, nil)
+	const kay = "internal/iphonectl app-named-primitive Kay #8\n"
+	const kayLines = "internal/iphonectl/part app-exported-record 5\n" + zedPart +
+		"internal/iphonectl/part app-named-primitive Kay #8\n" + coreLines
+	kayMoved := merged(zedMoved, map[string]string{"internal/iphonectl/part/k.go": "package part\n\n// Kay is an open PR's.\n" +
+		"type Kay string\n"})
 	for _, c := range []struct {
 		name  string
 		files map[string]string
@@ -1161,6 +1166,10 @@ func TestDomainMovedExports(t *testing.T) {
 		// So does one the merge base keeps for a package of the group other than its first, before that package exists.
 		{"a waiting allowance of another package of the group", zedMoved, baseOf(t, old, undeclared, edges,
 			"internal/iphonectl app-exported-record 2\n"+zedPart+coreLines, moves...), zedLines, 3, domainrules.GroupCarry{
+			Packages: group, Rise: 3, Exported: exported, Count: 6, Held: 6, New: []string{"Zed"}}},
+		// An allowance of another rule gives the count no room: Kay, a named primitive the merge adds, takes its own.
+		{"a waiting allowance of another rule", kayMoved, baseOf(t, old, undeclared, edges,
+			"internal/iphonectl app-exported-record 2\n"+zed+kay+coreLines, moves...), kayLines, 3, domainrules.GroupCarry{
 			Packages: group, Rise: 3, Exported: exported, Count: 6, Held: 6, New: []string{"Zed"}}},
 	} {
 		got := carries(c.files, c.base, c.lines)
@@ -1267,13 +1276,18 @@ func TestDomainMovedExports(t *testing.T) {
 }
 
 // git's renames as TestDomainLayers and scripts/ci/changed_ratchets.py read them: -z output, a path outside ASCII as
-// it is, only renames under server/.
+// it is, only renames under server/. The files the change touched are read from -z output too, a path with a space,
+// tab or byte outside ASCII whole.
 func TestDomainRenames(t *testing.T) {
 	out := "M\x00server/a.go\x00R100\x00server/internal/x/\u00e9.go\x00server/internal/y/\u00e9.go\x00R087\x00web/a.ts\x00" +
 		"server/b.go\x00C100\x00server/c.go\x00server/d.go\x00A\x00server/e.go\x00R100\x00server/f g.go\x00server/h/f g.go\x00"
 	want := [][2]string{{"internal/x/\u00e9.go", "internal/y/\u00e9.go"}, {"f g.go", "h/f g.go"}}
 	if got := domainRenames(out); !slices.Equal(got, want) {
 		t.Errorf("domainRenames: %q, want %q", got, want)
+	}
+	paths := []string{"server/a b.go", "server/t\tab.go", "server/\u00e9.go", "server/\"q\".go"}
+	if got := domainPaths(strings.Join(paths, "\x00") + "\x00"); !slices.Equal(got, paths) {
+		t.Errorf("domainPaths: %q, want %q", got, paths)
 	}
 }
 

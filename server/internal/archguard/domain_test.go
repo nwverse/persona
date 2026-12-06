@@ -238,8 +238,8 @@ func domainBase(t *testing.T, lists domainrules.Lists, mergeBase string, moves [
 		texts[i] = string(text)
 	}
 	changed, gone := map[string]string{}, map[string]bool{}
-	touched := strings.Fields(domainGit(t, "diff", "--name-only", "--no-renames", mergeBase, "--", "."))
-	untracked := strings.Fields(domainGit(t, "ls-files", "--others", "--exclude-standard", "--full-name", "--", "."))
+	touched := domainPaths(domainGit(t, "diff", "--name-only", "--no-renames", "-z", mergeBase, "--", "."))
+	untracked := domainPaths(domainGit(t, "ls-files", "--others", "--exclude-standard", "--full-name", "-z", "--", "."))
 	var tracked []string
 	for _, path := range append(touched, untracked...) {
 		rel, ok := strings.CutPrefix(path, "server/")
@@ -278,8 +278,21 @@ func domainBase(t *testing.T, lists domainrules.Lists, mergeBase string, moves [
 	}
 }
 
+// domainPaths is the paths in git's -z output of names: with -z git writes every path as it is, where it would quote
+// one with a tab, quote or byte outside ASCII, and no space splits one, so no .go file the change touched is missed.
+func domainPaths(out string) []string {
+	var paths []string
+	for _, p := range strings.Split(out, "\x00") {
+		if p != "" {
+			paths = append(paths, p)
+		}
+	}
+	return paths
+}
+
 // gitBlobs is the text of each path (from the repository's root) at revision, read in one git cat-file --batch, so a
-// change of many files costs one process; a path the revision does not have has no entry.
+// change of many files costs one process; a path the revision does not have has no entry. A path with a newline, which
+// the batch cannot ask for, fails the test.
 func gitBlobs(t *testing.T, revision string, paths []string) map[string]string {
 	t.Helper()
 	out := map[string]string{}
@@ -288,6 +301,9 @@ func gitBlobs(t *testing.T, revision string, paths []string) map[string]string {
 	}
 	var in strings.Builder
 	for _, p := range paths {
+		if strings.Contains(p, "\n") {
+			t.Fatalf("git cat-file --batch at %s cannot read %q, a path with a newline: rename it", revision, p)
+		}
 		in.WriteString(revision + ":" + p + "\n")
 	}
 	cmd := exec.Command("git", "-C", serverDir, "cat-file", "--batch")
