@@ -26,8 +26,10 @@ final class CardActionsShots: XCTestCase {
 
     private var hub: String { ProcessInfo.processInfo.environment["PERSONA_CARD_SHOTS_HUB"]! }
 
-    @MainActor private func launch(_ args: [String]) {
+    /// `prepare`: mock switches to set after the reset and before the app starts (`/mock/…` paths).
+    @MainActor private func launch(_ args: [String], prepare: [String] = []) {
         _ = try? Data(contentsOf: URL(string: hub + "/mock/reset")!)
+        for path in prepare { _ = try? Data(contentsOf: URL(string: hub + path)!) }
         app = XCUIApplication()
         let pair = "persona://pair?url=" + hub.addingPercentEncoding(withAllowedCharacters: .alphanumerics)! + "&token=mock"
         app.launchArguments = ["-pairURL", pair, "-ui.scheme", "system", "-openChatsFresh", "YES", "-ui.questionCardHeight", ""] + args
@@ -117,10 +119,8 @@ final class CardActionsShots: XCTestCase {
 
     /// An independent session review's report past its first lines (MOCK_AGENT_REVIEW): its fold, closed and open.
     @MainActor func testSessionReviewFold() {
-        _ = try? Data(contentsOf: URL(string: hub + "/mock/agent-review?reset=1")!)
         launch(["-app.tab", "chats", "-dev.openChat", "macbook/a1f3c2d4-0000-4000-8000-000000000006", "-tab", "dev",
-                "-openAgentsFresh", "YES"])
-        _ = try? Data(contentsOf: URL(string: hub + "/mock/agent-review?state=card")!)
+                "-openAgentsFresh", "YES"], prepare: ["/mock/agent-review?reset=1", "/mock/agent-review?state=card"])
         let report = app.descendants(matching: .any)["session-review-card.report"].firstMatch
         XCTAssertTrue(report.waitForExistence(timeout: 30), app.debugDescription)
         settle(2)
