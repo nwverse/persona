@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
@@ -384,7 +386,7 @@ func (s *Service) a2aDeliver(ctx context.Context, st a2aStore, t *a2aTask, i int
 	}
 	allowSubagent := t.Launch != nil && t.target() == to
 	assistantWake := a2aAssistantWakeAllowed(sess, t, to)
-	resume := !assistantWake && e.Kind != "message" && a2aResumeAllowed(sess, allowSubagent, a2aOwnSource(t, to))
+	resume := !assistantWake && e.Kind != "message" && a2aResumeAllowed(sess, allowSubagent)
 	if !assistantWake && !resume && (!a2aTaskSendable(sess, t, to) || !a2aIdle(sess)) {
 		s.a2aHoldInTurn(ctx, t, i, to, from, sess)
 		if reason := a2aCannotDeliverReason(sess, e.Kind == "message"); reason != "" {
@@ -489,15 +491,11 @@ func (s *Service) a2aDeliver(ctx context.Context, st a2aStore, t *a2aTask, i int
 	return true, s.a2aSendNode(ctx, st, t.ID, e.Seq, to, "session.a2a.send", params)
 }
 
-// a2aResumeAllowed: a reply or status may wake stopped session sess. ownSource: sess started the task itself, so a
-// conversation in a space may be woken for it (a2aSpaceSourceVisible).
-func a2aResumeAllowed(sess proto.Session, allowSubagent, ownSource bool) bool {
+// a2aResumeAllowed: a reply or status may wake stopped session sess.
+func a2aResumeAllowed(sess proto.Session, allowSubagent bool) bool {
 	visible := a2aDiscoverable(sess)
 	if allowSubagent {
 		visible = a2aEndpointVisible(sess)
-	}
-	if ownSource && a2aSpaceSourceVisible(sess) {
-		visible = true
 	}
 	if sess.Status != proto.StatusOffline || !visible || sess.Capabilities == nil {
 		return false
@@ -605,7 +603,7 @@ func (s *Service) a2aSessionExecutable(ctx context.Context, machine string, sess
 // starts with its MCP tools) (#13893).
 func (s *Service) a2aLaunchExecutable(ctx context.Context, dev Device, params map[string]any) string {
 	asked, _ := params["host"].(string)
-	if agentStartHost(dev, asked) != "" {
+	if models.AgentStartHost(dev, asked) != "" {
 		return ""
 	}
 	launcher, _ := params["launcher"].(string)
@@ -613,14 +611,14 @@ func (s *Service) a2aLaunchExecutable(ctx context.Context, dev Device, params ma
 	if launcher == "" || launcher == "claude" || proto.IsExternalLauncher(launcher) {
 		return ""
 	}
-	if m, ok := s.managedNamed(ctx, launcher); ok {
+	if m, ok := s.models().ManagedNamed(ctx, launcher); ok {
 		if m.AgentType() == "claude" || m.AgentType() == "agy" {
 			return ""
 		}
 		return s.nodeExecutable(ctx, dev.ID)
 	}
 	if fit, ok := s.a2aLaunchAgent(ctx, dev.ID, launcher); ok {
-		if !isTerminalLauncherSource(fit.source, fit.agent) || fit.agent == "claude" {
+		if !models.IsTerminalLauncherSource(fit.Source, fit.Agent) || fit.Agent == "claude" {
 			return ""
 		}
 		return s.nodeExecutable(ctx, dev.ID)
@@ -631,39 +629,39 @@ func (s *Service) a2aLaunchExecutable(ctx context.Context, dev Device, params ma
 	return s.nodeExecutable(ctx, dev.ID)
 }
 
-func (s *Service) a2aLaunchAgent(ctx context.Context, machine, launcher string) (startAgent, bool) {
-	normalize := func(fit startAgent) startAgent {
-		if fit.snapshot == "" && fit.agent == "claude" && (proto.IsWorkAgentType(launcher) || proto.IsNoModeAgentType(launcher)) {
-			fit.agent = launcher
+func (s *Service) a2aLaunchAgent(ctx context.Context, machine, launcher string) (models.StartAgent, bool) {
+	normalize := func(fit models.StartAgent) models.StartAgent {
+		if fit.Snapshot == "" && fit.Agent == "claude" && (proto.IsWorkAgentType(launcher) || proto.IsNoModeAgentType(launcher)) {
+			fit.Agent = launcher
 		}
 		return fit
 	}
-	lctx, cancel := context.WithTimeout(withUnhidden(ctx, launcher), min(agentStartListTimeout, time.Second))
+	lctx, cancel := context.WithTimeout(models.WithUnhidden(ctx, launcher), min(agentStartListTimeout, time.Second))
 	defer cancel()
-	if list, known := s.launchersHere(lctx, machine); known {
+	if list, known := s.models().LaunchersHere(lctx, machine); known {
 		discovered := make([]ConfiguredLauncher, 0, len(list))
 		for _, l := range list {
 			discovered = append(discovered, ConfiguredLauncher{Launcher: l})
 		}
 		overrides := s.hello(ctx).Models.Launchers[machine]
-		if fit := configuredStartAgentLookup(discovered, overrides)(launcher); fit != (startAgent{}) {
+		if fit := models.ConfiguredStartAgentLookup(discovered, overrides)(launcher); fit != (models.StartAgent{}) {
 			return normalize(fit), true
 		}
 	}
-	if fit := s.lastSeenAgent(ctx, machine, launcher); fit != (startAgent{}) {
+	if fit := s.models().LastSeenAgent(ctx, machine, launcher); fit != (models.StartAgent{}) {
 		return normalize(fit), true
 	}
-	if l, ok := s.configuredLauncher(ctx, machine, launcher); ok && l.Source != proto.ExternalLauncherSource {
-		fit := launcherStartAgent(l)
-		if fit.agent == "" {
-			fit.agent = cmp.Or(l.Agent, "claude")
+	if l, ok := s.models().ConfiguredLauncher(ctx, machine, launcher); ok && l.Source != proto.ExternalLauncherSource {
+		fit := models.LauncherStartAgent(l)
+		if fit.Agent == "" {
+			fit.Agent = cmp.Or(l.Agent, "claude")
 			if l.Agent == "" && (launcher == "codex" || proto.IsWorkAgentType(launcher) || proto.IsNoModeAgentType(launcher)) {
-				fit.agent = launcher
+				fit.Agent = launcher
 			}
 		}
 		return fit, true
 	}
-	return startAgent{}, false
+	return models.StartAgent{}, false
 }
 
 func a2aKnownRuntimeLauncher(name string) bool {
@@ -713,45 +711,45 @@ func (s *Service) a2aLaunch(ctx context.Context, st a2aStore, t *a2aTask) error 
 	first := *e
 	from := t.source()
 	lang := string(s.lang(ctx))
-	request := map[string]any{"cwd": t.Launch.CWD, "launcher": t.Launch.Launcher, "session_id": sid,
+	launchCopy := *t.Launch
+	request := map[string]any{"cwd": launchCopy.CWD, "session_id": sid,
 		"client_msg_id":  a2aDeliveryID(taskID, 1),
-		"message_source": a2aMessageSource(from), "permission_mode": permMode}
-	t.Launch.Run.lay(request) // a tier's launcher, model, effort and speed; never its permission mode (agent_presets.go)
+		"message_source": a2aMessageSource(from)}
 	go func() {
 		ctx, cancel := context.WithTimeout(s.runCtx(), agentStartTimeout)
 		defer cancel()
-		var out struct{ Session proto.Session }
-		err := s.applyModel(ctx, "agent.new", request)
-		if err == nil {
-			err = s.holdFamilyModel(ctx, dev, request) // never a bare "gemini" to the node (launcher_model_fit.go)
+		var resolved assistantwire.ResolvedLaunchWire
+		var err error
+		if launchCopy.Resolved != nil {
+			resolved = *launchCopy.Resolved
+		} else {
+			resolved, _, err = s.models().ResolveLaunch(ctx, models.LaunchResolveReq{
+				Draft: assistantwire.LaunchDraftInput{
+					Machine: mid, Workdir: launchCopy.CWD, Branch: launchCopy.Branch, Preset: launchCopy.Tier,
+					Runtime: launchCopy.Runtime, Channel: launchCopy.Channel, Launcher: launchCopy.Launcher, Model: launchCopy.Model,
+					Effort: launchCopy.Effort, Speed: launchCopy.Speed, Capability: launchCopy.Capability, LegacyPermissionMode: permMode,
+				},
+				DraftFn: launchadapt.DraftFromA2ASend, Target: &dev,
+				IgnorePresetPermission: true, AllowUnlistedExplicitLauncher: true, AllowManagedAgyReadonly: true,
+				Caller: assistantwire.LaunchCallerInput{Ceiling: "full", ParentMachine: from.Machine, ParentSession: from.Session, Outbound: "allowed"},
+			})
 		}
-		companion := false
-		if err == nil {
-			// Where it starts is decided as it goes out, with what the computer runs now (start_host.go): an agy
-			// launcher on its companion, and a read-only start a pane cannot hold refused here, not by the node.
-			companion, err = s.agentStartedHost(ctx, dev, request)
-		}
+		var started proto.Session
 		definite := err != nil
 		if err == nil {
+			s.models().ApplyResolvedToParams(ctx, resolved, request)
 			request["prompt"] = a2aPrompt(&taskSnap, &first, from, lang, s.a2aLaunchExecutable(ctx, dev, request))
-			start := func() error {
-				return s.call(context.WithValue(ctx, placementTaskKey{}, taskID), mid, DeviceSessionStart, request, &out)
-			}
-			err = start()
-			if companionAway(err, companion) && request["permission_mode"] != "plan" {
-				// The companion went away before the start reached it: nothing ran, and a writable start opens in the
-				// default host. A read-only one fails with the node's reason: no pane holds it read-only. The first
-				// prompt may name the terminal executable, which depends on the host, so it is written again.
-				delete(request, "host")
-				request["prompt"] = a2aPrompt(&taskSnap, &first, from, lang, s.a2aLaunchExecutable(ctx, dev, request))
-				s.logf("A2A launch %s: the Antigravity companion is not connected on %s; starting in its default host", taskID, mid)
-				err = start()
-			}
+			started, err = s.startResolved(context.WithValue(ctx, placementTaskKey{}, taskID), resolved, request, launchCustodyMeta{
+				ParentMachine: from.Machine,
+				ParentSession: from.Session,
+				Origin:        proto.SubagentOriginA2A,
+				A2ATaskID:     taskID,
+			})
 			definite = err != nil && !startResultUnknown(err) && !sendUnknown(err)
 		}
 		keep, stop := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer stop()
-		if out.Session.SessionID == "" && !definite {
+		if started.SessionID == "" && !definite {
 			_ = s.a2aReceipt(keep, st, taskID, 1, a2aUncertain)
 			return
 		}
@@ -761,33 +759,13 @@ func (s *Service) a2aLaunch(ctx context.Context, st a2aStore, t *a2aTask) error 
 		}
 		t, readErr := decodeA2A(st.A2AGet(keep, taskID))
 		if readErr == nil && t != nil && t.Launch.Pending && !a2aTerminal(t.State) {
-			if err := s.a2aLaunched(keep, st, t, out.Session, definite, why); err != nil {
+			if err := s.a2aLaunched(keep, st, t, started, definite, why); err != nil {
 				s.logf("A2A launch %s: %v", taskID, err)
 			}
 		}
 		s.a2aSignal()
 	}()
 	return nil
-}
-
-// a2aLaunchCheck refuses a new a2a_send launch on computer to.Machine before anything is asked or recorded when it
-// would start read-only where its launcher cannot be held read-only (agentStartedHost, on the start as a2aLaunch will
-// send it). A launch a2aStart refuses anyway is not looked at, and neither is one whose launcher Model configuration
-// cannot give now: a2aLaunch records why that one did not start. A retry by message_id is not checked again:
-// a2aStart answers it.
-func (s *Service) a2aLaunchCheck(ctx context.Context, cfg assistantwire.A2AConfig, to a2aRef, contextID string, launch *a2aLaunch) error {
-	dev, ok := s.machineByName(ctx, to.Machine)
-	if to.Session != "" || contextID != "" || !ok || dev.ID != to.Machine || !s.a2aMachineAllowed(ctx, cfg, to.Machine) ||
-		!cfg.LaunchAllowed() {
-		return nil // a2aStart refuses it
-	}
-	probe := map[string]any{"launcher": launch.Launcher, "permission_mode": cmp.Or(strings.TrimSpace(launch.PermissionMode), "plan")}
-	launch.Run.lay(probe) // the tier's launcher and model, as the start lays them on its own request
-	if s.applyModel(ctx, "agent.new", probe) != nil {
-		return nil
-	}
-	_, err := s.agentStartedHost(ctx, dev, probe)
-	return err
 }
 
 // a2aNotStarted is the failed status of a launch that did not start: why, when that is known (the node's or the

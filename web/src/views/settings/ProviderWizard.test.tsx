@@ -9,6 +9,7 @@ vi.hoisted(() => {
   globalThis.ResizeObserver ??= class { observe() {} unobserve() {} disconnect() {} } as unknown as typeof ResizeObserver;
   window.matchMedia ??= ((query: string) => ({ matches: false, media: query, onchange: null, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {}, dispatchEvent: () => false })) as typeof window.matchMedia;
 });
+import { t } from "../../i18n";
 import { forgetProviderNames, loadProviderNames } from "../../lib/provider-names";
 import type { ProviderView } from "../../lib/providers";
 import { resetReadiness, type Readiness } from "../../lib/readiness";
@@ -28,6 +29,8 @@ let testOK = true;
 // set: what the hub's key test answers instead (a region block, #4526)
 let testAnswer: Record<string, unknown> | null = null;
 let discovered: Record<string, unknown>[] = [];
+// set: the discover mock answers 200 with a partial model list plus an error (pagination failure, #22753)
+let discoverError: string | null = null;
 let readiness: Readiness | null = null;
 // set: readiness answers only once it resolves (a node self-check can take seconds)
 let readinessGate: Promise<void> | null = null;
@@ -45,7 +48,7 @@ function hub(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
   calls.push({ method, path, body });
   if (path.endsWith("/assistant/readiness")) return (readinessGate ?? Promise.resolve()).then(() => (readiness ? json(readiness) : json({ error: "not found" }, 404)));
   if (path.endsWith("/launchers/presets")) return Promise.resolve(json({ presets }));
-  if (path.endsWith("/launchers/discover")) return Promise.resolve(json({ models: discovered }));
+  if (path.endsWith("/launchers/discover")) return Promise.resolve(json(discoverError ? { models: discovered, error: discoverError } : { models: discovered }));
   if (path.endsWith("/launchers/test") && testAnswer) return Promise.resolve(json(testAnswer));
   if (path.endsWith("/launchers/test")) return Promise.resolve(json(testOK ? { ok: true, ms: 321, model: "glm-x" } : { ok: false, ms: 80, model: "glm-x", error: "Key 不对（401）" }));
   // a gateway typed by hand: named as the hub would (#5029)
@@ -94,6 +97,7 @@ beforeEach(() => {
   testOK = true;
   testAnswer = null;
   discovered = [];
+  discoverError = null;
   readiness = null;
   readinessGate = null;
   resetReadiness();
@@ -673,7 +677,7 @@ describe("ProviderWizard names", () => {
     const scrolled: Element[] = [];
     Element.prototype.scrollIntoView = function (this: Element) { scrolled.push(this); };
     await custom();
-    const id = field("启动 ID")!;
+    const id = field(t("settings-providerwizard.startup_id"))!;
     const url = urlInput();
     expect(id.getAttribute("aria-invalid")).toBeNull();
     expect(url.getAttribute("aria-invalid")).toBeNull();
@@ -711,7 +715,7 @@ describe("ProviderWizard names", () => {
     autoName();
     await custom();
     expect(button("更多选项")!.getAttribute("aria-expanded")).toBe("false");
-    expect(field("启动 ID")).toBeNull();
+    expect(field(t("settings-providerwizard.startup_id"))).toBeNull();
     const display = field("显示名称")!;
     expect(display.className).not.toContain("font-mono");
     expect(note(display)).toBe("选择供应商时将统一显示此名称，支持任意语言。");
@@ -733,7 +737,7 @@ describe("ProviderWizard names", () => {
   it("still asks an older hub's gateway for the startup ID, right under the display name", async () => {
     await custom();
     expect(button("更多选项")).toBeUndefined();
-    const id = field("启动 ID")!;
+    const id = field(t("settings-providerwizard.startup_id"))!;
     expect(id.placeholder).toBe("例如：my_gateway");
     type(field("显示名称")!, "Team relay");
     connect();
@@ -753,19 +757,19 @@ describe("ProviderWizard names", () => {
     await custom();
     connect();
     act(() => button("更多选项")!.click());
-    const id = field("启动 ID")!;
+    const id = field(t("settings-providerwizard.startup_id"))!;
     expect(id.placeholder).toBe("留空自动生成");
     expect(id.getAttribute("aria-invalid")).toBeNull();
-    expect(note(id)).toBe("仅支持字母、数字、_ 和 -。启动命令、Agent 预设和模型配置都会引用此 ID，添加后不可更改。");
+    expect(note(id)).toBe(t("settings-providerwizard.startup_id_hint"));
     type(id, "1 bad");
     expect(id.getAttribute("aria-invalid")).toBe("true");
     expect(note(id)).toBe("启动 ID 仅支持字母、数字、_ 和 -，且须以字母或 _ 开头");
     act(() => button("更多选项")!.click());
     expect(button("更多选项")!.getAttribute("aria-expanded")).toBe("false");
     act(() => button("下一步")!.click());
-    expect(note(field("启动 ID")!)).toBe("启动 ID 仅支持字母、数字、_ 和 -，且须以字母或 _ 开头");
+    expect(note(field(t("settings-providerwizard.startup_id"))!)).toBe("启动 ID 仅支持字母、数字、_ 和 -，且须以字母或 _ 开头");
     expect(button("更多选项")!.getAttribute("aria-expanded")).toBe("true");
-    expect(document.activeElement).toBe(field("启动 ID"));
+    expect(document.activeElement).toBe(field(t("settings-providerwizard.startup_id")));
     expect(addModelInput()).toBeNull();
   });
 
@@ -797,10 +801,10 @@ describe("ProviderWizard names", () => {
     const display = field("显示名称")!;
     expect(display.value).toBe("Team relay");
     act(() => button("更多选项")!.click());
-    const id = field("启动 ID")!;
+    const id = field(t("settings-providerwizard.startup_id"))!;
     expect(id.disabled).toBe(true);
     expect(id.value).toBe("gw");
-    expect(note(id)).toBe("不可修改：电脑上的启动命令、Agent 预设和模型配置都会引用此 ID。");
+    expect(note(id)).toBe(t("settings-providerwizard.startup_id_fixed"));
     // cleared, it shows the ID again
     type(display, "");
     expect(display.placeholder).toBe("gw");
@@ -823,7 +827,7 @@ describe("ProviderWizard names", () => {
     act(() => button("更多选项")!.click());
     const display = field("显示名称")!;
     expect(display.placeholder).toBe("智谱 GLM");
-    expect(field("启动 ID")!.placeholder).toBe("留空自动生成");
+    expect(field(t("settings-providerwizard.startup_id"))!.placeholder).toBe("留空自动生成");
     type(display, "团队的 GLM");
     type(keyInput(), "sk-test-123456");
     await waitAutoTest();
@@ -922,5 +926,32 @@ describe("ProviderWizard with many models", () => {
     const put = calls.find((c) => c.method === "PUT")!;
     expect(put.body).toMatchObject({ model: "gw-model-05" });
     expect((put.body!.models as { id: string }[]).map((m) => m.id)).toEqual(["m1", "gw-model-05"]);
+  });
+
+  it("prunes saved catalog rows a fresh discovery no longer reports while keeping the bound default and a persisted hand-typed row (#22753)", async () => {
+    // `hand-typed` carries the persisted manual provenance (the wire field the wizard restores on open);
+    // it is absent from the new report and is not a binding slot, so only the marker keeps it.
+    const existing: ProviderView = { ...saved, model: "m1", models: [{ id: "m1" }, { id: "stale-old" }, { id: "hand-typed", manual: true }] };
+    discovered = [{ id: "m1" }, { id: "new-live" }];
+    act(() => root.render(<><ProviderWizard existing={existing} onClose={() => {}} onSaved={() => {}} /><Toasts /></>));
+    await flush();
+    await act(async () => button("获取模型列表")!.click());
+    await flush();
+    act(() => button("下一步")!.click());
+    await flush();
+    expect(rows()).toEqual(["m1", "hand-typed", "new-live"]);
+  });
+
+  it("keeps saved rows when discovery answers with a partial list and an error (#22753)", async () => {
+    discoverError = "pagination failed partway";
+    const existing: ProviderView = { ...saved, model: "m1", models: [{ id: "m1" }, { id: "stale-old" }] };
+    discovered = [{ id: "m1" }];
+    act(() => root.render(<><ProviderWizard existing={existing} onClose={() => {}} onSaved={() => {}} /><Toasts /></>));
+    await flush();
+    await act(async () => button("获取模型列表")!.click());
+    await flush();
+    act(() => button("下一步")!.click());
+    await flush();
+    expect(rows()).toEqual(["m1", "stale-old"]);
   });
 });

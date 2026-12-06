@@ -361,6 +361,29 @@ a pinned task with a healthy recommended computer, the task's supervisor receive
 reason and recommendation. The queue keeps retrying. After 10 refusals or 30 minutes the start fails with the last
 reason. A refused `agent_start` tool call is answered immediately.
 
+A start that a runtime refuses because it has no room right now waits in the same queue (#23413,
+`server/internal/assistant/runtime_busy_queue.go`). These are the Antigravity companion's `agy_pool_full` (its shared
+worker pool is at `PERSONA_AGY_SHARED_MAX`), `agy_upgrading` and `agy_cold_start_timeout`, and any other coded
+`session.start` refusal whose data says both `"delivered": "none"` and `"retryable": true` (a cancelled start is not
+one). Nothing ran on the computer, so a later start cannot open a second Agent. The task stays open, its card reads
+as waiting with the reason, its supervisor is not woken and the stuck watch treats it as starting. The queue loop starts
+it again on the next minute sweep until it starts. The admission queue's 10 attempts and 30 minutes do not apply: the
+wait is bounded by `runtime_busy_max_wait_minutes` in `assistant.admission` (one hour by default, a positive number of
+minutes, changed through the same approval card), counted from the first busy refusal. Only past that bound does the
+start fail, with the ordinary receipt, supervisor signal and escalation. A non-retryable refusal such as
+`agy_incompatible` still fails at once.
+
+The gate also reads the runtimes' worker pools before it dispatches (#23413). A runtime that runs sessions in a
+bounded pool (the Antigravity companion's shared pool) reports its limit, busy and waiting counts to the node
+(`runtime.pools`, [protocol.md](../protocol/protocol.md) "Runtime ↔ node"), which sends them in its metrics sample
+(`runtime_pools`). A start whose launcher belongs to a pool with `busy + waiting >= limit` is refused at the gate with
+"The Agent runtime for launcher … is already running as many tasks as it can": a flexible task may move to another
+computer, otherwise it waits in the admission queue and starts on the first sweep after the pool reports a free slot.
+That wait shares the busy-runtime budget above (`runtime_busy_max_wait_minutes`, one stretch whether the gate or the
+runtime held the task back), not the 10 attempts and 30 minutes. The reading is at most one metrics sample old (10
+seconds), so a start can still race the last slot; the runtime's own `agy_pool_full` then queues it as above. An older
+node or runtime reports no pools and the line is skipped.
+
 **Launcher groups** (#9674) cap tasks across launchers that draw on one shared resource, such as one subscription account pool behind several
 Claude Code compatible launchers, while other launchers stay free. Off by default: without `launcher_groups` no launcher line applies. Each
 group names its launchers exactly (an agent kind cannot tell a pooled launcher from a compatible one that is not) and one cap; a launcher

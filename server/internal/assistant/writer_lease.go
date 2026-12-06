@@ -35,12 +35,6 @@ type settingRevisionCAS interface {
 	CompareSettingRevision(ctx context.Context, key string, expectedRev int64, value any) (int64, bool, error)
 }
 
-// settingBatchRevisionCAS extends settingRevisionCAS with atomic multi-key revision-checked writes.
-type settingBatchRevisionCAS interface {
-	settingRevisionCAS
-	CompareSettingsRevisions(ctx context.Context, expected map[string]int64, values map[string]any) (map[string]int64, bool, error)
-}
-
 func writerLeaseHolderID(managerID string) string {
 	if managerID == "" {
 		managerID = "assistant"
@@ -167,32 +161,26 @@ func releaseManagerWriterLease(store managerWriterLeaseStore, lease *db.ManagerW
 	store.SetWriterLease(nil)
 }
 
-func (s *Service) setWriterLeaseLostHandler(fn func()) {
-	if fn == nil {
-		s.onWriterLeaseLost.Store(nil)
-		return
-	}
-	s.onWriterLeaseLost.Store(&fn)
-}
+func (s *Service) setWriterLeaseLostHandler(fn func()) { s.writerLease.SetOnLost(fn) }
 
 func (s *Service) observeStoreWriteErr(err error) {
 	if !errors.Is(err, db.ErrWriterLeaseLost) {
 		return
 	}
-	onLost := s.onWriterLeaseLost.Load()
+	onLost := s.writerLease.OnLost()
 	store, ok := s.store().(managerWriterLeaseStore)
 	ctx := s.runCtx()
 	if onLost == nil || !ok || ctx.Err() != nil {
 		return
 	}
 	lease := store.WriterLease()
-	if lease == nil || !s.writerLeaseReclaiming.CompareAndSwap(false, true) {
+	if lease == nil || !s.writerLease.BeginReclaim() {
 		return
 	}
 	// Schedule and relay writes can report the fence error under their locks. Coalesce concurrent
 	// reports and check the lease on a separate goroutine so those writes can return immediately.
 	go func() {
-		defer s.writerLeaseReclaiming.Store(false)
+		defer s.writerLease.EndReclaim()
 		err := reclaimWriterLease(ctx, store, lease, defaultWriterLeaseTTL, writerLeaseWriteReclaimTimeout, s.logf)
 		if err == nil || ctx.Err() != nil {
 			return
@@ -206,9 +194,9 @@ func (s *Service) observeStoreWriteErr(err error) {
 		if current == nil || current.Holder != lease.Holder || current.Token != lease.Token || current.Epoch != lease.Epoch {
 			return
 		}
-		s.writerLeaseLostOnce.Do(func() {
+		s.writerLease.LostOnce(func() {
 			s.logf("writer lease lost during state write (epoch %d): stopping manager", lease.Epoch)
-			(*onLost)()
+			onLost()
 		})
 	}()
 }
@@ -245,8 +233,9 @@ func (s *Service) drainInflight(timeout time.Duration) bool {
 	done := make(chan struct{})
 	go func() {
 		var wg sync.WaitGroup
-		wg.Go(s.sched.inflight.Wait)
+		wg.Go(s.schedule().WaitInflight)
 		wg.Go(s.relays.inflight.Wait)
+		wg.Go(s.supervise.sentinelWg.Wait) // off-loop sentinel resume/nudge deliveries (#19627 ARK R6 P2)
 		wg.Go(s.stopSuperviseTimers)
 		wg.Go(func() { s.parkWatchSweep.Lock(); s.parkWatchSweep.Unlock() })
 		wg.Go(s.notifs.deliveryWG.Wait)
@@ -260,7 +249,7 @@ func (s *Service) drainInflight(timeout time.Duration) bool {
 		return true
 	case <-timer.C:
 		s.logf("shutdown: timed out after %s waiting for in-flight work (%d scheduled task(s), %d relay handler(s) still running)",
-			timeout, s.sched.inflightCount.Load(), s.relays.inflightCount.Load())
+			timeout, s.schedule().InflightCount(), s.relays.inflightCount.Load())
 		return false
 	}
 }

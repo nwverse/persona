@@ -55,7 +55,7 @@ const deviceUsage = `  personad resource status [resource]  shared runner status
   personad ask "question" [--options a,b,c] [--timeout 10m] [--require-remote]
                            block until the question is answered on the phone; exit 0 allowed / option chosen (printed),
                            1 denied, 2 usage, 3 timeout, 4 phone unreachable (docs/integrations/script-cli.md)
-  personad notify "title" [body] [--silent] [--error] [--strict]
+  personad notify "title" [body] [--silent] [--error] [--push-level P0|P1|P2] [--strict]
                            one notification to the phone; exit 0 whatever happens unless --strict (docs/integrations/script-cli.md)
   personad decision raise --file decision.json | get <id> | withdraw <id>
                            raise a rich owner decision without waiting, then poll or withdraw it (docs/integrations/script-cli.md)
@@ -170,6 +170,13 @@ func Run(ctx context.Context, stop func(), args []string, b Build) (handled bool
 	return true, nil
 }
 
+// stdioEndedClean: err is how a node serving stdin / stdout ends when nothing failed. The hub went away (EOF), or the
+// node was told to stop (SIGTERM cancels ctx) and ended its connection for that: exit 0, as a resident node told to
+// stop (node.Attach).
+func stdioEndedClean(ctx context.Context, err error) bool {
+	return errors.Is(err, io.EOF) || ctx.Err() != nil && errors.Is(err, context.Cause(ctx))
+}
+
 // runNode is `node …`: the node protocol on stdin / stdout (relayed to a resident node when one runs), the resident
 // node, tailcat, doctor, reset-uid.
 func runNode(ctx context.Context, args []string, b Build) error {
@@ -230,7 +237,7 @@ func runNode(ctx context.Context, args []string, b Build) error {
 	}
 	n.Program = b.Program
 	n.Edition = b.Edition
-	if err = n.ServeStdio(ctx); errors.Is(err, io.EOF) {
+	if err = n.ServeStdio(ctx); stdioEndedClean(ctx, err) {
 		err = nil
 	}
 	stop, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)

@@ -54,9 +54,16 @@ var assistantCall = map[string]bool{
 var gateToolTimeout = 6 * time.Minute
 
 // assistantRuntime is the runtime offering launcher as an assistant launcher (caps.assistant), nil when none does or
-// the login shell has a launcher of that name (it runs instead, as for session.start).
+// the login shell has a launcher of that name (except discovered agy account wrappers routed through isolated ACP channel
+// pools when an assistant-capable agy runtime is connected).
 func (n *Node) assistantRuntime(launcher string) *runtimeConn {
-	if launcher == "" || shellLauncherNames()[launcher] {
+	if launcher == "" {
+		return nil
+	}
+	if shellLauncherNames()[launcher] {
+		if hasDiscoveredAgyWrapperEnv(launcher) {
+			return n.runtimes.discoveredAgyAssistant()
+		}
 		return nil
 	}
 	if m, ok := n.managedLauncher(launcher); ok && m.AgentType() == "agy" {
@@ -66,6 +73,15 @@ func (n *Node) assistantRuntime(launcher string) *runtimeConn {
 	}
 	h := n.runtimeOf(launcher)
 	if h == nil || !h.assistant() {
+		return nil
+	}
+	return h
+}
+
+// Only the local Antigravity companion receives account settings discovered in the login shell.
+func (b *runtimeRegistry) discoveredAgyAssistant() *runtimeConn {
+	h := b.launcherRuntime(agyAgent)
+	if h == nil || h.id() != agyAgent || h.agent() != agyAgent || h.isDaemon() || h.remoteAgent() || !h.assistant() {
 		return nil
 	}
 	return h
@@ -115,6 +131,36 @@ func (n *Node) assistantEnvForRuntime(h *runtimeConn, cwd, session string) map[s
 		return nil
 	}
 	env, _, _ := n.assistantEnvForRuntimeLease(h, cwd, session)
+	return env
+}
+
+// guestEnvForRuntime returns the minimal isolated environment for a guest runtime worker:
+// never syncs owner skills, never creates owner gate wrappers or proxy leases, and never exposes
+// PERSONA_ASSISTANT_BIN, PERSONA_SPACE, PERSONA_CATEGORIES, or owner CLI profiles. It always passes a clean
+// PATH (with op-guard when active) so the companion never falls back to owner assistantSearchPaths.
+func (n *Node) guestEnvForRuntime(h *runtimeConn) map[string]string {
+	if h == nil || !h.assistantEnvironment() {
+		return nil
+	}
+	dir := n.dir
+	if dir == "" && n.home != "" {
+		dir = filepath.Join(n.home, ".persona")
+	}
+	entries := withOpGuardEnv(nil, dir)
+	env := make(map[string]string, len(entries)+1)
+	for _, entry := range entries {
+		if name, value, ok := strings.Cut(entry, "="); ok {
+			env[name] = value
+		}
+	}
+	if _, hasPath := env["PATH"]; !hasPath {
+		if pathVal := os.Getenv("PATH"); pathVal != "" {
+			env["PATH"] = pathVal
+		}
+	}
+	if len(env) == 0 {
+		return nil
+	}
 	return env
 }
 
@@ -186,7 +232,20 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 	if len(modelEffortPolicy) > 2 {
 		policy = modelEffortPolicy[2]
 	}
-	st, known := n.state.get(id)
+	var st sessionState
+	var known bool
+	if n.state != nil {
+		st, known = n.state.get(id)
+	}
+	rawCwd := cwd
+	if rawCwd == "" {
+		rawCwd = st.Cwd
+	}
+	if rawCwd == "" && id != "" {
+		if row, _, ok := n.runtimes.rowOf(id); ok && row.Cwd != "" {
+			rawCwd = row.Cwd
+		}
+	}
 	cwd = n.runtimeAssistantCwd(id, cwd, st)
 	if launcher == "" {
 		launcher = st.Launcher
@@ -208,15 +267,38 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 	if h == nil {
 		return "", errRuntimeAway(launcher)
 	}
-	guestTools := guestFrom(ctx)
-	guestKind := guestKindFrom(ctx)
+	ctxGuestTools := guestFrom(ctx)
+	guestTools := canonicalGuestTools(ctxGuestTools)
+	guestKind := strings.TrimSpace(guestKindFrom(ctx))
+	stGuestKind := strings.TrimSpace(st.GuestKind)
+	isRoom := (id != "" && n.roomState(st)) || (guestKind == "" && stGuestKind == "" && n.roomCwd(rawCwd))
 	if len(guestTools) == 0 && id != "" {
-		guestTools = st.Guest
-		guestKind = st.GuestKind
+		guestTools = canonicalGuestTools(st.Guest)
+		if guestKind == "" {
+			if isRoom {
+				guestKind = guestMeeting
+			} else {
+				guestKind = stGuestKind
+			}
+		}
+	} else if isRoom && guestKind == "" {
+		guestKind = guestMeeting
 	}
-	isGuest := len(guestTools) > 0
+	isGuest := ctxGuestTools != nil || len(guestTools) > 0 || guestKind != "" || isRoom || (id != "" && (st.Guest != nil || stGuestKind != ""))
 	if isGuest {
 		if !n.runtimeSupportsGuest(h) {
+			return "", errGuestAgent
+		}
+		if checkGuestTools(guestTools) != nil || (isRoom && guestKind != guestMeeting) || (guestKind != "" && !guestToolName.MatchString(guestKind)) {
+			if isRoom {
+				return "", errRoomRecord
+			}
+			return "", errGuestAgent
+		}
+		if rawCwd == "" || (isRoom && identity.IsAssistantDir(rawCwd)) {
+			if isRoom {
+				return "", errRoomRecord
+			}
 			return "", errGuestAgent
 		}
 		mode = proto.ModeDefault
@@ -262,7 +344,7 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 	localAgy := isAgy && localAgyCompactionRuntime(h)
 	if isAgy {
 		var err error
-		agyChannel, err = n.agyChannelFor(ctx, launcher)
+		agyChannel, err = n.agyChannelForRuntime(ctx, h, launcher)
 		if err != nil {
 			return "", err
 		}
@@ -289,7 +371,14 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 			memDir = n.memoryForUse(cwd)
 		}
 	}
-	environment, releaseEnv, bindEnv := n.assistantEnvForRuntimeLease(h, cwd, id)
+	var environment map[string]string
+	releaseEnv := func() {}
+	bindEnv := func(string) {}
+	if isGuest {
+		environment = n.guestEnvForRuntime(h)
+	} else {
+		environment, releaseEnv, bindEnv = n.assistantEnvForRuntimeLease(h, cwd, id)
+	}
 	turn := map[string]any{"assistant": true}
 	if memDir != "" {
 		turn["memory_dir"] = memDir
@@ -593,7 +682,10 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 			live = skillBlock
 		}
 	}
-	params := map[string]any{"session_id": id, "text": text, "images": images}
+	params := map[string]any{"session_id": id, "text": text}
+	if len(images) > 0 {
+		params["images"] = images
+	}
 	// The message's own client_msg_id, none when it came without one (#5225): a runtime may put the id it is sent with
 	// on the message's line, and the apps match their pending bubble by the id a line carries, or by its words when it
 	// carries none. One of the node's own there showed the message twice (#5200).
@@ -641,13 +733,18 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 		params["origin"] = ""
 		params["restart_worker"] = true
 	}
+	var resumeGuestToken string
 	if isGuest && guestPolicy != nil {
 		params["guest_policy"] = *guestPolicy
 		// Always issue a fresh one-time guest_token on guest session.send so a respawned worker must
 		// synchronously re-attest its PID before loading or running a turn.
-		resumeGuestToken := randHex(16)
+		resumeGuestToken = randHex(16)
 		n.runtimes.beginGuestStart(h, resumeGuestToken, guestKind, guestTools, launcher, cwd, st.GuestRoomID, id)
-		defer n.runtimes.endGuestStart(resumeGuestToken)
+		defer func() {
+			if resumeGuestToken != "" {
+				n.runtimes.endGuestStart(resumeGuestToken)
+			}
+		}()
 		params["guest_token"] = resumeGuestToken
 	}
 	compactCommand := command && runtimeCommandWord(text) == "/compact"
@@ -678,7 +775,7 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 	n.runtimeItemsFlights.invalidate(id)
 	finishAgy := n.runtimes.agyWorkBegin(h, "session.send", id)
 	err := h.peer.Call(cctx, "session.send", params, &said)
-	if err != nil && origin != originInbox && h.agent() == agyAgent && params["mode"] == "auto" && isAgyAutoModeUnavailableErr(err) {
+	if err != nil && origin != originInbox && !isGuest && h.agent() == agyAgent && params["mode"] == "auto" && isAgyAutoModeUnavailableErr(err) {
 		mode = proto.ModeBypass
 		params["mode"] = mode
 		sendAutoDegraded = true
@@ -690,7 +787,7 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 		rctx, rcancel := context.WithTimeout(ctx, runtimeSendCallTimeout(h))
 		err = h.peer.Call(rctx, "session.send", params, &said)
 		rcancel()
-	} else if err == nil && origin != originInbox && h.agent() == agyAgent && requestedSendMode == "auto" && len(said) > 0 {
+	} else if err == nil && origin != originInbox && !isGuest && h.agent() == agyAgent && requestedSendMode == "auto" && len(said) > 0 {
 		var sendResp struct {
 			PermissionMode string `json:"permission_mode"`
 		}
@@ -709,6 +806,10 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 		n.runtimes.releaseOriginStartForCall(resumeToken, err == nil && runtimeAnswerFlag(said, "queued"), err)
 		resumeToken = ""
 	}
+	if resumeGuestToken != "" {
+		n.runtimes.releaseGuestStartForCall(resumeGuestToken, err == nil && runtimeAnswerFlag(said, "queued"), err)
+		resumeGuestToken = ""
+	}
 	n.runtimeItemsFlights.invalidate(id)
 	if err == nil && origin == originInbox && !startedNew && originChanged && resumePendingOrigin != nil {
 		if attestedID, attested := n.runtimes.attestedSessionOf(resumePendingOrigin); !attested || attestedID != id {
@@ -717,6 +818,7 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 		}
 	}
 	if err != nil {
+		n.logRuntimeSendErr(h, "session.send", id, err)
 		if origin == originInbox && !startedNew && originChanged && resumePendingOrigin != nil {
 			if attestedID, attested := n.runtimes.attestedSessionOf(resumePendingOrigin); attested && attestedID == id {
 				n.closeUnattestedRuntimeSession(ctx, h, id)
@@ -873,6 +975,7 @@ func (n *Node) assistantInterruptRuntime(ctx context.Context, id string) error {
 	finishAgy(err, runtimeAnswerFlag(out, "settled"))
 	if err == nil {
 		n.runtimes.revokeOriginStartsForSession(h, id)
+		n.runtimes.revokeGuestStartsForSession(h, id)
 	}
 	return err
 }

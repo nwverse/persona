@@ -3,12 +3,23 @@ package inboxview
 import (
 	"bytes"
 	"encoding/json"
+	"hash/maphash"
 	"net/http"
 	"slices"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
+
+// CompareListRows orders rows newest first and breaks ties by ID, so repeated lists have the same order.
+func CompareListRows(at1 time.Time, id1 string, at2 time.Time, id2 string) int {
+	if c := at2.Compare(at1); c != 0 {
+		return c
+	}
+	return strings.Compare(id1, id2)
+}
 
 // WriteList writes the answer using the prepared item and triage JSON. It returns false before writing if as_of
 // or stored sources fail to encode.
@@ -127,4 +138,30 @@ func WriteSince(w http.ResponseWriter, items [][]byte, removed []string, cursor 
 	b.WriteString("}\n")
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	_, _ = w.Write(b.Bytes())
+}
+
+// DoneOrder orders done items newest done first, by id (descending) among those of the same moment, as the history
+// pages them (inbox_items' done_at DESC, id DESC).
+func DoneOrder(at1 *time.Time, id1 string, at2 *time.Time, id2 string) int {
+	if c := at2.Compare(*at1); c != 0 {
+		return c
+	}
+	return strings.Compare(id2, id1)
+}
+
+// HashItems hashes each item and the list as a whole in list order.
+func HashItems(seed maphash.Seed, ids []string, raw [][]byte) (map[string]uint64, uint64) {
+	items := make(map[string]uint64, len(ids))
+	var whole maphash.Hash
+	whole.SetSeed(seed)
+	var num [8]byte
+	for i, id := range ids {
+		sum := maphash.Bytes(seed, raw[i])
+		items[id] = sum
+		_, _ = whole.WriteString(id)
+		_ = whole.WriteByte(0)
+		_, _ = whole.Write(strconv.AppendUint(num[:0], sum, 16))
+		_ = whole.WriteByte(0)
+	}
+	return items, whole.Sum64()
 }

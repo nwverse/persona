@@ -3,7 +3,7 @@ import { ConnectorPicture } from "./ConnectorPicture";
 // "Section bar", #9053), filters by source and kind, search, then the section chosen; under All every section stacked,
 // Needs you (agents waiting on you first), In progress, FYI, Collapsed and Done, each opening / closing from its title.
 import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from "react";
-import { agentDraft, conversationRoute, interactionAsk, interactionTitle, isDone, isLark, itemKey, itemRoute, muteItem, sameItem, matches, reloadInbox, sections, sendReply, setAllDone, setDone, shortTime, TIERS, useInbox, waitingAgents, type InboxItem, type InboxMute, type SectionKey, doneWithHistory, loadOlderDone, loadDoneDays, loadDoneGroup } from "../../lib/inbox";
+import { agentDraft, conversationRoute, interactionAsk, interactionTitle, isDone, isLark, itemKey, itemRoute, muteItem, sameItem, matches, reloadInbox, sections, sendReply, setAllDone, setDone, TIERS, useInbox, waitingAgents, type InboxItem, type InboxMute, type SectionKey, doneWithHistory, loadOlderDone, loadDoneDays, loadDoneGroup } from "../../lib/inbox";
 import { lineSummary, markdownInSummary, withoutMarks } from "../../lib/inbox-markdown";
 import { canAddInboxTodo, canLinkInboxTask, readPersonalTodoSections, singleManagerOf, useInboxWorkScope } from "../../lib/inbox-work";
 import { agentWorking, connectorSources, KIND_FILTERS, labelIsUrgent, mailAccounts, repeatsSummary, interactionAgentTitle, listInboxMutes, muteLine, muteShortName, muteTitle, policyMenuTitle, unmuteInbox, BULK_CONFIRM_AT, bulkScope, bulkScopeName, mailShort } from "../../lib/inbox-page";
@@ -23,11 +23,13 @@ import { subscriptionsHref, useInboxSourcesShown, useSubscriptionsShown } from "
 import { type Manager } from "../../lib/managers";
 import { scoped, useScope, useScoped } from "../../lib/current-assistant";
 import { useStore, useLarkOn } from "../../lib/store";
+import { browserStorage } from "../../lib/compatibility";
 import { hubServes, moduleFeature, useModuleStates } from "../../core/module-host";
 import { inboxSourceVisibility, visibleInboxKinds } from "../../lib/inbox-source-availability";
 import { directoryVisibleCards } from "../../lib/sessions";
 import type { Interaction } from "../../lib/types";
 import { t } from "../../i18n";
+import { When } from "../../ui/When";
 import { cardState, requestRoute } from "../../lib/card-focus";
 import { useDirectionName } from "../../lib/direction-names";
 import { resolveInteractionFallbackTitle } from "../../lib/interaction-title";
@@ -63,11 +65,17 @@ import { groupClear, type GroupClear } from "./group-clear";
 import { OfflineState, useShownOffline } from "../ManagerParts";
 
 function useStored(key: string): [string, (v: string) => void] {
-  const [v, setV] = useState(() => localStorage.getItem(key) ?? "");
+  const [v, setV] = useState(() => {
+    try { return browserStorage()?.getItem(key) ?? ""; } catch { return ""; }
+  });
   return [v, (x: string) => {
     setV(x);
-    if (x) localStorage.setItem(key, x);
-    else localStorage.removeItem(key);
+    try {
+      const s = browserStorage();
+      if (!s) return;
+      if (x) s.setItem(key, x);
+      else s.removeItem(key);
+    } catch { /* storage blocked or full */ }
   }];
 }
 
@@ -124,7 +132,8 @@ export function InboxList({ selected, routed, picked = null, onPicked, listBesid
   const narrowing = scopePick !== null && scopeAnswered;
   const narrowedTo = narrowing ? scopePick : null;
   // and the bulk actions wait for it rather than act on every row while a scope is picked
-  const bulkHeld = scopePick !== null && (!scopeAnswered || scopeStatus === "loading");
+  const fullPending = useInbox((s) => s.fullPending);
+  const bulkHeld = fullPending || (scopePick !== null && (!scopeAnswered || scopeStatus === "loading"));
   const loaded = useInbox((s) => s.loaded);
   const loading = useInbox((s) => s.loading);
   const error = useInbox((s) => s.error);
@@ -157,7 +166,7 @@ export function InboxList({ selected, routed, picked = null, onPicked, listBesid
   const [groupingSaved, setGrouping] = useStored("inbox.grouping");
   const grouping: Grouping = groupingSaved === "time" ? "time" : groupingSaved === "channel" ? "channel" : "source";
   const [folds, putFold] = useFolds();
-  const history = useInbox((st) => st.history);
+  const history = useInbox((st) => st.history.filter(isDone));
   const historyMore = useInbox((st) => st.historyMore);
   const historyLoading = useInbox((st) => st.historyLoading);
   const historyError = useInbox((st) => st.historyError);
@@ -221,6 +230,8 @@ export function InboxList({ selected, routed, picked = null, onPicked, listBesid
   useInboxListScroll(listBox, view, selectedKey, loaded, storeLoaded, showSelected);
 
   const s = useMemo(() => sections(items, { source, kind, query, folder }), [items, source, kind, query, folder]);
+  const doneRows = useMemo(() => doneWithHistory(s.done, narrowing ? [] : scoped(history, mine), { source, kind, query, folder }, all),
+    [s.done, narrowing, history, mine, source, kind, query, folder, all]);
   // what the folder bar counts: the items the other filters leave
   const inFilters = useMemo(() => (foldersShown ? items.filter((it) => matches(it, { source, kind, query })) : []), [foldersShown, items, source, kind, query]);
   // several assistants: the list's one group is the current assistant's (its Done history and day counts are asked of
@@ -280,6 +291,7 @@ export function InboxList({ selected, routed, picked = null, onPicked, listBesid
   // Selecting (#2059): the open items in sight can be picked (in the sections shown open; In progress is always open); the
   // agents waiting and the done items cannot. What is picked counts and is acted on only while the list shows it.
   const picking = picked !== null;
+  const cleanAllDisabled = picking || bulkHeld || !openInView.length;
   // What each manager's sections show (#2059): their groups, titled when there are two or more (or agents above the
   // items), and Done with the hub's history, by when it was done.
   const now = useMemo(() => Date.now(), [items, history]);
@@ -326,10 +338,9 @@ export function InboxList({ selected, routed, picked = null, onPicked, listBesid
       const groups: InboxGroup[] = tier.key === "working" ? [] : grouping === "time" ? groupByTime(list, now, (it) => it.updated_at) : grouping === "channel" ? groupByChannel(list, order, mailName) : groupBySource(list, order, mailName);
       return { tier, list, waiting, groups, titled: tier.key !== "working" && (groups.length > 1 || (waiting.length > 0 && list.length > 0)) };
     });
-    const done = doneWithHistory(sec.done, narrowing ? [] : scoped(history, mine), { source, kind, query, folder });
     const group = manager?.id ?? "";
-    const { groups: dg, next } = doneGroupsOf(group, done);
-    return { manager, group, sec, ags, tiers, done, doneGroups: dg, doneNext: next };
+    const { groups: dg, next } = doneGroupsOf(group, doneRows);
+    return { manager, group, sec, ags, tiers, done: doneRows, doneGroups: dg, doneNext: next };
   });
   // The section bar (#9053), over the list's one group (the current assistant's, or every item's): each section's rows
   // under the filters and the search (Needs you's with the agents waiting, as its title counts them; Done's loaded, and
@@ -387,7 +398,9 @@ export function InboxList({ selected, routed, picked = null, onPicked, listBesid
       if (!doneDays[group] || !sectionOpen(group, "done")) continue;
       for (const g of dg) {
         const id = `${group}|${g.key}`;
-        if (!g.more || !groupOpen(group, "done", g.key) || autoLoaded.current.has(id)) continue;
+        if (!g.more || autoLoaded.current.has(id)) continue;
+        // A sole group has no fold control; opening Done already opens it.
+        if (dg.length > 1 && !groupOpen(group, "done", g.key)) continue;
         autoLoaded.current.add(id);
         void loadDoneGroup(manager?.id, g.key, g.range);
       }
@@ -435,7 +448,7 @@ export function InboxList({ selected, routed, picked = null, onPicked, listBesid
   const clearSelection = () => onPicked?.(null);
   // Clean up all files them as Dismiss (dismiss): the user set them aside, they did not handle them.
   const runBulk = () => {
-    if (!openInView.length || bulkHeld) return;
+    if (cleanAllDisabled) return;
     if (openInView.length >= BULK_CONFIRM_AT) setConfirm({ items: openInView, scope: bulkScopeName(bulkNames, query) });
     else void setAllDone(openInView, "dismiss");
   };
@@ -596,7 +609,7 @@ export function InboxList({ selected, routed, picked = null, onPicked, listBesid
         </div>
         <button
           type="button"
-          disabled={!openInView.length || picking || bulkHeld}
+          disabled={cleanAllDisabled}
           title={scope ? t("inbox-inboxlist.clean_all_scope", { scope }) : undefined}
           onClick={runBulk}
           data-clean-all
@@ -611,7 +624,7 @@ export function InboxList({ selected, routed, picked = null, onPicked, listBesid
         {more.anchor && (
           <Menu anchor={more.anchor} onClose={more.close} align="right" width={240}
             items={[
-              { key: "clean-all", label: t("inbox-inboxlist.clean_all"), hint: scope || undefined, icon: "check", disabled: !openInView.length || bulkHeld, onSelect: runBulk },
+              { key: "clean-all", label: t("inbox-inboxlist.clean_all"), hint: scope || undefined, icon: "check", disabled: cleanAllDisabled, onSelect: runBulk },
               { key: "muted", label: t("inbox-inboxlist.muted_list"), icon: "bellOff", divider: true, onSelect: () => setMutesOpen(true) },
               { key: "rules", label: t("inbox-inboxlist.rules_list"), icon: "target", onSelect: () => setRulesOpen(true) },
               { key: "folders", label: t("inbox-folders.settings_menu"), icon: "folder", onSelect: () => setFoldersOpen(true) },
@@ -712,7 +725,7 @@ export function InboxList({ selected, routed, picked = null, onPicked, listBesid
             const n = picking && opts.pickable ? g.items.filter((it) => picked.has(itemKey(it))).length : 0;
             return (
               <Group key={id} id={id} title={g.title} count={opts.count ?? g.items.length} more={opts.more} open={groupOpen(group, section, g.key)} onToggle={(open) => putGroupFold(id, open)}
-                pick={picking && opts.pickable ? { state: n === 0 ? "none" : n === g.items.length ? "all" : "some", picked: n, run: () => pickGroup(g.items) } : undefined} clear={picking || bulkHeld ? undefined : opts.clear}>
+                pick={picking && opts.pickable && !fullPending ? { state: n === 0 ? "none" : n === g.items.length ? "all" : "some", picked: n, run: () => pickGroup(g.items) } : undefined} clear={picking || bulkHeld ? undefined : opts.clear}>
                 {body}
               </Group>
             );
@@ -749,15 +762,16 @@ export function InboxList({ selected, routed, picked = null, onPicked, listBesid
                     { key: "fold-all", label: t("inbox-inboxlist.fold_all"), divider: true, onSelect: () => dg.forEach((g) => putGroupFold(`${group}|done|${g.key}`, false)) },
                     { key: "unfold-all", label: t("inbox-inboxlist.unfold_all"), onSelect: () => dg.forEach((g) => putFold(`${group}|done|${g.key}`, true)) },
                   ] : undefined}>
-                  {dg.length > 1 ? dg.map((g) => {
+                  {dg.map((g) => {
                     const id = `${group}|${g.key}`;
-                    return groupOf("done", g, (
+                    const body = (
                       <>
                         <Rows items={g.items} row={doneRow} keep={isSelected} all={view.restored} />
                         {exact && g.more && !filtered && <OlderButton busy={groupLoading.includes(id)} error={moreError} run={() => void loadDoneGroup(manager?.id, g.key, g.range)} />}
                       </>
-                    ), { more: g.plus, count: g.count });
-                  }) : <Rows items={done} row={doneRow} keep={isSelected} all={view.restored} />}
+                    );
+                    return dg.length === 1 ? <Fragment key={id}>{body}</Fragment> : groupOf("done", g, body, { more: g.plus, count: g.count });
+                  })}
                   {!exact && more && history.length > 0 && <OlderButton busy={historyLoading} error={moreError} run={() => void loadOlderDone(historyManagers)} />}
                   {nextGroup && <OlderButton busy={groupLoading.includes(`${group}|${nextGroup.key}`)} error={moreError} run={() => void loadDoneGroup(manager?.id, nextGroup.key, nextGroup.range)} />}
                   {narrowing && <p className="px-1 pt-1 text-submeta text-ink-3" data-inbox-scope-done-hint>{t("inbox-scopes.done_hint")}</p>}
@@ -785,7 +799,7 @@ export function InboxList({ selected, routed, picked = null, onPicked, listBesid
     {picking && (
       <div role="toolbar" aria-label={t("inbox-inboxlist.selection")} data-pick-bar className="shrink-0 border-t border-line bg-inset px-3 py-2.5 sm:px-4 max-sm:pb-[calc(10px+env(safe-area-inset-bottom))]">
         <div className="mx-auto flex max-w-[760px] items-center gap-2">
-          <Button tone="quiet" onClick={pickAll} disabled={!shownOpen.length}>{allChosen ? t("inbox-inboxlist.deselect_all") : t("inbox-inboxlist.select_all")}</Button>
+          <Button tone="quiet" onClick={pickAll} disabled={!shownOpen.length || fullPending}>{allChosen ? t("inbox-inboxlist.deselect_all") : t("inbox-inboxlist.select_all")}</Button>
           <span className="min-w-0 flex-1 truncate text-label text-ink-3 tabular-nums" aria-live="polite">{chosenElsewhere ? t("inbox-inboxlist.picked_hidden", { count: chosen.length, hidden: chosenFolded }) : chosenFolded ? t("inbox-inboxlist.picked_folded", { count: chosen.length, folded: chosenFolded }) : t("inbox-inboxlist.selected_count", { count: chosen.length })}</span>
           {/* Merge, Link task and Add to to-dos: a label on a wide bar, only the icon on a phone */}
           <Button tone="secondary" icon="merge" disabled={!mergeable} onClick={mergeChosen} className="max-sm:hidden">{t("inbox-inboxlist.merge")}</Button>
@@ -1108,7 +1122,7 @@ const ItemRow = memo(function ItemRow({ it, selected, showAccount, folder, onEdi
             {unread && <span className="sr-only">{t("inbox-inboxlist.unread")}</span>}
             {translated && <span role="img" aria-label={t("inbox-inboxlist.translated")} title={t("inbox-inboxlist.translated")} className="shrink-0 text-ink-3"><Icon name="translate" size={12} /></span>}
             <span className="flex-1" />
-            <span className={cx("shrink-0 text-submeta text-ink-3 tabular-nums group-focus-within:invisible group-hover:invisible", touchRoom(done))}>{shortTime(it.updated_at)}</span>
+            <When at={it.updated_at} className={cx("shrink-0 text-submeta text-ink-3 group-focus-within:invisible group-hover:invisible", touchRoom(done))} />
           </span>
           {it.summary ? (
             <>
@@ -1396,7 +1410,7 @@ const AgentRow = memo(function AgentRow({ ix, off = false }: { ix: Interaction; 
         <span className="flex min-w-0 items-center gap-1.5">
           <span className="truncate text-meta font-semibold text-ink">{interactionAgentTitle(ix, fallbackTitle)}</span>
           <span className="flex-1" />
-          <span className="shrink-0 text-submeta text-ink-3 tabular-nums">{shortTime(ix.created_at)}</span>
+          <When at={ix.created_at} className="shrink-0 text-submeta text-ink-3" />
         </span>
         {ask ? (
           <>

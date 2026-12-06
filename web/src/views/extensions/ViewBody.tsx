@@ -5,10 +5,9 @@
 // section's "Load more". An unknown item is left out. Shared by an extension's pages (settings/ExtensionView.tsx, which loads them and carries out what a
 // press answers) and the assistant's cards (ui/AssistantCard.tsx, which says which actions may be pressed now, which
 // one was answered, and when the fields are locked). A tone becomes a role color.
-import { Suspense, useEffect, useRef, type ReactNode } from "react";
+import { createContext, Suspense, useContext, useEffect, useRef, type ReactNode } from "react";
 import { useNativeState, type NativeLocal } from "./native-state";
-import ReactMarkdown from "react-markdown";
-import remarkGfm from "../../ui/remark-gfm-parse";
+import { onDemand } from "../../lib/on-demand";
 import { lazyPage } from "../../lib/lazy-page";
 import { openLink } from "../../lib/links";
 import { useLinkManager } from "../../lib/manager-choice";
@@ -20,13 +19,20 @@ import { scrollBehavior } from "../../ui/stream/motion";
 import { t } from "../../i18n";
 import { Button, cx, EASE, Loading, Spinner, Switch } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
-import { MermaidPre } from "../../ui/Markdown";
 import { ChartFrame, LABEL_H, plotHeight } from "./ChartFrame";
 import { ExtensionChart, GraphCanvas, SceneCanvas } from "./view-sections-lazy";
 import { ROW_ICON } from "./icon-map";
 import { SegmentedTrack } from "../../ui/Segmented";
 import { colorOf, hue, hueTint } from "../../lib/extension-ui-v6";
 import { Badge, Carousel, DateInput, glyphOf, Grid, ImageItem, MultiChoice, MultilineInput, SliderLine, Sparkline, TrailingControl, useImage, useRowMenu, type V6Handlers } from "./ViewBody6";
+import { PINNED_BREAK, pinnedBadgeInk, usePinnedCardLook } from "./pinned-look";
+
+const ViewBody14Item = lazyPage<{
+  item: UIItem;
+  model?: Record<string, unknown>;
+  onModelChange?: (key: string, value: string | number | boolean) => void;
+  exportMode?: boolean;
+}>(() => import("./ViewBody14").then((m) => m.ViewBody14Item));
 
 // UI version 4's code hosting items (CodeViews.tsx, DiffReview.tsx) are their own chunks too: only an extension's code
 // review or file browser draws them, never the assistant's cards (ui/AssistantCard.tsx), which bring this file into the
@@ -108,25 +114,28 @@ export interface ViewHandlers extends V6Handlers {
   renderHtml?: (item: UIItem) => ReactNode;
   /** UI version 8 (ViewBody8.tsx): a section's title with its icon and link, or undefined for the plain one. */
   head?: (at: SectionHeadAt, handlers: ViewHandlers) => ReactNode;
+  /** UI version 14: client-local reactive DataModel snapshot and zero-roundtrip mutator. */
+  model?: Record<string, unknown>;
+  onModelChange?: (key: string, value: string | number | boolean) => void;
+  /** Export / Share as Image mode: renders live state cleanly while disabling interactive controls. */
+  exportMode?: boolean;
 }
 
-/** Where a section's title is drawn: the section, the kind of place it is in, and whether it heads several cards. */
-export type SectionHeadAt = { section: UISection; card?: boolean; compact?: boolean; embedded?: boolean; bare?: boolean; runs: number };
+/** Where a section's title is drawn: the section, the kind of place it is in, and whether it heads several cards.
+ *  `pinned`: in the conversation's pinned card (pinned-look.ts). */
+export type SectionHeadAt = { section: UISection; card?: boolean; compact?: boolean; embedded?: boolean; bare?: boolean; runs: number; pinned?: boolean };
 
 export { INERT } from "./view-sections-lazy";
 
-/** A view's sections. `embedded`: inside another page (lighter); `compact`: a card (no chrome, small charts). */
-export function ViewSections({ view, embedded, compact, ...handlers }: ViewHandlers & { view: UIView; embedded?: boolean; compact?: boolean }) {
+/** A view's sections. `embedded`: inside another page (lighter); `compact`: a card (no chrome, small charts); `unified`: single outer UI v14 card with 1px hairlines. */
+export function ViewSections({ view, embedded, compact, unified, ...handlers }: ViewHandlers & { view: UIView; embedded?: boolean; compact?: boolean; unified?: boolean }) {
   if (!handlers.head && (view.layout === "columns" || view.sections.some((s) => s.icon || s.link || s.columns)))
     return <Suspense fallback={<Loading />}><Sections8 view={view} embedded={embedded} compact={compact} {...handlers} /></Suspense>;
   if (view.layout === "split" && !compact && !embedded) return <SplitSections view={view} {...handlers} />;
-  return (
-    <>
-      {view.sections.map((s, i) => (
-        <Section key={s.key ?? i} section={s} embedded={embedded} compact={compact} {...handlers} />
-      ))}
-    </>
-  );
+  const body = view.sections.map((s, i) => (
+    <Section key={s.key ?? i} section={s} embedded={embedded} compact={compact} unified={unified} {...handlers} />
+  ));
+  return unified ? <div className="p-v14-sections">{body}</div> : <>{body}</>;
 }
 
 /** Scrolls the page to a file's diff (a file tree without an action, on a page of diffs). */
@@ -186,6 +195,8 @@ interface SectionProps extends ViewHandlers {
   section: UISection;
   embedded?: boolean;
   compact?: boolean;
+  /** Unified UI v14 single-card mode: no nested section boxes, separated by 1px hairlines. */
+  unified?: boolean;
   /** In a split view's side pane: no card of its own (the pane is one). */
   bare?: boolean;
   /** UI version 8: in a card of a columns view (ViewBody8.tsx draws the card and the title): no card of its own. */
@@ -197,7 +208,8 @@ interface SectionProps extends ViewHandlers {
 /** The components drawn as cards of their own, one under another, not inside the section's card. */
 const STANDALONE = new Set(["code", "diff", "comment_thread", "grid", "carousel", "html"]);
 
-export function Section({ section, embedded, compact, bare, card, onPicked, ...rest }: SectionProps) {
+export function Section({ section, embedded, compact, unified, bare, card, onPicked, ...rest }: SectionProps) {
+  const pinned = usePinnedCardLook();
   // Section-level callbacks (including MoreLine) use the section's key under the explicit stream adapter.
   if (section.key && rest.nodeHandlers) rest = { ...rest, ...rest.nodeHandlers(section.key), nodeHandlers: rest.nodeHandlers };
   const items = section.items ?? [];
@@ -205,23 +217,33 @@ export function Section({ section, embedded, compact, bare, card, onPicked, ...r
   // runs of ordinary items share the section's card; a code, a diff or a thread is a card of its own
   const runs: { standalone: boolean; items: UIItem[] }[] = [];
   for (const it of items) {
-    const standalone = STANDALONE.has(it.type) && !compact && !bare && !card;
+    const standalone = STANDALONE.has(it.type) && !compact && !unified && !bare && !card;
     const last = runs[runs.length - 1];
     if (last && !standalone && !last.standalone) last.items.push(it);
     else runs.push({ standalone, items: [it] });
   }
   if (!runs.length) runs.push({ standalone: false, items: [] });
-  const head = rest.head?.({ section, card, compact, embedded, bare, runs: runs.length }, rest);
+  const head = rest.head?.({ section, card, compact, embedded, bare, runs: runs.length, pinned }, rest);
   return (
     <section style={{ animation: `fade-up 280ms ${EASE} both` }} className={cx(runs.length > 1 && "flex flex-col gap-3", bare && "py-0.5")}>
-      {head ?? (section.title && <h3 className={cx("font-medium text-ink-3", compact ? "px-4 pt-1 text-[11.5px]" : embedded ? "mb-1.5 px-1 text-[11.5px]" : bare ? "px-3 pt-2 pb-0.5 text-[11.5px]" : "mb-1.5 px-1 text-[12px]", runs.length > 1 && "-mb-1.5")}>{section.title}</h3>)}
+      {head ?? (section.title && (
+        <h3
+          className={
+            unified
+              ? "p-v14-section-title"
+              : cx("font-medium text-ink-3", compact ? "px-4 pt-1 text-[11.5px]" : embedded ? "mb-1.5 px-1 text-[11.5px]" : bare ? "px-3 pt-2 pb-0.5 text-[11.5px]" : "mb-1.5 px-1 text-[12px]", runs.length > 1 && "-mb-1.5")
+          }
+        >
+          {section.title}
+        </h3>
+      ))}
       {runs.map((run, ri) =>
         run.standalone ? (
           <div key={run.items[0].key ?? `s${ri}`}>
-            <Item item={run.items[0]} compact={compact} onPicked={onPicked} {...rest} />
+            <Item item={run.items[0]} compact={compact} unified={unified} onPicked={onPicked} {...rest} />
           </div>
         ) : (
-          <Run key={run.items[0]?.key ?? `r${ri}`} items={run.items} embedded={embedded} compact={compact} bare={bare || card} cols={section.columns} onPicked={onPicked} more={ri === runs.length - 1 ? more : undefined} {...rest} />
+          <Run key={run.items[0]?.key ?? `r${ri}`} items={run.items} embedded={embedded} compact={compact} unified={unified} bare={bare || card || unified} cols={section.columns} onPicked={onPicked} more={ri === runs.length - 1 ? more : undefined} {...rest} />
         ),
       )}
       {more && runs[runs.length - 1].standalone && <MoreLine more={more} busy={rest.busy} onMore={rest.onMore!} onObserveMore={rest.onObserveMore} preserveObserver={!!rest.nodeHandlers} divided={false} />}
@@ -234,8 +256,11 @@ export function Section({ section, embedded, compact, bare, card, onPicked, ...r
 // across the whole width; side by side, rows have no hairlines between them
 const COLS: Record<number, string> = { 2: "grid @min-[36rem]:grid-cols-2", 3: "grid @min-[36rem]:grid-cols-2 @min-[54rem]:grid-cols-3" };
 
-function Run({ items, embedded, compact, bare, onPicked, more, cols, ...rest }: Omit<SectionProps, "section"> & { items: UIItem[]; more?: UIMore; cols?: number }) {
+function Run({ items, embedded, compact, unified, bare, onPicked, more, cols, ...rest }: Omit<SectionProps, "section"> & { items: UIItem[]; more?: UIMore; cols?: number }) {
   const bs = blocks(items);
+  // in the pinned card: no hairlines between rows, and a mark under each block where its open height may end
+  const pinned = usePinnedCardLook();
+  const mark = pinned ? { [PINNED_BREAK]: "" } : {};
   // the first row of the run: a row after it begins the list's next entry even when the one before has more lines under
   // its row (a progress, a text: an account and its quota), so the hairline goes above it too
   const firstRow = bs.findIndex((b) => b.kind === "item" && b.item.type === "row");
@@ -250,19 +275,28 @@ function Run({ items, embedded, compact, bare, onPicked, more, cols, ...rest }: 
     // UI version 8: with rows side by side, anything else takes the whole width
     const span = cols ? (b.kind === "item" && b.item.type === "row" ? "@min-[36rem]:border-t-0" : "col-span-full") : undefined;
     if (b.kind === "metrics" && !rest.renderItem) return { key, draw: (style) => <Metrics key={key} items={b.items} style={style} className={span} /> };
-    if (b.kind === "metrics") return { key, draw: (style) => <div key={key} className={span} style={style}>{b.items.map((item) => <Item key={item.key} item={item} {...rest} />)}</div> };
+    if (b.kind === "metrics") return { key, draw: (style) => <div key={key} className={span} style={style}>{b.items.map((item) => <Item key={item.key} item={item} unified={unified} {...rest} />)}</div> };
     if (b.kind === "buttons")
       return { key, draw: (style) => (
-        <div key={key} className={cx("flex flex-wrap items-center gap-2 px-4 py-2.5", span)} style={style}>
+        <div key={key} {...mark} className={cx(pinned ? "flex flex-col gap-2 px-4 py-2" : unified ? "p-v14-action-row" : "flex flex-wrap items-center gap-2 px-4 py-2.5", span)} style={style}>
           {b.items.map((it, j) => (
-            <ItemButton key={it.key ?? j} item={it} busy={rest.busy} onPress={rest.onPress} nodeHandlers={rest.nodeHandlers} canPress={rest.canPress} chosen={rest.chosen} />
+            <ItemButton key={it.key ?? j} item={it} unified={unified} busy={rest.busy} onPress={rest.onPress} nodeHandlers={rest.nodeHandlers} canPress={rest.canPress} chosen={rest.chosen} />
           ))}
         </div>
       ) };
     const divided = afterRow || (b.kind === "item" && i > 0 && b.item.type === "composer");
+    const isControlStack = unified && b.item.type === "control_bar";
+    const unifiedSplit = unified && !isControlStack;
     return { key, draw: (style) => (
-      <div key={key} className={cx(divided && "border-t border-line", span)} style={style}>
-        <Item item={b.item} compact={compact} onPicked={onPicked} {...rest} />
+      <div
+        key={key}
+        {...mark}
+        data-v14-item-wrap={unifiedSplit ? "" : undefined}
+        data-v14-control-stack={isControlStack ? "" : undefined}
+        className={cx(divided && !unified && !pinned && "border-t border-line", span)}
+        style={style}
+      >
+        <Item item={b.item} compact={compact} unified={unified} onPicked={onPicked} {...rest} />
       </div>
     ) };
   });
@@ -337,21 +371,59 @@ function Metrics({ items, style, className }: { items: UIItem[]; style?: React.C
   );
 }
 
-function ItemButton(props: { item: UIItem; busy: string; onPress: SectionProps["onPress"]; canPress?: ViewHandlers["canPress"]; chosen?: string; nodeHandlers?: ViewHandlers["nodeHandlers"] }) {
+function ItemButton(props: { item: UIItem; unified?: boolean; busy: string; onPress: SectionProps["onPress"]; canPress?: ViewHandlers["canPress"]; chosen?: string; nodeHandlers?: ViewHandlers["nodeHandlers"] }) {
   const scoped = props.item.key ? props.nodeHandlers?.(props.item.key) : undefined;
   return <NativeItemButton {...props} {...scoped} />;
 }
 
-function NativeItemButton({ item, busy, onPress, canPress, chosen }: { item: UIItem; busy: string; onPress: SectionProps["onPress"]; canPress?: ViewHandlers["canPress"]; chosen?: string }) {
+function NativeItemButton({ item, unified, busy, onPress, canPress, chosen }: { item: UIItem; unified?: boolean; busy: string; onPress: SectionProps["onPress"]; canPress?: ViewHandlers["canPress"]; chosen?: string }) {
+  const pinned = usePinnedCardLook();
   if (!item.action) return null;
   const destructive = item.role === "destructive";
   const picked = !!chosen && chosen === item.action.id;
+  const disabled = (!!busy && busy !== item.action.id) || (canPress ? !canPress(item.action) : false);
+  if (pinned)
+    // in the pinned card: a tinted capsule the card's width, the accent's words on its wash over the surface, lighter
+    // than the card's gray in light and darker in dark, so they hold 4.5:1 (pinned-look.ts)
+    return (
+      <button
+        type="button"
+        disabled={disabled || busy === item.action.id}
+        aria-busy={busy === item.action.id || undefined}
+        onClick={() => onPress(item.action!, destructive)}
+        title={item.title}
+        className={cx(
+          "flex h-10 w-full min-w-0 items-center justify-center gap-1.5 rounded-full px-4 text-meta font-semibold transition-[background-color,color,transform,opacity,filter] duration-150 enabled:hover:brightness-105 enabled:active:scale-[0.96] disabled:opacity-45",
+          destructive ? "text-red" : "text-accent-ink",
+        )}
+        style={{ background: `color-mix(in srgb, ${destructive ? "var(--red)" : "var(--accent)"} 14%, var(--surface))` }}
+      >
+        {busy === item.action.id ? <Spinner /> : picked ? <Icon name="check" size={14} stroke={2.1} /> : null}
+        <span className="truncate">{item.title}</span>
+      </button>
+    );
+  if (unified) {
+    return (
+      <button
+        type="button"
+        disabled={disabled || busy === item.action.id}
+        aria-busy={busy === item.action.id || undefined}
+        onClick={() => onPress(item.action!, destructive)}
+        title={item.title}
+        data-primary={item.action.submit ? "true" : undefined}
+        className={cx("p-v14-cta-btn", destructive && "text-red")}
+      >
+        {busy === item.action.id ? <Spinner /> : picked ? <Icon name="check" size={14} stroke={2.1} /> : null}
+        <span className="truncate">{item.title}</span>
+      </button>
+    );
+  }
   return (
     <Button
       tone={item.action.submit ? "primary" : "secondary"}
       busy={busy === item.action.id}
       icon={picked ? "check" : undefined}
-      disabled={(!!busy && busy !== item.action.id) || (canPress ? !canPress(item.action) : false)}
+      disabled={disabled}
       onClick={() => onPress(item.action!, destructive)}
       title={item.title}
       className={cx("max-w-full min-w-0", destructive && "text-red")}
@@ -370,7 +442,7 @@ function Item(props: Omit<SectionProps, "section" | "embedded" | "onMore" | "bar
   return <div data-native-key={props.item.key}>{custom === undefined ? <NativeItem {...handlers} /> : custom}</div>;
 }
 
-function NativeItem({ item: it, compact, values, setValue, busy, onPress, onChoose, canPress, chosen, locked, onAct, onPicked, draft, local, nativeFetch, nativeAvailable, renderHtml, ...v6 }: Omit<SectionProps, "section" | "embedded" | "onMore" | "bare"> & { item: UIItem }) {
+function NativeItem({ item: it, compact, unified, values, setValue, busy, onPress, onChoose, canPress, chosen, locked, onAct, onPicked, draft, local, nativeFetch, nativeAvailable, renderHtml, model, onModelChange, exportMode, ...v6 }: Omit<SectionProps, "section" | "embedded" | "onMore" | "bare"> & { item: UIItem }) {
   const manager = useLinkManager();
   const pressable = (a: UIAction) => (canPress ? canPress(a) : true);
   const tiles = { glyphs: ROW_ICON, busy, onPress, canPress, ...v6 };
@@ -448,7 +520,7 @@ function NativeItem({ item: it, compact, values, setValue, busy, onPress, onChoo
         </Suspense>
       );
     case "stat_grid":
-      return <StatGrid item={it} compact={compact} />;
+      return <StatGrid item={it} compact={compact} unified={unified} exportMode={exportMode} />;
     case "segmented":
       return <Segmented item={it} value={values[it.name ?? ""] ?? it.value ?? ""} busy={!!busy || locked || (it.action ? !pressable(it.action) : false)} pending={busy === it.action?.id} onChoose={(v) => onChoose(it, v)} />;
     case "text": {
@@ -491,8 +563,8 @@ function NativeItem({ item: it, compact, values, setValue, busy, onPress, onChoo
       return <Row item={it} busy={busy} onPress={onPress} pressable={pressable} chosen={chosen} h={v6} />;
     case "button":
       return (
-        <div className="px-4 py-2.5">
-          <ItemButton item={it} busy={busy} onPress={onPress} canPress={canPress} chosen={chosen} />
+        <div className={unified ? "p-v14-action-row" : "px-4 py-2.5"}>
+          <ItemButton item={it} unified={unified} busy={busy} onPress={onPress} canPress={canPress} chosen={chosen} />
         </div>
       );
     case "link": {
@@ -520,6 +592,17 @@ function NativeItem({ item: it, compact, values, setValue, busy, onPress, onChoo
       return <><Field item={it} value={values[it.name ?? ""] ?? ""} locked={locked || !!local && it.kind === "secret"} onChange={(v) => it.name && setValue(it.name, v)} />{local && it.detail !== undefined && <p className="px-4 pb-2 text-xs text-ink-3">{it.detail}</p>}</>;
     case "divider":
       return <div role="separator" className="mx-4 my-1 border-t border-line" />;
+    // UI version 14: native reactive visual primitives & local control bar (lazy chunk, off idle tier)
+    case "cell_strip":
+    case "matrix_grid":
+    case "diagram":
+    case "formula":
+    case "control_bar":
+      return (
+        <Suspense fallback={null}>
+          <ViewBody14Item item={it} model={model} onModelChange={onModelChange} exportMode={exportMode} />
+        </Suspense>
+      );
     default:
       return null;
   }
@@ -536,8 +619,54 @@ const STAT_COLS: Record<number, string> = {
   6: "grid-cols-2 @xs:grid-cols-3 @2xl:grid-cols-6",
 };
 
-function StatGrid({ item, compact }: { item: UIItem; compact?: boolean }) {
+const STAT_UNIT_SPACE_RE = /^([+-]?\d[\d,.]*)(\s+)([A-Za-z/%][A-Za-z0-9/%._-]*|\/\s*\d+)$/;
+const STAT_UNIT_PCT_RE = /^([+-]?\d[\d,.]*)(%)$/;
+
+function splitStatValue(raw: string): { main: string; sep: string; unit: string } | null {
+  const m1 = STAT_UNIT_SPACE_RE.exec(raw);
+  if (m1) return { main: m1[1], sep: m1[2], unit: m1[3] };
+  const m2 = STAT_UNIT_PCT_RE.exec(raw);
+  if (m2) return { main: m2[1], sep: "", unit: m2[2] };
+  return null;
+}
+
+function StatGrid({ item, compact, unified, exportMode }: { item: UIItem; compact?: boolean; unified?: boolean; exportMode?: boolean }) {
   const stats = (item.stats ?? []).slice(0, 6);
+  if (unified) {
+    return (
+      <div className="@container">
+        <div className="p-v14-stat-grid" data-cols={Math.min(3, Math.max(1, stats.length))}>
+          {stats.map((st, i) => {
+            const tone = toneOf(st.tone);
+            const parts = splitStatValue(st.value);
+            return (
+              <div key={i} className="p-v14-stat-cell">
+                <div className="p-v14-stat-label truncate">{st.label}</div>
+                <div className="p-v14-stat-value-row" title={st.value}>
+                  {parts ? (
+                    <>
+                      <span className="p-v14-stat-num">{exportMode ? parts.main : <Rolling value={parts.main} />}</span>
+                      {parts.sep}
+                      <span className="p-v14-stat-unit" data-tight={parts.sep ? undefined : "1"}>{parts.unit}</span>
+                    </>
+                  ) : (
+                    <span className="p-v14-stat-num truncate">{exportMode ? st.value : <Rolling value={st.value} />}</span>
+                  )}
+                </div>
+                {st.spark && <Sparkline spark={st.spark} width={64} height={18} className="mt-1.5" />}
+                {st.detail && (
+                  <div className="p-v14-stat-detail" data-tone={tone}>
+                    {tone !== "neutral" && <span className="p-v14-dot" data-tone={tone} aria-hidden="true" />}
+                    <span className="truncate">{st.detail}</span>
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      </div>
+    );
+  }
   return (
     <div className="@container">
       <div className={cx("grid gap-x-4 gap-y-3 px-4", compact ? "py-2" : "py-3", STAT_COLS[stats.length] ?? STAT_COLS[6])}>
@@ -547,7 +676,7 @@ function StatGrid({ item, compact }: { item: UIItem; compact?: boolean }) {
             <div key={i} className="min-w-0">
               <div className="truncate text-[11.5px] text-ink-3">{st.label}</div>
               <div className={cx("mt-0.5 truncate leading-tight font-semibold text-ink", compact ? "text-[18px]" : "text-[20px]")} title={st.value}>
-                <Rolling value={st.value} />
+                {exportMode ? st.value : <Rolling value={st.value} />}
               </div>
               {/* UI version 6: the stat's trend, under its number (beside it, a narrow column would cut the number short) */}
               {st.spark && <Sparkline spark={st.spark} width={64} height={18} className="mt-1" />}
@@ -724,21 +853,26 @@ function RowLead({ item, onImageFailed }: { item: UIItem; onImageFailed?: () => 
  */
 function Row({ item: it, busy, onPress, pressable, chosen, h }: { item: UIItem; busy: string; onPress: ViewHandlers["onPress"]; pressable: (a: UIAction) => boolean; chosen?: string; h: V6Handlers }) {
   const menu = useRowMenu(it.actions, ROW_ICON, onPress, !busy);
+  const pinned = usePinnedCardLook();
   const c = it.control;
   const slider = c?.kind === "slider";
   const body = (
     <>
       <RowLead item={it} onImageFailed={h.onImageFailed} />
+      {pinned ? (
+        <PinnedRowLines item={it} />
+      ) : (
       <div className="min-w-0 flex-1">
         <div className="truncate text-[13px] text-ink">{it.title}</div>
         {/* read, not cut at one line: two lines at most, as iOS draws it (#13605); the row's button never wraps */}
         {it.subtitle && <div className="mt-0.5 line-clamp-2 text-submeta break-words whitespace-normal text-ink-3">{it.subtitle}</div>}
       </div>
+      )}
       {it.spark && <Sparkline spark={it.spark} />}
       {it.value && !slider && <span className="min-w-0 max-w-[45%] truncate text-[12.5px] text-ink-2 tabular-nums"><Rolling value={it.value} /></span>}
       {/* a slider's row says the value it is at, as the thumb moves */}
       {slider && <span className="shrink-0 truncate text-[12.5px] text-ink-2 tabular-nums">{sliderText(c, h)}</span>}
-      {it.badge?.text && <Badge badge={it.badge} />}
+      {it.badge?.text && !pinned && <Badge badge={it.badge} />}
       {it.action && (busy === it.action.id ? <Spinner /> : <Icon name={chosen === it.action.id ? "check" : "chevronRight"} size={12} stroke={2} className={cx("shrink-0", chosen === it.action.id ? "text-accent" : "text-ink-3")} />)}
     </>
   );
@@ -748,12 +882,12 @@ function Row({ item: it, busy, onPress, pressable, chosen, h }: { item: UIItem; 
       disabled={!!busy || !pressable(it.action)}
       aria-pressed={chosen ? chosen === it.action.id : undefined}
       onClick={() => onPress(it.action!)}
-      className={cx("flex min-w-0 flex-1 w-full items-center gap-3 py-2.5 pl-4 text-left whitespace-nowrap transition-colors enabled:hover:bg-hover", chosen === it.action.id && "bg-accent-tint", c && !slider ? "pr-2" : menu.button ? "pr-1" : "pr-4")}
+      className={cx("flex min-w-0 flex-1 w-full items-center gap-3", pinned ? "py-1.5" : "py-2.5", "pl-4 text-left whitespace-nowrap transition-colors enabled:hover:bg-hover", chosen === it.action.id && "bg-accent-tint", c && !slider ? "pr-2" : menu.button ? "pr-1" : "pr-4")}
     >
       {body}
     </button>
   ) : (
-    <div className={cx("flex min-w-0 flex-1 items-center gap-3 py-2.5 pl-4 whitespace-nowrap", c && !slider ? "pr-2" : menu.button ? "pr-1" : "pr-4")}>{body}</div>
+    <div className={cx("flex min-w-0 flex-1 items-center gap-3", pinned ? "py-1.5" : "py-2.5", "pl-4 whitespace-nowrap", c && !slider ? "pr-2" : menu.button ? "pr-1" : "pr-4")}>{body}</div>
   );
   if (!c && !menu.button) return line;
   return (
@@ -773,54 +907,50 @@ function Row({ item: it, busy, onPress, pressable, chosen, h }: { item: UIItem; 
   );
 }
 
+/**
+ * A row's lines in the pinned card (pinned-look.ts): its title in the card's size, its subtitle in two lines at most,
+ * and its badge leading the subtitle as words in its color before " · ", or, without a subtitle, the title as a tag on
+ * a 14% wash of its color (the iPhone's `pinnedLines`).
+ */
+function PinnedRowLines({ item: it }: { item: UIItem }) {
+  const badge = it.badge?.text ? it.badge : undefined;
+  const ink = badge ? pinnedBadgeInk(badge) : undefined;
+  const wash = badge && (colorOf(badge.color) && toneOf(badge.tone) === "neutral" ? hueTint(badge.color) : `color-mix(in srgb, ${ink} 14%, transparent)`);
+  return (
+    <div className="min-w-0 flex-1">
+      <div className="flex min-w-0 items-center gap-1.5">
+        {badge && !it.subtitle && <span className="shrink-0 rounded-chip px-1.5 text-label font-semibold" style={{ color: ink, background: wash }}>{badge.text}</span>}
+        <span className="min-w-0 truncate text-meta text-ink">{it.title}</span>
+      </div>
+      {it.subtitle && (
+        <div className="mt-0.5 line-clamp-2 text-label leading-snug break-words whitespace-normal text-ink-2">
+          {badge && <><span className="font-semibold" style={{ color: ink }}>{badge.text}</span>{" · "}</>}
+          {it.subtitle}
+        </div>
+      )}
+    </div>
+  );
+}
+
 /** A slider row's value as shown (the user's while it is on its way). */
 function sliderText(c: NonNullable<UIItem["control"]>, h: V6Handlers): string {
   const v = Number(h.controls?.[c.name] ?? c.value ?? c.min ?? 0);
   return c.display && v === c.value ? c.display : `${v}${c.unit ? ` ${c.unit}` : ""}`;
 }
 
-// markdown: only the safe part — headings, paragraphs, lists, emphasis, code, quotes and https links. No HTML, no
-// pictures; anything else shows as its text.
-// UI version 4 adds GFM's tables and task lists (a pull request's description has them).
-// Fenced ```mermaid blocks draw offline via the shared lazy MermaidPre helper and fall back to code on syntax errors.
-const MD_ALLOWED = ["p", "h1", "h2", "h3", "ul", "ol", "li", "strong", "em", "del", "code", "pre", "blockquote", "a", "br", "hr", "table", "thead", "tbody", "tr", "th", "td", "input"];
+const markdown = onDemand(() => import("./ViewMarkdown"));
+
+/** A renderer supplied by image export so the capture measures rich card content on its first draw. */
+export const ViewMarkdownRenderer = createContext<typeof import("./ViewMarkdown").ViewMarkdown | null>(null);
 
 export function ViewMarkdown({ text, compact }: { text: string; compact?: boolean }) {
-  const manager = useLinkManager();
+  const supplied = useContext(ViewMarkdownRenderer);
+  const module = markdown.useModule(!supplied && Boolean(text));
+  const Render = supplied ?? module?.ViewMarkdown;
+  const body = text.slice(0, 20_000);
   return (
     <div className={cx("prose-j prose-sm px-4 py-2.5 select-text", compact && "prose-compact")}>
-      <ReactMarkdown
-        remarkPlugins={[remarkGfm]}
-        allowedElements={MD_ALLOWED}
-        unwrapDisallowed
-        skipHtml
-        urlTransform={(url) => (isHttps(url) ? url : "")}
-        components={{
-          h1: ({ children }) => <h3>{children}</h3>,
-          h2: ({ children }) => <h4>{children}</h4>,
-          h3: ({ children }) => <h5>{children}</h5>,
-          pre: MermaidPre,
-          a: ({ href, children }) =>
-            href ? (
-              <a
-                href={href}
-                target="_blank"
-                rel="noreferrer noopener"
-                onClick={(e) => {
-                  if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey) return;
-                  e.preventDefault();
-                  openLink(href, undefined, manager);
-                }}
-              >
-                {children}
-              </a>
-            ) : (
-              <span>{children}</span>
-            ),
-        }}
-      >
-        {text.slice(0, 20000)}
-      </ReactMarkdown>
+      {Render ? <Render text={body} /> : <div className="whitespace-pre-wrap break-words">{body}</div>}
     </div>
   );
 }

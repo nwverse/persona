@@ -21,6 +21,8 @@ import (
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
+	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -533,7 +535,7 @@ func (f *fakeHub) deviceCall(ctx context.Context, p DeviceCall) (json.RawMessage
 			return nil, f.failSendOnce[p.Device+"/"+sid]
 		}
 		f.sentOnce = append(f.sentOnce, a)
-		if id, _ := a["client_msg_id"].(string); strings.HasPrefix(id, "model-retry:") {
+		if id, _ := a["client_msg_id"].(string); strings.HasPrefix(id, "model-retry:") || strings.HasPrefix(id, "work-wake:") || strings.HasPrefix(id, "reanswer:") {
 			for _, prior := range f.agentSent {
 				if prior["client_msg_id"] == id {
 					return json.RawMessage(`{}`), nil
@@ -655,7 +657,7 @@ func (f *fakeHub) deviceCall(ctx context.Context, p DeviceCall) (json.RawMessage
 					external = append(external, l)
 				}
 			}
-			return json.Marshal(launcherListing{Source: proto.ExternalLauncherSource, Launchers: external})
+			return json.Marshal(models.LauncherListing{Source: proto.ExternalLauncherSource, Launchers: external})
 		}
 		if f.launcherGate != nil {
 			gate := f.launcherGate
@@ -706,7 +708,7 @@ func (f *fakeHub) deviceCall(ctx context.Context, p DeviceCall) (json.RawMessage
 			models = []proto.AgentModel{}
 		}
 		return json.Marshal(proto.LauncherModels{Agent: launcherAgent(name), Models: models, Locked: f.modelsLocked[name]})
-	case DeviceLaunchersCatalog:
+	case models.DeviceLaunchersCatalog:
 		if !f.catalogNodes {
 			return nil, fmt.Errorf("unknown method %s", p.Method)
 		}
@@ -719,7 +721,7 @@ func (f *fakeHub) deviceCall(ctx context.Context, p DeviceCall) (json.RawMessage
 		}
 		f.catalog[p.Device] = m.Launchers
 		return json.RawMessage(`{"ok":true}`), nil
-	case DeviceLaunchersOwnService:
+	case models.DeviceLaunchersOwnService:
 		agent, _ := a["agent"].(string)
 		st, ok := f.ownServices[p.Device+"/"+agent]
 		if !ok {
@@ -1182,7 +1184,7 @@ func (f *fakeHub) itemsReadAfter(from int) bool {
 	return false
 }
 
-// watcherReadAfter is the goroutine ("goroutine N") of the first run watcher (watchScheduledRun, through
+// watcherReadAfter is the goroutine ("goroutine N") of the first run watcher (WatchScheduledRun, through
 // waitTurnEnd's poll) that read sid's session after the first `from` calls, or "" when none did yet. Calls are logged
 // under the lock the sessions are, so that read saw every change made before `from` was taken.
 func (f *fakeHub) watcherReadAfter(from int, sid string) string {
@@ -1203,7 +1205,7 @@ func runWatcherGoroutine() (string, bool) {
 	buf := make([]byte, 1<<14)
 	stack := string(buf[:runtime.Stack(buf, false)])
 	header, _, _ := strings.Cut(stack, " [")
-	return header, strings.Contains(stack, ".watchScheduledRun(")
+	return header, strings.Contains(stack, ".WatchScheduledRun(")
 }
 
 func (f *fakeHub) callCount() int {
@@ -1218,114 +1220,35 @@ func (f *fakeHub) eventTypes() string {
 	return strings.Join(f.events, " ")
 }
 
-// memStore keeps settings as JSON, like Postgres does; it has no plans or feed (a hub without a database keeps those
-// in memory, as Service does with no store).
+// memStore is platformtest.MemStore (settings kept as JSON, like Postgres does; no plans or feed, as a hub without a
+// database keeps those in memory, as Service does with no store) with the tables only the root package's tests need:
+// outside directions and channel admissions (testkit_channels_ext_test.go), written with the settings they come with.
 type memStore struct {
-	noPlans
+	platformtest.MemStore
+	noPlanHistory
+	// mu guards outside and channelAdmissions; it is taken before the embedded store's lock, never after. Stores
+	// that wrap memStore guard state of their own with it too.
 	mu                sync.Mutex
-	vals              map[string][]byte
 	outside           map[string]db.OutsideDirection
-	puts              int
 	channelAdmissions map[int64]db.ChannelAdmission
-	// failSetting: what reading a setting fails with (nil: it reads; set through setFailSetting).
-	failSetting error
-	// failPut: what writing settings fails with (nil: it writes; set through setFailPut); nothing is written then.
-	failPut error
-	// failKeys: what reading one key fails with, the other keys still reading (set through failKey).
-	failKeys map[string]error
-	// routing: the model_routing rows written (PutModelRouting).
-	routing []db.ModelRoutingRow
-	// placements: the full PlacementRow records written via PutPlacement, keyed by ID.
-	placements map[string]db.PlacementRow
 }
 
-// rawSetting returns a cloned copy of the raw JSON bytes stored for key under m.mu.
-func (m *memStore) rawSetting(key string) ([]byte, bool) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	raw, ok := m.vals[key]
-	if !ok {
-		return nil, false
+// memStoreOf is a store holding vals, raw.
+func memStoreOf(vals map[string][]byte) *memStore {
+	st := &memStore{}
+	for key, raw := range vals {
+		st.SetRaw(key, raw)
 	}
-	return slices.Clone(raw), true
-}
-
-// setRawSetting stores raw JSON bytes directly for key under m.mu without incrementing puts (for seeding raw or corrupt JSON).
-func (m *memStore) setRawSetting(key string, raw []byte) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.vals == nil {
-		m.vals = map[string][]byte{}
-	}
-	m.vals[key] = slices.Clone(raw)
-}
-
-// putCount returns the number of settings writes recorded under m.mu.
-func (m *memStore) putCount() int {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.puts
-}
-
-// snapshotRaw captures putCount and a cloned copy of key's stored JSON bytes atomically under m.mu.
-func (m *memStore) snapshotRaw(key string) (int, []byte) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.puts, slices.Clone(m.vals[key])
-}
-
-// setFailSetting makes reading every setting fail with err from now on; nil reads them again. It takes the lock, as the
-// manager's own goroutines (the space backfill's read of the to-dos, conversation_space_backfill.go) read settings
-// while a test runs.
-func (m *memStore) setFailSetting(err error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.failSetting = err
-}
-
-// failKey makes reading key fail with err from now on; nil reads it again.
-func (m *memStore) failKey(key string, err error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.failKeys == nil {
-		m.failKeys = map[string]error{}
-	}
-	if err == nil {
-		delete(m.failKeys, key)
-	} else {
-		m.failKeys[key] = err
-	}
-}
-
-// noPlans is a store without the task_plans and assistant_feed tables.
-type noPlans struct{}
-
-func (m *memStore) PutPlacement(ctx context.Context, p db.PlacementRow) error {
-	if err := m.PutSetting(ctx, "placement."+p.ID, p.Decision); err != nil {
-		return err
-	}
-	m.mu.Lock()
-	if m.placements == nil {
-		m.placements = map[string]db.PlacementRow{}
-	}
-	cp := p
-	cp.Decision = slices.Clone(p.Decision)
-	m.placements[p.ID] = cp
-	m.mu.Unlock()
-	return nil
+	return st
 }
 
 func (m *memStore) ConfirmPendingPlacement(ctx context.Context, taskID, machine, sessionID string) (bool, error) {
 	if taskID == "" || machine == "" || sessionID == "" {
 		return false, nil
 	}
-	m.mu.Lock()
 	var bestKey string
 	var best placement
-	for key, raw := range m.vals {
-		if !strings.HasPrefix(key, "placement.") {
-			continue
-		}
+	for key, raw := range m.RawPrefix("placement.") {
 		var p placement
 		if json.Unmarshal(raw, &p) != nil {
 			continue
@@ -1345,7 +1268,6 @@ func (m *memStore) ConfirmPendingPlacement(ctx context.Context, taskID, machine,
 			bestKey, best = key, p
 		}
 	}
-	m.mu.Unlock()
 	if bestKey == "" {
 		return false, nil
 	}
@@ -1362,21 +1284,60 @@ func (m *memStore) ConfirmPendingPlacement(ctx context.Context, taskID, machine,
 	return true, nil
 }
 
-func (noPlans) PutPlacement(context.Context, db.PlacementRow) error { return nil }
+// noPlanHistory is noPlans' answer to the two plan and feed reads platformtest.MemStore lacks. memStore cannot embed
+// noPlans beside platformtest.MemStore, as the methods both have would cancel out; embedding this keeps the two
+// methods one level deep in memStore, as they were with noPlans, so a store embedding both a memStore and another
+// noPlans store still resolves them (ownerActionAttributionStore).
+type noPlanHistory struct{}
 
-func (m *memStore) PutModelRouting(_ context.Context, r db.ModelRoutingRow) error {
+func (noPlanHistory) TaskPlansMadeSince(ctx context.Context, since time.Time) ([]db.TaskPlanRow, error) {
+	return noPlans{}.TaskPlansMadeSince(ctx, since)
+}
+
+func (noPlanHistory) FeedConversations(ctx context.Context, conversations, refs []string) (map[string][]string, error) {
+	return noPlans{}.FeedConversations(ctx, conversations, refs)
+}
+
+func (m *memStore) OutsideDirections(_ context.Context) (map[string]db.OutsideDirection, error) {
+	if read, _ := m.Failures(); read != nil {
+		return nil, read
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.routing = append(m.routing, r)
+	out := make(map[string]db.OutsideDirection, len(m.outside))
+	for id, ref := range m.outside {
+		out[id] = ref
+	}
+	return out, nil
+}
+
+// CreateOutsideDirection writes the direction's row and its settings together, or nothing.
+func (m *memStore) CreateOutsideDirection(ctx context.Context, id string, ref db.OutsideDirection, values map[string]any) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if _, write := m.Failures(); write != nil {
+		return write
+	}
+	if _, exists := m.outside[id]; exists {
+		return errors.New("outside direction already exists")
+	}
+	if err := m.PutSettings(ctx, values); err != nil {
+		return err
+	}
+	if m.outside == nil {
+		m.outside = map[string]db.OutsideDirection{}
+	}
+	m.outside[id] = ref
 	return nil
 }
 
-// modelRoutings are the model_routing rows written so far.
-func (m *memStore) modelRoutings() []db.ModelRoutingRow {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return slices.Clone(m.routing)
-}
+// noPlans is a store without the task_plans and assistant_feed tables.
+type noPlans struct{}
+
+func (noPlans) PutPlacement(context.Context, db.PlacementRow) error { return nil }
 
 func (noPlans) PutModelRouting(context.Context, db.ModelRoutingRow) error { return nil }
 
@@ -1415,179 +1376,6 @@ func (noPlans) FeedByRef(context.Context, string, []string, int) ([]db.FeedRow, 
 // FeedConversations: none, as no item is ever written here (what an extension is shown of a to-do, todo_scope.go).
 func (noPlans) FeedConversations(context.Context, []string, []string) (map[string][]string, error) {
 	return map[string][]string{}, nil
-}
-
-func (m *memStore) Setting(_ context.Context, key string, out any) (bool, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.failSetting != nil {
-		return false, m.failSetting
-	}
-	if err := m.failKeys[key]; err != nil {
-		return false, err
-	}
-	b, ok := m.vals[key]
-	if !ok {
-		return false, nil
-	}
-	return true, json.Unmarshal(b, out)
-}
-
-func (m *memStore) SettingsPrefix(_ context.Context, prefix string) (map[string]json.RawMessage, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.failSetting != nil {
-		return nil, m.failSetting
-	}
-	values := map[string]json.RawMessage{}
-	for key, raw := range m.vals {
-		if !strings.HasPrefix(key, prefix) {
-			continue
-		}
-		if err := m.failKeys[key]; err != nil {
-			return nil, err
-		}
-		values[key] = append(json.RawMessage(nil), raw...)
-	}
-	return values, nil
-}
-
-func (m *memStore) setFailPut(err error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.failPut = err
-}
-
-func (m *memStore) PutSetting(_ context.Context, key string, v any) error {
-	b, err := json.Marshal(v)
-	if err != nil {
-		return err
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.failPut != nil {
-		return m.failPut
-	}
-	if m.vals == nil {
-		m.vals = map[string][]byte{}
-	}
-	m.vals[key] = b
-	m.puts++
-	return nil
-}
-
-// PutSettings marshals every value before taking the lock and committing the complete batch.
-func (m *memStore) PutSettings(ctx context.Context, values map[string]any) error {
-	encoded := make(map[string][]byte, len(values))
-	for key, value := range values {
-		b, err := json.Marshal(value)
-		if err != nil {
-			return err
-		}
-		encoded[key] = b
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if m.failPut != nil {
-		return m.failPut
-	}
-	if m.vals == nil {
-		m.vals = map[string][]byte{}
-	}
-	for key, b := range encoded {
-		m.vals[key] = b
-	}
-	m.puts += len(encoded)
-	return nil
-}
-
-func (m *memStore) UpdateSetting(ctx context.Context, key string, edit func(json.RawMessage) (json.RawMessage, error)) (json.RawMessage, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if err := cmp.Or(m.failSetting, m.failKeys[key]); err != nil {
-		return nil, err
-	}
-	current := m.vals[key]
-	next, err := edit(slices.Clone(current))
-	if err != nil || next == nil {
-		return slices.Clone(current), err
-	}
-	if m.failPut != nil {
-		return nil, m.failPut
-	}
-	if m.vals == nil {
-		m.vals = map[string][]byte{}
-	}
-	m.vals[key] = slices.Clone(next)
-	m.puts++
-	return next, nil
-}
-
-func (m *memStore) TakeSetting(_ context.Context, key string, out any) (bool, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.failPut != nil {
-		return false, m.failPut
-	}
-	raw, ok := m.vals[key]
-	if !ok {
-		return false, nil
-	}
-	delete(m.vals, key)
-	return true, json.Unmarshal(raw, out)
-}
-
-func (m *memStore) OutsideDirections(_ context.Context) (map[string]db.OutsideDirection, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.failSetting != nil {
-		return nil, m.failSetting
-	}
-	out := make(map[string]db.OutsideDirection, len(m.outside))
-	for id, ref := range m.outside {
-		out[id] = ref
-	}
-	return out, nil
-}
-
-func (m *memStore) CreateOutsideDirection(ctx context.Context, id string, ref db.OutsideDirection, values map[string]any) error {
-	encoded := make(map[string][]byte, len(values))
-	for key, value := range values {
-		b, err := json.Marshal(value)
-		if err != nil {
-			return err
-		}
-		encoded[key] = b
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if m.failPut != nil {
-		return m.failPut
-	}
-	if _, exists := m.outside[id]; exists {
-		return errors.New("outside direction already exists")
-	}
-	if m.vals == nil {
-		m.vals = map[string][]byte{}
-	}
-	if m.outside == nil {
-		m.outside = map[string]db.OutsideDirection{}
-	}
-	for key, b := range encoded {
-		m.vals[key] = b
-	}
-	m.outside[id] = ref
-	m.puts += len(encoded) + 1
-	return nil
 }
 
 // newTestService is an assistant on f with an in-memory store.
@@ -1714,7 +1502,7 @@ func withSettings(t testing.TB, f *fakeHub, s *Service) *Service {
 	s.noReportHold = true
 	// Legacy tests pre-populate synthetic shell/runtime launchers on fake hubs without opting each in;
 	// execution_discovered_test.go turns this off to exercise production opt-in directly.
-	s.discoveredAllowAll = true
+	s.models().AllowAllDiscovered(true)
 	// And with no information tagging (info_tag.go), as before it: its tests turn it on (f.infoTagModel).
 	s.noInfoTag = !f.infoTagModel
 	if f.settings != nil {
@@ -2085,9 +1873,9 @@ type fakeAnswer struct {
 }
 
 // modelRecordOf is what s's model configuration has purpose set to.
-func modelRecordOf(t *testing.T, s *Service, purpose string) modelRecord {
+func modelRecordOf(t *testing.T, s *Service, purpose string) models.ModelRecord {
 	t.Helper()
-	r, err := s.modelRecord(context.Background(), purpose)
+	r, err := s.models().ModelRecord(context.Background(), purpose)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2098,7 +1886,7 @@ func modelRecordOf(t *testing.T, s *Service, purpose string) modelRecord {
 func setModel(t *testing.T, s *Service, purpose string, b ModelBinding) {
 	t.Helper()
 	r := modelRecordOf(t, s, purpose)
-	if err := s.saveModel(context.Background(), purpose, modelRecord{Revision: r.Revision, Binding: b}); err != nil {
+	if err := s.models().SaveModel(context.Background(), purpose, models.ModelRecord{Revision: r.Revision, Binding: b}); err != nil {
 		t.Fatal(err)
 	}
 }

@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_schedule
+
 package assistant
 
 import (
@@ -9,45 +11,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-func todoProgressTask(todoID string) Task {
-	return Task{ID: "progress-check", Title: "Backfill check", Prompt: "Advance the backfill",
-		TodoID: todoID, Repeat: repeatInterval, EveryMinutes: 30, Enabled: true, Push: pushAsked}
-}
-
-func assessTodoRun(t *testing.T, s *Service, id string, change func()) (ScheduleRun, ScheduleTodoAssessment) {
-	t.Helper()
-	task, _ := taskByID(s, id)
-	before, _ := s.scheduledTodoSnapshot(t.Context(), task, ScheduleRun{})
-	task.todoBefore = &before
-	run := ScheduleRun{RefID: task.ID, At: time.Now().UTC(), Status: runOK, MachineID: "server", SessionID: "check",
-		TodoProgress: &ScheduleTodoAssessment{TodoID: task.TodoID, State: "pending"}}
-	run.ID = s.recordRun(run)
-	if change != nil {
-		change()
-	}
-	s.finishScheduledTodo(t.Context(), task, run)
-	_, runs := scheduleState(s)
-	for _, r := range runs {
-		if r.ID == run.ID && r.TodoProgress != nil {
-			return run, *r.TodoProgress
-		}
-	}
-	t.Fatal("missing assessment")
-	return run, ScheduleTodoAssessment{}
-}
-
-// assessTodoBaseline runs task id's first linked check, which only sets the baseline the next one compares with.
-func assessTodoBaseline(t *testing.T, s *Service, id string) {
-	t.Helper()
-	if _, result := assessTodoRun(t, s, id, nil); result.State != "baseline" || result.NoProgress != 0 {
-		t.Fatalf("the first linked run was more than a baseline: %+v", result)
-	}
-}
 
 func TestScheduledTodoEvidenceAndStreakReset(t *testing.T) {
 	for _, kind := range []string{"answer", "criterion", "explicit report"} {
@@ -185,42 +153,42 @@ func TestScheduledTodoNewAgentAdvancesWithUnreadableHistory(t *testing.T) {
 	if result.State != "progress" || result.NoProgress != 0 {
 		t.Fatalf("the new Agent's answer did not count as progress: %+v", result)
 	}
-	if !scheduledTodoAdvanced(previous.TodoProgress.Snapshot, after) {
+	if !schedule.ScheduledTodoAdvanced(previous.TodoProgress.Snapshot, after) {
 		t.Fatal("the unreadable Agent masked progress from the new Agent")
 	}
 }
 
 func TestScheduledTodoAdvancedWithIncompleteBaseline(t *testing.T) {
 	store := &memStore{}
-	store.failKey(originsKey, errors.New("conversation origins unavailable"))
+	store.FailKey(originsKey, errors.New("conversation origins unavailable"))
 	s := New(Options{Hub: newFakeHub(), Store: func() Store { return store }, Logf: testLogf(t)})
 	worker := TodoAgent{MachineID: "box", SessionID: "worker"}
 	todo := Todo{ID: "backfill", Origin: "conv1", Supervision: &Supervision{Supervisor: "conv1"}, Agents: []TodoAgent{worker}}
 	putTodo(s, todo)
-	global, active := s.scheduledTodoSnapshot(t.Context(), todoProgressTask(todo.ID), ScheduleRun{})
+	global, active := s.scheduledTodoSnapshot(t.Context(), todoProgressTask(todo.ID), schedule.ScheduleRun{})
 	key := evidenceHash([2]string{worker.MachineID, worker.SessionID})
 	if !active || !global.Unknown || !global.Unreadable[key] {
 		t.Fatalf("expected an unreadable origins baseline: %+v", global)
 	}
 
-	partial := scheduleTodoSnapshot{Unknown: true, Unreadable: map[string]bool{key: true}}
-	recovered := scheduleTodoSnapshot{Answers: map[string]string{key: "pre-existing answer"}}
-	other := scheduleTodoSnapshot{Answers: map[string]string{"another-agent": "answer"}}
-	report := scheduleTodoSnapshot{Report: "reported progress"}
+	partial := schedule.ScheduleTodoSnapshot{Unknown: true, Unreadable: map[string]bool{key: true}}
+	recovered := schedule.ScheduleTodoSnapshot{Answers: map[string]string{key: "pre-existing answer"}}
+	other := schedule.ScheduleTodoSnapshot{Answers: map[string]string{"another-agent": "answer"}}
+	report := schedule.ScheduleTodoSnapshot{Report: "reported progress"}
 	for _, tc := range []struct {
 		name          string
-		before, after scheduleTodoSnapshot
+		before, after schedule.ScheduleTodoSnapshot
 		advanced      bool
 	}{
 		{"recovered Agent's old answer", partial, recovered, false},
 		{"unseen Agent after origins read failure", global, other, false},
-		{"unseen Agent after legacy global failure", scheduleTodoSnapshot{Unknown: true}, other, false},
-		{"unseen Agent after retaining a readable baseline", retainTodoEvidence(scheduleTodoSnapshot{}, global), other, true},
+		{"unseen Agent after legacy global failure", schedule.ScheduleTodoSnapshot{Unknown: true}, other, false},
+		{"unseen Agent after retaining a readable baseline", schedule.RetainTodoEvidence(schedule.ScheduleTodoSnapshot{}, global), other, true},
 		{"first report with unreadable Agent", partial, report, true},
 		{"first report after origins read failure", global, report, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := scheduledTodoAdvanced(tc.before, tc.after); got != tc.advanced {
+			if got := schedule.ScheduledTodoAdvanced(tc.before, tc.after); got != tc.advanced {
 				t.Fatalf("scheduledTodoAdvanced = %v, want %v", got, tc.advanced)
 			}
 		})
@@ -272,8 +240,8 @@ func TestScheduledTodoPersistedStreakOutlivesHistoryAndRestart(t *testing.T) {
 	setTasks(s, task)
 	assessTodoBaseline(t, s, task.ID)
 	first, _ := assessTodoRun(t, s, task.ID, nil)
-	for i := 0; i <= maxRuns; i++ {
-		s.recordRun(ScheduleRun{RefID: task.ID, Status: runOK})
+	for i := 0; i <= schedule.MaxRuns; i++ {
+		s.schedule().RecordRun(schedule.ScheduleRun{RefID: task.ID, Status: schedule.RunOK})
 	}
 	_, runs := scheduleState(s)
 	for _, r := range runs {
@@ -300,22 +268,22 @@ func TestScheduledTodoCompletionIsIdempotentAndOrdered(t *testing.T) {
 	setTasks(s, task)
 	assessTodoBaseline(t, s, task.ID)
 	first, _ := assessTodoRun(t, s, task.ID, nil)
-	s.finishScheduledTodo(t.Context(), task, first)
+	s.schedule().FinishScheduledTodo(t.Context(), task, first)
 	current, _ := taskByID(s, task.ID)
 	if current.TodoProgress.NoProgress != 1 {
 		t.Fatal("replaying the first completed run counted it twice")
 	}
 	second, _ := assessTodoRun(t, s, task.ID, nil)
-	s.finishScheduledTodo(t.Context(), task, second)
-	s.finishScheduledTodo(t.Context(), task, first)
+	s.schedule().FinishScheduledTodo(t.Context(), task, second)
+	s.schedule().FinishScheduledTodo(t.Context(), task, first)
 	cur, _ := s.todoNow(todo.ID)
 	current, _ = taskByID(s, task.ID)
 	if current.TodoProgress.NoProgress != 2 || len(cur.Supervision.Reviews) != 1 {
 		t.Fatalf("replays duplicated or replaced the decision: %+v %+v", current.TodoProgress, cur.Supervision)
 	}
-	older := ScheduleRun{RefID: task.ID, At: first.At.Add(-time.Minute), Status: runOK, MachineID: "server", SessionID: "old"}
-	older.ID = s.recordRun(older)
-	s.finishScheduledTodo(t.Context(), task, older)
+	older := schedule.ScheduleRun{RefID: task.ID, At: first.At.Add(-time.Minute), Status: schedule.RunOK, MachineID: "server", SessionID: "old"}
+	older.ID = s.schedule().RecordRun(older)
+	s.schedule().FinishScheduledTodo(t.Context(), task, older)
 	current, _ = taskByID(s, task.ID)
 	if current.TodoProgress.Run != second.ID || current.TodoProgress.NoProgress != 2 {
 		t.Fatal("a late older run overwrote the current streak")
@@ -341,10 +309,10 @@ func TestScheduledTodoInactiveAndExistingDecisionGuards(t *testing.T) {
 				case "superseded":
 					cur.Lineage = []LineageStep{{TodoID: cur.ID, SupersededBy: "successor"}}
 				case "paused":
-					sc := s.loadSchedule(t.Context())
-					sc.mu.Lock()
-					sc.tasks[0].Enabled = false
-					sc.mu.Unlock()
+					sc := s.schedule().LoadSchedule(t.Context())
+					sc.Mu.Lock()
+					sc.Tasks[0].Enabled = false
+					sc.Mu.Unlock()
 				case "existing decision":
 					cur.Supervision.State = reviewNeedsUser
 					cur.Supervision.Reviews = []TaskReview{{Verdict: reviewNeedsUser, Reason: "An existing owner question"}}
@@ -364,7 +332,7 @@ func TestScheduledTodoInactiveAndExistingDecisionGuards(t *testing.T) {
 }
 
 func TestScheduledTodoPersistenceFailureIsVisibleWithoutDoubleCount(t *testing.T) {
-	for _, key := range []string{tasksKey, runsKey} {
+	for _, key := range []string{schedule.TasksKey, schedule.RunsKey} {
 		t.Run(key, func(t *testing.T) {
 			store := &scheduleWriteStore{Store: &memStore{}}
 			s, _ := newQuietServiceOn(t, store)
@@ -375,13 +343,13 @@ func TestScheduledTodoPersistenceFailureIsVisibleWithoutDoubleCount(t *testing.T
 			task := todoProgressTask(todo.ID)
 			setTasks(s, task)
 			assessTodoBaseline(t, s, task.ID)
-			before, _ := s.scheduledTodoSnapshot(t.Context(), task, ScheduleRun{})
-			task.todoBefore = &before
-			run := ScheduleRun{RefID: task.ID, Status: runOK, At: time.Now(), MachineID: "server", SessionID: "check",
-				TodoProgress: &ScheduleTodoAssessment{TodoID: todo.ID, State: "pending"}}
-			run.ID = s.recordRun(run)
+			before, _ := s.scheduledTodoSnapshot(t.Context(), task, schedule.ScheduleRun{})
+			task.TodoBefore = &before
+			run := schedule.ScheduleRun{RefID: task.ID, Status: schedule.RunOK, At: time.Now(), MachineID: "server", SessionID: "check",
+				TodoProgress: &schedule.ScheduleTodoAssessment{TodoID: todo.ID, State: "pending"}}
+			run.ID = s.schedule().RecordRun(run)
 			store.failWrites(key)
-			s.finishScheduledTodo(t.Context(), task, run)
+			s.schedule().FinishScheduledTodo(t.Context(), task, run)
 			s.supervise.mu.Lock()
 			signals := len(s.supervise.pending)
 			told := false
@@ -394,9 +362,9 @@ func TestScheduledTodoPersistenceFailureIsVisibleWithoutDoubleCount(t *testing.T
 			if signals == 0 || !told {
 				t.Fatal("a failed assessment disappeared without a check signal to the supervisor")
 			}
-			runOf := func(runs []ScheduleRun) *ScheduleRun {
+			runOf := func(runs []schedule.ScheduleRun) *schedule.ScheduleRun {
 				t.Helper()
-				i := slices.IndexFunc(runs, func(r ScheduleRun) bool { return r.ID == run.ID })
+				i := slices.IndexFunc(runs, func(r schedule.ScheduleRun) bool { return r.ID == run.ID })
 				if i < 0 {
 					t.Fatal("the run under test is not in the history")
 				}
@@ -404,19 +372,19 @@ func TestScheduledTodoPersistenceFailureIsVisibleWithoutDoubleCount(t *testing.T
 			}
 			_, failedRuns := scheduleState(s)
 			wantState := "error"
-			if key == runsKey {
+			if key == schedule.RunsKey {
 				wantState = "no_progress"
 			}
 			if failed := runOf(failedRuns); failed.TodoProgress.State != wantState || failed.TodoProgress.Reason == "" {
 				t.Fatalf("the failed write misrepresented the assessment: %+v", failed.TodoProgress)
 			}
-			if key == tasksKey {
+			if key == schedule.TasksKey {
 				cur, _ := taskByID(s, task.ID)
 				if cur.TodoProgress == nil || cur.TodoProgress.Run == run.ID {
 					t.Fatal("a failed snapshot write published undurable no-progress evidence")
 				}
-				var persisted []ScheduleRun
-				if _, err := store.Setting(t.Context(), runsKey, &persisted); err != nil {
+				var persisted []schedule.ScheduleRun
+				if _, err := store.Setting(t.Context(), schedule.RunsKey, &persisted); err != nil {
 					t.Fatal(err)
 				}
 				if len(persisted) != 2 || runOf(persisted).TodoProgress.State != "error" {
@@ -424,7 +392,7 @@ func TestScheduledTodoPersistenceFailureIsVisibleWithoutDoubleCount(t *testing.T
 				}
 			}
 			store.failWrites("")
-			s.finishScheduledTodo(t.Context(), task, run)
+			s.schedule().FinishScheduledTodo(t.Context(), task, run)
 			cur, _ := taskByID(s, task.ID)
 			if cur.TodoProgress == nil || cur.TodoProgress.NoProgress != 1 || !cur.TodoProgress.Signaled {
 				t.Fatalf("a retried persistence write lost or double-counted the run: %+v", cur.TodoProgress)
@@ -442,15 +410,15 @@ func TestScheduledTodoPartialWriteReplayAfterRestart(t *testing.T) {
 	task := todoProgressTask(todo.ID)
 	setTasks(s, task)
 	assessTodoBaseline(t, s, task.ID)
-	task.todoBefore = &scheduleTodoSnapshot{}
-	run := ScheduleRun{RefID: task.ID, Status: runOK, At: time.Now(), MachineID: "server", SessionID: "check",
-		TodoProgress: &ScheduleTodoAssessment{TodoID: todo.ID, State: "pending"}}
-	run.ID = s.recordRun(run)
-	store.failWrites(runsKey)
-	s.finishScheduledTodo(t.Context(), task, run)
+	task.TodoBefore = &schedule.ScheduleTodoSnapshot{}
+	run := schedule.ScheduleRun{RefID: task.ID, Status: schedule.RunOK, At: time.Now(), MachineID: "server", SessionID: "check",
+		TodoProgress: &schedule.ScheduleTodoAssessment{TodoID: todo.ID, State: "pending"}}
+	run.ID = s.schedule().RecordRun(run)
+	store.failWrites(schedule.RunsKey)
+	s.schedule().FinishScheduledTodo(t.Context(), task, run)
 	current, _ := taskByID(s, task.ID)
 	_, runs := scheduleState(s)
-	i := slices.IndexFunc(runs, func(r ScheduleRun) bool { return r.ID == run.ID })
+	i := slices.IndexFunc(runs, func(r schedule.ScheduleRun) bool { return r.ID == run.ID })
 	if i < 0 || *runs[i].TodoProgress != current.TodoProgress.Assessment {
 		t.Fatalf("history lost the committed assessment before restart: %+v %+v", runs, current.TodoProgress)
 	}
@@ -458,7 +426,7 @@ func TestScheduledTodoPartialWriteReplayAfterRestart(t *testing.T) {
 	other, _ := newQuietServiceTimed(t, store, heldSuperviseTimings())
 	putTodo(other, todo)
 	current, _ = taskByID(other, task.ID)
-	other.finishScheduledTodo(t.Context(), current, run)
+	other.schedule().FinishScheduledTodo(t.Context(), current, run)
 	current, _ = taskByID(other, task.ID)
 	if current.TodoProgress.NoProgress != 1 || !current.TodoProgress.Signaled {
 		t.Fatalf("a partially persisted assessment counted twice after restart: %+v", current.TodoProgress)
@@ -480,7 +448,7 @@ func TestScheduledTodoHistoryFailureDoesNotSwallowEscalation(t *testing.T) {
 	setTasks(s, task)
 	assessTodoBaseline(t, s, task.ID)
 	assessTodoRun(t, s, task.ID, nil)
-	run, result := assessTodoRun(t, s, task.ID, func() { store.failWrites(runsKey) })
+	run, result := assessTodoRun(t, s, task.ID, func() { store.failWrites(schedule.RunsKey) })
 	current, _ := taskByID(s, task.ID)
 	cur, _ := s.todoNow(todo.ID)
 	if result.State != "no_progress" || result.NoProgress != 2 || result != current.TodoProgress.Assessment ||
@@ -490,7 +458,7 @@ func TestScheduledTodoHistoryFailureDoesNotSwallowEscalation(t *testing.T) {
 			result, current.TodoProgress, cur.Supervision)
 	}
 	store.failWrites("")
-	s.finishScheduledTodo(t.Context(), current, run)
+	s.schedule().FinishScheduledTodo(t.Context(), current, run)
 	cur, _ = s.todoNow(todo.ID)
 	_, runs := scheduleState(s)
 	last := runs[len(runs)-1].TodoProgress
@@ -509,13 +477,13 @@ func TestScheduledTodoOptionsAreLocalizedAndNeverAutoApplied(t *testing.T) {
 			task := todoProgressTask(todo.ID)
 			setTasks(s, task)
 			ctx := t.Context()
-			before, _ := s.scheduledTodoSnapshot(ctx, task, ScheduleRun{})
-			task.todoBefore = &before
+			before, _ := s.scheduledTodoSnapshot(ctx, task, schedule.ScheduleRun{})
+			task.TodoBefore = &before
 			for i := 0; i < 3; i++ { // the baseline, then two runs without progress
-				run := ScheduleRun{RefID: task.ID, At: time.Now(), Status: runOK, MachineID: "server", SessionID: "check",
-					TodoProgress: &ScheduleTodoAssessment{TodoID: todo.ID, State: "pending"}}
-				run.ID = s.recordRun(run)
-				s.finishScheduledTodo(ctx, task, run)
+				run := schedule.ScheduleRun{RefID: task.ID, At: time.Now(), Status: schedule.RunOK, MachineID: "server", SessionID: "check",
+					TodoProgress: &schedule.ScheduleTodoAssessment{TodoID: todo.ID, State: "pending"}}
+				run.ID = s.schedule().RecordRun(run)
+				s.schedule().FinishScheduledTodo(ctx, task, run)
 			}
 			cur, _ := s.todoNow(todo.ID)
 			review := cur.Supervision.Reviews[len(cur.Supervision.Reviews)-1]
@@ -532,7 +500,7 @@ func TestScheduledTodoPromptAndUnlinkedExclusions(t *testing.T) {
 	s, _, todo := scheduledTodoFixture(t)
 	task := todoProgressTask(todo.ID)
 	now := time.Now()
-	if text := taskPrompt(task, now, now, time.UTC, false, false, false); !strings.Contains(text, "Linked to-do: "+todo.ID) {
+	if text := schedule.TaskPrompt(task, now, now, time.UTC, false, false, false); !strings.Contains(text, "Linked to-do: "+todo.ID) {
 		t.Fatal("the scheduled run was not told its associated to-do")
 	}
 	for _, kind := range []string{"unlinked", "one shot"} {
@@ -541,12 +509,12 @@ func TestScheduledTodoPromptAndUnlinkedExclusions(t *testing.T) {
 			if kind == "unlinked" {
 				other.TodoID = ""
 			} else {
-				other.Repeat = repeatOnce
+				other.Repeat = schedule.RepeatOnce
 			}
 			setTasks(s, other)
-			run := ScheduleRun{RefID: other.ID, At: now, Status: runOK}
-			run.ID = s.recordRun(run)
-			s.finishScheduledTodo(t.Context(), other, run)
+			run := schedule.ScheduleRun{RefID: other.ID, At: now, Status: schedule.RunOK}
+			run.ID = s.schedule().RecordRun(run)
+			s.schedule().FinishScheduledTodo(t.Context(), other, run)
 			cur, _ := taskByID(s, other.ID)
 			if cur.TodoProgress != nil {
 				t.Fatal("unlinked or one-shot work entered progress supervision")
@@ -555,24 +523,12 @@ func TestScheduledTodoPromptAndUnlinkedExclusions(t *testing.T) {
 	}
 }
 
-func TestScheduledTodoCriterionDefinitionEditIsNotStateProgress(t *testing.T) {
-	before := scheduleTodoSnapshot{Criteria: map[string]string{"original criterion": "pending"}}
-	after := scheduleTodoSnapshot{Criteria: map[string]string{"replacement criterion": "pending"}}
-	if scheduledTodoAdvanced(before, after) {
-		t.Fatal("rewording a criterion counted as a state change")
-	}
-	after.Criteria = map[string]string{"original criterion": "not_met"}
-	if !scheduledTodoAdvanced(before, after) {
-		t.Fatal("an explicit criterion state transition was lost")
-	}
-}
-
 func TestScheduledTodoEditsKeepOrExplicitlyClearAssociation(t *testing.T) {
 	s, f, todo := scheduledTodoFixture(t)
 	attestScheduleOwnerTurn(t, s, f, "server", "conv1", "每天定时帮我新建或修改这个周期任务")
 	task := todoProgressTask(todo.ID)
 	task.At = time.Now().Add(time.Hour)
-	task.TodoProgress = &scheduleTodoProgress{Run: "previous", NoProgress: 1}
+	task.TodoProgress = &schedule.ScheduleTodoProgress{Run: "previous", NoProgress: 1}
 	setTasks(s, task)
 	if _, err := runJSON(t, s, "conv1", "schedule_routine", map[string]any{"id": task.ID, "title": "Renamed", "user_requested": true}); err != nil {
 		t.Fatal(err)
@@ -647,17 +603,17 @@ func TestScheduledTodoNonOutputDoesNotResetStreak(t *testing.T) {
 	}
 }
 
-func pendingTodoRun(t *testing.T, s *Service, id string, at time.Time) (Task, ScheduleRun) {
+func pendingTodoRun(t *testing.T, s *Service, id string, at time.Time) (schedule.Task, schedule.ScheduleRun) {
 	t.Helper()
 	task, ok := taskByID(s, id)
 	if !ok {
 		t.Fatal("missing recurring task")
 	}
-	before, _ := s.scheduledTodoSnapshot(t.Context(), task, ScheduleRun{})
-	task.todoBefore = &before
-	run := ScheduleRun{RefID: task.ID, At: at, Status: runOK, MachineID: "server", SessionID: "check",
-		TodoProgress: &ScheduleTodoAssessment{TodoID: task.TodoID, State: "pending"}}
-	run.ID = s.recordRun(run)
+	before, _ := s.scheduledTodoSnapshot(t.Context(), task, schedule.ScheduleRun{})
+	task.TodoBefore = &before
+	run := schedule.ScheduleRun{RefID: task.ID, At: at, Status: schedule.RunOK, MachineID: "server", SessionID: "check",
+		TodoProgress: &schedule.ScheduleTodoAssessment{TodoID: task.TodoID, State: "pending"}}
+	run.ID = s.schedule().RecordRun(run)
 	return task, run
 }
 
@@ -685,8 +641,8 @@ func TestScheduledTodoPriorConversationsRemainExcluded(t *testing.T) {
 	if result.State != "no_progress" || result.NoProgress != 1 {
 		t.Fatalf("an older FreshEachRun conversation counted its own output as task progress: %+v", result)
 	}
-	for i := 0; i <= maxRuns; i++ {
-		s.recordRun(ScheduleRun{RefID: "unrelated", Status: runOK})
+	for i := 0; i <= schedule.MaxRuns; i++ {
+		s.schedule().RecordRun(schedule.ScheduleRun{RefID: "unrelated", Status: schedule.RunOK})
 	}
 	cur, _ := s.todoNow(todo.ID)
 	// The database holds the first manager's pending signal: the second one's timings are set before its timer is.
@@ -834,23 +790,23 @@ func TestScheduledTodoDelayedHistoryReplayPreservesNewerAssessment(t *testing.T)
 			setTasks(s, task)
 			at := time.Now().UTC()
 			baselineTask, baseline := pendingTodoRun(t, s, task.ID, at.Add(-time.Minute))
-			s.finishScheduledTodo(t.Context(), baselineTask, baseline)
+			s.schedule().FinishScheduledTodo(t.Context(), baselineTask, baseline)
 			firstTask, first := pendingTodoRun(t, s, task.ID, at)
-			store.failWrites(runsKey)
-			s.finishScheduledTodo(t.Context(), firstTask, first)
+			store.failWrites(schedule.RunsKey)
+			s.schedule().FinishScheduledTodo(t.Context(), firstTask, first)
 			store.failWrites("")
 			if mode == "later" {
 				at = at.Add(time.Minute)
 			}
 			nextTask, next := pendingTodoRun(t, s, task.ID, at)
-			s.finishScheduledTodo(t.Context(), nextTask, next)
+			s.schedule().FinishScheduledTodo(t.Context(), nextTask, next)
 			current, _ := taskByID(s, task.ID)
 			if current.TodoProgress.Run != next.ID || current.TodoProgress.NoProgress != 2 {
 				t.Fatalf("a distinct physical run at the same time was lost: %+v", current.TodoProgress)
 			}
 			if strings.HasSuffix(mode, "evicted") {
-				for i := 0; i <= maxRuns; i++ {
-					s.recordRun(ScheduleRun{RefID: task.ID, Status: runOK})
+				for i := 0; i <= schedule.MaxRuns; i++ {
+					s.schedule().RecordRun(schedule.ScheduleRun{RefID: task.ID, Status: schedule.RunOK})
 				}
 			}
 			if strings.HasSuffix(mode, "restart") {
@@ -859,7 +815,7 @@ func TestScheduledTodoDelayedHistoryReplayPreservesNewerAssessment(t *testing.T)
 				s.todoAskAfter = time.Nanosecond
 				putTodo(s, cur)
 			}
-			s.finishScheduledTodo(t.Context(), firstTask, first)
+			s.schedule().FinishScheduledTodo(t.Context(), firstTask, first)
 			current, _ = taskByID(s, task.ID)
 			cur, _ := s.todoNow(todo.ID)
 			if current.TodoProgress.Run != next.ID || current.TodoProgress.NoProgress != 2 || len(cur.Supervision.Reviews) != 1 {
@@ -867,7 +823,7 @@ func TestScheduledTodoDelayedHistoryReplayPreservesNewerAssessment(t *testing.T)
 					current.TodoProgress, cur.Supervision)
 			}
 			_, runs := scheduleState(s)
-			i := slices.IndexFunc(runs, func(r ScheduleRun) bool { return r.ID == first.ID })
+			i := slices.IndexFunc(runs, func(r schedule.ScheduleRun) bool { return r.ID == first.ID })
 			wantState, wantCount := "no_progress", 1
 			if strings.HasSuffix(mode, "evicted") {
 				// Only an evicted assessment has to be reconstructed as superseded.
@@ -924,9 +880,9 @@ func TestScheduledTodoFailedAttemptsDoNotCountAsNoProgress(t *testing.T) {
 	}
 	waitFor(t, "the failed attempt and its one automatic retry to finish", func() bool {
 		_, runs := scheduleState(s)
-		return len(runs) == 2 && slices.ContainsFunc(runs, func(r ScheduleRun) bool { return r.Retried }) &&
-			!slices.ContainsFunc(runs, func(r ScheduleRun) bool {
-				return r.Status != runFailed || r.TodoProgress == nil || r.TodoProgress.State == "pending"
+		return len(runs) == 2 && slices.ContainsFunc(runs, func(r schedule.ScheduleRun) bool { return r.Retried }) &&
+			!slices.ContainsFunc(runs, func(r schedule.ScheduleRun) bool {
+				return r.Status != schedule.RunFailed || r.TodoProgress == nil || r.TodoProgress.State == "pending"
 			})
 	})
 	current, _ := taskByID(s, tasks[0].ID)
@@ -954,23 +910,23 @@ func TestScheduledTodoEvictedPendingRunStillAssessed(t *testing.T) {
 	assessTodoBaseline(t, s, task.ID)
 	for count := 1; count <= 2; count++ {
 		dispatched, run := pendingTodoRun(t, s, task.ID, time.Now().UTC())
-		for i := 0; i <= maxRuns; i++ {
-			s.recordRun(ScheduleRun{RefID: task.ID, Status: runOK})
+		for i := 0; i <= schedule.MaxRuns; i++ {
+			s.schedule().RecordRun(schedule.ScheduleRun{RefID: task.ID, Status: schedule.RunOK})
 		}
-		s.finishScheduledTodo(t.Context(), dispatched, run)
+		s.schedule().FinishScheduledTodo(t.Context(), dispatched, run)
 		current, _ := taskByID(s, task.ID)
 		if current.TodoProgress == nil || current.TodoProgress.Run != run.ID || current.TodoProgress.NoProgress != count {
 			t.Fatalf("bounded history prevented a completed run's durable assessment: %+v", current.TodoProgress)
 		}
-		var runs []ScheduleRun
-		if _, err := store.Setting(t.Context(), runsKey, &runs); err != nil {
+		var runs []schedule.ScheduleRun
+		if _, err := store.Setting(t.Context(), schedule.RunsKey, &runs); err != nil {
 			t.Fatal(err)
 		}
-		i := slices.IndexFunc(runs, func(r ScheduleRun) bool { return r.ID == run.ID })
-		if len(runs) > maxRuns || i < 0 || runs[i].TodoProgress.State != "no_progress" {
+		i := slices.IndexFunc(runs, func(r schedule.ScheduleRun) bool { return r.ID == run.ID })
+		if len(runs) > schedule.MaxRuns || i < 0 || runs[i].TodoProgress.State != "no_progress" {
 			t.Fatal("recovering the run lost its identity, assessment, or history bound")
 		}
-		s.finishScheduledTodo(t.Context(), dispatched, run)
+		s.schedule().FinishScheduledTodo(t.Context(), dispatched, run)
 		current, _ = taskByID(s, task.ID)
 		if current.TodoProgress.NoProgress != count {
 			t.Fatal("replaying a recovered run counted it twice")
@@ -986,7 +942,7 @@ func scheduledTodoFixture(t *testing.T) (*Service, *fakeHub, Todo) {
 	t.Helper()
 	s, f := newQuietService(t)
 	setTasks(s)
-	s.turnPoll = time.Millisecond
+	s.schedule().SetTurnPoll(time.Millisecond)
 	s.superviseTimes.gather = time.Hour
 	s.todoAskAfter = time.Nanosecond // the escalation's mechanics, not its floor (TestScheduledTodoAskWaitsForTheFloor)
 	todo := Todo{ID: "todo-backfill", Title: "Backfill", Origin: "conv1",
@@ -1122,5 +1078,152 @@ func TestScheduledTodoQuietNoProgressRegression(t *testing.T) {
 	}
 	if cur.DoneAt != nil {
 		t.Fatal("escalation closed the to-do")
+	}
+}
+
+func TestScheduledTodoMultiAgentSnapshotPostgres(t *testing.T) {
+	database := todoTestDB(t)
+	ctx := t.Context()
+	seedTodos(t, database, db.TodoRow{ID: "multi-agent-progress", Title: "Backfill", Origin: "conv1"})
+	if err := database.PutTodoSupervision(ctx, db.TodoSupervisionRow{
+		TodoID: "multi-agent-progress", Supervisor: "conv1", UpdatedAt: time.Now(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	s, f := newQuietServiceOn(t, database)
+	s.superviseTimes.gather = time.Hour
+	s.todoAskAfter = time.Nanosecond
+	logs := &logBuffer{}
+	s.logf = logs.logf
+	if err := s.ensureTodosLoaded(ctx); err != nil {
+		t.Fatal(err)
+	}
+	todo, _ := s.todoNow("multi-agent-progress")
+	// These pairs would collide if joined with an unescaped slash.
+	todo.Agents = []TodoAgent{
+		{MachineID: "worker/a", SessionID: "b"},
+		{MachineID: "worker", SessionID: "a/b"},
+	}
+	putTodo(s, todo)
+	for _, agent := range todo.Agents {
+		f.setSessions(agent.MachineID, proto.Session{MachineID: agent.MachineID, SessionID: agent.SessionID})
+	}
+	answer := "An existing batch result"
+	f.answerNode(DeviceSessionItems, func(machine string, _ json.RawMessage) (any, error) {
+		text := "No batch was started.\x00 Literal text: \\u0000"
+		if machine == "worker/a" {
+			text = "First worker's existing result"
+		} else if machine == "worker" {
+			text = answer
+		}
+		return map[string]any{"items": []proto.Item{{Kind: proto.KindText, Role: "assistant", Text: text}}}, nil
+	})
+	task := todoProgressTask(todo.ID)
+	setTasks(s, task)
+	for i, want := range []struct {
+		state string
+		count int
+	}{{"baseline", 0}, {"no_progress", 1}, {"progress", 0}, {"no_progress", 1}, {"no_progress", 2}} {
+		var change func()
+		if i == 2 {
+			change = func() {
+				f.mu.Lock()
+				answer = "Second worker produced a new batch"
+				f.mu.Unlock()
+			}
+		}
+		run, result := assessTodoRun(t, s, task.ID, change)
+		if result.State != want.state || result.NoProgress != want.count {
+			t.Fatalf("round %d: assessment=%+v; PostgreSQL logs:\n%s", i+1, result, logs.String())
+		}
+		// Only a progress assessment quotes the run's own reply; the others say what the hub saw.
+		if strings.ContainsRune(result.Reason, 0) || want.state == "progress" && !strings.Contains(result.Reason, `\u0000`) {
+			t.Fatalf("NUL was not removed, or literal backslash-u0000 text was lost: %q", result.Reason)
+		}
+		var storedTasks []schedule.Task
+		if _, err := database.Setting(ctx, schedule.TasksKey, &storedTasks); err != nil {
+			t.Fatal(err)
+		}
+		index := slices.IndexFunc(storedTasks, func(v schedule.Task) bool { return v.ID == task.ID })
+		if index < 0 || storedTasks[index].TodoProgress == nil {
+			t.Fatalf("round %d: no durable snapshot; PostgreSQL logs:\n%s", i+1, logs.String())
+		}
+		progress := storedTasks[index].TodoProgress
+		if progress.Assessment.State != want.state || progress.NoProgress != want.count || len(progress.Snapshot.Answers) != 2 {
+			t.Fatalf("round %d: incomplete persisted multi-agent assessment: %+v", i+1, progress)
+		}
+		for key := range progress.Snapshot.Answers {
+			if strings.ContainsRune(key, 0) {
+				t.Fatal("the persisted snapshot contains a NUL-delimited Agent key")
+			}
+		}
+		var storedRuns []schedule.ScheduleRun
+		if _, err := database.Setting(ctx, schedule.RunsKey, &storedRuns); err != nil {
+			t.Fatal(err)
+		}
+		index = slices.IndexFunc(storedRuns, func(v schedule.ScheduleRun) bool { return v.ID == run.ID })
+		if index < 0 || storedRuns[index].TodoProgress == nil || storedRuns[index].TodoProgress.State != want.state {
+			t.Fatalf("round %d: run history did not commit its assessment", i+1)
+		}
+	}
+	cur, _ := s.todoNow(todo.ID)
+	if cur.Supervision.State != reviewNeedsUser || len(cur.Supervision.Reviews) != 1 ||
+		len(cur.Supervision.Reviews[0].Options) != 2 {
+		t.Fatalf("two durable no-progress rounds did not create one actionable decision: %+v", cur.Supervision)
+	}
+	if strings.Contains(logs.String(), "22P05") || strings.Contains(logs.String(), "save to-do progress:") {
+		t.Fatalf("progress persistence failed:\n%s", logs.String())
+	}
+	t.Log("PostgreSQL committed 5 assessments with 2 distinct Agent snapshots; one needs_user decision has 2 options")
+}
+
+func TestScheduledTodoSnapshotNULGuard(t *testing.T) {
+	for _, tc := range []struct {
+		name, criterion, state string
+		reject                 bool
+	}{
+		{"criterion key", "Batch\x00verified", "pending", true},
+		{"literal escape", `Batch \u0000 verified`, "pending", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, _, todo := scheduledTodoFixture(t)
+			store := &memStore{}
+			s.setStore(func() Store { return store })
+			todo.Supervision.DoneWhen = []string{tc.criterion}
+			todo.Supervision.Criteria = []db.TodoCriterion{{Criterion: tc.criterion, State: tc.state}}
+			putTodo(s, todo)
+			task := todoProgressTask(todo.ID)
+			setTasks(s, task)
+			if err := store.PutSetting(t.Context(), schedule.TasksKey, []schedule.Task{task}); err != nil {
+				t.Fatal(err)
+			}
+			_, result := assessTodoRun(t, s, task.ID, nil)
+			want := "baseline"
+			if tc.reject {
+				want = "error"
+			}
+			if result.State != want {
+				t.Fatalf("invalid snapshot was not rejected before persistence: %+v", result)
+			}
+			var stored []schedule.Task
+			if _, err := store.Setting(t.Context(), schedule.TasksKey, &stored); err != nil {
+				t.Fatal(err)
+			}
+			if len(stored) != 1 || (stored[0].TodoProgress == nil) != tc.reject {
+				t.Fatalf("snapshot validation published an invalid candidate: %+v", stored)
+			}
+			if tc.reject {
+				s.supervise.mu.Lock()
+				blocked := false
+				for _, signal := range s.supervise.pending {
+					blocked = blocked || signal.Todo == todo.ID && signal.Kind == sigCheck && signal.Report == checkErrorReport &&
+						strings.Contains(signal.Detail, "progress snapshot contains NUL")
+				}
+				s.supervise.mu.Unlock()
+				if !blocked {
+					t.Fatal("rejecting invalid snapshot data swallowed the supervisor signal")
+				}
+			}
+		})
 	}
 }

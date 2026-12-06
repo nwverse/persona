@@ -92,14 +92,24 @@
   mask-image: linear-gradient(to right, #000 calc(100% - 16px), transparent 100%);
 }
 
-/* Assistant trays (#4656): an open one lets the dock (ChatView's DOCK_MAX) take most of what is visible, the chat above
-   giving up the room, and fills only what it needs; expanded, it fills the chat column and the chat steps aside. Count
-   meters use the small line token. */
+/* Under a conversation's pinned card (#23000, views/chat/PinnedCard.tsx) the conversation shows nothing drawn in part
+   at its top: while it scrolls its top edge fades over CONVERSATION_FADE, clear for its first 8 px; once it rests,
+   PinnedCard.tsx hides what crosses the edge down to the gap under it (`--pinned-cover`, `--pinned-fade` 0). */
+:has(> [data-pinned-card]) [data-chat-scroll] {
+  -webkit-mask-image: linear-gradient(to bottom, transparent var(--pinned-cover, 8px), #000 calc(var(--pinned-cover, 8px) + var(--pinned-fade, 16px)));
+  mask-image: linear-gradient(to bottom, transparent var(--pinned-cover, 8px), #000 calc(var(--pinned-cover, 8px) + var(--pinned-fade, 16px)));
+}
+
+/* The open pinned card's own scroll rests at its start, a section's or a row's, never with a line cut under its count
+   row, once a hand scrolls it; PinnedCard.tsx leaves blank room under its end so the last stop shows the end
+   (`endRoom`). */
+[data-pinned-scroll] { scroll-snap-type: y mandatory; }
+[data-pinned-scroll] > div,
+[data-pinned-scroll] section,
+[data-pinned-scroll] [data-pinned-break] { scroll-snap-align: start; }
+
+/* An open Assistant tray and the composer share at most half the visible viewport. */
 [data-chat-dock]:has(.assistant-action-tray) { max-height: var(--assistant-dock-open-max); }
-[data-chat-dock]:has(.assistant-action-tray[data-expanded]) { height: var(--kb-h); max-height: none; min-height: 0; }
-[data-chat-dock]:has(.assistant-action-tray[data-expanded]) > [data-chat-dock-above],
-[data-assistant-actionbar]:has(> .assistant-action-tray[data-expanded]),
-.assistant-action-tray[data-expanded] { flex-grow: 1; }
 /* a plan card's Start row, stuck to the tray's bottom edge, keeps a hairline over what scrolls under it */
 .assistant-action-tray [data-plan-actions] { box-shadow: 0 -1px 0 var(--line); }
 .task-count-meter { height: var(--task-count-meter-height); }
@@ -112,7 +122,7 @@
    down (`data-kb`, lib/viewport.ts) or the focus is elsewhere: DOCK_MAX again. Taller than the room, it shrinks to it
    (min-height) and the card scrolls in its box, the composer kept on screen. */
 @media (max-width: 1023px) and (pointer: coarse) {
-  :root[data-kb] [data-chat-dock]:has([data-chat-dock-above] [data-pending-card] :is(input, textarea):focus) { max-height: var(--kb-h); min-height: 0; }
+  :root[data-kb] [data-chat-dock]:has([data-chat-dock-above] [data-pending-card] :is(input, textarea):focus) { max-height: 80%; min-height: 0; }
 }
 
 /* Design tokens, keyframes and component grammar from Beautiful UI (https://www.beautifului.dev/, MIT,
@@ -122,7 +132,7 @@
  * (lib/terminal-appearance.ts). It goes before the page's selector, which the token readers (page-tokens.ts, the
  * contrast tests) find by a regular expression that ends at the opening brace. */
 [data-terminal-scheme="light"], :root {
-  --assistant-dock-open-max: calc(var(--kb-h) * 0.82);
+  --assistant-dock-open-max: min(calc(var(--kb-h) * 0.5), 65%);
   --task-count-meter-height: 0.25rem;
   --page: #f7f7f9;
   --canvas: #f1f1f4;
@@ -273,6 +283,20 @@
     @apply max-w-full truncate font-medium text-accent-ink;
     font-size: var(--chat-secondary);
   }
+  /* #23779: the @conversation title is also the button that opens the relay's source conversation; keep the label's
+     look and add the usual hover/focus affordance without a button chrome. */
+  .chat-source-label-button {
+    @apply cursor-pointer rounded-control border-0 bg-transparent p-0 text-left;
+    max-width: 100%;
+  }
+  .chat-source-label-button:hover {
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
+  .chat-source-label-button:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
   .chat-source-body {
     @apply min-w-0 w-full;
     font-size: var(--chat-secondary);
@@ -284,14 +308,6 @@
   }
   .chat-source-body .prose-j > :first-child { margin-top: 0; }
   .chat-source-body .prose-j > :last-child { margin-bottom: 0; }
-  .chat-source-folded {
-    max-height: 3lh;
-    overflow: hidden;
-  }
-  .chat-source-toggle {
-    @apply rounded-control font-medium whitespace-nowrap text-ink-3 hover:text-ink-2;
-    font-size: var(--chat-secondary);
-  }
 }
 
 /* Expose the tokens as Tailwind utilities. */
@@ -729,11 +745,9 @@ button:disabled { cursor: default; }
 .prose-j ul, .prose-j ol { margin: .5em 0; padding-left: 1.35em; }
 .prose-j ul { list-style: disc; } .prose-j ol { list-style: decimal; }
 .prose-j li { margin: .2em 0; } .prose-j li::marker { color: var(--ink-3); }
-.prose-j a { color: var(--accent-ink); text-decoration: underline; text-decoration-color: color-mix(in srgb, currentColor 35%, transparent); text-underline-offset: 3px; transition: text-decoration-color .15s; }
-.prose-j a:hover { text-decoration-color: currentColor; }
-/* A path a message names that is there on the machine (ui/PathLinks.tsx): a link like the answer's, in a user's bubble too. */
-.path-link { color: var(--accent-ink); text-decoration: underline; text-decoration-color: color-mix(in srgb, currentColor 35%, transparent); text-underline-offset: 3px; transition: text-decoration-color .15s; }
-.path-link:hover { text-decoration-color: currentColor; }
+/* Detected paths in user bubbles share the reply link style. Both stay inline so text can wrap. */
+.prose-j a, .path-link { color: var(--accent-ink); text-decoration: underline; text-decoration-color: color-mix(in srgb, currentColor 35%, transparent); text-underline-offset: 3px; transition: text-decoration-color .15s; }
+.prose-j a:hover, .path-link:hover { text-decoration-color: currentColor; }
 .prose-j strong { font-weight: 600; }
 /* A quote as Telegram draws it (#2984, ui/ReplyBlocks.tsx ReplyQuote): the accent bar on a faint accent card, room on the right for its mark. */
 .prose-j blockquote { margin: .7em 0; padding: .45em 2em .45em .85em; border-left: 3px solid var(--accent); border-radius: 6px; background: color-mix(in srgb, var(--accent) 8%, transparent); color: var(--ink-2); }
@@ -759,6 +773,13 @@ button:disabled { cursor: default; }
 .prose-j code[data-gap*=e] { margin-right: .12em; }
 .prose-j code[data-copy-code] { cursor: pointer; }
 .prose-j code[data-copy-code]:hover { background: var(--hover-2); }
+/* Keep inline code in narration at regular weight. The low specificity preserves the copy hover wash. */
+:where([data-work-detail] [data-answer]) .prose-j code:not(:where(pre code)) {
+  font-weight: 400;
+  background: var(--field);
+  padding: .08em .35em;
+  border-radius: var(--radius-chip);
+}
 .prose-j table { display: block; width: max-content; max-width: 100%; overflow-x: auto; border-collapse: separate; border-spacing: 0; margin: .8em 0; font-size: 13px; border-radius: 10px; box-shadow: var(--shadow-hairline); }
 /* The copy button's wrap is what the edge rule above sees, so pass that rule through to the table. The wrap
    adds no margin, padding or border; the table keeps its own box, scroll and margin collapse. */
@@ -817,6 +838,10 @@ button:disabled { cursor: default; }
  * Checked as a set (adjacent pairs, light and dark) with the dataviz palette validator. */
 :root { --series-1: #0285ff; --series-2: #1baf7a; --series-3: #6250d6; --series-4: #e87ba4; }
 .dark { --series-1: #3987e5; --series-2: #199e70; --series-3: #9085e9; --series-4: #d55181; }
+/* By model's fifth color on the Resources page (lib/usage-projects.ts MODEL_COLORS; #23284): an amber after the series,
+ * checked with them as one set, light and dark, with the dataviz palette validator. */
+:root { --model-5: #b57a00; }
+.dark { --model-5: #d28e05; }
 /* Extensions' named colors (UI version 6, schema Color): on badges, icons, tiles, chart series and sparks, never on text.
  * Each reads on the surface in its theme (3:1 at least, as an icon); a tile that is on lays it at 14% under the ink. */
 :root { --hue-red: #e3474c; --hue-orange: #d25d04; --hue-amber: #b57a00; --hue-yellow: #9c8500; --hue-green: #189a4d; --hue-teal: #0f8a9c; --hue-blue: #0285ff; --hue-indigo: #5b5bd6; --hue-purple: #9a4fd0; --hue-pink: #d6407f; --hue-gray: #7c8087; }

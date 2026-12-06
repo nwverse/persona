@@ -485,7 +485,10 @@ export function ProviderWizard({ existing, onClose, onSaved, draft = null, link 
       const list = r.models ?? [];
       setF((x) => {
         if (!current()) return x;
-        const models = mergeDiscovered(x.models, list, x.kind === "api" && x.api === "chat");
+        // Bound model slots survive a re-discovery that no longer reports their id (#22753).
+        // A discover response carrying an error is a partial catalog: merge it additively without pruning.
+        const keepIds = [x.model, x.small_model, x.subagent_model, x.opus_model, x.sonnet_model, x.haiku_model, x.fable_model].filter(Boolean);
+        const models = mergeDiscovered(x.models, list, x.kind === "api" && x.api === "chat", { keepIds, prune: !r.error });
         return { ...x, models, model: x.model || models.find((m) => m.checked)?.id || "" };
       });
       setFound({ n: list.length, error: r.error, check, seq });
@@ -1224,7 +1227,7 @@ function ModelList({ f, setF, opening }: { f: ProviderForm; setF: React.Dispatch
     const id = adding.trim();
     if (!id) return;
     const known = f.models.some((m) => m.id === id);
-    setF((x) => (x.models.some((m) => m.id === id) ? { ...x, models: x.models.map((m) => (m.id === id ? { ...m, checked: true } : m)) } : { ...x, models: [...x.models, formModel({ id })], model: x.model || id }));
+    setF((x) => (x.models.some((m) => m.id === id) ? { ...x, models: x.models.map((m) => (m.id === id ? { ...m, checked: true } : m)) } : { ...x, models: [...x.models, { ...formModel({ id }), manual: true }], model: x.model || id }));
     setAdding("");
     if (!known) void lookUp(id);
   };
@@ -1422,7 +1425,7 @@ function Advanced({ f, setF, set, hadEnv }: {
         <TextField label={t("settings-providerwizard.proxy")} value={f.proxy} onChange={set("proxy")} mono placeholder="http://127.0.0.1:7890" hint="HTTP_PROXY / HTTPS_PROXY" />
         <TextField label="NO_PROXY" value={f.no_proxy} onChange={set("no_proxy")} mono placeholder="localhost,127.0.0.1" />
         <TextField label={t("settings-providerwizard.timeout")} value={f.timeout_ms} onChange={set("timeout_ms")} mono inputMode="numeric" placeholder="3000000" />
-        <TextField label={t("settings-providerwizard.compact_window")} value={f.compact_window} onChange={set("compact_window")} mono inputMode="numeric" placeholder={t("settings-providerwizard.same_as_model_context")} />
+        <TextField label={t("settings-providerwizard.compact_window")} value={f.compact_window} onChange={set("compact_window")} mono inputMode="numeric" placeholder={t("settings-providerwizard.same_as_model_context")} hint={t("settings-providerwizard.compact_window_hint")} />
         <TextField label={t("settings-providerwizard.max_context")} value={f.max_context} onChange={set("max_context")} mono inputMode="numeric" placeholder={t("settings-providerwizard.same_as_model_context")} />
         <Labelled label={t("settings-providerwizard.default_effort")}>
           <select value={f.effort} onChange={(e) => set("effort")(e.target.value)} aria-label={t("settings-providerwizard.default_effort")} className={INPUT}>

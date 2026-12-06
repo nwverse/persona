@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -51,7 +52,7 @@ func (s *Service) nonOwnerCardTarget(ctx context.Context, machine, sessionID str
 // scheduleFailureTarget resolves who handles a failed scheduled run instead of pushing it to the
 // owner: the supervisor of the task's originating session (if any), the originating leader/main
 // conversation itself, or the main conversation. Returns ("", false) when none is configured.
-func (s *Service) scheduleFailureTarget(ctx context.Context, t Task) (string, bool) {
+func (s *Service) scheduleFailureTarget(ctx context.Context, t schedule.Task) (string, bool) {
 	cfg := s.settings(ctx)
 	if t.SessionID != "" {
 		machine := cmp.Or(t.MachineID, cfg.MachineID)
@@ -153,11 +154,7 @@ func (s *Service) handNonOwnerCard(ix proto.Interaction) bool {
 		if !found {
 			t, found = s.dedicatedTaskWorkspaceCard(ctx, ix)
 		}
-		if found && t.Supervision != nil {
-			if state := t.Supervision.state(t); state != reviewAccepted && state != reviewCancelled {
-				todo = t.ID
-			}
-		}
+		todo = openReviewID(t, found)
 	}
 	s.fleet.mu.Lock()
 	p := s.fleet.interactions[ix.ID]
@@ -200,6 +197,10 @@ func (s *Service) handNonOwnerCard(ix proto.Interaction) bool {
 	shown := p.ix
 	s.fleet.mu.Unlock()
 	s.show(shown)
+	if v, suppressed := s.cardBurstTracker().ShouldSuppressNotification(ix.ID); suppressed {
+		s.noteCardBurstCoalesced(ix, v, "nonowner_route")
+		return true
+	}
 
 	data := prompts.RoutedCard{Language: string(s.lang(ctx))}
 	if src == cardConfirmOutbound {

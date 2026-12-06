@@ -3,6 +3,7 @@
 // made, as history. A card or a decision still waiting for you is not here: it has one home, Needs you (the action
 // bar's tray and the Inbox's Needs you), so it is never shown twice. Nothing here is counted: a count of what needs you
 // comes from the hub. Kept off the first screen (imported only by the lazy History tab).
+import { formatList, t } from "../i18n";
 import { conversationPage } from "./conversation-page";
 import { conversationTitle } from "./conversations";
 import { sessionTitle } from "./format";
@@ -76,7 +77,6 @@ export interface InteractionHistoryRecord {
 
 export type UnifiedNotificationKind = "notify_user" | "needs_user" | "interaction" | "routine_push";
 export type UnifiedNotificationStatus = "unhandled" | "handled";
-export type UnifiedNotificationFilter = "unhandled" | "handled" | "all";
 export type UnifiedNotificationTypeFilter = "all" | UnifiedNotificationKind;
 
 export type UnifiedNotificationLinkKind = "conversation" | "session" | "todo" | "request";
@@ -108,7 +108,7 @@ export interface UnifiedNotificationItem {
   summary?: string;
   at: string;
   sourceLabel?: string;
-  interactionKind?: "permission" | "question";
+  interactionKind?: Interaction["kind"];
   runStatus?: "ok" | "failed" | "skipped";
   held?: boolean;
   heldReason?: string;
@@ -116,6 +116,15 @@ export interface UnifiedNotificationItem {
   outcomeText?: string;
   /** Where a card was answered (a device, an extension, a chat channel); absent for older cards and answers given for the user. */
   answeredVia?: InteractionAnsweredVia;
+  /** Each question a card asked and the answer it got (#23839), for the details panel; a card that asked one has one
+   *  pair, and a permission card none. The row keeps showing `outcomeText`, which joins them into a line. */
+  answers?: { label: string; answer?: string }[];
+  /** What a permission card asked for, as it came: the tool's name and its input (#23839), for the details panel. */
+  raw?: string;
+  /** The tool a permission card names and the command it would run, which the clients turn into the card's title in
+   *  the owner's words (lib/permission-title.ts, spec/fixtures/permission-title/cases.json). */
+  toolName?: string;
+  toolCommand?: string;
   primaryLink?: UnifiedNotificationLink;
   secondaryLink?: UnifiedNotificationLink;
   ackId?: string;
@@ -243,17 +252,34 @@ function isAssistantConversation(
   return false;
 }
 
+/** What each of a card's questions is called, in order: its header, else its words. */
+function questionNames(ix: Interaction): string[] {
+  return (ix.questions ?? []).map((q) => q.header?.trim() || q.question?.trim() || "").filter(Boolean);
+}
+
+/** A card that asked several questions at once (#23282): its record names them all and pairs each answer with its
+ *  question, so it never reads as if the first question got every answer. */
+const severalQuestions = (ix: Interaction) => (ix.questions?.length ?? 0) > 1;
+
 function interactionTitle(ix: Interaction): string {
+  if (severalQuestions(ix)) {
+    const names = questionNames(ix);
+    if (names.length > 0) return formatList(names);
+  }
   const firstQuestion = ix.questions?.[0];
   const header = firstQuestion?.header?.trim();
   const question = firstQuestion?.question?.trim();
   if (header) return header;
   if (question) return question;
+  if (ix.kind === "plan") return t("notifications.plan_title");
+  if (ix.kind === "elicitation") return t(ix.elicitation?.mode === "url" ? "notifications.link_title" : "notifications.form_title");
   if (ix.tool_name?.trim()) return ix.tool_name.trim();
   return "";
 }
 
 function interactionSummary(ix: Interaction): string | undefined {
+  // several questions: the answer pairs say each one's name; their full words stay in the conversation
+  if (severalQuestions(ix)) return undefined;
   const firstQuestion = ix.questions?.[0];
   if (firstQuestion?.question?.trim() && firstQuestion.question.trim() !== interactionTitle(ix)) {
     return firstQuestion.question.trim();
@@ -268,9 +294,53 @@ function interactionSummary(ix: Interaction): string | undefined {
   return undefined;
 }
 
-function formatResolutionAnswer(res: InteractionHistoryResolution | undefined): string | undefined {
+/** A several-question card's answers, each after its question's name, in the questions' order (`answers` is keyed by a
+ *  question's words, or its header); an answer whose question is no longer there comes after them as it is. */
+function pairedAnswers(answers: Record<string, string>, ix: Interaction): string | undefined {
+  const used = new Set<string>();
+  const parts: string[] = [];
+  for (const q of ix.questions ?? []) {
+    const key = [q.question, q.header].find((k): k is string => Boolean(k && !used.has(k) && answers[k]?.trim()));
+    if (!key) continue;
+    used.add(key);
+    parts.push(t("notifications.answer_pair", { question: q.header?.trim() || q.question?.trim() || key, answer: answers[key].trim() }));
+  }
+  for (const [k, v] of Object.entries(answers)) if (!used.has(k) && v?.trim()) parts.push(v.trim());
+  return parts.length > 0 ? parts.join(" · ") : undefined;
+}
+
+/** Each question of a card with the answer it got, for the details panel: the question as it was asked (its header
+ *  names it when there is one), and the answer when the record has one. A permission card asks nothing, so it has
+ *  none; an answer the record kept under a name no question carries is listed on its own. */
+function answerPairs(res: InteractionHistoryResolution | undefined, ix: Interaction): { label: string; answer?: string }[] {
+  const answers = res?.answers && typeof res.answers === "object" ? res.answers : undefined;
+  const used = new Set<string>();
+  const out: { label: string; answer?: string }[] = [];
+  for (const q of ix.questions ?? []) {
+    const key = [q.question, q.header].find((k): k is string => Boolean(k && !used.has(k) && answers?.[k]?.trim()));
+    if (key) used.add(key);
+    const header = q.header?.trim();
+    const question = q.question?.trim();
+    const label = header && question && header !== question ? t("notifications.answer_pair", { question: header, answer: question }) : header || question || "";
+    if (!label) continue;
+    out.push({ label, answer: (key && answers?.[key].trim()) || (out.length === 0 ? res?.option?.trim() : undefined) || undefined });
+  }
+  for (const [k, v] of Object.entries(answers ?? {})) if (!used.has(k) && v?.trim()) out.push({ label: k, answer: v.trim() });
+  return out;
+}
+
+/** What a permission card asked for, as it came: the tool's name over its input. */
+function interactionRaw(ix: Interaction): string | undefined {
+  const tool = ix.tool_name?.trim();
+  const input = ix.tool_input && typeof ix.tool_input === "object" ? JSON.stringify(ix.tool_input, null, 2) : undefined;
+  if (!tool && !input) return undefined;
+  return [tool, input].filter(Boolean).join("\n");
+}
+
+function formatResolutionAnswer(res: InteractionHistoryResolution | undefined, ix: Interaction): string | undefined {
   if (!res) return undefined;
   if (res.option?.trim()) return res.option.trim();
+  if (res.answers && typeof res.answers === "object" && severalQuestions(ix)) return pairedAnswers(res.answers, ix);
   if (res.answers && typeof res.answers === "object") {
     const vals = Object.values(res.answers)
       .map((v) => v?.trim())
@@ -281,12 +351,12 @@ function formatResolutionAnswer(res: InteractionHistoryResolution | undefined): 
   return undefined;
 }
 
-function interactionOutcome(rec: InteractionHistoryRecord): { kind: UnifiedNotificationOutcomeKind; text?: string } {
+function interactionOutcome(rec: InteractionHistoryRecord, ix: Interaction): { kind: UnifiedNotificationOutcomeKind; text?: string } {
   const status = rec.status?.toLowerCase() ?? "";
   if (status === "expired") return { kind: "expired" };
   if (status === "cancelled" || status === "canceled") return { kind: "cancelled" };
   if (rec.resolution?.dismiss) return { kind: "dismissed", text: rec.resolution.reason?.trim() || undefined };
-  const answer = formatResolutionAnswer(rec.resolution);
+  const answer = formatResolutionAnswer(rec.resolution, ix);
   if (answer) {
     return {
       kind: rec.resolution?.answered_by === "assistant" ? "answered_by_assistant" : "answered",
@@ -392,11 +462,14 @@ export function buildUnifiedNotifications(input: BuildUnifiedNotificationsInput)
     seenHistoryIds.add(ix.id);
     const agentSession = findAgentSession(agentSessions, ix.machine_id, ix.session_id);
     const conv = findConversation(conversations, ix.session_id);
+    // where the card came from: the conversation or session as this client knows it, then the name the record itself
+    // carries (a session this client has not loaded, #23839, as iPhone reads it), then the machine's name
     const sourceLabel =
       (conv ? conversationTitle(conv) : undefined) ||
       (agentSession ? sessionTitle(agentSession) : undefined) ||
+      ix.session_title?.trim() ||
       machineLabel(machines, ix.machine_id);
-    const outcome = interactionOutcome(rec);
+    const outcome = interactionOutcome(rec, ix);
     items.push({
       id: `ix:${ix.id}`,
       kind: "interaction",
@@ -405,9 +478,13 @@ export function buildUnifiedNotifications(input: BuildUnifiedNotificationsInput)
       summary: interactionSummary(ix),
       at: rec.resolved_at || ix.created_at || "",
       sourceLabel,
-      interactionKind: ix.kind === "question" ? "question" : "permission",
+      interactionKind: ix.kind,
       outcomeKind: outcome.kind,
       outcomeText: outcome.text,
+      answers: answerPairs(rec.resolution, ix),
+      raw: interactionRaw(ix),
+      toolName: ix.tool_name?.trim() || undefined,
+      toolCommand: typeof (ix.tool_input as Record<string, unknown> | undefined)?.command === "string" ? String((ix.tool_input as Record<string, string>).command).trim() : undefined,
       answeredVia: rec.answered_via,
       primaryLink: interactionLink(ix, false, conversations, agentSessions, assistantMainId, assistantMachineId, manager),
     });
@@ -501,14 +578,10 @@ export function buildUnifiedNotifications(input: BuildUnifiedNotificationsInput)
   return items;
 }
 
+/** The records of one kind, or all of them. History has no handled / unhandled state to filter by (#23235). */
 export function filterUnifiedNotifications(
   items: readonly UnifiedNotificationItem[],
-  statusFilter: UnifiedNotificationFilter,
   typeFilter: UnifiedNotificationTypeFilter = "all",
 ): UnifiedNotificationItem[] {
-  return items.filter((item) => {
-    if (statusFilter !== "all" && item.status !== statusFilter) return false;
-    if (typeFilter !== "all" && item.kind !== typeFilter) return false;
-    return true;
-  });
+  return typeFilter === "all" ? [...items] : items.filter((item) => item.kind === typeFilter);
 }

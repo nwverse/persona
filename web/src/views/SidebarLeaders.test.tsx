@@ -140,9 +140,9 @@ describe("the leader conversations in the sidebar", () => {
     expect(row("lead-a").textContent).toContain("Product");
     // what it has waiting on you in words; what runs under it is the arc alone, never "在做 N" as well (#6626)
     expect(row("lead-a").textContent).toContain("待处理 1");
-    expect(row("lead-a").textContent).not.toContain("在做");
+    expect(row("lead-a").textContent).not.toContain("进行中");
     expect(row("lead-b").textContent).toContain("Infrastructure");
-    expect(row("lead-b").textContent).not.toContain("在做");
+    expect(row("lead-b").textContent).not.toContain("进行中");
     // 常驻 is marked only by its heading and counts (#6214): a lead with nothing running starts with the same quiet mark
     // a 最近 row does (a Persona chat's row leads with its state, the grey dot when nothing happens) — no pin glyph that
     // could read as a tappable button, and no chat icon repeated on every row. (lead-a has Agents working, so it carries
@@ -187,7 +187,7 @@ describe("the leader conversations in the sidebar", () => {
     expect(row("lead-a").querySelector('[data-shape="arc"][data-state="working"]')).not.toBeNull();
     expect(row("lead-a").textContent).toContain("待处理 1");
     expect(row("lead-b").querySelector('[data-shape="arc"]')).toBeNull();
-    expect(row("lead-b").textContent).not.toMatch(/在做|待处理/);
+    expect(row("lead-b").textContent).not.toMatch(/进行中|待处理/);
   });
 
   it("spin on a working task from an older hub whose tree has no running", async () => {
@@ -197,7 +197,7 @@ describe("the leader conversations in the sidebar", () => {
     ] };
     await renderSidebar();
     expect(row("lead-a").querySelector('[data-shape="arc"][data-state="working"]')).not.toBeNull();
-    expect(row("lead-a").textContent).not.toContain("在做");
+    expect(row("lead-a").textContent).not.toContain("进行中");
     expect(row("lead-b").querySelector('[data-shape="arc"]')).toBeNull();
   });
 
@@ -254,6 +254,7 @@ describe("the leader conversations in the sidebar", () => {
     await flush();
     expect(localStorage.getItem("fold:direction:direction-outside")).toBe("0");
     expect(localStorage.getItem("fold:direction:agent-7")).toBeNull();
+    await act(async () => { await vi.dynamicImportSettled(); });
     expect(outside.querySelector('a[href="/todos?id=todo-outside"]')).not.toBeNull();
     act(() => outsideLink.click());
     await flush();
@@ -423,7 +424,7 @@ describe("the leader conversations in the sidebar", () => {
       expect(historyLink()).toBeNull();
       expect(recentHelp()).toBeNull();
       const countLabel = t("sidebar.unarchived_chat_count", { count: conversations.length });
-      expect(heading.parentElement!.parentElement!.querySelector(`[title="${countLabel}"]`)).not.toBeNull();
+      expect(heading.parentElement!.parentElement!.querySelector(`[title="${countLabel}"]`)).toBeNull();
       act(() => root.unmount());
       root = createRoot(host);
       await renderSidebar();

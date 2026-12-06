@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_schedule
+
 package assistant
 
 import (
@@ -10,8 +12,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 func TestTodayCardListsPendingReviewBeforeAgentState(t *testing.T) {
@@ -48,7 +52,7 @@ func TestTodayCardListsPendingReviewBeforeAgentState(t *testing.T) {
 			if err := json.Unmarshal(it.Body, &body); err != nil {
 				t.Fatal(err)
 			}
-			if want := []todayTask{{ID: todo.ID, Title: todo.Title}}; !reflect.DeepEqual(body.PendingReview, want) {
+			if want := []todayTask{{ID: wireids.TodoID(todo.ID), Title: todo.Title}}; !reflect.DeepEqual(body.PendingReview, want) {
 				t.Fatalf("pending review = %+v, want %+v", body.PendingReview, want)
 			}
 			if len(body.Waiting) != 0 || body.Working != 0 || len(body.Done) != 0 {
@@ -109,10 +113,10 @@ func TestTodayCardPendingReviewScopeAndOrder(t *testing.T) {
 			sessions = append(sessions, proto.Session{MachineID: "box", SessionID: todo.ID, State: tc.agentState})
 		}
 		if tc.wantReview {
-			wantReview = append(wantReview, todayTask{ID: todo.ID, Title: tc.title})
+			wantReview = append(wantReview, todayTask{ID: wireids.TodoID(todo.ID), Title: tc.title})
 		}
 		if tc.wantWaiting {
-			wantWaiting = append(wantWaiting, todayTask{ID: todo.ID, Title: tc.title})
+			wantWaiting = append(wantWaiting, todayTask{ID: wireids.TodoID(todo.ID), Title: tc.title})
 		}
 	}
 	f.setSessions("box", sessions...)
@@ -147,50 +151,30 @@ func TestTodayCardOmitsEmptyPendingReview(t *testing.T) {
 	}
 }
 
-// dayStart is the first instant of the user's day, also where the clocks jump forward at midnight: there time.Date
-// answers 23:00 the evening before, and the Today card was filed under yesterday's date.
-func TestDayStart(t *testing.T) {
-	for _, tc := range []struct {
-		name, zone, now, start string
-	}{
-		{"santiago spring forward at midnight", "America/Santiago", "2024-09-08 12:00", "2024-09-08T01:00:00-03:00"},
-		{"santiago just after the jump", "America/Santiago", "2024-09-08 01:00", "2024-09-08T01:00:00-03:00"},
-		{"santiago the evening before", "America/Santiago", "2024-09-07 23:59", "2024-09-07T00:00:00-04:00"},
-		{"havana spring forward at midnight", "America/Havana", "2024-03-10 08:30", "2024-03-10T01:00:00-04:00"},
-		{"asuncion spring forward at midnight", "America/Asuncion", "2023-10-01 20:00", "2023-10-01T01:00:00-03:00"},
-		{"santiago normal day", "America/Santiago", "2024-07-01 09:00", "2024-07-01T00:00:00-04:00"},
-		{"santiago fall back, the day before", "America/Santiago", "2024-04-06 22:00", "2024-04-06T00:00:00-03:00"},
-		{"santiago fall back, the day after", "America/Santiago", "2024-04-07 09:00", "2024-04-07T00:00:00-04:00"},
-		{"new york spring forward at 02:00", "America/New_York", "2024-03-10 12:00", "2024-03-10T00:00:00-05:00"},
-		{"utc", "UTC", "2024-09-08 12:00", "2024-09-08T00:00:00Z"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			loc, err := time.LoadLocation(tc.zone)
-			if err != nil {
-				t.Skipf("no zone data for %s: %v", tc.zone, err)
-			}
-			now, err := time.ParseInLocation("2006-01-02 15:04", tc.now, loc)
-			if err != nil {
-				t.Fatal(err)
-			}
-			want, err := time.Parse(time.RFC3339, tc.start)
-			if err != nil {
-				t.Fatal(err)
-			}
-			got := dayStart(now)
-			date := now.Format("2006-01-02")
-			if !got.Equal(want) || got.Location() != loc {
-				t.Fatalf("dayStart(%s) = %s, want %s in %s", now, got, want.In(loc), loc)
-			}
-			if got.Format("2006-01-02") != date || got.Add(-time.Nanosecond).Format("2006-01-02") == date {
-				t.Fatalf("dayStart(%s) = %s is not the first instant of %s", now, got, date)
-			}
-		})
+func TestTodayCardAcrossMainReplacement(t *testing.T) {
+	s, _ := newTaskService(t)
+	ctx := t.Context()
+	today := time.Date(2026, 11, 10, 23, 55, 0, 0, time.FixedZone("local", 8*60*60))
+	setSettings(t, s, func(v *Settings) {
+		v.Main, v.Former = "new", []FormerMain{{SessionID: "middle"}, {SessionID: "old"}}
+	})
+	old, err := s.appendFeedAt(ctx, "old", feedToday, "2026-11-10", todayBody{Date: "2026-11-10"}, dayStart(today))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if item, made, err := s.ensureTodayAt(ctx, "new", today); err != nil || made || item.ID != old.ID || item.Conversation != "old" {
+		t.Fatalf("same day: item=%+v made=%v err=%v", item, made, err)
+	}
+	if item, made, err := s.ensureTodayAt(ctx, "side", today); err != nil || !made || item.Conversation != "side" {
+		t.Fatalf("side chat: item=%+v made=%v err=%v", item, made, err)
+	}
+	tomorrow := today.Add(10 * time.Minute)
+	if item, made, err := s.ensureTodayAt(ctx, "new", tomorrow); err != nil || !made || item.Ref != "2026-11-11" || item.Conversation != "new" {
+		t.Fatalf("next day: item=%+v made=%v err=%v", item, made, err)
 	}
 }
 
-// POST .../today reads the conversation's feed twice (is today's card there; what finished since yesterday 18:00) and
-// looks only at the items: it loads none of the plans its plan cards name, and the card is the same as before.
+// POST .../today never loads the plans named by feed items when it assembles the daily overview.
 func TestTodayCardReadsNoPlans(t *testing.T) {
 	st := &countingPlans{DB: todoTestDB(t)}
 	// planReads are the plan reads that reached the database, one plan at a time or in one batch.
@@ -353,5 +337,58 @@ func TestTodayCardAsksTheConnectorsOnce(t *testing.T) {
 	_ = json.Unmarshal(it.Body, &body)
 	if len(body.Meetings) != 1 || body.Meetings[0].Title != "周会" || len(body.AtMe) != 1 || body.AtMe[0].Name != "发布群" || body.Unread != 1 {
 		t.Fatalf("body = %+v", body)
+	}
+}
+
+func TestMissedRunsAcrossTodayBriefAndSnapshot(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		runs []schedule.ScheduleRun
+		want int
+	}{
+		{"automatic retry succeeds", []schedule.ScheduleRun{{Status: schedule.RunFailed}, {Status: schedule.RunOK}}, 0},
+		{"manual retry succeeds", []schedule.ScheduleRun{{Status: schedule.RunFailed}, {Status: schedule.RunOK, Manual: true}}, 0},
+		{"scheduled skip recovers", []schedule.ScheduleRun{{Status: schedule.RunSkipped}, {Status: schedule.RunOK}}, 0},
+		{"manual busy skip then success", []schedule.ScheduleRun{{Status: schedule.RunSkipped, Manual: true}, {Status: schedule.RunOK}}, 0},
+		{"manual failure alone", []schedule.ScheduleRun{{Status: schedule.RunFailed, Manual: true}}, 0},
+		{"manual skip alone", []schedule.ScheduleRun{{Status: schedule.RunSkipped, Manual: true}}, 0},
+		{"owner skip alone", []schedule.ScheduleRun{{Status: schedule.RunSkipped, OwnerSkipped: true}}, 0},
+		{"owner skip after failure", []schedule.ScheduleRun{{Status: schedule.RunFailed}, {Status: schedule.RunSkipped, OwnerSkipped: true}}, 1},
+		{"condition skip alone", []schedule.ScheduleRun{{Status: schedule.RunSkipped, ConditionSkipped: true}}, 0},
+		{"condition skip after failure", []schedule.ScheduleRun{{Status: schedule.RunFailed}, {Status: schedule.RunSkipped, ConditionSkipped: true}}, 1},
+		{"retry still fails", []schedule.ScheduleRun{{Status: schedule.RunFailed}, {Status: schedule.RunFailed}}, 2},
+		{"success before new failure", []schedule.ScheduleRun{{Status: schedule.RunOK}, {Status: schedule.RunFailed}}, 1},
+		{"other task succeeds", []schedule.ScheduleRun{{Status: schedule.RunFailed}, {RefID: "other", Status: schedule.RunOK}}, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newBriefEnv(t)
+			ctx := context.Background()
+			now := e.clk.Now()
+			loc := e.s.location(ctx)
+			n := now.In(loc)
+			since := time.Date(n.Year(), n.Month(), n.Day()-1, 18, 0, 0, 0, loc)
+			sc := e.s.schedule().LoadSchedule(ctx)
+			sc.Mu.Lock()
+			for i, r := range tc.runs {
+				if r.RefID == "" {
+					r.RefID = "synthetic-task"
+				}
+				r.At = now.Add(-time.Hour + time.Duration(i)*3*time.Minute)
+				sc.Runs = append(sc.Runs, r)
+			}
+			sc.Mu.Unlock()
+			failed, total := e.s.todayFailures(ctx, "*", since, loc)
+			if len(failed) != tc.want || total != tc.want {
+				t.Fatalf("Today: %v, total %d, want %d", failed, total, tc.want)
+			}
+			_, _, _, _, misses, total := e.s.snapshotSchedule(ctx, loc, now)
+			if len(misses) != tc.want || total != tc.want {
+				t.Fatalf("snapshot: %v, total %d, want %d", misses, total, tc.want)
+			}
+			facts := e.s.briefFactsAt(ctx, now, "")
+			if len(facts.Failed) != tc.want || facts.FailedTotal != tc.want {
+				t.Fatalf("brief: %v, total %d, want %d", facts.Failed, facts.FailedTotal, tc.want)
+			}
+		})
 	}
 }

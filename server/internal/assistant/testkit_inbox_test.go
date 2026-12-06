@@ -21,6 +21,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -216,7 +217,7 @@ func (in *fakeInbox) hubModels() HubModels {
 		return nil
 	}
 	out.TriageAI, out.JudgeAI = over(purposeTriage), over(purposeJudge)
-	out.KBAI = over(purposeDraft, purposeTranslate)
+	out.KBAI = over(purposeDraft, models.PurposeTranslate)
 	if out.KBAI == nil {
 		out.KBAI = out.TriageAI
 	}
@@ -886,7 +887,7 @@ func newInboxHubWith(t *testing.T, kbo *knowledge.Options) *inboxHub {
 	}
 	in.svc = s
 	// This fixture's synthetic translation model is exposed through legacy.kb, independently of screening.
-	setModel(t, s, purposeTranslate, ModelBinding{Provider: "legacy.kb"})
+	setModel(t, s, models.PurposeTranslate, ModelBinding{Provider: "legacy.kb"})
 	h := &inboxHub{Service: s, f: f, in: in, st: st}
 	h.inbox.init()
 	return h
@@ -2187,7 +2188,7 @@ func translateHub(t *testing.T) (h *inboxHub, en, zh *InboxItem, translated func
 	h.setConfig(func(c *assistantwire.InboxConfig) { c.Translate = []string{"zh-Hans"} })
 	model, calls := captureModel(t, `{"subject":"设计评审能改期吗？","text":"你好，周四我要出差。"}`)
 	h.in.mu.Lock()
-	h.in.models[purposeTranslate] = model
+	h.in.models[models.PurposeTranslate] = model
 	h.in.mail = &fakeMail{bodies: map[uint32]assistantwire.InboxMailMessage{7: {Subject: "Can we move the design review?",
 		Text: "Hi, I'm travelling on Thursday, so I won't make the review."}}}
 	h.in.mu.Unlock()
@@ -2607,4 +2608,10 @@ func (ct *callTest) report(id, body string) {
 	if w := serve(ct.s, "POST", "/api/v1/assistant/calls/"+id+"/state", body); w.Code != 200 {
 		ct.t.Fatalf("report %s: %d %s", body, w.Code, w.Body)
 	}
+}
+
+func keptFor(s *Service, to string) []relayMsg {
+	s.relays.mu.Lock()
+	defer s.relays.mu.Unlock()
+	return slices.Clone(s.relays.st.Later[to])
 }
