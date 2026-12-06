@@ -34,7 +34,7 @@ exclusive on search() {
     if trim(query) != "" {
         try {
             // results=1: ranked entries ({results: [{entry, count, hits}]}), as the web's search reads them
-            let r = await hub.get("/api/v1/kb-search?q=\(trim(query))&results=1")
+            let r = await hub.get("/api/v1/kb-search?q=\(hub.query(trim(query)))&results=1")
             results = map(r.results ?? [], x => x.entry)
         } catch err {
             error = str(err)

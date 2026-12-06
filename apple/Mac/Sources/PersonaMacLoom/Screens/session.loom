@@ -18,6 +18,11 @@ func base() = "/api/v1/sessions/\(params.mid)/\(params.sid)"
 func itemText(it) = it.text ?? ""
 func mine(it) = it.role == "user"
 func bubble(it) = it.kind == "text" && (it.role == "user" || it.role == "assistant") && trim(it.text ?? "") != ""
+// A bare Allow / Deny settles only a permission card that asks for nothing more, as the web's quick answers
+// (web/src/lib/quick-answers.ts needsFieldValues, lib/supervisor-held.ts) and CardAnswers.quickPermission: no field
+// values, no sender choice, not a password run, secret hand-off or command line, and not held by a task's supervisor.
+// Those are answered in the session.
+func quickPermission(c) = c.kind == "permission" && c.delegating != true && count(c.fields ?? []) == 0 && count(c.sender_options ?? []) == 0 && !contains(["secret_run", "secret_handoff", "command_input"], c.tool_name ?? "")
 // This screen answers permission cards only (parity.json); questions, plans and forms are answered on the web page.
 func ownCard(c) = c.kind == "permission" && c.session_id == params.sid && c.machine_id == params.mid
 
@@ -75,8 +80,12 @@ Page(title: info.title ?? params.sid, subtitle: "\(params.mid) · \(info.cwd ?? 
         HStack(spacing: 8) {
             Pill(text: l10n("Card.Permission"), tone: "orange")
             Text(c.summary ?? c.tool_name ?? "").lineLimit(2).grow()
-            Button(l10n("Card.Allow")) { emit("resolve", c.id, true) }.id("allow-\(c.id)")
-            Button(l10n("Card.Deny")) { emit("resolve", c.id, false) }.id("deny-\(c.id)")
+            if quickPermission(c) {
+                Button(l10n("Card.Allow")) { emit("resolve", c.id, true) }.id("allow-\(c.id)")
+                Button(l10n("Card.Deny")) { emit("resolve", c.id, false) }.id("deny-\(c.id)")
+            } else {
+                Button(l10n("Action.OpenInBrowser")) { app.openWeb("/s/\(params.mid)/\(params.sid)") }.id("answer-\(c.id)")
+            }
         }.padding(h: 16, v: 8).background(.orange, opacity: 0.08).id("card-\(c.id)")
     }
     ScrollView(anchor: .bottom) {

@@ -26,6 +26,26 @@ final class HubClientTests: XCTestCase {
         }
     }
 
+    func testALinkInAQueryValueIsAllowedButNotInThePath() {
+        XCTAssertTrue(HubClient.isAllowed("/api/v1/kb-search?q=https://example.com&results=1"))
+        XCTAssertTrue(HubClient.isAllowed("/api/v1/kb/search?q=https://example.com"))
+        XCTAssertFalse(HubClient.isAllowed("/api/v1/https://evil.com"))
+        XCTAssertFalse(HubClient.isAllowed("/api/v1/x/https://evil.com?q=1"))
+        XCTAssertFalse(HubClient.isAllowed("/api/v1/x?q=a#frag"))
+        XCTAssertFalse(HubClient.isAllowed("/api/v1/x?q=a\\b"))
+        XCTAssertFalse(HubClient.isAllowed("/api/v1/../x?q=https://example.com"))
+    }
+
+    func testQueryValuesAreEncoded() throws {
+        XCTAssertEqual(HubClient.queryValue("https://example.com/a?b=1&c#d"), "https%3A%2F%2Fexample.com%2Fa%3Fb%3D1%26c%23d")
+        XCTAssertEqual(HubClient.queryValue("a b+c"), "a%20b%2Bc")
+        XCTAssertEqual(HubClient.queryValue("日记"), "%E6%97%A5%E8%AE%B0")
+        let path = "/api/v1/kb-search?q=\(HubClient.queryValue("https://example.com"))&results=1"
+        XCTAssertTrue(HubClient.isAllowed(path))
+        let client = HubClient(base: URL(string: "https://hub.example.com")!, token: "t", transport: MockTransport([]))
+        XCTAssertEqual(try client.url(for: path).absoluteString, "https://hub.example.com/api/v1/kb-search?q=https%3A%2F%2Fexample.com&results=1")
+    }
+
     func testRequestsCarryTheTokenAndJSONBody() async throws {
         let transport = MockTransport([(200, "{\"ok\":true}")])
         let client = HubClient(base: URL(string: "https://hub.example.com/")!, token: "jd_1", transport: transport, language: "ja")

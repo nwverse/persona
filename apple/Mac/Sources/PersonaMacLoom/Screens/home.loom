@@ -10,6 +10,11 @@ state busy = ""
 
 func kindTitle(kind) = kind == "permission" ? l10n("Card.Permission") : kind == "plan" ? l10n("Card.Plan") : kind == "question" ? l10n("Card.Question") : l10n("Card.Other")
 func firstQuestion(card) = first(card.questions ?? [])
+// A bare Allow / Deny settles only a permission card that asks for nothing more, as the web's quick answers
+// (web/src/lib/quick-answers.ts needsFieldValues, lib/supervisor-held.ts) and CardAnswers.quickPermission: no field
+// values, no sender choice, not a password run, secret hand-off or command line, and not held by a task's supervisor.
+// Those are answered in the session.
+func quickPermission(c) = c.kind == "permission" && c.delegating != true && count(c.fields ?? []) == 0 && count(c.sender_options ?? []) == 0 && !contains(["secret_run", "secret_handoff", "command_input"], c.tool_name ?? "")
 // One tap answers only what the web's quick answers do (web/src/lib/quick-answers.ts): a card with one single-choice
 // question. Plans, several questions, ticks and forms are answered in the session.
 func quickQuestion(card) = card.kind == "question" && count(card.questions ?? []) == 1 && firstQuestion(card).multi_select != true && count(firstQuestion(card).options ?? []) > 0
@@ -72,10 +77,12 @@ Page(title: l10n("Nav.NeedsYou"), subtitle: count(cards) > 0 ? l10n("Home.Waitin
                             if c.kind == "permission" {
                                 Text(c.tool_name ?? "").font(.callout).color(.secondary)
                                 Text(c.summary ?? "").selectable().lineLimit(6)
-                                HStack(spacing: 8) {
-                                    Button(l10n("Card.Allow")) { emit("resolve", c.id, true) }.disabled(busy == c.id).id("allow-\(c.id)")
-                                    Button(l10n("Card.Deny")) { emit("resolve", c.id, false) }.disabled(busy == c.id).id("deny-\(c.id)")
-                                    Spacer()
+                                if quickPermission(c) {
+                                    HStack(spacing: 8) {
+                                        Button(l10n("Card.Allow")) { emit("resolve", c.id, true) }.disabled(busy == c.id).id("allow-\(c.id)")
+                                        Button(l10n("Card.Deny")) { emit("resolve", c.id, false) }.disabled(busy == c.id).id("deny-\(c.id)")
+                                        Spacer()
+                                    }
                                 }
                             } else if quickQuestion(c) {
                                 Text(firstQuestion(c).question ?? "").selectable()

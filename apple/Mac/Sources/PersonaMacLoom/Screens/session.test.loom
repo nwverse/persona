@@ -10,7 +10,7 @@ test "question, plan and other sessions' cards are not drawn as permission cards
     set(params: ["mid": "laptop", "sid": "s-1"])
     handle("appear")
     advance(20)
-    expect(count(state("cards")) == 1)
+    expect(count(state("cards")) == 4)
     expect(!element("card-q1").exists && !element("card-pl1").exists && !element("card-p2").exists)
 }
 
@@ -31,4 +31,17 @@ test "send posts the draft" {
     tap("send")
     advance(20)
     expect(state("draft") == "")
+}
+
+test "permission cards that need input or a supervisor holds open the web page instead of Allow / Deny" {
+    set(params: ["mid": "laptop", "sid": "s-1"])
+    handle("appear")
+    advance(20)
+    expect(element("card-f1").exists && element("answer-f1").exists && !element("allow-f1").exists && !element("deny-f1").exists)
+    expect(element("card-sr1").exists && element("answer-sr1").exists && !element("allow-sr1").exists && !element("deny-sr1").exists)
+    expect(element("card-dg1").exists && element("answer-dg1").exists && !element("allow-dg1").exists && !element("deny-dg1").exists)
+    expect(element("allow-p1").exists && !element("answer-p1").exists)
+    tap("answer-f1")
+    expectCall("app.openWeb", args: ["/s/laptop/s-1"], count: 1)
+    expectCall("hub.post", count: 0)
 }

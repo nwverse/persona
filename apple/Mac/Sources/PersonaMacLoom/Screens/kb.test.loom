@@ -6,12 +6,13 @@ test "lists the entries of the first kind with their one-line summary" {
     expect(element("entry-0").text.contains("Two open questions"))
 }
 
-test "search reads the ranked results' entries" {
+test "search encodes the query and reads the ranked results' entries" {
     handle("appear")
     advance(20)
-    set(query: "alex")
+    set(query: " https://example.com ")
     handle("search")
     advance(20)
-    expectCall("hub.get", args: ["/api/v1/kb-search?q=alex&results=1"], count: 1)
+    expectCall("hub.query", args: ["https://example.com"], count: 1)
+    expectCall("hub.get", args: ["/api/v1/kb-search?q=https%3A%2F%2Fexample.com&results=1"], count: 1)
     expect(count(state("results")) == 1 && state("results")[0].name == "Alex")
 }

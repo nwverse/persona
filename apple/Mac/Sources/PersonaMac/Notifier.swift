@@ -3,8 +3,10 @@ import Foundation
 import PersonaMacKit
 import UserNotifications
 
-/// Local notifications for cards that need the user, with Allow / Deny on permission cards (the same
-/// `POST /api/v1/interactions/{id}/resolve` the web card uses). Mirrors (`mirror_of`) never notify twice.
+/// Local notifications for cards that need the user, with Allow / Deny only on the permission cards a bare answer can
+/// settle (`CardAnswers.quickPermission`, as the web's notification buttons): the same
+/// `POST /api/v1/interactions/{id}/resolve` the web card uses. Any other card opens its session. Mirrors
+/// (`mirror_of`) never notify twice.
 @MainActor
 final class Notifier: NSObject, UNUserNotificationCenterDelegate {
     private unowned let controller: AppController
@@ -43,7 +45,7 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
             let title = (card["session_title"] as? String) ?? (card["task_title"] as? String) ?? "Persona"
             content.title = controller.l10n("Notify.NeedsYou", title)
             content.body = (card["tool_name"] as? String) ?? (card["kind"] as? String) ?? ""
-            content.categoryIdentifier = (card["kind"] as? String) == "permission" ? Self.permissionCategory : Self.cardCategory
+            content.categoryIdentifier = CardAnswers.quickPermission(card) ? Self.permissionCategory : Self.cardCategory
             var info: [String: String] = ["id": id]
             if let mid = card["machine_id"] as? String, let sid = card["session_id"] as? String { info["path"] = "/s/\(mid)/\(sid)" }
             content.userInfo = info

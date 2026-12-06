@@ -25,6 +25,7 @@ final class HostLibraries {
         }
         let id = clientID
         libs.implement("hub.clientID") { _ in .string(id) }
+        libs.implement("hub.query") { args in .string(HubClient.queryValue(args.first?.asString ?? "")) }
         libs.implementAction("app.open") { [weak self] args, _ in
             if let path = args.first?.asString { self?.controller?.open(path: path) }
         }
