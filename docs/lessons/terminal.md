@@ -162,15 +162,17 @@ by its own process's `sessions/<pid>.json`, never by the engine's report alone: 
 Every pane close stays in a function listed in `terminal_guard_test.go`'s `paneClosers`; a helper that decides
 (refuse, quit first, already gone) and leaves the close to the listed caller needs no new entry.
 
-## A workspace picked by its label needs that label kept off every other one, and every list to know it (#24420)
+## Never pick out a workspace the node made by a label herdr can give on its own (#24420)
 
-The home space (My terminals) is the classic herdr workspace labelled exactly `~`. The first version only left it out of
-the automatic placements (`workspaceFor`, `firstLaunchSpace`), and review found two gaps. The node itself could still
-make a `~` workspace: a start or Open Terminal Here in a folder named `~` labels the new workspace after the folder, and
-that workspace then became a home space candidate, taking over My terminals when its id sorted lower. And the workspace
-catalog (`workspaces.list`), which the Agents workspace tree, the board and the task pickers read, still listed the home
-space as a workspace titled `~` that no client could tell apart, since clients may not match labels. When a label picks
-out a special workspace, keep that label off every workspace the node makes at the one place the host creates them
-(`ordinarySpaceLabel` in `herdrHost.CreateSpaceEnv`, with a path of its own for the special one), and go through every
-reader of the host's workspaces (`Spaces`, `Snapshot`, the kept layouts) for the lists and placements that must mark or
-leave out that workspace.
+The home space (My terminals) was first the classic herdr workspace labelled exactly `~`, on the reasoning that folder
+names never produce `~`. herdr does: a workspace it opens without a name is labelled after its folder, and one opened in
+the home folder is labelled `~` (`custom_name: null` in herdr's `session.json`). That is herdr's usual first workspace,
+full of Agents, so the node took the user's main Agent workspace for My terminals: the listing marked it home, the
+catalog dropped it, and `panes.home` reused its plain shell. The home space is now labelled `Persona ~/`, which no folder
+name or git branch can hold; herdr keeps custom labels and workspace ids across its restarts, so no node state is needed.
+When a label picks out a workspace the node made, choose one herdr can never generate (check herdr's own naming, not only
+folder names), keep it off every workspace the node makes or renames with a caller's label at the host's one create and
+rename call (`ordinarySpaceLabel`), refuse renaming the special one, and leave it out through one test
+(`homeSpaceCandidate`) in every reader that places Agents or folders: the catalog, the launch spaces, the space holding a
+directory and the folder spaces sessions join. Send the role to clients on the wire (`role`, `space_role`) so they never
+match the label.
