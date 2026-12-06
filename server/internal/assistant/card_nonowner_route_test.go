@@ -1895,3 +1895,121 @@ func TestSupervisionHoldDeferNeverResurrectsClearedLeaseAndPreservesLiveState(t 
 		}
 	})
 }
+
+// Space-chain ask_escalate without why_owner routes through climbTaskAsks, keeping the escalation
+// internal to the custody chain without promoting the supervision hold or preventing silent folding;
+// escalating with why_owner hands the card to the owner, promotes the hold, and stays user-visible.
+func TestSpaceChainTaskAskEscalateStaysInternalAndFoldable(t *testing.T) {
+	t.Run("internal_space_chain_climb_stays_silent", func(t *testing.T) {
+		s := custodyWorld(t)
+		ctx := context.Background()
+		ix := chainPermission("ix_space_climb", "by-writing")
+		p := pendingCard(s, ix)
+		if !s.routeAsk(ix) {
+			t.Fatal("task card was not routed to space supervisor")
+		}
+		if _, err := s.holdPushesForLease(ctx, "writing", supervisionHold{Machine: "server", RelayID: "relay-space-climb"}); err != nil {
+			t.Fatalf("install supervision hold: %v", err)
+		}
+
+		escOut, err := runJSON(t, s, "writing", "ask_escalate", map[string]any{
+			"todo_id": "todo_w",
+			"reason":  "Needs space lead input before allowing.",
+		})
+		if err != nil {
+			t.Fatalf("space-chain ask_escalate failed: %v", err)
+		}
+		var escDoc struct {
+			Background bool   `json:"background"`
+			Message    string `json:"message"`
+		}
+		if err := json.Unmarshal([]byte(escOut), &escDoc); err != nil || !escDoc.Background || !strings.Contains(escDoc.Message, "the owner is not asked") {
+			t.Fatalf("space-chain ask_escalate output = %q, want structured background climb result", escOut)
+		}
+		if at, _, _, told, _ := chainState(s, p); at != "lead" || told {
+			t.Fatalf("card state after space-chain climb: at=%q told=%v, want at=lead told=false", at, told)
+		}
+
+		finishOut, err := runJSON(t, s, "writing", "supervision_finish", map[string]any{
+			"visibility": "silent",
+			"summary":    "Climbed card up to space lead.",
+		})
+		if err != nil {
+			t.Fatalf("supervision_finish(silent) rejected after internal space-chain climb: %v", err)
+		}
+
+		input := proto.Item{
+			ID: "u1", Seq: 1, Role: "user", Kind: proto.KindText,
+			Text: prompts.RelayMessageText("Supervise task todo_w", &proto.MessageSource{Kind: proto.SourceSupervision}, "relay-space-climb"),
+		}
+		round := []proto.Item{
+			input,
+			{ID: "tu_esc", Seq: 2, Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "esc", ToolName: "mcp__persona__ask_escalate"},
+			{ID: "tr_esc", Seq: 3, Role: "user", Kind: proto.KindToolResult, ToolUseID: "esc", Text: escOut},
+			{ID: "tu_fin", Seq: 4, Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "fin", ToolName: "mcp__persona__supervision_finish"},
+			{ID: "tr_fin", Seq: 5, Role: "user", Kind: proto.KindToolResult, ToolUseID: "fin", Text: finishOut},
+		}
+		if transcript.HasUserVisibleAction(round) {
+			t.Fatalf("HasUserVisibleAction = true for internal space-chain climb, want false (escOut=%q)", escOut)
+		}
+		if !transcript.CompletedSilentSupervisionRound(round) {
+			t.Fatalf("CompletedSilentSupervisionRound = false for internal space-chain climb, want true (escOut=%q)", escOut)
+		}
+	})
+
+	t.Run("owner_escalation_with_why_owner_stays_visible", func(t *testing.T) {
+		s := custodyWorld(t)
+		ctx := context.Background()
+		ix := chainPermission("ix_space_owner", "by-writing")
+		p := pendingCard(s, ix)
+		if !s.routeAsk(ix) {
+			t.Fatal("task card was not routed to space supervisor")
+		}
+		if _, err := s.holdPushesForLease(ctx, "writing", supervisionHold{Machine: "server", RelayID: "relay-space-owner"}); err != nil {
+			t.Fatalf("install supervision hold: %v", err)
+		}
+
+		escOut, err := runJSON(t, s, "writing", "ask_escalate", map[string]any{
+			"todo_id":   "todo_w",
+			"why_owner": "only_owner_knows",
+			"reason":    "Requires owner choice.",
+			"recommend": "Approve.",
+		})
+		if err != nil {
+			t.Fatalf("owner ask_escalate failed: %v", err)
+		}
+		if _, _, _, told, _ := chainState(s, p); !told {
+			t.Fatal("owner ask_escalate did not hand card to owner")
+		}
+		if _, err := runJSON(t, s, "writing", "supervision_finish", map[string]any{
+			"visibility": "silent",
+			"summary":    "Should not silence owner escalation.",
+		}); err == nil {
+			t.Fatal("supervision_finish(silent) succeeded after owner ask_escalate")
+		}
+		if _, err := runJSON(t, s, "writing", "supervision_finish", map[string]any{
+			"visibility": "user",
+			"summary":    "Escalated to owner.",
+		}); err != nil {
+			t.Fatalf("supervision_finish(user) failed after owner ask_escalate: %v", err)
+		}
+
+		input := proto.Item{
+			ID: "u1", Seq: 1, Role: "user", Kind: proto.KindText,
+			Text: prompts.RelayMessageText("Supervise task todo_w", &proto.MessageSource{Kind: proto.SourceSupervision}, "relay-space-owner"),
+		}
+		round := []proto.Item{
+			input,
+			{ID: "tu_esc", Seq: 2, Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "esc", ToolName: "mcp__persona__ask_escalate"},
+			{ID: "tr_esc", Seq: 3, Role: "user", Kind: proto.KindToolResult, ToolUseID: "esc", Text: escOut},
+			{ID: "tu_fin", Seq: 4, Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "fin", ToolName: "mcp__persona__supervision_finish"},
+			{ID: "tr_fin", Seq: 5, Role: "user", Kind: proto.KindToolResult, ToolUseID: "fin", Text: `{"visibility":"silent","summary":"ignored"}`},
+		}
+		if !transcript.HasUserVisibleAction(round) {
+			t.Fatalf("HasUserVisibleAction = false for owner ask_escalate, want true (escOut=%q)", escOut)
+		}
+		if transcript.CompletedSilentSupervisionRound(round) {
+			t.Fatalf("CompletedSilentSupervisionRound = true for owner ask_escalate, want false (escOut=%q)", escOut)
+		}
+	})
+}

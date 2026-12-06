@@ -15,6 +15,10 @@ const agyRFC3339Pattern = `\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-
 
 var agyToolResultHeaderRe = lazyre.New(`^(?:Created At: ` + agyRFC3339Pattern + `\r?\nCompleted At: ` + agyRFC3339Pattern + `(?:\r?\n|$))+`)
 
+// legacySpaceChainEscalateRe matches pre-JSON climbTaskAsks tool results persisted in
+// historical transcripts (space-chain task escalations where the owner is not asked).
+var legacySpaceChainEscalateRe = lazyre.New(`^\d+ card\(s\) of task \S+ went one level up, to \S+, with your reason; the owner is not asked\.`)
+
 // StripToolResultTimestampHeaders removes one or more leading Antigravity
 // Created At / Completed At RFC3339 wrapper header pairs (and an immediately
 // following Output: line when preceded by those headers) while leaving ordinary
@@ -141,6 +145,25 @@ func silentSupervisionFinish(toolName string, result proto.Item) bool {
 		supervisionFinishVisibility(result) == "silent"
 }
 
+// internalAskEscalateResult reports whether a successful ask_escalate tool result stayed
+// inside an internal custody chain (either standalone chain climb or space-chain task climb)
+// without contacting the owner. New results carry structured {"background":true}; historical
+// plain-text custody-chain results remain recognized via anchored checks. Any unrecognized
+// or owner-bound result returns false (fail-closed, staying user-visible).
+func internalAskEscalateResult(result proto.Item) bool {
+	body := strings.TrimSpace(StripToolResultTimestampHeaders(result.Text))
+	if strings.HasPrefix(body, "{") {
+		var disposition struct {
+			Background bool `json:"background"`
+		}
+		return json.Unmarshal([]byte(body), &disposition) == nil && disposition.Background
+	}
+	if strings.HasPrefix(body, "The card went one level up its custody chain, to ") && strings.HasSuffix(body, ".") {
+		return true
+	}
+	return legacySpaceChainEscalateRe.MatchString(body)
+}
+
 // supervisionUserAction keeps successful explicit user actions visible even when
 // their tool calls and results are replaced by a server-side work fold.
 func supervisionUserAction(run []proto.Item, uses map[string]proto.Item) bool {
@@ -157,8 +180,7 @@ func supervisionUserAction(run []proto.Item, uses map[string]proto.Item) bool {
 			return true
 		case "ask_escalate":
 			// Escalating up an internal custody chain stays internal; escalating to the owner is user-visible.
-			body := strings.TrimSpace(StripToolResultTimestampHeaders(result.Text))
-			if !strings.HasPrefix(body, "The card went one level up its custody chain") {
+			if !internalAskEscalateResult(result) {
 				return true
 			}
 		case "supervision_finish":
