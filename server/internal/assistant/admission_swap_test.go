@@ -301,7 +301,8 @@ func TestAdmissionDarwinLoadAndMemoryDefaults(t *testing.T) {
 	setOS("busy", "darwin")
 	d.samples["busy"] = admissionSample(80.0, 16*gib, 12*gib, 1)
 	check("")
-	d.machines["busy"], d.machines["busy"].OS = admissionMachine(8), "darwin"
+	d.machines["busy"] = admissionMachine(8)
+	d.machines["busy"].OS = "darwin"
 	check("")
 	for _, osName := range []string{"linux", ""} {
 		setOS("busy", osName)
