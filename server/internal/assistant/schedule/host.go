@@ -49,8 +49,6 @@ type Host interface {
 	ArmReceiptRecheck(w DelayedWait, persisted bool)
 	// Ask is Service.ask (1 uses).
 	Ask(ctx context.Context, ix proto.Interaction) (proto.Resolution, error)
-	// BeginPlacementBind is Service.beginPlacementBind (1 uses).
-	BeginPlacementBind(ctx context.Context, machine string, raw json.RawMessage) func(json.RawMessage, error)
 	// BotLang is Service.botLang (2 uses).
 	BotLang(ctx context.Context) i18n.Lang
 	// BriefFallback is Service.briefFallback (1 uses).
@@ -63,8 +61,6 @@ type Host interface {
 	BriefSent(run ScheduleRun)
 	// BriefingOn is Service.briefingOn (4 uses).
 	BriefingOn() bool
-	// CheckRoutedWake is Service.checkRoutedWake (1 uses).
-	CheckRoutedWake(ctx context.Context, method string) error
 	// CleanOrphanPageRoutines is Service.cleanOrphanPageRoutines (1 uses).
 	CleanOrphanPageRoutines(ctx context.Context)
 	// ClearConversationOriginDevice is Service.clearConversationOriginDevice (2 uses).
@@ -93,8 +89,6 @@ type Host interface {
 	HandedOver(id string) bool
 	// Handle is Service.handle (19 uses).
 	Handle(pattern string, fn http.HandlerFunc)
-	// HubDeviceCall is Service.hubDeviceCall (1 uses).
-	HubDeviceCall(ctx context.Context, call assistantwire.DeviceCall) (json.RawMessage, error)
 	// HumanSentFirst is Service.humanSentFirst (1 uses).
 	HumanSentFirst(session string, text string, line string) bool
 	// HumanSentHas is Service.humanSentHas (2 uses).
@@ -131,10 +125,6 @@ type Host interface {
 	LastTurnItems(ctx context.Context, machine string, sid string) ([]proto.Item, bool)
 	// LoadWork is Service.loadWork (1 uses).
 	LoadWork(ctx context.Context) bool
-	// LocalFleetDeviceCall is Service.localFleetDeviceCall (1 uses).
-	LocalFleetDeviceCall(ctx context.Context, p assistantwire.DeviceCall) (json.RawMessage, bool, error)
-	// LogicalCall is Service.logicalCall (1 uses).
-	LogicalCall(ctx context.Context, machine string, method string, raw json.RawMessage) (json.RawMessage, bool, error)
 	// MachineFallbackScheduleMachine is Service.machineFallbackScheduleMachine (1 uses).
 	MachineFallbackScheduleMachine(ctx context.Context, defMachine string, now time.Time) string
 	// ManagerCardsOf is Service.managerCardsOf (1 uses).

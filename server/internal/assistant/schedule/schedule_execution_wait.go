@@ -45,31 +45,10 @@ func NodeUpdateHandoffGraceOf(h assistantwire.Hello) time.Duration {
 	return time.Duration(proto.DefaultNodeUpdateHandoffGraceSeconds) * time.Second
 }
 
-// CallDevice retries only the transport's explicit pre-delivery compatibility refusals. Everything before this point
-// (model preparation, origin decisions and conversation bookkeeping) happens once, with the same request bytes.
-func (c *Component) CallDevice(ctx context.Context, call assistantwire.DeviceCall) (json.RawMessage, error) {
-	once := func() (res json.RawMessage, err error) {
-		var finish func(json.RawMessage, error)
-		if devicewire.IsSessionStart(call.Method) {
-			finish = c.host.BeginPlacementBind(ctx, call.Device, call.Params)
-			defer func() { finish(res, err) }()
-		}
-		var ok bool
-		res, ok, err = c.host.LogicalCall(ctx, call.Device, call.Method, call.Params)
-		if !ok {
-			if err = c.host.CheckRoutedWake(ctx, call.Method); err != nil {
-				return nil, err
-			}
-			res, ok, err = c.host.LocalFleetDeviceCall(ctx, call)
-		}
-		if !ok {
-			res, err = c.host.HubDeviceCall(ctx, call)
-		}
-		return res, err
-	}
-	if !devicewire.TaskExecutionWaitEnabled(ctx) || !taskExecutionRequest(call) {
-		return once()
-	}
+// WaitTaskExecution runs once, a task execution's device call (TaskExecutionRequest), and again while the transport
+// refuses it before delivery for compatibility (a node restarting, or one too old for task execution), for as long as
+// the hub's Hello lets the run wait. The root's callDevice asks it only for such a call.
+func (c *Component) WaitTaskExecution(ctx context.Context, call assistantwire.DeviceCall, once func() (json.RawMessage, error)) (json.RawMessage, error) {
 	policy := taskExecutionPolicyOf(c.host.Hello(ctx))
 	deadline := time.Now().Add(policy.wait)
 	for {
@@ -91,7 +70,9 @@ func (c *Component) CallDevice(ctx context.Context, call assistantwire.DeviceCal
 	}
 }
 
-func taskExecutionRequest(call assistantwire.DeviceCall) bool {
+// TaskExecutionRequest: call is a task execution's (the task's directory, or a send that asks for task execution), the
+// calls WaitTaskExecution retries.
+func TaskExecutionRequest(call assistantwire.DeviceCall) bool {
 	if call.Method == assistantwire.DeviceAssistantDirectory {
 		return true
 	}
@@ -103,7 +84,7 @@ func taskExecutionRequest(call assistantwire.DeviceCall) bool {
 }
 
 func taskExecutionCompatibilityRefusal(call assistantwire.DeviceCall, err error) bool {
-	if !taskExecutionRequest(call) {
+	if !TaskExecutionRequest(call) {
 		return false
 	}
 	var coded *rpc.Error

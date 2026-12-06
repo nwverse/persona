@@ -18,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantskills"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/modelhttp"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -70,10 +71,6 @@ func (h scheduleHost) Ask(ctx context.Context, ix proto.Interaction) (proto.Reso
 	return h.ask(ctx, ix)
 }
 
-func (h scheduleHost) BeginPlacementBind(ctx context.Context, machine string, raw json.RawMessage) func(json.RawMessage, error) {
-	return h.beginPlacementBind(ctx, machine, raw)
-}
-
 func (h scheduleHost) BotLang(ctx context.Context) i18n.Lang { return h.botLang(ctx) }
 
 func (h scheduleHost) BriefFallback(ctx context.Context, scheduled schedule.ScheduleRun, t schedule.Task, m Device) {
@@ -89,10 +86,6 @@ func (h scheduleHost) BriefReached(session string) { h.briefReached(session) }
 func (h scheduleHost) BriefSent(run schedule.ScheduleRun) { h.briefSent(run) }
 
 func (h scheduleHost) BriefingOn() bool { return h.briefingOn() }
-
-func (h scheduleHost) CheckRoutedWake(ctx context.Context, method string) error {
-	return h.checkRoutedWake(ctx, method)
-}
 
 func (h scheduleHost) CleanOrphanPageRoutines(ctx context.Context) { h.cleanOrphanPageRoutines(ctx) }
 
@@ -137,10 +130,6 @@ func (h scheduleHost) GateRun(ctx context.Context, t schedule.Task) error { retu
 func (h scheduleHost) HandedOver(id string) bool { return h.handedOver(id) }
 
 func (h scheduleHost) Handle(pattern string, fn http.HandlerFunc) { h.handle(pattern, fn) }
-
-func (h scheduleHost) HubDeviceCall(ctx context.Context, call DeviceCall) (json.RawMessage, error) {
-	return h.hubDeviceCall(ctx, call)
-}
 
 func (h scheduleHost) HumanSentFirst(session string, text string, line string) bool {
 	return h.humanSentFirst(session, text, line)
@@ -199,14 +188,6 @@ func (h scheduleHost) LastTurnItems(ctx context.Context, machine string, sid str
 }
 
 func (h scheduleHost) LoadWork(ctx context.Context) bool { return h.loadWork(ctx) }
-
-func (h scheduleHost) LocalFleetDeviceCall(ctx context.Context, p DeviceCall) (json.RawMessage, bool, error) {
-	return h.localFleetDeviceCall(ctx, p)
-}
-
-func (h scheduleHost) LogicalCall(ctx context.Context, machine string, method string, raw json.RawMessage) (json.RawMessage, bool, error) {
-	return h.logicalCall(ctx, machine, method, raw)
-}
 
 func (h scheduleHost) MachineFallbackScheduleMachine(ctx context.Context, defMachine string, now time.Time) string {
 	return h.machineFallbackScheduleMachine(ctx, defMachine, now)
@@ -602,9 +583,34 @@ func (s *Service) startTaskConversation(ctx context.Context, t schedule.Task, te
 	return s.startConversation(ctx, sp)
 }
 
-// hubDeviceCall is call made through the hub.
-func (s *Service) hubDeviceCall(ctx context.Context, call DeviceCall) (json.RawMessage, error) {
-	return s.hub.DeviceCall(ctx, call)
+// callDevice makes a device call: through the logical conversation layer, the local fleet or the hub. It retries only
+// the transport's explicit pre-delivery compatibility refusals of a task execution's call, which the schedule waits out
+// (WaitTaskExecution). Everything before this point (model preparation, origin decisions and conversation bookkeeping)
+// happens once, with the same request bytes.
+func (s *Service) callDevice(ctx context.Context, call DeviceCall) (json.RawMessage, error) {
+	once := func() (res json.RawMessage, err error) {
+		var finish func(json.RawMessage, error)
+		if devicewire.IsSessionStart(call.Method) {
+			finish = s.beginPlacementBind(ctx, call.Device, call.Params)
+			defer func() { finish(res, err) }()
+		}
+		var ok bool
+		res, ok, err = s.logicalCall(ctx, call.Device, call.Method, call.Params)
+		if !ok {
+			if err = s.checkRoutedWake(ctx, call.Method); err != nil {
+				return nil, err
+			}
+			res, ok, err = s.localFleetDeviceCall(ctx, call)
+		}
+		if !ok {
+			res, err = s.hub.DeviceCall(ctx, call)
+		}
+		return res, err
+	}
+	if !devicewire.TaskExecutionWaitEnabled(ctx) || !schedule.TaskExecutionRequest(call) {
+		return once()
+	}
+	return s.schedule().WaitTaskExecution(ctx, call, once)
 }
 
 // isStopping: the assistant is shutting down.

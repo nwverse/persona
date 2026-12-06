@@ -120,7 +120,7 @@ func (s *Component) TaskSourceCwd(ctx context.Context, t Task) (string, bool) {
 // (taskInputDefaultDirectory). A skill's id includes the cwd and a file selection names it, so a symlink in the node's
 // home or data directory path must not give the run another form of the same directory (#15004). When the node does
 // not resolve it (an error, no answer, an older node), the run keeps the prepared path, as before: the call never waits
-// for a node update as the run's own task-execution calls do (callDevice), and is bounded by resolvedTaskCwdWait.
+// for a node update as the run's own task-execution calls do (WaitTaskExecution), and is bounded by resolvedTaskCwdWait.
 func (c *Component) resolvedTaskCwd(ctx context.Context, machine, cwd string) string {
 	if cwd == "" {
 		return cwd
