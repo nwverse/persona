@@ -255,6 +255,34 @@
     {
       "name": "settings_copy_key_idle_auto_compact",
       "value": "アイドル時に会話を自動圧縮"
+    },
+    {
+      "name": "verify_drawer_open_action",
+      "value": "レビュー概要"
+    },
+    {
+      "name": "verify_drawer_summary_label",
+      "value": "レビュー概要"
+    },
+    {
+      "name": "verify_drawer_deliverables_label",
+      "value": "成果物"
+    },
+    {
+      "name": "verify_drawer_goal_label",
+      "value": "タスク目標"
+    },
+    {
+      "name": "verify_drawer_checks_count",
+      "value": "確認チェック（{passed}/{total}）"
+    },
+    {
+      "name": "verify_drawer_checks_label",
+      "value": "確認チェック"
+    },
+    {
+      "name": "verify_drawer_detail_label",
+      "value": "詳細"
     }
   ]
 }

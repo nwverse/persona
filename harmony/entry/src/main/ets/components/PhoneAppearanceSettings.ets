@@ -147,6 +147,8 @@ export struct PhoneAppearanceSettings {
       .padding(0)
       .backgroundColor(Color.Transparent)
       .margin({ top: 16 })
+      .accessibilityGroup(true)
+      .accessibilityText(tr('settings_copy_to_others') + ' · ' + tr('settings_copy_isolation_note'))
       .onClick(() => {
         if (!this.active) return;
         Haptics.tap();

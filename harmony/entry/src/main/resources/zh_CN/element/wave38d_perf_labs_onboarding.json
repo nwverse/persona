@@ -255,6 +255,34 @@
     {
       "name": "settings_copy_key_idle_auto_compact",
       "value": "空闲时自动压缩对话上下文"
+    },
+    {
+      "name": "verify_drawer_open_action",
+      "value": "验收摘要"
+    },
+    {
+      "name": "verify_drawer_summary_label",
+      "value": "验收摘要"
+    },
+    {
+      "name": "verify_drawer_deliverables_label",
+      "value": "交付物"
+    },
+    {
+      "name": "verify_drawer_goal_label",
+      "value": "任务目标"
+    },
+    {
+      "name": "verify_drawer_checks_count",
+      "value": "验收检查（{passed}/{total}）"
+    },
+    {
+      "name": "verify_drawer_checks_label",
+      "value": "验收检查"
+    },
+    {
+      "name": "verify_drawer_detail_label",
+      "value": "详情"
     }
   ]
 }

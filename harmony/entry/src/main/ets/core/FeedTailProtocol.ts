@@ -27,7 +27,9 @@ export interface FeedPathOptions {
 
 export interface PagedFeedSnapshot {
   readonly items: Record<string, Object>[];
+  readonly pendingItems: Record<string, Object>[];
   readonly hydratedItems: Record<string, Object>[];
+  readonly hydratedPendingItems: Record<string, Object>[];
   readonly plans: Record<string, Record<string, Object>>;
   readonly hasMore: boolean;
   readonly nextCursor: string;
@@ -232,8 +234,34 @@ export function parsePagedFeedSnapshot(
       if (rec) items.push(rec);
     }
   }
+  const rawPendingItems = source['pending_items'];
+  const hasPendingItemsField = Array.isArray(rawPendingItems);
+  const pendingItems: Record<string, Object>[] = [];
+  if (hasPendingItemsField) {
+    const arr = rawPendingItems as Object[];
+    for (let i = 0; i < arr.length; i++) {
+      const rec = asRecord(arr[i] as Object);
+      if (rec) pendingItems.push(rec);
+    }
+  }
   const plans = extractFeedPlansIndex(source);
-  const hydratedItems = hydrateFeedItemsWithPlans(items, plans, conversation);
+  const hydratedTimeline = hydrateFeedItemsWithPlans(items, plans, conversation);
+  const hydratedPendingItems = hydrateFeedItemsWithPlans(pendingItems, plans, conversation);
+  const hydratedItems: Record<string, Object>[] = [];
+  const seenIds = new Set<string>();
+  for (let i = 0; i < hydratedTimeline.length; i++) {
+    const entry = hydratedTimeline[i];
+    const id = asString(entry['id']).trim();
+    if (id) seenIds.add(id);
+    hydratedItems.push(entry);
+  }
+  for (let i = 0; i < hydratedPendingItems.length; i++) {
+    const entry = hydratedPendingItems[i];
+    const id = asString(entry['id']).trim();
+    if (id && seenIds.has(id)) continue;
+    if (id) seenIds.add(id);
+    hydratedItems.push(entry);
+  }
   const olderCursor = asString(source['older_cursor']).trim();
   const pendingCursor = asString(source['pending_cursor']).trim();
   const watermark = asString(source['watermark']).trim();
@@ -253,7 +281,9 @@ export function parsePagedFeedSnapshot(
 
   return {
     items,
+    pendingItems,
     hydratedItems,
+    hydratedPendingItems,
     plans,
     hasMore,
     nextCursor,
@@ -262,7 +292,7 @@ export function parsePagedFeedSnapshot(
     watermark,
     pendingPlanIds,
     hasPendingPlanIds,
-    usedTailLane: Boolean(olderCursor || pendingCursor || watermark || Object.keys(plans).length > 0)
+    usedTailLane: Boolean(hasPendingItemsField || olderCursor || pendingCursor || watermark || Object.keys(plans).length > 0)
   };
 }
 

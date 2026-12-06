@@ -89,6 +89,8 @@ const pairingMod = await import('../entry/src/main/ets/platform/Pairing.ets');
 const onboarding = await import('../entry/src/main/ets/core/OnboardingReadiness.ts');
 const labsSettings = await import('../entry/src/main/ets/core/LabsSettings.ts');
 const settingsCopy = await import('../entry/src/main/ets/core/SettingsCopy.ts');
+const verifyDrawerMod = await import('../entry/src/main/ets/core/VerifyDrawer.ts');
+const wireMod = await import('../entry/src/main/ets/models/Wire.ets');
 
 test('FeedTailProtocol & AssistantFeed build mutually-exclusive feed_tail + plans=ref paths and preserve legacy paginate=1', () => {
   assert.equal(
@@ -159,12 +161,24 @@ test('plans=ref hydrates same-conversation plans, preserves embedded fallbacks, 
     '/api/v1/assistant/conversations/conv-1/feed?pending_cursor=pend-tok-1&manager=work&plans=ref'
   );
 
-  // Draining pending_cursor must not overwrite olderCursor.
+  // Draining pending_cursor carries pending_items while items is empty and must not overwrite olderCursor.
   const snapPendingDone = assistantFeed.parsePagedFeedResponse({
     items: [],
+    pending_items: [
+      { id: 'pend-i1', kind: 'plan', ref: 'pend-p2', conversation: 'conv-1', body: {} }
+    ],
+    plans: {
+      'pend-p2': { id: 'pend-p2', conversation: 'conv-1', state: 'open', updated_at: '2026-12-06T03:00:00Z' }
+    },
     pending_cursor: '',
-    pending_plan_ids: ['local-p1']
+    pending_plan_ids: ['local-p1', 'pend-p2']
   }, 'conv-1');
+  assert.equal(snapPendingDone.pendingItems.length, 1);
+  assert.equal(snapPendingDone.hydratedPendingItems[0].body.plan.id, 'pend-p2');
+  assert.equal(snapPendingDone.hydratedItems.length, 1);
+  assert.equal(snapPendingDone.hydratedItems[0].id, 'pend-i1');
+  assert.equal(snapPendingDone.hydratedItems[0].body.plan.state, 'open');
+  assert.equal(snapPendingDone.usedTailLane, true);
   state = feedTail.advanceTailReadState(state, snapPendingDone, 'pending');
   assert.equal(state.olderCursor, 'older-tok-1');
   assert.equal(state.pendingCursor, '');
@@ -190,6 +204,156 @@ test('plans=ref hydrates same-conversation plans, preserves embedded fallbacks, 
   }, 'conv-1');
   state = feedTail.advanceTailReadState(state, snapSinceFinal, 'since');
   assert.equal(state.watermark, 'wm-200');
+});
+
+test('AssistantFeedModel wires feed_tail (tail=40/200, pending_cursor, pending_items, older_cursor, watermark) and plans=ref live', async () => {
+  const managerId = 'work';
+  const calls = [];
+  let pageHandlers = null;
+  const repo = {
+    async call(path, method = 'GET', body = {}, _op = '') {
+      calls.push({ path, method, body });
+      if (path.startsWith('/api/v1/todos')) {
+        return { todos: [] };
+      }
+      return pageHandlers(path);
+    }
+  };
+  const convRow = { kind: 'conversation', id: 'conv-main', machine: 'mach-1', manager: managerId };
+  const client = {
+    mainId: 'conv-main',
+    mainMachineId: 'mach-1',
+    selected: convRow,
+    profile: { id: 'hub-1', manager: managerId },
+    managers: [wireMod.ResourceRow.from({ id: managerId, name: 'Work', online: true, feed_tail: true }, 'manager')],
+    todos: [],
+    sessions: [],
+    machines: [],
+    scope() { return 'hub-1:' + managerId; },
+    connectionGeneration() { return 11; },
+    owns(gen, scope) { return gen === 11 && scope === this.scope(); },
+    target(row = this.selected) { return JSON.stringify([this.scope(), row.kind, row.machine, row.id]); },
+    repo() { return repo; },
+    operationBlocked() { return false; },
+    observeEvents() { return () => {}; }
+  };
+  pageHandlers = (path) => {
+    if (path.includes('tail=40')) {
+      return {
+        items: [
+          { id: 'tl-1', kind: 'message', conversation: 'conv-main', manager: managerId, at: '2026-12-06T02:00:00Z', body: { text: 'Recent msg' } }
+        ],
+        pending_items: [
+          { id: 'pi-1', kind: 'plan', ref: 'plan-open-1', conversation: 'conv-main', manager: managerId, at: '2026-12-06T00:05:00Z', body: {} }
+        ],
+        plans: {
+          'plan-open-1': { id: 'plan-open-1', conversation: 'conv-main', state: 'open', updated_at: '2026-12-06T02:10:00Z' },
+          'plan-foreign': { id: 'plan-foreign', conversation: 'conv-sub', state: 'open', updated_at: '2026-12-06T02:10:00Z' }
+        },
+        older_cursor: 'old-cur-1',
+        pending_cursor: 'pend-cur-1',
+        watermark: '2026-12-06T02:15:00Z',
+        pending_plan_ids: ['plan-open-1']
+      };
+    }
+    if (path.includes('pending_cursor=pend-cur-1')) {
+      return {
+        items: [],
+        pending_items: [
+          { id: 'pi-2', kind: 'plan', ref: 'plan-open-2', conversation: 'conv-main', manager: managerId, at: '2026-12-05T23:00:00Z', body: {} }
+        ],
+        plans: {
+          'plan-open-2': { id: 'plan-open-2', conversation: 'conv-main', state: 'open', updated_at: '2026-12-06T02:12:00Z' }
+        },
+        pending_cursor: '',
+        pending_plan_ids: ['plan-open-2', 'plan-foreign']
+      };
+    }
+    if (path.includes('older_cursor=old-cur-1')) {
+      return {
+        items: [
+          { id: 'tl-0', kind: 'plan', ref: 'plan-old-0', conversation: 'conv-main', manager: managerId, at: '2026-12-05T10:00:00Z', body: {} }
+        ],
+        plans: {
+          'plan-old-0': { id: 'plan-old-0', conversation: 'conv-main', state: 'done', updated_at: '2026-12-05T11:00:00Z' }
+        },
+        older_cursor: ''
+      };
+    }
+    if (path.includes('since=')) {
+      return {
+        items: [
+          { id: 'tl-2', kind: 'message', conversation: 'conv-main', manager: managerId, at: '2026-12-06T02:20:00Z', body: { text: 'Delta msg' } }
+        ],
+        plans: {},
+        watermark: '2026-12-06T02:25:00Z',
+        pending_plan_ids: ['plan-open-1', 'plan-open-2', 'plan-foreign'],
+        next_cursor: ''
+      };
+    }
+    return { items: [], plans: {}, next_cursor: '' };
+  };
+
+  const model = new assistantFeed.AssistantFeedModel();
+  await model.open(client, convRow);
+
+  const feedPaths = calls.filter((c) => c.path.includes('/feed?')).map((c) => c.path);
+  assert.equal(feedPaths[0], '/api/v1/assistant/conversations/conv-main/feed?tail=40&manager=work&plans=ref');
+  assert.equal(feedPaths[1], '/api/v1/assistant/conversations/conv-main/feed?pending_cursor=pend-cur-1&manager=work&plans=ref');
+
+  // Both page-1 plan, pending_items plan, and cross-conversation foreign open plan remain intact after pending drain.
+  assert.equal(model.plan('plan-open-1').state, 'open');
+  assert.equal(model.plan('plan-open-2').state, 'open');
+  assert.equal(model.plan('plan-foreign').state, 'open');
+  assert.equal(model.items.find((it) => it.id === 'pi-1').body.plan.id, 'plan-open-1');
+  assert.equal(model.items.find((it) => it.id === 'pi-2').body.plan.id, 'plan-open-2');
+  assert.equal(model.nextCursor, 'old-cur-1');
+
+  // Incremental refresh uses server watermark (2026-12-06T02:15:00Z) + plans=ref and keeps older_cursor for loadMore.
+  await model.refresh();
+  const refreshCall = calls.filter((c) => c.path.includes('/feed?')).at(-1).path;
+  assert.equal(refreshCall, '/api/v1/assistant/conversations/conv-main/feed?paginate=1&manager=work&since=2026-12-06T02%3A15%3A00Z&plans=ref');
+  assert.equal(model.nextCursor, 'old-cur-1');
+
+  // loadMore uses older_cursor + plans=ref and hydrates plan-old-0.
+  const loadedMore = await model.loadMore();
+  assert.equal(loadedMore, true);
+  assert.equal(calls.filter((c) => c.path.includes('/feed?')).at(-1).path, '/api/v1/assistant/conversations/conv-main/feed?older_cursor=old-cur-1&manager=work&plans=ref');
+  assert.equal(model.items.find((it) => it.id === 'tl-0').body.plan.state, 'done');
+  assert.equal(model.nextCursor, '');
+
+  // Second locateItem walks pending_cursor and preserves older_cursor, and non-main uses tail=200.
+  const subRow = { kind: 'conversation', id: 'conv-sub', machine: 'mach-1', manager: managerId };
+  client.selected = subRow;
+  calls.length = 0;
+  pageHandlers = (path) => {
+    if (path.includes('tail=200')) {
+      return { items: [], pending_items: [], older_cursor: 'sub-old-1', pending_cursor: 'sub-pend-1', watermark: '2026-12-06T03:00:00Z' };
+    }
+    if (path.includes('pending_cursor=sub-pend-1')) {
+      return {
+        items: [],
+        pending_items: [{ id: 'target-pi', kind: 'message', conversation: 'conv-sub', manager: managerId, at: '2026-12-06T01:00:00Z', body: { text: 'Located pending' } }],
+        pending_cursor: ''
+      };
+    }
+    return { items: [], older_cursor: '' };
+  };
+  await model.open(client, subRow);
+  const status = await model.locateItem('target-pi', 'message');
+  assert.equal(status, 'found');
+  assert.equal(model.nextCursor, 'sub-old-1');
+  const subFeedCalls = calls.filter((c) => c.path.includes('/feed?')).map((c) => c.path);
+  assert.ok(subFeedCalls.includes('/api/v1/assistant/conversations/conv-sub/feed?tail=200&manager=work&plans=ref'));
+  assert.ok(subFeedCalls.includes('/api/v1/assistant/conversations/conv-sub/feed?pending_cursor=sub-pend-1&manager=work&plans=ref'));
+
+  // Older hub without feed_tail degrades seamlessly to legacy ?paginate=1.
+  client.managers = [wireMod.ResourceRow.from({ id: managerId, name: 'Work', online: true }, 'manager')];
+  calls.length = 0;
+  pageHandlers = () => ({ items: [], plans: {}, next_cursor: '' });
+  const legacyModel = new assistantFeed.AssistantFeedModel();
+  await legacyModel.open(client, subRow);
+  assert.equal(calls.filter((c) => c.path.includes('/feed?'))[0].path, '/api/v1/assistant/conversations/conv-sub/feed?paginate=1&manager=work');
 });
 
 test('MessageImage ?preview=N bounds widths, gates on session_image_preview capability, and falls back to original cleanly', async () => {
@@ -443,8 +607,22 @@ test('LAN pairing alt candidates support .local & private IPv4/ULA HTTP fallback
     assert.equal(target.pin, '');
     const cfg = await p.redeem(target, 'My Phone');
     assert.equal(cfg.baseUrl, 'http://studio.local:8080/');
-    assert.equal(cfg.pin, '');
+    assert.equal(cfg.pin, 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA');
     assert.deepEqual(cfg.alternateUrls, ['https://pub.example.ts.net/']);
+
+    // HubTransport clears TLS pin only per plaintext LAN connection while keeping saved pin usable for HTTPS fallback.
+    const lanTransport = new hubTransport.HubTransport(cfg);
+    assert.equal(lanTransport.endpoint.scheme, 'http');
+    const httpsFallbackTransport = new hubTransport.HubTransport(
+      new hubTransport.EndpointConfig('https://pub.example.ts.net/', cfg.hubId, cfg.token, cfg.pin)
+    );
+    assert.equal(httpsFallbackTransport.endpoint.scheme, 'https');
+    assert.throws(
+      () => new hubTransport.HubTransport(
+        new hubTransport.EndpointConfig('http://untrusted.invalid/', 'hub-1', '', 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA')
+      ),
+      /pin_requires_https/
+    );
   } finally {
     delete globalThis.__w38dRcp;
   }
@@ -621,4 +799,73 @@ test('LabsSettings & SettingsCopy cover all 5 missing Labs controls, copy payloa
   for (const k of keySets[0]) {
     assert.equal(existingKeys.has(k), false, `duplicate resource key ${k}`);
   }
+});
+
+test('VerifyDrawer formatting, live subscription, offline Lab toggle error safety, and component A11y tags', () => {
+  const content = verifyDrawerMod.buildVerifyDrawerContent(
+    {
+      id: 'todo-verify-1',
+      title: 'Ship Wave 38D build',
+      verdict: 'Checks look solid.',
+      recommend: 'Accept',
+      detail: 'Fallback note'
+    },
+    {
+      id: 'todo-verify-1',
+      title: 'Ship Wave 38D build',
+      goal: 'Prepare release-candidate HAP and tests.',
+      deliverables: [
+        { label: 'Preview Screenshot', url: 'https://hub.example/screen.png', mime_type: 'image/png' },
+        { label: 'CI Summary', url: 'https://hub.example/report' },
+        '/tmp/build.log'
+      ],
+      supervision: {
+        reviews: [
+          {
+            note: 'All [2958 host tests](https://example/run) passed cleanly! Second sentence explains **zero regressions** remained. Extra third sentence excluded.',
+            checks: [
+              { label: 'Unit tests', passed: true },
+              { label: 'Release build', passed: true },
+              { label: 'Screenshots', passed: false, detail: 'Optional follow-up' }
+            ]
+          }
+        ]
+      }
+    }
+  );
+  assert.equal(content.title, 'Ship Wave 38D build');
+  assert.deepEqual(content.summarySentences, [
+    'All 2958 host tests passed cleanly!',
+    'Second sentence explains zero regressions remained.'
+  ]);
+  assert.equal(content.goal, 'Prepare release-candidate HAP and tests.');
+  assert.equal(content.deliverables.length, 3);
+  assert.equal(content.deliverables[0].kind, 'image');
+  assert.equal(content.deliverables[1].kind, 'link');
+  assert.equal(content.deliverables[2].kind, 'file');
+  assert.equal(content.passedCheckCount, 2);
+  assert.equal(content.totalCheckCount, 3);
+
+  const received = [];
+  const off = labsSettings.subscribeVerifyDrawerChange((enabled) => received.push(enabled));
+  labsSettings.notifyVerifyDrawerChange(true);
+  off();
+  labsSettings.notifyVerifyDrawerChange(false);
+  assert.deepEqual(received, [true]);
+
+  // Structural guardrails: offline repo() calls remain inside try/catch, cold GET is coalesced, and a11y tags exist.
+  const labsSource = readFileSync(new URL('../entry/src/main/ets/components/LabsSettingsPage.ets', testDir), 'utf8');
+  assert.match(labsSource, /toggleSettingsV2[\s\S]*?try\s*\{\s*const repo = owner\.repo\(\)/);
+  assert.match(labsSource, /toggleOwnerWordsTriage[\s\S]*?try\s*\{\s*const repo = owner\.repo\(\)/);
+  assert.match(labsSource, /inFlightLoadPromise && this\.inFlightLoadKey === loadKey/);
+  assert.equal(labsSource.includes('loadExtendedLabs('), false, 'LabsSettingsPage must not duplicate GET /api/v1/assistant');
+  assert.match(labsSource, /accessibilityText\(tr\('labs_visual_answers_density_title'\)/);
+  assert.match(labsSource, /accessibilityText\(tr\('settings_copy_to_others'\)/);
+
+  const copySheetSource = readFileSync(new URL('../entry/src/main/ets/components/SettingsCopySheet.ets', testDir), 'utf8');
+  assert.match(copySheetSource, /accessibilityGroup\(true\)[\s\S]*?accessibilityText\(this\.keyRowAccessibilityText\(key\)\)/);
+  assert.match(copySheetSource, /accessibilityGroup\(true\)[\s\S]*?accessibilityText\(this\.targetRowAccessibilityText\(target\)\)/);
+
+  const appearanceSource = readFileSync(new URL('../entry/src/main/ets/components/PhoneAppearanceSettings.ets', testDir), 'utf8');
+  assert.match(appearanceSource, /accessibilityGroup\(true\)[\s\S]*?accessibilityText\(tr\('settings_copy_to_others'\)/);
 });

@@ -383,6 +383,23 @@ export function buildOwnerWordsTriageTogglePayload(value: boolean): Record<strin
   return payload;
 }
 
+const verifyDrawerListeners: Set<(enabled: boolean) => void> = new Set();
+
+export function subscribeVerifyDrawerChange(listener: (enabled: boolean) => void): () => void {
+  verifyDrawerListeners.add(listener);
+  return (): void => {
+    verifyDrawerListeners.delete(listener);
+  };
+}
+
+export function notifyVerifyDrawerChange(enabled: boolean): void {
+  verifyDrawerListeners.forEach((listener: (enabled: boolean) => void) => {
+    try {
+      listener(enabled);
+    } catch (_) {}
+  });
+}
+
 export function parseVerifyDrawerEnabled(raw: string): boolean {
   const clean = (raw || '').trim().toLowerCase();
   return clean === '1' || clean === 'true';

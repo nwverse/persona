@@ -367,6 +367,29 @@ export struct SettingsCopySheet {
     return tr('settings_copy_receipt_unknown');
   }
 
+  private keyRowAccessibilityText(key: PortableCopyKey): string {
+    const parts: string[] = [tr(portableCopyKeyLabelKey(key))];
+    if (this.hasSourceValues && typeof this.sourceValues[key] === 'boolean') {
+      parts.push(tr(this.sourceValues[key] === true ? 'settings_copy_value_on' : 'settings_copy_value_off'));
+    }
+    if (this.selectedKeys.includes(key) && this.previewResult && !this.previewLoading) {
+      const diffCount = countCopyDiffsByKey(this.previewResult)[key] || 0;
+      parts.push(diffCount > 0
+        ? tr('settings_copy_key_diff_count').replace('{count}', String(diffCount))
+        : tr('settings_copy_key_all_match'));
+    }
+    return parts.join(', ');
+  }
+
+  private targetRowAccessibilityText(target: SettingsCopyManagerInfo): string {
+    const parts: string[] = [target.name];
+    const summary = this.targetChangedSummary(target.id);
+    if (summary) parts.push(summary);
+    const badge = this.targetBadgeLabel(this.targetEffectiveStatus(target), this.targetChangedCount(target.id));
+    if (badge) parts.push(badge);
+    return parts.join(', ');
+  }
+
   build() {
     Column({ space: 0 }) {
       PersonaSheetHeader({
@@ -429,6 +452,7 @@ export struct SettingsCopySheet {
                   Toggle({ type: ToggleType.Checkbox, isOn: this.selectedKeys.includes(key) })
                     .selectedColor(Colors.action)
                     .enabled(!this.applying)
+                    .accessibilityText(this.keyRowAccessibilityText(key))
                     .onChange((isOn: boolean) => {
                       if (isOn !== this.selectedKeys.includes(key)) {
                         this.toggleKey(key);
@@ -465,6 +489,8 @@ export struct SettingsCopySheet {
                 .width('100%')
                 .constraintSize({ minHeight: Tokens.controlBar })
                 .padding({ left: Tokens.spaceM, right: Tokens.spaceL, top: Tokens.spaceSm, bottom: Tokens.spaceSm })
+                .accessibilityGroup(true)
+                .accessibilityText(this.keyRowAccessibilityText(key))
                 .onClick(() => {
                   if (!this.applying) this.toggleKey(key);
                 })
@@ -508,6 +534,7 @@ export struct SettingsCopySheet {
                     Toggle({ type: ToggleType.Checkbox, isOn: this.selectedTargets.includes(target.id) })
                       .selectedColor(Colors.action)
                       .enabled(!this.applying)
+                      .accessibilityText(this.targetRowAccessibilityText(target))
                       .onChange((isOn: boolean) => {
                         if (isOn !== this.selectedTargets.includes(target.id)) {
                           this.toggleTarget(target.id);
@@ -546,6 +573,8 @@ export struct SettingsCopySheet {
                   .width('100%')
                   .constraintSize({ minHeight: Tokens.controlBar })
                   .padding({ left: Tokens.spaceM, right: Tokens.spaceL, top: Tokens.spaceSm, bottom: Tokens.spaceSm })
+                  .accessibilityGroup(true)
+                  .accessibilityText(this.targetRowAccessibilityText(target))
                   .onClick(() => {
                     if (!this.applying) this.toggleTarget(target.id);
                   })

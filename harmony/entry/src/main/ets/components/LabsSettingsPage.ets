@@ -14,6 +14,7 @@ import {
   LAB_ID_TIMELINE_HIGHLIGHTS,
   LAB_ID_TODOS_V2,
   managerHeader,
+  notifyVerifyDrawerChange,
   parseVerifyDrawerEnabled,
   resolveOwnerWordsTriageEnabled,
   resolveSettingsV2Enabled,
@@ -69,6 +70,8 @@ export struct LabsSettingsPage {
 
   private mounted: boolean = false;
   private loadSeq: number = 0;
+  private inFlightLoadKey: string = '';
+  private inFlightLoadPromise: Promise<void> | undefined = undefined;
 
   aboutToAppear(): void {
     this.mounted = true;
@@ -79,6 +82,8 @@ export struct LabsSettingsPage {
   aboutToDisappear(): void {
     this.mounted = false;
     this.loadSeq++;
+    this.inFlightLoadKey = '';
+    this.inFlightLoadPromise = undefined;
   }
 
   @Monitor('active', 'model.connected', 'model.profile')
@@ -104,25 +109,35 @@ export struct LabsSettingsPage {
     if (!this.model.connected && !this.model.demo) {
       this.loadError = tr('offline');
       this.loading = false;
+      this.inFlightLoadKey = '';
+      this.inFlightLoadPromise = undefined;
       return;
     }
     const owner = this.model;
-    const seq = ++this.loadSeq;
     const generation = owner.connectionGeneration();
     const scope = owner.scope();
+    const manager = this.activeManagerId();
+    const loadKey = String(generation) + '|' + scope + '|' + manager;
+    if (this.inFlightLoadPromise && this.inFlightLoadKey === loadKey) {
+      return;
+    }
+    const seq = ++this.loadSeq;
     this.loading = true;
     this.loadError = '';
-    owner.refreshAssistantSettings().then(() => {
+    this.readVerifyDrawerPref(owner, seq, generation, scope);
+    const work = owner.refreshAssistantSettings().then((assistant: Record<string, Object>) => {
       if (!this.mounted || seq !== this.loadSeq || owner !== this.model || !owner.owns(generation, scope)) return;
       this.loading = false;
       this.loadError = '';
       if (!this.quietHoursDirty) this.syncQuietHoursFromModel();
+      this.applyExtendedAssistantMetadata(assistant);
       const seenToMark: string[] = [];
       if (owner.todosV2Supported) seenToMark.push(LAB_ID_TODOS_V2);
       if (owner.tasksKernelSupported) seenToMark.push(LAB_ID_TASKS_KERNEL);
       if (owner.integrationsV2Supported) seenToMark.push(LAB_ID_INTEGRATIONS_V2);
       if (owner.timelineHighlightsSupported) seenToMark.push(LAB_ID_TIMELINE_HIGHLIGHTS);
       if (owner.intelligentUIV1Supported) seenToMark.push(LAB_ID_INTELLIGENT_UI_V1);
+      if (this.settingsV2Supported) seenToMark.push(LAB_ID_SETTINGS_V2);
       if (seenToMark.length > 0) {
         owner.markLabsSeen(seenToMark).catch(() => undefined);
       }
@@ -130,8 +145,14 @@ export struct LabsSettingsPage {
       if (!this.mounted || seq !== this.loadSeq || owner !== this.model || !owner.owns(generation, scope)) return;
       this.loading = false;
       this.loadError = tr('failed');
+    }).finally(() => {
+      if (this.inFlightLoadKey === loadKey && seq === this.loadSeq) {
+        this.inFlightLoadKey = '';
+        this.inFlightLoadPromise = undefined;
+      }
     });
-    void this.loadExtendedLabs(owner, seq, generation, scope);
+    this.inFlightLoadKey = loadKey;
+    this.inFlightLoadPromise = work;
   }
 
   private activeManagerId(): string {
@@ -151,40 +172,23 @@ export struct LabsSettingsPage {
     return this.model.listedManagers().filter((r: ResourceRow) => !r.isInstallingManager()).length;
   }
 
-  private async loadExtendedLabs(owner: ClientModel, seq: number, generation: number, scope: string): Promise<void> {
+  private readVerifyDrawerPref(owner: ClientModel, seq: number, generation: number, scope: string): void {
     if (owner.profile?.id && typeof owner.captureView === 'function') {
       owner.captureView(VERIFY_DRAWER_STORAGE_KEY).read().then((raw: string) => {
         if (!this.mounted || seq !== this.loadSeq || owner !== this.model || !owner.owns(generation, scope)) return;
         this.verifyDrawerEnabled = parseVerifyDrawerEnabled(raw);
       }).catch(() => {});
     }
-    const manager = this.activeManagerId();
-    try {
-      const assistant = await owner.repo().call(
-        assistantProfilePathForManager(manager),
-        'GET',
-        {},
-        '',
-        undefined,
-        false,
-        undefined,
-        false,
-        undefined,
-        managerHeader(manager)
-      );
-      if (!this.mounted || seq !== this.loadSeq || owner !== this.model || !owner.owns(generation, scope)) return;
-      this.settingsV2Supported = isSettingsV2Supported(assistant);
-      this.settingsV2 = resolveSettingsV2Enabled(assistant, false);
-      this.settingsV2Error = '';
-      this.ownerWordsTriageSupported = isOwnerWordsTriageSupported(assistant);
-      this.ownerWordsTriageEnabled = resolveOwnerWordsTriageEnabled(assistant, false);
-      this.ownerWordsTriageError = '';
-      if (this.settingsV2Supported) {
-        owner.markLabsSeen([LAB_ID_SETTINGS_V2]).catch(() => undefined);
-      }
-    } catch (_) {
-      // Optional labs flags remain gracefully hidden/gated if assistant metadata could not be read.
-    }
+  }
+
+  private applyExtendedAssistantMetadata(assistant: Record<string, Object> | undefined): void {
+    if (!assistant || Object.keys(assistant).length === 0) return;
+    this.settingsV2Supported = isSettingsV2Supported(assistant);
+    this.settingsV2 = resolveSettingsV2Enabled(assistant, false);
+    this.settingsV2Error = '';
+    this.ownerWordsTriageSupported = isOwnerWordsTriageSupported(assistant);
+    this.ownerWordsTriageEnabled = resolveOwnerWordsTriageEnabled(assistant, false);
+    this.ownerWordsTriageError = '';
   }
 
   private async toggleTodosV2(nextValue: boolean): Promise<void> {
@@ -262,7 +266,6 @@ export struct LabsSettingsPage {
   private async toggleSettingsV2(nextValue: boolean): Promise<void> {
     if (!this.settingsV2Supported || this.settingsV2Saving || nextValue === this.settingsV2) return;
     const owner = this.model;
-    const repo = owner.repo();
     const generation = owner.connectionGeneration();
     const scope = owner.scope();
     const manager = this.activeManagerId();
@@ -273,6 +276,7 @@ export struct LabsSettingsPage {
     this.settingsV2Error = '';
     this.settingsV2 = nextValue;
     try {
+      const repo = owner.repo();
       const result = await repo.call(
         assistantProfilePathForManager(manager),
         'PUT',
@@ -315,7 +319,6 @@ export struct LabsSettingsPage {
   private async toggleOwnerWordsTriage(nextValue: boolean): Promise<void> {
     if (!this.ownerWordsTriageSupported || this.ownerWordsTriageSaving || nextValue === this.ownerWordsTriageEnabled) return;
     const owner = this.model;
-    const repo = owner.repo();
     const generation = owner.connectionGeneration();
     const scope = owner.scope();
     const manager = this.activeManagerId();
@@ -326,6 +329,7 @@ export struct LabsSettingsPage {
     this.ownerWordsTriageError = '';
     this.ownerWordsTriageEnabled = nextValue;
     try {
+      const repo = owner.repo();
       const result = await repo.call(
         assistantProfilePathForManager(manager),
         'PATCH',
@@ -364,11 +368,13 @@ export struct LabsSettingsPage {
     Haptics.selection();
     this.verifyDrawerSaving = true;
     this.verifyDrawerEnabled = nextValue;
+    notifyVerifyDrawerChange(nextValue);
     try {
       if (this.model.profile?.id && typeof this.model.captureView === 'function') {
         await this.model.captureView(VERIFY_DRAWER_STORAGE_KEY).write(serializeVerifyDrawerEnabled(nextValue));
       }
     } catch (_) {
+      notifyVerifyDrawerChange(prev);
       if (this.mounted) {
         this.verifyDrawerEnabled = prev;
         toastCenter.error(tr('failed'));
@@ -1333,6 +1339,8 @@ export struct LabsSettingsPage {
             .padding(0)
             .backgroundColor(Color.Transparent)
             .enabled(this.model.visualAnswersDensitySupported && !this.model.visualAnswersDensitySaving)
+            .accessibilityGroup(true)
+            .accessibilityText(tr('labs_visual_answers_density_title') + ', ' + tr(visualAnswersDensityLabelKey(this.model.visualAnswersDensity)))
             .bindMenu(this.visualDensityMenu())
             .id('settings.labs.visual_answers_density')
 
@@ -1563,6 +1571,8 @@ export struct LabsSettingsPage {
               .width('100%')
               .padding(0)
               .backgroundColor(Color.Transparent)
+              .accessibilityGroup(true)
+              .accessibilityText(tr('settings_copy_to_others') + ' · ' + tr('settings_copy_isolation_note'))
               .onClick(() => {
                 Haptics.tap();
                 this.settingsCopyOpen = true;
