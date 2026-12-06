@@ -1357,6 +1357,9 @@ struct PermissionForm: View {
             }
             if let diff = PermissionDiff(interaction) {
                 PermissionDiffView(diff: diff, key: interaction.id)
+            } else if interaction.format == "markdown" {
+                // a connector's write the hub marks as Markdown (a GitHub comment, #24196): drawn as it will read, strictly
+                CardMarkdown(text: interaction.permissionSubject ?? "", title: tool)
             } else {
                 CardCode(text: interaction.permissionSubject ?? "", title: tool, id: "permission-command")
             }

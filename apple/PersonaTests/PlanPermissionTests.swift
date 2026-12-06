@@ -186,10 +186,12 @@ struct ScriptAskMarkdownTests {
 
     /// #24269: an approval card's Markdown hides nothing that goes out: a link says where it goes, a picture is a link
     /// naming its host instead of a picture.
-    @Test(arguments: [AppStyle.glass, .beautiful])
-    func permissionMarkdownHidesNothing(style: AppStyle) async throws {
+    /// Both an agent's card (`AgentPermissionForm`) and a hub connector's, which names no agent (`PermissionForm`).
+    @Test(arguments: [AppStyle.glass, .beautiful], ["script", ""])
+    func permissionMarkdownHidesNothing(style: AppStyle, agent: String) async throws {
         let source = "Read [the notes](https://evil.example/x) first.\n\n![chart](https://tracker.example/c.png)"
-        let labels = try await render(kind: .permission, format: "markdown", source: source, style: style, ready: "the notes")
+        let labels = try await render(kind: .permission, format: "markdown", source: source, style: style, ready: "the notes",
+                                      agent: agent.isEmpty ? nil : agent)
         let text = labels.map(\.label).joined(separator: "\n")
         #expect(text.contains("evil.example"), "the link hides where it goes: \(labels.map(\.label))")
         #expect(text.contains(CardMarkdown.picture("tracker.example")), "the picture is not its link: \(labels.map(\.label))")
@@ -229,11 +231,11 @@ struct ScriptAskMarkdownTests {
     }
 
     private func interaction(kind: InteractionKind, format: String? = nil,
-                             source: String = ScriptAskMarkdownTests.source) throws -> Interaction {
+                             source: String = ScriptAskMarkdownTests.source, agent: String? = "script") throws -> Interaction {
         var json: [String: Any] = [
-            "id": "ix_script_ask", "machine_id": "m", "session_id": "", "kind": kind.rawValue,
-            "agent": "script", "agent_label": "Script", "tool_name": "personad_ask",
+            "id": "ix_script_ask", "machine_id": "m", "session_id": "", "kind": kind.rawValue, "tool_name": "personad_ask",
         ]
+        if let agent { json["agent"] = agent; json["agent_label"] = "Script" }
         if kind == .question {
             json["questions"] = [[
                 "question": source, "header": "Script", "multi_select": false,
@@ -252,13 +254,13 @@ struct ScriptAskMarkdownTests {
     }
 
     private func render(kind: InteractionKind, format: String?, source: String, style: AppStyle,
-                        ready: String) async throws -> [Label] {
+                        ready: String, agent: String? = "script") async throws -> [Label] {
         try automation(true)
         defer { try? automation(false) }
         let previous = AppStyle.current
         AppStyle.current = style
         defer { AppStyle.current = previous }
-        let ix = try interaction(kind: kind, format: format, source: source)
+        let ix = try interaction(kind: kind, format: format, source: source, agent: agent)
         let (window, _) = try host(ix)
         defer { window.isHidden = true }
 

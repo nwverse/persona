@@ -298,30 +298,42 @@ struct CardMarkdown: View {
     }
 }
 
-/// A terminal's screen in a card when no dialog was read off it: its last lines, where the prompt is, in the terminal's
-/// colors, and Show All N Lines opening the whole screen in the full-text sheet (#24269, #6605). It was a box 220 pt tall
-/// that scrolled both ways inside the card.
+/// A terminal's screen in a card when no dialog was read off it: its end, where the prompt is, at most `rows` rows tall
+/// however its lines wrap, the first row shown fading when there is more above, in the terminal's colors; and Show All
+/// N Lines opening the whole screen in the full-text sheet (#24269, #6605). It was a box 220 pt tall that scrolled both
+/// ways inside the card, cutting every line at its right edge.
 struct CardTerminal: View {
     var screen: String
     var title: String
-    var lines = CardTerminal.lines
+    var rows = CardTerminal.rows
     @State private var showsAll = false
+    @State private var cap: CGFloat = 0
+    @State private var full: CGFloat = 0
 
-    static let lines = 8
+    static let rows = 6
+    /// The screen's last lines laid out: more than its rows take even where every line wraps once.
+    private static let tailLines = 24
+
+    private var font: Font { Theme.Font.label.monospaced() }
+    private var clipped: Bool { cap > 0 && full > cap + 1 }
 
     var body: some View {
         let all = screen.components(separatedBy: "\n")
-        let more = all.count > lines
         VStack(alignment: .leading, spacing: Theme.Space.xs) {
-            Text(all.suffix(lines).joined(separator: "\n"))
-                .font(Theme.Font.label.monospaced())
+            Text(all.suffix(Self.tailLines).joined(separator: "\n"))
+                .font(font)
                 .foregroundStyle(Theme.terminalText)
                 .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { full = $0 }
+                .frame(maxWidth: .infinity, maxHeight: cap > 0 ? cap : nil, alignment: .bottomLeading)
+                .clipped()
+                .mask { if clipped { TopFadeMask(line: cap / CGFloat(max(rows, 1))) } else { Rectangle() } }
+                .background(alignment: .top) { FoldLinesProbe(lines: rows, font: font, level: nil) { cap = $0 } }
                 .padding(Theme.Space.m)
-                .frame(maxWidth: .infinity, alignment: .leading)
                 .background(Theme.terminalBackground, in: .rect(cornerRadius: Theme.Radius.control, style: .continuous))
                 .accessibilityIdentifier("screen-card-terminal-text")
-            if more {
+            if clipped || all.count > Self.tailLines {
                 FoldToggle(open: false, prefix: "screen-terminal", kind: .all(all.count, unit: .lines)) {
                     Haptics.tap()
                     showsAll = true
@@ -330,5 +342,17 @@ struct CardTerminal: View {
         }
         .sheet(isPresented: $showsAll) { FullOutputSheet(text: screen, title: title) }
         .givesCardRoom()
+    }
+}
+
+/// A fold shown by its end: its first row fades in, as more lies above it (`CardTerminal`).
+private struct TopFadeMask: View {
+    var line: CGFloat
+
+    var body: some View {
+        VStack(spacing: 0) {
+            LinearGradient(colors: [.clear, .black], startPoint: .top, endPoint: .bottom).frame(height: line)
+            Rectangle()
+        }
     }
 }
