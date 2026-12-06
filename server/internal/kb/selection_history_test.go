@@ -233,7 +233,8 @@ func TestHistoryViewInheritanceAndIsolation(t *testing.T) {
 	if pp.Context != 3 || pp.MentionContext != 9 {
 		t.Fatalf("history spans = mine %d mention %d, want 3/9", pp.Context, pp.MentionContext)
 	}
-	if got := personal.HistoryView("chat").MentionContext(); got != 9 {
+	view := personal.HistoryView("chat")
+	if got := view.MentionContext(); got != 9 {
 		t.Fatalf("view MentionContext = %d, want 9", got)
 	}
 }

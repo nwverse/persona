@@ -296,12 +296,14 @@ func (s *Selection) HistoryView(source string) Selection {
 
 // HistoryReadChat is ReadChat under the source's history message rules (History[source].Messages when set).
 func (s *Selection) HistoryReadChat(ret Retention, source string, c ChatFacts) ReadPlan {
-	return s.HistoryView(source).ReadChat(ret, c)
+	view := s.HistoryView(source)
+	return view.ReadChat(ret, c)
 }
 
 // HistoryEvaluate is Evaluate under the source's history message rules (History[source].Messages when set).
 func (s *Selection) HistoryEvaluate(ret Retention, source string, c ChatFacts, m MessageFacts) Decision {
-	return s.HistoryView(source).Evaluate(ret, c, m)
+	view := s.HistoryView(source)
+	return view.Evaluate(ret, c, m)
 }
 
 // BackDays is how far back the history import goes for a source (0: as far as the deciding rule's days).
