@@ -443,6 +443,7 @@ func TestDomainCarry(t *testing.T) {
 
 // writeDomainCarry is TestDomainCarry on dir; lists are the trusted lists, whose contracts decide which packages
 // count records. A tree is measured by its counts alone: the record names and counts the carry reads come from them.
+// The index takes the bare IDs as domainRun's does, though only the rules (Run), not the counts, read them.
 func writeDomainCarry(dir string, lists domainrules.Lists) error {
 	text, err := os.ReadFile(filepath.Join(dir, "renames"))
 	if err != nil {
