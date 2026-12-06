@@ -508,6 +508,10 @@ on-demand model panel, not the everyday Assistant home (#6887).
   reply into view and flashes the passage in the displayed language when it can be found, or highlights the whole
   reply with the existing message jump outline. A selection at the edge of a Markdown reply still belongs to that
   reply, and a selection while it streams follows the same reply once it is saved in history.
+  A sent comment on rendered Markdown in Files (#24044) opens the preview at the exact passage and briefly highlights
+  it. After an edit, the position alone proves nothing: only a unique text-and-context match may scroll or highlight.
+  When the passage cannot be located, say so in the viewer and keep the original excerpt in the comment. Older comments
+  without an anchor still open the file. The jump uses the existing comment highlight and scrolls directly under Reduce Motion.
 - Files (iOS `FileAttachmentsBar`, #8361): + › Files never types into the draft. Each file is a card in a row above the
   field that scrolls sideways like the photos' strip, 6 pt apart: `box56` tall and `box160` wide (a new size: a name of
   about 14 characters whole, and the next card showing) on `Fill.well` with the card radius,
@@ -2116,6 +2120,12 @@ One fold on every web page. It serves everyone reading a card, a notice, a list 
 - Guards: `web/src/ui/Disclosure.guard.test.ts` refuses a `<details>`; `web/src/ui/Disclosure.words.guard.test.ts` refuses a new catalog word of a hand-written fold ("Expand", "Collapse", "Show more", "View details" …), and its list of places still to move only shrinks (#23466).
 - **iPhone** (#23900; the owner chose it on 2026-12-06): the same four kinds and words, `DisclosureKind` (`.full`, `.all(n, unit:)` counting rows, lines or files, `.details`, `.raw`) in `apple/Persona/DesignSystem/Disclosure.swift`. `DisclosureLabel` is the chevron and its kind's words in the caption's strong weight, the accent unless the place says otherwise; `DisclosureButton` is that label as a button, and `FoldToggle` the same as the row under folded words in the chat and in cards; a header that names its section keeps its own row with `DisclosureChevron` at its end. The chevron points right while folded and turns down open. The relayed message's fold and its context rows use it first (a relayed message's context row stays on the leading side, folded or open); the app's other folds move to it screen by screen.
 
+For the Web Labs trial **Clearer task reviews** (#24097), the review tray states who handles the review and keeps the current
+check count on each row. A quiet button opens the task's conversation. The latest report at the top of that conversation works
+like the iOS folded report: a short text preview stays in view until the reader asks for more. The section title stays visible
+beside **Show full report** / **Show less**, which reuse the quiet button and shared chevron. The full report opens in its
+bounded scroll area below the control. On narrow panes the header and row actions wrap independently of their text.
+
 ### Web skill mentions (#5357)
 
 Reuse the composer's existing `ComposerPanel` surface for `@` and `SlashPalette` surface for `/`, their neutral sliding
@@ -3028,6 +3038,11 @@ Kinds: questions, plan approvals, tool approvals, secret entry, MCP forms, and w
   enough content. They stay in the chat's layout, below the header and transcript, without covering either. The tray
   header keeps its title, **All** and **Close** outside the scrolling list; the approval content scrolls and its
   answer controls remain reachable. There is no separate expand/restore size.
+- **To verify drawer trial** (web, #24095): in the main chat, the browser-local Labs switch is off by default. With it
+  on, the dock can grow to `min(68vh, 620px)` and the selected task opens first with up to two sentences from its
+  review, followed by its deliverables. Images use the shared full-screen viewer. The verification disclosure shows
+  progress using the existing checklist and opens on demand. Pass and Return stay at the bottom of the scrolling
+  drawer wherever the existing round supports them. **Expand side panel** opens the selected task's existing panel.
 - **Put a tray away** (web, #23302): a click outside or a normal composer send closes an idle tray. Neither closes
   an open dialog or menu, or a Needs you card while the user is entering or has entered an answer. Escape in the
   composer closes the idle tray and returns focus to its capsule before it can reach the conversation's stop shortcut.

@@ -113,7 +113,7 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		in.TodosV2QuietHoursPatch != nil || in.TodosV2DigestWindowMinutes != nil ||
 		in.IntegrationsV2 != nil || in.AgentsHighlights != nil || in.TimelineHighlights != nil || in.MemoryExtensionStandingBytes != nil ||
 		settings.VisualAnswersTouched(in.VisualAnswersDensityRaw, in.IntelligentUIV1, in.VisualAnswersLane2B) ||
-		in.MemoryDreaming != nil || in.ApprovalPlainExplain != nil) && !s.explicitSettingsTarget(w, r) {
+		in.MemoryDreaming != nil || in.ApprovalPlainExplain != nil || in.PromptWorkerSlim != nil) && !s.explicitSettingsTarget(w, r) {
 		return
 	}
 	if err := settings.ValidateVisualAnswers(in.VisualAnswersDensityRaw, in.ExpectedVisualAnswersDensity, &in.VisualAnswersDensity); err != nil {
@@ -470,6 +470,9 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		if in.ApprovalPlainExplain != nil {
 			v.ApprovalPlainExplain = in.ApprovalPlainExplain
 		}
+		if in.PromptWorkerSlim != nil {
+			v.PromptWorkerSlim = in.PromptWorkerSlim
+		}
 		if in.ApprovalMirrorMain != nil {
 			v.ApprovalMirrorMain = in.ApprovalMirrorMain
 		}
@@ -744,6 +747,9 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		}
 		if in.SupervisionTriage != nil {
 			v.SupervisionTriage = in.SupervisionTriage
+		}
+		if in.PromptContextDedup != nil {
+			v.PromptContextDedup = in.PromptContextDedup
 		}
 		if in.AutoSupervisionMode != "" {
 			// The mode wins over the older switch in the same body, and keeps it in step for older readers.
