@@ -73,7 +73,7 @@ export function TaskCardGroup({ count, children }: { count: number; children: Re
     <InTaskGroup.Provider value={true}>
       <div data-task-cards={count} className="flex w-full min-w-0 flex-col overflow-hidden rounded-card bg-surface shadow-card">
         {head && (
-          <div data-task-cards-head className="flex min-h-8 min-w-0 items-center gap-2 px-3.5 pt-2 pb-1.5 text-[12px] leading-[1.333333] text-ink-2">
+          <div data-task-cards-head className="flex min-h-8 min-w-0 items-center gap-2 px-3.5 pt-2 pb-1.5 text-label leading-[1.333333] text-ink-2">
             <Icon name="agent" size={13} stroke={2} className="shrink-0" />
             <span className="min-w-0 truncate font-medium tabular-nums">{t("chat-subagentcard.group_title", { count })}</span>
           </div>
@@ -100,17 +100,17 @@ export function TaskCard({ label, title, status, meta, extra, onClick, ariaLabel
         </span>
         <span className="flex min-w-0 flex-1 flex-col">
           <span className="flex min-w-0 items-center gap-2">
-            {label && <span className="shrink-0 text-[11px] text-ink-2">{label}</span>}
+            {label && <span className="shrink-0 text-submeta text-ink-2">{label}</span>}
             <span className="min-w-0 truncate text-[length:var(--chat-secondary)] leading-[1.428571] font-medium text-ink">{title}</span>
           </span>
           {meta.length > 0 && (
-            <span className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-[12px] leading-[1.333333] text-ink-3" data-task-meta>
+            <span className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-label leading-[1.333333] text-ink-3" data-task-meta>
               {meta}
             </span>
           )}
           {extra}
         </span>
-        <span className={cx("max-w-[40%] shrink-0 truncate text-[12px] leading-[1.333333]", status === "failed" ? "font-medium text-red" : "text-ink-2")} data-task-status={status}>
+        <span className={cx("max-w-[40%] shrink-0 truncate text-label leading-[1.333333]", status === "failed" ? "font-medium text-red" : "text-ink-2")} data-task-status={status}>
           {taskStatusWord(status)}
         </span>
         <span data-task-slot className="flex size-5 shrink-0 items-center justify-center">
