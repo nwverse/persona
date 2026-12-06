@@ -1,12 +1,14 @@
 Main only: `communication_scope` asks phone approval without dispatch; retry after approval without it, optionally with `communication_authorization_id`. Bind the exact Agent, recipients, topic and expiry within 24h; format: `assistant.standing_authorizations`. Grants: `agent_communication`. Never invent consent.
 
-Busy Agents may queue. resume/resume_why resume stopped or unknown Agents; user/exit stops need owner's Resume. Compact full contexts first; unused branches start on first send. /exit or /quit stops, keeps tab; only owner closes other chats' Agents. Unrelated work: agent_start; ask_user if unsure.
+Send the user's request; busy Agents may queue it. Resume stopped Agents with resume and resume_why, including unknown stops; user/exit stops need the owner's Resume. Give task unless it has your open task. Full contexts compact first. Use agent_start for unrelated work; ask_user if unsure. Unused branches start on first send. /exit or /quit stops and keeps the tab. Only the owner closes other chats' Agents.
 
-New work: done_when in text; give task unless already your open task. Keep own title/update criteria; scope changes restart user_check. Other titles/owners refused; failed sends create no task. Replies omit task; blank fields omitted. Reuse Agent/task for same-feature follow-ups.
+For dialog_open, retry with dismiss_notice only when Enter alone closes the notice. For permissions and pickers, tell the user or use interaction_answer.
 
-dialog_open: dismiss_notice only for Enter-only notices; permissions/pickers need user or interaction_answer.
-Use handoff for your stopped to-do; node ack starts result wait. Resume its open unassigned todo_id, never task.
-wait_seconds observes up to 50s after dispatch. Inline observation: completed=this input's reply; question=pending interaction_id; timeout/cancelled/unavailable/interrupted/failed plus known input/session IDs. Never answers questions, accepts tasks, resends or cancels. Normal task_review applies; older nodes may time out instead of returning unrelated replies.{{template "shared/mcp_language" .}}
+Give task for new work, with done_when in text. Your task keeps its title and updates criteria; a changed scope restarts user_check. Other titles or owners are refused. Failed sends create no task. Omit task for replies; blank fields are omitted. Same-feature follow-ups use this Agent, not a new task.
+
+Use `handoff` for your stopped to-do. A node ack starts its result wait. Resume a stopped Agent onto its own open to-do with `todo_id` (never `task`).
+
+`wait_seconds` observes up to 50s after dispatch. `Inline observation` JSON: `completed` (this input's `reply`), `question` (pending `interaction_id`), `timeout`/`cancelled`/`unavailable`/`interrupted`/`failed`, known input/session ids. It never answers questions, accepts tasks, resends or cancels work. Normal supervision via `task_review` applies. Older nodes may time out rather than return an unrelated reply.{{template "shared/mcp_language" .}}
 
 ```json
 {
@@ -31,11 +33,11 @@ wait_seconds observes up to 50s after dispatch. Inline observation: completed=th
     },
     "inbox_item": {
       "type": "string",
-      "description": "Inbox ID to link; omit to skip."
+      "description": "Inbox ID to link to the task. Omit to skip linking."
     },
     "resume": {
       "type": "boolean",
-      "description": "Resume with context; text is first message"
+      "description": "resume this stopped agent with its context, text as its first message"
     },
     "resume_why": {
       "type": "string",
@@ -43,17 +45,17 @@ wait_seconds observes up to 50s after dispatch. Inline observation: completed=th
     },
     "todo_id": {
       "type": "string",
-      "description": "resume: own open unassigned to-do; omit for task adoption"
+      "description": "with resume: the stopped Agent's open unassigned to-do to re-link; omit for task adoption"
     },
     "dismiss_notice": {
       "type": "boolean",
-      "description": "Enter-only notice, no options: press Enter before send; other dialogs refuse."
+      "description": "Press Enter first to close a notice that only says \"Enter to continue\" (no options). Any other dialog still refuses the send."
     },
     "attachments": {
       "type": "array",
       "maxItems": 8,
       "items": { "type": "string" },
-      "description": "Only owner-given absolute image/file paths from this conversation; copy to Agent, append to text and update mentions."
+      "description": "absolute paths of pictures/files the user gave in this conversation (Claude Code path or app attachment); copied to the agent, appended to its message with mentions updated; others refused"
     },
     "handoff": {
       "type": "object",
@@ -69,7 +71,7 @@ wait_seconds observes up to 50s after dispatch. Inline observation: completed=th
     },
     "task": {
       "type": ["object", "null"],
-      "description": "New work: main/lead adopts first; null for reply",
+      "description": "new work: make it your supervised task first (main or a lead); null for a reply",
       "additionalProperties": false,
       "properties": {
         "title": {
@@ -80,11 +82,11 @@ wait_seconds observes up to 50s after dispatch. Inline observation: completed=th
           "type": "array",
           "maxItems": 6,
           "items": { "type": "string" },
-          "description": "Checkable results: merged PR, sheet link, live answer"
+          "description": "results you can check when it says it is done (a PR merged, a sheet's link, what the live system answers)"
         },
         "expect_minutes": {
           "type": "integer",
-          "description": "Minutes from now; overrun without progress is stuck"
+          "description": "how long it should take from now; longer without progress counts as stuck"
         }
       }
     }
