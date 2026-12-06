@@ -944,8 +944,12 @@ func (n *Node) botmuxThreads(agents []host.Agent) map[string]string {
 		for _, home := range homes {
 			var list []codexRollout
 			if kind == "codex" && n.codices != nil {
-				if !n.codexHomeReadable(home, deadline) {
-					pass.markHomeUnavailable(home)
+				ok, absent, failure := n.codexHomeStatusWithFailure(home, deadline)
+				if !ok || absent {
+					if absent {
+						failure.reason = codexHomeAbsent
+					}
+					pass.markHomeUnavailable(home, failure)
 					continue
 				}
 				var ok bool
