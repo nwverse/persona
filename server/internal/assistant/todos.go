@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/lifecycle"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	"github.com/nwverse/persona/server/internal/assistant/todo/duegroups"
 	"github.com/nwverse/persona/server/internal/assistant/todo/topology"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -1337,6 +1338,7 @@ func (s *Service) todoRoutes() {
 						// The board is the same complete projection as Counts. The closed_limit option bounds the rows a list
 						// client has to parse; it does not silently create a second, smaller set of board totals.
 						board = s.todoBoardOf(ctx, list, p, directions, todoBoardOptions{foldChildren: prefs.FoldChildren, listCounts: &counts})
+						board.Due = duegroups.Board(p.facts, func(i int) bool { section, _ := classifyBoardSection(list[i]); return isBoardOpenSection(section) }, s.todoViewNow(), zoneOf(cfg.Timezone))
 						if revision.rows == s.trevision.writes.Load() {
 							countRevision = s.todoCountRevision(revision.rows, cfg, board.Counts)
 						}
@@ -2358,6 +2360,16 @@ func (s *Service) linkTodoAgent(ctx context.Context, todoID, mid, sid, title, cw
 // linkTodoAgentOfDoneTask links the agent of a task that started while the user finished it, to that done todo: the
 // task keeps the agent (and shows it) instead of the start reading as failed, and the close loop (tasks_close.go)
 // retires it. Unlike linkTodoAgent, a finished todo is not refused.
+// newLinkedTodo files a quiet to-do with no conversation, title and notes, and links agent session sid on machine to
+// it (a launcher repair's): its id, "" when it could not be filed.
+func (s *Service) newLinkedTodo(ctx context.Context, title, notes, machine, sid, cwd, agent string) (string, error) {
+	todo, err := s.newTodo(ctx, title, notes, "", "", true)
+	if err == nil {
+		err = s.linkTodoAgent(ctx, todo.ID, machine, sid, title, cwd, agent)
+	}
+	return todo.ID, err
+}
+
 func (s *Service) linkTodoAgentOfDoneTask(ctx context.Context, todoID, mid, sid, title, cwd, agent string, runs ...*db.TodoRun) error {
 	return s.linkTodoAgentWithSourceAllowingDone(ctx, todoID, mid, sid, title, cwd, agent, "", "manual", "", true, runs...)
 }

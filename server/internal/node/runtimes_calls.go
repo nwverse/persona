@@ -190,22 +190,22 @@ func (n *Node) agyHasRawPaneAttribution(conversation string) bool {
 		if a.PaneID == "" {
 			continue
 		}
-		if reportedAgyConversation(a) == conversation || n.agyReports[a.PaneID].conversation == conversation {
+		if n.agyHerdrReportedLocked(a) == conversation || n.agyHookReportedLocked(a.PaneID) == conversation {
 			return true
 		}
-		if b := n.agyBound[a.PaneID]; b.verified && b.conversation == conversation {
+		if b := n.agyBound[a.PaneID]; b.verified && b.conversation == conversation && !n.agyIsClearedLocked(a.PaneID, conversation) {
 			return true
 		}
 	}
 	for _, agents := range n.hostAgents {
 		for _, a := range agents {
-			if a.PaneID != "" && reportedAgyConversation(a) == conversation {
+			if a.PaneID != "" && n.agyHerdrReportedLocked(a) == conversation {
 				return true
 			}
 		}
 	}
-	for _, rep := range n.agyReports {
-		if rep.conversation == conversation && time.Since(rep.at) <= agyReportGrace {
+	for pane, rep := range n.agyReports {
+		if n.agyHookReportedLocked(pane) == conversation && time.Since(rep.at) <= agyReportGrace {
 			return true
 		}
 	}
@@ -652,15 +652,27 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 		if orch := p.Orchestrator.Normalized(); orch != nil {
 			modeParams["orchestrator"] = orch
 		}
-		if isInbox {
-			if !n.runtimeSupportsInbox(h) {
-				return nil, refusal(
-					proto.CodeLauncherIncompatible,
-					i18n.T(i18n.From(ctx), "rpc-errors.inbox_launcher_unsupported"),
-					map[string]any{"retryable": false, "reason": "inbox_launcher_unsupported"},
-				), true
+		var st sessionState
+		if n.state != nil {
+			st, _ = n.state.get(p.SessionID)
+		}
+		if isInbox && !n.runtimeSupportsInbox(h) {
+			return nil, refusal(
+				proto.CodeLauncherIncompatible,
+				i18n.T(i18n.From(ctx), "rpc-errors.inbox_launcher_unsupported"),
+				map[string]any{"retryable": false, "reason": "inbox_launcher_unsupported"},
+			), true
+		}
+		if h.agent() == agyAgent && st.Launcher != "" {
+			ch, err := n.agyChannelForRuntime(ctx, h, st.Launcher)
+			if err != nil {
+				return nil, err, true
 			}
-			st, _ := n.state.get(p.SessionID)
+			if ch != nil {
+				modeParams["channel"] = ch
+			}
+		}
+		if isInbox {
 			cwd := n.runtimeAssistantCwd(p.SessionID, "", st)
 			modeToken := randHex(16)
 			n.runtimes.beginOriginStart(h, modeToken, originInbox, st.Launcher, cwd, p.SessionID)

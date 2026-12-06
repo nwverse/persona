@@ -1643,12 +1643,12 @@ func (s *Service) resolveActiveAnswer(ctx context.Context, id string, r proto.Re
 		return fmt.Errorf("interaction %s is %w", id, errNotPending)
 	}
 	handoff := p != nil && p.ix.ToolName == proto.SecretHandoffTool
-	if handoff && !proto.SecretHandoffDeclines(r) && (approver == nil || approver.DeviceID == "" || authorization != nil) {
+	if handoff && !proto.SecretHandoffDeclines(r) && (!approver.AllowsHandoff() || authorization != nil) {
 		s.fleet.mu.Unlock()
 		return errHandoffElsewhere // a channel, the assistant, a remembered answer, an older hub: a no only
 	}
 	if p != nil && proto.SecretRunEnvInteraction(p.ix) && !proto.SecretHandoffDeclines(r) &&
-		(approver == nil || approver.DeviceID == "" || authorization != nil) {
+		(!approver.AllowsSecretRunEnv() || authorization != nil) {
 		s.fleet.mu.Unlock()
 		return errSecretRunEnv // an older specialized client would show no env warning before its Run
 	}
@@ -2744,7 +2744,7 @@ func (s *Service) keepAlways(ix proto.Interaction, r proto.Resolution) {
 // claimed again end (resumable ones wait for their hook through the next connection), its list shows it.
 func (s *Service) NodeDetached(machine string) {
 	s.invalidateDevicesList()
-	s.invalidateLauncherListCache(machine)
+	s.models().InvalidateLauncherListCache(machine)
 	s.noteNodeOffline(machine, time.Now())
 	if !s.fleetOn() {
 		return

@@ -117,7 +117,7 @@ nonisolated struct APIError: LocalizedError, Sendable {
         }
         let text = businessMessage ?? (code == "internal" && status >= 500 && !showsNodeReason
             ? String(localized: "The service couldn't complete this request. Try again later. (HTTP \(status))") : message)
-        guard status >= 500, let requestID else { return text }
+        guard status >= 500, let requestID = requestID?.trimmingCharacters(in: .whitespacesAndNewlines), !requestID.isEmpty else { return text }
         return String(localized: "\(text) (request \(requestID))")
     }
     var code: String? {
@@ -136,6 +136,7 @@ nonisolated struct APIError: LocalizedError, Sendable {
         case "kb_unavailable": String(localized: "The knowledge base isn't ready yet. Try again shortly.")
         case "kb_read_only": String(localized: "The knowledge base is read-only. Change the assistant's configuration before editing or syncing recordings.")
         case "assistant_offline": String(localized: "The assistant is offline or restarting. Try again shortly.")
+        case "node_reconnecting": String(localized: "The connection to this computer just dropped and is reconnecting, so this request wasn't sent. Wait a few seconds and try again.")
         case "node_unreachable":
             fields["delivered"] == "none"
                 ? String(localized: "This computer is offline: Persona Link isn't running, or the computer is asleep.")
@@ -2789,6 +2790,18 @@ nonisolated struct APIClient: Sendable {
             var r = $0
             r.interaction.group = group
             r.interaction.manager = r.interaction.manager ?? manager
+            return r
+        }
+    }
+
+    /// The cards of every session and how they ended (GET /api/v1/interactions/history without a session), newest
+    /// first, for the Inbox's History (#23025); a row this app can't read is left out.
+    func interactionHistory(limit: Int) async throws -> [InteractionRecord] {
+        struct Body: Decodable { var interactions: [Lossy<InteractionRecord>]? }
+        let rows = try await get("/api/v1/interactions/history", query: ["limit": String(limit)], as: Body.self)
+        return (rows.interactions ?? []).compactMap(\.value).map {
+            var r = $0
+            r.interaction.group = group
             return r
         }
     }

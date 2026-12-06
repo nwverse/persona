@@ -1369,7 +1369,7 @@ Provider responses carry only the description and `has_key`, never secrets. Defa
 // Launcher (from zsh: functions listed in _claude_launchers, plus aliases that call claude; docs/integrations/launchers.md). Each item from GET …/launchers also carries agent_type
 // (claude / codex / traex / a runtime's agent; treated as Claude when an old hub lacks it): when unset it is inferred from agent, then from the name (codex, traex). hub.json's
 // machines[].launchers can add wrapper functions or override the type, e.g. [{"name":"example_wrapper","agent_type":"codex"}]; same-name config keeps the model and gateway fields it doesn't override
-// (sessionLaunchers in the manager's assistant/models_launchers_routes.go). Android filters launchers by type.
+// (sessionLaunchers in the manager's assistant/models/models_launchers_routes.go). Android filters launchers by type.
 {"name":"example_launcher","base_url":"https://example.com","model":"<model name>","agent_type":"claude"}
 // Codex launchers (codex on PATH, aliases that run codex) carry agent; starting one requires prompt and can't be async (docs/integrations/codex.md "Starting from the phone")
 {"name":"codex","model":"Default","agent":"codex","agent_type":"codex"}
@@ -2888,6 +2888,37 @@ so more rows can fit in a projected page.
 The hub stamps the rows with their manager and computes the merged list's `ETag` from the bytes it sends. Clients
 cache validators per representation and accept a mix of summary and full rows when a manager ignores `fields`.
 
+### Due buckets on the to-do board (#19376)
+
+A `todos_v2` board on an unpaged `GET /api/v1/todos` carries `due` (`TodoBoardDue` in
+[`schema/wire/todo-board.schema.json`](../../schema/wire/todo-board.schema.json)): the open to-dos split by when they
+are due, so every client draws the same Overdue, Today and Later sections at the same moment. It comes with the board
+read the list already makes; there is no separate request. The manager computes it
+(`server/internal/assistant/todo/duegroups`); clients never bucket or reorder to-dos themselves.
+
+- `groups` always lists the three buckets in display order, an empty one too: `overdue`, `due_today`, `later`. Each
+  open to-do (the board's open status sections: Needs you, Can wait, Working, Pending review, Waiting and To do; not
+  Someday, Done or Cancelled) is in exactly one.
+- **overdue**: the owner's clock has reached the moment it falls due, its `due_at` or the midnight that ends its
+  `due_date`. The most recently due first.
+- **due_today**: due later today in the owner's time zone. All-day to-dos first, then by time.
+- **later**: due on a later day, by day (all-day first, then by time), then every to-do without a due date, after the
+  dated ones. A to-do with no due date is always in `later`.
+- Ties keep the list's order. `todo_ids` are the bucket's members in that order; `total_count` and `visible_count` both
+  equal their number (the buckets fold nothing). A client that narrows the list with a search or a filter hides rows
+  and counts the rows it shows, as for the status sections.
+- `next_boundary` (RFC 3339, in the owner's offset) is the first moment after the read when some open to-do changes
+  bucket: a Today one falls due, or a Later one's due day starts at local midnight. It is absent when none will. A
+  client showing the buckets reads the list again at that moment; the manager's cached list expires then too, so the
+  read returns the moved buckets and a new boundary.
+- `zone` names the IANA time zone the days were read in (the assistant's `timezone` setting). It is absent when the
+  owner's zone is unknown and the manager used its machine's own.
+
+When the hub merges several managers' boards it joins their buckets in manager order, each manager ordering its own
+members, takes the earliest `next_boundary`, and keeps `zone` only when every manager names the same one. If any
+contributing board lacks `due`, the merged board omits it. An older manager omits `due`; clients then keep the status
+sections and do not offer the due grouping.
+
 ### Moving work between computers (#18021)
 
 A manager that returns `machine_handoffs: true` from `GET /api/v1/assistant` accepts an owner-only
@@ -3907,7 +3938,7 @@ Server → client:
 | `plugin_ui` | `plugin`, `id`, `badge` (`{text, tone}`, `null` clears it): a plugin changed the badge on its main navigation entry (`nav_page`), [extensions.md](../extensions/extensions.md) "UI slots" |
 | `extension_ui_stream` | `kind` (`snapshot` / `delta` / `receipt` / `error` / `closed` / `suspended`), the payload under the name of its kind (`session` for `closed` / `suspended`), `request_id?`, `manager` (set by the hub: the manager that sent it): a frame of a native extension page stream, sent only to the one connection that opened it (feature `extension_ui_stream_v1` and `context.stream`); never broadcast, not in the event log. The hub itself only sends `kind: error` with `error.code` `manager_unavailable` when the manager does not answer the request; every other frame is the manager's ([extensions.md](../extensions/extensions.md) "Source runtime (#5956)", [schema/extension/README.md](../../schema/extension/README.md) "Canonical main-app WebSocket envelopes") |
 | `assistant_feed` | `conversation`, `item` (`FeedItem`): an entry added or updated in the chat feed. Kind `view` locates a live card and carries its AssistantView in `body.view`. Kind `machine_handoff` tracks a confirmed move in one stable entry. |
-| `assistant_view` | `conversation`, `view` (the schema's AssistantView: id, conversation, version, view, created_at, updated_at): an update to a live card already stored in the database; at most once per second per card, old updates ignored by version; no separate notification |
+| `assistant_view` | `conversation`, `view` (the schema's AssistantView: id, conversation, version, view, created_at, updated_at, and `pin` when the card is pinned to the top of its conversation, #23000): an update to a live card already stored in the database; at most once per second per card, old updates ignored by version; no separate notification. A conversation has at most one pinned card; a client that draws the pin bar leaves that card out of the transcript ([rolling-upgrade-compatibility.md](rolling-upgrade-compatibility.md) "A live card pinned to the top of its conversation") |
 | `conversation_topics` | `conversation`, `type: "conversation_topics"`, `version`: the manager committed a review-board change; coalesced for one second per logical conversation. Clients reread `GET /api/v1/assistant/conversations/{id}/topics`; no topic content or counts ride on the event. Deleted-conversation live events and replay are suppressed or replaced by the deletion tombstone |
 | `timeline_highlights` | `conversation`, `type: "timeline_highlights"`: the manager persisted new background importance judgments (single-turn or on-demand backfill) for a conversation; coalesced for one second per conversation. Clients displaying timeline highlights reread `user_inputs=1&meta_only=1&highlights=1`. Deleted-conversation live events are suppressed |
 | `assistant_view_block` | `conversation`, `key`: a body card has been validated from a trusted assistant text item and stored in the database, so its single reply can be enabled; replaying the same source doesn't broadcast again; goes into the existing event resume, and if missed is filled in by the feed.view_blocks snapshot |
@@ -4225,6 +4256,9 @@ When an Agent is blocked without a hook interaction, the hub reads the screen on
 - `rev` hashes the header, what is asked and each option's label and detail with all white space and ANSI escapes left out, so the same dialog redrawn at another pane width (a phone or the web viewing the pane resizes it) keeps its `rev` (#5538).
   The card takes the `rev` the node will check: `session.screen` with `lines` 40 (plain, visible) also returns `dialog_rev`, the node's own parse of that screen, so a hub and a node of different builds still agree.
   A node that returns no `dialog_rev` (older than #5538) gets the old formula (`LegacyRev`, which kept the wrapped rows), and a node also accepts that one from an older hub.
+  The hub also sends `dialog: true` (#23323). When the bottom 40 rows start inside a permission prompt's command and the pane shows the whole prompt, the node then reads it from the whole visible pane, from the prompt's top rule down: the card shows the command from its first row and `dialog_rev` covers all of it.
+  An answer to such a card is checked against the whole prompt, read again (a changed start is refused); when the pane cannot be read whole (herdr's 8 KB) the card is made from the bottom rows as before. Every other dialog is read from the bottom rows either way.
+  Rolling upgrades: a node from before ignores `dialog` and reads the bottom rows, the read it checks; a newer node still takes a card made from the bottom rows (an older hub's) against them.
   A `prompt_changed` refusal's data carries `rev` (the card's) and, when a dialog is on screen, `seen_rev`, `seen_question` and `seen_options`. The node logs the same with the pane the answer read and the agent's pane (the one `session.screen` reads for the card), and the hub logs the refusal's data.
   The card the hub makes after a `prompt_changed` is named by the node's `dialog_rev` too, so a dialog the node reads differently gets a new card rather than the old id again.
 - **A permission prompt for a shell command** (Claude Code's "Bash command", its description, the command between dashed rules `╌╌╌`, a boxed warning, a countdown): `dialog` also carries
@@ -7032,6 +7066,10 @@ evidence stay together. Plans without feed entries can still appear in `plans`. 
 An item already in the first page's `items` is represented there. A historical page can revisit an item from the
 pending set. Pending status and plan and task projections reflect current state when each page is served.
 
+Add `plans=ref` to any feed read to omit `body.plan` from a plan item when the same response's `plans` contains
+its `ref` for the same conversation. This applies to both `items` and `pending_items`. Clients read the plan by
+`ref` and fall back to `body.plan` when it is absent from the index. Older managers ignore the parameter.
+
 The RFC3339 `watermark` on the initial tail or incremental page is the manager's upper change-window boundary.
 Use it verbatim as `since` for the next refresh, independently of the timestamps on timeline, pending and live items.
 With `paginate=1`, follow `next_cursor` until it is empty before using the incremental page's watermark. Each cursor
@@ -7700,7 +7738,8 @@ Media rewrite rules: throughout parts JSON, `"/api/media/` → `"/api/v1/lark/me
 
 The hub has no personal Agent sources of its own; all sources come from `agent_sources` of running extensions (`docs/extensions/extensions.md` ("Personal Agent sources")).
 With no such extension running, `GET /api/v1/agents` returns `{"sources":[]}` and `GET /api/v1/agents/sessions` returns `{"sessions":[]}`, both HTTP 200.
-With sources, `GET /api/v1/agents` has one entry per source: `{"sources":[{"source":"<contribution id>","enabled","error"?,"setup"?,"providers":[…],"accounts":[…]}]}`;
+With sources, `GET /api/v1/agents` has one entry per source: `{"sources":[{"source":"<contribution id>","extension"?,"enabled","error"?,"setup"?,"providers":[…],"accounts":[…]}]}`;
+`extension` is the id of the extension contributing the source (absent for a bot endpoint): the iPhone's conversation settings open that extension's `accounts` page for the conversation's account (#23197);
 the Lark plugin picks its own source id; keeping the same id across upgrades keeps session ids unchanged.
 `setup` explains why the source is reachable but has nothing to list yet; clients turn it into a notice when the session list is empty:
 `missing` (the backend doesn't support personal Agents, such as a gateway without agent-bridge), `disabled` (supported but not enabled, such as agent-bridge being off on the gateway),
