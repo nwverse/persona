@@ -13,11 +13,20 @@
       "sequence": [
         {
           "value": {
-            "machine_id": "laptop",
             "session_id": "s-1",
-            "title": "Fix the build",
+            "transcript_path": "~/.claude/projects/app/s-1.jsonl",
             "cwd": "~/src/app",
-            "state": "working"
+            "model": "claude-sonnet",
+            "launcher": "claude",
+            "git_branch": "main",
+            "permission_mode": "default",
+            "context_tokens": 12000,
+            "output_tokens": 800,
+            "compactions": 0,
+            "turns": 2,
+            "started_at": "2026-12-06T08:55:00Z",
+            "last_activity": "2026-12-06T09:00:05Z",
+            "stop_cause": ""
           },
           "delayMs": 2
         },
@@ -157,11 +166,42 @@
         },
         {
           "value": {
-            "machine_id": "laptop",
+            "sessions": [
+              {
+                "machine_id": "laptop",
+                "session_id": "s-1",
+                "title": "Fix the build",
+                "assistant": false,
+                "state": "working",
+                "cwd": "~/src/app"
+              },
+              {
+                "machine_id": "laptop",
+                "session_id": "s-9",
+                "title": "Other",
+                "assistant": false,
+                "state": "idle"
+              }
+            ]
+          },
+          "delayMs": 2
+        },
+        {
+          "value": {
             "session_id": "s-1",
-            "title": "Fix the build",
+            "transcript_path": "~/.claude/projects/app/s-1.jsonl",
             "cwd": "~/src/app",
-            "state": "working"
+            "model": "claude-sonnet",
+            "launcher": "claude",
+            "git_branch": "main",
+            "permission_mode": "default",
+            "context_tokens": 12000,
+            "output_tokens": 800,
+            "compactions": 0,
+            "turns": 2,
+            "started_at": "2026-12-06T08:55:00Z",
+            "last_activity": "2026-12-06T09:00:05Z",
+            "stop_cause": ""
           },
           "delayMs": 2
         },
@@ -177,6 +217,28 @@
             "interactions": []
           },
           "delayMs": 2
+        },
+        {
+          "value": {
+            "sessions": [
+              {
+                "machine_id": "laptop",
+                "session_id": "s-1",
+                "title": "Fix the build",
+                "assistant": false,
+                "state": "working",
+                "cwd": "~/src/app"
+              },
+              {
+                "machine_id": "laptop",
+                "session_id": "s-9",
+                "title": "Other",
+                "assistant": false,
+                "state": "idle"
+              }
+            ]
+          },
+          "delayMs": 2
         }
       ]
     },
@@ -188,7 +250,8 @@
     },
     "app.openWeb": null,
     "app.open": null,
-    "hub.watch": null
+    "hub.watch": null,
+    "hub.query": "laptop"
   },
   "scenarios": {
     "loaded": {

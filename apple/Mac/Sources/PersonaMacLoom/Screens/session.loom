@@ -6,7 +6,8 @@ import app
 import scroll
 
 state params = ["mid": "", "sid": ""]
-state info = ["title": ""]
+state info = ["cwd": ""]
+state title = ""
 state items = []
 state cards = []
 state draft = ""
@@ -30,8 +31,12 @@ on appear() {
     // live items reach hubEvent only for the session this connection watches; leaving the screen stops it
     hub.watch(params.mid, params.sid)
     try {
-        let r = await all(hub.get(base() + "/info"), hub.get(base() + "/items?turns=2&limit=80&lazy_images=1&fold_work=1"), hub.get("/api/v1/interactions"))
+        let r = await all(hub.get(base() + "/info"), hub.get(base() + "/items?turns=2&limit=80&lazy_images=1&fold_work=1"), hub.get("/api/v1/interactions"),
+                          hub.get("/api/v1/sessions?machine_id=\(hub.query(params.mid))"))
         info = r[0]
+        // /info carries no title for a live session (the hub adds one only to an archived one's): the list has it
+        let row = first(filter(r[3].sessions ?? [], s => s.session_id == params.sid && s.machine_id == params.mid))
+        title = row?.title ?? info.title ?? ""
         items = filter(r[1].items ?? [], it => bubble(it))
         cards = filter(r[2].interactions ?? [], c => ownCard(c))
         error = ""
@@ -70,7 +75,7 @@ exclusive on send() {
     }
 }
 
-Page(title: info.title ?? params.sid, subtitle: "\(params.mid) · \(info.cwd ?? "")") {
+Page(title: title != "" ? title : params.sid, subtitle: "\(params.mid) · \(info.cwd ?? "")") {
     slot actions {
         HStack(spacing: 8) {
             Button(l10n("Session.Terminal")) { app.open("/terminal/\(params.mid)/\(params.sid)") }.id("terminal")

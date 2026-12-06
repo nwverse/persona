@@ -36,9 +36,6 @@ final class AppController {
         "machines": "/machines", "kb": "/kb", "starred": "/starred", "routines": "/routines", "settings": "/settings",
     ]
 
-    /// Params a native screen cannot work without; a route missing one opens on the web instead.
-    static let required: [String: [String]] = ["session": ["mid", "sid"], "terminal": ["mid", "id"], "machine": ["mid"]]
-
     init() throws {
         profile = try PersonaProfile.bundled()
         LoomHostProfile.current = profile.hostProfile
@@ -185,8 +182,7 @@ final class AppController {
         let parts = raw.split(separator: "?", maxSplits: 1).map(String.init)
         let route = AppRoute.parse(path: parts.first ?? "/", query: parts.count > 1 ? parts[1] : "")
         if account == nil { window.showSetup(); return }
-        let missing = (Self.required[route.name] ?? []).contains { (route.params[$0] ?? "").isEmpty }
-        if profile.screens.contains(route.name), !missing {
+        if route.opensNatively(screens: Set(profile.screens)) {
             window.show(route: route)
         } else {
             openWeb(path: raw)

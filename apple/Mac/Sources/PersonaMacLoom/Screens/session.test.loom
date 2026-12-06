@@ -60,3 +60,12 @@ test "watches the open session's live items" {
     advance(20)
     expectCall("hub.watch", args: ["laptop", "s-1"], count: 1)
 }
+
+test "the header shows the session's title from the sessions list, since /info has none" {
+    set(params: ["mid": "laptop", "sid": "s-1"])
+    handle("appear")
+    advance(20)
+    expectCall("hub.get", args: ["/api/v1/sessions?machine_id=laptop"], count: 1)
+    expect(state("title") == "Fix the build")
+    expect(state("info").title == nil)
+}
