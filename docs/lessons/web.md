@@ -846,6 +846,15 @@ The supervision feed's `body.evidence` is a separate array, not part of `body.te
 
 - An animation-frame ref used as a coalescing guard must be reset to zero whenever cleanup cancels it, including the final unmount cleanup. React StrictMode replays initial effects: a cancelled nonzero marker can then prevent every later scroll, resize and transcript change from scheduling another measurement. Test the empty-to-loaded transition under StrictMode, and exercise the actual browser; non-StrictMode component tests can miss a navigator that never appears.
 
+## A "still mounted" ref is set on mount, not only cleared (#24423)
+
+- `const alive = useRef(true)` with `useEffect(() => () => { alive.current = false }, [])` breaks under StrictMode in
+  development: React mounts, runs the cleanup, and mounts again, so the ref stays false and every `if (!alive.current)
+  return` after an `await` drops the work. Put in terminal's button spun forever in the dev server (and so in every
+  Playwright run against vite) while its component tests, rendered without StrictMode, passed. Set the ref in the same
+  effect (`alive.current = true; return () => { alive.current = false }`), and render the component under `<StrictMode>`
+  in at least one test that awaits something before it acts.
+
 ## Hover ownership is not an idle-fade timer (#2168)
 
 - The navigation rail may linger after activity, but a hover card must leave in its mouse-leave handler. Connect rail/card hit zones with the card wrapper's padding rather than a grace timeout; clicking or selecting card text must not bubble into the rail's pointer-capture gesture. Keep captured drags and keyboard selections distinct from pointer-owned previews.
