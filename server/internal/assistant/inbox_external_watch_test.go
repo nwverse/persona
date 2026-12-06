@@ -264,7 +264,6 @@ func TestExternalWatchWakeDeliversToOriginatingOrNewConversation(t *testing.T) {
 	f.hub.mu.Unlock()
 
 	var wokeOrigin, wokeNew bool
-	var newWakeSession string
 	for _, s := range sends {
 		sid, _ := s["session_id"].(string)
 		text, _ := s["text"].(string)
@@ -273,7 +272,6 @@ func TestExternalWatchWakeDeliversToOriginatingOrNewConversation(t *testing.T) {
 		}
 		if sid != "side_trip" && sid != "side_new" && strings.Contains(text, "Release v2.0 ready") && strings.Contains(text, "Inspect release notes") {
 			wokeNew = true
-			newWakeSession = sid
 		}
 	}
 	if !wokeOrigin {
@@ -281,6 +279,18 @@ func TestExternalWatchWakeDeliversToOriginatingOrNewConversation(t *testing.T) {
 	}
 	if !wokeNew {
 		t.Fatalf("expected wake delivery into a new conversation, got sends: %+v", sends)
+	}
+	// The send that starts a conversation names none (its id is the node's answer): the one the wake opened is the
+	// conversation whose origin is the watch.
+	origins, _ := f.Service.conversationOrigins()
+	var newWakeSession string
+	for sid, o := range origins {
+		if o.origin == OriginTask && o.ref == string(gotNew.ID) {
+			newWakeSession = sid
+		}
+	}
+	if newWakeSession == "" {
+		t.Fatalf("no conversation started for %s: origins %+v", gotNew.ID, origins)
 	}
 	if mark, live := f.Service.activeExternalWatchWake("server", newWakeSession, now); !live || mark.watchID != gotNew.ID || mark.machine != "server" {
 		t.Fatalf("new conversation wake = %+v/live=%v, want %q/live=true on server", mark, live, gotNew.ID)
