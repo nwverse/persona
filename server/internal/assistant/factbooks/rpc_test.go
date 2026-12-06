@@ -200,10 +200,6 @@ func TestWriteEntryShapeAndBoundaryRejections(t *testing.T) {
 			e.Fact.Value = string(make([]byte, 2049))
 			return e
 		},
-		"bad book slug": func() proto.AssistantEntry {
-			e := testFact("../x", "s")
-			return e
-		},
 	}
 	for name, mk := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -218,6 +214,19 @@ func TestWriteEntryShapeAndBoundaryRejections(t *testing.T) {
 			}
 		})
 	}
+	// A malformed book slug that names no configured book is refused at the book lookup as permission_denied (the
+	// same ordering as the rulebook path); the slug shape itself is rejected by the db validation tests.
+	t.Run("malformed unconfigured book denied", func(t *testing.T) {
+		h := &fakeHost{configs: testConfigs(), store: newFakeStore()}
+		e := testFact("../x", "s")
+		_, err := WriteEntry(writerCtx("ext-a"), h, assistantwire.EntriesWriteParams{Entry: e}, now)
+		if code := rpcCodeOf(err); code != "permission_denied" {
+			t.Fatalf("code = %q, want permission_denied (err=%v)", code, err)
+		}
+		if len(h.store.writes) != 0 {
+			t.Fatal("denied write reached the store")
+		}
+	})
 	// A future expiry is accepted.
 	h := &fakeHost{configs: testConfigs(), store: newFakeStore()}
 	e := testFact("open-book", "s")
@@ -291,6 +300,9 @@ func TestWriteEntryScopeChecks(t *testing.T) {
 func TestWithdrawEntry(t *testing.T) {
 	target := testFact("open-book", "career.level")
 	target.ID = "entry-head"
+	// A stored fact always carries the scope the write path defaulted (executor assistant); the synthetic target
+	// mirrors that so the withdrawal's ledger validation sees a realistic row.
+	target.Scope = proto.AssistantEntryScope{Executor: "assistant", Machine: []string{}, Project: []string{}}
 	vtPtr := target.Fact.VT
 	h := &fakeHost{configs: testConfigs(), store: newFakeStore()}
 	p := assistantwire.EntriesWithdrawParams{ID: "entry-head", Status: assistantwire.EntryWithdrawSuperseded,
