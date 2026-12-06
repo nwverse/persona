@@ -6,7 +6,10 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasNoClickAction
+import androidx.compose.ui.test.hasSetTextAction
+import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
@@ -206,8 +209,9 @@ class AssistantHubPreferencesTest {
         assertEquals(true, values.getValue("assistant").supervisionDigestEnabled)
         rule.onNodeWithTag("assistant-digest-batch").performScrollTo().performClick()
         rule.waitForIdle()
-        rule.onNodeWithTag("assistant-digest-minutes-input").performTextClearance()
-        rule.onNodeWithTag("assistant-digest-minutes-input").performTextInput("15")
+        val minutesInput = rule.onNode(hasSetTextAction() and hasAnyAncestor(hasTestTag("assistant-digest-minutes-input")))
+        minutesInput.performTextClearance()
+        minutesInput.performTextInput("15")
         rule.onNodeWithTag("assistant-digest-minutes-save").performClick()
         rule.waitForIdle()
         assertEquals(15, values.getValue("assistant").supervisionBatchMinutes)

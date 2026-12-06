@@ -32,6 +32,19 @@ import java.time.ZoneId
 import java.util.Locale
 import java.util.TimeZone
 
+/** The three bounded minute windows in the routine supervision digest (#24025). */
+internal enum class SupervisionDigestMinutesField {
+    Batch,
+    TodoInterval,
+    DedupWindow;
+
+    fun value(config: AssistantConfig): Int? = when (this) {
+        Batch -> config.supervisionBatchMinutes
+        TodoInterval -> config.supervisionTodoIntervalMinutes
+        DedupWindow -> config.supervisionDedupWindowMinutes
+    }
+}
+
 /** The calls Settings › Assistant makes: narrower than [AssistantManagement], so it stays put while that one grows. */
 internal interface AssistantSettingsApi {
     suspend fun config(): AssistantConfig
