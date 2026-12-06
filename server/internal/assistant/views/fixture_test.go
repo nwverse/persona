@@ -89,17 +89,15 @@ type fakeViewsStore struct {
 	platformtest.MemStore
 	lock  sync.Mutex
 	views map[string]db.AssistantViewRow
-	feed  []db.FeedRow
 }
 
-func (f *fakeViewsStore) CreateAssistantView(_ context.Context, v db.AssistantViewRow, feed db.FeedRow) error {
+func (f *fakeViewsStore) CreateAssistantView(_ context.Context, v db.AssistantViewRow, _ db.FeedRow) error {
 	f.lock.Lock()
 	defer f.lock.Unlock()
 	if f.views == nil {
 		f.views = map[string]db.AssistantViewRow{}
 	}
 	f.views[v.ID] = v
-	f.feed = append(f.feed, feed)
 	return nil
 }
 
@@ -140,18 +138,6 @@ func (f *fakeViewsStore) UpdateAssistantView(_ context.Context, c, id string, ex
 	v.UpdatedAt = at
 	f.views[id] = v
 	return &v, nil
-}
-
-func (f *fakeViewsStore) Feed(_ context.Context, c string, since time.Time, limit int) ([]db.FeedRow, error) {
-	f.lock.Lock()
-	defer f.lock.Unlock()
-	var out []db.FeedRow
-	for _, v := range f.feed {
-		if v.Conversation == c && v.At.After(since) && len(out) < limit {
-			out = append(out, v)
-		}
-	}
-	return out, nil
 }
 
 var _ ViewStore = (*fakeViewsStore)(nil)
