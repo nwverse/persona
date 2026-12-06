@@ -1024,6 +1024,7 @@ func topicContextFixture(t *testing.T, locale string) (*Service, *fakeHub, *fake
 		Leaders:                       []string{"lead-chat"},
 		BackgroundSupervisor:          "bg-chat",
 		BackgroundSupervisorMachineID: "server",
+		ConversationTopicsContext:     new(true), // these tests cover the opt-in behaviour (#24589)
 	}
 	f.setSessions("server",
 		proto.Session{MachineID: "server", SessionID: "main-chat", Assistant: true, Cwd: "/home/u/.persona/assistant"},
@@ -1071,7 +1072,7 @@ func TestConversationTopicsContextEmptyAndDeletedZeroCost(t *testing.T) {
 
 	// 1. Store without conversationTopicContextStore emits nothing.
 	fPlain := newFakeHub().withMachine()
-	fPlain.settings = &Settings{MachineID: "server", Main: "main-chat"}
+	fPlain.settings = &Settings{MachineID: "server", Main: "main-chat", ConversationTopicsContext: new(true)}
 	sPlain := newServiceOn(t, fPlain, &memStore{})
 	sPlain.live.mu.Lock()
 	sPlain.live.snap, sPlain.live.at = &prompts.Snapshot{Now: time.Now(), Zone: "UTC"}, time.Now()
