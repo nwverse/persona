@@ -30,7 +30,8 @@ struct ShellTabBar: View {
         .frame(height: Theme.Shell.tabBarHeight)
         .frame(maxWidth: .infinity)
         .background(alignment: .top) {
-            // The page fades in under the bar, so a row scrolled behind it never meets the symbols (no bar of its own).
+            // The page fades in under the bar, so a row scrolled behind it never meets the symbols (no bar of its own);
+            // it reaches past the home indicator, whose room the bar stands above.
             LinearGradient(colors: [Color.clear, Theme.pageBackground], startPoint: .top, endPoint: .center)
                 .ignoresSafeArea(edges: .bottom)
                 .allowsHitTesting(false)

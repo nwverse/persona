@@ -19,15 +19,17 @@ final class TabBarLayoutTests: XCTestCase {
 
     /// `-app.navigation tabs` pins the layout; `notice` leaves the first-screen notice unseen (nothing picked is what
     /// brings it, so the pin and the notice's own switch are set apart).
-    /// `layout`: what `-app.navigation` is given. "tabs" pins the layout; "" is nothing picked, which a phone also
-    /// reads as the Tab Bar and which the first-screen notice asks for. It is passed once: of two `-app.navigation`
-    /// arguments the first wins, and a second one changes nothing.
-    @MainActor private func launch(_ extra: [String] = [], layout: String = "tabs", noticeSeen: Bool = true) {
+    /// `layout`: what `-app.navigation` is given, or nil to pass none. A launch argument lives in UserDefaults'
+    /// argument domain, which outranks what the app writes, so a layout the launch pins cannot be changed while the
+    /// app runs (`SidebarLayoutPhoneTests` says the same): a test of Switch Back passes none and lets nothing-picked
+    /// be the Tab Bar, which a phone reads it as.
+    @MainActor private func launch(_ extra: [String] = [], layout: String? = "tabs", noticeSeen: Bool = true) {
         app = XCUIApplication()
         let pair = "persona://pair?url=" + hub.addingPercentEncoding(withAllowedCharacters: .alphanumerics)! + "&token=mock"
         // "shell.tabs.noticeSeen" is TabBarNotice.seenKey; a UI test cannot see the app's own constant.
-        app.launchArguments = ["-pairURL", pair, "-dev.openChat", "", "-app.navigation", layout,
-                               "-shell.tabs.noticeSeen", noticeSeen ? "YES" : "NO"] + extra
+        app.launchArguments = ["-pairURL", pair, "-dev.openChat", ""]
+            + (layout.map { ["-app.navigation", $0] } ?? [])
+            + ["-shell.tabs.noticeSeen", noticeSeen ? "YES" : "NO"] + extra
         app.launchPinned(navigation: false)
     }
 
@@ -62,11 +64,14 @@ final class TabBarLayoutTests: XCTestCase {
         element("shell-tab-more").tap()
         settle()
         XCTAssertTrue(element("more-page").waitForExistence(timeout: 10), "More did not open:\n\(app.debugDescription)")
-        XCTAssertTrue(element("more-card-inbox").exists, "the Inbox is not among the cards:\n\(app.debugDescription)")
+        // and it is in front: a page still on screen under it would take the taps aimed at the cards
+        XCTAssertFalse(element("agents-top-bar").isHittable, "the Agents page is still in front of More:\n\(app.debugDescription)")
+        let inbox = element("more-card-inbox")
+        XCTAssertTrue(inbox.exists && inbox.isHittable, "the Inbox card is not there to tap:\n\(app.debugDescription)")
         shot("more")
 
         // A page opened from More keeps the bar and comes back with Back.
-        element("more-card-inbox").tap()
+        inbox.tap()
         settle()
         XCTAssertTrue(element("shell-tab-bar").exists, "a page opened from More lost the bar")
         shot("more-inbox")
@@ -74,7 +79,7 @@ final class TabBarLayoutTests: XCTestCase {
 
     /// The first screen says where the navigation went, and switching back leaves the phone on the old switch.
     @MainActor func testTheNoticeSwitchesBackToTheOldNavigation() {
-        launch(["-tab", "assistant"], layout: "", noticeSeen: false)
+        launch(["-tab", "assistant"], layout: nil, noticeSeen: false)
         let notice = element("tabs-notice")
         XCTAssertTrue(notice.waitForExistence(timeout: 20), "no notice on the first screen:\n\(app.debugDescription)")
         shot("notice")

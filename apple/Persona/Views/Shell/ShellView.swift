@@ -101,16 +101,16 @@ struct ShellView: View {
                     MessagesView()
                         .modifier(ShellPageSlide(shell: shell, index: 2))
                 }
-                // The Tab Bar layout's last place (#24480): over the strip, so the place under it keeps its own state
-                // and comes back as it was. Built the first time it is chosen, like the strip's pages.
-                if shell.moreShown {
-                    MoreTab()
-                        .transition(.opacity)
-                }
             }
             .frame(width: g.size.width, height: g.size.height)
-            .overlay(alignment: .top) { ShellMovingBar(pager: shell.pager) }
-            .overlay(alignment: .bottom) { footBar }
+            // The Tab Bar layout's last place (#24480) lies over the strip, which keeps its own state and comes back
+            // as it was. An overlay, not another page of the strip: the Agents list is UIKit's, and inside the stack
+            // it drew over a later sibling, so the cards took its rows' taps.
+            .overlay { if shell.moreShown { MoreTab().transition(.opacity) } }
+            .overlay(alignment: .top) { if !shell.moreShown { ShellMovingBar(pager: shell.pager) } }
+            // The bar takes its own room at the foot, so the composer and the lists stand above it instead of
+            // running under it (an overlay put the places over the composer's own row).
+            .safeAreaInset(edge: .bottom, spacing: Theme.Space.flush) { footBar }
             #if DEBUG
             .overlay(alignment: .bottomTrailing) { ShellPagerProbe(shell: shell) }
             #endif

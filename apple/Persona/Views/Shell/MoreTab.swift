@@ -55,6 +55,9 @@ struct MorePage: View {
         .safeAreaInset(edge: .top, spacing: Theme.Space.m) { topBar }
         .safeAreaInset(edge: .bottom, spacing: Theme.Space.s) { searchField }
         .background(Theme.pageBackground)
+        // on the ScrollView alone: on the whole page every child inherited it, and `element("more-page")` matched a
+        // button of the top bar
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("more-page")
     }
 
