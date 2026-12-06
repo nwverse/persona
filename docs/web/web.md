@@ -2471,6 +2471,10 @@ section always reveal. Off, nothing changes.
 experiment outside the seen-tracking catalog, off by default. Turning it on lets the main chat row in the wide sidebar
 expand to its open tasks and their Agents, like a pinned direction. Turning it off immediately restores the original sidebar.
 
+**New To verify drawer** (#24095) is a browser-local experiment outside the seen-tracking catalog, off by default.
+Turning it on immediately gives the main chat's To verify drawer more room, puts the selected task's summary and
+deliverables first, and keeps the review actions in reach. Turning it off restores the original drawer.
+
 See [PRINCIPLES.md](../design/PRINCIPLES.md#reversible-rollout-for-existing-ui-interaction-changes) for which existing UI interaction changes require a reversible switch and which are exempt. Labs is the single source of truth for the **3-stage Labs lifecycle**:
 
 1. **Stage 1 — Opt-in trial**: the trial validates stability or usability for a real feature, or lets the user try a new implementation of the same capability alongside the stable one (the WebGL renderer is an example). The stable path remains the default, opt-in is explicit, and switching back is lossless with no irreversible migration. A linked tracking issue defines how the trial will graduate or be removed and stays open until exit.
@@ -4242,7 +4246,7 @@ Demo mode (viewable without a hub) is not done on the web: the hub hosts the web
 
 ### Shared botmux visibility
 
-Settings › Agents owns **Show botmux sessions in Agents** (#10241).
+Settings › Agents owns **Show chat app sessions (BotMux) in Agents** (#10241).
 The shared value is read from the paired hub's default manager on reconnect and
 Agents refresh; browser storage is only legacy migration input, retained on
 failures. The sidebar has no botmux toggle. Complete lists exclude botmux before
@@ -4252,7 +4256,11 @@ shared display preference. Saving uses the acknowledged server value with local
 pending feedback and recoverable errors. The per-computer switch still controls
 inventory, and hidden rows remain usable for to-do attribution and dispatch.
 
-While it is on, **BotMux Owner Union ID** sits under it (lazy-loaded
+While it is on, **Show original chat app messages** switches between decoded
+messages (the default) and the original transcript in this browser (#24073).
+Turning the shared visibility off hides the row and keeps the browser's format choice.
+
+On hubs with **BotMux Owner Union ID**, the owner field also sits under it (lazy-loaded
 `views/settings/BotmuxOwnerField.tsx`, so neither the field nor its words reach
 the first screen): a text field with Save and Clear, saved as the hub-wide
 `botmux_owner_union_id` and checked as a union_id (`on_…`) before it is sent.
@@ -4263,7 +4271,7 @@ which only fills the field; nothing changes until Save. A hub without the field
 shows neither. Under the composer, `botmux_external_trigger_reason:
 "owner_unset"` reads as one quiet line saying no BotMux Owner Union ID is set
 (`AgentStatusLine`); botmux's 403 refusals arrive as the hub's worded send
-error. The botmux chip's decoded / raw modes do not depend on it
+error. The transcript format preference works independently of this field
 ([protocol.md](../protocol/protocol.md), "BotMux messages").
 
 ### herdr tab names in Agents
