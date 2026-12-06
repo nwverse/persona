@@ -745,9 +745,10 @@ func (n *Node) codexSharedReadOnlyReason(home, endpoint string) string {
 // row's decoration (ultracodeRow) also resolved the data directory and rebuilt that name. It lives for one pass of one
 // caller, so nothing in it is shared or needs invalidating. A nil pass looks everything up each time.
 type codexListPass struct {
-	unavailable      map[string]bool // previously observed rows whose filesystem is unavailable on this pass
-	unavailableHomes map[string]bool // Codex homes whose index or filesystem reads were unavailable on this pass
-	refreshingHomes  map[string]bool // homes where a rollout lookup may have used a completed snapshot
+	unavailable      map[string]bool             // previously observed rows whose filesystem is unavailable on this pass
+	unavailableHomes map[string]bool             // Codex homes whose index or filesystem reads were unavailable on this pass
+	refreshingHomes  map[string]bool             // homes where a rollout lookup may have used a completed snapshot
+	rolloutSnapshots map[string]*rolloutSnapshot // completed rollouts pinned while a home index scan is still running
 	index            *codexHomeIndex
 	liveRows         map[string]proto.Session // healthy live Codex pane rows observed on this pass, for stall fallback
 	real             map[string]string        // directory → realPath
@@ -806,14 +807,18 @@ func (p *codexListPass) useRolloutRefresh(home string, refresh *rolloutRefresh) 
 	if failure := p.index.rolloutSnapshotFailure(home, refresh); failure.reason != "" {
 		return failure
 	}
+	p.markRefreshingRollouts(home, refresh.titles)
+	return codexHomeFailure{}
+}
+
+func (p *codexListPass) markRefreshingRollouts(home string, titles *threadTitleSnapshot) {
 	if p.refreshingHomes == nil {
 		p.refreshingHomes = make(map[string]bool)
 	}
 	p.refreshingHomes[home] = true
 	if _, ok := p.titles[home]; !ok {
-		p.titles[home] = refresh.titles
+		p.titles[home] = titles
 	}
-	return codexHomeFailure{}
 }
 
 func (p *codexListPass) refreshingRollouts(home string) bool {
@@ -831,10 +836,10 @@ func (p *codexListPass) rolloutReadReady(home string) bool {
 	if p.checkedRolloutPaths[home] {
 		return true
 	}
-	locked, refresh := rolloutCacheFor(home).tryLockRolloutCache(home, p)
+	locked, snapshot := rolloutCacheFor(home).tryLockRolloutCache(home, p)
 	if locked != nil {
 		locked.mu.Unlock()
-	} else if refresh == nil {
+	} else if snapshot == nil {
 		return false
 	}
 	if p.checkedRolloutPaths == nil {

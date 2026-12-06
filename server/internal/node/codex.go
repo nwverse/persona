@@ -208,9 +208,9 @@ func rolloutCacheFor(home string) *rolloutCache {
 	return cacheFor(home)
 }
 
-// tryLockRolloutCache returns the locked cache or the completed view held by an eligible
-// rollout refresh. Other contention may be a blocked filesystem read.
-func (c *rolloutCache) tryLockRolloutCache(home string, pass *codexListPass) (*rolloutCache, *rolloutRefresh) {
+// tryLockRolloutCache returns the locked cache or a completed snapshot for this list pass.
+// Other contention may be a blocked filesystem read.
+func (c *rolloutCache) tryLockRolloutCache(home string, pass *codexListPass) (*rolloutCache, *rolloutSnapshot) {
 	if pass == nil {
 		c.mu.Lock()
 		return c, nil
@@ -218,13 +218,16 @@ func (c *rolloutCache) tryLockRolloutCache(home string, pass *codexListPass) (*r
 	if pass.homeUnavailable(home) {
 		return nil, nil
 	}
+	if snapshot := pass.rolloutSnapshots[home]; snapshot != nil {
+		return nil, snapshot
+	}
 	if c.mu.TryLock() {
 		return c, nil
 	}
 	refresh := c.refresh.Load()
 	failure := pass.useRolloutRefresh(home, refresh)
 	if failure.reason == "" {
-		return nil, refresh
+		return nil, refresh.previous
 	}
 	pass.markHomeUnavailable(home, failure)
 	return nil, nil
@@ -250,9 +253,9 @@ func rolloutsWithIndexIn(home string, pass *codexListPass) ([]codexRollout, map[
 }
 
 func scanRollouts(home string, pass *codexListPass, indexRun *codexHomeRun) ([]codexRollout, map[string]string, bool) {
-	c, refresh := rolloutCacheFor(home).tryLockRolloutCache(home, pass)
-	if refresh != nil {
-		return refresh.previous.rollouts, refresh.previous.byID, true
+	c, snapshot := rolloutCacheFor(home).tryLockRolloutCache(home, pass)
+	if snapshot != nil {
+		return snapshot.rollouts, snapshot.byID, true
 	}
 	if c == nil {
 		return nil, nil, false
@@ -504,8 +507,8 @@ func metaOf(home, path string) rolloutMeta {
 
 func metaOfIn(home, path string, pass *codexListPass) (rolloutMeta, bool) {
 	cache := rolloutCacheFor(home)
-	c, refresh := cache.tryLockRolloutCache(home, pass)
-	if refresh != nil {
+	c, snapshot := cache.tryLockRolloutCache(home, pass)
+	if snapshot != nil {
 		cache.metaMu.RLock()
 		m, ok := cache.metas[path]
 		cache.metaMu.RUnlock()
