@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const node = { id: "m1", node_version: "v1-202611241200" };
 const otherNode = { id: "m2", node_version: "v1-202611241100" };
+const versionsKey = "persona.thumbNodeVersions";
 
 async function noteVersions(...machines: { id: string; node_version?: string }[]) {
   (await import("./thumb-epoch")).noteNodeVersions(machines);
@@ -23,14 +24,14 @@ describe("machine file URLs", () => {
   afterEach(() => { vi.unstubAllGlobals(); vi.resetModules(); });
 
   it("carries the token in the query, since media elements send no header", async () => {
-    await noteVersions(node);
+    await noteVersions({ ...node, node_version: "v1.2.3+dirty" });
     const { fileDownloadURL, fileThumbURL } = await import("./api");
     expect(fileDownloadURL("m 1", "a b.mp4", "/w")).toBe("/api/v1/machines/m%201/file/download?path=a%20b.mp4&cwd=%2Fw&token=jd%20test");
     expect(fileDownloadURL("m1", "/x.pdf", undefined, { inline: true })).toBe(
       "/api/v1/machines/m1/file/download?path=%2Fx.pdf&cwd=&inline=1&token=jd%20test",
     );
-    expect(fileThumbURL("m1", "~/p.heic", "", 128, { versioned: true })).toMatch(
-      /^\/api\/v1\/machines\/m1\/file\/thumb\?path=~%2Fp\.heic&cwd=&size=128&token=jd%20test&thumb=v2-v1-202611241200$/,
+    expect(fileThumbURL("m1", "~/p.heic", "", 128, { versioned: true })).toBe(
+      "/api/v1/machines/m1/file/thumb?path=~%2Fp.heic&cwd=&size=128&token=jd%20test&thumb=v2-v1.2.3%2Bdirty",
     );
   });
 
@@ -65,10 +66,39 @@ describe("machine file URLs", () => {
     const before = await filesThumb();
     const otherBefore = await filesThumb(otherNode.id);
     await noteVersions({ ...node, node_version: "v1-202611251200" }, otherNode);
+    expect(await filesThumb()).toBe(before);
     vi.resetModules();
     const after = await filesThumb();
     expect(after).not.toBe(before);
     expect(await filesThumb(otherNode.id)).toBe(otherBefore);
+  });
+
+  it("corrects a thumbnail URL pinned from storage only once on the first page after an upgrade", async () => {
+    localStorage.setItem(versionsKey, JSON.stringify({ [node.id]: node.node_version }));
+    expect(await filesThumb()).toContain(`&thumb=v2-${node.node_version}&`);
+
+    const upgraded = { ...node, node_version: "v1-202611251200" };
+    await noteVersions(upgraded);
+    const corrected = await filesThumb();
+    expect(corrected).toContain(`&thumb=v2-${upgraded.node_version}&`);
+
+    await noteVersions({ ...node, node_version: "v1-202611261200" });
+    expect(await filesThumb()).toBe(corrected);
+  });
+
+  it("keeps saved versions for listed machines without a version and drops machines that left", async () => {
+    localStorage.setItem(versionsKey, JSON.stringify({ m1: node.node_version, m2: otherNode.node_version, m3: "old", removed: "old" }));
+    await noteVersions({ id: node.id }, { id: otherNode.id, node_version: "" }, { id: "m3", node_version: "new" });
+    expect(JSON.parse(localStorage.getItem(versionsKey) ?? "null")).toEqual({
+      m1: node.node_version,
+      m2: otherNode.node_version,
+      m3: "new",
+    });
+    expect(await filesThumb()).toContain(`&thumb=v2-${node.node_version}&`);
+
+    const upgraded = { ...node, node_version: "v1-202611251200" };
+    await noteVersions(upgraded);
+    expect(await filesThumb()).toContain(`&thumb=v2-${upgraded.node_version}&`);
   });
 
   it("changes a path-only thumbnail's URL on reload even with a known node version", async () => {

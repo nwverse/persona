@@ -671,7 +671,8 @@ export function fileDownloadURL(mid: string, path: string, cwd?: string, opts: {
 /** A machine file's thumbnail, at most `size` px on its long side, or 404 `no_thumbnail`.
  * A caller that adds the file's version can reuse the URL across reloads with `thumb=v2-<node_version>`.
  * This bypasses legacy cache entries and changes after a node upgrade. Bump the prefix if web processing changes.
- * A path-only caller or an unknown node version uses a page-load epoch. Each machine's choice stays fixed in the page.
+ * A path-only caller or an unknown node version uses a page-load epoch. A stored version can be corrected once by
+ * the machine list. An epoch chosen from this page's list or from the page-load fallback stays fixed for the page.
  * A local node rebuild with the same version relies on the processing version in the ETag after the one-day cache expires. */
 export function fileThumbURL(mid: string, path: string, cwd?: string, size = 256, opts?: { versioned?: boolean }) {
   return `${BASE}/api/v1/machines/${enc(mid)}/file/thumb?path=${enc(path)}&cwd=${enc(cwd ?? "")}&size=${size}&token=${enc(getToken())}&thumb=${enc(thumbEpoch(mid, !!opts?.versioned))}`;

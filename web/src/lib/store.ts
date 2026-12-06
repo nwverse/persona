@@ -1289,7 +1289,7 @@ function onMessage(msg: Record<string, unknown>, refreshOnHello: () => Promise<v
       break;
     case "machines":
       machinesRev++;
-      set({ machines: receivedMachines((msg.machines as Machine[] | null) ?? []) });
+      set({ machines: receivedMachines((msg.machines as Machine[] | null) ?? null) });
       break;
     case "counts": {
       if (typeof msg.manager !== "string" || !msg.manager) break;
@@ -1463,9 +1463,9 @@ export function applyMachine(m: Machine) {
   set({ machines: receivedMachines(state.machines.map((x) => (x.id === m.id ? { ...x, ...m } : x))) });
 }
 
-function receivedMachines(next: Machine[]): Machine[] {
+function receivedMachines(next: Machine[] | null): Machine[] {
   noteNodeVersions(next);
-  return stableMachines(state.machines, next);
+  return stableMachines(state.machines, next ?? []);
 }
 
 /** `next`, with each machine that is the same as `prev`'s of that id (sameValue) kept as `prev`'s object, and `prev`
@@ -2036,7 +2036,7 @@ async function refreshState(readAssistant: () => Promise<unknown> = refreshAssis
       ? runtimeSessions.load().then(() => null)
       : state.loaded ? Promise.resolve(null) : api<{ sessions: Session[] }>("/sessions", { dedupe: false }),
     api<{ interactions: Interaction[] }>("/interactions", { dedupe: false }),
-    api<{ machines: Machine[] }>("/machines", { dedupe: false }),
+    api<{ machines: Machine[] | null }>("/machines", { dedupe: false }),
     api<AgentMutes>("/mutes", { dedupe: false }),
     api<Partial<AgentPins>>("/pins", { dedupe: false }),
     assistantDone, // keep the cold-start loaded gate until the main reference or its error is known
@@ -2058,7 +2058,7 @@ async function refreshState(readAssistant: () => Promise<unknown> = refreshAssis
     patch.sessions = by;
   }
   if (interactions.status === "fulfilled") patch.interactions = mergeInteractions(interactions.value.interactions ?? [], before);
-  if (machines.status === "fulfilled" && machinesAt === machinesRev) patch.machines = receivedMachines(machines.value.machines ?? []);
+  if (machines.status === "fulfilled" && machinesAt === machinesRev) patch.machines = receivedMachines(machines.value.machines ?? null);
   if (mutes.status === "fulfilled" && mutesAt === mutesSaves.rev) patch.mutes = { spaces: mutes.value.spaces ?? [], sessions: mutes.value.sessions ?? [], allowed: mutes.value.allowed ?? [] };
   if (pins.status === "fulfilled" && pinsAt === pinsSaves.rev) patch.pins = pinsOf(pins.value);
   set(patch);

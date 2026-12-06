@@ -250,6 +250,25 @@ describe("a machines list sent again", () => {
     expect(getState().machines).toBe(before);
   });
 
+  it("saves thumbnail versions from machine pushes and single-machine updates", () => {
+    const versionsKey = "persona.thumbNodeVersions";
+    const savedVersions = () => JSON.parse(localStorage.getItem(versionsKey) ?? "null");
+    const s = online();
+    const a = { ...machine("a"), node_version: "v1-a" };
+    const b = { ...machine("b"), node_version: "v1-b" };
+    act(() => s.push({ type: "machines", machines: [a, b] }));
+    expect(savedVersions()).toEqual({ a: "v1-a", b: "v1-b" });
+
+    act(() => applyMachine({ ...a, node_version: "v2-a" }));
+    expect(savedVersions()).toEqual({ a: "v2-a", b: "v1-b" });
+
+    act(() => s.push({ type: "machines", machines: null }));
+    expect(savedVersions()).toEqual({ a: "v2-a", b: "v1-b" });
+
+    act(() => s.push({ type: "machines", machines: [] }));
+    expect(savedVersions()).toEqual({});
+  });
+
   it("one machine changed: one render, and the other keeps its object", () => {
     const s = online();
     act(() => s.push({ type: "machines", machines: [machine("a"), machine("b")] }));
