@@ -1104,6 +1104,18 @@ describe("Assistant Needs you / In progress trays", () => {
     expect(time("task:todo_ask_q1")).toBe(t("assistant-tasks.time_asked", { when: yesterday }));
   });
 
+  it("draws Later and Don't handle as the hub declares them, Don't handle disabled where it would be refused (#24222)", async () => {
+    const card = { card_class: "answer" as const, actions: [{ key: "later" as const }, { key: "dismiss" as const, disabled: true }] };
+    const ask = { outcome: "decide" as const, verdict: "Choose the demo rollout", recommend: "Use the demo rollout", asked_at: at, card };
+    todo = { ...todo, ask, supervision: { ...todo.supervision!, state: "needs_user" } };
+    await act(async () => putTodo(todo));
+    await act(async () => { entry("needs").click(); await import("./TaskDecision"); });
+    await openRows();
+    const row = host.querySelector('[data-brief-row="accept"]')!;
+    expect(row.querySelector<HTMLButtonElement>('[data-testid="decision-later"]')?.disabled).toBe(false);
+    expect(row.querySelector<HTMLButtonElement>('[data-testid="decision-dismiss"]')?.disabled).toBe(true);
+  });
+
   it("removes a directly finished decision from Needs you without sending or accepting anything", async () => {
     const ask = { outcome: "decide" as const, verdict: "Choose the demo rollout", recommend: "Use the demo rollout", asked_at: at };
     todo = { ...todo, ask, supervision: { ...todo.supervision!, state: "needs_user" } };
@@ -1920,8 +1932,9 @@ describe("Assistant Needs you / In progress trays", () => {
     expect(card).not.toBeNull();
     // the card says the action in plain words; the command is under its raw details (#23300)
     expect(card.textContent).toContain(t("approval-action.action_send"));
-    act(() => card.querySelector<HTMLButtonElement>("button[aria-controls]")!.click());
-    expect(card.querySelector("[data-approval-command]")?.textContent).toContain("gh pr comment 12 --body done");
+    // Details opens beside the chat (a sheet here, #24195)
+    act(() => card.querySelector<HTMLButtonElement>("[data-testid=approval-details-toggle]")!.click());
+    expect(document.querySelector("[data-approval-command]")?.textContent).toContain("gh pr comment 12 --body done");
     const allow = [...card.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.trim() === t("chat-interactions.allow"))!;
     expect(allow).toBeDefined();
     const before = writes.length;
