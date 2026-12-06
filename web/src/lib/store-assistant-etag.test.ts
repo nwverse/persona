@@ -79,8 +79,8 @@ describe("the early assistant read", () => {
     expect(getState().assistant).toEqual(profile);
   });
 
-  it("falls back to one normal request when the early request returns 503", async () => {
-    fetcher.mockResolvedValueOnce(Response.json({}, { status: 503 }));
+  it.each([304, 503])("falls back to one normal request when the early request returns %i", async (status) => {
+    fetcher.mockResolvedValueOnce(status === 304 ? unchanged() : Response.json({}, { status }));
     startEarlyReads();
 
     await expect(refreshAssistant()).resolves.toBe(true);

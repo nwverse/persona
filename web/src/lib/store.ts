@@ -2354,13 +2354,12 @@ async function readAssistant(from: string, coalesce: boolean, acceptDictation?: 
     },
   });
   // Only the first cold-start read can take the early answer, before the socket opens and while the page can
-  // show only an older localStorage snapshot. It gets its read number now, so C1 relies on the post-hello
+  // show only an older localStorage snapshot. It gets its read number now, so this relies on the post-hello
   // read in afterStartupRead to pick up changes since the early request.
   const early = takeEarlyAssistant({ owner, token, page: from, route });
   const asked = assistantAsked.ask(() => {
     if (!early) return read(coalesce, kept?.etag);
     return early.then((answer) => {
-      status = answer.status;
       etag = answer.etag;
       return answer.body;
     }, () => read(coalesce, kept?.etag));

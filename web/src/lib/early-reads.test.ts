@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { setImmediate } from "node:timers/promises";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { currentLanguage } from "../i18n";
 import { api, credentialOwner, getToken, handleUnauthorized, setToken } from "./api";
@@ -84,14 +85,14 @@ it("sends the temporary view token from session storage and omits the default ma
   const headers = new Headers(fetcher.mock.calls[0][1]?.headers);
   expect(headers.get("Authorization")).toBe("Bearer jv_view");
   expect(headers.get(MANAGER_HEADER)).toBeNull();
-  await expect(takeEarlyAssistant(context())).resolves.toEqual({ body, status: 200, etag });
+  await expect(takeEarlyAssistant(context())).resolves.toEqual({ body, etag });
 });
 
 it("hands out the answer only once, even while the request is in flight", async () => {
   startEarlyReads();
   const answer = takeEarlyAssistant(context());
   expect(takeEarlyAssistant(context())).toBeUndefined();
-  await expect(answer).resolves.toEqual({ body, status: 200, etag });
+  await expect(answer).resolves.toEqual({ body, etag });
 });
 
 it.each(["owner", "token", "page", "route"] as const)("discards the answer when its %s differs", (field) => {
@@ -134,11 +135,27 @@ it("does not reload when the front sign-in layer intercepts the request", async 
   expect(reloadForSignIn).not.toHaveBeenCalled();
 });
 
+it("does not emit an unhandled rejection when an unclaimed early request returns 503", async () => {
+  const unhandled = vi.fn();
+  process.on("unhandledRejection", unhandled);
+  try {
+    fetcher.mockResolvedValueOnce(Response.json({}, { status: 503 }));
+    startEarlyReads();
+
+    // Let Node report any unhandled rejection from the request's promise chain.
+    await setImmediate();
+    expect(fetcher).toHaveBeenCalledOnce();
+    expect(unhandled).not.toHaveBeenCalled();
+  } finally {
+    process.off("unhandledRejection", unhandled);
+  }
+});
+
 it("keeps the early request out of the GET deduplication table", async () => {
   startEarlyReads();
   const { owner, token } = context();
   await api("/assistant", {
-    token, tokenOwner: owner, cache: "no-store", allowNotModified: true, skipManagerSelection: true,
+    token, tokenOwner: owner, cache: "no-store", skipManagerSelection: true,
   });
   await takeEarlyAssistant(context());
   expect(fetcher).toHaveBeenCalledTimes(2);

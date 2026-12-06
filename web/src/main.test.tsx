@@ -106,7 +106,6 @@ it.each([["/persona", 1], ["/settings", 0]] as const)(
     localStorage.setItem("persona.token", "saved-token");
     vi.stubEnv("DEV", false);
     const i18n = await import("./i18n");
-    const early = vi.spyOn(await import("./lib/early-reads"), "startEarlyReads");
     let finishCatalog!: () => void;
     const held = new Promise<void>((resolve) => { finishCatalog = resolve; });
     vi.spyOn(i18n, "startI18n").mockImplementation(async () => {
@@ -114,10 +113,11 @@ it.each([["/persona", 1], ["/settings", 0]] as const)(
       return i18n.initI18n("zh-Hans");
     });
 
-    const { main } = start();
+    vi.doMock("./App", () => ({ App: () => null }));
+    vi.doMock("./lib/error-reports-start", () => ({ startDiagnostics: () => {} }));
+    const main = import("./main");
     try {
       await vi.waitFor(() => expect(i18n.startI18n).toHaveBeenCalledOnce());
-      expect(early).toHaveBeenCalledTimes(expected);
       expect(posted.mock.calls.filter(([path]) => path === "/assistant")).toHaveLength(expected);
     } finally {
       finishCatalog();

@@ -5,7 +5,7 @@ import { chosenManager, MANAGER_HEADER, managerHeaderFor } from "./manager-choic
 import type { AssistantInfo } from "./types";
 
 type AssistantContext = { owner: string; token: string; page: string; route: string };
-type AssistantAnswer = { body: AssistantInfo; status: number; etag: string | null | undefined };
+type AssistantAnswer = { body: AssistantInfo; etag: string | null | undefined };
 let assistant: (AssistantContext & {
   lang: ReturnType<typeof preferredLanguage>;
   at: number;
@@ -27,11 +27,9 @@ export function startEarlyReads(): void {
   const route = managerHeaderFor("/assistant") ?? "";
   const lang = preferredLanguage();
   const at = Date.now();
-  let status = 200;
   let etag: string | null | undefined;
   const answer = api<AssistantInfo>("/assistant", {
     cache: "no-store",
-    allowNotModified: true,
     token,
     tokenOwner: owner,
     skipManagerSelection: true,
@@ -39,10 +37,9 @@ export function startEarlyReads(): void {
     // Leave sign-in handling and GET deduplication to the store's ordinary read.
     isAuthContextCurrent: () => false,
     onResponse: (headers, code) => {
-      status = code;
-      etag = headers.get("ETag");
+      if (code === 200) etag = headers.get("ETag");
     },
-  }).then((body) => ({ body, status, etag }));
+  }).then((body) => ({ body, etag }));
   void answer.catch(() => {});
   assistant = { owner, token, page, route, lang, at, answer };
 }
