@@ -10,10 +10,11 @@ import type { TodoBoardProjection } from "../../lib/todo-board-wire";
 import { projectNames, useTodoProjects } from "../../lib/todo-projects";
 import { reorganizeDirectionOptions } from "../../lib/todo-reorganize";
 import { useRestoredTodos } from "../../lib/todo-restore";
-import { countsAsOpen, supersededFailedStarts, triage, TRIAGE_SECTIONS, triageTodos, type Triage } from "../../lib/todo-triage";
+import { countsAsOpen, supersededFailedStartTargets, triage, TRIAGE_SECTIONS, triageTodos, type Triage } from "../../lib/todo-triage";
 import {
   fetchTodoMergeTrain,
   isCancelled,
+  isSupersededFailedStart,
   normalizedPR,
   sortTodos,
   type MergeTrainTodoBadge,
@@ -71,9 +72,10 @@ export function useTodoProjection({
   // badge's clock, so the sections and the badge's marks move together
   const tick = useTodoMinute();
   const [restored, restoreTodo] = useRestoredTodos();
-  // whether a failed start was superseded by finished work (#3713) is decided on every to-do: a search or a filter that
-  // leaves the finished one out must not put it back in Needs you
-  const superseded = useMemo(() => serverBoard ? new Set<string>() : supersededFailedStarts(todos), [serverBoard, todos]);
+  // whether a failed start was superseded by active or finished work (#3713, #21809) is decided on every to-do: a
+  // search or a filter that leaves the covering one out must not put it back in Needs you
+  const supersededTargets = useMemo(() => supersededFailedStartTargets(todos, Date.now()), [todos, tick]);
+  const superseded = useMemo(() => serverBoard ? new Set<string>() : new Set(supersededTargets.keys()), [serverBoard, supersededTargets]);
   const foldChildren = todosV2 && assistant?.todos_v2_fold_children !== false;
   const todosById = useMemo(() => new Map(todos.map((td) => [td.id, td])), [todos]);
   const olderClosed = useStore((s) => s.olderClosedTodos);
@@ -89,7 +91,7 @@ export function useTodoProjection({
   // and its page read a failed start waiting on the owner as open (audit item 13).
   const sectionOf = useMemo(() => {
     if (serverBoard) return boardSectionMap(serverBoard, todosById, historyTodos);
-    return new Map(todos.map((td) => [td.id, triage(td, lookup, Date.now(), restored.get(td.id) ?? 0, superseded.has(td.id)).section]));
+    return new Map(todos.map((td) => [td.id, triage(td, lookup, Date.now(), restored.get(td.id) ?? 0, superseded.has(td.id) || isSupersededFailedStart(td)).section]));
   }, [serverBoard, todosById, historyTodos, todos, lookup, restored, superseded, tick]);
   const projectedNeeds = useMemo(() => serverBoard ? boardAttention(serverBoard, todosById) : undefined, [serverBoard, todosById]);
   const needs = projectedNeeds ?? legacyNeeds;
@@ -200,7 +202,7 @@ export function useTodoProjection({
   }, [boardOn, serverBoard, sectionOf, todosById, todos, lookup, restored, superseded, tick, fromView]);
 
   return {
-    tick, restored, restoreTodo, superseded, foldChildren, todosById, windowTodos, historyTodos, sectionOf,
+    tick, restored, restoreTodo, superseded, supersededTargets, foldChildren, todosById, windowTodos, historyTodos, sectionOf,
     serverBoard, projectedNeeds, needs, projectName, directionTree, leaderTitles, reorganizeDirections,
     directionLabel, resolveDirection, mergeTrainByTodo, fromView, boardProjection,
   };
