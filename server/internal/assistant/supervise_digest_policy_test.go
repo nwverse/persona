@@ -225,6 +225,26 @@ func TestSupervisionDigestPriorityPromotionOverridesRoutineVerdict(t *testing.T)
 	}
 }
 
+func TestNoteDigestRoutineTodosSkipsImmediateWakes(t *testing.T) {
+	s := withKnowledge(&Service{})
+	s.supervise.init()
+	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	policy := supervisionDigestPolicy{Enabled: true, TodoInterval: 10 * time.Minute}
+	s.noteDigestRoutineTodos("lead", []superviseSignal{
+		{Todo: "failure", Kind: sigFailed},
+		{Todo: "urgent", Kind: sigNoProgress, digestUrgency: supervisionUrgencyImmediate},
+	}, now, policy)
+	if len(s.supervise.todoTold) != 0 {
+		t.Fatalf("an immediate wake started the same-to-do cooldown: %+v", s.supervise.todoTold)
+	}
+	s.noteDigestRoutineTodos("lead", []superviseSignal{
+		{Todo: "routine", Kind: sigNoProgress, digestUrgency: supervisionUrgencyRoutine},
+	}, now, policy)
+	if got := s.supervise.todoTold[supervisionTodoToldKey("lead", "routine")]; !got.Equal(now) {
+		t.Fatalf("routine wake did not record its own task: %v", got)
+	}
+}
+
 func TestSupervisionDigestDedupWindowAppliesOnlyToOrdinaryNotices(t *testing.T) {
 	ctx := context.Background()
 	st := &memStore{}

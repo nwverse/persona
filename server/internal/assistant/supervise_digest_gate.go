@@ -181,8 +181,8 @@ func (s *Service) noteDigestRoutineTodos(to string, signals []superviseSignal, n
 		b.todoTold = map[string]time.Time{}
 	}
 	for _, g := range signals {
-		if g.Todo == "" {
-			continue
+		if g.Todo == "" || g.digestAtOnce() {
+			continue // only routine facts carried by this wake start the same-to-do gap
 		}
 		key := supervisionTodoToldKey(to, g.Todo)
 		if now.After(b.todoTold[key]) {
