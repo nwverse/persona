@@ -3618,6 +3618,7 @@ its own issue.
 - Add a view-level `colorScheme` read only for drawn content that a dynamic color cannot express.
 - Web: class on the root, set before first paint, plus a `color-scheme` meta.
 - Web terminal: Terminal settings › Appearance (Match page by default, Light, Dark) gives the terminal's screen one scheme's page tokens with `[data-terminal-scheme]`, theme color and extension theme included, never a palette of its own (`docs/integrations/terminal.md` "Appearance").
+- Optional Web remote desktop viewers use a light or dark toolbar around a dark framebuffer. Connection feedback and controls stay outside the remote desktop. A new connection starts in view-only mode. Turning on keyboard and pointer input requires an explicit action, and the user can release input or disconnect from the toolbar. The operator adds the entry under the computer's Management tab through the [Guacamole extension](../../integrations/guacamole-rdp/README.md).
 
 ### 6.2 Dynamic Type
 
@@ -4012,6 +4013,17 @@ Web Inbox shows a compact caution row at the top of its list when an active sour
 The row uses the caution fill, a status message and the shared Reconnect and close controls. Reconnect opens the
 source's owning settings in one step and lets the person choose the repair. Dismissal lasts for the current visit
 and for the current outages. A recovered source clears its warning, and a later outage can surface again.
+
+## Apple visual answers and question evidence
+
+People answering a question can read its evidence inline, open it from a collapsed summary at Compact density, or
+read just the fallback at Text Only density. Apple Watch always presents the fallback as plain text alongside the
+ordinary choices. The question's evidence has no links that open pages, submission controls, or saved state changes.
+
+Native graph walkthroughs keep their step when opened full screen from a preview. Edge labels and semantic tones
+identify connections, and the active step emphasizes the relevant connections and nodes. Sortable table headers cycle
+through original, ascending, and descending order. Cell badges and semantic tones stay attached to their source rows.
+These display controls update immediately on the device.
 
 ## Extension entry lists
 
