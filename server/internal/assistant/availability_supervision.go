@@ -31,8 +31,9 @@ const (
 )
 
 // supervisionReopenWithin: a reopen this soon after an acceptance counts against it, and an acceptance younger than
-// this is not settled yet. The work stats' wrong_done uses the same day for the judge's closes.
-const supervisionReopenWithin = wrongDoneWithin
+// this is not settled yet. The work stats' wrong_done uses the same day for the judge's closes (wrongDoneWithin,
+// agents_work_wrong_done.go).
+const supervisionReopenWithin = 24 * time.Hour
 
 // Which supervisor a reviewing conversation is.
 const (
@@ -60,7 +61,7 @@ func (s *Service) supervisorRole(ctx context.Context, id string) string {
 // main conversation and the background supervisor, what their purpose is set to. Either may be "" (the launcher's
 // own default, which nothing here can name).
 func (s *Service) supervisorRuns(ctx context.Context, id, role string) (model, effort string) {
-	if c, ok := s.nodeSession(s.directionMachine(ctx, s.settings(ctx), id), id); ok {
+	if c, ok := s.nodeSession(s.directionMachineNow(ctx, id), id); ok {
 		model, effort = c.Model, c.Effort
 	}
 	if model != "" && effort != "" {
@@ -81,41 +82,26 @@ func (s *Service) supervisorRuns(ctx context.Context, id, role string) (model, e
 	return model, effort
 }
 
-// reworkedSinceAccepted is how many times the task was sent back since it was last accepted (by anyone: a
-// conversation, a task leader, the independent reviewer), the review just written counted when it is a rework and
-// passed over when it is the acceptance being recorded. Out of the ledger's reviews, of which it keeps the last 20.
-func (v Supervision) reworkedSinceAccepted() int {
-	n := 0
-	for i := len(v.Reviews) - 1; i >= 0; i-- {
-		switch r := v.Reviews[i]; {
-		case r.Verdict == reviewRework:
-			n++
-		case r.Verdict == reviewAccepted && i < len(v.Reviews)-1:
-			return n
-		}
-	}
-	return n
-}
-
-// taskReviewed records conversation self's review of task todo: verdict as written, v the task's ledger after it.
-func (s *Service) taskReviewed(ctx context.Context, self, todo, verdict string, v Supervision) {
+// taskReviewedBy records conversation self's review of task todo: verdict as written, round the task's rework rounds
+// so far in all and rework those since it was last accepted.
+func (s *Service) taskReviewedBy(ctx context.Context, self, todo, verdict string, round, rework int) {
 	role := s.supervisorRole(ctx, self)
 	model, effort := s.supervisorRuns(ctx, self, role)
-	s.reviewRecorded(todo, verdict, v, self, role, model, effort)
+	s.reviewRecorded(todo, verdict, round, rework, self, role, model, effort)
 }
 
-// leaderTaskReviewed records task leader agent lead's review of its worker task todo, by what the agent's node lists
-// it running on.
-func (s *Service) leaderTaskReviewed(lead TodoAgent, todo, verdict string, v Supervision) {
+// leaderTaskReviewedBy records the review a task leader's agent (machine's session) gave its worker task todo, by what
+// the agent's node lists it running on.
+func (s *Service) leaderTaskReviewedBy(machine, session, todo, verdict string, round, rework int) {
 	var model, effort string
-	if c, ok := s.nodeSession(lead.MachineID, lead.SessionID); ok {
+	if c, ok := s.nodeSession(machine, session); ok {
 		model, effort = c.Model, c.Effort
 	}
-	s.reviewRecorded(todo, verdict, v, lead.SessionID, supervisorTaskLeader, model, effort)
+	s.reviewRecorded(todo, verdict, round, rework, session, supervisorTaskLeader, model, effort)
 }
 
-func (s *Service) reviewRecorded(todo, verdict string, v Supervision, reviewer, role, model, effort string) {
-	detail := map[string]any{"todo": todo, "verdict": verdict, "round": v.Round, "rework_rounds": v.reworkedSinceAccepted(),
+func (s *Service) reviewRecorded(todo, verdict string, round, rework int, reviewer, role, model, effort string) {
+	detail := map[string]any{"todo": todo, "verdict": verdict, "round": round, "rework_rounds": rework,
 		"conversation": reviewer, "role": role}
 	if model != "" {
 		detail["model"] = model

@@ -288,12 +288,7 @@ func (s *Service) availConversation(k [2]string) bool {
 	if known {
 		return true
 	}
-	m, ok := s.fleetMachine(k[0])
-	if !ok {
-		return false
-	}
-	c, ok := s.nodeSession(k[0], k[1])
-	return ok && m.isAssistant(c)
+	return s.assistantCwdConversation(k[0], k[1])
 }
 
 // availTurnStarted: machine's session is seen working; newTurn: it was seen stopped before. An assistant
@@ -430,9 +425,9 @@ func (w *availWait) look(status string, began, changed bool, queued int, now tim
 	return waitOn
 }
 
-// availSeen looks at machine's session as its node lists it now (was: as it listed it before): the first change of
-// its last text after the owner's message is the reply (availWait.look).
-func (s *Service) availSeen(machine string, sess *proto.Session, was turnPrev, now time.Time) {
+// availSeen looks at machine's session as its node lists it now (wasStatus and wasText: the status and last text it
+// listed before): the first change of its last text after the owner's message is the reply (availWait.look).
+func (s *Service) availSeen(machine string, sess *proto.Session, wasStatus, wasText string, now time.Time) {
 	b := &s.availWaits
 	if b.waiting.Load() == 0 {
 		return
@@ -446,9 +441,9 @@ func (s *Service) availSeen(machine string, sess *proto.Session, was turnPrev, n
 	}
 	// A turn starting: from a known stopped turn, or, for a message to an idle conversation, from anything (it may
 	// have been resumed from offline).
-	began := sess.Status == proto.StatusWorking && was.Status != proto.StatusWorking &&
-		(wait.state == waitIdle || was.Status == proto.StatusDone || was.Status == proto.StatusIdle || was.Status == proto.StatusInterrupted)
-	what := wait.look(sess.Status, began, sess.LastText != "" && sess.LastText != was.LastText, len(sess.Queued), now)
+	began := sess.Status == proto.StatusWorking && wasStatus != proto.StatusWorking &&
+		(wait.state == waitIdle || wasStatus == proto.StatusDone || wasStatus == proto.StatusIdle || wasStatus == proto.StatusInterrupted)
+	what := wait.look(sess.Status, began, sess.LastText != "" && sess.LastText != wasText, len(sess.Queued), now)
 	if what == waitOn {
 		b.waits[k] = wait
 	} else {
@@ -836,14 +831,13 @@ func (s *Service) availabilityRoutes() {
 		if hours <= 0 || hours > 24*30 {
 			hours = 24 * 7
 		}
-		st := s.workDB()
-		if st == nil {
+		now := time.Now()
+		since := now.Add(-time.Duration(hours) * time.Hour)
+		events, ok, err := s.availWorkEvents(r.Context(), since.Add(-availMarkBefore))
+		if !ok {
 			apierr.Write(w, http.StatusServiceUnavailable, errors.New("no database"))
 			return
 		}
-		now := time.Now()
-		since := now.Add(-time.Duration(hours) * time.Hour)
-		events, err := st.WorkEvents(r.Context(), since.Add(-availMarkBefore))
 		if err != nil {
 			apierr.Write(w, http.StatusServiceUnavailable, err)
 			return

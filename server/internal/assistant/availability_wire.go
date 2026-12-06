@@ -6,6 +6,8 @@ import (
 	"slices"
 	"sync"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/db"
 )
 
 // The availability metrics' side of the root package (#24055, availability.go): what the metrics read of the rest of
@@ -185,6 +187,43 @@ func (s *Service) availabilityQueued(ctx context.Context, now time.Time) []queue
 		return cmp.Or(cmp.Compare(b.OldestSeconds, a.OldestSeconds), cmp.Compare(a.Conversation, b.Conversation))
 	})
 	return out
+}
+
+// availWorkEvents are the work events since since, oldest first; false when the assistant runs without a database.
+func (s *Service) availWorkEvents(ctx context.Context, since time.Time) ([]db.WorkEvent, bool, error) {
+	st := s.workDB()
+	if st == nil {
+		return nil, false, nil
+	}
+	events, err := st.WorkEvents(ctx, since)
+	return events, true, err
+}
+
+// reworkedSinceAccepted is how many times the task was sent back since it was last accepted (by anyone: a
+// conversation, a task leader, the independent reviewer), the review just written counted when it is a rework and
+// passed over when it is the acceptance being recorded. Out of the ledger's reviews, of which it keeps the last 20.
+func (v Supervision) reworkedSinceAccepted() int {
+	n := 0
+	for i := len(v.Reviews) - 1; i >= 0; i-- {
+		switch r := v.Reviews[i]; {
+		case r.Verdict == reviewRework:
+			n++
+		case r.Verdict == reviewAccepted && i < len(v.Reviews)-1:
+			return n
+		}
+	}
+	return n
+}
+
+// taskReviewed records conversation self's review of task todo: verdict as written, v the task's ledger after it.
+func (s *Service) taskReviewed(ctx context.Context, self, todo, verdict string, v Supervision) {
+	s.taskReviewedBy(ctx, self, todo, verdict, v.Round, v.reworkedSinceAccepted())
+}
+
+// leaderTaskReviewed records task leader agent lead's review of its worker task todo, by what the agent's node lists
+// it running on.
+func (s *Service) leaderTaskReviewed(lead TodoAgent, todo, verdict string, v Supervision) {
+	s.leaderTaskReviewedBy(lead.MachineID, lead.SessionID, todo, verdict, v.Round, v.reworkedSinceAccepted())
 }
 
 // availOpenTasks is how many tasks are open now; -1 when the to-dos are not loaded.
