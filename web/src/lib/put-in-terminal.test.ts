@@ -217,21 +217,24 @@ describe("newTabTakesLines", () => {
 // ── typing it ──
 
 describe("pasteStep", () => {
-  const ready: PasteFacts = { typing: true, wants: true, control: "active", listed: true, foreground: "zsh", lines: 1 };
+  const ready: PasteFacts = { typing: true, wants: true, control: "active", listed: true, foreground: "zsh", lines: 1, fresh: false };
 
   it("types it once the page drives a shell at its prompt", () => {
     expect(pasteStep(ready)).toBe("paste");
     expect(pasteStep({ ...ready, foreground: "bash" })).toBe("paste");
-    // a host that could not say what is in front: one line goes into the shell the page opened
-    expect(pasteStep({ ...ready, foreground: "" })).toBe("paste");
+    // a host that could not say what is in front: one line goes into a tab this press opened
+    expect(pasteStep({ ...ready, foreground: "", fresh: true })).toBe("paste");
   });
 
   it("waits for control and for the listing", () => {
     expect(pasteStep({ ...ready, typing: false, control: "starting" })).toBe("wait");
     expect(pasteStep({ ...ready, typing: false, control: "off" })).toBe("wait");
     expect(pasteStep({ ...ready, listed: false })).toBe("wait");
-    // several lines and the program not named yet: a later read may
-    expect(pasteStep({ ...ready, foreground: "", lines: 2 })).toBe("wait");
+    // the program not named yet: a later read may (a shell that was there before is never taken on trust, nor several
+    // lines in a new tab)
+    expect(pasteStep({ ...ready, foreground: "" })).toBe("wait");
+    expect(pasteStep({ ...ready, foreground: undefined })).toBe("wait");
+    expect(pasteStep({ ...ready, foreground: "", lines: 2, fresh: true })).toBe("wait");
   });
 
   it("copies instead when it cannot drive the shell", () => {

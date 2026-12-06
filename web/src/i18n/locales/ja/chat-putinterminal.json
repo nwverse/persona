@@ -18,7 +18,10 @@
   "why_watching": "このページは {tab} を表示しているだけです。",
   "why_program": "{tab} で {program} が実行中です。",
   "why_lines": "このコマンドは複数行あり、{tab} のシェルでは届いた行から実行されるおそれがあります。",
-  "why_timeout": "{computer} の {tab} の準備が間に合いませんでした。",
+  "why_timeout": "{computer} のターミナルの準備が間に合いませんでした。",
+  "why_gone": "{computer} のそのターミナルは閉じられました。",
+  "why_offline": "{computer} はオフラインです。",
+  "why_unreachable": "{computer} のターミナルに接続できませんでした。",
   "copied_instead": "{why}代わりにコマンドをコピーしました。準備ができたら貼り付けてください。",
   "copy_instead": "{why}コマンドをコピーして、ご自分で貼り付けてください。"
 }

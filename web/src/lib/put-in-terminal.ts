@@ -186,6 +186,8 @@ export interface PasteFacts {
   listed: boolean;
   foreground?: string;
   lines: number;
+  /** The terminal is a tab this press opened, whose shell has had no time to run anything else. */
+  fresh: boolean;
 }
 
 export type PasteStep =
@@ -196,9 +198,11 @@ export type PasteStep =
   | { copy: "busy" | "watching" | "program" | "lines"; program?: string };
 
 /**
- * What the Terminal page does with the command waiting for the shell on screen, as its feed and listing say now. It never
- * types into anything but a shell at its prompt, and several lines only into zsh or fish; it waits while the hub is still
- * answering or the listing has not named the shell yet (the page gives up after a while: PASTE_WAIT_MS).
+ * What the Terminal page does with the command waiting for the shell on screen, as its feed and listing say now. It types
+ * only into a shell at its prompt, and several lines only into zsh or fish. A host that cannot say what is in front is
+ * trusted for one line in a tab this press just opened (it starts a shell), never for a shell that was there before. It
+ * waits while the hub is still answering or the listing has not named the shell yet; the command is copied instead once
+ * PASTE_WAIT_MS pass (lib/pending-paste.ts).
  */
 export function pasteStep(f: PasteFacts): PasteStep {
   if (f.control === "busy") return { copy: "busy" };
@@ -206,9 +210,7 @@ export function pasteStep(f: PasteFacts): PasteStep {
   if (!f.listed) return "wait";
   const program = programOf(f.foreground);
   if (program && !SHELLS.has(program)) return { copy: "program", program };
-  if (f.lines > 1 && !LINES_SHELLS.has(program)) return program ? { copy: "lines" } : "wait"; // a later read may name it
+  if (!program && (!f.fresh || f.lines > 1)) return "wait"; // a later read may name it
+  if (f.lines > 1 && !LINES_SHELLS.has(program)) return { copy: "lines" };
   return f.typing ? "paste" : "wait";
 }
-
-/** How long the Terminal page waits to type a command before it copies it instead. */
-export const PASTE_WAIT_MS = 15_000;

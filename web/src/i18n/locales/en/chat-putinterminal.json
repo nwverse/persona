@@ -18,7 +18,10 @@
   "why_watching": "This page only watches {tab}.",
   "why_program": "{program} is running in {tab}.",
   "why_lines": "This command has several lines, and the shell in {tab} might run each one as it arrives.",
-  "why_timeout": "{tab} on {computer} wasn't ready in time.",
+  "why_timeout": "The terminal on {computer} wasn't ready in time.",
+  "why_gone": "That terminal on {computer} was closed.",
+  "why_offline": "{computer} is offline.",
+  "why_unreachable": "Couldn't reach the terminal on {computer}.",
   "copied_instead": "{why} The command was copied instead; paste it when you're ready.",
   "copy_instead": "{why} Copy the command to paste it yourself."
 }

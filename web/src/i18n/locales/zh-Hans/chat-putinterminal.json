@@ -18,7 +18,10 @@
   "why_watching": "这个页面只在查看 {tab}。",
   "why_program": "{tab} 里正在运行 {program}。",
   "why_lines": "这条命令有多行，{tab} 里的 shell 可能会收到一行就运行一行。",
-  "why_timeout": "{computer} 上的 {tab} 没能及时准备好。",
+  "why_timeout": "{computer} 上的终端没能及时准备好。",
+  "why_gone": "{computer} 上的那个终端已经关闭。",
+  "why_offline": "{computer} 已离线。",
+  "why_unreachable": "连不上 {computer} 上的终端。",
   "copied_instead": "{why}已改为复制这条命令，准备好后自己粘贴。",
   "copy_instead": "{why}可以复制这条命令，自己粘贴。"
 }

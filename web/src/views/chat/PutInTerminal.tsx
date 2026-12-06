@@ -33,9 +33,10 @@ type Say =
   | { kind: "offline" | "unable" | "unable_outdated" | "lines"; computer: string }
   | { kind: "failed"; computer: string; error: string; retry: () => void };
 
-/** The command goes to `/shell/<mid>/<id>`, where the Terminal page types it once it has control of the shell. */
-function hand(mid: string, id: string, put: { text: string; lines: number }) {
-  setPendingPaste({ mid, id, text: put.text, lines: put.lines, at: Date.now() });
+/** The command goes to `/shell/<mid>/<id>`, where the Terminal page types it once it has control of the shell; `fresh`:
+ *  a tab this press opened. */
+function hand(mid: string, id: string, computer: string, fresh: boolean, put: { text: string; lines: number }) {
+  setPendingPaste({ mid, id, text: put.text, lines: put.lines, computer, fresh });
   navigate({ name: "shell", mid, id });
 }
 
@@ -84,10 +85,10 @@ export function PutInTerminal({ chat, text, lang, notice }: CodeTerminalProps) {
       const res = await api<{ terminal: string }>(`/machines/${enc(mid)}/panes`, { method: "POST", json: { home: true, reuse: false, ...(cwd && { cwd }) } });
       // the user went elsewhere meanwhile: the page is not taken from them; the shell waits for a tap
       if (!alive.current || location.pathname + location.search !== at) {
-        toast(t("chat-putinterminal.ready", { computer: name(mid) }), "info", { label: t("chat-putinterminal.open"), run: () => hand(mid, res.terminal, put) });
+        toast(t("chat-putinterminal.ready", { computer: name(mid) }), "info", { label: t("chat-putinterminal.open"), run: () => hand(mid, res.terminal, name(mid), true, put) });
         return;
       }
-      hand(mid, res.terminal, put);
+      hand(mid, res.terminal, name(mid), true, put);
     } catch (e) {
       if (!alive.current) return;
       if (e instanceof ApiError && e.status === 409 && e.body.code === "node_outdated") setSay({ kind: "unable_outdated", computer: name(mid) });
@@ -119,7 +120,7 @@ export function PutInTerminal({ chat, text, lang, notice }: CodeTerminalProps) {
     const target = putTarget({ chat: { assistant: chat.assistant, mid: chat.mid, cwd }, computers, listings, recency: readRecency(), lines: put.lines });
     switch (target.kind) {
       case "shell":
-        return hand(target.mid, target.id, put);
+        return hand(target.mid, target.id, name(target.mid), false, put);
       case "tab":
         return void openTab(target.mid, target.cwd, put);
       case "choose":

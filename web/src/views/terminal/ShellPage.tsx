@@ -225,7 +225,7 @@ export function ShellPage({ route, onToggleSidebar }: { route: ShellRoute; onTog
   const [slot, setSlot] = useState<HTMLElement | null>(null);
   // a command Put in terminal brought from a chat is typed into the shell on screen (without Enter)
   const [feed, setFeed] = useState<TerminalFeed | null>(null);
-  usePendingPaste({ shown, feed, data: shown ? listing[shown.mid]?.data : undefined, computer: shown ? machineWithHub(shown.mid, all) : "", touch: !fine });
+  usePendingPaste({ route, resolution: r, feed, data: route.mid ? listing[route.mid]?.data : undefined, touch: !fine });
 
   // ── My terminals: the strip, and each tab's menu (rename, close) ──
   const listed = useMemo(() => (mid ? homeShells(listing[mid]?.data) : []), [mid, listing]);

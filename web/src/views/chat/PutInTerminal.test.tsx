@@ -156,7 +156,7 @@ describe("pressed", () => {
     await press();
     expect(env.posts).toEqual([{ path: "/machines/a/panes", json: { home: true, reuse: false, cwd: "/home/me/app" } }]);
     expect(env.routes).toEqual([{ name: "shell", mid: "a", id: "pane:w9:p7" }]);
-    expect(pendingPasteFor("a", "pane:w9:p7")).toMatchObject({ text: "npm test", lines: 1 });
+    expect(pendingPasteFor("a", "pane:w9:p7")).toMatchObject({ text: "npm test", lines: 1, computer: "Server", fresh: true });
   });
 
   it("works after React's development double mount (StrictMode)", async () => {
@@ -172,7 +172,7 @@ describe("pressed", () => {
     await press();
     expect(env.posts).toEqual([]);
     expect(env.routes).toEqual([{ name: "shell", mid: "a", id: "pane:w9:p2" }]);
-    expect(pendingPasteFor("a", "pane:w9:p2")).toMatchObject({ text: "git pull\ngit status", lines: 2 });
+    expect(pendingPasteFor("a", "pane:w9:p2")).toMatchObject({ text: "git pull\ngit status", lines: 2, computer: "Server", fresh: false });
   });
 
   it("with several computers and none used here yet, it points to the Terminal page instead of asking", async () => {
