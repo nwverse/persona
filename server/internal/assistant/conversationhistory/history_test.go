@@ -177,7 +177,8 @@ func TestRunMergesHistoryDedupAndVisibility(t *testing.T) {
 	}
 	res := conversationhistory.Run(context.Background(), conversationhistory.Options{
 		Since: since, Limit: 50, Machines: []string{"m1"}, Canonical: func(m string) string { return m },
-		Call: call, Now: func() time.Time { return now },
+		IncludeArchived: true,
+		Call:            call, Now: func() time.Time { return now },
 		IsGuest: func(ctx context.Context, machine, id string) bool { return id == "guest" },
 		Hidden:  func(ctx context.Context, c proto.Session) bool { return c.SessionID == "hidden" },
 	}, live)
@@ -274,6 +275,123 @@ func TestFetchMachinePagesWithCursorAndToleratesFailure(t *testing.T) {
 		return wantErr
 	}, "m1", now, now); !errors.Is(err, wantErr) {
 		t.Fatalf("fetch error = %v, want %v", err, wantErr)
+	}
+}
+
+func TestRunArchiveContractAndManagerMarks(t *testing.T) {
+	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	since := now.Add(-30 * 24 * time.Hour)
+	historyRows := []sessionhistory.Row{
+		// Node says archived (Codex archived_sessions).
+		{Session: proto.Session{SessionID: "node-archived", Archived: true, UpdatedAt: now.Add(-20 * 24 * time.Hour)}},
+		// Node says not archived, but the manager ledger marks it (Persona archive of an old Claude/Agy chat).
+		{Session: proto.Session{SessionID: "manager-archived", Archived: false, UpdatedAt: now.Add(-20 * 24 * time.Hour)}},
+		// Ordinary old conversation.
+		{Session: proto.Session{SessionID: "plain-old", UpdatedAt: now.Add(-20 * 24 * time.Hour)}},
+	}
+	call := func(ctx context.Context, machine, method string, params, out any) error {
+		ans := out.(*sessionhistory.Answer)
+		ans.Rows = historyRows
+		return nil
+	}
+	opts := conversationhistory.Options{
+		Since: since, Limit: 50, Machines: []string{"m1"}, Canonical: func(m string) string { return m },
+		Call: call, Now: func() time.Time { return now },
+		IsArchived: func(id string) bool { return id == "manager-archived" },
+	}
+
+	// include_archived=false with an old since must not leak any archived history row.
+	hidden := conversationhistory.Run(context.Background(), opts, nil)
+	var hiddenIDs []string
+	for _, it := range hidden.Items {
+		hiddenIDs = append(hiddenIDs, it.ID)
+	}
+	if containsID(hiddenIDs, "node-archived") || containsID(hiddenIDs, "manager-archived") {
+		t.Fatalf("archived rows leaked with include_archived=false: %v", hiddenIDs)
+	}
+	if !containsID(hiddenIDs, "plain-old") {
+		t.Fatalf("ordinary old row missing: %v", hiddenIDs)
+	}
+
+	// include_archived=true keeps both and inherits the manager archive mark on the wire.
+	opts.IncludeArchived = true
+	shown := conversationhistory.Run(context.Background(), opts, nil)
+	byID := map[string]assistantConversationStub{}
+	for _, it := range shown.Items {
+		byID[it.ID] = assistantConversationStub{Archived: it.Archived}
+	}
+	if !byID["node-archived"].Archived {
+		t.Error("node-archived must stay archived")
+	}
+	if !byID["manager-archived"].Archived {
+		t.Error("the manager IsArchived ledger mark must overlay the history row")
+	}
+}
+
+type assistantConversationStub struct{ Archived bool }
+
+func TestFindFromLiveAndHistoryWithVisibility(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	live := []proto.Session{{SessionID: "live-one", MachineID: "m1", Title: "Live", UpdatedAt: now.Add(-time.Hour)}}
+	opts := conversationhistory.Options{
+		IncludeArchived: true, Machines: []string{"m1"}, Canonical: func(m string) string { return m },
+		Now: func() time.Time { return now },
+	}
+	// Live hit: no node call needed.
+	opts.Call = func(ctx context.Context, machine, method string, params, out any) error {
+		t.Fatal("Find must not page history when the id is in the live list")
+		return nil
+	}
+	c, err := conversationhistory.Find(ctx, opts, live, "live-one")
+	if err != nil || c == nil || c.MachineID != "m1" {
+		t.Fatalf("live Find = %v, %v", c, err)
+	}
+
+	// History hit for an old archived Codex conversation.
+	opts.Call = func(ctx context.Context, machine, method string, params, out any) error {
+		ans := out.(*sessionhistory.Answer)
+		ans.Rows = []sessionhistory.Row{
+			{Session: proto.Session{SessionID: "old-codex-arch", MachineID: machine, Archived: true, UpdatedAt: now.Add(-30 * 24 * time.Hour)}},
+			{Session: proto.Session{SessionID: "other", UpdatedAt: now.Add(-30 * 24 * time.Hour)}},
+		}
+		return nil
+	}
+	c, err = conversationhistory.Find(ctx, opts, live, "old-codex-arch")
+	if err != nil || c == nil {
+		t.Fatalf("history Find = %v, %v", c, err)
+	}
+	if c.MachineID != "m1" || !c.Archived {
+		t.Fatalf("found row wrong: %+v", c)
+	}
+
+	// Missing id → ErrNotFound.
+	_, err = conversationhistory.Find(ctx, opts, live, "does-not-exist")
+	if !errors.Is(err, conversationhistory.ErrNotFound) {
+		t.Fatalf("missing Find error = %v, want ErrNotFound", err)
+	}
+
+	// Guest row is refused even when history returns it.
+	opts.IsGuest = func(ctx context.Context, machine, id string) bool { return id == "guest-x" }
+	opts.Call = func(ctx context.Context, machine, method string, params, out any) error {
+		ans := out.(*sessionhistory.Answer)
+		ans.Rows = []sessionhistory.Row{{Session: proto.Session{SessionID: "guest-x", UpdatedAt: now.Add(-30 * 24 * time.Hour)}}}
+		return nil
+	}
+	if _, err := conversationhistory.Find(ctx, opts, nil, "guest-x"); !errors.Is(err, conversationhistory.ErrNotFound) {
+		t.Fatalf("guest Find error = %v, want ErrNotFound", err)
+	}
+
+	// Manager deletion ledger refuses the row.
+	opts.IsGuest = nil
+	opts.IsDeleted = func(ctx context.Context, machine, id string) bool { return id == "deleted-x" }
+	opts.Call = func(ctx context.Context, machine, method string, params, out any) error {
+		ans := out.(*sessionhistory.Answer)
+		ans.Rows = []sessionhistory.Row{{Session: proto.Session{SessionID: "deleted-x", UpdatedAt: now.Add(-30 * 24 * time.Hour)}}}
+		return nil
+	}
+	if _, err := conversationhistory.Find(ctx, opts, nil, "deleted-x"); !errors.Is(err, conversationhistory.ErrNotFound) {
+		t.Fatalf("deleted Find error = %v, want ErrNotFound", err)
 	}
 }
 

@@ -202,36 +202,40 @@ func (s *Service) extensionConversations(ctx context.Context, p assistantwire.As
 	// The live inventory is bounded by the node's 7-day / 100-conversation offline caps and skips Codex's
 	// archived_sessions; conversationhistory adds the node's assistant history window for older or archived
 	// requests and owns the wire mapping, sort and offset paging (the assistant root ratchet stays closed).
-	here := s.settings(ctx)
-	machines := []string{here.MachineID}
-	primaryCanon := s.canonical(here.MachineID)
-	for _, mid := range s.assistantMachines(ctx, here) {
-		if canon := s.canonical(mid); canon != "" && canon != primaryCanon {
-			machines = append(machines, mid)
-		}
-	}
-	origins, _ := s.conversationOrigins()
-	res := conversationhistory.Run(ctx, conversationhistory.Options{
-		Since: since, Until: until, Limit: p.Limit, Offset: p.Offset,
-		IncludeArchived: p.IncludeArchived, Main: main, Machines: machines,
-		Canonical: s.canonical, Call: s.call, Now: time.Now,
-		IsGuest: func(ctx context.Context, machine, id string) bool { return s.isGuest(ctx, machine, id) },
-		Hidden:  func(ctx context.Context, c proto.Session) bool { return s.extensionHidesConversation(ctx, c) },
-		Origins: func(id string) (string, bool) {
-			if o, ok := origins[id]; ok {
-				return o.origin, true
-			}
-			return "", false
-		},
-		StartedAt: func(id string) (time.Time, bool) {
-			_, started := s.titleOf(id)
-			return started, !started.IsZero()
-		},
-	}, list)
+	opts := s.conversationHistoryOptions(ctx, p.IncludeArchived)
+	opts.Since, opts.Until, opts.Limit, opts.Offset, opts.Main = since, until, p.Limit, p.Offset, main
+	res := conversationhistory.Run(ctx, opts, list)
 	out.Total = res.Total
 	out.NextOffset = res.NextOffset
 	out.Items = res.Items
 	return out, nil
+}
+
+// conversationHistoryOptions builds the injected callbacks the conversationhistory package needs from the
+// Service's live state; keeping them here avoids an import cycle on root-package origin types.
+func (s *Service) conversationHistoryOptions(ctx context.Context, includeArchived bool) conversationhistory.Options {
+	here := s.settings(ctx)
+	machines := []string{here.MachineID}
+	primary := s.canonical(here.MachineID)
+	for _, mid := range s.assistantMachines(ctx, here) {
+		if canon := s.canonical(mid); canon != "" && canon != primary {
+			machines = append(machines, mid)
+		}
+	}
+	origins, _ := s.conversationOrigins()
+	return conversationhistory.Options{
+		IncludeArchived: includeArchived, Main: here.Main, Machines: machines,
+		Canonical: s.canonical, Call: s.call, Now: time.Now,
+		IsGuest:    func(ctx context.Context, machine, id string) bool { return s.isGuest(ctx, machine, id) },
+		Hidden:     func(ctx context.Context, c proto.Session) bool { return s.extensionHidesConversation(ctx, c) },
+		IsArchived: s.isArchived,
+		IsDeleted: func(ctx context.Context, machine, id string) bool {
+			_, ok, err := s.deletedConversation(ctx, machine, id)
+			return err == nil && ok
+		},
+		Origins:   func(id string) (string, bool) { o, ok := origins[id]; return o.origin, ok },
+		StartedAt: func(id string) (time.Time, bool) { _, t := s.titleOf(id); return t, !t.IsZero() },
+	}
 }
 
 // ownTitle is the conversation's title, "" while it has none (the node then gives the directory's name or Claude
@@ -272,14 +276,10 @@ func (s *Service) extensionMessages(ctx context.Context, p assistantwire.Assista
 	if err != nil {
 		return out, err
 	}
-	var c *proto.Session
-	for i := range list {
-		if list[i].SessionID == p.ID {
-			c = &list[i]
-			break
-		}
-	}
-	if c == nil {
+	// Find covers the live inventory plus the B4 history window, so conversations older than the live cap or
+	// in Codex archived_sessions are still readable through assistant.messages.
+	c, err := conversationhistory.Find(ctx, s.conversationHistoryOptions(ctx, true), list, p.ID)
+	if err != nil {
 		return out, &rpc.Error{Code: assistantwire.CodeConversationNotFound, Message: m + ": no conversation " + p.ID + " in the assistant's own space"}
 	}
 	after := 0

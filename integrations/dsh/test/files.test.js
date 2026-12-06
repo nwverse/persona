@@ -251,6 +251,23 @@ test('dsh-files history reports complete=false when disk enumeration fails', asy
   assert.deepEqual(page.rows, [])
 })
 
+test('dsh-files history does not fabricate a current timestamp for a row with no real disk time', async (t) => {
+  const now = Date.parse('2026-12-06T12:00:00Z')
+  const day = 86_400_000
+  const { n, st, rt } = await setup(t)
+  // No usable mtime (NaN) and an out-of-range createdAt: the row has zero real time.
+  st.add('session-no-time', { createdAt: 1e20 }, [], Number.NaN)
+  st.add('session-good', {}, [], now - 2 * day)
+  rt.start()
+  await n.ready
+  const page = await n.peer.call('sessions.history', {
+    since: new Date(now - 60 * day).toISOString(), until: new Date(now + day).toISOString(), limit: 200,
+  })
+  assert.deepEqual(page.rows.map((r) => r.session_id), ['session-good'],
+    'a zero-time history row must not be stamped with now() and leak into the window')
+  assert.equal(page.complete, true)
+})
+
 test('dsh-files history pages with a cursor and clamps the limit through the shared helper', async (t) => {
   const now = Date.parse('2026-12-06T12:00:00Z')
   const day = 86_400_000

@@ -1,11 +1,13 @@
 // Package conversationhistory extends the assistant.conversations read with the node's full session-history
 // window (runtime coverage audit B4, wave 1). The root assistant package's live inventory is bounded by the
 // node's 7-day / 100-quiet-conversation offline caps (and Codex's archived_sessions were hard-skipped), so an
-// extension scanning an older period or asking for archived conversations could not see them. This package asks
-// each assistant machine's node for sessions.history with assistant:true (the node's uncapped Claude/Codex
-// assistant scans and the assistant-classified rows of history-capable runtimes), merges those rows with the
-// decorated live inventory by canonical machine + session id (live rows win, they carry the manager's titles and
-// archive/origin marks), and applies the same window, ordering and offset pagination the RPC always had.
+// extension scanning an older period or asking for archived conversations could not see them — and, before
+// Find, assistant.messages could not read them either. This package asks each assistant machine's node for
+// sessions.history with assistant:true (the node's uncapped Claude/Codex assistant scans and the
+// assistant-classified rows of history-capable runtimes), merges those rows with the decorated live inventory
+// by canonical machine + session id (live rows win, they carry the manager's titles and archive/origin marks),
+// applies the manager's archive/deletion ledgers and the include_archived contract, and provides Find for the
+// assistant.messages lookup.
 //
 // The package is pure orchestration over injected callbacks so the root package's line ratchet stays closed: no
 // new state or Service field lives here.
@@ -15,6 +17,7 @@ package conversationhistory
 
 import (
 	"context"
+	"errors"
 	"path"
 	"slices"
 	"strings"
@@ -30,12 +33,15 @@ import (
 // the kept sessions). A since older than that, or any request for archived records, needs the history scan.
 const LiveWindow = 7 * 24 * time.Hour
 
-// maxHistoryPages bounds how many cursor pages one machine's assistant history is read for one RPC.
+// maxHistoryPages bounds how many cursor pages one machine's assistant history is read for one RPC/Find.
 const maxHistoryPages = 20
 
 // DefaultOrigin is what the wire reports when neither the session nor the manager's origin book knows the
 // origin (the root RPC used the same OriginUser constant, "user").
 const DefaultOrigin = "user"
+
+// ErrNotFound is returned by Find when neither the live list nor the node history window contains the id.
+var ErrNotFound = errors.New("conversationhistory: conversation not found")
 
 // CallFunc is the assistant Service's node call (Service.call), injected to keep this package independent of
 // the root package.
@@ -60,6 +66,11 @@ type Options struct {
 	IsGuest func(ctx context.Context, machine, sessionID string) bool
 	// Hidden reports a conversation the reading extension may not see (Service.extensionHidesConversation).
 	Hidden func(ctx context.Context, c proto.Session) bool
+	// IsArchived reports the manager's archive ledger (Service.isArchived), which can mark a conversation the
+	// node row does not carry as archived.
+	IsArchived func(sessionID string) bool
+	// IsDeleted reports the manager's logical-deletion ledger (Service.deletedConversation).
+	IsDeleted func(ctx context.Context, machine, sessionID string) bool
 	// Origins overlays the manager's rich origin book (Service.conversationOrigins).
 	Origins func(sessionID string) (origin string, ok bool)
 	// StartedAt returns when the manager knows the conversation began (Service.titleOf's started time).
@@ -84,19 +95,53 @@ func NeedsScan(since time.Time, includeArchived bool, now time.Time) bool {
 	return since.Before(now.Add(-LiveWindow))
 }
 
-// Run merges the live list with the node history window when needed and returns the paged wire result. The live
-// slice is never modified.
-func Run(ctx context.Context, o Options, live []proto.Session) Result {
-	merged := make([]proto.Session, 0, len(live))
-	merged = append(merged, live...)
-	canon := o.Canonical
+// canonicalKey is the dedup key within one read.
+func canonicalKey(canon func(string) string, machine, id string) string {
 	if canon == nil {
 		canon = func(m string) string { return m }
 	}
+	return canon(machine) + "\x00" + id
+}
+
+// overlayManagerState applies the manager's archive ledger to a node/live row. A node row already carrying
+// archived wins; the ledger only adds the mark.
+func overlayManagerState(o Options, c proto.Session) proto.Session {
+	if !c.Archived && o.IsArchived != nil && o.IsArchived(c.SessionID) {
+		c.Archived = true
+	}
+	return c
+}
+
+// historyRowAllowed applies the visibility, deletion and archive contract to a row fetched from node history.
+// It returns the (possibly archive-overlaid) row and whether it may enter the merged list.
+func historyRowAllowed(ctx context.Context, o Options, machine string, c proto.Session) (proto.Session, bool) {
+	if c.IsDeleted() {
+		return c, false
+	}
+	if o.IsDeleted != nil && o.IsDeleted(ctx, machine, c.SessionID) {
+		return c, false
+	}
+	if o.IsGuest != nil && o.IsGuest(ctx, machine, c.SessionID) {
+		return c, false
+	}
+	if o.Hidden != nil && o.Hidden(ctx, c) {
+		return c, false
+	}
+	c = overlayManagerState(o, c)
+	if c.Archived && !o.IncludeArchived {
+		return c, false
+	}
+	return c, true
+}
+
+// Run merges the live list with the node history window when needed and returns the paged wire result. The live
+// slice is never modified; live rows already passed ownConversations' deletion/guest/hidden/archive filters.
+func Run(ctx context.Context, o Options, live []proto.Session) Result {
+	merged := make([]proto.Session, 0, len(live))
+	merged = append(merged, live...)
 	seen := make(map[string]bool, len(merged))
-	keyOf := func(machine, id string) string { return canon(machine) + "\x00" + id }
 	for _, c := range merged {
-		seen[keyOf(c.MachineID, c.SessionID)] = true
+		seen[canonicalKey(o.Canonical, c.MachineID, c.SessionID)] = true
 	}
 	if o.Call != nil && NeedsScan(o.Since, o.IncludeArchived, nowOr(o.Now)) {
 		for _, machine := range o.Machines {
@@ -110,29 +155,60 @@ func Run(ctx context.Context, o Options, live []proto.Session) Result {
 			for _, r := range rows {
 				c := r.Session
 				c.MachineID = machine
-				if c.IsDeleted() {
+				allowed, ok := historyRowAllowed(ctx, o, machine, c)
+				if !ok {
 					continue
 				}
-				if o.IsGuest != nil && o.IsGuest(ctx, machine, c.SessionID) {
-					continue
-				}
-				if o.Hidden != nil && o.Hidden(ctx, c) {
-					continue
-				}
-				key := keyOf(machine, c.SessionID)
+				key := canonicalKey(o.Canonical, machine, c.SessionID)
 				if seen[key] {
 					continue // the decorated live row wins (titles, archive and origin marks)
 				}
 				seen[key] = true
-				merged = append(merged, c)
+				merged = append(merged, allowed)
 			}
 		}
 	}
 	return Page(o, merged)
 }
 
+// Find locates one conversation for assistant.messages: first in the decorated live list (which the messages
+// path loads with includeArchived), then by paging each machine's assistant history over the full window. The
+// returned session carries the machine id the items call must use. The same deletion/guest/hidden/archive
+// checks as Run apply; the messages path always reads archived conversations (Options.IncludeArchived is set
+// by the caller).
+func Find(ctx context.Context, o Options, live []proto.Session, id string) (*proto.Session, error) {
+	for i := range live {
+		if live[i].SessionID == id {
+			c := overlayManagerState(o, live[i])
+			return &c, nil
+		}
+	}
+	if o.Call == nil {
+		return nil, ErrNotFound
+	}
+	for _, machine := range o.Machines {
+		rows, err := FetchMachine(ctx, o.Call, machine, time.Time{}, time.Time{})
+		if err != nil {
+			continue
+		}
+		for _, r := range rows {
+			if r.Session.SessionID != id {
+				continue
+			}
+			c := r.Session
+			c.MachineID = machine
+			allowed, ok := historyRowAllowed(ctx, o, machine, c)
+			if !ok {
+				return nil, ErrNotFound
+			}
+			return &allowed, nil
+		}
+	}
+	return nil, ErrNotFound
+}
+
 // FetchMachine pages one machine's assistant history (sessions.history with assistant:true) until the cursor is
-// exhausted or maxHistoryPages is reached.
+// exhausted or maxHistoryPages is reached. A zero since means the node's year-zero start (the full catalog).
 func FetchMachine(ctx context.Context, call CallFunc, machine string, since, until time.Time) ([]sessionhistory.Row, error) {
 	var rows []sessionhistory.Row
 	cursor := ""
