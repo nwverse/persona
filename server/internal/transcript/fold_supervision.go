@@ -158,11 +158,12 @@ func silentSupervisionFinish(toolName string, result proto.Item) bool {
 // matching the exact full legacy format. Any unrecognized, mixed, or owner-bound result returns
 // false (fail-closed, staying user-visible).
 func internalAskEscalateResult(result proto.Item) bool {
-	body := strings.TrimSpace(StripToolResultTimestampHeaders(result.Text))
-	if strings.HasPrefix(body, "{") || strings.HasPrefix(body, "[") {
-		return parseInternalAskEscalateJSON(body)
+	raw := StripToolResultTimestampHeaders(result.Text)
+	trimmed := strings.TrimSpace(raw)
+	if strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[") {
+		return parseInternalAskEscalateJSON(trimmed)
 	}
-	return legacyStandaloneChainEscalateRe.MatchString(body) || legacySpaceChainEscalateRe.MatchString(body)
+	return legacyStandaloneChainEscalateRe.MatchString(raw) || legacySpaceChainEscalateRe.MatchString(raw)
 }
 
 func parseInternalAskEscalateJSON(body string) bool {
