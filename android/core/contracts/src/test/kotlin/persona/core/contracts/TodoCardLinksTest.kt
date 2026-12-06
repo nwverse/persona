@@ -3,6 +3,7 @@ package persona.core.contracts
 import kotlinx.serialization.encodeToString
 import org.junit.Assert.*
 import org.junit.Test
+import persona.core.contracts.generated.TodoCardLinkKind
 
 class TodoCardLinksTest {
     private val list = """[{"label":"Search","url":"https://example.com/search"},{"label":"API","url":"https://example.com/api"}]"""
@@ -25,6 +26,13 @@ class TodoCardLinksTest {
         val row = item.brief!!.accept.single()
         assertEquals(listOf("Search", "API"), row.links!!.map { it.label })
         assertEquals("https://example.com/legacy", row.evidenceLink)
+    }
+
+    @Test fun storedBriefsParseKnownAndUnknownLinkKindsWithoutLosingTheRawValue() {
+        val item = JsonCodec.decodeFromString<FeedItem>("""{"id":"brief-review","kind":"brief","body":{"accept":[{"id":"task","links":[{"label":"Report","url":"https://example.com/report","kind":"report"},{"label":"Pull request","url":"https://example.com/pr","kind":"pr"}]}]}}""")
+        val links = item.brief!!.accept.single().links!!
+        assertEquals(TodoCardLinkKind.Report, links[0].kind)
+        assertEquals(TodoCardLinkKind.Unknown("pr"), links[1].kind)
     }
 
     @Test fun oldHubsKeepTheirSingleUrlAndOptionalListAbsent() {

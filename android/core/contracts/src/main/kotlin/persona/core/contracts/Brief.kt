@@ -1,6 +1,7 @@
 package persona.core.contracts
 
 import persona.core.contracts.generated.TodoCardLink
+import persona.core.contracts.generated.TodoCardLinkKind
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
@@ -123,7 +124,8 @@ private fun briefRow(body: JsonObject): BriefRow? {
         body.text("evidence_link"), (body["links"] as? JsonArray)?.mapNotNull { raw ->
             val link = raw as? JsonObject ?: return@mapNotNull null
             val url = link.text("url") ?: return@mapNotNull null
-            TodoCardLink(label = link.text("label").orEmpty(), url = url, kind = link.text("kind"))
+            TodoCardLink(label = link.text("label").orEmpty(), url = url,
+                kind = link.text("kind")?.let(TodoCardLinkKind::of))
         })
 }
 
