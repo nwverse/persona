@@ -7,7 +7,7 @@
 // automatically scoped to the active direction) or Specific Task Mode (Core TaskDetailView).
 import { useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties } from "react";
 import type { TasksPageSlotProps } from "../../core/module-host";
-import { getCachedTaskDetail, taskCompositeKey, type TaskSummary } from "../../features/tasks";
+import { getCachedTaskDetail, taskCompositeKey, taskIdleCue, type TaskSummary } from "../../features/tasks";
 import { t } from "../../i18n";
 import { credentialOwner, errorText, subscribeCredentialOwner } from "../../lib/api";
 import { navigate } from "../../lib/router";
@@ -224,6 +224,7 @@ export function TaskWorkspaceBoard({
   const [liveMergeTrainCount, setLiveMergeTrainCount] = useState<number | null>(null);
 
   const filterWrapRef = useRef<HTMLDivElement>(null);
+  const filterPopoverRef = useRef<HTMLDivElement>(null);
   const doneFoldRef = useRef<HTMLDivElement>(null);
   const splitContainerRef = useRef<HTMLElement | null>(null);
   const splitPaneId = useId();
@@ -300,9 +301,9 @@ export function TaskWorkspaceBoard({
   useEffect(() => {
     if (!filterOpen) return;
     const onPointerDown = (e: MouseEvent) => {
-      if (filterWrapRef.current && !filterWrapRef.current.contains(e.target as Node)) {
-        setFilterOpen(false);
-      }
+      const target = e.target as Node;
+      if (filterWrapRef.current?.contains(target) || filterPopoverRef.current?.contains(target)) return;
+      setFilterOpen(false);
     };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
@@ -557,6 +558,7 @@ export function TaskWorkspaceBoard({
           manager: summary?.manager || cachedDetail?.manager || hydrated?.manager || manager,
           updatedAt: summary?.updated_at || cachedDetail?.updated_at || hydrated?.updated_at,
           waitReason: summary?.wait?.reason?.trim() || hydrated?.waitReason?.trim() || "",
+          idleCue: closed ? undefined : taskIdleCue(summary),
           hasPendingDecision: pendingDecisionByTask.has(id),
           direction: directionByTask.get(id),
           repos: reposByTask.get(id) ?? [],
@@ -1001,7 +1003,9 @@ export function TaskWorkspaceBoard({
       ? { text: t("task-workspace.pending_decision"), tone: "attention" as const }
       : task.waitReason
         ? { text: task.waitReason, tone: "muted" as const }
-        : null;
+        : task.idleCue
+          ? { text: task.idleCue, tone: "muted" as const }
+          : null;
     const hasLine2 = Boolean(line2Cue || showParentHint || showDirectionTag || showCollapsedNeedsYou);
 
     return (
@@ -1466,7 +1470,7 @@ export function TaskWorkspaceBoard({
             {/* Clean single-row toolbar: Search + Grouping switch + Compact Filter popover */}
             {!unavailable && (
               <div className="tw-toolbar" data-testid="tw-toolbar">
-                <div className="flex items-center gap-1.5">
+                <div className="relative flex items-center gap-1.5">
                   <SearchField
                     tone="inset"
                     size="sm"
@@ -1529,154 +1533,156 @@ export function TaskWorkspaceBoard({
                         className="tw-filter-badge"
                       />
                     )}
-                    {filterOpen && (
-                      <div
-                        role="dialog"
-                        aria-label={t("task-workspace.filters_label")}
-                        data-testid="tw-filter-popover"
-                        className="tw-filter-popover"
-                      >
-                        <div className="flex flex-col gap-2">
-                          <div className="tw-filter-section-head">
-                            <div className="flex min-w-0 items-center gap-1.5">
-                              <span className="tw-filter-section-title">
-                                {t("task-workspace.filter_repository")}
-                              </span>
-                              {repositoryFilters.length > 0 && (
-                                <span
-                                  data-testid="tw-filter-repo-count"
-                                  className="tw-filter-selected-count"
-                                >
-                                  {t("task-workspace.filter_repository_selected", {
-                                    count: repositoryFilters.length,
-                                  })}
-                                </span>
-                              )}
-                            </div>
+                  </div>
+                  {/* under the toolbar row, as wide as the row allows: the list pane clips what overflows it */}
+                  {filterOpen && (
+                    <div
+                      ref={filterPopoverRef}
+                      role="dialog"
+                      aria-label={t("task-workspace.filters_label")}
+                      data-testid="tw-filter-popover"
+                      className="tw-filter-popover"
+                    >
+                      <div className="flex flex-col gap-2">
+                        <div className="tw-filter-section-head">
+                          <div className="flex min-w-0 items-center gap-1.5">
+                            <span className="tw-filter-section-title">
+                              {t("task-workspace.filter_repository")}
+                            </span>
                             {repositoryFilters.length > 0 && (
-                              <Button tone="quiet" size="sm" testId="tw-filter-repo-clear" onClick={clearRepositoryFilters}>
-                                {t("task-workspace.clear_selection")}
-                              </Button>
+                              <span
+                                data-testid="tw-filter-repo-count"
+                                className="tw-filter-selected-count"
+                              >
+                                {t("task-workspace.filter_repository_selected", {
+                                  count: repositoryFilters.length,
+                                })}
+                              </span>
                             )}
                           </div>
-
-                          {showRepoSearch && (
-                            <SearchField
-                              tone="inset"
-                              size="sm"
-                              value={repoSearchQuery}
-                              onChange={setRepoSearchQuery}
-                              placeholder={t("task-workspace.filter_repository_search")}
-                            />
-                          )}
-
-                          {repositoryOptions.length === 0 ? (
-                            <p className="tw-repo-empty" data-testid="tw-filter-repo-empty">
-                              {t("task-workspace.filter_repository_empty")}
-                            </p>
-                          ) : filteredRepositoryOptions.length === 0 ? (
-                            <p className="tw-repo-empty" data-testid="tw-filter-repo-no-match">
-                              {t("task-workspace.filter_repository_no_match")}
-                            </p>
-                          ) : (
-                            <div
-                              role="group"
-                              aria-label={t("task-workspace.filter_repository")}
-                              data-testid="tw-filter-repository-list"
-                              className="tw-repo-checklist"
-                            >
-                              {filteredRepositoryOptions.map((opt) => {
-                                const checked = selectedRepositorySet.has(opt.id);
-                                return (
-                                  <label
-                                    key={opt.id}
-                                    data-testid="tw-filter-repo-option"
-                                    data-repo-id={opt.id}
-                                    data-checked={checked ? "true" : "false"}
-                                    className="tw-repo-option"
-                                  >
-                                    <input
-                                      type="checkbox"
-                                      checked={checked}
-                                      onChange={() => toggleRepositoryFilter(opt.id)}
-                                      className="tw-repo-checkbox-input"
-                                    />
-                                    <CheckMark on={checked} />
-                                    <span className="tw-repo-option-label" title={opt.label}>
-                                      {opt.label}
-                                    </span>
-                                    {opt.count !== undefined && (
-                                      <span
-                                        className="tw-repo-option-count"
-                                        data-testid="tw-filter-repo-option-count"
-                                      >
-                                        {opt.count}
-                                      </span>
-                                    )}
-                                  </label>
-                                );
-                              })}
-                            </div>
-                          )}
-                        </div>
-
-                        <div className="tw-filter-stale-section">
-                          <div className="flex flex-wrap items-center justify-between gap-2">
-                            <button
-                              type="button"
-                              aria-pressed={staleOnly}
-                              data-testid="tw-filter-stale"
-                              onClick={() => setStaleOnly((v) => !v)}
-                              className="tw-stale-pill"
-                            >
-                              <Icon name="clock" size={12} />
-                              <span>{t("task-workspace.filter_stale")}</span>
-                            </button>
-
-                            {staleOnly && (
-                              <label className="flex items-center gap-1.5 text-submeta text-ink-2">
-                                <input
-                                  type="number"
-                                  min="1"
-                                  step="any"
-                                  inputMode="decimal"
-                                  aria-label={t("task-workspace.filter_stale_hours_label")}
-                                  aria-invalid={staleHoursInvalid || undefined}
-                                  data-testid="tw-stale-hours"
-                                  value={staleHoursDraft}
-                                  onChange={(e) => handleStaleHoursChange(e.target.value)}
-                                  className={`${settingsFieldClass} tw-hours-input w-16 tabular-nums`}
-                                />
-                                <span>{t("task-workspace.filter_stale_hours")}</span>
-                              </label>
-                            )}
-                          </div>
-
-                          {staleOnly && staleHoursInvalid && (
-                            <p role="alert" className="mt-1.5 text-submeta text-red">
-                              {t("task-workspace.filter_stale_invalid")}
-                            </p>
-                          )}
-                        </div>
-
-                        {hasAnyFilters && (
-                          <div className="flex justify-end border-t border-line pt-2">
-                            <Button
-                              tone="quiet"
-                              size="sm"
-                              testId="tw-filter-reset"
-                              onClick={() => {
-                                handleResetFilters();
-                                setFilterOpen(false);
-                              }}
-                            >
-                              {t("task-workspace.filter_reset_all")}
+                          {repositoryFilters.length > 0 && (
+                            <Button tone="quiet" size="sm" testId="tw-filter-repo-clear" onClick={clearRepositoryFilters}>
+                              {t("task-workspace.clear_selection")}
                             </Button>
+                          )}
+                        </div>
+
+                        {showRepoSearch && (
+                          <SearchField
+                            tone="inset"
+                            size="sm"
+                            value={repoSearchQuery}
+                            onChange={setRepoSearchQuery}
+                            placeholder={t("task-workspace.filter_repository_search")}
+                          />
+                        )}
+
+                        {repositoryOptions.length === 0 ? (
+                          <p className="tw-repo-empty" data-testid="tw-filter-repo-empty">
+                            {t("task-workspace.filter_repository_empty")}
+                          </p>
+                        ) : filteredRepositoryOptions.length === 0 ? (
+                          <p className="tw-repo-empty" data-testid="tw-filter-repo-no-match">
+                            {t("task-workspace.filter_repository_no_match")}
+                          </p>
+                        ) : (
+                          <div
+                            role="group"
+                            aria-label={t("task-workspace.filter_repository")}
+                            data-testid="tw-filter-repository-list"
+                            className="tw-repo-checklist"
+                          >
+                            {filteredRepositoryOptions.map((opt) => {
+                              const checked = selectedRepositorySet.has(opt.id);
+                              return (
+                                <label
+                                  key={opt.id}
+                                  data-testid="tw-filter-repo-option"
+                                  data-repo-id={opt.id}
+                                  data-checked={checked ? "true" : "false"}
+                                  className="tw-repo-option"
+                                >
+                                  <input
+                                    type="checkbox"
+                                    checked={checked}
+                                    onChange={() => toggleRepositoryFilter(opt.id)}
+                                    className="tw-repo-checkbox-input"
+                                  />
+                                  <CheckMark on={checked} />
+                                  <span className="tw-repo-option-label" title={opt.label}>
+                                    {opt.label}
+                                  </span>
+                                  {opt.count !== undefined && (
+                                    <span
+                                      className="tw-repo-option-count"
+                                      data-testid="tw-filter-repo-option-count"
+                                    >
+                                      {opt.count}
+                                    </span>
+                                  )}
+                                </label>
+                              );
+                            })}
                           </div>
                         )}
                       </div>
-                    )}
-                  </div>
+
+                      <div className="tw-filter-stale-section">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <button
+                            type="button"
+                            aria-pressed={staleOnly}
+                            data-testid="tw-filter-stale"
+                            onClick={() => setStaleOnly((v) => !v)}
+                            className="tw-stale-pill"
+                          >
+                            <Icon name="clock" size={12} />
+                            <span>{t("task-workspace.filter_stale")}</span>
+                          </button>
+
+                          {staleOnly && (
+                            <label className="flex items-center gap-1.5 text-submeta text-ink-2">
+                              <input
+                                type="number"
+                                min="1"
+                                step="any"
+                                inputMode="decimal"
+                                aria-label={t("task-workspace.filter_stale_hours_label")}
+                                aria-invalid={staleHoursInvalid || undefined}
+                                data-testid="tw-stale-hours"
+                                value={staleHoursDraft}
+                                onChange={(e) => handleStaleHoursChange(e.target.value)}
+                                className={`${settingsFieldClass} tw-hours-input w-16 tabular-nums`}
+                              />
+                              <span>{t("task-workspace.filter_stale_hours")}</span>
+                            </label>
+                          )}
+                        </div>
+
+                        {staleOnly && staleHoursInvalid && (
+                          <p role="alert" className="mt-1.5 text-submeta text-red">
+                            {t("task-workspace.filter_stale_invalid")}
+                          </p>
+                        )}
+                      </div>
+
+                      {hasAnyFilters && (
+                        <div className="flex justify-end border-t border-line pt-2">
+                          <Button
+                            tone="quiet"
+                            size="sm"
+                            testId="tw-filter-reset"
+                            onClick={() => {
+                              handleResetFilters();
+                              setFilterOpen(false);
+                            }}
+                          >
+                            {t("task-workspace.filter_reset_all")}
+                          </Button>
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
 
                 {/* Active filter chips appear ONLY when repository or stale filter is active */}
