@@ -3,6 +3,7 @@ package askround_test
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -22,6 +23,11 @@ func answerGolden(t *testing.T, name, got string) {
 }
 
 func TestRenderAnswerGoldens(t *testing.T) {
+	answerGolden(t, "ask_release.tool_result", prompts.RenderQuestionReleased(prompts.QuestionAskedLater{ID: "ix_0a1b2c", Until: "11-08 17:04"}))
+	answerGolden(t, "ask_later.tool_result", prompts.RenderQuestionAskedLater(prompts.QuestionAskedLater{ID: "ix_0a1b2c", Until: "11-08 17:04"}))
+	answerGolden(t, "ask_later.expired_after_user_wrote", prompts.RenderAskLater(prompts.AskLater{When: "11-08 15:04", Questions: []string{"Merge the release PR now?"}, Spoke: true}))
+	answerGolden(t, "ask_later.expired", prompts.RenderAskLater(prompts.AskLater{When: "11-08 15:04", Questions: []string{"Merge the release PR now?"},
+		Expired: strings.TrimSpace(prompts.RenderQuestionMovedToTodo(prompts.QuestionMovedToTodo{TodoID: "todo_ask_0a1b2c", Title: "Merge the release PR now?"}))}))
 	at := time.Date(2026, 11, 8, 15, 4, 0, 0, time.UTC)
 	answerGolden(t, "ask_todo.tool_result", prompts.RenderQuestionMovedToTodo(prompts.QuestionMovedToTodo{
 		TodoID: "todo_ask_0a1b2c", Title: "Merge the release PR now?",

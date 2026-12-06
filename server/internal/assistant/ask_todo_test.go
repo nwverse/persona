@@ -111,18 +111,54 @@ func TestAskTodoWaitsInTheBriefingAndTheSnapshot(t *testing.T) {
 	}
 }
 
+type askRunOrderStore struct {
+	*db.DB
+	askMu    *sync.Mutex
+	unlocked bool
+}
+
+func (s *askRunOrderStore) ReadTodoRun(ctx context.Context, id string) (db.TodoRun, error) {
+	s.unlocked = s.askMu.TryLock()
+	if s.unlocked {
+		s.askMu.Unlock()
+	}
+	return s.DB.ReadTodoRun(ctx, id)
+}
+
+func TestInlineDefaultFailureLeavesNoEvidenceAndReadsRunBeforeClaimLock(t *testing.T) {
+	database := todoTestDB(t)
+	store := &askRunOrderStore{DB: database}
+	e := newAskTodoEnv(t, store)
+	store.askMu = &e.s.askTodos.mu
+	e.expireWith(strings.Replace(strings.Replace(askDeadlineArgsJSON, "%s", "6h", 1), "%s", "true", 1))
+	todo := e.onlyAskTodo()
+	rejectExpiredAnswerWrite(t, database, "todos", `NEW.done_at IS NOT NULL AND OLD.done_at IS NULL`)
+	if got := e.s.askTodoDue(context.Background(), todo.ID, true, time.Now().Add(7*time.Hour)); got != nil || !store.unlocked {
+		t.Fatalf("inline failure: choices=%+v, run read under lock=%v", got, !store.unlocked)
+	}
+	if stored := e.get(todo.ID); stored.DoneAt != nil || len(decisionsOf(t, database, todo.ID)) != 0 {
+		t.Fatalf("failed inline close left completion evidence: todo=%+v decisions=%+v", stored, decisionsOf(t, database, todo.ID))
+	}
+	a, _ := e.s.askTodoOf(context.Background(), todo.ID)
+	if !a.AnsweredAt.IsZero() || !a.ClaimedAt.IsZero() || a.ClaimedRun != nil || a.ByDefault {
+		t.Fatalf("failed inline close stayed settled: %+v", a)
+	}
+}
+
 func TestAsyncAskAnswersCannotCloseAReopenedRound(t *testing.T) {
 	for _, kind := range []string{"deadline", "lark"} {
 		t.Run(kind, func(t *testing.T) {
 			database := todoTestDB(t)
 			e := newAskTodoEnv(t, database)
-			var todo Todo
+			var ix proto.Interaction
 			if kind == "deadline" {
-				e.expireWith(strings.Replace(strings.Replace(askDeadlineArgsJSON, "%s", "6h", 1), "%s", "true", 1))
-				todo = e.onlyAskTodo()
+				ix, _ = e.expireWith(strings.Replace(strings.Replace(askDeadlineArgsJSON, "%s", "6h", 1), "%s", "true", 1))
 			} else {
-				e.expire()
-				todo = e.onlyAskTodo()
+				needsLarkLayer(t)
+				ix, _ = e.expire()
+			}
+			todo := e.onlyAskTodo()
+			if kind == "lark" {
 				e.must("PUT", "/api/v1/todos/"+todo.ID+"/thread", `{"channel":"feishu","chat_id":"`+testChat+`","thread_id":"`+testThread+`","title":"t"}`)
 			}
 			sending, release, deliveryDone := make(chan struct{}), make(chan struct{}), make(chan struct{})
@@ -163,6 +199,11 @@ func TestAsyncAskAnswersCannotCloseAReopenedRound(t *testing.T) {
 			if _, err := database.EditTodo(context.Background(), todo.ID, db.TodoEdit{Done: &done}, time.Now()); err != nil {
 				t.Fatal(err)
 			}
+			if kind == "lark" {
+				e.s.todos.mu.Lock()
+				e.s.todos.todos[todo.ID].DoneAt = new(time.Time) // a stale reader can look done while the DB is reopened
+				e.s.todos.mu.Unlock()
+			}
 			finish()
 			waitFor(t, "the stale delivery to finish", func() bool {
 				a, ok := e.s.askTodoOf(context.Background(), todo.ID)
@@ -180,24 +221,40 @@ func TestAsyncAskAnswersCannotCloseAReopenedRound(t *testing.T) {
 				t.Fatalf("the stale answer stayed settled: %+v", a)
 			}
 			if kind == "deadline" {
-				e.must("POST", "/api/v1/todos/"+todo.ID+"/decisions", `{"question":"Merge the release PR now?","choice":"Wait"}`)
+				if rows := decisionsOf(t, database, todo.ID); len(rows) != 0 {
+					t.Fatalf("the refused default entered the ledger: %+v", rows)
+				}
+			} else {
+				e.s.setTodoRow(todo.ID, *stored, nil)
+			}
+			if kind == "deadline" {
+				e.must("POST", "/api/v1/todos/"+todo.ID+"/decisions", `{"question":"Merge the release PR now?","choice":"Wait","reason":"CI is green"}`)
 			} else {
 				e.deliver(topicEvent("om_fresh_round", "Wait"))
 			}
 			waitFor(t, "a fresh answer to close", func() bool { cur := e.get(todo.ID); return cur != nil && cur.DoneAt != nil })
 			if kind == "deadline" {
-				if got := e.told("c1x1x1"); len(got) != 2 || !strings.Contains(got[1], "Wait") {
+				got := e.told("c1x1x1")
+				when := ix.CreatedAt.In(e.s.location(context.Background())).Format("01-02 15:04")
+				if len(got) != 2 {
 					t.Fatalf("the fresh decision did not return once: %q", got)
+				}
+				for _, want := range []string{when, "Merge the release PR now?", "Wait", "CI is green", todo.ID} {
+					if !strings.Contains(got[1], want) {
+						t.Errorf("fresh answer lacks %q: %s", want, got[1])
+					}
 				}
 				e.must("POST", "/api/v1/todos/"+todo.ID+"/decisions", `{"question":"Merge the release PR now?","choice":"Merge"}`)
 				time.Sleep(100 * time.Millisecond)
-				if got := e.told("c1x1x1"); len(got) != 2 {
-					t.Fatalf("a second decision was sent too: %q", got)
+				if got := e.told("c1x1x1"); len(got) != 2 || len(e.told("m1")) != 0 {
+					t.Fatalf("duplicate or wrong-conversation delivery: %q", got)
 				}
 			}
 			if kind == "lark" {
-				if got := handoffs(e.f); len(got) != 2 || !strings.Contains(got[1].text, "Wait") {
-					t.Fatalf("the fresh topic answer did not return to the conversation: %+v", got)
+				got, rows, relayed := handoffs(e.f), decisionsOf(t, database, todo.ID), e.told("c1x1x1")
+				if len(got) != 2 || got[1].session != "c1x1x1" || !strings.Contains(got[1].text, "Merge the release PR now?") ||
+					!strings.Contains(got[1].text, "Wait") || len(rows) != 2 || rows[1].Choice != "Wait" || len(relayed) != 0 {
+					t.Fatalf("fresh topic delivery: handoffs=%+v decisions=%+v relay=%q", got, rows, relayed)
 				}
 			}
 		})

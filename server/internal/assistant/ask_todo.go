@@ -314,9 +314,7 @@ func (s *Service) settleAskClaim(ctx context.Context, id string, sent bool) {
 	defer b.mu.Unlock()
 	if i := slices.IndexFunc(b.list, func(a askTodo) bool { return a.TodoID == id }); i >= 0 {
 		if sent {
-			if t, ok := s.todoNow(id); ok && t.DoneAt != nil {
-				b.list[i].AnsweredAt = time.Now().UTC()
-			}
+			b.list[i].AnsweredAt = time.Now().UTC()
 		}
 		b.list[i].ClaimedAt = time.Time{}
 		b.list[i].ClaimedRun = nil

@@ -171,6 +171,16 @@ func Close(id string, claimed *db.TodoRun, runAware bool, done func(*db.TodoRun)
 	return err
 }
 
+// FinishDefault closes a default answer's round before writing any default-taken evidence, then settles its claim.
+func FinishDefault(record func(), close func() error, settle func()) error {
+	if err := close(); err != nil {
+		return err
+	}
+	record()
+	settle()
+	return nil
+}
+
 // FinishAnswer records an answer, closes its observed round, and only then settles its delivery claim. A refused close
 // leaves the claim unsettled so a fresh round can answer again.
 func FinishAnswer(record func(), close func() error, settle func()) error {
