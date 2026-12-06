@@ -184,7 +184,7 @@ class ExtensionAlertsShotsTest {
             rule.onNodeWithText("Medication reminders").assertExists()
             // The can_disable=false Medication row is dimmed because its extension is read-only (set in the
             // assistant's configuration file); its composed secondary line (extension name · reason) must carry the
-            // corrected plain-language read-only reason, never a false "required alert" claim (#23289 round 4).
+            // plain-language read-only reason, never a "required alert" claim.
             rule.onNodeWithText("Set in this assistant's configuration file; change it there", substring = true).assertExists()
             rule.onNodeWithText("Turning an alert off stops it on all your devices.").assertExists()
         }

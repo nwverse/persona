@@ -146,11 +146,11 @@ internal fun NotificationPreferences(
     val resources = LocalResources.current
     val hubFeatures = LocalHubFeatures.current
     // Extension alerts (#13402): one owner-wide mute switch per declared category, gated by the hub feature and a
-    // non-empty list. This page loads ONE selected/paired hub's list, so the hook only UPSERTs that hub's channels
+    // non-empty list. This page loads one selected/paired hub's list, so the hook only upserts that hub's channels
     // (create/rename/importance, never delete). Deleting absent ext.* channels is reserved for the resident
     // all-hub union coordinator (ExtensionChannelUnionTracker.deletionUnionIfAuthorized in HubService); calling
-    // sync here with one hub's list could delete another connected hub's channels when Settings opens (#23289).
-    val alerts = remember(extensions) {
+    // sync here with one hub's list could delete another connected hub's channels when Settings opens.
+    val alerts = remember(extensions, resources) {
         ExtensionAlertsState(
             extensions = extensions,
             res = resources,
@@ -256,15 +256,12 @@ internal fun NotificationPreferences(
  * hub-wide push grading rows because the mute holds for every device. One [JSwitchRow] per category with the
  * server-localized title and the extension name beneath; the switch is enabled only when the category allows
  * disabling and this device has full owner credentials (plus the per-row in-flight guard). When a row is dimmed for
- * a stable reason — a read-only extension (`can_disable=false`: the server sets that only for an extension sourced
- * from the assistant's hub.json/manager.json configuration or with an identity problem, so the alert is changed in
- * that configuration file rather than being a required category), a write in flight ("Saving…"), or a scoped
- * credential — the secondary line appends the localized plain-language reason so owners can tell why the switch
- * cannot be used (#23289 controller review). This Android PR defines the exact en/zh-Hans/ja reason strings that
- * the still-open web (#23142) and iOS (#23141) sibling slices are expected to adopt; the wording is intended to be
- * shared across clients but is not shipped there yet. The section renders nothing when the hub lacks
- * `extension_notify_categories` or the loaded list is empty. A refused toggle is reverted by [ExtensionAlertsState]
- * and its composed message is drawn here as a failed inline status above the footer.
+ * a stable reason — a read-only extension (`can_disable=false`, set by the server when the extension is read-only
+ * from configuration or has an identity problem, never because a category is required), a write in flight
+ * ("Saving…"), or a scoped credential — the secondary line appends the localized plain-language reason so owners can
+ * tell why the switch cannot be used. The section renders nothing when the hub lacks `extension_notify_categories`
+ * or the loaded list is empty. A refused toggle is reverted by [ExtensionAlertsState] and its composed message is
+ * drawn here as a failed inline status above the footer.
  */
 private fun LazyListScope.extensionAlertsItems(
     alerts: ExtensionAlertsState,

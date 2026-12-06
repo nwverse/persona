@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.yield
@@ -14,13 +15,23 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.annotation.Config
+import persona.core.contracts.api.AppUpdates
+import persona.core.contracts.api.AssistantManagerChoice
+import persona.core.contracts.api.CurrentAssistant
 import persona.core.contracts.api.ExtensionManagement
+import persona.core.contracts.api.HubConnection
+import persona.core.contracts.api.HubManager
+import persona.core.contracts.api.ManagerPins
+import persona.core.contracts.api.ManagerRoster
+import persona.core.contracts.api.PairingService
+import persona.core.contracts.api.SessionsRepository
 import persona.core.contracts.generated.ExtensionAlertCategory
 import persona.core.contracts.generated.ExtensionAlertCategoryID
 import persona.core.contracts.generated.ExtensionAlertCategories
 import persona.core.contracts.generated.ExtensionAlertPriority
 import persona.core.contracts.generated.ExtensionID
 import persona.platform.notify.ExtensionNotificationChannels
+import java.lang.reflect.Proxy
 
 /** A category row for the fake list (the nested fake's default arguments cannot call an outer-class member). */
 private fun alertCategory(
@@ -63,9 +74,14 @@ class ExtensionAlertsStateTest {
     ) : ExtensionApiStub() {
         val categoryCalls = mutableListOf<Unit>()
         val writes = mutableListOf<Triple<String, String, Boolean>>()
+        val pinnedManagers = mutableListOf<Pair<String, String?>>()
 
         override suspend fun notificationCategories(): ExtensionAlertCategories? {
             categoryCalls += Unit
+            pinnedManagers += "list" to currentCoroutineContext()[ManagerPins]?.manager(
+                listOf("extensions", "-", "notification-categories"),
+                "hub",
+            )
             if (failLoad) throw RuntimeException("network down")
             return answer
         }
@@ -73,6 +89,10 @@ class ExtensionAlertsStateTest {
         override suspend fun setContribution(
             id: String, point: String, contribution: String, enabled: Boolean,
         ): persona.core.contracts.api.ExtensionDetail {
+            pinnedManagers += "put" to currentCoroutineContext()[ManagerPins]?.manager(
+                listOf("extensions", id, "-", "contributions", point, contribution),
+                "hub",
+            )
             writes += Triple(id, contribution, enabled)
             writeGate?.await()
             if (refuseWrite) throw RuntimeException("hub refused the switch")
@@ -225,5 +245,59 @@ class ExtensionAlertsStateTest {
         nullState.load(feature)
         assertFalse(nullState.showsSection(feature))
         assertTrue(syncedNull.isEmpty())
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun <T> unusedService(type: Class<T>): T =
+        Proxy.newProxyInstance(type.classLoader, arrayOf(type)) { proxy, method, args ->
+            when (method.name) {
+                "hashCode" -> System.identityHashCode(proxy)
+                "equals" -> proxy === args?.get(0)
+                "toString" -> type.simpleName
+                else -> throw UnsupportedOperationException(method.name)
+            }
+        } as T
+
+    @Test fun assistantScopedSettingsPinsListAndToggleToTheSameNonDefaultManager() = runBlocking {
+        val roster = ManagerRoster(
+            listOf(
+                HubManager("assistant", "Assistant", online = true, isDefault = true),
+                HubManager("m-2", "Work", online = true),
+            ),
+            defaultId = "assistant",
+        )
+        val api = FakeAlertsApi()
+        val services = SettingsServices(
+            pairing = unusedService(PairingService::class.java),
+            connection = unusedService(HubConnection::class.java),
+            sessions = unusedService(SessionsRepository::class.java),
+            updates = unusedService(AppUpdates::class.java),
+            extensions = api,
+        )
+        try {
+            // Non-default assistant: both GET notification-categories and PUT setContribution name "m-2".
+            AssistantManagerChoice.choose("hub", "m-2", "assistant")
+            val nonDefault = CurrentAssistant(roster, AssistantManagerChoice.Choice("hub", "m-2", "assistant"))
+            val scoped = services.forAssistant(nonDefault)
+            val alerts = state(scoped.extensions)
+            alerts.load(feature)
+            val target = alerts.state.value.categories.first { it.id.raw == "hydration" }
+            alerts.toggle(target, false, feature)
+            assertEquals(listOf("list" to "m-2", "put" to "m-2"), api.pinnedManagers)
+            assertEquals(false, alerts.state.value.categories.first { it.id.raw == "hydration" }.enabled)
+            assertNull(alerts.state.value.error)
+
+            // Default assistant: neither list nor toggle carries a non-default pin (both target default manager).
+            api.pinnedManagers.clear()
+            AssistantManagerChoice.choose("hub", null, "assistant")
+            val defaultAssistant = CurrentAssistant(roster, AssistantManagerChoice.Choice("hub", "assistant", "assistant"))
+            val defaultAlerts = state(services.forAssistant(defaultAssistant).extensions)
+            defaultAlerts.load(feature)
+            val defaultTarget = defaultAlerts.state.value.categories.first { it.id.raw == "hydration" }
+            defaultAlerts.toggle(defaultTarget, false, feature)
+            assertEquals(listOf("list" to null, "put" to null), api.pinnedManagers)
+        } finally {
+            AssistantManagerChoice.reset()
+        }
     }
 }
