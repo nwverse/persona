@@ -73,6 +73,7 @@ async function connectAndSettle(features = ["sessions_list", "sessions_lookup"])
   await settle();
   await settle();
   expect(conversation("leader")?.state).toBe("working");
+  expect(assistantReads).toBe(2); // One read at connect and one after hello.
   assistantReads = 0; // Count the reads triggered by subsequent events separately from startup.
 }
 

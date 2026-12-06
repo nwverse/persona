@@ -1026,9 +1026,10 @@ export function connect() {
     set(conn !== state.conn ? { conn, link } : { link }); // inside the grace: the page still looks online
     retryTimer = window.setTimeout(connect, wait);
   };
-  if (cold && socketToken && sockOwner === credentialOwner()) {
+  if (cold && socketToken) {
     // A tunnel hello takes several round trips and arrives too late for a 250 ms head start to help.
-    // Start both reads now. Even an early hello adds at most one revalidation per list, using its saved ETag.
+    // Start both reads now. Even an early hello adds at most one read per list.
+    // That read uses the ETag saved by a successful startup read when available and fetches the full list otherwise.
     const current = () => ws === sock && sockOwner === credentialOwner();
     const readAssistant = afterStartupRead(refreshAssistant({ coalesce: true }), refreshAssistant, current);
     const readTodos = afterStartupRead(refreshTodos({ coalesce: true }), refreshTodos, current);
