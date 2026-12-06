@@ -585,17 +585,6 @@ func ownerAnswersCard(s *Service, question, answer string) {
 		Resolution: proto.Resolution{Answers: map[string]string{question: answer}}, Status: "resolved"})
 }
 
-// createdCard is ix as the manager registers it when its agent asks (waitRegisteredInteraction, the Codex sync):
-// stamped, and bound to the to-do its agent works on at that moment (#23886). Its answer counts for that to-do only,
-// whatever the agent works on by the time the owner answers; a card never bound (one an older manager made) counts
-// for none.
-func createdCard(s *Service, ix proto.Interaction) proto.Interaction {
-	if ix.CreatedAt.IsZero() {
-		ix.CreatedAt = time.Now().UTC()
-	}
-	return s.bindInteractionTodo(context.Background(), ix)
-}
-
 // writeDecision has the owner write a decision on to-do id by hand, as the apps do.
 func writeDecision(t *testing.T, s *Service, id, question, choice string) {
 	t.Helper()
