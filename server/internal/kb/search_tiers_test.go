@@ -41,9 +41,9 @@ func tierRepeatLine(prefix, word string, n int) string {
 	return b.String()
 }
 
-func tierLayerCounts(hits []TieredHit) (original, derived int) {
+func tierLayerCounts(hits []tieredHit) (original, derived int) {
 	for _, h := range hits {
-		if h.Layer == LayerDerived {
+		if h.Layer == layerDerived {
 			derived++
 		} else {
 			original++
@@ -55,30 +55,30 @@ func tierLayerCounts(hits []TieredHit) (original, derived int) {
 func TestSearchLayerOfClassification(t *testing.T) {
 	cases := []struct {
 		rel  string
-		want SearchLayer
+		want searchLayer
 	}{
-		{"topics/topic-alpha/summary.md", LayerDerived},
-		{"projects/proj-beta/summary.md", LayerDerived},
-		{"projects/proj-beta/log.md", LayerDerived},
-		{"topics/topic-alpha/meta.json", LayerOriginal},
-		{"projects/proj-beta/meta.json", LayerOriginal},
-		{"topics/topic-alpha/points.json", LayerOriginal}, // bookkeeping, not searched, but not a derived page
-		{"chats/chat-gamma/messages/2026-01-15.md", LayerOriginal},
-		{"chats/chat-gamma/summary.md", LayerOriginal},
-		{"chats/chat-gamma/meta.json", LayerOriginal},
-		{"recordings/rec-delta/transcript.md", LayerOriginal},
-		{"recordings/rec-delta/minutes.md", LayerOriginal},
-		{"docs/doc-epsilon.json", LayerOriginal},
-		{"meetings/mtg-zeta.json", LayerOriginal},
-		{"/outside/data/notes/standup.md", LayerOriginal}, // ExtraDirs notes are primary notes
+		{"topics/topic-alpha/summary.md", layerDerived},
+		{"projects/proj-beta/summary.md", layerDerived},
+		{"projects/proj-beta/log.md", layerDerived},
+		{"topics/topic-alpha/meta.json", layerOriginal},
+		{"projects/proj-beta/meta.json", layerOriginal},
+		{"topics/topic-alpha/points.json", layerOriginal}, // bookkeeping, not searched, but not a derived page
+		{"chats/chat-gamma/messages/2026-01-15.md", layerOriginal},
+		{"chats/chat-gamma/summary.md", layerOriginal},
+		{"chats/chat-gamma/meta.json", layerOriginal},
+		{"recordings/rec-delta/transcript.md", layerOriginal},
+		{"recordings/rec-delta/minutes.md", layerOriginal},
+		{"docs/doc-epsilon.json", layerOriginal},
+		{"meetings/mtg-zeta.json", layerOriginal},
+		{"/outside/data/notes/standup.md", layerOriginal}, // ExtraDirs notes are primary notes
 	}
 	for _, tc := range cases {
 		if got := searchLayerOf(tc.rel); got != tc.want {
 			t.Errorf("searchLayerOf(%q) = %d, want %d", tc.rel, got, tc.want)
 		}
 	}
-	if LayerOriginal.Tag() != "[original]" || LayerDerived.Tag() != "[derived]" {
-		t.Fatalf("layer tags changed: %q %q", LayerOriginal.Tag(), LayerDerived.Tag())
+	if layerOriginal.tag() != "[original]" || layerDerived.tag() != "[derived]" {
+		t.Fatalf("layer tags changed: %q %q", layerOriginal.tag(), layerDerived.tag())
 	}
 }
 
@@ -115,23 +115,23 @@ func buildInversionCorpus(t *testing.T) (*Engine, string) {
 func TestSearchTieredInversionRegression(t *testing.T) {
 	e, _ := buildInversionCorpus(t)
 	for _, w := range inversionWords {
-		rep := e.SearchTiered(w, true, 10, nil)
+		rep := e.searchTiered(w, true, 10, nil)
 		if len(rep.Hits) != 10 {
 			t.Fatalf("query %q: got %d hits, want 10", w, len(rep.Hits))
 		}
 		for i := 0; i < 5; i++ {
-			if rep.Hits[i].Layer != LayerOriginal {
-				t.Fatalf("query %q: top-5 hit[%d] is %s (%s), want an original record", w, i, rep.Hits[i].Layer.Tag(), rep.Hits[i].Path)
+			if rep.Hits[i].Layer != layerOriginal {
+				t.Fatalf("query %q: top-5 hit[%d] is %s (%s), want an original record", w, i, rep.Hits[i].Layer.tag(), rep.Hits[i].Path)
 			}
 		}
 		lastOriginal, firstDerived := -1, len(rep.Hits)
 		origCount, derivCount := 0, 0
 		for i, h := range rep.Hits {
 			switch h.Layer {
-			case LayerOriginal:
+			case layerOriginal:
 				origCount++
 				lastOriginal = i
-			case LayerDerived:
+			case layerDerived:
 				derivCount++
 				if firstDerived == len(rep.Hits) {
 					firstDerived = i
@@ -147,7 +147,8 @@ func TestSearchTieredInversionRegression(t *testing.T) {
 		if derivCount != 2 {
 			t.Fatalf("query %q: derived count = %d, want the floor quota 2 at limit 10", w, derivCount)
 		}
-		text := FormatSearchReport(rep)
+		// SearchTieredText is the exact entry the assistant root's kb_search case calls.
+		text := e.SearchTieredText(w, true, 10, nil)
 		if !strings.Contains(text, "[original]") || !strings.Contains(text, "[derived]") {
 			t.Fatalf("query %q: rendered tool output lacks layer tags:\n%s", w, text)
 		}
@@ -170,7 +171,7 @@ func TestSearchTieredQuotaFloorKeepsDerivedAgainstOriginalFlood(t *testing.T) {
 			filepath.Join(KindChat, fmt.Sprintf("chat-flood-%02d", c), "messages", date+".md"),
 			tierRepeatLine("original zephyr flood chat", w, 60))
 	}
-	rep := e.SearchTiered(w, true, 8, nil)
+	rep := e.searchTiered(w, true, 8, nil)
 	o, d := tierLayerCounts(rep.Hits)
 	if len(rep.Hits) != 8 {
 		t.Fatalf("got %d hits, want 8", len(rep.Hits))
@@ -202,7 +203,7 @@ func TestSearchTieredQuotaCapDerivedShare(t *testing.T) {
 			tierRepeatLine("original chat quill record", w, 40))
 	}
 
-	rep40 := e.SearchTiered(w, true, 40, nil)
+	rep40 := e.searchTiered(w, true, 40, nil)
 	o40, d40 := tierLayerCounts(rep40.Hits)
 	if d40 > 40/4 {
 		t.Fatalf("limit 40: derived=%d exceeds 25%% cap 10", d40)
@@ -211,7 +212,7 @@ func TestSearchTieredQuotaCapDerivedShare(t *testing.T) {
 		t.Fatalf("limit 40 counts original=%d derived=%d total=%d, want 30/10/40", o40, d40, len(rep40.Hits))
 	}
 
-	rep100 := e.SearchTiered(w, true, 100, nil)
+	rep100 := e.searchTiered(w, true, 100, nil)
 	o100, d100 := tierLayerCounts(rep100.Hits)
 	if d100 > 100/4 {
 		t.Fatalf("limit 100: derived=%d exceeds 25%% cap 25", d100)
@@ -221,7 +222,7 @@ func TestSearchTieredQuotaCapDerivedShare(t *testing.T) {
 	}
 
 	// Small limit: the floor of two binds and stays within the result.
-	rep8 := e.SearchTiered(w, true, 8, nil)
+	rep8 := e.searchTiered(w, true, 8, nil)
 	_, d8 := tierLayerCounts(rep8.Hits)
 	if d8 != 2 {
 		t.Fatalf("limit 8: derived=%d, want floor 2", d8)
@@ -235,7 +236,7 @@ func TestSearchTieredQuotaBackfill(t *testing.T) {
 		e, dir := tierTestEngine(t)
 		tierWrite(t, dir, filepath.Join(KindTopic, "topic-drift", "summary.md"),
 			"derived driftwood point one\nderived driftwood point two\nderived driftwood point three\n")
-		rep := e.SearchTiered("driftwood", true, 10, nil)
+		rep := e.searchTiered("driftwood", true, 10, nil)
 		o, d := tierLayerCounts(rep.Hits)
 		if o != 0 || d != 3 || len(rep.Hits) != 3 {
 			t.Fatalf("counts original=%d derived=%d total=%d, want 0/3/3", o, d, len(rep.Hits))
@@ -245,7 +246,7 @@ func TestSearchTieredQuotaBackfill(t *testing.T) {
 		e, dir := tierTestEngine(t)
 		tierWrite(t, dir, filepath.Join(KindChat, "chat-drift", "messages", "2026-01-10.md"),
 			tierRepeatLine("original driftwood chat", "driftwood", 5))
-		rep := e.SearchTiered("driftwood", true, 10, nil)
+		rep := e.searchTiered("driftwood", true, 10, nil)
 		o, d := tierLayerCounts(rep.Hits)
 		if o != 5 || d != 0 || len(rep.Hits) != 5 {
 			t.Fatalf("counts original=%d derived=%d total=%d, want 5/0/5", o, d, len(rep.Hits))
@@ -255,8 +256,8 @@ func TestSearchTieredQuotaBackfill(t *testing.T) {
 		e, dir := tierTestEngine(t)
 		tierWrite(t, dir, filepath.Join(KindTopic, "topic-one", "summary.md"), "derived single lantern\n")
 		tierWrite(t, dir, filepath.Join(KindChat, "chat-one", "messages", "2026-01-10.md"), "original single lantern\n")
-		rep := e.SearchTiered("lantern", true, 1, nil)
-		if len(rep.Hits) != 1 || rep.Hits[0].Layer != LayerOriginal {
+		rep := e.searchTiered("lantern", true, 1, nil)
+		if len(rep.Hits) != 1 || rep.Hits[0].Layer != layerOriginal {
 			t.Fatalf("limit 1 hit = %+v, want the original record", rep.Hits)
 		}
 	})
@@ -271,7 +272,7 @@ func TestSearchTieredFallbackOrdering(t *testing.T) {
 			"old review line amber only\namber appears in the old notes too\n")
 		tierWrite(t, dir, filepath.Join(KindChat, "chat-new", "messages", "2026-02-01.md"),
 			"new review line cobalt only\ncobalt appears in the new notes too\n")
-		rep := e.SearchTiered("amber cobalt", true, 10, nil)
+		rep := e.searchTiered("amber cobalt", true, 10, nil)
 		if !rep.Fallback {
 			t.Fatal("multi-word AND with zero same-line matches must set Fallback")
 		}
@@ -292,7 +293,7 @@ func TestSearchTieredFallbackOrdering(t *testing.T) {
 			"alpha bravo paired in an old note\nalpha alone in another old line\n")
 		tierWrite(t, dir, filepath.Join(KindChat, "chat-wc-new", "messages", "2026-03-01.md"),
 			"charlie alone in a brand new note\n")
-		rep := e.SearchTiered("alpha bravo charlie", true, 10, nil)
+		rep := e.searchTiered("alpha bravo charlie", true, 10, nil)
 		if !rep.Fallback {
 			t.Fatal("want relaxed fallback for the three-word query")
 		}
@@ -333,7 +334,7 @@ func TestSearchTieredFallbackSampleSet(t *testing.T) {
 	total := len(fallbackSampleQueries) + 1
 	zero := 0
 	for _, q := range fallbackSampleQueries {
-		rep := e.SearchTiered(strings.Join(q, " "), true, 10, nil)
+		rep := e.searchTiered(strings.Join(q, " "), true, 10, nil)
 		if len(rep.Hits) == 0 {
 			zero++
 			t.Errorf("sample query %v returned no hits after fallback", q)
@@ -346,7 +347,7 @@ func TestSearchTieredFallbackSampleSet(t *testing.T) {
 			t.Errorf("sample query %v rendered output lacks fallback marker", q)
 		}
 	}
-	repAbsent := e.SearchTiered(strings.Join(absent, " "), true, 10, nil)
+	repAbsent := e.searchTiered(strings.Join(absent, " "), true, 10, nil)
 	if len(repAbsent.Hits) != 0 {
 		t.Fatalf("all-absent query should have no hits, got %d", len(repAbsent.Hits))
 	}
@@ -359,10 +360,10 @@ func TestSearchTieredFallbackSampleSet(t *testing.T) {
 	}
 
 	// Single-word queries never take the multi-word relaxation path.
-	if repSingle := e.SearchTiered("synthetic", true, 10, nil); repSingle.Fallback || len(repSingle.Hits) == 0 {
+	if repSingle := e.searchTiered("synthetic", true, 10, nil); repSingle.Fallback || len(repSingle.Hits) == 0 {
 		t.Fatalf("single-word present query: fallback=%v hits=%d, want plain AND hits", repSingle.Fallback, len(repSingle.Hits))
 	}
-	repSingleMissing := e.SearchTiered("zzz-no-such-single-word", true, 10, nil)
+	repSingleMissing := e.searchTiered("zzz-no-such-single-word", true, 10, nil)
 	if repSingleMissing.Fallback || len(repSingleMissing.Hits) != 0 {
 		t.Fatalf("single-word missing query: fallback=%v hits=%d, want empty non-fallback", repSingleMissing.Fallback, len(repSingleMissing.Hits))
 	}
@@ -370,13 +371,13 @@ func TestSearchTieredFallbackSampleSet(t *testing.T) {
 
 // TestFormatSearchReportTags pins the exact tool-output contract the assistant root's kb_search case renders.
 func TestFormatSearchReportTags(t *testing.T) {
-	rep := SearchReport{
+	rep := searchReport{
 		Query:    "alpha beta",
 		Words:    []string{"alpha", "beta"},
 		Fallback: true,
-		Hits: []TieredHit{
-			{Hit: Hit{Path: "chats/chat-x/messages/2026-01-01.md", Line: "alpha beta original line"}, Layer: LayerOriginal, WordHits: 2},
-			{Hit: Hit{Path: "topics/topic-x/summary.md", Line: "alpha beta derived line"}, Layer: LayerDerived, WordHits: 2},
+		Hits: []tieredHit{
+			{Hit: Hit{Path: "chats/chat-x/messages/2026-01-01.md", Line: "alpha beta original line"}, Layer: layerOriginal, WordHits: 2},
+			{Hit: Hit{Path: "topics/topic-x/summary.md", Line: "alpha beta derived line"}, Layer: layerDerived, WordHits: 2},
 		},
 	}
 	text := FormatSearchReport(rep)
@@ -416,7 +417,7 @@ func TestDerivedQuotaBoundaries(t *testing.T) {
 		{12, 10, 3},
 		{40, 100, 10},
 		{100, 100, 25},
-		{40, 1, 2}, // the cap is the quota; the caller cuts it to the available count
+		{40, 1, 10}, // the cap is the quarter/floor quota; the caller cuts it to the available count
 	}
 	for _, tc := range cases {
 		if got := derivedQuota(tc.limit, tc.available); got != tc.want {

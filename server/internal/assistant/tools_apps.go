@@ -52,17 +52,17 @@ func (s *Service) toolKB(ctx context.Context, name string, args json.RawMessage)
 		if isOutwardReader(ctx) {
 			skipPath = knowledge.DocSkipPath(e, knowledge.DocSensitive)
 		}
-		var report kb.SearchReport
-		var hits []kb.Hit
+		var out string
 		switch {
 		case a.Kind == "":
-			report = e.SearchTiered(a.Query, messages, limit, skipPath, profileSkip(ctx)...)
+			out = e.SearchTieredText(a.Query, messages, limit, skipPath, profileSkip(ctx)...)
 		case knowledge.RPCKind(a.Kind):
-			hits = e.SearchKindFiltered(a.Query, a.Kind, messages, limit, skipPath, profileSkip(ctx)...)
+			hits := e.SearchKindFiltered(a.Query, a.Kind, messages, limit, skipPath, profileSkip(ctx)...)
+			out = kb.FormatSearchHits(hits)
 		default:
 			return "", fmt.Errorf("kind %q: one of projects, chats, people, docs, meetings, events, recordings, topics", a.Kind)
 		}
-		if len(report.Hits)+len(hits) == 0 {
+		if out == "" {
 			// A neutral, localized line: it can be relayed to the owner, so it never names the store's disk path.
 			l := s.lang(ctx)
 			if strings.TrimSpace(a.Query) == "" {
@@ -70,10 +70,7 @@ func (s *Service) toolKB(ctx context.Context, name string, args json.RawMessage)
 			}
 			return i18n.T(l, "assistant-kb_tools.search_empty", i18n.Args{"query": a.Query}), nil
 		}
-		if len(report.Hits) > 0 {
-			return kb.FormatSearchReport(report), nil
-		}
-		return kb.FormatSearchHits(hits), nil
+		return out, nil
 	case "kb_list":
 		var a struct {
 			Kind, Tag string

@@ -14,64 +14,68 @@ import (
 //
 // The knowledge base holds two source layers:
 //
-//   - LayerOriginal (primary records): chat message days, mail/message originals, meeting transcripts and minutes
+//   - layerOriginal (primary records): chat message days, mail/message originals, meeting transcripts and minutes
 //     originals, document originals and notes, plus the per-source profile pages and the ExtraDirs note files.
-//   - LayerDerived (curation pages): the distilled pages the knowledge curation writes from those records for
+//   - layerDerived (curation pages): the distilled pages the knowledge curation writes from those records for
 //     projects and topics — projects/<id>/summary.md, projects/<id>/log.md and topics/<slug>/summary.md.
 //
 // A plain line cap let the high-volume derived pages, which SearchRanked scans first by file tier, fill the cap
 // before original records were scanned; a blanket original-first reversal would instead let chat volume starve the
-// derived pages. SearchTiered therefore collects candidates per layer with independent caps, allocates the limit
-// between the layers (the derived share is at most a quarter of the limit with a floor of two when the layer has
-// hits and limit >= 2), backfills an unused quota to the other layer, labels every hit with its layer, and relaxes
-// the all-words same-line match to an any-word match — ordered by matched-word count then recency — when a
+// derived pages. The tiered search therefore collects candidates per layer with independent caps, allocates the
+// limit between the layers (the derived share is at most a quarter of the limit with a floor of two when the layer
+// has hits and limit >= 2), backfills an unused quota to the other layer, labels every hit with its layer, and
+// relaxes the all-words same-line match to an any-word match — ordered by matched-word count then recency — when a
 // multi-word AND search returns nothing. The index, the topic generation and the tool name are untouched.
+//
+// The result types stay unexported in this package (the kb domain ratchet counts exported records and named
+// primitives); the assistant root reaches the feature through SearchTieredText, which returns the rendered tool
+// output, and through FormatSearchHits for the kind-filtered path.
 
-// SearchLayer is which source layer a search hit belongs to.
-type SearchLayer int
+// searchLayer is which source layer a search hit belongs to.
+type searchLayer int
 
 const (
-	// LayerOriginal is a primary record or a per-source page (chat days, transcripts, docs, notes, …).
-	LayerOriginal SearchLayer = iota
-	// LayerDerived is a curated project/topic summary or log page distilled from primary records.
-	LayerDerived
+	// layerOriginal is a primary record or a per-source page (chat days, transcripts, docs, notes, …).
+	layerOriginal searchLayer = iota
+	// layerDerived is a curated project/topic summary or log page distilled from primary records.
+	layerDerived
 )
 
-// Tag is the stable, English, model-facing label rendered before each hit line.
-func (l SearchLayer) Tag() string {
-	if l == LayerDerived {
+// tag is the stable, English, model-facing label rendered before each hit line.
+func (l searchLayer) tag() string {
+	if l == layerDerived {
 		return "[derived]"
 	}
 	return "[original]"
 }
 
-// TieredHit is a line hit carrying its source layer and the match metadata the relaxed ordering uses.
-type TieredHit struct {
+// tieredHit is a line hit carrying its source layer and the match metadata the relaxed ordering uses.
+type tieredHit struct {
 	Hit
-	Layer    SearchLayer `json:"layer"`
-	WordHits int         `json:"word_hits"`
-	Recency  time.Time   `json:"recency,omitempty"`
+	Layer    searchLayer
+	WordHits int
+	Recency  time.Time
 }
 
-// SearchReport is the result of SearchTiered; FormatSearchReport renders it for the kb_search tool.
-type SearchReport struct {
-	Query    string      `json:"query"`
-	Words    []string    `json:"words"`
-	Hits     []TieredHit `json:"hits"`
-	Fallback bool        `json:"fallback,omitempty"`
+// searchReport is the result of searchTiered; FormatSearchReport renders it for the kb_search tool.
+type searchReport struct {
+	Query    string
+	Words    []string
+	Hits     []tieredHit
+	Fallback bool
 }
 
 // searchLayerOf classifies a slash-form path relative to the data dir (or an absolute ExtraDir path) into the
 // original or derived layer. Only the curation's distilled project/topic pages are derived; every other searched
 // file is a primary record or a per-source profile.
-func searchLayerOf(rel string) SearchLayer {
+func searchLayerOf(rel string) searchLayer {
 	parts := strings.Split(filepath.ToSlash(rel), "/")
 	if len(parts) == 3 && (parts[0] == KindProject || parts[0] == KindTopic) {
 		if parts[2] == "summary.md" || parts[2] == "log.md" {
-			return LayerDerived
+			return layerDerived
 		}
 	}
-	return LayerOriginal
+	return layerOriginal
 }
 
 // hasAny reports whether lowered text contains at least one of the folded query words (the relaxed OR gate).
@@ -132,14 +136,14 @@ func lineSkipped(l string, skips []func(line string) bool) bool {
 // truncate the other layer's candidate pool.
 func (e *Engine) collectTiered(ws []string, match func(string) bool, fileKeeps func(string) bool,
 	messages bool, perLayerCap int, skipPath func(rel string) bool, skips []func(line string) bool,
-) []TieredHit {
+) []tieredHit {
 	recording := e.Store.recordingSearchView()
 	gen := e.find.begin()
 	o := e.searchFiles()
 	ordered := slices.Clone(o.files)
 	sort.SliceStable(ordered, func(i, j int) bool { return searchFileTier(ordered[i].rel) < searchFileTier(ordered[j].rel) })
 
-	var out []TieredHit
+	var out []tieredHit
 	var kept [2]int
 	scanFile := func(p string) {
 		rel, err := filepath.Rel(e.Store.Dir, p)
@@ -166,7 +170,7 @@ func (e *Engine) collectTiered(ws []string, match func(string) bool, fileKeeps f
 			if !match(l) || lineSkipped(l, skips) {
 				continue
 			}
-			out = append(out, TieredHit{
+			out = append(out, tieredHit{
 				Hit:      Hit{Path: rel, Line: clip(strings.TrimSpace(l), 300)},
 				Layer:    layer,
 				WordHits: countWordHits(fold(l), ws),
@@ -205,9 +209,9 @@ func (e *Engine) collectTiered(ws []string, match func(string) bool, fileKeeps f
 }
 
 // derivedQuota is the maximum number of derived-layer hits a limit-sized result may carry: at most a quarter of
-// limit, with a floor of two whenever limit >= 2 and the derived layer has hits (the W0 floor that keeps curated
+// limit, with a floor of two whenever limit >= 2 and the derived layer has hits (the floor that keeps curated
 // pages from being starved by a flood of original lines). limit < 2 uses the single-slot original-first boundary;
-// callers backfill spare slots across layers.
+// callers cut the cap to the available count and backfill spare slots across layers.
 func derivedQuota(limit, derivedAvailable int) int {
 	if limit <= 0 || derivedAvailable <= 0 {
 		return 0
@@ -224,7 +228,7 @@ func derivedQuota(limit, derivedAvailable int) int {
 
 // rankLayerForRelaxed orders one layer's candidates for the relaxed OR result: matched-word count descending,
 // then recency descending, then path for a deterministic order. The AND path keeps the collector's scan order.
-func rankLayerForRelaxed(hits []TieredHit) {
+func rankLayerForRelaxed(hits []tieredHit) {
 	sort.SliceStable(hits, func(i, j int) bool {
 		a, b := hits[i], hits[j]
 		if a.WordHits != b.WordHits {
@@ -242,10 +246,10 @@ func rankLayerForRelaxed(hits []TieredHit) {
 // order is the same key globally; in AND mode each layer keeps its canonical scan rank and the merge puts primary
 // records before derived pages at equal match relevance, so a derived page can never outrank an original record
 // carrying the same query words.
-func selectTiered(cands []TieredHit, limit int, relaxed bool) []TieredHit {
-	var original, derived []TieredHit
+func selectTiered(cands []tieredHit, limit int, relaxed bool) []tieredHit {
+	var original, derived []tieredHit
 	for _, h := range cands {
-		if h.Layer == LayerDerived {
+		if h.Layer == layerDerived {
 			derived = append(derived, h)
 		} else {
 			original = append(original, h)
@@ -261,7 +265,7 @@ func selectTiered(cands []TieredHit, limit int, relaxed bool) []TieredHit {
 	oBudget := limit - len(dSel)
 	oSel := original[:min(oBudget, len(original))]
 
-	selected := make([]TieredHit, 0, limit)
+	selected := make([]tieredHit, 0, limit)
 	selected = append(selected, oSel...)
 	selected = append(selected, dSel...)
 	// The original layer could not fill its budget: backfill the spare slots with more derived hits, beyond the
@@ -282,7 +286,7 @@ func selectTiered(cands []TieredHit, limit int, relaxed bool) []TieredHit {
 				return a.Recency.After(b.Recency)
 			}
 		}
-		// Equal match relevance: primary records precede derived pages (LayerOriginal = 0 < LayerDerived = 1).
+		// Equal match relevance: primary records precede derived pages (layerOriginal = 0 < layerDerived = 1).
 		if a.Layer != b.Layer {
 			return a.Layer < b.Layer
 		}
@@ -297,13 +301,13 @@ func selectTiered(cands []TieredHit, limit int, relaxed bool) []TieredHit {
 	return selected
 }
 
-// SearchTiered is the kb_search entry point for the all-kinds query: tier-quota interleaving with layer labels
-// and the zero-hit multi-word AND → OR relaxation. The kind-filtered search stays on SearchKindFiltered.
-func (e *Engine) SearchTiered(query string, messages bool, limit int, skipPath func(rel string) bool,
+// searchTiered is the all-kinds query entry: tier-quota interleaving with layer labels and the zero-hit
+// multi-word AND → OR relaxation. The kind-filtered search stays on SearchKindFiltered.
+func (e *Engine) searchTiered(query string, messages bool, limit int, skipPath func(rel string) bool,
 	skip ...func(line string) bool,
-) SearchReport {
+) searchReport {
 	ws := words(query)
-	report := SearchReport{Query: query, Words: ws}
+	report := searchReport{Query: query, Words: ws}
 	if len(ws) == 0 || limit <= 0 {
 		return report
 	}
@@ -332,16 +336,25 @@ func (e *Engine) SearchTiered(query string, messages bool, limit int, skipPath f
 	return report
 }
 
+// SearchTieredText runs the tiered search and returns the rendered kb_search tool output. It is the root-package
+// entry point: the report types stay inside kb. An empty string means no hits, so the caller owns the localized
+// empty-result message.
+func (e *Engine) SearchTieredText(query string, messages bool, limit int, skipPath func(rel string) bool,
+	skip ...func(line string) bool,
+) string {
+	return FormatSearchReport(e.searchTiered(query, messages, limit, skipPath, skip...))
+}
+
 // FormatSearchReport renders a tiered report in the kb_search tool's existing "path: line" style, with a stable
 // source-layer tag on every hit and an explicit fallback notice when the relaxed match was used.
-func FormatSearchReport(report SearchReport) string {
+func FormatSearchReport(report searchReport) string {
 	var b strings.Builder
 	if report.Fallback {
 		fmt.Fprintf(&b, "[fallback] no line matched all %d query word(s) (%s); relaxed to any-word match, ordered by matched-word count then recency.\n",
 			len(report.Words), strings.Join(report.Words, " "))
 	}
 	for _, h := range report.Hits {
-		fmt.Fprintf(&b, "%s %s: %s\n", h.Layer.Tag(), h.Path, h.Line)
+		fmt.Fprintf(&b, "%s %s: %s\n", h.Layer.tag(), h.Path, h.Line)
 	}
 	return b.String()
 }

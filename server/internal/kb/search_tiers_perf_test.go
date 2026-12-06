@@ -56,7 +56,7 @@ func TestSearchTieredP95Budget(t *testing.T) {
 	const limit = 40
 	for i := 0; i < 30; i++ { // warm the walk and text caches
 		_ = e.SearchRanked(tierPerfTerm, true, limit)
-		_ = e.SearchTiered(tierPerfTerm, true, limit, nil)
+		_ = e.searchTiered(tierPerfTerm, true, limit, nil)
 	}
 	const n = 120
 	oldD := make([]time.Duration, n)
@@ -67,7 +67,7 @@ func TestSearchTieredP95Budget(t *testing.T) {
 		oldD[i] = time.Since(start)
 
 		start = time.Now()
-		rep := e.SearchTiered(tierPerfTerm, true, limit, nil)
+		rep := e.searchTiered(tierPerfTerm, true, limit, nil)
 		newD[i] = time.Since(start)
 		if len(rep.Hits) == 0 {
 			t.Fatal("tiered perf search returned no hits")
@@ -95,6 +95,6 @@ func BenchmarkSearchTieredP1(b *testing.B) {
 	e := buildTierPerfEngine(b)
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		_ = e.SearchTiered(tierPerfTerm, true, 40, nil)
+		_ = e.searchTiered(tierPerfTerm, true, 40, nil)
 	}
 }
