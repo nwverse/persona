@@ -5,11 +5,16 @@
 // - Active write-scope conflicts (GET /write-conflicts)
 // - Read-only merge train snapshot (GET /mergetrain)
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { formatDate, t } from "../../i18n";
+import { t } from "../../i18n";
 import { credentialOwner, errorText } from "../../lib/api";
-import { ago, safeWebURL } from "../../lib/format";
-import { Button, Loading, toast } from "../../ui/atoms";
+import { safeWebURL } from "../../lib/format";
+import { Button, PageLoading, toast } from "../../ui/atoms";
+import { Empty } from "../../ui/Empty";
 import { Icon } from "../../ui/icons";
+import { ListError } from "../../ui/ListError";
+import { SearchField } from "../../ui/SearchField";
+import { When } from "../../ui/When";
+import { Segmented } from "../../views/assistant/parts";
 import {
   fetchWorkspaceDecisionGroups,
   fetchWorkspaceMergeTrain,
@@ -470,21 +475,12 @@ export function WorkspaceDecisionsPanel({
       )}
 
       {loading && !data ? (
-        <div className="flex h-32 items-center justify-center">
-          <Loading />
-        </div>
+        <PageLoading className="h-32" />
       ) : error ? (
-        <div className="tw-panel-card flex flex-col items-center gap-2 py-6 text-center" role="alert">
-          <p className="text-meta text-ink-2">{errorText(error)}</p>
-          <Button tone="secondary" size="sm" icon="retry" onClick={handleRefresh}>
-            {t("task-workspace.retry")}
-          </Button>
-        </div>
+        <ListError text={errorText(error)} onRetry={handleRefresh} />
       ) : !scopedData || scopedData.groups.length === 0 ? (
-        <div className="tw-panel-card flex flex-col items-center gap-2 py-8 text-center" data-testid="tw-decisions-empty">
-          <Icon name="check" size={20} className="text-green" />
-          <p className="text-sm font-medium text-ink">{t("task-workspace.decisions_empty_title")}</p>
-          <p className="max-w-xs text-submeta text-ink-3">{t("task-workspace.decisions_empty_body")}</p>
+        <div className="tw-panel-card" data-testid="tw-decisions-empty">
+          <Empty icon="check" title={t("task-workspace.decisions_empty_title")} detail={t("task-workspace.decisions_empty_body")} />
         </div>
       ) : (
         <div className="flex flex-col gap-2.5">
@@ -570,11 +566,7 @@ export function WorkspaceDecisionsPanel({
                               >
                                 {displayTitle(item.task_id)}
                               </button>
-                              {item.asked_at && (
-                                <span className="shrink-0 text-submeta text-ink-3 tabular-nums">
-                                  {ago(item.asked_at) || formatDate(item.asked_at)}
-                                </span>
-                              )}
+                              {item.asked_at && <When at={item.asked_at} className="shrink-0 text-submeta text-ink-3" />}
                             </div>
                             {promptText && (
                               <p className="text-tree-row text-ink-2 [overflow-wrap:anywhere]">{promptText}</p>
@@ -783,28 +775,16 @@ export function WorkspaceMaintenancePanel({
           <h2 className="text-card-title font-semibold text-ink">{t("task-workspace.maintenance_title")}</h2>
           <p className="text-submeta text-ink-3">{t("task-workspace.maintenance_subtitle")}</p>
         </div>
-        <div className="tw-segmented" role="tablist" aria-label={t("task-workspace.maintenance_title")}>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={subTab === "reorganize"}
-            data-testid="tw-maint-tab-reorganize"
-            onClick={() => setSubTab("reorganize")}
-            className="tw-segmented-btn"
-          >
-            {t("task-workspace.reorganize_tab")}
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={subTab === "retitle"}
-            data-testid="tw-maint-tab-retitle"
-            onClick={() => setSubTab("retitle")}
-            className="tw-segmented-btn"
-          >
-            {t("task-workspace.retitle_tab")}
-          </button>
-        </div>
+        <Segmented
+          compact
+          label={t("task-workspace.maintenance_title")}
+          value={subTab}
+          onChange={setSubTab}
+          options={[
+            { v: "reorganize", label: t("task-workspace.reorganize_tab"), testId: "tw-maint-tab-reorganize" },
+            { v: "retitle", label: t("task-workspace.retitle_tab"), testId: "tw-maint-tab-retitle" },
+          ]}
+        />
       </div>
 
       {subTab === "reorganize" ? (
@@ -866,13 +846,12 @@ export function WorkspaceMaintenancePanel({
               </div>
             </div>
 
-            <input
-              type="search"
+            <SearchField
+              tone="inset"
+              size="sm"
               value={search}
-              onChange={(e) => setSearch(e.target.value)}
+              onChange={setSearch}
               placeholder={t("task-workspace.reorganize_search_placeholder")}
-              aria-label={t("task-workspace.reorganize_search_placeholder")}
-              className="tw-input"
             />
 
             <div className="tw-picker-list divide-y divide-line">
@@ -1172,21 +1151,12 @@ export function WorkspaceConflictsPanel({
       </div>
 
       {loading && conflicts.length === 0 ? (
-        <div className="flex h-32 items-center justify-center">
-          <Loading />
-        </div>
+        <PageLoading className="h-32" />
       ) : error ? (
-        <div className="tw-panel-card flex flex-col items-center gap-2 py-6 text-center" role="alert">
-          <p className="text-meta text-ink-2">{errorText(error)}</p>
-          <Button tone="secondary" size="sm" icon="retry" onClick={onRefresh}>
-            {t("task-workspace.retry")}
-          </Button>
-        </div>
+        <ListError text={errorText(error)} onRetry={onRefresh} />
       ) : conflicts.length === 0 ? (
-        <div className="tw-panel-card flex flex-col items-center gap-2 py-8 text-center" data-testid="tw-conflicts-empty">
-          <Icon name="shield" size={20} className="text-green" />
-          <p className="text-sm font-medium text-ink">{t("task-workspace.conflicts_empty_title")}</p>
-          <p className="max-w-xs text-submeta text-ink-3">{t("task-workspace.conflicts_empty_body")}</p>
+        <div className="tw-panel-card" data-testid="tw-conflicts-empty">
+          <Empty icon="shield" title={t("task-workspace.conflicts_empty_title")} detail={t("task-workspace.conflicts_empty_body")} />
         </div>
       ) : (
         <ul className="flex flex-col gap-2.5">
@@ -1390,11 +1360,7 @@ export function WorkspaceMergeTrainPanel({
           {item.head_oid && (
             <code className="tw-path-chip">{item.head_oid.slice(0, 7)}</code>
           )}
-          {item.checked_at && (
-            <span className="text-submeta text-ink-3 tabular-nums">
-              {ago(item.checked_at) || formatDate(item.checked_at)}
-            </span>
-          )}
+          {item.checked_at && <When at={item.checked_at} className="text-submeta text-ink-3" />}
         </div>
       </li>
     );
@@ -1422,21 +1388,12 @@ export function WorkspaceMergeTrainPanel({
       </div>
 
       {loading && !snapshot ? (
-        <div className="flex h-32 items-center justify-center">
-          <Loading />
-        </div>
+        <PageLoading className="h-32" />
       ) : error ? (
-        <div className="tw-panel-card flex flex-col items-center gap-2 py-6 text-center" role="alert">
-          <p className="text-meta text-ink-2">{errorText(error)}</p>
-          <Button tone="secondary" size="sm" icon="retry" onClick={() => setReloadTick((n) => n + 1)}>
-            {t("task-workspace.retry")}
-          </Button>
-        </div>
+        <ListError text={errorText(error)} onRetry={() => setReloadTick((n) => n + 1)} />
       ) : !scopedSnapshot || scopedSnapshot.repos.length === 0 ? (
-        <div className="tw-panel-card flex flex-col items-center gap-2 py-8 text-center" data-testid="tw-mergetrain-empty">
-          <Icon name="merge" size={20} className="text-ink-3" />
-          <p className="text-sm font-medium text-ink">{t("task-workspace.mergetrain_empty_title")}</p>
-          <p className="max-w-xs text-submeta text-ink-3">{t("task-workspace.mergetrain_empty_body")}</p>
+        <div className="tw-panel-card" data-testid="tw-mergetrain-empty">
+          <Empty icon="merge" title={t("task-workspace.mergetrain_empty_title")} detail={t("task-workspace.mergetrain_empty_body")} />
         </div>
       ) : (
         <div className="flex flex-col gap-2.5">
