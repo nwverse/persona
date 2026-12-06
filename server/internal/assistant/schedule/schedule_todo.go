@@ -369,7 +369,7 @@ func (s *Component) FinishScheduledTodo(ctx context.Context, task Task, run Sche
 				before = &baseline
 			}
 		}
-		lang, loc := s.host.Lang(ctx), s.host.Location(ctx)
+		lang, loc := s.lang(ctx), s.location(ctx)
 		var work scheduleWork
 		if !first && before != nil {
 			work = scheduledTodoWork(*before, after, since)
@@ -417,10 +417,10 @@ func (s *Component) FinishScheduledTodo(ctx context.Context, task Task, run Sche
 		}
 		result.NoProgress = progress.NoProgress
 		if result.Reason == "" {
-			result.Reason = i18n.T(s.host.Lang(ctx), "assistant-schedule.todo_no_evidence")
+			result.Reason = i18n.T(s.lang(ctx), "assistant-schedule.todo_no_evidence")
 		}
 		if result.State == "unknown" {
-			result.Reason = i18n.T(s.host.Lang(ctx), "assistant-schedule.todo_unknown", i18n.Args{"reason": result.Reason})
+			result.Reason = i18n.T(s.lang(ctx), "assistant-schedule.todo_unknown", i18n.Args{"reason": result.Reason})
 		}
 		progress.Assessment = result
 		tasks := slices.Clone(sc.Tasks)
@@ -438,7 +438,7 @@ func (s *Component) FinishScheduledTodo(ctx context.Context, task Task, run Sche
 		sc.Runs[j].TodoProgress = &result
 	}
 	result := *sc.Runs[j].TodoProgress
-	if s.host.Store() != nil {
+	if s.store() != nil {
 		err = s.saveRunsLocked(ctx, sc)
 	}
 	cur = sc.Tasks[i]
@@ -455,9 +455,9 @@ func (s *Component) FinishScheduledTodo(ctx context.Context, task Task, run Sche
 }
 
 func (s *Component) scheduledTodoSaveFailed(ctx context.Context, task Task, run ScheduleRun, cause error, committed *ScheduleTodoAssessment) {
-	s.host.Logf("task %s run %s: save to-do progress: %v", task.ID, run.ID, cause)
-	detail := i18n.T(s.host.Lang(ctx), "assistant-schedule.todo_save_failed", i18n.Args{
-		"name": task.LabelIn(s.host.Lang(ctx)), "error": strings.ReplaceAll(cause.Error(), "\x00", ""),
+	s.logf("task %s run %s: save to-do progress: %v", task.ID, run.ID, cause)
+	detail := i18n.T(s.lang(ctx), "assistant-schedule.todo_save_failed", i18n.Args{
+		"name": task.LabelIn(s.lang(ctx)), "error": strings.ReplaceAll(cause.Error(), "\x00", ""),
 	})
 	if sc, err := s.LockedSchedule(ctx); err == nil {
 		if j := slices.IndexFunc(sc.Runs, func(r ScheduleRun) bool { return r.ID == run.ID }); j >= 0 {
@@ -466,9 +466,9 @@ func (s *Component) scheduledTodoSaveFailed(ctx context.Context, task Task, run 
 				result = *committed
 			}
 			sc.Runs[j].TodoProgress = &result
-			if s.host.Store() != nil {
+			if s.store() != nil {
 				if err := s.saveRunsLocked(ctx, sc); err != nil {
-					s.host.Logf("task %s run %s: save progress error: %v", task.ID, run.ID, err)
+					s.logf("task %s run %s: save progress error: %v", task.ID, run.ID, err)
 				}
 			}
 		}
@@ -492,7 +492,7 @@ func (s *Component) EscalateScheduledTodo(ctx context.Context, task Task, run Sc
 		tasks := slices.Clone(sc.Tasks)
 		tasks[i].TodoProgress = &progress
 		if err := s.SaveLocked(sc, tasks); err != nil {
-			s.host.Logf("task %s: save no-progress escalation: %v", task.ID, err)
+			s.logf("task %s: save no-progress escalation: %v", task.ID, err)
 		}
 	}
 }

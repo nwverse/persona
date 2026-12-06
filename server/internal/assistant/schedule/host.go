@@ -361,3 +361,10 @@ type Component struct {
 
 // New is the schedule component on h, its books empty as the Service's were.
 func New(h Host) *Component { return &Component{host: h} }
+
+// logf, lang, location and store are the Host's base under the names they had as the Service's methods, which
+// schedule_todo.go still reads them by, so that git sees the file moved from the root's (#23799).
+func (c *Component) logf(format string, args ...any)             { c.host.Logf(format, args...) }
+func (c *Component) lang(ctx context.Context) i18n.Lang          { return c.host.Lang(ctx) }
+func (c *Component) location(ctx context.Context) *time.Location { return c.host.Location(ctx) }
+func (c *Component) store() platform.Store                       { return c.host.Store() }
