@@ -34,8 +34,16 @@ type stdioNode struct {
 	bin  string
 	busy atomic.Bool
 	down atomic.Bool
-	mu   sync.Mutex
-	dial int
+	// busyOnceInstalled: busy while remote_bin is the hub's build (work started during the transfer).
+	busyOnceInstalled atomic.Bool
+	mu                sync.Mutex
+	dial              int
+}
+
+func (n *stdioNode) dials() int {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.dial
 }
 
 func (n *stdioNode) version() string {
@@ -64,7 +72,8 @@ func (n *stdioNode) dialNode(context.Context) (net.Conn, error) {
 		case "node.info":
 			return info, nil
 		case "sessions.list":
-			return map[string]any{"sessions": []proto.Session{}, "update_busy": n.busy.Load()}, nil
+			busy := n.busy.Load() || n.busyOnceInstalled.Load() && n.version() == "hub-build"
+			return map[string]any{"sessions": []proto.Session{}, "update_busy": busy}, nil
 		}
 		return map[string]any{"ok": true}, nil
 	}
@@ -87,6 +96,9 @@ type sshRig struct {
 func newSSHRig(t *testing.T, auto, busy bool, more ...string) *sshRig {
 	t.Helper()
 	isolateNodeBinaries(t)
+	if deployPoll > 20*time.Millisecond { // a test that set its own timers keeps them
+		withDeployTimers(t, 30*time.Second, 20*time.Millisecond, deployTransferIdle, deployTailcatSettle)
+	}
 	plat := runtime.GOOS + "-" + runtime.GOARCH
 	copyFile(t, updatetest.VersionedProgram(t, "personad", runtime.GOOS, runtime.GOARCH, "hub-build"), filepath.Join(nodeBinaryDir(), "personad-"+plat))
 	r := &sshRig{nodes: map[string]*stdioNode{}, ms: map[string]*Machine{}}
@@ -177,6 +189,34 @@ func TestAutomaticSSHUpdateWaitsUntilTheNodeIsIdle(t *testing.T) {
 		t.Fatalf("remote_bin after the update: %q", v)
 	}
 	if record, found := r.record(t); !found || record.Target != "hub-build" || record.State != "succeeded" {
+		t.Fatalf("kept outcome: %+v found=%v", record, found)
+	}
+}
+
+// Work that starts during the transfer holds the restart: the update looks again after the install and reconnects
+// only once the node is idle.
+func TestAutomaticSSHUpdateLooksAgainBeforeRestarting(t *testing.T) {
+	r := newSSHRig(t, false, false)
+	r.n.busyOnceInstalled.Store(true)
+	dials := r.n.dials()
+	r.d.mu.Lock()
+	r.d.cfg.AutoUpdateNodes = true
+	r.d.mu.Unlock()
+	if err := r.m.startAutoDeploy(); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, 10*time.Second, "installed", func() bool { return r.installed(t) == "hub-build" })
+	waitMachine(t, r.m, 5*time.Second, func(s proto.Machine) bool { return s.Deploying && s.DeployPhase == "waiting_idle" })
+	time.Sleep(300 * time.Millisecond)
+	if got := r.n.dials(); got != dials {
+		t.Fatalf("the busy node was restarted: %d connections, want %d", got, dials)
+	}
+	r.n.busyOnceInstalled.Store(false)
+	waitMachine(t, r.m, 30*time.Second, func(s proto.Machine) bool { return !s.Deploying })
+	if e := r.m.snapshot().DeployError; e != "" {
+		t.Fatalf("the update failed: %s", e)
+	}
+	if record, found := r.record(t); !found || record.State != "succeeded" {
 		t.Fatalf("kept outcome: %+v found=%v", record, found)
 	}
 }

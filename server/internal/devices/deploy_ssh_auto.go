@@ -3,6 +3,7 @@ package devices
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os/exec"
 	"strconv"
 	"strings"
@@ -61,9 +62,11 @@ func (m *Machine) waitIdleBeforeTransfer(ctx context.Context, target string) err
 }
 
 // waitIdleBeforeRestart is the second look of an automatic update, after the install and before the reconnect that
-// restarts the node. The new build is in place by then, and the next connection runs it whatever happens, so nothing
-// defers here: a machine gone, automatic updates turned off or a Redeploy all end the wait and the update finishes.
+// restarts the node (shown as waiting_idle again, then restarting). The new build is in place by then, and the next
+// connection runs it whatever happens, so nothing defers here: a machine gone, automatic updates turned off, a node
+// that does not answer or a Redeploy all end the wait and the update finishes.
 func (m *Machine) waitIdleBeforeRestart(ctx context.Context) {
+	m.setDeployPhaseIf(func() bool { return m.deployAutoWait }, "waiting_idle")
 	_ = m.waitIdleWhile(ctx, func() error {
 		m.mu.Lock()
 		goOn := m.deployAutoWait && m.online
@@ -73,16 +76,36 @@ func (m *Machine) waitIdleBeforeRestart(ctx context.Context) {
 		}
 		return nil
 	})
+	m.setDeployPhaseIf(func() bool { return true }, "restarting")
 }
 
+// setDeployPhaseIf shows phase on the machine's card while a deploy runs and when (asked under m.mu) holds.
+func (m *Machine) setDeployPhaseIf(when func() bool, phase string) {
+	m.mu.Lock()
+	set := m.deploying && when()
+	if set {
+		m.deployPhase = phase
+	}
+	m.mu.Unlock()
+	if set {
+		m.d.changed()
+	}
+}
+
+// maxFailedLooks is how many looks at the node may fail in one wait for idle before the wait gives up: the first
+// wait defers the update, the second goes on with it.
+const maxFailedLooks = 5
+
 func (m *Machine) waitIdleWhile(ctx context.Context, goesOn func() error) error {
-	for {
+	for failed := 1; ; failed++ {
 		err := m.waitNodeIdleWhile(ctx, time.Time{}, goesOn)
 		switch {
 		case err == nil, ctx.Err() != nil:
 			return ctx.Err()
 		case errors.Is(err, errUpdateDeferred):
 			return err
+		case failed >= maxFailedLooks:
+			return errors.Join(errUpdateDeferred, fmt.Errorf("the node did not say whether it is busy: %w", err))
 		}
 		// The look itself failed (a slow answer, a connection that is being replaced): ask again while it goes on.
 		m.d.logf("[%s] update: %v; asking again", m.cfg.ID, err)
