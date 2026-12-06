@@ -3,16 +3,28 @@ package assistantwire
 import "time"
 
 // InboxItemKind names the kind of an Inbox item on the wire.
+// Built-in assistant and connector kinds are declared below; custom connector
+// extensions may emit additional manifest-declared kind strings, so clients
+// must tolerate unknown values.
 type InboxItemKind string
 
 const (
-	InboxItemKindDM            InboxItemKind = "dm"
-	InboxItemKindGroup         InboxItemKind = "group"
-	InboxItemKindBot           InboxItemKind = "bot"
-	InboxItemKindMail          InboxItemKind = "mail"
-	InboxItemKindPost          InboxItemKind = "post"
-	InboxItemKindSystem        InboxItemKind = "system"
-	InboxItemKindAssistantPost InboxItemKind = "assistant_post"
+	InboxItemKindDM              InboxItemKind = "dm"
+	InboxItemKindMention         InboxItemKind = "mention"
+	InboxItemKindGroup           InboxItemKind = "group"
+	InboxItemKindBot             InboxItemKind = "bot"
+	InboxItemKindMail            InboxItemKind = "mail"
+	InboxItemKindDoc             InboxItemKind = "doc"
+	InboxItemKindMoment          InboxItemKind = "moment"
+	InboxItemKindAssistantPost   InboxItemKind = "assistant_post"
+	InboxItemKindBotHandoff      InboxItemKind = "bot_handoff"
+	InboxItemKindOwnerPromise    InboxItemKind = "owner_promise"
+	InboxItemKindReviewConflict  InboxItemKind = "review_conflict"
+	InboxItemKindReviewRequested InboxItemKind = "review_requested"
+	InboxItemKindTeamMention     InboxItemKind = "team_mention"
+	InboxItemKindAssign          InboxItemKind = "assign"
+	InboxItemKindAuthor          InboxItemKind = "author"
+	InboxItemKindCIFailed        InboxItemKind = "ci_failed"
 )
 
 // InboxExternalGroupMember is one lightweight Inbox row summary inside a read-only external_ref group.

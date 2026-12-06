@@ -28,7 +28,10 @@ const (
 	groupMaxMinItems     = 100
 )
 
-var groupURLRe = lazyre.New(`https?://[^\s<>"\x60]+`)
+var (
+	groupURLRe            = lazyre.New(`https?://[^\s<>"\x60]+`)
+	errInboxGroupMinItems = i18n.ErrEnglish("inbox-errors.group_min_items", i18n.Args{"max": groupMaxMinItems})
+)
 
 // ConnectorGroupURLs collects direct external object URLs from a connector block's URL fields and tags.
 func ConnectorGroupURLs(rawURL, openURL string, tags []connector.Tag) []string {
@@ -92,7 +95,7 @@ func ParseGroupQuery(values url.Values) (GroupQuery, error) {
 	if raw := strings.TrimSpace(values.Get("min_items")); raw != "" {
 		n, err := strconv.Atoi(raw)
 		if err != nil || n < 1 || n > groupMaxMinItems {
-			return GroupQuery{}, fmt.Errorf("min_items must be between 1 and %d", groupMaxMinItems)
+			return GroupQuery{}, errInboxGroupMinItems
 		}
 		q.minItems = n
 	}

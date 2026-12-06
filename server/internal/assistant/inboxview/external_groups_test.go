@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/inboxview"
 	w "github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/modapi"
 )
 
@@ -293,12 +294,22 @@ func TestInboxGroupsHTTPReadOnlyNoContextTruncationAndConcurrentRace(t *testing.
 		}
 	}
 
-	// Bad min_items returns 400.
+	// Bad min_items returns 400 and localizes across en, zh-Hans and ja.
 	badRec := httptest.NewRecorder()
 	badReq := httptest.NewRequest(http.MethodGet, "/api/v1/inbox/groups?min_items=0", nil)
 	badReq.Header.Set(assistant.RoleHeader, "full")
 	svc.ServeHTTP(badRec, badReq)
 	if badRec.Code != http.StatusBadRequest {
 		t.Fatalf("invalid min_items returned %d, want 400", badRec.Code)
+	}
+	_, qErr := inboxview.ParseGroupQuery(url.Values{"min_items": {"0"}})
+	if qErr == nil {
+		t.Fatal("expected ParseGroupQuery error for min_items=0")
+	}
+	for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
+		want := i18n.T(lang, "inbox-errors.group_min_items", i18n.Args{"max": 100})
+		if got := i18n.Localize(qErr, lang); got != want {
+			t.Fatalf("Localize(min_items err, %s) = %q, want %q", lang, got, want)
+		}
 	}
 }
