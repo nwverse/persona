@@ -106,6 +106,10 @@ interface TodoCache {
 /** How long a Today card is held before an open asks the hub again whether its day has moved on (#5194). */
 private val todayRecheck = Duration.ofMinutes(10)
 private const val maximumFeedPages = 64
+private const val MAX_PLANS = 1_000
+private const val MAX_FEED_VERSIONS = 8_000
+private const val MAX_FEED_ITEMS_PER_CONVERSATION = 2_000
+private const val MAX_FEED_TEXT_CHARS = 4_000_000L
 
 /** Default settle window for coalescing bursts of hub `TodosEvent` notifications into one reload. */
 private const val defaultTodoEventDebounceMillis = 250L
@@ -120,6 +124,10 @@ class TasksStore(
     private val quickResults: PhoneQuickResults? = null,
     /** Short settle window for coalescing `TodosEvent` bursts; direct `reloadTodos()` still runs immediately. */
     private val todoEventDebounceMillis: Long = defaultTodoEventDebounceMillis,
+    private val maxPlans: Int = MAX_PLANS,
+    private val maxFeedVersions: Int = MAX_FEED_VERSIONS,
+    private val maxFeedItemsPerConversation: Int = MAX_FEED_ITEMS_PER_CONVERSATION,
+    private val maxFeedTextChars: Long = MAX_FEED_TEXT_CHARS,
 ) : TodoDecisionsSource, TodoImagesSource, TodoCausalTraceSource {
     /** Created calendar event id → its Undo state, for as long as this store lives (iOS `TasksStore.undone`). */
     private val _quickResultUndos = MutableStateFlow<Map<Long, QuickResultUndo>>(emptyMap())
@@ -198,7 +206,8 @@ class TasksStore(
     val plans: StateFlow<Map<String, TaskPlan>> = _plans.asStateFlow()
     private val _feeds = MutableStateFlow<Map<String, List<FeedItem>>>(emptyMap())
     private val feedLock = Any()
-    private val feedVersions = mutableMapOf<String, Long>()
+    private val feedVersions = LinkedHashMap<String, Long>()
+    private val feedChars = mutableMapOf<String, Long>()
     val feeds: StateFlow<Map<String, List<FeedItem>>> = _feeds.asStateFlow()
     private val _taskCards = MutableStateFlow<Map<String, List<persona.core.contracts.AssistantTaskCard>>>(emptyMap())
     val taskCards: StateFlow<Map<String, List<persona.core.contracts.AssistantTaskCard>>> = _taskCards.asStateFlow()
@@ -236,7 +245,25 @@ class TasksStore(
     val heldPushesFailed: StateFlow<Boolean> = _heldPushesFailed.asStateFlow()
     private val heldPushesRevision = java.util.concurrent.atomic.AtomicLong(0L)
 
+    private fun putPlans(plans: Map<String, TaskPlan>) {
+        if (plans.isEmpty()) return
+        _plans.update { current ->
+            val next = LinkedHashMap(current)
+            for ((id, plan) in plans) {
+                next.remove(id)
+                next[id] = plan
+            }
+            while (next.size > maxPlans) {
+                val iterator = next.entries.iterator()
+                if (!iterator.hasNext()) break
+                iterator.next().also { iterator.remove() }
+            }
+            next
+        }
+    }
+
     init {
+        require(maxPlans > 0 && maxFeedVersions > 0 && maxFeedItemsPerConversation > 0 && maxFeedTextChars > 0)
         if (cache != null) scope.launch(start = CoroutineStart.UNDISPATCHED) {
             val cached = try { cache.read() } catch (e: CancellationException) { throw e } catch (_: Exception) { null }
             if (!cached.isNullOrEmpty()) synchronized(todosLock) {
@@ -249,7 +276,7 @@ class TasksStore(
                     is TodosEvent -> requestTodosReload(immediate = false)
                     is persona.core.contracts.SessionsListEvent -> agentLookup.refresh()
                     is AssistantFeedEvent -> { api.noteFeedOwner(e.item, e.manager); received(listOf(e.item)) }
-                    is TaskPlanEvent -> _plans.update { it + (e.plan.id to e.plan) }
+                    is TaskPlanEvent -> putPlans(mapOf(e.plan.id to e.plan))
                     is AssistantViewEvent -> cards.view(e.conversation, e.view)
                     is AssistantViewActionEvent -> cards.answer(e.conversation, e.action)
                     is AssistantViewBlockEvent -> cards.block(e.conversation, e.key)
@@ -748,7 +775,7 @@ class TasksStore(
             }
             val versions = synchronized(feedLock) { feedVersions.toMap() }
             runCatching { readFeedPages(conversation, since) }.onSuccess { res ->
-                if (res.plans.isNotEmpty()) _plans.update { it + res.plans }
+                if (res.plans.isNotEmpty()) putPlans(res.plans)
                 res.taskCards?.takeIf { it.isNotEmpty() }?.let { cards ->
                     _taskCards.update { held ->
                         val merged = held[conversation].orEmpty().associateBy { it.id }.toMutableMap()
@@ -861,6 +888,9 @@ class TasksStore(
         }
     }
 
+    private fun feedTextChars(item: FeedItem): Long =
+        64L + (item.ref?.length ?: 0) + (item.body?.toString()?.length ?: 0)
+
     private fun received(items: List<FeedItem>, conversation: String? = null, readVersions: Map<String, Long>? = null) = synchronized(feedLock) {
         // A response captured before a write or live update cannot resurrect a dismissed draft or undo an Undo.
         val current = items.filter { readVersions == null || readVersions[it.id] == feedVersions[it.id] }
@@ -870,13 +900,39 @@ class TasksStore(
         }
         current.forEach { item ->
             val old = _feeds.value[item.conversation].orEmpty().firstOrNull { it.id == item.id }
-            if (old != item) feedVersions[item.id] = (feedVersions[item.id] ?: 0L) + 1L
+            if (old != item) {
+                val previousVersion = feedVersions[item.id]
+                feedVersions.remove(item.id)
+                feedVersions[item.id] = (previousVersion ?: 0L) + 1L
+                while (feedVersions.size > maxFeedVersions) {
+                    val iterator = feedVersions.entries.iterator()
+                    if (!iterator.hasNext()) break
+                    iterator.next().also { iterator.remove() }
+                }
+            }
         }
-        _feeds.update { feeds ->
-            var next = conversation?.let { if (it in feeds) feeds else feeds + (it to emptyList()) } ?: feeds
-            for ((c, list) in current.groupBy { it.conversation }) next = next + (c to AssistantLines.merge(next[c].orEmpty(), list))
-            next
+        var next = _feeds.value
+        if (conversation != null && conversation !in next) next = next + (conversation to emptyList())
+        for ((c, batch) in current.groupBy { it.conversation }) {
+            val previous = next[c].orEmpty()
+            val previousById = previous.associateBy(FeedItem::id)
+            val merged = AssistantLines.merge(previous, batch)
+            var chars = feedChars[c] ?: previous.sumOf(::feedTextChars)
+            for (item in batch) {
+                previousById[item.id]?.let { chars -= feedTextChars(it) }
+                chars += feedTextChars(item)
+            }
+            var start = 0
+            // Never remove the newest item just because one unusually large card exceeds the whole budget.
+            while (start < merged.size - 1 && (merged.size - start > maxFeedItemsPerConversation || chars > maxFeedTextChars)) {
+                chars -= feedTextChars(merged[start])
+                start++
+            }
+            val kept = if (start == 0) merged else merged.drop(start)
+            feedChars[c] = chars.coerceAtLeast(0L)
+            next = next + (c to kept)
         }
+        _feeds.value = next
         if (current.any { it.kind == "task" || it.kind == "receipt" }) reloadTodos()
     }
 
@@ -931,7 +987,7 @@ class TasksStore(
     /** [edits] is "Edit": the plan's tasks as the user changed them, by index (null: as planned). */
     fun startPlan(plan: TaskPlan, remember: Boolean, onError: (Throwable) -> Unit, edits: List<PlanTask>? = null, manager: String? = null) = act(plan.id, onError) {
         val p = withContext(planOwner(plan, manager)) { if (edits == null) api.startPlan(plan.id, remember) else api.startPlan(plan.id, remember, edits) }
-        _plans.update { it + (p.id to p) }; reloadTodos()
+        putPlans(mapOf(p.id to p)); reloadTodos()
     }
 
     fun dismissPlan(plan: TaskPlan, onError: (Throwable) -> Unit, manager: String? = null) = act(plan.id, onError) {
