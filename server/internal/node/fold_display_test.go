@@ -28,7 +28,7 @@ func TestCodexLiveNameCanonicalizesFoldCall(t *testing.T) {
 			want: "mcp__persona__mail_send",
 		},
 		{
-			name: "legacy jarvis persona_call alias shows inner with legacy namespace",
+			name: "legacy pre-rename persona_call alias shows inner with legacy namespace",
 			item: codexLiveItem{Type: "McpToolCall", Server: compat.MCPServer, Tool: compat.FoldCallAlias, Arguments: envelope("todo_create")},
 			want: "mcp__" + compat.MCPServer + "__todo_create",
 		},

@@ -85,7 +85,7 @@ func MCPRegistrationServers(servers map[string]any, legacy bool) map[string]any 
 	return servers
 }
 
-// normalizeRegistrationEnv mirrors Persona/Jarvis environment names on the
+// normalizeRegistrationEnv mirrors canonical and pre-rename environment names on the
 // built-in registration's env map, accepting both map[string]string and the
 // generic map[string]any form produced by JSON-decoded configurations.
 func normalizeRegistrationEnv(config map[string]any) {
@@ -223,9 +223,10 @@ func CodexMCPAliases(args []string) []string {
 
 // foldMetaBare strips any Persona MCP namespace qualification from a tool name
 // and returns the bare wire name. It accepts the double-underscore wire form
-// (mcp__persona__persona_tool_call, mcp__jarvis__persona_call), Antigravity's
-// single-underscore form (mcp_persona_<hex>_persona_tool_call) and the runtime
-// dot form (persona.persona_tool_call). A non-Persona name is returned as-is.
+// under either the canonical or the pre-rename server namespace (the latter is
+// the compat.MCPServer constant), Antigravity's single-underscore form
+// (mcp_persona_<hex>_persona_tool_call) and the runtime dot form
+// (persona.persona_tool_call). A non-Persona name is returned as-is.
 func foldMetaBare(name string) string {
 	name = CanonicalMCPToolName(name)
 	if rest, ok := strings.CutPrefix(name, "mcp__"); ok {
@@ -289,11 +290,12 @@ func FoldInnerCall(toolName string, input json.RawMessage) (inner string, innerA
 
 // FoldCanonicalName maps a fold meta-call's display/tracking name to the real
 // inner tool name. Qualification is preserved in the same form the outer call
-// used (mcp__persona__<inner>, mcp__jarvis__<inner>, persona.<inner>); a bare
-// meta name maps to the bare inner name. Any non-fold or malformed input is
-// returned unchanged. The node's tool views, runtime events and Codex live
-// tools all route through this one function so the card, the live status line
-// and correlation/tracking name the original tool (ST3b).
+// used (the canonical mcp__persona__<inner> form, the pre-rename namespace
+// form via compat.MCPServer, or persona.<inner>); a bare meta name maps to the
+// bare inner name. Any non-fold or malformed input is returned unchanged. The
+// node's tool views, runtime events and Codex live tools all route through this
+// one function so the card, the live status line and correlation/tracking name
+// the original tool (ST3b).
 func FoldCanonicalName(toolName string, input json.RawMessage) string {
 	inner, _, ok := FoldInnerCall(toolName, input)
 	if !ok {

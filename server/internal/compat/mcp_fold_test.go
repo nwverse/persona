@@ -31,7 +31,7 @@ func TestFoldInnerCallMapping(t *testing.T) {
 		{name: "bare canonical", toolName: FoldCallTool, input: env("mail_send", map[string]any{"to": "a@example.com"}), wantInner: "mail_send", wantArgs: `{"to":"a@example.com"}`, wantOK: true},
 		{name: "bare agy alias", toolName: FoldCallAlias, input: env("todo_list", map[string]any{}), wantInner: "todo_list", wantArgs: `{}`, wantOK: true},
 		{name: "canonical persona namespace", toolName: "mcp__persona__" + FoldCallTool, input: env("kb_search", map[string]any{"q": "x"}), wantInner: "kb_search", wantArgs: `{"q":"x"}`, wantOK: true},
-		{name: "legacy jarvis namespace", toolName: "mcp__" + MCPServer + "__" + FoldCallTool, input: env("phone_contacts_search", map[string]any{}), wantInner: "phone_contacts_search", wantArgs: `{}`, wantOK: true},
+		{name: "legacy pre-rename namespace", toolName: "mcp__" + MCPServer + "__" + FoldCallTool, input: env("phone_contacts_search", map[string]any{}), wantInner: "phone_contacts_search", wantArgs: `{}`, wantOK: true},
 		{name: "legacy namespace agy alias", toolName: "mcp__" + MCPServer + "__" + FoldCallAlias, input: env("report_to_supervisor", map[string]any{"kind": "done"}), wantInner: "report_to_supervisor", wantArgs: `{"kind":"done"}`, wantOK: true},
 		{name: "antigravity single underscore", toolName: "mcp_persona_persona_tool_call", input: env("mail_send", map[string]any{}), wantInner: "mail_send", wantArgs: `{}`, wantOK: true},
 		{name: "antigravity hex suffix", toolName: "mcp_persona_1234abcd_persona_call", input: env("todo_create", map[string]any{"title": "t"}), wantInner: "todo_create", wantArgs: `{"title":"t"}`, wantOK: true},

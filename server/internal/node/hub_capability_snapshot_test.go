@@ -13,7 +13,7 @@ import (
 // ST3c HUP boundary (#23568): a SIGHUP/deploy process replacement starts a
 // fresh Node whose capability atomic is false until the new hub hello/configure
 // arrives. Serve's startup writeClaudeConfig used to rewrite the shared mcp.json
-// as the dual persona+jarvis file in that window, briefly downgrading a
+// as the dual canonical-plus-pre-rename file in that window, briefly downgrading a
 // previously confirmed single-namespace file. The node-local
 // hub-capabilities.json seed makes the startup write reuse the confirmed
 // snapshot; configure still refreshes and persists the live truth.

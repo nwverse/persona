@@ -371,16 +371,3 @@ func TestHerdrResumeCommandAlignsMCPConfigWithSnapshot(t *testing.T) {
 		}
 	}
 }
-
-// jsonEqual compares two decoded JSON values by their canonical JSON encoding.
-func jsonEqual(a, b any) bool {
-	ab, err := json.Marshal(a)
-	if err != nil {
-		return false
-	}
-	bb, err := json.Marshal(b)
-	if err != nil {
-		return false
-	}
-	return string(ab) == string(bb)
-}

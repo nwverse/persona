@@ -407,7 +407,8 @@ usage record is bypassed — the MCP server unpacks the envelope and runs the or
   The assistant conversation is unchanged: its `--allowedTools mcp__persona` already allows the whole Persona
   server and its "Always" choices stay the hub-remembered `AlwaysKeys` governed by revocation.
 - **Legacy alias namespace is fold-only.** For an old or not-yet-negotiated hub the shared `mcp.json` still
-  registers both `persona` and the pre-rename `jarvis` server; the `jarvis` entry's process environment carries
+  registers both `persona` and the pre-rename server whose wire name is the `compat.MCPServer` constant; that alias
+  entry's process environment carries
   `PERSONA_MCP_ALIAS=1`, and that `personad mcp` process advertises exactly the two meta-tools instead of duplicating
   the full catalog under the old namespace. The canonical `persona` entry is never marked. A SIGHUP/deploy restart
   seeds the namespace snapshot from the node-local `~/.persona/hub-capabilities.json` cache so the startup rewrite

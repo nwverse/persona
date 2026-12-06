@@ -195,7 +195,7 @@ func TestFoldAlwaysGrantsInnerNameWithoutMetaRules(t *testing.T) {
 	}
 }
 
-// The historical persona_call alias under the legacy jarvis namespace follows
+// The historical persona_call alias under the legacy pre-rename namespace follows
 // the same grant semantics and canonical card name.
 func TestFoldHookLegacyAliasPersonaCall(t *testing.T) {
 	n := codexTestNode(t)

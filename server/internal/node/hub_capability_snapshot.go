@@ -15,7 +15,7 @@ import (
 // with hubPersonaContracts=false and Serve writes the shared mcp.json at startup
 // (writeClaudeConfig) BEFORE the new hub handshake arrives; without a seed that
 // startup write briefly downgraded the previously confirmed single-namespace
-// file back to the dual persona+jarvis registration. The cache lets the new
+// file back to the dual canonical-plus-pre-rename registration. The cache lets the new
 // process reuse the confirmed snapshot for that startup write, so the shared
 // mcp.json never flashes a dual entry during a HUP restart.
 //
