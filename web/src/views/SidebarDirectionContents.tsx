@@ -79,7 +79,7 @@ const SidebarDirectionFiled = memo(function SidebarDirectionFiled({
                 onMouseEnter={() => hover(rowK)}
                 data-direction-filed={key}
                 aria-label={word ? `${title}, ${word}` : title}
-                className="relative z-10 flex min-h-[var(--sidebar-row)] items-center gap-2 rounded-[7px] px-2 py-1 text-tree-row text-ink transition-colors focus-visible:outline-2 focus-visible:outline-accent"
+                className="relative z-10 flex min-h-[var(--sidebar-row)] items-center gap-2 rounded-control px-2 py-1 text-tree-row text-ink transition-colors focus-visible:outline-2 focus-visible:outline-accent"
               >
                 <StatusMark state={standing.dot} size="sm" label={false} />
                 <span className="min-w-0 flex-1 truncate">{title}</span>
