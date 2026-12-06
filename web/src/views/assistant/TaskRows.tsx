@@ -455,7 +455,7 @@ export function NeedsYouBody({ item, nested = false, calmVerify = false, onOpenC
   if (status === "failed")
     return (
       <Suspense fallback={<div data-needs-row={item.key} {...taskOpenAttr} className="truncate rounded-control bg-danger-wash px-3 py-2 text-sm">{todo.title}</div>}>
-        <NeedsYouPart rowKey={item.key} failed={todo} countsOpenAttr={taskOpenAttr} />
+        <NeedsYouPart rowKey={item.key} failed={todo} hideTitle={nested} countsOpenAttr={taskOpenAttr} />
       </Suspense>
     );
   return (

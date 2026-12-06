@@ -586,8 +586,9 @@ describe("Assistant Needs you / In progress trays", () => {
       await act(async () => host.querySelector<HTMLButtonElement>('[data-needs-row="task:launcher-todo"]')!.click());
       const row = host.querySelector<HTMLElement>("[data-failed-task=launcher-todo]")!;
       expect(row.textContent).toContain(t("lib-start-retry.start_code_launcher_terminal", { launcher: "work" }));
+      // the opened row says the title once (its folded header has it), so its buttons are the actions alone
       const buttons = [...row.querySelectorAll("button")].map((b) => b.textContent);
-      expect(buttons.slice(1)).toEqual([t("assistant-task-actions.use_launcher_instead", { launcher: "claude" }), t("assistant-tasks.retry"), t("assistant-tasks.remove")]);
+      expect(buttons).toEqual([t("assistant-task-actions.use_launcher_instead", { launcher: "claude" }), t("assistant-tasks.retry"), t("assistant-tasks.remove")]);
       await act(async () => row.querySelector<HTMLButtonElement>("[data-retry-launcher=claude]")!.click());
       expect(writes).toContain("/api/v1/todos/launcher-todo/retry");
     } finally {

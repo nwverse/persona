@@ -10,7 +10,8 @@ import { heldDelivery, interruption, updateTodo, type Todo, type TodoStatus } fr
 import { cx, toast } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 import { progressOf, useTaskNow } from "./Tasks";
-import { retryTaskNow, ROW_ACTIONS, useRetrying, waitsLabel } from "./TaskRows";
+import { OpenEntry, retryTaskNow, ROW_ACTIONS, useRetrying, waitsLabel } from "./TaskRows";
+import { TaskWaitInfo } from "./TaskWaitInfo";
 
 /** A task in Needs you that only waits (#8237): cut off by the model service, with why and Continue (its receipt card's
  *  until then); waiting for review, with what it handed in; finished work held for the owner's OK, with what holds it
@@ -107,6 +108,9 @@ export default function WaitingTaskRow({ rowKey, todo, status, countsOpenAttr, h
           </button>
         </div>
       )}
+      {/* opened from its folded row (#24596): what it waits for in full, since the folded line says only the kind */}
+      {hideTitle && todo.wait != null && <TaskWaitInfo todo={todo} expanded />}
+      {hideTitle && !approval && !canContinue && <OpenEntry title={todo.title} onOpen={() => openTask(todo.id)} />}
       {canContinue && (
         <div className={cx(ROW_ACTIONS, hideTitle && "pl-0")}>
           <button type="button" data-continue-task={todo.id} disabled={retrying} onClick={() => retryTaskNow(todo, "continue")} className="touch-hit inline-flex items-center gap-1 whitespace-nowrap font-semibold text-ink hover:underline disabled:opacity-50 disabled:hover:no-underline">
