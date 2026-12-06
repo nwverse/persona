@@ -109,8 +109,11 @@ func TestQuoteIsPassedOn(t *testing.T) {
 		t.Fatalf("leader: %s", res.Content[0].Text)
 	}
 	text, _ := d.f.lastSend(t)["text"].(string)
-	if !strings.Contains(text, "经 "+d.leaderID+" 转来") {
-		t.Fatalf("the relay does not say who passed it on:\n%s", text)
+	// The words reach the third conversation as the owner's own, said where the owner said them. Who passed them
+	// along is in the brief's via below, not in what that chat shows a person (#24746).
+	if !strings.Contains(text, quotedWords) || !strings.Contains(quoteSentence(text), "在「"+mainConversationName+"」里说的") ||
+		strings.Contains(quoteSentence(text), d.leaderID) {
+		t.Fatalf("the owner's words did not reach the third conversation as their own:\n%s", text)
 	}
 	d.f.setItems(received(t, d.f, d.leaderID))
 	r := planBrief(t, d, d.sideID).Request

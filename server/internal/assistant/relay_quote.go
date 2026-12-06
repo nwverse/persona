@@ -439,6 +439,7 @@ func (w quoteWords) when(at time.Time) string {
 		zone = time.UTC
 	}
 	local := at.In(zone)
+	// i18n-ignore: this goes into a prompt (prompts/assistant/relay.md), which is written in zh-Hans
 	return fmt.Sprintf("%d月%d日 %02d:%02d", local.Month(), local.Day(), local.Hour(), local.Minute())
 }
 
