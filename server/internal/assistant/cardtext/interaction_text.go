@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/textfmt"
@@ -34,7 +35,7 @@ func InteractionText(ix proto.Interaction) string {
 			parts = append(parts, o.Label, o.Description)
 		}
 	}
-	parts = append(parts, ix.Plan, ix.Reason, ix.EditableText, ix.ReviewReport)
+	parts = append(parts, ix.Plan, ix.Reason, ix.EditableText, ix.ReviewReport, wire.ContextViewPolicyText(ix.ContextView))
 	for _, o := range ix.SenderOptions {
 		parts = append(parts, o.Label, o.Detail, o.UnavailableReason, o.Hint)
 	}
