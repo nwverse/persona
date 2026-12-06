@@ -16,6 +16,34 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
+func TestWorkerReportBookkeepsWhenAutomaticSupervisionIsOff(t *testing.T) {
+	s, _, task := newSupervisedServiceOn(t, newContainerWorkspaceMemStore())
+	setSettings(t, s, func(v *Settings) { v.AutoSupervisionMode = supervisionModeOff })
+	now := time.Now()
+	ctx := context.WithValue(t.Context(), queuedReportDeliveryKey{}, true)
+	a := task.Agents[0]
+	if _, err := s.reportNowSignal(ctx, task, a.MachineID, a.SessionID, upReportBlocked, "blocked", "blocked", nil, 0, 0, now, true); err != nil {
+		t.Fatalf("worker report rejected with supervision off: %v", err)
+	}
+	if pending := storedSupervisePending(t, s); len(pending) != 0 {
+		t.Fatalf("supervision-off report was spooled as a wake: %+v", pending)
+	}
+	current, _ := s.todoNow(task.ID)
+	if progress := current.Supervision.Progress; progress == nil || progress.Kind != upReportBlocked {
+		t.Fatalf("missing report progress: %+v", progress)
+	}
+	items, err := s.feedItems(ctx, task.Supervision.Supervisor, time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, item := range items {
+		if item.Kind == feedReport && item.Ref == task.ID && strings.Contains(string(item.Body), "blocked") {
+			return
+		}
+	}
+	t.Fatal("report is missing from the supervisor's feed")
+}
+
 func TestRuntimeRejectionKeepsActualErrorAfterPRBinding(t *testing.T) {
 	for _, reason := range []string{"time", "permission", "CI"} {
 		t.Run(reason, func(t *testing.T) {
