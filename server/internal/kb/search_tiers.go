@@ -1,0 +1,357 @@
+package kb
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"sort"
+	"strings"
+	"time"
+)
+
+// Tier-quota interleaved search (P-1, master plan §7.1 WP-0.2).
+//
+// The knowledge base holds two source layers:
+//
+//   - LayerOriginal (primary records): chat message days, mail/message originals, meeting transcripts and minutes
+//     originals, document originals and notes, plus the per-source profile pages and the ExtraDirs note files.
+//   - LayerDerived (curation pages): the distilled pages the knowledge curation writes from those records for
+//     projects and topics — projects/<id>/summary.md, projects/<id>/log.md and topics/<slug>/summary.md.
+//
+// A plain line cap let the high-volume derived pages, which SearchRanked scans first by file tier, fill the cap
+// before original records were scanned; a blanket original-first reversal would instead let chat volume starve the
+// derived pages. SearchTiered therefore collects candidates per layer with independent caps, allocates the limit
+// between the layers (the derived share is at most a quarter of the limit with a floor of two when the layer has
+// hits and limit >= 2), backfills an unused quota to the other layer, labels every hit with its layer, and relaxes
+// the all-words same-line match to an any-word match — ordered by matched-word count then recency — when a
+// multi-word AND search returns nothing. The index, the topic generation and the tool name are untouched.
+
+// SearchLayer is which source layer a search hit belongs to.
+type SearchLayer int
+
+const (
+	// LayerOriginal is a primary record or a per-source page (chat days, transcripts, docs, notes, …).
+	LayerOriginal SearchLayer = iota
+	// LayerDerived is a curated project/topic summary or log page distilled from primary records.
+	LayerDerived
+)
+
+// Tag is the stable, English, model-facing label rendered before each hit line.
+func (l SearchLayer) Tag() string {
+	if l == LayerDerived {
+		return "[derived]"
+	}
+	return "[original]"
+}
+
+// TieredHit is a line hit carrying its source layer and the match metadata the relaxed ordering uses.
+type TieredHit struct {
+	Hit
+	Layer    SearchLayer `json:"layer"`
+	WordHits int         `json:"word_hits"`
+	Recency  time.Time   `json:"recency,omitempty"`
+}
+
+// SearchReport is the result of SearchTiered; FormatSearchReport renders it for the kb_search tool.
+type SearchReport struct {
+	Query    string      `json:"query"`
+	Words    []string    `json:"words"`
+	Hits     []TieredHit `json:"hits"`
+	Fallback bool        `json:"fallback,omitempty"`
+}
+
+// searchLayerOf classifies a slash-form path relative to the data dir (or an absolute ExtraDir path) into the
+// original or derived layer. Only the curation's distilled project/topic pages are derived; every other searched
+// file is a primary record or a per-source profile.
+func searchLayerOf(rel string) SearchLayer {
+	parts := strings.Split(filepath.ToSlash(rel), "/")
+	if len(parts) == 3 && (parts[0] == KindProject || parts[0] == KindTopic) {
+		if parts[2] == "summary.md" || parts[2] == "log.md" {
+			return LayerDerived
+		}
+	}
+	return LayerOriginal
+}
+
+// hasAny reports whether lowered text contains at least one of the folded query words (the relaxed OR gate).
+func hasAny(lowered string, ws []string) bool {
+	for _, w := range ws {
+		if strings.Contains(lowered, w) {
+			return true
+		}
+	}
+	return false
+}
+
+// orLineMatcher matches a line containing any query word (case- and normalization-insensitive, like matcher).
+func orLineMatcher(ws []string) func(string) bool {
+	return func(l string) bool {
+		return hasAny(fold(l), ws)
+	}
+}
+
+// countWordHits counts the distinct query words found in a folded line.
+func countWordHits(foldedLine string, ws []string) int {
+	n := 0
+	for _, w := range ws {
+		if strings.Contains(foldedLine, w) {
+			n++
+		}
+	}
+	return n
+}
+
+// hitRecency is the recency signal for the relaxed ordering: a chat day file's own date when the path is a chat
+// messages day, otherwise the file's modification time. It returns the zero time when neither is available.
+func hitRecency(rel, path string) time.Time {
+	parts := strings.Split(filepath.ToSlash(rel), "/")
+	if len(parts) == 4 && parts[0] == KindChat && parts[2] == "messages" {
+		if d, err := time.Parse("2006-01-02", strings.TrimSuffix(parts[3], ".md")); err == nil {
+			return d
+		}
+	}
+	if st := statFile(path); st.ok {
+		return time.Unix(0, st.mod)
+	}
+	return time.Time{}
+}
+
+func lineSkipped(l string, skips []func(line string) bool) bool {
+	for _, f := range skips {
+		if f(l) {
+			return true
+		}
+	}
+	return false
+}
+
+// collectTiered scans the same files SearchRankedFiltered scans, in the same order, and collects matching lines
+// tagged with their layer. match is the per-line predicate and fileKeeps the cheap whole-file gate (hasAll for
+// AND, hasAny for OR). Each layer keeps at most perLayerCap hits in scan order, so a flood in one layer cannot
+// truncate the other layer's candidate pool.
+func (e *Engine) collectTiered(ws []string, match func(string) bool, fileKeeps func(string) bool,
+	messages bool, perLayerCap int, skipPath func(rel string) bool, skips []func(line string) bool,
+) []TieredHit {
+	recording := e.Store.recordingSearchView()
+	gen := e.find.begin()
+	o := e.searchFiles()
+	ordered := slices.Clone(o.files)
+	sort.SliceStable(ordered, func(i, j int) bool { return searchFileTier(ordered[i].rel) < searchFileTier(ordered[j].rel) })
+
+	var out []TieredHit
+	var kept [2]int
+	scanFile := func(p string) {
+		rel, err := filepath.Rel(e.Store.Dir, p)
+		if err != nil || strings.HasPrefix(rel, "..") {
+			rel = p
+		}
+		rel = filepath.ToSlash(rel)
+		if skipPath != nil && skipPath(rel) {
+			return
+		}
+		layer := searchLayerOf(rel)
+		if kept[layer] >= perLayerCap {
+			return
+		}
+		t, _, ok := e.searchText(p, gen, recording)
+		if !ok || !fileKeeps(t.lower) {
+			return
+		}
+		recency := hitRecency(rel, p)
+		for _, l := range strings.Split(t.raw, "\n") {
+			if kept[layer] >= perLayerCap {
+				return
+			}
+			if !match(l) || lineSkipped(l, skips) {
+				continue
+			}
+			out = append(out, TieredHit{
+				Hit:      Hit{Path: rel, Line: clip(strings.TrimSpace(l), 300)},
+				Layer:    layer,
+				WordHits: countWordHits(fold(l), ws),
+				Recency:  recency,
+			})
+			kept[layer]++
+		}
+	}
+
+	for _, d := range ordered {
+		scanFile(d.path)
+	}
+	for _, dir := range e.ExtraDirs {
+		_ = filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
+			if err != nil {
+				return nil
+			}
+			if d.IsDir() && p != dir && strings.HasPrefix(d.Name(), ".") {
+				return filepath.SkipDir // .git and the like, as SearchRankedFiltered does
+			}
+			if !d.IsDir() && strings.HasSuffix(p, ".md") {
+				scanFile(p)
+			}
+			return nil
+		})
+	}
+	if messages {
+		for _, d := range o.days {
+			scanFile(d.path)
+		}
+	}
+	for _, d := range o.moments {
+		scanFile(d.path)
+	}
+	return out
+}
+
+// derivedQuota is the maximum number of derived-layer hits a limit-sized result may carry: at most a quarter of
+// limit, with a floor of two whenever limit >= 2 and the derived layer has hits (the W0 floor that keeps curated
+// pages from being starved by a flood of original lines). limit < 2 uses the single-slot original-first boundary;
+// callers backfill spare slots across layers.
+func derivedQuota(limit, derivedAvailable int) int {
+	if limit <= 0 || derivedAvailable <= 0 {
+		return 0
+	}
+	if limit == 1 {
+		return 0
+	}
+	d := limit / 4
+	if d < 2 {
+		d = 2
+	}
+	return min(d, limit)
+}
+
+// rankLayerForRelaxed orders one layer's candidates for the relaxed OR result: matched-word count descending,
+// then recency descending, then path for a deterministic order. The AND path keeps the collector's scan order.
+func rankLayerForRelaxed(hits []TieredHit) {
+	sort.SliceStable(hits, func(i, j int) bool {
+		a, b := hits[i], hits[j]
+		if a.WordHits != b.WordHits {
+			return a.WordHits > b.WordHits
+		}
+		if !a.Recency.Equal(b.Recency) {
+			return a.Recency.After(b.Recency)
+		}
+		return a.Path < b.Path
+	})
+}
+
+// selectTiered applies the per-layer quota with cross-layer backfill and then orders the selected hits for
+// display. In relaxed mode each layer is ranked by matched words then recency before the quota cut and the final
+// order is the same key globally; in AND mode each layer keeps its canonical scan rank and the merge puts primary
+// records before derived pages at equal match relevance, so a derived page can never outrank an original record
+// carrying the same query words.
+func selectTiered(cands []TieredHit, limit int, relaxed bool) []TieredHit {
+	var original, derived []TieredHit
+	for _, h := range cands {
+		if h.Layer == LayerDerived {
+			derived = append(derived, h)
+		} else {
+			original = append(original, h)
+		}
+	}
+	if relaxed {
+		rankLayerForRelaxed(original)
+		rankLayerForRelaxed(derived)
+	}
+
+	dCap := derivedQuota(limit, len(derived))
+	dSel := derived[:min(dCap, len(derived))]
+	oBudget := limit - len(dSel)
+	oSel := original[:min(oBudget, len(original))]
+
+	selected := make([]TieredHit, 0, limit)
+	selected = append(selected, oSel...)
+	selected = append(selected, dSel...)
+	// The original layer could not fill its budget: backfill the spare slots with more derived hits, beyond the
+	// quarter cap only because no original candidates remain.
+	if len(oSel) < oBudget {
+		need := oBudget - len(oSel)
+		rest := derived[len(dSel):]
+		selected = append(selected, rest[:min(need, len(rest))]...)
+	}
+
+	sort.SliceStable(selected, func(i, j int) bool {
+		a, b := selected[i], selected[j]
+		if relaxed {
+			if a.WordHits != b.WordHits {
+				return a.WordHits > b.WordHits
+			}
+			if !a.Recency.Equal(b.Recency) {
+				return a.Recency.After(b.Recency)
+			}
+		}
+		// Equal match relevance: primary records precede derived pages (LayerOriginal = 0 < LayerDerived = 1).
+		if a.Layer != b.Layer {
+			return a.Layer < b.Layer
+		}
+		if relaxed && a.Path != b.Path {
+			return a.Path < b.Path
+		}
+		return false // stable sort keeps the layer's quota rank (scan order for AND, ranked order for OR)
+	})
+	if len(selected) > limit {
+		selected = selected[:limit]
+	}
+	return selected
+}
+
+// SearchTiered is the kb_search entry point for the all-kinds query: tier-quota interleaving with layer labels
+// and the zero-hit multi-word AND → OR relaxation. The kind-filtered search stays on SearchKindFiltered.
+func (e *Engine) SearchTiered(query string, messages bool, limit int, skipPath func(rel string) bool,
+	skip ...func(line string) bool,
+) SearchReport {
+	ws := words(query)
+	report := SearchReport{Query: query, Words: ws}
+	if len(ws) == 0 || limit <= 0 {
+		return report
+	}
+
+	andHits := e.collectTiered(ws, matcher(query), func(lowered string) bool { return hasAll(lowered, ws) },
+		messages, limit, skipPath, skip)
+	if len(andHits) > 0 {
+		report.Hits = selectTiered(andHits, limit, false)
+		return report
+	}
+	// A single word has no AND/OR distinction; never label a one-word search as relaxed.
+	if len(ws) < 2 {
+		return report
+	}
+
+	// Relaxed mode ranks by matched-word count and recency, so give each layer a wider candidate pool than the
+	// final cap; the pool stays bounded to keep the degraded path cheap.
+	pool := max(limit*6, 120)
+	orHits := e.collectTiered(ws, orLineMatcher(ws), func(lowered string) bool { return hasAny(lowered, ws) },
+		messages, pool, skipPath, skip)
+	if len(orHits) == 0 {
+		return report
+	}
+	report.Fallback = true
+	report.Hits = selectTiered(orHits, limit, true)
+	return report
+}
+
+// FormatSearchReport renders a tiered report in the kb_search tool's existing "path: line" style, with a stable
+// source-layer tag on every hit and an explicit fallback notice when the relaxed match was used.
+func FormatSearchReport(report SearchReport) string {
+	var b strings.Builder
+	if report.Fallback {
+		fmt.Fprintf(&b, "[fallback] no line matched all %d query word(s) (%s); relaxed to any-word match, ordered by matched-word count then recency.\n",
+			len(report.Words), strings.Join(report.Words, " "))
+	}
+	for _, h := range report.Hits {
+		fmt.Fprintf(&b, "%s %s: %s\n", h.Layer.Tag(), h.Path, h.Line)
+	}
+	return b.String()
+}
+
+// FormatSearchHits renders plain line hits (the kind-filtered kb_search path) in the historical "path: line"
+// format, keeping that output unchanged.
+func FormatSearchHits(hits []Hit) string {
+	var b strings.Builder
+	for _, hit := range hits {
+		fmt.Fprintf(&b, "%s: %s\n", hit.Path, hit.Line)
+	}
+	return b.String()
+}
