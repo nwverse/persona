@@ -262,7 +262,7 @@ describe("terminal panes in ⌘K", () => {
       hosts: [{
         ...listing.hosts[0]!,
         abilities: { home_space: true },
-        workspaces: [{ id: "w9", label: "~", number: 3, role: "home", cwd: "/home/me" }],
+        workspaces: [{ id: "w9", label: "Persona ~/", number: 3, role: "home", cwd: "/home/me" }],
         tabs: [{ id: "w9:t1", workspace_id: "w9", label: "shell", number: 1 }, { id: "w9:t2", workspace_id: "w9", label: "notes", number: 2 }],
         panes: [
           { pane: "w9:p1", terminal: "pane:w9:p1", tab_id: "w9:t1", workspace_id: "w9", title: "htop", cwd: "/home/me" },
@@ -273,7 +273,7 @@ describe("terminal panes in ⌘K", () => {
     const spaces = buildTerminalTree(home, []);
     const [hit] = terminalHits([{ mid: "m1", machine: "Studio", spaces, sessionIds: new Set() }], "htop");
     expect(hit).toMatchObject({ to: { name: "shell", mid: "m1", id: "pane:w9:p1" }, trail: "Studio › 我的终端 › shell" });
-    expect(hit!.trail).not.toContain("~");
+    expect(hit!.trail).not.toContain("Persona ~/");
     // the home folder itself goes unsaid (every shell there starts in it); another directory is named
     const [first, second] = spaces.find((s) => s.home)!.tabs.map((t) => t.panes[0]!);
     expect(first!.detail).toBe("");

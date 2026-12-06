@@ -42,6 +42,7 @@ import { selectWorkspace, useWorkspaceSelection } from "../lib/workspace-selecti
 import { DirectionCountsText, DirectionStateText } from "./DirectionMarks";
 import { storedValue, storeValue } from "../lib/compatibility";
 import { repoPlacementKey } from "../lib/sidebar-code-projects";
+import { spaceGroupLabel } from "../lib/space-name";
 
 type TreeRowProps = { showHost?: boolean; /** Before each agent row's glide key and its children's fold key: a second copy of a row (the sidebar's 常驻 tree) keeps its own, apart from the Agents list's. */ keyPrefix?: string; reg: RegFn; hover: (k: string | null) => void; activeKey: string; go: GoFn; onRowMenu?: RowMenuFn; onNavigate?: () => void };
 
@@ -545,7 +546,7 @@ export function SpaceSection({ sp, machineName, shells, online = true, reg, hove
       onMenu={(at, el) => onMenu(sp, el, at, { folded, toggle })}
       title={
         <span className="flex items-center gap-1.5">
-          <span className="truncate normal-case tracking-normal text-[11.5px] text-ink-2">{sp.name}</span>
+          <span className="truncate normal-case tracking-normal text-[11.5px] text-ink-2">{spaceGroupLabel(sp)}</span>
           <SpaceMarks pinned={pinned} muted={muted} />
           {machineName && <span className="truncate normal-case tracking-normal text-[11px] font-normal text-ink-3">{machineName}</span>}
         </span>
@@ -668,7 +669,7 @@ export function HeadingMenuButton({ label, title = label, onOpen, add, beside }:
 
 // A space's ⋯ (rename, pin, mute, mark seen, link a todo).
 function SpaceMenuButton({ sp, onMenu, add, beside }: { sp: Space; onMenu: (sp: Space, anchor: HTMLElement) => void; add?: () => void; beside?: boolean }) {
-  return <HeadingMenuButton label={t("sidebar.space_actions_named", { name: sp.name })} title={t("sidebar.space_actions")} onOpen={(el) => onMenu(sp, el)} add={add && { label: t("sidebar.new_agent"), onClick: add }} beside={beside} />;
+  return <HeadingMenuButton label={t("sidebar.space_actions_named", { name: spaceGroupLabel(sp) })} title={t("sidebar.space_actions")} onOpen={(el) => onMenu(sp, el)} add={add && { label: t("sidebar.new_agent"), onClick: add }} beside={beside} />;
 }
 
 export type SpaceMenuFn = (sp: Space, anchor: HTMLElement, at?: MenuAt, fold?: MenuNode["fold"]) => void;
@@ -881,7 +882,7 @@ function WorkspaceBlock({ sp, online, shellsBySpace, foldIdle, ...p }: { sp: Her
       holdsExtra={holdsSpaceShells(sp, shellsBySpace, p.activeKey)}
       state={sp.state}
       onMenu={(at, el, fold) => p.onSpaceMenu(sp, el, at, fold)}
-      title={<><span className="min-w-0 truncate">{sp.name}</span><SpaceMarks pinned={sp.pinned} muted={isSpaceMuted(sp, p.mutes)} /></>}
+      title={<><span className="min-w-0 truncate">{spaceGroupLabel(sp)}</span><SpaceMarks pinned={sp.pinned} muted={isSpaceMuted(sp, p.mutes)} /></>}
       right={(folded) => (
         <>
           <span className={cx("flex shrink-0 items-center gap-1", MENU_HIDES, MENU_TOUCH_ROOM)}>

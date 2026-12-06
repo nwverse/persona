@@ -73,6 +73,7 @@ import type { MenuNode } from "../lib/node-actions";
 import type { MenuAt } from "../ui/menu-model";
 import { useSidebarTerminals } from "../lib/sidebar-terminals";
 import { useShellEntry } from "../lib/shell-entry";
+import { homeSession, spaceGroupLabel, spaceLabel } from "../lib/space-name";
 import { usePanes } from "../lib/terminal-panes";
 import { buildTerminalTree, filterTerminalTree, shellsOnly, type TermSpace } from "../lib/terminals";
 import type { LinkTargetSpace } from "./LinkTodoDialog";
@@ -552,6 +553,7 @@ export function Sidebar({ route, onSearch, onNewAgent, onNavigate, workspaceActi
   const { nav, track, reg, hover, hoverOver, highlight } = useGlide(activeKey);
   const historyRef = useMemo(() => reg("history"), [reg]);
   const go = useGo(onNavigate);
+  const goShell = useGoShell(go, route);
 
   // A conversation-backed lead's row is unchanged. An external one reuses that row, but opens only its actual outside
   // Agent (never a fabricated `/persona/<direction-id>`), has no conversation menu, and is a plain row without a pair.
@@ -774,7 +776,7 @@ export function Sidebar({ route, onSearch, onNewAgent, onNavigate, workspaceActi
           : !agentsPageInDrawer && <div className="mt-4 border-t border-line pt-2"><AgentsBlock reg={reg} hover={hover} activeKey={activeKey} go={go} onNewAgent={onNewAgent} onNavigate={onNavigate} workspaceActions={workspaceActions} foldable catalogNow={agentBrowser} showPendingChoice={workBrowserReady && codeProjectsLabs} onShowPending={showPendingBrowser} conversations={chats ? (codeProjects ? ungroupedChats : NO_CONVERSATIONS) : undefined} renderConversation={recentRow} arrangeConversationDown={arrangeDown} preloadConversationArrange={preloadHoldArrange} /></div>)}
         {!workBrowserReady && <NavRow k="terminal" reg={reg} hover={hover} active={activeKey === "terminal"} to={{ name: "terminal" }} go={go} label={t("work-entry.title")} icon={HISTORY_ICON} />}
         {/* Terminal (/shell) beside History: in the Pending section when that is drawn, else here (lib/shell-entry.ts) */}
-        {shellEntry && (!workBrowserReady || (active && !showPending && !agentsPageInDrawer)) && <NavRow k="shell" reg={reg} hover={hover} active={activeKey === "shell"} to={{ name: "shell" }} go={go} label={t("sidebar.nav_shell")} icon="terminal" />}
+        {shellEntry && (!workBrowserReady || (active && !showPending && !agentsPageInDrawer)) && <NavRow k="shell" reg={reg} hover={hover} active={route.name === "shell"} to={{ name: "shell" }} go={goShell} label={t("sidebar.nav_shell")} icon="terminal" />}
         </div>
       </div>
       </div>
@@ -806,6 +808,19 @@ export function Sidebar({ route, onSearch, onNewAgent, onNavigate, workspaceActi
   );
 }
 
+/** The Terminal row's way there (lib/shell-entry.ts): from the Terminal page itself it takes the place of the shell on
+ *  screen, which the page then puts back, so Back does not land on the same shell again. It is lit on any of the page's
+ *  addresses; a shell of the opt-in listing is lit too (lib/persona-nav.ts sidebarActiveKey). */
+function useGoShell(go: GoFn, route: Route): GoFn {
+  const onShell = route.name === "shell";
+  return useCallback<GoFn>((to, open) => go(to, () => {
+    if (open?.()) return true;
+    if (!onShell) return false;
+    navigate(to, true);
+    return true;
+  }), [go, onShell]);
+}
+
 function PendingAgents({ route, reg, hover, go, onNewAgent, onNavigate, onShowAgents, onCodeProjects }: {
   route: Route; reg: RegFn; hover: (key: string | null) => void; go: GoFn; onNewAgent: () => void; onNavigate?: () => void; onShowAgents?: () => void; onCodeProjects?: () => void;
 }) {
@@ -816,6 +831,7 @@ function PendingAgents({ route, reg, hover, go, onNewAgent, onNavigate, onShowAg
   const machines = useScopedMachines();
   const rows = useMemo(() => sidebarPending(sessions, interactions, answered), [sessions, interactions, answered]);
   const shellEntry = useShellEntry();
+  const goShell = useGoShell(go, route);
   const [folded, toggle] = useFolded("work-pending", false, { all: false });
   return (
     <Section top title={t("work-entry.pending")} folded={folded} onToggle={toggle} right={<>{onCodeProjects && <SectionAdd icon="folder" label={t("lib-agent-groups.by_code_projects")} onClick={onCodeProjects} />}{onShowAgents && <SectionAdd icon="agent" label={t("work-entry.all")} onClick={onShowAgents} />}<AgentsAdd onNewAgent={onNewAgent} onNavigate={onNavigate} /></>}>
@@ -831,7 +847,7 @@ function PendingAgents({ route, reg, hover, go, onNewAgent, onNavigate, onShowAg
           badge={row.cards.length > 1 ? row.cards.length : undefined} badgeTone="attention" badgeLabel={row.cards.length > 1 ? t("sidebar.pending_requests_badge_title", { count: row.cards.length }) : undefined} />;
       })}
       <NavRow k="work:all" reg={reg} hover={hover} active={false} to={{ name: "terminal" }} go={go} label={t("work-entry.all")} icon={HISTORY_ICON} />
-      {shellEntry && <NavRow k="shell" reg={reg} hover={hover} active={route.name === "shell"} to={{ name: "shell" }} go={go} label={t("sidebar.nav_shell")} icon="terminal" />}
+      {shellEntry && <NavRow k="shell" reg={reg} hover={hover} active={route.name === "shell"} to={{ name: "shell" }} go={goShell} label={t("sidebar.nav_shell")} icon="terminal" />}
     </Section>
   );
 }
@@ -1537,7 +1553,7 @@ function BoundedAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate,
       return place === "just_finished" ? JUST_FINISHED_KEY : place;
     },
     groupOf: (s, dim) => heldGroupForSession(dim, runtimePlace(s), {
-      spaceName: s.space_name,
+      spaceName: spaceLabel(s),
       todoTitle: s.todo?.id ? (todoNames.title(s.todo.id) || s.todo.title) : undefined,
       catalog,
     }),
@@ -1637,7 +1653,7 @@ function BoundedAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate,
           const k = `s:${s.machine_id}/${s.session_id}`;
           // under a group's heading the row leaves out what the heading says: its computer (a space of the catalog's sits
           // under its computer's heading, or the list has one computer, #13522), its space, its to-do
-          const where = [within === "machine" || (within === "group" && group?.places[0]?.machine) ? "" : machineWithHub(s.machine_id, machines), within === "group" ? "" : s.space_name || baseName(s.cwd)];
+          const where = [within === "machine" || (within === "group" && group?.places[0]?.machine) ? "" : machineWithHub(s.machine_id, machines), within === "group" ? "" : spaceLabel(s) || baseName(s.cwd)];
           return <SessionRow s={s} k={k} reg={reg} hover={hover} active={activeKey === k} to={{ name: "session", mid: s.machine_id, sid: s.session_id }} go={go} onMenu={onRowMenu} hint={where.filter(Boolean).join(" · ")} showTodoTag={within !== "todo"} />;
         }} />
       </div>
@@ -1931,7 +1947,8 @@ function LegacyAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate, 
     return Object.keys(out).length ? out : undefined;
   }, [wantsShells, machines, panes, dimFilters.machines, dimFilters.query]);
   // Each computer's home space (My terminals, docs/integrations/terminal.md §19) is a group of its own at the top, never
-  // mixed into the Agents' spaces or a machine's workspaces.
+  // mixed into other spaces; when Agents run there too, the list's group of them is My terminals and holds its shells
+  // (homeHeld below), so the space is never drawn twice.
   const { visibleShellTrees, homeShellTrees } = useMemo(() => {
     const rest: Record<string, TermSpace[]> = {};
     const home: { mid: string; sp: TermSpace }[] = [];
@@ -2102,7 +2119,9 @@ function LegacyAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate, 
   const retainedActive = useRef<{ value: ReadonlySet<string> | undefined } | undefined>(undefined);
   if (retainedActive.current === undefined) retainedActive.current = { value: retainedActiveSpaces() };
   const storedActive = retainedActive.current.value;
-  const busy = (sp: Space) => sp.sessions.some((s) => {
+  // My terminals with shells listed is never an idle space: its shells would leave with it
+  const homeWithShells = (sp: Space) => sp.sessions.some(homeSession) && homeShellTrees.some((h) => h.mid === sp.machineId);
+  const busy = (sp: Space) => homeWithShells(sp) || sp.sessions.some((s) => {
     const selected = activeKey === `s:${s.machine_id}/${s.session_id}`;
     if (storedActive === undefined) return !isQuiet(s, mutes, heldOrder) || selected;
     const state = stateOf(s);
@@ -2121,6 +2140,13 @@ function LegacyAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate, 
     } catch { /* A blocked or full store still keeps this mount's in-memory placement. */ }
   }, [arrangedSpaces, filtered, shownGrouping, loaded]);
   const { active, idle } = arrangedSpaces;
+  // the computers whose My terminals the list draws as a group of Agents (By space, By machine): their shells go there
+  const drawnMachines = shownGrouping === "machine" ? (tabMachine ? [tabMachine] : machineTree) : [];
+  const homeHeld = new Set(
+    shownGrouping === "space" ? active.filter((sp) => sp.sessions.some(homeSession)).map((sp) => sp.machineId)
+      : drawnMachines.filter((m) => m.spaces.some((sp) => sp.sessions.some(homeSession))).map((m) => m.machine.id),
+  );
+  const homeShellsOf = (mid: string) => homeShellTrees.filter((h) => h.mid === mid).map((h) => h.sp);
   // `held`: the pointer over the list or focus in it (#11801): busy and idle keep their members while it lasts
   const tree = { machines, reg, hover, activeKey, go, mutes, onSpaceMenu, onRowMenu, onNodeMenu, onNavigate, held: engaged, stale: Boolean(snapshot) };
 
@@ -2196,7 +2222,7 @@ function LegacyAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate, 
         </div>
       )}
 
-      {!listNote && !loadingPreview && homeShellTrees.map(({ mid, sp }) => (
+      {!listNote && !loadingPreview && homeShellTrees.filter(({ mid }) => !homeHeld.has(mid)).map(({ mid, sp }) => (
         <ShellSpaceSection
           key={`home:${mid}`}
           mid={mid}
@@ -2248,7 +2274,7 @@ function LegacyAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate, 
         </div>
       ) : shownGrouping === "space" ? <>
       {active.map((sp) => {
-        const matched = visibleShellTrees?.[sp.machineId]?.filter((ts) => ts.label === sp.name);
+        const matched = sp.sessions.some(homeSession) ? homeShellsOf(sp.machineId) : visibleShellTrees?.[sp.machineId]?.filter((ts) => ts.label === sp.name);
         const online = machines.find((m) => m.id === sp.machineId)?.online !== false;
         return <SpaceSection key={sp.key} sp={sp} machineName={machines.length > 1 ? machineWithHub(sp.machineId, machines) : undefined} shells={matched?.length ? matched : undefined} online={online} reg={reg} hover={hover} activeKey={activeKey} go={go} pinned={isSpacePinned(sp.machineId, sp.name, pins)} muted={isSpaceMuted(sp, mutes)} onMenu={onSpaceMenu} onRowMenu={onRowMenu} onNodeMenu={onNodeMenu} onNavigate={onNavigate} />;
       })}
@@ -2275,7 +2301,7 @@ function LegacyAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate, 
         <Section title={t("sidebar.idle_spaces", { count: idle.length })} folded={idleFolded} onToggle={toggleIdle}>
           <WindowedRows items={idle.flatMap((sp) => sp.sessions.map((s) => ({ sp, s })))} holds={({ s }) => rowKey(s) === activeKey} render={({ sp, s }) => {
             const fallback = sp.sessions.length > 1 && tabLabel(s);
-            return <SessionRow key={s.session_id} s={s} k={`s:${s.machine_id}/${s.session_id}`} reg={reg} hover={hover} active={activeKey === `s:${s.machine_id}/${s.session_id}`} to={{ name: "session", mid: s.machine_id, sid: s.session_id }} go={go} tabFallback={fallback ? `${sp.name} › ${fallback}` : undefined} onMenu={onRowMenu} />;
+            return <SessionRow key={s.session_id} s={s} k={`s:${s.machine_id}/${s.session_id}`} reg={reg} hover={hover} active={activeKey === `s:${s.machine_id}/${s.session_id}`} to={{ name: "session", mid: s.machine_id, sid: s.session_id }} go={go} tabFallback={fallback ? `${spaceGroupLabel(sp)} › ${fallback}` : undefined} onMenu={onRowMenu} />;
           }} />
         </Section>
       )}
@@ -2283,7 +2309,7 @@ function LegacyAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate, 
       {loose.length > 0 && <LooseSection sessions={loose} reg={reg} hover={hover} activeKey={activeKey} go={go} onRowMenu={onRowMenu} />}
 
       </> : shownGrouping === "machine" ? (tabMachine ? [tabMachine] : machineTree).map((m) => (
-        <MachineSection key={m.key} m={m} shells={visibleShellTrees?.[m.machine.id]} bare={Boolean(tabMachine)} {...tree} />
+        <MachineSection key={m.key} m={m} shells={homeHeld.has(m.machine.id) ? [...homeShellsOf(m.machine.id), ...(visibleShellTrees?.[m.machine.id] ?? [])] : visibleShellTrees?.[m.machine.id]} bare={Boolean(tabMachine)} {...tree} />
       )) : shownGrouping === "repo" ? (
         <>
           {repoMachines.map((m) => (

@@ -37,6 +37,10 @@ export function sidebarActiveKey(route: Route, main?: string, from?: string): st
       return r.id ? `a:${r.id}` : "agents";
     case "terminal":
       return r.mid && r.id ? `term:${r.mid}/${r.id}` : "terminal";
+    // the Terminal page: its row (lit on any of its addresses, views/Sidebar.tsx), and a shell's own row where the opt-in
+    // shell listing draws My terminals
+    case "shell":
+      return r.mid && r.id ? `term:${r.mid}/${r.id}` : "shell";
     case "extension":
       return extensionNavKey(r.extension, r.ui);
     default:

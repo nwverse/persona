@@ -57,6 +57,7 @@ import { STATE_LABEL } from "../lib/state-labels";
 import { plainMarkdown } from "../lib/plain-markdown";
 import { NARROW, PHONE, useMedia } from "../lib/viewport";
 import type { AssistantSearchAnswer, AssistantSearchHit } from "../lib/assistant-search";
+import { spaceLabel } from "../lib/space-name";
 
 interface Hit {
   key: string;
@@ -130,7 +131,7 @@ const chatTitle = (s: Session, persona: boolean, main = false, preferTab = false
 /** A chat's match by its title (starting with what was typed 100, containing it 80), then every word in its folder,
  *  computer or last line (40): a Persona chat's, and an Agent's until lib/agent-search.ts has loaded. */
 function score(s: Session, q: string, machine: string, persona = false, preferTab = false): number {
-  return matchPaletteWords(chatTitle(s, persona, false, preferTab), q, [s.title, s.cwd, s.space_name, s.slot_name, machine, s.last_text].join(" "));
+  return matchPaletteWords(chatTitle(s, persona, false, preferTab), q, [s.title, s.cwd, spaceLabel(s), s.slot_name, machine, s.last_text].join(" "));
 }
 
 const HOME: Route = { name: "home" };
@@ -1187,7 +1188,7 @@ function PaletteView({
             const tab = sessionDisplayTab(h.s, preferTab) ? "" : tabLabel(h.s);
             const meta = h.assistant
               ? [isSwitchedMachine(h.s, assistant?.machine_id) ? machineWithHub(executionMachineId(h.s), machines as Machine[]) : "", plainMarkdown(h.s.last_text) || "Persona"].filter(Boolean).join(" · ")
-              : [cli, [machineWithHub(h.s.machine_id, machines as Machine[]), h.s.space_name, tab].filter(Boolean).join(" › "), shortPath(h.s.cwd)].filter(Boolean).join(" · ");
+              : [cli, [machineWithHub(h.s.machine_id, machines as Machine[]), spaceLabel(h.s), tab].filter(Boolean).join(" › "), shortPath(h.s.cwd)].filter(Boolean).join(" · ");
             return {
               key: h.key,
               heading: sessionsHeading,

@@ -25,6 +25,7 @@ import { SearchField } from "../../ui/SearchField";
 import { StatusMark } from "../../ui/StatusMark";
 import { PagedSessionList, scrollParent } from "./PagedSessionList";
 import { ListLoading } from "../../ui/ListError";
+import { spaceLabel } from "../../lib/space-name";
 
 export interface WorkSessionBrowserProps {
   activeSession?: { machineId: string; sessionId: string };
@@ -174,7 +175,7 @@ export function WorkSessionRow({ session, name, active, onSelect, now, depth }: 
     event.preventDefault();
     onSelect(session);
   };
-  const project = session.project_name || session.space_name || baseName(session.repo_root || session.cwd) || copy("unknown_project");
+  const project = session.project_name || spaceLabel(session) || baseName(session.repo_root || session.cwd) || copy("unknown_project");
   const harness = session.harness_name || agentLabel(session);
   const byName = session.project_id?.startsWith("name:");
   const preview = session.activity || session.last_text;
