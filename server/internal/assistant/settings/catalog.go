@@ -589,6 +589,17 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 				"edits on the extension's screen be stored as theirs. Never a file path",
 			Value: "the whole JSON list, at most 16; [] turns them off",
 		},
+		"assistant.factbooks": {
+			Title: "Managed factbooks",
+			About: "[] (the default): none. A JSON list of managed factbooks (docs/assistant/factbooks.md), each {slug, title, " +
+				"description, scope {executor, machine, project, personal}, extension_self_write, allowed_extensions}: named " +
+				"ledger scopes of type fact entries carrying a structured fact part {book, slot, kind, value, qual, vt {f,t,p,b}, " +
+				"ch, fp, schema} and the tag factbook:<slug>. An extension granted assistant.entries.write may mirror and withdraw " +
+				"a book's facts only when extension_self_write is true and, when allowed_extensions is set, its extension id is " +
+				"listed; the hub stamps by with the authenticated extension id and trust agent. The hub stores the mirror only; " +
+				"it interprets no fact semantics. Never a file path",
+			Value: "the whole JSON list, at most 16; [] turns them off",
+		},
 		"assistant.machine_fallbacks": {
 			Title: "Backup computers when offline",
 			About: "[] (the default): automatic cross-machine failover is off; the main chat, direction leaders and default " +
@@ -620,7 +631,7 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 		},
 		"assistant.admission": {
 			Title: "Execution Agent admission gate",
-			About: "the lines an execution Agent's start is checked against on every computer: enabled, load_per_core, min_memory_bytes, " +
+			About: "the lines an execution Agent's start is checked against on every computer: enabled, load_per_core (hard gate skipped on macOS, where load per core stays a selection tie-breaker), min_memory_bytes (defaults to 4 GiB on macOS, 2.5 GiB on a non-macOS hub, 2 GiB elsewhere; explicit overrides always win), " +
 				"max_claude_procs, max_swap_percent (and the hub machine's own hub_* lines, per-machine overrides), and the per-direction cap. " +
 				"direction_cap_by_direction keys are a supervisor conversation id or a direction's displayed name and win over " +
 				"direction_cap_by_project, which wins over direction_cap. The global direction_cap defaults to 0 (unlimited); " +

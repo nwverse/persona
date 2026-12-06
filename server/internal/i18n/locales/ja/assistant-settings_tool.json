@@ -325,6 +325,11 @@
   "bad_rulebooks": "ルール集の一覧全体を JSON で指定してください：{err}",
   "rulebooks_unchanged": "管理ルール集は変わっていません。",
   "rulebooks_saved": "管理ルール集を保存しました：{value}。",
+  "title_factbooks": "管理ファクトブック",
+  "change_factbooks": "管理ファクトブック：{before} → {after}",
+  "bad_factbooks": "管理ファクトブックの一覧全体を JSON で指定してください：{err}",
+  "factbooks_unchanged": "管理ファクトブックは変更されていません。",
+  "factbooks_saved": "管理ファクトブックを保存しました：{value}。",
   "title_machine_fallbacks": "オフライン時の予備コンピューター",
   "change_machine_fallbacks": "主力コンピューターがオフラインになったときの予備コンピューター：{before} → {after}",
   "bad_machine_fallbacks": "コンピューター ID を第一候補から順に最大 8 台までリストで指定してください。空のリストでオフになります。",
@@ -344,7 +349,7 @@
   "title_leader_acceptance_prompt": "取り組み責任者の受け入れ指針",
   "title_auto_review_focus_prompt": "自動コードレビューの重点",
   "change_supervision_prompt": "「{title}」を「{before}」から「{after}」に変更します。{effect}",
-  "effect_leader_acceptance_prompt": "ガイド付き監督で、会話が次に待機状態から入力を受けるときに適用されます。準備済みの区間では最初の入力の後に適用されます。空にすると標準の指針に戻ります。",
+  "effect_leader_acceptance_prompt": "取り組み責任者に、会話が次に待機状態から入力を受けるときに適用されます。準備済みの区間では最初の入力の後に適用されます。空にすると標準の指針に戻ります。",
   "effect_auto_review_focus_prompt": "次回以降に開始する自動コードレビューに適用されます。空にすると標準のレビュープロンプトに戻ります。",
   "bad_supervision_prompt": "UTF-8 で {max} バイト以内のプレーンテキストを入力してください。空にすると標準のプロンプトに戻ります。",
   "supervision_prompt_unchanged": "プロンプトに変更はありません。",
@@ -361,5 +366,7 @@
   "card_context_quote": "アシスタントが引用したあなたの言葉：「{quote}」",
   "card_context_no_reason": "理由：アシスタントは説明していません。不安な場合は承認前にチャットで確認してください。",
   "card_context_undo": "元に戻せるか：はい。あとで設定から戻すか、アシスタントに頼めます。",
-  "card_context_no_undo": "元に戻せるか：いいえ。この変更は完全には取り消せません。"
+  "card_context_no_undo": "元に戻せるか：いいえ。この変更は完全には取り消せません。",
+  "batch_header": "{count} 件の設定を一括変更します：",
+  "batch_title": "{count} 件の変更"
 }

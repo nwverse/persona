@@ -160,7 +160,7 @@ func (s *Service) prepareSpace(ctx context.Context, machine, space string) (stri
 // build. A new build may embed different built-in skills. Plugin skill files always go through because
 // plugins.assistant hands them out once.
 func (s *Service) prepareSpaceIf(ctx context.Context, machine, space string, onlyChanged bool) (string, bool, error) {
-	if memo, _ := ctx.Value(requestDeviceMemoKey{}).(*requestDeviceMemo); memo == nil {
+	if requestDevicesMemo(ctx) == nil {
 		ctx = withRequestDeviceMemo(ctx)
 	}
 	// Read settings and publish both instruction files in the same per-directory order.
@@ -1198,6 +1198,9 @@ func (s *Service) clearMainLocked(ctx context.Context, expect string) (old, mach
 	if !found {
 		machine = cfg.mainRouteMachine()
 	}
+	if database, ok := s.store().(*db.DB); ok {
+		_, _ = database.PauseConversationShares(context.WithoutCancel(ctx), machine, old, "conversation_cleared")
+	}
 	if err := s.putAwayMain(ctx, machine, old, time.Now().UTC()); err != nil {
 		return "", "", c, false, err
 	}
@@ -1372,6 +1375,9 @@ func (s *Service) launchAppConversation(ctx context.Context, app appConversation
 	sess, err := s.Start(ctx, p)
 	if err != nil {
 		return appConversationStarted{}, err
+	}
+	if !app.Guest && app.Via == "" && (app.HumanStart || app.ReplyInput) && (p.Origin == "" || p.Origin == OriginUser) {
+		sharedelegation.RecordAssistantOwnerText(ctx, s.store(), sess.MachineID, sess.SessionID, p.ClientMsgID, ownerText)
 	}
 	if !app.Guest && own && app.Via == "" && app.HumanStart && !app.ReplyInput &&
 		(p.Origin == "" || p.Origin == OriginUser) && strings.TrimSpace(ownerText) != "" {
@@ -1605,7 +1611,7 @@ func (s *Service) SendParams(ctx context.Context, p SendParams) (map[string]any,
 func (s *Service) messageParams(ctx context.Context, p SendParams, owner bool) (map[string]any, error) {
 	received := time.Now()
 	available := func() error { return s.conversationAvailable(ctx, p.MachineID, p.SessionID) }
-	if text, _ := p.Params["text"].(string); hasOwnerMessageContent(text, p.Params["images"]) {
+	if text, _ := p.Params["text"].(string); sharedelegation.HasOwnerMessageContent(text, p.Params["images"]) {
 		leave, err := s.admitConversationWrite(ctx, map[string]any{"session_id": p.SessionID}, available)
 		if err != nil {
 			return nil, err
@@ -1635,7 +1641,7 @@ func (s *Service) messageParams(ctx context.Context, p SendParams, owner bool) (
 	} else {
 		_, said = p.Params["images"] // the node asking what its own message runs on carries neither (NodeAnswer)
 	}
-	hasContent := hasOwnerMessageContent(text, p.Params["images"])
+	hasContent := sharedelegation.HasOwnerMessageContent(text, p.Params["images"])
 	sent, _ := p.Params["text"].(string)
 	id, _ := p.Params["client_msg_id"].(string)
 	// How the user's app sent it when not typed in the app itself ("intent", "share"): it never counts as their own
@@ -1681,6 +1687,9 @@ func (s *Service) messageParams(ctx context.Context, p SendParams, owner bool) (
 		}
 	}
 	if err == nil && said {
+		if owner && (p.Human || p.ReplyInput) && !marked && id != "" {
+			sharedelegation.RecordAssistantOwnerText(ctx, s.store(), p.MachineID, p.SessionID, id, text)
+		}
 		s.clearDeliveryFollowupTurn(p.SessionID)
 		s.setConversationOriginDevice(p.SessionID, string(p.OriginDeviceID))
 	}
@@ -1695,19 +1704,6 @@ func (s *Service) messageParams(ctx context.Context, p SendParams, owner bool) (
 		}
 	}
 	return params, err
-}
-
-func hasOwnerMessageContent(text string, images any) bool {
-	if strings.TrimSpace(text) != "" {
-		return true
-	}
-	switch imgs := images.(type) {
-	case []proto.Image:
-		return len(imgs) > 0
-	case []any:
-		return len(imgs) > 0
-	}
-	return false
 }
 
 // ownerInterjects: params are the owner's own message to conversation id, ready to send. On a round they did not

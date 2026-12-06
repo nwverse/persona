@@ -133,7 +133,7 @@ What an extension contributes where is written in the manifest's `contributes`: 
 | `mcp_servers` (version 1) | `mcp.` | `id` (`a-z0-9_-`, cannot be `persona` or the legacy server name), `title?` (≤ 40 characters, for the contribution switch), `command`, `env?`, `args?`, `requires?`, `allow?`, `deny?` | Declarative is enough; the command is installed on the computer that runs the assistant | One more MCP server for the Claude assistant (tool names `mcp__<id>__*`), see "MCP servers" below |
 | `mcp_tools` (version 1) | `mcp_tools.` | `id` (the tool's name, prefix rule), `description`, `input_schema`, `access` (`read`/`write`), `agents?` | Process speaks the protocol | Assistant tools; see "Assistant tools (`mcp_tools`, #13401)" |
 | `prompt_sections` (version 1) | `prompt_sections.` | `id`, `files` (language → an `.md` file in the package; `zh-Hans` or `en` at least; each UTF-8 and at most 6 KB), `tools?` (names of this extension's `mcp_tools`); at most 3 sections | Declarative is enough; the files exist in the package and pass the install checks | Sections rendered into the main assistant directory's `CLAUDE.md` / `AGENTS.md` in the owner's language; see "Assistant prompt sections (`prompt_sections`, #13401)" |
-| `ui` (version 14) | `ui.` | `id`, `title`, `placement` (slot, see "UI slots": `extension_page` (old name `plugin_page`) / `launcher_section` / `nav_page` / `overview_card` / `capsule_card` / `machine_section` / `inbox_item` / `widget`), `hosts?` (only for `launcher_section`: gateway host names, may start with `*.`; omitted means any launcher, the extension decides), `icon?` and `icon_color?` (only `nav_page`), `opens?` (only `overview_card`, `capsule_card` and `widget`), `connector?` (only `inbox_item`, and required: the id of a connector contributed by the same extension), `group?` (only `nav_page`: `{"id", "title"}`, the sidebar group the page goes in, see "UI slots"), `families` / `refresh_minutes?` (only `widget`; `families` is required, see "System-level placements") | Process speaks the protocol; `launcher_section` needs permission `launcher_keys` | A page in the extension's details, a section on the launcher page, main navigation, overview, machine details, the details of an Inbox item, widgets and watch faces outside the App; see "Declarative UI", "UI slots", "System-level placements" below |
+| `ui` (version 15) | `ui.` | `id`, `title`, `placement` (slot, see "UI slots": `extension_page` (old name `plugin_page`) / `launcher_section` / `nav_page` / `overview_card` / `capsule_card` / `machine_section` / `inbox_item` / `widget`), `hosts?` (only for `launcher_section`: gateway host names, may start with `*.`; omitted means any launcher, the extension decides), `icon?` and `icon_color?` (only `nav_page`), `opens?` (only `overview_card`, `capsule_card` and `widget`), `connector?` (only `inbox_item`, and required: the id of a connector contributed by the same extension), `group?` (only `nav_page`: `{"id", "title"}`, the sidebar group the page goes in, see "UI slots"), `families` / `refresh_minutes?` (only `widget`; `families` is required, see "System-level placements") | Process speaks the protocol; `launcher_section` needs permission `launcher_keys` | A page in the extension's details, a section on the launcher page, main navigation, overview, machine details, the details of an Inbox item, widgets and watch faces outside the App; see "Declarative UI", "UI slots", "System-level placements" below |
 | `agent_sources` (version 1) | `agentsrc.` | `id` (`a-z0-9_-`, also the source segment of session ids `<id>:<sessionKey>`), `name`, `providers?` (`a-z0-9_`, e.g. `grok_bot`) | Process speaks the protocol, `on_startup` | Personal Agents on the Agents page (the hub has no sources of its own; all come from extensions), see "Personal Agent sources" below |
 | `channel` (version 1) | `channel.` | `id` (`^[a-z][a-z0-9_]{0,31}$`, cannot be 8 hex digits), `name`, `kind` (`im`), `connector?` (binding and status come from this connector of the same extension), `bind?` (`qr` / `code` / `fields`), `description?`, `capabilities` (receive images / files / voice, `format`, `max_text`, `asks`, `push`, `typing`, `progress`, `threads`) | Process speaks the protocol; `on_startup` when there is no `connector` | A channel for talking to Persona: the hub runs the shared pipeline (into the chat, tracking the turn, sending the answer back, questions), and the extension only talks to the IM; see [channels.md](channels.md) |
 | `events` (version 1) | `event.` | `id`, `subscribe` (a list of event names, see "Events") | Process speaks the protocol, `on_startup` | Only tells the extension what happened on the hub, see "Events" below |
@@ -1500,6 +1500,7 @@ future increments; an empty result retains the incoming cursor. Source timestamp
 | `decision` | Required for decisions: `{options: string[], selected: string[], rejected: string[], reason: string, reversible: boolean|null}` |
 | `ext_id` | Optional publisher identity: a managed rulebook entry's stable reference from its extension |
 | `rule` | Managed rulebook entries only (`type: "rule"`): `{rulebook, key, group, priority?, compact_text?, review_by?, until_condition?, supersede_note?, provenance_note?}`; see "Managed rulebooks" |
+| `fact` | Managed factbook entries only (`type: "fact"`): `{book, slot?, kind?, value?, qual?, vt?: {f?, t?, p?, b?}, ch?, fp?, schema?}`; `book` is required (slug, ≤64) and mirrored as the tag `factbook:<book>`; every other string is length-bounded; see "Managed factbooks" |
 
 The four provenance/lifecycle fields `relayed_via`, `supersedes`, `expires_at`, `tag` are always serialized, including
 for `by=user`. Empty values are `[]`, `""`, `null`, `[]`. Selected/rejected values must occur in options and cannot
@@ -1558,6 +1559,35 @@ supersedes or replaces), answers `conflict` with data `{current_head_id, existin
 `superseded` record in the same transaction; a repeated `idempotency_key` answers the first write with
 `deduplicated: true`. A withdrawal appends a record superseding `id` with the given status, the reason in
 `rule.supersede_note`.
+
+#### Managed factbooks
+
+A managed factbook is a named ledger scope the owner sets up in the assistant setting `assistant.factbooks`
+(`docs/assistant/factbooks.md`); it is the generic mirror envelope for an extension's managed fact events. Its facts
+are `type: "fact"` entries carrying a `fact` part and the tag `factbook:<book>`; there is no new table, column or
+index — the part lives in the existing ledger body, and one idempotent migration widens the legacy `by` CHECK so the
+publisher may be the calling extension's id slug. The setting is a list of at most 16 books, each
+`{slug, title?, description?, scope?, extension_self_write, allowed_extensions?}`: `slug` follows the rulebook slug
+shape; `extension_self_write` must be `true` for the extension to write; `allowed_extensions` optionally restricts
+writers to manifest ids (empty means every extension with the live grant). `assistant.rulebooks.list` returns the
+books in its additive `factbooks` field.
+
+The same `assistant.entries.write` / `assistant.entries.withdraw` methods carry facts; the envelope and result shapes
+are unchanged. The hub accepts a fact write only when the entry has a `fact` part with `type: "fact"`, `fact.book`
+names a configured book whose self-write switch is on and whose allowlist (if any) contains the caller's authenticated
+extension id, and every `supersedes` / `replace_ids` entry is a fact of the same book. Unknown fields anywhere in the
+entry — including `fact` and `fact.vt` — fail the strict decode with `invalid_params`. The hub stamps `by` with the
+calling extension's authenticated id and forces `trust: "agent"`, whatever the request claims; an owner UI token does
+not make a fact write the owner's. A withdrawal appends a `superseded` or `wrong` record; its required reason (at most
+2000 bytes) is stored on the record's `text`. The same transaction guarantees apply: derived ids from
+`idempotency_key`, `expected_head_id` / chain checks with `conflict {current_head_id, existing_id}`, and same-book
+`replace_ids` retirement records. Facts have no one-active-per-key rule; deduplication is the write idempotency key and
+the extension's `fp` fingerprint.
+
+List facts with `assistant.entries.list` using `{"type":"fact","tag":"factbook:<slug>","status":"all"}`; the
+`event.assistant.entries.changed` payload carries the additive `factbook` name (ids and status only, best effort).
+The hub stores and notifies the mirror only: it does not interpret `kind`/`vt`/`ch`, project values, run settlement,
+or put facts into any assistant context in this slice.
 
 ### Question history
 
@@ -3906,7 +3936,7 @@ If you do not want to see an extension's entries and cards: disable the extensio
 
 ### Compatibility
 
-**UI versions**: 1 is the original eight item types and two slots; 2 adds three slots, `chart` / `stat_grid` / `segmented`, `refresh_after` and context; for 3 see "UI version 3" above; for 4 see "UI version 4: code hosting"; for 5 see "UI version 5: code review"; for 6 see "UI version 6"; 7 is a section's `key` for the native stream (see `schema/extension/README.md`), which needs no downgrade; for 8 see "UI version 8"; for 9 see "UI version 9"; for 10 see "UI version 10"; for 11 see "UI version 11"; for 12 see "UI version 12 (#14730)"; for 13 see "UI version 13: go to definition". The version of the `ui` extension point changes with it (`hub.extension_points.ui` in `initialize`, currently 13).
+**UI versions**: 1 is the original eight item types and two slots; 2 adds three slots, `chart` / `stat_grid` / `segmented`, `refresh_after` and context; for 3 see "UI version 3" above; for 4 see "UI version 4: code hosting"; for 5 see "UI version 5: code review"; for 6 see "UI version 6"; 7 is a section's `key` for the native stream (see `schema/extension/README.md`), which needs no downgrade; for 8 see "UI version 8"; for 9 see "UI version 9"; for 10 see "UI version 10"; for 11 see "UI version 11"; for 12 see "UI version 12 (#14730)"; for 13 see "UI version 13: go to definition". Versions 14 and 15 share the [Assistant View contract](../assistant/assistant-views.md#ui-v15-visibility-graphs-and-tables). The `ui` extension point reports version 15 in `hub.extension_points.ui` in `initialize`.
 
 `progress.style` is an unversioned drawing hint: an app that does not recognize it keeps drawing a bar, so it needs no UI version bump or downgrade. Native stream does not accept this field.
 

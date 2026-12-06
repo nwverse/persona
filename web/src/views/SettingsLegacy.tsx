@@ -35,6 +35,8 @@ import { setReplyMotionEnabled, useReplyMotionSetting } from "../ui/stream/motio
 import { setAgentDetails, useAgentDetails } from "../lib/context-usage";
 import { setConfirmationEnabled, useApprovalConfirmation } from "../lib/approval-confirmation";
 import { setSidebarTerminals, useSidebarTerminals } from "../lib/sidebar-terminals";
+import { setShellEntry, useHomeShells, useShellEntrySetting } from "../lib/shell-entry";
+import { setPutInTerminal, usePutInTerminalSetting } from "../lib/put-in-terminal-pref";
 import { HubList } from "./Hubs";
 import { useDisconnect } from "./DisconnectBrowser";
 import { KnowledgeSelection } from "./settings/KnowledgeSelection";
@@ -51,6 +53,7 @@ import { SidebarPagesGroup } from "./settings/SidebarPages";
 import { StartPageGroup } from "./settings/StartPage";
 import { AgentsDisplayRow } from "./settings/AgentsDisplayRow";
 import { AgentGroup } from "./settings/AgentGroup";
+import { ReadGroup } from "./settings/ReadGroup";
 import { AssistantSettings } from "./settings/AssistantSettings";
 import { PersonaPicker } from "./assistant/PersonaPicker";
 import { TriageSettings } from "./settings/TriageSettings";
@@ -632,6 +635,7 @@ export function Settings({ onToggleSidebar }: { onToggleSidebar: () => void }) {
                 <HubSettings onOpenRecovery={() => pick("hub", "recovery")} />
                 <SettingsChapter id="hub-agents" title={t("workspace-board.setting_group")} showHeading={false}>
                   <AgentGroup />
+                  <ReadGroup />
                 </SettingsChapter>
               </>)}
               {k === "managers" && <ManagersSettings />}
@@ -1158,6 +1162,9 @@ function AssistantProfile({ onTriageModel, manager, revealAnchor }: { onTriageMo
 function AgentPreferences() {
   const workBrowserReady = useStore((s) => s.features.includes("sessions_dimensions"));
   const sidebarTerminals = useSidebarTerminals();
+  const homeShells = useHomeShells();
+  const shellEntry = useShellEntrySetting();
+  const putInTerminal = usePutInTerminalSetting();
   const agentDetails = useAgentDetails();
   return (
     <Group title={t("settings.agent_preferences")} anchor="agent-preferences">
@@ -1165,6 +1172,12 @@ function AgentPreferences() {
       <TerminalModeRow />
       {!workBrowserReady && <Row label={t("settings.sidebar_terminals")} hint={t("settings.sidebar_terminals_hint")} wrapHint>
         <Switch on={sidebarTerminals} onChange={setSidebarTerminals} label={t("settings.sidebar_terminals")} />
+      </Row>}
+      {homeShells && <Row label={t("settings.sidebar_shell")} hint={t("settings.sidebar_shell_hint")} wrapHint anchor="sidebar-shell">
+        <Switch on={shellEntry} onChange={setShellEntry} label={t("settings.sidebar_shell")} />
+      </Row>}
+      {homeShells && <Row label={t("settings.put_in_terminal")} hint={t("settings.put_in_terminal_hint")} wrapHint anchor="put-in-terminal">
+        <Switch on={putInTerminal} onChange={setPutInTerminal} label={t("settings.put_in_terminal")} />
       </Row>}
       <Row label={t("context.details")} hint={t("context.details_hint")} wrapHint anchor="agent-details">
         <Switch on={agentDetails} onChange={setAgentDetails} label={t("context.details")} />

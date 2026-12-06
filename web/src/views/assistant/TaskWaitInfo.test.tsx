@@ -544,7 +544,8 @@ describe("ParkedTaskRows parent-child deduplication and folding", () => {
     expect(toggle.getAttribute("aria-expanded")).toBe("true");
     const nested = host.querySelector<HTMLElement>('[data-parked-subtasks="parent-1"]')!;
     expect(nested).not.toBeNull();
-    expect(toggle.getAttribute("aria-controls")).toBe(nested.id);
+    // the toggle controls the shared fold's body, which holds the list (DisclosureBody, #24685)
+    expect(toggle.getAttribute("aria-controls")).toBe(nested.parentElement?.id);
     // Ordered deterministically by wait age (older first).
     expect([...nested.querySelectorAll("[data-parked-task-row]")].map((r) => r.getAttribute("data-parked-task-row")))
       .toEqual(["child-z-older", "child-a-newer"]);
@@ -560,10 +561,11 @@ describe("ParkedTaskRows parent-child deduplication and folding", () => {
     expect(nested.querySelector('[data-task-wait-info="child-a-newer"] [data-wait-wake]')?.textContent)
       .toContain("Recheck release gate");
 
-    // Collapse subtasks again.
+    // Collapse subtasks again: the shared fold glides shut and its list leaves the page once it has (its transitionend,
+    // or Collapse's fallback a moment later where jsdom fires none), as SidebarBoundedFold.test.tsx waits for it.
     await act(async () => toggle.click());
     expect(toggle.getAttribute("aria-expanded")).toBe("false");
-    expect(host.querySelector('[data-parked-subtasks="parent-1"]')).toBeNull();
+    await vi.waitFor(() => expect(host.querySelector('[data-parked-subtasks="parent-1"]')).toBeNull(), { timeout: 5000 });
 
     // Verify zh-Hans and ja labels as well.
     await initI18n("zh-Hans");
@@ -607,11 +609,11 @@ describe("ParkedTaskRows parent-child deduplication and folding", () => {
     expect(host.querySelector("[data-parked-subtasks-toggle]")).toBeNull();
   });
 
-  it("folds multi-level descendants under the visible parked ancestor, including across an unparked middle parent", async () => {
+  it("folds multi-level descendants under the visible parked ancestor, an idle middle parent with them", async () => {
     const grandparent = parkedTodo("gp", "Grandparent goal", "2026-11-17T07:00:00Z");
     const middleUnparked: Todo = {
       id: "mid",
-      title: "Middle running task",
+      title: "Middle task with nothing at work",
       part_of: "gp",
       origin: "conversation-1",
       created_at: "2026-11-01T00:00:00Z",
@@ -628,16 +630,51 @@ describe("ParkedTaskRows parent-child deduplication and folding", () => {
       feed: [],
       now: NOW,
     });
-    expect(entries.parked.map((i) => i.key).sort()).toEqual(["task:gc", "task:gp"]);
+    // the idle middle task waits with its parked parent (#24770): not an In progress row
+    expect(entries.parked.map((i) => i.key).sort()).toEqual(["task:gc", "task:gp", "task:mid"]);
+    expect(entries.running).toEqual([]);
 
     await act(async () => root.render(<ParkedTaskRows items={entries.parked} todos={[grandparent, middleUnparked, grandchild]} />));
     expect([...host.querySelectorAll("[data-parked-task-row]")].map((r) => r.getAttribute("data-parked-task-row")))
       .toEqual(["gp"]);
     const toggle = host.querySelector<HTMLButtonElement>('[data-parked-subtasks-toggle="gp"]')!;
-    expect(toggle.textContent).toContain("1 subtask");
+    expect(toggle.textContent).toContain("2 subtasks");
     await act(async () => toggle.click());
+    // the middle task has no wait start, so it comes last
     expect([...host.querySelectorAll('[data-parked-subtasks="gp"] [data-parked-task-row]')].map((r) => r.getAttribute("data-parked-task-row")))
-      .toEqual(["gc"]);
+      .toEqual(["gc", "mid"]);
+  });
+
+  it("folds a parked grandchild across a middle parent that is at work, which stays In progress", async () => {
+    const grandparent = parkedTodo("gp", "Grandparent goal", "2026-11-17T07:00:00Z");
+    const middleWorking: Todo = {
+      id: "mid",
+      title: "Middle running task",
+      part_of: "gp",
+      origin: "conversation-1",
+      created_at: "2026-11-01T00:00:00Z",
+      updated_at: "2026-11-17T08:00:00Z",
+      agents: [{ machine_id: "m1", session_id: "s-mid", linked_at: "2026-11-17T08:00:00Z" }],
+    };
+    const grandchild = parkedTodo("gc", "Grandchild step", "2026-11-17T09:00:00Z", { part_of: "mid" });
+    const todos = [grandparent, middleWorking, grandchild];
+    const entries = assistantEntries({
+      conversation: "conversation-1",
+      main: "conversation-1",
+      todos,
+      sessions: [{ machine_id: "m1", session_id: "s-mid", title: "Middle", cwd: "/work", state: "working", status: "working", updated_at: "2026-11-17T11:00:00Z" } as never],
+      interactions: [],
+      plans: {},
+      feed: [],
+      now: NOW,
+    });
+    expect(entries.parked.map((i) => i.key).sort()).toEqual(["task:gc", "task:gp"]);
+    expect(entries.running.map((i) => i.key)).toEqual(["task:mid"]);
+
+    await act(async () => root.render(<ParkedTaskRows items={entries.parked} todos={todos} />));
+    expect([...host.querySelectorAll("[data-parked-task-row]")].map((r) => r.getAttribute("data-parked-task-row")))
+      .toEqual(["gp"]);
+    expect(host.querySelector('[data-parked-subtasks-toggle="gp"]')!.textContent).toContain("1 subtask");
   });
 
   it("defends against self-references and part_of cycles without looping or dropping parked tasks", async () => {

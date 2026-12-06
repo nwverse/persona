@@ -315,6 +315,18 @@ List order (the same for all three groupings): Needs you → Unread → Awaiting
   has the behavior before it, **Leave When the Chat Closes**: only the open row keeps its place (`AppModel.heldInList`,
   #2213), and leaving its chat moves it to Seen. Android (#12584) and HarmonyOS (#12583) keep that
   behavior until then (`docs/design/DESIGN_SYSTEM.md` 3.4, "Rows read during a visit").
+- **Manual mark as read** (#7356, off by default; web Settings › Hub › Unread, iOS Settings › Agent, Android Settings › Agents): for people who keep Unread as a to-do mark.
+  On, looking is not reading: opening a conversation or an Agent, watching its turn end, the page coming back to the front and the watch send no seen
+  (or one the hub ignores), and only the user's **Mark as read** (the chat's header / More menu, a row's menu, Mark All as Seen, the swipe) clears Unread.
+  Those carry `manual: true` (WS `seen`, or `POST …/seen` with `{"manual":true}`); the hub forwards any other seen to the session owner only while the switch is off, so an
+  older app, Android's scroll-based seen and the watch cannot clear Unread behind the user's back. The switch is one value per hub (`GET/PUT /api/v1/read-settings`,
+  WS `read_settings`); the apps keep the last value of each paired hub (iOS by hub group, the web by path prefix) so a chat reopened before
+  its hub answers is not marked, and turning it on lets go of the marks made by looking that the hub had not recorded yet (their rows show the hub's
+  state again; a look it already recorded stays read). A read started while a write of the switch is out is not taken: the switch is read again once
+  the write settles. The rule above is unchanged, so a new turn after Mark as read is Unread again.
+  The same preference applies to sessions on every manager connected to the hub (#7703).
+  Android (Settings › Agents) keeps the user's own marks (`HubPreferences.markSeen`) apart from looks (`markLooked`: the
+  capsule's shown reply), which it drops while the switch is on, and a look the hub answers `recorded: false` is not kept as read.
 
 ### Ordering
 
@@ -487,6 +499,7 @@ they keep the rule above, worked out on the rows they hold.
 | `slot_id` / `slot_name` / `slot_index` | tab id / label / number | Role, window, channel |
 | `pane_index` (optional, #2320) | The pane's positional index within the tab (from 0, top-left is 0) | Which position within the slot |
 | `parent_space_id` (optional, #2073) | Not set | Which space this space sits under (same machine, same `space_kind`): an Orca child workspace sets the parent workspace's `worktreeId` (`worktree.ps`'s `parentWorktreeId`) |
+| `space_role` (optional, #24420) | `home` when the workspace is the computer's home space (My terminals), the one `panes.list` marks `role: "home"` ([terminal.md](../integrations/terminal.md) "Home space"); left out for every other workspace, herdr's own `~` included. A sub-Agent listed in its root's space has the root's role | Not set |
 
 DSH (`docs/integrations/dsh.md`): `space_kind` is `dsh`, the space is the session's directory (`space_id` = directory, `space_name` = directory name; the folder's space, "One folder, one space" below), no slots;
 state comes from the plugin: running → working, a permission / question waiting → blocked, otherwise done (the hub splits it into Unread / Seen by whether it's been seen, as usual).
@@ -527,7 +540,8 @@ desktop apps' projects (`codex-project:<root>`) and the space a runtime that kee
 (agy, DSH, opencode outside herdr: `space_id` is the directory). Once the list is built, the node
 (`server/internal/node/folderspace.go`) puts every session in such a space in the folder's space on its computer:
 
-- **The terminal workspace rooted in the folder** (a herdr workspace, a Herdr App space, an Orca worktree): its
+- **The terminal workspace rooted in the folder** (a herdr workspace, a Herdr App space, an Orca worktree, never the
+  computer's home space, whose shells may sit anywhere): its
   `space_id`, `space_name`, `space_index` and `parent_space_id`, as the host's own sessions there have them. A host's own
   workspace goes before a directory group (`dir:<folder>`, herdr-core's terminals outside the app's spaces, botmux's
   topics). Of several, the one named after the folder (the one New Agent reuses for it), the default engine's first;
