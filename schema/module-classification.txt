@@ -115,6 +115,7 @@ go server/internal/assistant/chatsearch core
 go server/internal/assistant/closedtasks core
 go server/internal/assistant/codereview core
 go server/internal/assistant/commandgate core
+go server/internal/assistant/conversationhistory core
 go server/internal/assistant/conversationtopics core
 go server/internal/assistant/conversationtopics/conversationtopicsadapt core
 go server/internal/assistant/custody core
@@ -240,6 +241,7 @@ go server/internal/assistant/visualanswers core
 go server/internal/assistant/webbundlereview core
 go server/internal/assistant/writerlease core
 go server/internal/assistantskills core
+go server/internal/assistantshare core
 go server/internal/assistantwire core
 go server/internal/botcard core
 go server/internal/botcard/overviewcard core
