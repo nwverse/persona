@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
 	"github.com/nwverse/persona/server/internal/assistant/fleetstate"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/dialogwire"
@@ -262,7 +263,7 @@ func TestPublishedStateMarksIgnoreReads(t *testing.T) {
 			return s.decorated(machine), nil
 		}},
 		{"decoratedApart", func(_ *testing.T, s *Service) ([]proto.Session, error) {
-			shown, _ := s.decoratedApart(machine, s.archiveMark())
+			shown, _, _ := s.decoratedApart(machine, s.archiveMark())
 			return shown, nil
 		}},
 		{"listedSessions", func(_ *testing.T, s *Service) ([]proto.Session, error) {
@@ -283,14 +284,15 @@ func TestPublishedStateMarksIgnoreReads(t *testing.T) {
 			return s.todoRunSessions(context.Background(), machine, map[string]bool{"changed": true, "new": true, "absent": true})
 		}},
 		{"foldSeedMachine", func(t *testing.T, s *Service) ([]proto.Session, error) {
-			entries := s.foldSeedMachine(machine)
-			if len(entries) != 2 || entries[0].sessionID != "changed" || entries[0].state != proto.StateWorking || entries[1].sessionID != "new" {
+			want := fleetinventory.Entries([]proto.Session{{SessionID: "changed", State: proto.StateWorking}, {SessionID: "new", State: proto.StateIdle}}, nil)
+			if entries := s.foldSeedMachine(machine); !slices.Equal(entries, want) {
 				t.Fatalf("fold seed did not see the transient rows: %+v", entries)
 			}
 			return nil, nil // fold entries do not keep StateSince
 		}},
 		{"incompleteWithPublishOption", func(_ *testing.T, s *Service) ([]proto.Session, error) {
-			return s.decorateInventory(machine, s.nodeSessions(machine), false, markPublishedStates), nil
+			rows, _ := s.nodeSessions(machine, nil, false)
+			return s.decorateInventory(machine, rows, false, inventoryOption{publish: true}), nil
 		}},
 	}
 	for _, tc := range reads {
@@ -301,11 +303,8 @@ func TestPublishedStateMarksIgnoreReads(t *testing.T) {
 			ft.d.setSessions(machine, stable)
 			s.publishListAtArchiveMark(machine)
 			first := ft.lastList(machine)
-			if len(first) != len(stable) {
-				t.Fatalf("first publish told %d rows, want %d", len(first), len(stable))
-			}
-			if got := s.fleet.stateMarks.Len(); got != len(stable) {
-				t.Fatalf("first publish kept %d marks, want %d", got, len(stable))
+			if marks := s.fleet.stateMarks.Len(); len(first) != len(stable) || marks != len(stable) {
+				t.Fatalf("first publish told %d rows and kept %d marks, want %d of each", len(first), marks, len(stable))
 			}
 			marks := make(map[string]fleetstate.Mark, len(stable))
 			for _, row := range stable {
@@ -342,18 +341,15 @@ func TestPublishedStateMarksIgnoreReads(t *testing.T) {
 			if s.fleet.stateMarks.Len() != len(marks) || !s.hasHooks(machine, stable[1]) {
 				t.Error("read changed the number of marks or lost a hook flag")
 			}
-			if got := len(ft.toldOf(assistantwire.EventFleetSessions)); got != 1 {
-				t.Fatalf("read sent a session list: %d publishes, want 1", got)
-			}
 			ft.d.setSessions(machine, stable)
-			again := s.publishListAtArchiveMark(machine)
-			if !slices.EqualFunc(again, first, func(a, b proto.Session) bool {
+			again, known := s.publishListAtArchiveMark(machine)
+			if !known || !slices.EqualFunc(again, first, func(a, b proto.Session) bool {
 				return a.SessionID == b.SessionID && a.State == b.State && a.StateSince.Equal(b.StateSince)
 			}) {
 				t.Errorf("unchanged publish after read: got %+v, want %+v", again, first)
 			}
 			if got := len(ft.toldOf(assistantwire.EventFleetSessions)); got != 1 {
-				t.Errorf("unchanged list was sent again: %d publishes, want 1", got)
+				t.Errorf("read or unchanged publish sent another list: %d publishes, want 1", got)
 			}
 		})
 	}
